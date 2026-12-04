@@ -32,12 +32,13 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	commonutil "github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -240,6 +241,23 @@ func Test_appendUint64(t *testing.T) {
 	}
 }
 
+func TestCDCBitLiteralPreservesBytes(t *testing.T) {
+	for _, tc := range []struct {
+		width int32
+		value uint64
+		want  string
+	}{
+		{8, 39, "x'27'"},
+		{8, 92, "x'5c'"},
+		{16, 39, "x'0027'"},
+		{64, 0xff005c27000000ff, "x'ff005c27000000ff'"},
+	} {
+		got, err := convertColIntoSql(context.Background(), tc.value, &types.Type{Oid: types.T_bit, Width: tc.width}, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, tc.want, string(got))
+	}
+}
+
 func Test_convertColIntoSql(t *testing.T) {
 	bj, err := bytejson.ParseFromString("{\"a\": 1}")
 	require.Nil(t, err)
@@ -251,6 +269,19 @@ func Test_convertColIntoSql(t *testing.T) {
 	blockid := types.BuildTestBlockid(1234, 5678)
 
 	ts := types.BuildTS(1234, 5678)
+
+	dt, err := types.ParseDatetime("2023-02-03 01:23:45", 0)
+	require.Nil(t, err)
+	tm, err := types.ParseTime("01:23:45", 0)
+	require.Nil(t, err)
+	tstamp, err := types.ParseTimestamp(time.UTC, "2023-02-03 01:23:45", 0)
+	require.Nil(t, err)
+	d64, err := types.ParseDecimal64("1.1", 10, 1)
+	require.Nil(t, err)
+	d128, err := types.ParseDecimal128("1.1", 20, 1)
+	require.Nil(t, err)
+	uid, err := types.ParseUuid("123e4567-e89b-12d3-a456-426614174000")
+	require.Nil(t, err)
 
 	type args struct {
 		ctx     context.Context
@@ -286,7 +317,37 @@ func Test_convertColIntoSql(t *testing.T) {
 		},
 		{
 			args:    args{ctx: context.Background(), data: uint64(1), typ: &types.Type{Oid: types.T_bit, Width: 5}, sqlBuff: []byte{}},
-			want:    []byte{0x27, 0x1, 0x27},
+			want:    []byte("x'01'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(1), typ: &types.Type{Oid: types.T_bit, Width: 0}, sqlBuff: []byte{}},
+			want:    []byte("x'01'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(0x5c), typ: &types.Type{Oid: types.T_bit, Width: 8}, sqlBuff: []byte{}},
+			want:    []byte("x'5c'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(0x27), typ: &types.Type{Oid: types.T_bit, Width: 8}, sqlBuff: []byte{}},
+			want:    []byte("x'27'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(0x5c6e), typ: &types.Type{Oid: types.T_bit, Width: 16}, sqlBuff: []byte{}},
+			want:    []byte("x'5c6e'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(0), typ: &types.Type{Oid: types.T_bit, Width: 16}, sqlBuff: []byte{}},
+			want:    []byte("x'0000'"),
+			wantErr: assert.NoError,
+		},
+		{
+			args:    args{ctx: context.Background(), data: uint64(0x5c27000affffffff), typ: &types.Type{Oid: types.T_bit, Width: 64}, sqlBuff: []byte{}},
+			want:    []byte("x'5c27000affffffff'"),
 			wantErr: assert.NoError,
 		},
 		{
@@ -390,33 +451,33 @@ func Test_convertColIntoSql(t *testing.T) {
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "2023-02-03 01:23:45", typ: &types.Type{Oid: types.T_datetime}, sqlBuff: []byte{}},
+			args:    args{ctx: context.Background(), data: dt, typ: &types.Type{Oid: types.T_datetime}, sqlBuff: []byte{}},
 			want:    []byte("'2023-02-03 01:23:45'"),
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "01:23:45", typ: &types.Type{Oid: types.T_time}, sqlBuff: []byte{}},
+			args:    args{ctx: context.Background(), data: tm, typ: &types.Type{Oid: types.T_time}, sqlBuff: []byte{}},
 			want:    []byte("'01:23:45'"),
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "2023-02-03 01:23:45", typ: &types.Type{Oid: types.T_timestamp}, sqlBuff: []byte{}},
+			args:    args{ctx: context.Background(), data: tstamp, typ: &types.Type{Oid: types.T_timestamp}, sqlBuff: []byte{}},
 			want:    []byte("'2023-02-03 01:23:45'"),
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "1.1", typ: &types.Type{Oid: types.T_decimal64}, sqlBuff: []byte{}},
+			args:    args{ctx: context.Background(), data: d64, typ: &types.Type{Oid: types.T_decimal64, Scale: 1}, sqlBuff: []byte{}},
 			want:    []byte("'1.1'"),
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "1.1", typ: &types.Type{Oid: types.T_decimal128}, sqlBuff: []byte{}},
+			args:    args{ctx: context.Background(), data: d128, typ: &types.Type{Oid: types.T_decimal128, Scale: 1}, sqlBuff: []byte{}},
 			want:    []byte("'1.1'"),
 			wantErr: assert.NoError,
 		},
 		{
-			args:    args{ctx: context.Background(), data: "1.1", typ: &types.Type{Oid: types.T_uuid}, sqlBuff: []byte{}},
-			want:    []byte("'1.1'"),
+			args:    args{ctx: context.Background(), data: uid, typ: &types.Type{Oid: types.T_uuid}, sqlBuff: []byte{}},
+			want:    []byte("'123e4567-e89b-12d3-a456-426614174000'"),
 			wantErr: assert.NoError,
 		},
 		{
@@ -436,7 +497,7 @@ func Test_convertColIntoSql(t *testing.T) {
 		},
 		{
 			args:    args{ctx: context.Background(), data: types.Enum(1), typ: &types.Type{Oid: types.T_enum}, sqlBuff: []byte{}},
-			want:    []byte("'1'"),
+			want:    []byte("1"), // the member ordinal; '1' would name a member labelled 1
 			wantErr: assert.NoError,
 		},
 	}
@@ -451,37 +512,12 @@ func Test_convertColIntoSql(t *testing.T) {
 	}
 }
 
-func Test_copyBytes(t *testing.T) {
-	type args struct {
-		src []byte
-	}
-	tests := []struct {
-		name string
-		args args
-		want []byte
-	}{
-		{
-			args: args{src: []byte{}},
-			want: []byte{},
-		},
-		{
-			args: args{src: []byte{'a', 'b', 'c'}},
-			want: []byte{'a', 'b', 'c'},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equalf(t, tt.want, commonutil.CloneBytes(tt.args.src), "copyBytes(%v)", tt.args.src)
-		})
-	}
-}
-
 func Test_extractRowFromEveryVector(t *testing.T) {
 	var err error
 	mp := mpool.MustNewZeroNoFixed()
 	defer mpool.DeleteMPool(mp)
 
-	bat := batch.New([]string{"const_null", "const", "normal"})
+	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewConstNull(types.T_int32.ToType(), 3, mp)
 	bat.Vecs[1] = testutil.MakeScalarInt64(1, 3, mp)
 	bat.Vecs[2] = testutil.MakeInt32Vector([]int32{1, 2, 3}, nil, mp)
@@ -506,6 +542,10 @@ func Test_extractRowFromVector(t *testing.T) {
 	blockid := types.BuildTestBlockid(1234, 5678)
 
 	ts := types.BuildTS(1234, 5678)
+
+	timeVec := testutil.MakeTimeVector([]string{"2023-02-03 01:23:45"}, nil, mp)
+	datetimeVec := testutil.MakeDatetimeVector([]string{"2023-02-03 01:23:45"}, nil, mp)
+	timestampVec := testutil.MakeTimestampVector([]string{"2023-02-03 01:23:45"}, nil, mp)
 
 	type args struct {
 		ctx      context.Context
@@ -700,34 +740,34 @@ func Test_extractRowFromVector(t *testing.T) {
 		{
 			args: args{
 				ctx:      context.Background(),
-				vec:      testutil.MakeTimeVector([]string{"2023-02-03 01:23:45"}, nil, mp),
+				vec:      timeVec,
 				i:        0,
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
-			wantRow: []any{"01:23:45"},
+			wantRow: []any{vector.GetFixedAtNoTypeCheck[types.Time](timeVec, 0)},
 			wantErr: assert.NoError,
 		},
 		{
 			args: args{
 				ctx:      context.Background(),
-				vec:      testutil.MakeDatetimeVector([]string{"2023-02-03 01:23:45"}, nil, mp),
+				vec:      datetimeVec,
 				i:        0,
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
-			wantRow: []any{"2023-02-03 01:23:45"},
+			wantRow: []any{vector.GetFixedAtNoTypeCheck[types.Datetime](datetimeVec, 0)},
 			wantErr: assert.NoError,
 		},
 		{
 			args: args{
 				ctx:      context.Background(),
-				vec:      testutil.MakeTimestampVector([]string{"2023-02-03 01:23:45"}, nil, mp),
+				vec:      timestampVec,
 				i:        0,
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
-			wantRow: []any{"2023-02-03 01:23:45"},
+			wantRow: []any{vector.GetFixedAtNoTypeCheck[types.Timestamp](timestampVec, 0)},
 			wantErr: assert.NoError,
 		},
 		// TODO decimal
@@ -739,7 +779,7 @@ func Test_extractRowFromVector(t *testing.T) {
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
-			wantRow: []any{"31323334-3536-3738-3930-313233343536"},
+			wantRow: []any{types.Uuid([]byte("1234567890123456"))},
 			wantErr: assert.NoError,
 		},
 		{
@@ -778,13 +818,28 @@ func Test_extractRowFromVector(t *testing.T) {
 		{
 			args: args{
 				ctx:      context.Background(),
-				vec:      vector.NewVec(types.T_decimal256.ToType()),
+				vec:      vector.NewVec(types.T_any.ToType(), mp),
 				i:        0,
 				row:      make([]any, 1),
 				rowIndex: 0,
 			},
 			wantRow: []any{},
 			wantErr: assert.Error,
+		},
+		{
+			args: args{
+				ctx: context.Background(),
+				vec: func() *vector.Vector {
+					v := vector.NewVec(types.New(types.T_decimal256, 50, 2), mp)
+					_ = vector.AppendFixed(v, types.Decimal256{B0_63: 12345}, false, mp)
+					return v
+				}(),
+				i:        0,
+				row:      make([]any, 1),
+				rowIndex: 0,
+			},
+			wantRow: []any{types.Decimal256{B0_63: 12345}},
+			wantErr: assert.NoError,
 		},
 	}
 
@@ -895,6 +950,101 @@ func Test_makeMysqlConfig(t *testing.T) {
 	assert.Equal(t, 10*time.Minute, cfg.WriteTimeout)
 	assert.True(t, cfg.MultiStatements)
 	assert.True(t, cfg.AllowNativePasswords)
+	// Every physical sink session must establish the literal dialect assumed
+	// by convertColIntoSql.
+	assert.Equal(t, map[string]string{"sql_mode": sinkSessionSQLModeExpr}, cfg.Params)
+}
+
+// convertColIntoSql emits backslash-escaped text literals. They round-trip
+// only in the session dialect makeMysqlConfig establishes; under
+// NO_BACKSLASH_ESCAPES the same SQL is rejected or decodes to other bytes.
+func TestConvertColIntoSqlLiteralRequiresBackslashEscapes(t *testing.T) {
+	ctx := context.Background()
+	text := types.T_varchar.ToType()
+	jsonType := types.T_json.ToType()
+
+	parseLiteral := func(sqlMode, sql string) (string, error) {
+		stmt, err := mysqlparser.ParseOneWithSQLMode(ctx, sql, 1, sqlMode)
+		if err != nil {
+			return "", err
+		}
+		sel, ok := stmt.(*tree.Select)
+		require.True(t, ok)
+		clause, ok := sel.Select.(*tree.SelectClause)
+		require.True(t, ok)
+		require.Len(t, clause.Exprs, 1)
+		val, ok := clause.Exprs[0].Expr.(*tree.NumVal)
+		require.True(t, ok)
+		return val.String(), nil
+	}
+
+	type literalCase struct {
+		name  string
+		data  any
+		typ   *types.Type
+		value string
+	}
+	texts := []string{`back\slash`, `a'b`, `path\to\dir 'q' 中文`, `\'`, `trailing\`}
+	cases := make([]literalCase, 0, len(texts)+1)
+	for _, v := range texts {
+		cases = append(cases, literalCase{name: "text " + v, data: []byte(v), typ: &text, value: v})
+	}
+	bj, err := types.ParseStringToByteJson(`{"k": "x\"y\\z'w"}`)
+	require.NoError(t, err)
+	cases = append(cases, literalCase{name: "json", data: bj, typ: &jsonType, value: bj.String()})
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf, err := convertColIntoSql(ctx, tc.data, tc.typ, []byte("SELECT "))
+			require.NoError(t, err)
+
+			got, err := parseLiteral("", string(buf))
+			require.NoError(t, err)
+			require.Equal(t, tc.value, got)
+
+			got, err = parseLiteral("NO_BACKSLASH_ESCAPES", string(buf))
+			require.True(t, err != nil || got != tc.value,
+				"literal unexpectedly round-trips under NO_BACKSLASH_ESCAPES: %s", buf)
+		})
+	}
+}
+
+func TestConvertColIntoSqlBitLiteralIndependentOfSQLMode(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name  string
+		value uint64
+		width int32
+		want  string
+	}{
+		{name: "bit8_backslash", value: 0x5c, width: 8, want: "0x5c"},
+		{name: "bit8_quote", value: 0x27, width: 8, want: "0x27"},
+		{name: "bit16_backslash_n", value: 0x5c6e, width: 16, want: "0x5c6e"},
+		{name: "bit16_zero", value: 0x0000, width: 16, want: "0x0000"},
+		{name: "bit64_mixed", value: 0x5c27000affffffff, width: 64, want: "0x5c27000affffffff"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := types.Type{Oid: types.T_bit, Width: tc.width}
+			buf, err := convertColIntoSql(ctx, tc.value, &typ, []byte("SELECT "))
+			require.NoError(t, err)
+
+			for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+				stmt, parseErr := mysqlparser.ParseOneWithSQLMode(ctx, string(buf), 1, mode)
+				require.NoError(t, parseErr, "sql_mode=%q sql=%s", mode, buf)
+				sel, ok := stmt.(*tree.Select)
+				require.True(t, ok)
+				clause, ok := sel.Select.(*tree.SelectClause)
+				require.True(t, ok)
+				require.Len(t, clause.Exprs, 1)
+				val, ok := clause.Exprs[0].Expr.(*tree.NumVal)
+				require.True(t, ok)
+				require.Equal(t, tree.P_hexnum, val.ValType)
+				require.Equal(t, tc.want, val.String())
+			}
+		})
+	}
 }
 
 func Test_tryConn(t *testing.T) {
@@ -1127,7 +1277,7 @@ func Test_narrowVectorCdcRoundTrip(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			vec := vector.NewVec(c.typ)
+			vec := vector.NewVec(c.typ, mp)
 			require.NoError(t, vector.AppendBytes(vec, c.payload, false, mp))
 			defer vec.Free(mp)
 

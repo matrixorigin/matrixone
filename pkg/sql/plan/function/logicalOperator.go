@@ -20,17 +20,17 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func xorFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, result, proc, length, func(v1, v2 bool) bool { return v1 != v2 }, selectList)
+func xorFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, result, proc, length, func(v1, v2 bool) bool { return v1 != v2 })
 }
 
-func notFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func notFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixed[bool, bool](parameters, result, proc, length, func(v bool) bool {
 		return !v
-	}, selectList)
+	})
 }
 
-func opMultiAnd(params []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func opMultiAnd(params []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rsVec := vector.MustFunctionResult[bool](result).GetResultVector()
 	rsArr := vector.MustFixedColWithTypeCheck[bool](rsVec)
 
@@ -39,14 +39,14 @@ func opMultiAnd(params []*vector.Vector, result vector.FunctionResultWrapper, _ 
 		for i := 0; i < length; i++ {
 			rsArr[i] = false
 		}
-		nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
+		rsVec.GetNulls().AddRange(0, uint64(length))
 	} else if params[0].IsConst() {
 		for i := 0; i < length; i++ {
 			rsArr[i] = arr0[0]
 		}
 	} else {
 		copy(rsArr, arr0)
-		nulls.Set(rsVec.GetNulls(), params[0].GetNulls())
+		rsVec.GetNulls().Or(params[0].GetNulls())
 	}
 
 	for idx := 1; idx < len(params); idx++ {
@@ -98,7 +98,7 @@ func opMultiAnd(params []*vector.Vector, result vector.FunctionResultWrapper, _ 
 	return nil
 }
 
-func opMultiOr(params []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func opMultiOr(params []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rsVec := vector.MustFunctionResult[bool](result).GetResultVector()
 	rsArr := vector.MustFixedColWithTypeCheck[bool](rsVec)
 
@@ -107,14 +107,14 @@ func opMultiOr(params []*vector.Vector, result vector.FunctionResultWrapper, _ *
 		for i := 0; i < length; i++ {
 			rsArr[i] = false
 		}
-		nulls.AddRange(rsVec.GetNulls(), 0, uint64(length))
+		rsVec.GetNulls().AddRange(0, uint64(length))
 	} else if params[0].IsConst() {
 		for i := 0; i < length; i++ {
 			rsArr[i] = arr0[0]
 		}
 	} else {
 		copy(rsArr, arr0)
-		nulls.Set(rsVec.GetNulls(), params[0].GetNulls())
+		rsVec.GetNulls().Or(params[0].GetNulls())
 	}
 
 	for idx := 1; idx < len(params); idx++ {

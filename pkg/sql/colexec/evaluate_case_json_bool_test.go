@@ -17,6 +17,7 @@ package colexec
 import (
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -34,13 +35,13 @@ type captureSelectExecutor struct {
 	seen   [][]bool
 }
 
-func (c *captureSelectExecutor) Eval(_ *process.Process, _ []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	c.seen = append(c.seen, append([]bool(nil), selectList...))
+func (c *captureSelectExecutor) Eval(_ *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
+	c.seen = append(c.seen, selectionBools(selectList, batches))
 	return c.result, nil
 }
 
-func (c *captureSelectExecutor) EvalWithoutResultReusing(_ *process.Process, _ []*batch.Batch, selectList []bool) (*vector.Vector, error) {
-	c.seen = append(c.seen, append([]bool(nil), selectList...))
+func (c *captureSelectExecutor) EvalWithoutResultReusing(_ *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap) (*vector.Vector, error) {
+	c.seen = append(c.seen, selectionBools(selectList, batches))
 	return c.result, nil
 }
 
@@ -80,11 +81,11 @@ func TestEvalCaseJsonConditionInDomain(t *testing.T) {
 		{name: "sql null selects else", data: encodeJSON(`"1"`), null: true},
 	}
 
-	condVec := vector.NewVec(types.T_json.ToType())
+	condVec := vector.NewVec(types.T_json.ToType(), proc.Mp())
 	defer condVec.Free(proc.Mp())
-	thenVec := vector.NewVec(types.T_int64.ToType())
+	thenVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer thenVec.Free(proc.Mp())
-	elseVec := vector.NewVec(types.T_int64.ToType())
+	elseVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer elseVec.Free(proc.Mp())
 	for i, cond := range conditions {
 		require.NoError(t, vector.AppendBytes(condVec, cond.data, cond.null, proc.Mp()))
@@ -96,11 +97,13 @@ func TestEvalCaseJsonConditionInDomain(t *testing.T) {
 	thenExec := &captureSelectExecutor{result: thenVec}
 	elseExec := &captureSelectExecutor{result: elseVec}
 	expr := &FunctionExpressionExecutor{
+		m:                 proc.Mp(),
 		parameterResults:  make([]*vector.Vector, 3),
 		parameterExecutor: []ExpressionExecutor{condExec, thenExec, elseExec},
 	}
 	expr.fid = function.CASE
 	expr.resultType = types.T_int64.ToType()
+	t.Cleanup(func() { expr.branchRows.Free(); expr.branchScratch.Free() })
 
 	input := batch.NewWithSize(1)
 	t.Cleanup(func() { input.Clean(proc.Mp()) })
@@ -141,13 +144,13 @@ func TestEvalCaseJsonConditionNeverDecodesJsonAsBoolInNativeMode(t *testing.T) {
 		return packed
 	}
 
-	condVec := vector.NewVec(types.T_json.ToType())
+	condVec := vector.NewVec(types.T_json.ToType(), proc.Mp())
 	defer condVec.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(condVec, encodeJSON(`2`), false, proc.Mp()))
-	thenVec := vector.NewVec(types.T_int64.ToType())
+	thenVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer thenVec.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(thenVec, int64(1), false, proc.Mp()))
-	elseVec := vector.NewVec(types.T_int64.ToType())
+	elseVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer elseVec.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(elseVec, int64(0), false, proc.Mp()))
 
@@ -155,11 +158,13 @@ func TestEvalCaseJsonConditionNeverDecodesJsonAsBoolInNativeMode(t *testing.T) {
 	thenExec := &captureSelectExecutor{result: thenVec}
 	elseExec := &captureSelectExecutor{result: elseVec}
 	expr := &FunctionExpressionExecutor{
+		m:                 proc.Mp(),
 		parameterResults:  make([]*vector.Vector, 3),
 		parameterExecutor: []ExpressionExecutor{condExec, thenExec, elseExec},
 	}
 	expr.fid = function.CASE
 	expr.resultType = types.T_int64.ToType()
+	t.Cleanup(func() { expr.branchRows.Free(); expr.branchScratch.Free() })
 
 	input := batch.NewWithSize(1)
 	t.Cleanup(func() { input.Clean(proc.Mp()) })

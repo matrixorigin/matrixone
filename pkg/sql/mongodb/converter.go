@@ -16,7 +16,6 @@ package mongodb
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/x/bsonx/bsoncore"
@@ -120,14 +120,11 @@ func (c *Converter) Columns() []ColumnMapping {
 	return append([]ColumnMapping(nil), c.columns...)
 }
 
-func (c *Converter) NewBatch() *batch.Batch {
-	attrs := make([]string, len(c.columns))
+func (c *Converter) NewBatch(mp *mpool.MPool) *batch.Batch {
 	bat := batch.NewWithSize(len(c.columns))
 	for i, column := range c.columns {
-		attrs[i] = column.Name
-		bat.Vecs[i] = vector.NewVec(types.New(types.T(column.TypeID), column.Width, column.Scale))
+		bat.Vecs[i] = vector.NewVec(types.New(types.T(column.TypeID), column.Width, column.Scale), mp)
 	}
-	bat.Attrs = attrs
 	return bat
 }
 
@@ -350,26 +347,11 @@ func (c *Converter) appendValue(
 		if !ok {
 			return errConversion
 		}
-		switch target {
-		case types.T_decimal64:
-			v, err := types.ParseDecimal64(text, column.Width, column.Scale)
-			if err != nil {
-				return errConversion
-			}
-			return vector.AppendFixed(vec, v, false, mp)
-		case types.T_decimal128:
-			v, err := types.ParseDecimal128(text, column.Width, column.Scale)
-			if err != nil {
-				return errConversion
-			}
-			return vector.AppendFixed(vec, v, false, mp)
-		default:
-			v, err := types.ParseDecimal256(text, column.Width, column.Scale)
-			if err != nil {
-				return errConversion
-			}
-			return vector.AppendFixed(vec, v, false, mp)
+		v, err := types.ParseValue(types.New(target, column.Width, column.Scale), text, nil)
+		if err != nil {
+			return errConversion
 		}
+		return vector.AppendAny(vec, v, false, mp)
 	case types.T_date, types.T_datetime, types.T_timestamp:
 		millis, ok := value.DateTimeOK()
 		if !ok {

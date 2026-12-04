@@ -44,6 +44,10 @@ func TestSerialEncodedTypeSizeBound(t *testing.T) {
 		{name: "int64", typ: types.T_int64.ToType(), want: 10, supported: true},
 		{name: "uint64", typ: types.T_uint64.ToType(), want: 10, supported: true},
 		{name: "bit", typ: types.T_bit.ToType(), want: 10, supported: true},
+		{name: "bf16", typ: types.T_bf16.ToType(), want: 3, supported: true},
+		{name: "float16", typ: types.T_float16.ToType(), want: 3, supported: true},
+		{name: "float8", typ: types.T_float8.ToType(), want: 2, supported: true},
+		{name: "float4", typ: types.T_float4.ToType(), want: 2, supported: true},
 		{name: "float32", typ: types.T_float32.ToType(), want: 5, supported: true},
 		{name: "float64", typ: types.T_float64.ToType(), want: 9, supported: true},
 		{name: "date", typ: types.T_date.ToType(), want: 6, supported: true},
@@ -75,6 +79,18 @@ func TestSerialEncodedTypeSizeBound(t *testing.T) {
 			supported: true,
 		},
 		{
+			name:      "vecf8 includes the cell header and block scales",
+			typ:       types.New(types.T_array_float8, 33, 0),
+			want:      2*(types.BlockScaledHeaderSize+2+33) + 3,
+			supported: true,
+		},
+		{
+			name:      "vecf4 includes the cell header and block scales",
+			typ:       types.New(types.T_array_float4, 17, 0),
+			want:      2*(types.BlockScaledHeaderSize+2+9) + 3,
+			supported: true,
+		},
+		{
 			name:      "blob hard bound",
 			typ:       types.T_blob.ToType(),
 			want:      2*types.MaxBlobLen + 3,
@@ -101,7 +117,7 @@ func TestSerialEncodedTypeSizeBoundCoversRuntimeValue(t *testing.T) {
 		{
 			name: "maximum int32 encoding",
 			vec: func() *vector.Vector {
-				vec := vector.NewVec(types.T_int32.ToType())
+				vec := vector.NewVec(types.T_int32.ToType(), mp)
 				require.NoError(t, vector.AppendFixed(vec, int32(math.MinInt32), false, mp))
 				return vec
 			}(),
@@ -109,7 +125,7 @@ func TestSerialEncodedTypeSizeBoundCoversRuntimeValue(t *testing.T) {
 		{
 			name: "all bytes escaped",
 			vec: func() *vector.Vector {
-				vec := vector.NewVec(types.New(types.T_varchar, 128, 0))
+				vec := vector.NewVec(types.New(types.T_varchar, 128, 0), mp)
 				require.NoError(t, vector.AppendBytes(vec, make([]byte, 128), false, mp))
 				return vec
 			}(),
@@ -117,7 +133,7 @@ func TestSerialEncodedTypeSizeBoundCoversRuntimeValue(t *testing.T) {
 		{
 			name: "declared width counts multibyte characters",
 			vec: func() *vector.Vector {
-				vec := vector.NewVec(types.New(types.T_varchar, 128, 0))
+				vec := vector.NewVec(types.New(types.T_varchar, 128, 0), mp)
 				require.NoError(t, vector.AppendBytes(
 					vec, []byte(strings.Repeat("𐍈", 128)), false, mp))
 				return vec
@@ -126,7 +142,7 @@ func TestSerialEncodedTypeSizeBoundCoversRuntimeValue(t *testing.T) {
 		{
 			name: "decimal256 encoding",
 			vec: func() *vector.Vector {
-				vec := vector.NewVec(types.New(types.T_decimal256, 65, 2))
+				vec := vector.NewVec(types.New(types.T_decimal256, 65, 2), mp)
 				require.NoError(t, vector.AppendFixed(
 					vec, mustParseDecimal256(t, "123.45", 2), false, mp))
 				return vec
@@ -164,7 +180,7 @@ func TestSerialDecimal256Encoding(t *testing.T) {
 		mustParseDecimal256(t, "-123.45", 2),
 		mustParseDecimal256(t, "678.90", 2),
 	}
-	vec := vector.NewVec(typ)
+	vec := vector.NewVec(typ, mp)
 	defer vec.Free(mp)
 	require.NoError(t, vector.AppendFixedList(vec, values, nil, mp))
 
@@ -197,7 +213,7 @@ func TestSerialDecimal256Encoding(t *testing.T) {
 	}
 
 	t.Run("nulls use both serial contracts", func(t *testing.T) {
-		nullVec := vector.NewVec(typ)
+		nullVec := vector.NewVec(typ, mp)
 		defer nullVec.Free(mp)
 		require.NoError(t, vector.AppendFixedList(
 			nullVec, values, []bool{false, true}, mp))
@@ -215,7 +231,7 @@ func TestSerialDecimal256Encoding(t *testing.T) {
 		require.Equal(t, nullPacker.GetBuf(), fullPackers[1].GetBuf())
 		nullPacker.Close()
 
-		bitmap := nulls.NewWithSize(len(values))
+		bitmap := mustNullsOK(nulls.NewWithSize(len(values), bitmapTestMP))
 		compactPackers := types.NewPackerArray(len(values))
 		defer func() {
 			for _, packer := range compactPackers {

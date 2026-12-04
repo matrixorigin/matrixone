@@ -130,7 +130,9 @@ func (c *cursor) readSource(ctx context.Context) (*pullTask, error) {
 				continue
 			}
 			c.sourcePosition++
+			c.recordInput(b)
 			c.input, c.ownedInput = b, b
+			c.ownedInputMP = edge.source.BatchMP()
 			return nil, nil
 		}
 		c.sourcePending = true

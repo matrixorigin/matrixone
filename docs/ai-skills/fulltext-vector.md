@@ -34,7 +34,7 @@ CREATE INDEX idx USING IVFFLAT ON t(embedding_col) LISTS = 100;
 SELECT * FROM t ORDER BY l2_distance(embedding_col, '[1,2,3]') LIMIT 10;
 ```
 
-## 向量化层（`pkg/vectorize/`）
+## 向量化层（`pkg/sql/plan/function/`）
 
 - 表达式向量化执行
 - 批量向量运算优化

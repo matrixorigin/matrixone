@@ -22,10 +22,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -57,6 +55,12 @@ func (mergeTop *MergeTop) Prepare(proc *process.Process) (err error) {
 		mergeTop.OpAnalyzer = process.NewAnalyzer(mergeTop.GetIdx(), mergeTop.IsFirst, mergeTop.IsLast, "mergetop")
 	} else {
 		mergeTop.OpAnalyzer.Reset()
+	}
+	if err = mergeTop.ctr.ensureBufMP(proc); err != nil {
+		return err
+	}
+	if err = mergeTop.ctr.allocationViews(mergeTop.ctr.bufMP); err != nil {
+		return err
 	}
 	if mergeTop.OrderedStreams {
 		return mergeTop.prepareStream(proc)
@@ -179,7 +183,7 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 		if result.Batch.IsEmpty() {
 			continue
 		}
-		if len(result.Batch.ExtraBuf) != 0 {
+		if len(result.Batch.ExtraBuf()) != 0 {
 			return true, moerr.NewInternalError(proc.Ctx,
 				"merge top build should not have extra buffers")
 		}
@@ -203,7 +207,7 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 			} else {
 				vec, err := ctr.executorsForOrderList[i].EvalWithoutResultReusing(proc, []*batch.Batch{bat}, nil)
 				if err != nil {
-					bat.Clean(proc.Mp())
+					ctr.cleanOwned(proc, bat)
 					return false, err
 				}
 				ctr.poses = append(ctr.poses, int32(len(bat.Vecs)))
@@ -213,55 +217,44 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 		}
 
 		if len(ctr.cmps) == 0 {
-			mp := make(map[int]int, len(ctr.poses))
-			for i, pos := range ctr.poses {
-				mp[int(pos)] = i
-			}
-
 			if ctr.bat == nil {
-				ctr.bat = batch.NewOffHeapWithSize(len(bat.Vecs))
+				retainedMP, err := ctr.retainedMP(proc)
+				if err != nil {
+					ctr.cleanOwned(proc, bat)
+					return false, err
+				}
+				ctr.bat = batch.NewWithSize(len(bat.Vecs))
 				for i, vec := range bat.Vecs {
-					ctr.bat.Vecs[i] = vector.NewOffHeapVecWithType(*vec.GetType())
-				}
-				if ctr.retainedAllocation != nil {
-					if err := ctr.bat.SetAllocationAccount(ctr.retainedAllocation); err != nil {
-						bat.Clean(proc.Mp())
-						ctr.bat.Clean(proc.Mp())
-						ctr.bat = nil
-						return false, err
-					}
+					ctr.bat.Vecs[i] = vector.NewVec(*vec.GetType(), retainedMP)
 				}
 			}
 
-			for i := 0; i < len(bat.Vecs); i++ {
-				var desc, nullsLast bool
-				if pos, ok := mp[i]; ok {
-					desc = ap.Fs[pos].Flag&plan.OrderBySpec_DESC != 0
-					if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-						nullsLast = false
-					} else if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-						nullsLast = true
-					} else {
-						nullsLast = desc
-					}
+			for i, pos := range ctr.poses {
+				desc, nullsLast := colexec.OrderFlags(ap.Fs[i].Flag)
+				cmp, err := vector.NewSQLCompare(*bat.Vecs[pos].GetType(), desc, nullsLast)
+				if err != nil {
+					ctr.cleanOwned(proc, bat)
+					return false, err
 				}
-				ctr.cmps = append(
-					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[i].GetType(), desc, nullsLast),
-				)
+				ctr.cmps = append(ctr.cmps, cmp)
 			}
-
+			ctr.setRetainedKeys()
 		}
+		ctr.setInputKeys(bat)
 
 		if err := ctr.processBatch(ap.ctr.limit, bat, proc); err != nil {
-			bat.Clean(proc.Mp())
+			ctr.cleanOwned(proc, bat)
 			return false, err
 		}
-		bat.Clean(proc.Mp())
+		ctr.cleanOwned(proc, bat)
 	}
 }
 
 func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process.Process) error {
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
 	rowCount := bat.RowCount()
 	processCount := colexec.TopRowsToFill(limit, len(ctr.sels), rowCount)
 
@@ -296,7 +289,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 				0,
 				processCount,
 				nil,
-				proc.Mp(),
+				retainedMP,
 			); err != nil {
 				for i := range checkpoints {
 					err = vector.JoinAppendRollbackError(err, ctr.bat.Vecs[i].RollbackAppend(checkpoints[i], processCount))
@@ -312,7 +305,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -321,14 +314,11 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 	}
 
 	// bat is still have items
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
-	}
 	for i, j := processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
-			for _, cmp := range ctr.cmps {
-				if err := cmp.Copy(1, 0, rowIdx, ctr.sels[0], proc); err != nil {
+		if ctr.cmps.Compare(ctr.inputKeys, rowIdx, ctr.retainedKeys, ctr.sels[0]) < 0 {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -340,21 +330,22 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 
 func (ctr *container) eval(limit uint64, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
 	if uint64(len(ctr.sels)) < limit {
-		ctr.sort()
-	}
-	for i, cmp := range ctr.cmps {
-		ctr.bat.Vecs[i] = cmp.Vector()
+		heap.Init(ctr)
 	}
 	ordered := ctr.sels[:len(ctr.sels)]
 	for range len(ordered) {
 		heap.Pop(ctr)
 	}
 	ctr.sels = ordered
-	if err := ctr.bat.Shuffle(ctr.sels, proc.Mp()); err != nil {
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
+	if err := ctr.bat.Permute(ctr.sels, retainedMP); err != nil {
 		return err
 	}
 	for i := ctr.n; i < len(ctr.bat.Vecs); i++ {
-		ctr.bat.Vecs[i].Free(proc.Mp())
+		ctr.bat.Vecs[i].Free(ctr.ownPool(proc, ctr.bat.Vecs[i]))
 	}
 	ctr.bat.Vecs = ctr.bat.Vecs[:ctr.n]
 	result.Batch = ctr.bat
@@ -364,26 +355,18 @@ func (ctr *container) eval(limit uint64, proc *process.Process, analyzer process
 func cloneMergeTopBatch(
 	proc *process.Process,
 	source *batch.Batch,
-	selection *vector.AllocationAccountSelection,
+	view *mpool.MPool,
 ) (*batch.Batch, error) {
-	if selection == nil {
+	if view == nil {
 		return source.Dup(proc.Mp())
 	}
-	destination, err := proc.NewBatchFromSrcWithAllocation(source, 0, selection)
+	destination, err := proc.NewBatchFromSrcWithAllocation(source, 0, view)
 	if err != nil {
 		return nil, err
 	}
-	if err = source.CloneTo(destination, proc.Mp()); err != nil {
-		destination.Clean(proc.Mp())
+	if err = source.CloneTo(destination, view); err != nil {
+		destination.Clean(view)
 		return nil, err
 	}
 	return destination, nil
-}
-
-// do sort work for heap, and result order will be set in container.sels
-func (ctr *container) sort() {
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
-	heap.Init(ctr)
 }

@@ -25,12 +25,11 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -41,7 +40,7 @@ func init() {
 
 func mockTxn() *txnbase.Txn {
 	txn := new(txnbase.Txn)
-	txn.TxnCtx = txnbase.NewTxnCtx(common.NewTxnIDAllocator().Alloc(), types.NextGlobalTsForTest(), types.TS{})
+	txn.TxnCtx = txnbase.NewTxnCtx(txnbase.NewTxnID(), types.NextGlobalTsForTest(), types.TS{})
 	return txn
 }
 
@@ -244,13 +243,13 @@ func (n *AppendMVCCHandle) GetAppendNodeByRowLocked(row uint32) (an *AppendNode)
 	return nil
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionByTSLocked(ts types.TS) index.RowSelection {
+func (n *AppendMVCCHandle) GetRowSelectionByTSLocked(ts types.TS) RowSelection {
 	selection := n.GetRowSelectionInRangeLocked(types.TS{}, ts)
 	selection.MakePrefix()
 	return selection
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (selection RowSelection) {
 	for _, node := range n.rows {
 		if in, _ := node.PreparedIn(start, end); in {
 			selection.AddRange(node.startRow, node.maxRow)
@@ -259,7 +258,7 @@ func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (se
 	return
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection RowSelection) {
 	n.RLock()
 	defer n.RUnlock()
 	return n.GetRowSelectionAfterLocked(start, end)
@@ -268,7 +267,7 @@ func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection 
 // GetRowSelectionAfterLocked selects prepared nodes in (start, end]. The
 // caller must hold the object's MVCC read lock; PrepareCommit and row-range
 // extensions mutate these nodes under its write lock.
-func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (selection RowSelection) {
 	if end.LE(&start) {
 		return
 	}
@@ -284,7 +283,21 @@ func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (sele
 // holds the MVCC read lock, which is temporarily released for transaction waits.
 func (n *AppendMVCCHandle) CollectAppendLocked(
 	start, end types.TS, mp *mpool.MPool,
-) (selection index.RowSelection, commitTSVec, abortVec containers.Vector) {
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
+	return n.collectAppendLocked(start, end, false, mp)
+}
+
+// CollectAppendSnapshotLocked keeps the old object's physical offsets. Slots
+// without a selected append node must stay invisible in the persisted prefix.
+func (n *AppendMVCCHandle) CollectAppendSnapshotLocked(
+	end types.TS, mp *mpool.MPool,
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
+	return n.collectAppendLocked(types.TS{}, end, true, mp)
+}
+
+func (n *AppendMVCCHandle) collectAppendLocked(
+	start, end types.TS, preserveOffsets bool, mp *mpool.MPool,
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
 	if end.LT(&start) {
 		return
 	}
@@ -335,19 +348,31 @@ func (n *AppendMVCCHandle) CollectAppendLocked(
 	if !dense {
 		first, rest, dense = n.rangeIndex.selectNodes(start, end, max(16, len(n.rows)/8))
 	}
+	// appendRows appends n rows of (ts, aborted).
+	appendRows := func(ts types.TS, aborted bool, n int) error {
+		if n <= 0 {
+			return nil
+		}
+		if err := vector.AppendMultiFixed(commitTSVec, ts, false, n, commitTSVec.MPool()); err != nil {
+			return err
+		}
+		return vector.AppendMultiFixed(abortVec, aborted, false, n, abortVec.MPool())
+	}
 	emit := func(node *AppendNode) {
-		if node.startRow >= node.maxRow {
+		if err != nil || node.startRow >= node.maxRow {
 			return
 		}
 		if commitTSVec == nil {
-			commitTSVec = containers.MakeVector(types.T_TS.ToType(), mp)
-			abortVec = containers.MakeVector(types.T_bool.ToType(), mp)
+			commitTSVec = vector.NewVec(types.T_TS.ToType(), mp)
+			abortVec = vector.NewVec(types.T_bool.ToType(), mp)
+		}
+		if preserveOffsets && selection.MaxRow < node.startRow {
+			if err = appendRows(txnif.UncommitTS, true, int(node.startRow-selection.MaxRow)); err != nil {
+				return
+			}
 		}
 		selection.AddRange(node.startRow, node.maxRow)
-		for row := node.startRow; row < node.maxRow; row++ {
-			commitTSVec.Append(node.GetCommitTS(), false)
-			abortVec.Append(node.IsAborted(), false)
-		}
+		err = appendRows(node.GetCommitTS(), node.IsAborted(), int(node.maxRow-node.startRow))
 	}
 	if dense {
 		// Sorting most of the history is more expensive than one row-order pass.
@@ -375,10 +400,23 @@ func (n *AppendMVCCHandle) CollectAppendLocked(
 			emit(node)
 		}
 	}
+	if err != nil {
+		selection.Release()
+		selection = RowSelection{}
+		vector.ReleaseVector(commitTSVec)
+		vector.ReleaseVector(abortVec)
+		commitTSVec, abortVec = nil, nil
+	}
 	return
 }
 
-func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec containers.Vector, maxrow uint32, mp *mpool.MPool) {
+func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec *vector.Vector, maxrow uint32, mp *mpool.MPool) error {
+	appendTS := func(ts types.TS, from, to uint32) error {
+		if from >= to {
+			return nil
+		}
+		return vector.AppendMultiFixed(commitTSVec, ts, false, int(to-from), commitTSVec.MPool())
+	}
 	var cursor uint32
 	for _, node := range n.rows {
 		if node.startRow >= maxrow {
@@ -388,34 +426,17 @@ func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec containers.Vector
 		// fails queue dedup before an AppendNode owns that physical range. Keep
 		// the commit-TS vector aligned with physical row offsets; scan selection
 		// holes delete these placeholder rows before they become visible.
-		for cursor < node.startRow {
-			commitTSVec.Append(txnif.UncommitTS, false)
-			cursor++
+		if err := appendTS(txnif.UncommitTS, cursor, node.startRow); err != nil {
+			return err
 		}
+		cursor = max(cursor, node.startRow)
 		end := min(node.maxRow, maxrow)
-		for cursor < end {
-			commitTSVec.Append(node.GetCommitTS(), false)
-			cursor++
+		if err := appendTS(node.GetCommitTS(), cursor, end); err != nil {
+			return err
 		}
+		cursor = max(cursor, end)
 	}
-	for cursor < maxrow {
-		commitTSVec.Append(txnif.UncommitTS, false)
-		cursor++
-	}
-}
-
-func (n *AppendMVCCHandle) GetCommitTSVecInRange(start, end types.TS, mp *mpool.MPool) containers.Vector {
-	n.RLock()
-	defer n.RUnlock()
-	commitTSVec := containers.MakeVector(types.T_TS.ToType(), mp)
-	for _, node := range n.rows {
-		if in, _ := node.PreparedIn(start, end); in {
-			for i := 0; i < int(node.maxRow-node.startRow); i++ {
-				commitTSVec.Append(node.GetCommitTS(), false)
-			}
-		}
-	}
-	return commitTSVec
+	return appendTS(txnif.UncommitTS, cursor, maxrow)
 }
 
 // it is used to get the visible max row for a txn
@@ -426,7 +447,7 @@ func (n *AppendMVCCHandle) GetCommitTSVecInRange(start, end types.TS, mp *mpool.
 func (n *AppendMVCCHandle) GetVisibleRowLocked(
 	ctx context.Context,
 	txn txnif.TxnReader,
-) (selection index.RowSelection, visible bool, err error) {
+) (selection RowSelection, visible bool, err error) {
 	txnToWait := make([]txnif.TxnReader, 0)
 	for _, an := range n.rows {
 		if !an.IsSameTxn(txn) {
@@ -627,6 +648,6 @@ func (n *AppendMVCCHandle) GetTotalRow() uint32 {
 	return n.rows[len(n.rows)-1].maxRow
 }
 
-func (n *AppendMVCCHandle) GetID() *common.ID {
+func (n *AppendMVCCHandle) GetID() *model.ID {
 	return n.meta.AsCommonID()
 }

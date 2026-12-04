@@ -15,7 +15,6 @@
 package compile
 
 import (
-	"encoding/json"
 	"os"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +56,7 @@ func floatResolver(t testing.TB, source *planpb.TableDef) func() (*planpb.TableD
 	db.EXPECT().Relation(gomock.Any(), "t", nil).Return(relation, nil).AnyTimes()
 	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(db, nil).AnyTimes()
 	c := &compilerContext{ctx: proc.Ctx, defaultDB: "db", engine: eng, proc: proc}
-	return func() (*planpb.TableDef, error) { _, def, err := c.Resolve("db", "t", nil); return def, err }
+	return func() (*planpb.TableDef, error) { _, def, err := c.Resolve("db", "t", nil, nil); return def, err }
 }
 
 func TestLegacyFloatResolverRepeatedCatalog(t *testing.T) {

@@ -29,10 +29,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 )
@@ -48,7 +46,7 @@ func MergeCheckpoint(
 	pool *mpool.MPool,
 	fs fileservice.FileService,
 ) (deleteFiles, newFiles []string, checkpointEntry *checkpoint.CheckpointEntry, ckpData *batch.Batch, err error) {
-	ckpData = ckputil.NewObjectListBatch()
+	ckpData = ckputil.NewObjectListBatch(pool)
 	datas := make([]*logtail.CKPReader, 0)
 	deleteFiles = make([]string, 0)
 	for _, ckpEntry := range ckpEntries {
@@ -132,7 +130,7 @@ func MergeCheckpoint(
 		if objectBatch, err = data.GetCheckpointData(ctx); err != nil {
 			return
 		}
-		defer objectBatch.Clean(common.CheckpointAllocator)
+		defer objectBatch.Clean(engine.CheckpointAllocator)
 		statsVec := objectBatch.Vecs[ckputil.TableObjectsAttr_ID_Idx]
 		bf.Test(statsVec,
 			func(exists bool, i int) {
@@ -156,25 +154,35 @@ func MergeCheckpoint(
 	}
 
 	newFiles = append(newFiles, files...)
-	bat := makeBatchFromSchema(checkpoint.CheckpointSchema)
+	bat := checkpoint.NewMetadataBatch()
 	var cptLocation objectio.LocationSlice
-	bat.GetVectorByName(checkpoint.CheckpointAttr_StartTS).Append(ckpEntries[0].GetStart(), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_EndTS).Append(*end, false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_MetaLocation).Append([]byte(location), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_EntryType).Append(false, false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_Version).Append(logtail.CheckpointCurrentVersion, false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_AllLocations).Append([]byte(location), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_CheckpointLSN).Append(uint64(0), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_TruncateLSN).Append(uint64(0), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_Type).Append(int8(checkpoint.ET_Compacted), false)
-	bat.GetVectorByName(checkpoint.CheckpointAttr_TableIDLocation).Append([]byte(cptLocation), false)
 	defer bat.Close()
+	for _, col := range []struct {
+		attr string
+		val  any
+	}{
+		{checkpoint.CheckpointAttr_StartTS, ckpEntries[0].GetStart()},
+		{checkpoint.CheckpointAttr_EndTS, *end},
+		{checkpoint.CheckpointAttr_MetaLocation, []byte(location)},
+		{checkpoint.CheckpointAttr_EntryType, false},
+		{checkpoint.CheckpointAttr_Version, logtail.CheckpointCurrentVersion},
+		{checkpoint.CheckpointAttr_AllLocations, []byte(location)},
+		{checkpoint.CheckpointAttr_CheckpointLSN, uint64(0)},
+		{checkpoint.CheckpointAttr_TruncateLSN, uint64(0)},
+		{checkpoint.CheckpointAttr_Type, int8(checkpoint.ET_Compacted)},
+		{checkpoint.CheckpointAttr_TableIDLocation, []byte(cptLocation)},
+	} {
+		vec := checkpoint.MetadataVector(bat, col.attr)
+		if err = vector.AppendAny(vec, col.val, false, vec.MPool()); err != nil {
+			return
+		}
+	}
 	name := ioutil.EncodeCompactCKPMetadataFullName(ckpEntries[0].GetStart(), *end)
 	writer, err := objectio.NewObjectWriterSpecial(objectio.WriterCheckpoint, name, fs)
 	if err != nil {
 		return
 	}
-	if _, err = writer.Write(containers.ToCNBatch(bat)); err != nil {
+	if _, err = writer.Write(bat.AsBatch()); err != nil {
 		return
 	}
 
@@ -192,20 +200,6 @@ func MergeCheckpoint(
 	checkpointEntry.SetVersion(logtail.CheckpointCurrentVersion)
 	newFiles = append(newFiles, name)
 	return
-}
-
-func makeBatchFromSchema(schema *catalog.Schema) *containers.Batch {
-	bat := containers.NewBatch()
-	// Types() is not used, then empty schema can also be handled here
-	typs := schema.AllTypes()
-	attrs := schema.AllNames()
-	for i, attr := range attrs {
-		if attr == catalog.PhyAddrColumnName {
-			continue
-		}
-		bat.AddVector(attr, containers.MakeVector(typs[i], common.CheckpointAllocator))
-	}
-	return bat
 }
 
 func appendValToBatchForObjectListBatch(src, dst *batch.Batch, row int, mp *mpool.MPool) {
@@ -238,7 +232,7 @@ func getCheckpointLocation(
 	reader := logtail.NewCKPReader(
 		checkpoint.GetVersion(),
 		checkpoint.GetLocation(),
-		common.CheckpointAllocator,
+		engine.CheckpointAllocator,
 		service,
 	)
 	if err := reader.ReadMeta(ctx); err != nil {

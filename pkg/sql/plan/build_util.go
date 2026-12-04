@@ -134,6 +134,23 @@ func GetFunctionArgTypeStrFromAst(arg tree.FunctionArg) (string, error) {
 	return GetFunctionTypeStrFromAst(argDecl.Type)
 }
 
+// GetFunctionTypeFromAst retains the full type attributes needed by external
+// routine ABIs. GetFunctionTypeStrFromAst intentionally returns only the
+// logical catalog name for legacy UDF overload identity.
+func GetFunctionTypeFromAst(typRef tree.ResolvableTypeReference) (types.Type, error) {
+	typ, err := getTypeFromAst(moerr.Context(), typRef)
+	if err != nil {
+		return types.Type{}, err
+	}
+	// The external routine descriptor has no numeric-attribute channel. Reject
+	// attributed DECIMAL declarations before narrowing to types.Type, whose
+	// native layout deliberately does not carry these plan-side flags.
+	if typ.NumericAttributes != 0 {
+		return types.Type{}, moerr.NewNotSupportedNoCtx("Python UDF does not support attributed DECIMAL declarations")
+	}
+	return types.NewWithCharset(types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset)), nil
+}
+
 func GetFunctionTypeStrFromAst(typRef tree.ResolvableTypeReference) (string, error) {
 	typ, err := getTypeFromAst(moerr.Context(), typRef)
 	if err != nil {
@@ -176,6 +193,24 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 	return ret, nil
 }
 
+// rawEnumDomainKey marks a replayed ENUM declaration whose labels must be kept
+// exactly as stored rather than normalized as a new declaration.
+type rawEnumDomainKey struct{}
+
+// replayedEnumDomainUnchanged reports whether column re-declares, during
+// persisted DDL replay, the exact ENUM domain its source column already stores.
+func replayedEnumDomainUnchanged(column *tree.ColumnTableDef, astType *tree.T, replay *persistedDDLReplay) bool {
+	if replay == nil || astType == nil ||
+		defines.MysqlType(astType.InternalType.Oid) != defines.MYSQL_TYPE_ENUM {
+		return false
+	}
+	preserved := replay.columns[strings.ToLower(column.Name.ColName())]
+	if preserved == nil || preserved.columnType.Id != int32(types.T_enum) {
+		return false
+	}
+	return preserved.columnType.Enumvalues == strings.Join(astType.InternalType.EnumValues, ",")
+}
+
 // getColumnTypeFromAst resolves a DDL declaration before applying its charset's
 // byte budget. Expression and CAST types deliberately keep their wider domain.
 func getColumnTypeFromAst(
@@ -196,7 +231,15 @@ func getColumnTypeFromAst(
 		bounded.InternalType.DisplayWith = types.MaxVarcharLen
 		parseType = &bounded
 	}
-	typ, err := getTypeFromAst(ctx, parseType)
+	typCtx := ctx
+	if replayedEnumDomainUnchanged(column, astType, replay) {
+		// LIKE/CLONE/COPY replay of an existing column renders its stored labels
+		// verbatim. Keep that authoritative domain and its ordinals instead of
+		// applying the CREATE-time trimming, which can reject or renumber
+		// definitions stored before trimming existed (e.g. ENUM(' ','red','')).
+		typCtx = context.WithValue(ctx, rawEnumDomainKey{}, true)
+	}
+	typ, err := getTypeFromAst(typCtx, parseType)
 	if err != nil {
 		return plan.Type{}, err
 	}
@@ -478,7 +521,14 @@ func getTypeFromAstWithoutCharset(ctx context.Context, typ tree.ResolvableTypeRe
 				return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
 			}
 
-			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
+			if raw, _ := ctx.Value(rawEnumDomainKey{}).(bool); raw {
+				return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(n.InternalType.EnumValues, ",")}, nil
+			}
+			enumValues, err := types.NormalizeEnumValues(ctx, n.InternalType.EnumValues)
+			if err != nil {
+				return plan.Type{}, err
+			}
+			return plan.Type{Id: int32(types.T_enum), Enumvalues: strings.Join(enumValues, ",")}, nil
 		case defines.MYSQL_TYPE_SET:
 			setValues, err := types.EncodeSetValues(n.InternalType.EnumValues)
 			if err != nil {
@@ -934,7 +984,22 @@ func buildDefaultExprWithColumns(
 	typ plan.Type,
 	proc *process.Process,
 	columns []*ColDef,
+	sources ...*ColDef,
 ) (*plan.Default, error) {
+	if source := crc32SourceColumn(sources); source != nil && preserveCRC32Default(source.Default) {
+		value := *source.Default
+		value.Expr = DeepCopyExpr(value.Expr)
+		// A retained DEFAULT may hash a referenced column. Its bound ColRef
+		// types must still describe that column, or COPY would publish a
+		// legacy CRC32 overload against a converted input representation.
+		if err := validateLegacyCRC32ExprInputs(bindCtx, value.Expr, columns, "default expression"); err != nil {
+			return nil, err
+		}
+		if err := RequirePersistedIPFunctionProtocolForAuthoring(proc.Ctx, proc, value.Expr); err != nil {
+			return nil, err
+		}
+		return &value, nil
+	}
 	return buildDefaultExprWithColumnsObserved(bindCtx, col, typ, proc, columns, defaultExprForDDL, nil)
 }
 
@@ -952,6 +1017,24 @@ const (
 	defaultExprForPersistedLegacyZero
 )
 
+// buildDefaultExprWithColumnsObserved binds one default through the purpose's
+// owning chain, and first discriminates the two producers of a persisted
+// parenthesized signed plain-decimal origin into CHAR/VARCHAR: an older tree
+// admitted the expression default and stored its historical fold (DEFAULT
+// (-0.25) into VARCHAR(1) stores '0'; that expression owner keeps admitting
+// it), while this tree authored the bare literal whose origin formatter
+// parenthesizes the stored text ('-1.25' as '(-1.25)')). The stored value is
+// the producer's witness: the historical expression binding is reproduced
+// first, and only its inner conversion failure (bad value / out of range,
+// raised at any stage of the chain, including constant folding) falls back
+// to this tree's numeric-domain rebinding. When BOTH producers bind legally —
+// a leading-zero raw text folds to its destination-truncated width with no
+// error while this tree stored the normalized number — a first success
+// cannot decide, so both witnesses are compared against the reader's real
+// stored payload with the same expression equality the dump verifier uses,
+// and the matching one wins; without a stored witness the reader keeps the
+// historical order. A mismatched or tampered stored payload keeps failing
+// the caller's comparison either way.
 func buildDefaultExprWithColumnsObserved(
 	bindCtx context.Context,
 	col *tree.ColumnTableDef,
@@ -960,6 +1043,80 @@ func buildDefaultExprWithColumnsObserved(
 	columns []*ColDef,
 	purpose defaultExprBindingPurpose,
 	observe func(source, assigned *plan.Expr),
+) (*plan.Default, error) {
+	if purpose != defaultExprForDDL {
+		var originExpr tree.Expr
+		for _, attr := range col.Attributes {
+			if attrDefault, ok := attr.(*tree.AttributeDefault); ok {
+				originExpr = attrDefault.Expr
+				break
+			}
+		}
+		if _, isParenthesized := originExpr.(*tree.ParenExpr); isParenthesized &&
+			bareSignedDecimalCharFamilyDefault(typ, unwrapParenExpr(originExpr)) {
+			legacy, legacyErr := buildDefaultExprWithColumnsForceDomain(
+				bindCtx, col, typ, proc, columns, purpose, observe, false)
+			if legacyErr != nil {
+				if moerr.IsMoErrCode(legacyErr, moerr.ErrInvalidArg) ||
+					moerr.IsMoErrCode(legacyErr, moerr.ErrOutOfRange) {
+					return buildDefaultExprWithColumnsForceDomain(
+						bindCtx, col, typ, proc, columns, purpose, observe, true)
+				}
+				return nil, legacyErr
+			}
+			// Both legal producers of this shape bind without an error and
+			// fold differently: the historical destination cast truncates a
+			// leading-zero raw text to the column width and folds the
+			// integer remainder ('(-000001.25)' into VARCHAR(5) folds '0'),
+			// while this tree stores the normalized value ('-1.25'). Route
+			// both witnesses through the real stored-expression comparison
+			// and return the matching one; the caller re-verifies it.
+			numeric, numericErr := buildDefaultExprWithColumnsForceDomain(
+				bindCtx, col, typ, proc, columns, purpose, observe, true)
+			if numericErr == nil && !sameTableDumpBoundExpression(legacy.Expr, numeric.Expr) {
+				if stored := persistedStoredDefaultExpr(col, columns); stored != nil &&
+					!sameTableDumpBoundExpression(legacy.Expr, stored) {
+					return numeric, nil
+				}
+			}
+			return legacy, nil
+		}
+	}
+	return buildDefaultExprWithColumnsForceDomain(bindCtx, col, typ, proc, columns, purpose, observe, false)
+}
+
+// persistedStoredDefaultExpr returns the catalog-stored default expression
+// of the named column for the persisted reading owners; exactly this payload
+// is the witness that discriminates the two legal producers of a
+// parenthesized signed-decimal origin.
+func persistedStoredDefaultExpr(col *tree.ColumnTableDef, columns []*ColDef) *plan.Expr {
+	if columns == nil {
+		return nil
+	}
+	name := col.Name.ColNameOrigin()
+	for _, column := range columns {
+		if column != nil && column.Default != nil && column.Default.Expr != nil &&
+			column.Name == name {
+			return column.Default.Expr
+		}
+	}
+	return nil
+}
+
+// buildDefaultExprWithColumnsForceDomain is the single-chain binder behind
+// buildDefaultExprWithColumnsObserved. With signedDecimalLiteralDomain the
+// bare signed-decimal shape takes the numeric literal domain regardless of the
+// parenthesized expression form; every other purpose keeps the chain that the
+// existing owner verdicts already describe.
+func buildDefaultExprWithColumnsForceDomain(
+	bindCtx context.Context,
+	col *tree.ColumnTableDef,
+	typ plan.Type,
+	proc *process.Process,
+	columns []*ColDef,
+	purpose defaultExprBindingPurpose,
+	observe func(source, assigned *plan.Expr),
+	signedDecimalLiteralDomain bool,
 ) (*plan.Default, error) {
 	nullAbility := true
 	var expr tree.Expr = nil
@@ -1015,9 +1172,44 @@ func buildDefaultExprWithColumnsObserved(
 	if isAttributedDecimalPlanType(typ) {
 		binder.baseBinder.suppressDefaultValueBindType = true
 	}
+	// A bare signed plain-decimal literal into CHAR/VARCHAR must bind its
+	// magnitude in the numeric domain before the sign is applied. With the
+	// narrow destination type driving the literal bind, the magnitude first
+	// becomes destination text and unary_minus then parses that text as an
+	// integer, so pristine main rejects a fitting v varchar(5) DEFAULT -1.25
+	// with "invalid argument cast to int, bad value 1.25". The assignment
+	// cast and the new-DDL width admission below judge the converted value.
+	// Only the bare literal authored as new DDL is rebound: a parenthesized
+	// DEFAULT (-1.25) is an expression default whose existing owner and raw
+	// error classification stay untouched (E1). For a persisted
+	// parenthesized origin the wrapper above owns the producer
+	// discrimination: this chain binds exactly the semantics it is asked
+	// for — the historical expression owner with no suppression, or the
+	// forced numeric-domain literal rebinding — because the historical
+	// expression chain can fail late, during constant folding.
+	suppressSignedDecimalLiteralDomain := bareSignedDecimalCharFamilyDefault(typ, semanticExpr) &&
+		(purpose != defaultExprForDDL || !isExpressionDefault)
+	if bareSignedDecimalCharFamilyDefault(typ, semanticExpr) &&
+		purpose != defaultExprForDDL && isExpressionDefault {
+		suppressSignedDecimalLiteralDomain = signedDecimalLiteralDomain
+	}
+	if suppressSignedDecimalLiteralDomain {
+		binder.baseBinder.suppressDefaultValueBindType = true
+	}
 	planExpr, err := binder.bindPersistedExpr(semanticExpr, 0, false)
 	if err != nil {
+		if isNewDDLLiteralDefaultConversionError(purpose, semanticExpr, isExpressionDefault, err) {
+			return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+		}
 		return nil, err
+	}
+	// New DDL width admission (#31860): a CHAR/VARCHAR destination must not
+	// silently truncate its stored default away from the numeric literal's
+	// converted value. Persisted verification keeps reading historical
+	// defaults exactly as the catalog stored them.
+	if purpose == defaultExprForDDL &&
+		newDDLNumericLiteralDefaultExceedsCharWidth(bindCtx, proc, typ, semanticExpr, isExpressionDefault) {
+		return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
 	}
 	if zeroValue, ok := zeroTemporalDefaultLiteral(semanticExpr, typ); ok && purpose != defaultExprForPersistedLegacyZero {
 		planExpr = makePlan2StringConstExprWithType(zeroValue)
@@ -1063,7 +1255,7 @@ func buildDefaultExprWithColumnsObserved(
 	}
 
 	// try to calculate default value, return err if fails
-	newExpr, err := ConstantFold(batch.EmptyForConstFoldBatch, DeepCopyExpr(defaultExpr), proc, false, true)
+	newExpr, err := foldBoundConstant(bindCtx, DeepCopyExpr(defaultExpr), proc)
 	// cast_assign remains an executable expression because its behavior depends
 	// on sql_mode, so function.IsConstant rejects the outer function. Validate when
 	// its source value is constant, without eagerly evaluating volatile defaults.
@@ -1075,6 +1267,7 @@ func buildDefaultExprWithColumnsObserved(
 	}
 	if constantMediumIntDefault {
 		cast := newExpr.GetF()
+		proc := processForBoundExpr(bindCtx, cast.Args[0], proc)
 		strictExpr, strictErr := forceAssignmentCastExprWithName(
 			bindCtx, cast.Args[0], typ, "cast_strict")
 		if strictErr != nil {
@@ -1088,6 +1281,9 @@ func buildDefaultExprWithColumnsObserved(
 	}
 	if err != nil {
 		if constantMediumIntDefault && moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
+		}
+		if isNewDDLLiteralDefaultConversionError(purpose, semanticExpr, isExpressionDefault, err) {
 			return nil, moerr.NewErrInvalidDefault(bindCtx, colNameOrigin)
 		}
 		return nil, mapDDLAssignmentCastError(bindCtx, typ, colNameOrigin, err)
@@ -1123,10 +1319,37 @@ func buildDefaultExprWithColumnsObserved(
 
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
 	fmtCtx.PrintExpr(originExpr, originExpr, false)
+	originString := fmtCtx.String()
+	if !isExpressionDefault && bareSignedDecimalCharFamilyDefault(typ, semanticExpr) {
+		// An authored bare signed plain-decimal into CHAR/VARCHAR must keep
+		// its bare origin. Every consumer — the catalog rebind that
+		// re-evaluates defaults on INSERT, the ALTER column round-trip and
+		// the table-dump analysis — reparses the origin string, and a
+		// formatter-inserted pair of parentheses there silently reclassifies
+		// this tree's literal default as an older era's expression default
+		// on every one of those paths (a leading-zero literal would be
+		// folded back to its truncated text '0' instead of the stored
+		// normalized value). Legacy catalogs keep their historical
+		// parenthesized origins; the persisted reading above keeps
+		// accepting both producer forms.
+		if unary, ok := semanticExpr.(*tree.UnaryExpr); ok {
+			if num, okNum := unary.Expr.(*tree.NumVal); okNum && num.String() != "" {
+				// Keep the actual authored unary operator: every persisted
+				// consumer reparses this text, so an unconditional minus
+				// would silently rebind the negative of the stored value
+				// for a unary plus default.
+				sign := "-"
+				if unary.Op == tree.UNARY_PLUS {
+					sign = "+"
+				}
+				originString = sign + num.String()
+			}
+		}
+	}
 	return &plan.Default{
 		NullAbility:  nullAbility,
 		Expr:         newExpr,
-		OriginString: fmtCtx.String(),
+		OriginString: originString,
 	}, nil
 }
 
@@ -1221,7 +1444,49 @@ func getColumnNullAbility(col *tree.ColumnTableDef) bool {
 	return true
 }
 
-func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process) (*plan.GeneratedCol, error) {
+// Identity preservation must not bypass the existing generated-column
+// attribute contract or silently discard an illegal DEFAULT/ON UPDATE clause.
+func validateGeneratedColumnAttributes(bindCtx context.Context, col *tree.ColumnTableDef) error {
+	colNameOrigin := col.Name.ColNameOrigin()
+	// Validate: generated column cannot have DEFAULT
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeDefault); ok {
+			return moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have a default value", colNameOrigin)
+		}
+	}
+	// Validate: generated column cannot have ON UPDATE
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
+			return moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
+		}
+	}
+	// Validate: generated column cannot have AUTO_INCREMENT
+	for _, attr := range col.Attributes {
+		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
+			return moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
+		}
+	}
+	return nil
+}
+
+func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ plan.Type, existingCols []*ColDef, proc *process.Process, sources ...*ColDef) (*plan.GeneratedCol, error) {
+	if source := crc32SourceColumn(sources); source != nil && source.GeneratedCol != nil && containsLegacyCRC32(source.GeneratedCol.Expr) {
+		if err := validateGeneratedColumnAttributes(bindCtx, col); err != nil {
+			return nil, err
+		}
+		if err := validateLegacyCRC32GeneratedInputs(bindCtx, source.GeneratedCol.Expr, existingCols); err != nil {
+			return nil, err
+		}
+		if err := checkGeneratedExprReferences(bindCtx, source.GeneratedCol.Expr, col.Name.ColNameOrigin(), existingCols, make(map[int32]bool)); err != nil {
+			return nil, err
+		}
+		value := *source.GeneratedCol
+		value.Expr = DeepCopyExpr(value.Expr)
+		if err := RequirePersistedIPFunctionProtocolForAuthoring(proc.Ctx, proc, value.Expr); err != nil {
+			return nil, err
+		}
+		return &value, nil
+	}
 	var genAttr *tree.AttributeGeneratedAlways
 	for _, attr := range col.Attributes {
 		if ga, ok := attr.(*tree.AttributeGeneratedAlways); ok {
@@ -1235,23 +1500,8 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 
 	colNameOrigin := col.Name.ColNameOrigin()
 
-	// Validate: generated column cannot have DEFAULT
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeDefault); ok {
-			return nil, moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have a default value", colNameOrigin)
-		}
-	}
-	// Validate: generated column cannot have ON UPDATE
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeOnUpdate); ok {
-			return nil, moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have ON UPDATE", colNameOrigin)
-		}
-	}
-	// Validate: generated column cannot have AUTO_INCREMENT
-	for _, attr := range col.Attributes {
-		if _, ok := attr.(*tree.AttributeAutoIncrement); ok {
-			return nil, moerr.NewInvalidInputf(bindCtx, "generated column '%s' cannot have AUTO_INCREMENT", colNameOrigin)
-		}
+	if err := validateGeneratedColumnAttributes(bindCtx, col); err != nil {
+		return nil, err
 	}
 
 	// Collect column names and types from existing (non-generated or already-defined generated) columns
@@ -1263,9 +1513,37 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		planExpr, walkErr = restoreRawStorageUnderBooleanCast(bindCtx, planExpr)
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	// A bare ENUM/SET reference feeding a storage-coercion target keeps the
+	// raw stored reference: INT/numeric targets consume the ordinal or
+	// bitmap, and BOOL keeps the mode-gated storage-truth contract,
+	// preserving the established DDL admission and target coercion. An
+	// ENUM/SET target with exactly the source's declaration keeps the raw
+	// stored reference too, so the bitmap passes through unmodified; string
+	// targets and differing ENUM/SET declarations keep the displayed label
+	// semantics of this repair.
+	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
+		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
+		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
+			planExpr = raw
+		}
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err
@@ -1274,8 +1552,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		return nil, err
 	}
 
-	// Validate: generated column expression cannot contain non-deterministic functions
-	if err := checkExprForVolatileFunc(bindCtx, planExpr); err != nil {
+	if err := checkSchemaExprForVolatileFunc(bindCtx, planExpr, true); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExprReferences(bindCtx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -1306,6 +1583,160 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		OriginString: fmtCtx.String(),
 		IsStored:     genAttr.Stored,
 	}, nil
+}
+
+// isNewDDLLiteralDefaultConversionError reports whether a binding failure of a
+// bare literal DEFAULT authored as new DDL belongs to the literal's
+// conversion domain and must surface as ER_INVALID_DEFAULT (#31894). MySQL's
+// prepare_default_value clears the inner conversion error and reports the
+// invalid default; only bad-value (ErrInvalidArg) and out-of-range
+// (ErrOutOfRange) codes map. OOM/context/protocol/bind/internal failures keep
+// their owners, expression defaults keep the raw error, and hex/bit literals
+// keep their dedicated admission guards by ValType exclusion.
+func isNewDDLLiteralDefaultConversionError(
+	purpose defaultExprBindingPurpose,
+	semanticExpr tree.Expr,
+	expressionDefault bool,
+	err error,
+) bool {
+	if purpose != defaultExprForDDL || expressionDefault {
+		return false
+	}
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
+	if !ok {
+		return false
+	}
+	switch num.ValType {
+	case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal, tree.P_char:
+	default:
+		return false
+	}
+	return moerr.IsMoErrCode(err, moerr.ErrInvalidArg) ||
+		moerr.IsMoErrCode(err, moerr.ErrOutOfRange)
+}
+
+// bareLiteralWithOptionalSign recognizes a literal and a single leading SQL
+// sign. Callers choose whether parentheses are meaningful in their context.
+func bareLiteralWithOptionalSign(semanticExpr tree.Expr) (*tree.NumVal, bool) {
+	switch expr := semanticExpr.(type) {
+	case *tree.NumVal:
+		return expr, true
+	case *tree.UnaryExpr:
+		if expr.Op == tree.UNARY_MINUS || expr.Op == tree.UNARY_PLUS {
+			if num, ok := expr.Expr.(*tree.NumVal); ok {
+				return num, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// bareSignedDecimalCharFamilyDefault reports whether a DEFAULT source is a
+// bare signed plain-decimal literal (a single leading unary minus or unary
+// plus over a NumVal, the form the parser emits for unparenthesized signed
+// decimal literals) written into a CHAR/VARCHAR destination. Only this shape
+// is broken by the destination type driving the literal bind: signed integers
+// survive because their text parses back, scientific floats never take the
+// text path, string literals keep their own domain, and non-CHAR/VARCHAR
+// destinations keep their existing owners.
+func bareSignedDecimalCharFamilyDefault(typ plan.Type, semanticExpr tree.Expr) bool {
+	if typ.Id != int32(types.T_char) && typ.Id != int32(types.T_varchar) {
+		return false
+	}
+	unary, ok := semanticExpr.(*tree.UnaryExpr)
+	if !ok || (unary.Op != tree.UNARY_MINUS && unary.Op != tree.UNARY_PLUS) {
+		return false
+	}
+	num, ok := unary.Expr.(*tree.NumVal)
+	if !ok {
+		return false
+	}
+	if num.ValType == tree.P_decimal {
+		return true
+	}
+	// The MySQL dialect parser labels plain decimal literal text P_float64;
+	// bindNumVal routes it back to the exact decimal domain through
+	// isPlainDecimalLiteral, which is the path the narrow CHAR/VARCHAR
+	// destination type breaks. Scientific notation keeps its working float
+	// path and stays out.
+	return num.ValType == tree.P_float64 && isPlainDecimalLiteral(num.String())
+}
+
+// newDDLNumericLiteralDefaultExceedsCharWidth reports whether the converted
+// value of a bare numeric DEFAULT exceeds the destination CHAR/VARCHAR width
+// (#31860). The untruncated converted text is recovered from real SQL value
+// semantics: the same declaration is bound against an unbounded width of the
+// destination family and folded, so signs, exponents and decimal scale count
+// as stored characters rather than source SQL text. The persisted
+// verification and legacy-zero purposes never call this admission: historical
+// catalogs keep the defaults the older trees admitted.
+func newDDLNumericLiteralDefaultExceedsCharWidth(
+	bindCtx context.Context,
+	proc *process.Process,
+	typ plan.Type,
+	semanticExpr tree.Expr,
+	expressionDefault bool,
+) bool {
+	if typ.Id != int32(types.T_char) && typ.Id != int32(types.T_varchar) {
+		return false
+	}
+	if expressionDefault || proc == nil {
+		return false
+	}
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
+	if !ok {
+		return false
+	}
+	switch num.ValType {
+	case tree.P_int64, tree.P_uint64, tree.P_float64, tree.P_decimal:
+	default:
+		return false
+	}
+	// The probe must not truncate the converted text before it is measured:
+	// any width-capped probe clips every wider literal to that cap, so at a
+	// maximum-width destination — the exact boundary this admission must
+	// decide — the clip equals the destination width and the wider value is
+	// silently admitted as a stored prefix. Numeric-to-text conversion is
+	// family-independent — only the width cap differs — so both destination
+	// families measure their converted text through the unbounded TEXT
+	// family's identical real cast, which has no capacity to clip.
+	probe := plan.Type{Id: int32(types.T_text)}
+	probeBinder := NewDefaultBinder(bindCtx, nil, nil, probe, nil)
+	if bareSignedDecimalCharFamilyDefault(typ, semanticExpr) {
+		probeBinder.baseBinder.suppressDefaultValueBindType = true
+	}
+	probeExpr, err := probeBinder.bindPersistedExpr(semanticExpr, 0, false)
+	if err != nil {
+		// The authoring flow owns the verdict when the probe cannot decide;
+		// the admission never introduces a new failure mode.
+		return false
+	}
+	// Binding is not destination conversion for every numeric literal form:
+	// uint64 and scientific float64 bind as raw numeric literals whose folded
+	// GetSval is empty, and a signed decimal binds numerically once the
+	// destination bind type is suppressed. Route the bound value through the
+	// real cast owner so the measured text is the untruncated converted value
+	// the destination would store, never the SQL source text.
+	probeExpr, err = appendCastBeforeExpr(bindCtx, probeExpr, probe)
+	if err != nil {
+		return false
+	}
+	folded, err := ConstantFold(batch.EmptyForConstFoldBatch, probeExpr, proc, false, true)
+	if err != nil {
+		return false
+	}
+	lit := folded.GetLit()
+	if lit == nil || lit.Isnull {
+		return false
+	}
+	if folded.Typ.Id != int32(types.T_char) && folded.Typ.Id != int32(types.T_varchar) &&
+		folded.Typ.Id != int32(types.T_text) {
+		// The probe measures real destination text only; a non-string fold
+		// means the conversion did not happen and the authoring flow keeps
+		// the verdict.
+		return false
+	}
+	return len([]rune(lit.GetSval())) > int(typ.Width)
 }
 
 func mapDDLAssignmentCastError(ctx context.Context, typ plan.Type, colName string, err error) error {
@@ -1349,6 +1780,7 @@ func validateUnsignedDecimalStrictConstantDefault(ctx context.Context, proc *pro
 	if err != nil {
 		return err
 	}
+	proc = processForBoundExpr(ctx, strictExpr, proc)
 	executor, err := colexec.NewExpressionExecutor(proc, strictExpr)
 	if err != nil {
 		return err
@@ -1411,24 +1843,36 @@ func checkGeneratedExprReferences(ctx context.Context, expr *plan.Expr, currentC
 // if any function call is volatile or real-time related, which is not allowed
 // in generated column expressions.
 func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
+	return checkSchemaExprForVolatileFunc(ctx, expr, false)
+}
+
+// Generated and CHECK expressions permit the ENUM/SET display conversions
+// synthesized by their binders. Persisted replay also permits the historical
+// RANDOM_BYTES declarations in those two expression kinds.
+func checkSchemaExprForVolatileFunc(ctx context.Context, expr *plan.Expr, generatedOrCheck bool) error {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
-			return moerr.NewInvalidInputf(ctx,
-				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(generatedOrCheck && injected) {
+			ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
+			if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
+				id, _ := function.DecodeOverloadID(e.F.Func.Obj)
+				if !generatedOrCheck || id != function.RANDOM_BYTES || ctx.Value(legacyTableExpressionReplayKey{}) == nil {
+					return moerr.NewInvalidInputf(ctx,
+						"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				}
+			}
 		}
 		for _, arg := range e.F.Args {
-			if err := checkExprForVolatileFunc(ctx, arg); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, arg, generatedOrCheck); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range e.List.List {
-			if err := checkExprForVolatileFunc(ctx, item); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, item, generatedOrCheck); err != nil {
 				return err
 			}
 		}

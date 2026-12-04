@@ -16,11 +16,11 @@ package mongodb
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type CatalogConnectionResolver struct {

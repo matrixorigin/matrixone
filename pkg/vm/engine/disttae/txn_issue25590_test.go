@@ -22,7 +22,9 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,6 +45,7 @@ import (
 	colexecdeletion "github.com/matrixorigin/matrixone/pkg/sql/colexec/deletion"
 	colexecinsert "github.com/matrixorigin/matrixone/pkg/sql/colexec/insert"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -82,7 +85,7 @@ func newIssue25590TxnForTest(t *testing.T, stmts int) (*Transaction, *process.Pr
 		engine:          &Engine{},
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 		tableCache:      new(sync.Map),
 		tableOps:        newTableOps(),
 		databaseOps:     newDbOps(),
@@ -94,7 +97,11 @@ func newIssue25590TxnForTest(t *testing.T, stmts int) (*Transaction, *process.Pr
 }
 
 func newProcForTest(t *testing.T) *process.Process {
-	return testutil.NewProc(t)
+	proc := testutil.NewProc(t)
+	// Spill/compaction fixtures construct multi-block batches, exceeding the
+	// generic test Process's 1 MiB query limit. Keep real admission enabled.
+	proc.Base.Lim.Size = 64 << 20
+	return proc
 }
 
 // issue25590InsertBatch allocates a one-row INSERT batch carrying a fresh
@@ -103,15 +110,14 @@ func issue25590InsertBatch(t *testing.T, txn *Transaction, v int64) *batch.Batch
 	t.Helper()
 	rowidVec, err := txn.batchAllocNewRowIds(1)
 	require.NoError(t, err)
-	defer rowidVec.Free(txn.proc.Mp())
+	defer rowidVec.Free(txn.workspaceMP())
 
 	bat := batch.NewWithSize(2)
-	bat.Attrs = []string{objectio.PhysicalAddr_Attr, "v"}
 	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
-	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	require.NoError(t, vector.AppendFixed(bat.Vecs[0], rowids[0], false, txn.proc.Mp()))
-	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixed(bat.Vecs[1], v, false, txn.proc.Mp()))
+	bat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), txn.workspaceMP())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], rowids[0], false, txn.workspaceMP()))
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), txn.workspaceMP())
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], v, false, txn.workspaceMP()))
 	bat.SetRowCount(1)
 	return bat
 }
@@ -163,20 +169,20 @@ func runIssue25590Statements(
 			prevRowid := prevRowids[0]
 			deleteBlkId := map[types.Blockid]bool{prevRowid.CloneBlockID(): true}
 			rows := map[types.Rowid]uint8{prevRowid: 0}
-			sels := vector.GetSels()
+			var sels []int64
 			txn.deleteTableWrites(issue25590DBID, issue25590TableID, sels, deleteBlkId,
 				prevRowid.GetRowOffset(), prevRowid.GetRowOffset(), rows)
-			vector.PutSels(sels)
 		}
 
 		insert := issue25590InsertBatch(t, txn, newV)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			databaseId:   issue25590DBID,
 			tableId:      issue25590TableID,
 			databaseName: "db",
 			tableName:    "tbl",
 			bat:          insert,
+			attrs:        issue25590InsertAttrs,
 		})
 		prevBat = insert
 
@@ -235,11 +241,11 @@ func issue25590StmtCount(t *testing.T, dflt int) int {
 func TestIssue25590RepeatedSameRowUpdateKeepsWorkspaceBounded(t *testing.T) {
 	stmts := issue25590StmtCount(t, 2000)
 	// every loop statement admits once, plus the closing admission
-	txn, proc := newIssue25590TxnForTest(t, stmts+1)
+	txn, _ := newIssue25590TxnForTest(t, stmts+1)
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -289,11 +295,11 @@ func TestIssue25590RepeatedSameRowUpdateKeepsWorkspaceBounded(t *testing.T) {
 func TestIssue25590WorkspaceReadsSeeOnlyLiveVersion(t *testing.T) {
 	const stmts = 50
 	// every loop statement admits once, plus the closing admission
-	txn, proc := newIssue25590TxnForTest(t, stmts+1)
+	txn, _ := newIssue25590TxnForTest(t, stmts+1)
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -347,11 +353,11 @@ func TestIssue25590RollbackAfterRetiredHistory(t *testing.T) {
 	const prelude = 300
 	// prelude closing admission + failing statement admission + follow-up
 	// statement admission + follow-up closing admission
-	txn, proc := newIssue25590TxnForTest(t, prelude+4)
+	txn, _ := newIssue25590TxnForTest(t, prelude+4)
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -375,18 +381,18 @@ func TestIssue25590RollbackAfterRetiredHistory(t *testing.T) {
 	liveRowid := vector.MustFixedColWithTypeCheck[types.Rowid](liveBat.GetVector(0))[0]
 	deleteBlkId := map[types.Blockid]bool{liveRowid.CloneBlockID(): true}
 	rows := map[types.Rowid]uint8{liveRowid: 0}
-	sels := vector.GetSels()
+	var sels []int64
 	txn.deleteTableWrites(issue25590DBID, issue25590TableID, sels, deleteBlkId,
 		liveRowid.GetRowOffset(), liveRowid.GetRowOffset(), rows)
-	vector.PutSels(sels)
 	bat := issue25590InsertBatch(t, txn, prelude+1)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		databaseId:   issue25590DBID,
 		tableId:      issue25590TableID,
 		databaseName: "db",
 		tableName:    "tbl",
 		bat:          bat,
+		attrs:        issue25590InsertAttrs,
 	})
 
 	require.NoError(t, txn.RollbackLastStatement(ctx))
@@ -459,7 +465,7 @@ func TestIssue25590ClonedWorkspaceIssuesWorkspaceRowids(t *testing.T) {
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -484,16 +490,15 @@ func newIssue25590InsertBatchWithPKsForTest(t *testing.T, txn *Transaction, pks 
 	t.Helper()
 	rowidVec, err := txn.batchAllocNewRowIds(len(pks))
 	require.NoError(t, err)
-	defer rowidVec.Free(txn.proc.Mp())
+	defer rowidVec.Free(txn.workspaceMP())
 	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 
 	bat := batch.NewWithSize(2)
-	bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-	rowidCol := vector.NewVec(types.T_Rowid.ToType())
-	require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
+	rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.workspaceMP())
+	require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.workspaceMP()))
 	bat.Vecs[0] = rowidCol
-	pkCol := vector.NewVec(types.T_int64.ToType())
-	require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.proc.Mp()))
+	pkCol := vector.NewVec(types.T_int64.ToType(), txn.workspaceMP())
+	require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.workspaceMP()))
 	bat.Vecs[1] = pkCol
 	bat.SetRowCount(len(pks))
 	return bat
@@ -515,7 +520,7 @@ func issue25590AdmitBoundary(t *testing.T, txn *Transaction, ctx context.Context
 func issue25590AppendInsertEntry(t *testing.T, txn *Transaction, pks ...int64) *batch.Batch {
 	t.Helper()
 	bat := newIssue25590InsertBatchWithPKsForTest(t, txn, pks)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -523,6 +528,7 @@ func issue25590AppendInsertEntry(t *testing.T, txn *Transaction, pks ...int64) *
 		databaseName: "db",
 		tableName:    "tbl",
 		bat:          bat,
+		attrs:        issue25590PKInsertAttrs,
 	})
 	return bat
 }
@@ -546,9 +552,8 @@ func issue25590MarkRows(t *testing.T, txn *Transaction, bat *batch.Batch, idxs .
 			max = all[i].GetRowOffset()
 		}
 	}
-	sels := vector.GetSels()
+	var sels []int64
 	txn.deleteTableWrites(issue25590DBID, issue25590TableID, sels, deleteBlkId, min, max, rows)
-	vector.PutSels(sels)
 }
 
 //   - a batch shrunk only PARTIALLY must never be retired (the value the
@@ -572,9 +577,8 @@ func TestIssue25590RetirementKeepsSurvivingEntriesAcrossDumpAndRollback(t *testi
 	txn.tableCache = new(sync.Map)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
 	txn.tablesInVain = make(map[uint64]int)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 	// thresholds far above the working set: admissions never dump on their
 	// own; the one flush below is issued explicitly from the statement's
@@ -653,7 +657,7 @@ func TestIssue25590RetirementKeepsSurvivingEntriesAcrossDumpAndRollback(t *testi
 	require.Empty(t, txn.batchSelectList, "the failed statement's marks must be discarded")
 	require.NotEmpty(t, txn.writes[1].fileName, "the flushed entry must be retained")
 	require.Equal(t, 1, txn.writes[1].bat.RowCount())
-	require.Equal(t, catalog.BlockMeta_BlockInfo, txn.writes[1].bat.Attrs[0])
+	require.Equal(t, catalog.BlockMeta_BlockInfo, txn.writes[1].attrs[0])
 	require.Equal(t, []int64{3}, issue25590VisibleValuesLocked(t, txn),
 		"reader visibility must be restored to the surviving row")
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())
@@ -705,9 +709,8 @@ func TestIssue25590AdmissionFailureKeepsRollbackBoundaryExact(t *testing.T) {
 	txn.tableCache = new(sync.Map)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
 	txn.tablesInVain = make(map[uint64]int)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 	// no dumps during the setup statements
 	txn.writeWorkspaceThreshold = 1 << 40
@@ -814,7 +817,7 @@ func TestIssue25590MergeBranchSkipsRetiredNilSlots(t *testing.T) {
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -838,17 +841,17 @@ func TestIssue25590MergeBranchSkipsRetiredNilSlots(t *testing.T) {
 	}
 	for i := 0; i < 31; i++ {
 		bat := batch.NewWithSize(2)
-		bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-		rowidCol := vector.NewVec(types.T_Rowid.ToType())
+		batAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
+		rowidCol := vector.NewVec(types.T_Rowid.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixedList(rowidCol,
 			[]types.Rowid{types.RandomRowid()}, nil, proc.Mp()))
 		bat.Vecs[0] = rowidCol
-		pkCol := vector.NewVec(types.T_int64.ToType())
+		pkCol := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pkCol,
 			[]int64{int64(1000 + i)}, nil, proc.Mp()))
 		bat.Vecs[1] = pkCol
 		bat.SetRowCount(1)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          DELETE,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -856,6 +859,7 @@ func TestIssue25590MergeBranchSkipsRetiredNilSlots(t *testing.T) {
 			databaseName: "db",
 			tableName:    "tbl",
 			bat:          bat,
+			attrs:        batAttrs,
 		})
 	}
 	issue25590AppendInsertEntry(t, txn, 500)
@@ -906,6 +910,8 @@ func issue25590ArmDumpFault(t *testing.T, key, freq string) (disarm func()) {
 // DumpAndRollback does: pk column typing, TN stores, accounting maps and
 // dump thresholds far above the working set.
 func issue25590InitDumpableFixture(t *testing.T, txn *Transaction) {
+	// These spill fixtures construct multi-block batches before writing them.
+	txn.proc.Base.Lim.Size = 64 << 20
 	t.Helper()
 	tbl := txn.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
 	require.NotNil(t, tbl)
@@ -915,9 +921,8 @@ func issue25590InitDumpableFixture(t *testing.T, txn *Transaction) {
 	txn.tableCache = new(sync.Map)
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
 	txn.tablesInVain = make(map[uint64]int)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
-	txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 	txn.writeWorkspaceThreshold = 1 << 40
 	txn.commitWorkspaceThreshold = 1 << 40
@@ -1030,18 +1035,8 @@ func TestIssue25590InsertDumpWriteFailureRetainsEveryStagedSource(t *testing.T) 
 // so a dump can stage two distinct tables in one round.
 const secondIssue25590TableID = uint64(43)
 
-// TestIssue25590InsertDumpSyncFailurePartialPublication pins the partial
-// multi-table publication the round-3 review demands: when an admission
-// dump publishes several tables and the storage fails partway, the exactly
-// one table published before the failure is retired into its file entry,
-// while the failing table's staged sources are retained untouched. The
-// frontend's statement rollback on the admission error, continued
-// execution, and the eventual full publication must preserve every
-// successful statement of BOTH tables.
-func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
-	colexec.NewServer("")
-	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	issue25590InitDumpableFixture(t, txn)
+func addSecondIssue25590DumpTable(t *testing.T, txn *Transaction) {
+	t.Helper()
 	// The second table resolves through the same created database the
 	// dump's pre-resolution pass consults.
 	dbv := txn.databaseOps.existAndActive(genDatabaseKey(1, "db"))
@@ -1063,6 +1058,21 @@ func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
 			},
 		},
 	)
+}
+
+// TestIssue25590InsertDumpSyncFailurePartialPublication pins the partial
+// multi-table publication the round-3 review demands: when an admission
+// dump publishes several tables and the storage fails partway, the exactly
+// one table published before the failure is retired into its file entry,
+// while the failing table's staged sources are retained untouched. The
+// frontend's statement rollback on the admission error, continued
+// execution, and the eventual full publication must preserve every
+// successful statement of BOTH tables.
+func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
+	colexec.NewServer("")
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	issue25590InitDumpableFixture(t, txn)
+	addSecondIssue25590DumpTable(t, txn)
 	defer func() {
 		for i := range txn.writes {
 			txn.releaseWorkspaceEntryBatchLocked(i)
@@ -1073,7 +1083,7 @@ func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
 	admit := func() { issue25590AdmitBoundary(t, txn, ctx) }
 	appendInsert2 := func(pks ...int64) *batch.Batch {
 		bat := newIssue25590InsertBatchWithPKsForTest(t, txn, pks)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -1081,6 +1091,7 @@ func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
 			databaseName: "db",
 			tableName:    "tbl2",
 			bat:          bat,
+			attrs:        issue25590PKInsertAttrs,
 		})
 		return bat
 	}
@@ -1191,6 +1202,145 @@ func TestIssue25590InsertDumpSyncFailurePartialPublication(t *testing.T) {
 	txn.EndStatement()
 }
 
+func TestCommitWorkspaceSpillKeepsOwnershipOnPartialFailure(t *testing.T) {
+	for _, entryType := range []int{INSERT, DELETE} {
+		name := "INSERT"
+		if entryType == DELETE {
+			name = "DELETE"
+		}
+		for _, mode := range []string{"successful writers", "peer finishes", "peer needs cancellation", "caller cancellation"} {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				colexec.NewServer("")
+				txn := newTransactionWithActivePKTableForTest(t, "pk")
+				issue25590InitDumpableFixture(t, txn)
+				addSecondIssue25590DumpTable(t, txn)
+				txn.engine.fillDefaults()
+				txn.commitWorkspaceThreshold = 0
+				failFS := issue25590SwapProcSharedFS(t, txn)
+				txn.engine.fs = failFS
+				pool, err := ants.NewPool(GCPoolSize)
+				require.NoError(t, err)
+				t.Cleanup(pool.Release)
+				require.NoError(t, txn.engine.ResetGCWorkerPool(pool))
+				rollback := sync.OnceFunc(func() {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					require.NoError(t, txn.Rollback(cleanupCtx))
+				})
+				t.Cleanup(rollback)
+
+				var first, second *batch.Batch
+				if entryType == INSERT {
+					first = issue25590AppendInsertEntry(t, txn, 1, 2)
+					second = newIssue25590InsertBatchWithPKsForTest(t, txn, []int64{7})
+				} else {
+					first = issue25590AppendDeleteEntry(t, txn, 1)
+					second = newDeleteBatchForTest(t, txn.proc, []int64{7})
+				}
+				appendWorkspaceEntryForTest(t, txn, Entry{
+					typ: entryType, accountId: 1, databaseId: issue25590DBID, tableId: secondIssue25590TableID,
+					databaseName: "db", tableName: "tbl2", bat: second, attrs: []string{objectio.PhysicalAddr_Attr, "pk"},
+				})
+
+				ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+				defer cancel()
+				ctx, cancelCaller := context.WithCancelCause(ctx)
+				defer cancelCaller(nil)
+				// Both table writers must reach the store before either can return.
+				// A failing write lands first so its physical object must be collected.
+				var began atomic.Int32
+				together := make(chan struct{})
+				failFS.writeHook = func(ctx context.Context) error {
+					arrival := began.Add(1)
+					if arrival == 2 {
+						close(together)
+						if mode == "caller cancellation" {
+							cancelCaller(errors.New("caller requested stop"))
+						}
+					}
+					select {
+					case <-together:
+						if mode == "caller cancellation" || mode == "peer needs cancellation" && arrival == 2 {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				failedWrite := mode == "peer finishes" || mode == "peer needs cancellation"
+				if failedWrite {
+					failFS.armPostPersistFailure(func() bool { return true })
+				}
+				done := make(chan error, 1)
+				go func() {
+					txn.Lock()
+					err := txn.dumpBatchLocked(ctx, -1)
+					txn.Unlock()
+					done <- err
+				}()
+				guard := time.NewTimer(4 * time.Second)
+				defer guard.Stop()
+				select {
+				case err = <-done:
+				case <-guard.C:
+					// Release and join even on the old implementation so the failure
+					// cannot strand a worker or its transaction lock in the test suite.
+					cancel()
+					<-done
+					t.Fatal("a failed writer did not cancel and join the blocked peer")
+				}
+				if mode == "caller cancellation" {
+					require.ErrorIs(t, err, context.Canceled)
+					require.ErrorIs(t, ctx.Err(), context.Canceled)
+				} else {
+					require.NoError(t, ctx.Err(), "spilling must not cancel the caller")
+				}
+				if failedWrite {
+					require.ErrorContains(t, err, "post-persist fs write failure")
+				} else if mode == "successful writers" {
+					require.NoError(t, err)
+				}
+
+				files := failFS.persistedSnapshot()
+				orphans := make(map[string]bool)
+				for _, pending := range txn.pendingObjectCleanup {
+					orphans[pending.name] = true
+				}
+				if failedWrite {
+					require.True(t, orphans[failFS.failedAtName()])
+				} else if mode == "successful writers" {
+					require.Empty(t, orphans)
+				}
+				for _, name := range files {
+					require.True(t, orphans[name] || txn.hasRecordedUnpublishedObjectName(name), name)
+				}
+				for _, write := range txn.writes {
+					if write.fileName == "" {
+						if write.tableId == issue25590TableID {
+							require.Same(t, first, write.bat)
+						} else {
+							require.Same(t, second, write.bat)
+						}
+					}
+				}
+				require.NoError(t, txn.checkWorkspaceAccountingLocked())
+
+				rollback()
+				require.Eventually(t, func() bool {
+					for _, name := range files {
+						if _, err := failFS.StatFile(t.Context(), name); !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+							return false
+						}
+					}
+					return true
+				}, 8*time.Second, 10*time.Millisecond)
+			})
+		}
+	}
+}
+
 // TestIssue25590DeleteDumpFailureRetainsEveryStagedSource pins the same
 // failure-atomic staging contract on the tombstone dump (the commit-path
 // dumpAll variant): a Write failure before any publication must retain the
@@ -1250,16 +1400,16 @@ func TestIssue25590DeleteDumpFailureRetainsEveryStagedSource(t *testing.T) {
 func issue25590AppendDeleteEntry(t *testing.T, txn *Transaction, pk int64) *batch.Batch {
 	t.Helper()
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-	rowidCol := vector.NewVec(types.T_Rowid.ToType())
+	delBatAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
+	rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixed(
 		rowidCol, types.RandomRowid(), false, txn.proc.Mp()))
-	pkValCol := vector.NewVec(types.T_int64.ToType())
+	pkValCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixed(pkValCol, pk, false, txn.proc.Mp()))
 	delBat.Vecs[0] = rowidCol
 	delBat.Vecs[1] = pkValCol
 	delBat.SetRowCount(1)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          DELETE,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -1267,6 +1417,7 @@ func issue25590AppendDeleteEntry(t *testing.T, txn *Transaction, pk int64) *batc
 		databaseName: "db",
 		tableName:    "tbl",
 		bat:          delBat,
+		attrs:        delBatAttrs,
 	})
 	return delBat
 }
@@ -1348,7 +1499,7 @@ func TestIssue25590MergeFailureKeepsPriorStatementIntact(t *testing.T) {
 	require.Equal(t, 3, pkCount)
 	require.Len(t, txn.writes, 1)
 	require.NotEmpty(t, txn.writes[0].fileName)
-	require.Equal(t, catalog.BlockMeta_BlockInfo, txn.writes[0].bat.Attrs[0])
+	require.Equal(t, catalog.BlockMeta_BlockInfo, txn.writes[0].attrs[0])
 	// The published rows carry the object's own rowids (the reader's view),
 	// not batchA's workspace rowids; block offsets stay 0..2 in order.
 	infoCol, infoArea := vector.MustVarlenaRawData(txn.writes[0].bat.Vecs[0])
@@ -1368,17 +1519,16 @@ func TestIssue25590MergeFailureKeepsPriorStatementIntact(t *testing.T) {
 	admit()
 	require.Equal(t, []int{0, 2}, txn.offsets)
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-	rowidVec := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		rowidVec, aRowids[:2], nil, txn.proc.Mp()))
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		pkVec, []int64{1, 2}, nil, txn.proc.Mp()))
 	delBat.Vecs[0] = rowidVec
 	delBat.Vecs[1] = pkVec
 	delBat.SetRowCount(2)
-	out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID)
+	out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID, txn.proc.Mp())
 	require.NoError(t, delErr)
 	t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	require.Greater(t, txn.deletedBlocks.size(), 0,
@@ -1449,6 +1599,7 @@ type issue25590PostPersistFailFS struct {
 	fileservice.FileService
 	mu             sync.Mutex
 	failWhen       func() bool
+	writeHook      func(context.Context) error
 	fired          bool
 	persisted      []string
 	failedAt       string
@@ -1489,6 +1640,11 @@ type issue25590PostPersistFailFS struct {
 	// review). One-shot, so the recovery retry runs cleanly.
 	failAfterDeletesArmed bool
 	failAfterDeletes      int
+	// afterDelete parks a successful deletion call before it returns: the
+	// files are gone and the caller does not know yet. deletedParked counts
+	// the parked calls.
+	afterDelete   chan struct{}
+	deletedParked int
 }
 
 // armPostPersistFailure installs the post-persist write failure trigger.
@@ -1573,6 +1729,14 @@ func (fs *issue25590PostPersistFailFS) deleteCallCount() int {
 func (fs *issue25590PostPersistFailFS) Write(
 	ctx context.Context, vector fileservice.IOVector,
 ) error {
+	fs.mu.Lock()
+	hook := fs.writeHook
+	fs.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return err
+		}
+	}
 	if err := fs.FileService.Write(ctx, vector); err != nil {
 		return err
 	}
@@ -1666,7 +1830,19 @@ func (fs *issue25590PostPersistFailFS) Delete(ctx context.Context, paths ...stri
 		return moerr.NewInternalErrorNoCtx(
 			"issue25590 injected fs delete failure")
 	}
-	return fs.FileService.Delete(ctx, paths...)
+	if err := fs.FileService.Delete(ctx, paths...); err != nil {
+		return err
+	}
+	fs.mu.Lock()
+	after := fs.afterDelete
+	if after != nil {
+		fs.deletedParked++
+	}
+	fs.mu.Unlock()
+	if after != nil {
+		<-after
+	}
+	return nil
 }
 
 // armDeleteFailureFor makes every deletion call that contains path fail
@@ -1807,7 +1983,7 @@ func TestIssue25590InsertDumpPostPersistFailureCleansOrphans(t *testing.T) {
 	admit := func() { issue25590AdmitBoundary(t, txn, ctx) }
 	appendInsert2 := func(pks ...int64) *batch.Batch {
 		bat := newIssue25590InsertBatchWithPKsForTest(t, txn, pks)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -1815,6 +1991,7 @@ func TestIssue25590InsertDumpPostPersistFailureCleansOrphans(t *testing.T) {
 			databaseName: "db",
 			tableName:    "tbl2",
 			bat:          bat,
+			attrs:        issue25590PKInsertAttrs,
 		})
 		return bat
 	}
@@ -2012,15 +2189,13 @@ func TestIssue25590DumpCleanupKeepsOwnershipWhenDeleteFails(t *testing.T) {
 	require.Empty(t, txn.pendingObjectCleanup,
 		"the pre-gate transfer owns nothing: the dump handed the orphan to the engine queue")
 	require.Eventually(t, func() bool {
-		return failFS.deleteCallCount() == 1
-	}, 10*time.Second, 10*time.Millisecond,
-		"the engine's own drain - the failed publication itself deleted nothing - performs the collection deletion")
-	issue25590RequireGone(t, failFS.FileService, failFS.failedAtName(),
-		"the orphan after the engine's drain collected it")
-	require.Eventually(t, func() bool {
 		return len(issue25590QueuedNames(txn.engine)) == 0
 	}, 10*time.Second, 10*time.Millisecond,
-		"the retired name left the queue")
+		"the engine's drain retires the name only after the deletion completes")
+	require.Equal(t, 1, failFS.deleteCallCount(),
+		"the failed publication itself did not delete; the engine drain did")
+	issue25590RequireGone(t, failFS.FileService, failFS.failedAtName(),
+		"the orphan after the engine's drain collected it")
 
 	// With the file service healthy the tombstone publication succeeds.
 	failFS.stopPostPersistFailure()
@@ -2124,11 +2299,11 @@ func TestIssue25590DumpCleanupOwnershipCollectedAtTxnRollback(t *testing.T) {
 // deleteTableWrites can rely on.
 func TestIssue25590MergeRowidAllocFailurePreservesSources(t *testing.T) {
 	colexec.NewServer("")
-	txn, proc := newIssue25590TxnForTest(t, 4)
+	txn, _ := newIssue25590TxnForTest(t, 4)
 	defer func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	}()
@@ -2531,7 +2706,7 @@ func issue25590MetadataEntry(
 	for i := range txn.writes {
 		e := txn.writes[i]
 		if e.bat == nil || e.bat.IsEmpty() ||
-			e.typ != INSERT || e.bat.Attrs[0] != catalog.BlockMeta_BlockInfo {
+			e.typ != INSERT || e.attrs[0] != catalog.BlockMeta_BlockInfo {
 			continue
 		}
 		statsCol, statsArea = vector.MustVarlenaRawData(e.bat.Vecs[1])
@@ -2578,7 +2753,7 @@ func TestIssue25590CompactPublishFailureKeepsPendingDeletes(t *testing.T) {
 		pks[i] = int64(i + 1)
 	}
 	batchA := newIssue25590InsertBatchWithPKsForTest(t, txn, pks)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -2586,6 +2761,7 @@ func TestIssue25590CompactPublishFailureKeepsPendingDeletes(t *testing.T) {
 		databaseName: "db",
 		tableName:    "tbl",
 		bat:          batchA,
+		attrs:        issue25590PKInsertAttrs,
 	})
 	smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 	txn.Lock()
@@ -2620,25 +2796,24 @@ func TestIssue25590CompactPublishFailureKeepsPendingDeletes(t *testing.T) {
 	// on the dirty object.
 	admit()
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-	rowidVec := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		rowidVec, []types.Rowid{
 			types.NewRowid(&obj2FirstBlock, 0),
 			types.NewRowid(&obj2FirstBlock, 1),
 		}, nil, txn.proc.Mp()))
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		pkVec, []int64{pks[obj1Rows], pks[obj1Rows+1]}, nil, txn.proc.Mp()))
 	delBat.Vecs[0] = rowidVec
 	delBat.Vecs[1] = pkVec
 	delBat.SetRowCount(2)
-	out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID)
+	out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID, txn.proc.Mp())
 	require.NoError(t, delErr)
 	t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	require.Equal(t, 1, txn.deletedBlocks.size(),
 		"the two dumped-row deletes register one pending block deletion")
-	markedOffsets := len(txn.deletedBlocks.offsets[obj2FirstBlock])
+	markedOffsets := len(txn.deletedBlocks.offsets[issue25590TableID][obj2FirstBlock])
 	require.Equal(t, 2, markedOffsets)
 	txn.EndStatement()
 
@@ -2658,7 +2833,7 @@ func TestIssue25590CompactPublishFailureKeepsPendingDeletes(t *testing.T) {
 	require.Equal(t, 1, txn.deletedBlocks.size(),
 		"the failed compaction may not consume the pending deletions")
 	require.Equal(t, 2,
-		len(txn.deletedBlocks.offsets[obj2FirstBlock]),
+		len(txn.deletedBlocks.offsets[issue25590TableID][obj2FirstBlock]),
 		"both marked offsets of the un-rewritten dirty object stay pending")
 
 	// No original metadata batch may be retired before this statement's
@@ -2684,7 +2859,7 @@ func TestIssue25590CompactPublishFailureKeepsPendingDeletes(t *testing.T) {
 	txn.EndStatement()
 	require.Equal(t, 1, txn.deletedBlocks.size(),
 		"a rollback after the interrupted admission keeps the pending deletions")
-	require.Equal(t, 2, len(txn.deletedBlocks.offsets[obj2FirstBlock]))
+	require.Equal(t, 2, len(txn.deletedBlocks.offsets[issue25590TableID][obj2FirstBlock]))
 	require.NotNil(t, txn.writes[metaIdx].bat)
 	require.Equal(t, metaRowCount, txn.writes[metaIdx].bat.RowCount())
 	require.Len(t, txn.writes, 1)
@@ -2847,7 +3022,7 @@ func issue25590AllMetadataEntries(t *testing.T, txn *Transaction) []int {
 	for i := range txn.writes {
 		e := txn.writes[i]
 		if e.bat == nil || e.bat.IsEmpty() ||
-			e.typ != INSERT || e.bat.Attrs[0] != catalog.BlockMeta_BlockInfo {
+			e.typ != INSERT || e.attrs[0] != catalog.BlockMeta_BlockInfo {
 			continue
 		}
 		idxes = append(idxes, i)
@@ -2933,7 +3108,7 @@ func TestIssue25590CompactSecondPublishFailureKeepsEveryOriginal(t *testing.T) {
 			pks[i] = pkBase + int64(i)
 		}
 		bat := newIssue25590InsertBatchWithPKsForTest(t, txn, pks)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -2941,6 +3116,7 @@ func TestIssue25590CompactSecondPublishFailureKeepsEveryOriginal(t *testing.T) {
 			databaseName: "db",
 			tableName:    "tbl",
 			bat:          bat,
+			attrs:        issue25590PKInsertAttrs,
 		})
 		smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 		txn.Lock()
@@ -2970,21 +3146,20 @@ func TestIssue25590CompactSecondPublishFailureKeepsEveryOriginal(t *testing.T) {
 
 	deleteTwoMarkedRows := func(obj2FirstBlock types.Blockid, pkBase int64, obj1Rows int) {
 		delBat := batch.NewWithSize(2)
-		delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-		rowidVec := vector.NewVec(types.T_Rowid.ToType())
+		rowidVec := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(
 			rowidVec, []types.Rowid{
 				types.NewRowid(&obj2FirstBlock, 0),
 				types.NewRowid(&obj2FirstBlock, 1),
 			}, nil, txn.proc.Mp()))
-		pkVec := vector.NewVec(types.T_int64.ToType())
+		pkVec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(
 			pkVec, []int64{pkBase + int64(obj1Rows), pkBase + int64(obj1Rows+1)},
 			nil, txn.proc.Mp()))
 		delBat.Vecs[0] = rowidVec
 		delBat.Vecs[1] = pkVec
 		delBat.SetRowCount(2)
-		out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID)
+		out, delErr := txn.deleteBatch(delBat, issue25590DBID, issue25590TableID, txn.proc.Mp())
 		require.NoError(t, delErr)
 		t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	}
@@ -3018,8 +3193,8 @@ func TestIssue25590CompactSecondPublishFailureKeepsEveryOriginal(t *testing.T) {
 		"a second-publication failure must not append any replacement; the pre-staging pass left the first one behind")
 	require.Equal(t, 2, txn.deletedBlocks.size(),
 		"the failed compaction keeps every affected object's pending deletions")
-	require.Equal(t, 2, len(txn.deletedBlocks.offsets[obj2Block1]))
-	require.Equal(t, 2, len(txn.deletedBlocks.offsets[obj2Block2]))
+	require.Equal(t, 2, len(txn.deletedBlocks.offsets[issue25590TableID][obj2Block1]))
+	require.Equal(t, 2, len(txn.deletedBlocks.offsets[issue25590TableID][obj2Block2]))
 
 	// Both originals stay byte-identical: same objects, same order.
 	require.Equal(t, shape1, issue25590StatsNamesOfMeta(t, txn, metaIdx1),
@@ -3512,6 +3687,15 @@ func issue25590QueuedNames(e *Engine) []string {
 	return slices.Clone(e.unpublishedPending.names)
 }
 
+type issue25590ObservedDeleteFS struct {
+	fileservice.FileService
+	deleteFn func(context.Context, ...string) error
+}
+
+func (fs *issue25590ObservedDeleteFS) Delete(ctx context.Context, paths ...string) error {
+	return fs.deleteFn(ctx, paths...)
+}
+
 // TestIssue25590FailedBatchRetainsWhileLaterBatchesCollect covers the
 // round-10 P2 finding on batch liveness: the storage-side delete stops at
 // its first failing 1000-name batch, so with 1001 queued names one
@@ -3529,9 +3713,8 @@ func TestIssue25590FailedBatchRetainsWhileLaterBatchesCollect(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { pool.Release() })
 
-	ctx := context.Background()
+	ctx := t.Context()
 	failFS := issue25590SwapProcSharedFS(t, txn)
-	txn.engine.fs = failFS
 	require.NoError(t, txn.engine.ResetGCWorkerPool(pool))
 
 	// Physical objects: the published survivor, the poisoned first-batch
@@ -3542,68 +3725,132 @@ func TestIssue25590FailedBatchRetainsWhileLaterBatchesCollect(t *testing.T) {
 		names = append(names, fmt.Sprintf("%s-%04d", unique, i))
 	}
 	poisonPath, latePath := names[0], names[1000]
+	laterOrphan := unique + "-2001"
 	publishedName := unique + "-published"
 	issue25590WriteRawFile(t, failFS.FileService, poisonPath)
 	issue25590WriteRawFile(t, failFS.FileService, latePath)
 	issue25590WriteRawFile(t, failFS.FileService, publishedName)
+	issue25590WriteRawFile(t, failFS.FileService, laterOrphan)
+
+	lastFirstBatch, laterDeleted := make(chan struct{}), make(chan struct{})
+	releaseFirst, releaseLater := make(chan struct{}), make(chan struct{})
+	var firstOnce, laterOnce sync.Once
+	unblockFirst := func() { firstOnce.Do(func() { close(releaseFirst) }) }
+	unblockLater := func() { laterOnce.Do(func() { close(releaseLater) }) }
+	drainIdle := func() <-chan struct{} {
+		txn.engine.unpublishedPending.mu.Lock()
+		defer txn.engine.unpublishedPending.mu.Unlock()
+		return txn.engine.unpublishedPending.drainIdle
+	}
+	stopScheduler := func() <-chan struct{} {
+		txn.engine.gcMu.Lock()
+		cancel, done := txn.engine.gcSchedulerCancel, txn.engine.gcSchedulerDone
+		txn.engine.gcMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return done
+	}
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		unblockFirst()
+		unblockLater()
+		join := func(done <-chan struct{}) {
+			if done == nil {
+				return
+			}
+			select {
+			case <-done:
+			case <-cleanup.Done():
+				t.Errorf("pending GC cleanup did not finish: %v", cleanup.Err())
+			}
+		}
+		join(stopScheduler())
+		txn.engine.cancelUnpublishedPendingDrains()
+		join(drainIdle())
+	})
+	wait := func(done <-chan struct{}) {
+		t.Helper()
+		require.NotNil(t, done)
+		guard, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		select {
+		case <-done:
+		case <-guard.Done():
+			t.Fatal(guard.Err())
+		}
+	}
+	var lastFirstPaths []string
+	var firstHealthyCall, laterHealthyCall int
+	txn.engine.fs = &issue25590ObservedDeleteFS{
+		FileService: failFS,
+		deleteFn: func(deleteCtx context.Context, paths ...string) error {
+			call := failFS.deleteCallCount() + 1
+			if call == 9 {
+				lastFirstPaths = slices.Clone(paths)
+				close(lastFirstBatch)
+				select {
+				case <-releaseFirst:
+				case <-deleteCtx.Done():
+					return context.Cause(deleteCtx)
+				}
+			}
+			err := failFS.Delete(deleteCtx, paths...)
+			if err == nil && len(paths) == 1 {
+				if paths[0] == latePath {
+					firstHealthyCall = call
+				} else if paths[0] == laterOrphan {
+					laterHealthyCall = call
+					close(laterDeleted)
+					// Physical deletion precedes both Delete completion and
+					// retirement from the engine's pending queue.
+					select {
+					case <-releaseLater:
+					case <-deleteCtx.Done():
+					}
+				}
+			}
+			return err
+		},
+	}
 
 	// One poisoned object in the first 1000-name batch: every deletion
 	// call that contains it fails, persistently and object-specifically.
 	failFS.armDeleteFailureFor(poisonPath)
 	txn.engine.enqueueUnpublishedPending(names)
+	firstIdle := drainIdle()
+	wait(lastFirstBatch)
+	require.Contains(t, lastFirstPaths, poisonPath)
+	require.NotContains(t, lastFirstPaths, laterOrphan)
+	require.Equal(t, 2, firstHealthyCall, "the healthy 1001st name is deleted in the first round")
 
-	// The healthy 1001st name is collected by the very first drain round -
-	// it never waits for the poisoned batch.
-	require.Eventually(t, func() bool {
-		_, statErr := failFS.StatFile(ctx, latePath)
-		return moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
-	}, 10*time.Second, 20*time.Millisecond,
-		"the healthy 1001st name must be collected while the poisoned first batch keeps failing")
-	// The poisoned batch stays owned: exactly the thousand names of the
-	// first batch remain queued once the first ladder ran out.
-	require.Eventually(t, func() bool {
-		return failFS.deleteCallCount() == 9
-	}, 15*time.Second, 50*time.Millisecond,
-		"the first ladder makes exactly nine storage calls: two batches in its first round, the poisoned one alone in rounds two to eight")
-	require.Equal(t, 1000, len(issue25590QueuedNames(txn.engine)),
-		"only the poisoned batch's thousand names stay queued")
-	require.NotContains(t, issue25590QueuedNames(txn.engine), latePath)
-	require.Contains(t, issue25590QueuedNames(txn.engine), poisonPath)
-	issue25590RequireKept(t, failFS.FileService, poisonPath,
-		"the poisoned first-batch object stays on storage")
-	issue25590RequireKept(t, failFS.FileService, publishedName,
-		"the published object of the recorded file entry")
+	// This arrival coalesces behind the first ladder's final failed batch.
+	// No scheduler exists yet; enqueue cannot start the next ladder.
+	txn.engine.enqueueUnpublishedPending([]string{laterOrphan})
+	unblockFirst()
+	wait(firstIdle)
+	require.Equal(t, 9, failFS.deleteCallCount())
+	wantPending := append(slices.Clone(names[:1000]), laterOrphan)
+	require.Equal(t, wantPending, issue25590QueuedNames(txn.engine))
+	_, err = failFS.StatFile(ctx, latePath)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	issue25590RequireKept(t, failFS.FileService, laterOrphan, "the later arrival awaits the scheduler tick")
 
-	// The accumulation counterexample: a healthy orphan arriving LATER
-	// must drain behind the still-failing batch, not queue behind it. The
-	// engine's own GC-lifecycle tick - the autonomous retry owner of the
-	// r9 review - hands the poisoned-plus-healthy queue to a fresh ladder
-	// no matter when the tail of the first ladder released its slot:
-	// this phase schedules nothing manually.
+	// Only the real engine scheduler can start the second ladder.
 	issue25590WithPendingGCTicker(t, 5*time.Millisecond)
 	issue25590RunEngineGCScheduler(t, txn.engine)
-	laterOrphan := unique + "-2001"
-	issue25590WriteRawFile(t, failFS.FileService, laterOrphan)
-	txn.engine.enqueueUnpublishedPending([]string{laterOrphan})
-	require.Eventually(t, func() bool {
-		_, statErr := failFS.StatFile(ctx, laterOrphan)
-		return moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
-	}, 15*time.Second, 20*time.Millisecond,
-		"a healthy orphan arriving later drains behind the poisoned batch exactly once")
-	// Stop the GC scheduler so the second ladder is the last one: the
-	// exact-call oracle below stays deterministic.
-	txn.engine.gcMu.Lock()
-	schedCancel := txn.engine.gcSchedulerCancel
-	txn.engine.gcMu.Unlock()
-	if schedCancel != nil {
-		schedCancel()
-	}
-	require.Eventually(t, func() bool {
-		return failFS.deleteCallCount() == 18
-	}, 15*time.Second, 50*time.Millisecond,
-		"the second ladder adds exactly nine more storage calls on the same shape")
-	require.Equal(t, 1000, len(issue25590QueuedNames(txn.engine)),
-		"only the poisoned batch's thousand names remain queued forever failing")
+	wait(laterDeleted)
+	require.Equal(t, 11, laterHealthyCall)
+	_, err = failFS.StatFile(ctx, laterOrphan)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+	require.Equal(t, wantPending, issue25590QueuedNames(txn.engine), "physical deletion is not queue settlement")
+	wait(stopScheduler())
+	secondIdle := drainIdle()
+	unblockLater()
+	wait(secondIdle)
+	require.Equal(t, 18, failFS.deleteCallCount())
+	require.Equal(t, names[:1000], issue25590QueuedNames(txn.engine))
 	issue25590RequireKept(t, failFS.FileService, poisonPath,
 		"the poisoned object is still on storage after both ladders")
 	issue25590RequireKept(t, failFS.FileService, publishedName,
@@ -3692,7 +3939,6 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { pool.Release() })
 
-	ctx := context.Background()
 	failFS := issue25590SwapProcSharedFS(t, txn)
 	txn.engine.fs = failFS
 	require.NoError(t, txn.engine.ResetGCWorkerPool(pool))
@@ -3705,33 +3951,37 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 
 	prodBudget := unpublishedPendingDrainBudget
 	issue25590WithCleanupKnob(t, &unpublishedPendingDrainBudget, 100*time.Millisecond)
-	// The stall resolves well after the budget already aborts the
-	// ladder's first attempt - a context-less drain would stay parked
-	// until then and collect the file, the budget owns the return.
+	// Keep the storage call blocked until the budget ends the actual drain.
+	// Waiting for its join handle proves that release cannot have ended it.
 	release := failFS.armDeleteBlock()
-	stall := time.AfterFunc(4*time.Second, release)
-	t.Cleanup(func() { stall.Stop(); release() })
+	waitForDrain := func(timeout time.Duration) bool {
+		pending := &txn.engine.unpublishedPending
+		pending.mu.Lock()
+		idle := pending.drainIdle
+		pending.mu.Unlock()
+		if idle == nil {
+			return true
+		}
+		select {
+		case <-idle:
+			return true
+		case <-time.After(timeout):
+			return false
+		}
+	}
+	t.Cleanup(func() {
+		release()
+		txn.engine.cancelUnpublishedPendingDrains()
+		if !waitForDrain(10 * time.Second) {
+			t.Error("cleanup drain did not stop before restoring the budget")
+		}
+	})
 	txn.engine.enqueueUnpublishedPending([]string{orphanPath})
-
-	// The ladder's first deletion parks on the stall, the budget aborts
-	// it, and no further round runs: one parked call, the file still on
-	// storage, the name still owned by the queue - and that state is
-	// stable well past the moment the stall resolves.
-	require.Eventually(t, func() bool {
-		txn.engine.unpublishedPending.mu.Lock()
-		defer txn.engine.unpublishedPending.mu.Unlock()
-		return len(txn.engine.unpublishedPending.names) == 1
-	}, 3*time.Second, 20*time.Millisecond,
-		"the queued name survives the budget-spent ladder")
-	require.Eventually(t, func() bool {
-		return failFS.blockedDeleteCalls() == 1
-	}, 3*time.Second, 10*time.Millisecond,
-		"the ladder's first deletion parks inside the stall before the budget aborts it")
-	require.Never(t, func() bool {
-		_, statErr := failFS.StatFile(ctx, orphanPath)
-		return failFS.blockedDeleteCalls() != 1 || moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
-	}, 6*time.Second, 50*time.Millisecond,
-		"the budget-spent ladder must make exactly one parked attempt and never collect the stalled file")
+	require.True(t, waitForDrain(3*time.Second), "the budget must end the drain while deletion is blocked")
+	require.Equal(t, 1, failFS.blockedDeleteCalls())
+	require.Zero(t, failFS.deleteCallCount())
+	require.Equal(t, []string{orphanPath}, issue25590QueuedNames(txn.engine))
+	issue25590RequireKept(t, failFS.FileService, orphanPath, "the timed out deletion must leave the queued file on storage")
 
 	// The stall ends and the next drain - scheduled through a real
 	// enqueue - collects everything through the now-unblocked storage.
@@ -3744,21 +3994,10 @@ func TestIssue25590DrainBudgetBoundsTheLadder(t *testing.T) {
 	laterOrphan := unique + "-2001"
 	issue25590WriteRawFile(t, failFS.FileService, laterOrphan)
 	txn.engine.enqueueUnpublishedPending([]string{laterOrphan})
-	require.Eventually(t, func() bool {
-		_, errA := failFS.StatFile(ctx, orphanPath)
-		_, errB := failFS.StatFile(ctx, laterOrphan)
-		return moerr.IsMoErrCode(errA, moerr.ErrFileNotFound) &&
-			moerr.IsMoErrCode(errB, moerr.ErrFileNotFound)
-	}, 10*time.Second, 20*time.Millisecond,
-		"the drain after the stall collects both objects through one healthy deletion")
-	// The file system can observe both deletions a few microseconds before
-	// the helper's retire-filter empties the queue under the mutex: a
-	// successful drain must still be ABLE to reach the empty queue, never
-	// instantly BE there - so wait for the retirement, not a moment.
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(txn.engine)) == 0
-	}, 5*time.Second, 5*time.Millisecond,
-		"a successful drain empties the queue")
+	require.True(t, waitForDrain(10*time.Second), "the recovery drain must finish")
+	issue25590RequireGone(t, failFS.FileService, orphanPath, "the orphan from the timed out drain")
+	issue25590RequireGone(t, failFS.FileService, laterOrphan, "the orphan from the new enqueue")
+	require.Empty(t, issue25590QueuedNames(txn.engine), "the recovered batch must retire both names")
 	require.Equal(t, 1, failFS.deleteCallCount(),
 		"exactly one deletion reached the storage - the recovered batch")
 	require.Equal(t, 2, failFS.blockedDeleteCalls(),
@@ -4579,14 +4818,14 @@ func TestIssue25590RollbackProducersEnterTheCapacityBound(t *testing.T) {
 		// rollback selector can never find again.
 		require.NoError(t, objectio.SetObjectStatsBlkCnt(stats, 1))
 		require.NoError(t, objectio.SetObjectStatsRowCnt(stats, 1))
-		bat := colexec.AllocCNS3ResultBat(false)
+		bat := colexec.AllocCNS3ResultBat(false, tx.proc.Mp())
 		require.NoError(t, colexec.ExpandObjectStatsToBatch(
 			tx.proc.GetMPool(), false, bat, true, *stats))
 		defer bat.Clean(tx.proc.GetMPool())
 		name := stats.ObjectName().String()
 		tx.Lock()
 		err := tx.WriteFileLocked(
-			INSERT, 1, 7, 1, "db", "tbl", name, bat, DNStore{})
+			INSERT, 1, 7, 1, "db", "tbl", name, bat, catalog.ObjectInsertAttrs, DNStore{})
 		tx.Unlock()
 		return name, err
 	}
@@ -4852,8 +5091,8 @@ func TestIssue25590TerminalAndCloseReturnWhileGCAdmissionStalls(t *testing.T) {
 			}
 
 			// One real orphaned object the terminal path owns.
-			unique := "issue25590-" + uuid.NewString()[:8]
-			orphanPath := unique + "-orphan"
+			unique := uuid.NewString()[:8]
+			orphanPath := "issue25590-" + unique + "-orphan"
 			issue25590WriteRawFile(t, failFS.FileService, orphanPath)
 			issue25590InjectOwnedOrphan(t, txn, orphanPath)
 
@@ -4868,10 +5107,10 @@ func TestIssue25590TerminalAndCloseReturnWhileGCAdmissionStalls(t *testing.T) {
 			// while that real submission is parked, pre-fix gcMu stayed
 			// held; the names need no physical presence because the
 			// deletions park at the wrapper before any storage read.
+			// Keep these synthetic names short: gcFiles logs the full set.
 			batchNames := make([]string, 0, 6*GCBatchOfFileCount)
 			for i := 0; i < 6*GCBatchOfFileCount; i++ {
-				batchNames = append(batchNames,
-					fmt.Sprintf("%s-batch-%05d", unique, i))
+				batchNames = append(batchNames, fmt.Sprintf("%s-%04x", unique, i))
 			}
 			gcReturned := make(chan error, 1)
 			go func() { gcReturned <- gcFiles(txn, cloneGCTxnRollback, batchNames...) }()
@@ -5125,81 +5364,64 @@ func TestIssue25590AdmissionPreservesTotalAcrossOwnershipTransfers(t *testing.T)
 // queue, must NOT conclude behind it, waits for the handoff, and
 // collects the parked caller's name before Close returns.
 func TestIssue25590CloseWaitsForParkedGCProducer(t *testing.T) {
-	colexec.NewServer("")
-	txn := newTransactionWithActivePKTableForTest(t, "pk")
-	e := txn.engine
-	e.pClient = PushClient{}
+	synctest.Test(t, func(t *testing.T) {
+		fs := newCleanFS(t)
+		const name = "producer-orphan"
+		issue25590WriteRawFile(t, fs, name)
 
-	pool, err := ants.NewPool(GCPoolSize)
-	require.NoError(t, err)
-	t.Cleanup(func() { pool.Release() })
+		pool, err := ants.NewPool(1)
+		require.NoError(t, err)
+		op, stop := client.NewTestTxnOperator(t.Context())
+		defer stop()
+		e := &Engine{gcPool: pool, fs: fs}
+		txn := &Transaction{engine: e, op: op}
 
-	failFS := issue25590SwapProcSharedFS(t, txn)
-	e.fs = failFS
-	require.NoError(t, e.ResetGCWorkerPool(pool))
-	issue25590WithCleanupKnob(
-		t, &unpublishedPendingCloseDrainTimeout, 10*time.Second)
+		admitted := make(chan struct{})
+		releaseProducer := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseProducer) })
+		gcFilesAfterAdmit = func() {
+			close(admitted)
+			<-releaseProducer
+		}
 
-	unique := "issue25590-" + uuid.NewString()[:8]
-	producerName := unique + "-producer-orphan"
-	issue25590WriteRawFile(t, failFS.FileService, producerName)
+		gcReturned := make(chan error, 1)
+		go func() {
+			defer close(gcReturned)
+			gcReturned <- gcFiles(txn, cloneGCTxnRollback, name)
+		}()
+		defer func() {
+			release()
+			<-gcReturned
+			gcFilesAfterAdmit = nil
+			_ = e.Close()
+		}()
+		synctest.Wait()
+		select {
+		case <-admitted:
+		default:
+			t.Fatal("GC caller did not reach the admission barrier")
+		}
+		require.Empty(t, issue25590QueuedNames(e), "the parked producer still owns the orphan")
 
-	// Park a real gcFiles caller between its admission snapshot and its
-	// first pool submission — the descheduled-caller window round 14
-	// arms exactly.
-	hookHit := make(chan struct{})
-	releaseProducer := make(chan struct{})
-	gcFilesAfterAdmit = func() {
-		close(hookHit)
-		<-releaseProducer
-	}
-	defer func() { gcFilesAfterAdmit = nil }()
+		closeReturned := make(chan error, 1)
+		go func() { closeReturned <- e.Close() }()
+		// Let the drain poll the empty queue while the admitted producer is
+		// still parked. Inside synctest this advances only the virtual clock.
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		require.True(t, pool.IsClosed())
+		select {
+		case err := <-closeReturned:
+			t.Fatalf("Close returned while the admitted producer still owned the orphan: %v", err)
+		default:
+		}
 
-	gcReturned := make(chan error, 1)
-	go func() {
-		gcReturned <- gcFiles(txn, cloneGCTxnRollback, producerName)
-	}()
-	<-hookHit
-	e.gcMu.Lock()
-	producers := e.gcProducers
-	e.gcMu.Unlock()
-	require.Equal(t, int64(1), producers,
-		"the parked caller is registered as an outstanding producer")
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer owns the name: no owner sees it yet")
-
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Eventually(t, pool.IsClosed, 5*time.Second, 5*time.Millisecond,
-		"Close released the idle pool and entered the coordinated final drain")
-	// The final drain sees the empty queue — and must not conclude
-	// while the producer count is above zero.
-	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("Close concluded on the empty queue while an admitted GC producer was still parked: %v", closeErr)
-	case <-time.After(2 * time.Second):
-	}
-	require.Empty(t, issue25590QueuedNames(e),
-		"the parked producer still owes its handoff: the queue stayed empty")
-
-	// Resume the producer: the pool release already refused its
-	// submission — the lossless handoff is its landing, and Close's
-	// coordinated drain collects it inside the same shutdown deadline.
-	close(releaseProducer)
-	require.NoError(t, <-gcReturned,
-		"gcFiles returns nil through the lossless handoff")
-	require.Eventually(t, func() bool {
-		return len(issue25590QueuedNames(e)) == 1
-	}, 5*time.Second, 5*time.Millisecond,
-		"the resumed producer's handoff reached the queue")
-
-	closeErr := <-closeReturned
-	require.NoError(t, closeErr,
-		"Close concluded only after the parked producer's handoff was collected")
-	require.Empty(t, issue25590QueuedNames(e),
-		"queue empty at Close return")
-	issue25590RequireGone(t, failFS.FileService, producerName,
-		"the coordinated final drain deleted the parked producer's name before Close returned")
+		release()
+		require.NoError(t, <-gcReturned, "GC hands off the orphan after the pool closes")
+		require.NoError(t, <-closeReturned)
+		require.Empty(t, issue25590QueuedNames(e), "queue empty at Close return")
+		issue25590RequireGone(t, fs, name, "Close deleted the producer's orphan before returning")
+	})
 }
 
 // TestIssue25590AdmissionBoundedWhileCleanupDeletionStalls pins the
@@ -5503,6 +5725,7 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// Park the terminal handoff exactly inside the round-15 window.
 	hookHit := make(chan struct{})
 	resumeHandoff := make(chan struct{})
+	resume := sync.OnceFunc(func() { close(resumeHandoff) })
 	orphanHandoffAfterClear = func() {
 		close(hookHit)
 		<-resumeHandoff
@@ -5522,9 +5745,37 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	require.Equal(t, int64(1), liveBefore,
 		"the failed publication's orphan is live-accounted before the transfer")
 
-	rollbackDone := make(chan error, 1)
-	go func() { rollbackDone <- txn.Rollback(ctx) }()
-	<-hookHit
+	wait := func(done <-chan struct{}, operation string) bool {
+		t.Helper()
+		select {
+		case <-done:
+			return true
+		case <-time.After(15 * time.Second):
+			t.Errorf("%s did not finish", operation)
+			return false
+		}
+	}
+	rollbackDone := make(chan struct{})
+	var rollbackErr error
+	go func() {
+		rollbackErr = txn.Rollback(ctx)
+		close(rollbackDone)
+	}()
+	var closeDone chan struct{}
+	defer func() {
+		resume()
+		wait(rollbackDone, "rollback cleanup")
+		if closeDone != nil {
+			wait(closeDone, "engine close cleanup")
+		}
+	}()
+	select {
+	case <-hookHit:
+	case <-rollbackDone:
+		t.Fatalf("rollback returned before parking the orphan transfer: %v", rollbackErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("rollback did not reach the orphan transfer")
+	}
 
 	// Mid-window: the names left the transaction's list and reached no
 	// owner. Round 16 makes the parked transfer HOLD the queue mutex
@@ -5552,25 +5803,31 @@ func TestIssue25590CloseWaitsForParkedOrphanHandoff(t *testing.T) {
 	// teardown - let alone run the pre-release drain join or observe an
 	// empty queue. The pool therefore stays unreleased, and Close
 	// un-returned, for as long as the transfer is parked mid-window.
-	closeReturned := make(chan error, 1)
-	go func() { closeReturned <- e.Close() }()
-	require.Never(t, pool.IsClosed, 2*time.Second, 5*time.Millisecond,
-		"Close cannot release its pool behind a parked mid-window transfer: it waits behind the window's queue mutex before its first queue-side step")
+	closeDone = make(chan struct{})
+	var closeErr error
+	go func() {
+		closeErr = e.Close()
+		close(closeDone)
+	}()
+	require.Eventually(t, e.dynamicCtx.closed.Load, 5*time.Second, 5*time.Millisecond,
+		"Close must start while the orphan transfer is parked")
 	select {
-	case closeErr := <-closeReturned:
-		t.Fatalf("round-15 finding 2: Close concluded while a transaction-owned orphan transfer was still parked mid-window: %v", closeErr)
+	case <-closeDone:
+		t.Fatalf("Close concluded while a transaction-owned orphan transfer was parked: %v", closeErr)
 	case <-time.After(2 * time.Second):
 	}
+	require.False(t, pool.IsClosed(), "Close cannot release the pool while the transfer holds the queue mutex")
 
 	// Resume the handoff INSIDE the shutdown budget: the enqueue makes
 	// the names visible, the scheduling on the closed engine refuses and
 	// leaves them queued, the registration drops, and Close's own final
 	// drain collects — the physical deletion happens before Close
 	// returns, on storage that was healthy the whole time.
-	close(resumeHandoff)
-	require.NoError(t, <-rollbackDone,
-		"the resumed rollback completed its handoff and returned")
-	closeErr := <-closeReturned
+	resume()
+	if !wait(rollbackDone, "resumed rollback") || !wait(closeDone, "engine close") {
+		return
+	}
+	require.NoError(t, rollbackErr, "the resumed rollback completed its handoff and returned")
 	require.NoError(t, closeErr,
 		"Close concluded only after the resumed orphan transfer was collected")
 	require.Empty(t, issue25590QueuedNames(e),
@@ -5734,6 +5991,28 @@ func TestIssue25590LateOrphanRegistrationCollectedBeforeShutdown(t *testing.T) {
 	require.Zero(t, producers, "no producer registration survived")
 }
 
+// TestIssue25590SuccessfulDrainReschedulesCoalescedArrival pins the
+// successful-drain completion boundary: an enqueue that coalesces behind
+// the active drain must trigger another pass when that drain finishes.
+func TestIssue25590SuccessfulDrainReschedulesCoalescedArrival(t *testing.T) {
+	e := NewEngineForTest(nil)
+	e.unpublishedPending.mu.Lock()
+	e.unpublishedPending.drainScheduled = true
+	e.unpublishedPending.drainIdle = make(chan struct{})
+	e.unpublishedPending.mu.Unlock()
+
+	// This enqueue lands after the successful drain's empty snapshot but
+	// before its completion releases the coalescing slot. Its schedule call
+	// is therefore coalesced behind the still-active drain.
+	lateName := "issue25590-arrived-before-drain-completion"
+	e.enqueueUnpublishedPending([]string{lateName})
+
+	require.True(t, e.clearUnpublishedPendingSchedule(true),
+		"successful completion must request another drain for the coalesced arrival")
+	require.Equal(t, []string{lateName}, issue25590QueuedNames(e),
+		"the queued ownership remains intact until the rescheduled drain runs")
+}
+
 // TestIssue25590QueueMembershipDeduplicatesAtScale pins the round-11
 // requirement that replaced the linear membership scans: the engine
 // queue answers duplicates from the membership index, keeps the index in
@@ -5822,6 +6101,18 @@ func TestIssue25590QueueMembershipDeduplicatesAtScale(t *testing.T) {
 func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	budget := process.MustNewExecutionResourceBudget(64<<20, 64<<20)
+	parent, initErr := budget.OpenGeneration(1)
+	require.NoError(t, initErr)
+	require.NoError(t, txn.proc.SetExecutionResourceBudgetForTesting(parent))
+	t.Cleanup(parent.Close)
+	t.Cleanup(func() {
+		txn.closeWorkspaceAllocation()
+		if txn.workspaceAccount != nil {
+			require.Zero(t, txn.workspaceAccount.Snapshot().Used)
+		}
+		require.Zero(t, budget.AggregateUsed())
+	})
 	issue25590InitDumpableFixture(t, txn)
 
 	ctx := context.Background()
@@ -5883,21 +6174,21 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	}
 	rowidVec, err := txn.batchAllocNewRowIds(len(pks))
 	require.NoError(t, err)
-	defer rowidVec.Free(txn.proc.Mp())
+	defer rowidVec.Free(txn.workspaceMP())
 	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 	batchA := batch.NewWithSize(3)
-	batchA.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a", "v"})
-	rowidCol := vector.NewVec(types.T_Rowid.ToType())
+	batchAAttrs := []string{objectio.PhysicalAddr_Attr, "a", "v"}
+	rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-	aCol := vector.NewVec(types.T_int64.ToType())
+	aCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(aCol, pks, nil, txn.proc.Mp()))
-	vCol := vector.NewVec(types.T_int64.ToType())
+	vCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(vCol, vals, nil, txn.proc.Mp()))
 	batchA.Vecs[0] = rowidCol
 	batchA.Vecs[1] = aCol
 	batchA.Vecs[2] = vCol
 	batchA.SetRowCount(len(pks))
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -5905,6 +6196,7 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 		databaseName: "db",
 		tableName:    "ctbl",
 		bat:          batchA,
+		attrs:        batchAAttrs,
 	})
 	smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 	txn.Lock()
@@ -5943,20 +6235,19 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	// the only record that those rows are gone.
 	admit()
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a"})
-	rowidVec2 := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec2 := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		rowidVec2, []types.Rowid{
 			types.NewRowid(&tailFirstBlock, 0),
 			types.NewRowid(&tailFirstBlock, 1),
 		}, nil, txn.proc.Mp()))
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		pkVec, []int64{pks[tailRowStart], pks[tailRowStart+1]}, nil, txn.proc.Mp()))
 	delBat.Vecs[0] = rowidVec2
 	delBat.Vecs[1] = pkVec
 	delBat.SetRowCount(2)
-	out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID)
+	out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID, txn.proc.Mp())
 	require.NoError(t, delErr)
 	t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	require.Equal(t, 1, txn.deletedBlocks.size())
@@ -5973,6 +6264,27 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 		"the dump's recorded objects are the only owned obligations")
 	require.Zero(t, inFlight)
 
+	// Saturate the real memory controller before clean-object republication.
+	// It must refuse its owned copy before rewriting or retiring any object.
+	account := txn.workspaceAccount
+	usedBefore := account.Snapshot().Used
+	original := txn.writes[metaIdx].bat
+	reservation, reserveErr := txn.workspaceGeneration.ReserveTransientMemory(
+		txn.workspaceGeneration.Cap() - txn.workspaceGeneration.Used())
+	require.NoError(t, reserveErr)
+	t.Cleanup(func() { reservation.Release() })
+	txn.Lock()
+	memoryErr := txn.compactDeletionOnObjsLocked(ctx)
+	txn.Unlock()
+	reservation.Release()
+	require.ErrorIs(t, memoryErr, mpool.ErrAllocationAccountCapacity)
+	require.Same(t, original, txn.writes[metaIdx].bat)
+	require.Len(t, txn.writes, 1)
+	require.Equal(t, usedBefore, account.Snapshot().Used)
+	require.Equal(t, 1, txn.deletedBlocks.size())
+	require.Len(t, txn.deletedBlocks.offsets[ctblID][tailFirstBlock], 2)
+	require.Len(t, failFS.persistedSnapshot(), objCount, "memory refusal must precede dirty replacement persistence")
+
 	// The pinned bound: every per-object reservation a replacement's
 	// spilling writer would book is refused before anything persists.
 	knobSaved := unpublishedPendingAdmissionLimit
@@ -5987,6 +6299,7 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
+	require.Equal(t, usedBefore, account.Snapshot().Used, "failed dirty rewrite must refund every staged clean copy")
 	require.ErrorContains(t, err, "workspace admission paused",
 		"a saturated bound refuses the dirty replacement's persistence and the compaction fails the admission whole")
 
@@ -5994,7 +6307,7 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	// them; wiping them resurrects the deleted rows.
 	require.Equal(t, 1, txn.deletedBlocks.size(),
 		"the refused compaction keeps the dirty object's pending deletions")
-	require.Len(t, txn.deletedBlocks.offsets[tailFirstBlock], 2,
+	require.Len(t, txn.deletedBlocks.offsets[ctblID][tailFirstBlock], 2,
 		"both marked offsets survive the refused pass")
 
 	// The original metadata batch is byte-identical - its release is
@@ -6067,6 +6380,12 @@ func TestIssue25590CompactionRefusalRetainsDirtyObjectSources(t *testing.T) {
 	require.NotEqual(t, lastStats.ObjectName().String(), rewriteNames[0],
 		"the dirty object's replacement is a NEW storage object, not its original")
 	repubNames := make([]string, 0, objCount-1)
+	require.Positive(t, account.Snapshot().Used)
+	for _, index := range idxes {
+		// Every staged batch is a workspace copy charged to the workspace account.
+		require.Contains(t, txn.workspaceCopies, txn.writes[index].bat,
+			"dirty replacement and every clean republication need the workspace account")
+	}
 	for i := 1; i < objCount; i++ {
 		repubNames = append(repubNames, issue25590StatsNamesOfMeta(t, txn, idxes[i])...)
 	}
@@ -6128,6 +6447,7 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { pool.Release() })
 	require.NoError(t, e.ResetGCWorkerPool(pool))
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, e))
 
 	rel, err := txn.getTable(ctx, 1, "db", "tbl")
 	require.NoError(t, err)
@@ -6136,8 +6456,7 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 
 	writeRows := func(pks ...int64) *batch.Batch {
 		bat := batch.NewWithSize(1)
-		bat.SetAttributes([]string{"pk"})
-		pkCol := vector.NewVec(types.T_int64.ToType())
+		pkCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.proc.Mp()))
 		bat.Vecs[0] = pkCol
 		bat.SetRowCount(len(pks))
@@ -6210,12 +6529,12 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 	_, _, inFlightA := ledger()
 	require.Equal(t, int64(1), inFlightA,
 		"the persisted object holds exactly one unreleased reservation")
-	meta1, err := w1.SyncAndFillBlockInfoBat(ctx)
+	meta1, err := w1.SyncAndFillBlockInfoBat(ctx, txn.proc.Mp())
 	require.NoError(t, err)
 	t.Cleanup(func() { meta1.Clean(txn.proc.Mp()) })
 	txn.Lock()
 	err = txn.WriteFileLocked(INSERT, 1, 7, 42, "db", "tbl",
-		"", meta1, DNStore{})
+		"", meta1, catalog.ObjectInsertAttrs, DNStore{})
 	txn.Unlock()
 	require.NoError(t, err,
 		"the record of the reserved object converts its own reservation")
@@ -6270,6 +6589,167 @@ func TestIssue25590DirectWritesReserveAndRetainOnUnwind(t *testing.T) {
 		"the unwound writer's object, deleted by the engine queue once its record never came")
 	issue25590RequireKept(t, failFS.FileService, recordedName,
 		"the RECORDED object's file - its deletion is owned by its record's lifecycle, never by an unwind")
+}
+
+// issue25590GCOrder is where the engine GC worker, which a completed compaction
+// hands its rewritten originals to, is while the test checks the completed
+// pass. The worker deletes the files, ends their ledger ownership, then drops
+// the transaction's recorded copy, all without the transaction lock.
+type issue25590GCOrder string
+
+const (
+	issue25590GCDeleting issue25590GCOrder = "worker about to delete"
+	issue25590GCDeleted  issue25590GCOrder = "worker deleted, not settled"
+	issue25590GCSettled  issue25590GCOrder = "worker finished"
+	issue25590GCRacing   issue25590GCOrder = "worker racing"
+)
+
+func issue25590ForEachGCOrder(t *testing.T, test func(t *testing.T, order issue25590GCOrder)) {
+	for _, order := range []issue25590GCOrder{
+		issue25590GCDeleting, issue25590GCDeleted, issue25590GCSettled, issue25590GCRacing,
+	} {
+		t.Run(string(order), func(t *testing.T) { test(t, order) })
+	}
+}
+
+// issue25590ArmGCOrder, called before the pass, makes the worker stop where
+// order says. reach, called after the pass, returns once it is there; objects
+// is how many the pass records. release lets it go on.
+func issue25590ArmGCOrder(
+	t *testing.T, txn *Transaction, fs *issue25590PostPersistFailFS,
+	order issue25590GCOrder, objects int,
+) (reach, release func()) {
+	t.Helper()
+	reach, release = func() {}, func() {}
+	parked := func(count *int) func() {
+		return func() {
+			require.Eventually(t, func() bool {
+				fs.mu.Lock()
+				defer fs.mu.Unlock()
+				return *count == 1
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	switch order {
+	case issue25590GCDeleting:
+		release = fs.armDeleteIgnoreCtxBlock()
+		reach = parked(&fs.ignoredDeletes)
+	case issue25590GCDeleted:
+		gate := make(chan struct{})
+		release = sync.OnceFunc(func() { close(gate) })
+		fs.mu.Lock()
+		fs.afterDelete = gate
+		fs.mu.Unlock()
+		reach = parked(&fs.deletedParked)
+	case issue25590GCSettled:
+		reach = func() {
+			require.Eventually(t, func() bool {
+				return issue25590GCIsSettled(txn, objects)
+			}, 30*time.Second, time.Millisecond)
+		}
+	}
+	t.Cleanup(release)
+	return reach, release
+}
+
+// issue25590GCIsSettled reports whether the GC worker is done with every
+// object but the n recorded ones.
+func issue25590GCIsSettled(txn *Transaction, n int) bool {
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	accepted := len(q.gcAccepted)
+	q.mu.Unlock()
+	return accepted == 0 && len(issue25590RecordedSnapshot(txn)) == n
+}
+
+// issue25590AssertCompactedOwnership checks who owns each object of a
+// completed compaction: kept are the objects its records name, dirty the
+// originals it rewrote. Most of it holds wherever the worker is; the rest is
+// what order fixes.
+func issue25590AssertCompactedOwnership(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	kept, dirty []string, order issue25590GCOrder,
+) {
+	t.Helper()
+	// Against the worker's order, so that what is gone here is gone below.
+	recorded := issue25590RecordedSnapshot(txn)
+	q := &txn.engine.unpublishedPending
+	q.mu.Lock()
+	owned := make(map[string]int, len(q.ownedNames)) // to its accepted GC jobs
+	for name := range q.ownedNames {
+		owned[name] = q.gcAccepted[name]
+	}
+	live, inFlight, accepted, queued := q.live, q.inFlight, len(q.gcAccepted), slices.Clone(q.names)
+	q.mu.Unlock()
+
+	require.Equal(t, int64(len(owned)), live)
+	require.Zero(t, inFlight)
+	for _, name := range slices.Concat(kept, dirty) {
+		require.NotContains(t, queued, name, "no deletion failed, so none is queued for retry")
+	}
+	for _, name := range kept {
+		require.Contains(t, owned, name, "a live object keeps its owner")
+		require.Zero(t, owned[name], "no GC job may hold a live object")
+		require.Contains(t, recorded, name)
+		issue25590RequireKept(t, fs, name, "a live object")
+	}
+	ownedDirty := 0
+	for _, name := range dirty {
+		jobs, isOwned := owned[name]
+		_, isRecorded := recorded[name]
+		if isOwned {
+			ownedDirty++
+			require.Equal(t, 1, jobs, "an owned original is owed to one GC job")
+			require.True(t, isRecorded, "the recorded copy goes after the ownership")
+		} else {
+			issue25590RequireGone(t, fs, name, "an original loses its owner only once deleted")
+		}
+		switch order {
+		case issue25590GCDeleting:
+			require.True(t, isOwned)
+			issue25590RequireKept(t, fs, name, "the worker has not deleted it")
+		case issue25590GCDeleted:
+			require.True(t, isOwned, "the worker has not settled it")
+			issue25590RequireGone(t, fs, name, "the worker has deleted it")
+		case issue25590GCSettled:
+			require.False(t, isOwned)
+			require.False(t, isRecorded)
+		}
+	}
+	require.Equal(t, len(kept)+ownedDirty, len(owned), "one member per object, and no other")
+	require.Equal(t, ownedDirty, accepted)
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+}
+
+// issue25590AssertGCOrder checks the completed pass, whose metadata entries
+// are idxes, at order. It then lets the worker finish, checking at every step
+// it can observe, and where it ends.
+func issue25590AssertGCOrder(
+	t *testing.T, txn *Transaction, fs fileservice.FileService,
+	idxes []int, originals map[string]bool, order issue25590GCOrder, release func(),
+) {
+	t.Helper()
+	// The records name the replacements and the clean originals; the other
+	// originals are the ones rewritten.
+	kept := make([]string, 0, len(idxes))
+	for _, idx := range idxes {
+		kept = append(kept, issue25590StatsNamesOfMeta(t, txn, idx)...)
+	}
+	dirty := make([]string, 0, 2)
+	for name := range originals {
+		if !slices.Contains(kept, name) {
+			dirty = append(dirty, name)
+		}
+	}
+	require.Len(t, kept, len(originals))
+	require.Len(t, dirty, 2)
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, order)
+	release()
+	for start := time.Now(); !issue25590GCIsSettled(txn, len(kept)); {
+		issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCRacing)
+		require.Less(t, time.Since(start), 30*time.Second, "the worker did not settle")
+	}
+	issue25590AssertCompactedOwnership(t, txn, fs, kept, dirty, issue25590GCSettled)
 }
 
 func issue25590AssertLiveMapSize(t *testing.T, txn *Transaction, want int, msgAndArgs ...interface{}) {
@@ -6329,6 +6809,10 @@ func issue25590RecordedLen(txn *Transaction) int {
 // persisted-but-unrecorded replacement to the cleanup ownership so the
 // queue drains the orphaned file while every original stays kept.
 func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements)
+}
+
+func issue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -6356,6 +6840,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	require.NoError(t, err)
 	t.Cleanup(func() { gcPool.Release() })
 	require.NoError(t, e.ResetGCWorkerPool(gcPool))
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, e))
 
 	// The data-column table whose dirty objects the pass rewrites:
 	// [a(pk), v, rowid] exactly like a physical table's def.
@@ -6404,21 +6889,21 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	}
 	rowidVec, err := txn.batchAllocNewRowIds(totalRows)
 	require.NoError(t, err)
-	defer rowidVec.Free(txn.proc.Mp())
+	defer rowidVec.Free(txn.workspaceMP())
 	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 	batchA := batch.NewWithSize(3)
-	batchA.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a", "v"})
-	rowidCol := vector.NewVec(types.T_Rowid.ToType())
+	batchAAttrs := []string{objectio.PhysicalAddr_Attr, "a", "v"}
+	rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-	aCol := vector.NewVec(types.T_int64.ToType())
+	aCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(aCol, pks, nil, txn.proc.Mp()))
-	vCol := vector.NewVec(types.T_int64.ToType())
+	vCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(vCol, vals, nil, txn.proc.Mp()))
 	batchA.Vecs[0] = rowidCol
 	batchA.Vecs[1] = aCol
 	batchA.Vecs[2] = vCol
 	batchA.SetRowCount(totalRows)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -6426,6 +6911,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 		databaseName: "db",
 		tableName:    "ctbl",
 		bat:          batchA,
+		attrs:        batchAAttrs,
 	})
 	smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 	txn.Lock()
@@ -6466,8 +6952,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	// object's first blocks - TWO dirty objects for the next pass.
 	admit()
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a"})
-	rowidVec2 := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec2 := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		rowidVec2, []types.Rowid{
 			types.NewRowid(&headFirstBlock, 0),
@@ -6475,7 +6960,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 			types.NewRowid(&tailFirstBlock, 0),
 			types.NewRowid(&tailFirstBlock, 1),
 		}, nil, txn.proc.Mp()))
-	pk2Vec := vector.NewVec(types.T_int64.ToType())
+	pk2Vec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(
 		pk2Vec,
 		[]int64{pks[0], pks[1], pks[tailRowStart], pks[tailRowStart+1]},
@@ -6483,7 +6968,7 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	delBat.Vecs[0] = rowidVec2
 	delBat.Vecs[1] = pk2Vec
 	delBat.SetRowCount(4)
-	out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID)
+	out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID, txn.proc.Mp())
 	require.NoError(t, delErr)
 	t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	require.Equal(t, 2, txn.deletedBlocks.size(),
@@ -6531,9 +7016,9 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 			"round %d: the original metadata batch is byte-identical", round)
 		require.Equal(t, 2, txn.deletedBlocks.size(),
 			"round %d: both dirty objects' pending deletions stay for the retry", round)
-		require.Len(t, txn.deletedBlocks.offsets[headFirstBlock], 2,
+		require.Len(t, txn.deletedBlocks.offsets[ctblID][headFirstBlock], 2,
 			"round %d: the head object's marks stay exact", round)
-		require.Len(t, txn.deletedBlocks.offsets[tailFirstBlock], 2,
+		require.Len(t, txn.deletedBlocks.offsets[ctblID][tailFirstBlock], 2,
 			"round %d: the tail object's marks stay exact", round)
 		issue25590AssertLiveMapSize(t, txn, objCount,
 			"round %d: the staged record's admission retracted - only the dump's objects stay recorded", round)
@@ -6602,10 +7087,12 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 	// originals retire only now - and no duplicated live entry from the
 	// half-recorded earlier pass exists anywhere.
 	unpublishedPendingAdmissionLimit = knobSaved
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, objCount)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass under the restored bound completes")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size(),
 		"the completed compaction embodies the deletions and clears their marks")
@@ -6632,11 +7119,8 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 		issue25590RequireKept(t, failFS.FileService, name,
 			"the completed pass's replacement object")
 	}
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(objCount+2), live,
-		"replacements' reservations converted into exactly one owned member per object")
-	require.Zero(t, inFlight)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	require.Empty(t, txn.pendingObjectCleanup)
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, originalNames, order, release)
 }
 
 // TestIssue25590RecordFailureAfterStagedReplacementRetracts is the
@@ -6651,6 +7135,10 @@ func TestIssue25590TwoDirtyObjectCompactionIsAtomicAcrossReplacements(t *testing
 // the cleanup ownership, and the retried pass - with the refusal disarmed -
 // rewrites both objects without duplicating any surviving row.
 func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
+	issue25590ForEachGCOrder(t, issue25590RecordFailureAfterStagedReplacementRetracts)
+}
+
+func issue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T, order issue25590GCOrder) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	issue25590InitDumpableFixture(t, txn)
@@ -6674,6 +7162,7 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { gcPool.Release() })
 	require.NoError(t, e.ResetGCWorkerPool(gcPool))
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, e))
 
 	dbv := txn.databaseOps.existAndActive(genDatabaseKey(1, "db"))
 	require.NotNil(t, dbv)
@@ -6727,21 +7216,21 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 		}
 		rowidVec, err := txn.batchAllocNewRowIds(rowsPerTable)
 		require.NoError(t, err)
-		defer rowidVec.Free(txn.proc.Mp())
+		defer rowidVec.Free(txn.workspaceMP())
 		rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 		bat := batch.NewWithSize(3)
-		bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a", "v"})
-		rowidCol := vector.NewVec(types.T_Rowid.ToType())
+		batAttrs := []string{objectio.PhysicalAddr_Attr, "a", "v"}
+		rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-		aCol := vector.NewVec(types.T_int64.ToType())
+		aCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(aCol, pks, nil, txn.proc.Mp()))
-		vCol := vector.NewVec(types.T_int64.ToType())
+		vCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(vCol, vals, nil, txn.proc.Mp()))
 		bat.Vecs[0] = rowidCol
 		bat.Vecs[1] = aCol
 		bat.Vecs[2] = vCol
 		bat.SetRowCount(rowsPerTable)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -6749,6 +7238,7 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 			databaseName: "db",
 			tableName:    tt.name,
 			bat:          bat,
+			attrs:        batAttrs,
 		})
 	}
 	smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
@@ -6770,7 +7260,7 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	for i := range txn.writes {
 		entry := txn.writes[i]
 		if entry.bat == nil || entry.bat.IsEmpty() ||
-			entry.typ != INSERT || entry.bat.Attrs[0] != catalog.BlockMeta_BlockInfo {
+			entry.typ != INSERT || entry.attrs[0] != catalog.BlockMeta_BlockInfo {
 			continue
 		}
 		metas = append(metas, metaBatInfo{idx: i, id: entry.tableId, name: entry.tableName})
@@ -6812,16 +7302,15 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 		blk types.Blockid
 	}{{metas[0].id, firstTailBlock}, {metas[1].id, secondTailBlock}} {
 		delBat := batch.NewWithSize(2)
-		delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a"})
-		rowid := vector.NewVec(types.T_Rowid.ToType())
+		rowid := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(
 			rowid, []types.Rowid{types.NewRowid(&mt.blk, 0)}, nil, txn.proc.Mp()))
-		pkOne := vector.NewVec(types.T_int64.ToType())
+		pkOne := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pkOne, []int64{1}, nil, txn.proc.Mp()))
 		delBat.Vecs[0] = rowid
 		delBat.Vecs[1] = pkOne
 		delBat.SetRowCount(1)
-		out, delErr := txn.deleteBatch(delBat, issue25590DBID, mt.id)
+		out, delErr := txn.deleteBatch(delBat, issue25590DBID, mt.id, txn.proc.Mp())
 		require.NoError(t, delErr)
 		t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 	}
@@ -6927,10 +7416,12 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	// rewrites BOTH dirty objects exactly once.
 	stageDisarm()
 	unpublishedPendingAdmissionLimit = 500000
+	reach, release := issue25590ArmGCOrder(t, txn, failFS, order, totalObjs)
 	txn.Lock()
 	err = txn.compactDeletionOnObjsLocked(ctx)
 	txn.Unlock()
 	require.NoError(t, err, "the retried pass completes with the refusal disarmed")
+	reach()
 
 	require.Zero(t, txn.deletedBlocks.size())
 	for i := range metas {
@@ -6950,11 +7441,8 @@ func TestIssue25590RecordFailureAfterStagedReplacementRetracts(t *testing.T) {
 	}
 	require.Equal(t, 2, freshReplacements,
 		"exactly two fresh replacement names - one re-rewrite per dirty object")
-	_, live, inFlight = ledger()
-	require.Equal(t, int64(totalObjs+2), live)
-	require.Zero(t, inFlight)
 	require.Empty(t, txn.pendingObjectCleanup)
-	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+	issue25590AssertGCOrder(t, txn, failFS.FileService, idxes, allOriginalNames, order, release)
 }
 
 // TestIssue25590FailedRecordCopyKeepsObjectRetrievable pins the
@@ -6989,6 +7477,7 @@ func TestIssue25590FailedRecordCopyKeepsObjectRetrievable(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { gcPool.Release() })
 	require.NoError(t, e.ResetGCWorkerPool(gcPool))
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, e))
 
 	rel, err := txn.getTable(ctx, 1, "db", "tbl")
 	require.NoError(t, err)
@@ -6997,8 +7486,7 @@ func TestIssue25590FailedRecordCopyKeepsObjectRetrievable(t *testing.T) {
 
 	writeRows := func(pks ...int64) *batch.Batch {
 		bat := batch.NewWithSize(1)
-		bat.SetAttributes([]string{"pk"})
-		pkCol := vector.NewVec(types.T_int64.ToType())
+		pkCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.proc.Mp()))
 		bat.Vecs[0] = pkCol
 		bat.SetRowCount(len(pks))
@@ -7026,14 +7514,14 @@ func TestIssue25590FailedRecordCopyKeepsObjectRetrievable(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, w1.PersistedNames(), 1)
 	nameA := w1.PersistedNames()[0]
-	metaA, err := w1.SyncAndFillBlockInfoBat(ctx)
+	metaA, err := w1.SyncAndFillBlockInfoBat(ctx, txn.proc.Mp())
 	require.NoError(t, err)
 	t.Cleanup(func() { metaA.Clean(txn.proc.Mp()) })
 
 	capSaved := mpool.CapLimit
 	mpool.CapLimit = 1
 	txn.Lock()
-	err = txn.WriteFileLocked(INSERT, 1, 7, 42, "db", "tbl", "", metaA, DNStore{})
+	err = txn.WriteFileLocked(INSERT, 1, 7, 42, "db", "tbl", "", metaA, catalog.ObjectInsertAttrs, DNStore{})
 	txn.Unlock()
 	require.Error(t, err, "the record's own batch copy fails at the allocation cap")
 	mpool.CapLimit = capSaved
@@ -7081,7 +7569,7 @@ func TestIssue25590FailedRecordCopyKeepsObjectRetrievable(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, unhooked.PersistedNames(), 1)
 	nameB := unhooked.PersistedNames()[0]
-	metaB, err := unhooked.SyncAndFillBlockInfoBat(ctx)
+	metaB, err := unhooked.SyncAndFillBlockInfoBat(ctx, txn.proc.Mp())
 	require.NoError(t, err)
 	t.Cleanup(func() { metaB.Clean(txn.proc.Mp()) })
 
@@ -7090,7 +7578,7 @@ func TestIssue25590FailedRecordCopyKeepsObjectRetrievable(t *testing.T) {
 	t.Cleanup(func() { unpublishedPendingAdmissionLimit = knobSaved })
 	currNB := txn.proc.Mp().CurrNB()
 	txn.Lock()
-	err = txn.WriteFileLocked(INSERT, 1, 7, 42, "db", "tbl", "", metaB, DNStore{})
+	err = txn.WriteFileLocked(INSERT, 1, 7, 42, "db", "tbl", "", metaB, catalog.ObjectInsertAttrs, DNStore{})
 	txn.Unlock()
 	require.ErrorContains(t, err, "workspace admission paused",
 		"the record's choke refuses the fresh name behind the pinned bound")
@@ -7149,6 +7637,7 @@ func TestIssue25590TombstoneWriterReserveAndRetainOnUnwind(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { gcPool.Release() })
 	require.NoError(t, e.ResetGCWorkerPool(gcPool))
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, e))
 
 	freshTombstone := func() *colexec.CNS3Writer {
 		return colexec.NewCNS3TombstoneWriterForService(
@@ -7165,13 +7654,12 @@ func TestIssue25590TombstoneWriterReserveAndRetainOnUnwind(t *testing.T) {
 	writeDeletes := func(pks ...int64) *batch.Batch {
 		rowidVec, err := txn.batchAllocNewRowIds(len(pks))
 		require.NoError(t, err)
-		defer rowidVec.Free(txn.proc.Mp())
+		defer rowidVec.Free(txn.workspaceMP())
 		rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 		bat := batch.NewWithSize(2)
-		bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-		rowidCol := vector.NewVec(types.T_Rowid.ToType())
+		rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-		pkCol := vector.NewVec(types.T_int64.ToType())
+		pkCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.proc.Mp()))
 		bat.Vecs[0] = rowidCol
 		bat.Vecs[1] = pkCol
@@ -7272,6 +7760,51 @@ func issue25590NewRound21TxnForTest(t *testing.T) (*Transaction, *issue25590Post
 	return txn, failFS
 }
 
+// issue25590NewRound21ManualDrainTxnForTest keeps the real GC pool while
+// preventing its background queue drain from racing a test's manual drain.
+func issue25590NewRound21ManualDrainTxnForTest(t *testing.T) (*Transaction, *issue25590PostPersistFailFS) {
+	t.Helper()
+	txn, fs := issue25590NewRound21TxnForTest(t)
+	t.Cleanup(issue25590FreezeUnpublishedDrainScheduling(t, txn.engine))
+	return txn, fs
+}
+
+// issue25590BlockDrainUntilObserved holds physical deletes until the caller
+// has inspected the queue, then releases and joins the scheduled worker.
+func issue25590BlockDrainUntilObserved(t *testing.T, e *Engine, fs *issue25590PostPersistFailFS) func() {
+	t.Helper()
+	blockedBefore := fs.blockedDeleteCalls()
+	release := fs.armDeleteBlock()
+	t.Cleanup(func() {
+		release()
+		e.cancelUnpublishedPendingDrains()
+		e.unpublishedPending.mu.Lock()
+		idle := e.unpublishedPending.drainIdle
+		e.unpublishedPending.mu.Unlock()
+		if idle != nil {
+			select {
+			case <-idle:
+			case <-time.After(10 * time.Second):
+				t.Error("cleanup drain did not stop after release and cancellation")
+			}
+		}
+	})
+	return func() {
+		require.Eventually(t, func() bool { return fs.blockedDeleteCalls() > blockedBefore },
+			10*time.Second, 10*time.Millisecond, "the scheduled worker must reach the blocked delete")
+		e.unpublishedPending.mu.Lock()
+		idle := e.unpublishedPending.drainIdle
+		e.unpublishedPending.mu.Unlock()
+		require.NotNil(t, idle, "the scheduled drain must remain active while deletion is blocked")
+		release()
+		select {
+		case <-idle:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the released cleanup drain did not finish")
+		}
+	}
+}
+
 // issue25590BindRound21Txn completes the lite fixture the way production
 // binds a session's process: the process carries the transaction operator,
 // so the structural workspace resolution (WorkspaceSinkerCapacityOption)
@@ -7280,9 +7813,6 @@ func issue25590NewRound21TxnForTest(t *testing.T) (*Transaction, *issue25590Post
 func issue25590BindRound21Txn(t *testing.T, txn *Transaction) {
 	t.Helper()
 	txn.proc.Base.TxnOperator = txn.op
-	if txn.cn_flushed_s3_tombstone_object_stats_list == nil {
-		txn.cn_flushed_s3_tombstone_object_stats_list = new(sync.Map)
-	}
 	if mockOp, ok := txn.op.(*mock_frontend.MockTxnOperator); ok {
 		mockOp.EXPECT().EnterIncrStmt().AnyTimes()
 		mockOp.EXPECT().ExitIncrStmt().AnyTimes()
@@ -7299,10 +7829,9 @@ func issue25590Round21TombstoneStatsBatch(
 ) *batch.Batch {
 	t.Helper()
 	bat := batch.NewWithSize(2)
-	bat.SetAttributes([]string{catalog.ObjectMeta_ObjectStats, "pk"})
-	statsVec := vector.NewVec(types.T_text.ToType())
+	statsVec := vector.NewVec(types.T_text.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(statsVec, stats.Marshal(), false, mp))
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(pkVec, int64(1), false, mp))
 	bat.Vecs[0] = statsVec
 	bat.Vecs[1] = pkVec
@@ -7348,13 +7877,12 @@ func issue25590Round22PushTombstoneResult(
 	if err != nil {
 		return "", stats, w, err
 	}
-	defer rowidVec.Free(txn.proc.Mp())
+	defer rowidVec.Free(txn.workspaceMP())
 	rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 	bat := batch.NewWithSize(2)
-	bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
-	rowidCol := vector.NewVec(types.T_Rowid.ToType())
+	rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-	pkCol := vector.NewVec(types.T_int64.ToType())
+	pkCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(pkCol, []int64{1, 2}, nil, txn.proc.Mp()))
 	bat.Vecs[0] = rowidCol
 	bat.Vecs[1] = pkCol
@@ -7383,7 +7911,7 @@ func issue25590Round22PushTombstoneResult(
 // the commit publishes it, nothing deletes the physical object, and the
 // ledger retires it exactly once.
 func TestIssue25590InflightPublicationSurvivesDrain(t *testing.T) {
-	txn, failFS := issue25590NewRound21TxnForTest(t)
+	txn, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	ctx := context.Background()
 	e := txn.engine
 
@@ -7436,7 +7964,7 @@ func TestIssue25590InflightPublicationSurvivesDrain(t *testing.T) {
 	// metadata entry.
 	bat := issue25590Round21TombstoneStatsBatch(t, txn.proc.Mp(), stats)
 	require.NoError(t, txn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", name, bat,
+		issue25590TableID, "db", "tbl", name, bat, issue25590TombstoneStatsAttrs,
 		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
 	require.Contains(t, failFS.persistedSnapshot(), name)
 
@@ -7460,8 +7988,7 @@ func TestIssue25590InflightPublicationSurvivesDrain(t *testing.T) {
 	// The drain runs across everything: nothing is queued, the object is
 	// safe.
 	require.NoError(t, e.deleteQueuedUnpublishedPendingOnce(ctx))
-	require.Len(t, failFS.persistedSnapshot(), 1)
-	require.Equal(t, name, failFS.persistedSnapshot()[0],
+	issue25590RequireKept(t, failFS.FileService, name,
 		"the in-flight publication's physical object survives the drain after its record landed")
 
 	// The commit classifies SUCCESS: the recorded name releases as
@@ -7472,10 +7999,8 @@ func TestIssue25590InflightPublicationSurvivesDrain(t *testing.T) {
 	require.Zero(t, queued)
 	require.Zero(t, live)
 	require.Zero(t, inFlight)
-	require.Len(t, failFS.persistedSnapshot(), 1,
-		"the published object stays on storage after the successful commit")
 	require.NoError(t, e.deleteQueuedUnpublishedPendingOnce(ctx))
-	require.Len(t, failFS.persistedSnapshot(), 1,
+	issue25590RequireKept(t, failFS.FileService, name,
 		"the published object is not a deletion obligation at any drain")
 }
 
@@ -7485,7 +8010,7 @@ func TestIssue25590InflightPublicationSurvivesDrain(t *testing.T) {
 // receives the recorded object; the commit draft itself keeps the capacity
 // reserved (G3) and the success classification retires it exactly.
 func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
-	txn, failFS := issue25590NewRound21TxnForTest(t)
+	txn, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	ctx := context.Background()
 	e := txn.engine
 
@@ -7500,9 +8025,10 @@ func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
 
 	// The consumer records INSIDE the statement.
 	bat := issue25590Round21TombstoneStatsBatch(t, txn.proc.Mp(), stats)
+	defer bat.Clean(txn.proc.Mp())
 	require.NoError(t, txn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", name, bat,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", name, bat, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 
 	// Commit preparation drafts the payload: the quiesced handoff runs
 	// first (recorded-recheck), nothing moves to the queue, and — G3 — the
@@ -7522,7 +8048,7 @@ func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
 	_, live, inFlight := issue25590LedgerNow(e)
 	require.Zero(t, live)
 	require.Zero(t, inFlight)
-	require.Equal(t, name, failFS.persistedSnapshot()[0],
+	issue25590RequireKept(t, failFS.FileService, name,
 		"the published object stays on storage through the successful commit")
 }
 
@@ -7532,7 +8058,7 @@ func TestIssue25590RecordedBeforeBoundaryKeepsObjectOutofQueue(t *testing.T) {
 // in-flight guard may not become a leak (the queue receives it and the
 // drain deletes the physical file, the ledger balanced).
 func TestIssue25590UnrecordedRetainedNameDrainsAtBoundary(t *testing.T) {
-	txn, failFS := issue25590NewRound21TxnForTest(t)
+	txn, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	ctx := context.Background()
 	e := txn.engine
 
@@ -7574,7 +8100,7 @@ func TestIssue25590UnrecordedRetainedNameDrainsAtBoundary(t *testing.T) {
 // classification retires the recorded names exactly, and the unknown
 // classification retires WITHOUT deleting.
 func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
-	txnA, failFS := issue25590NewRound21TxnForTest(t)
+	txnA, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	ctx := context.Background()
 	e := txnA.engine
 	savedLimit := unpublishedPendingAdmissionLimit
@@ -7587,9 +8113,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	txnA.UpdateSnapshotWriteOffset()
 	nameA, statsA, wA := issue25590Round21PushTombstone(t, txnA, failFS)
 	batA := issue25590Round21TombstoneStatsBatch(t, txnA.proc.Mp(), statsA)
+	defer batA.Clean(txnA.proc.Mp())
 	require.NoError(t, txnA.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameA, batA,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameA, batA, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wA.Close()
 	_, live, _ := issue25590LedgerNow(e)
 	require.Equal(t, int64(1), live, "the recorded object holds the bound's one unit")
@@ -7643,9 +8170,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnC)
 	nameC, statsC, wC := issue25590Round21PushTombstone(t, txnC, failFS)
 	batC := issue25590Round21TombstoneStatsBatch(t, txnC.proc.Mp(), statsC)
+	defer batC.Clean(txnC.proc.Mp())
 	require.NoError(t, txnC.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameC, batC,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameC, batC, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wC.Close()
 	_, err = txnC.Commit(ctx)
 	require.NoError(t, err)
@@ -7670,9 +8198,10 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 	issue25590BindRound21Txn(t, txnD)
 	nameD, statsD, wD := issue25590Round21PushTombstone(t, txnD, failFS)
 	batD := issue25590Round21TombstoneStatsBatch(t, txnD.proc.Mp(), statsD)
+	defer batD.Clean(txnD.proc.Mp())
 	require.NoError(t, txnD.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameD, batD,
-		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
+		issue25590TableID, "db", "tbl", nameD, batD, issue25590TombstoneStatsAttrs,
+		catalogCreateTNStoreForTest(), 0))
 	wD.Close()
 	_, err = txnD.Commit(ctx)
 	require.NoError(t, err)
@@ -7695,7 +8224,7 @@ func TestIssue25590ParkedCommitKeepsUnitAndFailureTransfersOnce(t *testing.T) {
 // binding — the exact residues the manually-optioned r20 tombstone test
 // could not see.
 func TestIssue25590StandaloneDeleteFlushProducerBindsReservesAndHandsOver(t *testing.T) {
-	txn, failFS := issue25590NewRound21TxnForTest(t)
+	txn, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	ctx := context.Background()
 	e := txn.engine
 	savedLimit := unpublishedPendingAdmissionLimit
@@ -7723,8 +8252,8 @@ func TestIssue25590StandaloneDeleteFlushProducerBindsReservesAndHandsOver(t *tes
 	segmentID := objectio.NewSegmentid()
 	blkID0 := objectio.NewBlockid(segmentID, 0, 0)
 	bigDeleteBatch := func(n int) *batch.Batch {
-		rowidCol := vector.NewVec(types.T_Rowid.ToType())
-		pkCol := vector.NewVec(types.T_int64.ToType())
+		rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
+		pkCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		rowids := make([]types.Rowid, 0, n)
 		pks := make([]int64, 0, n)
 		for i := 0; i < n; i++ {
@@ -7734,7 +8263,6 @@ func TestIssue25590StandaloneDeleteFlushProducerBindsReservesAndHandsOver(t *tes
 		require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
 		require.NoError(t, vector.AppendFixedList(pkCol, pks, nil, txn.proc.Mp()))
 		bat := batch.NewWithSize(2)
-		bat.SetAttributes([]string{catalog.Row_ID, "pk"})
 		bat.Vecs[0] = rowidCol
 		bat.Vecs[1] = pkCol
 		bat.SetRowCount(n)
@@ -7791,11 +8319,12 @@ func TestIssue25590StandaloneDeleteFlushProducerBindsReservesAndHandsOver(t *tes
 	require.Equal(t, failFS.persistedSnapshot()[len(failFS.persistedSnapshot())-1],
 		txn.pendingObjectCleanupNames()[0],
 		"the collected name is exactly the saturated flush's newest persisted object")
+	retainedName := txn.pendingObjectCleanupNames()[0]
+	persistedAtRefusal := len(failFS.persistedSnapshot())
 	argC2 := newDeletionArg()
 	err := argC2.SplitBatch(txn.proc, bigDeleteBatch(70000), argC2.OpAnalyzer)
 	require.ErrorContains(t, err, "workspace admission paused",
 		"r5/G4 (RED on r20): the production deletion writer's spill is refused at a saturated bound — the missing binding was exactly this leg's hole")
-	persistedAtRefusal := len(failFS.persistedSnapshot())
 	require.Len(t, failFS.persistedSnapshot(), persistedAtRefusal,
 		"the refused spill persisted nothing new")
 	argC2.Free(txn.proc, true, err)
@@ -7803,6 +8332,7 @@ func TestIssue25590StandaloneDeleteFlushProducerBindsReservesAndHandsOver(t *tes
 	// refused one contributes nothing; the boundary + drain collect the
 	// physical file and the ledger empties exactly.
 	names := append([]string(nil), txn.pendingObjectCleanupNames()...)
+	require.Equal(t, []string{retainedName}, names)
 	txn.Lock()
 	txn.handoffPendingObjectCleanupLocked(true)
 	txn.Unlock()
@@ -7852,12 +8382,12 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 		"r5/G2 (RED on r20): the transferred settlement retires the fragment's owned membership")
 	require.Zero(t, inFlightR,
 		"r5/G2 (RED on r20): the transferred settlement retires the fragment's reservation")
-	require.Contains(t, failFS.persistedSnapshot(), nameR,
+	issue25590RequireKept(t, failFS.FileService, nameR,
 		"the transferred settlement deleted nothing — the coordinator owns the fate")
 
 	// The coordinator acknowledges by recording: its own engine's ledger
 	// carries the object, its success classification retires it.
-	coordinatorTxn, _ := issue25590NewRound21TxnForTest(t)
+	coordinatorTxn, _ := issue25590NewRound21ManualDrainTxnForTest(t)
 	engineC := coordinatorTxn.engine
 	engineC.fs = failFS
 	coordinatorTxn.StartStatement()
@@ -7865,7 +8395,7 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 	coordinatorTxn.UpdateSnapshotWriteOffset()
 	batR := issue25590Round21TombstoneStatsBatch(t, coordinatorTxn.proc.Mp(), statsR)
 	require.NoError(t, coordinatorTxn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameR, batR,
+		issue25590TableID, "db", "tbl", nameR, batR, catalog.ObjectDeleteAttrs,
 		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
 	_, liveC, _ := issue25590LedgerNow(engineC)
 	require.Equal(t, int64(1), liveC,
@@ -7875,7 +8405,7 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 	_, liveC, inFlightC := issue25590LedgerNow(engineC)
 	require.Zero(t, liveC)
 	require.Zero(t, inFlightC)
-	require.Contains(t, failFS.persistedSnapshot(), nameR,
+	issue25590RequireKept(t, failFS.FileService, nameR,
 		"the published remote-produced object survives the coordinator's commit")
 
 	// THE REFUSED ACKNOWLEDGMENT: a second fragment run releases (settles
@@ -7915,7 +8445,7 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 	require.NoError(t, engineC.reserveUnpublishedPendingObject(parkedName))
 	batR2 := issue25590Round21TombstoneStatsBatch(t, coordinatorTxn2.proc.Mp(), statsR2)
 	err := coordinatorTxn2.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameR2, batR2,
+		issue25590TableID, "db", "tbl", nameR2, batR2, catalog.ObjectDeleteAttrs,
 		metadata.TNService{ServiceID: "issue25590-dn"}, 0)
 	require.ErrorContains(t, err, "workspace admission paused",
 		"the saturated recording side refuses the fragment's record")
@@ -7951,13 +8481,16 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 	nameR3, _, wR3 := issue25590Round21PushTombstone(t, fragmentTxn3, failFS)
 	fragmentTxn3.RetainUnrecordedS3Objects([]string{nameR3}, "remote fragment teardown on a failed run")
 	wR3.Close()
+	releaseDrain := issue25590BlockDrainUntilObserved(t, engineR, failFS)
 	require.NoError(t, fragmentTxn3.FinalizeRemoteFragmentWorkspace(ctx, false))
 	require.Equal(t, []string{nameR3}, issue25590QueuedNames(engineR),
 		"the failed run's settlement retained the names on the fragment engine's own queue")
-	require.NoError(t, engineR.deleteQueuedUnpublishedPendingOnce(ctx))
+	issue25590RequireKept(t, failFS.FileService, nameR3, "the blocked drain has not deleted the object")
+	releaseDrain()
 	issue25590RequireGone(t, failFS.FileService, nameR3,
 		"the failed fragment's object, deleted by the fragment engine's drain — a reachable owner everywhere")
-	_, liveR3, inFlightR3 := issue25590LedgerNow(engineR)
+	queuedR3, liveR3, inFlightR3 := issue25590LedgerNow(engineR)
+	require.Zero(t, queuedR3)
 	require.Zero(t, liveR3)
 	require.Zero(t, inFlightR3)
 }
@@ -7981,9 +8514,9 @@ func TestIssue25590RemoteFragmentSettlement(t *testing.T) {
 func TestIssue25590RemoteIntakeAdoptsBeforeRelease(t *testing.T) {
 	ctx := context.Background()
 	colexec.NewServer("")
-	fragmentTxn, failFS := issue25590NewRound21TxnForTest(t)
+	fragmentTxn, failFS := issue25590NewRound21ManualDrainTxnForTest(t)
 	engineR := fragmentTxn.engine
-	coordinatorTxn, _ := issue25590NewRound21TxnForTest(t)
+	coordinatorTxn, _ := issue25590NewRound21ManualDrainTxnForTest(t)
 	engineC := coordinatorTxn.engine
 	engineC.fs = failFS
 
@@ -8018,7 +8551,7 @@ func TestIssue25590RemoteIntakeAdoptsBeforeRelease(t *testing.T) {
 	coordinatorTxn.UpdateSnapshotWriteOffset()
 	batA := issue25590Round21TombstoneStatsBatch(t, coordinatorTxn.proc.Mp(), statsA)
 	require.NoError(t, coordinatorTxn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameA, batA,
+		issue25590TableID, "db", "tbl", nameA, batA, catalog.ObjectDeleteAttrs,
 		metadata.TNService{ServiceID: "issue25590-dn"}, 0))
 	_, liveC2, inFlightC2 := issue25590LedgerNow(engineC)
 	require.Equal(t, int64(1), liveC2,
@@ -8098,7 +8631,7 @@ func TestIssue25590RemoteIntakeAdoptsBeforeRelease(t *testing.T) {
 		t, objectio.FJ_CNWorkspaceRecordStageFailed, 0, "tbl")
 	batC := issue25590Round21TombstoneStatsBatch(t, coordinatorTxn3.proc.Mp(), statsC)
 	err := coordinatorTxn3.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-		issue25590TableID, "db", "tbl", nameC, batC,
+		issue25590TableID, "db", "tbl", nameC, batC, catalog.ObjectDeleteAttrs,
 		metadata.TNService{ServiceID: "issue25590-dn"}, 0)
 	require.ErrorContains(t, err, "fault injection: workspace record staging failed",
 		"the record's preparation failed after the intake adoption - before its admission")
@@ -8263,7 +8796,7 @@ func TestIssue25590SustainedTwoEngineRefusalBounded(t *testing.T) {
 			recTxn.UpdateSnapshotWriteOffset()
 			batRec := issue25590Round21TombstoneStatsBatch(t, recTxn.proc.Mp(), stats)
 			require.NoError(t, recTxn.writeFileWithAutoIncrEpoch(DELETE, 1, issue25590DBID,
-				issue25590TableID, "db", "tbl", name, batRec,
+				issue25590TableID, "db", "tbl", name, batRec, catalog.ObjectDeleteAttrs,
 				metadata.TNService{ServiceID: "issue25590-dn"}, 0))
 			recTxn.EndStatement()
 		} else {
@@ -8332,7 +8865,7 @@ func TestIssue25590OrdinaryQueryRowsCannotBecomeCleanupObligations(t *testing.T)
 	// r22 intake fixture.
 	fragmentTxn, failFS := issue25590NewRound21TxnForTest(t)
 	engineR := fragmentTxn.engine
-	recordingFix, _ := issue25590NewRound21TxnForTest(t)
+	recordingFix, _ := issue25590NewRound21ManualDrainTxnForTest(t)
 	engineC := recordingFix.engine
 	engineC.fs = failFS
 
@@ -8381,11 +8914,11 @@ func TestIssue25590OrdinaryQueryRowsCannotBecomeCleanupObligations(t *testing.T)
 	// no reachable intake surface claims them as ownership metadata.
 	ordinary := func(txn *Transaction) *batch.Batch {
 		bat := batch.NewWithSize(5)
-		bat.Vecs[0] = vector.NewVec(types.T_uint8.ToType())
-		bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
-		bat.Vecs[2] = vector.NewVec(types.T_uint64.ToType())
-		bat.Vecs[3] = vector.NewVec(types.T_varchar.ToType())
-		bat.Vecs[4] = vector.NewVec(types.T_text.ToType())
+		bat.Vecs[0] = vector.NewVec(types.T_uint8.ToType(), txn.proc.Mp())
+		bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), txn.proc.Mp())
+		bat.Vecs[2] = vector.NewVec(types.T_uint64.ToType(), txn.proc.Mp())
+		bat.Vecs[3] = vector.NewVec(types.T_varchar.ToType(), txn.proc.Mp())
+		bat.Vecs[4] = vector.NewVec(types.T_text.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixed(bat.Vecs[0], uint8(1), false, txn.proc.Mp()))
 		require.NoError(t, vector.AppendFixed(bat.Vecs[1], uint64(2), false, txn.proc.Mp()))
 		require.NoError(t, vector.AppendFixed(bat.Vecs[2], uint64(3), false, txn.proc.Mp()))
@@ -8454,13 +8987,15 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 	recordingFix, _ := issue25590NewRound21TxnForTest(t)
 	engineC := recordingFix.engine
 	engineC.fs = failFS
+	resumeDrain := sync.OnceFunc(issue25590FreezeUnpublishedDrainScheduling(t, engineC))
+	t.Cleanup(resumeDrain)
 
 	// RECEIVER - the standalone INSERT result stream.
 	nameA, statsA, wA := issue25590Round21PushTombstone(t, fragmentTxn, failFS)
 	insTxn := newTransactionWithActivePKTableForTest(t, "pk")
 	insTxn.engine = engineC
 	issue25590BindRound21Txn(t, insTxn)
-	insBatch := colexec.AllocCNS3ResultBat(false)
+	insBatch := colexec.AllocCNS3ResultBat(false, insTxn.proc.Mp())
 	require.NoError(t, colexec.ExpandObjectStatsToBatch(
 		insTxn.proc.Mp(), false, insBatch, true, statsA))
 	insBatch.SetRowCount(insBatch.Vecs[1].Length())
@@ -8505,8 +9040,8 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 	tailBytes, err := tail.MarshalBinary()
 	require.NoError(t, err)
 	rowBat := batch.NewWithSize(2)
-	rowBat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
-	rowBat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+	rowBat.Vecs[0] = vector.NewVec(types.T_Rowid.ToType(), delTxn.proc.Mp())
+	rowBat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), delTxn.proc.Mp())
 	require.NoError(t, vector.AppendFixed(rowBat.Vecs[0], types.RandomRowid(), false, delTxn.proc.Mp()))
 	require.NoError(t, vector.AppendFixed(rowBat.Vecs[1], int64(7), false, delTxn.proc.Mp()))
 	rowBat.SetRowCount(1)
@@ -8514,14 +9049,10 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 	rowBytes, err := rowBat.MarshalBinary()
 	require.NoError(t, err)
 	delBatch := batch.NewWithSize(4)
-	delBatch.SetAttributes([]string{
-		catalog.BlockMeta_Delete_ID, catalog.BlockMeta_DeltaLoc,
-		catalog.BlockMeta_Type, catalog.BlockMeta_Partition,
-	})
-	delBatch.Vecs[0] = vector.NewVec(types.T_text.ToType())
-	delBatch.Vecs[1] = vector.NewVec(types.T_text.ToType())
-	delBatch.Vecs[2] = vector.NewVec(types.T_int8.ToType())
-	delBatch.Vecs[3] = vector.NewVec(types.T_int32.ToType())
+	delBatch.Vecs[0] = vector.NewVec(types.T_text.ToType(), delTxn.proc.Mp())
+	delBatch.Vecs[1] = vector.NewVec(types.T_text.ToType(), delTxn.proc.Mp())
+	delBatch.Vecs[2] = vector.NewVec(types.T_int8.ToType(), delTxn.proc.Mp())
+	delBatch.Vecs[3] = vector.NewVec(types.T_int32.ToType(), delTxn.proc.Mp())
 	require.NoError(t, vector.AppendBytes(delBatch.Vecs[0], []byte("blk-a"), false, delTxn.proc.Mp()))
 	require.NoError(t, vector.AppendBytes(delBatch.Vecs[1], rowBytes, false, delTxn.proc.Mp()))
 	require.NoError(t, vector.AppendFixed(delBatch.Vecs[2], int8(1), false, delTxn.proc.Mp()))
@@ -8566,7 +9097,7 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 	for i := 0; i < bound+1; i++ {
 		name, stats, w := issue25590Round21PushTombstone(t, fragmentTxn3, failFS)
 		satNames = append(satNames, name)
-		bat := colexec.AllocCNS3ResultBat(false)
+		bat := colexec.AllocCNS3ResultBat(false, fragmentTxn3.proc.Mp())
 		require.NoError(t, colexec.ExpandObjectStatsToBatch(
 			fragmentTxn3.proc.Mp(), false, bat, true, stats))
 		bat.SetRowCount(bat.Vecs[1].Length())
@@ -8582,8 +9113,8 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 	savedLimit := unpublishedPendingAdmissionLimit
 	unpublishedPendingAdmissionLimit = bound
 	t.Cleanup(func() { unpublishedPendingAdmissionLimit = savedLimit })
-	unblockDeletes := failFS.armDeleteBlock()
-	t.Cleanup(unblockDeletes)
+	releaseDrain := issue25590BlockDrainUntilObserved(t, engineC, failFS)
+	resumeDrain()
 
 	satTxn := newTransactionWithActivePKTableForTest(t, "pk")
 	satTxn.engine = engineC
@@ -8617,12 +9148,18 @@ func TestIssue25590StandaloneProducerFormatsAdoptBeforeRelease(t *testing.T) {
 		"the bounded accounting holds through the stalled drain - deletion is blocked, so the backlog cannot retire yet")
 	// The blocked backend stalls the physical retirement; once the
 	// drain can delete again the whole bounded backlog retires.
-	unblockDeletes()
-	require.NoError(t, engineC.deleteQueuedUnpublishedPendingOnce(ctx))
+	for _, name := range satNames[:bound] {
+		issue25590RequireKept(t, failFS.FileService, name, "the blocked drain has not deleted the object")
+	}
+	releaseDrain()
 	for _, name := range satNames[:bound] {
 		issue25590RequireGone(t, failFS.FileService, name,
 			"the bounded backlog retires physically once the drain can delete")
 	}
+	queued, live, inFlight := issue25590LedgerNow(engineC)
+	require.Zero(t, queued)
+	require.Zero(t, live)
+	require.Zero(t, inFlight)
 }
 
 // TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement pins the
@@ -8721,21 +9258,21 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 		}
 		rowidVec, err := txn.batchAllocNewRowIds(rowsPerObject)
 		require.NoError(t, err)
-		t.Cleanup(func() { rowidVec.Free(txn.proc.Mp()) })
+		t.Cleanup(func() { rowidVec.Free(txn.workspaceMP()) })
 		rowids := vector.MustFixedColNoTypeCheck[types.Rowid](rowidVec)
 		bat := batch.NewWithSize(3)
-		bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a", "v"})
-		rowidCol := vector.NewVec(types.T_Rowid.ToType())
+		batAttrs := []string{objectio.PhysicalAddr_Attr, "a", "v"}
+		rowidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(rowidCol, rowids, nil, txn.proc.Mp()))
-		aCol := vector.NewVec(types.T_int64.ToType())
+		aCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(aCol, pks, nil, txn.proc.Mp()))
-		vCol := vector.NewVec(types.T_int64.ToType())
+		vCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(vCol, pks, nil, txn.proc.Mp()))
 		bat.Vecs[0] = rowidCol
 		bat.Vecs[1] = aCol
 		bat.Vecs[2] = vCol
 		bat.SetRowCount(rowsPerObject)
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			accountId:    1,
 			databaseId:   issue25590DBID,
@@ -8743,6 +9280,7 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 			databaseName: "db",
 			tableName:    "ctbl",
 			bat:          bat,
+			attrs:        batAttrs,
 		})
 		smallObjsDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 		txn.Lock()
@@ -8775,21 +9313,20 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 			pks[r] = nextPK - int64(rows) + int64(r)
 		}
 		delBat := batch.NewWithSize(2)
-		delBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a"})
-		rowidVec2 := vector.NewVec(types.T_Rowid.ToType())
+		rowidVec2 := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(rowidVec2, rowids, nil, txn.proc.Mp()))
-		pk2Vec := vector.NewVec(types.T_int64.ToType())
+		pk2Vec := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 		require.NoError(t, vector.AppendFixedList(pk2Vec, pks, nil, txn.proc.Mp()))
 		delBat.Vecs[0] = rowidVec2
 		delBat.Vecs[1] = pk2Vec
 		delBat.SetRowCount(rows)
 		admit()
-		out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID)
+		out, delErr := txn.deleteBatch(delBat, issue25590DBID, ctblID, txn.proc.Mp())
 		require.NoError(t, delErr)
 		t.Cleanup(func() { out.Clean(txn.proc.Mp()) })
 		require.Equal(t, 1, txn.deletedBlocks.size(),
 			"the full delete marks the object's single block")
-		require.Len(t, txn.deletedBlocks.offsets[block], rows,
+		require.Len(t, txn.deletedBlocks.offsets[ctblID][block], rows,
 			"the object's every row is a pending deletion")
 		txn.EndStatement()
 	}
@@ -8888,21 +9425,21 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 	}
 	mixedRowidVec, err := txn.batchAllocNewRowIds(mixedRows)
 	require.NoError(t, err)
-	t.Cleanup(func() { mixedRowidVec.Free(txn.proc.Mp()) })
+	t.Cleanup(func() { mixedRowidVec.Free(txn.workspaceMP()) })
 	mixedRowids := vector.MustFixedColNoTypeCheck[types.Rowid](mixedRowidVec)
 	mixedBat := batch.NewWithSize(3)
-	mixedBat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a", "v"})
-	mRidCol := vector.NewVec(types.T_Rowid.ToType())
+	mixedBatAttrs := []string{objectio.PhysicalAddr_Attr, "a", "v"}
+	mRidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(mRidCol, mixedRowids, nil, txn.proc.Mp()))
-	mACol := vector.NewVec(types.T_int64.ToType())
+	mACol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(mACol, mixedPKs, nil, txn.proc.Mp()))
-	mVCol := vector.NewVec(types.T_int64.ToType())
+	mVCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(mVCol, mixedPKs, nil, txn.proc.Mp()))
 	mixedBat.Vecs[0] = mRidCol
 	mixedBat.Vecs[1] = mACol
 	mixedBat.Vecs[2] = mVCol
 	mixedBat.SetRowCount(mixedRows)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   issue25590DBID,
@@ -8910,6 +9447,7 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 		databaseName: "db",
 		tableName:    "ctbl",
 		bat:          mixedBat,
+		attrs:        mixedBatAttrs,
 	})
 	mixedDisarm := issue25590ArmKeyedFault(t, objectio.FJ_CNFlushSmallObjs, 20, "")
 	txn.Lock()
@@ -8929,37 +9467,53 @@ func TestIssue25590FullyDeletedObjectLeavesNoEmptyReplacement(t *testing.T) {
 	mixedObjNames := make([]string, 0, len(mixedStatsCol))
 	var deletedObjName string
 	var deletedRows int
+	var totalObjectRows int
 	for i := range mixedStatsCol {
 		st := objectio.ObjectStats(mixedStatsCol[i].GetByteSlice(mixedStatsArea))
 		mixedObjNames = append(mixedObjNames, st.ObjectName().String())
+		totalObjectRows += int(st.Rows())
 		if i == 0 {
 			deletedObjName = st.ObjectName().String()
 			deletedRows = int(st.Rows())
 		}
 	}
+	require.GreaterOrEqual(t, len(mixedObjNames), 2, "the mixed round must have a surviving object")
+	require.Equal(t, mixedRows, totalObjectRows)
 	mixedInfoCol, mixedInfoArea := vector.MustVarlenaRawData(txn.writes[mixedMeta].bat.Vecs[0])
-	firstMixedBlock := objectio.DecodeBlockInfo(
-		mixedInfoCol[0].GetByteSlice(mixedInfoArea)).BlockID
+	firstMixedInfo := objectio.DecodeBlockInfo(mixedInfoCol[0].GetByteSlice(mixedInfoArea))
+	firstMixedStats := objectio.ObjectStats(mixedStatsCol[0].GetByteSlice(mixedStatsArea))
+	firstLocation := firstMixedInfo.MetaLocation()
+	firstMeta, err := objectio.FastLoadObjectMeta(ctx, &firstLocation, false, failFS)
+	require.NoError(t, err)
+	firstDataMeta := firstMeta.MustDataMeta()
 	txn.EndStatement()
 
 	// A full deletion of the FIRST object's every row.
 	delRowids := make([]types.Rowid, deletedRows)
 	delPKs := make([]int64, deletedRows)
-	for r := range delRowids {
-		delRowids[r] = types.NewRowid(&firstMixedBlock, uint32(r))
-		delPKs[r] = nextPK - int64(mixedRows) + int64(r)
+	r := 0
+	for block := uint32(0); block < firstMixedStats.BlkCnt(); block++ {
+		info := objectio.DecodeBlockInfo(mixedInfoCol[block].GetByteSlice(mixedInfoArea))
+		require.True(t, info.BlockID.Object().EQ(firstMixedInfo.BlockID.Object()))
+		blockRows := firstDataMeta.GetBlockMeta(block).GetRows()
+		require.LessOrEqual(t, r+int(blockRows), deletedRows)
+		for offset := uint32(0); offset < blockRows; offset++ {
+			delRowids[r] = types.NewRowid(&info.BlockID, offset)
+			delPKs[r] = nextPK - int64(mixedRows) + int64(r) + 1
+			r++
+		}
 	}
+	require.Equal(t, deletedRows, r)
 	requiring := batch.NewWithSize(2)
-	requiring.SetAttributes([]string{objectio.PhysicalAddr_Attr, "a"})
-	delRidCol := vector.NewVec(types.T_Rowid.ToType())
+	delRidCol := vector.NewVec(types.T_Rowid.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(delRidCol, delRowids, nil, txn.proc.Mp()))
-	delPKCol := vector.NewVec(types.T_int64.ToType())
+	delPKCol := vector.NewVec(types.T_int64.ToType(), txn.proc.Mp())
 	require.NoError(t, vector.AppendFixedList(delPKCol, delPKs, nil, txn.proc.Mp()))
 	requiring.Vecs[0] = delRidCol
 	requiring.Vecs[1] = delPKCol
 	requiring.SetRowCount(deletedRows)
 	admit()
-	outMixed, delErr := txn.deleteBatch(requiring, issue25590DBID, ctblID)
+	outMixed, delErr := txn.deleteBatch(requiring, issue25590DBID, ctblID, txn.proc.Mp())
 	require.NoError(t, delErr)
 	t.Cleanup(func() { outMixed.Clean(txn.proc.Mp()) })
 	require.GreaterOrEqual(t, txn.deletedBlocks.size(), 1,
@@ -9001,3 +9555,10 @@ func liveEntryCount(txn *Transaction) int {
 	}
 	return live
 }
+
+// Column names of the issue25590 test batch helpers.
+var (
+	issue25590InsertAttrs         = []string{objectio.PhysicalAddr_Attr, "v"}
+	issue25590PKInsertAttrs       = []string{objectio.PhysicalAddr_Attr, "pk"}
+	issue25590TombstoneStatsAttrs = []string{catalog.ObjectMeta_ObjectStats, "pk"}
+)

@@ -15,12 +15,13 @@
 package optools
 
 import (
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const embeddedSetup = `source ./run_ut.sh UT
@@ -114,16 +115,7 @@ if [[ " $* " == *' -c '* ]]; then
   trap 'touch "$CASE_DIR/stopped-$leaf"; exit 143' TERM
   printf '%s\n' "$$" > "$CASE_DIR/pid-$leaf"
   printf 'ready\n' >&8
-  if [[ "$MODE" == build-cancel && -n "${RUNNER_PID:-}" ]]; then
-   while :; do
-    if [[ -e "$CASE_DIR/join-waiting" ]]; then
-     if mkdir "$CASE_DIR/term-sent" 2>/dev/null; then kill -TERM "$RUNNER_PID"; fi
-    fi
-    read -r -t 1 _ <&9 || true
-   done
-  else
-   read -r _ <&9
-  fi
+  read -r _ <&9
  fi
  if [[ "$MODE" == reclaim ]]; then
   if [[ "$leaf" == a ]]; then read -r _ <&7; fi
@@ -335,9 +327,11 @@ func TestEmbeddedPrebuiltAdmission(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			script := embeddedSetup + `
 scope=$'github.com/matrixorigin/matrixone/pkg/bootstrap\ngithub.com/matrixorigin/matrixone/pkg/embed\ngithub.com/matrixorigin/matrixone/pkg/tests/arrowload\ngithub.com/matrixorigin/matrixone/pkg/tests/sqlintegration\ngithub.com/matrixorigin/matrixone/pkg/tests/dml'
-mkfifo "$CASE_DIR/release-heavy" "$CASE_DIR/release-light"
-exec 10<>"$CASE_DIR/release-heavy" 11<>"$CASE_DIR/release-light"
-release_children() { printf 'release\nrelease\nrelease\n' >&10; printf 'release\nrelease\n' >&11; }
+# Concurrent Bash readers do not consume FIFO lines atomically. Give each
+# light package its own release channel; heavy packages execute exclusively.
+mkfifo "$CASE_DIR/release-heavy" "$CASE_DIR/release-arrowload" "$CASE_DIR/release-dml"
+exec 10<>"$CASE_DIR/release-heavy" 11<>"$CASE_DIR/release-arrowload" 12<>"$CASE_DIR/release-dml"
+release_children() { printf 'release\nrelease\nrelease\n' >&10; printf 'arrowload\n' >&11; printf 'dml\n' >&12; }
 driver_pid=""
 cleanup_driver() {
  release_children
@@ -351,6 +345,19 @@ artifact_dir=$CLUSTER_PREBUILD_DIR
  trap 'exit 143' TERM INT
  # The harness deadline bounds the fixture, including prebuild and metadata
  # discovery. FIFO reads assert event ordering, not preparation latency.
+ # Model expiry of any readiness-local clock without a wall-clock sleep.
+ # This override belongs only to the controller; dispatcher and child reads
+ # stay real. Untimed reads must consume all five real readiness messages.
+ ready_observations=0
+ function read() {
+  local argument
+  for argument in "$@"; do
+   [[ "$argument" != -t* ]] || return 142
+  done
+  builtin read "$@" || return $?
+  ready_observations=$((ready_observations + 1))
+ }
+ # Readiness is a barrier, bounded by the harness's existing outer deadline.
  for heavy in embed bootstrap; do
   read -r leaf pid <&8 || exit 100
   [[ "$leaf" == "$heavy" ]] || exit 101
@@ -363,7 +370,8 @@ artifact_dir=$CLUSTER_PREBUILD_DIR
   [[ "$first $second" == 'arrowload dml' || "$first $second" == 'dml arrowload' ]] || exit 105
   [[ "$first_pid" != "$second_pid" ]] || exit 106
   kill -0 "$first_pid" && kill -0 "$second_pid" || exit 107
-  printf 'release\nrelease\n' >&11
+  printf 'arrowload\n' >&11
+  printf 'dml\n' >&12
   read -r leaf pid <&8 || exit 108
   [[ "$leaf" == sqlintegration ]] || exit 109
   printf 'release\n' >&10
@@ -371,9 +379,14 @@ artifact_dir=$CLUSTER_PREBUILD_DIR
   for next in arrowload sqlintegration dml; do
    read -r leaf pid <&8 || exit 110
    [[ "$leaf" == "$next" ]] || exit 111
-   if [[ "$leaf" == sqlintegration ]]; then printf 'release\n' >&10; else printf 'release\n' >&11; fi
+   case "$leaf" in
+    arrowload) printf 'arrowload\n' >&11 ;;
+    dml) printf 'dml\n' >&12 ;;
+    sqlintegration) printf 'release\n' >&10 ;;
+   esac
   done
  fi
+ [[ "$ready_observations" == 5 ]] || exit 116
 ) &
 driver_pid=$!
 status=0
@@ -385,7 +398,7 @@ driver_pid=""
 if [[ "$MODE" == heavy-failure ]]; then [[ "$status" != 0 ]] || exit 112; else [[ "$status" == 0 ]] || exit 113; fi
 [[ -z "$CLUSTER_PREBUILD_JOB_PID$CURRENT_UT_PID" && ! -d "$artifact_dir" ]] || exit 114
 # Reconstruction proves every exclusion interval, not a sampled absence.
-awk -v limit="$UT_EMBEDDED_PACKAGE_PARALLEL" '
+awk -v limit="$UT_EMBEDDED_PACKAGE_PARALLEL" -v mode="$MODE" '
 $5 == "stage=embedded" && /detail=package_index=[0-4] .*prebuilt=true/ {
  package=substr($6,7); heavy=(package !~ /\/(arrowload|dml)$/)
  if ($4 == "event=start") {
@@ -394,6 +407,8 @@ $5 == "stage=embedded" && /detail=package_index=[0-4] .*prebuilt=true/ {
   if (heavy) heavy_active++
  } else if ($4 == "event=finish") {
   if (!started[package] || finished[package]++) bad=1
+  expected_status=(mode == "heavy-failure" && package ~ /\/embed$/) ? "status=7" : "status=0"
+  if ($7 != expected_status) bad=1
   active--; if (heavy) heavy_active--
  }
  if (active<0 || active>limit) bad=1
@@ -429,7 +444,11 @@ if [[ "$1" == tool && "$2" == test2json ]]; then
  [[ " $* " == *' -test.run=.* '* || "${!#}" == '-test.run=.*' ]] || exit 123
  mkdir "$CASE_DIR/executed-$leaf" || exit 124
  printf '%s %s\n' "$leaf" "$$" >&8
- case "$leaf" in arrowload|dml) read -r _ <&11 ;; *) read -r _ <&10 ;; esac
+ case "$leaf" in
+  arrowload) read -r released <&11; [[ "$released" == "$leaf" ]] || exit 126 ;;
+  dml) read -r released <&12; [[ "$released" == "$leaf" ]] || exit 126 ;;
+  *) read -r _ <&10 ;;
+ esac
  if [[ "$MODE" == heavy-failure && "$leaf" == embed ]]; then
   printf '{"Action":"fail","Package":"%s"}\n' "$package"
   exit 7
@@ -461,6 +480,10 @@ exit 125
 
 func TestEmbeddedPrebuildCancellation(t *testing.T) {
 	t.Parallel()
+	// The runner can spend 15 seconds waiting for the prebuild owner after
+	// TERM. Leave room for fixture startup, escalation and the other owner
+	// in the join case before the harness itself cancels.
+	const timeout = 30 * time.Second
 	for _, phase := range []string{"build", "launch"} {
 		t.Run(phase, func(t *testing.T) {
 			script := embeddedSetup + `
@@ -502,7 +525,7 @@ kill -TERM "$$"
 					return strings.Replace(text, anchor, "    ut_test_prebuild_spawned\n"+anchor, 1)
 				}
 			}
-			out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+			out, err := scheduleHarnessWithMockTimeout(t, timeout, script, embeddedGoMock, transform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 			exit, ok := err.(*exec.ExitError)
 			if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "CANCELLED 143") {
 				t.Fatalf("embedded cancellation %s: %v\n%s", phase, err, out)
@@ -565,7 +588,6 @@ cleanup_check() {
  exit "$status"
 }
 trap cleanup_check EXIT
-export RUNNER_PID=$$
 start_embedded_prebuild "$scope" 2
 artifact_dir=$CLUSTER_PREBUILD_DIR
 [[ -n "$CLUSTER_PREBUILD_JOB_PID" && -d "$artifact_dir" ]] || exit 96
@@ -578,15 +600,16 @@ start_ut_command serial issues bash -c '
 '
 issues_pid=$CURRENT_UT_PID
 while [[ ! -e "$CASE_DIR/issues-active" ]]; do sleep 0.01; done
+# Signal the parent after join_ut_owner has installed its TERM trap.
+wait() {
+ if (( $# == 1 && UT_TERMINATING == 0 )) && [[ "$1" == "$CLUSTER_PREBUILD_JOB_PID" ]]; then
+  kill -TERM "$$"
+ fi
+ builtin wait "$@"
+}
 run_embedded_tests "$scope"
 `
 		joinCancelTransform := func(text string) string {
-			const anchor = `    join_ut_owner CLUSTER_PREBUILD_JOB_PID CLUSTER_PREBUILD_DRAIN_FAILED || prebuild_status=$?
-`
-			if strings.Count(text, anchor) != 1 {
-				t.Fatalf("missing unique embedded prebuild join wait")
-			}
-			text = strings.Replace(text, anchor, "    : > \"$CASE_DIR/join-waiting\"\n"+anchor, 1)
 			const completion = `        wait 2>/dev/null || true
         publish_ut_helper_completion 143 || exit 125
         exit 143
@@ -607,7 +630,7 @@ run_embedded_tests "$scope"
 `
 			return strings.Replace(text, completion, barrier, 1)
 		}
-		out, err := scheduleHarnessWithMockTransform(t, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
+		out, err := scheduleHarnessWithMockTimeout(t, timeout, joinCancelScript, embeddedGoMock, joinCancelTransform, "MODE=build-cancel", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=")
 		exit, ok := err.(*exec.ExitError)
 		if !ok || exit.ExitCode() != 143 || !strings.Contains(string(out), "JOIN_CANCELLED 143") || !strings.Contains(string(out), "JOIN_STATE status=143 drain=0 ack=yes retained=no") {
 			t.Fatalf("embedded prebuild join cancellation: %v\n%s", err, out)
@@ -782,6 +805,11 @@ function ut_test_execution_spawned() {`, 1)
 // The trap records the request instead of reentering cleanup from an arbitrary
 // command. The parent then delivers a second TERM; the owner must still drain
 // every admitted process group before acknowledging cancellation.
+//
+// Draining is the property under test: the admitted test process must be gone.
+// It may stop on TERM or be killed when the bounded TERM grace (20 ticks) runs
+// out, which happens on a loaded runner; both are a completed drain. The
+// graceful TERM path itself is checked by the execution-cancellation test.
 func TestEmbeddedPrebuiltPublicationCancellationLatch(t *testing.T) {
 	t.Parallel()
 	for _, owner := range []string{"test_pids", "watchdog_pids", "poll"} {
@@ -790,7 +818,7 @@ func TestEmbeddedPrebuiltPublicationCancellationLatch(t *testing.T) {
 scope=$'example/b\ngithub.com/matrixorigin/matrixone/pkg/embed\nexample/c'
 cleanup_check() {
  status=$?
- [[ -f "$CASE_DIR/stopped-execute-a" ]] || status=90
+ [[ -s "$CASE_DIR/pid-execute-a" ]] || status=90
  if kill -0 "$(<"$CASE_DIR/pid-execute-a")" 2>/dev/null; then status=91; fi
  [[ ! -d "$artifact_dir" ]] || status=92
  [[ -z "$CLUSTER_PREBUILD_JOB_PID$CURRENT_UT_PID" ]] || status=93
@@ -1073,6 +1101,27 @@ func TestEmbeddedPrebuiltFailureKeepsReportJSONOnly(t *testing.T) {
 		t.Run("parallel="+parallel, func(t *testing.T) {
 			script := embeddedSetup + `
 function logger() { printf '%s\n' "$*"; }
+# Inject one live probe only at the explicitly selected watchdog cleanup.
+# Prebuild children, test processes and parent joins keep their real probes.
+# A zero grace period reaches force-stop without a wall-clock phase trigger.
+eval "$(declare -f ut_process_group_alive | sed '1s/ut_process_group_alive/original_ut_process_group_alive/')"
+function ut_process_group_alive() {
+ if [[ "$1" == "${forced_watchdog_pid:-}" ]] && (( forced_watchdog_probes == 0 )); then
+  forced_watchdog_probes=1
+  return 0
+ fi
+ original_ut_process_group_alive "$@"
+}
+force_stop_injected=0
+function wait_for_fixture_watchdog() {
+ if (( force_stop_injected != 0 )); then
+  wait_for_ut_process_group "$@"
+  return $?
+ fi
+ force_stop_injected=1
+ local forced_watchdog_pid=$1 forced_watchdog_probes=0
+ wait_for_ut_process_group "$1" 0
+}
 start_embedded_prebuild "$scope" 1
 status=0
 run_embedded_tests "$scope" 2 > "$CASE_DIR/outer-log" || status=$?
@@ -1080,8 +1129,18 @@ run_embedded_tests "$scope" 2 > "$CASE_DIR/outer-log" || status=$?
 cat "$UT_REPORT"
 
 grep -q 'prebuilt embedded package example/b failed' "$UT_STDERR" || exit 92
+grep -q 'UT cancellation: force stopping process group' "$UT_STDERR" || exit 93
 `
-			out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, nil,
+			transform := func(text string) string {
+				const anchor = `wait_for_ut_process_group "${watchdog_pids[index]}" 20`
+				if strings.Count(text, anchor) != 1 {
+					t.Fatal("missing unique watchdog cleanup wait")
+				}
+				// Preserve the call's redirection: removing it must contaminate
+				// the real JSON report and fail the independent parser oracle.
+				return strings.Replace(text, anchor, `wait_for_fixture_watchdog "${watchdog_pids[index]}" 20`, 1)
+			}
+			out, err := scheduleHarnessWithMockTransform(t, script, embeddedGoMock, transform,
 				"MODE=test-failure", "UT_PREBUILD_EMBEDDED=1", "UT_HARD_TIMEOUT=", "UT_EMBEDDED_PACKAGE_PARALLEL="+parallel)
 			if err != nil {
 				t.Fatalf("embedded failure JSON report: %v\n%s", err, out)
@@ -1210,6 +1269,7 @@ func TestEmbeddedAuditedBatchScopeAndFailure(t *testing.T) {
 	const isolated = "github.com/matrixorigin/matrixone/pkg/tests/issues/isolated"
 	const dml = "github.com/matrixorigin/matrixone/pkg/tests/dml"
 	const sql = "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration"
+	const upgrade = "github.com/matrixorigin/matrixone/pkg/tests/upgrade"
 	const batches = "batch:" + dml + ":4:1:2:independent\nconsume\nbatch:" + sql + ":4:1:2:cleanup-only\nconsume\n"
 	for _, tc := range []struct {
 		name, scope, mode, ordinaryStatus, batchStatus, consumeStatus, want string
@@ -1234,6 +1294,8 @@ func TestEmbeddedAuditedBatchScopeAndFailure(t *testing.T) {
 		{name: "only-sql", scope: sql, mode: "4", want: "batch:" + sql + ":4:1:2:cleanup-only\nconsume\n"},
 		{name: "neither", scope: "example/a", mode: "4", want: "ordinary:example/a\n"},
 		{name: "ordinary-pool", scope: "example/a\nexample/b", mode: "4", parallel: "2", goParallel: "2", want: "ordinary:example/a example/b\n"},
+		{name: "pooled-upgrade-first", scope: "example/a\n" + upgrade + "\nexample/b", mode: "4", parallel: "4", goParallel: "4", want: "ordinary:" + upgrade + " example/a example/b\n"},
+		{name: "serial-upgrade-order", scope: embed + "\n" + upgrade, mode: "1", parallel: "4", want: "ordinary:" + embed + " " + upgrade + "\n"},
 		{name: "unknown-stays-serial", scope: "github.com/matrixorigin/matrixone/pkg/newcluster\nexample/a", mode: "4", parallel: "2", want: "ordinary:github.com/matrixorigin/matrixone/pkg/newcluster example/a\n"},
 		{name: "high-footprint-rollback-stays-serial", scope: embed + "\nexample/a", mode: "1", parallel: "2", want: "ordinary:" + embed + " example/a\n"},
 		{name: "measured-multicn-pool", scope: "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn\nexample/a", mode: "4", parallel: "2", goParallel: "2", want: "ordinary:github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn example/a\n"},

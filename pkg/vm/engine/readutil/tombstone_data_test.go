@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 
@@ -86,17 +87,13 @@ func TestBlockScopedTombstoneData(t *testing.T) {
 	require.Equal(t, 3, tombstones.files.Len())
 
 	tombstones.SortInMemory()
-	left := tombstones.ApplyInMemTombstones(
-		&selectedBlock,
-		[]int64{7, 8, 9},
-		nil,
-	)
+	left := applyToRows(t, []int64{7, 8, 9}, func(rows *bitmap.Bitmap) {
+		tombstones.ApplyInMemTombstones(&selectedBlock, rows, nil)
+	})
 	require.Equal(t, []int64{8}, left)
-	left = tombstones.ApplyInMemTombstones(
-		&irrelevantBlock,
-		[]int64{0, 1},
-		nil,
-	)
+	left = applyToRows(t, []int64{0, 1}, func(rows *bitmap.Bitmap) {
+		tombstones.ApplyInMemTombstones(&irrelevantBlock, rows, nil)
+	})
 	require.Equal(t, []int64{0, 1}, left)
 }
 
@@ -125,7 +122,7 @@ func TestTombstoneData1(t *testing.T) {
 		require.NoError(t, err)
 		bat := NewCNTombstoneBatch(
 			&int32Type,
-			objectio.HiddenColumnSelection_None,
+			objectio.HiddenColumnSelection_None, proc.Mp(),
 		)
 		for j := 0; j < 10; j++ {
 			row := types.RandomRowid()
@@ -189,13 +186,15 @@ func TestTombstoneData1(t *testing.T) {
 		require.True(t, exist)
 
 		maxTS := types.MaxTs()
-		left, err := tombstones1.ApplyPersistedTombstones(
-			ctx, fs, &maxTS, bid,
-			[]int64{int64(tombstoneRowIds[i].GetRowOffset())},
-			&deleteMask)
-
+		// With rows, the deleted rows are removed from rows; without, they
+		// are added to the mask.
+		offset := int64(tombstoneRowIds[i].GetRowOffset())
+		left := rowsMask(t, []int64{offset}, int(offset)+1)
+		err = tombstones1.ApplyPersistedTombstones(ctx, fs, &maxTS, bid, left, &deleteMask)
 		require.NoError(t, err)
-		require.Equal(t, 0, len(left))
+		require.Equal(t, 0, left.Count())
+		err = tombstones1.ApplyPersistedTombstones(ctx, fs, &maxTS, bid, nil, &deleteMask)
+		require.NoError(t, err)
 		require.Equal(t, 1, deleteMask.Count())
 		deleteMask.Clear()
 	}
@@ -205,16 +204,27 @@ func TestTombstoneData1(t *testing.T) {
 	require.NoError(t, scopedPersisted.AppendFiles(stats1))
 	require.Equal(t, 1, scopedPersisted.files.Len())
 	maxTS := types.MaxTs()
-	left, err := scopedPersisted.ApplyPersistedTombstones(
+	offset0 := int64(tombstoneRowIds[0].GetRowOffset())
+	scopedLeft := rowsMask(t, []int64{offset0}, int(offset0)+1)
+	err = scopedPersisted.ApplyPersistedTombstones(
 		ctx,
 		fs,
 		&maxTS,
 		&selectedPersistedBlock,
-		[]int64{int64(tombstoneRowIds[0].GetRowOffset())},
+		scopedLeft,
 		&deleteMask,
 	)
 	require.NoError(t, err)
-	require.Empty(t, left)
+	require.Empty(t, rowsOf(scopedLeft))
+	err = scopedPersisted.ApplyPersistedTombstones(
+		ctx,
+		fs,
+		&maxTS,
+		&selectedPersistedBlock,
+		nil,
+		&deleteMask,
+	)
+	require.NoError(t, err)
 	require.Equal(t, 1, deleteMask.Count())
 	deleteMask.Clear()
 
@@ -272,24 +282,21 @@ func TestTombstoneData1(t *testing.T) {
 	// expect: left is [0, 1, 2, 3]. no rows are deleted
 	target := types.NewBlockidWithObjectID(&obj1, 3)
 	rowsOffset := []int64{0, 1, 2, 3}
-	left = tombstones1.ApplyInMemTombstones(
-		&target,
-		rowsOffset,
-		nil,
-	)
-	require.Equal(t, left, rowsOffset)
+	inMemLeft := applyToRows(t, rowsOffset, func(rows *bitmap.Bitmap) {
+		tombstones1.ApplyInMemTombstones(&target, rows, nil)
+	})
+	require.Equal(t, inMemLeft, rowsOffset)
 
 	// case 2: target is blk1_3 and deleted rows is [5]
 	// expect: left is [], deleted rows is [5]. no rows are deleted
 	deleted := objectio.GetReusableBitmap()
 	defer deleted.Release()
 	deleted.Add(5)
-	left = tombstones1.ApplyInMemTombstones(
+	tombstones1.ApplyInMemTombstones(
 		&target,
 		nil,
 		&deleted,
 	)
-	require.Equal(t, 0, len(left))
 	require.True(t, deleted.Contains(5))
 	require.True(t, deleted.Count() == 1)
 
@@ -297,24 +304,21 @@ func TestTombstoneData1(t *testing.T) {
 	// expect: left is [4]. [2, 3] are deleted
 	target = types.NewBlockidWithObjectID(&obj2, 0)
 	rowsOffset = []int64{2, 3, 4}
-	left = tombstones1.ApplyInMemTombstones(
-		&target,
-		rowsOffset,
-		nil,
-	)
-	require.Equal(t, []int64{4}, left)
+	inMemLeft = applyToRows(t, rowsOffset, func(rows *bitmap.Bitmap) {
+		tombstones1.ApplyInMemTombstones(&target, rows, nil)
+	})
+	require.Equal(t, []int64{4}, inMemLeft)
 
 	// case 4: target is blk1_1 and deleted rows is [4]
 	// expect: left is [], deleted rows is [0,1,2,4].
 	target = types.NewBlockidWithObjectID(&obj1, 1)
 	deleted.Clear()
 	deleted.Add(4)
-	left = tombstones1.ApplyInMemTombstones(
+	tombstones1.ApplyInMemTombstones(
 		&target,
 		nil,
 		&deleted,
 	)
-	require.Equal(t, 0, len(left))
 	require.True(t, deleted.Contains(0))
 	require.True(t, deleted.Contains(1))
 	require.True(t, deleted.Contains(2))
@@ -322,7 +326,7 @@ func TestTombstoneData1(t *testing.T) {
 	require.Equal(t, 4, deleted.Count())
 }
 
-func TestRowIdsToOffset(t *testing.T) {
+func TestRowIdsToRows(t *testing.T) {
 
 	objId := types.NewObjectid()
 	blkId := types.NewBlockidWithObjectID(&objId, 1)
@@ -337,9 +341,16 @@ func TestRowIdsToOffset(t *testing.T) {
 	skipMask.Add(1)
 	skipMask.Add(3)
 
-	left1 := RowIdsToOffset(rowIds, skipMask)
-	left2 := RowIdsToOffset(rowIds, skipMask)
-	left3 := RowIdsToOffset(rowIds, skipMask)
+	// RowIdsToRows only sets rows, so repeated calls on fresh bitmaps of the
+	// block's rows must agree.
+	rowsOfRowIds := func() []int64 {
+		rows := rowsMask(t, []int64{}, len(rowIds))
+		RowIdsToRows(rowIds, skipMask, rows)
+		return rowsOf(rows)
+	}
+	left1 := rowsOfRowIds()
+	left2 := rowsOfRowIds()
+	left3 := rowsOfRowIds()
 
 	expect := []int{0, 2, 4, 5, 6, 7, 8, 9}
 

@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/spf13/cobra"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,9 +33,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -50,8 +50,6 @@ const (
 	standard = 1
 	detailed = 2
 )
-
-var PrettyJson = jsoniter.ConfigCompatibleWithStandardLibrary
 
 type ColumnJson struct {
 	Index       uint16 `json:"col_index"`
@@ -448,7 +446,7 @@ func (c *moObjStatArg) GetBriefStat(obj *objectio.ObjectMeta) (res string, err e
 		OriDataSize: size[1],
 	}
 
-	if data, err = PrettyJson.MarshalIndent(o, "", "  "); err != nil {
+	if data, err = json.MarshalIndent(o, "", "  "); err != nil {
 		return
 	}
 
@@ -502,7 +500,7 @@ func (c *moObjStatArg) GetStandardStat(obj *objectio.ObjectMeta) (res string, er
 		Columns:     cols,
 	}
 
-	if data, err = PrettyJson.MarshalIndent(o, "", "  "); err != nil {
+	if data, err = json.MarshalIndent(o, "", "  "); err != nil {
 		return
 	}
 
@@ -592,7 +590,7 @@ func (c *moObjStatArg) GetDetailedStat(obj *objectio.ObjectMeta) (res string, er
 		Columns:     cols,
 	}
 
-	data, err = PrettyJson.MarshalIndent(o, "", "  ")
+	data, err = json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -815,7 +813,14 @@ func (c *objGetArg) GetData(ctx context.Context) (res string, err error) {
 				err = moerr.NewInfoNoCtx(fmt.Sprintf("invalid rows %v out of row count %v", c.rows, blk.GetRows()))
 				return
 			}
-			vec, _ = vec.Window(left, right)
+			window, winErr := vec.Window(left, right)
+			if winErr != nil {
+				err = winErr
+				return
+			}
+			// The window is a read-only reference: Free only drops it.
+			defer window.Free(nil)
+			vec = window
 		}
 
 		col := ColumnJson{
@@ -831,7 +836,7 @@ func (c *objGetArg) GetData(ctx context.Context) (res string, err error) {
 		Cols:    blk.GetColumnCount(),
 		Columns: cols,
 	}
-	data, err := PrettyJson.MarshalIndent(o, "", "  ")
+	data, err := json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -970,7 +975,7 @@ func (c *tableStatArg) Run() (err error) {
 		OriginalSize: formatBytes(uint32(c.ori)),
 	}
 
-	data, err := PrettyJson.MarshalIndent(o, "", "  ")
+	data, err := json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1143,7 +1148,7 @@ func (c *storageCkpBaseArg) getEntriesFromMeta(
 		c.name,
 		0,
 		nil,
-		common.CheckpointAllocator,
+		engine.CheckpointAllocator,
 		c.fs,
 	)
 	return
@@ -1219,7 +1224,7 @@ func (c *storageCkpStatArg) getTableRanges(
 			return entry.GetTableRangesByID(
 				ctx,
 				uint64(c.tid),
-				common.CheckpointAllocator,
+				engine.CheckpointAllocator,
 				c.fs,
 			)
 		}
@@ -1246,7 +1251,7 @@ func (c *storageCkpStatArg) getAllTableRanges(
 		getRanges = func(
 			entry *checkpoint.CheckpointEntry,
 		) ([]ckputil.TableRange, error) {
-			return entry.GetTableRanges(ctx, common.CheckpointAllocator, c.fs)
+			return entry.GetTableRanges(ctx, engine.CheckpointAllocator, c.fs)
 		}
 	}
 	ranges = make([]CkpTableRange, 0, len(entries))
@@ -1289,7 +1294,7 @@ func (c *storageCkpStatArg) runOffline() (err error) {
 		}
 	}
 	// output ranges as json
-	jsonData, err := PrettyJson.MarshalIndent(ranges, "", "  ")
+	jsonData, err := json.MarshalIndent(ranges, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1466,7 +1471,7 @@ func (c *inmemoryCkpStatArg) Run() (err error) {
 			if checkpointJson, err = entry.GetCheckpointMetaInfo(
 				ctx,
 				c.tid,
-				common.CheckpointAllocator,
+				engine.CheckpointAllocator,
 				c.ctx.db.Runtime.Fs,
 			); err != nil {
 				return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get checkpoint data %v, %v", c.cid, err))
@@ -1474,7 +1479,7 @@ func (c *inmemoryCkpStatArg) Run() (err error) {
 		}
 	}
 
-	jsonData, err := PrettyJson.MarshalIndent(checkpointJson, "", "  ")
+	jsonData, err := json.MarshalIndent(checkpointJson, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1512,7 +1517,7 @@ func (c *CkpEntries) Add(entry *checkpoint.CheckpointEntry) {
 }
 
 func (c *CkpEntries) ToJson() (string, error) {
-	jsonData, err := PrettyJson.MarshalIndent(c, "", "  ")
+	jsonData, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -1620,7 +1625,7 @@ func (c *inmemoryCkpListArg) getTableList(ctx context.Context) (res string, err 
 		ids, _ = entry.GetTableIDs(
 			ctx,
 			entry.GetLocation(),
-			common.CheckpointAllocator,
+			engine.CheckpointAllocator,
 			c.ctx.db.Runtime.Fs,
 		)
 	}
@@ -1631,7 +1636,7 @@ func (c *inmemoryCkpListArg) getTableList(ctx context.Context) (res string, err 
 		TableCnt: len(ids),
 		Ids:      ids,
 	}
-	jsonData, err := PrettyJson.MarshalIndent(tables, "", "  ")
+	jsonData, err := json.MarshalIndent(tables, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1805,7 +1810,7 @@ func (c *gcDumpArg) getCheckpointObject(ctx context.Context, pinned map[string]b
 		tnObj := tnLoc.Name().String()
 		pinned[tnObj] = true
 
-		err := entry.GetObjects(ctx, pinned, common.CheckpointAllocator, c.ctx.db.Runtime.Fs)
+		err := entry.GetObjects(ctx, pinned, engine.CheckpointAllocator, c.ctx.db.Runtime.Fs)
 		if err != nil {
 			return moerr.NewInfoNoCtx(fmt.Sprintf("failed to get checkpoint data %v, %v", entry.LSN(), err))
 		}

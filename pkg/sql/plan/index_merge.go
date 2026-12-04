@@ -21,6 +21,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -96,14 +98,14 @@ func regularIndexMergeFiltersStable(node *plan.Node) bool {
 func (builder *QueryBuilder) applyRegularIndexMerge(
 	node *plan.Node, indexes []*IndexDef, refs map[[2]int32]int,
 	colMap map[[2]int32]*plan.Expr, base *encodedRegularIndexCostContext,
-) int32 {
+) (int32, error) {
 	if len(indexes) < 2 || !base.valid || IsDefaultStats(node.Stats) ||
 		!regularIndexMergeFiltersStable(node) {
-		return node.NodeId
+		return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), nil)
 	}
 	pk, ok := node.TableDef.Name2ColIndex[node.TableDef.Pkey.PkeyColName]
 	if !ok || pk < 0 || int(pk) >= len(node.TableDef.Cols) {
-		return node.NodeId
+		return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), nil)
 	}
 	var best *regularIndexMergeCandidate
 	for pos, filter := range node.FilterList {
@@ -157,13 +159,13 @@ func (builder *QueryBuilder) applyRegularIndexMerge(
 		if !candidate.covering {
 			inputRows := regularIndexBackfillInputRows(base.baseRows, rows)
 			probeRows := inputRows
-			sortedPK := GetSortOrder(node.TableDef, pk) == 0
+			sortedPK := sqlutil.GetSortOrder(node.TableDef, pk) == 0
 			if !sortedPK || builder.optimizerHints != nil && builder.optimizerHints.blockFilter == 2 {
 				probeRows = base.baseRows
 			}
 			candidate.work += probeRows*pkWidth + inputRows*max(0, base.baseWidth-pkWidth) +
 				rows*(float64(len(node.FilterList))*regularIndexPredicateRowWork+base.outputWidth) + regularIndexJoinFixedWork
-			candidate.work += regularIndexBackfillPrepareWork(rows, base.serialWidths[pk], base.backfillReaders())
+			candidate.work += regularIndexBackfillPrepareWork(rows, base.serialWidths[pk], base.localScanReaders())
 			if !sortedPK {
 				candidate.work += probeRows * regularIndexInSearchComparisons(rows) * regularIndexPredicateRowWork
 			}
@@ -176,7 +178,7 @@ func (builder *QueryBuilder) applyRegularIndexMerge(
 		}
 	}
 	if best == nil {
-		return node.NodeId
+		return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), nil)
 	}
 	return builder.buildRegularIndexMerge(node, pk, best, colMap)
 }
@@ -308,7 +310,7 @@ func regularIndexMergeSpans(expr *plan.Expr) float64 {
 
 func (builder *QueryBuilder) buildRegularIndexMerge(
 	node *plan.Node, pk int32, candidate *regularIndexMergeCandidate, colMap map[[2]int32]*plan.Expr,
-) int32 {
+) (int32, error) {
 	snapshot := node.ScanSnapshot
 	if snapshot == nil {
 		snapshot = &Snapshot{}
@@ -317,11 +319,17 @@ func (builder *QueryBuilder) buildRegularIndexMerge(
 	scans := make([]*plan.Node, 0, len(candidate.branches))
 	for _, branch := range candidate.branches {
 		localMap := make(map[[2]int32]*plan.Expr)
-		scan := builder.buildRegularIndexOnlyScan(branch.index, branch.scan, localMap, snapshot, branch.match)
+		scan, err := builder.buildRegularIndexOnlyScan(branch.index, branch.scan, localMap, snapshot, branch.match)
+		if err != nil {
+			return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), err)
+		}
 		if scan == nil {
-			return node.NodeId
+			return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), nil)
 		}
 		scans = append(scans, scan)
+	}
+	if err := regularIndexPlanningError(builder.compCtx.GetContext(), nil); err != nil {
+		return node.NodeId, err
 	}
 	ctx := builder.ctxByNode[node.NodeId]
 	pkType := node.TableDef.Cols[pk].Typ
@@ -369,7 +377,7 @@ func (builder *QueryBuilder) buildRegularIndexMerge(
 			GetColExpr(pkType, node.BindingTags[0], pk), pkExpr,
 		})
 		if err != nil {
-			panic(err)
+			return node.NodeId, regularIndexPlanningError(builder.compCtx.GetContext(), err)
 		}
 		root = builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN, JoinType: plan.Node_INDEX, Children: []int32{node.NodeId, root},
@@ -377,5 +385,5 @@ func (builder *QueryBuilder) buildRegularIndexMerge(
 		}, ctx)
 		node.Limit, node.Offset = nil, nil
 	}
-	return root
+	return root, nil
 }

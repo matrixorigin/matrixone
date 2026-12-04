@@ -1112,9 +1112,9 @@ func TestMinConditionalStringsUsesPropagatedBinaryCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	narrowType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
 	wideType := types.NewWithCharset(types.T_varchar, 80, 0, types.CharsetUTF8MB4Bin)
-	narrow := vector.NewVec(narrowType)
+	narrow := vector.NewVec(narrowType, proc.Mp())
 	defer narrow.Free(proc.Mp())
-	wide := vector.NewVec(wideType)
+	wide := vector.NewVec(wideType, proc.Mp())
 	defer wide.Free(proc.Mp())
 	for _, value := range []string{"a", "B"} {
 		require.NoError(t, vector.AppendBytes(narrow, []byte(value), false, proc.Mp()))
@@ -1200,7 +1200,7 @@ func TestDerivedStringFunctionsPreserveSourceCollation(t *testing.T) {
 func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	inputType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
-	input := vector.NewVec(inputType)
+	input := vector.NewVec(inputType, proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte("a"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(input, []byte("B"), false, proc.Mp()))
@@ -1260,7 +1260,7 @@ func TestMinConvertUsingAndSubstringUseDerivedCollation(t *testing.T) {
 func TestMinConcatUsesPropagatedBinaryCollation(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	inputType := types.NewWithCharset(types.T_varchar, 10, 0, types.CharsetUTF8MB4Bin)
-	input := vector.NewVec(inputType)
+	input := vector.NewVec(inputType, proc.Mp())
 	defer input.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(input, []byte("a"), false, proc.Mp()))
 	require.NoError(t, vector.AppendBytes(input, []byte("B"), false, proc.Mp()))
@@ -1471,7 +1471,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		EXTRACTVALUE: true, UPDATEXML: true, UNCOMPRESS: true, UNCOMPRESSED_LENGTH: true,
 		AES_ENCRYPT: true, AES_DECRYPT: true, CAST_ASSIGN: true, CAST_IGNORE: true,
 		CAST:                true, // TemporalCastIntegerOverload reads a statement-stable session mode.
-		CAST_INDEX_TO_VALUE: true, CAST_VALUE_TO_INDEX: true, CAST_INDEX_VALUE_TO_INDEX: true,
+		CAST_INDEX_TO_VALUE: true, CAST_VALUE_TO_INDEX: true, CAST_INDEX_VALUE_TO_INDEX: true, ENUM_DISPLAY_TO_INDEX: true,
 		CAST_INDEX_TO_SET_VALUE: true, CAST_SET_VALUE_TO_INDEX: true, CAST_SET_INDEX_VALUE_TO_INDEX: true,
 		CAST_GEOMETRY_TO_SUBTYPE: true, CAST_JSON_TO_ARRAY: true, CAST_NANO_TO_TIMESTAMP: true,
 		INTERNAL_CHAR_LENGTH: true, INTERNAL_CHAR_SIZE: true, INTERNAL_TABLE_COLLATION: true,
@@ -1481,7 +1481,7 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		MO_SHOW_VISIBLE_BIN: true, MO_SHOW_VISIBLE_BIN_ENUM: true, MO_SHOW_COL_UNIQUE: true,
 		MO_LOG_DATE: true, MO_WIN_TRUNCATE: true, MO_WIN_DIVISOR: true, MO_EXPLAIN_PHY: true,
 		DATABASE: true, USER: true, FOUND_ROWS: true, ROW_COUNT: true, LAST_INSERT_ID: true, LAST_QUERY_ID: true,
-		CHECK_CONSTRAINT_ASSERT: true, LOAD_FK_IGNORE_CHECK: true,
+		CHECK_CONSTRAINT_ASSERT: true, NOT_NULL_ASSERT: true, LOAD_FK_IGNORE_CHECK: true, FK_IGNORE_CHECK: true,
 		// Admission entries mirror cast_assign/cast_ignore: volatile so
 		// sql_mode resolves at execution, execution-stable within one
 		// statement.
@@ -1493,12 +1493,16 @@ func TestGetFunctionValueUnstableByID(t *testing.T) {
 		// Actual slice positions, not legacy overloadId labels, form wire IDs.
 		for index, ov := range fn.Overloads {
 			id := EncodeOverloadID(int32(fn.functionId), int32(index))
-			wantStable := stable[int32(fn.functionId)] && ov.IsVolatile()
+			// Temporal bound helpers are statement-stable real-time scalars, not
+			// legacy volatile/no-fold functions. Their own scalar policy is tested
+			// independently in TestZoneMapTemporalHelperScalarPolicy.
+			temporalScalar := fn.functionId == TEMPORAL_DATETIME_BOUND || fn.functionId == TEMPORAL_TIMESTAMP_BOUND
+			wantStable := temporalScalar || stable[int32(fn.functionId)] && ov.IsVolatile()
 			require.Equal(t, wantStable, ov.executionStable, "function %d overload %d", fn.functionId, index)
 			unstable, known := GetFunctionValueUnstableByID(id)
 			require.True(t, known)
 			require.Equal(t, ov.IsVolatile() && !wantStable, unstable, "function %d overload %d", fn.functionId, index)
-			if wantStable {
+			if wantStable && ov.IsVolatile() {
 				annotated++
 				require.True(t, ov.CannotFold(), "legacy execution restrictions must remain intact")
 				require.False(t, IsConstant(&plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{Obj: id}}}}, true))
@@ -1555,6 +1559,10 @@ func TestFunctionLookupRejectsInvalidOverload(t *testing.T) {
 func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 	notNull := &plan.Expr{Typ: plan.Type{NotNullable: true}}
 
+	powerArgs := []*plan.Expr{notNull, notNull}
+	require.True(t, DeduceNotNullable(EncodeOverloadID(POW, 0), powerArgs))
+	require.False(t, DeduceNotNullable(EncodeOverloadID(POW, 1), powerArgs))
+
 	for _, tt := range []struct {
 		name     string
 		fid      int32
@@ -1564,7 +1572,6 @@ func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 		{name: "division by zero", fid: DIV, argCount: 2},
 		{name: "integer division by zero", fid: INTEGER_DIV, argCount: 2},
 		{name: "modulo by zero", fid: MOD, argCount: 2},
-		{name: "power domain or overflow", fid: POW, argCount: 2},
 		{name: "exponential overflow", fid: EXP, argCount: 1},
 		{name: "cotangent zero", fid: COT, argCount: 1},
 		{name: "inverse hyperbolic cosine domain", fid: ACOSH, argCount: 1},
@@ -1588,6 +1595,8 @@ func TestDeduceNotNullableKeepsNullSynthesizingFunctionsNullable(t *testing.T) {
 		{name: "date format can reject a date", fid: DATE_FORMAT, argCount: 2},
 		{name: "time format can reject a time", fid: TIME_FORMAT, argCount: 2},
 		{name: "invalid interval string", fid: TO_INTERVAL, argCount: 2},
+		{name: "ST_Intersects with a valid empty geometry", fid: ST_INTERSECTS, argCount: 2},
+		{name: "ST_Disjoint with a valid empty geometry", fid: ST_DISJOINT, argCount: 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			args := make([]*plan.Expr, tt.argCount)
@@ -2084,7 +2093,7 @@ func TestZoneMapMembershipDomain(t *testing.T) {
 	for _, oid := range []types.T{types.T_char, types.T_varchar} {
 		t.Run(oid.String(), func(t *testing.T) {
 			typ := plan.Type{Id: int32(oid), Width: 8}
-			v := vector.NewVec(types.New(oid, 8, 0))
+			v := vector.NewVec(types.New(oid, 8, 0), proc.Mp())
 			t.Cleanup(func() { v.Free(proc.Mp()) })
 			require.NoError(t, vector.AppendBytes(v, []byte("MO "), false, proc.Mp()))
 			data, err := v.MarshalBinary()

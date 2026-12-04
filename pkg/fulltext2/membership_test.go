@@ -40,7 +40,7 @@ func TestPrefilterMembership(t *testing.T) {
 	idx := NewIndex([]*Segment{seg}, nil)
 
 	// Membership over the EVEN pks {0,2,4,6,8}, built exactly as the pushdown does.
-	vec := vector.NewVec(types.New(types.T_int64, 8, 0))
+	vec := vector.NewVec(types.New(types.T_int64, 8, 0), mp)
 	for i := int64(0); i < 10; i += 2 {
 		require.NoError(t, vector.AppendFixed(vec, i, false, mp))
 	}
@@ -67,6 +67,16 @@ func TestPrefilterMembership(t *testing.T) {
 	rBool, err := idx.SearchQuery([]byte("+x"), true, ParserDefault, BM25, 100, &prefilter{docFilter: filter})
 	require.NoError(t, err)
 	require.ElementsMatch(t, even, resultIDs(rBool))
+
+	// Every live doc matches the phrase, even when WHERE admits only the even PKs.
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		rPhrase, err := idx.SearchQuery([]byte(`+"x y"`), true, ParserDefault, algo, 100, &prefilter{docFilter: filter})
+		require.NoError(t, err)
+		require.ElementsMatch(t, even, resultIDs(rPhrase))
+		for _, bits := range resultScoreBits(rPhrase) {
+			require.Zero(t, bits)
+		}
+	}
 
 	// NL phrase path ("x") with the filter → only even pks.
 	rNL, err := idx.SearchQuery([]byte("x"), false, ParserDefault, BM25, 100, &prefilter{docFilter: filter})
@@ -119,7 +129,7 @@ func TestPhraseDfFilterIndependent(t *testing.T) {
 
 	// WHERE prefilter allowing only {0,1} — df must stay 4 (corpus), so doc 0's score
 	// is unchanged; before the fix df shrank to 2 and the score differed.
-	vec := vector.NewVec(types.New(types.T_int64, 8, 0))
+	vec := vector.NewVec(types.New(types.T_int64, 8, 0), mp)
 	require.NoError(t, vector.AppendFixed(vec, int64(0), false, mp))
 	require.NoError(t, vector.AppendFixed(vec, int64(1), false, mp))
 	fb, err := docfilter.Build(vec)

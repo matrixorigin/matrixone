@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -31,6 +30,7 @@ import (
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/parquet-go/parquet-go"
 
@@ -81,8 +81,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/minusall"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mongoscan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/productl2"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/sample"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/unionall"
@@ -102,6 +104,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -129,24 +132,47 @@ var (
 	cantCompileForPrepareErr = moerr.NewCantCompileForPrepareNoCtx()
 )
 
-// NewCompile is used to new an object of compile
+// CompileSetup selects the existing statement-setup checkpoint. It grants no
+// permission to execute scoped access without validating its execution intent.
+type CompileSetup uint8
+
+const (
+	ImmediateSetup CompileSetup = iota
+	PreflightSetup
+	RetryPreflightSetup
+)
+
+// NewCompile is the single constructor for ordinary and preflight-owned attempts.
+// A definition retry establishes its workspace boundary before allocating the
+// new Compile; a fresh candidate defers both that boundary and Process publication.
 func NewCompile(
 	addr, db, sql, tenant, uid string,
-	e engine.Engine,
-	proc *process.Process,
-	stmt tree.Statement,
-	isInternal bool,
-	cnLabel map[string]string,
-	startAt time.Time,
+	e engine.Engine, proc *process.Process, stmt tree.Statement, isInternal bool,
+	cnLabel map[string]string, startAt time.Time, setup ...CompileSetup,
 ) *Compile {
+	mode := ImmediateSetup
+	if len(setup) > 1 || len(setup) == 1 && setup[0] > RetryPreflightSetup {
+		panic(moerr.NewInternalErrorNoCtx("invalid compile setup mode"))
+	}
+	if len(setup) == 1 {
+		mode = setup[0]
+	}
+	retryOffset := 0
+	if mode == RetryPreflightSetup {
+		retryOffset = txnOffsetOfCompile(proc)
+	}
 	c := allocateNewCompile(proc)
+	c.preflightPending = mode != ImmediateSetup
+	c.txnOffsetPending = mode == PreflightSetup
 
 	c.e = e
 	c.db = db
 	c.tenant = tenant
 	c.uid = uid
 	c.sql = sqlmongodb.RedactSQLForDiagnostics(sql)
-	c.proc.SetMessageBoard(c.MessageBoard)
+	if mode == ImmediateSetup {
+		c.proc.SetMessageBoard(c.MessageBoard)
+	}
 	c.sequenceState = captureSequenceStatementState(proc)
 	// One fresh tier-2 retry state per statement execution (design §4 D):
 	// publication unset, no retry window until this statement's own first
@@ -171,8 +197,24 @@ func NewCompile(
 	// TODO: The action of updating the WriteOffset logic should be executed in the `func (c *Compile) Run(_ uint64)` method.
 	// However, considering that the delay ranges are not completed yet, the UpdateSnapshotWriteOffset() and
 	// the assignment of `Compile.TxnOffset` should be moved into the `func (c *Compile) Run(_ uint64)` method in the later stage.
-	c.TxnOffset = txnOffsetOfCompile(c.proc)
+	if mode == ImmediateSetup {
+		c.TxnOffset = txnOffsetOfCompile(c.proc)
+	} else if mode == RetryPreflightSetup {
+		c.TxnOffset = retryOffset
+	}
 	return c
+}
+
+// DiscardPreflight releases an unstarted temporal Compile without
+// touching the shared Process. It is valid only after the preflight rejected.
+func (c *Compile) DiscardPreflight() {
+	if c == nil || !c.preflightPending {
+		panic("preflight discard after publication")
+	}
+	c.isPrepare = false
+	c.preserveProcessOnPoolClear = true
+	c.cnLabel = nil
+	doCompileRelease(c)
 }
 
 // txnOffsetOfCompile returns the workspace write offset a new compile reads
@@ -200,6 +242,10 @@ func (c *Compile) Release() {
 	if c == nil {
 		return
 	}
+	if c.preflightPending {
+		c.DiscardPreflight()
+		return
+	}
 	// Prepared Compiles can remain cached after Release. Semantic CTAS values
 	// belong to the completed execution, including its error and retry paths.
 	c.preparedParamValues = nil
@@ -212,7 +258,6 @@ func (c *Compile) Release() {
 	c.SetSchedulingTraceRecorder(nil)
 	if c.proc != nil {
 		c.proc.ResetQueryContext()
-		c.proc.ResetCloneTxnOperator()
 		// Compile owns the immutable binding. Process only carries it while this
 		// execution is active; leaving it behind can contaminate a later lock
 		// caller that has no compiled plan.
@@ -294,7 +339,13 @@ func (c *Compile) FreezeResultMetadata() {
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string, diagnosticProof ...bool) error {
 	// A cached Compile must never expose the previous execution's CTAS values.
 	c.preparedParamValues = nil
+	c.executionIntent = nil
 	c.preparedJoinDiagnosticFree = len(diagnosticProof) != 0 && diagnosticProof[0]
+	// A physical topology can remain tied to a captured execution after folding.
+	// Clearing the snapshot cannot revoke those expressions, so rebuild instead.
+	if c.capturedExecutionTopology || plan2.HasCapturedExecutionAccess(c.pn) {
+		return cantCompileForPrepareErr
+	}
 	// Reset only supports the TP topology admitted by prepare-time compilation.
 	// AP scan state and worker placement belong to one execution; updating the
 	// transaction offset cannot make them valid for another execution.
@@ -309,7 +360,6 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
-	proc.ResetCloneTxnOperator()
 	c.proc = proc
 	c.sequenceState = captureSequenceStatementState(proc)
 	// Per-statement tier-2 retry state (see NewCompile): a pooled Compile
@@ -332,6 +382,13 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.retryTimes = 0
 	c.resultMetadataFrozen.Store(false)
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
+	// Prepare can fail or stop before visiting every reused operator. Clear
+	// their previous calls before admitting this execution generation.
+	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
+		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
+			analyzer.Reset()
+		}
+	})
 
 	if c.lockMeta != nil {
 		c.lockMeta.reset(c.proc)
@@ -402,6 +459,9 @@ func (c *Compile) capturePlanSnapshot() {
 // applyPlanSnapshot binds the Process transport to this Compile's immutable
 // plan generation. In particular, Reset must apply rather than recapture it.
 func (c *Compile) applyPlanSnapshot() {
+	if c.preflightPending {
+		return
+	}
 	if !c.hasPlanSnapshotTS {
 		c.proc.ClearPlanSnapshotTS()
 		return
@@ -430,18 +490,17 @@ func (c *Compile) bindPlanSnapshotForCompile() {
 }
 
 // captureStringShuffleHashAlgorithm starts a new execution owner-mapping
-// generation. MOProtocolVersion is consulted exactly once; operators consume
-// only the frozen Process value afterwards.
+// generation; operators consume only the frozen Process value afterwards.
 func (c *Compile) captureStringShuffleHashAlgorithm() {
-	c.stringShuffleHashAlgorithm = process.StringShuffleHashLegacy
-	if supportsStableStringShuffleHash(c.proc.GetService()) {
-		c.stringShuffleHashAlgorithm = process.StringShuffleHashComplete
-	}
+	c.stringShuffleHashAlgorithm = process.StringShuffleHashComplete
 	c.stringShuffleHashAlgorithmFrozen = true
 	c.applyStringShuffleHashAlgorithm()
 }
 
 func (c *Compile) applyStringShuffleHashAlgorithm() {
+	if c.preflightPending {
+		return
+	}
 	c.proc.SetStringShuffleHashAlgorithm(c.stringShuffleHashAlgorithm)
 }
 
@@ -457,16 +516,6 @@ func (c *Compile) bindStringShuffleHashAlgorithmForCompile() {
 		return
 	}
 	c.applyStringShuffleHashAlgorithm()
-}
-
-func supportsStableStringShuffleHash(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	protocolVersion, valid := version.(int64)
-	return ok && valid && protocolVersion >= defines.MORPCVersion33
 }
 
 func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
@@ -486,6 +535,7 @@ func (c *Compile) clear() {
 	if c.anal != nil {
 		c.anal.release()
 	}
+	c.productL2IgnoredOf = nil
 	// Materialized sources own allocation-account-backed retained and decoded
 	// batches but are not VM operators. Close their compile-owned safety nets
 	// before sealing the execution account, especially on partial-run failures
@@ -494,6 +544,10 @@ func (c *Compile) clear() {
 		source.Close()
 		delete(c.materializedSources, k)
 	}
+	for _, domain := range c.localRuntimeDomains {
+		domain.Close()
+	}
+	c.localRuntimeDomains = nil
 	// The attempt owns references to allocation-aware operators. Finalize it
 	// before Scope.release returns those operators to reuse pools; otherwise a
 	// defensive cleanup path could clear an already-reset or reused owner.
@@ -513,8 +567,12 @@ func (c *Compile) clear() {
 	c.scopes = c.scopes[:0]
 	c.auxiliaryProductScopes = nil
 	c.pn = nil
+	c.indexMaintenanceSpec = nil
+	c.indexMaintenanceLiterals = nil
+	c.indexMaintenanceNodeID = 0
 	c.fill = nil
 	c.buildPlanFunc = nil
+	c.buildFallbackPlanFunc = nil
 	c.preparedParamValues = nil
 	c.preparedJoinDiagnosticFree = false
 	c.resultSink = nil
@@ -538,8 +596,11 @@ func (c *Compile) clear() {
 		c.lockMeta = nil
 	}
 
-	c.proc.Free()
+	if !c.preserveProcessOnPoolClear {
+		c.proc.Free()
+	}
 	c.proc = nil
+	c.preserveProcessOnPoolClear = false
 	c.planSnapshotTS = timestamp.Timestamp{}
 	c.hasPlanSnapshotTS = false
 	c.planGenerationReused = false
@@ -553,6 +614,10 @@ func (c *Compile) clear() {
 	c.cnList = c.cnList[:0]
 	c.queryPlacement = schedule.QueryDecision{}
 	c.querySchedulingIntent = schedule.SchedulingIntent{}
+	c.executionIntent = nil
+	c.capturedExecutionTopology = false
+	c.preflightPending = false
+	c.txnOffsetPending = false
 	c.schedulingTrace = nil
 	c.schedulingAttempt = 0
 	c.stmt = nil
@@ -563,6 +628,7 @@ func (c *Compile) clear() {
 	c.temporaryDropRetryStage = nil
 	c.temporaryDropRetryActive = false
 	c.resourceAttemptOwnerEligible = false
+	c.lockingReadPlan = false
 	c.allocationAccountRegistry = nil
 	c.allocationAccountLimit = 0
 	c.allocationControllerProvider = nil
@@ -580,6 +646,7 @@ func (c *Compile) clear() {
 	c.disableDropAutoIncrement = false
 	c.skipDataBranchReclaim = false
 	c.keepAutoIncrement = 0
+	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
 	c.skipIndexTaskRegistration = false
@@ -730,8 +797,9 @@ func (c *Compile) isRetryErr(err error) bool {
 }
 
 type scopeRunResult struct {
-	err   error
-	scope *Scope
+	err            error
+	scope          *Scope
+	recoveredPanic bool
 }
 
 func newScopeRunResult(err error, scope *Scope) scopeRunResult {
@@ -1000,8 +1068,8 @@ func (r *materializedSpillDiskReservation) Grow(size uint64) error {
 	return nil
 }
 
-// run once
-func (c *Compile) runOnce() (err error) {
+// runOnce returns whether local pipeline scopes joined a known terminal state.
+func (c *Compile) runOnce() (quiesced bool, err error) {
 	//c.printPipeline()
 
 	// defer cleanup at the end of runOnce()
@@ -1016,7 +1084,7 @@ func (c *Compile) runOnce() (err error) {
 	if query != nil && len(query.GetDetectSqls()) != 0 {
 		if err = validateForeignKeyParentTxnMode(
 			c.proc.Ctx, query, c.proc.GetTxnOperator().Txn().IsPessimistic()); err != nil {
-			return err
+			return quiesced, err
 		}
 	}
 	if query != nil && query.StmtType == plan.Query_INSERT && len(query.GetDetectSqls()) != 0 {
@@ -1025,7 +1093,7 @@ func (c *Compile) runOnce() (err error) {
 				continue
 			} else if strings.HasPrefix(sql, "REPLACE_PARENT_LOCK:") {
 				if err = c.runSql(strings.TrimPrefix(sql, "REPLACE_PARENT_LOCK:")); err != nil {
-					return err
+					return quiesced, err
 				}
 			} else if strings.HasPrefix(sql, "REPLACE_PARENT_CHK:") {
 				if err = runDetectSql(c, strings.TrimPrefix(sql, "REPLACE_PARENT_CHK:")); err != nil {
@@ -1034,13 +1102,13 @@ func (c *Compile) runOnce() (err error) {
 					// errors (syntax, permissions, network, txn conflicts) so
 					// they are not masked.
 					if moerr.IsMoErrCode(err, moerr.ErrFKNoReferencedRow2) {
-						return moerr.NewErrFKRowIsReferenced(c.proc.Ctx)
+						return false, moerr.NewErrFKRowIsReferenced(c.proc.Ctx)
 					}
-					return err
+					return quiesced, err
 				}
 			} else if strings.HasPrefix(sql, "REPLACE_PARENT_ACTION:") {
 				if err = c.runSql(strings.TrimPrefix(sql, "REPLACE_PARENT_ACTION:")); err != nil {
-					return err
+					return quiesced, err
 				}
 			}
 		}
@@ -1051,15 +1119,18 @@ func (c *Compile) runOnce() (err error) {
 	// local source is still blocked before vm.Prepare reaches its Dispatch.
 	registrations, err := registerLocalDispatchReceivers(c.scopes, c.addr)
 	if err != nil {
-		return err
+		return quiesced, err
 	}
 	defer registrations.cleanup()
 
 	if c.IsTpQuery() && len(c.scopes) == 1 {
-		if err = c.run(c.scopes[0]); err != nil {
-			return err
+		err = c.run(c.scopes[0])
+		quiesced = true
+		if err != nil {
+			return quiesced, err
 		}
 	} else {
+		quiesced = true
 		errC := make(chan scopeRunResult, len(c.scopes))
 		for i := range c.scopes {
 			scope := c.scopes[i]
@@ -1070,7 +1141,9 @@ func (c *Compile) runOnce() (err error) {
 						c.proc.Error(c.proc.Ctx, "panic in run",
 							zap.String("sql", commonutil.Abbreviate(c.sql, 500)),
 							zap.String("error", err.Error()))
-						errC <- newScopeRunResult(err, scope)
+						result := newScopeRunResult(err, scope)
+						result.recoveredPanic = true
+						errC <- result
 					}
 				}()
 				errC <- newScopeRunResult(c.run(scope), scope)
@@ -1089,6 +1162,7 @@ func (c *Compile) runOnce() (err error) {
 		}
 		for i := 0; i < cap(errC); i++ {
 			result := <-errC
+			quiesced = quiesced && !result.recoveredPanic
 			if !c.auxiliaryProductScopes[result.scope] {
 				primaryRemaining--
 				if primaryRemaining == 0 {
@@ -1116,7 +1190,7 @@ func (c *Compile) runOnce() (err error) {
 		close(errC)
 
 		if resultToThrowOut.err != nil {
-			return resultToThrowOut.err
+			return quiesced, resultToThrowOut.err
 		}
 	}
 
@@ -1124,7 +1198,7 @@ func (c *Compile) runOnce() (err error) {
 		err = c.runSql(sql)
 		if err != nil {
 			c.debugLogFor19288(err, sql)
-			return err
+			return quiesced, err
 		}
 	}
 
@@ -1136,7 +1210,7 @@ func (c *Compile) runOnce() (err error) {
 			}
 			err = f.backgroundSQLCheck(c)
 			if err != nil {
-				return err
+				return quiesced, err
 			}
 		}
 	}
@@ -1168,7 +1242,7 @@ func (c *Compile) runOnce() (err error) {
 			err = detectFkSelfRefer(c, alterTable.GetDetectSqls())
 		}
 	}
-	return err
+	return quiesced, err
 }
 
 func validateForeignKeyParentTxnMode(ctx context.Context, query *plan.Query, pessimistic bool) error {
@@ -1422,6 +1496,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 
 	c.execType = vectorQueryExecType(sequenceExecType(
 		plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry), qry)
+	if plan2.HasCapturedExecutionIndexScans(qry) && c.execType != plan2.ExecTypeTP {
+		c.execType = plan2.ExecTypeAP_ONECN
+	}
 	if executor.RequiresLocalExecution(c.proc.Ctx) && c.execType == plan2.ExecTypeAP_MULTICN {
 		c.execType = plan2.ExecTypeAP_ONECN
 	}
@@ -1436,13 +1513,7 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	if err = c.constrainRemoteExpressionWorkers(qry); err != nil {
 		return nil, err
 	}
-	if err = c.constrainStrictWriteWorkers(); err != nil {
-		return nil, err
-	}
 	if err = c.constrainGroupConcatTimeZoneWorkers(qry); err != nil {
-		return nil, err
-	}
-	if err = c.validateGroupingTransportPlacement(qry); err != nil {
 		return nil, err
 	}
 
@@ -1491,10 +1562,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		return nil, err
 	}
 	c.validateDeepRuntimeFilterTopology(deepTags, deepLogicalSafe, steps)
-	if queryNeedsGroupingTransport(qry) {
-		attachGroupingTransportPlan(steps, &plan.Plan{Plan: &plan.Plan_Query{Query: qry}})
-	}
+	c.bindLocalRuntimeFilterDomains(qry, steps)
 
+	c.installMarkScanGuard(qry, steps)
 	return steps, err
 }
 
@@ -1599,6 +1669,9 @@ func (c *Compile) isMaterializedCTEStep(qry *plan.Query, step int32) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
+		// A sink is the root of its own step: no parent node marks its
+		// operator as last, so its output rows would never be counted.
+		updateScopesLastFlag(ss)
 		return ss, nil
 	}
 
@@ -2039,11 +2112,14 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		}
 		childNodeID := node.Children[0]
 		childNode := nodes[childNodeID]
-		if canPreserveParallelUnionAllBranches(childNode) &&
+		preserveDistinctOwners := canPreserveParallelUnionDistinctOwners(node, childNode) &&
+			c.canCompileParallelUnionAllAggregate(node) && !c.canCompileShuffleGroup(node)
+		if preserveDistinctOwners {
+			ss, err = c.compileUnionInput(step, childNodeID, nodes, true)
+		} else if canPreserveParallelUnionAllBranches(childNode) &&
 			c.canCompileParallelUnionAllAggregate(node) {
 			ss, err = c.compileParallelUnionAllInput(step, childNodeID, nodes)
-		} else if isLocalPreAggregationGroup(node, childNode) &&
-			!c.hasUnsupportedRemoteGroupWire(node) {
+		} else if isLocalPreAggregationGroup(node, childNode) {
 			ss, err = c.compileLocalPreAggregationScope(step, curNodeIdx, nodes)
 		} else {
 			ss, err = c.compilePlanScope(step, childNodeID, nodes)
@@ -2057,6 +2133,13 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+		if preserveDistinctOwners && len(ss) > 1 && node.SpillMem > 0 {
+			// Preserve the explicit stage threshold rather than multiplying it by
+			// the number of DISTINCT owners. The logical node remains unchanged.
+			localNode := *node
+			localNode.SpillMem /= int64(len(ss))
+			node = &localNode
+		}
 		if plan2.IsSortRollupOption(node.ExtraOptions) {
 			// The child SORT performs the global k-way merge when the input is
 			// distributed, so the ordered rollup aggregate must run once on the
@@ -2077,8 +2160,14 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 			ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, c.compileShuffleGroup(node, ss, nodes))))
 			return ss, nil
 		}
+		remoteScalarCount := len(ss) == 1 && ss[0].HasPartialResults &&
+			isSingleStarCountNoFilterNoGroupBy(childNode) && !c.scopesRunOnCoordinator(ss)
 		ss = c.compileGroupWithoutShuffle(
 			node, ss, nodes, distinctRequiresSingleStage)
+		if remoteScalarCount {
+			// Final projection and statement output remain on the coordinator.
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
 		ss = c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss)))
 		return ss, nil
 	case plan.Node_SAMPLE:
@@ -2147,6 +2236,18 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
 		left = c.ensureCoordinatorOnlyFunctions(node, left)
 		right = c.ensureCoordinatorOnlyFunctions(node, right)
+		if node.JoinType == plan.Node_L2 {
+			ig, err := c.productL2Ignored(node)
+			if err != nil {
+				return nil, err
+			}
+			if ig != nil {
+				if c.productL2IgnoredOf == nil {
+					c.productL2IgnoredOf = make(map[*plan.Node]*productl2.Ignored)
+				}
+				c.productL2IgnoredOf[node] = ig
+			}
+		}
 		ss = c.compileSort(node, c.compileJoin(node, nodes[node.Children[0]], nodes[node.Children[1]], left, right))
 		return ss, nil
 	case plan.Node_SORT:
@@ -2175,21 +2276,7 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartition(node, ss)))
 		return ss, nil
 	case plan.Node_UNION:
-		left, err = c.compilePlanScope(step, node.Children[0], nodes)
-		if err != nil {
-			return nil, err
-		}
-		right, err = c.compilePlanScope(step, node.Children[1], nodes)
-		if err != nil {
-			return nil, err
-		}
-
-		c.setAnalyzeCurrent(left, int(curNodeIdx))
-		c.setAnalyzeCurrent(right, int(curNodeIdx))
-		ss = c.compileUnion(node, left, right)
-		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileSort(node, ss)
-		return ss, nil
+		return c.compileUnionInput(step, curNodeIdx, nodes, false)
 	case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
 		left, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
@@ -2202,7 +2289,13 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 
 		c.setAnalyzeCurrent(left, int(curNodeIdx))
 		c.setAnalyzeCurrent(right, int(curNodeIdx))
-		ss = c.compileMinusAndIntersect(node, left, right, node.NodeType)
+		ss, err = c.tryCompileOwnedSetMembership(curNodeIdx, node, left, right)
+		if err != nil {
+			return nil, err
+		}
+		if ss == nil {
+			ss = c.compileMinusAndIntersect(node, left, right, node.NodeType)
+		}
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
 		ss = c.compileSort(node, ss)
 		return ss, nil
@@ -2624,28 +2717,34 @@ func effectiveExternalStrictMode(proc *process.Process, param *tree.ExternParam,
 
 func (c *Compile) getExternParam(proc *process.Process, externScan *plan.ExternScan, createsql string) (*tree.ExternParam, error) {
 	param := &tree.ExternParam{}
+	// Both file-backed and inline loads reconstruct the reader-visible param
+	// from the serialized source param planned into TableDef.Createsql, so the
+	// two scan types honor identical parsed options.
+	if err := json.Unmarshal([]byte(createsql), param); err != nil {
+		return nil, err
+	}
 	if externScan.LoadType == tree.INLINE {
+		// The serialized source param excludes the inline payload to keep it
+		// in ExternScan.Data once; restore the authoritative copy.
 		param.ScanType = int(externScan.LoadType)
 		param.Data = externScan.Data
-		param.Format = externScan.Format
-		param.Tail = new(tree.TailParameter)
-		param.Tail.IgnoredLines = externScan.IgnoredLines
-		param.Tail.Fields = &tree.Fields{
-			Terminated: &tree.Terminated{
-				Value: externScan.Terminated,
-			},
-			EnclosedBy: &tree.EnclosedBy{
-				Value: externScan.EnclosedBy[0],
-			},
-			EscapedBy: &tree.EscapedBy{
-				Value: externScan.EscapedBy[0],
-			},
+		// The flat proto keeps the established inline escape byte: both
+		// planners encode byte 0 (escape processing disabled) when ESCAPED
+		// BY is omitted or empty, and the explicit byte otherwise, while the
+		// serialized source param leaves the field nil for the omitted case,
+		// where the reader would enable its default backslash escape and
+		// change accepted data. Restore the escape byte so inline loads stay
+		// byte-compatible with the established behavior.
+		if param.Tail == nil {
+			param.Tail = new(tree.TailParameter)
 		}
-		param.JsonData = externScan.JsonType
-	} else {
-		if err := json.Unmarshal([]byte(createsql), param); err != nil {
-			return nil, err
+		if param.Tail.Fields == nil {
+			param.Tail.Fields = &tree.Fields{}
 		}
+		if param.Tail.Fields.EscapedBy == nil {
+			param.Tail.Fields.EscapedBy = &tree.EscapedBy{}
+		}
+		param.Tail.Fields.EscapedBy.Value = externScan.EscapedBy[0]
 	}
 	param.ExternType = externScan.Type
 	param.FileService = c.proc.Base.FileService
@@ -3384,12 +3483,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 			return moerr.NewNotSupported(c.proc.Ctx, "MongoDB MVP requires __mo_query = <constant>")
 		}
 		scan.IncludeQueryColumn = mongoQueryColumnUsed(node, node.ProjectList)
-		if mongoScanUsesV44Payload(scan) && !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-			return moerr.NewNotSupported(
-				c.proc.Ctx,
-				"MongoDB query semantics require MORPC protocol version 44",
-			)
-		}
 		return nil
 	}
 
@@ -3403,12 +3496,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 		mongoQueryColumnUsed(node, node.ProjectList)
 	if len(queryList) == 0 {
 		scan.EmptyResult = true
-		if !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-			return moerr.NewNotSupported(
-				c.proc.Ctx,
-				"MongoDB query semantics require MORPC protocol version 44",
-			)
-		}
 		return nil
 	}
 	if len(queryList) != 1 {
@@ -3417,12 +3504,6 @@ func (c *Compile) configureMongoUserQuery(node *plan.Node) error {
 	query, err := sqlmongodb.ParseUserQuery(c.proc.Ctx, queryList[0])
 	if err != nil {
 		return err
-	}
-	if !supportsRemoteMongoUserQuery(c.proc.GetService()) {
-		return moerr.NewNotSupported(
-			c.proc.Ctx,
-			"MongoDB explicit queries require MORPC protocol version 44",
-		)
 	}
 	// The planner retains the selector as a local filter around an opaque
 	// aggregation pipeline. Keep the hidden carrier available even when it is
@@ -5360,6 +5441,7 @@ func (c *Compile) compileSingleTableFunction(node *plan.Node) ([]*Scope, error) 
 	ds.NodeInfo = engine.Node{Addr: c.addr, Mcpu: 1}
 	ds.Proc = c.proc.NewNoContextChildProc(0)
 	op := constructTableFunction(node, c.pn.GetQuery())
+	c.attachIndexMaintenance(node, op)
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 	ds.setRootOperator(op)
 	ss := []*Scope{ds}
@@ -5374,6 +5456,7 @@ func (c *Compile) compileGenerateSeriesParallel(node *plan.Node, ss []*Scope, pa
 		ds := newScope(Merge)
 		currMcpu := min(c.cnList[i].Mcpu, parallelSize)
 		op := constructTableFunction(node, c.pn.GetQuery())
+		c.attachIndexMaintenance(node, op)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 
 		if currMcpu > 1 {
@@ -5439,6 +5522,7 @@ func (c *Compile) compileTableFunction(node *plan.Node, ss []*Scope) ([]*Scope, 
 	}
 	for i := range ss {
 		op := constructTableFunction(node, c.pn.GetQuery())
+		c.attachIndexMaintenance(node, op)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(op)
 	}
@@ -5537,20 +5621,8 @@ func (c *Compile) compileIndexSearchScan(node *plan.Node) ([]*Scope, error) {
 				CNIDX: int32(i),
 			}
 		}
-		requiredVersion, err := c.indexSearchScanProtocolVersion(node.IndexSearchScan)
-		if err != nil {
-			return nil, err
-		}
-		supported, err := remoteWorkersSupportProtocol(c.proc, nodes, requiredVersion)
-		if err != nil {
-			return nil, err
-		}
-		if !supported {
-			return nil, moerr.NewNotSupportedNoCtxf(
-				"index search scan requires MORPC protocol version %d on every CN", requiredVersion)
-		}
 		// Keep the query's coordinator-first list intact for other scans.
-		// Object owners depend only on the selected identities, not ingress.
+		// Immutable object owners depend only on the selected identities, not ingress.
 		slices.SortFunc(nodes, func(a, b engine.Node) int {
 			if n := cmp.Compare(a.Id, b.Id); n != 0 {
 				return n
@@ -5637,21 +5709,7 @@ func (c *Compile) getCompileTableScanDataSourceTxn(s *Scope) (client.TxnOperator
 	if err != nil {
 		return nil, nil, err
 	}
-	if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil {
-		if !node.ScanSnapshot.TS.Equal(timestamp.Timestamp{LogicalTime: 0, PhysicalTime: 0}) &&
-			node.ScanSnapshot.TS.Less(c.proc.GetTxnOperator().Txn().SnapshotTS) {
-			if c.proc.GetCloneTxnOperator() != nil {
-				txnOp = c.proc.GetCloneTxnOperator()
-			} else {
-				txnOp = c.proc.GetTxnOperator().CloneSnapshotOp(*node.ScanSnapshot.TS)
-				c.proc.SetCloneTxnOperator(txnOp)
-			}
-
-			if node.ScanSnapshot.Tenant != nil {
-				ctx = context.WithValue(ctx, defines.TenantIDKey{}, node.ScanSnapshot.Tenant.TenantID)
-			}
-		}
-	}
+	txnOp, ctx = scanSnapshotTxn(ctx, txnOp, node.ScanSnapshot)
 
 	err = disttae.CheckTxnIsValid(txnOp)
 	if err != nil {
@@ -5807,6 +5865,8 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	c.filterExprMu.Lock()
 	defer c.filterExprMu.Unlock()
 	storageFilters := filterScanStorageExprs(c.proc, node.FilterList, c.preparedJoinDiagnosticFree)
+	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
+	storageFilters = appendCandidateStorageHints(storageFilters, blockFilters)
 	filters, executors, rebuilt, err := prepareFoldedFilterExprs(
 		c.proc, storageFilters, s.DataSource.FilterList, c.filterExprExes, true)
 	if err != nil {
@@ -5818,7 +5878,6 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	}
 	s.DataSource.FilterExpr = colexec.RewriteFilterExprList(s.DataSource.FilterList)
 
-	blockFilters := filterScanStorageExprs(c.proc, node.BlockFilterList, c.preparedJoinDiagnosticFree)
 	if c.preparedJoinDiagnosticFree {
 		blockFilters = plan2.CompletePreparedDiagnosticBlockFilters(ctx, node, storageFilters, blockFilters)
 	}
@@ -5852,15 +5911,58 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	return nil
 }
 
+// appendCandidateStorageHints gives memtable/PK readers the same proved hints
+// as object pruning, without forwarding an identical row copy twice.
+func appendCandidateStorageHints(storage, block []*plan.Expr) []*plan.Expr {
+	cloned := false
+	for _, expr := range block {
+		if expr.GetCandidateFilter() {
+			alreadyPresent := false
+			for _, existing := range storage {
+				if existing.GetCandidateFilter() && candidateStorageHintEqual(existing, expr) {
+					alreadyPresent = true
+					break
+				}
+			}
+			if alreadyPresent {
+				continue
+			}
+			if !cloned {
+				storage = append([]*plan.Expr(nil), storage...)
+				cloned = true
+			}
+			storage = append(storage, expr)
+		}
+	}
+	return storage
+}
+
+// Statistics are recalculated separately for row and block filters. They are
+// not part of execution identity, but permission and provenance remain part of
+// the comparison. Clone before clearing stats so reusable plans stay intact.
+func candidateStorageHintEqual(left, right *plan.Expr) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	normalize := func(expr *plan.Expr) *plan.Expr {
+		copy := proto.Clone(expr).(*plan.Expr)
+		_ = plan.VisitExprTree(copy, func(item *plan.Expr) error {
+			item.Selectivity = 0
+			item.Ndv = 0
+			return nil
+		})
+		return copy
+	}
+	return proto.Equal(normalize(left), normalize(right))
+}
+
 // filterScanStorageExprs excludes row-dependent predicates from the engine
 // reader. The complete node.FilterList remains owned by TableScan or Restrict,
 // so these predicates are still evaluated once at the row-level boundary.
 func filterScanStorageExprs(proc *process.Process, exprs []*plan.Expr, provenFree bool) []*plan.Expr {
 	var filtered []*plan.Expr
 	for i, expr := range exprs {
-		exclude := plan2.ContainsVolatileFunction(expr) || plan2.ContainsConstantFilterDiagnostic(proc, expr) ||
-			plan2.ContainsStatementInvariantFilterDiagnosticWithProof(proc, expr, provenFree)
-		if exclude {
+		if !plan2.ScanStorageFilterEligible(proc, expr, provenFree) {
 			if filtered == nil {
 				filtered = make([]*plan.Expr, 0, len(exprs)-1)
 				filtered = append(filtered, exprs[:i]...)
@@ -5960,6 +6062,16 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 	}
 
 	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+	if node.ValuesWarningRow() != 0 {
+		// The session warning sink lives on the coordinator. Only the final
+		// singleton assignment projection needs it; its child keeps its placement.
+		if !c.scopesRunOnCoordinator(ss) {
+			ss = []*Scope{c.newMergeScope(ss)}
+		}
+		c.setProjection(node, ss[0])
+		c.anal.isFirst = false
+		return ss
+	}
 	if _, groupingSetExpand := plan2.DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
 		for i := range ss {
 			c.setProjection(node, ss[i])
@@ -6027,8 +6139,8 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if (!nodeHasUserLevelLockFunction(node) && !nodeHasFoundRowsFunction(node) &&
-		!c.needsCoordinatorIgnoreCheck(node) && !c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
+	if (!nodeHasUserLevelLockFunction(node) && !nodeHasCoordinatorSessionFunction(node) &&
+		!c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
@@ -6053,44 +6165,6 @@ func containsStatementInvariantDiagnosticInList(proc *process.Process, exprs []*
 		}
 	}
 	return false
-}
-
-// statementIgnoreEnabled is defensive because a few compile/serialization
-// tests construct a Process shell without its shared BaseProcess.  The normal
-// execution path always has both objects, but a protocol gate must not turn a
-// malformed/incomplete process into a panic while handling an error path.
-func statementIgnoreEnabled(proc *process.Process) bool {
-	return proc != nil && proc.Base != nil && proc.GetStmtProfile().GetStatementIgnore()
-}
-
-// An older CN resolves the same CHECK function ID but throws instead of
-// filtering invalid INSERT IGNORE rows. Keep only this filter local while
-// upgrading; ordinary CHECKs and fully upgraded clusters remain distributed.
-func (c *Compile) needsCoordinatorIgnoreCheck(node *plan.Node) bool {
-	if node == nil || len(node.FilterList) == 0 || !statementIgnoreEnabled(c.proc) ||
-		supportsRemoteIgnoreCheck(c.proc.GetService()) {
-		return false
-	}
-	for _, expr := range node.FilterList {
-		if containsFunctionInExpr(expr, nil, isCheckConstraintFunction) {
-			return true
-		}
-	}
-	return false
-}
-
-func isCheckConstraintFunction(functionID, _ int32) bool {
-	return functionID == function.CHECK_CONSTRAINT_ASSERT
-}
-
-func supportsRemoteIgnoreCheck(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	value, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, versionOK := value.(int64)
-	return ok && versionOK && version >= defines.MORPCVersion63
 }
 
 func (c *Compile) scopesRunOnCoordinator(ss []*Scope) bool {
@@ -6132,32 +6206,32 @@ func nodeHasUserLevelLockFunction(node *plan.Node) bool {
 	return false
 }
 
-func nodeHasFoundRowsFunction(node *plan.Node) bool {
+func nodeHasCoordinatorSessionFunction(node *plan.Node) bool {
 	if node == nil {
 		return false
 	}
-	if hasFoundRowsFunction(node.ProjectList) ||
-		hasFoundRowsFunction(node.OnList) ||
-		hasFoundRowsFunction(node.FilterList) ||
-		hasFoundRowsFunction(node.GroupBy) ||
-		hasFoundRowsFunction(node.AggList) ||
-		hasFoundRowsFunction(node.WinSpecList) ||
-		orderBySpecsHaveFoundRowsFunction(node.OrderBy) ||
-		exprHasFoundRowsFunction(node.Limit) ||
-		exprHasFoundRowsFunction(node.Offset) ||
-		hasFoundRowsFunction(node.TblFuncExprList) ||
-		hasFoundRowsFunction(node.BlockFilterList) ||
-		exprHasFoundRowsFunction(node.Interval) ||
-		exprHasFoundRowsFunction(node.Sliding) ||
-		exprHasFoundRowsFunction(node.Timestamp) ||
-		exprHasFoundRowsFunction(node.WEnd) ||
-		hasFoundRowsFunction(node.FillVal) ||
-		hasFoundRowsFunction(node.OnUpdateExprs) {
+	if hasCoordinatorSessionFunction(node.ProjectList) ||
+		hasCoordinatorSessionFunction(node.OnList) ||
+		hasCoordinatorSessionFunction(node.FilterList) ||
+		hasCoordinatorSessionFunction(node.GroupBy) ||
+		hasCoordinatorSessionFunction(node.AggList) ||
+		hasCoordinatorSessionFunction(node.WinSpecList) ||
+		orderBySpecsHaveCoordinatorSessionFunction(node.OrderBy) ||
+		exprHasCoordinatorSessionFunction(node.Limit) ||
+		exprHasCoordinatorSessionFunction(node.Offset) ||
+		hasCoordinatorSessionFunction(node.TblFuncExprList) ||
+		hasCoordinatorSessionFunction(node.BlockFilterList) ||
+		exprHasCoordinatorSessionFunction(node.Interval) ||
+		exprHasCoordinatorSessionFunction(node.Sliding) ||
+		exprHasCoordinatorSessionFunction(node.Timestamp) ||
+		exprHasCoordinatorSessionFunction(node.WEnd) ||
+		hasCoordinatorSessionFunction(node.FillVal) ||
+		hasCoordinatorSessionFunction(node.OnUpdateExprs) {
 		return true
 	}
 	if node.IndexReaderParam != nil {
-		return orderBySpecsHaveFoundRowsFunction(node.IndexReaderParam.OrderBy) ||
-			exprHasFoundRowsFunction(node.IndexReaderParam.Limit)
+		return orderBySpecsHaveCoordinatorSessionFunction(node.IndexReaderParam.OrderBy) ||
+			exprHasCoordinatorSessionFunction(node.IndexReaderParam.Limit)
 	}
 	return false
 }
@@ -6171,16 +6245,16 @@ func hasUserLevelLockFunction(exprs []*plan.Expr) bool {
 	return false
 }
 
-func hasFoundRowsFunction(exprs []*plan.Expr) bool {
+func hasCoordinatorSessionFunction(exprs []*plan.Expr) bool {
 	for _, expr := range exprs {
-		if exprHasFoundRowsFunction(expr) {
+		if exprHasCoordinatorSessionFunction(expr) {
 			return true
 		}
 	}
 	return false
 }
 
-func exprHasFoundRowsFunction(expr *plan.Expr) bool {
+func exprHasCoordinatorSessionFunction(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
 	}
@@ -6191,22 +6265,22 @@ func exprHasFoundRowsFunction(expr *plan.Expr) bool {
 		}
 		if e.F.Func != nil {
 			fid, _ := function.DecodeOverloadID(e.F.Func.Obj)
-			if fid == function.FOUND_ROWS {
+			if fid == function.FOUND_ROWS || fid == function.MO_ASSERT_SNAPSHOT_AFTER {
 				return true
 			}
 		}
-		return hasFoundRowsFunction(e.F.Args)
+		return hasCoordinatorSessionFunction(e.F.Args)
 	case *plan.Expr_List:
-		return e.List != nil && hasFoundRowsFunction(e.List.List)
+		return e.List != nil && hasCoordinatorSessionFunction(e.List.List)
 	case *plan.Expr_W:
 		if e.W == nil {
 			return false
 		}
-		if exprHasFoundRowsFunction(e.W.WindowFunc) || hasFoundRowsFunction(e.W.PartitionBy) {
+		if exprHasCoordinatorSessionFunction(e.W.WindowFunc) || hasCoordinatorSessionFunction(e.W.PartitionBy) {
 			return true
 		}
 		for _, orderBy := range e.W.OrderBy {
-			if orderBy != nil && exprHasFoundRowsFunction(orderBy.Expr) {
+			if orderBy != nil && exprHasCoordinatorSessionFunction(orderBy.Expr) {
 				return true
 			}
 		}
@@ -6214,9 +6288,9 @@ func exprHasFoundRowsFunction(expr *plan.Expr) bool {
 	return false
 }
 
-func orderBySpecsHaveFoundRowsFunction(specs []*plan.OrderBySpec) bool {
+func orderBySpecsHaveCoordinatorSessionFunction(specs []*plan.OrderBySpec) bool {
 	for _, spec := range specs {
-		if spec != nil && exprHasFoundRowsFunction(spec.Expr) {
+		if spec != nil && exprHasCoordinatorSessionFunction(spec.Expr) {
 			return true
 		}
 	}
@@ -6295,13 +6369,35 @@ func (c *Compile) setProjection(node *plan.Node, s *Scope) {
 	s.setRootOperator(op)
 }
 
-func (c *Compile) compileUnion(node *plan.Node, left []*Scope, right []*Scope) []*Scope {
+func (c *Compile) compileUnion(node *plan.Node, left, right []*Scope, preserveOwners bool) []*Scope {
 	left = c.mergeShuffleScopesIfNeeded(left, false)
 	right = c.mergeShuffleScopesIfNeeded(right, false)
 	if keys, dop := c.parallelUnionDistinct(node, left, right); dop > 1 {
-		return c.compileParallelUnionDistinct(node, left, right, keys, dop)
+		owners := c.compileParallelUnionDistinctOwners(node, left, right, keys, dop)
+		if preserveOwners {
+			return owners
+		}
+		return []*Scope{c.newMergeScope(owners)}
 	}
 	return c.mergeDistinctSetScopes(node, append(left, right...), c.anal.isFirst)
+}
+
+func (c *Compile) compileUnionInput(step, nodeID int32, nodes []*plan.Node, preserveOwners bool) ([]*Scope, error) {
+	node := nodes[nodeID]
+	left, err := c.compilePlanScope(step, node.Children[0], nodes)
+	if err != nil {
+		return nil, err
+	}
+	right, err := c.compilePlanScope(step, node.Children[1], nodes)
+	if err != nil {
+		ReleaseScopes(left)
+		return nil, err
+	}
+	c.setAnalyzeCurrent(left, int(nodeID))
+	c.setAnalyzeCurrent(right, int(nodeID))
+	ss := c.compileUnion(node, left, right, preserveOwners)
+	ss = c.ensureCoordinatorOnlyFunctions(node, ss)
+	return c.compileSort(node, ss), nil
 }
 
 // mergeDistinctSetScopes applies the global distinct phase required after a
@@ -6397,9 +6493,6 @@ func (c *Compile) compileTpMinusAndIntersect(node *plan.Node, left []*Scope, rig
 }
 
 func (c *Compile) compileMinusAndIntersect(node *plan.Node, left []*Scope, right []*Scope, nodeType plan.Node_NodeType) []*Scope {
-	if keys, dop := c.parallelSetMembership(node, left, right); dop > 1 {
-		return c.compileParallelSetMembership(node, left, right, keys, dop)
-	}
 	if c.IsSingleScope(left) && c.IsSingleScope(right) {
 		return c.compileTpMinusAndIntersect(node, left, right, nodeType)
 	}
@@ -6538,7 +6631,6 @@ func canPreserveParallelUnionAllBranches(node *plan.Node) bool {
 func (c *Compile) canCompileParallelUnionAllAggregate(node *plan.Node) bool {
 	return !hasOrderedGroupConcat(node) && !hasOrderedSetPercentile(node) &&
 		!hasQuantileExactWeighted(node) &&
-		!c.hasUnsupportedRemoteGroupWire(node) &&
 		!plan2.RequiresSingleStageDistinctAgg(node)
 }
 
@@ -6736,7 +6828,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
@@ -6932,12 +7024,15 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
 
+	// The join and the build each consume one input stream after the shuffle,
+	// so both count their rows as the node's input; the shuffles do not.
+	firstFlag := c.anal.isFirst
 	constructShuffleJoinOPWithBuildLeft(
 		c, probeScopes, node, left, right, true, asofBuildLeft)
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
 
@@ -7003,6 +7098,7 @@ func constructShuffleJoinOPWithBuildLeft(
 			}
 			for i := range shuffleJoins {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
 					op.ShuffleIdx = -1
@@ -7037,15 +7133,15 @@ func (c *Compile) compileDistributedShuffleJoin(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
 	//construct shuffle build
-	currentFirstFlag := c.anal.isFirst
 	for i := range shuffleJoins {
 		buildScope := shuffleJoins[i].PreScopes[0]
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(mergeOp)
 
+		// The build shuffle at the source already counted these rows.
 		buildOp := constructShuffleHashBuild(node, shuffleJoins[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(buildOp)
 	}
 	c.anal.isFirst = false
@@ -7201,6 +7297,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 		currentFirstFlag := c.anal.isFirst
 		for i := range rs {
 			op := constructProductL2(node, c.proc)
+			op.Ignored = c.productL2IgnoredOf[node]
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			rs[i].setRootOperator(op)
 			if rs[i].NodeInfo.Mcpu != 1 {
@@ -7282,6 +7379,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
 			}
@@ -7612,6 +7710,7 @@ func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
 	case plan.Node_CROSSAPPLY:
 		for i := range rs {
 			op := constructApply(node, right, apply.CROSS, c.proc)
+			c.attachIndexMaintenance(right, op.TableFunction)
 			op.TxnOffset = c.TxnOffset
 			if op.TableFunction != nil && op.TableFunction.IsSingle {
 				rs[i].NodeInfo.Mcpu = 1
@@ -7622,6 +7721,7 @@ func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
 	case plan.Node_OUTERAPPLY:
 		for i := range rs {
 			op := constructApply(node, right, apply.OUTER, c.proc)
+			c.attachIndexMaintenance(right, op.TableFunction)
 			op.TxnOffset = c.TxnOffset
 			op.SetIdx(c.anal.curNodeIdx)
 			rs[i].setRootOperator(op)
@@ -7645,11 +7745,7 @@ func (c *Compile) compilePostDml(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
-	partitionTopNSupported := c.supportsRemotePartitionTopN()
-	if node.PartitionTopNWithTies {
-		partitionTopNSupported = c.supportsRemotePartitionTopNWithTies()
-	}
-	if node.Limit != nil && partitionTopNSupported {
+	if node.Limit != nil {
 		currentFirstFlag := c.anal.isFirst
 		for i := range ss {
 			op := constructPartition(node)
@@ -7667,7 +7763,7 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 		c.anal.isFirst = false
 		return []*Scope{rs}
 	}
-	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH && c.supportsRemoteHashPartition() {
+	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH {
 		rs := c.newMergeScope(ss)
 		arg := constructPartition(node)
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
@@ -7692,12 +7788,6 @@ func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
 
 	currentFirstFlag = c.anal.isFirst
 	arg := constructPartition(node)
-	if node.PartitionAlgorithm == plan.Node_PARTITION_ALGORITHM_HASH {
-		// A mixed-version cluster cannot understand the HASH pipeline field.
-		// Keep both its prerequisite local orders and its coordinator algorithm
-		// on the legacy path.
-		arg.Algorithm = plan.Node_PARTITION_ALGORITHM_SORT
-	}
 	if node.PartitionByCount > 0 {
 		arg.OrderBySpecs = node.OrderBy[:node.PartitionByCount]
 		arg.Limit = nil
@@ -7738,6 +7828,7 @@ func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
 		if topN, ok := c.preparedPaginationTop(node); ok {
 			return c.compileOffset(node, c.compileTop(node, plan2.MakePlan2Uint64ConstExprWithType(topN), ss))
 		}
+		var scanBound uint64
 		if function.IsConstant(node.Limit, false) && function.IsConstant(node.Offset, false) {
 			// get limit
 			vec1, free1, err := colexec.GetReadonlyResultFromNoColumnExpression(c.proc, node.Limit)
@@ -7764,8 +7855,18 @@ func (c *Compile) compileSort(node *plan.Node, ss []*Scope) []*Scope {
 				// external Order for large prefixes, even with a tiny final LIMIT.
 				return c.compileOffset(node, c.compileTop(node, plan2.MakePlan2Uint64ConstExprWithType(topN), ss))
 			}
+			if !overflow && limit != 0 {
+				scanBound = topN
+			}
+		} else if bound, ok := c.preparedPaginationScanBound(node); ok {
+			scanBound = bound
 		}
-		return c.compileLimit(node, c.compileOffset(node, c.compileOrder(node, ss)))
+		var scan *plan.Node
+		var tag int32
+		if scanBound > mergeTopResidentPlanThreshold {
+			scan, tag = c.paginationCutoffScan(node)
+		}
+		return c.compileLimit(node, c.compileOffset(node, c.compileOrderWithCutoff(node, ss, scan, scanBound, tag)))
 
 	case node.Limit == nil && node.Offset != nil && len(node.OrderBy) > 0: // order and offset
 		return c.compileOffset(node, c.compileOrder(node, ss))
@@ -7909,8 +8010,7 @@ func shouldUseDistributedOrderedTop(
 }
 
 func (c *Compile) compileTop(node *plan.Node, topN *plan.Expr, ss []*Scope) []*Scope {
-	useOrderedStreams := supportsDistributedOrderedTop(c.proc.GetService()) &&
-		hasMaterializedTopOrderColumns(node.OrderBy) &&
+	useOrderedStreams := hasMaterializedTopOrderColumns(node.OrderBy) &&
 		shouldUseDistributedOrderedTop(node, topN, ss)
 	// use topN TO make scope.
 	if c.IsSingleScope(ss) {
@@ -7981,9 +8081,20 @@ func hasMaterializedTopOrderColumns(orderBy []*plan.OrderBySpec) bool {
 }
 
 func (c *Compile) compileOrder(node *plan.Node, ss []*Scope) []*Scope {
+	return c.compileOrderWithCutoff(node, ss, nil, 0, 0)
+}
+
+func (c *Compile) compileOrderWithCutoff(node *plan.Node, ss []*Scope, scan *plan.Node, bound uint64, tag int32) []*Scope {
+	newOrder := func(scope *Scope) *order.Order {
+		op := constructOrder(node)
+		if scan != nil && tag > 0 && bound > 0 && scanCutoffScopeMatches(scope, scan) {
+			op.ScanCutoffLimit, op.ScanCutoffTag = bound, tag
+		}
+		return op
+	}
 	if c.IsSingleScope(ss) {
 		currentFirstFlag := c.anal.isFirst
-		order := constructOrder(node)
+		order := newOrder(ss[0])
 		order.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(order)
 		c.anal.isFirst = false
@@ -7999,7 +8110,7 @@ func (c *Compile) compileOrder(node *plan.Node, ss []*Scope) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	for i := range ss {
 		//c.anal.isFirst = currentFirstFlag
-		order := constructOrder(node)
+		order := newOrder(ss[i])
 		order.SetIdx(c.anal.curNodeIdx)
 		order.SetIsFirst(currentFirstFlag)
 		ss[i].setRootOperator(order)
@@ -8236,7 +8347,7 @@ func (c *Compile) compileTPGroup(node *plan.Node, ss []*Scope, ns []*plan.Node) 
 		op := constructGroup(c.proc.Ctx, node, ns[node.Children[0]], false, 0, c.proc)
 		op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(op)
-		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.UsesGroupingAwareHash())
+		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[0].setRootOperator(arg)
 	} else {
@@ -8256,8 +8367,7 @@ func (c *Compile) compileGroupWithoutShuffle(
 	distinctRequiresSingleStage bool,
 ) []*Scope {
 	if hasOrderedGroupConcat(node) || hasOrderedSetPercentile(node) ||
-		hasQuantileExactWeighted(node) ||
-		c.hasUnsupportedRemoteGroupWire(node) {
+		hasQuantileExactWeighted(node) {
 		return c.compileOrderedAggregateSingleStage(node, ss, ns)
 	}
 	if c.IsSingleScope(ss) {
@@ -8265,17 +8375,6 @@ func (c *Compile) compileGroupWithoutShuffle(
 	}
 	return c.compileMergeGroup(
 		node, ss, ns, distinctRequiresSingleStage)
-}
-
-func (c *Compile) hasUnsupportedRemoteGroupWire(node *plan.Node) bool {
-	return (hasApproxPercentile(node) && !c.supportsRemoteApproxPercentile()) ||
-		(hasHLLAggregate(node) && !c.supportsRemoteHLL()) ||
-		(canonicalHLLAddRequiredVersion(node) > c.remoteProtocolVersion()) ||
-		(hasVariableLengthGroupKey(node) && !c.supportsRemoteGroupHashString()) ||
-		(hasCanonicalDistinctKeyWire(node) && !c.supportsRemoteCanonicalDistinctKeyWire()) ||
-		(hasLegacyFloatDistinctKeyWire(node) && !c.supportsRemoteCanonicalDistinctKeyWire()) ||
-		(hasVarianceAggregate(node) && !c.supportsRemoteVarianceAggregates()) ||
-		(hasQuantileExactWeighted(node) && !c.supportsQuantileExactWeightedDispatch())
 }
 
 // Local reduction may replace a complete child only when the parent establishes
@@ -8471,7 +8570,7 @@ func (c *Compile) compileMergeGroup(
 		rs := c.newMergeScope([]*Scope{mergeToGroup})
 
 		currentFirstFlag = c.anal.isFirst
-		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.UsesGroupingAwareHash())
+		arg := constructMergeGroup(node, ns[node.Children[0]], op.Aggs, op.ProducesGroupingSets())
 		arg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		rs.setRootOperator(arg)
 		c.anal.isFirst = false
@@ -8489,7 +8588,7 @@ func (c *Compile) compileMergeGroup(
 
 			if i == 0 {
 				aggs = op.Aggs
-				groupingAware = op.UsesGroupingAwareHash()
+				groupingAware = op.ProducesGroupingSets()
 			}
 		}
 		c.anal.isFirst = false
@@ -8560,715 +8659,9 @@ func hasQuantileExactWeighted(node *plan.Node) bool {
 	return false
 }
 
-func hasApproxPercentile(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil && fn.Func.ObjName == plan2.NameApproxPercentile {
-			return true
-		}
-	}
-	return false
-}
-
-func hasHLLAggregate(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch fn.Func.ObjName {
-			case "approx_count", "approx_count_distinct", "hll_add_agg", "hll_merge_agg":
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasCanonicalHLLAddAggregate(node *plan.Node) bool {
-	return canonicalHLLAddRequiredVersion(node) != 0
-}
-
-func canonicalHLLAddRequiredVersion(node *plan.Node) int64 {
-	if node == nil {
-		return 0
-	}
-	var required int64
-	for _, agg := range node.AggList {
-		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "hll_add_agg" ||
-			len(fn.Args) == 0 || fn.Args[0] == nil {
-			continue
-		}
-		typ := types.T(fn.Args[0].Typ.Id)
-		switch {
-		case isCanonicalFloatHLLAddType(typ):
-			required = max(required, defines.MORPCVersion92)
-		case isCanonicalTextHLLAddType(typ):
-			required = max(required, defines.MORPCVersion91)
-		case isCanonicalVectorHLLAddType(typ):
-			required = max(required, defines.MORPCVersion88)
-		}
-	}
-	return required
-}
-
-func isCanonicalVectorHLLAddType(typ types.T) bool {
-	switch typ {
-	case types.T_array_float32, types.T_array_float64,
-		types.T_array_bf16, types.T_array_float16, types.T_array_float8, types.T_array_float4:
-		return true
-	default:
-		return false
-	}
-}
-
-func isCanonicalTextHLLAddType(typ types.T) bool {
-	return typ == types.T_char || typ == types.T_json
-}
-
-func isCanonicalFloatHLLAddType(typ types.T) bool {
-	return typ == types.T_float32 || typ == types.T_float64
-}
-
-// hasVariableLengthGroupKey mirrors Group.prepareGroupAndAggArg's v78 fence
-// for a short variable-length physical key. Long variable-length keys already
-// used the historical HStr partial grammar, so they remain remotely usable
-// before v78.
-func hasVariableLengthGroupKey(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	positions := node.GroupByHashKey
-	if len(positions) == 0 {
-		positions = make([]int32, len(node.GroupBy))
-		for i := range node.GroupBy {
-			positions[i] = int32(i)
-		}
-	}
-
-	nullable := false
-	keyWidth := 0
-	variable := false
-	for _, pos := range positions {
-		if pos < 0 || int(pos) >= len(node.GroupBy) {
-			// Let the operator's existing plan validation report the malformed
-			// index; conservatively disable remote compilation here.
-			return true
-		}
-		expr := node.GroupBy[pos]
-		if expr == nil {
-			return true
-		}
-		nullable = nullable || !expr.Typ.NotNullable
-		variable = variable || types.T(expr.Typ.Id).FixedLength() < 0
-		keyWidth += group.GetKeyWidth(
-			types.T(expr.Typ.Id), expr.Typ.Width, nullable)
-		if variable && keyWidth > 8 {
-			return false
-		}
-	}
-	return variable && keyWidth <= 8
-}
-
-// hasCanonicalDistinctKeyWire is the plan-side counterpart of
-// aggexec.RequiresCanonicalDistinctKeyWire. Opaque DISTINCT state is used for
-// multi-argument aggregates and for single variable-length arguments. Keeping
-// that topology local during a pre-v79 rollout lets the receiver continue to
-// accept legacy raw payloads without asking an older peer to parse the marker
-// tagged grammar.
-func hasCanonicalDistinctKeyWire(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	for _, expr := range node.AggList {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil ||
-			uint64(fn.Func.Obj)&function.Distinct == 0 {
-			continue
-		}
-		// GROUP_CONCAT has its own ordered/source-row wire contracts and does
-		// not use the canonical DISTINCT marker grammar.
-		if fn.Func.ObjName == plan2.NameGroupConcat {
-			continue
-		}
-		if len(fn.Args) != 1 || types.T(fn.Args[0].Typ.Id).FixedLength() < 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// hasLegacyFloatDistinctKeyWire identifies the fixed-width FLOAT DISTINCT
-// contract that changed with the canonical key fast path. Before MORPC v79 a
-// remote producer must keep every non-zero float bit pattern as a separate
-// key, so a new coordinator keeps this aggregation local until all remote
-// peers understand the modern contract. GROUP_CONCAT has an independent
-// ordered wire format and is intentionally excluded.
-func hasLegacyFloatDistinctKeyWire(node *plan.Node) bool {
-	if node == nil {
-		return false
-	}
-	for _, expr := range node.AggList {
-		fn := expr.GetF()
-		if fn == nil || fn.Func == nil ||
-			uint64(fn.Func.Obj)&function.Distinct == 0 ||
-			fn.Func.ObjName == plan2.NameGroupConcat || len(fn.Args) != 1 {
-			continue
-		}
-		oid := types.T(fn.Args[0].Typ.Id)
-		if oid == types.T_float32 || oid == types.T_float64 {
-			return true
-		}
-	}
-	return false
-}
-
-func hasVarianceAggregate(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		if fn := agg.GetF(); fn != nil {
-			switch int64(uint64(fn.Func.Obj) & function.DistinctMask) {
-			case aggexec.AggIdOfVarPop, aggexec.AggIdOfVarSample,
-				aggexec.AggIdOfStdDevPop, aggexec.AggIdOfStdDevSample:
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasWidenedDecimalSum reports SUM expressions whose public result is
-// Decimal256. Before MORPC v73, a new CN can still exchange the legacy
-// Decimal128 partial state with an old CN, but a final shuffle Group evaluates
-// the state on its remote owner and sends the public result directly. That
-// final batch would be Decimal256 on the new binary and Decimal128 on the old
-// binary, so mixed-version clusters must use Group + coordinator MergeGroup.
-func hasWidenedDecimalSum(node *plan.Node) bool {
-	for _, agg := range node.AggList {
-		fn := agg.GetF()
-		if fn == nil || fn.Func == nil || len(fn.Args) == 0 ||
-			int64(uint64(fn.Func.Obj)&function.DistinctMask) != aggexec.AggIdOfSum {
-			continue
-		}
-
-		input := fn.Args[0].Typ
-		oid := types.T(input.Id)
-		if oid != types.T_decimal64 && oid != types.T_decimal128 && oid != types.T_decimal256 {
-			continue
-		}
-		if aggexec.SumReturnType([]types.Type{types.New(oid, input.Width, input.Scale)}).Oid == types.T_decimal256 {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *Compile) supportsRemoteOrderedAggregates() bool {
-	return supportsRemoteOrderedAggregates(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteOrderedSetAggregates() bool {
-	return supportsRemoteOrderedSetAggregates(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteApproxPercentile() bool {
-	return supportsRemoteApproxPercentile(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteHLL() bool {
-	return supportsRemoteHLL(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteCanonicalHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion88
-}
-
-func (c *Compile) supportsRemoteCanonicalTextHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion91
-
-}
-
-func (c *Compile) supportsRemoteCanonicalFloatHLLAdd() bool {
-	return c.remoteProtocolVersion() >= defines.MORPCVersion92
-}
-
-func (c *Compile) remoteProtocolVersion() int64 {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return 0
-	}
-	protocolVersion, _ := version.(int64)
-	return protocolVersion
-}
-
-func (c *Compile) supportsRemoteGroupHashString() bool {
-	return supportsRemoteGroupHashString(c.proc.GetService())
-}
-
-func (c *Compile) supportsRemoteCanonicalDistinctKeyWire() bool {
-	return supportsRemoteCanonicalDistinctKeyWire(c.proc.GetService())
-}
-
-func supportsRemoteOrderedAggregates(service string) bool {
-	// MOProtocolVersion is the service-local deployment rollout gate.
-	// Deployment orchestration raises it after participating receivers
-	// understand Aggregate.config_type and lowers it before rollback.
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion6
-}
-
-func supportsRemoteOrderedSetAggregates(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion17
-}
-
-func supportsRemoteOrderedSetExtendedTypes(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion84
-}
-
-func supportsRemoteApproxPercentile(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion76
-}
-
-func supportsRemoteHLL(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion77
-}
-
-func supportsRemoteCanonicalHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion88
-}
-
-func supportsRemoteCanonicalTextHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion91
-}
-
-func supportsRemoteCanonicalFloatHLLAdd(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion92
-}
-
-func supportsRemoteGroupHashString(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion78
-}
-
-func supportsRemoteCanonicalDistinctKeyWire(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion79
-}
-
-func (c *Compile) supportsRemoteVarianceAggregates() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion35
-}
-
-func (c *Compile) supportsRemoteWidenedDecimalSum() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion73
-}
-
-func (c *Compile) supportsRemotePartitionTopN() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion19
-}
-
-func (c *Compile) supportsRemotePartitionTopNWithTies() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion69
-}
-
-func (c *Compile) supportsRemoteHashPartition() bool {
-	version, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion47
-}
-
-func supportsRemoteTextCollationAggregates(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion14
-}
-
-func supportsRemoteAsofJoin(service string) bool {
-	version, ok := moruntime.ServiceRuntime(service).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion27
-}
-
-// supportsRemoteMongoUserQuery guards the MongoScan payload that carries
-// validated BSON. An older CN would ignore these protobuf fields and silently
-// execute the legacy unfiltered Find path, so explicit queries must wait until
-// deployment has raised the cluster's oldest-live protocol version.
-func supportsRemoteMongoUserQuery(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion44
-}
-
-// mongoScanUsesV44Payload reports whether a scan uses any field introduced by
-// the MongoDB query protocol. Older receivers ignore all three fields, so each
-// one must be rejected during a mixed-version rollout.
-func mongoScanUsesV44Payload(scan *plan.MongoScan) bool {
-	return scan != nil && (scan.UserQueryKind != 0 || scan.IncludeQueryColumn || scan.EmptyResult)
-}
-
-func supportsRemoteTargetAwareUpdate(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion20
-}
-
-func supportsRemoteRightDedupInputKeysUnique(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion21
-}
-
-func supportsRemoteAffectedRowsSelectors(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion24
-}
-
-func supportsRemoteODKUAffectedRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion50
-}
-
-func supportsRemoteODKUActionRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion51
-}
-
-func supportsRemoteCrossDomainStringLiterals(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion23
-}
-
-func remoteMORPCProtocolVersion(service string) (int64, bool) {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return 0, false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return 0, false
-	}
-	protocolVersion, ok := version.(int64)
-	return protocolVersion, ok
-}
-
-func supportsRemoteStatementLastInsertID(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion26
-}
-
-func supportsRemoteODKUResultTracking(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion134
-}
-
-func supportsRemoteAutoIncrementSessionOptions(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion56
-}
-
-func supportsRemoteUpdateChangedRows(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion25
-}
-
-func supportsRemotePadSpaceSemantics(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion40
-}
-
-func supportsRemoteViewDefinitionFunction(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion126
-}
-
-func supportsRemoteParquetWholeFileFanout(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion45
-}
-
-func supportsRemoteGroupingSetExpansion(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion49
-}
-
-func supportsDistributedOrderedTop(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion53
-}
-
-func supportsRemoteArrowLoadPipeline(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion57
-}
-
 func (c *Compile) canCompileShuffleGroup(node *plan.Node) bool {
 	return node.Stats.HashmapStats != nil &&
-		node.Stats.HashmapStats.Shuffle &&
-		(!hasOrderedGroupConcat(node) || c.supportsRemoteOrderedAggregates()) &&
-		(!hasOrderedSetPercentile(node) || c.supportsRemoteOrderedSetAggregates()) &&
-		(!hasQuantileExactWeighted(node) || c.supportsQuantileExactWeightedDispatch()) &&
-		(!hasApproxPercentile(node) || c.supportsRemoteApproxPercentile()) &&
-		(!hasHLLAggregate(node) || c.supportsRemoteHLL()) &&
-		(canonicalHLLAddRequiredVersion(node) <= c.remoteProtocolVersion()) &&
-		(!hasVariableLengthGroupKey(node) || c.supportsRemoteGroupHashString()) &&
-		(!hasCanonicalDistinctKeyWire(node) || c.supportsRemoteCanonicalDistinctKeyWire()) &&
-		(!hasLegacyFloatDistinctKeyWire(node) || c.supportsRemoteCanonicalDistinctKeyWire()) &&
-		(!hasVarianceAggregate(node) || c.supportsRemoteVarianceAggregates()) &&
-		(!hasWidenedDecimalSum(node) || c.supportsRemoteWidenedDecimalSum()) &&
-		(!hasJSONMinMaxAggregate(node) || c.remoteProtocolVersion() >=
-			requiredExpressionContractProtocolVersion(plan.RemoteExpressionFeatures{JSONMinMaxTypedComparison: true}))
-}
-
-// supportsQuantileExactWeightedDispatch is the compile-time fast-fail layer of
-// the design's D10 mixed-version gate: the exact weighted percentile aggregate
-// is distributed only when the coordinator AND every CN in the cluster
-// inventory advertise the protocol capability (an incomplete inventory counts
-// as unsupported). The destination is additionally verified by the
-// requiredProtocol floor raised during remote-scope encoding and confirmed on
-// the live stream before the pipeline is delivered.
-func (c *Compile) supportsQuantileExactWeightedDispatch() bool {
-	supported, err := AllCNsSupportProtocol(c.proc, defines.MORPCVersion131)
-	return err == nil && supported
-}
-
-// supportsRemoteQuantileExactWeighted supplies only the coordinator-side
-// self-gate and its coherent not-supported message; destination capability is
-// verified by AllCNsSupportProtocol, the encoded requiredProtocol floor and
-// the send-time stream confirmation.
-func supportsRemoteQuantileExactWeighted(service string) bool {
-	rt := moruntime.ServiceRuntime(service)
-	if rt == nil {
-		return false
-	}
-	version, ok := rt.GetGlobalVariables(moruntime.MOProtocolVersion)
-	if !ok {
-		return false
-	}
-	protocolVersion, ok := version.(int64)
-	return ok && protocolVersion >= defines.MORPCVersion131
+		node.Stats.HashmapStats.Shuffle
 }
 
 func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, nodes []*plan.Node) []*Scope {
@@ -9279,9 +8672,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
+	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
-	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	inputSS[0].setRootOperator(groupOp)
+	c.anal.isFirst = false
 
 	return inputSS
 }
@@ -9707,7 +9102,8 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if (node.PreInsertUkCtx.GetInsertIgnoreMultiDedup() ||
 		node.PreInsertUkCtx.GetOdkuTargetArbitration()) &&
-		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1) {
+		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1 ||
+			(len(node.PreInsertUkCtx.InsertForeignKeys) > 0 && !c.scopesRunOnCoordinator(ss))) {
 		// Ordered multi-key arbitration is row-global: partitioning by one key
 		// cannot observe conflicts on the other keys. Merge candidate streams before
 		// the stateful arbiter; ordinary index PRE_INSERT_UK stays parallel.
@@ -9715,6 +9111,7 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	for i := range ss {
 		preInsertUkArg := constructPreInsertUk(node)
+		preInsertUkArg.Parents = c.compileODKUParents(node.PreInsertUkCtx.InsertForeignKeys)
 		preInsertUkArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(preInsertUkArg)
 	}
@@ -9919,16 +9316,21 @@ func (c *Compile) validateNonBlockingLockTargets(targets []*plan.LockTarget) err
 	return nil
 }
 
-func (c *Compile) validateNonBlockingLockPlan(logicalPlan *plan.Plan) error {
-	if logicalPlan == nil || logicalPlan.GetQuery() == nil {
+func (c *Compile) validateLockPlan(logicalPlan *plan.Plan) error {
+	c.lockingReadPlan = false
+	query := logicalPlan.GetQuery()
+	if query == nil {
 		return nil
 	}
-	for _, node := range logicalPlan.GetQuery().GetNodes() {
+	for _, node := range query.GetNodes() {
 		if node == nil {
 			continue
 		}
 		if err := c.validateNonBlockingLockTargets(node.GetLockTargets()); err != nil {
 			return err
+		}
+		if node.NodeType == plan.Node_LOCK_OP && query.StmtType == plan.Query_SELECT {
+			c.lockingReadPlan = true
 		}
 	}
 	return nil
@@ -9962,6 +9364,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9972,9 +9376,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
@@ -10798,7 +10201,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 		attachShuffleDispatchSource(shuffleBuilds, buildScopes[i], attachRemoteSources)
 	}
-	c.anal.isFirst = false
+	// Each shuffle at a source counts its stream as the node's input. A reused
+	// probe partition has no such shuffle, so its consumer, the join, counts it.
+	c.anal.isFirst = reuse && currentFirstFlag
 	c.hasMergeOp = true
 	if !reuse {
 		for i := range shuffleProbes {
@@ -10841,21 +10246,7 @@ func collectTombstones(
 	var tombstone engine.Tombstoner
 
 	//-----------------------------------------------------------------------------------------------------
-	ctx := c.proc.GetTopContext()
-	if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil {
-		zeroTS := timestamp.Timestamp{LogicalTime: 0, PhysicalTime: 0}
-		snapTS := c.proc.GetTxnOperator().Txn().SnapshotTS
-		if !node.ScanSnapshot.TS.Equal(zeroTS) && node.ScanSnapshot.TS.Less(snapTS) {
-			if c.proc.GetCloneTxnOperator() == nil {
-				txnOp := c.proc.GetTxnOperator().CloneSnapshotOp(*node.ScanSnapshot.TS)
-				c.proc.SetCloneTxnOperator(txnOp)
-			}
-
-			if node.ScanSnapshot.Tenant != nil {
-				ctx = context.WithValue(ctx, defines.TenantIDKey{}, node.ScanSnapshot.Tenant.TenantID)
-			}
-		}
-	}
+	ctx, _ := scanSnapshotContext(c.proc.GetTopContext(), c.proc.GetTxnOperator(), node.ScanSnapshot)
 	//-----------------------------------------------------------------------------------------------------
 
 	if util.TableIsClusterTable(node.TableDef.GetTableType()) {
@@ -10867,7 +10258,8 @@ func collectTombstones(
 	if util.TableIsLoggingTable(node.ObjRef.SchemaName, node.ObjRef.ObjName) {
 		ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	}
-	logCatalogSnapshotScan("compile.collect-tombstones", node, ctx, c.proc.GetCloneTxnOperator())
+	// 读取事务由 rel 持有，不能把其他扫描的 clone 当作本次读取点记录。
+	logCatalogSnapshotScan("compile.collect-tombstones", node, ctx, nil)
 
 	tombstone, err = rel.CollectTombstones(ctx, c.TxnOffset, policy)
 	if err != nil {
@@ -10973,24 +10365,7 @@ func (c *Compile) handleDbRelContext(node *plan.Node, onRemoteCN bool) (engine.R
 	}
 
 	//------------------------------------------------------------------------------------------------------------------
-	ctx := c.proc.GetTopContext()
-	txnOp = c.proc.GetTxnOperator()
-	if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil {
-		if !node.ScanSnapshot.TS.Equal(timestamp.Timestamp{LogicalTime: 0, PhysicalTime: 0}) &&
-			node.ScanSnapshot.TS.Less(c.proc.GetTxnOperator().Txn().SnapshotTS) {
-
-			if c.proc.GetCloneTxnOperator() != nil {
-				txnOp = c.proc.GetCloneTxnOperator()
-			} else {
-				txnOp = c.proc.GetTxnOperator().CloneSnapshotOp(*node.ScanSnapshot.TS)
-				c.proc.SetCloneTxnOperator(txnOp)
-			}
-
-			if node.ScanSnapshot.Tenant != nil {
-				ctx = context.WithValue(ctx, defines.TenantIDKey{}, node.ScanSnapshot.Tenant.TenantID)
-			}
-		}
-	}
+	txnOp, ctx := scanSnapshotTxn(c.proc.GetTopContext(), c.proc.GetTxnOperator(), node.ScanSnapshot)
 	//-------------------------------------------------------------------------------------------------------------
 	if util.TableIsClusterTable(node.TableDef.GetTableType()) {
 		ctx = defines.AttachAccountId(ctx, catalog.System_Account)
@@ -11043,7 +10418,9 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 					// COUNT(lit) e.g. count(1) from count(*): set ObjName+Obj so runtime uses countStarExec
 					agg.F.Func.ObjName = "starcount"
 					agg.F.Func.Obj = function.EncodeOverloadID(int32(function.STARCOUNT), 0)
-					return partialResults, partialResultTypes, columnMap
+					// Keep validating the remaining aggregates: the complete node
+					// takes the metadata fast path only if every aggregate is eligible.
+					continue
 				}
 				return nil, nil, nil
 			} else {
@@ -11072,6 +10449,13 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 			if node.TableDef == nil {
 				return nil, nil, nil
 			}
+			// Zone-map metadata cannot replace scanning this block: tae zonemaps
+			// intentionally skip T_decimal256 maintenance (zm.go), so a
+			// decimal256 MIN/MAX would contribute a nil partial and drop the
+			// block's real rows. Decline the complete aggregate.
+			if types.T(node.TableDef.Cols[col.Col.ColPos].Typ.Id) == types.T_decimal256 {
+				return nil, nil, nil
+			}
 			columnMap[int(col.Col.ColPos)] = int(node.TableDef.Cols[int(col.Col.ColPos)].Seqnum)
 		default:
 			return nil, nil, nil
@@ -11080,7 +10464,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	return partialResults, partialResultTypes, columnMap
 }
 
-func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int) error {
+func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
 	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
@@ -11098,273 +10482,78 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		var colMeta objectio.ColumnMeta
+		var zm objectio.ZoneMap
+		if name != "starcount" {
+			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
+			if err != nil {
+				return err
+			}
+			if name != "count" {
+				zm = colMeta.ZoneMap()
+				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
+					continue
+				}
+				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
+				}
+			}
+		}
 		switch name {
 		case "starcount":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 		case "count":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
+			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMin()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) && types.DecodeFixed[bool](zm.GetMinBuf())
-					case types.T_bit:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_int8:
-						min := types.DecodeFixed[int8](zm.GetMinBuf())
-						if min < partialResults[i].(int8) {
-							partialResults[i] = min
-						}
-					case types.T_int16:
-						min := types.DecodeFixed[int16](zm.GetMinBuf())
-						if min < partialResults[i].(int16) {
-							partialResults[i] = min
-						}
-					case types.T_int32:
-						min := types.DecodeFixed[int32](zm.GetMinBuf())
-						if min < partialResults[i].(int32) {
-							partialResults[i] = min
-						}
-					case types.T_int64:
-						min := types.DecodeFixed[int64](zm.GetMinBuf())
-						if min < partialResults[i].(int64) {
-							partialResults[i] = min
-						}
-					case types.T_uint8:
-						min := types.DecodeFixed[uint8](zm.GetMinBuf())
-						if min < partialResults[i].(uint8) {
-							partialResults[i] = min
-						}
-					case types.T_uint16:
-						min := types.DecodeFixed[uint16](zm.GetMinBuf())
-						if min < partialResults[i].(uint16) {
-							partialResults[i] = min
-						}
-					case types.T_uint32:
-						min := types.DecodeFixed[uint32](zm.GetMinBuf())
-						if min < partialResults[i].(uint32) {
-							partialResults[i] = min
-						}
-					case types.T_uint64:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_float32:
-						min := types.DecodeFixed[float32](zm.GetMinBuf())
-						if min < partialResults[i].(float32) {
-							partialResults[i] = min
-						}
-					case types.T_float64:
-						min := types.DecodeFixed[float64](zm.GetMinBuf())
-						if min < partialResults[i].(float64) {
-							partialResults[i] = min
-						}
-					case types.T_date:
-						min := types.DecodeFixed[types.Date](zm.GetMinBuf())
-						if min < partialResults[i].(types.Date) {
-							partialResults[i] = min
-						}
-					case types.T_time:
-						min := types.DecodeFixed[types.Time](zm.GetMinBuf())
-						if min < partialResults[i].(types.Time) {
-							partialResults[i] = min
-						}
-					case types.T_datetime:
-						min := types.DecodeFixed[types.Datetime](zm.GetMinBuf())
-						if min < partialResults[i].(types.Datetime) {
-							partialResults[i] = min
-						}
-					case types.T_timestamp:
-						min := types.DecodeFixed[types.Timestamp](zm.GetMinBuf())
-						if min < partialResults[i].(types.Timestamp) {
-							partialResults[i] = min
-						}
-					case types.T_enum:
-						min := types.DecodeFixed[types.Enum](zm.GetMinBuf())
-						if min < partialResults[i].(types.Enum) {
-							partialResults[i] = min
-						}
-					case types.T_decimal64:
-						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
-							partialResults[i] = min
-						}
-					case types.T_decimal128:
-						min := types.DecodeFixed[types.Decimal128](zm.GetMinBuf())
-						if min.Compare(partialResults[i].(types.Decimal128)) < 0 {
-							partialResults[i] = min
-						}
-					case types.T_uuid:
-						min := types.DecodeFixed[types.Uuid](zm.GetMinBuf())
-						if min.Lt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = min
-						}
-					case types.T_TS:
-						min := types.DecodeFixed[types.TS](zm.GetMinBuf())
-						ts := partialResults[i].(types.TS)
-						if min.LT(&ts) {
-							partialResults[i] = min
-						}
-					case types.T_Rowid:
-						min := types.DecodeFixed[types.Rowid](zm.GetMinBuf())
-						v := partialResults[i].(types.Rowid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					case types.T_Blockid:
-						min := types.DecodeFixed[types.Blockid](zm.GetMinBuf())
-						v := partialResults[i].(types.Blockid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					}
-				}
-			}
-		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMax()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) || types.DecodeFixed[bool](zm.GetMaxBuf())
-					case types.T_bit:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_int8:
-						max := types.DecodeFixed[int8](zm.GetMaxBuf())
-						if max > partialResults[i].(int8) {
-							partialResults[i] = max
-						}
-					case types.T_int16:
-						max := types.DecodeFixed[int16](zm.GetMaxBuf())
-						if max > partialResults[i].(int16) {
-							partialResults[i] = max
-						}
-					case types.T_int32:
-						max := types.DecodeFixed[int32](zm.GetMaxBuf())
-						if max > partialResults[i].(int32) {
-							partialResults[i] = max
-						}
-					case types.T_int64:
-						max := types.DecodeFixed[int64](zm.GetMaxBuf())
-						if max > partialResults[i].(int64) {
-							partialResults[i] = max
-						}
-					case types.T_uint8:
-						max := types.DecodeFixed[uint8](zm.GetMaxBuf())
-						if max > partialResults[i].(uint8) {
-							partialResults[i] = max
-						}
-					case types.T_uint16:
-						max := types.DecodeFixed[uint16](zm.GetMaxBuf())
-						if max > partialResults[i].(uint16) {
-							partialResults[i] = max
-						}
-					case types.T_uint32:
-						max := types.DecodeFixed[uint32](zm.GetMaxBuf())
-						if max > partialResults[i].(uint32) {
-							partialResults[i] = max
-						}
-					case types.T_uint64:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_float32:
-						max := types.DecodeFixed[float32](zm.GetMaxBuf())
-						if max > partialResults[i].(float32) {
-							partialResults[i] = max
-						}
-					case types.T_float64:
-						max := types.DecodeFixed[float64](zm.GetMaxBuf())
-						if max > partialResults[i].(float64) {
-							partialResults[i] = max
-						}
-					case types.T_date:
-						max := types.DecodeFixed[types.Date](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Date) {
-							partialResults[i] = max
-						}
-					case types.T_time:
-						max := types.DecodeFixed[types.Time](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Time) {
-							partialResults[i] = max
-						}
-					case types.T_datetime:
-						max := types.DecodeFixed[types.Datetime](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Datetime) {
-							partialResults[i] = max
-						}
-					case types.T_timestamp:
-						max := types.DecodeFixed[types.Timestamp](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Timestamp) {
-							partialResults[i] = max
-						}
-					case types.T_enum:
-						max := types.DecodeFixed[types.Enum](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Enum) {
-							partialResults[i] = max
-						}
-					case types.T_decimal64:
-						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
-							partialResults[i] = max
-						}
-					case types.T_decimal128:
-						max := types.DecodeFixed[types.Decimal128](zm.GetMaxBuf())
-						if max.Compare(partialResults[i].(types.Decimal128)) > 0 {
-							partialResults[i] = max
-						}
-					case types.T_uuid:
-						max := types.DecodeFixed[types.Uuid](zm.GetMaxBuf())
-						if max.Gt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = max
-						}
-					case types.T_TS:
-						max := types.DecodeFixed[types.TS](zm.GetMaxBuf())
-						ts := partialResults[i].(types.TS)
-						if max.GT(&ts) {
-							partialResults[i] = max
-						}
-					case types.T_Rowid:
-						max := types.DecodeFixed[types.Rowid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Rowid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					case types.T_Blockid:
-						max := types.DecodeFixed[types.Blockid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Blockid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					}
-				}
+		case "min", "max":
+			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+// mergeZoneMapPartial folds one block's zone map into a metadata-only MIN or
+// MAX partial result, through the shared per-type comparison, so every
+// fixed-size type the zone map records is handled with no case here. A block
+// with no bound contributes nothing when all its rows are NULL; otherwise
+// (values but no zone map, as for decimal256) its values are unknown and the
+// metadata path is declined, so the caller reads the column.
+func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, partial *any, partialType *types.T) error {
+	t := zm.GetType()
+	if t.FixedLength() < 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: unsupported zone map type %s", t.String())
+	}
+	var bound any
+	if zm.IsInited() {
+		if isMin {
+			bound = zm.GetMin()
+		} else {
+			bound = zm.GetMax()
+		}
+	}
+	if bound == nil {
+		if nullCnt >= rows {
+			return nil
+		}
+		return moerr.NewInternalErrorNoCtx("aggregate metadata optimization: zone map has no bound")
+	}
+	if *partial == nil {
+		*partial, *partialType = bound, t
+		return nil
+	}
+	if *partialType != t {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: zone map type %s, partial result type %s", t.String(), partialType.String())
+	}
+	want := 1
+	if isMin {
+		want = -1
+	}
+	if types.CompareValue(bound, *partial) == want {
+		*partial = bound
 	}
 	return nil
 }
@@ -11461,6 +10650,16 @@ func (c *Compile) runSqlWithResultAndOptions(
 	accountId int32,
 	options executor.StatementOption,
 ) (executor.Result, error) {
+	return c.runSqlWithResultAndMaintenance(sql, accountId, options, nil, nil)
+}
+
+func (c *Compile) runSqlWithResultAndMaintenance(
+	sql string,
+	accountId int32,
+	options executor.StatementOption,
+	spec *executor.IndexMaintenanceSpec,
+	validator executor.IndexMaintenanceValidator,
+) (executor.Result, error) {
 	v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables(moruntime.InternalSQLExecutor)
 	if !ok {
 		panic("missing lock service")
@@ -11483,12 +10682,12 @@ func (c *Compile) runSqlWithResultAndOptions(
 	// process. Carry the parent session names explicitly so SQL file
 	// authorization sees the same authenticated identity after planning. This
 	// is independent of accountId, which only selects catalog execution scope.
-	var accountName, roleName string
+	var accountName, roleName, userName string
 	if c.proc != nil && c.proc.Base != nil {
 		parentInfo := c.proc.GetSessionInfo()
-		accountName, roleName = parentInfo.Account, parentInfo.Role
+		accountName, roleName, userName = parentInfo.Account, parentInfo.Role, parentInfo.User
 	}
-	options = options.WithSessionIdentity(accountName, roleName)
+	options = options.WithSessionIdentity(accountName, roleName).WithSessionUser(userName)
 	// Propagate the IsFrontend signal from the outer Compile's proc
 	// to the sub-execution. Without this, sub-Compiles spawned for
 	// internal sub-SQL (e.g. ALTER TABLE COPY's CreateTmpTableSql)
@@ -11510,6 +10709,9 @@ func (c *Compile) runSqlWithResultAndOptions(
 		WithStatementOption(options).
 		WithResolveVariableFunc(c.proc.GetResolveVariableFunc()).
 		WithFrontend(c.proc.Base.IsFrontend)
+	if spec != nil || validator != nil {
+		opts = opts.WithIndexMaintenanceSpec(spec).WithIndexMaintenanceValidator(validator)
+	}
 
 	ctx := c.proc.Ctx
 	if ctx == nil {
@@ -11597,6 +10799,10 @@ func (c *Compile) SetResourceAttemptOwnerEligible() {
 
 func (c *Compile) SetBuildPlanFunc(buildPlanFunc func(ctx context.Context) (*plan2.Plan, error)) {
 	c.buildPlanFunc = buildPlanFunc
+}
+
+func (c *Compile) SetBuildFallbackPlanFunc(build func(context.Context) (*plan2.Plan, error)) {
+	c.buildFallbackPlanFunc = build
 }
 
 // detectFkSelfRefer checks if foreign key self refer confirmed

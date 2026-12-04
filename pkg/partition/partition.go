@@ -19,7 +19,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -45,7 +44,7 @@ func genericPartition[T types.FixedSizeT](sels []int64, diffs []bool, partitions
 		if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel]
-				isNull := nulls.Contains(nsp, uint64(sel))
+				isNull := nsp.Contains(uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull {
@@ -112,7 +111,7 @@ func floatOrderPartition[T types.FixedSizeT](
 		if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel]
-				isNull := nulls.Contains(nsp, uint64(sel))
+				isNull := nsp.Contains(uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull {
@@ -133,6 +132,28 @@ func floatOrderPartition[T types.FixedSizeT](
 	for i, j := int64(0), int64(len(diffs)); i < j; i++ {
 		if diffs[i] {
 			partitions = append(partitions, i)
+		}
+	}
+	return partitions
+}
+
+// comparePartition partitions the rows of vec, which is not constant, by
+// compare.
+func comparePartition(
+	sels []int64, diffs []bool, partitions []int64, vec *vector.Vector, compare vector.SQLCompare,
+) []int64 {
+	partitions = partitions[:0]
+	if len(sels) == 0 {
+		return partitions
+	}
+	// See genericPartition: diffs is accumulated; never overwrite to false.
+	diffs[0] = true
+	partitions = append(partitions, 0)
+	col := vector.NewSQLColumn(vec)
+	for i := 1; i < len(sels); i++ {
+		diffs[i] = diffs[i] || compare(col, sels[i-1], col, sels[i]) != 0
+		if diffs[i] {
+			partitions = append(partitions, int64(i))
 		}
 	}
 	return partitions
@@ -177,7 +198,7 @@ func bytesPartitionBy(sels []int64, diffs []bool, partitions []int64, vec *vecto
 		if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
-				isNull := nulls.Contains(nsp, uint64(sel))
+				isNull := nsp.Contains(uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull && i > 0 {
@@ -225,18 +246,19 @@ func bytesOrderPartition(sels []int64, diffs []bool, partitions []int64, vec *ve
 		var v []byte
 		typ := *vec.GetType()
 		caseInsensitive := types.IsCaseInsensitiveCollation(typ.Charset)
+		compare := types.StringOrderCompare(typ)
 
 		vs, area := vector.MustVarlenaRawData(vec)
 		nsp := vec.GetNulls()
 		if nsp.Any() {
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
-				isNull := nulls.Contains(nsp, uint64(sel))
+				isNull := nsp.Contains(uint64(sel))
 				if n != isNull {
 					diffs[i] = true
 				} else if !isNull {
 					if caseInsensitive {
-						diffs[i] = diffs[i] || types.CompareStringOrderValues(typ, v, w) != 0
+						diffs[i] = diffs[i] || compare(v, w) != 0
 					} else {
 						diffs[i] = diffs[i] || !(bytes.Equal(v, w))
 					}
@@ -249,7 +271,7 @@ func bytesOrderPartition(sels []int64, diffs []bool, partitions []int64, vec *ve
 			for i, sel := range sels {
 				w := vs[sel].GetByteSlice(area)
 				if caseInsensitive {
-					diffs[i] = diffs[i] || types.CompareStringOrderValues(typ, v, w) != 0
+					diffs[i] = diffs[i] || compare(v, w) != 0
 				} else {
 					diffs[i] = diffs[i] || !(bytes.Equal(v, w))
 				}
@@ -273,7 +295,7 @@ func bytesOrderPartition(sels []int64, diffs []bool, partitions []int64, vec *ve
 func Partition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vector) []int64 {
 	// A constant NULL has no payload domain (a literal NULL can be ANY).
 	// It contributes no new boundaries, but must retain earlier sort keys.
-	if vec.IsConstNull() {
+	if vec.IsConstNull() || (vec.GetType().Oid == types.T_any && (vec.Length() == 0 || vec.AllNull())) {
 		partitions = partitions[:0]
 		if len(sels) == 0 {
 			return partitions
@@ -370,7 +392,14 @@ func Partition(sels []int64, diffs []bool, partitions []int64, vec *vector.Vecto
 			// reads values, so the helper's type parameter is immaterial.
 			return genericPartition[bool](sels, diffs, partitions, vec)
 		}
-		panic(moerr.NewNotSupportedNoCtx(vec.GetType().Oid.String()))
+		if !vector.SupportsSQLCompare(vec.GetType().Oid) {
+			panic(moerr.NewNotSupportedNoCtx(vec.GetType().Oid.String()))
+		}
+		compare, err := vector.NewSQLIdentityCompare(*vec.GetType(), false, false)
+		if err != nil {
+			panic(err)
+		}
+		return comparePartition(sels, diffs, partitions, vec, compare)
 	}
 }
 
@@ -419,7 +448,7 @@ func jsonOrderPartition(
 		var previousNull bool
 		var havePrevious bool
 		for i, sel := range sels {
-			isNull := nulls.Contains(nsp, uint64(sel))
+			isNull := nsp.Contains(uint64(sel))
 			var current bytejson.ByteJson
 			var currentValid bool
 			if !isNull {

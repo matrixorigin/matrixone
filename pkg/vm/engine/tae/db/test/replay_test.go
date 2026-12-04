@@ -27,11 +27,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/panjf2000/ants/v2"
@@ -107,7 +108,7 @@ func TestReplayCatalog1(t *testing.T) {
 		assert.Nil(t, err)
 	}
 	wg.Wait()
-	logutil.Info(tae.Catalog.SimplePPString(common.PPL1))
+	logutil.Info(tae.Catalog.SimplePPString(model.PPL1))
 	t.Logf("GetPenddingLSNCnt: %d", tae.Runtime.Scheduler.GetPenddingLSNCnt())
 	t.Logf("GetCheckpointed: %d", tae.Runtime.Scheduler.GetCheckpointedLSN())
 	tae.Close()
@@ -183,7 +184,7 @@ func TestReplayCatalog2(t *testing.T) {
 	_, err = rel.CreateObject(false)
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	ts := tae.TxnMgr.Now()
 	err = tae.BGCheckpointRunner.ForceICKP(ctx, &ts)
 	assert.NoError(t, err)
@@ -267,7 +268,7 @@ func TestReplayCatalog3(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
@@ -305,15 +306,15 @@ func TestReplay1(t *testing.T) {
 	assert.Nil(t, txn.Commit(context.Background()))
 	logutil.Infof("%d,%d", txn.GetStartTS(), txn.GetCommitTS())
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
 	c := tae2.Catalog
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 
-	bat := catalog.MockBatch(schema, 10000)
+	bat := testutils.MockSchemaBatch(schema, 10000)
 	defer bat.Close()
 	txn, _ = tae2.StartTxn(nil)
 	e, err = txn.GetDatabase("db")
@@ -346,14 +347,14 @@ func TestReplay1(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 	c.Close()
 	tae2.Close()
 
 	tae3, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
 	c3 := tae3.Catalog
-	t.Log(c3.SimplePPString(common.PPL1))
+	t.Log(c3.SimplePPString(model.PPL1))
 
 	txn, _ = tae3.StartTxn(nil)
 	e, err = txn.GetDatabase("db")
@@ -394,7 +395,7 @@ func TestReplay2(t *testing.T) {
 	schema := catalog.MockSchema(2, 1)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 10000)
+	bat := testutils.MockSchemaBatch(schema, 10000)
 	defer bat.Close()
 	bats := bat.Split(2)
 
@@ -430,13 +431,13 @@ func TestReplay2(t *testing.T) {
 	assert.False(t, baseNode.IsEmpty())
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	tae.Close()
 	//prevTs := tae.TxnMgr.TsAlloc.Get()
 
 	tae2, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 
 	//currTs := tae2.TxnMgr.TsAlloc.Get()
 	//assert.True(t, currTs.GreaterEq(prevTs))
@@ -466,12 +467,12 @@ func TestReplay2(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, txn.Commit(context.Background()))
 
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 	tae2.Close()
 
 	tae3, err := db.Open(ctx, tae.Dir, nil)
 	assert.Nil(t, err)
-	t.Log(tae3.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae3.Catalog.SimplePPString(model.PPL1))
 
 	txn, rel = testutil.GetRelation(t, 0, tae3, "db", schema.Name)
 	_, err = rel.GetMeta().(*catalog.TableEntry).GetObjectByID(obj.GetID(), false)
@@ -506,9 +507,9 @@ func TestReplay3(t *testing.T) {
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
-	v := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(0)
+	v := bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(0)
 	filter := handle.NewEQFilter(v)
 
 	txn, err := tae.StartTxn(nil)
@@ -580,7 +581,7 @@ func TestReplayTableRows(t *testing.T) {
 	schema := catalog.MockSchema(2, 1)
 	schema.Extra.BlockMaxRows = 1000
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, 4800)
+	bat := testutils.MockSchemaBatch(schema, 4800)
 	defer bat.Close()
 	bats := bat.Split(3)
 	rows := uint64(0)
@@ -675,7 +676,7 @@ func TestReplay4(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 16)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -719,7 +720,7 @@ func TestReplay4(t *testing.T) {
 	assert.NoError(t, err)
 	testutil.CheckAllColRowsByScan(t, rel, bat.Length(), false)
 	assert.NoError(t, txn.Commit(context.Background()))
-	t.Log(tae2.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae2.Catalog.SimplePPString(model.PPL1))
 
 	tae2.Close()
 
@@ -738,7 +739,7 @@ func TestReplay5(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 16)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*uint32(schema.Extra.ObjectMaxBlocks+1)+1))
 	defer bat.Close()
 	bats := bat.Split(8)
 
@@ -816,7 +817,7 @@ func TestReplay5(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NoError(t, entry.WaitDone())
 
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 	testutil.PrintCheckpointStats(t, tae)
 	_ = tae.Close()
 	tae, err = db.Open(ctx, tae.Dir, nil)
@@ -856,7 +857,7 @@ func TestReplay5(t *testing.T) {
 	testutil.WaitAllCheckpointsFinished(t, tae)
 	testutil.PrintCheckpointStats(t, tae)
 	assert.Equal(t, tae.Wal.GetLSNWatermark(), tae.Wal.GetCheckpointed())
-	t.Log(tae.Catalog.SimplePPString(common.PPL1))
+	t.Log(tae.Catalog.SimplePPString(model.PPL1))
 }
 
 func TestReplay6(t *testing.T) {
@@ -867,7 +868,7 @@ func TestReplay6(t *testing.T) {
 	schema := catalog.MockSchemaAll(18, 15)
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*10-1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*10-1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -933,7 +934,7 @@ func TestReplay7(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 5
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*15+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*15+1))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend2(t, 0, tae, testutil.DefaultTestDB, schema, bat, true)
 	testutil.CompactBlocks(t, 0, tae, testutil.DefaultTestDB, schema, false)
@@ -973,7 +974,7 @@ func TestReplay8(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3+1))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -986,7 +987,7 @@ func TestReplay8(t *testing.T) {
 	assert.NoError(t, txn.Commit(context.Background()))
 
 	txn, rel = tae.GetRelation()
-	window := bat.CloneWindow(2, 1)
+	window := bat.CloneWindow(2, 1, engine.DefaultAllocator)
 	defer window.Close()
 	err = rel.Append(context.Background(), window)
 	assert.NoError(t, err)
@@ -1126,7 +1127,7 @@ func TestReplay9(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows*3+2))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows*3+2))
 	defer bat.Close()
 	bats := bat.Split(4)
 
@@ -1240,7 +1241,7 @@ func TestReplay10(t *testing.T) {
 		Expr: nil,
 	})
 
-	bat := catalog.MockBatch(schema, int(schema.Extra.BlockMaxRows))
+	bat := testutils.MockSchemaBatch(schema, int(schema.Extra.BlockMaxRows))
 	defer bat.Close()
 	testutil.CreateRelationAndAppend2(t, 0, tae, testutil.DefaultTestDB, schema, bat, true)
 	time.Sleep(time.Millisecond * 100)

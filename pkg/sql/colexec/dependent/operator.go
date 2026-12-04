@@ -16,9 +16,9 @@ package dependent
 
 import (
 	"bytes"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -30,13 +30,18 @@ type Operator struct {
 	vm.OperatorBase
 	Template    *Template
 	account     *mpool.AllocationAccount
-	allocation  *vector.AllocationAccountSelection
+	allocation  *mpool.MPool
 	execution   *Execution
 	terminalErr error
 	done        bool
+	// nodes holds one analyzer per plan node, indexed by node id. Executions
+	// record into them; they outlive each execution, which retires before the
+	// statement's analysis is collected.
+	nodes []vm.AnalyzedNode
 }
 
 var _ vm.Operator = (*Operator)(nil)
+var _ vm.PrivateAnalysis = (*Operator)(nil)
 
 func (o *Operator) String(b *bytes.Buffer)            { b.WriteString("dependent") }
 func (o *Operator) OpType() vm.OpType                 { return vm.Dependent }
@@ -52,11 +57,11 @@ func (o *Operator) SetAllocationAccount(account *mpool.AllocationAccount) error 
 	if o.execution != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	selection, err := vector.NewAllocationAccountSelection(account, mpool.AllocationOwnerDependent, 64, 65, 66, 67)
-	if err != nil {
-		return err
+	if account.Handle() == 0 {
+		return mpool.ErrAllocationAccountInvalid
 	}
-	o.account, o.allocation, o.terminalErr = account, selection, nil
+	// The view is built on the process pool in Prepare.
+	o.account, o.terminalErr = account, nil
 	return nil
 }
 func (o *Operator) ClearAllocationAccount(account *mpool.AllocationAccount) error {
@@ -76,20 +81,59 @@ func (o *Operator) Prepare(proc *process.Process) error {
 	if err := proc.RequireDependentProtocol(); err != nil {
 		return err
 	}
-	if o.Template == nil || o.allocation == nil || o.execution != nil {
+	if o.Template == nil || o.account == nil || o.execution != nil {
 		return moerr.NewInternalErrorNoCtx("invalid dependent operator generation")
 	}
+	view, err := proc.Mp().WithAccount(
+		o.account, mpool.AllocationOwnerDependent, 64, mpool.AllocationCapacityClassDefault)
+	if err != nil {
+		return err
+	}
+	o.allocation = view
 	if o.OpAnalyzer == nil {
 		o.OpAnalyzer = process.NewAnalyzer(o.GetIdx(), o.IsFirst, o.IsLast, "dependent")
 	} else {
 		o.OpAnalyzer.Reset()
 	}
-	var err error
 	o.done = false
 	o.affectedRows = 0
+	o.prepareNodeAnalysis()
 	o.execution, err = o.Template.NewExecution(proc, o.allocation, o.account)
-	return err
+	if err != nil {
+		return err
+	}
+	o.execution.analysis, o.execution.analysisOwner = o.nodes, o.OpAnalyzer
+	return nil
 }
+
+func (o *Operator) prepareNodeAnalysis() {
+	nodes := o.Template.query.Nodes
+	if len(o.nodes) == len(nodes) {
+		for _, n := range o.nodes {
+			n.Analyzer.Reset()
+		}
+		return
+	}
+	o.nodes = make([]vm.AnalyzedNode, len(nodes))
+	for i := range o.nodes {
+		// This operator returns the root node's batches and reports their rows.
+		last := i != o.Idx || !o.IsLast
+		o.nodes[i] = vm.AnalyzedNode{Idx: i, IsFirst: true, IsLast: last,
+			Analyzer: process.NewAnalyzer(i, true, last, "dependent node")}
+	}
+}
+
+// AnalyzedNodes returns the statistics of every plan node this operator ran.
+func (o *Operator) AnalyzedNodes() []vm.AnalyzedNode {
+	var ran []vm.AnalyzedNode
+	for _, n := range o.nodes {
+		if n.Analyzer.GetOpStats().CallNum > 0 {
+			ran = append(ran, n)
+		}
+	}
+	return ran
+}
+
 func (o *Operator) Call(proc *process.Process) (vm.CallResult, error) {
 	if o.done {
 		return vm.CancelResult, o.terminalErr

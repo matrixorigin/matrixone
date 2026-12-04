@@ -52,6 +52,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergetop"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/timewin"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/top"
@@ -171,7 +172,7 @@ func (s *Scope) freeOperatorsWithOwnProcess() {
 		return
 	}
 	_ = vm.HandleAllOp(s.RootOp, func(_ vm.Operator, op vm.Operator) error {
-		op.Free(s.Proc, false, nil)
+		vm.Free(op, s.Proc, false, nil)
 		return nil
 	})
 }
@@ -365,6 +366,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 				zap.String("error", err.Error()))
 		}
 		err, _ = process.NormalizePipelineRunError(err, s.Proc.Ctx, scopeRunQueryContext(s.Proc))
+		err = resolveSenderPipelineError(s, err)
 		if p != nil {
 			p.Cleanup(s.Proc, err != nil, c.isPrepare, err)
 			// The pipeline owns and closes the execution reader. A prepared
@@ -404,7 +406,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 				stats := statistic.StatsInfoFromContext(c.proc.GetTopContext())
 
 				buildStart := time.Now()
-				readers, err := s.buildReaders(c)
+				readers, _, err := s.buildReaders(c)
 				stats.AddBuildReaderTimeConsumption(time.Since(buildStart))
 				if err != nil {
 					return err
@@ -412,7 +414,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 
 				s.DataSource.R = readers[0]
 				s.DataSource.R.SetOrderBy(s.DataSource.OrderBy)
-				s.DataSource.R.SetIndexParam(s.DataSource.IndexReaderParam)
+				s.DataSource.R.SetIndexParam(s.DataSource.readerIndexParam())
 			}
 
 			var tag int32
@@ -421,6 +423,7 @@ func (s *Scope) Run(c *Compile) (err error) {
 			}
 			if ts, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
 				ts.ReadPolicy = scanReadPolicy(s.DataSource.node)
+				ts.PreferSmallExtentReads = c.IsTpQuery() && c.lockingReadPlan
 			}
 			s.ScopeAnalyzer.Stop()
 			_, err = p.RunWithReader(s.DataSource.R, tag, s.Proc)
@@ -443,7 +446,7 @@ func (s *Scope) FreeOperator(c *Compile) {
 	}
 
 	vm.HandleAllOp(s.RootOp, func(aprentOp vm.Operator, op vm.Operator) error {
-		op.Free(c.proc, false, nil)
+		vm.Free(op, c.proc, false, nil)
 		return nil
 	})
 }
@@ -608,7 +611,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			// the unsubmitted scope through the ordinary start-failure cleanup so
 			// that receiver has a terminal signal to drain.
 			claimedPreScopes[i] = true
-			cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
+			cause = cleanScopeTreeWithStartFail(scope, cause, c.isPrepare)
 			if completions != nil {
 				completions[i].finish(newScopeRunResult(cause, scope))
 			}
@@ -622,7 +625,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// Ordinary branches were initialized serially by Compile.Run. Repeating
 		// initialization here would rebuild DOP clones' filters concurrently.
 		if initErr := s.initLazyPreScope(scope, c); initErr != nil {
-			cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
+			initErr = cleanScopeTreeWithStartFail(scope, initErr, c.isPrepare)
 			s.cancelMergeSiblingsOnError(initErr)
 			publishPreScopeResult(i, newScopeRunResult(initErr, scope))
 			return initErr
@@ -643,7 +646,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 					err = scope.RemoteRun(c)
 				default:
 					err = moerr.NewInternalErrorf(c.proc.Ctx, "unexpected scope Magic %d", scope.Magic)
-					cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
+					err = cleanScopeTreeWithStartFail(scope, err, c.isPrepare)
 				}
 				s.cancelMergeSiblingsOnError(err)
 				publishPreScopeResult(i, newScopeRunResult(err, scope))
@@ -652,7 +655,7 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 		// build routine failed.
 		if submitPreScope != nil {
 			wg.Done() // this is necessary, because the submitPreScope may panic.
-			cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
+			submitPreScope = cleanScopeTreeWithStartFail(scope, submitPreScope, c.isPrepare)
 			s.cancelMergeSiblingsOnError(submitPreScope)
 			publishPreScopeResult(i, newScopeRunResult(submitPreScope, scope))
 		}
@@ -663,12 +666,12 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 	if s.LazyPreScopes {
 		if len(s.PreScopes) < 2 || len(s.RemoteReceivRegInfos) != 0 {
 			err = moerr.NewInternalErrorNoCtx("invalid lazy union all scope topology")
-			cleanScopeTreeWithStartFail(s, err, c.isPrepare)
+			err = cleanScopeTreeWithStartFail(s, err, c.isPrepare)
 			return err
 		}
 		clearStarter, deferFirst, installErr := installSequentialBranchStarter(s.RootOp, startPreScope, waitPreScope)
 		if installErr != nil {
-			cleanScopeTreeWithStartFail(s, installErr, c.isPrepare)
+			installErr = cleanScopeTreeWithStartFail(s, installErr, c.isPrepare)
 			return installErr
 		}
 		defer clearStarter()
@@ -680,7 +683,10 @@ func (s *Scope) MergeRun(c *Compile) (err error) {
 			for i := range claimedPreScopes {
 				if !claimedPreScopes[i] {
 					claimedPreScopes[i] = true
-					cleanScopeTreeWithStartFail(s.PreScopes[i], cause, c.isPrepare)
+					cleanupErr := cleanScopeTreeWithStartFail(s.PreScopes[i], cause, c.isPrepare)
+					if err == nil && cleanupErr != nil && !process.IsPipelineCancellationError(cleanupErr) {
+						err = cleanupErr
+					}
 				}
 			}
 		}()
@@ -833,16 +839,24 @@ func assignLazyRemoteGeneration(scope *Scope, rootAddress string) {
 // Its input producers (including DOP clones and remote notifiers) may never
 // exist. Disable input waits, but still reset every operator to release owned
 // resources and publish the actual outcome to the containing scope's consumers.
-func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) {
+func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) error {
 	if sp == nil {
-		return
+		return fail
 	}
 	if fail == process.ErrPipelineStopped {
 		fail = nil
+		if sp.Proc != nil && sp.Proc.Base != nil {
+			fail = sp.Proc.GetQueryContextError()
+		}
 	}
+	result := fail
 	for _, preScope := range sp.PreScopes {
-		cleanScopeTreeWithStartFail(preScope, fail, isPrepare)
+		childErr := cleanScopeTreeWithStartFail(preScope, fail, isPrepare)
+		if result == nil && childErr != nil && !process.IsPipelineCancellationError(childErr) {
+			result = childErr
+		}
 	}
+	fail = resolveSenderPipelineError(sp, result)
 	_ = vm.HandleAllOp(sp.RootOp, func(_ vm.Operator, op vm.Operator) error {
 		if m, ok := op.(*merge.Merge); ok {
 			m.DisableReceiverWaitForStartFailure(sp.Proc)
@@ -854,6 +868,28 @@ func cleanScopeTreeWithStartFail(sp *Scope, fail error, isPrepare bool) {
 	}
 	p := pipeline.New(0, nil, sp.RootOp)
 	p.Cleanup(sp.Proc, fail != nil, isPrepare, fail)
+	return fail
+}
+
+// An owned local exchange sits immediately below its Dispatch. Resolve its
+// pool outcome before the sender publishes a terminal signal and before the
+// scope result is collected. Query-level cancellation remains authoritative.
+func resolveSenderPipelineError(s *Scope, err error) error {
+	if s == nil || s.Proc == nil || s.Proc.Base == nil {
+		return err
+	}
+	sender, ok := s.RootOp.(*dispatch.Dispatch)
+	if !ok || sender.GetOperatorBase().NumChildren() != 1 {
+		return err
+	}
+	router, ok := sender.GetOperatorBase().GetChildren(0).(*shuffle.Shuffle)
+	if !ok || !router.OwnedOutput {
+		return err
+	}
+	if s.Proc.GetQueryContextError() != nil {
+		return err
+	}
+	return router.ResolvePipelineError(err)
 }
 
 // The original sender's Reset publishes one End. Before DOP workers exist,
@@ -955,8 +991,7 @@ func (s *Scope) failRemoteRunBeforeStart(c *Compile, err error) error {
 	if c != nil && c.proc != nil && c.proc.Cancel != nil {
 		c.proc.Cancel(err)
 	}
-	cleanScopeTreeWithStartFail(s, err, c.isPrepare)
-	return err
+	return cleanScopeTreeWithStartFail(s, err, c.isPrepare)
 }
 
 func validateRemoteRunAddress(scopeAddr, localAddr string) error {
@@ -1073,6 +1108,7 @@ func (s *Scope) ParallelRun(c *Compile) (err error) {
 				s.Proc.Ctx,
 				queryCtx,
 			)
+			err = resolveSenderPipelineError(s, err)
 			if process.IsPipelineCancellationError(rawErr) {
 				reportParallelScopeBuildCancellation(s, rawErr, err, normalized, queryCtx)
 			}
@@ -1146,39 +1182,50 @@ func buildLoadParallelRun(s *Scope, c *Compile) (*Scope, error) {
 // this function will create a pipeline which will get data from n scan-pipeline and output it as a while to the outside.
 // return true if this was just one scan but not mergeScan.
 func buildScanParallelRun(s *Scope, c *Compile) (*Scope, error) {
-	// unexpected case.
-	if s.IsRemote && len(s.DataSource.OrderBy) > 0 {
-		return nil, moerr.NewInternalError(c.proc.Ctx, "ordered scan cannot run in remote.")
-	}
-
+	// Each local or remote reader orders only its own blocks. Its paired Top
+	// publishes a local threshold; MergeTop still decides the global result.
 	stats := statistic.StatsInfoFromContext(c.proc.GetTopContext())
 	buildStart := time.Now()
 	defer func() {
 		stats.AddBuildReaderTimeConsumption(time.Since(buildStart))
 	}()
-	readers, err := s.buildReaders(c)
+	readers, cutoffDataSupported, err := s.buildReaders(c)
 	if err != nil {
 		return nil, err
+	}
+	orderedReaders := cutoffDataSupported && len(readers) != 0 && len(s.DataSource.RecvMsgList) == 1 && len(s.DataSource.OrderBy) == 1
+	for _, reader := range readers {
+		reader.SetOrderBy(s.DataSource.OrderBy)
+		reader.SetIndexParam(s.DataSource.readerIndexParam())
+		if orderedReaders && !readutil.SupportsScanCutoff(reader) {
+			orderedReaders = false
+		}
+	}
+	var cutoffTag int32
+	if orderedReaders {
+		cutoffTag = initScanCutoff(s)
+	} else {
+		clearScanCutoffs(s.RootOp)
 	}
 	// only one scan reader, it can just run without any merge.
 	if s.NodeInfo.Mcpu == 1 {
 		s.DataSource.R = readers[0]
-		s.DataSource.R.SetOrderBy(s.DataSource.OrderBy)
-		s.DataSource.R.SetIndexParam(s.DataSource.IndexReaderParam)
 		return s, nil
 	}
 
 	ms, ss := newParallelScope(s)
+	if cutoffTag != 0 {
+		// The clones now own the only execution references. The source tree is
+		// retained for reuse/analysis and must not retain a prior generation.
+		clearScanCutoffs(s.RootOp)
+	}
 	for i := range ss {
 		recvMsgList := slices.Clone(s.DataSource.RecvMsgList)
 		for j := range recvMsgList {
-			if recvMsgList[j].MsgType == int32(message.MsgTopValue) {
+			if recvMsgList[j].MsgType == int32(message.MsgTopValue) && recvMsgList[j].MsgTag != cutoffTag {
 				recvMsgList[j].MsgTag += int32(i) << 16
 			}
 		}
-
-		readers[i].SetOrderBy(s.DataSource.OrderBy)
-		readers[i].SetIndexParam(s.DataSource.IndexReaderParam)
 
 		ss[i].DataSource = &Source{
 			R:                  readers[i],
@@ -1355,7 +1402,7 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				case message.RuntimeFilter_DROP:
 					return nil, true, nil
 				case message.RuntimeFilter_IN:
-					inExpr := plan2.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
+					inExpr := util.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
 					runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{spec: spec, expr: inExpr})
 					requiredSatisfied = true
 				case message.RuntimeFilter_UNIQUEJOINKEYS:
@@ -1799,17 +1846,54 @@ func isSingleStarCountNoFilterNoGroupBy(node *plan.Node) bool {
 func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context) error {
 	node := s.DataSource.node
 	if node != nil && len(node.AggList) > 0 {
+		// Partial results can replace input rows only when this scope also
+		// owns the matching Group and MergeGroup over its TableScan.
+		mergeGroup, scan := findScanMergeGroup(s.RootOp)
 		// Fast path: single starcount without filter/groupby — only call rel.StarCount(), no scan.
 		if isSingleStarCountNoFilterNoGroupBy(node) {
+			if mergeGroup == nil {
+				return nil
+			}
 			estimatedTombstoneRows, err := rel.EstimateCommittedTombstoneCount(ctx)
 			if err != nil {
 				return err
 			}
 			metricv2.StarcountEstimateTombstoneRowsHistogram.Observe(float64(estimatedTombstoneRows))
 
-			if estimatedTombstoneRows > defaultStarCountTombstoneThreshold {
+			threshold := defaultStarCountTombstoneThreshold
+			var onSealedRows func(int64)
+			if s.Proc != nil {
+				if cfg, ok := runtime.GetStarCountTestConfig(s.Proc.GetService(), uint64(node.GetObjRef().GetObj())); ok {
+					threshold = cfg.TombstoneThreshold
+					onSealedRows = cfg.OnSealedRows
+				}
+			}
+			if estimatedTombstoneRows > threshold {
 				metricv2.StarcountPathPerBlockCounter.Inc()
-				// Fall through to per-block aggOptimize (only scan blocks with tombstones)
+				if len(node.RuntimeFilterProbeList) == 0 && node.Limit == nil && node.Offset == nil {
+					var rows int64
+					var remaining engine.RelData
+					err := scan.MeasureReaderStartup(s.countSealedBlocksContext(c, ctx),
+						func(ctx context.Context, analyzer process.Analyzer) error {
+							var readErr error
+							rows, remaining, readErr = disttae.CountSealedBlocks(ctx, rel, s.NodeInfo.Data, s.TxnOffset, analyzer)
+							return readErr
+						})
+					if err != nil {
+						return err
+					}
+					if remaining != nil {
+						s.NodeInfo.Data = remaining
+						mergeGroup.PartialResults = []any{rows}
+						mergeGroup.PartialResultTypes = []types.T{types.T_int64}
+						s.StarCountMergeGroup = mergeGroup
+						if onSealedRows != nil {
+							onSealedRows(rows)
+						}
+						return nil
+					}
+				}
+				// Fall through to the generic block aggregate optimization.
 			} else {
 				metricv2.StarcountPathFastCounter.Inc()
 				fastStart := time.Now()
@@ -1824,21 +1908,16 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 				s.NodeInfo.Data = newRelData
 				partialResults := []any{int64(totalRows)}
 				partialResultTypes := []types.T{types.T_int64}
-				mergeGroup := findMergeGroup(s.RootOp)
-				if mergeGroup != nil {
-					mergeGroup.PartialResults = partialResults
-					mergeGroup.PartialResultTypes = partialResultTypes
-					s.StarCountMergeGroup = mergeGroup
-				} else {
-					panic("can't find merge group operator for agg optimize!")
-				}
+				mergeGroup.PartialResults = partialResults
+				mergeGroup.PartialResultTypes = partialResultTypes
+				s.StarCountMergeGroup = mergeGroup
 				s.StarCountOnly = true
 				return nil
 			}
 		}
 
 		partialResults, partialResultTypes, columnMap := checkAggOptimize(node)
-		if partialResults != nil && s.NodeInfo.Data.DataCnt() > 1 {
+		if partialResults != nil && mergeGroup != nil && s.NodeInfo.Data.DataCnt() > 1 {
 			//append first empty block
 			newRelData := s.NodeInfo.Data.BuildEmptyRelData(1)
 			newRelData.AppendBlockInfo(&objectio.EmptyBlockInfo)
@@ -1858,6 +1937,7 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 			if err != nil {
 				return err
 			}
+			readSpec := objectio.NewColumnReadSpecFromTableDef(node.TableDef)
 			if err = engine.ForRangeBlockInfo(1, s.NodeInfo.Data.DataCnt(), s.NodeInfo.Data, func(blk *objectio.BlockInfo) (bool, error) {
 				if hasTombstone, err2 = tombstones.HasBlockTombstone(
 					ctx, &blk.BlockID, fs,
@@ -1867,7 +1947,7 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 					newRelData.AppendBlockInfo(blk)
 					return true, nil
 				}
-				if c.evalAggOptimize(node, blk, partialResults, partialResultTypes, columnMap) != nil {
+				if c.evalAggOptimize(node, blk, partialResults, partialResultTypes, columnMap, readSpec) != nil {
 					partialResults = nil
 					return false, nil
 				}
@@ -1878,42 +1958,49 @@ func (s *Scope) aggOptimize(c *Compile, rel engine.Relation, ctx context.Context
 
 			if partialResults != nil {
 				s.NodeInfo.Data = newRelData
-				//find the last mergegroup
-				mergeGroup := findMergeGroup(s.RootOp)
-				if mergeGroup != nil {
-					mergeGroup.PartialResults = partialResults
-					mergeGroup.PartialResultTypes = partialResultTypes
-				} else {
-					panic("can't find merge group operator for agg optimize!")
-				}
+				mergeGroup.PartialResults = partialResults
+				mergeGroup.PartialResultTypes = partialResultTypes
 			}
 		}
 	}
 	return nil
 }
 
-// find scan->group->mergegroup
-func findMergeGroup(op vm.Operator) *group.MergeGroup {
-	if op == nil {
-		return nil
-	}
-	base := op.GetOperatorBase()
-	if base == nil || base.NumChildren() == 0 {
-		return nil
-	}
-	if mergeGroup, ok := op.(*group.MergeGroup); ok {
+// findScanMergeGroup finds the matching scan and aggregate owners in this scope.
+func findScanMergeGroup(op vm.Operator) (*group.MergeGroup, *table_scan.TableScan) {
+	for op != nil {
+		base := op.GetOperatorBase()
+		if base == nil || base.NumChildren() == 0 {
+			break
+		}
 		child := base.GetChildren(0)
-		if _, ok = child.(*group.Group); ok {
-			childBase := child.GetOperatorBase()
-			if childBase != nil && childBase.NumChildren() > 0 {
-				child = childBase.GetChildren(0)
-				if _, ok = child.(*table_scan.TableScan); ok {
-					return mergeGroup
+		if mergeGroup, ok := op.(*group.MergeGroup); ok {
+			if groupOp, ok := child.(*group.Group); ok && groupOp.NumChildren() == 1 {
+				if scan, ok := groupOp.GetChildren(0).(*table_scan.TableScan); ok {
+					return mergeGroup, scan
 				}
 			}
 		}
+		op = child
 	}
-	return findMergeGroup(base.GetChildren(0))
+	return nil, nil
+}
+
+// Count using the snapshot already bound to the opened relation, under the
+// scan's cancellation and with the relation's effective tenant and statement
+// statistics (which may differ from the scan's inherited values).
+func (s *Scope) countSealedBlocksContext(c *Compile, relationCtx context.Context) context.Context {
+	ctx := s.readerContext(c)
+	if ctx == nil {
+		return relationCtx
+	}
+	if accountID, ok := relationCtx.Value(defines.TenantIDKey{}).(uint32); ok {
+		ctx = defines.AttachAccountId(ctx, accountID)
+	}
+	if stats := statistic.StatsInfoFromContext(relationCtx); stats != nil {
+		ctx = statistic.ContextWithStatsInfo(ctx, stats)
+	}
+	return ctx
 }
 
 func (s *Scope) readerContext(c *Compile) context.Context {
@@ -1932,11 +2019,17 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 	return nil
 }
 
-func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
+func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
+	if s.DataSource != nil && s.DataSource.markGuard != nil {
+		// The scan template can survive a retry while workers reset separately.
+		if scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {
+			scan.RuntimeFilterExprs = nil
+		}
+	}
 	// StarCount-only path: aggOptimize already called rel.StarCount() and set PartialResults.
 	// Return EmptyReaders so no data flows; MergeGroup will use PartialResults only.
 	if s.StarCountOnly {
-		return emptyScanReaders(s.NodeInfo.Mcpu), nil
+		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
 	}
 
 	// receive runtime filter and optimize the datasource.
@@ -1949,7 +2042,8 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		return
 	}
 	if s.DataSource.node != nil && s.DataSource.node.NodeType == plan.Node_INDEX_SEARCH_SCAN {
-		return s.buildVectorIndexReaders(runtimeFilterList, emptyScan)
+		readers, err = s.buildVectorIndexReaders(runtimeFilterList, emptyScan)
+		return
 	}
 	for i := range s.DataSource.FilterList {
 		if plan2.IsFalseExpr(s.DataSource.FilterList[i]) {
@@ -1961,7 +2055,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		// DROP and constant-false predicates prove that this scan has no rows.
 		// Skipping only range collection still lets relation readers scan memory.
 		s.NodeInfo.Data = nil // No reader owns the assigned ranges or tombstones.
-		return emptyScanReaders(s.NodeInfo.Mcpu), nil
+		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
 	}
 	blockFilterList, err = s.handleRuntimeFilters(c, runtimeFilterList)
 	if err != nil {
@@ -1970,6 +2064,13 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 	err = s.getRelData(c, blockFilterList)
 	if err != nil {
 		return
+	}
+	// Classify the actual ranges before readers take ownership and Data is
+	// cleared. Unknown and composite implementations have no proven ordering
+	// contract; calling their GetType can itself be unsupported.
+	switch s.NodeInfo.Data.(type) {
+	case *readutil.BlockListRelData, *readutil.ObjListRelData:
+		cutoffDataSupported = true
 	}
 
 	switch {
@@ -2081,25 +2182,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 			ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 		}
 
-		// todo:
-		//  these following codes were very likely to `compile.go:compileTableScanDataSource `.
-		//  I kept the old codes here without any modify. I don't know if there is one `GetRelation(txn, scanNode, scheme, table)`
-		{
-			n := s.DataSource.node
-			if n.ScanSnapshot != nil && n.ScanSnapshot.TS != nil {
-				if !n.ScanSnapshot.TS.Equal(timestamp.Timestamp{LogicalTime: 0, PhysicalTime: 0}) &&
-					n.ScanSnapshot.TS.Less(c.proc.GetTxnOperator().Txn().SnapshotTS) {
-					if c.proc.GetCloneTxnOperator() == nil {
-						txnOp := c.proc.GetTxnOperator().CloneSnapshotOp(*n.ScanSnapshot.TS)
-						c.proc.SetCloneTxnOperator(txnOp)
-					}
-
-					if n.ScanSnapshot.Tenant != nil {
-						ctx = context.WithValue(ctx, defines.TenantIDKey{}, n.ScanSnapshot.Tenant.TenantID)
-					}
-				}
-			}
-		}
+		ctx, _ = scanSnapshotContext(ctx, c.proc.GetTxnOperator(), s.DataSource.node.ScanSnapshot)
 
 		var mainRds []engine.Reader
 
@@ -2155,6 +2238,9 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 			newReaders = append(newReaders, readutil.NewMergeReader(readers[i:i+step]))
 		}
 		readers = newReaders
+	}
+	if !emptyScan && s.DataSource.markGuard != nil {
+		s.applyMarkScanGuard(c)
 	}
 	return
 }

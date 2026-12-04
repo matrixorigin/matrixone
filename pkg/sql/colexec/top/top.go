@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -164,6 +163,12 @@ func (top *Top) Prepare(proc *process.Process) (err error) {
 		}
 	}
 
+	if err = top.ctr.ensureBufMP(proc); err != nil {
+		return err
+	}
+	if err = top.ctr.allocationViews(top.ctr.bufMP); err != nil {
+		return err
+	}
 	// limit executor
 	if top.ctr.limitExecutor == nil {
 		top.ctr.limitExecutor, err = colexec.NewExpressionExecutorWithAllocation(
@@ -287,8 +292,7 @@ func (top *Top) Call(
 			}
 			top.ctr.buildBat.Recursive = bat.Recursive
 			top.ctr.buildBat.ShuffleIDX = bat.ShuffleIDX
-			top.ctr.buildBat.Attrs = bat.Attrs
-			if len(bat.ExtraBuf) > 0 {
+			if len(bat.ExtraBuf()) > 0 {
 				return result, moerr.NewInternalError(proc.Ctx, "top build should not have extra buffers")
 			}
 			copy(top.ctr.buildBat.Vecs, bat.Vecs)
@@ -372,82 +376,43 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 				remaining -= uint64(size) + 1
 			}
 		}
-		mp := make(map[int]int)
-		for i, pos := range ctr.poses {
-			mp[int(pos)] = i
-		}
-
 		if ctr.bat == nil {
+			// The retained rows are created with, and grown through, the
+			// retained pool.
+			retainedMP, err := ctr.retainedMP(proc)
+			if err != nil {
+				return err
+			}
+			ctr.batMP = retainedMP
 			if ctr.spilling {
-				ctr.bat = batch.NewOffHeapWithSize(len(ctr.poses))
+				ctr.bat = batch.NewWithSize(len(ctr.poses))
 				for idx, pos := range ctr.poses {
-					ctr.bat.Vecs[idx] = vector.NewOffHeapVecWithType(*bat.Vecs[pos].GetType())
-				}
-				if ctr.retainedAllocation != nil {
-					if err := ctr.bat.SetAllocationAccount(ctr.retainedAllocation); err != nil {
-						ctr.bat.Clean(proc.Mp())
-						ctr.bat = nil
-						return err
-					}
+					ctr.bat.Vecs[idx] = vector.NewVec(*bat.Vecs[pos].GetType(), retainedMP)
 				}
 			} else {
-				batNew, vecNew := batch.NewWithSize, vector.NewVec
-				if ap.ctr.limit > 10240 || ctr.retainedAllocation != nil {
-					batNew, vecNew = batch.NewOffHeapWithSize, vector.NewOffHeapVecWithType
-				}
-				ctr.bat = batNew(len(bat.Vecs))
+				ctr.bat = batch.NewWithSize(len(bat.Vecs))
 				for i, vec := range bat.Vecs {
-					ctr.bat.Vecs[i] = vecNew(*vec.GetType())
-				}
-				if ctr.retainedAllocation != nil {
-					if err := ctr.bat.SetAllocationAccount(ctr.retainedAllocation); err != nil {
-						ctr.bat.Clean(proc.Mp())
-						ctr.bat = nil
-						return err
-					}
+					ctr.bat.Vecs[i] = vector.NewVec(*vec.GetType(), retainedMP)
 				}
 			}
 		}
 
 		if ctr.spilling {
-			for idx := range ctr.poses {
-				var desc, nullsLast bool
-				pos := ctr.poses[idx]
-				if posIdx, ok := mp[int(pos)]; ok {
-					desc = ap.Fs[posIdx].Flag&plan.OrderBySpec_DESC != 0
-					if ap.Fs[posIdx].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-						nullsLast = false
-					} else if ap.Fs[posIdx].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-						nullsLast = true
-					} else {
-						nullsLast = desc
-					}
-				}
-				ctr.cmps = append(
-					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[pos].GetType(), desc, nullsLast),
-				)
-			}
+			ctr.batPoses = keyPositions(len(ctr.poses))
 		} else {
-			for i := 0; i < len(bat.Vecs); i++ {
-				var desc, nullsLast bool
-				if pos, ok := mp[i]; ok {
-					desc = ap.Fs[pos].Flag&plan.OrderBySpec_DESC != 0
-					if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-						nullsLast = false
-					} else if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-						nullsLast = true
-					} else {
-						nullsLast = desc
-					}
-				}
-				ctr.cmps = append(
-					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[i].GetType(), desc, nullsLast),
-				)
-			}
+			ctr.batPoses = slices.Clone(ctr.poses)
 		}
+		for i, pos := range ctr.poses {
+			desc, nullsLast := colexec.OrderFlags(ap.Fs[i].Flag)
+			cmp, err := vector.NewSQLCompare(*bat.Vecs[pos].GetType(), desc, nullsLast)
+			if err != nil {
+				return err
+			}
+			ctr.cmps = append(ctr.cmps, cmp)
+		}
+		ctr.setRetainedKeys()
 	}
+	ctr.setInputKeys(bat)
 
 	start, err := ctr.verifiedBatchSuffix(bat, proc)
 	if err != nil {
@@ -462,6 +427,16 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 	return ctr.processBatch(ap.ctr.limit, bat, start, proc)
 }
 
+// keyPositions are the batch columns of n ORDER BY keys when the batch holds
+// exactly the keys.
+func keyPositions(n int) []int32 {
+	poses := make([]int32, n)
+	for i := range poses {
+		poses[i] = int32(i)
+	}
+	return poses
+}
+
 // verifiedBatchSuffix discards a prefix only after proving the whole batch is
 // ordered opposite to the query. Every discarded row then has at least limit
 // rows in the suffix that compare no worse. The input remains in its original
@@ -474,18 +449,9 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 	for _, pos := range ctr.poses {
 		vec := bat.Vecs[pos]
 		// Float-array and JSON numeric comparisons are not transitive for all
-		// values. Binding a constant fixed vector also expands it to batch size.
-		// Keep these keys on the ordinary path without speculative bindings.
-		if vec.IsConst() || vec.GetType().Oid.IsArray() || vec.GetType().Oid == types.T_json {
+		// values. Keep these keys on the ordinary path.
+		if vec.GetType().Oid.IsArray() || vec.GetType().Oid == types.T_json {
 			return 0, nil
-		}
-	}
-	for i, pos := range ctr.poses {
-		vec := bat.Vecs[pos]
-		if ctr.spilling {
-			ctr.cmps[i].Set(1, vec)
-		} else {
-			ctr.cmps[pos].Set(1, vec)
 		}
 	}
 	// Avoid a verification pass when the sample shows no progress beyond the
@@ -493,8 +459,8 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 	// still improve the heap and must be processed there.
 	middle := rows / 2
 	if uint64(middle) < ctr.limit ||
-		ctr.compare(1, 1, int64(middle), int64(ctr.limit-1)) >= 0 ||
-		ctr.compare(1, 1, int64(rows-1), int64(middle)) > 0 {
+		ctr.compareInputRows(int64(middle), int64(ctr.limit-1)) >= 0 ||
+		ctr.compareInputRows(int64(rows-1), int64(middle)) > 0 {
 		return 0, nil
 	}
 	if err, canceled := vm.CancelCheck(proc); canceled {
@@ -506,7 +472,7 @@ func (ctr *container) verifiedBatchSuffix(bat *batch.Batch, proc *process.Proces
 				return 0, err
 			}
 		}
-		if ctr.compare(1, 1, int64(row-1), int64(row)) < 0 {
+		if ctr.compareInputRows(int64(row-1), int64(row)) < 0 {
 			return 0, nil
 		}
 	}
@@ -525,31 +491,29 @@ func (ctr *container) residentWindow() uint64 {
 // allocation while the old one is still owned, and publish only after all
 // columns have copied successfully. UnionBatch copies live varlen values only.
 func (ctr *container) compactResident(proc *process.Process) error {
-	next := batch.NewOffHeapWithSize(len(ctr.bat.Vecs))
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
+	next := batch.NewWithSize(len(ctr.bat.Vecs))
 	defer func() {
 		if next != nil {
-			next.Clean(proc.Mp())
+			next.Clean(retainedMP)
 		}
 	}()
 	for i, vec := range ctr.bat.Vecs {
-		next.Vecs[i] = vector.NewOffHeapVecWithType(*vec.GetType())
-	}
-	if ctr.retainedAllocation != nil {
-		if err := next.SetAllocationAccount(ctr.retainedAllocation); err != nil {
-			return err
-		}
+		next.Vecs[i] = vector.NewVec(*vec.GetType(), retainedMP)
 	}
 	for i := range next.Vecs {
-		if err := next.Vecs[i].UnionBatch(ctr.bat.Vecs[i], 0, ctr.bat.RowCount(), nil, proc.Mp()); err != nil {
+		if err := next.Vecs[i].UnionBatch(ctr.bat.Vecs[i], 0, ctr.bat.RowCount(), nil, retainedMP); err != nil {
 			return err
 		}
 	}
 	next.SetRowCount(ctr.bat.RowCount())
-	ctr.bat.Clean(proc.Mp())
+	ctr.bat.Clean(ctr.batPool(proc))
 	ctr.bat, next = next, nil
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
+	ctr.batMP = retainedMP
+	ctr.setRetainedKeys()
 	return nil
 }
 
@@ -557,19 +521,18 @@ func (ctr *container) compactResident(proc *process.Process) error {
 // not been mutated or consumed, so the caller resumes it exactly once. On any
 // failure the query aborts and Reset/Free still owns all published resources.
 func (ctr *container) startResidentSpill(proc *process.Process, analyzer process.Analyzer) error {
-	keys := batch.NewOffHeapWithSize(len(ctr.poses))
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
+	keys := batch.NewWithSize(len(ctr.poses))
 	defer func() {
 		if keys != nil {
-			keys.Clean(proc.Mp())
+			keys.Clean(retainedMP)
 		}
 	}()
 	for i, pos := range ctr.poses {
-		keys.Vecs[i] = vector.NewOffHeapVecWithType(*ctr.bat.Vecs[pos].GetType())
-	}
-	if ctr.retainedAllocation != nil {
-		if err := keys.SetAllocationAccount(ctr.retainedAllocation); err != nil {
-			return err
-		}
+		keys.Vecs[i] = vector.NewVec(*ctr.bat.Vecs[pos].GetType(), retainedMP)
 	}
 	rows := ctr.bat.RowCount()
 	if rows > 0 {
@@ -582,7 +545,7 @@ func (ctr *container) startResidentSpill(proc *process.Process, analyzer process
 			return err
 		}
 		for i, pos := range ctr.poses {
-			if err := keys.Vecs[i].UnionBatch(ctr.bat.Vecs[pos], 0, rows, nil, proc.Mp()); err != nil {
+			if err := keys.Vecs[i].UnionBatch(ctr.bat.Vecs[pos], 0, rows, nil, retainedMP); err != nil {
 				return err
 			}
 		}
@@ -595,22 +558,20 @@ func (ctr *container) startResidentSpill(proc *process.Process, analyzer process
 		}
 	}
 	keys.SetRowCount(rows)
-	cmps := make([]compare.Compare, len(ctr.poses))
-	for i, pos := range ctr.poses {
-		cmps[i] = ctr.cmps[pos]
-		cmps[i].Set(0, keys.Vecs[i])
-	}
-	ctr.bat.Clean(proc.Mp())
+	ctr.bat.Clean(ctr.batPool(proc))
 	ctr.bat, keys = keys, nil
-	ctr.cmps = cmps
+	ctr.batMP = retainedMP
+	ctr.batPoses = keyPositions(len(ctr.poses))
+	ctr.setRetainedKeys()
 	ctr.spilling = true
 	ctr.residentBytes = 0
 	return nil
 }
 
 func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *process.Process, analyzer process.Analyzer) error {
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
 	}
 	window := ctr.residentWindow()
 	full := uint64(len(ctr.sels)) == ctr.limit
@@ -622,7 +583,7 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 				return err
 			}
 			end := min(row+evalSpillChunkSize, bat.RowCount())
-			for row < end && ctr.compare(1, 0, int64(row), ctr.sels[0]) >= 0 {
+			for row < end && ctr.compareInput(int64(row), ctr.sels[0]) >= 0 {
 				row++
 			}
 			if row == end {
@@ -665,19 +626,19 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 				return err
 			}
 			for i, vec := range ctr.bat.Vecs {
-				if err := vec.UnionOne(bat.Vecs[i], int64(row), proc.Mp()); err != nil {
+				if err := vec.UnionOne(bat.Vecs[i], int64(row), retainedMP); err != nil {
 					return err
 				}
 			}
 			ctr.sels[position] = int64(position)
 			ctr.bat.AddRowCount(1)
 			if uint64(len(ctr.sels)) == ctr.limit {
-				ctr.sort()
+				heap.Init(ctr)
 				full = true
 			}
 		} else {
-			for _, cmp := range ctr.cmps {
-				if err := cmp.Copy(1, 0, int64(row), ctr.sels[0], proc); err != nil {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], int64(row), retainedMP); err != nil {
 					return err
 				}
 			}
@@ -689,6 +650,10 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 }
 
 func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, proc *process.Process) error {
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
 	rowCount := bat.RowCount()
 	processCount := colexec.TopRowsToFill(limit, len(ctr.sels), rowCount-start)
 
@@ -714,7 +679,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 				int64(start),
 				processCount,
 				nil,
-				proc.Mp(),
+				retainedMP,
 			); err != nil {
 				return err
 			}
@@ -725,7 +690,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -734,14 +699,11 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, start int, pr
 	}
 
 	// bat is still have items
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
-	}
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
-			for _, cmp := range ctr.cmps {
-				if err := cmp.Copy(1, 0, rowIdx, ctr.sels[0], proc); err != nil {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -846,7 +808,7 @@ func (ctr *container) spillBatch(
 	if bat == nil || ctr.n < 0 || ctr.n > len(bat.Vecs) {
 		return spillRecordRef{}, moerr.NewInvalidInputNoCtx("invalid top spill batch")
 	}
-	if len(bat.ExtraBuf) != 0 {
+	if len(bat.ExtraBuf()) != 0 {
 		return spillRecordRef{}, moerr.NewInvalidInputNoCtx("top spill batch has extra buffers")
 	}
 
@@ -857,7 +819,7 @@ func (ctr *container) spillBatch(
 	origBat.Recursive = bat.Recursive
 	origBat.ShuffleIDX = bat.ShuffleIDX
 	origBat.SetRowCount(bat.RowCount())
-	payloadSize, err := origBat.MarshalBinaryWithPrepareParamKindsSize()
+	payloadSize, err := origBat.MarshalBinarySize()
 	if err != nil {
 		return spillRecordRef{}, err
 	}
@@ -872,7 +834,7 @@ func (ctr *container) spillBatch(
 		return spillRecordRef{}, err
 	}
 	offset := ctr.spillOffset
-	if err = origBat.MarshalBinaryWithPrepareParamKindsTo(ctr.spillWriter); err != nil {
+	if err = origBat.MarshalBinaryTo(ctr.spillWriter); err != nil {
 		return spillRecordRef{}, err
 	}
 	ctr.spillOffset += int64(payloadSize)
@@ -889,7 +851,10 @@ func (ctr *container) spillBatch(
 func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, start int, proc *process.Process, analyzer process.Analyzer) error {
 	// A complete loser batch must not create a spill file or consume disk.
 	var record spillRecordRef
-	var err error
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
 
 	rowCount := bat.RowCount()
 	processCount := colexec.TopRowsToFill(limit, len(ctr.sels), rowCount-start)
@@ -930,7 +895,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 				int64(start),
 				processCount,
 				nil,
-				proc.Mp(),
+				retainedMP,
 			); err != nil {
 				return err
 			}
@@ -952,7 +917,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -961,12 +926,9 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 	}
 
 	// heap is full, compare and replace
-	for idx, pos := range ctr.poses {
-		ctr.cmps[idx].Set(1, bat.Vecs[pos])
-	}
 	for i, j := start+processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
+		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
 			if record.size == 0 {
 				record, err = ctr.spillBatch(bat, proc, analyzer)
 				if err != nil {
@@ -977,8 +939,8 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 			if err != nil {
 				return err
 			}
-			for idx := range ctr.cmps {
-				if err := ctr.cmps[idx].Copy(1, 0, rowIdx, ctr.sels[0], proc); err != nil {
+			for idx, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[ctr.poses[idx]], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -1027,22 +989,23 @@ func (ctr *container) eval(limit uint64, n int, proc *process.Process, result *v
 
 func (ctr *container) evalInMemory(limit uint64, n int, proc *process.Process, result *vm.CallResult) error {
 	if uint64(len(ctr.sels)) < limit {
-		ctr.sort()
-	}
-	for i, cmp := range ctr.cmps {
-		ctr.bat.Vecs[i] = cmp.Vector()
+		heap.Init(ctr)
 	}
 	ordered := ctr.sels[:len(ctr.sels)]
 	for range len(ordered) {
 		heap.Pop(ctr)
 	}
 	ctr.sels = ordered
-	if err := ctr.bat.Shuffle(ctr.sels, proc.Mp()); err != nil {
+	retainedMP, err := ctr.retainedMP(proc)
+	if err != nil {
+		return err
+	}
+	if err := ctr.bat.Permute(ctr.sels, retainedMP); err != nil {
 		return err
 	}
 	ctr.releaseSelectionState(proc)
 	for i := n; i < len(ctr.bat.Vecs); i++ {
-		ctr.bat.Vecs[i].Free(proc.Mp())
+		ctr.bat.Vecs[i].Free(ctr.batPool(proc))
 	}
 	ctr.bat.Vecs = ctr.bat.Vecs[:n]
 	result.Batch = ctr.bat
@@ -1106,7 +1069,7 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 	// needed for ordered references.
 	if !ctr.spillOrdered {
 		if uint64(len(ctr.sels)) < limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 		ordered := ctr.sels[:len(ctr.sels)]
 		for i := range len(ordered) {
@@ -1121,14 +1084,14 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 		ctr.spillOrdered = true
 		ctr.evalCursor = 0
 		if ctr.bat != nil {
-			ctr.bat.Clean(proc.Mp())
+			ctr.bat.Clean(ctr.batPool(proc))
 			ctr.bat = nil
 		}
 	}
 
 	// Free previous chunk's output batch.
 	if ctr.spillOutBat != nil {
-		ctr.spillOutBat.Clean(proc.Mp())
+		ctr.spillOutBat.Clean(ctr.spillOutPool(proc))
 		ctr.spillOutBat = nil
 	}
 
@@ -1169,21 +1132,30 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 		})
 	}
 
-	outputBat := batch.NewOffHeapWithSize(n)
+	outputBat := batch.NewWithSize(n)
 	outputTransferred := false
+	// outPool is the pool the output vectors are created with.
+	outPool := proc.Mp()
 	defer func() {
 		if !outputTransferred {
-			outputBat.Clean(proc.Mp())
+			outputBat.Clean(outPool)
 		}
 	}()
 
-	reuseBat := batch.NewOffHeapWithSize(0)
+	reuseBat := batch.NewWithSize(0)
+	decodedMP := proc.Mp()
 	if ctr.spillAllocation != nil {
-		if err := ctr.spillAllocation.ConfigureDecodedBatch(reuseBat); err != nil {
+		var err error
+		if decodedMP, err = ctr.spillAllocation.DecodedMP(proc.Mp()); err != nil {
 			return false, err
 		}
 	}
-	defer reuseBat.Clean(proc.Mp())
+	outputMP, err := ctr.outputMP(proc)
+	if err != nil {
+		return false, err
+	}
+	outPool = outputMP
+	defer reuseBat.Clean(decodedMP)
 
 	outputInitialized := false
 	for record, rows := range batchRows {
@@ -1192,10 +1164,10 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 		}
 		reuseBat.CleanOnlyData()
 		reader := io.NewSectionReader(ctr.spillFile, record.offset, record.size)
-		if err := reuseBat.UnmarshalFromReaderWithPrepareParamKindsForSpill(
+		if err := reuseBat.UnmarshalSizedFrom(
 			reader,
 			record.size,
-			proc.Mp(),
+			decodedMP,
 		); err != nil {
 			return false, err
 		}
@@ -1210,22 +1182,11 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 
 		if !outputInitialized {
 			for i := 0; i < n; i++ {
-				if ctr.outputAllocation == nil {
-					outputBat.Vecs[i] = vector.NewOffHeapVecWithType(*reuseBat.Vecs[i].GetType())
-				} else {
-					var err error
-					outputBat.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(
-						*reuseBat.Vecs[i].GetType(),
-						ctr.outputAllocation,
-					)
-					if err != nil {
-						return false, err
-					}
-				}
-				if err := outputBat.Vecs[i].PreExtend(chunkSize, proc.Mp()); err != nil {
+				outputBat.Vecs[i] = vector.NewVec(*reuseBat.Vecs[i].GetType(), outputMP)
+				if err := outputBat.Vecs[i].PreExtend(chunkSize, outputMP); err != nil {
 					return false, err
 				}
-				if err := outputBat.Vecs[i].PreExtendBitmap(chunkSize, proc.Mp()); err != nil {
+				if err := outputBat.Vecs[i].PreExtendNulls(chunkSize, outputMP); err != nil {
 					return false, err
 				}
 				outputBat.Vecs[i].SetLength(chunkSize)
@@ -1242,7 +1203,7 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 				return false, moerr.NewInternalErrorNoCtx("top spill row index out of range")
 			}
 			for col := 0; col < n; col++ {
-				if err := outputBat.Vecs[col].Copy(reuseBat.Vecs[col], int64(r.chunkPos), r.rowIdx, proc.Mp()); err != nil {
+				if err := outputBat.Vecs[col].Copy(reuseBat.Vecs[col], int64(r.chunkPos), r.rowIdx, outputMP); err != nil {
 					return false, err
 				}
 			}
@@ -1262,6 +1223,7 @@ func (ctr *container) evalSpill(limit uint64, n int, proc *process.Process, resu
 		}
 	}
 	ctr.spillOutBat = outputBat
+	ctr.spillOutMP = outputMP
 	outputTransferred = true
 	result.Batch = outputBat
 	return done, nil
@@ -1274,14 +1236,6 @@ func (ctr *container) releaseSelectionState(proc *process.Process) {
 	}
 	ctr.sels = nil
 	ctr.rowRefs = nil
-}
-
-// do sort work for heap, and result order will be set in container.sels
-func (ctr *container) sort() {
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
-	heap.Init(ctr)
 }
 
 func (top *Top) updateTopValueZM() bool {
@@ -1314,78 +1268,18 @@ func (top *Top) getTopValue() ([]byte, bool) {
 	}
 	x := int(top.ctr.sels[0])
 	ctr := &top.ctr
-	var vec *vector.Vector
-	if ctr.spilling {
-		vec = ctr.cmps[0].Vector()
-	} else {
-		vec = ctr.cmps[ctr.poses[0]].Vector()
+	vec := ctr.bat.Vecs[ctr.batPoses[0]]
+	if vec.IsNull(uint64(x)) {
+		// A NULL heap root has no comparable key, and its raw slot bytes
+		// are not a pruning bound. Publish nothing and let every reader
+		// fail open to the unpruned exact scan.
+		return nil, false
 	}
-	if vec.GetType().IsVarlen() {
-		return vec.GetBytesAt(x), true
+	oid := vec.GetType().Oid
+	if !vector.SupportsAny(oid) {
+		return nil, false
 	}
-	switch vec.GetType().Oid {
-	case types.T_int8:
-		v := vector.GetFixedAtNoTypeCheck[int8](vec, x)
-		return types.EncodeInt8(&v), true
-	case types.T_int16:
-		v := vector.GetFixedAtNoTypeCheck[int16](vec, x)
-		return types.EncodeInt16(&v), true
-	case types.T_int32:
-		v := vector.GetFixedAtNoTypeCheck[int32](vec, x)
-		return types.EncodeInt32(&v), true
-	case types.T_int64:
-		v := vector.GetFixedAtNoTypeCheck[int64](vec, x)
-		return types.EncodeInt64(&v), true
-	case types.T_uint8:
-		v := vector.GetFixedAtNoTypeCheck[uint8](vec, x)
-		return types.EncodeUint8(&v), true
-	case types.T_uint16:
-		v := vector.GetFixedAtNoTypeCheck[uint16](vec, x)
-		return types.EncodeUint16(&v), true
-	case types.T_uint32:
-		v := vector.GetFixedAtNoTypeCheck[uint32](vec, x)
-		return types.EncodeUint32(&v), true
-	case types.T_uint64:
-		v := vector.GetFixedAtNoTypeCheck[uint64](vec, x)
-		return types.EncodeUint64(&v), true
-	case types.T_float32:
-		v := vector.GetFixedAtNoTypeCheck[float32](vec, x)
-		return types.EncodeFloat32(&v), true
-	case types.T_float64:
-		v := vector.GetFixedAtNoTypeCheck[float64](vec, x)
-		return types.EncodeFloat64(&v), true
-	case types.T_bf16:
-		return types.EncodeFixed(vector.GetFixedAtNoTypeCheck[types.BF16](vec, x)), true
-	case types.T_float16:
-		return types.EncodeFixed(vector.GetFixedAtNoTypeCheck[types.Float16](vec, x)), true
-	case types.T_float8:
-		return types.EncodeFixed(vector.GetFixedAtNoTypeCheck[types.Float8](vec, x)), true
-	case types.T_float4:
-		return types.EncodeFixed(vector.GetFixedAtNoTypeCheck[types.Float4](vec, x)), true
-	case types.T_date:
-		v := vector.GetFixedAtNoTypeCheck[types.Date](vec, x)
-		return types.EncodeDate(&v), true
-	case types.T_datetime:
-		v := vector.GetFixedAtNoTypeCheck[types.Datetime](vec, x)
-		return types.EncodeDatetime(&v), true
-	case types.T_timestamp:
-		v := vector.GetFixedAtNoTypeCheck[types.Timestamp](vec, x)
-		return types.EncodeTimestamp(&v), true
-	case types.T_time:
-		v := vector.GetFixedAtNoTypeCheck[types.Time](vec, x)
-		return types.EncodeTime(&v), true
-	case types.T_decimal64:
-		v := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, x)
-		return types.EncodeDecimal64(&v), true
-	case types.T_decimal128:
-		v := vector.GetFixedAtNoTypeCheck[types.Decimal128](vec, x)
-		return types.EncodeDecimal128(&v), true
-	case types.T_enum:
-		v := vector.GetFixedAtNoTypeCheck[types.Enum](vec, x)
-		return types.EncodeEnum(&v), true
-	case types.T_year:
-		v := vector.GetFixedAtNoTypeCheck[types.MoYear](vec, x)
-		return types.EncodeMoYear(&v), true
-	}
-	return nil, false
+	// the value's raw bytes: a copy for a fixed-size type, the vector's
+	// bytes for a varlena one
+	return vector.RawFromValue(oid, vector.GetAny(vec, x, false)), true
 }

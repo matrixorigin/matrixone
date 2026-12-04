@@ -226,7 +226,7 @@ func (exec *percentRankExec) Flush() ([]*vector.Vector, error) {
 			sn += int64(m)
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 func (exec *percentRankExec) Free() {
@@ -397,7 +397,7 @@ func (exec *singleWindowExec) flushRank() ([]*vector.Vector, error) {
 			sn += uint64(m)
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 func (exec *singleWindowExec) flushDenseRank() ([]*vector.Vector, error) {
@@ -421,7 +421,7 @@ func (exec *singleWindowExec) flushDenseRank() ([]*vector.Vector, error) {
 			sn++
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 func (exec *singleWindowExec) flushRowNumber() ([]*vector.Vector, error) {
@@ -441,7 +441,7 @@ func (exec *singleWindowExec) flushRowNumber() ([]*vector.Vector, error) {
 			idx++
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 // ntileWindowExec is a window function executor for NTILE
@@ -675,7 +675,7 @@ func (exec *ntileWindowExec) flushNtile() ([]*vector.Vector, error) {
 			idx++
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 // cumeDistWindowExec is for CUME_DIST window function which returns float64
@@ -837,7 +837,7 @@ func (exec *cumeDistWindowExec) flushCumeDist() ([]*vector.Vector, error) {
 			}
 		}
 	}
-	return exec.ret.flushAll(), nil
+	return exec.ret.flushAll()
 }
 
 // valueWindowExec is a window function executor for LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE
@@ -876,11 +876,8 @@ type valueWindowExec struct {
 
 // valueEntry stores a single value from the window frame
 type valueEntry struct {
-	isNull       bool
-	stringDomain types.RuntimeStringDomain
-	stringSource types.StringSource
-	data         []byte
-	kind         vector.PrepareParamKind
+	isNull bool
+	data   []byte
 }
 
 func (exec *valueWindowExec) GroupGrow(more int) error {
@@ -910,13 +907,10 @@ func (exec *valueWindowExec) Fill(groupIndex int, row int, vectors []*vector.Vec
 
 	vec := vectors[0]
 	entry := &valueEntry{
-		isNull:       vec.IsNull(uint64(row)),
-		stringSource: vec.GetStringSourceAt(row),
+		isNull: vec.IsNull(uint64(row)),
 	}
 
 	if !entry.isNull {
-		entry.kind = vec.GetPrepareParamKindAt(row)
-		entry.stringDomain = vec.GetRuntimeStringDomainAt(row)
 		// Copy the value data
 		if vec.GetType().IsVarlen() {
 			bs := vec.GetBytesAt(row)
@@ -1024,7 +1018,7 @@ func (exec *valueWindowExec) flushLag() (_ []*vector.Vector, retErr error) {
 	// LAG returns the value from the previous row in the partition
 	// For LAG with default offset=1, we want the value at position (currentRowPosition - 1)
 
-	result := vector.NewOffHeapVecWithType(exec.retType)
+	result := vector.NewVec(exec.retType, exec.mp)
 	defer func() {
 		if retErr != nil {
 			result.Free(exec.mp)
@@ -1059,7 +1053,7 @@ func (exec *valueWindowExec) flushLag() (_ []*vector.Vector, retErr error) {
 		} else {
 			entry := frame[lagPos]
 			if entry.isNull {
-				if err := exec.appendNullEntry(result, entry); err != nil {
+				if err := exec.appendNullEntry(result); err != nil {
 					return nil, err
 				}
 			} else {
@@ -1077,7 +1071,7 @@ func (exec *valueWindowExec) flushLead() (_ []*vector.Vector, retErr error) {
 	// LEAD returns the value from the next row in the partition
 	// For LEAD with default offset=1, we want the value at position (currentRowPosition + 1)
 
-	result := vector.NewOffHeapVecWithType(exec.retType)
+	result := vector.NewVec(exec.retType, exec.mp)
 	defer func() {
 		if retErr != nil {
 			result.Free(exec.mp)
@@ -1112,7 +1106,7 @@ func (exec *valueWindowExec) flushLead() (_ []*vector.Vector, retErr error) {
 		} else {
 			entry := frame[leadPos]
 			if entry.isNull {
-				if err := exec.appendNullEntry(result, entry); err != nil {
+				if err := exec.appendNullEntry(result); err != nil {
 					return nil, err
 				}
 			} else {
@@ -1129,7 +1123,7 @@ func (exec *valueWindowExec) flushLead() (_ []*vector.Vector, retErr error) {
 func (exec *valueWindowExec) flushFirstValue() (_ []*vector.Vector, retErr error) {
 	// FIRST_VALUE returns the first value in the window frame
 
-	result := vector.NewOffHeapVecWithType(exec.retType)
+	result := vector.NewVec(exec.retType, exec.mp)
 	defer func() {
 		if retErr != nil {
 			result.Free(exec.mp)
@@ -1147,7 +1141,7 @@ func (exec *valueWindowExec) flushFirstValue() (_ []*vector.Vector, retErr error
 		// Get the first value in the frame
 		entry := frame[0]
 		if entry.isNull {
-			if err := exec.appendNullEntry(result, entry); err != nil {
+			if err := exec.appendNullEntry(result); err != nil {
 				return nil, err
 			}
 		} else {
@@ -1163,7 +1157,7 @@ func (exec *valueWindowExec) flushFirstValue() (_ []*vector.Vector, retErr error
 func (exec *valueWindowExec) flushLastValue() (_ []*vector.Vector, retErr error) {
 	// LAST_VALUE returns the last value in the window frame
 
-	result := vector.NewOffHeapVecWithType(exec.retType)
+	result := vector.NewVec(exec.retType, exec.mp)
 	defer func() {
 		if retErr != nil {
 			result.Free(exec.mp)
@@ -1181,7 +1175,7 @@ func (exec *valueWindowExec) flushLastValue() (_ []*vector.Vector, retErr error)
 		// Get the last value in the frame
 		entry := frame[len(frame)-1]
 		if entry.isNull {
-			if err := exec.appendNullEntry(result, entry); err != nil {
+			if err := exec.appendNullEntry(result); err != nil {
 				return nil, err
 			}
 		} else {
@@ -1202,91 +1196,19 @@ func (exec *valueWindowExec) flushNthValue() ([]*vector.Vector, error) {
 }
 
 func (exec *valueWindowExec) appendValueEntry(result *vector.Vector, entry *valueEntry) error {
-	row := result.Length()
-	if err := appendValueToVector(result, entry.data, exec.retType, exec.mp); err != nil {
-		return err
-	}
-	if err := result.SetPrepareParamKindAtWithMP(row, entry.kind, exec.mp); err != nil {
-		return err
-	}
-	if err := result.SetRuntimeStringDomainAtWithMP(row, entry.stringDomain, exec.mp); err != nil {
-		return err
-	}
-	return result.SetStringSourceAtWithMP(row, entry.stringSource, exec.mp)
+	return appendValueToVector(result, entry.data, exec.retType, exec.mp)
 }
 
-func (exec *valueWindowExec) appendNullEntry(result *vector.Vector, entry *valueEntry) error {
-	row := result.Length()
-	if err := vector.AppendAny(result, nil, true, exec.mp); err != nil {
-		return err
-	}
-	return result.SetStringSourceAtWithMP(row, entry.stringSource, exec.mp)
+func (exec *valueWindowExec) appendNullEntry(result *vector.Vector) error {
+	return vector.AppendAny(result, nil, true, exec.mp)
 }
 
-// appendValueToVector appends a value to the result vector based on the type
+// appendValueToVector appends a value, given as its raw bytes, to the result
+// vector: a fixed-size value decoded as its type, a varlena value as bytes.
 func appendValueToVector(result *vector.Vector, data []byte, typ types.Type, mp *mpool.MPool) error {
-	if typ.IsVarlen() {
+	if typ.IsVarlen() || !vector.SupportsAny(typ.Oid) {
+		// varlena values, and types without vector operations, are bytes
 		return vector.AppendBytes(result, data, false, mp)
 	}
-
-	// For fixed-size types, we need to append based on the type
-	switch typ.Oid {
-	case types.T_bool:
-		return vector.AppendFixed(result, types.DecodeFixed[bool](data), false, mp)
-	case types.T_bit:
-		return vector.AppendFixed(result, types.DecodeFixed[uint64](data), false, mp)
-	case types.T_int8:
-		return vector.AppendFixed(result, types.DecodeFixed[int8](data), false, mp)
-	case types.T_int16:
-		return vector.AppendFixed(result, types.DecodeFixed[int16](data), false, mp)
-	case types.T_int32:
-		return vector.AppendFixed(result, types.DecodeFixed[int32](data), false, mp)
-	case types.T_int64:
-		return vector.AppendFixed(result, types.DecodeFixed[int64](data), false, mp)
-	case types.T_uint8:
-		return vector.AppendFixed(result, types.DecodeFixed[uint8](data), false, mp)
-	case types.T_uint16:
-		return vector.AppendFixed(result, types.DecodeFixed[uint16](data), false, mp)
-	case types.T_uint32:
-		return vector.AppendFixed(result, types.DecodeFixed[uint32](data), false, mp)
-	case types.T_uint64:
-		return vector.AppendFixed(result, types.DecodeFixed[uint64](data), false, mp)
-	case types.T_float32:
-		return vector.AppendFixed(result, types.DecodeFixed[float32](data), false, mp)
-	case types.T_bf16:
-		return vector.AppendFixed(result, types.DecodeFixed[types.BF16](data), false, mp)
-	case types.T_float16:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Float16](data), false, mp)
-	case types.T_float8:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Float8](data), false, mp)
-	case types.T_float4:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Float4](data), false, mp)
-	case types.T_float64:
-		return vector.AppendFixed(result, types.DecodeFixed[float64](data), false, mp)
-	case types.T_decimal64:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Decimal64](data), false, mp)
-	case types.T_decimal128:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Decimal128](data), false, mp)
-	case types.T_date:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Date](data), false, mp)
-	case types.T_datetime:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Datetime](data), false, mp)
-	case types.T_time:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Time](data), false, mp)
-	case types.T_timestamp:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Timestamp](data), false, mp)
-	case types.T_uuid:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Uuid](data), false, mp)
-	case types.T_TS:
-		return vector.AppendFixed(result, types.DecodeFixed[types.TS](data), false, mp)
-	case types.T_Rowid:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Rowid](data), false, mp)
-	case types.T_Blockid:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Blockid](data), false, mp)
-	case types.T_enum:
-		return vector.AppendFixed(result, types.DecodeFixed[types.Enum](data), false, mp)
-	default:
-		// For other types, try to append as bytes
-		return vector.AppendBytes(result, data, false, mp)
-	}
+	return vector.AppendRaw(result, data, false, mp)
 }

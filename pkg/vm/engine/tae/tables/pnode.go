@@ -20,13 +20,13 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
@@ -48,7 +48,7 @@ func isScanNoCopy(ctx context.Context) bool {
 var _ NodeT = (*persistedNode)(nil)
 
 type persistedNode struct {
-	common.RefHelper
+	refs.RefHelper
 	object *baseObject
 }
 
@@ -68,7 +68,7 @@ func (node *persistedNode) Rows() (uint32, error) {
 
 func (node *persistedNode) Contains(
 	ctx context.Context,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	txn txnif.TxnReader,
 	mp *mpool.MPool,
@@ -79,9 +79,9 @@ func (node *persistedNode) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
 	lower, to types.TS,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	panic("should not be balled")
@@ -89,7 +89,7 @@ func (node *persistedNode) GetDuplicatedRows(
 
 func (node *persistedNode) GetDataWindow(
 	readSchema *catalog.Schema, colIdxes []int, from, to uint32, mp *mpool.MPool,
-) (bat *containers.Batch, err error) {
+) (bat *batch.BatchWithDeletes, err error) {
 	panic("to be implemented")
 }
 
@@ -97,7 +97,7 @@ func (node *persistedNode) IsPersisted() bool { return true }
 
 func (node *persistedNode) Scan(
 	ctx context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	txn txnif.TxnReader,
 	readSchema *catalog.Schema,
 	blkID uint16,
@@ -119,73 +119,92 @@ func (node *persistedNode) Scan(
 		ctx, readSchema, node.object.rt, id, colIdxes, location, mp, tsForAppendable,
 		!isScanNoCopy(ctx),
 	)
-	replaceCommitts := func(vecs []containers.Vector, i int) {
+	replaceCommitts := func(vecs []*vector.Vector, i int) {
 		createTS := node.object.meta.Load().GetCreatedAt()
 		length := vecs[0].Length()
-		vecs[i].Close()
+		vector.ReleaseVector(vecs[i])
 		vecs[i] = node.object.rt.VectorPool.Transient.GetVector(&objectio.TSType)
-		vector.AppendMultiFixed(vecs[i].GetDownstreamVector(), createTS, false, length, mp)
+		vector.AppendMultiFixed(vecs[i], createTS, false, length, vecs[i].MPool())
 	}
 	if err != nil {
 		return err
 	}
 	// TODO: check visibility
 	if *bat == nil {
-		*bat = containers.NewBatch()
+		*bat = batch.NewBatchWithDeletes(0)
 		(*bat).Deletes = deletes
-		(*bat).DataRelease = release
+		(*bat).SetRelease(release)
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
-				attr = objectio.TombstoneAttr_CommitTs_Attr
 				if vecs[i].IsConstNull() {
 					replaceCommitts(vecs, i)
 				}
 				/// TODO: Read old version of nonappendable block?
-			} else if idx == objectio.SEQNUM_ABORT {
-				attr = objectio.TombstoneAttr_Abort_Attr
-			} else {
+			} else if idx != objectio.SEQNUM_ABORT {
 				attr = readSchema.ColDefs[idx].Name
 			}
 
 			// RelLogicalID COMPAT
 			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				dup, err := (*bat).GetVectorByName(pkgcatalog.SystemRelAttr_ID).GetDownstreamVector().Dup(mp)
+				// rel_id precedes it in the schema and in colIdxes
+				relID := slices.Index(colIdxes, readSchema.GetColIdx(pkgcatalog.SystemRelAttr_ID))
+				dup, err := (*bat).Vecs[relID].Dup(mp)
 				if err != nil {
+					// vecs[:i] are in *bat, which the caller closes.
+					for _, v := range vecs[i:] {
+						vector.ReleaseVector(v)
+					}
 					return err
 				}
-				vecs[i].Close()
-				vecs[i] = containers.ToTNVector(dup, mp)
+				vector.ReleaseVector(vecs[i])
+				vecs[i] = dup
 			}
-			(*bat).AddVector(attr, vecs[i])
+			(*bat).AddVector(vecs[i])
 		}
 	} else {
-		if (*bat).Deletes == nil {
-			(*bat).Deletes = nulls.NewWithSize(1024)
-		}
 		len := (*bat).Length()
+		if !deletes.IsEmpty() {
+			// Reserve every row the merge can set, so the Adds below cannot
+			// fail. Nothing loaded is in the batch yet: on failure close it.
+			need := len + int(deletes.Len())
+			if (*bat).Deletes == nil {
+				(*bat).Deletes, err = nulls.NewWithSize(need, mp)
+			} else {
+				err = (*bat).Deletes.GetBitmap().TryExpandWithSize(need)
+			}
+			if err != nil {
+				deletes.Free()
+				for _, v := range vecs {
+					vector.ReleaseVector(v)
+				}
+				if release != nil {
+					release()
+				}
+				return err
+			}
+		}
 		deletes.Foreach(func(i uint64) bool {
 			(*bat).Deletes.Add(i + uint64(len))
 			return true
 		})
+		// The rows are merged into the batch's own bitmap.
+		deletes.Free()
 
 		// RelLogicalID COMPAT
-		var tidvec containers.Vector
+		var tidvec *vector.Vector
 		for i, idx := range colIdxes {
 			var attr string
 			if idx == objectio.SEQNUM_COMMITTS {
-				attr = objectio.TombstoneAttr_CommitTs_Attr
 				if vecs[i].IsConstNull() {
 					replaceCommitts(vecs, i)
 				}
-			} else if idx == objectio.SEQNUM_ABORT {
-				attr = objectio.TombstoneAttr_Abort_Attr
-			} else {
+			} else if idx != objectio.SEQNUM_ABORT {
 				attr = readSchema.ColDefs[idx].Name
 			}
 			// RelLogicalID COMPAT
 			if attr == pkgcatalog.SystemRelAttr_LogicalID && vecs[i].IsConstNull() {
-				vecs[i].Close()
+				vector.ReleaseVector(vecs[i])
 				vecs[i] = tidvec
 			}
 
@@ -193,29 +212,54 @@ func (node *persistedNode) Scan(
 			// const null vectors when reading old data blocks. The batch
 			// vector from the first block may be const; convert it to a
 			// regular vector so Extend (which panics on const dest) works.
-			if destVec := (*bat).GetVectorByName(attr); destVec.IsConst() {
-				destIdx := (*bat).Nameidx[attr]
-				constInner := destVec.GetDownstreamVector()
+			if destVec := (*bat).Vecs[i]; destVec.IsConst() {
+				constInner := destVec
 				length := constInner.Length()
-				newInner := vector.NewVec(*constInner.GetType())
+				newInner := vector.NewVec(*constInner.GetType(), mp)
 				if err = newInner.UnionBatch(constInner, 0, length, nil, mp); err != nil {
+					newInner.Free(mp)
+					// Close is idempotent, so closing every input vector
+					// (tidvec included) is safe whatever was closed already.
+					for _, v := range vecs {
+						vector.ReleaseVector(v)
+					}
+					if tidvec != nil {
+						vector.ReleaseVector(tidvec)
+					}
+					if release != nil {
+						release()
+					}
 					return
 				}
-				destVec.Close()
-				(*bat).Vecs[destIdx] = containers.ToTNVector(newInner, mp)
+				vector.ReleaseVector(destVec)
+				(*bat).Vecs[i] = newInner
 			}
-			(*bat).GetVectorByName(attr).Extend(vecs[i])
+			if destVec := (*bat).Vecs[i]; vecs[i].Length() > 0 {
+				if err = destVec.UnionBatch(vecs[i], 0, vecs[i].Length(), nil, destVec.MPool()); err != nil {
+					// Same cleanup as above: release every input vector.
+					for _, v := range vecs {
+						vector.ReleaseVector(v)
+					}
+					if tidvec != nil {
+						vector.ReleaseVector(tidvec)
+					}
+					if release != nil {
+						release()
+					}
+					return
+				}
+			}
 
 			// RelLogicalID COMPAT
 			if attr == pkgcatalog.SystemRelAttr_ID {
 				tidvec = vecs[i]
 				continue
 			}
-			vecs[i].Close()
+			vector.ReleaseVector(vecs[i])
 		}
 		// RelLogicalID COMPAT
 		if tidvec != nil {
-			tidvec.Close()
+			vector.ReleaseVector(tidvec)
 		}
 		// In zero-copy mode (needCopy=false), release frees the IOVector backing.
 		// Data has been Extend()ed (copied) into the existing batch, so the
@@ -231,9 +275,9 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 	ctx context.Context,
 	start, end types.TS,
 	objID *types.Objectid,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	mp *mpool.MPool,
-	vpool *containers.VectorPool,
+	vpool *vector.VectorPool,
 ) (err error) {
 	if !node.object.meta.Load().IsTombstone {
 		panic("not support")
@@ -302,13 +346,13 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 		}
 		var commitTSs []types.TS
 		if !persistedByCN {
-			commitTSs = vector.MustFixedColWithTypeCheck[types.TS](vecs[2].GetDownstreamVector())
+			commitTSs = vector.MustFixedColWithTypeCheck[types.TS](vecs[2])
 			abortVec := vecs[3]
 			var aborts []bool
 			if !abortVec.IsConstNull() {
-				aborts = vector.MustFixedColWithTypeCheck[bool](abortVec.GetDownstreamVector())
+				aborts = vector.MustFixedColWithTypeCheck[bool](abortVec)
 			}
-			rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0].GetDownstreamVector())
+			rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0])
 			for i := 0; i < len(commitTSs); i++ {
 				if aborts != nil && aborts[i] {
 					continue
@@ -321,13 +365,14 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 						pkType := readSchema.ColDefs[pkIdx].GetType()
 						*bat = catalog.NewTombstoneBatchByPKType(pkType, mp)
 					}
-					(*bat).GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).Append(rowIDs[i], false)
-					(*bat).GetVectorByName(objectio.TombstoneAttr_PK_Attr).Append(vecs[1].Get(i), false)
-					(*bat).GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr).Append(commitTS, false)
+					if err = appendTombstoneRow(*bat, rowIDs[i], vecs[1], i, commitTS); err != nil {
+						releaseVectors(vecs)
+						return err
+					}
 				}
 			}
 		} else {
-			rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0].GetDownstreamVector())
+			rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0])
 			for i := 0; i < len(rowIDs); i++ {
 				if types.PrefixCompare(rowIDs[i][:], objID[:]) == 0 { // TODO
 					if *bat == nil {
@@ -335,17 +380,22 @@ func (node *persistedNode) CollectObjectTombstoneInRange(
 						pkType := readSchema.ColDefs[pkIdx].GetType()
 						*bat = catalog.NewTombstoneBatchByPKType(pkType, mp)
 					}
-					(*bat).GetVectorByName(objectio.TombstoneAttr_Rowid_Attr).Append(rowIDs[i], false)
-					(*bat).GetVectorByName(objectio.TombstoneAttr_PK_Attr).Append(vecs[1].Get(i), false)
-					(*bat).GetVectorByName(objectio.TombstoneAttr_CommitTs_Attr).Append(startTS, false)
+					if err = appendTombstoneRow(*bat, rowIDs[i], vecs[1], i, startTS); err != nil {
+						releaseVectors(vecs)
+						return err
+					}
 				}
 			}
 		}
-		for i := range vecs {
-			vecs[i].Close()
-		}
+		releaseVectors(vecs)
 	}
 	return
+}
+
+func releaseVectors(vecs []*vector.Vector) {
+	for _, vec := range vecs {
+		vector.ReleaseVector(vec)
+	}
 }
 
 func (node *persistedNode) FillBlockTombstones(
@@ -407,7 +457,7 @@ func (node *persistedNode) FillBlockTombstones(
 		if err != nil {
 			return err
 		}
-		rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0].GetDownstreamVector())
+		rowIDs := vector.MustFixedColWithTypeCheck[types.Rowid](vecs[0])
 		for i := 0; i < len(rowIDs); i++ {
 			if visibilityDeletes != nil && visibilityDeletes.Contains(uint64(i)) {
 				continue
@@ -416,13 +466,15 @@ func (node *persistedNode) FillBlockTombstones(
 			if types.PrefixCompare(rowID[:], blkID[:]) == 0 {
 				if *deletes == nil {
 					*deletes = &nulls.Nulls{}
+					(*deletes).Init(mp)
 				}
 				offset := rowID.GetRowOffset()
 				(*deletes).Add(uint64(offset) + deleteStartOffset)
 			}
 		}
+		visibilityDeletes.Free()
 		for i := range vecs {
-			vecs[i].Close()
+			vector.ReleaseVector(vecs[i])
 		}
 	}
 	return nil

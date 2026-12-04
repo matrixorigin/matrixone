@@ -82,7 +82,7 @@ func (builder *QueryBuilder) prepareCagraIndexContext(vecCtx *vectorSortContext,
 	keyPart := idxDef.Parts[0]
 	partPos := vecCtx.scanNode.TableDef.Name2ColIndex[keyPart]
 	partType := vecCtx.scanNode.TableDef.Cols[partPos].Typ
-	_, vecLitArg, found := builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos)
+	_, vecLitArg, found := builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
 	if !found {
 		return nil, nil
 	}
@@ -146,7 +146,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingCagraWithColRefCnt(nodeID i
 		branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
 			return builder.applyIndicesForSortUsingCagraWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
 		}
-		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, cagraCtx.partPos, cagraCtx.origFuncName, cagraCtx.vecLitArg) &&
+		withPre := hasNonDistFnFilter(vecCtx.scanNode.FilterList, vecCtx.scanNode.BindingTags[0], cagraCtx.partPos, cagraCtx.origFuncName, cagraCtx.vecLitArg) &&
 			!builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
 		return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
 	}

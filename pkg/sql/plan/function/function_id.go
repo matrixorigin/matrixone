@@ -20,6 +20,10 @@ const (
 )
 
 // All function IDs
+// Before allocating an ID, check the registries on main and 4.2-dev.
+// Released expressions can retain their numeric function and overload IDs.
+// Compare the changed registry with the latest 4.2 release and the active peer:
+// bash optools/check-function-registry/ci.sh main origin/main HEAD.
 const (
 	EQUAL              = 0 // =
 	NOT_EQUAL          = 1 // <>
@@ -765,7 +769,7 @@ const (
 	JSON_CONTAINS                = 543
 	JSON_REMOVE                  = 544
 	JSON_CONTAINS_PATH           = 545
-	INTERNAL_JSON_ORDERING_PARAM = 546
+	INTERNAL_JSON_ORDERING_PARAM = 546 // retired: prepared parameters are typed
 	JSON_MERGE_PATCH             = 547
 	JSON_MERGE_PRESERVE          = 548
 	JSON_OVERLAPS                = 549
@@ -817,44 +821,25 @@ const (
 	MAX_BY          = 559
 	MAX_BY_NON_NULL = 560
 
-	// Version-specific UUID generators. Plain uuid() generates UUIDv7 and
-	// uuid_v7 is registered as an alias for it.
-	UUID_V1 = 562
-	UUID_V4 = 563
-	UUID_V6 = 564
-	// PostgreSQL-style UUID inspection functions.
-	UUID_EXTRACT_VERSION   = 565
-	UUID_EXTRACT_TIMESTAMP = 566
-
-	// SQL ordered-set aggregate functions.
-	PERCENTILE_CONT = 567
-	PERCENTILE_DISC = 568
-
-	// LOAD_TEXT reads a datalink and returns its EXTRACTED plain text (PDF/DOCX parsed
-	// via GetPlainText), unlike load_file which returns raw bytes. Renumbered as main
-	// merges claim ids (562->567->569); referenced by name only, so renumbering is safe.
-	LOAD_TEXT = 569
+	// IDs carried by released 4.2 expressions. Preserve their overload order.
+	LOAD_TEXT             = 562
+	ESQL_TVF_CONNECT      = 563
+	ESQL_TVF_DISCONNECT   = 564
+	SQL_TVF_CONNECT       = 565
+	SQL_TVF_DISCONNECT    = 566
+	LAST_KAFKA_MESSAGE_ID = 567
+	ENUM_DISPLAY_TO_INDEX = 568
 
 	// Manhattan distance. Completes the op_type set an IVF-FLAT index can be built
 	// with: vector_l1_ops was already accepted at CREATE INDEX, but without this
 	// function neither the user query nor the index's own generated search SQL
 	// (MetricTypeToDistFuncName) could name the metric (#25966).
-	// Takes 570 rather than 569: LOAD_TEXT reached main first, so keeping main's
-	// numbering intact leaves the next merge clean. Ids are referenced by name.
 	L1_DISTANCE = 570
 
 	// JSON_ARRAY_APPEND appends values to arrays within a JSON document.
 	JSON_ARRAY_APPEND = 571
 
-	// Foreign-data TVF connection management (esql_tvf / sql_tvf).
-	ESQL_TVF_CONNECT    = 572
-	ESQL_TVF_DISCONNECT = 573
-	SQL_TVF_CONNECT     = 574
-	SQL_TVF_DISCONNECT  = 575
-	// Kafka external table (issue #27518).
-	LAST_KAFKA_MESSAGE_ID = 576
-
-	INTERNAL_JSON_COMPARISON_PARAM = 577
+	INTERNAL_JSON_COMPARISON_PARAM = 577 // retired: prepared parameters are typed
 	INTERNAL_JSON_MEMBER_OF        = 578
 	// JSON_STORAGE_SIZE and JSON_STORAGE_FREE expose MatrixOne's ByteJson
 	// logical payload size and currently-supported free-space contract.
@@ -967,16 +952,47 @@ const (
 	EWM_CORR = 628
 
 	// UNZIP_FILE returns the decompressed bytes of the first file of a zip archive.
-	UNZIP_FILE = 632
+	UNZIP_FILE           = 632
+	MO_IS_PHYSICAL_INDEX = 633
+
+	// Internal temporal candidate helpers.
+	TEMPORAL_DATETIME_BOUND  = 634
+	TEMPORAL_TIMESTAMP_BOUND = 635
+
+	MO_ASSERT_SNAPSHOT_AFTER = 636
+
+	// 4.2-dev uses 637–641 for FIRST_ROW, IVF_EXACT_PK_IN, COMPRESS_V2,
+	// UNCOMPRESS_V2 and IVF_F32_L2_SCORE.
+
+	// Version-specific UUID generators. Plain uuid() also has the uuid_v7 alias.
+	UUID_V1 = 642
+	UUID_V4 = 643
+	UUID_V6 = 644
+	// PostgreSQL-style UUID inspection functions.
+	UUID_EXTRACT_VERSION   = 645
+	UUID_EXTRACT_TIMESTAMP = 646
+
+	// SQL ordered-set aggregate functions.
+	PERCENTILE_CONT = 647
+	PERCENTILE_DISC = 648
+
+	FK_IGNORE_CHECK = 649
+
+	// Slot 650 stays unassigned after the IVF runtime revert.
+	NOT_NULL_ASSERT = 651
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 633
+	FUNCTION_END_NUMBER = 652
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
-	"timestampadd_second_interval": TIMESTAMPADD_SECOND_INTERVAL,
-	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
+	"_enum_display_to_index":        ENUM_DISPLAY_TO_INDEX,
+	"mo_assert_snapshot_after":      MO_ASSERT_SNAPSHOT_AFTER,
+	"__mo_temporal_datetime_bound":  TEMPORAL_DATETIME_BOUND,
+	"__mo_temporal_timestamp_bound": TEMPORAL_TIMESTAMP_BOUND,
+	"timestampadd_second_interval":  TIMESTAMPADD_SECOND_INTERVAL,
+	"_check_async_datalink_source":  CHECK_ASYNC_DATALINK_SOURCE,
 
 	"format_bytes":            FORMAT_BYTES,
 	"format_pico_time":        FORMAT_PICO_TIME,
@@ -1088,6 +1104,7 @@ var functionIdRegister = map[string]int32{
 	"ewmcov":                       EWM_COV,
 	"ewmcorr":                      EWM_CORR,
 	"mo_is_legacy_temporary_table": MO_IS_LEGACY_TEMPORARY_TABLE,
+	"mo_is_physical_index":         MO_IS_PHYSICAL_INDEX,
 	"mo_view_definition":           MO_VIEW_DEFINITION,
 	"mo_view_check_option":         MO_VIEW_CHECK_OPTION,
 	"mrank":                        MRANK,
@@ -1183,7 +1200,9 @@ var functionIdRegister = map[string]int32{
 	"asin":                           ASIN,
 	"assert":                         ASSERT,
 	"_check_constraint_assert":       CHECK_CONSTRAINT_ASSERT,
+	"_not_null_assert":               NOT_NULL_ASSERT,
 	"_load_fk_ignore_check":          LOAD_FK_IGNORE_CHECK,
+	"_fk_ignore_check":               FK_IGNORE_CHECK,
 	"bit_length":                     BIT_LENGTH,
 	"date":                           DATE,
 	"time":                           TIME,
@@ -1287,8 +1306,6 @@ var functionIdRegister = map[string]int32{
 	"json_objectagg":                 JSON_OBJECTAGG,
 	"json_quote":                     JSON_QUOTE,
 	"json_unquote":                   JSON_UNQUOTE,
-	JsonOrderingParamFunctionName:    INTERNAL_JSON_ORDERING_PARAM,
-	JsonComparisonParamFunctionName:  INTERNAL_JSON_COMPARISON_PARAM,
 	"json_row":                       JSON_ROW,
 	"json_set":                       JSON_SET,
 	"json_insert":                    JSON_INSERT,

@@ -20,14 +20,14 @@ import (
 	"math/big"
 	"strconv"
 
-	"golang.org/x/exp/constraints"
 	"testing"
+
+	"golang.org/x/exp/constraints"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -45,7 +45,7 @@ func zonemapLowPrecCase[T types.LowPrecFloat](t *testing.T, oid types.T, from fu
 	require.InDelta(t, float32(-3.0), zm.GetMin().(T).ToFloat32(), 1e-6)
 	require.InDelta(t, float32(2.0), zm.GetMax().(T).ToFloat32(), 1e-6)
 
-	// Contains (via compute.Compare) is value-aware: -1.0 is inside [-3,2], the bounds
+	// Contains (via types.CompareRaw) is value-aware: -1.0 is inside [-3,2], the bounds
 	// are inclusive, and 6.0 is outside.
 	require.True(t, zm.Contains(from(-1.0)))
 	require.True(t, zm.Contains(from(-3.0)))
@@ -54,7 +54,7 @@ func zonemapLowPrecCase[T types.LowPrecFloat](t *testing.T, oid types.T, from fu
 
 	// SubVecIn on a value-sorted column prunes by value. Use >3 rows so SubVecIn
 	// passes its small-vector early return and reaches the per-type bound search.
-	vec := vector.NewVec(oid.ToType())
+	vec := vector.NewVec(oid.ToType(), mp)
 	defer vec.Free(mp)
 	for _, f := range []float32{-3.0, -1.0, 0.5, 2.0} {
 		require.NoError(t, vector.AppendFixed(vec, from(f), false, mp))
@@ -66,7 +66,7 @@ func zonemapLowPrecCase[T types.LowPrecFloat](t *testing.T, oid types.T, from fu
 
 	// AnyIn prunes by value: no value of these sorted vectors lies in [-3, 2]
 	for _, outside := range [][]float32{{3, 4, 6}, {-6, -4}, {-6, 3, 4}} {
-		out := vector.NewVec(oid.ToType())
+		out := vector.NewVec(oid.ToType(), mp)
 		for _, f := range outside {
 			require.NoError(t, vector.AppendFixed(out, from(f), false, mp))
 		}
@@ -136,7 +136,7 @@ func TestTruncatedOverlap(t *testing.T) {
 	}
 
 	// Overlapped!
-	require.Positive(t, compute.CompareGeneric(zm1.GetMax(), zm2.GetMin(), types.T_varchar))
+	require.Positive(t, types.CompareValue(zm1.GetMax(), zm2.GetMin()))
 	require.True(t, zm1.FastIntersect(zm2))
 
 	// Not overlapped!
@@ -371,7 +371,7 @@ func TestVectorZM(t *testing.T) {
 	vec.Free(m)
 
 	zm = NewZM(types.T_uint16, 0)
-	vec = vector.NewVecFromReuse()
+	vec = vector.NewVec(types.T_uint16.ToType(), m)
 	vec, err = ZMToVector(zm, vec, m)
 
 	require.NoError(t, err)
@@ -388,7 +388,7 @@ func TestVectorZM(t *testing.T) {
 
 func TestZoneMapAnyInSkipsNulls(t *testing.T) {
 	mp := mpool.MustNewZero()
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer vec.Free(mp)
 
 	require.NoError(t, vector.AppendBytes(vec, []byte("aaa"), false, mp))
@@ -408,7 +408,7 @@ func TestZoneMapAnyInSkipsNulls(t *testing.T) {
 
 func TestZoneMapAnyInSkipsNullsForFixedTypes(t *testing.T) {
 	mp := mpool.MustNewZero()
-	vec := vector.NewVec(types.T_int32.ToType())
+	vec := vector.NewVec(types.T_int32.ToType(), mp)
 	defer vec.Free(mp)
 
 	require.NoError(t, vector.AppendFixed(vec, int32(1), false, mp))
@@ -428,7 +428,7 @@ func TestZoneMapAnyInSkipsNullsForFixedTypes(t *testing.T) {
 
 func TestZoneMapAnyInAllNulls(t *testing.T) {
 	mp := mpool.MustNewZero()
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer vec.Free(mp)
 
 	require.NoError(t, vector.AppendBytes(vec, nil, true, mp))
@@ -536,7 +536,7 @@ func newSortedFloatTestVector[T ~float32 | ~float64](
 	sortValues bool,
 ) *vector.Vector {
 	t.Helper()
-	vec := vector.NewVec(oid.ToType())
+	vec := vector.NewVec(oid.ToType(), mp)
 	for _, value := range values {
 		require.NoError(t, vector.AppendFixed(vec, value, false, mp))
 	}
@@ -739,7 +739,7 @@ func TestPrefixInIsIndependentOfNeedleOrder(t *testing.T) {
 		{"ab", "a"},
 		{"x", "a", "ab"},
 	} {
-		vec := vector.NewVec(types.T_varchar.ToType())
+		vec := vector.NewVec(types.T_varchar.ToType(), mp)
 		for _, needle := range needles {
 			require.NoError(t, vector.AppendBytes(vec, []byte(needle), false, mp))
 		}
@@ -747,7 +747,7 @@ func TestPrefixInIsIndependentOfNeedleOrder(t *testing.T) {
 		vec.Free(mp)
 	}
 
-	miss := vector.NewVec(types.T_varchar.ToType())
+	miss := vector.NewVec(types.T_varchar.ToType(), mp)
 	defer miss.Free(mp)
 	for _, needle := range []string{"x", "xy"} {
 		require.NoError(t, vector.AppendBytes(miss, []byte(needle), false, mp))
@@ -839,11 +839,11 @@ func testDecimal64Sum(t *testing.T) {
 }
 
 func BenchmarkZM(b *testing.B) {
-	vec := containers.MockVector(types.T_char.ToType(), 10000, true, nil)
-	defer vec.Close()
+	vec := testutils.MockVector(types.T_char.ToType(), 10000, true, nil)
+	defer vector.ReleaseVector(vec)
 	var bs [][]byte
 	for i := 0; i < vec.Length(); i++ {
-		bs = append(bs, vec.Get(i).([]byte))
+		bs = append(bs, vec.GetValue(i).([]byte))
 	}
 
 	zm := NewZM(vec.GetType().Oid, 0)
@@ -860,11 +860,11 @@ func BenchmarkZM(b *testing.B) {
 		}
 	})
 
-	vec = containers.MockVector(types.T_float64.ToType(), 10000, true, nil)
-	defer vec.Close()
+	vec = testutils.MockVector(types.T_float64.ToType(), 10000, true, nil)
+	defer vector.ReleaseVector(vec)
 	var vs []float64
 	for i := 0; i < vec.Length(); i++ {
-		vs = append(vs, vec.Get(i).(float64))
+		vs = append(vs, vec.GetValue(i).(float64))
 	}
 
 	zm = NewZM(vec.GetType().Oid, 0)
@@ -885,9 +885,9 @@ func BenchmarkZM(b *testing.B) {
 
 func BenchmarkUpdateZMVector(b *testing.B) {
 	zm := NewZM(types.T_int64, 0)
-	tnVec := containers.MockVector(types.T_int64.ToType(), 10000, false, nil)
-	defer tnVec.Close()
-	vec := tnVec.GetDownstreamVector()
+	tnVec := testutils.MockVector(types.T_int64.ToType(), 10000, false, nil)
+	defer vector.ReleaseVector(tnVec)
+	vec := tnVec
 
 	b.Run("update-vector", func(b *testing.B) {
 		b.ResetTimer()
@@ -1094,4 +1094,28 @@ func TestZMFloatArithmeticBounds(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestZMJsonBoundIsRawPrefix builds the zone map of a JSON document longer
+// than a bound holds: the bounds are 30-byte prefixes, not documents, so
+// reading or printing them must not decode them as JSON.
+func TestZMJsonBoundIsRawPrefix(t *testing.T) {
+	mp := mpool.MustNewZero()
+	doc, err := types.ParseStringToByteJson(`{"name":"a fairly long json document","tags":["x","y","z"],"n":12345}`)
+	require.NoError(t, err)
+	raw, err := types.EncodeJson(doc)
+	require.NoError(t, err)
+	require.Greater(t, len(raw), 30)
+
+	vec := vector.NewVec(types.T_json.ToType(), mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendBytes(vec, raw, false, mp))
+	zm := NewZM(types.T_json, 0)
+	require.NoError(t, BatchUpdateZM(zm, vec))
+
+	require.NotPanics(t, func() {
+		require.Equal(t, raw[:30], zm.GetMin())
+		require.Len(t, zm.GetMax(), 30)
+		_ = zm.String()
+	})
 }

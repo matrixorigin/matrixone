@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -60,7 +60,7 @@ func init() {
 
 type UpdateCmd struct {
 	*txnbase.BaseCustomizedCmd
-	dest    *common.ID
+	dest    *model.ID
 	append  *AppendNode
 	cmdType uint16
 	version uint16
@@ -94,7 +94,7 @@ func (c *UpdateCmd) GetAppendNode() *AppendNode {
 	return c.append
 }
 
-func (c *UpdateCmd) GetDest() *common.ID {
+func (c *UpdateCmd) GetDest() *model.ID {
 	return c.dest
 }
 func (c *UpdateCmd) SetReplayTxn(txn txnif.AsyncTxn) {
@@ -165,7 +165,7 @@ func (c *UpdateCmd) VerboseString() string {
 func (c *UpdateCmd) GetType() uint16 { return c.cmdType }
 
 func (c *UpdateCmd) ApproxSize() int64 {
-	size := 2 + 2 + 4 + common.IDSize // type, version, id, dest
+	size := 2 + 2 + 4 + model.IDSize // type, version, id, dest
 	if c.GetType() == IOET_WALTxnCommand_AppendNode {
 		size += int64(catalog.AppendNodeApproxSize)
 	}
@@ -187,10 +187,10 @@ func (c *UpdateCmd) WriteTo(w io.Writer) (n int64, err error) {
 		return
 	}
 	n += 6
-	if _, err = w.Write(common.EncodeID(c.dest)); err != nil {
+	if _, err = w.Write(model.EncodeID(c.dest)); err != nil {
 		return
 	}
-	n += common.IDSize
+	n += model.IDSize
 	switch c.GetType() {
 	case IOET_WALTxnCommand_AppendNode:
 		sn, err = c.append.WriteToVersion(w, ver)
@@ -203,15 +203,15 @@ func (c *UpdateCmd) ReadFrom(r io.Reader) (n int64, err error) {
 	if _, err = r.Read(types.EncodeUint32(&c.ID)); err != nil {
 		return
 	}
-	c.dest = &common.ID{}
-	if _, err = r.Read(common.EncodeID(c.dest)); err != nil {
+	c.dest = &model.ID{}
+	if _, err = r.Read(model.EncodeID(c.dest)); err != nil {
 		return
 	}
 	switch c.GetType() {
 	case IOET_WALTxnCommand_AppendNode:
 		n, err = c.append.ReadFromVersion(r, c.version)
 	}
-	n += 4 + common.IDSize
+	n += 4 + model.IDSize
 	return
 }
 

@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"sync"
 	"testing"
 
@@ -73,13 +74,13 @@ func TestIssue25590FragmentSettlementRetiresOnlyOwnSegmentRegistrations(t *testi
 	probeStats := mockStatsList(t, 1)[0]
 	probeName := probeStats.ObjectName().String()
 	require.NoError(t, writeObjectToFS(ctx, failFS, probeName))
-	recBat := colexec.AllocCNS3ResultBat(false)
+	recBat := colexec.AllocCNS3ResultBat(false, mp)
 	defer recBat.Clean(mp)
 	require.NoError(t, colexec.ExpandObjectStatsToBatch(
 		mp, false, recBat, false, probeStats))
 	require.NoError(t, writer.WriteFile(
 		INSERT, 1, tbl.db.databaseId, tbl.tableId, "db", tbl.tableName,
-		probeName, recBat, writer.tnStores[0]))
+		probeName, recBat, catalog.ObjectInsertAttrs, writer.tnStores[0]))
 
 	// Sanity: the publish registered the object's segment exactly the way
 	// an in-transaction delete lookup (deleteBatch's GetCnSegmentType
@@ -125,8 +126,8 @@ func newIssue25590SharedOpWorkspaceForTest(t *testing.T, op client.TxnOperator) 
 		engine:          &Engine{},
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: map[types.Blockid][]int64{}},
-		cnObjsSummary:   map[types.Objectid]Summary{},
+		deletedBlocks:   &deletedBlocks{offsets: map[uint64]map[types.Blockid][]int64{}},
+		cnObjsSummary:   map[uint64]map[types.Objectid]Summary{},
 		tableCache:      new(sync.Map),
 		tableOps:        newTableOps(),
 		databaseOps:     newDbOps(),
@@ -185,21 +186,21 @@ func TestIssue25590TransferredFragmentSettlementTearsDownLocalWorkspace(t *testi
 	for i := range stats {
 		probeStats := stats[i]
 		names = append(names, probeStats.ObjectName().String())
-		recBat := colexec.AllocCNS3ResultBat(false)
+		recBat := colexec.AllocCNS3ResultBat(false, mp)
 		bats = append(bats, recBat)
 		require.NoError(t, colexec.ExpandObjectStatsToBatch(
 			mp, false, recBat, false, probeStats))
 		require.NoError(t, writeObjectToFS(ctx, failFS, names[i]))
 	}
 
-	baseline := mp.OnHeapCurrNB()
+	baseline := mp.CurrNB()
 	require.False(t, writer.removed, "the mirror workspace is live before its settlement")
 
 	// Write 1 — the mirror is the ONLY workspace that claims this
 	// segment: the fragment-CN shape where no re-record happens.
 	require.NoError(t, writer.WriteFile(
 		INSERT, 1, tbl.db.databaseId, tbl.tableId, "db", tbl.tableName,
-		names[0], bats[0], writer.tnStores[0]))
+		names[0], bats[0], catalog.ObjectInsertAttrs, writer.tnStores[0]))
 
 	// Write 2 — the same publish plus the coordinator's re-record claim:
 	// after the adoption barrier hands the name to the recording side,
@@ -208,14 +209,14 @@ func TestIssue25590TransferredFragmentSettlementTearsDownLocalWorkspace(t *testi
 	// ledger on this CN.
 	require.NoError(t, writer.WriteFile(
 		INSERT, 1, tbl.db.databaseId, tbl.tableId, "db", tbl.tableName,
-		names[1], bats[1], writer.tnStores[0]))
+		names[1], bats[1], catalog.ObjectInsertAttrs, writer.tnStores[0]))
 	sidSole := stats[0].ObjectName().ObjectId().Segment()
 	sidClaimed := stats[1].ObjectName().ObjectId().Segment()
 	server.PutCnSegment(&recorder.workspaceSegments, txnID, tbl.tableId,
 		sidClaimed, colexec.TxnWorkspaceUnCommitType)
 
 	require.False(t, writer.removed)
-	require.Greater(t, mp.OnHeapCurrNB(), baseline,
+	require.Greater(t, mp.CurrNB(), baseline,
 		"the downstream source.Write's staged copies are live mirror-workspace memory before the settlement")
 	require.Equal(t, int32(colexec.TxnWorkspaceUnCommitType),
 		server.GetCnSegmentType(sidSole, tbl.tableId, txnID),
@@ -235,8 +236,8 @@ func TestIssue25590TransferredFragmentSettlementTearsDownLocalWorkspace(t *testi
 	// on the filesystem for the recording side's records.
 	require.True(t, writer.removed,
 		"a successful transfer terminates the mirror workspace — no other terminal ever reaches it")
-	require.Equal(t, baseline, mp.OnHeapCurrNB(),
-		"the transferred settlement released every staged copy — the successful-transfer mpool baseline (on-heap) is restored")
+	require.Equal(t, baseline, mp.CurrNB(),
+		"the transferred settlement released every staged copy — the successful-transfer mpool baseline (all backing) is restored")
 	require.Zero(t, writer.workspaceSize,
 		"the workspace accounting is torn down with the recorded-name settlement")
 	require.Empty(t, writer.pendingObjectCleanupNames(),

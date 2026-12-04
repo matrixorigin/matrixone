@@ -156,7 +156,9 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	require.NoError(t, err)
 	table.Cols = append(table.Cols, &pb.ColDef{Name: "g0", ColId: 2, Typ: year.Typ, GeneratedCol: &pb.GeneratedCol{Expr: year}})
 	table.Name2ColIndex["g0"] = 1
-	for level := 1; level <= 17; level++ {
+	// g14 is the first column whose read expression exceeds the budget.
+	const lastLevel = 14
+	for level := 1; level <= lastLevel; level++ {
 		previous := ref(int32(level), table.Cols[level].Typ)
 		expr, err := BindFuncExprImplByPlanExpr(t.Context(), "+", []*pb.Expr{previous, DeepCopyExpr(previous)})
 		require.NoError(t, err)
@@ -174,14 +176,16 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	table.Name2ColIndex[catalog.Row_ID] = int32(len(table.Cols))
 	table.Cols = append(table.Cols, &pb.ColDef{Name: catalog.Row_ID, ColId: 23, Hidden: true,
 		Typ: pb.Type{Id: int32(types.T_Rowid), Width: 16, NotNullable: true}})
-	require.NotEmpty(t, VirtualTimestampExpansionFindings(table))
+	require.Equal(t, []VirtualTimestampExpansionFinding{
+		{Column: "g14", Cost: maxVirtualTimestampExpansionNodes + 1},
+	}, VirtualTimestampExpansionFindings(table))
 	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
 	compiler.tables["legacydag"] = table
 	compiler.objects["legacydag"] = &pb.ObjectRef{SchemaName: "tpch", ObjName: "legacydag", Obj: 12345}
-	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select g17 from legacydag where g17 > 0", 1)
+	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, "select g14 from legacydag where g14 > 0", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	pl, err := BuildPlan(compiler, stmt, false)
+	pl, err := BuildPlan(compiler, stmt, false, nil)
 	require.NoError(t, err)
 	projectCount := 0
 	exprNodes := 0
@@ -211,7 +215,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	for _, step := range pl.GetQuery().Steps {
 		walk(step)
 	}
-	require.Equal(t, 18, projectCount)
+	require.Equal(t, lastLevel+1, projectCount)
 	require.Less(t, exprNodes, 2000)
 
 	// The index stores the writer-time key. A staged reader-time value must
@@ -242,14 +246,14 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 	// the historical DAG for that image, including after a TIMESTAMP write.
 	compiler.isDml = true
 	for _, sql := range []string{
-		"update legacydag set val=g17, updated_at=now()",
-		"update legacydag set ts=now(), val=g17",
+		"update legacydag set val=g14, updated_at=now()",
+		"update legacydag set ts=now(), val=g14",
 	} {
 		t.Run(sql, func(t *testing.T) {
 			stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			update, err := BuildPlan(compiler, stmt, false)
+			update, err := BuildPlan(compiler, stmt, false, nil)
 			require.NoError(t, err)
 			stages := 0
 			for _, node := range update.GetQuery().Nodes {
@@ -257,7 +261,7 @@ func TestVirtualTimestampHistoricalOversizeCatalogPlans(t *testing.T) {
 					stages++
 				}
 			}
-			require.GreaterOrEqual(t, stages, 36, "sequential UPDATE must stage the current row beyond the scan")
+			require.GreaterOrEqual(t, stages, 2*(lastLevel+1), "sequential UPDATE must stage the current row beyond the scan")
 			// Inspect the binder plan before optimizer join rewrites change
 			// child ordering and collapse the OLD-key projection chain.
 			builder := NewQueryBuilder(pb.Query_UPDATE, compiler, false, true)

@@ -226,6 +226,12 @@ func DeepCopyPreInsertUkCtx(ctx *plan.PreInsertUkCtx) *plan.PreInsertUkCtx {
 		KeyTypes:                     keyTypes,
 		KeyTypeCounts:                slices.Clone(ctx.KeyTypeCounts),
 		KeyDiagnosticExprs:           slices.Clone(ctx.KeyDiagnosticExprs),
+		InsertForeignKeys:            deepCopyODKUForeignKeys(ctx.InsertForeignKeys),
+	}
+
+	if ctx.InsertAdmitted != nil {
+		col := *ctx.InsertAdmitted
+		newCtx.InsertAdmitted = &col
 	}
 
 	for i, exprs := range ctx.KeyDiagnosticExprs {
@@ -276,6 +282,8 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		OldColList:            slices.Clone(ctx.OldColList),
 		UpdateColIdxList:      slices.Clone(ctx.UpdateColIdxList),
 		UpdateColExprList:     DeepCopyExprList(ctx.UpdateColExprList),
+		UpdateRowChecks:       DeepCopyExprList(ctx.UpdateRowChecks),
+		CheckInsertFk:         ctx.CheckInsertFk,
 		OldColCaptureList:     slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast:    ctx.DedupBuildKeepLast,
 		UpdateCheckColIdxList: slices.Clone(ctx.UpdateCheckColIdxList),
@@ -310,16 +318,31 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		col := *ctx.OdkuGeneratedAutoIncrementCol
 		newCtx.OdkuGeneratedAutoIncrementCol = &col
 	}
-	newCtx.ForeignKeyChecks = make([]plan.ODKUForeignKeyCheck, len(ctx.ForeignKeyChecks))
-	for i, check := range ctx.ForeignKeyChecks {
-		newCtx.ForeignKeyChecks[i].ColIdxList = slices.Clone(check.ColIdxList)
+	if ctx.AuxiliaryRowIdCol != nil {
+		col := *ctx.AuxiliaryRowIdCol
+		newCtx.AuxiliaryRowIdCol = &col
+	}
+	newCtx.ForeignKeyChecks = deepCopyODKUForeignKeys(ctx.ForeignKeyChecks)
+	return newCtx
+}
+
+func deepCopyODKUForeignKeys(checks []plan.ODKUForeignKeyCheck) []plan.ODKUForeignKeyCheck {
+	out := slices.Clone(checks)
+	for i, check := range checks {
+		out[i].ColIdxList = slices.Clone(check.ColIdxList)
+		if check.ParentScan != nil {
+			out[i].ParentScan = DeepCopyNode(check.ParentScan)
+			out[i].ParentKeys = DeepCopyExprList(check.ParentKeys)
+			out[i].ChildKeys = DeepCopyExprList(check.ChildKeys)
+			out[i].OfferedCols = slices.Clone(check.OfferedCols)
+		}
 		if check.EligibilityCol != nil {
 			col := *check.EligibilityCol
-			newCtx.ForeignKeyChecks[i].EligibilityCol = &col
+			out[i].EligibilityCol = &col
 		}
 	}
 
-	return newCtx
+	return out
 }
 
 func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
@@ -446,12 +469,13 @@ func DeepCopyNode(node *plan.Node) *plan.Node {
 	newNode.ParentObjRef = DeepCopyObjectRef(node.ParentObjRef)
 
 	newNode.IndexScanInfo = plan.IndexScanInfo{
-		IsIndexScan:    node.IndexScanInfo.IsIndexScan,
-		IndexName:      node.IndexScanInfo.IndexName,
-		BelongToTable:  node.IndexScanInfo.BelongToTable,
-		Parts:          slices.Clone(node.IndexScanInfo.Parts),
-		IsUnique:       node.IndexScanInfo.IsUnique,
-		IndexTableName: node.IndexScanInfo.IndexTableName,
+		IsIndexScan:               node.IndexScanInfo.IsIndexScan,
+		IndexName:                 node.IndexScanInfo.IndexName,
+		BelongToTable:             node.IndexScanInfo.BelongToTable,
+		Parts:                     slices.Clone(node.IndexScanInfo.Parts),
+		IsUnique:                  node.IndexScanInfo.IsUnique,
+		IndexTableName:            node.IndexScanInfo.IndexTableName,
+		RequiresCapturedExecution: node.IndexScanInfo.RequiresCapturedExecution,
 	}
 
 	if node.WinSpecList != nil {
@@ -594,6 +618,7 @@ func DeepCopyColDef(col *plan.ColDef) *plan.ColDef {
 	}
 	return &plan.ColDef{
 		IntegerResultPresentation: cloneIntegerResultPresentation(col.IntegerResultPresentation),
+		EnumSetResultType:         DeepCopyType(col.EnumSetResultType),
 		ColId:                     col.ColId,
 		Name:                      col.Name,
 		OriginName:                col.OriginName,
@@ -727,6 +752,16 @@ func CloneTableDefForPlan(table *plan.TableDef, withCols bool) *plan.TableDef {
 	return &cloned
 }
 
+func deepCopyCheckDef(check *plan.CheckDef) *plan.CheckDef {
+	if check == nil {
+		return nil
+	}
+	copy := *check
+	copy.Check = DeepCopyExpr(check.Check)
+	copy.XXX_unrecognized = slices.Clone(check.XXX_unrecognized)
+	return &copy
+}
+
 func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 	if table == nil {
 		return nil
@@ -770,12 +805,8 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		newTable.Fkeys[idx] = DeepCopyFkey(fkey)
 	}
 
-	for idx, col := range table.Checks {
-		newTable.Checks[idx] = &plan.CheckDef{
-			Name:      col.Name,
-			Check:     DeepCopyExpr(col.Check),
-			OriginSql: col.OriginSql,
-		}
+	for idx, check := range table.Checks {
+		newTable.Checks[idx] = deepCopyCheckDef(check)
 	}
 
 	for idx, prop := range table.Props {
@@ -886,25 +917,55 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 			backgroundQueries[idx] = DeepCopyQuery(query)
 		}
 	}
+	var domains []*plan.LocalRuntimeFilterDomain
+	if qry.LocalRuntimeFilterDomains != nil {
+		domains = make([]*plan.LocalRuntimeFilterDomain, len(qry.LocalRuntimeFilterDomains))
+	}
+	for i, domain := range qry.LocalRuntimeFilterDomains {
+		if domain == nil {
+			continue
+		}
+		copy := &plan.LocalRuntimeFilterDomain{SourceScanNodeId: domain.SourceScanNodeId,
+			SourceColumnName: domain.SourceColumnName, KeyType: domain.KeyType}
+		if domain.Targets != nil {
+			copy.Targets = make([]*plan.LocalRuntimeFilterTarget, len(domain.Targets))
+		}
+		for j, target := range domain.Targets {
+			if target != nil {
+				copy.Targets[j] = &plan.LocalRuntimeFilterTarget{ScanNodeId: target.ScanNodeId, ColumnName: target.ColumnName, ProbeNdv: target.ProbeNdv}
+			}
+		}
+		domains[i] = copy
+	}
 	newQry := &plan.Query{
-		IntegerPrecision:         cloneIntegerPrecisionGraph(qry.IntegerPrecision),
-		StmtType:                 qry.StmtType,
-		Steps:                    slices.Clone(qry.Steps),
-		Nodes:                    make([]*plan.Node, len(qry.Nodes)),
-		Params:                   DeepCopyExprList(qry.Params),
-		Headings:                 slices.Clone(qry.Headings),
-		LoadTag:                  qry.LoadTag,
-		LoadWriteS3:              qry.LoadWriteS3,
-		BackgroundQueries:        backgroundQueries,
-		MaxDop:                   qry.MaxDop,
-		HasForeignKeyAction:      qry.HasForeignKeyAction,
-		HasReturning:             qry.HasReturning,
-		ReturningStep:            qry.ReturningStep,
-		ApplySqlSelectLimit:      qry.ApplySqlSelectLimit,
-		DetectSqls:               slices.Clone(qry.DetectSqls),
-		CatalogDependencies:      make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
-		ViewMetadataDependsOnUdf: qry.ViewMetadataDependsOnUdf,
-		Correlation:              DeepCopyCorrelation(qry.Correlation),
+		LocalRuntimeFilterDomains: domains,
+		IntegerPrecision:          cloneIntegerPrecisionGraph(qry.IntegerPrecision),
+		ExecutionDependentAccess:  qry.ExecutionDependentAccess,
+		HasTableRewrite:           qry.HasTableRewrite,
+		StmtType:                  qry.StmtType,
+		Steps:                     slices.Clone(qry.Steps),
+		Nodes:                     make([]*plan.Node, len(qry.Nodes)),
+		Params:                    DeepCopyExprList(qry.Params),
+		Headings:                  slices.Clone(qry.Headings),
+		LoadTag:                   qry.LoadTag,
+		LoadWriteS3:               qry.LoadWriteS3,
+		BackgroundQueries:         backgroundQueries,
+		MaxDop:                    qry.MaxDop,
+		HasForeignKeyAction:       qry.HasForeignKeyAction,
+		HasReturning:              qry.HasReturning,
+		ReturningStep:             qry.ReturningStep,
+		ApplySqlSelectLimit:       qry.ApplySqlSelectLimit,
+		DetectSqls:                slices.Clone(qry.DetectSqls),
+		CatalogDependencies:       make([]*plan.ObjectRef, len(qry.CatalogDependencies)),
+		ViewMetadataDependsOnUdf:  qry.ViewMetadataDependsOnUdf,
+		Correlation:               DeepCopyCorrelation(qry.Correlation),
+		RoutineDependencies:       make([]*plan.RoutinePlanDependency, len(qry.RoutineDependencies)),
+	}
+	if qry.EnumSetResultTypes != nil {
+		newQry.EnumSetResultTypes = make([]plan.Type, len(qry.EnumSetResultTypes))
+		for i := range qry.EnumSetResultTypes {
+			newQry.EnumSetResultTypes[i] = *DeepCopyType(&qry.EnumSetResultTypes[i])
+		}
 	}
 	for idx, node := range qry.Nodes {
 		newQry.Nodes[idx] = DeepCopyNode(node)
@@ -942,6 +1003,11 @@ func DeepCopyQuery(qry *plan.Query) *plan.Query {
 					Table: DeepCopyObjectRef(hint.Table), IndexName: hint.IndexName,
 				}
 			}
+		}
+	}
+	for idx, dependency := range qry.RoutineDependencies {
+		if dependency != nil {
+			newQry.RoutineDependencies[idx] = proto.Clone(dependency).(*plan.RoutinePlanDependency)
 		}
 	}
 	return newQry
@@ -1226,6 +1292,7 @@ func DeepCopyExpr(expr *Expr) *Expr {
 		Ndv:             expr.Ndv,
 		Selectivity:     expr.Selectivity,
 		PreparedNumeric: copyPreparedNumericMetadata(expr.PreparedNumeric),
+		CandidateFilter: expr.CandidateFilter,
 	}
 	// Positive AuxId values belong to later execution/zonemap numbering and
 	// intentionally remain reset across a semantic deep copy.  Prepared numeric
@@ -1245,6 +1312,7 @@ func DeepCopyExpr(expr *Expr) *Expr {
 			LiteralForm:               item.Lit.GetLiteralForm(),
 			StringSource:              item.Lit.GetStringSource(),
 			DecimalLiteralRequiresV82: item.Lit.GetDecimalLiteralRequiresV82(),
+			FloatConversionSource:     item.Lit.GetFloatConversionSource(),
 		}
 
 		switch c := item.Lit.Value.(type) {
@@ -1331,13 +1399,19 @@ func DeepCopyExpr(expr *Expr) *Expr {
 		for idx, arg := range item.F.Args {
 			newArgs[idx] = DeepCopyExpr(arg)
 		}
+		var routineCall *plan.RoutineCall
+		if item.F.RoutineCall != nil {
+			routineCall = proto.Clone(item.F.RoutineCall).(*plan.RoutineCall)
+		}
 		newExpr.Expr = &plan.Expr_F{
 			F: &plan.Function{
-				Func:               DeepCopyObjectRef(item.F.Func),
-				Args:               newArgs,
-				AggConfig:          bytes.Clone(item.F.AggConfig),
-				AggConfigType:      item.F.AggConfigType,
-				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
+				Func:                DeepCopyObjectRef(item.F.Func),
+				Args:                newArgs,
+				AggConfig:           bytes.Clone(item.F.AggConfig),
+				AggConfigType:       item.F.AggConfigType,
+				SyntaxExplicitCast:  item.F.SyntaxExplicitCast,
+				MysqlEnumConversion: item.F.MysqlEnumConversion,
+				RoutineCall:         routineCall,
 			},
 		}
 

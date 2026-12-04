@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -121,7 +121,7 @@ func TestMockCompilerContextDoesNotLeakInternalSQLExecutor(t *testing.T) {
 		// This is the same plan-building producer shape used by the frontend
 		// named-window regression, using syntax supported by this branch.
 		ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
-		queryPlan, err := BuildPlan(ctx, stmt, false)
+		queryPlan, err := BuildPlan(ctx, stmt, false, nil)
 		require.NoError(t, err)
 		require.NotNil(t, queryPlan.GetQuery())
 

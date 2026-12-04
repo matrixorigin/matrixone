@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -1449,7 +1450,7 @@ func TestReconcileIndexVisibilityRejectsMissingMetadata(t *testing.T) {
 	require.False(t, isSet, "incomplete metadata must not partially update the source definition")
 }
 
-func TestReconcileIndexVisibilityOverridesStaleMarker(t *testing.T) {
+func TestTableDefWithIndexVisibilityOverridesStaleMarkerOnCopy(t *testing.T) {
 	mock := NewMockOptimizer(false, nil)
 	proc := testutil.NewProc(t)
 	proc.ReplaceTopCtx(defines.AttachAccountId(context.Background(), catalog.System_Account))
@@ -1468,10 +1469,14 @@ func TestReconcileIndexVisibilityOverridesStaleMarker(t *testing.T) {
 	tableDef := &TableDef{Indexes: []*plan.IndexDef{{IndexName: "idx_visibility"}}}
 	catalog.SetIndexVisibility(tableDef.Indexes[0], true)
 
-	require.NoError(t, reconcileIndexVisibility(&mock.ctxt, 272464, tableDef, nil))
-	visible, isSet := catalog.GetIndexVisibility(tableDef.Indexes[0])
+	reconciled, err := TableDefWithIndexVisibility(&mock.ctxt, 272464, tableDef)
+	require.NoError(t, err)
+	visible, isSet := catalog.GetIndexVisibility(reconciled.Indexes[0])
 	require.True(t, isSet)
 	require.False(t, visible)
+	visible, isSet = catalog.GetIndexVisibility(tableDef.Indexes[0])
+	require.True(t, isSet)
+	require.True(t, visible)
 }
 
 func TestBuildShowCreateTableReconcilesLegacyIndexVisibility(t *testing.T) {
@@ -1757,7 +1762,7 @@ func buildSingleStmt(opt Optimizer, t *testing.T, sql string) (*Plan, error) {
 	}
 	// this sql always return single statement
 	context := opt.CurrentContext()
-	plan, err := BuildPlan(context, statements[0], false)
+	plan, err := BuildPlan(context, statements[0], false, nil)
 	if plan != nil {
 		testDeepCopy(plan)
 	}
@@ -2718,4 +2723,137 @@ func TestCheckChangeTypeCompatibleVectorDimension(t *testing.T) {
 
 	require.NoError(t, checkChangeTypeCompatible(ctx, vec(types.T_varchar, 10), vec(types.T_varchar, 20)),
 		"a non-vector same-type width change is unaffected")
+}
+
+func TestAlterBinaryConversionPreservesDeclaredCapacity(t *testing.T) {
+	databaseDefaultsProtocol(t, defines.MORPCVersion129)
+	for _, tc := range []struct {
+		source string
+		target types.T
+	}{
+		{"char(2)", types.T_binary},
+		{"varchar(2)", types.T_varbinary},
+		{"text", types.T_blob},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer(t)
+			definition, err := buildTestCreateTableStmt(mock, "create table capacity_source(v "+tc.source+")")
+			require.NoError(t, err)
+			original := mock.ctxt.tables["auto_incr_t"]
+			original.Cols[1].Typ = definition.Cols[0].Typ
+			original.DefaultCharset = definition.DefaultCharset
+			before, err := original.Marshal()
+			require.NoError(t, err)
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t CONVERT TO CHARACTER SET binary")
+			require.NoError(t, err)
+			copy := p.GetDdl().GetAlterTable().CopyTableDef
+			require.Equal(t, int32(tc.target), copy.Cols[1].Typ.Id)
+			require.Equal(t, original.Cols[1].Typ.Width, copy.Cols[1].Typ.Width)
+			require.Zero(t, copy.Cols[1].Typ.CollationVersion)
+			require.Equal(t, uint32(types.CharsetBinary), copy.DefaultCharset)
+			after, err := original.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+	for _, corrupt := range []func(*TableDef){
+		func(td *TableDef) { td.Cols[1].Typ.Charset = 4; td.Cols[1].Typ.CollationVersion = 1 },
+		func(td *TableDef) { td.KeyFormat = 1 },
+		func(td *TableDef) { td.Cols[1].Typ.Charset = 256 },
+	} {
+		mock := newAutoIncrementAlterOptimizer(t)
+		original := mock.ctxt.tables["auto_incr_t"]
+		original.Cols[1].Typ = Type{Id: int32(types.T_varchar), Width: 2}
+		corrupt(original)
+		before, err := original.Marshal()
+		require.NoError(t, err)
+		_, err = buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t CONVERT TO CHARACTER SET binary")
+		require.Error(t, err)
+		after, err := original.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, before, after, "rejected source metadata must remain unchanged")
+	}
+}
+
+func TestAlterBinaryConvertAlgorithm(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want plan.AlterTable_AlgorithmType
+	}{
+		{"ALTER TABLE t CONVERT TO CHARACTER SET binary", plan.AlterTable_COPY},
+		{"ALTER TABLE t DEFAULT CHARACTER SET binary", plan.AlterTable_INPLACE},
+		{"ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4", plan.AlterTable_COPY},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(context.Background(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			got, err := ResolveAlterTableAlgorithm(context.Background(), stmt.(*tree.AlterTable).Options, &TableDef{})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestAlterBinaryConversionUsesFinalCombinedSchema(t *testing.T) {
+	databaseDefaultsProtocol(t, defines.MORPCVersion129)
+	for _, clauses := range []string{
+		"ADD COLUMN extra VARCHAR(2) CHARACTER SET utf8mb4, CONVERT TO CHARACTER SET binary",
+		"ADD COLUMN (extra VARCHAR(2), extra2 VARCHAR(2)), CONVERT TO CHARACTER SET binary",
+		"CONVERT TO CHARACTER SET binary, ADD COLUMN (extra VARCHAR(2), extra2 VARCHAR(2))",
+		"CONVERT TO CHARACTER SET binary, ADD COLUMN extra VARCHAR(2) CHARACTER SET utf8mb4",
+		"MODIFY COLUMN v VARCHAR(2) CHARACTER SET utf8mb4, CONVERT TO CHARACTER SET binary",
+		"CONVERT TO CHARACTER SET binary, MODIFY COLUMN v VARCHAR(2) CHARACTER SET utf8mb4",
+		"CHANGE COLUMN v value_col VARCHAR(2) CHARACTER SET utf8mb4, CONVERT TO CHARACTER SET binary",
+		"CONVERT TO CHARACTER SET binary, CHANGE COLUMN v value_col VARCHAR(2) CHARACTER SET utf8mb4",
+	} {
+		t.Run(clauses, func(t *testing.T) {
+			mock := newAutoIncrementAlterOptimizer(t)
+			old := mock.ctxt.tables["auto_incr_t"]
+			old.Cols[1].Typ = Type{Id: int32(types.T_varchar), Width: 2, Charset: uint32(types.CharsetUTF8)}
+			before, err := old.Marshal()
+			require.NoError(t, err)
+			p, err := buildSingleStmt(mock, t, "ALTER TABLE constraint_test.auto_incr_t "+clauses)
+			require.NoError(t, err)
+			copy := p.GetDdl().GetAlterTable().CopyTableDef
+			for _, col := range copy.Cols {
+				if col.Name == "v" || col.Name == "extra" || col.Name == "extra2" || col.Name == "value_col" {
+					require.Equal(t, int32(types.T_varbinary), col.Typ.Id)
+					require.Equal(t, int32(2), col.Typ.Width)
+				}
+			}
+			require.Equal(t, uint32(types.CharsetBinary), copy.DefaultCharset)
+			after, err := old.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
+func TestAlterCopyPartitionKeyValuesUseBoundDottedIdentifier(t *testing.T) {
+	source := &TableDef{
+		Cols:          []*ColDef{{Name: "a.b"}, {Name: "b"}},
+		Name2ColIndex: map[string]int32{"a.b": 0, "b": 1},
+		Partition: &plan.Partition{PartitionDefs: []*plan.PartitionDef{{
+			Def: &Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "records.a.b", ColPos: 0}}},
+		}}},
+	}
+	copied := map[string]selectExpr{
+		"a.b": {sexprType: exprColumnName, sexprStr: "a.b"},
+		"b":   {sexprType: exprColumnName, sexprStr: "b"},
+	}
+	require.True(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+	copied["a.b"] = selectExpr{sexprType: exprConstValue, sexprStr: "1"}
+	require.False(t, alterCopyPartitionKeyValuesUnchanged(source, source, copied))
+}
+
+func TestSchemaEvolutionCopyClearsFeature(t *testing.T) {
+	table := &plan.TableDef{
+		Name: "t1", FeatureFlag: features.SchemaEvolved, Pkey: &plan.PrimaryKeyDef{},
+		Cols: []*plan.ColDef{{Name: "flag", OriginName: "flag", Typ: types.T_bool.ToType().PlanType(), Seqnum: 7}},
+	}
+	copied, err := buildCopyTableDef(t.Context(), table)
+	require.NoError(t, err)
+	require.False(t, features.IsSchemaEvolved(copied.FeatureFlag))
+	require.True(t, features.IsSchemaEvolved(table.FeatureFlag))
 }

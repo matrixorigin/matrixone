@@ -16,12 +16,12 @@ package tables
 
 import (
 	"context"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 type objectAppender struct {
@@ -48,7 +48,7 @@ func (appender *objectAppender) CheckFreeze() bool {
 	return appender.obj.frozen.Load()
 }
 
-func (appender *objectAppender) GetID() *common.ID {
+func (appender *objectAppender) GetID() *model.ID {
 	return appender.obj.meta.Load().AsCommonID()
 }
 
@@ -61,7 +61,7 @@ func (appender *objectAppender) Close() {
 }
 
 func (appender *objectAppender) PPString() string {
-	return appender.obj.PPString(common.PPL1, 0, "", 0)
+	return appender.obj.PPString(model.PPL1, 0, "", 0)
 }
 
 func (appender *objectAppender) IsSameColumns(other any) bool {
@@ -131,10 +131,14 @@ func (appender *objectAppender) ReserveAppend(offset, rows uint32) {
 	defer n.Unref()
 	appender.obj.appendMVCC.LockForAppend()
 	defer appender.obj.appendMVCC.UnlockForAppend()
-	n.MustMNode().ReserveRowsLocked(offset + rows)
+	// The rows are already allocated to this append: a reservation that
+	// cannot be materialized leaves the node inconsistent.
+	if err := n.MustMNode().ReserveRowsLocked(offset + rows); err != nil {
+		panic(err)
+	}
 }
 func (appender *objectAppender) ReplayAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	if from, err = appender.ApplyAppend(bat, txn); err != nil {
 		return
@@ -144,84 +148,79 @@ func (appender *objectAppender) ReplayAppend(
 	return
 }
 func (appender *objectAppender) ApplyAppend(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	txn txnif.AsyncTxn) (from int, err error) {
 	n := appender.obj.PinNode()
 	defer n.Unref()
 	node := n.MustMNode()
 	appender.obj.appendMVCC.LockForAppend()
 	defer appender.obj.appendMVCC.UnlockForAppend()
-	from, err = node.ApplyAppendLocked(bat)
+	if from, err = node.ApplyAppendLocked(bat, nil); err != nil {
+		return
+	}
 
-	schema := node.writeSchema
-	for _, colDef := range schema.ColDefs {
-		if colDef.IsPhyAddr() {
-			continue
-		}
-		if colDef.IsRealPrimary() && !schema.IsSecondaryIndexTable() {
-			if err = node.pkIndex.BatchUpsert(
-				bat.Vecs[colDef.Idx].GetDownstreamVector(), from); err != nil {
-				panic(err)
-			}
+	if key, _ := node.appendPrimaryKey(bat, node.writeSchema); key != nil {
+		if err = node.pkIndex.BatchUpsert(key, from); err != nil {
+			panic(err)
 		}
 	}
 	return
 }
 
 func (appender *objectAppender) ApplyAppendAt(
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	offset uint32,
-	txn txnif.AsyncTxn,
+	writeSchema any,
 ) (err error) {
 	n := appender.obj.PinNode()
 	defer n.Unref()
 	node := n.MustMNode()
 	appender.obj.appendMVCC.LockForAppend()
 	defer appender.obj.appendMVCC.UnlockForAppend()
-	schema := node.writeSchema
-	oldRows, _ := node.Rows()
-	for _, colDef := range schema.ColDefs {
-		if !colDef.IsRealPrimary() || schema.IsSecondaryIndexTable() {
-			continue
-		}
-		srcPos := slices.Index(bat.Attrs, colDef.Name)
-		if srcPos < 0 {
-			continue
-		}
-		// A replayed append may be the first payload for an object.  In that
-		// case the memory node has no data vectors yet, or this column has not
-		// been materialized.  There are no old rows to remove from the PK index
-		// in either case.
-		if oldRows == 0 || node.data == nil || colDef.Idx >= len(node.data.Vecs) || node.data.Vecs[colDef.Idx] == nil {
-			continue
-		}
-		oldVec := node.data.Vecs[colDef.Idx]
-		for row := 0; row < bat.Length() && int(offset)+row < int(oldRows); row++ {
-			physicalRow := int(offset) + row
-			if oldVec.IsNull(physicalRow) {
-				continue
-			}
-			if err = node.pkIndex.DeleteAt(oldVec.Get(physicalRow), uint32(physicalRow)); err != nil {
-				return err
-			}
-		}
+	source := node.writeSchema
+	if writeSchema != nil {
+		source = writeSchema.(*catalog.Schema)
 	}
-	if err = node.ApplyAppendAtLocked(bat, offset); err != nil {
+	var key *vector.Vector
+	if err = node.ApplyAppendAtLocked(bat, offset, source, func() error {
+		var pkIdx int
+		key, pkIdx = node.appendPrimaryKey(bat, source)
+		if key != nil {
+			return node.removeOverwrittenPKsLocked(key.Length(), offset, pkIdx)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	for _, colDef := range schema.ColDefs {
-		if colDef.IsPhyAddr() {
+	if key != nil {
+		if err = node.pkIndex.BatchUpsert(key, int(offset)); err != nil {
+			panic(err)
+		}
+	}
+	return nil
+}
+
+func (node *memoryNode) appendPrimaryKey(bat *batch.BatchWithDeletes, source *catalog.Schema) (*vector.Vector, int) {
+	schema := node.writeSchema
+	if !schema.HasPK() || schema.IsSecondaryIndexTable() {
+		return nil, 0
+	}
+	pk := schema.GetSingleSortKey()
+	if idx, ok := source.SeqnumMap[pk.SeqNum]; ok && pk.IsRealPrimary() && hasColumn(bat, idx) {
+		return bat.Vecs[idx], pk.Idx
+	}
+	return nil, 0
+}
+
+func (node *memoryNode) removeOverwrittenPKsLocked(rows int, offset uint32, pkIdx int) error {
+	oldVec := node.data.Vecs[pkIdx]
+	end := min(int(offset)+rows, oldVec.Length())
+	for row := int(offset); row < end; row++ {
+		if oldVec.IsNull(uint64(row)) {
 			continue
 		}
-		if colDef.IsRealPrimary() && !schema.IsSecondaryIndexTable() {
-			srcPos := slices.Index(bat.Attrs, colDef.Name)
-			if srcPos < 0 {
-				continue
-			}
-			if err = node.pkIndex.BatchUpsert(
-				bat.Vecs[srcPos].GetDownstreamVector(), int(offset)); err != nil {
-				panic(err)
-			}
+		if err := node.pkIndex.DeleteAt(oldVec.GetValue(row), uint32(row)); err != nil {
+			return err
 		}
 	}
 	return nil

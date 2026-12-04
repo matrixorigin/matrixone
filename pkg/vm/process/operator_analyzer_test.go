@@ -18,7 +18,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -71,6 +74,7 @@ func TestOperatorStatsCloneForExportDetachesMutableReferences(t *testing.T) {
 
 	var nilStats *OperatorStats
 	require.Nil(t, nilStats.CloneForExport())
+	require.Nil(t, (&OperatorStats{}).CloneForExport().startupResource)
 }
 
 func TestOperatorStatsResourceDelta(t *testing.T) {
@@ -915,6 +919,48 @@ func TestOperatorAnalyzerAggregatesCountersAndStats(t *testing.T) {
 	require.Zero(t, stats.MemorySize)
 	require.Zero(t, stats.S3List)
 	require.Zero(t, stats.GetMetricByKey(OpScanTime))
+}
+
+// Recursive-CTE round and end markers carry a placeholder row that every
+// consumer discards; they are control messages, not input or output rows.
+func TestOperatorAnalyzerExcludesRecursiveMarkersFromRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	newBatch := func(rows int) *batch.Batch {
+		bat := batch.NewWithSize(1)
+		bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), mp))
+		for i := 0; i < rows; i++ {
+			require.NoError(t, vector.AppendFixed(bat.GetVector(0), int64(i), false, mp))
+		}
+		bat.SetRowCount(rows)
+		return bat
+	}
+	data := newBatch(3)
+	round := newBatch(1)
+	round.SetLast()
+	end := newBatch(1)
+	end.SetEnd()
+	defer func() {
+		for _, bat := range []*batch.Batch{data, round, end} {
+			bat.Clean(mp)
+		}
+	}()
+	// A marker is not empty, so emptiness cannot be what excludes it.
+	require.False(t, round.IsEmpty())
+	require.False(t, end.IsEmpty())
+	require.Positive(t, data.Size())
+	require.Positive(t, round.Size())
+
+	analyzer := NewAnalyzer(1, true, true, "dispatch")
+	for _, bat := range []*batch.Batch{data, round, data, end, nil} {
+		analyzer.Input(bat)
+		analyzer.Output(bat)
+	}
+
+	stats := analyzer.GetOpStats()
+	require.Equal(t, int64(6), stats.InputRows)
+	require.Equal(t, int64(6), stats.OutputRows)
+	require.Equal(t, 2*int64(data.Size()), stats.InputSize)
+	require.Equal(t, 2*int64(data.Size()), stats.OutputSize)
 }
 
 func TestOperatorStatsExtraStats(t *testing.T) {

@@ -84,15 +84,55 @@ func TestCheckConstraintNamespace(t *testing.T) {
 		}
 		const database = "check_namespace_review"
 		exec(t, "create database "+database)
-		exec(t, "use "+database)
 		defer func() {
-			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cleanupCancel()
-			_, err := db.ExecContext(cleanupCtx, "drop snapshot if exists check_namespace_legacy")
-			require.NoError(t, err)
-			_, err = db.ExecContext(cleanupCtx, "drop database if exists "+database)
-			require.NoError(t, err)
+			for _, statement := range []string{"drop snapshot if exists check_namespace_legacy", "drop database if exists " + database} {
+				cleanup, stop := context.WithTimeout(context.Background(), time.Minute)
+				_, err := db.ExecContext(cleanup, statement)
+				stop()
+				if err != nil {
+					t.Errorf("cleanup %s: %v", statement, err)
+					return // Preserve the snapshot-before-database cleanup dependency.
+				}
+			}
 		}()
+		exec(t, "use "+database)
+		// A restored allocator row may have no live lazy-GC owner. CHECK
+		// namespace admission must not depend on unrelated orphan reclamation.
+		legacyAllocatorColumn := "check_namespace_" + uuid.NewString()
+		legacyAllocatorKey := "table_id=18446744073709551591 and col_name='" + legacyAllocatorColumn + "'"
+		count(t, "select count(*) from mo_catalog.mo_tables where rel_id=18446744073709551591", 0)
+		count(t, "select count(*) from mo_catalog.mo_increment_columns where "+legacyAllocatorKey, 0)
+		catalogExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		inserted := false
+		defer func() {
+			if inserted {
+				verify, stopVerify := context.WithTimeout(context.Background(), 30*time.Second)
+				var remaining int
+				if err := conn.QueryRowContext(verify, "select count(*) from mo_catalog.mo_increment_columns where "+legacyAllocatorKey).Scan(&remaining); err != nil {
+					t.Errorf("verify historical allocator fixture: %v", err)
+				} else if remaining != 1 {
+					t.Errorf("historical allocator fixture disappeared: remaining=%d", remaining)
+				}
+				stopVerify()
+			}
+			// INSERT may have taken effect even when its response failed.
+			cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+			defer stop()
+			res, err := catalogExec.Exec(defines.AttachAccountId(cleanup, 0),
+				"delete from mo_catalog.mo_increment_columns where "+legacyAllocatorKey,
+				executor.Options{}.WithWaitCommittedLogApplied())
+			if err != nil {
+				t.Errorf("clean historical allocator fixture: %v", err)
+			} else {
+				res.Close()
+			}
+		}()
+		seed, err := catalogExec.Exec(defines.AttachAccountId(ctx, 0),
+			"insert into mo_catalog.mo_increment_columns(table_id,col_name,col_index,offset,step) values(18446744073709551591,'"+legacyAllocatorColumn+"',0,0,1)",
+			executor.Options{}.WithWaitCommittedLogApplied())
+		require.NoError(t, err)
+		seed.Close()
+		inserted = true
 
 		t.Run("legacy SQL-only owners reject new claims", func(t *testing.T) {
 			defer func() {
@@ -274,9 +314,9 @@ func TestCheckConstraintNamespace(t *testing.T) {
 		t.Run("repeatable read preserves check authoring", func(t *testing.T) {
 			exec(t, "set session transaction_isolation='REPEATABLE-READ'")
 			defer exec(t, "set session transaction_isolation='READ-COMMITTED'")
-			// Drain known fixture cleanup once. Later unrelated commits remain
-			// legal; only a new autocommit transaction can recover their SI abort.
-			waitForCheckNamespaceCatalogCleanup(t, ctx, conn)
+			// Synchronize prior commits. Unrelated lazy allocator GC is not
+			// a CHECK namespace barrier; fresh SI execution handles stale reads.
+			syncCheckNamespaceCatalog(t, ctx, conn)
 			execSI := func(statement string) {
 				t.Helper()
 				require.NoError(t, execFreshSI(t, statement), statement)
@@ -393,7 +433,8 @@ func TestCheckConstraintNamespace(t *testing.T) {
 				var serverError *mysql.MySQLError
 				require.ErrorAs(t, initialErr, &serverError)
 				require.EqualValues(t, 20619, serverError.Number)
-				require.Equal(t, "w-w conflict: tableID: 2, catalog namespace snapshot is stale", serverError.Message)
+				require.Contains(t, serverError.Message, "w-w conflict: tableID: 2, catalog namespace snapshot is stale (snapshot=")
+				require.Contains(t, serverError.Message, "grant="+grant.Timestamp.DebugString())
 				require.GreaterOrEqual(t, attempts, 2)
 				require.NotEmpty(t, replacement)
 				require.NotEqual(t, original, replacement, "recovery must create a new autocommit transaction")
@@ -416,7 +457,7 @@ func TestCheckConstraintNamespace(t *testing.T) {
 			barrier := svc.GetEngine().(interface {
 				AcquireLogtailReadBarrier(context.Context) (timestamp.Timestamp, error)
 			})
-			waitForCheckNamespaceCatalogCleanup(t, ctx, conn)
+			syncCheckNamespaceCatalog(t, ctx, conn)
 			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
 			require.NoError(t, err)
 			if !moruntime.InTesting(cn.ServiceID()) {
@@ -467,6 +508,8 @@ func TestCheckConstraintNamespace(t *testing.T) {
 			require.ErrorAs(t, err, &conflict)
 			require.Equal(t, moerr.ErrTxnWWConflict, conflict.ErrorCode())
 			require.ErrorContains(t, err, "catalog namespace snapshot is stale")
+			require.ErrorContains(t, err, "snapshot="+originalSnapshot.DebugString())
+			require.ErrorContains(t, err, "grant=")
 			grantsMu.Lock()
 			observed := append([]lock.Result(nil), grants...)
 			grantsMu.Unlock()
@@ -596,7 +639,7 @@ func checkConcurrentConstraintClaim(t *testing.T, parent context.Context, owner 
 		exec(owner, "drop table if exists "+table)
 	}
 	if isolation == "REPEATABLE-READ" {
-		waitForCheckNamespaceCatalogCleanup(t, ctx, owner)
+		syncCheckNamespaceCatalog(t, ctx, owner)
 	}
 	exec(owner, "begin")
 	defer func() {
@@ -709,37 +752,12 @@ func checkConcurrentConstraintClaim(t *testing.T, parent context.Context, owner 
 	}
 }
 
-// waitForCheckNamespaceCatalogCleanup drains visible orphan allocator rows
-// from earlier fixture DROP/COPY statements. Neither this observation nor
-// SYNCCOMMIT excludes later/in-flight commits from a fresh SI execution.
-func waitForCheckNamespaceCatalogCleanup(t *testing.T, ctx context.Context, conn *sql.Conn) {
+// syncCheckNamespaceCatalog makes already committed fixture DDL visible.
+// Neither this fence nor allocator cleanup excludes future catalog commits.
+func syncCheckNamespaceCatalog(t *testing.T, ctx context.Context, conn *sql.Conn) {
 	t.Helper()
-	syncCommit := func() {
-		t.Helper()
-		_, err := conn.ExecContext(ctx, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
-		require.NoError(t, err)
-	}
-	syncCommit()
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		var pending int
-		// Allocator rows use physical rel_id. COPY may retain an old logical
-		// ID, which must not make its dropped physical allocator look live.
-		err := conn.QueryRowContext(waitCtx, "select count(*) from mo_catalog.mo_increment_columns i left join mo_catalog.mo_tables t on i.table_id=t.rel_id where t.rel_id is null").Scan(&pending)
-		require.NoError(t, err)
-		if pending == 0 {
-			break
-		}
-		select {
-		case <-waitCtx.Done():
-			t.Fatalf("auto-increment cleanup still has %d orphan rows: %v", pending, waitCtx.Err())
-		case <-tick.C:
-		}
-	}
-	syncCommit()
+	_, err := conn.ExecContext(ctx, "select mo_ctl('cn', 'SYNCCOMMIT', '')")
+	require.NoError(t, err)
 }
 
 // execCheckNamespaceSI is only for positive RR autocommit DDL assertions: no
@@ -770,7 +788,9 @@ func execCheckNamespaceSI(parent context.Context, exec func(context.Context, str
 			return attempts, stopped(err)
 		}
 		var serverError *mysql.MySQLError
-		if !errors.As(err, &serverError) || serverError.Number != 20619 || serverError.Message != "w-w conflict: tableID: 2, catalog namespace snapshot is stale" {
+		const namespaceAbort = "w-w conflict: tableID: 2, catalog namespace snapshot is stale"
+		if !errors.As(err, &serverError) || serverError.Number != 20619 ||
+			(serverError.Message != namespaceAbort && !strings.HasPrefix(serverError.Message, namespaceAbort+" (snapshot=")) {
 			return attempts, err
 		}
 		lastConflict = err
@@ -782,7 +802,7 @@ func TestCheckNamespaceSIRecoveryControl(t *testing.T) {
 	const syncSQL = "select mo_ctl('cn', 'SYNCCOMMIT', '')"
 	conflict := &mysql.MySQLError{Number: 20619, Message: "w-w conflict: tableID: 2, catalog namespace snapshot is stale"}
 	t.Run("only exact namespace abort is recoverable", func(t *testing.T) {
-		for _, terminal := range []error{nil, errors.New("connection failure"), &mysql.MySQLError{Number: 3822, Message: "duplicate name"}, &mysql.MySQLError{Number: 3819, Message: "check violation"}, &mysql.MySQLError{Number: 20619, Message: "other write conflict"}, &mysql.MySQLError{Number: 20619, Message: "w-w conflict: tableID: 3, catalog namespace snapshot is stale"}} {
+		for _, terminal := range []error{nil, errors.New("connection failure"), &mysql.MySQLError{Number: 3822, Message: "duplicate name"}, &mysql.MySQLError{Number: 3819, Message: "check violation"}, &mysql.MySQLError{Number: 20619, Message: "other write conflict"}, &mysql.MySQLError{Number: 20619, Message: "w-w conflict: tableID: 3, catalog namespace snapshot is stale"}, &mysql.MySQLError{Number: 20619, Message: "w-w conflict: tableID: 3, catalog namespace snapshot is stale (snapshot=1-0, grant=2-0)"}, &mysql.MySQLError{Number: 20619, Message: conflict.Message + " extra"}, &mysql.MySQLError{Number: 20619, Message: conflict.Message + " (other=1)"}} {
 			calls := 0
 			attempts, err := execCheckNamespaceSI(t.Context(), func(_ context.Context, q string) error {
 				calls++
@@ -797,25 +817,33 @@ func TestCheckNamespaceSIRecoveryControl(t *testing.T) {
 			require.Equal(t, terminal, err)
 		}
 	})
-	t.Run("recover then preserve terminal result", func(t *testing.T) {
-		var calls []string
-		ddl := 0
-		terminal := &mysql.MySQLError{Number: 3822}
-		attempts, err := execCheckNamespaceSI(t.Context(), func(_ context.Context, q string) error {
-			calls = append(calls, q)
-			if q == syncSQL {
-				return nil
-			}
-			ddl++
-			if ddl == 1 {
-				return fmt.Errorf("wrapped: %w", conflict)
-			}
-			return terminal
-		}, statement)
-		require.Equal(t, 2, attempts)
-		require.Same(t, terminal, err)
-		require.Equal(t, []string{syncSQL, statement, syncSQL, statement}, calls)
-	})
+	for _, recoverable := range []struct {
+		name string
+		err  error
+	}{
+		{"legacy", conflict},
+		{"diagnostic", &mysql.MySQLError{Number: 20619, Message: conflict.Message + " (snapshot=1-0, grant=2-0, lock-service=\"cn\", binding-version=1, group=0, has-conflict=false, has-prev-commit=false)"}},
+	} {
+		t.Run("recover then preserve terminal result/"+recoverable.name, func(t *testing.T) {
+			var calls []string
+			ddl := 0
+			terminal := &mysql.MySQLError{Number: 3822}
+			attempts, err := execCheckNamespaceSI(t.Context(), func(_ context.Context, q string) error {
+				calls = append(calls, q)
+				if q == syncSQL {
+					return nil
+				}
+				ddl++
+				if ddl == 1 {
+					return fmt.Errorf("wrapped: %w", recoverable.err)
+				}
+				return terminal
+			}, statement)
+			require.Equal(t, 2, attempts)
+			require.Same(t, terminal, err)
+			require.Equal(t, []string{syncSQL, statement, syncSQL, statement}, calls)
+		})
+	}
 	t.Run("synchronization failure stops before DDL", func(t *testing.T) {
 		failure := errors.New("sync failed")
 		calls := 0

@@ -19,13 +19,13 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -47,9 +46,11 @@ const (
 )
 
 type CNS3Writer struct {
-	sinker              *ioutil.Sinker
-	isTombstone         bool
-	blockInfoBat        *batch.Batch
+	sinker       *ioutil.Sinker
+	isTombstone  bool
+	blockInfoBat *batch.Batch
+	// blockInfoMP is the pool blockInfoBat was created with.
+	blockInfoMP         *mpool.MPool
 	memorySizeThreshold int
 }
 
@@ -71,7 +72,7 @@ func (w *CNS3Writer) String() string {
 		w.isTombstone,
 		flushOnSync,
 		len(flushOnSyncBatches),
-		common.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
+		batch.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
 	)
 
 	return buf.String()
@@ -120,6 +121,7 @@ func newCNS3TombstoneWriter(
 
 	opts = append(opts, ioutil.WithMemorySizeThreshold(memoryThreshold))
 	opts = append(opts, ioutil.WithTailSizeCap(0))
+	opts = append(opts, ioutil.WithBoundedRuns())
 	if policy := chunkedColumnPolicyForService(serviceID); policy != nil {
 		opts = append(opts, ioutil.WithChunkedColumnPolicy(policy))
 	}
@@ -132,7 +134,7 @@ func newCNS3TombstoneWriter(
 		opts...,
 	)
 
-	writer.ResetBlockInfoBat()
+	writer.ResetBlockInfoBat(mp)
 
 	return writer
 }
@@ -253,7 +255,9 @@ func newCNS3DataWriter(
 
 	sinkerOpts = append(sinkerOpts, ioutil.WithMemorySizeThreshold(memoryThreshold))
 	sinkerOpts = append(sinkerOpts, ioutil.WithTailSizeCap(0))
-	sinkerOpts = append(sinkerOpts, ioutil.WithOffHeap())
+	if !flushOnSync {
+		sinkerOpts = append(sinkerOpts, ioutil.WithBoundedRuns())
+	}
 	if policy := chunkedColumnPolicyForService(serviceID); policy != nil {
 		sinkerOpts = append(sinkerOpts, ioutil.WithChunkedColumnPolicy(policy))
 	}
@@ -267,7 +271,7 @@ func newCNS3DataWriter(
 		sinkerOpts...,
 	)
 
-	writer.ResetBlockInfoBat()
+	writer.ResetBlockInfoBat(mp)
 
 	return writer
 }
@@ -291,12 +295,65 @@ func (w *CNS3Writer) Write(ctx context.Context, bat *batch.Batch) error {
 	return w.sinker.Write(ctx, bat)
 }
 
+// TakeStagedBatches transfers the not-yet-persisted tail to the caller. The
+// batches keep the writer's pool; the caller must release them with that pool.
+// If the tail exceeds maxBytes, it stays with the writer for normal Sync.
+// Objects already spilled remain owned by this writer and are returned by Sync.
+func (w *CNS3Writer) TakeStagedBatches(maxBytes int) []*batch.Batch {
+	if w.sinker.StagedSize() > maxBytes {
+		return nil
+	}
+	return w.sinker.TakeStagedBatches()
+}
+
 func (w *CNS3Writer) MemorySizeThreshold() int {
 	return w.memorySizeThreshold
 }
 
 func (w *CNS3Writer) WriteOwned(ctx context.Context, bat *batch.Batch) (bool, error) {
 	return w.sinker.WriteOwned(ctx, bat)
+}
+
+// PendingUnpublishedRuns returns the known pre-Sync object names.
+func (w *CNS3Writer) PendingUnpublishedRuns() []string {
+	return w.sinker.PendingUnpublishedRuns()
+}
+
+// RetryUnpublishedRuns abandons the current generation and retries deletion.
+func (w *CNS3Writer) RetryUnpublishedRuns(ctx context.Context) ([]string, error) {
+	return w.sinker.RetryUnpublishedRuns(ctx)
+}
+
+// CleanupUnpublished is the synchronous teardown path. It may outlive
+// cancellation, but never extends the operation's original deadline.
+func (w *CNS3Writer) CleanupUnpublished(ctx context.Context) error {
+	deadline := time.Now().Add(10 * time.Second)
+	if original, ok := ctx.Deadline(); ok && original.Before(deadline) {
+		deadline = original
+	}
+	cleanupCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
+	files, err := w.RetryUnpublishedRuns(cleanupCtx)
+	if err != nil {
+		logutil.Errorf("failed to clean up unpublished CN spill objects %v: %v", files, err)
+	}
+	return err
+}
+
+// CloseWithCleanup releases a terminal writer, preserving the operation error.
+func (w *CNS3Writer) CloseWithCleanup(ctx context.Context, primary error) error {
+	var cleanupErr error
+	if !w.WorkspaceOwnsCleanup() {
+		cleanupErr = w.CleanupUnpublished(ctx)
+	}
+	closeErr := w.Close()
+	if primary != nil {
+		return primary
+	}
+	if cleanupErr != nil {
+		return cleanupErr
+	}
+	return closeErr
 }
 
 func (w *CNS3Writer) Sync(ctx context.Context) (stats []objectio.ObjectStats, err error) {
@@ -308,19 +365,19 @@ func (w *CNS3Writer) Sync(ctx context.Context) (stats []objectio.ObjectStats, er
 	return
 }
 
-func (w *CNS3Writer) SyncAndFillBlockInfoBat(ctx context.Context) (*batch.Batch, error) {
+func (w *CNS3Writer) SyncAndFillBlockInfoBat(ctx context.Context, mp *mpool.MPool) (*batch.Batch, error) {
 	stats, _, err := w.sinker.SyncAndTakeResults(ctx)
 	if err != nil {
 		return nil, err
 	}
 
-	w.ResetBlockInfoBat()
+	w.ResetBlockInfoBat(mp)
 	if len(stats) == 0 {
 		return w.blockInfoBat, nil
 	}
 
 	if err = ExpandObjectStatsToBatch(
-		w.sinker.GetMPool(),
+		w.blockInfoMP,
 		w.isTombstone,
 		w.blockInfoBat,
 		true,
@@ -333,21 +390,17 @@ func (w *CNS3Writer) SyncAndFillBlockInfoBat(ctx context.Context) (*batch.Batch,
 }
 
 func (w *CNS3Writer) Close() (err error) {
-	var mp *mpool.MPool
 	if w.sinker != nil {
-		mp = w.sinker.GetMPool()
-		if err = w.sinker.Close(); err != nil {
-			return
-		}
+		err = w.sinker.Close()
 		w.sinker = nil
 	}
 
 	if w.blockInfoBat != nil {
-		w.blockInfoBat.Clean(mp)
-		w.blockInfoBat = nil
+		w.blockInfoBat.Clean(w.blockInfoMP)
+		w.blockInfoBat, w.blockInfoMP = nil, nil
 	}
 
-	return nil
+	return err
 }
 
 // DeletePersisted deletes every object this writer has persisted, or may
@@ -382,6 +435,21 @@ func (w *CNS3Writer) PersistedNames() []string {
 	return w.sinker.PersistedNames()
 }
 
+// AbandonAndRetainableNames cancels abandoned work before taking its snapshot.
+func (w *CNS3Writer) AbandonAndRetainableNames() []string {
+	if w == nil || w.sinker == nil {
+		return nil
+	}
+	return w.sinker.AbandonAndRetainableNames()
+}
+
+// CancelPending cancels a writer without waiting for its asynchronous jobs.
+func (w *CNS3Writer) CancelPending() {
+	if w != nil && w.sinker != nil {
+		w.sinker.CancelPending()
+	}
+}
+
 // HasUncommittedCapacityHook reports whether a capacity hook guards this
 // writer's persistence — the assertion point of the writer-binding
 // regressions: a direct-S3 writer bound to its workspace's admission
@@ -393,6 +461,11 @@ func (w *CNS3Writer) HasUncommittedCapacityHook() bool {
 		return false
 	}
 	return w.sinker.HasUncommittedCapacityHook()
+}
+
+// WorkspaceOwnsCleanup reports whether the transaction owns unpublished names.
+func (w *CNS3Writer) WorkspaceOwnsCleanup() bool {
+	return w != nil && w.sinker != nil && w.sinker.WorkspaceOwnsCleanup()
 }
 
 // WorkspaceSinkerCapacityOption resolves the transaction workspace's
@@ -438,11 +511,10 @@ func (w *CNS3Writer) RebindWorkspaceSinkerCapacity(proc *process.Process) {
 	if w == nil || w.sinker == nil {
 		return
 	}
+	w.ClearWorkspaceSinkerCapacity()
 	if opt := WorkspaceSinkerCapacityOption(proc); opt != nil {
 		opt(w.sinker)
-		return
 	}
-	w.sinker.RebindUncommittedCapacityHook(nil)
 }
 
 // ClearWorkspaceSinkerCapacity drops this persistent writer's
@@ -464,6 +536,7 @@ func (w *CNS3Writer) ClearWorkspaceSinkerCapacity() {
 		return
 	}
 	w.sinker.RebindUncommittedCapacityHook(nil)
+	w.sinker.ClearWorkspaceOwnedCleanup()
 }
 
 // Reset discards any buffered or staged data accumulated since the last
@@ -529,14 +602,14 @@ func ExpandObjectStatsToBatch(
 	return nil
 }
 
-func (w *CNS3Writer) FillBlockInfoBat() (*batch.Batch, error) {
+func (w *CNS3Writer) FillBlockInfoBat(mp *mpool.MPool) (*batch.Batch, error) {
 
-	w.ResetBlockInfoBat()
+	w.ResetBlockInfoBat(mp)
 
 	result, _ := w.sinker.GetResult()
 
 	if err := ExpandObjectStatsToBatch(
-		w.sinker.GetMPool(),
+		w.blockInfoMP,
 		w.isTombstone,
 		w.blockInfoBat,
 		true,
@@ -548,8 +621,29 @@ func (w *CNS3Writer) FillBlockInfoBat() (*batch.Batch, error) {
 	return w.blockInfoBat, nil
 }
 
+// Column names of the batches AllocCNS3ResultBat builds, for data and for
+// tombstone objects. They travel beside the batch to Relation.Write.
+// Shared; do not modify.
+var (
+	CNS3ResultAttrs          = []string{catalog.BlockMeta_BlockInfo, catalog.ObjectMeta_ObjectStats}
+	CNS3TombstoneResultAttrs = []string{catalog.ObjectMeta_ObjectStats}
+	// DeleteRowsAttrs names a row-delete batch (rowid, pk).
+	DeleteRowsAttrs = []string{catalog.Row_ID, "pk"}
+)
+
+// RelayedDeleteAttrs names a delete batch decoded from a relay blob. Its
+// producer wrote either a row-delete batch (leading rowid column) or a
+// tombstone object-stats batch; the layout tells which.
+func RelayedDeleteAttrs(bat *batch.Batch) []string {
+	if len(bat.Vecs) > 0 && bat.Vecs[0].GetType().Oid == types.T_Rowid {
+		return DeleteRowsAttrs
+	}
+	return CNS3TombstoneResultAttrs
+}
+
 func AllocCNS3ResultBat(
 	isTombstone bool,
+	mp *mpool.MPool,
 ) *batch.Batch {
 
 	var (
@@ -560,30 +654,35 @@ func AllocCNS3ResultBat(
 	)
 
 	if !isTombstone {
-		attrs = []string{catalog.BlockMeta_BlockInfo, catalog.ObjectMeta_ObjectStats}
+		attrs = CNS3ResultAttrs
 		attrTypes = []types.Type{types.T_text.ToType(), types.T_binary.ToType()}
 	} else {
-		attrs = []string{catalog.ObjectMeta_ObjectStats}
+		attrs = CNS3TombstoneResultAttrs
 		attrTypes = []types.Type{types.T_binary.ToType()}
 	}
 
 	blockInfoBat = batch.NewWithSize(len(attrs))
-	blockInfoBat.Attrs = attrs
 
 	for i := range attrs {
-		blockInfoBat.Vecs[i] = vector.NewVec(attrTypes[i])
+		blockInfoBat.Vecs[i] = vector.NewVec(attrTypes[i], mp)
 	}
 
 	return blockInfoBat
 }
 
-func (w *CNS3Writer) ResetBlockInfoBat() {
-
-	if w.blockInfoBat != nil {
+// ResetBlockInfoBat prepares an empty block-info batch of mp. A batch kept
+// from an earlier call with another pool is replaced, since the caller fills
+// it through mp.
+func (w *CNS3Writer) ResetBlockInfoBat(mp *mpool.MPool) {
+	if w.blockInfoBat != nil && w.blockInfoMP == mp {
 		w.blockInfoBat.CleanOnlyData()
-	} else {
-		w.blockInfoBat = AllocCNS3ResultBat(w.isTombstone)
+		return
 	}
+	if w.blockInfoBat != nil {
+		w.blockInfoBat.Clean(w.blockInfoMP)
+	}
+	w.blockInfoBat = AllocCNS3ResultBat(w.isTombstone, mp)
+	w.blockInfoMP = mp
 }
 
 // reference to pkg/sql/colexec/order/order.go logic
@@ -597,19 +696,16 @@ func SortByKey(
 
 	hasNull := false
 	// Not-Null Check, notice that cluster by support null value
-	if nulls.Any(bat.Vecs[sortIndex].GetNulls()) {
+	if bat.Vecs[sortIndex].GetNulls().Any() {
 		hasNull = true
 		if !allow_null {
 			return moerr.NewConstraintViolationf(proc.Ctx,
-				"sort key can not be null, sortIndex = %d, sortCol = %s",
-				sortIndex, bat.Attrs[sortIndex])
+				"sort key can not be null, sortIndex = %d",
+				sortIndex)
 		}
 	}
 	rowCount := int64(bat.RowCount())
-	sels := vector.GetSels()
-	defer func() {
-		vector.PutSels(sels)
-	}()
+	var sels []int64
 	for i := int64(0); i < rowCount; i++ {
 		sels = append(sels, i)
 	}
@@ -629,7 +725,7 @@ func SortByKey(
 		}
 	}
 	if needSort {
-		return bat.Shuffle(sels, m)
+		return bat.Permute(sels, m)
 	}
 	return nil
 }

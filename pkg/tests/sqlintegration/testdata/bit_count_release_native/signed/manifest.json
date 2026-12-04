@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "negated",
+  "create_sql": "CREATE TABLE negated (id INT PRIMARY KEY, d DOUBLE, f FLOAT,\n        b BIGINT AS (BIT_COUNT(CAST(-d AS DOUBLE))) STORED,\n        p BIGINT AS (BIT_COUNT(CAST(+d AS DOUBLE))) STORED,\n        fb BIGINT AS (BIT_COUNT(CAST(-f AS FLOAT))) VIRTUAL)",
+  "schema_hash": "4e61cd317db112a19a436ef377007ddc212f4a16b837aaa231ea66f5d415b274",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "negated",
+      "schema_hash": "4e61cd317db112a19a436ef377007ddc212f4a16b837aaa231ea66f5d415b274",
+      "objects": [
+        {
+          "name": "01a23798-7f58-72fd-8d18-8b16a146bb0d_00000",
+          "stats": "AaI3mH9Ycv2NGIsWoUa7DQAAMDFhMjM3OTgtN2Y1OC03MmZkLThkMTgtOGIxNmExNDZiYjBkXzAwMDAwATwDAADyAQAAFwkAAAYAAAABAAAAAQAAAAAAAAAVAAAAAAAAAAAAAAAAAAAAAAAAAAAABAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/Fm4FAACpDgAAAg==",
+          "tombstone": false,
+          "size": 1390,
+          "sha256": "e9f5cce95d9fb53a240bee321922f1f5967c7e834f0475a47a9eb21192501fe3",
+          "fixture_path": "objects/01a23798-7f58-72fd-8d18-8b16a146bb0d_00000"
+        }
+      ]
+    }
+  ]
+}

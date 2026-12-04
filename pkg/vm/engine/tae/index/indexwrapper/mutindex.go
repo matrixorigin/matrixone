@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -112,7 +111,7 @@ func (idx *MutIndex) ForeachRowsByKeys(
 		}
 		return nil
 	}
-	return containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil)
+	return vector.ForeachRaw(keys, 0, keys.Length(), op)
 }
 
 func (idx *MutIndex) String() string {
@@ -171,7 +170,7 @@ func (idx *MutIndex) BatchDedup(
 		}
 		return nil
 	}
-	if err = containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil); err != nil {
+	if err = vector.ForeachRaw(keys, 0, keys.Length(), op); err != nil {
 		if moerr.IsMoErrCode(err, moerr.OkExpectedDup) || moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict) {
 			return
 		} else {
@@ -248,10 +247,9 @@ func (idx *MutIndex) GetDuplicatedRows(
 			return nil
 		}
 		rowID := objectio.NewRowid(blkID, maxRow)
-		containers.UpdateValue(rowIDs, uint32(offset), rowID, false, mp)
-		return nil
+		return vector.UpdateFixedAt(rowIDs, offset, rowID)
 	}
-	if err = containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil); err != nil {
+	if err = vector.ForeachRaw(keys, 0, keys.Length(), op); err != nil {
 		return
 	}
 	return
@@ -263,7 +261,7 @@ func (idx *MutIndex) Contains(
 	keysZM index.ZM,
 	blkID *types.Blockid,
 	skipFn func(row uint32) error,
-	mp *mpool.MPool,
+	_ *mpool.MPool,
 ) (err error) {
 	if keysZM.Valid() {
 		if exist := idx.zonemap.FastIntersect(keysZM); !exist {
@@ -296,12 +294,11 @@ func (idx *MutIndex) Contains(
 			if err != nil {
 				return err
 			}
-			containers.UpdateValue(keys, uint32(offset), nil, true, mp)
-			return nil
+			return keys.TrySetNull(uint64(offset))
 		}
 		return nil
 	}
-	if err = containers.ForeachWindowBytes(keys, 0, keys.Length(), op, nil); err != nil {
+	if err = vector.ForeachRaw(keys, 0, keys.Length(), op); err != nil {
 		return err
 	}
 	return

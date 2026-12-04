@@ -84,6 +84,7 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 	if n.NodeType == plan.Node_FUNCTION_SCAN {
 		return func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 			op := constructTableFunction(n, nil)
+			c.attachIndexMaintenance(n, op)
 			op.SetAnalyzeControl(int(n.NodeId), false)
 			for _, port := range ports {
 				port.SetIdx(int(n.NodeId))
@@ -102,6 +103,7 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 				kind = apply.OUTER
 			}
 			op := constructApply(n, children[1], kind, proc)
+			c.attachIndexMaintenance(children[1], op.TableFunction)
 			op.TxnOffset = c.TxnOffset
 			op.SetAnalyzeControl(int(n.NodeId), false)
 			op.AppendChild(ports[0])
@@ -288,6 +290,7 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 			return op, nil
 		}
 	case plan.Node_LOCK_OP, plan.Node_PRE_INSERT, plan.Node_PRE_INSERT_UK, plan.Node_PRE_INSERT_SK, plan.Node_INSERT, plan.Node_MULTI_UPDATE, plan.Node_DELETE, plan.Node_POSTDML:
+		parents := c.compileODKUParents(n.GetPreInsertUkCtx().GetInsertForeignKeys())
 		factory = func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 			var op vm.Operator
 			var err error
@@ -297,7 +300,9 @@ func (c *Compile) compileDependentKernel(node *plan.Node, children []*plan.Node)
 			case plan.Node_PRE_INSERT:
 				op, err = constructPreInsert(c.anal.qry.Nodes, n, c.e, proc)
 			case plan.Node_PRE_INSERT_UK:
-				op = constructPreInsertUk(n)
+				arg := constructPreInsertUk(n)
+				arg.Parents = parents
+				op = arg
 			case plan.Node_PRE_INSERT_SK:
 				op = constructPreInsertSk(n)
 			case plan.Node_INSERT:
@@ -538,10 +543,13 @@ func (c *Compile) compileDependentHashJoin(n *plan.Node, children []*plan.Node) 
 			inputTypes[side] = append(inputTypes[side], typ)
 		}
 	}
+	parents := c.compileODKUParents(n.GetDedupJoinCtx().GetForeignKeyChecks())
 	return func(proc *process.Process, ports []*dependent.DemandInput) (vm.Operator, error) {
 		var join vm.Operator
 		if n.JoinType == plan.Node_DEDUP {
-			join = constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op := constructDedupJoin(n, inputTypes[0], inputTypes[1], proc)
+			op.Parents = parents
+			join = op
 		} else {
 			var hashJoin *hashjoin.HashJoin
 			if n.JoinType == plan.Node_MARK {

@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
@@ -45,8 +46,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -74,7 +73,8 @@ func isSoftDeleteEntry(fileName string) bool {
 type Handle struct {
 	db *db.DB
 
-	interceptMatchRegexp atomic.Pointer[regexp.Regexp]
+	interceptMatchRegexp         atomic.Pointer[regexp.Regexp]
+	scopedChangedTablesAdmission scopedChangedTablesAdmission
 
 	client client.QueryClient
 }
@@ -485,7 +485,8 @@ func (h *Handle) apiEntryToWriteEntry(
 	prefetch bool,
 ) *cmd_util.WriteReq {
 
-	moBat, err := batch.ProtoBatchToBatch(pe.GetBat())
+	// The CN encodes the entry from its own valid workspace batch.
+	moBat, err := batch.ViewTrustedBinary(pe.Bat.Bytes())
 	if err != nil {
 		panic(err)
 	}
@@ -500,6 +501,7 @@ func (h *Handle) apiEntryToWriteEntry(
 		AutoIncrEpochKnown: pe.GetAutoIncrEpochKnown(),
 		FileName:           pe.GetFileName(),
 		Batch:              moBat,
+		Attrs:              pe.GetAttrs(),
 		PkCheck:            cmd_util.PKCheckType(pe.GetPkCheckByTn()),
 	}
 
@@ -598,7 +600,7 @@ func (h *Handle) HandleCommit(
 			f()
 		}
 
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			_, _, injected := fault.TriggerFault(objectio.FJ_CommitSlowLog)
 			if time.Since(start) > MAX_ALLOWED_TXN_LATENCY || err != nil || hasDDL || injected {
 				var tnTxnInfo string
@@ -740,7 +742,7 @@ func (h *Handle) HandleCreateDatabase(
 	defer span.End()
 
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.create.database",
 				zap.String("txn", txn.String()),
@@ -763,7 +765,7 @@ func (h *Handle) HandleCreateDatabase(
 	// Write to mo_database table
 	catalog, _ := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	databaseTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_DATABASE_ID)
-	err = AppendDataToTable(ctx, databaseTbl, req.Bat)
+	err = AppendDataToTable(ctx, databaseTbl, req.Bat, req.Attrs)
 
 	return
 }
@@ -774,7 +776,7 @@ func (h *Handle) HandleDropDatabase(
 	req *pkgcatalog.DropDatabaseReq,
 ) (err error) {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.drop.database",
 				zap.String("txn", txn.String()),
@@ -790,11 +792,10 @@ func (h *Handle) HandleDropDatabase(
 	// Delete in mo_database table
 	catalog, _ := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	databaseTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_DATABASE_ID)
-	mp := common.WorkspaceAllocator
-	rowIDVec := containers.ToTNVector(req.Bat.GetVector(0), mp)
-	defer rowIDVec.Close()
-	pkVec := containers.ToTNVector(req.Bat.GetVector(1), mp)
-	defer pkVec.Close()
+	rowIDVec := req.Bat.GetVector(0)
+	defer vector.ReleaseVector(rowIDVec)
+	pkVec := req.Bat.GetVector(1)
+	defer vector.ReleaseVector(pkVec)
 	err = databaseTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, handle.DT_Normal)
 
 	return
@@ -806,7 +807,7 @@ func (h *Handle) HandleCreateRelation(
 	req *pkgcatalog.CreateTableReq,
 ) error {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.create.relation",
 				zap.String("txn", txn.String()),
@@ -828,12 +829,12 @@ func (h *Handle) HandleCreateRelation(
 
 	catalog, _ := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	tablesTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_TABLES_ID)
-	if err := AppendDataToTable(ctx, tablesTbl, req.TableBat); err != nil {
+	if err := AppendDataToTable(ctx, tablesTbl, req.TableBat, req.TableAttrs); err != nil {
 		return err
 	}
 	columnsTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_COLUMNS_ID)
-	for _, bat := range req.ColumnBat {
-		if err := AppendDataToTable(ctx, columnsTbl, bat); err != nil {
+	for i, bat := range req.ColumnBat {
+		if err := AppendDataToTable(ctx, columnsTbl, bat, req.ColumnAttrs[i]); err != nil {
 			return err
 		}
 	}
@@ -847,7 +848,7 @@ func (h *Handle) HandleDropRelation(
 	req *pkgcatalog.DropTableReq,
 ) error {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.drop.relation",
 				zap.String("txn", txn.String()),
@@ -870,21 +871,20 @@ func (h *Handle) HandleDropRelation(
 
 	catalog, _ := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	tablesTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_TABLES_ID)
-	mp := common.WorkspaceAllocator
 	dt := handle.DT_Normal
-	rowIDVec := containers.ToTNVector(req.TableBat.GetVector(0), mp)
-	defer rowIDVec.Close()
-	pkVec := containers.ToTNVector(req.TableBat.GetVector(1), mp)
-	defer pkVec.Close()
+	rowIDVec := req.TableBat.GetVector(0)
+	defer vector.ReleaseVector(rowIDVec)
+	pkVec := req.TableBat.GetVector(1)
+	defer vector.ReleaseVector(pkVec)
 	if err := tablesTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, dt); err != nil {
 		return err
 	}
 	columnsTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_COLUMNS_ID)
 	for _, bat := range req.ColumnBat {
-		rowIDVec := containers.ToTNVector(bat.GetVector(0), mp)
-		defer rowIDVec.Close()
-		pkVec := containers.ToTNVector(bat.GetVector(1), mp)
-		defer pkVec.Close()
+		rowIDVec := bat.GetVector(0)
+		defer vector.ReleaseVector(rowIDVec)
+		pkVec := bat.GetVector(1)
+		defer vector.ReleaseVector(pkVec)
 		if err := columnsTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, dt); err != nil {
 			return err
 		}
@@ -928,16 +928,16 @@ func (h *Handle) HandleWrite(
 		// Skip all deduplication: workspace, committed data (old and new), and persisted source
 		txn.SetDedupType(txnif.DedupPolicy_SkipAll | txnif.DedupPolicy_SkipSourcePersisted)
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debugf("[precommit] handle write typ: %v, %d-%s, %d-%s txn: %s",
 			req.Type, req.TableID,
 			req.TableName, req.DatabaseId, req.DatabaseName,
 			txn.String(),
 		)
-		logutil.Debugf("[precommit] write batch: %s", common.DebugMoBatch(req.Batch))
+		logutil.Debugf("[precommit] write batch: %s", batch.MoBatchToString(req.Batch, 3))
 	})
 	defer func() {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debugf("[precommit] handle write end txn: %s", txn.String())
 		})
 	}()
@@ -961,7 +961,7 @@ func (h *Handle) HandleWrite(
 			}
 			err = tb.AddDataFiles(
 				ctx,
-				containers.ToTNVector(statsVec, common.WorkspaceAllocator),
+				statsVec,
 			)
 			return
 		}
@@ -982,7 +982,7 @@ func (h *Handle) HandleWrite(
 			postFunc = append(postFunc, parse_merge_settings_set(req.Batch, h.db.MergeScheduler))
 		}
 
-		err = AppendDataToTable(ctx, tb, req.Batch)
+		err = AppendDataToTable(ctx, tb, req.Batch, req.Attrs)
 		return
 	}
 
@@ -999,7 +999,7 @@ func (h *Handle) HandleWrite(
 		var (
 			ok        bool
 			loc       objectio.Location
-			vectors   []containers.Vector
+			vectors   []*vector.Vector
 			closeFunc func()
 		)
 
@@ -1047,8 +1047,8 @@ func (h *Handle) HandleWrite(
 	if len(req.Batch.Vecs) != 2 {
 		panic(fmt.Sprintf("req.Batch.Vecs length is %d, should be 2", len(req.Batch.Vecs)))
 	}
-	rowIDVec := containers.ToTNVector(req.Batch.GetVector(0), common.WorkspaceAllocator)
-	pkVec := containers.ToTNVector(req.Batch.GetVector(1), common.WorkspaceAllocator)
+	rowIDVec := req.Batch.GetVector(0)
+	pkVec := req.Batch.GetVector(1)
 	if req.DatabaseId == pkgcatalog.MO_CATALOG_ID && req.TableName == pkgcatalog.MO_MERGE_SETTINGS {
 		var unset func(types.TS)
 		if unset, err = parse_merge_settings_unset(pkVec, h.db.MergeScheduler); err != nil {
@@ -1164,12 +1164,12 @@ func parse_merge_settings_set(
 }
 
 func parse_merge_settings_unset(
-	pkVec containers.Vector,
+	pkVec *vector.Vector,
 	scheduler *merge.MergeScheduler,
 ) (func(types.TS), error) {
 	tids := make([]uint64, 0, 1)
 	for i := 0; i < pkVec.Length(); i++ {
-		bs, ok := pkVec.Get(i).([]byte)
+		bs, ok := pkVec.GetValue(i).([]byte)
 		if !ok {
 			return nil, moerr.NewInternalErrorNoCtxf("invalid merge setting key at row %d", i)
 		}

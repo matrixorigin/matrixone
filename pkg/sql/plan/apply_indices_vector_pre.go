@@ -84,6 +84,11 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 		replaceColRefTag(producerFilter, oldTag, newTag)
 		secondScanNode.FilterList = append(secondScanNode.FilterList, producerFilter)
 	}
+	// No index candidate has a NULL vector: the producer does not read the vector
+	// column for its IS NOT NULL filter, which the row-fetch scan keeps.
+	if pos := vectorSortColumnPos(vecCtx); pos >= 0 {
+		secondScanNode.FilterList, _ = splitVectorNotNull(secondScanNode.FilterList, newTag, pos)
+	}
 
 	// The copied scan is an internal producer. Keep its regular-index remaps local so
 	// they cannot affect the original row-fetch side, while preserving any mappings
@@ -127,8 +132,11 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 				extractColRefs(rebound, newTag, secondColRefCnt)
 			}
 		}
-		optimizedSecondScanID := builder.applyIndicesForFilters(
+		optimizedSecondScanID, err := builder.applyIndicesForFilters(
 			secondScanNodeID, secondScanNode, secondColRefCnt, secondIdxColMap)
+		if err != nil {
+			return 0, false, err
+		}
 		secondScanNodeID = optimizedSecondScanID
 	}
 
@@ -250,9 +258,13 @@ func (builder *QueryBuilder) buildVectorPreFilterJoin(vecCtx *vectorSortContext,
 	// to the row-fetch side of the outer join.
 	outerScanNodeID := scanNode.NodeId
 	if builder.canApplyRegularIndex(scanNode) {
+		var err error
 		builder.withSuspendedScanProtection(scanNode.NodeId, func() {
-			outerScanNodeID = builder.applyIndicesForFilters(scanNode.NodeId, scanNode, in.colRefCnt, in.idxColMap)
+			outerScanNodeID, err = builder.applyIndicesForFilters(scanNode.NodeId, scanNode, in.colRefCnt, in.idxColMap)
 		})
+		if err != nil {
+			return 0, false, err
+		}
 	}
 
 	outerPkExpr := builder.buildPkExprFromNode(outerScanNodeID, in.pkType, scanNode.TableDef.Pkey.PkeyColName)

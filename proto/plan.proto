@@ -114,6 +114,9 @@ message Literal {
   // could round or reject the value differently, so persisted owners carrying
   // this bit require the Decimal256 literal protocol fence.
   bool decimal_literal_requires_v82 = 30;
+  // Source category of a folded native floating expression for BIT_COUNT:
+  // 0 = ordinary real literal, 1 = arithmetic, 2 = transparent cast.
+  uint32 float_conversion_source = 31;
 }
 
 // Bounded param for prepared statement.  User fill on execution.
@@ -226,6 +229,8 @@ message IndexScanInfo {
   repeated string parts = 4;
   bool is_unique = 5;
   string index_table_name = 6;
+  // This physical access requires the captured execution and local placement.
+  bool requires_captured_execution = 7;
 }
 
 enum AggregateConfigType {
@@ -270,6 +275,11 @@ message Function {
   // overload while optimizers still distinguish it from an implicit cast.
   // Older CNs safely ignore this unknown field and execute the legacy overload.
   bool syntax_explicit_cast = 5;
+  // Selects main's conversion rules for an untagged ENUM call when its
+  // operands do not identify the writer. 4.2 used release-specific rules.
+  bool mysql_enum_conversion = 7;
+  // Typed routine metadata. Ordinary builtin Function values leave this nil.
+  RoutineCall routine_call = 6;
 }
 
 // PreparedNumericMetadata is sparse planner provenance for a numeric overload
@@ -326,6 +336,10 @@ message Expr {
   }
 
   int32 aux_id = 16;
+  // Keep these flags next to aux_id so they use its alignment padding.
+  // A proved necessary storage condition; early filtering preserves diagnostics.
+  // The complete SQL residual remains authoritative.
+  bool candidate_filter = 27;
   double ndv = 17;
   double selectivity = 18;
   // prepared_numeric is explicit planner metadata, not an executor memo
@@ -472,6 +486,9 @@ message ColDef {
   ResultColumnKind result_column_kind = 23;
   // Result publication only; never persisted as a table/view schema attribute.
   IntegerResultPresentation integer_result_presentation = 24;
+  // Result publication only: the declared ENUM/SET domain of a label field.
+  // typ remains the executable string type; this is not a schema attribute.
+  Type enum_set_result_type = 25;
 }
 
 message Default {
@@ -587,9 +604,10 @@ message ForeignKeyDef {
 
 message CheckDef {
   string name = 1;
-  // Name for anonymous constraints, __mo_chk_[INDEX_ID]
   Expr check = 2;
   string origin_sql = 3;
+  // Assigned suffix for an anonymous CHECK. Zero denotes an explicit or unrecorded name.
+  uint32 generated_name_ordinal = 4;
 }
 
 message Partition {
@@ -854,6 +872,15 @@ message DedupJoinCtx {
   ColRef odku_generated_col = 14;
   ColRef odku_ordinal_col = 15;
   ColRef odku_generated_auto_increment_col = 16;
+  // Optional build-side row ID for repeated-target IGNORE arbitration. NULL
+  // identifies auxiliary reservation/release rows, whose diagnostics are silent.
+  // Real candidates carry their preceding accepted key as the old key; the
+  // delete marker distinguishes release evidence from reservations.
+  ColRef auxiliary_row_id_col = 17;
+  // Evaluate on the proposed target image before accepting an IGNORE update.
+  repeated Expr update_row_checks = 18;
+  // A primary-key group with no stored target admits its first FK-valid input.
+  bool check_insert_fk = 19;
 }
 
 message UpdateCtx {
@@ -1668,6 +1695,10 @@ message PreInsertUkCtx {
   repeated int32 key_type_counts = 18;
   // Parallel to key_columns. Empty lists retain legacy diagnostic rendering.
   repeated ExprList key_diagnostic_exprs = 19;
+  // Optional projected admission result for a proposed INSERT, before its keys are published.
+  ColRef insert_admitted = 20;
+  // Checked by ordered ODKU arbitration only after all candidate keys miss.
+  repeated ODKUForeignKeyCheck insert_foreign_keys = 21 [(gogoproto.nullable) = false];
 }
 
 message PreInsertCtx {
@@ -1912,6 +1943,24 @@ message Query {
   IntegerPrecisionGraph integer_precision = 20;
   // Logical targets of exclusive SELECT locks, retained across optimization.
   repeated SelectLockReference select_lock_references = 21;
+
+  // Access-path choice depends on execution-time values or context.
+  // Rebuild from the original owner instead of reusing a physical choice.
+  bool execution_dependent_access = 22;
+  repeated LocalRuntimeFilterDomain local_runtime_filter_domains = 23;
+  // Output-aligned declared ENUM/SET domains, captured before optimization.
+  // Empty when absent; zero types represent outputs without field identity.
+  repeated Type enum_set_result_types = 24 [(gogoproto.nullable) = false];
+
+  // Exact routine revisions captured while binding this statement. The
+  // expression tree carries the call-site implementation, while this bounded
+  // envelope lets prepared and ordinary plan-cache reuse validate the shared
+  // catalog namespace without walking or reinterpreting user source.
+  repeated RoutinePlanDependency routine_dependencies = 25;
+
+  // A table rewrite participated in binding this query. Carry this through
+  // plan reuse so DML EXPLAIN can protect the bound policy and row image.
+  bool has_table_rewrite = 26;
 }
 
 message TransationControl {
@@ -2583,6 +2632,11 @@ message ODKUForeignKeyCheck {
   // Boolean output column set by DEDUP JOIN for each logical action. It is
   // true for a new INSERT action or when this action changed the FK tuple.
   ColRef eligibility_col = 2;
+  // A parent lookup is evaluated only for a fresh or changed non-null FK.
+  Node parent_scan = 3;
+  repeated Expr parent_keys = 4;
+  repeated Expr child_keys = 5;
+  repeated ColRef offered_cols = 6 [(gogoproto.nullable) = false];
 }
 
 // Physical input work is separate from the scan's narrow output cardinality.
@@ -2613,6 +2667,92 @@ message ViewStep {
   string subscription_name = 4;
 }
 
+// FunctionRef is the exact catalog identity carried by an executable plan.
+// A zero revision is invalid for external routines; the planner validates the
+// complete call before a fragment is dispatched.
+message FunctionRef {
+  uint64 function_id = 1;
+  uint64 revision = 2;
+  uint64 namespace_version = 3;
+  // Function identity is tenant/database scoped. These fields prevent a
+  // plan fragment from being interpreted in a different catalog namespace.
+  uint64 account_id = 4;
+  uint64 database_id = 5;
+}
+
+message SqlRoutineImplementation {
+  bytes definition_fingerprint = 1;
+  int32 semantic_definition_schema_version = 2;
+}
+
+message PythonRoutineImplementation {
+  string handler = 1;
+  // Source is retained only so an old serialized demo plan can be identified
+  // and rejected. A current executable plan must carry the immutable artifact
+  // digest and resolve the artifact through the runtime artifact store.
+  string source = 2 [deprecated = true];
+  string abi_contract = 3;
+  string adapter_version = 4;
+  string artifact_digest = 5;
+  string environment_digest = 6;
+  string sdk_version = 7;
+  int32 definition_schema_version = 8;
+  string mode = 9;
+  string null_policy = 10;
+  string definition_fingerprint = 11;
+}
+
+// RoutineCall is the common typed call envelope for SQL and external
+// language routines. Function.Args remains the normal expression argument
+// list so existing expression traversal and CASE/selection ownership stay
+// intact; this field carries only immutable routine identity and semantics.
+message RoutineCall {
+  int32 contract_version = 1;
+  FunctionRef function_ref = 2;
+  string language = 3;
+  repeated Type argument_types = 4;
+  Type return_type = 5 [(gogoproto.nullable) = false];
+  string volatility = 6;
+  string null_policy = 7;
+  oneof implementation {
+    SqlRoutineImplementation sql = 8;
+    PythonRoutineImplementation python = 9;
+  }
+  // Reserved from the current executable contract. Statement identity,
+  // session values, and group fences are created at execution time; keeping
+  // them in a prepared plan would allow stale state to cross executions.
+  map<string, string> context = 10 [deprecated = true];
+  // These fields are the common semantic contract. They must survive SQL
+  // lowering and expression/plan cloning; the optimizer may only move a
+  // routine call when the attached contract permits it.
+  string callsite_id = 11;
+  bool may_error = 12;
+  string security_mode = 13;
+  bool leakproof = 14;
+  // State fingerprint of the complete overload namespace at binding snapshot.
+  // Separate from the selected immutable FunctionRef; missing means no reuse.
+  string namespace_fingerprint = 15;
+}
+
+// RoutinePlanDependency is the shared cache/prepared-plan validation envelope
+// for a resolved routine closure.  FunctionRef is the executable identity;
+// the integrity fields prove that the implementation attached to the plan is
+// the same immutable revision that the resolver admitted.
+message RoutinePlanDependency {
+  FunctionRef function_ref = 1;
+  string language = 2;
+  int32 contract_version = 3;
+  string definition_fingerprint = 4;
+  string artifact_digest = 5;
+  string environment_digest = 6;
+  string volatility = 7;
+  string null_policy = 8;
+  bool may_error = 9;
+  string security_mode = 10;
+  bool leakproof = 11;
+  string namespace_fingerprint = 12;
+}
+
 // A zero version represents a legacy database without a persisted default.
 // Names are derived display values; identity/revision own the effective domain.
 message DatabaseDefaults {
@@ -2629,4 +2769,20 @@ message SelectLockReference {
   ObjectRef object_ref = 1;
   repeated ViewStep view_path = 2;
   bool is_cluster_table = 3;
+}
+
+// Optional local optimization metadata. Older executors ignore these descriptors;
+// no ordinary runtime-filter wait is created from them.
+message LocalRuntimeFilterTarget {
+  int32 scan_node_id = 1;
+  string column_name = 2;
+  // Profitability hint only; never authorizes a membership rejection.
+  double probe_ndv = 3;
+}
+
+message LocalRuntimeFilterDomain {
+  int32 source_scan_node_id = 1;
+  string source_column_name = 2;
+  int32 key_type = 3;
+  repeated LocalRuntimeFilterTarget targets = 4;
 }

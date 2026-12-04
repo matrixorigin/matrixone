@@ -205,6 +205,30 @@ func DecodeDatabaseDefaults(ctx context.Context, result executor.Result, databas
 	return defaults, readErr
 }
 
+// DatabaseDefaultOmitSafeCollation reports whether the SHOW CREATE renderer
+// treats these defaults as still supplying utf8mb4_general_ci: the row is
+// absent, or its collation is exactly general_ci. This classification is the
+// exact catalog input the renderer reads (review 6099442104); prepared reuse
+// revalidates it so a committed ALTER DATABASE flips the render in whichever
+// direction the default changed.
+func DatabaseDefaultOmitSafeCollation(defaults *plan.DatabaseDefaults) bool {
+	return defaults == nil || defaults.Version == 0 || defaults.Collation == "utf8mb4_general_ci"
+}
+
+// DatabaseDefaultDependencyObjID marks the synthetic prepared-SHOW dependency
+// on a database's defaults row. Physical relations always carry positive
+// table identities, so this marker is disjoint from every real object and
+// neither dispatch nor deduplication can depend on name spelling (review
+// 6099442104 collision follow-up).
+const DatabaseDefaultDependencyObjID = int64(-1)
+
+// IsDatabaseDefaultDependency reports whether a captured prepared dependency
+// is the synthetic database-default marker rather than any physical relation,
+// including a user relation that happens to be spelled mo_database_defaults.
+func IsDatabaseDefaultDependency(ref *plan.ObjectRef) bool {
+	return ref != nil && ref.Obj == DatabaseDefaultDependencyObjID
+}
+
 // GetDatabaseDefaults uses the caller's transaction/snapshot for both frontend
 // and background planning. Only a historical missing table permits fallback.
 func GetDatabaseDefaults(ctx CompilerContext, name string, snapshot *Snapshot) (*plan.DatabaseDefaults, error) {
@@ -225,6 +249,28 @@ func GetDatabaseDefaults(ctx CompilerContext, name string, snapshot *Snapshot) (
 	if snapshot != nil && snapshot.Tenant != nil {
 		accountID = snapshot.Tenant.TenantID
 	}
+	cache, _ := ctx.GetContext().Value(cloneCatalogReadKey{}).(*cloneCatalogReadCache)
+	if cache == nil || !cache.discovery {
+		return readDatabaseDefaults(ctx, accountID, id, snapshot)
+	}
+	// SHOW CREATE runs in a read-only inventory pass. Include the actual
+	// read frontier even though the pass normally borrows one statement.
+	ts := ctx.GetProcess().GetTxnOperator().SnapshotTS()
+	if IsSnapshotValid(snapshot) {
+		ts = *snapshot.TS
+	}
+	key := cloneCatalogReadScope{account: accountID, database: id, physical: ts.PhysicalTime, logical: ts.LogicalTime}
+	if value, ok := cache.defaults[key]; ok {
+		return &value, nil
+	}
+	defaults, err := readDatabaseDefaults(ctx, accountID, id, snapshot)
+	if err == nil && defaults != nil {
+		cache.defaults[key] = *defaults
+	}
+	return defaults, err
+}
+
+func readDatabaseDefaults(ctx CompilerContext, accountID uint32, id uint64, snapshot *Snapshot) (*plan.DatabaseDefaults, error) {
 	available, err := databaseDefaultsAvailableAtSnapshot(ctx, snapshot)
 	if err != nil {
 		return nil, err
@@ -254,6 +300,6 @@ func databaseDefaultsAvailableAtSnapshot(ctx CompilerContext, snapshot *Snapshot
 	if !IsSnapshotValid(snapshot) {
 		return true, nil
 	}
-	_, def, err := ctx.Resolve(catalog.MO_CATALOG, catalog.MODatabaseDefaults, snapshot)
+	_, def, err := ctx.Resolve(catalog.MO_CATALOG, catalog.MODatabaseDefaults, snapshot, nil)
 	return def != nil, err
 }

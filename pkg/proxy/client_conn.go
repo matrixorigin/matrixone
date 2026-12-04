@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	qclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -101,12 +102,11 @@ type ClientConn interface {
 	// be sent to client because we are transferring CN server connection,
 	// and it is not the first time to build connection and login has been
 	// finished already.
-	// prevAddr is empty if it is the first time to build connection with
-	// a cn server; otherwise, it is the address of the previous cn node
-	// when it is transferring connection and the handshake phase is ignored.
+	// source is zero at first login. During migration it identifies the
+	// previous backend and the reason for leaving it.
 	// ctx bounds the complete connection phase: transient-memory admission,
 	// routing, dial, backend authentication, and migration replay.
-	BuildConnWithServer(ctx context.Context, prevAddr string) (ServerConn, error)
+	BuildConnWithServer(ctx context.Context, source transferSource) (ServerConn, error)
 	// HandleEvent handles event that comes from tunnel data flow.
 	HandleEvent(ctx context.Context, e IEvent, resp chan<- []byte) error
 	// KillCurrentBackendConn kills the backend connection that is currently
@@ -481,7 +481,8 @@ func (c *clientConn) SendErrToClient(err error) {
 }
 
 // BuildConnWithServer implements the ClientConn interface.
-func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (ServerConn, error) {
+func (c *clientConn) BuildConnWithServer(ctx context.Context, source transferSource) (ServerConn, error) {
+	prevAddr := source.addr
 	if ctx == nil {
 		ctx = c.ctx
 		if ctx == nil {
@@ -541,8 +542,11 @@ func (c *clientConn) BuildConnWithServer(ctx context.Context, prevAddr string) (
 		}
 	}()
 	// Step 3, proxy connects to a CN server to build connection.
-	conn, err := c.connectToBackendContext(ctx, prevAddr)
+	conn, err := c.connectToBackendContext(ctx, source)
 	if err != nil {
+		if isTransferRefusal(err) {
+			return nil, err
+		}
 		if isProxyAdmissionError(err) || operationContextCause(ctx) != nil {
 			c.log.Debug("backend connection phase ended", zap.Error(err))
 		} else {
@@ -594,7 +598,7 @@ func (c *clientConn) HandleEvent(ctx context.Context, e IEvent, resp chan<- []by
 	return nil
 }
 
-func (c *clientConn) sendErr(err error, resp chan<- []byte) {
+func (c *clientConn) sendErr(ctx context.Context, err error, resp chan<- []byte) {
 	errCode, sqlState, errMsg := frontend.RewriteError(err, "")
 	payload := c.mysqlProto.MakeErrPayload(
 		errCode, sqlState, errMsg)
@@ -603,7 +607,7 @@ func (c *clientConn) sendErr(err error, resp chan<- []byte) {
 		SequenceID: 1,
 		Payload:    payload,
 	}
-	sendResp(packetToBytes(r), resp)
+	sendRespContext(ctx, packetToBytes(r), resp)
 }
 
 func (c *clientConn) connAndExec(
@@ -628,7 +632,7 @@ func (c *clientConn) connAndExec(
 	}
 	if err != nil {
 		if resp != nil {
-			c.sendErr(err, resp)
+			c.sendErr(ctx, err, resp)
 		}
 		return err
 	}
@@ -640,7 +644,7 @@ func (c *clientConn) connAndExec(
 	if err != nil {
 		c.log.Error("failed to connect to backend server", zap.Error(err))
 		if resp != nil {
-			c.sendErr(err, resp)
+			c.sendErr(ctx, err, resp)
 		}
 		return err
 	}
@@ -650,7 +654,7 @@ func (c *clientConn) connAndExec(
 		c.log.Error("failed to connect to cn to handle event",
 			zap.String("query", stmt), zap.String("error", string(r)))
 		if resp != nil {
-			sendResp(r, resp)
+			sendRespContext(ctx, r, resp)
 		}
 		return moerr.NewInternalErrorNoCtx("access error")
 	}
@@ -783,19 +787,11 @@ func recordSetVarStmt(stmts *[]string, stmtMap map[string]struct{}, stmt string)
 	*stmts = append(*stmts, stmt)
 }
 
-func (c *clientConn) handleQuitEvent(ctx context.Context) error {
-	return c.handleQuitEventInternal(ctx, true)
-}
-
 // handleQuitCommand handles an intercepted COM_QUIT while c2s is synchronously
 // blocked waiting for the event notification. Sealing is sufficient here: the
 // pipe cannot touch the backend again before it is notified, and it terminates
 // immediately afterwards.
 func (c *clientConn) handleQuitCommand(ctx context.Context) error {
-	return c.handleQuitEventInternal(ctx, false)
-}
-
-func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe bool) error {
 	c.quit.once.Do(func() {
 		csp, scp := c.tun.getPipes()
 		discardBackend := func() {
@@ -825,12 +821,6 @@ func (c *clientConn) handleQuitEventInternal(ctx context.Context, waitClientPipe
 			if err := csp.seal(); err != nil {
 				abort(err)
 				return
-			}
-			if waitClientPipe {
-				if err := csp.waitStopped(pauseCtx); err != nil {
-					abort(err)
-					return
-				}
 			}
 		}
 		if scp != nil {
@@ -907,14 +897,14 @@ func (c *clientConn) handleUpgradeEvent(
 	if !c.clientInfo.isSuperTenant() {
 		err := moerr.NewInternalErrorNoCtx("do not have privilege to execute the statement")
 		c.log.Error("failed to exec upgrade event", zap.Error(err))
-		c.sendErr(err, resp)
+		c.sendErr(ctx, err, resp)
 		return err
 	}
 
 	servers, err := c.router.AllServers(c.sid)
 	if err != nil {
 		c.log.Error("failed to select CN server", zap.Error(err))
-		c.sendErr(err, resp)
+		c.sendErr(ctx, err, resp)
 		return err
 	}
 
@@ -926,7 +916,7 @@ func (c *clientConn) handleUpgradeEvent(
 		cid, err := c.genConnID()
 		if err != nil {
 			c.log.Error("failed to generate conn ID for upgrade query", zap.Error(err))
-			c.sendErr(err, resp)
+			c.sendErr(ctx, err, resp)
 			return err
 		}
 		cn.connID = cid
@@ -935,12 +925,12 @@ func (c *clientConn) handleUpgradeEvent(
 		// It everything is ok, send ok response at last out of the loop.
 		if err := c.connAndExec(ctx, cn, e.stmt, nil, protocolMemoryBackground); err != nil {
 			c.log.Error("failed to execute upgrade query", zap.Error(err))
-			c.sendErr(err, resp)
+			c.sendErr(ctx, err, resp)
 			return err
 		}
 	}
 	if resp != nil {
-		sendResp(makeOKPacket(8), resp)
+		sendRespContext(ctx, makeOKPacket(8), resp)
 	}
 	return nil
 }
@@ -950,8 +940,8 @@ func (c *clientConn) Close() error {
 	if c.mysqlProto != nil {
 		tcpConn := c.mysqlProto.GetTcpConnection()
 		if tcpConn != nil {
-			if err := tcpConn.Close(); err != nil {
-				c.log.Error("failed to close tcp connection", zap.Error(err))
+			if err := tcpConn.Close(); err != nil && !logutil.IsExpectedConnectionCloseError(err) {
+				c.log.Error("failed to close tcp connection", zap.String("phase", "cleanup"), zap.Error(err))
 			}
 		}
 		c.mysqlProto.Close()
@@ -986,17 +976,11 @@ func (c *clientConn) connectWithHandshakePack(
 	return connect(c.handshakePack)
 }
 
-// connectToBackend connects to the real CN server using the client lifecycle
-// context. Tests and legacy internal callers retain the old helper, while
-// BuildConnWithServer passes its narrower handshake/transfer context below.
-func (c *clientConn) connectToBackend(prevAdd string) (ServerConn, error) {
-	return c.connectToBackendContext(c.ctx, prevAdd)
-}
-
 func (c *clientConn) connectToBackendContext(
 	ctx context.Context,
-	prevAdd string,
+	source transferSource,
 ) (ServerConn, error) {
+	prevAdd := source.addr
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1166,11 +1150,14 @@ skipConnCache:
 		if prevAdd == "" {
 			cn, err = c.router.Route(ctx, c.sid, c.clientInfo, filterFn)
 		} else if tr, ok := c.router.(transferRouter); ok {
-			cn, err = tr.RouteForTransfer(ctx, c.sid, c.clientInfo, filterFn)
+			cn, err = tr.RouteForTransfer(ctx, c.sid, c.clientInfo, source, filterFn)
 		} else {
 			cn, err = c.router.Route(ctx, c.sid, c.clientInfo, filterFn)
 		}
 		if err != nil {
+			if isTransferRefusal(err) {
+				return nil, err
+			}
 			v2.ProxyConnectRouteFailCounter.Inc()
 			if cause := operationContextCause(ctx); cause != nil {
 				return nil, cause

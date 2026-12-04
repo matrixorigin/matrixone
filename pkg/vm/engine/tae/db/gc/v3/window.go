@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/mergeutil"
@@ -35,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 
 	"github.com/google/uuid"
@@ -180,7 +180,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	iscpTables map[uint64]types.TS,
 	checkpointCli checkpoint.Runner,
 	syncProtection *SyncProtectionManager,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 	cacheSize int,
 	estimateRows int,
 	probility float64,
@@ -241,6 +241,8 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 		probility,
 		0,
 		sourcer.Read,
+		ObjectTableAttrs,
+		ObjectTableTypes,
 		buffer,
 		w.mp,
 		dataProcess,
@@ -248,6 +250,7 @@ func (w *GCWindow) ExecuteGlobalCheckpointBasedGC(
 	if err != nil {
 		return nil, "", err
 	}
+	defer bf.Free()
 	// Use a map to deduplicate file names, as the same object may appear
 	// multiple times in vecToGC (e.g., when referenced by multiple tables).
 	// This avoids sending duplicate delete requests to S3.
@@ -277,7 +280,7 @@ func (w *GCWindow) ScanCheckpoints(
 	getCkpReader func(context.Context, *checkpoint.CheckpointEntry) (*logtail.CKPReader, error),
 	processCkpData func(*checkpoint.CheckpointEntry, *logtail.CKPReader) error,
 	onScanDone func() error,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) (metaFile string, err error) {
 	if len(checkpointEntries) == 0 {
 		return
@@ -364,6 +367,7 @@ func (w *GCWindow) ScanCheckpoints(
 		getOneBatch,
 		w.sortOneBatch,
 		sinker.Write,
+		ObjectTableTypes,
 		buffer,
 		w.mp,
 	); err != nil {
@@ -459,7 +463,7 @@ func (w *GCWindow) Publish(ctx context.Context) error {
 
 func (w *GCWindow) getSinker(
 	tailSize int,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) *ioutil.Sinker {
 	return ioutil.NewSinker(
 		ObjectTablePrimaryKeyIdx,
@@ -498,9 +502,7 @@ func (w *GCWindow) writeMetaForRemainings(
 			w.abandonPrepared()
 		}
 	}()
-	ret := batch.NewWithSchema(
-		false, ObjectTableMetaAttrs, ObjectTableMetaTypes,
-	)
+	ret := batch.NewWithTypes(ObjectTableMetaTypes, w.mp)
 	defer ret.Clean(w.mp)
 	for _, s := range stats {
 		if err := vector.AppendBytes(
@@ -748,7 +750,7 @@ func (w *GCWindow) ReadTable(ctx context.Context, name string, fs fileservice.Fi
 
 func (w *GCWindow) Compare(
 	table *GCWindow,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) (
 	map[string]*ObjectEntry,
 	map[string]*ObjectEntry,
@@ -758,8 +760,8 @@ func (w *GCWindow) Compare(
 		buffer = MakeGCWindowBuffer(mpool.MB)
 		defer buffer.Close(w.mp)
 	}
-	bat := buffer.Fetch()
-	defer buffer.Putback(bat, w.mp)
+	bat := buffer.Get(ObjectTableTypes, table.mp)
+	defer buffer.Put(bat, w.mp)
 
 	objects := make(map[string]*ObjectEntry)
 	objects2 := make(map[string]*ObjectEntry)
@@ -854,8 +856,8 @@ type TableStats struct {
 func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMeta, mp *mpool.MPool) (map[uint32]*TableStats, error) {
 	buffer := MakeGCWindowBuffer(16 * mpool.MB)
 	defer buffer.Close(mp)
-	bat := buffer.Fetch()
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(ObjectTableTypes, mp)
+	defer buffer.Put(bat, mp)
 	sourcer := w.MakeFilesReader(ctx, w.fs)
 
 	details := make(map[uint32]*TableStats)
@@ -867,7 +869,7 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 			return nil, context.Cause(ctx)
 		default:
 		}
-		done, err := sourcer.Read(ctx, bat.Attrs, nil, mp, bat)
+		done, err := sourcer.Read(ctx, ObjectTableAttrs, nil, mp, bat)
 		if err != nil {
 			return nil, err
 		}
@@ -878,7 +880,7 @@ func (w *GCWindow) Details(ctx context.Context, snapshotMeta *logtail.SnapshotMe
 		dropTSs := vector.MustFixedColNoTypeCheck[types.TS](bat.Vecs[2])
 		dbs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[3])
 		tableIDs := vector.MustFixedColNoTypeCheck[uint64](bat.Vecs[4])
-		nameVec := vector.NewVec(types.New(types.T_varchar, types.MaxVarcharLen, 0))
+		nameVec := vector.NewVec(types.New(types.T_varchar, types.MaxVarcharLen, 0), mp)
 		for i := 0; i < bat.Vecs[0].Length(); i++ {
 			stats := objectio.ObjectStats(bat.Vecs[0].GetBytesAt(i))
 			name := stats.ObjectName().String()

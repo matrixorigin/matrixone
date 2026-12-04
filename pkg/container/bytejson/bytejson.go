@@ -18,11 +18,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,7 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	json2 "github.com/segmentio/encoding/json"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (bj ByteJson) String() string {
@@ -48,6 +49,18 @@ func (bj ByteJson) Unquote() (string, error) {
 // Ordinary SQL and binary storage must continue using Unquote and Marshal.
 func (bj ByteJson) UnquoteWithLegacyFloat() (string, error) {
 	return bj.unquote(true)
+}
+
+// AppendUnquotedScalar appends a bounded numeric or literal representation
+// using the same formatter as Unquote. Other types are left to Unquote.
+func (bj ByteJson) AppendUnquotedScalar(dst []byte, legacyFloat bool) ([]byte, bool, error) {
+	switch bj.Type {
+	case TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeLiteral:
+		out, err := bj.toWithFloatFormat(dst, legacyFloat)
+		return out, true, err
+	default:
+		return dst, false, nil
+	}
 }
 
 func (bj ByteJson) unquote(legacyFloat bool) (string, error) {
@@ -986,27 +999,112 @@ func (bj ByteJson) queryValByKeyExists(key []byte) (ByteJson, bool) {
 	return bj.getObjectVal(idx), true
 }
 
-func (bj ByteJson) query(cur []ByteJson, path *Path) []ByteJson {
+var queryCollectorElementSize = uint64(reflect.TypeFor[ByteJson]().Size())
+
+const queryCheckInterval = 64
+
+type queryCollector struct {
+	values  []ByteJson
+	reserve func(uint64) (func(), error)
+	release func()
+	ctx     context.Context
+	steps   uint64
+	err     error
+}
+
+func (c *queryCollector) append(value ByteJson) {
+	if c.err != nil {
+		return
+	}
+	if c.reserve == nil && c.ctx == nil {
+		c.values = append(c.values, value)
+		return
+	}
+	if len(c.values) == cap(c.values) {
+		capacity := cap(c.values) * 2
+		if capacity == 0 {
+			capacity = 1
+		}
+		if capacity < cap(c.values) || uint64(capacity) > uint64(math.MaxInt)/queryCollectorElementSize {
+			c.err = moerr.NewInvalidInputNoCtx("JSON query result size overflow")
+			return
+		}
+		var release func()
+		if c.reserve != nil {
+			var err error
+			release, err = c.reserve(uint64(capacity) * queryCollectorElementSize)
+			if err != nil {
+				if release != nil {
+					release()
+				}
+				c.err = err
+				return
+			}
+		}
+		values := make([]ByteJson, len(c.values), capacity)
+		if c.ctx == nil {
+			copy(values, c.values)
+		} else {
+			// A growth can itself copy many matches from a single row.
+			for start := 0; start < len(c.values); start += 1024 {
+				if c.err = c.ctx.Err(); c.err != nil {
+					if release != nil {
+						release()
+					}
+					return
+				}
+				end := min(start+1024, len(c.values))
+				copy(values[start:end], c.values[start:end])
+			}
+		}
+		if c.release != nil {
+			c.release()
+		}
+		c.values, c.release = values, release
+	}
+	c.values = append(c.values, value)
+}
+
+func (c *queryCollector) close() {
+	if c.release != nil {
+		c.release()
+		c.release = nil
+	}
+	c.values = nil
+}
+
+func (bj ByteJson) query(cur *queryCollector, path *Path) {
+	if cur.err != nil {
+		return
+	}
+	if cur.ctx != nil {
+		if cur.steps%queryCheckInterval == 0 {
+			if cur.err = cur.ctx.Err(); cur.err != nil {
+				return
+			}
+		}
+		cur.steps++
+	}
 	if path.empty() {
-		cur = append(cur, bj)
-		return cur
+		cur.append(bj)
+		return
 	}
 	sub, nPath := path.step()
 
 	if sub.tp == subPathDoubleStar {
-		cur = bj.query(cur, &nPath)
+		bj.query(cur, &nPath)
 		if bj.Type == TpCodeObject {
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt; i++ {
-				cur = bj.getObjectVal(i).query(cur, path) // take care here, the argument is path,not nPath
+			for i := 0; i < cnt && cur.err == nil; i++ {
+				bj.getObjectVal(i).query(cur, path) // take care here, the argument is path,not nPath
 			}
 		} else if bj.Type == TpCodeArray {
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt; i++ {
-				cur = bj.getArrayElem(i).query(cur, path) // take care here, the argument is path,not nPath
+			for i := 0; i < cnt && cur.err == nil; i++ {
+				bj.getArrayElem(i).query(cur, path) // take care here, the argument is path,not nPath
 			}
 		}
-		return cur
+		return
 	}
 
 	if bj.Type == TpCodeObject {
@@ -1014,24 +1112,24 @@ func (bj ByteJson) query(cur []ByteJson, path *Path) []ByteJson {
 		case subPathIdx:
 			start, _, _ := sub.idx.genIndex(1)
 			if start == 0 {
-				cur = bj.query(cur, &nPath)
+				bj.query(cur, &nPath)
 			}
 		case subPathRange:
 			if sub.iRange.matchesIndex(0, 1) {
-				cur = bj.query(cur, &nPath)
+				bj.query(cur, &nPath)
 			}
 		case subPathKey:
 			tmp, exists := bj.queryValByKeyExists(util.UnsafeStringToBytes(sub.key))
 			if exists {
-				cur = tmp.query(cur, &nPath)
+				tmp.query(cur, &nPath)
 			}
 		case subPathKeyWildcard:
 			cnt := bj.GetElemCnt()
-			for i := 0; i < cnt; i++ {
-				cur = bj.getObjectVal(i).query(cur, &nPath)
+			for i := 0; i < cnt && cur.err == nil; i++ {
+				bj.getObjectVal(i).query(cur, &nPath)
 			}
 		}
-		return cur
+		return
 	}
 
 	if bj.Type == TpCodeArray {
@@ -1040,39 +1138,39 @@ func (bj ByteJson) query(cur []ByteJson, path *Path) []ByteJson {
 		case subPathIdx:
 			idx, _, last := sub.idx.genIndex(cnt)
 			if last && idx < 0 || cnt <= idx {
-				return cur
+				return
 			}
 			if idx == subPathIdxALL {
-				for i := 0; i < cnt; i++ {
-					cur = bj.getArrayElem(i).query(cur, &nPath)
+				for i := 0; i < cnt && cur.err == nil; i++ {
+					bj.getArrayElem(i).query(cur, &nPath)
 				}
 			} else {
-				cur = bj.getArrayElem(idx).query(cur, &nPath)
+				bj.getArrayElem(idx).query(cur, &nPath)
 			}
 		case subPathRange:
 			if cnt == 0 {
-				return cur
+				return
 			}
 			se := sub.iRange.genRange(cnt)
 			if se[0] < 0 || se[1] < 0 {
-				return cur
+				return
 			}
-			for i := se[0]; i <= se[1]; i++ {
-				cur = bj.getArrayElem(i).query(cur, &nPath)
+			for i := se[0]; i <= se[1] && cur.err == nil; i++ {
+				bj.getArrayElem(i).query(cur, &nPath)
 			}
 		}
-		return cur
+		return
 	}
 	if sub.tp == subPathIdx {
 		idx, _, _ := sub.idx.genIndex(1)
 		if idx == 0 {
-			return bj.query(cur, &nPath)
+			bj.query(cur, &nPath)
+			return
 		}
 	}
 	if sub.tp == subPathRange && sub.iRange.matchesIndex(0, 1) {
-		return bj.query(cur, &nPath)
+		bj.query(cur, &nPath)
 	}
-	return cur
 }
 
 func (bj ByteJson) Query(paths []*Path) ByteJson {
@@ -1085,9 +1183,10 @@ func (bj ByteJson) Query(paths []*Path) ByteJson {
 func (bj ByteJson) QueryWithExists(paths []*Path) (ByteJson, bool) {
 	out := make([]ByteJson, 0, len(paths))
 	for _, path := range paths {
-		tmp := bj.query(nil, path)
-		if len(tmp) > 0 {
-			out = append(out, tmp...)
+		var tmp queryCollector
+		bj.query(&tmp, path)
+		if len(tmp.values) > 0 {
+			out = append(out, tmp.values...)
 		}
 	}
 	if len(out) == 0 {
@@ -1097,6 +1196,101 @@ func (bj ByteJson) QueryWithExists(paths []*Path) (ByteJson, bool) {
 		return out[0], true
 	}
 	return mergeToArray(out), true
+}
+
+// QueryWithExistsContext checks cancellation during path traversal and result
+// assembly. Match order, missing values and array wrapping follow QueryWithExists.
+func (bj ByteJson) QueryWithExistsContext(ctx context.Context, paths []*Path) (ByteJson, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	collector := queryCollector{ctx: ctx}
+	for _, path := range paths {
+		if path.IsSimple() {
+			value, exists, err := bj.querySimpleExistWithCancellation(path, true, true, ctx.Err)
+			if err != nil || len(paths) == 1 {
+				return value, exists, err
+			}
+			if exists {
+				collector.append(value)
+				if collector.err != nil {
+					return Null, false, collector.err
+				}
+			}
+			continue
+		}
+		bj.query(&collector, path)
+		if collector.err != nil {
+			return Null, false, collector.err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return Null, false, err
+	}
+	switch len(collector.values) {
+	case 0:
+		return Null, false, nil
+	case 1:
+		if len(paths) == 1 && !paths[0].mayReturnMultiple() {
+			return collector.values[0], true, nil
+		}
+	}
+	value, err := mergeToArrayWithContext(ctx, collector.values)
+	return value, err == nil, err
+}
+
+// QueryWithMemory uses the ordinary JSON path semantics while reserving each
+// dynamic match buffer and the merged result before allocating it. Like
+// QueryWithExists, it does not validate the input document. The caller owns
+// the returned result reservation and must release it after the result is no
+// longer used; temporary match reservations are released before return.
+func (bj ByteJson) QueryWithMemory(path *Path, reserve func(uint64) (func(), error)) (ByteJson, bool, func(), error) {
+	if path == nil {
+		return Null, false, nil, moerr.NewInvalidInputNoCtx("invalid JSON query path")
+	}
+	if path.IsSimple() {
+		value, exists := bj.querySimpleExist(path, true)
+		return value, exists, nil, nil
+	}
+	collector := queryCollector{reserve: reserve}
+	defer collector.close()
+	bj.query(&collector, path)
+	if collector.err != nil {
+		return Null, false, nil, collector.err
+	}
+	if len(collector.values) == 0 {
+		return Null, false, nil, nil
+	}
+	if len(collector.values) == 1 && !path.mayReturnMultiple() {
+		return collector.values[0], true, nil, nil
+	}
+	if uint64(len(collector.values)) > (math.MaxUint32-headerSize)/valEntrySize {
+		return Null, false, nil, moerr.NewInvalidInputNoCtx("JSON query result size overflow")
+	}
+	total := uint64(headerSize) + uint64(len(collector.values))*valEntrySize
+	for _, value := range collector.values {
+		if value.Type != TpCodeLiteral {
+			if uint64(len(value.Data)) > math.MaxUint32-total {
+				return Null, false, nil, moerr.NewInvalidInputNoCtx("JSON query result size overflow")
+			}
+			total += uint64(len(value.Data))
+		}
+	}
+	if total > math.MaxUint32 || total > uint64(math.MaxInt) {
+		return Null, false, nil, moerr.NewInvalidInputNoCtx("JSON query result size overflow")
+	}
+	var release func()
+	if reserve != nil {
+		var err error
+		release, err = reserve(total)
+		if err != nil {
+			if release != nil {
+				release()
+			}
+			return Null, false, nil, err
+		}
+	}
+	return mergeToArray(collector.values), true, release, nil
 }
 
 // PathExists reports whether path selects at least one JSON value. A selected
@@ -1219,34 +1413,48 @@ func (bj ByteJson) querySimpleExist(path *Path, autowrapScalarIndex bool) (ByteJ
 // querySimpleExistWithWrapping keeps scalar and object index wrapping explicit.
 // ARRAY_INSERT must follow only real arrays when seeking its parent.
 func (bj ByteJson) querySimpleExistWithWrapping(path *Path, autowrapScalarIndex, autowrapObjectIndex bool) (ByteJson, bool) {
-	cur := bj
-	// don't go through th step(), recursive call route.  We know
-	// we have a simple path, each step will bring us to ONE SINGLE next value.
+	value, exists, _ := bj.querySimpleExistWithCancellation(path, autowrapScalarIndex, autowrapObjectIndex, nil)
+	return value, exists
+}
 
-	for _, sub := range path.paths {
+func (bj ByteJson) querySimpleExistWithCancellation(path *Path, autowrapScalarIndex, autowrapObjectIndex bool, checkCanceled func() error) (ByteJson, bool, error) {
+	cur := bj
+	// Each step of a simple path resolves to at most one value.
+
+	if checkCanceled != nil {
+		if err := checkCanceled(); err != nil {
+			return Null, false, err
+		}
+	}
+	for i, sub := range path.paths {
+		if checkCanceled != nil && i != 0 && i%queryCheckInterval == 0 {
+			if err := checkCanceled(); err != nil {
+				return Null, false, err
+			}
+		}
 		if cur.Type == TpCodeObject {
 			switch sub.tp {
 			case subPathIdx:
 				if !autowrapObjectIndex {
-					return Null, false
+					return Null, false, nil
 				}
 				// obj[0] is itself, continue
 				start, _, _ := sub.idx.genIndex(1)
 				if start != 0 {
-					return Null, false
+					return Null, false, nil
 				}
 			case subPathKey:
 				var ok bool
 				cur, ok = cur.queryValByKeyExists(util.UnsafeStringToBytes(sub.key))
 				if !ok {
-					return Null, false
+					return Null, false, nil
 				}
 			default:
-				return Null, false
+				return Null, false, nil
 			}
 		} else if cur.Type == TpCodeArray {
 			if sub.tp != subPathIdx {
-				return Null, false
+				return Null, false, nil
 			}
 			cnt := cur.GetElemCnt()
 			idx, _, _ := sub.idx.genIndex(cnt)
@@ -1255,7 +1463,7 @@ func (bj ByteJson) querySimpleExistWithWrapping(path *Path, autowrapScalarIndex,
 			// if (last && idx < 0) || cnt <= idx {
 			if idx < 0 || cnt <= idx {
 				// out of range
-				return Null, false
+				return Null, false, nil
 			} else {
 				cur = cur.getArrayElem(idx)
 			}
@@ -1266,10 +1474,10 @@ func (bj ByteJson) querySimpleExistWithWrapping(path *Path, autowrapScalarIndex,
 					continue
 				}
 			}
-			return Null, false
+			return Null, false, nil
 		}
 	}
-	return cur, true
+	return cur, true, nil
 }
 
 func (bj ByteJson) QuerySimple(paths []*Path) ByteJson {
@@ -1633,177 +1841,135 @@ type parser struct {
 	ctx      context.Context
 	src      []byte
 	stack    []*Group
-	tz       *json2.Tokenizer
-	state    func(*parser) int
+	tz       *json.Tokenizer
 	top      Node
+	done     bool // the top-level value is complete
 	maxDepth int
 	depthErr error
+
+	// index maps the keys of a wide object on the stack to their positions,
+	// so a duplicate key is found without scanning the keys; nil for the
+	// others.
+	index []map[string]int
+
+	// cancel makes the parser return ctx.Err() once ctx is done, checking
+	// every jsonParseItems tokens or jsonParseChunk bytes. The text is not
+	// validated first, so any invalid text is an invalid input error, and
+	// the writer sorts object keys, cancellably.
+	cancel    bool
+	items     int
+	nextCheck int
+	cancelErr error
 }
+
+// wideObject is the key count from which an object's keys are indexed.
+const wideObject = 8
 
 func (p *parser) do() (Node, error) {
 	p.stack = make([]*Group, 0, 2)
-	p.tz = json2.NewTokenizer(p.src)
-	p.state = (*parser).stateBeginValue
+	p.tz = json.NewTokenizer(p.src)
+	p.nextCheck = jsonParseChunk
+	for p.tz.Next() && p.checkCancel() && p.token() {
+	}
+	err := p.tz.Err()
+	if err == nil && p.depthErr == nil && p.cancelErr == nil {
+		return p.top, nil
+	}
+	for _, g := range p.stack {
+		g.free()
+	}
 	var z Node
-	for {
-		if !p.tz.Next() {
-			for _, g := range p.stack {
-				g.free()
-			}
-			return z, io.ErrUnexpectedEOF
+	if p.cancelErr != nil {
+		p.top.Free()
+		p.top = Node{}
+		return z, p.cancelErr
+	}
+	if p.depthErr != nil {
+		return z, p.depthErr
+	}
+	if p.cancel {
+		p.top.Free()
+		p.top = Node{}
+		return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json text at byte %d", len(p.src)-p.tz.Remaining())
+	}
+	sequence := errors.Is(err, json.ErrTokenSequence)
+	if p.done {
+		p.top.Free()
+		p.top = Node{}
+		if sequence {
+			return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
 		}
-		switch p.state(p) {
-		case scanError:
-			for _, g := range p.stack {
-				g.free()
-			}
-			if p.depthErr != nil {
-				return z, p.depthErr
-			}
-			if errors.Is(p.tz.Err, io.EOF) {
-				return z, io.ErrUnexpectedEOF
-			}
-			var se *json.SyntaxError
-			if p.tz.Remaining() == 0 && errors.As(p.tz.Err, &se) {
-				return z, io.ErrUnexpectedEOF
-			}
-			return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-		case scanEnd:
-			if p.tz.Next() {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInvalidInputf(parseErrorContext(p.ctx), "invalid json: %s", p.src)
-			}
-			if p.tz.Err != nil {
-				p.top.Free()
-				p.top = Node{}
-				return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", p.tz.Err)
-			}
-			return p.top, nil
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
+	}
+	if sequence {
+		return z, moerr.NewInternalErrorf(parseErrorContext(p.ctx), "parse json: %v", err)
+	}
+	// Truncated text, and a malformed token, are an unexpected EOF: callers
+	// such as the JSONLINE reader tell the two apart by the text.
+	return z, io.ErrUnexpectedEOF
+}
+
+// checkCancel counts the token and, when cancellable, checks the context once
+// per jsonParseItems tokens or jsonParseChunk bytes. It returns false once the
+// context is done.
+func (p *parser) checkCancel() bool {
+	if !p.cancel {
+		return true
+	}
+	p.items++
+	if pos := len(p.src) - p.tz.Remaining(); p.items >= jsonParseItems || pos >= p.nextCheck {
+		p.items, p.nextCheck = 0, pos+jsonParseChunk
+		if p.cancelErr = p.ctx.Err(); p.cancelErr != nil {
+			return false
 		}
 	}
+	return true
 }
 
-const (
-	scanContinue = iota
-	scanEnd      // top-level value ended *before* this byte; known to be first "stop" result
-	scanError    // hit an error, scanner.err.
-)
-
-func (p *parser) stateBeginValue() int {
-	k := p.tz.Kind()
-
-	switch k.Class() {
-	case json2.Array:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateBeginValueOrEmpty
-		return scanContinue
-	case json2.Object:
-		if !p.openGroup(k) {
-			return scanError
-		}
-		p.state = (*parser).stateObjectKeyOrEmpty
-		return scanContinue
-	}
-
-	var n Node
-	switch k.Class() {
-	case json2.String:
-		n = Node{string(p.tz.String())}
-	case json2.Num:
-		n = Node{json.Number(p.tz.Value)}
-	case json2.Bool:
-		n = Node{p.tz.Bool()}
-	case json2.Null:
-		n = Node{nil}
-	default:
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: looking for beginning of value")
-		return scanError
-	}
-	if p.tz.Depth != 0 {
-		p.appendToLastGroup(n)
-		p.state = (*parser).stateEndValue
-		return scanContinue
-	}
-
-	p.top = n
-	p.state = nil
-	return scanEnd
-}
-
-func (p *parser) stateBeginValueOrEmpty() int {
-	if p.tz.Delim == ']' {
-		return p.stateEndValue()
-	}
-
-	return p.stateBeginValue()
-}
-
-func (p *parser) stateObjectKey() int {
-	if p.tz.Kind().Class() != json2.String || !p.tz.IsKey {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: object key")
-		return scanError
-	}
-
-	g := p.stack[len(p.stack)-1]
-	g.Keys = append(g.Keys, string(p.tz.String()))
-	p.state = (*parser).stateColon
-	return scanContinue
-}
-
-func (p *parser) stateObjectKeyOrEmpty() int {
-	if p.tz.Delim == '}' {
-		return p.stateEndValue()
-	}
-
-	return p.stateObjectKey()
-}
-
-func (p *parser) stateColon() int {
-	if p.tz.Delim != ':' {
-		p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: after object key")
-		return scanError
-	}
-	p.state = (*parser).stateBeginValue
-	return scanContinue
-}
-
-func (p *parser) stateEndValue() int {
-	if p.tz.Delim == ']' || p.tz.Delim == '}' {
+// token adds the tokenizer's current token to the document. It returns false
+// when the document is too deep.
+func (p *parser) token() bool {
+	tz := p.tz
+	switch tz.Delim() {
+	case '{', '[':
+		return p.openGroup(tz.Delim() == '{')
+	case '}', ']':
 		p.closeGroup()
-		if p.tz.Depth == 0 {
-			p.state = nil
-			return scanEnd
-		}
-		p.state = (*parser).stateEndValue
-		return scanContinue
+		return true
 	}
-
-	if p.tz.Delim == ',' {
+	if tz.IsKey() {
 		g := p.stack[len(p.stack)-1]
-		if g.Obj {
-			p.state = (*parser).stateObjectKey
-		} else {
-			p.state = (*parser).stateBeginValue
-		}
-		return scanContinue
+		g.Keys = append(g.Keys, string(tz.String()))
+		return true
 	}
-
-	p.tz.Err = moerr.NewInvalidInput(parseErrorContext(p.ctx), "invalid json: end value")
-	return scanError
+	var n Node
+	switch tz.Kind() {
+	case json.KindString:
+		n = Node{string(tz.String())}
+	case json.KindNum:
+		n = Node{json.Number(tz.Raw())}
+	case json.KindBool:
+		n = Node{tz.Bool()}
+	case json.KindNull:
+		n = Node{nil}
+	}
+	if len(p.stack) != 0 {
+		p.appendToLastGroup(n)
+	} else {
+		p.top, p.done = n, true
+	}
+	return true
 }
 
-func (p *parser) openGroup(k json2.Kind) bool {
+func (p *parser) openGroup(obj bool) bool {
 	if p.maxDepth > 0 && len(p.stack) >= p.maxDepth {
 		p.depthErr = newJSONDocumentDepthError(p.maxDepth)
-		p.tz.Err = p.depthErr
 		return false
 	}
 	g := reuse.Alloc[Group](nil)
-	g.Obj = k == json2.Object
+	g.Obj = obj
 	p.stack = append(p.stack, g)
+	p.index = append(p.index, nil)
 	return true
 }
 
@@ -1811,33 +1977,57 @@ func (p *parser) closeGroup() {
 	n := len(p.stack) - 1
 	g := p.stack[n]
 	p.stack = p.stack[:n]
+	p.index[n] = nil
+	p.index = p.index[:n]
 
-	if g.Obj {
+	// A cancellable parse leaves the keys to the writer's cancellable sort.
+	if g.Obj && !p.cancel {
 		g.sortKeys()
 	}
 
 	if len(p.stack) == 0 {
-		p.top = Node{g}
+		p.top, p.done = Node{g}, true
 		return
 	}
 	p.appendToLastGroup(Node{g})
 }
 
+// appendToLastGroup adds n to the innermost open container. In an object, a
+// repeated key keeps its first position and takes the last value.
 func (p *parser) appendToLastGroup(n Node) {
-	g := p.stack[len(p.stack)-1]
+	top := len(p.stack) - 1
+	g := p.stack[top]
 	if !g.Obj || len(g.Keys) <= 1 {
 		g.Values = append(g.Values, n)
 		return
 	}
 
 	last := len(g.Keys) - 1
-	dupIdx := slices.Index(g.Keys[:last], g.Keys[last])
+	dupIdx := -1
+	if last < wideObject {
+		dupIdx = slices.Index(g.Keys[:last], g.Keys[last])
+	} else {
+		index := p.index[top]
+		if index == nil {
+			index = make(map[string]int, 2*wideObject)
+			for i, k := range g.Keys[:last] {
+				index[k] = i
+			}
+			p.index[top] = index
+		}
+		if i, ok := index[g.Keys[last]]; ok {
+			dupIdx = i
+		} else {
+			index[g.Keys[last]] = last
+		}
+	}
 	if dupIdx < 0 {
 		g.Values = append(g.Values, n)
 		return
 	}
 	old := g.Values[dupIdx]
 	old.Free()
+	g.Keys[last] = ""
 	g.Keys = g.Keys[:last]
 	g.Values[dupIdx] = n
 }
@@ -1870,6 +2060,7 @@ func (g *Group) reset() {
 
 func (g *Group) free() {
 	g.Obj = false
+	clear(g.Keys)
 	g.Keys = g.Keys[:0]
 	for _, sub := range g.Values {
 		sg, ok := sub.V.(*Group)
@@ -1878,6 +2069,7 @@ func (g *Group) free() {
 		}
 		sg.free()
 	}
+	clear(g.Values)
 	g.Values = g.Values[:0]
 	reuse.Free(g, nil)
 }
@@ -1898,7 +2090,66 @@ func (g *groupSortKeys) Swap(i, j int) {
 }
 
 type byteJsonWriter struct {
-	buf []byte
+	buf    []byte
+	cancel *jsonWriteBudget
+}
+
+func (w *byteJsonWriter) reserve(ctx context.Context, size int) error {
+	if w.cancel == nil || cap(w.buf)-len(w.buf) >= size {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	buf := make([]byte, len(w.buf), max(len(w.buf)+size, cap(w.buf)+cap(w.buf)/2))
+	for start := 0; start < len(buf); start += jsonParseChunk {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		end := min(len(buf), start+jsonParseChunk)
+		copy(buf[start:end], w.buf[start:end])
+	}
+	w.buf = buf
+	return nil
+}
+
+func (w *byteJsonWriter) extend(ctx context.Context, size int) error {
+	if w.cancel == nil {
+		w.buf = extendByte(w.buf, size)
+		return nil
+	}
+	if err := w.reserve(ctx, size); err != nil {
+		return err
+	}
+	// The cancellable writer only appends and its spare capacity is zeroed.
+	for size > 0 {
+		chunk := min(size, jsonParseChunk)
+		if err := w.cancel.check(ctx, chunk); err != nil {
+			return err
+		}
+		w.buf = w.buf[:len(w.buf)+chunk]
+		size -= chunk
+	}
+	return nil
+}
+
+func (w *byteJsonWriter) appendText(ctx context.Context, text string) error {
+	if w.cancel == nil {
+		w.buf = append(w.buf, text...)
+		return nil
+	}
+	if err := w.reserve(ctx, len(text)); err != nil {
+		return err
+	}
+	for len(text) > 0 {
+		chunk := min(len(text), jsonParseChunk)
+		if err := w.cancel.check(ctx, chunk); err != nil {
+			return err
+		}
+		w.buf = append(w.buf, text[:chunk]...)
+		text = text[chunk:]
+	}
+	return nil
 }
 
 func (w *byteJsonWriter) writeNode(root bool, node Node) (TpCode, uint32, error) {
@@ -1906,6 +2157,14 @@ func (w *byteJsonWriter) writeNode(root bool, node Node) (TpCode, uint32, error)
 }
 
 func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, node Node) (TpCode, uint32, error) {
+	if w.cancel != nil {
+		if err := w.cancel.check(ctx, 16); err != nil {
+			return 0, 0, err
+		}
+		if err := w.reserve(ctx, 16); err != nil {
+			return 0, 0, err
+		}
+	}
 	start := len(w.buf)
 	switch val := node.V.(type) {
 	case *Group:
@@ -1921,19 +2180,31 @@ func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, no
 			w.buf = endian.AppendUint32(w.buf, uint32(n))
 			w.buf = endian.AppendUint32(w.buf, 0) // object buf length
 
-			w.buf = extendByte(w.buf, n*(keyEntrySize+valEntrySize))
+			if w.cancel != nil && n > 1 {
+				if err := sortJSONKeysCancellable(ctx, w.cancel, obj); err != nil {
+					return 0, 0, err
+				}
+			}
+			if err := w.extend(ctx, n*(keyEntrySize+valEntrySize)); err != nil {
+				return 0, 0, err
+			}
 
 			loc := uint32(headerSize + n*(keyEntrySize+valEntrySize))
 			for i, k := range keys {
 				o := baseOffset + headerSize + i*keyEntrySize
 				length := uint32(len(k))
 				if length > math.MaxUint16 {
+					if w.cancel != nil {
+						return 0, 0, moerr.NewInvalidInputf(parseErrorContext(ctx), "json key exceeds %d bytes", math.MaxUint16)
+					}
 					return 0, 0, moerr.NewInvalidInputf(parseErrorContext(ctx), "json key %s", k)
 				}
 				endian.PutUint32(w.buf[o:], loc)
 				endian.PutUint16(w.buf[o+keyOriginOff:], uint16(length))
 				loc += length
-				w.buf = append(w.buf, k...)
+				if err := w.appendText(ctx, k); err != nil {
+					return 0, 0, err
+				}
 			}
 
 			for i := range keys {
@@ -1964,7 +2235,9 @@ func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, no
 		}
 		w.buf = endian.AppendUint32(w.buf, uint32(n))
 		w.buf = endian.AppendUint32(w.buf, 0) // array buf length
-		w.buf = extendByte(w.buf, n*5)
+		if err := w.extend(ctx, n*valEntrySize); err != nil {
+			return 0, 0, err
+		}
 
 		loc := uint32(headerSize + n*valEntrySize)
 		for i := range arr.Values {
@@ -1999,6 +2272,13 @@ func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, no
 		}
 		return TpCodeLiteral, uint32(LiteralNull), nil
 	case json.Number:
+		if w.cancel != nil && len(val) > jsonParseChunk {
+			short, err := shortJSONFloat(ctx, string(val))
+			if err != nil {
+				return 0, 0, err
+			}
+			val = json.Number(short)
+		}
 		tp, data, err := w.parseNumberWithContext(ctx, val)
 		if err != nil {
 			return 0, 0, err
@@ -2012,7 +2292,14 @@ func (w *byteJsonWriter) writeNodeWithContext(ctx context.Context, root bool, no
 		if root {
 			w.buf = append(w.buf, byte(TpCodeString))
 		}
-		w.buf = addString(w.buf, val)
+		if w.cancel == nil {
+			w.buf = addString(w.buf, val)
+		} else {
+			w.buf = binary.AppendUvarint(w.buf, uint64(len(val)))
+			if err := w.appendText(ctx, val); err != nil {
+				return 0, 0, err
+			}
+		}
 		return TpCodeString, uint32(len(w.buf) - start), nil
 	default:
 		return 0, 0, moerr.NewInvalidInputf(parseErrorContext(ctx), "unknown type %T", node)

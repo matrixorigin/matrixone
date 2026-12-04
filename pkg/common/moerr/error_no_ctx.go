@@ -433,8 +433,8 @@ func NewLockWaitTimeoutNoCtx() *Error {
 	return newError(Context(), ErrLockWaitTimeout)
 }
 
-func NewLockNeedUpgradeNoCtx() *Error {
-	return newError(Context(), ErrLockNeedUpgrade)
+func NewLockCapacityExceededNoCtx() *Error {
+	return newError(Context(), ErrLockCapacityExceeded)
 }
 
 func NewUDFAlreadyExistsNoCtx(f string) *Error {
@@ -552,4 +552,12 @@ func NewIndexTooManyBadRecordsNoCtx(limit int64, pk string, detail string) *Erro
 
 func NewIndexAllRowsBadNoCtx(rows int64, pk string, detail string) *Error {
 	return newError(Context(), ErrIndexAllRowsBad, rows, pk, detail)
+}
+
+func NewIndexInvalidJSONNoCtx(detail string) *Error {
+	return newError(Context(), ErrIndexInvalidJSON, detail)
+}
+
+func NewIndexDatalinkNoCtx(detail string) *Error {
+	return newError(Context(), ErrIndexDatalink, detail)
 }

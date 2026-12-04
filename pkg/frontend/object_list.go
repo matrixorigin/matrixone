@@ -194,9 +194,10 @@ func handleObjectList(
 	defer resultBatch.Clean(mp)
 
 	// Build columns from result batch (which already includes dbname and tablename)
-	if resultBatch != nil && resultBatch.Attrs != nil {
-		for i := 0; i < len(resultBatch.Attrs); i++ {
-			attr := resultBatch.Attrs[i]
+	// The result batch's columns are logtailreplay.ObjectListAttrs.
+	if resultBatch != nil {
+		for i := 0; i < len(resultBatch.Vecs); i++ {
+			attr := logtailreplay.ObjectListAttrs[i]
 			col := new(MysqlColumn)
 			// Map dbname/tablename to "db name"/"table name" for display
 			if attr == "dbname" {
@@ -313,7 +314,16 @@ func collectObjectListForTable(
 		return moerr.NewInternalError(ctx, fmt.Sprintf("failed to get table: %v", err))
 	}
 
-	if strings.ToUpper(table.GetTableDef(ctx).TableType) == "V" {
+	def := table.GetTableDef(ctx)
+	if def == nil {
+		return moerr.NewInternalError(ctx, "table definition is unavailable for index relation admission")
+	}
+	if caller := hiddenIndexCaller(ctx); caller != nil {
+		if err := checkResolvedIndexRelation(&ExecCtx{reqCtx: ctx, ses: caller}, tablename, def.Name, def.TableType, def.FeatureFlag); err != nil {
+			return err
+		}
+	}
+	if strings.ToUpper(def.TableType) == "V" {
 		return nil
 	}
 
@@ -426,7 +436,7 @@ func GetObjectListWithoutSession(
 	}
 
 	// Create object list batch
-	bat := logtailreplay.CreateObjectListBatch()
+	bat := logtailreplay.CreateObjectListBatch(mp)
 
 	// If dbname is specified, collect for that specific database
 	if len(dbname) > 0 {
@@ -538,6 +548,12 @@ func handleInternalObjectList(ses FeSession, execCtx *ExecCtx, ic *InternalCmdOb
 	if err != nil {
 		return err
 	}
+	// An explicit table-level snapshot is a user-selected root, including a
+	// legacy snapshot of a physical index. Keep generated index children of
+	// an authorized base table on their existing internal collection path.
+	if scope.TableName != "" {
+		ctx = withHiddenIndexCaller(ctx, ses)
+	}
 
 	// Build tree.ObjectList statement for ProcessObjectList
 	stmt := &tree.ObjectList{
@@ -580,9 +596,10 @@ func handleInternalObjectList(ses FeSession, execCtx *ExecCtx, ic *InternalCmdOb
 	defer resultBatch.Clean(mp)
 
 	// Step 4: Build columns from result batch
-	if resultBatch != nil && resultBatch.Attrs != nil {
-		for i := 0; i < len(resultBatch.Attrs); i++ {
-			attr := resultBatch.Attrs[i]
+	// The result batch's columns are logtailreplay.ObjectListAttrs.
+	if resultBatch != nil {
+		for i := 0; i < len(resultBatch.Vecs); i++ {
+			attr := logtailreplay.ObjectListAttrs[i]
 			col := new(MysqlColumn)
 			if attr == "dbname" {
 				col.SetName("db name")

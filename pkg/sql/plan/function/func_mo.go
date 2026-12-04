@@ -132,16 +132,15 @@ func MoTableSize(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) (err error) {
 
 	useOldStr := GetUseOldImplVariable(proc)
 	if useOldStr {
 		// the old implement
-		return MoTableSizeOld(iVecs, result, proc, length, selectList)
+		return MoTableSizeOld(iVecs, result, proc, length)
 	}
 
-	return MoTableSizeNew(iVecs, result, proc, length, selectList)
+	return MoTableSizeNew(iVecs, result, proc, length)
 }
 
 func MoTableRows(
@@ -149,16 +148,15 @@ func MoTableRows(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) (err error) {
 
 	useOldStr := GetUseOldImplVariable(proc)
 	if useOldStr {
 		// the old implement
-		return MoTableRowsOld(iVecs, result, proc, length, selectList)
+		return MoTableRowsOld(iVecs, result, proc, length)
 	}
 
-	return MoTableRowsNew(iVecs, result, proc, length, selectList)
+	return MoTableRowsNew(iVecs, result, proc, length)
 }
 
 //#region MoTableSizeRows New Implements
@@ -287,12 +285,31 @@ func isSubscribedTable(
 	return sub, nil
 }
 
+// checkSubscribedIndexRelation resolves the published relation in the
+// publisher's account using the executing statement's transaction. The
+// subscription metadata gives IDs but not the relation kind, and an older
+// index relation may have been renamed outside the reserved namespace.
+func checkSubscribedIndexRelation(proc *process.Process, eng engine.Engine, txn client.TxnOperator, sub subscription) error {
+	ctx := defines.AttachAccountId(proc.Ctx, uint32(sub.oriAccId))
+	db, err := eng.Database(ctx, sub.oriDatabaseName, txn)
+	if err != nil {
+		return err
+	}
+	rel, err := db.Relation(ctx, sub.oriTableName, nil)
+	if err != nil {
+		return err
+	}
+	if rel.GetDBID(ctx) != sub.oriDatabaseId || rel.GetTableID(ctx) != sub.oriTableId {
+		return moerr.NewInternalError(proc.Ctx, "subscription relation changed during statistics lookup")
+	}
+	return process.CheckIndexRelationDefinitionAccess(proc, rel.GetTableName(), rel.GetTableDef(ctx))
+}
+
 func MoTableSizeRowsHelper(
 	iVecs []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 	executor *atomic.Pointer[GetMoTableSizeRowsFuncType],
 	fallback executeLogicOfOverload,
 ) (err error) {
@@ -374,6 +391,9 @@ func MoTableSizeRowsHelper(
 				continue
 			}
 
+			if err = process.CheckIndexRelationAccess(proc, tblName, "", 0); err != nil {
+				return nil, nil, nil, err
+			}
 			if ok, err = specialTableFilterForNonSys(proc.Ctx, dbName, tblName); ok && err == nil {
 				positions[i] = -2 // special table
 				continue
@@ -397,7 +417,9 @@ func MoTableSizeRowsHelper(
 				proc, accountId, db, dbName, tblName); err != nil {
 				return nil, nil, nil, err
 			} else if sub.valid {
-				// is subscription
+				if err = checkSubscribedIndexRelation(proc, eng, txn, sub); err != nil {
+					return nil, nil, nil, err
+				}
 				accIds = append(accIds, sub.oriAccId)
 				dbIds = append(dbIds, sub.oriDatabaseId)
 				tblIds = append(tblIds, sub.oriTableId)
@@ -410,6 +432,9 @@ func MoTableSizeRowsHelper(
 					return nil, nil, nil, err
 				}
 
+				if err = process.CheckIndexRelationDefinitionAccess(proc, rel.GetTableName(), rel.GetTableDef(proc.Ctx)); err != nil {
+					return nil, nil, nil, err
+				}
 				accIds = append(accIds, uint64(accountId))
 				dbIds = append(dbIds, uint64(rel.GetDBID(proc.Ctx)))
 				tblIds = append(tblIds, uint64(rel.GetTableID(proc.Ctx)))
@@ -437,7 +462,7 @@ func MoTableSizeRowsHelper(
 		if err := proc.Ctx.Err(); err != nil {
 			return err
 		}
-		return fallback(iVecs, result, proc, length, selectList)
+		return fallback(iVecs, result, proc, length)
 	}
 	if len(ret) != len(tblIds) {
 		return moerr.NewInternalError(proc.Ctx, "MoTableSizeRows: invalid statistics cardinality")
@@ -460,10 +485,8 @@ func MoTableSizeNew(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) (err error) {
-
-	return MoTableSizeRowsHelper(iVecs, result, proc, length, selectList, &GetMoTableSizeFunc, MoTableSizeOld)
+	return MoTableSizeRowsHelper(iVecs, result, proc, length, &GetMoTableSizeFunc, MoTableSizeOld)
 }
 
 func MoTableRowsNew(
@@ -471,17 +494,15 @@ func MoTableRowsNew(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) (err error) {
-
-	return MoTableSizeRowsHelper(iVecs, result, proc, length, selectList, &GetMoTableRowsFunc, MoTableRowsOld)
+	return MoTableSizeRowsHelper(iVecs, result, proc, length, &GetMoTableRowsFunc, MoTableRowsOld)
 }
 
 //#endregion MoTableSizeRows New Implements
 
 //#region MoTableSizeRows Old Implements
 
-func MoTableRowsOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func MoTableRowsOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	rs := vector.MustFunctionResult[int64](result)
 	dbs := vector.GenerateFunctionStrParameter(ivecs[0])
 	tbls := vector.GenerateFunctionStrParameter(ivecs[1])
@@ -507,6 +528,9 @@ func MoTableRowsOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 		} else {
 			var rel engine.Relation
 			dbStr, tblStr := string(db), string(tbl)
+			if err = process.CheckIndexRelationAccess(proc, tblStr, "", 0); err != nil {
+				return err
+			}
 
 			if ok, err = specialTableFilterForNonSys(foolCtx, dbStr, tblStr); ok && err == nil {
 				if err = rs.Append(int64(0), false); err != nil {
@@ -566,6 +590,9 @@ func MoTableRowsOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 			if err != nil {
 				return err
 			}
+			if err = process.CheckIndexRelationDefinitionAccess(proc, rel.GetTableName(), rel.GetTableDef(foolCtx)); err != nil {
+				return err
+			}
 
 			var rows uint64
 			if rows, err = rel.Rows(foolCtx); err != nil {
@@ -580,7 +607,7 @@ func MoTableRowsOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	return nil
 }
 
-func MoTableSizeOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+func MoTableSizeOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	rs := vector.MustFunctionResult[int64](result)
 	dbs := vector.GenerateFunctionStrParameter(ivecs[0])
 	tbls := vector.GenerateFunctionStrParameter(ivecs[1])
@@ -605,6 +632,9 @@ func MoTableSizeOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 		} else {
 			var rel engine.Relation
 			dbStr, tblStr := string(db), string(tbl)
+			if err = process.CheckIndexRelationAccess(proc, tblStr, "", 0); err != nil {
+				return err
+			}
 
 			if ok, err = specialTableFilterForNonSys(foolCtx, dbStr, tblStr); ok && err == nil {
 				if err = rs.Append(int64(0), false); err != nil {
@@ -667,6 +697,9 @@ func MoTableSizeOld(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 
 			rel, err = dbo.Relation(foolCtx, tblStr, nil)
 			if err != nil {
+				return err
+			}
+			if err = process.CheckIndexRelationDefinitionAccess(proc, rel.GetTableName(), rel.GetTableDef(foolCtx)); err != nil {
 				return err
 			}
 
@@ -751,16 +784,16 @@ func specialTableFilterForNonSys(ctx context.Context, dbStr, tblStr string) (boo
 }
 
 // MoTableColMax return the max value of the column
-func MoTableColMax(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return moTableColMaxMinImpl("mo_table_col_max", ivecs, result, proc, length, selectList)
+func MoTableColMax(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return moTableColMaxMinImpl("mo_table_col_max", ivecs, result, proc, length)
 }
 
 // MoTableColMax return the max value of the column
-func MoTableColMin(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return moTableColMaxMinImpl("mo_table_col_min", ivecs, result, proc, length, selectList)
+func MoTableColMin(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return moTableColMaxMinImpl("mo_table_col_min", ivecs, result, proc, length)
 }
 
-func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	e, ok := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
 	if !ok || proc.GetTxnOperator() == nil {
 		return moerr.NewInternalError(proc.Ctx, "MoTableColMaxMin: txn operator is nil")
@@ -838,9 +871,18 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 			if err != nil {
 				return err
 			}
-			tableColumns, err := rel.TableColumns(ctx)
-			if err != nil {
+			planner := rel.GetTableDef(ctx)
+			if err = process.CheckIndexRelationDefinitionAccess(proc, rel.GetTableName(), planner); err != nil {
 				return err
+			}
+			var attrs []*engine.Attribute
+			source, ok := rel.(interface{ MaxAndMinValuesUsePlannerColumns() bool })
+			usePlanner := planner != nil && ok && source.MaxAndMinValuesUsePlannerColumns()
+			if !usePlanner {
+				attrs, err = rel.TableColumns(ctx)
+				if err != nil {
+					return err
+				}
 			}
 			ranges, err := rel.Ranges(ctx, engine.DefaultRangesParam)
 			if err != nil {
@@ -863,15 +905,32 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 				}
 
 				// BUG: if user drop the col and add it back with the same name within the same txn, the result will be wrong.
-				for j := range tableColumns {
-					if strings.EqualFold(tableColumns[j].Name, columnStr) {
-						strval := getValueInStr(tValues[j][minMaxIdx])
-						if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
-							return err
+				var columnIndex int
+				if usePlanner {
+					columnIndex = plannerExtremaColumnIndex(planner.Cols, columnStr, len(tValues))
+				} else {
+					columnIndex = -1
+					for j := range attrs[:min(len(attrs), len(tValues))] {
+						if strings.EqualFold(attrs[j].Name, columnStr) {
+							columnIndex = j
+							break
 						}
-						getValueFailed = false
-						break
 					}
+				}
+				if columnIndex >= 0 {
+					// Decimal extrema need the chosen column's scale to render
+					// the formatted value; every other type ignores it.
+					var scale int32
+					if usePlanner {
+						scale = planner.Cols[columnIndex].Typ.Scale
+					} else {
+						scale = attrs[columnIndex].Type.Scale
+					}
+					strval := getValueInStr(tValues[columnIndex][minMaxIdx], scale)
+					if err = rs.AppendMustBytesValue(functionUtil.QuickStrToBytes(strval)); err != nil {
+						return err
+					}
+					getValueFailed = false
 				}
 			}
 			if getValueFailed {
@@ -884,7 +943,20 @@ func moTableColMaxMinImpl(fnName string, parameters []*vector.Vector, result vec
 	return nil
 }
 
-func getValueInStr(value any) string {
+// MaxAndMinValues omits the trailing physical row ID. Keep the planner's
+// positions because hidden data columns still occupy slots in the result.
+func plannerExtremaColumnIndex(cols []*plan.ColDef, name string, valueCount int) int {
+	for i, col := range cols[:min(len(cols), valueCount)] {
+		if strings.EqualFold(col.OriginName, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// getValueInStr renders one zonemap extremum. The scale is the chosen
+// column's declared scale and is only read by the DECIMAL renderings.
+func getValueInStr(value any, scale int32) string {
 	switch v := value.(type) {
 	case bool:
 		if v {
@@ -939,9 +1011,9 @@ func getValueInStr(value any) string {
 	case types.Uuid:
 		return v.String()
 	case types.Decimal64:
-		return v.Format(0)
+		return v.Format(scale)
 	case types.Decimal128:
-		return v.Format(0)
+		return v.Format(scale)
 	case types.Enum:
 		return v.String()
 	default:
@@ -1005,7 +1077,7 @@ var (
 
 // enum("a","b","c") -> CastIndexToValue(1) -> "a"
 // CastIndexToValue returns enum type index according to the value
-func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
 	indexs := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
@@ -1044,7 +1116,7 @@ func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 
 // enum("a","b","c") -> CastValueToIndex("a") -> 1
 // CastValueToIndex returns enum type index according to the value
-func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Enum](result)
 	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
 	enumValues := vector.GenerateFunctionStrParameter(ivecs[1])
@@ -1055,12 +1127,6 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	defer warnings.Reset()
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if enumSetConversionSkipped(selectList, i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
 		enumValue, enumValNull := enumValues.GetStrValue(i)
 		if typeEnumNull || enumValNull {
@@ -1130,6 +1196,8 @@ type enumValueIndex struct {
 	values        []string
 	exactIndexes  map[string]types.Enum
 	foldedIndexes map[string]types.Enum
+	// trimmedIndexes is non-nil only when a stored label has trailing spaces.
+	trimmedIndexes map[string]types.Enum
 }
 
 func buildEnumValueIndex(enumValues string) *enumValueIndex {
@@ -1137,7 +1205,10 @@ func buildEnumValueIndex(enumValues string) *enumValueIndex {
 		return nil
 	}
 
-	values := strings.Split(enumValues, ",")
+	return newEnumValueIndex(strings.Split(enumValues, ","))
+}
+
+func newEnumValueIndex(values []string) *enumValueIndex {
 	if len(values) > types.MaxEnumLen {
 		return nil
 	}
@@ -1154,33 +1225,57 @@ func buildEnumValueIndex(enumValues string) *enumValueIndex {
 			index.foldedIndexes[foldKey] = firstIndex
 		}
 		index.exactIndexes[value] = firstIndex
+		if strings.HasSuffix(value, " ") && index.trimmedIndexes == nil {
+			// Only definitions stored before CREATE-time trimming carry
+			// padded labels; ordinary domains skip the trimmed-label map.
+			index.trimmedIndexes = make(map[string]types.Enum, len(values))
+		}
+	}
+	if index.trimmedIndexes != nil {
+		for i, value := range values {
+			key := commonutil.EqualFoldKey(strings.TrimRight(value, " "))
+			if _, ok := index.trimmedIndexes[key]; !ok {
+				index.trimmedIndexes[key] = types.Enum(i + 1)
+			}
+		}
 	}
 	return index
 }
 
+// parse follows types.ParseEnum precedence: raw labels first, then the value
+// without trailing spaces, then padded stored labels compared trimmed.
 func (index *enumValueIndex) parse(value string) (types.Enum, bool, error) {
-	for {
-		if enumIndex := index.exactIndexes[value]; enumIndex != 0 {
-			return enumIndex, false, nil
-		}
-		if enumIndex := index.foldedIndexes[commonutil.EqualFoldKey(value)]; enumIndex != 0 {
-			return enumIndex, false, nil
-		}
-		trimmed := strings.TrimRight(value, " ")
-		if trimmed == value {
-			return types.ParseEnumNumericText(value, len(index.values))
-		}
-		value = trimmed
+	if enumIndex := index.lookupRaw(value); enumIndex != 0 {
+		return enumIndex, false, nil
 	}
+	trimmed := strings.TrimRight(value, " ")
+	if trimmed != value {
+		if enumIndex := index.lookupRaw(trimmed); enumIndex != 0 {
+			return enumIndex, false, nil
+		}
+	}
+	if index.trimmedIndexes != nil {
+		if enumIndex := index.trimmedIndexes[commonutil.EqualFoldKey(trimmed)]; enumIndex != 0 {
+			return enumIndex, false, nil
+		}
+	}
+	return types.ParseEnumNumericText(trimmed, len(index.values))
+}
+
+func (index *enumValueIndex) lookupRaw(value string) types.Enum {
+	if enumIndex := index.exactIndexes[value]; enumIndex != 0 {
+		return enumIndex
+	}
+	return index.foldedIndexes[commonutil.EqualFoldKey(value)]
 }
 
 // enum("a","b","c") -> CastIndexValueToIndex(1) -> 1
 // CastIndexValueToIndex returns enum type index according to the index value
-func CastIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return castIntegerToEnum[uint16](ivecs, result, proc, length, selectList)
+func CastIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return castIntegerToEnum[uint16](ivecs, result, proc, length)
 }
 
-func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Enum](result)
 	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
 	enumIndexValues := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
@@ -1189,12 +1284,6 @@ func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result
 	defer warnings.Reset()
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if enumSetConversionSkipped(selectList, i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
 		enumValueIndex, enumValNull := enumIndexValues.GetValue(i)
 		if typeEnumNull || enumValNull {
@@ -1223,7 +1312,7 @@ func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result
 }
 
 // set("a","b","c") -> CastSetIndexToValue(3) -> "a,b"
-func CastSetIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastSetIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	indexes := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
@@ -1250,7 +1339,7 @@ func CastSetIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWra
 }
 
 // set("a","b","c") -> CastSetValueToIndex("a,b") -> 3
-func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setValues := vector.GenerateFunctionStrParameter(ivecs[1])
@@ -1259,12 +1348,6 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	defer warnings.Reset()
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if enumSetConversionSkipped(selectList, i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
 		setValue, setValueNull := setValues.GetStrValue(i)
 		if typeSetNull || setValueNull {
@@ -1300,10 +1383,6 @@ func allowEnumSetAdjustment(proc *process.Process) bool {
 	return proc != nil && proc.Base != nil && (statementIgnore(proc) || !isStrictSqlMode(proc))
 }
 
-func enumSetConversionSkipped(selection *FunctionSelectList, row uint64) bool {
-	return selection != nil && (selection.IgnoreAllRow() || (!selection.ShouldEvalAllRow() && selection.Contains(row)))
-}
-
 func recordEnumSetTruncation(proc *process.Process, warnings *process.WarningAccumulator, allowAdjustment bool, typ string, value any) error {
 	if allowAdjustment {
 		if warnings.Total == 0 {
@@ -1333,11 +1412,11 @@ func recordEnumSetTruncation(proc *process.Process, warnings *process.WarningAcc
 }
 
 // set("a","b","c") -> CastSetIndexValueToIndex(3) -> 3
-func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return castIntegerToSet[uint64](ivecs, result, proc, length, selectList)
+func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return castIntegerToSet[uint64](ivecs, result, proc, length)
 }
 
-func castIntegerToSet[T uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func castIntegerToSet[T uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint64](result)
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setIndexValues := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
@@ -1346,12 +1425,6 @@ func castIntegerToSet[T uint64 | int64](ivecs []*vector.Vector, result vector.Fu
 	defer warnings.Reset()
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if enumSetConversionSkipped(selectList, i) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		typeSet, typeSetNull := typeSets.GetStrValue(i)
 		setIndexValue, setIndexNull := setIndexValues.GetValue(i)
 		if typeSetNull || setIndexNull {
@@ -1384,7 +1457,7 @@ func castIntegerToSet[T uint64 | int64](ivecs []*vector.Vector, result vector.Fu
 // the column subtype name (e.g. "POINT", or empty for a generic GEOMETRY
 // column); SRID is enforced at bind time from the value/column types, not here,
 // because the WKB payload does not carry an SRID.
-func CastGeometryToSubtype(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastGeometryToSubtype(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opBinaryBytesBytesToBytesWithErrorCheck(ivecs, result, proc, length, func(targetSubtype, payload []byte) ([]byte, error) {
 		columnSubtype := strings.ToUpper(strings.TrimSpace(functionUtil.QuickBytesToStr(targetSubtype)))
 		// A "32:" prefix marks a GEOMETRY32 (float32-coordinate) column.
@@ -1401,7 +1474,7 @@ func CastGeometryToSubtype(ivecs []*vector.Vector, result vector.FunctionResultW
 			columnSubtype = ""
 		}
 		return NormalizeGeometryForStorage(proc, payload, columnSubtype, float32Column)
-	}, selectList)
+	})
 }
 
 // NormalizeGeometryForStorage validates a geometry payload (WKB or legacy WKT)
@@ -1426,7 +1499,7 @@ func NormalizeGeometryForStorage(proc *process.Process, payload []byte, columnSu
 	return encodeGeometryPayload(wkt, 0, false), nil
 }
 
-func CastJsonToArray(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastJsonToArray(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opBinaryBytesBytesToBytesWithErrorCheck(ivecs, result, proc, length, func(targetArrayType, payload []byte) ([]byte, error) {
 		declaredType := strings.TrimSpace(functionUtil.QuickBytesToStr(targetArrayType))
 		elemSpec, err := parseTypedArrayElementSpec(declaredType)
@@ -1442,7 +1515,7 @@ func CastJsonToArray(ivecs []*vector.Vector, result vector.FunctionResultWrapper
 			return nil, moerr.NewInvalidInputNoCtxf("cannot store JSON value with incompatible element type in %s column", declaredType)
 		}
 		return payload, nil
-	}, selectList)
+	})
 }
 
 type typedArrayElementSpec struct {
@@ -1712,7 +1785,7 @@ func jsonYearCompatible(elem bytejson.ByteJson) bool {
 }
 
 // CastNanoToTimestamp returns timestamp string according to the nano
-func CastNanoToTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastNanoToTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	nanos := vector.GenerateFunctionFixedTypeParameter[int64](ivecs[0])
 
@@ -1734,9 +1807,9 @@ func CastNanoToTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWra
 }
 
 // CastRangeValueUnit returns the value in hour unit according to the range value and unit
-func CastRangeValueUnit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func CastRangeValueUnit(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opBinaryFixedStrToFixedWithErrorCheck[uint8, int64](ivecs, result, proc, length,
-		castRangevalueUnitToHourUnit, selectList)
+		castRangevalueUnitToHourUnit)
 }
 
 func castRangevalueUnitToHourUnit(value uint8, unit string) (int64, error) {

@@ -24,10 +24,10 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -44,7 +44,7 @@ const TagSorted64 byte = 4
 // reader releases it; no per-reader reconstruction or C heap is required.
 type Sorted64Filter struct {
 	data          []byte
-	refcnt        int32
+	refcnt        refs.Count
 	memoryRelease func()
 }
 
@@ -158,7 +158,9 @@ func NewSorted64Filter(data []byte) (*Sorted64Filter, error) {
 			return nil, moerr.NewInternalErrorNoCtx("sorted64: values are not strictly ordered")
 		}
 	}
-	return &Sorted64Filter{data: data, refcnt: 1}, nil
+	f := &Sorted64Filter{data: data}
+	f.refcnt.Store(1)
+	return f, nil
 }
 
 func (f *Sorted64Filter) cardinality() int {
@@ -203,36 +205,24 @@ func (f *Sorted64Filter) TestVector(v *vector.Vector, cb func(bool, bool, int)) 
 }
 
 func (f *Sorted64Filter) Valid() bool {
-	return f != nil && len(f.data) >= 8 && atomic.LoadInt32(&f.refcnt) > 0
+	return f != nil && len(f.data) >= 8 && f.refcnt.Load() > 0
 }
 
 func (f *Sorted64Filter) Exact() bool { return true }
 
 func (f *Sorted64Filter) SharePointer() *Sorted64Filter {
-	atomic.AddInt32(&f.refcnt, 1)
+	f.refcnt.Add(1)
 	return f
 }
 
 func (f *Sorted64Filter) Share() MembershipFilter { return f.SharePointer() }
 
 func (f *Sorted64Filter) Free() {
-	if f == nil {
-		return
-	}
-	for {
-		refs := atomic.LoadInt32(&f.refcnt)
-		if refs <= 0 {
-			return
-		}
-		if atomic.CompareAndSwapInt32(&f.refcnt, refs, refs-1) {
-			if refs == 1 {
-				f.data = nil
-				if f.memoryRelease != nil {
-					f.memoryRelease()
-					f.memoryRelease = nil
-				}
-			}
-			return
+	if f != nil && f.refcnt.TryRelease() {
+		f.data = nil
+		if f.memoryRelease != nil {
+			f.memoryRelease()
+			f.memoryRelease = nil
 		}
 	}
 }

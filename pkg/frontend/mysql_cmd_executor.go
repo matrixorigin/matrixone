@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +42,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
@@ -73,6 +73,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -306,8 +307,8 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	stm.RoleId = tenant.GetDefaultRoleID()
 	//stm.RoleId = proc.GetSessionInfo().RoleId
 	stm.User = tenant.GetUser()
-	stm.Host = ses.respr.GetStr(PEER)
-	stm.Database = ses.respr.GetStr(DBNAME)
+	stm.Host = ses.GetResponser().GetStr(PEER)
+	stm.Database = ses.GetResponser().GetStr(DBNAME)
 	stm.StatementFingerprint = "" // fixme= (Reserved)
 	stm.StatementTag = ""         // fixme= (Reserved)
 	stm.SqlSourceType = sqlType
@@ -316,6 +317,13 @@ var RecordStatement = func(ctx context.Context, ses *Session, proc *process.Proc
 	stm.QueryType = getStatementType(statement).GetQueryType()
 	stm.ConnType = transferSessionConnType2StatisticConnType(ses.connType)
 	stm.SetResourceRoot(root)
+	// Direct MySQL connections leave connType unset. Client ownership comes
+	// from the routine, independently of the proxy's connection-class flag.
+	if sqlType != constant.InternalSql && !ses.IsDerivedStmt() && ses.GetFromRealUser() && !ses.GetIsInternal() {
+		if rm := ses.getRoutineManager(); rm != nil {
+			stm.SetLockReadLimiter(rm.lockReadLimiter)
+		}
+	}
 	if proc != nil {
 		stm.SetResourceMemoryPoolEpoch(proc.Mp(), resourceMPeakEpoch)
 	}
@@ -611,7 +619,12 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 			sqlBuilder.WriteString(fmt.Sprintf("row(%s, %s)", sqlquote.String(dbName), sqlquote.String(tblName)))
 		}
 		sqlBuilder.WriteString(") as tmp(db, tbl)")
-		rets, err := ExeSqlInBgSes(ctx, bh, sqlBuilder.String())
+		// The operands come from the visible base tables' catalog definitions,
+		// not user SQL. Limit the capability to this generated query. Its
+		// VALUE_SCAN is compiled on the coordinator (compileValueScan uses
+		// c.addr), so the capability need not cross the process wire.
+		indexCtx := process.WithTrustedIndexRelationAccess(ctx)
+		rets, err := ExeSqlInBgSes(indexCtx, bh, sqlBuilder.String())
 		if err != nil {
 			return nil, err
 		}
@@ -1456,15 +1469,13 @@ func doSetVar(
 	var userVarIsBin bool
 	var userVarRuntimeDomain types.RuntimeStringDomain
 	var userVarType plan.Type
-	var userVarPrepareParamKind vector.PrepareParamKind
 	type evaluatedAssignment struct {
-		assign                  *tree.VarAssignmentExpr
-		value                   interface{}
-		setNamesCollation       string
-		userVarIsBin            bool
-		userVarRuntimeDomain    types.RuntimeStringDomain
-		valueType               plan.Type
-		userVarPrepareParamKind vector.PrepareParamKind
+		assign               *tree.VarAssignmentExpr
+		value                interface{}
+		setNamesCollation    string
+		userVarIsBin         bool
+		userVarRuntimeDomain types.RuntimeStringDomain
+		valueType            plan.Type
 	}
 	type systemVarReplayabilitySnapshot struct {
 		replayable bool
@@ -1506,28 +1517,45 @@ func doSetVar(
 	}
 	evaluateAssignment := func(index int, assign *tree.VarAssignmentExpr) (evaluatedAssignment, error) {
 		isBin := false
-		prepareParamKind := vector.PrepareParamNone
 		var value interface{}
 		var valueType plan.Type
 		var runtimeDomain types.RuntimeStringDomain
 		var evalErr error
 		if index < len(preparedItems) && preparedItems[index].Value != nil {
-			if preparedPlanExprContainsSubquery(preparedItems[index].Value) {
-				value, valueType, evalErr = getPreparedPlanExprValueWithSubqueries(
-					assign.Value, preparedItems[index].Value, ses, execCtx,
-					&prepareParamKind, &runtimeDomain, &isBin)
+			var subqueries []*tree.Subquery
+			tree.CollectOuterSubqueries(assign.Value, &subqueries)
+			if len(subqueries) != 0 {
+				// Keep all subqueries inside the original expression. Evaluating
+				// them separately can execute dead CASE branches and loses the
+				// AST-to-plan identity after runtime parameter specialization.
+				var leafIsBin *bool
+				// A scalar subquery result is a computed value. Only a prepared
+				// expression that already reduced to a leaf can carry this flag.
+				switch preparedItems[index].Value.Expr.(type) {
+				case *plan.Expr_Lit, *plan.Expr_P, *plan.Expr_V:
+					leafIsBin = &isBin
+				}
+				value, valueType, evalErr = getExprValueWithPrepareMeta(
+					assign.Value, ses, execCtx, true,
+					&runtimeDomain, leafIsBin)
 			} else {
 				value, valueType, evalErr = getPreparedPlanExprValueWithMeta(
 					preparedItems[index].Value, ses, execCtx,
-					&prepareParamKind, &runtimeDomain, &isBin)
+					&runtimeDomain, &isBin)
 			}
 		} else {
 			value, valueType, evalErr = getExprValueWithPrepareMeta(
-				assign.Value, ses, execCtx, preparedExpression, nil,
-				&prepareParamKind, &runtimeDomain, &isBin)
+				assign.Value, ses, execCtx, preparedExpression,
+				&runtimeDomain, nil)
 		}
 		if evalErr != nil {
 			return evaluatedAssignment{}, evalErr
+		}
+		if !assign.System && !assign.SetNames {
+			value, valueType, evalErr = systemVariableNumericCopy(ses, assign.Value, value, valueType)
+			if evalErr != nil {
+				return evaluatedAssignment{}, evalErr
+			}
 		}
 
 		if systemVar, exists := gSysVarsDefs[assign.Name]; exists {
@@ -1607,13 +1635,12 @@ func doSetVar(
 			}
 		}
 		return evaluatedAssignment{
-			assign:                  assign,
-			value:                   value,
-			setNamesCollation:       setNamesCollation,
-			userVarIsBin:            isBin,
-			userVarRuntimeDomain:    runtimeDomain,
-			valueType:               valueType,
-			userVarPrepareParamKind: prepareParamKind,
+			assign:               assign,
+			value:                value,
+			setNamesCollation:    setNamesCollation,
+			userVarIsBin:         isBin,
+			userVarRuntimeDomain: runtimeDomain,
+			valueType:            valueType,
 		}, nil
 	}
 	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
@@ -1652,8 +1679,8 @@ func doSetVar(
 				}
 			}
 		} else {
-			err = ses.setUserDefinedVarWithTypeAndKindAndReplayability(
-				name, value, sql, userVarIsBin, userVarType, userVarPrepareParamKind,
+			err = ses.setUserDefinedVarWithTypeAndReplayability(
+				name, value, sql, userVarIsBin, userVarType,
 				!preparedExpression && sql != "" && execCtx.singleStatementQuery,
 				userVarRuntimeDomain)
 			if err != nil {
@@ -1717,7 +1744,6 @@ func doSetVar(
 		userVarIsBin = item.userVarIsBin
 		userVarRuntimeDomain = item.userVarRuntimeDomain
 		userVarType = item.valueType
-		userVarPrepareParamKind = item.userVarPrepareParamKind
 
 		//TODO : fix SET NAMES after parser is ready
 		if assign.SetNames {
@@ -2213,13 +2239,6 @@ func isTopLevelClientStatement(ses *Session, execCtx *ExecCtx, input *UserInput)
 }
 
 func resetDiagnosticsForStatement(ses *Session, execCtx *ExecCtx, input *UserInput, stmt tree.Statement) {
-	if ses != nil && ses.GetCmd() == COM_STMT_CLOSE {
-		if _, ok := stmt.(*tree.Deallocate); ok {
-			// Protocol cleanup is not a new SQL statement. Drivers may close an
-			// implicit prepared statement before inspecting its diagnostics.
-			return
-		}
-	}
 	if isTopLevelClientStatement(ses, execCtx, input) && !isDiagnosticsStatement(stmt) {
 		limit := ses.beginWarningDiagnostics()
 		execCtx.reqCtx = process.ContextWithWarningRetentionLimit(execCtx.reqCtx, limit)
@@ -2310,9 +2329,37 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if err != nil {
 			return err
 		}
-		binder := plan2.NewDefaultBinder(execCtx.reqCtx, nil, nil, plan2.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, []string{"variable_name", "value"})
+		// A prepared EXECUTE installs this execution's parameter source
+		// bindings on its statement wrapper; an ordinary statement has none.
+		// Bind ? through that installation so the ordinary predicate evaluator
+		// below resolves every marker shape it supports -- comparisons,
+		// BETWEEN ranges, LIKE ESCAPE, logical operators -- with the current
+		// execution's values, while the stored AST stays immutable and the
+		// bindings carry the explicit bound slot count.
+		binderCtx := execCtx.reqCtx
+		cw, cwPrepared := execCtx.cw.(*TxnComputationWrapper)
+		if cwPrepared && cw.preparedStmt != nil {
+			binderCtx = plan2.WithPreparedExecutionBindings(binderCtx, cw.preparedStmt.bindings, cw.paramVals)
+		}
+		binder := plan2.NewDefaultBinder(binderCtx, nil, nil, plan2.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, []string{"variable_name", "value"})
 		planExpr, err := binder.BindExpr(sv.Where.Expr, 0, false)
 		if err != nil {
+			return err
+		}
+		if cwPrepared && cw.preparedStmt != nil && len(cw.paramVals) > 0 {
+			// The engine's execute-time value specialization: the same
+			// per-execution constant materialization FillValuesOfParamsInPlan
+			// applies to plan nodes applies here to the freshly bound
+			// predicate, keeping runtime contracts that need constant
+			// arguments -- the LIKE ESCAPE operand -- on the current
+			// execution's values.
+			planExpr, err = plan2.FillValuesOfParamsInExpr(binderCtx, planExpr, cw.paramVals)
+			if err != nil {
+				return err
+			}
+		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
 			return err
 		}
 
@@ -2329,16 +2376,13 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 				return err
 			}
 
-			bs := vector.MustFixedColWithTypeCheck[bool](vec)
-			sels := vector.GetSels()
-			for i, b := range bs {
-				if b {
-					sels = append(sels, int64(i))
-				}
+			// The rows where the WHERE condition is TRUE (not NULL).
+			var sels bitmap.Bitmap
+			if err = colexec.InitBoolSelection(&sels, vec, bat.RowCount(), ses.proc.Mp()); err != nil {
+				return err
 			}
-
-			err = bat.Shrink(sels, false, ses.proc.Mp())
-			vector.PutSels(sels)
+			defer sels.Free()
+			err = bat.ShrinkByMask(&sels, false, 0, ses.proc.Mp())
 			if err != nil {
 				return err
 			}
@@ -2552,7 +2596,7 @@ func resolveTableVisibleColumns(ses *Session, ctx context.Context, tbl *tree.Tab
 		return nil, err
 	}
 
-	_, tableDef, err := tcc.Resolve(dbName, tblName, snapshot)
+	_, tableDef, err := tcc.Resolve(dbName, tblName, snapshot, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2593,14 +2637,35 @@ func handleShowProfileStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ShowProfi
 }
 
 func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt, statementSQL ...string) error {
+	rawSQL := ""
+	if len(statementSQL) > 0 {
+		rawSQL = statementSQL[0]
+	}
+	return doExplainStmtWithExecutionInput(reqCtx, ses, stmt, nil, "", rawSQL)
+}
 
+// The caller supplies only statement-local scheduling text whose provenance is
+// known. Without it, EXPLAIN retains the unscoped planning path.
+func doExplainStmtWithExecutionInput(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt, proc *process.Process, schedulingSQL, rawSQL string) error {
 	//1. generate the plan
 	es, err := getExplainOption(reqCtx, stmt.Options)
 	if err != nil {
 		return err
 	}
 	//get query optimizer and execute Optimize
-	exPlan, err := buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement)
+	var exPlan *plan.Plan
+	input, intent, eligible := planningInputForStatement(ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt)
+	if eligible {
+		compiler := ses.GetTxnCompileCtx()
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, compiler, stmt.Statement, input)
+		if err == nil {
+			exPlan, _, err = validateCapturedExecutionBeforeCompile(exPlan, &intent, ses, proc, schedulingSQL, sessionSQLModeForScheduling(ses), stmt, func() (*plan.Plan, error) {
+				return buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+			})
+		}
+	} else {
+		exPlan, err = buildPlanWithAuthorization(reqCtx, ses, ses.GetTxnCompileCtx(), stmt.Statement, nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -2625,10 +2690,6 @@ func doExplainStmt(reqCtx context.Context, ses *Session, stmt *tree.ExplainStmt,
 			}
 		}
 	}
-	rawSQL := ""
-	if len(statementSQL) > 0 {
-		rawSQL = statementSQL[0]
-	}
 	return writeExplainResult(reqCtx, ses, stmt, exPlan, es, rawSQL, nil)
 }
 
@@ -2641,15 +2702,19 @@ func writeExplainResult(
 	rawSQL string,
 	sqlMode *string,
 ) error {
-	if exPlan.GetQuery() == nil {
+	query := exPlan.GetQuery()
+	if query == nil {
 		return moerr.NewNotSupported(reqCtx, "the sql query plan does not support explain.")
 	}
-	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, exPlan.GetQuery()); err != nil {
+	if err := plan2.CheckDMLRewriteExplain(reqCtx, query); err != nil {
+		return err
+	}
+	if err := plan2.ValidateUnresolvedIndexHints(reqCtx, query); err != nil {
 		return err
 	}
 	txnHaveDDL := sessionTxnHaveDDL(ses)
 	// generator query explain
-	explainQuery := explain.NewExplainQueryImpl(exPlan.GetQuery())
+	explainQuery := explain.NewExplainQueryImpl(query)
 
 	// build explain data buffer
 	buffer := explain.NewExplainDataBuffer()
@@ -2671,7 +2736,7 @@ func writeExplainResult(
 			}
 		}
 		schedulingPreview := previewQueryScheduling(
-			reqCtx, ses, exPlan.GetQuery(), txnHaveDDL, rawSQL, sqlMode)
+			reqCtx, ses, query, txnHaveDDL, rawSQL, sqlMode)
 		appendSchedulingExplain(buffer, schedulingPreview)
 	}
 	if err = reqCtx.Err(); err != nil {
@@ -2786,8 +2851,10 @@ func explainSchedulingEnabled(ses *Session) bool {
 // Note: for pass the compile quickly. We will remove the comments in the future.
 func handleExplainStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ExplainStmt) error {
 	rawSQL := execCtx.sqlOfStmt
+	schedulingSQL := ""
 	if carrier, ok := execCtx.cw.(interface{ SchedulingSQL() string }); ok && carrier.SchedulingSQL() != "" {
-		rawSQL = carrier.SchedulingSQL()
+		schedulingSQL = carrier.SchedulingSQL()
+		rawSQL = schedulingSQL
 	}
 	if txnCW, ok := execCtx.cw.(*TxnComputationWrapper); ok && txnCW.ifIsExeccute {
 		es, err := getExplainOption(execCtx.reqCtx, stmt.Options)
@@ -2807,7 +2874,7 @@ func handleExplainStmt(ses FeSession, execCtx *ExecCtx, stmt *tree.ExplainStmt) 
 		}
 		return writeExplainResult(execCtx.reqCtx, ses.(*Session), stmt, exPlan, es, rawSQL, sqlMode)
 	}
-	return doExplainStmt(execCtx.reqCtx, ses.(*Session), stmt, rawSQL)
+	return doExplainStmtWithExecutionInput(execCtx.reqCtx, ses.(*Session), stmt, execCtx.proc, schedulingSQL, rawSQL)
 }
 
 func preparedExplainPlan(ctx context.Context, txnCW *TxnComputationWrapper) (*plan.Plan, error) {
@@ -3119,6 +3186,18 @@ func createPrepareStmtInSession(
 	originSQL string,
 	stmt tree.Statement,
 	saveStmt tree.Statement) (*PrepareStmt, error) {
+	// A prepared executable explain cannot own the client LOCAL transfer
+	// either: every later EXECUTE would run the wrapped load without the pipe
+	// and upload goroutine that only a plain tree.Load admission creates
+	// (issue #32453). Reject the unsupported combination at admission, before
+	// any planning, caching or response publication, so no EXECUTE route can
+	// reach a nil upload stream.
+	if err := executableExplainLocalLoadReject(execCtx.reqCtx, saveStmt); err != nil {
+		return nil, err
+	}
+	if _, ok := saveStmt.(*tree.FlushPrivileges); ok {
+		return nil, moerr.NewNotSupported(execCtx.reqCtx, "preparing FLUSH PRIVILEGES")
+	}
 	// Every executable handle must prove which policy actually participated
 	// in planning. Publication cannot repair missing provenance afterward.
 	if !preparedOwnerPolicyCaptured(execCtx) {
@@ -3141,8 +3220,14 @@ func createPrepareStmtInSession(
 	}
 	var preparePlan *plan.Plan
 	protocolVersion := currentProtocolVersion(executionProc)
+	execCtx.directIndexReadAdmitted = false
 	err := execCtx.withRootSQL(originSQL, func() (err error) {
-		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt)
+		// Quoted SQL PREPARE starts with PrepareString in the outer request,
+		// while authorization must inspect the parsed PrepareStmt being bound.
+		previousStmt := execCtx.stmt
+		execCtx.stmt = stmt
+		defer func() { execCtx.stmt = previousStmt }()
+		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt, nil)
 		return err
 	})
 	if err != nil {
@@ -3167,7 +3252,7 @@ func createPrepareStmtInSession(
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
 	if !executionSes.IsBackgroundSession() &&
 		isQueryPlan && len(prepareControl.ParamTypes) == 0 &&
-		shouldCachePrepareCompile(prepareControl.Plan) &&
+		planReuse(false, prepareControl.Plan, preparedPhysicalCompile).reusable &&
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile
@@ -3189,6 +3274,7 @@ func createPrepareStmtInSession(
 			nil,
 			nil,
 			groupConcatFloor,
+			nil,
 		)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
@@ -3221,6 +3307,7 @@ func createPrepareStmtInSession(
 		divPrecisionIncrementSet: true,
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
+		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),
 		cloneSQL:                 cloneSQL,
@@ -3251,6 +3338,7 @@ func createPrepareStmtInSession(
 		prepareStmt.rewritePolicyGeneration = execCtx.input.rewritePolicy.generation
 		prepareStmt.rewritePolicyCaptured = true
 		prepareStmt.rewritePolicyEnabled = execCtx.input.rewritePolicy.enabled
+		prepareStmt.rewritePolicyHasRoleRules = len(execCtx.input.rewritePolicy.roleRules) > 0
 	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
@@ -3260,7 +3348,7 @@ func createPrepareStmtInSession(
 		if executionSes.IsBackgroundSession() {
 			resper = owner.GetResponser()
 		}
-		if prepareStmt.ColDefData, err = resper.MysqlRrWr().MakeColumnDefData(execCtx.reqCtx, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...); err != nil {
+		if prepareStmt.ColDefData, err = makeStatementColumnDefData(execCtx.reqCtx, resper.MysqlRrWr(), prepareStmt.PrepareStmt, columns, directIntegerResultLengths(prepareStmt.PrepareStmt, columns)...); err != nil {
 			logutil.Errorf("Error make column def data for prepare statement: %v", err)
 		}
 	}
@@ -3326,7 +3414,7 @@ func doDeallocate(ses *Session, execCtx *ExecCtx, st *tree.Deallocate) error {
 }
 
 func doDeallocateInSession(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.Deallocate) error {
-	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st)
+	deallocatePlan, err := buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), st, nil)
 	if err != nil {
 		return err
 	}
@@ -3784,43 +3872,17 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 	var bat *batch.Batch
 	// var outputBatches []*batch.Batch
 
-	// Construct the columns.
-	col1 := new(MysqlColumn)
-	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col1.SetName("Collation")
-
-	col2 := new(MysqlColumn)
-	col2.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col2.SetName("Charset")
-
-	col3 := new(MysqlColumn)
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	col3.SetName("Id")
-
-	col4 := new(MysqlColumn)
-	col4.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col4.SetName("Default")
-
-	col5 := new(MysqlColumn)
-	col5.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col5.SetName("Compiled")
-
-	col6 := new(MysqlColumn)
-	col6.SetColumnType(defines.MYSQL_TYPE_LONG)
-	col6.SetName("Sortlen")
-
-	col7 := new(MysqlColumn)
-	col7.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col7.SetName("Pad_attribute")
-
+	// Construct the columns from the shared SHOW COLLATION wire metadata, so a
+	// prepared statement's metadata and this direct execution emit the exact
+	// same seven result-column definitions.
 	mrs := ses.GetMysqlResultSet()
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-	mrs.AddColumn(col7)
+	collationColumns, err := showCollationWireMetadata(execCtx.reqCtx)
+	if err != nil {
+		return err
+	}
+	for i := range collationColumns {
+		mrs.AddColumn(collationColumns[i].(*MysqlColumn))
+	}
 
 	var hasLike = false
 	var likePattern = ""
@@ -3868,6 +3930,10 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 		if err != nil {
 			return err
 		}
+		// The condition is a predicate: a NULL or a number filters as WHERE does.
+		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
+			return err
+		}
 
 		err = func() error {
 			restore := bindFrontendExpressionContext(proc, execCtx.reqCtx)
@@ -3882,16 +3948,13 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 				return err
 			}
 
-			bs := vector.MustFixedColWithTypeCheck[bool](vec)
-			sels := vector.GetSels()
-			for i, b := range bs {
-				if b {
-					sels = append(sels, int64(i))
-				}
+			// The rows where the WHERE condition is TRUE (not NULL).
+			var sels bitmap.Bitmap
+			if err = colexec.InitBoolSelection(&sels, vec, bat.RowCount(), proc.Mp()); err != nil {
+				return err
 			}
-
-			err = bat.Shrink(sels, false, proc.Mp())
-			vector.PutSels(sels)
+			defer sels.Free()
+			err = bat.ShrinkByMask(&sels, false, 0, proc.Mp())
 			if err != nil {
 				return err
 			}
@@ -4165,7 +4228,7 @@ func parseExplainBool(value string) (bool, bool) {
 }
 
 func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explain.ExplainDataBuffer, session *Session, fill outputCallBackFunc) error {
-	bat := batch.New([]string{explainColName})
+	bat := batch.NewWithSize(1)
 	rs := buffer.Lines
 	vs := make([][]byte, len(rs))
 
@@ -4176,7 +4239,7 @@ func buildMoExplainQuery(execCtx *ExecCtx, explainColName string, buffer *explai
 		count++
 	}
 	vs = vs[:count]
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), session.GetMemPool())
 	defer vec.Free(session.GetMemPool())
 	vector.AppendBytesList(vec, vs, nil, session.GetMemPool())
 	bat.Vecs[0] = vec
@@ -4199,7 +4262,7 @@ func buildMoExplainPhyPlan(
 	fill outputCallBackFunc,
 	trace schedule.Trace,
 ) error {
-	bat := batch.New([]string{explainColName})
+	bat := batch.NewWithSize(1)
 	vs := make([][]byte, 0)
 	count := 0
 	for {
@@ -4222,7 +4285,7 @@ func buildMoExplainPhyPlan(
 	}
 
 	vs = vs[:count]
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), session.GetMemPool())
 	defer vec.Free(session.GetMemPool())
 	vector.AppendBytesList(vec, vs, nil, session.GetMemPool())
 	bat.Vecs[0] = vec
@@ -4243,7 +4306,7 @@ func buildPlan(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 ) (*plan2.Plan, error) {
-	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false)
+	return buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, nil)
 }
 
 func buildPlanWithPrepareMode(
@@ -4252,6 +4315,7 @@ func buildPlanWithPrepareMode(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 	forcePrepare bool,
+	planningInput *plan2.PlanningInput,
 ) (*plan2.Plan, error) {
 	return buildPlanWithStats(reqCtx, ses, ctx, func() (*plan2.Plan, error) {
 		// LOAD planning may inspect an external source before producing a plan.
@@ -4282,7 +4346,7 @@ func buildPlanWithPrepareMode(
 		// Handle specific statement types
 		if s, ok := stmt.(*tree.Insert); ok {
 			if _, ok := s.Rows.Select.(*tree.ValuesClause); ok {
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt)
+				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -4310,7 +4374,7 @@ func buildPlanWithPrepareMode(
 				*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
 				*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 				opt := plan2.NewBaseOptimizer(ctx)
-				optimized, err := opt.Optimize(stmt, isPrepareStmt)
+				optimized, err := opt.Optimize(stmt, isPrepareStmt, planningInput)
 				if err != nil {
 					return nil, err
 				}
@@ -4321,7 +4385,7 @@ func buildPlanWithPrepareMode(
 					},
 				}
 			default:
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt)
+				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
 			}
 		}
 
@@ -4351,13 +4415,14 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	// an ExecCtx which is closed before a later statement in the same packet is
 	// planned.  Keep planning and the tracing helpers on the current request
 	// context instead of passing nil to context.WithValue.
-	planContext := ctx.GetContext()
-	if planContext == nil {
-		planContext = reqCtx
+	baseContext := ctx.GetContext()
+	if baseContext == nil {
+		baseContext = reqCtx
 	}
-	if planContext == nil {
-		planContext = context.Background()
+	if baseContext == nil {
+		baseContext = context.Background()
 	}
+	planContext := baseContext
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -4373,6 +4438,18 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	crs := new(perfcounter.CounterSet)
 	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
+	defer func() {
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+			return
+		}
+		// Rewrites may select a system catalog for the execution that follows
+		// planning (SHOW PITR/publications). End only this planning counter;
+		// restoring the whole request would erase that catalog read scope.
+		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+	}()
 	defer func() {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
 			List:      crs.FileService.S3.List.Load(),
@@ -4398,12 +4475,12 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 // buildPlanWithAuthorization wraps buildPlan with the plan-level permission
 // check. LOAD's pre-plan target check is performed inside buildPlanWithPrepareMode,
 // the common planning boundary shared by this and direct compile paths.
-var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement) (*plan2.Plan, error) {
+var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx plan2.CompilerContext, stmt tree.Statement, scope *plan2.PlanningInput) (*plan2.Plan, error) {
 	planContext := ctx.GetContext()
 	stats := statistic.StatsInfoFromContext(planContext)
 
 	// Step 1: Call buildPlan to construct the execution plan
-	plan, err := buildPlan(reqCtx, ses, ctx, stmt)
+	plan, err := buildPlanWithPrepareMode(reqCtx, ses, ctx, stmt, false, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -4420,7 +4497,7 @@ var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx
 	return plan, nil
 }
 
-func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error)) (bool, error) {
+func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapshot, *plan2.TableResolution) (*plan2.ObjectRef, *plan2.TableDef, error)) (bool, error) {
 	if plan0 == nil {
 		return true, nil
 	}
@@ -4458,7 +4535,7 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 		object, exists := resolved[key]
 		if !exists {
 			var err error
-			object.ref, object.def, err = resolveFn(key.database, name, snapshot)
+			object.ref, object.def, err = resolveFn(key.database, name, snapshot, nil)
 			if err != nil {
 				return true, err
 			}
@@ -4491,8 +4568,11 @@ func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapsho
 			return true, nil
 		}
 		for i := range p.Query.Nodes {
-			if def := p.Query.Nodes[i].TableDef; def != nil {
-				flag, err := checkFn(p.Query.Nodes[i].ObjRef, def, p.Query.Nodes[i].ScanSnapshot)
+			node := p.Query.Nodes[i]
+			// Source-resolving functions expose a synthetic output schema. Their
+			// source versions are validated through CatalogDependencies below.
+			if def := node.TableDef; def != nil && !plan2.IsSourceResolvingTableFunction(node) {
+				flag, err := checkFn(node.ObjRef, def, node.ScanSnapshot)
 				if err != nil || flag {
 					return true, err
 				}
@@ -4553,6 +4633,13 @@ func cachedPlanForInput(ses *Session, input *UserInput) *cachedPlan {
 		return nil
 	}
 	cached := ses.getCachedPlan(input.getHash())
+	if cached != nil && !cachedRoutinePlanDependenciesCurrent(ses, cached) {
+		// A cached plan carries exact routine revisions.  Do not let an entry
+		// survive a replace/drop or an integrity mismatch merely because the
+		// ordinary table/schema generation is unchanged.
+		ses.removeCachedPlan(input.getHash())
+		return nil
+	}
 	// SELECT ... INTO @var changes the type of a session variable as part of
 	// execution.  A cached SELECT-INTO plan can therefore never be reused: it
 	// may have been bound against the variable's pre-assignment type, and the
@@ -4575,6 +4662,7 @@ func containsSelectInto(stmts []tree.Statement) bool {
 }
 
 var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng engine.Engine, proc *process.Process, ses *Session) ([]ComputationWrapper, error) {
+	execCtx.input.clearRecordFragments()
 	// Inputs that carry a rewrite policy use the snapshot captured at their
 	// protocol boundary. Other inputs retain their existing session-level
 	// behavior.
@@ -4590,6 +4678,16 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	execCtx.remapDb = nil
 	var cws []ComputationWrapper = nil
 	var statementRemaps []map[string]string
+	var cached *cachedPlan
+	if execCtx.input.getPreparePlan() == nil {
+		if cause := context.Cause(execCtx.reqCtx); cause != nil {
+			return nil, cause
+		}
+		cached = cachedPlanForInput(ses, execCtx.input)
+		if cause := context.Cause(execCtx.reqCtx); cause != nil {
+			return nil, cause
+		}
+	}
 	if preparePlan := execCtx.input.getPreparePlan(); preparePlan != nil {
 		execCtx.input.genSqlSourceType(ses)
 		// Binary execute carries the prepared plan directly in UserInput. Check
@@ -4613,10 +4711,12 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		tcw.SetRemapDb(execCtx.input.remapDb)
 		cws = append(cws, tcw)
 		return cws, nil
-	} else if cached := cachedPlanForInput(ses, execCtx.input); cached != nil {
+	} else if cause := context.Cause(execCtx.reqCtx); cause != nil {
+		return nil, cause
+	} else if cached != nil {
 		var remapErr error
-		statementSchedulingSQL, sources, schedulingErr := schedulingSQLByStatementWithSQLMode(
-			execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode, internalSource)
+		statementSchedulingSQL, sources, fragments, schedulingErr := schedulingSQLByStatementWithSQLMode(
+			execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode, internalSource, nil)
 		if schedulingErr != nil {
 			return nil, schedulingErr
 		}
@@ -4630,6 +4730,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		if len(statementRemaps) != len(cached.stmts) {
 			return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of remapdb policies is not equal to cached statements")
 		}
+		execCtx.input.setRecordFragments(fragments, parserSQLMode)
 		execCtx.input.setSqlSourceTypes(ses, sources)
 		for i, stmt := range cached.stmts {
 			tcw := InitTxnComputationWrapper(ses, stmt, proc)
@@ -4641,7 +4742,8 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 			tcw.cachedPlanSQL = execCtx.input.getHash()
 			tcw.cachedPlanIndex = i
 			tcw.cachedPlanGeneration = cached.plans[i]
-			tcw.setPlanSnapshotTS(cached.planSnapshotTS[i])
+			tcw.planSnapshotTS = cached.planSnapshotTS[i]
+			tcw.hasPlanSnapshotTS = true
 			tcw.planGenerationReused = true
 			tcw.protocolVersion = cached.protocolVersion
 			tcw.SetRemapDb(statementRemaps[i])
@@ -4660,6 +4762,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	var cmdGetDdlStmt *InternalCmdGetDdl
 	var cmdGetObjectStmt *InternalCmdGetObject
 	var cmdObjectListStmt *InternalCmdObjectList
+	var parsedFragments []mysql.SQLFragment
 	var err error
 	// if the input is an option ast, we should use it directly
 	if execCtx.input.getStmt() != nil {
@@ -4713,7 +4816,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		}
 		stmts = append(stmts, cmdCheckSnapshotFlushedStmt)
 	} else {
-		stmts, err = parseSql(execCtx, ses.GetMySQLParser())
+		stmts, parsedFragments, err = parseSqlWithFragments(execCtx, ses.GetMySQLParser(), parserSQLMode)
 		if err != nil {
 			return nil, err
 		}
@@ -4762,6 +4865,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 
 	var statementSchedulingSQL []string
 	var sources []string
+	var recordFragments []mysql.SQLFragment
 	if execCtx.input.getStmt() != nil {
 		statementSchedulingSQL = []string{execCtx.input.getSql()}
 		source := constant.InternalSql
@@ -4770,8 +4874,8 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		}
 		sources = []string{source}
 	} else {
-		statementSchedulingSQL, sources, err = schedulingSQLByStatementWithSQLMode(
-			execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode, internalSource)
+		statementSchedulingSQL, sources, recordFragments, err = schedulingSQLByStatementWithSQLMode(
+			execCtx.reqCtx, execCtx.input.getSql(), parserSQLMode, internalSource, parsedFragments)
 		if err != nil {
 			return nil, err
 		}
@@ -4779,6 +4883,7 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 	if len(statementSchedulingSQL) != len(stmts) || len(sources) != len(stmts) {
 		return nil, moerr.NewInternalError(execCtx.reqCtx, "the count of scheduling policies is not equal to statements")
 	}
+	execCtx.input.setRecordFragments(recordFragments, parserSQLMode)
 	execCtx.input.setSqlSourceTypes(ses, sources)
 	for i, stmt := range stmts {
 		tcw := InitTxnComputationWrapper(ses, stmt, proc)
@@ -4792,6 +4897,20 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 }
 
 func parseSql(execCtx *ExecCtx, p *mysql.MySQLParser) (stmts []tree.Statement, err error) {
+	lowerCaseTableNames, sqlMode := parseSqlOptions(execCtx)
+	return p.ParseWithSQLMode(execCtx.reqCtx, execCtx.input.getSql(), lowerCaseTableNames, sqlMode)
+}
+
+func parseSqlWithFragments(execCtx *ExecCtx, p *mysql.MySQLParser, schedulingSQLMode string) ([]tree.Statement, []mysql.SQLFragment, error) {
+	lowerCaseTableNames, sqlMode := parseSqlOptions(execCtx)
+	if lowerCaseTableNames != 1 || sqlMode != schedulingSQLMode {
+		stmts, err := p.ParseWithSQLMode(execCtx.reqCtx, execCtx.input.getSql(), lowerCaseTableNames, sqlMode)
+		return stmts, nil, err
+	}
+	return p.ParseWithSQLModeAndFragments(execCtx.reqCtx, execCtx.input.getSql(), lowerCaseTableNames, sqlMode)
+}
+
+func parseSqlOptions(execCtx *ExecCtx) (int64, string) {
 	// The publication binding probe names the exact catalog object the
 	// validation snapshot certified through the executed statement this
 	// parse produces, so its identifiers keep source case and binding can
@@ -4801,12 +4920,7 @@ func parseSql(execCtx *ExecCtx, p *mysql.MySQLParser) (stmts []tree.Statement, e
 	if defines.IsPublicationViewBinding(execCtx.reqCtx) {
 		lowerCaseTableNames = 0
 	}
-	return p.ParseWithSQLMode(
-		execCtx.reqCtx,
-		execCtx.input.getSql(),
-		lowerCaseTableNames,
-		sessionSQLModeForParser(execCtx.ses),
-	)
+	return lowerCaseTableNames, sessionSQLModeForParser(execCtx.ses)
 }
 
 func sessionSQLMode(ses FeSession) string {
@@ -5063,6 +5177,7 @@ func nextSQLModeStatementInput(
 func newSQLStatementInput(input *UserInput, sql string) *UserInput {
 	statementInput := *input
 	statementInput.sql = sql
+	statementInput.clearRecordFragments()
 	statementInput.hashedSql = ""
 	statementInput.sqlSourceType = nil
 	statementInput.genHash()
@@ -5084,6 +5199,7 @@ func rewriteSQLStatementInput(ctx context.Context, ses *Session, input *UserInpu
 	// Source entries are read-only; reclassification replaces the entire slice.
 	rewrittenInput := *input
 	rewrittenInput.sql = rewritten
+	rewrittenInput.clearRecordFragments()
 	rewrittenInput.genHash()
 	return &rewrittenInput, nil
 }
@@ -5133,6 +5249,9 @@ func authenticateUserCanExecuteStatement(reqCtx context.Context, ses *Session, s
 
 	reqCtx, span := trace.Debug(reqCtx, "authenticateUserCanExecuteStatement")
 	defer span.End()
+	if err := checkFrontendIndexTarget(reqCtx, ses, stmt); err != nil {
+		return stats, err
+	}
 	if getPu(ses.GetService()).SV.SkipCheckPrivilege {
 		return stats, nil
 	}
@@ -5332,6 +5451,53 @@ func unwrapExecutableExplainStatement(stmt tree.Statement) tree.Statement {
 	}
 }
 
+// executableExplainWrapsLocalLoad reports whether an executable explain wrapper
+// directly or transitively wraps a LOCAL load statement.
+//
+// EXPLAIN ANALYZE and EXPLAIN PHYPLAN execute their wrapped statement in the
+// engine to collect runtime analysis data, but the client-to-server LOCAL
+// upload stream (io.Pipe, writer, and the transfer goroutine) is created only
+// by executeStatusStmt for a plain tree.Load. Executing a LOCAL load through
+// the explain runner leaves proc.LoadLocalReader unset, so the pipeline
+// dereferences a nil pipe reader at first read (issue #32453). Plain EXPLAIN
+// only plans the wrapped statement and never runs the load, so it is
+// deliberately not unwrapped here: a wrapped LOCAL load must keep planning.
+func executableExplainWrapsLocalLoad(stmt tree.Statement) bool {
+	for {
+		switch explain := stmt.(type) {
+		case *tree.ExplainAnalyze:
+			stmt = explain.Statement
+		case *tree.ExplainPhyPlan:
+			stmt = explain.Statement
+		default:
+			load, ok := stmt.(*tree.Load)
+			return ok && load.Local
+		}
+	}
+}
+
+// executableExplainLocalLoadReject returns the canonical checked rejection for
+// a statement that would execute a LOAD DATA LOCAL INFILE through an explain
+// wrapper that cannot own the client LOCAL transfer (issue #32453). Every
+// other statement shape returns nil here: plain EXPLAIN, non-LOCAL loads and
+// bare loads keep their existing behavior at every admission point that shares
+// this predicate.
+func executableExplainLocalLoadReject(ctx context.Context, stmt tree.Statement) error {
+	switch explain := stmt.(type) {
+	case *tree.ExplainAnalyze:
+		if executableExplainWrapsLocalLoad(explain) {
+			return moerr.NewNotSupported(ctx,
+				"EXPLAIN ANALYZE LOAD DATA LOCAL INFILE is not supported")
+		}
+	case *tree.ExplainPhyPlan:
+		if executableExplainWrapsLocalLoad(explain) {
+			return moerr.NewNotSupported(ctx,
+				"EXPLAIN PHYPLAN LOAD DATA LOCAL INFILE is not supported")
+		}
+	}
+	return nil
+}
+
 // canExecuteStatementInUncommittedTxn checks the user can execute the statement in an uncommitted transaction
 func canExecuteStatementInUncommittedTransaction(
 	reqCtx context.Context,
@@ -5443,7 +5609,7 @@ var _ loadLocalDrainCapable = &MysqlProtocolImpl{}
 // usable. An unlimited stream is retired by the drain budgets. Only the upload
 // owner frees its buffer; the cancellation watcher interrupts I/O and is
 // joined before owner cleanup.
-func processLoadLocal(ctx context.Context, ses FeSession, execCtx *ExecCtx, param *tree.ExternParam, writer *io.PipeWriter, reader *io.PipeReader) (err error) {
+func processLoadLocal(ctx context.Context, ses FeSession, execCtx *ExecCtx, param *tree.ExternParam, writer *io.PipeWriter) (err error) {
 	mysqlRwer := ses.GetResponser().MysqlRrWr()
 	defer func() {
 		_ = writer.CloseWithError(err)
@@ -5466,7 +5632,9 @@ func processLoadLocal(ctx context.Context, ses FeSession, execCtx *ExecCtx, para
 		defer close(watcherDone)
 		select {
 		case <-ctx.Done():
-			_ = reader.CloseWithError(ctx.Err())
+			// Publish cancellation to the consumer through the writer. Closing
+			// the read end would make the consumer see io.ErrClosedPipe.
+			_ = writer.CloseWithError(ctx.Err())
 			if drainer, ok := mysqlRwer.(loadLocalDrainCapable); ok {
 				// Interrupt the in-flight network I/O without closing the
 				// socket; the owner below decides between drain and retire.
@@ -5794,6 +5962,15 @@ func executeStmtWithTxn(ses FeSession,
 		if err = enforceReadOnlyTxnAccessMode(ses, execCtx, execCtx.stmt, ses.GetDatabaseName()); err != nil {
 			return err
 		}
+		effective, database, resolveErr := effectiveStatementForTxn(execCtx.reqCtx, ses, execCtx.stmt)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		admissionCtx := *execCtx
+		admissionCtx.effectiveTxnDefaultDatabase = database
+		if err = checkFrontendIndexTargetWithCatalog(&admissionCtx, effective); err != nil {
+			return err
+		}
 
 		err = dispatchStmt(ses, statsArr, execCtx)
 		recordSessionDDL(ses, execCtx, err)
@@ -5865,9 +6042,7 @@ func executeStmtWithWorkspace(ses FeSession,
 		if finishTxnOnReturn {
 			err = finishTxnFunc(ses, err, execCtx)
 		}
-		if owner, ok := ses.(*Session); ok && owner.GetTxnHandler().GetTxn() == nil {
-			owner.cleanupRetiredTempTables(execCtx.reqCtx)
-		}
+		cleanupRetiredTempTablesAfterTxn(ses, execCtx)
 	}()
 
 	_, _, _ = fault.TriggerFault("executeStmtWithWorkspace_panic")
@@ -5968,6 +6143,12 @@ func executeStmtWithWorkspace(ses FeSession,
 
 	err = disttae.CheckTxnIsValid(txnOp)
 	if err != nil {
+		return err
+	}
+	// A statement that started without an active transaction could only run
+	// the name check at the earlier admission point. Resolve existing target
+	// kinds now, before a workspace statement or frontend side effect starts.
+	if err = checkFrontendIndexTargetWithCatalog(execCtx, effectiveStmt); err != nil {
 		return err
 	}
 	if execCtx.deferReadOnlyOwnership {
@@ -6107,6 +6288,9 @@ func executeStmtWithIncrStmt(ses FeSession,
 func rebuildStaleCachedStatements(ses FeSession, execCtx *ExecCtx) (err error) {
 	// Evict this stale entry before rebuilding so a successful replan replaces
 	// it instead of paying the validation/rebuild cost forever.
+	if cause := context.Cause(execCtx.reqCtx); cause != nil {
+		return cause
+	}
 	if session, ok := ses.(*Session); ok {
 		session.removeCachedPlan(execCtx.input.getHash())
 	}
@@ -6153,7 +6337,7 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 	ses.GetTxnCompileCtx().tcw = execCtx.cw
 	//5. check plan within txn
 	if !execCtx.input.isBinaryProtExecute && execCtx.cw.Plan() != nil {
-		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().Resolve)
+		flag, err := checkModify(execCtx.cw.Plan(), ses.GetTxnCompileCtx().resolveForCatalogValidation)
 		if err != nil {
 			return err
 		}
@@ -6163,8 +6347,15 @@ func checkCachedStatementPlan(ses FeSession, execCtx *ExecCtx) error {
 				return err
 			}
 		}
-		if flag {
-			if err := rebuildStaleCachedStatements(ses, execCtx); err != nil {
+		routineChanged, err := validateRoutinePlanDependencies(execCtx.reqCtx, ses, execCtx.cw.Plan())
+		if err != nil {
+			return err
+		}
+		if cause := context.Cause(execCtx.reqCtx); cause != nil {
+			return cause
+		}
+		if flag || routineChanged {
+			if err = rebuildStaleCachedStatements(ses, execCtx); err != nil {
 				return err
 			}
 		}
@@ -6253,16 +6444,19 @@ func executeStmt(ses *Session,
 			ses.SetDatabaseName("")
 		}
 	case *tree.ExplainAnalyze:
+		if err = executableExplainLocalLoadReject(execCtx.reqCtx, st); err != nil {
+			return
+		}
 		ses.SetData(nil)
 	case *tree.ExplainPhyPlan:
+		if err = executableExplainLocalLoadReject(execCtx.reqCtx, st); err != nil {
+			return
+		}
 		ses.SetData(nil)
 	case *tree.ShowTableStatus:
 		ses.SetShowStmtType(ShowTableStatus)
 		ses.SetData(nil)
 	case *tree.ShowGrants:
-		if len(st.Username) == 0 {
-			st.Username = execCtx.userName
-		}
 		if len(st.Hostname) == 0 || st.Hostname == "%" {
 			st.Hostname = rootHost
 		}
@@ -6279,10 +6473,22 @@ func executeStmt(ses *Session,
 	defer func() {
 		if c, ok := ret.(*compile.Compile); ok {
 			var phyPlan *models.PhyPlan
+			var partialQuery *plan.Query
 			analyzeModule := c.GetAnalyzeModule()
 			if analyzeModule != nil {
 				phyPlan = analyzeModule.GetPhyPlan()
-				execCtx.cw.SetExplainBuffer(analyzeModule.GetExplainPhyBuffer())
+				partialQuery = analyzeModule.GetPartialExecutionQuery()
+				physical := analyzeModule.GetExplainPhyBuffer()
+				switch stmt := execCtx.stmt.(type) {
+				case *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+					if err == nil && execCtx.hasExplainRoleRules() {
+						execCtx.explainResultRowsLine = explain.ResultRowsLine(c.GetPlan().GetQuery(), phyPlan)
+						if phyStmt, ok := stmt.(*tree.ExplainPhyPlan); ok {
+							physical = protectedPhyPlanBuffer(execCtx.reqCtx, phyStmt, phyPlan, execCtx.explainResultRowsLine)
+						}
+					}
+				}
+				execCtx.cw.SetExplainBuffer(physical)
 			}
 
 			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
@@ -6291,7 +6497,7 @@ func executeStmt(ses *Session,
 
 			// Capture detached diagnostics before the current generation is released.
 			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
-				_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err)
+				_ = txnCw.recordExecPlan(execCtx.reqCtx, phyPlan, err, partialQuery)
 			} else {
 				_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
 			}
@@ -6351,6 +6557,20 @@ func executeStmt(ses *Session,
 	return
 }
 
+func protectedPhyPlanBuffer(ctx context.Context, stmt *tree.ExplainPhyPlan, phy *models.PhyPlan, resultRowsLine string) *bytes.Buffer {
+	buf := &bytes.Buffer{}
+	if phy != nil {
+		fmt.Fprintln(buf, models.ExplainPhyPlan(phy, nil, models.NormalOption))
+	}
+	// The PHYPLAN reader expects a final nonempty line without a trailing newline.
+	buf.WriteString("Execution details hidden by role policy")
+	if opts, err := getExplainOption(ctx, stmt.Options); err == nil && opts.Analyze && resultRowsLine != "" {
+		buf.WriteByte('\n')
+		buf.WriteString(resultRowsLine)
+	}
+	return buf
+}
+
 // execute query
 func countUpdateChangedRows(ses *Session) bool {
 	if ses.GetIsInternal() || ses.IsBackgroundSession() {
@@ -6374,18 +6594,29 @@ func countUpdateChangedRows(ses *Session) bool {
 // guard below makes this a no-op for the errors finishTxnFunc handled, rather
 // than rolling back twice.
 func rollbackWholeTxnOnPreExecutionError(ses FeSession, execCtx *ExecCtx, retErr error) {
-	if !sessionRollsBackTxnOnError(ses, retErr) {
+	if !sessionRollsBackTxnOnError(ses, retErr) || isTxnCommitResultUnknown(retErr) {
 		return
 	}
 	txnHandler := ses.GetTxnHandler()
 	if txnHandler == nil || !txnHandler.InMultiStmtTransactionMode() || !txnHandler.InActiveTxn() {
 		return
 	}
+	ses.cleanCache()
+	// The failed request may have no statement boundary of its own. A
+	// statement rollback here can rewind the preceding successful statement.
+	execCtx.txnOpt.byRollback = true
 	if rbErr := txnHandler.Rollback(execCtx); rbErr != nil {
 		// The statement's own error is what the client asked about; a failure
 		// to roll back is logged, not substituted for it.
 		ses.Error(execCtx.reqCtx, "rollback whole txn on error failed",
 			zap.Error(rbErr), zap.Error(retErr))
+	}
+	cleanupRetiredTempTablesAfterTxn(ses, execCtx)
+}
+
+func cleanupRetiredTempTablesAfterTxn(ses FeSession, execCtx *ExecCtx) {
+	if owner, ok := ses.(*Session); ok && owner.GetTxnHandler().GetTxn() == nil {
+		owner.cleanupRetiredTempTables(execCtx.reqCtx)
 	}
 }
 
@@ -6476,7 +6707,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		LastInsertIDSet:        true,
 		SqlHelper:              ses.GetSqlHelper(),
 		CompilerContext:        ses.txnCompileCtx,
-		Buf:                    ses.GetBuffer(),
 		LogLevel:               zapcore.InfoLevel, //TODO: need set by session level config
 		SessionId:              ses.GetSessId(),
 		ApplySQLSelectLimit:    !ses.GetIsInternal() && !ses.IsBackgroundSession() && !ses.IsDerivedStmt(),
@@ -6491,7 +6721,6 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	proc.SetResolveVariableTypeFunc(ses.txnCompileCtx.ResolveVariableType)
 	proc.SetResolveVariableIsBinFunc(ses.txnCompileCtx.ResolveVariableIsBin)
 	proc.SetResolveVariableStringDomainFunc(ses.txnCompileCtx.ResolveVariableStringDomain)
-	proc.SetResolveVariablePrepareParamKindFunc(ses.txnCompileCtx.ResolveVariablePrepareParamKind)
 	refreshStatementScopedSessionInfo(ses, proc)
 	// Frontend client SQL — session-bound resolver. Procs constructed
 	// via pkg/sql/compile/sql_executor.go's NewTopProcess inherit
@@ -6578,6 +6807,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	var cws []ComputationWrapper
 	if err == nil {
 		execCtx.input = executionInput
+		executionInput.clearRecordFragments()
 		cws, err = GetComputationWrapper(execCtx, ses.GetDatabaseName(),
 			ses.GetUserName(),
 			pu.StorageEngine,
@@ -6654,10 +6884,14 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	}()
 	var sqlRecord []string
 	if !stagedSQLMode {
-		sqlRecord, err = sqlForRecordByStatementWithSQLMode(execCtx.reqCtx, input.getSql(), sessionSQLModeForParser(ses))
+		sqlRecord, err = input.sqlForRecord(execCtx.reqCtx, sessionSQLModeForParser(ses), len(cws))
 		if err != nil {
 			return err
 		}
+	}
+	input.clearRecordFragments()
+	if executionInput != input {
+		executionInput.clearRecordFragments()
 	}
 	stagedInputs := make([]*UserInput, 0, 1)
 	stagedSQLRecords := make([]string, 0, 1)
@@ -6671,7 +6905,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		stmt := cw.GetAst()
 		// The assignment performed by SELECT ... INTO @var changes the
 		// variable's bind-time type.  Do not cache this statement after it has
-		// run; setUserDefinedVarWithTypeAndKind clears the existing cache, but
+		// run; setUserDefinedVarWithTypeAndReplayability clears the existing cache, but
 		// the outer request must also avoid writing this just-executed plan back.
 		if selectStmt, ok := stmt.(*tree.Select); ok && len(selectStmt.IntoVars) > 0 {
 			canCache = false
@@ -6796,6 +7030,21 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		if receipt, ok := makeOutfileReceipt(diagnosticStmt); ok && ses.tStmt != nil {
 			ses.tStmt.SetOutfileReceipt(*receipt)
 		}
+		// Explicit index targets must be rejected before an implicit DDL commit.
+		// EXECUTE was resolved above, so the saved target is checked with the
+		// current role and input provenance rather than the EXECUTE wrapper.
+		if resolveErr == nil {
+			admissionCtx := *execCtx
+			admissionCtx.input = currentInput
+			admissionCtx.cw = cw
+			if handler := ses.GetTxnHandler(); handler != nil && handler.GetTxn() != nil {
+				proc.Base.TxnOperator = handler.GetTxn()
+			}
+			if err = checkFrontendIndexTargetWithCatalog(&admissionCtx, effectiveStmt); err != nil {
+				logStatementStatus(execCtx.reqCtx, ses, stmt, fail, err)
+				return err
+			}
+		}
 		// Commit only after the current statement has passed local admission and
 		// has a current statement identity. Authorization and plan construction
 		// still run after this boundary, matching the DDL implicit-commit
@@ -6848,6 +7097,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				}
 				execCtx.input = currentInput
 				rebuilt, buildErr := GetComputationWrapper(execCtx, ses.GetDatabaseName(), ses.GetUserName(), pu.StorageEngine, proc, ses)
+				currentInput.clearRecordFragments()
 				if buildErr != nil {
 					return buildErr
 				}
@@ -7006,6 +7256,7 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 				ses.GetUserName(),
 				pu.StorageEngine,
 				proc, ses)
+			nextInput.clearRecordFragments()
 			if nextErr != nil {
 				return recordParseError(nextInput, nextErr)
 			}
@@ -7092,6 +7343,18 @@ func sessionTimestampToUnixNano(seconds float64) int64 {
 // the parser's AST list. HandleSqlForRecord intentionally preserves blank and
 // comment-only semicolon fragments for its existing callers; execution skips
 // those fragments, so filter them here before indexing by computation wrapper.
+func (ui *UserInput) sqlForRecord(ctx context.Context, sqlMode string, statementCount int) ([]string, error) {
+	defer ui.clearRecordFragments()
+	if ui.getStmt() == nil && ui.getPreparePlan() == nil &&
+		ui.recordFragments != nil && ui.recordSQL == ui.getSql() && ui.recordSQLMode == sqlMode {
+		records := sqlForRecordFromFragments(ui.recordFragments)
+		if len(records) == statementCount {
+			return records, nil
+		}
+	}
+	return sqlForRecordByStatementWithSQLMode(ctx, ui.getSql(), sqlMode)
+}
+
 func sqlForRecordByStatement(ctx context.Context, sql string) ([]string, error) {
 	return sqlForRecordByStatementWithSQLMode(ctx, sql, "")
 }
@@ -7103,33 +7366,38 @@ func sqlForRecordByStatementWithSQLMode(ctx context.Context, sql string, sqlMode
 		isCmdObjectListSql(sql) || isCmdCheckSnapshotFlushedSql(sql) {
 		return parsers.HandleSqlForRecord(sql), nil
 	}
-	fragments, err := parsers.SplitSqlByStatementWithSQLMode(ctx, sql, sqlMode)
+	fragments, err := parsers.SplitSqlByStatementFragmentsWithSQLMode(ctx, sql, sqlMode)
 	if err != nil {
 		return nil, err
 	}
-	records, err := parsers.HandleSqlForRecordByStatementWithSQLMode(ctx, sql, sqlMode)
-	if err != nil {
-		return nil, err
+	return sqlForRecordFromFragments(fragments), nil
+}
+
+func sqlForRecordFromFragments(fragments []mysql.SQLFragment) []string {
+	parts := make([]string, len(fragments))
+	for i, fragment := range fragments {
+		parts[i] = fragment.SQL
 	}
+	records := parsers.HandleSqlForRecordFragments(parts)
 	if len(fragments) == 1 {
-		return records, nil
+		return records
 	}
 	byStatement := make([]string, 0, len(records))
 	for i, fragment := range fragments {
-		if parsers.FragmentHasStatement(fragment) {
+		if parsers.FragmentHasStatement(fragment.SQL) {
 			byStatement = append(byStatement, records[i])
 		}
 	}
 	if len(byStatement) == 0 {
-		return []string{""}, nil
+		return []string{""}
 	}
-	return byStatement, nil
+	return byStatement
 }
 
 // schedulingSQLByStatementWithSQLMode keeps raw statement text (including
 // optimizer comments) aligned with the parser's AST list. Unlike sqlForRecord,
 // this text is control-plane input and must never be sanitized first.
-func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMode string, internalSource bool) ([]string, []string, error) {
+func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMode string, internalSource bool, fragments []mysql.SQLFragment) ([]string, []string, []mysql.SQLFragment, error) {
 	if isCmdFieldListSql(sql) || isCmdGetSnapshotTsSql(sql) ||
 		isCmdGetDatabasesSql(sql) || isCmdGetMoIndexesSql(sql) ||
 		isCmdGetDdlSql(sql) || isCmdGetObjectSql(sql) ||
@@ -7138,17 +7406,20 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 		if !internalSource {
 			source = statementSQLSource(sql, sqlMode)
 		}
-		return []string{sql}, []string{source}, nil
+		return []string{sql}, []string{source}, nil, nil
 	}
-	fragments, err := parsers.SplitSqlByStatementFragmentsWithSQLMode(ctx, sql, sqlMode)
-	if err != nil {
-		return nil, nil, err
+	if fragments == nil {
+		var err error
+		fragments, err = parsers.SplitSqlByStatementFragmentsWithSQLMode(ctx, sql, sqlMode)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	// Rewriting only prepends optimizer hints and retains original SQL. Ordinary
 	// source markers therefore have identical meaning before and after rewrite.
 	sources, err := sqlSourcesByFragment(ctx, sql, sqlMode, fragments, internalSource)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	byStatement := make([]string, 0, len(fragments))
 	bySource := sources[:0]
@@ -7163,9 +7434,9 @@ func schedulingSQLByStatementWithSQLMode(ctx context.Context, sql string, sqlMod
 		if internalSource {
 			source = constant.InternalSql
 		}
-		return []string{sql}, []string{source}, nil
+		return []string{sql}, []string{source}, fragments, nil
 	}
-	return byStatement, bySource, nil
+	return byStatement, bySource, fragments, nil
 }
 
 func checkNodeCanCache(p *plan2.Plan) bool {
@@ -7182,7 +7453,7 @@ func checkNodeCanCache(p *plan2.Plan) bool {
 		return false
 	}
 	if q, ok := p.Plan.(*plan2.Plan_Query); ok {
-		if q.Query.GetHasForeignKeyAction() {
+		if q.Query.GetHasForeignKeyAction() || !planReuse(false, p, ordinaryPlanGeneration).reusable {
 			return false
 		}
 		for _, node := range q.Query.Nodes {
@@ -7299,6 +7570,11 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		}()
 	}
 
+	// These rejections occur before doComQuery can apply the session error policy.
+	preExecutionError := func(cause error) *Response {
+		rollbackWholeTxnOnPreExecutionError(ses, execCtx, cause)
+		return NewGeneralErrorResponse(req.GetCmd(), ses.GetTxnHandler().GetServerStatus(), cause)
+	}
 	var sql string
 	ses.Debugf(execCtx.reqCtx, "cmd %v", req.GetCmd())
 	ses.SetCmd(req.GetCmd())
@@ -7317,7 +7593,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if rewriteErr != nil {
 			ses.beginWarningDiagnostics()
 			markRowCountFailed(ses, ses.GetProc())
-			resp = NewGeneralErrorResponse(COM_QUERY, ses.GetTxnHandler().GetServerStatus(), rewriteErr)
+			resp = preExecutionError(rewriteErr)
 			return resp, nil
 		}
 		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(commonutil.Abbreviate(query, int(getPu(ses.GetService()).SV.LengthOfQueryPrinted))))
@@ -7378,7 +7654,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			if rewriteErr != nil {
 				ses.beginWarningDiagnostics()
 				markRowCountFailed(ses, ses.GetProc())
-				resp = NewGeneralErrorResponse(COM_STMT_PREPARE, ses.GetTxnHandler().GetServerStatus(), rewriteErr)
+				resp = preExecutionError(rewriteErr)
 				return resp, nil
 			}
 			if rewritePolicy.enabled {
@@ -7388,7 +7664,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		if err = validateNativePrepareJSONHints(execCtx.reqCtx, sql, parserLowerCaseTableNames(ses)); err != nil {
 			ses.beginWarningDiagnostics()
 			markRowCountFailed(ses, ses.GetProc())
-			resp = NewGeneralErrorResponse(COM_STMT_PREPARE, ses.GetTxnHandler().GetServerStatus(), err)
+			resp = preExecutionError(err)
 			return resp, nil
 		}
 		ses.addSqlCount(1)
@@ -7429,7 +7705,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// This parse failure never reaches doComQuery, so the error defer there
 			// does not run; set the state explicitly here.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(), err), nil
+			return preExecutionError(err), nil
 		}
 		cursorRequested := prepareStmt.cursorRequested
 		// A new execute invalidates any rows retained by the previous cursor,
@@ -7440,8 +7716,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 				ses.beginWarningDiagnostics()
 				prepareStmt.clearBinaryParamState(ses.GetProc())
 				markRowCountFailed(ses, ses.GetProc())
-				return NewGeneralErrorResponse(COM_STMT_EXECUTE, ses.GetTxnHandler().GetServerStatus(),
-					moerr.NewNotSupported(execCtx.reqCtx, "server-side cursors require a SELECT statement")), nil
+				return preExecutionError(moerr.NewNotSupported(execCtx.reqCtx, "server-side cursors require a SELECT statement")), nil
 			}
 		}
 		if cursorRequested {
@@ -7467,6 +7742,14 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		resp, err = executeStmtFetch(execCtx.reqCtx, ses, req.GetData().([]byte))
 		if err != nil || resp != nil && resp.category == ErrorResponse {
 			markRowCountFailed(ses, ses.GetProc())
+			if resp != nil && resp.category == ErrorResponse {
+				if respErr, ok := resp.GetData().(error); ok {
+					return preExecutionError(respErr), nil
+				}
+			}
+			if err != nil {
+				rollbackWholeTxnOnPreExecutionError(ses, execCtx, err)
+			}
 		}
 		return resp, err
 
@@ -7478,44 +7761,15 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 		return nil, nil
 
 	case COM_STMT_CLOSE:
-		// rewrite to "deallocate Prepare stmt_name"
-		savedRowCount := ses.GetLastAffectedRows()
 		data := req.GetData().([]byte)
 		if len(data) < 4 {
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
 			return NewGeneralErrorResponse(COM_STMT_CLOSE, ses.GetTxnHandler().GetServerStatus(),
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_CLOSE packet")), nil
 		}
-		stmtID := binary.LittleEndian.Uint32(data[0:4])
-		var preStmt *PrepareStmt
-		stmtName := getPrepareStmtName(stmtID)
-		// Closing an invalidated handle must remain possible. Execution paths use
-		// GetPrepareStmt, which rejects the handle before any retained state is
-		// consumed; COM_STMT_CLOSE is the explicit cleanup/reprepare escape hatch.
-		preStmt, err = ses.getPrepareStmtAllowInvalidated(execCtx.reqCtx, stmtName)
-		if err != nil {
-			// A valid COM_STMT_CLOSE is response-free even when the handle was
-			// already closed. Drivers do not read a reply to this command.
-			restoreRowCount(ses, ses.GetProc(), savedRowCount)
-			return nil, nil
-		}
-		preStmt.closeCursor()
-		preStmt.resetBinaryParamState()
-		prefix := ""
-		if preStmt.IsCloudNonuser {
-			prefix = "/* cloud_nonuser */"
-		}
-		sql = fmt.Sprintf("%sdeallocate prepare %s", prefix, stmtName)
-		ses.Debug(execCtx.reqCtx, "query trace", logutil.QueryField(sql))
-
-		// COM_STMT_CLOSE never changes ROW_COUNT(), including deallocation errors.
-		err = doComQuery(ses, execCtx, &UserInput{sql: sql})
-		if err != nil {
-			// The SQL cleanup path retains its own error bookkeeping. Sending its
-			// error to a binary client would desynchronize the next command.
-			ses.Error(execCtx.reqCtx, "failed to close binary prepared statement", zap.Error(err))
-		}
-		restoreRowCount(ses, ses.GetProc(), savedRowCount)
+		// CLOSE only releases a session-owned handle, including an invalidated
+		// one. A valid request sends no response, even if the handle is gone.
+		stmtID := binary.LittleEndian.Uint32(data[:4])
+		ses.RemovePrepareStmt(getPrepareStmtName(stmtID))
 		return nil, nil
 
 	case COM_STMT_RESET:
@@ -7525,7 +7779,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// A malformed (too short) packet is a failed statement: reset
 			// ROW_COUNT() to -1 and return an error instead of panicking on the slice.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(),
+			return preExecutionError(
 				moerr.NewInternalError(execCtx.reqCtx, "invalid COM_STMT_RESET packet")), nil
 		}
 		stmtID := binary.LittleEndian.Uint32(data[0:4])
@@ -7536,7 +7790,7 @@ func ExecRequest(ses *Session, execCtx *ExecCtx, req *Request) (resp *Response, 
 			// MySQL semantics: a failed statement makes the next ROW_COUNT() return -1.
 			// This early return never reaches doComQuery, so set the state here.
 			markRowCountFailed(ses, ses.GetProc())
-			return NewGeneralErrorResponse(COM_STMT_RESET, ses.GetTxnHandler().GetServerStatus(), err), nil
+			return preExecutionError(err), nil
 		}
 		preStmt.closeCursor()
 		preStmt.resetBinaryParamState()
@@ -7923,6 +8177,13 @@ func (h *jsonPlanHandler) SetResourceSummary(summary resource.StatementResourceS
 		return
 	}
 	h.marshalHandler.SetResourceSummary(summary)
+	if summary.LockRead != nil && h.marshalHandler.marshalPlan != nil {
+		if h.buffer != nil {
+			releaseMarshalPlanBufferPool(h.buffer)
+			h.buffer = nil
+		}
+		h.jsonBytes = nil
+	}
 }
 
 func (h *jsonPlanHandler) Stats(ctx context.Context) (statistic.StatsArray, motrace.Statistic) {
@@ -8239,11 +8500,15 @@ func (h *marshalPlanHandler) Stats(ctx context.Context, _ FeSession) (statsByte 
 	if h.query != nil {
 		options := &explain.MarshalPlanOptions
 		for _, node := range h.query.Nodes {
+			if node == nil || plan2.IsValidationPrivilegeCarrier(node) {
+				continue
+			}
 			if h.isInternalSubStmt {
 				s := explain.GetStatistic4Trace(ctx, node, options)
 				statsByte.Add(&s)
 			}
-			if node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_EXTERNAL_SCAN {
+			if node.AnalyzeInfo != nil && node.TableDef != nil &&
+				(node.NodeType == plan.Node_TABLE_SCAN || node.NodeType == plan.Node_EXTERNAL_SCAN) {
 				rows, bytes := explain.GetInputRowsAndInputSize(ctx, node, options)
 				stats.RowsRead += rows
 				stats.BytesScan += bytes

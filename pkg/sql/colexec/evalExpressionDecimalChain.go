@@ -15,6 +15,7 @@
 package colexec
 
 import (
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -242,7 +243,7 @@ func (e *decimalChainExecutor) allocateScratch(rows int) (err error) {
 	for i := 0; i < len(e.nodes)-1; i++ {
 		v := &e.nodes[i]
 		if v.scratch == nil {
-			v.scratch, err = newExpressionOffHeapVector(v.typ, e.root.allocation)
+			v.scratch, err = newExpressionOffHeapVector(v.typ, e.root.m)
 			if err != nil {
 				return err
 			}
@@ -264,7 +265,7 @@ func (e *decimalChainExecutor) operand(ref, start int) (*vector.Vector, int) {
 	}
 	return v.value, start
 }
-func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, selected []bool) (out *vector.Vector, err error) {
+func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, selected *bitmap.Bitmap) (out *vector.Vector, err error) {
 	if len(b) == 0 || selected != nil {
 		return e.root.Eval(p, b, selected)
 	}
@@ -296,6 +297,7 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 			return e.root.Eval(p, b, selected)
 		}
 	}
+
 	if n == 0 {
 		return e.root.Eval(p, b, selected)
 	}
@@ -325,7 +327,7 @@ func (e *decimalChainExecutor) Eval(p *process.Process, b []*batch.Batch, select
 	}
 	return out, nil
 }
-func (e *decimalChainExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s []bool) (*vector.Vector, error) {
+func (e *decimalChainExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.root.EvalWithoutResultReusing(p, b, s)
 }
 func (e *decimalChainExecutor) ResetForNextQuery() { e.releaseScratch(); e.root.ResetForNextQuery() }
@@ -341,7 +343,7 @@ func decimalChainColumn(expr *plan.Expr, executor ExpressionExecutor) *ColumnExp
 	return col
 }
 func decimalChainSource(v *vector.Vector, col *ColumnExpressionExecutor, n int) bool {
-	if v == nil || v.HasGrouping() || v.Length() != n {
+	if v == nil || v.Length() != n {
 		return false
 	}
 	if v.IsConstNull() {

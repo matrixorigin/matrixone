@@ -21,17 +21,17 @@
 package compile
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
+	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	cagraruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/cagra/plugin/runtime"
@@ -194,7 +194,7 @@ func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string
 		// CDC task with startFromNow=true (CDC catches only forward
 		// changes; the build we just ran already produced tag=0).
 		for _, sql := range buildSqls {
-			if err = ctx.RunSql(sql); err != nil {
+			if err = maintenance.RunSQL(ctx, sql, "cagra_create", indexName); err != nil {
 				return err
 			}
 		}
@@ -421,7 +421,7 @@ func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
 	if len(indexAlgoParams) == 0 {
 		return ""
 	}
-	val, err := sonic.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
+	val, err := json.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
 	if err != nil {
 		return ""
 	}

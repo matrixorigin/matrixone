@@ -55,14 +55,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func builtInDateDiff(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInDateDiff(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Date](parameters[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[types.Date](parameters[1])
 	rs := vector.MustFunctionResult[int64](result)
@@ -83,13 +81,13 @@ func builtInDateDiff(parameters []*vector.Vector, result vector.FunctionResultWr
 }
 
 // ToInterval retains the legacy whole-unit contract for already-bound plans.
-func ToInterval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func ToInterval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	return toInterval(ivecs, result, length, false)
 }
 
 // ToIntervalMicrosecond has a distinct execution identity because its results
 // are paired with a MICROSECOND outer unit in new DATE_ADD/DATE_SUB plans.
-func ToIntervalMicrosecond(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func ToIntervalMicrosecond(ivecs []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	switch ivecs[0].GetType().Oid {
 	case types.T_float32:
 		return toTypedInterval[float32](ivecs, result, length, func(v float32, _ int32) (string, bool) {
@@ -259,13 +257,13 @@ func appendTimeIntervalValue(rs *vector.FunctionResult[int64], value timeInterva
 	}
 }
 
-func builtInCurrentTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentTimestamp(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Timestamp](result)
 
 	// MySQL defaults omitted fractional-seconds precision to zero. An explicit
 	// FSP is supplied as the single argument and overrides this below.
 	scale := int32(0)
-	if len(ivecs) == 1 && !ivecs[0].IsConstNull() && ivecs[0].Length() > 0 {
+	if len(ivecs) == 1 && ivecs[0].Length() > 0 && !ivecs[0].IsConstNull() && !ivecs[0].IsNull(0) {
 		scale = int32(vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0])
 		// Validate scale range [0, 6] for TIMESTAMP
 		if scale < 0 || scale > 6 {
@@ -284,13 +282,13 @@ func builtInCurrentTimestamp(ivecs []*vector.Vector, result vector.FunctionResul
 	return nil
 }
 
-func builtInSysdate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInSysdate(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Timestamp](result)
 
 	// SYSDATE() follows the same default FSP=0 rule as NOW() and
 	// CURRENT_TIMESTAMP(); an explicit argument still selects 0..6.
 	scale := int32(0)
-	if len(ivecs) == 1 && !ivecs[0].IsConstNull() && ivecs[0].Length() > 0 {
+	if len(ivecs) == 1 && ivecs[0].Length() > 0 && !ivecs[0].IsConstNull() && !ivecs[0].IsNull(0) {
 		scale = int32(vector.MustFixedColWithTypeCheck[int64](ivecs[0])[0])
 		// Validate scale range [0, 6] for TIMESTAMP
 		if scale < 0 || scale > 6 {
@@ -309,7 +307,7 @@ func builtInSysdate(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 	return nil
 }
 
-func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	// Get scale from optional parameter (default 0 for TIME type)
@@ -344,7 +342,7 @@ func builtInCurrentTime(ivecs []*vector.Vector, result vector.FunctionResultWrap
 	return nil
 }
 
-func builtInUtcTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUtcTime(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Time](result)
 
 	scale, err := utcFunctionScale(ivecs, proc, "utc_time")
@@ -496,9 +494,10 @@ const (
 	defaultExpr
 	typNormal
 	typWithLen
-	defExprInShowColumns       = 4 //default expr in the show columns.
-	generatedExprOrigin  uint8 = 5 // generated column expression origin string
-	generatedExprExtra   uint8 = 6 // generated column Extra: "STORED GENERATED" or "VIRTUAL GENERATED"
+	defExprInShowColumns        = 4 //default expr in the show columns.
+	generatedExprOrigin   uint8 = 5 // generated column expression origin string
+	generatedExprExtra    uint8 = 6 // generated column Extra: "STORED GENERATED" or "VIRTUAL GENERATED"
+	generatedDefaultExtra uint8 = 7 // expression default Extra: "DEFAULT_GENERATED" or ""
 )
 
 // Geometry subtype and SRID live in the column type's Scale and Width (see
@@ -566,10 +565,19 @@ func geometryShowColumnType(typ *types.Type) string {
 
 // columnDefaultValue renders a stored default for information_schema.COLUMNS
 // and SHOW COLUMNS / DESC: DEFAULT NULL is SQL NULL and a string literal is
-// its value, like MySQL. Other defaults keep their origin text.
-func columnDefaultValue(origin string) []byte {
+// its value, like MySQL. Expression-classified defaults keep their origin
+// text; literal-classified DECIMAL/BIT defaults render the resolved value at
+// the declared type (issue #31161), and every unrecognized shape falls back
+// to the origin text.
+func columnDefaultValue(def *plan.Default) []byte {
+	origin := def.OriginString
 	if origin == "" || strings.EqualFold(origin, "null") {
 		return nil
+	}
+	if !isExpressionDefault(def.Expr, origin) {
+		if rendered, ok := renderTypedLiteralDefault(def); ok {
+			return functionUtil.QuickStrToBytes(rendered)
+		}
 	}
 	n := len(origin)
 	if n < 2 || origin[0] != '\'' || origin[n-1] != '\'' {
@@ -587,16 +595,16 @@ func columnDefaultValue(origin string) []byte {
 	return []byte(value)
 }
 
-func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[uint8](parameters[1])
 
 	tp, null := p2.GetValue(0)
 	if null {
-		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 6], but got NULL")
+		return moerr.NewNotSupported(proc.Ctx, "show visible bin, the second argument must be in [0, 7], but got NULL")
 	}
-	if tp > generatedExprExtra {
-		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 6], but got %d", tp))
+	if tp > generatedDefaultExtra {
+		return moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("show visible bin, the second argument must be in [0, 7], but got %d", tp))
 	}
 
 	var f func(s []byte) ([]byte, error)
@@ -618,7 +626,7 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 			if err != nil {
 				return nil, err
 			}
-			return columnDefaultValue(def.OriginString), nil
+			return columnDefaultValue(def), nil
 		}
 	case typNormal:
 		f = func(s []byte) ([]byte, error) {
@@ -670,7 +678,23 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 			if err != nil {
 				return nil, err
 			}
-			return columnDefaultValue(def.OriginString), nil
+			return columnDefaultValue(def), nil
+		}
+	case generatedDefaultExtra:
+		// EXTRA for a column default: DEFAULT_GENERATED for an expression
+		// default, empty otherwise (issue #31161). The SQL surfaces compare
+		// length(...) > 0, so a literal default returns a non-NULL empty
+		// string.
+		f = func(s []byte) ([]byte, error) {
+			def := new(plan.Default)
+			err := types.Decode(s, def)
+			if err != nil {
+				return nil, err
+			}
+			if isExpressionDefault(def.Expr, def.OriginString) {
+				return functionUtil.QuickStrToBytes(defaultGeneratedExtra), nil
+			}
+			return []byte{}, nil
 		}
 	case generatedExprOrigin:
 		f = func(s []byte) ([]byte, error) {
@@ -721,7 +745,7 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 	return nil
 }
 
-func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	enumVal := vector.GenerateFunctionStrParameter(parameters[1])
 
@@ -815,14 +839,13 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 	return nil
 }
 
-func builtInMoShowColUnique(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInMoShowColUnique(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opBinaryStrStrToFixed[bool](
 		parameters,
 		result,
 		proc,
 		length,
 		moShowColUnique,
-		selectList,
 	)
 }
 
@@ -905,7 +928,6 @@ func builtInInternalIndexSubPart(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
 	_ *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 ) error {
 	indexParameters := vector.GenerateFunctionStrParameter(parameters[0])
 	columnNames := vector.GenerateFunctionStrParameter(parameters[1])
@@ -968,7 +990,7 @@ func declaredLabelColumn(declaredLabels vector.FunctionParameterWrapper[types.Va
 	return declared
 }
 
-func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	// The declared label parameter exists only for the two-argument overload
 	// bound by information_schema.COLUMNS. The historical one-argument form
@@ -1023,7 +1045,7 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 	return nil
 }
 
-func builtInInternalCharSize(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalCharSize(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
 	hasDeclaredLabels := len(parameters) > 1
@@ -1168,7 +1190,7 @@ func internalNumericPrecision(typ types.Type) (int64, bool) {
 	return 0, false
 }
 
-func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	// Label-declared ENUM/SET columns are character metadata: MySQL leaves
 	// NUMERIC_PRECISION NULL rather than reporting SET's bitmap backing store
@@ -1211,7 +1233,7 @@ func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.
 	return nil
 }
 
-func builtInInternalNumericScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalNumericScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	// See builtInInternalNumericPrecision: ENUM/SET numeric metadata is NULL.
 	var declaredLabels vector.FunctionParameterWrapper[types.Varlena]
@@ -1278,7 +1300,7 @@ func internalNumericScale(typ types.Type) (int64, bool) {
 	return 0, false
 }
 
-func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1311,7 +1333,7 @@ func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -1394,7 +1416,7 @@ func concatStringValue(ctx context.Context, source types.T, value []byte) ([]byt
 	return marshalJSONForFloatStringProof(ctx, types.DecodeJson(value))
 }
 
-func builtInConcat(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInConcat(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	ps := make([]vector.FunctionParameterWrapper[types.Varlena], len(parameters))
 	direct := !rs.GetResultVector().IsConst()
@@ -1408,12 +1430,6 @@ func builtInConcat(parameters []*vector.Vector, result vector.FunctionResultWrap
 	var inline [types.VarlenaInlineSize]byte
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if functionRowSkipped(selectList, i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
 		if direct {
 			var size int64
 			isNull, tooLarge := false, false
@@ -1495,7 +1511,7 @@ func builtInConcat(parameters []*vector.Vector, result vector.FunctionResultWrap
 			}
 		}
 	}
-	return setContributingStringResultDomain(parameters, result, proc)
+	return nil
 }
 
 func builtInIntervalCheck(_ []overload, inputs []types.Type) checkResult {
@@ -1520,7 +1536,7 @@ func intervalTypeSupported(source types.Type) bool {
 		source.Oid == types.T_any
 }
 
-func builtInInterval(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInInterval(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rs := vector.MustFunctionResult[int64](result)
 	args := make([]intervalParam, len(parameters))
 	for i := range parameters {
@@ -1831,7 +1847,7 @@ func builtInCharCheck(_ []overload, inputs []types.Type) checkResult {
 	return newCheckResultWithSuccess(0)
 }
 
-func builtInChar(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInChar(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	// After builtInCharCheck, parameters are either integer types or varchar.
@@ -1897,7 +1913,7 @@ func builtInChar(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			// Direct integer parsing avoids float64 precision loss
 			// for large values (e.g. '9007199254740993').
 			sp := vector.GenerateFunctionStrParameter(param)
-			isBin := param.GetIsBin()
+			isBin := result.ArgumentIsBin(i)
 			getters[i] = func(idx uint64) (int64, bool) {
 				v, null := sp.GetStrValue(idx)
 				if null {
@@ -1905,7 +1921,7 @@ func builtInChar(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				}
 				if isBin {
 					// hex/bit literals (e.g. 0x41, b'01000001') arrive as raw
-					// bytes with IsBin set; interpret them as a big-endian
+					// bytes flagged as a binary-literal argument; interpret them as a big-endian
 					// integer, mirroring the varchar->int64 cast path
 					// (strToSigned) that CHAR used before.
 					if len(v) > 8 {
@@ -1929,13 +1945,6 @@ func builtInChar(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	}
 
 	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && selectList.Contains(i) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
-
 		var resultBytes []byte
 
 		// Process all arguments
@@ -1968,12 +1977,13 @@ const (
 
 // MOLogDate parse 'YYYY/MM/DD' date from input string.
 // return '0001-01-01' if input string not container 'YYYY/MM/DD' substr, until DateParse Function support return NULL for invalid date string.
-func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Date](result)
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 
 	op := newOpBuiltInRegexp()
 	generalTime := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if null {
@@ -1992,7 +2002,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 				}
 			} else {
 				generalTime.ResetTime()
-				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask)
+				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask, parseCtx)
 				if success && types.ValidDate(int32(generalTime.year), generalTime.month, generalTime.day) {
 					val := types.DateFromCalendar(int32(generalTime.year), generalTime.month, generalTime.day)
 					if err = rs.Append(val, false); err != nil {
@@ -2015,7 +2025,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 // - Not Support TXN
 // - Not Support Multi-table in one cmd
 // - 2 way to do purge: diff_hours = {now}-{target_date}; if diff_hours <= 24h, exec delete from ; else exec prune
-func builtInPurgeLog(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInPurgeLog(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
@@ -2128,7 +2138,7 @@ func builtInPurgeLog(parameters []*vector.Vector, result vector.FunctionResultWr
 	return nil
 }
 
-func builtInDatabase(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInDatabase(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	// MySQL: DATABASE() / SCHEMA() return NULL when there is no default database.
@@ -2142,7 +2152,7 @@ func builtInDatabase(_ []*vector.Vector, result vector.FunctionResultWrapper, pr
 	return nil
 }
 
-func builtInCurrentRole(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentRole(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.AppendBytes([]byte(proc.GetSessionInfo().GetRole()), false); err != nil {
@@ -2152,7 +2162,7 @@ func builtInCurrentRole(_ []*vector.Vector, result vector.FunctionResultWrapper,
 	return nil
 }
 
-func builtInCurrentAccountID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentAccountID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint32](result)
 	accountId, err := defines.GetAccountId(proc.Ctx)
 	if err != nil {
@@ -2166,7 +2176,7 @@ func builtInCurrentAccountID(_ []*vector.Vector, result vector.FunctionResultWra
 	return nil
 }
 
-func builtInCurrentAccountName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentAccountName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.AppendBytes([]byte(proc.GetSessionInfo().Account), false); err != nil {
@@ -2176,7 +2186,7 @@ func builtInCurrentAccountName(_ []*vector.Vector, result vector.FunctionResultW
 	return nil
 }
 
-func builtInCurrentRoleID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentRoleID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint32](result)
 
 	roleId := defines.GetRoleId(proc.Ctx)
@@ -2188,7 +2198,7 @@ func builtInCurrentRoleID(_ []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func builtInCurrentRoleName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentRoleName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.AppendBytes([]byte(proc.GetSessionInfo().Role), false); err != nil {
@@ -2198,7 +2208,7 @@ func builtInCurrentRoleName(_ []*vector.Vector, result vector.FunctionResultWrap
 	return nil
 }
 
-func builtInCurrentUserID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentUserID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint32](result)
 
 	useId := defines.GetUserId(proc.Ctx)
@@ -2210,7 +2220,7 @@ func builtInCurrentUserID(_ []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func builtInCurrentUserName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCurrentUserName(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := rs.AppendBytes([]byte(proc.GetSessionInfo().User), false); err != nil {
@@ -2334,7 +2344,7 @@ func maxStringFunctionResultLength(result vector.FunctionResultWrapper) int64 {
 	}
 }
 
-func builtInRepeat(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInRepeat(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	maxResultLen := maxStringFunctionResultLength(result)
 
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
@@ -2344,40 +2354,36 @@ func builtInRepeat(parameters []*vector.Vector, result vector.FunctionResultWrap
 	var err error
 	rowCount := uint64(length)
 	for i := uint64(0); i < rowCount; i++ {
-		if functionRowSkipped(selectList, i) {
+		v1, null1 := p1.GetStrValue(i)
+		v2, null2 := p2.GetValue(i)
+		if null1 || null2 {
+			err = rs.AppendMustNullForBytesResult()
+		} else if v2 <= 0 || len(v1) == 0 {
+			err = rs.AppendBytes(nil, false)
+		} else if v2 > maxResultLen/int64(len(v1)) {
 			err = rs.AppendMustNullForBytesResult()
 		} else {
-			v1, null1 := p1.GetStrValue(i)
-			v2, null2 := p2.GetValue(i)
-			if null1 || null2 {
-				err = rs.AppendMustNullForBytesResult()
-			} else if v2 <= 0 || len(v1) == 0 {
-				err = rs.AppendBytes(nil, false)
-			} else if v2 > maxResultLen/int64(len(v1)) {
-				err = rs.AppendMustNullForBytesResult()
-			} else {
-				resultBytes := int64(len(v1)) * v2
-				err = rs.AppendBytesWithWriter(int(resultBytes), func(dst []byte) error {
-					for at := 0; at < len(dst); at += len(v1) {
-						copy(dst[at:], v1)
-					}
-					return nil
-				})
-			}
+			resultBytes := int64(len(v1)) * v2
+			err = rs.AppendBytesWithWriter(int(resultBytes), func(dst []byte) error {
+				for at := 0; at < len(dst); at += len(v1) {
+					copy(dst[at:], v1)
+				}
+				return nil
+			})
 		}
 		if err != nil {
 			return err
 		}
 	}
-	return setSelectedStringResultDomain(parameters[0], result, proc)
+	return nil
 }
 
-func builtInLpad(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return builtInPad(parameters, result, proc, length, selectList, true)
+func builtInLpad(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return builtInPad(parameters, result, proc, length, true)
 }
 
-func builtInRpad(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return builtInPad(parameters, result, proc, length, selectList, false)
+func builtInRpad(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return builtInPad(parameters, result, proc, length, false)
 }
 
 func builtInPad(
@@ -2385,7 +2391,6 @@ func builtInPad(
 	result vector.FunctionResultWrapper,
 	proc *process.Process,
 	length int,
-	selectList *FunctionSelectList,
 	left bool,
 ) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
@@ -2394,15 +2399,9 @@ func builtInPad(
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	maxResultLen := maxStringFunctionResultLength(result)
 	maxTextCharacterWidth := maxPadTextCharacterWidth(parameters[0].GetType())
-	uniformBinary, perRow := stringDomainMode(parameters[0])
+	uniformBinary := isBinaryStringVector(parameters[0], result.ArgumentIsBin(0))
 
 	for row := uint64(0); row < uint64(length); row++ {
-		if functionRowSkipped(selectList, row) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
 		source, sourceNull := p1.GetStrValue(row)
 		target, targetNull := p2.GetValue(row)
 		pad, padNull := p3.GetStrValue(row)
@@ -2413,7 +2412,7 @@ func builtInPad(
 			continue
 		}
 
-		binary := binaryStringAt(parameters[0], int(row), uniformBinary, perRow)
+		binary := uniformBinary
 		resultBytes, shouldNull := 0, false
 		if binary {
 			resultBytes, shouldNull = padBinaryResultByteLength(source, target, pad, maxResultLen)
@@ -2438,7 +2437,7 @@ func builtInPad(
 			return err
 		}
 	}
-	return setSelectedStringResultDomain(parameters[0], result, proc)
+	return nil
 }
 
 func padBinaryResultByteLength(source []byte, target int64, pad []byte, maxBytes int64) (int, bool) {
@@ -2485,7 +2484,7 @@ func generateUUIDs(result vector.FunctionResultWrapper, proc *process.Process, l
 	return nil
 }
 
-func builtInUUID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUID(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return generateUUIDs(result, proc, length, uuid.NewV7)
 }
 
@@ -2495,16 +2494,10 @@ const uuidShortAllocationKey = "__mo_sql_uuid_short"
 // Reserve one normal block of IDs to amortize SQL allocation refills.
 const uuidShortAllocationBatchSize uint64 = objectio.BlockMaxRows
 
-func builtInUUIDShort(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDShort(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[uint64](result)
 	var ctx context.Context
 	for i := 0; i < length; i++ {
-		if selectList.IgnoreAllRow() || (!selectList.ShouldEvalAllRow() && selectList.Contains(uint64(i))) {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-			continue
-		}
 		client := proc.GetHaKeeper()
 		if client == nil {
 			return moerr.NewInternalError(proc.Ctx, "UUID_SHORT requires HAKeeper")
@@ -2582,7 +2575,7 @@ func newRFCUUIDV6() (uuid.UUID, error) {
 // string/byte order, but v1 does not (its timestamp is stored low-word first),
 // so a v1 boundary is only useful for equality and Time() extraction.
 func makeBuiltInUUIDBoundary(version int) executeLogicOfOverload {
-	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 		p1 := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 		rs := vector.MustFunctionResult[types.Uuid](result)
 		loc := proc.GetSessionInfo().TimeZone
@@ -2710,7 +2703,7 @@ func makeBuiltInUUIDShifted(version int) executeLogicOfOverload {
 	default:
 		newFn = uuid.NewV7
 	}
-	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 		nums := vector.GenerateFunctionFixedTypeParameter[int64](parameters[0])
 		units := vector.GenerateFunctionFixedTypeParameter[int64](parameters[1])
 		rs := vector.MustFunctionResult[types.Uuid](result)
@@ -2761,7 +2754,7 @@ func makeBuiltInUUIDShifted(version int) executeLogicOfOverload {
 // builtInUUIDExtractVersion implements uuid_extract_version(uuid): the version
 // number of an RFC 4122-variant UUID as a smallint, NULL for other variants
 // (PostgreSQL semantics).
-func builtInUUIDExtractVersion(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDExtractVersion(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Uuid](parameters[0])
 	rs := vector.MustFunctionResult[int16](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -2783,7 +2776,7 @@ func builtInUUIDExtractVersion(parameters []*vector.Vector, result vector.Functi
 // timestamp embedded in a v1/v6/v7 UUID, NULL for versions without a time
 // source (v4 etc.) and for non-RFC-4122 variants. The result is a TIMESTAMP,
 // so like current_timestamp it renders in the session timezone.
-func builtInUUIDExtractTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDExtractTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Uuid](parameters[0])
 	rs := vector.MustFunctionResult[types.Timestamp](result)
 	appendNull := func() error { return rs.Append(0, true) }
@@ -2823,19 +2816,19 @@ func builtInUUIDExtractTimestamp(parameters []*vector.Vector, result vector.Func
 	return nil
 }
 
-func builtInUUIDV1(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDV1(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return generateUUIDs(result, proc, length, uuid.NewUUID)
 }
 
-func builtInUUIDV4(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDV4(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return generateUUIDs(result, proc, length, uuid.NewRandom)
 }
 
-func builtInUUIDV6(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDV6(_ []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return generateUUIDs(result, proc, length, newRFCUUIDV6)
 }
 
-func builtInIsUUID(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInIsUUID(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[bool](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -2853,7 +2846,7 @@ func builtInIsUUID(parameters []*vector.Vector, result vector.FunctionResultWrap
 	return nil
 }
 
-func builtInUUIDToBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUUIDToBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	var getSwapFlag func(uint64) (bool, bool, error)
 	if len(parameters) == 2 {
@@ -2890,7 +2883,7 @@ func builtInUUIDToBin(parameters []*vector.Vector, result vector.FunctionResultW
 	return nil
 }
 
-func builtInBinToUUID(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInBinToUUID(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	var getSwapFlag func(uint64) (bool, bool, error)
 	if len(parameters) == 2 {
@@ -3115,7 +3108,7 @@ func unswapUUIDTimeParts(u types.Uuid) types.Uuid {
 	}
 }
 
-func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if len(parameters) == 0 {
 		rs := vector.MustFunctionResult[int64](result)
 		// The executor stores the query timestamp here, including the session
@@ -3188,7 +3181,7 @@ func builtInUnixTimestamp(parameters []*vector.Vector, result vector.FunctionRes
 // DATETIME is a wall-clock value. Convert it directly using the session time
 // zone so a DST gap follows UNIX_TIMESTAMP's normalization policy instead of
 // the strict DATETIME-to-TIMESTAMP assignment cast.
-func builtInUnixTimestampDatetime(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampDatetime(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 	zone := proc.GetSessionInfo().TimeZone
 	if result.GetResultVector().GetType().Oid == types.T_decimal128 {
@@ -3240,7 +3233,7 @@ func parseTimestampForUnix(loc *time.Location, s string) (types.Timestamp, bool)
 	return ts, false
 }
 
-func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 
@@ -3280,7 +3273,7 @@ func builtInUnixTimestampVarcharToInt64(parameters []*vector.Vector, result vect
 
 var _ = builtInUnixTimestampVarcharToFloat64
 
-func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[float64](result)
 
@@ -3318,7 +3311,7 @@ func builtInUnixTimestampVarcharToFloat64(parameters []*vector.Vector, result ve
 	return nil
 }
 
-func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	rs := vector.MustFunctionResult[types.Decimal128](result)
 
@@ -3362,7 +3355,7 @@ func builtInUnixTimestampVarcharToDecimal128(parameters []*vector.Vector, result
 }
 
 // XXX I just copy this function.
-func builtInHash(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInHash(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	fillStringGroupStr := func(keys [][]byte, vec *vector.Vector, n int, start int) {
 		if vec.IsConst() {
 			area := vec.GetArea()
@@ -3475,7 +3468,7 @@ func builtInHash(parameters []*vector.Vector, result vector.FunctionResultWrappe
 }
 
 // builtInHashPartition mirrors builtInHash but returns uint64 so downstream modulo results are non-negative.
-func builtInHashPartition(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInHashPartition(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	fillStringGroupStr := func(keys [][]byte, vec *vector.Vector, n int, start int) {
 		if vec.IsConst() {
 			area := vec.GetArea()
@@ -3593,15 +3586,15 @@ func builtInHashPartition(parameters []*vector.Vector, result vector.FunctionRes
 // for example:
 // input vec is [[1, 1, 1], [2, 2, null], [3, 3, 3]]
 // result vec is [serial(1, 2, 3), serial(1, 2, 3), null]
-func (op *opSerial) BuiltInSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInSerial(parameters, result, proc, length, selectList, false)
+func (op *opSerial) BuiltInSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInSerial(parameters, result, proc, length, false)
 }
 
-func (op *opSerial) BuiltInPhysicalSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInSerial(parameters, result, proc, length, selectList, true)
+func (op *opSerial) BuiltInPhysicalSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInSerial(parameters, result, proc, length, true)
 }
 
-func (op *opSerial) builtInSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, physicalKey bool) error {
+func (op *opSerial) builtInSerial(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, physicalKey bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	var err error
 	if physicalKey {
@@ -3611,12 +3604,14 @@ func (op *opSerial) builtInSerial(parameters []*vector.Vector, result vector.Fun
 	}
 
 	bitMap := new(nulls.Nulls)
+	bitMap.Init(proc.Mp())
+	defer bitMap.Free()
 	for _, v := range parameters {
 		if v.AllNull() {
 			rs.SetNullResult(uint64(length))
 			return nil
 		}
-		bitMap.Merge(v.GetNulls())
+		bitMap.Or(v.GetNulls())
 	}
 
 	if len(op.funcs) == 0 {
@@ -3659,15 +3654,15 @@ func (op *opSerial) builtInSerial(parameters []*vector.Vector, result vector.Fun
 	return nil
 }
 
-func (op *opSerial) BuiltInSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInSerialFull(parameters, result, proc, length, selectList, false)
+func (op *opSerial) BuiltInSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInSerialFull(parameters, result, proc, length, false)
 }
 
-func (op *opSerial) BuiltInPhysicalSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return op.builtInSerialFull(parameters, result, proc, length, selectList, true)
+func (op *opSerial) BuiltInPhysicalSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return op.builtInSerialFull(parameters, result, proc, length, true)
 }
 
-func (op *opSerial) builtInSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList, physicalKey bool) error {
+func (op *opSerial) builtInSerialFull(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, physicalKey bool) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 
 	var err error
@@ -3678,12 +3673,14 @@ func (op *opSerial) builtInSerialFull(parameters []*vector.Vector, result vector
 	}
 	if len(op.funcs) == 0 {
 		op.funcs = make([]func(v *vector.Vector, idx int, ps *types.Packer), len(parameters))
-		for i, p := range parameters {
-			if !p.IsConstNull() {
-				op.funcs[i], err = getPackFunWithPhysical(p, physicalKey)
-				if err != nil {
-					return err
-				}
+	}
+	for i, p := range parameters {
+		// A typed NULL batch only needs the NULL marker. The same
+		// expression executor can later receive a batch containing values.
+		if op.funcs[i] == nil && !p.IsConstNull() {
+			op.funcs[i], err = getPackFunWithPhysical(p, physicalKey)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -3880,7 +3877,7 @@ func getPackFunWithPhysical(v *vector.Vector, physicalKey bool) (func(v *vector.
 // BuiltInPhysicalCollationKey materializes the one-part key used by a
 // secondary index. Unlike generic SERIAL this is intentionally an opaque
 // comparison-key value; callers must not expose it as the source string.
-func BuiltInPhysicalCollationKey(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func BuiltInPhysicalCollationKey(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	if len(parameters) != 1 {
 		return moerr.NewInvalidInputNoCtx("physical_collation_key expects one argument")
 	}
@@ -3888,12 +3885,6 @@ func BuiltInPhysicalCollationKey(parameters []*vector.Vector, result vector.Func
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	typ := *parameters[0].GetType()
 	for i := 0; i < length; i++ {
-		if functionRowSkipped(selectList, uint64(i)) {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-			continue
-		}
 		value, null := from.GetStrValue(uint64(i))
 		if null {
 			if err := rs.AppendBytes(nil, true); err != nil {
@@ -3971,7 +3962,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeBool(b)
@@ -3989,7 +3980,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 				if isFull {
 					ps[i].EncodeNull()
 				} else {
-					nulls.Add(bitMap, uint64(i))
+					bitMap.Add(uint64(i))
 				}
 			} else {
 				ps[i].EncodeUint64(b)
@@ -4003,7 +3994,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeInt8(b)
@@ -4022,7 +4013,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeInt16(b)
@@ -4041,7 +4032,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeInt32(b)
@@ -4060,7 +4051,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeInt64(b)
@@ -4079,7 +4070,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeUint8(b)
@@ -4098,7 +4089,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeUint16(b)
@@ -4117,7 +4108,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeUint32(b)
@@ -4136,7 +4127,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeUint64(b)
@@ -4155,7 +4146,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeFloat32(b)
@@ -4174,7 +4165,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeFloat64(b)
@@ -4193,7 +4184,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeDate(b)
@@ -4212,7 +4203,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeTime(b)
@@ -4231,7 +4222,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeDatetime(b)
@@ -4250,7 +4241,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeTimestamp(b)
@@ -4265,11 +4256,11 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 		s := vector.MustFixedColWithTypeCheck[types.Enum](v)
 		if hasNull {
 			for i, b := range s {
-				if nulls.Contains(v.GetNulls(), uint64(i)) {
+				if v.GetNulls().Contains(uint64(i)) {
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeEnum(b)
@@ -4284,11 +4275,11 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 		s := vector.MustFixedColWithTypeCheck[types.MoYear](v)
 		if hasNull {
 			for i, b := range s {
-				if nulls.Contains(v.GetNulls(), uint64(i)) {
+				if v.GetNulls().Contains(uint64(i)) {
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeMoYear(b)
@@ -4307,7 +4298,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeDecimal64(b)
@@ -4326,7 +4317,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeDecimal128(b)
@@ -4345,7 +4336,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeDecimal256(b)
@@ -4364,7 +4355,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, uint64(i))
+						bitMap.Add(uint64(i))
 					}
 				} else {
 					ps[i].EncodeUuid(b)
@@ -4389,7 +4380,7 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 					if isFull {
 						ps[i].EncodeNull()
 					} else {
-						nulls.Add(bitMap, i)
+						bitMap.Add(i)
 					}
 					continue
 				}
@@ -4416,7 +4407,7 @@ func serialStringValue(typ types.Type, value []byte, physicalKey bool) []byte {
 //
 //	serial_col = serial(floatCol, varchar3Col)
 //	serial_extract(serial_col, 1, varchar(3)) will return 2
-func builtInSerialExtract(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInSerialExtract(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[int64](parameters[1])
 	resTyp := parameters[2].GetType()
@@ -4424,83 +4415,82 @@ func builtInSerialExtract(parameters []*vector.Vector, result vector.FunctionRes
 	switch resTyp.Oid {
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_float32:
 		rs := vector.MustFunctionResult[float32](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_float64:
 		rs := vector.MustFunctionResult[float64](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_bf16:
 		rs := vector.MustFunctionResult[types.BF16](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_float16:
 		rs := vector.MustFunctionResult[types.Float16](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_float8:
 		rs := vector.MustFunctionResult[types.Float8](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_float4:
 		rs := vector.MustFunctionResult[types.Float4](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_decimal64:
 		rs := vector.MustFunctionResult[types.Decimal64](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_decimal128:
 		rs := vector.MustFunctionResult[types.Decimal128](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_decimal256:
 		rs := vector.MustFunctionResult[types.Decimal256](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_bool:
 		rs := vector.MustFunctionResult[bool](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_date:
 		rs := vector.MustFunctionResult[types.Date](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_datetime:
 		rs := vector.MustFunctionResult[types.Datetime](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_time:
 		rs := vector.MustFunctionResult[types.Time](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_timestamp:
 		rs := vector.MustFunctionResult[types.Timestamp](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_enum:
 		rs := vector.MustFunctionResult[types.Enum](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_uuid:
 		rs := vector.MustFunctionResult[types.Uuid](result)
-		return serialExtractExceptStrings(p1, p2, rs, proc, length, selectList)
-
+		return serialExtractExceptStrings(p1, p2, rs, proc, length)
 	case types.T_json, types.T_char, types.T_varchar, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_geometry,
 		types.T_array_float32, types.T_array_float64,
@@ -4508,7 +4498,7 @@ func builtInSerialExtract(parameters []*vector.Vector, result vector.FunctionRes
 		types.T_array_float8, types.T_array_float4,
 		types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
-		return serialExtractForString(p1, p2, rs, proc, length, selectList)
+		return serialExtractForString(p1, p2, rs, proc, length)
 	}
 	return moerr.NewInternalErrorf(proc.Ctx, "not supported type %s", resTyp.String())
 
@@ -4527,8 +4517,7 @@ func getConstInt64(p vector.FunctionParameterWrapper[int64]) (int64, bool) {
 func serialExtractExceptStrings[T types.Number | types.BF16 | types.Float16 | types.Float8 | types.Float4 | bool | types.Date | types.Datetime | types.Time | types.Timestamp | types.Uuid | types.Enum | types.MoYear](
 	p1 vector.FunctionParameterWrapper[types.Varlena],
 	p2 vector.FunctionParameterWrapper[int64],
-	result *vector.FunctionResult[T], proc *process.Process, length int, selectList *FunctionSelectList) error {
-
+	result *vector.FunctionResult[T], proc *process.Process, length int) error {
 	// Fast path: when p2 is constant, use UnpackNthElement to avoid full tuple deserialization
 	if p2.WithAnyNullValue() {
 		// fall through to slow path
@@ -4629,7 +4618,7 @@ func serialExtractCheckCell(typ *types.Type, value []byte) error {
 
 func serialExtractForString(p1 vector.FunctionParameterWrapper[types.Varlena],
 	p2 vector.FunctionParameterWrapper[int64],
-	result *vector.FunctionResult[types.Varlena], proc *process.Process, length int, selectList *FunctionSelectList) error {
+	result *vector.FunctionResult[types.Varlena], proc *process.Process, length int) error {
 	resTyp := result.GetResultVector().GetType()
 
 	// Fast path: when p2 is constant, use UnpackNthElement to avoid full tuple deserialization
@@ -4736,7 +4725,7 @@ const (
 // ToDays: InMySQL: Given a date data, returns a day number (the number of days since year 0). Returns NULL if date is NULL.
 // note:  but Matrxone think the date of the first year of the year is 0001-01-01, this function selects compatibility with MySQL
 // reference linking: https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_to-days
-func builtInToDays(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInToDays(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	dateParams := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -4761,7 +4750,7 @@ func builtInToDays(parameters []*vector.Vector, result vector.FunctionResultWrap
 // FromDays: InMySQL: Given a day number N, returns a DATE value.
 // note: This function is the inverse of TO_DAYS. Given a day number N, FROM_DAYS(N) returns a DATE value.
 // reference linking: https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_from-days
-func builtInFromDays(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInFromDays(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	dayParams := vector.GenerateFunctionFixedTypeParameter[int64](parameters[0])
 	rs := vector.MustFunctionResult[types.Date](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -4935,7 +4924,7 @@ const ADZeroSeconds = 31622400
 // ToSeconds: InMySQL: Given a date date, returns a day number (the number of days since year 0000). Returns NULL if date is NULL.
 // note:  but Matrxone think the date of the first year of the year is 0001-01-01, this function selects compatibility with MySQL
 // reference linking: https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_to-seconds
-func builtInToSeconds(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInToSeconds(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	dateParams := vector.GenerateFunctionFixedTypeParameter[types.Datetime](parameters[0])
 	rs := vector.MustFunctionResult[int64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -4957,7 +4946,7 @@ func builtInToSeconds(parameters []*vector.Vector, result vector.FunctionResultW
 	return nil
 }
 
-func builtInSin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInSin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
 	rs := vector.MustFunctionResult[float64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -4967,7 +4956,25 @@ func builtInSin(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Sin(v)
+			if err := rs.Append(math.Sin(v), false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func builtInSinh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
+	rs := vector.MustFunctionResult[float64](result)
+	for i := uint64(0); i < uint64(length); i++ {
+		v, null := p1.GetValue(i)
+		if null {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+		} else {
+			sinValue, err := mathSinh(v)
 			if err != nil {
 				return err
 			}
@@ -4979,33 +4986,11 @@ func builtInSin(parameters []*vector.Vector, result vector.FunctionResultWrapper
 	return nil
 }
 
-func builtInSinh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
-	rs := vector.MustFunctionResult[float64](result)
-	for i := uint64(0); i < uint64(length); i++ {
-		v, null := p1.GetValue(i)
-		if null {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			sinValue, err := momath.Sinh(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+func builtInTanh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, math.Tanh)
 }
 
-func builtInTanh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, math.Tanh, selectList)
-}
-
-func builtInCosh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCosh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
 		r := math.Cosh(v)
 		if math.IsInf(r, 0) && !math.IsInf(v, 0) {
@@ -5017,32 +5002,32 @@ func builtInCosh(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return 0, moerr.NewOutOfRangeNoCtxf("float64", "DOUBLE value is out of range in 'cosh(%v)'", v)
 		}
 		return r, nil
-	}, selectList)
+	})
 }
 
-func builtInASinh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, math.Asinh, selectList)
+func builtInASinh(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, math.Asinh)
 }
 
-func builtInACosh(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInACosh(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullCheck[float64, float64](parameters, result, length, func(v float64) (float64, bool) {
 		if v < 1 {
 			return 0, true
 		}
 		return math.Acosh(v), false
-	}, selectList)
+	})
 }
 
-func builtInATanh(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInATanh(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullCheck[float64, float64](parameters, result, length, func(v float64) (float64, bool) {
 		if v <= -1 || v >= 1 {
 			return 0, true
 		}
 		return math.Atanh(v), false
-	}, selectList)
+	})
 }
 
-func builtInCos(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCos(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
 	rs := vector.MustFunctionResult[float64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -5052,11 +5037,7 @@ func builtInCos(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Cos(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Cos(v), false); err != nil {
 				return err
 			}
 		}
@@ -5064,16 +5045,16 @@ func builtInCos(parameters []*vector.Vector, result vector.FunctionResultWrapper
 	return nil
 }
 
-func builtInCot(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInCot(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
 		if v == 0 {
 			return 0, moerr.NewOutOfRangeNoCtxf("float64", "DOUBLE value is out of range in 'cot(0)'")
 		}
-		return momath.Cot(v)
-	}, selectList)
+		return mathCot(v)
+	})
 }
 
-func builtInTan(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInTan(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
 	rs := vector.MustFunctionResult[float64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -5083,11 +5064,7 @@ func builtInTan(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return err
 			}
 		} else {
-			sinValue, err := momath.Tan(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Tan(v), false); err != nil {
 				return err
 			}
 		}
@@ -5095,45 +5072,44 @@ func builtInTan(parameters []*vector.Vector, result vector.FunctionResultWrapper
 	return nil
 }
 
-func builtInExp(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInExp(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullCheck[float64, float64](parameters, result, length, func(v float64) (float64, bool) {
 		r := math.Exp(v)
 		return r, math.IsInf(r, 0)
-	}, selectList)
+	})
 }
 
-func builtInSqrt(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInSqrt(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Sqrt(v)
-	}, selectList)
+		return mathSqrt(v)
+	})
 }
 
-func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInSqrtArray[T types.RealNumbers](parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToBytesWithNullOnError(parameters, result, proc, length, func(in []byte) (out []byte, err error) {
 		_in := types.BytesToArray[T](in)
 
-		_out, err := moarray.Sqrt(_in)
+		_out, err := arraySqrt(_in)
 		if err != nil {
 			return nil, err
 		}
 		return types.ArrayToBytes[float64](_out), nil
-
-	}, selectList)
+	})
 }
 
-func builtInACos(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInACos(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Acos(v)
-	}, selectList)
+		return mathAcos(v)
+	})
 }
 
-func builtInASin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInASin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Asin(v)
-	}, selectList)
+		return mathAsin(v)
+	})
 }
 
-func builtInATan(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInATan(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0])
 	rs := vector.MustFunctionResult[float64](result)
 	for i := uint64(0); i < uint64(length); i++ {
@@ -5143,11 +5119,7 @@ func builtInATan(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				return err
 			}
 		} else {
-			sinValue, err := momath.Atan(v)
-			if err != nil {
-				return err
-			}
-			if err = rs.Append(sinValue, false); err != nil {
+			if err := rs.Append(math.Atan(v), false); err != nil {
 				return err
 			}
 		}
@@ -5155,7 +5127,7 @@ func builtInATan(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func builtInATan2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInATan2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[0]) // Y
 	p2 := vector.GenerateFunctionFixedTypeParameter[float64](parameters[1]) // X
 	rs := vector.MustFunctionResult[float64](result)
@@ -5176,72 +5148,73 @@ func builtInATan2(parameters []*vector.Vector, result vector.FunctionResultWrapp
 	return nil
 }
 
-func builtInDegrees(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, func(v float64) float64 {
+func builtInDegrees(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	return opUnaryFixedToFixedWithNullCheck[float64, float64](parameters, result, length, func(v float64) (float64, bool) {
 		// Convert radians to degrees: degrees = radians * (180 / π)
-		return v * (180.0 / math.Pi)
-	}, selectList)
+		degrees := v * (180.0 / math.Pi)
+		return degrees, math.IsInf(degrees, 0) && !math.IsInf(v, 0)
+	})
 }
 
-func builtInRadians(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInRadians(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixed[float64, float64](parameters, result, proc, length, func(v float64) float64 {
 		// Convert degrees to radians: radians = degrees * (π / 180)
 		return v * (math.Pi / 180.0)
-	}, selectList)
+	})
 }
 
-func builtInLn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInLn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	// The LN/LOG kernel returns NULL for invalid arguments (executed for both
 	// LN(x) and the unary LOG(x) overload). Per-row warning 3020 diagnostics
 	// are reported by the shared post-pass, which also keeps folded scalar
 	// calls from collapsing the per-row warning count (#30214).
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Ln(v)
-	}, selectList); err != nil {
+		return mathLn(v)
+	}); err != nil {
 		return err
 	}
-	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length, selectList)
+	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length)
 	return nil
 }
 
-func builtInLog(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInLog(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if err := opBinaryFixedFixedToFixedWithNullOnError[float64, float64, float64](parameters, result, proc, length, func(v1, v2 float64) (float64, error) {
 		if v1 == 1 {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log base", 1)
 		}
-		tempV1, err := momath.Ln(v1)
+		tempV1, err := mathLn(v1)
 		if err != nil {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log input", "<= 0")
 		}
-		tempV2, err := momath.Ln(v2)
+		tempV2, err := mathLn(v2)
 		if err != nil {
 			return 0, moerr.NewInvalidArg(proc.Ctx, "log input", "<= 0")
 		}
 		return tempV2 / tempV1, nil
-	}, selectList); err != nil {
+	}); err != nil {
 		return err
 	}
-	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length, selectList)
+	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length)
 	return nil
 }
 
-func builtInLog2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInLog2(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Log2(v)
-	}, selectList); err != nil {
+		return mathLog2(v)
+	}); err != nil {
 		return err
 	}
-	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length, selectList)
+	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length)
 	return nil
 }
 
-func builtInLog10(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInLog10(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if err := opUnaryFixedToFixedWithNullOnError[float64, float64](parameters, result, proc, length, func(v float64) (float64, error) {
-		return momath.Lg(v)
-	}, selectList); err != nil {
+		return mathLg(v)
+	}); err != nil {
 		return err
 	}
-	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length, selectList)
+	appendLogarithmArgWarnings(parameters, result.GetResultVector(), proc, length)
 	return nil
 }
 
@@ -5255,7 +5228,7 @@ func newOpBuiltInRand() *opBuiltInRand {
 	return new(opBuiltInRand)
 }
 
-func builtInRand(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInRand(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	rs := vector.MustFunctionResult[float64](result)
 	for i := uint64(0); i < uint64(length); i++ {
 		v := rand.Float64()
@@ -5266,7 +5239,7 @@ func builtInRand(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	return nil
 }
 
-func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if !parameters[0].IsConst() {
 		return moerr.NewInvalidArg(proc.Ctx, "parameter of rand", "column")
 	}
@@ -5291,16 +5264,11 @@ func (op *opBuiltInRand) builtInRand(parameters []*vector.Vector, result vector.
 	return nil
 }
 
-func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	result.UseOptFunctionParamFrame(2)
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	p1 := vector.OptGetBytesParamFromWrapper(rs, 0, parameters[0])
 	p2 := vector.OptGetBytesParamFromWrapper(rs, 1, parameters[1])
-
-	if selectList != nil && selectList.IgnoreAllRow() {
-		rs.SetNullResult(uint64(length))
-		return nil
-	}
 
 	var identity collation.Identity
 	var err error
@@ -5314,13 +5282,6 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 	}
 	borrower := encoding.NewBorrowedConvertUsing(proc.Ctx)
 	for i := uint64(0); i < uint64(length); i++ {
-		if selectList != nil && !selectList.ShouldEvalAllRow() && selectList.Contains(i) {
-			if err := rs.AppendMustNullForBytesResult(); err != nil {
-				return err
-			}
-			continue
-		}
-
 		valueRow := i
 		if parameters[0].IsConst() {
 			valueRow = 0
@@ -5360,6 +5321,9 @@ func builtInConvertUsingCharset(parameters []*vector.Vector, result vector.Funct
 			return err
 		}
 		if isNull {
+			// Invalid bytes for the requested charset already produced NULL;
+			// attach the boundary diagnostic MySQL requires (Warning 1300).
+			appendBinaryToTextUtf8Warning(proc, value)
 			err = rs.AppendMustNullForBytesResult()
 		} else {
 			err = rs.AppendMustBytesValue(value)
@@ -5379,22 +5343,22 @@ func resolveConvertCharset(charset []byte) (collation.Identity, error) {
 	return identity, nil
 }
 
-func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInToUpper(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToBytesByStringDomain(
-		parameters, result, proc, length, bytes.ToUpper, func(value []byte) []byte { return value }, selectList)
+		parameters, result, proc, length, bytes.ToUpper, func(value []byte) []byte { return value })
 }
 
-func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if length <= 1 {
 		return opUnaryBytesToBytesByStringDomain(
-			parameters, result, proc, length, bytes.ToLower, func(value []byte) []byte { return value }, selectList)
+			parameters, result, proc, length, bytes.ToLower, func(value []byte) []byte { return value })
 	}
 	input := parameters[0]
-	binary, perRow := stringDomainMode(input)
+	binary := isBinaryStringVector(input, result.ArgumentIsBin(0))
 	if input.IsConst() || result.GetResultVector().IsConst() || input.HasNull() ||
-		binary || perRow || !selectList.ShouldEvalAllRow() || selectList.IgnoreAllRow() {
+		binary {
 		return opUnaryBytesToBytesByStringDomain(
-			parameters, result, proc, length, bytes.ToLower, func(value []byte) []byte { return value }, selectList)
+			parameters, result, proc, length, bytes.ToLower, func(value []byte) []byte { return value })
 	}
 
 	// Reuse only within this evaluation; power-of-two growth stays below 128KiB total.
@@ -5449,7 +5413,7 @@ func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWra
 			return err
 		}
 	}
-	return setSelectedStringResultDomain(input, result, proc)
+	return nil
 }
 
 // buildInMOCU extract cu or calculate cu from parameters
@@ -5461,11 +5425,11 @@ func builtInToLower(parameters []*vector.Vector, result vector.FunctionResultWra
 // - select mo_cu('[6,2,3,4,5,6,2,7,8,9,10,0,11,12,13,14,1]', 134123, 'ioin')
 // - select mo_cu('[6,2,3,4,5,6,2,7,8,9,10,0,11,12,13,14,1]', 134123, 'ioout')
 // - select mo_cu('[6,2,3,4,5,6,2,7,8,9,10,0,11,12,13,14,1]', 134123, 'network')
-func buildInMOCU(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func buildInMOCU(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return buildInMOCUWithCfg(parameters, result, proc, length, nil)
 }
 
-func buildInMOCUv1(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func buildInMOCUv1(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	cfg := motrace.GetCUConfigV1()
 	return buildInMOCUWithCfg(parameters, result, proc, length, cfg)
 }

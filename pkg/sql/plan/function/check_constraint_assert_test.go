@@ -40,10 +40,12 @@ func TestCheckConstraintAssert(t *testing.T) {
 		return fn
 	}
 
-	t.Run("success", func(t *testing.T) {
-		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true}, &nulls.Nulls{})
+	t.Run("true and unknown both pass", func(t *testing.T) {
+		flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false}, &nulls.Nulls{})
 		defer flag.Free(mp)
-		message := newVectorByType(mp, types.T_varchar.ToType(), []string{"unused"}, &nulls.Nulls{})
+		flag.SetNull(1)
+		message, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("unused"), 2, mp)
+		require.NoError(t, err)
 		defer message.Free(mp)
 
 		fn := resolve()
@@ -51,11 +53,11 @@ func TestCheckConstraintAssert(t *testing.T) {
 			proc,
 			fn.GetEncodedOverloadID(),
 			[]*vector.Vector{flag, message},
-			1,
+			2,
 		)
 		require.NoError(t, err)
 		defer result.Free(mp)
-		require.Equal(t, []bool{true}, vector.MustFixedColWithTypeCheck[bool](result))
+		require.Equal(t, []bool{true, true}, vector.MustFixedColWithTypeCheck[bool](result))
 	})
 
 	t.Run("constraint violation", func(t *testing.T) {
@@ -99,15 +101,15 @@ func TestAssertODKUPKMutationErrorTag(t *testing.T) {
 			defer proc.Free()
 			mp := proc.Mp()
 
-			conditionNulls := nulls.NewWithSize(1)
+			conditionNulls := mustNullsOK(nulls.NewWithSize(1, bitmapTestMP))
 			if tc.null {
 				conditionNulls.Add(0)
 			}
 			condition := newVectorByType(mp, types.T_bool.ToType(), []bool{tc.condition}, conditionNulls)
 			defer condition.Free(mp)
-			message := newVectorByType(mp, types.T_varchar.ToType(), []string{"update primary key on duplicate"}, nulls.NewWithSize(1))
+			message := newVectorByType(mp, types.T_varchar.ToType(), []string{"update primary key on duplicate"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 			defer message.Free(mp)
-			errorType := newVectorByType(mp, types.T_varchar.ToType(), []string{"odku_pk_mutation"}, nulls.NewWithSize(1))
+			errorType := newVectorByType(mp, types.T_varchar.ToType(), []string{"odku_pk_mutation"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 			defer errorType.Free(mp)
 
 			fn, err := GetFunctionByName(proc.Ctx, "assert", []types.Type{
@@ -135,10 +137,10 @@ func TestAssertFKNoReferencedRowErrorTag(t *testing.T) {
 	condition := newVectorByType(mp, types.T_bool.ToType(), []bool{false}, &nulls.Nulls{})
 	defer condition.Free(mp)
 	message := newVectorByType(mp, types.T_varchar.ToType(),
-		[]string{"Cannot add or update a child row: a foreign key constraint fails"}, nulls.NewWithSize(1))
+		[]string{"Cannot add or update a child row: a foreign key constraint fails"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 	defer message.Free(mp)
 	errorType := newVectorByType(mp, types.T_varchar.ToType(),
-		[]string{"fk_no_referenced_row"}, nulls.NewWithSize(1))
+		[]string{"fk_no_referenced_row"}, mustNullsOK(nulls.NewWithSize(1, bitmapTestMP)))
 	defer errorType.Free(mp)
 
 	fn, err := GetFunctionByName(proc.Ctx, "assert", []types.Type{
@@ -165,8 +167,9 @@ func TestCheckConstraintAssertIgnoreAddsBoundedWarningsAndFiltersRows(t *testing
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)
 	mp := proc.Mp()
 
-	flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false, false}, &nulls.Nulls{})
+	flag := newVectorByType(mp, types.T_bool.ToType(), []bool{true, false, false, false}, &nulls.Nulls{})
 	defer flag.Free(mp)
+	flag.SetNull(3)
 	message := newVectorByType(
 		mp,
 		types.T_varchar.ToType(),
@@ -185,12 +188,12 @@ func TestCheckConstraintAssertIgnoreAddsBoundedWarningsAndFiltersRows(t *testing
 		proc,
 		fn.GetEncodedOverloadID(),
 		[]*vector.Vector{flag, message},
-		3,
+		4,
 	)
 	require.NoError(t, err)
 	defer result.Free(mp)
 
-	require.Equal(t, []bool{true, false, false}, vector.MustFixedColWithTypeCheck[bool](result))
+	require.Equal(t, []bool{true, false, false, true}, vector.MustFixedColWithTypeCheck[bool](result))
 	require.Len(t, session.warnings, 2)
 	for _, warning := range session.warnings {
 		require.Equal(t, moerr.ER_CHECK_CONSTRAINT_VIOLATED, warning.code)

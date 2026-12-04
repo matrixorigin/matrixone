@@ -15,21 +15,95 @@
 package readutil
 
 import (
-	"bytes"
 	"context"
 	"strings"
 
-	"go.uber.org/zap"
-
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"go.uber.org/zap"
 )
+
+func candidateColumnDefinition(expr *plan.Expr, table *plan.TableDef) *plan.ColDef {
+	if expr == nil || expr.GetCol() == nil || table == nil {
+		return nil
+	}
+	name := expr.GetCol().Name
+	name = name[strings.LastIndexByte(name, '.')+1:]
+	position, ok := table.Name2ColIndex[name]
+	if !ok || position < 0 || int(position) >= len(table.Cols) {
+		return nil
+	}
+	return table.Cols[position]
+}
+
+// candidateScalarFilterSafe checks the physical domain of an independently
+// proved pruning hint. The reader and the raw sort-key filter have different
+// comparison contracts; neither follows from the candidate bit alone.
+func candidateScalarFilterSafe(expr *plan.Expr, table *plan.TableDef, rawKey bool) bool {
+	if expr == nil || table == nil || expr.GetF() == nil || expr.GetF().Func == nil {
+		return false
+	}
+	fn := expr.GetF()
+	name := fn.Func.ObjName
+	var arity int
+	switch name {
+	case "=", "<", "<=", ">", ">=", "prefix_eq":
+		arity = 2
+	case "between", "prefix_between":
+		arity = 3
+	default:
+		return false
+	}
+	if len(fn.Args) != arity || fn.Args[0] == nil || fn.Args[0].GetCol() == nil {
+		return false
+	}
+	colDef := candidateColumnDefinition(fn.Args[0], table)
+	if colDef == nil {
+		return false
+	}
+	column := colDef.Typ
+	kind := types.T(column.Id)
+	bytesDomain := kind == types.T_varchar || kind == types.T_varbinary
+	switch kind {
+	case types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_datetime, types.T_timestamp, types.T_decimal64, types.T_decimal128,
+		types.T_varchar, types.T_varbinary:
+	default:
+		return false
+	}
+	if types.IsUnicodeCollation(uint8(column.Charset)) || column.PadSpace ||
+		!bytesDomain && (name == "prefix_eq" || name == "prefix_between") {
+		return false
+	}
+	columnType := types.New(kind, column.Width, column.Scale)
+	columnType.Charset = uint8(column.Charset)
+	for _, bound := range fn.Args[1:] {
+		if bound == nil || bound.GetFold() == nil || bound.GetFold().Data == nil ||
+			(len(bound.GetFold().Data) != 0 && !bound.GetFold().IsConst) || bound.Typ.PadSpace ||
+			types.IsUnicodeCollation(uint8(bound.Typ.Charset)) || types.T(bound.Typ.Id) != kind {
+			return false
+		}
+		value := bound.GetFold().Data
+		if size := kind.FixedLength(); size > 0 && len(value) != size {
+			return false
+		}
+		if rawKey {
+			valueType := types.New(types.T(bound.Typ.Id), bound.Typ.Width, bound.Typ.Scale)
+			valueType.Charset = uint8(bound.Typ.Charset)
+			if !keycodec.SupportsExactRawRuntimeFilterPair(columnType, valueType) {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 func NewColumnExpr(pos int, typ plan.Type, name string) *plan.Expr {
 	return &plan.Expr{
@@ -75,8 +149,8 @@ func ConstructInExpr(
 			return nil, err
 		}
 	}
-	colExpr := NewColumnExpr(0, plan2.MakePlan2Type(colVec.GetType()), colName)
-	return plan2.MakeInExpr(
+	colExpr := NewColumnExpr(0, colVec.GetType().PlanType(), colName)
+	return sqlutil.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(length),
@@ -101,9 +175,10 @@ func normalizeInPayload(data []byte) ([]byte, int, error) {
 }
 
 func normalizeInPayloadWithPool(data []byte, mp *mpool.MPool) ([]byte, int, error) {
-	owned := vector.NewOffHeapVecWithType(types.T_any.ToType())
+	// Decoding with a pool copies, so data is never mutated.
+	owned := vector.NewVec(types.T_any.ToType(), mp)
 	defer owned.Free(mp)
-	if err := owned.UnmarshalBinary(bytes.Clone(data)); err != nil {
+	if err := owned.UnmarshalBinary(data); err != nil {
 		return nil, 0, err
 	}
 	if owned.GetNulls().Any() {
@@ -127,7 +202,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 	} else {
 		pos = tableDef.Name2ColIndex[name]
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		// ColPos is local to the scan (and can be a metadata-only slot),
 		// while tableDef is the full relation schema. Validate the name used
 		// for resolution instead of indexing this schema with ColPos.
@@ -137,7 +212,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 				zap.String("col-name", name),
 				zap.Int32("scan-col-pos", colPos),
 				zap.Int32("relation-col-pos", pos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -175,13 +250,13 @@ func evalValue(
 
 	colName := col.Col.Name
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colName == "" {
 			logutil.Error(
 				"Bad-ColExpr",
 				zap.String("col-name", colName),
 				zap.String("pk-name", pkName),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -199,14 +274,14 @@ func evalValue(
 		colPos = tblDef.Name2ColIndex[colName[idx+1:]]
 	}
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		if colPos != col.Col.ColPos {
 			logutil.Error(
 				"Bad-ColExpr",
 				zap.String("col-name", colName),
 				zap.Int32("col-actual-pos", col.Col.ColPos),
 				zap.Int32("col-expected-pos", colPos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -310,7 +385,7 @@ func getConstBytesFromExpr(exprs []*plan.Expr) ([][]byte, bool) {
 			vals[idx] = nil
 			vals[idx] = append(vals[idx], fExpr.Fold.Data...)
 		} else {
-			logutil.Warnf("const folded val expr is not a fold expr: %s\n", plan2.FormatExpr(exprs[idx], plan2.FormatOption{}))
+			logutil.Warnf("const folded val expr is not a fold expr: %s\n", sqlutil.FormatExpr(exprs[idx], sqlutil.FormatOption{}))
 			return nil, false
 		}
 	}
@@ -344,7 +419,7 @@ func mustColVecValueFromBinaryFuncExpr(expr *plan.Expr_F) (*plan.Expr_Col, []byt
 			return colExpr, fExpr.Fold.Data, ok
 		}
 
-		logutil.Warnf("const folded val expr is not a vec expr: %s\n", plan2.FormatExpr(valExpr, plan2.FormatOption{}))
+		logutil.Warnf("const folded val expr is not a vec expr: %s\n", sqlutil.FormatExpr(valExpr, sqlutil.FormatOption{}))
 		return nil, nil, false
 	}
 
@@ -359,7 +434,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 	}
 
 	containerType := typ.ToType()
-	exprType := plan2.MakePlan2Type(&containerType)
+	exprType := containerType.PlanType()
 
 	return &plan.Expr{
 		Typ: exprType,
@@ -376,7 +451,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	argTypes := make([]types.Type, len(args))
 	for i, arg := range args {
-		argTypes[i] = plan2.MakeTypeByPlan2Expr(arg)
+		argTypes[i] = types.MustTypeFromPlan(arg.Typ)
 	}
 
 	finfo, err := function.GetFunctionByName(context.TODO(), name, argTypes)
@@ -387,7 +462,7 @@ func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	retTyp := finfo.GetReturnType()
 
 	return &plan.Expr{
-		Typ: plan2.MakePlan2Type(&retTyp),
+		Typ: retTyp.PlanType(),
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: &plan.ObjectRef{
@@ -403,7 +478,7 @@ func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 func MakeInExprForTest[T any](
 	arg0 *plan.Expr, vals []T, oid types.T, mp *mpool.MPool,
 ) *plan.Expr {
-	vec := vector.NewVec(oid.ToType())
+	vec := vector.NewVec(oid.ToType(), mp)
 	for _, val := range vals {
 		_ = vector.AppendAny(vec, val, false, mp)
 	}
@@ -423,7 +498,7 @@ func MakeInExprForTest[T any](
 				Args: []*plan.Expr{
 					arg0,
 					{
-						Typ: plan2.MakePlan2Type(vec.GetType()),
+						Typ: vec.GetType().PlanType(),
 						Expr: &plan.Expr_Vec{
 							Vec: &plan.LiteralVec{
 								Len:  int32(len(vals)),

@@ -15,12 +15,17 @@
 package databranchutils
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
 )
@@ -31,31 +36,47 @@ import (
 // branch".
 const BranchSnapshotKind = "branch"
 
-// AlterLineageLevel marks an internal mo_branch_metadata edge created by
-// ALTER's copy-and-swap. It preserves physical history but is not a logical
-// branch fork.
-const AlterLineageLevel = "alter"
+// Physical rebuilds preserve logical branch identity. Only truncate edges
+// reset the row image.
+const (
+	AlterLineageLevel    = "alter"
+	TruncateLineageLevel = "truncate"
+)
 
 func IsAlterLineageLevel(level string) bool {
 	return level == AlterLineageLevel || strings.HasPrefix(level, AlterLineageLevel+":")
 }
 
-func NextAlterLineageLevel(parentLevel string) string {
-	if IsAlterLineageLevel(parentLevel) {
-		return parentLevel
-	}
-	if parentLevel == "" {
-		return AlterLineageLevel
-	}
-	return AlterLineageLevel + ":" + parentLevel
+func IsTruncateLineageLevel(level string) bool {
+	return level == TruncateLineageLevel || strings.HasPrefix(level, TruncateLineageLevel+":")
 }
 
-// isLogicalBranchOwnerLevel reports whether a live metadata row represents a
-// logical branch. A plain "alter" row exists only for a historical source,
-// while "alter:<level>" carries the logical ownership inherited across
-// ALTER's copy-and-swap.
-func isLogicalBranchOwnerLevel(level string) bool {
-	return !IsAlterLineageLevel(level) || strings.HasPrefix(level, AlterLineageLevel+":")
+func IsRebuildLineageLevel(level string) bool {
+	return IsAlterLineageLevel(level) || IsTruncateLineageLevel(level)
+}
+
+func NextAlterLineageLevel(parentLevel string) string {
+	return nextRebuildLineageLevel(AlterLineageLevel, parentLevel)
+}
+
+func NextTruncateLineageLevel(parentLevel string) string {
+	return nextRebuildLineageLevel(TruncateLineageLevel, parentLevel)
+}
+
+func nextRebuildLineageLevel(level, parentLevel string) string {
+	for IsRebuildLineageLevel(parentLevel) {
+		_, parentLevel, _ = strings.Cut(parentLevel, ":")
+	}
+	if parentLevel == "" {
+		return level
+	}
+	return level + ":" + parentLevel
+}
+
+// IsLiveBranchLevel reports whether an undeleted metadata row owns a
+// logical branch. A suffixed rebuild inherits its previous branch's level.
+func IsLiveBranchLevel(level string) bool {
+	return level != AlterLineageLevel && level != TruncateLineageLevel
 }
 
 // BranchSnapshotSnamePrefix is the sname prefix used by branch-owned snapshot
@@ -123,6 +144,7 @@ type HistoricalSource struct {
 	TableName    string
 	ObjectID     uint64
 	OldestTS     int64
+	UserSnapshot bool
 }
 
 // AlterLineageCompactionPlan lists the paired catalog rows that can be
@@ -371,6 +393,13 @@ func ComputeAlterLineageCompactionPlan(
 	edges map[uint64]HistoricalLineageEdge,
 	sources []HistoricalSource,
 ) AlterLineageCompactionPlan {
+	return computeAlterLineageCompactionPlan(dag, edges, sources, nil)
+}
+
+func computeAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	historicalBranches map[uint64]struct{},
+) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
 
@@ -380,7 +409,10 @@ func ComputeAlterLineageCompactionPlan(
 		}
 		component, logicalOwner := dag.connectedComponent(start, visited)
 
-		if logicalOwner {
+		if logicalOwner || len(historicalBranches) != 0 && slices.ContainsFunc(component, func(id uint64) bool {
+			_, retained := historicalBranches[id]
+			return retained
+		}) {
 			continue
 		}
 		componentNodeIDs := make(map[uint64]struct{}, len(component))
@@ -399,7 +431,7 @@ func ComputeAlterLineageCompactionPlan(
 		}
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
-			if !ok || !IsAlterLineageLevel(meta.Level) {
+			if !ok || !IsRebuildLineageLevel(meta.Level) {
 				continue
 			}
 			edge, ok := edges[tableID]
@@ -412,7 +444,7 @@ func ComputeAlterLineageCompactionPlan(
 			// plain DROP reclaims branch snapshots before the last historical
 			// owner disappears. Once that owner is gone, deleting the orphaned
 			// metadata row (and the deterministic snapshot name, idempotently)
-			// closes the lifecycle instead of leaking one row per ALTER.
+			// closes the lifecycle instead of leaking one row per rebuild.
 			if !ok && !meta.Deleted {
 				continue
 			}
@@ -436,6 +468,101 @@ func ComputeAlterLineageCompactionPlan(
 	return plan
 }
 
+// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
+// catalogs before deleting any edge. Only components still eligible for
+// reclamation after the system owners have been evaluated need tenant reads.
+func CompleteAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]uint64, error),
+) (AlterLineageCompactionPlan, error) {
+	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
+	if len(plan.TableIDs) == 0 {
+		return plan, nil
+	}
+	accounts := make(map[string]struct{})
+	component := dag.ComponentsIDs(plan.TableIDs)
+	retired, branchOwners := dag.RetiredLogicalBranches(component)
+	for _, id := range component {
+		if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
+			accounts[edge.AccountName] = struct{}{}
+		}
+	}
+	if len(accounts) != 0 || len(branchOwners) != 0 {
+		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), branchOwners)
+		if err != nil {
+			return AlterLineageCompactionPlan{}, err
+		}
+		if len(local) != 0 {
+			sources = append(sources, local...)
+			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+		}
+	}
+	if len(plan.TableIDs) == 0 {
+		return plan, nil
+	}
+	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
+	if err != nil {
+		return AlterLineageCompactionPlan{}, err
+	}
+	if len(tables) == 0 {
+		return plan, nil
+	}
+	historicalBranches := make(map[uint64]struct{}, len(tables))
+	for _, id := range tables {
+		historicalBranches[id] = struct{}{}
+	}
+	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
+}
+
+// RetiredLogicalBranches returns the retired branch generations and the
+// tenant catalogs that can hold snapshots of them. The system catalog is
+// already read by callers.
+func (d BranchReclaimDag) RetiredLogicalBranches(component []uint64) ([]uint64, []uint32) {
+	var retired []uint64
+	accounts := make(map[uint32]struct{})
+	for _, id := range component {
+		if node, ok := d.Info[id]; ok && node.Deleted && IsLiveBranchLevel(node.Level) {
+			retired = append(retired, id)
+			if node.Creator != 0 {
+				accounts[uint32(node.Creator)] = struct{}{}
+			}
+		}
+	}
+	slices.Sort(retired)
+	return retired, slices.Sorted(maps.Keys(accounts))
+}
+
+func HistoricalSnapshotSourceSQL() string {
+	return fmt.Sprintf(
+		"select ts, level, account_name, database_name, table_name, obj_id from %s.%s where kind = 'user'",
+		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
+	)
+}
+
+func LineageSnapshotAccountsSQL(accounts []string, branchOwners ...uint32) string {
+	var scopes []string
+	names := make([]string, len(accounts))
+	for i, account := range accounts {
+		names[i] = sqlquote.String(account)
+	}
+	if len(names) != 0 {
+		scopes = append(scopes, "account_name in ("+strings.Join(names, ",")+")")
+	}
+	if len(branchOwners) != 0 {
+		ids := make([]uint64, len(branchOwners))
+		for i, id := range branchOwners {
+			ids[i] = uint64(id)
+		}
+		scopes = append(scopes, "account_id in ("+catalogObjectIDsSQL(ids)+")")
+	}
+	scope := strings.Join(scopes, " or ")
+	if len(scopes) > 1 {
+		scope = "(" + scope + ")"
+	}
+	return "select account_id from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
+}
+
 func (d BranchReclaimDag) connectedComponent(
 	start uint64,
 	visited map[uint64]struct{},
@@ -455,7 +582,7 @@ func (d BranchReclaimDag) connectedComponent(
 		component = append(component, tableID)
 
 		if meta, ok := d.Info[tableID]; ok {
-			if !meta.Deleted && isLogicalBranchOwnerLevel(meta.Level) {
+			if !meta.Deleted && IsLiveBranchLevel(meta.Level) {
 				hasLiveLogicalBranch = true
 			}
 			if meta.ParentTableID != 0 {
@@ -494,7 +621,7 @@ func (d BranchReclaimDag) ComponentsHaveAlterLineage(starts []uint64) bool {
 		}
 		component, _ := d.connectedComponent(start, visited)
 		for _, id := range component {
-			if meta, ok := d.Info[id]; ok && IsAlterLineageLevel(meta.Level) {
+			if meta, ok := d.Info[id]; ok && IsRebuildLineageLevel(meta.Level) {
 				return true
 			}
 		}
@@ -542,7 +669,7 @@ func BuildAlterLineageMetadataDeleteSQL(tableIDs []uint64) string {
 		}
 		b.WriteString(strconv.FormatUint(tableID, 10))
 	}
-	b.WriteString(") and (level = 'alter' or level like 'alter:%')")
+	b.WriteString(") and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')")
 	return b.String()
 }
 
@@ -683,11 +810,11 @@ func branchReclaimableTableIDs(dag BranchReclaimDag, roots []uint64) []uint64 {
 		if !ok {
 			continue
 		}
-		// ALTER generations are reclaimed by ComputeAlterLineageCompactionPlan,
+		// Rebuilt generations are reclaimed by ComputeAlterLineageCompactionPlan,
 		// which also accounts for user snapshots and PITRs. Deleting their
 		// identity snapshots here would discard the account/database scope
 		// evidence before that historical-owner check runs.
-		if IsAlterLineageLevel(meta.Level) {
+		if IsRebuildLineageLevel(meta.Level) {
 			continue
 		}
 		if dag.subtreeAllDeletedMemo(tid, memo, visited) {
@@ -786,7 +913,7 @@ func BuildBranchMetadataDeleteSQL(tableIDs []uint64) string {
 		}
 		b.WriteString(strconv.FormatUint(tableID, 10))
 	}
-	b.WriteString(") and table_deleted = true and (level != 'alter' and level not like 'alter:%')")
+	b.WriteString(") and table_deleted = true and (level != 'alter' and level not like 'alter:%' and level != 'truncate' and level not like 'truncate:%')")
 	return b.String()
 }
 

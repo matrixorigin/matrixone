@@ -181,6 +181,9 @@ const (
 	ErrIndexVectorOutOfRange  uint16 = 20348
 	ErrIndexTooManyBadRecords uint16 = 20349
 	ErrIndexAllRowsBad        uint16 = 20350
+	ErrIndexInvalidJSON       uint16 = 20351
+	ErrIndexDatalink          uint16 = 20352
+	ErrBadNullError           uint16 = 20353
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -391,8 +394,8 @@ const (
 	ErrCannotCommitOrphan uint16 = 20705
 	// ErrLockConflict lock operation conflict
 	ErrLockConflict uint16 = 20706
-	// ErrLockNeedUpgrade row level lock is too large that need upgrade to table level lock
-	ErrLockNeedUpgrade uint16 = 20707
+	// ErrLockCapacityExceeded the lock-key bookkeeping pool is full
+	ErrLockCapacityExceeded uint16 = 20707
 	// ErrCannotCommitOnInvalidCN cannot commit transaction on invalid CN
 	ErrCannotCommitOnInvalidCN uint16 = 20708
 	// ErrRemoteLockWaitTimeout remote lock owner-side wait timeout
@@ -485,6 +488,18 @@ const (
 	// error is never silently retried.
 	ErrDataBranchConflict uint16 = 22501
 
+	// Group 18: change watch
+	// ErrSnapshotNotAfter is explicitly retriable by the client with a fresh
+	// transaction. It must never enter the SQL executor's statement retry loop.
+	ErrSnapshotNotAfter uint16 = 22601
+	// ErrChangeWatchHistoryUnavailable tells consumers to establish a new
+	// baseline with a NULL marker after the requested history is no longer provable.
+	ErrChangeWatchHistoryUnavailable uint16 = 22602
+	// ErrChangeWatchRetry tells the watch client to retry the same marker.
+	ErrChangeWatchRetry uint16 = 22603
+	// ErrChangeWatchCapacity means the requested watch exceeds a work limit.
+	ErrChangeWatchCapacity uint16 = 22604
+
 	// ErrEnd, the max value of MOErrorCode
 	ErrEnd uint16 = 65535
 )
@@ -541,12 +556,15 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyntaxError:                  {ER_SYNTAX_ERROR, []string{"42000"}, "SQL syntax error: %s"},
 	ErrParseError:                   {ER_PARSE_ERROR, []string{"42000"}, "SQL parser error: %s"},
 	ErrConstraintViolation:          {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
+	ErrBadNullError:                 {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
 	ErrDuplicateCheckConstraintName: {ER_CHECK_CONSTRAINT_DUP_NAME, []string{MySQLDefaultSqlState}, "Duplicate check constraint name '%-.192s'"},
 	ErrIndexVectorDimension:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector dimension does not match the index: %s"},
 	ErrIndexVectorNonFinite:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector has a NaN or infinite element"},
 	ErrIndexVectorOutOfRange:        {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector element is out of the range the index stores: %s"},
 	ErrIndexTooManyBadRecords:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the index cannot store more than max_bad_records = %d rows; row %s: %s"},
 	ErrIndexAllRowsBad:              {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the index cannot store any of the %d rows; row %s: %s"},
+	ErrIndexInvalidJSON:             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the text the index parses as JSON is not valid JSON: %s"},
+	ErrIndexDatalink:                {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "the index cannot read the datalink: %s"},
 	// Truncating/dropping an FK-referenced parent is a defined user error, not
 	// an internal failure. Texts, SQLSTATEs and MySQL numbers mirror the
 	// upstream table in mysql_error_define.go (ER_TRUNCATE_ILLEGAL_FK 1701
@@ -615,7 +633,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrNoDB:                                     {ER_NO_DB_ERROR, []string{"3D000"}, "No database selected"},
 	ErrNoWorkingStore:                           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "no working store"},
 	ErrNoHAKeeper:                               {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot locate ha keeper"},
-	ErrInvalidTruncateLsn:                       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid truncate lsn, shard %d already truncated to %d"},
+	ErrInvalidTruncateLsn:                       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid truncate lsn for shard %d at boundary %d"},
 	ErrNotLeaseHolder:                           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "not lease holder, current lease holder ID %d"},
 	ErrDBAlreadyExists:                          {ER_DB_CREATE_EXISTS, []string{MySQLDefaultSqlState}, "database %s already exists"},
 	ErrTableAlreadyExists:                       {ER_TABLE_EXISTS_ERROR, []string{"42S01"}, "table %s already exists"},
@@ -752,7 +770,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDeadlockCheckBusy:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock check is busy"},
 	ErrCannotCommitOrphan:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction"},
 	ErrLockConflict:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock options conflict, wait policy is fast fail"},
-	ErrLockNeedUpgrade:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "row level lock is too large that need upgrade to table level lock"},
+	ErrLockCapacityExceeded:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock bookkeeping capacity exceeded (max-fixed-slice-size)"},
 	ErrCannotCommitOnInvalidCN: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction on invalid cn"},
 	ErrRemoteLockWaitTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock wait timeout"},
 	ErrLockWaitTimeout:         {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
@@ -841,6 +859,12 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// pass the two conflicting sides and the pk as a single pre-formatted
 	// detail; the leading "conflict: " comes from this catalog template.
 	ErrDataBranchConflict: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "conflict: %s"},
+	// Keep the vendor-specific ERR packet number paired with SQLSTATE 40001.
+	ErrSnapshotNotAfter: {ErrSnapshotNotAfter, []string{"40001"}, "transaction snapshot must be after the requested watermark (retry with a new transaction)"},
+
+	ErrChangeWatchHistoryUnavailable: {ErrChangeWatchHistoryUnavailable, []string{MySQLDefaultSqlState}, "changed-table history unavailable: %s. Restart with a NULL marker"},
+	ErrChangeWatchRetry:              {ErrChangeWatchRetry, []string{MySQLDefaultSqlState}, "changed-table query interrupted: %s. Retry with the same marker"},
+	ErrChangeWatchCapacity:           {ErrChangeWatchCapacity, []string{MySQLDefaultSqlState}, "changed-table capacity exceeded: %s"},
 
 	// Group End: max value of MOErrorCode
 	ErrEnd: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "internal error: end of errcode code"},
@@ -1402,6 +1426,10 @@ func NewConstraintViolation(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrConstraintViolation, msg)
 }
 
+func NewBadNullError(ctx context.Context, column string) *Error {
+	return newError(ctx, ErrBadNullError, column)
+}
+
 // NewDuplicateCheckConstraintName reports MySQL's ER_CHECK_CONSTRAINT_DUP_NAME
 // (3822): another table in the same schema already uses the CHECK name.
 func NewDuplicateCheckConstraintName(ctx context.Context, name string) *Error {
@@ -1489,8 +1517,24 @@ func NewInvalidTruncateLsn(ctx context.Context, shardId, idx uint64) *Error {
 	return newError(ctx, ErrInvalidTruncateLsn, shardId, idx)
 }
 
+// NewInvalidTruncateLsnWithMessage preserves the diagnostic sent by a remote
+// LogService while retaining the original MO error code and SQL metadata.
+func NewInvalidTruncateLsnWithMessage(ctx context.Context, message string) *Error {
+	err := NewInvalidTruncateLsn(ctx, 0, 0)
+	err.message = message
+	return err
+}
+
 func NewNotLeaseHolder(ctx context.Context, holderId uint64) *Error {
 	return newError(ctx, ErrNotLeaseHolder, holderId)
+}
+
+// NewNotLeaseHolderWithMessage preserves the diagnostic sent by a remote
+// LogService while retaining the original MO error code and SQL metadata.
+func NewNotLeaseHolderWithMessage(ctx context.Context, message string) *Error {
+	err := NewNotLeaseHolder(ctx, 0)
+	err.message = message
+	return err
 }
 
 func NewNoSuchTable(ctx context.Context, db, tbl string) *Error {
@@ -2039,6 +2083,22 @@ func NewErrTooBigPrecision(ctx context.Context, precision int64, funcName string
 
 func NewCCPRReadOnly(ctx context.Context) *Error {
 	return newError(ctx, ErrCCPRReadOnly)
+}
+
+func NewSnapshotNotAfter(ctx context.Context) *Error {
+	return newError(ctx, ErrSnapshotNotAfter)
+}
+
+func NewChangeWatchHistoryUnavailable(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchHistoryUnavailable, detail)
+}
+
+func NewChangeWatchRetry(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchRetry, detail)
+}
+
+func NewChangeWatchCapacity(ctx context.Context, detail string) *Error {
+	return newError(ctx, ErrChangeWatchCapacity, detail)
 }
 
 // NewCantExecuteInReadOnlyTransaction reports MySQL ERROR 1792 (25006): a

@@ -16,7 +16,6 @@ package parsers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/postgresql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 var (
@@ -702,6 +702,129 @@ func TestAddRewriteHints_ValidSimple(t *testing.T) {
 		// ok
 	default:
 		t.Fatalf("unexpected rewrite stmt type: %T", r.Stmt)
+	}
+}
+
+func TestAddRewriteHints_RawSQLBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, mode string
+		invalid         bool
+	}{
+		{name: "binary literal", sql: "select _binary /* \xff */ '\xff'"},
+		{name: "ordinary comments", sql: "select db. /* \xff */ t.id from db.t -- \xff"},
+		{name: "double quoted binary string", sql: "select _binary \"\xff\""},
+		{name: "double quoted identifier", sql: "select _binary \"\xff\"", mode: "ANSI_QUOTES", invalid: true},
+		{name: "text literal", sql: "select '\xff'", invalid: true},
+		{name: "hint", sql: "select 1 /*+ \xff */", invalid: true},
+		{name: "executable comment", sql: "select /*!00000 '\xff' */", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(map[string]any{"rewrites": map[string]any{"db.t": EncodeRewriteHintSQL(tc.sql)}})
+			require.NoError(t, err)
+			chains, _, err := DecodeRewriteHint(t.Context(), string(data))
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.sql}, chains["db.t"])
+			sql := "/*+ " + string(data) + " */ select * from db.t"
+			stmt, err := ParseOne(t.Context(), dialect.MYSQL, sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			err = AddRewriteHintsWithSQLMode(t.Context(), []tree.Statement{stmt}, sql, tc.mode)
+			if tc.invalid {
+				require.ErrorContains(t, err, "invalid UTF-8 outside binary literals")
+				return
+			}
+			require.NoError(t, err)
+			opts := stmt.(*tree.Select).RewriteOption
+			require.Len(t, opts.Rewrites["db.t"], 1)
+		})
+	}
+	_, err := decodeRewriteChain(t.Context(), json.RawMessage(`{"sql_bytes":"invalid base64!"}`))
+	require.Error(t, err)
+}
+
+func TestAddRewriteHints_ShowMetadata(t *testing.T) {
+	const hint = `/*+ {"rewrites":{"db1.t1":"select id from db1.t1"}} */ `
+	ctx := context.Background()
+	for _, sql := range []string{
+		"show full fields from db1.t1",
+		"prepare p from show create table db1.t1",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOneWithSQLMode(ctx, dialect.MYSQL, sql, 1, "")
+			require.NoError(t, err)
+			defer stmt.Free()
+			formatted := tree.String(stmt, dialect.MYSQL)
+
+			require.NoError(t, AddRewriteHints(ctx, []tree.Statement{stmt}, hint+sql))
+			require.Equal(t, formatted, tree.String(stmt, dialect.MYSQL))
+
+			metadata := stmt
+			if prepare, ok := stmt.(*tree.PrepareStmt); ok {
+				metadata = prepare.Stmt
+			}
+			var option *tree.RewriteOption
+			switch show := metadata.(type) {
+			case *tree.ShowColumns:
+				option = show.RewriteOption
+			case *tree.ShowCreateTable:
+				option = show.RewriteOption
+			default:
+				t.Fatalf("unexpected statement type: %T", metadata)
+			}
+			require.NotNil(t, option)
+			chain := option.Rewrites["db1.t1"]
+			require.Len(t, chain, 1)
+			require.IsType(t, &tree.Select{}, chain[0].Stmt)
+		})
+	}
+}
+
+func TestAddRewriteHints_AttachesToExplainedQuery(t *testing.T) {
+	tests := []struct {
+		sql    string
+		source func(tree.Statement) *tree.Select
+	}{
+		{
+			sql: "explain select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainStmt).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "explain analyze select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainAnalyze).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "explain phyplan select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainPhyPlan).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "prepare p from explain analyze insert into db1.dst select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				explain := stmt.(*tree.PrepareStmt).Stmt.(*tree.ExplainAnalyze)
+				return explain.Statement.(*tree.Insert).Rows
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.sql, func(t *testing.T) {
+			stmts, err := parseAndApply(t, `/*+ {"rewrites": {"db1.t1": "select 7"}} */ `+test.sql)
+			for _, stmt := range stmts {
+				t.Cleanup(stmt.Free)
+			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			source := test.source(stmts[0])
+			require.NotNil(t, source)
+			require.NotNil(t, source.RewriteOption)
+			chain := source.RewriteOption.Rewrites["db1.t1"]
+			require.Len(t, chain, 1)
+			require.IsType(t, &tree.Select{}, chain[0].Stmt)
+		})
 	}
 }
 

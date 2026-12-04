@@ -20,7 +20,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 const { immutableChanges } = require('./change-scope.cjs');
-const { inventory, selectPackages } = require('./static-analysis.cjs');
+const { assertRuntimePlannerBoundary, inventory, localChanges, selectPackages } = require('./static-analysis.cjs');
 
 const root = '/repo';
 const records = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(name => ({
@@ -40,6 +40,40 @@ test('complete package selection follows production and test imports, not test r
   assert.deepEqual(selectPackages([file('pkg/a/a.go', 'D')], records, root), ['./pkg/a', './pkg/b', './pkg/c']);
 });
 
+test('test dependencies preserve variant identity through the reverse closure', () => {
+  const packages = records.slice(0, 8).map(p => ({ ...p, imports: [] }));
+  const [a, b, c, d] = packages;
+  c.imports = [b.id];
+  d.imports = [c.id];
+  const bTest = { id: `${b.id}_test [${b.id}.test]`, dir: b.dir, imports: [a.id] };
+  const graph = [...packages, bTest];
+  assert.deepEqual(selectPackages([file('pkg/a/a.go')], graph, root), ['./pkg/a', './pkg/b']);
+  assert.deepEqual(selectPackages([file('pkg/b/b.go')], graph, root), ['./pkg/b', './pkg/c', './pkg/d']);
+  assert.deepEqual(selectPackages([file('pkg/a/a_test.go')], graph, root), ['./pkg/a']);
+
+  // A production file also belongs to variants compiled for another owner's tests.
+  const bVariant = { id: `${b.id} [${a.id}.test]`, dir: b.dir, imports: [] };
+  const aTest = { id: `${a.id}_test [${a.id}.test]`, dir: a.dir, imports: [bVariant.id] };
+  const variantGraph = packages.map(p => ({ ...p, imports: [] }));
+  assert.deepEqual(selectPackages([file('pkg/b/b.go')], [...variantGraph, bVariant, aTest], root), ['./pkg/a', './pkg/b']);
+});
+
+test('race runner edits select optools and preserve other package closures', () => {
+  const graph = [...records, { id: 'example.org/project/optools', dir: root + '/optools', imports: [] }];
+  const runner = ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_inventory_test.go'].map(name => file(name));
+  assert.deepEqual(selectPackages(runner, graph, root), ['./optools']);
+  for (const script of ['optools/run_ut.sh', 'optools/ut_tools.bash', 'optools/ut_process.bash', 'optools/ut_link_gate.sh']) {
+    assert.deepEqual(selectPackages([file(script)], graph, root), ['./optools']);
+  }
+  assert.deepEqual(selectPackages([...runner, file('pkg/a/a.go')], graph, root),
+    ['./optools', './pkg/a', './pkg/b', './pkg/c']);
+  for (const other of [file('optools/utilities.sh'), file('optools/testdata/x_test.go'),
+    file('optools/run_ut.sh', 'A'), file('optools/run_ut.sh', 'T'), file('optools/run_ut.sh', 'D'), file('Makefile')]) {
+    assert.deepEqual(selectPackages([file('optools/ut_inventory_test.go'), other], graph, root), ['./...']);
+  }
+  assert.deepEqual(selectPackages(runner, records, root), ['./...']);
+});
+
 test('uncertain inputs and broad changes retain full analysis', () => {
   for (const files of [null, [], [file('README.md')], [file('go.mod')], [file('cgo/x.c')],
     [file('.golangci.yml')], [file('pkg/a/testdata/input.go')], [file('pkg/gone/x.go', 'D')],
@@ -53,12 +87,32 @@ test('uncertain inputs and broad changes retain full analysis', () => {
 
 test('Go JSON inventory is framed without interpreting braces inside strings', () => {
   const p = { ImportPath: 'example.org/pkg/a', Dir: '/repo/pkg/a', Module: { Main: true },
-    Imports: ['external/{quoted}"'], TestImports: ['testing'] };
+    Imports: ['external/{quoted}"'] };
   const parsed = inventory(`${JSON.stringify({ ImportPath: 'fmt' })}\n${JSON.stringify(p)}\n`);
   assert.equal(parsed.length, 1);
   assert.deepEqual(parsed[0].imports, p.Imports);
   for (const malformed of ['', '{', JSON.stringify(p) + 'junk', JSON.stringify(p) + '}', '"prefix"' + JSON.stringify(p)]) {
     assert.throws(() => inventory(malformed));
+  }
+});
+
+test('storage and shuffle may use plan types and functions but cannot import the planner through a helper', () => {
+  const module = 'github.com/matrixorigin/matrixone';
+  const [reader, cache, shuffle, helper, proto, functions, planner] = [
+    'vm/engine/readutil', 'vm/engine/disttae/cache', 'sql/colexec/shuffle',
+    'sql/util', 'pb/plan', 'sql/plan/function', 'sql/plan',
+  ].map(name => `${module}/pkg/${name}`);
+  for (const owner of [reader, cache, shuffle]) {
+    const consumer = { id: owner, imports: [helper] };
+    const utility = { id: helper, imports: [proto, functions] };
+    const graph = [consumer, utility, { id: planner, imports: [] },
+      { id: proto, imports: [] }, { id: functions, imports: [] },
+      { id: `${owner} [${owner}.test]`, imports: [planner] }];
+    assert.doesNotThrow(() => assertRuntimePlannerBoundary(graph));
+    utility.imports.push(planner);
+    assert.throws(() => assertRuntimePlannerBoundary(graph), {
+      message: `runtime package imports the SQL planner: ${owner.slice(module.length + 1)} -> pkg/sql/util -> pkg/sql/plan`,
+    });
   }
 });
 
@@ -99,6 +153,28 @@ test('immutable tree comparison handles shallow bases, moves, dirt and unavailab
   assert.equal(immutableChanges({ env: { ...env, GITHUB_EVENT_NAME: 'push' }, git }), null);
 });
 
+test('local working-tree comparison includes untracked inputs and falls back on Git failure', () => {
+  const git = args => {
+    if (args[0] === 'merge-base') return 'c'.repeat(40) + '\n';
+    if (args[0] === 'diff') return 'M\0pkg/a/a.go\0D\0pkg/b/old.go\0';
+    if (args[0] === 'ls-files') return 'pkg/c/new.go\0';
+    throw new Error(`unexpected git ${args.join(' ')}`);
+  };
+  assert.deepEqual(localChanges({ base: 'upstream/main', git }),
+    [file('pkg/a/a.go'), file('pkg/b/old.go', 'D'), file('pkg/c/new.go', 'A')]);
+  assert.deepEqual(localChanges({ base: 'upstream/main', git: args => args[0] === 'diff' ? '' : git(args) }),
+    [file('pkg/c/new.go', 'A')]);
+  for (const failed of ['merge-base', 'diff', 'ls-files']) {
+    const reasons = [];
+    assert.equal(localChanges({ base: 'upstream/main', report: r => reasons.push(r), git: args => {
+      if (args[0] === failed) throw new Error('unavailable');
+      return git(args);
+    } }), null);
+    assert.match(reasons.join(), /local merge base with "upstream\/main"/);
+  }
+  assert.equal(localChanges({ base: 'x', git: args => args[0] === 'diff' ? 'R100\0a\0b\0' : git(args) }), null);
+});
+
 test('real Make consumer shares selection, keeps full override, and propagates analyzer failures', { timeout: 90000 }, t => {
   const dir = temporary(t), repo = path.join(dir, 'repo'), bin = path.join(dir, 'bin');
   fs.mkdirSync(repo); fs.mkdirSync(bin);
@@ -107,8 +183,12 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   fs.writeFileSync(path.join(repo, 'go.mod'), 'module example.org/project\n\ngo 1.23.0\n');
   for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
     const p = path.join(repo, 'pkg', name); fs.mkdirSync(p, { recursive: true });
-    fs.writeFileSync(path.join(p, `${name}.go`), `package ${name}\n${name === 'b' ? 'import _ "example.org/project/pkg/a"\n' : ''}func Value() int { return 1 }\n`);
-    if (name === 'c') fs.writeFileSync(path.join(p, 'c_test.go'), 'package c_test\nimport _ "example.org/project/pkg/a"\n');
+    const dependency = { b: 'a', d: 'c', e: 'd' }[name];
+    fs.writeFileSync(path.join(p, `${name}.go`), `package ${name}\n${dependency ? `import _ "example.org/project/pkg/${dependency}"\n` : ''}func Value() int { return 1 }\n`);
+    if (name === 'c') {
+      fs.writeFileSync(path.join(p, 'c_test.go'), 'package c_test\nimport _ "example.org/project/pkg/a"\n');
+      fs.writeFileSync(path.join(p, 'c_internal_test.go'), 'package c\nimport _ "example.org/project/pkg/a"\n');
+    }
   }
   const source = path.resolve(__dirname, '../..');
   fs.mkdirSync(path.join(repo, '.github/ci'), { recursive: true });
@@ -132,26 +212,36 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const realGo = execFileSync('which', ['go'], { encoding: 'utf8' }).trim();
   const tools = {
     go: '#!/bin/sh\nexec "$REAL_GO" "$@"\n',
-    'golangci-lint': '#!/bin/sh\nprintf "lint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_LINT:-0}"\n',
-    molint: '#!/bin/sh\nprintf "molint %s\\n" "$*" >> "$COMMAND_LOG"\nexit "${FAIL_MOLINT:-0}"\n',
+    'golangci-lint': '#!/bin/sh\nprintf "lint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\n' +
+      '[ -z "$EXPECT_LINT_GOMEMLIMIT" ] || [ "$GOMEMLIMIT" = "$EXPECT_LINT_GOMEMLIMIT" ] || exit 90\nexit "${FAIL_LINT:-0}"\n',
+    molint: '#!/bin/sh\nprintf "molint %s %s\\n" "$GOFLAGS" "$*" >> "$COMMAND_LOG"\n' +
+      '[ -z "$EXPECT_MOLINT_GOMEMLIMIT" ] || [ "$GOMEMLIMIT" = "$EXPECT_MOLINT_GOMEMLIMIT" ] || exit 90\nexit "${FAIL_MOLINT:-0}"\n',
   };
   for (const [name, contents] of Object.entries(tools)) fs.writeFileSync(path.join(bin, name), contents, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, REAL_GO: realGo, COMMAND_LOG: log,
     GITHUB_ACTIONS: 'true', GITHUB_EVENT_NAME: 'pull_request_target', GITHUB_EVENT_PATH: event,
     GITHUB_REPOSITORY: 'matrixorigin/matrixone', GOWORK: 'off', GOFLAGS: '', GOTOOLCHAIN: 'local' };
-  function run(extra = {}) {
+  function run(extra = {}, target = ['static-check-analysis']) {
     fs.writeFileSync(log, '');
-    const result = spawnSync('make', ['--no-print-directory', 'static-check-analysis', 'GOLANGCI_LINT_CONCURRENCY=1'],
+    const result = spawnSync('make', ['--no-print-directory', ...target, 'GOLANGCI_LINT_CONCURRENCY=1'],
       { cwd: repo, env: { ...env, ...extra }, encoding: 'utf8', timeout: 60000 });
     return { result, commands: fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) };
   }
-  const first = run();
+  const goenv = path.join(dir, 'go.env');
+  const savedFlags = '-trimpath -gcflags=all=-l';
+  fs.writeFileSync(goenv, `GOFLAGS=${savedFlags}\n`);
+  const first = run({ GOENV: goenv, GOMEMLIMIT: '5GiB', EXPECT_MOLINT_GOMEMLIMIT: '2GiB', EXPECT_LINT_GOMEMLIMIT: '5GiB' });
   assert.equal(first.result.status, 0, first.result.stderr + first.result.stdout);
   assert.equal(first.commands.length, 2);
-  assert.ok(first.commands[0].startsWith('molint check -mod=readonly '));
+  const ciFlags = `-gcflags=github.com/matrixorigin/matrixone/...=-dwarf=false ${savedFlags}`;
+  assert.ok(first.commands[0].startsWith(`molint ${ciFlags} -p=2 check -mod=readonly `));
+  assert.ok(first.commands[1].startsWith(`lint ${ciFlags} -p=2 run `));
   assert.match(first.result.stderr, /SCA selection: 3\/8 packages/);
   for (const command of first.commands) assert.ok(command.endsWith('./pkg/a ./pkg/b ./pkg/c'), command);
   assert.ok(first.commands[1].includes('--concurrency 1'));
+  const warmer = run({ GOENV: goenv }, ['static-check-golangci']);
+  assert.equal(warmer.result.status, 0, warmer.result.stderr + warmer.result.stdout);
+  assert.deepEqual(warmer.commands, [`lint ${ciFlags} -p=1 run -v --concurrency 1 -c .golangci.yml ./...`]);
   const ignored = path.join(repo, 'pkg/h/ignored.go');
   fs.writeFileSync(ignored, 'package h\nvar GeneratedInput = 1\n');
   const generated = run();
@@ -186,10 +276,28 @@ test('real Make consumer shares selection, keeps full override, and propagates a
   const missingNodeLintFailure = run({ PATH: noNode, FAIL_LINT: '9' });
   assert.notEqual(missingNodeLintFailure.result.status, 0);
   assert.equal(missingNodeLintFailure.commands.length, 2);
-  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false' });
+  const local = run({ PATH: noNode, GITHUB_ACTIONS: 'false', GOENV: goenv });
   assert.equal(local.result.status, 0, local.result.stderr);
   assert.match(local.result.stderr, /full graph \(local invocation\)/);
+  assert.ok(local.commands[0].startsWith(`molint ${savedFlags} -p=1 check `));
   assert.ok(local.commands.every(command => command.endsWith('./...')));
+  const localEnv = { GITHUB_ACTIONS: 'false' };
+  const changed = run(localEnv, ['static-check-changed', `STATIC_CHECK_BASE=${base}`]);
+  assert.equal(changed.result.status, 0, changed.result.stderr);
+  assert.match(changed.result.stderr, /SCA selection: 3\/8 packages/);
+  assert.equal(changed.commands.length, 2);
+  for (const command of changed.commands) assert.ok(command.endsWith('./pkg/a ./pkg/b ./pkg/c'), command);
+  const untracked = path.join(repo, 'pkg/g/extra.go');
+  fs.writeFileSync(untracked, 'package g\nvar Extra = 1\n');
+  const dirty = run(localEnv, ['static-check-changed', `STATIC_CHECK_BASE=${head}`]);
+  fs.unlinkSync(untracked);
+  assert.equal(dirty.result.status, 0, dirty.result.stderr);
+  for (const command of dirty.commands) assert.ok(command.endsWith(' ./pkg/g'), command);
+  const missingBase = run(localEnv, ['static-check-changed', 'STATIC_CHECK_BASE=no-such-ref']);
+  assert.equal(missingBase.result.status, 0, missingBase.result.stderr);
+  assert.match(missingBase.result.stderr, /local merge base with "no-such-ref"/);
+  assert.ok(missingBase.commands.every(command => command.endsWith('./...')));
+  assert.notEqual(run({ ...localEnv, FAIL_MOLINT: '7' }, ['static-check-changed', `STATIC_CHECK_BASE=${base}`]).result.status, 0);
   fs.writeFileSync(path.join(repo, 'pkg/a/a.go'), 'not a Go package\n');
   const invalid = run();
   assert.notEqual(invalid.result.status, 0);
@@ -284,4 +392,39 @@ if [ "\${BAD_ARCHIVE:-0}" = 1 ]; then echo corrupt > "$3"; else cp "$INSTALL_FIX
   const failure = run({ FAIL_TOOL: 'molint' });
   assert.notEqual(failure.result.status, 0);
   assert.equal(failure.commands.length, 2, 'a failed source tool must stop the installer');
+});
+
+test('SCA warmer bundles the selected recipe when the runner sets GOBIN', t => {
+  const dir = temporary(t), gopath = path.join(dir, 'go'), bin = path.join(gopath, 'bin');
+  const tools = ['golangci-lint', 'molint', 'license-eye'];
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'go.mod'), 'module example.org/tools\n\ngo 1.23\n');
+  for (const tool of tools) {
+    fs.mkdirSync(path.join(dir, tool));
+    fs.writeFileSync(path.join(dir, tool, 'main.go'), `package main\nimport "fmt"\nfunc main() { fmt.Println("${tool}") }\n`);
+    fs.writeFileSync(path.join(bin, tool), '#!/bin/sh\necho prior\n', { mode: 0o755 });
+  }
+  // The release recipe sets an explicit destination only for golangci-lint.
+  fs.writeFileSync(path.join(dir, 'Makefile'), 'install-static-check-tools:\n' +
+    '\tGOBIN="$(shell go env GOPATH)/bin" go install ./golangci-lint\n' +
+    '\tgo install ./molint ./license-eye\n');
+  const workflow = fs.readFileSync(path.join(__dirname, '../workflows/sca-go-module-cache.yaml'), 'utf8');
+  const gobin = path.join(dir, 'runner-bin');
+  const bundle = path.join(dir, '.sca-static-check-tools');
+  function runStep(name) {
+    const step = workflow.split(`name: ${name}\n`)[1].split('\n      - ')[0];
+    const script = step.split('run: |\n')[1];
+    execFileSync('bash', ['-euc', script], { cwd: dir, env: { ...process.env, GOPATH: gopath, GOBIN: gobin,
+      GOWORK: 'off', GOPROXY: 'off', GOTOOLCHAIN: 'local', RUNNER_TEMP: dir } });
+  }
+  runStep('Install static-check tools');
+  runStep('Verify static-check tools');
+  const output = file => execFileSync(file, { encoding: 'utf8' }).trim();
+  for (const tool of tools) {
+    assert.equal(output(path.join(bundle, tool)), tool);
+    assert.equal(output(path.join(bin, tool)), 'prior');
+  }
+  assert.ok(!fs.existsSync(gobin));
+  fs.writeFileSync(path.join(bundle, 'molint'), '#!/bin/sh\nexit 7\n');
+  assert.throws(() => runStep('Verify static-check tools'), { status: 7 });
 });

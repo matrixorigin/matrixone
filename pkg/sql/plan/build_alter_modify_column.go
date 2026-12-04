@@ -25,6 +25,21 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// alterColumnIsPrimary identifies logical members, including composite primary keys.
+func alterColumnIsPrimary(tableDef *TableDef, col *ColDef) bool {
+	if col.Primary {
+		return true
+	}
+	if tableDef.Pkey != nil {
+		for _, name := range tableDef.Pkey.Names {
+			if strings.EqualFold(name, col.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func updateNewColumnInTableDef(
 	cctx CompilerContext,
 	tableDef *TableDef,
@@ -33,6 +48,7 @@ func updateNewColumnInTableDef(
 	nPos *tree.ColumnPosition,
 ) (bool, error) {
 	ctx := cctx.GetContext()
+	primaryAffected := alterColumnIsPrimary(tableDef, oCol)
 
 	nTy, err := getColumnTypeFromAst(ctx, nColSpec, tableDef.DefaultCharset, nil)
 	if err != nil {
@@ -65,7 +81,7 @@ func updateNewColumnInTableDef(
 		return false, err
 	}
 
-	return nCol.Primary, nil
+	return primaryAffected || alterColumnIsPrimary(tableDef, nCol), nil
 
 }
 
@@ -265,13 +281,10 @@ func isSupportedDDLTargetJSONCast(source types.T) bool {
 // checkColumnForeignkeyConstraint check for table column foreign key dependencies, including
 // the foreign keys of the table itself and being dependent on foreign keys of other tables
 func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, originalCol, newCol *ColDef) error {
-	if newCol.Typ.GetId() == originalCol.Typ.GetId() &&
-		newCol.Typ.GetWidth() == originalCol.Typ.GetWidth() &&
-		newCol.Typ.GetScale() == originalCol.Typ.GetScale() &&
-		newCol.Typ.GetEnumvalues() == originalCol.Typ.GetEnumvalues() &&
+	keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, newCol.Typ)
+	if !keyValuesMayChange && newCol.Typ.Width == originalCol.Typ.Width &&
 		newCol.Typ.SameCollation(originalCol.Typ) &&
-		newCol.Typ.GetPadSpace() == originalCol.Typ.GetPadSpace() &&
-		newCol.Typ.GetAutoIncr() == originalCol.Typ.GetAutoIncr() {
+		newCol.Typ.AutoIncr == originalCol.Typ.AutoIncr {
 		return nil
 	}
 
@@ -285,9 +298,7 @@ func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, orig
 		}
 		for i, colId := range fkInfo.Cols {
 			if colId == originalCol.ColId {
-				if alterCopyForeignKeyColumnMayChangeValues(
-					originalCol.Typ, newCol.Typ,
-				) {
+				if keyValuesMayChange {
 					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
 				}
 				// A zero foreign-table ID is the durable self-reference marker.

@@ -120,6 +120,9 @@ var (
 	ObjectInfo_TID_Idx         = 2
 	ObjectInfo_CreateAt_Idx    = 3
 	ObjectInfo_DeleteAt_Idx    = 4
+	ObjectInfo_StartTS_Idx     = 5
+	ObjectInfo_PrepareTS_Idx   = 6
+	ObjectInfo_CommitTS_Idx    = 7
 
 	StorageUsageSchemaAttrs = []string{
 		pkgcatalog.SystemColAttr_AccID,
@@ -136,6 +139,14 @@ var (
 		types.New(types.T_uuid, 0, 0),
 		types.New(types.T_uint64, 0, 0),
 	}
+)
+
+// The batches made by makeRespBatchFromSchema start with these columns; the
+// schema's follow at respColumns.
+const (
+	respRowID = iota
+	respCommitTS
+	respColumns
 )
 
 func init() {

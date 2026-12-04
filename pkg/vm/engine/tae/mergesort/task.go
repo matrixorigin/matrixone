@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -265,7 +264,6 @@ type MergeTaskHost interface {
 
 func getSimilarBatch(bat *batch.Batch, capacity int, vpool DisposableVecPool) (*batch.Batch, func()) {
 	newBat := batch.NewWithSize(len(bat.Vecs))
-	newBat.Attrs = bat.Attrs
 	rfs := make([]func(), len(bat.Vecs))
 	releaseF := func() {
 		for _, f := range rfs {
@@ -300,6 +298,7 @@ func DoMergeAndWrite(
 		commitEntry.StartTs.DebugString(),
 		commitEntry.MergedObjs,
 		int8(commitEntry.Level),
+		mergehost.GetBlockMaxRows(),
 	)
 	defer func() {
 		if err != nil {
@@ -355,7 +354,7 @@ func AddSortPhaseMapping(b api.TransferMaps, mapIdx int, rowCnt int, mapping []i
 	b[mapIdx] = m
 }
 
-func UpdateMappingAfterMerge(b api.TransferMaps, mapping []int, toLayout []uint32) {
+func UpdateMappingAfterMerge(b api.TransferMaps, mapping []int64, toLayout []uint32) {
 	bisectHaystack := make([]uint32, 0, len(toLayout)+1)
 	bisectHaystack = append(bisectHaystack, 0)
 	for _, x := range toLayout {
@@ -421,7 +420,7 @@ func iterStatsBs(bss [][]byte) iter.Seq[*objectio.ObjectStats] {
 	}
 }
 
-func logMergeStart(tasksource, name, txnInfo, host, startTS string, mergedObjs [][]byte, level int8) {
+func logMergeStart(tasksource, name, txnInfo, host, startTS string, mergedObjs [][]byte, level int8, blockRows uint32) {
 	var fromObjsDescBuilder strings.Builder
 	fromSize, estSize := float64(0), float64(0)
 	rows, blkn := 0, 0
@@ -452,22 +451,22 @@ func logMergeStart(tasksource, name, txnInfo, host, startTS string, mergedObjs [
 		blkn += int(obj.BlkCnt())
 	}
 
-	estSize = float64(EstimateMergeSize(iterStatsBs(mergedObjs)))
+	estSize = float64(EstimateMergeSizeWithBlockRows(iterStatsBs(mergedObjs), blockRows))
 
 	logutil.Info(
 		"[MERGE-START]",
 		zap.String("task", name),
-		common.AnyField("txn-info", txnInfo),
-		common.AnyField("host", host),
-		common.AnyField("timestamp", startTS),
+		zap.Any("txn-info", txnInfo),
+		zap.Any("host", host),
+		zap.Any("timestamp", startTS),
 		zap.String("from-objs", fromObjsDescBuilder.String()),
 		zap.String("from-size", units.BytesSize(fromSize)),
 		zap.String("est-size", units.BytesSize(estSize)),
 		zap.Int("num-obj", len(mergedObjs)),
-		common.AnyField("num-blk", blkn),
-		common.AnyField("rows", rows),
-		common.AnyField("task-source-note", tasksource),
-		common.AnyField("level", level),
+		zap.Any("num-blk", blkn),
+		zap.Any("rows", rows),
+		zap.Any("task-source-note", tasksource),
+		zap.Any("level", level),
 	)
 
 	if host == "TN" {
@@ -501,9 +500,9 @@ func logMergeEnd(name string, start time.Time, objs [][]byte) {
 	logutil.Info(
 		"[MERGE-END]",
 		zap.String("task", name),
-		common.AnyField("to-objs", toObjsDesc),
-		common.AnyField("to-size", units.BytesSize(toSize)),
-		common.DurationField(time.Since(start)),
+		zap.Any("to-objs", toObjsDesc),
+		zap.Any("to-size", units.BytesSize(toSize)),
+		zap.Duration("duration", time.Since(start)),
 	)
 }
 
@@ -521,16 +520,18 @@ func cutIfByteSlice(value any, forCompose bool) any {
 	return value
 }
 
-func EstimateMergeSize(objs iter.Seq[*objectio.ObjectStats]) int {
+// EstimateMergeSizeWithBlockRows estimates admission using the table's block capacity.
+func EstimateMergeSizeWithBlockRows(objs iter.Seq[*objectio.ObjectStats], blockRows uint32) int {
+	// Existing input objects can have default-sized blocks even when the
+	// current schema has a smaller capacity.
+	blockRows = max(blockRows, uint32(objectio.BlockMaxRows))
 	estSize := 0
 	totalSize := 0
 	for obj := range objs {
-		blkRowCnt := 8192
-		if r := obj.Rows(); r == 0 {
+		if obj.Rows() == 0 {
 			continue
-		} else if r < 8192 {
-			blkRowCnt = int(r)
 		}
+		blkRowCnt := int(min(obj.Rows(), blockRows))
 		// read one block, x 2 factor
 		estSize += blkRowCnt * int(obj.OriginSize()/obj.Rows()) * 2
 		// transfer page, 4-byte key + (4+2+1)byte value, x 1.5 factor

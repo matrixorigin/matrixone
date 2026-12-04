@@ -16,7 +16,6 @@ package ivfflat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -24,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -37,7 +37,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -551,7 +553,8 @@ func searchPlanReader[T types.RealNumbers](
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
 		cursor = &vectorindex.IvfSearchCursor{RankedCentroidIDs: r.generation.route}
-	} else if widen {
+	} else if widen || r.recordExplainDiagnostics {
+		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
@@ -663,6 +666,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 			RowLimit:     uint64(rowLimit),
 			OutputRows:   rows,
 			Exhausted:    cursor.Exhausted,
+			Partitioned:  r.req.Identity.PartitionCount > 1,
 		}))
 }
 
@@ -727,10 +731,12 @@ func (r *planReader) sortAndLimit(candidateLimit uint64) {
 // relationScanner executes typed hidden-table reads in the caller's current
 // transaction. It is the direct-engine replacement for sqlexec.RunSql.
 type relationScanner struct {
-	proc           *process.Process
-	generation     *planSearchGeneration
-	accountID      *uint32
-	snapshot       *plan.Snapshot
+	proc       *process.Process
+	generation *planSearchGeneration
+	accountID  *uint32
+	snapshot   *plan.Snapshot
+	// 只在本 reader 的执行代际内复用；Close 释放 scanner，不写入共享 Process。
+	snapshotTxn    client.TxnOperator
 	partitionCount int32
 	partitionIndex int32
 	ownsInMemory   bool
@@ -758,12 +764,10 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 	} else if s.snapshot != nil && s.snapshot.TS != nil &&
 		(s.snapshot.TS.LogicalTime != 0 || s.snapshot.TS.PhysicalTime != 0) &&
 		s.snapshot.TS.Less(txn.Txn().SnapshotTS) {
-		clone := s.proc.GetCloneTxnOperator()
-		if clone == nil {
-			clone = txn.CloneSnapshotOp(*s.snapshot.TS)
-			s.proc.SetCloneTxnOperator(clone)
+		if s.snapshotTxn == nil {
+			s.snapshotTxn = txn.CloneSnapshotOp(*s.snapshot.TS)
 		}
-		txn = clone
+		txn = s.snapshotTxn
 	}
 	db, err := s.proc.GetSessionInfo().StorageEngine.Database(ctx, req.Schema, txn)
 	if err != nil {
@@ -875,12 +879,17 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 		earlyColumns = relationFilterEarlyColumns(tableDef, req.Columns, req.Filter)
 	}
 
+	// The rows each batch keeps, reinitialized per batch. A filter result
+	// lends it to the reader until the next batch.
+	var keep bitmap.Bitmap
+	keep.Init(s.proc.Mp())
+	defer keep.Free()
 	for _, reader := range readers {
 		if !req.PostFilterTopOnly && !req.FilterBeforeTopK {
 			reader.SetIndexParam(req.IndexParam)
 		}
 		for {
-			bat, makeErr := makeRelationScanBatch(tableDef, req.Columns)
+			bat, makeErr := makeRelationScanBatch(tableDef, req.Columns, res.Mp)
 			if makeErr != nil {
 				return res, makeErr
 			}
@@ -897,7 +906,7 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 						req.Columns,
 						earlyColumns,
 						&engine.ReaderFilterRequest{Apply: func(filtered *batch.Batch, loadedColumns []int) (engine.ReaderFilterResult, error) {
-							return filterRelationBatchRows(s.proc, filterExecutor, filtered, loadedColumns)
+							return filterRelationBatchRows(s.proc, filterExecutor, filtered, loadedColumns, &keep)
 						}},
 						req.IndexParam,
 						s.proc.Mp(),
@@ -910,7 +919,7 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 						req.Columns,
 						earlyColumns,
 						&engine.ReaderFilterRequest{Apply: func(filtered *batch.Batch, loadedColumns []int) (engine.ReaderFilterResult, error) {
-							return filterRelationBatchRows(s.proc, filterExecutor, filtered, loadedColumns)
+							return filterRelationBatchRows(s.proc, filterExecutor, filtered, loadedColumns, &keep)
 						}},
 						s.proc.Mp(),
 						bat,
@@ -937,7 +946,7 @@ func (s *relationScanner) ScanRelation(req sqlexec.RelationScanRequest) (res exe
 					len(bat.Vecs), len(req.Columns)+1)
 			}
 			if filterExecutor != nil && !filterApplied && !bat.IsEmpty() {
-				if readErr = filterRelationBatch(s.proc, filterExecutor, bat); readErr != nil {
+				if readErr = filterRelationBatch(s.proc, filterExecutor, bat, &keep); readErr != nil {
 					bat.Clean(s.proc.Mp())
 					return res, readErr
 				}
@@ -1022,7 +1031,8 @@ func (s *relationScanner) recordRelationExecutionStats(
 
 // relationScanPolicy mirrors the distributed table-scan ownership contract:
 // the coordinator owns in-memory rows independently of its object partition
-// ordinal. Remote partitions read only persisted objects assigned by object ID.
+// ordinal, including the flushed appendable representation of those rows.
+// Remote partitions read only immutable objects assigned by object ID.
 // Replicated metadata/centroid requests set partitionCount=1 and therefore
 // read all visible data on every executing CN.
 func relationScanPolicy(partitionCount int32, ownsInMemory bool) engine.DataCollectPolicy {
@@ -1032,55 +1042,55 @@ func relationScanPolicy(partitionCount int32, ownsInMemory bool) engine.DataColl
 	return engine.Policy_CollectAllData
 }
 
-func filterRelationBatch(proc *process.Process, executor colexec.ExpressionExecutor, bat *batch.Batch) error {
-	_, err := filterRelationBatchRows(proc, executor, bat, nil)
+func filterRelationBatch(proc *process.Process, executor colexec.ExpressionExecutor, bat *batch.Batch, keep *bitmap.Bitmap) error {
+	_, err := filterRelationBatchRows(proc, executor, bat, nil, keep)
 	return err
 }
 
+// filterRelationBatchRows keeps the rows of bat where the filter is TRUE. keep
+// is the caller's bitmap, reinitialized here; a Mask result borrows it.
 func filterRelationBatchRows(
 	proc *process.Process,
 	executor colexec.ExpressionExecutor,
 	bat *batch.Batch,
 	loadedColumns []int,
+	keep *bitmap.Bitmap,
 ) (engine.ReaderFilterResult, error) {
 	result, err := executor.Eval(proc, []*batch.Batch{bat}, nil)
 	if err != nil {
 		return engine.ReaderFilterResult{}, err
 	}
-	values := vector.GenerateFunctionFixedTypeParameter[bool](result)
-	sels := make([]int64, 0, bat.RowCount())
-	for row := 0; row < bat.RowCount(); row++ {
-		value, isNull := values.GetValue(uint64(row))
-		if !isNull && value {
-			sels = append(sels, int64(row))
-		}
+	if err = colexec.InitBoolSelection(keep, result, bat.RowCount(), proc.Mp()); err != nil {
+		return engine.ReaderFilterResult{}, err
 	}
-	return selectRelationBatchRows(bat, sels, loadedColumns, proc.Mp())
+	return selectRelationBatchRows(bat, keep, loadedColumns, proc.Mp())
 }
 
-// selectRelationBatchRows preserves unloaded slots when columns were materialized
-// selectively. A nil column list denotes a fully materialized batch.
-func selectRelationBatchRows(bat *batch.Batch, sels []int64, loadedColumns []int, mp *mpool.MPool) (engine.ReaderFilterResult, error) {
-	if len(sels) == bat.RowCount() {
+// selectRelationBatchRows keeps the rows set in keep. It preserves unloaded
+// slots when columns were materialized selectively. A nil column list denotes
+// a fully materialized batch.
+func selectRelationBatchRows(bat *batch.Batch, keep *bitmap.Bitmap, loadedColumns []int, mp *mpool.MPool) (engine.ReaderFilterResult, error) {
+	kept := keep.Count()
+	if kept == bat.RowCount() {
 		return engine.ReaderFilterResult{All: true}, nil
 	}
-	if len(sels) == 0 {
+	if kept == 0 {
 		bat.CleanOnlyData()
-		return engine.ReaderFilterResult{Sels: sels}, nil
+		return engine.ReaderFilterResult{Mask: keep}, nil
 	}
 	if loadedColumns == nil {
-		if err := bat.Shrink(sels, false, mp); err != nil {
+		if err := bat.ShrinkByMask(keep, false, 0, mp); err != nil {
 			return engine.ReaderFilterResult{}, err
 		}
 	} else {
 		for _, pos := range loadedColumns {
-			if err := bat.Vecs[pos].Shrink(sels, false, mp); err != nil {
+			if err := bat.Vecs[pos].ShrinkByMask(keep, false, 0, mp); err != nil {
 				return engine.ReaderFilterResult{}, err
 			}
 		}
-		bat.SetRowCount(len(sels))
+		bat.SetRowCount(kept)
 	}
-	return engine.ReaderFilterResult{Sels: sels}, nil
+	return engine.ReaderFilterResult{Mask: keep}, nil
 }
 
 // relationFilterEarlyColumns returns the output positions that must be loaded
@@ -1261,9 +1271,8 @@ func compactRelationTop(res *executor.Result, limit int, desc bool) error {
 	}
 	first := res.Batches[0]
 	out := batch.NewWithSize(len(first.Vecs))
-	out.Attrs = append(out.Attrs, first.Attrs...)
 	for i, src := range first.Vecs {
-		out.Vecs[i] = vector.NewVec(*src.GetType())
+		out.Vecs[i] = vector.NewVec(*src.GetType(), res.Mp)
 	}
 	for _, selected := range rows {
 		src := res.Batches[selected.batch]
@@ -1287,9 +1296,8 @@ func compactRelationTop(res *executor.Result, limit int, desc bool) error {
 	return nil
 }
 
-func makeRelationScanBatch(tableDef *plan.TableDef, columns []string) (*batch.Batch, error) {
+func makeRelationScanBatch(tableDef *plan.TableDef, columns []string, mp *mpool.MPool) (*batch.Batch, error) {
 	bat := batch.NewWithSize(len(columns))
-	bat.Attrs = append(bat.Attrs, columns...)
 	for i, name := range columns {
 		pos, ok := tableDef.Name2ColIndex[name]
 		if !ok {
@@ -1300,7 +1308,7 @@ func makeRelationScanBatch(tableDef *plan.TableDef, columns []string) (*batch.Ba
 			return nil, moerr.NewInternalErrorNoCtxf("ivfflat hidden column %q not found in %s", name, tableDef.Name)
 		}
 		colType := tableDef.Cols[pos].Typ
-		bat.Vecs[i] = vector.NewVec(types.New(types.T(colType.Id), colType.Width, colType.Scale))
+		bat.Vecs[i] = vector.NewVec(types.New(types.T(colType.Id), colType.Width, colType.Scale), mp)
 	}
 	return bat, nil
 }

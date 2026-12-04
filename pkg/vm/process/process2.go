@@ -57,7 +57,7 @@ func NewTopProcess(
 	fileService fileservice.FileService,
 	lockService lockservice.LockService,
 	queryClient qclient.QueryClient, HAKeeper logservice.CNHAKeeperClient,
-	udfService udf.Service,
+	udfService udf.Runtime,
 	autoIncrease *defines.AutoIncrCacheManager,
 	taskService taskservice.TaskService) *Process {
 
@@ -146,7 +146,6 @@ func (proc *Process) NewViewBindingProcess(ctx context.Context) *Process {
 	child.Base.resolveVariableTypeFunc = proc.Base.resolveVariableTypeFunc
 	child.Base.resolveVariableIsBinFunc = proc.Base.resolveVariableIsBinFunc
 	child.Base.resolveVariableStringDomainFunc = proc.Base.resolveVariableStringDomainFunc
-	child.Base.resolveVariablePrepareParamKindFunc = proc.Base.resolveVariablePrepareParamKindFunc
 	child.Session = proc.Session
 	child.WarningSink = proc.WarningSink
 	child.CopyPlanSnapshotFrom(proc)
@@ -308,17 +307,6 @@ func (proc *Process) ResetQueryContext() {
 	proc.doPrepareForRunningWithoutPipeline()
 }
 
-// ResetCloneTxnOperator cleans the clone txn operator for process reuse.
-func (proc *Process) ResetCloneTxnOperator() {
-	if proc.dependent != nil {
-		proc.dependent.cloneTxn = nil
-		return
-	}
-	if proc.Base.CloneTxnOperator != nil {
-		proc.Base.CloneTxnOperator = nil
-	}
-}
-
 // Free do memory clean for the process.
 func (proc *Process) Free() {
 	if proc == nil {
@@ -341,7 +329,7 @@ func (proc *Process) Free() {
 		proc.Base.cteMemoryBudget = nil
 	}
 	proc.Base.cteMemoryBudgetMu.Unlock()
-	proc.setPrepareParams(nil, nil, nil, false)
+	proc.setPrepareParams(nil, nil, false)
 }
 
 type QueryBaseContext struct {

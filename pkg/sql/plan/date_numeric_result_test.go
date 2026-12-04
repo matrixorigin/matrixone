@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,7 +56,7 @@ func TestDateNumericSerializedExecution(t *testing.T) {
 				proc.Base.SessionInfo.DefaultWeekFormatSet = true
 				input := batch.NewWithSize(1)
 				defer input.Clean(proc.Mp())
-				input.Vecs[0] = vector.NewVec(tc.input.ToType())
+				input.Vecs[0] = vector.NewVec(tc.input.ToType(), proc.Mp())
 				dates := []types.Date{types.DateFromCalendar(2024, 12, 31), types.ZeroDate, types.DateFromCalendar(2025, 1, 1)}
 				for i, d := range dates {
 					if tc.input == types.T_date {
@@ -83,7 +83,7 @@ func TestDateNumericSerializedExecution(t *testing.T) {
 				require.NoError(t, err)
 				defer executor.Free()
 				for _, mask := range [][]bool{nil, {false, true, true}, nil} {
-					result, err := executor.Eval(proc, []*batch.Batch{input}, mask)
+					result, err := executor.Eval(proc, []*batch.Batch{input}, boolSelection(mask))
 					require.NoError(t, err)
 					require.Equal(t, resultType, result.GetType().Oid)
 					var got int64
@@ -164,7 +164,7 @@ func TestDateNumericPersistedAdmissionAndFoldedView(t *testing.T) {
 					return nil, err
 				}
 				defer stmt.Free()
-				return BuildPlan(&rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}, stmt, false)
+				return BuildPlan(&rootSQLCompilerContext{MockCompilerContext: ctx, rootSQL: createSQL}, stmt, false, nil)
 			}
 			_, err := build(tc.required - 1)
 			require.ErrorContains(t, err, fmt.Sprintf("protocol version %d", tc.required))

@@ -15,14 +15,16 @@
 package test
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -54,10 +56,11 @@ func TestAOT1(t *testing.T) {
 }
 
 func TestAOT2(t *testing.T) {
+	var seq atomic.Uint64
 	schema := catalog.MockSchemaAll(14, 3)
-	factory := func(_ *containers.Batch) *model.BatchBlock {
-		id := common.NextGlobalSeqNum()
-		return model.NewBatchBlock(id, schema.Attrs(), schema.Types(), containers.Options{})
+	factory := func(_ *batch.BatchWithDeletes) *model.BatchBlock {
+		id := seq.Add(1)
+		return model.NewBatchBlock(id, schema.Types(), engine.DefaultAllocator)
 	}
 	aot := model.NewAOT(
 		10,
@@ -67,7 +70,7 @@ func TestAOT2(t *testing.T) {
 		})
 	defer aot.Close()
 
-	bat := catalog.MockBatch(schema, 42)
+	bat := testutils.MockSchemaBatch(schema, 42)
 	defer bat.Close()
 
 	assert.NoError(t, aot.Append(bat))

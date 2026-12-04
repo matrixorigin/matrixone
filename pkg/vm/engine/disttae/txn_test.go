@@ -15,7 +15,6 @@
 package disttae
 
 import (
-	"bytes"
 	"context"
 	"math"
 	"math/rand"
@@ -40,7 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -56,7 +54,6 @@ func TestValidateAutoIncrEpochAdvance(t *testing.T) {
 func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	t.Run("matching production tuple is encoded", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)
-		defer cleanTxnWritesForTest(txn)
 		addActiveDatabaseCreateForTest(txn, 7, "db", 42, 1)
 		appendCreateDatabaseTupleForTest(t, txn, 7, "db", 42, 7, "db", false)
 
@@ -68,8 +65,9 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 		entry := cmd.EntryList[0]
 		require.Equal(t, uint64(catalog.MO_CATALOG_ID), entry.DatabaseId)
 		require.Equal(t, uint64(catalog.MO_DATABASE_ID), entry.TableId)
-		bat, err := batch.ProtoBatchToBatch(entry.Bat)
+		bat, err := batch.ViewBinary(entry.Bat.Bytes())
 		require.NoError(t, err)
+		defer bat.Clean(txn.proc.Mp())
 		require.Equal(t, uint64(42), vector.GetFixedAtNoTypeCheck[uint64](bat.Vecs[catalog.MO_DATABASE_DAT_ID_IDX], 0))
 		require.Equal(t, "db", string(bat.Vecs[catalog.MO_DATABASE_DAT_NAME_IDX].GetBytesAt(0)))
 		require.Equal(t, uint32(7), vector.GetFixedAtNoTypeCheck[uint32](bat.Vecs[catalog.MO_DATABASE_ACCOUNT_ID_IDX], 0))
@@ -89,7 +87,6 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	} {
 		t.Run(tc.name+" fails closed", func(t *testing.T) {
 			txn := newCatalogCreateTxnForTest(t)
-			defer cleanTxnWritesForTest(txn)
 			addActiveDatabaseCreateForTest(txn, 7, "db", 42, 1)
 			appendCreateDatabaseTupleForTest(t, txn, tc.tupleAccount, tc.tupleName, tc.tupleID, 7, "db", tc.empty)
 
@@ -116,7 +113,6 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 
 	t.Run("multiple databases are independently certified", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)
-		defer cleanTxnWritesForTest(txn)
 		addActiveDatabaseCreateForTest(txn, 7, "alpha", 41, 1)
 		addActiveDatabaseCreateForTest(txn, 8, "beta", 42, 1)
 		appendCreateDatabaseTupleForTest(t, txn, 7, "alpha", 41, 7, "alpha", false)
@@ -130,7 +126,6 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 
 	t.Run("superseded create cannot certify recreated database id", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)
-		defer cleanTxnWritesForTest(txn)
 		addActiveDatabaseCreateForTest(txn, 7, "db", 41, 1)
 		txn.databaseOps.addDeleteDatabase(genDatabaseKey(7, "db"), 2, 41)
 		addActiveDatabaseCreateForTest(txn, 7, "db", 42, 3)
@@ -152,7 +147,7 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	t.Run("statement rollback removes create and tuple together", func(t *testing.T) {
 		txn := newCatalogCreateTxnForTest(t)
 		txn.isCCPRTxn = true
-		txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
+		txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
 		txn.tableCache = new(sync.Map)
 		txn.tableOps = newTableOps()
 		txn.batchSelectList = make(map[*batch.Batch][]int64)
@@ -172,9 +167,58 @@ func TestGenWriteReqsValidatesCreatedDatabaseCatalogWrites(t *testing.T) {
 	})
 }
 
+func TestGenWriteReqsRequiresReportedTNShardForWrites(t *testing.T) {
+	t.Run("DML", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		txn.haveDDL.Store(false)
+		attrs := []string{"pk"}
+		bat := newInt64BatchForTest(t, txn.proc, attrs, []int64{1})
+		defer bat.Clean(txn.proc.Mp())
+		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, attrs, catalogCreateTNStoreForTest())
+		require.NoError(t, err)
+
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Len(t, reqs, 1)
+		require.Len(t, decodePrecommitWriteCmdForTest(t, reqs[0]).EntryList, 1)
+
+		txn.writes[0].tnStore.Shards = nil
+		reqs, err = genWriteReqs(context.Background(), txn)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable), "%v", err)
+		require.Empty(t, reqs)
+		require.ErrorContains(t, err, "TN tn-test has no reported shard")
+
+		txn.writes[0].bat.SetRowCount(0)
+		reqs, err = genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Empty(t, reqs)
+	})
+
+	t.Run("DDL", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		addActiveDatabaseCreateForTest(txn, 7, "db", 42, 1)
+		appendCreateDatabaseTupleForTest(t, txn, 7, "db", 42, 7, "db", false)
+		txn.writes[0].tnStore.Shards = nil
+
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.Error(t, err)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrServiceUnavailable), "%v", err)
+		require.Empty(t, reqs)
+	})
+
+	t.Run("no writes", func(t *testing.T) {
+		txn := newCatalogCreateTxnForTest(t)
+		reqs, err := genWriteReqs(context.Background(), txn)
+		require.NoError(t, err)
+		require.Empty(t, reqs)
+	})
+}
+
 func newCatalogCreateTxnForTest(t *testing.T) *Transaction {
 	t.Helper()
 	proc := testutil.NewProc(t)
+	beforeOffHeap, beforeOnHeap := proc.Mp().CurrNB(), proc.Mp().OnHeapCurrNB()
 	txn := &Transaction{
 		proc:            proc,
 		databaseOps:     newDbOps(),
@@ -183,6 +227,12 @@ func newCatalogCreateTxnForTest(t *testing.T) *Transaction {
 	}
 	txn.op = newTxnOperatorForTestWithWorkspace(t, txn)
 	txn.haveDDL.Store(true)
+	t.Cleanup(func() {
+		cleanTxnWritesForTest(txn)
+		txn.closeWorkspaceAllocation()
+		require.Equal(t, beforeOffHeap, proc.Mp().CurrNB(), "release transaction fixture's off-heap allocations")
+		require.Equal(t, beforeOnHeap, proc.Mp().OnHeapCurrNB(), "release transaction fixture's on-heap allocations")
+	})
 	return txn
 }
 
@@ -212,10 +262,11 @@ func appendCreateDatabaseTupleForTest(t *testing.T, txn *Transaction, tupleAccou
 		"create database "+tupleName, tupleAccountID, 1, 1, tupleName, tupleDatabaseID, "", txn.proc.Mp(), packer,
 	)
 	require.NoError(t, err)
+	defer bat.Clean(txn.proc.Mp())
 	_, err = txn.WriteBatch(
 		INSERT, noteForCreate(uint64(noteAccountID), noteName), catalog.System_Account,
 		catalog.MO_CATALOG_ID, catalog.MO_DATABASE_ID, catalog.MO_CATALOG, catalog.MO_DATABASE,
-		bat, catalogCreateTNStoreForTest(),
+		bat, catalog.MoDatabaseSchema, catalogCreateTNStoreForTest(),
 	)
 	require.NoError(t, err)
 	if empty {
@@ -232,9 +283,11 @@ func decodePrecommitWriteCmdForTest(t *testing.T, req txnpb.TxnRequest) *api.Pre
 }
 
 func cleanTxnWritesForTest(txn *Transaction) {
+	// The commit's terminal hook would give the payload buffer back.
+	txn.releaseCommitPayload()
 	for i := range txn.writes {
 		if txn.writes[i].bat != nil {
-			txn.writes[i].bat.Clean(txn.proc.Mp())
+			txn.writes[i].bat.Clean(txn.workspaceMP())
 			txn.writes[i].bat = nil
 		}
 	}
@@ -321,6 +374,7 @@ func TestPrecommitEntryCarriesAutoIncrEpoch(t *testing.T) {
 				bat:                bat,
 				autoIncrEpoch:      tc.version,
 				autoIncrEpochKnown: tc.known,
+				attrs:              []string{objectio.PhysicalAddr_Attr, "pk"},
 			})
 			require.NoError(t, err)
 
@@ -386,7 +440,7 @@ func TestAutoIncrEpochWritePathsRejectBeforeWorkspaceMutation(t *testing.T) {
 		txn := newTxn(t)
 		_, err := txn.writeBatchWithAutoIncrEpochKnown(
 			context.Background(),
-			INSERT, "", 1, 2, 3, "db", "tbl", nil, DNStore{}, 1, true,
+			INSERT, "", 1, 2, 3, "db", "tbl", nil, nil, DNStore{}, 1, true,
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
 		require.Empty(t, txn.writes)
@@ -396,7 +450,7 @@ func TestAutoIncrEpochWritePathsRejectBeforeWorkspaceMutation(t *testing.T) {
 	t.Run("file", func(t *testing.T) {
 		txn := newTxn(t)
 		err := txn.writeFileLockedWithAutoIncrEpochKnown(
-			INSERT, 1, 2, 3, "db", "tbl", "file", nil, DNStore{}, 1, true,
+			INSERT, 1, 2, 3, "db", "tbl", "file", nil, catalog.ObjectInsertAttrs, DNStore{}, 1, true,
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
 		require.Empty(t, txn.writes)
@@ -407,7 +461,7 @@ func TestAutoIncrEpochWritePathsRejectBeforeWorkspaceMutation(t *testing.T) {
 	t.Run("skip transfer file", func(t *testing.T) {
 		txn := newTxn(t)
 		err := txn.writeFileLockedSkipTransferWithAutoIncrEpochKnown(
-			INSERT, 1, 2, 3, "db", "tbl", "file", nil, DNStore{}, 1, true,
+			INSERT, 1, 2, 3, "db", "tbl", "file", nil, catalog.ObjectInsertAttrs, DNStore{}, 1, true,
 		)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err)
 		require.Empty(t, txn.writes)
@@ -425,53 +479,52 @@ func TestWorkspaceFlushKeySeparatesAutoIncrEpochs(t *testing.T) {
 	require.Len(t, batches, 2)
 }
 
-func Test_GetUncommittedS3Tombstone(t *testing.T) {
-	var statsList []objectio.ObjectStats
-	for i := 0; i < 3; i++ {
-		row := types.RandomRowid()
-		stats := objectio.NewObjectStatsWithObjectID(row.BorrowObjectID(), false, false, true)
-		objectio.SetObjectStatsRowCnt(stats, uint32(10+i*10))
-		statsList = append(statsList, *stats)
+func TestWorkspaceFlushedTombstoneOwnership(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rowID := types.RandomRowid()
+	stats := objectio.NewObjectStatsWithObjectID(rowID.BorrowObjectID(), false, false, true)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_blob.ToType(), mp)
+	defer bat.Clean(mp)
+	require.NoError(t, vector.AppendBytes(bat.Vecs[0], stats[:], false, mp))
+	bat.SetRowCount(1)
+
+	var txn Transaction
+	a := Entry{typ: DELETE, tableId: 1, fileName: "tombstone", bat: bat, attrs: catalog.ObjectDeleteAttrs}
+	b := Entry{typ: DELETE, tableId: 2, fileName: "tombstone", bat: bat, attrs: catalog.ObjectDeleteAttrs}
+	duplicate := a
+	txn.accountWorkspaceEntryLocked(&a)
+	txn.accountWorkspaceEntryLocked(&duplicate)
+	txn.accountWorkspaceEntryLocked(&b)
+	collect := func(tableID uint64) []objectio.ObjectStats {
+		var result []objectio.ObjectStats
+		txn.flushedTombstones.forEach(tableID, func(stats objectio.ObjectStats) {
+			result = append(result, stats)
+		})
+		return result
 	}
-
-	txn := &Transaction{
-		cn_flushed_s3_tombstone_object_stats_list: new(sync.Map),
-	}
-
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[0], nil)
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[1], nil)
-	txn.cn_flushed_s3_tombstone_object_stats_list.Store(statsList[2], nil)
-
-	objectSlice := objectio.ObjectStatsSlice{}
-
-	require.NoError(t, txn.getUncommittedS3Tombstone(func(stats *objectio.ObjectStats) {
-		objectSlice.Append(stats[:])
-	}))
-	require.Equal(t, len(statsList), objectSlice.Len())
-
-	txn.cn_flushed_s3_tombstone_object_stats_list.Range(func(key, value any) bool {
-		ss := key.(objectio.ObjectStats)
-		found := false
-		for i := range objectSlice.Len() {
-			if bytes.Equal(ss[:], objectSlice.Get(i)[:]) {
-				found = true
-				break
-			}
-		}
-
-		require.True(t, found)
-		return true
-	})
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(1))
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(2))
+	require.Empty(t, collect(3))
+	txn.unaccountWorkspaceEntryLocked(&duplicate)
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(1))
+	txn.unaccountWorkspaceEntryLocked(&a)
+	require.Empty(t, collect(1))
+	require.Equal(t, []objectio.ObjectStats{*stats}, collect(2))
+	txn.unaccountWorkspaceEntryLocked(&b)
+	require.Empty(t, collect(2))
 }
 
 func Test_BatchAllocNewRowIds(t *testing.T) {
 	proc := testutil.NewProc(t)
+	proc.Base.Lim.Size = 64 << 20
 
 	t.Run("A", func(t *testing.T) {
 		txn := Transaction{
 			proc: proc,
 		}
 
+		defer txn.closeWorkspaceAllocation()
 		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 
 		for i := 0; i < 10; i++ {
@@ -484,7 +537,7 @@ func Test_BatchAllocNewRowIds(t *testing.T) {
 			require.Equal(t, int(0), int(rowIds[0].GetRowOffset()))
 			require.Equal(t, int(ll-1), int(rowIds[len(rowIds)-1].GetRowOffset()))
 
-			vec.Free(common.DefaultAllocator)
+			vec.Free(txn.workspaceMP())
 		}
 	})
 
@@ -493,6 +546,7 @@ func Test_BatchAllocNewRowIds(t *testing.T) {
 			proc: proc,
 		}
 
+		defer txn.closeWorkspaceAllocation()
 		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 
 		ll := options.DefaultBlockMaxRows*11 + 1
@@ -520,7 +574,7 @@ func Test_BatchAllocNewRowIds(t *testing.T) {
 		require.Equal(t, 12, len(mm1))
 		require.Equal(t, 1, len(mm2))
 
-		vec.Free(common.DefaultAllocator)
+		vec.Free(txn.workspaceMP())
 	})
 
 	t.Run("C", func(t *testing.T) {
@@ -528,6 +582,7 @@ func Test_BatchAllocNewRowIds(t *testing.T) {
 			proc: proc,
 		}
 
+		defer txn.closeWorkspaceAllocation()
 		txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 
 		ll := math.MaxUint16
@@ -556,8 +611,9 @@ func TestWriteBatchRecordsPKCheckState(t *testing.T) {
 	t.Run("insert without engine falls back", func(t *testing.T) {
 		txn := &Transaction{proc: proc, op: op}
 		bat := newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1, 2})
+		batAttrs := []string{"pk"}
 
-		_, err := txn.WriteBatch(INSERT, "", 0, 1, 42, "db", "tbl", bat, DNStore{})
+		_, err := txn.WriteBatch(INSERT, "", 0, 1, 42, "db", "tbl", bat, batAttrs, DNStore{})
 		require.NoError(t, err)
 		require.Len(t, txn.writes, 1)
 		require.False(t, txn.writes[0].pkCheckReady)
@@ -570,8 +626,9 @@ func TestWriteBatchRecordsPKCheckState(t *testing.T) {
 	t.Run("delete without engine falls back", func(t *testing.T) {
 		txn := &Transaction{proc: proc, op: op}
 		bat := newDeleteBatchForTest(t, proc, []int64{1})
+		batAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
 
-		_, err := txn.WriteBatch(DELETE, "", 0, 1, 42, "db", "tbl", bat, DNStore{})
+		_, err := txn.WriteBatch(DELETE, "", 0, 1, 42, "db", "tbl", bat, batAttrs, DNStore{})
 		require.NoError(t, err)
 		require.Len(t, txn.writes, 1)
 		require.False(t, txn.writes[0].pkCheckReady)
@@ -583,8 +640,9 @@ func TestWriteBatchRecordsPKCheckState(t *testing.T) {
 	t.Run("insert with active pk table resolves position", func(t *testing.T) {
 		txn := newTransactionWithActivePKTableForTest(t, "pk")
 		bat := newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{1, 2})
+		batAttrs := []string{"pk"}
 
-		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, DNStore{})
+		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, batAttrs, DNStore{})
 		require.NoError(t, err)
 		require.Len(t, txn.writes, 1)
 		require.True(t, txn.writes[0].pkCheckReady)
@@ -596,8 +654,9 @@ func TestWriteBatchRecordsPKCheckState(t *testing.T) {
 	t.Run("user write records planned AUTO_INCREMENT epoch", func(t *testing.T) {
 		txn := newTransactionWithActivePKTableForTest(t, "pk")
 		bat := newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{1})
+		batAttrs := []string{"pk"}
 
-		_, err := txn.writeBatchWithAutoIncrEpoch(context.Background(), INSERT, "", 1, 7, 42, "db", "tbl", bat, DNStore{}, 7)
+		_, err := txn.writeBatchWithAutoIncrEpoch(context.Background(), INSERT, "", 1, 7, 42, "db", "tbl", bat, batAttrs, DNStore{}, 7)
 		require.NoError(t, err)
 		require.Len(t, txn.writes, 1)
 		require.Equal(t, uint32(7), txn.writes[0].autoIncrEpoch)
@@ -609,8 +668,9 @@ func TestWriteBatchRecordsPKCheckState(t *testing.T) {
 	t.Run("missing pk attr keeps legacy fallback", func(t *testing.T) {
 		txn := newTransactionWithActivePKTableForTest(t, "pk")
 		bat := newInt64BatchForTest(t, txn.proc, []string{"other"}, []int64{1, 2})
+		batAttrs := []string{"other"}
 
-		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, DNStore{})
+		_, err := txn.WriteBatch(INSERT, "", 1, 7, 42, "db", "tbl", bat, batAttrs, DNStore{})
 		require.NoError(t, err)
 		require.Len(t, txn.writes, 1)
 		require.False(t, txn.writes[0].pkCheckReady)
@@ -636,6 +696,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 					bat:          newInt64BatchForTest(t, testutil.NewProc(t), []string{"pk"}, []int64{1, 1}),
 					pkCheckPos:   0,
 					pkCheckReady: true,
+					attrs:        []string{"pk"},
 				},
 			},
 		}
@@ -661,6 +722,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 					bat:          newDeleteBatchForTest(t, proc, []int64{3, 3}),
 					pkCheckPos:   1,
 					pkCheckReady: true,
+					attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 				},
 			},
 		}
@@ -686,6 +748,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 					bat:          newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1, 2}),
 					pkCheckPos:   -1,
 					pkCheckReady: true,
+					attrs:        []string{"pk"},
 				},
 				{
 					typ:          DELETE,
@@ -696,6 +759,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 					bat:          newDeleteBatchForTest(t, proc, []int64{4, 5}),
 					pkCheckPos:   1,
 					pkCheckReady: true,
+					attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 				},
 			},
 		}
@@ -716,6 +780,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 				bat:          newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{9, 9}),
 				pkCheckPos:   3,
 				pkCheckReady: true,
+				attrs:        []string{"pk"},
 			},
 		}
 
@@ -736,6 +801,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 				databaseName: "db",
 				bat:          newInsertBatchWithRowIDForTest(t, txn.proc, []int64{8, 8}),
 				pkCheckReady: false,
+				attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 			},
 		}
 
@@ -756,6 +822,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 				databaseName: "db",
 				bat:          newDeleteBatchForTest(t, txn.proc, []int64{6, 6}),
 				pkCheckReady: false,
+				attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 			},
 		}
 
@@ -776,6 +843,7 @@ func TestTransactionCheckDupUsesWriteEntryPKMetadata(t *testing.T) {
 				databaseName: "db",
 				bat:          newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{1}),
 				pkCheckReady: false,
+				attrs:        []string{"pk"},
 			},
 		}
 
@@ -855,11 +923,12 @@ func TestTxnTableWriteTnPartitionHonorsCanceledContext(t *testing.T) {
 	require.NotNil(t, tbl)
 	tbl.extraInfo = &api.SchemaExtra{}
 	bat := newDeleteBatchForTest(t, txn.proc, []int64{1})
+	batAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
 	defer bat.Clean(txn.proc.Mp())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := tbl.writeTnPartition(ctx, bat)
+	err := tbl.writeTnPartition(ctx, bat, batAttrs)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, txn.writes)
 }
@@ -872,11 +941,12 @@ func TestTxnTableDeleteHonorsCanceledContext(t *testing.T) {
 	require.NotNil(t, tbl)
 	tbl.extraInfo = &api.SchemaExtra{}
 	bat := newDeleteBatchForTest(t, txn.proc, []int64{1})
+	batAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
 	defer bat.Clean(txn.proc.Mp())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := tbl.Delete(ctx, bat, "")
+	err := tbl.Delete(ctx, bat, batAttrs, "")
 	require.ErrorIs(t, err, context.Canceled)
 	require.Empty(t, txn.writes)
 }
@@ -884,25 +954,26 @@ func TestTxnTableDeleteHonorsCanceledContext(t *testing.T) {
 func TestResolvePKCheckPosForWriteEarlyExit(t *testing.T) {
 	txn := &Transaction{}
 
-	pos, ready, err := txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", 1, nil)
+	pos, ready, err := txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", 1, nil, nil)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, -1, pos)
 
 	proc := testutil.NewProc(t)
 	bat := newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1})
+	batAttrs := []string{"pk"}
 
-	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), ALTER, 0, "db", "tbl", 1, bat)
+	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), ALTER, 0, "db", "tbl", 1, bat, batAttrs)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, -1, pos)
 
-	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", catalog.MO_TABLES_ID, bat)
+	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", catalog.MO_TABLES_ID, bat, batAttrs)
 	require.NoError(t, err)
 	require.True(t, ready)
 	require.Equal(t, -1, pos)
 
-	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", 42, bat)
+	pos, ready, err = txn.resolvePKCheckPosForWrite(context.Background(), INSERT, 0, "db", "tbl", 42, bat, batAttrs)
 	require.NoError(t, err)
 	require.False(t, ready)
 	require.Equal(t, -1, pos)
@@ -930,25 +1001,28 @@ func TestMergeTxnWorkspaceKeepsCatalogBeforeDependentData(t *testing.T) {
 		}
 	}()
 
-	// Two entries on the same table are enough to create a nil hole during merge.
-	// The remaining distinct-table inserts push the merge count over the threshold
-	// used by mergeTxnWorkspaceLocked.
+	// Interleave two multi-batch tables. The two tables use the same numeric
+	// ID in different databases to check the complete physical identity.
 	for i := 0; i < 30; i++ {
-		tableID := uint64(1000 + i)
-		if i == 1 {
+		database, tableID := dbID, uint64(1000+i)
+		switch i {
+		case 0, 2:
 			tableID = 1000
+		case 1, 3:
+			database, tableID = dbID+1, 1000
 		}
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:          INSERT,
 			tableId:      tableID,
-			databaseId:   dbID,
+			databaseId:   database,
 			tableName:    "t",
 			databaseName: "db",
 			bat:          newInsertBatchWithRowIDForTest(t, proc, []int64{int64(i)}),
+			attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 		})
 	}
 
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		tableId:      catalog.MO_TABLES_ID,
 		databaseId:   catalog.MO_CATALOG_ID,
@@ -956,17 +1030,21 @@ func TestMergeTxnWorkspaceKeepsCatalogBeforeDependentData(t *testing.T) {
 		databaseName: catalog.MO_CATALOG,
 		note:         noteForCreate(criticalTableID, "critical"),
 		bat:          newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1}),
+		attrs:        []string{"pk"},
 	})
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		tableId:      criticalTableID,
 		databaseId:   dbID,
 		tableName:    "critical",
 		databaseName: "db",
 		bat:          newInsertBatchWithRowIDForTest(t, proc, []int64{100}),
+		attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 	})
 
 	require.NoError(t, txn.mergeTxnWorkspaceLocked(context.Background()))
+	require.Equal(t, []int64{0, 2}, vector.MustFixedColNoTypeCheck[int64](txn.writes[0].bat.Vecs[1]))
+	require.Equal(t, []int64{1, 3}, vector.MustFixedColNoTypeCheck[int64](txn.writes[1].bat.Vecs[1]))
 
 	createIdx, dataIdx := -1, -1
 	for i, e := range txn.writes {
@@ -985,16 +1063,18 @@ func TestMergeTxnWorkspaceKeepsCatalogBeforeDependentData(t *testing.T) {
 func TestMergeTxnWorkspaceDeduplicatesDeleteSelections(t *testing.T) {
 	proc := testutil.NewProc(t)
 	bat := newInsertBatchWithRowIDForTest(t, proc, []int64{10, 20, 30, 40})
+	batAttrs := []string{objectio.PhysicalAddr_Attr, "pk"}
 	txn := &Transaction{
 		proc:            proc,
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 		batchSelectList: make(map[*batch.Batch][]int64),
 	}
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:        INSERT,
 		tableId:    42,
 		databaseId: 7,
 		bat:        bat,
+		attrs:      batAttrs,
 	})
 	defer txn.releaseWorkspaceEntryBatchLocked(0)
 
@@ -1024,16 +1104,16 @@ func TestIssue25589RollbackLastStatementRestoresWorkspaceAccounting(t *testing.T
 		tableOps:        newTableOps(),
 		databaseOps:     newDbOps(),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 		isCCPRTxn:       true,
 	}
 
 	committed := newInsertBatchWithRowIDForTest(t, proc, []int64{1, 2})
 	rolledBack := newInsertBatchWithRowIDForTest(t, proc, []int64{3, 4, 5})
 	rolledBackDelete := newDeleteBatchForTest(t, proc, []int64{1, 2})
-	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: committed})
-	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: rolledBack})
-	txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, databaseId: 7, tableId: 42, bat: rolledBackDelete})
+	appendWorkspaceEntryForTest(t, txn, Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: committed, attrs: []string{objectio.PhysicalAddr_Attr, "pk"}})
+	appendWorkspaceEntryForTest(t, txn, Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: rolledBack, attrs: []string{objectio.PhysicalAddr_Attr, "pk"}})
+	appendWorkspaceEntryForTest(t, txn, Entry{typ: DELETE, databaseId: 7, tableId: 42, bat: rolledBackDelete, attrs: []string{objectio.PhysicalAddr_Attr, "pk"}})
 	txn.statementID = 1
 	txn.offsets = []int{1}
 	require.True(t, txn.IsTableDeletedAtTxnClose(42))
@@ -1060,9 +1140,9 @@ func TestIssue25589MergeTxnWorkspaceRestoresAccountingForTablesInVain(t *testing
 		proc:            proc,
 		tablesInVain:    map[uint64]int{42: 1},
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
-	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat})
+	appendWorkspaceEntryForTest(t, txn, Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat, attrs: []string{objectio.PhysicalAddr_Attr, "pk"}})
 
 	require.NoError(t, txn.mergeTxnWorkspaceLocked(context.Background()))
 	require.Nil(t, txn.writes[0].bat)
@@ -1079,9 +1159,9 @@ func TestIssue25589MergeTxnWorkspaceRestoresAccountingAfterShrink(t *testing.T) 
 		proc:            proc,
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: map[*batch.Batch][]int64{bat: {1, 3}},
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
-	txn.appendWorkspaceEntryLocked(Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat})
+	appendWorkspaceEntryForTest(t, txn, Entry{typ: INSERT, databaseId: 7, tableId: 42, bat: bat, attrs: []string{objectio.PhysicalAddr_Attr, "pk"}})
 
 	require.NoError(t, txn.mergeTxnWorkspaceLocked(context.Background()))
 	require.Equal(t, 2, bat.RowCount())
@@ -1099,16 +1179,17 @@ func TestIssue25589MergeTxnWorkspacePreservesAccountingWhenCombiningBatches(t *t
 		proc:            proc,
 		tablesInVain:    make(map[uint64]int),
 		batchSelectList: make(map[*batch.Batch][]int64),
-		deletedBlocks:   &deletedBlocks{offsets: make(map[types.Blockid][]int64)},
+		deletedBlocks:   &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)},
 	}
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
 
 	for i := 0; i < 30; i++ {
-		txn.appendWorkspaceEntryLocked(Entry{
+		appendWorkspaceEntryForTest(t, txn, Entry{
 			typ:        INSERT,
 			databaseId: 7,
 			tableId:    42,
 			bat:        newInsertBatchWithRowIDForTest(t, proc, []int64{int64(i)}),
+			attrs:      []string{objectio.PhysicalAddr_Attr, "pk"},
 		})
 	}
 
@@ -1136,10 +1217,10 @@ func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 	txn.tnStores = []DNStore{{}}
 	txn.batchSelectList = make(map[*batch.Batch][]int64)
 	txn.tablesInVain = make(map[uint64]int)
-	txn.deletedBlocks = &deletedBlocks{offsets: make(map[types.Blockid][]int64)}
-	txn.cnObjsSummary = make(map[types.Objectid]Summary)
+	txn.deletedBlocks = &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}
+	txn.cnObjsSummary = make(map[uint64]map[types.Objectid]Summary)
 	txn.currentRowId.SetSegment(colexec.TxnWorkspaceSegment)
-	txn.appendWorkspaceEntryLocked(Entry{
+	appendWorkspaceEntryForTest(t, txn, Entry{
 		typ:          INSERT,
 		accountId:    1,
 		databaseId:   7,
@@ -1147,6 +1228,7 @@ func TestIssue25589DumpInsertRestoresWorkspaceAccounting(t *testing.T) {
 		databaseName: "db",
 		tableName:    "tbl",
 		bat:          newInsertBatchWithRowIDForTest(t, txn.proc, []int64{1, 2, 3}),
+		attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 	})
 
 	fs, err := colexec.GetSharedFSFromProc(txn.proc)
@@ -1216,6 +1298,7 @@ func TestResolvePKCheckPosForWriteWithActiveTxnTable(t *testing.T) {
 		"tbl",
 		42,
 		newInt64BatchForTest(t, txn.proc, []string{"pk"}, []int64{1}),
+		[]string{"pk"},
 	)
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -1229,6 +1312,7 @@ func TestResolvePKCheckPosForWriteWithActiveTxnTable(t *testing.T) {
 		"tbl",
 		42,
 		newInt64BatchForTest(t, txn.proc, []string{"PK"}, []int64{1}),
+		[]string{"PK"},
 	)
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -1242,6 +1326,7 @@ func TestResolvePKCheckPosForWriteWithActiveTxnTable(t *testing.T) {
 		"tbl",
 		42,
 		newDeleteBatchForTest(t, txn.proc, []int64{1}),
+		[]string{objectio.PhysicalAddr_Attr, "pk"},
 	)
 	require.NoError(t, err)
 	require.True(t, ready)
@@ -1255,6 +1340,7 @@ func TestResolvePKCheckPosForWriteWithActiveTxnTable(t *testing.T) {
 		"tbl",
 		42,
 		newInt64BatchForTest(t, txn.proc, []string{"other"}, []int64{1}),
+		[]string{"other"},
 	)
 	require.NoError(t, err)
 	require.False(t, ready)
@@ -1265,15 +1351,16 @@ func TestWriteFileLockedMarksPKCheckReady(t *testing.T) {
 	proc := testutil.NewProc(t)
 	txn := &Transaction{proc: proc}
 	bat := newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1})
+	batAttrs := []string{"pk"}
 
-	err := txn.WriteFileLocked(ALTER, 0, 1, 2, "db", "tbl", "file", bat, DNStore{})
+	err := txn.WriteFileLocked(ALTER, 0, 1, 2, "db", "tbl", "file", bat, batAttrs, DNStore{})
 	require.NoError(t, err)
 	require.Len(t, txn.writes, 1)
 	require.True(t, txn.writes[0].pkCheckReady)
 	require.Equal(t, -1, txn.writes[0].pkCheckPos)
 
 	bat.Clean(proc.Mp())
-	txn.writes[0].bat.Clean(proc.Mp())
+	txn.writes[0].bat.Clean(txn.workspaceMP())
 }
 
 func newTxnOperatorForTest(t *testing.T) *mock_frontend.MockTxnOperator {
@@ -1344,7 +1431,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("int64_all_nulls_no_dup", func(t *testing.T) {
 		// All NULLs should never produce a duplicate
-		pk := vector.NewVec(types.T_int64.ToType())
+		pk := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp))
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp))
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp))
@@ -1358,7 +1445,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("int64_mixed_nulls_and_values", func(t *testing.T) {
 		// Two NULLs + two distinct values: no duplicate
-		pk := vector.NewVec(types.T_int64.ToType())
+		pk := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, int64(2), false, mp))
@@ -1373,7 +1460,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("int64_real_dup_among_nulls", func(t *testing.T) {
 		// Real duplicate among NULLs should still be caught
-		pk := vector.NewVec(types.T_int64.ToType())
+		pk := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp))  // NULL
 		require.NoError(t, vector.AppendFixed(pk, int64(1), false, mp)) // dup!
@@ -1387,7 +1474,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("varchar_nulls_no_dup", func(t *testing.T) {
 		// String type NULLs should be skipped
-		pk := vector.NewVec(types.T_varchar.ToType())
+		pk := vector.NewVec(types.T_varchar.ToType(), mp)
 		require.NoError(t, vector.AppendBytes(pk, []byte("hello"), false, mp))
 		require.NoError(t, vector.AppendBytes(pk, nil, true, mp)) // NULL
 		require.NoError(t, vector.AppendBytes(pk, nil, true, mp)) // NULL
@@ -1402,7 +1489,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("varchar_null_empty_string_no_collision", func(t *testing.T) {
 		// NULL and empty string "" are different: NULL is skipped, "" is a value
-		pk := vector.NewVec(types.T_varchar.ToType())
+		pk := vector.NewVec(types.T_varchar.ToType(), mp)
 		require.NoError(t, vector.AppendBytes(pk, nil, true, mp))         // NULL
 		require.NoError(t, vector.AppendBytes(pk, []byte(""), false, mp)) // empty string
 		require.NoError(t, vector.AppendBytes(pk, nil, true, mp))         // NULL
@@ -1416,7 +1503,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 
 	t.Run("partial_range_with_nulls", func(t *testing.T) {
 		// Test start/count range with NULLs
-		pk := vector.NewVec(types.T_int64.ToType())
+		pk := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int64(10), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int64(0), true, mp)) // NULL at pos 1
 		require.NoError(t, vector.AppendFixed(pk, int64(20), false, mp))
@@ -1431,7 +1518,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_float32_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_float32.ToType())
+		pk := vector.NewVec(types.T_array_float32.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []float32{1.0, 2.0}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []float32{0}, true, mp))         // NULL
 		require.NoError(t, vector.AppendArray(pk, []float32{1.0, 2.0}, false, mp)) // dup!
@@ -1443,7 +1530,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_float32_all_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_float32.ToType())
+		pk := vector.NewVec(types.T_array_float32.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []float32{0}, true, mp))
 		require.NoError(t, vector.AppendArray(pk, []float32{0}, true, mp))
 
@@ -1455,7 +1542,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_float64_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_float64.ToType())
+		pk := vector.NewVec(types.T_array_float64.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []float64{1.0}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []float64{0}, true, mp)) // NULL
 		require.NoError(t, vector.AppendArray(pk, []float64{2.0}, false, mp))
@@ -1471,7 +1558,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	// These columns are rejected as primary keys at DDL admission, but checkPKDup
 	// still handles them defensively so it degrades to normal dedup, never panics.
 	t.Run("array_int8_dup_and_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_int8.ToType())
+		pk := vector.NewVec(types.T_array_int8.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []int8{1, 2, 3}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []int8{0}, true, mp)) // NULL
 		require.NoError(t, vector.AppendArray(pk, []int8{1, 2, 3}, false, mp))
@@ -1483,7 +1570,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_uint8_distinct", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_uint8.ToType())
+		pk := vector.NewVec(types.T_array_uint8.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []uint8{0, 1, 2, 3}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []uint8{255, 254, 0, 128}, false, mp))
 
@@ -1495,7 +1582,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_bf16_dup", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_bf16.ToType())
+		pk := vector.NewVec(types.T_array_bf16.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []types.BF16{types.BF16FromFloat32(1.5), types.BF16FromFloat32(2.5)}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []types.BF16{types.BF16FromFloat32(1.5), types.BF16FromFloat32(2.5)}, false, mp))
 
@@ -1506,7 +1593,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("array_float16_distinct", func(t *testing.T) {
-		pk := vector.NewVec(types.T_array_float16.ToType())
+		pk := vector.NewVec(types.T_array_float16.ToType(), mp)
 		require.NoError(t, vector.AppendArray(pk, []types.Float16{types.Float16FromFloat32(1), types.Float16FromFloat32(2)}, false, mp))
 		require.NoError(t, vector.AppendArray(pk, []types.Float16{types.Float16FromFloat32(3), types.Float16FromFloat32(4)}, false, mp))
 
@@ -1518,7 +1605,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("bool_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_bool.ToType())
+		pk := vector.NewVec(types.T_bool.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, true, false, mp))
 		require.NoError(t, vector.AppendFixed(pk, false, true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, false, false, mp))
@@ -1531,7 +1618,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("int8_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_int8.ToType())
+		pk := vector.NewVec(types.T_int8.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int8(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int8(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, int8(2), false, mp))
@@ -1544,7 +1631,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("int16_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_int16.ToType())
+		pk := vector.NewVec(types.T_int16.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int16(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int16(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, int16(2), false, mp))
@@ -1557,7 +1644,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("int32_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_int32.ToType())
+		pk := vector.NewVec(types.T_int32.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, int32(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, int32(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, int32(2), false, mp))
@@ -1570,7 +1657,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("uint8_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_uint8.ToType())
+		pk := vector.NewVec(types.T_uint8.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, uint8(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, uint8(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, uint8(2), false, mp))
@@ -1583,7 +1670,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("uint16_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_uint16.ToType())
+		pk := vector.NewVec(types.T_uint16.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, uint16(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, uint16(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, uint16(2), false, mp))
@@ -1596,7 +1683,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("uint32_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_uint32.ToType())
+		pk := vector.NewVec(types.T_uint32.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, uint32(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, uint32(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, uint32(2), false, mp))
@@ -1609,7 +1696,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("uint64_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_uint64.ToType())
+		pk := vector.NewVec(types.T_uint64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, uint64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, uint64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, uint64(2), false, mp))
@@ -1622,7 +1709,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("float32_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_float32.ToType())
+		pk := vector.NewVec(types.T_float32.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, float32(1.0), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, float32(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, float32(2.0), false, mp))
@@ -1635,7 +1722,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("float64_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_float64.ToType())
+		pk := vector.NewVec(types.T_float64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, float64(1.0), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, float64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, float64(2.0), false, mp))
@@ -1648,7 +1735,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("date_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_date.ToType())
+		pk := vector.NewVec(types.T_date.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Date(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Date(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Date(2), false, mp))
@@ -1661,7 +1748,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("datetime_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_datetime.ToType())
+		pk := vector.NewVec(types.T_datetime.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Datetime(100), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Datetime(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Datetime(200), false, mp))
@@ -1674,7 +1761,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("uuid_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_uuid.ToType())
+		pk := vector.NewVec(types.T_uuid.ToType(), mp)
 		u1 := types.Uuid{1}
 		u2 := types.Uuid{2}
 		require.NoError(t, vector.AppendFixed(pk, u1, false, mp))
@@ -1691,7 +1778,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	t.Run("decimal64_nulls", func(t *testing.T) {
 		tp := types.T_decimal64.ToType()
 		tp.Scale = 2
-		pk := vector.NewVec(tp)
+		pk := vector.NewVec(tp, mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Decimal64(100), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Decimal64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Decimal64(200), false, mp))
@@ -1706,7 +1793,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	t.Run("decimal128_nulls", func(t *testing.T) {
 		tp := types.T_decimal128.ToType()
 		tp.Scale = 2
-		pk := vector.NewVec(tp)
+		pk := vector.NewVec(tp, mp)
 		d1 := types.Decimal128{B0_63: 100, B64_127: 0}
 		d2 := types.Decimal128{B0_63: 200, B64_127: 0}
 		require.NoError(t, vector.AppendFixed(pk, d1, false, mp))
@@ -1721,7 +1808,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("timestamp_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_timestamp.ToType())
+		pk := vector.NewVec(types.T_timestamp.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Timestamp(100), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Timestamp(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Timestamp(200), false, mp))
@@ -1734,7 +1821,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("time_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_time.ToType())
+		pk := vector.NewVec(types.T_time.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Time(100), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Time(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Time(200), false, mp))
@@ -1747,7 +1834,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("enum_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_enum.ToType())
+		pk := vector.NewVec(types.T_enum.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, types.Enum(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, types.Enum(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, types.Enum(2), false, mp))
@@ -1760,7 +1847,7 @@ func TestCheckPKDupSkipsNulls(t *testing.T) {
 	})
 
 	t.Run("bit_nulls", func(t *testing.T) {
-		pk := vector.NewVec(types.T_bit.ToType())
+		pk := vector.NewVec(types.T_bit.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(pk, uint64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(pk, uint64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(pk, uint64(2), false, mp))
@@ -1780,7 +1867,7 @@ func TestDupVectorWithoutNulls(t *testing.T) {
 	mp := proc.Mp()
 
 	t.Run("no_nulls", func(t *testing.T) {
-		v := vector.NewVec(types.T_int64.ToType())
+		v := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(v, int64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(v, int64(2), false, mp))
 
@@ -1793,7 +1880,7 @@ func TestDupVectorWithoutNulls(t *testing.T) {
 	})
 
 	t.Run("some_nulls", func(t *testing.T) {
-		v := vector.NewVec(types.T_int64.ToType())
+		v := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(v, int64(1), false, mp))
 		require.NoError(t, vector.AppendFixed(v, int64(0), true, mp)) // NULL
 		require.NoError(t, vector.AppendFixed(v, int64(2), false, mp))
@@ -1808,7 +1895,7 @@ func TestDupVectorWithoutNulls(t *testing.T) {
 	})
 
 	t.Run("all_nulls", func(t *testing.T) {
-		v := vector.NewVec(types.T_int64.ToType())
+		v := vector.NewVec(types.T_int64.ToType(), mp)
 		require.NoError(t, vector.AppendFixed(v, int64(0), true, mp))
 		require.NoError(t, vector.AppendFixed(v, int64(0), true, mp))
 
@@ -1820,7 +1907,7 @@ func TestDupVectorWithoutNulls(t *testing.T) {
 	})
 
 	t.Run("varchar_with_nulls", func(t *testing.T) {
-		v := vector.NewVec(types.T_varchar.ToType())
+		v := vector.NewVec(types.T_varchar.ToType(), mp)
 		require.NoError(t, vector.AppendBytes(v, []byte("hello"), false, mp))
 		require.NoError(t, vector.AppendBytes(v, nil, true, mp)) // NULL
 		require.NoError(t, vector.AppendBytes(v, []byte("world"), false, mp))
@@ -1850,36 +1937,29 @@ func TestDupVectorWithoutNullsLeavesSealedStatementOwner(t *testing.T) {
 			require.NoError(t, err)
 			account, err := registry.Open(1 << 20)
 			require.NoError(t, err)
-			selection, err := vector.NewAllocationAccountSelection(
+			selection, err := mp.WithAccount(
 				account,
 				mpool.AllocationOwner(1),
 				mpool.AllocationSite(1),
-				mpool.AllocationSite(2),
-				mpool.AllocationSite(3),
-				mpool.AllocationSite(4),
+				mpool.AllocationCapacityClassDefault,
 			)
 			require.NoError(t, err)
-			source, err := vector.NewOffHeapVecWithTypeAndAllocation(
-				types.T_int64.ToType(),
-				selection,
-			)
-			require.NoError(t, err)
-			require.NoError(t, vector.AppendFixed(source, int64(1), false, mp))
+			source := vector.NewVec(types.T_int64.ToType(), selection)
+			require.NoError(t, vector.AppendFixed(source, int64(1), false, selection))
 			if tc.withNulls {
-				require.NoError(t, vector.AppendFixed(source, int64(0), true, mp))
+				require.NoError(t, vector.AppendFixed(source, int64(0), true, selection))
 			}
-			require.NoError(t, vector.AppendFixed(source, int64(2), false, mp))
+			require.NoError(t, vector.AppendFixed(source, int64(2), false, selection))
 
 			used := account.Seal().Used
 			require.NotZero(t, used)
 			out, err := dupVectorWithoutNulls(source, mp)
 			require.NoError(t, err)
-			require.Nil(t, out.AllocationAccountSelection())
 			require.Equal(t, used, account.Snapshot().Used)
 			require.Equal(t, []int64{1, 2}, vector.MustFixedColWithTypeCheck[int64](out))
 
 			out.Free(mp)
-			source.Free(mp)
+			source.Free(selection)
 			require.Zero(t, account.Snapshot().Used)
 			_, err = registry.Finalize(account)
 			require.NoError(t, err)
@@ -1895,9 +1975,8 @@ func newInt64BatchForTest(
 ) *batch.Batch {
 	t.Helper()
 	bat := batch.NewWithSize(len(cols))
-	bat.SetAttributes(attrs)
 	for i, vals := range cols {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixedList(vec, vals, nil, proc.Mp()))
 		bat.Vecs[i] = vec
 	}
@@ -1917,13 +1996,12 @@ func newDeleteBatchForTest(
 	}
 
 	bat := batch.NewWithSize(2)
-	bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
 
-	rowidVec := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendFixedList(rowidVec, rowids, nil, proc.Mp()))
 	bat.Vecs[0] = rowidVec
 
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendFixedList(pkVec, pks, nil, proc.Mp()))
 	bat.Vecs[1] = pkVec
 
@@ -1943,13 +2021,12 @@ func newInsertBatchWithRowIDForTest(
 	}
 
 	bat := batch.NewWithSize(2)
-	bat.SetAttributes([]string{objectio.PhysicalAddr_Attr, "pk"})
 
-	rowidVec := vector.NewVec(types.T_Rowid.ToType())
+	rowidVec := vector.NewVec(types.T_Rowid.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendFixedList(rowidVec, rowids, nil, proc.Mp()))
 	bat.Vecs[0] = rowidVec
 
-	pkVec := vector.NewVec(types.T_int64.ToType())
+	pkVec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendFixedList(pkVec, pks, nil, proc.Mp()))
 	bat.Vecs[1] = pkVec
 
@@ -1977,7 +2054,7 @@ func TestConcurrentCheckPKDup(t *testing.T) {
 		go func(goroutineID int) {
 			defer wg.Done()
 
-			pk := vector.NewVec(types.T_int64.ToType())
+			pk := vector.NewVec(types.T_int64.ToType(), mp)
 			for i := 0; i < rowsPerGoroutine; i++ {
 				isNull := (i % 5) == 0 // 20% NULLs
 				if isNull {
@@ -2028,7 +2105,7 @@ func TestConcurrentCheckPKDup_RealDupWithNulls(t *testing.T) {
 		go func() {
 			defer wg.Done()
 
-			pk := vector.NewVec(types.T_int64.ToType())
+			pk := vector.NewVec(types.T_int64.ToType(), mp)
 			// [1, NULL, 2, NULL, 1] — contains real dup (1 appears twice)
 			vector.AppendFixed(pk, int64(1), false, mp)
 			vector.AppendFixed(pk, int64(0), true, mp)
@@ -2058,7 +2135,7 @@ func TestDupVectorWithoutNulls_ConcurrentSafety(t *testing.T) {
 	mp := proc.Mp()
 
 	// Original vector with NULLs
-	orig := vector.NewVec(types.T_int64.ToType())
+	orig := vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(orig, int64(30), false, mp))
 	require.NoError(t, vector.AppendFixed(orig, int64(0), true, mp))
 	require.NoError(t, vector.AppendFixed(orig, int64(10), false, mp))
@@ -2224,6 +2301,7 @@ func newDumpableTxnForTest(t *testing.T) *Transaction {
 				tableName:    "tbl",
 				databaseName: "db",
 				bat:          newInt64BatchForTest(t, proc, []string{"pk"}, []int64{1, 2}),
+				attrs:        []string{"pk"},
 			},
 		},
 	}
@@ -2232,7 +2310,7 @@ func newDumpableTxnForTest(t *testing.T) *Transaction {
 		// are still owned by the workspace; release them here.
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	})
@@ -2341,13 +2419,14 @@ func TestIssue25557_DumpDeleteBatchReentrantGetTableDoesNotDeadlock(t *testing.T
 				tableName:    "tbl",
 				databaseName: "db",
 				bat:          newDeleteBatchForTest(t, proc, []int64{1, 2}),
+				attrs:        []string{objectio.PhysicalAddr_Attr, "pk"},
 			},
 		},
 	}
 	t.Cleanup(func() {
 		for i := range txn.writes {
 			if txn.writes[i].bat != nil {
-				txn.writes[i].bat.Clean(proc.Mp())
+				txn.writes[i].bat.Clean(txn.workspaceMP())
 			}
 		}
 	})

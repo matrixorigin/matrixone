@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -35,7 +36,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/stretchr/testify/require"
 )
 
@@ -73,7 +73,7 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 						b.Run(route, func(b *testing.B) {
 							mp := mpool.MustNewZero()
 							b.Cleanup(func() { mpool.DeleteMPool(mp) })
-							members := vector.NewVec(types.T_int32.ToType())
+							members := vector.NewVec(types.T_int32.ToType(), mp)
 							b.Cleanup(func() { members.Free(mp) })
 							if hits.count == membershipTopNBenchRows {
 								for row := 0; row < membershipTopNBenchRows; row++ {
@@ -99,11 +99,11 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 
 							output := batch.NewWithSize(len(fixture.columns))
 							for i, typ := range fixture.columnTypes {
-								output.Vecs[i] = vector.NewOffHeapVecWithType(typ)
+								output.Vecs[i] = vector.NewVec(typ, mp)
 							}
 							b.Cleanup(func() { output.Clean(mp) })
-							cacheVectors := containers.NewVectors(len(fixture.columns) + 1)
-							b.Cleanup(func() { cacheVectors.Free(mp) })
+							cacheBat := batch.NewWithVectors(len(fixture.columns) + 1)
+							b.Cleanup(func() { cacheBat.FreeColumns(mp) })
 							top := &objectio.IndexReaderTopOp{
 								ColPos: 1, Limit: 10, Typ: types.T_array_float32,
 								NumVec: types.ArrayToBytes([]float32{0, 0}), MetricType: metric.Metric_L2sqDistance,
@@ -115,7 +115,7 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 									fixture.ctx, &fixture.info, &membershipTopNBenchSource{},
 									fixture.columns, fixture.columnTypes, -1, timestamp.Timestamp{},
 									fixture.filterColumns, fixture.filterTypes, filter, top,
-									fileservice.Policy(0), "membership-topn-benchmark", output, cacheVectors, mp, fixture.fs,
+									fileservice.Policy(0), "membership-topn-benchmark", output, cacheBat, mp, fixture.fs,
 								)
 							}
 							// Warm both the persisted-column cache and real callback's reused offsets.
@@ -168,9 +168,9 @@ func BenchmarkConstructedMembershipBlockTopN(b *testing.B) {
 type membershipTopNBenchSource struct{ engine.DataSource }
 
 func (*membershipTopNBenchSource) ApplyTombstones(
-	_ context.Context, _ *objectio.Blockid, rows []int64, _ engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return rows, nil
+	_ context.Context, _ *objectio.Blockid, _ *bitmap.Bitmap, _ engine.TombstoneApplyPolicy,
+) error {
+	return nil
 }
 
 type membershipTopNBenchFixture struct {
@@ -214,7 +214,7 @@ func newMembershipTopNBenchFixture(b *testing.B, compound bool) membershipTopNBe
 	input := batch.NewWithSize(len(columnTypes))
 	defer input.Clean(mp)
 	for i, typ := range columnTypes {
-		input.Vecs[i] = vector.NewVec(typ)
+		input.Vecs[i] = vector.NewVec(typ, mp)
 	}
 	idPos := len(columnTypes) - 2
 	for row := 0; row < membershipTopNBenchRows; row++ {

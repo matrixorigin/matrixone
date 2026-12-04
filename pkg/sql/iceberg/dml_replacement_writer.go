@@ -30,6 +30,7 @@ import (
 )
 
 type DMLReplacementDataFilesRequest struct {
+	ParquetOptions      icebergwrite.ParquetOptions
 	TableLocation       string
 	Operation           dml.Operation
 	Base                dml.CommitBase
@@ -86,6 +87,7 @@ func WriteDMLReplacementDataFiles(ctx context.Context, req DMLReplacementDataFil
 		writerID += "-" + strconv.Itoa(req.FileSequence)
 	}
 	writer, err := icebergwrite.NewFanoutParquetDataWriter(ctx, icebergwrite.FanoutWriterConfig{
+		ParquetOptions:      req.ParquetOptions,
 		Schema:              req.Schema,
 		PartitionSpec:       req.PartitionSpec,
 		TableLocation:       tableLocation,
@@ -115,9 +117,19 @@ type bufferedDataFileOutputFactory struct {
 	Writer                dml.DeleteObjectWriter
 	MemoryBudget          *dmlMemoryBudget
 	RetainedMetadataBytes int64
+	// Only append enables settlement. Replacement retains copies in its rewrite actions.
+	metadataStructureBytes int64
 }
 
-const retainedDMLDataFileMetadataBytes int64 = 2048
+func (f bufferedDataFileOutputFactory) AvailableMemory() (int64, bool) {
+	return f.MemoryBudget.availableMemory()
+}
+
+const (
+	retainedDMLDataFileMetadataBytes      int64 = 2048
+	dmlDataFileMetadataStructurePerColumn int64 = 8 << 10
+	dmlDataFileMetadataCopies             int64 = 4
+)
 
 func (f bufferedDataFileOutputFactory) CreateDataFile(ctx context.Context, location string) (io.WriteCloser, error) {
 	if f.Writer == nil {
@@ -130,25 +142,30 @@ func (f bufferedDataFileOutputFactory) CreateDataFile(ctx context.Context, locat
 	if metadataBytes <= 0 {
 		metadataBytes = retainedDMLDataFileMetadataBytes
 	}
-	if err := f.MemoryBudget.reserve(ctx, metadataBytes); err != nil {
+	if f.metadataStructureBytes > 0 {
+		metadataBytes = saturatingDMLAdd(metadataBytes, api.SaturatingMemoryMul(dmlDataFileMetadataCopies, int64(len(location))))
+	}
+	if err := f.MemoryBudget.reserveRaw(metadataBytes); err != nil {
 		return nil, err
 	}
 	return &bufferedDataFileObject{
-		ctx:                 ctx,
-		location:            location,
-		writer:              f.Writer,
-		budget:              f.MemoryBudget,
-		metadataReservation: metadataBytes,
+		ctx:                    ctx,
+		location:               location,
+		writer:                 f.Writer,
+		budget:                 f.MemoryBudget,
+		metadataReservation:    metadataBytes,
+		metadataStructureBytes: f.metadataStructureBytes,
 	}, nil
 }
 
 func retainedDMLDataFileMetadataBytesForSchema(schema api.Schema, spec api.PartitionSpec) int64 {
-	// Each column may retain lower/upper bounds and several metric-map entries;
-	// the file list is cloned across fanout, coordinator and commit request. The
-	// writer caps each bound at 4 KiB, so 40 KiB per column covers those copies
-	// plus map/header overhead. This may be tightened if those handoffs become
-	// ownership transfers instead of defensive clones.
-	perColumn := int64(40 << 10)
+	// Each column may retain two 4 KiB bounds in each copy. The rest covers
+	// maps, file descriptors, growth of file slices and orphan bookkeeping.
+	worstCaseColumn := dmlDataFileMetadataStructurePerColumn + dmlDataFileMetadataCopies*2*(4<<10)
+	return dmlDataFileMetadataBytesForSchema(schema, spec, worstCaseColumn)
+}
+
+func dmlDataFileMetadataBytesForSchema(schema api.Schema, spec api.PartitionSpec, perColumn int64) int64 {
 	columns := int64(len(schema.Fields))
 	partitions := int64(len(spec.Fields))
 	return saturatingDMLAdd(retainedDMLDataFileMetadataBytes,
@@ -156,14 +173,58 @@ func retainedDMLDataFileMetadataBytesForSchema(schema api.Schema, spec api.Parti
 }
 
 type bufferedDataFileObject struct {
-	ctx                 context.Context
-	location            string
-	writer              dml.DeleteObjectWriter
-	data                []byte
-	budget              *dmlMemoryBudget
-	reserved            int64
-	metadataReservation int64
-	closed              bool
+	ctx                    context.Context
+	location               string
+	writer                 dml.DeleteObjectWriter
+	data                   []byte
+	budget                 *dmlMemoryBudget
+	reserved               int64
+	metadataReservation    int64
+	metadataStructureBytes int64
+	frozenMetadataBytes    int64
+	closed                 bool
+}
+
+func (o *bufferedDataFileObject) PrepareDataFile(file api.DataFile) error {
+	if o.metadataStructureBytes == 0 {
+		return nil
+	}
+	// Bound slices are copied by fanout.Close and AppendBuilder. Account for
+	// the frozen original, both copies and one additional copy.
+	dynamic := int64(len(file.FilePath))
+	dynamic = saturatingDMLAdd(dynamic, int64(len(file.FilePathRedacted)))
+	dynamic = saturatingDMLAdd(dynamic, int64(len(file.FilePathHash)))
+	for key, value := range file.Partition {
+		dynamic = saturatingDMLAdd(dynamic, int64(len(key)))
+		if text, ok := value.(string); ok {
+			dynamic = saturatingDMLAdd(dynamic, int64(len(text)))
+		}
+	}
+	for _, bounds := range []map[int][]byte{file.LowerBounds, file.UpperBounds} {
+		for _, bound := range bounds {
+			dynamic = saturatingDMLAdd(dynamic, int64(cap(bound)))
+		}
+	}
+	retained := saturatingDMLAdd(o.metadataStructureBytes, api.SaturatingMemoryMul(dmlDataFileMetadataCopies, dynamic))
+	// Keep the full creation reservation while publishing. Long partition
+	// values can exceed it even when the escaped path is short.
+	if retained > o.metadataReservation {
+		if err := o.budget.reserveRaw(retained - o.metadataReservation); err != nil {
+			return err
+		}
+		o.metadataReservation = retained
+	}
+	o.frozenMetadataBytes = retained
+	return nil
+}
+
+func (o *bufferedDataFileObject) DataFilePublished() {
+	if o.frozenMetadataBytes == 0 {
+		return
+	}
+	o.budget.release(o.metadataReservation - o.frozenMetadataBytes)
+	o.metadataReservation = o.frozenMetadataBytes
+	o.frozenMetadataBytes = 0
 }
 
 func (o *bufferedDataFileObject) Write(p []byte) (int, error) {
@@ -192,7 +253,7 @@ func (o *bufferedDataFileObject) Write(p []byte) (int, error) {
 		// Reserve the full new capacity first, then release the old capacity;
 		// accounting only the delta would understate the real growth peak by
 		// almost 2x for a geometrically growing buffer.
-		if err := o.budget.reserve(o.ctx, int64(nextCapacity)); err != nil {
+		if err := o.budget.reserveRaw(int64(nextCapacity)); err != nil {
 			return 0, err
 		}
 		next := make([]byte, len(o.data), nextCapacity)
@@ -221,7 +282,7 @@ func (o *bufferedDataFileObject) Close() error {
 	// the payload before returning. Reserve that second live copy explicitly;
 	// streaming ObjectWriter support can remove this conservative allowance.
 	copyBytes := int64(len(o.data))
-	if err := o.budget.reserve(o.ctx, copyBytes); err != nil {
+	if err := o.budget.reserveRaw(copyBytes); err != nil {
 		o.releaseBuffer()
 		return err
 	}
@@ -259,3 +320,4 @@ func (o *bufferedDataFileObject) releaseMetadataReservation() {
 }
 
 var _ icebergwrite.DataFileOutputAborter = (*bufferedDataFileObject)(nil)
+var _ icebergwrite.DataFileOutputMetadata = (*bufferedDataFileObject)(nil)

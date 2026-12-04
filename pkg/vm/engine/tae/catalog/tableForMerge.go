@@ -29,8 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -75,6 +74,7 @@ type MergeTable interface {
 	IterDataItem() iter.Seq[MergeDataItem]
 	IterTombstoneItem() iter.Seq[MergeTombstoneItem]
 	GetNameDesc() string
+	GetBlockMaxRows() uint32
 	ID() uint64
 	HasDropCommitted() bool
 
@@ -116,12 +116,12 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 }
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
-	bat := containers.BuildBatchWithPool(
-		[]string{objectio.TombstoneAttr_Rowid_Attr},
-		[]types.Type{types.T_Rowid.ToType()},
-		8192,
-		t.GetObjectData().GetRuntime().VectorPool.Transient,
+	bat, err := batch.NewBatchWithDeletesFromPool(
+		[]types.Type{types.T_Rowid.ToType()}, 8192, t.GetObjectData().GetRuntime().VectorPool.Transient,
 	)
+	if err != nil {
+		panic(err)
+	}
 	return bat, bat.Close
 }
 
@@ -130,7 +130,7 @@ func (t TNTombstoneItem) ForeachRowid(
 	reuseBatch any,
 	each func(rowid types.Rowid, isNull bool, rowIdx int) error,
 ) error {
-	bufferBatch := reuseBatch.(*containers.Batch)
+	bufferBatch := reuseBatch.(*batch.BatchWithDeletes)
 
 	obj := t.GetObjectData()
 	for blk := range t.BlockCnt() {
@@ -141,11 +141,11 @@ func (t TNTombstoneItem) ForeachRowid(
 			t.GetSchema(),
 			uint16(blk),
 			[]int{0}, // only the rowid column
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		); err != nil {
 			return err
 		}
-		err := containers.ForeachVector(bufferBatch.Vecs[0], each, nil)
+		err := vector.ForeachFixed(bufferBatch.Vecs[0], nil, each)
 		if err != nil {
 			return err
 		}
@@ -165,6 +165,15 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+// GetBlockMaxRows returns the configured data and tombstone block capacity.
+func (t TNMergeTable) GetBlockMaxRows() uint32 {
+	schema := t.GetLastestSchema(false)
+	if schema == nil || schema.Extra == nil {
+		return 0
+	}
+	return schema.Extra.BlockMaxRows
 }
 
 func (t TNMergeTable) IsSpecialBigTable() bool {
@@ -368,7 +377,7 @@ func LogInputTombstoneObjectAsync(
 			if err != nil {
 				continue
 			}
-			cnVec := vectors[0].GetDownstreamVector()
+			cnVec := vectors[0]
 			rids := vector.MustFixedColNoTypeCheck[types.Rowid](cnVec)
 			for j := range len(rids) {
 				rowids[*rids[j].BorrowObjectID()]++

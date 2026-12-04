@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -49,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -165,7 +165,7 @@ func TestInsertValuesSQLUdfAdmission(t *testing.T) {
 		ctx := &sqlUdfMockCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
 		stmt, err := mysql.ParseOne(ctx.GetContext(), text, 1)
 		require.NoError(t, err)
-		_, err = BuildPlan(ctx, stmt, false)
+		_, err = BuildPlan(ctx, stmt, false, nil)
 		stmt.Free()
 		require.NoError(t, err, text)
 	}
@@ -365,7 +365,7 @@ func TestBuildPrepareStringSyntaxErrorIsParseError(t *testing.T) {
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	stmt := tree.NewPrepareString("bad_stmt", "SELECT FROM")
 	defer stmt.Free()
-	_, err := buildPrepare(stmt, ctx)
+	_, err := buildPrepare(stmt, ctx, nil)
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError),
 		"expected 1064/42000 for inner syntax error, got: %v", err)
@@ -376,7 +376,7 @@ func TestBuildPrepareStringUsesSessionSQLMode(t *testing.T) {
 		MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t)),
 		sqlMode:             "PIPES_AS_CONCAT",
 	}
-	p, err := buildPrepare(tree.NewPrepareString("stmt_sql_mode", "select 'a'||'b'"), ctx)
+	p, err := buildPrepare(tree.NewPrepareString("stmt_sql_mode", "select 'a'||'b'"), ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, p.GetDcl().GetPrepare().GetPlan())
 }
@@ -394,7 +394,7 @@ func TestPreparePublicationUsesFrontendExecutionPlan(t *testing.T) {
 			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
-			p, err := buildPrepare(stmt, ctx)
+			p, err := buildPrepare(stmt, ctx, nil)
 			require.NoError(t, err)
 			prepared := p.GetDcl().GetPrepare()
 			require.NotNil(t, prepared.Plan)
@@ -419,7 +419,7 @@ func TestPreparePublicationLikeParameter(t *testing.T) {
 				stmt = tree.NewPrepareString("stmt", "show publications like ?")
 			}
 			defer stmt.Free()
-			p, err := buildPrepare(stmt, ctx)
+			p, err := buildPrepare(stmt, ctx, nil)
 			require.NoError(t, err)
 			prepared := p.GetDcl().GetPrepare()
 			require.Equal(t, []int32{int32(types.T_varchar)}, prepared.ParamTypes)
@@ -437,7 +437,7 @@ func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 		require.NoError(t, err)
 		defer stmts[0].Free()
 		stmts[0].(*tree.ShowPublications).Like.Right.(*tree.ParamExpr).Offset = 2
-		_, _, err = getPreparePlan(ctx, stmts[0])
+		_, _, err = getPreparePlan(ctx, stmts[0], nil)
 		require.ErrorContains(t, err, "requires one LIKE parameter")
 	})
 	for _, sql := range []string{
@@ -447,8 +447,96 @@ func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 		t.Run(sql, func(t *testing.T) {
 			stmt := tree.NewPrepareString("stmt", sql)
 			defer stmt.Free()
-			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)))
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
 			require.ErrorContains(t, err, "requires a string literal or parameter marker LIKE pattern")
+		})
+	}
+}
+
+func TestPrepareShowVariablesWhereParameter(t *testing.T) {
+	for _, binaryPrepare := range []bool{false, true} {
+		for _, tc := range []struct {
+			sql        string
+			ddlType    plan.DataDefinition_DdlType
+			paramTypes []int32
+		}{
+			{
+				"show variables where Variable_name = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = ? or Value = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar), int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show variables like 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show collation like 'utf8mb4_general_ci'",
+				plan.DataDefinition_SHOW_COLLATION,
+				nil,
+			},
+		} {
+			t.Run(fmt.Sprintf("binary=%t/%s", binaryPrepare, tc.sql), func(t *testing.T) {
+				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				var stmt tree.Prepare
+				if binaryPrepare {
+					parsed, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
+					require.NoError(t, err)
+					stmt = tree.NewPrepareStmt("stmt", parsed[0])
+				} else {
+					stmt = tree.NewPrepareString("stmt", tc.sql)
+				}
+				defer stmt.Free()
+				p, err := buildPrepare(stmt, ctx, nil)
+				require.NoError(t, err)
+				prepared := p.GetDcl().GetPrepare()
+				require.True(t, prepared.Plan.IsPrepare)
+				require.Equal(t, tc.ddlType, prepared.Plan.GetDdl().GetDdlType())
+				require.Nil(t, prepared.Plan.GetDdl().Query)
+				if tc.paramTypes == nil {
+					require.Empty(t, prepared.ParamTypes)
+				} else {
+					require.Equal(t, tc.paramTypes, prepared.ParamTypes)
+				}
+			})
+		}
+	}
+}
+
+func TestPrepareShowVariablesRejectsLikeMarker(t *testing.T) {
+	for _, sql := range []string{
+		"show variables like ?",
+		"show variables like concat('auto', ?)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW VARIABLES parameter markers are supported only in the WHERE clause")
+		})
+	}
+}
+
+func TestPrepareShowCollationRejectsMarkers(t *testing.T) {
+	for _, sql := range []string{
+		"show collation like ?",
+		"show collation where Id = ?",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW COLLATION filters do not support parameter markers")
 		})
 	}
 }
@@ -674,7 +762,7 @@ func TestBuildViewPersistsSessionSQLMode(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	p, err := BuildPlan(ctx, stmt, false)
+	p, err := BuildPlan(ctx, stmt, false, nil)
 	require.NoError(t, err)
 	viewDef := p.GetDdl().GetCreateView().GetTableDef().GetViewSql()
 	require.NotNil(t, viewDef)
@@ -699,7 +787,7 @@ func TestPerformRejectsNestedSelectIntoOutfile(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false)
+			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
 			require.ErrorContains(t, err, "PERFORM SELECT INTO OUTFILE")
 		})
 	}
@@ -718,7 +806,7 @@ func TestPerformAllowsNestedSelectWithoutOutfile(t *testing.T) {
 			require.NoError(t, err)
 			defer stmt.Free()
 
-			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false)
+			_, err = BuildPlan(NewMockCompilerContext(true, newPlanTestProcess(t)), stmt, false, nil)
 			require.NoError(t, err)
 		})
 	}
@@ -4056,7 +4144,36 @@ func requireModernClusterInsertPlan(
 
 	if wantAccountID != nil {
 		accountExpr := writeExpr("account_id")
-		require.True(t, exprContainsIntegerLiteral(accountExpr, *wantAccountID),
+		var containsAccountLiteral func(*plan.Expr, *plan.Node, int) bool
+		containsAccountLiteral = func(expr *plan.Expr, owner *plan.Node, depth int) bool {
+			if expr == nil || depth > len(query.Nodes) || exprContainsIntegerLiteral(expr, *wantAccountID) {
+				return expr != nil && exprContainsIntegerLiteral(expr, *wantAccountID)
+			}
+			if fn := expr.GetF(); fn != nil {
+				for _, arg := range fn.Args {
+					if containsAccountLiteral(arg, owner, depth+1) {
+						return true
+					}
+				}
+			}
+			if col := expr.GetCol(); col != nil {
+				if col.RelPos == 0 && len(owner.Children) == 1 {
+					child := query.Nodes[owner.Children[0]]
+					if col.ColPos >= 0 && int(col.ColPos) < len(child.ProjectList) {
+						return containsAccountLiteral(child.ProjectList[col.ColPos], child, depth+1)
+					}
+				}
+				for _, node := range query.Nodes {
+					for _, tag := range node.BindingTags {
+						if tag == col.RelPos && col.ColPos >= 0 && int(col.ColPos) < len(node.ProjectList) {
+							return containsAccountLiteral(node.ProjectList[col.ColPos], node, depth+1)
+						}
+					}
+				}
+			}
+			return false
+		}
+		require.True(t, containsAccountLiteral(accountExpr, rowImage, 0),
 			"account_id must remain in its target column position: %s", accountExpr.String())
 	}
 
@@ -4833,11 +4950,8 @@ func TestUpdatePgStyleFromDedupFKTablePicksWholeSourceRow(t *testing.T) {
 	}
 }
 
-// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 guards the new
-// bindUpdate path against the GEOMETRY32 partition-key crash: T_geometry32 has
-// no comparator in pkg/compare, so a row_number window partitioned on a
-// GEOMETRY32 target column would build a nil comparator and crash at runtime.
-// The dedup key must be row_id, never the geometry column.
+// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 checks that
+// the dedup key of UPDATE ... FROM is row_id, never the geometry column.
 func TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	geoTyp := plan.Type{Id: int32(types.T_geometry32)}
@@ -5250,37 +5364,29 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 }
 
-func TestDeleteSetNullMaintainsCompositeSecondaryIndexEntry(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
+func TestDeleteSetNullMaintainsSerializedSecondaryIndexEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		parts []string
+	}{
+		{name: "one declared column", parts: []string{"deptno", catalog.CreateAlias("empno")}},
+		{name: "two declared columns", parts: []string{"deptno", "ename", catalog.CreateAlias("empno")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
+			emp := mock.ctxt.tables["emp"]
+			require.Len(t, emp.Indexes, 2)
+			emp.Indexes = emp.Indexes[1:]
+			require.False(t, emp.Indexes[0].Unique)
+			emp.Indexes[0].Parts = tc.parts
 
-	emp := mock.ctxt.tables["emp"]
-	require.Len(t, emp.Indexes, 2)
-	emp.Indexes = emp.Indexes[1:]
-	require.False(t, emp.Indexes[0].Unique)
-	emp.Indexes[0].Parts = []string{"deptno", "ename", catalog.AliasPrefix + "empno"}
-
-	logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-	require.NoError(t, err)
-	query := logicPlan.GetQuery()
-	require.Equal(t, 1, countUpdateFkPlanNodes(query, plan.Node_PRE_INSERT_SK),
-		"a composite secondary index retains a row whose key has a NULL component")
-}
-
-func TestDeleteSetNullDropsSingleColumnSecondaryIndexEntry(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
-
-	emp := mock.ctxt.tables["emp"]
-	require.Len(t, emp.Indexes, 2)
-	emp.Indexes = emp.Indexes[1:]
-	require.False(t, emp.Indexes[0].Unique)
-	emp.Indexes[0].Parts = []string{"deptno", catalog.AliasPrefix + "empno"}
-
-	logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-	require.NoError(t, err)
-	require.Zero(t, countUpdateFkPlanNodes(logicPlan.GetQuery(), plan.Node_PRE_INSERT_SK),
-		"a single-column secondary index compacts the NULL replacement key")
+			logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
+			require.NoError(t, err)
+			require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), plan.Node_PRE_INSERT_SK),
+				"a serialized secondary key retains NULL parts")
+		})
+	}
 }
 
 func TestPreparedInsertForeignKeyPlansRemainSensitiveAcrossChecks(t *testing.T) {
@@ -6125,11 +6231,16 @@ func TestReplaceRewritesLegacyGeneratedColumnCast(t *testing.T) {
 	require.True(t, foundGeneratedAssignment)
 }
 
-func TestAssignmentCastRollingUpgradePlanGate(t *testing.T) {
+func TestAssignmentCastPlanProtocolSelection(t *testing.T) {
 	proc := newPlanTestProcess(t)
-
-	build := func(version int64) string {
-		setPlanTestGlobalVariable(t, proc.GetService(), moruntime.MOProtocolVersion, version)
+	for _, tc := range []struct {
+		version    int64
+		stringCast string
+	}{
+		{defines.MORPCVersion4, "cast_strict"},
+		{defines.MORPCVersion5, "cast_assign"},
+	} {
+		setPlanTestGlobalVariable(t, proc.GetService(), moruntime.MOProtocolVersion, tc.version)
 		mock := NewMockOptimizer(true, proc)
 		stmt, err := mysql.ParseOne(
 			t.Context(),
@@ -6140,18 +6251,26 @@ func TestAssignmentCastRollingUpgradePlanGate(t *testing.T) {
 		defer stmt.Free()
 		built, err := mock.Optimize(stmt)
 		require.NoError(t, err)
-		data, err := json.Marshal(built)
-		require.NoError(t, err)
-		return string(data)
+		var integerCasts, stringCasts []string
+		for _, node := range built.Nodes {
+			for _, project := range node.ProjectList {
+				walkPlanExpr(project, func(expr *plan.Expr) {
+					name := expr.GetF().GetFunc().GetObjName()
+					if !IsAssignmentCastFamilyName(name) {
+						return
+					}
+					switch types.T(expr.Typ.Id) {
+					case types.T_uint32:
+						integerCasts = append(integerCasts, name)
+					case types.T_varchar:
+						stringCasts = append(stringCasts, name)
+					}
+				})
+			}
+		}
+		require.Equal(t, []string{"cast_assign"}, integerCasts, "protocol %d", tc.version)
+		require.Equal(t, []string{tc.stringCast, tc.stringCast}, stringCasts, "protocol %d", tc.version)
 	}
-
-	mixedVersionPlan := build(defines.MORPCVersion4)
-	require.Contains(t, mixedVersionPlan, `"obj_name":"cast_strict"`)
-	require.NotContains(t, mixedVersionPlan, `"obj_name":"cast_assign"`)
-	require.NotContains(t, mixedVersionPlan, `"obj_name":"cast_ignore"`)
-
-	upgradedPlan := build(defines.MORPCVersion5)
-	require.Contains(t, upgradedPlan, `"obj_name":"cast_assign"`)
 }
 
 func addPositiveCheck(t *testing.T, mock *MockOptimizer, tableName, columnName string) {
@@ -6991,22 +7110,22 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 			}
 			return false
 		}
-		require.Len(t, query.Nodes[assertNodeID].Children, 1)
-		require.Equal(t, plan.Node_JOIN, query.Nodes[query.Nodes[assertNodeID].Children[0]].NodeType,
-			"ODKU CHECK must consume the per-action DEDUP UPDATE stream")
-		hasDedupUpdateBelowAssert := false
-		for nodeID, node := range query.Nodes {
+		foundDedupUpdate := false
+		for _, node := range query.Nodes {
 			if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-				node.OnDuplicateAction == plan.Node_UPDATE &&
-				containsNode(query.Nodes[assertNodeID].Children[0], int32(nodeID)) {
+				node.OnDuplicateAction == plan.Node_UPDATE {
+				require.Len(t, node.Children, 2)
+				require.True(t, containsNode(node.Children[1], assertNodeID),
+					"the offered CHECK must run before DEDUP consumes the input")
 				require.NotNil(t, node.DedupJoinCtx)
-				require.True(t, node.DedupJoinCtx.EmitActionRows)
-				hasDedupUpdateBelowAssert = true
+				require.Len(t, node.DedupJoinCtx.UpdateRowChecks, 1)
+				require.True(t, exprContainsFunction(node.DedupJoinCtx.UpdateRowChecks[0], "_check_constraint_assert"))
+				require.True(t, node.DedupJoinCtx.EmitActionRows, "the changed FK still requires action rows")
+				foundDedupUpdate = true
 				break
 			}
 		}
-		require.True(t, hasDedupUpdateBelowAssert,
-			"CHECK assertion must remain above every ordered DEDUP UPDATE action")
+		require.True(t, foundDedupUpdate)
 	})
 }
 
@@ -8434,7 +8553,7 @@ func TestReplaceParentSideFKUnsupportedSources(t *testing.T) {
 	preparedSQL := "REPLACE INTO replace_fk_p VALUES (?, 'x')"
 	stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), preparedSQL, 1)
 	require.NoError(t, err)
-	logicPlan, err := BuildPlan(mock.CurrentContext(), stmts[0], true)
+	logicPlan, err := BuildPlan(mock.CurrentContext(), stmts[0], true, nil)
 	require.NoError(t, err)
 	assertReplaceParentPlanMarker(t, logicPlan.GetQuery())
 
@@ -9920,7 +10039,7 @@ func TestOnlyFullGroupByMySQLAndMatrixOneNativeModes(t *testing.T) {
 			stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
 
-			_, err = BuildPlan(mock.CurrentContext(), stmts[0], false)
+			_, err = BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
 			if test.wantErr {
 				require.ErrorContains(t, err, "must appear in the GROUP BY clause")
 			} else {
@@ -10039,14 +10158,14 @@ func TestOnlyFullGroupByEnumColumnValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mock := NewMockOptimizer(false, newPlanTestProcess(t))
 			mock.ctxt.SetSqlModeOverride("ONLY_FULL_GROUP_BY")
-			_, tableDef, err := mock.ctxt.Resolve("constraint_test", "emp", nil)
+			_, tableDef, err := mock.ctxt.Resolve("constraint_test", "emp", nil, nil)
 			require.NoError(t, err)
 			tableDef.Cols[2].Typ.Id = int32(types.T_enum)
 			tableDef.Cols[2].Typ.Enumvalues = "clerk,manager"
 
 			stmts, err := mysql.Parse(mock.CurrentContext().GetContext(), test.sql, 1)
 			require.NoError(t, err)
-			_, err = BuildPlan(mock.CurrentContext(), stmts[0], false)
+			_, err = BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
 			if test.wantErr {
 				require.ErrorContains(t, err, "must appear in the GROUP BY clause")
 			} else {
@@ -10470,7 +10589,7 @@ func runOneStmt(opt Optimizer, t testing.TB, sql string) (*Plan, error) {
 	// planner tests and retaining every AST until the package test exits can
 	// exhaust the coverage runner's memory budget.
 	defer stmt.Free()
-	return BuildPlan(ctx, stmt, false)
+	return BuildPlan(ctx, stmt, false, nil)
 }
 
 func runTestShouldPass(opt Optimizer, t *testing.T, sqls []string, printJSON bool, toFile bool) {
@@ -10916,7 +11035,7 @@ func TestModernMultiTargetGeneratedColumns(t *testing.T) {
 	require.Equal(t, 1, multiUpdates)
 }
 
-func TestUpdateIgnoreChecksRepeatedPhysicalAliasesBeforeFinalRowMerge(t *testing.T) {
+func TestUpdateIgnoreChecksRepeatedPhysicalAliasesAtMergedCandidate(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	tests := []struct {
 		name string
@@ -10950,25 +11069,28 @@ func TestUpdateIgnoreChecksRepeatedPhysicalAliasesBeforeFinalRowMerge(t *testing
 			for nodeID, node := range query.Nodes {
 				if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
 					node.OnDuplicateAction == plan.Node_IGNORE {
+					require.NotNil(t, node.DedupJoinCtx)
+					require.NotNil(t, node.DedupJoinCtx.AuxiliaryRowIdCol,
+						"a repeated target must not retain a separate alias-local UNIQUE validator")
 					ignoreDedupIDs = append(ignoreDedupIDs, int32(nodeID))
 				}
 			}
-			require.NotEmpty(t, ignoreDedupIDs)
+			require.Len(t, ignoreDedupIDs, 1, "only one alias in this fixture mutates the UNIQUE key")
 
-			finalMergeAfterIgnore := false
+			arbitrationAfterMerge := false
 			for nodeID, node := range query.Nodes {
 				if node.NodeType != plan.Node_AGG {
 					continue
 				}
 				for _, dedupID := range ignoreDedupIDs {
-					if planNodeDependsOn(query, int32(nodeID), dedupID, make(map[int32]struct{})) {
-						finalMergeAfterIgnore = true
+					if planNodeDependsOn(query, dedupID, int32(nodeID), make(map[int32]struct{})) {
+						arbitrationAfterMerge = true
 						break
 					}
 				}
 			}
-			require.True(t, finalMergeAfterIgnore,
-				"repeated physical aliases must pass alias-level IGNORE checks before RowID merge")
+			require.True(t, arbitrationAfterMerge,
+				"UNIQUE arbitration must consume the merged physical candidate source")
 		})
 	}
 }
@@ -11111,15 +11233,80 @@ func TestExtensionPlansAreNotSupported(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), sql, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			p, err := BuildPlan(ctx, stmt, false)
+			p, err := BuildPlan(ctx, stmt, false, nil)
 			require.Nil(t, p)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 			require.ErrorContains(t, err, "extension statements are not supported in MatrixOne")
 			prepared := tree.NewPrepareString("unsupported_extension", sql)
 			defer prepared.Free()
-			p, err = buildPrepare(prepared, ctx)
+			p, err = buildPrepare(prepared, ctx, nil)
 			require.Nil(t, p)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 		})
 	}
+}
+
+// Only internal SQL may name the index of a CENTROIDX join, whose operator writes it.
+func TestCentroidxIndexParametersAreInternal(t *testing.T) {
+	mock := NewMockOptimizer(false, nil)
+	_, err := runOneStmt(mock, t, "SELECT N_NAME FROM NATION CENTROIDX('vector_l2_ops', '{}', '{\"ignored\":\"t\"}') JOIN REGION ON N_REGIONKEY = R_REGIONKEY")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+}
+
+func TestPreparedSetRetainsFoldedZeroScalarSources(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	p, err := runOneStmt(mock, t,
+		"prepare stmt1 from 'set @p = ?, @answer = 1 + (select cast(null as signed) + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1)'")
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.Len(t, prepared.ParamTypes, 1)
+	require.True(t, hasSubquery(prepared.Plan.GetDcl().GetSetVariables().Items[1].Value))
+	names := make([]string, 0, len(prepared.Schemas))
+	for _, schema := range prepared.Schemas {
+		names = append(names, schema.ObjName)
+	}
+	require.ElementsMatch(t, []string{"nation", "region"}, names)
+}
+
+func TestPreparedSetRetainsFoldedZeroScalarSourcesWithExists(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	p, err := runOneStmt(mock, t,
+		"prepare stmt1 from 'set @answer = case when exists(select 1 from nation) then (select cast(null as signed) + (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1) else 1 end'")
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.True(t, hasSubquery(prepared.Plan.GetDcl().GetSetVariables().Items[0].Value))
+	names := make([]string, 0, len(prepared.Schemas))
+	for _, schema := range prepared.Schemas {
+		names = append(names, schema.ObjName)
+	}
+	require.Contains(t, names, "region")
+}
+
+func TestPreparedSetRetainsFoldedZeroScalarSourcesAfterRebinding(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	p, err := runOneStmt(mock, t,
+		"prepare stmt1 from 'set @answer = ? + cast((select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n limit 1) as decimal(10,2))'")
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.Len(t, prepared.ParamTypes, 1)
+	require.True(t, hasSubquery(prepared.Plan.GetDcl().GetSetVariables().Items[0].Value))
+	names := make([]string, 0, len(prepared.Schemas))
+	for _, schema := range prepared.Schemas {
+		names = append(names, schema.ObjName)
+	}
+	require.ElementsMatch(t, []string{"nation", "region"}, names)
+}
+
+func TestPreparedSetRetainsRepeatedCaseSubquerySources(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	p, err := runOneStmt(mock, t,
+		"prepare stmt1 from 'set @answer = case (select (select n.n_nationkey from region r where r.r_regionkey > n.n_nationkey limit 0) from nation n where n.n_nationkey = ? limit 1) when 1 then 11 when 2 then 12 else 13 end'")
+	require.NoError(t, err)
+	prepared := p.GetDcl().GetPrepare()
+	require.Len(t, prepared.ParamTypes, 1)
+	names := make([]string, 0, len(prepared.Schemas))
+	for _, schema := range prepared.Schemas {
+		names = append(names, schema.ObjName)
+	}
+	require.ElementsMatch(t, []string{"nation", "region"}, names)
 }

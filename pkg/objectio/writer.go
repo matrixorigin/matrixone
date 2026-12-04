@@ -145,6 +145,17 @@ func arenaNextPow2(n int) int {
 // The buffer is retained across arena Reset() calls.  We round up to the next
 // power of 2 unless that capacity exceeds mpool's single-allocation limit.
 func (a *WriteArena) CompressBuf(minSize int) []byte {
+	buf, err := a.compressBufChecked(minSize)
+	if err != nil {
+		panic(err)
+	}
+	return buf
+}
+
+func (a *WriteArena) compressBufChecked(minSize int) ([]byte, error) {
+	if minSize < 0 {
+		return nil, moerr.NewInternalErrorNoCtx("negative compression buffer size")
+	}
 	if len(a.compressBuf) < minSize {
 		if a.compressBuf != nil {
 			arenaMPool.Free(a.compressBuf)
@@ -153,16 +164,16 @@ func (a *WriteArena) CompressBuf(minSize int) []byte {
 		var err error
 		a.compressBuf, err = arenaMPool.Alloc(arenaCompressBufSize(minSize), true)
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 	}
-	return a.compressBuf[:minSize]
+	return a.compressBuf[:minSize], nil
 }
 
 func arenaCompressBufSize(minSize int) int {
 	size := arenaNextPow2(minSize)
 	limit := mpool.MaxAllocationSize()
-	if int64(minSize) <= limit && int64(size) > limit {
+	if size <= 0 || (int64(minSize) <= limit && int64(size) > limit) {
 		return minSize
 	}
 	return size
@@ -256,7 +267,7 @@ func newObjectWriterSpecialV1(wt WriterType, fileName string, fs fileservice.Fil
 		fileName:      fileName,
 		name:          name,
 		object:        object,
-		buffer:        NewObjectBuffer(fileName),
+		buffer:        newObjectWriterBuffer(fileName),
 		blocks:        make([][]blockData, 2),
 		lastId:        0,
 		sortKeySeqnum: math.MaxUint16,
@@ -276,7 +287,7 @@ func newObjectWriterV1(name ObjectName, fs fileservice.FileService, schemaVersio
 		fileName:      fileName,
 		name:          name,
 		object:        object,
-		buffer:        NewObjectBuffer(fileName),
+		buffer:        newObjectWriterBuffer(fileName),
 		blocks:        make([][]blockData, 2),
 		lastId:        0,
 		sortKeySeqnum: math.MaxUint16,
@@ -352,7 +363,7 @@ func (w *objectWriterV1) Write(batch *batch.Batch) (BlockObject, error) {
 	if col := len(w.seqnums.Seqs); col == 0 {
 		w.seqnums.InitWithColCnt(len(batch.Vecs))
 	} else if col != len(batch.Vecs) {
-		panic(fmt.Sprintf("Unmatched Write Batch, expect %d, get %d, %v", col, len(batch.Vecs), batch.Attrs))
+		panic(fmt.Sprintf("Unmatched Write Batch, expect %d, get %d", col, len(batch.Vecs)))
 	}
 	block := NewBlock(w.seqnums)
 	if _, err := w.AddBlock(block, batch, w.seqnums); err != nil {
@@ -799,10 +810,31 @@ func (w *objectWriterV1) GetDataStats() ObjectStats {
 
 func (w *objectWriterV1) WriteWithCompress(offset uint32, buf []byte) (data []byte, extent Extent, err error) {
 	dataLen := len(buf)
+	if dataLen > math.MaxInt-dataLen/255-16 || uint64(dataLen) > math.MaxUint32 {
+		return nil, extent, moerr.NewInternalErrorNoCtx("compressed column exceeds supported size")
+	}
 	compressBlockBound := lz4.CompressBlockBound(dataLen)
+	// The unused arena tail can hold the whole compression bound. Compress
+	// directly there and commit only the bytes written, avoiding a temporary
+	// scratch allocation and copy. Aliased input must use the ordinary path.
+	if w.arena != nil && compressBlockBound <= len(w.arena.data)-w.arena.usedOffset {
+		out := w.arena.data[w.arena.usedOffset : w.arena.usedOffset+compressBlockBound]
+		if !compressionBuffersOverlap(buf, out) {
+			n, err := w.lz4c.CompressBlock(buf, out)
+			if err != nil {
+				return nil, extent, err
+			}
+			data = w.arena.Alloc(n)
+			extent = NewExtent(compress.Lz4, offset, uint32(n), uint32(dataLen))
+			return data, extent, nil
+		}
+	}
 	var compressBuf []byte
 	if w.arena != nil {
-		compressBuf = w.arena.CompressBuf(compressBlockBound)
+		compressBuf, err = w.arena.compressBufChecked(compressBlockBound)
+		if err != nil {
+			return nil, extent, err
+		}
 	} else {
 		if len(w.compressBuf) < compressBlockBound {
 			w.compressBuf = make([]byte, compressBlockBound)
@@ -845,11 +877,7 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		if i == 0 {
 			rows = vec.Length()
 		} else if rows != vec.Length() {
-			attr := "unknown"
-			if len(bat.Attrs) > i {
-				attr = bat.Attrs[i]
-			}
-			logutil.Debugf("%s unmatched length, expect %d, get %d", attr, rows, vec.Length())
+			logutil.Debugf("column %d unmatched length, expect %d, get %d", i, rows, vec.Length())
 		}
 		// Use the arena's serialization buffer when available so it is
 		// reused across write cycles (avoids a fresh bytes.Buffer growth
@@ -865,7 +893,24 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		if err != nil {
 			return 0, err
 		}
+		if plan.Size() > math.MaxInt-IOEntryHeaderSize {
+			return 0, moerr.NewInternalErrorNoCtx("serialized column exceeds supported size")
+		}
 		needed := plan.Size() + IOEntryHeaderSize
+		// A single row cannot use the chunk encoder. Reject a scratch
+		// allocation that mpool cannot satisfy before growing the full buffer.
+		if vec.Length() == 1 {
+			if needed > math.MaxInt-needed/255-16 {
+				return 0, moerr.NewInternalErrorNoCtx("compressed column exceeds supported size")
+			}
+			if w.arena != nil && int64(lz4.CompressBlockBound(needed)) > mpool.MaxAllocationSize() {
+				_, err := arenaMPool.Alloc(lz4.CompressBlockBound(needed), true)
+				return 0, err
+			}
+		}
+		if uint64(needed) > math.MaxUint32 {
+			return 0, moerr.NewInternalErrorNoCtx("serialized column exceeds supported size")
+		}
 		if w.arena != nil && needed > w.arena.serialPeak {
 			w.arena.serialPeak = needed
 		}
@@ -906,7 +951,7 @@ func (w *objectWriterV1) addBlock(blocks *[]blockData, blockMeta BlockObject, ba
 		block.data = append(block.data, data)
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setLocation(ext)
 		blockMeta.ColumnMeta(seqnums.Seqs[i]).setDataType(uint8(vec.GetType().Oid))
-		blockMeta.ColumnMeta(seqnums.Seqs[i]).SetNullCnt(uint32(vec.GetNulls().GetCardinality()))
+		blockMeta.ColumnMeta(seqnums.Seqs[i]).SetNullCnt(uint32(vec.GetNulls().Count()))
 		w.originSize += ext.OriginSize()
 	}
 	blockMeta.BlockHeader().SetRows(uint32(rows))

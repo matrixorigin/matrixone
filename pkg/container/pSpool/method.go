@@ -16,12 +16,15 @@ package pSpool
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"sync/atomic"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 // InitMyPipelineSpool return a simple pipeline spool for temporary plan.
 //
 // todo: use spool package after pipeline construct process is simple.
+//
+// The spool copies sent batches through mp; pass an accounted MPool view to
+// charge those copies to an allocation account.
 func InitMyPipelineSpool(mp *mpool.MPool, receiverCnt uint32) *PipelineSpool {
 	bl := getBufferLength(receiverCnt)
 
@@ -30,7 +33,7 @@ func InitMyPipelineSpool(mp *mpool.MPool, receiverCnt uint32) *PipelineSpool {
 		shardRefs:    nil,
 		doRefCheck:   make([]bool, bl),
 		rs:           newReceivers(receiverCnt, bl),
-		cache:        initCachedBatch(mp, bl),
+		cache:        newBatchCache(mp, bl),
 		csDoneSignal: make(chan struct{}, receiverCnt),
 		abortDone:    make(chan struct{}),
 	}
@@ -38,7 +41,7 @@ func InitMyPipelineSpool(mp *mpool.MPool, receiverCnt uint32) *PipelineSpool {
 	// if there is only one receiver, we have no need to do reference check because it's always
 	// only one user.
 	if receiverCnt > 1 {
-		ps2.shardRefs = make([]atomic.Int32, bl)
+		ps2.shardRefs = make([]refs.Count, bl)
 	}
 
 	ps2.freeShardPool = make(chan uint32, bl)

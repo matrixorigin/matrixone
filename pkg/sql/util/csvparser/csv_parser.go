@@ -51,6 +51,13 @@ type Field struct {
 	Val            string
 	IsNull         bool
 	HasStringQuote bool
+	// IsJSONNumber carries JSONLINE scalar provenance: the field's text came
+	// from an unquoted JSON NUMBER token of a JSONLINE record, not from raw
+	// CSV bytes or a quoted JSON string. Only the JSONLINE reader sets it and
+	// only value conversion reads it, to tell a numeric token from the same
+	// characters as text. The zero value (false) preserves the byte-string
+	// semantics everywhere else.
+	IsJSONNumber bool
 }
 
 type escapeFlavor uint8
@@ -118,7 +125,11 @@ type CSVConfig struct {
 
 // CSVParser is basically a copy of encoding/csv, but special-cased for MySQL-like input.
 type CSVParser struct {
-	cfg *CSVConfig
+	cfg                     *CSVConfig
+	preserveBOM             bool
+	workerChunkLimit        int
+	workerFast, workerPlain bool
+	workerEscapedNull       string
 
 	comma          []byte
 	quote          []byte
@@ -200,12 +211,21 @@ type CSVParser struct {
 	appendBuf *bytes.Buffer
 }
 
+// SetPreserveBOM preserves a BOM at the start of a continuation chunk.
+// Call after Reset and before Read.
+func (parser *CSVParser) SetPreserveBOM(preserve bool) { parser.preserveBOM = preserve }
+
 // Reset re-points the parser at a new input stream and clears all buffered
 // stream state (buf/pos and scratch buffers), so one parser —
 // and its large block buffer — can be reused across many small independent
 // inputs with no possibility of cross-input bleed. Configuration and the
 // per-record scratch space are kept.
 func (parser *CSVParser) Reset(reader io.Reader) {
+	parser.preserveBOM = false
+	if parser.workerChunkLimit != 0 {
+		clear(parser.LastRow[:cap(parser.LastRow)])
+		parser.LastRow = parser.LastRow[:0]
+	}
 	parser.reader = reader
 	parser.buf = nil
 	parser.pos = 0
@@ -303,6 +323,11 @@ func NewCSVParser(
 	}, nil
 }
 func (parser *CSVParser) Read(lastRow []Field) (row []Field, err error) {
+	if parser.workerPlain {
+		if row, handled, err := parser.readPlainWorkerRow(lastRow); handled {
+			return row, err
+		}
+	}
 	row, err = parser.readRow(lastRow)
 	return row, err
 }
@@ -389,7 +414,7 @@ func (parser *CSVParser) decodeField(content string, i int) (string, bool, error
 func (parser *CSVParser) unescapeString(content string, quoted bool) (unescaped string, isNull bool, err error) {
 	unescaped = content
 	// Convert the input from another charset to utf8mb4 before we return the string.
-	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+	if parser.escFlavor == escapeFlavorMySQLWithNull && parser.isEscapedNull(unescaped) {
 		return content, true, nil
 	}
 	if parser.cfg.FieldsEnclosedBy != "" && !quoted && unescaped == "NULL" {
@@ -404,7 +429,7 @@ func (parser *CSVParser) unescapeString(content string, quoted bool) (unescaped 
 		isNull = !parser.cfg.NotNull &&
 			slices.Contains(parser.cfg.Null, unescaped)
 		// avoid \\N becomes NULL
-		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+		if parser.escFlavor == escapeFlavorMySQLWithNull && parser.isEscapedNull(unescaped) {
 			isNull = false
 		}
 	}
@@ -604,6 +629,11 @@ func (parser *CSVParser) maxRecordSize() int64 {
 	return int64(config.LargestEntryLimit)
 }
 
+// MaxRecordSize returns the effective per-record size limit.
+func (parser *CSVParser) MaxRecordSize() int64 {
+	return parser.maxRecordSize()
+}
+
 // recordSizeLimitError reports a record whose accumulated raw content passed
 // the parser's single-record bound. It is deliberately NOT a syntax error
 // (see IsSyntaxError): tolerant loading must fail loudly rather than skip an
@@ -640,15 +670,14 @@ func (parser *CSVParser) chargeFolded(n int) error {
 }
 
 // appendToRecord appends content to the record buffer under the single-record
-// size bound. Every recordBuffer growth goes through it so the bound covers a
-// whole record identically whether content arrives as one readUntil fragment,
-// an escaped token pair, or a quote byte.
+// size bound. The scanner enforces the same bound for direct fragment appends;
+// this method covers escaped token pairs and quote bytes.
 func (parser *CSVParser) appendToRecord(content []byte) error {
 	newSize := parser.recordWeight() + int64(len(content))
 	if newSize > parser.maxRecordSize() {
 		return parser.recordSizeLimitError(newSize)
 	}
-	parser.recordBuffer = append(parser.recordBuffer, content...)
+	parser.recordBuffer = parser.appendWorkerBytes(parser.recordBuffer, content)
 	return nil
 }
 
@@ -660,6 +689,8 @@ func (parser *CSVParser) sealField(quoted bool) error {
 	if newSize := parser.recordWeight() + 1; newSize > parser.maxRecordSize() {
 		return parser.recordSizeLimitError(newSize)
 	}
+	parser.fieldIndexes = growWorkerSlice(parser.fieldIndexes, len(parser.fieldIndexes)+1, parser.workerChunkLimit)
+	parser.fieldIsQuoted = growWorkerSlice(parser.fieldIsQuoted, len(parser.fieldIsQuoted)+1, parser.workerChunkLimit)
 	parser.fieldIndexes = append(parser.fieldIndexes, len(parser.recordBuffer))
 	parser.fieldIsQuoted = append(parser.fieldIsQuoted, quoted)
 	return nil
@@ -674,50 +705,51 @@ func (parser *CSVParser) appendCSVTokenToRecordBuffer(token csvToken) error {
 	return parser.appendToRecord([]byte{byte(token)})
 }
 
-// readUntil reads the buffer until any character from the `chars` set is found.
-// that character is excluded from the final buffer.
-func (parser *CSVParser) readUntil(chars *byteSet) ([]byte, byte, error) {
+// readUntil appends bytes up to the next character in chars to dst, excluding
+// that character. weight is the accumulated record weight before this append.
+// Appending directly to the caller-owned buffer avoids a temporary whole-field
+// allocation when a field spans read blocks. The boolean reports nonempty
+// content even when its append is rejected, preserving syntax-error precedence.
+func (parser *CSVParser) readUntil(chars *byteSet, dst []byte, weight int64) ([]byte, byte, bool, error) {
+	// Most fields fit in the current read block. Keep this path independent of
+	// the multi-block accumulator and its progress accounting.
 	index := IndexAnyByte(parser.buf, chars)
 	if index >= 0 {
-		ret := parser.buf[:index]
-		parser.lineNo += int64(bytes.Count(ret, newlineByte))
+		if size := weight + int64(index); size > parser.maxRecordSize() {
+			return dst, 0, index > 0, parser.recordSizeLimitError(size)
+		}
+		content := parser.buf[:index]
+		dst = parser.appendWorkerBytes(dst, content)
+		parser.lineNo += int64(bytes.Count(content, newlineByte))
 		parser.buf = parser.buf[index:]
 		parser.pos += int64(index)
-		return ret, parser.buf[0], nil
+		return dst, parser.buf[0], index > 0, nil
 	}
-
-	// not found in parser.buf, need allocate and loop.
-	var buf []byte
+	start := len(dst)
 	for {
-		// Every byte of parser.buf is drained into buf here, so this is where
-		// its newlines are consumed. Counting only the final block's prefix
-		// below would lose the newlines of every block drained before it,
-		// which is what a quoted field spanning more than one read block does.
-		parser.lineNo += int64(bytes.Count(parser.buf, newlineByte))
-		buf = append(buf, parser.buf...)
-		// The returned fragment is folded into the current record by the
-		// caller, so bound fragment + accumulated record weight together: this
-		// fails fast on runaway input without waiting for the fold-in, and the
-		// bound stays identical regardless of how the row was fragmented.
-		if buffered := parser.recordWeight() + int64(len(buf)); buffered > parser.maxRecordSize() {
-			return buf, 0, parser.recordSizeLimitError(buffered)
+		found := index >= 0
+		if !found {
+			index = len(parser.buf)
 		}
-		parser.buf = nil
+		if size := weight + int64(len(dst)-start) + int64(index); size > parser.maxRecordSize() {
+			return dst, 0, len(dst) > start || index > 0, parser.recordSizeLimitError(size)
+		}
+		content := parser.buf[:index]
+		dst = parser.appendWorkerBytes(dst, content)
+		parser.lineNo += int64(bytes.Count(content, newlineByte))
+		parser.buf = parser.buf[index:]
+		if found {
+			parser.pos += int64(len(dst) - start)
+			return dst, parser.buf[0], len(dst) > start, nil
+		}
 		if err := parser.readBlock(); err != nil || len(parser.buf) == 0 {
 			if err == nil {
 				err = io.EOF
 			}
-			parser.pos += int64(len(buf))
-			return buf, 0, err
+			parser.pos += int64(len(dst) - start)
+			return dst, 0, len(dst) > start, err
 		}
-		index := IndexAnyByte(parser.buf, chars)
-		if index >= 0 {
-			parser.lineNo += int64(bytes.Count(parser.buf[:index], newlineByte))
-			buf = append(buf, parser.buf[:index]...)
-			parser.buf = parser.buf[index:]
-			parser.pos += int64(len(buf))
-			return buf, parser.buf[0], nil
-		}
+		index = IndexAnyByte(parser.buf, chars)
 	}
 }
 
@@ -796,15 +828,16 @@ outside:
 			parser.lineNo = oldLineNo + int64(bytes.Count(consumed, newlineByte))
 		}
 
-		content, firstByte, err := parser.readUntil(&parser.unquoteByteSet)
+		var hasContent bool
+		var firstByte byte
+		var err error
+		parser.recordBuffer, firstByte, hasContent, err = parser.readUntil(
+			&parser.unquoteByteSet, parser.recordBuffer, parser.recordWeight())
 
-		if len(content) > 0 {
+		if hasContent {
 			isEmptyLine = false
 			if prevToken == csvTokenDelimiter {
 				return errUnexpectedQuoteField
-			}
-			if err := parser.appendToRecord(content); err != nil {
-				return err
 			}
 			prevToken = csvTokenAnyUnquoted
 		}
@@ -928,12 +961,13 @@ outside:
 func (parser *CSVParser) readQuotedField() (bool, error) {
 	for {
 		prevPos := parser.pos
-		content, terminator, err := parser.readUntil(&parser.quoteByteSet)
+		start := len(parser.recordBuffer)
+		var terminator byte
+		var err error
+		parser.recordBuffer, terminator, _, err = parser.readUntil(
+			&parser.quoteByteSet, parser.recordBuffer, parser.recordWeight())
 		if err != nil {
 			if err == io.EOF && parser.cfg.AllowUnterminatedEnclosureAtEOF {
-				if err := parser.appendToRecord(content); err != nil {
-					return false, err
-				}
 				return true, nil
 			}
 			if err == io.EOF {
@@ -942,12 +976,9 @@ func (parser *CSVParser) readQuotedField() (bool, error) {
 				// use the `pos` again, so it's safe to modify it here.
 				parser.pos = prevPos - 1
 				// set buf to parser.buf in order to print err log
-				parser.buf = content
+				parser.buf = parser.recordBuffer[start:]
 				err = parser.replaceEOF(err, errUnterminatedQuotedField)
 			}
-			return false, err
-		}
-		if err := parser.appendToRecord(content); err != nil {
 			return false, err
 		}
 		parser.skipBytes(1)
@@ -1056,14 +1087,9 @@ func (parser *CSVParser) readColumns() error {
 func (parser *CSVParser) readUntilTerminator() ([]byte, int64, error) {
 	var ret []byte
 	for {
-		content, firstByte, err := parser.readUntil(&parser.newLineByteSet)
-		ret = append(ret, content...)
-		// Skipped content (comment lines, LINES STARTING BY lookahead) records
-		// nothing in recordBuffer, so the readUntil bound alone cannot see a
-		// terminator spanning many fragments; bound the accumulation here too.
-		if int64(len(ret)) > parser.maxRecordSize() {
-			return ret, parser.pos, parser.recordSizeLimitError(int64(len(ret)))
-		}
+		var firstByte byte
+		var err error
+		ret, firstByte, _, err = parser.readUntil(&parser.newLineByteSet, ret, int64(len(ret)))
 		if err != nil {
 			return ret, parser.pos, err
 		}
@@ -1090,7 +1116,7 @@ func (parser *CSVParser) readBlock() error {
 	case errors.Is(err, io.ErrUnexpectedEOF), err == io.EOF, err == nil:
 
 		blockData := parser.blockBuf[:n]
-		if parser.pos == 0 {
+		if parser.pos == 0 && !parser.preserveBOM {
 			bomCleanedData := bom.Clean(blockData)
 			parser.pos += int64(n - len(bomCleanedData))
 			blockData = bomCleanedData

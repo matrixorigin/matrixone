@@ -17,7 +17,6 @@ package mem
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"math"
 	"sync"
 	"time"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/storage"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // NewSetTxnRequest returns a kv set txn request

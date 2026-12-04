@@ -16,18 +16,16 @@ package vectorindex
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"hash/crc32"
-	"reflect"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
 
@@ -151,6 +149,7 @@ func ValidDistributionMode(val string) bool {
 // HNSW have two secondary index tables, metadata and index storage.  For new vector index algorithm that share the same secondary tables,
 // can use the same IndexTableConfig struct
 type IndexTableConfig struct {
+	SourceTableID uint64 `json:"source_table_id,omitempty"`
 	DbName        string `json:"db"`
 	SrcTable      string `json:"src"`
 	MetadataTable string `json:"metadata"`
@@ -168,9 +167,11 @@ type IndexTableConfig struct {
 
 	// IVF related
 	EntriesTable       string   `json:"entries"`
+	CountFromBuildTxn  bool     `json:"count_from_build_txn,omitempty"`
 	DataSize           int64    `json:"datasize"`
 	Nprobe             uint     `json:"nprobe"`
 	PKeyType           int32    `json:"pktype"`
+	PKeyEnum           string   `json:"pkenum,omitempty"`
 	KeyPartType        int32    `json:"parttype"`
 	KeyPartWidth       int32    `json:"partwidth,omitempty"`
 	KmeansTrainPercent float64  `json:"kmeans_train_percent"`
@@ -511,37 +512,16 @@ func (h *VectorIndexCdc[T]) Delete(key int64) {
 // vectorIndexCdcFields is VectorIndexCdc without its methods, decoded by UnmarshalJSON.
 type vectorIndexCdcFields[T types.ArrayElement] VectorIndexCdc[T]
 
-// floatElements reports whether T is float32 or float64, whose vectors a batch encodes and
-// decodes with encoding/json.
-func floatElements[T types.ArrayElement]() bool {
-	k := reflect.TypeFor[T]().Kind()
-	return k == reflect.Float32 || k == reflect.Float64
-}
-
-// UnmarshalJSON decodes a batch from ToJson: float vectors with encoding/json, other element
-// types (integers) with sonic.
+// UnmarshalJSON decodes a batch from ToJson. A float32 element must be rounded once from
+// its text (7.038531e-26 must not read as the next float32), and -0 must stay -0, so a
+// synced vector equals the stored one.
 func (h *VectorIndexCdc[T]) UnmarshalJSON(data []byte) error {
-	if floatElements[T]() {
-		// Not sonic: its native decoder rounds float32 twice (text -> float64 -> float32),
-		// unfixed upstream in every release (bytedance/sonic#884), so a synced vector would
-		// differ from the stored one (7.038531e-26 reads as the next float32), and it reads
-		// -0 as 0. encoding/json parses each value with strconv.ParseFloat(text, bits), a
-		// single rounding.
-		return json.Unmarshal(data, (*vectorIndexCdcFields[T])(h))
-	}
-	return sonic.Unmarshal(data, (*vectorIndexCdcFields[T])(h))
+	return json.Unmarshal(data, (*vectorIndexCdcFields[T])(h))
 }
 
-// ToJson encodes the batch: float vectors with encoding/json, which writes -0 as -0 where
-// sonic on arm64 writes 0, other element types with sonic.
+// ToJson encodes the batch.
 func (h *VectorIndexCdc[T]) ToJson() (string, error) {
-	var b []byte
-	var err error
-	if floatElements[T]() {
-		b, err = json.Marshal((*vectorIndexCdcFields[T])(h))
-	} else {
-		b, err = sonic.Marshal(h)
-	}
+	b, err := json.Marshal((*vectorIndexCdcFields[T])(h))
 	if err != nil {
 		return "", err
 	}

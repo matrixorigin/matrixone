@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -30,6 +31,10 @@ import (
 )
 
 type ParamValue struct {
+	// Value is the parameter's value: a native Go value for integer, float
+	// and Boolean parameters; for a COM_STMT DECIMAL, the bounded canonical
+	// lexeme the protocol scanner produced (the raw packet spelling is
+	// decoded once and never kept); otherwise its text.
 	Value any
 	IsBin bool
 	// IsBinaryString is the legacy binary-domain metadata retained for
@@ -39,7 +44,6 @@ type ParamValue struct {
 	// It is intentionally separate from IsBin: a VAR_STRING parameter is a
 	// binary-protocol value without being a binary string literal.
 	IsBinaryProtocol bool
-	PrepareParamKind vector.PrepareParamKind
 	// SourceType is the logical type of a SQL EXECUTE USING user variable. It
 	// is deliberately separate from RuntimeType: SQL parameters are transported
 	// through a text vector. Selected functions with runtime-domain-sensitive
@@ -69,10 +73,6 @@ type ParamValue struct {
 	// domain for lexemes whose only excess digits are removable trailing zeroes.
 	DirectResultType    types.Type
 	HasDirectResultType bool
-	// MaterializedValue is a bounded canonical DECIMAL lexeme produced by the
-	// protocol scanner. Typed literal construction uses it instead of reparsing
-	// the potentially max-packet-sized raw Value.
-	MaterializedValue string
 	// RetainParamRef records that a specialized query plan will be cached and
 	// therefore must retain this parameter as runtime provenance even when the
 	// parameter itself is unrelated to numeric-prefix specialization.
@@ -128,6 +128,37 @@ func (opts Options) WithTxn(txnOp client.TxnOperator) Options {
 func (opts Options) WithDatabase(database string) Options {
 	opts.database = database
 	return opts
+}
+
+// WithIndexMaintenanceSpec supplies provenance for exactly one generated TVF
+// statement. It must not be applied to a transaction's arbitrary SQL.
+func (opts Options) WithIndexMaintenanceSpec(spec *IndexMaintenanceSpec) Options {
+	opts.indexMaintenanceSpec = spec.Clone()
+	return opts
+}
+
+func (opts Options) IndexMaintenanceSpec() *IndexMaintenanceSpec {
+	return opts.indexMaintenanceSpec.Clone()
+}
+
+func (opts Options) WithIndexMaintenanceValidator(validator IndexMaintenanceValidator) Options {
+	opts.indexMaintenanceValidator = validator
+	return opts
+}
+
+func (opts Options) IndexMaintenanceValidator() IndexMaintenanceValidator {
+	return opts.indexMaintenanceValidator
+}
+
+// WithIndexRelationPolicy restricts resolution of every statement in this
+// invocation, including statements executed by an ExecTxn callback.
+func (opts Options) WithIndexRelationPolicy(policy *IndexRelationPolicy) Options {
+	opts.indexRelationPolicy = policy.Clone()
+	return opts
+}
+
+func (opts Options) IndexRelationPolicy() *IndexRelationPolicy {
+	return opts.indexRelationPolicy.Clone()
 }
 
 // WithAccountID execute sql in account
@@ -303,6 +334,14 @@ func (opts StatementOption) SessionIdentity() (accountName, roleName string) {
 	return opts.accountName, opts.roleName
 }
 
+// WithSessionUser propagates the authenticated user name to child SQL.
+func (opts StatementOption) WithSessionUser(userName string) StatementOption {
+	opts.userName = userName
+	return opts
+}
+
+func (opts StatementOption) SessionUser() string { return opts.userName }
+
 func (opts StatementOption) WithUserID(userID uint32) StatementOption {
 	opts.userId = userID
 	return opts
@@ -391,6 +430,14 @@ func (opts Options) WithUserTxn() Options {
 
 func (opts Options) ExtraTxnOptions() []client.TxnOption {
 	return opts.txnOpts
+}
+
+// WithAuthorizationSnapshot borrows a live statement admission for an
+// independent read-only SI transaction. ExecTxn retains transaction cleanup;
+// the statement owner, not the executor, ends the admission.
+func (opts Options) WithAuthorizationSnapshot(admission *client.SnapshotAdmission) Options {
+	opts.txnOpts = append(opts.txnOpts, client.WithAuthorizationSnapshot(admission))
+	return opts
 }
 
 // WithTxnIsolation overrides the runtime default for a newly created
@@ -560,7 +607,7 @@ func (opts StatementOption) Params(
 			areaSize += len(value)
 		}
 	}
-	vec := vector.NewVec(types.T_varchar.ToType())
+	vec := vector.NewVec(types.T_varchar.ToType(), mp)
 	if err := vec.PreExtendWithArea(len(opts.params), areaSize, mp); err != nil {
 		vec.Free(mp)
 		return nil, err
@@ -658,6 +705,16 @@ func (opts StatementOption) KeepAutoIncrement() uint64 {
 func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
 	opts.keepAutoIncrement = keep
 	return opts
+}
+
+// WithReplacementTable identifies the existing table an internal DDL statement is rebuilding.
+func (opts StatementOption) WithReplacementTable(table defines.TableIdentity) StatementOption {
+	opts.replacementTable = table
+	return opts
+}
+
+func (opts StatementOption) ReplacementTable() defines.TableIdentity {
+	return opts.replacementTable
 }
 
 func (opts StatementOption) KeepLogicalId() uint64 {

@@ -27,6 +27,8 @@ const (
 	boundExpressionNormalized boundExpressionProjection = iota
 	boundExpressionHistorical
 	boundExpressionLegacyOrigin
+	boundExpressionCatalogColumnScope
+	boundExpressionPreviousMainRegistry
 )
 
 // sameProjectedBoundExpression compares read-only views instead of cloning whole
@@ -41,15 +43,26 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 	// allocation-free comparison when neither policy would change this node.
 	if !boundExpressionHasProjectedChildren(a) && !boundExpressionHasProjectedChildren(b) &&
 		!boundExpressionTypeNeedsNormalization(a.Typ) && !boundExpressionTypeNeedsNormalization(b.Typ) &&
-		!boundExpressionNeedsHistoricalProjection(a, b, projection) {
+		!boundExpressionNeedsHistoricalProjection(a, b, projection) &&
+		(projection != boundExpressionPreviousMainRegistry || b.GetF() == nil) &&
+		(projection != boundExpressionCatalogColumnScope || a.Typ.NotNullable == b.Typ.NotNullable) {
 		return proto.Equal(a, b)
 	}
 	left, right := *a, *b
-	if projection != boundExpressionNormalized {
+	switch projection {
+	case boundExpressionCatalogColumnScope:
+		// Only compare independently rebound CREATE and catalog trees
+		// under this projection. Differences in structure or other type
+		// fields still make the SQL-only archive ambiguous.
+		left.Typ.Table, right.Typ.Table = "", ""
+		left.Typ.NotNullable, right.Typ.NotNullable = false, false
+	case boundExpressionHistorical, boundExpressionLegacyOrigin:
 		omitHistoricalFloatCoercibility(&left, &right)
+		fallthrough
+	default:
+		normalizeBoundExpressionType(&left.Typ)
+		normalizeBoundExpressionType(&right.Typ)
 	}
-	normalizeBoundExpressionType(&left.Typ)
-	normalizeBoundExpressionType(&right.Typ)
 	var leftChildren, rightChildren []*planpb.Expr
 	childProjection := projection
 	switch x := a.Expr.(type) {
@@ -58,6 +71,15 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 		if ok && x != nil && y != nil && x.F != nil && y.F != nil {
 			lf, rf := *x.F, *y.F
 			leftChildren, rightChildren = lf.Args, rf.Args
+			if projection == boundExpressionPreviousMainRegistry && rf.Func != nil && rf.RoutineCall == nil {
+				// Project only the independently SQL-bound candidate. Protobuf
+				// equality still checks the name, operands, and every other field.
+				if id := previousMainCallID(rf.Func.Obj, rf.Args); id != rf.Func.Obj {
+					ref := *rf.Func
+					ref.Obj = id
+					rf.Func = &ref
+				}
+			}
 			lf.Args, rf.Args = nil, nil
 			if projection == boundExpressionLegacyOrigin {
 				// The old marker recovery did not descend through a missing Func.
@@ -125,7 +147,7 @@ func boundExpressionTypeNeedsNormalization(typ planpb.Type) bool {
 }
 
 func boundExpressionNeedsHistoricalProjection(a, b *planpb.Expr, projection boundExpressionProjection) bool {
-	if projection == boundExpressionNormalized {
+	if projection != boundExpressionHistorical && projection != boundExpressionLegacyOrigin {
 		return false
 	}
 	candidate := *b

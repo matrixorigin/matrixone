@@ -28,6 +28,40 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
+// Count incoming edges across live steps. A shared parent is visited once,
+// so its uniquely owned children stay distinguishable from shared inputs.
+func (builder *QueryBuilder) nodeUseCounts(roots []int32) map[int32]int {
+	uses := make(map[int32]int)
+	var count func(int32)
+	count = func(id int32) {
+		uses[id]++
+		if uses[id] == 1 {
+			for _, child := range builder.qry.Nodes[id].Children {
+				count(child)
+			}
+		}
+	}
+	for _, root := range roots {
+		count(root)
+	}
+	return uses
+}
+
+// Compute ownership once, only if a rewrite needs to change an input's demand.
+func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool {
+	var uses map[int32]int
+	return func(id int32) bool {
+		if uses == nil {
+			roots := builder.qry.Steps
+			if len(roots) == 0 {
+				roots = []int32{rootID}
+			}
+			uses = builder.nodeUseCounts(roots)
+		}
+		return uses[id] == 1
+	}
+}
+
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
 
@@ -247,7 +281,10 @@ func (builder *QueryBuilder) canRemoveProject(parentType plan.Node_NodeType, nod
 		// residual and enumerate every duplicate-key match.
 		return false
 	}
-	if node.NodeType != plan.Node_PROJECT || node.Limit != nil || node.Offset != nil {
+	if _, protected := builder.materializedDMLProjects[node.NodeId]; protected {
+		return false
+	}
+	if node.NodeType != plan.Node_PROJECT || node.Limit != nil || node.Offset != nil || node.ValuesWarningRow() != 0 {
 		return false
 	}
 	if _, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
@@ -592,6 +629,7 @@ func (builder *QueryBuilder) swapJoinChildren(nodeID int32) {
 			node.JoinType = plan.Node_RIGHT
 		}
 	}
+	builder.normalizeForcedJoinProbeSide(nodeID)
 }
 
 func (builder *QueryBuilder) remapHavingClause(
@@ -882,11 +920,15 @@ END:
 }
 
 func dedupJoinMetadataCols(ctx *plan.DedupJoinCtx) []*plan.ColRef {
-	cols := make([]*plan.ColRef, 0, 7+len(ctx.ForeignKeyChecks))
+	cols := make([]*plan.ColRef, 0, 8+len(ctx.ForeignKeyChecks))
 	cols = append(cols, ctx.AffectedRowsCol, ctx.PhysicalChangedRowsCol, ctx.ActionFinalCol)
 	cols = append(cols, ctx.OdkuTargetAutoIncrementCol, ctx.OdkuGeneratedCol, ctx.OdkuOrdinalCol, ctx.OdkuGeneratedAutoIncrementCol)
+	cols = append(cols, ctx.AuxiliaryRowIdCol)
 	for i := range ctx.ForeignKeyChecks {
 		cols = append(cols, ctx.ForeignKeyChecks[i].EligibilityCol)
+		for j := range ctx.ForeignKeyChecks[i].OfferedCols {
+			cols = append(cols, &ctx.ForeignKeyChecks[i].OfferedCols[j])
+		}
 	}
 	return cols
 }
@@ -1879,7 +1921,7 @@ func comparisonEvaluationIsTotal(functionID int32, left, right plan.Type) bool {
 	}
 
 	switch leftID {
-	case types.T_bool,
+	case types.T_bool, types.T_bit,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_float32, types.T_float64,
@@ -1893,11 +1935,6 @@ func comparisonEvaluationIsTotal(functionID int32, left, right plan.Type) bool {
 		types.T_array_int8, types.T_array_uint8,
 		types.T_year:
 		return true
-	case types.T_bit:
-		// notEqualFn currently routes BIT through the varlena executor even
-		// though BIT is fixed-width.  Keep that resolved overload behind the
-		// blocking Aggregate; equality and ordering use fixed-width executors.
-		return functionID != function.NOT_EQUAL
 	case types.T_geometry, types.T_geometry32:
 		return isTruncationSafeEquality(functionID)
 	case types.T_enum:
@@ -2307,6 +2344,12 @@ func (builder *QueryBuilder) optimizeLikeExpr(nodeID int32) {
 		if fn == nil || fn.Func.ObjName != "like" || len(fn.Args) != 2 || fn.Args[0].GetCol() == nil {
 			continue
 		}
+		// A case-insensitive collation makes LIKE fold case, while the
+		// byte-ordered =/prefix_eq rewrite cannot. Keep the folding LIKE
+		// predicate so index and scan paths agree (issue #31175).
+		if types.IsCaseInsensitiveCollation(uint8(fn.Args[0].Typ.Charset)) {
+			continue
+		}
 		if _, usable := prefixStringDomain(fn.Args[0].Typ); !usable {
 			continue
 		}
@@ -2401,7 +2444,7 @@ func (builder *QueryBuilder) forceJoinOnOneCN(nodeID int32, force bool) {
 
 	node := builder.qry.Nodes[nodeID]
 	if node.NodeType == plan.Node_TABLE_SCAN {
-		node.Stats.ForceOneCN = force
+		node.Stats.ForceOneCN = force || CapturedExecutionIndexScan(node)
 	} else if node.NodeType == plan.Node_JOIN {
 		if node.JoinType == plan.Node_DEDUP && !node.Stats.HashmapStats.Shuffle {
 			force = true
@@ -2513,19 +2556,19 @@ func (builder *QueryBuilder) subqueryPredicatePlanningDisabled() bool {
 	return builder.optimizerHints != nil && builder.optimizerHints.subqueryPredicatePlanning == 1
 }
 
-func (builder *QueryBuilder) parseOptimizeHints() {
+func visitResolvedOptimizerHints(ctx CompilerContext, apply func(string)) {
 	applyHints := func(str string) {
 		if len(str) == 0 {
 			return
 		}
 		kvs := strings.Split(str, ",")
 		for i := range kvs {
-			handleOptimizerHints(kvs[i], builder)
+			apply(kvs[i])
 		}
 	}
 	// The session value includes the global default captured when the connection was
 	// created. CN runtime variables are shared by unrelated sessions and tenants.
-	if v, err := builder.compCtx.ResolveVariable("optimizer_hints", true, false); err == nil {
+	if v, err := ctx.ResolveVariable("optimizer_hints", true, false); err == nil {
 		if str, ok := v.(string); ok {
 			applyHints(str)
 		}
@@ -2534,11 +2577,15 @@ func (builder *QueryBuilder) parseOptimizeHints() {
 	// execution context by the internal SQL executor (StatementOption.WithOptimizerHints). Applied
 	// AFTER the session so a statement can override it -- e.g. the fulltext2 json probe's fallback/
 	// tail SQL passes applyIndices=1 so its base-table scan does not re-trigger the probe rewrite.
-	if v := builder.compCtx.GetContext().Value(defines.OptimizerHints{}); v != nil {
+	if v := ctx.GetContext().Value(defines.OptimizerHints{}); v != nil {
 		if str, ok := v.(string); ok {
 			applyHints(str)
 		}
 	}
+}
+
+func (builder *QueryBuilder) parseOptimizeHints() {
+	visitResolvedOptimizerHints(builder.compCtx, func(hint string) { handleOptimizerHints(hint, builder) })
 }
 
 // sortRollupMode is retained as an internal compatibility adapter. New code
@@ -2555,16 +2602,17 @@ func (builder *QueryBuilder) sortRollupMode() int {
 	}
 }
 
-func (builder *QueryBuilder) optimizeFilters(rootID int32) (int32, error) {
+func (builder *QueryBuilder) optimizeFilters(rootID int32, pointBudget *uint64) (int32, compositePointCapture, error) {
+	points := compositePointCapture{remaining: pointBudget}
 	rootID, _ = builder.pushdownFilters(rootID, nil, false)
 	transposeTableScanFilters(builder.compCtx.GetProcess(), builder.qry, rootID)
 	foldTableScanFilters(builder.compCtx.GetProcess(), builder.qry, rootID, false)
 	if err := builder.rewriteNumericDomainFilters(rootID, plan.Node_TABLE_SCAN); err != nil {
-		return rootID, err
+		return rootID, points, err
 	}
 	ReCalcNodeStats(rootID, builder, true, true, true)
 	builder.rewriteInDomainNotInFilters(rootID)
-	compositePartBlockFilters, _ := builder.collectCompositePartBlockFilters(rootID, false)
+	compositePartBlockFilters, _ := builder.collectCompositePartBlockFilters(rootID, false, &points)
 	builder.mergeFiltersOnCompositeKey(rootID, true)
 	builder.retainConsumedCompositePartBlockFilters(compositePartBlockFilters)
 	foldTableScanFilters(builder.compCtx.GetProcess(), builder.qry, rootID, true)
@@ -2574,7 +2622,8 @@ func (builder *QueryBuilder) optimizeFilters(rootID int32) (int32, error) {
 	builder.appendCompoundKeyBlockFilters(rootID)
 	builder.appendCompositePartBlockFilters(compositePartBlockFilters)
 	sortFilterListByStats(builder.GetContext(), rootID, builder)
-	return rootID, nil
+	points.snapshot()
+	return rootID, points, nil
 }
 
 // plan for dml  don't go optimizer, which cause some problem, and this need refactoring
@@ -2609,7 +2658,7 @@ func (builder *QueryBuilder) lockTableIfLockNoRowsAtTheEndForDelAndUpdate() (err
 	tableIDs[tableDef.TblId] = true
 	for _, idx := range tableDef.Indexes {
 		if idx.TableExist {
-			_, idxTableDef, e := builder.compCtx.ResolveIndexTableByRef(objRef, idx.IndexTableName, nil)
+			_, idxTableDef, e := builder.compCtx.ResolveIndexTableByRef(objRef, idx.IndexTableName, nil, nil)
 			if e != nil {
 				err = e
 				return

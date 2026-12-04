@@ -17,7 +17,6 @@ package frontend
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +29,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/tidwall/btree"
 	"golang.org/x/sync/errgroup"
@@ -49,6 +51,7 @@ import (
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/partitionservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
@@ -69,6 +72,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/udf"
+	pythonudf "github.com/matrixorigin/matrixone/pkg/udf/python"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/util/metric/mometric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -939,6 +944,7 @@ var (
 		"mo_role_grant":               0,
 		"mo_role_privs":               0,
 		"mo_user_defined_function":    0,
+		"mo_function_revisions":       0,
 		"mo_stored_procedure":         0,
 		"mo_mysql_compatibility_mode": 0,
 		catalog.MODatabaseDefaults:    0,
@@ -981,6 +987,7 @@ var (
 		"mo_role_grant":                 0,
 		"mo_role_privs":                 0,
 		"mo_user_defined_function":      0,
+		"mo_function_revisions":         0,
 		"mo_stored_procedure":           0,
 		"mo_mysql_compatibility_mode":   0,
 		catalog.MODatabaseDefaults:      0,
@@ -1043,6 +1050,7 @@ var (
 		MoCatalogMoRoleGrantDDL,
 		MoCatalogMoRolePrivsDDL,
 		MoCatalogMoUserDefinedFunctionDDL,
+		MoCatalogMoFunctionRevisionDDL,
 		MoCatalogMoMysqlCompatibilityModeDDL,
 		catalog.MoDatabaseDefaultsDDL,
 		MoCatalogMoSnapshotsDDL,
@@ -1090,37 +1098,38 @@ var (
 
 	// drop tables for the tenant
 	dropSqls = []string{
-		`drop table if exists mo_catalog.mo_user;`,
-		`drop table if exists mo_catalog.mo_role;`,
-		`drop table if exists mo_catalog.mo_user_grant;`,
-		`drop table if exists mo_catalog.mo_role_grant;`,
-		`drop table if exists mo_catalog.mo_role_privs;`,
-		`drop table if exists mo_catalog.mo_user_defined_function;`,
-		`drop table if exists mo_catalog.mo_stored_procedure;`,
-		`drop table if exists mo_catalog.mo_stages;`,
+		dropTenantCatalogTables(
+			"mo_user",
+			"mo_role",
+			"mo_user_grant",
+			"mo_role_grant",
+			"mo_role_privs",
+			"mo_user_defined_function",
+			"mo_function_revisions",
+			"mo_stored_procedure",
+			"mo_stages",
+		),
 		`drop view if exists mo_catalog.mo_sessions;`,
 		`drop view if exists mo_catalog.mo_configurations;`,
 		`drop view if exists mo_catalog.mo_locks;`,
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
-		`drop table if exists mo_catalog.mo_role_rule;`,
+		dropTenantCatalogTables("mo_role_rule"),
 	}
-	dropIcebergSqls = []string{
-		`drop table if exists mo_catalog.mo_iceberg_refs;`,
-		`drop table if exists mo_catalog.mo_iceberg_maintenance_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_orphan_files;`,
-		`drop table if exists mo_catalog.mo_iceberg_publish_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_tables;`,
-		`drop table if exists mo_catalog.mo_iceberg_residency_policy;`,
-		`drop table if exists mo_catalog.mo_iceberg_principal_map;`,
-		`drop table if exists mo_catalog.mo_iceberg_catalogs;`,
+	dropIntegrationTables = []string{
+		"mo_iceberg_refs",
+		"mo_iceberg_maintenance_jobs",
+		"mo_iceberg_orphan_files",
+		"mo_iceberg_publish_jobs",
+		"mo_iceberg_tables",
+		"mo_iceberg_residency_policy",
+		"mo_iceberg_principal_map",
+		"mo_iceberg_catalogs",
+		"mo_mongodb_tables",
+		"mo_mongodb_connections",
 	}
-	dropMongoDBSqls = []string{
-		`drop table if exists mo_catalog.mo_mongodb_tables;`,
-		`drop table if exists mo_catalog.mo_mongodb_connections;`,
-	}
+	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
 	dropMoMysqlCompatibilityModeSql = `drop table if exists mo_catalog.mo_mysql_compatibility_mode;`
 	dropAutoIcrColSql               = fmt.Sprintf("drop table if exists mo_catalog.`%s`;", catalog.MOAutoIncrTable)
 	dropMoIndexes                   = fmt.Sprintf("drop table if exists `%s`.`%s`;", catalog.MO_CATALOG, catalog.MO_INDEXES)
@@ -1149,6 +1158,10 @@ var (
 			owner,
 			args,
 			arg_types,
+			canonical_input_descriptor,
+			return_descriptor,
+			signature_key_schema_version,
+			signature_fingerprint,
 			retType,
 			body,
 			language,
@@ -1162,7 +1175,30 @@ var (
 			character_set_client,
 			collation_connection,
 			database_collation,
-			sql_mode) values ("%s",%d,'%s','%s',"%s","%s","%s","%s","%s","%s","%s","%s","%s","%s","%s","%s","%s","%s");`
+			sql_mode) values ("%s",%d,'%s','%s',"%s","%s",%d,"%s","%s","%s","%s","%s",%s,"%s","%s","%s","%s","%s","%s","%s","%s","%s");`
+
+	// SQL UDF creation keeps the pre-Python catalog write shape for historical
+	// tenant schemas without Python identity columns. Python creation requires
+	// the current catalog contract and uses initMoUserDefinedFunctionFormat.
+	initMoUserDefinedFunctionSQLFormat = `insert into mo_catalog.mo_user_defined_function(
+			name,
+			owner,
+			args,
+			arg_types,
+			retType,
+			body,
+			language,
+			db,
+			definer,
+			modified_time,
+			created_time,
+			type,
+			security_type,
+			comment,
+			character_set_client,
+			collation_connection,
+			database_collation,
+			sql_mode) values ("%s",%d,'%s','%s',"%s","%s","%s","%s",%s,"%s","%s","%s","%s","%s","%s","%s","%s","%s");`
 
 	updateMoUserDefinedFunctionFormat = `update mo_catalog.mo_user_defined_function
 			set owner = %d, 
@@ -1171,7 +1207,7 @@ var (
 			    retType = '%s',
 			    body = "%s",
 			    language = '%s',
-			    definer = '%s',
+			    definer = %s,
 			    modified_time = '%s',
 			    type = '%s',
 			    security_type = '%s',
@@ -1197,7 +1233,7 @@ var (
 		comment,
 		character_set_client,
 		collation_connection,
-		database_collation) values ('%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s','%s', '%s');`
+		database_collation) values ('%s','%s','%s','%s','%s','%s',%s,'%s','%s','%s','%s','%s','%s','%s', '%s');`
 
 	updateMoStoredProcedureFormat = `update mo_catalog.mo_stored_procedure
 			set 
@@ -1206,7 +1242,7 @@ var (
 			    body = '%s',
 				sql_mode = '%s',
 				db = '%s',
-			    definer = '%s',
+			    definer = %s,
 			    modified_time = '%s',
 			    type = '%s',
 			    security_type = '%s',
@@ -1325,12 +1361,6 @@ const (
 
 	updateStatusUnlockOfUserFormat = `update mo_catalog.mo_user set status = "%s", login_attempts = 0 where user_name = "%s" order by user_id;`
 
-	updateLoginAttemptsOfUserFormat = `update mo_catalog.mo_user set login_attempts = login_attempts + 1  where user_name = "%s";`
-
-	updateLockTimeOfUserFormat = `update mo_catalog.mo_user set lock_time = utc_timestamp() where user_name = "%s";`
-
-	updateStatusLockOfUserFormat = `update mo_catalog.mo_user set status = "%s", login_attempts = login_attempts + 1, lock_time = utc_timestamp() where user_name = "%s";`
-
 	updateStatusLockOfUserForeverFormat = `update mo_catalog.mo_user set status = "%s" where user_name = "%s";`
 
 	roleNameOfRoleIdFormat = `select role_name from mo_catalog.mo_role where role_id = %d;`
@@ -1404,6 +1434,28 @@ const (
        									    and obj_id = %d 
        									    and privilege_id = %d 
        									    and privilege_level = "%s";`
+
+	// A privilege on one concrete relation (privilege_level d.t or t) reaches
+	// enforcement through both stored object classes (the table class written
+	// by the ON TABLE and unqualified spellings, the view class written by the
+	// ON VIEW spelling) and through both qualification spellings, while the
+	// statement that granted or revoked it used only one of them (issue
+	// #32444). A revoke on the exact relation removes the granted rows of both
+	// classes and both spellings, and revoking ALL clears every privilege row
+	// the role holds on that exact object identity, otherwise the relation
+	// stays authorized through a surviving row.
+	deleteRelationRolePrivsFormat = `delete from mo_catalog.mo_role_privs 
+       									where role_id = %d 
+       									    and obj_type in ("table","view") 
+       									    and obj_id = %d 
+       									    and privilege_id = %d 
+       									    and privilege_level in ("%s","%s");`
+
+	deleteRelationAllRolePrivsFormat = `delete from mo_catalog.mo_role_privs 
+       									where role_id = %d 
+       									    and obj_type in ("table","view") 
+       									    and obj_id = %d 
+       									    and privilege_level in ("%s","%s");`
 
 	checkDatabaseFormat          = `select dat_id from mo_catalog.mo_database where datname = %s;`
 	checkDatabaseByAccountFormat = `select dat_id from mo_catalog.mo_database where datname = %s and account_id = %d;`
@@ -1561,7 +1613,22 @@ const (
 
 	checkUdfWithDb = `select function_id,body from mo_catalog.mo_user_defined_function where db = "%s" order by function_id;`
 
-	checkUdfExistence = `select function_id from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" and arg_types = %s order by function_id;`
+	// SQL keeps this query on columns that existed before the Python identity
+	// fields. That lets ordinary SQL UDF creation continue during a rolling
+	// catalog upgrade while the Python path uses the current exact-descriptor
+	// query below after its readiness gate succeeds.
+	checkUdfExistence       = `select function_id, args, language, arg_types from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
+	checkPythonUdfExistence = `select function_id, args, language, arg_types, canonical_input_descriptor from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" order by function_id;`
+
+	// These schema probes are the write gate for the current Python catalog
+	// contract. They deliberately reference every column used by the Python
+	// writer. COUNT keeps one result row even when the catalog is empty; a
+	// literal LIMIT 0 is optimized away by BackgroundExec and does not expose a
+	// result-set schema. The frontend must reject Python publication before
+	// it creates or changes a routine when the tenant has
+	// not reached this schema.
+	pythonUdfCatalogIdentitySchemaCheck = `select count(active_revision), count(namespace_version), count(canonical_input_descriptor), count(return_descriptor), count(signature_key_schema_version), count(signature_fingerprint) from mo_catalog.mo_user_defined_function;`
+	functionRevisionCatalogSchemaCheck  = `select count(function_id), count(revision), count(namespace_version), count(name), count(args), count(arg_types), count(rettype), count(body), count(language), count(definition_schema_version), count(abi_contract), count(adapter_version), count(artifact_digest), count(environment_digest), count(sdk_version), count(null_policy), count(volatility), count(definition_fingerprint), count(created_time), count(security_type) from mo_catalog.mo_function_revisions;`
 
 	checkStoredProcedureArgs = `select proc_id, args from mo_catalog.mo_stored_procedure where name = "%s" and db = "%s" order by proc_id;`
 
@@ -1607,7 +1674,8 @@ const (
 	deleteUserFromMoUserGrantFormat = `delete from mo_catalog.mo_user_grant where user_id = %d;`
 
 	// delete user defined function from mo_user_defined_function
-	deleteUserDefinedFunctionFormat = `delete from mo_catalog.mo_user_defined_function where function_id = %d;`
+	deleteUserDefinedFunctionFormat          = `delete from mo_catalog.mo_user_defined_function where function_id = %d;`
+	deleteUserDefinedFunctionRevisionsFormat = `delete from mo_catalog.mo_function_revisions where function_id = %d;`
 
 	// delete stored procedure from mo_user_defined_function
 	deleteStoredProcedureFormat = `delete from mo_catalog.mo_stored_procedure where proc_id = %d;`
@@ -1685,6 +1753,24 @@ var (
 		catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME: 1,
 	}
 )
+
+// deleteUserDefinedFunctionRevisionsIfPresent removes the immutable Python
+// revisions belonging to a function identity. The revision table was added by
+// the current catalog upgrade and is not part of the legacy SQL UDF contract.
+// A mixed-version tenant must therefore still be able to drop an ordinary SQL
+// UDF while that table is absent. Once the table exists, every error other than
+// the explicit missing-table condition is returned so a failed revision
+// cleanup cannot be hidden by deleting the identity row.
+func deleteUserDefinedFunctionRevisionsIfPresent(ctx context.Context, bh BackgroundExec, functionID int64) error {
+	err := bh.Exec(ctx, fmt.Sprintf(deleteUserDefinedFunctionRevisionsFormat, functionID))
+	if err == nil {
+		return nil
+	}
+	if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || strings.Contains(strings.ToLower(err.Error()), "no such table") {
+		return nil
+	}
+	return err
+}
 
 func init() {
 	tables := make([]string, 0, len(predefinedTables))
@@ -1831,18 +1917,6 @@ func getSqlForUpdatePasswordOfUser(ctx context.Context, password, user string) (
 
 func getSqlForUpdateUnlcokStatusOfUser(status, user string) string {
 	return fmt.Sprintf(updateStatusUnlockOfUserFormat, status, user)
-}
-
-func getSqlForUpdateLoginAttemptsOfUser(user string) string {
-	return fmt.Sprintf(updateLoginAttemptsOfUserFormat, user)
-}
-
-func getSqlForUpdateLockTimeOfUser(user string) string {
-	return fmt.Sprintf(updateLockTimeOfUserFormat, user)
-}
-
-func getSqlForUpdateStatusLockOfUser(status, user string) string {
-	return fmt.Sprintf(updateStatusLockOfUserFormat, status, user)
 }
 
 func getSqlForUpdateStatusLockOfUserForever(status string, user string) string {
@@ -2015,6 +2089,16 @@ func getSqlForInsertRolePrivs(roleId int64, roleName, objType string, objId, pri
 
 func getSqlForDeleteRolePrivs(roleId int64, objType string, objId, privilegeId int64, privilegeLevel string) string {
 	return fmt.Sprintf(deleteRolePrivsFormat, roleId, objType, objId, privilegeId, privilegeLevel)
+}
+
+func getSqlForDeleteRelationRolePrivs(roleId, objId, privilegeId int64) string {
+	return fmt.Sprintf(deleteRelationRolePrivsFormat, roleId, objId, privilegeId,
+		privilegeLevelDatabaseTable, privilegeLevelTable)
+}
+
+func getSqlForDeleteRelationAllRolePrivs(roleId, objId int64) string {
+	return fmt.Sprintf(deleteRelationAllRolePrivsFormat, roleId, objId,
+		privilegeLevelDatabaseTable, privilegeLevelTable)
 }
 
 func getSqlForCheckWithGrantOptionForTableStarStarWithObjType(objType objectType, roleId int64, privId PrivilegeType) string {
@@ -2241,6 +2325,11 @@ func getSqlForDeleteRole(roleId int64) []string {
 	}
 }
 
+// A multi-table DROP admits the full target set once and retires its members in order.
+func dropTenantCatalogTables(names ...string) string {
+	return "drop table if exists mo_catalog." + strings.Join(names, ", mo_catalog.") + ";"
+}
+
 func getSqlForDropAccount() []string {
 	return dropSqls
 }
@@ -2250,6 +2339,8 @@ func getSqlForDropAccount() []string {
 // row is locked first so CREATE TASK cannot commit after this cleanup has
 // passed, and task definitions are disabled before deleting dependent rows so
 // concurrent schedulers and run acquisition serialize with the cleanup.
+// Publication target validation also relies on this exclusive account-ID
+// lock being held before DROP inspects subscriptions, even for taskless tenants.
 func getSqlForDropAccountSQLTasks(accountID int64) []string {
 	return []string{
 		fmt.Sprintf("select account_id from mo_catalog.mo_account where account_id = %d for update;", accountID),
@@ -3179,7 +3270,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 	)
 	doLockOrUnlock := noneLockOrUnlockUser
 	account := ses.GetTenantInfo()
-	currentUser := account.GetUser()
+	currentUserID := int64(account.GetUserID())
 
 	// 1.authenticate the actions
 	if au.Role != nil {
@@ -3210,7 +3301,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 		}
 	}
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
 	defer bh.Close()
 
 	// put it into the single transaction
@@ -3249,11 +3340,27 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 		}
 	}
 
-	//
+	targetRows, e := queryAccountUsers(ctx, bh, "user_name = "+quoteSQLStringLiteral(userName), false)
+	if e != nil {
+		return e
+	}
+	if len(targetRows) != 1 || targetRows[0].id != vr.id {
+		return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	principal, e := queryAccountUsers(ctx, bh, fmt.Sprintf("user_id = %d", currentUserID), false)
+	if e != nil {
+		return e
+	}
+	if len(principal) != 1 {
+		return moerr.NewInternalError(ctx, "authenticated user no longer exists")
+	}
+	if err = lockAccountUserBindings(ctx, bh, append(targetRows, principal...)); err != nil {
+		return err
+	}
 	if account.IsSysTenant() {
-		sql, err = getSqlForCheckUserHasRole(ctx, currentUser, moAdminRoleID)
+		sql = fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", currentUserID, moAdminRoleID)
 	} else {
-		sql, err = getSqlForCheckUserHasRole(ctx, currentUser, accountAdminRoleID)
+		sql = fmt.Sprintf("select role_id from mo_catalog.mo_user_grant where user_id = %d and role_id = %d;", currentUserID, accountAdminRoleID)
 	}
 	if err != nil {
 		return err
@@ -3324,7 +3431,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 				return err
 			}
 		} else {
-			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUser != userName {
+			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUserID != vr.id {
 				return moerr.NewInternalErrorf(ctx, "Operation ALTER USER failed for '%s'@'%s', don't have the privilege to alter", userName, hostName)
 			}
 			sql, err = getSqlForUpdatePasswordOfUser(ctx, encryption, userName)
@@ -3349,7 +3456,7 @@ func doAlterUser(ctx context.Context, ses *Session, au *alterUser) (err error) {
 				return err
 			}
 		} else {
-			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUser != userName {
+			if (targetUserIsAdmin && !currentUserIsAdmin) && currentUserID != vr.id {
 				return moerr.NewInternalErrorf(ctx, "Operation ALTER USER failed for '%s'@'%s', don't have the privilege to alter", userName, hostName)
 			}
 			err = bh.Exec(ctx, sql)
@@ -3744,8 +3851,15 @@ func doSwitchRole(ctx context.Context, ses *Session, sr *tree.SetRole) (err erro
 		}
 
 		// step3 : switch the default role and role id;
+		previousRoleID := account.GetDefaultRoleID()
 		account.SetDefaultRoleID(uint32(roleId))
 		account.SetDefaultRole(sr.Role.UserName)
+		// A prepared plan was bound under the previous active role. Rebuild it
+		// before reuse even when neither role has rewrite rules: object-level
+		// admission (including physical-index reads) depends on this role.
+		if previousRoleID != account.GetDefaultRoleID() {
+			ses.invalidateCachedPlans(true)
+		}
 		// then, reset secondary role to none
 		account.SetUseSecondaryRole(false)
 		ses.InvalidatePrivilegeCache()
@@ -4367,20 +4481,15 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			}
 		}
 
-		for _, sql = range dropIcebergSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, dropTenantCatalogTables(catalog.MO_SNAPSHOTS)); rtnErr != nil {
+			return rtnErr
 		}
 
-		for _, sql = range dropMongoDBSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
+		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, dropIntegrationCatalogSQL)
+		if rtnErr = bh.Exec(deleteCtx, dropIntegrationCatalogSQL); rtnErr != nil {
+			return rtnErr
 		}
 
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, getSubsSql)
@@ -4717,6 +4826,21 @@ func doDropUser(ctx context.Context, ses *Session, du *tree.DropUser) (err error
 		return err
 	}
 
+	var lockedUsers []accountUserBinding
+	for _, user := range du.Users {
+		rows, e := queryAccountUsers(ctx, bh, "user_name = "+quoteSQLStringLiteral(user.Username), false)
+		if e != nil {
+			return e
+		}
+		lockedUsers = append(lockedUsers, rows...)
+	}
+	if err = lockAccountUserBindings(ctx, bh, lockedUsers); err != nil {
+		return err
+	}
+	lockedIDs := make(map[int64]bool)
+	for _, user := range lockedUsers {
+		lockedIDs[user.id] = true
+	}
 	// step1: check users exists or not.
 	// handle "IF EXISTS"
 	for _, user := range du.Users {
@@ -4739,6 +4863,9 @@ func doDropUser(ctx context.Context, ses *Session, du *tree.DropUser) (err error
 			continue
 		}
 
+		if !lockedIDs[vr.id] {
+			return moerr.NewTxnNeedRetryWithDefChanged(ctx)
+		}
 		// if the user is admin user with the role moadmin or accountadmin,
 		// the user can not be deleted.
 		if account.IsSysTenant() {
@@ -4882,15 +5009,19 @@ func doAlterRole(ctx context.Context, ses *Session, ar *tree.AlterRole) (err err
 		return moerr.NewInternalErrorf(ctx, "the new role name is the same as the old role name")
 	}
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, cancelTxnCreateWithRequest: true, internalExecution: true})
 	defer bh.Close()
 
 	// put it into the single transaction
-	err = bh.Exec(ctx, "begin;")
+	err = beginPrincipalNamespaceTxn(ctx, ses, bh)
 	defer func() {
 		err = finishTxn(ctx, bh, err)
 	}()
 	if err != nil {
+		return err
+	}
+
+	if _, err = lockAccountPrincipalNamespace(ctx, bh, account.GetTenantID()); err != nil {
 		return err
 	}
 
@@ -4993,7 +5124,6 @@ type rmPkg func(path string) error
 func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm rmPkg) (err error) {
 	var sql string
 	var argstr string
-	var bodyStr string
 	var checkDatabase string
 	var dbName string
 	var dbExists bool
@@ -5064,10 +5194,6 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 			if err != nil {
 				return err
 			}
-			bodyStr, err = erArray[0].GetString(ctx, i, 2)
-			if err != nil {
-				return err
-			}
 			argList := make([]*function.Arg, 0)
 			json.Unmarshal([]byte(argstr), &argList)
 			if len(argList) == len(df.Args) {
@@ -5082,6 +5208,20 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 				if !match {
 					continue
 				}
+				// The historical args column intentionally stores only logical
+				// type names.  A current Python body carries the exact Arrow
+				// descriptors, so use those descriptors when selecting an
+				// overload for DROP.  Otherwise two DECIMAL or bounded string
+				// overloads would be indistinguishable and DROP could remove the
+				// wrong immutable identity.  A non-current body is left on the
+				// logical path so an old demo can still be explicitly removed.
+				body, err := erArray[0].GetString(ctx, i, 2)
+				if err != nil {
+					return err
+				}
+				if !pythonDropSignatureMatches(df.Args, body) {
+					continue
+				}
 				handleArgMatch := func() (rtnErr error) {
 					sql = fmt.Sprintf(deleteUserDefinedFunctionFormat, funcId)
 
@@ -5089,11 +5229,10 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 					if rtnErr != nil {
 						return rtnErr
 					}
-					u := &function.NonSqlUdfBody{}
-					if json.Unmarshal([]byte(bodyStr), u) == nil && u.Import {
-						rm(u.Body)
+					rtnErr = deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, funcId)
+					if rtnErr != nil {
+						return rtnErr
 					}
-
 					return rtnErr
 				}
 				err = handleArgMatch()
@@ -5114,9 +5253,38 @@ func doDropFunction(ctx context.Context, ses *Session, df *tree.DropFunction, rm
 	return moerr.NewNoUDFNoCtx(string(df.Name.Name.ObjectName))
 }
 
+// pythonDropSignatureMatches recognizes the current Python catalog body and
+// compares its exact Arrow input descriptors with a DROP declaration.  A
+// body that is not the current Python contract returns true so the caller can
+// retain the historical logical matching needed to explicitly remove an old
+// demo definition; such a body is never admitted for execution.
+func pythonDropSignatureMatches(args tree.FunctionArgs, rawBody string) bool {
+	body, err := function.DecodePythonRoutineBody(rawBody)
+	if err != nil {
+		return true
+	}
+	if len(body.ArgTypes) != len(args) {
+		return false
+	}
+	for index, arg := range args {
+		argDecl, ok := arg.(*tree.FunctionArgDecl)
+		if !ok || argDecl == nil {
+			return false
+		}
+		typ, err := plan2.GetFunctionTypeFromAst(argDecl.Type)
+		if err != nil {
+			return false
+		}
+		descriptor, err := function.NewPythonTypeDescriptor(typ)
+		if err != nil || descriptor != body.ArgTypes[index] {
+			return false
+		}
+	}
+	return true
+}
+
 func doDropFunctionWithDB(ctx context.Context, ses *Session, stmt tree.Statement, rm rmPkg) (err error) {
 	var sql string
-	var bodyStr string
 	var funcId int64
 	var erArray []ExecResult
 	var dbName string
@@ -5157,11 +5325,6 @@ func doDropFunctionWithDB(ctx context.Context, ses *Session, stmt tree.Statement
 			if err != nil {
 				return err
 			}
-			bodyStr, err = erArray[0].GetString(ctx, i, 1)
-			if err != nil {
-				return err
-			}
-
 			handleArgMatch := func() (rtnErr error) {
 				sql = fmt.Sprintf(deleteUserDefinedFunctionFormat, funcId)
 
@@ -5169,10 +5332,9 @@ func doDropFunctionWithDB(ctx context.Context, ses *Session, stmt tree.Statement
 				if rtnErr != nil {
 					return rtnErr
 				}
-
-				u := &function.NonSqlUdfBody{}
-				if json.Unmarshal([]byte(bodyStr), u) == nil && u.Import {
-					rm(u.Body)
+				rtnErr = deleteUserDefinedFunctionRevisionsIfPresent(ctx, bh, funcId)
+				if rtnErr != nil {
+					return rtnErr
 				}
 
 				return rtnErr
@@ -5290,6 +5452,9 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 	var objId int64
 	var privType PrivilegeType
 	var sql string
+	if err = checkNoPrivilegeColumnList(ctx, rp.Privileges); err != nil {
+		return err
+	}
 	err = normalizeNamesOfRoles(ctx, rp.Roles)
 	if err != nil {
 		return err
@@ -5358,7 +5523,21 @@ func doRevokePrivilege(ctx context.Context, ses FeSession, rp *tree.RevokePrivil
 			if privType == PrivilegeTypeConnect && isPublicRole(role.name) {
 				return moerr.NewInternalErrorf(ctx, "the privilege %s can not be revoked from the role %s", privType, role.name)
 			}
-			sql = getSqlForDeleteRolePrivs(role.id, objType.String(), objId, int64(privType), privLevel.String())
+			// A revoke on one concrete relation (privilege level d.t or t)
+			// removes the granted rows of both stored object classes and both
+			// qualification spellings; revoking ALL clears every privilege row
+			// on the exact object identity instead of only the table-all row.
+			// Wildcard scopes (d.*, *, *.*) keep the class-specific delete: the
+			// object classes hold independent grants there.
+			if privLevel == privilegeLevelDatabaseTable || privLevel == privilegeLevelTable {
+				if privType == PrivilegeTypeTableAll {
+					sql = getSqlForDeleteRelationAllRolePrivs(role.id, objId)
+				} else {
+					sql = getSqlForDeleteRelationRolePrivs(role.id, objId, int64(privType))
+				}
+			} else {
+				sql = getSqlForDeleteRolePrivs(role.id, objType.String(), objId, int64(privType), privLevel.String())
+			}
 			bh.ClearExecResultSet()
 			err = bh.Exec(ctx, sql)
 			if err != nil {
@@ -5802,15 +5981,17 @@ func SetGrantPrivilegeObjectLockedHookForTest(hook func()) func() {
 
 func checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx context.Context, ses FeSession, bh BackgroundExec,
 	ot tree.ObjectType, pl tree.PrivilegeLevel) (privilegeLevelType, int64, error) {
-	if ot == tree.OBJECT_TYPE_TABLE &&
-		(pl.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE || pl.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE) &&
-		isIndexTable(pl.TabName) {
-		// Hidden index relations are implementation details whose lifecycle is
-		// owned by their base table/index definition. They cannot be independent
-		// authorization objects.
-		return 0, 0, moerr.NewInvalidInputf(ctx, "cannot grant privileges on internal relation %s", pl.TabName)
-	}
 	privLevel, objID, err := checkPrivilegeObjectTypeAndPrivilegeLevelWithLock(ctx, ses, bh, ot, pl, true)
+	if err == nil && ot == tree.OBJECT_TYPE_TABLE &&
+		(pl.Level == tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE || pl.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE) {
+		dbName := pl.DbName
+		if pl.Level == tree.PRIVILEGE_LEVEL_TYPE_TABLE {
+			dbName = ses.GetDatabaseName()
+		}
+		if err = checkLockedGrantRelation(ctx, bh, dbName, pl.TabName, objID); err != nil {
+			return 0, 0, err
+		}
+	}
 	if err == nil || ot != tree.OBJECT_TYPE_TABLE || !isMissingPrivilegeObjectError(err) ||
 		(pl.Level != tree.PRIVILEGE_LEVEL_TYPE_DATABASE_TABLE && pl.Level != tree.PRIVILEGE_LEVEL_TYPE_TABLE) {
 		return privLevel, objID, err
@@ -5840,6 +6021,61 @@ func checkPrivilegeObjectTypeAndPrivilegeLevelForGrant(ctx context.Context, ses 
 		)
 	}
 	return privLevel, objID, err
+}
+
+// The first lookup owns the relation's lifecycle lock until the grant commits.
+// Read kind and feature data from that same account/name/logical-ID row in the
+// same background transaction; a logical privilege ID is not a physical ID.
+func lockedGrantRelationSQL(ctx context.Context, dbName, tableName string, logicalID int64) (string, error) {
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("select rel_logical_id, relkind, extra_info from mo_catalog.mo_tables where relname = %s and reldatabase = %s and account_id = %d and rel_logical_id = %d for share;",
+		escapeSQLString(tableName), escapeSQLString(dbName), account, logicalID), nil
+}
+
+func checkLockedGrantRelation(ctx context.Context, bh BackgroundExec, dbName, tableName string, logicalID int64) error {
+	sql, err := lockedGrantRelationSQL(ctx, dbName, tableName, logicalID)
+	if err != nil {
+		return err
+	}
+	bh.ClearExecResultSet()
+	if err = bh.Exec(ctx, sql); err != nil {
+		return err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return err
+	}
+	if !execResultArrayHasData(results) || results[0].GetRowCount() != 1 {
+		return moerr.NewInternalError(ctx, "locked grant relation is unavailable")
+	}
+	id, err := results[0].GetInt64(ctx, 0, 0)
+	if err != nil {
+		return err
+	}
+	if id != logicalID {
+		return moerr.NewInternalError(ctx, "locked grant relation identity changed")
+	}
+	kind, err := results[0].GetString(ctx, 0, 1)
+	if err != nil {
+		return err
+	}
+	data, err := results[0].GetString(ctx, 0, 2)
+	if err != nil {
+		return err
+	}
+	var extra api.SchemaExtra
+	if len(data) != 0 {
+		if err = extra.Unmarshal([]byte(data)); err != nil {
+			return err
+		}
+	}
+	if catalog.RequiresPrivilegedRelationAccess(tableName, kind, extra.FeatureFlag) {
+		return moerr.NewInvalidInputf(ctx, "cannot grant privileges on internal relation %s", tableName)
+	}
+	return nil
 }
 
 func checkPrivilegeObjectTypeAndPrivilegeLevelWithLock(
@@ -5953,6 +6189,24 @@ func matchPrivilegeTypeWithObjectType(ctx context.Context, privType PrivilegeTyp
 	return err
 }
 
+// checkNoPrivilegeColumnList fails closed on column-qualified privileges.
+// MatrixOne stores whole-object grants: doGrantPrivilege and
+// doRevokePrivilege consume only the privilege type of a parsed privilege
+// and the mo_role_privs object key has no column dimension. Silently
+// dropping the list would widen an intended column-restricted grant into a
+// full-object grant (every account inherits a PUBLIC grantee), and a
+// column-qualified REVOKE would remove a whole-object grant the statement
+// never named. The check runs before any role lookup or privilege
+// mutation, so a mixed privilege list cannot leave a partial grant behind.
+func checkNoPrivilegeColumnList(ctx context.Context, privileges []*tree.Privilege) error {
+	for _, priv := range privileges {
+		if len(priv.ColumnList) > 0 {
+			return moerr.NewNotSupportedf(ctx, "column-level privilege %s", priv.Type.ToString())
+		}
+	}
+	return nil
+}
+
 // doGrantPrivilege accomplishes the GrantPrivilege statement
 func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivilege, bh BackgroundExec) (err error) {
 	var erArray []ExecResult
@@ -5963,6 +6217,9 @@ func doGrantPrivilege(ctx context.Context, ses FeSession, gp *tree.GrantPrivileg
 	var sql string
 	var userId uint32
 
+	if err = checkNoPrivilegeColumnList(ctx, gp.Privileges); err != nil {
+		return err
+	}
 	err = normalizeNamesOfRoles(ctx, gp.Roles)
 	if err != nil {
 		return err
@@ -6192,6 +6449,10 @@ func doRevokeRole(ctx context.Context, ses *Session, rr *tree.RevokeRole) (err e
 		verifiedFromRoles[i] = vr
 	}
 
+	if err = lockVerifiedUserBindings(ctx, bh, verifiedToRoles); err != nil {
+		return err
+	}
+
 	// step3 : process Revoke role from role
 	// step4 : process Revoke role from user
 	for _, from := range verifiedFromRoles {
@@ -6354,13 +6615,21 @@ func doGrantRole(ctx context.Context, ses *Session, gr *tree.GrantRole) (err err
 			}
 			verifiedToRoles[i] = vr
 
-			// the user is the administrator or not
-			useIsAdmin, err = userIsAdministrator(ctx, bh, vr.id, account)
-			if err != nil {
-				return err
-			}
-			verifiedToRoles[i].userIsAdmin = useIsAdmin
 		}
+	}
+
+	if err = lockVerifiedUserBindings(ctx, bh, verifiedToRoles); err != nil {
+		return err
+	}
+	for _, target := range verifiedToRoles {
+		if target.typ != userType {
+			continue
+		}
+		useIsAdmin, err = userIsAdministrator(ctx, bh, target.id, account)
+		if err != nil {
+			return err
+		}
+		target.userIsAdmin = useIsAdmin
 	}
 
 	// If there is at least one role in the verifiedToRoles,
@@ -6546,6 +6815,10 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 		return string(name.Name.SchemaName)
 	}
 	switch st := stmt.(type) {
+	case *tree.FlushPrivileges:
+		objType = objectTypeNone
+		kind = privilegeKindSpecial
+		special = specialTagAdmin
 	case *tree.CreateAccount:
 		typs = append(typs, PrivilegeTypeCreateAccount)
 	case *tree.DropAccount:
@@ -6589,6 +6862,8 @@ func determinePrivilegeSetOfStatement(stmt tree.Statement) *privilege {
 			}
 			extraEntries = append(extraEntries, entry1, entry2)
 		}
+	case *tree.RenameUser:
+		typs = append(typs, PrivilegeTypeCreateUser, PrivilegeTypeAccountAll)
 	case *tree.DropUser:
 		typs = append(typs, PrivilegeTypeDropUser, PrivilegeTypeAccountAll /*, PrivilegeTypeAccountOwnership, PrivilegeTypeUserOwnership*/)
 	case *tree.AlterUser:
@@ -7178,13 +7453,6 @@ func getDbNameForPrivilege(objRef *plan2.ObjectRef) string {
 	return objRef.GetSchemaName()
 }
 
-func isMongoDBExternalTableScan(node *plan.Node) bool {
-	return node != nil &&
-		node.GetNodeType() == plan.Node_EXTERNAL_SCAN &&
-		node.GetExternScan() != nil &&
-		node.GetExternScan().GetType() == int32(plan.ExternType_MONGODB_TB)
-}
-
 func (pot privilegeTips) String() string {
 	return fmt.Sprintf("%s %s %s", pot.typ, pot.databaseName, pot.tableName)
 }
@@ -7272,10 +7540,74 @@ func insertDedupTargetScans(q *plan.Query) map[int32]struct{} {
 	return scans
 }
 
+func icebergDMLTargetScans(q *plan.Query) map[int32]struct{} {
+	if q == nil {
+		return nil
+	}
+	var sinkOption string
+	switch q.StmtType {
+	case plan.Query_UPDATE:
+		sinkOption = icebergapi.DMLUpdatePlanExtraOptions
+	case plan.Query_DELETE:
+		sinkOption = icebergapi.DMLDeletePlanExtraOptions
+	case plan.Query_MERGE:
+		sinkOption = icebergapi.DMLMergePlanExtraOptions
+	default:
+		return nil
+	}
+
+	var targetRef *plan.ObjectRef
+	for _, node := range q.Nodes {
+		if node == nil || node.NodeType != plan.Node_INSERT || node.GetExtraOptions() != sinkOption {
+			continue
+		}
+		if node.GetInsertCtx() != nil && node.GetInsertCtx().GetRef() != nil {
+			targetRef = node.GetInsertCtx().GetRef()
+		} else {
+			targetRef = node.GetObjRef()
+		}
+		if targetRef != nil {
+			break
+		}
+	}
+	if targetRef == nil {
+		return nil
+	}
+
+	scans := make(map[int32]struct{}, 1)
+	for nodeID, node := range q.Nodes {
+		if node == nil || node.GetNodeType() != plan.Node_EXTERNAL_SCAN ||
+			node.GetExternScan().GetType() != int32(plan.ExternType_ICEBERG_TB) ||
+			node.GetExtraOptions() != icebergapi.DMLTargetScanPlanExtraOptions {
+			continue
+		}
+		ref := node.GetObjRef()
+		if ref == nil {
+			continue
+		}
+		if targetRef.GetObj() != 0 && ref.GetObj() != 0 {
+			if targetRef.GetObj() != ref.GetObj() {
+				continue
+			}
+		} else if !strings.EqualFold(targetRef.GetSchemaName(), ref.GetSchemaName()) ||
+			!strings.EqualFold(targetRef.GetObjName(), ref.GetObjName()) {
+			continue
+		}
+		scans[int32(nodeID)] = struct{}{}
+	}
+	return scans
+}
+
 // extractPrivilegeTipsFromPlan extracts the privilege tips from the plan
 func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
+	tips, _, err := extractPrivilegeTipsAndInsertTarget(p)
+	return tips, err
+}
+
+func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *plan.ObjectRef, error) {
 	// NOTE: the pts may be nil when the plan does operate any table.
 	var pts privilegeTipsArray
+	var insertTarget *plan.ObjectRef
 	appendPt := func(pt privilegeTips) {
 		pts = append(pts, pt)
 	}
@@ -7283,6 +7615,7 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 	if p.GetQuery() != nil { // select,insert select, update, delete
 		q := p.GetQuery()
 		insertDedupScans := insertDedupTargetScans(q)
+		icebergDMLScans := icebergDMLTargetScans(q)
 
 		// lastNode := q.Nodes[len(q.Nodes)-1]
 		var t PrivilegeType
@@ -7319,7 +7652,12 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 		}
 
 		for nodeID, node := range q.Nodes {
-			if isPrivilegeBearingTableScan(node) || isMongoDBExternalTableScan(node) {
+			if _, ok := icebergDMLScans[int32(nodeID)]; ok {
+				continue
+			}
+			externalSelectScan := plan2.IsExternalScanRequiringSelectPrivilege(node)
+			diagnosticScan := node.GetNodeType() == plan.Node_FUNCTION_SCAN && node.GetTableDef().GetTblFunc().GetName() == "mo_index_stats"
+			if isPrivilegeBearingTableScan(node) || externalSelectScan {
 				if _, ok := insertDedupScans[int32(nodeID)]; ok {
 					continue
 				}
@@ -7330,31 +7668,17 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 						clusterTable = isClusterTable(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName())
 					}
 
-					var scanTyp PrivilegeType
-					var scanOperation clusterTableOperationType
-					switch q.StmtType {
-					case plan.Query_UPDATE:
-						scanTyp = PrivilegeTypeSelect
-						scanOperation = clusterTableSelect
-						if _, ok := scanTargetTables[[2]string{node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName()}]; ok {
-							scanTyp = PrivilegeTypeUpdate
-							scanOperation = clusterTableModify
-						}
-					case plan.Query_DELETE:
-						scanTyp = PrivilegeTypeSelect
-						scanOperation = clusterTableSelect
-						if _, ok := scanTargetTables[[2]string{node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName()}]; ok {
-							scanTyp = PrivilegeTypeDelete
-							scanOperation = clusterTableModify
-						}
-					default:
-						scanTyp = PrivilegeTypeSelect
-						scanOperation = clusterTableSelect
+					scanTyp, scanOperation := PrivilegeTypeSelect, clusterTableSelect
+					_, target := scanTargetTables[[2]string{node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName()}]
+					// External and diagnostic scans read their source even when it is also the DML target.
+					if target && !externalSelectScan && !diagnosticScan {
+						scanTyp, scanOperation = t, clusterTableModify
 					}
 
-					// do not check the privilege of the index table
+					// External tables are independent catalog objects even when their
+					// names use the internal index prefix.
 					viewPath := node.GetViewPath()
-					if !isIndexTable(node.ObjRef.GetObjName()) {
+					if externalSelectScan || !isIndexTable(node.ObjRef.GetObjName()) {
 						appendPt(privilegeTips{
 							typ:                   scanTyp,
 							objType:               objectTypeTable,
@@ -7394,6 +7718,10 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 				}
 				if objRef == nil && node.ObjRef != nil {
 					objRef = node.ObjRef
+				}
+				if insertTarget == nil && q.StmtType == plan.Query_INSERT &&
+					objRef.GetSchemaName() != "" && objRef.GetObjName() != "" {
+					insertTarget = objRef
 				}
 				if objRef != nil {
 					dbName := objRef.GetSchemaName()
@@ -7443,15 +7771,19 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 					}
 				}
 			} else if node.NodeType == plan.Node_INSERT {
-				if q.StmtType == plan.Query_MERGE &&
-					node.GetExtraOptions() == icebergapi.DMLMergePlanExtraOptions {
-					continue
-				}
 				var objRef *plan.ObjectRef
 				if node.InsertCtx != nil && node.InsertCtx.Ref != nil {
 					objRef = node.InsertCtx.Ref
 				} else if node.ObjRef != nil {
 					objRef = node.ObjRef
+				}
+				if insertTarget == nil && node.GetInsertCtx().GetAddAffectedRows() &&
+					objRef.GetSchemaName() != "" && objRef.GetObjName() != "" {
+					insertTarget = objRef
+				}
+				if q.StmtType == plan.Query_MERGE &&
+					node.GetExtraOptions() == icebergapi.DMLMergePlanExtraOptions {
+					continue
 				}
 				if objRef != nil {
 					dbName := objRef.GetSchemaName()
@@ -7462,12 +7794,21 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 					if tableName == "" && node.TableDef != nil && node.TableDef.Name != "" {
 						tableName = node.TableDef.Name
 					}
-					// do not check the privilege of the index table
+					// External DML targets are catalog objects, not hidden index tables.
+					// Iceberg expresses UPDATE/DELETE with Node_INSERT. Execution
+					// markers must never decide whether authorization is required:
+					// missing or mismatched markers still fail closed on the statement privilege.
+					externalTarget := node.GetTableDef().GetTableType() == catalog.SystemExternalRel
+					targetPrivilege := PrivilegeTypeInsert
+					if externalTarget && (q.StmtType == plan.Query_INSERT ||
+						q.StmtType == plan.Query_UPDATE || q.StmtType == plan.Query_DELETE) {
+						targetPrivilege = t
+					}
 					viewPath := node.GetViewPath()
-					if !isIndexTable(tableName) {
+					if externalTarget || !isIndexTable(tableName) {
 						insertClusterTable := isClusterTable(dbName, tableName)
 						appendPt(privilegeTips{
-							typ:                   PrivilegeTypeInsert,
+							typ:                   targetPrivilege,
 							objType:               objectTypeTable,
 							databaseName:          dbName,
 							tableName:             tableName,
@@ -7480,9 +7821,9 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 			} else if node.NodeType == plan.Node_DELETE {
 				if node.DeleteCtx != nil && node.DeleteCtx.Ref != nil {
 					objRef := node.DeleteCtx.Ref
-					// do not check the privilege of the index table
+					// Legacy DELETE stores its target identity in DeleteCtx.Ref.
 					viewPath := node.GetViewPath()
-					if !isIndexTable(node.ObjRef.GetObjName()) {
+					if !isIndexTable(objRef.GetObjName()) {
 						appendPt(privilegeTips{
 							typ:                   t,
 							objType:               objectTypeTable,
@@ -7495,6 +7836,12 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 					}
 				}
 			} else if node.NodeType == plan.Node_MULTI_UPDATE {
+				if insertTarget == nil && q.StmtType == plan.Query_INSERT && len(node.UpdateCtxList) > 0 {
+					objRef := node.UpdateCtxList[0].GetObjRef()
+					if objRef.GetSchemaName() != "" && objRef.GetObjName() != "" {
+						insertTarget = objRef
+					}
+				}
 				for _, updateCtx := range node.UpdateCtxList {
 					if updateCtx == nil || updateCtx.ObjRef == nil || updateCtx.TableDef == nil {
 						continue
@@ -7575,10 +7922,11 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) (privilegeTipsArray, error) {
 	}
 	lockTips, err := selectLockPrivilegeTips(p.GetQuery())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	pts = append(pts, lockTips...)
-	return appendLogicalViewPrivilegeTips(pts, p.GetQuery())
+	tips, err := appendLogicalViewPrivilegeTips(pts, p.GetQuery())
+	return tips, insertTarget, err
 }
 
 // A path key identifies each catalog definition, not an authorization result.
@@ -7673,8 +8021,7 @@ func isPrivilegeBearingTableScan(node *plan.Node) bool {
 	if node.NodeType == plan.Node_TABLE_SCAN {
 		return true
 	}
-	return node.NodeType == plan.Node_FUNCTION_SCAN &&
-		node.GetTableDef().GetTblFunc().GetName() == "table_changes"
+	return plan2.IsSourceResolvingTableFunction(node)
 }
 
 func addReplaceDeletePrivilegeTips(arr privilegeTipsArray, p *plan2.Plan) privilegeTipsArray {
@@ -8279,6 +8626,18 @@ func verifyPrivilegeEntryInMultiPrivilegeLevels(
 	return false, nil
 }
 
+// exactRelationPrivilegeLevels are the privilege levels (d.t and t) that a
+// grant on one concrete relation produces.
+var exactRelationPrivilegeLevels = []privilegeLevelType{privilegeLevelDatabaseTable, privilegeLevelTable}
+
+// verifyViewPrivilegeForRole checks whether the role holds the privilege on
+// the named view. A view privilege is stored either under the view object
+// class ("grant ... on view v") or, for grants written with the table
+// spelling ("grant ... on table v" and the bare "grant ... on v"), under the
+// table object class against the view's exact relation identity. Legacy
+// table-class rows are honored only at the exact-relation levels, which
+// resolve the view by database, name and object identity: table-class
+// wildcard grants (db.*, *.*, *) stay distinct from view access.
 func verifyViewPrivilegeForRole(
 	ctx context.Context,
 	bh BackgroundExec,
@@ -8307,7 +8666,6 @@ func verifyViewPrivilegeForRole(
 		}
 		seen[p] = struct{}{}
 		entry := privilegeEntriesMap[p]
-		entry.objType = objectTypeView
 		entry.databaseName = dbName
 		entry.tableName = viewName
 		entry.privilegeEntryTyp = privilegeEntryTypeGeneral
@@ -8316,6 +8674,7 @@ func verifyViewPrivilegeForRole(
 		if err != nil {
 			return false, err
 		}
+		entry.objType = objectTypeView
 		yes, err := verifyPrivilegeEntryInMultiPrivilegeLevels(ctx, bh, ses, cache, roleId, entry, pls, enableCache)
 		if err != nil {
 			return false, err
@@ -8323,13 +8682,56 @@ func verifyViewPrivilegeForRole(
 		if yes {
 			return true, nil
 		}
+		entry.objType = objectTypeTable
+		yes, err = verifyPrivilegeEntryInMultiPrivilegeLevels(ctx, bh, ses, cache, roleId, entry, exactRelationPrivilegeLevels, enableCache)
+		if err != nil {
+			return false, err
+		}
+		if yes {
+			// Cache under the view class so later checks of the same view take
+			// the same cache path as a view-class grant. The catalog-version
+			// based invalidation covers the legacy row like any other grant.
+			if cache != nil && enableCache {
+				cache.add(objectTypeView, privilegeLevelDatabaseTable, dbName, viewName, p)
+			}
+			return true, nil
+		}
 	}
 	return false, nil
 }
 
+// newCompoundPrivilegeChecks retains complete table-access checks across inherited
+// roles for one authorization attempt, independently of the session cache.
+func newCompoundPrivilegeChecks(priv *privilege) map[*compoundEntry][]bool {
+	if priv.needMatchedRole {
+		return nil
+	}
+	var checks map[*compoundEntry][]bool
+	for _, entry := range priv.entries {
+		if entry.privilegeEntryTyp != privilegeEntryTypeCompound || entry.compound == nil || len(entry.compound.items) < 2 {
+			continue
+		}
+		canCombine := true
+		for _, item := range entry.compound.items {
+			if item.privilegeTyp == PrivilegeTypeCanGrantRoleToOthersInCreateUser ||
+				(item.objType != objectTypeTable && item.objType != objectTypeView) {
+				canCombine = false
+				break
+			}
+		}
+		if canCombine {
+			if checks == nil {
+				checks = make(map[*compoundEntry][]bool)
+			}
+			checks[entry.compound] = make([]bool, len(entry.compound.items))
+		}
+	}
+	return checks
+}
+
 // determineRoleSetHasPrivilegeSet decides the role set has at least one privilege of the privilege set.
 // The algorithm 2.
-func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses *Session, roleIds *btree.Set[int64], priv *privilege, enableCache bool) (bool, int64, error) {
+func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses *Session, roleIds *btree.Set[int64], priv *privilege, enableCache bool, compoundChecks map[*compoundEntry][]bool) (bool, int64, error) {
 	var err error
 	var pls []privilegeLevelType
 	var yes bool
@@ -8375,8 +8777,13 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 
 				allTrue := true
 				matchedRoleID := int64(0)
-				// multi privileges take effect together
-				for _, mi := range entry.compound.items {
+				checked := compoundChecks[entry.compound]
+				// All items are required, but different inherited roles may satisfy
+				// them. Each view chain remains a complete check in its own context.
+				for itemIndex, mi := range entry.compound.items {
+					if checked != nil && checked[itemIndex] {
+						continue
+					}
 					if mi.privilegeTyp == PrivilegeTypeCanGrantRoleToOthersInCreateUser {
 						yes, err = determineUserCanGrantRolesToOthersInternal(ctx, bh, ses, []*tree.Role{mi.role})
 						if err != nil {
@@ -8484,7 +8891,11 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 					}
 					if !yes {
 						allTrue = false
-						break
+						if checked == nil {
+							break
+						}
+					} else if checked != nil {
+						checked[itemIndex] = true
 					}
 				}
 
@@ -8744,7 +9155,8 @@ func determineUserHasPrivilegeSetWithSelectLockBatch(ctx context.Context, ses *S
 
 	// Call the algorithm 2.
 	// If the result of the algorithm 2 is true, Then return true;
-	yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKthIteration, priv, enableCache)
+	compoundChecks := newCompoundPrivilegeChecks(priv)
+	yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKthIteration, priv, enableCache, compoundChecks)
 	if err != nil {
 		return false, stats, err
 	}
@@ -8839,7 +9251,7 @@ func determineUserHasPrivilegeSetWithSelectLockBatch(ctx context.Context, ses *S
 
 		// Call the algorithm 2.
 		// If the result of the algorithm 2 is true, Then return true;
-		yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKPlusOneThIteration, priv, enableCache)
+		yes, matchedRoleID, err = determineRoleSetHasPrivilegeSet(ctx, bh, ses, roleSetOfKPlusOneThIteration, priv, enableCache, compoundChecks)
 		if err != nil {
 			return false, stats, err
 		}
@@ -9665,7 +10077,7 @@ func authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ctx conte
 		if isTargetSysWhiteList(p) && verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
 			return true, stats, nil
 		}
-		arr, err := extractPrivilegeTipsFromPlan(p)
+		arr, insertTarget, err := extractPrivilegeTipsAndInsertTarget(p)
 		if err != nil {
 			return false, stats, err
 		}
@@ -9675,24 +10087,46 @@ func authenticateUserCanExecuteStatementWithObjectTypeDatabaseAndTable(ctx conte
 		if mergeStmt, ok := stmt.(*tree.Merge); ok {
 			arr = appendMergeActionPrivilegeTips(ses, mergeStmt, p, arr)
 		}
-		if len(arr) == 0 {
+		if ins, ok := stmt.(*tree.Insert); ok {
 			var dbName, tableName string
-			var ok bool
-			switch st := stmt.(type) {
-			case *tree.Insert:
-				dbName, tableName, ok = getInsertTargetTableName(st, ses)
-			case *tree.Load:
-				dbName, tableName, ok = getLoadTargetTableName(st, ses)
+			hasTarget := insertTarget != nil
+			if hasTarget {
+				dbName, tableName = insertTarget.GetSchemaName(), insertTarget.GetObjName()
+			} else {
+				dbName, tableName, hasTarget = getInsertTargetTableName(ins, ses)
 			}
-			if ok {
-				arr = append(arr, privilegeTips{
-					typ:                   PrivilegeTypeInsert,
-					objType:               objectTypeTable,
-					databaseName:          dbName,
-					tableName:             tableName,
-					isClusterTable:        isClusterTable(dbName, tableName),
-					clusterTableOperation: clusterTableModify,
-				})
+			if hasTarget {
+				hasTargetInsert := false
+				for _, tip := range arr {
+					if tip.typ == PrivilegeTypeInsert && tip.objType == objectTypeTable &&
+						tip.databaseName == dbName && tip.tableName == tableName {
+						hasTargetInsert = true
+						break
+					}
+				}
+				if !hasTargetInsert {
+					arr = append(arr, privilegeTips{
+						typ:                   PrivilegeTypeInsert,
+						objType:               objectTypeTable,
+						databaseName:          dbName,
+						tableName:             tableName,
+						isClusterTable:        isClusterTable(dbName, tableName),
+						clusterTableOperation: clusterTableModify,
+					})
+				}
+			}
+		} else if len(arr) == 0 {
+			if loadStmt, ok := stmt.(*tree.Load); ok {
+				if dbName, tableName, hasTarget := getLoadTargetTableName(loadStmt, ses); hasTarget {
+					arr = append(arr, privilegeTips{
+						typ:                   PrivilegeTypeInsert,
+						objType:               objectTypeTable,
+						databaseName:          dbName,
+						tableName:             tableName,
+						isClusterTable:        isClusterTable(dbName, tableName),
+						clusterTableOperation: clusterTableModify,
+					})
+				}
 			}
 		}
 		// SHOW INDEX IGNORED and STATUS need SELECT on the named table, which their plans may not
@@ -9972,6 +10406,18 @@ func authenticateCreateTableAsSelectSourcePrivilege(
 	arr, err := extractPrivilegeTipsFromPlan(sourcePlan)
 	if err != nil {
 		return false, stats, err
+	}
+	// A CTAS source over a saved query result carries no table-scan tips, and
+	// the CTAS follow-up INSERT ... SELECT runs through the internal executor,
+	// whose compile path does not re-verify result-query access. Apply the same
+	// saved-result source re-verification the direct SELECT path uses, so a
+	// role whose source SELECT privilege is missing or revoked cannot copy the
+	// saved result by CTAS. Plain sources have no result scans and return here
+	// with no extra cost.
+	resultStats, resultErr := checkResultQueryPrivilege(compilerContext.GetProcess(), sourcePlan, ctx, ses.GetService(), ses)
+	stats.Add(&resultStats)
+	if resultErr != nil {
+		return false, stats, resultErr
 	}
 	if len(arr) == 0 {
 		return true, stats, nil
@@ -10928,6 +11374,8 @@ func authenticateUserCanExecuteStatementWithObjectTypeNone(ctx context.Context, 
 		case *tree.ShowAccounts:
 			yes, err := checkShowAccountsPrivilege()
 			return yes, stats, err
+		case *tree.FlushPrivileges:
+			return tenant.IsAdminRole(), stats, nil
 		case *tree.ShowAccountUpgrade:
 			return tenant.IsMoAdminRole(), stats, nil
 		case *tree.UpgradeStatement:
@@ -11742,14 +12190,18 @@ func InitUser(ctx context.Context, ses *Session, tenant *TenantInfo, cu *createU
 	}
 	defer mpool.DeleteMPool(mp)
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, cancelTxnCreateWithRequest: true, internalExecution: true})
 	defer bh.Close()
 
-	err = bh.Exec(ctx, "begin;")
+	err = beginPrincipalNamespaceTxn(ctx, ses, bh)
 	defer func() {
 		err = finishTxn(ctx, bh, err)
 	}()
 	if err != nil {
+		return err
+	}
+
+	if _, err = lockAccountPrincipalNamespace(ctx, bh, tenant.GetTenantID()); err != nil {
 		return err
 	}
 
@@ -11974,14 +12426,18 @@ func InitRole(ctx context.Context, ses *Session, tenant *TenantInfo, cr *tree.Cr
 		return err
 	}
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, cancelTxnCreateWithRequest: true, internalExecution: true})
 	defer bh.Close()
 
-	err = bh.Exec(ctx, "begin;")
+	err = beginPrincipalNamespaceTxn(ctx, ses, bh)
 	defer func() {
 		err = finishTxn(ctx, bh, err)
 	}()
 	if err != nil {
+		return err
+	}
+
+	if _, err = lockAccountPrincipalNamespace(ctx, bh, tenant.GetTenantID()); err != nil {
 		return err
 	}
 
@@ -12074,7 +12530,7 @@ func Upload(ses FeSession, execCtx *ExecCtx, localPath string, storageDir string
 				Filepath: localPath,
 			},
 		}
-		return processLoadLocal(funcCtx, ses, execCtx, param, loadLocalWriter, loadLocalReader)
+		return processLoadLocal(funcCtx, ses, execCtx, param, loadLocalWriter)
 	})
 
 	// read from pipe and upload
@@ -12102,17 +12558,180 @@ func Upload(ses FeSession, execCtx *ExecCtx, localPath string, storageDir string
 	return ioVector.FilePath, nil
 }
 
+func ensurePythonUdfCatalogReady(ctx context.Context, bh BackgroundExec) error {
+
+	probes := []struct {
+		query        string
+		expectedCols uint64
+	}{
+		{query: pythonUdfCatalogIdentitySchemaCheck, expectedCols: 6},
+		{query: functionRevisionCatalogSchemaCheck, expectedCols: 20},
+	}
+	for _, probe := range probes {
+		query := probe.query
+		bh.ClearExecResultSet()
+		if err := bh.Exec(ctx, query); err != nil {
+			return moerr.NewNotSupportedNoCtxf(
+				"Python UDF catalog contract is not ready; upgrade the tenant before creating or replacing Python UDFs: %v",
+				err,
+			)
+		}
+		results, err := getResultSet(ctx, bh)
+		if err != nil {
+			return moerr.NewNotSupportedNoCtxf(
+				"Python UDF catalog contract is not ready; catalog probe returned an invalid result: %v",
+				err,
+			)
+		}
+		result, resultErr := exactlyOneCatalogRow(ctx, results, "Python UDF catalog schema probe")
+		if resultErr != nil {
+			return moerr.NewNotSupportedNoCtxf(
+				"Python UDF catalog contract is not ready; catalog probe returned an invalid shape: %v",
+				resultErr,
+			)
+		}
+		if result.GetColumnCount() != probe.expectedCols {
+			return moerr.NewNotSupportedNoCtxf(
+				"Python UDF catalog contract is not ready; catalog probe returned %d columns, expected %d",
+				result.GetColumnCount(), probe.expectedCols,
+			)
+		}
+	}
+	return nil
+}
+
+// functionRevisionCatalogAvailable reports whether the current shared
+// revision table exists. Historical catalog and snapshot schemas can lack
+// this table; SQL compatibility reads and writes retain the legacy row there.
+func functionRevisionCatalogAvailable(ctx context.Context, bh BackgroundExec) (bool, error) {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, functionRevisionCatalogSchemaCheck); err != nil {
+		if isMissingCatalogObjectError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	// The aggregate probe must return one row. Anything else indicates a broken
+	// executor/result contract and must reach the caller; only an explicitly
+	// missing catalog object is a supported historical-schema path.
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	if _, err := exactlyOneCatalogRow(ctx, results, "function revision catalog schema probe"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func isMissingCatalogObjectError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	return moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
+		strings.Contains(message, "no such table") ||
+		strings.Contains(message, "table does not exist") ||
+		strings.Contains(message, "unknown column")
+}
+
+func ensurePythonUdfRuntimeReady(ctx context.Context, ses *Session) error {
+	pu := getPuIfPresent(ses.GetService())
+	if pu == nil || pu.UdfService == nil {
+		return moerr.NewNotSupportedNoCtx("Python UDF feature is disabled")
+	}
+	readiness, ok := pu.UdfService.(udf.RuntimeReadiness)
+	if !ok {
+		return moerr.NewNotSupportedNoCtx("Python UDF runtime does not expose the current contract")
+	}
+	if _, ok := pu.UdfService.(udf.RuntimeDefinitionValidator); !ok {
+		return moerr.NewNotSupportedNoCtx("Python UDF runtime does not expose definition validation")
+	}
+	return readiness.CheckLanguageReady(ctx, udf.LanguagePython)
+}
+
+// validatePythonUdfDefinitionAtCreate validates transient DDL source before
+// artifact publication or any catalog transaction. Execution resolves the
+// immutable digest only after the catalog has published the definition.
+func validatePythonUdfDefinitionAtCreate(
+	ctx context.Context,
+	ses *Session,
+	tenant *TenantInfo,
+	body function.PythonRoutineBody,
+) error {
+	pu := getPuIfPresent(ses.GetService())
+	if pu == nil || pu.UdfService == nil {
+		return moerr.NewNotSupportedNoCtx("Python UDF feature is disabled")
+	}
+	validator, ok := pu.UdfService.(udf.RuntimeDefinitionValidator)
+	if !ok {
+		return moerr.NewNotSupportedNoCtx("Python UDF runtime does not expose definition validation")
+	}
+	if tenant == nil {
+		return moerr.NewInvalidInputNoCtx("Python UDF definition validation requires an account")
+	}
+	if err := body.Validate(); err != nil {
+		return moerr.NewInvalidInputNoCtxf("Python UDF definition rejected before publication: %v", err)
+	}
+	definitionFingerprint, err := function.PythonRoutineBodyFingerprint(body)
+	if err != nil {
+		return moerr.NewInvalidInputNoCtxf("Python UDF definition fingerprint cannot be computed: %v", err)
+	}
+	args := make([]types.Type, len(body.ArgTypes))
+	for index, descriptor := range body.ArgTypes {
+		args[index] = descriptor.Type()
+	}
+	return validator.ValidateDefinition(ctx, &udf.RoutineDefinition{
+		Language:                udf.LanguagePython,
+		AccountID:               uint64(tenant.GetTenantID()),
+		Handler:                 body.Handler,
+		Source:                  body.Source,
+		Args:                    args,
+		ReturnType:              body.ReturnType.Type(),
+		Mode:                    body.Mode,
+		NullPolicy:              body.NullPolicy,
+		ABIContract:             body.ABIContract,
+		AdapterVersion:          body.AdapterVersion,
+		SDKVersion:              body.SDKVersion,
+		DefinitionSchemaVersion: body.DefinitionSchemaVersion,
+		ArtifactDigest:          body.ArtifactDigest,
+		EnvironmentDigest:       body.EnvironmentDigest,
+		DefinitionFingerprint:   definitionFingerprint,
+	})
+}
+
+// canonicalPythonInputDescriptor is the shared overload key used by the
+// catalog lookup and by the immutable revision metadata. Keeping this
+// conversion at the create boundary prevents the logical SQL OID list from
+// accidentally being used to match width/scale-sensitive Python signatures.
+func canonicalPythonInputDescriptor(
+	args []function.PythonTypeDescriptor,
+	returnType *function.PythonTypeDescriptor,
+) (string, error) {
+	inputDescriptor, _, _, err := function.PythonSignatureMetadata(args, returnType)
+	return inputDescriptor, err
+}
+
 func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.CreateFunction) (err error) {
+	isPython := strings.EqualFold(cf.Language, string(tree.PYTHON))
 	var retTypeStr string
 	var dbName string
 	var dbExists bool
 	var checkExistence string
 	var argsJson []byte
-	var argsCondition string
+	var logicalArgTypes string
+	var exactArgTypes string
 	var fmtctx *tree.FmtCtx
 	var argList []*function.Arg
 	var typeList []string
 	var erArray []ExecResult
+	var pythonArgTypes []function.PythonTypeDescriptor
+	var pythonReturnType *function.PythonTypeDescriptor
+	if isPython {
+		if err := ensurePythonUdfRuntimeReady(execCtx.reqCtx, ses); err != nil {
+			return err
+		}
+	}
 
 	// a database must be selected or specified as qualifier when create a function
 	if cf.Name.HasNoNameQualifier() {
@@ -12122,6 +12741,155 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		dbName = ses.GetDatabaseName()
 	} else {
 		dbName = string(cf.Name.Name.SchemaName)
+	}
+
+	// Parse the complete typed definition before opening the Catalog
+	// transaction. Python validation performs a network round trip to the
+	// worker; holding the database lock while waiting would make a slow or
+	// unavailable worker block unrelated DDL. The later transaction still
+	// locks and rechecks the exact identity before publication.
+	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+	retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type)
+	if err != nil {
+		return err
+	}
+	if isPython {
+		returnType, typeErr := plan2.GetFunctionTypeFromAst(cf.ReturnType.Type)
+		if typeErr != nil {
+			return typeErr
+		}
+		descriptor, typeErr := function.NewPythonTypeDescriptor(returnType)
+		if typeErr != nil {
+			return typeErr
+		}
+		pythonReturnType = &descriptor
+		pythonArgTypes = make([]function.PythonTypeDescriptor, len(cf.Args))
+	}
+
+	// build argmap and marshal as json
+	argList = make([]*function.Arg, len(cf.Args))
+	typeList = make([]string, len(cf.Args))
+	for i := 0; i < len(cf.Args); i++ {
+		argList[i] = &function.Arg{}
+		argList[i].Name = cf.Args[i].GetName(fmtctx)
+		fmtctx.Reset()
+		typ, err := plan2.GetFunctionArgTypeStrFromAst(cf.Args[i])
+		if err != nil {
+			return err
+		}
+		argList[i].Type = typ
+		typeList[i] = typ
+		if isPython {
+			argType, typeErr := plan2.GetFunctionTypeFromAst(cf.Args[i].(*tree.FunctionArgDecl).Type)
+			if typeErr != nil {
+				return typeErr
+			}
+			descriptor, typeErr := function.NewPythonTypeDescriptor(argType)
+			if typeErr != nil {
+				return typeErr
+			}
+			pythonArgTypes[i] = descriptor
+		}
+	}
+	argsJson, err = json.Marshal(argList)
+	if err != nil {
+		return err
+	}
+
+	argTypes, err := userDefinedFunctionArgumentTypes(typeList)
+	if err != nil {
+		return err
+	}
+	logicalArgTypes = argTypes
+	if isPython {
+		exactArgTypes, err = canonicalPythonInputDescriptor(pythonArgTypes, pythonReturnType)
+		if err != nil {
+			return err
+		}
+	}
+
+	sqlMode := sessionSQLModeForParser(ses)
+	var body string
+	if !isPython {
+		body = encodeSQLUdfDefinitionBody(cf.Body, sqlMode)
+	} else {
+		if cf.Import {
+			return moerr.NewNotSupportedNoCtx("Python artifact import requires the immutable artifact catalog")
+		}
+		mode := cf.Mode
+		if mode == "" {
+			mode = "SCALAR"
+		}
+		nullPolicy := cf.NullPolicy
+		if nullPolicy == "" {
+			nullPolicy = udf.NullCallHandler
+		}
+		environmentDigest, digestErr := udf.PythonEnvironmentDigest()
+		if digestErr != nil {
+			return moerr.NewInvalidInputNoCtxf("Python UDF environment is not available: %v", digestErr)
+		}
+
+		nb := function.PythonRoutineBody{
+			DefinitionSchemaVersion: udf.PythonDefinitionSchemaVersion,
+			Handler:                 cf.Handler,
+			Source:                  cf.Body,
+			Mode:                    mode,
+			NullPolicy:              nullPolicy,
+			ABIContract:             udf.PythonABIContract,
+			AdapterVersion:          udf.PythonAdapterVersion,
+			ArtifactDigest:          udf.PythonInlineArtifactDigest(cf.Handler, cf.Body),
+			EnvironmentDigest:       environmentDigest,
+			SDKVersion:              udf.PythonSDKVersion,
+			ArgTypes:                pythonArgTypes,
+			ReturnType:              pythonReturnType,
+		}
+		var byt []byte
+		byt, err = json.Marshal(nb)
+		if err != nil {
+			return err
+		}
+		// Both catalog bodies are TEXT. Check the encoded envelope, not raw
+		// source bytes, before artifact publication or any catalog mutation.
+		if len(byt) > types.MaxStringSize {
+			return moerr.NewInvalidInputNoCtxf("Python UDF encoded catalog body exceeds %d bytes", types.MaxStringSize)
+		}
+		// Keep raw JSON here; SQL-level escaping is applied below.
+		// Using strconv.Quote here would preserve backslashes before JSON quotes
+		// in storage and break json.Unmarshal when invoking python UDFs.
+		body = string(byt)
+
+		// Validate before any persistent artifact write, then publish before opening the
+		// Catalog transaction. A failed CREATE/REPLACE therefore cannot expose
+		// a revision whose source the current worker has not accepted, while a
+		// failed replacement leaves its previous active revision untouched.
+		if err = validatePythonUdfDefinitionAtCreate(execCtx.reqCtx, ses, tenant, nb); err != nil {
+			return err
+		}
+		artifactStore, storeErr := pythonudf.NewFileArtifactStore(
+			getPu(ses.GetService()).FileService,
+			pythonudf.DefaultMaxArtifactBytes,
+		)
+		if storeErr != nil {
+			return storeErr
+		}
+		if _, err = artifactStore.Publish(
+			execCtx.reqCtx,
+			uint64(tenant.GetTenantID()),
+			cf.Handler,
+			cf.Body,
+		); err != nil {
+			return err
+		}
+	}
+	definition := userDefinedFunctionDefinition{
+		name:     string(cf.Name.Name.ObjectName),
+		args:     string(argsJson),
+		argTypes: argTypes,
+		retType:  retTypeStr,
+		body:     body,
+		lang:     cf.Language,
+		sqlMode:  sqlMode,
+		dbName:   dbName,
 	}
 
 	// Exact function signatures need an exclusion boundary in every deployment
@@ -12139,6 +12907,11 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	defer func() {
 		err = finishTxn(execCtx.reqCtx, bh, err)
 	}()
+	if isPython {
+		if err = ensurePythonUdfCatalogReady(execCtx.reqCtx, bh); err != nil {
+			return err
+		}
+	}
 
 	// Lock and authenticate the target database before the exact-signature
 	// read. The lock stays held through persistence and commit.
@@ -12150,110 +12923,35 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 		return moerr.NewBadDB(execCtx.reqCtx, dbName)
 	}
 
-	// format return type
-	fmtctx = tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-	retTypeStr, err = plan2.GetFunctionTypeStrFromAst(cf.ReturnType.Type)
-	if err != nil {
-		return err
-	}
-
-	// build argmap and marshal as json
-	argList = make([]*function.Arg, len(cf.Args))
-	typeList = make([]string, len(cf.Args))
-	for i := 0; i < len(cf.Args); i++ {
-		argList[i] = &function.Arg{}
-		argList[i].Name = cf.Args[i].GetName(fmtctx)
-		fmtctx.Reset()
-		typ, err := plan2.GetFunctionArgTypeStrFromAst(cf.Args[i])
-		if err != nil {
-			return err
-		}
-		argList[i].Type = typ
-		typeList[i] = typ
-	}
-	argsJson, err = json.Marshal(argList)
-	if err != nil {
-		return err
-	}
-
-	argTypes, err := userDefinedFunctionArgumentTypes(typeList)
-	if err != nil {
-		return err
-	}
-	argsCondition = fmt.Sprintf("'%s'", argTypes)
-
-	// validate duplicate function declaration
+	// Validate duplicate function declaration under the same lock used for
+	// persistence. Python source validation above is intentionally outside this
+	// transaction, but identity/revision publication remains linearized here.
 	bh.ClearExecResultSet()
-	checkExistence = fmt.Sprintf(checkUdfExistence, string(cf.Name.Name.ObjectName), dbName, argsCondition)
+	if isPython {
+		checkExistence = fmt.Sprintf(checkPythonUdfExistence, string(cf.Name.Name.ObjectName), dbName)
+	} else {
+		checkExistence = fmt.Sprintf(checkUdfExistence, string(cf.Name.Name.ObjectName), dbName)
+	}
 	err = bh.Exec(execCtx.reqCtx, checkExistence)
 	if err != nil {
 		return err
 	}
-
 	erArray, err = getResultSet(execCtx.reqCtx, bh)
 	if err != nil {
 		return err
 	}
-
-	if execResultArrayHasData(erArray) && !cf.Replace {
+	matchedIDs, err := matchUserDefinedFunctionCandidates(execCtx.reqCtx, erArray, string(cf.Language), logicalArgTypes, exactArgTypes)
+	if err != nil {
+		return err
+	}
+	if len(matchedIDs) > 1 {
+		return moerr.NewInvalidInputNoCtxf("function %s has multiple catalog identities for the same signature", string(cf.Name.Name.ObjectName))
+	}
+	if len(matchedIDs) == 1 && !cf.Replace {
 		return moerr.NewUDFAlreadyExistsNoCtx(string(cf.Name.Name.ObjectName))
 	}
-	var body string
-	if cf.Language == string(tree.SQL) {
-		body = cf.Body
-	} else {
-		if cf.Import {
-			// check
-			if cf.Language == string(tree.PYTHON) {
-				if !strings.HasSuffix(cf.Body, ".py") &&
-					!strings.HasSuffix(cf.Body, ".whl") {
-					return moerr.NewInvalidInput(execCtx.reqCtx, "file '"+cf.Body+"', only support '*.py', '*.whl'")
-				}
-				if strings.HasSuffix(cf.Body, ".whl") {
-					dotIdx := strings.LastIndex(cf.Handler, ".")
-					if dotIdx < 1 {
-						return moerr.NewInvalidInput(execCtx.reqCtx, "handler '"+cf.Handler+"', when you import a *.whl, the handler should be in the format of '<file or module name>.<function name>'")
-					}
-				}
-			}
-			// upload
-			storageDir := string(cf.Name.Name.ObjectName) + "_" + strings.Join(typeList, "-") + "_"
-			cf.Body, err = Upload(ses, execCtx, cf.Body, storageDir)
-			if err != nil {
-				return err
-			}
-		}
-
-		nb := function.NonSqlUdfBody{
-			Handler: cf.Handler,
-			Import:  cf.Import,
-			Body:    cf.Body,
-		}
-		var byt []byte
-		byt, err = json.Marshal(nb)
-		if err != nil {
-			return err
-		}
-		// Keep raw JSON here; SQL-level escaping is applied below.
-		// Using strconv.Quote here would preserve backslashes before JSON quotes
-		// in storage and break json.Unmarshal when invoking python UDFs.
-		body = string(byt)
-	}
-	definition := userDefinedFunctionDefinition{
-		name:     string(cf.Name.Name.ObjectName),
-		args:     string(argsJson),
-		argTypes: argTypes,
-		retType:  retTypeStr,
-		body:     body,
-		lang:     cf.Language,
-		sqlMode:  sessionSQLModeForParser(ses),
-		dbName:   dbName,
-	}
-	if execResultArrayHasData(erArray) { // replace
-		id, err := erArray[0].GetInt64(execCtx.reqCtx, 0, 0)
-		if err != nil {
-			return err
-		}
+	if len(matchedIDs) == 1 { // replace
+		id := matchedIDs[0]
 		return persistUserDefinedFunction(
 			execCtx.reqCtx, bh, tenant, ses.GetTenantInfo().GetDefaultRoleID(), definition, &id,
 		)
@@ -12261,6 +12959,15 @@ func InitFunction(ses *Session, execCtx *ExecCtx, tenant *TenantInfo, cf *tree.C
 	return persistUserDefinedFunction(
 		execCtx.reqCtx, bh, tenant, ses.GetTenantInfo().GetDefaultRoleID(), definition, nil,
 	)
+}
+
+// Store definition metadata only when the body binds POW itself. Calls to
+// other SQL functions are bound with the callee's own persisted policy.
+func encodeSQLUdfDefinitionBody(body, sqlMode string) string {
+	if plan2.SQLUdfBodyReferencesPower(body, sqlMode) {
+		return function.EncodeSQLUdfBody(body)
+	}
+	return body
 }
 
 func escapeSQLStringForDoubleQuotes(s string) string {
@@ -12295,20 +13002,26 @@ func escapeSQLStringForDoubleQuotes(s string) string {
 // userDefinedFunctionDefinition is the function metadata kept outside
 // mo_tables. Callers control the transaction that persists it.
 type userDefinedFunctionDefinition struct {
-	name     string
-	args     string
-	argTypes string
-	retType  string
-	body     string
-	lang     string
-	sqlMode  string
-	dbName   string
+	name                      string
+	args                      string
+	argTypes                  string
+	canonicalInputDescriptor  string
+	returnDescriptor          string
+	signatureKeySchemaVersion int
+	signatureFingerprint      string
+	retType                   string
+	body                      string
+	lang                      string
+	sqlMode                   string
+	dbName                    string
 }
 
-// userDefinedFunctionArgumentTypes is the canonical identity of a function
-// overload. Argument names do not participate in function resolution, while
-// their ordered types do. Keep the zero-argument identity empty to match the
-// legacy json_extract(args, '$[*].type') IS NULL representation.
+// userDefinedFunctionArgumentTypes is the historical logical signature key
+// shared by ordinary SQL routines and by the compatibility columns of the
+// current Python catalog. Python's exact width/scale identity is stored in
+// canonical_input_descriptor; this helper deliberately remains limited to
+// ordered logical type names. Keep the zero-argument value empty to match the
+// historical json_extract(args, '$[*].type') IS NULL representation.
 func userDefinedFunctionArgumentTypes(argumentTypes []string) (string, error) {
 	if len(argumentTypes) == 0 {
 		return "", nil
@@ -12349,6 +13062,165 @@ func userDefinedFunctionArgumentTypesFromJSON(args string) (string, error) {
 	return userDefinedFunctionArgumentTypes(types)
 }
 
+// matchUserDefinedFunctionCandidates compares the current declaration with
+// every same-name routine in the namespace. SQL retains its historical
+// logical arg_types key; current Python rows additionally carry the exact
+// canonical descriptor. Looking at the full candidate set is necessary now
+// that Python width/scale overloads may share one logical OID sequence.
+func matchUserDefinedFunctionCandidates(
+	ctx context.Context,
+	results []ExecResult,
+	language, logicalArgTypes, exactArgTypes string,
+) ([]int64, error) {
+	result, err := candidateCatalogResultSet(results, "function catalog candidate lookup")
+	if err != nil {
+		return nil, err
+	}
+	if result == nil {
+		return nil, nil
+	}
+	if result.GetRowCount() == 0 {
+		return nil, nil
+	}
+	columnCount := result.GetColumnCount()
+	if columnCount < 4 {
+		return nil, moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: malformed function catalog candidate")
+	}
+	matched := make([]int64, 0, 1)
+	for row := uint64(0); row < result.GetRowCount(); row++ {
+		functionID, err := result.GetInt64(ctx, row, 0)
+		if err != nil {
+			return nil, err
+		}
+		args, err := result.GetString(ctx, row, 1)
+		if err != nil {
+			return nil, err
+		}
+		existingLanguage, err := result.GetString(ctx, row, 2)
+		if err != nil {
+			return nil, err
+		}
+		storedArgTypes, err := result.GetString(ctx, row, 3)
+		if err != nil {
+			return nil, err
+		}
+		existingLogical := storedArgTypes
+		if parsed, parseErr := userDefinedFunctionArgumentTypesFromJSON(args); parseErr == nil {
+			existingLogical = parsed
+		} else if existingLogical == "" {
+			return nil, moerr.NewInvalidInputNoCtxf(
+				"UNSUPPORTED_ROUTINE_VERSION: function %d has malformed argument metadata: %v", functionID, parseErr,
+			)
+		}
+
+		isMatch := false
+		if strings.EqualFold(language, string(tree.PYTHON)) {
+			existingCanonical := ""
+			if columnCount >= 5 {
+				existingCanonical, err = result.GetString(ctx, row, 4)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if strings.EqualFold(existingLanguage, string(tree.PYTHON)) {
+				if columnCount < 5 || existingCanonical == "" {
+					return nil, moerr.NewInvalidInputNoCtxf(
+						"UNSUPPORTED_ROUTINE_VERSION: Python function %d has no exact input descriptor",
+						functionID,
+					)
+				}
+				isMatch = existingCanonical == exactArgTypes
+			} else {
+				// SQL and Python share the historical logical namespace. The
+				// exact descriptor is only authoritative for a Python row.
+				isMatch = existingLogical == logicalArgTypes
+			}
+		} else {
+			// SQL and any unknown language still use the shared logical
+			// namespace until their own canonical descriptor contract is
+			// published.
+			isMatch = existingLogical == logicalArgTypes
+		}
+		if isMatch {
+			matched = append(matched, functionID)
+		}
+	}
+	return matched, nil
+}
+
+func normalizePythonFunctionDefinition(definition userDefinedFunctionDefinition) (userDefinedFunctionDefinition, error) {
+	body, err := function.DecodePythonRoutineBody(definition.body)
+	if err != nil {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python definition rejected before publication: %v", err,
+		)
+	}
+	canonicalInput, returnDescriptor, signatureFingerprint, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	if err != nil {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err,
+		)
+	}
+	if definition.canonicalInputDescriptor != "" && definition.canonicalInputDescriptor != canonicalInput {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: Python input descriptor does not match its definition")
+	}
+	if definition.returnDescriptor != "" && definition.returnDescriptor != returnDescriptor {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: Python return descriptor does not match its definition")
+	}
+	if definition.signatureKeySchemaVersion != 0 && definition.signatureKeySchemaVersion != udf.PythonSignatureKeySchemaVersion {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python signature key schema %d is not supported", definition.signatureKeySchemaVersion,
+		)
+	}
+	if definition.signatureFingerprint != "" && definition.signatureFingerprint != signatureFingerprint {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: Python signature fingerprint does not match its definition")
+	}
+	definition.canonicalInputDescriptor = canonicalInput
+	definition.returnDescriptor = returnDescriptor
+	definition.signatureKeySchemaVersion = udf.PythonSignatureKeySchemaVersion
+	definition.signatureFingerprint = signatureFingerprint
+	// The base catalog keeps the historical logical signature columns while the
+	// immutable revision keeps the exact Python descriptors.  Both are
+	// execution authority: accepting a caller-supplied args/retType pair that
+	// disagrees with the typed body would publish an identity whose shared
+	// overload key and immutable revision describe different functions.  That
+	// malformed row would only be discovered on a later read or plan bind.
+	logicalArgTypes, err := userDefinedFunctionArgumentTypesFromJSON(definition.args)
+	if err != nil {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python logical argument metadata is invalid: %v", err,
+		)
+	}
+	expectedLogicalTypes := make([]string, len(body.ArgTypes))
+	for index, descriptor := range body.ArgTypes {
+		expectedLogicalTypes[index] = function.PythonCatalogTypeName(descriptor.Type())
+	}
+	expectedLogicalArgTypes, err := userDefinedFunctionArgumentTypes(expectedLogicalTypes)
+	if err != nil {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python typed argument metadata is invalid: %v", err,
+		)
+	}
+	if logicalArgTypes != expectedLogicalArgTypes {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python catalog arguments %q do not match the typed body %q",
+			logicalArgTypes, expectedLogicalArgTypes,
+		)
+	}
+	if !routineRevisionReturnTypeMatches(definition.retType, body.ReturnType.Type().Oid) {
+		return userDefinedFunctionDefinition{}, moerr.NewInvalidInputNoCtxf(
+			"UNSUPPORTED_ROUTINE_VERSION: Python catalog return type %q does not match the typed body %q",
+			definition.retType, body.ReturnType.Type().Oid.String(),
+		)
+	}
+	// Keep arg_types canonicalized from the typed body. The exact Python
+	// descriptor belongs in canonical_input_descriptor and in the immutable
+	// revision row; the shared logical key is derived from the same source so
+	// SQL readers and Python readers cannot drift.
+	definition.argTypes = expectedLogicalArgTypes
+	return definition, nil
+}
+
 // persistUserDefinedFunction writes function metadata into the caller-owned
 // transaction. A non-nil functionID replaces that existing definition.
 func persistUserDefinedFunction(
@@ -12359,22 +13231,408 @@ func persistUserDefinedFunction(
 	definition userDefinedFunctionDefinition,
 	functionID *int64,
 ) error {
-	body := escapeSQLStringForDoubleQuotes(definition.body)
 	sqlMode := plan2.EscapeFormat(definition.sqlMode)
+	securityType := "DEFINER"
+	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+		// Python handlers run with the caller's execution frame in the current
+		// contract.  They cannot declare DEFINER semantics; keeping this value
+		// in the shared catalog makes the security decision visible to readers
+		// and prevents a Python row from inheriting the SQL UDF default.
+		securityType = "INVOKER"
+	}
+	var revisionCatalogReady bool
+	if !strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+		var err error
+		revisionCatalogReady, err = functionRevisionCatalogAvailable(ctx, bh)
+		if err != nil {
+			return err
+		}
+	}
 	if functionID != nil {
-		return bh.Exec(ctx, fmt.Sprintf(updateMoUserDefinedFunctionFormat,
+		previousLanguage, err := readUserDefinedFunctionLanguage(ctx, bh, *functionID)
+		if err != nil {
+			return err
+		}
+		if previousLanguage == "" || !strings.EqualFold(previousLanguage, definition.lang) {
+			return moerr.NewInvalidInputNoCtxf(
+				"UNSUPPORTED_ROUTINE_VERSION: function identity %d cannot change language from %q to %q; use DROP and CREATE",
+				*functionID, previousLanguage, definition.lang,
+			)
+		}
+		var previousRevision, previousNamespace uint64
+		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+			// Validate the current head and definition before touching the legacy
+			// compatibility row. A historical Python demo has no immutable
+			// revision and must be rejected without partially rewriting its body.
+			var readErr error
+			previousRevision, previousNamespace, readErr = readPythonRevisionHead(ctx, bh, *functionID)
+			if readErr != nil {
+				return readErr
+			}
+			if previousRevision == 0 || previousNamespace == 0 {
+				return moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: legacy Python definition requires DROP and CREATE")
+			}
+			candidate, err := function.DecodePythonRoutineBody(definition.body)
+			if err != nil {
+				return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python definition rejected before publication: %v", err)
+			}
+			previousBody, err := readPythonRevisionBody(ctx, bh, *functionID, previousRevision, previousNamespace)
+			if err != nil {
+				return err
+			}
+			previous, err := function.DecodePythonRoutineBody(previousBody)
+			if err != nil {
+				return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: current Python revision %d is invalid: %v", previousRevision, err)
+			}
+			if !samePythonRoutineSignature(previous, candidate) {
+				return moerr.NewInvalidInputNoCtxf(
+					"UNSUPPORTED_ROUTINE_VERSION: Python REPLACE cannot change input or return descriptor; use DROP and CREATE",
+				)
+			}
+			// Compare the immutable candidate signature with the active revision
+			// before validating the compatibility columns. A REPLACE that changes
+			// the descriptor must report the stable identity error even when its
+			// caller-supplied logical args/return fields are stale; otherwise the
+			// same invalid operation produces a different error depending on which
+			// catalog projection is checked first. No catalog write has happened
+			// at this point.
+			definition, err = normalizePythonFunctionDefinition(definition)
+			if err != nil {
+				return err
+			}
+		} else if revisionCatalogReady {
+			var readErr error
+			previousRevision, previousNamespace, readErr = readFunctionRevisionHead(ctx, bh, *functionID)
+			if readErr != nil {
+				return readErr
+			}
+			if (previousRevision == 0) != (previousNamespace == 0) {
+				return moerr.NewInvalidInputNoCtxf(
+					"UNSUPPORTED_ROUTINE_VERSION: function identity %d has an invalid revision head",
+					*functionID,
+				)
+			}
+		}
+		definer, err := canonicalRoutineDefiner(ctx, bh, tenant)
+		if err != nil {
+			return err
+		}
+		body := escapeSQLStringForDoubleQuotes(definition.body)
+		if err := bh.Exec(ctx, fmt.Sprintf(updateMoUserDefinedFunctionFormat,
 			ownerRoleID,
 			definition.args,
 			definition.argTypes, definition.retType, body, definition.lang,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
-			int32(*functionID)))
+			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode,
+			int32(*functionID))); err != nil {
+			return err
+		}
+		if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+			nextRevision := previousRevision + 1
+			nextNamespace := previousNamespace + 1
+			if err := insertPythonRevision(ctx, bh, definition, *functionID, nextRevision, nextNamespace); err != nil {
+				return err
+			}
+			return activateFunctionRevision(ctx, bh, *functionID, nextRevision, nextNamespace)
+		}
+		if !revisionCatalogReady {
+			return nil
+		}
+		nextRevision := previousRevision + 1
+		nextNamespace := previousNamespace + 1
+		if previousRevision == 0 || previousNamespace == 0 {
+			nextRevision = 1
+			nextNamespace = 1
+		}
+		if err := insertSQLRevision(ctx, bh, definition, *functionID, nextRevision, nextNamespace); err != nil {
+			return err
+		}
+		return activateFunctionRevision(ctx, bh, *functionID, nextRevision, nextNamespace)
 	}
-	return bh.Exec(ctx, fmt.Sprintf(initMoUserDefinedFunctionFormat,
-		definition.name,
-		ownerRoleID,
-		definition.args,
-		definition.argTypes, definition.retType, body, definition.lang, definition.dbName,
-		tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode))
+	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+		// A current Python definition must be valid before the base catalog row
+		// is created. The caller owns the transaction, but rejecting before the
+		// first write also keeps direct/background writers from leaving a
+		// partially published identity when validation fails.
+		var err error
+		definition, err = normalizePythonFunctionDefinition(definition)
+		if err != nil {
+			return err
+		}
+	}
+	definer, err := canonicalRoutineDefiner(ctx, bh, tenant)
+	if err != nil {
+		return err
+	}
+	body := escapeSQLStringForDoubleQuotes(definition.body)
+	created := types.CurrentTimestamp().String2(time.UTC, 0)
+	var insertSQL string
+	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+		canonicalInputDescriptor := escapeSQLStringForDoubleQuotes(definition.canonicalInputDescriptor)
+		returnDescriptor := escapeSQLStringForDoubleQuotes(definition.returnDescriptor)
+		insertSQL = fmt.Sprintf(initMoUserDefinedFunctionFormat,
+			definition.name,
+			ownerRoleID,
+			definition.args,
+			definition.argTypes, canonicalInputDescriptor, returnDescriptor, definition.signatureKeySchemaVersion,
+			definition.signatureFingerprint, definition.retType, body, definition.lang, definition.dbName,
+			quoteSQLStringLiteral(definer), created, created, "FUNCTION", securityType, "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
+	} else {
+		// Keep ordinary SQL UDF creation independent of the Python catalog
+		// columns when the historical tenant schema lacks revision metadata.
+		insertSQL = fmt.Sprintf(initMoUserDefinedFunctionSQLFormat,
+			definition.name,
+			ownerRoleID,
+			definition.args,
+			definition.argTypes, definition.retType, body, definition.lang, definition.dbName,
+			quoteSQLStringLiteral(definer), created, created, "FUNCTION", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci", sqlMode)
+	}
+	if err := bh.Exec(ctx, insertSQL); err != nil {
+		return err
+	}
+	if strings.EqualFold(definition.lang, string(tree.PYTHON)) {
+		functionIDValue, err := findPersistedFunctionID(ctx, bh, definition)
+		if err != nil {
+			return err
+		}
+		if err := insertPythonRevision(ctx, bh, definition, functionIDValue, 1, 1); err != nil {
+			return err
+		}
+		return activateFunctionRevision(ctx, bh, functionIDValue, 1, 1)
+	}
+	if !revisionCatalogReady {
+		return nil
+	}
+	functionIDValue, err := findPersistedSQLFunctionID(ctx, bh, definition)
+	if err != nil {
+		return err
+	}
+	if err := insertSQLRevision(ctx, bh, definition, functionIDValue, 1, 1); err != nil {
+		return err
+	}
+	return activateFunctionRevision(ctx, bh, functionIDValue, 1, 1)
+}
+
+func readUserDefinedFunctionLanguage(ctx context.Context, bh BackgroundExec, functionID int64) (string, error) {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select language from mo_catalog.mo_user_defined_function where function_id = %d;",
+		functionID,
+	)); err != nil {
+		return "", err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return "", err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("function identity %d while replacing", functionID))
+	if err != nil {
+		return "", err
+	}
+	language, err := row.GetString(ctx, 0, 0)
+	if err != nil {
+		return "", err
+	}
+	return language, nil
+}
+
+func readPythonRevisionBody(ctx context.Context, bh BackgroundExec, functionID int64, revision, namespace uint64) (string, error) {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select body from mo_catalog.mo_function_revisions where function_id = %d and revision = %d and namespace_version = %d;",
+		functionID, revision, namespace,
+	)); err != nil {
+		return "", errutil.Wrapf(err, "UNSUPPORTED_ROUTINE_VERSION: Python revision %d is unavailable", revision)
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return "", err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("UNSUPPORTED_ROUTINE_VERSION: Python revision %d", revision))
+	if err != nil {
+		return "", err
+	}
+	body, err := row.GetString(ctx, 0, 0)
+	if err != nil {
+		return "", err
+	}
+	return body, nil
+}
+
+func samePythonRoutineSignature(left, right function.PythonRoutineBody) bool {
+	if len(left.ArgTypes) != len(right.ArgTypes) {
+		return false
+	}
+	for index := range left.ArgTypes {
+		if left.ArgTypes[index] != right.ArgTypes[index] {
+			return false
+		}
+	}
+	return left.ReturnType != nil && right.ReturnType != nil && *left.ReturnType == *right.ReturnType
+}
+
+func readPythonRevisionHead(ctx context.Context, bh BackgroundExec, functionID int64) (uint64, uint64, error) {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select active_revision, namespace_version from mo_catalog.mo_user_defined_function where function_id = %d;",
+		functionID,
+	)); err != nil {
+		return 0, 0, err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return 0, 0, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("function identity %d while publishing Python revision", functionID))
+	if err != nil {
+		return 0, 0, err
+	}
+	revision, err := row.GetInt64(ctx, 0, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	namespace, err := row.GetInt64(ctx, 0, 1)
+	if err != nil {
+		return 0, 0, err
+	}
+	if revision < 0 || namespace < 0 {
+		return 0, 0, moerr.NewInvalidInputNoCtxf("function identity %d has invalid Python revision head", functionID)
+	}
+	return uint64(revision), uint64(namespace), nil
+}
+
+func findPersistedFunctionID(ctx context.Context, bh BackgroundExec, definition userDefinedFunctionDefinition) (int64, error) {
+	bh.ClearExecResultSet()
+	query := fmt.Sprintf(
+		`select function_id from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" and canonical_input_descriptor = "%s" and language = '%s' order by function_id desc limit 1;`,
+		escapeSQLStringForDoubleQuotes(definition.name),
+		escapeSQLStringForDoubleQuotes(definition.dbName),
+		escapeSQLStringForDoubleQuotes(definition.canonicalInputDescriptor),
+		escapeSQLStringForDoubleQuotes(definition.lang),
+	)
+	if err := bh.Exec(ctx, query); err != nil {
+		return 0, err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return 0, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, "Python function identity after creation")
+	if err != nil {
+		return 0, err
+	}
+	return row.GetInt64(ctx, 0, 0)
+}
+
+func findPersistedSQLFunctionID(ctx context.Context, bh BackgroundExec, definition userDefinedFunctionDefinition) (int64, error) {
+	bh.ClearExecResultSet()
+	query := fmt.Sprintf(
+		`select function_id from mo_catalog.mo_user_defined_function where name = "%s" and db = "%s" and arg_types = %s and language = '%s' order by function_id desc limit 1;`,
+		escapeSQLStringForDoubleQuotes(definition.name),
+		escapeSQLStringForDoubleQuotes(definition.dbName),
+		quoteSQLStringLiteral(definition.argTypes),
+		escapeSQLStringForDoubleQuotes(definition.lang),
+	)
+	if err := bh.Exec(ctx, query); err != nil {
+		return 0, err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return 0, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, "SQL function identity after creation")
+	if err != nil {
+		return 0, err
+	}
+	return row.GetInt64(ctx, 0, 0)
+}
+
+func insertPythonRevision(ctx context.Context, bh BackgroundExec, definition userDefinedFunctionDefinition, functionID int64, revision, namespace uint64) error {
+	body, err := function.DecodePythonRoutineBody(definition.body)
+	if err != nil {
+		return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python definition rejected before publication: %v", err)
+	}
+	fingerprint, err := function.PythonRoutineFingerprint(definition.body)
+	if err != nil {
+		return err
+	}
+	canonicalInput, _, _, err := function.PythonSignatureMetadata(body.ArgTypes, body.ReturnType)
+	if err != nil {
+		return moerr.NewInvalidInputNoCtxf("UNSUPPORTED_ROUTINE_VERSION: Python signature rejected before publication: %v", err)
+	}
+	if definition.canonicalInputDescriptor != "" && definition.canonicalInputDescriptor != canonicalInput {
+		return moerr.NewInvalidInputNoCtx("UNSUPPORTED_ROUTINE_VERSION: Python input descriptor does not match its definition")
+	}
+	quote := func(value string) string { return escapeSQLStringForDoubleQuotes(value) }
+	created := types.CurrentTimestamp().String2(time.UTC, 0)
+	sql := fmt.Sprintf(`insert into mo_catalog.mo_function_revisions(
+		function_id, revision, namespace_version, name, args, arg_types, rettype, body,
+		language, definition_schema_version, abi_contract, adapter_version,
+		artifact_digest, environment_digest, sdk_version, null_policy, volatility,
+		definition_fingerprint, created_time, security_type) values (
+		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "%s", "%s", "%s", "%s", "%s", "%s", "VOLATILE", "%s", "%s", "INVOKER");`,
+		functionID, revision, namespace, quote(definition.name), quote(definition.args), quote(canonicalInput),
+		quote(definition.retType), quote(definition.body), quote(definition.lang), body.DefinitionSchemaVersion,
+		quote(body.ABIContract), quote(body.AdapterVersion), quote(body.ArtifactDigest), quote(body.EnvironmentDigest),
+		quote(body.SDKVersion), quote(body.NullPolicy), quote(fingerprint), created,
+	)
+	return bh.Exec(ctx, sql)
+}
+
+func insertSQLRevision(ctx context.Context, bh BackgroundExec, definition userDefinedFunctionDefinition, functionID int64, revision, namespace uint64) error {
+	fingerprint, err := function.SQLRoutineFingerprint(definition.body, definition.argTypes, definition.retType)
+	if err != nil {
+		return moerr.NewInvalidInputNoCtxf("SQL definition rejected before publication: %v", err)
+	}
+	quote := func(value string) string { return escapeSQLStringForDoubleQuotes(value) }
+	created := types.CurrentTimestamp().String2(time.UTC, 0)
+	sql := fmt.Sprintf(`insert into mo_catalog.mo_function_revisions(
+		function_id, revision, namespace_version, name, args, arg_types, rettype, body,
+		language, definition_schema_version, abi_contract, adapter_version,
+		artifact_digest, environment_digest, sdk_version, null_policy, volatility,
+		definition_fingerprint, created_time, security_type) values (
+		%d, %d, %d, "%s", "%s", "%s", "%s", "%s", "%s", %d, "", "", "", "", "", "%s", "VOLATILE", "%s", "%s", "DEFINER");`,
+		functionID, revision, namespace, quote(definition.name), quote(definition.args),
+		quote(definition.argTypes), quote(definition.retType), quote(definition.body), quote(definition.lang),
+		udf.SQLDefinitionSchemaVersion, quote(udf.NullCallHandler), quote(fingerprint), created,
+	)
+	return bh.Exec(ctx, sql)
+}
+
+func readFunctionRevisionHead(ctx context.Context, bh BackgroundExec, functionID int64) (uint64, uint64, error) {
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, fmt.Sprintf(
+		"select active_revision, namespace_version from mo_catalog.mo_user_defined_function where function_id = %d;",
+		functionID,
+	)); err != nil {
+		return 0, 0, err
+	}
+	rows, err := getResultSet(ctx, bh)
+	if err != nil {
+		return 0, 0, err
+	}
+	row, err := exactlyOneCatalogRow(ctx, rows, fmt.Sprintf("function identity %d while publishing a revision", functionID))
+	if err != nil {
+		return 0, 0, err
+	}
+	revision, err := row.GetInt64(ctx, 0, 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	namespace, err := row.GetInt64(ctx, 0, 1)
+	if err != nil {
+		return 0, 0, err
+	}
+	if revision < 0 || namespace < 0 {
+		return 0, 0, moerr.NewInvalidInputNoCtxf("function identity %d has an invalid revision head", functionID)
+	}
+	return uint64(revision), uint64(namespace), nil
+}
+
+func activateFunctionRevision(ctx context.Context, bh BackgroundExec, functionID int64, revision, namespace uint64) error {
+	return bh.Exec(ctx, fmt.Sprintf(
+		"update mo_catalog.mo_user_defined_function set active_revision = %d, namespace_version = %d where function_id = %d;",
+		revision, namespace, functionID,
+	))
 }
 
 // storedProcedureDefinition is the procedure metadata kept outside mo_tables.
@@ -12478,6 +13736,11 @@ func persistStoredProcedure(
 	definition storedProcedureDefinition,
 	erArray []ExecResult,
 ) error {
+	definer, err := canonicalRoutineDefiner(ctx, bh, tenant)
+	if err != nil {
+		return err
+	}
+
 	var persistSQL string
 	if execResultArrayHasData(erArray) {
 		id, err := erArray[0].GetInt64(ctx, 0, 0)
@@ -12487,14 +13750,14 @@ func persistStoredProcedure(
 		persistSQL = fmt.Sprintf(updateMoStoredProcedureFormat,
 			definition.args,
 			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci",
+			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci",
 			int32(id))
 	} else {
 		persistSQL = fmt.Sprintf(initMoStoredProcedureFormat,
 			definition.name,
 			definition.args,
 			definition.lang, plan2.EscapeFormat(definition.body), plan2.EscapeFormat(definition.sqlMode), definition.dbName,
-			tenant.GetUser(), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
+			quoteSQLStringLiteral(definer), types.CurrentTimestamp().String2(time.UTC, 0), types.CurrentTimestamp().String2(time.UTC, 0), "PROCEDURE", "DEFINER", "", "utf8mb4", "utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci")
 	}
 	return bh.Exec(ctx, persistSQL)
 }
@@ -12505,18 +13768,19 @@ func InitProcedure(ctx context.Context, ses *Session, tenant *TenantInfo, cp *tr
 		return err
 	}
 
-	bh := ses.GetBackgroundExec(ctx)
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
 	defer bh.Close()
-	erArray, err := prepareStoredProcedurePersistence(ctx, bh, definition, cp.Replace)
-	if err != nil {
-		return err
-	}
 	if err = bh.Exec(ctx, "begin;"); err != nil {
 		return err
 	}
 	defer func() {
 		err = finishTxn(ctx, bh, err)
 	}()
+
+	erArray, err := prepareStoredProcedurePersistence(ctx, bh, definition, cp.Replace)
+	if err != nil {
+		return err
+	}
 
 	return persistStoredProcedure(ctx, bh, tenant, definition, erArray)
 }
@@ -12924,7 +14188,7 @@ func doInterpretCall(
 	}
 
 	var interpreter Interpreter
-	interpreter.ctx = ctx
+	interpreter.ctx = withHiddenIndexCaller(ctx, ses)
 	interpreter.fmtctx = fmtctx
 	interpreter.ses = ses
 	interpreter.varScope = &varScope
@@ -12954,7 +14218,7 @@ func doInterpretCall(
 			return nil, err
 		}
 
-		interpreter.ctx, err = enterSQLProcedure(ctx, ses, dbName, string(call.Name.Name.ObjectName))
+		interpreter.ctx, err = enterSQLProcedure(interpreter.ctx, ses, dbName, string(call.Name.Name.ObjectName))
 		if err != nil {
 			return nil, err
 		}
@@ -12977,7 +14241,7 @@ func doInterpretCall(
 		if readOnly {
 			return nil, moerr.NewCantExecuteInReadOnlyTransaction(ctx)
 		}
-		interpreter.ctx, err = enterSQLProcedure(ctx, ses, dbName, string(call.Name.Name.ObjectName))
+		interpreter.ctx, err = enterSQLProcedure(interpreter.ctx, ses, dbName, string(call.Name.Name.ObjectName))
 		if err != nil {
 			return nil, err
 		}

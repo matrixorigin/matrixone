@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -25,17 +24,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
 )
 
 type historicalColumnsContext struct {
 	*MockCompilerContext
-	resolve func(string, string, *Snapshot) (*ObjectRef, *TableDef, error)
+	resolve func(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error)
 }
 
-func (c *historicalColumnsContext) Resolve(db, table string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
-	return c.resolve(db, table, snapshot)
+func (c *historicalColumnsContext) Resolve(db, table string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
+	borrowOutput.Reset()
+	return c.resolve(db, table, snapshot, nil)
 }
 
 // preChangeCurrentColumnsDDL reproduces the undecorated current template a
@@ -164,7 +165,7 @@ func TestHistoricalViewColumnsSQL(t *testing.T) {
 			}
 			calls := 0
 			ctx := &historicalColumnsContext{MockCompilerContext: mock}
-			ctx.resolve = func(db, table string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+			ctx.resolve = func(db, table string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
 				calls++
 				require.Equal(t, "information_schema", db)
 				require.Equal(t, "columns", table)

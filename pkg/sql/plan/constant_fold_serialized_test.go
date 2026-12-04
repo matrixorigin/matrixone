@@ -21,13 +21,14 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
-	"github.com/stretchr/testify/require"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/stretchr/testify/require"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -160,7 +161,7 @@ func TestDecimal256ConstantFoldBoundaries(t *testing.T) {
 						require.NoError(t, decoded.Unmarshal(encoded))
 						got = decoded
 					}
-					input := batch.New(nil)
+					input := batch.NewWithSize(0)
 					defer input.Clean(proc.Mp())
 					input.SetRowCount(3)
 					result, free, err := colexec.GetReadonlyResultFromExpression(proc, got, []*batch.Batch{input})
@@ -301,7 +302,7 @@ func TestOptimizerConstantFoldsNegativeSecToTime(t *testing.T) {
 	stmt, err := mysql.ParseOne(t.Context(), "select sec_to_time(-2378)", 1)
 	require.NoError(t, err)
 
-	query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false)
+	query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, query.Steps)
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -395,8 +396,8 @@ func TestConstantFoldPreservesSerialCastSemantics(t *testing.T) {
 	defer foldedFree()
 	require.Equal(
 		t,
-		rule.GetConstantValue(runtimeResult, false, 0),
-		rule.GetConstantValue(foldedResult, false, 0),
+		rule.GetConstantValue(runtimeResult, false, 0, types.StringSourceExpression),
+		rule.GetConstantValue(foldedResult, false, 0, types.StringSourceExpression),
 		"constant folding changed the expression value",
 	)
 }
@@ -458,7 +459,7 @@ func TestOptimizerPreservesByteIdenticalSerializedProvenance(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false)
+			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 			require.NotEmpty(t, query.Steps)
 			root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -494,7 +495,7 @@ func TestOptimizerPreservesSerializedListProvenance(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false)
+			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			literalVecExpr := findFirstLiteralVecExpr(query)
@@ -530,7 +531,7 @@ func TestOptimizerDoesNotTreatSerializedProvenanceAsFilterValue(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false)
+			query, err := NewBaseOptimizer(NewMockCompilerContext(true, newPlanTestProcess(t))).Optimize(stmt, false, nil)
 			require.NoError(t, err)
 
 			seenScan := false
@@ -633,8 +634,7 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 			)
 			require.NoError(t, evalErr)
 			defer free()
-			require.Equal(t, types.RuntimeStringText, result.GetRuntimeStringDomainAt(0))
-			require.Equal(t, types.RuntimeStringInherit, result.GetRuntimeStringDomainAt(1))
+			require.Equal(t, types.StringDomainBinary, types.StaticStringDomain(*result.GetType()))
 		})
 	}
 
@@ -667,19 +667,13 @@ func TestConstantListFoldPreservesPerItemStringProvenance(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(payload, decodedControl))
 	require.Equal(t, foldedControl.GetVec().GetStringSource(),
 		decodedControl.GetVec().GetStringSource())
-	result, free, evalErr := colexec.GetReadonlyResultFromExpression(
-		proc, foldedControl, []*batch.Batch{batch.EmptyForConstFoldBatch},
-	)
-	require.NoError(t, evalErr)
-	defer free()
-	require.Equal(t, types.StringSourceLiteral, result.GetStringSourceAt(0))
 }
 
 func TestConstantFoldPreservesExplicitCastSource(t *testing.T) {
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	stmt, err := mysql.ParseOne(t.Context(), "select cast('x' as char)", 1)
 	require.NoError(t, err)
-	pl, err := BuildPlan(ctx, stmt, false)
+	pl, err := BuildPlan(ctx, stmt, false, nil)
 	require.NoError(t, err)
 	query := pl.GetQuery()
 	root := query.Nodes[query.Steps[len(query.Steps)-1]]
@@ -704,37 +698,18 @@ func TestConstantFoldPreservesExplicitCastSource(t *testing.T) {
 	require.Equal(t, folded.GetLit().GetStringSource(), decoded.GetLit().GetStringSource())
 	require.Equal(t, exprStructuralHash(folded), exprStructuralHash(decoded))
 	require.True(t, exprStructuralEqual(folded, decoded))
-
-	result, free, err := colexec.GetReadonlyResultFromExpression(
-		ctx.GetProcess(), decoded, []*batch.Batch{batch.EmptyForConstFoldBatch})
-	require.NoError(t, err)
-	defer free()
-	require.Equal(t, types.StringSourceExpression, result.GetStringSourceAt(0))
-
-	plain := &planpb.Expr{
-		Typ: planpb.Type{Id: int32(types.T_varchar)},
-		Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{
-			Value: &planpb.Literal_Sval{Sval: "x"},
-		}},
-	}
-	plainResult, plainFree, err := colexec.GetReadonlyResultFromExpression(
-		ctx.GetProcess(), plain, []*batch.Batch{batch.EmptyForConstFoldBatch})
-	require.NoError(t, err)
-	defer plainFree()
-	require.Equal(t, types.StringSourceLiteral, plainResult.GetStringSourceAt(0))
 }
 
 func TestMakeInExprRuntimePayloadKeepsExpressionSource(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	scanKeys := vector.NewVec(types.T_varchar.ToType())
+	scanKeys := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendBytes(scanKeys, []byte("runtime-key"), false, proc.Mp()))
-	require.Equal(t, types.StringSourceExpression, scanKeys.GetStringSourceAt(0))
 	data, err := scanKeys.MarshalBinary()
 	require.NoError(t, err)
 	scanKeys.Free(proc.Mp())
 
 	typ := planpb.Type{Id: int32(types.T_varchar)}
-	inExpr := MakeInExpr(t.Context(), &planpb.Expr{
+	inExpr := sqlutil.MakeInExpr(t.Context(), &planpb.Expr{
 		Typ: typ,
 		Expr: &planpb.Expr_Col{Col: &planpb.ColRef{
 			RelPos: 0,
@@ -743,32 +718,26 @@ func TestMakeInExprRuntimePayloadKeepsExpressionSource(t *testing.T) {
 	}, 1, data, false)
 	runtimePayload := inExpr.GetF().Args[1]
 	require.Zero(t, runtimePayload.GetVec().GetStringSource())
-
-	result, free, evalErr := colexec.GetReadonlyResultFromExpression(
-		proc, runtimePayload, []*batch.Batch{batch.EmptyForConstFoldBatch},
-	)
-	require.NoError(t, evalErr)
-	defer free()
-	require.Equal(t, types.StringSourceExpression, result.GetStringSourceAt(0))
 }
 
 func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 	tests := []struct {
 		name       string
 		sql        string
-		wantDomain types.RuntimeStringDomain
+		wantDomain types.StringDomain
 		wantFold   bool
 	}{
-		{name: "if text to binary", sql: "select if(true, 'selected', cast('fallback' as varbinary))", wantDomain: types.RuntimeStringText, wantFold: true},
-		{name: "case runtime control", sql: "select case when true then 'selected' else cast('fallback' as varbinary) end", wantDomain: types.RuntimeStringText},
-		{name: "coalesce binary to text", sql: "select coalesce(_binary'selected', cast('fallback' as char))", wantDomain: types.RuntimeStringBinary, wantFold: true},
+		{name: "if text to binary", sql: "select if(true, 'selected', cast('fallback' as varbinary))", wantDomain: types.StringDomainBinary, wantFold: true},
+		{name: "case runtime control", sql: "select case when true then 'selected' else cast('fallback' as varbinary) end", wantDomain: types.StringDomainBinary},
+		// A CAST is IMPLICIT and outranks the COERCIBLE binary literal (MySQL).
+		{name: "coalesce binary to text", sql: "select coalesce(_binary'selected', cast('fallback' as char))", wantDomain: types.StringDomainText, wantFold: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 			stmt, err := mysql.ParseOne(t.Context(), test.sql, 1)
 			require.NoError(t, err)
-			pl, err := BuildPlan(ctx, stmt, false)
+			pl, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err)
 			query := pl.GetQuery()
 			require.NotEmpty(t, query.Steps)
@@ -803,7 +772,7 @@ func TestConstantFoldPreservesSelectedStringDomain(t *testing.T) {
 					require.NoError(t, evalErr)
 					defer free()
 					require.Equal(t, "selected", result.GetStringAt(0))
-					require.Equal(t, test.wantDomain, result.GetRuntimeStringDomainAt(0))
+					require.Equal(t, test.wantDomain, types.StaticStringDomain(*result.GetType()))
 				})
 			}
 		})

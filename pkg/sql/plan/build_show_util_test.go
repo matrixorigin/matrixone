@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -36,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,7 +290,7 @@ func TestCreateAndAlterCopyTablePreserveIndexVisibility(t *testing.T) {
 
 	got, _, err := constructCreateTableSQL(
 		&mock.ctxt, tableDef, nil, true, nil, true, nil,
-		false, "",
+		false, "", nil, nil, nil,
 	)
 	require.NoError(t, err)
 	require.Contains(t, got, "UNIQUE KEY `uq_invisible` (`b`) INVISIBLE")
@@ -489,6 +489,38 @@ func Test_ShowCreateTableQuotesIncludedColumns(t *testing.T) {
 	require.Contains(t, got, "INCLUDE (`status`)")
 }
 
+func Test_ShowCreateTableRendersApostropheIncludeColumns(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	tableDef, err := buildTestCreateTableStmt(mock, "CREATE TABLE vector_src_apostrophe (\n\tid INT NOT NULL,\n\tembedding VECF32(3),\n\t`pay'load` INT,\n\tPRIMARY KEY (id)\n)")
+	require.NoError(t, err)
+
+	tableDef.Indexes = append(tableDef.Indexes, &plan.IndexDef{
+		IndexName:       "idx_vec_apostrophe",
+		Parts:           []string{"embedding"},
+		IndexAlgo:       catalog.MoIndexIvfFlatAlgo.ToString(),
+		IndexAlgoParams: `{"lists":"1","op_type":"vector_l2_ops"}`,
+		IncludedColumns: []string{"pay'load"},
+	})
+
+	got, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, nil, false, nil)
+	require.NoError(t, err)
+	// Apostrophes are ordinary identifier bytes inside backticks; doubling
+	// them is string-literal escaping and would replay as `pay''load`.
+	require.Contains(t, got, "INCLUDE (`pay'load`)")
+	require.NotContains(t, got, "pay''load")
+}
+
+func Test_ShowCreateTableRendersApostropheCheckName(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	tableDef, err := buildTestCreateTableStmt(mock, "CREATE TABLE check_src_apostrophe (\n\tid INT NOT NULL,\n\tv INT,\n\tPRIMARY KEY (id),\n\tCONSTRAINT `c'k` CHECK (v >= 0)\n)")
+	require.NoError(t, err)
+
+	got, _, err := ConstructCreateTableSQL(&mock.ctxt, tableDef, nil, false, nil)
+	require.NoError(t, err)
+	require.Contains(t, got, "CONSTRAINT `c'k` CHECK")
+	require.NotContains(t, got, "c''k")
+}
+
 func Test_ShowCreateTableRendersSingleIncludeWhenAlgoParamsAlsoCarryIncludeColumns(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -622,7 +654,7 @@ func TestConstructCreateTableSQLPreservesCheckAcrossSQLModes(t *testing.T) {
 		)
 		require.NoError(t, err)
 		defer stmt.Free()
-		built, err := BuildPlan(&mock.ctxt, stmt, false)
+		built, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 		require.NoError(t, err)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
@@ -821,7 +853,7 @@ func TestConstructCreateTableSQLPreservesPropertiesAcrossSQLModes(t *testing.T) 
 			sourceStmt, err := mysql.ParseOneWithSQLMode(t.Context(), tc.sourceSQL, 1, tc.mode)
 			require.NoError(t, err)
 			t.Cleanup(sourceStmt.Free)
-			sourcePlan, err := BuildPlan(&mock.ctxt, sourceStmt, false)
+			sourcePlan, err := BuildPlan(&mock.ctxt, sourceStmt, false, nil)
 			require.NoError(t, err)
 			sourceDef := sourcePlan.GetDdl().GetCreateTable().GetTableDef()
 
@@ -832,12 +864,12 @@ func TestConstructCreateTableSQLPreservesPropertiesAcrossSQLModes(t *testing.T) 
 			replayedStmt, err := mysql.ParseOneWithSQLMode(t.Context(), showSQL, 1, tc.mode)
 			require.NoError(t, err, showSQL)
 			t.Cleanup(replayedStmt.Free)
-			replayedPlan, err := BuildPlan(&mock.ctxt, replayedStmt, false)
+			replayedPlan, err := BuildPlan(&mock.ctxt, replayedStmt, false, nil)
 			require.NoError(t, err)
 			replayedDef := replayedPlan.GetDdl().GetCreateTable().GetTableDef()
 
 			require.Equal(t, tablePropertiesForTest(sourceDef), tablePropertiesForTest(replayedDef))
-			internalPlan, err := BuildPlan(&mock.ctxt, rewritten, false)
+			internalPlan, err := BuildPlan(&mock.ctxt, rewritten, false, nil)
 			require.NoError(t, err)
 			require.Equal(t, tablePropertiesForTest(sourceDef), tablePropertiesForTest(internalPlan.GetDdl().GetCreateTable().GetTableDef()))
 		})
@@ -868,7 +900,7 @@ func buildTestCreateTableStmt(opt Optimizer, sql string) (*TableDef, error) {
 	}
 	// this sql always return single statement
 	context := opt.CurrentContext()
-	ddlPlan, err := BuildPlan(context, statements[0], false)
+	ddlPlan, err := BuildPlan(context, statements[0], false, nil)
 	//if ddlPlan != nil {
 	//	testDeepCopy(ddlPlan)
 	//}
@@ -1753,7 +1785,7 @@ func textMinForShowCreateTest(t *testing.T, typ plan.Type) string {
 	mp := mpool.MustNewZero()
 	runtimeType := types.NewWithCharset(
 		types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset))
-	input := vector.NewVec(runtimeType)
+	input := vector.NewVec(runtimeType, mp)
 	defer input.Free(mp)
 	for _, value := range []string{"a", "B"} {
 		require.NoError(t, vector.AppendBytes(input, []byte(value), false, mp))
@@ -1796,7 +1828,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 				empty_enum enum(''), enum_flag enum(%s), set_flag set(%s))`, tc.members, tc.members), 1, tc.mode)
 			require.NoError(t, err)
 			t.Cleanup(stmt.Free)
-			p, err := BuildPlan(ctx, stmt, false)
+			p, err := BuildPlan(ctx, stmt, false, nil)
 			require.NoError(t, err)
 			original := p.GetDdl().GetCreateTable().GetTableDef()
 			for _, name := range []string{"enum_flag", "set_flag"} {
@@ -1819,7 +1851,7 @@ func TestConstructCreateTableSQLScalarRoundTrip(t *testing.T) {
 				require.NoError(t, err)
 				func() {
 					defer parsed.Free()
-					replayed, err := BuildPlan(ctx, parsed, false)
+					replayed, err := BuildPlan(ctx, parsed, false, nil)
 					require.NoError(t, err)
 					cols := replayed.GetDdl().GetCreateTable().GetTableDef().Cols
 					for _, name := range []string{"flag", "enabled", "disabled", "n", "amount", "integer_flag", "empty_enum", "enum_flag", "set_flag"} {

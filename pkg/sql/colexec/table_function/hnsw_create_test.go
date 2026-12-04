@@ -16,7 +16,6 @@ package table_function
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -54,10 +54,11 @@ type hnswSource struct {
 }
 
 type hnswCreateRun struct {
-	tf    *TableFunction
-	proc  *process.Process
-	sqls  []string
-	state *hnswCreateState
+	tf      *TableFunction
+	proc    *process.Process
+	sqls    []string
+	state   *hnswCreateState
+	lookups *int
 }
 
 func hnswCfg(src hnswSource, dict bool) string {
@@ -72,8 +73,8 @@ func hnswCfg(src hnswSource, dict bool) string {
 
 func (src hnswSource) batch(t *testing.T, mp *mpool.MPool) *batch.Batch {
 	bat := batch.NewWithSize(2)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-	bat.Vecs[1] = vector.NewVec(types.New(src.typ, src.dim, 0))
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.New(src.typ, src.dim, 0), mp)
 	for i, row := range src.rows {
 		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i), false, mp))
 		var b []byte
@@ -105,7 +106,7 @@ func (src hnswSource) batch(t *testing.T, mp *mpool.MPool) *batch.Batch {
 
 func int64Result(t *testing.T, mp *mpool.MPool, n int64) executor.Result {
 	bat := batch.NewWithSize(1)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(bat.Vecs[0], n, false, mp))
 	bat.SetRowCount(1)
 	return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}
@@ -115,6 +116,7 @@ func int64Result(t *testing.T, mp *mpool.MPool, n int64) executor.Result {
 func runHnswCreate(t *testing.T, params, cfg string, src hnswSource) (*hnswCreateRun, error) {
 	mp := mpool.MustNewZero()
 	run := &hnswCreateRun{proc: testutil.NewProcessWithMPool(t, "", mp)}
+	run.lookups = installOrdinaryMaintenanceRelations(t, run.proc)
 	run.tf = &TableFunction{
 		Attrs:    []string{"status"},
 		Rets:     []*plan.ColDef{{Name: "status", Typ: plan.Type{Id: int32(types.T_int32)}}},
@@ -281,6 +283,13 @@ func TestHnswCreateEmptySource(t *testing.T) {
 		"DELETE FROM `db`.`__dict` WHERE TRUE",
 	}, run.find("DELETE"))
 	require.Empty(t, run.find("INSERT"), "an index built empty trains its range on its first sync")
+}
+
+func TestHnswCreateReadmitsConfigAfterReset(t *testing.T) {
+	src := hnswSource{typ: types.T_array_float32, dim: 3}
+	run, err := runHnswCreate(t, hnswL2, hnswCfg(src, false), src)
+	require.NoError(t, err)
+	checkVectorMaintenanceReuse(t, run.tf, run.proc, run.state, run.lookups, &run.state.policy)
 }
 
 func TestHnswCreateStreamError(t *testing.T) {

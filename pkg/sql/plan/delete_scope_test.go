@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	statsinfo "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
@@ -93,7 +94,7 @@ func TestDeleteCTETargetScope(t *testing.T) {
 				if legacy {
 					p, err = buildDelete(stmt.(*tree.Delete), mock.CurrentContext(), false)
 				} else {
-					p, err = BuildPlan(mock.CurrentContext(), stmt, false)
+					p, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
 				}
 				if tc.wantError != "" {
 					require.ErrorContains(t, err, tc.wantError)
@@ -393,23 +394,84 @@ func TestIrregularIndexDeleteJoinIsRowScoped(t *testing.T) {
 	query := logicPlan.GetQuery()
 	require.NotNil(t, query)
 
-	var originDelete *planpb.Node
+	fulltextTable := catalog.FullTextIndexTableNamePrefix + "docs_ft_body"
+	originDelete := false
+	joinScanned := false
 	fulltextDeleteCount := 0
+	fulltextScanFiltered := false
 	for _, node := range query.Nodes {
-		if node.NodeType != planpb.Node_DELETE || node.DeleteCtx == nil || node.DeleteCtx.TableDef == nil {
-			continue
-		}
-		switch node.DeleteCtx.TableDef.Name {
-		case "docs_ft":
-			originDelete = node
-		case catalog.FullTextIndexTableNamePrefix + "docs_ft_body":
-			fulltextDeleteCount++
+		switch node.NodeType {
+		case planpb.Node_MULTI_UPDATE:
+			for _, ctx := range node.UpdateCtxList {
+				if ctx.TableDef != nil && ctx.TableDef.Name == "docs_ft" && len(ctx.DeleteCols) > 0 {
+					originDelete = true
+				}
+			}
+		case planpb.Node_TABLE_SCAN:
+			if node.TableDef != nil && node.TableDef.Name == "dept" {
+				joinScanned = true
+			}
+			if node.TableDef != nil && node.TableDef.Name == fulltextTable && len(node.RuntimeFilterProbeList) == 1 {
+				fulltextScanFiltered = true
+			}
+		case planpb.Node_DELETE:
+			if node.DeleteCtx != nil && node.DeleteCtx.TableDef != nil &&
+				node.DeleteCtx.TableDef.Name == fulltextTable {
+				fulltextDeleteCount++
+			}
 		}
 	}
 
-	require.NotNil(t, originDelete, "missing origin-table delete")
-	require.False(t, originDelete.DeleteCtx.CanTruncate, "a join must be evaluated before deleting target rows")
+	require.True(t, originDelete, "missing origin-table delete")
+	require.True(t, joinScanned, "a join must be evaluated before deleting target rows")
 	require.Equal(t, 1, fulltextDeleteCount, "row-scoped fulltext maintenance must not be skipped")
+	require.True(t, fulltextScanFiltered, "the fulltext index scan must be limited to the deleted keys")
+}
+
+func TestLegacyMultiTargetDeleteKeepsIrregularFilterLocal(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	ctx := &updateIndexBuildTestContext{
+		MockCompilerContext: &mock.ctxt,
+		statsCache:          NewStatsCache(),
+		statsByID:           make(map[uint64]*statsinfo.StatsInfo),
+	}
+	for _, name := range []string{"docs_ft", "dept", catalog.FullTextIndexTableNamePrefix + "docs_ft_body"} {
+		table := mock.ctxt.tables[name]
+		require.NotNil(t, table)
+		stats := NewStatsInfo()
+		stats.TableCnt = 10_000_000
+		stats.BlockNumber = 2_048
+		for _, col := range table.Cols {
+			stats.NdvMap[col.Name] = stats.TableCnt
+			stats.SizeMap[col.Name] = uint64(stats.TableCnt * 32)
+		}
+		ctx.statsByID[table.TblId] = stats
+		ctx.statsCache.Set(table.TblId, stats)
+	}
+	stmt, err := mysql.ParseOne(t.Context(),
+		"delete d,s from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	logicPlan, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	require.NotNil(t, query)
+
+	var hidden *planpb.Node
+	for id := range cteReachablePlanNodes(query) {
+		node := query.Nodes[id]
+		if node.NodeType == planpb.Node_TABLE_SCAN && node.TableDef != nil &&
+			node.TableDef.Name == catalog.FullTextIndexTableNamePrefix+"docs_ft_body" {
+			hidden = node
+			break
+		}
+	}
+	require.NotNil(t, hidden, "the legacy path must maintain the synchronous fulltext index")
+	if len(hidden.RuntimeFilterProbeList) > 0 {
+		require.True(t, hidden.Stats.ForceOneCN,
+			"a scan consuming an exact current-CN filter must run beside its producer")
+		require.NotEqual(t, ExecTypeAP_MULTICN, GetExecType(query, false, false))
+	}
 }
 
 func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
@@ -483,4 +545,21 @@ func TestLegacyMultiTableDeleteNormalizesSpecialOldValues(t *testing.T) {
 		require.True(t, hasColRef(setExpr.GetF().Args[1], "d.payload"))
 		require.Empty(t, setExpr.GetF().Args[1].Typ.Enumvalues)
 	}
+}
+
+func TestLegacyDeleteRejectsUnmaintainedSyncIrregularIndex(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, idx := range mock.ctxt.tables["docs_ft"].Indexes {
+		if !catalog.IsRegularIndexAlgo(idx.IndexAlgo) {
+			idx.IndexAlgo = "unknown_algo"
+		}
+	}
+
+	_, err := runOneStmt(
+		mock,
+		t,
+		"delete s,d from constraint_test.docs_ft d join constraint_test.dept s on d.id = s.deptno",
+	)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), err.Error())
 }

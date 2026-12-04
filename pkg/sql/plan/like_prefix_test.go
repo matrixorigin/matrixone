@@ -17,19 +17,21 @@ package plan
 import (
 	"bytes"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 
-	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -541,7 +543,7 @@ func TestPrefixRangeExactnessAndResidualAgreement(t *testing.T) {
 	}
 }
 
-func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
+func TestLikePrefixKeepsSelectiveINAccess(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	addIndexHintChoiceTableForTest(mock)
 	table := mock.ctxt.tables["index_hint_t"]
@@ -566,8 +568,7 @@ func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
 		{name: "computed LIKE control", predicate: "a in ('abc1','abc2') and concat(a,'') like 'abc%'", projection: "b", backfill: true},
 		{name: "prefix first", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "b", backfill: true},
 		{name: "IN first", predicate: "a in ('abc1','abc2') and a like 'abc%'", projection: "b", backfill: true},
-		// Rebased main also chooses backfill for this serialized-key projection.
-		{name: "projected key baseline", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "a", backfill: true},
+		{name: "covering IN", predicate: "a like 'abc%' and a in ('abc1','abc2')", projection: "a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			query, err := runOneStmt(optimizer, t, "select "+tc.projection+" from index_hint_t where "+tc.predicate)
@@ -577,19 +578,11 @@ func TestLikePrefixKeepsSelectiveINBackfill(t *testing.T) {
 			index := findFirstIndexScanNode(query)
 			require.NotNil(t, index)
 			require.Equal(t, "prefix_in", index.FilterList[0].GetF().Func.ObjName)
+			if !tc.backfill {
+				requireFuncNames(t, index.FilterList, "in", "prefix_eq")
+			}
 		})
 	}
-	// FORCE exercises the covering form without changing automatic ranking.
-	forced, err := runOneStmt(optimizer, t, "select a from index_hint_t force index(idx_a) where a like 'abc%' and a in ('abc1','abc2')")
-	require.NoError(t, err)
-	require.False(t, planHasIndexJoin(forced))
-	scan := findFirstIndexScanNode(forced)
-	require.NotNil(t, scan)
-	predicates := make([]string, 0, len(scan.FilterList))
-	for _, filter := range scan.FilterList {
-		predicates = append(predicates, filter.GetF().Func.ObjName)
-	}
-	require.ElementsMatch(t, []string{"prefix_in", "in", "prefix_eq"}, predicates)
 	for _, sql := range []string{
 		"select b from index_hint_t where a like 'abc%def' and a in ('abc1','abc2')",
 		"prepare guarded_in from 'select b from index_hint_t where a like ''abc%'' and a in (?,?)'",
@@ -704,12 +697,14 @@ func TestLikePrefixBackfillAlternativesUseBothCosts(t *testing.T) {
 				unsafeCtx := builder.newEncodedRegularIndexCostContext(node, refs)
 				require.NotEmpty(t, unsafeCtx.matchRangeBackfills(index)[1], scenario+": both candidates reach the safety gate")
 				require.False(t, regularIndexFiltersHaveStableEvaluation(node), scenario)
-				selected := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
+				selected, err := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
+				require.NoError(t, err)
 				require.Equal(t, scanID, selected, scenario+": unsafe prefix must not displace the rejected ordinary baseline")
 				distributions := stats.ByteRangeMap
 				stats.ByteRangeMap = nil
-				withoutStats := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
+				withoutStats, err := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
 				stats.ByteRangeMap = distributions
+				require.NoError(t, err)
 				require.Equal(t, scanID, withoutStats, scenario+": absent samples retain the same ordinary baseline")
 			}
 			checkHistorical("throwing residual")
@@ -766,7 +761,8 @@ func TestLikePrefixBackfillAlternativesUseBothCosts(t *testing.T) {
 				require.True(t, valid)
 				require.Equal(t, !ctx.filterFacts[positions[0]].logicalPrefix, reject)
 			}
-			result := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
+			result, err := builder.applyIndicesForFiltersRegularIndex(scanID, node, refs, map[[2]int32]*planpb.Expr{})
+			require.NoError(t, err)
 			require.NotEqual(t, scanID, result, "rejected broad IN must not hide useful prefix backfill")
 			indexScan := builder.qry.Nodes[builder.qry.Nodes[result].Children[1]]
 			require.Equal(t, "prefix_in_range", indexScan.FilterList[0].GetF().Func.ObjName)
@@ -807,7 +803,7 @@ func TestRangeAlternativeLiteralStringINTotality(t *testing.T) {
 	node := &planpb.Node{BindingTags: []int32{7}}
 	makeExpr := func(charset uint8) *planpb.Expr {
 		typ := types.NewWithCharset(types.T_varchar, 40, 0, charset)
-		values := vector.NewVec(typ)
+		values := vector.NewVec(typ, proc.Mp())
 		defer values.Free(proc.Mp())
 		for _, value := range []string{"abc", "abc", "中文", "a\x00b", "\xff"} {
 			require.NoError(t, vector.AppendBytes(values, []byte(value), false, proc.Mp()))
@@ -816,7 +812,7 @@ func TestRangeAlternativeLiteralStringINTotality(t *testing.T) {
 		data, err := values.MarshalBinary()
 		require.NoError(t, err)
 		left := &planpb.Expr{Typ: makePlan2Type(&typ), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: 7}}}
-		expr := MakeInExpr(builder.GetContext(), left, int32(values.Length()), data, false)
+		expr := sqlutil.MakeInExpr(builder.GetContext(), left, int32(values.Length()), data, false)
 		expr.GetF().Args[1].GetVec().StringSource = uint32(types.StringSourceLiteral)
 		return expr
 	}
@@ -889,6 +885,7 @@ func TestLikeLiteralEqualitySelectivity(t *testing.T) {
 	for _, tc := range []struct {
 		name, pattern, function string
 		joined, unsafe, folded  bool
+		ci                      bool
 		selectivity             float64
 	}{
 		{name: "literal", pattern: "abc1", function: "=", selectivity: 0.00001},
@@ -897,6 +894,10 @@ func TestLikeLiteralEqualitySelectivity(t *testing.T) {
 		{name: "joined scan", pattern: "abc1", function: "=", joined: true, selectivity: 0.2},
 		{name: "throwing residual", pattern: "abc1", function: "=", unsafe: true, selectivity: 0.2},
 		{name: "folded provenance", pattern: "abc1", function: "like", folded: true, selectivity: 0.2},
+		// A case-insensitive collation folds LIKE; the byte-ordered =/prefix_eq
+		// rewrite cannot, so the folding LIKE predicate stays (issue #31175).
+		{name: "ci literal keeps like", pattern: "abc1", function: "like", ci: true, selectivity: 0.2},
+		{name: "ci prefix keeps like", pattern: "abc%", function: "like", ci: true, selectivity: 0.2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, scanID, _, _ := newEncodedIndexCostTestCase(t, []string{"category", catalog.CreateAlias(catalog.CPrimaryKeyColName)}, nil,
@@ -908,6 +909,9 @@ func TestLikeLiteralEqualitySelectivity(t *testing.T) {
 			stats.TableCnt = 100_000
 			stats.NdvMap["category"] = 100_000
 			col := &planpb.Expr{Typ: node.TableDef.Cols[2].Typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: node.BindingTags[0], ColPos: 2, Name: "category"}}}
+			if tc.ci {
+				col.Typ.Charset = uint32(types.CharsetUTF8)
+			}
 			right := makePlan2StringConstExprWithType(tc.pattern)
 			if tc.folded {
 				right.GetLit().Src = makePlan2StringConstExprWithType(tc.pattern)
@@ -999,7 +1003,8 @@ func TestLikePrefixSmallInputAdmission(t *testing.T) {
 			require.True(t, valid)
 			require.False(t, reject, "the small-input admission policy is tested independently of numeric cost rejection")
 		}
-		result := builder.applyIndicesForFiltersRegularIndex(id, node, refs, map[[2]int32]*planpb.Expr{})
+		result, err := builder.applyIndicesForFiltersRegularIndex(id, node, refs, map[[2]int32]*planpb.Expr{})
+		require.NoError(t, err)
 		wantIndex := force || ordinary || covering && input > objectio.BlockMaxRows
 		if wantIndex {
 			require.NotEqual(t, id, result)

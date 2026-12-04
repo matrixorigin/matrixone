@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -38,7 +37,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -118,7 +116,7 @@ func transferTombstoneObjects(
 					zap.Int("tail", len(tail)))
 			}
 
-			bat := colexec.AllocCNS3ResultBat(true)
+			bat := colexec.AllocCNS3ResultBat(true, flow.mp)
 			defer bat.Clean(txn.proc.Mp())
 			if err = bat.PreExtend(txn.proc.Mp(), len(slist)); err != nil {
 				return err
@@ -146,7 +144,7 @@ func transferTombstoneObjects(
 					DELETE,
 					tbl.accountId, tbl.db.databaseId, tbl.tableId,
 					tbl.db.databaseName, writeName, fileName,
-					bat, txn.tnStores[0],
+					bat, catalog.ObjectDeleteAttrs, txn.tnStores[0],
 					tbl.extraInfo.AutoIncrEpoch,
 				); err != nil {
 					return err
@@ -286,12 +284,12 @@ func transferTombstones(
 					}
 				}
 
-				transferIntents = vector.NewVec(types.T_Rowid.ToType())
-				targetRowids = vector.NewVec(types.T_Rowid.ToType())
-				searchPKColumn = vector.NewVec(*pkColumn.GetType())
-				searchEntryPos = vector.NewVec(types.T_int32.ToType())
-				searchBatPos = vector.NewVec(types.T_int32.ToType())
-				readPKColumn = vector.NewVec(*pkColumn.GetType())
+				transferIntents = vector.NewVec(types.T_Rowid.ToType(), mp)
+				targetRowids = vector.NewVec(types.T_Rowid.ToType(), mp)
+				searchPKColumn = vector.NewVec(*pkColumn.GetType(), mp)
+				searchEntryPos = vector.NewVec(types.T_int32.ToType(), mp)
+				searchBatPos = vector.NewVec(types.T_int32.ToType(), mp)
+				readPKColumn = vector.NewVec(*pkColumn.GetType(), mp)
 			}
 
 			if err = vector.AppendFixed[types.Rowid](transferIntents, rowId, false, mp); err != nil {
@@ -362,7 +360,8 @@ func transferTombstones(
 
 		if !catalog.IsSystemTable(entry.tableId) &&
 			entry.bat != nil && entry.bat.RowCount() > 1 {
-			if err = mergeutil.SortColumnsByIndex(entry.bat.Vecs, 0, mp); err != nil {
+			// Workspace entries belong to the workspace pool.
+			if err = mergeutil.SortColumnsByIndex(entry.bat.Vecs, 0, table.getTxn().workspaceMP()); err != nil {
 				return
 			}
 		}
@@ -423,19 +422,21 @@ func batchTransferToTombstones(
 	// compare readPKColumn with searchPKColumn. equal is expected
 	if wantDetail {
 		typ := searchPKColumn.GetType()
-		comp := compare.New(*typ, false, false)
-		comp.Set(0, searchPKColumn)
-		comp.Set(1, readPKColumn)
+		var compare vector.SQLCompare
+		if compare, err = vector.NewSQLIdentityCompare(*typ, false, false); err != nil {
+			return
+		}
 
-		errPKVec1 := vector.NewVec(*typ)
-		errPKVec2 := vector.NewVec(*typ)
+		errPKVec1 := vector.NewVec(*typ, mp)
+		errPKVec2 := vector.NewVec(*typ, mp)
 		errCnt := 0
 		defer func() {
 			errPKVec1.Free(mp)
 			errPKVec2.Free(mp)
 		}()
+		searchPKs, readPKs := vector.NewSQLColumn(searchPKColumn), vector.NewSQLColumn(readPKColumn)
 		for i, last := 0, searchPKColumn.Length(); i < last; i++ {
-			res := comp.Compare(0, 1, int64(i), int64(i))
+			res := compare(searchPKs, int64(i), readPKs, int64(i))
 			if res != 0 {
 				errCnt++
 				if errCnt > 20 {
@@ -455,8 +456,8 @@ func batchTransferToTombstones(
 				zap.String("table-name", table.tableDef.Name),
 				zap.Uint64("table-id", table.tableId),
 				zap.Int("error-count", errCnt),
-				zap.String("expect-pks", common.MoVectorToString(errPKVec1, errPKVec1.Length())),
-				zap.String("actual-pks", common.MoVectorToString(errPKVec2, errPKVec2.Length())),
+				zap.String("expect-pks", vector.MoVectorToString(errPKVec1, errPKVec1.Length())),
+				zap.String("actual-pks", vector.MoVectorToString(errPKVec2, errPKVec2.Length())),
 			)
 			err = moerr.NewInternalErrorNoCtx("transfer rowids failed, pk mismatch")
 		}
@@ -574,7 +575,7 @@ func doTransferRowids(
 		*readPKColumn.GetType(),
 		objectio.RowidType,
 	}
-	bat := batch.NewWithSchema(true, attrs, attrTypes)
+	bat := batch.NewWithTypes(attrTypes, mp)
 	defer func() {
 		bat.Clean(mp)
 	}()
@@ -618,8 +619,8 @@ func doTransferRowids(
 			zap.Error(err),
 			zap.String("table-name", table.tableDef.Name),
 			zap.Uint64("table-id", table.tableId),
-			zap.String("intents", common.MoVectorToString(transferIntents, 20)),
-			zap.String("actual", common.MoVectorToString(targetRowids, 20)),
+			zap.String("intents", vector.MoVectorToString(transferIntents, 20)),
+			zap.String("actual", vector.MoVectorToString(targetRowids, 20)),
 		)
 	}
 

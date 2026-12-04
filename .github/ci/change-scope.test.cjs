@@ -88,8 +88,8 @@ test('empty, capped, incomplete, duplicate and malformed lists fail closed', () 
   assert.deepEqual(classify([file], 1, true), { scope: 'full', sdk_required: true });
 });
 
-function client({ files = [modified('pkg/a_test.go')], revisions, error = false } = {}) {
-  const pr = { number: 1, head: { sha: 'head' }, base: { sha: 'base' }, changed_files: 1 };
+function client({ files = [modified('pkg/a_test.go')], revisions, error = false, baseRef = 'main' } = {}) {
+  const pr = { number: 1, head: { sha: 'head' }, base: { sha: 'base', ref: baseRef }, changed_files: 1 };
   let calls = 0;
   return {
     context: { repo: { owner: 'owner', repo: 'repo' }, payload: { pull_request: pr } },
@@ -111,10 +111,101 @@ test('API failure falls back to full and both sides of pagination check the revi
   assert.deepEqual(await resolveScope(client({ error: true })), { scope: 'full', sdk_required: true });
   const { pr } = client();
   const movedHead = { ...pr, head: { sha: 'new' } };
-  const movedBase = { ...pr, base: { sha: 'new' } };
-  for (const revisions of [[movedHead], [pr, movedHead], [pr, movedBase]]) {
+  const movedBase = { ...pr, base: { ...pr.base, sha: 'new' } };
+  const retargeted = { ...pr, base: { ...pr.base, ref: '4.2-dev' } };
+  for (const revisions of [[movedHead], [pr, movedHead], [pr, movedBase],
+    [retargeted, retargeted], [pr, retargeted]]) {
     await assert.rejects(resolveScope(client({ revisions })), /revision changed/);
   }
+  for (const baseRef of [undefined, null, '']) {
+    const fixture = client();
+    fixture.pr.base.ref = baseRef;
+    await assert.rejects(resolveScope(fixture), /Missing pull request base branch/);
+  }
+});
+
+test('scope planning recovers a confirmed throttle and still checks the live revision', async () => {
+  const rateLimit = Object.assign(new Error('API rate limit exceeded for installation'), {
+    status: 403, response: { headers: { 'retry-after': '60' } },
+  });
+  for (const stale of [false, true]) {
+    const fixture = client();
+    const get = fixture.github.rest.pulls.get;
+    const waits = [];
+    let reads = 0;
+    fixture.github.rest.pulls.get = async (...args) => {
+      if (++reads === 1) throw rateLimit;
+      if (stale && reads === 3) return { data: { ...fixture.pr, head: { sha: 'new' } } };
+      return get(...args);
+    };
+    const result = resolveScope({ ...fixture, sleep: async ms => waits.push(ms) });
+    if (stale) await assert.rejects(result, /revision changed while classifying/);
+    else assert.deepEqual(await result, { scope: 'ut', sdk_required: false });
+    assert.deepEqual(waits, [60_000]);
+    assert.equal(reads, 3);
+  }
+
+  for (const [error, expectedWaits, expectedReads] of [
+    [rateLimit, [60_000, 60_000], 3],
+    [Object.assign(new Error('secondary rate limit'), { status: 403 }), [60_000], 2],
+    [Object.assign(new Error('Resource not accessible by integration'), { status: 403 }), [], 1],
+  ]) {
+    const fixture = client();
+    const waits = [];
+    let reads = 0;
+    fixture.github.rest.pulls.get = async () => {
+      reads++;
+      throw error;
+    };
+    await assert.rejects(resolveScope({ ...fixture, sleep: async ms => waits.push(ms) }), e => e === error);
+    assert.deepEqual(waits, expectedWaits);
+    assert.equal(reads, expectedReads);
+  }
+});
+
+test('a new explicit rate-limit hint can shorten the retry delay', async () => {
+  const fixture = client();
+  const get = fixture.github.rest.pulls.get;
+  const waits = [];
+  const retryAfter = ['60', '5'];
+  fixture.github.rest.pulls.get = async (...args) => {
+    if (retryAfter.length) throw Object.assign(new Error('rate limited'), {
+      status: 429, response: { headers: { 'retry-after': retryAfter.shift() } },
+    });
+    return get(...args);
+  };
+  assert.deepEqual(await resolveScope({ ...fixture, sleep: async ms => waits.push(ms) }),
+    { scope: 'ut', sdk_required: false });
+  assert.deepEqual(waits, [60_000, 5_000]);
+});
+
+test('limited file pagination keeps full CI and still verifies the live revision', async () => {
+  for (const exhausted of [false, true]) {
+    const fixture = client();
+    const get = fixture.github.rest.pulls.get;
+    const calls = [];
+    const headers = exhausted ? { 'x-ratelimit-remaining': '0', 'retry-after': '60' } :
+      { 'retry-after': '121' };
+    fixture.github.rest.pulls.get = async (...args) => {
+      calls.push('revision');
+      return get(...args);
+    };
+    fixture.github.paginate = async () => {
+      calls.push('files');
+      throw Object.assign(new Error('rate limited'), { status: 429, response: { headers } });
+    };
+    assert.deepEqual(await resolveScope({ ...fixture, sleep: async ms => calls.push(ms) }),
+      { scope: 'full', sdk_required: true });
+    assert.deepEqual(calls, exhausted ? ['revision', 'files', 60_000, 'revision'] :
+      ['revision', 'files', 'revision']);
+  }
+});
+
+test('file counts beyond the API cap use full CI without paginating', async () => {
+  const fixture = client();
+  fixture.pr.changed_files = 3000;
+  fixture.github.paginate = async () => assert.fail('capped file list cannot select a narrower plan');
+  assert.deepEqual(await resolveScope(fixture), { scope: 'full', sdk_required: true });
 });
 
 function results() {
@@ -128,17 +219,68 @@ function results() {
   return needs;
 }
 
-function entrypointJobs() {
-  const workflow = readFileSync(`${__dirname}/../workflows/entrypoint.yaml`, 'utf8');
+function workflowJobs(filename) {
+  const workflow = readFileSync(join(__dirname, '../workflows', filename), 'utf8');
   return Object.fromEntries([...workflow.matchAll(/^  ([\w-]+):\n([\s\S]*?)(?=^  [\w-]+:\n|$(?![\s\S]))/gm)]
     .map(match => [match[1], match[2]]));
 }
 
-test('actual preflight script publishes the authoritative plan as strict string outputs', async () => {
+const entrypointJobs = () => workflowJobs('entrypoint.yaml');
+
+test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs', () => {
+  const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
+  const condition = dispatcher.match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
+  const releaseOptIn = dispatcher.match(/^      enable_4_2_dev: \$\{\{ (.*) \}\}$/m)[1];
+  for (const [base, scope, valid, dispatched, release] of [
+    ['main', 'full', 'true', true, false],
+    ['4.2-dev', 'full', 'true', true, true],
+    ['v4.2.8-hotfix', 'full', 'true', true, false],
+    ['4.2-dev', 'docs', 'true', false],
+    ['4.2-dev', 'full', 'false', false],
+  ]) {
+    const context = {
+      github: { event_name: 'pull_request_target', ref: 'refs/heads/main', base_ref: base },
+      needs: { preflight: { outputs: { scope, pr_valid: valid } } },
+    };
+    assert.equal(runInNewContext(condition, context), dispatched, `${base} / ${scope} / valid=${valid}`);
+    if (dispatched) assert.equal(runInNewContext(releaseOptIn, context), release, base);
+  }
+});
+
+test('Coverage workers and the final collector use the dispatcher revision', () => {
+  const entry = entrypointJobs();
+  const dispatcher = entry['matrixone-ut-coverage'];
+  const collector = entry['matrixone-coverage-merge'];
+  const worker = workflowJobs('coverage-standby-worker.yaml');
+  assert.ok(worker.cs.includes("runner_label: ${{ fromJSON(inputs.ticket).scale_set || 'cs-node-cache-7c14g' }}"));
+  assert.ok(worker.idc.includes('runner_label: amd64-mo-shanghai-ut-safe'));
+  const calls = [
+    [dispatcher, 'coverage-ut'],
+    [collector, 'coverage-merge'],
+    [worker.cs, 'coverage-worker'],
+    [worker.idc, 'coverage-worker'],
+  ];
+  const pins = calls.map(([job, expected]) => {
+    const call = job.match(/^    uses: matrixorigin\/CI\/\.github\/workflows\/([\w-]+)\.yaml@([0-9a-f]{40})$/m);
+    assert.ok(call, `expected an immutable ${expected} workflow reference`);
+    assert.equal(call[1], expected);
+    return call[2];
+  });
+  assert.equal(new Set(pins).size, 1, 'update the Coverage workflow pins together');
+  assert.match(collector, /^      ut_group_runs: \$\{\{ needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
+  assert.match(collector, /^      actions: read$/m);
+  const artifactSelection = collector.match(/^      coverage_artifact_ids: >-\n[\s\S]+?\}\}/m)[0];
+  const producers = [...artifactSelection.matchAll(/needs\.([\w-]+)\.outputs\.coverage_artifact_id/g)]
+    .map(match => match[1]);
+  assert.deepEqual(producers, ['matrixone-compose-ci', 'matrixone-standalone-ci', 'matrixone-ut-coverage']);
+});
+
+test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
   const block = entrypointJobs().preflight;
   const script = block.match(/          script: \|\n([\s\S]*?)(?=      - id: plan)/)[1]
     .split('\n').map(line => line.slice(12)).join('\n');
-  for (const [paths, expected] of [
+  const sdkCondition = entrypointJobs()['python-sdk'].match(/^    if: \$\{\{ (.*) \}\}$/m)[1];
+  for (const [paths, expected, options = {}] of [
     [['BUILD.md', 'pkg/sql/README.md', 'docs/cn/source/index.rst'], { scope: 'docs', sdk_required: 'false' }],
     [['clients/python/pyproject.toml'], { scope: 'sdk', sdk_required: 'true' }],
     [['clients/python/client.py', '.agents/skills/mo-dev/SKILL.md'], { scope: 'sdk', sdk_required: 'true' }],
@@ -147,9 +289,22 @@ test('actual preflight script publishes the authoritative plan as strict string 
     [['test/distributed/cases/a.sql', 'pkg/sql/README.md'], { scope: 'bvt', sdk_required: 'false' }],
     [['pkg/testdata/input.md'], { scope: 'full', sdk_required: 'false' }],
     [['pkg/a.go'], { scope: 'full', sdk_required: 'false' }],
+    [['clients/python/client.py'], { scope: 'full', sdk_required: 'false' }, { baseRef: '4.2-dev' }],
+    [['.github/workflows/python-sdk.yml'], { scope: 'full', sdk_required: 'false' }, { baseRef: 'v4.2.8-hotfix' }],
+    [['clients/python/client.py', 'pkg/a.go'], { scope: 'full', sdk_required: 'false' }, { baseRef: '4.1-dev' }],
+    [['.github/ci/change-scope.cjs'], { scope: 'full', sdk_required: 'false' }, { baseRef: '4.2-dev' }],
+    [['.github/workflows/entrypoint.yaml'], { scope: 'full', sdk_required: 'false' }, { baseRef: 'v4.2.8-hotfix' }],
+    [['pkg/a_test.go'], { scope: 'full', sdk_required: 'true' }, { forceFull: true }],
+    [['pkg/a_test.go'], { scope: 'full', sdk_required: 'false' }, { baseRef: '4.2-dev', forceFull: true }],
+    [['pkg/a_test.go'], { scope: 'full', sdk_required: 'true' }, { error: true }],
+    [['pkg/a_test.go'], { scope: 'full', sdk_required: 'false' }, { baseRef: 'v4.2.8-hotfix', error: true }],
+    [['pkg/a_test.go'], { scope: 'full', sdk_required: 'false' }, { baseRef: '4.2-dev', count: 2 }],
+    [['README.md'], { scope: 'docs', sdk_required: 'false' }, { baseRef: '4.2-dev' }],
+    [['pkg/a_test.go'], { scope: 'ut', sdk_required: 'false' }, { baseRef: 'v4.2.8-hotfix' }],
+    [['test/distributed/cases/a.sql'], { scope: 'bvt', sdk_required: 'false' }, { baseRef: '4.1-dev' }],
   ]) {
-    const fixture = client({ files: paths.map(modified) });
-    fixture.pr.changed_files = paths.length;
+    const fixture = client({ ...options, files: paths.map(modified) });
+    fixture.pr.changed_files = options.count ?? paths.length;
     const outputs = {};
     const summary = { addHeading() { return this; }, addRaw() { return this; }, async write() {} };
     await runInNewContext(`(async () => { ${script} })()`, {
@@ -158,10 +313,18 @@ test('actual preflight script publishes the authoritative plan as strict string 
         assert.equal(path, './.github/ci/change-scope.cjs');
         return { resolveScope };
       },
-      process: { env: {} },
+      process: { env: { FORCE_FULL: String(options.forceFull === true) } },
       core: { setOutput: (name, value) => { outputs[name] = value; }, summary },
     });
-    assert.deepEqual(outputs, expected);
+    assert.deepEqual(outputs, expected, fixture.pr.base.ref + ': ' + paths.join(','));
+    const needs = results();
+    Object.assign(needs.preflight.outputs, outputs);
+    const sdkSelected = runInNewContext(sdkCondition, {
+      needs, github: { base_ref: fixture.pr.base.ref }, cancelled: () => false,
+    });
+    assert.equal(sdkSelected, expected.sdk_required === 'true');
+    needs['python-sdk'].result = sdkSelected ? 'success' : 'skipped';
+    assert.match(verifyResults(outputs.scope, needs), /all required jobs passed/);
   }
   assert.match(block, /sdk_required: \$\{\{ steps\.scope\.outputs\.sdk_required \}\}/);
 });
@@ -582,7 +745,7 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
     ['push', true, false], ['workflow_dispatch', false, false], ['workflow_dispatch', true, true],
   ]) assert.equal(runInNewContext(onlineExpression, { github: { event_name: event }, inputs: { online: enabled } }), expected);
   assert.match(sections.online, /^    environment: matrixone-sdk-\$\{\{ matrix\.server \}\}$/m);
-  assert.match(sections.online, /^        server: \['4\.2\.5', 'current-source'\]$/m);
+  assert.match(sections.online, /^        server: \['4\.2\.9', 'current-source'\]$/m);
   const databaseGuard = sections.online.match(/      - name: Validate extended-suite database configuration\n        run: \|\n([\s\S]*?)(?=^      -)/m)[1];
   for (const database of ['', 'sdk_contracts']) {
     const result = spawnSync('bash', ['-eu', '-c', databaseGuard], {
@@ -592,8 +755,18 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
     if (!database) assert.match(result.stderr, /Configure MATRIXONE_DATABASE/);
   }
   assert.match(offline, /- name: Run required offline contracts without skips\n        run: python scripts\/run_contracts\.py --output offline-contracts/);
-  assert.match(sections.online, /python scripts\/run_contracts\.py --server "\$SDK_SERVER_TARGET" --output online-contracts/);
-  assert.ok(readFileSync(join(__dirname, '../../clients/python/scripts/run_contracts.py'), 'utf8').length > 0);
+  assert.match(sections.online, /python scripts\/run_contracts\.py --server "\$MO_SDK_TARGET" --output online-contracts/);
+  assert.match(sections.online, /^      MO_SDK_TARGET: \$\{\{ matrix\.server \}\}$/m);
+  assert.doesNotMatch(sections.online, /SDK_SERVER_TARGET:/);
+  const contractRunner = readFileSync(join(__dirname, '../../clients/python/scripts/run_contracts.py'), 'utf8');
+  const requiredSelection = contractRunner.match(/^FULL_SELECTION = \[([\s\S]*?)^\]/m);
+  assert.ok(requiredSelection, 'the required server selection must be explicit');
+  const requiredFiles = [...requiredSelection[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
+  const ignoredFiles = [...sections.online.matchAll(/--ignore=([^\s]+)/g)].map(match => match[1]);
+  assert.ok(requiredFiles.length > 0);
+  assert.match(sections.online, /python -m pytest tests\/online tests\/analytics /);
+  assert.equal(new Set(ignoredFiles).size, ignoredFiles.length, 'extended exclusions must be unique');
+  assert.deepEqual(ignoredFiles.sort(), requiredFiles.sort(), 'each required file runs once, outside the extended phase');
   const group = sdk.match(/^  group: (.*)$/m)[1];
   assert.ok(group.startsWith('python-sdk/'));
   assert.ok(group.includes('github.event.pull_request.head.repo.full_name || github.repository'));
@@ -608,7 +781,8 @@ test('SDK workflow-only changes select SDK while trust and mixed kernel edits re
   }
   assert.deepEqual(classify([modified('clients/python/a.py'), modified('.github/workflows/python-sdk.yml')], 2), { scope: 'sdk', sdk_required: true });
   for (const other of ['pkg/a.go', 'pkg/a_test.go', '.github/workflows/entrypoint.yaml', '.github/ci/change-scope.cjs']) {
-    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2), { scope: 'full', sdk_required: true });
+    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2),
+      { scope: 'full', sdk_required: true });
   }
   assert.deepEqual(classify([{ filename: '.github/workflows/python-sdk.yml', previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: true });
 });
@@ -654,4 +828,15 @@ test('main is validated before merge without post-merge test or cache producers'
   assert.ok(saveTools < sca.indexOf('name: Build native SCA prerequisites'));
   assert.match(trigger('entrypoint.yaml'), /branches: \[ main,/);
   assert.match(trigger('ci-cancellation.yml'), /pull_request_target:\n    types: \[closed\]/);
+});
+
+test('preflight keeps PR validation and normal CI routing without the registry check', () => {
+  const block = entrypointJobs().preflight;
+  assert.match(block, /matrixorigin\/CI\/actions\/pulls-content-check@main/);
+  assert.match(block, /ref: \$\{\{ github\.workflow_sha \}\}/);
+  assert.match(block, /require\('\.\/\.github\/ci\/change-scope\.cjs'\)/);
+  assert.doesNotMatch(block, /check-function-registry|registry_required/);
+  for (const path of ['pkg/sql/plan/function/function_id.go', 'optools/check-function-registry/main.go']) {
+    assert.deepEqual(classify([modified(path)], 1), { scope: 'full', sdk_required: false });
+  }
 });

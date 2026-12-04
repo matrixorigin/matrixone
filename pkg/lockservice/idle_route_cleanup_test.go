@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
@@ -132,7 +133,7 @@ func TestRetiredRemoteOwnerUnlockDoesNotRequireReplacementDiscovery(t *testing.T
 					source.mu.RLock()
 					ref := source.mu.remoteBindRefs[makeRemoteBindKey(old)]
 					source.mu.RUnlock()
-					require.Equal(t, uint64(1), ref.refs)
+					require.Equal(t, refs.LockedCount(1), ref.refs)
 					require.True(t, ref.invalidated)
 					require.NoError(t, source.UnlockWithContext(ctx, []byte("other-consumer"), timestamp.Timestamp{}))
 					source.mu.RLock()

@@ -176,22 +176,6 @@ func Test_Operator_Unary_Tilde(t *testing.T) {
 		succeed, info := tcc.RunAndFree()
 		require.True(t, succeed, tc.info, info)
 	}
-	{
-		// selective evaluation mask must not change the emitted rows.
-		tc := tcTemp{
-			info: "select unary_tilde(tinyint unsigned) with select list",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_uint8.ToType(),
-					[]uint8{0, 1, 255}, nil),
-			},
-			expect: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{math.MaxUint64, math.MaxUint64 - 1, 18446744073709551360}, nil),
-		}
-		tcc := NewFunctionTestCase(proc, tc.inputs, tc.expect, operatorUnaryTilde[uint8]).
-			WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, false}})
-		succeed, info := tcc.RunAndFree()
-		require.True(t, succeed, tc.info, info)
-	}
 }
 
 func Test_Operator_Unary_Minus(t *testing.T) {
@@ -553,17 +537,15 @@ func Test_Operator_Xor(t *testing.T) {
 		left, right FunctionTestInput
 		wanted      []bool
 		nulls       []bool
-		selection   *FunctionSelectList
 	}{
-		{"left constant", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), []bool{true, false, false}, []bool{false, false, true}, nil},
-		{"right constant", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{false, true, false}, []bool{false, false, true}, nil},
-		{"both constant broadcast", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{true, true, true}, nil, nil},
-		{"left constant null", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), []bool{false, false, false}, []bool{true, true, true}, nil},
-		{"right constant null", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), []bool{false, false, false}, []bool{true, true, true}, nil},
-		{"direct row selection", NewFunctionTestInput(types.T_bool.ToType(), []bool{false, false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil), []bool{false, false}, []bool{true, false}, &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}},
+		{"left constant", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), []bool{true, false, false}, []bool{false, false, true}},
+		{"right constant", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, false}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{false, true, false}, []bool{false, false, true}},
+		{"both constant broadcast", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{true}, nil), []bool{true, true, true}, nil},
+		{"left constant null", NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), []bool{false, false, false}, []bool{true, true, true}},
+		{"right constant null", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false, true}, nil), NewFunctionTestConstInput(types.T_bool.ToType(), []bool{false}, []bool{true}), []bool{false, false, false}, []bool{true, true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, NewFunctionTestResult(types.T_bool.ToType(), false, tc.wanted, tc.nulls), xorFn).WithSelectList(tc.selection)
+			c := NewFunctionTestCase(proc, []FunctionTestInput{tc.left, tc.right}, NewFunctionTestResult(types.T_bool.ToType(), false, tc.wanted, tc.nulls), xorFn)
 			t.Cleanup(c.Free)
 			c.fnLength = len(tc.wanted)
 			ok, info := c.Run()
@@ -782,26 +764,15 @@ func TestCaseCheckVectorResultTypes(t *testing.T) {
 				types.New(types.T_array_float32, 3, 0)},
 		},
 		{
-			name: "different vector oid",
-			inputs: []types.Type{types.T_bool.ToType(),
-				types.New(types.T_array_float32, 2, 0),
-				types.New(types.T_array_float64, 2, 0)},
-		},
-		{
-			name: "vector and string",
-			inputs: []types.Type{types.T_bool.ToType(),
-				types.New(types.T_array_float32, 2, 0), types.T_varchar.ToType()},
-		},
-		{
 			name: "vector and numeric",
 			inputs: []types.Type{types.T_bool.ToType(),
 				types.New(types.T_array_float32, 2, 0), types.T_int64.ToType()},
 		},
 		{
-			name: "later when mismatch",
+			name: "later when dimension mismatch",
 			inputs: []types.Type{types.T_bool.ToType(),
 				types.New(types.T_array_float32, 2, 0),
-				types.T_bool.ToType(), types.New(types.T_array_float64, 2, 0),
+				types.T_bool.ToType(), types.New(types.T_array_float64, 3, 0),
 				types.New(types.T_array_float32, 2, 0)},
 		},
 	}
@@ -868,16 +839,14 @@ func TestCaseFixedNullElse(t *testing.T) {
 		require.NoError(t, err)
 		account, err := registry.Open(1 << 20)
 		require.NoError(t, err)
-		selection, err := vector.NewAllocationAccountSelection(account, 1, 1, 2, 3, 4)
+		selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 		require.NoError(t, err)
 		tc.result.Free()
-		tc.result, err = vector.NewFunctionResultWrapperWithAllocation(types.T_int64.ToType(), proc.Mp(), selection)
-		require.NoError(t, err)
+		tc.result = vector.NewFunctionResultWrapper(types.T_int64.ToType(), selection)
 		for _, n := range []int{130, 65, 130} {
 			require.NoError(t, tc.result.PreExtendAndReset(n))
-			require.NoError(t, caseFn(tc.parameters, tc.result, proc, n, nil))
+			require.NoError(t, caseFn(tc.parameters, tc.result, proc, n))
 			result := tc.result.GetResultVector()
-			require.True(t, result.GetNulls().GetBitmap().HasExternalStorage())
 			for i := 0; i < n; i++ {
 				require.Equal(t, !conditions[i], result.IsNull(uint64(i)), "length %d row %d", n, i)
 				if conditions[i] {
@@ -1049,37 +1018,6 @@ func TestIffCheck_VectorCommonType(t *testing.T) {
 	require.Equal(t, succeedWithCast, result.status)
 	require.Equal(t, vecf64, result.finalType[1])
 	require.Equal(t, vecf64, result.finalType[2])
-
-	vectorTypes := []types.T{
-		types.T_array_float32,
-		types.T_array_float64,
-		types.T_array_bf16,
-		types.T_array_float16,
-		types.T_array_int8,
-		types.T_array_uint8,
-	}
-	for i := 0; i < len(vectorTypes); i++ {
-		for j := i + 1; j < len(vectorTypes); j++ {
-			for _, branches := range [][2]types.T{
-				{vectorTypes[i], vectorTypes[j]},
-				{vectorTypes[j], vectorTypes[i]},
-			} {
-				result = iffCheck(nil, []types.Type{
-					types.T_bool.ToType(),
-					types.New(branches[0], 2, 0),
-					types.New(branches[1], 2, 0),
-				})
-				if (branches[0] == types.T_array_float32 && branches[1] == types.T_array_float64) ||
-					(branches[0] == types.T_array_float64 && branches[1] == types.T_array_float32) {
-					require.Equal(t, succeedWithCast, result.status)
-					require.Equal(t, types.T_array_float64, result.finalType[1].Oid)
-					continue
-				}
-				require.Equal(t, failedFunctionParametersWrong, result.status,
-					"%s and %s must not pick an order-dependent lossy type", branches[0], branches[1])
-			}
-		}
-	}
 }
 
 func TestIffConditionTruthyAt(t *testing.T) {
@@ -1094,23 +1032,22 @@ func TestIffConditionTruthyAt(t *testing.T) {
 		false, true, true, true, false, true, false, false,
 		true, true, true, false, false,
 	} {
-		got, err := IffConditionTruthyAt(stringVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(stringVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
-	got, err := IffConditionTruthyAt(stringVec, 4, SQLCompatibilityMatrixOne)
+	got, err := IffConditionTruthyAt(stringVec, 4, false, SQLCompatibilityMatrixOne)
 	require.NoError(t, err)
 	require.True(t, got, "native mode retains NaN truthiness")
 	for _, row := range []uint64{5, 6, 7, 8, 9, 10, 11, 12} {
-		_, err := IffConditionTruthyAt(stringVec, row, SQLCompatibilityMatrixOne)
+		_, err := IffConditionTruthyAt(stringVec, row, false, SQLCompatibilityMatrixOne)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 	}
 
 	binaryVec := newVectorByType(proc.Mp(), types.T_varbinary.ToType(),
 		[]string{"\x00", "16", "\x10", "0x10\x00"}, nil)
-	binaryVec.SetIsBin(true)
 	for row, want := range []bool{false, true, true, true} {
-		got, err := IffConditionTruthyAt(binaryVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(binaryVec, uint64(row), true, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1118,7 +1055,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	intVec := newVectorByType(proc.Mp(), types.T_int64.ToType(), []int64{0, -1, 9}, nil)
 	intVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(intVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(intVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1126,7 +1063,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	floatVec := newVectorByType(proc.Mp(), types.T_float64.ToType(), []float64{0, -0.1, 1}, nil)
 	floatVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(floatVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(floatVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1134,7 +1071,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	decimalVec := newVectorByType(proc.Mp(), types.New(types.T_decimal64, 10, 1), []types.Decimal64{0, 1, 1}, nil)
 	decimalVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(decimalVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(decimalVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1142,7 +1079,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	bitVec := newVectorByType(proc.Mp(), types.T_bit.ToType(), []uint64{0, 1, 1}, nil)
 	bitVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(bitVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(bitVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1150,7 +1087,7 @@ func TestIffConditionTruthyAt(t *testing.T) {
 	enumVec := newVectorByType(proc.Mp(), types.T_enum.ToType(), []types.Enum{0, 2, 1}, nil)
 	enumVec.GetNulls().Add(2)
 	for row, want := range []bool{false, true, false} {
-		got, err := IffConditionTruthyAt(enumVec, uint64(row), SQLCompatibilityMySQL)
+		got, err := IffConditionTruthyAt(enumVec, uint64(row), false, SQLCompatibilityMySQL)
 		require.NoError(t, err)
 		require.Equal(t, want, got)
 	}
@@ -1514,37 +1451,6 @@ func TestIffFn_DecimalConditionBatch(t *testing.T) {
 	require.True(t, succeed, info)
 }
 
-func TestIffFn_SkipsInactiveRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	tc := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"0x10", "bad", "0"}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{10, 11, 12}, nil),
-			NewFunctionTestInput(types.T_int64.ToType(), []int64{20, 21, 22}, nil),
-		},
-		NewFunctionTestResult(types.T_int64.ToType(), false, nil, nil), iffFn)
-	defer tc.Free()
-
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	err := iffFn(tc.parameters, tc.result, proc, tc.fnLength,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}})
-	require.NoError(t, err)
-	result := tc.result.GetResultVector()
-	require.Equal(t, tc.fnLength, result.Length())
-	require.Equal(t, int64(10), vector.GetFixedAtNoTypeCheck[int64](result, 0))
-	require.True(t, result.GetNulls().Contains(1))
-	require.Equal(t, int64(22), vector.GetFixedAtNoTypeCheck[int64](result, 2))
-
-	require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-	err = iffFn(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AllNull: true})
-	require.NoError(t, err)
-	result = tc.result.GetResultVector()
-	require.Equal(t, tc.fnLength, result.Length())
-	for i := uint64(0); i < uint64(tc.fnLength); i++ {
-		require.True(t, result.GetNulls().Contains(i))
-	}
-}
-
 func Test_CaseCheck_MixedStringNumeric(t *testing.T) {
 	inputs := []types.Type{
 		types.T_bool.ToType(),
@@ -1559,6 +1465,163 @@ func Test_CaseCheck_MixedStringNumeric(t *testing.T) {
 	require.True(t, result.finalType[2].Oid.IsMySQLString())
 	require.Equal(t, int32(types.MaxVarBinaryLen), result.finalType[1].Width)
 	require.Equal(t, int32(types.MaxVarBinaryLen), result.finalType[2].Width)
+}
+
+// MySQL treats TRUE/FALSE as the integers 1/0, so a string value branch next
+// to a BOOL value branch resolves to VARCHAR and a selected BOOL renders as
+// '1'/'0'. Picking BOOL instead casts the string branch to BOOL and fails
+// with "'x' is not a valid bool expression" (issue #31294).
+func Test_CaseCheck_MixedStringBool(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		inputs []types.Type
+	}{
+		{
+			name: "string then bool",
+			inputs: []types.Type{
+				types.T_bool.ToType(),
+				types.New(types.T_varchar, 11, 0),
+				types.T_bool.ToType(),
+			},
+		},
+		{
+			name: "bool then string",
+			inputs: []types.Type{
+				types.T_bool.ToType(),
+				types.T_bool.ToType(),
+				types.New(types.T_varchar, 11, 0),
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := caseCheck(nil, test.inputs)
+			require.Equal(t, succeedWithCast, result.status)
+			require.Len(t, result.finalType, 3)
+			require.Equal(t, types.T_bool.ToType(), result.finalType[0])
+			require.True(t, result.finalType[1].Oid.IsMySQLString(),
+				"value branch should cast to a string type, got: %v", result.finalType[1].Oid)
+			require.True(t, result.finalType[2].Oid.IsMySQLString(),
+				"value branch should cast to a string type, got: %v", result.finalType[2].Oid)
+		})
+	}
+}
+
+func Test_IffCheck_MixedStringBool(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		inputs []types.Type
+	}{
+		{
+			name:   "string then bool",
+			inputs: []types.Type{types.T_bool.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()},
+		},
+		{
+			name:   "bool then string",
+			inputs: []types.Type{types.T_bool.ToType(), types.T_bool.ToType(), types.T_varchar.ToType()},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			result := iffCheck(nil, test.inputs)
+			require.Equal(t, succeedWithCast, result.status)
+			require.Len(t, result.finalType, 3)
+			require.Equal(t, types.T_bool.ToType(), result.finalType[0])
+			require.True(t, result.finalType[1].Oid.IsMySQLString(),
+				"value branch should cast to a string type, got: %v", result.finalType[1].Oid)
+			require.True(t, result.finalType[2].Oid.IsMySQLString(),
+				"value branch should cast to a string type, got: %v", result.finalType[2].Oid)
+		})
+	}
+
+	// BOOL-only branches have no string and keep the BOOL result.
+	result := iffCheck(nil, []types.Type{
+		types.T_bool.ToType(),
+		types.T_bool.ToType(),
+		types.T_bool.ToType(),
+	})
+	require.Equal(t, succeedMatched, result.status)
+}
+
+func TestMixedStringNumericToVarcharWithBool(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		source []types.Type
+		wantOK bool
+	}{
+		{name: "string and bool", source: []types.Type{types.T_varchar.ToType(), types.T_bool.ToType()}, wantOK: true},
+		{name: "bool and string", source: []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()}, wantOK: true},
+		{name: "char and bool", source: []types.Type{types.New(types.T_char, 5, 0), types.T_bool.ToType()}, wantOK: true},
+		{name: "null string and bool", source: []types.Type{types.T_any.ToType(), types.T_varchar.ToType(), types.T_bool.ToType()}, wantOK: true},
+		{name: "bool only", source: []types.Type{types.T_bool.ToType(), types.T_bool.ToType()}, wantOK: false},
+		{name: "bool and int without string", source: []types.Type{types.T_bool.ToType(), types.T_int32.ToType()}, wantOK: false},
+		{name: "string only", source: []types.Type{types.T_varchar.ToType()}, wantOK: false},
+		{name: "bool and temporal", source: []types.Type{types.T_bool.ToType(), types.T_date.ToType()}, wantOK: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			retType, ok := mixedStringNumericToVarchar(test.source)
+			require.Equal(t, test.wantOK, ok)
+			if test.wantOK {
+				require.True(t, retType.Oid.IsMySQLString(), "common type should be a string type, got: %v", retType.Oid)
+			}
+		})
+	}
+}
+
+// TestMixedStringNumericToVarcharConservativeCapacity pins the shared
+// conditional string+numeric contract: TEXT/BLOB branches keep the
+// conservative VARCHAR(65535) target, matching the control-flow metadata
+// contract (TestBindControlFlowMetadata). BOOL counts as numeric
+// (issue #31294), so string/TEXT/BLOB branches mixed with BOOL resolve the
+// same way as branches mixed with an integer.
+func TestMixedStringNumericToVarcharConservativeCapacity(t *testing.T) {
+	mediumText := types.New(types.T_text, types.MaxMediumTextLen, 0)
+	mediumBlob := types.New(types.T_blob, types.MaxMediumTextLen, 0)
+	for _, test := range []struct {
+		name   string
+		source []types.Type
+	}{
+		{name: "string and bool", source: []types.Type{types.T_varchar.ToType(), types.T_bool.ToType()}},
+		{name: "bool and string", source: []types.Type{types.T_bool.ToType(), types.T_varchar.ToType()}},
+		{name: "width zero text and bool", source: []types.Type{types.T_text.ToType(), types.T_bool.ToType()}},
+		{name: "bool and width zero text", source: []types.Type{types.T_bool.ToType(), types.T_text.ToType()}},
+		{name: "width zero text and int", source: []types.Type{types.T_text.ToType(), types.T_int32.ToType()}},
+		{name: "width zero blob and bool", source: []types.Type{types.T_blob.ToType(), types.T_bool.ToType()}},
+		{name: "bool and width zero blob", source: []types.Type{types.T_bool.ToType(), types.T_blob.ToType()}},
+		{name: "mediumtext and bool", source: []types.Type{mediumText, types.T_bool.ToType()}},
+		{name: "mediumblob and bool", source: []types.Type{mediumBlob, types.T_bool.ToType()}},
+		{name: "mediumblob mediumtext and bool", source: []types.Type{mediumBlob, mediumText, types.T_bool.ToType()}},
+		{name: "tinytext and bool", source: []types.Type{types.New(types.T_text, types.MaxTinyTextLen, 0), types.T_bool.ToType()}},
+		{name: "plain blob and bool", source: []types.Type{types.New(types.T_blob, types.MaxStringSize, 0), types.T_bool.ToType()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			retType, ok := mixedStringNumericToVarchar(test.source)
+			require.True(t, ok)
+			require.Equal(t, types.T_varchar, retType.Oid)
+			require.Equal(t, int32(types.MaxVarBinaryLen), retType.Width)
+		})
+	}
+}
+
+// TestConditionalCheckStringBoolBranchCasts proves the conservative VARCHAR
+// target flows through CASE/IF branch casting and the return-type callback
+// when a string branch mixes with a BOOL branch (issue #31294).
+func TestConditionalCheckStringBoolBranchCasts(t *testing.T) {
+	caseResult := caseCheck(nil, []types.Type{types.T_bool.ToType(), types.T_text.ToType(), types.T_bool.ToType()})
+	require.Equal(t, succeedWithCast, caseResult.status)
+	require.Len(t, caseResult.finalType, 3)
+	require.Equal(t, types.T_bool, caseResult.finalType[0].Oid)
+	require.Equal(t, types.T_varchar, caseResult.finalType[1].Oid)
+	require.Equal(t, int32(types.MaxVarBinaryLen), caseResult.finalType[1].Width)
+	require.Equal(t, types.T_varchar, caseResult.finalType[2].Oid)
+	require.Equal(t, int32(types.MaxVarBinaryLen), caseResult.finalType[2].Width)
+
+	iffResult := iffCheck(nil, []types.Type{types.T_bool.ToType(), types.T_bool.ToType(), types.T_varchar.ToType()})
+	require.Equal(t, succeedWithCast, iffResult.status)
+	require.Len(t, iffResult.finalType, 3)
+	require.Equal(t, types.T_varchar, iffResult.finalType[1].Oid)
+	require.Equal(t, int32(types.MaxVarBinaryLen), iffResult.finalType[1].Width)
+	require.Equal(t, types.T_varchar, iffResult.finalType[2].Oid)
+	require.Equal(t, int32(types.MaxVarBinaryLen), iffResult.finalType[2].Width)
+	require.Equal(t, int32(types.MaxVarBinaryLen), iffReturnType(iffResult.finalType).Width)
 }
 
 func TestCaseCheckAcceptsImplicitBooleanConditions(t *testing.T) {
@@ -1866,15 +1929,18 @@ func TestCaseCheckSignedUnsignedIntegerWithNull(t *testing.T) {
 	}
 }
 
-func TestBinaryStringCommonTypeCapsUTF8MB4Width(t *testing.T) {
+func TestBinaryStringCommonTypePreservesUTF8MB4ByteBound(t *testing.T) {
 	tests := []struct {
 		name         string
 		varcharWidth int32
+		wantOID      types.T
 		wantWidth    int32
 	}{
-		{name: "one character", varcharWidth: 1, wantWidth: utf8.UTFMax},
-		{name: "maximum varchar", varcharWidth: types.MaxVarcharLen, wantWidth: types.MaxVarBinaryLen},
-		{name: "unknown varchar", varcharWidth: -1, wantWidth: types.MaxVarBinaryLen},
+		{name: "one character", varcharWidth: 1, wantOID: types.T_varbinary, wantWidth: utf8.UTFMax},
+		{name: "last bounded character width", varcharWidth: types.MaxVarBinaryLen / utf8.UTFMax, wantOID: types.T_varbinary, wantWidth: types.MaxVarBinaryLen / utf8.UTFMax * utf8.UTFMax},
+		{name: "first large character width", varcharWidth: types.MaxVarBinaryLen/utf8.UTFMax + 1, wantOID: types.T_blob},
+		{name: "maximum varchar", varcharWidth: types.MaxVarcharLen, wantOID: types.T_blob},
+		{name: "unknown varchar", varcharWidth: -1, wantOID: types.T_blob},
 	}
 
 	for _, test := range tests {
@@ -1884,7 +1950,7 @@ func TestBinaryStringCommonTypeCapsUTF8MB4Width(t *testing.T) {
 				types.New(types.T_varchar, test.varcharWidth, 0),
 			})
 			require.True(t, ok)
-			require.Equal(t, types.T_varbinary, result.Oid)
+			require.Equal(t, test.wantOID, result.Oid)
 			require.Equal(t, test.wantWidth, result.Width)
 		})
 	}

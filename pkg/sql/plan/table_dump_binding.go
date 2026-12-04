@@ -19,16 +19,20 @@ import (
 	"errors"
 	"iter"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -54,6 +58,9 @@ type tableDumpExpressionVisitor struct {
 	hasDivision           bool
 	hasIntegerDivision    bool
 	hasSpecial            bool
+	hasPower              bool
+	hasBitCount           bool
+	hasRandomBytes        bool
 	hasTimestampAdd       bool
 	hasUnixTimestamp      bool
 	hasJSON               bool
@@ -72,8 +79,14 @@ func (v *tableDumpExpressionVisitor) Enter(e tree.Expr) (tree.Expr, bool) {
 	}
 	if fn, ok := e.(*tree.FuncExpr); ok {
 		switch numericAstFunctionName(fn) {
+		case "bit_count":
+			v.hasBitCount = true
 		case "format", "makedate", "maketime":
 			v.hasSpecial = true
+		case "pow", "power":
+			v.hasPower = true
+		case "random_bytes":
+			v.hasRandomBytes = true
 		case "time":
 			v.hasTimeString = true
 		case "timestampadd":
@@ -172,11 +185,11 @@ func tableDumpParserModes() []string {
 	return tableDumpParserModesForFlags(0b111)
 }
 
-// A parser mode only needs to be considered when the origin contains syntax
+// TableDumpParserModesForOrigin selects parser modes when the origin contains syntax
 // whose meaning that mode changes. Omitting an irrelevant mode is equivalent
 // to the default parse, while retaining every relevant combination preserves
 // the complete migration witness set.
-func tableDumpParserModesForOrigin(origin string) []string {
+func TableDumpParserModesForOrigin(origin string) []string {
 	var relevant int
 	if strings.ContainsRune(origin, '\\') {
 		relevant |= 1 << 0 // NO_BACKSLASH_ESCAPES
@@ -253,21 +266,69 @@ const (
 	tableDumpBindingPreIntegerDecimal        tableDumpBindingMode = 1 << 15
 	tableDumpBindingPreDecimalPrecision      tableDumpBindingMode = 1 << 16
 	tableDumpBindingPreTimeNullability       tableDumpBindingMode = 1 << 17
+	tableDumpBindingPrePowerNullResults      tableDumpBindingMode = 1 << 18
+	tableDumpBindingPreEnumSetLabelDisplay   tableDumpBindingMode = 1 << 19
+	tableDumpBindingReleasedRandomBytes      tableDumpBindingMode = 1 << 20
+	tableDumpBindingLegacyBitCount           tableDumpBindingMode = 1 << 21
+	tableDumpBindingReleasedFloatCasts       tableDumpBindingMode = 1 << 22
 )
+
+// The ENUM/SET display-label era changed how generated and CHECK expressions
+// bind column references: a binding produced before the change stored the raw
+// column reference, binding one today synthesizes the display wrapper. The era
+// bit makes the legacy binding reproducible for verification and v1 recovery,
+// and the context key below carries the era into the persisted-expression
+// binders, mirroring the other legacy-era flags.
+type tableDumpEnumSetOrdinalBindingKey struct{}
+
+func withTableDumpEnumSetOrdinalBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, tableDumpEnumSetOrdinalBindingKey{}, true)
+}
+
+func tableDumpEnumSetOrdinalBinding(ctx context.Context) bool {
+	return ctx.Value(tableDumpEnumSetOrdinalBindingKey{}) != nil
+}
 
 const tableDumpBindingLegacyFloat tableDumpBindingMode = 1 << 11
 const tableDumpBindingLegacyFloatFormatting tableDumpBindingMode = 1 << 12
 const tableDumpBindingFrozenFloatDefaults tableDumpBindingMode = 1 << 13
 const tableDumpBindingPreJSONFolding tableDumpBindingMode = 1 << 14
 
+const tableDumpBindingReleasedBitCount = tableDumpBindingLegacyBitCount | tableDumpBindingReleasedFloatCasts
+
+type tableDumpReleasedBindingProof struct {
+	expr                               *planpb.Expr
+	releasedPower, releasedRandomBytes bool
+	matched, ambiguous                 bool
+}
+
+// TableDumpV1RandomBytesEra describes which binding a verified v1 schema
+// fingerprint can establish for RANDOM_BYTES. Unknown schemas need both proofs.
+type TableDumpV1RandomBytesEra uint8
+
+const (
+	TableDumpV1RandomBytesUnknown TableDumpV1RandomBytesEra = iota
+	TableDumpV1RandomBytesReleased
+	TableDumpV1RandomBytesCurrent
+)
+
+type tableDumpV1BindingRecovery struct {
+	expressions             map[int]*planpb.Expr
+	randomBytesEra          TableDumpV1RandomBytesEra
+	releasedPower           bool
+	verifiedBitCountRelease bool
+}
+
 type tableDumpDefaultSession struct {
-	timeZone, locale, folded     bool
-	observed, incompleteTemporal bool
-	unfolded                     *planpb.Expr
-	budget                       *tableDumpBindingBudget
-	captureUnfolded              bool
-	floatFormatting              bool
-	opaqueJSONFolding            bool
+	timeZone, locale, folded       bool
+	observed, incompleteTemporal   bool
+	unfolded                       *planpb.Expr
+	budget                         *tableDumpBindingBudget
+	captureUnfolded                bool
+	floatFormatting                bool
+	opaqueJSONFolding              bool
+	observeBitCount, floatBitCount bool
+	releasedPower                  bool
 }
 
 // Inspect the unfolded source: folding removes the registry and width witness.
@@ -436,9 +497,47 @@ func bindFloatTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, ite
 	return bindTableDumpExpression(ctx, def, item, ast, increment, mode, &tableDumpDefaultSession{})
 }
 
+// tableDumpReferencesEnumSetColumn reports whether a persisted expression
+// tree references a stored ENUM/SET column directly or through the display
+// wrapper around one. Only generated and CHECK expressions bind those
+// references through the display opt-in, so this predicate bounds the era
+// candidate census and its verification budget.
+func tableDumpReferencesEnumSetColumn(expr *planpb.Expr) bool {
+	found := false
+	_ = planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
+		if expr.GetCol() != nil && isEnumOrSetPlanType(&expr.Typ) {
+			found = true
+		}
+		return nil
+	})
+	return found
+}
+
 func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tableDumpExpression, ast tree.Expr, increment int64, mode tableDumpBindingMode, session *tableDumpDefaultSession) (*planpb.Expr, error) {
 	bindCtx := function.WithDivPrecisionIncrement(ctx.GetContext(), int32(increment))
-	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability)
+	if item.kind == "generated" || item.kind == "check" {
+		bindCtx = WithLegacyTableExpressionReplay(bindCtx)
+	}
+	if mode&tableDumpBindingReleasedRandomBytes != 0 ||
+		item.kind == "check" && mode&tableDumpBindingReleasedBitCount == tableDumpBindingReleasedBitCount {
+		bindCtx = function.WithV42TableDumpBinding(bindCtx)
+	}
+	mode &^= tableDumpBindingReleasedRandomBytes
+	baseMode := mode &^ (tableDumpBindingPreTemporalNullability | tableDumpBindingPreJSON | tableDumpBindingPreUnixTimestampDatetime | tableDumpBindingPreIntegerDecimal | tableDumpBindingPreDecimalPrecision | tableDumpBindingPreIncompleteTemporal | tableDumpBindingDDLColumnScope | tableDumpBindingLegacyFloat | tableDumpBindingLegacyFloatFormatting | tableDumpBindingFrozenFloatDefaults | tableDumpBindingPreJSONFolding | tableDumpBindingPreTimeNullability | tableDumpBindingPrePowerNullResults | tableDumpBindingPreEnumSetLabelDisplay | tableDumpBindingReleasedBitCount)
+	if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 {
+		bindCtx = withTableDumpEnumSetOrdinalBinding(bindCtx)
+	}
+	if mode&tableDumpBindingPrePowerNullResults != 0 {
+		bindCtx = function.WithLegacyPowerForTableDump(bindCtx)
+	}
+	if session.observeBitCount || mode&tableDumpBindingLegacyBitCount != 0 {
+		policy := &bitCountDumpBinding{
+			legacy:       mode&tableDumpBindingLegacyBitCount != 0,
+			releaseCasts: mode&tableDumpBindingReleasedFloatCasts != 0,
+		}
+		bindCtx = context.WithValue(bindCtx, bitCountDumpBindingKey{}, policy)
+		defer func() { session.floatBitCount = session.floatBitCount || policy.sawFloat }()
+	}
 	if mode&tableDumpBindingPreDecimalPrecision != 0 {
 		bindCtx = function.WithLegacyDecimalIntermediatePrecision(bindCtx)
 	}
@@ -498,12 +597,12 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			if session.budget == nil {
 				return nil, moerr.NewInternalError(bindCtx, "missing frozen default proof budget")
 			}
-			currentSession := &tableDumpDefaultSession{budget: session.budget, captureUnfolded: true}
+			currentSession := &tableDumpDefaultSession{budget: session.budget, captureUnfolded: true, observeBitCount: session.observeBitCount}
 			_, err := bindTableDumpExpression(ctx, def, item, ast, increment, mode&^tableDumpBindingFrozenFloatDefaults, currentSession)
 			if err != nil {
 				return nil, err
 			}
-			oldSession := &tableDumpDefaultSession{budget: session.budget, captureUnfolded: true}
+			oldSession := &tableDumpDefaultSession{budget: session.budget, captureUnfolded: true, observeBitCount: session.observeBitCount}
 			old, err := bindTableDumpExpression(ctx, def, item, ast, increment, (mode&^tableDumpBindingFrozenFloatDefaults)|tableDumpBindingLegacyFloat, oldSession)
 			if err != nil {
 				return nil, err
@@ -565,11 +664,21 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 			purpose = defaultExprForPersistedLegacyZero
 		}
 		var unfolded *planpb.Expr
-		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), def.Cols, purpose, func(source, assigned *planpb.Expr) {
+		columns := def.Cols
+		if mode&tableDumpBindingPrePowerNullResults != 0 {
+			// Released DEFAULT could not refer to other columns in the row.
+			columns = nil
+		}
+		bound, err := buildDefaultExprWithColumnsObserved(bindCtx, col, item.col.Typ, floatStringProofProcess(bindCtx, proc), columns, purpose, func(source, assigned *planpb.Expr) {
 			// Observe before assignment/folding can fail in the reading zone.
 			// Inspect the resolved source, not the assignment cast's target type:
 			// a plain NULL/zero TIMESTAMP needs no timezone reconstruction.
 			session.observed = true
+			if mode&tableDumpBindingPrePowerNullResults != 0 {
+				// Folding may erase the function ID. Record the identity from
+				// the checked SQL binding before the folder sees the value.
+				session.releasedPower = tableDumpHasPower(source, true)
+			}
 			session.incompleteTemporal = tableDumpIncompleteTemporalBinding(source)
 			if features, err := planpb.RequiredRemoteExpressionFeatures(assigned); err == nil {
 				session.opaqueJSONFolding = features.JSONOpaqueTextContracts
@@ -623,7 +732,7 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		wrapper := tableDumpBindContext{CompilerContext: ctx, ctx: bindCtx, increment: increment}
 		scratch := *def
 		scratch.Checks = nil
-		if err := appendCheckDef(wrapper, &scratch, item.name, ast, -1); err != nil {
+		if err := appendCheckDef(wrapper, &scratch, item.name, ast, -1, 0); err != nil {
 			return nil, err
 		}
 		if len(scratch.Checks) != 1 {
@@ -785,9 +894,270 @@ func matchTableDumpTimestampDefault(want, candidate *planpb.Expr, zone *time.Loc
 // AnalyzeTableDumpBindings proves that every supplied bound expression is
 // reachable from its SQL origin through ordinary DDL binding. It reports
 // whether a binding varies across supported migration eras or division precision.
-// A nil supplied definition classifies a v1 target without trusting a payload.
+// A nil supplied definition checks a v1 target against the bindings available
+// to SQL-only manifests.
 func AnalyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
 	return analyzeTableDumpBindingsWithCandidateVisitLimit(ctx, target, supplied, tableDumpMaxCandidateVisits)
+}
+
+// ProveTableDumpReleasedPower verifies the complete supplied bindings and
+// reports whether at least one matches a released POW binding.
+func ProveTableDumpReleasedPower(ctx CompilerContext, target, supplied *planpb.TableDef) (bool, error) {
+	releasedPower := false
+	_, err := analyzeTableDumpBindings(ctx, target, supplied, tableDumpMaxCandidateVisits, nil, &releasedPower)
+	return releasedPower && err == nil, err
+}
+
+// RecoverTableDumpV1Bindings verifies a SQL-only archive whose schema
+// fingerprint does not identify a released writer.
+func RecoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef) (*planpb.TableDef, bool, error) {
+	return RecoverTableDumpV1BindingsForEra(ctx, target, TableDumpV1RandomBytesUnknown)
+}
+
+// RecoverTableDumpV1BindingsForEra returns an owned definition when any
+// expression changes and reports whether a released POW binding was proved.
+func RecoverTableDumpV1BindingsForEra(ctx CompilerContext, target *planpb.TableDef, randomBytesEra TableDumpV1RandomBytesEra) (*planpb.TableDef, bool, error) {
+	return recoverTableDumpV1Bindings(ctx, target, randomBytesEra, false)
+}
+
+// RecoverTableDumpV1BindingsForVerifiedRelease also verifies the historically
+// bound BIT_COUNT expressions of a release-qualified physical v1 archive.
+func RecoverTableDumpV1BindingsForVerifiedRelease(ctx CompilerContext, target *planpb.TableDef) (*planpb.TableDef, bool, error) {
+	return recoverTableDumpV1Bindings(ctx, target, TableDumpV1RandomBytesReleased, true)
+}
+
+func recoverTableDumpV1Bindings(ctx CompilerContext, target *planpb.TableDef, randomBytesEra TableDumpV1RandomBytesEra, verifiedBitCountRelease bool) (*planpb.TableDef, bool, error) {
+	recovery := tableDumpV1BindingRecovery{
+		expressions:             make(map[int]*planpb.Expr),
+		randomBytesEra:          randomBytesEra,
+		verifiedBitCountRelease: verifiedBitCountRelease,
+	}
+	sensitive, err := analyzeTableDumpBindings(ctx, target, nil, tableDumpMaxCandidateVisits, &recovery, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	if sensitive {
+		return nil, false, moerr.NewInvalidInput(ctx.GetContext(), "legacy table dump cannot verify persisted expression bindings; create a new dump")
+	}
+	if len(recovery.expressions) == 0 {
+		return nil, false, nil
+	}
+	var replacement *planpb.TableDef
+	var owners []tableDumpExpression
+	for i, item := range tableDumpExpressions(target) {
+		expr := recovery.expressions[i]
+		if expr == nil || proto.Equal(item.expr, expr) {
+			continue
+		}
+		if replacement == nil {
+			// Keep the catalog identity and any unknown protobuf fields.
+			replacement = proto.Clone(target).(*planpb.TableDef)
+			// The clone preserves the proof's declaration order.
+			owners = tableDumpExpressions(replacement)
+		}
+		switch owner := owners[i]; owner.kind {
+		case "check":
+			owner.check.Check = expr
+		case "default":
+			owner.col.Default.Expr = expr
+		case "generated":
+			owner.col.GeneratedCol.Expr = expr
+		}
+	}
+	return replacement, recovery.releasedPower, nil
+}
+
+func tableDumpHasPower(expr *planpb.Expr, releasedOnly bool) bool {
+	found := false
+	_ = planpb.VisitExprTree(expr, func(expr *planpb.Expr) error {
+		if ref := expr.GetF().GetFunc(); ref != nil {
+			fid, overload := function.DecodeOverloadID(ref.Obj)
+			found = found || fid == function.POW && (!releasedOnly || overload == 0)
+		}
+		return nil
+	})
+	return found
+}
+
+type releasedBitCountProof struct {
+	table       *planpb.TableDef
+	defaultType *planpb.Type
+}
+
+func (proof releasedBitCountProof) matches(ctx context.Context, item tableDumpExpression, expr tree.Expr, bound *planpb.Expr) bool {
+	switch item.kind {
+	case "generated":
+		return proof.arithmeticIsBounded(expr)
+	case "check":
+		return releasedV1CheckMatches(ctx, proof.table, expr, bound, proof.boundedCheckLeaf)
+	case "default":
+		typ := item.col.Typ
+		if bound.GetLit() == nil || !releasedBitCountNativeNumericType(types.T(typ.Id)) || isAttributedDecimalPlanType(typ) {
+			return false
+		}
+		proof.defaultType = &typ
+		return proof.arithmeticIsBounded(expr)
+	default:
+		return false
+	}
+}
+
+func (proof releasedBitCountProof) boundedCheckLeaf(expr tree.Expr, _ *planpb.Expr) bool {
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.NumVal:
+		return e.ValType == tree.P_bool || e.ValType == tree.P_null
+	case *tree.ComparisonExpr:
+		_, comparison := releasedV1ComparisonIDs[e.Op]
+		return comparison && e.SubOp == 0 && e.Escape == nil && proof.arithmeticIsBounded(e.Left) && proof.arithmeticIsBounded(e.Right)
+	case *tree.IsNullExpr:
+		return proof.checkUsesNumericColumn(e.Expr)
+	case *tree.IsNotNullExpr:
+		return proof.checkUsesNumericColumn(e.Expr)
+	case *tree.RangeCond:
+		return proof.arithmeticIsBounded(e.Left) &&
+			proof.arithmeticIsBounded(e.From) && proof.arithmeticIsBounded(e.To)
+	}
+	return false
+}
+
+func (proof releasedBitCountProof) checkUsesNumericColumn(expr tree.Expr) bool {
+	col, ok := unwrapParenExpr(expr).(*tree.UnresolvedName)
+	return ok && col.NumParts == 1 && proof.columnOperandType(col) != types.T_any
+}
+
+type releasedBitCountBounds struct {
+	min, max uint64
+}
+
+func (proof releasedBitCountProof) arithmeticIsBounded(expr tree.Expr) bool {
+	_, ok := proof.arithmeticBounds(expr)
+	return ok
+}
+
+func releasedBitCountNativeNumericType(oid types.T) bool {
+	return releasedBitCountFloatOverload(oid) >= 0 || oid.ToType().IsIntOrUint() ||
+		oid.IsDecimal() || oid == types.T_bit
+}
+
+func releasedBitCountFloatCastType(cast *tree.CastExpr) types.T {
+	if typ, ok := cast.Type.(*tree.T); ok {
+		switch defines.MysqlType(typ.InternalType.Oid) {
+		case defines.MYSQL_TYPE_FLOAT:
+			return types.T_float32
+		case defines.MYSQL_TYPE_DOUBLE:
+			return types.T_float64
+		}
+	}
+	return types.T_any
+}
+
+// During release replay, the operand witness is confined to known numeric
+// types and explicit FLOAT/DOUBLE casts. Unary signs preserve a floating
+// operand's type and do not consult SQL mode. Integer negation, cross-domain
+// conversions and binary arithmetic can have different coercion or overflow.
+func (proof releasedBitCountProof) columnOperandType(expr tree.Expr) types.T {
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.UnresolvedName:
+		if e.Star {
+			return types.T_any
+		}
+		col := FindColumn(proof.table.Cols, e.ColName())
+		if col != nil && !col.Hidden && col.Typ.Enumvalues == "" {
+			oid := types.T(col.Typ.Id)
+			if releasedBitCountNativeNumericType(oid) {
+				return oid
+			}
+		}
+	case *tree.CastExpr:
+		oid := releasedBitCountFloatCastType(e)
+		if oid != types.T_any && proof.columnOperandType(e.Expr) != types.T_any {
+			return oid
+		}
+	case *tree.UnaryExpr:
+		if e.Op == tree.UNARY_MINUS || e.Op == tree.UNARY_PLUS {
+			oid := proof.columnOperandType(e.Expr)
+			if releasedBitCountFloatOverload(oid) >= 0 {
+				return oid
+			}
+		}
+	}
+	return types.T_any
+}
+
+func (proof releasedBitCountProof) operandIsBounded(operand tree.Expr) bool {
+	if proof.defaultType == nil {
+		return proof.columnOperandType(operand) != types.T_any
+	}
+
+	cast, ok := unwrapParenExpr(operand).(*tree.CastExpr)
+	if !ok || releasedBitCountFloatCastType(cast) == types.T_any {
+		return false
+	}
+	// A released DEFAULT must bind a numeric token under the declared
+	// destination type. The released binder rejected a plain decimal token
+	// under an integer destination even inside this explicit CAST.
+	number, ok := unwrapParenExpr(cast.Expr).(*tree.NumVal)
+	if !ok {
+		return false
+	}
+	switch number.ValType {
+	case tree.P_float64:
+		return true
+	case tree.P_decimal:
+		oid := types.T(proof.defaultType.Id)
+		return releasedBitCountFloatOverload(oid) >= 0 || oid.IsDecimal()
+	default:
+		return false
+	}
+}
+
+// BIT_COUNT yields an integer in [0, 64] or NULL. The released binders can
+// promote surrounding arithmetic to DOUBLE, so every intermediate value
+// must remain exact with either numeric representation. Subtraction must
+// also stay nonnegative to be independent of unsigned subtraction rules.
+func (proof releasedBitCountProof) arithmeticBounds(expr tree.Expr) (releasedBitCountBounds, bool) {
+	const maxExactInteger = 1 << 53
+	switch e := unwrapParenExpr(expr).(type) {
+	case *tree.FuncExpr:
+		if numericAstFunctionName(e) != "bit_count" || len(e.Exprs) != 1 {
+			return releasedBitCountBounds{}, false
+		}
+		return releasedBitCountBounds{max: 64}, proof.operandIsBounded(e.Exprs[0])
+	case *tree.NumVal:
+		if e.ValType != tree.P_int64 {
+			return releasedBitCountBounds{}, false
+		}
+		value, ok := e.Int64()
+		if !ok || value < 0 || value > maxExactInteger {
+			return releasedBitCountBounds{}, false
+		}
+		return releasedBitCountBounds{min: uint64(value), max: uint64(value)}, true
+	case *tree.BinaryExpr:
+		if e.Op != tree.PLUS && e.Op != tree.MINUS && e.Op != tree.MULTI {
+			return releasedBitCountBounds{}, false
+		}
+		left, leftOK := proof.arithmeticBounds(e.Left)
+		right, rightOK := proof.arithmeticBounds(e.Right)
+		if !leftOK || !rightOK {
+			return releasedBitCountBounds{}, false
+		}
+		switch e.Op {
+		case tree.PLUS:
+			sum := releasedBitCountBounds{min: left.min + right.min, max: left.max + right.max}
+			return sum, sum.max <= maxExactInteger
+		case tree.MINUS:
+			if left.min < right.max {
+				return releasedBitCountBounds{}, false
+			}
+			return releasedBitCountBounds{min: left.min - right.max, max: left.max - right.min}, true
+		case tree.MULTI:
+			if right.max != 0 && left.max > maxExactInteger/right.max {
+				return releasedBitCountBounds{}, false
+			}
+			return releasedBitCountBounds{min: left.min * right.min, max: left.max * right.max}, true
+		}
+	}
+	return releasedBitCountBounds{}, false
 }
 
 // newTableDumpProofProcess isolates speculative session settings and warnings.
@@ -904,6 +1274,37 @@ func tableDumpDDLColumnScope(target *planpb.TableDef) *planpb.TableDef {
 	return ddlScope
 }
 
+// Released CREATE bound these expressions using SQL column types. The
+// catalog later added the relation name and nullability from the column's
+// Default metadata. Remove those derived fields only from the proof inputs.
+func tableDumpV1ReleaseColumn(col *planpb.ColDef, table string) *planpb.ColDef {
+	if col == nil {
+		return col
+	}
+	catalogTable := col.Typ.Table != "" && col.Typ.Table == table
+	catalogNotNullable := col.Typ.NotNullable && col.Default != nil && !col.Default.NullAbility
+	if !catalogTable && !catalogNotNullable {
+		return col
+	}
+	decl := *col
+	if catalogTable {
+		decl.Typ.Table = ""
+	}
+	if catalogNotNullable {
+		decl.Typ.NotNullable = false
+	}
+	return &decl
+}
+
+func tableDumpV1ReleaseScope(target *planpb.TableDef) *planpb.TableDef {
+	scope := *target
+	scope.Cols = append([]*planpb.ColDef(nil), target.Cols...)
+	for i, col := range scope.Cols {
+		scope.Cols[i] = tableDumpV1ReleaseColumn(col, target.Name)
+	}
+	return &scope
+}
+
 func tableDumpBindingScope(target, ddlScope *planpb.TableDef, item tableDumpExpression, mode tableDumpBindingMode) (*planpb.TableDef, tableDumpExpression, tableDumpBindingMode) {
 	if mode&tableDumpBindingDDLColumnScope == 0 {
 		return target, item, mode
@@ -918,6 +1319,12 @@ func tableDumpBindingScope(target, ddlScope *planpb.TableDef, item tableDumpExpr
 }
 
 func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int) (bool, error) {
+	return analyzeTableDumpBindings(ctx, target, supplied, candidateVisitLimit, nil, nil)
+}
+
+func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.TableDef, candidateVisitLimit int,
+	recovery *tableDumpV1BindingRecovery, matchedReleasedPower *bool,
+) (bool, error) {
 	if ctx == nil || target == nil {
 		return false, moerr.NewInvalidInputNoCtx("table dump binding context is unavailable")
 	}
@@ -949,6 +1356,7 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 	budget := &tableDumpBindingBudget{}
 	timeZones := newTableDumpTimeZones(time.LoadLocation)
 	var sensitive bool
+	var v1ReleaseScope *planpb.TableDef
 	for i, item := range items {
 		if err := ctx.GetContext().Err(); err != nil {
 			return false, err
@@ -956,6 +1364,17 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 		if supplied != nil && (sourceItems[i].kind != item.kind || !strings.EqualFold(sourceItems[i].name, item.name) || sourceItems[i].origin != item.origin) {
 			return false, moerr.NewInvalidInputNoCtx("table dump expression declaration does not match target")
 		}
+		want := item.expr
+		if supplied != nil {
+			want = sourceItems[i].expr
+		}
+		previousRegistry := false
+		_ = planpb.VisitExprTree(want, func(node *planpb.Expr) error {
+			if fn := node.GetF(); !previousRegistry && fn != nil && fn.Func != nil && fn.RoutineCall == nil {
+				previousRegistry = currentCatalogCallID(ctx.GetContext(), fn) != fn.Func.Obj
+			}
+			return nil
+		})
 		integerDecimal := tableDumpHasIntegerDecimalCoercion(item.expr)
 		decimalPrecision := tableDumpHasLegacyDecimalPrecision(item.expr)
 		normalizedDecimal := item.kind == "default" && tableDumpHasIntegerNumericOperand(item.expr)
@@ -964,6 +1383,11 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 			decimalPrecision = decimalPrecision || tableDumpHasLegacyDecimalPrecision(sourceItems[i].expr)
 			normalizedDecimal = normalizedDecimal || item.kind == "default" && tableDumpHasIntegerNumericOperand(sourceItems[i].expr)
 		}
+		// The display-label era can rebind only generated and CHECK
+		// expressions that reference an ENUM/SET column; defaults never opt in.
+		enumSetLabelDisplay := item.kind != "default" &&
+			(tableDumpReferencesEnumSetColumn(item.expr) ||
+				supplied != nil && tableDumpReferencesEnumSetColumn(sourceItems[i].expr))
 		if len(item.origin) == 0 {
 			return false, moerr.NewInvalidInputNoCtx("persisted table expression has no SQL origin")
 		}
@@ -973,16 +1397,52 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 		}
 		var matched bool
 		var parsed bool
-		for _, mode := range tableDumpParserModesForOrigin(item.origin) {
+		recoverRelease := false
+		var verifiedBitCount bool
+		recoverPowerOwner := recovery != nil &&
+			(item.kind == "default" || (item.kind == "check" || item.kind == "generated") && tableDumpHasPower(item.expr, false))
+		// The released CREATE and ALTER paths could bind against declared
+		// types or read-back catalog types respectively.
+		var releasedDeclaration, releasedCatalog tableDumpReleasedBindingProof
+		parserModes := TableDumpParserModesForOrigin(item.origin)
+		ordinaryParserModes := len(parserModes)
+		for parserIndex := 0; parserIndex < len(parserModes); parserIndex++ {
+			if err := ctx.GetContext().Err(); err != nil {
+				return false, err
+			}
+			mode := parserModes[parserIndex]
+			exactRelease := parserIndex >= ordinaryParserModes
 			stmt, ast, visit, err := parseTableDumpExpression(ctx.GetContext(), item.origin, mode)
 			if err != nil {
 				continue
 			}
 			parsed = true
-			budget.nodes += visit.nodes
+			if !exactRelease {
+				budget.nodes += visit.nodes
+			}
 			if budget.nodes > tableDumpMaxExpressionNodes {
 				stmt.Free()
 				return false, moerr.NewInvalidInputNoCtx("table dump expression AST exceeds limit")
+			}
+			hasRandomBytes := visit.hasRandomBytes && (item.kind == "check" || item.kind == "generated")
+			randomBytesEra := TableDumpV1RandomBytesUnknown
+			if recovery != nil {
+				randomBytesEra = recovery.randomBytesEra
+			}
+			proveReleasedRandomBytes := hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesReleased
+			proveReleasedPower := recoverPowerOwner && visit.hasPower
+			var releasedModes tableDumpBindingMode
+			if proveReleasedPower {
+				releasedModes |= tableDumpBindingPrePowerNullResults
+			}
+			if proveReleasedRandomBytes {
+				releasedModes |= tableDumpBindingReleasedRandomBytes
+			}
+			if releasedModes != 0 {
+				recoverRelease = true
+				if v1ReleaseScope == nil {
+					v1ReleaseScope = tableDumpV1ReleaseScope(target)
+				}
 			}
 			maxIncrement := int64(0)
 			if visit.hasDivision {
@@ -1070,6 +1530,18 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 					modes = append(modes, mode|tableDumpBindingPreIncompleteTemporal)
 				}
 			}
+			// SQL alone cannot choose between the old and current contracts.
+			// Include both when checking a supplied tree or an unproven v1 era.
+			if hasRandomBytes && randomBytesEra == TableDumpV1RandomBytesUnknown {
+				for _, mode := range slices.Clone(modes) {
+					modes = append(modes, mode|tableDumpBindingReleasedRandomBytes)
+				}
+			}
+			if proveReleasedRandomBytes {
+				for i := range modes {
+					modes[i] |= tableDumpBindingReleasedRandomBytes
+				}
+			}
 			if ddlScope != nil && visit.hasColumn {
 				for _, mode := range append([]tableDumpBindingMode(nil), modes...) {
 					modes = append(modes, mode|tableDumpBindingDDLColumnScope)
@@ -1088,6 +1560,29 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 					for _, mode := range baseModes {
 						modes = append(modes, mode|tableDumpBindingPreIntegerDecimal)
 					}
+				}
+			}
+			if enumSetLabelDisplay {
+				// Compose the label era with every other applicable era so the
+				// whole-tree comparison below stays complete; the raw era binds
+				// the same generated/CHECK expression with the display opt-in
+				// disabled, exactly the pre-change binding.
+				baseModes := append([]tableDumpBindingMode(nil), modes...)
+				for _, mode := range baseModes {
+					modes = append(modes, mode|tableDumpBindingPreEnumSetLabelDisplay)
+				}
+			}
+			primaryMode := tableDumpBindingCurrent | releasedModes
+			if visit.hasPower && supplied == nil {
+				// POW plans in SQL-only v1 manifests predate the NULL-producing
+				// overload. Verify or reconstruct the released binding.
+				primaryMode |= tableDumpBindingPrePowerNullResults
+				for i := range modes {
+					modes[i] |= tableDumpBindingPrePowerNullResults
+				}
+			} else if visit.hasPower {
+				for _, mode := range modes {
+					modes = append(modes, mode|tableDumpBindingPrePowerNullResults)
 				}
 			}
 			// All session witnesses share the ordinary cancellation and total
@@ -1110,6 +1605,14 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				proc.GetSessionInfo().TimeZone = tz
 				proc.GetSessionInfo().LCTimeNames = lc
 				scope, declaration, bindingMode := tableDumpBindingScope(target, ddlScope, item, mode)
+				if releasedModes != 0 {
+					if mode&tableDumpBindingDDLColumnScope == 0 {
+						scope = v1ReleaseScope
+						declaration.col = tableDumpV1ReleaseColumn(item.col, target.Name)
+					} else {
+						scope, declaration = target, item
+					}
+				}
 				result, err := bindTableDumpExpression(ctx, scope, declaration, ast, increment, bindingMode, &dependency)
 				if fatal = ctx.GetContext().Err(); fatal != nil {
 					return nil, fatal
@@ -1124,18 +1627,49 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				}
 				return result, err
 			}
-			var first *planpb.Expr
-			want := item.expr
-			if supplied != nil {
-				want = sourceItems[i].expr
+			// v1 records neither SQL mode nor the resolved operand type. Recover
+			// only a mode-independent floating binding. Integer bindings must
+			// still round-trip through an ordinary v1 dump.
+			bitCountProof := releasedBitCountProof{table: target}
+			proveBitCount := recovery != nil && recovery.verifiedBitCountRelease && visit.hasBitCount && ordinaryParserModes == 1 &&
+				bitCountProof.matches(ctx.GetContext(), item, ast, item.expr)
+			if proveBitCount {
+				dependency = tableDumpDefaultSession{observeBitCount: true}
+				_, err := bind(0, tableDumpBindingCurrent, zone, locale)
+				if err != nil {
+					stmt.Free()
+					return false, err
+				}
+				proveBitCount = dependency.floatBitCount
 			}
+			verifiedBitCount = verifiedBitCount || proveBitCount
+			if proveBitCount {
+				releasedModes |= tableDumpBindingReleasedBitCount
+				recoverRelease = true
+				if v1ReleaseScope == nil {
+					v1ReleaseScope = tableDumpV1ReleaseScope(target)
+				}
+			}
+			// A qualified v1 restore or exact historical payload fixes the
+			// BIT_COUNT and float CAST bindings for the complete tree.
+			if proveBitCount || exactRelease {
+				primaryMode |= tableDumpBindingReleasedBitCount
+				for i := range modes {
+					modes[i] |= tableDumpBindingReleasedBitCount
+				}
+			}
+			var first *planpb.Expr
 			matchCandidate := func(mode tableDumpBindingMode, candidate *planpb.Expr) (accepted bool, matchErr error) {
 				defer func() {
 					if accepted && matchErr == nil && item.kind == "default" {
 						budget.rememberSession(proc.GetSessionInfo().TimeZone, proc.GetSessionInfo().LCTimeNames)
 					}
 				}()
+				if exactRelease {
+					return sameTableDumpBoundExpression(want, candidate), nil
+				}
 				if sameTableDumpBoundExpression(want, candidate) ||
+					previousRegistry && sameProjectedBoundExpression(want, candidate, boundExpressionPreviousMainRegistry) ||
 					mode&tableDumpBindingLegacyFloat != 0 && sameHistoricalFloatBoundExpression(want, candidate) {
 					return true, nil
 				}
@@ -1154,7 +1688,7 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				if budget.visits > candidateVisitLimit {
 					return false, moerr.NewInvalidInputNoCtx("table dump expression binding exceeds limit")
 				}
-				normalized, changed, err := normalizeCatalogDecimalExpr(ctx.GetContext(), candidate)
+				normalized, changed, err := normalizeCatalogExpr(ctx.GetContext(), candidate)
 				if err != nil {
 					return false, ctx.GetContext().Err()
 				}
@@ -1168,24 +1702,39 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 			}
 			floatCandidatesAdded := false
 			foldingCandidatesAdded := false
+			bitCountCandidatesAdded := exactRelease || proveBitCount
 			// Give every cheap precision/era witness priority over a wrong
 			// precision's exhaustive session search. Retain flags, not trees.
 			var sessions []tableDumpSessionCandidate
 			var probes []*legacyFloatSessionProbe
 			probeKeys := make(map[string]int)
-			for increment := int64(0); increment <= maxIncrement; increment++ {
+			for increment := int64(0); increment <= maxIncrement && (!exactRelease || !matched); increment++ {
 				if err := ctx.GetContext().Err(); err != nil {
 					stmt.Free()
 					return false, err
 				}
 				needsIncompleteEra := true
-				for modeIndex := 0; modeIndex < len(modes); modeIndex++ {
+				for modeIndex := 0; modeIndex < len(modes) && (!exactRelease || !matched); modeIndex++ {
 					mode := modes[modeIndex]
 					if item.kind == "default" && mode&tableDumpBindingPreIncompleteTemporal != 0 && !needsIncompleteEra {
 						continue
 					}
-					dependency = tableDumpDefaultSession{captureUnfolded: item.kind == "default"}
+					dependency = tableDumpDefaultSession{captureUnfolded: item.kind == "default", observeBitCount: visit.hasBitCount}
 					candidate, err := bind(increment, mode, zone, locale)
+					if dependency.floatBitCount && !bitCountCandidatesAdded {
+						// Only resolved FLOAT/DOUBLE BIT_COUNT needs historical
+						// witnesses. The merge-base and v4.2.8 used the same
+						// registry entries but different float CAST bindings.
+						for _, era := range append([]tableDumpBindingMode(nil), eras...) {
+							eras = append(eras, era|tableDumpBindingLegacyBitCount,
+								era|tableDumpBindingReleasedBitCount)
+						}
+						for _, era := range append([]tableDumpBindingMode(nil), modes...) {
+							modes = append(modes, era|tableDumpBindingLegacyBitCount,
+								era|tableDumpBindingReleasedBitCount)
+						}
+						bitCountCandidatesAdded = true
+					}
 					if normalizedDecimal && dependency.floatFormatting && !integerDecimal {
 						// A persisted ALTER may already have removed the old casts.
 						// Expand once, only after the independent SQL binding confirms
@@ -1204,7 +1753,7 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 							modes = append(modes, era|tableDumpBindingPreIntegerDecimal)
 						}
 					}
-					if mode == tableDumpBindingCurrent && dependency.observed {
+					if mode == primaryMode && dependency.observed {
 						needsIncompleteEra = dependency.incompleteTemporal
 					}
 					if item.kind == "default" && dependency.opaqueJSONFolding && !foldingCandidatesAdded {
@@ -1234,7 +1783,72 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 						stmt.Free()
 						return false, fatal
 					}
-					if err != nil {
+					// Release detection needs an authentic storage-era witness.
+					// A label-era candidate that rebinds the released POWER
+					// overload proves current-target reachability, not
+					// pre-label release provenance, so it must not raise the
+					// released-power flag alone; byte-identical eras keep
+					// proving through their reachable raw candidate.
+					if recovery == nil && matchedReleasedPower != nil && !*matchedReleasedPower && mode&tableDumpBindingPrePowerNullResults != 0 && err == nil &&
+						(mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay) &&
+						(dependency.releasedPower || tableDumpHasPower(candidate, true)) && sameTableDumpBoundExpression(want, candidate) {
+						*matchedReleasedPower = true
+					}
+					if releasedModes != 0 {
+						proof := &releasedDeclaration
+						if mode&tableDumpBindingDDLColumnScope != 0 {
+							proof = &releasedCatalog
+						}
+						// A SQL-only v1 manifest predates the ENUM/SET label
+						// change, so only a storage-era candidate is an
+						// authentic released witness; its recovered tree is
+						// exactly the binding the v1 writer stored. Treating
+						// the label-era tree as an alternative released
+						// author would reject valid pre-label archives the
+						// base accepted. The label-era candidate still
+						// proves current-target reachability below and never
+						// supplies the ancient recovered tree.
+						releasedWitness := mode&tableDumpBindingPreEnumSetLabelDisplay != 0 || !enumSetLabelDisplay
+						// Check the released binding under the same owner rules as the target.
+						if err != nil || proveBitCount && !bitCountProof.matches(ctx.GetContext(), item, ast, candidate) {
+							if releasedWitness {
+								proof.ambiguous = true
+							}
+						} else {
+							if releasedWitness {
+								if proof.expr == nil {
+									proof.expr = candidate
+								} else if !proto.Equal(proof.expr, candidate) {
+									proof.ambiguous = true
+								}
+								// The released-overload witness has the same
+								// era scoping as the tree witness: state that
+								// a released POWER binding was found only
+								// from an authentic storage-era candidate.
+								proof.releasedPower = proof.releasedPower || proveReleasedPower &&
+									(dependency.releasedPower || tableDumpHasPower(candidate, true))
+								proof.releasedRandomBytes = proof.releasedRandomBytes || proveReleasedRandomBytes
+							}
+							if !proof.matched {
+								proof.matched = sameTableDumpBoundExpression(want, candidate)
+								if !proof.matched {
+									// Both the released binding and the corresponding
+									// current binding must use the same DDL scope. The
+									// stored target selects a scope by complete match.
+									legacyDependency := dependency
+									dependency = tableDumpDefaultSession{}
+									current, currentErr := bind(increment, mode&^releasedModes, zone, locale)
+									dependency = legacyDependency
+									if fatal != nil {
+										stmt.Free()
+										return false, fatal
+									}
+									proof.matched = currentErr == nil && sameTableDumpBoundExpression(want, current)
+								}
+								matched = matched || proof.matched
+							}
+						}
+					} else if err != nil {
 						// An unavailable era (for example, before protocol promotion)
 						// cannot prove that the successful bindings are independent.
 						// Still require an exact successful match before capture.
@@ -1242,7 +1856,27 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 					} else if first == nil {
 						first = candidate
 					} else if !sameTableDumpBoundExpression(first, candidate) {
-						sensitive = true
+						if mode&tableDumpBindingPreEnumSetLabelDisplay != 0 && recovery != nil && enumSetLabelDisplay {
+							// A SQL-only v1 manifest predates the label change, and
+							// the shipping writer never emits an ambiguous SQL-only
+							// archive, so only the raw era can have written these
+							// generated or CHECK expressions. Capture the proved
+							// legacy binding; further raw-era witnesses (for
+							// example the DDL-scope variants) must agree with it,
+							// and every other era divergence keeps its own
+							// sensitivity rules.
+							if recovery.expressions[i] == nil {
+								recovery.expressions[i] = candidate
+							} else if !sameTableDumpBoundExpression(recovery.expressions[i], candidate) {
+								sensitive = true
+							}
+						} else if recovery == nil || mode&tableDumpBindingDDLColumnScope == 0 ||
+							!sameProjectedBoundExpression(first, candidate, boundExpressionCatalogColumnScope) {
+							// For a SQL-only archive, independently bound declaration
+							// and catalog scopes can differ only in their annotations.
+							// Keep all other binding differences ambiguous.
+							sensitive = true
+						}
 					}
 					if !matched {
 						var matchErr error
@@ -1330,13 +1964,125 @@ func analyzeTableDumpBindingsWithCandidateVisitLimit(ctx CompilerContext, target
 				}
 			}
 			stmt.Free()
-			if matched {
+			if !matched && !exactRelease && supplied != nil && visit.hasBitCount && !bitCountCandidatesAdded {
+				// Keep verification of a persisted v4.2.8 integer BIT_COUNT
+				// tree, but try it only after every ordinary parser mode.
+				parserModes = append(parserModes, mode)
+			}
+			if matched && exactRelease {
+				sensitive = true
+			}
+			if matched && !recoverRelease {
 				break
 			}
+		}
+		if releasedDeclaration.matched || releasedCatalog.matched {
+			sensitive = sensitive || releasedDeclaration.ambiguous || releasedCatalog.ambiguous
+			// The v1 archive could have been produced from either scope.
+			// Only catalog-derived type annotations may differ between the
+			// complete released trees, even if only one matches the target.
+			if releasedDeclaration.expr != nil && releasedCatalog.expr != nil &&
+				!sameProjectedBoundExpression(releasedDeclaration.expr, releasedCatalog.expr, boundExpressionCatalogColumnScope) {
+				sensitive = true
+			}
+			if releasedDeclaration.matched && (releasedDeclaration.releasedPower || releasedDeclaration.releasedRandomBytes || verifiedBitCount) {
+				recovery.expressions[i] = releasedDeclaration.expr
+				recovery.releasedPower = recovery.releasedPower || releasedDeclaration.releasedPower
+			}
+			if releasedCatalog.matched && (releasedCatalog.releasedPower || releasedCatalog.releasedRandomBytes || verifiedBitCount) &&
+				(recovery.expressions[i] == nil || proto.Equal(item.expr, releasedCatalog.expr)) {
+				recovery.expressions[i] = releasedCatalog.expr
+				recovery.releasedPower = recovery.releasedPower || releasedCatalog.releasedPower
+			}
+		}
+		if verifiedBitCount && recovery.expressions[i] == nil {
+			matched = false
 		}
 		if !parsed || !matched {
 			return false, moerr.NewInvalidInputNoCtxf("table dump cannot verify bound %s expression %s", item.kind, item.name)
 		}
 	}
 	return sensitive, nil
+}
+
+// TableCheckDeclarationNames reads CHECK names in declaration order from a CREATE
+// belonging to the given table. An empty name denotes an anonymous CHECK.
+func TableCheckDeclarationNames(ctx context.Context, sql, database, table string) []string {
+	return readTableCheckDeclarationNames(ctx, sql, func(create *tree.CreateTable) bool {
+		return MatchesCatalogTableName(&create.Table, database, table)
+	})
+}
+
+func readTableCheckDeclarationNames(ctx context.Context, sql string, accept func(*tree.CreateTable) bool) []string {
+	for _, mode := range TableDumpParserModesForOrigin(sql) {
+		node, err := mysql.ParseOneWithSQLMode(ctx, sql, 0, mode)
+		if err != nil {
+			continue
+		}
+		if create, ok := node.(*tree.CreateTable); ok && IsTableDumpTargetDefinition(create) && accept(create) {
+			names, _ := TableDumpCheckDeclarations(create)
+			node.Free()
+			return names
+		}
+		node.Free()
+	}
+	return nil
+}
+
+// TableDumpCheckDeclarations extracts the names and charset evidence used by archive fingerprints.
+func TableDumpCheckDeclarations(create *tree.CreateTable) (names []string, implicitCharset bool) {
+	for _, def := range create.Defs {
+		switch def := def.(type) {
+		case *tree.CheckIndex:
+			names = append(names, def.ConstraintSymbol)
+		case *tree.ColumnTableDef:
+			for _, attr := range def.Attributes {
+				if check, ok := attr.(*tree.AttributeCheckConstraint); ok {
+					names = append(names, check.Name)
+				}
+			}
+		}
+	}
+	implicitCharset = true
+	for _, option := range create.Options {
+		switch option.(type) {
+		case *tree.TableOptionCharset, *tree.TableOptionCollate:
+			implicitCharset = false
+		}
+	}
+	return names, implicitCharset
+}
+
+// MatchesCatalogTableName recognizes the logical owner of retained CREATE SQL.
+// The released COPY implementation left its internal CREATE in the catalog
+// after renaming the relation. It used this qualified, canonical UUIDv7 name.
+func MatchesCatalogTableName(table *tree.TableName, database, name string) bool {
+	actual := string(table.ObjectName)
+	if strings.EqualFold(actual, name) {
+		return true
+	}
+	if database == "" || !table.ExplicitSchema || table.AtTsExpr != nil || table.IcebergRef != nil ||
+		!strings.EqualFold(string(table.SchemaName), database) {
+		return false
+	}
+	prefix := name + "_copy_"
+	if len(actual) != len(prefix)+36 || !strings.EqualFold(actual[:len(prefix)], prefix) {
+		return false
+	}
+	return IsCanonicalUUIDv7(actual[len(prefix):])
+}
+
+// IsCanonicalUUIDv7 recognizes the canonical identifiers used in released catalog names.
+func IsCanonicalUUIDv7(suffix string) bool {
+	id, err := uuid.Parse(suffix)
+	return err == nil && id.Version() == 7 && id.Variant() == uuid.RFC4122 && id.String() == suffix
+}
+
+// IsTableDumpTargetDefinition identifies standalone ordinary CREATE TABLE definitions.
+func IsTableDumpTargetDefinition(create *tree.CreateTable) bool {
+	return !(create.Temporary || create.IsClusterTable || create.IsAsSelect ||
+		create.AsSource != nil || create.IsAsLike || create.PartitionOption != nil ||
+		create.Param != nil || create.IcebergParam != nil || create.MongoDBParam != nil ||
+		create.DataStreamParam != nil || create.ForeignParam != nil || create.KafkaParam != nil ||
+		create.SubscriptionOption != nil)
 }

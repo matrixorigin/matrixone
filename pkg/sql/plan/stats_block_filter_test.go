@@ -17,13 +17,228 @@ package plan
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCompoundBlockSelectivityUsesBlockCoverage(t *testing.T) {
+	ctx := context.Background()
+	bind := func(name string, args ...*planpb.Expr) *planpb.Expr {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, name, args)
+		require.NoError(t, err)
+		return expr
+	}
+	col := func(pos int32) *planpb.Expr {
+		return GetColExpr(planpb.Type{Id: int32(types.T_int64)}, 1, pos)
+	}
+	bound := func(v int64) *planpb.Expr { return MakePlan2Int64ConstExprWithType(v) }
+	table := &planpb.TableDef{
+		Pkey: &planpb.PrimaryKeyDef{Names: []string{"id"}, PkeyColName: "id"},
+		Cols: []*planpb.ColDef{
+			{Name: "id", Primary: true, Typ: planpb.Type{Id: int32(types.T_int64)}},
+			{Name: "k", Typ: planpb.Type{Id: int32(types.T_int64)}},
+		},
+	}
+	stats := &statsinfo.StatsInfo{ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
+		"id": {Overlap: 0}, "k": {Overlap: 1},
+	}}
+
+	// A rare row interval can still cover many zonemap blocks when the
+	// loaded data is not physically sorted. Each bound may cover many blocks
+	// even when the conjunction matches very few rows.
+	interval := func(pos int32, from int64) *planpb.Expr {
+		lo := bind(">", col(pos), bound(from))
+		hi := bind("<", col(pos), bound(from+5))
+		lo.Selectivity, hi.Selectivity = 0.5, 0.5
+		rangeExpr := bind("and", lo, hi)
+		rangeExpr.Selectivity = 1e-8
+		return rangeExpr
+	}
+	compound := bind("or", interval(1, 10), interval(1, 20))
+	compound.Selectivity = 1e-7
+	scan, pruning := estimateScanFilterBlockSelectivity(compound, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	require.InDelta(t, 5e-5, pruning, 1e-12)
+
+	// The optimizer can fold two open bounds into one IN_RANGE expression.
+	stats.MinValMap = map[string]float64{"k": 0}
+	stats.MaxValMap = map[string]float64{"k": 1e9}
+	fusedRange := func(lo int64) *planpb.Expr {
+		fused := makeInRangeExpr(col(1), bound(lo), bound(lo+10), 3)
+		fused.Selectivity = 1e-8
+		return fused
+	}
+	union := bind("or", fusedRange(500_000_000), fusedRange(750_000_000))
+	union.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(union, table, stats, nil)
+	require.Equal(t, 1.0, scan)
+	delete(stats.MinValMap, "k")
+	scan, pruning = estimateScanFilterBlockSelectivity(union, table, stats, nil)
+	require.Equal(t, pruning, scan)
+
+	// Ordered point probes still estimate a small union of blocks.
+	a, b := bind("=", col(0), bound(10)), bind("=", col(0), bound(20))
+	a.Selectivity, b.Selectivity = 0.001, 0.001
+	points := bind("or", a, b)
+	points.Selectivity = 0.002
+	scan, _ = estimateScanFilterBlockSelectivity(points, table, stats, nil)
+	require.Equal(t, 0.002, scan)
+
+	ordered := bind("or", interval(0, 10), interval(0, 20))
+	ordered.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(ordered, table, stats, nil)
+	require.Equal(t, ordered.Selectivity, scan, "ordered narrow intervals keep the layout estimate")
+
+	// A mixed subtree can be hidden behind a same-column first arm.
+	mixed := bind("or", interval(1, 10), bind("and", a, interval(1, 20)))
+	mixed.Selectivity = compound.Selectivity
+	scan, _ = estimateScanFilterBlockSelectivity(mixed, table, stats, nil)
+	require.Equal(t, estimateFilterBlockSelectivity(ctx, mixed, table, stats), scan)
+}
+
+func newRangeORPlanContext(tb testing.TB, typ types.T, maxValue float64) (*fixedStatsCompilerContext, *statsinfo.StatsInfo) {
+	tb.Helper()
+	mock := NewMockCompilerContext(false, newPlanTestProcess(tb))
+	table := mock.tables["nation"]
+	table.TblId = 42001
+	pos, ok := resultColumnPositionByName(table, "n_regionkey")
+	require.True(tb, ok)
+	table.Cols[pos].Typ.Id = int32(typ)
+	mock.objects["nation"].Obj = int64(table.TblId)
+	stats := NewStatsInfo()
+	stats.TableCnt, stats.BlockNumber = 10_000_000, 1_228
+	stats.DataTypeMap["n_regionkey"] = uint64(typ)
+	stats.MinValMap["n_regionkey"], stats.MaxValMap["n_regionkey"] = 0, maxValue
+	stats.ShuffleRangeMap["n_regionkey"] = &statsinfo.ShuffleRange{Overlap: 0.99}
+	cache := NewStatsCache()
+	cache.Set(table.TblId, stats)
+	return &fixedStatsCompilerContext{statsCacheCompilerContext: &statsCacheCompilerContext{
+		MockCompilerContext: mock, statsCache: cache,
+	}}, stats
+}
+
+func BenchmarkPlanRangeOR(b *testing.B) {
+	for _, arms := range []int{10, 200} {
+		b.Run(fmt.Sprintf("arms=%d", arms), func(b *testing.B) {
+			ctx, _ := newRangeORPlanContext(b, types.T_int32, 1e9)
+			ranges := make([]string, arms)
+			for i := range ranges {
+				lo := (1_000_000_000 / (arms + 1)) * (i + 1)
+				ranges[i] = fmt.Sprintf("(n_regionkey > %d and n_regionkey < %d)", lo, lo+10)
+			}
+			sql := "select n_regionkey from nation where " + strings.Join(ranges, " or ")
+			b.ReportAllocs()
+			for b.Loop() {
+				stmt, err := mysql.ParseOne(ctx.GetContext(), sql, 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				_, err = BuildPlan(ctx, stmt, false, nil)
+				stmt.Free()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestPlanScanKeepsRangeORBlockFilter(t *testing.T) {
+	regular, stats := newRangeORPlanContext(t, types.T_int32, 1e9)
+	wide, _ := newRangeORPlanContext(t, types.T_int64, 1<<63)
+	// Each pair of bounds near 2^62 rounds to the same float64.
+	widePredicate := func(width int64) string {
+		const first int64 = 1<<62 + 1
+		return fmt.Sprintf("(n_regionkey between %d and %d) or (n_regionkey between %d and %d)",
+			first, first+width, first+4096, first+4096+width)
+	}
+	for _, tc := range []struct {
+		ctx             *fixedStatsCompilerContext
+		name, predicate string
+		broadScan       bool
+	}{
+		{regular, "open ranges", "(n_regionkey > 499999990 and n_regionkey < 500000000) or (n_regionkey > 749999990 and n_regionkey < 750000000)", true},
+		{regular, "closed ranges", "(n_regionkey between 499999991 and 499999999) or (n_regionkey between 749999991 and 749999999)", true},
+		{regular, "domain edges", "(n_regionkey between 1 and 9) or (n_regionkey between 999999991 and 999999999)", false},
+		{regular, "point ranges", "(n_regionkey between 499999991 and 499999991) or (n_regionkey between 749999991 and 749999991)", false},
+		{regular, "single range", "n_regionkey between 499999991 and 499999999", false},
+		{wide, "distinct BIGINT bounds", widePredicate(8), true},
+		{wide, "point BIGINT bounds", widePredicate(0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(tc.ctx.GetContext(), "select n_regionkey from nation where "+tc.predicate, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(tc.ctx, stmt, false, nil)
+			require.NoError(t, err)
+			var scan *planpb.Node
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType == planpb.Node_TABLE_SCAN {
+					scan = node
+					break
+				}
+			}
+			require.NotNil(t, scan)
+			if tc.broadScan {
+				require.GreaterOrEqual(t, scan.Stats.BlockNum, int32(stats.BlockNumber))
+				require.Equal(t, stats.TableCnt, scan.Stats.Cost)
+			} else {
+				require.EqualValues(t, 1, scan.Stats.BlockNum)
+			}
+			require.Less(t, scan.Stats.Outcnt, 1.0)
+			require.Len(t, scan.FilterList, 1)
+			require.Len(t, scan.BlockFilterList, 1, "object overlap must not discard block zonemap pruning")
+			require.True(t, blockFilterSemanticallyEquivalent(scan.FilterList[0], scan.BlockFilterList[0]))
+		})
+	}
+}
+
+func TestOpenRangeBlockCoverageAtRoundedDomain(t *testing.T) {
+	// Every block can contain a value strictly inside these ranges even
+	// when the recorded column min and max round to the same float64.
+	const unsigned = uint64(1) << 63
+	clock := int64(types.DatetimeFromClock(2026, 12, 3, 0, 0, 0, 0))
+	decimal64 := func(v uint64) *planpb.Expr {
+		return MakePlan2Decimal64ExprWithType(types.Decimal64(v), &planpb.Type{Id: int32(types.T_decimal64), Width: 18, Scale: 1})
+	}
+	decimal128 := func(v uint64) *planpb.Expr {
+		return MakePlan2Decimal128ExprWithType(types.Decimal128{B0_63: v}, &planpb.Type{Id: int32(types.T_decimal128), Width: 20, Scale: 2})
+	}
+	for _, tc := range []struct {
+		name   string
+		bucket float64
+		lo, hi *planpb.Expr
+	}{
+		{"negative bigint", -1 << 62, MakePlan2Int64ConstExprWithType(-1<<62 - 9), MakePlan2Int64ConstExprWithType(-1<<62 - 1)},
+		{"unsigned bigint", 1 << 63, makePlan2Uint64ConstExprWithType(unsigned + 1), makePlan2Uint64ConstExprWithType(unsigned + 9)},
+		{"datetime", float64(clock), makePlan2DateTimeConstExprWithType(clock + 1), makePlan2DateTimeConstExprWithType(clock + 3)},
+		{"decimal scales", 1 << 54, decimal64(180143985094819841), decimal128(1801439850948198490)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := NewStatsInfo()
+			stats.MinValMap["k"], stats.MaxValMap["k"] = tc.bucket, tc.bucket
+			col := GetColExpr(tc.hi.Typ, 1, 0)
+			const fallback = 0.001
+			coverage := func(lo, hi *planpb.Expr) float64 {
+				return rangeScanBoundSelectivity(makeInRangeExpr(col, lo, hi, 3).GetF(), stats, "k", fallback)
+			}
+			require.Equal(t, 1.0, coverage(tc.lo, tc.hi))
+			require.Equal(t, fallback, coverage(tc.hi, tc.lo))
+			require.Equal(t, fallback, coverage(tc.lo, tc.lo))
+		})
+	}
+}
 
 func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 	ctx := context.Background()
@@ -37,6 +252,28 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 	}
 	bound := func(value int64) *planpb.Expr { return MakePlan2Int64ConstExprWithType(value) }
 	rangeExpr := func() *planpb.Expr { return bind("between", column(1), bound(100), bound(150)) }
+	inList := func(items ...*planpb.Expr) *planpb.Expr {
+		return bind("in", column(1), &planpb.Expr{Typ: column(1).Typ, Expr: &planpb.Expr_List{
+			List: &planpb.ExprList{List: items},
+		}})
+	}
+	inExpr := func() *planpb.Expr { return inList(bound(100), bound(150)) }
+	null := func() *planpb.Expr {
+		return &planpb.Expr{Typ: column(1).Typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}}}
+	}
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() {
+		defer mpool.DeleteMPool(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	inVector := func(values ...int64) *planpb.Expr {
+		v := vector.NewVec(types.T_int64.ToType(), mp)
+		defer v.Free(mp)
+		require.NoError(t, vector.AppendFixedList(v, values, nil, mp))
+		data, err := v.MarshalBinary()
+		require.NoError(t, err)
+		return sqlutil.MakeInExpr(ctx, column(1), int32(len(values)), data, false)
+	}
 
 	type testCase struct {
 		name         string
@@ -48,6 +285,26 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 		want         bool
 	}
 	tests := []testCase{
+		{name: "in missing overlap", expr: inExpr, want: true},
+		{name: "in full overlap", expr: inExpr, overlap: &statsinfo.ShuffleRange{Overlap: 1}, want: true},
+		{name: "in vector", expr: func() *planpb.Expr { return inVector(100, 150) }, want: true},
+		{name: "in empty vector", expr: func() *planpb.Expr { return inVector() }, want: true},
+		{name: "in missing stats", expr: inExpr, missingStats: true, want: true},
+		{name: "in stats error", expr: inExpr, statsErr: true, want: true},
+		{name: "in disabled", expr: inExpr, hints: &OptimizerHints{blockFilter: 2}},
+		{name: "in missing stats disabled", expr: inExpr, missingStats: true, hints: &OptimizerHints{blockFilter: 2}},
+		{name: "in parameter list", expr: func() *planpb.Expr {
+			return inList(bound(100), &planpb.Expr{Typ: column(1).Typ, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}})
+		}, want: true},
+		{name: "in nullable list", expr: func() *planpb.Expr { return inList(null(), bound(100)) }, want: true},
+		{name: "in all null", expr: func() *planpb.Expr { return inList(null()) }, want: true},
+		{name: "in correlated list", expr: func() *planpb.Expr { return inList(bound(100), column(0)) }},
+		{name: "in volatile list", expr: func() *planpb.Expr { return inList(bind("rand"), bound(100)) }},
+		{name: "in volatile forced", expr: func() *planpb.Expr { return inList(bind("rand"), bound(100)) }, hints: &OptimizerHints{blockFilter: 1}},
+		{name: "in computed column", expr: func() *planpb.Expr {
+			return bind("in", bind("+", column(1), bound(1)), inExpr().GetF().Args[1])
+		}},
+		{name: "not in", expr: func() *planpb.Expr { return bind("not", inExpr()) }},
 		{name: "missing overlap", expr: rangeExpr, want: true},
 		{name: "full overlap", expr: rangeExpr, overlap: &statsinfo.ShuffleRange{Overlap: 1}, want: true},
 		{name: "default hints", expr: rangeExpr, hints: &OptimizerHints{}, want: true},
@@ -130,6 +387,51 @@ func TestCalcScanStatsSimpleBlockFilters(t *testing.T) {
 				}
 				require.Same(t, filter, node.FilterList[0], "行过滤必须保留")
 			}
+		})
+	}
+}
+
+// 真实解析/绑定路径须为普通列 IN 生成块过滤，子查询 IN 不属于该准入范围。
+func TestPlanNonPrimaryInBlockFilters(t *testing.T) {
+	for _, tc := range []struct {
+		sql            string
+		scans, filters int
+	}{
+		{"select n_name from nation where n_name in ('2024.12', '2025.12')", 1, 1},
+		{"select n_name from nation where n_name in (null, '2025.12', '2024.12', '2025.12')", 1, 1},
+		{"select n_regionkey from nation where n_regionkey in (1, 3)", 1, 1},
+		{"select n_name from nation where n_name in (select n_name from nation2)", 2, 0},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			mock := NewMockCompilerContext(false, newPlanTestProcess(t))
+			// 通用 mock 的 map 遍历序号可能落入系统表保留 ID。
+			mock.tables["nation"].TblId = 42001
+			mock.tables["nation2"].TblId = 42002
+			ctx := &tableDefStatsTestCompilerContext{MockCompilerContext: mock, stats: &statsinfo.StatsInfo{
+				TableCnt: 60000, BlockNumber: 9,
+				ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{"n_name": {Overlap: 1}, "n_regionkey": {Overlap: 1}},
+			}}
+			stmt, err := mysql.ParseOne(ctx.GetContext(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false, nil)
+			require.NoError(t, err)
+			scans, inFilters := 0, 0
+			for _, node := range p.GetQuery().Nodes {
+				if node.NodeType != planpb.Node_TABLE_SCAN {
+					continue
+				}
+				scans++
+				for _, filter := range node.BlockFilterList {
+					if filter.GetF().GetFunc().GetObjName() == "in" {
+						inFilters++
+						require.NotNil(t, filter.GetF().Args[0].GetCol())
+						require.True(t, isRuntimeConstExpr(filter.GetF().Args[1]))
+					}
+				}
+			}
+			require.Equal(t, tc.scans, scans)
+			require.Equal(t, tc.filters, inFilters)
 		})
 	}
 }

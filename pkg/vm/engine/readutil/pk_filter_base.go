@@ -15,13 +15,13 @@
 package readutil
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"math/bits"
 	"strings"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -161,7 +161,7 @@ func ConstructBasePKFilter(
 	if tablePrimaryKeyUsesUnicodeCollation(tblDef) || exprUsesUnicodeCollationColumn(expr, tblDef) {
 		return BasePKFilter{}, nil
 	}
-	filter, err = constructBaseSortKeyFilter(expr, tblDef, mp, cleanup, primaryKeySortKeyName(tblDef))
+	filter, err = constructBaseSortKeyFilter(expr, tblDef, mp, cleanup, primaryKeySortKeyName(tblDef), false)
 	if err != nil || !filter.Valid {
 		cleanup.run()
 		filter.cleanup = nil
@@ -193,7 +193,7 @@ func ConstructBaseClusterFilter(
 		return BasePKFilter{}, nil
 	}
 	cleanup := &basePKFilterCleanup{}
-	filter, err = constructBaseSortKeyFilter(expr, tblDef, mp, cleanup, name)
+	filter, err = constructBaseSortKeyFilter(expr, tblDef, mp, cleanup, name, false)
 	if err != nil || !filter.Valid {
 		cleanup.run()
 		filter.cleanup = nil
@@ -294,10 +294,12 @@ func constructBaseSortKeyFilter(
 	mp *mpool.MPool,
 	cleanup *basePKFilterCleanup,
 	sortKeyName string,
+	candidate bool,
 ) (filter BasePKFilter, err error) {
 	if expr == nil {
 		return
 	}
+	candidate = candidate || expr.CandidateFilter
 
 	defer func() {
 		// The serialized compound key columns -- __mo_cpkey_col and the
@@ -317,11 +319,18 @@ func constructBaseSortKeyFilter(
 
 	switch exprImpl := expr.Expr.(type) {
 	case *plan.Expr_F:
+		if exprImpl.F == nil || exprImpl.F.Func == nil {
+			return BasePKFilter{}, nil
+		}
+		if candidate && exprImpl.F.Func.ObjName != "and" && exprImpl.F.Func.ObjName != "or" &&
+			!candidateScalarFilterSafe(expr, tblDef, true) {
+			return BasePKFilter{}, nil
+		}
 		switch name := exprImpl.F.Func.ObjName; name {
 		case "and":
 			var filters []BasePKFilter
 			for idx := range exprImpl.F.Args {
-				ff, err := constructBaseSortKeyFilter(exprImpl.F.Args[idx], tblDef, mp, cleanup, sortKeyName)
+				ff, err := constructBaseSortKeyFilter(exprImpl.F.Args[idx], tblDef, mp, cleanup, sortKeyName, candidate)
 				if err != nil {
 					return BasePKFilter{}, err
 				}
@@ -370,7 +379,7 @@ func constructBaseSortKeyFilter(
 			)
 
 			for idx := range exprImpl.F.Args {
-				ff, err := constructBaseSortKeyFilter(exprImpl.F.Args[idx], tblDef, mp, cleanup, sortKeyName)
+				ff, err := constructBaseSortKeyFilter(exprImpl.F.Args[idx], tblDef, mp, cleanup, sortKeyName, candidate)
 				if err != nil {
 					return BasePKFilter{}, err
 				}
@@ -378,7 +387,6 @@ func constructBaseSortKeyFilter(
 					hasUnsupported = true
 					continue
 				}
-
 				filters1 = append(filters1, toDisjuncts(ff)...)
 				filters2 = append(filters2, ff)
 			}
@@ -620,7 +628,7 @@ func unmarshalPKInVector(data []byte) (ret *vector.Vector, err error) {
 	if err := validatePKInVectorEncoding(data); err != nil {
 		return nil, err
 	}
-	vec := vector.NewVec(types.T_any.ToType())
+	vec := vector.NewVec(types.T_any.ToType(), nil)
 	if err := vec.UnmarshalBinary(data); err != nil {
 		return nil, err
 	}
@@ -636,9 +644,10 @@ func unmarshalPKInVector(data []byte) (ret *vector.Vector, err error) {
 }
 
 func normalizePKInVectorPayload(data []byte, mp *mpool.MPool) (ret *vector.Vector, err error) {
-	owned := vector.NewOffHeapVecWithType(types.T_any.ToType())
+	// Decoding with a pool copies, so data is never mutated.
+	owned := vector.NewVec(types.T_any.ToType(), mp)
 	defer owned.Free(mp)
-	if err := owned.UnmarshalBinary(bytes.Clone(data)); err != nil {
+	if err := owned.UnmarshalBinary(data); err != nil {
 		return nil, err
 	}
 	if err := normalizePKInVector(owned, mp); err != nil {
@@ -648,7 +657,8 @@ func normalizePKInVectorPayload(data []byte, mp *mpool.MPool) (ret *vector.Vecto
 	if err != nil {
 		return nil, err
 	}
-	ret = vector.NewVec(types.T_any.ToType())
+	// A read-only reference to encoded: the result outlives mp.
+	ret = vector.NewVec(types.T_any.ToType(), nil)
 	if err := ret.UnmarshalBinary(encoded); err != nil {
 		return nil, err
 	}
@@ -807,13 +817,15 @@ func normalizePKInVector(vec *vector.Vector, mp *mpool.MPool) error {
 		return nil
 	}
 	if vec.GetNulls().Any() {
-		sels := make([]int64, 0, vec.Length()-vec.GetNulls().Count())
-		for row := 0; row < vec.Length(); row++ {
-			if !vec.IsNull(uint64(row)) {
-				sels = append(sels, int64(row))
-			}
+		// Drop the NULL rows. The mask is a copy: shrinking rewrites the
+		// vector's own null bitmap.
+		var nullRows bitmap.Bitmap
+		nullRows.Init(mp)
+		defer nullRows.Free()
+		if err := nullRows.InitWith(vec.GetNulls().GetBitmap(), mp); err != nil {
+			return err
 		}
-		if err := vec.Shrink(sels, false, mp); err != nil {
+		if err := vec.ShrinkByMask(&nullRows, true, 0, mp); err != nil {
 			return err
 		}
 	}

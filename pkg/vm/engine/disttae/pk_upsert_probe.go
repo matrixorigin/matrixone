@@ -19,18 +19,19 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"go.uber.org/zap"
 )
@@ -69,7 +70,7 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 	def := tbl.tableDef
 	pkDef := def.Cols[tbl.primaryIdx]
 	pkSeq := uint16(pkDef.Seqnum)
-	pkType := plan2.ExprType2Type(&pkDef.Typ)
+	pkType := types.MustTypeFromPlan(pkDef.Typ)
 	isFakePK := catalog.IsFakePkName(def.Pkey.PkeyColName)
 	statsArePK := !isFakePK && def.ClusterBy == nil && pkDef.Name == def.Pkey.PkeyColName
 	fs := tbl.getTxn().engine.fs
@@ -96,8 +97,8 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 		if err != nil {
 			return err
 		}
-		col := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), def.Pkey.PkeyColName)
-		expr := plan2.MakeInExpr(ctx, col, int32(keys.Length()), data, false)
+		col := readutil.NewColumnExpr(0, keys.GetType().PlanType(), def.Pkey.PkeyColName)
+		expr := sqlutil.MakeInExpr(ctx, col, int32(keys.Length()), data, false)
 		base, err := readutil.ConstructBasePKFilter(expr, def, mp)
 		if err != nil {
 			return err
@@ -109,8 +110,9 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 		filterReady = true
 		return nil
 	}
-	var linearSearch func(*vector.Vector) []int64
-	cacheVectors := containers.NewVectors(3)
+	var linearSearch vector.SearchFunc
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(3)
 	ioCounted := false
 
 	type objectCandidate struct {
@@ -283,11 +285,11 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 				if linearSearch == nil {
 					linearSearch = LinearSearchOffsetByValFactory(keys)
 				}
-				search = func(vs containers.Vectors) []int64 {
+				search = func(vs []*vector.Vector, out *bitmap.Bitmap) {
 					if len(vs) == 0 || vs[0].Length() == 0 {
-						return nil
+						return
 					}
-					return linearSearch(&vs[0])
+					linearSearch(vs[0], out)
 				}
 			}
 			var usable bool
@@ -301,15 +303,10 @@ func (tbl *txnTable) pkUpsertPersistedBetween(
 				release, _, err = ioutil.LoadColumns(ctx,
 					[]uint16{pkSeq, objectio.SEQNUM_COMMITTS, objectio.SEQNUM_ABORT},
 					[]types.Type{pkType, objectio.TSType, types.T_bool.ToType()},
-					fs, blk.MetaLocation(), cacheVectors, mp, fileservice.Policy(0))
+					fs, blk.MetaLocation(), &cacheBat, mp, fileservice.Policy(0))
 				if err == nil {
 					if err = ctx.Err(); err == nil {
-						sels := search(cacheVectors)
-						if len(sels) == 0 {
-							matched, usable = false, true
-						} else {
-							matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-						}
+						matched, usable, err = searchAndCheckCommitTS(cacheBat.Vecs, search, from, to, mp)
 					}
 					release()
 				}

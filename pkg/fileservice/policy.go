@@ -30,6 +30,13 @@ const (
 	// whole-object preloads while the disk cache evicts the whole-object files of
 	// the reader's table before most of their bytes are read.
 	NarrowRead
+	// MemoryCacheNoEvict allows late reads to allocate only unused cache capacity.
+	MemoryCacheNoEvict
+	// ReplayDataForDiskCache permits a synchronous Write to reread Data entries
+	// for its disk cache. The caller and forwarding wrappers must keep Entries,
+	// their Data slices, and backing owners valid and unchanged until Write
+	// returns. ReaderForWrite remains a one-shot stream.
+	ReplayDataForDiskCache
 )
 
 const (
@@ -60,6 +67,14 @@ func (c Policy) CacheFullFile() bool {
 }
 
 type contextKeyPolicy struct{}
+
+type smallExtentReadsKey struct{}
+
+// WithSmallExtentReads lets a TP locking scan fetch a small, late extent
+// directly on a cold miss. It does not change cache reads or admission policy.
+func WithSmallExtentReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, smallExtentReadsKey{}, struct{}{})
+}
 
 // WithFileServicePolicy attaches a read/write cache policy to ctx.
 // Callers deeper in the stack (e.g. LoadPersistedColumnData) will pick it

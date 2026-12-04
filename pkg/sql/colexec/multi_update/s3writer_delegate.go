@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -42,7 +43,6 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -57,7 +57,7 @@ const (
 )
 
 var (
-	DeleteBatchAttrs = []string{catalog.Row_ID, "pk"}
+	DeleteBatchAttrs = colexec.DeleteRowsAttrs
 )
 
 type deleteBlockData struct {
@@ -72,13 +72,29 @@ type deleteBlockInfo struct {
 	rawRowCount uint64
 }
 
-func newDeleteBlockData(inputBatch *batch.Batch, pkIdx int) *deleteBlockData {
-	data := &deleteBlockData{
-		bitmap: nulls.NewWithSize(int(options.DefaultBlockMaxRows)),
-		typ:    deletion.DeletionOnCommitted,
-		bat:    newDeleteBatch(inputBatch, pkIdx),
+func newDeleteBlockData(inputBatch *batch.Batch, pkIdx int, mp *mpool.MPool) (*deleteBlockData, error) {
+	bm, err := nulls.NewWithSize(int(options.DefaultBlockMaxRows), mp)
+	if err != nil {
+		return nil, err
 	}
-	return data
+	data := &deleteBlockData{
+		bitmap: bm,
+		typ:    deletion.DeletionOnCommitted,
+		bat:    newDeleteBatch(inputBatch, pkIdx, mp),
+	}
+	return data, nil
+}
+
+// free releases the block's batch and bitmap.
+func (d *deleteBlockData) free(mp *mpool.MPool) {
+	if d == nil {
+		return
+	}
+	if d.bat != nil {
+		d.bat.Clean(mp)
+	}
+	d.bitmap.Free()
+	d.bitmap = nil
 }
 
 type s3WriterDelegate struct {
@@ -90,6 +106,10 @@ type s3WriterDelegate struct {
 
 	action             actionType
 	rejectZeroTemporal bool
+	fillInsertOwned    bool
+	// ignoreFills hold, per update context, the vectors and the view of the
+	// INSERT IGNORE NOT NULL fill of the main-table leg.
+	ignoreFills []colexec.IgnoreFill
 
 	updateCtxs     []*MultiUpdateCtx
 	updateCtxInfos map[string]*updateCtxInfo
@@ -106,7 +126,10 @@ type s3WriterDelegate struct {
 
 	// per-table batch free lists that persist across sortAndSync calls,
 	// so pre-allocated vector capacity is reused instead of re-allocated.
-	insertFreeLists []*containers.BatchFreeList
+	insertFreeLists []*batch.FreeList
+	// sinkMP is the writer's own pool: the persistent insert sinkers and
+	// their free lists outlive a single execution and allocate from it.
+	sinkMP *mpool.MPool
 
 	// unrecordedSinkNames accumulates the persisted names of the
 	// temporary S3 writers (delete/tombstone and spill-over table
@@ -157,15 +180,16 @@ func newS3Writer(
 		insertBlockInfo:     make([]*batch.Batch, tableCount),
 		insertBlockRowCount: make([]uint64, tableCount),
 		deleteBlockMap:      make([]map[types.Blockid]*deleteBlockData, tableCount),
-		insertFreeLists:     make([]*containers.BatchFreeList, tableCount),
+		insertFreeLists:     make([]*batch.FreeList, tableCount),
 		rejectZeroTemporal:  update.RejectZeroTemporal,
+		fillInsertOwned:     update.insertNotNullFillOwned(),
 		addAffectedRows:     update.addAffectedRowsFunc,
 		takeAffectedRows:    update.takeS3AffectedRowsFunc,
 		seenTargetRows:      update.ctr.seenTargetRows,
 		admitSeenGrowth:     update.admitSeenTargetRowsGrowth,
 	}
 	for i := range writer.insertFreeLists {
-		writer.insertFreeLists[i] = containers.NewBatchFreeList(nil, nil, true)
+		writer.insertFreeLists[i] = batch.NewFreeList()
 	}
 
 	if throttler, ok := runtime.ServiceRuntime(sid).GetGlobalVariables(runtime.CNMemoryThrottler); !ok {
@@ -262,15 +286,27 @@ func retainedS3InputCols(updateCtxs []*MultiUpdateCtx, action actionType) []int 
 // ensureInsertSinkers lazily creates persistent per-table insert sinkers
 // on first call. Requires proc for Mp() and fileservice.
 func (writer *s3WriterDelegate) ensureInsertSinkers(proc *process.Process) error {
-	if writer.insertSinkers[0] != nil {
+	missing := false
+	for i, updateCtx := range writer.updateCtxs {
+		if len(updateCtx.InsertCols) > 0 && writer.insertSinkers[i] == nil {
+			missing = true
+			break
+		}
+	}
+	if !missing {
 		return nil
 	}
 	fs, err := colexec.GetSharedFSFromProc(proc)
 	if err != nil {
 		return err
 	}
+	if writer.sinkMP == nil {
+		if writer.sinkMP, err = colexec.NewOperatorMPool(proc, "s3writer"); err != nil {
+			return err
+		}
+	}
 	for i, updateCtx := range writer.updateCtxs {
-		if len(updateCtx.InsertCols) == 0 {
+		if len(updateCtx.InsertCols) == 0 || writer.insertSinkers[i] != nil {
 			continue
 		}
 		opts := []ioutil.SinkerOption{
@@ -291,7 +327,7 @@ func (writer *s3WriterDelegate) ensureInsertSinkers(proc *process.Process) error
 			opts = append(opts, opt)
 		}
 		writer.insertSinkers[i] = colexec.NewCNS3DataWriterForService(
-			proc.GetService(), proc.Mp(), fs, updateCtx.TableDef, -1, false,
+			proc.GetService(), writer.sinkMP, fs, updateCtx.TableDef, -1, false,
 			opts...)
 	}
 	return nil
@@ -376,10 +412,43 @@ func (writer *s3WriterDelegate) append(
 		if contextBatch.RowCount() == 0 {
 			continue
 		}
-		insertAttrs := lookupUpdateCtxInfo(writer.updateCtxInfos, updateCtx).insertAttrs
-		projBat := contextBatch.SelectColumns(updateCtx.InsertCols, insertAttrs)
-
 		tableType := lookupUpdateCtxInfo(writer.updateCtxInfos, updateCtx).tableType
+
+		// Check NOT NULL constraints for main table columns (mirrors insert_main_table).
+		if tableType == UpdateMainTable {
+			// Under statement IGNORE adjust NULL cells of NOT NULL columns
+			// before the shared legs below; the projection taken below and
+			// every filtered or checked copy inherit the adjusted values
+			// through the shared vectors. A constant NULL owns no backing
+			// storage, so the fill replaces it instead of writing it in
+			// place - the fill must therefore run before the projection
+			// snapshots the vector pointers. Rows with a NULL primary key
+			// are dropped here, and the projection re-counts after the
+			// drop.
+			for len(writer.ignoreFills) <= i {
+				writer.ignoreFills = append(writer.ignoreFills, colexec.IgnoreFill{})
+			}
+			// A target batch other than inBatch is this writer's own
+			// filtered copy and is adjusted in place; inBatch belongs to the
+			// child, so the fill works on its view, which then replaces the
+			// target for every later leg.
+			filledBatch, _, _, fillErr := fillMainInsertNotNullForIgnore(
+				proc, &writer.ignoreFills[i], updateCtx, contextBatch, false,
+				writer.fillInsertOwned, contextBatch != inBatch)
+			if fillErr != nil {
+				return fillErr
+			}
+			if filledBatch != contextBatch {
+				for k := i; k < len(contextBatches); k++ {
+					if contextBatches[k] == contextBatch {
+						contextBatches[k] = filledBatch
+					}
+				}
+				contextBatch = filledBatch
+			}
+		}
+
+		projBat := contextBatch.SelectColumns(updateCtx.InsertCols)
 
 		mainTablePkProjectIdx := -1
 		mainTableNullPkFilter := false
@@ -391,7 +460,6 @@ func (writer *s3WriterDelegate) append(
 			mainTableNullPkFilter = projBat.Vecs[mainTablePkProjectIdx].HasNull()
 		}
 
-		// Check NOT NULL constraints for main table columns (mirrors insert_main_table).
 		if tableType == UpdateMainTable {
 			if mainTableNullPkFilter {
 				var checked *batch.Batch
@@ -400,8 +468,14 @@ func (writer *s3WriterDelegate) append(
 				if checked, err = sqlutil.CopyBatch(projBat, proc); err != nil {
 					return
 				}
-				nulls := checked.Vecs[mainTablePkProjectIdx].GetNulls().GetBitmap().Clone()
-				if err = checked.ShrinkByMask(nulls, true, 0, mp); err != nil {
+				var nulls *bitmap.Bitmap
+				if nulls, err = checked.Vecs[mainTablePkProjectIdx].GetNulls().GetBitmap().Clone(mp); err != nil {
+					checked.Clean(mp)
+					return
+				}
+				err = checked.ShrinkByMask(nulls, true, 0, mp)
+				nulls.Free()
+				if err != nil {
 					checked.Clean(mp)
 					return
 				}
@@ -449,8 +523,14 @@ func (writer *s3WriterDelegate) append(
 			if tableType == UpdateMainTable {
 				nullIdx = mainTablePkProjectIdx
 			}
-			nulls := filtered.Vecs[nullIdx].GetNulls().GetBitmap().Clone()
-			if err = filtered.ShrinkByMask(nulls, true, 0, mp); err != nil {
+			var nulls *bitmap.Bitmap
+			if nulls, err = filtered.Vecs[nullIdx].GetNulls().GetBitmap().Clone(mp); err != nil {
+				filtered.Clean(mp)
+				return
+			}
+			err = filtered.ShrinkByMask(nulls, true, 0, mp)
+			nulls.Free()
+			if err != nil {
 				filtered.Clean(mp)
 				return
 			}
@@ -493,8 +573,8 @@ func (writer *s3WriterDelegate) append(
 		if writer.deleteBatches[i] == nil {
 			writer.deleteBatches[i] = batch.NewBatchSet(objectio.BlockMaxRows)
 		}
-		projBat := contextBatch.SelectColumns(updateCtx.DeleteCols[:2], DeleteBatchAttrs)
-		if _, err = writer.deleteBatches[i].Extend(mp, projBat, nil); err != nil {
+		projBat := contextBatch.SelectColumns(updateCtx.DeleteCols[:2])
+		if _, err = writer.deleteBatches[i].Append(mp, projBat, 0, projBat.RowCount(), nil); err != nil {
 			return
 		}
 	}
@@ -585,7 +665,11 @@ func (writer *s3WriterDelegate) prepareDeleteBatches(
 			rowOffset := rowID.GetRowOffset()
 
 			if blockMap[blkid] == nil {
-				blockMap[blkid] = newDeleteBlockData(bat, 1)
+				block, err := newDeleteBlockData(bat, 1, proc.Mp())
+				if err != nil {
+					return nil, err
+				}
+				blockMap[blkid] = block
 
 				tableId := uint64(0)
 				txnID := []byte(nil)
@@ -642,7 +726,11 @@ func (writer *s3WriterDelegate) prepareDeleteBatches(
 	deleteBats := batch.NewBatchSet(objectio.BlockMaxRows)
 	defer deleteBats.Clean(proc.GetMPool())
 	for _, blkid := range blkids {
-		bat := blockMap[blkid].bat
+		block := blockMap[blkid]
+		bat := block.bat
+		// The batch moves into deleteBats; the bitmap is done.
+		block.bitmap.Free()
+		block.bitmap = nil
 		delete(blockMap, blkid)
 		err := deleteBats.Push(proc.GetMPool(), bat)
 		if err != nil {
@@ -741,24 +829,13 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 		)
 	}
 
-	defer s3Writer.Close()
-	// Collect-then-close (issue #25590 round-20 review, finding 2): the
-	// deferred Close below drops the writer's tracked references to the
-	// files it persisted, and the metadata record runs only in the
-	// CALLER — after this function returned. Keep the persisted names
-	// on the delegate so Reset/Free can hand the unrecorded ones to the
-	// workspace's retainer; a successful record filters every handed
-	// name out in the workspace itself, so this never double-owns a
-	// recorded object. Registered before Close, deferred calls run this
-	// FIRST (LIFO).
-	defer func() {
-		if names := s3Writer.PersistedNames(); len(names) > 0 {
-			writer.unrecordedSinkNames = append(writer.unrecordedSinkNames, names...)
-		}
-	}()
-
 	counterSet := analyzer.GetOpCounterSet()
 	writeCtx := perfcounter.AttachS3RequestKey(proc.Ctx, counterSet)
+	defer func() {
+		// Source metadata is recorded by the caller after this writer closes.
+		writer.unrecordedSinkNames = append(writer.unrecordedSinkNames, s3Writer.AbandonAndRetainableNames()...)
+		err = s3Writer.CloseWithCleanup(writeCtx, err)
+	}()
 
 	for i := range bats {
 		rowCount += bats[i].RowCount()
@@ -804,7 +881,7 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 		return
 	}
 
-	if blockInfoBat, err = s3Writer.FillBlockInfoBat(); err != nil {
+	if blockInfoBat, err = s3Writer.FillBlockInfoBat(proc.Mp()); err != nil {
 		return
 	}
 
@@ -817,11 +894,10 @@ func (writer *s3WriterDelegate) sortAndSyncOneTable(
 }
 
 // initBlockInfoBat creates a new off-heap batch matching the schema of src.
-func initBlockInfoBat(src *batch.Batch) *batch.Batch {
-	dst := batch.NewOffHeapWithSize(src.VectorCount())
-	dst.Attrs = src.Attrs
+func initBlockInfoBat(src *batch.Batch, mp *mpool.MPool) *batch.Batch {
+	dst := batch.NewWithSize(src.VectorCount())
 	for i := 0; i < src.VectorCount(); i++ {
-		dst.Vecs[i] = vector.NewOffHeapVecWithType(*src.Vecs[i].GetType())
+		dst.Vecs[i] = vector.NewVec(*src.Vecs[i].GetType(), mp)
 	}
 	return dst
 }
@@ -850,7 +926,7 @@ func (writer *s3WriterDelegate) fillDeleteBlockInfo(
 
 	if writer.deleteBlockInfo[idx] == nil {
 		writer.deleteBlockInfo[idx] = &deleteBlockInfo{
-			bat: initBlockInfoBat(bat),
+			bat: initBlockInfoBat(bat, proc.Mp()),
 		}
 	}
 
@@ -872,7 +948,7 @@ func (writer *s3WriterDelegate) fillInsertBlockInfo(
 ) (err error) {
 
 	if writer.insertBlockInfo[idx] == nil {
-		writer.insertBlockInfo[idx] = initBlockInfoBat(bat)
+		writer.insertBlockInfo[idx] = initBlockInfoBat(bat, proc.Mp())
 		writer.insertBlockRowCount[idx] = 0
 	}
 
@@ -899,7 +975,7 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 		if len(stats) == 0 {
 			continue
 		}
-		blockInfoBat, fillErr := s3w.FillBlockInfoBat()
+		blockInfoBat, fillErr := s3w.FillBlockInfoBat(proc.Mp())
 		if fillErr != nil {
 			return fillErr
 		}
@@ -921,7 +997,7 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 	}
 
 	if writer.outputBat == nil {
-		writer.outputBat = makeS3OutputBatch()
+		writer.outputBat = makeS3OutputBatch(proc.Mp())
 	}
 	mp := proc.GetMPool()
 
@@ -929,7 +1005,7 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 	for i, block := range writer.deleteBlockInfo {
 		// normal table
 		if block != nil && block.bat.RowCount() > 0 {
-			err = writer.addBatchToOutput(mp, actionDelete, i, block.rawRowCount, block.name, block.bat)
+			err = writer.addBatchToOutput(mp, actionDelete, i, block.rawRowCount, block.name, block.bat, colexec.CNS3TombstoneResultAttrs)
 			if err != nil {
 				return
 			}
@@ -941,7 +1017,7 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 		// normal table
 		for _, blockData := range block {
 			name := objectio.PhysicalAddr_Attr
-			err = writer.addBatchToOutput(mp, actionDelete, i, uint64(blockData.bat.RowCount()), name, blockData.bat)
+			err = writer.addBatchToOutput(mp, actionDelete, i, uint64(blockData.bat.RowCount()), name, blockData.bat, DeleteBatchAttrs)
 			if err != nil {
 				return
 			}
@@ -953,7 +1029,7 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 		// normal table
 		if bat != nil && bat.RowCount() > 0 {
 			resetMergeBlockForOldCN(proc, bat)
-			err = writer.addBatchToOutput(mp, actionInsert, i, writer.insertBlockRowCount[i], "", bat)
+			err = writer.addBatchToOutput(mp, actionInsert, i, writer.insertBlockRowCount[i], "", bat, colexec.CNS3ResultAttrs)
 			if err != nil {
 				return
 			}
@@ -985,14 +1061,26 @@ func (writer *s3WriterDelegate) flushTailAndWriteToOutput(proc *process.Process,
 // nowhere, and the workspace's retainer keeps only the UNRECORDED names
 // (its recorded-name filter owns that), so a successful statement can
 // reuse this same path without re-owning its live objects.
+func (writer *s3WriterDelegate) cancelPending() {
+	if writer == nil {
+		return
+	}
+	for _, s3w := range writer.insertSinkers {
+		s3w.CancelPending()
+	}
+}
+
 func (writer *s3WriterDelegate) retainUnrecordedSinkObjects(proc *process.Process) {
+	// These writers can share the same worker pool, so cancel all before
+	// waiting for any one writer to drain.
+	writer.cancelPending()
 	names := writer.unrecordedSinkNames
 	writer.unrecordedSinkNames = nil
 	for _, s3w := range writer.insertSinkers {
 		if s3w == nil {
 			continue
 		}
-		names = append(names, s3w.PersistedNames()...)
+		names = append(names, s3w.AbandonAndRetainableNames()...)
 	}
 	if len(names) == 0 {
 		return
@@ -1028,9 +1116,20 @@ func (writer *s3WriterDelegate) reset(proc *process.Process) (err error) {
 	// their buffer pools and arenas on the next append() call.  On the
 	// success path the sinkers were already flushed by
 	// flushTailAndWriteToOutput(), so Reset() is a no-op on the data side.
-	for _, s3w := range writer.insertSinkers {
+	for i, s3w := range writer.insertSinkers {
 		if s3w != nil {
-			s3w.Reset()
+			if s3w.WorkspaceOwnsCleanup() && len(s3w.PendingUnpublishedRuns()) != 0 {
+				// Names have been handed off above; retire the aborted generation.
+				_ = s3w.Close()
+				writer.insertSinkers[i] = nil
+			} else if s3w.WorkspaceOwnsCleanup() {
+				s3w.Reset()
+			} else if cleanupErr := s3w.CleanupUnpublished(proc.Ctx); cleanupErr != nil {
+				_ = s3w.Close()
+				writer.insertSinkers[i] = nil
+			} else {
+				s3w.Reset()
+			}
 		}
 	}
 
@@ -1066,9 +1165,7 @@ func (writer *s3WriterDelegate) reset(proc *process.Process) (err error) {
 	}
 	for _, data := range writer.deleteBlockMap {
 		for k, block := range data {
-			if block != nil && block.bat != nil {
-				block.bat.Clean(proc.Mp())
-			}
+			block.free(proc.Mp())
 			delete(data, k)
 		}
 	}
@@ -1082,6 +1179,10 @@ func (writer *s3WriterDelegate) reset(proc *process.Process) (err error) {
 }
 
 func (writer *s3WriterDelegate) free(proc *process.Process) (err error) {
+	for i := range writer.ignoreFills {
+		writer.ignoreFills[i].Free()
+	}
+	writer.ignoreFills = nil
 
 	writer.cleanDeleteBatches(proc.Mp())
 	mp := proc.Mp()
@@ -1097,7 +1198,7 @@ func (writer *s3WriterDelegate) free(proc *process.Process) (err error) {
 	// Close persistent insert sinkers.
 	for i, s3w := range writer.insertSinkers {
 		if s3w != nil {
-			s3w.Close()
+			err = s3w.CloseWithCleanup(proc.Ctx, err)
 			writer.insertSinkers[i] = nil
 		}
 	}
@@ -1105,7 +1206,7 @@ func (writer *s3WriterDelegate) free(proc *process.Process) (err error) {
 
 	for _, fl := range writer.insertFreeLists {
 		if fl != nil {
-			fl.Close(mp)
+			fl.Close(writer.sinkMP)
 		}
 	}
 	writer.insertFreeLists = nil
@@ -1127,9 +1228,7 @@ func (writer *s3WriterDelegate) free(proc *process.Process) (err error) {
 
 	for _, data := range writer.deleteBlockMap {
 		for _, block := range data {
-			if block != nil && block.bat != nil {
-				block.bat.Clean(mp)
-			}
+			block.free(mp)
 		}
 	}
 	writer.deleteBlockMap = nil
@@ -1140,6 +1239,7 @@ func (writer *s3WriterDelegate) free(proc *process.Process) (err error) {
 	}
 	writer.buf.Reset()
 
+	colexec.FreeOperatorMPool(&writer.sinkMP)
 	return
 }
 
@@ -1150,6 +1250,7 @@ func (writer *s3WriterDelegate) addBatchToOutput(
 	rowCount uint64,
 	name string,
 	bat *batch.Batch,
+	attrs []string,
 ) (err error) {
 	output := writer.outputBat
 	if action == actionInsert {
@@ -1205,13 +1306,13 @@ func (writer *s3WriterDelegate) addAffectedRowsToOutput(
 	return
 }
 
-func makeS3OutputBatch() *batch.Batch {
-	bat := batch.NewOffHeapWithSize(5)
-	bat.Vecs[0] = vector.NewOffHeapVecWithType(types.T_uint8.ToType())   // actionInsert/actionDelete/actionAffectedRows
-	bat.Vecs[1] = vector.NewOffHeapVecWithType(types.T_uint64.ToType())  // tableID
-	bat.Vecs[2] = vector.NewOffHeapVecWithType(types.T_uint64.ToType())  // rowCount of s3 blocks
-	bat.Vecs[3] = vector.NewOffHeapVecWithType(types.T_varchar.ToType()) // name for delete. empty for insert
-	bat.Vecs[4] = vector.NewOffHeapVecWithType(types.T_text.ToType())    // originBatch.MarshalBinary()
+func makeS3OutputBatch(mp *mpool.MPool) *batch.Batch {
+	bat := batch.NewWithSize(5)
+	bat.Vecs[0] = vector.NewVec(types.T_uint8.ToType(), mp)   // actionInsert/actionDelete/actionAffectedRows
+	bat.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), mp)  // tableID
+	bat.Vecs[2] = vector.NewVec(types.T_uint64.ToType(), mp)  // rowCount of s3 blocks
+	bat.Vecs[3] = vector.NewVec(types.T_varchar.ToType(), mp) // name for delete. empty for insert
+	bat.Vecs[4] = vector.NewVec(types.T_text.ToType(), mp)    // originBatch.MarshalBinary()
 	return bat
 }
 
@@ -1241,10 +1342,9 @@ func appendCfgToWriter(
 }
 
 func resetMergeBlockForOldCN(proc *process.Process, bat *batch.Batch) error {
-	if bat.Attrs[len(bat.Attrs)-1] != catalog.ObjectMeta_ObjectStats {
-		// bat comes from old CN, no object stats vec in it
-		bat.Attrs = append(bat.Attrs, catalog.ObjectMeta_ObjectStats)
-		bat.Vecs = append(bat.Vecs, vector.NewOffHeapVecWithType(types.T_binary.ToType()))
+	if len(bat.Vecs) < len(colexec.CNS3ResultAttrs) {
+		// bat has only the block-info column, no object stats vec in it
+		bat.Vecs = append(bat.Vecs, vector.NewVec(types.T_binary.ToType(), proc.Mp()))
 
 		blkVec := bat.Vecs[0]
 		destVec := bat.Vecs[1]

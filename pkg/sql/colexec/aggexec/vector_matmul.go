@@ -20,7 +20,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"math"
 	"reflect"
@@ -28,17 +27,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
-	"github.com/bytedance/sonic"
-	"github.com/bytedance/sonic/ast"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -205,11 +203,9 @@ func parseVectorMatmulOptions(options string) (metric int, vecblockQueries bool,
 	if options == "" {
 		return vectorMatmulInnerProduct, false, nil
 	}
-	// json.Valid checks the whole text, trailing text included, without recursion and with
-	// a nesting limit, so the visitor below walks a bounded document
+	// json.Walk checks the whole text, trailing text included, before the visitor sees it.
 	v := &vectorMatmulOptionsVisitor{}
-	if !json.Valid(util.UnsafeStringToBytes(options)) ||
-		ast.Preorder(options, v, vectorMatmulNumberText) != nil || !v.object {
+	if json.Walk(util.UnsafeStringToBytes(options), v) != nil || !v.object {
 		return 0, false, moerr.NewInvalidInputNoCtx("vector_matmul: options must be a JSON object")
 	}
 	metric = vectorMatmulInnerProduct
@@ -236,9 +232,6 @@ func parseVectorMatmulOptions(options string) (metric int, vecblockQueries bool,
 	return metric, vecblockQueries, nil
 }
 
-// vectorMatmulNumberText makes ast.Preorder pass numbers as their text only.
-var vectorMatmulNumberText = &ast.VisitorOptions{OnlyNumber: true}
-
 // vectorMatmulOption is one option's value as an options object last sets it: str is the
 // value when it is a JSON string, empty for any other value, and raw its JSON text when
 // it is a string or a scalar.
@@ -254,10 +247,8 @@ func (o vectorMatmulOption) text(options, key string) string {
 	if o.raw != "" {
 		return o.raw
 	}
-	if node, err := sonic.GetFromString(options, key); err == nil {
-		if raw, err := node.Raw(); err == nil {
-			return raw
-		}
+	if value, err := json.Get(util.UnsafeStringToBytes(options), key); err == nil {
+		return value.Raw()
 	}
 	return `""`
 }
@@ -293,11 +284,7 @@ func (v *vectorMatmulOptionsVisitor) OnString(s string) error {
 	v.value(s, strconv.Quote(s))
 	return nil
 }
-func (v *vectorMatmulOptionsVisitor) OnInt64(_ int64, n json.Number) error {
-	v.value("", string(n))
-	return nil
-}
-func (v *vectorMatmulOptionsVisitor) OnFloat64(_ float64, n json.Number) error {
+func (v *vectorMatmulOptionsVisitor) OnNumber(n json.Number) error {
 	v.value("", string(n))
 	return nil
 }
@@ -307,7 +294,7 @@ func (v *vectorMatmulOptionsVisitor) OnObjectKey(k string) error {
 	}
 	return nil
 }
-func (v *vectorMatmulOptionsVisitor) OnObjectBegin(int) error {
+func (v *vectorMatmulOptionsVisitor) OnObjectBegin() error {
 	if v.depth == 0 {
 		v.object = true
 	}
@@ -316,7 +303,7 @@ func (v *vectorMatmulOptionsVisitor) OnObjectBegin(int) error {
 	return nil
 }
 func (v *vectorMatmulOptionsVisitor) OnObjectEnd() error { v.depth--; return nil }
-func (v *vectorMatmulOptionsVisitor) OnArrayBegin(int) error {
+func (v *vectorMatmulOptionsVisitor) OnArrayBegin() error {
 	v.value("", "")
 	v.depth++
 	return nil
@@ -342,7 +329,7 @@ type vectorMatmulConfigEntry struct {
 	once sync.Once
 	cfg  *vectorMatmulConfig
 	err  error
-	refs int
+	refs refs.LockedCount
 }
 
 // acquireVectorMatmulConfig returns the parsed configuration of raw for vecType, parsing it
@@ -356,11 +343,11 @@ func acquireVectorMatmulConfig(raw []byte, vecType types.Type) (cfg *vectorMatmu
 		e = &vectorMatmulConfigEntry{}
 		c.m[key] = e
 	}
-	e.refs++
+	e.refs.Retain()
 	c.Unlock()
 	release = func() {
 		c.Lock()
-		if e.refs--; e.refs == 0 && c.m[key] == e {
+		if e.refs.TryRelease() && c.m[key] == e {
 			delete(c.m, key)
 		}
 		c.Unlock()
@@ -437,194 +424,89 @@ func vectorMatmulParseBound(raw []byte, vecType types.Type) (uint64, error) {
 	opSize := uint64(reflect.TypeFor[metric.VecBlockOperand]().Size())
 	bound += uint64(nq) * (64 + 4*uint64(cellSize) + 8*uint64(dim) + opSize + 8)
 	// a margin for the decoder's own allocation; the commit returns what is not retained
-	return 2 * bound, nil
+	bound *= 2
+	if !binaryQueries {
+		// vecblock JSON queries decode through the JSON parser's scratch; the format is only
+		// known after admission
+		bound += vectorMatmulJSONDecoderScratch
+	}
+	return bound, nil
 }
 
-// vectorMatmulJSONRows scans text as a JSON array of arrays without decoding it: it returns
+// vectorMatmulJSONDecoderScratch bounds the JSON parser's scratch while it decodes the
+// queries one at a time. It is sized for the largest pkg/util/json backend measured, sonic's
+// optdec parser (a 1 MiB padded input buffer and a 1 MiB node buffer, about 2.1 MB), so a
+// backend change does not need a new bound.
+const vectorMatmulJSONDecoderScratch = 2<<20 + 64<<10
+
+// vectorMatmulJSONRows reads text as a JSON array of arrays without decoding it: it returns
 // the number of rows and calls row, when not nil, with each row's element count, the index
 // of its first null element (-1 when none) and its text. ok is false when text is not
-// well-formed JSON of that shape; the decoder then reports the error. An element of the
-// outer array that is not an array counts as a row of one element; a null one has null at -2.
+// valid JSON of that shape. An element of the outer array that is not an array counts as a
+// row of one element; a null one has null at -2.
 func vectorMatmulJSONRows(text string, row func(i, n, null int, value string)) (rows int, ok bool) {
-	sc := vectorMatmulJSONScanner{text: text, depth: 1}
-	sc.ws()
-	if sc.i >= len(text) || text[sc.i] != '[' {
+	data := util.UnsafeStringToBytes(text)
+	tz := json.NewTokenizer(data)
+	if !tz.Next() || tz.Delim() != '[' {
 		return 0, false
 	}
-	sc.i++
-	sc.ws()
-	if sc.i < len(text) && text[sc.i] == ']' {
-		sc.i++
-		sc.ws()
-		return 0, sc.i == len(text)
-	}
-	for {
-		sc.ws()
-		start := sc.i
-		isArray := sc.i < len(text) && text[sc.i] == '['
-		null := -1
-		if !isArray && sc.isNull() {
-			null = -2
+	// end is the input offset after the last token read.
+	end := func() int { return len(data) - tz.Remaining() }
+	prev := end()
+	for tz.Next() {
+		if tz.Depth() == 0 {
+			// the outer array's end, which the text must end with
+			return rows, !tz.Next() && tz.Err() == nil
 		}
-		n, ok := sc.skipValue()
-		if !ok {
-			return 0, false
+		// an element: its text starts after the separator following the last one
+		start := prev
+		for start < len(data) && (data[start] == ',' || data[start] == ' ' || data[start] == '\t' ||
+			data[start] == '\n' || data[start] == '\r') {
+			start++
 		}
-		if isArray {
-			null = sc.firstNull
-		} else {
-			n = 1
+		n, null := 1, -1
+		switch tz.Delim() {
+		case '[', '{':
+			array := tz.Delim() == '['
+			if array {
+				n = 0
+			}
+			for {
+				if !tz.Next() {
+					return 0, false
+				}
+				d, depth := tz.Delim(), tz.Depth()
+				if (d == ']' || d == '}') && depth == 1 {
+					break
+				}
+				if (d == '[' || d == '{') && depth+1 > vectorMatmulJSONMaxDepth {
+					return 0, false
+				}
+				// an element of a row array, not a key nor a container's end
+				if array && depth == 2 && d != ']' && d != '}' && !tz.IsKey() {
+					if null < 0 && tz.Kind() == json.KindNull {
+						null = n
+					}
+					n++
+				}
+			}
+		default:
+			if tz.Kind() == json.KindNull {
+				null = -2
+			}
 		}
+		prev = end()
 		if row != nil {
-			row(rows, n, null, text[start:sc.i])
+			row(rows, n, null, text[start:prev])
 		}
 		rows++
-		sc.ws()
-		if sc.i >= len(text) {
-			return 0, false
-		}
-		if text[sc.i] == ']' {
-			sc.i++
-			sc.ws()
-			return rows, sc.i == len(text)
-		}
-		if text[sc.i] != ',' {
-			return 0, false
-		}
-		sc.i++
 	}
+	return 0, false
 }
 
 // vectorMatmulJSONMaxDepth bounds the nesting the row scan follows: queries nest at most
 // three deep (vecblock cells are objects holding arrays); deeper text is rejected.
 const vectorMatmulJSONMaxDepth = 8
-
-// vectorMatmulJSONScanner walks JSON text at i without decoding it.
-type vectorMatmulJSONScanner struct {
-	text  string
-	i     int
-	depth int
-	// firstNull is the index of the first null element of the array skipValue last left.
-	firstNull int
-}
-
-func (sc *vectorMatmulJSONScanner) ws() {
-	for sc.i < len(sc.text) {
-		switch sc.text[sc.i] {
-		case ' ', '\t', '\n', '\r':
-			sc.i++
-		default:
-			return
-		}
-	}
-}
-
-// isNull reports whether the value at i is the literal null.
-func (sc *vectorMatmulJSONScanner) isNull() bool {
-	sc.ws()
-	t := sc.text[sc.i:]
-	if len(t) < 4 || t[:4] != "null" {
-		return false
-	}
-	if len(t) == 4 {
-		return true
-	}
-	switch t[4] {
-	case ',', ']', '}', ' ', '\t', '\n', '\r':
-		return true
-	}
-	return false
-}
-
-// skipString moves i past the string starting at i.
-func (sc *vectorMatmulJSONScanner) skipString() bool {
-	for sc.i++; sc.i < len(sc.text); sc.i++ {
-		switch sc.text[sc.i] {
-		case '\\':
-			sc.i++
-		case '"':
-			sc.i++
-			return true
-		}
-	}
-	return false
-}
-
-// skipValue moves i past one value, counting the elements of an array.
-func (sc *vectorMatmulJSONScanner) skipValue() (int, bool) {
-	sc.ws()
-	if sc.i >= len(sc.text) {
-		return 0, false
-	}
-	switch sc.text[sc.i] {
-	case '"':
-		return 1, sc.skipString()
-	case '[', '{':
-		if sc.depth++; sc.depth > vectorMatmulJSONMaxDepth {
-			return 0, false
-		}
-		defer func() { sc.depth-- }()
-		open, closer := sc.text[sc.i], byte(']')
-		if open == '{' {
-			closer = '}'
-		}
-		sc.i++
-		sc.ws()
-		if sc.i < len(sc.text) && sc.text[sc.i] == closer {
-			sc.i++
-			sc.firstNull = -1
-			return 0, true
-		}
-		n, null := 0, -1
-		for {
-			if open == '{' {
-				sc.ws()
-				if sc.i >= len(sc.text) || sc.text[sc.i] != '"' || !sc.skipString() {
-					return 0, false
-				}
-				sc.ws()
-				if sc.i >= len(sc.text) || sc.text[sc.i] != ':' {
-					return 0, false
-				}
-				sc.i++
-			}
-			if null < 0 && open == '[' && sc.isNull() {
-				null = n
-			}
-			if _, ok := sc.skipValue(); !ok {
-				return 0, false
-			}
-			n++
-			sc.ws()
-			if sc.i >= len(sc.text) {
-				return 0, false
-			}
-			if sc.text[sc.i] == closer {
-				sc.i++
-				sc.firstNull = -1
-				if open == '{' {
-					return 1, true
-				}
-				sc.firstNull = null
-				return n, true
-			}
-			if sc.text[sc.i] != ',' {
-				return 0, false
-			}
-			sc.i++
-		}
-	default:
-		start := sc.i
-		for sc.i < len(sc.text) {
-			switch sc.text[sc.i] {
-			case ',', ']', '}', ' ', '\t', '\n', '\r':
-				return 1, sc.i > start
-			}
-			sc.i++
-		}
-		return 1, sc.i > start
-	}
-}
 
 func parseVectorMatmulConfig(raw []byte, vecType types.Type) (*vectorMatmulConfig, error) {
 	// the limits the bound checks come first, with or without an account
@@ -748,7 +630,7 @@ func decodeVectorMatmulJSONQueries(text string) ([][]float32, error) {
 		return nil, moerr.NewInvalidInputNoCtx("vector_matmul: queries must be a JSON array of vectors")
 	}
 	v := &vectorMatmulQueryVisitor{values: make([]float32, 0, total), queries: make([][]float32, 0, rows)}
-	if err := ast.Preorder(text, v, vectorMatmulNumberText); err != nil {
+	if err := json.Walk(util.UnsafeStringToBytes(text), v); err != nil {
 		return nil, moerr.NewInvalidInputNoCtx("vector_matmul: queries must be a JSON array of vectors")
 	}
 	switch {
@@ -796,14 +678,13 @@ func (v *vectorMatmulQueryVisitor) OnNull() error {
 	}
 	return nil
 }
-func (v *vectorMatmulQueryVisitor) OnBool(bool) error                        { return errVectorMatmulQueryValue }
-func (v *vectorMatmulQueryVisitor) OnString(string) error                    { return errVectorMatmulQueryValue }
-func (v *vectorMatmulQueryVisitor) OnInt64(_ int64, n json.Number) error     { return v.number(n) }
-func (v *vectorMatmulQueryVisitor) OnFloat64(_ float64, n json.Number) error { return v.number(n) }
-func (v *vectorMatmulQueryVisitor) OnObjectBegin(int) error                  { return errVectorMatmulQueryValue }
-func (v *vectorMatmulQueryVisitor) OnObjectKey(string) error                 { return errVectorMatmulQueryValue }
-func (v *vectorMatmulQueryVisitor) OnObjectEnd() error                       { return errVectorMatmulQueryValue }
-func (v *vectorMatmulQueryVisitor) OnArrayBegin(int) error {
+func (v *vectorMatmulQueryVisitor) OnBool(bool) error            { return errVectorMatmulQueryValue }
+func (v *vectorMatmulQueryVisitor) OnString(string) error        { return errVectorMatmulQueryValue }
+func (v *vectorMatmulQueryVisitor) OnNumber(n json.Number) error { return v.number(n) }
+func (v *vectorMatmulQueryVisitor) OnObjectBegin() error         { return errVectorMatmulQueryValue }
+func (v *vectorMatmulQueryVisitor) OnObjectKey(string) error     { return errVectorMatmulQueryValue }
+func (v *vectorMatmulQueryVisitor) OnObjectEnd() error           { return errVectorMatmulQueryValue }
+func (v *vectorMatmulQueryVisitor) OnArrayBegin() error {
 	v.depth++
 	if v.depth > 2 {
 		return errVectorMatmulQueryValue
@@ -847,7 +728,7 @@ func decodeVectorMatmulCells(queries string, binaryQueries bool, vecType types.T
 		// validate and count before collecting: a malformed or over-limit text allocates
 		// nothing for its elements
 		rows, ok := vectorMatmulJSONRows(queries, nil)
-		if !ok || !json.Valid(util.UnsafeStringToBytes(queries)) {
+		if !ok {
 			return nil, moerr.NewInvalidInputNoCtx("vector_matmul: vecblock queries must be a JSON array of vecblock JSON objects")
 		}
 		if rows == 0 || rows > vectorMatmulMaxQueries {
@@ -1456,7 +1337,7 @@ func (e *vectorMatmulJSON) ValidateData() error {
 			if math.IsInf(h.score, 0) || math.IsNaN(h.score) {
 				return moerr.NewInvalidInputNoCtx("vector_matmul: the distance overflows the float32 domain")
 			}
-			n := vectorMatmulJSONStringLen(s.id(h))
+			n := jsonValidUTF8Len(s.id(h))
 			total += uint64(vectorMatmulJSONPairFixed + vectorMatmulUvarintLen(n) + n)
 		}
 	}
@@ -1484,8 +1365,8 @@ func (e *vectorMatmulJSON) EncodeDataInto(dst []byte) (int, error) {
 			p := vectorMatmulJSONArrayStart(pair, 2)
 			vectorMatmulJSONSetEntry(pair, 0, bytejson.TpCodeString, p)
 			id := s.id(h)
-			p += binary.PutUvarint(pair[p:], uint64(vectorMatmulJSONStringLen(id)))
-			p += vectorMatmulJSONPutString(pair[p:], id)
+			p += binary.PutUvarint(pair[p:], uint64(jsonValidUTF8Len(id)))
+			p += putJSONValidUTF8(pair[p:], id)
 			vectorMatmulJSONSetEntry(pair, 1, vectorMatmulJSONPutDistance(pair[p:p+8], -h.score), p)
 			p += 8
 			binary.LittleEndian.PutUint32(pair[4:], uint32(p))
@@ -1559,43 +1440,6 @@ func vectorMatmulJSONPutDistance(dst []byte, dist float64) bytejson.TpCode {
 	v, _ := strconv.ParseFloat(text, 64)
 	binary.LittleEndian.PutUint64(dst, math.Float64bits(v))
 	return bytejson.TpCodeFloat64
-}
-
-// vectorMatmulJSONStringLen is the length of id as a JSON string value: JSON text replaces
-// each byte that is not part of valid UTF-8 with U+FFFD.
-func vectorMatmulJSONStringLen(id []byte) int {
-	if utf8.Valid(id) {
-		return len(id)
-	}
-	n := 0
-	for i := 0; i < len(id); {
-		r, size := utf8.DecodeRune(id[i:])
-		if r == utf8.RuneError && size == 1 {
-			n += utf8.RuneLen(utf8.RuneError)
-		} else {
-			n += size
-		}
-		i += size
-	}
-	return n
-}
-
-// vectorMatmulJSONPutString writes id as a JSON string value and returns its length.
-func vectorMatmulJSONPutString(dst, id []byte) int {
-	if utf8.Valid(id) {
-		return copy(dst, id)
-	}
-	n := 0
-	for i := 0; i < len(id); {
-		r, size := utf8.DecodeRune(id[i:])
-		if r == utf8.RuneError && size == 1 {
-			n += utf8.EncodeRune(dst[n:], utf8.RuneError)
-		} else {
-			n += copy(dst[n:], id[i:i+size])
-		}
-		i += size
-	}
-	return n
 }
 
 func vectorMatmulUvarintLen(n int) int {
@@ -2205,13 +2049,6 @@ func (exec *vectorMatmulExec) SaveIntermediateResult(cnt int64, flags [][]uint8,
 	return exec.aggExec.SaveIntermediateResult(cnt, flags, writer)
 }
 
-func (exec *vectorMatmulExec) SaveIntermediateResultWithStringSource(cnt int64, flags [][]uint8, writer io.Writer, includeStringSource bool) error {
-	if err := exec.drain(); err != nil {
-		return err
-	}
-	return exec.aggExec.SaveIntermediateResultWithStringSource(cnt, flags, writer, includeStringSource)
-}
-
 func (exec *vectorMatmulExec) SaveIntermediateResultOfChunk(chunk int, writer io.Writer) error {
 	if err := exec.drain(); err != nil {
 		return err
@@ -2219,14 +2056,7 @@ func (exec *vectorMatmulExec) SaveIntermediateResultOfChunk(chunk int, writer io
 	return exec.aggExec.SaveIntermediateResultOfChunk(chunk, writer)
 }
 
-func (exec *vectorMatmulExec) SaveIntermediateResultOfChunkWithStringSource(chunk int, writer io.Writer, includeStringSource bool) error {
-	if err := exec.drain(); err != nil {
-		return err
-	}
-	return exec.aggExec.SaveIntermediateResultOfChunkWithStringSource(chunk, writer, includeStringSource)
-}
-
-func (exec *vectorMatmulExec) SaveSpillIntermediateRows(chunk int, rows []int32, writer io.Writer) error {
+func (exec *vectorMatmulExec) SaveSpillIntermediateRows(chunk int, rows []int64, writer io.Writer) error {
 	if err := exec.drain(); err != nil {
 		return err
 	}
@@ -2437,7 +2267,7 @@ func (exec *vectorMatmulExec) Flush() (_ []*vector.Vector, retErr error) {
 	enc := &vectorMatmulJSON{sorted: sorted}
 	empty := exec.emptyState()
 	for x, state := range exec.state {
-		result, err := exec.allocation.newVector(exec.retType)
+		result, err := exec.allocation.newVector(exec.retType, exec.mp)
 		if err != nil {
 			return nil, err
 		}

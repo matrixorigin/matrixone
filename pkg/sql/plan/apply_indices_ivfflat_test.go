@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -560,9 +561,9 @@ func TestCalculateAdaptiveNprobe(t *testing.T) {
 	}
 }
 
-// TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalPostCandidate verifies that
-// the resolved AUTO parameters and INCLUDE coverage reach the final POST scan.
-func TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalPostCandidate(t *testing.T) {
+// TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalCandidates verifies that both
+// AUTO index branches inherit the probe budget and POST retains INCLUDE coverage.
+func TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalCandidates(t *testing.T) {
 	for _, nprobe := range []uint64{0, 4} {
 		t.Run(fmt.Sprintf("nprobe=%d", nprobe), func(t *testing.T) {
 			baseProbe := int64(10)
@@ -713,6 +714,7 @@ func TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalPostCandidate(t *testing.T
 			require.NoError(t, err)
 			adaptive := builder.qry.Nodes[root]
 			require.Equal(t, plan.Node_ADAPTIVE_TOP, adaptive.NodeType)
+			require.Len(t, adaptive.Children, 3)
 			var postScan *plan.Node
 			postHasBaseScan := false
 			var findPostScan func(int32)
@@ -734,6 +736,13 @@ func TestPrepareIvfIndexContext_AdaptiveNprobeAndFinalPostCandidate(t *testing.T
 			require.Equal(t, uint32(baseProbe*2), testIvfScanOptions(t, postScan.IndexSearchScan).InitialProbeCount)
 			require.Equal(t, []string{"a"}, postScan.IndexSearchScan.IncludedColumns)
 			require.False(t, postHasBaseScan, "AUTO POST must remain index-only when INCLUDE covers the projection")
+
+			preScan := findIvfTableFunctionNode(builder, adaptive.Children[1])
+			require.NotNil(t, preScan)
+			require.Equal(t, uint32(baseProbe*2), testIvfScanOptions(t, preScan.IndexSearchScan).InitialProbeCount)
+			multiRound, err := ivfflatplan.MultiRound(preScan.IndexSearchScan)
+			require.NoError(t, err)
+			require.False(t, multiRound)
 
 			// The persisted representation is quoted, while older metadata can contain
 			// a JSON number. Both forms must produce the same adaptive nprobe.

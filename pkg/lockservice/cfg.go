@@ -50,9 +50,10 @@ type Config struct {
 	// ServiceAddress service address for communication, if this address is not set, use
 	// ListenAddress as the communication address.
 	ServiceAddress string `toml:"service-address"`
-	// MaxFixedSliceSize lockservice uses fixedSlice to store all lock information, a pool
-	// of fixedSlice will be built internally, there are various specifications of fixexSlice,
-	// this value sets how big the maximum specification of FixedSlice is.
+	// MaxFixedSliceSize limits keys per transaction and physical table, rounded
+	// up to a power of two with room for at least one two-key range.
+	// Database and relation name ledgers have a floor
+	// of 1024 keys so catalog initialization can run with small data budgets.
 	MaxFixedSliceSize toml.ByteSize `toml:"max-fixed-slice-size"`
 	// KeepBindDuration Maintain the period of the locktable bound to the current service
 	KeepBindDuration toml.Duration `toml:"keep-bind-duration"`

@@ -20,15 +20,18 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/stretchr/testify/require"
@@ -61,7 +64,7 @@ func TestBuildSnapshotBlockFilter(t *testing.T) {
 	})
 
 	t.Run("non pk expr", func(t *testing.T) {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer vec.Free(mp)
 		for _, v := range []int64{1, 3, 5} {
 			require.NoError(t, vector.AppendFixed(vec, v, false, mp))
@@ -78,7 +81,7 @@ func TestBuildSnapshotBlockFilter(t *testing.T) {
 	})
 
 	t.Run("pk in expr", func(t *testing.T) {
-		vec := vector.NewVec(types.T_int64.ToType())
+		vec := vector.NewVec(types.T_int64.ToType(), mp)
 		defer vec.Free(mp)
 		for _, v := range []int64{1, 3, 5} {
 			require.NoError(t, vector.AppendFixed(vec, v, false, mp))
@@ -275,7 +278,7 @@ func TestBuildSnapshotScanReaderConfig(t *testing.T) {
 		},
 	}
 
-	filterVec := vector.NewVec(types.T_int64.ToType())
+	filterVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer filterVec.Free(mp)
 	require.NoError(t, vector.AppendFixed(filterVec, int64(3), false, mp))
 	filterExpr, cerr := readutil.ConstructInExpr(context.Background(), "id", filterVec)
@@ -312,18 +315,9 @@ func TestBuildSnapshotScanReaderConfig(t *testing.T) {
 
 func TestUnwrapTxnTable(t *testing.T) {
 	tbl := &txnTable{}
-
-	got, err := unwrapTxnTable(tbl)
-	require.NoError(t, err)
-	require.Same(t, tbl, got)
-
-	got, err = unwrapTxnTable(&txnTableDelegate{origin: tbl})
-	require.NoError(t, err)
-	require.Same(t, tbl, got)
-
-	_, err = unwrapTxnTable(&mockRelation{})
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "snapshot scan requires disttae relation")
+	require.Same(t, tbl, unwrapTxnTable(tbl))
+	require.Same(t, tbl, unwrapTxnTable(&txnTableDelegate{origin: tbl}))
+	require.Nil(t, unwrapTxnTable(&mockRelation{}))
 }
 
 func TestGetSnapshotScanSubmitPool(t *testing.T) {
@@ -528,6 +522,103 @@ func TestScanSnapshotWithCurrentRangesUsesRangePartitionState(t *testing.T) {
 	require.Equal(t, []int64{7}, gotIDs)
 }
 
+func TestScanSnapshotWithCurrentRangesColumnReadSpec(t *testing.T) {
+	ctx := t.Context()
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	fs, err := fileservice.NewLocalFS(ctx, "snapshot", t.TempDir(), fileservice.DisabledCacheConfig, nil)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	intType, boolType := types.T_int64.ToType(), types.T_bool.ToType()
+	def := &plan.TableDef{
+		FeatureFlag: features.SchemaEvolved,
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: intType.PlanType()},
+			{Name: "payload", Seqnum: 1, Typ: intType.PlanType()},
+			{Name: "extra", Seqnum: 2, Typ: boolType.PlanType(), Default: &plan.Default{NullAbility: true}},
+		},
+		Name2ColIndex: map[string]int32{"id": 0, "payload": 1, "extra": 2},
+	}
+	snapshotTS := types.BuildTS(20, 0)
+	op := mock_frontend.NewMockTxnOperator(gomock.NewController(t))
+	op.EXPECT().SnapshotTS().Return(types.BuildTS(30, 0).ToTimestamp()).AnyTimes()
+	tbl := &txnTable{tableId: 42, tableDef: def, db: &txnDatabase{op: op}, eng: &Engine{fs: fs}}
+
+	for _, tc := range []struct {
+		name      string
+		persisted bool
+		hole      bool
+	}{
+		{name: "persisted_tail", persisted: true},
+		{name: "persisted_hole", persisted: true, hole: true},
+		{name: "committed_tail"},
+		{name: "committed_hole", hole: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attr, typ := "extra", boolType
+			if tc.hole {
+				attr, typ = "payload", intType
+			}
+			var relData *readutil.BlockListRelData
+			if tc.persisted {
+				data := batch.NewWithSize(2)
+				defer data.Clean(mp)
+				data.Vecs[0] = vector.NewVec(intType, mp)
+				require.NoError(t, vector.AppendFixed(data.Vecs[0], int64(7), false, mp))
+				seq := uint16(1)
+				if tc.hole {
+					seq = 2
+					data.Vecs[1] = vector.NewVec(boolType, mp)
+					require.NoError(t, vector.AppendFixed(data.Vecs[1], true, false, mp))
+				} else {
+					data.Vecs[1] = vector.NewVec(intType, mp)
+					require.NoError(t, vector.AppendFixed(data.Vecs[1], int64(70), false, mp))
+				}
+				data.SetRowCount(1)
+				writer := ioutil.ConstructWriter(0, []uint16{0, seq}, -1, false, false, fs)
+				_, err := writer.WriteBatch(data)
+				require.NoError(t, err)
+				_, _, err = writer.Sync(ctx)
+				require.NoError(t, err)
+				stats := writer.GetObjectStats()
+				relData = readutil.NewBlockListRelationData(0, readutil.WithPartitionState(newTestMaterializedSnapshotPartitionState(t, mp, nil)))
+				relData.SetBlockList(objectio.ObjectStatsToBlockInfoSlice(&stats, false))
+			} else {
+				state := newTestMaterializedSnapshotPartitionState(t, mp, []testMaterializedSnapshotRow{
+					{rowID: buildTestMaterializedSnapshotRowID(t, 1), ts: types.BuildTS(10, 0), id: 7, payload: 70},
+				})
+				iter := state.NewRowsIter(snapshotTS, nil, false)
+				defer iter.Close()
+				require.True(t, iter.Next())
+				entry := iter.Entry()
+				defer entry.Batch.Clean(mp)
+				if tc.hole {
+					entry.Batch.Attrs[3] = ""
+				}
+				relData = readutil.NewBlockListRelationData(0, readutil.WithPartitionState(state))
+			}
+
+			rows := 0
+			err := ScanSnapshotWithCurrentRanges(ctx, t.Name(), tbl, relData, snapshotTS,
+				[]string{"id", attr}, []types.Type{intType, typ}, nil, 1, mp,
+				func(bat *batch.Batch) error {
+					rows += bat.RowCount()
+					require.Equal(t, []int64{7}, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0]))
+					require.Equal(t, typ, *bat.Vecs[1].GetType())
+					require.True(t, bat.Vecs[1].IsNull(0))
+					return nil
+				})
+			if tc.hole {
+				require.ErrorContains(t, err, "layout")
+				require.Zero(t, rows)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, rows)
+			}
+		})
+	}
+}
+
 func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
@@ -537,10 +628,10 @@ func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 		{rowID: rowID, ts: types.BuildTS(10, 0), id: 7, payload: 70},
 	})
 
-	rowIDVec := vector.NewVec(types.T_Rowid.ToType())
-	tsVec := vector.NewVec(types.T_TS.ToType())
-	pkVec := vector.NewVec(types.T_int64.ToType())
-	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType())
+	rowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
+	tsVec := vector.NewVec(types.T_TS.ToType(), mp)
+	pkVec := vector.NewVec(types.T_int64.ToType(), mp)
+	tombstoneRowIDVec := vector.NewVec(types.T_Rowid.ToType(), mp)
 	defer rowIDVec.Free(mp)
 	defer tsVec.Free(mp)
 	defer pkVec.Free(mp)
@@ -552,24 +643,14 @@ func TestCollectSnapshotScanTombstonesUsesProvidedState(t *testing.T) {
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	pState.HandleRowsDelete(context.Background(), &api.Batch{
-		Attrs: []string{"rowid", "time"},
-		Vecs: []api.Vector{
-			mustVectorToProtoForMaterializedSnapshotTest(t, rowIDVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tsVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, pkVec),
-			mustVectorToProtoForMaterializedSnapshotTest(t, tombstoneRowIDVec),
-		},
-	}, packer, mp)
+	pState.HandleRowsDelete(context.Background(), mustMarshalVectors(rowIDVec, tsVec, pkVec, tombstoneRowIDVec), packer, mp)
 
 	tombstones, err := collectSnapshotScanTombstones(pState, types.BuildTS(20, 0))
 	require.NoError(t, err)
 	require.True(t, tombstones.HasAnyInMemoryTombstone())
-	require.Empty(t, tombstones.ApplyInMemTombstones(
-		rowID.BorrowBlockID(),
-		[]int64{int64(rowID.GetRowOffset())},
-		nil,
-	))
+	rows := rowsMask(t, []int64{int64(rowID.GetRowOffset())}, 0)
+	tombstones.ApplyInMemTombstones(rowID.BorrowBlockID(), rows, nil)
+	require.Empty(t, maskRows(rows))
 
 	empty, err := collectSnapshotScanTombstones(nil, types.BuildTS(20, 0))
 	require.NoError(t, err)
@@ -620,7 +701,7 @@ func TestBuildSnapshotBlockFilter_MissingPrimaryKeyColumn(t *testing.T) {
 		},
 	}
 
-	filterVec := vector.NewVec(types.T_int64.ToType())
+	filterVec := vector.NewVec(types.T_int64.ToType(), mp)
 	defer filterVec.Free(mp)
 	require.NoError(t, vector.AppendFixed(filterVec, int64(3), false, mp))
 	expr, cerr := readutil.ConstructInExpr(context.Background(), "missing_pk", filterVec)
@@ -675,12 +756,15 @@ func (s *stubSnapshotDataSource) Next(
 }
 
 func (s *stubSnapshotDataSource) ApplyTombstones(
-	context.Context,
-	*objectio.Blockid,
-	[]int64,
-	engine.TombstoneApplyPolicy,
-) ([]int64, error) {
-	return nil, nil
+	_ context.Context,
+	_ *objectio.Blockid,
+	rows *bitmap.Bitmap,
+	_ engine.TombstoneApplyPolicy,
+) error {
+	if rows != nil {
+		rows.Clear()
+	}
+	return nil
 }
 
 func (s *stubSnapshotDataSource) GetTombstones(context.Context, *objectio.Blockid) (objectio.Bitmap, error) {

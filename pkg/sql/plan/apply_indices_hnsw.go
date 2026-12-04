@@ -104,7 +104,7 @@ func (builder *QueryBuilder) prepareHnswIndexContext(vecCtx *vectorSortContext, 
 			vecCtx.scanNode.BindingTags[0],
 		)
 	} else {
-		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos)
+		_, vecLitArg, found = builder.getArgsFromDistFn(vecCtx.distFnExpr, partPos, nodeBindingTag(vecCtx.scanNode))
 	}
 	if !found {
 		return nil, nil
@@ -187,18 +187,18 @@ func (builder *QueryBuilder) hnswUsesPreFilter(vecCtx *vectorSortContext) bool {
 		return true
 	}
 	mode := vectorRankMode(vecCtx)
-	return (mode == "pre" || mode == "iterative") && len(vecCtx.scanNode.FilterList) > 0
+	return (mode == "pre" || mode == "iterative") && hasFilterBesidesNotNull(vecCtx.scanNode, vectorSortColumnPos(vecCtx))
 }
 
 // buildAdaptiveHnswTop builds mode=auto as ADAPTIVE_TOP [post, pre, force]. The pre
 // branch is left out when it would equal post: without a filter, or with a fulltext
 // MATCH filter, under which post already searches the matching keys. A region that is
 // small, not replay-safe or not supported by ADAPTIVE_TOP runs force.
-func (builder *QueryBuilder) buildAdaptiveHnswTop(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
+func (builder *QueryBuilder) buildAdaptiveHnswTop(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, partPos int32) (int32, error) {
 	branch := func(root int32, branchCtx *vectorSortContext, branchMap map[[2]int32]*plan.Expr) (int32, error) {
 		return builder.applyIndicesForSortUsingHnswWithColRefCnt(root, branchCtx, multiTableIndex, colRefCnt, branchMap)
 	}
-	withPre := len(vecCtx.scanNode.FilterList) > 0 && !builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
+	withPre := hasFilterBesidesNotNull(vecCtx.scanNode, partPos) && !builder.scanHasMatchedFullTextFilter(vecCtx.scanNode)
 	return builder.buildAdaptiveModeTop(nodeID, vecCtx, idxColMap, branch, withPre)
 }
 
@@ -219,7 +219,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 		return nodeID, err
 	}
 	if vectorRankMode(vecCtx) == "auto" {
-		return builder.buildAdaptiveHnswTop(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap)
+		return builder.buildAdaptiveHnswTop(nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, hnswCtx.partPos)
 	}
 
 	// With a residual filter the hnsw search is JOIN-ed against the scan and the
@@ -232,7 +232,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 		// leave the query to the exact sort.
 		return nodeID, nil
 	}
-	postFilterOverFetch := len(scanNode.FilterList) > 0 && !usePreFilter
+	postFilterOverFetch := hasFilterBesidesNotNull(scanNode, hnswCtx.partPos) && !usePreFilter
 
 	var exactThreshold int64
 	if usePreFilter {
@@ -393,7 +393,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingHnswWithColRefCnt(nodeID in
 	return builder.spliceVectorRewrite(vecCtx, nodeID, sortByID, remap, idxColMap), nil
 }
 
-func (builder *QueryBuilder) getArgsFromDistFn(distFnExpr *plan.Function, partPos int32) (key *plan.Expr, value *plan.Expr, found bool) {
+// nodeBindingTag returns the first binding tag of node, or -1 when it has none.
+func nodeBindingTag(node *plan.Node) int32 {
+	if node == nil || len(node.BindingTags) == 0 {
+		return -1
+	}
+	return node.BindingTags[0]
+}
+
+func (builder *QueryBuilder) getArgsFromDistFn(distFnExpr *plan.Function, partPos, scanTag int32) (key *plan.Expr, value *plan.Expr, found bool) {
 
 	if _, ok := metric.DistFuncOpTypes[distFnExpr.Func.ObjName]; !ok {
 		return
@@ -433,7 +441,7 @@ func (builder *QueryBuilder) getArgsFromDistFn(distFnExpr *plan.Function, partPo
 
 	vecLitArg.Typ = vecColArg.Typ
 
-	if vecColArg.GetCol().ColPos != partPos {
+	if (scanTag >= 0 && vecColArg.GetCol().RelPos != scanTag) || vecColArg.GetCol().ColPos != partPos {
 		return
 	}
 

@@ -26,7 +26,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
-	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
@@ -36,11 +35,7 @@ import (
 // The DROP must finish even if the assigned ISCP executor has not published its
 // runtime yet; the CN fence protects any executor published later.
 func TestIssue29699DropImmediatelyAfterAsyncIndexCreate(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	cluster := startPrivateMultiCNCluster(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 	defer cancel()
 	conns := make([]*sql.Conn, 2)
@@ -123,11 +118,7 @@ func (e *observedInternalExecutor) Exec(ctx context.Context, statement string, o
 // Release it only when the competing account-drop transaction rolls back, so
 // the test exercises admission contention without fabricating a SQL error.
 func TestDropAccountDuringAsyncIndexInit(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	cluster := startPrivateMultiCNCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	open := func(cn int, user string) *sql.DB {
@@ -140,7 +131,7 @@ func TestDropAccountDuringAsyncIndexInit(t *testing.T) {
 		return db
 	}
 	admins := []*sql.DB{open(0, "dump"), open(1, "dump")}
-	_, err = admins[0].ExecContext(ctx, "create account async_drop admin_name='admin' identified by '111'")
+	_, err := admins[0].ExecContext(ctx, "create account async_drop admin_name='admin' identified by '111'")
 	require.NoError(t, err)
 	var accountID uint32
 	require.NoError(t, admins[0].QueryRowContext(ctx, "select account_id from mo_catalog.mo_account where account_name='async_drop'").Scan(&accountID))
@@ -220,9 +211,24 @@ func TestDropAccountDuringAsyncIndexInit(t *testing.T) {
 		t.Fatal("async index initializer was not observed", ctx.Err())
 	}
 	dropping.Store(true)
-	_, err = admins[1-initializerCN].ExecContext(ctx, "drop account async_drop")
+	dropCN := 1 - initializerCN
+	_, err = admins[dropCN].ExecContext(ctx, "drop account async_drop")
 	require.NoError(t, err)
 	require.Positive(t, rollbacks.Load(), "a real admission conflict must precede success")
+	// The DROP may commit on CN1 while the catalog assertions read on CN0.
+	// Observe that commit before checking cleanup, rather than reading CN0's
+	// older snapshot immediately after the other CN returns.
+	dropService, err := cluster.GetCNService(dropCN)
+	require.NoError(t, err)
+	frontier := dropService.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+	require.False(t, frontier.IsEmpty())
+	observer, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	waitCtx, stop := context.WithTimeout(ctx, 10*time.Second)
+	defer stop()
+	snapshot, err := observer.RawService().(cnservice.Service).GetTxnClient().WaitLogTailAppliedAt(waitCtx, frontier)
+	require.NoError(t, err)
+	require.True(t, snapshot.Greater(frontier))
 	var accounts int
 	require.NoError(t, admins[0].QueryRowContext(ctx, "select count(*) from mo_catalog.mo_account where account_name='async_drop'").Scan(&accounts))
 	require.Zero(t, accounts)

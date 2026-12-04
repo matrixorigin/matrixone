@@ -76,7 +76,7 @@ func TestIPPredicatesRejectUnexpectedResultType(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), mp)
 	t.Cleanup(func() { result.Free() })
 	require.NoError(t, result.PreExtendAndReset(1))
-	err := IsIPv4([]*vector.Vector{input}, result, proc, 1, nil)
+	err := IsIPv4([]*vector.Vector{input}, result, proc, 1)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "expected INT32 or legacy INT64")
 }
@@ -304,7 +304,7 @@ func TestIPFunctionRegisteredExecutors(t *testing.T) {
 	makeInput := func(typ types.Type, values any, flags []bool, constant bool) *vector.Vector {
 		var nsp *nulls.Nulls
 		if len(flags) > 0 {
-			nsp = nulls.NewWithSize(len(flags))
+			nsp = mustNullsOK(nulls.NewWithSize(len(flags), bitmapTestMP))
 			for i, isNull := range flags {
 				if isNull {
 					nsp.Add(uint64(i))
@@ -572,90 +572,35 @@ func TestIPFunctionRegisteredExecutors(t *testing.T) {
 	})
 }
 
-func TestIPFunctionsSelectionMasksInvalidRows(t *testing.T) {
+func TestInetNtoaPreparedParameterTypes(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	selected := &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true}}
-
-	tests := []struct {
-		name   string
-		input  FunctionTestInput
-		result FunctionTestResult
-		fn     executeLogicOfOverload
-	}{
-		{
-			name:   "inet_ntoa dynamic selection",
-			input:  NewFunctionTestInput(types.T_varchar.ToType(), []string{"1", "2"}, nil),
-			result: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "0.0.0.2"}, []bool{true, false}),
-			fn:     InetNtoaDynamic,
-		},
-		{
-			name:  "inet_aton",
-			input: NewFunctionTestInput(types.T_varchar.ToType(), []string{"not-an-ip", "127.0.0.1"}, nil),
-			result: NewFunctionTestResult(types.T_uint64.ToType(), false,
-				[]uint64{0, 2130706433}, []bool{true, false}),
-			fn: InetAton,
-		},
-		{
-			name:  "inet_ntoa",
-			input: NewFunctionTestInput(types.T_int64.ToType(), []int64{-1, 16909060}, nil),
-			result: NewFunctionTestResult(types.T_varchar.ToType(), false,
-				[]string{"", "1.2.3.4"}, []bool{true, false}),
-			fn: InetNtoa,
-		},
-		{
-			name:  "is_ipv4 legacy INT64 result",
-			input: NewFunctionTestInput(types.T_varchar.ToType(), []string{"127.0.0.1", "bad"}, nil),
-			result: NewFunctionTestResult(types.T_int64.ToType(), false,
-				[]int64{1, 0}, []bool{true, false}),
-			fn: IsIPv4,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			caseRun := NewFunctionTestCase(proc, []FunctionTestInput{tc.input}, tc.result, tc.fn).
-				WithSelectList(selected)
-			ok, info := caseRun.RunAndFree()
-			require.True(t, ok, info)
-		})
-	}
-}
-
-func TestInetNtoaPreparedParameterKinds(t *testing.T) {
-	proc := testutil.NewProcess(t)
+	// Prepared parameters reach execution as typed values. Typed numeric
+	// inputs use the static INET_NTOA overloads (see the typed-input test
+	// above); the dynamic overload covers BOOLEAN and an untyped NULL.
 	for _, test := range []struct {
 		name     string
-		kind     vector.PrepareParamKind
-		value    string
+		input    func() *vector.Vector
 		want     string
-		null     bool
 		wantNull bool
 	}{
-		{name: "float preserves numeric rounding", kind: vector.PrepareParamFloat, value: "1.6", want: "0.0.0.2"},
-		{name: "decimal uses decimal rounding", kind: vector.PrepareParamDecimal, value: "1.5", want: "0.0.0.2"},
-		{name: "boolean true", kind: vector.PrepareParamBoolean, value: "true", want: "0.0.0.1"},
-		{name: "integer prefix", kind: vector.PrepareParamInteger, value: "4294967295.9", want: "255.255.255.255"},
-		{name: "untyped NULL", kind: vector.PrepareParamNone, value: "", null: true, wantNull: true},
-		{name: "invalid float", kind: vector.PrepareParamFloat, value: "bad", wantNull: true},
-		{name: "invalid decimal", kind: vector.PrepareParamDecimal, value: "bad", wantNull: true},
-		{name: "decimal overflow", kind: vector.PrepareParamDecimal, value: "9223372036854775808", wantNull: true},
-		{name: "boolean false", kind: vector.PrepareParamBoolean, value: "false", want: "0.0.0.0"},
-		{name: "boolean zero", kind: vector.PrepareParamBoolean, value: "0", want: "0.0.0.0"},
-		{name: "boolean fallback", kind: vector.PrepareParamBoolean, value: "unexpected", want: "0.0.0.0"},
+		{name: "boolean true", input: func() *vector.Vector {
+			return newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{true}, nil)
+		}, want: "0.0.0.1"},
+		{name: "boolean false", input: func() *vector.Vector {
+			return newVectorByType(proc.Mp(), types.T_bool.ToType(), []bool{false}, nil)
+		}, want: "0.0.0.0"},
+		{name: "untyped NULL", input: func() *vector.Vector {
+			return vector.NewConstNull(types.T_any.ToType(), 1, proc.Mp())
+		}, wantNull: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var input *vector.Vector
-			if test.null {
-				input = vector.NewConstNull(types.T_any.ToType(), 1, proc.Mp())
-			} else {
-				input = newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{test.value}, nil)
-			}
-			input.SetPrepareParamKind(test.kind)
+			input := test.input()
 			t.Cleanup(func() { input.Free(proc.Mp()) })
 
 			result := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
 			t.Cleanup(result.Free)
 			require.NoError(t, result.PreExtendAndReset(1))
-			require.NoError(t, InetNtoaDynamic([]*vector.Vector{input}, result, proc, 1, nil))
+			require.NoError(t, InetNtoaDynamic([]*vector.Vector{input}, result, proc, 1))
 			output := result.GetResultVector()
 			got, isNull := vector.GenerateFunctionStrParameter(output).GetStrValue(0)
 			require.Equal(t, test.wantNull, isNull)
@@ -670,7 +615,7 @@ func TestInetNtoaDynamicRejectsNonNullAny(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	data, err := proc.Mp().Alloc(types.VarlenaSize, false)
 	require.NoError(t, err)
-	input := vector.NewVecWithData(types.T_any.ToType(), 1, data, nil)
+	input := vector.NewVecWithData(types.T_any.ToType(), 1, data, nil, proc.Mp())
 	input.SetClass(vector.CONSTANT)
 	defer input.Free(proc.Mp())
 
@@ -678,6 +623,6 @@ func TestInetNtoaDynamicRejectsNonNullAny(t *testing.T) {
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(1))
 	require.ErrorContains(t,
-		InetNtoaDynamic([]*vector.Vector{input}, result, proc, 1, nil),
+		InetNtoaDynamic([]*vector.Vector{input}, result, proc, 1),
 		"non-NULL ANY")
 }

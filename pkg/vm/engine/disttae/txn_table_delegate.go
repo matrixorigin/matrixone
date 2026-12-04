@@ -16,6 +16,7 @@ package disttae
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/fagongzi/goetty/v2/buf"
@@ -28,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/shard"
@@ -36,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
@@ -56,21 +59,34 @@ func newTxnTableWithItem(
 	process *process.Process,
 	eng engine.Engine,
 ) *txnTable {
+	source := item.SchemaSource()
+	var defs []engine.TableDef
+	var wire []byte
+	if !source.Valid() {
+		var err error
+		defs, err = item.BuildEngineDefs()
+		if err != nil {
+			panic(err)
+		}
+		wire = item.ConstraintBytes()
+	}
 	tbl := &txnTable{
 		db:            db,
 		accountId:     item.AccountId,
+		owner:         item.Owner,
 		tableId:       item.Id,
 		version:       item.Version,
 		tableName:     item.Name,
-		defs:          item.Defs,
-		tableDef:      item.TableDef,
+		source:        source,
+		defs:          defs,
+		tableDef:      item.ReadPlanTableDef(),
 		primaryIdx:    item.PrimaryIdx,
 		primarySeqnum: item.PrimarySeqnum,
 		relKind:       item.Kind,
 		viewdef:       item.ViewDef,
 		comment:       item.Comment,
 		createSql:     item.CreateSql,
-		constraint:    item.Constraint,
+		constraint:    wire,
 		partitioned:   item.Partitioned,
 		partition:     item.Partition,
 		extraInfo:     item.ExtraInfo,
@@ -152,6 +168,13 @@ func (tbl *txnTableDelegate) CreatedInCurrentTxn(ctx context.Context) (bool, err
 		return tbl.combined.tbl.CreatedInCurrentTxn(ctx)
 	}
 	return tbl.origin.CreatedInCurrentTxn(ctx)
+}
+
+func (tbl *txnTableDelegate) VisibleObjectCount(ctx context.Context) (int, error) {
+	if tbl.combined.is {
+		return tbl.combined.tbl.VisibleObjectCount(ctx)
+	}
+	return tbl.origin.VisibleObjectCount(ctx)
 }
 
 func (tbl *txnTableDelegate) CollectObjectList(ctx context.Context, from, to types.TS, bat *batch.Batch, mp *mpool.MPool) error {
@@ -766,6 +789,7 @@ func (tbl *txnTableDelegate) PrimaryKeysMayBeModified(
 		)
 	}
 
+	resource.LockReadPKFromContext(ctx).MarkRemotePKSubstagesUnavailable()
 	modify := false
 	keyVector := bat.GetVector(pkIndex)
 	err = tbl.forwardRead(
@@ -893,6 +917,13 @@ func (tbl *txnTableDelegate) PrimaryKeysMayBeUpserted(
 	return modify, nil
 }
 
+func (tbl *txnTableDelegate) ValidatedCatalogKind() (string, bool) {
+	if tbl.combined.is {
+		return tbl.combined.tbl.primary.ValidatedCatalogKind()
+	}
+	return tbl.origin.ValidatedCatalogKind()
+}
+
 func (tbl *txnTableDelegate) TableDefs(
 	ctx context.Context,
 ) ([]engine.TableDef, error) {
@@ -932,22 +963,24 @@ func (tbl *txnTableDelegate) GetPrimaryKeys(
 func (tbl *txnTableDelegate) Write(
 	ctx context.Context,
 	bat *batch.Batch,
+	attrs []string,
 ) error {
 	if tbl.combined.is {
-		return tbl.combined.tbl.Write(ctx, bat)
+		return tbl.combined.tbl.Write(ctx, bat, attrs)
 	}
-	return tbl.origin.Write(ctx, bat)
+	return tbl.origin.Write(ctx, bat, attrs)
 }
 
 func (tbl *txnTableDelegate) Delete(
 	ctx context.Context,
 	bat *batch.Batch,
+	attrs []string,
 	name string,
 ) error {
 	if tbl.combined.is {
-		return tbl.combined.tbl.Delete(ctx, bat, name)
+		return tbl.combined.tbl.Delete(ctx, bat, attrs, name)
 	}
-	return tbl.origin.Delete(ctx, bat, name)
+	return tbl.origin.Delete(ctx, bat, attrs, name)
 }
 
 func (tbl *txnTableDelegate) SoftDeleteObject(ctx context.Context, objID *objectio.ObjectId, isTombstone bool) error {
@@ -1000,14 +1033,8 @@ func (tbl *txnTableDelegate) UpdateConstraint(
 	return tbl.origin.UpdateConstraint(ctx, c)
 }
 
-func (tbl *txnTableDelegate) TableRenameInTxn(
-	ctx context.Context,
-	constraint [][]byte,
-) error {
-	if tbl.combined.is {
-		return tbl.combined.tbl.TableRenameInTxn(ctx, constraint)
-	}
-	return tbl.origin.TableRenameInTxn(ctx, constraint)
+func (tbl *txnTableDelegate) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return tbl.origin.RenameAsReplacement(ctx, source)
 }
 
 func (tbl *txnTableDelegate) GetTableID(
@@ -1017,6 +1044,13 @@ func (tbl *txnTableDelegate) GetTableID(
 		return tbl.combined.tbl.GetTableID(ctx)
 	}
 	return tbl.origin.GetTableID(ctx)
+}
+
+func (tbl *txnTableDelegate) GetTableIdentity() defines.TableIdentity {
+	if tbl.combined.is {
+		return tbl.combined.tbl.GetTableIdentity()
+	}
+	return tbl.origin.GetTableIdentity()
 }
 
 func (tbl *txnTableDelegate) GetTableName() string {
@@ -1042,6 +1076,10 @@ func (tbl *txnTableDelegate) TableColumns(
 		return tbl.combined.tbl.TableColumns(ctx)
 	}
 	return tbl.origin.TableColumns(ctx)
+}
+
+func (tbl *txnTableDelegate) MaxAndMinValuesUsePlannerColumns() bool {
+	return !tbl.combined.is && tbl.origin.MaxAndMinValuesUsePlannerColumns()
 }
 
 func (tbl *txnTableDelegate) MaxAndMinValues(
@@ -1268,16 +1306,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 	}
 
 	e := tbl.origin.db.getEng()
-	idx := -1
-	for i, indexID := range tbl.parent.GetExtraInfo().IndexTables {
-		if indexID == tbl.origin.tableId {
-			idx = i
-			break
-		}
+	idx := slices.Index(tbl.parent.GetExtraInfo().GetIndexTables(), tbl.origin.tableId)
+	if idx < 0 {
+		return nil, moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", tbl.origin.tableId, tbl.parent.GetTableName())
 	}
-	if idx == -1 {
-		panic("BUG: index table not found in main table")
-	}
+	parent := tbl.parent.GetTableDef(proc.Ctx)
 
 	relations := make([]engine.Relation, 0, len(metadata.Partitions))
 	for _, p := range metadata.Partitions {
@@ -1290,11 +1323,11 @@ func (tbl *txnTableDelegate) getPartitionIndexesTables(
 			return nil, err
 		}
 
-		_, _, r, err = e.GetRelationById(
-			proc.Ctx,
-			proc.GetTxnOperator(),
-			r.GetExtraInfo().IndexTables[idx],
-		)
+		id, err := partitionservice.IndexTableID(proc.Ctx, parent, r.GetTableDef(proc.Ctx), r.GetExtraInfo().GetIndexTables(), idx)
+		if err != nil {
+			return nil, err
+		}
+		_, _, r, err = e.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
 		if err != nil {
 			return nil, err
 		}
@@ -1461,6 +1494,7 @@ func (r *shardingLocalReader) Read(
 			}
 			r.iteratePhase = InRemote
 		case InRemote:
+			var decodeErr error
 			err = r.tblDelegate.forwardRead(
 				ctx,
 				shardservice.ReadNext,
@@ -1469,20 +1503,14 @@ func (r *shardingLocalReader) Read(
 					param.ReadNextParam.Columns = cols
 				},
 				func(resp []byte) {
-					isEnd = types.DecodeBool(resp)
-					if isEnd {
-						return
-					}
-					resp = resp[1:]
-					l := types.DecodeUint32(resp)
-					resp = resp[4:]
-					if err := bat.UnmarshalBinaryWithAnyMp(resp[:l], mp); err != nil {
-						panic(err)
-					}
+					isEnd, decodeErr = decodeShardingReadBatch(ctx, resp, bat, mp)
 				},
 			)
 			if err != nil {
 				return false, err
+			}
+			if decodeErr != nil {
+				return false, decodeErr
 			}
 			if isEnd {
 				r.iteratePhase = InEnd
@@ -1537,4 +1565,26 @@ func (r *shardingLocalReader) GetOrderBy() []*plan.OrderBySpec {
 }
 
 func (r *shardingLocalReader) SetFilterZM(zm objectio.ZoneMap) {
+}
+
+// decodeShardingReadBatch admits the received mutable batch before handing it
+// to the consuming scan. Read-only qualification never crosses the wire.
+func decodeShardingReadBatch(ctx context.Context, response []byte, output *batch.Batch, mp *mpool.MPool) (bool, error) {
+	if len(response) < 1 {
+		return false, moerr.NewInvalidInputNoCtx("truncated sharding read response")
+	}
+	if types.DecodeBool(response) {
+		return true, nil
+	}
+	if len(response) < 5 {
+		return false, moerr.NewInvalidInputNoCtx("truncated sharding read batch length")
+	}
+	length := uint64(types.DecodeUint32(response[1:]))
+	if length > uint64(len(response)-5) {
+		return false, moerr.NewInvalidInputNoCtx("truncated sharding read batch")
+	}
+	if err := output.UnmarshalBinaryWithAnyMp(response[5:5+int(length)], mp); err != nil {
+		return false, err
+	}
+	return false, nil
 }

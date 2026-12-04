@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -75,6 +76,59 @@ func (c *recordingPayloadClient) Append(_ context.Context, record logservice.Log
 	return uint64(len(c.records)), c.err
 }
 
+func TestAppendCancellationDuringBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &recordingPayloadClient{err: moerr.NewInternalErrorNoCtx("temporary append failure")}
+		client := &wrappedClient{wrapped: recorder, pool: &clientPool{cfg: &Config{MaxTimeout: time.Second}}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.Append(ctx, LogEntry("skip"), nil)
+			done <- err
+		}()
+		synctest.Wait()
+		require.Len(t, recorder.records, 1)
+		start := time.Now()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.Equal(t, start, time.Now(), "cancellation must interrupt the retry delay")
+		require.Len(t, recorder.records, 1)
+	})
+}
+
+func TestAppendCanceledBeforeFirstAttempt(t *testing.T) {
+	recorder := &recordingPayloadClient{}
+	client := &wrappedClient{wrapped: recorder, pool: &clientPool{cfg: &Config{MaxTimeout: time.Second}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	psn, err := client.Append(ctx, LogEntry("skip"), nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, psn)
+	require.Empty(t, recorder.records)
+}
+
+type failFirstAppendClient struct{ recordingPayloadClient }
+
+func (c *failFirstAppendClient) Append(ctx context.Context, record logservice.LogRecord) (uint64, error) {
+	psn, err := c.recordingPayloadClient.Append(ctx, record)
+	if len(c.records) == 1 {
+		return 0, moerr.NewInternalErrorNoCtx("temporary append failure")
+	}
+	return psn, err
+}
+
+func TestAppendRetriesWithLiveParent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &failFirstAppendClient{}
+		client := &wrappedClient{wrapped: recorder, pool: &clientPool{cfg: &Config{MaxTimeout: time.Second}}}
+		psn, err := client.Append(context.Background(), LogEntry("skip"), nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), psn)
+		require.Len(t, recorder.records, 2)
+	})
+}
+
 func TestClientPayloadAllocatedOnlyForAppend(t *testing.T) {
 	backend := NewMockBackend()
 	pool := newClientPool(&Config{
@@ -110,9 +164,7 @@ func TestClientPayloadAllocatedOnlyForAppend(t *testing.T) {
 	c, err = pool.Get()
 	require.NoError(t, err)
 	recorder.err = context.Canceled
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = c.Append(ctx, LogEntry("cancel"), nil)
+	_, err = c.Append(context.Background(), LogEntry("cancel"), nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []byte("cancel"), recorder.records[len(recorder.records)-1].Payload())
 	recorder.err = nil
@@ -294,6 +346,106 @@ func TestGetOnFlyClosesCreatedClientWhenPoolClosesConcurrently(t *testing.T) {
 		t.Fatal("GetOnFly did not return after the pool was closed")
 	}
 	require.Equal(t, int32(1), closed.Load())
+}
+
+func TestGetOnFlyContextCancelsClientCreationRetry(t *testing.T) {
+	backend := NewMockBackend()
+	var fail atomic.Bool
+	var attempts atomic.Int32
+	started := make(chan struct{})
+	cfg := NewConfig("", WithConfigOptMaxClient(1),
+		WithConfigOptClientFactory(func() (logservice.Client, error) {
+			if fail.Load() {
+				if attempts.Add(1) == 1 {
+					close(started)
+				}
+				return nil, moerr.NewInternalErrorNoCtx("client unavailable")
+			}
+			return newMockBackendClient(backend), nil
+		}))
+	cfg.ClientRetryInterval = 2 * time.Second
+	pool := newClientPool(&cfg)
+	defer pool.Close()
+	fail.Store(true)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.GetOnFlyContext(ctx)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("client creation retry did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("client creation retry ignored cancellation")
+	}
+	require.EqualValues(t, 1, attempts.Load())
+}
+
+func TestGetOnFlyContextCancelsInFlightFactory(t *testing.T) {
+	backend := NewMockBackend()
+	started := make(chan struct{})
+	cfg := NewConfig("", WithConfigOptMaxClient(1),
+		WithConfigOptClientFactory(func() (logservice.Client, error) {
+			return newMockBackendClient(backend), nil
+		}),
+		WithConfigOptContextClientFactory(func(ctx context.Context) (logservice.Client, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}))
+	pool := newClientPool(&cfg)
+	defer pool.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.GetOnFlyContext(ctx)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("context-aware client factory did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("client factory ignored cancellation")
+	}
+}
+
+func TestGetContextStopsWaitingForPoolOnCancellation(t *testing.T) {
+	backend := NewMockBackend()
+	cfg := NewConfig("", WithConfigOptMaxClient(1), WithConfigMockClient(backend))
+	pool := newClientPool(&cfg)
+	defer pool.Close()
+	checkedOut, err := pool.Get()
+	require.NoError(t, err)
+	defer checkedOut.Putback()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.GetContext(ctx)
+		result <- err
+	}()
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("pool checkout ignored caller cancellation")
+	}
 }
 
 type closeCountingClient struct {

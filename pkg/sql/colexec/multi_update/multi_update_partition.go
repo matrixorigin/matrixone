@@ -16,9 +16,12 @@ package multi_update
 
 import (
 	"bytes"
+	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/partitionprune"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -43,9 +46,13 @@ type partitionUpdateTarget struct {
 	contexts         []*MultiUpdateCtx
 	tableID          uint64
 	meta             partition.PartitionMetadata
-	mainIndexes      []uint64
-	partitionIndexes map[uint64][]engine.Relation
+	main             engine.Relation
+	partitionIndexes map[partitionIndexKey]engine.Relation
 	writerIDs        map[uint64]uint64
+}
+
+type partitionIndexKey struct {
+	partitionID, logicalIndexID uint64
 }
 
 func NewPartitionMultiUpdate(
@@ -120,9 +127,9 @@ func (op *PartitionMultiUpdate) Prepare(
 		if err != nil {
 			return err
 		}
-		if len(r.GetExtraInfo().IndexTables) > 0 {
-			target.mainIndexes = r.GetExtraInfo().IndexTables
-			target.partitionIndexes = make(map[uint64][]engine.Relation, len(target.meta.Partitions))
+		target.main = r
+		if len(r.GetExtraInfo().GetIndexTables()) > 0 {
+			target.partitionIndexes = make(map[partitionIndexKey]engine.Relation)
 		}
 	}
 
@@ -507,6 +514,7 @@ func (op *PartitionMultiUpdate) Free(
 	pipelineFailed bool,
 	err error,
 ) {
+	op.cancelPendingWriters()
 	op.raw.Free(proc, pipelineFailed, err)
 	op.freePartitionWriters(proc)
 }
@@ -520,6 +528,7 @@ func (op *PartitionMultiUpdate) Reset(
 	pipelineFailed bool,
 	err error,
 ) {
+	op.cancelPendingWriters()
 	op.raw.MultiUpdateCtx = op.rawContexts
 	op.raw.Reset(proc, pipelineFailed, err)
 	op.raw.resetMultiUpdateCtxs()
@@ -529,6 +538,18 @@ func (op *PartitionMultiUpdate) Reset(
 		clear(target.writerIDs)
 	}
 	op.nextWriterID = 0
+}
+
+// A partition and the raw operator can share one sink pool. Cancel every
+// writer before Free or Reset waits for any one partition to drain.
+func (op *PartitionMultiUpdate) cancelPendingWriters() {
+	op.raw.ctr.s3Writer.cancelPending()
+	for _, writer := range op.writers {
+		writer.cancelPending()
+	}
+	for _, writer := range op.freeWriters {
+		writer.cancelPending()
+	}
 }
 
 func (op *PartitionMultiUpdate) freePartitionWriters(proc *process.Process) {
@@ -563,32 +584,24 @@ func (op *PartitionMultiUpdate) getPartitionIndex(
 	partitionID uint64,
 	partitionRel engine.Relation,
 ) (engine.Relation, error) {
-	for i, id := range target.mainIndexes {
-		if id == tableID {
-			indexes, ok := target.partitionIndexes[partitionID]
-			if ok {
-				return indexes[i], nil
-			}
-
-			relations := make([]engine.Relation, 0, len(target.meta.Partitions))
-			for _, index := range partitionRel.GetExtraInfo().IndexTables {
-				_, _, rel, err := op.raw.Engine.GetRelationById(
-					proc.Ctx,
-					proc.GetTxnOperator(),
-					index,
-				)
-				if err != nil {
-					return nil, err
-				}
-				relations = append(relations, rel)
-			}
-			target.partitionIndexes[partitionID] = relations
-
-			return relations[i], nil
-		}
+	key := partitionIndexKey{partitionID: partitionID, logicalIndexID: tableID}
+	if rel := target.partitionIndexes[key]; rel != nil {
+		return rel, nil
 	}
-
-	panic("BUG")
+	slot := slices.Index(target.main.GetExtraInfo().GetIndexTables(), tableID)
+	if slot < 0 {
+		return nil, moerr.NewInternalErrorf(proc.Ctx, "index relation %d is missing from parent %q", tableID, target.meta.TableName)
+	}
+	id, err := partitionservice.IndexTableID(proc.Ctx, target.main.GetTableDef(proc.Ctx),
+		partitionRel.GetTableDef(proc.Ctx), partitionRel.GetExtraInfo().GetIndexTables(), slot)
+	if err != nil {
+		return nil, err
+	}
+	_, _, rel, err := op.raw.Engine.GetRelationById(proc.Ctx, proc.GetTxnOperator(), id)
+	if err == nil {
+		target.partitionIndexes[key] = rel
+	}
+	return rel, err
 }
 
 func (op *PartitionMultiUpdate) getS3Writer(

@@ -16,6 +16,7 @@ package lockservice
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
@@ -36,7 +38,6 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
-	"github.com/matrixorigin/matrixone/pkg/util/list"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"go.uber.org/zap"
@@ -46,6 +47,22 @@ import (
 func WithWait(wait func(context.Context) error) Option {
 	return func(s *service) {
 		s.option.wait = wait
+	}
+}
+
+// A catalog name ledger can hold the built-in schema even with small user
+// budgets. 1024 key references occupy 24 KiB on 64-bit systems.
+const minCatalogNameKeys = 1024
+
+// WithCatalogNameTables reserves bounded ledger capacity for the database and
+// relation names shared by catalog DDL, metadata readers and startup.
+func WithCatalogNameTables(databases, relations uint64) Option {
+	return func(s *service) {
+		if len(s.fsp.slices) > sizeClass(minCatalogNameKeys) {
+			return
+		}
+		pool := newFixedSlicePool(minCatalogNameKeys)
+		s.fsp.tablePools = map[uint64]*fixedSlicePool{databases: pool, relations: pool}
 	}
 }
 
@@ -101,7 +118,7 @@ type service struct {
 		txnClosures        uint64
 		drainSnapshotReady bool
 		groupTables        [][]pb.LockTable
-		lockTableRef       map[uint32]map[uint64]uint64
+		lockTableRef       map[uint32]refs.KeyedCount[uint64]
 		// remoteBindRefs is a source-local index of exact remote binds that a
 		// transaction may still depend on. A bind enters before its first remote
 		// Lock RPC and leaves only after transaction cleanup succeeds. Route-cache
@@ -128,7 +145,7 @@ type service struct {
 
 type txnClosureAdmission struct {
 	token         chan struct{}
-	refs          int
+	refs          refs.LockedCount
 	txnID         []byte
 	hash          uint64
 	collisionNext *txnClosureAdmission
@@ -220,7 +237,7 @@ func (s *service) refTxnClosureAdmission(txnID []byte) *txnClosureAdmission {
 		entry.collisionNext = shard.entries[hash]
 		shard.entries[hash] = entry
 	}
-	entry.refs++
+	entry.refs.Retain()
 	return entry
 }
 
@@ -239,8 +256,7 @@ func (s *service) unrefTxnClosureAdmission(
 	if current == nil || entry.refs <= 0 {
 		panic("BUG: invalid transaction closure admission reference")
 	}
-	entry.refs--
-	if entry.refs == 0 {
+	if entry.refs.Release() {
 		if previous == nil {
 			if entry.collisionNext == nil {
 				delete(shard.entries, entry.hash)
@@ -364,7 +380,7 @@ type remoteBindKey struct {
 
 type remoteBindRef struct {
 	bind        pb.LockTable
-	refs        uint64
+	refs        refs.LockedCount
 	invalidated bool
 }
 
@@ -422,7 +438,7 @@ func NewLockService(
 
 	s.tableGroups = &lockTableHolders{service: s.serviceID, logger: s.logger, holders: map[uint32]*lockTableHolder{}}
 	s.mu.allocating = make(map[uint32]map[uint64]chan struct{})
-	s.mu.lockTableRef = make(map[uint32]map[uint64]uint64)
+	s.mu.lockTableRef = make(map[uint32]refs.KeyedCount[uint64])
 	s.mu.remoteBindRefs = make(map[remoteBindKey]remoteBindRef)
 	s.deadlockDetector = newDeadlockDetector(
 		s.logger,
@@ -1585,7 +1601,7 @@ func (s *service) acquireRemoteBindRefLocked(key remoteBindKey, bind pb.LockTabl
 	if ref.refs == 0 {
 		ref.bind = bind
 	}
-	ref.refs++
+	ref.refs.Retain()
 	s.mu.remoteBindRefs[key] = ref
 	return true
 }
@@ -1597,7 +1613,7 @@ func (s *service) releaseRemoteBindRefLocked(bind pb.LockTable) {
 		return
 	}
 	if ref.refs > 1 {
-		ref.refs--
+		ref.refs.Release()
 		s.mu.remoteBindRefs[key] = ref
 		return
 	}
@@ -1660,11 +1676,9 @@ func (s *service) releaseBindRefLocked(
 	if _, ok := s.mu.lockTableRef[group][table]; !ok {
 		return
 	}
-	s.mu.lockTableRef[group][table]--
-	if s.mu.lockTableRef[group][table] != 0 {
+	if !s.mu.lockTableRef[group].Release(table) {
 		return
 	}
-	delete(s.mu.lockTableRef[group], table)
 	if addMovable {
 		s.mu.groupTables = append(s.mu.groupTables, []pb.LockTable{bind})
 	}
@@ -1713,9 +1727,9 @@ func (s *service) incRef(group uint32, table uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.mu.lockTableRef[group]; !ok {
-		s.mu.lockTableRef[group] = make(map[uint64]uint64)
+		s.mu.lockTableRef[group] = make(refs.KeyedCount[uint64])
 	}
-	s.mu.lockTableRef[group][table]++
+	s.mu.lockTableRef[group].Retain(table)
 }
 
 func (s *service) canLockOnServiceStatusLocked(
@@ -1796,7 +1810,7 @@ func (s *service) beginLockAdmission(
 		}
 		admission.reservedBind = l.getBind()
 		admission.reserved = true
-		s.mu.lockTableRef[opts.Group][tableID]++
+		s.mu.lockTableRef[opts.Group].Retain(tableID)
 	}
 	s.mu.lockAdmissions++
 	s.mu.Unlock()
@@ -2735,7 +2749,6 @@ func (s *service) createLockTableByBind(bind pb.LockTable) lockTable {
 	if bind.ServiceID == s.serviceID {
 		return newLocalLockTable(
 			bind,
-			s.fsp,
 			s.events,
 			s.clock,
 			s.activeTxnHolder,
@@ -2915,11 +2928,11 @@ type mapBasedTxnHolder struct {
 	mu             struct {
 		sync.RWMutex
 		// remoteServices known remote service
-		remoteServices map[string]*list.Element[remote]
+		remoteServices map[string]*list.Element // Value is *remote
 		// remoteLockBinds records the last heartbeat seen for a specific remote service + bind.
 		remoteLockBinds map[string]time.Time
 		// head(oldest) -> tail (newest)
-		dequeue list.Deque[remote]
+		dequeue *list.List // of *remote
 	}
 }
 
@@ -2941,9 +2954,9 @@ func newMapBasedTxnHandler(
 	for i := range h.activeTxns {
 		h.activeTxns[i].txns = make(map[string]activeTxnEntry, 64)
 	}
-	h.mu.remoteServices = make(map[string]*list.Element[remote])
+	h.mu.remoteServices = make(map[string]*list.Element)
 	h.mu.remoteLockBinds = make(map[string]time.Time)
-	h.mu.dequeue = list.New[remote]()
+	h.mu.dequeue = list.New()
 	return h
 }
 
@@ -3033,7 +3046,7 @@ func (h *mapBasedTxnHolder) getActiveTxnInternal(
 	if remoteService != "" {
 		h.mu.Lock()
 		if _, ok := h.mu.remoteServices[remoteService]; !ok {
-			h.mu.remoteServices[remoteService] = h.mu.dequeue.PushBack(remote{
+			h.mu.remoteServices[remoteService] = h.mu.dequeue.PushBack(&remote{
 				id:   remoteService,
 				time: time.Now(),
 			})
@@ -3192,7 +3205,7 @@ func (h *mapBasedTxnHolder) keepRemoteActiveTxn(remoteService string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if e, ok := h.mu.remoteServices[remoteService]; ok {
-		e.Value.time = time.Now()
+		e.Value.(*remote).time = time.Now()
 		h.mu.dequeue.MoveToBack(e)
 	}
 }
@@ -3239,14 +3252,13 @@ func (h *mapBasedTxnHolder) getTimeoutRemoveTxn(
 			delete(h.mu.remoteLockBinds, key)
 		}
 	}
-	h.mu.dequeue.Iter(0, func(r remote) bool {
-		v := now.Sub(r.time)
-		if v < maxKeepInterval {
-			return false
+	for e := h.mu.dequeue.Front(); e != nil; e = e.Next() {
+		r := e.Value.(*remote)
+		if now.Sub(r.time) < maxKeepInterval {
+			break
 		}
 		timeoutServices[r.id] = struct{}{}
-		return true
-	})
+	}
 	h.mu.Unlock()
 
 	var cannotCommit []pb.OrphanTxn
@@ -3461,9 +3473,8 @@ func (m *lockTableHolders) set(group uint32, id uint64, new lockTable) lockTable
 	if result.changed {
 		m.version.Add(1)
 	}
-	// Closing can synchronously publish into the bounded waiter-event queue.
-	// The holder mutation and version publication must therefore complete
-	// before lifecycle callbacks run and potentially re-enter table lookup.
+	// Publish the holder update before closing the old table. Its
+	// notifications can resume callbacks that look up the current binding.
 	if result.toClose != nil {
 		result.toClose.close(closeReasonBindChanged)
 	}
@@ -3559,9 +3570,8 @@ func (m *lockTableHolders) detachWithFilter(
 }
 
 func closeLockTables(removed []lockTable, reason closeReason) {
-	// No holder lock is retained across table.close. An event consumer may
-	// need the same holder to finish the callback that frees event-queue
-	// capacity.
+	// Close outside the holder lock so waiter callbacks can look up the
+	// current table.
 	for _, table := range removed {
 		table.close(reason)
 	}

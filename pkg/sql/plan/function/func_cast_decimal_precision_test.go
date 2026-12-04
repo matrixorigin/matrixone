@@ -520,7 +520,7 @@ func TestDecimalWideningConstBatch(t *testing.T) {
 			source := vector.GenerateFunctionFixedTypeParameter[types.Decimal64](input)
 			for _, size := range []int{0, 3, 0} {
 				require.NoError(t, result.PreExtendAndReset(size))
-				err = decimal64ToDecimal128Array(source, result, size, nil)
+				err = decimal64ToDecimal128Array(source, result, size)
 				if size > 0 && tc.wantErr {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 					require.ErrorContains(t, err, "Decimal128(10,2)")
@@ -770,7 +770,7 @@ func TestDecimalCastParameterRebinding(t *testing.T) {
 					replacement, err = vector.NewConstFixed(typ, types.Decimal128{B0_63: tc.coefficient}, length, proc.Mp())
 					require.NoError(t, err)
 				} else {
-					replacement = vector.NewVec(typ)
+					replacement = vector.NewVec(typ, proc.Mp())
 				}
 				previous := fc.parameters[0]
 				fc.parameters[0] = replacement

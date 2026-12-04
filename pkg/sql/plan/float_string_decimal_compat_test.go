@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"testing"
 
@@ -27,6 +26,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,8 +64,8 @@ func TestLegacyFloatAndDecimalPrecisionCatalogComposition(t *testing.T) {
 				t.Cleanup(executor.Free)
 				input := batch.NewWithSize(2)
 				t.Cleanup(func() { input.Clean(proc.Mp()) })
-				input.Vecs[0] = vector.NewVec(types.New(types.T_decimal64, 15, 2))
-				input.Vecs[1] = vector.NewVec(types.T_float64.ToType())
+				input.Vecs[0] = vector.NewVec(types.New(types.T_decimal64, 15, 2), proc.Mp())
+				input.Vecs[1] = vector.NewVec(types.T_float64.ToType(), proc.Mp())
 				require.NoError(t, vector.AppendFixed(input.Vecs[0], types.Decimal64(125), false, proc.Mp()))
 				require.NoError(t, vector.AppendFixed(input.Vecs[1], -1.2345678901234567e-15, false, proc.Mp()))
 				input.SetRowCount(1)
@@ -153,8 +153,8 @@ func TestLegacyFloatAndIntegerDecimalCatalogComposition(t *testing.T) {
 			defer exec.Free()
 			input := batch.NewWithSize(2)
 			defer input.Clean(proc.Mp())
-			input.Vecs[0] = vector.NewVec(types.T_float64.ToType())
-			input.Vecs[1] = vector.NewVec(types.T_uint64.ToType())
+			input.Vecs[0] = vector.NewVec(types.T_float64.ToType(), proc.Mp())
+			input.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), proc.Mp())
 			require.NoError(t, vector.AppendFixed(input.Vecs[0], -1.2345678901234567e-15, false, proc.Mp()))
 			require.NoError(t, vector.AppendFixed(input.Vecs[1], uint64(1000000000000000000), false, proc.Mp()))
 			input.SetRowCount(1)

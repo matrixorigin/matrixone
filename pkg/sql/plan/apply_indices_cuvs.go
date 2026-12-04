@@ -54,7 +54,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	// Any scan filter prunes candidates after the search, so execution
 	// over-fetches the candidate budget from k (#26869).
-	hasScanFilters := len(scanNode.FilterList) > 0
+	hasScanFilters := hasFilterBesidesNotNull(scanNode, s.partPos)
 
 	// Filters that reference only INCLUDE columns or the primary key are
 	// serialized to JSON and applied by the search on the device; the rest
@@ -83,7 +83,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 	// Distance range predicates move to the search node below and never reach the
 	// membership producer.
 	usePreFilter := builder.cuvsUsesPreFilter(vecCtx,
-		hasNonDistFnFilter(residualFilters, s.partPos, s.origFuncName, s.vecLitArg))
+		hasNonDistFnFilter(residualFilters, scanNode.BindingTags[0], s.partPos, s.origFuncName, s.vecLitArg))
 	if usePreFilter && (vecCtx.providerNodeID >= 0 || vecCtx.hasMembership && !builder.membershipJoinBuildable(vecCtx) ||
 		!builder.vectorPreFilterReplaySafe(vecCtx)) {
 		// A per-row query vector receives no membership runtime filter, a membership
@@ -101,7 +101,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	// mode=iterative widens the search only when the search evaluates every filter,
 	// itself or through membership: a residual filter drops rows the search cannot count.
-	iterative := vectorRankMode(vecCtx) == "iterative" && (len(scanNode.FilterList) == 0 || usePreFilter)
+	iterative := vectorRankMode(vecCtx) == "iterative" && (!hasFilterBesidesNotNull(scanNode, s.partPos) || usePreFilter)
 	algoOptions, err := s.algoOptions(predsJSON, iterative)
 	if err != nil {
 		return 0, err
@@ -162,10 +162,8 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 
 	// SELECT-side `origFuncName(col, vec)` calls read the score column.
 	scanTag := scanNode.BindingTags[0]
-	if projNode != nil {
-		replaceDistFnExprsWithScoreCol(projNode.ProjectList, scanTag,
-			s.partPos, s.origFuncName, s.vecLitArg, searchTag, scoreColType)
-	}
+	replaceProjectDistFnsWithScoreCol(projNode, childNode, scanTag,
+		s.partPos, s.origFuncName, s.vecLitArg, searchTag, scoreColType)
 	if childNode != nil {
 		replaceDistFnExprsWithScoreCol(childNode.ProjectList, scanTag,
 			s.partPos, s.origFuncName, s.vecLitArg, searchTag, scoreColType)
@@ -221,7 +219,7 @@ func (builder *QueryBuilder) applyCuvsIndexSearchScan(nodeID int32, vecCtx *vect
 			searchNode.RuntimeFilterProbeList = nil
 			searchNode.Stats.ForceOneCN = false
 			searchNode.IndexSearchScan.PostFilterOverFetch = hasScanFilters
-			if iterative && len(scanNode.FilterList) > 0 {
+			if iterative && hasFilterBesidesNotNull(scanNode, s.partPos) {
 				if searchNode.IndexSearchScan.AlgoOptions, err = s.algoOptions(predsJSON, false); err != nil {
 					return 0, err
 				}

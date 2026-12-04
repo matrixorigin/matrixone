@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -32,7 +31,6 @@ import (
 	"github.com/parquet-go/parquet-go"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -76,6 +74,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
@@ -485,8 +484,21 @@ func TestCompileOrderByLimitOffsetUsesTopCandidateBudget(t *testing.T) {
 			expectResidentGather: true,
 		},
 		{
+			name:                 "derived candidate prefix",
+			sql:                  "select * from (select n_regionkey from nation order by n_regionkey) d limit 5 offset 2",
+			candidateLimit:       7,
+			offset:               2,
+			expectResidentGather: true,
+		},
+		{
 			name:           "candidate prefix above resident threshold",
 			sql:            "select n_regionkey from nation order by n_regionkey limit 8193 offset 8192",
+			candidateLimit: mergeTopResidentPlanThreshold + 1,
+			offset:         8192,
+		},
+		{
+			name:           "derived candidate prefix above resident threshold",
+			sql:            "select * from (select n_regionkey from nation order by n_regionkey) d limit 8193 offset 8192",
 			candidateLimit: mergeTopResidentPlanThreshold + 1,
 			offset:         8192,
 		},
@@ -646,6 +658,40 @@ func TestScopeRunAppliesScanReadPolicy(t *testing.T) {
 	}
 }
 
+func TestScopeSmallExtentReadsOnlyForTPLockingSelect(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		execType plan2.ExecType
+		stmt     plan.Query_StatementType
+		lock     bool
+		want     bool
+	}{
+		{"TP locking select", plan2.ExecTypeTP, plan.Query_SELECT, true, true},
+		{"TP plain select", plan2.ExecTypeTP, plan.Query_SELECT, false, false},
+		{"AP locking select", plan2.ExecTypeAP_ONECN, plan.Query_SELECT, true, false},
+		{"TP DML", plan2.ExecTypeTP, plan.Query_UPDATE, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.BuildPipelineContext(t.Context())
+			c := &Compile{proc: proc, execType: tc.execType}
+			q := &plan.Query{StmtType: tc.stmt}
+			if tc.lock {
+				q.Nodes = []*plan.Node{{NodeType: plan.Node_LOCK_OP}}
+			}
+			require.NoError(t, c.validateLockPlan(&plan.Plan{Plan: &plan.Plan_Query{Query: q}}))
+			scan := table_scan.NewArgument()
+			scan.PreferSmallExtentReads = !tc.want
+			reader := &mockReaderForParallelOrderBy{onRead: func() {
+				require.Equal(t, tc.want, scan.PreferSmallExtentReads)
+			}}
+			scope := &Scope{Proc: proc, RootOp: scan, DataSource: &Source{R: reader}}
+			require.NoError(t, scope.Run(c))
+			require.Len(t, reader.readPolicies, 1)
+		})
+	}
+}
+
 func TestPreparedScopeRunReleasesBuiltReader(t *testing.T) {
 	for _, parallel := range []bool{false, true} {
 		name := "direct"
@@ -773,7 +819,6 @@ func generateScopeCases(t *testing.T, testCases []string) []*Scope {
 	// getScope method generate and return the scope of a SQL string.
 	getScope := func(t1 *testing.T, sql string) *Scope {
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 		ctrl := gomock.NewController(t)
 		txnCli, txnOp := newTestTxnClientAndOp(ctrl)
 		proc.Base.TxnClient = txnCli
@@ -789,7 +834,7 @@ func generateScopeCases(t *testing.T, testCases []string) []*Scope {
 		ctx := compilerCtx.GetContext()
 		stmts, err := mysql.Parse(ctx, sql, 1)
 		require.NoError(t1, err)
-		qry, err := opt.Optimize(stmts[0], false)
+		qry, err := opt.Optimize(stmts[0], false, nil)
 		require.NoError(t1, err)
 		proc.Ctx = ctx
 		proc.ReplaceTopCtx(ctx)
@@ -1815,7 +1860,10 @@ func TestCompileExternScanParquetLoadDefaultFanoutContextCancellationTerminatesA
 	testCompile.affectRows = &atomic.Uint64{}
 
 	runDone := make(chan error, 1)
-	go func() { runDone <- testCompile.runOnce() }()
+	go func() {
+		_, err := testCompile.runOnce()
+		runDone <- err
+	}()
 	for range scopes {
 		select {
 		case <-started:
@@ -3416,7 +3464,7 @@ func TestWaitForRuntimeFiltersPreservesUniqueJoinKeyPayloadForVectorScan(t *test
 			RuntimeFilterSpecs: []*plan.RuntimeFilterSpec{spec},
 		},
 	}
-	keys := vector.NewVec(types.T_int64.ToType())
+	keys := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	defer keys.Free(proc.Mp())
 	require.NoError(t, vector.AppendFixed(keys, int64(7), false, proc.Mp()))
 	payload, err := keys.MarshalBinary()
@@ -3479,7 +3527,7 @@ func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 		{"corrupt", types.T_int64, false, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			v := vector.NewVec(tc.oid.ToType())
+			v := vector.NewVec(tc.oid.ToType(), proc.Mp())
 			defer v.Free(proc.Mp())
 			if tc.oid == types.T_int64 {
 				require.NoError(t, vector.AppendFixed(v, int64(9), tc.null, proc.Mp()))
@@ -3515,7 +3563,7 @@ func TestRequiredVectorDomainRejectsMalformedPayload(t *testing.T) {
 
 func TestRequiredVectorDomainAcceptsNormalizedCharMembership(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	keys := vector.NewVec(types.T_varchar.ToType())
+	keys := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 	defer keys.Free(proc.Mp())
 	require.NoError(t, vector.AppendBytes(keys, []byte("c1      "), false, proc.Mp()))
 	data, err := keys.MarshalBinary()

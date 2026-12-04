@@ -49,7 +49,7 @@ type issue25590WorkspaceStub struct {
 }
 
 func (s *issue25590WorkspaceStub) SinkerCapacityOption() ioutil.SinkerOption {
-	return ioutil.WithUncommittedCapacityHook(
+	hook := ioutil.WithUncommittedCapacityHook(
 		ioutil.UncommittedCapacityHook(func(name string) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -59,6 +59,10 @@ func (s *issue25590WorkspaceStub) SinkerCapacityOption() ioutil.SinkerOption {
 			}
 			return nil
 		}))
+	return func(sinker *ioutil.Sinker) {
+		hook(sinker)
+		ioutil.WithWorkspaceOwnedCleanup()(sinker)
+	}
 }
 
 func (s *issue25590WorkspaceStub) RetainUnrecordedS3Objects(
@@ -165,7 +169,6 @@ func TestS3WriterDelegateTombstoneWriterBindsAndRetains(t *testing.T) {
 		types.NewRowid(&blkid, 1),
 	}
 	delBat := batch.NewWithSize(2)
-	delBat.SetAttributes([]string{"a", "pk"})
 	delBat.Vecs[0] = testutil.MakeRowIdVector(rows, nil, proc.Mp())
 	delBat.Vecs[1] = testutil.MakeInt64Vector([]int64{1, 2}, nil, proc.Mp())
 	delBat.SetRowCount(2)

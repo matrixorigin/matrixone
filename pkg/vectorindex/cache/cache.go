@@ -216,6 +216,9 @@ type VectorIndexSearchIf interface {
 	Destroy()
 }
 
+// ReasonGenerationChanged is the eviction reason of an index a newer generation replaced.
+const ReasonGenerationChanged = "generation_changed"
+
 // cacheInvalidationAware is an optional lifecycle hook. It is intentionally
 // not part of VectorIndexSearchIf so existing vector algorithms keep their
 // contract unchanged; FULLTEXT2 uses it to classify the next load miss.
@@ -408,11 +411,15 @@ func (s *VectorIndexSearch) Destroy() {
 	s.DestroyWithReason("")
 }
 
+// notifyCacheInvalidated passes reason to the algorithm's optional hook, at most once per
+// wrapper. Every teardown calls it before Algo.Destroy, with "" when it has no reason, so a
+// notification from a losing eviction claimant either completes before that Destroy or is
+// skipped.
 func (s *VectorIndexSearch) notifyCacheInvalidated(reason string) {
-	if reason == "" {
-		return
-	}
 	s.invalidationOnce.Do(func() {
+		if reason == "" {
+			return
+		}
 		if aware, ok := s.Algo.(cacheInvalidationAware); ok {
 			aware.OnCacheInvalidated(reason)
 		}
@@ -463,13 +470,16 @@ func (s *VectorIndexSearch) DestroyWithReason(reason string) {
 // removed that exact entry from the map. It deliberately skips the optional
 // invalidation hook: FULLTEXT2 clears reusable state in Load's error defer, and
 // invoking a key-wide hook after a replacement load starts could clear the new
-// generation. The lock still serializes destruction with waiters/searchers.
+// generation. It still consumes the hook's once, so a concurrent eviction
+// claimant's notification cannot reach the algorithm after this Destroy. The
+// lock still serializes destruction with waiters/searchers.
 func (s *VectorIndexSearch) destroyFailedLoad() {
 	s.Mutex.Lock()
 	defer func() {
 		s.Mutex.Unlock()
 		s.Cond.Broadcast()
 	}()
+	s.notifyCacheInvalidated("")
 	s.Algo.Destroy()
 	s.Status.Store(STATUS_DESTROYED)
 	s.markDestroyed()
@@ -602,6 +612,12 @@ func (s *VectorIndexSearch) extendForSearch() bool {
 }
 
 func (s *VectorIndexSearch) Search(sqlproc *sqlexec.SqlProcess, newalgo VectorIndexSearchIf, query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
+	return s.read(rt, func(algo VectorIndexSearchIf) (any, []float64, error) {
+		return algo.Search(sqlproc, query, rt)
+	})
+}
+
+func (s *VectorIndexSearch) read(rt vectorindex.RuntimeConfig, read func(VectorIndexSearchIf) (any, []float64, error)) (keys any, distances []float64, err error) {
 
 	preloadWaiter := s.Status.Load() == STATUS_NOT_INIT
 	if preloadWaiter {
@@ -644,7 +660,7 @@ func (s *VectorIndexSearch) Search(sqlproc *sqlexec.SqlProcess, newalgo VectorIn
 	if rt.SearchedBuildTS != nil {
 		*rt.SearchedBuildTS = s.buildTS.Load()
 	}
-	keys, distances, err = s.Algo.Search(sqlproc, query, rt)
+	keys, distances, err = read(s.Algo)
 	if rt.EmptyGeneration != nil {
 		*rt.EmptyGeneration = algoEmptyGeneration(s)
 	}
@@ -1131,7 +1147,7 @@ func (c *VectorIndexCache) HouseKeeping() {
 		}
 		reason := "ttl_expired"
 		if entry.algo.stale.Load() {
-			reason = "generation_changed"
+			reason = ReasonGenerationChanged
 		}
 		if c.evictEntry(entry.key, entry.algo, reason) {
 			logutil.Debugf("[veccache] evicted index %s from cache (reason=%s)", entry.key, reason)
@@ -1235,6 +1251,40 @@ func (c *VectorIndexCache) Destroy() {
 // Get index from cache and return VectorIndexSearchIf interface
 func (c *VectorIndexCache) Search(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf,
 	query any, rt vectorindex.RuntimeConfig) (keys any, distances []float64, err error) {
+	return c.use(sqlproc, key, newalgo, rt, func(entry *VectorIndexSearch, rt vectorindex.RuntimeConfig) (any, []float64, error) {
+		return entry.Search(sqlproc, newalgo, query, rt)
+	})
+}
+
+// Read borrows a governed generation for a read-only operation. The callback
+// must return owned results and may not retain references into the index.
+func (c *VectorIndexCache) Read(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf, read func(VectorIndexSearchIf) error) error {
+	_, _, err := c.use(sqlproc, key, newalgo, vectorindex.RuntimeConfig{}, func(entry *VectorIndexSearch, rt vectorindex.RuntimeConfig) (any, []float64, error) {
+		return entry.read(rt, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
+	})
+	return err
+}
+
+// ReadIfLoaded borrows an already loaded generation without loading on a miss.
+// Its lifetime and eviction protection are the same as Read and Search.
+func (c *VectorIndexCache) ReadIfLoaded(key string, read func(VectorIndexSearchIf) error) (bool, error) {
+	value, ok := c.IndexMap.Load(key)
+	if !ok {
+		return false, nil
+	}
+	entry := value.(*VectorIndexSearch)
+	if entry.Status.Load() != STATUS_LOADED {
+		return false, nil
+	}
+	_, _, err := entry.read(vectorindex.RuntimeConfig{}, func(algo VectorIndexSearchIf) (any, []float64, error) { return nil, nil, read(algo) })
+	if errors.Is(err, errIndexDestroyed) {
+		return false, nil
+	}
+	return true, err
+}
+
+func (c *VectorIndexCache) use(sqlproc *sqlexec.SqlProcess, key string, newalgo VectorIndexSearchIf, rt vectorindex.RuntimeConfig,
+	use func(*VectorIndexSearch, vectorindex.RuntimeConfig) (any, []float64, error)) (keys any, distances []float64, err error) {
 	var emptyGen bool
 	rt.EmptyGeneration = &emptyGen
 	for {
@@ -1314,7 +1364,7 @@ func (c *VectorIndexCache) Search(sqlproc *sqlexec.SqlProcess, key string, newal
 			}
 			c.gov().chargeAndEnforce(sqlproc, key, algo)
 		}
-		keys, distances, err = algo.Search(sqlproc, newalgo, query, rt)
+		keys, distances, err = use(algo, rt)
 		if err != nil {
 			if errors.Is(err, errIndexDestroyed) {
 				// The CACHE tore this entry down underneath us -- retry. Gated on the private

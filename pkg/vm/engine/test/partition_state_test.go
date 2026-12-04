@@ -28,23 +28,25 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 
 	pkgCatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	testutil2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	ops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/worker"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/test/testutil"
 )
@@ -74,7 +76,7 @@ func Test_Append(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	batchRows := schema.Extra.BlockMaxRows * 2 / 5
 	cnt := uint32(20)
-	bat := catalog.MockBatch(schema, int(batchRows*cnt))
+	bat := testutils.MockSchemaBatch(schema, int(batchRows*cnt))
 	defer bat.Close()
 	bats := bat.Split(20)
 
@@ -93,7 +95,7 @@ func Test_Append(t *testing.T) {
 
 	var wg sync.WaitGroup
 	now := time.Now()
-	doAppend := func(b *containers.Batch) func() {
+	doAppend := func(b *batch.BatchWithDeletes) func() {
 		return func() {
 			defer wg.Done()
 
@@ -149,7 +151,7 @@ func Test_Append(t *testing.T) {
 		assert.Equal(t, expectBlkCnt+1, blkCnt)
 	}
 
-	t.Log(taeEngine.GetDB().Catalog.SimplePPString(common.PPL1))
+	t.Log(taeEngine.GetDB().Catalog.SimplePPString(model.PPL1))
 
 	err = disttaeEngine.SubscribeTable(ctx, database.GetID(), rel.ID(), databaseName, schema.Name, false)
 	require.Nil(t, err)
@@ -210,13 +212,14 @@ func Test_Bug_CheckpointInsertObjectOverwrittenMergeDeletedObject(t *testing.T) 
 
 			rowsCnt := 40
 			{
-				dbBatch := catalog.MockBatch(schema, rowsCnt)
+				dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 				defer dbBatch.Close()
-				bat := containers.ToCNBatch(dbBatch)
+				bat := dbBatch.AsBatch()
+				batAttrs := schema.Attrs()
 				txnOp := p.StartCNTxn()
 				_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 				tH := handles[0]
-				require.Nil(t, tH.Write(p.Ctx, bat))
+				require.Nil(t, tH.Write(p.Ctx, bat, batAttrs))
 				require.Nil(t, txnOp.Commit(p.Ctx))
 			}
 			var err error
@@ -322,13 +325,14 @@ func Test_Bug_MissCleanDirtyBlockFlag(t *testing.T) {
 
 	rowsCnt := 40
 	{
-		dbBatch := catalog.MockBatch(schema, rowsCnt)
+		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
-		bat := containers.ToCNBatch(dbBatch)
+		bat := dbBatch.AsBatch()
+		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
-		require.Nil(t, tH.Write(p.Ctx, bat))
+		require.Nil(t, tH.Write(p.Ctx, bat, batAttrs))
 		require.Nil(t, txnOp.Commit(p.Ctx))
 	}
 	var err error
@@ -442,13 +446,14 @@ func Test_EmptyObjectStats(t *testing.T) {
 	rowsCnt := 40
 
 	{
-		dbBatch := catalog.MockBatch(schema, rowsCnt)
+		dbBatch := testutils.MockSchemaBatch(schema, rowsCnt)
 		defer dbBatch.Close()
-		bat := containers.ToCNBatch(dbBatch)
+		bat := dbBatch.AsBatch()
+		batAttrs := schema.Attrs()
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
-		require.Nil(t, tH.Write(p.Ctx, bat))
+		require.Nil(t, tH.Write(p.Ctx, bat, batAttrs))
 		require.Nil(t, txnOp.Commit(p.Ctx))
 	}
 
@@ -522,14 +527,14 @@ func Test_SubscribeUnsubscribeConsistency(t *testing.T) {
 
 	rowsCnt := 40
 
-	bat := catalog.MockBatch(schema, rowsCnt)
+	bat := testutils.MockSchemaBatch(schema, rowsCnt)
 	defer bat.Close()
 	bats := bat.Split(2)
 	{
 		txnOp := p.StartCNTxn()
 		_, handles := p.CreateDBAndTables(txnOp, databaseName, schema)
 		tH := handles[0]
-		require.Nil(t, tH.Write(p.Ctx, containers.ToCNBatch(bats[0])))
+		require.Nil(t, tH.Write(p.Ctx, bats[0].AsBatch(), schema.Attrs()))
 		require.Nil(t, txnOp.Commit(p.Ctx))
 		testutil2.CompactBlocks(t, accountId, taeEngine.GetDB(), databaseName, schema, false)
 	}
@@ -687,7 +692,7 @@ func Test_Bug_DupEntryWhenGCInMemTombstones(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txnop.Commit(ctx))
 
-		fmt.Println(common.MoBatchToString(res.Batches[0], 1000))
+		fmt.Println(batch.MoBatchToString(res.Batches[0], 1000))
 		require.Equal(t, res.Batches[0].RowCount(), 3)
 		require.Equal(t, 0,
 			slices.Compare(
@@ -722,7 +727,7 @@ func Test_Bug_DupEntryWhenGCInMemTombstones(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, txnop.Commit(ctx))
 
-		fmt.Println(common.MoBatchToString(res.Batches[0], 1000))
+		fmt.Println(batch.MoBatchToString(res.Batches[0], 1000))
 		require.Equal(t, res.Batches[0].RowCount(), 4)
 		require.Equal(t, 0,
 			slices.Compare(
@@ -753,7 +758,7 @@ func TestConsumeCheckpointEntry(t *testing.T) {
 	}()
 	schema := catalog.MockSchemaAll(20, 0)
 	schema.Name = tableName
-	bat := catalog.MockBatch(schema, 10)
+	bat := testutils.MockSchemaBatch(schema, 10)
 
 	ctx, cancel = context.WithTimeout(ctx, time.Minute*5)
 	defer cancel()
@@ -773,7 +778,7 @@ func TestConsumeCheckpointEntry(t *testing.T) {
 	err = disttaeEngine.SubscribeTable(ctx, id.DbID, id.TableID, databaseName, tableName, false)
 	require.Nil(t, err)
 	t.Log(taeHandler.GetDB().Catalog.SimplePPString(3))
-	mp := common.DebugAllocator
+	mp := engine.DebugAllocator
 	partitionState := disttaeEngine.Engine.GetOrCreateLatestPart(nil, 0, id.DbID, id.TableID).Snapshot().Copy()
 
 	taeHandler.GetDB().ForceCheckpoint(ctx, taeHandler.GetDB().TxnMgr.Now())

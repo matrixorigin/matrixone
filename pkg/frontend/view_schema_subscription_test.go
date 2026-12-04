@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -29,6 +28,7 @@ import (
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +41,7 @@ func (c *viewSchemaPublishedRootFixture) ResolveViewSchemaRoot(database, name st
 	if database != "sub" || c.GetQueryingSubscription() != nil {
 		return nil, nil, fmt.Errorf("entry root must resolve subscriber alias without inherited subscription")
 	}
-	obj, def, err := c.viewSchemaCompilerContext.Resolve("pub", name, snapshot)
+	obj, def, err := c.viewSchemaCompilerContext.Resolve("pub", name, snapshot, nil)
 	if err == nil && obj != nil {
 		obj = plan.DeepCopyObjectRef(obj)
 		obj.PubInfo = &pb.PubInfo{TenantId: 23}

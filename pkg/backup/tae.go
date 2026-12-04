@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,19 +31,20 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -58,11 +58,23 @@ const (
 	backupProtectionRemoveCmd = "remove_checker.backup."
 )
 
-func getFileNames(ctx context.Context, retBytes [][][]byte) ([]string, error) {
-	var err error
-	cr := ctl.Result{}
-	err = json.Unmarshal(retBytes[0][0], &cr)
+// getBackupFileNames decodes the control result while its vector still owns the bytes.
+func getBackupFileNames(ctx context.Context, exec executor.SQLExecutor, opts executor.Options) ([]string, error) {
+	res, err := exec.Exec(ctx, "select mo_ctl('dn','Backup','')", opts)
 	if err != nil {
+		return nil, err
+	}
+	defer res.Close()
+
+	if len(res.Batches) == 0 || res.Batches[0].RowCount() == 0 || len(res.Batches[0].Vecs) == 0 {
+		return nil, moerr.NewInternalError(ctx, "empty backup control result")
+	}
+	payload, err := res.Batches[0].Vecs[0].GetBytesAtChecked(0)
+	if err != nil {
+		return nil, err
+	}
+	var cr ctl.Result
+	if err := json.Unmarshal(payload, &cr); err != nil {
 		return nil, err
 	}
 	rsSlice, ok := cr.Data.([]interface{})
@@ -83,7 +95,7 @@ func getFileNames(ctx context.Context, retBytes [][][]byte) ([]string, error) {
 			fileName = append(fileName, x)
 		}
 	}
-	return fileName, err
+	return fileName, nil
 }
 
 func BackupData(
@@ -100,20 +112,7 @@ func BackupData(
 	}
 	exec := v.(executor.SQLExecutor)
 	opts := executor.Options{}
-	sql := "select mo_ctl('dn','Backup','')"
-	res, err := exec.Exec(ctx, sql, opts)
-	if err != nil {
-		return err
-	}
-
-	var retByts [][][]byte
-	res.ReadRows(func(_ int, cols []*vector.Vector) bool {
-		retByts = append(retByts, executor.GetBytesRows(cols[0]))
-		return true
-	})
-	res.Close()
-
-	fileName, err := getFileNames(ctx, retByts)
+	fileName, err := getBackupFileNames(ctx, exec, opts)
 	if err != nil {
 		return err
 	}
@@ -178,10 +177,10 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 			}
 			printMutex.Unlock()
 			fileMutex.Lock()
-			logutil.Info("backup", common.OperationField("copy file"),
-				common.AnyField("copy file size", copySize),
-				common.AnyField("copy file num", copyCount),
-				common.AnyField("total file num", len(files)))
+			logutil.Info("backup", zap.String("operation", "copy file"),
+				zap.Any("copy file size", copySize),
+				zap.Any("copy file num", copyCount),
+				zap.Any("total file num", len(files)))
 			fileMutex.Unlock()
 			time.Sleep(time.Second * 5)
 		}
@@ -288,10 +287,10 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 		return nil, firstErr
 	}
 
-	logutil.Info("backup", common.OperationField("copy file"),
-		common.AnyField("copy file size", copySize),
-		common.AnyField("copy file num", copyCount),
-		common.AnyField("total file num", len(files)))
+	logutil.Info("backup", zap.String("operation", "copy file"),
+		zap.Any("copy file size", copySize),
+		zap.Any("copy file num", copyCount),
+		zap.Any("total file num", len(files)))
 	return taeFileList, nil
 }
 
@@ -331,16 +330,16 @@ func execBackup(
 	var loadDuration, copyDuration, reWriteDuration time.Duration
 	var oNames []*objectio.BackupObject
 	parallelNum := getParallelCount(count)
-	logutil.Info("backup", common.OperationField("start backup"),
-		common.AnyField("backup time", backupTime),
-		common.AnyField("checkpoint num", len(names)),
-		common.AnyField("parallel num", parallelNum))
+	logutil.Info("backup", zap.String("operation", "start backup"),
+		zap.Any("backup time", backupTime),
+		zap.Any("checkpoint num", len(names)),
+		zap.Any("parallel num", parallelNum))
 
 	defer func() {
-		logutil.Info("backup", common.OperationField("end backup"),
-			common.AnyField("load checkpoint cost", loadDuration),
-			common.AnyField("copy file cost", copyDuration),
-			common.AnyField("rewrite checkpoint cost", reWriteDuration))
+		logutil.Info("backup", zap.String("operation", "end backup"),
+			zap.Any("load checkpoint cost", loadDuration),
+			zap.Any("copy file cost", copyDuration),
+			zap.Any("rewrite checkpoint cost", reWriteDuration))
 	}()
 	// The special checkpoint is rewritten to its start timestamp. Objects
 	// dropped before that timestamp are absent from the restored snapshot and
@@ -469,6 +468,11 @@ func execBackup(
 
 	taeFileList = append(taeFileList, checkpointMetaFiles...)
 	taeFileList = append(taeFileList, historyFiles...)
+	artifactFiles, err := copyFiles.copyPythonArtifactFiles(ctx, srcFs, dstFs, start)
+	if err != nil {
+		return err
+	}
+	taeFileList = append(taeFileList, artifactFiles...)
 	// copy gc meta
 	sizeList, err := copyFiles.copyGCDir(ctx, srcFs, dstFs, "gc", start, minTs)
 	if err != nil {
@@ -513,7 +517,7 @@ func execBackup(
 		tableIDLocation, _, _, _, err := logtail.SyncTableIDBatchWithHistory(
 			ctx, start, end, time.Duration(end.Physical()), 0,
 			cnLocation, uint32(version), previousTableIDLocation,
-			requiredPreviousEnd, common.CheckpointAllocator, dstFs,
+			requiredPreviousEnd, engine.CheckpointAllocator, dstFs,
 		)
 		if err != nil {
 			return err
@@ -576,7 +580,7 @@ func (c backupFileCopier) copyBackupTableIDHistory(
 	})
 	entries, err := checkpoint.ReadEntriesFromMeta(
 		ctx, sid, ioutil.GetCheckpointDir(), metaFiles[len(metaFiles)-1].GetName(),
-		0, nil, common.CheckpointAllocator, dstFs,
+		0, nil, engine.CheckpointAllocator, dstFs,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -834,7 +838,7 @@ func (c backupFileCopier) copyGCDir(
 	copyFiles := make([]ioutil.TSRangeFile, 0)
 
 	for _, metaFile := range metaFiles {
-		window := gc.NewGCWindow(common.DebugAllocator, srcFs)
+		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
 		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
 		if err != nil {
 			return nil, err
@@ -1032,6 +1036,15 @@ func checksumFile(ctx context.Context, fs fileservice.FileService, name string) 
 
 	err = fs.Read(ctx, ioVec)
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			// An object-storage SDK can turn a legitimate zero-length object
+			// into a read EOF: MinIO's eager not-found probe reads EOF from
+			// an empty response and returns the error without handing over a
+			// reader. Prove emptiness on the same fs/name before hashing
+			// empty content; every other outcome keeps the original
+			// failure.
+			return verifyEmptyObjectChecksum(ctx, fs, name, reader, err)
+		}
 		return nil, err
 	}
 	defer func() {
@@ -1045,6 +1058,72 @@ func checksumFile(ctx context.Context, fs fileservice.FileService, name string) 
 		return nil, err
 	}
 	return hasher.Sum(nil), nil
+}
+
+// verifyEmptyObjectChecksum converts a read EOF into the empty-content
+// checksum only when the very same fs/name proves to be an existing
+// zero-length object. Object-storage SDKs surface such a target as a read
+// error instead of a success with an empty reader, yet a zero-length backup
+// object is legitimate. Every other outcome keeps checksumFile's original
+// semantics: a missing or non-empty object, an unreadable stat, and any
+// observed cancellation still fail with their own cause, so only the
+// surrounding checksum phase may retry, never the provider copy.
+func verifyEmptyObjectChecksum(
+	ctx context.Context,
+	fs fileservice.FileService,
+	name string,
+	reader io.ReadCloser,
+	readErr error,
+) ([]byte, error) {
+	// A cancellation carried by the read error itself keeps its causality
+	// and must not be erased by a subsequent close failure; the close is
+	// still met exactly once before anything is returned.
+	readCanceled := errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded)
+	var closeErr error
+	if reader != nil {
+		// A failed Read may still have handed over a reader. Meet the close
+		// obligation here exactly once; a close failure must never be
+		// reported as a verified checksum.
+		closeErr = reader.Close()
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// A cancellation observed up to and including the close keeps its
+		// causality.
+		return nil, ctxErr
+	}
+	if readCanceled {
+		if closeErr != nil {
+			// Keep both causes: the read cancellation is not replaced by
+			// the close failure, and neither becomes a success.
+			return nil, errors.Join(readErr, closeErr)
+		}
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	entry, statErr := fs.StatFile(ctx, name)
+	if statErr != nil {
+		// A cancellation observed during the stat keeps its causality
+		// instead of being masked by the original EOF. Any other stat
+		// failure is the reason this object could not be proven empty; the
+		// checksum-phase retry policy already decides which ones retry.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, statErr
+	}
+	// A cancellation observed up to and including the stat keeps its
+	// causality before any substitute read failure or empty success.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
+	if entry.Size != 0 {
+		// EOF on a non-empty object is a read failure, not empty content.
+		return nil, readErr
+	}
+	sum := sha256.Sum256(nil)
+	return sum[:], nil
 }
 
 func (c backupFileCopier) streamCopyFile(
@@ -1169,7 +1248,7 @@ func (mgr *backupProtectionManager) start(protectedTS types.TS) {
 
 	mgr.protectionSet = true
 	logutil.Info("backup: backup protection set",
-		common.AnyField("protected-ts", protectedTS.ToString()))
+		zap.Any("protected-ts", protectedTS.ToString()))
 
 	// Start a ticker to update backup protection periodically
 	mgr.updateTicker = time.NewTicker(backupProtectionUpdateInterval)

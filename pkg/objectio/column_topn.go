@@ -16,8 +16,8 @@ package objectio
 
 import (
 	"context"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/compress"
@@ -34,7 +34,7 @@ import (
 // path, including its selection order and equal-distance winners.
 func ReadColumnTopN(
 	ctx context.Context, column uint16, typ types.Type, fs fileservice.FileService,
-	location Location, selected []int64, top *IndexReaderTopOp, mp *mpool.MPool,
+	location Location, selected *bitmap.Bitmap, top *IndexReaderTopOp, mp *mpool.MPool,
 	policy fileservice.Policy,
 ) ([]int64, []float64, bool, error) {
 	if mp == nil {
@@ -51,16 +51,16 @@ func ReadColumnTopN(
 
 func readColumnTopNWithMeta(
 	ctx context.Context, meta *ObjectDataMeta, name string, block uint16,
-	column uint16, typ types.Type, selected []int64, top *IndexReaderTopOp,
+	column uint16, typ types.Type, selected *bitmap.Bitmap, top *IndexReaderTopOp,
 	mp *mpool.MPool, fs fileservice.FileService, policy fileservice.Policy,
 ) ([]int64, []float64, bool, error) {
 	blk := meta.GetBlockMeta(uint32(block))
 	var ext Extent
-	if column < SEQNUM_UPPER && column <= blk.GetMaxSeqnum() && blk.ColumnMeta(column).DataType() != 0 {
+	if column < SEQNUM_UPPER && column <= blk.GetMaxSeqnum() && column < blk.GetMetaColumnCount() && blk.ColumnMeta(column).DataType() != 0 {
 		ext = blk.ColumnMeta(column).Location()
 	}
 	if ext == nil || ext.Alg() != compress.Lz4Chunked || !typ.Oid.IsArrayRelate() ||
-		top == nil || top.Typ != typ.Oid || top.OrderedLimit || top.Desc || !slices.IsSorted(selected) {
+		top == nil || top.Typ != typ.Oid || top.OrderedLimit || top.Desc {
 		ioVec, err := ReadOneBlock(ctx, meta, name, block, []uint16{column}, []types.Type{typ}, mp, fs, policy, ShareScopedDecodedColumn)
 		if err != nil {
 			return nil, nil, false, err
@@ -157,7 +157,7 @@ func (r *chunkTopNReader) directory(ctx context.Context) (uint32, []columnChunkM
 func (r *chunkTopNReader) consume(
 	ctx context.Context,
 	meta columnChunkMeta,
-	selected []int64,
+	selected *bitmap.Bitmap,
 	ordinalBase int,
 	acc *vectorTopAccumulator,
 	top *IndexReaderTopOp,
@@ -188,7 +188,7 @@ func (r *chunkTopNReader) bindChunk(source *vector.Vector, data fscache.Data, me
 	return nil
 }
 
-func (r *chunkTopNReader) consumeData(ctx context.Context, data fscache.Data, meta columnChunkMeta, selected []int64, ordinalBase int, acc *vectorTopAccumulator) error {
+func (r *chunkTopNReader) consumeData(ctx context.Context, data fscache.Data, meta columnChunkMeta, selected *bitmap.Bitmap, ordinalBase int, acc *vectorTopAccumulator) error {
 	var source vector.Vector
 	defer source.Free(nil)
 	if err := r.bindChunk(&source, data, meta); err != nil {
@@ -199,7 +199,7 @@ func (r *chunkTopNReader) consumeData(ctx context.Context, data fscache.Data, me
 
 func readChunkedColumnTopN(
 	ctx context.Context, name string, ext Extent, rows uint32, kind types.T,
-	selected []int64, top *IndexReaderTopOp, fs fileservice.FileService, policy fileservice.Policy,
+	selected *bitmap.Bitmap, top *IndexReaderTopOp, fs fileservice.FileService, policy fileservice.Policy,
 ) ([]int64, []float64, bool, error) {
 	r := chunkTopNReader{name: name, ext: ext, fs: fs, kind: kind,
 		policy: policy | fileservice.SkipFullFilePreloads, fromCache: true}
@@ -211,24 +211,23 @@ func readChunkedColumnTopN(
 		return nil, nil, false, moerr.NewInvalidInputNoCtx("chunked object column block row count mismatch")
 	}
 	winners, distances, err := searchChunkedTopN(ctx, totalRows, metas, selected, top,
-		func(_ int, meta columnChunkMeta, rows []int64, ordinal int, acc *vectorTopAccumulator) error {
+		func(_ int, meta columnChunkMeta, rows *bitmap.Bitmap, ordinal int, acc *vectorTopAccumulator) error {
 			return r.consume(ctx, meta, rows, ordinal, acc, top)
 		})
 	return winners, distances, r.fromCache, err
 }
 
-func searchChunkedTopN(ctx context.Context, totalRows uint32, metas []columnChunkMeta, selected []int64, top *IndexReaderTopOp,
-	consume func(int, columnChunkMeta, []int64, int, *vectorTopAccumulator) error,
+func searchChunkedTopN(ctx context.Context, totalRows uint32, metas []columnChunkMeta, selected *bitmap.Bitmap, top *IndexReaderTopOp,
+	consume func(int, columnChunkMeta, *bitmap.Bitmap, int, *vectorTopAccumulator) error,
 ) ([]int64, []float64, error) {
 	count := int(totalRows)
 	if selected != nil {
-		count = len(selected)
+		count = selected.Count()
 	}
 	acc, err := newVectorTopAccumulator(ctx, top, count)
 	if err != nil {
 		return nil, nil, err
 	}
-	position := 0
 	for i, meta := range metas {
 		if err = ctx.Err(); err != nil {
 			return nil, nil, err
@@ -236,22 +235,15 @@ func searchChunkedTopN(ctx context.Context, totalRows uint32, metas []columnChun
 		if acc.emptyRange {
 			break
 		}
-		var chunkRows []int64
 		ordinalBase := int(meta.rowStart)
 		if selected != nil {
-			for position < len(selected) && selected[position] < int64(meta.rowStart) {
-				position++
-			}
-			start := position
-			for position < len(selected) && selected[position] < int64(meta.rowStart)+int64(meta.rowCount) {
-				position++
-			}
-			if start == position {
+			start, end := uint64(meta.rowStart), uint64(meta.rowStart)+uint64(meta.rowCount)
+			if selected.CountRange(start, end) == 0 {
 				continue
 			}
-			chunkRows, ordinalBase = selected[start:position], start
+			ordinalBase = selected.CountRange(0, start)
 		}
-		if err = consume(i, meta, chunkRows, ordinalBase, &acc); err != nil {
+		if err = consume(i, meta, selected, ordinalBase, &acc); err != nil {
 			return nil, nil, err
 		}
 	}

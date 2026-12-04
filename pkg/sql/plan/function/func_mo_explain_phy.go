@@ -15,7 +15,6 @@
 package function
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/util"
@@ -24,10 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func buildInM0ExplainPhy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func buildInM0ExplainPhy(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return buildInM0ExplainPhyWithCfg(parameters, result, proc, length, nil)
 }
 

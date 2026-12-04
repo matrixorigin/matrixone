@@ -18,7 +18,6 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -46,6 +45,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -128,6 +128,7 @@ var (
 		"mo_role_privs":                 systemCatalogRestoreRebuild,
 		"mo_role_rule":                  systemCatalogRestoreCopy,
 		"mo_user_defined_function":      systemCatalogRestoreCopy,
+		"mo_function_revisions":         systemCatalogRestoreCopy,
 		"mo_stored_procedure":           systemCatalogRestoreCopy,
 		"mo_mysql_compatibility_mode":   systemCatalogRestoreSkip,
 		"mo_stages":                     systemCatalogRestoreCopy,
@@ -233,12 +234,14 @@ type snapshotRecord struct {
 }
 
 type tableInfo struct {
-	dbName    string
-	tblName   string
-	typ       tableType
-	relKind   string
-	viewDef   string
-	createSql string
+	dbName                 string
+	tblName                string
+	typ                    tableType
+	relKind                string
+	viewDef                string
+	createSql              string
+	batchCloneIndexCatalog bool
+	parallelClone          bool
 	// unservable marks a view whose stored definition can never run -- the #27027 refusal,
 	// raised while the dependency sort plans it. Such a view is still visited by the restore
 	// loop so the object it would replace is DROPped; only the CREATE is skipped. Set by
@@ -1838,8 +1841,9 @@ func restoreSystemDatabase(
 		}
 
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to restore system table: %v.%v", snapshotName, moCatalog, tblInfo.tblName))
-		// Sequences use their CREATE definition; table schemas belong to CLONE.
-		if isSequence(tblInfo) {
+		// Sequences need their definition; routine catalogs need the source
+		// schema to preserve revision metadata. Other schemas belong to CLONE.
+		if isSequence(tblInfo) || isCurrentSchemaUserDefinedFunctionCatalog(tblInfo) || isCurrentFunctionRevisionCatalog(tblInfo) {
 			tblInfo.createSql, err = getCreateTableSql(ctx, bh, tempSnap, dbName, tblInfo.tblName)
 			if err != nil {
 				return err
@@ -2226,7 +2230,20 @@ func recreateTable(
 			sourceSnapshot = fmt.Sprintf(" {SNAPSHOT = %s}", escapeSQLString(snapshotName))
 		}
 		return restoreRoutineCatalogWithCurrentSchema(
-			ctx, bh, tblInfo.tblName, sourceSnapshot, curAccountID, toAccountId,
+			ctx, bh, tblInfo.tblName, sourceSnapshot, curAccountID, toAccountId, tblInfo.createSql,
+		)
+	}
+	if isCurrentFunctionRevisionCatalog(tblInfo) {
+		curAccountID, accountErr := defines.GetAccountId(ctx)
+		if accountErr != nil {
+			return accountErr
+		}
+		sourceSnapshot := fmt.Sprintf(" {MO_TS = %d}", snapshotTs)
+		if curAccountID != toAccountId {
+			sourceSnapshot = fmt.Sprintf(" {SNAPSHOT = %s}", escapeSQLString(snapshotName))
+		}
+		return restoreFunctionRevisionCatalogWithCurrentSchema(
+			ctx, bh, sourceSnapshot, curAccountID, toAccountId, tblInfo.createSql,
 		)
 	}
 	ctx, err = restoreDDLContext(ctx, tblInfo.dbName, tblInfo.tblName)
@@ -2805,6 +2822,16 @@ func getTableInfos(
 		return nil, err
 	}
 
+	return getCreateSQLsForTableInfos(ctx, sid, bh, snapshot, tableInfos)
+}
+
+func getCreateSQLsForTableInfos(
+	ctx context.Context,
+	sid string,
+	bh BackgroundExec,
+	snapshot *plan.Snapshot,
+	tableInfos []*tableInfo,
+) ([]*tableInfo, error) {
 	return fillTableCreateSQLsForRestore(
 		sid,
 		fmt.Sprint(snapshot),
@@ -3036,7 +3063,7 @@ func buildViewCreatePlanForRestore(compCtx plan.CompilerContext, tblInfo *tableI
 	original := compCtx.GetContext()
 	compCtx.SetContext(plan.WithRestoredViewDefinition(original, tblInfo.dbName, tblInfo.tblName, tblInfo.viewDef, tblInfo.createSql))
 	defer compCtx.SetContext(original)
-	return plan.BuildPlan(compCtx, stmt, false)
+	return plan.BuildPlan(compCtx, stmt, false, nil)
 }
 
 func executeViewCreateSQLForRestore(ctx context.Context, bh BackgroundExec, tblInfo *tableInfo) error {
@@ -3435,6 +3462,12 @@ func getFkDepsFromTableInfos(
 	ctx context.Context,
 	tableInfos []*tableInfo,
 ) (map[string][]string, error) {
+	return readTableDefinitionFKDeps(ctx, tableInfos, nil)
+}
+
+func readTableDefinitionFKDeps(
+	ctx context.Context, tableInfos []*tableInfo, inspect func(*tableInfo, *tree.CreateTable),
+) (map[string][]string, error) {
 	deps := make(map[string][]string)
 	for _, info := range tableInfos {
 		if info == nil || info.typ == view || isSequence(info) || info.createSql == "" {
@@ -3462,6 +3495,9 @@ func getFkDepsFromTableInfos(
 				info.tblName,
 			)
 		}
+		if inspect != nil {
+			inspect(info, createTable)
+		}
 		childKey := genKey(info.dbName, info.tblName)
 		for _, tableDef := range createTable.Defs {
 			foreignKey, ok := tableDef.(*tree.ForeignKey)
@@ -3475,6 +3511,7 @@ func getFkDepsFromTableInfos(
 			parentTable := string(foreignKey.Refer.TableName.ObjectName)
 			deps[childKey] = append(deps[childKey], genKey(parentDB, parentTable))
 		}
+		createTable.Free()
 	}
 	return deps, nil
 }

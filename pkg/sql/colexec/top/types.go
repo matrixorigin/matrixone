@@ -20,7 +20,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -60,11 +59,22 @@ type spillWriteFlusher interface {
 }
 
 type container struct {
-	n     int // result vector number
-	state vm.CtrState
-	sels  []int64
-	poses []int32 // sorted list of attributes
-	cmps  []compare.Compare
+	// bufMP is the operator's own pool: retained rows, spill output and the
+	// accounted views all come from it.
+	bufMP *mpool.MPool
+	// batMP is the pool ctr.bat was created with.
+	batMP *mpool.MPool
+	// spillOutMP is the pool spill output batches are created with.
+	spillOutMP *mpool.MPool
+	n          int // result vector number
+	state      vm.CtrState
+	sels       []int64
+	poses      []int32            // the input column of each ORDER BY key
+	batPoses   []int32            // the column of bat of each ORDER BY key
+	cmps       vector.SQLCompares // the order of each ORDER BY key
+
+	// The ORDER BY columns of the batch being processed and of bat.
+	inputKeys, retainedKeys []vector.SQLColumn
 
 	limit         uint64
 	limitExecutor colexec.ExpressionExecutor
@@ -75,10 +85,13 @@ type container struct {
 	bat                     *batch.Batch
 	buildBat                *batch.Batch //temp batch, do not need free or reset
 
-	allocationAccount      *mpool.AllocationAccount
-	retainedAllocation     *vector.AllocationAccountSelection
-	expressionAllocation   *vector.AllocationAccountSelection
-	outputAllocation       *vector.AllocationAccountSelection
+	allocationAccount *mpool.AllocationAccount
+	// Accounted views of allocationViewPool, built on first use because the
+	// account is bound before the operator knows its process pool.
+	allocationViewPool     *mpool.MPool
+	retainedAllocation     *mpool.MPool
+	expressionAllocation   *mpool.MPool
+	outputAllocation       *mpool.MPool
 	spillAllocation        *spillutil.SpillAllocationAccount
 	budget                 *process.ExecutionResourceGeneration
 	recoveryCapacity       *process.ExecutionRecoveryCapacity
@@ -205,17 +218,6 @@ func (ctr *container) setAllocationAccount(
 		len(ctr.rowRefs) != 0 || ctr.spillFile != nil || ctr.spillWriter != nil {
 		return mpool.ErrAllocationAccountInvariant
 	}
-	expression, err := vector.NewAllocationAccountSelection(
-		account,
-		mpool.AllocationOwnerTop,
-		topsites.TopExpressionData,
-		topsites.TopExpressionArea,
-		topsites.TopExpressionNulls,
-		topsites.TopExpressionGrouping,
-	)
-	if err != nil {
-		return err
-	}
 	recoveryCapacity := process.NewExecutionRecoveryCapacitySlot()
 	recoveryClass, err := account.RegisterCapacityController(recoveryCapacity)
 	if err != nil {
@@ -224,30 +226,6 @@ func (ctr *container) setAllocationAccount(
 	rollbackRecovery := func(cause error) error {
 		_ = account.UnregisterCapacityController(recoveryClass, recoveryCapacity)
 		return cause
-	}
-	retained, err := vector.NewAllocationAccountSelectionWithCapacityClass(
-		account,
-		mpool.AllocationOwnerTop,
-		topsites.TopRetainedData,
-		topsites.TopRetainedArea,
-		topsites.TopRetainedNulls,
-		topsites.TopRetainedGrouping,
-		recoveryClass,
-	)
-	if err != nil {
-		return rollbackRecovery(err)
-	}
-	output, err := vector.NewAllocationAccountSelectionWithCapacityClass(
-		account,
-		mpool.AllocationOwnerTop,
-		topsites.TopOutputData,
-		topsites.TopOutputArea,
-		topsites.TopOutputNulls,
-		topsites.TopOutputGrouping,
-		recoveryClass,
-	)
-	if err != nil {
-		return rollbackRecovery(err)
 	}
 	spill, err := spillutil.NewSpillAllocationAccountWithCapacityClass(
 		account,
@@ -258,9 +236,10 @@ func (ctr *container) setAllocationAccount(
 		return rollbackRecovery(err)
 	}
 	ctr.allocationAccount = account
-	ctr.retainedAllocation = retained
-	ctr.expressionAllocation = expression
-	ctr.outputAllocation = output
+	ctr.allocationViewPool = nil
+	ctr.retainedAllocation = nil
+	ctr.expressionAllocation = nil
+	ctr.outputAllocation = nil
 	ctr.spillAllocation = spill
 	ctr.recoveryCapacity = recoveryCapacity
 	ctr.recoveryCapacityClass = recoveryClass
@@ -286,12 +265,110 @@ func (ctr *container) clearAllocationAccount(
 		return err
 	}
 	ctr.allocationAccount = nil
+	ctr.allocationViewPool = nil
 	ctr.retainedAllocation = nil
 	ctr.expressionAllocation = nil
 	ctr.outputAllocation = nil
 	ctr.spillAllocation = nil
 	ctr.budget = nil
 	return nil
+}
+
+// allocationViews builds the accounted views of mp the bound account charges
+// through. It is a no-op when no account is bound or the views already view mp.
+func (ctr *container) allocationViews(mp *mpool.MPool) error {
+	if ctr.allocationAccount == nil || mp == nil ||
+		(ctr.allocationViewPool == mp && ctr.retainedAllocation != nil) {
+		return nil
+	}
+	expression, err := mp.WithAccount(
+		ctr.allocationAccount,
+		mpool.AllocationOwnerTop,
+		topsites.TopExpressionData,
+		mpool.AllocationCapacityClassDefault,
+	)
+	if err != nil {
+		return err
+	}
+	retained, err := mp.WithAccount(
+		ctr.allocationAccount,
+		mpool.AllocationOwnerTop,
+		topsites.TopRetainedData,
+		ctr.recoveryCapacityClass,
+	)
+	if err != nil {
+		return err
+	}
+	output, err := mp.WithAccount(
+		ctr.allocationAccount,
+		mpool.AllocationOwnerTop,
+		topsites.TopOutputData,
+		ctr.recoveryCapacityClass,
+	)
+	if err != nil {
+		return err
+	}
+	ctr.allocationViewPool = mp
+	ctr.expressionAllocation = expression
+	ctr.retainedAllocation = retained
+	ctr.outputAllocation = output
+	return nil
+}
+
+// batPool returns the pool ctr.bat was created with (proc's pool when none).
+func (ctr *container) batPool(proc *process.Process) *mpool.MPool {
+	if ctr.batMP != nil {
+		return ctr.batMP
+	}
+	return proc.Mp()
+}
+
+// spillOutPool returns the pool spill output batches are created with.
+func (ctr *container) spillOutPool(proc *process.Process) *mpool.MPool {
+	if ctr.spillOutMP != nil {
+		return ctr.spillOutMP
+	}
+	if mp, err := ctr.outputMP(proc); err == nil {
+		return mp
+	}
+	return proc.Mp()
+}
+
+// ensureBufMP creates the operator's own pool.
+func (ctr *container) ensureBufMP(proc *process.Process) (err error) {
+	if ctr.bufMP == nil {
+		ctr.bufMP, err = colexec.NewOperatorMPool(proc, "top")
+	}
+	return err
+}
+
+// retainedMP returns the pool retained Top state allocates from: the retained
+// view of the operator's own pool, or the own pool when no account is bound.
+func (ctr *container) retainedMP(proc *process.Process) (*mpool.MPool, error) {
+	if err := ctr.ensureBufMP(proc); err != nil {
+		return nil, err
+	}
+	if ctr.allocationAccount == nil {
+		return ctr.bufMP, nil
+	}
+	if err := ctr.allocationViews(ctr.bufMP); err != nil {
+		return nil, err
+	}
+	return ctr.retainedAllocation, nil
+}
+
+// outputMP returns the pool spill output batches allocate from.
+func (ctr *container) outputMP(proc *process.Process) (*mpool.MPool, error) {
+	if err := ctr.ensureBufMP(proc); err != nil {
+		return nil, err
+	}
+	if ctr.allocationAccount == nil {
+		return ctr.bufMP, nil
+	}
+	if err := ctr.allocationViews(ctr.bufMP); err != nil {
+		return nil, err
+	}
+	return ctr.outputAllocation, nil
 }
 
 func (ctr *container) installRecoveryCapacity() error {
@@ -372,18 +449,20 @@ func (ctr *container) clearRecoveryCapacity(
 
 func (ctr *container) reset(proc *process.Process) {
 	if ctr.bat != nil {
-		ctr.bat.Clean(proc.Mp())
-		ctr.bat = nil
+		ctr.bat.Clean(ctr.batPool(proc))
+		ctr.bat, ctr.batMP = nil, nil
 	}
 	if ctr.spillOutBat != nil {
-		ctr.spillOutBat.Clean(proc.Mp())
-		ctr.spillOutBat = nil
+		ctr.spillOutBat.Clean(ctr.spillOutPool(proc))
+		ctr.spillOutBat, ctr.spillOutMP = nil, nil
 	}
 	ctr.cleanupSpill(proc)
 
 	ctr.n = 0
 	ctr.state = 0
 	ctr.poses = nil
+	ctr.batPoses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 	ctr.limit = 0
 	if ctr.limitExecutor != nil {
@@ -416,12 +495,12 @@ func (ctr *container) reset(proc *process.Process) {
 
 func (ctr *container) free(proc *process.Process) {
 	if ctr.bat != nil {
-		ctr.bat.Clean(proc.Mp())
-		ctr.bat = nil
+		ctr.bat.Clean(ctr.batPool(proc))
+		ctr.bat, ctr.batMP = nil, nil
 	}
 	if ctr.spillOutBat != nil {
-		ctr.spillOutBat.Clean(proc.Mp())
-		ctr.spillOutBat = nil
+		ctr.spillOutBat.Clean(ctr.spillOutPool(proc))
+		ctr.spillOutBat, ctr.spillOutMP = nil, nil
 	}
 	ctr.cleanupSpill(proc)
 	for i, executor := range ctr.executorsForOrderColumn {
@@ -437,9 +516,14 @@ func (ctr *container) free(proc *process.Process) {
 	}
 	ctr.buildBat = nil
 	ctr.poses = nil
+	ctr.batPoses = nil
+	ctr.inputKeys, ctr.retainedKeys = nil, nil
 	ctr.cmps = nil
 	ctr.budget = nil
 	_ = ctr.releaseRecoveryCapacity()
+	// Views of the deleted pool are rebuilt on the next pool.
+	ctr.allocationViewPool = nil
+	colexec.FreeOperatorMPool(&ctr.bufMP)
 }
 
 func (ctr *container) cleanupSpill(proc *process.Process) {
@@ -479,21 +563,36 @@ func (ctr *container) closeSpillFile() error {
 	return err
 }
 
-func (ctr *container) compare(vi, vj int, i, j int64) int {
-	if ctr.spilling {
-		for pos := range ctr.cmps {
-			if r := ctr.cmps[pos].Compare(vi, vj, i, j); r != 0 {
-				return r
-			}
-		}
-		return 0
+// setInputKeys makes the ORDER BY columns of bat.
+func (ctr *container) setInputKeys(bat *batch.Batch) {
+	ctr.inputKeys = appendKeys(ctr.inputKeys[:0], bat, ctr.poses)
+}
+
+// setRetainedKeys makes the ORDER BY columns of ctr.bat.
+func (ctr *container) setRetainedKeys() {
+	ctr.retainedKeys = appendKeys(ctr.retainedKeys[:0], ctr.bat, ctr.batPoses)
+}
+
+func appendKeys(keys []vector.SQLColumn, bat *batch.Batch, poses []int32) []vector.SQLColumn {
+	for _, pos := range poses {
+		keys = append(keys, vector.NewSQLColumn(bat.Vecs[pos]))
 	}
-	for _, pos := range ctr.poses {
-		if r := ctr.cmps[pos].Compare(vi, vj, i, j); r != 0 {
-			return r
-		}
-	}
-	return 0
+	return keys
+}
+
+// compareRetained orders two retained rows by the ORDER BY keys.
+func (ctr *container) compareRetained(i, j int64) int {
+	return ctr.cmps.Compare(ctr.retainedKeys, i, ctr.retainedKeys, j)
+}
+
+// compareInput orders an input row against a retained one.
+func (ctr *container) compareInput(row, retained int64) int {
+	return ctr.cmps.Compare(ctr.inputKeys, row, ctr.retainedKeys, retained)
+}
+
+// compareInputRows orders two input rows.
+func (ctr *container) compareInputRows(i, j int64) int {
+	return ctr.cmps.Compare(ctr.inputKeys, i, ctr.inputKeys, j)
 }
 
 func (ctr *container) Len() int {
@@ -501,7 +600,7 @@ func (ctr *container) Len() int {
 }
 
 func (ctr *container) Less(i, j int) bool {
-	return ctr.compare(0, 0, ctr.sels[i], ctr.sels[j]) > 0
+	return ctr.compareRetained(ctr.sels[i], ctr.sels[j]) > 0
 }
 
 func (ctr *container) Swap(i, j int) {

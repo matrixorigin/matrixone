@@ -17,6 +17,7 @@ package issues
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strings"
@@ -58,12 +59,17 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				dbName := "issue29148_owner_" + tc.name
 				roleName, userName := dbName+"_role", dbName+"_user"
+				deniedRole, deniedUser := dbName+"_denied_role", dbName+"_denied_user"
 				adminDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", sourceCN.GetServiceConfig().CN.Frontend.Port))
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, adminDB.Close()) })
 				t.Cleanup(func() {
 					cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
 					defer stop()
+					if tc.migrate {
+						execSQLMaybe(t, cleanup, adminDB, "drop user if exists "+deniedUser)
+						execSQLMaybe(t, cleanup, adminDB, "drop role if exists "+deniedRole)
+					}
 					execSQLMaybe(t, cleanup, adminDB, "drop user if exists "+userName)
 					execSQLMaybe(t, cleanup, adminDB, "drop role if exists "+roleName)
 					execSQLMaybe(t, cleanup, adminDB, "drop database if exists "+dbName)
@@ -71,12 +77,28 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				execSQLRequire(t, ctx, adminDB, "create database "+dbName)
 				execSQLRequire(t, ctx, adminDB, "create table "+dbName+".t(id int, tenant int)")
 				execSQLRequire(t, ctx, adminDB, "insert into "+dbName+".t values (1,1),(2,2)")
+				if tc.migrate {
+					// Dedicated control state; do not alter the table or SELECT
+					// whose original owner-policy migration oracles follow.
+					execSQLRequire(t, ctx, adminDB, "create table "+dbName+".migration_seed(id bigint unsigned auto_increment primary key, marker int)")
+				}
 				execSQLRequire(t, ctx, adminDB, "create role "+roleName)
 				execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+roleName)
 				execSQLRequire(t, ctx, adminDB, "grant select on table "+dbName+".t to "+roleName)
+				if tc.migrate {
+					execSQLRequire(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+roleName)
+				}
 				// CALL currently uses the database CREATE VIEW privilege contract.
 				execSQLRequire(t, ctx, adminDB, "grant create view on database "+dbName+" to "+roleName)
 				execSQLRequire(t, ctx, adminDB, "create user "+userName+" identified by '123456' default role "+roleName)
+				if tc.migrate {
+					// Same account and database, but no SELECT on t. INSERT on the
+					// separate seed table permits USE without changing source grants.
+					execSQLRequire(t, ctx, adminDB, "create role "+deniedRole)
+					execSQLRequire(t, ctx, adminDB, "grant connect on account * to "+deniedRole)
+					execSQLRequire(t, ctx, adminDB, "grant insert on table "+dbName+".migration_seed to "+deniedRole)
+					execSQLRequire(t, ctx, adminDB, "create user "+deniedUser+" identified by '123456' default role "+deniedRole)
+				}
 
 				innerSQL := "select id from " + dbName + ".t order by id"
 				body := "prepare owner_handle from ''" + innerSQL + "'';"
@@ -87,19 +109,25 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 					body = "prepare owner_handle from " + innerSQL + ";"
 				}
 				execSQLRequire(t, ctx, adminDB, "create procedure "+dbName+".make_handle() 'begin "+body+" end'")
-				openUser := func(cn embed.ServiceOperator) *sql.Conn {
+				openUser := func(cn embed.ServiceOperator, name string, disposable bool) *sql.Conn {
 					t.Helper()
-					db, err := sql.Open("mysql", fmt.Sprintf("%s:123456@tcp(127.0.0.1:%d)/%s", userName, cn.GetServiceConfig().CN.Frontend.Port, dbName))
+					db, err := sql.Open("mysql", fmt.Sprintf("%s:123456@tcp(127.0.0.1:%d)/%s", name, cn.GetServiceConfig().CN.Frontend.Port, dbName))
 					require.NoError(t, err)
 					t.Cleanup(func() { require.NoError(t, db.Close()) })
 					conn, err := db.Conn(ctx)
 					require.NoError(t, err)
-					t.Cleanup(func() { require.NoError(t, conn.Close()) })
+					t.Cleanup(func() {
+						err := conn.Close()
+						if disposable && errors.Is(err, sql.ErrConnDone) {
+							return // the asserted server disposal already invalidated it
+						}
+						require.NoError(t, err)
+					})
 					_, err = conn.ExecContext(ctx, "set enable_remap_hint = 0")
 					require.NoError(t, err)
 					return conn
 				}
-				conn := openUser(sourceCN)
+				conn := openUser(sourceCN, userName, false)
 				prepare := "call " + dbName + ".make_handle()"
 				if tc.name == "sql_migration" {
 					prepare = "prepare owner_handle from '" + innerSQL + "'"
@@ -124,8 +152,14 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 				assertRows("execute owner_handle", []int{1, 2})
 
 				if tc.migrate {
-					target := openUser(targetCN)
-					migrateIssue29148PreparedConnection(t, ctx, sourceCN, targetCN, conn, target)
+					commitTS := sourceCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+					require.False(t, commitTS.IsEmpty())
+					testutils.WaitLogtailApplied(t, commitTS, targetCN)
+					mismatched := openUser(targetCN, deniedUser, false)
+					restricted := openUser(targetCN, userName, true)
+					target := migrateIssue29148PreparedConnection(t, ctx, sourceCN, targetCN, adminDB, conn, mismatched, restricted, func() *sql.Conn {
+						return openUser(targetCN, userName, false)
+					})
 					conn = target
 					// No PREPARE on the target: this handle must have come from RPC replay.
 					assertRows("execute owner_handle", []int{1, 2})
@@ -158,11 +192,12 @@ func TestIssue29148PreparedOwnerPolicyLifecycle(t *testing.T) {
 	})
 }
 
-func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sourceCN, targetCN embed.ServiceOperator, source, target *sql.Conn) {
+func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sourceCN, targetCN embed.ServiceOperator, admin *sql.DB, source, mismatched, restricted *sql.Conn, openTarget func() *sql.Conn) *sql.Conn {
 	t.Helper()
-	var sourceID, targetID uint32
+	var sourceID, mismatchedID, restrictedID uint32
 	require.NoError(t, source.QueryRowContext(ctx, "select connection_id()").Scan(&sourceID))
-	require.NoError(t, target.QueryRowContext(ctx, "select connection_id()").Scan(&targetID))
+	require.NoError(t, mismatched.QueryRowContext(ctx, "select connection_id()").Scan(&mismatchedID))
+	require.NoError(t, restricted.QueryRowContext(ctx, "select connection_id()").Scan(&restrictedID))
 	inventory, err := clusterservice.GetMOClusterWithContext(ctx, sourceCN.ServiceID())
 	require.NoError(t, err)
 	refresher, ok := inventory.(clusterservice.AuthoritativeRefresher)
@@ -186,7 +221,24 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	client, err := queryclient.NewQueryClient(sourceCN.ServiceID(), sourceCN.GetServiceConfig().CN.RPC)
 	require.NoError(t, err)
 	defer client.Close()
+	assertSourceUsable := func() {
+		t.Helper()
+		rows, err := source.QueryContext(ctx, "execute owner_handle")
+		require.NoError(t, err)
+		defer rows.Close()
+		var sourceIDs []int
+		for rows.Next() {
+			var id int
+			require.NoError(t, rows.Scan(&id))
+			sourceIDs = append(sourceIDs, id)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Equal(t, []int{1, 2}, sourceIDs)
+	}
+	assertSourceUsable()
 	request := client.NewRequest(query.CmdMethod_MigrateConnFrom)
+	// The same-binary path does not require a feature-specific capability bit.
 	request.MigrateConnFromRequest = &query.MigrateConnFromRequest{
 		ConnID: sourceID, TempTableMigrationSupported: true, LastInsertIDMigrationSupported: true,
 	}
@@ -195,26 +247,87 @@ func migrateIssue29148PreparedConnection(t *testing.T, ctx context.Context, sour
 	defer client.Release(response)
 	snapshot := response.MigrateConnFromResponse
 	require.NotNil(t, snapshot)
+	require.NotNil(t, snapshot.Principal)
 	require.Len(t, snapshot.PrepareStmts, 1)
 	require.Equal(t, "owner_handle", snapshot.PrepareStmts[0].Name)
 	require.True(t, snapshot.PreparedStmtLongDataChecked)
 	require.True(t, snapshot.PreparedStmtCursorsChecked)
-	request = client.NewRequest(query.CmdMethod_MigrateConnTo)
-	request.MigrateConnToRequest = &query.MigrateConnToRequest{
-		ConnID: targetID, DB: snapshot.DB, PrepareStmts: snapshot.PrepareStmts,
-		LastAffectedRows: snapshot.LastAffectedRows, LastInsertID: snapshot.LastInsertID,
-		LastInsertIDExported: snapshot.LastInsertIDExported, FoundRows: snapshot.FoundRows,
-		UserDefinedVars: snapshot.UserDefinedVars, UserDefinedVarsExported: snapshot.UserDefinedVarsExported,
-		UserDefinedVarsReplayable: snapshot.UserDefinedVarsReplayable,
-		SystemVariables:           snapshot.SystemVariables, SystemVariablesExported: snapshot.SystemVariablesExported,
-		SystemVariablesReplayable: snapshot.SystemVariablesReplayable, TempTables: snapshot.TempTables,
+	require.True(t, snapshot.UserDefinedVarsExported)
+	require.True(t, snapshot.SystemVariablesExported)
+	require.False(t, snapshot.UserDefinedVarsSnapshotTooLarge)
+	require.False(t, snapshot.SystemVariablesSnapshotTooLarge)
+	require.Zero(t, snapshot.PrepareStmts[0].RequiredProtocolVersion)
+	newTargetRequest := func(id uint32) *query.Request {
+		req := client.NewRequest(query.CmdMethod_MigrateConnTo)
+		req.MigrateConnToRequest = &query.MigrateConnToRequest{
+			Principal: snapshot.Principal,
+			ConnID:    id, DB: snapshot.DB, PrepareStmts: snapshot.PrepareStmts,
+			LastAffectedRows: snapshot.LastAffectedRows, LastInsertID: snapshot.LastInsertID,
+			LastInsertIDExported: snapshot.LastInsertIDExported, FoundRows: snapshot.FoundRows,
+			UserDefinedVars: snapshot.UserDefinedVars, UserDefinedVarsExported: snapshot.UserDefinedVarsExported,
+			UserDefinedVarsReplayable: snapshot.UserDefinedVarsReplayable,
+			SystemVariables:           snapshot.SystemVariables, SystemVariablesExported: snapshot.SystemVariablesExported,
+			SystemVariablesReplayable: snapshot.SystemVariablesReplayable, TempTables: snapshot.TempTables,
+		}
+		return req
 	}
+	// Even a direct final import must reject a different user ID before
+	// replaying any exported session state or prepared statements.
+	failed, authErr := client.SendMessage(ctx, targetAddress, newTargetRequest(mismatchedID))
+	if failed != nil {
+		client.Release(failed)
+	}
+	require.True(t, moerr.IsMoErrCode(authErr, moerr.OkExpectedNotSafeToStartTransfer), "mismatched target principal must be rejected before replay: %v", authErr)
+	// Principal rejection leaves both sessions usable.
+	require.NoError(t, mismatched.PingContext(ctx))
+	assertSourceUsable()
+	t.Log("mismatched target principal rejected before replay; target and source sessions remain usable")
+	// The same user and active role pass preflight. A grant revoked before
+	// final import must still be enforced when the target prepares the handle.
+	preflight := newTargetRequest(restrictedID)
+	preflight.MigrateConnToRequest.VerifyPrincipalOnly = true
+	verified, err := client.SendMessage(ctx, targetAddress, preflight)
+	require.NoError(t, err)
+	defer client.Release(verified)
+	require.NotNil(t, verified.MigrateConnToResponse)
+	require.True(t, verified.MigrateConnToResponse.PrincipalVerified)
+	selectOnTable := "select on table " + snapshot.DB + ".t"
+	role := snapshot.Principal.PrimaryRoleName
+	applyGrant := func(statement string) {
+		t.Helper()
+		execSQLRequire(t, ctx, admin, statement)
+		ts := sourceCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
+		testutils.WaitLogtailApplied(t, ts, targetCN)
+	}
+	applyGrant("revoke " + selectOnTable + " from " + role)
+	failed, authErr = client.SendMessage(ctx, targetAddress, newTargetRequest(restrictedID))
+	applyGrant("grant " + selectOnTable + " to " + role)
+	if failed != nil {
+		client.Release(failed)
+	}
+	require.True(t, moerr.IsMoErrCode(authErr, moerr.ErrInternal), "replay authorization must be reached: %v", authErr)
+	require.ErrorContains(t, authErr, "do not have privilege to execute the statement")
+	// Discard the potentially partially replayed connection as the proxy does.
+	require.ErrorIs(t, restricted.Raw(func(any) error { return driver.ErrBadConn }), driver.ErrBadConn)
+	require.ErrorIs(t, restricted.PingContext(ctx), sql.ErrConnDone)
+	assertSourceUsable()
+
+	// Use a fresh connection with the default role for successful replay.
+	target := openTarget()
+	var targetID uint32
+	require.NoError(t, target.QueryRowContext(ctx, "select connection_id()").Scan(&targetID))
+	require.NotEqual(t, restrictedID, targetID)
+	request = newTargetRequest(targetID)
 	response, err = client.SendMessage(ctx, targetAddress, request)
+	// An unconfirmed replay is fatal here: require invokes this subtest's
+	// existing dedicated target cleanup immediately, with no same-ConnID retry.
 	require.NoError(t, err)
 	defer client.Release(response)
 	require.NotNil(t, response.MigrateConnToResponse)
 	require.True(t, response.MigrateConnToResponse.Success)
+	require.True(t, response.MigrateConnToResponse.PrincipalVerified)
 	t.Logf("prepared handle migrated from CN %s connection %d to CN %s connection %d", sourceCN.ServiceID(), sourceID, targetCN.ServiceID(), targetID)
+	return target
 }
 
 func TestIssue29148PreparedRowRuleProtocolLifecycle(t *testing.T) {

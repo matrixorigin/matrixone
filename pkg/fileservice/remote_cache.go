@@ -130,7 +130,10 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 		func(ctx context.Context) {
 			ctx, cancel := context.WithTimeoutCause(ctx, time.Second*2, moerr.CauseRemoteCacheRead)
 			defer cancel()
+			wait := ReadWaitTrackerFromContext(ctx)
+			start := wait.Start()
 			resp, err := r.client.SendMessage(ctx, target, req)
+			wait.Stop(start)
 			if err != nil || resp == nil {
 				// Do not return error here to read data from local storage.
 				return
@@ -168,7 +171,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 						} else {
 							// The RPC response is released below. Give validated cache
 							// representations independent storage before sealing them.
-							owned := r.allocator.CopyToCacheData(ctx, cacheData.Data)
+							owned := entry.allocatorForDecode(r.allocator).CopyToCacheData(ctx, cacheData.Data)
 							validated, validateErr := entry.ValidateCacheData(owned)
 							if validateErr != nil || validated == nil {
 								owned.Release()

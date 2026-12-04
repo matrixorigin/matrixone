@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
@@ -60,7 +61,7 @@ type decodedRead struct {
 	finished     bool
 	err          error
 	data         fscache.Data // one registry reference, never a wrapper/copy
-	participants int
+	participants refs.LockedCount
 	bytes        int64
 }
 
@@ -68,7 +69,7 @@ type decodedFill struct {
 	key          decodedReadKey
 	done         chan struct{}
 	finished     bool
-	participants int
+	participants refs.LockedCount
 }
 
 type decodedReadRegistry struct {
@@ -145,7 +146,7 @@ func (r *decodedReadRegistry) acquireFill(key decodedReadKey, mayStart bool) (*d
 		if generation.participants >= sharedDecodeFillMaxParticipants {
 			return nil, nil
 		}
-		generation.participants++
+		generation.participants.Retain()
 		return &decodedFillTicket{registry: r, generation: generation}, nil
 	}
 	if !mayStart || r.fillCount >= sharedDecodeFillMaxGenerations {
@@ -182,14 +183,17 @@ func (ticket *decodedFillTicket) wait(ctx context.Context, timeout time.Duration
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+	wait := ReadWaitTrackerFromContext(ctx)
+	start := wait.Start()
 	select {
 	case <-ctx.Done():
+		wait.Stop(start)
 		return ctx.Err()
 	case <-ticket.generation.done:
-		return ticket.waitResult(ctx)
 	case <-timer.C:
-		return ticket.waitResult(ctx)
 	}
+	wait.Stop(start)
+	return ticket.waitResult(ctx)
 }
 
 func (ticket *decodedFillTicket) waitResult(ctx context.Context) error {
@@ -221,8 +225,7 @@ func (ticket *decodedFillTicket) release() {
 	}
 	r, generation := ticket.registry, ticket.generation
 	r.mu.Lock()
-	generation.participants--
-	if generation.participants == 0 {
+	if generation.participants.TryRelease() {
 		if !generation.finished && r.fills[generation.key] == generation {
 			delete(r.fills, generation.key)
 		}
@@ -274,7 +277,7 @@ func (r *decodedReadRegistry) acquire(key decodedReadKey, bytes int64) (lease *d
 		if entry.participants >= sharedDecodeMaxParticipants {
 			return nil, false, nil
 		}
-		entry.participants++
+		entry.participants.Retain()
 		return &decodedReadLease{registry: r, entry: entry}, false, nil
 	}
 	if bytes <= 0 || bytes > r.limit-r.bytes || r.count >= sharedDecodeMaxEntries {
@@ -314,8 +317,7 @@ func (lease *decodedReadLease) release() {
 	}
 	r, entry := lease.registry, lease.entry
 	r.mu.Lock()
-	entry.participants--
-	if entry.participants != 0 {
+	if !entry.participants.TryRelease() {
 		r.mu.Unlock()
 		return
 	}
@@ -506,6 +508,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 		return nil, nil, false, nil
 	}
 	entry := &vector.Entries[index]
+	if entry.cacheAllocationMode == cacheAllocationTransient {
+		return nil, nil, false, nil
+	}
 	sharing := entry.DecodeSharing
 	if len(sharing.Codec) > 64 || len(vector.FilePath) > 4096 ||
 		entry.Offset < 0 || entry.Size <= 0 || entry.CachedDataSize <= 0 || entry.CachedDataSize > int64(^uint(0)>>1) ||
@@ -526,6 +531,9 @@ func (s *S3FS) prepareSharedDecodeInternal(vector *IOVector, coordinateFill bool
 	if coordinateFill && !vector.Policy.Any(SkipDiskCacheReads) &&
 		sharedDecodeDiskFillAvailable(s.diskCache, path.File, vector) {
 		mayStart := sharedDecodeFillMayStart(s.memCache, entry.CachedDataSize)
+		if vector.Policy.Any(MemoryCacheNoEvict) && s.memCache.cannotReserveWithoutEviction(entry.CachedDataSize) {
+			mayStart = false
+		}
 		fill, err = s.decodedReads.acquireFill(key, mayStart)
 		fillAttempted = mayStart || fill != nil
 		if err != nil {

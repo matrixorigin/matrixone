@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"regexp"
 	"strconv"
@@ -26,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
@@ -3837,6 +3837,15 @@ func (exec *CDCTaskExecutor) retrieveCdcTask(ctx context.Context) error {
 		ie.SessionOverrideOptions{}).Error(); capabilityErr != nil {
 		return moerr.NewNotSupportedf(ctx,
 			"CDC target identity catalog columns are not available: %v", capabilityErr)
+	}
+	if exec.sinkUri.SinkTyp == cdc.CDCSinkType_MySQL {
+		sendSQLTimeout, _ := exec.additionalConfig[cdc.CDCTaskExtraOptions_SendSqlTimeout].(string)
+		if sendSQLTimeout == "" {
+			sendSQLTimeout = cdc.CDCDefaultSendSqlTimeout
+		}
+		if exec.sinkUri.SinkTyp, err = cdc.ResolveTargetSinkType(ctx, exec.sinkUri, sendSQLTimeout); err != nil {
+			return err
+		}
 	}
 	exec.explicitStart = !exec.startTs.IsEmpty() &&
 		(!exec.noFull || protocol != cdc.CDCInitialSnapshotProtocolNoFullHLC)

@@ -17,8 +17,10 @@ package function
 import (
 	"context"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -26,6 +28,19 @@ import (
 )
 
 var allSupportedFunctions [1000]FuncNew
+
+// resultMPool returns the pool a function result allocates through. A result
+// wrapper built on an accounted MPool view charges its account; growing the
+// result vector directly must use that same pool, not proc's, or the charge
+// is lost. The wrapper exposes its pool through MPool() when available.
+func resultMPool(result vector.FunctionResultWrapper, proc *process.Process) *mpool.MPool {
+	if r, ok := result.(interface{ MPool() *mpool.MPool }); ok {
+		if mp := r.MPool(); mp != nil {
+			return mp
+		}
+	}
+	return proc.Mp()
+}
 
 // register all supported functions.
 func initAllSupportedFunctions() {
@@ -350,11 +365,10 @@ func init() {
 // overloadID, whether the guarded fold of a metadata-only binding probe
 // may evaluate it for a constant tree: the overload's function belongs to
 // the curated provenPureValueFunctions set, the internal-machinery class
-// bit never qualifies (plain or combined with other class flags -
-// python_user_defined_function is INTERNAL|STRICT and carries no volatile
-// flag, so the rejection must test the bit through testFlag, never compare
-// the whole word, or the caller's guarded fold would execute it right into
-// UdfService.Run), and the resolved overload carries neither the volatile
+// bit never qualifies (plain or combined with other class flags, such as
+// mo_is_legacy_temporary_table's INTERNAL|STRICT). The rejection must test
+// the bit through testFlag, never compare the whole word. The resolved
+// overload must also carry neither the volatile
 // (CannotFold) nor the real-time-related flag. Membership is the purity
 // proof: absence of the excluded flags establishes nothing - llm_chat
 // carries none of them and its executor still performs an HTTP request -
@@ -414,6 +428,44 @@ func IsRuntimeConstant(expr *plan.Expr) bool {
 	return isConstant(expr, true, true, constantForRuntime)
 }
 
+// RequiresRuntimeEvaluation identifies a function-owned evaluation boundary.
+// Neither the call nor its arguments may be folded into a reusable plan.
+// This family property also protects malformed overloads until their normal
+// binding/execution owner can validate them.
+func RequiresRuntimeEvaluation(expr *plan.Expr) bool {
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	fid, _ := DecodeOverloadID(fn.Func.GetObj())
+	return fid >= 0 && int(fid) < len(allSupportedFunctions) && allSupportedFunctions[fid].runtimeOnly
+}
+
+// ContainsRuntimeBound observes registered execution boundaries in a tree.
+func ContainsRuntimeBound(expr *plan.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	if fn := expr.GetF(); fn != nil && fn.Func != nil {
+		if RequiresRuntimeEvaluation(expr) {
+			return true
+		}
+		for _, arg := range fn.Args {
+			if ContainsRuntimeBound(arg) {
+				return true
+			}
+		}
+	}
+	if list := expr.GetList(); list != nil {
+		for _, item := range list.List {
+			if ContainsRuntimeBound(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type constantPurpose uint8
 
 const (
@@ -444,10 +496,13 @@ func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose
 		}
 		return true
 	case *plan.Expr_F:
-		if e.F == nil || e.F.Func == nil {
+		if e.F == nil || e.F.Func == nil || e.F.RoutineCall != nil {
 			return false
 		}
 		fid, _ := DecodeOverloadID(e.F.Func.GetObj())
+		if purpose != constantForRuntime && RequiresRuntimeEvaluation(expr) {
+			return false
+		}
 		if fid == CASE && purpose != constantForRuntime {
 			return false
 		}
@@ -634,6 +689,11 @@ func getFunctionByName(
 	}
 
 	check := f.checkArgumentTypesWidening(args, stringDomainModes)
+	releasedRandomBytes := r.fid == RANDOM_BYTES && V42TableDumpBinding(ctx)
+	if releasedRandomBytes {
+		// v4.2 bound the signed and unsigned overloads with ordinary casts.
+		check = fixedTypeMatch(f.Overloads[:2], args)
+	}
 	if legacyIntegerDecimalCoercions(ctx) {
 		check = legacyIntegerDecimalCheck(r.fid, args, check)
 	} else if LegacyDecimalIntermediatePrecision(ctx) {
@@ -641,6 +701,13 @@ func getFunctionByName(
 	}
 	if r.fid == UNIX_TIMESTAMP && LegacyUnixTimestampDatetime(ctx) {
 		check = fixedTypeMatch(f.Overloads[:4], args)
+	}
+	if r.fid == POW {
+		if LegacyPowerForTableDump(ctx) {
+			check = fixedTypeMatch(f.Overloads[:1], args)
+		} else if legacyPersistedPowerBinding(ctx) && (check.status == succeedMatched || check.status == succeedWithCast) {
+			check.idx = 0
+		}
 	}
 	if legacy, ok := legacyIncompleteTemporalCheck(ctx, r.fid, f.Overloads, args); ok {
 		check = legacy
@@ -713,6 +780,9 @@ func getFunctionByName(
 		err = moerr.NewInvalidArg(ctx, fmt.Sprintf("too many overloads matched %s", name), args)
 	}
 	if err == nil {
+		if releasedRandomBytes {
+			r.retType.Charset = types.CharsetLegacy
+		}
 		if LegacyDecimalIntermediatePrecision(ctx) {
 			r.applyLegacyDecimalArithmeticReturnType(args)
 		}
@@ -859,12 +929,12 @@ func RunFunctionDirectly(proc *process.Process, overloadID int64, inputs []*vect
 		evalProc.Ctx = proc.Ctx
 		evalProc.WarningSink = probe
 	}
-	err = exec(inputs, result, evalProc, evaluateLength, nil)
+	err = exec(inputs, result, evalProc, evaluateLength)
 	if probe != nil && (err != nil || probe.Warned()) {
 		// The probe has no statement-visible effects. Re-evaluate at the
 		// requested cardinality so the caller owns diagnostics and errors.
 		if err = result.PreExtendAndReset(length); err == nil {
-			err = exec(inputs, result, proc, length, nil)
+			err = exec(inputs, result, proc, length)
 		}
 	}
 	if err != nil {
@@ -937,6 +1007,11 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		if oid == 1 {
 			return false
 		}
+	case ST_INTERSECTS, ST_DISJOINT:
+		// Either operand being a valid empty geometry yields SQL NULL even
+		// when both arguments are NOT NULL (issue #33196), so the result is
+		// never proven non-nullable (the NULL group must survive GROUP BY).
+		return false
 	case DATEDIFF:
 		// Either string operand can be rejected and synthesize NULL.
 		if oid >= 1 && oid <= 3 {
@@ -969,6 +1044,15 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 		if oid == 1 && len(args) == 2 &&
 			types.T(args[1].Typ.Id) == types.T_date &&
 			(types.T(args[0].Typ.Id) == types.T_date || types.T(args[0].Typ.Id) == types.T_datetime) {
+			return false
+		}
+		// Explicit binary->text casts (overload 1, castModeExplicit) synthesize
+		// NULL with Warning 1300 when the source bytes are not valid UTF-8
+		// (func_cast.go binarySourceToText guard). A NOT NULL binary-domain
+		// source can therefore still produce NULL. Implicit, assignment,
+		// comparison and set-operation casts, binary-charset text targets and
+		// non-text targets keep their existing inference.
+		if oid == 1 && len(args) == 2 && !LegacyExplicitCastNullability(ctx) && explicitBinaryToTextCastMaySynthesizeNull(args) {
 			return false
 		}
 	case OCT:
@@ -1074,8 +1158,12 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 	// These STRICT functions can synthesize NULL from non-NULL arguments.
 	// The UUID extractors do so for non-RFC-4122 variants, and
 	// uuid_extract_timestamp also for versions without a time source (e.g. v4).
+	case POW:
+		if oid == powerNullOnNonFiniteOverload {
+			return false
+		}
 	case DIV, INTEGER_DIV, MOD,
-		POW, EXP, COT, ACOSH, ATANH,
+		EXP, COT, DEGREES, ACOSH, ATANH,
 		JSON_EXTRACT, JSON_EXTRACT_STRING, JSON_EXTRACT_FLOAT64,
 		REGEXP_SUBSTR,
 		INET6_ATON, INET_ATON, INET6_NTOA, ELT, UNHEX, CONV, MAKEDATE,
@@ -1118,6 +1206,46 @@ func isTemporalPromotion(arg *plan.Expr) bool {
 	source := types.T(fn.Args[0].Typ.Id)
 	target := types.T(arg.Typ.Id)
 	return source.IsDateRelate() && target.IsDateRelate() && source != target
+}
+
+// explicitBinaryToTextCastMaySynthesizeNull mirrors the executor's
+// binarySourceToText guard (func_cast.go, castModeExplicit) at the inference
+// level: an explicit CAST into a non-binary-charset char/varchar/text target
+// synthesizes NULL with Warning 1300 on invalid UTF-8 whenever the source
+// carries binary domain evidence. That evidence is NOT only static:
+// stringDomainMode/binaryStringAt read legitimate runtime binary state
+// (types.StringSemanticState) that producers can set on text-shaped results
+// (binary_string_semantics.go setContributingStringResultDomain), and the
+// planner has no authoritative provenance to exclude it. Any MySQL string
+// source is therefore treated conservatively; non-string sources cannot
+// carry string domain state and keep their existing inference.
+func explicitBinaryToTextCastMaySynthesizeNull(args []*plan.Expr) bool {
+	dst := types.T(args[1].Typ.Id)
+	if dst != types.T_char && dst != types.T_varchar && dst != types.T_text {
+		return false
+	}
+	if args[1].Typ.Charset == uint32(types.CharsetBinary) {
+		return false
+	}
+	if !types.T(args[0].Typ.Id).IsMySQLString() {
+		return false
+	}
+	// A non-NULL literal with exactly known, valid UTF-8 bytes can never reach
+	// the executor's NULL synthesis: the func_cast.go binarySourceToText guard
+	// converts a row to NULL only when that row's bytes carry binary-domain
+	// evidence AND fail utf8.Valid. Immutable literal bytes are known at plan
+	// time, so utf8.Valid decides deterministically; a binary-domain marker on
+	// the literal (binary literal, folded hex/bit bytes kept raw under an
+	// explicit text cast) does not change that. Bound literals and
+	// constant-folded values share the same exact bytes, so both are covered.
+	// NULL literals, invalid-UTF8 literals, arbitrary text columns and any
+	// runtime string semantic state source remain conservative.
+	if lit := args[0].GetLit(); lit != nil && !lit.Isnull {
+		if sval, ok := lit.Value.(*plan.Literal_Sval); ok && utf8.ValidString(sval.Sval) {
+			return false
+		}
+	}
+	return true
 }
 
 // ProducesNoNull reports whether a function's contract guarantees a non-NULL
@@ -1221,6 +1349,11 @@ type FuncNew struct {
 	// materializes this function's result as a table column.
 	hasExecutableCTASTypeDefault bool
 
+	// This family and its arguments must remain executable until the current
+	// execution context exists. Stability and prepared-time flags do not grant
+	// permission to fold across this boundary.
+	runtimeOnly bool
+
 	// All execution overloads, including identities retained for old plans.
 	Overloads []overload
 
@@ -1245,8 +1378,7 @@ type FuncNew struct {
 
 type executeLogicOfOverload func(parameters []*vector.Vector,
 	result vector.FunctionResultWrapper,
-	proc *process.Process, length int,
-	selectList *FunctionSelectList) error
+	proc *process.Process, length int) error
 
 // executeFreeOfOverload is used to free the resources allocated by the execution logic.
 // It is mainly used in SERIAL and SERIAL_FULL.
@@ -1504,33 +1636,6 @@ func newCheckResultWithCast(overloadId int, castType []types.Type) checkResult {
 		idx:       overloadId,
 		finalType: castType,
 	}
-}
-
-type FunctionSelectList struct {
-	AnyNull    bool
-	AllNull    bool
-	SelectList []bool
-}
-
-func (selectList *FunctionSelectList) ShouldEvalAllRow() bool {
-	if selectList == nil {
-		return true
-	}
-	return !selectList.AnyNull
-}
-
-func (selectList *FunctionSelectList) IgnoreAllRow() bool {
-	if selectList == nil {
-		return false
-	}
-	return selectList.AllNull
-}
-
-func (selectList *FunctionSelectList) Contains(row uint64) bool {
-	if selectList == nil || len(selectList.SelectList) <= int(row) {
-		return false
-	}
-	return !selectList.SelectList[row]
 }
 
 var EncodeOverloadID = encodeOverloadID

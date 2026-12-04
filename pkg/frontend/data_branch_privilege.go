@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
@@ -541,7 +542,10 @@ func requireBranchReadOnTableName(
 		normalized.AtTsExpr = newMoTimestampHint(operandSnapshot.TS.PhysicalTime)
 	}
 	stmt := branchSelectForTableName(normalized)
-	p, err := buildPlan(ctx, ses, ses.GetTxnCompileCtx(), stmt)
+	compiler := ses.GetTxnCompileCtx()
+	p, err := buildPlanWithStats(ctx, ses, compiler, func() (*plan.Plan, error) {
+		return plan2.BindSelectForAuthorization(compiler, stmt)
+	})
 	if err != nil {
 		return stats, err
 	}
@@ -876,10 +880,11 @@ func validateActiveBranchChildTableIDs(
 		}
 
 		sql := fmt.Sprintf(
-			"select table_id from %s.%s where table_deleted = false and level != '%s' and table_id in (%s)",
+			"select table_id from %s.%s where table_deleted = false and level not in ('%s', '%s') and table_id in (%s)",
 			catalog.MO_CATALOG,
 			catalog.MO_BRANCH_METADATA,
 			databranchutils.AlterLineageLevel,
+			databranchutils.TruncateLineageLevel,
 			formatUintList(idList[start:end]),
 		)
 		sqlRet, err := runSql(sysCtx, ses, bh, sql, nil, nil)

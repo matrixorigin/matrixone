@@ -19,6 +19,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -83,6 +84,8 @@ type ExactScanState struct {
 	filter *ExactScanFilter
 	views  []vector.Vector
 	rows   []int64
+	// input holds the storage selection's rows, the predicates' first input.
+	input []int64
 }
 
 func NewExactScanState(filter *ExactScanFilter) *ExactScanState {
@@ -96,10 +99,8 @@ func (s *ExactScanState) Close() {
 		return
 	}
 	s.clearViews()
-	if s.rows != nil {
-		vector.PutSels(s.rows)
-		s.rows = nil
-	}
+	s.rows = nil
+	s.input = nil
 	s.views = nil
 }
 func (s *ExactScanState) clearViews() {
@@ -112,8 +113,10 @@ func (s *ExactScanState) clearViews() {
 // MaterializeExactScan runs while the caller owns all entry leases. Source
 // vectors never escape this package. An unsupported representation is copied
 // with the original selection and Applied=false for the generic evaluator.
+// selection is the storage selection (nil: every row). The predicates narrow
+// it as a row list, their working form; it enters that list once, here.
 func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
-	typs []types.Type, destinations []*vector.Vector, inputRows []int64,
+	typs []types.Type, destinations []*vector.Vector, selection *bitmap.Bitmap,
 	state *ExactScanState, mp *mpool.MPool) (stats ExactScanStats, err error) {
 	if state == nil || state.filter == nil || mp == nil || len(entries) == 0 || len(entries) != len(typs) || len(entries) != len(destinations) {
 		return stats, moerr.NewInvalidInputNoCtx("invalid exact scan materialization request")
@@ -144,14 +147,18 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 		} else if n != v.Length() {
 			return stats, moerr.NewInvalidInputNoCtx("exact scan column lengths differ")
 		}
-		if v.HasGrouping() {
-			eligible = false
-		}
 	}
-	for _, row := range inputRows {
-		if row < 0 || row >= int64(n) {
+	var inputRows []int64
+	if selection != nil {
+		if last := selection.Len(); last > int64(n) && selection.CountRange(uint64(n), uint64(last)) > 0 {
 			return stats, moerr.NewInvalidInputNoCtx("invalid exact scan input selection")
 		}
+		// A non-nil empty list: an empty selection is not "every row".
+		inputRows = bitmap.AppendRows(selection, state.input[:0])
+		if inputRows == nil {
+			inputRows = []int64{}
+		}
+		state.input = inputRows
 	}
 	for _, p := range state.filter.predicates {
 		if p.Column >= len(typs) || typs[p.Column].Oid != p.Type.Oid || typs[p.Column].Scale != p.Type.Scale {
@@ -171,9 +178,6 @@ func MaterializeExactScan(ctx context.Context, entries []fileservice.IOEntry,
 	}
 	rows := inputRows
 	if eligible {
-		if state.rows == nil {
-			state.rows = vector.GetSels()
-		}
 		if need := max(n, len(inputRows)); cap(state.rows) < need {
 			state.rows = make([]int64, 0, need)
 		}
@@ -285,7 +289,7 @@ func selectExactOrdered[T, C exactOrdered](s *ExactScanState, v *vector.Vector, 
 		count = len(rows)
 	}
 	nulls := v.GetNulls()
-	hasNulls := !nulls.EmptyByFlag()
+	hasNulls := !nulls.IsEmpty()
 	switch p.Op {
 	case ExactScanEQ:
 		for i := 0; i < count; i++ {

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"time"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -40,22 +41,26 @@ type Source interface {
 	Read(context.Context) (*batch.Batch, error)
 	Close() error
 }
-type SourceFactory func(*process.Process, *vector.AllocationAccountSelection, *mpool.AllocationAccount) (Source, error)
+type SourceFactory func(*process.Process, *mpool.MPool, *mpool.AllocationAccount) (Source, error)
 type SourceCompiler func(*plan.Node) (SourceFactory, error)
 
 type nodeTemplate struct {
-	countFoundRows bool
-	readerIDs      []int
-	node           *plan.Node
-	expressions    *colexec.DependentExpressionProgram
-	source         SourceFactory
-	output         []types.Type
-	children       []int32
-	kernel         KernelFactory
-	inputExtra     int
-	bounds         *colexec.DependentExpressionProgram
-	limitIndex     int
-	offsetIndex    int
+	countFoundRows   bool
+	valuesWarningRow uint64
+	readerIDs        []int
+	node             *plan.Node
+	expressions      *colexec.DependentExpressionProgram
+	source           SourceFactory
+	output           []types.Type
+	children         []int32
+	kernel           KernelFactory
+	inputExtra       int
+	bounds           *colexec.DependentExpressionProgram
+	limitIndex       int
+	offsetIndex      int
+	// inputProjection marks the virtual projection feeding one kernel input.
+	// It shares the kernel node's id; that node counts the rows it is supplied.
+	inputProjection bool
 }
 type regionTemplate struct {
 	owner         uint32
@@ -161,7 +166,7 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 						Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: int32(j)}}})
 				}
 			}
-			nt := &nodeTemplate{node: n, children: append([]int32(nil), n.Children...)}
+			nt := &nodeTemplate{node: n, valuesWarningRow: n.ValuesWarningRow(), children: append([]int32(nil), n.Children...)}
 			nt.limitIndex, nt.offsetIndex = -1, -1
 			var bounds []*plan.Expr
 			if n.Limit != nil && n.NodeType != plan.Node_PARTITION {
@@ -221,7 +226,7 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 						continue
 					}
 					projection := &plan.Node{NodeType: plan.Node_PROJECT, NodeId: n.NodeId, Children: []int32{n.Children[j]}, ProjectList: exprs}
-					input := &nodeTemplate{node: projection, children: projection.Children}
+					input := &nodeTemplate{node: projection, children: projection.Children, inputProjection: true}
 					if err = input.compileExpressions(ctx, exprs); err != nil {
 						return nil, err
 					}
@@ -309,9 +314,16 @@ type Execution struct {
 	affectedRows uint64
 	template     *Template
 	proc         *process.Process
-	allocation   *vector.AllocationAccountSelection
+	allocation   *mpool.MPool
 	main         *region
 	account      *mpool.AllocationAccount
+	// analysis, indexed by plan node id, receives each node's rows and time.
+	// It is nil when nothing analyzes this execution.
+	analysis []vm.AnalyzedNode
+	// analysisOwner is the dependent operator's analyzer. Each node step is a
+	// child call of it, so the operator keeps the work between steps, such as
+	// materializing a source in Accept.
+	analysisOwner process.Analyzer
 }
 
 // CountFoundRowsAt designates the main statement's pagination before the
@@ -325,7 +337,7 @@ func (t *Template) CountFoundRowsAt(nodeID int32) error {
 	return nil
 }
 
-func (t *Template) NewExecution(proc *process.Process, allocation *vector.AllocationAccountSelection, accounts ...*mpool.AllocationAccount) (*Execution, error) {
+func (t *Template) NewExecution(proc *process.Process, allocation *mpool.MPool, accounts ...*mpool.AllocationAccount) (*Execution, error) {
 	if proc == nil || allocation == nil {
 		return nil, moerr.NewInternalErrorNoCtx("dependent execution requires owner")
 	}
@@ -582,11 +594,11 @@ func (r *region) close(cause error) error {
 			c.source = nil
 		}
 		if c.ownedInput != nil {
-			c.ownedInput.Clean(r.proc.Mp())
+			c.ownedInput.Clean(c.ownedInputMP)
 			c.ownedInput = nil
 		}
 		if c.output != nil {
-			c.output.Clean(r.proc.Mp())
+			c.output.Clean(r.execution.allocation)
 			c.output = nil
 		}
 		c.input = nil
@@ -610,26 +622,28 @@ type cursor struct {
 	sourcePending  bool
 	edge           *sourceEdge
 	ownedInput     *batch.Batch
-	region         *region
-	template       *nodeTemplate
-	source         Source
-	input          *batch.Batch
-	output         *batch.Batch
-	row            int
-	expr           int
-	frame          *colexec.DependentExpressionFrame
-	eof            bool
-	busy           bool
-	kernel         *nativeKernel
-	pendingInput   int
-	boundFrame     *colexec.DependentExpressionFrame
-	boundPC        int
-	boundDone      bool
-	limit          uint64
-	offset         uint64
-	emitted        uint64
-	foundRows      uint64
-	countedRow     bool
+	// ownedInputMP is the pool ownedInput belongs to (its source's).
+	ownedInputMP *mpool.MPool
+	region       *region
+	template     *nodeTemplate
+	source       Source
+	input        *batch.Batch
+	output       *batch.Batch
+	row          int
+	expr         int
+	frame        *colexec.DependentExpressionFrame
+	eof          bool
+	busy         bool
+	kernel       *nativeKernel
+	pendingInput int
+	boundFrame   *colexec.DependentExpressionFrame
+	boundPC      int
+	boundDone    bool
+	limit        uint64
+	offset       uint64
+	emitted      uint64
+	foundRows    uint64
+	countedRow   bool
 }
 type pullTask struct {
 	maxRows int
@@ -639,7 +653,43 @@ type pullTask struct {
 	charged uint64
 }
 
+// analyzer returns the analyzer of the plan node this cursor runs, or nil when
+// the execution is not analyzed.
+func (c *cursor) analyzer() process.Analyzer {
+	nodes := c.region.execution.analysis
+	if id := int(c.template.node.NodeId); id >= 0 && id < len(nodes) {
+		return nodes[id].Analyzer
+	}
+	return nil
+}
+
+// recordInput counts a batch this node consumes. A kernel's input projection
+// counts nothing: the kernel node counts the projected batches it is supplied.
+func (c *cursor) recordInput(b *batch.Batch) {
+	if a := c.analyzer(); a != nil && !c.template.inputProjection {
+		a.Input(b)
+	}
+}
+
+// Step runs only this node's work, because its children run as separate
+// continuations; so the node's analyzer times exactly this node.
 func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
+	c := t.cursor
+	a := c.analyzer()
+	if a == nil {
+		return t.step(ctx)
+	}
+	defer c.region.execution.analysisOwner.ChildrenCallStop(time.Now())
+	a.Start()
+	defer a.Stop()
+	step, err := t.step(ctx)
+	if err == nil && step.Done && t.result != nil && !c.template.inputProjection {
+		a.Output(t.result)
+	}
+	return step, err
+}
+
+func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 	c := t.cursor
 	r := c.region
 	if !t.started {
@@ -712,7 +762,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 				return vm.ContinuationStep{Done: true}, nil
 			}
 			if c.ownedInput != nil {
-				c.ownedInput.Clean(r.proc.Mp())
+				c.ownedInput.Clean(c.ownedInputMP)
 				c.ownedInput = nil
 			}
 			c.input = nil
@@ -785,6 +835,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 			if err != nil {
 				return vm.ContinuationStep{}, err
 			}
+			c.recordInput(c.input)
 			if c.input == nil {
 				c.eof = true
 			}
@@ -796,6 +847,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 			if err != nil {
 				return vm.ContinuationStep{}, err
 			}
+			c.frame.ValuesWarningRow = c.template.valuesWarningRow
 			c.expr = 0
 			c.countedRow = false
 		}
@@ -846,11 +898,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 			}
 			c.output = batch.NewWithSize(noutputs)
 			for i, typ := range c.template.output[:noutputs] {
-				var err error
-				c.output.Vecs[i], err = vector.NewOffHeapVecWithTypeAndAllocation(typ, r.execution.allocation)
-				if err != nil {
-					return vm.ContinuationStep{}, err
-				}
+				c.output.Vecs[i] = vector.NewVec(typ, r.execution.allocation)
 			}
 		}
 		for i, vec := range c.output.Vecs {
@@ -858,7 +906,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 			if err != nil {
 				return vm.ContinuationStep{}, err
 			}
-			if err = vec.UnionOne(value, 0, r.proc.Mp()); err != nil {
+			if err = vec.UnionOne(value, 0, r.execution.allocation); err != nil {
 				return vm.ContinuationStep{}, err
 			}
 		}
@@ -884,6 +932,7 @@ func (t *pullTask) Accept(child vm.Continuation) error {
 			t.cursor.sourcePending = false
 			return t.cursor.edge.accept(p.result)
 		}
+		t.cursor.recordInput(p.result)
 		if t.cursor.kernel != nil {
 			return t.cursor.kernel.supply(t.cursor.pendingInput, p.result)
 		}

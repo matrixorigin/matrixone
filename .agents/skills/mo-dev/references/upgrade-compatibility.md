@@ -1,103 +1,118 @@
 # Upgrade compatibility contract
 
-MatrixOne supports **shutdown upgrade only**: stop every service in the cluster,
-replace the binaries, start the cluster. Rolling upgrade, where old and new
-CN/TN/LogService/proxy binaries serve one cluster at the same time, is not
-supported. Downgrade (starting an older binary on data written by a newer one)
-is not supported.
+MatrixOne supports **shutdown upgrade only**. Stop all services, replace the
+binaries and restart on the same data. Rolling upgrades and in-place downgrades
+are outside the supported path.
 
-Apply this contract when designing, implementing, or reviewing any change that
-touches RPC messages, plan/pipeline encoding, persisted state, or upgrade.
+Follow the changed operation to the consumer identified in the existing change
+map. A dependency can change identifier matching or stored keys even when the
+format stays the same. Use only the applicable sections. Reuse author or CI
+evidence for the same source, behavior and artifact while its inputs remain valid.
+
+## Choose the predecessor and check released capabilities
+
+- When a check needs a released baseline, pin the supported official artifact
+  or published tag and commit. For a patch, use the latest supported GA
+  predecessor on its release line. For the next major, use the latest GA of
+  the supported predecessor line at release time. `releases/latest` can point
+  to a different hotfix line. Add older sources only for distinct supported
+  paths. Identify any required source that could not be verified.
+- At a **release cut**, compare the predecessor's public registrations and
+  behavior tests toward the candidate. Inspect maintenance fixes since the
+  last reconciled release, or since divergence on the first pass, including
+  fixes absent from release notes. Look for target-side removals and
+  capabilities never ported. Track pending maintenance features separately
+  and refresh the affected comparison if another GA ships before the cut.
+- A **PR or forward-port** checks its affected capability. Exercise the old
+  entry point with its expected result or error, or verify the supported
+  replacement for an explicitly retired feature. For a stateless contract,
+  reuse a focused target test with a documented or released result, or a
+  compatible client.
+
+## Check shared ID allocations and overloads
+
+- Compare changed allocations at pinned release and peer-branch revisions
+  sharing the registry. Check names moving to different numbers, numbers reused by
+  other names, and released or reserved slots. Exclude the end sentinel.
+  Distinguish candidate conflicts from existing divergence. Before landing
+  an allocation, refresh only comparisons whose registry inputs changed.
+- Follow the consumer to executable dispatch. It can use the encoded function
+  ID, rebind a saved name while keeping the overload ordinal, or rebind SQL.
+  Check affected positions, argument and result types, and whether a new
+  overload shadows a released call. For a fresh allocation that preserves
+  existing calls, the registry comparison and binding evidence close the
+  upgrade check. Use the repository checker where available.
 
 ## Catalog upgrades follow release boundaries
 
-The supported upgrade boundary is a **released deployment to the target
-release**, not one Git commit to the next. Product release numbers and internal
-catalog versions are separate identifiers; resolve the catalog identity from
-the actual supported source release.
+- Both release lines share the published catalog history. Resolve the pair
+  `(Version, VersionOffset)` from the release. A patch with unchanged catalog
+  semantics may reuse that pair. Freeze shipped entries, order and effects,
+  including SQL inherited from shared definitions. New migrations after
+  publication need a successor version with its own offset. Per-tenant
+  progress recorded by version cannot distinguish two offsets.
+- Consolidate unpublished migrations under one pending target. If the
+  maintenance line ships that version first, carry its published entries
+  forward and move the remaining migrations to the successor. Differences
+  between development snapshots alone do not establish a supported upgrade.
+- For release validation or a change requiring or altering a migration, stop
+  the official predecessor and open its data on the candidate. Check the source
+  and final catalog pair, final readiness and the affected system or tenant
+  operation. Use an existing tenant for tenant migrations, and check fresh
+  bootstrap when initialization changes. Where progress can be interrupted,
+  verify failed steps roll back and retries finish without duplicating committed
+  effects. At release, reopen the migrated data after restart.
 
-- Maintain one pending catalog target for the upcoming release. Before that
-  target is released, consolidate necessary migrations under its existing
-  owners. Do not create a new catalog version, intermediate route, compatibility
-  branch or compatibility test solely to upgrade from an earlier unreleased main commit.
-- Freeze the catalog version, offset, entry ordering and migration effects when
-  released. Do not let a published migration change indirectly through mutable
-  shared SQL definitions. Subsequent changes belong to the next release's
-  target; retain published steps needed by supported upgrade paths.
-- Unreleased main catalogs are not supported upgrade sources. Development
-  environments may need to be rebuilt when their catalog layout changes. Do
-  not infer a supported path merely because two commits have different offsets,
-  or assume identical version/offset markers identify identical unreleased
-  layouts.
-- For a new upgrade version or compatibility branch, name the supported released
-  source and the persisted input that requires it. Compatibility only with an
-  unpublished commit is not sufficient justification. Any exception requires an
-  explicit supported deployment and upgrade contract.
+## Preserve or explicitly migrate released semantics
 
-Validate fresh installation and upgrades from supported releases, using pinned
-release tags and resolved commits as source fixtures. Use the latest supported
-release as the default baseline; retain older-source cases where their supported
-paths exercise distinct contracts. Do not use the previous commit or a moving
-main branch as the release compatibility baseline. Synthetic versions in unit
-tests may exercise framework behavior; they do not establish supported
-deployment sources.
-
-This boundary does not weaken recovery within a supported upgrade: still verify
-transaction rollback, retry, committed partial progress, restart and completion
-without duplicate effects. Reuse the existing upgrade owners and recovery paths
-rather than adding a separate state machine for development history.
+- For an affected stored definition, use a release-produced fixture to check
+  its meaning on old rows and later writes. For example, omit the defaulted
+  column on INSERT, resolve the original identifiers, or recompute a generated
+  key and verify lookup and duplicate rejection. Compare fresh definitions
+  when they intentionally bind differently. A decoder may need just archived
+  bytes. Use a stopped upgrade when startup and reopened state matter together.
+- Keep released IDs decodable while supported artifacts carry them. If existing
+  values must change, use the owning binder, decoder or migration path. Verify
+  materialized values, dependent indexes and resumable rebuild where affected.
+  Resolve legacy behavior outside the per-row path when possible.
+- For backup or snapshot restore, check the format and binding evidence
+  available to the loader. A SQL-only archive may admit two meanings for the
+  same DDL. Verify unresolved or contradictory bindings are rejected before
+  the target definition or rows change. On success, use the restored object. To
+  attribute a failure to the base, use the same artifact on the clean base
+  and an unaffected control if needed.
+- For documented exclusions, verify the prescribed preflight, rejection and
+  recovery for the affected state. If recovery requires a stopped pre-upgrade
+  backup, state which subsequent writes restoring it would lose. The 4.2 guide
+  gives examples for historical CDC and Iceberg snapshots.
+  [4.2 shutdown upgrade guide](../../../../docs/guides/upgrade-4.2-to-main.md)
 
 ## In-cluster RPC: no mixed-version obligations
 
-Peers inside one cluster always run the same binary. Therefore:
-
-- Do not add a per-feature `MORPCVersion` constant, bump `MORPCLatestVersion`,
-  or gate a feature on `AllCNsSupportProtocol`, a heartbeat-reported protocol
-  version, or any other "all peers support X" capability check.
-- Do not add legacy encode/decode paths, neutral fallbacks, or downgraded plans
-  for an older peer.
-- A new or changed proto field, plan node, operator, table function, function
-  overload, query-service method, or `mo_ctl` command needs no version gate.
-- Reviewers must not request these mechanisms or block a change for lacking
-  them. "An old CN would not understand this" is not a finding.
-
-Existing gates stay until a dedicated cleanup PR removes them. Do not extend
-them for new features, and do not remove unrelated gates inside a feature PR.
+CN, TN, LogService and proxy run the same binary after shutdown. An internal
+proto field, plan node, operator or function needs only same-generation peers.
+Per-feature `MORPCVersion` gates, `AllCNsSupportProtocol` probes and old-peer
+fallbacks have no supported consumer on that path. Leave existing gates to a
+dedicated cleanup. A review finding must identify an affected supported consumer.
 
 ## When to bump MORPCVersion
 
-`MORPCVersion` is a protocol generation, like the NFS major version. It changes
-rarely, only when:
-
-1. the RPC framing, handshake, or message envelope changes so that two different
-   generations would misdecode each other's bytes; the bump exists so that a
-   misconfigured mixed deployment fails at connect time instead of corrupting
-   data; or
-2. the project deliberately reintroduces mixed-version operation as a supported
-   mode, which is a design-level decision recorded in a design document.
-
-Adding features, fields, operators, or functions is never by itself a reason
-to bump.
+Change `MORPCLatestVersion` when incompatible RPC framing, handshake or envelope
+would cause different generations to misdecode bytes. Reject the mismatch at
+connect time. A deliberate project decision to support mixed-version execution
+also requires a new protocol design.
 
 ## What still must stay compatible
 
-Shutdown upgrade still means a new binary starts on data an older binary
-wrote. These remain hard compatibility contracts and valid review findings:
+Retained catalog and tenant data, TAE objects and checkpoints, WAL/LogService
+records, saved definitions, index files, backups and configuration remain in
+scope even if they originated before the supported predecessor. For a new
+disk format or a change to its selection, verify that an existing setting
+or default still writes the released layout and that explicit opt-in selects
+the new layout. Check the emitted format with a known fixture, format marker
+or independent reader. Reuse existing format-equivalence evidence for a
+buffer-only refactor.
 
-- **Persisted state:** catalog rows and system tables, TAE object/block and
-  checkpoint formats, WAL/LogService records, persisted views/plans/expressions,
-  index metadata and index files, configuration files. A new binary must read
-  persisted data from supported released sources, either directly or through a
-  bootstrap upgrade step. A supported deployment's retained data and snapshots
-  remain in scope even when originally created by an earlier release. New on-disk
-  formats are opt-in; never flip a global default.
-- **Upgrade steps:** catalog/schema migrations run once at startup, are
-  idempotent, and survive a crash part-way through followed by a restart.
-- **Backup/restore:** a backup taken by an older binary restores on a newer one.
-- **External boundaries:** the MySQL client protocol, and anything that crosses
-  a cluster boundary (cross-cluster publication/subscription, CDC sinks,
-  external tools) keep their own compatibility rules. Shutdown upgrade of one
-  cluster does not make the other side the same version.
-
-A valid compatibility finding names one of these surfaces and a concrete input
-written by the older binary that the newer binary misreads, rejects, or loses.
+MySQL clients, cross-cluster publication/subscription,
+CDC sinks and external tools can be independently versioned. Validate the
+changed producer/consumer direction against its supported input.

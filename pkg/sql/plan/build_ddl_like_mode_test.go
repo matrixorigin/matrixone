@@ -29,6 +29,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPartitionLikeIndexOrder(t *testing.T) {
+	// The parent acquired a multi-table index before its UNIQUE index. CREATE
+	// builds UNIQUE first; each physical component still has to match its parent.
+	idx := func(name, role string) *plan.IndexDef {
+		return &plan.IndexDef{IndexName: name, IndexAlgoTableType: role}
+	}
+	parent := []*plan.IndexDef{idx("v", "metadata"), idx("v", "entries"), idx("u", "")}
+	child := &plan.CreateTable{
+		TableDef:    &plan.TableDef{Indexes: []*plan.IndexDef{idx("u", ""), idx("v", "metadata"), idx("v", "entries")}},
+		IndexTables: []*plan.TableDef{{Name: "unique_table"}, {Name: "metadata_table"}, {Name: "entries_table"}},
+	}
+	require.NoError(t, alignPartitionIndexTables(t.Context(), child, parent))
+	require.Equal(t, parent, child.TableDef.Indexes)
+	require.Equal(t, "metadata_table", child.IndexTables[0].Name)
+	require.Equal(t, "entries_table", child.IndexTables[1].Name)
+	require.Equal(t, "unique_table", child.IndexTables[2].Name)
+
+	parent[1] = idx("v", "centroids")
+	require.ErrorContains(t, alignPartitionIndexTables(t.Context(), child, parent), "centroids")
+}
+
 func TestCreateTableLikePreservesTextCollationMetadata(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	stmt, err := mysql.ParseOne(t.Context(), `create table source_t(
@@ -38,7 +59,7 @@ func TestCreateTableLikePreservesTextCollationMetadata(t *testing.T) {
 	) collate utf8mb4_bin`, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	FindColumn(source.Cols, "packed").Typ.Charset = uint32(types.CharsetBinary)
@@ -47,7 +68,7 @@ func TestCreateTableLikePreservesTextCollationMetadata(t *testing.T) {
 	likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
 	require.NoError(t, err)
 	defer likeStmt.Free()
-	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 	require.NoError(t, err)
 	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), clone.DefaultCharset)
@@ -68,7 +89,7 @@ func TestCreateTableLikePreservesGeneralCIDefaultWhenServerUsesBin(t *testing.T)
 		"create table source_general(v varchar(10)) collate utf8mb4_general_ci", 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	mock.ctxt.tables["source_general"] = built.GetDdl().GetCreateTable().GetTableDef()
 
@@ -76,7 +97,7 @@ func TestCreateTableLikePreservesGeneralCIDefaultWhenServerUsesBin(t *testing.T)
 		"create table clone_general like source_general", 1)
 	require.NoError(t, err)
 	defer likeStmt.Free()
-	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 	require.NoError(t, err)
 	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
 	require.Equal(t, uint32(types.CharsetUTF8), clone.DefaultCharset)
@@ -92,7 +113,7 @@ func TestCreateTableLikePreservesLegacyBytewiseTextBehavior(t *testing.T) {
 	)`, 1)
 	require.NoError(t, err)
 	defer stmt.Free()
-	built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 	require.NoError(t, err)
 	source := built.GetDdl().GetCreateTable().GetTableDef()
 	source.DefaultCharset = uint32(types.CharsetLegacy)
@@ -102,7 +123,7 @@ func TestCreateTableLikePreservesLegacyBytewiseTextBehavior(t *testing.T) {
 	likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
 	require.NoError(t, err)
 	defer likeStmt.Free()
-	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 	require.NoError(t, err)
 	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
 	// The legacy identity is reconstructed as the explicit bytewise collation;
@@ -146,7 +167,7 @@ func TestCreateTableLikePreservesCheckAcrossSQLModes(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, stmts, 1)
 		defer stmts[0].Free()
-		built, err := BuildPlan(mock.CurrentContext(), stmts[0], false)
+		built, err := BuildPlan(mock.CurrentContext(), stmts[0], false, nil)
 		require.NoError(t, err)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}
@@ -196,7 +217,7 @@ func TestCreateTableLikeCloneProvenance(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "create table source_t(a int check (a > 0))", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			source.Createsql = tc.sql
@@ -207,7 +228,7 @@ func TestCreateTableLikeCloneProvenance(t *testing.T) {
 			likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
 			require.NoError(t, err)
 			defer likeStmt.Free()
-			clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+			clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 			if tc.wantError {
 				require.Error(t, err)
 				return
@@ -230,7 +251,7 @@ func TestCreateTableLikeRequiresCheckProtocol(t *testing.T) {
 		stmt, err := mysql.ParseOne(t.Context(), "create table source_t(a int check (a > 0))", 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+		built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 		require.NoError(t, err)
 		return built.GetDdl().GetCreateTable().GetTableDef()
 	}()
@@ -258,7 +279,7 @@ func TestCreateTableLikeRequiresCheckProtocol(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = BuildPlan(mock.CurrentContext(), stmt, false)
+			_, err = BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			require.ErrorContains(t, err, "protocol version 7")
 		})
 	}
@@ -277,7 +298,7 @@ func TestRecoverLegacyChecksFailureDoesNotPublishPartialConstraints(t *testing.T
 			stmt, err := mysql.ParseOne(t.Context(), "create table source_t(a int)", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			source.Createsql = legacySQL
@@ -366,7 +387,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), tc.baseSQL, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 
 			source := built.GetDdl().GetCreateTable().GetTableDef()
@@ -377,7 +398,7 @@ func TestCreateTableLikePreservesLegacyCheck(t *testing.T) {
 			likeStmt, err := mysql.ParseOne(t.Context(), "create table clone_t like source_t", 1)
 			require.NoError(t, err)
 			defer likeStmt.Free()
-			clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false)
+			clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
 			if tc.wantAmbiguous {
 				require.ErrorContains(t, err, "ambiguous SQL mode")
 				return
@@ -435,7 +456,7 @@ func TestCloneRestorePreservesExplicitCheckNames(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "create table source_t(a int, constraint ck_positive check (a > 0))", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			built, err := BuildPlan(mock.CurrentContext(), stmt, false)
+			built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
 			require.NoError(t, err)
 			source := built.GetDdl().GetCreateTable().GetTableDef()
 			require.Len(t, source.Checks, 1)
@@ -457,4 +478,27 @@ func TestCloneRestorePreservesExplicitCheckNames(t *testing.T) {
 			require.Equal(t, "`a` > 0", clone.Checks[0].OriginSql)
 		})
 	}
+}
+
+// A released catalog may store ENUM labels that are equal after trimming, e.g.
+// a space, red and the empty string. CREATE TABLE LIKE (and CLONE/restore, which share this
+// planner) must reproduce that domain and its ordinals instead of rejecting it.
+func TestCreateTableLikePreservesLegacyPaddedEnumDomain(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	stmt, err := mysql.ParseOne(t.Context(), "create table legacy_enum_src(v enum('x','red'))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(mock.CurrentContext(), stmt, false, nil)
+	require.NoError(t, err)
+	source := built.GetDdl().GetCreateTable().GetTableDef()
+	FindColumn(source.Cols, "v").Typ.Enumvalues = " ,red,"
+	mock.ctxt.tables["legacy_enum_src"] = source
+
+	likeStmt, err := mysql.ParseOne(t.Context(), "create table legacy_enum_clone like legacy_enum_src", 1)
+	require.NoError(t, err)
+	defer likeStmt.Free()
+	clonePlan, err := BuildPlan(mock.CurrentContext(), likeStmt, false, nil)
+	require.NoError(t, err)
+	clone := clonePlan.GetDdl().GetCreateTable().GetTableDef()
+	require.Equal(t, " ,red,", FindColumn(clone.Cols, "v").Typ.Enumvalues)
 }

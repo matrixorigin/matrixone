@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/go-units"
 	"github.com/spf13/cobra"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -38,7 +39,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -146,7 +146,7 @@ type catalogArg struct {
 	ctx     *inspectContext
 	outfile *os.File
 	tbl     *catalog.TableEntry
-	verbose common.PPLevel
+	verbose model.PPLevel
 }
 
 func (c *catalogArg) PrepareCommand() *cobra.Command {
@@ -162,20 +162,20 @@ func (c *catalogArg) PrepareCommand() *cobra.Command {
 	return catalogCmd
 }
 
-func switchPPL(count int) common.PPLevel {
+func switchPPL(count int) model.PPLevel {
 	switch count {
 	case 0:
-		return common.PPL0
+		return model.PPL0
 	case 1:
-		return common.PPL1
+		return model.PPL1
 	case 2:
-		return common.PPL2
+		return model.PPL2
 	case 3:
-		return common.PPL3
+		return model.PPL3
 	case 4:
-		return common.PPL4
+		return model.PPL4
 	default:
-		return common.PPL1
+		return model.PPL1
 	}
 }
 
@@ -234,7 +234,7 @@ type objStatArg struct {
 	ctx              *inspectContext
 	tbl              *catalog.TableEntry
 	topk, start, end int
-	verbose          common.PPLevel
+	verbose          model.PPLevel
 }
 
 func (c *objStatArg) PrepareCommand() *cobra.Command {
@@ -487,9 +487,9 @@ func (c *objectPruneArg) Run() error {
 		"%vtotal: %d, stale: %d, selected: %d, minR: %d, maxR: %d, avgR: %d, minS: %v, maxS: %v, avgS: %v, taskid: %d",
 		pad,
 		total, stale, selected, minR, maxR, totalR/selected,
-		common.HumanReadableBytes(minS),
-		common.HumanReadableBytes(maxS),
-		common.HumanReadableBytes(totalS/selected),
+		units.BytesSize(float64(minS)),
+		units.BytesSize(float64(maxS)),
+		units.BytesSize(float64(totalS/selected)),
 		id,
 	))...)
 
@@ -667,7 +667,7 @@ type infoArg struct {
 	tbl     *catalog.TableEntry
 	obj     *catalog.ObjectEntry
 	blkn    int
-	verbose common.PPLevel
+	verbose model.PPLevel
 }
 
 func (c *infoArg) PrepareCommand() *cobra.Command {
@@ -731,9 +731,9 @@ func (c *infoArg) Run() error {
 		if schema.HasSortKey() {
 			zm := c.obj.SortKeyZoneMap()
 			var zmstr string
-			if c.verbose <= common.PPL1 {
+			if c.verbose <= model.PPL1 {
 				zmstr = zm.String()
-			} else if c.verbose == common.PPL2 {
+			} else if c.verbose == model.PPL2 {
 				zmstr = zm.StringForCompose()
 			} else {
 				zmstr = zm.StringForHex()
@@ -859,7 +859,7 @@ func (o *objectVisitor) OnTable(table *catalog.TableEntry) error {
 	}
 	o.tbl++
 
-	stat, _ := table.ObjectStats(common.PPL0, 0, -1, false)
+	stat, _ := table.ObjectStats(model.PPL0, 0, -1, false)
 	heap.Push(&o.candidates, mItem{objcnt: stat.ObjectCnt, did: table.GetDB().ID, tid: table.ID})
 	if o.candidates.Len() > o.topk {
 		heap.Pop(&o.candidates)
@@ -1196,7 +1196,7 @@ func (c *manifestArg) String() string {
 }
 
 func (c *manifestArg) Run() error {
-	data, err := GenerateManifestPretty(c.tbl, c.dataDir)
+	data, err := GenerateManifestPretty(c.tbl, c.dataDir, c.ctx.db.Runtime.Now())
 	if err != nil {
 		return err
 	}

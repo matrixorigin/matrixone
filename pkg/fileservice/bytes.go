@@ -16,9 +16,9 @@ package fileservice
 
 import (
 	"context"
-	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 )
 
@@ -38,7 +38,7 @@ type Bytes struct {
 	// cacheAdmissionOwner identifies a cache that deliberately allocated this
 	// as a transient read buffer because it could not reserve cache capacity.
 	cacheAdmissionOwner *fscache.DataOwner
-	refs                atomic.Int32
+	refs                refs.Count
 }
 
 // cacheDataReservation accounts for a buffer that has been allocated for a
@@ -47,6 +47,7 @@ type Bytes struct {
 type cacheDataReservation interface {
 	commit()
 	release()
+	pending() bool
 }
 
 func NewBytes(data []byte) *Bytes {
@@ -87,35 +88,24 @@ func (b *Bytes) Slice(length int) fscache.Data {
 }
 
 // Retain increments the reference count. It refuses to resurrect a released
-// object: incrementing is only possible while the observed count is positive,
-// so a Release that wins the 1 -> 0 transition is final.
+// object, so a Release that wins the 1 -> 0 transition is final.
 func (b *Bytes) Retain() {
-	for {
-		n := b.refs.Load()
-		if n <= 0 {
-			panic("Bytes.Retain: use after free")
-		}
-		if b.refs.CompareAndSwap(n, n+1) {
-			return
-		}
-	}
+	b.refs.Retain()
 }
 
 // Release decrements the reference count. The caller that drops the count to
 // zero deallocates; further Release or Retain calls panic.
 func (b *Bytes) Release() {
-	n := b.refs.Add(-1)
-	if n == 0 {
-		// Last reference: no other goroutine may legally touch b anymore
-		// (Retain from zero panics), so plain writes are safe here.
-		if reservation, ok := b.reservation.(recyclableCacheDataReservation); ok &&
-			!b.doNotReuse && reservation.recycle(b) {
-			return
-		}
-		b.releaseAllocation()
-	} else if n < 0 {
-		panic("Bytes.Release: double free")
+	if !b.refs.Release() {
+		return
 	}
+	// Last reference: no other goroutine may legally touch b anymore
+	// (Retain from zero panics), so plain writes are safe here.
+	if reservation, ok := b.reservation.(recyclableCacheDataReservation); ok &&
+		!b.doNotReuse && reservation.recycle(b) {
+		return
+	}
+	b.releaseAllocation()
 }
 
 // releaseAllocation returns the native allocation and drops any pending cache
@@ -135,7 +125,7 @@ func (b *Bytes) releaseAllocation() {
 }
 
 var _ fscache.DataOwnership = (*Bytes)(nil)
-var _ fscache.DataCacheReservation = (*Bytes)(nil)
+var _ fscache.DataCachePendingReservation = (*Bytes)(nil)
 var _ fscache.DataCacheAdmission = (*Bytes)(nil)
 
 // CommitCacheReservation transfers pending capacity accounting to the FIFO
@@ -144,6 +134,11 @@ func (b *Bytes) CommitCacheReservation() {
 	if b.reservation != nil {
 		b.reservation.commit()
 	}
+}
+
+// CacheReservationPending reports whether b holds a reservation not yet committed.
+func (b *Bytes) CacheReservationPending() bool {
+	return b.reservation != nil && b.reservation.pending()
 }
 
 // CacheAdmissionAllowed reports whether this data can enter the destination

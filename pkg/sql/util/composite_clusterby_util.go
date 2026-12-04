@@ -22,8 +22,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"go.uber.org/zap"
 )
 
 func JudgeIsCompositeClusterByColumn(s string) bool {
@@ -89,18 +92,20 @@ func GetClusterByColumnOrder(cbName, colName string) int {
 }
 
 // build the clusterBy key's vector of the cluster table according to the composite column name, and append the result vector to batch
+// attrs: names of bat's columns
 // cbName: column name of composite column
-func FillCompositeClusterByBatch(bat *batch.Batch, cbName string, proc *process.Process) error {
+func FillCompositeClusterByBatch(bat *batch.Batch, attrs []string, cbName string, proc *process.Process) error {
 	names := SplitCompositeClusterByColumnName(cbName)
-	return FillCompositeKeyBatch(bat, cbName, names, proc)
+	return FillCompositeKeyBatch(bat, attrs, cbName, names, proc)
 }
 
 // build the vector of the composite key, and append the result vector to batch
+// attrs: names of bat's columns; the caller names the appended column ckeyName
 // ckeyName: column name of composite column
 // keyParts: parts of the composite column
-func FillCompositeKeyBatch(bat *batch.Batch, ckeyName string, keyParts []string, proc *process.Process) error {
+func FillCompositeKeyBatch(bat *batch.Batch, attrs []string, ckeyName string, keyParts []string, proc *process.Process) error {
 	cCBVectorMap := make(map[string]*vector.Vector)
-	for num, attrName := range bat.Attrs {
+	for num, attrName := range attrs {
 		for _, elem := range keyParts {
 			if strings.EqualFold(attrName, elem) {
 				cCBVectorMap[elem] = bat.Vecs[num]
@@ -116,7 +121,41 @@ func FillCompositeKeyBatch(bat *batch.Batch, ckeyName string, keyParts []string,
 	if err != nil {
 		return err
 	}
-	bat.Attrs = append(bat.Attrs, ckeyName)
 	bat.Vecs = append(bat.Vecs, vec)
 	return nil
+}
+
+func GetSortOrderByName(tableDef *plan.TableDef, colName string) int {
+	if tableDef.ClusterBy != nil {
+		return GetClusterByColumnOrder(tableDef.ClusterBy.Name, colName)
+	}
+
+	if tableDef.Pkey == nil {
+		// view has no pk
+		logutil.Warn("GetSortOrderByName table has no PK",
+			zap.String("dbName", tableDef.DbName),
+			zap.String("tableName", tableDef.Name),
+			zap.String("relKind", tableDef.TableType))
+		return -1
+	}
+
+	if catalog.IsFakePkName(tableDef.Pkey.PkeyColName) {
+		return -1
+	}
+
+	if colName == tableDef.Pkey.PkeyColName {
+		return 0
+	}
+	pkNames := tableDef.Pkey.Names
+	for i := range pkNames {
+		if pkNames[i] == colName {
+			return i
+		}
+	}
+	return -1
+}
+
+func GetSortOrder(tableDef *plan.TableDef, colPos int32) int {
+	colName := tableDef.Cols[colPos].Name
+	return GetSortOrderByName(tableDef, colName)
 }

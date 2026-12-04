@@ -16,9 +16,7 @@ package bloomfilter
 
 import (
 	"bytes"
-	"sync/atomic"
 
-	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
@@ -45,7 +43,7 @@ func (bf *BloomFilter) NewHandle() *BloomFilter {
 	if bf == nil || bf.shared == nil {
 		return nil
 	}
-	atomic.AddInt32(&bf.shared.refCount, 1)
+	bf.shared.refCount.Add(1)
 
 	seedCount := len(bf.shared.hashSeed)
 	newBF := &BloomFilter{
@@ -67,7 +65,7 @@ func (bf *BloomFilter) Free() {
 	if bf == nil || bf.shared == nil {
 		return
 	}
-	if atomic.AddInt32(&bf.shared.refCount, -1) == 0 {
+	if bf.shared.refCount.TryRelease() {
 		bf.Clean()
 	} else {
 		bf.shared = nil
@@ -252,14 +250,14 @@ func (bf *BloomFilter) Unmarshal(data []byte) error {
 		return moerr.NewInternalErrorNoCtx("invalid bloomfilter data (bitmap truncated)")
 	}
 
-	var bm bitmap.Bitmap
-	bm.Unmarshal(data[:bmLen])
-
+	// Release the filter this handle held before, then reference data: the
+	// bitmap has no pool, and the caller keeps data alive while it is used.
+	bf.Free()
 	bf.shared = &sharedData{
-		bitmap:   bm,
 		hashSeed: hashSeed,
-		refCount: 1,
 	}
+	bf.shared.refCount.Store(1)
+	bf.shared.bitmap.UnmarshalNoCopy(data[:bmLen])
 
 	bf.keys = make([][]byte, hashmap.UnitLimit)
 	bf.states = make([][3]uint64, hashmap.UnitLimit)

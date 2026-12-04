@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strconv"
@@ -37,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -88,13 +88,6 @@ func (db *txnDatabase) Relations(ctx context.Context) ([]string, error) {
 }
 
 func (db *txnDatabase) relation(ctx context.Context, name string, proc any) (engine.Relation, error) {
-	common.DoIfDebugEnabled(func() {
-		logutil.Debug(
-			"Transaction.Relation",
-			zap.String("txn", db.op.Txn().DebugString()),
-			zap.String("name", name),
-		)
-	})
 	txn := db.getTxn()
 	if _, err := txnIsValid(txn.op); err != nil {
 		return nil, err
@@ -185,8 +178,7 @@ func (db *txnDatabase) RelationExists(ctx context.Context, name string, proc any
 func (db *txnDatabase) Delete(ctx context.Context, name string) error {
 	db.getTxn().beginCatalogMutation()
 	defer db.getTxn().endCatalogMutation()
-	_, err := db.deleteTable(ctx, name, false, false)
-	return err
+	return db.deleteTable(ctx, name, false, false)
 }
 
 // deleteTable deletes a table.
@@ -197,20 +189,17 @@ func (db *txnDatabase) Delete(ctx context.Context, name string) error {
 // 2. useAlterNote means that the batch sent to TN will be just used
 // to insert into or delete from mo_tables and mo_columns,
 // rather than trigger an actual create or delete operation for table.
-func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bool, useAlterNote bool) ([]engine.TableDef, error) {
+func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bool, useAlterNote bool) error {
 	var id uint64
-	var rowid types.Rowid
-	var rowids []types.Rowid
 	var colPKs [][]byte
-	var defs []engine.TableDef
 	var packer *types.Packer
 	if db.op.IsSnapOp() {
-		return nil, moerr.NewInternalErrorNoCtx("delete table in snapshot transaction")
+		return moerr.NewInternalErrorNoCtx("delete table in snapshot transaction")
 	}
 
 	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	txn := db.getTxn()
 	putter := txn.engine.packerPool.Get(&packer)
@@ -219,7 +208,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	// 1. Get id and columns infortmation to prepate delete batch
 	rel, err := db.Relation(ctx, name, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	var toDelTbl *txnTable
@@ -232,57 +221,30 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic("unknown relation type")
 	}
 
-	defs = toDelTbl.defs
 	id = toDelTbl.tableId
 	colPKs = getColPks(accountId, db.databaseName, name, toDelTbl.tableDef.Cols, packer)
 
-	// 1.1 table rowid
-	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
-
-	rmFault := func() {}
-
-	if objectio.Debug19524Injected() {
-		if rmFault, err = objectio.InjectLogRanges(
-			ctx,
-			catalog.MO_TABLES,
-		); err != nil {
-			return nil, err
+	var rows dropTableRows
+	found := false
+	// Fault checks consume a trigger. Carry the decision into the SQL fallback.
+	traceRanges := objectio.Debug19524Injected()
+	if !forAlter && !traceRanges && txn.tableOps.existAndActive(genTableKey(accountId, name, db.databaseId, db.databaseName)) == nil {
+		packer.Reset()
+		packer.EncodeUint32(accountId)
+		packer.EncodeStringType([]byte(db.databaseName))
+		packer.EncodeStringType([]byte(name))
+		rows, found, err = db.lookupTableDropRows(ctx, id, packer.Bytes(), colPKs)
+		if err != nil {
+			return err
 		}
 	}
-	res, err := execReadSql(ctx, db.op, sql, true)
-	rmFault()
-	if err != nil {
-		return nil, err
-	}
-	defer res.Close()
-	if len(res.Batches) != 1 || res.Batches[0].Vecs[0].Length() != 1 {
-		logutil.Error(
-			"FIND_TABLE deleteTableError",
-			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
-				bat := a.(*batch.Batch)
-				return common.MoBatchToString(bat, 10)
-			})),
-			zap.String("sql", sql),
-			zap.String("txn", db.op.Txn().DebugString()),
-			zap.Uint64("did", db.databaseId),
-			zap.Uint64("tid", rel.GetTableID(ctx)),
-			zap.String("workspace", db.getTxn().PPString()))
-		panic("delete table failed: query failed")
-	}
-	rowid = vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
-
-	// 1.2 table column rowids
-	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)
-	if err != nil {
-		return nil, err
-	}
-	defer res.Close()
-	for _, b := range res.Batches {
-		for i, v := 0, b.Vecs[0]; i < v.Length(); i++ {
-			rowids = append(rowids, vector.GetFixedAtNoTypeCheck[types.Rowid](v, i))
+	if !found {
+		rows, err = db.readTableDropRows(ctx, accountId, name, id, traceRanges)
+		if err != nil {
+			return err
 		}
 	}
-
+	rowid, rowids := rows.table, rows.columns
 	if len(rowids) != len(colPKs) {
 		logutil.Error(
 			"FIND_TABLE deleteTableError",
@@ -302,12 +264,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		bat, err := catalog.GenDropTableTuple(rowid, accountId, id, db.databaseId,
 			name, db.databaseName, txn.proc.Mp(), packer)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID)
+		// WriteBatch copies the rows into the workspace; the batch stays ours.
+		defer bat.Clean(txn.proc.Mp())
+		bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID, txn.proc.Mp())
 		if err != nil {
-			bat.Clean(txn.proc.Mp())
-			return nil, err
+			return err
 		}
 		if bat.RowCount() > 0 {
 			// the deleted table is not created by this txn
@@ -317,9 +280,8 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			}
 			if _, err := txn.WriteBatch(
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-				catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0]); err != nil {
-				bat.Clean(txn.proc.Mp())
-				return nil, err
+				catalog.MO_CATALOG, catalog.MO_TABLES, bat, catalog.DropTableTupleAttrs, txn.tnStores[0]); err != nil {
+				return err
 			}
 		}
 		if !forAlter {
@@ -337,13 +299,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		// The logical_id index entry is written after mo_columns to maintain this ordering.
 		bat, err := catalog.GenDropColumnTuples(rowids, colPKs, txn.proc.Mp())
 		if err != nil {
-			return nil, err
+			return err
 		}
+		defer bat.Clean(txn.proc.Mp())
 
-		bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID)
+		bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID, txn.proc.Mp())
 		if err != nil {
-			bat.Clean(txn.proc.Mp())
-			return nil, err
+			return err
 		}
 		if bat.RowCount() > 0 {
 			note := noteForDrop(id, name)
@@ -352,9 +314,8 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 			}
 			if _, err = txn.WriteBatch(
 				DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-				catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0]); err != nil {
-				bat.Clean(txn.proc.Mp())
-				return nil, err
+				catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, catalog.DropColumnTuplesAttrs, txn.tnStores[0]); err != nil {
+				return err
 			}
 		}
 	}
@@ -363,7 +324,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		// This must be after mo_columns to maintain entry ordering for TN's ParseEntryList
 		if !forAlter {
 			if err := db.syncLogicalIdIndexDelete(ctx, toDelTbl.logicalId); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
@@ -372,7 +333,60 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	key := genTableKey(accountId, name, db.databaseId, db.databaseName)
 	txn.tableCache.Delete(key)
 	txn.tableOps.addDeleteTable(key, txn.statementID, id)
-	return defs, nil
+	return nil
+}
+
+func (db *txnDatabase) readTableDropRows(ctx context.Context, accountId uint32, name string, id uint64, traceRanges bool) (dropTableRows, error) {
+	// 1.1 table rowid
+	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
+
+	rmFault := func() {}
+
+	if traceRanges {
+		var err error
+		if rmFault, err = objectio.InjectLogRanges(
+			ctx,
+			catalog.MO_TABLES,
+		); err != nil {
+			return dropTableRows{}, err
+		}
+	}
+	res, err := execReadSql(ctx, db.op, sql, true)
+	rmFault()
+	if err != nil {
+		return dropTableRows{}, err
+	}
+	defer res.Close()
+	if len(res.Batches) != 1 || res.Batches[0].Vecs[0].Length() != 1 {
+		logutil.Error(
+			"FIND_TABLE deleteTableError",
+			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
+				bat := a.(*batch.Batch)
+				return batch.MoBatchToString(bat, 10)
+			})),
+			zap.String("sql", sql),
+			zap.String("txn", db.op.Txn().DebugString()),
+			zap.Uint64("did", db.databaseId),
+			zap.Uint64("tid", id),
+			zap.String("workspace", db.getTxn().PPString()))
+		panic("delete table failed: query failed")
+	}
+	rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+
+	// 1.2 table column rowids
+	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)
+	if err != nil {
+		return dropTableRows{}, err
+	}
+	defer res.Close()
+	var rowids []types.Rowid
+	for _, b := range res.Batches {
+		for i, v := 0, b.Vecs[0]; i < v.Length(); i++ {
+			rowids = append(rowids, vector.GetFixedAtNoTypeCheck[types.Rowid](v, i))
+		}
+	}
+
+	return dropTableRows{table: rowid, columns: rowids}, nil
 }
 
 func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.TableDef) error {
@@ -399,14 +413,14 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	logicalId := tableId
 	replaceLogicalIdIndex := false
 	logicalIdFromCtx := ctx.Value(defines.LogicalIdKey{})
-	// A base-table recreate puts its old logical ID in the statement context. The
-	// same context is also used to create its hidden index tables, which must keep
-	// their own logical IDs instead of inheriting the base table's logical ID.
+	// Hidden indexes own independent logical IDs even if their CREATE
+	// context carries a logical ID from the base table.
 	if logicalIdFromCtx != nil && !strings.HasPrefix(name, catalog.IndexTableNamePrefix) {
 		logicalId = logicalIdFromCtx.(uint64)
 		replaceLogicalIdIndex = true
 	}
-	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, nil)
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: getDDLOwnerRoleId(ctx)}
+	return db.createWithID(ctx, name, tableId, logicalId, replaceLogicalIdIndex, defs, false, nil, ownership)
 }
 
 type tableCatalogOwnership struct {
@@ -424,18 +438,20 @@ func (db *txnDatabase) createWithID(
 	defs []engine.TableDef,
 	useAlterNote bool,
 	extra *api.SchemaExtra,
-	preservedOwnership *tableCatalogOwnership,
+	ownership tableCatalogOwnership,
 ) error {
 	if db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("create table in snapshot transaction")
 	}
-	accountId, userId, _, err := getAccessInfo(ctx)
+	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return err
 	}
-	roleId := getDDLOwnerRoleId(ctx)
 	txn := db.getTxn()
-	m := txn.proc.Mp()
+	m, err := txn.workspaceAllocation()
+	if err != nil {
+		return err
+	}
 
 	// 1. inspect and **modify** defs, and construct columns
 	cols, err := catalog.GenColumnsFromDefs(accountId, name, db.databaseName, tableId, db.databaseId, defs)
@@ -452,6 +468,7 @@ func (db *txnDatabase) createWithID(
 		tbl.tableId = tableId
 		tbl.logicalId = logicalId
 		tbl.accountId = accountId
+		tbl.owner = ownership.owner
 		tbl.extraInfo = extra
 		if tbl.extraInfo == nil {
 			tbl.extraInfo = &api.SchemaExtra{}
@@ -506,7 +523,7 @@ func (db *txnDatabase) createWithID(
 				tbl.version = defVal.Version
 			}
 		}
-		tbl.extraInfo.NextColSeqnum = uint32(len(cols) - 1 /*rowid doesn't occupy seqnum*/)
+		tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(len(cols)-1))
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}
@@ -517,9 +534,12 @@ func (db *txnDatabase) createWithID(
 		tbl.primaryIdx = -1
 		tbl.primarySeqnum = -1
 		for i, col := range cols {
+			if col.Name != catalog.Row_ID {
+				tbl.extraInfo.NextColSeqnum = max(tbl.extraInfo.NextColSeqnum, uint32(col.Seqnum)+1)
+			}
 			if col.ConstraintType == catalog.SystemColPKConstraint {
 				tbl.primaryIdx = i
-				tbl.primarySeqnum = i
+				tbl.primarySeqnum = int(col.Seqnum)
 			}
 		}
 
@@ -531,8 +551,14 @@ func (db *txnDatabase) createWithID(
 	var packer *types.Packer
 	put := db.getEng().packerPool.Get(&packer)
 	defer put.Put()
-	var compositePk []byte // Declared here to be accessible in both block 3 and block 5
-	{                      // 3. Write create table batch, update tbl.rowiod
+	var compositePk []byte // The logical-ID index keeps its own stable key.
+	var tableBatch *batch.Batch
+	defer func() {
+		if tableBatch != nil {
+			tableBatch.Clean(m)
+		}
+	}()
+	{ // 3. Write create table batch, update tbl.rowiod
 
 		db := tbl.db
 		if features.IsPartition(tbl.extraInfo.FeatureFlag) {
@@ -540,8 +566,9 @@ func (db *txnDatabase) createWithID(
 		}
 		arg := catalog.Table{
 			AccountId:     accountId,
-			UserId:        userId,
-			RoleId:        roleId,
+			UserId:        ownership.creator,
+			RoleId:        ownership.owner,
+			CreatedTime:   ownership.createdTime,
 			DatabaseId:    db.databaseId,
 			DatabaseName:  db.databaseName,
 			TableName:     tbl.tableName,
@@ -557,28 +584,15 @@ func (db *txnDatabase) createWithID(
 			ExtraInfo:     api.MustMarshalTblExtra(tbl.extraInfo),
 			LogicalId:     logicalId,
 		}
-		if preservedOwnership != nil {
-			arg.UserId = preservedOwnership.creator
-			arg.RoleId = preservedOwnership.owner
-			arg.CreatedTime = preservedOwnership.createdTime
-		}
 		bat, err := catalog.GenCreateTableTuple(arg, m, packer)
 		if err != nil {
 			return err
 		}
+		// The generated tuple is already charged to the workspace.
+		// The logical-ID index still needs its own stable key bytes.
+		compositePk = bytes.Clone(bat.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0))
 
-		compositePk = bat.Vecs[catalog.MO_TABLES_CPKEY_IDX].GetBytesAt(0)
-
-		note := noteForCreate(tbl.tableId, tbl.tableName)
-		if useAlterNote {
-			note = noteForAlterIns(tbl.tableId, tbl.tableName)
-		}
-		_, err = txn.WriteBatch(INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES, bat, txn.tnStores[0])
-		if err != nil {
-			bat.Clean(m)
-			return err
-		}
+		tableBatch = bat
 	}
 
 	{ // 4. Write create column batch
@@ -592,11 +606,11 @@ func (db *txnDatabase) createWithID(
 		if useAlterNote {
 			note = noteForAlterIns(tbl.tableId, tbl.tableName)
 		}
-		_, err = txn.WriteBatch(
-			INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_COLUMNS_ID,
-			catalog.MO_CATALOG, catalog.MO_COLUMNS, bat, txn.tnStores[0])
-		if err != nil {
-			bat.Clean(m)
+		// The group consumes both batches, including on error. No other
+		// table's rows may split this pair in TN's CREATE protocol.
+		ownedTable := tableBatch
+		tableBatch = nil
+		if err = txn.adoptCatalogCreate(note, ownedTable, bat); err != nil {
 			return err
 		}
 	}
@@ -747,7 +761,10 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	replaceLogicalIdIndex bool,
 ) error {
 	txn := db.getTxn()
-	m := txn.proc.Mp()
+	m, err := txn.workspaceAllocation()
+	if err != nil {
+		return err
+	}
 
 	// A metadata recreation preserves the logical ID, so replace the index row
 	// that deleteTable(forAlter=true) deliberately kept.
@@ -762,17 +779,8 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	if err != nil {
 		return err
 	}
-	// Note: Do NOT clean bat here. WriteBatch stores the batch reference in txn.writes,
-	// and the batch lifecycle is managed by the transaction (cleaned on commit/rollback).
-
 	note := fmt.Sprintf("sync logical_id index insert %d", logicalId)
-	_, err = txn.WriteBatch(
-		INSERT, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0])
-	if err != nil {
-		bat.Clean(m)
-	}
-	return err
+	return txn.adoptCatalogInsert(note, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexInsertAttrs)
 }
 
 // syncLogicalIdIndexDelete synchronizes the logical_id index table for DELETE operations
@@ -806,19 +814,19 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	if err != nil {
 		return err
 	}
+	// WriteBatch copies the rows into the workspace; the batch stays ours.
+	defer bat.Clean(m)
 
 	// Use deleteBatch to filter out rows that were created in this txn (same pattern as deleteTable)
-	bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID)
+	bat, err = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID, txn.proc.Mp())
 	if err != nil {
-		bat.Clean(m)
 		return err
 	}
 	if bat.RowCount() > 0 {
 		note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
 		if _, err = txn.WriteBatch(
 			DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0]); err != nil {
-			bat.Clean(m)
+			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, catalog.LogicalIdIndexDeleteAttrs, txn.tnStores[0]); err != nil {
 			return err
 		}
 	}

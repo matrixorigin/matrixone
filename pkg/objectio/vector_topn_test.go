@@ -32,7 +32,7 @@ import (
 func TestTopNVectorAppliesDistanceRangeBeforeHeap(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0))
+	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0), mp)
 	defer entries.Free(mp)
 	for _, value := range []float32{1, 2, 3, 4} {
 		require.NoError(t, vector.AppendArray(entries, []float32{value}, false, mp))
@@ -65,7 +65,7 @@ func TestTopNVectorAppliesDistanceRangeBeforeHeap(t *testing.T) {
 func TestTopNVectorL1BoundComparesInPublicFloat32Domain(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	entries := vector.NewVec(types.New(types.T_array_float64, 1, 0))
+	entries := vector.NewVec(types.New(types.T_array_float64, 1, 0), mp)
 	defer entries.Free(mp)
 	require.NoError(t, vector.AppendArray(entries, []float64{1.00000001}, false, mp))
 
@@ -86,7 +86,7 @@ func TestTopNVectorL1BoundComparesInPublicFloat32Domain(t *testing.T) {
 func TestTopNVectorNaNRangeSelectsNothing(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0))
+	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0), mp)
 	defer entries.Free(mp)
 	require.NoError(t, vector.AppendArray(entries, []float32{1}, false, mp))
 
@@ -110,14 +110,15 @@ func TestTopNVectorNaNRangeSelectsNothing(t *testing.T) {
 func TestTopNVectorDoesNotMutateSelectedRows(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0))
+	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0), mp)
 	defer entries.Free(mp)
 	require.NoError(t, vector.AppendArray(entries, []float32{1}, false, mp))
 	require.NoError(t, vector.AppendArray(entries, []float32(nil), true, mp))
 	require.NoError(t, vector.AppendArray(entries, []float32{2}, false, mp))
 
-	selected := []int64{-1, 0, 3, 1, 2}
-	wantSelected := append([]int64(nil), selected...)
+	// Row 3 is past the vector; a negative row is unrepresentable in a bitmap.
+	selected := rowsMask(t, []int64{0, 3, 1, 2})
+	wantSelected := bitmapRows(selected)
 	top := &IndexReaderTopOp{
 		Typ:        types.T_array_float32,
 		MetricType: metric.Metric_L2sqDistance,
@@ -128,7 +129,7 @@ func TestTopNVectorDoesNotMutateSelectedRows(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 2}, rows)
 	require.Equal(t, []float64{1, 4}, distances)
-	require.Equal(t, wantSelected, selected)
+	require.Equal(t, wantSelected, bitmapRows(selected))
 }
 
 func TestTopNVectorBoundsDescendingCandidatesByLimit(t *testing.T) {
@@ -160,7 +161,7 @@ func TestTopNVectorBoundsDescendingCandidatesByLimit(t *testing.T) {
 
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
-	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0))
+	entries := vector.NewVec(types.New(types.T_array_float32, 1, 0), mp)
 	defer entries.Free(mp)
 	for row := 0; row < rows; row++ {
 		require.NoError(t, vector.AppendArray(entries, []float32{float32(rows - row)}, false, mp))

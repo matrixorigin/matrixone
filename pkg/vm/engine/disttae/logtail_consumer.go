@@ -39,9 +39,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/logtail"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	taeLogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -158,7 +160,7 @@ type PushClient struct {
 	}
 	// pauseC is the channel used to control whether the receiver is paused.
 	pauseC  chan bool
-	resumeC chan struct{}
+	resumeC chan chan struct{}
 
 	consumeErrC chan error
 	receiver    []*routineController
@@ -197,7 +199,7 @@ func (c *PushClient) dcaReset() {
 	c.dca.Lock()
 	defer c.dca.Unlock()
 	c.dca.replayed = false
-	c.dca.flist = c.dca.flist[:0]
+	c.dca.flist = nil
 }
 
 func (c *PushClient) dcaTryDelay(isSub bool, f func()) (delayed bool) {
@@ -214,6 +216,33 @@ func (c *PushClient) dcaTryDelay(isSub bool, f func()) (delayed bool) {
 	return true
 }
 
+// dcaTryDelayEntry is dcaTryDelay for applying e to cache. A delayed entry
+// outlives the response's receive buffer, which the client reuses, so it
+// keeps a detached copy of its batch.
+func (c *PushClient) dcaTryDelayEntry(isSub bool, cache *cache.CatalogCache, e *api.Entry) (delayed bool) {
+	c.dca.Lock()
+	defer c.dca.Unlock()
+	if c.dca.replayed {
+		return false
+	}
+	if isSub {
+		return true
+	}
+	owned := *e
+	owned.Bat = e.Bat.Detach()
+	c.dca.flist = append(c.dca.flist, func() { applyToCatalogCache(cache, &owned) })
+	return true
+}
+
+// detachTableLogtail gives tail's entries batches of their own. A table's
+// logtail is detached before it is queued to a consumer routine: the
+// response's receive buffer is reused once dispatch returns.
+func detachTableLogtail(tail *logtail.TableLogtail) {
+	for i := range tail.Commands {
+		tail.Commands[i].Bat = tail.Commands[i].Bat.Detach()
+	}
+}
+
 func (c *PushClient) dcaConfirmAndApply() {
 	c.dca.Lock()
 	defer c.dca.Unlock()
@@ -221,7 +250,7 @@ func (c *PushClient) dcaConfirmAndApply() {
 	for _, f := range c.dca.flist {
 		f()
 	}
-	c.dca.flist = c.dca.flist[:0]
+	c.dca.flist = nil
 }
 
 type State struct {
@@ -445,7 +474,7 @@ func (c *PushClient) init(
 		c.receiver = make([]*routineController, consumerNumber)
 		c.consumeErrC = make(chan error, consumerNumber)
 		c.pauseC = make(chan bool, 1)
-		c.resumeC = make(chan struct{})
+		c.resumeC = make(chan chan struct{})
 	}
 	c.initialized = true
 
@@ -816,14 +845,26 @@ func (c *PushClient) pause(s bool) {
 	}
 }
 
-func (c *PushClient) resume() {
+// resume waits until the receiver has accepted this recovery. The connector is
+// the only caller; a wakeup must not be lost before the receiver starts waiting.
+func (c *PushClient) resume(ctx context.Context) bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	paused := c.mu.paused
+	c.mu.Unlock()
+	if !paused {
+		return ctx.Err() == nil
+	}
+	ack := make(chan struct{})
 	select {
-	case c.resumeC <- struct{}{}:
-		c.mu.paused = false
-	default:
-		logutil.Info("logtail.consumer.not.in.pause.state")
+	case c.resumeC <- ack:
+	case <-ctx.Done():
+		return false
+	}
+	select {
+	case <-ack:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -848,6 +889,9 @@ func (c *PushClient) receiveOneLogtail(ctx context.Context, e *Engine) error {
 		)
 		return resp.err
 	}
+	// Dispatch either consumes the response's batches here or queues
+	// detached copies of them, so the receive buffer is reused afterwards.
+	defer resp.response.Release()
 
 	receiveAt := time.Now()
 	v2.LogtailTotalReceivedCounter.Inc()
@@ -934,7 +978,11 @@ func (c *PushClient) waitForResume(ctx context.Context, reconnect bool) bool {
 		select {
 		case <-ctx.Done():
 			return false
-		case <-c.resumeC:
+		case ack := <-c.resumeC:
+			c.mu.Lock()
+			c.mu.paused = false
+			c.mu.Unlock()
+			close(ack)
 			return true
 		case <-firstReplayDone:
 			// First-connect retries own recovery until replay completes. After
@@ -1082,93 +1130,87 @@ func (c *PushClient) replayCatalogCache(ctx context.Context, e *Engine) (err err
 		"",
 		"replayCatalogCache",
 		0)
-	op, err = e.cli.New(ctx, timestamp.Timestamp{}, client.WithSkipPushClientReady(), client.WithSnapshotTS(ts), createByOpt)
+	// These three catalog SELECTs share a fixed snapshot and acquire no locks.
+	// A pessimistic terminal operation could wait for CN readiness while failed
+	// construction is joining this replay, before readiness can be published.
+	op, err = e.cli.New(ctx, timestamp.Timestamp{},
+		client.WithSkipPushClientReady(), client.WithSnapshotTS(ts),
+		client.WithTxnMode(txn.TxnMode_Optimistic), createByOpt)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		//same timeout value as it in frontend
-		ctx2, cancel := context.WithTimeoutCause(ctx, e.Hints().CommitOrRollbackTimeout, moerr.CauseReplayCatalogCache)
-		defer cancel()
-		if err != nil {
-			_ = op.Rollback(ctx2)
-		} else {
-			_ = op.Commit(ctx2)
-		}
-	}()
+	defer func() { finishReplayTransaction(ctx, e.Hints().CommitOrRollbackTimeout, op, err) }()
 	err = e.New(ctx, op)
 	if err != nil {
 		return err
 	}
 
-	// read databases
-	result, err = execReadSql(ctx, op, catalog.MoDatabaseBatchQuery, true)
-	if err != nil {
-		return err
-	}
 	rowCntF := func(bat []*batch.Batch) string {
 		return stringifySlice(bat, func(b any) string {
+			if b.(*batch.Batch) == nil {
+				return "nil"
+			}
 			return fmt.Sprintf("%d", b.(*batch.Batch).RowCount())
 		})
 	}
-	logutil.Infof("FIND_TABLE read mo_catalog.mo_databases %v rows", rowCntF(result.Batches))
-	defer result.Close()
-	for _, b := range result.Batches {
-		if err = fillTsVecForSysTableQueryBatch(b, typeTs, result.Mp); err != nil {
+	readStage := func(query string, insert func(*batch.Batch)) error {
+		result, err := execReadSql(ctx, op, query, true)
+		if err != nil {
 			return err
 		}
-		ccache.InsertDatabase(b)
+		defer result.Close()
+		logutil.Infof("FIND_TABLE read catalog %v rows", rowCntF(result.Batches))
+		for _, b := range result.Batches {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := fillTsVecForSysTableQueryBatch(b, typeTs, result.Mp); err != nil {
+				return err
+			}
+			insert(b)
+		}
+		return nil
 	}
-
-	// read tables
-	result, err = execReadSql(ctx, op, catalog.MoTablesBatchQuery, true)
-	if err != nil {
+	if err = readStage(catalog.MoDatabaseBatchQuery, ccache.InsertDatabase); err != nil {
 		return err
 	}
-	logutil.Infof("FIND_TABLE read mo_catalog.mo_tables %v rows", rowCntF(result.Batches))
-	defer result.Close()
-	for _, b := range result.Batches {
-		if err = fillTsVecForSysTableQueryBatch(b, typeTs, result.Mp); err != nil {
-			return err
-		}
+	if err = readStage(catalog.MoTablesBatchQuery, func(b *batch.Batch) {
 		e.tryAdjustSysTablesCreatedTimeWithBatch(b)
 		ccache.InsertTable(b)
+	}); err != nil {
+		return err
 	}
-
-	// read columns
 	result, err = execReadSql(ctx, op, catalog.MoColumnsBatchQuery, true)
 	if err != nil {
 		return err
 	}
-	defer result.Close()
 	logutil.Infof("FIND_TABLE read mo_catalog.mo_columns %v rows", rowCntF(result.Batches))
-
-	if isColumnsBatchPerfectlySplitted(result.Batches) {
-		for _, b := range result.Batches {
-			if err = fillTsVecForSysTableQueryBatch(b, typeTs, result.Mp); err != nil {
-				return err
-			}
-			ccache.InsertColumns(b)
-		}
-	} else {
-		logutil.Info("FIND_TABLE merge mo_columns results")
-		bat := result.Batches[0]
-		for _, b := range result.Batches[1:] {
-			bat, err = bat.Append(ctx, result.Mp, b)
-			if err != nil {
-				return err
-			}
-		}
-		if err = fillTsVecForSysTableQueryBatch(bat, typeTs, result.Mp); err != nil {
-			return err
-		}
-		ccache.InsertColumns(bat)
+	if err = consumeReplayColumns(ctx, result.Batches, result.Mp, typeTs, ccache.InsertColumns); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
 	}
 
 	ccache.UpdateDuration(typeTs, types.MaxTs())
 	c.dcaConfirmAndApply()
 	return nil
 
+}
+
+func finishReplayTransaction(ctx context.Context, timeout time.Duration, op client.TxnOperator, replayErr error) {
+	if replayErr != nil {
+		// Rollback must still be able to reach the transaction service when
+		// replay failed because its context was canceled.
+		ctx = context.WithoutCancel(ctx)
+	}
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, moerr.CauseReplayCatalogCache)
+	defer cancel()
+	if replayErr != nil {
+		_ = op.Rollback(ctx)
+	} else {
+		_ = op.Commit(ctx)
+	}
 }
 
 func (c *PushClient) connect(ctx context.Context, e *Engine) {
@@ -1197,7 +1239,9 @@ func (c *PushClient) connect(ctx context.Context, e *Engine) {
 					continue
 				}
 
-				c.resume()
+				if !c.resume(ctx) {
+					return
+				}
 				continue
 			}
 			if err := c.waitTimestamp(ctx); err != nil {
@@ -1257,7 +1301,9 @@ func (c *PushClient) connect(ctx context.Context, e *Engine) {
 		// After init, start up again.
 		c.startConsumers(ctx, e)
 
-		c.resume()
+		if !c.resume(ctx) {
+			return
+		}
 
 		c.dcaReset()
 		err = c.subSysTables(ctx)
@@ -2227,6 +2273,15 @@ func (s *logTailSubscriber) client() *service.LogtailClient {
 	return client
 }
 
+// tryClient lets optional observations decline while transport state changes.
+func (s *logTailSubscriber) tryClient() *service.LogtailClient {
+	if !s.mu.TryRLock() {
+		return nil
+	}
+	defer s.mu.RUnlock()
+	return s.logTailClient
+}
+
 func (s *logTailSubscriber) closeClient() error {
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
@@ -2568,7 +2623,9 @@ func dispatchSubscribeResponse(
 		e.pClient.subscribed.setTableSubscribed(tbl.DbId, tbl.TbId)
 	} else {
 		routineIndex := tbl.TbId % consumerNumber
-		recRoutines[routineIndex].sendSubscribeResponse(ctx, response, receiveAt, e.captureReplayClusterKey(&lt, *lt.Ts))
+		key := e.captureReplayClusterKey(&lt, *lt.Ts)
+		detachTableLogtail(&response.Logtail)
+		recRoutines[routineIndex].sendSubscribeResponse(ctx, response, receiveAt, key)
 	}
 	// no matter how we consume the response, should update all timestamp.
 	e.pClient.receivedLogTailTime.updateTimestamp(consumerNumber, *lt.Ts, receiveAt)
@@ -2635,12 +2692,14 @@ func dispatchUpdateResponse(
 		recIndex := table.TbId % consumerNumber
 		hasLogtail[recIndex] = true
 		e.pClient.subscribed.setTablePendingUpdate(table.DbId, table.TbId, *response.To)
+		key := e.captureReplayClusterKey(&list[index], *response.To)
+		detachTableLogtail(&list[index])
 		recRoutines[recIndex].sendTableLogTailWithTimestamp(
 			list[index],
 			*response.To,
 			lastLogtailIndex[recIndex] == index,
 			receiveAt,
-			e.captureReplayClusterKey(&list[index], *response.To),
+			key,
 		)
 	}
 	// should update all the timestamp.
@@ -3208,10 +3267,10 @@ func (e *Engine) captureReplayClusterKey(tail *logtail.TableLogtail, at timestam
 	}
 	candidate := false
 	for _, entry := range tail.Commands {
-		if entry.EntryType != api.Entry_Insert || entry.Bat == nil || logtailreplay.IsMetaEntry(entry.TableName) {
+		if entry.EntryType != api.Entry_Insert || entry.Bat.Len() == 0 || logtailreplay.IsMetaEntry(entry.TableName) {
 			continue
 		}
-		for _, attr := range entry.Bat.Attrs {
+		for _, attr := range entry.Attrs {
 			if strings.HasPrefix(attr, catalog.PrefixCBColName) {
 				candidate = true
 				break

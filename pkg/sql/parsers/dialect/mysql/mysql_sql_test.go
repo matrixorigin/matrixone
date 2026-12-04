@@ -151,6 +151,95 @@ func TestShowGrantsForCurrentUser(t *testing.T) {
 	}
 }
 
+func TestPythonFunctionOptions(t *testing.T) {
+	stmt, err := ParseOne(context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector returns null on null input", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	create, ok := stmt.(*tree.CreateFunction)
+	require.True(t, ok)
+	require.Equal(t, "VECTOR", create.Mode)
+	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", create.NullPolicy)
+	require.NoError(t, create.Valid())
+	require.Equal(t,
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector returns null on null input",
+		tree.String(stmt, dialect.MYSQL))
+
+	reversed, err := ParseOne(context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' returns null on null input mode scalar", 1)
+	require.NoError(t, err)
+	defer reversed.Free()
+	reversedCreate := reversed.(*tree.CreateFunction)
+	require.Equal(t, "SCALAR", reversedCreate.Mode)
+	require.Equal(t, "RETURNS_NULL_ON_NULL_INPUT", reversedCreate.NullPolicy)
+
+	called, err := ParseOne(context.Background(),
+		"create function py (x int) returns int language python as 'def py(ctx, x): return x' handler 'py' mode vector called on null input", 1)
+	require.NoError(t, err)
+	defer called.Free()
+	calledCreate := called.(*tree.CreateFunction)
+	require.Equal(t, "VECTOR", calledCreate.Mode)
+	require.Equal(t, "CALLED_ON_NULL_INPUT", calledCreate.NullPolicy)
+
+	sqlOptions, err := ParseOne(context.Background(),
+		"create function sql_fn (x int) returns int language sql as 'select $1' mode vector", 1)
+	require.NoError(t, err)
+	defer sqlOptions.Free()
+	require.ErrorContains(t, sqlOptions.(*tree.CreateFunction).Valid(), "require LANGUAGE PYTHON")
+}
+
+func TestPythonOptionKeywordsPreserveBareIdentifiers(t *testing.T) {
+	for _, name := range []string{"CaLLeD", "InPuT", "ScaLaR", "VecToR"} {
+		wantName := strings.ToLower(name)
+		t.Run("function/"+name, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "select "+name+"(1)", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			fn := firstSelectExpr(t, stmt).(*tree.FuncExpr)
+			require.Equal(t, wantName, fn.FuncName.Compare())
+			require.Len(t, fn.Exprs, 1)
+			require.Equal(t, "1", tree.String(fn.Exprs[0], dialect.MYSQL))
+		})
+		t.Run("create role/"+name, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "create role "+name, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			roles := stmt.(*tree.CreateRole).Roles
+			require.Len(t, roles, 1)
+			require.Equal(t, wantName, roles[0].UserName)
+		})
+		t.Run("set role/"+name, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "set role "+name, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			require.Equal(t, wantName, stmt.(*tree.SetRole).Role.UserName)
+		})
+		t.Run("iceberg ref/"+name, func(t *testing.T) {
+			stmt, err := ParseOne(t.Context(), "select * from t for iceberg ref "+name, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			join := stmt.(*tree.Select).Select.(*tree.SelectClause).From.Tables[0].(*tree.JoinTableExpr)
+			table := join.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableName)
+			require.NotNil(t, table.IcebergRef)
+			require.Equal(t, tree.IcebergRefNamedRef, table.IcebergRef.Type)
+			require.Equal(t, tree.Identifier(name), table.IcebergRef.RefName)
+		})
+	}
+}
+
+func TestPythonFunctionImportIsRejectedBeforeExecution(t *testing.T) {
+	stmt, err := ParseOne(context.Background(),
+		"create function py (x int) returns int language python import 'udf.py' handler 'py'", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	create, ok := stmt.(*tree.CreateFunction)
+	require.True(t, ok)
+	require.True(t, create.Import)
+	require.ErrorContains(t, create.Valid(), "immutable artifact catalog")
+}
+
 func TestCreateTablePreservesIndexIdentifierCase(t *testing.T) {
 	stmt, err := ParseOne(context.Background(),
 		"create table t (id int, v varchar(20), key MixedCaseIdx(v), unique key `UniQue_Mix`(id))", 1)
@@ -170,6 +259,98 @@ func TestCreateTablePreservesIndexIdentifierCase(t *testing.T) {
 	}
 
 	require.Equal(t, []string{"MixedCaseIdx", "UniQue_Mix"}, names)
+}
+
+// TestUniqueConstraintSymbolPreservesIdentifierCase pins the mixed-case
+// residual of issue #31659: an explicit "CONSTRAINT `Uq_MiXeD` UNIQUE"
+// symbol keeps its declared spelling through the real parser, byte-equal
+// to the equivalent "UNIQUE KEY `Uq_MiXeD`(k)" name, including quoted
+// Unicode and embedded-backtick spellings, for CREATE and ALTER ADD.
+// Primary-key, foreign-key and check symbols intentionally keep their
+// legacy case-normalized form; their name lookup and duplicate rejection
+// consumers are unchanged by this fix and the pins below guard that scope.
+func TestUniqueConstraintSymbolPreservesIdentifierCase(t *testing.T) {
+	symbolIndex := func(sql string) *tree.UniqueIndex {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		// Root finding: the AST nodes belong to the owning test's lifetime.
+		// A helper-local defer Free scrubbed the pooled nodes before the
+		// caller's assertions; returning them unleased would leak pool
+		// objects. Free exactly when the owning test finishes.
+		t.Cleanup(stmt.Free)
+		var found *tree.UniqueIndex
+		for _, def := range stmt.(*tree.CreateTable).Defs {
+			if u, ok := def.(*tree.UniqueIndex); ok {
+				found = u
+			}
+		}
+		require.NotNil(t, found)
+		return found
+	}
+
+	symbol := symbolIndex(
+		"create table symbol_case (id int primary key, k int, constraint `Uq_MiXeD` unique(k))")
+	require.Equal(t, "Uq_MiXeD", symbol.GetIndexName())
+
+	explicit := symbolIndex(
+		"create table explicit_case (id int primary key, k int, unique key `Uq_MiXeD`(k))")
+	require.Equal(t, explicit.GetIndexName(), symbol.GetIndexName())
+
+	unicodeSymbol := symbolIndex(
+		"create table unicode_case (id int primary key, k int, constraint `MiXeD_πανα` unique(k))")
+	unicodeControl := symbolIndex(
+		"create table unicode_control (id int primary key, k int, unique key `MiXeD_πανα`(k))")
+	require.Equal(t, unicodeControl.GetIndexName(), unicodeSymbol.GetIndexName())
+
+	embedded := symbolIndex(
+		"create table embedded_case (id int primary key, k int, constraint `a``b` unique(k))")
+	embeddedControl := symbolIndex(
+		"create table embedded_control (id int primary key, k int, unique key `a``b`(k))")
+	require.Equal(t, embeddedControl.GetIndexName(), embedded.GetIndexName())
+
+	// ALTER ADD CONSTRAINT goes through the same constraint_keyword owner.
+	alter, err := ParseOne(context.Background(),
+		"alter table t add constraint `AlTeR_MiXeD` unique(k)", 1)
+	require.NoError(t, err)
+	defer alter.Free()
+	var added *tree.UniqueIndex
+	for _, opt := range alter.(*tree.AlterTable).Options {
+		switch o := opt.(type) {
+		case *tree.AlterOptionAdd:
+			if u, ok := o.Def.(*tree.UniqueIndex); ok {
+				added = u
+			}
+		}
+	}
+	require.NotNil(t, added)
+	require.Equal(t, "AlTeR_MiXeD", added.GetIndexName())
+
+	// Scope guard: PK/FK/CHECK symbols keep their legacy case-normalized
+	// form, so their name lookup, duplicate rejection and drop behavior
+	// are untouched by the UNIQUE-symbol fix above.
+	stmt, err := ParseOne(context.Background(),
+		"create table pins (id int, k int, "+
+			"constraint `Pk_MiXeD` primary key (id), "+
+			"constraint `Fk_MiXeD` foreign key (k) references p(k), "+
+			"constraint `Ck_MiXeD` check (k > 0))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	primaryKey := ""
+	foreignKey := ""
+	checkKey := ""
+	for _, def := range stmt.(*tree.CreateTable).Defs {
+		switch v := def.(type) {
+		case *tree.PrimaryKeyIndex:
+			primaryKey = v.ConstraintSymbol
+		case *tree.ForeignKey:
+			foreignKey = v.ConstraintSymbol
+		case *tree.CheckIndex:
+			checkKey = v.ConstraintSymbol
+		}
+	}
+	require.Equal(t, "pk_mixed", primaryKey)
+	require.Equal(t, "fk_mixed", foreignKey)
+	require.Equal(t, "ck_mixed", checkKey)
 }
 
 func TestConfigIsNonReservedIdentifier(t *testing.T) {
@@ -1163,6 +1344,71 @@ func TestNumericExponentStatementBoundaries(t *testing.T) {
 	require.Equal(t, float64(15), value)
 }
 
+func TestParseWithSQLModeAndFragments(t *testing.T) {
+	ctx := context.Background()
+	parser := &MySQLParser{}
+	for _, tc := range []struct {
+		name, sql, mode string
+	}{
+		{"empty", "", ""},
+		{"blank fragments", "; /* comment */; select 1;; select 2", ""},
+		{"compound", "begin select 1; select 2; end; select 3", ""},
+		{"executable comment", "/*! select 1; /* save_result */ select 2 */; select 3", ""},
+		{"quoted semicolon", `select 'a;b'; select 2`, ""},
+		{"ansi quotes", `select ";"; select 2`, "ANSI_QUOTES"},
+		{"no backslash escapes", `select 'a\'; select 2`, "NO_BACKSLASH_ESCAPES"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantFragments, err := SplitSqlByStatementFragmentsWithSQLMode(ctx, tc.sql, 1, tc.mode)
+			require.NoError(t, err)
+			wantStmts, err := parser.ParseWithSQLMode(ctx, tc.sql, 1, tc.mode)
+			require.NoError(t, err)
+			want := make([]string, len(wantStmts))
+			for i, stmt := range wantStmts {
+				want[i] = tree.String(stmt, dialect.MYSQL)
+				stmt.Free()
+			}
+
+			stmts, fragments, err := parser.ParseWithSQLModeAndFragments(ctx, tc.sql, 1, tc.mode)
+			require.NoError(t, err)
+			defer func() {
+				for _, stmt := range stmts {
+					stmt.Free()
+				}
+			}()
+			require.Len(t, stmts, len(want))
+			for i, stmt := range stmts {
+				require.Equal(t, want[i], tree.String(stmt, dialect.MYSQL))
+			}
+			require.Equal(t, wantFragments, fragments)
+			for _, fragment := range fragments {
+				require.True(t, fragment.MatchesSource(tc.sql))
+			}
+
+			// A later parse must not change returned fragments or borrowed ASTs.
+			other, err := parser.ParseWithSQLMode(ctx, "select 99; select 100", 1, "")
+			require.NoError(t, err)
+			for _, stmt := range other {
+				stmt.Free()
+			}
+			require.Equal(t, wantFragments, fragments)
+			for i, stmt := range stmts {
+				require.Equal(t, want[i], tree.String(stmt, dialect.MYSQL))
+			}
+		})
+	}
+
+	stmts, fragments, err := parser.ParseWithSQLModeAndFragments(ctx, "select 1; select 1.5Efoo", 1, "")
+	require.Error(t, err)
+	require.Empty(t, stmts)
+	require.Empty(t, fragments)
+	stmts, fragments, err = parser.ParseWithSQLModeAndFragments(ctx, "select 7", 1, "")
+	require.NoError(t, err)
+	defer stmts[0].Free()
+	require.Len(t, fragments, 1)
+	require.Equal(t, "select 7", fragments[0].SQL)
+}
+
 func TestParseFirstWithSQLMode(t *testing.T) {
 	ctx := context.Background()
 	parser := &MySQLParser{}
@@ -1854,6 +2100,16 @@ func TestTableDumpAndLoadParse(t *testing.T) {
 				require.Equal(t, "tree.LoadTable", load.TypeName())
 				require.Equal(t, "load table", load.String())
 				load.Free()
+			},
+		},
+		{
+			sql: "load table t1 from '/tmp/owner''s' with release 'v4.2.8' checksum 'abc'",
+			check: func(t *testing.T, stmt tree.Statement) {
+				load, ok := stmt.(*tree.LoadTable)
+				require.True(t, ok)
+				require.Equal(t, "/tmp/owner's", load.Path)
+				require.Equal(t, &tree.TableDumpSource{Release: "v4.2.8", Checksum: "abc"}, load.Source)
+				require.Equal(t, "load table t1 from '/tmp/owner''s' with release 'v4.2.8' checksum 'abc'", tree.String(load, dialect.MYSQL))
 			},
 		},
 	}
@@ -5827,6 +6083,10 @@ var (
 			output: "select t.a from sa.t centroidx ('vector_ip_ops') join u",
 		},
 		{
+			input:  `select t.a from sa.t centroidx ('Vector_l2_ops', '{"quantization":"int8"}', '{"db":"D","ignored":"it''s"}') join u`,
+			output: `select t.a from sa.t centroidx ('vector_l2_ops', '{"quantization":"int8"}', '{"db":"D","ignored":"it\'s"}') join u`,
+		},
+		{
 			input: "alter user u1 lock",
 		},
 		{
@@ -6350,16 +6610,21 @@ func TestCharsetIntroducerLiteralValue(t *testing.T) {
 
 func TestCharsetIntroducerHexLiteralValue(t *testing.T) {
 	for _, mode := range []string{"", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
-		stmt, err := ParseOneWithSQLMode(context.Background(), "SELECT _utf8mb4 X'c3a95ce7958c'", 1, mode)
-		require.NoError(t, err)
-		func() {
-			defer stmt.Free()
-			literal := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.NumVal)
-			require.Equal(t, tree.P_char, literal.ValType)
-			require.Equal(t, `é\界`, literal.String())
-		}()
+		for _, sql := range []string{
+			"SELECT _utf8mb4 X'c3a95ce7958c'",
+			"SELECT _utf8mb4 0xc3a95ce7958c",
+			"SELECT _UTF8MB4 0XC3A95CE7958C",
+		} {
+			stmt, err := ParseOneWithSQLMode(context.Background(), sql, 1, mode)
+			require.NoError(t, err, sql)
+			func() {
+				defer stmt.Free()
+				literal := stmt.(*tree.Select).Select.(*tree.SelectClause).Exprs[0].Expr.(*tree.NumVal)
+				require.Equal(t, tree.P_char, literal.ValType, sql)
+				require.Equal(t, `é\界`, literal.String(), sql)
+			}()
+		}
 	}
-
 }
 
 func TestUnquotedSupplementaryIdentifiersRejected(t *testing.T) {
@@ -6485,6 +6750,24 @@ func TestTaskKeywordIsNonReservedForIdentifiers(t *testing.T) {
 		createStmt, ok := stmt.(*tree.CreateTable)
 		require.True(t, ok, sql)
 		require.Len(t, createStmt.Defs, 2, sql)
+	}
+}
+
+func TestAlterSQLTaskResetOneRun(t *testing.T) {
+	stmt, err := ParseOne(context.Background(), "alter task `My Task` reset runs 42 force", 1)
+	require.NoError(t, err)
+	reset, ok := stmt.(*tree.AlterSQLTask)
+	require.True(t, ok)
+	require.Equal(t, tree.AlterTaskResetRun, reset.Action)
+	require.EqualValues(t, 42, reset.RunID)
+	for _, query := range []string{
+		"alter task t reset runs 0 force",
+		"alter task t reset runs -1 force",
+		"alter task t reset runs 9223372036854775808 force",
+		"alter task t reset runs 1",
+	} {
+		_, err = ParseOne(context.Background(), query, 1)
+		require.Error(t, err, query)
 	}
 }
 
@@ -7485,6 +7768,41 @@ func TestExtensionAndLoadStatementMetadata(t *testing.T) {
 			require.Equal(t, tc.query, stmt.GetQueryType())
 			require.Equal(t, tc.output, stmt.StmtKind().OutputType())
 			require.Equal(t, tc.location, stmt.StmtKind().ExecLocation())
+		})
+	}
+}
+
+func TestFlushPrivilegesSyntax(t *testing.T) {
+	for _, sql := range []string{"FLUSH PRIVILEGES", "flush privileges;"} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err)
+		require.IsType(t, &tree.FlushPrivileges{}, stmt)
+		require.Equal(t, "flush privileges", tree.String(stmt, dialect.MYSQL))
+		stmt.Free()
+	}
+	for _, sql := range []string{"select flush from flush", "create table flush (flush int)"} {
+		stmt, err := ParseOne(context.Background(), sql, 1)
+		require.NoError(t, err, sql)
+		stmt.Free()
+	}
+	for _, sql := range []string{"flush tables", "flush privileges, tables", "flush", "flush privileges extra", "begin flush privileges; end", "with c as (flush privileges) select 1"} {
+		_, err := ParseOne(context.Background(), sql, 1)
+		require.Error(t, err, sql)
+	}
+}
+
+func TestFlushKeywordPreservesIdentifierUses(t *testing.T) {
+	for _, sql := range []string{
+		"create role flush",
+		"set role flush",
+		"drop role flush",
+		"select flush(1)",
+		"select * from t for iceberg ref flush",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt, err := ParseOne(context.Background(), sql, 1)
+			require.NoError(t, err, sql)
+			stmt.Free()
 		})
 	}
 }

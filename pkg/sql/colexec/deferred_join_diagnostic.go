@@ -17,7 +17,9 @@ package colexec
 import (
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -195,7 +197,7 @@ type deferredJoinConstantExecutor struct {
 	executor  ExpressionExecutor
 	owner     *DeferredJoinDiagnostic
 	typ       types.Type
-	selection *vector.AllocationAccountSelection
+	selection *mpool.MPool
 	null      *vector.Vector
 	captured  *process.Process
 	failed    bool
@@ -227,7 +229,7 @@ func (e *deferredJoinConstantExecutor) nullResult(rows int) (*vector.Vector, err
 }
 
 func (e *deferredJoinConstantExecutor) Eval(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	rows := expressionRowCount(batches)
 	if e.failed || noRowsSelected(selectList, rows) {
@@ -243,7 +245,7 @@ func (e *deferredJoinConstantExecutor) Eval(
 }
 
 func (e *deferredJoinConstantExecutor) EvalWithoutResultReusing(
-	proc *process.Process, batches []*batch.Batch, selectList []bool,
+	proc *process.Process, batches []*batch.Batch, selectList *bitmap.Bitmap,
 ) (*vector.Vector, error) {
 	rows := expressionRowCount(batches)
 	if e.failed || noRowsSelected(selectList, rows) {
@@ -251,7 +253,7 @@ func (e *deferredJoinConstantExecutor) EvalWithoutResultReusing(
 		if err != nil {
 			return nil, err
 		}
-		return value.Dup(proc.Mp())
+		return value.Dup(expressionAllocationMP(proc.Mp(), e.selection))
 	}
 	value, err := e.executor.EvalWithoutResultReusing(e.capturedProcess(proc), batches, selectList)
 	if err == nil || !deferJoinExpressionError(err) || !e.owner.canDeferError() {
@@ -276,7 +278,7 @@ func (e *deferredJoinConstantExecutor) Free() {
 	e.executor.Free()
 	e.captured = nil
 	if e.null != nil {
-		e.null.Free(nil)
+		e.null.Free(e.selection)
 		e.null = nil
 	}
 }

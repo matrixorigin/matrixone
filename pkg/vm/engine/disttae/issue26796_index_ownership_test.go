@@ -38,7 +38,6 @@ package disttae
 
 import (
 	"context"
-	"sync"
 	"testing"
 
 	commonruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -83,7 +82,6 @@ func newIssue26796TxnWithTables(t testing.TB, specs ...issue26796TableSpec) (*Tr
 		databaseOps:     newDbOps(),
 		deletedBlocks:   &deletedBlocks{},
 		batchSelectList: make(map[*batch.Batch][]int64),
-		cn_flushed_s3_tombstone_object_stats_list: new(sync.Map),
 	}
 	op := newTxnOperatorForTestWithWorkspace(t, txn)
 	txn.op = op
@@ -121,9 +119,9 @@ func issue26796InsertBatchInto(
 ) {
 	t.Helper()
 	bat := batch.NewWithSize(2)
-	bat.Attrs = []string{issue26796PKName, "value"}
-	bat.SetVector(0, vector.NewVec(types.T_int64.ToType()))
-	bat.SetVector(1, vector.NewVec(types.T_int64.ToType()))
+	batAttrs := []string{issue26796PKName, "value"}
+	bat.SetVector(0, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
+	bat.SetVector(1, vector.NewVec(types.T_int64.ToType(), txn.proc.Mp()))
 	for _, pk := range pks {
 		require.NoError(t, vector.AppendFixed(bat.GetVector(0), pk, false, txn.proc.Mp()))
 		require.NoError(t, vector.AppendFixed(bat.GetVector(1), pk, false, txn.proc.Mp()))
@@ -131,7 +129,7 @@ func issue26796InsertBatchInto(
 	bat.SetRowCount(len(pks))
 	_, err := txn.WriteBatch(
 		INSERT, "", 1, issue26796DBID, tableID,
-		issue26796DB, tableName, bat, DNStore{},
+		issue26796DB, tableName, bat, batAttrs, DNStore{},
 	)
 	require.NoError(t, err)
 }
@@ -443,7 +441,7 @@ func TestIssue26796DumpAllClearsVacatedSlotsThroughFullSlice(t *testing.T) {
 	// the dump annotates file entries with a TN store and registers CN
 	// objects under the transaction's summary map
 	txn.tnStores = []metadata.TNService{{}}
-	txn.cnObjsSummary = map[types.Objectid]Summary{}
+	txn.cnObjsSummary = map[uint64]map[types.Objectid]Summary{}
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 	txn.Unlock()
 
@@ -506,7 +504,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 
 		txn.Lock()
 		base := uint64(txn.writes[0].bat.Size()) + uint64(txn.writes[1].bat.Size())
-		require.Equal(t, base, txn.scanInMemInsertSize(0))
+		require.Equal(t, base, txn.scanInMemWriteSize(0, INSERT))
 		txn.Unlock()
 
 		// probe 9 only lives in entry 1's envelope, so only it hydrates
@@ -517,7 +515,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		txn.Lock()
 		charge := txn.writes[1].keyIndexAccountedSize
 		require.Positive(t, charge)
-		require.Equal(t, base+charge, txn.scanInMemInsertSize(0),
+		require.Equal(t, base+charge, txn.scanInMemWriteSize(0, INSERT),
 			"the spill scan must count the hydrated index bytes of the entries it sizes")
 		txn.Unlock()
 	})
@@ -528,12 +526,12 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		issue26796InsertBatch(t, txn, 9, 12)
 
 		txn.Lock()
-		base := txn.scanInMemInsertSize(0)
+		base := txn.scanInMemWriteSize(0, INSERT)
 		// Position the write threshold one byte above the batch-only workspace:
 		// dumpBatchLocked's partial-dump gate must hold the workspace in
 		// memory before hydration.
 		txn.writeWorkspaceThreshold = base + 1
-		require.Less(t, txn.scanInMemInsertSize(0), txn.writeWorkspaceThreshold,
+		require.Less(t, txn.scanInMemWriteSize(0, INSERT), txn.writeWorkspaceThreshold,
 			"pre-hydration the batch-only workspace sits below the write threshold")
 		txn.Unlock()
 
@@ -544,7 +542,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		txn.Lock()
 		require.GreaterOrEqual(t, txn.approximateInMemInsertSize, txn.writeWorkspaceThreshold,
 			"hydration must push the insert budget over the write threshold")
-		require.False(t, txn.scanInMemInsertSize(0) < txn.writeWorkspaceThreshold,
+		require.False(t, txn.scanInMemWriteSize(0, INSERT) < txn.writeWorkspaceThreshold,
 			"the spill scan must also cross the threshold, or dumpBatchLocked returns early and the over-threshold workspace never spills")
 		require.NoError(t, txn.checkWorkspaceAccountingLocked())
 		txn.Unlock()

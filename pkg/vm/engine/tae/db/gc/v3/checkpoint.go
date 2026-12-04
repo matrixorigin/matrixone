@@ -35,8 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -282,7 +281,7 @@ func NewCheckpointCleaner(
 	}
 	cleaner.deleter = NewDeleter(fs)
 	cleaner.options.gcEnabled.Store(true)
-	cleaner.mp = common.CheckpointAllocator
+	cleaner.mp = engine.CheckpointAllocator
 	cleaner.checker.extras = make(map[string]func(item any) bool)
 	cleaner.mutation.metaFiles = make(map[string]ioutil.TSRangeFile)
 	cleaner.mutation.snapshotMeta = logtail.NewSnapshotMeta()
@@ -585,7 +584,7 @@ func (c *checkpointCleaner) Replay(inputCtx context.Context) (err error) {
 			)
 			return
 		}
-		defer ckpBatch.Clean(common.CheckpointAllocator)
+		defer ckpBatch.Clean(engine.CheckpointAllocator)
 		logtail.FillUsageBatOfCompacted(
 			ctx,
 			c.checkpointCli.GetCatalog().GetUsageMemo().(*logtail.TNUsageMemo),
@@ -917,7 +916,7 @@ func (c *checkpointCleaner) filterCheckpoints(
 func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 	ctx context.Context,
 	checkpointLowWaterMark *types.TS,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 	snapshots *logtail.SnapshotInfo,
 	pitrs *logtail.PitrInfo,
 	gcFileCount int,
@@ -958,7 +957,7 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 
 	defer func() {
 		if newCkpData != nil {
-			newCkpData.Clean(common.CheckpointAllocator)
+			newCkpData.Clean(engine.CheckpointAllocator)
 		}
 		logger := logutil.Info
 		if err != nil {
@@ -1019,9 +1018,16 @@ func (c *checkpointCleaner) mergeCheckpointFilesLocked(
 		c.config.probility,
 		0,
 		sourcer.Read,
+		ObjectTableAttrs,
+		ObjectTableTypes,
 		memoryBuffer,
 		c.mp,
 	)
+	if err != nil {
+		extraErrMsg = "BuildBloomfilter failed"
+		return err
+	}
+	defer bf.Free()
 
 	if deleteFiles, tmpNewFiles, newCkp, newCkpData, err = MergeCheckpoint(
 		ctx,
@@ -1180,7 +1186,7 @@ func (c *checkpointCleaner) GetPITRsLocked(ctx context.Context) (*logtail.PitrIn
 // `mutation.scanned`: it will be GC'ed against the max global checkpoint.
 func (c *checkpointCleaner) tryGCLocked(
 	ctx context.Context,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 ) (err error) {
 	gcStart := time.Now()
 	defer func() {
@@ -1259,7 +1265,7 @@ func (c *checkpointCleaner) tryGCLocked(
 func (c *checkpointCleaner) tryGCAgainstGCKPLocked(
 	ctx context.Context,
 	gckp *checkpoint.CheckpointEntry,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 ) (err error) {
 	now := time.Now()
 	var snapshots *logtail.SnapshotInfo
@@ -1362,7 +1368,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 	gckp *checkpoint.CheckpointEntry,
 	snapshots *logtail.SnapshotInfo,
 	pitrs *logtail.PitrInfo,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 ) ([]string, error) {
 	now := time.Now()
 
@@ -1471,7 +1477,7 @@ func (c *checkpointCleaner) doGCAgainstGlobalCheckpointLocked(
 
 func (c *checkpointCleaner) scanCheckpointsAsDebugWindow(
 	ckps []*checkpoint.CheckpointEntry,
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 ) (window *GCWindow, err error) {
 	window = NewGCWindow(
 		c.mp,
@@ -1802,7 +1808,7 @@ func (c *checkpointCleaner) Process(
 
 	startScanWaterMark := c.GetScanWaterMark()
 	startGCWaterMark := c.GetGCWaterMark()
-	var memoryBuffer *containers.OneSchemaBatchBuffer
+	var memoryBuffer *batch.FreeList
 
 	defer func() {
 		endScanWaterMark := c.GetScanWaterMark()
@@ -2388,7 +2394,7 @@ func parseUnpublishedObjectID(file string) (types.Objectid, error) {
 // it will save the snapshot meta and table info to the disk
 func (c *checkpointCleaner) tryScanLocked(
 	ctx context.Context,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 	checker func(*checkpoint.CheckpointEntry) bool,
 ) (err error, tryGC bool) {
 	scanStart := time.Now()
@@ -2678,7 +2684,7 @@ func (c *checkpointCleaner) appendFilesToWAL(files ...string) error {
 func (c *checkpointCleaner) scanCheckpointsLocked(
 	ctx context.Context,
 	ckps []*checkpoint.CheckpointEntry,
-	memoryBuffer *containers.OneSchemaBatchBuffer,
+	memoryBuffer *batch.FreeList,
 ) (gcWindow *GCWindow, newFiles []string, err error) {
 	now := time.Now()
 

@@ -16,9 +16,11 @@ package table_scan
 
 import (
 	"bytes"
+	"context"
 	"time"
 	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -46,13 +48,42 @@ func (tableScan *TableScan) OpType() vm.OpType {
 	return vm.TableScan
 }
 
-func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
+func (tableScan *TableScan) resetAnalyzer() {
 	if tableScan.OpAnalyzer == nil {
 		tableScan.OpAnalyzer = process.NewAnalyzer(tableScan.GetIdx(), tableScan.IsFirst, tableScan.IsLast, "table_scan")
 	} else {
 		tableScan.OpAnalyzer.Reset()
 	}
+}
+
+// MeasureReaderStartup records reads that are part of this scan but must
+// finish before its reader and partial aggregate input can be constructed.
+func (tableScan *TableScan) MeasureReaderStartup(
+	ctx context.Context,
+	read func(context.Context, process.Analyzer) error,
+) error {
+	tableScan.resetAnalyzer()
+	tableScan.ctr.readerStartupMeasured = true
+	owner := tableScan.OpAnalyzer.GetOpStats()
+	startup := process.NewTempAnalyzer()
+	startup.Start()
+	defer func() {
+		startup.Stop()
+		owner.SetStartupResource(startup.GetOpStats().ResourceDelta())
+	}()
+	return read(perfcounter.WithCounterSet(ctx, startup.GetOpCounterSet()), startup)
+}
+
+func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
+	if tableScan.ctr.readerStartupMeasured {
+		tableScan.ctr.readerStartupMeasured = false
+	} else {
+		tableScan.resetAnalyzer()
+	}
 	if tableScan.ctr.padCharToFullLength, err = process.ResolvePadCharToFullLength(proc); err != nil {
+		return err
+	}
+	if err = tableScan.bindOutputAllocation(proc); err != nil {
 		return err
 	}
 
@@ -61,7 +92,7 @@ func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
 	}
 
 	if len(tableScan.ctr.filterExecutors) == 0 && len(tableScan.FilterExprs) > 0 {
-		tableScan.ctr.filterExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, tableScan.FilterExprs)
+		tableScan.ctr.filterExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressionsWithAllocation(proc, tableScan.FilterExprs, tableScan.OutputAllocation)
 		if err != nil {
 			return
 		}
@@ -70,7 +101,7 @@ func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
 
 	// runtime filters are set fresh by handleRuntimeFilters before each Prepare call
 	if len(tableScan.RuntimeFilterExprs) > 0 {
-		tableScan.ctr.runtimeFilterExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, tableScan.RuntimeFilterExprs)
+		tableScan.ctr.runtimeFilterExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressionsWithAllocation(proc, tableScan.RuntimeFilterExprs, tableScan.OutputAllocation)
 		if err != nil {
 			return
 		}
@@ -88,20 +119,20 @@ func (tableScan *TableScan) Prepare(proc *process.Process) (err error) {
 	tableScan.configureLateMaterialization()
 	tableScan.prepareReaderFilter(proc)
 
-	err = tableScan.PrepareProjection(proc)
+	err = tableScan.PrepareProjectionWithAllocation(proc, tableScan.OutputAllocation)
 	if err != nil {
 		return err
 	}
 	if tableScan.ctr.buf == nil {
-		tableScan.ctr.buf = batch.NewOffHeapWithSize(len(tableScan.Types))
-		tableScan.ctr.buf.Attrs = append(tableScan.ctr.buf.Attrs, tableScan.Attrs...)
+		if err = tableScan.prepareScanMP(proc); err != nil {
+			return err
+		}
+		tableScan.ctr.buf = batch.NewWithSize(len(tableScan.Types))
 		for i := range tableScan.Types {
-			tableScan.ctr.buf.Vecs[i] = vector.NewOffHeapVecWithType(plan.MakeTypeByPlan2Type(tableScan.Types[i]))
+			tableScan.ctr.buf.Vecs[i] = vector.NewVec(plan.MakeTypeByPlan2Type(tableScan.Types[i]), tableScan.mp(proc))
 		}
 	}
-	if tableScan.OutputAllocation != nil {
-		err = tableScan.ctr.buf.SetAllocationAccount(tableScan.OutputAllocation)
-	}
+	err = tableScan.prepareLocalDomains(proc)
 	return
 }
 
@@ -118,8 +149,21 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 	if err, isCancel := vm.CancelCheck(proc); isCancel {
 		return vm.CancelResult, err
 	}
+	if len(tableScan.ctr.domainProbes) > 0 {
+		if err := tableScan.waitLocalDomains(proc); err != nil {
+			return vm.CancelResult, err
+		}
+		if tableScan.ctr.domainEmpty {
+			return vm.CancelResult, nil
+		}
+		if !tableScan.ctr.membershipPrepared {
+			tableScan.prepareReaderMembership(proc)
+			tableScan.ctr.membershipPrepared = true
+		}
+	}
 
 	for {
+		tableScan.ctr.membershipApplied = false
 		// receive topvalue message
 		if tableScan.ctr.msgReceiver != nil {
 			msgs, _, _ := tableScan.ctr.msgReceiver.ReceiveMessage(false, proc.Ctx)
@@ -144,15 +188,27 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 			newCtx = fileservice.WithFileServicePolicy(newCtx, fileservice.GetFileServicePolicy(newCtx)|tableScan.ReadPolicy)
 			newCtx = fileservice.WithPreloadGroup(newCtx, tableScan.TableID)
 		}
+		if tableScan.PreferSmallExtentReads {
+			newCtx = fileservice.WithSmallExtentReads(newCtx)
+		}
 		isEnd, err := tableScan.readBatch(newCtx, proc)
 		if err != nil {
 			return vm.CancelResult, err
 		}
 		colexec.CollectReaderExplainDiagnostics(tableScan.Reader, analyzer)
+		// Account this read's late columns before retirement restores the
+		// ordinary schedule, then retire before any empty-batch shortcut.
+		if !isEnd && tableScan.ctr.filterReadMetrics && tableScan.ctr.filterLateMaterialized && !tableScan.ctr.buf.IsEmpty() {
+			tableScan.recordLateInput(tableScan.ctr.buf)
+		}
+		tableScan.retireReaderMembership(proc)
 
 		// Record ReadSize metrics when scan completes all blocks (isEnd == true)
 		// This matches explain analyze output which shows total read size for the entire scan
 		if isEnd {
+			for _, source := range tableScan.ctr.domainSources {
+				source.producer.Complete(false)
+			}
 			if analyzer != nil {
 				opStats := analyzer.GetOpStats()
 				// GetOpStats() will panic if opStats is nil, so we can safely access it here
@@ -165,9 +221,6 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 		}
 
 		if tableScan.ctr.filterReadMetrics {
-			if tableScan.ctr.filterLateMaterialized && !tableScan.ctr.buf.IsEmpty() {
-				tableScan.recordLateInput(tableScan.ctr.buf)
-			}
 			if tableScan.ctr.buf.IsEmpty() {
 				continue
 			}
@@ -192,14 +245,23 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 					continue // all rows filtered out, read next block
 				}
 			}
+
 		}
 
 		if tableScan.ctr.padCharToFullLength {
-			if err = padCharColumnsToFullLength(tableScan.ctr.buf, proc); err != nil {
+			if err = padCharColumnsToFullLength(tableScan.ctr.buf, tableScan.mp(proc)); err != nil {
 				return vm.CancelResult, err
 			}
 		}
 
+		if len(tableScan.ctr.domainSources) > 0 || len(tableScan.ctr.domainProbes) > 0 {
+			if err = tableScan.applyLocalDomains(proc); err != nil {
+				return vm.CancelResult, err
+			}
+			if tableScan.ctr.buf.IsEmpty() {
+				continue
+			}
+		}
 		break
 	}
 
@@ -208,7 +270,7 @@ func (tableScan *TableScan) Call(proc *process.Process) (vm.CallResult, error) {
 	return vm.CallResult{Batch: retBatch, Status: vm.ExecNext}, nil
 }
 
-func padCharColumnsToFullLength(bat *batch.Batch, proc *process.Process) error {
+func padCharColumnsToFullLength(bat *batch.Batch, mp *mpool.MPool) error {
 	for _, vec := range bat.Vecs {
 		if vec == nil || vec.GetType().Oid != types.T_char || vec.IsConstNull() {
 			continue
@@ -242,7 +304,7 @@ func padCharColumnsToFullLength(bat *batch.Batch, proc *process.Process) error {
 			for i := len(value); i < len(padded); i++ {
 				padded[i] = ' '
 			}
-			if err := vector.SetBytesAt(vec, row, padded, proc.Mp()); err != nil {
+			if err := vector.SetBytesAt(vec, row, padded, mp); err != nil {
 				return err
 			}
 		}
@@ -253,7 +315,7 @@ func padCharColumnsToFullLength(bat *batch.Batch, proc *process.Process) error {
 // shrinkPopulatedVecs applies the surviving-row selection to every vector the reader
 // actually materialized, and skips any it left empty.
 //
-// batch.Shrink walks all of bat.Vecs and assumes each holds bat.RowCount() rows. The
+// batch.ShrinkByMask walks all of bat.Vecs and assumes each holds bat.RowCount() rows. The
 // vector-TopN pushdown breaks that: blockio.materializeVectorTopNRows loads only the rows
 // the in-block Top-K selected and then CleanOnlyData()s the ORDER BY vector column itself
 // (outputBat.Vecs[topColPos]) — its values were already consumed to compute the distances,
@@ -269,6 +331,25 @@ func padCharColumnsToFullLength(bat *batch.Batch, proc *process.Process) error {
 // and shrinking it is precisely the crash. It cannot mask a real misalignment either --
 // any vector the reader DID fill is shrunk, so every populated column stays consistent
 // with the row count set below.
+// shrinkPopulatedVecsByMask is shrinkPopulatedVecs for a selection bitmap.
+func shrinkPopulatedVecsByMask(bat *batch.Batch, sels *bitmap.Bitmap, mp *mpool.MPool) error {
+	kept := sels.Count()
+	if kept == bat.RowCount() {
+		return nil
+	}
+	rowCount := bat.RowCount()
+	for _, vec := range bat.Vecs {
+		if vec == nil || (vec.Length() == 0 && rowCount != 0) {
+			continue
+		}
+		if err := vec.ShrinkByMask(sels, false, 0, mp); err != nil {
+			return err
+		}
+	}
+	bat.SetRowCount(kept)
+	return nil
+}
+
 func shrinkPopulatedVecs(bat *batch.Batch, sels []int64, mp *mpool.MPool) error {
 	if len(sels) == bat.RowCount() {
 		return nil
@@ -278,7 +359,7 @@ func shrinkPopulatedVecs(bat *batch.Batch, sels []int64, mp *mpool.MPool) error 
 		if vec == nil || (vec.Length() == 0 && rowCount != 0) {
 			continue
 		}
-		if err := vec.Shrink(sels, false, mp); err != nil {
+		if err := vec.ShrinkByRows(sels, mp); err != nil {
 			return err
 		}
 	}
@@ -300,22 +381,42 @@ func (tableScan *TableScan) evalFilter(
 		tableScan.ctr.subjectReuseAdmissionDone = true
 	}
 	if tableScan.ctr.padCharToFullLength {
-		if err := padCharColumnsToFullLength(bat, proc); err != nil {
+		if err := padCharColumnsToFullLength(bat, tableScan.mp(proc)); err != nil {
 			return engine.ReaderFilterResult{}, err
 		}
 	}
 
 	analyzer := tableScan.OpAnalyzer
-	var sels []int64
-	defer func() {
-		if sels != nil {
-			vector.PutSels(sels)
+	s := &tableScan.ctr.selection
+	// The selection bitmaps are the operator's scratch, not scan output:
+	// they come from the process pool. Shrinking the output uses its pool.
+	// They keep their words across Reset; words from another pool are
+	// returned to it before the bitmap is re-homed.
+	mp := proc.Mp()
+	outMP := tableScan.mp(proc)
+	for _, bm := range []*bitmap.Bitmap{&s.keep, &s.pred, &s.dep} {
+		if bm.MPool() != mp {
+			bm.Free()
+			bm.Init(mp)
 		}
-	}()
-
-	tableScan.ctr.filterRows = tableScan.ctr.filterRows[:0]
-	hasSelection := false
+	}
+	// keep tracks the surviving rows of the input as loaded, which the
+	// reader needs to align its late columns; pred holds one predicate's
+	// TRUE rows over the rows still present in bat.
+	keep, pred := &s.keep, &s.pred
+	inputRows := bat.RowCount()
+	selected := false
 	trackOriginalRows := loadedColumns != nil
+	none := func() (engine.ReaderFilterResult, error) {
+		tableScan.clearLoadedFilterColumns(bat, loadedColumns)
+		if !trackOriginalRows {
+			return engine.ReaderFilterResult{}, nil
+		}
+		if err := keep.InitWithSize(int64(inputRows), mp); err != nil {
+			return engine.ReaderFilterResult{}, err
+		}
+		return engine.ReaderFilterResult{Mask: keep}, nil
+	}
 
 	for i := range tableScan.ctr.allFilterExecutors {
 		if bat.IsEmpty() {
@@ -343,78 +444,63 @@ func (tableScan *TableScan) evalFilter(
 		}
 
 		if vec.IsConst() {
-			if tableScan.ctr.filterBs == nil {
-				tableScan.ctr.filterBs = vector.GenerateFunctionFixedTypeParameter[bool](vec)
-			} else if !vector.ReuseFunctionFixedTypeParameter[bool](vec, tableScan.ctr.filterBs) {
-				tableScan.ctr.filterBs = vector.GenerateFunctionFixedTypeParameter[bool](vec)
+			if vec.IsConstNull() || !vector.GetFixedAtNoTypeCheck[bool](vec, 0) {
+				return none()
 			}
-			v, null := tableScan.ctr.filterBs.GetValue(0)
-			if null || !v {
-				tableScan.clearLoadedFilterColumns(bat, loadedColumns)
-				tableScan.ctr.filterRows = tableScan.ctr.filterRows[:0]
-				hasSelection = true
-				break
-			}
-		} else {
-			if sels == nil {
-				sels = vector.GetSels()
-			}
-			sels = sels[:0]
-
-			values := vector.MustFixedColNoTypeCheck[bool](vec)
-			nulls := vec.GetNulls()
-			if !nulls.EmptyByFlag() {
-				for j, v := range values {
-					if v && !nulls.Contains(uint64(j)) {
-						sels = append(sels, int64(j))
-					}
+			continue
+		}
+		count := bat.RowCount()
+		if vec.Length() < count {
+			return engine.ReaderFilterResult{}, moerr.NewInternalErrorf(proc.Ctx,
+				"filter condition has %d rows for %d input rows", vec.Length(), count)
+		}
+		// The TRUE, non-NULL rows, built a word at a time.
+		values := vector.MustFixedColNoTypeCheck[bool](vec)[:count]
+		var nulls *bitmap.Bitmap
+		if nsp := vec.GetNulls(); !nsp.IsEmpty() {
+			nulls = nsp.GetBitmap()
+		}
+		if err = pred.InitWithBools(values, nulls, mp); err != nil {
+			return engine.ReaderFilterResult{}, err
+		}
+		if pred.Count() == count {
+			continue
+		}
+		if pred.IsEmpty() {
+			return none()
+		}
+		if trackOriginalRows {
+			if !selected {
+				if err = keep.InitWith(pred, mp); err != nil {
+					return engine.ReaderFilterResult{}, err
 				}
 			} else {
-				for j, v := range values {
-					if v {
-						sels = append(sels, int64(j))
-					}
+				// pred covers the kept rows only: keep the kept row of rank
+				// k when the predicate holds for row k.
+				if err = s.dep.InitDeposit(keep, pred, mp); err != nil {
+					return engine.ReaderFilterResult{}, err
+				}
+				keep.Swap(&s.dep)
+			}
+		}
+		selected = true
+
+		if loadedColumns == nil {
+			if err := shrinkPopulatedVecsByMask(bat, pred, outMP); err != nil {
+				return engine.ReaderFilterResult{}, err
+			}
+		} else {
+			for _, pos := range loadedColumns {
+				if err := bat.Vecs[pos].ShrinkByMask(pred, false, 0, outMP); err != nil {
+					return engine.ReaderFilterResult{}, err
 				}
 			}
-
-			if len(sels) == 0 {
-				tableScan.clearLoadedFilterColumns(bat, loadedColumns)
-				tableScan.ctr.filterRows = tableScan.ctr.filterRows[:0]
-				hasSelection = true
-				break
-			}
-
-			if len(sels) != bat.RowCount() {
-				if trackOriginalRows {
-					if !hasSelection {
-						tableScan.ctr.filterRows = append(tableScan.ctr.filterRows, sels...)
-						hasSelection = true
-					} else {
-						for j, row := range sels {
-							tableScan.ctr.filterRows[j] = tableScan.ctr.filterRows[row]
-						}
-						tableScan.ctr.filterRows = tableScan.ctr.filterRows[:len(sels)]
-					}
-				}
-
-				if loadedColumns == nil {
-					if err := shrinkPopulatedVecs(bat, sels, proc.Mp()); err != nil {
-						return engine.ReaderFilterResult{}, err
-					}
-				} else {
-					for _, pos := range loadedColumns {
-						if err := bat.Vecs[pos].Shrink(sels, false, proc.Mp()); err != nil {
-							return engine.ReaderFilterResult{}, err
-						}
-					}
-					bat.SetRowCount(len(sels))
-				}
-			}
+			bat.SetRowCount(pred.Count())
 		}
 	}
 
-	if trackOriginalRows && hasSelection {
-		return engine.ReaderFilterResult{Sels: tableScan.ctr.filterRows}, nil
+	if trackOriginalRows && selected {
+		return engine.ReaderFilterResult{Mask: keep}, nil
 	}
 	if !trackOriginalRows {
 		return engine.ReaderFilterResult{}, nil

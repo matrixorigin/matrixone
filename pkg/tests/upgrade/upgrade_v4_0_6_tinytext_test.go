@@ -17,7 +17,6 @@ package upgrade
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -483,14 +483,15 @@ func TestV406UpgradeRecoversLegacyTinyText(t *testing.T) {
 		mustExecTinyTextUpgradeSQL(t, ctx, conn,
 			"dump table "+databaseName+"."+cloneTable+" to '"+stagePath+"' metadata only")
 		cloneManifestSQL := readManifestCreateSQL(dumpPath)
-		require.Equal(t, legacyCloneSQL, cloneManifestSQL)
+		require.Contains(t, cloneManifestSQL, "`payload` tinytext")
+		require.NotContains(t, strings.ToUpper(cloneManifestSQL), " LIKE ")
 		mustExecTinyTextUpgradeSQL(t, ctx, conn, "drop table "+databaseName+"."+cloneTable)
-		mustExecTinyTextUpgradeSQL(t, ctx, conn, cloneManifestSQL)
+		mustExecTinyTextUpgradeSQL(t, ctx, conn, "drop table "+databaseName+"."+sourceTable)
+		mustExecTinyTextUpgradeSQL(t, ctx, conn,
+			"load table "+databaseName+"."+cloneTable+" from '"+stagePath+"'")
 		require.Equal(t, int64(types.MaxTinyTextLen), tinyTextCatalogWidth(
 			t, ctx, conn, databaseName, cloneTable, "payload",
 		))
-		mustExecTinyTextUpgradeSQL(t, ctx, conn,
-			"load table "+databaseName+"."+cloneTable+" from '"+stagePath+"'")
 	})
 }
 
@@ -574,14 +575,13 @@ func writeLegacyTinyTextCatalogAndRow(
 
 	mp := mpool.MustNewZero()
 	legacyRow := batch.NewWithSize(2)
-	legacyRow.Attrs = []string{"id", "payload"}
-	legacyRow.Vecs[0] = vector.NewVec(types.T_int32.ToType())
-	legacyRow.Vecs[1] = vector.NewVec(types.T_text.ToType())
+	legacyRow.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	legacyRow.Vecs[1] = vector.NewVec(types.T_text.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(legacyRow.Vecs[0], int32(1), false, mp))
 	require.NoError(t, vector.AppendBytes(legacyRow.Vecs[1], []byte(strings.Repeat("x", 1000)), false, mp))
 	legacyRow.SetRowCount(1)
 	defer legacyRow.Clean(mp)
-	require.NoError(t, relation.Write(ctx, legacyRow))
+	require.NoError(t, relation.Write(ctx, legacyRow, []string{"id", "payload"}))
 
 	require.NoError(t, txn.Commit(ctx))
 	committed = true

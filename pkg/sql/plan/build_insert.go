@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -28,6 +27,7 @@ import (
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
@@ -46,7 +46,7 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 	if len(dbName) == 0 {
 		dbName = ctx.DefaultDatabase()
 	}
-	_, t, err := ctx.Resolve(dbName, tblName, nil)
+	_, t, err := resolveIndexMaintenanceSource(ctx, tbl, dbName, tblName, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +83,12 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 		return nil, moerr.NewInvalidInput(ctx.GetContext(), "INSERT requires one physical target table")
 	}
 	tableDef := tblInfo.tableDefs[0]
+	if err = rejectLegacyCRC32GeneratedFallback(ctx.GetContext(), tableDef); err != nil {
+		return nil, err
+	}
 
 	builder := NewQueryBuilder(plan.Query_SELECT, ctx, isPrepareStmt, false)
+	builder.zeroScalarPolicy = zeroScalarRetainOnly
 	// INSERT IGNORE is a statement-level conversion policy and may coexist with
 	// an executable ODKU assignment list.
 	builder.isInsertIgnore = stmt.IsIgnore()

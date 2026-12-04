@@ -1296,7 +1296,11 @@ var supportedStringBuiltIns = []FuncNew{
 		functionId: FINDINSET,
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		// Keep every MySQL string operand in its original domain instead of
+		// casting it through VARCHAR: the executor routes byte-wise when
+		// either operand is a binary string (issue #31175 review), and a
+		// conversion cast would erase that domain for non-constant operands.
+		checkFn: stringDomainFixedTypeMatch,
 
 		Overloads: []overload{
 			{
@@ -1542,66 +1546,6 @@ var supportedStringBuiltIns = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return newOpBuiltInJsonExtract().jsonExtractFloat64
 				},
-			},
-		},
-	},
-
-	// internal normalization for prepared JSON ordering parameters
-	{
-		functionId: INTERNAL_JSON_ORDERING_PARAM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedTypeMatchOnly(overloads, inputs, 1)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return normalizeJsonOrderingParam
-				},
-			},
-			{
-				// v128: numeric parameters retain their comparison category and domain.
-				overloadId: 1,
-				args:       []types.T{types.T_text},
-				retType:    func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:      func() executeLogicOfOverload { return normalizeJsonOrderingParam },
-			},
-		},
-	},
-
-	// internal normalization for prepared JSON equality parameters
-	{
-		functionId: INTERNAL_JSON_COMPARISON_PARAM,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			return fixedTypeMatchOnly(overloads, inputs, 1)
-		},
-
-		Overloads: []overload{
-			{
-				overloadId: 0,
-				args:       []types.T{types.T_text},
-				retType: func(parameters []types.Type) types.Type {
-					return types.T_json.ToType()
-				},
-				newOp: func() executeLogicOfOverload {
-					return normalizeJsonComparisonParam
-				},
-			},
-			{
-				// v128: numeric parameters retain their comparison category and domain.
-				overloadId: 1,
-				args:       []types.T{types.T_text},
-				retType:    func(parameters []types.Type) types.Type { return types.T_json.ToType() },
-				newOp:      func() executeLogicOfOverload { return normalizeJsonComparisonParam },
 			},
 		},
 	},
@@ -4732,6 +4676,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 0,
 				args:       []types.T{types.T_int64},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4742,6 +4687,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 1,
 				args:       []types.T{types.T_uint64},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -4752,6 +4698,7 @@ var supportedStringBuiltIns = []FuncNew{
 			{
 				overloadId: 2,
 				args:       []types.T{types.T_any},
+				volatile:   true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -8778,9 +8725,10 @@ var supportedMathBuiltIns = []FuncNew{
 
 	// function `bit_count`
 	{
-		functionId: BIT_COUNT,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
+		functionId:        BIT_COUNT,
+		integerParameters: []integerParameter{{position: 0, mode: temporalOnlyIntegerParameter}},
+		class:             plan.Function_STRICT,
+		layout:            STANDARD_FUNCTION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) != 1 {
 				return newCheckResultWithFailure(failedFunctionParametersWrong)
@@ -8797,7 +8745,16 @@ var supportedMathBuiltIns = []FuncNew{
 			case types.T_char, types.T_varchar, types.T_text:
 				return newCheckResultWithSuccess(13)
 			}
-			return fixedTypeMatch(overloads, inputs)
+			// Type-only lookup uses expression conversion. The binder
+			// explicitly selects rounding for native floating fields.
+			match := fixedTypeMatch(overloads[:bitCountTruncatedFloat32Overload], inputs)
+			switch match.idx {
+			case BitCountRoundedFloat32Overload:
+				match.idx = bitCountTruncatedFloat32Overload
+			case BitCountRoundedFloat64Overload:
+				match.idx = bitCountTruncatedFloat64Overload
+			}
+			return match
 		},
 
 		Overloads: []overload{
@@ -8882,23 +8839,23 @@ var supportedMathBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 8,
+				overloadId: BitCountRoundedFloat32Overload,
 				args:       []types.T{types.T_float32},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return BitCountFloat[float32]
+					return bitCountRoundedFloat[float32]
 				},
 			},
 			{
-				overloadId: 9,
+				overloadId: BitCountRoundedFloat64Overload,
 				args:       []types.T{types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return BitCountFloat[float64]
+					return bitCountRoundedFloat[float64]
 				},
 			},
 			{
@@ -8952,6 +8909,69 @@ var supportedMathBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return BitCountBinaryString
+				},
+			},
+			{
+				overloadId: bitCountTruncatedFloat32Overload,
+				args:       []types.T{types.T_float32},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float32] },
+			},
+			{
+				overloadId: bitCountTruncatedFloat64Overload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float64] },
+			},
+			{
+				// Match the reference x86 FLOAT field conversion on signed overflow.
+				overloadId: BitCountFloat32FieldOverload,
+				args:       []types.T{types.T_float32},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountFloatField[float32](0x1p63, math.MinInt64, false) },
+			},
+			{
+				// DOUBLE field conversion emits one truncation warning per selected row
+				// when MySQL's signed integer conversion clamps either boundary.
+				overloadId:           BitCountFloat64FieldOverload,
+				rowScopedDiagnostics: true,
+				args:                 []types.T{types.T_float64},
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)
+				},
+			},
+			{
+				overloadId:           BitCountFloat32ExpressionOverload,
+				args:                 []types.T{types.T_float32},
+				rowScopedDiagnostics: true,
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float32] },
+			},
+			{
+				overloadId:           BitCountFloat64ExpressionOverload,
+				args:                 []types.T{types.T_float64},
+				rowScopedDiagnostics: true,
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float64] },
+			},
+			{
+				// Real literals clamp at 2^63 without a field warning.
+				overloadId: BitCountFloat64LiteralOverload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1p63, math.MaxInt64, false)
+				},
+			},
+			{
+				// MySQL rounds a REAL parameter, then converts to longlong.
+				// Match the signed overflow result of that reference path.
+				overloadId: BitCountFloat64ParamOverload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1p63, math.MinInt64, false)
 				},
 			},
 		},
@@ -9889,10 +9909,22 @@ var supportedMathBuiltIns = []FuncNew{
 		class:      plan.Function_STRICT,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatchWithBoolNumericCast,
+		// Persisted expressions from v4.2.9 address overload 0.
+		bindingOverloads: []int{powerNullOnNonFiniteOverload},
 
 		Overloads: []overload{
 			{
 				overloadId: 0,
+				args:       []types.T{types.T_float64, types.T_float64},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_float64.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return powerLegacy
+				},
+			},
+			{
+				overloadId: powerNullOnNonFiniteOverload,
 				args:       []types.T{types.T_float64, types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_float64.ToType()
@@ -13146,6 +13178,8 @@ func isMakeTimeTextType(oid types.T) bool {
 	}
 }
 
+const secToTimeTemporalFloatOverload = 4
+
 func secToTimeReturnType(parameters []types.Type) types.Type {
 	scale := parameters[0].Scale
 	switch parameters[0].Oid {
@@ -13163,9 +13197,28 @@ func secToTimeReturnType(parameters []types.Type) types.Type {
 	return types.T_time.ToTypeWithScale(scale)
 }
 
+func secToTimeTemporalReturnType(parameters []types.Type) types.Type {
+	scale := parameters[0].Scale
+	if scale < 0 {
+		scale = 6
+	} else if scale > 6 {
+		scale = 6
+	}
+	return types.T_time.ToTypeWithScale(scale)
+}
+
 func secToTimeCheck(overloads []overload, inputs []types.Type) checkResult {
 	if len(inputs) != 1 {
 		return newCheckResultWithFailure(failedFunctionParametersWrong)
+	}
+	if isTemporalContextSource(inputs[0].Oid) {
+		matched := temporalNumericTypeMatch(overloads, inputs)
+		if matched.status == succeedWithCast && matched.idx == 2 {
+			// The temporal conversion retains its source scale. Keep the
+			// ordinary FLOAT64 overload's scale-6 metadata unchanged.
+			matched.idx = secToTimeTemporalFloatOverload
+		}
+		return matched
 	}
 	if !isMakeTimeTextType(inputs[0].Oid) && !inputs[0].Oid.IsDecimal() {
 		return fixedTypeMatch(overloads, inputs)
@@ -14185,8 +14238,35 @@ var supportedControlBuiltIns = []FuncNew{
 					return SecToTime
 				},
 			},
+			{
+				overloadId: secToTimeTemporalFloatOverload,
+				args:       []types.T{types.T_float64},
+				retType:    secToTimeTemporalReturnType,
+				newOp: func() executeLogicOfOverload {
+					return SecToTime
+				},
+			},
 		},
 	},
+}
+
+func fkIgnoreCheckBuiltin(id int) FuncNew {
+	return FuncNew{
+		functionId: id,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_bool},
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload { return fkIgnoreCheck },
+		}},
+	}
 }
 
 var supportedOthersBuiltIns = []FuncNew{
@@ -15241,6 +15321,26 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	// Classify catalog rows for metadata listings without resolving a relation.
+	{
+		functionId: MO_IS_PHYSICAL_INDEX,
+		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varchar, types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return builtInIsPhysicalIndex
+				},
+			},
+		},
+	},
+
 	// function `mo_view_definition`
 	// Used only by information_schema.VIEWS to provide a parser-aware read path
 	// for legacy ViewData rows that predate the frozen definition field.
@@ -15424,6 +15524,33 @@ var supportedOthersBuiltIns = []FuncNew{
 				},
 			},
 		},
+	},
+
+	{
+		functionId:  TEMPORAL_DATETIME_BOUND,
+		runtimeOnly: true,
+		class:       plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL | plan.Function_ZONEMAPPABLE,
+		layout:      STANDARD_FUNCTION,
+		checkFn:     fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0, args: []types.T{types.T_timestamp, types.T_int32, types.T_int32, types.T_int32},
+			executionStable: true, realTimeRelated: true,
+			retType: func([]types.Type) types.Type { return types.T_datetime.ToType() },
+			newOp:   func() executeLogicOfOverload { return temporalDatetimeBound },
+		}},
+	},
+	{
+		functionId:  TEMPORAL_TIMESTAMP_BOUND,
+		runtimeOnly: true,
+		class:       plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL | plan.Function_ZONEMAPPABLE,
+		layout:      STANDARD_FUNCTION,
+		checkFn:     fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0, args: []types.T{types.T_datetime, types.T_int32, types.T_int32, types.T_int32},
+			executionStable: true, realTimeRelated: true,
+			retType: func([]types.Type) types.Type { return types.T_timestamp.ToType() },
+			newOp:   func() executeLogicOfOverload { return temporalTimestampBound },
+		}},
 	},
 
 	// function `internal_datetime_scale`
@@ -15980,6 +16107,15 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastIndexToValue
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_varchar.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexToValue },
+			},
 		},
 	},
 
@@ -16004,7 +16140,33 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastValueToIndex
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+			},
 		},
+	},
+
+	// A released 4.2 expression can carry this exact overload.
+	{
+		functionId: ENUM_DISPLAY_TO_INDEX,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
+			newOp:           func() executeLogicOfOverload { return EnumDisplayToIndex },
+		}},
 	},
 
 	// function `cast_index_value_to_index`
@@ -16030,6 +16192,15 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			{
 				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_uint16, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexValueToIndex },
+			},
+			{
+				overloadId:      2,
 				args:            []types.T{types.T_varchar, types.T_int64},
 				volatile:        true,
 				executionStable: true,
@@ -16039,7 +16210,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 
 			{
-				overloadId:      2,
+				overloadId:      3,
 				args:            []types.T{types.T_varchar, types.T_uint64},
 				volatile:        true,
 				executionStable: true,
@@ -17023,7 +17194,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						value2, null := errMsgs.GetStrValue(0)
@@ -17050,7 +17221,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						sourceValues := vector.GenerateFunctionStrParameter(parameters[1])
 						columnNames := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17110,7 +17281,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
 						errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
 						errTypes := vector.GenerateFunctionStrParameter(parameters[2])
@@ -17129,6 +17300,9 @@ var supportedOthersBuiltIns = []FuncNew{
 						for i := uint64(0); i < uint64(length); i++ {
 							flag, isNull := checkFlags.GetValue(i)
 							if isNull || !flag {
+								if errType == "unsupported_dml" {
+									return moerr.NewUnsupportedDML(proc.Ctx, "%s", errMsg)
+								}
 								if errType == "odku_pk_mutation" {
 									return moerr.NewUnsupportedDML(proc.Ctx, "update primary key on duplicate")
 								}
@@ -17152,27 +17326,28 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	fkIgnoreCheckBuiltin(LOAD_FK_IGNORE_CHECK),
+	fkIgnoreCheckBuiltin(FK_IGNORE_CHECK),
+
 	{
-		functionId: LOAD_FK_IGNORE_CHECK,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		functionId: MO_ASSERT_SNAPSHOT_AFTER,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{{
-			overloadId:      0,
-			args:            []types.T{types.T_bool},
-			volatile:        true,
-			executionStable: true,
+			overloadId: 0,
+			args:       []types.T{types.T_text},
+			volatile:   true,
 			retType: func([]types.Type) types.Type {
 				return types.T_bool.ToType()
 			},
-			newOp: func() executeLogicOfOverload { return loadFKIgnoreCheck },
+			newOp: func() executeLogicOfOverload { return moAssertSnapshotAfter },
 		}},
 	},
 
 	// function `_check_constraint_assert`
 	{
 		functionId: CHECK_CONSTRAINT_ASSERT,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		class:      plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    fixedTypeMatch,
 		Overloads: []overload{{
@@ -17192,43 +17367,72 @@ var supportedOthersBuiltIns = []FuncNew{
 					result vector.FunctionResultWrapper,
 					proc *process.Process,
 					length int,
-					_ *FunctionSelectList,
 				) error {
-					checkFlags := vector.GenerateFunctionFixedTypeParameter[bool](parameters[0])
-					errMsgs := vector.GenerateFunctionStrParameter(parameters[1])
-					value, null := errMsgs.GetStrValue(0)
-					if null {
+					flags, message := parameters[0], parameters[1]
+					if message.IsNull(0) {
 						return moerr.NewInternalError(
 							proc.Ctx,
 							"the CHECK constraint error message should not be null",
 						)
 					}
-					// The warning can outlive this invocation when it is forwarded to
-					// a session/remote diagnostic sink. Own the bytes instead of
-					// retaining a string view into the input vector.
-					errMsg := string(value)
 					res := vector.MustFunctionResult[bool](result)
-					ignore := statementIgnore(proc)
+					var errMsg string
 					var warnings process.WarningAccumulator
-					warnings.SetWarningRetentionForProcess(proc)
-					defer warnings.Reset()
-					for i := uint64(0); i < uint64(length); i++ {
-						flag, isNull := checkFlags.GetValue(i)
-						if isNull || !flag {
-							if !ignore {
-								return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+					for i := range length {
+						// A SQL CHECK accepts TRUE and UNKNOWN.
+						ok := flags.IsNull(uint64(i)) || vector.GetFixedAtNoTypeCheck[bool](flags, i)
+						if !ok {
+							if warnings.Total == 0 {
+								// The diagnostic can outlive the input vector.
+								errMsg = string(message.GetBytesAt(0))
+								if !statementIgnore(proc) {
+									return moerr.NewConstraintViolation(proc.Ctx, errMsg)
+								}
+								warnings.SetWarningRetentionForProcess(proc)
+								defer warnings.Reset()
 							}
-							// Keep the value false so the surrounding FILTER
-							// removes this row, while retaining one bounded
-							// warning record per ignored row.
 							warnings.Add(moerr.ER_CHECK_CONSTRAINT_VIOLATED, errMsg)
-							res.AppendMustValue(false)
-							continue
 						}
-						res.AppendMustValue(true)
+						res.AppendMustValue(ok)
 					}
-					if ignore {
+					if warnings.Total != 0 {
 						warnings.Flush(proc)
+					}
+					return nil
+				}
+			},
+		}},
+	},
+
+	{
+		functionId: NOT_NULL_ASSERT,
+		class:      plan.Function_INTERNAL | plan.Function_PRODUCE_NO_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) == 2 && inputs[1].Oid == types.T_varchar {
+				return newCheckResultWithSuccess(0)
+			}
+			return newCheckResultWithFailure(failedFunctionParametersWrong)
+		},
+		Overloads: []overload{{
+			overloadId:      0,
+			volatile:        true,
+			executionStable: true,
+			retType: func([]types.Type) types.Type {
+				return types.T_bool.ToType()
+			},
+			newOp: func() executeLogicOfOverload {
+				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					if length > 0 && parameters[0].HasNull() {
+						column := parameters[1]
+						if column.IsNull(0) {
+							return moerr.NewInternalError(proc.Ctx, "the NOT NULL constraint column name should not be null")
+						}
+						return moerr.NewBadNullError(proc.Ctx, string(column.GetBytesAt(0)))
+					}
+					res := vector.MustFunctionResult[bool](result)
+					for range length {
+						res.AppendMustValue(true)
 					}
 					return nil
 				}
@@ -17255,7 +17459,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						isEmpty := parameters[0].Length() == 0
 						res := vector.MustFunctionResult[bool](result)
 						for i := uint64(0); i < uint64(length); i++ {
@@ -17290,7 +17494,7 @@ var supportedOthersBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
+					return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 						leftRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[0])
 						rightRow := vector.GenerateFunctionFixedTypeParameter[types.Rowid](parameters[1])
 						res := vector.MustFunctionResult[bool](result)
@@ -17331,15 +17535,19 @@ var supportedOthersBuiltIns = []FuncNew{
 	// function `python_user_defined_function`
 	{
 		functionId: PYTHON_UDF,
-		class:      plan.Function_INTERNAL | plan.Function_STRICT,
+		class:      plan.Function_INTERNAL,
 		layout:     STANDARD_FUNCTION,
 		checkFn:    checkPythonUdf,
 		Overloads: []overload{
 			{
 				overloadId: 0,
 				retType:    pythonUdfRetType,
+				// A Python routine is user code.  It may observe invocation
+				// context or maintain process-local state, so planning must never
+				// execute it once and broadcast the result to all rows.
+				volatile: true,
 				newOp: func() executeLogicOfOverload {
-					return runPythonUdf
+					return rejectPythonJSONPlan
 				},
 			},
 		},
@@ -17600,10 +17808,10 @@ func fulltext_expand_overload(rettyp types.T) []overload {
 	return overloads
 }
 
-func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func MoCtl(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return ctl.MoCtl(ivecs, result, proc, length)
 }
 
-func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) (err error) {
+func FaultInject(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) (err error) {
 	return fj.FaultInject(ivecs, result, proc, length)
 }

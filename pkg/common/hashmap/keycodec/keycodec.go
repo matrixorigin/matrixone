@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
 )
 
 // ValidVectors verifies that each vector covers the requested logical rows.
@@ -53,8 +52,6 @@ func ValidVectors(vecs []*vector.Vector, rows int) bool {
 	}
 	return true
 }
-
-var groupingColumnHash = xxhash.Sum64([]byte{2})
 
 // Float32Codec holds the SQL comparison normalization for one FLOAT32 type.
 // Construct it once per vector so scale processing is not repeated per row.
@@ -481,13 +478,13 @@ func canonicalByteJSONValid(value bytejson.ByteJson) bool {
 		_, ok := bytejson.CanonicalNumberSize(value)
 		return ok
 	case bytejson.TpCodeString, bytejson.TpCodeDate, bytejson.TpCodeTime, bytejson.TpCodeDatetime:
-		_, ok := bytejsonvalidate.UvarintPayload(value.Data)
+		_, ok := bytejson.ValidUvarintPayload(value.Data)
 		return ok
 	case bytejson.TpCodeBlob, bytejson.TpCodeOpaque, bytejson.TpCodeBit:
 		_, ok := bytejson.CanonicalBinarySize(value)
 		return ok
 	case bytejson.TpCodeArray, bytejson.TpCodeObject:
-		return bytejsonvalidate.Container(value.Type, value.Data, func(tp byte, data []byte) bool {
+		return bytejson.ValidContainer(value.Type, value.Data, func(tp byte, data []byte) bool {
 			return canonicalByteJSONValid(bytejson.ByteJson{Type: bytejson.TpCode(tp), Data: data})
 		})
 	default:
@@ -649,10 +646,6 @@ func ComputeXXHash(keyVecs []*vector.Vector, hashValues []uint64, seed uint64) {
 	}
 
 	for _, vec := range keyVecs {
-		if vec.GetGrouping().GetBitmap().CountRange(0, uint64(rowCount)) > 0 {
-			computeGroupingXXHash(vec, hashValues)
-			continue
-		}
 		if types.IsUnicodeCollation(vec.GetType().Charset) && vec.GetType().Oid.IsMySQLString() {
 			charset := vec.GetType().Charset
 			computeCanonicalVarlenaXXHash(vec, hashValues, func(dst, value []byte) []byte {
@@ -788,32 +781,13 @@ func computeFloat32XXHash(vec *vector.Vector, hashValues []uint64) {
 	}
 }
 
-func computeGroupingXXHash(vec *vector.Vector, hashValues []uint64) {
-	rowCount := len(hashValues)
-	grouping := vec.GetGrouping()
-	nulls := vec.GetNulls()
-	var scratch []byte
-	for i := 0; i < rowCount; i++ {
-		if grouping.Contains(uint64(i)) {
-			hashValues[i] = HashCombine(hashValues[i], groupingColumnHash)
-			continue
-		}
-		if vec.IsConstNull() || nulls.Contains(uint64(i)) {
-			hashValues[i] = HashCombine(hashValues[i], 0)
-			continue
-		}
-		canonical, reusable := CanonicalBytesAt(vec, i, scratch[:0])
-		scratch = reusable
-		hashValues[i] = HashCombine(hashValues[i], xxhash.Sum64(canonical))
-	}
-}
-
 // CanonicalBytesAt returns the byte representation used by SQL grouping
 // equality. The caller owns null handling. canonical can alias vector storage;
 // reusable preserves scratch capacity for the next call even in that case.
 // Keeping this contract in keycodec prevents statistics, hash joins, and GROUP
 // BY from silently defining different equality domains.
 func CanonicalBytesAt(vec *vector.Vector, row int, scratch []byte) (canonical, reusable []byte) {
+
 	if vec.IsConst() {
 		row = 0
 	}

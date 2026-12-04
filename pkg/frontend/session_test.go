@@ -36,7 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -502,10 +502,10 @@ func TestSession_TxnCompilerContext(t *testing.T) {
 		convey.So(defDBName, convey.ShouldEqual, "")
 		convey.So(tcc.DatabaseExists("abc", &plan2.Snapshot{TS: ts}), convey.ShouldBeTrue)
 
-		_, _, err := tcc.getRelation("abc", "t1", nil, &plan2.Snapshot{TS: ts})
+		_, _, err := tcc.getRelation("abc", "t1", nil, &plan2.Snapshot{TS: ts}, nil)
 		convey.So(err, convey.ShouldBeNil)
 
-		object, tableRef, _ := tcc.Resolve("abc", "t1", &plan2.Snapshot{TS: ts})
+		object, tableRef, _ := tcc.Resolve("abc", "t1", &plan2.Snapshot{TS: ts}, nil)
 		convey.So(object, convey.ShouldNotBeNil)
 		convey.So(tableRef, convey.ShouldNotBeNil)
 
@@ -515,7 +515,7 @@ func TestSession_TxnCompilerContext(t *testing.T) {
 				TenantId: 0,
 			},
 		}
-		object, tableRef, _ = tcc.ResolveIndexTableByRef(ref, "indexTable", &plan2.Snapshot{TS: ts})
+		object, tableRef, _ = tcc.ResolveIndexTableByRef(ref, "indexTable", &plan2.Snapshot{TS: ts}, nil)
 		convey.So(object, convey.ShouldNotBeNil)
 		convey.So(tableRef, convey.ShouldNotBeNil)
 
@@ -620,7 +620,7 @@ func TestSession_ResolveTempIndexTable(t *testing.T) {
 		// In the current bug state, the code in ResolveIndexTableByRef (after my previous fix) handles nil table but throws NoSuchTable.
 		// To reproduce the original panic (if we reverted) or the "no such table" error:
 
-		_, _, err := tcc.ResolveIndexTableByRef(ref, "index_table", &plan2.Snapshot{})
+		_, _, err := tcc.ResolveIndexTableByRef(ref, "index_table", &plan2.Snapshot{}, nil)
 
 		// If the index was correctly registered, we would mock it:
 		// ses.AddTempTable("db1", "index_table", "mo_index_table_real")
@@ -733,6 +733,7 @@ func TestSession_updateTimeZone(t *testing.T) {
 
 func TestSession_Migrate(t *testing.T) {
 	sid := "ms1"
+	principal := &query.MigrateSessionPrincipal{PrimaryRoleName: moAdminRoleName}
 
 	sv, err := getSystemVariables("test/system_vars_config.toml")
 	if err != nil {
@@ -795,8 +796,7 @@ func TestSession_Migrate(t *testing.T) {
 		proto := NewMysqlClientProtocol(sid, 0, ioses, 1024, sv)
 		session := NewSession(ctx, sid, proto, nil)
 		session.tenant = &TenantInfo{
-			Tenant:   GetDefaultTenant(),
-			TenantID: GetSysTenantId(),
+			Tenant: GetDefaultTenant(), TenantID: GetSysTenantId(), DefaultRole: moAdminRoleName,
 		}
 		session.ruleCache = map[string]string{}
 		seedRewriteRuleCacheProofForTest(session)
@@ -821,7 +821,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 		s := genSession(ctrl, "d1", nil)
-		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastAffectedRows:        7,
 			LastInsertID:            13,
@@ -833,7 +833,7 @@ func TestSession_Migrate(t *testing.T) {
 					Name:             "ts0",
 					Value:            plan2.MakePlan2StringConstExprWithType("2026-08-07 04:20:01.123456"),
 					Sql:              "set @ts0 = (select updated_at from src limit 1)",
-					PrepareParamKind: uint32(vector.PrepareParamNone),
+					PrepareParamKind: uint32(types.StringConversionString),
 				},
 				{
 					Name:  "mode",
@@ -900,7 +900,7 @@ func TestSession_Migrate(t *testing.T) {
 		s.SetLastInsertID(9)
 		s.GetProc().SetLastInsertID(9)
 
-		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{DB: "d1"})
+		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal, DB: "d1"})
 		require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
 		require.Equal(t, uint64(9), s.GetLastInsertID())
 		require.Equal(t, uint64(9), s.GetProc().GetLastInsertID())
@@ -952,7 +952,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.False(t, exported.SystemVariablesReplayable)
 
 		target := genSession(ctrl, "d1", nil)
-		require.NoError(t, Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		require.NoError(t, Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			ConnID:                  88,
 			DB:                      exported.DB,
 			LastInsertIDExported:    true,
@@ -991,7 +991,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.Equal(t, int64(7), target.GetLastAffectedRows())
 
 		invalidTarget := genSession(ctrl, "d1", nil)
-		err = Migrate(context.Background(), invalidTarget, &query.MigrateConnToRequest{
+		err = Migrate(context.Background(), invalidTarget, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastInsertIDExported:    true,
 			UserDefinedVarsExported: true,
@@ -1028,7 +1028,7 @@ func TestSession_Migrate(t *testing.T) {
 				targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCLatestVersion)
 			}
 		}()
-		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastInsertIDExported:    true,
 			UserDefinedVarsExported: true,
@@ -1042,7 +1042,7 @@ func TestSession_Migrate(t *testing.T) {
 		require.ErrorContains(t, getErr, "does not exist")
 
 		targetRuntime.SetGlobalVariables(runtime.MOProtocolVersion, defines.MORPCVersion22)
-		err = Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		err = Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			DB:                      "d1",
 			LastInsertIDExported:    true,
 			UserDefinedVarsExported: true,
@@ -1077,7 +1077,7 @@ func TestSession_Migrate(t *testing.T) {
 			}
 		}()
 
-		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			DB:                   "d1",
 			LastInsertIDExported: true,
 			TempTables: []*query.MigrateTempTable{{
@@ -1127,7 +1127,7 @@ func TestSession_Migrate(t *testing.T) {
 			}
 		}()
 
-		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			DB:                        "d1",
 			LastInsertIDExported:      true,
 			SystemVariablesExported:   true,
@@ -1191,7 +1191,7 @@ func TestSession_Migrate(t *testing.T) {
 		// cache on the edge and then leaves the final value at the safe side.
 		// Typed migration carries only final values, so the target must
 		// invalidate when restoring either cache-control variable.
-		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			DB:                        "d1",
 			LastInsertIDExported:      true,
 			SystemVariablesExported:   true,
@@ -1251,7 +1251,7 @@ func TestSession_Migrate(t *testing.T) {
 		target.GetTxnHandler().setAutocommitOn()
 		require.True(t, target.GetTxnHandler().OptionBitsIsSet(OPTION_AUTOCOMMIT))
 
-		require.NoError(t, Migrate(context.Background(), target, &query.MigrateConnToRequest{
+		require.NoError(t, Migrate(context.Background(), target, &query.MigrateConnToRequest{Principal: principal,
 			LastInsertIDExported:    true,
 			SystemVariablesExported: true,
 			SystemVariables:         exported,
@@ -1285,7 +1285,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 		s := genSession(ctrl, "d1", nil)
-		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
 			ConnID:               88,
 			DB:                   "d1",
 			LastInsertIDExported: true,
@@ -1311,7 +1311,7 @@ func TestSession_Migrate(t *testing.T) {
 		InitServerLevelVars(sid)
 		SetSessionAlloc(sid, NewSessionAllocator(&config.ParameterUnit{SV: sv}))
 		s := genSession(ctrl, "d2", context.Canceled)
-		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{
+		err := Migrate(context.Background(), s, &query.MigrateConnToRequest{Principal: principal,
 			DB:                   "d2",
 			LastInsertIDExported: true,
 		})
@@ -1331,7 +1331,7 @@ func TestSession_Migrate(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 
-		err := Migrate(ctx, s, &query.MigrateConnToRequest{
+		err := Migrate(ctx, s, &query.MigrateConnToRequest{Principal: principal,
 			DB:                   "d3",
 			LastAffectedRows:     3,
 			LastInsertIDExported: true,
@@ -1499,19 +1499,19 @@ func Test_OperatorLock(t *testing.T) {
 	ses.SetTenantInfo(tenant)
 
 	// lock
-	err := setUserUnlock(ctx, "user1", bh)
+	err := setUserUnlock(ctx, 8, bh)
 	assert.NoError(t, err)
 
 	// increaseLoginAttempts
-	err = increaseLoginAttempts(ctx, "user1", bh)
+	err = increaseLoginAttempts(ctx, 8, bh)
 	assert.NoError(t, err)
 
 	// updateLockTime
-	err = updateLockTime(ctx, "user1", bh)
+	err = updateLockTime(ctx, 8, bh)
 	assert.NoError(t, err)
 
 	// unlock
-	err = setUserLock(ctx, "user1", bh)
+	err = setUserLock(ctx, 8, bh)
 	assert.NoError(t, err)
 }
 
@@ -2476,6 +2476,7 @@ func TestPreparedStatementsValidateRefreshedRewritePolicy(t *testing.T) {
 			ses.ruleCache = map[string]string{}
 			if tc.enabled {
 				ses.ruleCache["db.t"] = "select * from db.t where tenant = 1"
+				seedRewriteRuleCacheProofForTest(ses)
 			}
 			ses.prepareStmts["fresh"] = fresh
 			ses.validatePreparedStatementsAfterRewritePolicyRefresh(

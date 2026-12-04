@@ -16,7 +16,6 @@ package plan
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -28,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -112,7 +112,7 @@ func TestLegacyFloatStringConditionals(t *testing.T) {
 			t.Cleanup(exec.Free)
 			bat := batch.NewWithSize(1)
 			t.Cleanup(func() { bat.Clean(proc.Mp()) })
-			bat.Vecs[0] = vector.NewVec(types.T_float64.ToType())
+			bat.Vecs[0] = vector.NewVec(types.T_float64.ToType(), proc.Mp())
 			for i, a := range []float64{-1.2345678901234567e-15, 1.5, 0} {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], a, i == 2, proc.Mp()))
 			}

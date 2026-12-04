@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -41,10 +41,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
@@ -192,22 +194,29 @@ func TestCompilerContextUnsupportedOperations(t *testing.T) {
 		_, _ = c.ResolveAccountIds(nil)
 	}()
 
-	func() {
-		defer r()
-		_, _, _ = c.GetQueryResultMeta("")
-	}()
+	// GetQueryResultMeta is a delegated operation since CTAS-from-result_scan
+	// support: without a delegate - including the nil-context case above - it
+	// must return a clean typed internal error and no metadata, never panic.
+	cols, path, qerr := c.GetQueryResultMeta("")
+	require.Error(t, qerr)
+	require.True(t, moerr.IsMoErrCode(qerr, moerr.ErrInternal),
+		"want typed internal error, got %v", qerr)
+	require.Nil(t, cols)
+	require.Empty(t, path)
 }
 
 type recordingSessionCompilerContext struct {
 	*plan.MockCompilerContext
-	snapshot             *plan.Snapshot
-	subscription         *plan.SubscriptionMeta
-	queryingSubscription *plan.SubscriptionMeta
-	checkedSubscription  []string
-	resolvedDatabase     string
-	resolvedTable        string
-	resolvedTableDef     *plan.TableDef
-	proc                 *process.Process
+	snapshot              *plan.Snapshot
+	subscription          *plan.SubscriptionMeta
+	queryingSubscription  *plan.SubscriptionMeta
+	checkedSubscription   []string
+	resolvedDatabase      string
+	resolvedTable         string
+	resolvedTableDef      *plan.TableDef
+	resolvedIndexRef      *plan.ObjectRef
+	resolvedIndexSnapshot *plan.Snapshot
+	proc                  *process.Process
 }
 
 func (c *recordingSessionCompilerContext) GetProcess() *process.Process { return c.proc }
@@ -245,11 +254,19 @@ func (c *recordingSessionCompilerContext) GetQueryingSubscription() *plan.Subscr
 func (c *recordingSessionCompilerContext) Resolve(
 	databaseName string,
 	tableName string,
-	_ *plan.Snapshot,
+	_ *plan.Snapshot, borrowOutput *plan.TableResolution,
 ) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
 	c.resolvedDatabase = databaseName
 	c.resolvedTable = tableName
 	return &plan.ObjectRef{}, c.resolvedTableDef, nil
+}
+
+func (c *recordingSessionCompilerContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tableName string, snapshot *plan.Snapshot, borrowOutput *plan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
+	c.resolvedIndexRef, c.resolvedIndexSnapshot = ref, snapshot
+	c.resolvedTable = tableName
+	return &plan.ObjectRef{NotLockMeta: ref.NotLockMeta}, c.resolvedTableDef, nil
 }
 
 func TestCompilerContextDelegatesSnapshotAndSubscriptionBinding(t *testing.T) {
@@ -276,16 +293,19 @@ func TestCompilerContextDelegatesSnapshotAndSubscriptionBinding(t *testing.T) {
 	require.Equal(t, []string{"sub", "publisher", "pub"}, delegate.checkedSubscription)
 	c.SetQueryingSubscription(subscription)
 	require.Same(t, subscription, c.GetQueryingSubscription())
-	_, resolved, err := c.Resolve("subscription_db", "source", snapshot)
+	_, resolved, err := c.Resolve("subscription_db", "source", snapshot, nil)
 	require.NoError(t, err)
 	require.Same(t, delegate.resolvedTableDef, resolved)
 	require.Equal(t, "subscription_db", delegate.resolvedDatabase)
 	require.Equal(t, "source", delegate.resolvedTable)
 	for _, skipMeta := range []bool{false, true} {
-		indexRef, _, err := c.ResolveIndexTableByRef(&plan.ObjectRef{SchemaName: "db", NotLockMeta: skipMeta}, "hidden_index", nil)
+		baseRef := &plan.ObjectRef{SchemaName: "db", NotLockMeta: skipMeta}
+		indexRef, _, err := c.ResolveIndexTableByRef(baseRef, "hidden_index", snapshot, nil)
 		require.NoError(t, err)
 		require.Equal(t, skipMeta, indexRef.NotLockMeta)
 		require.Equal(t, "hidden_index", delegate.resolvedTable)
+		require.Same(t, baseRef, delegate.resolvedIndexRef)
+		require.Same(t, snapshot, delegate.resolvedIndexSnapshot)
 	}
 }
 
@@ -403,6 +423,70 @@ func TestInternalExecutorViewChildWithoutDelegateIsIsolated(t *testing.T) {
 	require.Nil(t, parent.GetQueryingSubscription())
 }
 
+func TestInternalExecutorViewUdfCatalogBody(t *testing.T) {
+	const (
+		database = "app"
+		name     = "f"
+		body     = `select power($1,0.5) from "app"."source"`
+		sqlMode  = "ANSI_QUOTES"
+	)
+	for _, tc := range []struct {
+		name, language, storedBody, decodedBody string
+		legacy                                  bool
+	}{
+		{name: "marked SQL", language: "sql", storedBody: function.EncodeSQLUdfBody(body), decodedBody: body},
+		{name: "unmarked SQL", language: "sql", storedBody: body, decodedBody: body, legacy: true},
+		{
+			name: "opaque Python", language: "python",
+			storedBody:  `{"handler":"f","import":false,"body":"def f(x): return x"}`,
+			decodedBody: `{"handler":"f","import":false,"body":"def f(x): return x"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			ctx := defines.AttachAccountId(proc.GetTopContext(), 0)
+			proc.ReplaceTopCtx(ctx)
+			proc.Ctx = ctx
+			exec := executor.NewMemExecutor(func(query string) (executor.Result, error) {
+				require.Contains(t, query, "from mo_catalog.mo_user_defined_function where name = 'f' and db = 'app'")
+				result := executor.NewMemResult([]types.Type{
+					types.T_json.ToType(), types.T_text.ToType(), types.T_varchar.ToType(),
+					types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
+				}, proc.Mp())
+				result.NewBatchWithRowCount(1)
+				args, err := types.ParseStringToByteJson(`[{"name":"x","type":"double"}]`)
+				require.NoError(t, err)
+				rawArgs, err := args.Marshal()
+				require.NoError(t, err)
+				require.NoError(t, executor.AppendBytesRows(result, 0, [][]byte{rawArgs}))
+				for i, value := range []string{tc.storedBody, tc.language, "double", database, "2026-11-27 10:00:00", sqlMode} {
+					require.NoError(t, executor.AppendStringRows(result, i+1, []string{value}))
+				}
+				return result.GetResult(), nil
+			})
+			rt := moruntime.ServiceRuntime(proc.GetService())
+			previous, hadPrevious := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+			rt.SetGlobalVariables(moruntime.InternalSQLExecutor, exec)
+			t.Cleanup(func() {
+				if hadPrevious {
+					rt.SetGlobalVariables(moruntime.InternalSQLExecutor, previous)
+				} else {
+					rt.CompareAndDeleteGlobalVariables(moruntime.InternalSQLExecutor, exec)
+				}
+			})
+
+			compiler := &compilerContext{proc: proc, ctx: ctx, viewChild: true}
+			udf, err := compiler.ResolveViewUdf(name, []*plan.Expr{{Typ: plan.Type{Id: int32(types.T_float64)}}}, database)
+			require.NoError(t, err)
+			require.Equal(t, tc.decodedBody, udf.Body)
+			require.Equal(t, tc.legacy, udf.LegacyPower)
+			require.Equal(t, tc.language, udf.Language)
+			require.NotNil(t, udf.SQLMode)
+			require.Equal(t, sqlMode, *udf.SQLMode)
+		})
+	}
+}
+
 func TestInternalExecutorSubscriptionViewWithoutFrontendDelegate(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
@@ -503,7 +587,7 @@ func TestInternalResolverNormalizesPersistedDecimalCoercions(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "db", gomock.Any()).Return(database, nil).Times(2)
 	c := &compilerContext{ctx: requestCtx, defaultDB: "db", engine: eng, proc: proc}
 	for range 2 {
-		_, resolved, err := c.Resolve("db", "legacy_cmp", nil)
+		_, resolved, err := c.Resolve("db", "legacy_cmp", nil, nil)
 		require.NoError(t, err)
 		require.NotSame(t, catalogDef.Checks[0], resolved.Checks[0])
 		for _, arg := range resolved.Checks[0].Check.GetF().Args {
@@ -583,7 +667,7 @@ func TestCompilerContextResolveDatabaseErrors(t *testing.T) {
 				engine:    eng,
 				proc:      proc,
 			}
-			obj, tableDef, err := c.Resolve("db", "missing", nil)
+			obj, tableDef, err := c.Resolve("db", "missing", nil, nil)
 			if tc.wantMissing {
 				require.NoError(t, err)
 				require.Nil(t, obj)
@@ -610,7 +694,7 @@ func TestInternalCompilerContextDropTableIfExistsExpectedEOBNoop(t *testing.T) {
 	require.NoError(t, err)
 	defer stmt.Free()
 
-	p, err := plan.BuildPlan(c, stmt, false)
+	p, err := plan.BuildPlan(c, stmt, false, nil)
 	require.NoError(t, err)
 	drop := p.GetDdl().GetDropTable()
 	require.Equal(t, "gone", drop.GetDatabase())
@@ -747,7 +831,7 @@ func TestInternalCompilerPlanConsumesScopedDOP(t *testing.T) {
 		stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, sql, 1)
 		require.NoError(t, err)
 		defer stmt.Free()
-		result, err := plan.BuildPlan(c, stmt, false)
+		result, err := plan.BuildPlan(c, stmt, false, nil)
 		require.NoError(t, err)
 		return result
 	}
@@ -1001,15 +1085,27 @@ func TestInternalCompilerLoadPrimaryKeyPolicy(t *testing.T) {
 
 type namespaceDelegate struct {
 	*plan.MockCompilerContext
-	t        *testing.T
-	snapshot *plan.Snapshot
+	t             *testing.T
+	snapshot      *plan.Snapshot
+	resolutionErr error
 }
 
-func (d *namespaceDelegate) Resolve(db, table string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+func (d *namespaceDelegate) Resolve(db, table string, snapshot *plan.Snapshot, borrowOutput *plan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
+	if defines.IsPersistentViewBinding(d.GetContext()) {
+		require.Equal(d.t, "subscription_db", db)
+		require.Equal(d.t, "source", table)
+		require.Same(d.t, d.snapshot, snapshot)
+		if d.resolutionErr != nil {
+			return nil, nil, d.resolutionErr
+		}
+		return &plan.ObjectRef{Obj: 11}, &plan.TableDef{TblId: 11}, nil
+	}
 	return &plan.ObjectRef{Obj: 99}, &plan.TableDef{TblId: 99, IsTemporary: true}, nil
 }
 
-func (d *namespaceDelegate) ResolveWithoutTemporaryAlias(db, table string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+func (d *namespaceDelegate) ResolveWithoutTemporaryAlias(db, table string, snapshot *plan.Snapshot, borrowOutput *plan.TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	borrowOutput.Reset()
 	require.Equal(d.t, "subscription_db", db)
 	require.Equal(d.t, "source", table)
 	require.Same(d.t, d.snapshot, snapshot)
@@ -1018,19 +1114,57 @@ func (d *namespaceDelegate) ResolveWithoutTemporaryAlias(db, table string, snaps
 	return &plan.ObjectRef{Obj: 11, PubInfo: &pbplan.PubInfo{TenantId: int32(id)}}, &plan.TableDef{TblId: 11}, nil
 }
 
+func (d *namespaceDelegate) ResolveTemporaryTable(db, table string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
+	require.Equal(d.t, "subscription_db", db)
+	require.Equal(d.t, "source", table)
+	require.Same(d.t, d.snapshot, snapshot)
+	return &plan.ObjectRef{Obj: 22}, &plan.TableDef{TblId: 22, IsTemporary: true}, nil
+}
+
 func TestCompilerContextDelegatesWithoutTemporaryAlias(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	snapshot := &plan.Snapshot{Tenant: &pbplan.SnapshotTenant{TenantID: 23}}
 	delegate := &namespaceDelegate{MockCompilerContext: plan.NewMockCompilerContext(false, proc), t: t, snapshot: snapshot}
 	for _, viewChild := range []bool{false, true} {
 		c := &compilerContext{proc: proc, ctx: attachInternalExecutorCompilerContext(proc.Ctx, delegate), viewChild: viewChild, viewDelegate: delegate}
-		obj, def, err := c.ResolveWithoutTemporaryAlias("subscription_db", "source", snapshot)
+		obj, def, err := c.ResolveWithoutTemporaryAlias("subscription_db", "source", snapshot, nil)
 		require.NoError(t, err)
 		require.Equal(t, uint64(11), def.TblId)
 		id, err := delegate.GetAccountId()
 		require.NoError(t, err)
 		require.Equal(t, int32(id), obj.PubInfo.TenantId)
-		_, def, err = c.Resolve("subscription_db", "source", snapshot)
+		_, def, err = c.Resolve("subscription_db", "source", snapshot, nil)
+		require.NoError(t, err)
+		require.Equal(t, uint64(99), def.TblId)
+		obj, def, err = c.ResolveTemporaryTable("subscription_db", "source", snapshot)
+		require.NoError(t, err)
+		require.Equal(t, int64(22), obj.Obj)
+		require.Equal(t, uint64(22), def.TblId)
+	}
+}
+
+func TestCompilerContextPersistentViewDelegate(t *testing.T) {
+	for _, viewChild := range []bool{false, true} {
+		proc := testutil.NewProcess(t)
+		snapshot := &plan.Snapshot{Tenant: &pbplan.SnapshotTenant{TenantID: 23}}
+		delegate := &namespaceDelegate{MockCompilerContext: plan.NewMockCompilerContext(false, proc), t: t, snapshot: snapshot}
+		original := context.WithValue(delegate.GetContext(), struct{}{}, "delegate")
+		delegate.SetContext(original)
+		binding := defines.WithPersistentViewBinding(attachInternalExecutorCompilerContext(proc.Ctx, delegate))
+		c := &compilerContext{proc: proc, ctx: binding, viewChild: viewChild, viewDelegate: delegate}
+		proc.ReplaceTopCtx(binding)
+		for _, failure := range []error{nil, errors.New("catalog read failed")} {
+			delegate.resolutionErr = failure
+			_, def, err := c.Resolve("subscription_db", "source", snapshot, nil)
+			if failure != nil {
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, uint64(11), def.TblId)
+			}
+			require.Same(t, original, delegate.GetContext(), "delegation must restore the caller on success and error")
+		}
+		_, def, err := delegate.Resolve("subscription_db", "source", snapshot, nil)
 		require.NoError(t, err)
 		require.Equal(t, uint64(99), def.TblId)
 	}
@@ -1061,7 +1195,7 @@ func TestCompilerContextResolveWithoutTemporaryAlias(t *testing.T) {
 		if skipAlias {
 			resolve = c.ResolveWithoutTemporaryAlias
 		}
-		obj, def, err := resolve("db", "t", nil)
+		obj, def, err := resolve("db", "t", nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, !skipAlias, def.IsTemporary)
 		require.Equal(t, !skipAlias, obj.NotLockMeta)
@@ -1071,10 +1205,19 @@ func TestCompilerContextResolveWithoutTemporaryAlias(t *testing.T) {
 			require.Equal(t, uint64(12), def.TblId)
 		}
 	}
-	obj, def, err := c.ResolveWithoutTemporaryAlias("db", "physical", nil)
+	original := c.GetContext()
+	c.SetContext(defines.WithPersistentViewBinding(original))
+	_, def, err := c.Resolve("db", "t", nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(11), def.TblId)
+	c.SetContext(original)
+	_, def, err = c.Resolve("db", "t", nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(12), def.TblId)
+	obj, def, err := c.ResolveWithoutTemporaryAlias("db", "physical", nil, nil)
 	require.NoError(t, err)
 	require.True(t, def.IsTemporary)
 	require.True(t, obj.NotLockMeta)
-	_, _, err = (&recoveryCompilerContext{compilerContext: c}).ResolveWithoutTemporaryAlias("db", "t", nil)
+	_, _, err = (&recoveryCompilerContext{compilerContext: c}).ResolveWithoutTemporaryAlias("db", "t", nil, nil)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported))
 }

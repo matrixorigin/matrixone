@@ -18,6 +18,8 @@ MatrixOne SQLAlchemy dialect support.
 
 import sqlalchemy
 from sqlalchemy import event
+import re
+
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.dialects.mysql.base import (
     MySQLDDLCompiler,
@@ -49,6 +51,16 @@ class _Vecf16Type(VectorType):
         super().__init__(dimension=dimension, precision='f16')
 
 
+class _Vecf8Type(VectorType):
+    def __init__(self, dimension=None):
+        super().__init__(dimension=dimension, precision='f8')
+
+
+class _Vecf4Type(VectorType):
+    def __init__(self, dimension=None):
+        super().__init__(dimension=dimension, precision='f4')
+
+
 class _Vecbf16Type(VectorType):
     def __init__(self, dimension=None):
         super().__init__(dimension=dimension, precision='bf16')
@@ -69,6 +81,8 @@ _mo_ischema_names = mysql_ischema_names.copy()
 _mo_ischema_names["vecf32"] = _Vecf32Type
 _mo_ischema_names["vecf64"] = _Vecf64Type
 _mo_ischema_names["vecf16"] = _Vecf16Type
+_mo_ischema_names["vecf8"] = _Vecf8Type
+_mo_ischema_names["vecf4"] = _Vecf4Type
 _mo_ischema_names["vecbf16"] = _Vecbf16Type
 _mo_ischema_names["vecint8"] = _Vecint8Type
 _mo_ischema_names["vecuint8"] = _Vecuint8Type
@@ -179,7 +193,6 @@ class MatrixOneDialect(MySQLDialect):
     def get_columns(self, connection, table_name, schema=None, **kw):
         """Get column information including vector types."""
         columns = super().get_columns(connection, table_name, schema, **kw)
-
         # Process vector columns (case-insensitive)
         for column in columns:
             if isinstance(column["type"], str):
@@ -190,6 +203,25 @@ class MatrixOneDialect(MySQLDialect):
                     column["type"] = self._create_vector_type("f64", column["type"])
 
         return columns
+
+    def _describe_table(self, connection, table, charset=None, full_name=None):
+        # MatrixOne DESCRIBE uses DATE(0) and may place widths after UNSIGNED;
+        # SQLAlchemy's MySQL reflection parser expects DATE and width first.
+        rows = super()._describe_table(connection, table, charset=charset, full_name=full_name)
+        normalized = []
+        for row in rows:
+            spelling = row[1]
+            if not any(quote in spelling for quote in ("'", '"', '`')):
+                spelling = spelling.lower()
+                spelling = re.sub(
+                    r'^(tinyint|smallint|mediumint|int|integer|bigint) unsigned(\([0-9]+\))$',
+                    r'\1\2 unsigned',
+                    spelling,
+                )
+            if spelling == 'date(0)':
+                spelling = 'date'
+            normalized.append(tuple(row[:1]) + (spelling,) + tuple(row[2:]))
+        return normalized
 
     def _create_vector_type(self, precision: str, type_str: str):
         """Create appropriate vector type from string."""

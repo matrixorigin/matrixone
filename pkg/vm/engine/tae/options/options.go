@@ -31,6 +31,7 @@ import (
 func WithWalClientFactory(factory logservicedriver.LogServiceClientFactory) func(*Options) {
 	return func(opts *Options) {
 		opts.WalClientFactory = factory
+		opts.WalContextClientFactory = nil
 		if opts.WalClientFactory == nil {
 			_, opts.WalClientFactory = logservicedriver.NewMockServiceAndClientFactory()
 		}
@@ -162,10 +163,6 @@ func (o *Options) FillDefaults(dirname string) *Options {
 
 	if o.CheckpointCfg.GCCheckpointInterval <= 0 {
 		o.CheckpointCfg.GCCheckpointInterval = DefaultGCCheckpointInterval
-	}
-
-	if o.MergeCfg == nil {
-		o.MergeCfg = new(MergeConfig)
 	}
 
 	if o.CatalogCfg == nil {

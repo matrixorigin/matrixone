@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -90,6 +91,10 @@ type container struct {
 	// the deletion queue while the recording statement is still in
 	// flight and re-checks recorded membership at the next boundary.
 	unrecordedSinkNames []string
+
+	// keep holds the rows FilterRowIdForDel keeps; allocated from the
+	// process pool on first use and freed in Free.
+	keep bitmap.Bitmap
 
 	state        vm.CtrState
 	resBat       *batch.Batch
@@ -213,10 +218,10 @@ func (deletion *Deletion) Reset(proc *process.Process, pipelineFailed bool, err 
 	deletion.retainUnrecordedSinkObjects(proc)
 	ctr := &deletion.ctr
 	ctr.state = vm.Build
+	// The next run may use another process pool.
+	ctr.keep.Free()
 	if deletion.RemoteDelete {
-		for k := range ctr.blockId_bitmap {
-			delete(ctr.blockId_bitmap, k)
-		}
+		ctr.freeBlockBitmaps()
 		for pidx, blockidRowidbatch := range ctr.partitionId_blockId_rowIdBatch {
 			for blkid, bat := range blockidRowidbatch {
 				if bat != nil {
@@ -259,6 +264,7 @@ func (deletion *Deletion) Free(proc *process.Process, pipelineFailed bool, err e
 	ctr := &deletion.ctr
 	if deletion.RemoteDelete {
 		deletion.SegmentMap = nil
+		ctr.freeBlockBitmaps()
 		ctr.blockId_bitmap = nil
 		ctr.partitionId_blockId_rowIdBatch = nil
 		ctr.partitionId_tombstoneObjectStatsBats = nil
@@ -270,6 +276,7 @@ func (deletion *Deletion) Free(proc *process.Process, pipelineFailed bool, err e
 		ctr.resBat.Clean(proc.GetMPool())
 		ctr.resBat = nil
 	}
+	ctr.keep.Free()
 
 	ctr.source = nil
 }
@@ -280,7 +287,9 @@ func (deletion *Deletion) GetAffectedRows() uint64 {
 
 func (deletion *Deletion) SplitBatch(proc *process.Process, srcBat *batch.Batch, analyzer process.Analyzer) error {
 	delCtx := deletion.DeleteCtx
-	collectBatchInfo(proc, deletion, srcBat, deletion.DeleteCtx.RowIdIdx, 0, delCtx.PrimaryKeyIdx)
+	if err := collectBatchInfo(proc, deletion, srcBat, deletion.DeleteCtx.RowIdIdx, 0, delCtx.PrimaryKeyIdx); err != nil {
+		return err
+	}
 	// we will flush all
 	if deletion.ctr.batch_size >= uint32(flushThreshold) {
 		size, err := deletion.ctr.flush(proc, analyzer)
@@ -301,90 +310,94 @@ func (ctr *container) flush(proc *process.Process, analyzer process.Analyzer) (u
 
 	resSize := uint32(0)
 	for pidx, blockId_rowIdBatch := range ctr.partitionId_blockId_rowIdBatch {
-		blkids := make([]types.Blockid, 0, len(blockId_rowIdBatch))
-		for blkid := range blockId_rowIdBatch {
-			//Don't flush rowids belong to uncommitted cn block and raw data batch in txn's workspace.
-			if ctr.blockId_type[blkid] == DeletionOnTxnUnCommit {
-				continue
+		err = func() (err error) {
+			blkids := make([]types.Blockid, 0, len(blockId_rowIdBatch))
+			for blkid := range blockId_rowIdBatch {
+				//Don't flush rowids belong to uncommitted cn block and raw data batch in txn's workspace.
+				if ctr.blockId_type[blkid] == DeletionOnTxnUnCommit {
+					continue
+				}
+				blkids = append(blkids, blkid)
 			}
-			blkids = append(blkids, blkid)
-		}
 
-		var (
-			err       error
-			statsList []objectio.ObjectStats
-			s3writer  *colexec.CNS3Writer
-		)
+			var (
+				statsList []objectio.ObjectStats
+				s3writer  *colexec.CNS3Writer
+			)
 
-		defer func() {
-			if s3writer != nil {
-				s3writer.Close()
+			defer func() {
+				if s3writer != nil {
+					// Recording happens downstream; retain names on every exit.
+					ctr.unrecordedSinkNames = append(ctr.unrecordedSinkNames, s3writer.AbandonAndRetainableNames()...)
+					err = s3writer.CloseWithCleanup(proc.Ctx, err)
+				}
+			}()
+
+			slices.SortFunc(blkids, func(a, b types.Blockid) int {
+				return a.Compare(&b)
+			})
+			for _, blkid := range blkids {
+				bat := blockId_rowIdBatch[blkid]
+
+				if s3writer == nil {
+					pkType := *bat.Vecs[1].GetType()
+					s3writer = newDeletionTombstoneWriter(proc, fs, pkType)
+				}
+
+				if err = s3writer.Write(proc.Ctx, bat); err != nil {
+					return err
+				}
+
+				resSize += uint32(bat.Size())
+				bat.CleanOnlyData()
+				ctr.pool.put(bat)
+				delete(blockId_rowIdBatch, blkid)
 			}
-		}()
-
-		slices.SortFunc(blkids, func(a, b types.Blockid) int {
-			return a.Compare(&b)
-		})
-		for _, blkid := range blkids {
-			bat := blockId_rowIdBatch[blkid]
 
 			if s3writer == nil {
-				pkType := *bat.Vecs[1].GetType()
-				s3writer = newDeletionTombstoneWriter(proc, fs, pkType)
+				return nil
 			}
 
-			if err = s3writer.Write(proc.Ctx, bat); err != nil {
-				return 0, err
+			crs := analyzer.GetOpCounterSet()
+			newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
+			if statsList, err = process.MeasureFilesystemWait(analyzer, func() ([]objectio.ObjectStats, error) {
+				return s3writer.Sync(newCtx)
+			}); err != nil {
+				return err
 			}
 
-			resSize += uint32(bat.Size())
-			bat.CleanOnlyData()
-			ctr.pool.put(bat)
-			delete(blockId_rowIdBatch, blkid)
-		}
+			for _, stats := range statsList {
+				bat := batch.NewWithSize(1)
+				bat.SetVector(0, vector.NewVec(types.T_text.ToType(), proc.Mp()))
+				if err = vector.AppendBytes(
+					bat.GetVector(0), stats.Marshal(), false, proc.GetMPool()); err != nil {
+					bat.Clean(proc.GetMPool())
+					return err
+				}
 
-		if s3writer == nil {
-			continue
-		}
-
-		crs := analyzer.GetOpCounterSet()
-		newCtx := perfcounter.AttachS3RequestKey(proc.Ctx, crs)
-		if statsList, err = process.MeasureFilesystemWait(analyzer, func() ([]objectio.ObjectStats, error) {
-			return s3writer.Sync(newCtx)
-		}); err != nil {
+				bat.SetRowCount(bat.Vecs[0].Length())
+				ctr.partitionId_tombstoneObjectStatsBats[pidx] =
+					append(ctr.partitionId_tombstoneObjectStatsBats[pidx], bat)
+			}
+			return nil
+		}()
+		if err != nil {
 			return 0, err
-		}
-
-		// Issue #25590 round-21 review, finding G4 (design r5 §5.3): the
-		// writer's persisted names must leave the sinker BEFORE the
-		// function-level deferred Close drops the tracked references — the
-		// ObjectsMeta_ObjectStats record runs in the downstream
-		// merge-delete consumer, only after this flush returned, so the
-		// collection rides the container and the teardown hands it to the
-		// workspace retainer: the names stay out of the deletion queue
-		// while the recording statement is still in flight and the
-		// boundary re-checks recorded membership before enqueuing.
-		ctr.unrecordedSinkNames = append(
-			ctr.unrecordedSinkNames, s3writer.PersistedNames()...)
-
-		for _, stats := range statsList {
-			bat := batch.New([]string{catalog.ObjectMeta_ObjectStats})
-			bat.SetVector(0, vector.NewVec(types.T_text.ToType()))
-			if err = vector.AppendBytes(
-				bat.GetVector(0), stats.Marshal(), false, proc.GetMPool()); err != nil {
-				return 0, err
-			}
-
-			bat.SetRowCount(bat.Vecs[0].Length())
-			ctr.partitionId_tombstoneObjectStatsBats[pidx] =
-				append(ctr.partitionId_tombstoneObjectStatsBats[pidx], bat)
 		}
 	}
 	return resSize, nil
 }
 
+// freeBlockBitmaps frees and forgets the per-block delete bitmaps.
+func (ctr *container) freeBlockBitmaps() {
+	for k, bm := range ctr.blockId_bitmap {
+		bm.Free()
+		delete(ctr.blockId_bitmap, k)
+	}
+}
+
 // Collect relevant information about intermediate batche
-func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batch.Batch, rowIdIdx int, pIdx int, pkIdx int) {
+func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batch.Batch, rowIdIdx int, pIdx int, pkIdx int) error {
 	vs := vector.MustFixedColWithTypeCheck[types.Rowid](destBatch.GetVector(int32(rowIdIdx)))
 	var bitmap *nulls.Nulls
 	tableId := uint64(0)
@@ -404,7 +417,11 @@ func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batc
 			continue
 		}
 		if deletion.ctr.blockId_bitmap[blkid] == nil {
-			deletion.ctr.blockId_bitmap[blkid] = nulls.NewWithSize(int(options.DefaultBlockMaxRows))
+			bm, err := nulls.NewWithSize(int(options.DefaultBlockMaxRows), proc.Mp())
+			if err != nil {
+				return err
+			}
+			deletion.ctr.blockId_bitmap[blkid] = bm
 		}
 		bitmap = deletion.ctr.blockId_bitmap[blkid]
 		if bitmap.Contains(uint64(rowOffset)) {
@@ -426,7 +443,7 @@ func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batc
 			var tmpBat *batch.Batch
 			tmpBat = deletion.ctr.pool.get()
 			if tmpBat == nil {
-				tmpBat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType())
+				tmpBat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType(), proc.Mp())
 			}
 			blockIdRowIdBatchMap[blkid] = tmpBat
 			deletion.ctr.partitionId_blockId_rowIdBatch[pIdx] = blockIdRowIdBatchMap
@@ -436,15 +453,17 @@ func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batc
 				var bat *batch.Batch
 				bat = deletion.ctr.pool.get()
 				if bat == nil {
-					bat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType())
+					bat = makeDelBatch(*destBatch.GetVector(int32(pkIdx)).GetType(), proc.Mp())
 				}
 				blockIdRowIdBatchMap[blkid] = bat
 			}
 		}
 		rbat := deletion.ctr.partitionId_blockId_rowIdBatch[pIdx][blkid]
-		pk := getNonNullValue(destBatch.GetVector(int32(pkIdx)), uint32(i))
 		vector.AppendFixed(rbat.GetVector(0), rowId, false, proc.GetMPool())
-		vector.AppendAny(rbat.GetVector(1), pk, false, proc.GetMPool())
+		// Typed copy of the key; rbat's key column has the key's type (makeDelBatch).
+		if err := rbat.GetVector(1).UnionOne(destBatch.GetVector(int32(pkIdx)), int64(i), proc.GetMPool()); err != nil {
+			return err
+		}
 
 	}
 	var batchSize int
@@ -454,85 +473,41 @@ func collectBatchInfo(proc *process.Process, deletion *Deletion, destBatch *batc
 	}
 
 	deletion.ctr.batch_size = uint32(batchSize)
+	return nil
 }
 
-func makeDelBatch(pkType types.Type) *batch.Batch {
-	bat := batch.New([]string{catalog.Row_ID, "pk"})
-	bat.SetVector(0, vector.NewVec(types.T_Rowid.ToType()))
-	bat.SetVector(1, vector.NewVec(pkType))
-	return bat
-}
-
-func makeDelRemoteBatch() *batch.Batch {
-	bat := batch.NewWithSize(5)
-	bat.Attrs = []string{
+// Column names of the batches deletion builds. A batch carries no names:
+// these travel beside it to Relation.Delete, and fix the layouts the relay
+// recognizers read by position. Shared; do not modify.
+var (
+	// DelBatchAttrs names makeDelBatch's row-delete batch.
+	DelBatchAttrs = colexec.DeleteRowsAttrs
+	// TombstoneObjectStatsAttrs names a batch of CN-flushed tombstone
+	// object stats.
+	TombstoneObjectStatsAttrs = []string{catalog.ObjectMeta_ObjectStats}
+	// DelRemoteBatchAttrs names makeDelRemoteBatch's remote-row layout.
+	DelRemoteBatchAttrs = []string{
 		catalog.BlockMeta_Delete_ID,
 		catalog.BlockMeta_DeltaLoc,
 		catalog.BlockMeta_Type,
 		catalog.BlockMeta_Partition,
 		catalog.BlockMeta_Deletes_Length,
 	}
-	bat.SetVector(0, vector.NewVec(types.T_text.ToType()))
-	bat.SetVector(1, vector.NewVec(types.T_text.ToType()))
-	bat.SetVector(2, vector.NewVec(types.T_int8.ToType()))
-	bat.SetVector(3, vector.NewVec(types.T_int32.ToType()))
-	//bat.Vecs[4] is constant
+)
+
+func makeDelBatch(pkType types.Type, mp *mpool.MPool) *batch.Batch {
+	bat := batch.NewWithSize(2)
+	bat.SetVector(0, vector.NewVec(types.T_Rowid.ToType(), mp))
+	bat.SetVector(1, vector.NewVec(pkType, mp))
 	return bat
 }
 
-func getNonNullValue(col *vector.Vector, row uint32) any {
-	switch col.GetType().Oid {
-	case types.T_bool:
-		return vector.GetFixedAtNoTypeCheck[bool](col, int(row))
-	case types.T_bit:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_int8:
-		return vector.GetFixedAtNoTypeCheck[int8](col, int(row))
-	case types.T_int16:
-		return vector.GetFixedAtNoTypeCheck[int16](col, int(row))
-	case types.T_int32:
-		return vector.GetFixedAtNoTypeCheck[int32](col, int(row))
-	case types.T_int64:
-		return vector.GetFixedAtNoTypeCheck[int64](col, int(row))
-	case types.T_uint8:
-		return vector.GetFixedAtNoTypeCheck[uint8](col, int(row))
-	case types.T_uint16:
-		return vector.GetFixedAtNoTypeCheck[uint16](col, int(row))
-	case types.T_uint32:
-		return vector.GetFixedAtNoTypeCheck[uint32](col, int(row))
-	case types.T_uint64:
-		return vector.GetFixedAtNoTypeCheck[uint64](col, int(row))
-	case types.T_decimal64:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal64](col, int(row))
-	case types.T_decimal128:
-		return vector.GetFixedAtNoTypeCheck[types.Decimal128](col, int(row))
-	case types.T_uuid:
-		return vector.GetFixedAtNoTypeCheck[types.Uuid](col, int(row))
-	case types.T_float32:
-		return vector.GetFixedAtNoTypeCheck[float32](col, int(row))
-	case types.T_float64:
-		return vector.GetFixedAtNoTypeCheck[float64](col, int(row))
-	case types.T_date:
-		return vector.GetFixedAtNoTypeCheck[types.Date](col, int(row))
-	case types.T_time:
-		return vector.GetFixedAtNoTypeCheck[types.Time](col, int(row))
-	case types.T_datetime:
-		return vector.GetFixedAtNoTypeCheck[types.Datetime](col, int(row))
-	case types.T_timestamp:
-		return vector.GetFixedAtNoTypeCheck[types.Timestamp](col, int(row))
-	case types.T_enum:
-		return vector.GetFixedAtNoTypeCheck[types.Enum](col, int(row))
-	case types.T_TS:
-		return vector.GetFixedAtNoTypeCheck[types.TS](col, int(row))
-	case types.T_Rowid:
-		return vector.GetFixedAtNoTypeCheck[types.Rowid](col, int(row))
-	case types.T_Blockid:
-		return vector.GetFixedAtNoTypeCheck[types.Blockid](col, int(row))
-	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_json, types.T_blob, types.T_text,
-		types.T_array_float32, types.T_array_float64, types.T_datalink:
-		return col.GetBytesAt(int(row))
-	default:
-		// return vector.ErrVecTypeNotSupport
-		panic(any("No Support"))
-	}
+func makeDelRemoteBatch(mp *mpool.MPool) *batch.Batch {
+	bat := batch.NewWithSize(len(DelRemoteBatchAttrs))
+	bat.SetVector(0, vector.NewVec(types.T_text.ToType(), mp))
+	bat.SetVector(1, vector.NewVec(types.T_text.ToType(), mp))
+	bat.SetVector(2, vector.NewVec(types.T_int8.ToType(), mp))
+	bat.SetVector(3, vector.NewVec(types.T_int32.ToType(), mp))
+	//bat.Vecs[4] is constant
+	return bat
 }

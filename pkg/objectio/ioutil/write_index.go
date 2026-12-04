@@ -18,8 +18,8 @@ import (
 	hll "github.com/axiomhq/hyperloglog"
 	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 )
 
@@ -46,7 +46,7 @@ func (b *ObjectColumnMetasBuilder) AddRowCnt(rows int) {
 	b.totalRow += uint32(rows)
 }
 
-func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector, isPK bool) {
+func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec *vector.Vector, isPK bool) {
 	nulls := 0
 	if vec.HasNull() {
 		nulls = vec.NullCount()
@@ -66,13 +66,13 @@ func (b *ObjectColumnMetasBuilder) InspectVector(idx int, vec containers.Vector,
 	if b.sks[idx] == nil {
 		b.sks[idx] = hll.NewNoSparse()
 	}
-	containers.ForeachWindowBytes(vec.GetDownstreamVector(), 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
+	vector.ForeachRaw(vec, 0, vec.Length(), func(v []byte, isNull bool, row int) (err error) {
 		if isNull {
 			return
 		}
 		b.sks[idx].InsertHash(xxhash.Sum64(v))
 		return
-	}, nil)
+	})
 }
 
 func (b *ObjectColumnMetasBuilder) UpdateZm(idx int, zm index.ZM) {
@@ -84,11 +84,7 @@ func (b *ObjectColumnMetasBuilder) UpdateZm(idx int, zm index.ZM) {
 	if b.zms[idx] == nil {
 		b.zms[idx] = index.NewZM(types.T(zm.GetType()), zm.GetScale())
 	}
-	index.UpdateZM(b.zms[idx], zm.GetMinBuf())
-	index.UpdateZM(b.zms[idx], zm.GetMaxBuf())
-	if zm.IsString() && zm.MaxTruncated() {
-		b.zms[idx].SetMaxTruncated()
-	}
+	index.MergeZM(b.zms[idx], zm)
 	b.zms[idx].SetSum(zm.GetSumBuf())
 }
 

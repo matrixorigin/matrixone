@@ -40,7 +40,7 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 		return nil
 	}
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, allocator)
+	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err
@@ -53,13 +53,21 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 }
 
 func (i *IOEntry) ReadFromOSFile(ctx context.Context, file *os.File, allocator CacheDataAllocator) (err error) {
+	return i.readFrom(ctx, file, allocator)
+}
+
+// readFrom fills i with the next i.Size bytes of from.
+func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheDataAllocator) (err error) {
 	LogEvent(ctx, str_ReadFromOSFile_begin)
 	defer LogEvent(ctx, str_ReadFromOSFile_end)
 
-	finally := i.prepareData(ctx)
+	finally, err := i.prepareData(ctx)
+	if err != nil {
+		return err
+	}
 	defer finally(&err)
 
-	r := io.LimitReader(file, i.Size)
+	r := io.LimitReader(ReadWaitTrackerFromContext(ctx).wrapReader(from), i.Size)
 	LogEvent(ctx, str_io_readfull_begin)
 	n, err := io.ReadFull(r, i.Data)
 	LogEvent(ctx, str_io_readfull_end)
@@ -112,13 +120,20 @@ func CacheOriginalData(ctx context.Context, r io.Reader, data []byte, allocator 
 	return
 }
 
-func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error)) {
+// ioEntryAllocatorKey allows tests to inject an allocator for a single read.
+type ioEntryAllocatorKey struct{}
+
+func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), err error) {
 	LogEvent(ctx, str_prepareData_begin)
 	defer LogEvent(ctx, str_prepareData_end)
 	if cap(i.Data) < int(i.Size) {
-		slice, dec, err := ioAllocator().Allocate(uint64(i.Size), malloc.NoHints)
+		allocator, ok := ctx.Value(ioEntryAllocatorKey{}).(malloc.Allocator)
+		if !ok {
+			allocator = ioAllocator()
+		}
+		slice, dec, err := allocator.Allocate(uint64(i.Size), malloc.NoHints)
 		if err != nil {
-			panic(err)
+			return nil, err
 		}
 		i.Data = slice
 		if i.releaseData != nil {

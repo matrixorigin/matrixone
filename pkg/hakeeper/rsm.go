@@ -400,8 +400,20 @@ func GetTickCmd() []byte {
 	return cmd
 }
 
+func GetTickCmdWithLogStorePolicy(term, timeoutTicks uint64) []byte {
+	cmd := make([]byte, headerSize+16)
+	binaryEnc.PutUint32(cmd, uint32(pb.TickUpdate))
+	binaryEnc.PutUint64(cmd[headerSize:], term)
+	binaryEnc.PutUint64(cmd[headerSize+8:], timeoutTicks)
+	return cmd
+}
+
 func GetLogStoreHeartbeatCmd(data []byte) []byte {
 	return getHeartbeatCmd(data, pb.LogHeartbeatUpdate)
+}
+
+func GetGuardedLogStoreHeartbeatCmd(data []byte) []byte {
+	return getHeartbeatCmd(data, pb.GuardedLogHeartbeatUpdate)
 }
 
 func GetCNStoreHeartbeatCmd(data []byte) []byte {
@@ -519,7 +531,7 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 	if err := b.Unmarshal(data); err != nil {
 		panic(err)
 	}
-	if s.state.Term > b.Term {
+	if s.state.Term > b.Term || s.state.LogStoreTimeoutPolicyTerm > b.Term {
 		return sm.Result{}
 	}
 	if s.state.LogServiceRecoveryPending && !s.state.LogServiceRecoveryPrepared {
@@ -542,6 +554,8 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 		if s.state.ScheduleCommands == nil {
 			s.state.ScheduleCommands = make(map[string]pb.CommandBatch)
 		}
+	} else if s.state.LogStoreTimeoutPolicyTerm != 0 {
+		s.state.ScheduleCommands = s.pendingDynamicBootstraps()
 	} else {
 		// Preserve the legacy replacement contract until the cluster-wide
 		// capability transition has entered its preparation barrier.
@@ -554,11 +568,28 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 		if s.catalogScheduleObsolete(c) {
 			continue
 		}
+		if s.state.LogStoreTimeoutPolicyTerm != 0 {
+			if c.BootstrapShard != nil && !s.admitDynamicBootstrap(c) {
+				continue
+			}
+			if s.startHasPendingBootstrap(c, s.state.ScheduleCommands[c.UUID]) {
+				continue
+			}
+		}
+		// Stop and Kill fence earlier Starts at admission. A membership
+		// removal can still fail, so only its observed result retires a Start.
+		if isLogStopCommand(c) {
+			for uuid := range s.state.ScheduleCommands {
+				s.discardScheduleCommands(uuid, func(cmd pb.ScheduleCommand) bool {
+					return matchesLogStart(c.ConfigChange.Replica, cmd)
+				})
+			}
+		}
 		if c.Bootstrapping {
 			s.handleSetStateCmd(GetSetStateCmd(pb.HAKeeperBootstrapCommandsReceived))
 		}
 		if c.DeleteCNStore != nil {
-			s.handleDeleteCNCmd(c.UUID)
+			s.handleDeleteCNCmd(c.UUID, c.DeleteCNStore.DownTime)
 			delete(s.state.ScheduleCommands, c.UUID)
 			continue
 		}
@@ -609,6 +640,88 @@ func (s *stateMachine) handleUpdateCommandsCmd(cmd []byte) sm.Result {
 	}
 
 	return sm.Result{}
+}
+
+func isLogStopCommand(command pb.ScheduleCommand) bool {
+	if command.ServiceType != pb.LogService || command.ConfigChange == nil {
+		return false
+	}
+	switch command.ConfigChange.ChangeType {
+	case pb.StopReplica, pb.StopNonVotingReplica, pb.KillZombie:
+		return true
+	default:
+		return false
+	}
+}
+
+func isLogMembershipRemoval(command pb.ScheduleCommand) bool {
+	if command.ServiceType != pb.LogService || command.ConfigChange == nil {
+		return false
+	}
+	return command.ConfigChange.ChangeType == pb.RemoveReplica ||
+		command.ConfigChange.ChangeType == pb.RemoveNonVotingReplica
+}
+
+func matchesLogStart(replica pb.Replica, pending pb.ScheduleCommand) bool {
+	change := pending.ConfigChange
+	return pending.ServiceType == pb.LogService && change != nil &&
+		(change.ChangeType == pb.StartReplica || change.ChangeType == pb.StartNonVotingReplica) &&
+		change.Replica.ShardID == replica.ShardID && change.Replica.UUID == replica.UUID &&
+		(replica.ReplicaID == 0 || change.Replica.ReplicaID == replica.ReplicaID)
+}
+
+func (s *stateMachine) discardScheduleCommands(uuid string, drop func(pb.ScheduleCommand) bool) {
+	batch, exists := s.state.ScheduleCommands[uuid]
+	if !exists {
+		return
+	}
+	hasIDs := len(batch.CommandIDs) == len(batch.Commands)
+	var n int
+	for i, cmd := range batch.Commands {
+		if drop(cmd) {
+			continue
+		}
+		if n != i {
+			batch.Commands[n] = cmd
+			if hasIDs {
+				batch.CommandIDs[n] = batch.CommandIDs[i]
+			}
+		}
+		n++
+	}
+	if n == len(batch.Commands) {
+		return
+	}
+	clear(batch.Commands[n:])
+	batch.Commands = batch.Commands[:n]
+	if hasIDs {
+		batch.CommandIDs = batch.CommandIDs[:n]
+	} else {
+		batch.CommandIDs = nil
+	}
+	if n == 0 {
+		delete(s.state.ScheduleCommands, uuid)
+	} else {
+		s.state.ScheduleCommands[uuid] = batch
+	}
+}
+
+// A delivered removal is not a committed removal: its heartbeat response can
+// be lost or the service can fail to apply it. Retire retained Starts only
+// after a newer reported shard membership excludes their replica identity.
+func (s *stateMachine) pruneObsoleteLogStarts(updatedShards map[uint64]struct{}) {
+	if len(updatedShards) == 0 {
+		return
+	}
+	for uuid := range s.state.ScheduleCommands {
+		s.discardScheduleCommands(uuid, func(cmd pb.ScheduleCommand) bool {
+			if cmd.ConfigChange == nil {
+				return false
+			}
+			_, changed := updatedShards[cmd.ConfigChange.Replica.ShardID]
+			return changed && s.ordinaryLogStartObsolete(cmd)
+		})
+	}
 }
 
 type scheduleCommandIDKey struct {
@@ -788,39 +901,76 @@ func coalescibleReplicaChange(serviceType pb.ServiceType, change *pb.ConfigChang
 }
 
 func (s *stateMachine) getCommandBatch(uuid string) sm.Result {
-	return s.getCommandBatchFiltered(uuid, false)
+	return s.getCommandBatchFiltered(uuid, nil, false)
 }
 
 func (s *stateMachine) getCommandBatchFiltered(
 	uuid string,
-	filterHAKeeperAdmissions bool,
+	hb *pb.LogStoreHeartbeat,
+	guarded bool,
 ) sm.Result {
 	if batch, ok := s.state.ScheduleCommands[uuid]; ok {
+		if (s.state.CommandDeliveryEnabled || s.state.CommandDeliveryPreparing) &&
+			ensureScheduleCommandIDs(&batch, s.state.Index) {
+			// Old snapshots may still carry a pending LogStore command without
+			// delivery IDs. Assign one replicated identity before redelivery.
+			s.state.ScheduleCommands[uuid] = batch
+		}
 		deliver := make([]pb.ScheduleCommand, 0, len(batch.Commands))
 		pending := make([]pb.ScheduleCommand, 0, len(batch.Commands))
+		var deliveredRemovals []pb.ScheduleCommand
 		var deliverIDs, pendingIDs []pb.ScheduleCommandID
 		if len(batch.CommandIDs) == len(batch.Commands) {
 			deliverIDs = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
 			pendingIDs = make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
 		}
 		for i, cmd := range batch.Commands {
-			if s.catalogScheduleObsolete(cmd) {
+			if s.catalogScheduleObsolete(cmd) || s.ordinaryLogStartObsolete(cmd) ||
+				guarded && (s.startHasPendingBootstrap(cmd, batch) || s.logKillObsolete(cmd)) {
 				continue
 			}
-			retryable, applied := s.bootstrapReplicaCommandStatus(cmd)
+			retryable, applied := s.replicaStartCommandStatus(cmd)
 			if applied {
 				continue
 			}
-			if (filterHAKeeperAdmissions && !s.logScheduleCommandDeliverable(cmd)) || !s.prepareCatalogSchedule(&cmd) {
+			wait := hb != nil && !s.logScheduleCommandDeliverable(cmd)
+			if guarded && cmd.BootstrapShard != nil {
+				keep, ready := s.bootstrapCommandStatus(cmd)
+				held, retired := s.bootstrapFencedByBatch(cmd, batch)
+				if !keep || retired {
+					continue
+				}
+				retryable = true
+				wait = wait || !ready || held || s.hasConflictingBootstrap(cmd.BootstrapShard)
+			}
+			if !wait && guarded && isLogMembershipChange(cmd) {
+				if s.state.LogStoreTimeoutPolicyTerm == 0 {
+					wait = true
+				} else if !s.logMembershipDeliverable(uuid, cmd) {
+					// The checker can propose a new operation using current
+					// reports. Sending the stale choice later cannot make it safe.
+					continue
+				}
+			}
+			if wait || !s.prepareCatalogSchedule(&cmd) {
 				pending = append(pending, cmd)
 				if pendingIDs != nil {
 					pendingIDs = append(pendingIDs, batch.CommandIDs[i])
 				}
 				continue
 			}
-			deliver = append(deliver, cmd)
-			if deliverIDs != nil {
-				deliverIDs = append(deliverIDs, batch.CommandIDs[i])
+			delivery, allowed := cmd, true
+			if hb != nil {
+				delivery, allowed = s.logStartForDelivery(cmd, hb)
+			}
+			if allowed {
+				deliver = append(deliver, delivery)
+				if isLogMembershipRemoval(cmd) {
+					deliveredRemovals = append(deliveredRemovals, cmd)
+				}
+				if deliverIDs != nil {
+					deliverIDs = append(deliverIDs, batch.CommandIDs[i])
+				}
 			}
 			if retryable {
 				pending = append(pending, cmd)
@@ -828,6 +978,34 @@ func (s *stateMachine) getCommandBatchFiltered(
 					pendingIDs = append(pendingIDs, batch.CommandIDs[i])
 				}
 			}
+		}
+		// Suppress a conflicting Start in this response only. Keep it
+		// pending until membership confirms the removal.
+		if len(deliveredRemovals) > 0 {
+			kept := deliver[:0]
+			var keptIDs []pb.ScheduleCommandID
+			if deliverIDs != nil {
+				keptIDs = deliverIDs[:0]
+			}
+			for i, cmd := range deliver {
+				superseded := false
+				for _, terminal := range deliveredRemovals {
+					if matchesLogStart(terminal.ConfigChange.Replica, cmd) {
+						superseded = true
+						break
+					}
+				}
+				if !superseded {
+					kept = append(kept, cmd)
+					if keptIDs != nil {
+						keptIDs = append(keptIDs, deliverIDs[i])
+					}
+				}
+			}
+			deliver, deliverIDs = kept, keptIDs
+		}
+		for _, cmd := range deliver {
+			s.bindOrdinaryLogStartIncarnation(cmd)
 		}
 
 		if len(pending) == 0 {
@@ -838,7 +1016,6 @@ func (s *stateMachine) getCommandBatchFiltered(
 			retained.CommandIDs = pendingIDs
 			s.state.ScheduleCommands[uuid] = retained
 		}
-
 		batch.Commands = deliver
 		batch.CommandIDs = deliverIDs
 		data, err := batch.Marshal()
@@ -849,6 +1026,83 @@ func (s *stateMachine) getCommandBatchFiltered(
 	}
 	return sm.Result{}
 
+}
+
+// Bind the Raft replica ID to the disk that first receives its Start. A
+// heartbeat reporting the replica would otherwise be the first incarnation
+// record, leaving lost-response redelivery unsafe before that heartbeat.
+func (s *stateMachine) bindOrdinaryLogStartIncarnation(cmd pb.ScheduleCommand) {
+	if (!s.state.CommandDeliveryPreparing && !s.state.CommandDeliveryEnabled) ||
+		cmd.Bootstrapping || cmd.ServiceType != pb.LogService || cmd.ConfigChange == nil {
+		return
+	}
+	change := cmd.ConfigChange.ChangeType
+	if change != pb.StartReplica && change != pb.StartNonVotingReplica {
+		return
+	}
+	replica := cmd.ConfigChange.Replica
+	shard, ok := s.state.LogState.Shards[replica.ShardID]
+	if !ok {
+		return
+	}
+	members := shard.Replicas
+	if change == pb.StartNonVotingReplica {
+		members = shard.NonVotingReplicas
+	}
+	if members[replica.ReplicaID] != cmd.UUID {
+		return
+	}
+	store := s.state.LogState.Stores[cmd.UUID]
+	if store.StoreIncarnation == "" || shard.ReplicaStoreIncarnations[replica.ReplicaID] != "" {
+		return
+	}
+	if shard.ReplicaStoreIncarnations == nil {
+		shard.ReplicaStoreIncarnations = make(map[uint64]string)
+	}
+	shard.ReplicaStoreIncarnations[replica.ReplicaID] = store.StoreIncarnation
+	s.state.LogState.Shards[replica.ShardID] = shard
+}
+
+// logStartForDelivery binds an outgoing Start to observed membership without rewriting queued work.
+func (s *stateMachine) logStartForDelivery(cmd pb.ScheduleCommand, hb *pb.LogStoreHeartbeat) (pb.ScheduleCommand, bool) {
+	change := cmd.ConfigChange
+	if cmd.ServiceType != pb.LogService || change == nil {
+		return cmd, true
+	}
+	if change.Replica.ShardID == DefaultHAKeeperShardID &&
+		(cmd.CatalogMetadataStart != nil || s.state.CatalogMetadataBarrierRequiredProtocolVersion != 0) {
+		return cmd, true
+	}
+	if change.ChangeType != pb.StartReplica && change.ChangeType != pb.StartNonVotingReplica {
+		return cmd, true
+	}
+	if cmd.UUID != hb.UUID || change.Replica.UUID != hb.UUID {
+		return cmd, false
+	}
+	shard, known := s.state.LogState.Shards[change.Replica.ShardID]
+	if !known || shard.Epoch == 0 {
+		return cmd, !cmd.Bootstrapping || s.state.State == pb.HAKeeperBootstrapCommandsReceived
+	}
+	if cmd.Bootstrapping && change.ChangeType == pb.StartReplica &&
+		shard.Epoch < uint64(len(change.InitialMembers)) {
+		// A majority can be reported before the last initial AddNode.
+		active := s.state.State == pb.HAKeeperBootstrapCommandsReceived || s.state.State == pb.HAKeeperRunning
+		return cmd, active && pb.IsInitialMembershipPrefix(change.InitialMembers, shard.Replicas, shard.NonVotingReplicas, shard.Epoch)
+	}
+	members := shard.Replicas
+	if change.ChangeType == pb.StartNonVotingReplica {
+		members = shard.NonVotingReplicas
+	}
+	if target, ok := members[change.Replica.ReplicaID]; !ok || target != cmd.UUID {
+		return cmd, false
+	}
+	if incarnation := shard.ReplicaStoreIncarnations[change.Replica.ReplicaID]; incarnation != "" && incarnation != hb.StoreIncarnation {
+		return cmd, false
+	}
+	confirmed := *change
+	confirmed.Replica.Epoch = shard.Epoch
+	cmd.ConfigChange = &confirmed
+	return cmd, true
 }
 
 // hakeeperAdmissionTarget returns the LogStore that a schedule command would
@@ -934,7 +1188,7 @@ func (s *stateMachine) getCommandBatchWithAck(uuid string, ack uint64) sm.Result
 		pending := make([]pb.ScheduleCommand, 0, len(batch.Commands))
 		pendingIDs := make([]pb.ScheduleCommandID, 0, len(batch.CommandIDs))
 		for i, command := range batch.Commands {
-			retryable, applied := s.bootstrapReplicaCommandStatus(command)
+			retryable, applied := s.replicaStartCommandStatus(command)
 			if retryable && !applied {
 				pending = append(pending, command)
 				pendingIDs = append(pendingIDs, batch.CommandIDs[i])
@@ -955,18 +1209,57 @@ func (s *stateMachine) getCommandBatchWithAck(uuid string, ack uint64) sm.Result
 	return sm.Result{Data: data}
 }
 
-// bootstrapReplicaCommandStatus returns whether a bootstrap command must be
-// retried until its target reports the replica, and whether that report has
-// already arrived. Heartbeat proposals can be committed after their caller's
-// context times out. Retaining these commands until a later heartbeat
-// acknowledges the replica prevents a committed-but-unobserved response from
-// permanently losing the command and stalling bootstrap.
-func (s *stateMachine) bootstrapReplicaCommandStatus(
+// A retained Start belongs to the replica identity in the current shard
+// membership. A replacement disk may heartbeat under the same UUID before
+// the checker has retired that identity; never send it the old Start.
+func (s *stateMachine) ordinaryLogStartObsolete(cmd pb.ScheduleCommand) bool {
+	if (!s.state.CommandDeliveryPreparing && !s.state.CommandDeliveryEnabled) ||
+		cmd.Bootstrapping || cmd.ServiceType != pb.LogService || cmd.ConfigChange == nil {
+		return false
+	}
+	change := cmd.ConfigChange.ChangeType
+	if change != pb.StartReplica && change != pb.StartNonVotingReplica {
+		return false
+	}
+	replica := cmd.ConfigChange.Replica
+	shard, ok := s.state.LogState.Shards[replica.ShardID]
+	if !ok {
+		return true
+	}
+	members := shard.Replicas
+	if change == pb.StartNonVotingReplica {
+		members = shard.NonVotingReplicas
+	}
+	if members[replica.ReplicaID] != cmd.UUID {
+		return true
+	}
+	store, ok := s.state.LogState.Stores[cmd.UUID]
+	if !ok {
+		return false
+	}
+	memberIncarnation := shard.ReplicaStoreIncarnations[replica.ReplicaID]
+	return memberIncarnation != "" && store.StoreIncarnation != "" &&
+		memberIncarnation != store.StoreIncarnation
+}
+
+// replicaStartCommandStatus retains bootstrap starts and, after command
+// delivery preparation, ordinary LogStore starts until the target reports the
+// exact replica and voting role. A committed heartbeat response can be lost
+// before the target sees the command; response delivery is not completion.
+func (s *stateMachine) replicaStartCommandStatus(
 	cmd pb.ScheduleCommand,
 ) (retryable bool, applied bool) {
-	if !cmd.Bootstrapping ||
-		cmd.ConfigChange == nil ||
-		cmd.ConfigChange.ChangeType != pb.StartReplica {
+	if cmd.ConfigChange == nil {
+		return false, false
+	}
+	change := cmd.ConfigChange.ChangeType
+	if cmd.Bootstrapping {
+		if change != pb.StartReplica {
+			return false, false
+		}
+	} else if cmd.ServiceType != pb.LogService ||
+		(!s.state.CommandDeliveryPreparing && !s.state.CommandDeliveryEnabled) ||
+		(change != pb.StartReplica && change != pb.StartNonVotingReplica) {
 		return false, false
 	}
 
@@ -979,7 +1272,8 @@ func (s *stateMachine) bootstrapReplicaCommandStatus(
 		}
 		for _, current := range store.Replicas {
 			if current.ShardID == replica.ShardID &&
-				current.ReplicaID == replica.ReplicaID {
+				current.ReplicaID == replica.ReplicaID &&
+				current.IsNonVoting == (change == pb.StartNonVotingReplica) {
 				return true, true
 			}
 		}
@@ -1093,7 +1387,7 @@ func (s *stateMachine) handleTNHeartbeat(cmd []byte) (result sm.Result) {
 	return s.getCommandBatch(hb.UUID)
 }
 
-func (s *stateMachine) handleLogHeartbeat(cmd []byte) (result sm.Result) {
+func (s *stateMachine) handleLogHeartbeat(cmd []byte, guarded bool) (result sm.Result) {
 	data := parseHeartbeatCmd(cmd)
 	var hb pb.LogStoreHeartbeat
 	if err := hb.Unmarshal(data); err != nil {
@@ -1102,7 +1396,25 @@ func (s *stateMachine) handleLogHeartbeat(cmd []byte) (result sm.Result) {
 	previous, registered := s.state.LogState.Stores[hb.UUID]
 	deliveryReady := s.state.CommandDeliveryReady[hb.UUID]
 	admissionReady := s.state.ViewMetadataAdmissionLogReady[hb.UUID]
+	if guarded && hb.StoreIncarnation != "" && previous.StoreIncarnation != "" &&
+		hb.StoreIncarnation != previous.StoreIncarnation {
+		s.discardScheduleCommands(hb.UUID, func(cmd pb.ScheduleCommand) bool {
+			return cmd.ServiceType == pb.LogService && cmd.BootstrapShard != nil
+		})
+	}
+	var updatedShards map[uint64]struct{}
+	if len(s.state.ScheduleCommands) > 0 && (s.state.CommandDeliveryEnabled || s.state.CommandDeliveryPreparing) {
+		for _, replica := range hb.Replicas {
+			if replica.Epoch > s.state.LogState.Shards[replica.ShardID].Epoch {
+				if updatedShards == nil {
+					updatedShards = make(map[uint64]struct{})
+				}
+				updatedShards[replica.ShardID] = struct{}{}
+			}
+		}
+	}
 	s.state.LogState.Update(hb, s.state.Tick)
+	s.pruneObsoleteLogStarts(updatedShards)
 	defer func() {
 		if !registered ||
 			deliveryReady != s.state.CommandDeliveryReady[hb.UUID] ||
@@ -1135,10 +1447,17 @@ func (s *stateMachine) handleLogHeartbeat(cmd []byte) (result sm.Result) {
 			delete(s.state.CommandDeliveryReady, hb.UUID)
 		}
 	}
-	return s.attachPendingCatalogStart(s.getCommandBatchFiltered(hb.UUID, true), hb)
+	return s.attachPendingCatalogStart(s.getCommandBatchFiltered(hb.UUID, &hb, guarded), hb)
 }
 
 func (s *stateMachine) handleTick(cmd []byte) sm.Result {
+	if len(cmd) == headerSize+16 {
+		term := binaryEnc.Uint64(cmd[headerSize:])
+		if term > s.state.LogStoreTimeoutPolicyTerm && term >= s.state.Term {
+			s.state.LogStoreTimeoutPolicyTerm = term
+			s.state.LogStoreTimeoutPolicyTicks = binaryEnc.Uint64(cmd[headerSize+8:])
+		}
+	}
 	// A replica entering the preparation barrier or upgraded from an older
 	// snapshot can contain pending batches without delivery IDs. Reuse one
 	// ordinary replicated tick to make them poll-safe. The decision depends only
@@ -1397,15 +1716,20 @@ func (s *stateMachine) handleTaskTableUserCmd(cmd []byte) sm.Result {
 	return result
 }
 
-func (s *stateMachine) handleDeleteCNCmd(uuid string) sm.Result {
+func (s *stateMachine) handleDeleteCNCmd(uuid string, downTimeArg ...int64) sm.Result {
+	var downTime int64
+	if len(downTimeArg) != 0 {
+		downTime = downTimeArg[0]
+	}
 	deletedTimeout := time.Hour * 24 * 7
-	var pos int
+	kept := s.state.DeletedStores[:0]
 	for _, store := range s.state.DeletedStores {
-		if time.Now().UnixNano()-store.DownTime > int64(deletedTimeout) {
-			pos++
+		if downTime <= 0 || (store.DownTime > 0 &&
+			(store.DownTime > downTime || downTime-store.DownTime <= int64(deletedTimeout))) {
+			kept = append(kept, store)
 		}
 	}
-	s.state.DeletedStores = s.state.DeletedStores[pos:]
+	s.state.DeletedStores = kept
 	delete(s.state.ViewMetadataAdmissionCNReady, uuid)
 	delete(s.state.ViewMetadataAdmissionCNTargets, uuid)
 	delete(s.state.ViewMetadataAdmissionCNTargetTicks, uuid)
@@ -1421,7 +1745,7 @@ func (s *stateMachine) handleDeleteCNCmd(uuid string) sm.Result {
 			StoreType: "CN",
 			Address:   addr,
 			UpTime:    store.UpTime,
-			DownTime:  time.Now().UnixNano(),
+			DownTime:  downTime,
 		})
 	}
 	return sm.Result{}
@@ -1667,8 +1991,13 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 	case pb.CNHeartbeatUpdate:
 		return s.handleCNHeartbeat(cmd), nil
 	case pb.LogHeartbeatUpdate:
-		return s.handleLogHeartbeat(cmd), nil
+		return s.handleLogHeartbeat(cmd, false), nil
+	case pb.GuardedLogHeartbeatUpdate:
+		return s.handleLogHeartbeat(cmd, true), nil
 	case pb.TickUpdate:
+		if len(cmd) != headerSize && (len(cmd) != headerSize+16 || binaryEnc.Uint64(cmd[headerSize:]) == 0) {
+			return sm.Result{}, moerr.NewInvalidInputNoCtx("invalid HAKeeper policy tick")
+		}
 		return s.handleTick(cmd), nil
 	case pb.GetIDUpdate:
 		if (s.state.LogServiceRecoveryPending && !s.state.LogServiceRecoveryPrepared) ||
@@ -1710,7 +2039,8 @@ func (s *stateMachine) Update(e sm.Entry) (sm.Result, error) {
 	case pb.PatchCNStore:
 		return s.handlePatchCNStore(cmd), nil
 	case pb.RemoveCNStore:
-		return s.handleDeleteCNCmd(parseDeleteCNStoreCmd(cmd).StoreID), nil
+		request := parseDeleteCNStoreCmd(cmd)
+		return s.handleDeleteCNCmd(request.StoreID, request.DownTime), nil
 	case pb.ProxyHeartbeatUpdate:
 		return s.handleProxyHeartbeat(cmd), nil
 	case pb.UpdateNonVotingReplicaNum:
@@ -1743,6 +2073,8 @@ func (s *stateMachine) handleStateQuery(scheduling bool) interface{} {
 		IDWatermarkRestoreGeneration: s.state.IDWatermarkRestoreGeneration,
 		LogServiceRecoveryPrepared:   s.state.LogServiceRecoveryPrepared,
 		LogServiceRecoveryCompleted:  s.state.LogServiceRecoveryCompleted,
+		LogStoreTimeoutPolicyTerm:    s.state.LogStoreTimeoutPolicyTerm,
+		LogStoreTimeoutPolicyTicks:   s.state.LogStoreTimeoutPolicyTicks,
 	}
 	if scheduling {
 		// Copy records before projecting: the replicated authority and full

@@ -15,12 +15,12 @@
 package plan
 
 import (
-	"encoding/json"
 	"os"
 	"testing"
 
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/stretchr/testify/require"
 )
@@ -44,7 +44,7 @@ func TestRealLegacySystemTemplateFailsClosedAfterMigration(t *testing.T) {
 		}
 		mock := NewMockCompilerContext(true, newPlanTestProcess(t))
 		ctx := &historicalColumnsContext{MockCompilerContext: mock}
-		ctx.resolve = func(database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+		ctx.resolve = func(database, name string, snapshot *Snapshot, borrowOutput *TableResolution) (*ObjectRef, *TableDef, error) {
 			require.Nil(t, snapshot)
 			definition, err := json.Marshal(ViewData{Stmt: current})
 			require.NoError(t, err)

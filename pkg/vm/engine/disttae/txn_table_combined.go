@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -965,7 +966,7 @@ func appendChangesAtCommitTS(dst **batch.Batch, src **batch.Batch, offset *int, 
 		count++
 	}
 	if *dst == nil {
-		*dst = newChangeBatch(*src)
+		*dst = newChangeBatch(*src, mp)
 	}
 	if err := (*dst).UnionWindow(*src, *offset, count, mp); err != nil {
 		return false, err
@@ -980,11 +981,10 @@ func appendChangesAtCommitTS(dst **batch.Batch, src **batch.Batch, offset *int, 
 	return true, nil
 }
 
-func newChangeBatch(src *batch.Batch) *batch.Batch {
+func newChangeBatch(src *batch.Batch, mp *mpool.MPool) *batch.Batch {
 	dst := batch.NewWithSize(len(src.Vecs))
-	dst.Attrs = append(dst.Attrs, src.Attrs...)
 	for i, vec := range src.Vecs {
-		dst.Vecs[i] = vector.NewVec(*vec.GetType())
+		dst.Vecs[i] = vector.NewVec(*vec.GetType(), mp)
 	}
 	return dst
 }
@@ -1031,6 +1031,22 @@ func (t *combinedTxnTable) CollectObjectList(
 	panic("not implemented")
 }
 
+func (t *combinedTxnTable) VisibleObjectCount(ctx context.Context) (int, error) {
+	tables, err := t.tablesFunc()
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, rel := range tables {
+		n, err := rel.VisibleObjectCount(ctx)
+		if err != nil {
+			return 0, err
+		}
+		count += n
+	}
+	return count, nil
+}
+
 func (t *combinedTxnTable) ApproxObjectsNum(ctx context.Context) int {
 	tables, err := t.tablesFunc()
 	if err != nil {
@@ -1073,8 +1089,8 @@ func (t *combinedTxnTable) AlterTable(ctx context.Context, c *engine.ConstraintD
 	return t.primary.AlterTable(ctx, c, reqs)
 }
 
-func (t *combinedTxnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	panic("not implemented")
+func (t *combinedTxnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	return t.primary.RenameAsReplacement(ctx, source)
 }
 
 func (t *combinedTxnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
@@ -1107,6 +1123,10 @@ func (t *combinedTxnTable) DelTableDef(context.Context, engine.TableDef) error {
 
 func (t *combinedTxnTable) GetTableID(ctx context.Context) uint64 {
 	return t.primary.GetTableID(ctx)
+}
+
+func (t *combinedTxnTable) GetTableIdentity() defines.TableIdentity {
+	return t.primary.GetTableIdentity()
 }
 
 func (t *combinedTxnTable) GetTableName() string {
@@ -1163,11 +1183,11 @@ func (t *combinedTxnTable) PrimaryKeysMayBeModified(
 	return changed, err
 }
 
-func (t *combinedTxnTable) Write(context.Context, *batch.Batch) error {
+func (t *combinedTxnTable) Write(context.Context, *batch.Batch, []string) error {
 	panic("BUG: cannot write data to partition primary table")
 }
 
-func (t *combinedTxnTable) Delete(context.Context, *batch.Batch, string) error {
+func (t *combinedTxnTable) Delete(context.Context, *batch.Batch, []string, string) error {
 	panic("BUG: cannot delete data to partition primary table")
 }
 

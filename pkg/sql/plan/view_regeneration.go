@@ -15,14 +15,13 @@
 package plan
 
 import (
-	"encoding/json"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // RegeneratedViewDefinition is produced by exactly the same schema generator
@@ -65,9 +64,10 @@ func ReplaceRegeneratedViewDependencies(
 
 type viewRegenerationContext struct {
 	CompilerContext
-	defaultDatabase     string
-	rootSQL             string
-	lowerCaseTableNames int64
+	defaultDatabase      string
+	rootSQL              string
+	lowerCaseTableNames  int64
+	powerNullOnNonFinite bool
 }
 
 // Use the error-returning catalog lookup rather than DatabaseExists: the
@@ -243,10 +243,11 @@ func parsePersistedViewDefinition(
 	}
 
 	regenerationCtx := &viewRegenerationContext{
-		CompilerContext:     ctx,
-		defaultDatabase:     viewData.DefaultDatabase,
-		rootSQL:             viewData.Stmt,
-		lowerCaseTableNames: lowerCaseTableNames,
+		CompilerContext:      ctx,
+		defaultDatabase:      viewData.DefaultDatabase,
+		rootSQL:              viewData.Stmt,
+		lowerCaseTableNames:  lowerCaseTableNames,
+		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 	}
 	parsed.ctx, parsed.data = regenerationCtx, viewData
 	parsed.selectStmt, parsed.columnNames = selectStmt, columnNames

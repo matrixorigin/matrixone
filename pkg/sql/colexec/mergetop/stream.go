@@ -20,11 +20,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -39,9 +36,13 @@ type orderedStream struct {
 	receiver  *process.PipelineSignalReceiver
 	bat       *batch.Batch
 	orderCols []*vector.Vector
-	ownedCols []bool
-	row       int64
-	ended     bool
+	orderKeys []vector.SQLColumn // of orderCols
+	// ownedMPs[i] is the pool of orderCols[i] when the stream owns it (an
+	// evaluated column whose ownership EvalWithoutResultReusing transferred,
+	// in the executor's pool), nil for a pass-through input column.
+	ownedMPs []*mpool.MPool
+	row      int64
+	ended    bool
 }
 
 type streamContainer struct {
@@ -49,12 +50,14 @@ type streamContainer struct {
 	emitted       uint64
 	limitExecutor colexec.ExpressionExecutor
 	executors     []colexec.ExpressionExecutor
-	compares      []compare.Compare
+	compares      vector.SQLCompares
 	streams       []orderedStream
 	heap          streamHeap
 	output        *batch.Batch
-	primed        bool
-	done          bool
+	// outputMP is the pool output was created with.
+	outputMP *mpool.MPool
+	primed   bool
+	done     bool
 	// A per-instance seam for byte-boundary tests; zero uses the normal window.
 	outputByteLimit int
 }
@@ -134,18 +137,8 @@ func (mergeTop *MergeTop) prepareStream(proc *process.Process) (err error) {
 			}
 		}
 	}
-	ctr.compares = make([]compare.Compare, len(mergeTop.Fs))
-	for i, spec := range mergeTop.Fs {
-		desc := spec.Flag&plan2.OrderBySpec_DESC != 0
-		nullsLast := desc
-		if spec.Flag&plan2.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if spec.Flag&plan2.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		}
-		t := spec.Expr.Typ
-		typ := types.MustTypeFromPlan(t)
-		ctr.compares[i] = compare.NewOrder(typ, desc, nullsLast)
+	if ctr.compares, err = colexec.NewSQLCompares(mergeTop.Fs); err != nil {
+		return err
 	}
 
 	ctr.streams = make([]orderedStream, len(proc.Reg.MergeReceivers))
@@ -165,7 +158,7 @@ func (mergeTop *MergeTop) callStream(
 		return vm.CancelResult, nil
 	}
 	if ctr.output != nil {
-		ctr.output.Clean(proc.Mp())
+		ctr.output.Clean(ctr.outputMP)
 		ctr.output = nil
 	}
 	if ctr.done || ctr.limit == 0 {
@@ -191,8 +184,12 @@ func (mergeTop *MergeTop) callStream(
 
 	first := ctr.streams[ctr.heap.items[0]].bat
 	var err error
-	ctr.output, err = proc.NewBatchFromSrcWithAllocation(
-		first, 0, mergeTop.ctr.retainedAllocation)
+	outputMP, err := mergeTop.ctr.retainedMP(proc)
+	if err != nil {
+		return vm.CancelResult, err
+	}
+	ctr.output, err = proc.NewBatchFromSrcWithAllocation(first, 0, outputMP)
+	ctr.outputMP = outputMP
 	if err != nil {
 		return vm.CancelResult, err
 	}
@@ -212,7 +209,7 @@ func (mergeTop *MergeTop) callStream(
 		chunk := ctr.winnerChunk(winner, int(maxRows)-rows)
 		for col := range ctr.output.Vecs {
 			if err = ctr.output.Vecs[col].UnionBatch(
-				stream.bat.Vecs[col], stream.row, chunk, nil, proc.Mp()); err != nil {
+				stream.bat.Vecs[col], stream.row, chunk, nil, outputMP); err != nil {
 				return vm.CancelResult, err
 			}
 		}
@@ -364,7 +361,7 @@ func (ctr *streamContainer) loadNextBatch(
 		stream.row = 0
 		stream.ended = false
 		stream.orderCols = make([]*vector.Vector, len(ctr.executors))
-		stream.ownedCols = make([]bool, len(ctr.executors))
+		stream.ownedMPs = make([]*mpool.MPool, len(ctr.executors))
 		for i, executor := range ctr.executors {
 			if executor.IsColumnExpr() {
 				col := executor.(*colexec.ColumnExpressionExecutor).GetColIndex()
@@ -383,32 +380,28 @@ func (ctr *streamContainer) loadNextBatch(
 				return evalErr
 			}
 			stream.orderCols[i] = vec
-			stream.ownedCols[i] = true
+			stream.ownedMPs[i] = vec.MPool()
 		}
+		stream.orderKeys = vector.AppendSQLColumns(stream.orderKeys[:0], stream.orderCols...)
 		return nil
 	}
 }
 
 func (ctr *streamContainer) compareRows(left, right int) int {
 	l, r := &ctr.streams[left], &ctr.streams[right]
-	for i, cmp := range ctr.compares {
-		cmp.Set(0, l.orderCols[i])
-		cmp.Set(1, r.orderCols[i])
-		if result := cmp.Compare(0, 1, l.row, r.row); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(l.orderKeys, l.row, r.orderKeys, r.row)
 }
 
 func (ctr *streamContainer) freeOrderCols(proc *process.Process, stream *orderedStream) {
 	for i, col := range stream.orderCols {
-		if i < len(stream.ownedCols) && stream.ownedCols[i] && col != nil {
-			col.Free(proc.Mp())
+		if i < len(stream.ownedMPs) && stream.ownedMPs[i] != nil && col != nil {
+			col.Free(stream.ownedMPs[i])
 		}
 	}
 	stream.orderCols = nil
-	stream.ownedCols = nil
+	clear(stream.orderKeys)
+	stream.orderKeys = stream.orderKeys[:0]
+	stream.ownedMPs = nil
 }
 
 func (ctr *container) resetStream(
@@ -422,7 +415,7 @@ func (ctr *container) resetStream(
 	s := ctr.stream
 	cleanupDeadline := time.Now().Add(process.PipelineCleanupWaitTimeout)
 	if s.output != nil {
-		s.output.Clean(proc.Mp())
+		s.output.Clean(s.outputMP)
 		s.output = nil
 	}
 	for i := range s.streams {

@@ -36,9 +36,9 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
-	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
@@ -164,7 +164,7 @@ type indexFileCacheSettings struct {
 type sharedIndexFileCache struct {
 	cache    *IndexFileCache
 	settings indexFileCacheSettings
-	refs     int
+	refs     refs.LockedCount
 }
 
 // sharedIndexFileCaches holds one index-file cache per directory in the process, shared
@@ -204,7 +204,7 @@ func acquireIndexFileCache(
 				zap.Int64("ignored-capacity", settings.capacity),
 			)
 		}
-		e.refs++
+		e.refs.Retain()
 		return e.cache, nil
 	}
 	c, err := newIndexFileCache(ctx, settings.path, fscache.ConstCapacity(settings.capacity),
@@ -236,7 +236,7 @@ func releaseIndexFileCache(ctx context.Context, c *IndexFileCache) {
 		if e.cache != c {
 			continue
 		}
-		if e.refs--; e.refs == 0 {
+		if e.refs.TryRelease() {
 			delete(p.m, key)
 			c.Close(ctx)
 		}
@@ -502,17 +502,44 @@ func (c *IndexFileCache) Open(ctx context.Context, name string, files ...string)
 	return c.disk.openDir(ctx, name, diskPath, files)
 }
 
-// Hold keeps entry name on disk until release is called: evicting or collecting the
-// entry is deferred until its last hold is released. Take the hold before Open. release
-// must be called once.
-func (c *IndexFileCache) Hold(name string) (release func(), err error) {
+// IndexFileHold keeps a cache entry on disk until it is released. Only the first release
+// takes effect; a nil hold holds nothing.
+type IndexFileHold struct {
+	once    sync.Once
+	release func(used bool)
+}
+
+// Release drops the hold. The release of an entry's last hold is its last use.
+func (h *IndexFileHold) Release() {
+	if h != nil {
+		h.once.Do(func() { h.release(true) })
+	}
+}
+
+// ReleaseSuperseded drops the hold of an entry a newer version has replaced, without
+// counting it as a use: the entry keeps its last use and is evicted ahead of entries used
+// since.
+func (h *IndexFileHold) ReleaseSuperseded() {
+	if h != nil {
+		h.once.Do(func() { h.release(false) })
+	}
+}
+
+// NewIndexFileHold returns a hold that calls release once, with whether the release counts
+// as a use, for holds kept by something other than the cache.
+func NewIndexFileHold(release func(used bool)) *IndexFileHold {
+	return &IndexFileHold{release: release}
+}
+
+// Hold keeps entry name on disk until the hold is released: evicting or collecting the
+// entry is deferred until its last hold is released. Take the hold before Open.
+func (c *IndexFileCache) Hold(name string) (*IndexFileHold, error) {
 	diskPath, err := c.disk.pathForDir(name)
 	if err != nil {
 		return nil, err
 	}
 	c.disk.holdDir(diskPath)
-	var once sync.Once
-	return func() { once.Do(func() { c.disk.releaseDir(diskPath) }) }, nil
+	return &IndexFileHold{release: func(used bool) { c.disk.releaseDir(diskPath, used) }}, nil
 }
 
 // Delete removes entry name at once, held or not; files already open stay readable.
@@ -535,7 +562,7 @@ func (c *IndexFileCache) Delete(ctx context.Context, name string) error {
 
 type dirHolds struct {
 	mu sync.Mutex
-	m  map[string]int
+	m  refs.KeyedCount[string]
 }
 
 // loadedDir is an entry directory found when the cache loads.
@@ -549,7 +576,7 @@ type loadedDir struct {
 // entry published or opened meanwhile, in their order of last use, skipping those removed
 // meanwhile.
 func (d *DiskCache) indexLoadedDirs(ctx context.Context, dirs []loadedDir) {
-	lru := d.cache.(*lrucache.Cache[string, struct{}])
+	lru := d.cache
 	slices.SortFunc(dirs, func(a, b loadedDir) int { return b.lastUse.Compare(a.lastUse) })
 	if d.beforeIndexLoadedDirs != nil {
 		d.beforeIndexLoadedDirs()
@@ -574,24 +601,26 @@ func (d *DiskCache) holdDir(path string) {
 	d.held.mu.Lock()
 	defer d.held.mu.Unlock()
 	if d.held.m == nil {
-		d.held.m = make(map[string]int)
+		d.held.m = make(refs.KeyedCount[string])
 	}
-	d.held.m[path]++
+	d.held.m.Retain(path)
 }
 
-// releaseDir drops a hold; the release of the last one is the entry's last use.
-func (d *DiskCache) releaseDir(path string) {
+// releaseDir drops a hold; with used, the release of the last one is the entry's last use.
+func (d *DiskCache) releaseDir(path string, used bool) {
 	d.held.mu.Lock()
-	d.held.m[path]--
-	if d.held.m[path] > 0 {
+	if !d.held.m.Release(path) {
 		d.held.mu.Unlock()
 		return
 	}
-	now := time.Now()
-	_ = os.Chtimes(path, now, now)
-	delete(d.held.m, path)
+	if used {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
+	}
 	d.held.mu.Unlock()
-	_, _ = d.cache.Get(context.Background(), path)
+	if used {
+		_, _ = d.cache.Get(context.Background(), path)
+	}
 }
 
 // removeEvictedDir removes an evicted entry directory, or puts it back in the cache with

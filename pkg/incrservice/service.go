@@ -26,6 +26,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -125,7 +126,7 @@ type service struct {
 		destroyed        map[uint64]deleteCtx
 		tables           map[uint64]incrTableCache
 		generation       map[uint64]uint64
-		generationBuilds map[uint64]uint64
+		generationBuilds refs.KeyedCount[uint64]
 		committedBuilds  map[uint64]*committedTableCacheBuild
 		pendingCommits   map[uint64]*pendingTableCacheCommit
 		private          map[privateResetKey]incrTableCache
@@ -153,7 +154,7 @@ func NewIncrService(
 	s.mu.destroyed = make(map[uint64]deleteCtx)
 	s.mu.tables = make(map[uint64]incrTableCache, 1024)
 	s.mu.generation = make(map[uint64]uint64, 1024)
-	s.mu.generationBuilds = make(map[uint64]uint64)
+	s.mu.generationBuilds = make(refs.KeyedCount[uint64])
 	s.mu.committedBuilds = make(map[uint64]*committedTableCacheBuild)
 	s.mu.pendingCommits = make(map[uint64]*pendingTableCacheCommit)
 	s.mu.private = make(map[privateResetKey]incrTableCache)
@@ -633,17 +634,14 @@ func (s *service) ownsCreateLocked(txnKey string, tableID uint64) bool {
 }
 
 func (s *service) startGenerationBuildLocked(tableID uint64) uint64 {
-	s.mu.generationBuilds[tableID]++
+	s.mu.generationBuilds.Retain(tableID)
 	return s.mu.generation[tableID]
 }
 
 func (s *service) finishGenerationBuild(tableID uint64) {
 	s.mu.Lock()
-	if s.mu.generationBuilds[tableID] <= 1 {
-		delete(s.mu.generationBuilds, tableID)
+	if s.mu.generationBuilds.Release(tableID) {
 		delete(s.mu.generation, tableID)
-	} else {
-		s.mu.generationBuilds[tableID]--
 	}
 	s.mu.Unlock()
 }
@@ -803,7 +801,7 @@ func (s *service) Close() {
 	s.mu.privateCallbacks = make(map[privateResetKey]*privateResetRegistration)
 	s.mu.createdResets = make(map[privateResetKey]incrTableCache)
 	s.mu.generation = make(map[uint64]uint64)
-	s.mu.generationBuilds = make(map[uint64]uint64)
+	s.mu.generationBuilds = make(refs.KeyedCount[uint64])
 	s.mu.committedBuilds = make(map[uint64]*committedTableCacheBuild)
 	s.mu.pendingCommits = make(map[uint64]*pendingTableCacheCommit)
 	s.mu.Unlock()

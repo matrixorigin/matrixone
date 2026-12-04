@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	gotrace "runtime/trace"
 	"slices"
 	"strings"
 	"sync"
@@ -1111,6 +1112,7 @@ func (tc *txnOperator) Commit(ctx context.Context) (err error) {
 }
 
 func (tc *txnOperator) commitOwned(ctx context.Context) (err error) {
+	defer gotrace.StartRegion(ctx, "txn client commit").End()
 	if err := tc.sealAndWaitRunningSQLWithSQL(ctx, "<commit>"); err != nil {
 		tc.scheduleRollbackAfterRunningSQL(err)
 		return err
@@ -1587,7 +1589,7 @@ func (tc *txnOperator) doWrite(
 	resp, err = tc.trimResponses(tc.handleError(ctx, result, err, commit))
 	if err != nil && commit {
 		tc.reset.commitErr = err
-		if moerr.IsMoErrCode(err, moerr.ErrTxnUnknown) {
+		if moerr.FindTxnUnknown(err) != nil {
 			tc.reset.commitNeedsResolution = true
 			tc.reset.commitDeadline = commitDeadline
 			tc.reset.commitSequence = commitSequence

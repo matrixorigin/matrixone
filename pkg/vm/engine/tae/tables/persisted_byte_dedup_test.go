@@ -23,9 +23,9 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
@@ -49,27 +49,29 @@ func TestPersistedByteDedupSelectedProbes(t *testing.T) {
 					}
 					return key
 				}
-				data := containers.MakeVector(oid.ToType(), common.DefaultAllocator)
-				defer data.Close()
-				keys := containers.MakeVector(oid.ToType(), common.DefaultAllocator)
-				defer keys.Close()
-				rows := containers.MakeVector(objectio.RowidType, common.DefaultAllocator)
-				defer rows.Close()
+				data := vector.NewVec(oid.ToType(), engine.DefaultAllocator)
+				defer vector.ReleaseVector(data)
+				keys := vector.NewVec(oid.ToType(), engine.DefaultAllocator)
+				defer vector.ReleaseVector(keys)
+				rows := vector.NewVec(objectio.RowidType, engine.DefaultAllocator)
+				defer vector.ReleaseVector(rows)
 				loader := &commitTSLoader{loaded: true}
 				defer loader.close()
-				loader.commitTS = containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
-				loader.abort = containers.MakeVector(types.T_bool.ToType(), common.DefaultAllocator)
+				loader.commitTS = vector.NewVec(types.T_TS.ToType(), engine.DefaultAllocator)
+				loader.abort = vector.NewVec(types.T_bool.ToType(), engine.DefaultAllocator)
 				values := make([][]byte, 65)
 				timestamps, aborted := make([]int64, len(values)), make([]bool, len(values))
 				for i := range values {
 					// Equal edges and length deliberately put distinct values in one bucket.
 					values[i] = keyFor(rng.IntN(8))
 					timestamps[i], aborted[i] = int64(rng.IntN(16)), rng.IntN(4) == 0
-					data.Append(values[i], false)
-					loader.commitTS.Append(types.BuildTS(timestamps[i], 0), false)
-					loader.abort.Append(aborted[i], false)
+					data.MustAppendValue(values[i], false)
+					loader.commitTS.MustAppendValue(types.BuildTS(timestamps[i], 0), false)
+					loader.abort.MustAppendValue(aborted[i], false)
 				}
-				var selected nulls.Bitmap
+				var selected nulls.Nulls
+				selected.Init(bitmapTestMP)
+				defer selected.Free()
 				want := make([]int, 160)
 				var wantErr error
 				for i := range want {
@@ -77,13 +79,13 @@ func TestPersistedByteDedupSelectedProbes(t *testing.T) {
 					if i >= 80 {
 						key = values[rng.IntN(len(values))]
 					}
-					keys.Append(key, false)
+					keys.MustAppendValue(key, false)
 					want[i] = -1
 					if i%11 == 0 {
-						rows.Append(objectio.NewRowid(&types.Blockid{}, 999), false)
+						rows.MustAppendValue(objectio.NewRowid(&types.Blockid{}, 999), false)
 						want[i] = 999
 					} else {
-						rows.Append(nil, true)
+						rows.MustAppendValue(nil, true)
 					}
 					if i%3 == 0 {
 						continue
@@ -107,17 +109,17 @@ func TestPersistedByteDedupSelectedProbes(t *testing.T) {
 					}
 				}
 				txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(start, 0))
-				op := containers.MakeForeachVectorOp(oid, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(12, 0))
-				err := containers.ForeachVector(keys, op, &selected)
+				op := mustDedupOp(t, oid, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(12, 0))
+				err := op(keys, &selected)
 				if wantErr != nil {
 					require.ErrorIs(t, err, wantErr)
 				} else {
 					require.NoError(t, err)
 				}
 				for i, row := range want {
-					require.Equal(t, row < 0, rows.IsNull(i), "probe %d", i)
+					require.Equal(t, row < 0, rows.IsNull(uint64(i)), "probe %d", i)
 					if row >= 0 {
-						rowID := rows.Get(i).(types.Rowid)
+						rowID := rows.GetValue(i).(types.Rowid)
 						require.Equal(t, uint32(row), rowID.GetRowOffset(), "probe %d", i)
 					}
 				}
@@ -151,8 +153,8 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 		}
 		for _, warmup := range []int{0, 32} {
 			t.Run(fmt.Sprintf("%s/warmup=%d", tc.name, warmup), func(t *testing.T) {
-				data := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-				defer data.Close()
+				data := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
+				defer vector.ReleaseVector(data)
 				for i := 0; i < 65; i++ {
 					key := filler
 					if i < 7 {
@@ -161,12 +163,12 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 					if tc.empty && i >= 5 && i < 7 {
 						key = []byte{}
 					}
-					data.Append(key, tc.empty && i == 6)
+					data.MustAppendValue(key, tc.empty && i == 6)
 				}
-				keys := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-				defer keys.Close()
-				rows := containers.MakeVector(objectio.RowidType, common.DefaultAllocator)
-				defer rows.Close()
+				keys := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
+				defer vector.ReleaseVector(keys)
+				rows := vector.NewVec(objectio.RowidType, engine.DefaultAllocator)
+				defer vector.ReleaseVector(rows)
 				for i := 0; i <= warmup; i++ {
 					key := []byte("absent")
 					if i == warmup && !tc.miss {
@@ -178,19 +180,19 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 					if i == warmup && tc.colliding && tc.miss {
 						key = []byte("0123456789abcdefccccfedcba9876543210")
 					}
-					keys.Append(key, false)
-					rows.Append(nil, true)
+					keys.MustAppendValue(key, false)
+					rows.MustAppendValue(nil, true)
 				}
 				loads := 0
 				loader := &commitTSLoader{}
 				defer loader.close()
-				loader.load = func() (containers.Vector, containers.Vector, error) {
+				loader.load = func() (*vector.Vector, *vector.Vector, error) {
 					loads++
 					if tc.loadErr != nil {
 						return nil, nil, tc.loadErr
 					}
-					loader.commitTS = containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
-					loader.abort = containers.MakeVector(types.T_bool.ToType(), common.DefaultAllocator)
+					loader.commitTS = vector.NewVec(types.T_TS.ToType(), engine.DefaultAllocator)
+					loader.abort = vector.NewVec(types.T_bool.ToType(), engine.DefaultAllocator)
 					for i := 0; i < data.Length(); i++ {
 						ts := types.BuildTS(5, 0)
 						switch i {
@@ -203,8 +205,8 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 						case 0:
 							ts = types.BuildTS(12, 0)
 						}
-						loader.commitTS.Append(ts, i == 5 && !tc.empty)
-						loader.abort.Append(!tc.empty && (i == 6 || (i == 5 && tc.abortMissing)), false)
+						loader.commitTS.MustAppendValue(ts, i == 5 && !tc.empty)
+						loader.abort.MustAppendValue(!tc.empty && (i == 6 || (i == 5 && tc.abortMissing)), false)
 					}
 					return loader.commitTS, loader.abort, nil
 				}
@@ -216,8 +218,8 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 				if tc.incremental {
 					txn.SetDedupType(txnif.DedupPolicy_CheckIncremental)
 				}
-				op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(20, 0))
-				err := containers.ForeachVector(keys, op, nil)
+				op := mustDedupOp(t, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.BuildTS(5, 0), types.BuildTS(20, 0))
+				err := op(keys, nil)
 				if tc.loadErr != nil {
 					require.ErrorIs(t, err, tc.loadErr)
 				} else if tc.conflict {
@@ -231,18 +233,18 @@ func TestPersistedByteDedupProbePaths(t *testing.T) {
 					require.Equal(t, 1, loads)
 				}
 				for i := 0; i < warmup; i++ {
-					require.True(t, rows.IsNull(i))
+					require.True(t, rows.IsNull(uint64(i)))
 				}
 				if tc.wantRow < 0 {
-					require.True(t, rows.IsNull(warmup))
+					require.True(t, rows.IsNull(uint64(warmup)))
 				} else {
-					require.False(t, rows.IsNull(warmup))
-					rowID := rows.Get(warmup).(types.Rowid)
+					require.False(t, rows.IsNull(uint64(warmup)))
+					rowID := rows.GetValue(warmup).(types.Rowid)
 					require.Equal(t, uint32(tc.wantRow), rowID.GetRowOffset())
 					// Later probes must not overwrite a row resolved by an earlier block.
-					keys.Update(warmup, filler, false)
-					require.NoError(t, containers.ForeachVector(keys, op, nil))
-					require.Equal(t, rowID, rows.Get(warmup))
+					require.NoError(t, vector.UpdateAny(keys, warmup, filler, false, keys.MPool()))
+					require.NoError(t, op(keys, nil))
+					require.Equal(t, rowID, rows.GetValue(warmup))
 					require.Equal(t, 1, loads)
 				}
 			})
@@ -260,15 +262,15 @@ func BenchmarkPersistedByteDedup(b *testing.B) {
 		{65, 33, 32768, false}, {65, 33, 32768, true},
 	} {
 		b.Run(fmt.Sprintf("rows=%d/probes=%d/bytes=%d/miss=%t", shape.rows, shape.probes, shape.width, shape.miss), func(b *testing.B) {
-			data := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-			b.Cleanup(data.Close)
-			keys := containers.MakeVector(types.T_varchar.ToType(), common.DefaultAllocator)
-			b.Cleanup(keys.Close)
-			rows := containers.MakeVector(objectio.RowidType, common.DefaultAllocator)
-			b.Cleanup(rows.Close)
+			data := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
+			b.Cleanup(func() { vector.ReleaseVector(data) })
+			keys := vector.NewVec(types.T_varchar.ToType(), engine.DefaultAllocator)
+			b.Cleanup(func() { vector.ReleaseVector(keys) })
+			rows := vector.NewVec(objectio.RowidType, engine.DefaultAllocator)
+			b.Cleanup(func() { vector.ReleaseVector(rows) })
 			loader := &commitTSLoader{loaded: true}
 			b.Cleanup(loader.close)
-			loader.commitTS = containers.MakeVector(types.T_TS.ToType(), common.DefaultAllocator)
+			loader.commitTS = vector.NewVec(types.T_TS.ToType(), engine.DefaultAllocator)
 			keyFor := func(i int, probe bool) []byte {
 				key := append(bytes.Repeat([]byte{'x'}, shape.width), fmt.Sprintf("key-%d", i)...)
 				if shape.miss && probe {
@@ -277,20 +279,20 @@ func BenchmarkPersistedByteDedup(b *testing.B) {
 				return key
 			}
 			for i := 0; i < shape.rows; i++ {
-				data.Append(keyFor(i, false), false)
-				loader.commitTS.Append(types.BuildTS(5, 0), false)
+				data.MustAppendValue(keyFor(i, false), false)
+				loader.commitTS.MustAppendValue(types.BuildTS(5, 0), false)
 			}
 			for i := 0; i < shape.probes; i++ {
-				keys.Append(keyFor(i, true), false)
-				rows.Append(nil, true)
+				keys.MustAppendValue(keyFor(i, true), false)
+				rows.MustAppendValue(nil, true)
 			}
 			txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(10, 0))
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
-				nulls.AddRange(rows.NullMask(), 0, uint64(rows.Length()))
-				op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
-				if err := containers.ForeachVector(keys, op, nil); err != nil {
+				rows.GetNulls().AddRange(0, uint64(rows.Length()))
+				op := mustDedupOp(b, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
+				if err := op(keys, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -302,29 +304,34 @@ func TestPersistedByteDedupConstantBlock(t *testing.T) {
 	for _, nullBlock := range []bool{false, true} {
 		t.Run(fmt.Sprintf("null=%t", nullBlock), func(t *testing.T) {
 			key := []byte("pk")
-			var data containers.Vector
+			var data *vector.Vector
 			if nullBlock {
-				data = containers.NewConstNullVector(types.T_varchar.ToType(), 65, common.DefaultAllocator)
+				data = vector.NewConstNull(types.T_varchar.ToType(), 65, engine.DefaultAllocator)
 				key = nil
 			} else {
-				data = containers.NewConstBytes(types.T_varchar.ToType(), key, 65)
+				var err error
+				data, err = vector.NewConstBytes(types.T_varchar.ToType(), key, 65, engine.DefaultAllocator)
+				require.NoError(t, err)
 			}
-			defer data.Close()
-			keys := containers.NewConstBytes(types.T_varchar.ToType(), key, 33)
-			defer keys.Close()
-			rows := containers.MakeVector(objectio.RowidType, common.DefaultAllocator)
-			defer rows.Close()
+			defer vector.ReleaseVector(data)
+			keys, err := vector.NewConstBytes(types.T_varchar.ToType(), key, 33, engine.DefaultAllocator)
+			require.NoError(t, err)
+			defer vector.ReleaseVector(keys)
+			rows := vector.NewVec(objectio.RowidType, engine.DefaultAllocator)
+			defer vector.ReleaseVector(rows)
 			for range 33 {
-				rows.Append(nil, true)
+				rows.MustAppendValue(nil, true)
 			}
-			loader := &commitTSLoader{loaded: true, commitTS: containers.NewConstFixed(types.T_TS.ToType(), types.BuildTS(5, 0), 65)}
+			commitTS, err := vector.NewConstFixed(types.T_TS.ToType(), types.BuildTS(5, 0), 65, engine.DefaultAllocator)
+			require.NoError(t, err)
+			loader := &commitTSLoader{loaded: true, commitTS: commitTS}
 			defer loader.close()
 			txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(10, 0))
-			op := containers.MakeForeachVectorOp(types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
-			require.NoError(t, containers.ForeachVector(keys, op, nil))
+			op := mustDedupOp(t, types.T_varchar, getRowIDAlkFunctions, data, rows, types.Blockid{}, loader, txn, types.TS{}, types.MaxTs())
+			require.NoError(t, op(keys, nil))
 			for i := range rows.Length() {
-				require.False(t, rows.IsNull(i))
-				rowID := rows.Get(i).(types.Rowid)
+				require.False(t, rows.IsNull(uint64(i)))
+				rowID := rows.GetValue(i).(types.Rowid)
 				require.Equal(t, uint32(64), rowID.GetRowOffset())
 			}
 		})

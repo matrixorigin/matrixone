@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -440,6 +441,25 @@ func (s *ProxyState) Update(hb ProxyHeartbeat, tick uint64) {
 	s.Stores[hb.UUID] = storeInfo
 }
 
+// ParseLocality parses a locality string of the form "k1:v1;k2:v2" into a
+// key/value map; it is the inverse of (*Locality).Format. A key without a
+// value ("k2" or "k2:") maps to "". An empty string returns nil.
+func ParseLocality(str string) map[string]string {
+	if str == "" {
+		return nil
+	}
+	loc := make(map[string]string)
+	for _, kv := range strings.Split(str, ";") {
+		pair := strings.Split(kv, ":")
+		if len(pair) == 2 {
+			loc[pair[0]] = pair[1]
+		} else if len(pair) == 1 {
+			loc[pair[0]] = ""
+		}
+	}
+	return loc
+}
+
 func (l *Locality) Format() string {
 	if l == nil || l.Value == nil {
 		return ""
@@ -457,4 +477,32 @@ func (l *Locality) Format() string {
 		s += fmt.Sprintf("%s:%s;", k, l.Value[k])
 	}
 	return s[:len(s)-1]
+}
+
+// IsInitialMembershipPrefix checks the partial ordered voter configuration during bootstrap.
+func IsInitialMembershipPrefix(initial, voters, nonVoters map[uint64]string, epoch uint64) bool {
+	return epoch < uint64(len(initial)) && IsInitialMembership(initial, voters, nonVoters, epoch)
+}
+
+// IsInitialMembership recognizes only the Raft configuration built by the
+// original AddNode entries, including the complete initial configuration.
+func IsInitialMembership(initial, voters, nonVoters map[uint64]string, epoch uint64) bool {
+	if epoch == 0 || epoch > uint64(len(initial)) || epoch != uint64(len(voters)) || len(nonVoters) != 0 {
+		return false
+	}
+	var last uint64
+	for id, store := range voters {
+		if owner, ok := initial[id]; !ok || owner != store {
+			return false
+		}
+		last = max(last, id)
+	}
+	for id := range initial {
+		if id < last {
+			if _, ok := voters[id]; !ok {
+				return false
+			}
+		}
+	}
+	return true
 }

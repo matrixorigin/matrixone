@@ -323,6 +323,49 @@ func newSeqRouteFixture(t *testing.T, relID uint64, state *seqMetadataState) *se
 	}
 }
 
+// TestSeqExecutorEnvCasePolicyMapping pins the internal executor's case
+// policy for the sequence-owned generated SQL. Those statements embed
+// already-resolved physical identifiers — sequenceRelationName applied the
+// session policy before this point — while the bind side folds identifiers
+// under every non-zero policy (tree.NewCStr) even though the lexer folds
+// only mode 1. Executing a mode-2 session's resolved targets at the session
+// value would re-fold the preserved spelling mid-statement (review
+// 5776394217); the internal execution must run case-preserving instead.
+func TestSeqExecutorEnvCasePolicyMapping(t *testing.T) {
+	newEnvOpts := func(t *testing.T, policy int64) executor.Options {
+		ctrl := gomock.NewController(t)
+		txn := mock_frontend.NewMockTxnOperator(ctrl)
+		proc := testutil.NewProcess(t)
+		defer proc.Free()
+		proc.Base.TxnOperator = txn
+		proc.SetResolveVariableFunc(sequenceCasePolicyResolver(policy))
+		proc.Ctx = defines.AttachAccountId(proc.Ctx, 42)
+		rt := runtime.ServiceRuntime(proc.GetService())
+		previous, hadPrevious := rt.GetGlobalVariables(runtime.InternalSQLExecutor)
+		stub := &seqRouteExec{}
+		rt.SetGlobalVariables(runtime.InternalSQLExecutor, stub)
+		t.Cleanup(func() {
+			rt.CompareAndDeleteGlobalVariables(runtime.InternalSQLExecutor, stub)
+			if hadPrevious {
+				rt.SetGlobalVariables(runtime.InternalSQLExecutor, previous)
+			}
+		})
+		env, err := seqExecutorEnv(proc.Ctx, proc, "db")
+		require.NoError(t, err)
+		return env.opts
+	}
+
+	t.Run("mode 2 executes the generated SQL case-preserving", func(t *testing.T) {
+		require.Equal(t, int64(0), newEnvOpts(t, 2).LowerCaseTableNames())
+	})
+	t.Run("mode 1 keeps the historical fold execution", func(t *testing.T) {
+		require.Equal(t, int64(1), newEnvOpts(t, 1).LowerCaseTableNames())
+	})
+	t.Run("mode 0 keeps the historical case-preserving execution", func(t *testing.T) {
+		require.Equal(t, int64(0), newEnvOpts(t, 0).LowerCaseTableNames())
+	})
+}
+
 // expectCommittedRoute admits the autonomous attempt's resolution through its
 // own fresh transaction: the caller-resolved identity is visible in committed
 // state (same committed database id, same relation id).
@@ -392,7 +435,7 @@ func nextvalRow(proc *process.Process) (string, error) {
 	if err := result.PreExtendAndReset(1); err != nil {
 		return "", err
 	}
-	if err := Nextval([]*vector.Vector{input}, result, proc, 1, nil); err != nil {
+	if err := Nextval([]*vector.Vector{input}, result, proc, 1); err != nil {
 		return "", err
 	}
 	return string(result.GetResultVector().GetBytesAt(0)), nil
@@ -409,7 +452,7 @@ func nextvalRows(proc *process.Process, n int) ([]string, error) {
 	if err := result.PreExtendAndReset(n); err != nil {
 		return nil, err
 	}
-	if err := Nextval([]*vector.Vector{input}, result, proc, n, nil); err != nil {
+	if err := Nextval([]*vector.Vector{input}, result, proc, n); err != nil {
 		return nil, err
 	}
 	rv := result.GetResultVector()
@@ -441,7 +484,7 @@ func setvalRow(proc *process.Process, num string, iscalled bool) (string, error)
 	if err := result.PreExtendAndReset(1); err != nil {
 		return "", err
 	}
-	if err := Setval([]*vector.Vector{table, value, called}, result, proc, 1, nil); err != nil {
+	if err := Setval([]*vector.Vector{table, value, called}, result, proc, 1); err != nil {
 		return "", err
 	}
 	return string(result.GetResultVector().GetBytesAt(0)), nil
@@ -1484,7 +1527,7 @@ func TestNextvalBatchFlushesCommittedRowsBeforeResolutionError(t *testing.T) {
 	f.callerDB.EXPECT().Relation(gomock.Any(), "other", nil).
 		Return(nil, moerr.NewNoSuchTable(f.proc.Ctx, "db", "other")).AnyTimes()
 
-	input := vector.NewVec(types.T_varchar.ToType())
+	input := vector.NewVec(types.T_varchar.ToType(), f.proc.Mp())
 	defer input.Free(f.proc.Mp())
 	for _, name := range []string{"seq", "seq", "other"} {
 		require.NoError(t, vector.AppendBytes(input, []byte(name), false, f.proc.Mp()))
@@ -1493,7 +1536,7 @@ func TestNextvalBatchFlushesCommittedRowsBeforeResolutionError(t *testing.T) {
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(3))
 
-	err := Nextval([]*vector.Vector{input}, result, f.proc, 3, nil)
+	err := Nextval([]*vector.Vector{input}, result, f.proc, 3)
 	require.Error(t, err)
 	require.Equal(t, []string{"update `db`.`seq` set last_seq_num = 12"}, f.state.recordedUpdates(),
 		"the two earlier rows' burst commits before the third row's error surfaces")

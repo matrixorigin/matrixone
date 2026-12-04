@@ -95,7 +95,7 @@ func TestAlterCheckUsesFinalCopyDefinition(t *testing.T) {
 			defer stmt.Free()
 			astBefore := tree.String(stmt, dialect.MYSQL)
 			for range 2 {
-				p, err := BuildPlan(&mock.ctxt, stmt, false)
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 				require.NoError(t, err)
 				alter := p.GetDdl().GetAlterTable()
 				require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
@@ -175,6 +175,95 @@ func TestAlterCheckGeneratedNames(t *testing.T) {
 	}
 }
 
+func TestAlterCheckKeepsReleasedNameProvenance(t *testing.T) {
+	for _, tc := range []struct {
+		name, symbol     string
+		surviving, added uint32
+	}{
+		{"anonymous", "", 2, 3},
+		{"explicit lookalike", "constraint __mo_chk_2 ", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v >= 0), "+tc.symbol+"check(v < 100))")
+			source := mock.ctxt.tables["check_t"]
+			// v4.2.9 stored the same spelling for both declarations.
+			for i, check := range source.Checks {
+				check.Name = LegacyGeneratedCheckName(uint32(i + 1))
+				check.GeneratedNameOrdinal = 0
+			}
+			p, err := runOneStmt(mock, t, "alter table check_t drop check __mo_chk_1, add check(v < 200)")
+			require.NoError(t, err)
+			checks := p.GetDdl().GetAlterTable().CopyTableDef.Checks
+			require.Len(t, checks, 2)
+			require.Equal(t, "__mo_chk_2", checks[0].Name)
+			require.Equal(t, tc.surviving, checks[0].GeneratedNameOrdinal)
+			require.Equal(t, AutoCheckConstraintName("check_t", int(tc.added)), checks[1].Name)
+			require.Equal(t, tc.added, checks[1].GeneratedNameOrdinal)
+			require.Zero(t, source.Checks[1].GeneratedNameOrdinal)
+		})
+	}
+}
+
+func TestRecoverCheckOrdinalsAfterReleasedRename(t *testing.T) {
+	// The release stored the same name for an anonymous column CHECK and for
+	// an explicitly named table CHECK at the corresponding position.
+	const columns = "v int check(v > 0), constraint __mo_chk_2 check(v < 10)"
+	def := &planpb.TableDef{
+		DbName: "db", Name: "live",
+		Checks: []*planpb.CheckDef{
+			{Name: "__mo_chk_1", OriginSql: "`v` > 0"},
+			{Name: "__mo_chk_2", OriginSql: "`v` < 10"},
+		},
+	}
+	def.Createsql = "create table db.original (" + columns + ")"
+	recovered := RecoverGeneratedCheckOrdinals(t.Context(), def)
+	require.Equal(t, uint32(1), recovered.Checks[0].GeneratedNameOrdinal)
+	require.Same(t, def.Checks[1], recovered.Checks[1])
+	require.Zero(t, def.Checks[0].GeneratedNameOrdinal)
+	// The reader of an archive manifest still requires the named source.
+	require.Nil(t, TableCheckDeclarationNames(t.Context(), def.Createsql, "db", "live"))
+
+	for _, ddl := range []string{
+		"create table other.original (" + columns + ")",
+		"create table original (v int check(v > 0))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 20))",
+		"create table original (v int check(v > 0), constraint named check(v < 10))",
+		"create table original (v int check(v > 0), constraint __mo_chk_2 check(v < 10) not enforced)",
+	} {
+		t.Run(ddl, func(t *testing.T) {
+			live := *def
+			live.Createsql = ddl
+			require.Same(t, &live, RecoverGeneratedCheckOrdinals(t.Context(), &live))
+		})
+	}
+}
+
+func TestInplaceRenameKeepsReleasedCheckOrdinals(t *testing.T) {
+	for _, actions := range []string{
+		"rename column v to amount, rename to renamed",
+		"rename to renamed, rename column v to amount",
+	} {
+		t.Run(actions, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(v int check(v > 0), constraint __mo_chk_2 check(v < 10))")
+			source := mock.ctxt.tables["check_t"]
+			source.Checks[0].Name = "__mo_chk_1"
+			source.Checks[0].GeneratedNameOrdinal = 0
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+actions)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, planpb.AlterTable_INPLACE, alter.GetAlgorithmType())
+			checks := alter.GetCopyTableDef().GetChecks()
+			require.Len(t, checks, 2)
+			require.Equal(t, uint32(1), checks[0].GeneratedNameOrdinal)
+			require.Zero(t, checks[1].GeneratedNameOrdinal)
+			require.Contains(t, checks[0].OriginSql, "amount")
+			require.Contains(t, checks[1].OriginSql, "amount")
+			require.Zero(t, source.Checks[0].GeneratedNameOrdinal)
+		})
+	}
+}
+
 func TestAlterCheckRejectsInvalidActions(t *testing.T) {
 	for _, test := range []struct{ clause, want string }{
 		{"add constraint ck check(v>0)", "duplicate check constraint"},
@@ -216,7 +305,7 @@ func TestAlterConstraintDropResolution(t *testing.T) {
 			defer stmt.Free()
 			astBefore := tree.String(stmt, dialect.MYSQL)
 			for range 2 {
-				p, err := BuildPlan(&mock.ctxt, stmt, false)
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 				require.NoError(t, err)
 				alter := p.GetDdl().GetAlterTable()
 				require.Equal(t, planpb.AlterTable_INPLACE, alter.AlgorithmType)
@@ -364,7 +453,7 @@ func TestAlterConstraintUsesFinalCopyNamespace(t *testing.T) {
 			defer stmt.Free()
 			astBefore := tree.String(stmt, dialect.MYSQL)
 			for range 2 {
-				p, err := BuildPlan(&mock.ctxt, stmt, false)
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 				if test.ambiguous {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
 					require.ErrorContains(t, err, "ambiguous constraint name")
@@ -412,7 +501,7 @@ func TestAlterConstraintUsesFinalCopyNamespace(t *testing.T) {
 						require.Equal(t, test.want, options[i].(*tree.AlterOptionDrop).Typ)
 					}
 				}
-				_, err = BuildPlan(&mock.ctxt, stmt, false)
+				_, err = BuildPlan(&mock.ctxt, stmt, false, nil)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 				require.ErrorContains(t, err, "combined COPY DROP INDEX requires a functional index")
 				require.Equal(t, before, source)
@@ -500,7 +589,7 @@ func TestAlterConstraintUsesResolvedIndexAdmission(t *testing.T) {
 			defer stmt.Free()
 			astBefore := tree.String(stmt, dialect.MYSQL)
 			for range 2 {
-				p, err := BuildPlan(&mock.ctxt, stmt, false)
+				p, err := BuildPlan(&mock.ctxt, stmt, false, nil)
 				if test.reject {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
 					require.ErrorContains(t, err, "index mutation on native Unicode unique tables")
@@ -971,7 +1060,7 @@ func TestAlterRenameRetainedCheckPreservesBoundPrecision(t *testing.T) {
 	createdStmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
 	require.NoError(t, err)
 	defer createdStmt.Free()
-	created, err := BuildPlan(divPrecisionCompilerContext{CompilerContext: &mock.ctxt, increment: 10}, createdStmt, false)
+	created, err := BuildPlan(divPrecisionCompilerContext{CompilerContext: &mock.ctxt, increment: 10}, createdStmt, false, nil)
 	require.NoError(t, err)
 	source := created.GetDdl().GetCreateTable().TableDef
 	source.TblId = 25387
@@ -1001,4 +1090,160 @@ func TestAlterRenameRetainedCheckPreservesBoundPrecision(t *testing.T) {
 	require.Equal(t, want, makeTypeByPlan2Expr(findCheckDivision(def.Checks[0].Check)),
 		"renamed retained CHECK must keep its creation-time bound division scale")
 	require.Equal(t, before, source, "planning must not rewrite the catalog source")
+}
+
+func TestAlterRetainedReleasedPowerCheck(t *testing.T) {
+	const ddl = "create table check_t(id int primary key, b double not null, constraint ck check(power(b,0.5)>0))"
+	for _, tc := range []struct {
+		name, alter   string
+		extraCheck    string
+		targetType    types.T
+		preserve, err bool
+	}{
+		{"retain on FLOAT conversion", "modify column b float not null", "", types.T_float32, true, false},
+		{"retain on INT conversion", "modify column b int not null", "", types.T_int32, true, false},
+		{"unsupported operand conversion", "modify column b bigint not null", "", types.T_any, false, true},
+		{"changed sibling operation", "modify column b int not null", " AND b / 2 > 0", types.T_any, false, true},
+		{"explicit redefinition", "modify column b float not null, drop constraint ck, add constraint ck check(power(b,0.5)>0)", "", types.T_float32, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, strings.Replace(ddl, ">0", ">0"+tc.extraCheck, 1))
+			source := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
+			released, proved, err := RecoverTableDumpV1Bindings(&mock.ctxt, source)
+			require.NoError(t, err)
+			require.True(t, proved)
+			require.NotNil(t, released)
+			mock.ctxt.tables["check_t"] = released
+			before := proto.Clone(released)
+
+			p, err := runOneStmt(mock, t, "alter table check_t "+tc.alter)
+			require.True(t, proto.Equal(before, released), "planning must not change the existing CHECK")
+			if tc.err {
+				require.ErrorContains(t, err, "explicitly redefining the constraint")
+				return
+			}
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+			require.NoError(t, err)
+			mock.ctxt.SetContext(parent)
+			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
+			require.NoError(t, err)
+			def := rebuilt.GetDdl().GetCreateTable().TableDef
+			require.Len(t, def.Checks, 1)
+			check := def.Checks[0].Check
+			require.True(t, tableDumpHasPower(check, false))
+			require.Equal(t, tc.preserve, tableDumpHasPower(check, true))
+			references := tableDumpDDLReferences(t, def, check, "b")
+			require.NotEmpty(t, references)
+			for _, ref := range references {
+				require.Equal(t, int32(tc.targetType), ref.Typ.Id)
+			}
+			_, err = AnalyzeTableDumpBindings(&mock.ctxt, def, def)
+			require.NoError(t, err, "a successfully rebuilt CHECK can be dumped")
+		})
+	}
+}
+
+func TestAlterRetainedReleasedPowerGenerated(t *testing.T) {
+	for _, storage := range []string{"stored", "virtual"} {
+		for _, tc := range []struct {
+			name, expression, alter string
+			legacy, rejected        bool
+		}{
+			{"safe operand conversion", "power(b,0.5)", "modify column b float", true, false},
+			{"unrelated alteration", "power(b,0.5)", "modify column other float", true, false},
+			{"incompatible dependent arithmetic", "power(b+1,0.5)", "modify column b float", false, true},
+			{"explicit redefinition", "power(b,0.5)", "modify column b float, modify column g double generated always as (power(b,0.5)) %s", false, false},
+		} {
+			t.Run(storage+"/"+tc.name, func(t *testing.T) {
+				mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, b double, other double, g double generated always as ("+tc.expression+") "+storage+")")
+				before := tableDumpDDLCatalog(mock.ctxt.tables["check_t"])
+				// ALTER discovers generated dependents using the catalog's
+				// column positions and preserves the original column identities.
+				before.Name2ColIndex = make(map[string]int32, len(before.Cols))
+				for i, col := range before.Cols {
+					col.ColId = uint64(i + 1)
+					before.Name2ColIndex[col.Name] = int32(i)
+				}
+				source, found, err := RecoverTableDumpV1Bindings(&mock.ctxt, before)
+				require.NoError(t, err)
+				require.True(t, found)
+				require.NotNil(t, source)
+				mock.ctxt.tables["check_t"] = source
+				alterSQL := tc.alter
+				if strings.Contains(alterSQL, "%s") {
+					alterSQL = fmt.Sprintf(alterSQL, storage)
+				}
+				p, err := runOneStmt(mock, t, "alter table check_t "+alterSQL)
+				if tc.rejected {
+					require.ErrorContains(t, err, "explicitly redefining column 'g'")
+					return
+				}
+				require.NoError(t, err)
+				alter := p.GetDdl().GetAlterTable()
+				parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+				require.NoError(t, err)
+				mock.ctxt.SetContext(parent)
+				rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
+				require.NoError(t, err)
+				def := rebuilt.GetDdl().GetCreateTable().TableDef
+				generated := FindColumn(def.Cols, "g").GeneratedCol
+				require.Equal(t, storage == "stored", generated.IsStored)
+				require.Equal(t, tc.legacy, tableDumpHasPower(generated.Expr, true))
+				_, err = AnalyzeTableDumpBindings(&mock.ctxt, def, def)
+				require.NoError(t, err, "the rebuilt generated definition remains dumpable")
+			})
+		}
+	}
+}
+
+func TestAlterCopyReplaysSpatialThroughExecutableSpelling(t *testing.T) {
+	mock := newCheckAlterOptimizer(t, "create table rtree_t(id int primary key, g point not null, key idx_g using rtree(g))")
+	p, err := runOneStmt(mock, t, "alter table rtree_t algorithm=copy, add column lead int default 7 first")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	// The internal temporary CREATE (CreateTmpTableSql) must carry the
+	// parseable replay spelling, while SHOW CREATE keeps the display
+	// "SPATIAL KEY" spelling (#33356: the display form is not a parseable
+	// replay for the internal temporary table).
+	require.Contains(t, alter.CreateTmpTableSql, "USING rtree")
+	require.NotContains(t, alter.CreateTmpTableSql, "SPATIAL KEY")
+	parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+	require.NoError(t, err)
+	mock.ctxt.SetContext(parent)
+	rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
+	require.NoError(t, err, "copy DDL must replan: %s", alter.CreateTmpTableSql)
+	def := rebuilt.GetDdl().GetCreateTable().TableDef
+	require.Len(t, def.Indexes, 1)
+	require.True(t, catalog.IsRTreeIndexAlgo(def.Indexes[0].IndexAlgo))
+	require.Equal(t, "idx_g", def.Indexes[0].IndexName)
+
+	// The public SHOW CREATE display still shows SPATIAL KEY: only the
+	// internal replay spelling changed, not the display contract.
+	display, _, err := ConstructCreateTableSQL(&mock.ctxt, alter.CopyTableDef, nil, true, nil)
+	require.NoError(t, err)
+	require.Contains(t, display, "SPATIAL KEY `idx_g` (`g`)")
+}
+
+func TestAlterCopyReplaysApostropheIdentifiersVerbatim(t *testing.T) {
+	mock := newCheckAlterOptimizer(t, "create table apos_t(id int primary key, w int, v vecf32(3), `pay'load` int, constraint `c'k` check (w >= 0), index idx_apos using ivfflat(v) lists=1 op_type 'vector_l2_ops' include(`pay'load`))")
+	p, err := runOneStmt(mock, t, "alter table apos_t algorithm=copy, add column marker int default 7 first")
+	require.NoError(t, err)
+	alter := p.GetDdl().GetAlterTable()
+	// CHECK constraint and INCLUDE column names must replay to the exact
+	// authored identifier; apostrophe doubling inside backticks is string
+	// literal escaping and decodes to a different name (#33357).
+	require.Contains(t, alter.CreateTmpTableSql, "CONSTRAINT `c'k` CHECK")
+	require.NotContains(t, alter.CreateTmpTableSql, "c''k")
+	require.Contains(t, alter.CreateTmpTableSql, "INCLUDE (`pay'load`)")
+	require.NotContains(t, alter.CreateTmpTableSql, "pay''load")
+	parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, alter.CopyTableDef)
+	require.NoError(t, err)
+	mock.ctxt.SetContext(parent)
+	rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
+	require.NoError(t, err, "copy DDL must replan: %s", alter.CreateTmpTableSql)
+	def := rebuilt.GetDdl().GetCreateTable().TableDef
+	require.Len(t, def.Checks, 1)
+	require.Equal(t, "c'k", def.Checks[0].Name)
 }

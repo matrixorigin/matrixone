@@ -341,10 +341,12 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 	bit63 := types.New(types.T_bit, 63, 0)
 	bit3 := types.New(types.T_bit, 3, 0)
 
+	// Prepared parameters reach execution as typed values, so a numeric
+	// parameter casts to BIT with numeric semantics while a string parameter
+	// keeps byte semantics.
 	run := func(
 		name string,
-		kind vector.PrepareParamKind,
-		input []string,
+		input FunctionTestInput,
 		bitType types.Type,
 		want []uint64,
 		wantError bool,
@@ -352,70 +354,70 @@ func TestPreparedTypedTextToBit(t *testing.T) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			tcc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), input, nil),
-					NewFunctionTestInput(bitType, []uint64{}, nil),
-				},
+				[]FunctionTestInput{input, NewFunctionTestInput(bitType, []uint64{}, nil)},
 				NewFunctionTestResult(bitType, wantError, want, nil), NewCast)
 			defer tcc.Free()
-			tcc.parameters[0].SetPrepareParamKind(kind)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
 		})
 	}
+	ints := func(v ...int64) FunctionTestInput {
+		return NewFunctionTestInput(types.T_int64.ToType(), v, nil)
+	}
+	floats := func(v ...float64) FunctionTestInput {
+		return NewFunctionTestInput(types.T_float64.ToType(), v, nil)
+	}
+	decimals := func(v ...string) FunctionTestInput {
+		typ := types.New(types.T_decimal128, 38, 1)
+		vals := make([]types.Decimal128, len(v))
+		for i, s := range v {
+			d, err := types.ParseDecimal128(s, typ.Width, typ.Scale)
+			require.NoError(t, err)
+			vals[i] = d
+		}
+		return NewFunctionTestInput(typ, vals, nil)
+	}
+	strs := func(v ...string) FunctionTestInput {
+		return NewFunctionTestInput(types.T_varchar.ToType(), v, nil)
+	}
 
-	run("integer bit64", vector.PrepareParamInteger, []string{
-		"-9223372036854775808", "-6109877384019645241", "-1",
-		"5", "2024", "9223372036854775807", "18446744073709551615",
-	}, bit64, []uint64{
+	run("integer bit64", ints(
+		math.MinInt64, -6109877384019645241, -1,
+		5, 2024, math.MaxInt64,
+	), bit64, []uint64{
 		uint64(1) << 63, 12336866689689906375, math.MaxUint64,
-		5, 2024, math.MaxInt64, math.MaxUint64,
+		5, 2024, math.MaxInt64,
 	}, false)
-	run("float rounds", vector.PrepareParamFloat, []string{"5", "5.6"}, bit64, []uint64{5, 6}, false)
-	run("decimal truncates", vector.PrepareParamDecimal,
-		[]string{"5.9", "18446744073709551615.9"}, bit64,
+	run("unsigned bit64", NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64}, nil),
+		bit64, []uint64{math.MaxUint64}, false)
+	run("float rounds", floats(5, 5.6), bit64, []uint64{5, 6}, false)
+	run("decimal truncates", decimals("5.9", "18446744073709551615.9"), bit64,
 		[]uint64{5, math.MaxUint64}, false)
-	run("decimal signed zero", vector.PrepareParamDecimal,
-		[]string{"-0.0", "+0.0"}, bit64, []uint64{0, 0}, false)
-	run("boolean", vector.PrepareParamBoolean,
-		[]string{"true", "false"}, bit64, []uint64{1, 0}, false)
-	run("string bytes", vector.PrepareParamNone, []string{"5"}, bit64, []uint64{53}, false)
-	mixed := NewFunctionTestCase(proc,
-		[]FunctionTestInput{
-			NewFunctionTestInput(types.T_varchar.ToType(), []string{"5", "5"}, nil),
-			NewFunctionTestInput(bit64, []uint64{}, nil),
-		},
-		NewFunctionTestResult(bit64, false, []uint64{5, 53}, nil), NewCast)
-	defer mixed.Free()
-	mixed.parameters[0].SetPrepareParamKinds([]vector.PrepareParamKind{
-		vector.PrepareParamInteger, vector.PrepareParamNone,
-	})
-	succeed, info := mixed.Run()
-	require.True(t, succeed, info)
+	run("decimal signed zero", decimals("-0.0", "+0.0"), bit64, []uint64{0, 0}, false)
+	run("boolean", NewFunctionTestInput(types.T_bool.ToType(), []bool{true, false}, nil),
+		bit64, []uint64{1, 0}, false)
+	run("string bytes", strs("5"), bit64, []uint64{53}, false)
 
 	for _, width := range []int32{1, 8, 64} {
 		t.Run(fmt.Sprintf("null bit%d", width), func(t *testing.T) {
 			bitType := types.New(types.T_bit, width, 0)
 			tcc := NewFunctionTestCase(proc,
 				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1"}, []bool{true, false}),
+					NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 1}, []bool{true, false}),
 					NewFunctionTestInput(bitType, []uint64{}, nil),
 				},
 				NewFunctionTestResult(bitType, false, []uint64{0, 1}, []bool{true, false}), NewCast)
 			defer tcc.Free()
-			tcc.parameters[0].SetPrepareParamKind(vector.PrepareParamInteger)
 			succeed, info := tcc.Run()
 			require.True(t, succeed, info)
 		})
 	}
 
-	run("negative string rejected", vector.PrepareParamNone,
-		[]string{"-6109877384019645241"}, bit64, nil, true)
-	run("narrow integer rejected", vector.PrepareParamInteger, []string{"-1"}, bit63, nil, true)
-	run("integer width checked", vector.PrepareParamInteger, []string{"8"}, bit3, nil, true)
-	run("negative float rejected", vector.PrepareParamFloat, []string{"-1"}, bit64, nil, true)
-	run("negative decimal rejected", vector.PrepareParamDecimal, []string{"-1.5"}, bit64, nil, true)
-	run("malformed decimal rejected", vector.PrepareParamDecimal, []string{"5.9junk"}, bit64, nil, true)
+	run("negative string rejected", strs("-6109877384019645241"), bit64, nil, true)
+	run("narrow integer rejected", ints(-1), bit63, nil, true)
+	run("integer width checked", ints(8), bit3, nil, true)
+	run("negative float rejected", floats(-1), bit64, nil, true)
+	run("negative decimal rejected", decimals("-1.5"), bit64, nil, true)
 }
 
 func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
@@ -451,31 +453,13 @@ func TestInsertIgnoreCastsSpecialValues(t *testing.T) {
 	runBitCast("decimal128 saturates", NewFunctionTestInput(types.New(types.T_decimal128, 20, 0), []types.Decimal128{{B0_63: 31}}, nil), bit4, 15)
 	runBitCast("decimal256 saturates", NewFunctionTestInput(types.New(types.T_decimal256, 40, 0), []types.Decimal256{{B0_63: 31}}, nil), bit4, 15)
 
-	runPreparedNumericBitCast := func(
-		name string,
-		kind vector.PrepareParamKind,
-		value string,
-		want uint64,
-	) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			input := NewFunctionTestInput(types.T_varchar.ToType(), []string{value}, nil)
-			tcc := NewFunctionTestCase(proc,
-				[]FunctionTestInput{input, NewFunctionTestInput(bit3, []uint64{}, nil)},
-				NewFunctionTestResult(bit3, false, []uint64{want}, nil), NewCast)
-			defer tcc.Free()
-			tcc.parameters[0].SetPrepareParamKind(kind)
-			succeed, info := tcc.Run()
-			require.True(t, succeed, info)
-		})
-	}
-
-	runPreparedNumericBitCast("prepared integer positive saturates", vector.PrepareParamInteger, "8", 7)
-	runPreparedNumericBitCast("prepared integer negative becomes zero", vector.PrepareParamInteger, "-1", 0)
-	runPreparedNumericBitCast("prepared unsigned maximum saturates", vector.PrepareParamInteger, "18446744073709551615", 7)
-	runPreparedNumericBitCast("prepared float rounds before saturation", vector.PrepareParamFloat, "7.6", 7)
-	runPreparedNumericBitCast("prepared float negative becomes zero", vector.PrepareParamFloat, "-1", 0)
-	runPreparedNumericBitCast("prepared decimal truncates before saturation", vector.PrepareParamDecimal, "8.9", 7)
+	// Prepared numeric parameters reach execution as typed values.
+	runBitCast("prepared integer positive saturates", NewFunctionTestInput(types.T_int64.ToType(), []int64{8}, nil), bit3, 7)
+	runBitCast("prepared integer negative becomes zero", NewFunctionTestInput(types.T_int64.ToType(), []int64{-1}, nil), bit3, 0)
+	runBitCast("prepared unsigned maximum saturates", NewFunctionTestInput(types.T_uint64.ToType(), []uint64{math.MaxUint64}, nil), bit3, 7)
+	runBitCast("prepared float rounds before saturation", NewFunctionTestInput(types.T_float64.ToType(), []float64{7.6}, nil), bit3, 7)
+	runBitCast("prepared float negative becomes zero", NewFunctionTestInput(types.T_float64.ToType(), []float64{-1}, nil), bit3, 0)
+	runBitCast("prepared decimal truncates before saturation", NewFunctionTestInput(types.New(types.T_decimal128, 20, 1), []types.Decimal128{{B0_63: 89}}, nil), bit3, 7)
 
 	runYearCast := func(name string, input FunctionTestInput) {
 		t.Helper()
@@ -932,7 +916,7 @@ func TestStringToFixedFloat32PreservesSourcePrecision(t *testing.T) {
 				defer result.Free()
 				require.NoError(t, result.PreExtendAndReset(1))
 
-				err := strToFloat(context.Background(), mode, vector.GenerateFunctionStrParameter(inputVec), result, 32, 1, nil)
+				err := strToFloat(context.Background(), mode, vector.GenerateFunctionStrParameter(inputVec), result, 32, 1)
 				require.Error(t, err)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
 			})
@@ -958,38 +942,10 @@ func TestStringToFixedFloat32PreservesSourcePrecision(t *testing.T) {
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
 
-			err := strToFloat(context.Background(), tc.mode, vector.GenerateFunctionStrParameter(inputVec), result, 32, 1, nil)
+			err := strToFloat(context.Background(), tc.mode, vector.GenerateFunctionStrParameter(inputVec), result, 32, 1)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, vector.GetFixedAtNoTypeCheck[float32](result.GetResultVector(), 0))
 		})
-	}
-}
-
-func TestStringToFloatSkipsInactiveInvalidRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	input := newVectorByType(proc.Mp(), types.T_varchar.ToType(), []string{"1.5", "invalid"}, nil)
-	defer input.Free(proc.Mp())
-
-	result := vector.NewFunctionResultWrapper(types.T_float64.ToType(), proc.Mp()).(*vector.FunctionResult[float64])
-	defer result.Free()
-	require.NoError(t, result.PreExtendAndReset(2))
-
-	err := strToFloat(context.Background(), SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(input), result, 64, 2,
-		&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
-	require.NoError(t, err)
-	resultVec := result.GetResultVector()
-	require.Equal(t, 2, resultVec.Length())
-	require.Equal(t, 1.5, vector.GetFixedAtNoTypeCheck[float64](resultVec, 0))
-	require.True(t, resultVec.GetNulls().Contains(1))
-
-	require.NoError(t, result.PreExtendAndReset(2))
-	err = strToFloat(context.Background(), SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(input), result, 64, 2,
-		&FunctionSelectList{AllNull: true})
-	require.NoError(t, err)
-	resultVec = result.GetResultVector()
-	require.Equal(t, 2, resultVec.Length())
-	for i := uint64(0); i < 2; i++ {
-		require.True(t, resultVec.GetNulls().Contains(i))
 	}
 }
 
@@ -1177,17 +1133,17 @@ func TestBinaryToFloatConversion(t *testing.T) {
 
 			inputVec := testutil.MakeVarlenaVector(inputs, tt.nulls, types.T_blob.ToType(), mp)
 			defer inputVec.Free(mp)
-			inputVec.SetIsBin(true)
 
 			from := vector.GenerateFunctionStrParameter(inputVec)
 
 			resultType := types.T_float64.ToType()
 			to := vector.NewFunctionResultWrapper(resultType, mp).(*vector.FunctionResult[float64])
+			to.SetArgumentIsBin([]bool{true})
 			defer to.Free()
 			err := to.PreExtendAndReset(len(tt.inputs))
 			require.NoError(t, err)
 
-			err = strToFloat(ctx, SQLCompatibilityMySQL, from, to, 64, len(tt.inputs), nil)
+			err = strToFloat(ctx, SQLCompatibilityMySQL, from, to, 64, len(tt.inputs))
 			require.NoError(t, err, "should not return error for invalid binary")
 
 			resultVec := to.GetResultVector()
@@ -1203,13 +1159,13 @@ func TestBinaryToFloatConversion(t *testing.T) {
 		t.Run("invalid_"+input, func(t *testing.T) {
 			inputVec := testutil.MakeVarlenaVector([][]byte{[]byte(input)}, nil, types.T_blob.ToType(), mp)
 			defer inputVec.Free(mp)
-			inputVec.SetIsBin(true)
 
 			to := vector.NewFunctionResultWrapper(types.T_float64.ToType(), mp).(*vector.FunctionResult[float64])
+			to.SetArgumentIsBin([]bool{true})
 			defer to.Free()
 			require.NoError(t, to.PreExtendAndReset(1))
 
-			err := strToFloat(ctx, SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(inputVec), to, 64, 1, nil)
+			err := strToFloat(ctx, SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(inputVec), to, 64, 1)
 			require.Error(t, err)
 			require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 		})
@@ -1217,11 +1173,11 @@ func TestBinaryToFloatConversion(t *testing.T) {
 
 	inputVec := testutil.MakeVarlenaVector([][]byte{{}}, nil, types.T_blob.ToType(), mp)
 	defer inputVec.Free(mp)
-	inputVec.SetIsBin(true)
 	to := vector.NewFunctionResultWrapper(types.T_float64.ToType(), mp).(*vector.FunctionResult[float64])
+	to.SetArgumentIsBin([]bool{true})
 	defer to.Free()
 	require.NoError(t, to.PreExtendAndReset(1))
-	require.NoError(t, strToFloat(ctx, SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(inputVec), to, 64, 1, nil))
+	require.NoError(t, strToFloat(ctx, SQLCompatibilityMySQL, vector.GenerateFunctionStrParameter(inputVec), to, 64, 1))
 	require.Equal(t, []float64{0}, vector.MustFixedColNoTypeCheck[float64](to.GetResultVector()))
 }
 
@@ -1434,7 +1390,7 @@ func TestGeometry32OverflowAdmission(t *testing.T) {
 		NewFunctionTestResult(types.T_geometry32.ToType(), true, nil, nil), NewCast)
 	defer cast.Free()
 	require.NoError(t, cast.result.PreExtendAndReset(1))
-	err = NewCast(cast.parameters, cast.result, proc, 1, nil)
+	err = NewCast(cast.parameters, cast.result, proc, 1)
 	require.ErrorContains(t, err, "not finite in GEOMETRY32")
 
 	boundary := fmt.Sprintf("POINT(%g %g)", float64(math.MaxFloat32), -float64(math.MaxFloat32))
@@ -1573,7 +1529,7 @@ func Test_CastVarcharToGeometry(t *testing.T) {
 
 		err := result.PreExtendAndReset(1)
 		require.NoError(t, err)
-		err = NewCast([]*vector.Vector{nullVec, targetType}, result, proc, 1, nil)
+		err = NewCast([]*vector.Vector{nullVec, targetType}, result, proc, 1)
 		require.NoError(t, err)
 
 		resultVec := result.GetResultVector()
@@ -1593,7 +1549,7 @@ func Test_CastVarcharToGeometry(t *testing.T) {
 
 		err := result.PreExtendAndReset(1)
 		require.NoError(t, err)
-		err = NewCast([]*vector.Vector{inputVec, targetType}, result, proc, 1, nil)
+		err = NewCast([]*vector.Vector{inputVec, targetType}, result, proc, 1)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid geometry type")
 	})
@@ -3480,17 +3436,17 @@ func Test_strToSigned_Binary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			inputVec := testutil.MakeVarlenaVector(tt.inputs, tt.nulls, types.T_blob.ToType(), mp)
 			defer inputVec.Free(mp)
-			inputVec.SetIsBin(true)
 
 			from := vector.GenerateFunctionStrParameter(inputVec)
 
 			resultType := types.T_int64.ToType()
 			to := vector.NewFunctionResultWrapper(resultType, mp).(*vector.FunctionResult[int64])
+			to.SetArgumentIsBin([]bool{true})
 			defer to.Free()
 			err := to.PreExtendAndReset(len(tt.inputs))
 			require.NoError(t, err)
 
-			err = strToSigned(ctx, from, to, tt.bitSize, len(tt.inputs), nil)
+			err = strToSigned(ctx, from, to, tt.bitSize, len(tt.inputs))
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -3534,14 +3490,14 @@ func Test_strToUnsigned_BinaryIntroducedHexText(t *testing.T) {
 	run := func(t *testing.T, isBin bool, want uint64) {
 		inputVec := testutil.MakeVarlenaVector([][]byte{[]byte("12")}, nil, types.T_varbinary.ToType(), mp)
 		defer inputVec.Free(mp)
-		inputVec.SetIsBin(isBin)
 
 		from := vector.GenerateFunctionStrParameter(inputVec)
 		to := vector.NewFunctionResultWrapper(types.T_uint64.ToType(), mp).(*vector.FunctionResult[uint64])
+		to.SetArgumentIsBin([]bool{isBin})
 		defer to.Free()
 		require.NoError(t, to.PreExtendAndReset(1))
 
-		require.NoError(t, strToUnsigned(ctx, from, to, 64, 1, nil))
+		require.NoError(t, strToUnsigned(ctx, from, to, 64, 1))
 
 		resultVec := to.GetResultVector()
 		result := vector.GenerateFunctionFixedTypeParameter[uint64](resultVec)
@@ -3610,7 +3566,6 @@ func Benchmark_strToSigned_Binary(b *testing.B) {
 		b.Run(bc.name, func(b *testing.B) {
 			inputVec := testutil.MakeVarlenaVector(bc.inputs, bc.nulls, types.T_blob.ToType(), mp)
 			defer inputVec.Free(mp)
-			inputVec.SetIsBin(true)
 
 			resultType := types.T_int64.ToType()
 
@@ -3618,6 +3573,7 @@ func Benchmark_strToSigned_Binary(b *testing.B) {
 
 			for i := 0; i < b.N; i++ {
 				to := vector.NewFunctionResultWrapper(resultType, mp).(*vector.FunctionResult[int64])
+				to.SetArgumentIsBin([]bool{true})
 				err := to.PreExtendAndReset(len(bc.inputs))
 				if err != nil {
 					b.Fatalf("PreExtendAndReset failed: %v", err)
@@ -3625,7 +3581,7 @@ func Benchmark_strToSigned_Binary(b *testing.B) {
 
 				from := vector.GenerateFunctionStrParameter(inputVec)
 
-				err = strToSigned(ctx, from, to, bc.bitSize, len(bc.inputs), nil)
+				err = strToSigned(ctx, from, to, bc.bitSize, len(bc.inputs))
 				if err != nil {
 					b.Fatalf("strToSigned failed: %v", err)
 				}
@@ -3790,7 +3746,7 @@ func Test_strToStr_TextToCharVarchar(t *testing.T) {
 			err := to.PreExtendAndReset(len(tt.inputs))
 			require.NoError(t, err)
 
-			err = strToStr(ctx, nil, from, to, len(tt.inputs), tt.toType, false, false, false, castModeNormal, nil)
+			err = strToStr(ctx, nil, from, to, len(tt.inputs), tt.toType, false, false, false, castModeNormal)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -3871,7 +3827,7 @@ func Test_strToStr_StrictStringWidth(t *testing.T) {
 			defer to.Free()
 			require.NoError(t, to.PreExtendAndReset(1))
 
-			err := strToStr(ctx, nil, from, to, 1, tt.toType, tt.strict, false, false, castModeNormal, nil)
+			err := strToStr(ctx, nil, from, to, 1, tt.toType, tt.strict, false, false, castModeNormal)
 			if tt.wantErr {
 				require.Error(t, err)
 				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
@@ -3909,7 +3865,7 @@ func TestStrToStrNormalizesOnlyPhysicalEqualityCasts(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(test.toType, mp).(*vector.FunctionResult[types.Varlena])
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
-			require.NoError(t, strToStr(context.Background(), nil, from, result, 1, test.toType, false, false, false, test.mode, nil))
+			require.NoError(t, strToStr(context.Background(), nil, from, result, 1, test.toType, false, false, false, test.mode))
 
 			got, null := vector.GenerateFunctionStrParameter(result.GetResultVector()).GetStrValue(0)
 			require.False(t, null)
@@ -3971,7 +3927,7 @@ func Test_NewStrictCast_NonStringToCharVarcharRejectsOverWidth(t *testing.T) {
 		{
 			name: "signed to varchar",
 			input: func() *vector.Vector {
-				vec := vector.NewVec(types.T_int64.ToType())
+				vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 				require.NoError(t, vector.AppendFixedList(vec, []int64{12345}, nil, proc.Mp()))
 				return vec
 			},
@@ -3980,7 +3936,7 @@ func Test_NewStrictCast_NonStringToCharVarcharRejectsOverWidth(t *testing.T) {
 		{
 			name: "unsigned to char",
 			input: func() *vector.Vector {
-				vec := vector.NewVec(types.T_uint64.ToType())
+				vec := vector.NewVec(types.T_uint64.ToType(), proc.Mp())
 				require.NoError(t, vector.AppendFixedList(vec, []uint64{12345}, nil, proc.Mp()))
 				return vec
 			},
@@ -3989,7 +3945,7 @@ func Test_NewStrictCast_NonStringToCharVarcharRejectsOverWidth(t *testing.T) {
 		{
 			name: "decimal to varchar",
 			input: func() *vector.Vector {
-				vec := vector.NewVec(types.New(types.T_decimal64, 10, 2))
+				vec := vector.NewVec(types.New(types.T_decimal64, 10, 2), proc.Mp())
 				require.NoError(t, vector.AppendFixedList(vec, []types.Decimal64{types.Decimal64(12345)}, nil, proc.Mp()))
 				return vec
 			},
@@ -3998,7 +3954,7 @@ func Test_NewStrictCast_NonStringToCharVarcharRejectsOverWidth(t *testing.T) {
 		{
 			name: "date to varchar",
 			input: func() *vector.Vector {
-				vec := vector.NewVec(types.T_date.ToType())
+				vec := vector.NewVec(types.T_date.ToType(), proc.Mp())
 				require.NoError(t, vector.AppendFixedList(vec, []types.Date{types.DateFromCalendar(2026, 7, 2)}, nil, proc.Mp()))
 				return vec
 			},
@@ -4018,7 +3974,7 @@ func Test_NewStrictCast_NonStringToCharVarcharRejectsOverWidth(t *testing.T) {
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
 
-			err := NewStrictCast([]*vector.Vector{inputVec, targetType}, result, proc, 1, nil)
+			err := NewStrictCast([]*vector.Vector{inputVec, targetType}, result, proc, 1)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), "larger than Dest length")
 		})
@@ -4045,7 +4001,7 @@ func Test_CastVarcharToGeometryRejectTooManyPoints(t *testing.T) {
 	err := to.PreExtendAndReset(1)
 	require.NoError(t, err)
 
-	err = strToStr(context.Background(), proc, from, to, 1, types.T_geometry.ToType(), false, false, false, castModeNormal, nil)
+	err = strToStr(context.Background(), proc, from, to, 1, types.T_geometry.ToType(), false, false, false, castModeNormal)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "max_points_in_geometry=3")
 }
@@ -4139,7 +4095,7 @@ func TestDecimal64ToDecimal256Scalar(t *testing.T) {
 	expectedNegative, err := types.ParseDecimal256("-56.7800", 65, 4)
 	require.NoError(t, err)
 
-	srcVec := vector.NewVec(fromType)
+	srcVec := vector.NewVec(fromType, mp)
 	defer srcVec.Free(mp)
 	require.NoError(t, vector.AppendFixedList(srcVec, []types.Decimal64{positive, negative, 0},
 		[]bool{false, false, true}, mp))
@@ -4248,7 +4204,7 @@ func TestDecimalToFloatRangeCheckUsesFullPrecision(t *testing.T) {
 	floatTyp := types.Type{Oid: types.T_float32, Width: 5, Scale: 2}
 
 	// decimal128 -> float32(5,2): 999.995 must raise out-of-range
-	d128Vec := vector.NewVec(types.T_decimal128.ToType())
+	d128Vec := vector.NewVec(types.T_decimal128.ToType(), mp)
 	defer d128Vec.Free(mp)
 	d128, err := types.ParseDecimal128("999.995", 30, 3)
 	require.NoError(t, err)
@@ -4334,8 +4290,8 @@ func TestDecimal256ToOthersDispatcher(t *testing.T) {
 			fc := NewFunctionTestCase(proc, []FunctionTestInput{
 				NewFunctionTestInput(sourceType, values, tc.nulls),
 			}, NewFunctionTestResult(target, tc.errCode != 0, tc.want, tc.nulls),
-				func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-					return decimal256ToOthers(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[types.Decimal256](parameters[0]), target, result, length, selectList)
+				func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+					return decimal256ToOthers(proc.Ctx, vector.GenerateFunctionFixedTypeParameter[types.Decimal256](parameters[0]), target, result, length)
 				})
 			t.Cleanup(fc.Free)
 			if tc.errCode != 0 {
@@ -4861,22 +4817,6 @@ func TestCastToJSONRejectsNonFiniteFloatAndSkipsInactiveRows(t *testing.T) {
 		require.True(t, ok, info)
 	})
 
-	t.Run("inactive invalid JSON is not evaluated", func(t *testing.T) {
-		tc := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{`1`, `not json`}, nil),
-				NewFunctionTestInput(jsonType, []string{}, nil),
-			},
-			NewFunctionTestResult(jsonType, false, nil, nil), NewCast)
-		defer tc.Free()
-		require.NoError(t, tc.result.PreExtendAndReset(tc.fnLength))
-		err := tc.fn(tc.parameters, tc.result, proc, tc.fnLength, &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}})
-		require.NoError(t, err)
-		out := tc.GetResultVectorDirectly()
-		require.Equal(t, 2, out.Length())
-		require.Equal(t, "1", types.DecodeJson(out.GetBytesAt(0)).String())
-		require.True(t, out.IsNull(1))
-	})
 }
 
 func TestCastToJSONAllNullPathsMaterializeVarlenaLength(t *testing.T) {
@@ -4890,7 +4830,7 @@ func TestCastToJSONAllNullPathsMaterializeVarlenaLength(t *testing.T) {
 		result := vector.NewFunctionResultWrapper(types.T_json.ToType(), proc.Mp())
 		defer result.Free()
 		require.NoError(t, result.PreExtendAndReset(3))
-		require.NoError(t, NewCast([]*vector.Vector{source, jsonTarget}, result, proc, 3, nil))
+		require.NoError(t, NewCast([]*vector.Vector{source, jsonTarget}, result, proc, 3))
 		out := result.GetResultVector()
 		require.Equal(t, 3, out.Length())
 		for row := uint64(0); row < 3; row++ {
@@ -4898,19 +4838,6 @@ func TestCastToJSONAllNullPathsMaterializeVarlenaLength(t *testing.T) {
 		}
 	})
 
-	t.Run("ignore all rows", func(t *testing.T) {
-		source := testutil.MakeVarcharVector([]string{`not json`, `also not json`}, nil, proc.Mp())
-		defer source.Free(proc.Mp())
-		result := vector.NewFunctionResultWrapper(types.T_json.ToType(), proc.Mp())
-		defer result.Free()
-		require.NoError(t, result.PreExtendAndReset(2))
-		require.NoError(t, NewCast([]*vector.Vector{source, jsonTarget}, result, proc, 2, &FunctionSelectList{AllNull: true}))
-		out := result.GetResultVector()
-		require.Equal(t, 2, out.Length())
-		for row := uint64(0); row < 2; row++ {
-			require.True(t, out.IsNull(row))
-		}
-	})
 }
 
 func TestBitToJSONRestoresDeclaredWidth(t *testing.T) {
@@ -5120,9 +5047,8 @@ func TestFormatDataTruncationError(t *testing.T) {
 	)
 	require.Contains(t, err3.Error(), "Can't cast column from VARCHAR type to VARCHAR type because of one or more values in that column.")
 
-	// Generic casts and non-CHAR/VARCHAR targets preserve the legacy internal
-	// error contract even if the caller accidentally marks the operation as an
-	// assignment.
+	// Generic/COPY casts preserve the legacy internal error contract. Binary
+	// DML assignments use the same ER_DATA_TOO_LONG mapping as text targets.
 	genericErr := formatDataTruncationError(ctx, constVec, toType, "")
 	require.Equal(t, moerr.ErrInternal, genericErr.(*moerr.Error).ErrorCode())
 	binaryErr := formatDataTruncationError(
@@ -5132,7 +5058,10 @@ func TestFormatDataTruncationError(t *testing.T) {
 		"",
 		true,
 	)
-	require.Equal(t, moerr.ErrInternal, binaryErr.(*moerr.Error).ErrorCode())
+	require.Equal(t, moerr.ErrCastWidthExceeded, binaryErr.(*moerr.Error).ErrorCode())
+	require.Equal(t, uint16(moerr.ER_DATA_TOO_LONG), binaryErr.(*moerr.Error).MySQLCode())
+	copyBinaryErr := formatDataTruncationError(ctx, constVec, types.New(types.T_varbinary, 3, 0), "", false)
+	require.Equal(t, moerr.ErrInternal, copyBinaryErr.(*moerr.Error).ErrorCode())
 }
 
 // TestIsStrictSqlModeSessionInfoFallback covers the branches TestIsStrictSqlMode
@@ -5677,7 +5606,7 @@ func TestCastLowPrecFloatSourcesAsFloat(t *testing.T) {
 func TestCastEmptyToVectorErrors(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	source := func(typ types.T, null bool) *vector.Vector {
-		v := vector.NewVec(typ.ToType())
+		v := vector.NewVec(typ.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(v, nil, null, proc.Mp()))
 		return v
 	}
@@ -5820,16 +5749,16 @@ func strToSigned[T constraints.Signed](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
-	return strToSignedWithProc(ctx, nil, from, to, bitSize, length, selectList, castModeNormal, explicit...)
+	length int, explicit ...bool) error {
+	return strToSignedWithProc(ctx, nil, from, to, bitSize, length, castModeNormal, explicit...)
 }
 
 func strToUnsigned[T constraints.Unsigned](
 	ctx context.Context,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList, explicit ...bool) error {
-	return strToUnsignedWithProc(ctx, nil, from, to, bitSize, length, selectList, castModeNormal, explicit...)
+	length int, explicit ...bool) error {
+	return strToUnsignedWithProc(ctx, nil, from, to, bitSize, length, castModeNormal, explicit...)
 }
 
 func strToFloat[T constraints.Float](
@@ -5837,6 +5766,6 @@ func strToFloat[T constraints.Float](
 	mode SQLCompatibilityMode,
 	from vector.FunctionParameterWrapper[types.Varlena],
 	to *vector.FunctionResult[T], bitSize int,
-	length int, selectList *FunctionSelectList) error {
-	return strToFloatWithProc(ctx, nil, mode, from, to, bitSize, length, selectList)
+	length int) error {
+	return strToFloatWithProc(ctx, nil, mode, from, to, bitSize, length)
 }

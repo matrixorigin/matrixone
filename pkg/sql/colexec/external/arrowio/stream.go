@@ -19,11 +19,11 @@ import (
 	"encoding/binary"
 	"io"
 	"math"
-	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 )
 
 // streamMessageReader is the trust boundary for IPC Stream messages. Arrow-Go
@@ -31,7 +31,7 @@ import (
 // buffer's 8-byte decoded-size prefix. Inspecting the complete message here
 // keeps that size from reaching an allocator before policy has accepted it.
 type streamMessageReader struct {
-	refs      atomic.Int64
+	refs      refs.Count
 	ctx       context.Context
 	stream    io.Reader
 	allocator memory.Allocator
@@ -56,26 +56,11 @@ func (r *streamMessageReader) Retain() {
 	if r == nil {
 		panic("retain released Arrow stream message reader")
 	}
-	for {
-		refs := r.refs.Load()
-		if refs <= 0 {
-			panic("retain released Arrow stream message reader")
-		}
-		if r.refs.CompareAndSwap(refs, refs+1) {
-			return
-		}
-	}
+	r.refs.Retain()
 }
 
 func (r *streamMessageReader) Release() {
-	if r == nil {
-		return
-	}
-	refs := r.refs.Add(-1)
-	if refs < 0 {
-		panic("Arrow stream message reader release underflow")
-	}
-	if refs == 0 && r.current != nil {
+	if r != nil && r.refs.Release() && r.current != nil {
 		r.current.Release()
 		r.current = nil
 	}

@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -201,7 +202,7 @@ func buildAddColumnAndConstraint(ctx CompilerContext, alterPlan *plan.AlterTable
 			OriginString: "",
 		}
 	} else {
-		defaultValue, err := buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetProcess().Ctx), specNewColumn, colType, ctx.GetProcess(), scopeCols)
+		defaultValue, err := buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), specNewColumn, colType, ctx.GetProcess(), scopeCols)
 		if err != nil {
 			return nil, err
 		}
@@ -404,6 +405,8 @@ func DropColumn(
 		return false, moerr.NewErrCantDropFieldOrKey(ctx.GetContext(), colName)
 	}
 
+	primaryAffected := alterColumnIsPrimary(tableDef, column)
+
 	// A replacement keeps index bindings, but never the dropped column's source
 	// mapping. Genuine removals retain the existing index cleanup authority.
 	if preserveIndexes {
@@ -448,7 +451,7 @@ func DropColumn(
 
 	delete(alterCtx.alterColMap, colName)
 	delete(alterCtx.changColDefMap, column.ColId)
-	return column.Primary, nil
+	return primaryAffected, nil
 }
 
 func checkVisibleColumnCnt(ctx context.Context, tblInfo *TableDef, addCount, dropCount int) error {
@@ -485,7 +488,7 @@ func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *Tabl
 				functionalOwners[part] = col
 			}
 		}
-		indexInfo.Parts = RemoveIf[string](indexInfo.Parts, func(t string) bool {
+		indexInfo.Parts = slices.DeleteFunc(indexInfo.Parts, func(t string) bool {
 			return catalog.ResolveAlias(t) == colName
 		})
 		for ordinal, part := range indexInfo.Parts {
@@ -550,7 +553,7 @@ func handleDropColumnWithIndex(ctx context.Context, colName string, tbInfo *Tabl
 					if !dropIndex {
 						continue
 					}
-					tbInfo.Indexes = RemoveIf[*IndexDef](tbInfo.Indexes, func(def *IndexDef) bool {
+					tbInfo.Indexes = slices.DeleteFunc(tbInfo.Indexes, func(def *IndexDef) bool {
 						return def.IndexName == indexInfo.IndexName
 					})
 					i--
@@ -567,7 +570,7 @@ func handleDropColumnWithPrimaryKey(ctx context.Context, colName string, tbInfo 
 	if tbInfo.Pkey == nil || tbInfo.Pkey.PkeyColName == catalog.FakePrimaryKeyColName {
 		return nil
 	} else {
-		tbInfo.Pkey.Names = RemoveIf[string](tbInfo.Pkey.Names, func(t string) bool {
+		tbInfo.Pkey.Names = slices.DeleteFunc(tbInfo.Pkey.Names, func(t string) bool {
 			return t == colName
 		})
 
@@ -646,7 +649,7 @@ func handleDropColumnPosition(ctx context.Context, tableDef *TableDef, col *ColD
 			break
 		}
 	}
-	tableDef.Cols = RemoveIf[*ColDef](tableDef.Cols, func(t *ColDef) bool {
+	tableDef.Cols = slices.DeleteFunc(tableDef.Cols, func(t *ColDef) bool {
 		return t.Name == col.Name
 	})
 	if dropPos >= 0 {
@@ -665,7 +668,7 @@ func handleDropColumnWithClusterBy(ctx context.Context, copyTableDef *TableDef, 
 		} else {
 			clNames = []string{clusterBy.Name}
 		}
-		clNames = RemoveIf[string](clNames, func(t string) bool {
+		clNames = slices.DeleteFunc(clNames, func(t string) bool {
 			return t == originCol.Name
 		})
 

@@ -539,8 +539,8 @@ func TestGetTimeoutRemoveTxn(t *testing.T) {
 
 	// s1(now-10s), s2(now-5s)
 	now := time.Now()
-	hold.mu.remoteServices["s1"].Value.time = now.Add(-time.Second * 10)
-	hold.mu.remoteServices["s2"].Value.time = now.Add(-time.Second * 5)
+	hold.mu.remoteServices["s1"].Value.(*remote).time = now.Add(-time.Second * 10)
+	hold.mu.remoteServices["s2"].Value.(*remote).time = now.Add(-time.Second * 5)
 
 	fenceTSByTxn := make(map[string]timestamp.Timestamp)
 	txns := hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*20)
@@ -584,8 +584,8 @@ func TestGetTimeoutRemoveTxnWithValid(t *testing.T) {
 
 	// s1(now-10s), s2(now-5s)
 	now := time.Now()
-	hold.mu.remoteServices["s1"].Value.time = now.Add(-time.Second * 10)
-	hold.mu.remoteServices["s2"].Value.time = now.Add(-time.Second * 5)
+	hold.mu.remoteServices["s1"].Value.(*remote).time = now.Add(-time.Second * 10)
+	hold.mu.remoteServices["s2"].Value.(*remote).time = now.Add(-time.Second * 5)
 
 	fenceTSByTxn := make(map[string]timestamp.Timestamp)
 	txns := hold.getTimeoutRemoveTxn(make(map[string]struct{}), nil, fenceTSByTxn, time.Second*20)
@@ -630,7 +630,7 @@ func TestGetTimeoutRemoveTxnWithValidErrorAndNotifyOK(t *testing.T) {
 
 	// s1(now-10s)
 	now := time.Now()
-	hold.mu.remoteServices["s1"].Value.time = now.Add(-time.Second * 10)
+	hold.mu.remoteServices["s1"].Value.(*remote).time = now.Add(-time.Second * 10)
 
 	// s1 timeout
 	fenceTSByTxn := make(map[string]timestamp.Timestamp)
@@ -660,7 +660,7 @@ func TestGetTimeoutRemoveTxnWithValidErrorAndNotifyFailed(t *testing.T) {
 
 	// s1(now-10s)
 	now := time.Now()
-	hold.mu.remoteServices["s1"].Value.time = now.Add(-time.Second * 10)
+	hold.mu.remoteServices["s1"].Value.(*remote).time = now.Add(-time.Second * 10)
 
 	// s1 timeout
 	fenceTSByTxn := make(map[string]timestamp.Timestamp)
@@ -1285,4 +1285,102 @@ func TestCanUnlockRemoteTxnWithNotifyFoundCommitting(t *testing.T) {
 	).(*mapBasedTxnHolder)
 	canUnlock, _ := hold.canUnlockRemoteTxn(pb.WaitTxn{TxnID: []byte{1}, CreatedOn: "s0"})
 	require.False(t, canUnlock)
+}
+
+func TestOrphanCleanupCompletesPendingRemoteLock(t *testing.T) {
+	runLockServiceTests(t, []string{"s1", "s2"},
+		func(_ *lockTableAllocator, services []*service) {
+			owner, origin := services[0], services[1]
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			const table = uint64(30361)
+			holder, orphan, follower := []byte("holder"), []byte("orphan"), []byte("follower")
+			opts := newTestRowExclusiveOptions()
+			_, err := owner.Lock(ctx, table, newTestRows(9), holder, opts)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, owner.Unlock(context.Background(), holder, timestamp.Timestamp{})) }()
+			require.NoError(t, origin.RegisterExternalTxn(orphan))
+			defer origin.UnregisterExternalTxn(orphan)
+
+			orphanWaiting, followerWaiting := make(chan struct{}), make(chan struct{})
+			var orphanOnce, followerOnce sync.Once
+			restore := SetWaiterEnqueuedHookForTest(func(id uint64, txn []byte, _ [][]byte) {
+				if id != table {
+					return
+				}
+				switch string(txn) {
+				case string(orphan):
+					orphanOnce.Do(func() { close(orphanWaiting) })
+				case string(follower):
+					followerOnce.Do(func() { close(followerWaiting) })
+				}
+			})
+			defer restore()
+			var wg sync.WaitGroup
+			defer func() {
+				cancel()
+				assert.NoError(t, owner.Unlock(context.Background(), holder, timestamp.Timestamp{}))
+				assert.NoError(t, origin.Unlock(context.Background(), orphan, timestamp.Timestamp{}))
+				wg.Wait()
+				assert.NoError(t, owner.Unlock(context.Background(), follower, timestamp.Timestamp{}))
+			}()
+			orphanDone, followerDone := make(chan error, 1), make(chan error, 1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := origin.Lock(ctx, table, newTestRows(7, 9), orphan, opts)
+				orphanDone <- err
+			}()
+			wait := func(phase <-chan struct{}) {
+				t.Helper()
+				select {
+				case <-phase:
+				case <-ctx.Done():
+					t.Fatal("lock request did not enter its wait queue")
+				}
+			}
+			wait(orphanWaiting)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := owner.Lock(ctx, table, newTestRows(7), follower, opts)
+				followerDone <- err
+			}()
+			wait(followerWaiting)
+			value, err := owner.getLockTable(ctx, 0, table)
+			require.NoError(t, err)
+			lt := value.(*localLockTable)
+			require.True(t, owner.activeTxnHolder.hasRemoteLockBind(
+				origin.serviceID, lt.bind, owner.cfg.RemoteLockTimeout.Duration))
+			// Model a real orphan only after its partial ownership and pending
+			// async Lock are established. Exercise the queued consumer path.
+			origin.UnregisterExternalTxn(orphan)
+			owner.events.checkOrphanC <- checkOrphan{lt: lt, key: []byte{7}}
+			select {
+			case err := <-orphanDone:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState))
+				require.EqualError(t, err, ErrTxnNotFound.Error())
+			case <-ctx.Done():
+				t.Fatal("orphan cleanup did not complete its pending remote Lock")
+			}
+			select {
+			case err := <-followerDone:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("accepted follower notification did not grant the released row")
+			}
+			// Join any remaining closure bookkeeping after the follower grant.
+			// Callback completion and transaction retirement have distinct owners.
+			require.NoError(t, owner.Unlock(ctx, orphan, timestamp.Timestamp{}))
+			require.Nil(t, owner.activeTxnHolder.getActiveTxn(orphan, false, ""))
+			checkLock(t, lt, []byte{7}, [][]byte{follower}, nil, nil)
+			checkLock(t, lt, []byte{9}, [][]byte{holder}, nil, nil)
+			require.NoError(t, origin.Unlock(ctx, orphan, timestamp.Timestamp{}))
+			require.NoError(t, owner.Unlock(ctx, follower, timestamp.Timestamp{}))
+			require.NoError(t, owner.Unlock(ctx, holder, timestamp.Timestamp{}))
+			lt.mu.RLock()
+			remaining := lt.mu.store.Len()
+			lt.mu.RUnlock()
+			require.Zero(t, remaining)
+		})
 }

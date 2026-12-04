@@ -85,7 +85,7 @@ func runIndicatorOnWindow(
 	if err := arg.Prepare(proc); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
-	defer arg.ctr.freeIndicatorState(proc.Mp())
+	defer arg.ctr.freeIndicatorState(proc)
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = xVec
 	bat.SetRowCount(rows)
@@ -134,7 +134,7 @@ func runIndicatorOnWindow(
 				outNulls = append(outNulls, vec.IsNull(uint64(row)))
 			}
 		}
-		vec.Free(proc.Mp())
+		vec.Free(vec.MPool())
 	}
 	return out, outNulls, nil
 }
@@ -199,7 +199,7 @@ func assertSeqSlack(
 }
 
 func indMakeFloat64Vector(tb testing.TB, proc *process.Process, vals []float64, nulls []bool) *vector.Vector {
-	vec := vector.NewVec(types.T_float64.ToType())
+	vec := vector.NewVec(types.T_float64.ToType(), proc.Mp())
 	for i := range vals {
 		isNull := nulls != nil && nulls[i]
 		if err := vector.AppendFixed(vec, vals[i], isNull, proc.Mp()); err != nil {
@@ -210,7 +210,7 @@ func indMakeFloat64Vector(tb testing.TB, proc *process.Process, vals []float64, 
 }
 
 func indMakeInt64Vector(tb testing.TB, proc *process.Process, vals []int64, nulls []bool) *vector.Vector {
-	vec := vector.NewVec(types.T_int64.ToType())
+	vec := vector.NewVec(types.T_int64.ToType(), proc.Mp())
 	for i := range vals {
 		isNull := nulls != nil && nulls[i]
 		if err := vector.AppendFixed(vec, vals[i], isNull, proc.Mp()); err != nil {
@@ -821,10 +821,16 @@ func (c uCoefficient) oracle(u, y float64) (*big.Rat, float64) {
 	return errR, got
 }
 
+// These constants are read-only operands; every computed bound owns its result.
+var (
+	uCorrectedScale = ratOfPow2(-51)
+	uMinSubnormal   = ratOfPow2(-1074)
+)
+
 func uCorrectedBound(maxU float64) *big.Rat {
 	return new(big.Rat).Add(
-		new(big.Rat).Mul(ratOfPow2(-51), ratF(maxU)),
-		ratOfPow2(-1074))
+		new(big.Rat).Mul(uCorrectedScale, ratF(maxU)),
+		uMinSubnormal)
 }
 
 func uOldBound(maxU float64) *big.Rat {
@@ -838,14 +844,17 @@ func uOldBound(maxU float64) *big.Rat {
 // contract everywhere, with the old r6 2^-52 constant as the must-fail
 // harness and the pinned worst vector at its exact error.
 func TestIndicatorProcedureUBinadeScan(t *testing.T) {
+	var bounds [17]*big.Rat
+	for i := range bounds {
+		bounds[i] = uCorrectedBound(1 + float64(i)*2/32)
+	}
 	for _, c := range uReachableCoefficients() {
 		for iu := 0; iu < 17; iu++ {
 			for iy := 0; iy < 17; iy++ {
 				u := 1 + float64(iu)*2/32
 				y := 1 + float64(iy)*2/32
 				errR, got := c.oracle(u, y)
-				maxU := math.Max(u, y)
-				if errR.Cmp(uCorrectedBound(maxU)) > 0 {
+				if errR.Cmp(bounds[max(iu, iy)]) > 0 {
 					t.Fatalf("corrected bound violated: a=%v u=%v y=%v err=%v got=%v",
 						c.aHat, u, y, errR, got)
 				}
@@ -1283,9 +1292,9 @@ func TestIndicatorConstantStreamsAndLifeCycle(t *testing.T) {
 			}
 		}
 	}
-	first.Free(proc.Mp())
+	first.Free(first.MPool())
 	// second generation through the eval-entry free discipline
-	arg.ctr.freeIndicatorState(proc.Mp())
+	arg.ctr.freeIndicatorState(proc)
 	xVecB := indMakeFloat64Vector(t, proc, []float64{10, 10, 10}, nil)
 	batB := batch.NewWithSize(1)
 	batB.Vecs[0] = xVecB
@@ -1305,7 +1314,7 @@ func TestIndicatorConstantStreamsAndLifeCycle(t *testing.T) {
 		t.Fatalf("gen-2: got %v (nulls %v %v %v)", gotB,
 			second.IsNull(0), second.IsNull(1), second.IsNull(2))
 	}
-	second.Free(proc.Mp())
+	second.Free(second.MPool())
 	// Reset and Free discipline: both clear the evaluator slot
 	if evs := len(arg.ctr.indicatorEvals); evs != 1 {
 		t.Fatalf("expected one live evaluator, got %d", evs)
@@ -1315,6 +1324,7 @@ func TestIndicatorConstantStreamsAndLifeCycle(t *testing.T) {
 		t.Fatalf("Reset left %d evaluators alive", evs)
 	}
 	arg.Free(proc, false, nil)
+	colexec.FreeMockChildren(arg)
 	if evs := len(arg.ctr.indicatorEvals); evs != 0 {
 		t.Fatalf("Free left %d evaluators alive", evs)
 	}
@@ -1742,11 +1752,11 @@ func benchmarkIndicatorKernel(b *testing.B, name string, n, rows int) {
 	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		arg.ctr.freeIndicatorState(proc.Mp())
+		arg.ctr.freeIndicatorState(proc)
 		vec, err := arg.ctr.processIndicatorFuncRange(0, arg, proc, 0, rows)
 		if err != nil {
 			b.Fatal(err)
 		}
-		vec.Free(proc.Mp())
+		vec.Free(vec.MPool())
 	}
 }

@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"math"
 	"os"
@@ -35,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"go.uber.org/zap"
 )
 
@@ -1227,7 +1227,7 @@ func appendWALRecoveryControl(
 ) (uint64, error) {
 	appendCtx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
 	defer cancel()
-	lsn, err := replayClient.doAppend(appendCtx, pb.LogRecord{Data: cmd})
+	lsn, err := replayClient.doAppend(appendCtx, pb.LogRecord{Data: cmd}, false)
 	return uint64(lsn), err
 }
 
@@ -1474,7 +1474,7 @@ func (s *Service) replayWALEntries(
 	}
 	truncateCtx, truncateCancel := context.WithTimeoutCause(
 		ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
-	truncatedLSN, truncateErr := replayClient.doGetTruncatedLsn(truncateCtx)
+	truncatedLSN, _, truncateErr := replayClient.getWALTruncate(truncateCtx)
 	truncateCancel()
 	if truncateErr != nil {
 		return moerr.NewInternalErrorf(ctx,
@@ -1574,7 +1574,7 @@ func (s *Service) replayWALEntries(
 				zap.Int("cmd_len", len(cmd)))
 		}
 
-		lsn, err := replayClient.doAppend(appendCtx, pb.LogRecord{Data: cmd})
+		lsn, err := replayClient.doAppend(appendCtx, pb.LogRecord{Data: cmd}, false)
 		cancel()
 
 		if i == startIndex {
@@ -1723,5 +1723,5 @@ func (s *Service) newWALRecoveryClient(
 	}
 	connectCtx, cancel := context.WithTimeoutCause(ctx, 30*time.Second, moerr.CauseLogServiceBootstrap)
 	defer cancel()
-	return newClient(connectCtx, cfg.UUID, clientCfg)
+	return newClient(connectCtx, cfg.UUID, clientCfg, preserveLease)
 }

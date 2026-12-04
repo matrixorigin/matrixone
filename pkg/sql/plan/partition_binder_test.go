@@ -39,6 +39,49 @@ func TestBuildPartitionDefs(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	previous, cancelPrevious := context.WithCancel(t.Context())
+	cancelPrevious()
+	proc.Ctx = previous
+	compiler := NewMockCompilerContext(false, proc)
+
+	for _, tc := range []struct {
+		method, clause, invalid string
+	}{
+		{"range", "values less than", "must be strictly increasing"},
+		{"list", "values in", "values must be unique across partitions"},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			current, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			compiler.SetContext(current)
+			build := func(document string) (*Plan, error) {
+				t.Helper()
+				sql := "create table t (a int) partition by " + tc.method + " (a) (partition p0 " +
+					tc.clause + " (1), partition p1 " + tc.clause +
+					" (json_length(json_extract('" + document + "', '$.n'))))"
+				stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				return BuildPlan(compiler, stmt, false, nil)
+			}
+			p, err := build(`{"n":[1,2]}`)
+			require.NoError(t, err)
+			require.Len(t, p.GetDdl().GetCreateTable().GetTableDef().GetPartition().GetPartitionDefs(), 2)
+
+			_, err = build(`{"n":[1]}`)
+			require.ErrorContains(t, err, tc.invalid)
+			require.Same(t, previous, proc.Ctx)
+
+			cancel()
+			_, err = build(`{"n":[1,2]}`)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Same(t, previous, proc.Ctx)
+		})
+	}
+}
+
 func TestConstructListExpression(t *testing.T) {
 	ctx := context.Background()
 	sql := "create table t1 (a int) partition by list columns(a) (partition p1 values in (1, 2));"
@@ -284,4 +327,53 @@ func newTestTableDef(
 		)
 	}
 	return def
+}
+
+func TestRowIDPartitionMetadataShiftsEveryColumn(t *testing.T) {
+	col := func(pos int32) *plan.Expr { return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}} }
+	for _, reverse := range []bool{false, true} {
+		direct := col(0)
+		nested := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(2)}}}}
+		args := []*plan.Expr{direct, nested}
+		if reverse {
+			args[0], args[1] = args[1], args[0]
+		}
+		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: args}}}
+		data, err := expr.Marshal()
+		require.NoError(t, err)
+		decoded, shifted, err := DecodePartitionExpressions(t.Context(), data)
+		require.NoError(t, err)
+		require.Equal(t, expr, decoded)
+		actualDirect, actualNested := shifted.GetF().Args[0], shifted.GetF().Args[1]
+		if reverse {
+			actualDirect, actualNested = actualNested, actualDirect
+		}
+		require.Equal(t, int32(1), actualDirect.GetCol().ColPos)
+		require.Equal(t, int32(1), actualNested.GetF().Args[0].GetCol().ColPos)
+		require.Equal(t, int32(3), actualNested.GetF().Args[1].GetCol().ColPos)
+	}
+	root := col(2)
+	data, err := root.Marshal()
+	require.NoError(t, err)
+	decoded, shifted, err := DecodePartitionExpressions(t.Context(), data)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), decoded.GetCol().ColPos)
+	require.Equal(t, int32(3), shifted.GetCol().ColPos)
+}
+
+func TestDecodePartitionExpressionErrors(t *testing.T) {
+	for _, wire := range [][]byte{nil, {0xff}} {
+		plain, withRowID, err := DecodePartitionExpressions(t.Context(), wire)
+		require.Error(t, err)
+		require.Nil(t, plain)
+		require.Nil(t, withRowID)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	data, err := MakePlan2Int64ConstExprWithType(1).Marshal()
+	require.NoError(t, err)
+	plain, shifted, err := DecodePartitionExpressions(ctx, data)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, plain)
+	require.Nil(t, shifted)
 }

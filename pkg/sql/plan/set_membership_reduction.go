@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"slices"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
@@ -27,29 +29,13 @@ func (builder *QueryBuilder) reduceSetMembershipJoins(rootID int32, step int) {
 	if builder.qry.Correlation != nil {
 		return
 	}
-	owners := make(map[int32]int)
+	roots := builder.qry.Steps
+	if step >= 0 && step < len(roots) && roots[step] != rootID {
+		roots = slices.Clone(roots)
+		roots[step] = rootID
+	}
+	owners := builder.nodeUseCounts(roots)
 	seen := make(map[int32]bool)
-	var count func(int32)
-	count = func(id int32) {
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		for _, child := range builder.qry.Nodes[id].Children {
-			// Count edges before deduplicating traversal: a shared Project can
-			// have a uniquely referenced JOIN that is nevertheless not ours.
-			owners[child]++
-			count(child)
-		}
-	}
-	for i, root := range builder.qry.Steps {
-		if i == step {
-			root = rootID // Earlier rewrites may have replaced this step's root.
-		}
-		owners[root]++
-		count(root)
-	}
-	clear(seen)
 	var visit func(int32)
 	visit = func(id int32) {
 		if seen[id] {
@@ -138,12 +124,7 @@ func (builder *QueryBuilder) setMembershipInputIsTotal(id int32, owners map[int3
 	}
 	seen[id] = true
 	node := builder.qry.Nodes[id]
-	if node.Limit != nil || node.Offset != nil || node.FilterIsBarrier ||
-		node.ExtraOptions != "" || node.RecursiveSink || node.RecursiveCte || node.EmitCompressedRowCount ||
-		len(node.SourceStep) != 0 || len(node.RuntimeFilterProbeList) != 0 || len(node.RuntimeFilterBuildList) != 0 ||
-		len(node.SendMsgList) != 0 || len(node.RecvMsgList) != 0 || len(node.LockTargets) != 0 ||
-		node.IndexReaderParam != nil || node.IndexSearchScan != nil || node.SampleFunc != nil ||
-		node.DedupJoinCtx != nil || node.ExternScan != nil {
+	if !SetMembershipNodeEvaluationIsTotal(node) {
 		return false
 	}
 	switch node.NodeType {
@@ -164,6 +145,29 @@ func (builder *QueryBuilder) setMembershipInputIsTotal(id int32, owners map[int3
 			return false
 		}
 	default:
+		return false
+	}
+	for _, child := range node.Children {
+		if !builder.setMembershipInputIsTotal(child, owners, seen) {
+			return false
+		}
+	}
+	return true
+}
+
+// SetMembershipNodeEvaluationIsTotal proves the local expression and
+// side-effect obligations shared by logical and remapped physical plans. The
+// caller must separately prove graph ownership and column references.
+func SetMembershipNodeEvaluationIsTotal(node *planpb.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.Limit != nil || node.Offset != nil || node.FilterIsBarrier ||
+		node.ExtraOptions != "" || node.RecursiveSink || node.RecursiveCte || node.EmitCompressedRowCount ||
+		len(node.SourceStep) != 0 || len(node.RuntimeFilterProbeList) != 0 || len(node.RuntimeFilterBuildList) != 0 ||
+		len(node.SendMsgList) != 0 || len(node.RecvMsgList) != 0 || len(node.LockTargets) != 0 ||
+		node.IndexReaderParam != nil || node.IndexSearchScan != nil || node.SampleFunc != nil ||
+		node.DedupJoinCtx != nil || node.ExternScan != nil {
 		return false
 	}
 	for _, expr := range node.ProjectList {
@@ -188,13 +192,5 @@ func (builder *QueryBuilder) setMembershipInputIsTotal(id int32, owners map[int3
 		unknown = true
 		return nil
 	})
-	if unknown {
-		return false
-	}
-	for _, child := range node.Children {
-		if !builder.setMembershipInputIsTotal(child, owners, seen) {
-			return false
-		}
-	}
-	return true
+	return !unknown
 }

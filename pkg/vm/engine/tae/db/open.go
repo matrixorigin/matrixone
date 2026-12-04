@@ -23,11 +23,12 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -43,10 +44,7 @@ const (
 )
 
 func fillRuntimeOptions(opts *options.Options) {
-	common.RuntimeOverallFlushMemCap.Store(opts.CheckpointCfg.OverallFlushMemControl)
-	if opts.MergeCfg.DisableZMBasedMerge {
-		common.RuntimeDisableZMBasedMerge.Store(true)
-	}
+	checkpoint.RuntimeOverallFlushMemCap.Store(opts.CheckpointCfg.OverallFlushMemControl)
 }
 
 func Open(
@@ -111,7 +109,8 @@ func Open(
 
 	logutil.Info(Phase_Open + "-open-wal-start")
 	if opts.WalClientFactory != nil {
-		db.Wal = wal.NewLogserviceHandle(opts.WalClientFactory, opts.MaxWALRecordSize)
+		db.Wal = wal.NewLogserviceHandleWithContext(
+			opts.WalClientFactory, opts.WalContextClientFactory, opts.MaxWALRecordSize)
 	} else {
 		db.Wal = wal.NewLocalHandle(dirname, WALDir, nil)
 	}
@@ -125,6 +124,10 @@ func Open(
 	)
 	rollbackSteps.Add("rollback open scheduler", func() error {
 		scheduler.Stop()
+		if db.Runtime != nil {
+			db.Runtime.VectorPool.Small.Close()
+			db.Runtime.VectorPool.Transient.Close()
+		}
 		return nil
 	})
 
@@ -162,31 +165,31 @@ func Open(
 }
 
 func mpoolAllocatorSubTask() {
-	v2.MemTAEDefaultAllocatorGauge.Set(float64(common.DefaultAllocator.CurrNB()))
-	v2.MemTAEDefaultHighWaterMarkGauge.Set(float64(common.DefaultAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAEDefaultAllocatorGauge.Set(float64(engine.DefaultAllocator.CurrNB()))
+	v2.MemTAEDefaultHighWaterMarkGauge.Set(float64(engine.DefaultAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEMutableAllocatorGauge.Set(float64(common.MutMemAllocator.CurrNB()))
-	v2.MemTAEMutableHighWaterMarkGauge.Set(float64(common.MutMemAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAEMutableAllocatorGauge.Set(float64(engine.MutMemAllocator.CurrNB()))
+	v2.MemTAEMutableHighWaterMarkGauge.Set(float64(engine.MutMemAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAESmallAllocatorGauge.Set(float64(common.SmallAllocator.CurrNB()))
-	v2.MemTAESmallHighWaterMarkGauge.Set(float64(common.SmallAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAESmallAllocatorGauge.Set(float64(engine.SmallAllocator.CurrNB()))
+	v2.MemTAESmallHighWaterMarkGauge.Set(float64(engine.SmallAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEVectorPoolDefaultAllocatorGauge.Set(float64(containers.GetDefaultVectorPoolALLocator().CurrNB()))
-	v2.MemTAEVectorPoolDefaultHighWaterMarkGauge.Set(float64(containers.GetDefaultVectorPoolALLocator().Stats().HighWaterMark.Load()))
+	v2.MemTAEVectorPoolDefaultAllocatorGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().CurrNB()))
+	v2.MemTAEVectorPoolDefaultHighWaterMarkGauge.Set(float64(vector.GetDefaultVectorPoolALLocator().Stats().HighWaterMark.Load()))
 
-	v2.MemTAELogtailAllocatorGauge.Set(float64(common.LogtailAllocator.CurrNB()))
-	v2.MemTAELogtailHighWaterMarkGauge.Set(float64(common.LogtailAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAELogtailAllocatorGauge.Set(float64(engine.LogtailAllocator.CurrNB()))
+	v2.MemTAELogtailHighWaterMarkGauge.Set(float64(engine.LogtailAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAECheckpointAllocatorGauge.Set(float64(common.CheckpointAllocator.CurrNB()))
-	v2.MemTAECheckpointHighWaterMarkGauge.Set(float64(common.CheckpointAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAECheckpointAllocatorGauge.Set(float64(engine.CheckpointAllocator.CurrNB()))
+	v2.MemTAECheckpointHighWaterMarkGauge.Set(float64(engine.CheckpointAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEMergeAllocatorGauge.Set(float64(common.MergeAllocator.CurrNB()))
-	v2.MemTAEMergeHighWaterMarkGauge.Set(float64(common.MergeAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAEMergeAllocatorGauge.Set(float64(engine.MergeAllocator.CurrNB()))
+	v2.MemTAEMergeHighWaterMarkGauge.Set(float64(engine.MergeAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEWorkSpaceAllocatorGauge.Set(float64(common.WorkspaceAllocator.CurrNB()))
-	v2.MemTAEWorkSpaceHighWaterMarkGauge.Set(float64(common.WorkspaceAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAEWorkSpaceAllocatorGauge.Set(float64(engine.WorkspaceAllocator.CurrNB()))
+	v2.MemTAEWorkSpaceHighWaterMarkGauge.Set(float64(engine.WorkspaceAllocator.Stats().HighWaterMark.Load()))
 
-	v2.MemTAEDebugAllocatorGauge.Set(float64(common.DebugAllocator.CurrNB()))
-	v2.MemTAEDebugHighWaterMarkGauge.Set(float64(common.DebugAllocator.Stats().HighWaterMark.Load()))
+	v2.MemTAEDebugAllocatorGauge.Set(float64(engine.DebugAllocator.CurrNB()))
+	v2.MemTAEDebugHighWaterMarkGauge.Set(float64(engine.DebugAllocator.Stats().HighWaterMark.Load()))
 
 }

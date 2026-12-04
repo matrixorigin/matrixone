@@ -15,6 +15,7 @@
 package multi_update
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -41,7 +42,7 @@ func TestInsertAffectedRowsUsesChangedRowsMarker(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
 
-	changed := vector.NewVec(types.T_bool.ToType())
+	changed := vector.NewVec(types.T_bool.ToType(), proc.Mp())
 	defer changed.Free(proc.Mp())
 	for _, value := range []bool{false, true, false, true} {
 		require.NoError(t, vector.AppendFixed(changed, value, false, proc.Mp()))
@@ -56,40 +57,62 @@ func TestInsertAffectedRowsUsesChangedRowsMarker(t *testing.T) {
 }
 
 func TestFilterODKUPhysicalRowsSeparatesLogicalCount(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	defer proc.Free()
+	for _, tc := range []struct {
+		name    string
+		changed []bool
+		rows    int
+	}{
+		{name: "mixed", changed: []bool{true, false, false}, rows: 1},
+		{name: "all no-op", changed: []bool{false, false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			mp := proc.Mp()
+			input := batch.NewWithTypes([]types.Type{
+				types.T_uint64.ToType(), types.T_bool.ToType(), types.T_text.ToType(),
+			}, mp)
+			defer input.Clean(mp)
+			payload := []byte(strings.Repeat("p", 256))
+			for row, value := range []uint64{6, 4, 0} {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], value, false, mp))
+				require.NoError(t, vector.AppendFixed(input.Vecs[1], tc.changed[row], false, mp))
+				require.NoError(t, vector.AppendBytes(input.Vecs[2], payload, false, mp))
+			}
+			input.SetRowCount(len(tc.changed))
+			input.ShuffleIDX = 2
+			occupied := mp.CurrNB()
+			weightCol, physicalCol := 0, 1
 
-	weights := vector.NewVec(types.T_uint64.ToType())
-	physical := vector.NewVec(types.T_bool.ToType())
-	defer weights.Free(proc.Mp())
-	defer physical.Free(proc.Mp())
-	for _, value := range []uint64{6, 4, 0} {
-		require.NoError(t, vector.AppendFixed(weights, value, false, proc.Mp()))
+			filtered, owned, affected, err := filterODKUPhysicalRows(proc, &MultiUpdateCtx{
+				AffectedRowsWeightCol:  &weightCol,
+				PhysicalChangedRowsCol: &physicalCol,
+			}, input)
+			require.NoError(t, err)
+			require.NotSame(t, input, filtered)
+			defer filtered.Clean(mp)
+			require.True(t, owned)
+			require.EqualValues(t, 10, affected)
+			require.Equal(t, tc.rows, filtered.RowCount())
+			require.NoError(t, filtered.CheckLength())
+			require.Equal(t, input.Types(), filtered.Types())
+			require.Equal(t, input.ShuffleIDX, filtered.ShuffleIDX)
+			if tc.rows == 0 {
+				require.Zero(t, filtered.Allocated(), "empty output must not retain copied payloads")
+				require.Equal(t, occupied, mp.CurrNB())
+			} else {
+				require.Equal(t, payload, filtered.Vecs[2].GetBytesAt(0))
+			}
+			require.Equal(t, len(tc.changed), input.RowCount(), "input is still owned by the child")
+			require.Equal(t, payload, input.Vecs[2].GetBytesAt(2))
+		})
 	}
-	for _, value := range []bool{true, false, false} {
-		require.NoError(t, vector.AppendFixed(physical, value, false, proc.Mp()))
-	}
-	input := batch.NewWithSize(2)
-	input.Vecs[0], input.Vecs[1] = weights, physical
-	input.SetRowCount(3)
-	weightCol, physicalCol := 0, 1
-
-	filtered, owned, affected, err := filterODKUPhysicalRows(proc, &MultiUpdateCtx{
-		AffectedRowsWeightCol:  &weightCol,
-		PhysicalChangedRowsCol: &physicalCol,
-	}, input)
-	require.NoError(t, err)
-	require.True(t, owned)
-	defer filtered.Clean(proc.Mp())
-	require.EqualValues(t, 10, affected)
-	require.Equal(t, 1, filtered.RowCount(), "restored/no-op rows must count logically but not be written")
 }
 
 func TestFilterODKUPhysicalRowsFastPathAndMalformedMetadata(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	weights := vector.NewVec(types.T_uint64.ToType())
-	physical := vector.NewVec(types.T_bool.ToType())
+	weights := vector.NewVec(types.T_uint64.ToType(), proc.Mp())
+	physical := vector.NewVec(types.T_bool.ToType(), proc.Mp())
 	defer weights.Free(proc.Mp())
 	defer physical.Free(proc.Mp())
 	for _, value := range []uint64{1, 2} {

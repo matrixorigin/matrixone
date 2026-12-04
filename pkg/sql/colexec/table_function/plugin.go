@@ -15,13 +15,10 @@
 package table_function
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
 
-	"github.com/buger/jsonparser"
 	extism "github.com/extism/go-sdk"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -31,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/datalink"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -134,7 +132,7 @@ func pluginPrepare(proc *process.Process, arg *TableFunction) (tvfState, error) 
 func (u *pluginState) start(tf *TableFunction, proc *process.Process, nthRow int, analyzer process.Analyzer) error {
 
 	if !u.inited {
-		u.batch = tf.createResultBatch()
+		u.batch = tf.createResultBatch(proc.Mp())
 		u.inited = true
 	}
 
@@ -201,16 +199,17 @@ func (u *pluginState) start(tf *TableFunction, proc *process.Process, nthRow int
 	cfgmap := make(map[string]string)
 
 	if cfgbytes != nil {
-		//logutil.Infof("COMMAND %s", string(cmdbytes))
-		jsonparser.ObjectEach(cfgbytes, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-
-			if dataType != jsonparser.String {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(cfgbytes, &raw); err != nil {
+			return moerr.NewInvalidInputf(proc.Ctx, "config must be a JSON object: %v", err)
+		}
+		for key, value := range raw {
+			var s string
+			if len(value) == 0 || value[0] != '"' || json.Unmarshal(value, &s) != nil {
 				return moerr.NewInternalError(proc.Ctx, "config value is not string")
 			}
-
-			cfgmap[string(key)] = string(value)
-			return nil
-		})
+			cfgmap[key] = s
+		}
 	}
 	//logutil.Infof("ARGS %v", args)
 
@@ -299,49 +298,25 @@ func (u *pluginState) start(tf *TableFunction, proc *process.Process, nthRow int
 		return nil
 	}
 
-	nitem := 0
-	var jserr error
-	jsonparser.ArrayEach(out, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-
-		if err != nil {
-			jserr = errors.Join(jserr, err)
-			return
-		}
-
+	// Output that is not a JSON array produces no rows.
+	var items []json.RawMessage
+	if json.Unmarshal(out, &items) != nil {
+		u.batch.SetRowCount(0)
+		return nil
+	}
+	for _, item := range items {
 		bj := bytejson.ByteJson{}
-		isnull := false
-		switch dataType {
-		case jsonparser.String:
-			jsdata, err := json.Marshal(string(value))
-			if err != nil {
-				jserr = errors.Join(jserr, err)
-				return
+		isnull := string(item) == "null"
+		if !isnull {
+			if err := bj.UnmarshalJSON(item); err != nil {
+				return err
 			}
-			err = bj.UnmarshalJSON(jsdata)
-			if err != nil {
-				jserr = errors.Join(jserr, err)
-				return
-			}
-		case jsonparser.Number, jsonparser.Boolean, jsonparser.Object, jsonparser.Array:
-			err = bj.UnmarshalJSON(value)
-			if err != nil {
-				jserr = errors.Join(jserr, err)
-				return
-			}
-		case jsonparser.Null:
-			isnull = true
-		default:
-			jserr = errors.Join(jserr, moerr.NewInternalErrorNoCtx("unknown json type"))
-			return
 		}
-		vector.AppendByteJson(u.batch.Vecs[0], bj, isnull, proc.Mp())
-		nitem += 1
-	})
-
-	if jserr != nil {
-		return jserr
+		if err := vector.AppendByteJson(u.batch.Vecs[0], bj, isnull, proc.Mp()); err != nil {
+			return err
+		}
 	}
 
-	u.batch.SetRowCount(nitem)
+	u.batch.SetRowCount(len(items))
 	return nil
 }

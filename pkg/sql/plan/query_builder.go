@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -25,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -46,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
@@ -89,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -222,7 +226,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                make(map[int32]*TableDef),
 		tag2NodeID:               make(map[int32]int32),
 		isPrepareStatement:       isPrepareStatement,
-		deleteNode:               make(map[uint64]int32),
+		deleteSteps:              make(map[deleteSourceKey]int32),
 		skipStats:                skipStats,
 		optimizationHistory:      make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -315,12 +319,12 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 			}
 			if expr != nil {
 				// Format the expression using FormatExpr for better readability
-				option := FormatOption{
+				option := util.FormatOption{
 					ExpandVec:       false,
 					ExpandVecMaxLen: 0,
 					MaxDepth:        7, // Limit depth to avoid overly long output
 				}
-				exprStr = FormatExpr(expr, option)
+				exprStr = util.FormatExpr(expr, option)
 			}
 		}
 		if exprStr != "" {
@@ -783,6 +787,36 @@ func setOperationPureCharCommonType(source []types.Type) (types.Type, bool) {
 	return result, true
 }
 
+// A set-operation column that combines DATE and TIME inputs must keep both
+// domains: MySQL types it as DATETIME so the time-of-day survives, while
+// coalesce-style scoring prefers DATE and silently discards it. Null-only
+// branches are already filtered out of source. Any non-temporal input keeps
+// the existing resolution, and a DATETIME or TIMESTAMP input contributes
+// only its fractional-second precision. The result carries the widest
+// fractional-second precision of the temporal inputs.
+func setOperationDateTimeCommonType(source []types.Type) (types.Type, bool) {
+	hasDate, hasTime := false, false
+	var scale int32
+	for _, typ := range source {
+		switch typ.Oid {
+		case types.T_date:
+			hasDate = true
+		case types.T_time:
+			hasTime = true
+		case types.T_datetime, types.T_timestamp:
+		default:
+			return types.Type{}, false
+		}
+		if typ.Scale > scale {
+			scale = typ.Scale
+		}
+	}
+	if !hasDate || !hasTime {
+		return types.Type{}, false
+	}
+	return types.New(types.T_datetime, scale, scale), true
+}
+
 // Fixed-width binary branches must share one padded representation before a
 // set operation compares or materializes their rows. A nonpositive width
 // denotes an unspecified bound, so it must remain unbounded rather than
@@ -805,6 +839,86 @@ func setOperationPureBinaryCommonType(source []types.Type) (types.Type, bool) {
 			result.Width = typ.Width
 		}
 	}
+	return result, true
+}
+
+// A SQL set materializes its branches in a common string domain. A raw
+// radix literal supplies bytes here, while its character-shaped type still
+// describes the literal to other expressions and protocol consumers.
+func setOperationMaterializedStringType(ctx context.Context, branches []*Expr, target Type) (Type, error) {
+	chosen, _, err := resolveExpressionCollation(ctx, "union",
+		expressionCollationCandidates(branches, expressionCollationIndexes("union", len(branches))))
+	if err != nil {
+		return Type{}, err
+	}
+	if chosen.charset != uint32(types.CharsetBinary) {
+		chosen.apply(&target)
+		applyMixedTextBinaryCollationType(&target)
+		if oid := types.T(target.Id); oid == types.T_char || oid == types.T_varchar {
+			for _, expr := range branches {
+				if types.T(expr.Typ.Id).IsMySQLString() {
+					target.Width = max(target.Width, expr.Typ.Width)
+				}
+			}
+		}
+		return target, nil
+	}
+
+	var width uint64
+	for _, expr := range branches {
+		input := makeTypeByPlan2Expr(expr)
+		if function.IsBinaryCharacterType(input) {
+			if literal := expr.GetLit(); literal != nil && !literal.Isnull && literal.Src == nil &&
+				expr.GetPreparedNumeric().GetStringDomainSource() == nil {
+				if value, ok := literal.Value.(*plan.Literal_Sval); ok {
+					width = max(width, uint64(len(value.Sval)))
+					continue
+				}
+			}
+		}
+		bound, known := function.StringResultByteBound(input)
+		if !known || bound > uint64(types.MaxVarBinaryLen) {
+			width = uint64(types.MaxVarBinaryLen) + 1
+			break
+		}
+		width = max(width, bound)
+	}
+	byteType := types.T_blob.ToType()
+	if width <= uint64(types.MaxVarBinaryLen) {
+		byteType = types.New(types.T_varbinary, int32(width), 0)
+	}
+	target = makePlan2TypeValue(&byteType)
+	chosen.apply(&target)
+	return target, nil
+}
+
+// A set operation whose value-bearing branches are all legal BIT columns keeps
+// the BIT domain. The coalesce resolver falls back to the integer domain and
+// silently drops the declared bit width, which changes LENGTH bytes and the
+// outer predicates of the materialized column. The common type keeps the
+// widest declared width: narrower branches align through the supported
+// bit->bit widening cast, and an empty typed branch still contributes its
+// static width. A width outside 1..MaxBitLen is not a declared bound this rule
+// understands, so such an input keeps the historical coalesce resolution
+// instead of being silently capped.
+func setOperationPureBitCommonType(source []types.Type) (types.Type, bool) {
+	if len(source) == 0 {
+		return types.Type{}, false
+	}
+	var maxWidth int32
+	for _, typ := range source {
+		if typ.Oid != types.T_bit {
+			return types.Type{}, false
+		}
+		if typ.Width < 1 || typ.Width > types.MaxBitLen {
+			return types.Type{}, false
+		}
+		if typ.Width > maxWidth {
+			maxWidth = typ.Width
+		}
+	}
+	result := types.T_bit.ToType()
+	result.Width = maxWidth
 	return result, true
 }
 
@@ -1591,10 +1705,14 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 
 		tag := node.BindingTags[0]
 		newTableDef := CloneTableDefForPlan(node.TableDef, false)
+		// The watch operator materializes its fixed protocol row before the
+		// surrounding SQL applies a filter or an output projection.
+		fixedWatchSchema := node.NodeType == plan.Node_FUNCTION_SCAN &&
+			node.TableDef.GetTblFunc().GetName() == moChangedTablesName
 
 		for i, col := range node.TableDef.Cols {
 			globalRef := [2]int32{tag, int32(i)}
-			if colRefCnt[globalRef] == 0 {
+			if !fixedWatchSchema && colRefCnt[globalRef] == 0 {
 				continue
 			}
 
@@ -4125,6 +4243,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			colRefCnt[autoIncrementRef]++
 			colRefCnt[autoIncrementGeneratedRef]++
 		}
+		var admissionCols []*plan.ColRef
+		if ref := node.PreInsertUkCtx.InsertAdmitted; ref != nil {
+			admissionCols = append(admissionCols, ref)
+		}
+		for _, fk := range node.PreInsertUkCtx.InsertForeignKeys {
+			for i := range fk.OfferedCols {
+				admissionCols = append(admissionCols, &fk.OfferedCols[i])
+			}
+		}
+		for _, ref := range admissionCols {
+			colRefCnt[[2]int32{ref.RelPos, ref.ColPos}]++
+		}
+
 		var pkRef [2]int32
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			pkRef = [2]int32{childTag, node.PreInsertUkCtx.PkColumn}
@@ -4147,6 +4278,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
 			return nil, err
+		}
+
+		for _, admission := range admissionCols {
+			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]--
+			if err := builder.remapSingleColRef(admission, childRemapping.globalToLocal, &remapInfo); err != nil {
+				return nil, err
+			}
 		}
 
 		for _, exprs := range node.PreInsertUkCtx.KeyDiagnosticExprs {
@@ -4355,7 +4493,7 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 		node.Children[i] = builder.removeUnnecessaryProjections(childID)
 	}
 
-	if node.NodeType != plan.Node_PROJECT {
+	if node.NodeType != plan.Node_PROJECT || node.ValuesWarningRow() != 0 {
 		return nodeID
 	}
 	if _, groupingSetExpand := DecodeGroupingSetExpandOption(node.ExtraOptions); groupingSetExpand {
@@ -4373,7 +4511,23 @@ func (builder *QueryBuilder) removeUnnecessaryProjections(nodeID int32) int32 {
 	return childNodeID
 }
 
+func (builder *QueryBuilder) appendValidationPrivilegeCarriers() {
+	if builder.qry == nil {
+		return
+	}
+	for _, carrier := range builder.validationPrivilegeCarriers {
+		if carrier == nil {
+			continue
+		}
+		carrier.NodeId = int32(len(builder.qry.Nodes))
+		carrier.ExtraOptions = validationPrivilegeCarrierExtraOptions
+		builder.qry.Nodes = append(builder.qry.Nodes, carrier)
+		builder.ctxByNode = append(builder.ctxByNode, nil)
+	}
+}
+
 func (builder *QueryBuilder) createQuery() (*Query, error) {
+	defer func() { builder.queryCreated = true }()
 	if err := builder.qry.ValidateIntegerPrecision(); err != nil {
 		return nil, err
 	}
@@ -4386,8 +4540,20 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	builder.finalizeCTEIdentity()
+	builder.addAggregateGroupingFlags()
+	if err := builder.foldGroupingFunctions(builder.groupingFlags); err != nil {
+		return nil, err
+	}
 	if builder.qry.Correlation != nil {
-		return builder.createDependentQuery()
+		query, err := builder.createDependentQuery()
+		if err != nil {
+			return nil, err
+		}
+		if err := builder.validateZeroScalarLiveNodes(); err != nil {
+			return nil, err
+		}
+		builder.appendValidationPrivilegeCarriers()
+		return query, nil
 	}
 	var err error
 	colRefBool := make(map[[2]int32]bool)
@@ -4403,6 +4569,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.optimizerHints.pushDownLimitToScan = 1
 		builder.optimizerHints.pushDownTopThroughLeftJoin = 1
 	}
+	pointBudget := uint64(maxCompositePointBytes)
 	for i, rootID := range builder.qry.Steps {
 		if err = builder.checkPlanningCanceled(); err != nil {
 			return nil, err
@@ -4412,7 +4579,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		rootID = builder.rewriteEffectlessAggToProject(rootID)
-		rootID, err = builder.optimizeFilters(rootID)
+		var points compositePointCapture
+		rootID, points, err = builder.optimizeFilters(rootID, &pointBudget)
 		if err != nil {
 			return nil, err
 		}
@@ -4438,6 +4606,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.countColRefs(rootID, colRefCnt)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
 		builder.removeUnobservedCountSorts(rootID)
+		if err = builder.distributeTextDomainInQuery(); err != nil {
+			return nil, err
+		}
 		// Safe derived aliases now expose the existing singleton proof shape.
 		if err = builder.rewriteNumericDomainFilters(rootID, plan.Node_JOIN); err != nil {
 			return nil, err
@@ -4449,6 +4620,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		// TableScan edge only after the first limit-pushdown pass. Re-run the
 		// idempotent rule so the newly streaming path can honor source demand.
 		builder.pushdownLimitToTableScan(rootID)
+		builder.attachProjectedFullTextMatches(rootID)
 		// Seed base-relation statistics so the early vector access-path builder
 		// can cost the hidden entries work before replacing the source scan.
 		ReCalcNodeStats(rootID, builder, true, false, true)
@@ -4477,6 +4649,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.pushdownTopThroughLeftJoin(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 
+		if builder.pushDownOuterCounts(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		rootID = builder.aggPushDown(rootID)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.determineJoinOrder(rootID)
@@ -4490,12 +4665,28 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		rootID = builder.applyAssociativeLaw(rootID)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
+		rootID = builder.pushDownGroupedSums(rootID)
 		// Preserve INNER-join reordering before introducing an existence boundary.
 		// Otherwise a set arm can retain fact multiplicity behind a dimension SEMI.
 		builder.reduceSetMembershipJoins(rootID, i)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.pushdownSemiAntiJoins(rootID)
 		rootID = builder.removeImpliedSemiJoins(rootID)
+		// Keep qualification as SEMI through join ordering and pushdown before
+		// carrying its grouped measure through the surviving dimension joins.
+		if builder.reuseGroupedMeasures(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
+		if builder.restrictAggregateMembership(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
+		// Compare unique filtering joins against ANTI on their original fact-key
+		// domain after the legacy existence-pushdown pass has finished.
+		if !builder.outerAntiPlanningDisabled() &&
+			(builder.optimizerHints == nil || builder.optimizerHints.joinOrdering == 0) {
+			rootID, _ = builder.applyAntiJoinPreservedSideRule(rootID)
+		}
+		builder.pruneGroupedOuterDomains(rootID)
 		if err = builder.optimizeDistinctAgg(rootID); err != nil {
 			return nil, err
 		}
@@ -4524,16 +4715,19 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.countColRefs(rootID, colRefCnt)
 		builder.prepareSpecialIndexGuards(rootID)
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyForceIndexHints(rootID, nil, colRefCnt, idxColMap)
+		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
 		if err == nil {
+			builder.qry.Steps[i] = rootID
 			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
 		}
 		builder.resetSpecialIndexGuards()
 		if err != nil {
 			return nil, err
 		}
-		compositePartBlockFilters, needsLate := builder.collectCompositePartBlockFilters(rootID, true)
+		builder.qry.Steps[i] = rootID
+		compositePartBlockFilters, needsLate := builder.collectCompositePartBlockFilters(rootID, true, nil)
 		if needsLate {
+			points.revalidate(builder)
 			builder.mergeFiltersOnCompositeKey(rootID, false)
 			builder.retainConsumedCompositePartBlockFilters(compositePartBlockFilters)
 		}
@@ -4544,6 +4738,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			sortFilterListByStats(builder.GetContext(), rootID, builder)
 			clear(colRefCnt)
 			builder.countColRefs(rootID, colRefCnt)
+			points.snapshot()
 		}
 
 		builder.generateRuntimeFilters(rootID)
@@ -4559,6 +4754,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.handleMessages(rootID)
 
 		builder.rewriteStarApproxCount(rootID)
+		if err = points.publish(builder, rootID); err != nil {
+			return nil, err
+		}
 
 		rootNode := builder.qry.Nodes[rootID]
 
@@ -4647,14 +4845,16 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	//	builder.remapSinkScanColRefs(builder.qry.Steps[i], int32(i), sinkColRef)
 	//}
 	builder.pushdownGroupingExpressions()
-	builder.hintQueryType()
-	for _, scan := range builder.windowValidationScans {
-		if scan == nil {
-			continue
+	if len(builder.userWindowNodes) > 1 {
+		for _, rootID := range builder.qry.Steps {
+			builder.fuseWindowNodes(rootID, make(map[int32]bool))
 		}
-		scan.NodeId = int32(len(builder.qry.Nodes))
-		builder.qry.Nodes = append(builder.qry.Nodes, scan)
 	}
+	builder.hintQueryType()
+	if err := builder.validateZeroScalarLiveNodes(); err != nil {
+		return nil, err
+	}
+	builder.appendValidationPrivilegeCarriers()
 	// Empty BlockFilterList can mean either a stats choice or an explicit
 	// blockFilter=2 hint. Preserve the latter in the prepared plan so physical
 	// compilation cannot backfill a block predicate for a later binding.
@@ -4664,6 +4864,15 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 				node.ExtraOptions = PreparedBlockFilterDisabledScanOption
 			}
 		}
+	}
+	if builder.optimizerHints == nil || builder.optimizerHints.runtimeFilter == 0 {
+		builder.qry.LocalRuntimeFilterDomains = LocalRuntimeFilterDomains(builder.qry, func(scan *plan.Node, column string) float64 {
+			stats := builder.getStatsInfoByTableID(scan.TableDef.TblId)
+			if stats == nil || stats.GetStats() == nil {
+				return -1
+			}
+			return stats.GetStats().NdvMap[column]
+		})
 	}
 	return builder.qry, nil
 }
@@ -4703,72 +4912,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	var selectStmts []tree.Statement
 	var unionTypes []plan.Node_NodeType
 
-	// get Union selectStmts
 	err := getUnionSelects(builder.GetContext(), stmt, &selectStmts, &unionTypes)
 	if err != nil {
 		return 0, err
-	}
-
-	if len(selectStmts) == 1 {
-		var nodeID int32
-		switch sltStmt := selectStmts[0].(type) {
-		case *tree.Select:
-			if sltClause, ok := sltStmt.Select.(*tree.SelectClause); ok {
-				sltClause.Distinct = true
-				nodeID, err = builder.bindSelect(sltStmt, ctx, isRoot)
-			} else {
-				// rewrite sltStmt to select distinct * from (sltStmt) a
-				tmpSltStmt := &tree.Select{
-					Select: &tree.SelectClause{
-						Distinct: true,
-
-						Exprs: []tree.SelectExpr{
-							{Expr: tree.StarExpr()},
-						},
-						From: &tree.From{
-							Tables: tree.TableExprs{
-								&tree.AliasedTableExpr{
-									Expr: &tree.ParenTableExpr{
-										Expr: sltStmt,
-									},
-									As: tree.AliasClause{
-										Alias: "a",
-									},
-								},
-							},
-						},
-					},
-					Limit:   astLimit,
-					OrderBy: astOrderBy,
-				}
-				nodeID, err = builder.bindSelect(tmpSltStmt, ctx, isRoot)
-			}
-
-		case *tree.SelectClause:
-			if !sltStmt.Distinct {
-				sltStmt.Distinct = true
-			}
-			nodeID, err = builder.bindSelect(&tree.Select{Select: sltStmt, Limit: astLimit, OrderBy: astOrderBy}, ctx, isRoot)
-		}
-		if err == nil {
-			// Identical UNION branches can collapse to one DISTINCT SELECT,
-			// but its SQL result still crosses a set-operation boundary.
-			var integerIDs []uint32
-			if builder.integerPrecision != nil {
-				integerIDs = make([]uint32, len(ctx.headings))
-				for i := range integerIDs {
-					integerIDs[i] = ctx.outputColumnProvenanceForProject(int32(i)).IntegerPrecisionID
-				}
-			}
-			ctx.clearOutputColumnProvenance()
-			for i, id := range integerIDs {
-				if !shareGroupingInput {
-					id = builder.integerPrecision.reference(id)
-				}
-				ctx.setOutputColumnProvenance(int32(i), OutputColumnProvenance{State: ProvenanceNone, IntegerPrecisionID: id})
-			}
-		}
-		return nodeID, err
 	}
 
 	// build selects
@@ -4899,12 +5045,16 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			var targetArgType types.Type
 			pureBinaryType, pureFixedBinary := setOperationPureBinaryCommonType(tmpArgsType)
 			mixedTextBinaryType, mixedTextBinary := function.MixedTextBinaryCommonType(tmpArgsType)
-			if pureCharType, ok := setOperationPureCharCommonType(tmpArgsType); ok {
+			if temporalType, ok := setOperationDateTimeCommonType(tmpArgsType); ok {
+				targetArgType = temporalType
+			} else if pureCharType, ok := setOperationPureCharCommonType(tmpArgsType); ok {
 				targetArgType = pureCharType
 			} else if pureFixedBinary {
 				targetArgType = pureBinaryType
 			} else if mixedTextBinary {
 				targetArgType = mixedTextBinaryType
+			} else if pureBitType, ok := setOperationPureBitCommonType(tmpArgsType); ok {
+				targetArgType = pureBitType
 			} else {
 				fGet, err := function.GetFunctionByName(builder.GetContext(), "coalesce", tmpArgsType)
 				if err != nil {
@@ -5019,10 +5169,25 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			for i, id := range nodes {
 				branchExprs[i] = builder.qry.Nodes[id].ProjectList[columnIdx]
 			}
-			if err := setExpressionCollation(builder.GetContext(), "union", branchExprs, &targetType); err != nil {
+			materialize := !shareGroupingInput && groupingOrderResolve == nil &&
+				types.T(targetType.Id).IsMySQLString() && slices.ContainsFunc(tmpArgsType, function.IsBinaryCharacterType)
+			if materialize {
+				valueBranches := branchExprs[:0]
+				for i, expr := range branchExprs {
+					if argsType[i].Oid != types.T_any && !setBranchPureNull[i][columnIdx] {
+						valueBranches = append(valueBranches, expr)
+					}
+				}
+				targetType, err = setOperationMaterializedStringType(builder.GetContext(), valueBranches, targetType)
+				if err != nil {
+					return 0, err
+				}
+			} else if err := setExpressionCollation(builder.GetContext(), "union", branchExprs, &targetType); err != nil {
 				return 0, err
 			}
-			if mixedTextBinary {
+			if materialize && targetType.Charset == uint32(types.CharsetBinary) {
+				setOperationKeyRequired[columnIdx] = false
+			} else if mixedTextBinary || materialize {
 				applyMixedTextBinaryCollationType(&targetType)
 				if types.T(targetType.Id) == types.T_varchar || types.T(targetType.Id) == types.T_text {
 					for _, typ := range tmpArgsType {
@@ -5034,6 +5199,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					}
 				}
 			}
+
 			targetArgType = makeTypeByPlan2Type(targetType)
 
 			preparedDeferredColumn := false
@@ -5052,17 +5218,22 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					(argsType[idx].IsMediumInt() || targetArgType.IsMediumInt()) &&
 					argsType[idx].Scale == targetArgType.Scale &&
 					argsType[idx].Width != targetArgType.Width
+				node := builder.qry.Nodes[tmpID]
 				if !needsCast && sameMediumIntStorageWidth {
-					// MEDIUMINT and INT share the same physical int32/uint32
-					// vector. Widen the branch metadata without adding a per-row
-					// conversion or mutating an expression shared by another node.
-					projected := builder.qry.Nodes[tmpID].ProjectList[columnIdx]
-					widened := *projected
-					widened.Typ.Width = targetArgType.Width
-					builder.qry.Nodes[tmpID].ProjectList[columnIdx] = &widened
+					projected := node.ProjectList[columnIdx]
+					if projected.GetCorr() != nil {
+						// Keep the capture's declared type on the leaf. Only the
+						// branch result has the set operation's common width.
+						needsCast = true
+					} else {
+						// MEDIUMINT and INT share a physical vector type. Widen
+						// the branch metadata without a per-row conversion.
+						widened := *projected
+						widened.Typ.Width = targetArgType.Width
+						node.ProjectList[columnIdx] = &widened
+					}
 				}
 				if needsCast {
-					node := builder.qry.Nodes[tmpID]
 					source := node.ProjectList[columnIdx]
 					if argsType[idx].Oid == types.T_any || setBranchPureNull[idx][columnIdx] {
 						node.ProjectList[columnIdx].Typ = targetType
@@ -5327,7 +5498,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		// semantic keys so duplicate output aliases retain normal ORDER BY
 		// first-match/ambiguity behavior above the grouping-set UNION.
 		ctx.projectSemanticKeys = make([]string, resultLen)
-		for _, field := range subCtxList[0].projectByAst {
+		first := subCtxList[0]
+		ctx.sampledProjectFields = first.sampleFunc.hasSampleFunc || first.sampledProjectFields
+		for _, field := range first.projectByAst {
 			if field.pos < 0 || int(field.pos) >= resultLen {
 				continue
 			}
@@ -5508,6 +5681,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// their hidden grouping sort keys in this initial PROJECT.
 	if distinct {
 		ctx.projects = ctx.projects[:resultLen]
+	}
+	if astRankOption != nil {
+		notNull, err := builder.vectorNotNullFilters(ctx, orderBys, true, false)
+		if err != nil {
+			return 0, err
+		}
+		if len(notNull) > 0 {
+			lastNodeID = builder.appendWhereNode(ctx, lastNodeID, notNull, false)
+		}
 	}
 	projectList := ctx.projects
 	lastNodeID = builder.appendNode(&plan.Node{
@@ -6199,15 +6381,15 @@ func (builder *QueryBuilder) bindCte(
 	var left *tree.SelectStatement
 	var stmts []tree.SelectStatement
 	var distinct bool
-	left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
-	if err != nil {
-		return 0, err
+	if cteRef.declaredRecursive {
+		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	isR := len(stmts) > 0
 
-	if isR && !cteRef.isRecursive {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "not declare RECURSIVE: '%v'", tree.String(stmt, dialect.MYSQL))
-	} else if !isR {
+	if !isR {
 		nodeID, err = builder.bindNoRecursiveCte(ctx, s, cteRef, table)
 		if err != nil {
 			return 0, err
@@ -6257,19 +6439,19 @@ func (builder *QueryBuilder) bindCte(
 // normal binding and optional numeric probes. The parser owns case normalization.
 func cteReferences(with *tree.With) (map[string]*CTERef, string) {
 	refs := make(map[string]*CTERef, len(with.CTEs))
-	later := make([]string, 0, len(with.CTEs))
 	for i := len(with.CTEs) - 1; i >= 0; i-- {
 		cte := with.CTEs[i]
 		name := string(cte.Name.Alias)
 		if refs[name] != nil {
 			return nil, name
 		}
-		masked := make(map[string]bool, len(later))
-		for _, name := range later {
-			masked[name] = true
+		refs[name] = &CTERef{
+			declaredRecursive: with.IsRecursive,
+			isRecursive:       with.IsRecursive,
+			ast:               cte,
+			blockByName:       refs,
+			position:          i,
 		}
-		refs[name] = &CTERef{ast: cte, isRecursive: with.IsRecursive, maskedCTEs: masked}
-		later = append(later, name)
 	}
 	return refs, ""
 }
@@ -6295,8 +6477,11 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.integerPrecisionTransparentBoundary = true
 	}
 	defer func() {
-		if err == nil && isRoot && builder.integerPrecision != nil {
-			builder.captureIntegerPrecisionOutputs(ctx)
+		if err == nil && isRoot {
+			builder.captureEnumSetResultTypes(ctx)
+			if builder.integerPrecision != nil {
+				builder.captureIntegerPrecisionOutputs(ctx)
+			}
 		}
 	}()
 
@@ -6741,6 +6926,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
+		if len(ctx.times) == 0 {
+			var notNull []*plan.Expr
+			if notNull, err = builder.vectorNotNullFilters(ctx, boundOrderBys, astRankOption != nil,
+				astLimit != nil && astLimit.Count != nil); err != nil {
+				return
+			}
+			if len(notNull) > 0 {
+				nodeID = builder.appendWhereNode(ctx, nodeID, notNull, false)
+			}
+		}
 	}
 	if astTimeWindow != nil && astTimeWindow.Fill != nil {
 		fillMode := astTimeWindow.Fill.Mode
@@ -6806,6 +7001,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		lockNode = nil
 	}
 
+	if err = builder.finalizeGroupedBitCountRow(ctx, boundHavingList, boundOrderBys, fillVals, fillCols, boundTimeWindowOrderBy); err != nil {
+		return
+	}
+
 	var preWindowHavingList []*plan.Expr
 	var postTimeWindowHavingList []*plan.Expr
 	if len(boundHavingList) > 0 && len(ctx.windows) > 0 && len(ctx.times) == 0 {
@@ -6850,7 +7049,13 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 			// For MySQL compatibility, wrap bare ColRefs in any_value()
 			for i, proj := range ctx.projects {
+				field := enumSetResultTypeFromProvenance(ctx.outputColumnProvenanceForProject(int32(i)))
 				ctx.projects[i] = builder.wrapBareColRefsInAnyValue(proj, ctx)
+				if field != nil {
+					provenance := ctx.outputColumnProvenanceForProject(int32(i))
+					provenance.EnumSetResultType = field
+					ctx.setOutputColumnProvenance(int32(i), provenance)
+				}
 			}
 			// Window functions run above AGG, so their raw argument, partition,
 			// and ordering expressions must be materialized by the aggregate
@@ -7638,7 +7843,7 @@ func numericPhysicalTableVisibleCols(builder *QueryBuilder, source numericProjec
 			return nil
 		}
 	}
-	_, tableDef, err := builder.compCtx.Resolve(schema, source.sourceName, ctx.snapshot)
+	_, tableDef, err := builder.compCtx.Resolve(schema, source.sourceName, ctx.snapshot, nil)
 	if err != nil || tableDef == nil {
 		return nil
 	}
@@ -8577,10 +8782,15 @@ func rollupWindowOutputAliasWithProvenance(selectExpr tree.SelectExpr) (*tree.CS
 		expr = parenExpr.Expr
 	}
 	if heading, ok := tree.NameConstHeading(expr); ok {
-		return tree.NewCStr(heading, 1), headingProvenance{}
+		return tree.NewCStr(legalUTF8GeneratedHeading(heading), 1), headingProvenance{}
 	}
 	heading, provenance := formatSelectExpressionHeading(expr)
-	return tree.NewCStr(heading, 1), provenance
+	// This alias is the rewrite-GENERATED output heading: the rewritten outer
+	// SELECT consumes it through the genuine-alias branch, which copies
+	// As.Origin verbatim and bypasses the general generated-heading sanitizer.
+	// Enforce the wire contract here, at the real producer of the generated
+	// name; explicit user aliases and catalog column names above stay intact.
+	return tree.NewCStr(legalUTF8GeneratedHeading(heading), 1), provenance
 }
 
 func rollupWindowBareColumnName(expr tree.Expr) (string, bool) {
@@ -11853,6 +12063,7 @@ func (builder *QueryBuilder) appendAggNode(
 	if ctx.sortRollup {
 		extraOptions = EncodeSortRollupOption()
 	}
+	builder.recordGroupingFlags(ctx.groupTag, len(groupBy), groupingFlag, ctx.sortRollup)
 	nodeID = builder.appendNode(&plan.Node{
 		NodeType:       plan.Node_AGG,
 		Children:       []int32{nodeID},
@@ -12136,7 +12347,13 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx); err != nil {
+		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
+			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
+				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
+		} else {
+			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
+		}
+		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -12558,7 +12775,8 @@ func appendSelectListWithGroupingOrder(
 					provenance := ctx.generatedHeadingProvenance[int32(exprIdx)]
 					ctx.appendHeading(selectExpr.As.Origin(), provenance)
 				} else {
-					ctx.appendHeading(expr.ColNameOrigin(), headingProvenance{})
+					heading, provenance := implicitSelectHeading(expr)
+					ctx.appendHeading(heading, provenance)
 				}
 
 				newExpr, err := qualifyExpr(expr)
@@ -12583,7 +12801,8 @@ func appendSelectListWithGroupingOrder(
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
 				ctx.appendHeading(selectExpr.As.Origin(), headingProvenance{})
 			} else {
-				ctx.appendHeading(tree.String(expr, dialect.MYSQL), headingProvenance{})
+				heading, provenance := implicitSelectHeading(expr)
+				ctx.appendHeading(heading, provenance)
 			}
 
 			selectList = append(selectList, tree.SelectExpr{
@@ -12595,18 +12814,14 @@ func appendSelectListWithGroupingOrder(
 				provenance := ctx.generatedHeadingProvenance[int32(exprIdx)]
 				ctx.appendHeading(selectExpr.As.Origin(), provenance)
 			} else {
+				heading, provenance := implicitSelectHeading(expr)
+				ctx.appendHeading(heading, provenance)
 				for {
-					if parenExpr, ok := expr.(*tree.ParenExpr); ok {
-						expr = parenExpr.Expr
-					} else {
+					paren, ok := expr.(*tree.ParenExpr)
+					if !ok {
 						break
 					}
-				}
-				if heading, ok := tree.NameConstHeading(expr); ok {
-					ctx.appendHeading(heading, headingProvenance{})
-				} else {
-					heading, provenance := formatSelectExpressionHeading(expr)
-					ctx.appendHeading(heading, provenance)
+					expr = paren.Expr
 				}
 			}
 
@@ -12728,6 +12943,43 @@ func qualifyGroupingSetHiddenOrderExpr(
 	orderCtx := *ctx
 	orderCtx.aliasMap = aliasMap
 	return orderCtx.qualifyColumnNames(qualified, AliasAfterColumn)
+}
+
+// legalUTF8GeneratedHeading enforces the wire contract for GENERATED select
+// headings only: a driver-facing column name must be legal UTF-8. The source
+// text of an unaliased expression can carry raw literal bytes (e.g. a _binary
+// literal), so the derived name gets invalid sequences replaced. Aliases and
+// catalog names are appended by other sites and are intentionally untouched.
+// SelectOutputColumnName returns the derived-table binding name for one
+// select expression. Star expansion requires the source schema.
+func SelectOutputColumnName(expr tree.SelectExpr) string {
+	if expr.As != nil && !expr.As.Empty() {
+		return strings.ToLower(expr.As.Origin())
+	}
+	heading, _ := implicitSelectHeading(expr.Expr)
+	return strings.ToLower(heading)
+}
+
+func implicitSelectHeading(expr tree.Expr) (string, headingProvenance) {
+	switch value := expr.(type) {
+	case *tree.UnresolvedName:
+		return value.ColNameOrigin(), headingProvenance{}
+	case *tree.NumVal:
+		return legalUTF8GeneratedHeading(tree.String(value, dialect.MYSQL)), headingProvenance{}
+	default:
+		if heading, ok := tree.NameConstHeading(expr); ok {
+			return legalUTF8GeneratedHeading(heading), headingProvenance{}
+		}
+		heading, provenance := formatSelectExpressionHeading(expr)
+		return legalUTF8GeneratedHeading(heading), provenance
+	}
+}
+
+func legalUTF8GeneratedHeading(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "�")
 }
 
 // DATE_FORMAT and TIME_FORMAT patterns are case-sensitive SQL string literals.
@@ -13124,6 +13376,9 @@ func (builder *QueryBuilder) bindView(
 		viewStmt.ColNames = alterstmt.ColNames
 		viewStmt.AsSource = alterstmt.AsSource
 	}
+	if err = protectHistoricalTableListing(builder.GetContext(), schema, table, viewData.Stmt, snapshot, viewStmt.AsSource); err != nil {
+		return 0, err
+	}
 
 	if state, _ := builder.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation); state != nil {
 		if err = rejectViewSchemaUnstableStar(state.request, viewStmt.AsSource); err != nil {
@@ -13233,8 +13488,9 @@ func (builder *QueryBuilder) bindView(
 		builder.isForUpdate = savedIsForUpdate
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
+	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
-		previousWarningContext, JSONMergeWarningStoredView))
+		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)
 
 	if capture, ok := builder.compCtx.(viewDependencyScope); ok {
@@ -13715,15 +13971,24 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			break
 		}
 
-		if len(schema) == 0 && ctx.bindingNonRecurCte() && table == ctx.cteName {
-			return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
-		} else if len(schema) == 0 {
+		if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
-				if ctx.cteInBinding(table) {
-					if ctx.bindingNonRecurCte() {
-						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
+				// The reference resolved to the very declaration that is being
+				// bound as the initial statement of a recursive CTE. Re-entering
+				// bindCte would rebind the same anchor before the declaration is
+				// published and recurse without bound, so reject the reference:
+				// an anchor that references its own recursion has no
+				// non-recursive seed member.
+				if ctx.initStmtInBinding(cteRef) {
+					return 0, "", moerr.NewParseErrorf(builder.GetContext(),
+						"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
+				}
+				if cteRef.declaredRecursive && ctx.bindingNonRecurCte() && ctx.cteInBinding(table, cteRef) {
+					if ctx.cteState.cte == cteRef {
+						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
 					}
+					return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 				}
 				// An outer recursive CTE can remain active while a nested recursive
 				// CTE replaces the current state. Find the state that owns this
@@ -13770,8 +14035,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				sqlDatabase = schema
 			}
 			lower := builder.compCtx.GetLowerCaseTableNames()
-			key := tree.NewCStr(schema, lower).Compare() + "." + tree.NewCStr(table, lower).Compare()
-			if chain, ok := ctx.remapOption.Rewrites[key]; ok && len(chain) > 0 {
+			key := rewriteTableKey(schema, table, lower)
+			if chain := ctx.remapOption.Rewrites[key]; len(chain) > 0 {
+				builder.qry.HasTableRewrite = true
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
 				// layer's body resolves to the next inner layer (the chain minus
@@ -13854,10 +14120,12 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 		}
 
-		// Published View SQL keeps its creation namespace. Only its implicit
-		// source lookup uses the subscriber name for catalog routing.
+		// Published View SQL keeps its creation namespace. Both qualified and
+		// implicit references to that source use the subscriber alias for the
+		// database probe; resolving a publisher spelling in the subscriber's
+		// catalog would incorrectly require a same-named local database.
 		catalogDatabase := schema
-		if tbl.SchemaName == "" && len(ctx.viewPath) > 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
+		if len(ctx.viewPath) > 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
 			view := ctx.viewPath[len(ctx.viewPath)-1]
 			if view.SubscriptionName != "" {
 				if sub := builder.compCtx.GetQueryingSubscription(); sub != nil &&
@@ -13884,8 +14152,20 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// Preserve the existing probe; full resolution below owns error handling.
 		_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
 
-		// TODO
-		obj, tableDef, err := builder.compCtx.Resolve(catalogDatabase, table, snapshot)
+		// SHOW sources retain their exact AST-bound authorization route.
+		parent := showIndexGeneratedSource(builder.GetContext(), tbl)
+		var obj *ObjectRef
+		var tableDef *TableDef
+		var borrow *BorrowedTable
+		if parent != nil {
+			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
+		} else if resolver := builder.borrowingCompiler(); resolver != nil {
+			var resolved TableResolution
+			obj, tableDef, err = resolveIndexMaintenanceSource(resolver, tbl, catalogDatabase, table, snapshot, &resolved)
+			borrow = resolved.Borrow
+		} else {
+			obj, tableDef, err = resolveIndexMaintenanceSource(builder.compCtx, tbl, catalogDatabase, table, snapshot, nil)
+		}
 		if err != nil {
 			return 0, "", err
 		}
@@ -13917,6 +14197,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// Compiler contexts return immutable catalog metadata. Own the planner
 		// shell and column slice, which are replaced locally, without copying the
 		// immutable column definitions, indexes, constraints, or expressions.
+		fullTableDef := tableDef
 		tableDef = CloneTableDefForPlan(tableDef, true)
 		tableDef.Name2ColIndex = map[string]int32{}
 		var tbColToDataCol map[string]int32 = make(map[string]int32, 0)
@@ -14189,11 +14470,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			NodeType:     nodeType,
 			Stats:        nil,
 			ObjRef:       obj,
+			ParentObjRef: DeepCopyObjectRef(parent),
 			TableDef:     tableDef,
 			ExternScan:   externScan,
 			BindingTags:  []int32{builder.genNewBindTag()},
 			ScanSnapshot: snapshot,
 		}, ctx)
+		builder.rememberScanBorrow(nodeID, obj, fullTableDef, borrow)
 
 		node := builder.qry.Nodes[nodeID]
 		if node.TableDef != nil {
@@ -14227,6 +14510,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return
 		}
 		nodeID, err = builder.buildTableFunction(tbl, ctx, tableInput)
+		if err == nil && tbl.Id() == moChangedTablesName {
+			err = builder.addBinding(nodeID, tree.AliasClause{Alias: moChangedTablesName}, ctx, sqlDatabase)
+		}
 		return
 
 	case *tree.ParenTableExpr:
@@ -14238,7 +14524,18 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, "", moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
 		targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, string(tbl.As.Alias))]
-		if derivedSelect != nil && len(targets) > 0 {
+		writePolicy := builder.dmlRewriteTarget(tbl.Expr)
+		if writePolicy != nil {
+			// Resolve the physical write target once. Its policy is applied to
+			// that scan below, after ordinary source admission and binding.
+			rewrite := ctx.remapOption
+			ctx.remapOption = nil
+			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
+			ctx.remapOption = rewrite
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
+			// Build the scan directly so only the explicit alias is bound.
+			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
+		} else if derivedSelect != nil && len(targets) > 0 {
 			subCtx := NewBindContext(builder, ctx)
 			subCtx.numericProjectionTypes = targets
 			savedIsForUpdate := builder.isForUpdate
@@ -14346,6 +14643,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", err
 				}
 			}
+		}
+		if writePolicy != nil {
+			nodeID, err = builder.applyDMLTargetRewrite(nodeID, midNode, ctx, writePolicy)
 		}
 		return
 	case *tree.StatementSource:
@@ -14624,6 +14924,8 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		}
 	}
 
+	binding.caseInsensitiveTable = alias.Alias == "" && slices.Contains(mysql.CaseInsensitiveDbs, sqlDatabase)
+
 	if bindingToReplace != nil {
 		ctx.replaceBinding(bindingToReplace, binding)
 	} else {
@@ -14647,6 +14949,41 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 	return nil
 }
 
+// naturalJoinUsingColumns follows the operands' visible schemas, not their
+// underlying bindings: a nested USING/NATURAL join has already merged and
+// reordered its common columns. RIGHT JOIN treats its preserved operand first.
+func (builder *QueryBuilder) naturalJoinUsingColumns(left, right *BindContext, joinType plan.Node_JoinType) ([]string, error) {
+	accountID, err := builder.compCtx.GetAccountId()
+	if err != nil {
+		return nil, err
+	}
+	first, second := left, right
+	if joinType == plan.Node_RIGHT {
+		first, second = right, left
+	}
+	_, firstCols, _, err := first.unfoldStar(builder.GetContext(), "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	_, secondCols, _, err := second.unfoldStar(builder.GetContext(), "", accountID == catalog.System_Account)
+	if err != nil {
+		return nil, err
+	}
+	common := make(map[string]struct{}, len(secondCols))
+	for _, col := range secondCols {
+		common[strings.ToLower(col)] = struct{}{}
+	}
+	usingCols := make([]string, 0, min(len(firstCols), len(secondCols)))
+	for _, col := range firstCols {
+		col = strings.ToLower(col)
+		if _, ok := common[col]; ok {
+			usingCols = append(usingCols, col)
+			delete(common, col)
+		}
+	}
+	return usingCols, nil
+}
+
 func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindContext) (int32, error) {
 	joinType := plan.Node_INNER
 
@@ -14657,6 +14994,12 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		joinType = plan.Node_L2
 		if len(tbl.Option) == 0 {
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "CENTROIDX without optype")
+		}
+		// the index the option names is written by the operator, which only internal SQL may ask
+		if opt, err := tree.ParseCentroidxOption(tbl.Option); err != nil || opt.Config != "" {
+			if !defines.IsInternalExecutor(builder.GetContext()) {
+				return 0, moerr.NewNotSupported(builder.GetContext(), "CENTROIDX with index parameters")
+			}
 		}
 	case tree.JOIN_TYPE_LEFT, tree.JOIN_TYPE_NATURAL_LEFT:
 		joinType = plan.Node_LEFT
@@ -14687,7 +15030,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 		scope.context = leftCtx
 	}
 
-	if _, ok := tbl.Right.(*tree.TableFunction); ok {
+	if tf, ok := tbl.Right.(*tree.TableFunction); ok && tf.Id() != moChangedTablesName {
 		return 0, moerr.NewSyntaxError(builder.GetContext(), "Every table function must have an alias")
 	}
 	rightChildID, _, err := builder.buildTable(tbl.Right, rightCtx, &tableFunctionInput{
@@ -14736,24 +15079,16 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				}
 			default:
 				if tbl.JoinType == tree.JOIN_TYPE_NATURAL {
-					leftCols := make(map[string]bool)
-					for _, binding := range leftCtx.bindings {
-						for i, col := range binding.cols {
-							if !binding.colIsHidden[i] {
-								leftCols[col] = true
-							}
-						}
+					usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
+					if err != nil {
+						return 0, err
 					}
-					for _, binding := range rightCtx.bindings {
-						for i, col := range binding.cols {
-							if !binding.colIsHidden[i] && leftCols[col] {
-								filter, err := ctx.addUsingCol(col, joinType, leftCtx, rightCtx)
-								if err != nil {
-									return 0, err
-								}
-								filters = append(filters, filter)
-							}
+					for _, col := range usingCols {
+						filter, err := ctx.addUsingCol(col, joinType, leftCtx, rightCtx)
+						if err != nil {
+							return 0, err
 						}
+						filters = append(filters, filter)
 					}
 				}
 			}
@@ -14902,23 +15237,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "ASOF JOIN requires an ON clause")
 		}
 		if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_RIGHT || tbl.JoinType == tree.JOIN_TYPE_NATURAL_FULL {
-			leftCols := make(map[string]bool)
-			for _, binding := range leftCtx.bindings {
-				for i, col := range binding.cols {
-					if binding.colIsHidden[i] {
-						continue
-					}
-					leftCols[col] = true
-				}
-			}
-
-			var usingCols []string
-			for _, binding := range rightCtx.bindings {
-				for _, col := range binding.cols {
-					if leftCols[col] {
-						usingCols = append(usingCols, col)
-					}
-				}
+			usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
+			if err != nil {
+				return 0, err
 			}
 
 			for _, col := range usingCols {
@@ -14968,6 +15289,9 @@ func (builder *QueryBuilder) buildApplyTable(tbl *tree.ApplyTableExpr, ctx *Bind
 	})
 	if err != nil {
 		return 0, err
+	}
+	if builder.qry.Nodes[rightChildID].GetTableDef().GetTblFunc().GetName() == moChangedTablesName {
+		return 0, moerr.NewNotSupported(builder.GetContext(), "mo_changed_tables must run as an independent table function")
 	}
 
 	err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx)
@@ -15071,6 +15395,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildMetaScan(tbl, ctx, exprs, nil)
 		case "current_account":
 			nodeId, err = builder.buildCurrentAccount(tbl, ctx, exprs, nil)
+		case moChangedTablesName:
+			nodeId, err = builder.buildMoChangedTables(ctx, exprs)
 		case "change_watermark":
 			nodeId, err = builder.buildChangeWatermark(tbl, ctx, exprs, nil)
 		case "table_changes":
@@ -15113,6 +15439,8 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildSqlTvf(tbl, ctx, exprs, nil)
 		case "table_stats":
 			nodeId = builder.buildTableStats(tbl, ctx, exprs, nil)
+		case "mo_index_stats":
+			nodeId, err = builder.buildIndexStats(tbl, ctx, exprs)
 		case "load_file_chunks":
 			nodeId = builder.buildLoadFileChunks(tbl, ctx, exprs, nil)
 		case indexFileChunksFuncName:
@@ -15469,7 +15797,7 @@ func (builder *QueryBuilder) applyIcebergRefToScan(scan *plan.IcebergScan, ref *
 
 	switch ref.Type {
 	case tree.IcebergRefSnapshot:
-		snapshotID, err := parseIcebergSnapshotID(builder.GetContext(), ref.Snapshot)
+		snapshotID, err := ParseIcebergSnapshotID(builder.GetContext(), ref.Snapshot)
 		if err != nil {
 			return err
 		}
@@ -15492,7 +15820,8 @@ func (builder *QueryBuilder) applyIcebergRefToScan(scan *plan.IcebergScan, ref *
 	return nil
 }
 
-func parseIcebergSnapshotID(ctx context.Context, expr tree.Expr) (int64, error) {
+// ParseIcebergSnapshotID converts an Iceberg snapshot literal to its catalog ID.
+func ParseIcebergSnapshotID(ctx context.Context, expr tree.Expr) (int64, error) {
 	raw, err := icebergRefLiteralText(ctx, expr, "snapshot")
 	if err != nil {
 		return 0, err
@@ -15505,24 +15834,44 @@ func parseIcebergSnapshotID(ctx context.Context, expr tree.Expr) (int64, error) 
 }
 
 func (builder *QueryBuilder) parseIcebergTimestampAsOfMS(expr tree.Expr) (int64, error) {
-	raw, err := icebergRefLiteralText(builder.GetContext(), expr, "timestamp")
+	ctx := builder.GetContext()
+	datetime, raw, err := parseIcebergTimestampDatetime(ctx, expr)
 	if err != nil {
 		return 0, err
 	}
-
 	loc := time.UTC
 	if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
 		loc = proc.GetSessionInfo().TimeZone
 	}
-	ts, err := types.ParseTimestamp(loc, raw, 6)
-	if err != nil {
-		return 0, moerr.NewInvalidInputf(builder.GetContext(), "invalid FOR ICEBERG TIMESTAMP AS OF value: %s", raw)
-	}
-	epochMicros := int64(ts) - int64(types.UnixToTimestamp(0))
+	epochMicros := int64(datetime.ToTimestamp(loc)) - int64(types.UnixToTimestamp(0))
 	if epochMicros < 0 {
-		return 0, moerr.NewInvalidInputf(builder.GetContext(), "FOR ICEBERG TIMESTAMP AS OF must be at or after Unix epoch: %s", raw)
+		return 0, moerr.NewInvalidInputf(ctx, "FOR ICEBERG TIMESTAMP AS OF must be at or after Unix epoch: %s", raw)
 	}
 	return epochMicros / 1000, nil
+}
+
+// SameIcebergTimestampMillis compares selectors that produce the same instant
+// at scan precision in any session time zone. Zone offsets and DST gap
+// adjustments are in whole seconds and preserve the fractional second.
+func SameIcebergTimestampMillis(ctx context.Context, left, right tree.Expr) bool {
+	a, _, err := parseIcebergTimestampDatetime(ctx, left)
+	if err != nil {
+		return false
+	}
+	b, _, err := parseIcebergTimestampDatetime(ctx, right)
+	return err == nil && a != types.ZeroDatetime && b != types.ZeroDatetime && int64(a)/1000 == int64(b)/1000
+}
+
+func parseIcebergTimestampDatetime(ctx context.Context, expr tree.Expr) (types.Datetime, string, error) {
+	raw, err := icebergRefLiteralText(ctx, expr, "timestamp")
+	if err != nil {
+		return 0, "", err
+	}
+	datetime, err := types.ParseDatetime(raw, 6)
+	if err != nil {
+		return 0, "", moerr.NewInvalidInputf(ctx, "invalid FOR ICEBERG TIMESTAMP AS OF value: %s", raw)
+	}
+	return datetime, raw, nil
 }
 
 func icebergRefLiteralText(ctx context.Context, expr tree.Expr, kind string) (string, error) {

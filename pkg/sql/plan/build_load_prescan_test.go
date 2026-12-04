@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +28,7 @@ import (
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -250,7 +250,7 @@ func TestLoadCommentIgnorePlanEntries(t *testing.T) {
 			if legacy {
 				result, err = buildLoad(load, ctx, false)
 			} else {
-				result, err = BuildPlan(ctx, stmt, false)
+				result, err = BuildPlan(ctx, stmt, false, nil)
 			}
 			require.NoError(t, err)
 			var scan *planpb.Node
@@ -369,7 +369,9 @@ func TestPrepareLoadScanPrescanAndFailure(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, tc.wantOffset, offset)
-				require.Nil(t, param.Tail.ColumnList)
+				// prepareLoadScan serializes from a copy: the retained AST keeps
+				// the consumed column list for a PREPARE replan.
+				require.Len(t, param.Tail.ColumnList, 1)
 				require.NotEqual(t, "unchanged", table.Createsql)
 			}
 			for _, r := range fs.readers {

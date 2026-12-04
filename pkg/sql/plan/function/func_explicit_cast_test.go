@@ -155,7 +155,7 @@ func TestExplicitCastLexicalIntegerDiagnostics(t *testing.T) {
 				NewFunctionTestInput(types.T_varchar.ToType(), []string{"x"}, nil),
 				NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil),
 			}, NewFunctionTestResult(tc.target, false, want, nil), NewExplicitCast)
-			fc.parameters[0].SetIsBin(true)
+			fc.result.SetArgumentIsBin([]bool{true})
 			ok, info := fc.RunAndFree()
 			require.True(t, ok, info)
 			require.Empty(t, sink.warnings)
@@ -189,10 +189,9 @@ func TestExplicitCastLexicalDecimalDiagnostics(t *testing.T) {
 				proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return sqlMode, nil })
 				target := types.New(oid, tc.width, tc.scale)
 				fc := NewFunctionTestCase(proc, []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "", "  ", "123tail", "42", "x9", "bad"}, []bool{false, false, false, false, false, true, false}),
+					NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "", "  ", "123tail", "42", "x9", "bad"}, []bool{false, false, false, false, false, true, true}),
 					NewFunctionTestInput(target, emptyCastTargetValues(target), nil),
-				}, NewFunctionTestResult(target, false, nil, nil), NewExplicitCast).
-					WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, true, true, false}})
+				}, NewFunctionTestResult(target, false, nil, nil), NewExplicitCast)
 				t.Cleanup(fc.Free)
 				got, err := fc.DebugRun()
 				require.NoError(t, err)
@@ -200,7 +199,7 @@ func TestExplicitCastLexicalDecimalDiagnostics(t *testing.T) {
 					require.Equal(t, want, explicitCastDecimalTestValue(got, row))
 				}
 				require.True(t, got.IsNull(5), "NULL input must stay NULL without a warning")
-				require.True(t, got.IsNull(6), "masked row must not be evaluated")
+				require.True(t, got.IsNull(6))
 				require.Equal(t, []numericWarning{
 					{1292, "Truncated incorrect DECIMAL value: 'abc'"},
 					{1292, "Truncated incorrect DECIMAL value: ''"},
@@ -294,9 +293,9 @@ func TestExplicitCastNumericDecimalRangeDiagnostics(t *testing.T) {
 			input   FunctionTestInput
 			control string
 		}{
-			{"integer", NewFunctionTestInput(types.T_int64.ToType(), []int64{1000, 999, -1000, 1000, 1000}, []bool{false, false, false, true, false}), "999.00"},
-			{"float", NewFunctionTestInput(types.T_float64.ToType(), []float64{1000, 999.994, -1000, math.Inf(1), math.Inf(1)}, []bool{false, false, false, true, false}), "999.99"},
-			{"decimal", NewFunctionTestInput(types.New(types.T_decimal64, 7, 3), []types.Decimal64{999995, 999994, types.Decimal64(999995).Minus(), 0, 999995}, []bool{false, false, false, true, false}), "999.99"},
+			{"integer", NewFunctionTestInput(types.T_int64.ToType(), []int64{1000, 999, -1000, 1000, 1000}, []bool{false, false, false, true, true}), "999.00"},
+			{"float", NewFunctionTestInput(types.T_float64.ToType(), []float64{1000, 999.994, -1000, math.Inf(1), math.Inf(1)}, []bool{false, false, false, true, true}), "999.99"},
+			{"decimal", NewFunctionTestInput(types.New(types.T_decimal64, 7, 3), []types.Decimal64{999995, 999994, types.Decimal64(999995).Minus(), 0, 999995}, []bool{false, false, false, true, true}), "999.99"},
 		} {
 			t.Run(fmt.Sprintf("%s/%s", oid, source.name), func(t *testing.T) {
 				proc := testutil.NewProcess(t)
@@ -304,8 +303,7 @@ func TestExplicitCastNumericDecimalRangeDiagnostics(t *testing.T) {
 				proc.WarningSink = sink
 				target := types.New(oid, 5, 2)
 				fc := NewFunctionTestCase(proc, []FunctionTestInput{source.input, NewFunctionTestInput(target, emptyCastTargetValues(target), nil)},
-					NewFunctionTestResult(target, false, nil, nil), NewExplicitCast).
-					WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, true, false}})
+					NewFunctionTestResult(target, false, nil, nil), NewExplicitCast)
 				t.Cleanup(fc.Free)
 				got, err := fc.DebugRun()
 				require.NoError(t, err)
@@ -313,7 +311,7 @@ func TestExplicitCastNumericDecimalRangeDiagnostics(t *testing.T) {
 					require.Equal(t, want, explicitCastDecimalTestValue(got, row))
 				}
 				require.True(t, got.IsNull(3))
-				require.True(t, got.IsNull(4), "unselected nonfinite/overflow operand must not be evaluated")
+				require.True(t, got.IsNull(4))
 				require.Equal(t, []numericWarning{
 					{1264, "Out of range value for column 'decimal' at row 1"},
 					{1264, "Out of range value for column 'decimal' at row 3"},
@@ -331,43 +329,6 @@ func explicitCastDecimalTestValue(vec *vector.Vector, row int) string {
 		return vector.MustFixedColWithTypeCheck[types.Decimal128](vec)[row].Format(vec.GetType().Scale)
 	default:
 		return vector.MustFixedColWithTypeCheck[types.Decimal256](vec)[row].Format(vec.GetType().Scale)
-	}
-}
-
-func TestExplicitCastRangeDiagnosticsSelection(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		input  FunctionTestInput
-		target types.Type
-		code   uint16
-	}{
-		{"signed", NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"9223372036854775808"}, nil), types.T_int64.ToType(), 1105},
-		{"unsigned", NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"18446744073709551616"}, nil), types.T_uint64.ToType(), 1292},
-		{"lexical_signed", NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"abc"}, nil), types.T_int64.ToType(), 1292},
-		{"lexical_unsigned", NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"abc"}, nil), types.T_uint64.ToType(), 1292},
-		{"string_decimal", NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"999.995"}, nil), types.New(types.T_decimal64, 5, 2), 1264},
-		{"numeric_decimal", NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1000}, nil), types.New(types.T_decimal64, 5, 2), 1264},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			proc := testutil.NewProcess(t)
-			sink := &numericWarningSession{}
-			proc.WarningSink = sink
-			fc := NewFunctionTestCase(proc, []FunctionTestInput{tc.input, NewFunctionTestInput(tc.target, emptyCastTargetValues(tc.target), nil)},
-				NewFunctionTestResult(tc.target, false, nil, nil), NewExplicitCast).
-				WithSelectList(&FunctionSelectList{AnyNull: true, SelectList: []bool{true, false, true}})
-			t.Cleanup(fc.Free)
-			fc.fnLength = 3
-			got, err := fc.DebugRun()
-			require.NoError(t, err)
-			require.Equal(t, 3, got.Length())
-			require.False(t, got.IsNull(0))
-			require.True(t, got.IsNull(1))
-			require.False(t, got.IsNull(2))
-			require.Len(t, sink.warnings, 2)
-			for _, warning := range sink.warnings {
-				require.Equal(t, tc.code, warning.code)
-			}
-		})
 	}
 }
 
@@ -612,107 +573,53 @@ func TestExplicitCastFloatRoundingToEven(t *testing.T) {
 	}
 }
 
-func TestExplicitCastPreparedNumericTextUsesSourceKind(t *testing.T) {
+func TestExplicitCastPreparedNumericUsesSourceType(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	runSigned := func(name string, kind vector.PrepareParamKind, values []string, want []int64) {
+	// Prepared parameters reach execution as typed values: DECIMAL keeps
+	// exact half-away-from-zero rounding, while an ordinary string keeps
+	// integer-prefix semantics. Typed FLOAT round-to-even is covered by
+	// TestExplicitCastFloatRoundingToEven.
+	run := func(name string, input, target FunctionTestInput, want any, noWarnings bool) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
 			sink := &numericWarningSession{}
 			proc.WarningSink = sink
 			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), values, nil),
-					NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-				},
-				NewFunctionTestResult(types.T_int64.ToType(), false, want, nil), NewExplicitCast)
-			testCase.parameters[0].SetPrepareParamKind(kind)
+				[]FunctionTestInput{input, target},
+				NewFunctionTestResult(target.typ, false, want, nil), NewExplicitCast)
 			succeed, info := testCase.RunAndFree()
 			require.True(t, succeed, info)
-			if kind != vector.PrepareParamNone {
+			if noWarnings {
 				require.Empty(t, sink.warnings)
 			}
 		})
 	}
-
-	runUnsigned := func(name string, kind vector.PrepareParamKind, values []string, want []uint64) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			sink := &numericWarningSession{}
-			proc.WarningSink = sink
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), values, nil),
-					NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil),
-				},
-				NewFunctionTestResult(types.T_uint64.ToType(), false, want, nil), NewExplicitCast)
-			testCase.parameters[0].SetPrepareParamKind(kind)
-			succeed, info := testCase.RunAndFree()
-			require.True(t, succeed, info)
-			if kind != vector.PrepareParamNone {
-				require.Empty(t, sink.warnings)
-			}
-		})
+	decimals := func(v ...string) FunctionTestInput {
+		typ := types.New(types.T_decimal128, 38, 1)
+		vals := make([]types.Decimal128, len(v))
+		for i, s := range v {
+			d, err := types.ParseDecimal128(s, typ.Width, typ.Scale)
+			require.NoError(t, err)
+			vals[i] = d
+		}
+		return NewFunctionTestInput(typ, vals, nil)
 	}
+	signed := NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil)
+	unsigned := NewFunctionTestInput(types.T_uint64.ToType(), []uint64{}, nil)
 
-	runSigned("float uses round-to-even", vector.PrepareParamFloat,
-		[]string{"0.5", "1.5", "2.5", "-0.5", "-1.5", "-2.5"},
-		[]int64{0, 2, 2, 0, -2, -2})
-	runSigned("decimal uses exact half-away-from-zero rounding", vector.PrepareParamDecimal,
-		[]string{"0.5", "1.5", "2.5", "-0.5", "-1.5", "-2.5", "9007199254740993.5"},
-		[]int64{1, 2, 3, -1, -2, -3, 9007199254740994})
-	runUnsigned("float uses round-to-even", vector.PrepareParamFloat,
-		[]string{"1.5", "2.5", "-1.5", "-2.5"},
-		[]uint64{2, 2, math.MaxUint64 - 1, math.MaxUint64 - 1})
-	runUnsigned("decimal uses exact half-away-from-zero rounding", vector.PrepareParamDecimal,
-		[]string{"1.5", "2.5", "-1.5", "-2.5"},
-		[]uint64{2, 3, math.MaxUint64 - 1, math.MaxUint64 - 2})
-	runSigned("ordinary string keeps integer-prefix semantics", vector.PrepareParamNone,
-		[]string{"1.5", "-1.5"}, []int64{1, -1})
-	runUnsigned("ordinary string keeps integer-prefix semantics", vector.PrepareParamNone,
-		[]string{"1.5", "-1.5"}, []uint64{1, math.MaxUint64})
-
-	t.Run("row-local kinds", func(t *testing.T) {
-		testCase := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.5", "1.5", "1.5"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{}, nil),
-			},
-			NewFunctionTestResult(types.T_int64.ToType(), false, []int64{2, 2, 1}, nil), NewExplicitCast)
-		testCase.parameters[0].SetPrepareParamKinds([]vector.PrepareParamKind{
-			vector.PrepareParamFloat, vector.PrepareParamDecimal, vector.PrepareParamNone,
-		})
-		succeed, info := testCase.RunAndFree()
-		require.True(t, succeed, info)
-	})
-}
-
-func TestExplicitCastPreparedFloatOverflowKeepsRangeError(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	for _, test := range []struct {
-		name   string
-		target types.Type
-		zero   any
-	}{
-		{name: "signed", target: types.T_int64.ToType(), zero: []int64{}},
-		{name: "unsigned", target: types.T_uint64.ToType(), zero: []uint64{}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			testCase := NewFunctionTestCase(proc,
-				[]FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"1e100"}, nil),
-					NewFunctionTestInput(test.target, test.zero, nil),
-				},
-				NewFunctionTestResult(test.target, true, test.zero, nil), NewExplicitCast)
-			defer testCase.Free()
-			testCase.parameters[0].SetPrepareParamKind(vector.PrepareParamFloat)
-			require.NoError(t, testCase.result.PreExtendAndReset(testCase.fnLength))
-			err := testCase.fn(testCase.parameters, testCase.result, testCase.proc,
-				testCase.fnLength, testCase.selectList)
-			require.Error(t, err)
-			require.True(t, moerr.IsMoErrCode(err, moerr.ErrOutOfRange), err)
-		})
-	}
+	run("signed decimal uses exact half-away-from-zero rounding",
+		decimals("0.5", "1.5", "2.5", "-0.5", "-1.5", "-2.5", "9007199254740993.5"), signed,
+		[]int64{1, 2, 3, -1, -2, -3, 9007199254740994}, true)
+	run("unsigned decimal uses exact half-away-from-zero rounding",
+		decimals("1.5", "2.5", "-1.5", "-2.5"), unsigned,
+		[]uint64{2, 3, math.MaxUint64 - 1, math.MaxUint64 - 2}, true)
+	run("signed ordinary string keeps integer-prefix semantics",
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.5", "-1.5"}, nil), signed,
+		[]int64{1, -1}, false)
+	run("unsigned ordinary string keeps integer-prefix semantics",
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{"1.5", "-1.5"}, nil), unsigned,
+		[]uint64{1, math.MaxUint64}, false)
 }
 
 func TestExplicitCastFloatOverflowErrors(t *testing.T) {

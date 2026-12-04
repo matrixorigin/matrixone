@@ -371,6 +371,7 @@ const (
 	memKindOnHeap uint8 = iota
 	memKindOffHeap
 	memKindAccountedOffHeap
+	memKindAdmittedOffHeap
 )
 
 func init() {
@@ -385,6 +386,10 @@ func (pHdr memHdr) isOffHeap() bool {
 
 func (pHdr memHdr) isAccounted() bool {
 	return pHdr.kind == memKindAccountedOffHeap
+}
+
+func (pHdr memHdr) isAdmitted() bool {
+	return pHdr.kind == memKindAdmittedOffHeap
 }
 
 func (pHdr *memHdr) SetGuard() {
@@ -504,16 +509,25 @@ func (d *mpoolDetails) reportJson() string {
 	return ret
 }
 
-// The memory pool.
+// The memory pool. Its state lives in poolCore; an MPool value is either the
+// pool itself or an accounted view of it (see WithAccount), which shares the
+// core and differs only in how fresh off-heap allocations are charged.
 type MPool struct {
-	id       int64      // mpool generated, used to look up the MPool
-	tag      string     // user supplied, for debug/inspect
-	cap      int64      // pool capacity
-	stats    MPoolStats // stats
-	resource resourceMemoryStats
-	epoch    atomic.Pointer[ResourcePeakEpoch]
-	details  atomic.Pointer[mpoolDetails]
-	onHeap   *onHeapOwnership
+	*poolCore
+	view *allocationView
+}
+
+type poolCore struct {
+	id    int64      // mpool generated, used to look up the MPool
+	tag   string     // user supplied, for debug/inspect
+	cap   int64      // pool capacity
+	stats MPoolStats // stats
+	// offHeapUsed includes both in-flight reservations and live allocations.
+	offHeapUsed atomic.Int64
+	resource    resourceMemoryStats
+	epoch       atomic.Pointer[ResourcePeakEpoch]
+	details     atomic.Pointer[mpoolDetails]
+	onHeap      *onHeapOwnership
 
 	noLock bool
 	ptrs   map[unsafe.Pointer]memHdr
@@ -533,6 +547,26 @@ type MPool struct {
 type accountedPtrMetadata struct {
 	hdr   memHdr
 	lease allocationLease
+}
+
+type allocationLease struct {
+	// source points to AllocationAccount or physicalAdmissionLease, as tagged
+	// by the associated memHdr. The unsafe pointer is GC-tracked; callers must
+	// select the matching accessor before dereferencing it.
+	source        unsafe.Pointer
+	owner         AllocationOwner
+	site          AllocationSite
+	profiled      bool
+	capacityClass AllocationCapacityClass
+}
+
+func newAccountAllocationLease(account *AllocationAccount, owner AllocationOwner, site AllocationSite, profiled bool, class AllocationCapacityClass) allocationLease {
+	return allocationLease{source: unsafe.Pointer(account), owner: owner, site: site, profiled: profiled, capacityClass: class}
+}
+
+func (l allocationLease) account() *AllocationAccount { return (*AllocationAccount)(l.source) }
+func (l allocationLease) admitted() *physicalAdmissionLease {
+	return (*physicalAdmissionLease)(l.source)
 }
 
 // BindAllocationAccount binds a noLock pool to one allocation account for its
@@ -666,9 +700,17 @@ func (mp *MPool) deallocateAllPtrs() {
 	}
 	for ptr, metadata := range mp.accountedPtrs {
 		sz := int(metadata.hdr.allocSz)
-		profileRecordAccountedFree(metadata.lease, int64(sz))
+		if metadata.hdr.isAdmitted() {
+			profileRecordFree(uintptr(ptr), int64(sz))
+		} else {
+			profileRecordAccountedFree(metadata.lease, int64(sz))
+		}
 		simpleCAllocator().Deallocate(unsafe.Slice((*byte)(ptr), sz), uint64(sz))
-		metadata.lease.release(uint64(sz))
+		if metadata.hdr.isAdmitted() {
+			metadata.lease.admitted().release()
+		} else {
+			metadata.lease.release(uint64(sz))
+		}
 	}
 	mp.ptrs = nil
 	mp.accountedPtrs = nil
@@ -730,6 +772,7 @@ func (mp *MPool) destroy() {
 			nfree := mp.stats.NumAlloc.Load() - mp.stats.NumFree.Load()
 			mp.stats.RecordManyFrees(mp.tag, nfree, liveBytes)
 			globalStats.RecordManyFrees(mp.tag, nfree, liveBytes)
+			mp.releaseOffHeapCapacity(liveBytes)
 			mp.resource.recordFree(liveBytes)
 		}
 		if onHeapBytes != 0 {
@@ -759,7 +802,7 @@ func NewMPool(tag string, cap int64, flag int) (*MPool, error) {
 	noLock := flag&NoLock != 0
 
 	id := atomic.AddInt64(&nextPool, 1)
-	var mp MPool
+	mp := &MPool{poolCore: &poolCore{}}
 	mp.id = id
 	mp.tag = tag
 	mp.cap = cap
@@ -768,8 +811,8 @@ func NewMPool(tag string, cap int64, flag int) (*MPool, error) {
 
 	mp.stats.Init()
 	mp.ptrs = make(map[unsafe.Pointer]memHdr)
-	globalPools.Store(id, &mp)
-	return &mp, nil
+	globalPools.Store(id, mp)
+	return mp, nil
 }
 
 func MustNew(tag string) *MPool {
@@ -942,6 +985,10 @@ func DeleteMPool(mp *MPool) {
 	if mp == nil {
 		return
 	}
+	if mp.view != nil {
+		// A view shares its pool's state; only the pool itself is deleted.
+		return
+	}
 
 	// logutil.Infof("destroy mpool %s, cap %d, stats\n%s", mp.tag, mp.cap, mp.Report())
 	mp.destroy()
@@ -950,6 +997,7 @@ func DeleteMPool(mp *MPool) {
 
 var nextPool int64
 var globalCap atomic.Int64
+var globalOffHeapUsed atomic.Int64
 var globalStats MPoolStats
 var globalOnHeapStats OnHeapOwnershipStats
 var globalPools sync.Map
@@ -1020,6 +1068,50 @@ func GlobalCap() int64 {
 	return n
 }
 
+// tryReserveOffHeap admits a validated, positive size without overflowing the
+// counter. A limit below the current usage rejects further reservations.
+func tryReserveOffHeap(used *atomic.Int64, limit, size int64) bool {
+	for {
+		current := used.Load()
+		if current > limit || size > limit-current {
+			return false
+		}
+		if used.CompareAndSwap(current, current+size) {
+			return true
+		}
+	}
+}
+
+func (mp *MPool) reserveOffHeapCapacity(size int64, reallocating bool) error {
+	if !tryReserveOffHeap(&globalOffHeapUsed, GlobalCap(), size) {
+		if reallocating {
+			return moerr.NewMPoolCapacityNoCtxf("global cap exceeded while reallocating %d bytes", size)
+		}
+		return moerr.NewMPoolCapacityNoCtxf("global cap exceeded while allocating %d bytes", size)
+	}
+	if !tryReserveOffHeap(&mp.offHeapUsed, mp.Cap(), size) {
+		globalOffHeapUsed.Add(-size)
+		if reallocating {
+			return moerr.NewMPoolCapacityNoCtxf("mpool out of space, realloc %d bytes, cap %d", size, mp.cap)
+		}
+		return moerr.NewMPoolCapacityNoCtxf("mpool out of space, alloc %d bytes, cap %d", size, mp.cap)
+	}
+	return nil
+}
+
+// Release after freeing the backing and removing any published live bytes,
+// so newly admitted allocations cannot push the public counters over capacity.
+func (mp *MPool) releaseOffHeapCapacity(size int64) {
+	mp.offHeapUsed.Add(-size)
+	globalOffHeapUsed.Add(-size)
+}
+
+// Publish a successful allocation while its capacity is still reserved.
+func (mp *MPool) recordOffHeapAlloc(size int64) {
+	globalStats.RecordAlloc("global", size)
+	mp.stats.RecordAlloc(mp.tag, size)
+}
+
 var CapLimit = math.MaxInt32 // 2GB - 1
 
 func maxAllocationSize() int64 {
@@ -1080,6 +1172,9 @@ func (mp *MPool) AllocAccountedWithCapacityClass(
 }
 
 func (mp *MPool) allocWithDetailK(detailk string, sz int64, offHeap bool) ([]byte, error) {
+	if mp == nil {
+		return nil, moerr.NewInternalErrorNoCtx("allocation does not have a mpool")
+	}
 	// reject unexpected alloc size.
 	if sz < 0 || sz > maxAllocationSize() {
 		logutil.Errorf("mpool memory allocation exceed limit with requested size %d: %s", sz, string(debug.Stack()))
@@ -1087,6 +1182,11 @@ func (mp *MPool) allocWithDetailK(detailk string, sz int64, offHeap bool) ([]byt
 	}
 	if sz == 0 {
 		return nil, nil
+	}
+	if mp.view != nil {
+		// A view charges every allocation it makes, so it always allocates
+		// off-heap whatever the caller asked for.
+		return mp.view.alloc(mp, detailk, sz)
 	}
 	return mp.alloc(detailk, sz, offHeap)
 }
@@ -1162,23 +1262,12 @@ func (mp *MPool) alloc(
 	hdr.SetGuard()
 
 	if offHeap {
-		gcurr := globalStats.RecordAlloc("global", sz)
-		if gcurr > GlobalCap() {
-			globalStats.RecordFree("global", sz)
-			return nil, moerr.NewMPoolCapacityNoCtxf(
-				"global cap exceeded while allocating %d bytes", sz)
-		}
-		mycurr := mp.stats.RecordAlloc(mp.tag, sz)
-		if mycurr > mp.Cap() {
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
-			return nil, moerr.NewMPoolCapacityNoCtxf(
-				"mpool out of space, alloc %d bytes, cap %d", sz, mp.cap)
+		if err = mp.reserveOffHeapCapacity(sz, false); err != nil {
+			return nil, err
 		}
 		bs, err = simpleCAllocator().Allocate(uint64(sz))
 		if err != nil {
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
+			mp.releaseOffHeapCapacity(sz)
 			return nil, moerr.NewMPoolCapacityNoCtxf(
 				"physical allocator rejected %d bytes: %v", sz, err)
 		}
@@ -1190,8 +1279,7 @@ func (mp *MPool) alloc(
 	if err = mp.recordPtrHdr(ptr, hdr); err != nil {
 		if offHeap {
 			simpleCAllocator().Deallocate(bs, uint64(sz))
-			mp.stats.RecordFree(mp.tag, sz)
-			globalStats.RecordFree("global", sz)
+			mp.releaseOffHeapCapacity(sz)
 		}
 		return nil, err
 	}
@@ -1201,6 +1289,7 @@ func (mp *MPool) alloc(
 			details.recordOnHeapAlloc(detailk, sz)
 		}
 	} else {
+		mp.recordOffHeapAlloc(sz)
 		mp.recordResourcePeak(mp.resource.recordAlloc(sz))
 		if details := mp.details.Load(); details != nil {
 			details.recordAlloc(detailk, sz)
@@ -1228,8 +1317,7 @@ func (mp *MPool) allocAccounted(
 	var err error
 	accountHeld := false
 	metadataHeld := false
-	globalHeld := false
-	poolHeld := false
+	capacityHeld := false
 	physicalHeld := false
 	backingCommitted := false
 	published := false
@@ -1243,11 +1331,8 @@ func (mp *MPool) allocAccounted(
 		if backingCommitted {
 			request.account.registry.releaseCommittedCapacity(uint64(sz))
 		}
-		if poolHeld {
-			mp.stats.RecordFree(mp.tag, sz)
-		}
-		if globalHeld {
-			globalStats.RecordFree("global", sz)
+		if capacityHeld {
+			mp.releaseOffHeapCapacity(sz)
 		}
 		if metadataHeld {
 			request.account.registry.releaseMetadata()
@@ -1280,26 +1365,12 @@ func (mp *MPool) allocAccounted(
 		kind:    memKindAccountedOffHeap,
 	}
 	hdr.SetGuard()
-	lease := allocationLease{
-		account:       request.account,
-		owner:         request.owner,
-		site:          request.site,
-		profiled:      ProfilingEnabled(),
-		capacityClass: request.capacityClass,
-	}
+	lease := newAccountAllocationLease(request.account, request.owner, request.site, ProfilingEnabled(), request.capacityClass)
 
-	gcurr := globalStats.RecordAlloc("global", sz)
-	globalHeld = true
-	if gcurr > GlobalCap() {
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"global cap exceeded while allocating %d bytes", sz)
+	if err = mp.reserveOffHeapCapacity(sz, false); err != nil {
+		return nil, err
 	}
-	mycurr := mp.stats.RecordAlloc(mp.tag, sz)
-	poolHeld = true
-	if mycurr > mp.Cap() {
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"mpool out of space, alloc %d bytes, cap %d", sz, mp.cap)
-	}
+	capacityHeld = true
 	bs, err = simpleCAllocator().Allocate(uint64(sz))
 	if err != nil {
 		return nil, moerr.NewMPoolCapacityNoCtxf(
@@ -1318,12 +1389,32 @@ func (mp *MPool) allocAccounted(
 		return nil, err
 	}
 	published = true
+	mp.recordOffHeapAlloc(sz)
 	mp.recordResourcePeak(mp.resource.recordAlloc(sz))
 	if details := mp.details.Load(); details != nil {
 		details.recordAlloc(detailk, sz)
 	}
 	profileRecordAccountedAlloc(lease, sz)
 	return bs, nil
+}
+
+// CanRetainAllocations reports whether mp can release the supplied owned
+// buffers from a retained callback. NoLock allocations are scoped to their
+// pool's lifetime; foreign NoLock buffers are absent from the global ledger.
+// Already leased buffers should be omitted because their lease owns release.
+func (mp *MPool) CanRetainAllocations(buffers ...[]byte) bool {
+	if mp == nil || mp.noLock {
+		return false
+	}
+	for _, data := range buffers {
+		if cap(data) == 0 {
+			continue
+		}
+		if _, ok := mp.getPtrHdr(unsafe.Pointer(unsafe.SliceData(data))); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (mp *MPool) Free(bs []byte) {
@@ -1368,7 +1459,10 @@ func (mp *MPool) freePtr(detailk string, ptr unsafe.Pointer) {
 				}
 				globalStats.RecordFree("global", sz)
 				simpleCAllocator().Deallocate(unsafe.Slice((*byte)(ptr), sz), uint64(sz))
-				if hdr.isAccounted() {
+				globalOffHeapUsed.Add(-sz)
+				if hdr.isAdmitted() {
+					lease.admitted().release()
+				} else if hdr.isAccounted() {
 					lease.release(uint64(sz))
 				}
 			} else {
@@ -1424,7 +1518,10 @@ func (mp *MPool) freePtrInternal(
 	}
 
 	simpleCAllocator().Deallocate(unsafe.Slice((*byte)(ptr), sz), uint64(sz))
-	if hdr.isAccounted() {
+	mp.releaseOffHeapCapacity(sz)
+	if hdr.isAdmitted() {
+		lease.admitted().release()
+	} else if hdr.isAccounted() {
 		lease.release(uint64(sz))
 	}
 }
@@ -1433,6 +1530,11 @@ func (mp *MPool) reAllocWithDetailK(detailk string, old []byte, sz int64, offHea
 	if sz <= int64(cap(old)) {
 		return old[:sz], nil
 	}
+	if mp == nil {
+		return nil, moerr.NewInternalErrorNoCtx("growth does not have a mpool")
+	}
+	// A view allocates off-heap, as in allocWithDetailK.
+	offHeap = offHeap || mp.view != nil
 
 	newSz := sz
 	if bufferMore {
@@ -1444,6 +1546,7 @@ func (mp *MPool) reAllocWithDetailK(detailk string, old []byte, sz int64, offHea
 	}
 
 	var request *allocationAccountRequest
+	var admission PhysicalMemoryAdmission
 	if ptr := unsafe.Pointer(unsafe.SliceData(old)); ptr != nil {
 		var lease allocationLease
 		hdr, ok := mp.getPtrMetadata(ptr, &lease)
@@ -1452,12 +1555,17 @@ func (mp *MPool) reAllocWithDetailK(detailk string, old []byte, sz int64, offHea
 				"invalid grow pointer: allocation metadata not found",
 			)
 		}
-		if hdr.isAccounted() {
+		if hdr.isAdmitted() {
+			if !offHeap || lease.source == nil {
+				return nil, ErrAllocationAccountMismatch
+			}
+			admission = lease.admitted().admit
+		} else if hdr.isAccounted() {
 			if !offHeap {
 				return nil, ErrAllocationAccountMismatch
 			}
 			accounted := allocationAccountRequest{
-				account:       lease.account,
+				account:       lease.account(),
 				owner:         lease.owner,
 				site:          lease.site,
 				capacityClass: lease.capacityClass,
@@ -1468,7 +1576,9 @@ func (mp *MPool) reAllocWithDetailK(detailk string, old []byte, sz int64, offHea
 
 	var ret []byte
 	var err error
-	if request != nil {
+	if admission != nil {
+		ret, err = mp.allocAdmittedWithDetailK(detailk, newSz, admission)
+	} else if request != nil {
 		ret, err = mp.allocAccountedWithDetailK(detailk, newSz, *request)
 	} else {
 		ret, err = mp.allocWithDetailK(detailk, newSz, offHeap)
@@ -1505,6 +1615,8 @@ func (mp *MPool) Grow2(old []byte, old2 []byte, sz int, offHeap bool) ([]byte, e
 // ReallocZero is like Realloc, but it clears the memory.
 func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 	detailk := mp.getDetailK()
+	// A view allocates off-heap, as in allocWithDetailK.
+	offHeap = offHeap || mp.view != nil
 	if int64(sz) < 0 || int64(sz) > maxAllocationSize() {
 		return nil, moerr.NewInternalErrorNoCtxf(
 			"mpool memory allocation exceed limit with requested size %d",
@@ -1572,12 +1684,25 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 		return resized, nil
 	}
 
+	if hdr.isAdmitted() {
+		if !offHeap || lease.source == nil {
+			return nil, ErrAllocationAccountMismatch
+		}
+		replacement, err := mp.allocAdmittedWithDetailK(detailk, int64(sz), lease.admitted().admit)
+		if err != nil {
+			return nil, err
+		}
+		copy(replacement, fullAllocation[:oldLength])
+		clear(replacement[oldLength:])
+		mp.freeWithDetailK(detailk, fullAllocation)
+		return replacement, nil
+	}
 	if hdr.isAccounted() {
 		if !offHeap {
 			return nil, ErrAllocationAccountMismatch
 		}
 		request := allocationAccountRequest{
-			account:       lease.account,
+			account:       lease.account(),
 			owner:         lease.owner,
 			site:          lease.site,
 			capacityClass: lease.capacityClass,
@@ -1612,23 +1737,15 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 	// C realloc may allocate the replacement before releasing the old block.
 	// Admit the complete temporary peak before entering the allocator, then
 	// retain the new-size charge and release only the old-size charge on success.
-	if globalStats.RecordAlloc("global", int64(sz)) > GlobalCap() {
-		globalStats.RecordFree("global", int64(sz))
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"global cap exceeded while reallocating %d bytes", sz)
-	}
-	if mp.stats.RecordAlloc(mp.tag, int64(sz)) > mp.Cap() {
-		mp.stats.RecordFree(mp.tag, int64(sz))
-		globalStats.RecordFree("global", int64(sz))
-		return nil, moerr.NewMPoolCapacityNoCtxf(
-			"mpool out of space, realloc %d bytes, cap %d", sz, mp.cap)
+	if err := mp.reserveOffHeapCapacity(int64(sz), true); err != nil {
+		return nil, err
 	}
 
 	// Retire address-keyed state before realloc can release the address to
 	// another allocator thread. Failure leaves old live and restores its state.
 	var removedLease allocationLease
 	removedHdr, removed := mp.removePtrMetadata(oldptr, &removedLease)
-	if !removed || removedHdr != hdr || removedHdr.isAccounted() || removedLease.account != nil {
+	if !removed || removedHdr != hdr || removedHdr.isAccounted() || removedLease.source != nil {
 		panic(moerr.NewInternalErrorNoCtx("allocation metadata changed during realloc"))
 	}
 	oldProfile := profileDetach(uintptr(oldptr))
@@ -1642,8 +1759,7 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 		if restoreErr := mp.recordPtrHdr(oldptr, hdr); restoreErr != nil {
 			panic(restoreErr)
 		}
-		mp.stats.RecordFree(mp.tag, int64(sz))
-		globalStats.RecordFree("global", int64(sz))
+		mp.releaseOffHeapCapacity(int64(sz))
 		return nil, moerr.NewMPoolCapacityNoCtxf(
 			"physical allocator rejected realloc to %d bytes: %v", sz, err)
 	}
@@ -1658,8 +1774,10 @@ func (mp *MPool) ReallocZero(old []byte, sz int, offHeap bool) ([]byte, error) {
 		panic(err)
 	}
 	profileRecordRealloc(3, oldProfile, uintptr(newptr), int64(oldSize), int64(sz))
+	mp.recordOffHeapAlloc(int64(sz))
 	globalStats.RecordFree("global", int64(oldSize))
 	mp.stats.RecordFree(mp.tag, int64(oldSize))
+	mp.releaseOffHeapCapacity(int64(oldSize))
 	mp.resource.recordFree(int64(oldSize))
 	mp.recordResourcePeak(mp.resource.recordAlloc(int64(sz)))
 	return newbs, nil
@@ -2015,4 +2133,98 @@ func GrowCapacity(oldCap int64, requiredSize int64) (int64, bool) {
 		newcap = maxCapacity
 	}
 	return newcap, true
+}
+
+// PhysicalMemoryAdmission reserves a physical allocation before it is made.
+// The release must remain valid until the allocation is freed, including if
+// the allocation outlives its original owner. Concurrent callers require a
+// concurrency-safe admission implementation.
+type PhysicalMemoryAdmission func(uint64) (func(), error)
+
+type physicalAdmissionLease struct {
+	admit   PhysicalMemoryAdmission
+	release func()
+}
+
+// AllocAdmitted creates off-heap backing with a release owned by its physical
+// allocation. Grow and ReallocZero admit replacements before releasing old
+// storage, so the caller's budget also covers the temporary peak.
+func (mp *MPool) AllocAdmitted(size int, admit PhysicalMemoryAdmission) ([]byte, error) {
+	if mp == nil {
+		return nil, ErrAllocationAccountInvalid
+	}
+	return mp.allocAdmittedWithDetailK(mp.getDetailK(), int64(size), admit)
+}
+
+func (mp *MPool) allocAdmittedWithDetailK(detailk string, size int64, admit PhysicalMemoryAdmission) ([]byte, error) {
+	if admit == nil || size < 0 {
+		return nil, ErrAllocationAccountInvalid
+	}
+	if size > maxAllocationSize() {
+		return nil, ErrAllocationAllocatorLimit
+	}
+	if size == 0 {
+		return nil, nil
+	}
+	release, err := admit(uint64(size))
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		return nil, err
+	}
+	if release == nil {
+		return nil, moerr.NewInternalErrorNoCtx("physical allocation admission returned no release")
+	}
+	published := false
+	defer func() {
+		if !published {
+			release()
+		}
+	}()
+	if err = mp.reserveOffHeapCapacity(size, false); err != nil {
+		return nil, err
+	}
+	backing, err := simpleCAllocator().Allocate(uint64(size))
+	if err != nil {
+		mp.releaseOffHeapCapacity(size)
+		return nil, moerr.NewMPoolCapacityNoCtxf("physical allocator rejected %d bytes: %v", size, err)
+	}
+	hdr := memHdr{poolId: mp.id, allocSz: int32(size), kind: memKindAdmittedOffHeap}
+	hdr.SetGuard()
+	ptr := unsafe.Pointer(&backing[0])
+	lease := &physicalAdmissionLease{admit: admit, release: release}
+	if err = mp.recordAccountedPtrMetadata(ptr, hdr, allocationLease{source: unsafe.Pointer(lease)}); err != nil {
+		simpleCAllocator().Deallocate(backing, uint64(size))
+		mp.releaseOffHeapCapacity(size)
+		return nil, err
+	}
+	published = true
+	mp.recordOffHeapAlloc(size)
+	mp.recordResourcePeak(mp.resource.recordAlloc(size))
+	if details := mp.details.Load(); details != nil {
+		details.recordAlloc(detailk, size)
+	}
+	profileRecordAlloc(3, uintptr(ptr), size)
+	return backing, nil
+}
+
+// MakeSliceAdmitted is the typed form of AllocAdmitted.
+func MakeSliceAdmitted[T any](n int, mp *MPool, admit PhysicalMemoryAdmission) ([]T, error) {
+	if n < 0 {
+		return nil, ErrAllocationAccountInvalid
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	var value T
+	size := unsafe.Sizeof(value)
+	if size == 0 || uint64(n) > uint64(maxAllocationSize())/uint64(size) {
+		return nil, ErrAllocationAllocatorLimit
+	}
+	backing, err := mp.AllocAdmitted(int(uint64(n)*uint64(size)), admit)
+	if err != nil {
+		return nil, err
+	}
+	return unsafe.Slice((*T)(unsafe.Pointer(&backing[0])), n), nil
 }

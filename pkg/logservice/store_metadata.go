@@ -25,6 +25,7 @@ import (
 	"github.com/cockroachdb/errors/oserror"
 	"github.com/google/uuid"
 	"github.com/lni/vfs"
+	"github.com/matrixorigin/matrixone/pkg/hakeeper"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"go.uber.org/zap"
 )
@@ -273,13 +274,17 @@ func (l *store) mustSaveMetadata() {
 	}
 }
 
-func (l *store) addMetadata(shardID uint64, replicaID uint64, nonVoting bool) {
+func (l *store) addMetadata(shardID, replicaID uint64, nonVoting bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.addMetadataLocked(shardID, replicaID, nonVoting)
+}
+
+func (l *store) addMetadataLocked(shardID uint64, replicaID uint64, nonVoting bool) {
 	rec := metadata.LogShard{}
 	rec.ShardID = shardID
 	rec.ReplicaID = replicaID
 	rec.NonVoting = nonVoting
-	l.mu.Lock()
-	defer l.mu.Unlock()
 
 	for _, rec := range l.mu.metadata.Shards {
 		if rec.ShardID == shardID && rec.ReplicaID == replicaID {
@@ -290,6 +295,7 @@ func (l *store) addMetadata(shardID uint64, replicaID uint64, nonVoting bool) {
 	}
 
 	l.mu.metadata.Shards = append(l.mu.metadata.Shards, rec)
+	delete(l.mu.skippedZombies, zombieKey{shardID: shardID, replicaID: replicaID})
 	l.mustSaveMetadata()
 }
 
@@ -304,8 +310,33 @@ func (l *store) removeMetadata(shardID uint64, replicaID uint64) {
 		}
 	}
 	l.mu.metadata.Shards = shards
-	delete(l.mu.skippedZombies, zombieKey{shardID: shardID, replicaID: replicaID})
+
 	l.mustSaveMetadata()
+}
+
+func (l *store) markReplicaRetiring(shardID, replicaID uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.markReplicaRetiringLocked(shardID, replicaID)
+}
+
+func (l *store) markReplicaRetiringLocked(shardID, replicaID uint64) {
+	for i := range l.mu.metadata.Shards {
+		rec := &l.mu.metadata.Shards[i]
+		if rec.ShardID == shardID && rec.ReplicaID == replicaID && !rec.Retiring {
+			rec.Retiring = true
+			key := zombieKey{shardID: shardID, replicaID: replicaID}
+			_, skipped := l.mu.skippedZombies[key]
+			if skipped || shardID == hakeeper.DefaultHAKeeperShardID || l.nh.HasNodeInfo(shardID, replicaID) {
+				if l.mu.skippedZombies == nil {
+					l.mu.skippedZombies = make(map[zombieKey]startupAbsence)
+				}
+				l.mu.skippedZombies[key] = startupAbsence{retired: true}
+			}
+			l.mustSaveMetadata()
+			return
+		}
+	}
 }
 
 func (l *store) getReplicaID(shardID uint64) int64 {

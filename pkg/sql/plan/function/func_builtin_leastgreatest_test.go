@@ -1018,6 +1018,10 @@ func TestLeastGreatestSupportedOidResolution(t *testing.T) {
 				require.True(t, ok)
 				require.Equal(t, types.T_varchar, resolution.resultType.Oid)
 				require.GreaterOrEqual(t, resolution.resultType.Width, int32(36))
+			} else if tc.typ.Oid.IsArray() {
+				require.True(t, ok)
+				require.Equal(t, tc.typ, resolution.resultType)
+				require.Equal(t, []types.Type{tc.typ, tc.typ}, resolution.castTypes)
 			} else {
 				require.False(t, ok)
 			}
@@ -1032,102 +1036,14 @@ func TestLeastGreatestSupportedOidResolution(t *testing.T) {
 		{"interval mixed oid", []types.Type{{Oid: types.T_interval}, types.T_varchar.ToType()}},
 		{"geometry same oid", []types.Type{{Oid: types.T_geometry}, {Oid: types.T_geometry}}},
 		{"geometry mixed oid", []types.Type{{Oid: types.T_geometry}, types.T_varchar.ToType()}},
-		{"float arrays mixed oid", []types.Type{types.T_array_float32.ToType(), types.T_array_float64.ToType()}},
+		{"array and integer", []types.Type{types.T_array_float32.ToType(), types.T_int64.ToType()}},
+		{"array dimension mismatch", []types.Type{types.New(types.T_array_float32, 3, 0), types.New(types.T_array_float64, 4, 0)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, ok := resolveLeastGreatestType(tc.input)
 			require.False(t, ok)
 		})
 	}
-}
-
-func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	d1, err := types.ParseDateCast("2020-01-01")
-	require.NoError(t, err)
-	dateTyp := types.T_date.ToType()
-	varcharTyp := types.T_varchar.ToType()
-
-	t.Run("ignore all rows", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(dateTyp, []types.Date{d1, d1, d1}, nil),
-				NewFunctionTestInput(varcharTyp, []string{"2020-01-01", "2020-01-01", "2020-01-01"}, nil),
-			},
-			NewFunctionTestResult(varcharTyp, false, nil, nil),
-			greatestTemporalFn)
-		defer fcTC.Free()
-		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, &FunctionSelectList{AllNull: true}))
-
-		resultVec := fcTC.result.GetResultVector()
-		require.Equal(t, fcTC.fnLength, resultVec.Length())
-		for i := 0; i < fcTC.fnLength; i++ {
-			require.True(t, resultVec.IsNull(uint64(i)))
-		}
-	})
-
-	t.Run("constant null argument", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(dateTyp, []types.Date{d1, d1, d1}, nil),
-				NewFunctionTestConstInput(varcharTyp, []string{"2020-01-01"}, []bool{true}),
-			},
-			NewFunctionTestResult(varcharTyp, false, nil, nil),
-			greatestTemporalFn)
-		defer fcTC.Free()
-		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, nil))
-
-		resultVec := fcTC.result.GetResultVector()
-		require.Equal(t, fcTC.fnLength, resultVec.Length())
-		for i := 0; i < fcTC.fnLength; i++ {
-			require.True(t, resultVec.IsNull(uint64(i)))
-		}
-	})
-}
-
-func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	varcharTyp := types.T_varchar.ToType()
-
-	t.Run("ignore all rows", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(varcharTyp, []string{"a", "b", "c"}, nil),
-				NewFunctionTestInput(varcharTyp, []string{"d", "e", "f"}, nil),
-			},
-			NewFunctionTestResult(varcharTyp, false, nil, nil),
-			greatestFn)
-		defer fcTC.Free()
-		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, &FunctionSelectList{AllNull: true}))
-
-		resultVec := fcTC.result.GetResultVector()
-		require.Equal(t, fcTC.fnLength, resultVec.Length())
-		for i := 0; i < fcTC.fnLength; i++ {
-			require.True(t, resultVec.IsNull(uint64(i)))
-		}
-	})
-
-	t.Run("constant null argument", func(t *testing.T) {
-		fcTC := NewFunctionTestCase(proc,
-			[]FunctionTestInput{
-				NewFunctionTestInput(varcharTyp, []string{"a", "b", "c"}, nil),
-				NewFunctionTestConstInput(varcharTyp, []string{"x"}, []bool{true}),
-			},
-			NewFunctionTestResult(varcharTyp, false, nil, nil),
-			greatestFn)
-		defer fcTC.Free()
-		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
-		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength, nil))
-
-		resultVec := fcTC.result.GetResultVector()
-		require.Equal(t, fcTC.fnLength, resultVec.Length())
-		for i := 0; i < fcTC.fnLength; i++ {
-			require.True(t, resultVec.IsNull(uint64(i)))
-		}
-	})
 }
 
 func TestLeastGreatestYearNumericExecutor(t *testing.T) {
@@ -1372,7 +1288,7 @@ func BenchmarkLeastGreatestTemporalFixedReaders(b *testing.B) {
 		if err := result.PreExtendAndReset(rowCount); err != nil {
 			b.Fatal(err)
 		}
-		if err := greatestTemporalFn(parameters, result, proc, rowCount, nil); err != nil {
+		if err := greatestTemporalFn(parameters, result, proc, rowCount); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1788,4 +1704,55 @@ func TestLeastGreatestStringCollationRevisionPreserved(t *testing.T) {
 	)
 	require.Equal(t, types.CharsetUTF8MB4UnicodeCI, merged.Charset)
 	require.Equal(t, uint8(types.CollationVersionV1), merged.CollationVersion)
+}
+
+func TestLeastGreatestPackedDateMaterializesNullRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	d1, err := types.ParseDateCast("2020-01-01")
+	require.NoError(t, err)
+	dateTyp := types.T_date.ToType()
+	varcharTyp := types.T_varchar.ToType()
+
+	t.Run("constant null argument", func(t *testing.T) {
+		fcTC := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(dateTyp, []types.Date{d1, d1, d1}, nil),
+				NewFunctionTestConstInput(varcharTyp, []string{"2020-01-01"}, []bool{true}),
+			},
+			NewFunctionTestResult(varcharTyp, false, nil, nil),
+			greatestTemporalFn)
+		defer fcTC.Free()
+		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
+		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength))
+
+		resultVec := fcTC.result.GetResultVector()
+		require.Equal(t, fcTC.fnLength, resultVec.Length())
+		for i := 0; i < fcTC.fnLength; i++ {
+			require.True(t, resultVec.IsNull(uint64(i)))
+		}
+	})
+}
+
+func TestLeastGreatestVarlenMaterializesNullRows(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	varcharTyp := types.T_varchar.ToType()
+
+	t.Run("constant null argument", func(t *testing.T) {
+		fcTC := NewFunctionTestCase(proc,
+			[]FunctionTestInput{
+				NewFunctionTestInput(varcharTyp, []string{"a", "b", "c"}, nil),
+				NewFunctionTestConstInput(varcharTyp, []string{"x"}, []bool{true}),
+			},
+			NewFunctionTestResult(varcharTyp, false, nil, nil),
+			greatestFn)
+		defer fcTC.Free()
+		require.NoError(t, fcTC.result.PreExtendAndReset(fcTC.fnLength))
+		require.NoError(t, fcTC.fn(fcTC.parameters, fcTC.result, fcTC.proc, fcTC.fnLength))
+
+		resultVec := fcTC.result.GetResultVector()
+		require.Equal(t, fcTC.fnLength, resultVec.Length())
+		for i := 0; i < fcTC.fnLength; i++ {
+			require.True(t, resultVec.IsNull(uint64(i)))
+		}
+	})
 }

@@ -18,12 +18,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
@@ -33,11 +33,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/tidwall/pretty"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
@@ -156,6 +157,11 @@ type Schema struct {
 	SeqnumMap  map[uint16]int // seqnum -> logical idx
 	SortKey    *SortKey
 	PhyAddrKey *ColDef
+	maxSeqnum  uint16
+
+	// Built lazily for a finalized schema. Cloning rebuilds the derived fields.
+	columnReadSpecOnce sync.Once
+	columnReadSpec     *objectio.ColumnReadSpec
 
 	isSecondaryIndexTable bool
 	FromPublication       bool // mark if table is created by publication, should skip merge
@@ -185,6 +191,26 @@ func (s *Schema) Clone() *Schema {
 		panic(err)
 	}
 	return ns
+}
+
+func (s *Schema) ColumnReadSpec() *objectio.ColumnReadSpec {
+	if s == nil || s.Extra == nil || !features.IsSchemaEvolved(s.Extra.FeatureFlag) {
+		return nil
+	}
+	s.columnReadSpecOnce.Do(func() {
+		cols := make([]objectio.ColumnReadSpecInput, 0, len(s.ColDefs))
+		for _, col := range s.ColDefs {
+			if !col.IsPhyAddr() && col.SeqNum < objectio.SEQNUM_UPPER {
+				cols = append(cols, objectio.ColumnReadSpecInput{SeqNum: col.SeqNum, Type: col.Type})
+			}
+		}
+		s.columnReadSpec = objectio.NewColumnReadSpec(cols)
+	})
+	return s.columnReadSpec
+}
+
+func (s *Schema) MaxSeqnum() uint16 {
+	return s.maxSeqnum
 }
 
 func (s *Schema) IsSecondaryIndexTable() bool {
@@ -234,6 +260,7 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		if targetCol.SeqNum != uint16(rename.SequenceNum) {
 			return moerr.NewInternalErrorNoCtxf("unmatched seqnumn: %d != %d", targetCol.SeqNum, rename.SequenceNum)
 		}
+		delete(s.NameMap, targetCol.Name)
 		targetCol.Name = rename.NewName
 		s.NameMap[targetCol.Name] = targetCol.Idx
 		if rename.Checks != nil {
@@ -300,6 +327,9 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		}
 		if s.Extra.OldName == "" {
 			s.Extra.OldName = s.Name
+		}
+		if rename.Checks != nil {
+			s.Extra.Checks = apipb.CloneExtra(&apipb.SchemaExtra{Checks: rename.Checks}).Checks
 		}
 		logutil.Infof("[Alter] rename table %s -> %s", s.Name, rename.NewName)
 		s.Name = rename.NewName
@@ -659,66 +689,33 @@ func (s *Schema) Marshal() (buf []byte, err error) {
 	return
 }
 
-func (s *Schema) ReadFromBatch(
-	bat *containers.Batch,
-	tids []uint64,
-	nullables, isHiddens, clusterbys, autoIncrements []int8,
-	idxes []int32,
-	seqNums []uint16,
-	offset int,
-	checkFn func(currentName string, currentTid uint64) (goNext bool),
-) (next int) {
-	nameVec := bat.GetVectorByName(pkgcatalog.SystemColAttr_RelName)
-	defer func() {
-		slices.SortStableFunc(s.ColDefs, func(i, j *ColDef) int {
-			return i.Idx - j.Idx
-		})
-	}()
-	for {
-		if offset >= nameVec.Length() {
-			break
-		}
-		name := nameVec.GetDownstreamVector().GetStringAt(offset)
-		id := tids[offset]
-		// every schema has 1 rowid column as last column, if have one, break
-		if !checkFn(name, id) {
-			break
-		}
-		def := new(ColDef)
-		def.Name = bat.GetVectorByName((pkgcatalog.SystemColAttr_Name)).GetDownstreamVector().GetStringAt(offset)
-		// unmarshal before releasing, no need to copy
-		data := bat.GetVectorByName((pkgcatalog.SystemColAttr_Type)).GetDownstreamVector().GetBytesAt(offset)
-		types.Decode(data, &def.Type)
-		nullable := nullables[offset]
-		def.NullAbility = !i82bool(nullable)
-		isHidden := isHiddens[offset]
-		def.Hidden = i82bool(isHidden)
-		isClusterBy := clusterbys[offset]
-		def.ClusterBy = i82bool(isClusterBy)
-		if def.ClusterBy {
-			def.SortKey = true
-		}
-		isAutoIncrement := autoIncrements[offset]
-		def.AutoIncrement = i82bool(isAutoIncrement)
-		def.Comment = bat.GetVectorByName((pkgcatalog.SystemColAttr_Comment)).GetDownstreamVector().GetStringAt(offset)
-		def.OnUpdate = bat.GetVectorByName((pkgcatalog.SystemColAttr_Update)).GetDownstreamVector().CloneBytesAt(offset)
-		def.Default = bat.GetVectorByName((pkgcatalog.SystemColAttr_DefaultExpr)).GetDownstreamVector().CloneBytesAt(offset)
-		def.Idx = int(idxes[offset]) - 1
-		def.SeqNum = seqNums[offset]
-		def.EnumValues = bat.GetVectorByName((pkgcatalog.SystemColAttr_EnumValues)).GetDownstreamVector().GetStringAt(offset)
-		s.NameMap[def.Name] = def.Idx
-		s.ColDefs = append(s.ColDefs, def)
-		if def.Name == PhyAddrColumnName {
-			def.PhyAddr = true
-		}
-		constraint := bat.GetVectorByName(pkgcatalog.SystemColAttr_ConstraintType).GetDownstreamVector().GetStringAt(offset)
-		if constraint == "p" {
-			def.SortKey = true
-			def.Primary = true
-		}
-		offset++
+// readReplayColumn copies a catalog row before the scanner releases its block.
+func (s *Schema) readReplayColumn(bat replayBatch, row int) error {
+	def := new(ColDef)
+	def.Name = replayString(bat, pkgcatalog.SystemColAttr_Name, row)
+	if err := types.Decode(replayBytes(bat, pkgcatalog.SystemColAttr_Type, row), &def.Type); err != nil {
+		return err
 	}
-	return offset
+	def.NullAbility = !i82bool(replayFixed[int8](bat, pkgcatalog.SystemColAttr_NullAbility, row))
+	def.Hidden = i82bool(replayFixed[int8](bat, pkgcatalog.SystemColAttr_IsHidden, row))
+	def.ClusterBy = i82bool(replayFixed[int8](bat, pkgcatalog.SystemColAttr_IsClusterBy, row))
+	def.SortKey = def.ClusterBy
+	def.AutoIncrement = i82bool(replayFixed[int8](bat, pkgcatalog.SystemColAttr_IsAutoIncrement, row))
+	def.Comment = replayString(bat, pkgcatalog.SystemColAttr_Comment, row)
+	def.OnUpdate = bytes.Clone(replayBytes(bat, pkgcatalog.SystemColAttr_Update, row))
+	def.Default = bytes.Clone(replayBytes(bat, pkgcatalog.SystemColAttr_DefaultExpr, row))
+	def.GeneratedCol = bytes.Clone(replayBytes(bat, pkgcatalog.SystemColAttr_Generated, row))
+	def.Idx = int(replayFixed[int32](bat, pkgcatalog.SystemColAttr_Num, row)) - 1
+	def.SeqNum = replayFixed[uint16](bat, pkgcatalog.SystemColAttr_Seqnum, row)
+	def.EnumValues = replayString(bat, pkgcatalog.SystemColAttr_EnumValues, row)
+	def.PhyAddr = def.Name == PhyAddrColumnName
+	if replayString(bat, pkgcatalog.SystemColAttr_ConstraintType, row) == "p" {
+		def.SortKey = true
+		def.Primary = true
+	}
+	s.NameMap[def.Name] = def.Idx
+	s.ColDefs = append(s.ColDefs, def)
+	return nil
 }
 
 func (s *Schema) AppendColDef(def *ColDef) (err error) {
@@ -944,6 +941,10 @@ func (s *Schema) Finalize(withoutPhyAddr bool) (err error) {
 		err = moerr.NewConstraintViolationNoCtx("no schema")
 		return
 	}
+	// Finalize runs on an unpublished schema, including after a layout change.
+	s.columnReadSpecOnce = sync.Once{}
+	s.columnReadSpec = nil
+	s.maxSeqnum = 0
 	// Preflight before appending rowid or mutating sequence maps. On initial
 	// schemas ordinals become IDs; replay preserves existing, possibly sparse IDs.
 	for idx, def := range s.ColDefs {
@@ -1002,6 +1003,7 @@ func (s *Schema) Finalize(withoutPhyAddr bool) (err error) {
 			s.SeqnumMap[def.SeqNum] = idx
 			s.PhyAddrKey = def
 		} else {
+			s.maxSeqnum = max(s.maxSeqnum, def.SeqNum)
 			s.SeqnumMap[def.SeqNum] = idx
 		}
 	}

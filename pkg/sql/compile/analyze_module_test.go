@@ -16,9 +16,10 @@ package compile
 
 import (
 	"bytes"
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -937,7 +939,7 @@ func TestApplyOpStatsToNode_ReadSize(t *testing.T) {
 	parallelInfo := NewParallelScopeInfo()
 
 	// Apply stats from first operator
-	applyOpStatsToNode(phyOp1, qry, qry.Nodes, parallelInfo)
+	applyOpStatsToNode(phyOp1, nil, qry.Nodes, parallelInfo)
 
 	// Verify first aggregation
 	require.Equal(t, int64(1024*1024), qry.Nodes[0].AnalyzeInfo.ReadSize, "ReadSize should be aggregated")
@@ -951,7 +953,7 @@ func TestApplyOpStatsToNode_ReadSize(t *testing.T) {
 	require.Equal(t, int64(111), qry.Nodes[0].AnalyzeInfo.MemoryMax)
 
 	// Apply stats from second operator (accumulation)
-	applyOpStatsToNode(phyOp2, qry, qry.Nodes, parallelInfo)
+	applyOpStatsToNode(phyOp2, nil, qry.Nodes, parallelInfo)
 
 	// Verify accumulation
 	require.Equal(t, int64(3072*1024), qry.Nodes[0].AnalyzeInfo.ReadSize, "ReadSize should accumulate")
@@ -973,7 +975,7 @@ func TestApplyOpStatsToNode_ReadSize(t *testing.T) {
 	}
 
 	qry.Nodes[1].AnalyzeInfo = &plan.AnalyzeInfo{}
-	applyOpStatsToNode(phyOp3, qry, qry.Nodes, parallelInfo)
+	applyOpStatsToNode(phyOp3, nil, qry.Nodes, parallelInfo)
 
 	// Verify node 1 has its own stats
 	require.Equal(t, int64(1024*1024), qry.Nodes[1].AnalyzeInfo.ReadSize, "Node 1 ReadSize should be separate")
@@ -982,6 +984,45 @@ func TestApplyOpStatsToNode_ReadSize(t *testing.T) {
 
 	// Verify node 0 stats are unchanged
 	require.Equal(t, int64(3072*1024), qry.Nodes[0].AnalyzeInfo.ReadSize, "Node 0 ReadSize should remain unchanged")
+}
+
+func TestBackgroundQueriesMergeIvfPartitionRounds(t *testing.T) {
+	background := backgroundQueryCollector{query: &plan.Query{}}
+	partition := vectorindex.IvfSearchRoundDiagnostic{
+		Round: 1, BucketCount: 1, RowLimit: 8, Exhausted: true, Partitioned: true,
+	}
+	empty := vectorindex.EncodeIvfSearchRoundDiagnostic(partition)
+	partition.OutputRows = 3
+	partition.Exhausted = false
+	nonempty := vectorindex.EncodeIvfSearchRoundDiagnostic(partition)
+
+	ordinary := &plan.Query{Headings: []string{"ordinary"}}
+	background.add(0, []*plan.Query{empty, ordinary})
+	background.add(1, []*plan.Query{empty})
+	background.add(0, []*plan.Query{nonempty})
+	// Local, independent rounds retain their existing reporting even if
+	// their numeric fields match a distributed round.
+	local := vectorindex.EncodeIvfSearchRoundDiagnostic(vectorindex.IvfSearchRoundDiagnostic{
+		Round: 1, BucketCount: 1, RowLimit: 8,
+	})
+	background.add(0, []*plan.Query{local})
+
+	queries := background.query.BackgroundQueries
+	require.Len(t, queries, 4)
+	combined, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(queries[0])
+	require.True(t, ok)
+	partition.Partitioned = false
+	require.Equal(t, partition, combined)
+	require.Same(t, ordinary, queries[1])
+	secondScan, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(queries[2])
+	require.True(t, ok)
+	require.Zero(t, secondScan.OutputRows)
+	require.True(t, secondScan.Exhausted)
+	require.Same(t, local, queries[3])
+	original, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(empty)
+	require.True(t, ok)
+	require.True(t, original.Partitioned)
+	require.Zero(t, original.OutputRows)
 }
 
 func TestPreparedAnalyzeResetDropsPreviousRequestResource(t *testing.T) {

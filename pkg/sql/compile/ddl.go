@@ -17,10 +17,11 @@ package compile
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
+	gotrace "runtime/trace"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
@@ -56,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -147,7 +150,7 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 }
 
 func (s *Scope) DropDatabase(c *Compile) error {
-	if c.scalarDropLifecycle() {
+	if c.scopedDropLifecycle() {
 		return moerr.NewInternalError(c.proc.Ctx, "scalar lifecycle cannot authorize DROP DATABASE")
 	}
 
@@ -670,63 +673,6 @@ func (s *Scope) removeFkeysRelationships(c *Compile, dbName string) error {
 	return nil
 }
 
-// checkConstraintNamesAvailable reports ER_CHECK_CONSTRAINT_DUP_NAME (3822)
-// when any CHECK of the new table reuses a name already declared by another
-// table in the same database.
-func checkConstraintNamesAvailable(ctx context.Context, dbSource engine.Database, newTable string, checks []*plan.CheckDef) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	wanted := make(map[string]struct{}, len(checks))
-	for _, check := range checks {
-		if check != nil {
-			wanted[strings.ToLower(check.GetName())] = struct{}{}
-		}
-	}
-	if len(wanted) == 0 {
-		return nil
-	}
-	relNames, err := dbSource.Relations(ctx)
-	if err != nil {
-		return err
-	}
-	for _, relName := range relNames {
-		if relName == newTable {
-			continue
-		}
-		rel, err := dbSource.Relation(ctx, relName, nil)
-		if err != nil {
-			// A sibling may vanish between Relations and Relation when an
-			// internal recreate (e.g. TRUNCATE) drops it in the same
-			// transaction, or when a concurrent DROP commits. Nothing remains
-			// to collide with.
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-				continue
-			}
-			return err
-		}
-		def := rel.GetTableDef(ctx)
-		// Physical partitions and index tables borrow their logical owner's
-		// identities. Only logical tables participate in the schema namespace.
-		if def == nil || features.IsPartition(def.FeatureFlag) || features.IsIndexTable(def.FeatureFlag) {
-			continue
-		}
-		checks, err := checkConstraintIdentities(ctx, def)
-		if err != nil {
-			return err
-		}
-		for _, check := range checks {
-			if check == nil {
-				continue
-			}
-			if _, dup := wanted[strings.ToLower(check.GetName())]; dup {
-				return moerr.NewDuplicateCheckConstraintName(ctx, check.GetName())
-			}
-		}
-	}
-	return nil
-}
-
 // validateRenamedCheckConstraintNames rejects a table rename whose CHECK
 // names would collide once generated <table>_chk_<n> names move with the
 // table. An intra-table duplicate (a rewritten generated name landing on an
@@ -749,7 +695,7 @@ func (c *Compile) validateRenamedCheckConstraintNames(database, oldName, newName
 // names in one set: the rename-column request overwrites the catalog checks,
 // so carrying the pre-rename names would leave the renamed table owning
 // <t>_chk_<n> and block recreating `t`.
-func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
+func composeCheckNamesAcrossAlterActions(ctx context.Context, qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
 	if len(checks) == 0 {
 		return checks
 	}
@@ -759,7 +705,13 @@ func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.Ch
 			continue
 		}
 		if act, ok := action.Action.(*plan.AlterTable_Action_AlterName); ok {
-			composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			if original := qry.GetTableDef(); original != nil {
+				source := *original
+				source.Checks = composed
+				composed = plan2.RenameTableCheckConstraintNames(ctx, &source, act.AlterName.OldName, act.AlterName.NewName)
+			} else {
+				composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			}
 		}
 	}
 	return composed
@@ -1704,7 +1656,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				if err != nil {
 					return err
 				}
-				if err := c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks); err != nil {
+				if slices.ContainsFunc(currentDef.Checks, func(check *plan.CheckDef) bool { return check != nil }) {
+					source := plan2.RecoverGeneratedCheckOrdinals(c.proc.Ctx, currentDef)
+					renamed := plan2.RenameTableCheckConstraintNames(c.proc.Ctx, source, oldName, newName)
+					err = c.validateIntroducedCheckConstraintNames(dbName, oldName, catalogChecks, renamed)
+				} else {
+					err = c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -1717,14 +1676,11 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		case *plan.AlterTable_Action_AlterRenameColumn:
 			hasDefReplace = true
 			checks := qry.GetCopyTableDef().GetChecks()
-			if err := c.requireCheckRenameProtocol(checks); err != nil {
-				return err
-			}
 			// When the same ALTER also renames the table, this request must
 			// already carry the final CHECK names; it overwrites the catalog
 			// checks below, so the separate rename-table rewrite must not be
 			// lost.
-			checks = composeCheckNamesAcrossAlterActions(qry, checks)
+			checks = composeCheckNamesAcrossAlterActions(c.proc.Ctx, qry, checks)
 			reqs = append(reqs, api.NewRenameColumnReqWithChecks(
 				did, tid,
 				act.AlterRenameColumn.OldName, // origin name
@@ -1910,13 +1866,13 @@ func persistedIPFunctionAlterTarget(qry *plan.AlterTable) *plan.TableDef {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
-	return s.createTable(c, nil)
+	return s.createTable(c, nil, nil)
 }
 
 // createTable invokes tableCreated immediately after it creates the main table.
 // This lets callers that have follow-up work distinguish IF NOT EXISTS's no-op
 // success from a physical table creation without repeating the existence check.
-func (s *Scope) createTable(c *Compile, tableCreated func()) error {
+func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.TableCloneCtx) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -2105,7 +2061,16 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 	// unrelated sibling.
 	trustedChecks, _ := c.proc.Ctx.Value(defines.TrustedCheckConstraintNames{}).(bool)
 	if !qry.GetTemporary() && !trustedChecks {
-		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, qry.GetTableDef().GetChecks()); err != nil {
+		checks := qry.GetTableDef().GetChecks()
+		if _, replay := plan2.TableDumpSchemaReplay(c.proc.Ctx); replay {
+			checks, err = allocateTableDumpCheckNames(c.proc.Ctx, dbSource, tblName, checks)
+			if err != nil {
+				return err
+			}
+			// Publish the CHECK identities selected for this catalog snapshot.
+			extra.Checks = checks
+		}
+		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, checks); err != nil {
 			return err
 		}
 	}
@@ -2141,11 +2106,32 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 		}
 	}
 
-	if err = dbSource.Create(
-		context.WithValue(c.proc.Ctx,
-			defines.SqlKey{}, c.sql), tblName,
-		append(exeCols, exeDefs...),
-	); err != nil {
+	var cloneOffsets []incrservice.AutoColumn
+	if c.keepAutoIncrement == 0 && clone != nil &&
+		(clone.SrcAutoIncrMaxValues != nil || clone.SrcAutoIncrOffsets != nil) {
+		if !engine.TxnSupportsAutoIncrEpochFence(c.proc.GetTxnOperator()) {
+			return moerr.NewNotSupported(c.proc.Ctx, "AUTO_INCREMENT allocator reset requires epoch fencing on every TN service")
+		}
+		cloneOffsets = clone.MainAutoIncrementState().MainColumns(qry.TableDef, clone.RequestedAutoIncrOffset)
+		for _, col := range cloneOffsets {
+			typ := plan2.ExprType2Type(&qry.TableDef.Cols[col.ColIndex].Typ)
+			if err := incrservice.ValidateAutoColumnOffset(c.proc.Ctx, typ, col.Offset); err != nil {
+				return err
+			}
+			if !qry.TableDef.Cols[col.ColIndex].Hidden {
+				extra.AutoIncrOffset = col.Offset
+			}
+		}
+	}
+
+	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
+	// Only the table being replaced inherits its identity. Its new partition
+	// and index tables are created independently below.
+	if id := c.replacementTable; id.LogicalID != 0 {
+		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
+		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
+	}
+	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
 			zap.String("databaseName", c.db),
 			zap.String("tableName", qry.GetTableDef().GetName()),
@@ -2512,18 +2498,17 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 			return err
 		}
 
-		insertSQL, err := makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
-		if err != nil {
-			c.proc.Error(c.proc.Ctx, "createTable",
-				zap.String("databaseName", c.db),
-				zap.String("tableName", qry.GetTableDef().GetName()),
-				zap.Error(err),
-			)
-			return err
+		staged := false
+		if clone != nil {
+			staged, err = c.stageCloneIndexCatalogInsert(qry, dbSource, newRelation)
 		}
-		err = c.runSqlWithOptions(
-			insertSQL, executor.StatementOption{}.WithDisableLog(),
-		)
+		var insertSQL string
+		if err == nil && !staged {
+			insertSQL, err = makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
+			if err == nil {
+				err = c.runSqlWithOptions(insertSQL, executor.StatementOption{}.WithDisableLog())
+			}
+		}
 		if err != nil {
 			c.proc.Error(c.proc.Ctx, "createTable",
 				zap.String("insertSQL", insertSQL),
@@ -2560,7 +2545,10 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 
 	}
 
-	if c.keepAutoIncrement == 0 {
+	if len(cloneOffsets) != 0 {
+		err = createAutoIncrement(c.proc.Ctx, c.proc.GetService(), dbSource, qry.GetTableDef(), c.proc.GetTxnOperator(), nil, cloneOffsets)
+		clone.MainAutoIncrementSeeded = err == nil
+	} else if c.keepAutoIncrement == 0 {
 		err = maybeCreateAutoIncrement(
 			c.proc.Ctx,
 			c.proc.GetService(),
@@ -2702,7 +2690,7 @@ func (c *Compile) populateCreatedTable(qry *plan.CreateTable, isTemp bool, dbNam
 			if len(c.preparedParamValues) > 0 {
 				semantic := make([]executor.ParamValue, len(values))
 				for i, value := range c.preparedParamValues {
-					param, ok := value.(plan2.ParamValue)
+					param, ok := plan2.AsParamValue(value)
 					if !ok {
 						return moerr.NewInternalErrorf(c.proc.Ctx,
 							"CTAS prepared parameter %d has no semantic value", i)
@@ -3432,16 +3420,12 @@ func (c *Compile) advanceIndexDDLSnapshot() error {
 		frontier timestamp.Timestamp
 		err      error
 	)
-	if supportsLogtailReadBarrier(c.proc.GetService()) {
-		barrier, ok := getLogtailReadBarrier(c.e)
-		if !ok {
-			return moerr.NewInternalError(c.proc.Ctx,
-				"CREATE INDEX logtail read barrier is unavailable")
-		}
-		frontier, err = barrier.AcquireLogtailReadBarrier(c.proc.Ctx)
-	} else {
-		frontier, err = c.createIndexLegacyLogtailFrontier()
+	barrier, ok := getLogtailReadBarrier(c.e)
+	if !ok {
+		return moerr.NewInternalError(c.proc.Ctx,
+			"CREATE INDEX logtail read barrier is unavailable")
 	}
+	frontier, err = barrier.AcquireLogtailReadBarrier(c.proc.Ctx)
 	if err != nil {
 		return err
 	}
@@ -3459,40 +3443,6 @@ func (c *Compile) advanceIndexDDLSnapshot() error {
 			"CREATE INDEX transaction snapshot did not advance past the logtail frontier")
 	}
 	return nil
-}
-
-// createIndexLegacyLogtailFrontier is the rolling-upgrade fallback for TNs
-// that predate the ordered logtail read barrier. Waiting beyond the local HLC
-// uncertainty bound makes every earlier remote commit visible on this CN.
-func (c *Compile) createIndexLegacyLogtailFrontier() (timestamp.Timestamp, error) {
-	rt := moruntime.ServiceRuntime(c.proc.GetService())
-	if rt == nil || rt.Clock() == nil {
-		return timestamp.Timestamp{}, moerr.NewInternalError(c.proc.Ctx,
-			"missing transaction clock for CREATE INDEX snapshot refresh")
-	}
-	if rt.Clock().MaxOffset() < 0 {
-		return timestamp.Timestamp{}, moerr.NewInternalError(c.proc.Ctx,
-			"negative transaction clock offset for CREATE INDEX snapshot refresh")
-	}
-	_, upperBound := rt.Clock().Now()
-	if upperBound.PhysicalTime < 0 || upperBound.PhysicalTime == math.MaxInt64 {
-		return timestamp.Timestamp{}, moerr.NewInternalError(c.proc.Ctx,
-			"CREATE INDEX snapshot refresh timestamp overflow")
-	}
-	minimum := timestamp.Timestamp{PhysicalTime: upperBound.PhysicalTime + 1}
-	if c.proc.Base.TxnClient == nil {
-		return timestamp.Timestamp{}, moerr.NewInternalError(c.proc.Ctx,
-			"missing transaction client for CREATE INDEX snapshot refresh")
-	}
-	applied, err := c.proc.Base.TxnClient.WaitLogTailAppliedAt(c.proc.Ctx, minimum)
-	if err != nil {
-		return timestamp.Timestamp{}, err
-	}
-	if applied.Less(minimum) {
-		return timestamp.Timestamp{}, moerr.NewInternalError(c.proc.Ctx,
-			"CREATE INDEX snapshot refresh did not reach the required timestamp")
-	}
-	return applied, nil
 }
 
 func (s *Scope) doCreateIndex(
@@ -3912,7 +3862,7 @@ func makeNewDropConstraint(oldCt *engine.ConstraintDef, dropName string) (*engin
 			pred := func(fkDef *plan.ForeignKeyDef) bool {
 				return fkDef.Name == dropName
 			}
-			def.Fkeys = plan2.RemoveIf[*plan.ForeignKeyDef](def.Fkeys, pred)
+			def.Fkeys = slices.DeleteFunc(def.Fkeys, pred)
 			oldCt.Cts[i] = def
 		case *engine.IndexDef:
 			pred := func(index *plan.IndexDef) bool {
@@ -3924,7 +3874,7 @@ func makeNewDropConstraint(oldCt *engine.ConstraintDef, dropName string) (*engin
 				}
 				return index.IndexName == dropName
 			}
-			def.Indexes = plan2.RemoveIf[*plan.IndexDef](def.Indexes, pred)
+			def.Indexes = slices.DeleteFunc(def.Indexes, pred)
 			oldCt.Cts[i] = def
 		}
 	}
@@ -3969,14 +3919,14 @@ func MakeNewCreateConstraint(oldCt *engine.ConstraintDef, c engine.Constraint) (
 			_, ok = ct.(*engine.ForeignKeyDef)
 			return ok
 		}
-		oldCt.Cts = plan2.RemoveIf[engine.Constraint](oldCt.Cts, pred)
+		oldCt.Cts = slices.DeleteFunc(oldCt.Cts, pred)
 		oldCt.Cts = append(oldCt.Cts, c)
 	case *engine.RefChildTableDef:
 		pred = func(ct engine.Constraint) bool {
 			_, ok = ct.(*engine.RefChildTableDef)
 			return ok
 		}
-		oldCt.Cts = plan2.RemoveIf[engine.Constraint](oldCt.Cts, pred)
+		oldCt.Cts = slices.DeleteFunc(oldCt.Cts, pred)
 		oldCt.Cts = append(oldCt.Cts, c)
 	case *engine.IndexDef:
 		ok := false
@@ -4054,7 +4004,7 @@ func setRefChildTableIDs(constraintDef *engine.ConstraintDef, tableIDs []uint64)
 		seen[tableID] = struct{}{}
 		canonical = append(canonical, tableID)
 	}
-	constraintDef.Cts = plan2.RemoveIf(
+	constraintDef.Cts = slices.DeleteFunc(
 		constraintDef.Cts,
 		func(constraint engine.Constraint) bool {
 			_, ok := constraint.(*engine.RefChildTableDef)
@@ -4085,7 +4035,7 @@ func addRefChildTableIDs(constraintDef *engine.ConstraintDef, added []uint64) {
 
 func removeRefChildTableID(constraintDef *engine.ConstraintDef, removed uint64) {
 	tableIDs := canonicalRefChildTableIDs(constraintDef)
-	tableIDs = plan2.RemoveIf(tableIDs, func(tableID uint64) bool {
+	tableIDs = slices.DeleteFunc(tableIDs, func(tableID uint64) bool {
 		return tableID == removed
 	})
 	setRefChildTableIDs(constraintDef, tableIDs)
@@ -4244,7 +4194,16 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
 
-	if rel.GetTableDef(c.proc.Ctx).TableType == catalog.SystemExternalRel {
+	if tableDef := rel.GetTableDef(c.proc.Ctx); tableDef.TableType == catalog.SystemExternalRel {
+		// Terminal truncation decision on the live relation: cached and
+		// synthesized TRUNCATE scopes execute without the planner admission,
+		// so a read-only file external mapping must fail here too instead of
+		// being silently acknowledged as a no-op (issue #31920). Writable
+		// mappings get their dedicated rejection; other external mappings
+		// keep the existing no-op contract.
+		if err := plan2.RejectFileExternalTruncate(c.proc.Ctx, tableDef, table); err != nil {
+			return err
+		}
 		return nil
 	}
 
@@ -4305,7 +4264,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		}
 	}
 
-	// TRUNCATE is a copy-and-swap rebuild: it creates a replacement relation
+	// TRUNCATE creates an empty replacement relation
 	// before the ordinary DROP path retires the old physical generation. Reuse
 	// ALTER's lineage publication protocol so the replacement remains the live
 	// branch child and the old generation stays protected for DIFF/MERGE.
@@ -4325,12 +4284,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
 			return err
 		}
-		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, db, table, "TRUNCATE"); err != nil {
+		logicalID := rel.GetTableIdentity().LogicalID
+		databaseID := rel.GetTableDef(c.proc.Ctx).GetDbId()
+		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "TRUNCATE"); err != nil {
 			return err
 		}
 		if !lineagePlan.enabled {
 			var hasLatestHistory bool
-			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, db, table); err != nil {
+			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID); err != nil {
 				return err
 			}
 			if hasLatestHistory {
@@ -4357,14 +4318,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
-	oldLogicalId := tableDef.GetLogicalId()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
-	if oldLogicalId != 0 {
-		createOpts = createOpts.WithKeepLogicalId(oldLogicalId)
-	}
+	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	// Same reason as the ALTER ... COPY replica: the recreate goes through regenerated
 	// DDL, which cannot express relkind. It also keeps the table's CHECK constraint
 	// names, so skip the 3822 sibling scan for this internal recreate, and it
@@ -4434,6 +4391,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err := c.runSqlWithAccountIdAndOptions(dropSQL, int32(accountID), dropOpts); err != nil {
 			return err
 		}
+		// TRUNCATE replaces the physical table, so replay its bound expressions.
+		originalCtx := c.proc.Ctx
+		c.proc.Ctx = plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		defer func() { c.proc.Ctx = originalCtx }()
 		return c.runSqlWithAccountIdAndOptions(createSQL, int32(accountID), createOpts)
 	}
 	if !isTemp {
@@ -4459,6 +4420,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
 	if lineagePlan.enabled {
+		lineagePlan.clearsRows = true
 		if err = c.preserveAlterDataBranchLineage(
 			lineagePlan, oldID, newID, db, table,
 		); err != nil {
@@ -4578,6 +4540,11 @@ func (c *Compile) deleteRolePrivilegesForDroppedDatabase(accountID uint32, datab
 }
 
 func (c *Compile) deleteRolePrivilegesForDroppedRelation(objectID uint64) error {
+	// Partition redefinition drops the old physical table while its grants
+	// continue to name the same logical object.
+	if objectID != 0 && objectID == c.replacementTable.LogicalID {
+		return nil
+	}
 	ignoreForeignKey, _ := c.proc.Ctx.Value(defines.IgnoreForeignKey{}).(bool)
 	// Database recursion and ALTER/TRUNCATE replacement set this flag. The
 	// former is cleaned once by DropDatabase; the latter preserves logical ID.
@@ -5014,7 +4981,7 @@ func (s *Scope) dropTableSingleResolved(
 	if !c.disableLock &&
 		!isTemp &&
 		c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		if !c.scalarDropLifecycle() {
+		if !c.scopedDropLifecycle() {
 			if err = lockDroppedRelation(c, dbName, tblName, rel, !isView && !isSource); err != nil {
 				return err
 			}
@@ -5352,7 +5319,7 @@ func (s *Scope) CreateSequence(c *Compile) error {
 		if err != nil {
 			return err
 		}
-		err = rel.Write(c.proc.Ctx, bat)
+		err = rel.Write(c.proc.Ctx, bat, plan2.Sequence_cols_name)
 		if err != nil {
 			return err
 		}
@@ -5474,7 +5441,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 		if rel == nil {
 			return moerr.NewLockTableNotFound(c.proc.Ctx)
 		}
-		err = rel.Write(c.proc.Ctx, bat)
+		err = rel.Write(c.proc.Ctx, bat, plan2.Sequence_cols_name)
 		if err != nil {
 			return err
 		}
@@ -5488,9 +5455,20 @@ func (s *Scope) TableClone(c *Compile) error {
 		created bool
 	)
 
+	if b, ok := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); ok {
+		if b.staged != nil {
+			b.staged.CleanOnlyData()
+		}
+	}
+
 	clonePlan := s.Plan.GetDdl().GetCloneTable()
 
 	if clonePlan.CreateTable != nil {
+		var clone *table_clone.TableCloneCtx
+		if !clonePlan.CreateTable.GetDdl().GetCreateTable().GetTemporary() {
+			clone = s.RootOp.(*table_clone.TableClone).Ctx
+			clone.MainAutoIncrementSeeded = false
+		}
 		s.Plan = clonePlan.CreateTable
 		originalCtx := c.proc.Ctx
 		marked := c.proc.GetSessionInfo() != nil && c.proc.GetSessionInfo().IsRestore
@@ -5499,7 +5477,8 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 		err = func() error {
 			defer func() { c.proc.Ctx = originalCtx }()
-			return s.createTable(c, func() { created = true })
+			defer gotrace.StartRegion(c.proc.Ctx, "clone create table").End()
+			return s.createTable(c, func() { created = true }, clone)
 		}()
 		if err != nil {
 			return err
@@ -5509,6 +5488,7 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 	}
 
+	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
 	return s.RestoreTable(c, clonePlan)
 }
 
@@ -5562,7 +5542,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		tableDef = dstRelation.GetTableDef(c.proc.Ctx)
 		tblName = physicalName
 	}
-	logutil.Infof("[RestoreTable] BEGIN %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] BEGIN %s.%s", dbName, tblName)
 
 	// 1. drop the CDC tasks CreateTable registered, before cloning data.
 	if err := DropAllIndexCdcTasks(c, tableDef, dbName, tblName); err != nil {
@@ -5587,7 +5567,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	}
 
 	// 3. clone main table + index hidden tables (append onto empty).
-	logutil.Infof("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
 	if err := s.Run(c); err != nil {
 		return err
 	}
@@ -5644,7 +5624,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 			return err
 		}
 	}
-	logutil.Infof("[RestoreTable] DONE %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] DONE %s.%s", dbName, tblName)
 	return nil
 }
 
@@ -5689,11 +5669,6 @@ func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, table
 	var def plan2.AlterSequenceEffectiveDefinition
 	var bat batch.Batch
 	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
 
 	// typ is sequenece's type now
 	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
@@ -5726,11 +5701,6 @@ func makeSequenceAlterBatch(ctx context.Context, stmt *tree.AlterSequence, table
 func makeSequenceInitBatch(ctx context.Context, stmt *tree.CreateSequence, tableDef *plan.TableDef, proc *process.Process) (*batch.Batch, error) {
 	var bat batch.Batch
 	bat.SetRowCount(1)
-	attrs := make([]string, len(plan2.Sequence_cols_name))
-	for i := range attrs {
-		attrs[i] = plan2.Sequence_cols_name[i]
-	}
-	bat.Attrs = attrs
 
 	typ := plan2.MakeTypeByPlan2Type(tableDef.Cols[0].Typ)
 	sequence_cols_num := 7
@@ -6008,7 +5978,11 @@ func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.Cr
 			minValue = 0
 		}
 	} else {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
+		val, valErr := getSequenceValue[T](ctx, "MINVALUE", stmt.MinValue.Minus, stmt.MinValue.Num)
+		if valErr != nil {
+			return 0, 0, 0, 0, valErr
+		}
+		minValue = val
 	}
 
 	if stmt.MaxValue == nil {
@@ -6016,7 +5990,11 @@ func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.Cr
 		// We will get real value later.
 		maxValue = 0
 	} else {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
+		val, valErr := getSequenceValue[T](ctx, "MAXVALUE", stmt.MaxValue.Minus, stmt.MaxValue.Num)
+		if valErr != nil {
+			return 0, 0, 0, 0, valErr
+		}
+		maxValue = val
 	}
 
 	if stmt.StartWith == nil {
@@ -6027,7 +6005,11 @@ func makeSequenceParam[T constraints.Integer](ctx context.Context, stmt *tree.Cr
 			startNum = maxValue
 		}
 	} else {
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
+		val, valErr := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
+		if valErr != nil {
+			return 0, 0, 0, 0, valErr
+		}
+		startNum = val
 	}
 
 	return incrNum, minValue, maxValue, startNum, nil
@@ -6058,7 +6040,11 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	// if alter minValue of sequence
 	preMinValue := result[1]
 	if stmt.MinValue != nil {
-		minValue = getValue[T](stmt.MinValue.Minus, stmt.MinValue.Num)
+		val, valErr := getSequenceValue[T](ctx, "MINVALUE", stmt.MinValue.Minus, stmt.MinValue.Num)
+		if valErr != nil {
+			return 0, 0, 0, 0, 0, false, false, valErr
+		}
+		minValue = val
 	} else {
 		minValue = getInterfaceValue[T](preMinValue)
 	}
@@ -6066,7 +6052,11 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 	// if alter maxValue of sequence
 	preMaxValue := result[2]
 	if stmt.MaxValue != nil {
-		maxValue = getValue[T](stmt.MaxValue.Minus, stmt.MaxValue.Num)
+		val, valErr := getSequenceValue[T](ctx, "MAXVALUE", stmt.MaxValue.Minus, stmt.MaxValue.Num)
+		if valErr != nil {
+			return 0, 0, 0, 0, 0, false, false, valErr
+		}
+		maxValue = val
 	} else {
 		maxValue = getInterfaceValue[T](preMaxValue)
 	}
@@ -6094,7 +6084,11 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		// restart is persisted in the row, so the next NEXTVAL in every
 		// session returns exactly n; the altering session's curval cache is
 		// irrelevant here.
-		startNum = getValue[T](stmt.StartWith.Minus, stmt.StartWith.Num)
+		startVal, startValErr := getSequenceValue[T](ctx, "STARTVALUE", stmt.StartWith.Minus, stmt.StartWith.Num)
+		if startValErr != nil {
+			return 0, 0, 0, 0, 0, false, false, startValErr
+		}
+		startNum = startVal
 		if (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
 			lastNum = startNum
 			isCalled = false
@@ -6226,6 +6220,91 @@ func getInterfaceValue[T constraints.Integer](val interface{}) T {
 		return T(val)
 	}
 	return 0
+}
+
+// getSequenceValue converts one explicitly supplied CREATE/ALTER sequence
+// parameter to the sequence's declared integer type, rejecting any literal
+// whose magnitude or sign does not fit that domain instead of narrowing it
+// silently (#31908: smallint START WITH 70000 came back from nextval as
+// 4464, smallint unsigned START WITH -1 as 65535). The error reports the
+// value the user wrote, never a wrapped replica of it. INCREMENT stays
+// outside this contract: it is persisted as int64 with its own well-formed
+// input check and keeps accepting any representable int64 literal.
+func getSequenceValue[T constraints.Integer](ctx context.Context, clause string, minus bool, num any) (T, error) {
+	// The grammar splits a leading minus into its own token, so Num is the
+	// literal's magnitude (int64 up to MaxInt64, uint64 beyond); keep a
+	// defensive path for a signed magnitude.
+	neg := minus
+	var mag uint64
+	switch n := num.(type) {
+	case uint64:
+		mag = n
+	case int64:
+		if n < 0 {
+			mag = uint64(-n)
+			neg = !neg
+		} else {
+			mag = uint64(n)
+		}
+	default:
+		return 0, moerr.NewInvalidInputf(ctx, "%s value for sequence must be an integer", clause)
+	}
+	orig := strconv.FormatUint(mag, 10)
+	if neg {
+		orig = "-" + orig
+	}
+	signed := false
+	var maxPos, maxNeg uint64
+	switch any(T(0)).(type) {
+	case int16:
+		signed, maxPos, maxNeg = true, math.MaxInt16, 1<<15
+	case int32:
+		signed, maxPos, maxNeg = true, math.MaxInt32, 1<<31
+	case int64:
+		signed, maxPos, maxNeg = true, math.MaxInt64, 1<<63
+	case uint16:
+		maxPos = math.MaxUint16
+	case uint32:
+		maxPos = math.MaxUint32
+	case uint64:
+		maxPos = math.MaxUint64
+	}
+	if neg && mag == 0 {
+		// -0 is exactly 0 and fits every integer domain.
+		return 0, nil
+	}
+	if (neg && (!signed || mag > maxNeg)) || (!neg && mag > maxPos) {
+		return 0, moerr.NewInvalidInputf(ctx, "%s (%s) is out of range for sequence data type %s", clause, orig, sequenceTypeName[T]())
+	}
+	if neg {
+		// |mag| <= 2^(w-1): int64(mag) is exact below the sign boundary and
+		// becomes Go's two's-complement MinInt64 at the int64 boundary, so
+		// the negation wraps back to exactly -2^63 for T=int64 and stays
+		// exact for the narrower signed kinds.
+		return T(-int64(mag)), nil
+	}
+	return T(mag), nil
+}
+
+// sequenceTypeName returns the SQL name of the declared sequence integer
+// type, matching types.T String() for the six kinds the sequence switch
+// instantiates.
+func sequenceTypeName[T constraints.Integer]() string {
+	switch any(T(0)).(type) {
+	case int16:
+		return "SMALLINT"
+	case int32:
+		return "INT"
+	case int64:
+		return "BIGINT"
+	case uint16:
+		return "SMALLINT UNSIGNED"
+	case uint32:
+		return "INT UNSIGNED"
+	case uint64:
+		return "BIGINT UNSIGNED"
+	}
+	return "INTEGER"
 }
 
 func doLockTable(
@@ -6430,6 +6509,18 @@ var maybeCreateAutoIncrement = func(
 	def *plan.TableDef,
 	txnOp client.TxnOperator,
 	nameResolver func() string) error {
+	return createAutoIncrement(ctx, sid, db, def, txnOp, nameResolver, nil)
+}
+
+func createAutoIncrement(
+	ctx context.Context,
+	sid string,
+	db engine.Database,
+	def *plan.TableDef,
+	txnOp client.TxnOperator,
+	nameResolver func() string,
+	offsets []incrservice.AutoColumn,
+) error {
 	name := def.Name
 	if nameResolver != nil {
 		name = nameResolver()
@@ -6443,6 +6534,17 @@ var maybeCreateAutoIncrement = func(
 	cols := incrservice.GetAutoColumnFromDef(def)
 	if len(cols) == 0 {
 		return nil
+	}
+
+	// A newly cloned table starts at its final offsets in the creating
+	// transaction. The default offsets for other columns stay intact.
+	for _, initial := range offsets {
+		for i := range cols {
+			if cols[i].ColIndex == initial.ColIndex {
+				cols[i].Offset = initial.Offset
+				break
+			}
+		}
 	}
 
 	return incrservice.GetAutoIncrementService(sid).Create(
@@ -6525,26 +6627,6 @@ func maybeResetAutoIncrement(
 		}
 	}
 
-	return nil
-}
-
-// requireCheckRenameProtocol is the sender-side safety boundary for the v15
-// AlterTableRenameCol.checks field. Planner checks provide an earlier error,
-// while this check prevents a synthesized or cached plan from sending required
-// CHECK metadata to a receiver whose alter handler cannot apply it.
-func (c *Compile) requireCheckRenameProtocol(checks []*plan.CheckDef) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	value, ok := moruntime.ServiceRuntime(c.proc.GetService()).
-		GetGlobalVariables(moruntime.MOProtocolVersion)
-	version, valid := value.(int64)
-	if !ok || !valid || version < defines.MORPCVersion15 {
-		return moerr.NewNotSupported(
-			c.proc.Ctx,
-			"renaming a column in a table with CHECK constraints requires all services to support protocol version 15",
-		)
-	}
 	return nil
 }
 
@@ -6681,7 +6763,7 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 	}()
 
 	// append account_id
-	accountIdVec := vector.NewVec(types.T_uint32.ToType())
+	accountIdVec := vector.NewVec(types.T_uint32.ToType(), proc.Mp())
 	vecs[0] = accountIdVec
 	err := vector.AppendFixed(accountIdVec, accountId, false, proc.GetMPool())
 	if err != nil {
@@ -6689,7 +6771,7 @@ func getLockBatch(proc *process.Process, accountId uint32, names []string) (*bat
 	}
 	// append names
 	for i, name := range names {
-		nameVec := vector.NewVec(types.T_varchar.ToType())
+		nameVec := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 		vecs[i+1] = nameVec
 		err := vector.AppendBytes(nameVec, []byte(name), false, proc.GetMPool())
 		if err != nil {
@@ -7740,18 +7822,18 @@ func (opts *CDCCreateTaskOptions) ValidateAndFill(
 		case cdc.CDCRequestOptions_StartTs:
 			if value != "" {
 				if startTs, err = CDCStrToTime(value, c.proc.GetSessionInfo().TimeZone); err != nil {
-					err = moerr.NewInternalErrorf(ctx, "invalid startTs: %s, supported timestamp format: `%s`, or `%s`", value, time.DateTime, time.RFC3339)
+					err = moerr.NewInternalErrorf(ctx, "invalid startTs: %s, supported timestamp format: `%s` (interpreted in the session time zone), or `%s` with an explicit offset", value, time.DateTime, time.RFC3339)
 					return
 				}
-				opts.StartTs = startTs.Format(time.RFC3339)
+				opts.StartTs = startTs.Format(time.RFC3339Nano)
 			}
 		case cdc.CDCRequestOptions_EndTs:
 			if value != "" {
 				if endTs, err = CDCStrToTime(value, c.proc.GetSessionInfo().TimeZone); err != nil {
-					err = moerr.NewInternalErrorf(ctx, "invalid endTs: %s, supported timestamp format: `%s`, or `%s`", value, time.DateTime, time.RFC3339)
+					err = moerr.NewInternalErrorf(ctx, "invalid endTs: %s, supported timestamp format: `%s` (interpreted in the session time zone), or `%s` with an explicit offset", value, time.DateTime, time.RFC3339)
 					return
 				}
-				opts.EndTs = endTs.Format(time.RFC3339)
+				opts.EndTs = endTs.Format(time.RFC3339Nano)
 			}
 		case cdc.CDCRequestOptions_MaxSqlLength:
 			if value != "" {

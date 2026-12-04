@@ -89,7 +89,7 @@ func buildIndicatorPlan(t *testing.T, sql string) error {
 	ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
 	stmt, err := parsers.ParseOne(context.Background(), dialect.MYSQL, sql, 1)
 	require.NoError(t, err)
-	_, err = BuildPlan(ctx, stmt, false)
+	_, err = BuildPlan(ctx, stmt, false, nil)
 	return err
 }
 
@@ -140,6 +140,8 @@ func TestIndicatorBinderSurface(t *testing.T) {
 	err = buildIndicatorPlan(t, "select ema(a, 1.5) over (order by a) from select_test.bind_select")
 	require.ErrorContains(t, err, periodError)
 	err = buildIndicatorPlan(t, "select ema(a, null) over (order by a) from select_test.bind_select")
+	require.ErrorContains(t, err, periodError)
+	err = buildIndicatorPlan(t, "select ema(a, json_length(json_extract('bad', '$'))) over (order by a) from select_test.bind_select")
 	require.ErrorContains(t, err, periodError)
 
 	// section 4's foldable-integer domain: deterministic constant period

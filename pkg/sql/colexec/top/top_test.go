@@ -24,6 +24,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,6 +34,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -205,6 +207,109 @@ func TestTop(t *testing.T) {
 	}
 }
 
+func TestTopMultiKeyThresholdAndReset(t *testing.T) {
+	for _, mode := range []string{"fixed", "resident", "spill", "migrate"} {
+		for _, ordered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ordered=%t", mode, ordered), func(t *testing.T) {
+				first, second := newExpression(0), newExpression(1)
+				first.Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
+				second.Typ = first.Typ
+				typs := []types.Type{types.T_int64.ToType(), types.T_int64.ToType()}
+				if mode != "fixed" {
+					typs = append(typs, types.T_varchar.ToType())
+				}
+				tc := newTestCase(t, mpool.MustNewZero(), typs, 2,
+					[]*plan.OrderBySpec{
+						{Expr: first, Flag: plan.OrderBySpec_DESC},
+						{Expr: second, Flag: plan.OrderBySpec_DESC},
+						{Expr: first},
+					})
+				tc.arg.TopValueTag = 42
+				tc.arg.OrderedOutput = ordered
+				tc.proc.SetMessageBoard(message.NewMessageBoard())
+				t.Cleanup(func() {
+					tc.arg.Free(tc.proc, false, nil)
+					tc.proc.Free()
+					require.Zero(t, tc.proc.Mp().CurrNB())
+				})
+				receiver := message.NewMessageReceiver([]int32{42}, message.AddrBroadCastOnCurrentCN(), tc.proc.GetMessageBoard())
+				for generation := range 2 {
+					func() {
+						require.NoError(t, tc.arg.Prepare(tc.proc))
+						if mode == "spill" {
+							tc.arg.ctr.spilling = true
+						}
+						if mode == "migrate" {
+							tc.arg.ctr.residentByteLimit = 512
+						}
+						child := colexec.NewMockOperator()
+						defer child.Free(tc.proc, false, nil)
+						tc.arg.Children = nil
+						tc.arg.AppendChild(child)
+						base := int64(5 - generation*4)
+						for i, row := range [][2]int64{{base, 1}, {base, 2}, {base, 9}, {base + 1, 1}} {
+							bat := batch.NewWithSize(len(typs))
+							child.WithBatchs([]*batch.Batch{bat})
+							for col, value := range row {
+								bat.Vecs[col] = vector.NewVec(typs[col], tc.proc.Mp())
+								require.NoError(t, vector.AppendFixed(bat.Vecs[col], value, false, tc.proc.Mp()))
+							}
+							if mode != "fixed" {
+								width := 32
+								if mode == "migrate" && i == 2 {
+									width = 2048
+								}
+								bat.Vecs[2] = vector.NewVec(typs[2], tc.proc.Mp())
+								require.NoError(t, vector.AppendBytes(bat.Vecs[2], bytes.Repeat([]byte("x"), width), false, tc.proc.Mp()))
+							}
+							bat.SetRowCount(1)
+						}
+						child.WithBatchCallback(func(i int) {
+							msgs, _, err := receiver.ReceiveMessage(false, tc.proc.Ctx)
+							require.NoError(t, err)
+							if i == 2 {
+								require.Len(t, msgs, 1, "满 K 后才可发布阈值")
+								zm := msgs[0].(message.TopValueMessage).TopValueZM
+								require.Equal(t, base, types.DecodeInt64(zm.GetMaxBuf()))
+							} else {
+								require.Empty(t, msgs, "K 未满或首键阈值未变时不能发布新阈值")
+							}
+							if mode == "migrate" && i == 2 {
+								require.True(t, tc.arg.ctr.boundedResident)
+								require.False(t, tc.arg.ctr.spilling)
+							}
+							if mode == "migrate" && i == 3 {
+								ctr := &tc.arg.ctr
+								require.True(t, ctr.spilling)
+								require.Positive(t, ctr.spillOffset)
+								// The secondary-key replacement happened after migration.
+								// The retained batch now holds one column per key.
+								require.Len(t, ctr.bat.Vecs, len(ctr.poses))
+								require.Equal(t, keyPositions(len(ctr.poses)), ctr.batPoses)
+							}
+						})
+						var keys, secondary []int64
+						for {
+							result, err := vm.Exec(tc.arg, tc.proc)
+							require.NoError(t, err)
+							if result.Batch == nil {
+								break
+							}
+							keys = append(keys, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])...)
+							secondary = append(secondary, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[1])...)
+						}
+						require.Equal(t, []int64{base + 1, base}, keys)
+						require.Equal(t, []int64{1, 9}, secondary)
+						require.Equal(t, mode == "spill" || mode == "migrate", tc.arg.ctr.spilling)
+						tc.arg.Reset(tc.proc, false, nil)
+						require.Nil(t, tc.arg.ctr.topValueZM)
+					}()
+				}
+			})
+		}
+	}
+}
+
 func TestTopKeepsColumnLayoutAcrossTypedNullBatches(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -362,11 +467,11 @@ func TestTopFreesExecutorsAfterPartialOrderEvalError(t *testing.T) {
 
 type topErrorExpressionExecutor struct{ err error }
 
-func (e topErrorExpressionExecutor) Eval(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (e topErrorExpressionExecutor) Eval(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, e.err
 }
 
-func (e topErrorExpressionExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, []bool) (*vector.Vector, error) {
+func (e topErrorExpressionExecutor) EvalWithoutResultReusing(*process.Process, []*batch.Batch, *bitmap.Bitmap) (*vector.Vector, error) {
 	return nil, e.err
 }
 
@@ -558,7 +663,7 @@ func newTopInt64ValueBatch(t *testing.T, proc *process.Process, value int64, nul
 	if null {
 		vec = vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
 	} else {
-		vec = vector.NewVec(types.T_int64.ToType())
+		vec = vector.NewVec(types.T_int64.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendFixedList(vec, []int64{value}, nil, proc.Mp()))
 	}
 	bat.Vecs[0] = vec
@@ -584,7 +689,7 @@ func newTopVarcharBatch(t *testing.T, proc *process.Process, null bool) *batch.B
 	if null {
 		bat.Vecs[0] = vector.NewConstNull(types.T_varchar.ToType(), 1, proc.Mp())
 	} else {
-		bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType())
+		bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
 		require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte("b"), false, proc.Mp()))
 	}
 	bat.SetRowCount(1)
@@ -603,11 +708,11 @@ func TestTopCopiesNullVarlenaRow(t *testing.T) {
 	require.NoError(t, err)
 
 	bat := batch.NewWithSize(2)
-	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
+	bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), tc.proc.Mp())
 	err = vector.AppendFixedList(bat.Vecs[0], []int64{2, 1}, nil, tc.proc.Mp())
 	require.NoError(t, err)
 
-	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), tc.proc.Mp())
 	err = vector.AppendBytes(bat.Vecs[1], []byte("seed"), false, tc.proc.Mp())
 	require.NoError(t, err)
 	err = vector.AppendBytes(bat.Vecs[1], nil, true, tc.proc.Mp())
@@ -659,14 +764,14 @@ func TestTopOrdersFloatNaNLastAndUsesSecondaryKey(t *testing.T) {
 			require.NoError(t, testCase.arg.Prepare(testCase.proc))
 
 			bat := batch.NewWithSize(2)
-			bat.Vecs[0] = vector.NewVec(types.T_float64.ToType())
+			bat.Vecs[0] = vector.NewVec(types.T_float64.ToType(), testCase.proc.Mp())
 			for _, value := range []float64{
 				math.Float64frombits(0x7ff8000000000002), 1, -1,
 				math.Float64frombits(0x7ff8000000000001),
 			} {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], value, false, testCase.proc.Mp()))
 			}
-			bat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+			bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), testCase.proc.Mp())
 			require.NoError(t, vector.AppendFixedList(bat.Vecs[1], []int64{2, 20, 10, 1}, nil, testCase.proc.Mp()))
 			bat.SetRowCount(4)
 			resetChildren(testCase.arg, []*batch.Batch{bat, batch.EmptyBatch})
@@ -719,8 +824,8 @@ func TestTopUniqueOrderPrefixes(t *testing.T) {
 				resetChildren(tc.arg, bats)
 				for i, ids := range [][]int64{{7, 2, 8, 3}, {5, 1, 6, 4}} {
 					bat := bats[i]
-					bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-					bat.Vecs[1] = vector.NewVec(types.T_int64.ToType())
+					bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
+					bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
 					require.NoError(t, vector.AppendFixedList(bat.Vecs[0], []int64{1, 1, 2, 2}, nil, tc.proc.Mp()))
 					require.NoError(t, vector.AppendFixedList(bat.Vecs[1], ids, nil, tc.proc.Mp()))
 					bat.SetRowCount(len(ids))
@@ -858,8 +963,8 @@ func testTopSpillOutputUsesRowAndByteBounds(t *testing.T, limit int, orderedOutp
 	for highest := inputRows; highest > 0; {
 		rows := min(batchRows, highest)
 		bat := batch.NewWithSize(2)
-		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
-		bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType())
+		bat.Vecs[0] = vector.NewVec(types.T_int64.ToType(), tc.proc.Mp())
+		bat.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), tc.proc.Mp())
 		for i := range rows {
 			key := int64(highest - i)
 			require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, tc.proc.Mp()))
@@ -902,44 +1007,6 @@ func testTopSpillOutputUsesRowAndByteBounds(t *testing.T, limit int, orderedOutp
 	tc.arg.GetChildren(0).Free(tc.proc, false, nil)
 	tc.proc.Free()
 	require.Zero(t, tc.proc.Mp().CurrNB())
-}
-
-func TestTopSpillPrepareParamMetadata(t *testing.T) {
-	mp := mpool.MustNewZero()
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
-	arg := &Top{
-		Limit: plan2.MakePlan2Uint64ConstExprWithType(topSpillThreshold + 1),
-		Fs: []*plan.OrderBySpec{{
-			Expr: newExpression(0),
-		}},
-	}
-	src := batch.NewWithSize(1)
-	vec := vector.NewVec(types.T_text.ToType())
-	require.NoError(t, vector.AppendBytes(vec, []byte("1"), false, mp))
-	require.NoError(t, vector.AppendBytes(vec, []byte("2"), false, mp))
-	vec.SetPrepareParamKinds([]vector.PrepareParamKind{
-		vector.PrepareParamInteger, vector.PrepareParamNone,
-	})
-	require.NoError(t, vec.SetIsBinaryStringAt(0, true))
-	src.Vecs[0] = vec
-	src.SetRowCount(2)
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{src})
-	arg.AppendChild(child)
-	require.NoError(t, arg.Prepare(proc))
-	result, err := vm.Exec(arg, proc)
-	require.NoError(t, err)
-	require.NotNil(t, result.Batch)
-	require.Equal(t, vector.PrepareParamInteger,
-		result.Batch.Vecs[0].GetPrepareParamKindAt(0))
-	require.Equal(t, vector.PrepareParamNone,
-		result.Batch.Vecs[0].GetPrepareParamKindAt(1))
-	require.True(t, result.Batch.Vecs[0].GetIsBinaryStringAt(0))
-	require.False(t, result.Batch.Vecs[0].GetIsBinaryStringAt(1))
-
-	child.Free(proc, false, nil)
-	arg.Free(proc, false, nil)
-	proc.Free()
-	require.Zero(t, mp.CurrNB())
 }
 
 func TestTopSpillEvalHonorsCancellationAfterInput(t *testing.T) {
@@ -1348,4 +1415,42 @@ func resetChildren(arg *Top, bats []*batch.Batch) *colexec.MockOperator {
 	arg.Children = nil
 	arg.AppendChild(op)
 	return op
+}
+
+// A column that is not a key needs no order: GEOMETRY32 payloads and keys work.
+func TestTopGeometry32(t *testing.T) {
+	typs := []types.Type{types.T_int64.ToType(), types.T_geometry32.ToType()}
+	for _, key := range []int32{0, 1} {
+		mp := mpool.MustNewZero()
+		expr := newExpression(key)
+		expr.Typ = plan.Type{Id: int32(typs[key].Oid), NotNullable: true}
+		tc := newTestCase(t, mp, typs, 2, []*plan.OrderBySpec{{Expr: expr}})
+		child := colexec.NewMockOperator()
+		tc.arg.Children = nil
+		tc.arg.AppendChild(child)
+		for _, row := range []int64{3, 1, 2} {
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(typs[0], tc.proc.Mp())
+			bat.Vecs[1] = vector.NewVec(typs[1], tc.proc.Mp())
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], row, false, tc.proc.Mp()))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], bytes.Repeat([]byte{byte(row)}, 40), false, tc.proc.Mp()))
+			bat.SetRowCount(1)
+			child.WithBatchs([]*batch.Batch{bat})
+		}
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		var got []int64
+		for {
+			result, err := vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			if result.Batch == nil {
+				break
+			}
+			got = append(got, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])...)
+		}
+		require.Equal(t, []int64{1, 2}, got)
+		tc.arg.Free(tc.proc, false, nil)
+		child.Free(tc.proc, false, nil)
+		tc.proc.Free()
+		require.Zero(t, mp.CurrNB())
+	}
 }

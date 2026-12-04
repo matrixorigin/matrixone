@@ -28,7 +28,6 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -141,7 +140,7 @@ func ConstructCNTombstoneObjectsTransferFlow(
 	logs = append(logs, zap.Int("origin-tombstoneObjects", len(tombstoneObjects)))
 
 	if tombstoneObjects, err = ioutil.CoarseFilterTombstoneObject(
-		ctx, deletedObjectsIter, tombstoneObjects, fs); err != nil {
+		ctx, deletedObjectsIter, tombstoneObjects, fs, mp); err != nil {
 		return nil, logs, err
 	} else if len(tombstoneObjects) == 0 {
 		return nil, logs, nil
@@ -223,7 +222,9 @@ type TransferFlow struct {
 	sourcer           engine.Reader
 	isObjectDeletedFn func(*objectio.ObjectId) bool
 	newDataObjects    []objectio.ObjectStats
-	buffer            *containers.OneSchemaBatchBuffer
+	attrs             []string
+	attrTypes         []types.Type
+	buffer            *batch.FreeList // batches of attrTypes
 	staged            *batch.Batch
 	sinker            *ioutil.Sinker
 	// sinkerOpts ride through WithTransferSinkerOption: fillDefaults
@@ -242,16 +243,11 @@ type TransferFlow struct {
 
 func (flow *TransferFlow) fillDefaults() {
 	pkType := plan2.ExprType2Type(&flow.table.tableDef.Cols[flow.table.primaryIdx].Typ)
+	flow.attrs, flow.attrTypes = objectio.GetTombstoneSchema(
+		pkType, flow.hiddenSelection,
+	)
 	if flow.buffer == nil {
-		attrs, attrTypes := objectio.GetTombstoneSchema(
-			pkType, flow.hiddenSelection,
-		)
-		flow.buffer = containers.NewOneSchemaBatchBuffer(
-			mpool.MB*8,
-			attrs,
-			attrTypes,
-			false,
-		)
+		flow.buffer = batch.NewFreeListWithLimit(mpool.MB * 8)
 	}
 	if flow.sinker == nil {
 		opts := make([]ioutil.SinkerOption, 0, len(flow.sinkerOpts)+3)
@@ -275,27 +271,16 @@ func (flow *TransferFlow) fillDefaults() {
 }
 
 func (flow *TransferFlow) getBuffer() *batch.Batch {
-	return flow.buffer.Fetch()
+	return flow.buffer.Get(flow.attrTypes, flow.mp)
 }
 
 func (flow *TransferFlow) putBuffer(bat *batch.Batch) {
-	flow.buffer.Putback(bat, flow.mp)
+	flow.buffer.Put(bat, flow.mp)
 }
 
 func (flow *TransferFlow) Process(ctx context.Context) error {
-	for {
-		buffer := flow.getBuffer()
-		defer flow.putBuffer(buffer)
-		done, err := flow.sourcer.Read(ctx, buffer.Attrs, nil, flow.mp, buffer)
-		if err != nil {
-			return err
-		}
-		if done {
-			break
-		}
-		if err := flow.processOneBatch(ctx, buffer); err != nil {
-			return err
-		}
+	if err := flow.processSource(ctx); err != nil {
+		return err
 	}
 
 	if err := flow.transferStaged(ctx); err != nil {
@@ -303,6 +288,23 @@ func (flow *TransferFlow) Process(ctx context.Context) error {
 	}
 
 	return flow.sinker.Sync(ctx)
+}
+
+// processSource stages the rows of every batch the source reads, one batch at
+// a time in the same buffer.
+func (flow *TransferFlow) processSource(ctx context.Context) error {
+	buffer := flow.getBuffer()
+	defer flow.putBuffer(buffer)
+	for {
+		buffer.CleanOnlyData()
+		done, err := flow.sourcer.Read(ctx, flow.attrs, nil, flow.mp, buffer)
+		if err != nil || done {
+			return err
+		}
+		if err := flow.processOneBatch(ctx, buffer); err != nil {
+			return err
+		}
+	}
 }
 
 func (flow *TransferFlow) getStaged() *batch.Batch {

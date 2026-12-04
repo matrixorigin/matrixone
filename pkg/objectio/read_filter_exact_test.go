@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -38,7 +39,7 @@ func TestReadFilterExactUnsortedMembership(t *testing.T) {
 	for _, oid := range []types.T{types.T_varchar, types.T_varbinary} {
 		for _, count := range []int{0, 1, 2, 8, 9, 64} {
 			t.Run(fmt.Sprintf("%s/keys=%d", oid, count), func(t *testing.T) {
-				vec := vector.NewVec(oid.ToType())
+				vec := vector.NewVec(oid.ToType(), mp)
 				defer vec.Free(mp)
 				needles := make([][]byte, count)
 				for i := range needles {
@@ -69,8 +70,8 @@ func TestReadFilterExactUnsortedMembership(t *testing.T) {
 				for _, needle := range needles {
 					clear(needle) // The descriptor must own its search values.
 				}
-				require.Equal(t, want, search.search(vec, false))
-				require.Equal(t, want, search.search(vec, false), "reuse must not consume or reorder search state")
+				require.Equal(t, want, filterSearchRows(search, vec, false))
+				require.Equal(t, want, filterSearchRows(search, vec, false), "reuse must not consume or reorder search state")
 			})
 		}
 	}
@@ -92,7 +93,7 @@ func TestReadFilterExactLengthOrdering(t *testing.T) {
 				prefix := bytes.Repeat([]byte{'a'}, 32)
 				needles := make([][]byte, count)
 				members := make(map[string]struct{}, count)
-				vec := vector.NewVec(oid.ToType())
+				vec := vector.NewVec(oid.ToType(), mp)
 				defer vec.Free(mp)
 				for i := range needles {
 					suffixLen := 0
@@ -147,8 +148,8 @@ func TestReadFilterExactLengthOrdering(t *testing.T) {
 								want = append(want, int64(row))
 							}
 						}
-						require.Equal(t, want, search.search(vec, sorted))
-						require.Equal(t, want, combined.search(vec, sorted))
+						require.Equal(t, want, filterSearchRows(search, vec, sorted))
+						require.Equal(t, want, filterSearchRows(combined, vec, sorted))
 						payload, err := vec.MarshalBinary()
 						require.NoError(t, err)
 						encoded := append([]byte(nil), EncodeIOEntryHeader(&IOEntryHeader{
@@ -161,7 +162,7 @@ func TestReadFilterExactLengthOrdering(t *testing.T) {
 						probe := &validatedVectorBytesProbe{
 							backing: data.(validatedVectorCacheDataMarker).validatedVectorBackingForScope(),
 						}
-						got, err := SearchCachedVector(fileservice.IOEntry{CachedData: probe}, combined, sorted)
+						got, err := searchCachedRows(fileservice.IOEntry{CachedData: probe}, combined, sorted)
 						require.NoError(t, err)
 						require.Equal(t, want, got)
 						require.Zero(t, probe.bytesCalls.Load(), "search must not clone the sealed backing")
@@ -194,7 +195,7 @@ func BenchmarkReadFilterExactSearch(b *testing.B) {
 					require.NoError(b, err)
 					want = rows
 				} else {
-					vec = vector.NewVec(types.T_varchar.ToType())
+					vec = vector.NewVec(types.T_varchar.ToType(), mp)
 					for row := 0; row < rows; row++ {
 						value := 2*((row*31)%count) + 1
 						if shape == "first-hit" {
@@ -214,24 +215,29 @@ func BenchmarkReadFilterExactSearch(b *testing.B) {
 				if shape == "sorted" {
 					require.NoError(b, vec.InplaceSort(mp))
 				}
-				run := func(b *testing.B, find func() []int64) {
+				run := func(b *testing.B, find func(*bitmap.Bitmap)) {
+					var out bitmap.Bitmap
+					defer out.Free()
+					require.NoError(b, out.InitWithSize(int64(vec.Length()), mp))
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						if got := find(); len(got) != want {
-							b.Fatalf("matched %d rows, want %d", len(got), want)
+						out.Clear()
+						find(&out)
+						if got := out.Count(); got != want {
+							b.Fatalf("matched %d rows, want %d", got, want)
 						}
 					}
 				}
 				b.Run("current", func(b *testing.B) {
-					run(b, func() []int64 { return search.search(vec, shape == "sorted") })
+					run(b, func(out *bitmap.Bitmap) { search.search(vec, shape == "sorted", out) })
 				})
 				if shape == "miss" || shape == "mixed" || shape == "first-hit" || shape == "prefix-hit" {
 					// Keep the previous algorithm in the same binary/run as a
 					// control for machine load and compiler changes.
 					linear := vector.VarlenLinearSearchOffsetByValFactory(needles)
 					b.Run("linear", func(b *testing.B) {
-						run(b, func() []int64 { return linear(vec) })
+						run(b, func(out *bitmap.Bitmap) { linear(vec, out) })
 					})
 				}
 			})
@@ -246,7 +252,7 @@ func BenchmarkReadFilterExactKeyLengths(b *testing.B) {
 				b.Run(fmt.Sprintf("keys=%d/prefix=%d/%s", count, prefixLen, shape), func(b *testing.B) {
 					mp := mpool.MustNewZero()
 					defer mpool.DeleteMPool(mp)
-					vec := vector.NewVec(types.T_varchar.ToType())
+					vec := vector.NewVec(types.T_varchar.ToType(), mp)
 					defer vec.Free(mp)
 					prefix := string(bytes.Repeat([]byte{'a'}, prefixLen))
 					needles := make([][]byte, count)
@@ -284,20 +290,26 @@ func BenchmarkReadFilterExactKeyLengths(b *testing.B) {
 					}
 					search := NewReadFilterSearch(types.T_varchar, needles)
 					linear := vector.VarlenLinearSearchOffsetByValFactory(needles)
-					run := func(b *testing.B, find func() []int64) {
-						require.Equal(b, want, find())
+					run := func(b *testing.B, find func(*bitmap.Bitmap)) {
+						var out bitmap.Bitmap
+						defer out.Free()
+						require.NoError(b, out.InitWithSize(int64(vec.Length()), mp))
+						find(&out)
+						require.Equal(b, want, bitmapRows(&out))
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if got := find(); len(got) != len(want) {
-								b.Fatalf("matched %d rows, want %d", len(got), len(want))
+							out.Clear()
+							find(&out)
+							if got := out.Count(); got != len(want) {
+								b.Fatalf("matched %d rows, want %d", got, len(want))
 							}
 						}
 					}
 					b.Run("current", func(b *testing.B) {
-						run(b, func() []int64 { return search.search(vec, false) })
+						run(b, func(out *bitmap.Bitmap) { search.search(vec, false, out) })
 					})
-					b.Run("linear", func(b *testing.B) { run(b, func() []int64 { return linear(vec) }) })
+					b.Run("linear", func(b *testing.B) { run(b, func(out *bitmap.Bitmap) { linear(vec, out) }) })
 				})
 			}
 		}
@@ -348,7 +360,7 @@ func BenchmarkReadFilterExactHotRanks(b *testing.B) {
 					needles[i] = append(bytes.Clone(prefix), []byte(fmt.Sprintf("%08d", i))...)
 				}
 				search := NewReadFilterSearch(types.T_varchar, needles)
-				vec := vector.NewVec(types.T_varchar.ToType())
+				vec := vector.NewVec(types.T_varchar.ToType(), mp)
 				defer vec.Free(mp)
 				want := make([]int64, 1024)
 				for i := range want {
@@ -362,18 +374,24 @@ func BenchmarkReadFilterExactHotRanks(b *testing.B) {
 					require.NoError(b, vector.AppendBytes(vec, needles[key], false, mp))
 				}
 				linear := vector.VarlenLinearSearchOffsetByValFactory(needles)
-				run := func(b *testing.B, find func() []int64) {
-					require.Equal(b, want, find())
+				run := func(b *testing.B, find func(*bitmap.Bitmap)) {
+					var out bitmap.Bitmap
+					defer out.Free()
+					require.NoError(b, out.InitWithSize(int64(vec.Length()), mp))
+					find(&out)
+					require.Equal(b, want, bitmapRows(&out))
 					b.ReportAllocs()
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
-						if got := find(); len(got) != len(want) {
+						out.Clear()
+						find(&out)
+						if out.Count() != len(want) {
 							b.Fatal("incorrect membership")
 						}
 					}
 				}
-				b.Run("current", func(b *testing.B) { run(b, func() []int64 { return search.search(vec, false) }) })
-				b.Run("linear", func(b *testing.B) { run(b, func() []int64 { return linear(vec) }) })
+				b.Run("current", func(b *testing.B) { run(b, func(out *bitmap.Bitmap) { search.search(vec, false, out) }) })
+				b.Run("linear", func(b *testing.B) { run(b, func(out *bitmap.Bitmap) { linear(vec, out) }) })
 			})
 		}
 	}
@@ -385,7 +403,7 @@ func TestReadFilterExactMembershipDispatch(t *testing.T) {
 			t.Run(fmt.Sprintf("bytes=%d/keys=%d", size, count), func(t *testing.T) {
 				mp := mpool.MustNewZero()
 				defer mpool.DeleteMPool(mp)
-				vec := vector.NewVec(types.T_varbinary.ToType())
+				vec := vector.NewVec(types.T_varbinary.ToType(), mp)
 				defer vec.Free(mp)
 				needles := make([][]byte, count)
 				var want []int64
@@ -403,7 +421,7 @@ func TestReadFilterExactMembershipDispatch(t *testing.T) {
 				for _, value := range needles {
 					clear(value)
 				}
-				require.Equal(t, want, search.search(vec, false))
+				require.Equal(t, want, filterSearchRows(search, vec, false))
 			})
 		}
 	}
@@ -425,7 +443,7 @@ func TestReadFilterExactConcurrentReuse(t *testing.T) {
 			t.Parallel()
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
-			vec := vector.NewVec(types.T_varchar.ToType())
+			vec := vector.NewVec(types.T_varchar.ToType(), mp)
 			defer vec.Free(mp)
 			want := make([]int64, 32)
 			for i := range want {
@@ -435,7 +453,7 @@ func TestReadFilterExactConcurrentReuse(t *testing.T) {
 			}
 			require.NoError(t, vector.AppendBytes(vec, []byte("owned-key-with-out-of-line-payload-99"), false, mp))
 			for range 4 {
-				require.Equal(t, want, combined.search(vec, false))
+				require.Equal(t, want, filterSearchRows(combined, vec, false))
 			}
 		})
 	}

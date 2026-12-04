@@ -1,8 +1,8 @@
 # MatrixOne 双机主备部署（DRBD + Pacemaker/STONITH）
 
 两台机器，用 DRBD 块级复制整个数据目录，Pacemaker 保证严格单活。
-MatrixOne 以 all-in-one 容器运行，由 Pacemaker 的 `docker-compose` 资源代理启停
-（**不进 systemd**）。RPO = 0，实测切换 12–18s。
+MatrixOne 以 all-in-one 容器运行，由 Pacemaker 的 `ocf:matrixone:docker-compose` 资源代理启停
+（**不进 systemd**）。同步复制的 RPO=0 以 DRBD 正常连接、双端同步及隔离机制通过验收为前提；切换时间受故障检测、隔离和 MO 恢复耗时影响。
 
 支持 RHEL / CentOS / Rocky / AlmaLinux 与 Debian / Ubuntu。
 
@@ -46,7 +46,29 @@ sudo ./mo-ha-deploy.sh --config node1.env --bootstrap --format-drbd --yes
 sudo ./mo-ha-deploy.sh --config node1.env --stages check --yes
 ```
 
-`check` 会核对 quorum / STONITH / DRBD Promoted / 各资源状态，并探测 MO 客户端端口是否已监听；若配置了 `MO_ROOT_PASSWORD`，还会用 `mysql` 客户端（宿主机或容器内）做一次 `select 1` 登录验证（未配置则跳过）。注意容器 Started 只说明进程在跑，不代表 SQL 已可用。
+check 要求 `DRBD_VOLUME` 为块设备，且 `drbdadm status` 确认 `replication:Established`、本端 `disk:UpToDate` 和对端 `peer-disk:UpToDate`。设备或状态缺失、查询失败、对端未连接均记为 FAIL。
+
+同步期间默认每 5 秒采样一次并显示 `[SYNC] DRBD 同步进度`，连续 300 秒无进展记为 FAIL。待同步量低于此前最低值时重置计时。待同步量缺失时，以完成百分比超过此前最高值为准。可通过 `DRBD_SYNC_INTERVAL` 和 `DRBD_SYNC_STALL_TIMEOUT` 调整。
+
+历史失败和资源就绪检查都要求 `pcs status` 包含资源列表（可以明确为空）以及随后的 `Daemon Status:`。出现 `Failed Actions`、`Failed Resource Actions` 或 `Failed Fencing Actions` 时，即使相关设备当前已 Started，检查仍记为 FAIL。
+
+每个节点须至少有一台 Started 的 fencing 候选设备，支持 Pacemaker 动态发现的 SBD。资源就绪以同一份 PCS 状态为准。两个节点须同时 Online，`p_drbd-clone` 须有唯一 Promoted 节点及受管备端（Unpromoted，旧版为 Slave），`p_fs` 和启用的 `p_mo`、`p_vip` 须在 Promoted 节点 Started。维护模式或资源脱离管理时立即记为 FAIL。
+
+单次查询使用 coreutils 的 `timeout`，默认 10 秒，可通过 `CHECK_QUERY_TIMEOUT` 调整。资源就绪轮询至少有 180 秒，窗口内会重试单次 PCS 查询超时。启用 MatrixOne 时可通过 `CHECK_MO_WAIT` 延长窗口。
+
+`pkg` 阶段在两台节点安装随包提供的 MatrixOne 资源代理和 Python 3。已有集群如果已具备 Python 3 和支持 `config --format json` 的 Docker Compose 插件，可以在两台节点的部署目录单独安装代理。
+
+```bash
+sudo install -D -m 0755 agents/heartbeat/docker-compose /usr/lib/ocf/resource.d/matrixone/docker-compose
+```
+
+如果 `p_mo` 仍使用 `ocf:heartbeat:docker-compose`，在维护窗口停用该资源并确认容器已停止。通过离线 CIB 将 `p_mo` 的 provider 改为 `matrixone`，保留现有资源参数和约束，校验后发布并重新启用 `p_mo`。
+
+停机或迁移时，资源代理也会停止能确认属于该配置的活动 `docker compose run` 任务，以便释放共享数据。请在维护前完成需要保留运行的任务。已经退出的临时容器会保留；使用 `--rm` 启动的任务由 Docker 自动清理。
+
+如果 Compose 配置丢失，且仍有属于该配置的活动容器，监控会报错。恢复原配置后，代理才能核对 MatrixOne 等预期服务是否运行。如果配置可读、部分服务缺失，且容器归属清楚，`start` 会尝试一次 `compose up -d` 并重新检查。
+
+服务改名或缩容到零后，如果旧容器仍在运行，代理会报错并阻止启动替代容器。请先确认旧容器已释放数据目录。如果常驻服务已经停止，但同项目的临时任务仍在运行，代理也会阻止启动，直到任务退出或由停机操作结束。
 
 ## 三、验证
 
@@ -56,7 +78,7 @@ sudo drbdadm status mo   # 活动侧 Primary，对侧 peer-disk:UpToDate
 mysql -h 127.0.0.1 -P 6001 -u root -p111 -e "select 1"
 ```
 
-故障演练（对**非活动**节点断电，确认自动切换且数据不丢）：
+隔离代理演练（对**非活动**节点重启，验证 fencing 和重新入群；不代替活动节点故障接管测试）：
 
 ```bash
 sudo stonith_admin --reboot <非活动节点>
@@ -64,7 +86,7 @@ sudo pcs stonith history
 sudo pcs status
 ```
 
-被断电的节点重新上电后会自己回到集群，DRBD 自动重新同步到 `UpToDate`。
+预期被隔离节点重新上电、集群服务启动并恢复通信后重新入群，DRBD 重新同步到双端 `UpToDate`。活动节点断网测试还应验收：对端完成隔离并接管，恢复网卡后原节点无需手动启动即可回到 `Online`，DRBD 补齐数据，始终只有一个 Primary。业务可继续留在接管节点。
 
 ## 四、fencing 参数
 
@@ -84,7 +106,14 @@ FENCE_SHARED_IP="10.0.0.50"; FENCE_PLUG_SELF="3"; FENCE_PLUG_PEER="4"
 # 虚拟化平台：单入口，用 VM 标识区分
 FENCE_SCENARIO="vmware"
 FENCE_SHARED_IP="vcenter.lab"; FENCE_PLUG_SELF="vm-101"; FENCE_PLUG_PEER="vm-102"
+
+# Proxmox：VMID 映射到节点；显式填写当前 agent 要求的 vmtype
+FENCE_SCENARIO="proxmox"
+FENCE_SHARED_IP="pve.example.com"; FENCE_PLUG_SELF="101"; FENCE_PLUG_PEER="102"
+FENCE_LOGIN="hauser@pve"; FENCE_PASSWORD="..."
+FENCE_EXTRA="ipport=8006,vmtype=qemu"
 ```
+
 
 fencing 不能省，也不能用假实现。上线前务必对非活动节点实弹演练一次。
 
@@ -107,4 +136,11 @@ fencing 不能省，也不能用假实现。上线前务必对非活动节点实
 | `mo-ha-deploy.sh` | 一键部署脚本，RPM / DEB 通用 |
 | `deploy.env.example` | 参数模板，复制后修改 |
 | `mo-config/` | MatrixOne all-in-one compose 与 launch/log/tn/cn 配置模板 |
-| `agents/heartbeat/docker-compose` | OCF 资源代理（EL9 的 resource-agents 不含，随包下发） |
+| `agents/heartbeat/docker-compose` | 随包提供的 OCF 代理源码，安装为 `ocf:matrixone:docker-compose` |
+| `backups/20261105-before-fixes/` | 本次修改前的原脚本、env 模板及 SHA-256 校验值 |
+| `backups/20261105-before-proxmox-fix/` | 集成 Proxmox 自动发现修复前的脚本 |
+
+
+备份与修改前原件已逐字节校验。若需回退仓库交付文件，将备份中的 `mo-ha-deploy.sh` 和 `deploy.env.example` 复制回本目录；这只回退文件，不会回滚已执行的系统/集群操作。
+
+相关官方说明：[pcs 离线配置与差异提交](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_high_availability_clusters/assembly_pcs-operation-configuring-and-managing-high-availability-clusters)、[Pacemaker DRBD 克隆参数示例](https://github.com/ClusterLabs/pacemaker/blob/main/doc/sphinx/Pacemaker_Administration/pcs-crmsh.rst)、[fence_pve 代理参数](https://github.com/ClusterLabs/fence-agents/blob/main/agents/pve/fence_pve.py)。

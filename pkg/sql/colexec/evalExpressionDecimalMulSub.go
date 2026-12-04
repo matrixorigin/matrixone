@@ -17,6 +17,7 @@ package colexec
 import (
 	"math"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -210,9 +211,6 @@ func decimalMulSubLiteralValue(planExpr *plan.Expr, executor ExpressionExecutor,
 }
 
 func decimalMulSubSource(v *vector.Vector, column *ColumnExpressionExecutor, n int) bool {
-	if !v.GetGrouping().IsEmpty() {
-		return false
-	}
 	// Generic column evaluation normalizes ordinary constant NULLs to the bound
 	// column type without reading a value payload.
 	if v.IsConstNull() {
@@ -222,7 +220,7 @@ func decimalMulSubSource(v *vector.Vector, column *ColumnExpressionExecutor, n i
 	return t.Oid == types.T_decimal64 && t.Scale == column.typ.Scale && t.Width <= column.typ.Width && v.Length() == n
 }
 
-func (e *decimalMulSubExecutor) Eval(proc *process.Process, batches []*batch.Batch, selected []bool) (*vector.Vector, error) {
+func (e *decimalMulSubExecutor) Eval(proc *process.Process, batches []*batch.Batch, selected *bitmap.Bitmap) (*vector.Vector, error) {
 	n := expressionRowCount(batches)
 	if len(batches) == 0 || selected != nil {
 		return e.root.Eval(proc, batches, selected)
@@ -238,6 +236,7 @@ func (e *decimalMulSubExecutor) Eval(proc *process.Process, batches []*batch.Bat
 	if !decimalMulSubSource(x, e.x, n) || !decimalMulSubSource(y, e.y, n) {
 		return e.root.Eval(proc, batches, selected)
 	}
+
 	e.root.resetResultType(e.root.resultVector)
 	if err := e.root.resultVector.PreExtendAndReset(n); err != nil {
 		return nil, err
@@ -250,7 +249,7 @@ func (e *decimalMulSubExecutor) Eval(proc *process.Process, batches []*batch.Bat
 	return out, nil
 }
 
-func (e *decimalMulSubExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s []bool) (*vector.Vector, error) {
+func (e *decimalMulSubExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.root.EvalWithoutResultReusing(p, b, s)
 }
 func (e *decimalMulSubExecutor) ResetForNextQuery() { e.root.ResetForNextQuery() }

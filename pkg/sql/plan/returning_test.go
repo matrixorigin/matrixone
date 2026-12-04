@@ -106,7 +106,7 @@ func TestDMLReturningRejectsPythonUdf(t *testing.T) {
 	defer stmts[0].Free()
 
 	ctx := &returningPythonUdfCompilerContext{MockCompilerContext: NewMockCompilerContext(true, newPlanTestProcess(t))}
-	_, err = BuildPlan(ctx, stmts[0], false)
+	_, err = BuildPlan(ctx, stmts[0], false, nil)
 	require.ErrorContains(t, err, "DML RETURNING does not support external UDF in RETURNING expression")
 }
 
@@ -293,17 +293,4 @@ func TestReturningFallbackFeature(t *testing.T) {
 		moerr.NewUnsupportedDML(ctx, foreignKeyUnsupportedDMLCause), "legacy INSERT path",
 	))
 	require.Empty(t, returningFallbackFeature(moerr.NewInvalidInput(ctx, "other"), "legacy INSERT path"))
-	require.Equal(t, "primary-key UPDATE on synchronous full-text/vector index", returningUpdatePlannerFeature(
-		newUpdatePlannerRouteError(
-			updatePlannerRejected,
-			updateRouteReasonIrregularIndex,
-			moerr.NewUnsupportedDML(ctx, "update primary key on a table with a synchronous full-text/vector index"),
-		),
-	))
-	require.Empty(t, returningUpdatePlannerFeature(
-		newRejectedUpdatePlannerRouteError(
-			updateRouteReasonIrregularIndex,
-			moerr.NewUnsupportedDML(ctx, "update vector/full-text index"),
-		),
-	))
 }

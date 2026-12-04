@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
-	"github.com/matrixorigin/matrixone/pkg/common/buffer"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -330,17 +329,39 @@ func TestRoleRuleRenameAdmissionProtocol(t *testing.T) {
 	})
 }
 
-func TestAlterCopySQLAtLineageSnapshot(t *testing.T) {
+func TestAlterCopySourceRead(t *testing.T) {
 	const sql = "insert into copy select * from source"
-	require.Equal(t, sql, alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{}))
-	require.Equal(t, sql, alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{
-		enabled: true,
-		cloneTS: 123,
+	snapshot := timestamp.Timestamp{PhysicalTime: 124, LogicalTime: 1}
+	for _, tc := range []struct {
+		name string
+		plan alterDataBranchLineagePlan
+		sql  string
+		ts   types.TS
+	}{
+		{name: "ordinary source", sql: sql, ts: types.BuildTS(124, 1)},
+		{name: "lineage with workspace history", plan: alterDataBranchLineagePlan{
+			enabled: true, cloneTS: 123,
+		}, sql: sql, ts: types.BuildTS(124, 1)},
+		{name: "fixed historical source", plan: alterDataBranchLineagePlan{
+			enabled: true, fixedCopyTS: true, cloneTS: 123,
+		}, sql: sql + " {MO_TS = 123}", ts: types.BuildTS(123, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readSQL, readTS := alterCopySourceRead(sql, tc.plan, snapshot)
+			require.Equal(t, tc.sql, readSQL)
+			require.Equal(t, tc.ts, readTS)
+		})
+	}
+}
+
+func TestAlterCopyValidationTS(t *testing.T) {
+	readTS := types.BuildTS(124, 1)
+	require.Equal(t, readTS, alterCopyValidationTS(readTS, alterDataBranchLineagePlan{cloneTS: 123}))
+	require.Equal(t, types.BuildTS(123, 0), alterCopyValidationTS(readTS, alterDataBranchLineagePlan{
+		enabled: true, cloneTS: 123,
 	}))
-	require.Equal(t, sql+" {MO_TS = 123}", alterCopySQLAtLineageSnapshot(sql, alterDataBranchLineagePlan{
-		enabled:     true,
-		fixedCopyTS: true,
-		cloneTS:     123,
+	require.Equal(t, readTS, alterCopyValidationTS(readTS, alterDataBranchLineagePlan{
+		enabled: true, cloneTS: 125,
 	}))
 }
 
@@ -444,52 +465,72 @@ func TestBuildAlterDataBranchLineageSQL(t *testing.T) {
 
 func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 	for _, sql := range []string{
-		alterDataBranchHistoricalSnapshotSourceSQL("tenant'o", "db'x", "tbl'y", 42),
-		alterDataBranchHistoricalPitrSourceSQL("tenant'o", "db'x", "tbl'y", 42),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("tenant'o", 19, 42, 31, true),
+		alterDataBranchHistoricalPitrSourceProbeSQL("tenant'o", 19, 42, 31, true),
 	} {
 		require.Contains(t, sql, "account_name = 'tenant''o'")
-		require.Contains(t, sql, "database_name = 'db''x'")
-		require.Contains(t, sql, "table_name = 'tbl''y'")
-		require.Contains(t, sql, "obj_id = 42")
-		require.Contains(t, sql, "limit 1 for update")
+		require.Contains(t, sql, "level = 'database' and obj_id = 19")
+		require.Contains(t, sql, "obj_id in (42,31)")
+		require.True(t, strings.HasSuffix(sql, " for update"))
 	}
 }
 
 func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	ctrl := gomock.NewController(t)
 	spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		"", database, table, oldTableID, false, 0,
+		"", 1, oldTableID, 0, false,
 	)
-	spyExec.results[snapshotSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
+	spyExec.results[snapshotSQL] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
 
-	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, database, table)
+	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, 1)
 	require.NoError(t, err)
 	require.True(t, hasHistory)
 	require.NotContains(t, snapshotSQL, "for update")
 	require.Equal(t, []string{snapshotSQL}, spyExec.executedSQLs)
 }
 
-func TestAlterDataBranchLineageMetadata(t *testing.T) {
+func TestAlterAndTruncateDataBranchLineageMetadata(t *testing.T) {
 	dag := databranchutils.NewBranchReclaimDag([]databranchutils.DataBranchMetadata{
-		{TableID: 2, PTableID: 1, Creator: 9, Level: "table", TableDeleted: false},
+		{TableID: 2, PTableID: 1, Creator: 9, Level: "table"},
+		{TableID: 3, PTableID: 2, Creator: 9, Level: "alter:table"},
+		{TableID: 4, PTableID: 3, Creator: 9, Level: "truncate:table"},
+		{TableID: 5, PTableID: 1, Creator: 0, Level: "truncate"},
 	})
+	for _, tc := range []struct {
+		oldID   uint64
+		clear   bool
+		creator uint32
+		level   string
+	}{
+		{1, false, catalog.System_Account, "alter"},
+		{1, true, catalog.System_Account, "truncate"},
+		{2, false, 9, "alter:table"},
+		{2, true, 9, "truncate:table"},
+		{3, true, 9, "truncate:table"},
+		{4, false, 9, "alter:table"},
+		{4, true, 9, "truncate:table"},
+		{5, false, catalog.System_Account, "alter"},
+		{5, true, catalog.System_Account, "truncate"},
+	} {
+		t.Run(fmt.Sprintf("id=%d/clear=%t", tc.oldID, tc.clear), func(t *testing.T) {
+			creator, level := alterDataBranchLineageMetadata(dag, tc.oldID, tc.clear)
+			require.Equal(t, tc.creator, creator)
+			require.Equal(t, tc.level, level)
+		})
+	}
 
-	creator, level := alterDataBranchLineageMetadata(dag, 2)
-	require.Equal(t, uint32(9), creator)
-	require.Equal(t, "alter:table", level)
-
-	creator, level = alterDataBranchLineageMetadata(dag, 1)
-	require.Equal(t, uint32(catalog.System_Account), creator)
-	require.Equal(t, "alter", level)
+	require.NoError(t, validateActiveBranchDeleteRows(t.Context(), &databranchutils.BranchDeleteTarget{
+		TableIDs: []uint64{4}, Database: "db", Table: "branch",
+	}, dag))
+	require.ErrorContains(t, validateActiveBranchDeleteRows(t.Context(), &databranchutils.BranchDeleteTarget{
+		TableIDs: []uint64{5}, Database: "db", Table: "root",
+	}, dag), "not an active branch table")
 }
 
 func TestValidateAlterDataBranchLineageTxn(t *testing.T) {
@@ -540,7 +581,6 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -561,7 +601,7 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -571,7 +611,6 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -597,7 +636,7 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -606,12 +645,11 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	snapshotSQL := alterDataBranchHistoricalSnapshotSourceSQL("", database, table, oldTableID)
-	pitrSQL := alterDataBranchHistoricalPitrSourceSQL("", database, table, oldTableID)
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, true)
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, true)
 
 	for _, tc := range []struct {
 		name     string
@@ -633,11 +671,15 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 			c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
-			spyExec.results[tc.history] = newAlterCopyFixedResult(
-				t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-			)
+			if tc.history == snapshotSQL {
+				spyExec.results[tc.history] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
+			} else {
+				spyExec.results[tc.history] = newAlterCopyFixedResult(
+					t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
+				)
+			}
 
-			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "ALTER")
+			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 			require.NoError(t, err)
 			require.True(t, lineagePlan.enabled)
 			require.True(t, lineagePlan.preserveHistoricalSource)
@@ -650,7 +692,6 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -681,22 +722,22 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	)
 
 	preflight, err := c.inspectAlterDataBranchLineage(
-		oldTableID, database, table, "ALTER", false,
+		oldTableID, 0, 1, "ALTER", false,
 	)
 	require.NoError(t, err)
 	require.False(t, preflight.participates)
 	require.False(t, preflight.plan.enabled)
 
 	afterGate, err := c.inspectAlterDataBranchLineage(
-		oldTableID, database, table, "ALTER", true,
+		oldTableID, 0, 1, "ALTER", true,
 	)
 	require.NoError(t, err)
 	require.True(t, afterGate.participates)
 	require.True(t, afterGate.plan.enabled)
 	require.Equal(t, []string{
 		participationSQL,
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", database, table, oldTableID, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", database, table, oldTableID, false, 0),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, false),
 		participationSQL,
 		metadataSQL,
 	}, spyExec.executedSQLs)
@@ -751,7 +792,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 		t, c.proc.Mp(), nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "ALTER")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 	require.NoError(t, err)
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
@@ -3490,6 +3531,9 @@ func newAlterCopyGateConcurrencyFixture(
 		},
 	}
 	originMock := mock_frontend.NewMockRelation(ctrl)
+	originMock.EXPECT().GetTableIdentity().DoAndReturn(func() defines.TableIdentity {
+		return defines.TableIdentity{LogicalID: sourceID()}
+	}).AnyTimes()
 	originMock.EXPECT().GetTableID(gomock.Any()).DoAndReturn(
 		func(context.Context) uint64 { return sourceID() },
 	).AnyTimes()
@@ -3516,8 +3560,8 @@ func newAlterCopyGateConcurrencyFixture(
 	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
-	copyRel.EXPECT().TableRenameInTxn(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, [][]byte) error {
+	copyRel.EXPECT().RenameAsReplacement(gomock.Any(), originRel).DoAndReturn(
+		func(context.Context, engine.Relation) error {
 			if renameRecorder, ok := exec.(interface{ markSourceRenamed() }); ok {
 				renameRecorder.markSourceRenamed()
 			}
@@ -3976,8 +4020,11 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		optimistic    bool
+		rc            bool
+		temporary     bool
 		tableErr      error
 		relationErr   error
+		wantRetry     bool
 		wantLockCalls []string
 	}{
 		{
@@ -3987,11 +4034,33 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 		{
 			name:          "catalog table retry is reported as definition change",
 			tableErr:      moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
 			wantLockCalls: []string{"database", "table", "relation"},
 		},
 		{
 			name:          "physical table retry is reported as definition change",
 			relationErr:   moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
+			wantLockCalls: []string{"database", "table", "relation"},
+		},
+		{
+			name:          "persistent RC source opts into refresh",
+			rc:            true,
+			wantLockCalls: []string{"database", "table", "refresh relation"},
+		},
+		{
+			name:          "persistent RC definition retry stays terminal",
+			rc:            true,
+			relationErr:   moerr.NewTxnNeedRetryWithDefChangedNoCtx(),
+			wantRetry:     true,
+			wantLockCalls: []string{"database", "table", "refresh relation"},
+		},
+		{
+			name:          "temporary RC source keeps pre-copy retry",
+			rc:            true,
+			temporary:     true,
+			relationErr:   moerr.NewTxnNeedRetryNoCtx(),
+			wantRetry:     true,
 			wantLockCalls: []string{"database", "table", "relation"},
 		},
 	} {
@@ -4003,9 +4072,13 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 			if tc.optimistic {
 				txnMode = txn.TxnMode_Optimistic
 			}
+			isolation := txn.TxnIsolation_SI
+			if tc.rc {
+				isolation = txn.TxnIsolation_RC
+			}
 			txnOperator.EXPECT().Txn().Return(txn.TxnMeta{
 				Mode:      txnMode,
-				Isolation: txn.TxnIsolation_SI,
+				Isolation: isolation,
 			}).AnyTimes()
 			c.proc.Base.TxnOperator = txnOperator
 
@@ -4025,18 +4098,24 @@ func TestLockAlterCopySourceRetryContracts(t *testing.T) {
 					return tc.relationErr
 				},
 			)
+			stubs.Stub(&lockTableForSnapshotRefresh,
+				func(context.Context, engine.Engine, *process.Process, engine.Relation, string, bool) error {
+					lockCalls = append(lockCalls, "refresh relation")
+					return tc.relationErr
+				},
+			)
 			t.Cleanup(stubs.Reset)
 
-			qry := &plan2.AlterTable{TableDef: &plan.TableDef{Name: "dept"}}
+			qry := &plan2.AlterTable{TableDef: &plan.TableDef{Name: "dept", IsTemporary: tc.temporary}}
 			err := c.lockAlterCopySource(
 				mock_frontend.NewMockDatabase(ctrl), "test", "dept",
 				mock_frontend.NewMockRelation(ctrl), qry,
 			)
 
-			if tc.optimistic {
-				require.NoError(t, err)
+			if tc.wantRetry {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 			} else {
-				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
+				require.NoError(t, err)
 			}
 			require.Equal(t, tc.wantLockCalls, lockCalls)
 		})
@@ -4082,16 +4161,14 @@ func (e *alterCopyLateOwnerExecutor) markSourceRenamed() {
 }
 
 func (e *alterCopyLateOwnerExecutor) historyResult() executor.Result {
-	return newAlterCopyFixedResult(
-		e.t, e.mp, types.T_int32.ToType(), []int32{1},
-	)
+	return newAlterCopyNamedTableSnapshot(e.t, e.mp)
 }
 
 func (e *alterCopyLateOwnerExecutor) historySQL(sql string) bool {
-	return sql == alterDataBranchHistoricalSnapshotSourceSQL("", "test", "dept", 1) ||
-		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0) ||
-		sql == alterDataBranchHistoricalPitrSourceSQL("", "test", "dept", 1) ||
-		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0)
+	return sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false)
 }
 
 func (e *alterCopyLateOwnerExecutor) Exec(
@@ -4238,9 +4315,6 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	}
 	sourceDef := &plan.TableDef{Name: "dept", Indexes: []*plan.IndexDef{indexDef}}
 	copyDef := &plan.TableDef{Name: "dept_copy", Indexes: []*plan.IndexDef{indexDef}}
-	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyDef)
-
 	db := mock_frontend.NewMockDatabase(ctrl)
 	db.EXPECT().Relation(gomock.Any(), indexDef.IndexTableName, nil).
 		Return(nil, moerr.NewNoSuchTable(c.proc.Ctx, "test", indexDef.IndexTableName))
@@ -4248,7 +4322,7 @@ func TestCloneUnaffectedIndexesRetriesWhenSourceIndexDisappears(t *testing.T) {
 	eng.EXPECT().Database(gomock.Any(), "test", gomock.Any()).Return(db, nil)
 
 	err := cloneUnaffectedIndexes(
-		c, "test", map[string]bool{"ix": true}, nil, copyRel, sourceDef, nil,
+		c, "test", map[string]bool{"ix": true}, nil, sourceDef, copyDef, nil,
 	)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged))
 }
@@ -4258,7 +4332,7 @@ func TestAlterCopySkipsSourceChangesForRelationCreatedInCurrentTxn(t *testing.T)
 	compile := &Compile{proc: proc}
 	rel := &alterCopyCreatedInCurrentTxnRelation{}
 
-	changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
+	changed, err := compile.alterCopySourceChangedSinceCopy(rel, types.BuildTS(123456789, 0))
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.False(t, rel.sourceCommitTSCalled)
@@ -4269,7 +4343,7 @@ func TestAlterCopyChecksCommittedChangesDespiteTransactionLocalWrites(t *testing
 	compile := &Compile{proc: proc}
 	rel := &alterCopyTransactionLocalWritesRelation{}
 
-	changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
+	changed, err := compile.alterCopySourceChangedSinceCopy(rel, types.BuildTS(123456789, 0))
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.True(t, rel.sourceCommitTSCalled)
@@ -4277,12 +4351,11 @@ func TestAlterCopyChecksCommittedChangesDespiteTransactionLocalWrites(t *testing
 
 func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 	opts := alterCopyCreateOptions(&plan2.AlterTable{
-		TableDef: &plan2.TableDef{LogicalId: 7, TableType: "rel"},
-	})
+		TableDef: &plan2.TableDef{TableType: "rel"},
+	}, defines.TableIdentity{})
 	require.True(t, opts.DisableLock())
 	require.True(t, opts.IgnoreForeignKey())
 	require.True(t, opts.SkipIndexTaskRegistration())
-	require.Equal(t, uint64(7), opts.KeepLogicalId())
 	kind, hasKind := opts.KeepRelKind()
 	require.True(t, hasKind)
 	require.Equal(t, "rel", kind)
@@ -4291,6 +4364,65 @@ func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 func TestAlterCopyStatementOptionsDisableNestedStatementLock(t *testing.T) {
 	require.True(t, alterCopyStatementOption(nil).DisableLock())
 	require.True(t, alterCopyStatementOption(&plan2.AlterCopyOpt{}).DisableLock())
+
+	cloneOnly := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"idx": true}}
+	require.Same(t, cloneOnly, alterCopyStatementOption(cloneOnly).AlterCopyDedupOpt())
+}
+
+func TestAlterCopyIndexOptionsUseMaterializedMasterKeyEncoding(t *testing.T) {
+	source := &plan2.TableDef{
+		TblId:         10,
+		Version:       3,
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 6}},
+		Name2ColIndex: map[string]int32{"a": 0, "b": 1},
+		Indexes: []*plan2.IndexDef{
+			{IndexName: "stable", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a"}},
+			{IndexName: "shifted", IndexAlgo: catalog.MOIndexMasterAlgo.ToString(), Parts: []string{"a", "b"}},
+			{IndexName: "ordinary", IndexAlgo: catalog.MoIndexDefaultAlgo.ToString(), Parts: []string{"b"}},
+		},
+	}
+	replica := &plan2.TableDef{
+		Cols:          []*plan2.ColDef{{Name: "a", Seqnum: 4}, {Name: "b", Seqnum: 1}},
+		Name2ColIndex: source.Name2ColIndex,
+	}
+	opt := &plan2.AlterCopyOpt{
+		SkipIndexesCopy: map[string]bool{"stable": true, "shifted": true, "ordinary": true},
+	}
+	reads := 0
+	getSourceDef := func(context.Context) *plan2.TableDef {
+		reads++
+		return source
+	}
+	ordinary := &plan2.AlterCopyOpt{SkipIndexesCopy: map[string]bool{"ordinary": true}}
+	unchanged, err := alterCopyIndexOptions(t.Context(), ordinary, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, ordinary, unchanged)
+	require.Zero(t, reads)
+
+	unchanged, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Same(t, opt, unchanged)
+	require.Equal(t, 1, reads)
+
+	effective, err := alterCopyIndexOptions(t.Context(), opt, source, replica, getSourceDef, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+	require.True(t, opt.SkipIndexesCopy["shifted"], "the next replica attempt must start with the original options")
+
+	// A matching parent does not certify the encoded keys in a physical child.
+	parts := []alterCopyPartition{{source: replica, replica: source}}
+	effective, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"stable": true, "ordinary": true}, effective.SkipIndexesCopy)
+
+	parts[0].replica = replica
+	_, err = alterCopyIndexOptions(t.Context(), opt, source, source, getSourceDef, parts, true)
+	require.ErrorContains(t, err, "different column sequence numbers in partition")
+
+	stale := *source
+	stale.Version--
+	_, err = alterCopyIndexOptions(t.Context(), opt, &stale, replica, getSourceDef, nil, true)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
 }
 
 func TestCompileInternalStatementOptionInheritsDisableLock(t *testing.T) {
@@ -4303,33 +4435,35 @@ func TestCompileInternalStatementOptionInheritsDisableLock(t *testing.T) {
 
 func TestAlterCopySourceChangedSinceCopyUsesSourceCommitTS(t *testing.T) {
 	compile := &Compile{proc: testutil.NewProcess(t)}
-	cases := []struct {
+	copyTS := types.BuildTS(123456789, 1)
+	for _, tc := range []struct {
 		name      string
-		sourceTS  func(types.TS) types.TS
+		sourceTS  types.TS
 		want      bool
 		wantError bool
 	}{
-		{name: "unchanged", sourceTS: func(ts types.TS) types.TS { return ts }},
-		{name: "changed", sourceTS: func(ts types.TS) types.TS { return ts.Next() }, want: true},
+		{name: "same physical time already copied", sourceTS: types.BuildTS(123456789, 0)},
+		{name: "inclusive read boundary", sourceTS: copyTS},
+		{name: "later logical commit", sourceTS: copyTS.Next(), want: true},
 		{name: "provider failure", wantError: true},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			rel := &alterCopySourceCommitTSRelation{
 				sourceCommitTS: func(_ context.Context, mustExceed types.TS) (types.TS, error) {
-					if testCase.sourceTS == nil {
+					require.Equal(t, copyTS, mustExceed)
+					if tc.wantError {
 						return types.TS{}, errors.New("source timestamp unavailable")
 					}
-					return testCase.sourceTS(mustExceed), nil
+					return tc.sourceTS, nil
 				},
 			}
-			changed, err := compile.alterCopySourceChangedSinceCopy(rel, 123456789)
-			if testCase.wantError {
+			changed, err := compile.alterCopySourceChangedSinceCopy(rel, copyTS)
+			if tc.wantError {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			require.Equal(t, testCase.want, changed)
+			require.Equal(t, tc.want, changed)
 		})
 	}
 }
@@ -4340,7 +4474,7 @@ func TestAlterCopySourceChangedSinceCopyFailsClosedWithoutProvider(t *testing.T)
 	compile := &Compile{proc: testutil.NewProcess(t)}
 
 	_, err := compile.alterCopySourceChangedSinceCopy(
-		mock_frontend.NewMockRelation(ctrl), 123456789,
+		mock_frontend.NewMockRelation(ctrl), types.BuildTS(123456789, 0),
 	)
 	require.ErrorContains(t, err, "does not support source commit timestamp validation")
 }
@@ -4487,7 +4621,6 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			defer ctrl.Finish()
 
 			proc := testutil.NewProcess(t)
-			proc.Base.SessionInfo.Buf = buffer.New()
 			proc.Base.SessionInfo.TimeZone = time.Local
 
 			serviceID := "alter-copy-pipeline-flush-" + tc.name
@@ -4551,6 +4684,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 
 			originRel := mock_frontend.NewMockRelation(ctrl)
 			originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+			originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 			originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 			originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 			liveTableDef := plan.DeepCopyTableDef(tableDef, true)
@@ -4560,6 +4694,9 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			originRel.EXPECT().CopyTableDef(gomock.Any()).Return(liveTableDef).Times(1)
 
 			copyRel := mock_frontend.NewMockRelation(ctrl)
+			if !tc.stale && tc.createErr == nil {
+				copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
+			}
 
 			mockDb := mock_frontend.NewMockDatabase(ctrl)
 			mockDb.EXPECT().Relation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
@@ -4647,11 +4784,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			}
 			assert.NotEqual(t, true, proc.Ctx.Value(ioutil.PipelineFlushKey))
 
-			if tc.skipPkDedup {
-				require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
-			} else {
-				require.Nil(t, spyExec.insertOption.AlterCopyDedupOpt())
-			}
+			require.Same(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
 		})
 	}
 }
@@ -4807,7 +4940,6 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	defer ctrl.Finish()
 
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Base.SessionInfo.TimeZone = time.Local
 
 	serviceID := "alter-copy-pk-precheck"
@@ -4873,13 +5005,14 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	originRel := mock_frontend.NewMockRelation(ctrl)
 	originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+	originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 	originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 	originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 	originRel.EXPECT().CopyTableDef(gomock.Any()).
 		Return(plan.DeepCopyTableDef(tableDef, true)).Times(1)
 
 	copyRel := mock_frontend.NewMockRelation(ctrl)
-	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
+	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef)
 
 	mockDb := mock_frontend.NewMockDatabase(ctrl)
 	mockDb.EXPECT().Relation(gomock.Any(), "dept", gomock.Any()).Return(originRel, nil).AnyTimes()
@@ -4911,10 +5044,10 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	require.Equal(t, alterTable.Options.TargetTableName, spyExec.insertOption.AlterCopyDedupOpt().TargetTableName)
 	assert.Equal(t, []string{
 		alterDataBranchParticipationSQL(1),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
 		alterTable.CreateTmpTableSql,
 		alterCopyTestPkNullCheckSQL,
 		alterCopyTestPkDuplicateCheckSQL,
@@ -5039,7 +5172,6 @@ func newAlterCopyPrecheckCompile(
 	serviceSuffix ...string,
 ) *Compile {
 	proc := testutil.NewProcess(t)
-	proc.Base.SessionInfo.Buf = buffer.New()
 	proc.Base.SessionInfo.TimeZone = time.Local
 
 	serviceID := "alter-copy-precheck-" + t.Name()
@@ -5167,7 +5299,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			wantDeletes: true,
 			wantSQLSuffix: []string{
 				"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
-				"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%')",
+				"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 			},
 		},
 		{
@@ -5199,6 +5331,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			require.NoError(t, c.compactExpiredAlterDataBranchLineage(now))
 			want := []string{metadataSQL, edgeSQL, snapshotSQL, pitrSQL}
 			if tc.wantDeletes {
+				want = append(want, databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}))
 				want = append(want, tc.wantSQLSuffix...)
 			}
 			require.Equal(t, want, spyExec.executedSQLs)
@@ -5514,9 +5647,9 @@ func TestDataBranchLineageGCExecutorMakesDurableProgressAcrossRuns(t *testing.T)
 		metadataDeletes = append(metadataDeletes, sqls[13])
 	}
 	require.Equal(t, []string{
-		"delete from mo_catalog.mo_branch_metadata where table_id in (1,2) and (level = 'alter' or level like 'alter:%')",
-		"delete from mo_catalog.mo_branch_metadata where table_id in (3,4) and (level = 'alter' or level like 'alter:%')",
-		"delete from mo_catalog.mo_branch_metadata where table_id in (5) and (level = 'alter' or level like 'alter:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (1,2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (3,4) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
+		"delete from mo_catalog.mo_branch_metadata where table_id in (5) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 	}, metadataDeletes)
 }
 
@@ -5824,6 +5957,11 @@ func newAlterLineageEdgeResult(
 	return memRes.GetResult()
 }
 
+func newAlterCopyNamedTableSnapshot(t *testing.T, mp *mpool.MPool) executor.Result {
+	return newAlterLineageSnapshotSourceResult(t, mp, []int64{100}, []string{"table"},
+		[]string{""}, []string{"test"}, []string{"dept"}, []uint64{1})
+}
+
 func newAlterLineageSnapshotSourceResult(
 	t *testing.T,
 	mp *mpool.MPool,
@@ -6051,7 +6189,6 @@ func TestScope_AlterTableInplace(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6092,7 +6229,6 @@ func TestScope_AlterTableInplace(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6148,7 +6284,6 @@ func TestScope_AlterTableInplace(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6204,7 +6339,6 @@ func TestScope_AlterTableInplace(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6475,7 +6609,6 @@ func TestScope_AlterTableCopy(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6514,7 +6647,6 @@ func TestScope_AlterTableCopy(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
@@ -6568,7 +6700,6 @@ func TestScope_AlterTableCopy(t *testing.T) {
 		defer ctrl.Finish()
 
 		proc := testutil.NewProcess(t)
-		proc.Base.SessionInfo.Buf = buffer.New()
 
 		ctx := context.Background()
 		proc.Ctx = context.Background()
