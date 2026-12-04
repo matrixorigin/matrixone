@@ -47,6 +47,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -492,6 +493,66 @@ func openNativeViewSchemaSQL(t *testing.T, ctx context.Context, cn embed.Service
 	return db
 }
 
+func testNativeReleasedPublishedView(t *testing.T, ctx context.Context, svc cnservice.Service, publisher, subscriber *sql.DB) {
+	t.Helper()
+	definition, err := os.ReadFile("testdata/view-v4.2.9/viewdef.json")
+	require.NoError(t, err)
+	exec := func(query string) {
+		t.Helper()
+		_, err := publisher.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+	exec("create table legacy_source (id int primary key, amount int)")
+	exec("insert into legacy_source values (1,7),(2,-3)")
+
+	// Install the release's viewdef verbatim, with the column shape reported
+	// by that release. Do not run current CREATE VIEW or seed dependencies.
+	publisherCtx := defines.AttachAccount(ctx, catalog.System_Account, catalog.System_User, catalog.System_Role)
+	storage := svc.GetEngine()
+	require.NoError(t, svc.GetSQLExecutor().ExecTxn(publisherCtx, func(txn executor.TxnExecutor) error {
+		db, err := storage.Database(publisherCtx, "schema_publisher", txn.Txn())
+		if err != nil {
+			return err
+		}
+		return db.Create(publisherCtx, "legacy_release_view", []engine.TableDef{
+			&engine.AttributeDef{Attr: engine.Attribute{Name: "id", Type: types.New(types.T_int32, 32, 0), Default: &pb.Default{NullAbility: false}}},
+			&engine.AttributeDef{Attr: engine.Attribute{Name: "doubled", Type: types.T_int64.ToType(), Default: &pb.Default{NullAbility: true}}},
+			&engine.PropertiesDef{Properties: []engine.Property{{Key: catalog.SystemRelAttr_Kind, Value: catalog.SystemViewRel}}},
+			&engine.ViewDef{View: string(definition)},
+		})
+	}, executor.Options{}.WithWaitCommittedLogApplied()))
+	var stored []byte
+	require.NoError(t, publisher.QueryRowContext(ctx, "select viewdef from mo_catalog.mo_tables where account_id=0 and reldatabase='schema_publisher' and relname='legacy_release_view'").Scan(&stored))
+	require.Equal(t, definition, stored)
+	var dependencies int
+	require.NoError(t, publisher.QueryRowContext(ctx, "select count(*) from mo_catalog.mo_view_dependencies where account_id=0 and target_database_name='schema_publisher' and target_relation_name='legacy_release_view'").Scan(&dependencies))
+	require.Zero(t, dependencies)
+
+	assertRows := func(db *sql.DB, database string, want [][2]int64) {
+		t.Helper()
+		rows, err := db.QueryContext(ctx, "select * from "+database+".legacy_release_view order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		columns, err := rows.Columns()
+		require.NoError(t, err)
+		require.Equal(t, []string{"id", "doubled"}, columns)
+		var got [][2]int64
+		for rows.Next() {
+			var row [2]int64
+			require.NoError(t, rows.Scan(&row[0], &row[1]))
+			got = append(got, row)
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, want, got, database)
+		t.Logf("%s.legacy_release_view: %v", database, got)
+	}
+	assertRows(publisher, "schema_publisher", [][2]int64{{1, 14}})
+	assertRows(subscriber, "subscribed", [][2]int64{{1, 14}})
+	exec("insert into legacy_source values (3,11),(4,-5)")
+	assertRows(publisher, "schema_publisher", [][2]int64{{1, 14}, {3, 22}})
+	assertRows(subscriber, "subscribed", [][2]int64{{1, 14}, {3, 22}})
+}
+
 func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 	runNativeViewSchemaCluster(t, func(cn embed.ServiceOperator, svc cnservice.Service) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -727,6 +788,7 @@ func TestNativeViewSchemaSubscriptionHistoryAndRoleDenial(t *testing.T) {
 			{"v_history_other", "schema_other", ""},
 		}
 		t.Run("derived subscription metadata", func(t *testing.T) { testNativeSubscribedViewMetadata(t, tenantCtx, cn, svc, tenant) })
+		t.Run("v4.2.9 published view", func(t *testing.T) { testNativeReleasedPublishedView(t, ctx, svc, publisher, subscriber) })
 		var historical timestamp.Timestamp
 		var baseline nativeViewSchemaValue
 		withNativeViewSchemaRead(t, tenantCtx, cn, svc, "subscribed", tenant, func(compiler *frontend.TxnCompilerContext, op client.TxnOperator, proc *process.Process) {
