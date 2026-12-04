@@ -35,6 +35,8 @@ create snapshot sp0 for table test t0;
 
 data branch create table t1 from t0{snapshot="sp0"};
 insert into t1 values(4,4);
+-- Rewriting the catalog row must keep the pre-ALTER insert visible to DIFF.
+alter table t1 comment 'updated metadata';
 create snapshot sp1 for table test t1;
 
 data branch create table t2 from t0{snapshot="sp0"};
