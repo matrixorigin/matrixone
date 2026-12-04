@@ -111,7 +111,7 @@ Lift code into the sub-package matching the original SQL layer:
 2. Copy `pkg/vectorindex/ivfpq/plugin/` to `pkg/vectorindex/<x>/plugin/`, then rename packages/imports.
 3. Implement four hooks:
    - `catalog.Hooks`: hidden table types, params, defaults, supported types, quantization, clone/restore behavior, session vars, sync descriptor.
-   - `compile.Hooks`: create, reindex, validate reindex params, drop, restore init SQL, idxcron metadata.
+   - `compile.Hooks`: create, reindex, validate reindex params, drop, restore init SQL, rename init SQL, idxcron metadata.
    - `plan.Hooks`: secondary/fulltext index defs, `CanApply`, `ApplyForSort`.
    - `idxcron.Hooks`: `Updatable`.
 4. If ANN rewrite is supported, add `applyIndicesForSortUsing<X>` + `prepare<X>IndexContext` in `pkg/sql/plan/apply_indices_<x>.go`, redirect methods in `pkg/sql/plan/plugin_builder.go`, and dispatch via `p.Plan().CanApply`.

@@ -101,9 +101,9 @@ func TestAlterCopyCdcSeed(t *testing.T) {
 	})
 }
 
-// A rename gives a pending job the InitSQL of the same operation for the renamed table: a
-// COPY ALTER rebuild stays a rebuild, an IVF restore stays a restore with its cloned
-// centroids, and a restore without a rebuild keeps its InitSQL.
+// A rename changes only the names in a pending job's InitSQL: a COPY ALTER rebuild stays a
+// rebuild, an IVF restore stays a restore, a restore without a rebuild keeps its InitSQL,
+// and an IVF CREATE INDEX build keeps its build with the renamed table and column.
 func TestReseedRenamedPendingInitSQL(t *testing.T) {
 	oldExec := iscp.ExecWithResult
 	t.Cleanup(func() { iscp.ExecWithResult = oldExec })
@@ -154,27 +154,32 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 	}}
 	renameTable := api.NewRenameTableReq(1, 2, "t", "t_new")
 	renameCol := api.NewRenameColumnReq(1, 2, "v", "v2", 1)
+	ivfBuild := func(cfg string) string {
+		return "SELECT * FROM ivf_create('{\"lists\":\"1\"}', '" + cfg + "') AS f;"
+	}
 	for _, tc := range []struct {
 		name, index, pending string
-		req                  *api.AlterTableReq
+		reqs                 []*api.AlterTableReq
 		initSQL              string
 	}{
-		{name: "copy alter rebuild, rename table", index: "ft", req: renameTable,
+		{name: "copy alter rebuild, rename table", index: "ft", reqs: []*api.AlterTableReq{renameTable},
 			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC",
 			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "copy alter rebuild, rename column", index: "ft", req: renameCol,
+		{name: "copy alter rebuild, rename column", index: "ft", reqs: []*api.AlterTableReq{renameCol},
 			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "ivf restore, rename table", index: "ivf", req: renameTable,
+		{name: "ivf restore, rename table", index: "ivf", reqs: []*api.AlterTableReq{renameTable},
 			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ivf` ivfflat FORCE_SYNC",
 			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
-		{name: "restore without rebuild, rename table", index: "ft", req: renameTable, pending: "SELECT 1"},
-		{name: "no rename", index: "ft", req: api.NewRemoveColumnReq(1, 2, 1, 1),
+		{name: "restore without rebuild, rename table", index: "ft", reqs: []*api.AlterTableReq{renameTable}, pending: "SELECT 1"},
+		{name: "ivf create, rename table and column", index: "ivf", reqs: []*api.AlterTableReq{renameCol, renameTable},
+			pending: ivfBuild(`{"db":"db","src":"t","pkey":"src.id","part":"v"}`),
+			initSQL: ivfBuild(`{"db":"db","part":"v2","pkey":"src.id","src":"t_new"}`)},
+		{name: "no rename", index: "ft", reqs: []*api.AlterTableReq{api.NewRemoveColumnReq(1, 2, 1, 1)},
 			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sqls, index, pendingSQL = nil, tc.index, tc.pending
-			qry := &plan.AlterTable{TableDef: def, CopyTableDef: def}
-			err := (&Scope{}).reseedRenamedPendingInitSQL(c, qry, []*api.AlterTableReq{tc.req}, nil, "db", "t", 2, nil)
+			err := (&Scope{}).reseedRenamedPendingInitSQL(c, tc.reqs, def.Indexes, "db", "t", 2)
 			require.NoError(t, err)
 			if tc.initSQL == "" {
 				require.LessOrEqual(t, len(sqls), 1)
@@ -184,4 +189,19 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 			require.Contains(t, sqls[1], base64.StdEncoding.EncodeToString([]byte(tc.initSQL)))
 		})
 	}
+}
+
+// Renames apply in order: a chain ends at its last name and a swap through a temporary
+// name swaps.
+func TestInitSQLRenameOf(t *testing.T) {
+	col := func(from, to string) *api.AlterTableReq { return api.NewRenameColumnReq(1, 2, from, to, 1) }
+	r, renamed := initSQLRenameOf([]*api.AlterTableReq{
+		col("a", "tmp"), col("b", "a"), col("tmp", "b"), col("c", "d"), col("d", "e"), col("f", "g"), col("g", "f"),
+		api.NewRenameTableReq(1, 2, "t", "t2"),
+	}, "db", "t")
+	require.True(t, renamed)
+	require.Equal(t, compileplugin.InitSQLRename{DbName: "db", OldTable: "t", NewTable: "t2",
+		Columns: map[string]string{"a": "b", "b": "a", "c": "e"}}, r)
+	_, renamed = initSQLRenameOf([]*api.AlterTableReq{api.NewRemoveColumnReq(1, 2, 1, 1)}, "db", "t")
+	require.False(t, renamed)
 }

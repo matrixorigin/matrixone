@@ -321,3 +321,8 @@ func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.In
 	sql := fmt.Sprintf(buildHnswIndexFormat, sqlquote.String(idx.IndexAlgoParams), sqlquote.String(string(cfgbytes)))
 	return []string{sql}, nil
 }
+
+// RenameInitSQL renames the table and its alias-qualified columns in stmts.
+func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
+	return compileplugin.RenameInitSQL(stmts, r, nil)
+}

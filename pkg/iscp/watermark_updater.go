@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -466,15 +467,15 @@ func renameSrcTable(
 	return
 }
 
-// ReseedPendingInitSQL replaces the InitSQL of each job of the table that has not run
-// its InitSQL yet with seed(index name, InitSQL of the job); an empty seed keeps the job's
-// InitSQL.
+// ReseedPendingInitSQL replaces the statements of the InitSQL of each job of the table
+// that has not run its InitSQL yet with seed(index name, statements), stored in the same
+// form (JSON array, JSON string or a raw statement) as before.
 func ReseedPendingInitSQL(
 	ctx context.Context,
 	cnUUID string,
 	txn client.TxnOperator,
 	tableID uint64,
-	seed func(indexName, initSQL string) (string, error),
+	seed func(indexName string, stmts []string) ([]string, error),
 ) error {
 	return runInCallerTxn(ctx, func() error {
 		return reseedPendingInitSQL(ctx, cnUUID, txn, tableID, seed)
@@ -486,7 +487,7 @@ func reseedPendingInitSQL(
 	cnUUID string,
 	txn client.TxnOperator,
 	tableID uint64,
-	seed func(indexName, initSQL string) (string, error),
+	seed func(indexName string, stmts []string) ([]string, error),
 ) (err error) {
 	tenantID, err := defines.GetAccountId(ctx)
 	if err != nil {
@@ -520,12 +521,17 @@ func reseedPendingInitSQL(
 			if oldSQL, err = base64.StdEncoding.DecodeString(spec.ConsumerInfo.InitSQL); err != nil {
 				return false
 			}
-			var initSQL string
-			if initSQL, err = seed(spec.ConsumerInfo.IndexName, string(oldSQL)); err != nil {
+			stmts := splitInitSQL(string(oldSQL))
+			var newStmts []string
+			if newStmts, err = seed(spec.ConsumerInfo.IndexName, stmts); err != nil {
 				return false
 			}
-			if initSQL == "" || initSQL == string(oldSQL) {
+			if slices.Equal(stmts, newStmts) {
 				continue
+			}
+			var initSQL string
+			if initSQL, err = joinInitSQL(string(oldSQL), newStmts); err != nil {
+				return false
 			}
 			spec.ConsumerInfo.InitSQL = base64.StdEncoding.EncodeToString([]byte(initSQL))
 			var specStr string
@@ -555,6 +561,25 @@ func reseedPendingInitSQL(
 		zap.Strings("jobNames", jobNames),
 	)
 	return nil
+}
+
+// joinInitSQL encodes stmts in the form of the InitSQL payload orig, as read by
+// splitInitSQL.
+func joinInitSQL(orig string, stmts []string) (string, error) {
+	var arr []string
+	if json.Unmarshal([]byte(orig), &arr) == nil {
+		out, err := json.Marshal(stmts)
+		return string(out), err
+	}
+	if len(stmts) != 1 {
+		return "", moerr.NewInternalErrorNoCtxf("init sql of %d statements cannot replace a single statement", len(stmts))
+	}
+	var one string
+	if json.Unmarshal([]byte(orig), &one) == nil {
+		out, err := json.Marshal(stmts[0])
+		return string(out), err
+	}
+	return stmts[0], nil
 }
 
 func UpdateJobSpec(

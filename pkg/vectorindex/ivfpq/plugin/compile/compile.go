@@ -502,3 +502,10 @@ func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
 	}
 	return sb.String()
 }
+
+// RenameInitSQL renames the table and its alias-qualified columns in stmts, and the
+// names in the params and config literals of ivfpq_create.
+func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
+	return compileplugin.RenameInitSQL(stmts, r,
+		vectorindex.BuildLiteralRenamer("ivfpq_create", r.OldTable, r.NewTable, r.Column))
+}

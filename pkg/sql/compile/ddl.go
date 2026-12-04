@@ -938,71 +938,66 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	return s.alterTableInplace(c, cleanup)
 }
 
-// reseedRenamedPendingInitSQL gives each plugin index of a table the ALTER renamed, or
-// whose column it renamed, and whose job has not run its InitSQL yet, the same InitSQL for
-// the renamed definition: the plugin's RestoreInitSQL when the job's InitSQL is the
-// RestoreInitSQL of the definition before the rename, otherwise its AlterCopyInitSQL.
+// reseedRenamedPendingInitSQL renames, through the plugin's RenameInitSQL, the table and
+// columns that the ALTER renamed in the InitSQL of each plugin index job of the table that
+// has not run its InitSQL yet.
 func (s *Scope) reseedRenamedPendingInitSQL(
 	c *Compile,
-	qry *plan.AlterTable,
 	reqs []*api.AlterTableReq,
-	dbSource engine.Database,
+	indexes []*plan.IndexDef,
 	dbName, tblName string,
 	tableID uint64,
-	extra *api.SchemaExtra,
 ) error {
-	renamed, newName := false, tblName
-	for _, req := range reqs {
-		switch op := req.Operation.(type) {
-		case *api.AlterTableReq_RenameTable:
-			renamed, newName = true, op.RenameTable.NewName
-		case *api.AlterTableReq_RenameCol:
-			renamed = true
-		}
-	}
+	r, renamed := initSQLRenameOf(reqs, dbName, tblName)
 	if !renamed {
 		return nil
 	}
-	oldDef := plan2.DeepCopyTableDef(qry.TableDef, true)
-	oldDef.Name = tblName
-	source := qry.GetCopyTableDef()
-	if source == nil {
-		source = qry.TableDef
-	}
-	def := plan2.DeepCopyTableDef(source, true)
-	def.Name = newName
-	oldCctx := newPluginCompileCtx(s, c, tableID, extra, dbSource, dbName, oldDef, nil)
-	cctx := newPluginCompileCtx(s, c, tableID, extra, dbSource, dbName, def, nil)
-	indexGroup := func(d *plan.TableDef, indexName string) (string, map[string]*plan.IndexDef) {
-		group := make(map[string]*plan.IndexDef)
-		var algo string
-		for _, idx := range d.Indexes {
-			if idx.IndexName == indexName && !idx.Unique && indexplugin.IsPluginAlgo(idx.IndexAlgo) {
-				group[idx.IndexAlgoTableType], algo = idx, idx.IndexAlgo
+	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
+		func(indexName string, stmts []string) ([]string, error) {
+			for _, idx := range indexes {
+				if idx.IndexName != indexName || !indexplugin.IsPluginAlgo(idx.IndexAlgo) {
+					continue
+				}
+				if p, ok := indexplugin.Get(idx.IndexAlgo); ok {
+					return p.Compile().RenameInitSQL(stmts, r)
+				}
+			}
+			return stmts, nil
+		})
+}
+
+// initSQLRenameOf returns the table and column renames of reqs, applied in order to
+// table dbName.tblName, and whether reqs rename anything.
+func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compileplugin.InitSQLRename, bool) {
+	r := compileplugin.InitSQLRename{DbName: dbName, OldTable: tblName, NewTable: tblName}
+	renamed := false
+	current := make(map[string]string)
+	for _, req := range reqs {
+		switch op := req.Operation.(type) {
+		case *api.AlterTableReq_RenameTable:
+			r.NewTable, renamed = op.RenameTable.NewName, true
+		case *api.AlterTableReq_RenameCol:
+			renamed = true
+			found := false
+			for orig, cur := range current {
+				if strings.EqualFold(cur, op.RenameCol.OldName) {
+					current[orig], found = op.RenameCol.NewName, true
+				}
+			}
+			if !found {
+				current[op.RenameCol.OldName] = op.RenameCol.NewName
 			}
 		}
-		return algo, group
 	}
-	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
-		func(indexName, oldSQL string) (string, error) {
-			algo, group := indexGroup(def, indexName)
-			p, ok := indexplugin.Get(algo)
-			if !ok {
-				return "", nil
+	for orig, cur := range current {
+		if orig != cur {
+			if r.Columns == nil {
+				r.Columns = make(map[string]string)
 			}
-			if oldAlgo, oldGroup := indexGroup(oldDef, indexName); oldAlgo == algo {
-				_, restoreSQL, err := p.Compile().RestoreInitSQL(oldCctx, oldGroup)
-				if err != nil {
-					return "", err
-				}
-				if restoreSQL == oldSQL {
-					_, initSQL, err := p.Compile().RestoreInitSQL(cctx, group)
-					return initSQL, err
-				}
-			}
-			_, initSQL, err := p.Compile().AlterCopyInitSQL(cctx, group)
-			return initSQL, err
-		})
+			r.Columns[orig] = cur
+		}
+	}
+	return r, renamed
 }
 
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
@@ -1868,7 +1863,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
-	if err = s.reseedRenamedPendingInitSQL(c, qry, reqs, dbSource, dbName, tblName, tblId, extra); err != nil {
+	if err = s.reseedRenamedPendingInitSQL(c, reqs, qry.TableDef.Indexes, dbName, tblName, tblId); err != nil {
 		return err
 	}
 

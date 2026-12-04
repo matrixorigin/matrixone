@@ -748,3 +748,10 @@ func ivfIndexDeleteOldEntries(
 	}
 	return logTimestamp(ctx, qryDatabase, metadataTableName, "pruning_end")
 }
+
+// RenameInitSQL renames the table and its alias-qualified columns in stmts, and the
+// names in the params and config literals of ivf_create.
+func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
+	return compileplugin.RenameInitSQL(stmts, r,
+		vectorindex.BuildLiteralRenamer("ivf_create", r.OldTable, r.NewTable, r.Column))
+}

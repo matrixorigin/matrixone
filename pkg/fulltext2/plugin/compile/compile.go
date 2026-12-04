@@ -597,3 +597,8 @@ func registerFulltext2Idxcron(ctx compileplugin.CompileContext, storeDef *plan.I
 	}
 	return ctx.RegisterIdxcronUpdate(origTable.TblId, db, origTable.Name, storeDef.IndexName, actionFulltext2Reindex, metadata)
 }
+
+// RenameInitSQL renames the table and its alias-qualified columns in stmts.
+func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
+	return compileplugin.RenameInitSQL(stmts, r, nil)
+}

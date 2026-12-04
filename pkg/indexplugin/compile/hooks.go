@@ -213,6 +213,14 @@ type Hooks interface {
 	// clone copies the base — copy-alter does not.)
 	AlterCopyInitSQL(ctx CompileContext, indexDefs map[string]*plan.IndexDef) (startFromNow bool, initSQL string, err error)
 
+	// RenameInitSQL returns the statements of the InitSQL of this index's CDC job, which
+	// has not run yet, after the in-place rename r of the index's table or columns. It
+	// changes only the names in stmts, never the operation they perform: a restore, COPY
+	// ALTER or CREATE INDEX InitSQL stays one. RenameInitSQL (the function) renames the
+	// table and its alias-qualified columns; an algorithm whose statements carry names in
+	// string literals also rewrites those literals.
+	RenameInitSQL(stmts []string, r InitSQLRename) ([]string, error)
+
 	// ValidateReindexParams checks a parameter update against the algorithm's
 	// schema and returns the merged params map. Replaces the inner switch
 	// at ddl.go:929. alter is the planner's AlterTable_Action_AlterIndex

@@ -315,12 +315,12 @@ func TestReseedPendingInitSQL(t *testing.T) {
 		return executor.Result{}, nil
 	}
 	var seeded []string
-	err := ReseedPendingInitSQL(ctx, "", nil, 42, func(index, oldSQL string) (string, error) {
-		seeded = append(seeded, index+":"+oldSQL)
+	err := ReseedPendingInitSQL(ctx, "", nil, 42, func(index string, stmts []string) ([]string, error) {
+		seeded = append(seeded, index+":"+strings.Join(stmts, "|"))
 		if index == "ft" {
-			return "", nil
+			return stmts, nil
 		}
-		return "ALTER TABLE `db`.`t_new` ALTER REINDEX `" + index + "` ivfflat FORCE_SYNC", nil
+		return []string{"ALTER TABLE `db`.`t_new` ALTER REINDEX `" + index + "` ivfflat FORCE_SYNC"}, nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{"ivf:ivf_create(old)", "ft:build(old)"}, seeded)
@@ -331,11 +331,33 @@ func TestReseedPendingInitSQL(t *testing.T) {
 
 	seedErr := moerr.NewInternalErrorNoCtx("no seed")
 	updates = nil
-	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(string, string) (string, error) { return "", seedErr })
+	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(string, []string) ([]string, error) { return nil, seedErr })
 	require.ErrorIs(t, err, seedErr)
 	require.Empty(t, updates)
 
-	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(_, oldSQL string) (string, error) { return oldSQL, nil })
+	err = ReseedPendingInitSQL(ctx, "", nil, 42, func(_ string, stmts []string) ([]string, error) { return stmts, nil })
 	require.NoError(t, err)
 	require.Empty(t, updates)
+}
+
+// joinInitSQL keeps the payload form that splitInitSQL reads.
+func TestJoinInitSQL(t *testing.T) {
+	for _, tc := range []struct {
+		name, orig string
+		stmts      []string
+		want       string
+	}{
+		{"array", `["a","b"]`, []string{"c", "d"}, `["c","d"]`},
+		{"json string", `"a"`, []string{"c"}, `"c"`},
+		{"raw", "SELECT 1", []string{"SELECT 2"}, "SELECT 2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := joinInitSQL(tc.orig, tc.stmts)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.stmts, splitInitSQL(got))
+		})
+	}
+	_, err := joinInitSQL("SELECT 1", []string{"a", "b"})
+	require.Error(t, err)
 }
