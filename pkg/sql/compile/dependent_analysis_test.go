@@ -127,6 +127,10 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 					n.AnalyzeInfo = nil
 				}
 				applyOpStatsToNode(phy, nil, query.Nodes, NewParallelScopeInfo())
+				// The statement's active time, which CU bills, is the time
+				// EXPLAIN publishes: the operator's own and its nodes'.
+				delta := collectScopeResourceDelta([]*Scope{{Magic: Merge, RootOp: op}}, "")
+				require.Equal(t, uint64(publishedTime(phy)), delta.Usage.ExclusiveActiveNS)
 
 				node := func(typ plan.Node_NodeType) *plan.AnalyzeInfo {
 					for _, n := range query.Nodes {
@@ -156,6 +160,15 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// publishedTime sums the active time of every operator in a published tree.
+func publishedTime(op *models.PhyOperator) int64 {
+	sum := op.OpStats.TimeConsumed
+	for _, child := range op.Children {
+		sum += publishedTime(child)
+	}
+	return sum
 }
 
 // childCallCounter counts the child calls excluded from an analyzer's time.
