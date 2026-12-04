@@ -379,15 +379,15 @@ func (c *Compile) scalarReplacementProtected(database, table string, physicalID,
 	if accountID != catalog.System_Account {
 		protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
 			return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, table, physicalID, false, logicalID)})
+		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, physicalID, logicalID, false)})
 		if err != nil || protected {
 			return protected, err
 		}
 	}
 	sqls := []string{
 		alterDataBranchParticipationSQL(physicalID),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, table, physicalID, false, logicalID),
-		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, table, physicalID, false, logicalID),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, database, physicalID, logicalID, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, physicalID, logicalID, false),
 		fmt.Sprintf("select 1 from mo_catalog.mo_snapshots where kind='branch' and sname in (%s,%s) limit 1", sqlquote.String(fmt.Sprintf("__mo_branch_%d", physicalID)), sqlquote.String(fmt.Sprintf("__mo_branch_%d", logicalID))),
 	}
 	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {

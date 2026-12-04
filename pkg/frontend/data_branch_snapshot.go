@@ -272,11 +272,11 @@ func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts
 	return sources, nil
 }
 
-func loadHistoricalDatabaseSnapshotTableIDs(
+func loadHistoricalSnapshotTableIDs(
 	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
 ) ([]uint64, error) {
 	var tables []uint64
-	for _, query := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+	for _, query := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs) {
 		results, err := historicalLineageQuery(ctx, bh, query)
 		if err != nil {
 			return nil, err
@@ -353,7 +353,7 @@ func compactHistoricalAlterLineageWithBH(
 			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
 		},
 		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
-			return loadHistoricalDatabaseSnapshotTableIDs(sysCtx, bh, sources, tableIDs)
+			return loadHistoricalSnapshotTableIDs(sysCtx, bh, sources, tableIDs)
 		},
 	)
 	if err != nil || len(plan.TableIDs) == 0 {

@@ -139,12 +139,11 @@ func alterDataBranchParticipationSQL(oldTableID uint64) string {
 }
 
 func alterDataBranchHistoricalSourceScopeSQL(
-	accountName, databaseName, tableName string,
+	accountName, databaseName string,
 	tableID, logicalID uint64,
 ) string {
 	accountName = sqlquote.EscapeString(accountName)
 	databaseName = sqlquote.EscapeString(databaseName)
-	tableName = sqlquote.EscapeString(tableName)
 	object := fmt.Sprintf("obj_id = %d", tableID)
 	if logicalID != 0 && logicalID != tableID {
 		object = fmt.Sprintf("obj_id in (%d,%d)", tableID, logicalID)
@@ -154,26 +153,16 @@ func alterDataBranchHistoricalSourceScopeSQL(
 			`account_name = '%s' and (`+
 			`level = 'account' or `+
 			`(level = 'database' and database_name = '%s') or `+
-			`(level = 'table' and (%s or (database_name = '%s' and table_name = '%s')))`+
+			`(level = 'table' and %s)`+
 			`)))`,
-		accountName, databaseName, object, databaseName, tableName,
-	)
-}
-
-func alterDataBranchHistoricalSnapshotSourceSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
-) string {
-	return alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		accountName, databaseName, tableName, tableID, true, 0,
+		accountName, databaseName, object,
 	)
 }
 
 func alterDataBranchHistoricalSnapshotSourceProbeSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
+	accountName, databaseName string,
+	tableID, logicalID uint64,
 	forUpdate bool,
-	logicalID uint64,
 ) string {
 	lockClause := ""
 	if forUpdate {
@@ -182,25 +171,15 @@ func alterDataBranchHistoricalSnapshotSourceProbeSQL(
 	return fmt.Sprintf(
 		"select 1 from %s.%s where kind = 'user' and %s limit 1%s",
 		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
-		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableName, tableID, logicalID),
+		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableID, logicalID),
 		lockClause,
 	)
 }
 
-func alterDataBranchHistoricalPitrSourceSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
-) string {
-	return alterDataBranchHistoricalPitrSourceProbeSQL(
-		accountName, databaseName, tableName, tableID, true, 0,
-	)
-}
-
 func alterDataBranchHistoricalPitrSourceProbeSQL(
-	accountName, databaseName, tableName string,
-	tableID uint64,
+	accountName, databaseName string,
+	tableID, logicalID uint64,
 	forUpdate bool,
-	logicalID uint64,
 ) string {
 	lockClause := ""
 	if forUpdate {
@@ -209,7 +188,7 @@ func alterDataBranchHistoricalPitrSourceProbeSQL(
 	return fmt.Sprintf(
 		"select 1 from %s.%s where pitr_status = 1 and %s limit 1%s",
 		catalog.MO_CATALOG, catalog.MO_PITR,
-		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableName, tableID, logicalID),
+		alterDataBranchHistoricalSourceScopeSQL(accountName, databaseName, tableID, logicalID),
 		lockClause,
 	)
 }
@@ -253,8 +232,8 @@ func (c *Compile) alterTableParticipatesInDataBranch(oldTableID uint64) (bool, e
 }
 
 func (c *Compile) alterTableHasHistoricalBranchSource(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 	lockHistoricalSource bool,
 ) (bool, error) {
 	accountID, err := defines.GetAccountId(c.proc.Ctx)
@@ -263,19 +242,19 @@ func (c *Compile) alterTableHasHistoricalBranchSource(
 	}
 	return alterCopyHistoricalSourceExists(func(accountID uint32, sql string) (executor.Result, error) {
 		return c.runSqlWithResult(sql, int32(accountID))
-	}, accountID, c.proc.GetSessionInfo().Account, databaseName, tableName, oldTableID, 0, lockHistoricalSource)
+	}, accountID, c.proc.GetSessionInfo().Account, databaseName, oldTableID, logicalID, lockHistoricalSource)
 }
 
 func alterCopyHistoricalSourceExists(
 	query func(uint32, string) (executor.Result, error),
-	accountID uint32, accountName, database, table string, physicalID, logicalID uint64, forUpdate bool,
+	accountID uint32, accountName, database string, physicalID, logicalID uint64, forUpdate bool,
 ) (bool, error) {
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		accountName, database, table, physicalID, forUpdate, logicalID)
+		accountName, database, physicalID, logicalID, forUpdate)
 	sys := func(sql string) (executor.Result, error) { return query(catalog.System_Account, sql) }
 	covered, err := alterDataBranchHistoricalSourceExists(sys, []string{
 		snapshotSQL,
-		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, table, physicalID, forUpdate, logicalID),
+		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, database, physicalID, logicalID, forUpdate),
 	})
 	if err != nil || covered || accountID == catalog.System_Account {
 		return covered, err
@@ -286,8 +265,8 @@ func alterCopyHistoricalSourceExists(
 }
 
 func (c *Compile) alterTableHasLatestHistoricalBranchSource(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 ) (hasHistory bool, err error) {
 	accountID, err := defines.GetAccountId(c.proc.Ctx)
 	if err != nil {
@@ -309,7 +288,7 @@ func (c *Compile) alterTableHasLatestHistoricalBranchSource(
 	err = exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
 		hasHistory, err = alterCopyHistoricalSourceExists(func(accountID uint32, sql string) (executor.Result, error) {
 			return txn.Exec(sql, executor.StatementOption{}.WithAccountID(accountID))
-		}, accountID, accountName, databaseName, tableName, oldTableID, 0, false)
+		}, accountID, accountName, databaseName, oldTableID, logicalID, false)
 		return err
 	}, executor.Options{}.WithAccountID(catalog.System_Account))
 	return hasHistory, err
@@ -337,8 +316,8 @@ func (c *Compile) lockDataBranchLineageOwnerLifecyclePessimistic() error {
 }
 
 func (c *Compile) inspectAlterDataBranchLineage(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 	statement string,
 	lockHistoricalSource bool,
 ) (alterDataBranchLineageInspection, error) {
@@ -347,7 +326,7 @@ func (c *Compile) inspectAlterDataBranchLineage(
 		return alterDataBranchLineageInspection{}, err
 	}
 	lineagePlan, err := c.inspectAlterDataBranchLineageState(
-		participates, oldTableID, databaseName, tableName, statement, lockHistoricalSource,
+		participates, oldTableID, logicalID, databaseName, statement, lockHistoricalSource,
 	)
 	if err != nil {
 		return alterDataBranchLineageInspection{}, err
@@ -360,8 +339,8 @@ func (c *Compile) inspectAlterDataBranchLineage(
 
 func (c *Compile) inspectAlterDataBranchLineageState(
 	participates bool,
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 	statement string,
 	lockHistoricalSource bool,
 ) (alterDataBranchLineagePlan, error) {
@@ -405,7 +384,7 @@ func (c *Compile) inspectAlterDataBranchLineageState(
 	preserveHistoricalSource := false
 	if !hasLiveLineage {
 		if preserveHistoricalSource, err = c.alterTableHasHistoricalBranchSource(
-			oldTableID, databaseName, tableName, lockHistoricalSource,
+			oldTableID, logicalID, databaseName, lockHistoricalSource,
 		); err != nil {
 			return alterDataBranchLineagePlan{}, err
 		}
@@ -427,12 +406,12 @@ func (c *Compile) inspectAlterDataBranchLineageState(
 }
 
 func (c *Compile) prepareAlterDataBranchLineage(
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 	statement string,
 ) (alterDataBranchLineagePlan, error) {
 	inspection, err := c.inspectAlterDataBranchLineage(
-		oldTableID, databaseName, tableName, statement, true,
+		oldTableID, logicalID, databaseName, statement, true,
 	)
 	if err != nil || !inspection.participates {
 		return inspection.plan, err
@@ -441,21 +420,21 @@ func (c *Compile) prepareAlterDataBranchLineage(
 		return alterDataBranchLineagePlan{}, err
 	}
 	lineagePlan, err := c.inspectAlterDataBranchLineageState(
-		true, oldTableID, databaseName, tableName, statement, true,
+		true, oldTableID, logicalID, databaseName, statement, true,
 	)
 	return lineagePlan, err
 }
 
 func (c *Compile) completeAlterDataBranchLineagePlan(
 	lineagePlan alterDataBranchLineagePlan,
-	oldTableID uint64,
-	databaseName, tableName string,
+	oldTableID, logicalID uint64,
+	databaseName string,
 ) (alterDataBranchLineagePlan, error) {
 	if lineagePlan.enabled {
 		return lineagePlan, nil
 	}
 	hasLatestHistory, err := c.alterTableHasLatestHistoricalBranchSource(
-		oldTableID, databaseName, tableName,
+		oldTableID, logicalID, databaseName,
 	)
 	if err != nil {
 		return alterDataBranchLineagePlan{}, err
@@ -675,11 +654,11 @@ func loadAlterDataBranchSnapshots(
 	return sources, err
 }
 
-func loadAlterDataBranchDatabaseSnapshotTableIDs(
+func loadAlterDataBranchSnapshotTableIDs(
 	query alterDataBranchQuery, sources []databranchutils.HistoricalSource, tableIDs []uint64,
 ) ([]uint64, error) {
 	var tables []uint64
-	for _, sql := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+	for _, sql := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs) {
 		res, err := query(sql)
 		if err != nil {
 			res.Close()
@@ -766,18 +745,14 @@ func (c *Compile) alterHasHistoricalLogicalBranch(dag databranchutils.BranchRecl
 	var sources []databranchutils.HistoricalSource
 	for _, owner := range owners {
 		local, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
-			return query(owner, sql+" and level in ('database','table')")
+			return query(owner, sql)
 		})
 		if err != nil {
 			return false, err
 		}
 		sources = append(sources, local...)
 	}
-	historical, err := databranchutils.HistoricalSnapshotBranchIDs(sources, retired,
-		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
-			return loadAlterDataBranchDatabaseSnapshotTableIDs(systemQuery, sources, tableIDs)
-		},
-	)
+	historical, err := loadAlterDataBranchSnapshotTableIDs(systemQuery, sources, retired)
 	return len(historical) != 0, err
 }
 
@@ -809,7 +784,7 @@ func completeAlterLineageCompactionPlan(
 	}
 	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
 		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
-			return loadAlterDataBranchDatabaseSnapshotTableIDs(systemQuery, sources, tableIDs)
+			return loadAlterDataBranchSnapshotTableIDs(systemQuery, sources, tableIDs)
 		},
 	)
 }
@@ -1693,8 +1668,10 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 
 	replacementAdmission := dropLifecycleAdmission{}
 	oldId := originRel.GetTableID(c.proc.Ctx)
-	var sourceDatabaseID, sourceLogicalID uint64
-	sourceDefVersion := originRel.GetTableDef(c.proc.Ctx).GetVersion()
+	var sourceDatabaseID uint64
+	originDef := originRel.GetTableDef(c.proc.Ctx)
+	sourceLogicalID := plan2.SnapshotTableID(originDef)
+	sourceDefVersion := originDef.GetVersion()
 	lineagePlan := alterDataBranchLineagePlan{}
 	initialSnapshotAdvanced := false
 	lineageCloneTS := int64(0)
@@ -1720,14 +1697,14 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 	if !isTemp {
 		inspection, inspectErr := c.inspectAlterDataBranchLineage(
-			oldId, dbName, tblName, "ALTER", false,
+			oldId, sourceLogicalID, dbName, "ALTER", false,
 		)
 		if inspectErr != nil {
 			return inspectErr
 		}
 		lineagePlan = inspection.plan
 		if lineagePlan, err = c.completeAlterDataBranchLineagePlan(
-			lineagePlan, oldId, dbName, tblName,
+			lineagePlan, oldId, sourceLogicalID, dbName,
 		); err != nil {
 			return err
 		}
@@ -1807,7 +1784,6 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 		if scalarCandidate || explicitCandidate {
 			sourceDatabaseID = originRel.GetDBID(c.proc.Ctx)
-			sourceLogicalID = plan2.SnapshotTableID(originRel.GetTableDef(c.proc.Ctx))
 		}
 		if preparationLockBaseline, err = c.retainedLockTableIDs(); err != nil {
 			return err
@@ -2207,11 +2183,11 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 		}
 		publicationPlan := alterDataBranchLineagePlan{}
 		if !scopedCopy {
-			publicationPlan, err = c.prepareAlterDataBranchLineage(oldId, dbName, tblName, "ALTER")
+			publicationPlan, err = c.prepareAlterDataBranchLineage(oldId, sourceLogicalID, dbName, "ALTER")
 			if err != nil {
 				return err
 			}
-			if publicationPlan, err = c.completeAlterDataBranchLineagePlan(publicationPlan, oldId, dbName, tblName); err != nil {
+			if publicationPlan, err = c.completeAlterDataBranchLineagePlan(publicationPlan, oldId, sourceLogicalID, dbName); err != nil {
 				return err
 			}
 		}
@@ -2233,7 +2209,7 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			// K holds the component stable through publication of its new edge.
 			covered, err := alterCopyHistoricalSourceExists(func(accountID uint32, sql string) (executor.Result, error) {
 				return c.runSqlWithResult(sql, int32(accountID))
-			}, accountId, c.proc.GetSessionInfo().Account, dbName, tblName, oldId, sourceLogicalID, false)
+			}, accountId, c.proc.GetSessionInfo().Account, dbName, oldId, sourceLogicalID, false)
 			if err != nil {
 				return err
 			}

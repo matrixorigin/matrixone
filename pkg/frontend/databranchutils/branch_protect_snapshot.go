@@ -474,7 +474,7 @@ func computeAlterLineageCompactionPlan(
 func CompleteAlterLineageCompactionPlan(
 	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
 	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
-	loadDatabaseSnapshotTables func([]HistoricalSource, []uint64) ([]uint64, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]uint64, error),
 ) (AlterLineageCompactionPlan, error) {
 	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	if len(plan.TableIDs) == 0 {
@@ -501,12 +501,16 @@ func CompleteAlterLineageCompactionPlan(
 	if len(plan.TableIDs) == 0 {
 		return plan, nil
 	}
-	historicalBranches, err := HistoricalSnapshotBranchIDs(sources, retired, loadDatabaseSnapshotTables)
+	tables, err := loadSnapshotTables(sources, retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}
-	if len(historicalBranches) == 0 {
+	if len(tables) == 0 {
 		return plan, nil
+	}
+	historicalBranches := make(map[uint64]struct{}, len(tables))
+	for _, id := range tables {
+		historicalBranches[id] = struct{}{}
 	}
 	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
 }
