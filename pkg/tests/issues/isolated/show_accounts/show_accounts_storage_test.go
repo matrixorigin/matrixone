@@ -66,6 +66,15 @@ func (f *storageFixture) close() error {
 	return os.RemoveAll(f.root)
 }
 
+func requireMoStatsControl(t *testing.T, control interface {
+	HandleMoTableStatsCtl(context.Context, string) (string, error)
+}, cmd string) string {
+	t.Helper()
+	result, err := control.HandleMoTableStatsCtl(t.Context(), cmd)
+	require.NoError(t, err)
+	return result
+}
+
 func TestShowAccountsStorageAggregation(t *testing.T) {
 	if pendingStorageFixture != nil {
 		require.NoError(t, pendingStorageFixture.close(), "retry retained fixture cleanup")
@@ -116,10 +125,12 @@ func TestShowAccountsStorageAggregation(t *testing.T) {
 		cns[i], err = c.GetCNService(i)
 		require.NoError(t, err)
 		// Enabling reads does not enable the disabled periodic task.
-		control := cns[i].RawService().(cnservice.Service).GetEngine().(interface{ HandleMoTableStatsCtl(string) string })
-		require.Contains(t, control.HandleMoTableStatsCtl("echo_current_setting:true"), "move_on(false)")
-		control.HandleMoTableStatsCtl("use_old_impl:false")
-		require.Contains(t, control.HandleMoTableStatsCtl("echo_current_setting:true"), "use_old_impl(false), force_update(false)")
+		control := cns[i].RawService().(cnservice.Service).GetEngine().(interface {
+			HandleMoTableStatsCtl(context.Context, string) (string, error)
+		})
+		require.Contains(t, requireMoStatsControl(t, control, "echo_current_setting:true"), "move_on(false)")
+		requireMoStatsControl(t, control, "use_old_impl:false")
+		require.Contains(t, requireMoStatsControl(t, control, "echo_current_setting:true"), "use_old_impl(false), force_update(false)")
 		port := cns[i].GetServiceConfig().CN.Frontend.Port
 		systems[i], err = sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
 		require.NoError(t, err)

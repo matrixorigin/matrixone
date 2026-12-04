@@ -16,6 +16,7 @@ package cnservice
 
 import (
 	"context"
+	"errors"
 	"math"
 	goruntime "runtime"
 	"runtime/debug"
@@ -28,8 +29,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -50,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
 	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -1076,7 +1080,8 @@ func Test_service_handleRunTask(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &service{}
+			s := &service{stopper: stopper.NewStopper(t.Name())}
+			t.Cleanup(s.stopper.Stop)
 			s.task.runner = tt.fields.runner
 			err := s.handleRunTask(tt.args.ctx, tt.args.req, tt.args.resp, nil)
 			require.Equal(t, tt.wantErr, err)
@@ -1084,6 +1089,176 @@ func Test_service_handleRunTask(t *testing.T) {
 				"handleRunTask(%v, %v, %v, %v)", tt.args.ctx, tt.args.req, tt.args.resp, nil)
 		})
 	}
+}
+
+func TestCloseQueryServiceDrainsAdmittedCommand(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ingress := mock_query.NewMockQueryService(ctrl)
+	autoIncrement := mock_incr.NewMockAutoIncrementService(ctrl)
+	s := &service{queryService: ingress, incrservice: autoIncrement}
+	var reload func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error
+	ingress.EXPECT().AddHandleFunc(query.CmdMethod_ReloadAutoIncrementCache, gomock.Any(), false).
+		Do(func(_ query.CmdMethod, handler func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error, _ bool) {
+			reload = handler
+		})
+	s.addQueryCommandHandler(query.CmdMethod_ReloadAutoIncrementCache, s.handleReloadAutoIncrementCache)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	inFlight := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	autoIncrement.EXPECT().Reload(gomock.Any(), uint64(1)).DoAndReturn(func(ctx context.Context, _ uint64) error {
+		close(inFlight)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return ctx.Err()
+	})
+	request := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 1}}
+	reloadDone := make(chan error, 1)
+	go func() { reloadDone <- reload(s.queryShutdownContext(), request, &query.Response{}, nil) }()
+	select {
+	case <-inFlight:
+	case <-ctx.Done():
+		t.Fatal("reload was not admitted")
+	}
+
+	ingressClosed := make(chan struct{})
+	closeErr := errors.New("query ingress close failed")
+	ingress.EXPECT().Close().DoAndReturn(func() error {
+		close(ingressClosed)
+		return closeErr
+	})
+	closed := make(chan error, 1)
+	go func() { closed <- s.closeQueryService() }()
+	select {
+	case <-ingressClosed:
+	case <-ctx.Done():
+		t.Fatal("query ingress did not close")
+	}
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("admitted query was not canceled")
+	}
+
+	late := &query.Request{ReloadAutoIncrementCache: &query.ReloadAutoIncrementCacheRequest{TableID: 2}}
+	require.True(t, moerr.IsMoErrCode(reload(ctx, late, &query.Response{}, nil), moerr.ErrServiceUnavailable))
+	select {
+	case <-closed:
+		t.Fatal("query service closed while reload was in flight")
+	default:
+	}
+	close(release)
+	select {
+	case err := <-reloadDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-ctx.Done():
+		t.Fatal("reload did not finish")
+	}
+	select {
+	case err := <-closed:
+		require.ErrorIs(t, err, closeErr)
+	case <-ctx.Done():
+		t.Fatal("query service did not finish closing")
+	}
+}
+
+func TestSyncCommitWaitStopsOnCallerOrQueryShutdown(t *testing.T) {
+	for _, stop := range []string{"caller", "shutdown"} {
+		t.Run(stop, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ingress := mock_query.NewMockQueryService(ctrl)
+			txn := mock_frontend.NewMockTxnClient(ctrl)
+			s := &service{queryService: ingress, _txnClient: txn}
+			var handler func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error
+			ingress.EXPECT().AddHandleFunc(query.CmdMethod_SyncCommit, gomock.Any(), false).
+				Do(func(_ query.CmdMethod, fn func(context.Context, *query.Request, *query.Response, *morpc.Buffer) error, _ bool) {
+					handler = fn
+				})
+			s.addQueryCommandHandler(query.CmdMethod_SyncCommit, s.handleSyncCommit)
+			started, stopped := make(chan struct{}), make(chan struct{})
+			ts := timestamp.Timestamp{PhysicalTime: 100}
+			txn.EXPECT().SyncLatestCommitTS(gomock.Any(), ts).DoAndReturn(func(ctx context.Context, _ timestamp.Timestamp) error {
+				close(started)
+				<-ctx.Done()
+				close(stopped)
+				return ctx.Err()
+			})
+			ctx, cancel := context.WithCancel(s.queryShutdownContext())
+			defer cancel()
+			req := &query.Request{SycnCommit: &query.SyncCommitRequest{LatestCommitTS: ts}}
+			result := make(chan error, 1)
+			go func() { result <- handler(ctx, req, &query.Response{}, nil) }()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("sync commit did not enter the timestamp wait")
+			}
+			ingress.EXPECT().Close().DoAndReturn(func() error {
+				select {
+				case <-stopped:
+					return nil
+				case <-time.After(time.Second):
+					return errors.New("query transport closed before its handler stopped")
+				}
+			})
+			if stop == "caller" {
+				cancel()
+				select {
+				case err := <-result:
+					require.ErrorIs(t, err, context.Canceled)
+				case <-time.After(time.Second):
+					t.Fatal("sync commit ignored caller cancellation")
+				}
+			}
+			require.NoError(t, s.closeQueryService())
+			if stop == "shutdown" {
+				require.ErrorIs(t, <-result, context.Canceled)
+			}
+			require.True(t, moerr.IsMoErrCode(handler(context.Background(), req, &query.Response{}, nil), moerr.ErrServiceUnavailable))
+		})
+	}
+}
+
+func TestRunTaskUsesCNStopper(t *testing.T) {
+	s := &service{stopper: stopper.NewStopper(t.Name())}
+	t.Cleanup(s.stopper.Stop)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started, stopped := make(chan struct{}), make(chan struct{})
+	runner := mock_task.NewMockTaskRunner(gomock.NewController(t))
+	runner.EXPECT().GetExecutor(task.TaskCode_MetricStorageUsage).Return(taskservice.TaskExecutor(func(taskCtx context.Context, _ task.Task) error {
+		close(started)
+		defer close(stopped)
+		select {
+		case <-taskCtx.Done():
+			return taskCtx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})).Times(2)
+	s.task.runner = runner
+
+	request := &query.Request{RunTask: &query.RunTaskRequest{TaskCode: int32(task.TaskCode_MetricStorageUsage)}}
+	response := &query.Response{}
+	require.NoError(t, s.handleRunTask(ctx, request, response, nil))
+	require.Equal(t, "OK", response.RunTask.GetResult())
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("manual task did not start")
+	}
+
+	s.stopper.Stop()
+	require.NoError(t, ctx.Err())
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("CN stopper returned before the task exited")
+	}
+	require.True(t, moerr.IsMoErrCode(s.handleRunTask(ctx, request, &query.Response{}, nil), moerr.ErrServiceUnavailable))
 }
 
 func Test_service_handleMigrateConnFrom(t *testing.T) {

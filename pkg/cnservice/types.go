@@ -653,34 +653,42 @@ type service struct {
 		cli client.TxnClient,
 		aicm *defines.AutoIncrCacheManager,
 		messageAcquirer func() morpc.Message) error
-	cancelMoServerFunc      context.CancelFunc
-	mo                      frontend.Server
-	initHakeeperClientOnce  sync.Once
-	_hakeeperClient         logservice.CNHAKeeperClient
-	hakeeperConnected       chan struct{}
-	initTxnSenderOnce       sync.Once
-	_txnSender              rpc.TxnSender
-	initTxnClientOnce       sync.Once
-	_txnClient              client.TxnClient
-	timestampWaiter         client.TimestampWaiter
-	storeEngine             engine.Engine
-	workspaceHandoffHandler *moruntime.WorkspaceHandoffHandler
-	colexecServer           *colexec.Server
-	distributeTaeMp         *mpool.MPool
-	metadataFS              fileservice.ReplaceableFileService
-	etlFS                   fileservice.FileService
-	fileService             fileservice.FileService
-	pu                      *config.ParameterUnit
-	moCluster               clusterservice.MOCluster
-	lockService             lockservice.LockService
-	shardService            shardservice.ShardService
-	partitionService        partitionservice.PartitionService
-	sqlExecutor             executor.SQLExecutor
-	sessionMgr              *queryservice.SessionManager
+	cancelEngine           context.CancelFunc
+	mo                     frontend.Server
+	initHakeeperClientOnce sync.Once
+	_hakeeperClient        logservice.CNHAKeeperClient
+	hakeeperConnected      chan struct{}
+	initTxnSenderOnce      sync.Once
+	_txnSender             rpc.TxnSender
+	initTxnClientOnce      sync.Once
+	_txnClient             client.TxnClient
+	timestampWaiter        client.TimestampWaiter
+	storeEngine            engine.Engine
+	colexecServer          *colexec.Server
+	distributeTaeMp        *mpool.MPool
+	metadataFS             fileservice.ReplaceableFileService
+	etlFS                  fileservice.FileService
+	fileService            fileservice.FileService
+	pu                     *config.ParameterUnit
+	moCluster              clusterservice.MOCluster
+	lockService            lockservice.LockService
+	shardService           shardservice.ShardService
+	partitionService       partitionservice.PartitionService
+	sqlExecutor            executor.SQLExecutor
+	sessionMgr             *queryservice.SessionManager
 	// queryService is used to handle query request from other CN service.
 	queryService queryservice.QueryService
 	// queryClient is used to send query request to other CN services.
-	queryClient qclient.QueryClient
+	queryClient   qclient.QueryClient
+	queryHandlers struct {
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		closing bool
+		ctx     context.Context
+		cancel  context.CancelFunc
+	}
+	workspaceHandoffHandler *moruntime.WorkspaceHandoffHandler
+
 	// udfService is used to handle non-sql udf
 	udfService       udf.Service
 	bootstrapMu      sync.RWMutex

@@ -25,9 +25,75 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/iscp"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
+
+// waitFulltext2CDC waits for the index job to process the preceding write on
+// writer's CN. A tail chunk may belong to an earlier write or an empty snapshot.
+func waitFulltext2CDC(t *testing.T, cluster Cluster, writer cnservice.Service, conn interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, table, index string) {
+	t.Helper()
+	// The CN-wide value is an upper bound: concurrent commits may advance it
+	// beyond this write. Call immediately after a write on this same CN.
+	target := types.TimestampToTS(writer.GetTxnClient().GetLatestCommitTS())
+	require.False(t, target.IsEmpty(), "missing commit timestamp for %s", table)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	var accountID uint32
+	var tableID uint64
+	require.NoError(t, conn.QueryRowContext(ctx, "select current_account_id(),rel_id from mo_catalog.mo_tables where reldatabase=database() and relname=?", table).Scan(&accountID, &tableID))
+	require.NoError(t, waitFulltext2CDCProgress(ctx, cluster, accountID, tableID, index, target), "index %s on %s", index, table)
+}
+
+func fulltext2CDCProgress(cluster Cluster, accountID uint32, tableID uint64, index string) (types.TS, bool) {
+	var observed types.TS
+	var found bool
+	cluster.ForeachServices(func(svc ServiceOperator) bool {
+		if svc.ServiceType() == metadata.ServiceType_CN {
+			if executor, ok := iscp.GetExecutorRuntime(svc.ServiceID()); ok {
+				if watermark, ok := executor.GetWatermark(accountID, tableID, "index_"+index); ok {
+					if !found || watermark.GT(&observed) {
+						observed = watermark
+					}
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return observed, found
+}
+
+func waitFulltext2CDCProgress(ctx context.Context, cluster Cluster, accountID uint32, tableID uint64, index string, target types.TS) error {
+	// Clean intervals advance only in memory and their durable watermark can
+	// lag by an hour. Completed output is committed before this progress moves.
+	var observed types.TS
+	var found bool
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("commit %s (found=%t, watermark=%s): %w", target.ToString(), found, observed.ToString(), err)
+		}
+		observed, found = fulltext2CDCProgress(cluster, accountID, tableID, index)
+		if found && observed.GE(&target) {
+			return nil
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return fmt.Errorf("commit %s (found=%t, watermark=%s): %w", target.ToString(), found, observed.ToString(), ctx.Err())
+		}
+	}
+}
 
 // Reuse the tenant/remote-stage fixture; this adds no cluster or external service.
 func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, endpoint, dir string) {
@@ -147,8 +213,34 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	stable := "stage://async_source_stable/content.txt"
 	exec("create table changed_sources(id bigint primary key,p1 datalink,p2 datalink,status int,fulltext2 changed_ft(p1,p2))")
 	exec("insert into changed_sources values(1," + sqlquote.String(stable) + "," + sqlquote.String(remote) + ",0),(2," + sqlquote.String(stable) + "," + sqlquote.String(remote) + ",0)")
+	waitFulltext2CDC(t, c, service, conn, "changed_sources", "changed_ft")
 	exec("create table unchanged_peer(id bigint primary key,status int)")
 	exec("insert into unchanged_peer values(1,0)")
+	// The admission checks deliberately make the source unreadable. Hold this
+	// table's consumer until it is restored so background indexing cannot race
+	// with the temporary stage configuration.
+	if fault.Enable() {
+		defer fault.Disable()
+	}
+	removeFault, err := objectio.InjectCDCExecutor("iteration:changed_sources")
+	require.NoError(t, err)
+	defer func() {
+		if removeFault == nil {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		for _, stmt := range []string{"alter stage async_source_remote set enable=true", "alter stage async_source_remote set url='s3://bucket/'"} {
+			_, cleanupErr := conn.ExecContext(cleanupCtx, stmt)
+			if cleanupErr != nil {
+				t.Errorf("restore remote stage: %v", cleanupErr)
+			}
+		}
+		removed, cleanupErr := removeFault()
+		if cleanupErr != nil || !removed {
+			t.Errorf("resume changed_sources CDC: removed=%t, error=%v", removed, cleanupErr)
+		}
+	}()
 	exec("alter stage async_source_remote set enable=false")
 	exec("update changed_sources d join unchanged_peer p on d.id=p.id set d.status=2,p.status=2 where d.id=1")
 	var carriedSource string
@@ -168,13 +260,6 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from changed_sources").Scan(&count))
 	require.Equal(t, 2, count)
 	exec("alter stage async_source_remote set enable=true")
-	var changedStorage string
-	require.NoError(t, conn.QueryRowContext(t.Context(), "select index_table_name from mo_catalog.mo_indexes where name='changed_ft' and algo_table_type='ftv2_index' and table_id in(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='changed_sources') limit 1").Scan(&changedStorage))
-	changedTailSQL := "select coalesce(max(chunk_id),-1) from " + sqlquote.QualifiedIdent(database, changedStorage) + " where index_id='cdc_tail' and tag=1"
-	var changedBefore int64
-	require.Eventually(t, func() bool {
-		return conn.QueryRowContext(t.Context(), changedTailSQL).Scan(&changedBefore) == nil && changedBefore >= 0
-	}, 30*time.Second, 100*time.Millisecond)
 	exec("alter stage async_source_remote set url=" + sqlquote.String("file://"+dir+"/"))
 	// Keeping an OLD source does not introduce a source or authorize a read.
 	exec("update changed_sources set status=1")
@@ -225,6 +310,11 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	// empty document. Keep both repaired sources non-NULL for the CDC oracle;
 	// NULL admission is covered by docs and the scalar eligibility tests.
 	exec("update changed_sources set p1='stage://async_source_stable/file-sample_100kB.docx',p2='stage://async_source_remote/file-sample_100kB.docx',status=3 where id=1")
+	removed, err := removeFault()
+	require.NoError(t, err)
+	require.True(t, removed, "changed_sources CDC fault must remain installed")
+	removeFault = nil
+	waitFulltext2CDC(t, c, service, conn, "changed_sources", "changed_ft")
 	var finalPath string
 	var finalPeer sql.NullString
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select p1,p2,status from changed_sources where id=1").Scan(&finalPath, &finalPeer, &status))
@@ -233,18 +323,8 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	require.Equal(t, "stage://async_source_remote/file-sample_100kB.docx", finalPeer.String)
 	require.Equal(t, 3, status)
 
-	require.Eventually(t, func() bool {
-		var now int64
-		return conn.QueryRowContext(t.Context(), changedTailSQL).Scan(&now) == nil && now > changedBefore
-	}, 30*time.Second, 100*time.Millisecond)
-	var searchErr error
-	matched := false
-	require.Eventually(t, func() bool {
-		searchErr = conn.QueryRowContext(t.Context(), "select count(*) from changed_sources where id=1 and match(p1,p2) against('Nulla facilisi' in natural language mode)").Scan(&count)
-		matched = searchErr == nil && count == 1
-		return matched
-	}, 30*time.Second, 100*time.Millisecond)
-
+	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from changed_sources where id=1 and match(p1,p2) against('Nulla facilisi' in natural language mode)").Scan(&count))
+	require.Equal(t, 1, count)
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from changed_sources where id=1 and match(p1,p2) against('matrixone')").Scan(&count))
 	require.Zero(t, count)
 
@@ -254,16 +334,9 @@ func testAsyncDatalinkSourceAdmission(t *testing.T, c Cluster, admin *sql.DB, en
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "async-update.txt"), []byte("updatedlocaltoken document"), 0600))
 	exec("create table local_text(id bigint primary key,body text,fulltext2 text_ft(body))")
 	exec("insert into local_text values(1,load_text('stage://async_source_local/async-initial.txt'))")
-	var storage string
-	require.NoError(t, conn.QueryRowContext(t.Context(), "select index_table_name from mo_catalog.mo_indexes where name='text_ft' and algo_table_type='ftv2_index' and table_id in(select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='local_text') limit 1").Scan(&storage))
-	tailSQL := "select coalesce(max(chunk_id),-1) from " + sqlquote.QualifiedIdent(database, storage) + " where index_id='cdc_tail' and tag=1"
-	var before int64
-	require.Eventually(t, func() bool { return conn.QueryRowContext(t.Context(), tailSQL).Scan(&before) == nil && before >= 0 }, 30*time.Second, 100*time.Millisecond)
+	waitFulltext2CDC(t, c, service, conn, "local_text", "text_ft")
 	exec("update local_text set body=load_text('stage://async_source_local/async-update.txt') where id=1")
-	require.Eventually(t, func() bool {
-		var now int64
-		return conn.QueryRowContext(t.Context(), tailSQL).Scan(&now) == nil && now > before
-	}, 30*time.Second, 100*time.Millisecond)
+	waitFulltext2CDC(t, c, service, conn, "local_text", "text_ft")
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from local_text where match(body) against('updatedlocaltoken')").Scan(&count))
 	require.Equal(t, 1, count)
 	require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from local_text where match(body) against('initiallocaltoken')").Scan(&count))

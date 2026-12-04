@@ -83,7 +83,7 @@ func WithNativeBranchCompilerForTest(
 			txnHandler: handler, txnCompileCtx: compiler, sesSysVars: vars, gSysVars: vars.Clone(),
 		},
 		proc: proc, errInfo: &errInfo{}, cache: &privilegeCache{},
-		userDefinedVars: make(map[string]*UserDefinedVar), tempTables: make(map[string]string),
+		userDefinedVars: make(map[string]*UserDefinedVar), tempTables: make(map[tempTableEntry]string),
 	}
 	previousFS := proc.GetFileService()
 	proc.SetFileService(unit.FileService)

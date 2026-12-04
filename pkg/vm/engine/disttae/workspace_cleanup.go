@@ -1130,25 +1130,6 @@ func (txn *Transaction) recordedWorkspaceNames(start, end int) []string {
 	return objsName
 }
 
-func (txn *Transaction) gcObjsByIdxRangeToOwner(start, end int, scope cloneGCScope) (err error) {
-	objsName := txn.recordedWorkspaceNames(start, end)
-
-	defer func() {
-		if err != nil {
-			logutil.Warn("gc objects by index range failed",
-				zap.String("txn", txn.op.Txn().DebugString()),
-				zap.Strings("names", objsName),
-				zap.Error(err),
-			)
-		}
-	}()
-
-	if len(objsName) == 0 {
-		return nil
-	}
-	return gcFilesToOwner(txn, scope, objsName...)
-}
-
 func gcFilesToOwner(txn *Transaction, scope cloneGCScope, names ...string) error {
 	if len(names) == 0 {
 		return nil

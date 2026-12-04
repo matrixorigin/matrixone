@@ -2259,3 +2259,43 @@ func TestGlobalStatsGetDoesNotCacheRemoteInfoAfterUnsubscribe(t *testing.T) {
 		assert.False(t, ok)
 	})
 }
+
+func TestEngineCloseJoinsGlobalStatsObjectRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	eng := &Engine{}
+	eng.globalStats = NewGlobalStats(ctx, eng, nil)
+
+	started, release := make(chan struct{}), make(chan struct{})
+	releaseRead := sync.OnceFunc(func() { close(release) })
+	defer releaseRead()
+	eng.globalStats.concurrentExecutor.AppendTask(func() error {
+		close(started)
+		<-release
+		return nil
+	})
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	select {
+	case <-started:
+	case <-deadline.C:
+		t.Fatal("global statistics object read did not start")
+	}
+
+	closed := make(chan error, 1)
+	go func() { closed <- eng.Close() }()
+	select {
+	case <-closed:
+		t.Fatal("engine closed before its statistics object read returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	releaseRead()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-deadline.C:
+		t.Fatal("engine did not join the global statistics executor")
+	}
+	require.NoError(t, ctx.Err(), "draining global statistics must preserve the engine context")
+}

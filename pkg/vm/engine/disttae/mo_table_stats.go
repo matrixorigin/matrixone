@@ -393,6 +393,15 @@ func initMoTableStatsConfig(
 ) (err error) {
 
 	eng.dynamicCtx.once.Do(func() {
+		eng.dynamicCtx.Lock()
+		defer eng.dynamicCtx.Unlock()
+		if eng.dynamicCtx.closing {
+			err = moerr.NewInvalidStateNoCtx("table statistics are closed")
+			return
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		eng.dynamicCtx.ctx = ctx
+		eng.dynamicCtx.cancel = cancel
 
 		defer func() {
 			eng.dynamicCtx.defaultConf = eng.dynamicCtx.conf
@@ -503,7 +512,9 @@ func initMoTableStatsConfig(
 				zap.Int("times", task.launchTimes),
 			)
 
+			eng.dynamicCtx.workers.Add(1)
 			go func() {
+				defer eng.dynamicCtx.workers.Done()
 				defer func() {
 					eng.dynamicCtx.Lock()
 					task.running = false
@@ -521,6 +532,9 @@ func initMoTableStatsConfig(
 		eng.dynamicCtx.launchTask = func(name string) {
 			eng.dynamicCtx.Lock()
 			defer eng.dynamicCtx.Unlock()
+			if eng.dynamicCtx.closing || ctx.Err() != nil {
+				return
+			}
 
 			switch name {
 			case gamaTaskName:
@@ -531,7 +545,9 @@ func initMoTableStatsConfig(
 			}
 		}
 
+		eng.dynamicCtx.workers.Add(1)
 		go func() {
+			defer eng.dynamicCtx.workers.Done()
 			var (
 				start           = time.Now()
 				moServerStarted time.Time
@@ -547,6 +563,7 @@ func initMoTableStatsConfig(
 
 			newCtx := turn2SysCtx(ctx)
 			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
 
 			for {
 				select {
@@ -572,6 +589,9 @@ func initMoTableStatsConfig(
 		}()
 	})
 
+	if err != nil {
+		eng.dynamicCtx.Close()
+	}
 	return err
 }
 
@@ -655,7 +675,12 @@ func (ts taskState) String() string {
 type dynamicCtx struct {
 	sync.RWMutex
 
-	once sync.Once
+	once      sync.Once
+	closeOnce sync.Once
+	workers   sync.WaitGroup
+	ctx       context.Context
+	cancel    context.CancelFunc
+	closing   bool
 
 	defaultConf MoTableStatsConfig
 	conf        MoTableStatsConfig
@@ -723,24 +748,30 @@ func (d *dynamicCtx) LogDynamicCtx() string {
 }
 
 func (d *dynamicCtx) Close() {
-	if d.alphaTaskPool != nil {
-		_ = d.alphaTaskPool.ReleaseTimeout(time.Second * 3)
-	}
-	if d.beta.taskPool != nil {
-		_ = d.beta.taskPool.ReleaseTimeout(time.Second * 3)
-	}
-	if d.gama.taskPool != nil {
-		_ = d.gama.taskPool.ReleaseTimeout(time.Second * 3)
-	}
+	d.closeOnce.Do(func() {
+		d.Lock()
+		d.closing = true
+		if d.cancel != nil {
+			d.cancel()
+		}
+		d.Unlock()
+		d.workers.Wait()
+		// Gama workers may use alpha, which feeds beta.
+		for _, pool := range []*ants.Pool{d.gama.taskPool, d.alphaTaskPool, d.beta.taskPool} {
+			if pool != nil {
+				_ = pool.ReleaseContext(context.Background())
+			}
+		}
+	})
 }
 
 ////////////////// MoTableStats Interface //////////////////
 
-func (d *dynamicCtx) HandleMoTableStatsCtl(cmd string) string {
+func (d *dynamicCtx) HandleMoTableStatsCtl(ctx context.Context, cmd string) (string, error) {
 	cmds := strings.Split(cmd, ":")
 
 	if len(cmds) != 2 {
-		return "invalid command"
+		return "invalid command", nil
 	}
 
 	typ, val := cmds[0], cmds[1]
@@ -750,31 +781,31 @@ func (d *dynamicCtx) HandleMoTableStatsCtl(cmd string) string {
 
 	if typ != "recomputing" {
 		if val != "false" && val != "true" {
-			return "failed, cmd invalid"
+			return "failed, cmd invalid", nil
 		}
 	}
 
 	switch typ {
 	case "use_old_impl":
-		return d.setUseOldImpl(val == "true")
+		return d.setUseOldImpl(val == "true"), nil
 
 	case "force_update":
-		return d.setForceUpdate(val == "true")
+		return d.setForceUpdate(val == "true"), nil
 
 	case "move_on":
-		return d.setMoveOnTask(val == "true")
+		return d.setMoveOnTask(val == "true"), nil
 
 	case "restore_default_setting":
-		return d.restoreDefaultSetting(val == "true")
+		return d.restoreDefaultSetting(val == "true"), nil
 
 	case "echo_current_setting":
-		return d.echoCurrentSetting(val == "true")
+		return d.echoCurrentSetting(val == "true"), nil
 
 	case "recomputing":
-		return d.recomputing(val)
+		return d.recomputing(ctx, val)
 
 	default:
-		return "failed, cmd invalid"
+		return "failed, cmd invalid", nil
 	}
 }
 
@@ -782,12 +813,12 @@ func (d *dynamicCtx) HandleMoTableStatsCtl(cmd string) string {
 // db.a,b,c
 // tbl.r,s,t
 // gama.forgotten|clean|new
-func (d *dynamicCtx) recomputing(para string) string {
+func (d *dynamicCtx) recomputing(ctx context.Context, para string) (string, error) {
 	{
 		d.Lock()
 		if !d.isMainRunner {
 			d.Unlock()
-			return "not main runner"
+			return "not main runner", nil
 		}
 		d.Unlock()
 	}
@@ -813,43 +844,49 @@ func (d *dynamicCtx) recomputing(para string) string {
 		return ids
 	}
 
-	recomputingAccount := func(str string) string {
+	recomputingAccount := func(str string) (string, error) {
 		ids := idsByCmd(str)
 		_, _, ok, err = d.QueryTableStatsByAccounts(
-			context.Background(), nil, ids, false, true)
+			ctx, nil, ids, false, true)
 
-		if ok {
-			return "success"
-		} else {
-			return fmt.Sprintf("failed, err: %v", err)
+		if err != nil {
+			return "", err
 		}
+		if ok {
+			return "success", nil
+		}
+		return "failed", nil
 	}
 
-	recomputingDatabase := func(str string) string {
+	recomputingDatabase := func(str string) (string, error) {
 		ids := idsByCmd(str)
 		_, _, ok, err = d.QueryTableStatsByDatabase(
-			context.Background(), nil, ids, false, true)
-		if ok {
-			return "success"
-		} else {
-			return fmt.Sprintf("failed, err: %v", err)
+			ctx, nil, ids, false, true)
+		if err != nil {
+			return "", err
 		}
+		if ok {
+			return "success", nil
+		}
+		return "failed", nil
 	}
 
-	recomputingTable := func(str string) string {
+	recomputingTable := func(str string) (string, error) {
 		ids := idsByCmd(str)
 		_, _, ok, err = d.QueryTableStatsByTable(
-			context.Background(), nil, ids, false, true)
-		if ok {
-			return "success"
-		} else {
-			return fmt.Sprintf("failed, err: %v", err)
+			ctx, nil, ids, false, true)
+		if err != nil {
+			return "", err
 		}
+		if ok {
+			return "success", nil
+		}
+		return "failed", nil
 	}
 
 	strs := strings.Split(para, ".")
 	if len(strs) != 2 {
-		return "invalid command"
+		return "invalid command", nil
 	}
 
 	switch strs[0] {
@@ -860,19 +897,25 @@ func (d *dynamicCtx) recomputing(para string) string {
 	case "tbl":
 		return recomputingTable(strs[1])
 	case "gama":
+		var queue chan struct{}
 		switch strs[1] {
 		case "forgotten":
-			d.NotifyUpdateForgotten()
+			queue = d.updateForgottenQueue
 		case "clean":
-			d.NotifyCleanDeletes()
+			queue = d.cleanDeletesQueue
 		case "new":
-			d.NotifyInsertNewTable()
+			queue = d.insertNewTableQueue
 		default:
-			return "invalid command"
+			return "invalid command", nil
 		}
-		return "success"
+		select {
+		case queue <- struct{}{}:
+			return "success", nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	default:
-		return "invalid command"
+		return "invalid command", nil
 	}
 }
 
@@ -1893,7 +1936,13 @@ func (d *dynamicCtx) callAlphaWithRetry(
 			break
 		}
 
-		time.Sleep(time.Second)
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 
 	return nil
@@ -1905,13 +1954,25 @@ func (d *dynamicCtx) alphaTask(
 	tbls []tablePair,
 	caller string,
 ) (timeout bool, err error) {
-
-	// maybe the task exited, need to launch a new one
-	d.launchTask(betaTaskName)
+	d.Lock()
+	if d.closing {
+		d.Unlock()
+		return false, context.Canceled
+	}
+	d.workers.Add(1)
+	d.Unlock()
+	defer d.workers.Done()
+	if d.ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(d.ctx, cancel)
+		defer stop()
+		defer cancel()
+	}
 
 	var (
-		requestCnt       = len(tbls)
-		errWaitToReceive = len(tbls)
+		requestCnt       int
+		errWaitToReceive int
 		ticker           *time.Ticker
 		processed        int
 
@@ -1946,21 +2007,27 @@ func (d *dynamicCtx) alphaTask(
 		v2.AlphaTaskCountingHistogram.Observe(float64(processed))
 	}()
 
-	if len(tbls) == 0 {
-		return
-	}
-
 	for i := range tbls {
 		tbls[i].alphaOrder = orderCounter
 		orderCounter++
+		if tbls[i].valid {
+			requestCnt++
+		}
 	}
+	errWaitToReceive = requestCnt
+	if requestCnt == 0 {
+		return
+	}
+	// Start beta only when the retry contains work.
+	d.launchTask(betaTaskName)
 
 	wg := sync.WaitGroup{}
 
 	errQueue := make(chan alphaError, len(tbls)*2)
 	ticker = time.NewTicker(time.Millisecond * 10)
+	defer ticker.Stop()
 
-	var lastError error
+	var firstError, lastError error
 
 	for {
 		select {
@@ -1976,20 +2043,28 @@ func (d *dynamicCtx) alphaTask(
 			}
 
 			lastError = ae.err
-
-			tblBackup[ae.order].valid = false
+			if ae.err != nil {
+				if firstError == nil {
+					firstError = ae.err
+				}
+			} else {
+				tblBackup[ae.order].valid = false
+			}
 
 			errWaitToReceive--
 			if errWaitToReceive <= 0 {
 				// all processed
-				close(errQueue)
-				return
+				return false, firstError
 			}
 
 		case <-ticker.C:
 			if len(tbls) == 0 {
 				// all submitted
-				d.tblQueue <- tablePair{}
+				select {
+				case d.tblQueue <- tablePair{}:
+				case <-ctx.Done():
+					return false, ctx.Err()
+				}
 				ticker.Reset(time.Second)
 
 				if enterWait {
@@ -2021,6 +2096,9 @@ func (d *dynamicCtx) alphaTask(
 						timeoutBuf.WriteString(fmt.Sprintf("timeout count: %d", timeoutCnt))
 					}
 
+					if firstError != nil {
+						return false, firstError
+					}
 					return true, nil
 				}
 
@@ -2042,6 +2120,10 @@ func (d *dynamicCtx) alphaTask(
 			submitted := 0
 			for i := 0; i < batCnt && i < len(tbls); i++ {
 				submitted++
+				if !tbls[i].valid {
+					continue
+				}
+				tbls[i].errChan = errQueue
 				wg.Add(1)
 
 				err = d.alphaTaskPool.Submit(func() {
@@ -2062,8 +2144,11 @@ func (d *dynamicCtx) alphaTask(
 					}
 
 					tbls[i].pState = pState
-					tbls[i].errChan = errQueue
-					d.tblQueue <- tbls[i]
+					select {
+					case d.tblQueue <- tbls[i]:
+					case <-ctx.Done():
+						tbls[i].Done(ctx.Err())
+					}
 				})
 
 				if err != nil {
@@ -2079,7 +2164,11 @@ func (d *dynamicCtx) alphaTask(
 			wg.Wait()
 
 			// let beta know that a batch done
-			d.tblQueue <- tablePair{}
+			select {
+			case d.tblQueue <- tablePair{}:
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
 
 			dur := time.Since(start)
 			// the longer the update takes, the longer we would pause,
@@ -2116,6 +2205,7 @@ func (d *dynamicCtx) betaTask(
 
 		bulkWait sync.WaitGroup
 	)
+	defer bulkWait.Wait()
 
 	for {
 		select {
@@ -2144,6 +2234,7 @@ func (d *dynamicCtx) betaTask(
 			if tbl.pState == nil {
 				if tbl.onlyUpdateTS {
 					onlyTSBat = append(onlyTSBat, tbl)
+					continue
 				}
 
 				tbl.Done(nil)
@@ -2167,18 +2258,6 @@ func (d *dynamicCtx) betaTask(
 			}
 		}
 	}
-}
-
-func (d *dynamicCtx) NotifyCleanDeletes() {
-	d.cleanDeletesQueue <- struct{}{}
-}
-
-func (d *dynamicCtx) NotifyUpdateForgotten() {
-	d.updateForgottenQueue <- struct{}{}
-}
-
-func (d *dynamicCtx) NotifyInsertNewTable() {
-	d.insertNewTableQueue <- struct{}{}
 }
 
 func (d *dynamicCtx) gamaInsertNewTables(
@@ -2637,6 +2716,9 @@ func (d *dynamicCtx) gamaTask(
 	tickerA := time.NewTicker(randDuration(baseFactory))
 	tickerB := time.NewTicker(randDuration(baseFactory))
 	tickerC := time.NewTicker(randDuration(baseFactory))
+	defer tickerA.Stop()
+	defer tickerB.Stop()
+	defer tickerC.Stop()
 
 	for {
 		select {

@@ -366,6 +366,7 @@ func (tbl *txnTable) Size(ctx context.Context, columnName string) (uint64, error
 }
 
 func ForeachVisibleObjects(
+	ctx context.Context,
 	state *logtailreplay.PartitionState,
 	ts types.TS,
 	fn func(obj objectio.ObjectEntry) error,
@@ -378,7 +379,7 @@ func ForeachVisibleObjects(
 	}
 	defer iter.Close()
 	var wg sync.WaitGroup
-	for iter.Next() {
+	for ctx.Err() == nil && iter.Next() {
 		entry := iter.Entry()
 		if executor != nil {
 			wg.Add(1)
@@ -394,6 +395,9 @@ func ForeachVisibleObjects(
 	}
 	if executor != nil {
 		wg.Wait()
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	return
 }
@@ -469,6 +473,7 @@ func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, er
 	}
 
 	if err = ForeachVisibleObjects(
+		ctx,
 		part,
 		types.TimestampToTS(tbl.db.op.SnapshotTS()),
 		onObjFn,
@@ -587,6 +592,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 	}
 
 	if err = ForeachVisibleObjects(
+		ctx,
 		state,
 		types.TimestampToTS(tbl.db.op.SnapshotTS()),
 		onObjFn,
@@ -1683,6 +1689,23 @@ func validateAutoIncrEpochAdvance(current uint32, resets uint64) error {
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+	return tbl.alterTable(ctx, c, reqs, tbl.owner)
+}
+
+// RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
+func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	original := unwrapTxnTable(source)
+	if original == nil {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY requires a disttae source relation, got %T", source)
+	}
+	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
+		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
+	}
+	req := api.NewRenameTableReq(tbl.db.databaseId, tbl.tableId, tbl.tableName, original.tableName)
+	return tbl.alterTable(ctx, nil, []*api.AlterTableReq{req}, original.owner)
+}
+
+func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("cannot alter table in snapshot operation")
@@ -1699,6 +1722,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
+	oldOwner := tbl.owner
 	olddefs := tbl.defs
 	oldPart := tbl.partitioned
 	oldPartInfo := tbl.partition
@@ -1713,6 +1737,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	txn := tbl.getTxn()
 	restore := func() {
+		tbl.owner = oldOwner
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -1852,51 +1877,18 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	if err := tbl.db.createWithID(ctx, tbl.tableName, tbl.tableId, tbl.defs, !createdInTxn, tbl.extraInfo); err != nil {
+	if err := tbl.db.createWithID(ctx, tbl.tableName, tbl.tableId, owner, tbl.defs, !createdInTxn, tbl.extraInfo); err != nil {
 		return err
 	}
+	tbl.owner = owner
 	if createdInTxn {
 		// 3. adjust writes for the table
 		txn.Lock()
 		defer txn.Unlock()
-		for i, n := 0, len(txn.writes); i < n; i++ {
-			if cur := txn.writes[i]; cur.tableId == tbl.tableId && cur.bat != nil && cur.bat.RowCount() > 0 {
-				if sels, exist := txn.batchSelectList[cur.bat]; exist && len(sels) == cur.bat.RowCount() {
-					continue
-				}
-				transferred := cur
-				transferred.tableName = tbl.tableName // in case renaming
-				transferred.bat, err = txn.copyWorkspaceBatch(cur.bat)
-				transferred.accountedSize = 0
-				if err != nil {
-					return err
-				}
-				if len(renameColMap) > 0 {
-					for i, attr := range transferred.bat.Attrs {
-						if newName, ok := renameColMap[attr]; ok {
-							transferred.bat.Attrs[i] = newName
-						}
-					}
-				}
-				txn.appendWorkspaceEntryLocked(transferred)
-				txn.selectAllBatchRowsLocked(cur.bat)
-
-			}
-		}
+		return txn.transferWorkspaceWritesForAlterLocked(tbl.tableId, tbl.tableName, renameColMap)
 	}
 
 	return nil
-}
-
-func (tbl *txnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	if tbl.db.op.IsSnapOp() {
-		return moerr.NewInternalErrorNoCtx("cannot rename table in snapshot operation")
-	}
-	req := &api.AlterTableReq{}
-	if err := req.Unmarshal(constraint[0]); err != nil {
-		return err
-	}
-	return tbl.AlterTable(ctx, nil, []*api.AlterTableReq{req})
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {
@@ -2358,6 +2350,14 @@ func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {
 	return tbl.tableId
+}
+
+func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
+	logicalID := tbl.logicalId
+	if logicalID == 0 {
+		logicalID = tbl.tableId
+	}
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.
@@ -3542,7 +3542,7 @@ func (tbl *txnTable) GetNonAppendableObjectStats(ctx context.Context) ([]objecti
 	sortKeyPos, _ := tbl.getSortKeyPosAndSortKeyIsPK()
 	objStats := make([]objectio.ObjectStats, 0, tbl.ApproxObjectsNum(ctx))
 
-	err = ForeachVisibleObjects(state, snapshot, func(obj objectio.ObjectEntry) error {
+	err = ForeachVisibleObjects(ctx, state, snapshot, func(obj objectio.ObjectEntry) error {
 		if obj.GetAppendable() {
 			return nil
 		}

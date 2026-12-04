@@ -212,7 +212,11 @@ type updateRecord struct {
 }
 
 type GlobalStats struct {
-	ctx context.Context
+	ctx          context.Context
+	cancel       context.CancelFunc
+	workers      sync.WaitGroup
+	closeOnce    sync.Once
+	stopExecutor context.CancelFunc
 
 	// engine is the global Engine instance.
 	engine *Engine
@@ -253,7 +257,7 @@ type GlobalStats struct {
 	// KeyRouter is the router to decides which node should send to.
 	KeyRouter client.KeyRouter[pb.StatsInfoKey]
 
-	concurrentExecutor ConcurrentExecutor
+	concurrentExecutor *concurrentExecutor
 
 	// approxObjectNumUpdater is for test only currently.
 	approxObjectNumUpdater func() int64
@@ -268,8 +272,12 @@ type GlobalStats struct {
 func NewGlobalStats(
 	ctx context.Context, e *Engine, keyRouter client.KeyRouter[pb.StatsInfoKey], opts ...GlobalStatsOption,
 ) *GlobalStats {
+	ctx, cancel := context.WithCancel(ctx)
+	executorCtx, stopExecutor := context.WithCancel(context.Background())
 	s := &GlobalStats{
 		ctx:          ctx,
+		cancel:       cancel,
+		stopExecutor: stopExecutor,
 		engine:       e,
 		tailC:        make(chan *logtail.TableLogtail, 10000),
 		updateC:      make(chan pb.StatsInfoKeyWithContext, 3000),
@@ -303,10 +311,11 @@ func NewGlobalStats(
 	// Calculate updateWorker concurrency: executorConcurrency / WorkerConcurrencyRatio, but minimum MinWorkerConcurrency
 	updateWorkerConcurrency := max(executorConcurrency/WorkerConcurrencyRatio, MinWorkerConcurrency)
 	s.concurrentExecutor = newConcurrentExecutor(executorConcurrency)
-	s.concurrentExecutor.Run(ctx)
-	go s.logtailConsumer(ctx)
-	s.spawnUpdateWorkers(ctx, updateWorkerConcurrency) // updateWorker内部已启动goroutines，不需要再用go
-	go s.queueWatcher.run(ctx)
+	s.concurrentExecutor.Run(executorCtx)
+	s.workers.Go(func() { s.logtailConsumer(ctx) })
+	s.spawnUpdateWorkers(ctx, updateWorkerConcurrency)
+	s.workers.Go(func() { s.queueWatcher.run(ctx) })
+	context.AfterFunc(ctx, s.Close)
 	logutil.Info(
 		"GlobalStats-Started",
 		zap.Int("exector-num", executorConcurrency),
@@ -314,6 +323,24 @@ func NewGlobalStats(
 		zap.Int("worker-factor", s.updateWorkerFactor),
 	)
 	return s
+}
+
+// Close cancels stats collection, then joins the coordinators before
+// retiring the executor they use to finish accepted object reads.
+func (gs *GlobalStats) Close() {
+	if gs.cancel == nil {
+		return
+	}
+	gs.closeOnce.Do(func() {
+		gs.mu.Lock()
+		gs.cancel()
+		gs.mu.cond.Broadcast()
+		gs.mu.Unlock()
+
+		gs.workers.Wait()
+		gs.stopExecutor()
+		gs.concurrentExecutor.workers.Wait()
+	})
 }
 
 // keyExists returns true only if key already exists in the map.
@@ -396,6 +423,9 @@ func (gs *GlobalStats) cacheRemoteInfoIfSubscribed(
 }
 
 func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) *pb.StatsInfo {
+	if gs.isClosing() {
+		return nil
+	}
 	wrapkey := pb.StatsInfoKeyWithContext{
 		Ctx: ctx,
 		Key: key,
@@ -481,7 +511,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 	ok = false
 	if sync {
 		for !ok {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || gs.isClosing() {
 				return nil
 			}
 
@@ -500,7 +530,7 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 			if ok {
 				break
 			}
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || gs.isClosing() {
 				return nil
 			}
 
@@ -513,7 +543,14 @@ func (gs *GlobalStats) Get(ctx context.Context, key pb.StatsInfoKey, sync bool) 
 	return info
 }
 
+func (gs *GlobalStats) isClosing() bool {
+	return gs.ctx != nil && gs.ctx.Err() != nil
+}
+
 func (gs *GlobalStats) enqueue(tail *logtail.TableLogtail) {
+	if gs.isClosing() {
+		return
+	}
 	select {
 	case gs.tailC <- tail:
 	default:
@@ -535,7 +572,7 @@ func (gs *GlobalStats) logtailConsumer(ctx context.Context) {
 
 func (gs *GlobalStats) spawnUpdateWorkers(ctx context.Context, num int) {
 	for range num {
-		go func() {
+		gs.workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
@@ -546,19 +583,42 @@ func (gs *GlobalStats) spawnUpdateWorkers(ctx context.Context, num int) {
 					gs.queueWatcher.del(key.Key.TableID)
 
 					v2.StatsTriggerConsumeCounter.Add(1)
-					gs.coordinateStatsUpdate(key)
+					gs.runQueuedUpdate(key)
 				}
 			}
-		}()
+		})
 	}
+}
+
+func (gs *GlobalStats) runQueuedUpdate(key pb.StatsInfoKeyWithContext) {
+	if gs.isClosing() {
+		return
+	}
+	ctx, cancel := context.WithCancel(key.Ctx)
+	stop := context.AfterFunc(gs.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+	key.Ctx = ctx
+	gs.coordinateStatsUpdate(key)
 }
 
 func (gs *GlobalStats) enqueueStatsUpdate(key pb.StatsInfoKeyWithContext, force bool) bool {
 	defer func() {
 		v2.StatsTriggerQueueSizeGauge.Set(float64(len(gs.updateC)))
 	}()
+	if gs.isClosing() {
+		return false
+	}
 	if force {
+		var closed <-chan struct{}
+		if gs.ctx != nil {
+			closed = gs.ctx.Done()
+		}
 		select {
+		case <-closed:
+			return false
 		case gs.updateC <- key:
 			gs.queueWatcher.add(key.Key.TableID)
 			v2.StatsTriggerForcedCounter.Add(1)
@@ -947,6 +1007,22 @@ func (gs *GlobalStats) coordinateStatsUpdate(wrapKey pb.StatsInfoKeyWithContext)
 
 // RefreshWithMode triggers a stats refresh with the specified sampling mode
 func (gs *GlobalStats) RefreshWithMode(ctx context.Context, key pb.StatsInfoKey, samplingMode string) error {
+	gs.mu.Lock()
+	if err := gs.ctx.Err(); err != nil {
+		gs.mu.Unlock()
+		return err
+	}
+	gs.workers.Add(1)
+	gs.mu.Unlock()
+	defer gs.workers.Done()
+
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(gs.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+	}()
+
 	// Get partition state
 	ps, err := gs.engine.pClient.toSubscribeTable(
 		ctx,
@@ -1344,6 +1420,7 @@ func collectTableStats(
 	}
 
 	if err := ForeachVisibleObjects(
+		ctx,
 		req.partitionState,
 		req.ts,
 		onObjFn,
