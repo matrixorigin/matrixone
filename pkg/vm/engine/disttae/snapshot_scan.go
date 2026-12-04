@@ -97,9 +97,9 @@ func ScanSnapshotWithCurrentRanges(
 		return moerr.NewInternalErrorNoCtx("snapshot scan requires a non-nil mpool")
 	}
 
-	tbl, err := unwrapTxnTable(rel)
-	if err != nil {
-		return err
+	tbl := unwrapTxnTable(rel)
+	if tbl == nil {
+		return moerr.NewInternalErrorNoCtxf("snapshot scan requires disttae relation, got %T", rel)
 	}
 
 	eng, ok := tbl.eng.(*Engine)
@@ -111,6 +111,7 @@ func ScanSnapshotWithCurrentRanges(
 	}
 
 	currentSnapshot := tbl.db.op.SnapshotTS()
+	var err error
 	var pState *logtailreplay.PartitionState
 	if relData == nil {
 		pState, err = tbl.getPartitionStateAt(ctx, currentSnapshot)
@@ -521,17 +522,14 @@ func buildSnapshotScanReaderConfig(
 	return cfg, nil
 }
 
-func unwrapTxnTable(rel engine.Relation) (*txnTable, error) {
+func unwrapTxnTable(rel engine.Relation) *txnTable {
 	switch tbl := rel.(type) {
 	case *txnTable:
-		return tbl, nil
+		return tbl
 	case *txnTableDelegate:
-		return tbl.origin, nil
+		return tbl.origin
 	default:
-		return nil, moerr.NewInternalErrorNoCtxf(
-			"snapshot scan requires disttae relation, got %T",
-			rel,
-		)
+		return nil
 	}
 }
 

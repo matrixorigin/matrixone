@@ -99,7 +99,7 @@ func TestCreateTablePublishesLogicalIdentity(t *testing.T) {
 				ctx = context.WithValue(ctx, defines.LogicalIdKey{}, uint64(77))
 			}
 			db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
-			require.NoError(t, db.createWithID(ctx, name, 101, []engine.TableDef{&engine.ViewDef{View: "select 1"}}, false, nil))
+			require.NoError(t, db.createWithID(ctx, name, 101, 0, []engine.TableDef{&engine.ViewDef{View: "select 1"}}, false, nil))
 			rel, err := db.Relation(ctx, name, nil)
 			require.NoError(t, err)
 			require.Equal(t, uint64(101), rel.GetTableID(ctx))
