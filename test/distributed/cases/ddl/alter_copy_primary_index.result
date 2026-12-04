@@ -63,7 +63,7 @@ c  ¦  CREATE TABLE `c` (
   PRIMARY KEY (`a`,`b`),
   UNIQUE KEY `ux` (`u`),
   KEY `ix` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from c force index(ux) where u in (101,102) order by u;
 ➤ a[3,5,2]  ¦  b[4,32,0]  ¦  u[4,32,0]  𝄀
 1.21  ¦  1  ¦  101  𝄀

@@ -35,7 +35,7 @@ func updateNewColumnInTableDef(
 ) error {
 	ctx := cctx.GetContext()
 
-	nTy, err := getDDLColumnType(ctx, nColSpec, enumDDLDefault{})
+	nTy, err := getTableDDLColumnType(cctx, nColSpec, tableDef)
 	if err != nil {
 		return err
 	}

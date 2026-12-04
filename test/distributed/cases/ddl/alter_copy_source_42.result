@@ -19,7 +19,7 @@ u  ¦  CREATE TABLE `u` (
   `v` int DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uv` (`v`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from u force index(uv) order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10  𝄀
@@ -47,7 +47,7 @@ p  ¦  CREATE TABLE `p` (
   `id` int NOT NULL,
   `v` int DEFAULT NULL,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from p order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10  𝄀
@@ -70,7 +70,7 @@ chain_bad  ¦  CREATE TABLE `chain_bad` (
   `payload` int DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `ix` (`payload`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id,src,payload from chain_bad force index(ix) where payload in (10,20) order by id;
 ➤ id[3,10,0]  ¦  src[3,10,0]  ¦  payload[4,32,0]  𝄀
 1  ¦  8  ¦  10  𝄀

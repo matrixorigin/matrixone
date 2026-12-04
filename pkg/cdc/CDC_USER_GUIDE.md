@@ -3181,7 +3181,8 @@ where t.task_name = '<task_name>';
    -- On target database
    show grants for 'cdc_user'@'%';
    ```
-3. Required privileges: INSERT, UPDATE, DELETE, SELECT
+3. Required privileges: INSERT, UPDATE, DELETE, SELECT. If an ENUM contains
+   an error value at ordinal zero, the sink also needs `CREATE TEMPORARY TABLES`.
 4. After fixing credentials, restart CDC:
    ```sql
    resume cdc task <task_name> 'restart';
@@ -3370,7 +3371,11 @@ create cdc migrate_prod
 ```
 
 **Q: What privileges are required on the target database?**  
-A: INSERT, UPDATE, DELETE, SELECT (for duplicate key detection).
+A: INSERT, UPDATE, DELETE, SELECT (for duplicate key detection), and the
+permissions needed to create the destination database and table. An ENUM error
+value at ordinal zero additionally requires `CREATE TEMPORARY TABLES`. Pause the
+task before changing a destination ENUM definition, then resume it so the sink
+checks the ordered members and supported collation again.
 
 ### Troubleshooting Questions
 

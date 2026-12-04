@@ -5,7 +5,7 @@ insert into ivf1_async values(9777, " [16, 15, 0, 0, 5, 46, 5, 5, 4, 0, 0, 0, 28
 create index idx01 using ivfflat on ivf1_async(b) lists=5 op_type "vector_l2_ops" ASYNC;
 show create table ivf1_async;
 Table    Create Table
-ivf1_async    CREATE TABLE `ivf1_async` (\n  `a` int NOT NULL,\n  `b` vecf32(128) NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `c_k` (`c`),\n  KEY `idx01` USING ivfflat (`b`) lists = 5  op_type 'vector_l2_ops'  async \n)
+ivf1_async    CREATE TABLE `ivf1_async` (\n  `a` int NOT NULL,\n  `b` vecf32(128) NOT NULL,\n  `c` int DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `c_k` (`c`),\n  KEY `idx01` USING ivfflat (`b`) lists = 5  op_type 'vector_l2_ops'  async \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc ivf1_async;
 Field    Type    Null    Key    Default    Extra    Comment
 a    INT(32)    NO    PRI    null        

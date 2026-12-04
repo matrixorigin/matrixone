@@ -36,3 +36,13 @@ func TestMakeCastExprKeepsDirectParallelLoadVector(t *testing.T) {
 	require.Len(t, result, 1)
 	require.Same(t, original, result[0])
 }
+
+func TestMakeCastExprKeepsStoredEnumOrdinal(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:20:", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}
+	original := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 0, Name: "e"}}}
+	stmt := &tree.Load{Param: &tree.ExternParam{ExParamConst: tree.ExParamConst{EnumAsOrdinal: true}}}
+	node := &plan.Node{ProjectList: []*plan.Expr{original}}
+	tableDef := &plan.TableDef{Cols: []*plan.ColDef{{Name: "e", Typ: typ}}}
+	result := makeCastExpr(stmt, "data.csv", tableDef, node)
+	require.Equal(t, []*plan.Expr{original}, result)
+}

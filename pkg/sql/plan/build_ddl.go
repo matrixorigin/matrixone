@@ -1020,6 +1020,8 @@ func buildCreateTable(
 			if err != nil {
 				return nil, err
 			}
+			p.GetDdl().GetCreateTable().TableDef.DefaultCharset = tableDef.DefaultCharset
+			p.GetDdl().GetCreateTable().TableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault)
 			// ConstructCreateTableSQL above rebuilds each index from its flat
 			// options only (session_vars is not an index option), so re-attach the
 			// source's algo_params.session_vars onto the clone — otherwise the
@@ -1035,11 +1037,17 @@ func buildCreateTable(
 		return nil, moerr.NewInternalError(ctx.GetContext(), "rewrite for create table like failed")
 	}
 
+	defaultCharset, unsupportedDefault, defaultErr := enumTableDefault(ctx, stmt.Options)
+	if defaultErr != nil {
+		return nil, defaultErr
+	}
 	createTable := &plan.CreateTable{
 		IfNotExists: stmt.IfNotExists,
 		Temporary:   stmt.Temporary,
 		TableDef: &TableDef{
-			Name: string(stmt.Table.ObjectName),
+			Name:                   string(stmt.Table.ObjectName),
+			DefaultCharset:         defaultCharset,
+			EnumUnsupportedDefault: unsupportedDefault,
 		},
 	}
 
@@ -1390,10 +1398,10 @@ func buildCreateTable(
 	}, nil
 }
 
-func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef) (Type, error) {
+func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef, fallback enumDDLDefault) (Type, error) {
 	source, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
 	if !ok {
-		return getDDLColumnType(ctx, col, enumCreateTableDefault(stmt.Options))
+		return getDDLColumnType(ctx, col, fallback)
 	}
 	decl, ok := col.Type.(*tree.T)
 	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
@@ -1436,13 +1444,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
+	if fallbackErr != nil {
+		return fallbackErr
+	}
 	// Pre-scan all column definitions so that generated columns can reference
 	// base columns defined later in the CREATE TABLE statement (forward reference).
 	var allColDefs []*ColDef
 	var isGeneratedCol []bool
 	for _, item := range stmt.Defs {
 		if def, ok := item.(*tree.ColumnTableDef); ok {
-			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def)
+			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
 			if err != nil {
 				return err
 			}

@@ -944,7 +944,7 @@ func writeRestoreScript(
 			return "", err
 		}
 		if shouldWriteLoadData(includeLoad, table) {
-			if _, err := fmt.Fprintf(&script, "\n%s\n", loadPathResolver.loadDataSource(csvRoot, table)); err != nil {
+			if _, err := fmt.Fprintf(&script, "\n%s\n", loadPathResolver.loadDataSource(csvRoot, table, restoreHasEnum(dumpData))); err != nil {
 				return "", err
 			}
 			if _, err := fmt.Fprintf(&script, "INTO TABLE %s\n", quoteSQLIdent(table.TableName)); err != nil {
@@ -1245,6 +1245,9 @@ func restoreCreateTableDDLWithOptions(
 	ddl := ""
 	if dumpData != nil && dumpData.Schema != nil {
 		schema := dumpData.Schema
+		if _, err := checkpointtool.TableDefaultClause(schema); err != nil {
+			return "", fmt.Errorf("table %d (%s.%s): invalid schema-extra metadata: %w", table.TableID, table.DatabaseName, table.TableName, err)
+		}
 		if isViewRelation(table) {
 			ddl = strings.TrimSpace(schema.CreateSQL)
 			if ddl == "" {
@@ -1311,6 +1314,9 @@ func renderExternalCreateTableDDLFromParamJSON(table checkpointtool.TableCatalog
 	schemaCopy.TableName = table.TableName
 	schemaCopy.DatabaseName = table.DatabaseName
 	schemaCopy.CreateSQL = ""
+	// CREATE EXTERNAL TABLE does not accept table-level charset options.
+	// Its ENUM columns already render their own effective collations.
+	schemaCopy.ExtraInfo = ""
 	base := checkpointtool.RenderCreateTableDDLFromSchema(&schemaCopy)
 	if base == "" {
 		return "", fmt.Errorf("external table %d (%s.%s): cannot render external table columns from checkpoint metadata", table.TableID, table.DatabaseName, table.TableName)
@@ -1498,14 +1504,24 @@ func validateRestoreLoadData(includeLoad bool, table checkpointtool.TableCatalog
 	if dumpData == nil || dumpData.Schema == nil {
 		return fmt.Errorf("restore script table %d (%s.%s): missing prepared dump schema", table.TableID, table.DatabaseName, table.TableName)
 	}
-	// Checkpoint CSV stores ENUM ordinals. LOAD DATA can interpret an
-	// ordinal written as text as a declared member label.
 	for _, col := range dumpData.Schema.Columns {
-		if col.EnumCollation != types.EnumCollationLegacy {
-			return fmt.Errorf("restore script table %d (%s.%s): cannot load checkpoint CSV for ENUM column %q with explicit assignment collation; use --no-load for DDL only", table.TableID, table.DatabaseName, table.TableName, col.Name)
+		if strings.EqualFold(strings.TrimSpace(col.SQLType), "enum") && col.EnumCollation == types.EnumCollationLegacy {
+			return fmt.Errorf("restore script table %d (%s.%s): legacy ENUM column %q requires physical restore or an explicit conversion; use --no-load for DDL only", table.TableID, table.DatabaseName, table.TableName, col.Name)
 		}
 	}
 	return nil
+}
+
+func restoreHasEnum(data *checkpointtool.TableDumpData) bool {
+	if data == nil || data.Schema == nil {
+		return false
+	}
+	for _, col := range data.Schema.Columns {
+		if strings.EqualFold(strings.TrimSpace(col.SQLType), "enum") {
+			return true
+		}
+	}
+	return false
 }
 
 func shouldWriteLoadData(includeLoad bool, table checkpointtool.TableCatalogEntry) bool {
@@ -2358,7 +2374,7 @@ func newLoadDataPathResolver(storage toolfs.StorageOptions) (loadDataPathResolve
 	return loadDataPathResolver{s3Args: args, s3Backend: backend}, nil
 }
 
-func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointtool.TableCatalogEntry) string {
+func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointtool.TableCatalogEntry, enumOrdinals bool) string {
 	csvPath := tableCSVPath(outputDir, table)
 	if r.s3Args.Bucket == "" {
 		if r.localRoot != "" {
@@ -2367,12 +2383,18 @@ func (r loadDataPathResolver) loadDataSource(outputDir string, table checkpointt
 		if absPath, err := filepath.Abs(csvPath); err == nil {
 			csvPath = absPath
 		}
+		if enumOrdinals {
+			return "LOAD DATA INFILE {" + formatLoadDataOptions([]string{"filepath", csvPath, tree.EnumOrdinalOption, "true"}) + "}"
+		}
 		return "LOAD DATA INFILE " + quoteSQLString(csvPath)
 	}
 
 	options := []string{
 		"bucket", r.s3Args.Bucket,
 		"filepath", outputS3ObjectKey(r.s3Args.KeyPrefix, csvPath),
+	}
+	if enumOrdinals {
+		options = append(options, tree.EnumOrdinalOption, "true")
 	}
 	if r.s3Args.Endpoint != "" {
 		options = append(options, "endpoint", r.s3Args.Endpoint)

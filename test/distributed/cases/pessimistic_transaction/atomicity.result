@@ -96,7 +96,7 @@ test_12  ¦  CREATE TABLE `test_12` (
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`),
   UNIQUE KEY `id_01` (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table test_12;
 No database selected
 rollback ;
@@ -124,7 +124,7 @@ test_12  ¦  CREATE TABLE `test_12` (
   `col1` int NOT NULL,
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 commit;
 show create table test_12;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -132,7 +132,7 @@ test_12  ¦  CREATE TABLE `test_12` (
   `col1` int NOT NULL,
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from test_12;
 ➤ col1[4,32,0]  ¦  col2[12,-1,0]  𝄀
 1  ¦  a  𝄀
@@ -155,7 +155,7 @@ test_12  ¦  CREATE TABLE `test_12` (
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`),
   KEY `id_01` (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 commit;
 show create table test_12;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -164,7 +164,7 @@ test_12  ¦  CREATE TABLE `test_12` (
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`),
   KEY `id_01` (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from test_12;
 ➤ col1[4,32,0]  ¦  col2[12,-1,0]  𝄀
 1  ¦  c  𝄀
@@ -203,7 +203,7 @@ test_14  ¦  CREATE TABLE `test_14` (
   `col2` varchar(25) DEFAULT NULL,
   PRIMARY KEY (`col1`),
   UNIQUE KEY `col2` (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select  * from test_view_1;
 ➤ col1[4,32,0]  ¦  col2[12,-1,0]  𝄀
 1  ¦  a  𝄀
@@ -279,7 +279,7 @@ show create table alter01;
 alter01  ¦  CREATE TABLE `alter01` (
   `col1` int DEFAULT NULL,
   `col2` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter01 values(1, 3412.324);
 insert into alter01 values (-10, 323943.2343);
 begin;
@@ -290,7 +290,7 @@ show create table alter01;
 alter01  ¦  CREATE TABLE `alter01` (
   `col1` int DEFAULT NULL,
   `col2` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from alter01;
 ➤ col1[4,32,0]  ¦  col2[3,39,0]  𝄀
 1  ¦  3412  𝄀
@@ -304,7 +304,7 @@ alter01  ¦  CREATE TABLE `alter01` (
   `col1` int NOT NULL,
   `col2` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter01 values(1, 3412.324);
 insert into alter01 values (-10, 323943.2343);
 begin;
@@ -316,7 +316,7 @@ alter01  ¦  CREATE TABLE `alter01` (
   `col1` int NOT NULL,
   `col2` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from alter01;
 ➤ col1[4,32,0]  ¦  col2[3,39,0]  𝄀
 1  ¦  3412  𝄀
@@ -330,7 +330,7 @@ alter01  ¦  CREATE TABLE `alter01` (
   `col1` int NOT NULL,
   `col2` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter01 values(1, 3412.324);
 insert into alter01 values (-10, 323943.2343);
 begin;
@@ -342,7 +342,7 @@ alter01  ¦  CREATE TABLE `alter01` (
   `col1` int NOT NULL,
   `col2` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from alter01;
 ➤ col1[4,32,0]  ¦  col2[3,39,0]  𝄀
 1  ¦  3412  𝄀
@@ -363,7 +363,7 @@ rename01  ¦  CREATE TABLE `rename01` (
   `c` int NOT NULL,
   `d` int DEFAULT NULL,
   PRIMARY KEY (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table rename01;
 drop table if exists pri01;
 create table pri01(col1 int ,col2 int);
@@ -377,7 +377,7 @@ pri01  ¦  CREATE TABLE `pri01` (
   `col1` int NOT NULL,
   `col2` int DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 rollback;
 select * from pri01;
 ➤ col1[4,32,0]  ¦  col2[4,32,0]
@@ -386,7 +386,7 @@ show create table pri01;
 pri01  ¦  CREATE TABLE `pri01` (
   `col1` int DEFAULT NULL,
   `col2` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table pri01;
 CREATE TABLE IF NOT EXISTS indup_07(
 col1 INT primary key,

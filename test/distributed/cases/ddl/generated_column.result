@@ -8,7 +8,7 @@ t1  ¦  CREATE TABLE `t1` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
   `c` int GENERATED ALWAYS AS ((a + b)) STORED
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc t1;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 a  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -65,7 +65,7 @@ t4  ¦  CREATE TABLE `t4` (
   `x` int DEFAULT NULL,
   `y` int DEFAULT NULL,
   `z` int GENERATED ALWAYS AS ((x - y)) STORED
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t4(x, y) values (100, 30);
 select * from t4;
 ➤ x[4,32,0]  ¦  y[4,32,0]  ¦  z[4,32,0]  𝄀
@@ -94,7 +94,7 @@ t7  ¦  CREATE TABLE `t7` (
   `a` int DEFAULT NULL,
   `b` int DEFAULT NULL,
   `c` int GENERATED ALWAYS AS ((a + b)) VIRTUAL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t7(a, b) values (1, 2);
 insert into t7(a, b) values (10, 20), (100, 200);
 select * from t7 order by a;
@@ -127,7 +127,7 @@ t8  ¦  CREATE TABLE `t8` (
   `x` int DEFAULT NULL,
   `y` int DEFAULT NULL,
   `z` int GENERATED ALWAYS AS ((x * y)) VIRTUAL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t8(x, y) values (3, 7);
 select * from t8;
 ➤ x[4,32,0]  ¦  y[4,32,0]  ¦  z[4,32,0]  𝄀
@@ -201,7 +201,7 @@ t15  ¦  CREATE TABLE `t15` (
   `b` int DEFAULT NULL,
   `c` int GENERATED ALWAYS AS ((a + b)) STORED,
   `d` varchar(100) GENERATED ALWAYS AS (concat(cast(a as varchar), '-', cast(b as varchar))) VIRTUAL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t15 (a, b) values (10, 20);
 select * from t15;
 ➤ a[4,32,0]  ¦  b[4,32,0]  ¦  c[4,32,0]  ¦  d[12,-1,0]  𝄀

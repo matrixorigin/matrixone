@@ -133,7 +133,8 @@ func (external *External) MemoryInputSchema() ([]types.Type, bool) {
 	parallelLoad := external.Es.ParallelLoad && param.Format != tree.PARQUET
 	schema := make([]types.Type, len(external.Es.Attrs))
 	for i := range schema {
-		schema[i] = makeType(&external.Es.Cols[i].Typ, parallelLoad)
+		typ := &external.Es.Cols[i].Typ
+		schema[i] = makeType(typ, parallelLoad && !(param.EnumAsOrdinal && typ.Id == int32(types.T_enum)))
 	}
 	return schema, true
 }
@@ -301,7 +302,8 @@ func (external *External) Prepare(proc *process.Process) error {
 		}
 		//alloc space for vector
 		for i := range param.Attrs {
-			typ := makeType(&param.Cols[i].Typ, flag)
+			colType := &param.Cols[i].Typ
+			typ := makeType(colType, flag && !(param.Extern.EnumAsOrdinal && colType.Id == int32(types.T_enum)))
 			external.ctr.buf.Vecs[i] = vector.NewOffHeapVecWithType(typ)
 		}
 	}
@@ -1006,7 +1008,7 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 				return false
 			}
 		case types.T_enum:
-			if _, err := parseExternalEnum(enumMembers[idx], field.Val, col.Typ.EnumCollation); err != nil {
+			if _, err := parseExternalEnum(enumMembers[idx], field.Val, col.Typ.EnumCollation, param.EnumAsOrdinal); err != nil {
 				return false
 			}
 		case types.T_decimal64:
@@ -1604,7 +1606,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 		return moerr.NewInternalErrorf(param.Ctx, "Data too long for column '%s' at row %d", colName, rowIdx+1)
 	}
 
-	if param.ParallelLoad && !isDirectParallelLoadType(id) {
+	if param.ParallelLoad && !isDirectParallelLoadType(id) && !(param.Extern.EnumAsOrdinal && id == types.T_enum) {
 		err := vector.AppendBytes(vec, []byte(field.Val), false, mp)
 		if err != nil {
 			return err
@@ -1995,7 +1997,7 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 		if err := param.initEnumMembers(); err != nil {
 			return err
 		}
-		value, err := parseExternalEnum(param.enumMembers[colIdx], field.Val, param.Cols[colIdx].Typ.EnumCollation)
+		value, err := parseExternalEnum(param.enumMembers[colIdx], field.Val, param.Cols[colIdx].Typ.EnumCollation, param.Extern.EnumAsOrdinal)
 		if err != nil {
 			return err
 		}
@@ -2135,7 +2137,14 @@ func (param *ExternalParam) initEnumMembers() error {
 	return nil
 }
 
-func parseExternalEnum(members types.EnumMembers, value string, identity uint32) (types.Enum, error) {
+func parseExternalEnum(members types.EnumMembers, value string, identity uint32, asOrdinal bool) (types.Enum, error) {
+	if asOrdinal {
+		number, err := strconv.ParseUint(value, 10, 16)
+		if err != nil || number > uint64(len(members)) {
+			return 0, moerr.NewInvalidInputNoCtxf("invalid stored ENUM ordinal %q", value)
+		}
+		return types.Enum(number), nil
+	}
 	if identity != types.EnumCollationLegacy {
 		return members.ParseCollated(value, identity)
 	}

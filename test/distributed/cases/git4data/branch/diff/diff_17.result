@@ -36,7 +36,7 @@ diff_full  ¦  CREATE TABLE `diff_full` (
   `amount` decimal(12,2) DEFAULT NULL,
   `payload` json DEFAULT NULL,
   `event_time` timestamp NULL DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id, source, flag, amount, payload, event_time
 from diff_full order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  id[4,32,0]  ¦  source[12,-1,0]  ¦  flag[12,-1,0]  ¦  amount[3,12,2]  ¦  payload[-1,2147483647,0]  ¦  event_time[93,64,0]  𝄀
@@ -69,7 +69,7 @@ diff_projected  ¦  CREATE TABLE `diff_projected` (
   `flag` varchar(20) DEFAULT NULL,
   `id` int NOT NULL,
   `amount` decimal(12,2) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, flag, id, amount
 from diff_projected order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  flag[12,-1,0]  ¦  id[4,32,0]  ¦  amount[3,12,2]  𝄀
@@ -87,7 +87,7 @@ diff_projected_dedup  ¦  CREATE TABLE `diff_projected_dedup` (
   `__mo_diff_flag` varchar(16) DEFAULT NULL,
   `amount` decimal(12,2) DEFAULT NULL,
   `source` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, amount, source
 from diff_projected_dedup order by amount, source;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  amount[3,12,2]  ¦  source[12,-1,0]  𝄀
@@ -117,7 +117,7 @@ diff_empty  ¦  CREATE TABLE `diff_empty` (
   `id` int NOT NULL,
   `note` varchar(20) DEFAULT NULL,
   `amount` decimal(10,2) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select count(*) as diff_empty_rows from diff_empty;
 ➤ diff_empty_rows[-5,64,0]  𝄀
 0
@@ -143,7 +143,7 @@ diff_metadata_names  ¦  CREATE TABLE `diff_metadata_names` (
   `id` int NOT NULL,
   `__mo_diff_source` varchar(20) DEFAULT NULL,
   `__mo_diff_flag` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source_1, __mo_diff_flag_1,
 id, __mo_diff_source, __mo_diff_flag
 from diff_metadata_names order by id;
@@ -178,7 +178,7 @@ diff_no_pk  ¦  CREATE TABLE `diff_no_pk` (
   `id` int DEFAULT NULL,
   `note` varchar(20) DEFAULT NULL,
   `amount` decimal(10,2) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, payload, id, note, amount
 from test_diff_output_as_dst.diff_no_pk order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  payload[-1,2147483647,0]  ¦  id[4,32,0]  ¦  note[12,-1,0]  ¦  amount[3,10,2]  𝄀
@@ -212,7 +212,7 @@ diff-output-quoted  ¦  CREATE TABLE `diff-output-quoted` (
   `__mo_diff_flag` varchar(16) DEFAULT NULL,
   `id` int NOT NULL,
   `note` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id, note
 from `diff-output-quoted` order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  id[4,32,0]  ¦  note[12,-1,0]
@@ -263,7 +263,7 @@ diff_binary  ¦  CREATE TABLE `diff_binary` (
   `text_value` varchar(20) DEFAULT NULL,
   `binary_value` varbinary(8) DEFAULT NULL,
   `blob_value` blob DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id,
 hex(text_value), hex(binary_value), hex(blob_value)
 from diff_binary order by id;
@@ -288,7 +288,7 @@ diff_snapshot_schema  ¦  CREATE TABLE `diff_snapshot_schema` (
   `__mo_diff_flag` varchar(16) DEFAULT NULL,
   `id` int NOT NULL,
   `legacy_note` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id, legacy_note
 from diff_snapshot_schema order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  id[4,32,0]  ¦  legacy_note[12,-1,0]  𝄀
@@ -314,7 +314,7 @@ diff_snapshot_recreated  ¦  CREATE TABLE `diff_snapshot_recreated` (
   `__mo_diff_flag` varchar(16) DEFAULT NULL,
   `id` int NOT NULL,
   `legacy_note` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id, legacy_note
 from diff_snapshot_recreated order by id;
 ➤ __mo_diff_source[12,-1,0]  ¦  __mo_diff_flag[12,-1,0]  ¦  id[4,32,0]  ¦  legacy_note[12,-1,0]  𝄀
@@ -374,10 +374,10 @@ diff_special_types  ¦  CREATE TABLE `diff_special_types` (
   `id` int NOT NULL,
   `bit_value` bit(10) DEFAULT NULL,
   `uuid_value` uuid DEFAULT NULL,
-  `enum_value` enum('red','blue','green') DEFAULT NULL,
+  `enum_value` enum('red','blue','green') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `datalink_value` datalink DEFAULT NULL,
   `geometry_value` geometry DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag, id, cast(bit_value as int), uuid_value,
 enum_value, cast(datalink_value as varchar), st_astext(geometry_value)
 from diff_special_types order by id;

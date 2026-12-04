@@ -75,7 +75,7 @@ show create table products;  -- 预期结果: 显示 create table products
 products  ¦  CREATE TABLE `products` (
   `id` int DEFAULT NULL,
   `name` varchar(50) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create temporary table products (
 id int,
 name varchar(100)
@@ -85,14 +85,14 @@ show create table products;  -- 预期结果: 显示 create temporary table prod
 products  ¦  CREATE TEMPORARY TABLE `products` (
   `id` int DEFAULT NULL,
   `name` varchar(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table products;  -- 删除临时表
 show create table products;  -- 预期结果: 显示 create table products
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 products  ¦  CREATE TABLE `products` (
   `id` int DEFAULT NULL,
   `name` varchar(50) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table products;  -- 删除普通表
 create table orders (
 id int,

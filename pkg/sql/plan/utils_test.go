@@ -572,6 +572,30 @@ func TestInitInfileParam_Plain(t *testing.T) {
 	assert.Equal(t, "REM", GetCSVComment(param))
 }
 
+func TestEnumOrdinalExternalOption(t *testing.T) {
+	for _, initParam := range []func(*tree.ExternParam) error{InitInfileParam, InitS3Param} {
+		for _, tc := range []struct {
+			options []string
+			want    bool
+			bad     bool
+		}{
+			{[]string{"filepath", "/data", tree.EnumOrdinalOption, "true"}, true, false},
+			{[]string{"filepath", "/data", tree.EnumOrdinalOption, "false"}, false, false},
+			{[]string{"filepath", "/data", tree.EnumOrdinalOption, "maybe"}, false, true},
+			{[]string{"filepath", "/data", "format", "parquet", tree.EnumOrdinalOption, "true"}, false, true},
+		} {
+			param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Option: tc.options}}
+			err := initParam(param)
+			if tc.bad {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.want, param.EnumAsOrdinal)
+			}
+		}
+	}
+}
+
 // TestGetCSVComment covers the COMMENT option accessor.
 func TestGetCSVComment(t *testing.T) {
 	assert.Equal(t, "", GetCSVComment(nil))
