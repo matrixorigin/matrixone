@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
@@ -235,6 +236,7 @@ func initRuntime(uuids []string, queryAddress []string) {
 }
 
 type testHAKeeperClient struct {
+	logservice.CNHAKeeperClient
 	sync.RWMutex
 	value logpb.ClusterDetails
 	err   error
@@ -246,6 +248,20 @@ func (c *testHAKeeperClient) GetClusterDetails(ctx context.Context) (logpb.Clust
 	// deep copy the cluster details to avoid data race.
 	copied := deepcopy.Copy(c.value)
 	return copied.(logpb.ClusterDetails), c.err
+}
+
+func TestLogFaultInjectUnknownStore(t *testing.T) {
+	proc := &process.Process{Base: &process.BaseProcess{
+		Hakeeper: &testHAKeeperClient{value: logpb.ClusterDetails{
+			LogStores: []logpb.LogStore{{UUID: "log-1", ServiceAddress: "127.0.0.1:32001"}},
+		}},
+	}}
+	proc.Ctx = context.Background()
+	got := LogFaultInject([]string{"missing"}, fault.StatusFault, "", proc)
+	require.Len(t, got, 1)
+	require.Equal(t, log, got[0].PodType)
+	require.Equal(t, "missing", got[0].PodID)
+	require.Contains(t, got[0].ErrorStr, "not found")
 }
 
 // The local CN keeps the fault point named in the arguments after the
