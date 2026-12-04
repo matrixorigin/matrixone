@@ -39,10 +39,12 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -52,6 +54,17 @@ import (
 	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
 )
+
+type observedCDCCluster struct {
+	Cluster
+	once    sync.Once
+	scanned chan struct{}
+}
+
+func (c *observedCDCCluster) ForeachServices(fn func(ServiceOperator) bool) {
+	c.Cluster.ForeachServices(fn)
+	c.once.Do(func() { close(c.scanned) })
+}
 
 func TestSQLFileAccessAuthorization(t *testing.T) {
 	RunBaseClusterTests(t, func(c Cluster) {
@@ -249,20 +262,9 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				}
 			}
 		}
-		waitTail := func(t *testing.T, table, index string, after int64) int64 {
+		waitCDC := func(t *testing.T, table, index string) {
 			t.Helper()
-			var storage string
-			var tail int64
-			poll(t, "CDC tail for "+table, func(ctx context.Context) (bool, error) {
-				if storage == "" {
-					if err := tenant.QueryRowContext(ctx, "select index_table_name from mo_catalog.mo_indexes where name=? and algo_table_type='ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase=database() and relname=?) limit 1", index, table).Scan(&storage); err != nil {
-						return false, err
-					}
-				}
-				err := tenant.QueryRowContext(ctx, "select coalesce(max(chunk_id),-1) from "+sqlquote.QualifiedIdent(dbName, storage)+" where index_id='cdc_tail' and tag=1").Scan(&tail)
-				return tail > after, err
-			})
-			return tail
+			waitFulltext2CDC(t, c, cn.RawService().(cnservice.Service), tenant, table, index)
 		}
 		mustExec(t, tenant, "use "+dbName)
 		mustExec(t, tenant, fmt.Sprintf("create stage sql_file_access_local_stage URL='file://%s'", dir))
@@ -499,11 +501,79 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		})
 
 		mustExec(t, tenant, "create table documents (id bigint primary key, fpath datalink, fulltext2 ftidx(fpath))")
-		mustExec(t, tenant, "insert into documents values (1, 'stage://sql_file_access_stage/content.txt'), (2, 'stage://sql_file_access_stage/mo.pdf'), (3, 'stage://sql_file_access_stage/chinese.pdf')")
+		if !t.Run("empty snapshot does not fence a later write", func(t *testing.T) {
+			// Force the initial empty snapshot to complete before the insert. Its
+			// tail used to make the test proceed while the insert was still pending.
+			waitCDC(t, "documents", "ftidx")
+			queryCtx, stopQueries := context.WithTimeout(t.Context(), 30*time.Second)
+			defer stopQueries()
+			var accountID uint32
+			var tableID uint64
+			require.NoError(t, tenant.QueryRowContext(queryCtx, "select current_account_id(),rel_id from mo_catalog.mo_tables where reldatabase=database() and relname='documents'").Scan(&accountID, &tableID))
+			var storage string
+			require.NoError(t, tenant.QueryRowContext(queryCtx, "select index_table_name from mo_catalog.mo_indexes where name='ftidx' and algo_table_type='ftv2_index' and table_id=?", tableID).Scan(&storage))
+			tailSQL := "select coalesce(max(chunk_id),-1) from " + sqlquote.QualifiedIdent(dbName, storage) + " where index_id='cdc_tail' and tag=1"
+			var emptyTail int64
+			require.NoError(t, tenant.QueryRowContext(queryCtx, tailSQL).Scan(&emptyTail))
+			require.Greater(t, emptyTail, int64(-1))
 
-		// Do not warm a possibly empty search snapshot while waiting for CDC.
-		// Readiness belongs to the durable tail; MATCH remains the content oracle.
-		waitTail(t, "documents", "ftidx", -1)
+			if fault.Enable() {
+				defer fault.Disable()
+			}
+			removeFault, err := objectio.InjectCDCExecutor("iteration:documents")
+			require.NoError(t, err)
+			defer func() {
+				if removeFault != nil {
+					removed, cleanupErr := removeFault()
+					assert.NoError(t, cleanupErr)
+					assert.True(t, removed)
+				}
+			}()
+			_, err = tenant.ExecContext(queryCtx, "insert into documents values (1, 'stage://sql_file_access_stage/content.txt'), (2, 'stage://sql_file_access_stage/mo.pdf'), (3, 'stage://sql_file_access_stage/chinese.pdf')")
+			require.NoError(t, err)
+			target := types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+			var currentTail int64
+			require.NoError(t, tenant.QueryRowContext(queryCtx, tailSQL).Scan(&currentTail))
+			require.Equal(t, emptyTail, currentTail)
+			watermark, found := fulltext2CDCProgress(c, accountID, tableID, "ftidx")
+			require.True(t, found, "the live index job must be observable")
+			require.True(t, watermark.LT(&target), "the index has not processed the inserted rows")
+
+			// Cancel only after a real progress scan: the waiter must not accept
+			// the old tail while the write's consumer is blocked.
+			ctx, cancel := context.WithCancel(queryCtx)
+			defer cancel()
+			observed := &observedCDCCluster{Cluster: c, scanned: make(chan struct{})}
+			done := make(chan error, 1)
+			go func() { done <- waitFulltext2CDCProgress(ctx, observed, accountID, tableID, "ftidx", target) }()
+			select {
+			case <-observed.scanned:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			cancel()
+			require.ErrorIs(t, <-done, context.Canceled)
+
+			removed, err := removeFault()
+			require.NoError(t, err)
+			require.True(t, removed, "documents CDC fault must remain installed")
+			removeFault = nil
+			waitCDC(t, "documents", "ftidx")
+
+			// An unrelated commit can advance the CN-wide target. The job must
+			// also pass clean intervals without waiting for a durable tail write.
+			before, found := fulltext2CDCProgress(c, accountID, tableID, "ftidx")
+			require.True(t, found)
+			otherCtx, stopOther := context.WithTimeout(t.Context(), 30*time.Second)
+			defer stopOther()
+			_, err = tenant.ExecContext(otherCtx, "create table cdc_progress_unrelated (id bigint)")
+			require.NoError(t, err)
+			target = types.TimestampToTS(cn.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS())
+			require.True(t, before.LT(&target))
+			waitCDC(t, "documents", "ftidx")
+		}) {
+			return
+		}
 		matchCtx, stopMatch := context.WithTimeout(t.Context(), 30*time.Second)
 		defer stopMatch()
 
@@ -515,13 +585,12 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		require.NoError(t, tenant.QueryRowContext(matchCtx, "select id from documents where id=3 and match(fpath) against('慢慢地' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(3), documentID)
 
-		// Preserve the async content-update oracle on a fresh search object:
-		// wait on its durable tail before its first MATCH can cache a snapshot.
+		// Preserve the async content-update oracle on a fresh search object.
 		mustExec(t, tenant, "create table mutation_documents (id bigint primary key, fpath datalink, fulltext2 mutation_ftidx(fpath))")
 		mustExec(t, tenant, "insert into mutation_documents values (4, 'stage://sql_file_access_stage/mo.pdf')")
-		beforeTail := waitTail(t, "mutation_documents", "mutation_ftidx", -1)
+		waitCDC(t, "mutation_documents", "mutation_ftidx")
 		mustExec(t, tenant, "update mutation_documents set fpath='stage://sql_file_access_stage/file-sample_100kB.docx' where id=4")
-		waitTail(t, "mutation_documents", "mutation_ftidx", beforeTail)
+		waitCDC(t, "mutation_documents", "mutation_ftidx")
 		require.NoError(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('Nulla facilisi' in natural language mode)").Scan(&documentID))
 		require.Equal(t, int64(4), documentID)
 		require.ErrorIs(t, tenant.QueryRow("select id from mutation_documents where match(fpath) against('matrixone')").Scan(&documentID), sql.ErrNoRows)
@@ -539,8 +608,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 					"(1,"+buildLink+",NULL,NULL), (2,"+badLink+",NULL,'{\"term\":\"keptbuild\"}'), (3,"+insertLink+",NULL,NULL)")
 				mustExec(t, tenant, "create fulltext2 index ftidx on "+table+columns+" with parser "+parser)
 
-				// Commit the malformed update and later valid insert together so
-				// one durable tail covers both before MATCH can cache a snapshot.
+				// Commit the malformed update and valid insert together.
 				tx, err := tenant.BeginTx(t.Context(), nil)
 				require.NoError(t, err)
 				defer tx.Rollback()
@@ -549,7 +617,7 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 				_, err = tx.ExecContext(t.Context(), "insert into "+table+" values (4,"+insertLink+",NULL,NULL)")
 				require.NoError(t, err)
 				require.NoError(t, tx.Commit())
-				waitTail(t, table, "ftidx", -1)
+				waitCDC(t, table, "ftidx")
 
 				assertMatches := func() {
 					t.Helper()
@@ -589,10 +657,10 @@ func TestSQLFileAccessTenantStageCDC(t *testing.T) {
 		require.Equal(t, int64(1), id)
 
 		mustExec(t, tenant, "insert into build_documents values (2, 'compaction storage build')")
+		waitCDC(t, "build_documents", "build_ftidx")
 		var store, meta string
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_index' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&store))
 		require.NoError(t, tenant.QueryRow("select index_table_name from mo_catalog.mo_indexes where name = 'build_ftidx' and algo_table_type = 'ftv2_meta' and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'build_documents') limit 1").Scan(&meta))
-		waitTail(t, "build_documents", "build_ftidx", -1)
 		mustExec(t, tenant, fmt.Sprintf("select * from fulltext2_compact('%s', '%s', '%s', '1') as f", dbName, store, meta))
 		require.NoError(t, tenant.QueryRow("select id from build_documents where match(body) against('compaction')").Scan(&id))
 		require.Equal(t, int64(2), id)
