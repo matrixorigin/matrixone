@@ -12,10 +12,11 @@ from pathlib import Path
 
 PACKAGE = "github.com/matrixorigin/matrixone/pkg/fileservice"
 CASES = {
-    "TestObjectStorages/cs-s3/minio/basic": "basic",
-    "TestS3FSFromSpecs/cs-s3/streaming_write": "streaming_write",
-    "TestS3FSFromSpecs/cs-s3/tree": "tree",
+    "TestObjectStorages/cs-s3/minio/basic": "Upload, list, read back and delete objects",
+    "TestS3FSFromSpecs/cs-s3/streaming_write": "Upload without a known length and verify the bytes",
+    "TestS3FSFromSpecs/cs-s3/tree": "List and traverse nested object prefixes",
 }
+STATUS = {"pass": "PASS", "fail": "FAIL", "skip": "SKIP"}
 TEST_FILTER = (
     r"^TestObjectStorages$/^cs-s3$/^minio$/^basic$"
     r"|^TestS3FSFromSpecs$/^cs-s3$/^(streaming_write|tree)$"
@@ -65,6 +66,7 @@ def live_environment(source):
 
 def collect_results(lines):
     outcomes = {name: [] for name in CASES}
+    started = set()
     package = []
     unexpected = False
     signals = set()
@@ -76,9 +78,14 @@ def collect_results(lines):
         if not isinstance(record, dict) or record.get("Package") != PACKAGE:
             continue
         name, action = record.get("Test"), record.get("Action")
-        if action in ("pass", "fail", "skip"):
+        if action == "run" and name in CASES:
+            started.add(name)
+            print(f"[RUN]  {name} — {CASES[name]}", flush=True)
+        if action in STATUS:
             if name in CASES:
-                outcomes[name].append(action)
+                elapsed = format_elapsed(record.get("Elapsed"))
+                outcomes[name].append((action, elapsed))
+                print(f"[{STATUS[action]}] {name} ({elapsed})", flush=True)
             elif not name:
                 package.append(action)
         if action == "run" and name and not any(
@@ -88,7 +95,47 @@ def collect_results(lines):
             unexpected = True
         output = str(record.get("Output", "")).lower()
         signals.update(label for text, label in SIGNALS.items() if text in output)
-    return outcomes, package, unexpected, signals
+    return outcomes, started, package, unexpected, signals
+
+
+def format_elapsed(elapsed):
+    # Only render numeric test2json durations, never arbitrary event text.
+    if type(elapsed) in (int, float) and 0 <= elapsed < 3600:
+        return f"{elapsed:.2f} s"
+    return "—"
+
+
+def report(outcomes, started, signals, ok):
+    rows = [
+        "### Shanghai IDC · Live S3 (Go package: `./pkg/fileservice`)",
+        "",
+        "| Go test | What it verifies | Result | Duration |",
+        "| --- | --- | --- | ---: |",
+    ]
+    for case, description in CASES.items():
+        events = outcomes[case]
+        if events:
+            result = ", ".join(STATUS[action] for action, _ in events)
+            duration = ", ".join(elapsed for _, elapsed in events)
+        else:
+            result = "NO RESULT" if case in started else "NOT RUN"
+            duration = "—"
+            print(f"[{result}] {case}", flush=True)
+        rows.append(f"| `{case}` | {description} | {result} | {duration} |")
+    result = (
+        "All three live S3 cases passed."
+        if ok
+        else "S3 check failed: all three cases and the package must pass, with no unrelated tests."
+    )
+    rows.extend(("", result))
+    print(result, flush=True)
+    if signals:
+        diagnostics = "Diagnostic signals: " + ", ".join(sorted(signals))
+        rows.append(diagnostics)
+        print(diagnostics, flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(summary).open("a") as output:
+            output.write("\n".join(rows) + "\n")
 
 
 def main(binary):
@@ -109,21 +156,12 @@ def main(binary):
         cmd, cwd=package_path, env=env, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, errors="replace",
     ) as process:
-        outcomes, package, unexpected, signals = collect_results(process.stdout)
+        outcomes, started, package, unexpected, signals = collect_results(process.stdout)
         status = process.wait()
-    rows = [f"- {label}: {', '.join(outcomes[case]) or 'not_run'}" for case, label in CASES.items()]
-    if signals:
-        rows.append("- Diagnostic signals: " + ", ".join(sorted(signals)))
     ok = status == 0 and package == ["pass"] and not unexpected and all(
-        actions == ["pass"] for actions in outcomes.values()
+        [action for action, _ in events] == ["pass"] for events in outcomes.values()
     )
-    if not ok:
-        rows.append("- Check failed: all three real S3 cases and the package must pass.")
-    output = "### Shanghai live S3\n" + "\n".join(rows) + "\n"
-    print(output, end="")
-    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with Path(summary).open("a") as report:
-            report.write(output)
+    report(outcomes, started, signals, ok)
     return 0 if ok else 1
 
 
