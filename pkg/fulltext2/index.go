@@ -592,26 +592,32 @@ func (gs *globalStats) avgdl(seg *Segment) float64 {
 // crossover; below it serial wins.
 const ceilPrepassMinSegPerWorker = 8
 
-// fanOut runs fn(si) for every si in order on at most workers goroutines and
-// re-raises the first worker panic on the calling goroutine after all workers end.
-func fanOut(order []int, workers int, fn func(si int)) {
-	sem := make(chan struct{}, workers)
+// fanOut claims segments in order using at most workers goroutines. Each callback
+// receives a stable worker ID in [0, workers). All segments are attempted even
+// after a panic, and the first captured panic is re-raised on the caller.
+func fanOut(order []int, workers int, fn func(worker, si int)) {
+	var next atomic.Int64
 	var wg sync.WaitGroup
 	var once sync.Once
 	var panicked any
-	for _, si := range order {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(si int) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			defer func() {
-				if r := recover(); r != nil {
-					once.Do(func() { panicked = r })
+	run := func(worker, si int) {
+		defer func() {
+			if r := recover(); r != nil {
+				once.Do(func() { panicked = r })
+			}
+		}()
+		fn(worker, si)
+	}
+	for worker := range min(workers, len(order)) {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(order) {
+					return
 				}
-			}()
-			fn(si)
-		}(si)
+				run(worker, order[i])
+			}
+		})
 	}
 	wg.Wait()
 	if panicked != nil {
@@ -650,7 +656,7 @@ func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, work
 			computeCeil(si)
 		}
 	} else {
-		fanOut(order, workers, computeCeil)
+		fanOut(order, workers, func(_, si int) { computeCeil(si) })
 	}
 	sort.SliceStable(order, func(a, b int) bool { return ceil[order[a]] > ceil[order[b]] })
 	return order, ceil
@@ -766,7 +772,7 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 			searchSeg(si)
 		}
 	} else {
-		fanOut(order, workers, searchSeg)
+		fanOut(order, workers, func(_, si int) { searchSeg(si) })
 	}
 	for _, e := range errs {
 		if e != nil {
@@ -817,46 +823,51 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 		return top.hits[0].rawFactor
 	}
 
-	ranking := *top
-	counts := make([]int, workers)
-	var next atomic.Int64
-	workerIDs := make([]int, workers)
-	for i := range workerIDs {
-		workerIDs[i] = i
+	order := make([]int, nseg)
+	for si := range order {
+		order[si] = si
 	}
-	fanOut(workerIDs, workers, func(i int) {
-		local := ranking
-		batch := make([]exactPhraseCandidate, 0, batchSize)
-		floor := math.Inf(-1)
-		offer := func(hit exactPhraseCandidate) {
-			// Once the heap is full its floor can only rise. A worker's
-			// last observed floor remains safe across later merges.
-			if hit.rawFactor <= floor {
-				return
-			}
-			batch = append(batch, hit)
-			if len(batch) == batchSize {
-				floor = merge(batch)
-				batch = batch[:0]
-			}
+	states := make([]phraseWorker, workers)
+	for w := range states {
+		states[w] = phraseWorker{
+			local: *top,
+			batch: make([]exactPhraseCandidate, 0, batchSize),
+			floor: math.Inf(-1),
+			merge: merge,
 		}
-		for {
-			si := int(next.Add(1) - 1)
-			if si >= nseg {
-				break
-			}
-			idx.collectExactPhraseSegment(&local, si, slots, filter, offer)
-		}
-		if len(batch) != 0 {
-			merge(batch)
-		}
-		counts[i] = local.df
+	}
+	fanOut(order, workers, func(w, si int) {
+		state := &states[w]
+		idx.collectExactPhraseSegment(&state.local, si, slots, filter, state.offer)
 	})
-
-	for _, df := range counts {
-		top.df += df
+	for w := range states {
+		state := &states[w]
+		if len(state.batch) != 0 {
+			merge(state.batch)
+		}
+		top.df += state.local.df
 	}
 	return top
+}
+
+type phraseWorker struct {
+	local exactPhraseTopK
+	batch []exactPhraseCandidate
+	floor float64
+	merge func([]exactPhraseCandidate) float64
+}
+
+func (w *phraseWorker) offer(hit exactPhraseCandidate) {
+	// The shared floor can only rise after the heap fills, so an earlier
+	// floor remains safe to use between batches.
+	if hit.rawFactor <= w.floor {
+		return
+	}
+	w.batch = append(w.batch, hit)
+	if len(w.batch) == cap(w.batch) {
+		w.floor = w.merge(w.batch)
+		w.batch = w.batch[:0]
+	}
 }
 
 func (idx *Index) collectExactPhraseSegment(top *exactPhraseTopK, si int, slots []phraseSlot, filter *prefilter, offer func(exactPhraseCandidate)) {
