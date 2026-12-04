@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -55,6 +56,12 @@ func TestPaginationCutoffPlanAdmission(t *testing.T) {
 		want bool
 	}{
 		{name: "ordinary scan", want: true},
+		{name: "restore provenance", want: true, edit: func(_ *Compile, scan, _ *plan.Node) {
+			scan.TableDef.FeatureFlag = features.BranchRestoreFlags
+		}},
+		{name: "restore provenance with partition", edit: func(_ *Compile, scan, _ *plan.Node) {
+			scan.TableDef.FeatureFlag = features.BranchRestoreFlags | features.Partitioned
+		}},
 		{name: "physical nullable", want: true, edit: func(_ *Compile, scan, _ *plan.Node) { scan.TableDef.Cols[0].Typ.NotNullable = false }},
 		{name: "partition", edit: func(_ *Compile, scan, _ *plan.Node) { scan.TableDef.Partition = &plan.Partition{} }},
 		{name: "mismatched tag", edit: func(_ *Compile, scan, _ *plan.Node) { scan.RecvMsgList[0].MsgTag++ }},
