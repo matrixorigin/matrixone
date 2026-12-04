@@ -14,7 +14,9 @@
 
 package plan
 
-import "encoding/json"
+import (
+	"github.com/matrixorigin/matrixone/pkg/util/json"
+)
 
 // ViewSchemaColumnProvenance describes one completed View output. Source is
 // an independent metadata snapshot. QueryBuilder-local relation/column slots

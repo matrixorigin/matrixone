@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -52,7 +53,7 @@ func TestCancellableJSONParseMatchesLegacy(t *testing.T) {
 		`{"a":1.25e-` + strings.Repeat("0", jsonParseChunk) + `001}`,
 		`{"a":1.` + strings.Repeat("2", jsonParseChunk) + `}`,
 	} {
-		input = strings.Repeat(" ", jsonParseFastLimit) + input
+		input = strings.Repeat(" ", 1024) + input
 		old, err := ParseFromByteSlice([]byte(input))
 		require.NoError(t, err)
 		got, err := ParseFromByteSliceWithCancellation(ctx, []byte(input))
@@ -62,9 +63,9 @@ func TestCancellableJSONParseMatchesLegacy(t *testing.T) {
 	for _, input := range []string{
 		`{"a":0,"b":1,}`, `[1,]`, `{} {}`, `[01]`, `{"a":-}`,
 		`{"a":1.}`, `{"a":1e+}`, `{"a":"\u012G"}`, `{"a":"\h"}`, `{"a":1e999}`,
-		strings.Repeat("[", jsonParseDepthLimit+1) + "0" + strings.Repeat("]", jsonParseDepthLimit+1),
+		strings.Repeat("[", json.MaxDepth+1) + "0" + strings.Repeat("]", json.MaxDepth+1),
 	} {
-		input = strings.Repeat(" ", jsonParseFastLimit) + input
+		input = strings.Repeat(" ", 1024) + input
 		_, err := ParseFromByteSlice([]byte(input))
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 		_, err = ParseFromByteSliceWithCancellation(ctx, []byte(input))
@@ -72,29 +73,29 @@ func TestCancellableJSONParseMatchesLegacy(t *testing.T) {
 	}
 }
 
-func TestCancellableJSONParseStopsWithinTokenAndContainer(t *testing.T) {
+// The parser checks the context between tokens, once per jsonParseItems
+// tokens or jsonParseChunk bytes; a single token is read whole.
+func TestCancellableJSONParseStopsBetweenTokens(t *testing.T) {
+	longString := `"` + strings.Repeat("x", 1000) + `",`
 	for _, test := range []struct {
 		name       string
 		input      string
-		checks     int
 		wantAfter  int
 		wantBefore int
 	}{
-		{"plain string", `"` + strings.Repeat("x", 3*jsonParseChunk) + "bad suffix", 1, jsonParseChunk, 2 * jsonParseChunk},
-		{"escaped string", `"` + strings.Repeat(`\n`, 2*jsonParseChunk) + "bad suffix", 2, jsonParseChunk, 2 * jsonParseChunk},
-		{"number", "0." + strings.Repeat("2", 3*jsonParseChunk) + "bad suffix", 1, jsonParseChunk, 2 * jsonParseChunk},
-		{"array", "[" + strings.Repeat("1,", 2*jsonParseItems+jsonParseChunk) + "bad suffix", 1, jsonParseItems, 4 * jsonParseItems},
+		{"many tokens", "[" + strings.Repeat("1,", 2*jsonParseItems+jsonParseChunk) + "bad suffix", jsonParseItems, 4 * jsonParseItems},
+		{"many bytes", "[" + strings.Repeat(longString, 3*jsonParseChunk/len(longString)) + "bad suffix", jsonParseChunk, jsonParseChunk + 2*len(longString)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			ctx := &cancelAfterJSONChecks{parent, cancel, test.checks}
-			p := cancelJSONParser{ctx: ctx, data: []byte(test.input), nextCheck: jsonParseChunk}
-			_, err := p.value(0)
+			ctx := &cancelAfterJSONChecks{parent, cancel, 1}
+			p := parser{ctx: ctx, src: []byte(test.input), cancel: true}
+			_, err := p.do()
 			require.ErrorIs(t, err, context.Canceled)
-			require.GreaterOrEqual(t, p.pos, test.wantAfter)
-			require.Less(t, p.pos, test.wantBefore)
-			require.Less(t, p.pos, len(p.data))
+			pos := len(p.src) - p.tz.Remaining()
+			require.GreaterOrEqual(t, pos, test.wantAfter)
+			require.Less(t, pos, test.wantBefore)
 		})
 	}
 }
@@ -102,9 +103,9 @@ func TestCancellableJSONParseStopsWithinTokenAndContainer(t *testing.T) {
 func TestCancellableJSONParseCancelsWideNestedTree(t *testing.T) {
 	const entries = 8 * jsonParseItems
 	data := []byte(`[` + strings.Repeat(`{"k":[0]},`, entries-1) + `{"k":[0]}]`)
-	// The parser checks once per jsonParseItems values here. The outer array
-	// counts once and each element contributes an object, an array, and a number.
-	const parseChecks = (1 + 3*entries) / jsonParseItems
+	// The parser checks once per jsonParseItems tokens here: the outer
+	// array's two, and six for each element ({ "k" [ 0 ] }).
+	const parseChecks = (2 + 6*entries) / jsonParseItems
 	for _, test := range []struct {
 		name   string
 		checks int
@@ -167,7 +168,7 @@ func TestCancellableJSONParseDeepAndLongNumberBoundaries(t *testing.T) {
 		{"round to even", midpoint + zeros},
 		{"round above midpoint", midpoint + zeros + "1"},
 		{"capped exponent", "0.1e-" + strings.Repeat("9", jsonParseChunk)},
-		{"max nesting", strings.Repeat("[", jsonParseDepthLimit) + "null" + strings.Repeat("]", jsonParseDepthLimit)},
+		{"max nesting", strings.Repeat("[", json.MaxDepth) + "null" + strings.Repeat("]", json.MaxDepth)},
 		{"decoded duplicate key", `{"` + strings.Repeat("ξ", jsonParseChunk/4) + `":1e999,"` + strings.Repeat(`\u03be`, jsonParseChunk/4) + `":[]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {

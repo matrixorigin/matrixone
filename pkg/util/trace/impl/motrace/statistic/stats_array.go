@@ -17,13 +17,13 @@ package statistic
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"math"
 	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 )
 

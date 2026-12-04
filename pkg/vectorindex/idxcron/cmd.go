@@ -19,12 +19,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 )
 
@@ -53,7 +53,7 @@ func RegisterUpdate(ctx context.Context,
 	sqlproc := sqlexec.NewSqlProcessWithContext(sqlctx)
 
 	status := IndexUpdateStatus{Status: Status_Ok, Msg: "index update registered", Time: time.Now()}
-	bytes, err := sonic.Marshal(&status)
+	bytes, err := json.Marshal(&status)
 	if err != nil {
 		return
 	}

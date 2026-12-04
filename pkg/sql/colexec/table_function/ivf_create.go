@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -33,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/kmeans"
@@ -298,7 +298,7 @@ func (u *ivfCreateState) start(tf *TableFunction, proc *process.Process, nthRow 
 			// arch-dependent (its native amd64 path reports "Syntax error" while the
 			// encoding/json fallback reports "unexpected EOF"), so a raw return makes the
 			// message and any assertion on it non-deterministic across platforms.
-			if err = sonic.Unmarshal([]byte(tf.Params), &u.param); err != nil {
+			if err = json.Unmarshal([]byte(tf.Params), &u.param); err != nil {
 				return moerr.NewInternalError(proc.Ctx, fmt.Sprintf("invalid ivf index params json: %v", err))
 			}
 		}
