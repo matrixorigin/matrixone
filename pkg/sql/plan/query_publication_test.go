@@ -1056,6 +1056,34 @@ func TestQueryPublicationJoinKeepsPartialPredicatesAbovePublisherRows(t *testing
 	require.True(t, partialFilter)
 }
 
+func TestQueryPublicationIntegerDivUsesPrivateOverload(t *testing.T) {
+	ctx := newQueryPublicationOptimizerContext(t, "select id from terms")
+	table := ctx.tables["terms"]
+	table.Name2ColIndex["decimal_amount"] = int32(len(table.Cols))
+	table.Cols = append(table.Cols, &ColDef{
+		Name: "decimal_amount", Seqnum: 2, Typ: Type{Id: int32(types.T_decimal64), Width: 12, Scale: 2, NotNullable: true},
+	})
+	freezeQueryPublicationForTest(t, ctx,
+		"select id div amount as integral, decimal_amount div amount as exact from terms")
+	plan := planQueryPublicationForTest(t, ctx, "select integral, exact from sub.export")
+	operands := make(map[types.T]int)
+	for _, node := range reachableIndexOrderNodes(plan) {
+		for _, projection := range node.ProjectList {
+			f := projection.GetF()
+			if f == nil || f.Func.GetObjName() != "div" {
+				continue
+			}
+			require.Equal(t, function.EncodeOverloadID(14, 2), f.Func.GetObj())
+			require.Equal(t, int32(types.T_int64), projection.Typ.Id)
+			require.False(t, projection.Typ.NotNullable)
+			require.Len(t, f.Args, 2)
+			require.Equal(t, f.Args[0].Typ.Id, f.Args[1].Typ.Id)
+			operands[types.T(f.Args[0].Typ.Id)]++
+		}
+	}
+	require.Equal(t, map[types.T]int{types.T_int64: 1, types.T_decimal256: 1}, operands)
+}
+
 func TestQueryPublicationPartialPublisherProjectionKeepsItsInput(t *testing.T) {
 	ctx := newQueryPublicationOptimizerContext(t, "select id, 10 div amount as score from terms where amount > 2")
 	q := planQueryPublicationForTest(t, ctx, "select p.score from sub.export p where p.id = 9").GetQuery()

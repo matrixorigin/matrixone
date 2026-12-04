@@ -2068,6 +2068,11 @@ var supportedOperators = []FuncNew{
 				},
 			},
 			{
+				overloadId: DecimalIntegerDivUnsignedOverload,
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return decimalIntegerDivUnsignedFn },
+			},
+			{
 				overloadId: QueryPublicationIntegerDivideOverload,
 				retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
 				newOp:      func() executeLogicOfOverload { return queryPublicationIntegerDivide },

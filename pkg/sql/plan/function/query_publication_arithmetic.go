@@ -29,9 +29,18 @@ import (
 // The plan result carries the author's precision; consumer SQL mode is unused.
 const QueryPublicationDivideOverload = 2
 
+// DecimalIntegerDivUnsignedOverload decodes the public Decimal256 DIV
+// overload registered on main. The ordinary 4.2 SQL binder still uses slot 0.
+const DecimalIntegerDivUnsignedOverload = 1
+
 // QueryPublicationIntegerDivideOverload binds exact DIV independently of the
 // consumer's mode. The result plan chooses signed or unsigned BIGINT.
-const QueryPublicationIntegerDivideOverload = 1
+const QueryPublicationIntegerDivideOverload = 2
+
+func decimalIntegerDivUnsignedFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return decimalIntegerQuotients(parameters, result, proc, length, selectList,
+		(*big.Int).IsUint64, (*big.Int).Uint64, "BIGINT UNSIGNED", "", checkDivisionByZeroBehavior(proc, selectList))
+}
 
 func queryPublicationNullIfZero(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	switch parameters[0].GetType().Oid {
@@ -105,11 +114,11 @@ func queryPublicationIntegerDivide(parameters []*vector.Vector, result vector.Fu
 		return queryPublicationIntegralQuotients[int64, int64](parameters, result, proc, length, selectList, math.MaxInt64, true)
 	}
 	if result.GetResultVector().GetType().Oid == types.T_uint64 {
-		return queryPublicationIntegerQuotients(parameters, result, proc, length, selectList,
-			(*big.Int).IsUint64, (*big.Int).Uint64, "BIGINT UNSIGNED")
+		return decimalIntegerQuotients(parameters, result, proc, length, selectList,
+			(*big.Int).IsUint64, (*big.Int).Uint64, "BIGINT UNSIGNED", "query publication integer quotient", false)
 	}
-	return queryPublicationIntegerQuotients(parameters, result, proc, length, selectList,
-		(*big.Int).IsInt64, (*big.Int).Int64, "BIGINT")
+	return decimalIntegerQuotients(parameters, result, proc, length, selectList,
+		(*big.Int).IsInt64, (*big.Int).Int64, "BIGINT", "query publication integer quotient", false)
 }
 
 func queryPublicationIntegralQuotients[L int64 | uint64, R int64 | uint64](
@@ -158,9 +167,9 @@ func queryPublicationMagnitude[T int64 | uint64](v T) (uint64, bool) {
 	return uint64(v), false
 }
 
-func queryPublicationIntegerQuotients[T int64 | uint64](
+func decimalIntegerQuotients[T int64 | uint64](
 	parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList,
-	fits func(*big.Int) bool, value func(*big.Int) T, name string,
+	fits func(*big.Int) bool, value func(*big.Int) T, name, overflowDetail string, errorOnZero bool,
 ) error {
 	left := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](parameters[0])
 	right := vector.GenerateFunctionFixedTypeParameter[types.Decimal256](parameters[1])
@@ -172,7 +181,12 @@ func queryPublicationIntegerQuotients[T int64 | uint64](
 	for i := uint64(0); i < uint64(length); i++ {
 		x, xn := left.GetValue(i)
 		y, yn := right.GetValue(i)
-		if ignoreAll || xn || yn || d256IsZero(y) || selectList.Contains(i) {
+		masked := ignoreAll || xn || yn || selectList.Contains(i)
+		zero := d256IsZero(y)
+		if !masked && zero && errorOnZero {
+			return moerr.NewDivByZeroNoCtx()
+		}
+		if masked || zero {
 			if err := out.Append(0, true); err != nil {
 				return err
 			}
@@ -187,7 +201,7 @@ func queryPublicationIntegerQuotients[T int64 | uint64](
 		}
 		quotient.Quo(&a, &b)
 		if !fits(&quotient) {
-			return moerr.NewOutOfRange(proc.Ctx, name, "query publication integer quotient")
+			return moerr.NewOutOfRange(proc.Ctx, name, overflowDetail)
 		}
 		if err := out.Append(value(&quotient), false); err != nil {
 			return err
