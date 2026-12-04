@@ -1,7 +1,7 @@
 name: CS S3 latency probe
 on:
   push:
-    branches: ['codex/cs-s3-timing-xulrbo']
+    branches: ['codex/cs-s3-ruh-mty-probe-20261204']
 
 permissions: {}
 
@@ -9,17 +9,27 @@ jobs:
   measure:
     if: >-
       github.repository == 'matrixorigin/matrixone' &&
-      github.ref == 'refs/heads/codex/cs-s3-timing-xulrbo' &&
+      github.ref == 'refs/heads/codex/cs-s3-ruh-mty-probe-20261204' &&
       github.actor == 'XuPeng-SH'
-    name: S3 timing (mty)
+    name: S3 timing (${{ matrix.site }})
     environment: ci
-    timeout-minutes: 5
-    runs-on: [cs-node-cache-7c14g, cs-mty-node-cache-all]
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - site: ruh
+            pool: cs-ruh-nc-n1-pr-v1
+            secret: CS_S3_RUH_CONFIG
+          - site: mty
+            pool: cs-mty-nc-n1-pr-v1
+            secret: CS_S3_MTY_CONFIG
+    runs-on: [cs-node-cache-7c14g, "${{ matrix.pool }}"]
     steps:
       - name: Time the site-local CI fixture operations
         env:
-          PROBE_SITE: mty
-          TEST_S3FS_CS: ${{ secrets.CS_S3_MTY_CONFIG }}
+          PROBE_SITE: ${{ matrix.site }}
+          TEST_S3FS_CS: ${{ secrets[matrix.secret] }}
         run: |
           python3 - <<'PY'
           import csv
@@ -37,7 +47,7 @@ jobs:
 
           def main():
               site = os.environ["PROBE_SITE"]
-              if site not in ("mty", "jed") or not os.environ["RUNNER_NAME"].startswith(f"cs-{site}-"):
+              if site not in ("mty", "ruh") or not os.environ["RUNNER_NAME"].startswith(f"cs-{site}-"):
                   raise ValueError("runner site")
               run, attempt = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
               if not (run.isdecimal() and attempt.isdecimal()):
