@@ -1983,6 +1983,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 
 	op := newOpBuiltInRegexp()
 	generalTime := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if null {
@@ -2001,7 +2002,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 				}
 			} else {
 				generalTime.ResetTime()
-				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask)
+				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask, parseCtx)
 				if success && types.ValidDate(int32(generalTime.year), generalTime.month, generalTime.day) {
 					val := types.DateFromCalendar(int32(generalTime.year), generalTime.month, generalTime.day)
 					if err = rs.Append(val, false); err != nil {
