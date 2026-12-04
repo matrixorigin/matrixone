@@ -16,6 +16,7 @@ package compile
 
 import (
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -86,6 +87,8 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 			// As compileDependentQuery and compileSteps flag it.
 			op.SetAnalyzeControl(int(query.Steps[query.MainOutputStep()]), true)
 			op.SetIsLast(true)
+			owner := &childCallCounter{Analyzer: process.NewAnalyzer(op.GetIdx(), true, true, "dependent")}
+			op.OpAnalyzer = owner
 			require.NoError(t, op.SetAllocationAccount(account))
 			defer func() {
 				op.Free(proc, false, nil)
@@ -97,6 +100,7 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 			// starts from zero and refreshes the first run's tree.
 			for run := range 2 {
 				require.NoError(t, op.Prepare(proc))
+				owner.calls = 0
 				rows := 0
 				for {
 					result, err := vm.Exec(op, proc)
@@ -107,6 +111,13 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 					rows += result.Batch.RowCount()
 				}
 				require.Equal(t, 3, rows)
+				// Each node step is a child call of the operator, which keeps
+				// the work between steps, such as materializing the CTE.
+				steps := 0
+				for _, n := range op.AnalyzedNodes() {
+					steps += n.Analyzer.GetOpStats().CallNum
+				}
+				require.Equal(t, steps, owner.calls)
 				if run == 0 {
 					phy = ConvertOperatorToPhyOperator(op, nil)
 				} else {
@@ -145,6 +156,17 @@ func TestDependentAnalysisPublishesEachNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// childCallCounter counts the child calls excluded from an analyzer's time.
+type childCallCounter struct {
+	process.Analyzer
+	calls int
+}
+
+func (a *childCallCounter) ChildrenCallStop(start time.Time) {
+	a.calls++
+	a.Analyzer.ChildrenCallStop(start)
 }
 
 // nationFixtureSources serves each NATION scan as keys 1, 2 and 3 in every

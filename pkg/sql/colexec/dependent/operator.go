@@ -16,7 +16,6 @@ package dependent
 
 import (
 	"bytes"
-	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -103,7 +102,7 @@ func (o *Operator) Prepare(proc *process.Process) error {
 	if err != nil {
 		return err
 	}
-	o.execution.analysis = o.nodes
+	o.execution.analysis, o.execution.analysisOwner = o.nodes, o.OpAnalyzer
 	return nil
 }
 
@@ -139,10 +138,7 @@ func (o *Operator) Call(proc *process.Process) (vm.CallResult, error) {
 	if o.done {
 		return vm.CancelResult, o.terminalErr
 	}
-	start := time.Now()
 	b, err := o.execution.Next(proc.Ctx)
-	// The plan nodes' analyzers time their own work; keep only this operator's.
-	o.OpAnalyzer.ChildrenCallStop(start)
 	if err != nil || b == nil {
 		o.done = true
 		closeErr := o.close(err)

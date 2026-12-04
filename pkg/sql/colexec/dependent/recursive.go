@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"time"
 	"unsafe"
 )
 
@@ -121,7 +122,9 @@ func (s *recursiveCursor) task() (*recursivePull, error) {
 // Step runs the recursive CTE node's MergeCTE kernel, so it is timed as that
 // node's work.
 func (t *recursivePull) Step(ctx context.Context) (vm.ContinuationStep, error) {
-	if a := t.state.parent.analyzer(); a != nil {
+	c := t.state.parent
+	if a := c.analyzer(); a != nil {
+		defer c.region.execution.analysisOwner.ChildrenCallStop(time.Now())
 		a.Start()
 		defer a.Stop()
 	}

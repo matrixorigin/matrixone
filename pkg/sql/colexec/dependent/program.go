@@ -21,6 +21,7 @@ import (
 	"errors"
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"time"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -319,6 +320,10 @@ type Execution struct {
 	// analysis, indexed by plan node id, receives each node's rows and time.
 	// It is nil when nothing analyzes this execution.
 	analysis []vm.AnalyzedNode
+	// analysisOwner is the dependent operator's analyzer. Each node step is a
+	// child call of it, so the operator keeps the work between steps, such as
+	// materializing a source in Accept.
+	analysisOwner process.Analyzer
 }
 
 // CountFoundRowsAt designates the main statement's pagination before the
@@ -674,6 +679,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 	if a == nil {
 		return t.step(ctx)
 	}
+	defer c.region.execution.analysisOwner.ChildrenCallStop(time.Now())
 	a.Start()
 	defer a.Stop()
 	step, err := t.step(ctx)
