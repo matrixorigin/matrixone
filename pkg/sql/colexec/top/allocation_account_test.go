@@ -404,7 +404,8 @@ func TestAccountedTopMigrationSpillsOnlyLiveWinners(t *testing.T) {
 		require.NoError(t, vector.AppendBytes(first.Vecs[1], priorPayload, false, proc.Mp()))
 	}
 	first.SetRowCount(8)
-	winner := bytes.Repeat([]byte("b"), 768<<10)
+	// This winner cannot fit beside the live row even after compaction.
+	winner := bytes.Repeat([]byte("b"), 1<<20)
 	last := batch.NewWithSize(2)
 	child.WithBatchs([]*batch.Batch{last})
 	last.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())

@@ -611,6 +611,16 @@ func (ctr *container) growResidentWindow(window, required, spillBytes uint64) (u
 	}
 }
 
+// shouldCompactResident bounds the copying work by the replacement history
+// that compaction discards. The pending row must fit after compaction, and the
+// live rows must be at most twice the estimated discarded history.
+func shouldCompactResident(resident, live, pending, window uint64) bool {
+	if live > resident || live > window || pending > window-live {
+		return false
+	}
+	return resident-live >= live/2+live%2
+}
+
 // compactResident preserves row positions (and hence the heap). Admit the new
 // allocation while the old one is still owned, and publish only after all
 // columns have copied successfully. UnionBatch copies live varlen values only.
@@ -743,12 +753,19 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 					live += n
 				}
 			}
-			if width <= window/2 && live <= window/2-width {
+			compacted := false
+			if shouldCompactResident(ctr.residentBytes, live, width, window) {
 				if err := ctr.compactResident(proc); err != nil {
-					return err
+					if !mpool.IsRetryableAllocationCapacity(err) {
+						return err
+					}
+					// The old batch is still owned; try growth or spill below.
+				} else {
+					ctr.residentBytes = live
+					compacted = true
 				}
-				ctr.residentBytes = live
-			} else {
+			}
+			if !compacted {
 				required := topRecoveryAdd(ctr.residentBytes, width)
 				window, err = ctr.growResidentWindow(window, required, topRecoveryAdd(live, width))
 				if err != nil {
