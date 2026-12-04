@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -42,7 +43,10 @@ func (s queryPublicationTxnTrace) TxnWrite(op client.TxnOperator, table uint64, 
 }
 
 func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
-	cluster := startAccountLockCluster(t, 1, lockservice.Config{})
+	cluster := startAccountLockClusterWithCNConfig(t, 1, func(cfg *cnservice.Config) {
+		// The publisher, subscriber and system sessions share this CN.
+		cfg.Txn.EnableCNBasedConsistency = 1
+	}, lockservice.Config{})
 	system, service := openAccountLockSQL(t, cluster, 0)
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
@@ -309,12 +313,17 @@ func TestQueryPublicationOptimisticSourceDDL(t *testing.T) {
 		require.NoError(t, system.QueryRowContext(ctx, statement).Scan(&id))
 		return id
 	}
+	cnService := cn.RawService().(cnservice.Service)
 	flushAndCheck := func(table, rowQuery string) {
 		t.Helper()
 		before := rowID(rowQuery)
 		var result string
 		require.NoError(t, system.QueryRowContext(ctx, "select mo_ctl('dn','flush',?)", table).Scan(&result))
 		require.Contains(t, result, "OK")
+		// The flush commits on the TN outside the CN's SQL transaction client.
+		frontier, _ := cnService.GetClock().Now()
+		_, err := cnService.GetTxnClient().WaitLogTailAppliedAt(ctx, frontier)
+		require.NoError(t, err)
 		require.NotEqual(t, before, rowID(rowQuery), "flush must move the physical row")
 	}
 	const publisherRow = "select __mo_rowid from mo_catalog.mo_account where account_name='qp_writer'"
