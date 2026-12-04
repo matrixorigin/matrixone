@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -3592,10 +3592,46 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 	return ret, nil
 }
 
-func cleanHint(originSql string) string {
-	re := regexp.MustCompile(`/\*[^!].*?\*/`)
-	cleanSQL := re.ReplaceAllString(originSql, "")
-	return cleanSQL
+func cleanHint(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+
+	var cleaned strings.Builder
+	var copied, previous int
+	for scanner.Pos < len(sql) {
+		scan := scanner.ScanWithComments
+		if previous == '.' {
+			scan = scanner.ScanWithCommentsAfterDot
+		}
+		token, comment := scan()
+		if token == mysql.LEX_ERROR {
+			return sql
+		}
+		if token != mysql.COMMENT {
+			previous = token
+			continue
+		}
+		// The scanner distinguishes block comments from quoted literals and
+		// retains executable comments, whose contents can affect the view.
+		if scanner.CommentFlag || !strings.HasPrefix(comment, "/*") || strings.HasPrefix(comment, "/*!") {
+			continue
+		}
+		end := scanner.Pos
+		start := end - len(comment)
+		cleaned.WriteString(sql[copied:start])
+		if start > 0 && end < len(sql) && sql[start-1] > ' ' && sql[end] > ' ' {
+			cleaned.WriteByte(' ')
+		}
+		copied = end
+	}
+	if copied == 0 {
+		return sql
+	}
+	cleaned.WriteString(sql[copied:])
+	return cleaned.String()
 }
 
 // RewriteCountNotNullColToStarcount rewrites count(not_null_col) to starcount (ObjName + Obj) on node.AggList
