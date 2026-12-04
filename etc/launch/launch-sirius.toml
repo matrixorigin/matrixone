@@ -1,0 +1,14 @@
+# Local launch with embedded Sirius GPU execution enabled on the CN.
+# Requires a build with MO_SIRIUS=1 (see Sirius.md). Start from the repo root:
+#   ./mo-service -launch etc/launch/launch-sirius.toml
+logservices = [
+    "./etc/launch/log.toml",
+]
+
+tnservices = [
+    "./etc/launch/tn.toml"
+]
+
+cnservices = [
+    "./etc/launch/cn-sirius.toml"
+]
