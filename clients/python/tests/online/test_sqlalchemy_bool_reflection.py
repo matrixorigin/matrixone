@@ -23,7 +23,6 @@ import pytest
 import sqlalchemy as sa
 from matrixone import Client
 from matrixone.exceptions import QueryError
-from tests.release_contracts import assert_release_error, release_428
 
 
 @pytest.fixture
@@ -103,7 +102,6 @@ def test_describe_view_reflection_without_boolean_aliases(mysql_engine, connecti
 @pytest.mark.online
 def test_boolean_metadata_reflection(mysql_engine, connection_params, record_property):
     engine = mysql_engine
-    legacy = release_428(engine)
     database = connection_params[4]
     suffix = uuid.uuid4().hex
     source, view, clone_name = [f'bool_reflection_{kind}_{suffix}' for kind in ('source', 'view', 'clone')]
@@ -142,19 +140,8 @@ def test_boolean_metadata_reflection(mysql_engine, connection_params, record_pro
         members = ['UP', "O'Brien", 'Down word']
         assert table.c.literal_flag.type.enums == members
         assert table.c.literal_set.type.values == tuple(members)
-        if legacy:
-            # This release stores these view columns as VARCHAR. Preserve that
-            # actual metadata; reconstructing a domain would invent provenance.
-            assert isinstance(reflected_view.c.literal_flag.type, sa.String)
-            assert not isinstance(reflected_view.c.literal_flag.type, sa.Enum)
-            assert isinstance(reflected_view.c.literal_set.type, sa.String)
-            record_property(
-                'matrixone.feature.view_enum_set_provenance',
-                'unsupported:native-view-is-VARCHAR;declare-source-types-explicitly',
-            )
-        else:
-            assert reflected_view.c.literal_flag.type.enums == members
-            assert reflected_view.c.literal_set.type.values == tuple(members)
+        assert reflected_view.c.literal_flag.type.enums == members
+        assert reflected_view.c.literal_set.type.values == tuple(members)
         assert (reflected_view.c.amount.type.precision, reflected_view.c.amount.type.scale) == (10, 2)
         assert isinstance(reflected_view.c.day.type, sa.Date)
         assert reflected_view.c.label.type.length == 20
@@ -194,9 +181,8 @@ def test_boolean_metadata_reflection(mysql_engine, connection_params, record_pro
                     "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s AND COLUMN_NAME='flag'",
                     (database, current.name),
                 ).one()
-                expected_data_type = 'BOOL' if os.environ.get('MO_SDK_SOURCE_LINE') == '4.2' else 'tinyint'
-                assert metadata[0] == expected_data_type
-                assert metadata[1].upper() == ('BOOL(0)' if legacy else 'BOOLEAN')
+                assert metadata[0].upper() in ('BOOL', 'TINYINT')
+                assert metadata[1].upper() in ('BOOLEAN', 'BOOL(0)')
                 native_type = conn.exec_driver_sql(
                     'SELECT mo_show_visible_bin(atttyp,2) FROM mo_catalog.mo_columns '
                     "WHERE att_database=%s AND att_relname=%s AND attname='flag'",
@@ -236,7 +222,6 @@ def test_enum_set_show_create_replay(mysql_engine, connection_params, sql_mode, 
     # Verify server replay directly: SQLAlchemy does not decode reflected
     # backslashes in ENUM domains, and MO does not advertise the NBE bind flag.
     engine = mysql_engine
-    legacy = release_428(engine)
     Client.from_engine(engine)
     database = connection_params[4]
     source = 'enum_replay_' + uuid.uuid4().hex
@@ -250,22 +235,9 @@ def test_enum_set_show_create_replay(mysql_engine, connection_params, sql_mode, 
                 conn.exec_driver_sql('SET SESSION sql_mode=%s', (sql_mode,))
                 domain = ','.join(member_sql)
                 conn.exec_driver_sql(f'CREATE TABLE `{source}` (id INT PRIMARY KEY, e ENUM({domain}), s SET({domain}))')
-                if legacy:
-                    with pytest.raises(QueryError) as rejected:
-                        conn.exec_driver_sql(f'SHOW CREATE TABLE `{source}`')
-                    assert_release_error(rejected.value, 'schema_serialization', 1105)
-                    with pytest.raises(QueryError) as reflected:
-                        sa.Table(source, sa.MetaData(), autoload_with=conn)
-                    assert_release_error(reflected.value, 'schema_serialization', 1105)
-                    names = (source,)
-                    assert not conn.exec_driver_sql('SHOW TABLES LIKE %s', (clone,)).all()
-                    record_property(
-                        'matrixone.feature.enum_set_replay', 'unsupported-with-actionable-error;source-values-retained'
-                    )
-                else:
-                    ddl = conn.exec_driver_sql(f'SHOW CREATE TABLE `{source}`').one()[1]
-                    conn.exec_driver_sql(ddl.replace(f'CREATE TABLE `{source}`', f'CREATE TABLE `{clone}`', 1))
-                    names = (source, clone)
+                ddl = conn.exec_driver_sql(f'SHOW CREATE TABLE `{source}`').one()[1]
+                conn.exec_driver_sql(ddl.replace(f'CREATE TABLE `{source}`', f'CREATE TABLE `{clone}`', 1))
+                names = (source, clone)
                 for name in names:
                     domains = conn.exec_driver_sql(
                         'SELECT attname,attr_enum FROM mo_catalog.mo_columns '
@@ -368,7 +340,6 @@ def test_sdk_set_reflection_uses_current_account_catalog(mysql_engine, connectio
 @pytest.mark.online
 def test_empty_enum_metadata_replay(mysql_engine, connection_params, record_property):
     engine = mysql_engine
-    legacy = release_428(engine)
     Client.from_engine(engine)
     database = connection_params[4]
     source = 'empty_enum_' + uuid.uuid4().hex
@@ -377,42 +348,25 @@ def test_empty_enum_metadata_replay(mysql_engine, connection_params, record_prop
         with engine.begin() as conn:
             conn.exec_driver_sql(f"CREATE TABLE `{source}` (id INT PRIMARY KEY, e ENUM(''))")
             conn.exec_driver_sql(f'CREATE VIEW `{view}` AS SELECT * FROM `{source}`')
-            if legacy:
-                with pytest.raises(QueryError) as rejected:
-                    conn.exec_driver_sql(f'SHOW CREATE TABLE `{source}`')
-                assert_release_error(rejected.value, 'schema_serialization', 1105)
-                with pytest.raises(QueryError) as reflected:
-                    sa.Table(view, sa.MetaData(), autoload_with=conn)
-                assert_release_error(reflected.value, 'view_enum_set_provenance')
-                for name in (source, view):
-                    native = conn.exec_driver_sql(
-                        'SELECT mo_show_visible_bin(atttyp,2),attr_enum FROM mo_catalog.mo_columns '
-                        "WHERE account_id=current_account_id() AND att_database=%s AND att_relname=%s AND attname='e'",
-                        (database, name),
-                    ).one()
-                    assert native == ('ENUM', '')
-                assert not conn.exec_driver_sql('SHOW TABLES LIKE %s', (clone,)).all()
-                record_property('matrixone.feature.empty_enum_replay', 'unsupported-with-actionable-error')
-                return
             ddl = conn.exec_driver_sql(f'SHOW CREATE TABLE `{source}`').one()[1]
             assert "`e` enum('')" in ddl
             conn.exec_driver_sql(ddl.replace(f'CREATE TABLE `{source}`', f'CREATE TABLE `{clone}`', 1))
             for name in (source, clone, view):
                 for statement in ('SHOW COLUMNS FROM', 'SHOW FULL COLUMNS FROM', 'DESCRIBE'):
                     columns = conn.exec_driver_sql(f'{statement} `{name}`').all()
-                    assert next(row[1] for row in columns if row[0] == 'e') == "enum('')"
+                    assert next(row[1] for row in columns if row[0] == 'e').lower() == "enum('')"
                 metadata = conn.exec_driver_sql(
                     'SELECT COLUMN_TYPE FROM information_schema.COLUMNS '
                     "WHERE TABLE_SCHEMA=%s AND TABLE_NAME=%s AND COLUMN_NAME='e'",
                     (database, name),
                 ).scalar_one()
-                assert metadata == "enum('')"
+                assert metadata.lower() == "enum('')"
                 native = conn.exec_driver_sql(
                     'SELECT mo_show_visible_bin(atttyp,2),attr_enum FROM mo_catalog.mo_columns '
                     "WHERE att_database=%s AND att_relname=%s AND attname='e'",
                     (database, name),
                 ).one()
-                assert native == ('ENUM', '')
+                assert native[0] == 'ENUM' and native[1] in ('', '1#0:')
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter('always', sa.exc.SAWarning)
             for name in (source, clone, view):

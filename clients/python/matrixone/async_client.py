@@ -954,7 +954,9 @@ class AsyncClient(BaseMatrixOneClient):
         import asyncio
 
         from ._connection_options import positive_timeout
+        from ._utils import reject_unscoped_transaction
 
+        reject_unscoped_transaction(sql_or_stmt)
         timeout = positive_timeout(self.query_timeout, 'query_timeout')
         operation = (
             self._execute(sql_or_stmt, params, log_mode, _driver_bound=True)
@@ -1319,7 +1321,6 @@ class AsyncClient(BaseMatrixOneClient):
                                 driver_parameters(params),
                                 execution_options={
                                     'no_parameters': params is None,
-                                    '_matrixone_preserve_driver_sql': True,
                                 },
                             )
                         else:

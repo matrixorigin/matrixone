@@ -174,7 +174,7 @@ jobs:
         # current-source additionally proves complete native-feature positives.
         # Advance the pinned release and verified environment identity together.
         # See clients/python/docs/design/release-quality.md.
-        server: ['4.2.8', 'current-source']
+        server: ['4.2.9', 'current-source']
     environment: matrixone-sdk-${{ matrix.server }}
     defaults:
       run:
@@ -191,15 +191,13 @@ jobs:
       MO_PASSWORD: ${{ secrets.MATRIXONE_PASSWORD }}
       MO_DATABASE: ${{ vars.MATRIXONE_DATABASE }}
       MO_SDK_EXPECT_VERSION: ${{ vars.MO_SDK_EXPECT_VERSION }}
-      # Reuse this release environment for an explicitly qualified hotfix.
       # Matrix/environment count stays unchanged; the runner checks full identity.
-      MO_SDK_TARGET: ${{ matrix.server == 'current-source' && 'current-source' || vars.MO_SDK_EXPECT_VERSION || matrix.server }}
+      MO_SDK_TARGET: ${{ matrix.server }}
       MO_SDK_EXPECT_REVISION: ${{ vars.MO_SDK_EXPECT_REVISION }}
       MO_SDK_EXPORT_DIR: ${{ vars.MO_SDK_EXPORT_DIR }}
       MO_SDK_EXPORT_LOCAL_DIR: ${{ vars.MO_SDK_EXPORT_LOCAL_DIR }}
       MO_SDK_DISPOSABLE_SERVER: ${{ vars.MO_SDK_DISPOSABLE_SERVER }}
       MO_ANALYTICS_ONLINE: '1'
-      MO_SDK_SOURCE_LINE: ${{ matrix.server == '4.2.8' && '4.2' || 'main' }}
       MO_SDK_ONLINE: '1'
       MO_SECOND_CN_PORT: ${{ vars.MO_SECOND_CN_PORT }}
       MO_ANALYTICS_S3_ENDPOINT: ${{ vars.MO_ANALYTICS_S3_ENDPOINT }}

@@ -745,7 +745,7 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
     ['push', true, false], ['workflow_dispatch', false, false], ['workflow_dispatch', true, true],
   ]) assert.equal(runInNewContext(onlineExpression, { github: { event_name: event }, inputs: { online: enabled } }), expected);
   assert.match(sections.online, /^    environment: matrixone-sdk-\$\{\{ matrix\.server \}\}$/m);
-  assert.match(sections.online, /^        server: \['4\.2\.8', 'current-source'\]$/m);
+  assert.match(sections.online, /^        server: \['4\.2\.9', 'current-source'\]$/m);
   const databaseGuard = sections.online.match(/      - name: Validate extended-suite database configuration\n        run: \|\n([\s\S]*?)(?=^      -)/m)[1];
   for (const database of ['', 'sdk_contracts']) {
     const result = spawnSync('bash', ['-eu', '-c', databaseGuard], {
@@ -756,14 +756,7 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
   }
   assert.match(offline, /- name: Run required offline contracts without skips\n        run: python scripts\/run_contracts\.py --output offline-contracts/);
   assert.match(sections.online, /python scripts\/run_contracts\.py --server "\$MO_SDK_TARGET" --output online-contracts/);
-  const targetExpression = sections.online.match(/^      MO_SDK_TARGET: \$\{\{ (.*) \}\}$/m)[1];
-  for (const [server, version, expected] of [
-    ['4.2.8', '', '4.2.8'],
-    ['4.2.8', '4.2.8-hotfix-20261114', '4.2.8-hotfix-20261114'],
-    ['current-source', '4.2.8-hotfix-20261114', 'current-source'],
-  ]) assert.equal(runInNewContext(targetExpression, {
-    matrix: { server }, vars: { MO_SDK_EXPECT_VERSION: version },
-  }), expected);
+  assert.match(sections.online, /^      MO_SDK_TARGET: \$\{\{ matrix\.server \}\}$/m);
   assert.doesNotMatch(sections.online, /SDK_SERVER_TARGET:/);
   const contractRunner = readFileSync(join(__dirname, '../../clients/python/scripts/run_contracts.py'), 'utf8');
   const requiredSelection = contractRunner.match(/^FULL_SELECTION = \[([\s\S]*?)^\]/m);

@@ -432,13 +432,13 @@ def test_create_table_execution_diagnostics_redact_password(monkeypatch):
     ],
 )
 @pytest.mark.parametrize('failure', ['eof', 'timeout'])
-def test_release_tls_diagnostic_preserves_driver_error_and_closes_once(monkeypatch, banner, failure):
+def test_tls_failure_preserves_driver_error_and_closes_once(monkeypatch, banner, failure):
     error = (
         ssl.SSLEOFError(8, 'synthetic handshake EOF')
         if failure == 'eof'
         else socket.timeout('synthetic handshake timeout')
     )
-    _assert_tls_failure(monkeypatch, banner, error, diagnostic=True)
+    _assert_tls_failure(monkeypatch, banner, error, diagnostic=False)
 
 
 @pytest.mark.parametrize(

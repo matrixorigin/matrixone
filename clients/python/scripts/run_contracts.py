@@ -5,10 +5,8 @@ No credentials are written. Explicit server jobs fail on skips or wrong identity
 pytest's green status alone cannot certify an unconfigured integration target.
 """
 
-# Released servers are SDK compatibility targets. Require equivalent values or
-# an exact actionable SDK limitation with unchanged state/cleanup; a generic
-# native error is insufficient. Source builds separately retain full feature
-# positives. See docs/design/release-quality.md#maintaining-version-contracts.
+# Release qualification follows the common 4.2.9 baseline. Source builds are
+# tested separately; neither version numbers nor skips establish support.
 
 import argparse
 import hashlib
@@ -53,7 +51,7 @@ CORE_SELECTION = [
 def release_target(value):
     if value == 'current-source' or re.fullmatch(RELEASE_ID, value):
         return value
-    raise argparse.ArgumentTypeError('Expected an exact release (for example 4.1.6) or current-source')
+    raise argparse.ArgumentTypeError('Expected an exact release (for example 4.2.9) or current-source')
 
 
 def validate_server_identity(version, revision, expected_version, expected_revision=None):

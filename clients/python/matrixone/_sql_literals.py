@@ -175,9 +175,9 @@ def sql_literal(value):
     return "'%s'" % value.replace("'", "''")
 
 
-def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False, _portable_numeric_aliases=False):
+def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False):
     """Render data once; qmark-only builders retain raw SQL modulo expressions."""
-    if params is None and not _portable_numeric_aliases:
+    if params is None:
         return sql
     render_parameters = params is not None
     named = isinstance(params, dict)
@@ -275,10 +275,6 @@ def substitute_parameters(sql, params, *, sql_mode='', qmark_only=False, _portab
             if number:
                 output.append(number.group())
                 i = number.end()
-                if _portable_numeric_aliases and _DOLLAR_TAG.match(sql, i):
-                    # Released scanners join adjacent numeric/dollar tokens.
-                    # Whitespace keeps the same numeric value and string alias.
-                    output.append(' ')
                 continue
         # Consume identifiers as tokens, so name$tag$ never starts a string.
         word = _WORD.match(sql, i)

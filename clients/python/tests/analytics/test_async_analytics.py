@@ -7,7 +7,6 @@ import os
 from decimal import Decimal
 
 import pytest
-from tests.release_contracts import assert_release_error, release_428
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
 from test_adversarial import hard_client, trial  # noqa: F401
@@ -302,17 +301,6 @@ async def test_stage_release_status_alternative_is_explicit_and_usable(trial, as
     url = 'file://' + str(trial.directory) + '/'
     owned = False
     try:
-        if release_428(trial.client):
-            with pytest.raises(QueryError) as rejected:
-                await resolve(client.stage.create(name, url, enable=False))
-            assert_release_error(rejected.value, 'stage_create_disabled')
-            assert not trial.client.execute(
-                'SELECT stage_name FROM mo_catalog.mo_stages WHERE stage_name=?', (name,)
-            ).rows
-            record_property(
-                'matrixone.feature.stage_create_disabled',
-                'unsupported-with-actionable-error;explicit-alter-alternative',
-            )
         created = await resolve(client.stage.create(name, url, enable=True))
         owned = True
         assert created.status in ('in_use', 'enabled')
@@ -355,22 +343,6 @@ async def test_stage_literal_catalog_and_file_consumers(trial, async_client, kin
     owned = False
     nested = False
     try:
-        if release_428(trial.client):
-            with pytest.raises(QueryError) as rejected:
-                await resolve(
-                    client.stage.create(
-                        name, url, credentials={'AWS_SECRET_KEY': credential}, comment=comment, enable=False
-                    )
-                )
-            assert_release_error(rejected.value, 'stage_literals')
-            assert not trial.client.execute(
-                'SELECT stage_name FROM mo_catalog.mo_stages WHERE stage_name=?', (canonical,)
-            ).rows
-            assert trial.client.execute('SELECT 42').scalar() == 42
-            record_property(
-                'matrixone.feature.stage_literal_catalog_and_file_consumers', 'unsupported-with-actionable-error'
-            )
-            return
         try:
             await resolve(
                 client.stage.create(

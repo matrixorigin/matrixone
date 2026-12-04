@@ -18,6 +18,8 @@ MatrixOne SQLAlchemy dialect support.
 
 import sqlalchemy
 from sqlalchemy import event
+import re
+
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.dialects.mysql.base import (
     MySQLDDLCompiler,
@@ -191,10 +193,6 @@ class MatrixOneDialect(MySQLDialect):
     def get_columns(self, connection, table_name, schema=None, **kw):
         """Get column information including vector types."""
         columns = super().get_columns(connection, table_name, schema, **kw)
-        from .._release_compat import restore_set_members
-
-        columns = restore_set_members(connection, columns, table_name, schema)
-
         # Process vector columns (case-insensitive)
         for column in columns:
             if isinstance(column["type"], str):
@@ -207,23 +205,23 @@ class MatrixOneDialect(MySQLDialect):
         return columns
 
     def _describe_table(self, connection, table, charset=None, full_name=None):
-        from .._release_compat import normalize_described_columns
-
+        # MatrixOne DESCRIBE uses DATE(0) and may place widths after UNSIGNED;
+        # SQLAlchemy's MySQL reflection parser expects DATE and width first.
         rows = super()._describe_table(connection, table, charset=charset, full_name=full_name)
-        return normalize_described_columns(connection, rows)
-
-    def _show_create_table(self, connection, table, charset=None, full_name=None):
-        from .._release_compat import classify_release_error
-
-        try:
-            return super()._show_create_table(connection, table, charset=charset, full_name=full_name)
-        except sqlalchemy.exc.DBAPIError as error:
-            # MySQL reflection intentionally skips handle_error listeners.
-            # Keep the same release diagnostic at that driver-owned boundary.
-            classified = classify_release_error(connection, error.statement, error.orig, error)
-            if classified is not None:
-                raise classified from error
-            raise
+        normalized = []
+        for row in rows:
+            spelling = row[1]
+            if not any(quote in spelling for quote in ("'", '"', '`')):
+                spelling = spelling.lower()
+                spelling = re.sub(
+                    r'^(tinyint|smallint|mediumint|int|integer|bigint) unsigned(\([0-9]+\))$',
+                    r'\1\2 unsigned',
+                    spelling,
+                )
+            if spelling == 'date(0)':
+                spelling = 'date'
+            normalized.append(tuple(row[:1]) + (spelling,) + tuple(row[2:]))
+        return normalized
 
     def _create_vector_type(self, precision: str, type_str: str):
         """Create appropriate vector type from string."""
@@ -424,9 +422,6 @@ def _prepare_compiler_statement(connection, statement, multiparams, params, exec
 
 
 def _install_compiler_contract(engine):
-    from .._release_compat import install_release_compatibility
-
-    install_release_compatibility(engine)
     # OptionEngine inherits its base engine's listeners. contains() avoids duplicate
     # registration on an exact engine; duplicate inherited calls are harmless.
     if not event.contains(engine, 'before_execute', _prepare_compiler_statement):

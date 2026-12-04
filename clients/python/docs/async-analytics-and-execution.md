@@ -172,8 +172,7 @@ Input is consumed once and writes are never retried. Async probing uses the
 existing bounded upload and cleanup owners, aborts acquired connections on
 failure/cancellation, and rejects stale checkouts after reconnect. Explicit
 unsupported/disabled overrides still reject before staging or SQL. Caller
-overrides are assertions, not SDK certification. MatrixOne 4.2.8 rejects native
-Arrow LOAD; its SDK uploads use this checked Parquet path.
+overrides are assertions, not SDK certification.
 
 If a probe's connection close remains blocked after an error or cancellation,
 the upload keeps its existing admission until that close actually finishes.

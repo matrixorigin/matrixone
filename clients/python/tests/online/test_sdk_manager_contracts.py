@@ -11,7 +11,6 @@ from pathlib import Path
 from decimal import Decimal
 
 import pytest
-from tests.release_contracts import assert_release_error, release_428
 import sqlalchemy as sa
 
 from matrixone import Client, SnapshotLevel
@@ -40,20 +39,10 @@ async def test_empty_database_branch_delete_native_contract(client, async_client
     try:
         client.execute(f'DATA BRANCH CREATE DATABASE {native} FROM {source}')
         await resolve(c.branch.create_database_branch(managed, source))
-        if release_428(client):
-            with pytest.raises(QueryError) as rejected:
-                client.execute(str(delete_database_branch(native)))
-            assert_release_error(rejected.value, 'branch_database_identity', 20101)
-            with pytest.raises(BranchError) as rejected:
-                await resolve(c.branch.delete_database_branch(managed))
-            assert_release_error(rejected.value, 'branch_database_identity', 20101)
-            expected = 1
-            record_property('matrixone.feature.empty_database_branch_delete', 'unsupported-with-actionable-error')
-        else:
-            client.execute(str(delete_database_branch(native)))
-            await resolve(c.branch.delete_database_branch(managed))
-            expected = 0
-            record_property('matrixone.feature.empty_database_branch_delete', 'supported')
+        client.execute(str(delete_database_branch(native)))
+        await resolve(c.branch.delete_database_branch(managed))
+        expected = 0
+        record_property('matrixone.feature.empty_database_branch_delete', 'supported')
         for target in (native, managed):
             assert (
                 client.execute(
@@ -344,17 +333,6 @@ async def test_fulltext_embedded_backtick_column(client, async_client, kind, rec
     client.execute(f'CREATE TABLE {table}(id BIGINT PRIMARY KEY, `tick``col` TEXT)')
     try:
         client.execute(f"INSERT INTO {table} VALUES (1, 'alpha beta'), (2, 'gamma')")
-        if release_428(client):
-            with pytest.raises(QueryError) as rejected:
-                await resolve(c.execute(f'CREATE FULLTEXT INDEX ft_idx ON {table} (`tick``col`)'))
-            assert_release_error(rejected.value, 'fulltext_identifiers')
-            assert client.execute(f'SELECT id, `tick``col` FROM {table} ORDER BY id').rows == [
-                (1, 'alpha beta'),
-                (2, 'gamma'),
-            ]
-            assert not [row for row in client.execute(f'SHOW INDEX FROM {table}').rows if row[2] == 'ft_idx']
-            record_property('matrixone.feature.fulltext_embedded_backtick', 'unsupported-with-actionable-error')
-            return
         client.execute(f'CREATE FULLTEXT INDEX ft_idx ON {table} (`tick``col`)')
         predicate = boolean_match('tick`col').must('alpha').compile()
         assert (await resolve(c.execute(f'SELECT id FROM {table} WHERE {predicate}'))).rows == [(1,)]
@@ -379,40 +357,9 @@ async def test_async_fulltext_special_identifiers_catch_up(client, record_proper
     key, body, title = ('`key``id`', '`tick``col`', '`order`')
     record_property(
         'matrixone.feature.async_fulltext_quoted_identifiers',
-        'unsupported-with-actionable-error' if release_428(client) else 'supported',
+        'supported',
     )
     try:
-        if release_428(client):
-            for ddl, feature, target in [
-                (
-                    f'CREATE TABLE {table} ({key} BIGINT PRIMARY KEY, {body} TEXT, '
-                    f'{title} TEXT, FULLTEXT ft_idx ({body}, {title}) ASYNC)',
-                    'fulltext_identifiers',
-                    table,
-                ),
-                (
-                    f'CREATE TABLE {parser_table} (id BIGINT PRIMARY KEY, body TEXT, '
-                    'FULLTEXT ft_idx(body) WITH PARSER gojieba ASYNC)',
-                    'async_fulltext_parser',
-                    parser_table,
-                ),
-            ]:
-                with pytest.raises(QueryError) as rejected:
-                    client.execute(ddl)
-                assert_release_error(rejected.value, feature)
-                assert not client.execute('SHOW TABLES LIKE ?', (target,)).rows
-                record_property('matrixone.feature.' + feature, 'unsupported-with-actionable-error')
-            # Explicitly exercise the documented alternative, retaining the
-            # original Chinese parser data without claiming ASYNC support.
-            client.execute(
-                f'CREATE TABLE {parser_table} (id BIGINT PRIMARY KEY, async INT, body TEXT, '
-                'FULLTEXT async(body) WITH PARSER gojieba)'
-            )
-            client.execute(f"INSERT INTO {parser_table} VALUES (1, 7, '苹果香蕉')")
-            assert client.execute(
-                f"SELECT id, async FROM {parser_table} WHERE MATCH(body) AGAINST('苹果香蕉')"
-            ).rows == [(1, 7)]
-            return
         client.execute(
             f'CREATE TABLE {table} ({key} BIGINT PRIMARY KEY, {body} TEXT, '
             f'{title} TEXT, FULLTEXT ft_idx ({body}, {title}) ASYNC)'
@@ -601,3 +548,68 @@ async def test_disposable_restore_account_to_another_account(client, async_clien
         finally:
             for account in (destination, source):
                 client.execute('DROP ACCOUNT IF EXISTS ' + account)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_session_stage_load_and_export_share_transaction(client, async_client, kind):
+    import csv
+
+    stage_name, table = name('tx_stage_'), name('tx_table_')
+    file_name, output_name = name('tx_rows_') + '.csv', name('tx_out_') + '.csv'
+    local = Path(os.environ['MO_SDK_EXPORT_LOCAL_DIR'])
+    source, output = local / file_name, local / output_name
+    server_dir = os.environ['MO_SDK_EXPORT_DIR'].rstrip('/')
+
+    class Rollback(Exception):
+        pass
+
+    async def exercise(session):
+        stage = await resolve(session.stage.get(stage_name))
+        await resolve(stage.load_csv(file_name, table))
+        await resolve(stage.export_to_csv(output_name, f'SELECT id FROM {table} ORDER BY id'))
+        with output.open(newline='') as stream:
+            assert [int(row[0]) for row in csv.reader(stream) if row and row[0] != 'id'] == [1, 2]
+        raise Rollback()
+
+    try:
+        source.write_text('2,uncommitted\n')
+        client.execute(f'CREATE TABLE {table}(id INT PRIMARY KEY, name VARCHAR(32))')
+        client.stage.create(stage_name, 'file://' + server_dir + '/')
+        client.execute(f"INSERT INTO {table} VALUES(1,'committed')")
+        with pytest.raises(Rollback):
+            if kind == 'sync':
+                with client.session() as session:
+                    await exercise(session)
+            else:
+                async with async_client.session() as session:
+                    await exercise(session)
+        assert client.execute(f'SELECT id FROM {table}').rows == [(1,)]
+        assert client.execute('SELECT 42').scalar() == 42
+    finally:
+        client.stage.drop(stage_name, if_exists=True)
+        client.execute('DROP TABLE IF EXISTS ' + table)
+        source.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['sync', 'async'])
+async def test_mapped_load_targets_its_schema(client, async_client, kind, server):
+    database, table, file_name = name('load_schema_'), name('load_table_'), name('load_file_') + '.csv'
+    source = Path(os.environ['MO_SDK_EXPORT_LOCAL_DIR']) / file_name
+    server_path = os.environ['MO_SDK_EXPORT_DIR'].rstrip('/') + '/' + file_name
+    source.write_text('17\n')
+    c = client if kind == 'sync' else async_client
+    try:
+        client.execute('CREATE DATABASE ' + database)
+        client.execute(f'CREATE TABLE {database}.{table}(id INT)')
+        client.execute(f'CREATE TABLE {table}(id INT)')
+        mapped = sa.Table(table, sa.MetaData(), sa.Column('id', sa.Integer), schema=database)
+        await resolve(c.load_data.from_file(server_path, mapped))
+        assert client.execute(f'SELECT id FROM {database}.{table}').rows == [(17,)]
+        assert client.execute(f'SELECT id FROM {table}').rows == []
+    finally:
+        client.execute('DROP TABLE IF EXISTS ' + table)
+        client.execute('DROP DATABASE IF EXISTS ' + database)
+        source.unlink(missing_ok=True)

@@ -1352,6 +1352,9 @@ class Client(BaseMatrixOneClient):
         if not self._engine:
             raise ConnectionError("Not connected to database")
 
+        from ._utils import reject_unscoped_transaction
+
+        reject_unscoped_transaction(sql_or_stmt)
         _validate_log_mode(log_mode)
 
         import time
@@ -1448,7 +1451,6 @@ class Client(BaseMatrixOneClient):
                                 driver_parameters(params),
                                 execution_options={
                                     'no_parameters': params is None,
-                                    '_matrixone_preserve_driver_sql': True,
                                 },
                             )
                         else:
@@ -2921,7 +2923,7 @@ class Session(SQLAlchemySession):
             return self.connection().exec_driver_sql(
                 sql,
                 driver_parameters(params),
-                execution_options={'no_parameters': params is None, '_matrixone_preserve_driver_sql': True},
+                execution_options={'no_parameters': params is None},
             )
         except Exception as error:
             from .client import _classify_db_error

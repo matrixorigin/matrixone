@@ -19,22 +19,6 @@ Stages enable:
 * ✅ **Transaction support** - atomic stage operations with ``session()``
 * ✅ **Security** - store credentials separately from queries
 
-Released-server compatibility
------------------------------
-
-On official MatrixOne 4.2.8, the SDK reports an actionable ``QueryError`` before
-Stage creation when names/catalog values contain apostrophes, or when
-``enable=False`` is requested. The server cannot safely persist those quoted
-values and ignores the disabled-create option. Values and options are never
-removed silently.
-
-Ordinary Stage names and values remain supported. If an initially enabled Stage
-is acceptable, explicitly create it with ``enable=True`` and then call
-``client.stage.alter(name, enable=False)``. This is a two-step choice, not atomic
-disabled creation. Percent-encode URI path characters where appropriate;
-quoted credentials/comments and atomic disabled creation require a fixed
-server release. See the `compatibility map <design/release-quality.md>`_.
-
 Creating Stages with Simple Interfaces (Recommended)
 -----------------------------------------------------
 
@@ -222,9 +206,8 @@ name ``part/name``, while ``literal%252F`` means ``literal%2F``. Existing
 form and an empty name remains invalid. Catalog, Stage status and file-access
 checks still apply.
 
-Stage convenience load/export methods construct the URI automatically. The
-server must support the path form: published 4.2.8 does not, so a 4.2 release
-containing the Stage URI backport is required. Credential keys/values cannot
+Stage convenience load/export methods construct the URI automatically and retain
+the originating client or Session execution context. Credential keys/values cannot
 contain commas, keys cannot contain equals signs, and duplicate keys after case
 folding reject before mutation.
 
