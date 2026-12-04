@@ -66,6 +66,7 @@ type viewRegenerationContext struct {
 	CompilerContext
 	defaultDatabase      string
 	rootSQL              string
+	parserSQLMode        string
 	lowerCaseTableNames  int64
 	powerNullOnNonFinite bool
 }
@@ -246,6 +247,7 @@ func parsePersistedViewDefinition(
 		CompilerContext:      ctx,
 		defaultDatabase:      viewData.DefaultDatabase,
 		rootSQL:              viewData.Stmt,
+		parserSQLMode:        parserSQLMode,
 		lowerCaseTableNames:  lowerCaseTableNames,
 		powerNullOnNonFinite: viewData.PowerNullOnNonFinite,
 	}
