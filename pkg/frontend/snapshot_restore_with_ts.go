@@ -678,6 +678,9 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
+	if err = recordRestoredBranchHistory(ctx, bh, restoreAccount, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+		return err
+	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 

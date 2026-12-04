@@ -252,7 +252,7 @@ func TestInstallDataBranchCloneContextRestoresRequestContext(t *testing.T) {
 
 func TestBranchQuotaUsageSQLUsesTargetOwnerAndExcludesRootRebuilds(t *testing.T) {
 	require.Equal(t,
-		"select count(*) from mo_catalog.mo_branch_metadata b join mo_catalog.mo_tables t on b.table_id = t.rel_id where t.account_id = 7 and b.table_deleted = false and b.level not in ('alter', 'truncate')",
+		"select count(*) from mo_catalog.mo_branch_metadata b join mo_catalog.mo_tables t on b.table_id = t.rel_id where t.account_id = 7 and b.table_deleted = false and b.level not in ('alter', 'truncate') and b.level not like 'restore:%' and b.level not like 'alter:restore:%' and b.level not like 'truncate:restore:%'",
 		branchQuotaUsageSQL(7),
 	)
 }

@@ -1,3 +1,6 @@
+create database pick_independent;
+create table pick_independent.old_fail(k int primary key,v int);
+create table pick_independent.old_skip(k int primary key,v int);
 create database pick_restored;
 use pick_restored;
 begin;
@@ -9,10 +12,13 @@ delete from dst where k=2;
 create table plain(k int primary key,v int);
 insert into plain values(2,20);
 commit;
+data branch create table pick_independent.linked from root;
+delete from pick_independent.linked where k=2;
 create snapshot pick_restore_state for database pick_restored;
 drop database pick_restored;
 restore database pick_restored {snapshot=pick_restore_state};
 use pick_restored;
+create table ordinary_clone clone src;
 alter table src modify column v int, algorithm=copy;
 create table fresh_fail(k int primary key,v int);
 create table fresh_skip(k int primary key,v int);
@@ -53,6 +59,28 @@ not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavai
 select k,v from dst order by k;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10
+data branch pick src into pick_independent.old_fail between snapshot pick_restore_lo and pick_restore_hi;
+select k,v from pick_independent.old_fail order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  52  𝄀
+3  ¦  80
+data branch pick src into pick_independent.old_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from pick_independent.old_skip order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  52  𝄀
+3  ¦  80
+data branch pick src into pick_independent.linked between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from pick_independent.linked order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+data branch pick src into ordinary_clone between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from ordinary_clone order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10  𝄀
+2  ¦  20  𝄀
+3  ¦  80
 data branch pick src into fresh_fail between snapshot pick_restore_lo and pick_restore_hi;
 select k,v from fresh_fail order by k;
 ➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
@@ -92,3 +120,4 @@ drop snapshot pick_restore_hi;
 drop snapshot pick_restore_lo;
 drop snapshot pick_restore_state;
 drop database pick_restored;
+drop database pick_independent;

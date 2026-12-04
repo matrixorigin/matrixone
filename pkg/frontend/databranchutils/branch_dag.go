@@ -29,6 +29,7 @@ type dagNode struct {
 	TableID  uint64
 	CloneTS  int64
 	ParentID uint64
+	Level    string
 	// LineageOnly marks physical rebuilds (COPY ALTER and TRUNCATE)
 	// that preserve one logical branch rather than creating a new fork.
 	LineageOnly bool
@@ -67,6 +68,7 @@ func NewDAG(rows []DataBranchMetadata) *DataBranchDAG {
 
 		node1.CloneTS = row.CloneTS
 		node1.ParentID = row.PTableID
+		node1.Level = row.Level
 		node1.LineageOnly = row.LineageOnly
 		node1.ClearsRows = row.ClearsRows
 
@@ -166,34 +168,18 @@ func (d *DataBranchDAG) RebuildChain(tableID uint64) []uint64 {
 	return ids
 }
 
-// RebuildGenerations returns the known physical generations of each supplied
-// table, including rebuilds newer than the supplied ID. It never crosses a
-// logical fork.
-func (d *DataBranchDAG) RebuildGenerations(tableIDs []uint64) [][]uint64 {
-	children := make(map[uint64][]uint64)
-	for _, node := range d.nodes {
-		if node.LineageOnly && node.Parent != nil {
-			children[node.ParentID] = append(children[node.ParentID], node.TableID)
-		}
+// RestoreOrigin reports the provenance at the current root. A restore
+// record carries no parent edge, so it never becomes a common ancestor of
+// tables whose shared history is unavailable.
+func (d *DataBranchDAG) RestoreOrigin(tableID uint64) (uint64, bool) {
+	node := d.nodes[tableID]
+	if node == nil {
+		return 0, false
 	}
-	byRoot := make(map[uint64][]uint64)
-	groups := make([][]uint64, 0, len(tableIDs))
-	for _, id := range tableIDs {
-		root := id
-		for node := d.nodes[id]; node != nil && node.LineageOnly && node.Parent != nil; node = node.Parent {
-			root = node.ParentID
-		}
-		generations, ok := byRoot[root]
-		if !ok {
-			generations = []uint64{root}
-			for i := 0; i < len(generations); i++ {
-				generations = append(generations, children[generations[i]]...)
-			}
-			byRoot[root] = generations
-		}
-		groups = append(groups, generations)
+	for node.Parent != nil {
+		node = node.Parent
 	}
-	return groups
+	return restoreLineageOrigin(node.Level)
 }
 
 func (d *DataBranchDAG) HasParent(tableID uint64) bool {

@@ -1,4 +1,7 @@
 -- @testcase: Bounded PICK after restoring disconnected branch history
+create database pick_independent;
+create table pick_independent.old_fail(k int primary key,v int);
+create table pick_independent.old_skip(k int primary key,v int);
 create database pick_restored;
 use pick_restored;
 begin;
@@ -10,10 +13,13 @@ delete from dst where k=2;
 create table plain(k int primary key,v int);
 insert into plain values(2,20);
 commit;
+data branch create table pick_independent.linked from root;
+delete from pick_independent.linked where k=2;
 create snapshot pick_restore_state for database pick_restored;
 drop database pick_restored;
 restore database pick_restored {snapshot=pick_restore_state};
 use pick_restored;
+create table ordinary_clone clone src;
 -- Create the independent targets between two physical generations of src.
 alter table src modify column v int, algorithm=copy;
 create table fresh_fail(k int primary key,v int);
@@ -47,6 +53,15 @@ select k,v from dst order by k;
 -- @regex("branch history unavailable after restore", true)
 data branch pick src into dst between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
 select k,v from dst order by k;
+data branch pick src into pick_independent.old_fail between snapshot pick_restore_lo and pick_restore_hi;
+select k,v from pick_independent.old_fail order by k;
+data branch pick src into pick_independent.old_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from pick_independent.old_skip order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into pick_independent.linked between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from pick_independent.linked order by k;
+data branch pick src into ordinary_clone between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from ordinary_clone order by k;
 data branch pick src into fresh_fail between snapshot pick_restore_lo and pick_restore_hi;
 select k,v from fresh_fail order by k;
 data branch pick src into fresh_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
@@ -67,3 +82,4 @@ drop snapshot pick_restore_hi;
 drop snapshot pick_restore_lo;
 drop snapshot pick_restore_state;
 drop database pick_restored;
+drop database pick_independent;

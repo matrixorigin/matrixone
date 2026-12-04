@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
@@ -84,15 +83,6 @@ func TestScalarAlterCopyCertificateRequiresCompleteMatchingPlan(t *testing.T) {
 		q.TableDef.Cols[0].Typ.AutoIncr, q.CopyTableDef.Cols[0].Typ.AutoIncr = allocator, allocator
 		require.True(t, scalarAlterCopyPlan(q, q.TableDef))
 	}
-}
-
-func TestScalarAlterCopyAllowsRestoreProvenance(t *testing.T) {
-	q := scalarAlterCopyTestPlan()
-	q.TableDef.FeatureFlag = features.BranchRestoreFlags
-	q.CopyTableDef.FeatureFlag = features.BranchRestoreFlags
-	require.True(t, scalarAlterCopyPlan(q, q.TableDef))
-	q.TableDef.FeatureFlag |= features.Partitioned
-	require.False(t, scalarAlterCopyPlan(q, q.TableDef))
 }
 
 func TestScalarAlterCopyCreateAuthorityBeforeDisabledLocks(t *testing.T) {

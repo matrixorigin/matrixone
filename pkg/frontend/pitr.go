@@ -1011,6 +1011,9 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = publishRestoredBranchHistory(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	if err = lockRestoreLineageOwnerLifecycle(ctx, bh, stmt.Level); err != nil {
@@ -1073,7 +1076,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		if err = preflightIcebergAccountRestore(ctx, bh, ts, uint32(accountRecord.accountId), targetAccount, targetExists); err != nil {
 			return stats, err
 		}
-		if ctx, err = withRestoreBranchHistory(ctx, ses, bh, ts); err != nil {
+		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
 		}
 
@@ -1153,7 +1156,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, moerr.NewInternalErrorf(ctx, "account `%s` does not exists at timestamp: %v", tenantInfo.GetTenant(), nanoTimeFormat(ts))
 	}
 	if restoreLevel == tree.RESTORELEVELCLUSTER {
-		if ctx, err = withRestoreBranchHistory(ctx, ses, bh, ts); err != nil {
+		if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 			return stats, err
 		}
 		ctx = context.WithValue(ctx, tree.CloneLevelCtxKey{}, tree.RestoreCloneLevelCluster)
@@ -1177,7 +1180,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			return stats, err
 		}
 	}
-	if ctx, err = withRestoreBranchHistory(ctx, ses, bh, ts); err != nil {
+	if ctx, err = withRestoreBranchHistory(ctx, bh, ts); err != nil {
 		return stats, err
 	}
 	if restoreLevel == tree.RESTORELEVELACCOUNT {
@@ -1751,6 +1754,13 @@ func reCreateTableWithPitr(
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	if err = recordRestoredBranchHistory(ctx, bh, accountID, accountID, tblInfo.dbName, tblInfo.tblName); err != nil {
+		return err
+	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 

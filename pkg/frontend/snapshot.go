@@ -937,6 +937,9 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	defer func() {
+		if err == nil {
+			err = publishRestoredBranchHistory(ctx, bh)
+		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	// Whole-catalog restore can replace the lineage-owner catalogs. Cross the
@@ -984,7 +987,7 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 			return stats, err
 		}
 	}
-	if ctx, err = withRestoreBranchHistory(ctx, ses, bh, snapshot.ts); err != nil {
+	if ctx, err = withRestoreBranchHistory(ctx, bh, snapshot.ts); err != nil {
 		return stats, err
 	}
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
@@ -1266,7 +1269,7 @@ func lockRestoreLineageOwnerLifecycle(
 	level tree.RestoreLevel,
 ) error {
 	if !restoreReplacesLineageOwnerCatalogs(level) {
-		return nil
+		return lockDataBranchLineageOwnerLifecycle(ctx, bh)
 	}
 	// The feature-registry relation owns the SNAPSHOT lifecycle row below and
 	// is itself copied during cluster/system-account restore. Acquire its
@@ -2326,6 +2329,9 @@ func recreateTable(
 			return
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
+	}
+	if err = recordRestoredBranchHistory(ctx, bh, curAccountId, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }

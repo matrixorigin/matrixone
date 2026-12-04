@@ -68,7 +68,7 @@ func (e *lineageLifecycleCommitSQLExecutor) ExecTxn(
 	panic("unexpected transaction creation")
 }
 
-func TestLockRestoreLineageOwnerLifecycleCoversWholeCatalogRestore(t *testing.T) {
+func TestLockRestoreLineageOwnerLifecycle(t *testing.T) {
 	ctx := defines.AttachAccountId(context.Background(), 42)
 	featureRegistrySQL := catalog.FeatureRegistryCatalogGateSQL
 	gateSQL := databranchutils.LineageOwnerLifecycleLockSQL()
@@ -95,7 +95,7 @@ func TestLockRestoreLineageOwnerLifecycleCoversWholeCatalogRestore(t *testing.T)
 			bh := &lineagePublicationLockExec{}
 			bh.init()
 			require.NoError(t, lockRestoreLineageOwnerLifecycle(ctx, bh, level))
-			require.Empty(t, bh.executedSQLs)
+			require.Equal(t, []string{gateSQL}, bh.executedSQLs)
 		})
 	}
 

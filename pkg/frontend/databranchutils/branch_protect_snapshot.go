@@ -15,6 +15,8 @@
 package databranchutils
 
 import (
+	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +38,7 @@ const BranchSnapshotKind = "branch"
 const (
 	AlterLineageLevel    = "alter"
 	TruncateLineageLevel = "truncate"
+	restoreLineagePrefix = "restore:"
 )
 
 func IsAlterLineageLevel(level string) bool {
@@ -68,10 +71,43 @@ func nextRebuildLineageLevel(level, parentLevel string) string {
 	return level + ":" + parentLevel
 }
 
+// RestoreLineageLevel records the original logical root on a parentless
+// restore generation. Zero means the original root could not be proved.
+func RestoreLineageLevel(origin uint64) string {
+	return restoreLineagePrefix + strconv.FormatUint(origin, 10)
+}
+
+func restoreLineageOrigin(level string) (uint64, bool) {
+	if IsRebuildLineageLevel(level) {
+		_, level, _ = strings.Cut(level, ":")
+	}
+	value, found := strings.CutPrefix(level, restoreLineagePrefix)
+	if !found {
+		return 0, false
+	}
+	origin, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, true
+	}
+	return origin, true
+}
+
+func IsRestoreLineageLevel(level string) bool {
+	_, ok := restoreLineageOrigin(level)
+	return ok
+}
+
+// NonRestoreLineageSQL filters both restore roots and their physical rebuilds
+// from existing branch quota and deletion checks.
+func NonRestoreLineageSQL(column string) string {
+	return fmt.Sprintf("%s not like 'restore:%%' and %s not like 'alter:restore:%%' and %s not like 'truncate:restore:%%'",
+		column, column, column)
+}
+
 // IsLiveBranchLevel reports whether an undeleted metadata row owns a
 // logical branch. A suffixed rebuild inherits its previous branch's level.
 func IsLiveBranchLevel(level string) bool {
-	return level != AlterLineageLevel && level != TruncateLineageLevel
+	return level != AlterLineageLevel && level != TruncateLineageLevel && !IsRestoreLineageLevel(level)
 }
 
 // BranchSnapshotSnamePrefix is the sname prefix used by branch-owned snapshot
@@ -397,6 +433,14 @@ func ComputeAlterLineageCompactionPlan(
 		component, logicalOwner := dag.connectedComponent(start, visited)
 
 		if logicalOwner {
+			continue
+		}
+		// Restore roots carry evidence for PICK across rebuilds even when
+		// the component has no live DATA BRANCH child.
+		if slices.ContainsFunc(component, func(id uint64) bool {
+			meta, ok := dag.Info[id]
+			return ok && !meta.Deleted && IsRestoreLineageLevel(meta.Level)
+		}) {
 			continue
 		}
 		componentNodeIDs := make(map[uint64]struct{}, len(component))
