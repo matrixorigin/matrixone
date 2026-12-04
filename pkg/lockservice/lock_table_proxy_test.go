@@ -1102,6 +1102,36 @@ func TestHandoffReplacementKeepsOriginalTableInstance(t *testing.T) {
 	})
 }
 
+func TestProxySharedHandoffAllowsAnotherReader(t *testing.T) {
+	const table = uint64(18)
+	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {
+		ctx := t.Context()
+		owner, client := ss[0], ss[1]
+		client.cfg.EnableRemoteLocalProxy = true
+		rows := [][]byte{{1}}
+		leader, follower, reader := newTestTxnID(1), newTestTxnID(2), newTestTxnID(3)
+		shared := newTestRowSharedOptions()
+		shared.Policy = pb.WaitPolicy_FastFail
+		_, err := owner.Lock(ctx, table, rows, reader, shared)
+		require.NoError(t, err)
+		require.NoError(t, owner.Unlock(ctx, reader, timestamp.Timestamp{}))
+
+		_, err = client.Lock(ctx, table, rows, leader, shared)
+		require.NoError(t, err)
+		_, err = client.Lock(ctx, table, rows, follower, shared)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, client.Unlock(ctx, follower, timestamp.Timestamp{})) }()
+		exclusive := shared.WithMode(pb.LockMode_Exclusive)
+		_, err = client.Lock(ctx, table, rows, leader, exclusive)
+		require.NoError(t, err)
+		require.NoError(t, client.Unlock(ctx, leader, timestamp.Timestamp{}))
+
+		_, err = owner.Lock(ctx, table, rows, reader, shared)
+		require.NoError(t, err, "the surviving transaction acquired a shared lock")
+		require.NoError(t, owner.Unlock(ctx, reader, timestamp.Timestamp{}))
+	})
+}
+
 func TestProxyExactRowsUseOwnerThroughUnlock(t *testing.T) {
 	const table = uint64(17)
 	runLockServiceTests(t, []string{"owner", "client"}, func(_ *lockTableAllocator, ss []*service) {

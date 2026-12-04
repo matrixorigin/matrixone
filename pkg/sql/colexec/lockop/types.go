@@ -52,6 +52,7 @@ type FetchLockRowsFunc func(
 type LockOptions struct {
 	requireExactRows         bool
 	maxCountPerLock          int
+	lockWaitDeadline         int64
 	mode                     lock.LockMode
 	sharding                 lock.Sharding
 	group                    uint32

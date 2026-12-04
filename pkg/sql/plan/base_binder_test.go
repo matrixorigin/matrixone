@@ -194,6 +194,16 @@ func (c *sqlUdfMockCompilerContext) ResolveUdf(name string, _ []*plan.Expr) (*fu
 			Body:     "select n_regionkey from nation where n_nationkey = $1",
 			Language: string(tree.SQL),
 		}, nil
+	case "f_upper_select":
+		return &function.Udf{
+			Body:     "SELECT $1 + 1",
+			Language: string(tree.SQL),
+		}, nil
+	case "f_upper_select_string":
+		return &function.Udf{
+			Body:     "$1 = 'SELECT'",
+			Language: string(tree.SQL),
+		}, nil
 	case "f_keep_second":
 		return &function.Udf{Body: "$2", Language: string(tree.SQL)}, nil
 	case "f_ansi_quotes":
@@ -389,6 +399,8 @@ func TestBindSQLUDFArgumentMarkersFollowLexerSemantics(t *testing.T) {
 		{name: "ANSI composite mode identifier", query: "select f_ansi(2)"},
 		{name: "executable comment", query: "select f_executable_comment(2)"},
 		{name: "slash line comment", query: "select f_slash_comment(2)"},
+		{name: "uppercase select", query: "select f_upper_select(2)"},
+		{name: "uppercase select string expression", query: "select f_upper_select_string('SELECT')"},
 	}
 
 	for _, test := range tests {
