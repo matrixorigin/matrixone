@@ -79,9 +79,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to load data")
-        from .load_data import LoadDataManager
-
-        return LoadDataManager(self._client).read_csv_stage(self.name, filepath, table, **kwargs)
+        return self._client.load_data.read_csv_stage(self.name, filepath, table, **kwargs)
 
     def load_tsv(self, filepath: str, table: Any, **kwargs) -> Any:
         """
@@ -97,9 +95,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to load data")
-        from .load_data import LoadDataManager
-
-        return LoadDataManager(self._client).read_csv_stage(self.name, filepath, table, sep='\t', **kwargs)
+        return self._client.load_data.read_csv_stage(self.name, filepath, table, sep='\t', **kwargs)
 
     def load_json(self, filepath: str, table: Any, **kwargs) -> Any:
         """
@@ -115,9 +111,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to load data")
-        from .load_data import LoadDataManager
-
-        return LoadDataManager(self._client).read_json_stage(self.name, filepath, table, **kwargs)
+        return self._client.load_data.read_json_stage(self.name, filepath, table, **kwargs)
 
     def load_parquet(self, filepath: str, table: Any, **kwargs) -> Any:
         """
@@ -133,9 +127,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to load data")
-        from .load_data import LoadDataManager
-
-        return LoadDataManager(self._client).read_parquet_stage(self.name, filepath, table, **kwargs)
+        return self._client.load_data.read_parquet_stage(self.name, filepath, table, **kwargs)
 
     def load_files(self, file_mappings: Dict[str, Any], **kwargs) -> Dict[str, Any]:
         """
@@ -174,11 +166,9 @@ class Stage:
                     results[filepath] = self.load_parquet(filepath, table_model, **kwargs)
                 else:
                     # Fallback to generic file loading
-                    from .load_data import LoadDataManager
-
                     from ._utils import stage_file_uri
 
-                    results[filepath] = LoadDataManager(self._client).from_file(
+                    results[filepath] = self._client.load_data.from_file(
                         stage_file_uri(self.name, filepath), table_model, **kwargs
                     )
             except Exception as e:
@@ -208,9 +198,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to export data")
-        from .export import ExportManager
-
-        return ExportManager(self._client).to_csv_stage(self.name, filename, query, **kwargs)
+        return self._client.export.to_csv_stage(self.name, filename, query, **kwargs)
 
     def export_to_jsonl(self, filename: str, query: Any, **kwargs) -> Any:
         """
@@ -230,9 +218,7 @@ class Stage:
         """
         if self._client is None:
             raise ValueError("Stage object must be associated with a client to export data")
-        from .export import ExportManager
-
-        return ExportManager(self._client).to_jsonl_stage(self.name, filename, query, **kwargs)
+        return self._client.export.to_jsonl_stage(self.name, filename, query, **kwargs)
 
 
 class BaseStageManager:
@@ -351,15 +337,6 @@ class BaseStageManager:
             f"FROM mo_catalog.mo_stages WHERE stage_name = LOWER({literal})"
         )
 
-    def _row_to_stage(self, row: tuple) -> Stage:
-        """Convert database row to Stage object"""
-        return Stage(
-            name=row[0],
-            url=row[1],
-            status=row[2] if len(row) > 2 else None,
-            comment=row[3] if len(row) > 3 else None,
-        )
-
     def _prepare_create(
         self,
         name: str,
@@ -383,7 +360,7 @@ class BaseStageManager:
             status='enabled' if enable else 'disabled',
             comment=comment,
             created_time=datetime.now(),
-            _client=self.client,
+            _client=self._get_executor(),
         )
         return sql, stage
 
@@ -446,7 +423,7 @@ class BaseStageManager:
             status=row[2] if len(row) > 2 else None,
             comment=row[3] if len(row) > 3 else None,
             created_time=row[4] if len(row) > 4 else None,
-            _client=self.client,
+            _client=self._get_executor(),
         )
 
     def _process_list_result(self, rows) -> List[Stage]:
@@ -461,7 +438,7 @@ class BaseStageManager:
                 status=row[2] if len(row) > 2 else None,
                 comment=row[3] if len(row) > 3 else None,
                 created_time=row[4] if len(row) > 4 else None,
-                _client=self.client,
+                _client=self._get_executor(),
             )
             stages.append(stage)
         return stages
@@ -823,7 +800,7 @@ class StageManager(BaseStageManager):
         sql = "SHOW STAGES"
 
         if like_pattern:
-            sql += f" LIKE '{like_pattern}'"
+            sql += ' LIKE ' + sql_literal(like_pattern)
 
         result = self._get_executor().execute(sql)
 
@@ -837,7 +814,7 @@ class StageManager(BaseStageManager):
                 status=row[2] if len(row) > 2 else None,
                 comment=row[3] if len(row) > 3 else None,
                 created_time=row[4] if len(row) > 4 else None,
-                _client=self.client,
+                _client=self._get_executor(),
             )
             stages.append(stage)
 
@@ -1277,7 +1254,7 @@ class AsyncStageManager(BaseStageManager):
         """Show stages with optional pattern matching (async)"""
         sql = "SHOW STAGES"
         if like_pattern:
-            sql += f" LIKE '{like_pattern}'"
+            sql += ' LIKE ' + sql_literal(like_pattern)
 
         result = await self._get_executor().execute(sql)
 
@@ -1292,7 +1269,7 @@ class AsyncStageManager(BaseStageManager):
                 status=row[2] if len(row) > 2 else None,
                 comment=row[3] if len(row) > 3 else None,
                 created_time=row[4] if len(row) > 4 else None,
-                _client=self.client,
+                _client=self._get_executor(),
             )
             stages.append(stage)
         return stages
