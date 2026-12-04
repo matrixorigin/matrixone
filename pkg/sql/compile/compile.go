@@ -9377,6 +9377,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9387,9 +9389,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
