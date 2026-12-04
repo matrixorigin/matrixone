@@ -16,11 +16,63 @@ package fulltext2
 
 import (
 	"bytes"
+	"encoding/binary"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDecodeBlockPositionsVarintParity(t *testing.T) {
+	// Include zero gaps, both fast-path limits, a noncanonical two-byte zero,
+	// signed accumulation wrap, and the longest valid unsigned varint.
+	var valid []byte
+	for _, v := range []uint64{8, 0, 127, 128, 16383, 16384, math.MaxInt32, math.MaxUint64} {
+		valid = binary.AppendUvarint(valid, v)
+	}
+	valid = append(valid, 0x80, 0, 0, 2, 1, 2)
+
+	out := [][]int32{{99, 99}, {99}, {99, 99}, {99}}
+	check := func(input []byte) {
+		data := input
+		want := make([][]int32, len(out))
+		for doc := range want {
+			want[doc] = []int32{}
+			pc, n := binary.Uvarint(data)
+			if n <= 0 {
+				continue
+			}
+			data = data[n:]
+			var prev int32
+			for range min(pc, uint64(len(data))) {
+				gap, n := binary.Uvarint(data)
+				if n <= 0 {
+					break
+				}
+				data = data[n:]
+				prev += int32(gap)
+				want[doc] = append(want[doc], prev)
+			}
+		}
+		decodeBlockPositions(input, out)
+		require.Equal(t, want, out, "input %x", input)
+	}
+	for _, input := range [][]byte{
+		valid,
+		{2, 1, 0x80},    // truncated gap
+		{6, 0x80, 1, 5}, // count exceeds remaining bytes
+		append([]byte{1}, bytes.Repeat([]byte{0xff}, 11)...), // overflowing gap
+		bytes.Repeat([]byte{0xff}, 11),                       // overflowing count
+		nil,
+	} {
+		check(input)
+	}
+	// Exercise all truncation boundaries of the mixed-width block.
+	for n := range valid {
+		check(valid[:n])
+	}
+}
 
 // buildSegment assembles a build-side segment directly (as the build sink will).
 func buildSegment(pkType int32, pks []any, docLen []int32, terms map[string]*termPostings) *Segment {
