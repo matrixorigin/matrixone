@@ -820,48 +820,38 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 	ranking := *top
 	counts := make([]int, workers)
 	var next atomic.Int64
-	var wg sync.WaitGroup
-	var once sync.Once
-	var panicked any
-	for i := range counts {
-		wg.Go(func() {
-			defer func() {
-				if r := recover(); r != nil {
-					once.Do(func() { panicked = r })
-				}
-			}()
-			local := ranking
-			batch := make([]exactPhraseCandidate, 0, batchSize)
-			floor := math.Inf(-1)
-			offer := func(hit exactPhraseCandidate) {
-				// Once the heap is full its floor can only rise. A worker's
-				// last observed floor remains safe across later merges.
-				if hit.rawFactor <= floor {
-					return
-				}
-				batch = append(batch, hit)
-				if len(batch) == batchSize {
-					floor = merge(batch)
-					batch = batch[:0]
-				}
-			}
-			for {
-				si := int(next.Add(1) - 1)
-				if si >= nseg {
-					break
-				}
-				idx.collectExactPhraseSegment(&local, si, slots, filter, offer)
-			}
-			if len(batch) != 0 {
-				merge(batch)
-			}
-			counts[i] = local.df
-		})
+	workerIDs := make([]int, workers)
+	for i := range workerIDs {
+		workerIDs[i] = i
 	}
-	wg.Wait()
-	if panicked != nil {
-		panic(panicked)
-	}
+	fanOut(workerIDs, workers, func(i int) {
+		local := ranking
+		batch := make([]exactPhraseCandidate, 0, batchSize)
+		floor := math.Inf(-1)
+		offer := func(hit exactPhraseCandidate) {
+			// Once the heap is full its floor can only rise. A worker's
+			// last observed floor remains safe across later merges.
+			if hit.rawFactor <= floor {
+				return
+			}
+			batch = append(batch, hit)
+			if len(batch) == batchSize {
+				floor = merge(batch)
+				batch = batch[:0]
+			}
+		}
+		for {
+			si := int(next.Add(1) - 1)
+			if si >= nseg {
+				break
+			}
+			idx.collectExactPhraseSegment(&local, si, slots, filter, offer)
+		}
+		if len(batch) != 0 {
+			merge(batch)
+		}
+		counts[i] = local.df
+	})
 
 	for _, df := range counts {
 		top.df += df
