@@ -247,11 +247,18 @@ func computeAlterLineageCompactionPlan(
 		}
 		component, logicalOwner := dag.connectedComponent(start, visited)
 
-		if logicalOwner || len(historicalBranches) != 0 && slices.ContainsFunc(component, func(id uint64) bool {
+		if logicalOwner {
+			continue
+		}
+		var liveAncestors map[uint64]struct{}
+		if len(historicalBranches) != 0 && slices.ContainsFunc(component, func(id uint64) bool {
 			_, retained := historicalBranches[id]
 			return retained
 		}) {
-			continue
+			// Restore can reconstruct the snapshot branch's own historical
+			// ancestors. The paths from the current tables to their old
+			// generations must survive for comparisons with a restored branch.
+			liveAncestors = dag.liveGenerationAncestors(component)
 		}
 		componentNodeIDs := make(map[uint64]struct{}, len(component))
 		componentEdges := make([]HistoricalLineageEdge, 0, len(component))
@@ -270,6 +277,9 @@ func computeAlterLineageCompactionPlan(
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
 			if !ok || !IsAlterLineageLevel(meta.Level) {
+				continue
+			}
+			if _, needed := liveAncestors[tableID]; needed {
 				continue
 			}
 			edge, ok := edges[tableID]
@@ -349,8 +359,8 @@ func CompleteAlterLineageCompactionPlan(
 	if len(plan.TableIDs) == 0 || len(retiredBranches) == 0 {
 		return plan, nil
 	}
-	// A snapshot from which a logical branch can be restored owns the same
-	// component as a live branch. Its fork may predate the user snapshot.
+	// Find retired branch generations that a user snapshot can restore.
+	// Their links to current tables can predate the user snapshot.
 	historicalBranches := make(map[uint64]struct{})
 	for _, source := range sources {
 		if _, retired := retiredBranches[source.ObjectID]; retired && source.UserSnapshot && source.Level == "table" {
@@ -398,6 +408,23 @@ func LineageSnapshotAccountsSQL(accounts []string, branchOwners ...uint32) strin
 		scope = "(" + scope + ")"
 	}
 	return "select account_id from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
+}
+
+func (d BranchReclaimDag) liveGenerationAncestors(component []uint64) map[uint64]struct{} {
+	ancestors := make(map[uint64]struct{})
+	for _, id := range component {
+		node, ok := d.Info[id]
+		if !ok || node.Deleted {
+			continue
+		}
+		for ancestor := id; ancestor != 0; ancestor = d.Info[ancestor].ParentTableID {
+			if _, visited := ancestors[ancestor]; visited {
+				break
+			}
+			ancestors[ancestor] = struct{}{}
+		}
+	}
+	return ancestors
 }
 
 func (d BranchReclaimDag) connectedComponent(
