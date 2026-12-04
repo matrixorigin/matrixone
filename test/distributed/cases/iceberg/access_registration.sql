@@ -35,6 +35,26 @@ select external_principal, account_id = {{access_account_id}} as correct_account
 from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}} order by external_principal;
 -- @session
 
+-- A tenant accountadmin cannot manage cluster access, even for its own catalog.
+-- @session:id=2&user=dist_iceberg_access:admin:accountadmin&password=111
+call iceberg_register_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}},role_id={{access_role_id}},user_id=0,external_principal=cluster-admin,endpoint=s3.example.com,region=us-east-1,bucket=mo-iceberg');
+call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
+-- @session
+
+-- Check both registrations from the separate tenant connection after the denials.
+-- @session:id=1&user=dist_iceberg_access:admin:accountadmin&password=111
+select scope_type, account_id = if(scope_type = 'cluster', 0, {{access_account_id}}) as correct_account,
+       allowed_catalog_uri, allowed_endpoint, allowed_region, allowed_bucket, policy_state,
+       created_by = if(scope_type = 'cluster', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator, version
+from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}} order by scope_type;
+select external_principal, account_id = {{access_account_id}} as correct_account,
+       mo_role_id = {{access_role_id}} as correct_role,
+       mo_user_id = if(external_principal = 'cluster-admin', 0, {{access_admin_id}}) as correct_user,
+       created_by = if(external_principal = 'cluster-admin', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator,
+       scope_json, version
+from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}} order by external_principal;
+-- @session
+
 -- @ignore:2,3
 call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
 -- @session:id=1&user=dist_iceberg_access:admin:accountadmin&password=111
