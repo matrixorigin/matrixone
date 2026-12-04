@@ -1617,12 +1617,20 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inheritedEnum, &invalidEnumLiteral)
 				if err != nil && invalidEnumLiteral && (stmt.IfNotExists || isPrepareStmt) {
 					// CREATE IF NOT EXISTS may be a no-op, and a prepared CREATE
-					// decides whether to create the table on each execution. Retain
-					// the original binding while deferring this new validation error.
+					// decides whether to create the table on each execution. The
+					// execution gate rejects this default before creating the table,
+					// so use an inert placeholder instead of binding it a second time.
 					if createTable.InvalidEnumDefaultColumn == "" {
 						createTable.InvalidEnumDefaultColumn = colNameOrigin
 					}
-					defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), false, nil)
+					placeholder := makePlan2NullConstExprWithType()
+					placeholder.Typ = colType
+					defaultValue = &plan.Default{
+						NullAbility:  getColumnNullAbility(def),
+						Expr:         placeholder,
+						OriginString: "NULL",
+					}
+					err = nil
 				}
 				if err != nil {
 					return err

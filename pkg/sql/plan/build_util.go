@@ -442,11 +442,15 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		}, nil
 	}
 	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
+	var enumLiteralDefault, ordinalLiteral bool
+	if typ.Id == int32(types.T_enum) && validateEnumLiteral && !isExpressionDefault {
+		enumLiteralDefault, ordinalLiteral = enumDefaultLiteral(semanticExpr)
+	}
 
 	binderType := typ
-	if typ.Id == int32(types.T_enum) && validateEnumLiteral && !isExpressionDefault {
-		// Keep the literal's own type: a numeric ENUM default is validated as
-		// text and then stored as an ordinal, not converted to a label first.
+	if enumLiteralDefault {
+		// Keep the literal's own type so bare integer defaults retain their
+		// ordinal semantics and string defaults are validated as member names.
 		binderType = plan.Type{}
 	}
 	var planExpr *plan.Expr
@@ -484,8 +488,8 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 
 	var defaultExpr *plan.Expr
 	var normalizedEnumDefault string
-	if typ.Id == int32(types.T_enum) && validateEnumLiteral && !isExpressionDefault && rule.IsConstant(planExpr, false) {
-		defaultExpr, normalizedEnumDefault, err = buildEnumLiteralDefault(proc, planExpr, typ, colNameOrigin, decimalText)
+	if enumLiteralDefault && rule.IsConstant(planExpr, false) {
+		defaultExpr, normalizedEnumDefault, err = buildEnumLiteralDefault(proc, planExpr, typ, colNameOrigin, decimalText, ordinalLiteral)
 		if err != nil && invalidEnumLiteral != nil && moerr.IsMoErrCode(err, moerr.ErrInvalidDefault) {
 			*invalidEnumLiteral = true
 		}
@@ -513,6 +517,26 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		Expr:         newExpr,
 		OriginString: originSQL,
 	}, nil
+}
+
+// enumDefaultLiteral distinguishes literal signs from numeric expressions.
+// Expressions keep the existing default binder, even if they are constant.
+func enumDefaultLiteral(expr tree.Expr) (literal, ordinal bool) {
+	signed := false
+	for {
+		unary, ok := expr.(*tree.UnaryExpr)
+		if !ok || (unary.Op != tree.UNARY_PLUS && unary.Op != tree.UNARY_MINUS) {
+			break
+		}
+		signed = true
+		expr = unary.Expr
+	}
+	num, ok := expr.(*tree.NumVal)
+	if !ok {
+		return false, false
+	}
+	ordinal = num.ValType == tree.P_int64 || num.ValType == tree.P_uint64
+	return !signed || ordinal || num.ValType == tree.P_float64 || num.ValType == tree.P_decimal, ordinal
 }
 
 // enumDecimalLiteral returns the text MySQL uses to compare a decimal literal
@@ -561,9 +585,9 @@ func enumDecimalLiteral(expr tree.Expr) (string, bool) {
 	return result, true
 }
 
-// buildEnumLiteralDefault validates the literal's textual member name first,
-// then its assignment: a numeric literal selects an ordinal, not that member.
-func buildEnumLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Type, colName, decimalText string) (*plan.Expr, string, error) {
+// buildEnumLiteralDefault preserves bare integer ordinal defaults. Strings and
+// other numeric literals must match a member before assignment is evaluated.
+func buildEnumLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Type, colName, decimalText string, ordinalLiteral bool) (*plan.Expr, string, error) {
 	if isNullExpr(expr) {
 		bound, err := makePlan2AssignmentCastExpr(proc.Ctx, expr, typ)
 		return bound, "", err
@@ -581,7 +605,7 @@ func buildEnumLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Ty
 		if lookup.LookupName(decimalText) == 0 {
 			return nil, "", moerr.NewErrInvalidDefault(proc.Ctx, colName)
 		}
-	} else {
+	} else if !ordinalLiteral {
 		textExpr := expr
 		if textExpr.Typ.Id == int32(types.T_bool) {
 			textExpr, err = appendCastBeforeExpr(proc.Ctx, textExpr, plan.Type{Id: int32(types.T_int64)})
