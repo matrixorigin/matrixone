@@ -15,10 +15,15 @@
 package disttae
 
 import (
+	"context"
+	"time"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	queryclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 )
 
 // The record deliberately does not retain a Transaction. An unresolved
@@ -73,8 +78,8 @@ func (txn *Transaction) releaseRemoteCoordinatorReceipts(count int) error {
 	return nil
 }
 
-// Coordinator receipts are retained while the transaction exists. Once it
-// ends, a missing receipt is unknown rather than evidence of non-adoption.
+// After the transaction ends, unacknowledged rejections still own their
+// coordinator receipt slots. The retry worker releases those slots on ACK.
 func (txn *Transaction) releaseRemoteCoordinatorRecordsLocked() error {
 	if len(txn.remoteWorkspaceRecords) == 0 {
 		return nil
@@ -86,9 +91,13 @@ func (txn *Transaction) releaseRemoteCoordinatorRecordsLocked() error {
 		return moerr.NewInvalidStateNoCtx("remote workspace receipt accounting underflow")
 	}
 	for id := range txn.remoteWorkspaceRecords {
+		if _, pending := q.remoteRejections[id]; pending {
+			q.remoteRejections[id] = true
+			continue
+		}
 		delete(q.remoteCoordinatorDecisions, id)
+		q.remoteCoordinatorReceipts--
 	}
-	q.remoteCoordinatorReceipts -= len(txn.remoteWorkspaceRecords)
 	q.mu.Unlock()
 	txn.remoteWorkspaceRecords = nil
 	return nil
@@ -97,7 +106,7 @@ func (txn *Transaction) releaseRemoteCoordinatorRecordsLocked() error {
 // retainRejectedRemoteRecordsLocked fences only names for which this CN has
 // no existing owner or queued cleanup. All other failures remain unknown.
 // The caller already reserved one coordinator receipt slot for each ID.
-func (txn *Transaction) retainRejectedRemoteRecordsLocked(ids []ioutil.RemoteWorkspaceHandoffID, target remoteWorkspaceRecordTarget) int {
+func (txn *Transaction) retainRejectedRemoteRecordsLocked(scope ioutil.RemoteWorkspaceHandoffScope, ids []ioutil.RemoteWorkspaceHandoffID, target remoteWorkspaceRecordTarget) int {
 	if txn.isCCPRTxn || txn.isCloneTxn.Load() {
 		return 0 // shared source ownership cannot be disproved here
 	}
@@ -107,7 +116,7 @@ func (txn *Transaction) retainRejectedRemoteRecordsLocked(ids []ioutil.RemoteWor
 	if txn.engine.workspaceGCClosed.Load() {
 		return 0
 	}
-	kept := 0
+	var names []string
 	for _, id := range ids {
 		name := id.ObjectName
 		if _, ok := q.ownedNames[name]; ok {
@@ -137,33 +146,116 @@ func (txn *Transaction) retainRejectedRemoteRecordsLocked(ids []ioutil.RemoteWor
 		txn.remoteWorkspaceRecords[id] = remoteWorkspaceRecordReceipt{target: target, decision: ioutil.RemoteWorkspaceHandoffRejected}
 		q.remoteCoordinatorDecisions[id] = ioutil.RemoteWorkspaceHandoffRejected
 		q.noteRemoteRejectedNameLocked(name)
-		kept++
+		if q.remoteRejections == nil {
+			q.remoteRejections = make(map[ioutil.RemoteWorkspaceHandoffID]bool)
+		}
+		q.remoteRejections[id] = false
+		names = append(names, name)
 	}
-	return kept
+	for batchNames := names; len(batchNames) > 0; {
+		n := min(len(batchNames), ioutil.RemoteWorkspaceHandoffDecisionBatchLimit)
+		q.remoteRejectionBatches = append(q.remoteRejectionBatches, remoteWorkspaceRejectionBatch{scope: scope, names: batchNames[:n:n]})
+		batchNames = batchNames[n:]
+	}
+	if len(names) > 0 {
+		q.wakeRemoteWorkspaceRejections()
+	}
+	return len(names)
+}
+
+type remoteWorkspaceRejectionBatch struct {
+	scope ioutil.RemoteWorkspaceHandoffScope
+	names []string
+}
+
+func (q *unpublishedPendingQueue) wakeRemoteWorkspaceRejections() {
+	select {
+	case q.remoteRejectionWake <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) runRemoteWorkspaceRejections(ctx context.Context, client queryclient.QueryClient) {
+	retry := time.NewTicker(time.Second)
+	defer retry.Stop()
+	for ctx.Err() == nil && !e.workspaceGCClosed.Load() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-e.unpublishedPending.remoteRejectionWake:
+		case <-retry.C:
+		}
+		if ctx.Err() == nil && !e.workspaceGCClosed.Load() {
+			e.settleNextRemoteWorkspaceRejection(ctx, client)
+		}
+	}
+}
+
+// A single engine worker rotates failed batches and acknowledges successful
+// objects independently. An unresponsive producer consumes at most one
+// bounded RPC per attempt and never drops the coordinator's exact decision.
+func (e *Engine) settleNextRemoteWorkspaceRejection(ctx context.Context, client queryclient.QueryClient) {
+	q := &e.unpublishedPending
+	q.mu.Lock()
+	if len(q.remoteRejectionBatches) == 0 {
+		q.mu.Unlock()
+		return
+	}
+	pending := q.remoteRejectionBatches[0]
+	q.remoteRejectionBatches[0] = remoteWorkspaceRejectionBatch{}
+	q.remoteRejectionBatches = q.remoteRejectionBatches[1:]
+	q.mu.Unlock()
+
+	acks, err := colexec.SendWorkspaceHandoffRejections(ctx, e.service, client, pending.scope, pending.names)
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err == nil {
+		names := pending.names
+		pending.names = names[:0]
+		for i, name := range names {
+			if acks[i] == 0 {
+				pending.names = append(pending.names, name)
+				continue
+			}
+			id := pending.scope.Object(name)
+			if q.remoteRejections[id] {
+				delete(q.remoteCoordinatorDecisions, id)
+				q.remoteCoordinatorReceipts--
+			}
+			delete(q.remoteRejections, id)
+		}
+		clear(names[len(pending.names):])
+	}
+	if len(pending.names) > 0 {
+		q.remoteRejectionBatches = append(q.remoteRejectionBatches, pending)
+	} else if len(q.remoteRejectionBatches) > 0 {
+		q.wakeRemoteWorkspaceRejections()
+	}
 }
 
 // selectRemoteWorkspaceRecordsLocked runs under the transaction mutex before
 // any entry is published. Retained identities make a repeated delivery a
 // no-op, including after the original statement has rolled back.
-func (txn *Transaction) selectRemoteWorkspaceRecordsLocked(typ int, bat *batch.Batch, target remoteWorkspaceRecordTarget) ([]int64, []ioutil.RemoteWorkspaceHandoffID, bool, error) {
+func (txn *Transaction) selectRemoteWorkspaceRecordsLocked(typ int, bat *batch.Batch, target remoteWorkspaceRecordTarget) ([]int64, []ioutil.RemoteWorkspaceHandoffID, ioutil.RemoteWorkspaceHandoffScope, error) {
 	if bat == nil {
-		return nil, nil, false, nil
+		return nil, nil, ioutil.RemoteWorkspaceHandoffScope{}, nil
 	}
 	scope, present, err := ioutil.ParseRemoteWorkspaceHandoffScope(bat.ExtraBuf)
 	if err != nil || !present {
-		return nil, nil, present, err
+		return nil, nil, scope, err
 	}
 	if txn.op == nil || scope.TxnID != string(txn.op.Txn().ID) {
-		return nil, nil, true, moerr.NewInvalidStateNoCtx("workspace record has a mismatched remote owner")
+		return nil, nil, scope, moerr.NewInvalidStateNoCtx("workspace record has a mismatched remote owner")
 	}
 	column := 1
 	if typ == DELETE {
 		column = 0
 	} else if typ != INSERT {
-		return nil, nil, true, moerr.NewInvalidInputNoCtx("unsupported remote workspace record type")
+		return nil, nil, scope, moerr.NewInvalidInputNoCtx("unsupported remote workspace record type")
 	}
 	if column >= len(bat.Vecs) || bat.Vecs[column] == nil || (typ == DELETE && bat.Vecs[column].Length() != bat.RowCount()) || (typ == INSERT && (len(bat.Vecs) != 2 || bat.Vecs[0] == nil || bat.Vecs[0].Length() != bat.RowCount())) {
-		return nil, nil, true, moerr.NewInvalidInputNoCtx("invalid remote workspace object batch")
+		return nil, nil, scope, moerr.NewInvalidInputNoCtx("invalid remote workspace object batch")
 	}
 	count := bat.Vecs[column].Length()
 	keep := make([]int64, 0, count)
@@ -176,12 +268,12 @@ func (txn *Transaction) selectRemoteWorkspaceRecordsLocked(typ int, bat *batch.B
 	for i := 0; i < count; i++ {
 		raw := bat.Vecs[column].GetBytesAt(i)
 		if len(raw) != objectio.ObjectStatsLen {
-			return nil, nil, true, moerr.NewInvalidInputNoCtx("invalid remote workspace object statistics")
+			return nil, nil, scope, moerr.NewInvalidInputNoCtx("invalid remote workspace object statistics")
 		}
 		stats := objectio.ObjectStats(raw)
 		id := scope.Object(stats.ObjectName().String())
 		if _, ok := seen[id]; ok {
-			return nil, nil, true, moerr.NewInvalidInputNoCtx("duplicate object in remote workspace batch")
+			return nil, nil, scope, moerr.NewInvalidInputNoCtx("duplicate object in remote workspace batch")
 		}
 		seen[id] = struct{}{}
 		if objects != nil {
@@ -189,10 +281,10 @@ func (txn *Transaction) selectRemoteWorkspaceRecordsLocked(typ int, bat *batch.B
 		}
 		if previous, ok := txn.remoteWorkspaceRecords[id]; ok {
 			if previous.target != target {
-				return nil, nil, true, moerr.NewInvalidStateNoCtx("remote workspace object was recorded for another target")
+				return nil, nil, scope, moerr.NewInvalidStateNoCtx("remote workspace object was recorded for another target")
 			}
 			if previous.decision == ioutil.RemoteWorkspaceHandoffRejected {
-				return nil, nil, true, moerr.NewInvalidStateNoCtx("remote workspace object was previously rejected")
+				return nil, nil, scope, moerr.NewInvalidStateNoCtx("remote workspace object was previously rejected")
 			}
 			continue
 		}
@@ -203,18 +295,18 @@ func (txn *Transaction) selectRemoteWorkspaceRecordsLocked(typ int, bat *batch.B
 		for i := 0; i < bat.RowCount(); i++ {
 			raw := bat.Vecs[0].GetBytesAt(i)
 			if len(raw) != objectio.BlockInfoSize {
-				return nil, nil, true, moerr.NewInvalidInputNoCtx("invalid remote workspace block metadata")
+				return nil, nil, scope, moerr.NewInvalidInputNoCtx("invalid remote workspace block metadata")
 			}
 			block := objectio.DecodeBlockInfo(raw)
 			if _, ok := objects[objectio.ObjectNameShort(*block.BlockID.Object())]; !ok {
-				return nil, nil, true, moerr.NewInvalidInputNoCtx("remote workspace block has no matching object")
+				return nil, nil, scope, moerr.NewInvalidInputNoCtx("remote workspace block has no matching object")
 			}
 		}
 	}
 	if len(txn.remoteWorkspaceRecords)+len(ids) > unpublishedPendingAdmissionLimit {
-		return nil, nil, true, moerr.NewInternalErrorNoCtx("remote workspace receipt limit reached")
+		return nil, nil, scope, moerr.NewInternalErrorNoCtx("remote workspace receipt limit reached")
 	}
-	return keep, ids, true, nil
+	return keep, ids, scope, nil
 }
 
 // INSERT metadata has one row per block in column zero and one row per object

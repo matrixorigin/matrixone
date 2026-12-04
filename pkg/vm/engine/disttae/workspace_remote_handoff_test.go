@@ -72,10 +72,20 @@ func (l handoffEngineLock) GetConfig() lockservice.Config {
 	return lockservice.Config{ServiceID: l.sid}
 }
 
-type handoffDecisionProvider struct{ engine *Engine }
+type handoffEngineRetryQueryClient struct {
+	handoffEngineQueryClient
+	attempts int
+}
 
-func (p handoffDecisionProvider) WorkspaceHandoffDecision(id ioutil.RemoteWorkspaceHandoffID) (ioutil.RemoteWorkspaceHandoffDecision, error) {
-	return p.engine.QueryCoordinatorWorkspaceHandoff(id)
+func (c *handoffEngineRetryQueryClient) SendMessage(ctx context.Context, addr string, req *query.Request) (*query.Response, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	c.attempts++
+	if c.attempts == 1 {
+		return nil, errors.New("injected producer transport failure")
+	}
+	return c.handoffEngineQueryClient.SendMessage(ctx, addr, req)
 }
 
 func newRemoteWorkspaceHandoffForTest(t *testing.T) (*Transaction, ioutil.RemoteWorkspaceHandoffID, *workspaceCleanupFS) {
@@ -280,9 +290,9 @@ func TestRemoteWorkspaceHandoffMixedRedeliveryPreservesObjectBlocks(t *testing.T
 	require.Error(t, err, "an unrelated block must not be silently discarded")
 	bat.Vecs[0].Shrink([]int64{0, 1, 2}, false)
 	bat.SetRowCount(3)
-	keep, ids, present, err := txn.selectRemoteWorkspaceRecordsLocked(INSERT, bat, target)
+	keep, ids, gotScope, err := txn.selectRemoteWorkspaceRecordsLocked(INSERT, bat, target)
 	require.NoError(t, err)
-	require.True(t, present)
+	require.Equal(t, scope, gotScope)
 	require.Equal(t, []int64{1}, keep)
 	require.Equal(t, []ioutil.RemoteWorkspaceHandoffID{scope.Object(second.String())}, ids)
 	require.NoError(t, shrinkRemoteWorkspaceMetadata(INSERT, bat, keep))
@@ -399,10 +409,11 @@ func TestRemoteWorkspaceHandoffSharedSourceRefusalStaysUnknown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn := newTransactionWithActivePKTableForTest(t, "v")
-			id := ioutil.RemoteWorkspaceHandoffID{Version: 1, TxnID: string(txn.op.Txn().ID), ExecutionID: [16]byte{1}, FragmentID: [16]byte{2}, ObjectName: "shared-object"}
+			scope := ioutil.RemoteWorkspaceHandoffScope{Version: 1, TxnID: string(txn.op.Txn().ID), ExecutionID: [16]byte{1}, FragmentID: [16]byte{2}, ProducerCN: "remote-cn"}
+			id := scope.Object("shared-object")
 			tc.setup(txn, id.ObjectName)
 			require.NoError(t, txn.reserveRemoteCoordinatorReceipts(1))
-			require.Zero(t, txn.retainRejectedRemoteRecordsLocked([]ioutil.RemoteWorkspaceHandoffID{id}, remoteWorkspaceRecordTarget{typ: INSERT}))
+			require.Zero(t, txn.retainRejectedRemoteRecordsLocked(scope, []ioutil.RemoteWorkspaceHandoffID{id}, remoteWorkspaceRecordTarget{typ: INSERT}))
 			require.NoError(t, txn.releaseRemoteCoordinatorReceipts(1))
 			state, err := txn.engine.QueryCoordinatorWorkspaceHandoff(id)
 			require.NoError(t, err)
@@ -670,18 +681,36 @@ func TestRemoteWorkspaceHandoffRealWriterRejectedRecordIsCleaned(t *testing.T) {
 	require.NoError(t, coordinator.engine.reserveUnpublishedPendingObject("blocker"))
 	defer coordinator.engine.abandonUnpublishedPendingReservations([]string{"blocker"})
 	require.Error(t, coordinator.writeFileLockedWithAutoIncrEpochKnown(INSERT, 1, 7, 42, "db", "tbl", name, meta, DNStore{}, 0, false))
-	require.True(t, objectExistsInFS(ctx, fs, name), "the producer must retain the object until explicit rejection")
-	sid := t.Name()
-	moruntime.SetupServiceBasedRuntime(sid, moruntime.DefaultRuntime())
-	moruntime.ServiceRuntime(sid).SetGlobalVariables(moruntime.ClusterService, handoffEngineCluster{})
+	id := scope.Object(name)
+	coordinator.engine.service = t.Name()
+	moruntime.SetupServiceBasedRuntime(t.Name(), moruntime.DefaultRuntime())
+	moruntime.ServiceRuntime(t.Name()).SetGlobalVariables(moruntime.ClusterService, handoffEngineCluster{})
+	client := &handoffEngineRetryQueryClient{handoffEngineQueryClient: handoffEngineQueryClient{engine: remote.engine}}
 	sqlCtx, cancelSQL := context.WithCancel(ctx)
+	coordinator.proc.Ctx = sqlCtx
 	cancelSQL()
-	rpcProc := &process.Process{Ctx: sqlCtx, Base: &process.BaseProcess{LockService: handoffEngineLock{sid: sid}, QueryClient: handoffEngineQueryClient{engine: remote.engine}}}
-	require.NoError(t, colexec.SettleFailedWorkspaceHandoff(rpcProc, handoffDecisionProvider{engine: coordinator.engine}, scope, meta, 1))
+	require.ErrorIs(t, coordinator.proc.Ctx.Err(), context.Canceled)
+
+	coordinator.engine.settleNextRemoteWorkspaceRejection(ctx, client)
+	require.Equal(t, 1, client.attempts)
 	require.NoError(t, coordinator.releaseRemoteCoordinatorRecordsLocked())
+	state, err := coordinator.engine.QueryCoordinatorWorkspaceHandoff(id)
+	require.NoError(t, err)
+	require.Equal(t, ioutil.RemoteWorkspaceHandoffRejected, state)
+	require.Error(t, coordinator.reserveRemoteCoordinatorReceipts(1), "the unacknowledged receipt still owns its slot")
+
 	require.True(t, objectExistsInFS(ctx, fs, name), "producer exit must precede deletion")
-	remote.RetainUnrecordedS3Objects(w.AbandonAndRetainableNames(), "remote writer exited after rejection")
+	remote.RetainUnrecordedS3Objects(w.AbandonAndRetainableNames(), "remote writer exited before rejection delivery")
 	require.Zero(t, remote.engine.gcProducers)
+	require.EqualValues(t, 1, remote.engine.unpublishedPending.remotePending)
+	require.Error(t, remote.engine.reserveUnpublishedPendingObject("replacement"))
+
+	coordinator.engine.settleNextRemoteWorkspaceRejection(ctx, client)
+	require.Equal(t, 2, client.attempts)
+	state, err = coordinator.engine.QueryCoordinatorWorkspaceHandoff(id)
+	require.NoError(t, err)
+	require.Equal(t, ioutil.RemoteWorkspaceHandoffUnknown, state)
+	require.Zero(t, coordinator.engine.unpublishedPending.remoteCoordinatorReceipts)
 	require.Zero(t, remote.engine.unpublishedPending.remotePending)
 	require.Equal(t, []string{name}, remote.engine.unpublishedPending.names)
 	require.NoError(t, remote.engine.deleteQueuedUnpublishedPendingOnce(ctx))

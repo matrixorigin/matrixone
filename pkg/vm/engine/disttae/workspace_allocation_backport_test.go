@@ -467,7 +467,7 @@ func TestBackportWorkspaceMergeRowidOnlyStage(t *testing.T) {
 	}
 }
 
-func TestBackportWorkspaceMergeRetainsSingleRowDeletesAtCapacity(t *testing.T) {
+func TestBackportWorkspaceMergeRetainsSortedDeletesAtCapacity(t *testing.T) {
 	colexec.NewServer("")
 	txn := newTransactionWithActivePKTableForTest(t, "pk")
 	txn.deletedBlocks = &deletedBlocks{}
@@ -481,12 +481,12 @@ func TestBackportWorkspaceMergeRetainsSingleRowDeletesAtCapacity(t *testing.T) {
 	const count = 30
 	original := make([]*batch.Batch, 0, count)
 	for i := range count {
-		src := newDeleteBatchForTest(t, txn.proc, []int64{int64(i)})
+		src := newDeleteBatchForTest(t, txn.proc, []int64{int64(2 * i), int64(2*i + 1)})
 		owned, err := txn.copyWorkspaceBatch(src)
 		src.Clean(txn.proc.Mp())
 		require.NoError(t, err)
-		txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, accountId: 1, databaseId: 7, tableId: 42,
-			databaseName: "db", tableName: "tbl", bat: owned})
+		_, err = txn.WriteBatch(DELETE, "", 1, 7, 42, "db", "tbl", owned, DNStore{})
+		require.NoError(t, err)
 		original = append(original, owned)
 		txn.offsets = append(txn.offsets, i+1)
 	}
@@ -502,7 +502,7 @@ func TestBackportWorkspaceMergeRetainsSingleRowDeletesAtCapacity(t *testing.T) {
 	require.Len(t, txn.writes, count)
 	for i, entry := range txn.writes {
 		require.Same(t, original[i], entry.bat)
-		require.Equal(t, []int64{int64(i)}, vector.MustFixedColNoTypeCheck[int64](entry.bat.Vecs[1]))
+		require.Equal(t, []int64{int64(2 * i), int64(2*i + 1)}, vector.MustFixedColNoTypeCheck[int64](entry.bat.Vecs[1]))
 	}
 	require.Equal(t, charge, budget.AggregateUsed())
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())

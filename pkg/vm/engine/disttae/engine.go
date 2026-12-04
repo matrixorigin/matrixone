@@ -115,14 +115,15 @@ func New(
 	}
 
 	e := &Engine{
-		service:  service,
-		mp:       mp,
-		fs:       fs,
-		ls:       ls.(lockservice.LockService),
-		hakeeper: hakeeper,
-		cli:      cli,
-		idGen:    hakeeper,
-		tnID:     tnID,
+		service:            service,
+		mp:                 mp,
+		fs:                 fs,
+		ls:                 ls.(lockservice.LockService),
+		hakeeper:           hakeeper,
+		cli:                cli,
+		idGen:              hakeeper,
+		tnID:               tnID,
+		unpublishedPending: unpublishedPendingQueue{remoteRejectionWake: make(chan struct{}, 1)},
 		packerPool: fileservice.NewPool(
 			128,
 			func() *types.Packer {
@@ -1343,7 +1344,8 @@ func (e *Engine) AcquirePeerTableReadSnapshot(ctx context.Context, table api.Tab
 }
 
 // RunGCScheduler runs all GC tasks in a single goroutine with different intervals
-func (e *Engine) RunGCScheduler(ctx context.Context) {
+func (e *Engine) RunGCScheduler(ctx context.Context, workspaceQueryClient client2.QueryClient) {
+	go e.runRemoteWorkspaceRejections(ctx, workspaceQueryClient)
 	unusedTableTicker := time.NewTicker(unsubscribeProcessTicker)
 	partitionStateTicker := time.NewTicker(gcPartitionStateTicker)
 	snapshotTicker := time.NewTicker(gcSnapshotTicker)

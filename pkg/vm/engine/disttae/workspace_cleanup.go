@@ -241,6 +241,10 @@ type unpublishedPendingQueue struct {
 	// counting both as obligations would charge the same adopted object twice.
 	remoteCoordinatorReceipts  int
 	remoteCoordinatorDecisions map[ioutil.RemoteWorkspaceHandoffID]ioutil.RemoteWorkspaceHandoffDecision
+	// A pending rejection maps to whether the recording transaction has ended.
+	remoteRejections       map[ioutil.RemoteWorkspaceHandoffID]bool
+	remoteRejectionBatches []remoteWorkspaceRejectionBatch
+	remoteRejectionWake    chan struct{}
 	// Fixed-size, never-cleared filter. A positive result means a name might
 	// have been adopted under an earlier attempt and must not be deleted.
 	remoteAdoptedNameFilter  *[1 << 17]uint64

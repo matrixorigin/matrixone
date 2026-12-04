@@ -1021,7 +1021,7 @@ func (txn *Transaction) IncrStatementID(ctx context.Context, commit bool) (retEr
 			if commit && txn.compactionUndo != nil {
 				return
 			}
-			retErr = txn.finishCompactionLocked()
+			retErr = txn.finishCompactionWithRetryLocked(ctx)
 			if retErr == nil {
 				txn.compactNilWorkspaceSlotsLocked()
 				return

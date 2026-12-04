@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	queryclient "github.com/matrixorigin/matrixone/pkg/queryservice/client"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -92,9 +93,8 @@ func ConfirmWorkspaceHandoffRecords(proc *process.Process, scope ioutil.RemoteWo
 	return flush()
 }
 
-// SettleFailedWorkspaceHandoff reports only decisions fenced by the local
-// coordinator. Report known dispositions before statement teardown drops the
-// receipts, even if SQL was canceled. Unfenced objects remain unknown.
+// SettleFailedWorkspaceHandoff reports records adopted before the failure.
+// The workspace engine delivers its fenced rejections independently of SQL.
 func SettleFailedWorkspaceHandoff(proc *process.Process, source any, scope ioutil.RemoteWorkspaceHandoffScope, bat *batch.Batch, statsColumn int) error {
 	provider, ok := source.(interface {
 		WorkspaceHandoffDecision(ioutil.RemoteWorkspaceHandoffID) (ioutil.RemoteWorkspaceHandoffDecision, error)
@@ -102,7 +102,7 @@ func SettleFailedWorkspaceHandoff(proc *process.Process, source any, scope iouti
 	if !ok || proc == nil || proc.Ctx == nil || bat == nil || statsColumn < 0 || statsColumn >= len(bat.Vecs) || bat.Vecs[statsColumn] == nil {
 		return nil
 	}
-	groups := map[ioutil.RemoteWorkspaceHandoffDecision][]string{}
+	var adopted []string
 	seen := make(map[string]struct{})
 	vec := bat.Vecs[statsColumn]
 	for i := 0; i < vec.Length(); i++ {
@@ -120,24 +120,21 @@ func SettleFailedWorkspaceHandoff(proc *process.Process, source any, scope iouti
 		if err != nil {
 			return err
 		}
-		if decision == ioutil.RemoteWorkspaceHandoffAdopted || decision == ioutil.RemoteWorkspaceHandoffRejected {
-			groups[decision] = append(groups[decision], name)
+		if decision == ioutil.RemoteWorkspaceHandoffAdopted {
+			adopted = append(adopted, name)
 		}
 	}
-	// A bounded cleanup RPC may outlive SQL cancellation, but it cannot keep
-	// the pipeline alive indefinitely. Send rejections first so an adoption
-	// transport error cannot prevent an already fenced rejection from settling.
+	if len(adopted) == 0 {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(proc.Ctx), workspaceHandoffRPCTimeout)
 	defer cancel()
-	for _, decision := range []ioutil.RemoteWorkspaceHandoffDecision{ioutil.RemoteWorkspaceHandoffRejected, ioutil.RemoteWorkspaceHandoffAdopted} {
-		names := groups[decision]
-		for len(names) > 0 {
-			n := min(len(names), ioutil.RemoteWorkspaceHandoffDecisionBatchLimit)
-			if err := ConfirmRemoteWorkspaceHandoffs(ctx, proc, scope, names[:n], decision); err != nil {
-				return err
-			}
-			names = names[n:]
+	for len(adopted) > 0 {
+		n := min(len(adopted), ioutil.RemoteWorkspaceHandoffDecisionBatchLimit)
+		if err := ConfirmRemoteWorkspaceHandoffs(ctx, proc, scope, adopted[:n], ioutil.RemoteWorkspaceHandoffAdopted); err != nil {
+			return err
 		}
+		adopted = adopted[n:]
 	}
 	return nil
 }
@@ -150,10 +147,39 @@ func ProbeRemoteWorkspaceHandoff(ctx context.Context, proc *process.Process, add
 }
 
 func callWorkspaceHandoffRPC(ctx context.Context, proc *process.Process, addr string, data []byte) ([]byte, error) {
-	if ctx == nil || proc == nil || proc.GetQueryClient() == nil || addr == "" {
+	if proc == nil {
 		return nil, moerr.NewInvalidStateNoCtx("remote workspace capability endpoint is unavailable")
 	}
-	cluster, err := clusterservice.GetMOClusterWithContext(ctx, proc.GetService())
+	return sendWorkspaceHandoffRPC(ctx, proc.GetService(), proc.GetQueryClient(), addr, data)
+}
+
+// SendWorkspaceHandoffRejections reports each producer acknowledgement to the
+// engine that owns the retry. A missing acknowledgement leaves its receipt live.
+func SendWorkspaceHandoffRejections(ctx context.Context, service string, client queryclient.QueryClient, scope ioutil.RemoteWorkspaceHandoffScope, names []string) ([]byte, error) {
+	data, err := ioutil.MarshalRemoteWorkspaceHandoffDecisionBatch(scope, names, ioutil.RemoteWorkspaceHandoffRejected)
+	if err != nil {
+		return nil, err
+	}
+	acks, err := sendWorkspaceHandoffRPC(ctx, service, client, scope.ProducerCN, data)
+	if err != nil {
+		return nil, err
+	}
+	if len(acks) != len(names) {
+		return nil, moerr.NewInvalidStateNoCtx("invalid remote workspace handoff batch receipt")
+	}
+	for _, ack := range acks {
+		if ack > 1 {
+			return nil, moerr.NewInvalidStateNoCtx("invalid remote workspace handoff acknowledgement")
+		}
+	}
+	return acks, nil
+}
+
+func sendWorkspaceHandoffRPC(ctx context.Context, service string, client queryclient.QueryClient, addr string, data []byte) ([]byte, error) {
+	if ctx == nil || client == nil || addr == "" {
+		return nil, moerr.NewInvalidStateNoCtx("remote workspace capability endpoint is unavailable")
+	}
+	cluster, err := clusterservice.GetMOClusterWithContext(ctx, service)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +203,6 @@ func callWorkspaceHandoffRPC(ctx context.Context, proc *process.Process, addr st
 	if queryAddress == "" {
 		return nil, moerr.NewRetryForCNRollingRestart()
 	}
-	client := proc.GetQueryClient()
 	request := client.NewRequest(query.CmdMethod_GetProtocolVersion)
 	request.GetProtocolVersion = &query.GetProtocolVersionRequest{WorkspaceHandoffRequest: data}
 	rpcCtx, cancel := context.WithTimeout(ctx, workspaceHandoffRPCTimeout)

@@ -102,7 +102,7 @@ func (s *service) initDistributedTAE(
 	}
 
 	// Start unified GC scheduler
-	go cnEngine.RunGCScheduler(ctx)
+	go cnEngine.RunGCScheduler(ctx, s.queryClient)
 
 	ss, ok := runtime.ServiceRuntime(s.cfg.UUID).GetGlobalVariables(runtime.StatusServer)
 	if ok {

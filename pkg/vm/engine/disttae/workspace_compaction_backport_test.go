@@ -375,9 +375,9 @@ func TestBackportWorkspaceDumpPreservesCapturedPrefixAndRollbackRegion(t *testin
 }
 
 type compactionPrefixCase struct {
-	onlyFirstDirty, rollback, maintenanceFailure, snapshotFailure bool
-	concurrentRollback, transferFailure, allDeleted, multiAnchor  bool
-	successfulBoundary, unknownCommit, unsortedDeletes            bool
+	onlyFirstDirty, rollback, maintenanceFailure, snapshotFailure  bool
+	concurrentRollback, transferFailure, allDeleted, multiAnchor   bool
+	successfulBoundary, unknownCommit, unsortedDeletes, lateDelete bool
 }
 
 func TestReview32536CompactionCapturedPrefix(t *testing.T) {
@@ -386,6 +386,7 @@ func TestReview32536CompactionCapturedPrefix(t *testing.T) {
 		opts compactionPrefixCase
 	}{
 		{"both_rewritten", compactionPrefixCase{}},
+		{"late_delete_on_second_block", compactionPrefixCase{lateDelete: true}},
 		{"clean_and_rewritten", compactionPrefixCase{onlyFirstDirty: true}},
 		{"all_deleted", compactionPrefixCase{allDeleted: true}},
 		{"all_deleted_unsorted", compactionPrefixCase{allDeleted: true, unsortedDeletes: true}},
@@ -461,7 +462,11 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 	require.NoError(t, err)
 	txn.engine.fs = fs
 	var originals []objectio.ObjectStats
-	for i := range 2 {
+	objects := 2
+	if opts.lateDelete {
+		objects = 1
+	}
+	for i := range objects {
 		func() {
 			writer := colexec.NewCNS3DataWriter(txn.proc.Mp(), fs, tbl.tableDef, -1, false)
 			defer writer.Close()
@@ -469,8 +474,15 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 			data.Attrs = []string{"pk"}
 			data.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 			defer data.Clean(txn.proc.Mp())
-			require.NoError(t, vector.AppendFixedList(data.Vecs[0], []int64{int64(i*2 + 1), int64(i*2 + 2)}, nil, txn.proc.Mp()))
-			data.SetRowCount(2)
+			values := []int64{int64(i*2 + 1), int64(i*2 + 2)}
+			if opts.lateDelete {
+				values = make([]int64, objectio.BlockMaxRows+1)
+				for j := range values {
+					values[j] = int64(j + 1)
+				}
+			}
+			require.NoError(t, vector.AppendFixedList(data.Vecs[0], values, nil, txn.proc.Mp()))
+			data.SetRowCount(len(values))
 			require.NoError(t, writer.Write(ctx, data))
 			stats, err := writer.Sync(ctx)
 			require.NoError(t, err)
@@ -667,6 +679,16 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 			require.Equal(t, []int64{99}, priorValues, "a failed IncrStatementID must not roll back the preceding successful statement")
 		}
 	}
+	if opts.lateDelete {
+		require.EqualValues(t, 2, originals[0].BlkCnt())
+		late := types.NewBlockidWithObjectID(originals[0].ObjectName().ObjectId(), 1)
+		txn.deletedBlocks.addDeletedBlocks(42, &late, []int64{0})
+		txn.Lock()
+		err := txn.finishCompactionWithRetryLocked(ctx)
+		txn.Unlock()
+		require.NoError(t, err)
+		require.Zero(t, txn.deletedBlocks.size())
+	}
 	rows := 0
 	var values []int64
 	txn.ForEachTableWrites(7, 42, len(metadataBatches), func(e Entry) {
@@ -693,6 +715,13 @@ func testCompactionCapturedPrefix(t *testing.T, opts compactionPrefixCase) {
 			data.Clean(txn.proc.Mp())
 		}
 	})
+	if opts.lateDelete {
+		require.False(t, slices.Contains(values, int64(1)), "captured deletion must survive")
+		require.False(t, slices.Contains(values, int64(objectio.BlockMaxRows+1)), "late deletion must survive")
+		require.Equal(t, objectio.BlockMaxRows-1, rows)
+		require.NoError(t, txn.checkWorkspaceAccountingLocked())
+		return
+	}
 	wantRows := 2
 	wantValues := []int64{2, 4}
 	if onlyFirstDirty {

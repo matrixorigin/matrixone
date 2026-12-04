@@ -203,7 +203,7 @@ func TestWorkspaceHandoffDecisionReportsPartialPerObject(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestWorkspaceHandoffFailureSettlementReportsOnlyFencedDecisionsAfterCancellation(t *testing.T) {
+func TestWorkspaceHandoffFailureSettlementReportsAdoptionAfterCancellation(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(types.T_binary.ToType())
@@ -229,8 +229,8 @@ func TestWorkspaceHandoffFailureSettlementReportsOnlyFencedDecisionsAfterCancell
 	proc.Ctx = ctx
 	require.NoError(t, SettleFailedWorkspaceHandoff(proc, provider, scope, bat, 0))
 	require.Equal(t, ioutil.RemoteWorkspaceHandoffAdopted, resolver.states[scope.Object(names[0])])
-	require.Equal(t, ioutil.RemoteWorkspaceHandoffRejected, resolver.states[scope.Object(names[1])])
+	require.Equal(t, ioutil.RemoteWorkspaceHandoffUnknown, resolver.states[scope.Object(names[1])], "the engine owns fenced rejections")
 	require.Equal(t, ioutil.RemoteWorkspaceHandoffUnknown, resolver.states[scope.Object(names[2])])
-	require.Equal(t, 2, client.called)
+	require.Equal(t, 1, client.called)
 	require.ErrorIs(t, proc.Ctx.Err(), context.Canceled)
 }

@@ -1556,10 +1556,11 @@ func (txn *Transaction) stageWorkspaceRecordLocked(typ int, accountId uint32, da
 		return nil, err
 	}
 	target := remoteWorkspaceRecordTarget{typ: typ, accountID: accountId, databaseID: databaseId, tableID: tableId, autoIncrEpoch: autoIncrEpoch, autoIncrEpochKnown: autoIncrEpochKnown, skipTransfer: skipTransfer}
-	keep, handoffIDs, remote, err := txn.selectRemoteWorkspaceRecordsLocked(typ, inputBat, target)
+	keep, handoffIDs, scope, err := txn.selectRemoteWorkspaceRecordsLocked(typ, inputBat, target)
 	if err != nil {
 		return nil, err
 	}
+	remote := scope.Version != 0
 	if remote && len(keep) == 0 {
 		return nil, nil
 	}
@@ -1571,7 +1572,7 @@ func (txn *Transaction) stageWorkspaceRecordLocked(typ int, accountId uint32, da
 		if reservationsOwned {
 			kept := 0
 			if remote {
-				kept = txn.retainRejectedRemoteRecordsLocked(handoffIDs, target)
+				kept = txn.retainRejectedRemoteRecordsLocked(scope, handoffIDs, target)
 			}
 			if err := txn.releaseRemoteCoordinatorReceipts(len(handoffIDs) - kept); err != nil {
 				logutil.Errorf("remote workspace receipt reservation remains owned: %v", err)
@@ -2262,8 +2263,14 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 						rows += src.bat.RowCount()
 					}
 				}
-				if len(indexes) == 1 && (dst.typ != DELETE || rows == 1) {
-					continue
+				if len(indexes) == 1 {
+					if dst.typ != DELETE || rows == 1 || dst.bat.Vecs[0].GetSorted() {
+						continue
+					}
+					rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](dst.bat.Vecs[0])
+					if slices.IsSortedFunc(rowIDs, func(left, right types.Rowid) int { return left.Compare(&right) }) {
+						continue
+					}
 				}
 				staged, err := txn.stageWorkspaceMerge(ctx, indexes, dst.typ == INSERT)
 				if err != nil {
@@ -3018,7 +3025,7 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 		return nil, err
 	}
 	txn.Lock()
-	err = txn.finishCompactionLocked()
+	err = txn.finishCompactionWithRetryLocked(ctx)
 	if err != nil {
 		if undoErr := txn.restoreCompactionLocked(); undoErr != nil {
 			err = errors.Join(err, undoErr)
@@ -3039,7 +3046,7 @@ func (txn *Transaction) Commit(ctx context.Context) (reqs []txn.TxnRequest, err 
 		err = txn.dumpBatchLocked(ctx, -1)
 	}
 	if err == nil {
-		err = txn.finishCompactionLocked()
+		err = txn.finishCompactionWithRetryLocked(ctx)
 	}
 	if err != nil {
 		if undoErr := txn.restoreCompactionLocked(); undoErr != nil {

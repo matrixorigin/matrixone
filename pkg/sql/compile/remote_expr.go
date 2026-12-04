@@ -27,9 +27,13 @@ import (
 )
 
 var (
-	planExprPtrType   = reflect.TypeOf((*plan.Expr)(nil))
-	operatorBaseType  = reflect.TypeOf(vm.OperatorBase{})
-	operatorBasePType = reflect.TypeOf((*vm.OperatorBase)(nil))
+	planExprPtrType                 = reflect.TypeOf((*plan.Expr)(nil))
+	operatorBaseType                = reflect.TypeOf(vm.OperatorBase{})
+	operatorBasePType               = reflect.TypeOf((*vm.OperatorBase)(nil))
+	argExpressionsGetterType        = reflect.TypeFor[argExpressionsGetter]()
+	argExpressionsRewriterType      = reflect.TypeFor[argExpressionsRewriter]()
+	lockRowsExpressionsGetterType   = reflect.TypeFor[lockRowsExpressionsGetter]()
+	lockRowsExpressionsRewriterType = reflect.TypeFor[lockRowsExpressionsRewriter]()
 )
 
 type argExpressionsGetter interface {
@@ -468,7 +472,9 @@ func foldVarExprsInHiddenExpressions(v reflect.Value, proc *process.Process) (bo
 	if !v.IsValid() {
 		return false, nil
 	}
-	if v.CanInterface() {
+	// Check the method set before boxing a value. Boxing an addressable
+	// operator field may copy live runtime state such as a mutex.
+	if v.CanInterface() && (v.Type().Implements(argExpressionsRewriterType) || v.Type().Implements(lockRowsExpressionsRewriterType)) {
 		folded, err := foldVarExprsInExpressionGetters(v.Interface(), proc)
 		if err != nil || folded {
 			return folded, err
@@ -507,7 +513,7 @@ func containsVarExprInHiddenExpressions(v reflect.Value) bool {
 	if !v.IsValid() {
 		return false
 	}
-	if v.CanInterface() {
+	if v.CanInterface() && (v.Type().Implements(argExpressionsGetterType) || v.Type().Implements(lockRowsExpressionsGetterType)) {
 		if containsVarExprInExpressionGetters(v.Interface()) {
 			return true
 		}

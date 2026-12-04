@@ -15,10 +15,13 @@
 package disttae
 
 import (
+	"context"
+	"errors"
 	"slices"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 )
 
@@ -46,6 +49,8 @@ type workspaceCompactionOldSummary struct {
 	present bool
 }
 
+var errWorkspaceCompactionDeletionSnapshotChanged = moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
+
 // retireCompactionDeletionsLocked consumes masks only if the deletion snapshot
 // still covers every affected block of each rewritten logical-table object.
 func (txn *Transaction) retireCompactionDeletionsLocked(undo *workspaceCompactionUndo) error {
@@ -55,25 +60,29 @@ func (txn *Transaction) retireCompactionDeletionsLocked(undo *workspaceCompactio
 	txn.deletedBlocks.Lock()
 	defer txn.deletedBlocks.Unlock()
 
-	rewritten := make(map[cnObjectKey]struct{})
+	rewritten := make(map[uint64]map[types.Objectid]struct{})
 	for id, captured := range undo.deleted {
 		current := txn.deletedBlocks.offsets[id.tableID][id.blockID]
 		if !slices.Equal(current, captured) {
-			return moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
+			return errWorkspaceCompactionDeletionSnapshotChanged
 		}
-		rewritten[cnObjectKey{tableID: id.tableID, objectID: *id.blockID.Object()}] = struct{}{}
+		objects := rewritten[id.tableID]
+		if objects == nil {
+			objects = make(map[types.Objectid]struct{})
+			rewritten[id.tableID] = objects
+		}
+		objects[*id.blockID.Object()] = struct{}{}
 	}
-	for tableID, blocks := range txn.deletedBlocks.offsets {
-		for blockID, offsets := range blocks {
+	for tableID, objects := range rewritten {
+		for blockID, offsets := range txn.deletedBlocks.offsets[tableID] {
 			if len(offsets) == 0 {
 				continue
 			}
-			key := cnObjectKey{tableID: tableID, objectID: *blockID.Object()}
-			if _, ok := rewritten[key]; !ok {
+			if _, ok := objects[*blockID.Object()]; !ok {
 				continue
 			}
 			if _, captured := undo.deleted[deletedBlockKey{tableID: tableID, blockID: blockID}]; !captured {
-				return moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
+				return errWorkspaceCompactionDeletionSnapshotChanged
 			}
 		}
 	}
@@ -138,6 +147,25 @@ func (txn *Transaction) finishCompactionLocked() error {
 	txn.retiredCompactions = append(txn.retiredCompactions, u)
 	txn.compactionUndo = nil
 	return nil
+}
+
+// A concurrent delete can invalidate the staged rewrite while maintenance is
+// unlocked. Restore its original anchors and retry once using the latest masks.
+func (txn *Transaction) finishCompactionWithRetryLocked(ctx context.Context) error {
+	err := txn.finishCompactionLocked()
+	if err != errWorkspaceCompactionDeletionSnapshotChanged {
+		return err
+	}
+	if restoreErr := txn.restoreCompactionLocked(); restoreErr != nil {
+		return errors.Join(err, restoreErr)
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if err = txn.compactDeletionOnObjsLocked(ctx); err != nil {
+		return err
+	}
+	return txn.finishCompactionLocked()
 }
 
 // retireCompactionBatchesLocked is called only once the transaction's SQL
