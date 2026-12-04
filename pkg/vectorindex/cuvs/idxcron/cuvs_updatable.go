@@ -22,10 +22,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	idxcronplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/idxcron"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -191,7 +191,7 @@ func readInt64Param(algoParams, key string) (int64, error) {
 	if algoParams == "" {
 		return 0, nil
 	}
-	ast, err := sonic.Get([]byte(algoParams), key)
+	ast, err := json.Get([]byte(algoParams), key)
 	if err != nil {
 		// Key absent — not an error, just no threshold configured.
 		return 0, nil
