@@ -16,9 +16,7 @@ package table_function
 
 import (
 	"bytes"
-	"encoding/json"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -28,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -111,7 +110,7 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 
 	if !u.inited {
 		if len(tf.Params) > 0 {
-			err := sonic.Unmarshal([]byte(tf.Params), &u.param)
+			err := json.Unmarshal([]byte(tf.Params), &u.param)
 			if err != nil {
 				return err
 			}

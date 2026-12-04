@@ -16,13 +16,13 @@ package iceberg
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestMOIRefCacheHTTPHandlerServesRefStatus(t *testing.T) {

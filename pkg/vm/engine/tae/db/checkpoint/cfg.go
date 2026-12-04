@@ -15,10 +15,10 @@
 package checkpoint
 
 import (
-	"encoding/json"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 

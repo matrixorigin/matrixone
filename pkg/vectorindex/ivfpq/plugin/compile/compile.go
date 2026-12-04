@@ -44,11 +44,9 @@
 package compile
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -56,6 +54,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfpqruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/runtime"
@@ -484,7 +483,7 @@ func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
 	if len(indexAlgoParams) == 0 {
 		return ""
 	}
-	val, err := sonic.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
+	val, err := json.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
 	if err != nil {
 		return ""
 	}
