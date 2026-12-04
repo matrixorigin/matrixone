@@ -1,0 +1,49 @@
+name: CS S3 latency probe
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths:
+      - .github/workflows/cs-s3-latency-probe.yml
+      - .github/diagnostics/cs-s3-ab/**
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: >-
+      github.repository == 'matrixorigin/matrixone' &&
+      github.ref == 'refs/heads/weilu-runner-test' &&
+      (github.actor == 'Ariznawlll' || github.actor == 'XuPeng-SH')
+    name: S3 PUT and multipart (${{ matrix.site }})
+    runs-on: [cs-node-cache-7c14g, "${{ matrix.pool }}"]
+    environment: ci
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - site: ruh
+            pool: cs-ruh-nc-n1-pr-v1
+            secret: CS_S3_RUH_CONFIG
+          - site: jed
+            pool: cs-jed-nc-n0-pr-v1
+            secret: CS_S3_JED_CONFIG
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/diagnostics/cs-s3-ab
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
+        with:
+          go-version: '1.26.5'
+          cache: false
+      - name: Build the isolated probe without storage credentials
+        working-directory: .github/diagnostics/cs-s3-ab
+        env:
+          GOWORK: 'off'
+        run: go build -mod=readonly -o "$RUNNER_TEMP/cs-s3-ab" .
+      - name: Measure S3 requests and clean only their unique test keys
+        env:
+          PROBE_SITE: ${{ matrix.site }}
+          PROBE_POOL: ${{ matrix.pool }}
+          PROBE_S3_CONFIG: ${{ secrets[matrix.secret] }}
+        run: '"$RUNNER_TEMP/cs-s3-ab"'
