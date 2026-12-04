@@ -142,10 +142,10 @@ func WithTxnLockWaitTimeout(timeout time.Duration) TxnOption {
 }
 
 // WithBoundedTxnUnlock reserves lock cleanup before admitting the transaction.
-// Once the outcome is known, the caller's context bounds its wait for unlock.
-func WithBoundedTxnUnlock() TxnOption {
+// A positive wait bounds only the unlock after the transaction outcome is known.
+func WithBoundedTxnUnlock(wait time.Duration) TxnOption {
 	return func(tc *txnOperator) {
-		tc.opts.boundedUnlock = true
+		tc.opts.unlockWait = wait
 	}
 }
 
@@ -325,7 +325,7 @@ type txnOperator struct {
 		snapshotAdmission     *SnapshotAdmission
 		authorizationSnapshot *SnapshotAdmission
 		explicitSnapshot      bool
-		boundedUnlock         bool
+		unlockWait            time.Duration
 	}
 }
 
@@ -735,7 +735,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 }
 
 func (tc *txnOperator) initReset(sealRunSQL bool) {
-	tc.opts.boundedUnlock = false
+	tc.opts.unlockWait = 0
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -2027,7 +2027,9 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 	var err error
 	if reservation := tc.reset.deferredUnlock; reservation != nil {
 		tc.reset.deferredUnlock = nil
-		err = reservation.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+		unlockCtx, cancel := context.WithTimeout(ctx, tc.opts.unlockWait)
+		defer cancel()
+		err = reservation.Unlock(unlockCtx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	} else {
 		err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
 	}

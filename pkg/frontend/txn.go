@@ -952,6 +952,9 @@ func (th *TxnHandler) createTxnOpUnsafe(execCtx *ExecCtx) error {
 	} else if hasSelectedIsolation {
 		opts = append(opts, txnclient.WithTxnIsolation(selectedIsolation))
 	}
+	if backSes != nil && backSes.txnUnlockWait > 0 {
+		opts = append(opts, txnclient.WithBoundedTxnUnlock(backSes.txnUnlockWait))
+	}
 	if backSes != nil && backSes.authorizationSnapshot != nil {
 		opts = append(opts, txnclient.WithAuthorizationSnapshot(backSes.authorizationSnapshot))
 	} else if ses, ok := execCtx.ses.(*Session); ok {
