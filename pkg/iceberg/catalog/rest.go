@@ -17,7 +17,6 @@ package catalog
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	stderrors "errors"
 	"io"
 	"net"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (

@@ -88,7 +88,7 @@ false, 2, "2020-12-30 11:22:33"
 [null, 3, "2020-12-30 11:22:33"]
 $$, 'bIt'
 ) t;
-json: cannot unmarshal "false" into Go value of type []interface {}
+invalid input: jsonl line is not a JSON array: false
 select * from parse_jsonl_data($$[1, 2, 3]
 [true, 1, "foobar"]
 $$, 'bIt'
