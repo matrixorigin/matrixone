@@ -49,6 +49,8 @@ select id from jt_sources t natural join json_table(t.doc, '$[*]' columns(id int
 -- Unconditional LEFT preserves empty inputs. Conditional LEFT preserves rows when all candidates fail ON.
 select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on true order by t.id,jt.n;
 select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id and jt.n>1 order by t.id,jt.n;
+-- The scalar subquery's APPLY predicate captures the enclosing query's key.
+select o.id,(select jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=o.id where t.id=1) as n from jt_sources o order by o.id;
 insert into jt_sources values(5,concat('[',repeat('null,',8192),'5]')),(6,concat('[',repeat('null,',8192),'null]'));
 select t.id,jt.n from jt_sources t left join json_table(t.doc, '$[*]' columns(n int path '$')) jt on jt.n=t.id where t.id>=5 order by t.id;
 select jt.n from json_table('[]', '$[*]' columns(n int path '$' null on error null on empty)) jt;
