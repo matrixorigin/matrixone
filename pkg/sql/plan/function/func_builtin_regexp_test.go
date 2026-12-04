@@ -3199,18 +3199,20 @@ func Test_BuiltIn_UnicodeLikeResourceLimit(t *testing.T) {
 // Test_BuiltIn_LikeAllocationMeasurement records the representative
 // per-row allocations of the ci LIKE paths on constant patterns (the
 // independent r4 design review's P3 action): constant-pattern preparation
-// is cached per batch, and each row allocates O(subject length) storage —
-// the general_ci path's folded subject buffer and the unicode_ci path's
-// per-character subject weight slices. Informational: the figures back the
-// hot-path-cost contract in the design and carry no fixed byte bound.
+// is cached per batch. The general_ci path folds every row of a batch into
+// one buffer, so a row allocates nothing once the buffer has grown; the
+// unicode_ci path allocates per-character subject weight slices, an
+// informational figure with no fixed byte bound.
 func Test_BuiltIn_LikeAllocationMeasurement(t *testing.T) {
-	subject := []byte("Die Strassenfestlichkeit")
-	asciiAllocs := testing.AllocsPerRun(200, func() {
-		if got := generalCILikeFold(subject); len(got) != len(subject) {
-			t.Fatalf("ASCII general_ci fold length drifted: %d", len(got))
+	subject := []byte("Die Straßenfestlichkeit")
+	foldRow := likeRowFolder(likeFoldGeneralCI)
+	foldRow(subject)
+	foldAllocs := testing.AllocsPerRun(200, func() {
+		if got := foldRow(subject); string(got) != "DIE STRASENFESTLICHKEIT" {
+			t.Fatalf("general_ci fold drifted: %q", got)
 		}
 	})
-	t.Logf("general_ci LIKE subject fold: %.1f allocations/row for a %d-byte subject", asciiAllocs, len(subject))
+	require.Zero(t, foldAllocs, "a general_ci LIKE row fold must reuse the batch buffer")
 	unicodeSubject := []byte("Die Straßenfeste")
 	matchFn := unicodeLikeMatchFn(context.Background(), true, '\\', true)
 	if _, err := matchFn(unicodeSubject, []byte("%straßen%fest_")); err != nil {
