@@ -122,10 +122,34 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 		delete(mock.ctxt.objects, "v_def_t")
 	})
 
-	t.Run("select literal, unsigned decimal, enum, set and nullable defaults", func(t *testing.T) {
-		p, err := runOneStmt(mock, t, "SELECT DEFAULT(a), DEFAULT(def_t.b), DEFAULT(tpch.def_t.c), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) FROM def_t")
+	t.Run("select literal, unsigned decimal, enum, set, auto_increment and nullable defaults", func(t *testing.T) {
+		p, err := runOneStmt(mock, t, "SELECT DEFAULT(id), DEFAULT(a), DEFAULT(def_t.b), DEFAULT(tpch.def_t.c), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s) FROM def_t")
 		require.NoError(t, err)
 		require.NotNil(t, p)
+
+		ctx := mock.ctxt.GetContext()
+		proc := mock.ctxt.GetProcess()
+		for _, typID := range []types.T{
+			types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+			types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+			types.T_float32, types.T_float64,
+		} {
+			col := &planpb.ColDef{
+				Name: "c",
+				Typ:  planpb.Type{Id: int32(typID), NotNullable: true, AutoIncr: true},
+			}
+			expr, err := resolveColumnDefaultFuncExpr(ctx, col, "c", "tpch", proc, false, "", "")
+			require.NoError(t, err, typID.String())
+			require.False(t, expr.Typ.AutoIncr)
+			require.NotNil(t, expr.GetLit(), typID.String())
+			require.False(t, expr.GetLit().Isnull, typID.String())
+		}
+		badCol := &planpb.ColDef{
+			Name: "c",
+			Typ:  planpb.Type{Id: int32(types.T_varchar), NotNullable: true, AutoIncr: true},
+		}
+		_, err = resolveColumnDefaultFuncExpr(ctx, badCol, "c", "tpch", proc, false, "", "")
+		require.Error(t, err)
 	})
 
 	t.Run("with rollup and window function preserves DEFAULT(col)", func(t *testing.T) {
@@ -149,7 +173,6 @@ func TestDefaultFunctionBindAndPlan(t *testing.T) {
 	t.Run("no default errors (1364)", func(t *testing.T) {
 		for _, sql := range []string{
 			"SELECT DEFAULT(nn) FROM def_t",
-			"SELECT DEFAULT(id) FROM def_t",
 			"SELECT DEFAULT(gen) FROM def_t",
 			"SELECT DEFAULT(a) FROM (SELECT a FROM def_t) dt",
 			"WITH cte AS (SELECT a FROM def_t) SELECT DEFAULT(a) FROM cte",

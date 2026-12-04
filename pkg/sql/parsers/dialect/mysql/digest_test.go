@@ -16,11 +16,10 @@ package mysql
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,10 +48,28 @@ func TestComputeStatementDigestText(t *testing.T) {
 			wantText: "SELECT ?",
 		},
 		{
-			name:     "null true false preserved as uppercase keywords",
+			name:     "null value normalized while true false preserved as keywords",
 			sql:      "SELECT null, true, false, 1",
 			maxLen:   1024,
-			wantText: "SELECT NULL , TRUE , FALSE , ?",
+			wantText: "SELECT ? , TRUE , FALSE , ?",
+		},
+		{
+			name:     "null preserved in IS NULL, IS NOT NULL, and DDL attributes",
+			sql:      "SELECT NULL IS NULL, NULL IS NOT NULL, 1 IS /* drop */ NULL, a = NULL, b IN (NULL, 1), NOT NULL",
+			maxLen:   1024,
+			wantText: "SELECT ? IS NULL , ? IS NOT NULL , ? IS NULL , `a` = ? , `b` IN ( ? /* , ... */ ) , NOT ?",
+		},
+		{
+			name:     "ddl null and on delete set null preserved",
+			sql:      "CREATE TABLE t (a INT NOT NULL, b INT NULL, c INT DEFAULT NULL, FOREIGN KEY (b) REFERENCES p(id) ON DELETE SET NULL)",
+			maxLen:   1024,
+			wantText: "CREATE TABLE `t` ( `a` INT NOT NULL , `b` INT NULL , `c` INT DEFAULT ? , FOREIGN KEY ( `b` ) REFERENCES `p` ( `id` ) ON DELETE SET NULL )",
+		},
+		{
+			name:     "non-reserved keyword column keeps binary minus",
+			sql:      "SELECT status - 1 FROM t",
+			maxLen:   1024,
+			wantText: "SELECT STATUS - ? FROM `t`",
 		},
 		{
 			name:     "unary sign folded with numeric literal while binary minus preserved",
@@ -61,8 +78,8 @@ func TestComputeStatementDigestText(t *testing.T) {
 			wantText: "SELECT ? , ? , `a` - ?",
 		},
 		{
-			name:     "hex bit charset introducer and placeholder",
-			sql:      "SELECT 0x1a2b, X'ff', 0b101, B'10', _utf8mb4 'hi', ?",
+			name:     "hex bit charset introducer and quoted question mark",
+			sql:      "SELECT 0x1a2b, X'ff', 0b101, B'10', _utf8mb4 'hi', '?'",
 			maxLen:   1024,
 			wantText: "SELECT ? , ? , ? , ? , ? , ?",
 		},
@@ -212,6 +229,18 @@ func TestComputeStatementDigestText(t *testing.T) {
 			maxLen:    1024,
 			wantError: true,
 		},
+		{
+			name:      "parameter marker question mark rejected",
+			sql:       "SELECT ?",
+			maxLen:    1024,
+			wantError: true,
+		},
+		{
+			name:      "parameter marker in where clause rejected",
+			sql:       "SELECT * FROM t WHERE a = ?",
+			maxLen:    1024,
+			wantError: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -232,8 +261,6 @@ func TestComputeStatementDigestText(t *testing.T) {
 			require.NoError(t, hashErr)
 			require.Equal(t, tc.wantNull, hashNull)
 			if !tc.wantNull {
-				sum := sha256.Sum256([]byte(gotText))
-				require.Equal(t, hex.EncodeToString(sum[:]), gotHash)
 				require.Equal(t, 64, len(gotHash))
 				require.Equal(t, strings.ToLower(gotHash), gotHash)
 			}
@@ -248,4 +275,64 @@ func TestComputeStatementDigestEquivalence(t *testing.T) {
 	h2, _, err := ComputeStatementDigest(ctx, "SELECT a FROM t WHERE b = 999 AND c IN (4, 5, 6, 7, 8);", "", 1024)
 	require.NoError(t, err)
 	require.Equal(t, h1, h2)
+}
+
+func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
+	ctx := context.Background()
+
+	// MySQL 8.4 manual reference hash for:
+	// STATEMENT_DIGEST('SELECT * FROM mytable WHERE cola = 10 AND colb = 20')
+	got, isNull, err := ComputeStatementDigest(ctx, "SELECT * FROM mytable WHERE cola = 10 AND colb = 20", "", 1024)
+	require.NoError(t, err)
+	require.False(t, isNull)
+	require.Equal(t, "3bb95eeade896657c4526e74ff2a2862039d0a0fe8a9e7155b5fe492cbd78387", got)
+
+	// SELECT NULL IS NULL and SELECT 1 IS NULL must produce identical digests.
+	hNullIsNull, _, err := ComputeStatementDigest(ctx, "SELECT NULL IS NULL", "", 1024)
+	require.NoError(t, err)
+	hOneIsNull, _, err := ComputeStatementDigest(ctx, "SELECT 1 IS NULL", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hNullIsNull, hOneIsNull)
+
+	// SELECT NULL and SELECT 1 must produce identical digests.
+	hNull, _, err := ComputeStatementDigest(ctx, "SELECT NULL", "", 1024)
+	require.NoError(t, err)
+	hOne, _, err := ComputeStatementDigest(ctx, "SELECT 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hNull, hOne)
+
+	// Parameter markers must return a parse error (mapped to 3676 by func_digest).
+	_, _, err = ComputeStatementDigest(ctx, "SELECT ?", "", 1024)
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrParseError))
+
+	// Default mode || (OR2_SYM=642) differs from PIPES_AS_CONCAT || (OR_OR_SYM=644).
+	hOrDefault, _, err := ComputeStatementDigest(ctx, "SELECT 1 || 0", "", 1024)
+	require.NoError(t, err)
+	hOrConcat, _, err := ComputeStatementDigest(ctx, "SELECT 1 || 0", "PIPES_AS_CONCAT", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hOrDefault, hOrConcat)
+
+	// Single-column vs multi-column VALUES list collapsing use distinct row-list tokens (1103 vs 1105).
+	hSingleCol1, _, err := ComputeStatementDigest(ctx, "INSERT INTO t VALUES (1), (2)", "", 1024)
+	require.NoError(t, err)
+	hSingleCol2, _, err := ComputeStatementDigest(ctx, "INSERT INTO t VALUES (3), (4), (5)", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hSingleCol1, hSingleCol2)
+	hSingleRow, _, err := ComputeStatementDigest(ctx, "INSERT INTO t VALUES (1)", "", 1024)
+	require.NoError(t, err)
+	require.NotEqual(t, hSingleRow, hSingleCol1)
+
+	// max_digest_length truncates binary token array deterministically.
+	hShort, _, err := ComputeStatementDigest(ctx, "SELECT * FROM mytable WHERE cola = 10 AND colb = 20", "", 6)
+	require.NoError(t, err)
+	require.NotEqual(t, got, hShort)
+
+	// Cover additional operator/keyword token ID mappings.
+	hOps, _, err := ComputeStatementDigest(ctx, "SELECT !0, 1 && 0, 1 || 0, j->'$.a', j->>'$.b' FROM t", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, 64, len(hOps))
+	hAssign, _, err := ComputeStatementDigest(ctx, "SET @a := 1", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, 64, len(hAssign))
 }

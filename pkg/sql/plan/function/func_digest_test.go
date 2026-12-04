@@ -16,13 +16,12 @@ package function
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -57,8 +56,18 @@ func TestStatementDigestFunctions(t *testing.T) {
 		defer hashWrapper.Free()
 		require.NoError(t, hashWrapper.PreExtendAndReset(1))
 		require.NoError(t, StatementDigest([]*vector.Vector{inVec}, hashWrapper, proc, 1))
-		sum := sha256.Sum256([]byte(gotText))
-		require.Equal(t, hex.EncodeToString(sum[:]), hashWrapper.GetResultVector().GetStringAt(0))
+		wantHash, _, err := mysql.ComputeStatementDigest(context.Background(), "SELECT a FROM t WHERE b = 42", "", 1024)
+		require.NoError(t, err)
+		require.Equal(t, wantHash, hashWrapper.GetResultVector().GetStringAt(0))
+
+		mysqlRefVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("SELECT * FROM mytable WHERE cola = 10 AND colb = 20"), 1, mp)
+		require.NoError(t, err)
+		defer mysqlRefVec.Free(mp)
+		mysqlRefWrapper := vector.NewFunctionResultWrapper(fixedVarcharReturnType(64), mp)
+		defer mysqlRefWrapper.Free()
+		require.NoError(t, mysqlRefWrapper.PreExtendAndReset(1))
+		require.NoError(t, StatementDigest([]*vector.Vector{mysqlRefVec}, mysqlRefWrapper, proc, 1))
+		require.Equal(t, "3bb95eeade896657c4526e74ff2a2862039d0a0fe8a9e7155b5fe492cbd78387", mysqlRefWrapper.GetResultVector().GetStringAt(0))
 	})
 
 	t.Run("const valid input multi-row batch", func(t *testing.T) {
@@ -223,4 +232,46 @@ func TestResolveDigestSettingsFallback(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	t.Run("remote CN fallback to SessionInfo.SqlMode when ResolveVariableFunc is nil", func(t *testing.T) {
+		remoteProc := testutil.NewProc(t)
+		remoteProc.SetResolveVariableFunc(nil)
+		remoteProc.GetSessionInfo().SqlMode = "ANSI_QUOTES"
+
+		mode, maxLen := resolveDigestSettings(remoteProc)
+		require.Equal(t, "ANSI_QUOTES", mode)
+		require.Equal(t, defaultMaxDigestLength, maxLen)
+
+		inVec, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(`SELECT "ColA" FROM "TblB"`), 1, remoteProc.Mp())
+		require.NoError(t, err)
+		defer inVec.Free(remoteProc.Mp())
+
+		wrapper := vector.NewFunctionResultWrapper(types.T_text.ToType(), remoteProc.Mp())
+		defer wrapper.Free()
+		require.NoError(t, wrapper.PreExtendAndReset(1))
+		require.NoError(t, StatementDigestText([]*vector.Vector{inVec}, wrapper, remoteProc, 1))
+		require.Equal(t, "SELECT `ColA` FROM `TblB`", wrapper.GetResultVector().GetStringAt(0))
+
+		remoteProc.GetSessionInfo().SqlMode = process.EmptySqlModeSentinel
+		mode, _ = resolveDigestSettings(remoteProc)
+		require.Equal(t, "", mode)
+	})
+
+	t.Run("non-frontend empty resolver preserves SessionInfo.SqlMode", func(t *testing.T) {
+		bgProc := testutil.NewProc(t)
+		bgProc.Base.IsFrontend = false
+		bgProc.GetSessionInfo().SqlMode = "ANSI_QUOTES"
+		bgProc.SetResolveVariableFunc(func(name string, isSystemVar, isGlobal bool) (any, error) {
+			if name == "sql_mode" {
+				return "", nil
+			}
+			return nil, nil
+		})
+		mode, _ := resolveDigestSettings(bgProc)
+		require.Equal(t, "ANSI_QUOTES", mode)
+
+		bgProc.GetSessionInfo().SqlMode = process.EmptySqlModeSentinel
+		mode, _ = resolveDigestSettings(bgProc)
+		require.Equal(t, "", mode)
+	})
 }

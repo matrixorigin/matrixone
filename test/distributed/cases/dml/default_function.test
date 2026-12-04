@@ -52,13 +52,16 @@ SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt;
 --error 1364
 WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte;
 
-# Base table error cases: NOT NULL without default, AUTO_INCREMENT, GENERATED, expression default
+# Base table error cases: NOT NULL without default, GENERATED, expression default
 --error 1364
 SELECT DEFAULT(nn) FROM t_def_func;
 --error 1364
-SELECT DEFAULT(id) FROM t_def_func;
---error 1364
 SELECT DEFAULT(gen_col) FROM t_def_func;
+
+# AUTO_INCREMENT column returns implicit zero default while INSERT still auto-increments
+SELECT DEFAULT(id) FROM t_def_func;
+INSERT INTO t_def_func (nn) VALUES (99);
+SELECT id, nn FROM t_def_func ORDER BY id;
 --error 3773
 SELECT DEFAULT(expr_col) FROM t_def_func;
 --error 3773

@@ -54,10 +54,20 @@ WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte;
 Field 'a' doesn't have a default value
 SELECT DEFAULT(nn) FROM t_def_func;
 Field 'nn' doesn't have a default value
-SELECT DEFAULT(id) FROM t_def_func;
-Field 'id' doesn't have a default value
 SELECT DEFAULT(gen_col) FROM t_def_func;
 Field 'gen_col' doesn't have a default value
+SELECT DEFAULT(id) FROM t_def_func;
+➤ default(id)[4,32,0]  𝄀
+0  𝄀
+0  𝄀
+0
+INSERT INTO t_def_func (nn) VALUES (99);
+SELECT id, nn FROM t_def_func ORDER BY id;
+➤ id[4,32,0]  ¦  nn[4,32,0]  𝄀
+1  ¦  100  𝄀
+2  ¦  222  𝄀
+10  ¦  300  𝄀
+11  ¦  99
 SELECT DEFAULT(expr_col) FROM t_def_func;
 DEFAULT function cannot be used with default value expressions
 SELECT DEFAULT(ts_col) FROM t_def_func;

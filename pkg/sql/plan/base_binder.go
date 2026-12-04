@@ -15132,13 +15132,16 @@ func resolveColumnDefaultFuncExpr(
 		}
 		return moerr.NewNoDefaultForField(ctx, displayColName)
 	}
-	if col == nil || col.GeneratedCol != nil || col.Typ.AutoIncr {
+	if col == nil || col.GeneratedCol != nil {
 		return nil, noDefaultErr()
 	}
 	if isDefaultFuncExpressionDefault(col.Default) {
 		return nil, moerr.NewDefaultAsValGenerated(ctx)
 	}
 	if col.Default == nil || col.Default.Expr == nil {
+		if col.Typ.AutoIncr {
+			return autoIncrImplicitDefaultExpr(ctx, col.Typ)
+		}
 		if col.Typ.NotNullable || (col.Default != nil && !col.Default.NullAbility) {
 			return nil, noDefaultErr()
 		}
@@ -15152,6 +15155,37 @@ func resolveColumnDefaultFuncExpr(
 		}, nil
 	}
 	return getDefaultExprForAssignment(ctx, col, ownerDb, proc, false)
+}
+
+func autoIncrImplicitDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	var expr *plan.Expr
+	switch types.T(typ.Id) {
+	case types.T_int8:
+		expr = makePlan2Int8ConstExprWithType(0)
+	case types.T_int16:
+		expr = makePlan2Int16ConstExprWithType(0)
+	case types.T_int32:
+		expr = makePlan2Int32ConstExprWithType(0)
+	case types.T_int64:
+		expr = makePlan2Int64ConstExprWithType(0)
+	case types.T_uint8:
+		expr = makePlan2Uint8ConstExprWithType(0)
+	case types.T_uint16:
+		expr = makePlan2Uint16ConstExprWithType(0)
+	case types.T_uint32:
+		expr = makePlan2Uint32ConstExprWithType(0)
+	case types.T_uint64:
+		expr = makePlan2Uint64ConstExprWithType(0)
+	case types.T_float32:
+		expr = makePlan2Float32ConstExprWithType(0)
+	case types.T_float64:
+		expr = makePlan2Float64ConstExprWithType(0)
+	default:
+		return nil, moerr.NewInvalidInputf(ctx, "unsupported auto_increment column type %v", types.T(typ.Id))
+	}
+	typ.AutoIncr = false
+	expr.Typ = typ
+	return expr, nil
 }
 
 func isDefaultFuncExpressionDefault(def *plan.Default) bool {

@@ -28,32 +28,49 @@ const defaultMaxDigestLength = 1024
 
 func resolveDigestSettings(proc *process.Process) (sqlMode string, maxDigestLength int) {
 	maxDigestLength = defaultMaxDigestLength
-	if proc == nil || proc.Base == nil || proc.GetResolveVariableFunc() == nil {
+	if proc == nil || proc.Base == nil {
 		return "", maxDigestLength
 	}
+	resolvedSqlMode := false
 	resolve := proc.GetResolveVariableFunc()
-	if v, err := resolve("sql_mode", true, false); err == nil && v != nil {
-		if s, ok := v.(string); ok {
-			sqlMode = s
+	if resolve != nil {
+		if v, err := resolve("sql_mode", true, false); err == nil && v != nil {
+			if s, ok := v.(string); ok {
+				if s == "" && !proc.Base.IsFrontend {
+					if info := proc.GetSessionInfo(); info != nil && info.SqlMode != "" && info.SqlMode != process.EmptySqlModeSentinel {
+						s = info.SqlMode
+					}
+				}
+				sqlMode = s
+				resolvedSqlMode = true
+			}
+		}
+		v, err := resolve("max_digest_length", true, false)
+		if err != nil || v == nil {
+			v, err = resolve("max_digest_length", true, true)
+		}
+		if err == nil && v != nil {
+			switch n := v.(type) {
+			case int64:
+				maxDigestLength = int(n)
+			case uint64:
+				maxDigestLength = int(n)
+			case int32:
+				maxDigestLength = int(n)
+			case uint32:
+				maxDigestLength = int(n)
+			case int:
+				maxDigestLength = n
+			}
 		}
 	}
-	v, err := resolve("max_digest_length", true, false)
-	if err != nil || v == nil {
-		v, err = resolve("max_digest_length", true, true)
-	}
-	if err == nil && v != nil {
-		switch n := v.(type) {
-		case int64:
-			maxDigestLength = int(n)
-		case uint64:
-			maxDigestLength = int(n)
-		case int32:
-			maxDigestLength = int(n)
-		case uint32:
-			maxDigestLength = int(n)
-		case int:
-			maxDigestLength = n
+	if !resolvedSqlMode {
+		if info := proc.GetSessionInfo(); info != nil {
+			sqlMode = info.SqlMode
 		}
+	}
+	if sqlMode == process.EmptySqlModeSentinel {
+		sqlMode = ""
 	}
 	return sqlMode, maxDigestLength
 }
