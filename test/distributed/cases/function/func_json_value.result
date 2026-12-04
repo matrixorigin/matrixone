@@ -616,3 +616,52 @@ Level	Code	Message
 Warning	3141	Invalid JSON text in argument 1 to function json_value: "Miss exponent in number." at position 3.
 select json_value('{"a":1.}', '$' returning signed error on error) as missing_fraction;
 Data truncation: Invalid JSON text in argument 1 to function json_value: "Miss fraction part in number." at position 7.
+set time_zone = '+00:00';
+select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
+zoned_default
+2020-01-01 22:34:56.125000
+select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
+Data truncation: TIME DEFAULT value is out of range in 'json_value'
+set time_zone = '+08:00';
+select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
+datetime_default	time_default
+2020-01-02 06:34:56	06:34:56
+set time_zone = default;
+select json_value('{}', '$.x' returning json default x'3132' on empty) as binary_default;
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select json_value('{}', '$.x' returning json default 1e0 on empty) as approximate_default;
+Data truncation: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+select json_value('{}', '$.x' returning json default 1 on empty) as integer_json, json_value('{}', '$.x' returning json default '12' on empty) as text_json;
+integer_json	text_json
+1	12
+select json_value('{}', '$.x' returning unsigned default -0 on empty) as numeric_zero;
+numeric_zero
+0
+select json_value('{}', '$.x' returning unsigned default '-00' on empty) as text_zero;
+Data truncation: UNSIGNED DEFAULT value is out of range in 'json_value'
+select json_value('"\\uD800"', '$' default 'ERR' on error) as high_surrogate;
+high_surrogate
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 1.
+select json_value('"\\uDC00"', '$' default 'ERR' on error) as low_surrogate;
+low_surrogate
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 1.
+select json_value('{"\\uD800":1}', '$' returning json error on error) as surrogate_key;
+Data truncation: Invalid JSON text in argument 1 to function json_value: "The surrogate pair in string is invalid." at position 2.
+select json_value('"\\uD83D\\uDE00"', '$' returning char) as paired_surrogates;
+paired_surrogates
+😀
+show count(*) warnings;
+@@session.warning_count
+0
+select json_value('"1e+', '$' default 'ERR' on error) as open_string;
+open_string
+ERR
+show warnings;
+Level	Code	Message
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Missing a closing quotation mark in string." at position 4.

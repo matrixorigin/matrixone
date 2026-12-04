@@ -333,18 +333,52 @@ func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
 	}
 }
 
-func TestJSONValueMalformedNumberDiagnostics(t *testing.T) {
+func TestJSONValueMalformedDocumentDiagnostics(t *testing.T) {
 	for _, tc := range []struct{ doc, message string }{
 		{`{"a":1e}`, `Miss exponent in number." at position 7.`},
 		{`1e+`, `Miss exponent in number." at position 3.`},
 		{`{"a":1.}`, `Miss fraction part in number." at position 7.`},
 		{`1.`, `Miss fraction part in number." at position 2.`},
-		{`"1e+`, `Invalid value." at position 4.`},
+		{`"1e+`, `Missing a closing quotation mark in string." at position 4.`},
+		{`{"a":"{`, `Missing a closing quotation mark in string." at position 7.`},
 	} {
 		t.Run(tc.doc, func(t *testing.T) {
 			require.ErrorContains(t, jsonValueDocumentSyntaxError([]byte(tc.doc)), tc.message)
 		})
 	}
+}
+
+func TestJSONValueDocumentSurrogates(t *testing.T) {
+	path, err := ParseJSONValuePath(t.Context(), "$")
+	require.NoError(t, err)
+	for _, tc := range []struct{ doc, position string }{
+		{`"\uD800"`, "1"},
+		{`"\uDC00"`, "1"},
+		{`"\uD800\u0041"`, "1"},
+		{`{"x": 1, "\uD800":2}`, "10"},
+		{`{"x": [0, "abc\uDC00"]}`, "14"},
+	} {
+		t.Run(tc.doc, func(t *testing.T) {
+			matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+			require.Equal(t, jsonValueSourceParseError, matched.state)
+			require.True(t, moerr.IsMoErrCode(matched.err, moerr.ErrJSONValueInvalidDocument))
+			require.ErrorContains(t, matched.err, `The surrogate pair in string is invalid." at position `+tc.position+".")
+		})
+	}
+	for _, tc := range []struct{ doc, text string }{
+		{`"\uD83D\uDE00"`, "😀"},
+		{`"\\uD800"`, `\uD800`},
+		{`"�"`, "�"},
+	} {
+		matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+		require.Equal(t, jsonValueOneValue, matched.state)
+		require.Equal(t, tc.text, matched.text)
+	}
+	legacy, err := types.ParseStringToByteJson(`"\uD800"`)
+	require.NoError(t, err)
+	text, err := legacy.Unquote()
+	require.NoError(t, err)
+	require.Equal(t, "�", text)
 }
 
 func TestJSONValueTextAndScalarBoundaries(t *testing.T) {

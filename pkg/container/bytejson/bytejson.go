@@ -1877,6 +1877,7 @@ type parser struct {
 	depthErr error
 
 	jsonValue    bool
+	jsonValueEnd int
 	jsonValueErr error
 
 	// index maps the keys of a wide object on the stack to their positions,
@@ -1965,6 +1966,20 @@ func (p *parser) checkCancel() bool {
 // when the document is too deep.
 func (p *parser) token() bool {
 	tz := p.tz
+	if p.jsonValue {
+		end := len(p.src) - tz.Remaining()
+		if tz.Kind() == json.KindString {
+			// The tokenizer consumed one string and any leading separators.
+			// Check its raw bytes before taking the decoded key or value.
+			raw := bytes.TrimLeft(p.src[p.jsonValueEnd:end], " \t\r\n,:")
+			if at := invalidJSONSurrogate(util.UnsafeBytesToString(raw)); at >= 0 {
+				p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx,
+					"The surrogate pair in string is invalid.", end-len(raw)+at)
+				return false
+			}
+		}
+		p.jsonValueEnd = end
+	}
 	switch tz.Delim() {
 	case '{', '[':
 		return p.openGroup(tz.Delim() == '{')
@@ -1975,7 +1990,7 @@ func (p *parser) token() bool {
 	if tz.IsKey() {
 		if p.jsonValue {
 			// Preserve the diagnostic at EOF as well as before a bad token.
-			rest := bytes.TrimLeft(p.src[len(p.src)-tz.Remaining():], " \t\r\n")
+			rest := bytes.TrimLeft(p.src[p.jsonValueEnd:], " \t\r\n")
 			if len(rest) == 0 || rest[0] != ':' {
 				p.jsonValueErr = moerr.NewJSONValueInvalidDocument(p.ctx,
 					"Missing a colon after a name of object member.", len(p.src)-len(rest))

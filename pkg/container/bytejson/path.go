@@ -387,7 +387,7 @@ func (pg *pathGenerator) generateKey(legs []subPath, jsonValue bool) ([]subPath,
 // JSON path member names use JSON string escapes. The standard decoder
 // replaces unpaired UTF-16 surrogates, so reject them before decoding.
 func decodeJSONValuePathMember(raw string) (string, error) {
-	if !utf8.ValidString(raw) || !validPathSurrogates(raw) {
+	if !utf8.ValidString(raw) || invalidJSONSurrogate(raw) >= 0 {
 		return "", strconv.ErrSyntax
 	}
 	var key string
@@ -395,36 +395,39 @@ func decodeJSONValuePathMember(raw string) (string, error) {
 	return key, err
 }
 
-func validPathSurrogates(raw string) bool {
+// invalidJSONSurrogate returns the byte index of an invalid Unicode escape in
+// a raw JSON string, or -1 when every UTF-16 surrogate is paired.
+func invalidJSONSurrogate(raw string) int {
 	for i := 0; i+1 < len(raw); i++ {
 		if raw[i] != '\\' {
 			continue
 		}
+		escape := i
 		i++
 		if raw[i] != 'u' || i+4 >= len(raw) {
 			continue
 		}
 		value, err := strconv.ParseUint(raw[i+1:i+5], 16, 16)
 		if err != nil {
-			return false
+			return escape
 		}
 		i += 4
 		if value >= 0xdc00 && value <= 0xdfff {
-			return false
+			return escape
 		}
 		if value < 0xd800 || value > 0xdbff {
 			continue
 		}
 		if i+6 >= len(raw) || raw[i+1:i+3] != "\\u" {
-			return false
+			return escape
 		}
 		low, err := strconv.ParseUint(raw[i+3:i+7], 16, 16)
 		if err != nil || low < 0xdc00 || low > 0xdfff {
-			return false
+			return escape
 		}
 		i += 6
 	}
-	return true
+	return -1
 }
 
 func isJSONValuePathIdentifier(key string) bool {

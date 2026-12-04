@@ -322,3 +322,29 @@ show warnings;
 select json_value('1e+', '$' returning signed default 7 on error) as missing_exponent_eof;
 show warnings;
 select json_value('{"a":1.}', '$' returning signed error on error) as missing_fraction;
+
+-- Offset-bearing string DEFAULTs normalize at binding, including date rollover and fractional seconds.
+set time_zone = '+00:00';
+select date_format(json_value('{}', '$.x' returning datetime(3) default '2020-01-02 12:34:56.1250+14:00' on empty), '%Y-%m-%d %H:%i:%s.%f') as zoned_default;
+select json_value('{}', '$.x' returning time(3) default '2020-01-02 12:34:56.1251+14:00' on empty) as surplus_time_scale;
+set time_zone = '+08:00';
+select json_value('{}', '$.x' returning datetime default '2020-01-02 12:34:56+14:00' on empty) as datetime_default, json_value('[]', '$' returning time default '2020-01-02 12:34:56+14:00' on error) as time_default;
+set time_zone = default;
+
+-- A JSON DEFAULT keeps the SQL literal's source charset and numeric domain.
+select json_value('{}', '$.x' returning json default x'3132' on empty) as binary_default;
+select json_value('{}', '$.x' returning json default 1e0 on empty) as approximate_default;
+select json_value('{}', '$.x' returning json default 1 on empty) as integer_json, json_value('{}', '$.x' returning json default '12' on empty) as text_json;
+select json_value('{}', '$.x' returning unsigned default -0 on empty) as numeric_zero;
+select json_value('{}', '$.x' returning unsigned default '-00' on empty) as text_zero;
+
+-- String escapes are validated before decoding keys and values.
+select json_value('"\\uD800"', '$' default 'ERR' on error) as high_surrogate;
+show warnings;
+select json_value('"\\uDC00"', '$' default 'ERR' on error) as low_surrogate;
+show warnings;
+select json_value('{"\\uD800":1}', '$' returning json error on error) as surrogate_key;
+select json_value('"\\uD83D\\uDE00"', '$' returning char) as paired_surrogates;
+show count(*) warnings;
+select json_value('"1e+', '$' default 'ERR' on error) as open_string;
+show warnings;

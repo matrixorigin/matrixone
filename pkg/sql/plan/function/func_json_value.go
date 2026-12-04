@@ -386,9 +386,11 @@ func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
 			reason, pos = "The document is empty.", len(doc)
 		case message == "unexpected end of JSON input":
 			pos = len(doc)
-			if len(doc) != 0 && doc[pos-1] == '{' {
+			if jsonValueEndsInsideString(doc) {
+				reason = "Missing a closing quotation mark in string."
+			} else if len(doc) != 0 && doc[pos-1] == '{' {
 				reason = "Missing a name for object member."
-			} else if missing := jsonValueMissingNumberPart(doc); missing != "" && !jsonValueEndsInsideString(doc) {
+			} else if missing := jsonValueMissingNumberPart(doc); missing != "" {
 				reason = missing
 			}
 		case strings.Contains(message, "after top-level value"):
@@ -1053,6 +1055,20 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 	case types.T_date:
 		return parseJSONValueDate(e, target)
 	case types.T_time, types.T_datetime:
+		if wall, offset, ok := jsonValueDatetimeOffset(strings.TrimSpace(text)); ok {
+			if !jsonValueTemporalDefaultScaleFits(wall, target.Scale) {
+				return nil, moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
+			}
+			value, err := jsonValueDatetime(wall, target.Scale, false, false)
+			if err != nil {
+				return nil, err
+			}
+			value = normalizeJSONValueDefaultOffset(value, offset, jsonValueDefaultTimeZone(proc))
+			if target.Oid == types.T_time {
+				return value.ToTime(target.Scale), nil
+			}
+			return value, nil
+		}
 		if !jsonValueTemporalDefaultScaleFits(text, target.Scale) {
 			return nil, moerr.NewPreparedParamOutOfRange(ctx, jsonValueTargetName(target.Oid)+" DEFAULT", "json_value")
 		}
@@ -1121,10 +1137,7 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	var wall types.Datetime
 	var clock types.Time
 	var rendered string
-	loc := time.UTC
-	if proc != nil && proc.GetSessionInfo().TimeZone != nil {
-		loc = proc.GetSessionInfo().TimeZone
-	}
+	loc := jsonValueDefaultTimeZone(proc)
 	switch temporal {
 	case "date":
 		v, err := types.ParseDateCastWithoutTime(jsonValueCompactDate(strings.TrimSpace(text)))
@@ -1160,8 +1173,7 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 		}
 		wall = v
 		if hasOffset {
-			ts := v.ConvertToGoTime(time.FixedZone("", offset))
-			wall = types.DatetimeFromUnixWithNsec(loc, ts.Unix(), int64(ts.Nanosecond()))
+			wall = normalizeJSONValueDefaultOffset(v, offset, loc)
 		}
 		clock = wall.ToTime(6)
 		rendered = wall.String2(jsonValueTemporalLiteralScale(local))
@@ -1184,6 +1196,18 @@ func jsonValueTypedTemporalDefault(ctx context.Context, text, temporal string, t
 	default:
 		return nil, rendered, nil
 	}
+}
+
+func jsonValueDefaultTimeZone(proc *process.Process) *time.Location {
+	if proc != nil && proc.GetSessionInfo().TimeZone != nil {
+		return proc.GetSessionInfo().TimeZone
+	}
+	return time.UTC
+}
+
+func normalizeJSONValueDefaultOffset(wall types.Datetime, offset int, loc *time.Location) types.Datetime {
+	ts := wall.ConvertToGoTime(time.FixedZone("", offset))
+	return types.DatetimeFromUnixWithNsec(loc, ts.Unix(), int64(ts.Nanosecond()))
 }
 
 func jsonValueTemporalLiteralScale(text string) int32 {
