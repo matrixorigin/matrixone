@@ -14,6 +14,8 @@ jobs:
     runs-on: amd64-mo-shanghai-ut-safe
     environment: ci
     timeout-minutes: 60
+    outputs:
+      case_results: ${{ steps.live_s3.outputs.case_results }}
     defaults:
       run:
         shell: bash
@@ -54,6 +56,7 @@ jobs:
           export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
           go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
       - name: "Live S3: object operations, streaming upload, prefix tree"
+        id: live_s3
         timeout-minutes: 6
         env:
           IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
@@ -66,18 +69,18 @@ jobs:
   notify:
     name: Report to Quality Engineering
     needs: s3
-    if: ${{ always() && github.repository == 'matrixorigin/matrixone' && needs.s3.result != 'skipped' }}
+    if: ${{ always() && github.repository == 'matrixorigin/matrixone' && needs.s3.result == 'failure' }}
     runs-on: ubuntu-latest
     environment: qe-s3-notify
     permissions: {}
     timeout-minutes: 3
     steps:
       # Do not check out tested code or give the S3 runner the QE webhook.
-      - name: Send the result to the QE WeCom group
+      - name: Send the failure result to the QE WeCom group
         shell: bash
         env:
           QE_WEBHOOK: ${{ secrets.WECHAT_QE_S3_BOT_WEBHOOK }}
-          S3_RESULT: ${{ needs.s3.result }}
+          CASE_RESULTS: ${{ needs.s3.outputs.case_results }}
         run: |
           python3 - <<'PY'
           import http.client
@@ -96,13 +99,26 @@ jobs:
                   or len(keys) != 1 or not keys[0]):
               raise SystemExit("Configure WECHAT_QE_S3_BOT_WEBHOOK in qe-s3-notify")
 
-          result = os.environ["S3_RESULT"]
+          try:
+              cases = json.loads(os.environ.get("CASE_RESULTS", ""))
+          except ValueError:
+              cases = None
+          names = ("basic", "streaming_write", "tree")
+          valid_states = ("PASS", "FAIL", "SKIP", "NOT RUN", "NO RESULT", "MULTIPLE RESULTS")
+          if not isinstance(cases, dict) or any(cases.get(name) not in valid_states for name in names):
+              detail = "无用例结果，请查看 Actions 的失败步骤"
+          else:
+              failed = [f"{name} ({cases[name]})" for name in names if cases[name] != "PASS"]
+              detail = "、".join(failed) if failed else "三项用例通过，但整体校验失败，请查看 Actions"
           branch = os.environ["GITHUB_REF_NAME"]
           commit = os.environ["GITHUB_SHA"]
           repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
           run_url = f'{repo_url}/actions/runs/{os.environ["GITHUB_RUN_ID"]}/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}'
-          title = "S3 检查通过" if result == "success" else "S3 检查未通过，请检查"
-          content = f"**{title} ({result})**\n> 分支：`{branch}`\n> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n> [查看 Actions]({run_url})"
+          content = (
+              f"**S3 Post-Commit 检查失败**\n> 分支：`{branch}`\n"
+              f"> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n"
+              f"> 失败详情：{detail}\n> [查看 Actions]({run_url})"
+          )
           body = json.dumps({"msgtype": "markdown", "markdown": {"content": content}}).encode()
           try:
               with closing(http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=15)) as conn:
