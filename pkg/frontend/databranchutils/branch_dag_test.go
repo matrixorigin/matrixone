@@ -206,6 +206,19 @@ func TestDAGFunctionality(t *testing.T) {
 	})
 }
 
+func TestRebuildGenerationsDoNotCrossForks(t *testing.T) {
+	dag := NewDAG([]DataBranchMetadata{
+		{TableID: 10},
+		{TableID: 11, PTableID: 10, LineageOnly: true},
+		{TableID: 12, PTableID: 11, LineageOnly: true},
+		{TableID: 20, PTableID: 11},
+		{TableID: 21, PTableID: 20, LineageOnly: true},
+	})
+
+	require.Equal(t, [][]uint64{{10, 11, 12}, {10, 11, 12}, {20, 21}, {99}},
+		dag.RebuildGenerations([]uint64{10, 11, 21, 99}))
+}
+
 func TestPathFromRoot(t *testing.T) {
 	dag := NewDAG([]DataBranchMetadata{
 		{TableID: 2, PTableID: 1, CloneTS: 20},

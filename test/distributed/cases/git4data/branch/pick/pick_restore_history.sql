@@ -7,16 +7,36 @@ insert into root values(1,10),(2,20);
 data branch create table src from root;
 data branch create table dst from root;
 delete from dst where k=2;
+create table plain(k int primary key,v int);
+insert into plain values(2,20);
 commit;
 create snapshot pick_restore_state for database pick_restored;
 drop database pick_restored;
 restore database pick_restored {snapshot=pick_restore_state};
 use pick_restored;
+-- Create the independent targets between two physical generations of src.
+alter table src modify column v int, algorithm=copy;
 create table fresh_fail(k int primary key,v int);
 create table fresh_skip(k int primary key,v int);
+-- Replacing the root before its first commit leaves no original catalog row.
+begin;
+create table no_committed_root(k int primary key,v int);
+insert into no_committed_root values(9,90);
+alter table no_committed_root modify column v int, algorithm=copy;
+commit;
+begin;
+create table other_root(k int primary key,v int);
+insert into other_root values(9,90);
+data branch create table other_live from other_root;
+data branch create table other_dropped from other_root;
+commit;
+alter table other_root modify column v int, algorithm=copy;
+alter table src modify column v int, algorithm=copy;
 create snapshot pick_restore_lo for account sys;
 update src set v=52 where k=2;
 insert into src values(3,80);
+update plain set v=52 where k=2;
+insert into plain values(3,80);
 create snapshot pick_restore_hi for account sys;
 -- @regex("branch history unavailable after restore", true)
 data branch pick src into dst between snapshot pick_restore_lo and pick_restore_hi;
@@ -31,6 +51,16 @@ data branch pick src into fresh_fail between snapshot pick_restore_lo and pick_r
 select k,v from fresh_fail order by k;
 data branch pick src into fresh_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
 select k,v from fresh_skip order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into no_committed_root between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from no_committed_root order by k;
+-- The current physical generation still proves that the fork's root is live.
+data branch pick plain into other_live between snapshot pick_restore_lo and pick_restore_hi;
+select k,v from other_live order by k;
+-- The independent fork's original root is visible at the child creation commit.
+drop table other_root;
+data branch pick plain into other_dropped between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from other_dropped order by k;
 data branch pick src into dst between snapshot pick_restore_lo and pick_restore_hi when conflict accept;
 select k,v from dst order by k;
 drop snapshot pick_restore_hi;
