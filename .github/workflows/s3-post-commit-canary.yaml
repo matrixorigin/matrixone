@@ -18,7 +18,7 @@ jobs:
     steps:
       - id: targets
         run: |
-          echo 'matrix={"include":[{"branch":"main","sha":"b59ebd63368b9e3310a605f0499ec63d9e41a637","ref":"refs/pull/33850/head"},{"branch":"4.2-dev","sha":"9f8c680c08d06ffd8c793e1d4575a1aff4fbd774","ref":"refs/pull/33851/head"}]}' >> "$GITHUB_OUTPUT"
+          echo 'matrix={"include":[{"branch":"main","sha":"daeefe51c6f10e3a00d8bce6568d105732f67e93","ref":"refs/pull/33850/head"},{"branch":"4.2-dev","sha":"27f559a6144bb8c8f5236d48ee43db2ec883daf3","ref":"refs/pull/33851/head"}]}' >> "$GITHUB_OUTPUT"
   prime:
     name: Verify native cache and seed Go cache · ${{ matrix.branch }}
     needs: revisions
@@ -31,7 +31,7 @@ jobs:
       target-sha: ${{ matrix.sha }}
       target-ref: ${{ matrix.ref }}
       slot: ${{ matrix.branch == 'main' && 'main-prime' || '42-prime' }}
-      cache-namespace: canary-20261204-s3-review-v2
+      cache-namespace: canary-20261204-s3-review-v3
       expect-cache-hit: false
     secrets:
       S3ENDPOINT: ${{ secrets.S3ENDPOINT }}
@@ -51,7 +51,7 @@ jobs:
       target-sha: ${{ matrix.sha }}
       target-ref: ${{ matrix.ref }}
       slot: ${{ matrix.branch == 'main' && 'main-warm' || '42-warm' }}
-      cache-namespace: canary-20261204-s3-review-v2
+      cache-namespace: canary-20261204-s3-review-v3
       expect-cache-hit: true
     secrets:
       S3ENDPOINT: ${{ secrets.S3ENDPOINT }}

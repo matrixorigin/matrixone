@@ -80,6 +80,7 @@ jobs:
           path: canary-controls
           sparse-checkout: |
             /.github/ci/s3_post_commit.py
+            /.github/ci/test_s3_post_commit.py
             /.github/actions/s3-native/
           sparse-checkout-cone-mode: false
           persist-credentials: false
@@ -97,6 +98,8 @@ jobs:
           set -euo pipefail
           [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$TARGET_SHA" ]]
           echo "Source revision under test: $TARGET_SHA"
+      - name: Verify S3 driver failure contracts
+        run: python3 -m unittest discover -s canary-controls/.github/ci -p test_s3_post_commit.py
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         timeout-minutes: 10
