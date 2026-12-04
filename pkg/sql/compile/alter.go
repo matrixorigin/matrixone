@@ -367,14 +367,15 @@ func (c *Compile) inspectAlterDataBranchLineageState(
 ) (alterDataBranchLineagePlan, error) {
 	hasLiveLineage := false
 	var err error
+	var dag databranchutils.BranchReclaimDag
 	if participates {
 		// ALTER-only rows preserve physical history for a snapshot or PITR but
 		// are not logical data branches. Inspect the complete connected
 		// component so an ALTER generation neither triggers a false transaction
 		// restriction nor hides a live logical sibling behind an ancestor.
-		dag, dagErr := c.loadAlterDataBranchDAG(false)
-		if dagErr != nil {
-			return alterDataBranchLineagePlan{}, dagErr
+		dag, err = c.loadAlterDataBranchDAG(false)
+		if err != nil {
+			return alterDataBranchLineagePlan{}, err
 		}
 		if dag.ComponentHasLiveLogicalBranch(oldTableID) {
 			op := c.proc.GetTxnOperator()
@@ -407,6 +408,12 @@ func (c *Compile) inspectAlterDataBranchLineageState(
 			oldTableID, databaseName, tableName, lockHistoricalSource,
 		); err != nil {
 			return alterDataBranchLineagePlan{}, err
+		}
+		if !preserveHistoricalSource && participates {
+			preserveHistoricalSource, err = c.alterHasHistoricalLogicalBranch(dag, oldTableID)
+			if err != nil {
+				return alterDataBranchLineagePlan{}, err
+			}
 		}
 		if !preserveHistoricalSource {
 			return alterDataBranchLineagePlan{}, nil
@@ -662,7 +669,31 @@ func loadAlterDataBranchSnapshots(
 		1,
 		&sources,
 	)
+	for i := range sources {
+		sources[i].UserSnapshot = true
+	}
 	return sources, err
+}
+
+func loadAlterDataBranchDatabaseSnapshotTableIDs(
+	query alterDataBranchQuery, sources []databranchutils.HistoricalSource, tableIDs []uint64,
+) ([]uint64, error) {
+	var tables []uint64
+	for _, sql := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+		res, err := query(sql)
+		if err != nil {
+			res.Close()
+			return nil, err
+		}
+		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+			if rows != 0 {
+				tables = append(tables, vector.MustFixedColNoTypeCheck[uint64](cols[0])...)
+			}
+			return true
+		})
+		res.Close()
+	}
+	return tables, nil
 }
 
 func loadAlterDataBranchHistoricalSourcesWithQuery(
@@ -694,6 +725,62 @@ func loadAlterDataBranchHistoricalSourcesWithQuery(
 	return sources, nil
 }
 
+func loadLineageSnapshotAccountIDs(query alterDataBranchQuery, accounts []string, branchOwners []uint32) ([]uint32, error) {
+	res, err := query(databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
+	if err != nil {
+		res.Close()
+		return nil, err
+	}
+	defer res.Close()
+	var ids []uint32
+	res.ReadRows(func(rows int, cols []*vector.Vector) bool {
+		if rows != 0 {
+			for _, id := range vector.MustFixedColNoTypeCheck[int32](cols[0]) {
+				ids = append(ids, uint32(id))
+			}
+		}
+		return true
+	})
+	return ids, nil
+}
+
+func (c *Compile) alterHasHistoricalLogicalBranch(dag databranchutils.BranchReclaimDag, oldTableID uint64) (bool, error) {
+	retired, branchOwners := dag.RetiredLogicalBranches(dag.ComponentIDs(oldTableID))
+	if len(retired) == 0 {
+		return false, nil
+	}
+	query := func(owner uint32, sql string) (executor.Result, error) {
+		return c.runSqlWithResult(sql, int32(owner))
+	}
+	systemQuery := func(sql string) (executor.Result, error) {
+		return query(catalog.System_Account, sql)
+	}
+	owners := []uint32{catalog.System_Account}
+	if len(branchOwners) != 0 {
+		tenants, err := loadLineageSnapshotAccountIDs(systemQuery, nil, branchOwners)
+		if err != nil {
+			return false, err
+		}
+		owners = append(owners, tenants...)
+	}
+	var sources []databranchutils.HistoricalSource
+	for _, owner := range owners {
+		local, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
+			return query(owner, sql+" and level in ('database','table')")
+		})
+		if err != nil {
+			return false, err
+		}
+		sources = append(sources, local...)
+	}
+	historical, err := databranchutils.HistoricalSnapshotBranchIDs(sources, retired,
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
+			return loadAlterDataBranchDatabaseSnapshotTableIDs(systemQuery, sources, tableIDs)
+		},
+	)
+	return len(historical) != 0, err
+}
+
 func completeAlterLineageCompactionPlan(
 	dag databranchutils.BranchReclaimDag, edges map[uint64]databranchutils.HistoricalLineageEdge,
 	now time.Time, query func(uint32, string) (executor.Result, error),
@@ -703,24 +790,15 @@ func completeAlterLineageCompactionPlan(
 	if err != nil {
 		return databranchutils.AlterLineageCompactionPlan{}, err
 	}
-	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, func(accounts []string) ([]databranchutils.HistoricalSource, error) {
-		res, err := systemQuery(databranchutils.LineageSnapshotAccountsSQL(accounts))
+	loadTenantSnapshots := func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+		ids, err := loadLineageSnapshotAccountIDs(systemQuery, accounts, branchOwners)
 		if err != nil {
-			res.Close()
 			return nil, err
 		}
-		var ids []int32
-		res.ReadRows(func(rows int, cols []*vector.Vector) bool {
-			if rows != 0 {
-				ids = append(ids, vector.MustFixedColNoTypeCheck[int32](cols[0])...)
-			}
-			return true
-		})
-		res.Close()
 		var local []databranchutils.HistoricalSource
 		for _, id := range ids {
 			snapshots, err := loadAlterDataBranchSnapshots(func(sql string) (executor.Result, error) {
-				return query(uint32(id), sql)
+				return query(id, sql)
 			})
 			if err != nil {
 				return nil, err
@@ -728,7 +806,12 @@ func completeAlterLineageCompactionPlan(
 			local = append(local, snapshots...)
 		}
 		return local, nil
-	})
+	}
+	return databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, loadTenantSnapshots,
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
+			return loadAlterDataBranchDatabaseSnapshotTableIDs(systemQuery, sources, tableIDs)
+		},
+	)
 }
 
 func (c *Compile) planAlterLineageCompaction(
@@ -2153,6 +2236,14 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 			}, accountId, c.proc.GetSessionInfo().Account, dbName, tblName, oldId, sourceLogicalID, false)
 			if err != nil {
 				return err
+			}
+			if !covered {
+				// A snapshot may own a retired branch in another database.
+				// K keeps that branch's lineage stable while we publish.
+				covered, err = c.alterHasHistoricalLogicalBranch(component, oldId)
+				if err != nil {
+					return err
+				}
 			}
 			// A historical owner of an older generation may use its old name.
 			// Extend a live component and leave expiry to the gated compactor.

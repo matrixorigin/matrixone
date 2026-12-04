@@ -202,6 +202,7 @@ func loadHistoricalSnapshots(
 			if err != nil {
 				return nil, err
 			}
+			source.UserSnapshot = true
 			sources = append(sources, source)
 		}
 	}
@@ -245,8 +246,8 @@ func loadHistoricalSources(
 	return sources, nil
 }
 
-func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string) ([]databranchutils.HistoricalSource, error) {
-	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts))
+func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+	results, err := historicalLineageQuery(ctx, bh, databranchutils.LineageSnapshotAccountsSQL(accounts, branchOwners...))
 	if err != nil {
 		return nil, err
 	}
@@ -269,6 +270,28 @@ func loadLineageTenantSnapshots(ctx context.Context, bh BackgroundExec, accounts
 		sources = append(sources, snapshots...)
 	}
 	return sources, nil
+}
+
+func loadHistoricalDatabaseSnapshotTableIDs(
+	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
+) ([]uint64, error) {
+	var tables []uint64
+	for _, query := range databranchutils.HistoricalDatabaseSnapshotTableQueries(sources, tableIDs) {
+		results, err := historicalLineageQuery(ctx, bh, query)
+		if err != nil {
+			return nil, err
+		}
+		for _, result := range results {
+			for row := uint64(0); row < result.GetRowCount(); row++ {
+				id, err := result.GetUint64(ctx, row, 0)
+				if err != nil {
+					return nil, err
+				}
+				tables = append(tables, id)
+			}
+		}
+	}
+	return tables, nil
 }
 
 func historicalSourceFromResult(
@@ -325,9 +348,14 @@ func compactHistoricalAlterLineageWithBH(
 	if err != nil {
 		return err
 	}
-	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources, func(accounts []string) ([]databranchutils.HistoricalSource, error) {
-		return loadLineageTenantSnapshots(sysCtx, bh, accounts)
-	})
+	plan, err := databranchutils.CompleteAlterLineageCompactionPlan(dag, edges, sources,
+		func(accounts []string, branchOwners []uint32) ([]databranchutils.HistoricalSource, error) {
+			return loadLineageTenantSnapshots(sysCtx, bh, accounts, branchOwners)
+		},
+		func(sources []databranchutils.HistoricalSource, tableIDs []uint64) ([]uint64, error) {
+			return loadHistoricalDatabaseSnapshotTableIDs(sysCtx, bh, sources, tableIDs)
+		},
+	)
 	if err != nil || len(plan.TableIDs) == 0 {
 		return err
 	}
