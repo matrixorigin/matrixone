@@ -2294,6 +2294,9 @@ func (txn *Transaction) resolveCompactTablesLocked(ctx context.Context) (map[tab
 // sharing. A later DELETE must nevertheless apply them before assigning new
 // RowIDs to the surviving rows. The caller holds txn.Lock, before workers start.
 func (txn *Transaction) mergeCloneRowDeletesLocked(objects map[cnObjectKey]map[objectio.Blockid][]int64) {
+	if len(objects) == 0 {
+		return
+	}
 	for _, blocks := range objects {
 		for block, offsets := range blocks {
 			// These slices may alias deletedBlocks. Keep its marks unchanged
@@ -2328,12 +2331,27 @@ func (txn *Transaction) mergeCloneRowDeletesLocked(objects map[cnObjectKey]map[o
 	}
 }
 
-// retireCloneRowDeletesLocked removes deletes that were materialized into the
-// replacement objects. Their old RowIDs must not be sent to TN at commit. Keep
-// unrelated deletes (including siblings sharing the same object) intact, and
-// detach pinned batches instead of modifying an active reader's snapshot.
-// Only call this after every object rewrite has succeeded.
+// retireCloneRowDeletesLocked consumes only deletes embodied in replacement
+// objects. Stage every pinned-batch copy before changing the workspace, so a
+// failed allocation leaves the old RowIDs, selections and accounting intact.
+// The caller holds txn.Lock and has finished every other fallible rewrite step.
 func (txn *Transaction) retireCloneRowDeletesLocked(objects map[cnObjectKey]struct{}) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	type retirement struct {
+		index int
+		sels  []int64
+		copy  *batch.Batch
+	}
+	var retirements []retirement
+	defer func() {
+		for _, pending := range retirements {
+			if pending.copy != nil {
+				pending.copy.Clean(txn.proc.Mp())
+			}
+		}
+	}()
 	for i := range txn.writes {
 		entry := &txn.writes[i]
 		if entry.typ != DELETE || entry.fileName != "" || entry.bat == nil || entry.bat.IsEmpty() ||
@@ -2352,25 +2370,37 @@ func (txn *Transaction) retireCloneRowDeletesLocked(objects map[cnObjectKey]stru
 		sels = append(sels, txn.batchSelectList[entry.bat]...)
 		slices.Sort(sels)
 		sels = slices.Compact(sels)
-		if len(sels) == entry.bat.RowCount() {
-			txn.releaseWorkspaceEntryBatchLocked(i)
-			continue
-		}
-		bat := entry.bat
-		if txn.batchPinned(bat) {
-			copy, err := bat.Dup(txn.proc.Mp())
+		pending := retirement{index: i, sels: sels}
+		if len(sels) != entry.bat.RowCount() && txn.batchPinned(entry.bat) {
+			copy, err := entry.bat.Dup(txn.proc.Mp())
 			if err != nil {
 				return err
 			}
-			txn.releaseWorkspaceEntryBatchLocked(i)
-			bat = copy
+			pending.copy = copy
+		}
+		retirements = append(retirements, pending)
+	}
+	// No operation below can fail. Readers retain their pinned originals;
+	// untouched tables and objects retain their physical RowIDs and PKs.
+	for i := range retirements {
+		pending := &retirements[i]
+		entry := &txn.writes[pending.index]
+		if len(pending.sels) == entry.bat.RowCount() {
+			txn.releaseWorkspaceEntryBatchLocked(pending.index)
+			continue
+		}
+		bat := entry.bat
+		if pending.copy != nil {
+			txn.releaseWorkspaceEntryBatchLocked(pending.index)
+			bat = pending.copy
+			pending.copy = nil
 		} else {
 			txn.unaccountWorkspaceEntryLocked(entry)
 			delete(txn.batchSelectList, bat)
 		}
-		// Unlike INSERT compaction, shrinking deletes must preserve the
-		// original RowIDs of surviving entries, not renumber their offsets.
-		bat.Shrink(sels, true)
+		// Delete RowIDs still address physical source objects. Do not use
+		// INSERT compaction's workspace-row offset renumbering here.
+		bat.Shrink(pending.sels, true)
 		entry.bat = bat
 		txn.accountWorkspaceEntryLocked(entry)
 	}
@@ -2625,7 +2655,10 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 		}
 	}
 	retiredStats := make([]objectio.ObjectStats, 0, len(dirtyObjects))
-	retiredObjects := make(map[cnObjectKey]struct{}, len(dirtyObjects))
+	var retiredObjects map[cnObjectKey]struct{}
+	if txn.isCloneTxn.Load() {
+		retiredObjects = make(map[cnObjectKey]struct{}, len(dirtyObjects))
+	}
 	for _, object := range dirtyObjects {
 		locker.Lock()
 		failed := rewriteErr != nil
@@ -2634,7 +2667,9 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 			break
 		}
 		retiredStats = append(retiredStats, object.stats)
-		retiredObjects[object.key] = struct{}{}
+		if retiredObjects != nil {
+			retiredObjects[object.key] = struct{}{}
+		}
 		waiter.Add(1)
 		if submitErr := txn.compactWorker.Submit(func() {
 			defer waiter.Done()

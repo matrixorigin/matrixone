@@ -48,11 +48,16 @@ func TestCloneRewriteRollsBackUnflushedIndexedDeletesAcrossCNs(t *testing.T) {
 	testCloneRewriteKeepsInheritedDeletesAcrossCNs(t, cloneDeleteTestOptions{indexed: true, rollback: true})
 }
 
+func TestDataBranchRewriteKeepsUnflushedDeletesAcrossCNs(t *testing.T) {
+	testCloneRewriteKeepsInheritedDeletesAcrossCNs(t, cloneDeleteTestOptions{databaseBranch: true})
+}
+
 type cloneDeleteTestOptions struct {
-	flushDelete  bool
-	secondObject bool
-	indexed      bool
-	rollback     bool
+	flushDelete    bool
+	secondObject   bool
+	indexed        bool
+	rollback       bool
+	databaseBranch bool
 }
 
 func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, opts cloneDeleteTestOptions) {
@@ -121,7 +126,11 @@ func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, opts cloneDele
 
 		const dbName = "clone_persisted_delete_cross_cn"
 		const source = dbName + ".src"
-		const clone = dbName + ".copy_t"
+		const branchDB = dbName + "_branch"
+		clone := dbName + ".copy_t"
+		if opts.databaseBranch {
+			clone = branchDB + ".src"
+		}
 		const sibling = dbName + ".sibling"
 		// Finish cleanup before the fixture releases its lock. Use a new
 		// session for DROP so cleanup also works if the writer disconnected.
@@ -130,6 +139,10 @@ func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, opts cloneDele
 			defer cancel()
 			_, err := writer.ExecContext(cleanupCtx, "rollback")
 			assert.NoError(t, err, "roll back the clone test session")
+			if opts.databaseBranch {
+				_, err = dbs[0].ExecContext(cleanupCtx, "drop database if exists "+branchDB)
+				assert.NoError(t, err, "drop the branched database")
+			}
 			_, err = dbs[0].ExecContext(cleanupCtx, "drop database if exists "+dbName)
 			assert.NoError(t, err, "drop the clone test database")
 		}()
@@ -168,12 +181,19 @@ func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, opts cloneDele
 		writerClient := services[0].RawService().(cnservice.Service).GetTxnClient()
 		before := writerClient.GetLatestCommitTS()
 		exec("begin")
-		exec("create table " + clone + " clone " + source)
+		if opts.databaseBranch {
+			exec("data branch create database " + branchDB + " from " + dbName)
+		} else {
+			exec("create table " + clone + " clone " + source)
+		}
 		checkRows(t, writer, clone, wantSource)
 		exec("delete from " + clone + " where id=3")
 		checkRows(t, writer, source, wantSource)
 		checkRows(t, writer, sibling, wantSource)
 		checkRows(t, writer, clone, wantClone)
+		if opts.databaseBranch {
+			checkRows(t, writer, branchDB+".sibling", wantSource)
+		}
 		visibleAt := before
 		if opts.rollback {
 			exec("rollback")
@@ -202,6 +222,9 @@ func testCloneRewriteKeepsInheritedDeletesAcrossCNs(t *testing.T, opts cloneDele
 					return
 				}
 				checkRows(t, conn, clone, wantClone)
+				if opts.databaseBranch {
+					checkRows(t, conn, branchDB+".sibling", wantSource)
+				}
 			})
 		}
 	})
