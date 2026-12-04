@@ -37,7 +37,7 @@ func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 			return restoreSystemDatabaseWithPitr(ctx, "", bh, "p", 123, 42)
 		}},
 		{"cross-account timestamp", func(ctx context.Context, bh BackgroundExec) error {
-			return restoreSystemDatabaseFromTS(ctx, "", bh, 123, 42, 43)
+			return restoreSystemDatabaseFromTS(ctx, "", bh, 123, 42, 43, false)
 		}},
 	} {
 		t.Run(family.name, func(t *testing.T) {
