@@ -300,8 +300,16 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	require.NoError(t, s2.store.startReplica(1, 2, peers, false))
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// A leader that steps down discards pending read-index requests without
+	// failing them, so each probe needs its own deadline: a read borrowing the
+	// test-wide deadline blocks Eventually until that deadline expires.
+	readMembershipFrom := func(s *Service) (*dragonboat.Membership, error) {
+		readCtx, readCancel := context.WithTimeout(context.Background(), time.Second)
+		defer readCancel()
+		return s.store.nh.SyncGetShardMembership(readCtx, 1)
+	}
 	readMembership := func() (*dragonboat.Membership, error) {
-		return s1.store.nh.SyncGetShardMembership(ctx, 1)
+		return readMembershipFrom(s1)
 	}
 	var membership *dragonboat.Membership
 	require.Eventually(t, func() bool {
@@ -358,7 +366,7 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	require.False(t, s3c.store.localReplicaPresent(1, 3))
 	require.True(t, s3c.store.localReplicaPresent(1, 4))
 	require.Eventually(t, func() bool {
-		current, readErr := s2.store.nh.SyncGetShardMembership(ctx, 1)
+		current, readErr := readMembershipFrom(s2)
 		return readErr == nil && current.Nodes[4] == s3c.ID()
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 100*time.Millisecond)
 }
