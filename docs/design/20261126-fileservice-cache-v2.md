@@ -312,10 +312,14 @@ snapshots, `load_file` and datalinks, legacy column replay.
 - Removing the files is cleanup: the bytes are unreadable before it runs.
 - **A delete drops the publications begun before it (decision, 2026-12-04).** A write
   fences its object from before its upload until it returns, and every publication fences
-  its object from its begin until it is released. A delete trips the fences of its
-  object before it makes the cached bytes unreadable. A publication whose fence is tripped
-  is not published; one published while the delete runs is not indexed (a disk-cache
-  range) or not made readable (an index-file entry), and removes its file. So no cache file of a write, fill or prefetch begun before a delete is read after
+  its object from its begin until it is released: fills, prefetches, writes and
+  index-file `Put`. A delete trips the fences of its object before it stops its fills,
+  forgets its size and makes its cached bytes unreadable. A publication whose fence is
+  tripped registers no fill for reads to join, records no object size, and is not
+  published. A range file is stale from before its rename until its publication indexes
+  it, which it does only while its fence is not tripped; an index-file entry is made
+  readable only while its fence is not tripped. One published while the delete runs
+  removes its file. So no cache file of a write, fill or prefetch begun before a delete is read after
   the delete returns, at any stage of its staging, submission or publication.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a

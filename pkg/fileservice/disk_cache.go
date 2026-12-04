@@ -1028,6 +1028,9 @@ func (d *DiskCache) writeFileTo(
 		return false, nil
 	}
 	fc.parent = parent
+	if t, ok := target.(*wholeFillTarget); ok {
+		t.fence = fc
+	}
 	w := fileWrite{pub: pub, fence: fc, fenceKey: fenceKey}
 	defer func() { d.endFileWrite(diskPath, &w, &err) }()
 	// The size of a whole object the disk cache knows is its end before it registers; one
@@ -1048,7 +1051,7 @@ func (d *DiskCache) writeFileTo(
 		splitAt = whole.sizeFrom(objectSize)
 		t, isWhole := target.(*wholeFillTarget)
 		sized = func(size int64) {
-			d.prefetched.store(diskPath, size)
+			d.prefetched.storeFenced(diskPath, size, fc)
 			if isWhole {
 				t.sizeAt(size)
 			}
@@ -1085,7 +1088,10 @@ func (d *DiskCache) writeFileTo(
 		if t, ok := target.(*wholeFillTarget); ok {
 			t.download = download
 		}
-		d.startDownload(own, download)
+		if !d.startDownload(own, download, fc) {
+			download.end(false)
+			return false, nil
+		}
 		w.finish = func() { d.finishDownload(download, own) }
 		own.started(download)
 		var to io.Writer = f
@@ -1120,9 +1126,6 @@ func (d *DiskCache) writeFileTo(
 		object = t.dir
 	}
 	if fc.isTripped() {
-		if _, ok := target.(*wholeFillTarget); ok {
-			d.prefetched.forget(object)
-		}
 		return false, nil
 	}
 
@@ -1354,10 +1357,13 @@ func (d *DiskCache) finalizeFileTo(
 		rangePath = t.diskPath
 	}
 	if rangePath != "" {
-		d.ranges.fence(rangePath, fc)
+		d.ranges.fence(rangePath, object, fc)
 		defer d.ranges.unfence(rangePath)
 	}
 	if err := target.publish(ctx, tempPath, size, fc); err != nil {
+		if rangePath != "" {
+			d.ranges.restore(rangePath)
+		}
 		return err
 	}
 	if rangePath != "" && fc.isTripped() {
@@ -1720,9 +1726,9 @@ type cachedRanges struct {
 	mu       sync.Mutex        // held by add and remove
 	byObject sync.Map          // object key -> *rangeSnapshot
 	objectOf map[string]string // diskPath -> object key, under mu
-	// fenced holds, by diskPath, the fence of the publication indexing it, under mu: a
-	// file whose fence is tripped is not indexed and is stale.
-	fenced map[string]*fence
+	// fenced holds, by diskPath, the publication publishing it, under mu: the file is
+	// stale until the publication indexes it, which it does not once its fence is tripped.
+	fenced map[string]fencedFile
 	// stale holds, by diskPath, the object keys of the range files that could not be
 	// removed: they stay in the cache for their bytes and are not indexed or read.
 	stale sync.Map
@@ -1910,7 +1916,7 @@ func (c *cachedRanges) add(root, diskPath string) {
 	if _, ok := c.objectOf[diskPath]; ok {
 		return
 	}
-	if f := c.fenced[diskPath]; f != nil && f.tripped.Load() {
+	if f, ok := c.fenced[diskPath]; ok && f.fence.isTripped() {
 		c.stale.Store(diskPath, key)
 		return
 	}
@@ -1938,14 +1944,35 @@ func (c *cachedRanges) objectOfFile(diskPath string) string {
 	return diskPath
 }
 
-// fence has the file at diskPath indexed only while f is not tripped, until unfence.
-func (c *cachedRanges) fence(diskPath string, f *fence) {
+// fencedFile is a file a publication with fence publishes, of the object with key;
+// wasStale is whether the file was stale before.
+type fencedFile struct {
+	fence    *fence
+	key      string
+	wasStale bool
+}
+
+// fence makes the file at diskPath of the object with key stale while a publication with
+// f publishes it, until it indexes the file while f is not tripped (unstale), or unfence.
+func (c *cachedRanges) fence(diskPath, key string, f *fence) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.fenced == nil {
-		c.fenced = make(map[string]*fence)
+		c.fenced = make(map[string]fencedFile)
 	}
-	c.fenced[diskPath] = f
+	_, wasStale := c.stale.Load(diskPath)
+	c.fenced[diskPath] = fencedFile{fence: f, key: key, wasStale: wasStale}
+	c.stale.Store(diskPath, key)
+}
+
+// restore makes the file at diskPath, fenced and not published, stale only if it was
+// before or its fence is tripped.
+func (c *cachedRanges) restore(diskPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.fenced[diskPath]; ok && !f.wasStale && !f.fence.isTripped() {
+		c.stale.Delete(diskPath)
+	}
 }
 
 func (c *cachedRanges) unfence(diskPath string) {
@@ -1973,11 +2000,16 @@ func (c *cachedRanges) markStale(diskPath, key string) {
 	c.stale.Store(diskPath, key)
 }
 
-// retireAll makes every range file of the object with key stale, at once with the
-// indexing of its files.
+// retireAll makes every range file of the object with key stale, and the files being
+// published for it, at once with the indexing of its files.
 func (c *cachedRanges) retireAll(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	for path, f := range c.fenced {
+		if f.key == key {
+			c.stale.Store(path, key)
+		}
+	}
 	s := c.snapshot(key)
 	if s == nil {
 		return

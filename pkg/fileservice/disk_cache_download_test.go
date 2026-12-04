@@ -506,7 +506,7 @@ func (d *DiskCache) download(diskPath string) *objectDownload {
 // registerWholeFill registers o as the download of a fill of the whole object at diskPath.
 func registerWholeFill(d *DiskCache, diskPath string, o *objectDownload) *cacheFill {
 	p := d.newContentFill(diskPath)
-	d.startDownload(p, o)
+	d.startDownload(p, o, nil)
 	p.started(o)
 	return p
 }

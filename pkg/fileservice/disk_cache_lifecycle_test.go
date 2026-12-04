@@ -2042,3 +2042,148 @@ func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
 		})
 	}
 }
+
+// heldReader returns data, then closes ready and waits for release before io.EOF.
+type heldReader struct {
+	data    []byte
+	ready   chan struct{}
+	release <-chan struct{}
+}
+
+func (r *heldReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	close(r.ready)
+	<-r.release
+	return 0, io.EOF
+}
+
+// A content fill that registers its download after a delete of its object, or that is
+// stopped by it, gives no bytes to a read begun after the delete.
+func TestDeleteStopsAContentFillAtAnyStep(t *testing.T) {
+	for _, registerAfter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("register-after-delete=%v", registerAfter), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			data := bytes.Repeat([]byte("a"), 4096)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipDiskCache | SkipMemoryCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			atCreate, continueCreate := make(chan struct{}), make(chan struct{})
+			atRead, continueRead := make(chan struct{}), make(chan struct{})
+			releaseCreate := sync.OnceFunc(func() { close(continueCreate) })
+			releaseRead := sync.OnceFunc(func() { close(continueRead) })
+			defer releaseCreate()
+			defer releaseRead()
+			if registerAfter {
+				var once sync.Once
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() { once.Do(func() { close(atCreate); <-continueCreate }) }
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- fs.diskCache.fillFileTo(ctx, "object", func(context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(&heldReader{data: data, ready: atRead, release: continueRead}), nil
+				}, true, contentFill, nil, nil, nil)
+			}()
+			if registerAfter {
+				waitClosed(t, atCreate, "file creation")
+			} else {
+				waitClosed(t, atRead, "fill data")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			releaseCreate()
+			readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			_, err := readSkippingMemory(readCtx, fs, "object", int64(len(data)))
+			releaseRead()
+			require.NoError(t, <-done)
+			fs.diskCache.Flush(ctx)
+			require.Error(t, err, "a read after the delete received the deleted bytes")
+		})
+	}
+}
+
+// A range renamed into place by a publication is not opened by a read until the
+// publication indexes it, and a delete between the two keeps it unreadable.
+func TestRangeIsUnreadableBetweenRenameAndIndexing(t *testing.T) {
+	for _, del := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete=%v", del), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			data := bytes.Repeat([]byte("b"), 4096)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipDiskCache | SkipMemoryCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			key := d.objectKey("object")
+			path := d.pathForIOEntry("object", IOEntry{Size: int64(len(data))})
+			f, err := d.createCacheTempFile(filepath.Dir(path))
+			require.NoError(t, err)
+			_, err = f.Write(data)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			fc := d.pub.fence(key)
+			defer d.pub.unfence(key, fc)
+			target := diskFillTarget{d: d, diskPath: path}
+			d.ranges.fence(path, key, fc)
+			defer d.ranges.unfence(path)
+			require.NoError(t, target.rename(f.Name()))
+			read := func() bool {
+				vec := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data))}}}
+				require.NoError(t, d.Read(ctx, vec))
+				defer vec.Release()
+				return vec.Entries[0].done
+			}
+			require.False(t, read(), "a renamed range not yet indexed was read")
+			if del {
+				require.NoError(t, fs.Delete(ctx, "object"))
+			}
+			target.index(ctx, int64(len(data)), fc)
+			require.Equal(t, !del, read())
+		})
+	}
+}
+
+// A write begun before a delete and staged after the object is written again with
+// another size leaves the new object's size recorded.
+func TestDeleteKeepsTheRewrittenObjectSize(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first-write-held=%v", hold), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			first := bytes.Repeat([]byte("a"), 4096)
+			second := bytes.Repeat([]byte("b"), 8192)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var held atomic.Bool
+			if hold {
+				d.hooks.beforeCacheTempFileCreate = func() {
+					if held.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "object", first) }()
+			if hold {
+				waitClosed(t, entered, "first file creation")
+			} else {
+				require.NoError(t, <-done)
+				d.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.NoError(t, writeInMemory(ctx, fs, "object", second))
+			require.Eventually(t, func() bool { return IsWholeObjectCached(fs, "object") }, 5*time.Second, time.Millisecond)
+			if hold {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			d.Flush(ctx)
+			require.True(t, IsWholeObjectCached(fs, "object"), "the new whole file is no longer recognized")
+		})
+	}
+}

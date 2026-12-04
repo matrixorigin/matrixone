@@ -1027,7 +1027,8 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 		return false, nil
 	}
 	pub := &d.pub
-	if !pub.begin() {
+	fc, ok := pub.beginFenced(diskPath)
+	if !ok {
 		return false, nil
 	}
 	submitted := false
@@ -1039,6 +1040,7 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 		if tmp != "" {
 			d.mergeWriteCleanupError(diskPath, &err, os.RemoveAll(tmp))
 		}
+		pub.unfence(diskPath, fc)
 		pub.end()
 		d.evictForDiskFull(ctx, err)
 		err = d.observeWriteResult(diskPath, err)
@@ -1067,10 +1069,13 @@ func (d *DiskCache) putDir(ctx context.Context, diskPath string, files []IndexCa
 		diskPath: diskPath,
 		object:   diskPath,
 		publish: func(ctx context.Context) (bool, error) {
-			return d.publishDir(ctx, diskPath, dir, files, size, nil)
+			return d.publishDir(ctx, diskPath, dir, files, size, fc)
 		},
-		release: func() error { return os.RemoveAll(dir) },
-		done:    make(chan publishResult, 1),
+		release: func() error {
+			pub.unfence(diskPath, fc)
+			return os.RemoveAll(dir)
+		},
+		done: make(chan publishResult, 1),
 	}
 	if !pub.submit(ctx, job) {
 		return false, ctx.Err()
@@ -1112,7 +1117,7 @@ func (d *DiskCache) publishDir(ctx context.Context, diskPath, tmp string, files 
 	}
 
 	runHook(d.hooks.beforeFilePublication)
-	if !d.pub.claim() {
+	if fc != nil && !d.pub.claimFenced(fc) || fc == nil && !d.pub.claim() {
 		return false, nil
 	}
 	// The hold is checked under the lock that sets it, so no publication starts once it is

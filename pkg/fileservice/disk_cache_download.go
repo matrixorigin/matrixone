@@ -1058,13 +1058,19 @@ func copyPart(ctx context.Context, f *os.File, download *objectDownload, src *ob
 
 // startDownload registers p, the fill of the download o, when it is a fill of bytes the
 // write path holds.
-func (d *DiskCache) startDownload(p *cacheFill, o *objectDownload) {
+// It reports false, registering nothing, when fc is tripped: a delete trips fc before it
+// stops the fills it finds.
+func (d *DiskCache) startDownload(p *cacheFill, o *objectDownload, fc *fence) bool {
 	if p.content {
 		f := &d.prefetchObjects
 		f.mu.Lock()
+		defer f.mu.Unlock()
+		if fc.isTripped() {
+			return false
+		}
 		f.registerLocked(p)
-		f.mu.Unlock()
 	}
+	return true
 }
 
 // finishDownload ends the download o of the fill p, once its file is published or

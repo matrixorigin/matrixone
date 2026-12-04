@@ -3271,3 +3271,41 @@ func TestDeleteDropsAClaimedIndexObjectPublication(t *testing.T) {
 		})
 	}
 }
+
+// An entry Put begun before a delete of the entry is not readable after the delete.
+func TestDeleteDropsAPutBegunBeforeIt(t *testing.T) {
+	for _, putAfter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("put-ends-after-delete=%v", putAfter), func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newIndexObjectFS(t, true)
+			c := fs.indexFileCache
+			started, proceed := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(proceed) })
+			t.Cleanup(release)
+			result := make(chan error, 1)
+			go func() {
+				_, err := c.Put(ctx, "entry", []IndexCacheFile{{Name: "f", Open: func(context.Context) (io.ReadCloser, error) {
+					close(started)
+					<-proceed
+					return io.NopCloser(bytes.NewReader([]byte("old bytes"))), nil
+				}}})
+				result <- err
+			}()
+			<-started
+			if !putAfter {
+				release()
+				require.NoError(t, <-result)
+			}
+			require.NoError(t, c.Delete(ctx, "entry"))
+			if putAfter {
+				release()
+				require.NoError(t, <-result)
+			}
+			files, err := c.Open(ctx, "entry", "f")
+			for _, f := range files {
+				_ = f.Close()
+			}
+			require.Error(t, err, "entry is readable after delete")
+		})
+	}
+}

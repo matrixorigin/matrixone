@@ -437,6 +437,9 @@ type fence struct {
 }
 
 func (f *fence) isTripped() bool {
+	if f == nil {
+		return false
+	}
 	return f.tripped.Load() || (f.parent != nil && f.parent.tripped.Load())
 }
 
@@ -956,13 +959,13 @@ func (t diskFillTarget) createTemp() (*os.File, error) {
 	return t.d.createCacheTempFile(filepath.Dir(t.diskPath))
 }
 
-func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64, _ *fence) error {
+func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64, fc *fence) error {
 	err := t.rename(tempPath)
 	t.d.files.changed(t.diskPath)
 	if err != nil {
 		return err
 	}
-	t.index(ctx, size)
+	t.index(ctx, size, fc)
 	return nil
 }
 
@@ -978,11 +981,13 @@ func (t diskFillTarget) rename(tempPath string) error {
 }
 
 // index indexes the file published at diskPath, of size bytes.
-func (t diskFillTarget) index(ctx context.Context, size int64) {
+func (t diskFillTarget) index(ctx context.Context, size int64, fc *fence) {
 	logutil.Debug("disk cache file written",
 		zap.Any("path", t.diskPath),
 	)
-	t.d.ranges.stale.Delete(t.diskPath)
+	if !t.d.ranges.unstale(t.diskPath, fc) {
+		return
+	}
 	if !t.d.cache.Replace(ctx, t.diskPath, struct{}{}, size) {
 		t.d.cache.Set(ctx, t.diskPath, struct{}{}, size)
 	}
@@ -999,6 +1004,8 @@ type wholeFillTarget struct {
 	size     int64
 	sized    bool
 	download *objectDownload
+	// fence is the fence of the publication of the fill.
+	fence *fence
 }
 
 // wholePublication is a whole-object fill publishing its range file.
@@ -1041,7 +1048,7 @@ func (t *wholeFillTarget) createTemp() (*os.File, error) {
 func (t *wholeFillTarget) place(ctx context.Context, n int64) bool {
 	t.sizeAt(n)
 	t.diskPath = t.d.pathForIOEntry(t.filePath, IOEntry{Size: n})
-	t.d.prefetched.store(t.key, n)
+	t.d.prefetched.storeFenced(t.key, n, t.fence)
 	return !t.diskFillTarget.held(ctx)
 }
 

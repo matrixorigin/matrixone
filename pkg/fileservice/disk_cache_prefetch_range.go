@@ -1485,8 +1485,16 @@ func (o *prefetchedObjects) forget(diskPath string) {
 }
 
 func (o *prefetchedObjects) store(diskPath string, size int64) {
+	o.storeFenced(diskPath, size, nil)
+}
+
+// storeFenced is store, unless f is tripped; a delete trips f before it forgets the size.
+func (o *prefetchedObjects) storeFenced(diskPath string, size int64, f *fence) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if f != nil && f.isTripped() {
+		return
+	}
 	if o.m == nil || len(o.m) >= prefetchedObjectsMax {
 		o.m = make(map[string]int64)
 	}
