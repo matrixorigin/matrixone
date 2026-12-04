@@ -2106,6 +2106,38 @@ func (proc *Process) GetExecutionResourceBudget() (*ExecutionResourceGeneration,
 	return proc.getExecutionResourceBudget(true)
 }
 
+// ExecutionAllocationBudget exposes the memory authority needed to open a
+// statement allocation account.
+type ExecutionAllocationBudget interface {
+	mpool.AllocationCapacityController
+	AllocationAccountRegistry() (*mpool.AllocationAccountRegistry, error)
+	Cap() uint64
+	Closed() bool
+}
+
+// GetExecutionAllocationBudget opens the statement's memory budget without
+// inspecting the spill filesystem. Spill-capable operators can promote the
+// same generation through GetExecutionResourceBudget.
+func (proc *Process) GetExecutionAllocationBudget() (ExecutionAllocationBudget, error) {
+	generation, err := proc.getExecutionResourceBudget(false)
+	if err != nil {
+		return nil, err
+	}
+	return generation, nil
+}
+
+// ExecutionResourceSnapshot observes the current statement generation without
+// opening a generation or initializing its spill filesystem.
+func (proc *Process) ExecutionResourceSnapshot() ExecutionResourceGenerationSnapshot {
+	proc.Base.executionResourceBudgetMu.Lock()
+	generation := proc.Base.executionResourceBudget
+	proc.Base.executionResourceBudgetMu.Unlock()
+	if generation == nil {
+		return ExecutionResourceGenerationSnapshot{}
+	}
+	return generation.Snapshot()
+}
+
 // GetExecutionTransientMemoryAdmission captures only memory authority from the
 // existing statement generation. It does not expose a spill-capable handle or
 // sample the spill filesystem. A later full-budget request promotes the same
@@ -2305,6 +2337,27 @@ func (proc *Process) automaticSpillDiskAvailable() uint64 {
 		return 0
 	}
 	return available
+}
+
+// OpenIndependentMemoryGeneration opens an independently closed memory-only owner
+// on this process's CN ledger. It never samples the spill filesystem, so it also
+// works for a process whose file service has no LOCAL backend. The returned
+// generation has no spill capacity: every spill reservation against it is
+// refused.
+func (proc *Process) OpenIndependentMemoryGeneration() (*ExecutionResourceGeneration, error) {
+	parent, err := proc.getExecutionResourceBudget(false)
+	if err != nil {
+		return nil, err
+	}
+	generation, err := parent.OpenIndependentGeneration()
+	if err != nil {
+		return nil, err
+	}
+	// Not published yet, so the caps need no ledger lock.
+	generation.spillDiskCap = 0
+	generation.spillFDConfiguredCap = 0
+	generation.spillFDCap = 0
+	return generation, nil
 }
 
 // OpenIndependentGeneration opens an independently closed owner on the same CN ledger.

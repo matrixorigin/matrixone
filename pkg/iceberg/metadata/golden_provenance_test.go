@@ -17,11 +17,12 @@ package metadata
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type goldenVectorProvenance struct {

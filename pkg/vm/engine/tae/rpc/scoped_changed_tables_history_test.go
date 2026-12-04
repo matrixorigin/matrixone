@@ -30,10 +30,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
@@ -466,7 +466,7 @@ func TestScopedChangedTablesReadsIncrementalAppendableHistory(t *testing.T) {
 	require.True(t, insertTS.LT(&deleteTS))
 	require.True(t, deleteTS.LE(&coveredTo))
 	require.NotEmpty(t, entry.GetTableIDLocation())
-	ckpReader := taelogtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), common.CheckpointAllocator, h.db.Runtime.Fs)
+	ckpReader := taelogtail.NewCKPReader(entry.GetVersion(), entry.GetLocation(), engine.CheckpointAllocator, h.db.Runtime.Fs)
 	require.NoError(t, ckpReader.ReadMeta(ctx))
 	var appendableData, appendableTombstone bool
 	require.NoError(t, ckpReader.ForEachRow(ctx, func(

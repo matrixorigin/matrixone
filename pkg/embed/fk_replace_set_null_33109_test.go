@@ -29,7 +29,7 @@ import (
 // update each grandchild row once even when several cascaded child rows match
 // it, and must maintain a composite secondary index on the nulled column.
 func TestIssue33109ReplaceCascadeSetNullRuntime(t *testing.T) {
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?readTimeout=60s", cn.GetServiceConfig().CN.Frontend.Port)

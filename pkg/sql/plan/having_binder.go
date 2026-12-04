@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	mosort "github.com/matrixorigin/matrixone/pkg/sort"
+	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -259,6 +260,7 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 
 		return expr, nil
 	} else if b.builder.mysqlCompatible {
+		boundBefore := len(b.boundCols)
 		expr, err := b.baseBindColRef(astExpr, depth, isRoot)
 		if err != nil {
 			return nil, err
@@ -278,6 +280,15 @@ func (b *HavingBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isR
 		newExpr, _ := BindFuncExprImplByPlanExpr(b.builder.compCtx.GetContext(), "any_value", []*plan.Expr{expr})
 		colPos := len(b.ctx.aggregates)
 		b.ctx.aggregates = append(b.ctx.aggregates, newExpr)
+		// The aggregate slot survives alias expansion and BETWEEN's clones.
+		// The source binding is recorded before display or virtual reads wrap it.
+		if depth == 0 && len(b.boundCols) > boundBefore && b.ctx.bindingByTag[b.boundCols[boundBefore].relation] != nil &&
+			function.SerialTypeSupported(types.T(expr.Typ.Id)) && canShareGroupedBitCountRow(b.ctx) {
+			if b.ctx.implicitGroupHaving == nil {
+				b.ctx.implicitGroupHaving = make(map[int32]*Expr)
+			}
+			b.ctx.implicitGroupHaving[int32(colPos)] = expr
+		}
 		return &plan.Expr{
 			Typ: b.ctx.aggregates[colPos].Typ,
 			Expr: &plan.Expr_Col{
@@ -662,6 +673,12 @@ func (b *HavingBinder) remapAggToTimeWindowCacheAgg(expr *Expr) (*Expr, error) {
 		expr.Typ.Id = int32(fGet.GetReturnType().Oid)
 		expr.Typ.Width = fGet.GetReturnType().Width
 		expr.Typ.Scale = fGet.GetReturnType().Scale
+	case function.JSON_ARRAYAGG, function.JSON_OBJECTAGG:
+		// The second stage receives a complete child JSON document, which
+		// cannot be fed back as an opaque input or a key/value pair.
+		if jsonvalue.IsOpaqueAggregateType(types.T(f.Args[len(f.Args)-1].Typ.Id)) {
+			return nil, moerr.NewNotSupported(b.GetContext(), "opaque JSON aggregates in sliding or GAPFILL time windows")
+		}
 	case function.MAX_BY, function.MAX_BY_NON_NULL:
 		if b.ctx == nil || !b.ctx.explicitSliding {
 			return expr, nil
@@ -717,12 +734,17 @@ func (b *HavingBinder) remapAggToTimeWindowResultAgg(expr *Expr) (*Expr, error) 
 		expr.Typ.Id = int32(fGet.GetReturnType().Oid)
 		expr.Typ.Width = fGet.GetReturnType().Width
 		expr.Typ.Scale = fGet.GetReturnType().Scale
+	case function.JSON_OBJECTAGG:
+		if b.ctx.sliding {
+			return expr, nil
+		}
+		fallthrough
 	case function.MAX_BY, function.MAX_BY_NON_NULL:
 		// For a tumbling window the child Aggregate has already produced exactly
-		// one fully merged winner for each (partition, bucket). TimeWin either
+		// one fully merged result for each (partition, bucket). TimeWin either
 		// forwards that row or runs the GAPFILL state machine over that one row,
-		// so the outer aggregate is an identity operation. Retaining max_by here
-		// would construct a one-argument max_by and fail during Prepare.
+		// so the outer aggregate is an identity operation. Retaining the
+		// original multi-argument aggregate would fail during Prepare.
 		arg := expr.GetF().Args[0]
 		typ := makeTypeByPlan2Type(arg.Typ)
 		fGet, err := function.GetFunctionByName(b.GetContext(), "any_value", []types.Type{typ})
@@ -746,6 +768,8 @@ func needsTimeWindowResultAggRemap(expr *Expr) bool {
 	switch funcId {
 	case function.MAX_BY, function.MAX_BY_NON_NULL:
 		return true
+	case function.JSON_OBJECTAGG:
+		return jsonvalue.IsOpaqueAggregateType(types.T(expr.GetF().Args[1].Typ.Id))
 	default:
 		return false
 	}
@@ -1010,6 +1034,7 @@ func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExp
 	aggColPos := colPos - forgeColCnt
 
 	expr := DeepCopyExpr(b.ctx.aggregates[aggColPos])
+	remapResult := b.ctx.sliding || needsTimeWindowResultAggRemap(expr)
 	outerFn := expr.Expr.(*plan.Expr_F).F
 	outerFn.Args = []*plan.Expr{
 		{
@@ -1027,7 +1052,7 @@ func (b *HavingBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExp
 	// be reused.
 	outerFn.AggConfig = nil
 	outerFn.AggConfigType = plan.AggregateConfigType_AGG_CONFIG_NONE
-	if b.ctx.sliding || needsTimeWindowResultAggRemap(expr) {
+	if remapResult {
 		expr, err = b.remapAggToTimeWindowResultAgg(expr)
 		if err != nil {
 			return nil, err

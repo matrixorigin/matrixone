@@ -149,10 +149,6 @@ type Config struct {
 		GCDeleteWorkerNum int           `toml:"gc-delete-worker-num"`
 	}
 
-	Merge struct {
-		DisableZMBasedMerge bool `toml:"disable-zm-based-merge"`
-	}
-
 	LogtailServer struct {
 		ListenAddress              string        `toml:"listen-address"`
 		ServiceAddress             string        `toml:"service-address"`

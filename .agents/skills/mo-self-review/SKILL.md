@@ -7,6 +7,16 @@ Compatibility: designed for Codex CLI and compatible agents with a MatrixOne
 git working tree. Use `unhappy-path-audit` for deep Q1-Q3 ownership, wait, and
 growth analysis.
 
+## Python SDK server contract
+
+For `clients/python` work, use the contract in `clients/python/docs/design/release-quality.md`:
+official MatrixOne 4.2.9 and later releases are the supported baseline. Report the
+actual server version; branch on it only for a demonstrated API difference. Older
+and development servers remain connectable and use the same baseline behavior,
+with native errors preserved. Do not add old-version compatibility profiles or
+silent fallbacks. Validate public behavior and failure paths against real release
+servers; offline tests or skipped online jobs do not certify compatibility.
+
 ## Review contract
 
 Cover every changed contract. Use one change/risk map to route deep analysis
@@ -34,11 +44,8 @@ name the added or duplicated responsibility, its concrete cost or failure mode,
 and the simpler viable ownership or mechanism. Preferences and micro-nits are
 non-blocking or omitted. Assign severity only after verification.
 
-MatrixOne upgrades by full-cluster shutdown only; old and new binaries never
-serve one cluster together. Apply the shared upgrade contract to affected
-boundaries, including changes in how unchanged persisted bytes are interpreted.
-For each finding, identify the supported source release or external contract,
-the reachable artifact/input, and the consequence or missing required proof.
+Without a trigger in the change map, skip the upgrade reference, release
+lookup and report. Same-binary RPC needs no mixed-version check.
 
 ## Design quality and delivery scope
 
@@ -95,7 +102,7 @@ deep tracing, not awareness of in-scope changes that can interact with it.
 | R2/R3 behavior change in concurrency, scheduling, caching, admission/budget or a read path; a bot review that keeps finding transition bugs | [references/executable-probes.md](references/executable-probes.md) |
 | Production behavior or changed/added/removed/merged/optimized UT/BVT | [../mo-dev/references/testing-contract.md](../mo-dev/references/testing-contract.md) |
 | Planner/explain/rewrite correctness or a credible overfit in product behavior | [../mo-dev/references/counterexample-testing.md](../mo-dev/references/counterexample-testing.md) |
-| Changed persisted format or interpretation (including stored IDs or expression semantics), upgrade/restore, or protocol and plan encoding | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
+| Release cut or changes to cross-release IDs/overloads, catalog schema or migrations, persistent formats or their selection, released contracts (data, SQL, configuration, restore, external protocols), RPC framing or old-peer gates | [../mo-dev/references/upgrade-compatibility.md](../mo-dev/references/upgrade-compatibility.md) |
 | Index algorithm dispatch/plugin/registry/ISCP paths | [../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change](../mo-dev/references/index-plugin.md#9-reviewing-an-index-plugin-change) |
 
 ## Single-pass execution
@@ -145,7 +152,7 @@ exclusions that affect the verdict in the shared map.
 | Control/liveness | Can cancel/close/reject/timeout terminate independently of the work it controls? |
 | Resource lifecycle | Does each resource have one effective cleanup owner on success, partial failure, cancel, panic, reset, and reuse? |
 | Boundedness/scale | Are queues, retries, caches, retained state, logs/metrics, memory/disk/FDs, and work admission bounded? |
-| Compatibility/security | Does the target interpret released state consistently on reads and later writes, including any deliberate migration? Are restore, external contracts, and auth, tenant, and trust boundaries preserved where applicable? Route affected compatibility boundaries through the shared upgrade contract. |
+| Compatibility/security | Does the change preserve the affected upgrade or external contract and the applicable authorization, tenant and trust boundaries? |
 | Performance/operations | Did hot-path work, allocations, I/O, synchronization, startup, capacity, rollout, observability, or blast radius change materially? |
 | Platform/delivery | Are build tags, OS/arch, CGo/native loading, generated files, packaging, and final committed artifacts correct? |
 | Test architecture | Do tests prove distinct contracts with minimum deterministic data/setup, correct UT/BVT layer, isolation, cleanup, and real selection? |
@@ -170,7 +177,7 @@ Trace only applicable arcs, but trace them to terminal nodes:
 
 | Change | Minimum closure |
 |---|---|
-| persistence/format | create/write -> read -> backup/restore -> upgrade/restart |
+| persistence/format | follow the changed writer or reader to its consumer, including restore, upgrade or restart when the changed contract reaches it |
 | operator/pipeline | prepare -> call/send -> receive -> reset/cleanup -> error/cancel |
 | resource/state machine | create/admit -> transfer/transitions -> fail/retry -> close/reuse generation |
 | config/API/protocol | parse/default -> producer -> every consumer -> compatibility with persisted/external data (no in-cluster old-peer fallback) |

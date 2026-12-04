@@ -22,10 +22,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 var (
@@ -38,7 +38,7 @@ var (
 
 type CkpRanges struct {
 	Group   uint32
-	Ranges  *common.ClosedIntervals
+	Ranges  *intervals.ClosedIntervals
 	Command map[uint64]CommandInfo
 }
 
@@ -161,7 +161,7 @@ func (info *Info) ReadFrom(r io.Reader) (n int64, err error) {
 			return
 		}
 		n += 4
-		ckps.Ranges = common.NewClosedIntervals()
+		ckps.Ranges = intervals.NewClosedIntervals()
 		var n2 int64
 		n2, err = ckps.Ranges.ReadFrom(r)
 		if err != nil {

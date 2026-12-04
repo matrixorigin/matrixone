@@ -68,6 +68,16 @@ func TestPrefilterMembership(t *testing.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, even, resultIDs(rBool))
 
+	// Every live doc matches the phrase, even when WHERE admits only the even PKs.
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		rPhrase, err := idx.SearchQuery([]byte(`+"x y"`), true, ParserDefault, algo, 100, &prefilter{docFilter: filter})
+		require.NoError(t, err)
+		require.ElementsMatch(t, even, resultIDs(rPhrase))
+		for _, bits := range resultScoreBits(rPhrase) {
+			require.Zero(t, bits)
+		}
+	}
+
 	// NL phrase path ("x") with the filter → only even pks.
 	rNL, err := idx.SearchQuery([]byte("x"), false, ParserDefault, BM25, 100, &prefilter{docFilter: filter})
 	require.NoError(t, err)

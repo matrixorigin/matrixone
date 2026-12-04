@@ -247,13 +247,16 @@ test('the default-branch workflow dispatches Coverage for main and 4.2-dev PRs',
   }
 });
 
-test('both Coverage worker routes use the dispatcher revision', () => {
-  const dispatcher = entrypointJobs()['matrixone-ut-coverage'];
+test('Coverage workers and the final collector use the dispatcher revision', () => {
+  const entry = entrypointJobs();
+  const dispatcher = entry['matrixone-ut-coverage'];
+  const collector = entry['matrixone-coverage-merge'];
   const worker = workflowJobs('coverage-standby-worker.yaml');
   assert.ok(worker.cs.includes("runner_label: ${{ fromJSON(inputs.ticket).scale_set || 'cs-node-cache-7c14g' }}"));
   assert.ok(worker.idc.includes('runner_label: amd64-mo-shanghai-ut-safe'));
   const calls = [
     [dispatcher, 'coverage-ut'],
+    [collector, 'coverage-merge'],
     [worker.cs, 'coverage-worker'],
     [worker.idc, 'coverage-worker'],
   ];
@@ -263,7 +266,13 @@ test('both Coverage worker routes use the dispatcher revision', () => {
     assert.equal(call[1], expected);
     return call[2];
   });
-  assert.equal(new Set(pins).size, 1, 'update the dispatcher and both worker pins together');
+  assert.equal(new Set(pins).size, 1, 'update the Coverage workflow pins together');
+  assert.match(collector, /^      ut_group_runs: \$\{\{ needs\.matrixone-ut-coverage\.outputs\.ut_group_runs \}\}$/m);
+  assert.match(collector, /^      actions: read$/m);
+  const artifactSelection = collector.match(/^      coverage_artifact_ids: >-\n[\s\S]+?\}\}/m)[0];
+  const producers = [...artifactSelection.matchAll(/needs\.([\w-]+)\.outputs\.coverage_artifact_id/g)]
+    .map(match => match[1]);
+  assert.deepEqual(producers, ['matrixone-compose-ci', 'matrixone-standalone-ci', 'matrixone-ut-coverage']);
 });
 
 test('actual preflight applies main-only SDK policy to routing and the required check', async () => {
@@ -736,7 +745,7 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
     ['push', true, false], ['workflow_dispatch', false, false], ['workflow_dispatch', true, true],
   ]) assert.equal(runInNewContext(onlineExpression, { github: { event_name: event }, inputs: { online: enabled } }), expected);
   assert.match(sections.online, /^    environment: matrixone-sdk-\$\{\{ matrix\.server \}\}$/m);
-  assert.match(sections.online, /^        server: \['4\.2\.5', 'current-source'\]$/m);
+  assert.match(sections.online, /^        server: \['4\.2\.9', 'current-source'\]$/m);
   const databaseGuard = sections.online.match(/      - name: Validate extended-suite database configuration\n        run: \|\n([\s\S]*?)(?=^      -)/m)[1];
   for (const database of ['', 'sdk_contracts']) {
     const result = spawnSync('bash', ['-eu', '-c', databaseGuard], {
@@ -746,8 +755,18 @@ test('the reusable SDK owner preserves the matrix and isolates untrusted checkou
     if (!database) assert.match(result.stderr, /Configure MATRIXONE_DATABASE/);
   }
   assert.match(offline, /- name: Run required offline contracts without skips\n        run: python scripts\/run_contracts\.py --output offline-contracts/);
-  assert.match(sections.online, /python scripts\/run_contracts\.py --server "\$SDK_SERVER_TARGET" --output online-contracts/);
-  assert.ok(readFileSync(join(__dirname, '../../clients/python/scripts/run_contracts.py'), 'utf8').length > 0);
+  assert.match(sections.online, /python scripts\/run_contracts\.py --server "\$MO_SDK_TARGET" --output online-contracts/);
+  assert.match(sections.online, /^      MO_SDK_TARGET: \$\{\{ matrix\.server \}\}$/m);
+  assert.doesNotMatch(sections.online, /SDK_SERVER_TARGET:/);
+  const contractRunner = readFileSync(join(__dirname, '../../clients/python/scripts/run_contracts.py'), 'utf8');
+  const requiredSelection = contractRunner.match(/^FULL_SELECTION = \[([\s\S]*?)^\]/m);
+  assert.ok(requiredSelection, 'the required server selection must be explicit');
+  const requiredFiles = [...requiredSelection[1].matchAll(/'([^']+)'/g)].map(match => match[1]);
+  const ignoredFiles = [...sections.online.matchAll(/--ignore=([^\s]+)/g)].map(match => match[1]);
+  assert.ok(requiredFiles.length > 0);
+  assert.match(sections.online, /python -m pytest tests\/online tests\/analytics /);
+  assert.equal(new Set(ignoredFiles).size, ignoredFiles.length, 'extended exclusions must be unique');
+  assert.deepEqual(ignoredFiles.sort(), requiredFiles.sort(), 'each required file runs once, outside the extended phase');
   const group = sdk.match(/^  group: (.*)$/m)[1];
   assert.ok(group.startsWith('python-sdk/'));
   assert.ok(group.includes('github.event.pull_request.head.repo.full_name || github.repository'));
@@ -762,7 +781,8 @@ test('SDK workflow-only changes select SDK while trust and mixed kernel edits re
   }
   assert.deepEqual(classify([modified('clients/python/a.py'), modified('.github/workflows/python-sdk.yml')], 2), { scope: 'sdk', sdk_required: true });
   for (const other of ['pkg/a.go', 'pkg/a_test.go', '.github/workflows/entrypoint.yaml', '.github/ci/change-scope.cjs']) {
-    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2), { scope: 'full', sdk_required: true });
+    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2),
+      { scope: 'full', sdk_required: true });
   }
   assert.deepEqual(classify([{ filename: '.github/workflows/python-sdk.yml', previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: true });
 });
@@ -808,4 +828,15 @@ test('main is validated before merge without post-merge test or cache producers'
   assert.ok(saveTools < sca.indexOf('name: Build native SCA prerequisites'));
   assert.match(trigger('entrypoint.yaml'), /branches: \[ main,/);
   assert.match(trigger('ci-cancellation.yml'), /pull_request_target:\n    types: \[closed\]/);
+});
+
+test('preflight keeps PR validation and normal CI routing without the registry check', () => {
+  const block = entrypointJobs().preflight;
+  assert.match(block, /matrixorigin\/CI\/actions\/pulls-content-check@main/);
+  assert.match(block, /ref: \$\{\{ github\.workflow_sha \}\}/);
+  assert.match(block, /require\('\.\/\.github\/ci\/change-scope\.cjs'\)/);
+  assert.doesNotMatch(block, /check-function-registry|registry_required/);
+  for (const path of ['pkg/sql/plan/function/function_id.go', 'optools/check-function-registry/main.go']) {
+    assert.deepEqual(classify([modified(path)], 1), { scope: 'full', sdk_required: false });
+  }
 });

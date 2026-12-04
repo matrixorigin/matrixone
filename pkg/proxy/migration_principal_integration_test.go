@@ -79,7 +79,7 @@ func TestRenameUserProxyMigrationPrincipal(t *testing.T) {
 		exec("create database migration_identity")
 		defer func() {
 			_, _ = admin.ExecContext(context.Background(), "drop user if exists migration_a,migration_b,migration_moved")
-			_, _ = admin.ExecContext(context.Background(), "drop role if exists migration_ra,migration_rb")
+			_, _ = admin.ExecContext(context.Background(), "drop role if exists migration_ra,migration_rb,migration_rb_renamed")
 			_, _ = admin.ExecContext(context.Background(), "drop database if exists migration_identity")
 		}()
 		exec("create table migration_identity.a(v int)")
@@ -119,6 +119,43 @@ func TestRenameUserProxyMigrationPrincipal(t *testing.T) {
 		}
 		checkA()
 		require.NoError(t, old.QueryRowContext(ctx, "select connection_id()").Scan(&connID))
+		// An active role can differ from the role chosen by a fresh login of the same user.
+		exec("grant migration_rb to migration_a")
+		_, err = old.ExecContext(ctx, "set role migration_rb")
+		require.NoError(t, err)
+		var activeRoleID uint32
+		require.NoError(t, old.QueryRowContext(ctx, "select current_role_id()").Scan(&activeRoleID))
+		checkRoleTransfer := func(scenario string, wantMove bool) {
+			t.Helper()
+			before, after, err := proxy.MigrationTestTransfer(ctx, server, connID)
+			require.NoError(t, err)
+			require.Equalf(t, wantMove, before != after, "%s: backend %s -> %s", scenario, before, after)
+			var roleID uint32
+			var role string
+			require.NoError(t, old.QueryRowContext(ctx, "select current_role_id(), current_role(), v from migration_identity.b").Scan(&roleID, &role, &value))
+			require.Equal(t, activeRoleID, roleID)
+			require.Equal(t, "migration_rb", role)
+			require.Equal(t, 9, value)
+			require.ErrorContains(t, old.QueryRowContext(ctx, "select v from migration_identity.a").Scan(&value), "privilege")
+			t.Logf("%s: backend %s -> %s, role %d/%s, allowed read on b and denied read on a", scenario, before, after, roleID, role)
+		}
+		checkRoleTransfer("different login default", false)
+
+		exec("set default role migration_rb to migration_a")
+		checkRoleTransfer("matching active role", true)
+
+		exec("alter role migration_rb rename to migration_rb_renamed")
+		checkRoleTransfer("same role ID, renamed role", false)
+		exec("alter role migration_ra rename to migration_rb")
+		exec("set default role migration_rb to migration_a")
+		checkRoleTransfer("same role name, different ID", false)
+		exec("alter role migration_rb rename to migration_ra")
+		exec("alter role migration_rb_renamed rename to migration_rb")
+
+		_, err = old.ExecContext(ctx, "set role migration_ra")
+		require.NoError(t, err)
+		exec("revoke migration_rb from migration_a")
+
 		canceled, cancelTransfer := context.WithCancel(ctx)
 		cancelTransfer()
 		before, after, err := proxy.MigrationTestTransfer(canceled, server, connID)

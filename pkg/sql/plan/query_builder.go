@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -47,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
@@ -90,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -223,7 +226,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                make(map[int32]*TableDef),
 		tag2NodeID:               make(map[int32]int32),
 		isPrepareStatement:       isPrepareStatement,
-		deleteNode:               make(map[uint64]int32),
+		deleteSteps:              make(map[deleteSourceKey]int32),
 		skipStats:                skipStats,
 		optimizationHistory:      make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -316,12 +319,12 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 			}
 			if expr != nil {
 				// Format the expression using FormatExpr for better readability
-				option := FormatOption{
+				option := util.FormatOption{
 					ExpandVec:       false,
 					ExpandVecMaxLen: 0,
 					MaxDepth:        7, // Limit depth to avoid overly long output
 				}
-				exprStr = FormatExpr(expr, option)
+				exprStr = util.FormatExpr(expr, option)
 			}
 		}
 		if exprStr != "" {
@@ -5679,6 +5682,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if distinct {
 		ctx.projects = ctx.projects[:resultLen]
 	}
+	if astRankOption != nil {
+		notNull, err := builder.vectorNotNullFilters(ctx, orderBys, true, false)
+		if err != nil {
+			return 0, err
+		}
+		if len(notNull) > 0 {
+			lastNodeID = builder.appendWhereNode(ctx, lastNodeID, notNull, false)
+		}
+	}
 	projectList := ctx.projects
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
@@ -6914,6 +6926,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
+		if len(ctx.times) == 0 {
+			var notNull []*plan.Expr
+			if notNull, err = builder.vectorNotNullFilters(ctx, boundOrderBys, astRankOption != nil,
+				astLimit != nil && astLimit.Count != nil); err != nil {
+				return
+			}
+			if len(notNull) > 0 {
+				nodeID = builder.appendWhereNode(ctx, nodeID, notNull, false)
+			}
+		}
 	}
 	if astTimeWindow != nil && astTimeWindow.Fill != nil {
 		fillMode := astTimeWindow.Fill.Mode
@@ -6977,6 +6999,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		lockNode.Children[0] = nodeID
 		nodeID = builder.appendNode(lockNode, ctx)
 		lockNode = nil
+	}
+
+	if err = builder.finalizeGroupedBitCountRow(ctx, boundHavingList, boundOrderBys, fillVals, fillCols, boundTimeWindowOrderBy); err != nil {
+		return
 	}
 
 	var preWindowHavingList []*plan.Expr
@@ -12321,7 +12347,13 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx); err != nil {
+		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
+			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
+				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
+		} else {
+			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
+		}
+		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj

@@ -87,3 +87,22 @@ select id from drop_database_keep.guard;
 ➤ id[4,32,0]  𝄀
 99
 drop database drop_database_keep;
+create database drop_database_bvt;
+create table drop_database_bvt.t (MixedColumn int);
+create table drop_database_bvt.tt (v int);
+insert into drop_database_bvt.t values (41);
+insert into drop_database_bvt.tt values (42);
+begin;
+alter table drop_database_bvt.t add column probe_col int;
+drop table drop_database_bvt.t;
+create table drop_database_bvt.t (replacement varchar(10));
+drop table drop_database_bvt.t;
+rollback;
+select MixedColumn as v from drop_database_bvt.t;
+➤ v[4,32,0]  𝄀
+41
+drop table if exists drop_database_bvt.absent, drop_database_bvt.t, drop_database_bvt.absent2;
+select v from drop_database_bvt.tt;
+➤ v[4,32,0]  𝄀
+42
+drop database drop_database_bvt;

@@ -171,8 +171,12 @@ func (p *termPostings) fillBlockDocs(b int, outDocs []int64) int {
 	if b > 0 {
 		prev = p.blockLastDoc[b-1]
 	}
+	return decodeBlockDocs(data, prev, outDocs[:blen])
+}
+
+func decodeBlockDocs(data []byte, prev int64, out []int64) int {
 	off := 0
-	for i := 0; i < blen; i++ {
+	for i := range out {
 		if off >= len(data) {
 			return i
 		}
@@ -182,9 +186,9 @@ func (p *termPostings) fillBlockDocs(b int, outDocs []int64) int {
 		}
 		off += n
 		prev += int64(g)
-		outDocs[i] = prev
+		out[i] = prev
 	}
-	return blen
+	return len(out)
 }
 
 // fillBlockPositions decodes block b's per-doc token positions into out[:blen],
@@ -198,9 +202,8 @@ func (p *termPostings) fillBlockDocs(b int, outDocs []int64) int {
 // arrays. Reusing keeps each slot at its high-water capacity and makes the pool actually
 // pool. The build-side branch COPIES the flat slice into the owned out[i] (rather than
 // aliasing p.positions) so a buffer reused later on a loaded segment can never write back
-// into build data. matchPhrase reads positions via range / sortedContainsInt32, both of
-// which treat a nil and an empty slice identically, so the degenerate (no-data / corrupt)
-// slots leave out[i] empty rather than nil.
+// into build data. Phrase matching treats nil and empty positions identically, so
+// slots with no usable position data leave out[i] empty for reuse.
 func (p *termPostings) fillBlockPositions(b int, out [][]int32) int {
 	blen := p.blockLen(b)
 	if p.positions != nil { // build-side: copy the flat slice into the buffer's own arrays
@@ -211,32 +214,42 @@ func (p *termPostings) fillBlockPositions(b int, out [][]int32) int {
 		return blen
 	}
 	data := p.posRaw[p.blockPosOff[b]:p.blockPosOff[b+1]]
-	off := 0
-	for i := 0; i < blen; i++ {
-		out[i] = out[i][:0] // reuse the pooled backing array; empty ≡ nil for the reader
-		if off >= len(data) {
-			continue
-		}
-		pc, n := binary.Uvarint(data[off:])
+	decodeBlockPositions(data, out[:blen])
+	return blen
+}
+
+func decodeBlockPositions(data []byte, out [][]int32) {
+	for i := range out {
+		pos := out[i][:0]
+		out[i] = pos
+		pc, n := binary.Uvarint(data)
 		if n <= 0 {
 			continue
 		}
-		off += n
-		if pc > uint64(len(data)-off) { // corrupt guard (each gap is >= 1 byte)
-			pc = uint64(len(data) - off)
-		}
+		data = data[n:]
+		pc = min(pc, uint64(len(data))) // each gap is at least one byte
 		var pp int32
-		for m := uint64(0); m < pc; m++ {
-			g, k := binary.Uvarint(data[off:])
-			if k <= 0 {
-				break
+		for m := uint64(0); m < pc && len(data) != 0; m++ {
+			gap := int32(data[0])
+			width := 1
+			if gap >= 0x80 {
+				if len(data) > 1 && data[1] < 0x80 {
+					gap = gap&0x7f | int32(data[1])<<7
+					width = 2
+				} else {
+					g, k := binary.Uvarint(data)
+					if k <= 0 {
+						break
+					}
+					gap, width = int32(g), k
+				}
 			}
-			off += k
-			pp += int32(g)
-			out[i] = append(out[i], pp)
+			data = data[width:]
+			pp += gap
+			pos = append(pos, pp)
 		}
+		out[i] = pos
 	}
-	return blen
 }
 
 // materializeDocIDs returns this term's full ascending doc ords (df entries): the

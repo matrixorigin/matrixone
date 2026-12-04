@@ -56,6 +56,32 @@ func TestRandomBytesTypeCheckAcceptsMysqlCoercibleArguments(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestRandomBytesEvaluatesConstantLengthPerRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for overload, tc := range []struct {
+		typ    types.T
+		values any
+	}{
+		{types.T_int64, []int64{16}},
+		{types.T_uint64, []uint64{16}},
+		{types.T_varchar, []string{"16"}}, // generic overload
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			input := newVectorByType(proc.Mp(), tc.typ.ToType(), tc.values, nil)
+			defer input.Free(proc.Mp())
+			input.ToConst()
+			input.SetLength(2)
+
+			id := EncodeOverloadID(RANDOM_BYTES, int32(overload))
+			result, err := RunFunctionDirectly(proc, id, []*vector.Vector{input}, 2)
+			require.NoError(t, err)
+			defer result.Free(proc.Mp())
+			require.False(t, result.IsConst(), "each row must get its own draw")
+			require.Equal(t, 2, result.Length())
+		})
+	}
+}
+
 func TestRandomBytesCoercesBoolTextFloatAndDecimalLengths(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	decimalValue, err := types.Decimal64FromFloat64(1.5, 10, 1)
@@ -474,6 +500,61 @@ func TestRandomBytesAcceptsBoundsAndNull(t *testing.T) {
 	require.True(t, result.IsNull(2))
 }
 
+func TestRandomBytesBatchesMixedLengthsWithoutReusingBytes(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	const rows = 700
+	sizes := make([]int64, rows)
+	nulls := make([]bool, rows)
+	for row := range sizes {
+		// Exercise an all-NULL group, inline and out-of-line values, and
+		// enough large values to refill the byte buffer.
+		nulls[row] = row < 256 || row%11 == 0
+		if row < 550 {
+			sizes[row] = int64(1 + row%31)
+		} else {
+			sizes[row] = randomBytesMaxLength - int64(row%3)
+		}
+	}
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_int64.ToType(), sizes, nulls)},
+		NewFunctionTestResult(types.T_blob.ToType(), false, nil, nil), RandomBytes)
+	defer tc.Free()
+	require.NoError(t, tc.result.PreExtendAndReset(rows))
+
+	streamByte := func(pos int) byte { return byte(pos ^ (pos >> 8) ^ (pos >> 16)) }
+	consumed, reads := 0, 0
+	require.NoError(t, randomBytesWithReader(tc.parameters, tc.result, proc, rows, func(dst []byte) (int, error) {
+		require.NotEmpty(t, dst)
+		require.LessOrEqual(t, len(dst), 32*1024)
+		for i := range dst {
+			dst[i] = streamByte(consumed + i)
+		}
+		consumed += len(dst)
+		reads++
+		return len(dst), nil
+	}))
+
+	out := tc.GetResultVectorDirectly()
+	require.Equal(t, rows, out.Length())
+	require.True(t, out.VarlenaAreaIsDisjoint())
+	var expected [randomBytesMaxLength]byte
+	offset := 0
+	for row, size := range sizes {
+		require.Equal(t, nulls[row], out.IsNull(uint64(row)), "row %d", row)
+		if nulls[row] {
+			continue
+		}
+		for i := range expected[:size] {
+			expected[i] = streamByte(offset + i)
+		}
+		require.Equal(t, expected[:size], out.GetBytesAt(row), "row %d", row)
+		offset += int(size)
+	}
+	require.Equal(t, offset, consumed)
+	require.Greater(t, reads, 1)
+	require.Less(t, reads, rows/8)
+}
+
 func TestRandomBytesRejectsOutOfRangeSignedLengths(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, length := range []int64{-1, 0, randomBytesMaxLength + 1, math.MaxInt64} {
@@ -543,4 +624,31 @@ func TestRandomBytesReportsEntropySourceFailure(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInternal), err)
 	require.EqualError(t, err, "internal error: random_bytes failed to generate 16 bytes: entropy source unavailable")
+}
+
+func TestRandomBytesDoesNotPublishShortEntropyRead(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	const rows = 64
+	input := newVectorByType(proc.Mp(), types.T_int64.ToType(), []int64{randomBytesMaxLength}, nil)
+	defer input.Free(proc.Mp())
+	input.ToConst()
+	input.SetLength(rows)
+	result := vector.NewFunctionResultWrapper(types.T_blob.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(rows))
+
+	firstRead := 0
+	err := randomBytesWithReader([]*vector.Vector{input}, result, proc, rows, func(dst []byte) (int, error) {
+		if firstRead == 0 {
+			for i := range dst {
+				dst[i] = 0x5a
+			}
+			firstRead = len(dst)
+			return len(dst), nil
+		}
+		return len(dst) - 1, nil
+	})
+	require.ErrorContains(t, err, "unexpected EOF")
+	require.Positive(t, firstRead)
+	require.Equal(t, firstRead/randomBytesMaxLength, result.GetResultVector().Length())
 }

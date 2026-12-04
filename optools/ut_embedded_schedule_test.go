@@ -15,12 +15,13 @@
 package optools
 
 import (
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const embeddedSetup = `source ./run_ut.sh UT
@@ -1268,6 +1269,7 @@ func TestEmbeddedAuditedBatchScopeAndFailure(t *testing.T) {
 	const isolated = "github.com/matrixorigin/matrixone/pkg/tests/issues/isolated"
 	const dml = "github.com/matrixorigin/matrixone/pkg/tests/dml"
 	const sql = "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration"
+	const upgrade = "github.com/matrixorigin/matrixone/pkg/tests/upgrade"
 	const batches = "batch:" + dml + ":4:1:2:independent\nconsume\nbatch:" + sql + ":4:1:2:cleanup-only\nconsume\n"
 	for _, tc := range []struct {
 		name, scope, mode, ordinaryStatus, batchStatus, consumeStatus, want string
@@ -1292,6 +1294,8 @@ func TestEmbeddedAuditedBatchScopeAndFailure(t *testing.T) {
 		{name: "only-sql", scope: sql, mode: "4", want: "batch:" + sql + ":4:1:2:cleanup-only\nconsume\n"},
 		{name: "neither", scope: "example/a", mode: "4", want: "ordinary:example/a\n"},
 		{name: "ordinary-pool", scope: "example/a\nexample/b", mode: "4", parallel: "2", goParallel: "2", want: "ordinary:example/a example/b\n"},
+		{name: "pooled-upgrade-first", scope: "example/a\n" + upgrade + "\nexample/b", mode: "4", parallel: "4", goParallel: "4", want: "ordinary:" + upgrade + " example/a example/b\n"},
+		{name: "serial-upgrade-order", scope: embed + "\n" + upgrade, mode: "1", parallel: "4", want: "ordinary:" + embed + " " + upgrade + "\n"},
 		{name: "unknown-stays-serial", scope: "github.com/matrixorigin/matrixone/pkg/newcluster\nexample/a", mode: "4", parallel: "2", want: "ordinary:github.com/matrixorigin/matrixone/pkg/newcluster example/a\n"},
 		{name: "high-footprint-rollback-stays-serial", scope: embed + "\nexample/a", mode: "1", parallel: "2", want: "ordinary:" + embed + " example/a\n"},
 		{name: "measured-multicn-pool", scope: "github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn\nexample/a", mode: "4", parallel: "2", goParallel: "2", want: "ordinary:github.com/matrixorigin/matrixone/pkg/tests/sqlintegration/multicn example/a\n"},

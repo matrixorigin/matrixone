@@ -16,7 +16,7 @@ package data
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 )
 
 var (
@@ -25,7 +25,7 @@ var (
 
 type TableHandle interface {
 	GetAppender() (ObjectAppender, error)
-	SetAppender(*common.ID) ObjectAppender
+	SetAppender(*model.ID) ObjectAppender
 }
 
 type Table interface {

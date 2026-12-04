@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -105,13 +104,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/compute"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/panjf2000/ants/v2"
@@ -647,6 +646,7 @@ func (c *Compile) clear() {
 	c.disableDropAutoIncrement = false
 	c.skipDataBranchReclaim = false
 	c.keepAutoIncrement = 0
+	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
 	c.skipIndexTaskRegistration = false
@@ -1669,6 +1669,9 @@ func (c *Compile) isMaterializedCTEStep(qry *plan.Query, step int32) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
+		// A sink is the root of its own step: no parent node marks its
+		// operator as last, so its output rows would never be counted.
+		updateScopesLastFlag(ss)
 		return ss, nil
 	}
 
@@ -7021,12 +7024,15 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
 
+	// The join and the build each consume one input stream after the shuffle,
+	// so both count their rows as the node's input; the shuffles do not.
+	firstFlag := c.anal.isFirst
 	constructShuffleJoinOPWithBuildLeft(
 		c, probeScopes, node, left, right, true, asofBuildLeft)
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
 
@@ -7127,15 +7133,15 @@ func (c *Compile) compileDistributedShuffleJoin(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
 	//construct shuffle build
-	currentFirstFlag := c.anal.isFirst
 	for i := range shuffleJoins {
 		buildScope := shuffleJoins[i].PreScopes[0]
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(mergeOp)
 
+		// The build shuffle at the source already counted these rows.
 		buildOp := constructShuffleHashBuild(node, shuffleJoins[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(buildOp)
 	}
 	c.anal.isFirst = false
@@ -8666,9 +8672,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
+	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
-	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	inputSS[0].setRootOperator(groupOp)
+	c.anal.isFirst = false
 
 	return inputSS
 }
@@ -9356,6 +9364,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9366,9 +9376,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
@@ -10192,7 +10201,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 		attachShuffleDispatchSource(shuffleBuilds, buildScopes[i], attachRemoteSources)
 	}
-	c.anal.isFirst = false
+	// Each shuffle at a source counts its stream as the node's input. A reused
+	// probe partition has no such shuffle, so its consumer, the join, counts it.
+	c.anal.isFirst = reuse && currentFirstFlag
 	c.hasMergeOp = true
 	if !reuse {
 		for i := range shuffleProbes {
@@ -10453,7 +10464,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	return partialResults, partialResultTypes, columnMap
 }
 
-func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int) error {
+func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
 	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
@@ -10471,18 +10482,33 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		var colMeta objectio.ColumnMeta
+		var zm objectio.ZoneMap
+		if name != "starcount" {
+			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
+			if err != nil {
+				return err
+			}
+			if name != "count" {
+				zm = colMeta.ZoneMap()
+				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
+					continue
+				}
+				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
+				}
+			}
+		}
 		switch name {
 		case "starcount":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 		case "count":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
+			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
 		case "min", "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			colMeta := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)]))
-			if err := mergeZoneMapPartial(name == "min", colMeta.ZoneMap(), blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
 				return err
 			}
 		}
@@ -10526,7 +10552,7 @@ func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, 
 	if isMin {
 		want = -1
 	}
-	if compute.CompareGeneric(bound, *partial, t) == want {
+	if types.CompareValue(bound, *partial) == want {
 		*partial = bound
 	}
 	return nil

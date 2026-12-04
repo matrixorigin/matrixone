@@ -141,7 +141,7 @@ func newProxyHandler(
 		opts = append(opts, withRebalancerDisabled())
 	}
 
-	re, err := newRebalancer(cfg.UUID, st, rt.Logger(), mc, opts...)
+	re, err := newRebalancer(st, rt.Logger(), mc, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +344,7 @@ func (h *handler) handle(c goetty.IOSession) error {
 
 	// client builds connections with a best CN server and returns
 	// the server connection.
-	sc, err = cc.BuildConnWithServer(h.ctx, "")
+	sc, err = cc.BuildConnWithServer(h.ctx, transferSource{})
 	if err != nil {
 		if isConnEndErr(err) {
 			return nil

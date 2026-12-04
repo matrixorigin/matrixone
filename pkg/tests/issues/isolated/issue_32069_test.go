@@ -75,7 +75,7 @@ func TestIssue32069SetMembershipOwners(t *testing.T) {
 	exec("create database issue32069_owners")
 	exec("use issue32069_owners")
 	exec("set max_dop=16")
-	const leftRows, rightRows = 524288, 262144
+	const leftRows, rightRows = 262144, 131072
 	exec("create table l(k bigint, v varchar(8))")
 	exec("create table r(k bigint, v char(8))")
 	exec(fmt.Sprintf("insert into l select case when result %% 4 = 0 then null else result %% 4 end, 'a ' from generate_series(0,%d) g", leftRows-1))

@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +73,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -2329,10 +2329,34 @@ func doShowVariables(ses *Session, execCtx *ExecCtx, sv *tree.ShowVariables) err
 		if err != nil {
 			return err
 		}
-		binder := plan2.NewDefaultBinder(execCtx.reqCtx, nil, nil, plan2.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, []string{"variable_name", "value"})
+		// A prepared EXECUTE installs this execution's parameter source
+		// bindings on its statement wrapper; an ordinary statement has none.
+		// Bind ? through that installation so the ordinary predicate evaluator
+		// below resolves every marker shape it supports -- comparisons,
+		// BETWEEN ranges, LIKE ESCAPE, logical operators -- with the current
+		// execution's values, while the stored AST stays immutable and the
+		// bindings carry the explicit bound slot count.
+		binderCtx := execCtx.reqCtx
+		cw, cwPrepared := execCtx.cw.(*TxnComputationWrapper)
+		if cwPrepared && cw.preparedStmt != nil {
+			binderCtx = plan2.WithPreparedExecutionBindings(binderCtx, cw.preparedStmt.bindings, cw.paramVals)
+		}
+		binder := plan2.NewDefaultBinder(binderCtx, nil, nil, plan2.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen}, []string{"variable_name", "value"})
 		planExpr, err := binder.BindExpr(sv.Where.Expr, 0, false)
 		if err != nil {
 			return err
+		}
+		if cwPrepared && cw.preparedStmt != nil && len(cw.paramVals) > 0 {
+			// The engine's execute-time value specialization: the same
+			// per-execution constant materialization FillValuesOfParamsInPlan
+			// applies to plan nodes applies here to the freshly bound
+			// predicate, keeping runtime contracts that need constant
+			// arguments -- the LIKE ESCAPE operand -- on the current
+			// execution's values.
+			planExpr, err = plan2.FillValuesOfParamsInExpr(binderCtx, planExpr, cw.paramVals)
+			if err != nil {
+				return err
+			}
 		}
 		// The condition is a predicate: a NULL or a number filters as WHERE does.
 		if planExpr, err = plan2.PredicateExpr(execCtx.reqCtx, planExpr); err != nil {
@@ -3848,43 +3872,17 @@ func doShowCollation(ses *Session, execCtx *ExecCtx, proc *process.Process, sc *
 	var bat *batch.Batch
 	// var outputBatches []*batch.Batch
 
-	// Construct the columns.
-	col1 := new(MysqlColumn)
-	col1.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col1.SetName("Collation")
-
-	col2 := new(MysqlColumn)
-	col2.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col2.SetName("Charset")
-
-	col3 := new(MysqlColumn)
-	col3.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
-	col3.SetName("Id")
-
-	col4 := new(MysqlColumn)
-	col4.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col4.SetName("Default")
-
-	col5 := new(MysqlColumn)
-	col5.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col5.SetName("Compiled")
-
-	col6 := new(MysqlColumn)
-	col6.SetColumnType(defines.MYSQL_TYPE_LONG)
-	col6.SetName("Sortlen")
-
-	col7 := new(MysqlColumn)
-	col7.SetColumnType(defines.MYSQL_TYPE_VAR_STRING)
-	col7.SetName("Pad_attribute")
-
+	// Construct the columns from the shared SHOW COLLATION wire metadata, so a
+	// prepared statement's metadata and this direct execution emit the exact
+	// same seven result-column definitions.
 	mrs := ses.GetMysqlResultSet()
-	mrs.AddColumn(col1)
-	mrs.AddColumn(col2)
-	mrs.AddColumn(col3)
-	mrs.AddColumn(col4)
-	mrs.AddColumn(col5)
-	mrs.AddColumn(col6)
-	mrs.AddColumn(col7)
+	collationColumns, err := showCollationWireMetadata(execCtx.reqCtx)
+	if err != nil {
+		return err
+	}
+	for i := range collationColumns {
+		mrs.AddColumn(collationColumns[i].(*MysqlColumn))
+	}
 
 	var hasLike = false
 	var likePattern = ""
@@ -4417,13 +4415,14 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	// an ExecCtx which is closed before a later statement in the same packet is
 	// planned.  Keep planning and the tracing helpers on the current request
 	// context instead of passing nil to context.WithValue.
-	planContext := ctx.GetContext()
-	if planContext == nil {
-		planContext = reqCtx
+	baseContext := ctx.GetContext()
+	if baseContext == nil {
+		baseContext = reqCtx
 	}
-	if planContext == nil {
-		planContext = context.Background()
+	if baseContext == nil {
+		baseContext = context.Background()
 	}
+	planContext := baseContext
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -4439,6 +4438,18 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	crs := new(perfcounter.CounterSet)
 	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
+	defer func() {
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+			return
+		}
+		// Rewrites may select a system catalog for the execution that follows
+		// planning (SHOW PITR/publications). End only this planning counter;
+		// restoring the whole request would erase that catalog read scope.
+		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+	}()
 	defer func() {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
 			List:      crs.FileService.S3.List.Load(),

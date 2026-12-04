@@ -15,8 +15,8 @@
 package plan
 
 import (
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // ScanOptions are the static fulltext2 settings an IndexSearchScan carries in
@@ -46,7 +46,7 @@ type ScanOptions struct {
 
 // EncodeScanOptions returns the algo_options bytes of opts.
 func EncodeScanOptions(opts ScanOptions) ([]byte, error) {
-	return sonic.Marshal(opts)
+	return json.Marshal(opts)
 }
 
 // DecodeScanOptions returns the ScanOptions of algo_options bytes.
@@ -55,7 +55,7 @@ func DecodeScanOptions(data []byte) (ScanOptions, error) {
 	if len(data) == 0 {
 		return opts, moerr.NewInvalidInputNoCtx("fulltext2 index search has no scan options")
 	}
-	if err := sonic.Unmarshal(data, &opts); err != nil {
+	if err := json.Unmarshal(data, &opts); err != nil {
 		return opts, moerr.NewInvalidInputNoCtxf("invalid fulltext2 scan options: %v", err)
 	}
 	return opts, nil

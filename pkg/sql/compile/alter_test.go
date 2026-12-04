@@ -465,34 +465,30 @@ func TestBuildAlterDataBranchLineageSQL(t *testing.T) {
 
 func TestAlterDataBranchHistoricalSourceSQL(t *testing.T) {
 	for _, sql := range []string{
-		alterDataBranchHistoricalSnapshotSourceSQL("tenant'o", "db'x", "tbl'y", 42),
-		alterDataBranchHistoricalPitrSourceSQL("tenant'o", "db'x", "tbl'y", 42),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("tenant'o", 19, 42, 31, true),
+		alterDataBranchHistoricalPitrSourceProbeSQL("tenant'o", 19, 42, 31, true),
 	} {
 		require.Contains(t, sql, "account_name = 'tenant''o'")
-		require.Contains(t, sql, "database_name = 'db''x'")
-		require.Contains(t, sql, "table_name = 'tbl''y'")
-		require.Contains(t, sql, "obj_id = 42")
-		require.Contains(t, sql, "limit 1 for update")
+		require.Contains(t, sql, "level = 'database' and obj_id = 19")
+		require.Contains(t, sql, "obj_id in (42,31)")
+		require.True(t, strings.HasSuffix(sql, " for update"))
 	}
 }
 
 func TestAlterTableHasLatestHistoricalBranchSourceUsesFreshUnlockedProbe(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	ctrl := gomock.NewController(t)
 	spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 	c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
 	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL(
-		"", database, table, oldTableID, false, 0,
+		"", 1, oldTableID, 0, false,
 	)
-	spyExec.results[snapshotSQL] = newAlterCopyFixedResult(
-		t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-	)
+	spyExec.results[snapshotSQL] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
 
-	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, database, table)
+	hasHistory, err := c.alterTableHasLatestHistoricalBranchSource(oldTableID, 0, 1)
 	require.NoError(t, err)
 	require.True(t, hasHistory)
 	require.NotContains(t, snapshotSQL, "for update")
@@ -585,7 +581,6 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -606,7 +601,7 @@ func TestPrepareAlterDataBranchLineageRejectsLiveBranchTxnWithStatement(t *testi
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -616,7 +611,6 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -642,7 +636,7 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 		[]uint64{uint64(catalog.System_Account)}, []string{"table"}, []bool{false},
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "TRUNCATE")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "TRUNCATE")
 	require.ErrorContains(t, err, "TRUNCATE on a data-branch lineage is not supported inside an explicit transaction")
 	require.False(t, lineagePlan.enabled)
 	require.Equal(t, []string{participationSQL, metadataSQL}, spyExec.executedSQLs)
@@ -651,12 +645,11 @@ func TestPrepareAlterDataBranchLineageRejectsImplicitCommitOrigin(t *testing.T) 
 func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 	const (
 		oldTableID = uint64(42)
-		database   = "test"
 		table      = "dept"
 	)
 	participationSQL := alterDataBranchParticipationSQL(oldTableID)
-	snapshotSQL := alterDataBranchHistoricalSnapshotSourceSQL("", database, table, oldTableID)
-	pitrSQL := alterDataBranchHistoricalPitrSourceSQL("", database, table, oldTableID)
+	snapshotSQL := alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, true)
+	pitrSQL := alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, true)
 
 	for _, tc := range []struct {
 		name     string
@@ -678,11 +671,15 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalSourceTxn(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			spyExec := &alterCopyInsertSpyExecutor{results: make(map[string]executor.Result)}
 			c := newAlterCopyPrecheckCompile(t, ctrl, spyExec)
-			spyExec.results[tc.history] = newAlterCopyFixedResult(
-				t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
-			)
+			if tc.history == snapshotSQL {
+				spyExec.results[tc.history] = newAlterCopyNamedTableSnapshot(t, c.proc.Mp())
+			} else {
+				spyExec.results[tc.history] = newAlterCopyFixedResult(
+					t, c.proc.Mp(), types.T_int32.ToType(), []int32{1},
+				)
+			}
 
-			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "ALTER")
+			lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 			require.NoError(t, err)
 			require.True(t, lineagePlan.enabled)
 			require.True(t, lineagePlan.preserveHistoricalSource)
@@ -695,7 +692,6 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	const (
 		oldTableID    = uint64(42)
 		parentTableID = uint64(41)
-		database      = "test"
 		table         = "dept"
 	)
 	ctrl := gomock.NewController(t)
@@ -726,22 +722,22 @@ func TestInspectAlterDataBranchLineageSeesBranchCreatedAfterPreflight(t *testing
 	)
 
 	preflight, err := c.inspectAlterDataBranchLineage(
-		oldTableID, database, table, "ALTER", false,
+		oldTableID, 0, 1, "ALTER", false,
 	)
 	require.NoError(t, err)
 	require.False(t, preflight.participates)
 	require.False(t, preflight.plan.enabled)
 
 	afterGate, err := c.inspectAlterDataBranchLineage(
-		oldTableID, database, table, "ALTER", true,
+		oldTableID, 0, 1, "ALTER", true,
 	)
 	require.NoError(t, err)
 	require.True(t, afterGate.participates)
 	require.True(t, afterGate.plan.enabled)
 	require.Equal(t, []string{
 		participationSQL,
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", database, table, oldTableID, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", database, table, oldTableID, false, 0),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 1, oldTableID, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 1, oldTableID, 0, false),
 		participationSQL,
 		metadataSQL,
 	}, spyExec.executedSQLs)
@@ -796,7 +792,7 @@ func TestPrepareAlterDataBranchLineageAllowsHistoricalOnlyGenerationInExplicitTx
 		t, c.proc.Mp(), nil, nil, nil, nil, nil, nil, nil,
 	)
 
-	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, database, table, "ALTER")
+	lineagePlan, err := c.prepareAlterDataBranchLineage(oldTableID, 0, 1, "ALTER")
 	require.NoError(t, err)
 	require.True(t, lineagePlan.enabled)
 	require.False(t, lineagePlan.preserveHistoricalSource)
@@ -3535,6 +3531,9 @@ func newAlterCopyGateConcurrencyFixture(
 		},
 	}
 	originMock := mock_frontend.NewMockRelation(ctrl)
+	originMock.EXPECT().GetTableIdentity().DoAndReturn(func() defines.TableIdentity {
+		return defines.TableIdentity{LogicalID: sourceID()}
+	}).AnyTimes()
 	originMock.EXPECT().GetTableID(gomock.Any()).DoAndReturn(
 		func(context.Context) uint64 { return sourceID() },
 	).AnyTimes()
@@ -3561,8 +3560,8 @@ func newAlterCopyGateConcurrencyFixture(
 	copyRel.EXPECT().CopyTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableDef(gomock.Any()).Return(copyTableDef).AnyTimes()
 	copyRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(2)).AnyTimes()
-	copyRel.EXPECT().TableRenameInTxn(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(context.Context, [][]byte) error {
+	copyRel.EXPECT().RenameAsReplacement(gomock.Any(), originRel).DoAndReturn(
+		func(context.Context, engine.Relation) error {
 			if renameRecorder, ok := exec.(interface{ markSourceRenamed() }); ok {
 				renameRecorder.markSourceRenamed()
 			}
@@ -4162,16 +4161,14 @@ func (e *alterCopyLateOwnerExecutor) markSourceRenamed() {
 }
 
 func (e *alterCopyLateOwnerExecutor) historyResult() executor.Result {
-	return newAlterCopyFixedResult(
-		e.t, e.mp, types.T_int32.ToType(), []int32{1},
-	)
+	return newAlterCopyNamedTableSnapshot(e.t, e.mp)
 }
 
 func (e *alterCopyLateOwnerExecutor) historySQL(sql string) bool {
-	return sql == alterDataBranchHistoricalSnapshotSourceSQL("", "test", "dept", 1) ||
-		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0) ||
-		sql == alterDataBranchHistoricalPitrSourceSQL("", "test", "dept", 1) ||
-		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0)
+	return sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, true) ||
+		sql == alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false)
 }
 
 func (e *alterCopyLateOwnerExecutor) Exec(
@@ -4354,12 +4351,11 @@ func TestAlterCopyChecksCommittedChangesDespiteTransactionLocalWrites(t *testing
 
 func TestAlterCopyCreateOptionsDisablesNestedCreateLock(t *testing.T) {
 	opts := alterCopyCreateOptions(&plan2.AlterTable{
-		TableDef: &plan2.TableDef{LogicalId: 7, TableType: "rel"},
-	})
+		TableDef: &plan2.TableDef{TableType: "rel"},
+	}, defines.TableIdentity{})
 	require.True(t, opts.DisableLock())
 	require.True(t, opts.IgnoreForeignKey())
 	require.True(t, opts.SkipIndexTaskRegistration())
-	require.Equal(t, uint64(7), opts.KeepLogicalId())
 	kind, hasKind := opts.KeepRelKind()
 	require.True(t, hasKind)
 	require.Equal(t, "rel", kind)
@@ -4688,6 +4684,7 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 
 			originRel := mock_frontend.NewMockRelation(ctrl)
 			originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+			originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 			originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 			originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 			liveTableDef := plan.DeepCopyTableDef(tableDef, true)
@@ -5008,6 +5005,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	originRel := mock_frontend.NewMockRelation(ctrl)
 	originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
+	originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 	originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
 	originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 	originRel.EXPECT().CopyTableDef(gomock.Any()).
@@ -5046,10 +5044,10 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	require.Equal(t, alterTable.Options.TargetTableName, spyExec.insertOption.AlterCopyDedupOpt().TargetTableName)
 	assert.Equal(t, []string{
 		alterDataBranchParticipationSQL(1),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL("", "test", "dept", 1, false, 0),
-		alterDataBranchHistoricalPitrSourceProbeSQL("", "test", "dept", 1, false, 0),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalSnapshotSourceProbeSQL("", 0, 1, 0, false),
+		alterDataBranchHistoricalPitrSourceProbeSQL("", 0, 1, 0, false),
 		alterTable.CreateTmpTableSql,
 		alterCopyTestPkNullCheckSQL,
 		alterCopyTestPkDuplicateCheckSQL,
@@ -5333,6 +5331,7 @@ func TestCompactExpiredAlterDataBranchLineage(t *testing.T) {
 			require.NoError(t, c.compactExpiredAlterDataBranchLineage(now))
 			want := []string{metadataSQL, edgeSQL, snapshotSQL, pitrSQL}
 			if tc.wantDeletes {
+				want = append(want, databranchutils.LineageSnapshotAccountsSQL([]string{"tenant"}))
 				want = append(want, tc.wantSQLSuffix...)
 			}
 			require.Equal(t, want, spyExec.executedSQLs)
@@ -5956,6 +5955,11 @@ func newAlterLineageEdgeResult(
 	require.NoError(t, executor.AppendStringRows(memRes, 4, tables))
 	require.NoError(t, executor.AppendFixedRows(memRes, 5, objectIDs))
 	return memRes.GetResult()
+}
+
+func newAlterCopyNamedTableSnapshot(t *testing.T, mp *mpool.MPool) executor.Result {
+	return newAlterLineageSnapshotSourceResult(t, mp, []int64{100}, []string{"table"},
+		[]string{""}, []string{"test"}, []string{"dept"}, []uint64{1})
 }
 
 func newAlterLineageSnapshotSourceResult(

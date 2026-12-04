@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
 const ModuleName = "TAEHANDLE"
@@ -88,7 +89,7 @@ func mockTAEHandle(ctx context.Context, t *testing.T, opts *options.Options) *mo
 
 func mock1PCTxn(db *db.DB) *txn.TxnMeta {
 	txnMeta := &txn.TxnMeta{}
-	txnMeta.ID = db.TxnMgr.IdAlloc.Alloc()
+	txnMeta.ID = txnbase.NewTxnID()
 	txnMeta.SnapshotTS = db.TxnMgr.Now().ToTimestamp()
 	return txnMeta
 }

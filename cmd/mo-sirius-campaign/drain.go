@@ -19,10 +19,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // drainResult owns every result-set path, including late errors and failed writes.

@@ -33,11 +33,13 @@ import (
 // A second CN is necessary: single-CN execution cannot observe an unencoded
 // WINDOW or a JoinMap published on a different CN from its consumer.
 func TestJoinCoordinatorStage(t *testing.T) {
-	cluster, err := embed.StartTestCluster(embed.WithCNCount(2))
-	if cluster != nil {
-		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
-	}
-	require.NoError(t, err)
+	embed.RunBaseClusterTests(t, func(cluster embed.Cluster) {
+		testJoinCoordinatorStage(t, cluster)
+	})
+}
+
+func testJoinCoordinatorStage(t *testing.T, cluster embed.Cluster) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cn, err := cluster.GetCNService(0)

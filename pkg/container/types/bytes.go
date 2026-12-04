@@ -16,6 +16,7 @@ package types
 
 import (
 	"bytes"
+	"math/bits"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -96,6 +97,21 @@ func BuildVarlena(bs []byte, area []byte, m *mpool.MPool) (Varlena, []byte, erro
 
 func (v *Varlena) IsSmall() bool {
 	return (*v)[0] <= VarlenaInlineSize
+}
+
+// InlinePrefixUint64 reads the first eight inline bytes as a big-endian key.
+// Short inline values are zero-padded.
+func (v *Varlena) InlinePrefixUint64() uint64 {
+	return bits.ReverseBytes64(*(*uint64)(unsafe.Add(unsafe.Pointer(&v[0]), 1)))
+}
+
+// PrefixUint64 reads the first eight bytes of a valid varlena as a big-endian key.
+func (v *Varlena) PrefixUint64(area []byte) uint64 {
+	if v.IsSmall() {
+		return v.InlinePrefixUint64()
+	}
+	offset, _ := v.OffsetLen()
+	return bits.ReverseBytes64(*(*uint64)(unsafe.Pointer(&area[offset])))
 }
 
 // For short slice, this one will return a slice stored internal

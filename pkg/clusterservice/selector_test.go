@@ -65,6 +65,10 @@ func TestSelectorMatcherReusesGlobbingPattern(t *testing.T) {
 	assert.True(t, matcher.MatchCN(selector, candidate))
 	assert.NotNil(t, matcher.regexpCache)
 	assert.Equal(t, 1, matcher.regexpCache.count())
+
+	var other SelectorMatcher
+	assert.True(t, other.MatchCN(matcher.Bind(selector), candidate))
+	assert.Nil(t, other.regexpCache)
 }
 
 func TestFilterWithServiceID(t *testing.T) {

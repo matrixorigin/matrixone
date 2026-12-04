@@ -162,7 +162,7 @@ func (c *mockClientConn) GetCapability() uint32              { return frontend.D
 func (c *mockClientConn) RawConn() net.Conn                  { return c.conn }
 func (c *mockClientConn) GetTenant() Tenant                  { return c.tenant }
 func (c *mockClientConn) SendErrToClient(err error)          {}
-func (c *mockClientConn) BuildConnWithServer(_ context.Context, _ string) (ServerConn, error) {
+func (c *mockClientConn) BuildConnWithServer(ctx context.Context, source transferSource) (ServerConn, error) {
 	var err error
 	li := &c.clientInfo.labelInfo
 	c.clientInfo.labelInfo = newLabelInfo(c.clientInfo.Tenant, li.Labels)
@@ -170,7 +170,12 @@ func (c *mockClientConn) BuildConnWithServer(_ context.Context, _ string) (Serve
 	if err != nil {
 		return nil, err
 	}
-	cn, err := c.router.Route(context.TODO(), "", c.clientInfo, nil)
+	var cn *CNServer
+	if tr, ok := c.router.(transferRouter); ok && source.addr != "" {
+		cn, err = tr.RouteForTransfer(ctx, "", c.clientInfo, source, nil)
+	} else {
+		cn, err = c.router.Route(ctx, "", c.clientInfo, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1301,7 +1306,7 @@ func TestClientConn_ConnectToBackend(t *testing.T) {
 			return nil, moerr.NewInternalErrorNoCtx("123 456")
 		}
 
-		sc, err := cc.BuildConnWithServer(context.Background(), "aaa")
+		sc, err := cc.BuildConnWithServer(context.Background(), transferSource{addr: "aaa"})
 		require.ErrorContains(t, err, "123 456")
 		require.Nil(t, sc)
 	})
@@ -1337,7 +1342,7 @@ func TestClientConn_ConnectToBackend(t *testing.T) {
 			require.Equal(t, len(resp), n)
 		}()
 
-		_, err := cc.BuildConnWithServer(context.Background(), "")
+		_, err := cc.BuildConnWithServer(context.Background(), transferSource{})
 		require.Error(t, err) // just test client, no router set
 		require.Equal(t, "tenant1", string(cc.GetTenant()))
 		require.NotNil(t, cc.GetHandshakePack())
@@ -1840,7 +1845,7 @@ func TestClientConnHandshakeTimeout(t *testing.T) {
 			_, _ = remote.Write(makeClientHandshakeResp())
 		}()
 
-		_, err := client.BuildConnWithServer(context.Background(), "")
+		_, err := client.BuildConnWithServer(context.Background(), transferSource{})
 		require.Error(t, err) // no router is configured after the handshake
 		<-peerDone
 		require.Same(t, tracked, client.RawConn())
@@ -2302,7 +2307,7 @@ func TestClientConn_SendErrToClient(t *testing.T) {
 		require.True(t, strings.Contains(string(b[4+1+2+1+5:n]), "internal error: msg1"))
 	}()
 
-	_, err := cc.BuildConnWithServer(context.Background(), "")
+	_, err := cc.BuildConnWithServer(context.Background(), transferSource{})
 	require.Error(t, err) // just test client, no router set
 	require.Equal(t, "tenant1", string(cc.GetTenant()))
 	require.NotNil(t, cc.GetHandshakePack())
@@ -2427,7 +2432,7 @@ func (r *testRouteSelectedRouter) Route(ctx context.Context, sid string, client 
 	return &CNServer{addr: addr}, nil
 }
 
-func (r *testRouteSelectedRouter) RouteForTransfer(ctx context.Context, sid string, client clientInfo, filter func(string) bool) (*CNServer, error) {
+func (r *testRouteSelectedRouter) RouteForTransfer(ctx context.Context, sid string, client clientInfo, _ transferSource, filter func(string) bool) (*CNServer, error) {
 	r.routeForTransferCalls++
 	return r.Route(ctx, sid, client, filter)
 }
@@ -2534,6 +2539,10 @@ func (cluster *testCluster) AddCN(service metadata.CNService) {
 func (cluster *testCluster) UpdateCN(service metadata.CNService) {
 	//TODO implement me
 	panic("implement me")
+}
+
+func (c *clientConn) connectToBackend(prevAddr string) (ServerConn, error) {
+	return c.connectToBackendContext(c.ctx, transferSource{addr: prevAddr})
 }
 
 func Test_connectToBackend(t *testing.T) {

@@ -15,13 +15,13 @@
 package plan
 
 import (
-	"encoding/json"
 	"os"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,6 +34,9 @@ func TestTableDumpBindingModeFlagsAreIndependent(t *testing.T) {
 		tableDumpBindingDDLColumnScope,
 		tableDumpBindingPreIntegerDecimal,
 		tableDumpBindingPreDecimalPrecision,
+		tableDumpBindingPreTimeNullability,
+		tableDumpBindingLegacyBitCount,
+		tableDumpBindingReleasedFloatCasts,
 		tableDumpBindingLegacyFloat,
 		tableDumpBindingLegacyFloatFormatting,
 		tableDumpBindingFrozenFloatDefaults,

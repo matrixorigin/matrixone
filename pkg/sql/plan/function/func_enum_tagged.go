@@ -1,0 +1,241 @@
+// Copyright 2021 - 2022 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
+
+// A constant domain covers the entire batch. A varying domain covers one row.
+// A nil domain is SQL NULL. A valid, empty legacy domain has zero members.
+type enumDomainRange func(start, end int, members types.EnumMembers) error
+
+func evalTaggedEnumDomains(args []*vector.Vector, result vector.FunctionResultWrapper, rows int, eval, indexed enumDomainRange) error {
+	if rows == 0 {
+		return nil
+	}
+	payload, tag := args[0], args[2]
+	if rows == 1 || (payload.IsConst() && tag.IsConst()) {
+		if payload.IsNull(0) || tag.IsNull(0) {
+			return eval(0, rows, nil)
+		}
+		members, err := decodeTaggedEnumDomain(payload.GetBytesAt(0), vector.GetFixedAtNoTypeCheck[int64](tag, 0))
+		if err != nil {
+			return err
+		}
+		if indexed != nil && rows >= enumValueIndexMinRows && len(members) >= enumValueIndexMinLabels {
+			return indexed(0, rows, members)
+		}
+		return eval(0, rows, members)
+	}
+
+	result.UseOptFunctionParamFrame(len(args))
+	payloads := vector.OptGetBytesParamFromWrapper(result, 0, payload)
+	tags := vector.OptGetParamFromWrapper[int64](result, 2, tag)
+	for i := range rows {
+		raw, payloadNull := payloads.GetStrValue(uint64(i))
+		encoding, tagNull := tags.GetValue(uint64(i))
+		var members types.EnumMembers
+		if !payloadNull && !tagNull {
+			var err error
+			members, err = decodeTaggedEnumDomain(raw, encoding)
+			if err != nil {
+				return err
+			}
+		}
+		if err := eval(i, i+1, members); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeTaggedEnumDomain(raw []byte, tag int64) (types.EnumMembers, error) {
+	if uint64(tag) > math.MaxUint32 {
+		return nil, moerr.NewInvalidInputNoCtxf("unsupported ENUM member encoding %d", tag)
+	}
+	if tag == int64(types.EnumEncodingLegacy) && len(raw) == 0 {
+		return types.EnumMembers{}, nil
+	}
+	return types.DecodeEnumMembers(functionUtil.QuickBytesToStr(raw), uint32(tag))
+}
+
+func castTaggedEnumIndexToValue(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[1])
+	out := vector.MustFunctionResult[types.Varlena](result)
+	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+		if members == nil {
+			return out.AppendMultiBytes(nil, true, end-start)
+		}
+		for i := start; i < end; i++ {
+			ordinal, null := values.GetValue(uint64(i))
+			var label string
+			if !null && ordinal != 0 {
+				if int(ordinal) > len(members) {
+					return moerr.NewInternalErrorNoCtxf("parse MySQL enum failed: index %d overflow enum boundary [1, %d]", ordinal, len(members))
+				}
+				label = members[ordinal-1]
+			}
+			if err := out.AppendBytes(functionUtil.QuickStrToBytes(label), null); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil)
+}
+
+func appendNullEnumOrdinals(out *vector.FunctionResult[types.Enum], count int) {
+	for range count {
+		out.AppendMustNull()
+	}
+}
+
+func castTaggedEnumIndexValueToIndex(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int) error {
+	values := vector.GenerateFunctionFixedTypeParameter[uint16](args[1])
+	out := vector.MustFunctionResult[types.Enum](result)
+	ignore := statementIgnore(proc)
+	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+		if members == nil {
+			appendNullEnumOrdinals(out, end-start)
+			return nil
+		}
+		for i := start; i < end; i++ {
+			value, null := values.GetValue(uint64(i))
+			if null {
+				out.AppendMustNull()
+				continue
+			}
+			ordinal, err := releasedEnumOrdinal(types.Enum(value), len(members), ignore)
+			if err != nil {
+				return err
+			}
+			out.AppendMustValue(ordinal)
+		}
+		return nil
+	}, nil)
+}
+
+// Assignment and display share vector I/O. Each supplies its label matching
+// and its behavior for a missing label. The lookup is borrowed for this range.
+type enumTextOutput struct {
+	values vector.FunctionParameterWrapper[types.Varlena]
+	out    *vector.FunctionResult[types.Enum]
+}
+
+func (r *enumTextOutput) append(
+	start, end int, members types.EnumMembers,
+	lookup func(string) types.Enum,
+	missing func(string, types.EnumMembers) (types.Enum, error),
+) error {
+	if members == nil {
+		appendNullEnumOrdinals(r.out, end-start)
+		return nil
+	}
+	for i := start; i < end; i++ {
+		value, null := r.values.GetStrValue(uint64(i))
+		if null {
+			r.out.AppendMustNull()
+			continue
+		}
+		name := functionUtil.QuickBytesToStr(value)
+		ordinal := lookup(name)
+		if ordinal == 0 {
+			var err error
+			ordinal, err = missing(name, members)
+			if err != nil {
+				return err
+			}
+		}
+		r.out.AppendMustValue(ordinal)
+	}
+	return nil
+}
+
+// Released assignments match labels case-insensitively before trying a number.
+func castTaggedEnumValueToIndex(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int) error {
+	ignore := statementIgnore(proc)
+	r := enumTextOutput{
+		values: vector.GenerateFunctionStrParameter(args[1]),
+		out:    vector.MustFunctionResult[types.Enum](result),
+	}
+	missing := func(name string, members types.EnumMembers) (types.Enum, error) {
+		return releasedEnumNumericText(name, members, ignore)
+	}
+	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+		return r.append(start, end, members, func(name string) types.Enum {
+			return types.Enum(slices.IndexFunc(members, func(member string) bool { return strings.EqualFold(member, name) }) + 1)
+		}, missing)
+	}, func(start, end int, members types.EnumMembers) error {
+		return r.append(start, end, members, newEnumValueIndex(members).lookupRaw, missing)
+	})
+}
+
+// EnumDisplayToIndex reconstructs an ordinal from the original display bytes.
+// An empty display without a matching member denotes the zero ordinal.
+func EnumDisplayToIndex(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
+	r := enumTextOutput{
+		values: vector.GenerateFunctionStrParameter(args[1]),
+		out:    vector.MustFunctionResult[types.Enum](result),
+	}
+	missing := func(name string, _ types.EnumMembers) (types.Enum, error) {
+		if name != "" {
+			return 0, moerr.NewInternalErrorNoCtxf("ENUM display value %q is not in its source domain", name)
+		}
+		return 0, nil
+	}
+	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+		return r.append(start, end, members, func(name string) types.Enum { return types.Enum(slices.Index(members, name) + 1) }, missing)
+	}, func(start, end int, members types.EnumMembers) error {
+		exact := make(map[string]types.Enum, len(members))
+		for i, member := range members {
+			if _, exists := exact[member]; !exists {
+				exact[member] = types.Enum(i + 1)
+			}
+		}
+		return r.append(start, end, members, func(name string) types.Enum { return exact[name] }, missing)
+	})
+}
+
+// v4.2.9 tried a base-zero integer after label matching and narrowed to
+// uint16 before checking the domain. Saved defaults depend on that order.
+func releasedEnumNumericText(name string, members types.EnumMembers, ignore bool) (types.Enum, error) {
+	n, err := strconv.ParseUint(name, 0, 64)
+	if err == nil {
+		return releasedEnumOrdinal(types.Enum(n), len(members), ignore)
+	}
+	if ignore {
+		return 0, nil
+	}
+	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: item %s is not in enum %v", name, members)
+}
+
+func releasedEnumOrdinal(ordinal types.Enum, count int, ignore bool) (types.Enum, error) {
+	if ordinal != 0 && int(ordinal) <= count {
+		return ordinal, nil
+	}
+	if ignore {
+		return 0, nil
+	}
+	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", ordinal, count)
+}

@@ -14,7 +14,10 @@
 
 package types
 
-import "math"
+import (
+	"cmp"
+	"math"
+)
 
 func BoolAscCompare(x, y bool) int {
 	if x == y {
@@ -59,6 +62,12 @@ func GenericAscCompare[T OrderedT](x, y T) int {
 		return -1
 	}
 	return 1
+}
+
+// LowPrecFloatCompare orders two low-precision floats by value: raw bits do not
+// order them, since the sign bit inverts. NaN sorts before every number.
+func LowPrecFloatCompare[T LowPrecFloat](x, y T) int {
+	return cmp.Compare(x.ToFloat32(), y.ToFloat32())
 }
 
 // Float32OrderAscCompare implements the SQL ORDER BY relation for FLOAT.
@@ -213,25 +222,25 @@ func GenericDescCompare[T OrderedT](x, y T) int {
 func ArrayElementCompare[T ArrayElement](v1, v2 []T) int {
 	switch a := any(v1).(type) {
 	case []float32:
-		return arrayOrderedCompare(a, any(v2).([]float32))
+		return OrderedArrayCompare(a, any(v2).([]float32))
 	case []float64:
-		return arrayOrderedCompare(a, any(v2).([]float64))
+		return OrderedArrayCompare(a, any(v2).([]float64))
 	case []int8:
-		return arrayOrderedCompare(a, any(v2).([]int8))
+		return OrderedArrayCompare(a, any(v2).([]int8))
 	case []uint8:
-		return arrayOrderedCompare(a, any(v2).([]uint8))
+		return OrderedArrayCompare(a, any(v2).([]uint8))
 	case []BF16:
-		return arrayFloat16Compare(a, any(v2).([]BF16))
+		return LowPrecArrayCompare(a, any(v2).([]BF16))
 	case []Float16:
-		return arrayFloat16Compare(a, any(v2).([]Float16))
+		return LowPrecArrayCompare(a, any(v2).([]Float16))
 	default:
 		panic("ArrayElementCompare: unsupported element type")
 	}
 }
 
-// arrayOrderedCompare compares two slices whose elements support the native `<`
+// OrderedArrayCompare compares two slices whose elements support the native `<`
 // operator (float32/float64/int8/uint8), lexicographically then by length.
-func arrayOrderedCompare[T interface {
+func OrderedArrayCompare[T interface {
 	~float32 | ~float64 | ~int8 | ~uint8
 }](v1, v2 []T) int {
 	minLen := len(v1)
@@ -253,10 +262,10 @@ func arrayOrderedCompare[T interface {
 	return 0
 }
 
-// arrayFloat16Compare compares two bf16/f16 slices by widening one scalar at a
+// LowPrecArrayCompare compares two bf16/f16 slices by widening one scalar at a
 // time to float32 (the sign bit makes raw uint16 order disagree with value
 // order). No slice is allocated.
-func arrayFloat16Compare[T interface{ ToFloat32() float32 }](v1, v2 []T) int {
+func LowPrecArrayCompare[T interface{ ToFloat32() float32 }](v1, v2 []T) int {
 	minLen := len(v1)
 	if len(v2) < minLen {
 		minLen = len(v2)
@@ -278,25 +287,7 @@ func arrayFloat16Compare[T interface{ ToFloat32() float32 }](v1, v2 []T) int {
 }
 
 func ArrayCompare[T RealNumbers](v1, v2 []T) int {
-	minLen := len(v1)
-	if len(v2) < minLen {
-		minLen = len(v2)
-	}
-
-	for i := 0; i < minLen; i++ {
-		if v1[i] < v2[i] {
-			return -1
-		} else if v1[i] > v2[i] {
-			return 1
-		}
-	}
-
-	if len(v1) < len(v2) {
-		return -1
-	} else if len(v1) > len(v2) {
-		return 1
-	}
-	return 0
+	return OrderedArrayCompare(v1, v2)
 }
 
 func CompareArrayFromBytes[T RealNumbers](_x, _y []byte, desc bool) int {
