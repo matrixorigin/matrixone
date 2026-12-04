@@ -45,8 +45,8 @@ func TestEnumAssignmentDDLIdentity(t *testing.T) {
 		{"bare uses server default", "create table t(e enum('A','a'))", types.EnumCollationUTF8Bin, 2, false, false},
 		{"typed legacy overrides displayed options", "create table t(e enum('A','a')) collate=utf8mb4_bin", types.EnumCollationLegacy, 1, true, false},
 		{"binary padding", "create table t(e enum('B','a ')) collate=utf8mb4_bin", types.EnumCollationUTF8Bin, 2, false, false},
-		{"binary duplicate after normalization", "create table t(e enum('a','a ') collate utf8mb4_bin)", 0, 0, false, true},
-		{"general ci equivalent duplicate", "create table t(e enum('a','A ') collate utf8mb4_general_ci)", 0, 0, false, true},
+		{"binary duplicate after normalization", "create table t(e enum('a','a ') collate utf8mb4_bin)", types.EnumCollationUTF8Bin, 1, false, false},
+		{"general ci equivalent duplicate", "create table t(e enum('a','A ') collate utf8mb4_general_ci)", types.EnumCollationGeneralCI, 1, false, false},
 		{"unsupported explicit collation", "create table t(e enum('A','a') collate utf8mb4_0900_bin)", 0, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,6 +86,23 @@ func TestEnumAssignmentDomainIncludesCollation(t *testing.T) {
 	bin.EnumCollation = types.EnumCollationUTF8Bin
 	require.False(t, isSameColumnType(legacy, bin), "different assignment domains cannot pass through an ordinal")
 	require.True(t, isSameColumnType(bin, *DeepCopyType(&bin)), "typed plan copies retain identity")
+}
+
+func TestCreateTableEnumSelectBoundarySurvivesPlanCopy(t *testing.T) {
+	ddl := &planpb.DataDefinition{
+		Definition: &planpb.DataDefinition_CreateTable{CreateTable: &planpb.CreateTable{
+			TableDef:                 &planpb.TableDef{},
+			EnumSelectStart:          4,
+			InvalidEnumDefaultColumn: "E",
+		}},
+	}
+	copy := DeepCopyDataDefinition(ddl)
+	encoded, err := copy.Marshal()
+	require.NoError(t, err)
+	var decoded planpb.DataDefinition
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.EqualValues(t, 4, decoded.GetCreateTable().GetEnumSelectStart())
+	require.Equal(t, "E", decoded.GetCreateTable().GetInvalidEnumDefaultColumn())
 }
 
 func TestEnumTableDefault(t *testing.T) {

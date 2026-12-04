@@ -129,19 +129,12 @@ func makeEnumType(ctx context.Context, members []string, identity uint32) (plan.
 		return plan.Type{}, moerr.NewNYI(ctx, "enum type length err")
 	}
 	if identity != types.EnumCollationLegacy {
+		if err := types.ValidateEnumCollation(identity); err != nil {
+			return plan.Type{}, err
+		}
 		normalized := make([]string, len(members))
-		keys := make(map[string]struct{}, len(members))
 		for i, member := range members {
-			member = strings.TrimRight(member, " ")
-			key, err := types.EnumMemberKey(identity, member)
-			if err != nil {
-				return plan.Type{}, err
-			}
-			if _, duplicate := keys[key]; duplicate {
-				return plan.Type{}, moerr.NewInvalidInputf(ctx, "duplicate ENUM member %q", member)
-			}
-			keys[key] = struct{}{}
-			normalized[i] = member
+			normalized[i] = strings.TrimRight(member, " ")
 		}
 		members = normalized
 	}

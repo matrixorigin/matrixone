@@ -171,8 +171,146 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "alter table padded_alter algorithm=copy, modify column e enum('A ','B')"+opt)
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
 		_, err := conn.ExecContext(ctx, "alter table padded_alter algorithm=copy, modify column e enum('A','a ') collate utf8mb4_general_ci")
-		require.ErrorContains(t, err, "duplicate ENUM member")
+		require.ErrorContains(t, err, "duplicated value")
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
+	})
+	t.Run("duplicate enum diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		warnings := func() []string {
+			t.Helper()
+			rows, err := conn.QueryContext(ctx, "show warnings")
+			require.NoError(t, err)
+			defer rows.Close()
+			var result []string
+			for rows.Next() {
+				var level, message string
+				var code int
+				require.NoError(t, rows.Scan(&level, &code, &message))
+				result = append(result, fmt.Sprintf("%s %d %s", level, code, message))
+			}
+			require.NoError(t, rows.Err())
+			return result
+		}
+		assertDuplicate := func(err error) {
+			t.Helper()
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 1291, sqlErr.Number)
+			require.Equal(t, "HY000", string(sqlErr.SQLState[:]))
+		}
+
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err := conn.ExecContext(ctx, "create table dup_strict(e enum('a','A ') collate utf8mb4_general_ci)")
+		assertDuplicate(err)
+		require.Equal(t, []string{"Error 1291 Column 'e' has duplicated value 'a' in ENUM"}, warnings())
+
+		exec(t, "set sql_mode=''")
+		exec(t, "create table dup_permitted(e enum('a','A ','á','a') collate utf8mb4_general_ci)")
+		require.Equal(t, []string{
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'A' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'á' in ENUM",
+		}, warnings())
+		func() {
+			rows, err := conn.QueryContext(ctx, "show errors")
+			require.NoError(t, err)
+			defer rows.Close()
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		}()
+		exec(t, "insert into dup_permitted values (1),(2),(3),(4)")
+		var ordinals []int
+		func() {
+			rows, err := conn.QueryContext(ctx, "select e+0 from dup_permitted order by e+0")
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var ordinal int
+				require.NoError(t, rows.Scan(&ordinal))
+				ordinals = append(ordinals, ordinal)
+			}
+			require.NoError(t, rows.Err())
+		}()
+		require.Equal(t, []int{1, 2, 3, 4}, ordinals)
+
+		exec(t, "set max_error_count=1")
+		exec(t, "create table dup_limit(e enum('x','x','x'))")
+		require.Equal(t, []string{"Note 1291 Column 'e' has duplicated value 'x' in ENUM"}, warnings())
+		exec(t, "set sql_notes=0")
+		exec(t, "create table dup_silent(e enum('x','x'))")
+		require.Empty(t, warnings())
+		exec(t, "set sql_notes=1, max_error_count=1024")
+		exec(t, "create table dup_ctas (e enum('a','a'), z enum('b','b')) select 'a' as e, 1 as i")
+		require.Equal(t, []string{
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+			"Note 1291 Column 'z' has duplicated value 'b' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+		}, warnings())
+		exec(t, "create table dup_ctas_source_x (x int)")
+		exec(t, "create table dup_ctas_no_overlap (e enum('a','a')) select * from dup_ctas_source_x")
+		require.Len(t, warnings(), 1)
+		exec(t, "create table dup_ctas_source_ex (e varchar(4), x int)")
+		exec(t, "create table dup_ctas_overlap (e enum('a','a')) select * from dup_ctas_source_ex")
+		require.Len(t, warnings(), 2)
+		ctasPrepared, err := conn.PrepareContext(ctx, "create table dup_ctas_prepared (e enum('x','x')) select 'x' as e")
+		require.NoError(t, err)
+		defer ctasPrepared.Close()
+		_, err = ctasPrepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Len(t, warnings(), 2)
+		_, err = conn.ExecContext(ctx, "create table dup_ctas_fail (id int primary key, e enum('x','x')) select 1 as id, 'x' as e union all select 1, 'x'")
+		require.Error(t, err)
+		failureWarnings := warnings()
+		require.Len(t, failureWarnings, 3)
+		require.Equal(t, "Note 1291 Column 'e' has duplicated value 'x' in ENUM", failureWarnings[0])
+		require.Equal(t, failureWarnings[0], failureWarnings[1])
+		require.Contains(t, failureWarnings[2], "Error 1062 ")
+
+		prepared, err := conn.PrepareContext(ctx, "create table if not exists dup_prepared(e enum('x','x','x'))")
+		require.NoError(t, err)
+		defer prepared.Close()
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = prepared.ExecContext(ctx)
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		_, err = prepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Len(t, warnings(), 2)
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = prepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"Note 1050 Table 'dup_prepared' already exists"}, warnings())
+		_, err = conn.ExecContext(ctx, "alter table dup_permitted add index idx_e(e)")
+		assertDuplicate(err)
+		_, err = conn.ExecContext(ctx, "create index idx_e on dup_permitted(e)")
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		exec(t, "create index idx_e on dup_permitted(e)")
+		require.Len(t, warnings(), 3)
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = conn.ExecContext(ctx, "drop index idx_e on dup_permitted")
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		exec(t, "drop index idx_e on dup_permitted")
+		require.Len(t, warnings(), 3)
+		exec(t, "create table dup_partition (id int, e enum('x','x')) partition by range(id) (partition p0 values less than (10), partition p1 values less than (20))")
+		exec(t, "insert into dup_partition values (1,1),(11,2)")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = conn.ExecContext(ctx, "alter table dup_partition add partition (partition p2 values less than (30))")
+		assertDuplicate(err)
+		_, err = conn.ExecContext(ctx, "alter table dup_partition drop partition p1")
+		assertDuplicate(err)
+		var sum int
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(id) from dup_partition").Scan(&sum))
+		require.Equal(t, 12, sum)
+		exec(t, "alter table dup_partition truncate partition p0")
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(id) from dup_partition").Scan(&sum))
+		require.Equal(t, 11, sum)
+		exec(t, "set sql_mode=''")
+		exec(t, "alter table dup_partition add partition (partition p2 values less than (30))")
+		require.Len(t, warnings(), 1)
+		exec(t, "alter table dup_partition drop partition p2")
+		require.Len(t, warnings(), 1)
 	})
 	t.Run("column metadata", func(t *testing.T) {
 		exec(t, "create table meta (b enum('A','a')"+opt+

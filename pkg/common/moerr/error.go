@@ -113,6 +113,8 @@ const (
 	ErrUpdateTableUsed      uint16 = 20322
 	ErrWindowInvalidUse     uint16 = 20323
 	ErrViewSelectTmpTable   uint16 = 20324
+	// Keep the serialized code distinct from errors already allocated on main.
+	ErrDupValueInType uint16 = 20353
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -427,6 +429,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	// Group 3: invalid input
 	ErrBadConfig:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid configuration: %s"},
 	ErrInvalidInput:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid input: %s"},
+	ErrDupValueInType:       {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
 	ErrSyntaxError:          {ER_SYNTAX_ERROR, []string{"42000"}, "SQL syntax error: %s"},
 	ErrParseError:           {ER_PARSE_ERROR, []string{"42000"}, "SQL parser error: %s"},
 	ErrConstraintViolation:  {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
@@ -1112,6 +1115,15 @@ func NewInvalidInputf(ctx context.Context, format string, args ...any) *Error {
 
 func NewInvalidInput(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrInvalidInput, msg)
+}
+
+func NewDuplicatedValueInType(ctx context.Context, column, value, typeName string) *Error {
+	return newError(ctx, ErrDupValueInType, column, value, typeName)
+}
+
+// FormatDuplicatedValueInType formats a diagnostic without reporting an error.
+func FormatDuplicatedValueInType(column, value, typeName string) string {
+	return fmt.Sprintf(errorMsgRefer[ErrDupValueInType].errorMsgOrFormat, column, value, typeName)
 }
 
 func NewWrongArguments(ctx context.Context, function string) *Error {

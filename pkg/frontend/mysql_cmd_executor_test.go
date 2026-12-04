@@ -104,8 +104,8 @@ func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, []uint16{1064}, info.codes)
-	require.NotContains(t, info.msgs, "stale diagnostic marker")
+	require.Equal(t, uint16(1064), info.records[0].Code)
+	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
 func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
@@ -126,8 +126,8 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, []uint16{1235}, info.codes)
-	require.NotContains(t, info.msgs, "stale diagnostic marker")
+	require.Equal(t, uint16(1235), info.records[0].Code)
+	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
 func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
@@ -163,8 +163,27 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	ses.ReplaceDerivedStmt(false)
 
 	snapshot := ses.diagnosticsSnapshot()
-	snapshot.codes[0] = 2000
-	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().codes[0])
+	snapshot.records[0].Code = 2000
+	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().records[0].Code)
+}
+
+func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(2*process.WarningDiagnosticRecordOverhead + 1)
+	ses := &Session{errInfo: &errInfo{maxCnt: 1024, budget: budget}}
+	batch := process.NewWarningDiagnosticBatch(1024, true, budget)
+	batch.AddNote(1291, func() string { return "a" })
+	batch.AddNote(1291, func() string { return "ab" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	// This error would fit, but keeping it after a rejected earlier condition
+	// would no longer be a prefix of the statement's diagnostics.
+	ses.appendErrorDiagnostic(1062, "")
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "a"}}, ses.diagnosticsSnapshot().records)
+	require.EqualValues(t, 2, ses.currentWarningCount())
+	ses.warningCount.Store(1 << 16)
+	require.Equal(t, uint16(math.MaxUint16), ses.currentWarningCount())
+	ses.resetDiagnostics()
+	require.Zero(t, budget.Used())
+	require.Zero(t, ses.currentWarningCount())
 }
 
 func TestRecordStatementResetsDivByZeroErrorMode(t *testing.T) {

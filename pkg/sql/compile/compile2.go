@@ -239,6 +239,11 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			runC.Release()
 		}
 	}()
+	defer func() {
+		if runC != nil {
+			runC.finishWarnings(true)
+		}
+	}()
 
 	// update the top context with some trace information and values.
 	execTopContext, span := trace.Start(c.proc.GetTopContext(), "Compile.Run", trace.WithKind(trace.SpanKindStatement))
@@ -360,6 +365,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			if runC != nil {
+				runC.finishWarnings(false)
+			}
 			var panicErr error = moerr.NewInternalError(execTopContext, "panic while executing DML RETURNING")
 			if c.resultSink != nil {
 				panicErr = errors.Join(panicErr, c.cancelAndWaitRunningSQL(&attemptRemoteWait))
@@ -434,6 +442,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			if finishErr := finishAllocationAttempt(); finishErr != nil {
 				return nil, errors.Join(err, finishErr)
 			}
+			runC.finishWarnings(false)
 			if runC != c {
 				runC.Release()
 			}
@@ -498,6 +507,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			err = abortSinkAttempt(err)
 			return nil, err
 		}
+		runC.finishWarnings(false)
 		defChanged := moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged)
 		forcePreMode := moerr.IsMoErrCode(err, moerr.ErrVectorNeedRetryWithPreMode)
 		if forcePreMode {

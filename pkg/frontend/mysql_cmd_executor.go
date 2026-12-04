@@ -1104,7 +1104,7 @@ func preparedSetExpression(execCtx *ExecCtx) bool {
 	return ok && cw.ifIsExeccute
 }
 
-func doShowErrors(ses *Session, execCtx *ExecCtx) error {
+func doShowErrors(ses *Session, execCtx *ExecCtx, errorsOnly bool) error {
 
 	levelCol := new(MysqlColumn)
 	levelCol.SetColumnType(defines.MYSQL_TYPE_VARCHAR)
@@ -1125,19 +1125,21 @@ func doShowErrors(ses *Session, execCtx *ExecCtx) error {
 	mrs.AddColumn(MsgCol)
 
 	info := ses.diagnosticsSnapshot()
-
-	for i := info.length() - 1; i >= 0; i-- {
+	for _, condition := range info.records {
+		if errorsOnly && condition.Level != "Error" {
+			continue
+		}
 		row := make([]interface{}, 3)
-		row[0] = "Error"
-		row[1] = int16(info.codes[i])
-		row[2] = info.msgs[i]
+		row[0] = condition.Level
+		row[1] = int16(condition.Code)
+		row[2] = condition.Message
 		mrs.AddRow(row)
 	}
 	return trySaveQueryResult(execCtx.reqCtx, ses, mrs)
 }
 
-func handleShowErrors(ses FeSession, execCtx *ExecCtx) error {
-	err := doShowErrors(ses.(*Session), execCtx)
+func handleShowErrors(ses FeSession, execCtx *ExecCtx, errorsOnly bool) error {
+	err := doShowErrors(ses.(*Session), execCtx, errorsOnly)
 	if err != nil {
 		return err
 	}

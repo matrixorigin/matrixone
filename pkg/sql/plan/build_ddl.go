@@ -1423,6 +1423,7 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
+	var enumSelectOverride bool
 	colMap := make(map[string]*ColDef)
 	defaultMap := make(map[string]string)
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -1662,6 +1663,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
+				if isEnumPlanType(&col.Typ) {
+					enumSelectOverride = true
+				}
 				asSelectCols[idx] = col
 			} else {
 				colMap[colName] = col
@@ -1841,6 +1845,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
+		if enumSelectOverride {
+			createTable.EnumSelectStart = uint32(len(createTable.TableDef.Cols)) + 1
+		}
 		// add as select cols
 		for _, col := range asSelectCols {
 			colMap[col.Name] = col
