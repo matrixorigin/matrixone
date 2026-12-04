@@ -184,8 +184,15 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	if b == nil {
 		return 0, ErrExecutionResourceInvalid
 	}
-	_, physicalMeasured := b.sampleMemoryHeadroom()
+	// Operators call this for every input chunk that adds state, so a fresh
+	// sample must cost no lock beyond b.mu, exactly as admission reads it.
+	// Taking headroomMu on every call serializes all growing operators of the CN.
 	b.mu.Lock()
+	if !b.closed && !g.closed && b.memoryHeadroomRefreshNeededLocked() {
+		b.mu.Unlock()
+		_, _ = b.sampleMemoryHeadroom()
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 	// Release publishes the terminal state before waiting for b.mu. Recheck it
 	// inside the same critical section as the participant counters so a
@@ -235,8 +242,7 @@ func (p *ExecutionMemoryGrowthParticipant) RetainedLimit(
 	}
 	cnLimit := cnPool / b.memoryGrowthParticipants
 	limit := min(queryLimit, cnLimit)
-	if physicalMeasured {
-		growthHeadroom, _, _ := b.physicalGrowthHeadroomLocked()
+	if growthHeadroom, measured, _ := b.physicalGrowthHeadroomLocked(); measured {
 		physicalShare := growthHeadroom / b.memoryGrowthParticipants
 		physicalLimit := current
 		if physicalShare > ^uint64(0)-physicalLimit {
