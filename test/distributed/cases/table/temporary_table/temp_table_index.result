@@ -11,7 +11,7 @@ Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    C
 t1    1    idx_name    1    name    A    0    NULL    NULL    YES                    YES    name
 show create table t1;
 Table    Create Table
-t1    CREATE TEMPORARY TABLE `t1` (\n  `id` int DEFAULT NULL,\n  `name` varchar(20) DEFAULT NULL,\n  KEY `idx_name` (`name`)\n)
+t1    CREATE TEMPORARY TABLE `t1` (\n  `id` int DEFAULT NULL,\n  `name` varchar(20) DEFAULT NULL,\n  KEY `idx_name` (`name`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t1 values (1, 'apple'), (2, 'banana'), (3, 'cherry');
 select * from t1 where name = 'banana';
 id    name
@@ -28,7 +28,7 @@ Table    Non_unique    Key_name    Seq_in_index    Column_name    Collation    C
 t2    1    idx_age    1    age    A    0    NULL    NULL    YES                    YES    age
 show create table t2;
 Table    Create Table
-t2    CREATE TEMPORARY TABLE `t2` (\n  `id` int DEFAULT NULL,\n  `age` int DEFAULT NULL,\n  KEY `idx_age` (`age`)\n)
+t2    CREATE TEMPORARY TABLE `t2` (\n  `id` int DEFAULT NULL,\n  `age` int DEFAULT NULL,\n  KEY `idx_age` (`age`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t2 where age > 20;
 id    age
 2    30
@@ -100,7 +100,7 @@ insert into t4 values
 create fulltext index idx_ft on t4(title, body);
 show create table t4;
 Table    Create Table
-t4    CREATE TEMPORARY TABLE `t4` (\n  `id` int NOT NULL,\n  `title` varchar(50) DEFAULT NULL,\n  `body` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `idx_ft`(`title`,`body`)\n)
+t4    CREATE TEMPORARY TABLE `t4` (\n  `id` int NOT NULL,\n  `title` varchar(50) DEFAULT NULL,\n  `body` varchar(100) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `idx_ft`(`title`,`body`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id, title from t4 where match(title, body) against ('apple');
 id    title
 1    apple news
@@ -117,7 +117,7 @@ insert into t5 values
 create index idx_ivf using ivfflat on t5(v) lists=1 op_type "vector_l2_ops";
 show create table t5;
 Table    Create Table
-t5    CREATE TEMPORARY TABLE `t5` (\n  `id` int NOT NULL,\n  `v` vecf32(3) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_ivf` USING ivfflat (`v`) lists = 1  op_type 'vector_l2_ops' \n)
+t5    CREATE TEMPORARY TABLE `t5` (\n  `id` int NOT NULL,\n  `v` vecf32(3) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_ivf` USING ivfflat (`v`) lists = 1  op_type 'vector_l2_ops' \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id, v from t5 order by L2_DISTANCE(v, "[2,2,3]") limit 2;
 id    v
 2    [2, 2, 3]

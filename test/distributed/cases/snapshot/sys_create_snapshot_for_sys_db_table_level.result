@@ -71,7 +71,7 @@ test_sp01  ¦  CREATE TABLE `test_sp01` (
   `col1` int DEFAULT NULL,
   `col2` decimal(6,0) DEFAULT NULL,
   `col3` varchar(30) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table aff01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 aff01  ¦  CREATE TABLE `aff01` (
@@ -85,7 +85,7 @@ aff01  ¦  CREATE TABLE `aff01` (
   `deptno` int unsigned DEFAULT NULL COMMENT '所在部门',
   PRIMARY KEY (`empno`),
   CONSTRAINT `c1` FOREIGN KEY (`deptno`) REFERENCES `pri01` (`deptno`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table pri01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri01  ¦  CREATE TABLE `pri01` (
@@ -93,7 +93,7 @@ pri01  ¦  CREATE TABLE `pri01` (
   `dname` varchar(15) DEFAULT NULL COMMENT '部门名称',
   `loc` varchar(50) DEFAULT NULL COMMENT '部门所在位置',
   PRIMARY KEY (`deptno`)
-) COMMENT='部门表'
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='部门表'
 select * from test_sp01;
 ➤ col1[4,32,0]  ¦  col2[3,6,0]  ¦  col3[12,-1,0]  𝄀
 1  ¦  null  ¦  database  𝄀
@@ -332,7 +332,7 @@ pri01  ¦  CREATE TABLE `pri01` (
   `col3` int DEFAULT NULL,
   `col4` bigint DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table aff01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 aff01  ¦  CREATE TABLE `aff01` (
@@ -341,7 +341,7 @@ aff01  ¦  CREATE TABLE `aff01` (
   `col3` int NOT NULL,
   PRIMARY KEY (`col3`),
   CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `pri01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into pri01 values(1,'sfhuwe',1,1);
 insert into pri01 values(2,'37829901k3d',2,2);
 insert into aff01 values(1,6,6);
@@ -467,7 +467,7 @@ show create table pri01;
 pri01  ¦  CREATE TABLE `pri01` (
   `col1` int DEFAULT NULL,
   `col2` text DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from pri01;
 ➤ col1[4,32,0]  ¦  col2[12,0,0]  𝄀
 1  ¦  database  𝄀
@@ -479,14 +479,14 @@ pri01  ¦  CREATE TABLE `pri01` (
   `col1` int NOT NULL,
   `col2` text DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 restore table db08.pri01{snapshot="spsp09"};
 show create table pri01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri01  ¦  CREATE TABLE `pri01` (
   `col1` int DEFAULT NULL,
   `col2` text DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into pri01 values(234, 'db');
 select * from pri01;
 ➤ col1[4,32,0]  ¦  col2[12,0,0]  𝄀

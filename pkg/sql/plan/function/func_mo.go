@@ -1004,11 +1004,12 @@ var (
 // The optional third argument is an explicit codec tag; two-argument plans
 // always retain the legacy interpretation, even for framing-looking payloads.
 type enumDomainParameter struct {
-	payload  vector.FunctionParameterWrapper[types.Varlena]
-	encoding vector.FunctionParameterWrapper[int64]
-	constant bool
-	members  types.EnumMembers
-	null     bool
+	payload   vector.FunctionParameterWrapper[types.Varlena]
+	encoding  *vector.Vector
+	encodings []int64
+	constant  bool
+	members   types.EnumMembers
+	null      bool
 }
 
 func (p *enumDomainParameter) init(ivecs []*vector.Vector, length int) error {
@@ -1025,7 +1026,10 @@ func (p *enumDomainParameter) initVectors(payload, encoding *vector.Vector, leng
 		constant: payload.IsConst(),
 	}
 	if encoding != nil {
-		p.encoding = vector.GenerateFunctionFixedTypeParameter[int64](encoding)
+		p.encoding = encoding
+		if !encoding.IsConstNull() {
+			p.encodings = vector.MustFixedColWithTypeCheck[int64](encoding)
+		}
 		p.constant = p.constant && encoding.IsConst()
 	}
 	if p.constant && length > 0 {
@@ -1043,10 +1047,13 @@ func (p *enumDomainParameter) decode(row uint64) (types.EnumMembers, bool, error
 	}
 	var encoding int64
 	if p.encoding != nil {
-		var null bool
-		encoding, null = p.encoding.GetValue(row)
-		if null {
+		if p.encoding.IsNull(row) {
 			return nil, true, nil
+		}
+		if p.encoding.IsConst() {
+			encoding = p.encodings[0]
+		} else {
+			encoding = p.encodings[row]
 		}
 		if encoding < 0 || encoding > int64(types.EnumEncodingFramed) {
 			return nil, false, moerr.NewInvalidInputNoCtxf("unsupported ENUM member encoding %d", encoding)
@@ -1107,7 +1114,8 @@ func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 // shapes omit collation and continue to use legacy member matching.
 type enumAssignmentTarget struct {
 	domain     enumDomainParameter
-	identities vector.FunctionParameterWrapper[int64]
+	identities *vector.Vector
+	idValues   []int64
 	constant   bool
 	lookup     types.EnumLookup
 	null       bool
@@ -1119,7 +1127,10 @@ func (t *enumAssignmentTarget) init(args []*vector.Vector, rows int) error {
 	}
 	t.constant = t.domain.constant
 	if len(args) >= 4 {
-		t.identities = vector.GenerateFunctionFixedTypeParameter[int64](args[3])
+		t.identities = args[3]
+		if !args[3].IsConstNull() {
+			t.idValues = vector.MustFixedColWithTypeCheck[int64](args[3])
+		}
 		t.constant = t.constant && args[3].IsConst()
 	}
 	if t.constant && rows > 0 {
@@ -1136,10 +1147,14 @@ func (t *enumAssignmentTarget) decode(row uint64, rows int) error {
 	t.null = null
 	var id int64
 	if t.identities != nil {
-		id, null = t.identities.GetValue(row)
-		if null {
+		if t.identities.IsNull(row) {
 			t.null = true
 			return nil
+		}
+		if t.identities.IsConst() {
+			id = t.idValues[0]
+		} else {
+			id = t.idValues[row]
 		}
 		if id < 0 || id > int64(^uint32(0)) {
 			return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)

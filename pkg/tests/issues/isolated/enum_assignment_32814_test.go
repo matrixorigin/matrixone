@@ -15,18 +15,24 @@
 package isolated
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,7 +55,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	require.NoError(t, cluster.Start())
 	c, err := cluster.GetCNService(0)
 	require.NoError(t, err)
-	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?readTimeout=25s&writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
+	dsn := fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/?multiStatements=true&readTimeout=25s&writeTimeout=25s", c.GetServiceConfig().CN.Frontend.Port)
 	const sqlTimeout = 4 * time.Minute
 	ctx, cancel := context.WithTimeout(t.Context(), sqlTimeout)
 	defer cancel()
@@ -170,7 +176,7 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	t.Run("column metadata", func(t *testing.T) {
 		exec(t, "create table meta (b enum('A','a')"+opt+
 			", g enum('A','Other') collate utf8mb4_general_ci, e enum('A','Other'), s varchar(5)"+opt+")")
-		want := map[string]string{"b": "utf8mb4_bin", "g": "utf8mb4_general_ci", "e": "", "s": "utf8mb4_bin"}
+		want := map[string]string{"b": "utf8mb4_bin", "g": "utf8mb4_general_ci", "e": "utf8mb4_bin", "s": "utf8mb4_bin"}
 		rows, err := conn.QueryContext(ctx, "show full columns from meta")
 		require.NoError(t, err)
 		defer rows.Close()
@@ -204,17 +210,23 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, rows.Err())
 		require.Equal(t, want, got)
 	})
-	t.Run("dump and load v1", func(t *testing.T) {
+	t.Run("dump and load effective ENUM domain", func(t *testing.T) {
 		exec(t, "create stage enum_stage url = 'file://"+t.TempDir()+"/'")
-		mk(t, "legacy_dump", "enum('2','1')")
-		mk(t, "legacy_load", "enum('2','1')")
-		mk(t, "explicit_load", "enum('2','1')"+opt)
-		exec(t, "dump table legacy_dump to 'stage://enum_stage/legacy' metadata only")
-		exec(t, "load table legacy_load from 'stage://enum_stage/legacy'")
-		_, err := conn.ExecContext(ctx, "load table explicit_load from 'stage://enum_stage/legacy'")
-		require.ErrorContains(t, err, "explicit ENUM collation")
-		_, err = conn.ExecContext(ctx, "dump table explicit_load to 'stage://enum_stage/typed' metadata only")
-		require.ErrorContains(t, err, "explicit ENUM collation")
+		mk(t, "enum_dump", "enum('2','1','')")
+		mk(t, "enum_load", "enum('2','1','')"+opt)
+		mk(t, "enum_bad_order", "enum('1','2','')"+opt)
+		mk(t, "enum_bad_collation", "enum('2','1','') collate utf8mb4_general_ci")
+		exec(t, "insert into enum_dump values (1,'2'),(2,'1'),(3,'')")
+		exec(t, "insert ignore into enum_dump values (4,'missing')")
+		exec(t, "select mo_ctl('dn','flush','enum_validation_32824.enum_dump')")
+		exec(t, "dump table enum_dump to 'stage://enum_stage/typed'")
+		exec(t, "load table enum_load from 'stage://enum_stage/typed'")
+		require.Equal(t, read(t, "enum_dump"), read(t, "enum_load"))
+		for _, table := range []string{"enum_bad_order", "enum_bad_collation"} {
+			_, err := conn.ExecContext(ctx, "load table "+table+" from 'stage://enum_stage/typed'")
+			require.ErrorContains(t, err, "schema does not match")
+			require.Empty(t, read(t, table), "a rejected load must not write data")
+		}
 	})
 	t.Run("literal", func(t *testing.T) {
 		mk(t, "literal_dst", dst)
@@ -287,6 +299,70 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, conn.QueryRowContext(ctx, "select e is null from boundary_dst where id=4").Scan(&isNull))
 		require.True(t, isNull)
 	})
+	t.Run("zero ordinal donor in one transaction", func(t *testing.T) {
+		exec(t, "create table donor_target(id int primary key,e enum('','2','x'),other enum('q',''))")
+		tx, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "create temporary table if not exists enum_zero_donor (id int primary key,v enum('sentinel') not null);"+
+			"insert ignore into enum_zero_donor values (1,0);"+
+			"replace into donor_target select 1,v,v from enum_zero_donor;"+
+			"drop temporary table enum_zero_donor")
+		if err != nil {
+			_ = tx.Rollback()
+		}
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		var a, b int
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0,other+0 from donor_target where id=1").Scan(&a, &b))
+		require.Equal(t, []int{0, 0}, []int{a, b})
+		tx, err = conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "create temporary table if not exists enum_zero_donor (id int primary key,v enum('sentinel') not null);"+
+			"insert ignore into enum_zero_donor values (1,0);"+
+			"replace into donor_target select 2,v,v from enum_zero_donor;"+
+			"drop temporary table enum_zero_donor")
+		require.NoError(t, err)
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from donor_target where id=2").Scan(&a))
+		require.Zero(t, a, "temporary donor DDL must not commit the surrounding transaction")
+
+		// The sink's real target can itself have the default donor name. A
+		// stale alternate donor must be replaced without shadowing that target.
+		mk(t, "__mo_cdc_enum_zero", "enum('','2')")
+		exec(t, "create temporary table __mo_cdc_enum_zero_1(stale int)")
+		tx, err = conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		_, err = tx.ExecContext(ctx, "drop temporary table if exists enum_validation_32824.__mo_cdc_enum_zero_1;"+
+			"create temporary table enum_validation_32824.__mo_cdc_enum_zero_1(id int primary key,v enum('sentinel') not null);"+
+			"insert ignore into enum_validation_32824.__mo_cdc_enum_zero_1 values(1,0);"+
+			"replace into enum_validation_32824.__mo_cdc_enum_zero select 1,v from enum_validation_32824.__mo_cdc_enum_zero_1;"+
+			"drop temporary table enum_validation_32824.__mo_cdc_enum_zero_1")
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from __mo_cdc_enum_zero where id=1").Scan(&a))
+		require.Zero(t, a)
+	})
+	t.Run("CDC checks real target domain", func(t *testing.T) {
+		mk(t, "cdc_match", "enum('2','','A')")
+		mk(t, "cdc_mismatch", "enum('A','','2')")
+		def := &plan.TableDef{
+			Cols: []*plan.ColDef{
+				{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{}},
+				{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "3#1:20:1:A", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}, Default: &plan.Default{NullAbility: true}},
+			},
+			Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "e": 1},
+		}
+		uri := cdc.UriInfo{SinkTyp: cdc.CDCSinkType_MO, User: "dump", Password: "111", Ip: "127.0.0.1", Port: int(c.GetServiceConfig().CN.Frontend.Port)}
+		open := func(table string) (cdc.Sinker, error) {
+			return cdc.NewSinker(ctx, uri, 0, "enum-test", &cdc.DbTableInfo{SinkDbName: "enum_validation_32824", SinkTblName: table}, nil, def, 0, 0, cdc.NewCdcActiveRoutine(), 4096, "10s")
+		}
+		sink, err := open("cdc_match")
+		require.NoError(t, err)
+		sink.Close()
+		sink, err = open("cdc_mismatch")
+		require.Nil(t, sink)
+		require.ErrorContains(t, err, "different ordered members")
+	})
 	t.Run("bulk csv", func(t *testing.T) {
 		mk(t, "bulk_dst", dst)
 		exec(t, "load data inline format='csv', data='1,A\n2,a\n' into table bulk_dst fields terminated by ','")
@@ -303,6 +379,72 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,08 \n' into table bulk_numeric fields terminated by ','")
 		require.Error(t, err)
 		require.Equal(t, numeric, read(t, "bulk_numeric"), "an invalid ordinal rolls back the whole load")
+	})
+	t.Run("restore CSV ordinals", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ordinals.csv"), []byte("1,1\n2,2\n3,0\n4,3\n5,\\N\n"), 0600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "invalid.csv"), []byte("6,1\n7,4\n"), 0600))
+		exec(t, "create stage enum_import url = 'file://"+dir+"/'")
+		mk(t, "csv_ordinal", "enum('2','','A')")
+		source := "load data infile {'filepath'='stage://enum_import/ordinals.csv','enum_as_ordinal'='true'} into table csv_ordinal fields terminated by ','"
+		exec(t, source)
+		require.Equal(t, []witness{{1, "2", "32", 1}, {2, "", "", 2}, {3, "", "", 0}, {4, "A", "41", 3}}, read(t, "csv_ordinal where e is not null"))
+		var isNull bool
+		require.NoError(t, conn.QueryRowContext(ctx, "select e is null from csv_ordinal where id=5").Scan(&isNull))
+		require.True(t, isNull)
+		_, err := conn.ExecContext(ctx, "load data infile {'filepath'='stage://enum_import/invalid.csv','enum_as_ordinal'='true'} into table csv_ordinal fields terminated by ','")
+		require.Error(t, err)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_ordinal where id >= 6").Scan(&count))
+		require.Zero(t, count, "invalid ordinals must roll back the entire load")
+	})
+	t.Run("external ENUM with explicit collation", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "values.csv"), []byte("1,A\n2,a\n"), 0600))
+		exec(t, "create stage enum_external url = 'file://"+dir+"/'")
+		exec(t, "create external table external_enum(id int,e enum('A','a') character set utf8mb4 collate utf8mb4_bin) "+
+			"infile {'filepath'='stage://enum_external/values.csv','format'='csv'} fields terminated by ','")
+		require.Equal(t, seeds, read(t, "external_enum"))
+	})
+	t.Run("large parallel CSV ordinals", func(t *testing.T) {
+		if os.Getenv("MO_ENUM_LARGE_LOAD") != "1" {
+			t.Skip("set MO_ENUM_LARGE_LOAD=1 to exercise a >128 MiB parallel CSV load")
+		}
+		const rows = 16450
+		dir := t.TempDir()
+		f, err := os.Create(filepath.Join(dir, "large.csv"))
+		require.NoError(t, err)
+		out := bufio.NewWriterSize(f, 1<<20)
+		payload := strings.Repeat("x", 8192)
+		var ordinalSum int64
+		for id := 1; id <= rows; id++ {
+			ordinal := id % 4
+			ordinalSum += int64(ordinal)
+			_, err = fmt.Fprintf(out, "%d,%d,%s\n", id, ordinal, payload)
+			require.NoError(t, err)
+		}
+		require.NoError(t, out.Flush())
+		require.NoError(t, f.Close())
+		stat, err := os.Stat(filepath.Join(dir, "large.csv"))
+		require.NoError(t, err)
+		require.Greater(t, stat.Size(), int64(128<<20))
+		exec(t, "create stage enum_large url = 'file://"+dir+"/'")
+		exec(t, "create table csv_ordinal_large(id int primary key,e enum('2','','A'),payload varchar(8192))")
+		exec(t, "load data infile {'filepath'='stage://enum_large/large.csv','enum_as_ordinal'='true'} into table csv_ordinal_large fields terminated by ',' parallel 'true'")
+		var count, sum int64
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(e+0) from csv_ordinal_large").Scan(&count, &sum))
+		require.Equal(t, int64(rows), count)
+		require.Equal(t, ordinalSum, sum)
+		f, err = os.OpenFile(filepath.Join(dir, "large.csv"), os.O_APPEND|os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = fmt.Fprintf(f, "%d,4,bad\n", rows+1)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+		exec(t, "create table csv_ordinal_large_bad(id int primary key,e enum('2','','A'),payload varchar(8192))")
+		_, err = conn.ExecContext(ctx, "load data infile {'filepath'='stage://enum_large/large.csv','enum_as_ordinal'='true'} into table csv_ordinal_large_bad fields terminated by ',' parallel 'true'")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from csv_ordinal_large_bad").Scan(&count))
+		require.Zero(t, count, "a malformed ordinal must roll back parallel load")
 	})
 	t.Run("comma and empty member", func(t *testing.T) {
 		mk(t, "seed_delimited", "enum('A','a','','comma,value')"+opt)
@@ -338,13 +480,98 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into ci_dst values(1,'A'),(2,'oThEr')")
 		assert.Equal(t, []witness{{1, "a", "61", 1}, {2, "Other", "4F74686572", 2}}, read(t, "ci_dst"))
 	})
-	t.Run("same CREATE default and legacy control", func(t *testing.T) {
+	t.Run("table default and new default", func(t *testing.T) {
 		exec(t, "create table inherited_bin(id int primary key,e enum('a','A')) collate=utf8mb4_bin")
 		exec(t, "insert into inherited_bin values(1,'A'),(2,'a')")
 		assert.Equal(t, want, read(t, "inherited_bin"))
-		mk(t, "legacy_enum", "enum('A','a')")
-		exec(t, "insert into legacy_enum values(1,'A'),(2,'a')")
-		assert.Equal(t, []witness{{1, "A", "41", 1}, {2, "A", "41", 1}}, read(t, "legacy_enum"))
+		mk(t, "default_enum", "enum('A','a')")
+		exec(t, "insert into default_enum values(1,'A'),(2,'a')")
+		assert.Equal(t, seeds, read(t, "default_enum"))
+
+		// The table initially has no ENUM: its default must be persisted as
+		// table metadata, rather than inferred from an existing ENUM column.
+		exec(t, "create table inherited_ci(id int primary key) collate=utf8mb4_general_ci")
+		exec(t, "alter table inherited_ci add column e enum('Alpha','Other')")
+		exec(t, "insert into inherited_ci values(1,'alpha')")
+		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "inherited_ci"))
+		exec(t, "create table inherited_ci_like like inherited_ci")
+		exec(t, "alter table inherited_ci_like add column extra enum('Alpha','Other')")
+		exec(t, "insert into inherited_ci_like values(1,'alpha','other')")
+		var ordinal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select extra+0 from inherited_ci_like where id=1").Scan(&ordinal))
+		require.Equal(t, 2, ordinal)
+	})
+	t.Run("configured server default", func(t *testing.T) {
+		var original string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@global.collation_server").Scan(&original))
+		require.Equal(t, "utf8mb4_bin", original)
+		exec(t, "set global collation_server = 'utf8mb4_general_ci'")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "set global collation_server = 'utf8mb4_bin'")
+			assert.NoError(t, err)
+		}()
+		mk(t, "server_default_ci", "enum('Alpha','Other')")
+		exec(t, "insert into server_default_ci values(1,'alpha')")
+		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "server_default_ci"))
+		exec(t, "create table charset_default(id int primary key, e enum('A','a') character set utf8mb4) collate=utf8mb4_general_ci")
+		exec(t, "insert into charset_default values(1,'A'),(2,'a')")
+		require.Equal(t, seeds, read(t, "charset_default"))
+		exec(t, "create table table_charset_default(id int primary key, e enum('A','a')) default charset=utf8mb4")
+		exec(t, "insert into table_charset_default values(1,'A'),(2,'a')")
+		require.Equal(t, seeds, read(t, "table_charset_default"))
+		exec(t, "create table table_utf8_default(id int primary key) default charset=utf8")
+		exec(t, "create table table_utf8_like like table_utf8_default")
+		for _, table := range []string{"table_utf8_default", "table_utf8_like"} {
+			exec(t, "alter table "+table+" add column e enum('A','a')")
+			exec(t, "insert into "+table+" values(1,'A'),(2,'a')")
+			require.Equal(t, seeds, read(t, table))
+		}
+		exec(t, "create table column_utf8_default(id int primary key, e enum('A','a') character set utf8) collate=utf8mb4_general_ci")
+		exec(t, "insert into column_utf8_default values(1,'A'),(2,'a')")
+		require.Equal(t, seeds, read(t, "column_utf8_default"))
+	})
+	t.Run("empty server default", func(t *testing.T) {
+		exec(t, "set global collation_server = ''")
+		defer func() {
+			_, err := conn.ExecContext(ctx, "set global collation_server = 'utf8mb4_bin'")
+			assert.NoError(t, err)
+		}()
+		exec(t, "create table empty_server_default(id int primary key)")
+		exec(t, "alter table empty_server_default add column e enum('A','a')")
+		exec(t, "insert into empty_server_default values(1,'A'),(2,'a')")
+		require.Equal(t, seeds, read(t, "empty_server_default"))
+	})
+	t.Run("checkpoint DDL keeps table default", func(t *testing.T) {
+		exec(t, "create table checkpoint_default(id int primary key) collate=utf8mb4_general_ci")
+		var extra []byte
+		require.NoError(t, conn.QueryRowContext(ctx, "select extra_info from mo_catalog.mo_tables where reldatabase='enum_validation_32824' and relname='checkpoint_default'").Scan(&extra))
+		ddl := checkpointtool.RenderCreateTableDDLFromSchema(&checkpointtool.TableSchema{
+			TableName: "checkpoint_restored", ExtraInfo: string(extra),
+			Columns: []checkpointtool.TableColumn{{Name: "id", SQLType: "INT", Position: 1}},
+		})
+		require.Contains(t, ddl, "COLLATE utf8mb4_general_ci")
+		exec(t, ddl)
+		exec(t, "alter table checkpoint_restored add e enum('Alpha','Other')")
+		exec(t, "insert into checkpoint_restored values(1,'alpha')")
+		require.Equal(t, []witness{{1, "Alpha", "416C706861", 1}}, read(t, "checkpoint_restored"))
+	})
+	t.Run("unsupported table defaults remain reproducible", func(t *testing.T) {
+		for _, tc := range []struct{ name, options, fragment string }{
+			{"unsupported_collation", "collate=utf8mb4_0900_ai_ci", "COLLATE `utf8mb4_0900_ai_ci`"},
+			{"unsupported_charset", "default charset=latin1", "CHARACTER SET `latin1`"},
+		} {
+			exec(t, "create table "+tc.name+"(id int primary key) "+tc.options)
+			var name, ddl string
+			require.NoError(t, conn.QueryRowContext(ctx, "show create table "+tc.name).Scan(&name, &ddl))
+			require.Contains(t, ddl, tc.fragment)
+			exec(t, strings.Replace(ddl, "CREATE TABLE `"+tc.name+"`", "CREATE TABLE `"+tc.name+"_replayed`", 1))
+			exec(t, "create table "+tc.name+"_copy like "+tc.name)
+			for _, table := range []string{tc.name, tc.name + "_replayed", tc.name + "_copy"} {
+				_, err := conn.ExecContext(ctx, "alter table "+table+" add e enum('a')")
+				require.Error(t, err, table+" must reject an unsupported inherited ENUM default")
+				exec(t, "alter table "+table+" add e enum('A','a') collate utf8mb4_bin")
+			}
+		}
 	})
 	t.Run("alter copy", func(t *testing.T) {
 		mk(t, "alter_dst", src)
@@ -370,6 +597,15 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		ctx = reopenCtx
 		connect(t)
 		exec(t, "use enum_validation_32824")
+		for _, table := range []string{"unsupported_collation", "unsupported_collation_replayed", "unsupported_collation_copy", "unsupported_charset"} {
+			_, err := conn.ExecContext(ctx, "alter table "+table+" add another enum('a')")
+			require.Error(t, err, table+" must retain its unsupported default after restart")
+		}
+		exec(t, "alter table inherited_ci add column after_restart enum('Alpha','Other')")
+		exec(t, "insert into inherited_ci(id,e,after_restart) values(2,'alpha','other')")
+		var ordinal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select after_restart+0 from inherited_ci where id=2").Scan(&ordinal))
+		require.Equal(t, 2, ordinal, "ALTER after reopen must use the stored table default")
 		assert.Equal(t, seeds, read(t, "seed"), "source label/type catalog reopens")
 		mk(t, "reopen_dst", dst)
 		exec(t, "insert into reopen_dst select id,e from seed")

@@ -5,7 +5,7 @@ Field    Type    Null    Key    Default    Extra    Comment
 a    UUID(0)    YES        null    
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `a` uuid DEFAULT NULL\n)
+t1    CREATE TABLE `t1` (\n  `a` uuid DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t1;
 drop table if exists t1;
 create table t1 (a int default uuid());
@@ -19,7 +19,7 @@ Field    Type    Null    Key    Default    Extra    Comment
 a    UUID(0)    NO    PRI    null
 show create table t2;
 Table    Create Table
-t2    CREATE TABLE `t2` (\n  `a` uuid NOT NULL,\n  PRIMARY KEY (`a`)\n)
+t2    CREATE TABLE `t2` (\n  `a` uuid NOT NULL,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t2;
 drop table if exists t3;
 create table t3(a uuid primary key );
@@ -35,7 +35,7 @@ Field    Type    Null    Key    Default    Extra    Comment
 a    UUID(0)    YES        uuid()
 show create table t4;
 Table    Create Table
-t4    CREATE TABLE `t4` (\n  `a` uuid DEFAULT uuid()\n)
+t4    CREATE TABLE `t4` (\n  `a` uuid DEFAULT uuid()\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t4 values ();
 insert into t4 values (uuid());
 select length(cast(a as varchar)) from t4;
@@ -47,7 +47,7 @@ drop table if exists t5;
 create table t5 (id varchar(191) not null default (uuid()), n varchar(50), primary key(id));
 show create table t5;
 Table    Create Table
-t5    CREATE TABLE `t5` (\n  `id` varchar(191) NOT NULL DEFAULT (uuid()),\n  `n` varchar(50) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+t5    CREATE TABLE `t5` (\n  `id` varchar(191) NOT NULL DEFAULT (uuid()),\n  `n` varchar(50) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into t5(n) values('a'),('b');
 select length(id), n from t5 order by n;
 length(id)    n

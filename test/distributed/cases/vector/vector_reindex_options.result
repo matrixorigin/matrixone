@@ -12,11 +12,11 @@ not supported: ivfflat: unsupported quantization 'garbage' (supported: 'float32'
 create index idx using ivfflat on ivf_t(b) lists=2 op_type "vector_l2_ops";
 show create table ivf_t;
 Table    Create Table
-ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 2  op_type 'vector_l2_ops' \n)
+ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 2  op_type 'vector_l2_ops' \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table ivf_t alter reindex idx ivfflat lists=4 kmeans_train_percent=80 kmeans_max_iteration=50;
 show create table ivf_t;
 Table    Create Table
-ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 4  op_type 'vector_l2_ops'  kmeans_train_percent = 80  kmeans_max_iteration = 50 \n)
+ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 4  op_type 'vector_l2_ops'  kmeans_train_percent = 80  kmeans_max_iteration = 50 \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table ivf_t alter reindex idx ivfflat m=16;
 not supported: ALTER REINDEX option "m" on a ivfflat index
 alter table ivf_t alter reindex idx ivfflat ef_construction=200;
@@ -26,7 +26,7 @@ not supported: ALTER REINDEX option "graph_degree" on a ivfflat index
 alter table ivf_t alter reindex idx ivfflat quantization 'Float16';
 show create table ivf_t;
 Table    Create Table
-ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 4  op_type 'vector_l2_ops'  quantization 'float16'  kmeans_train_percent = 80  kmeans_max_iteration = 50 \n)
+ivf_t    CREATE TABLE `ivf_t` (\n  `a` int NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `idx` USING ivfflat (`b`) lists = 4  op_type 'vector_l2_ops'  quantization 'float16'  kmeans_train_percent = 80  kmeans_max_iteration = 50 \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table ivf_t alter reindex idx ivfflat quantization 'garbage';
 not supported: ivfflat quantization "garbage" (supported: float32, float16, bf16, int8, uint8)
 create table hnsw_t(a bigint primary key, b vecf32(4));
@@ -36,11 +36,11 @@ invalid input: invalid op_type. 'vector_bogus_ops'
 create index hidx using hnsw on hnsw_t(b) op_type "vector_l2_ops" m=48 ef_construction=64 ef_search=64;
 show create table hnsw_t;
 Table    Create Table
-hnsw_t    CREATE TABLE `hnsw_t` (\n  `a` bigint NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `hidx` USING hnsw (`b`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n)
+hnsw_t    CREATE TABLE `hnsw_t` (\n  `a` bigint NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `hidx` USING hnsw (`b`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table hnsw_t alter reindex hidx hnsw m=32 ef_construction=128 ef_search=100 max_index_capacity=100000;
 show create table hnsw_t;
 Table    Create Table
-hnsw_t    CREATE TABLE `hnsw_t` (\n  `a` bigint NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `hidx` USING hnsw (`b`) m = 32  ef_construction = 128  ef_search = 100  op_type 'vector_l2_ops'  max_index_capacity = 100000 \n)
+hnsw_t    CREATE TABLE `hnsw_t` (\n  `a` bigint NOT NULL,\n  `b` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`a`),\n  KEY `hidx` USING hnsw (`b`) m = 32  ef_construction = 128  ef_search = 100  op_type 'vector_l2_ops'  max_index_capacity = 100000 \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table hnsw_t alter reindex hidx hnsw lists=4;
 not supported: ALTER REINDEX option "lists" on a hnsw index
 alter table hnsw_t alter reindex hidx hnsw kmeans_train_percent=5;

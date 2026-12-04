@@ -19,7 +19,7 @@ show create table show_meta_db.allowed;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 allowed  ¦  CREATE TABLE `allowed` (
   `id` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table show_meta_db.denied;
 internal error: do not have privilege to execute the statement
 show tables from show_meta_db where exists (select 1 from show_meta_db.denied);

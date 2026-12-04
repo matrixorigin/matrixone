@@ -94,6 +94,8 @@ func TestSingleRemoteWorkerJoinPlacement(t *testing.T) {
 		"insert into " + schema + ".c values(11,1,1),(12,1,3),(13,2,NULL),(14,3,7)",
 		"create table " + schema + ".append_only(k int primary key)",
 		"insert into " + schema + ".append_only values(42)",
+		"create table " + schema + ".enum_source(id int primary key,e enum('x,y','A','a') collate utf8mb4_bin)",
+		"insert into " + schema + ".enum_source values(1,'x,y'),(2,'A'),(3,'a')",
 		"create table " + schema + ".docs(id int primary key, body text, emb vecf32(4))",
 		"insert into " + schema + ".docs values(1,'alpha','[1,0,0,0]'),(2,'alpha','[1,0,0,0]')",
 		"create fulltext index ft on " + schema + ".docs(body)",
@@ -110,7 +112,7 @@ func TestSingleRemoteWorkerJoinPlacement(t *testing.T) {
 	require.Regexp(t, hiddenName, ftEntries)
 	// Leave IVF metadata and centroids unflushed: the remote UPDATE must
 	// find the current version and centroid even when they are appendable.
-	for _, table := range []string{"a", "c", "docs", ftEntries, ivfEntries} {
+	for _, table := range []string{"a", "c", "docs", "enum_source", ftEntries, ivfEntries} {
 		execSQL(t, "select mo_ctl('dn','flush','"+schema+"."+table+"')")
 	}
 	// USE checks the catalog via an internal background query. Complete all
@@ -247,6 +249,16 @@ func TestSingleRemoteWorkerJoinPlacement(t *testing.T) {
 		after := remoteRead()
 		t.Logf("remote peer=%s persisted rows=%q", peer.ServiceID(), after)
 		require.Equal(t, want, after)
+	})
+	t.Run("remote_enum_definition", func(t *testing.T) {
+		conn := connections[2]
+		const q = "select id,cast(e as char),e+0,row_number() over(order by id) from enum_source"
+		oldForce := plan.GetForceScanOnMultiCN()
+		plan.SetForceScanOnMultiCN(true)
+		defer plan.SetForceScanOnMultiCN(oldForce)
+		physical := queryText(t, ctx, conn, "explain phyplan analyze "+q)
+		require.Contains(t, physical, peer.ServiceID(), "ENUM scan must run on the peer")
+		require.Equal(t, "1\tx,y\t1\t1\n2\tA\t2\t2\n3\ta\t3\t3\n", queryText(t, ctx, conn, q))
 	})
 	for i, tc := range []struct{ name, q, want string }{
 		{"window_probe", "select d.id,d.rn,c.v from (select id,k,row_number() over(order by id) as rn from a) d left join c on d.k=c.k order by d.id,c.v", "1\t1\t1\n1\t1\t3\n2\t2\t1\n2\t2\t3\n3\t3\tNULL\n4\t4\tNULL\n"},

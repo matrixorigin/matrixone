@@ -24,7 +24,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -122,13 +121,6 @@ var CreateMysqlSinker2 = func(
 ) (Sinker, error) {
 	var doRecord bool
 	if tableDef != nil {
-		// The SQL sink encodes ENUM ordinals as quoted text, which the
-		// target can resolve as member labels. Reject before any sink DDL.
-		for _, col := range tableDef.Cols {
-			if col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
-				return nil, moerr.NewNotSupported(ctx, "CDC SQL sinks with explicitly collated ENUM columns")
-			}
-		}
 		// Determine if we need to record transactions for debugging.
 		doRecord, _ = objectio.CDCRecordTxnInjected(tableDef.DbName, tableDef.Name)
 	}
@@ -189,6 +181,13 @@ var CreateMysqlSinker2 = func(
 		newTableDef.Name = dbTblInfo.SinkTblName
 		newTableDef.Fkeys = nil
 		newTableDef.Partition = nil
+		if sinkUri.SinkTyp != CDCSinkType_MO {
+			// 4.2 table defaults affect ENUM only. Applying one to a MySQL
+			// table would also change the collation of ordinary text columns.
+			// ENUM columns carry their own explicit collation in the DDL.
+			newTableDef.DefaultCharset = 0
+			newTableDef.EnumUnsupportedDefault = nil
+		}
 
 		if newTableDef.TableType == catalog.SystemClusterRel {
 			executor.Close()
@@ -211,6 +210,12 @@ var CreateMysqlSinker2 = func(
 	if err != nil {
 		executor.Close()
 		return nil, err
+	}
+	if tableDef != nil {
+		if err = validateSinkEnumSchema(ctx, executor.conn, dbTblInfo.SinkDbName, dbTblInfo.SinkTblName, tableDef, sinkUri.SinkTyp == CDCSinkType_MO); err != nil {
+			executor.Close()
+			return nil, err
+		}
 	}
 
 	// 4. Create SQL Statement Builder

@@ -18,16 +18,16 @@ create table tT(d1 int);
 insert into tT values(4);
 show create table TT;
 Table    Create Table
-TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n)
+TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tt;
 Table    Create Table
-tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n)
+tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table Tt;
 Table    Create Table
-Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n)
+Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tT;
 Table    Create Table
-tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n)
+tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show tables;
 Tables_in_test
 TT
@@ -59,16 +59,16 @@ tT
 tt
 show create table TT;
 Table    Create Table
-TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n)
+TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tt;
 Table    Create Table
-tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n)
+tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table Tt;
 Table    Create Table
-Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n)
+Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tT;
 Table    Create Table
-tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n)
+tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from TT;
 c1
 1
@@ -93,16 +93,16 @@ tT
 tt
 show create table TT;
 Table    Create Table
-TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n)
+TT    CREATE TABLE `TT` (\n  `c1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tt;
 Table    Create Table
-tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n)
+tt    CREATE TABLE `tt` (\n  `a1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table Tt;
 Table    Create Table
-Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n)
+Tt    CREATE TABLE `Tt` (\n  `b1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table tT;
 Table    Create Table
-tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n)
+tT    CREATE TABLE `tT` (\n  `d1` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from TT;
 c1
 1

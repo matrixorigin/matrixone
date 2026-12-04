@@ -14,7 +14,7 @@ gc geometrycollection
 );
 show create table t_all;
 Table    Create Table
-t_all    CREATE TABLE `t_all` (\n  `g` geometry DEFAULT NULL,\n  `pt` point DEFAULT NULL,\n  `ls` linestring DEFAULT NULL,\n  `pg` polygon DEFAULT NULL,\n  `mp` multipoint DEFAULT NULL,\n  `ml` multilinestring DEFAULT NULL,\n  `mg` multipolygon DEFAULT NULL,\n  `gc` geometrycollection DEFAULT NULL\n)
+t_all    CREATE TABLE `t_all` (\n  `g` geometry DEFAULT NULL,\n  `pt` point DEFAULT NULL,\n  `ls` linestring DEFAULT NULL,\n  `pg` polygon DEFAULT NULL,\n  `mp` multipoint DEFAULT NULL,\n  `ml` multilinestring DEFAULT NULL,\n  `mg` multipolygon DEFAULT NULL,\n  `gc` geometrycollection DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t_all;
 drop table if exists t_f32;
 create table t_f32(a geometry32, b point32, c polygon32, d geography, e geography32);
@@ -23,7 +23,7 @@ drop table if exists t_srid;
 create table t_srid(g point srid 4326);
 show create table t_srid;
 Table    Create Table
-t_srid    CREATE TABLE `t_srid` (\n  `g` point srid 4326 DEFAULT NULL\n)
+t_srid    CREATE TABLE `t_srid` (\n  `g` point srid 4326 DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t_srid;
 drop table if exists g1;
 create table g1(id int, g geometry);

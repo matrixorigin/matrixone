@@ -33,6 +33,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
 	"github.com/matrixorigin/matrixone/pkg/tools/toolfs"
@@ -1096,7 +1098,7 @@ func TestNewLoadDataPathResolverErrors(t *testing.T) {
 	require.ErrorContains(t, err, "cannot be used by LOAD DATA")
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{})
 	require.NoError(t, err)
-	require.Contains(t, resolver.loadDataSource("out", checkpointtool.TableCatalogEntry{AccountID: 1, DatabaseID: 2, TableID: 3, TableName: "t"}), "LOAD DATA INFILE")
+	require.Contains(t, resolver.loadDataSource("out", checkpointtool.TableCatalogEntry{AccountID: 1, DatabaseID: 2, TableID: 3, TableName: "t"}, false), "LOAD DATA INFILE")
 
 	_, err = newLoadDataPathResolver(toolfs.StorageOptions{S3: "endpoint=http://minio", Backend: "S3"})
 	require.ErrorContains(t, err, "missing bucket")
@@ -1119,7 +1121,7 @@ key-secret = "secret"
 `), 0o644))
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{FSConfig: s3Config, FSName: "DUMP"})
 	require.NoError(t, err)
-	load := resolver.loadDataSource("dump", table)
+	load := resolver.loadDataSource("dump", table, false)
 	require.Contains(t, load, "LOAD DATA URL s3option")
 	require.Contains(t, load, "'bucket'='bucket-a'")
 	require.Contains(t, load, "'filepath'='restore-prefix/dump/account_1/db_2/t_3.csv'")
@@ -1137,7 +1139,7 @@ data-dir = %q
 	require.NoError(t, err)
 	require.Equal(t,
 		"LOAD DATA INFILE "+quoteSQLString(filepath.Join(dataDir, "dump/account_1/db_2/t_3.csv")),
-		resolver.loadDataSource("/dump", table),
+		resolver.loadDataSource("/dump", table, false),
 	)
 }
 
@@ -1262,15 +1264,18 @@ func TestWriteRestoreScriptWithExplicitEnumCollation(t *testing.T) {
 			EnumCollation: types.EnumCollationUTF8Bin, Position: 1,
 		}}},
 	}}
-	require.ErrorContains(t, validateRestoreLoadData(true, table, data[table.TableID]), "cannot load checkpoint CSV for ENUM column")
+	require.NoError(t, validateRestoreLoadData(true, table, data[table.TableID]))
 	require.NoError(t, validateRestoreLoadData(false, table, data[table.TableID]))
 	path, err := writeRestoreScript(t.Context(), nil, &dumpOutput{}, []checkpointtool.TableCatalogEntry{table},
-		data, types.BuildTS(1, 0), dir, dir, loadDataPathResolver{}, false, true)
+		data, types.BuildTS(1, 0), dir, dir, loadDataPathResolver{}, true, true)
 	require.NoError(t, err)
 	script, err := os.ReadFile(path)
 	require.NoError(t, err)
 	require.Contains(t, string(script), "ENUM('2','1') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
-	require.NotContains(t, string(script), "LOAD DATA")
+	require.Contains(t, string(script), "'enum_as_ordinal'='true'")
+	data[table.TableID].Schema.Columns[0].EnumCollation = types.EnumCollationLegacy
+	require.ErrorContains(t, validateRestoreLoadData(true, table, data[table.TableID]), "legacy ENUM column")
+	require.NoError(t, validateRestoreLoadData(false, table, data[table.TableID]))
 }
 
 func TestWriteRestoreScriptRejectsMissingDatabase(t *testing.T) {
@@ -1279,6 +1284,15 @@ func TestWriteRestoreScriptRejectsMissingDatabase(t *testing.T) {
 	require.NoError(t, err)
 	_, err = writeRestoreScript(ctx, nil, dumpOut, []checkpointtool.TableCatalogEntry{{TableID: 7, TableName: "t"}}, nil, types.BuildTS(1, 0), t.TempDir(), t.TempDir(), loadDataPathResolver{}, true, true)
 	require.ErrorContains(t, err, "empty database name")
+}
+
+func TestRestoreDDLRejectsInvalidSchemaExtra(t *testing.T) {
+	table := checkpointtool.TableCatalogEntry{TableID: 8, DatabaseName: "db", TableName: "t", RelKind: "r"}
+	data := &checkpointtool.TableDumpData{Schema: &checkpointtool.TableSchema{
+		TableName: "t", Columns: []checkpointtool.TableColumn{{Name: "id", SQLType: "INT"}}, ExtraInfo: "\xff",
+	}}
+	_, err := restoreCreateTableDDL(t.Context(), nil, table, data, types.TS{})
+	require.ErrorContains(t, err, "invalid schema-extra metadata")
 }
 
 func TestValidateRestoreLoadDataRejectsMissingSchema(t *testing.T) {
@@ -1450,6 +1464,28 @@ func TestExternalParamDefaultsAndDecodeErrors(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "decode external table parameter JSON")
+}
+
+func TestExternalCheckpointDDLWithTableDefaultParses(t *testing.T) {
+	raw, err := (&api.SchemaExtra{DefaultCharset: types.EnumCollationUTF8Bin}).Marshal()
+	require.NoError(t, err)
+	ddl, err := renderExternalCreateTableDDLFromParamJSON(
+		checkpointtool.TableCatalogEntry{TableID: 7, DatabaseName: "db", TableName: "ext"},
+		&checkpointtool.TableSchema{
+			CreateSQL: `{"ExParamConst":{"Option":["filepath","/tmp/ext.csv","format","csv"]}}`,
+			ExtraInfo: string(raw),
+			Columns: []checkpointtool.TableColumn{
+				{Name: "id", SQLType: "INT", Position: 1},
+				{Name: "e", SQLType: "ENUM", EnumValues: "2#1:A1:B", EnumEncoding: types.EnumEncodingFramed, EnumCollation: types.EnumCollationUTF8Bin, Position: 2},
+			},
+		},
+	)
+	require.NoError(t, err)
+	require.Contains(t, ddl, "COLLATE utf8mb4_bin")
+	require.NotContains(t, ddl, ") DEFAULT CHARACTER SET")
+	stmt, err := mysql.ParseOne(t.Context(), ddl, 1)
+	require.NoError(t, err, ddl)
+	stmt.Free()
 }
 
 func TestSQLValueAndIdentifierHelpers(t *testing.T) {
@@ -1939,7 +1975,7 @@ func TestLoadDataPathResolverLocal(t *testing.T) {
 
 	resolver, err := newLoadDataPathResolver(toolfs.StorageOptions{})
 	require.NoError(t, err)
-	loadSource := resolver.loadDataSource("bmsql_config", table)
+	loadSource := resolver.loadDataSource("bmsql_config", table, false)
 	assert.True(t, strings.HasPrefix(loadSource, "LOAD DATA INFILE '"))
 	assert.Contains(t, loadSource, "/bmsql_config/account_0/db_272577/bmsql_config_272578.csv'")
 	assert.True(t, filepath.IsAbs(strings.TrimSuffix(strings.TrimPrefix(loadSource, "LOAD DATA INFILE '"), "'")))
@@ -1961,7 +1997,7 @@ func TestLoadDataPathResolverS3(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t,
 		"LOAD DATA URL s3option{'bucket'='mo-nightly-gz-1308875761', 'filepath'='ckp-dump-test/tpcc_100_20260612_174916/bmsql_config/bmsql_config/account_0/db_272577/bmsql_config_272578.csv', 'endpoint'='https://cos.ap-guangzhou.myqcloud.com', 'region'='ap-guangzhou', 'access_key_id'='xxx', 'secret_access_key'='yyy'}",
-		resolver.loadDataSource("bmsql_config", table),
+		resolver.loadDataSource("bmsql_config", table, false),
 	)
 }
 

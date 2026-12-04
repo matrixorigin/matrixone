@@ -117,7 +117,7 @@ show create table a;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 a  ¦  CREATE TABLE `a` (
   `col` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show tables;
 ➤ Tables_in_account_db[12,-1,0]  𝄀
 a
