@@ -539,13 +539,14 @@ func (opts StatementOption) WithIndexBackfillSourceID(tableID uint64) StatementO
 	return opts
 }
 
-func (opts StatementOption) KeepLogicalId() uint64 {
-	return opts.keepLogicalId
+// WithReplacementTable identifies the existing table an internal DDL statement is rebuilding.
+func (opts StatementOption) WithReplacementTable(table defines.TableIdentity) StatementOption {
+	opts.replacementTable = table
+	return opts
 }
 
-func (opts StatementOption) WithKeepLogicalId(keep uint64) StatementOption {
-	opts.keepLogicalId = keep
-	return opts
+func (opts StatementOption) ReplacementTable() defines.TableIdentity {
+	return opts.replacementTable
 }
 
 func (opts StatementOption) WithIgnorePublish() StatementOption {

@@ -59,4 +59,27 @@ drop role owner_r;
 drop table orphan_db.orphan_t;
 drop database orphan_db;
 drop account ddl_orphan_owner;
+create account alter_owner_acc admin_name admin identified by '111111';
+create database owner_db;
+create role owner_r, actor_r;
+grant connect on account * to owner_r, actor_r;
+grant create table on database owner_db to owner_r;
+grant alter table on database owner_db to actor_r;
+create user owner_u identified by '111111' default role owner_r;
+create user actor_u identified by '111111' default role actor_r;
+create table owner_db.items (a int, key idx_a (a));
+insert into owner_db.items values (7);
+drop table owner_db.items;
+internal error: do not have privilege to execute the statement
+alter table owner_db.items add column b int;
+drop table owner_db.items;
+internal error: do not have privilege to execute the statement
+alter table owner_db.items algorithm=copy, add column c int;
+drop table owner_db.items;
+internal error: do not have privilege to execute the statement
+select a from owner_db.items;
+a
+7
+drop table owner_db.items;
+drop account alter_owner_acc;
 set global enable_privilege_cache = on;
