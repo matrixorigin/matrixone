@@ -100,8 +100,10 @@ func TestWaiterEventsCloseDropsBlockedWaiters(t *testing.T) {
 
 	events.addToLazyCheckDeadlockC(w)
 	require.Equal(t, int32(2), w.refCount.Load())
+	events.checkOrphanC <- checkOrphan{key: []byte("pending")}
 
 	events.close()
+	require.Empty(t, events.checkOrphanC)
 
 	events.mu.RLock()
 	require.Empty(t, events.mu.blockedWaiters)
@@ -165,5 +167,28 @@ func TestWaiterEventsDeliverAdmittedContexts(t *testing.T) {
 			require.ElementsMatch(t, []int{0, 1, 2}, received)
 			require.Empty(t, handled)
 		})
+	}
+}
+
+func TestWaiterEventsCloseFinishesOrphanCallbacks(t *testing.T) {
+	events := newWaiterEvents(1, nil, nil, time.Second, nil, getLogger(""))
+	events.start()
+	completed := make(chan struct{})
+	// A final notification from an exiting maintenance task remains admissible
+	// until that task returns. Close must wait for its callback to complete.
+	require.NoError(t, events.orphanStopper.RunTask(func(ctx context.Context) {
+		<-ctx.Done()
+		event{queue: events, c: &lockContext{
+			txn: &activeTxn{RWMutex: &sync.RWMutex{}},
+			lockFunc: func(_ *lockContext, _ bool) {
+				close(completed)
+			},
+		}}.notified()
+	}))
+	events.close()
+	select {
+	case <-completed:
+	default:
+		t.Fatal("close returned before the final maintenance notification completed")
 	}
 }
