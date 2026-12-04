@@ -75,6 +75,8 @@ jobs:
           repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
           run_url = f'{repo_url}/actions/runs/{os.environ["GITHUB_RUN_ID"]}/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}'
           requested = [value.strip() for value in os.environ.get("QE_MENTION_USERIDS", "").split(",")]
+          if requested != ["Ariznawl"]:
+              raise SystemExit("Single-member canary requires exactly the approved test account; no message sent")
           recipients = []
           for userid in dict.fromkeys(value for value in requested if value):
               if userid.casefold() in {"all", "@all"} or not re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_.@-]{0,63}", userid):
@@ -107,5 +109,5 @@ jobs:
               raise SystemExit("Could not deliver the QE WeCom notification") from None
           if status != 200 or not isinstance(result, dict) or result.get("errcode") != 0:
               raise SystemExit("QE WeCom did not accept the notification")
-          print("QE WeCom notification accepted")
+          print("QE WeCom notification accepted (one configured member mention)")
           PY
