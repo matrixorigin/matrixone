@@ -37,53 +37,53 @@ type membershipWitness struct {
 	seen, skipped       int
 }
 
-func (g *Group) prepareMembership() {
-	if g.MembershipThreshold <= 0 || !g.NeedEval || g.DynamicGrouping || g.SortRollup ||
-		len(g.GroupBy) != 2 || len(g.GroupByHashKey) != 0 ||
-		(len(g.GroupingFlag) != 0 && (len(g.GroupingFlag) != len(g.GroupBy) || hasInactiveGroupingColumn(g.GroupingFlag))) ||
-		g.MembershipKeyIndex < 0 || g.MembershipKeyIndex >= len(g.GroupBy) ||
-		len(g.Aggs) != 1 || g.Aggs[0].GetAggID() != aggexec.AggIdOfCountStar {
+func (group *Group) prepareMembership() {
+	if group.MembershipThreshold <= 0 || !group.NeedEval || group.DynamicGrouping || group.SortRollup ||
+		len(group.GroupBy) != 2 || len(group.GroupByHashKey) != 0 ||
+		(len(group.GroupingFlag) != 0 && (len(group.GroupingFlag) != len(group.GroupBy) || hasInactiveGroupingColumn(group.GroupingFlag))) ||
+		group.MembershipKeyIndex < 0 || group.MembershipKeyIndex >= len(group.GroupBy) ||
+		len(group.Aggs) != 1 || group.Aggs[0].GetAggID() != aggexec.AggIdOfCountStar {
 		return
 	}
-	key := g.GroupBy[g.MembershipKeyIndex]
+	key := group.GroupBy[group.MembershipKeyIndex]
 	if key.GetCol() == nil || types.T(key.Typ.Id) != types.T_int32 {
 		return
 	}
-	for _, e := range g.GroupBy {
+	for _, e := range group.GroupBy {
 		ref := e.GetCol()
 		if ref == nil || ref.RelPos != 0 || ref.ColPos < 0 || ref.ColPos > 1 ||
 			(types.T(e.Typ.Id) != types.T_int32 && types.T(e.Typ.Id) != types.T_date) {
 			return
 		}
 	}
-	g.membership = &membershipWitness{input: int(key.GetCol().ColPos), observeSeed: 1}
+	group.membership = &membershipWitness{input: int(key.GetCol().ColPos), observeSeed: 1}
 }
 
-func (g *Group) releaseMembership() {
-	m := g.membership
+func (group *Group) releaseMembership() {
+	m := group.membership
 	if m == nil {
 		return
 	}
 	if m.keyState != nil {
-		m.keyState.Free(g.ctr.groupByMP())
+		m.keyState.Free(group.ctr.groupByMP())
 	}
 	if m.flagState != nil {
-		m.flagState.Free(g.ctr.groupByMP())
+		m.flagState.Free(group.ctr.groupByMP())
 	}
 	if m.compact != nil {
-		m.compact.Clean(g.ctr.groupByMP())
+		m.compact.Clean(group.ctr.groupByMP())
 	}
-	g.membership = nil
+	group.membership = nil
 }
 
-func (g *Group) activateMembership() bool {
-	m := g.membership
-	mp := g.ctr.groupByMP()
+func (group *Group) activateMembership() bool {
+	m := group.membership
+	mp := group.ctr.groupByMP()
 	m.keyState = vector.NewVec(types.T_uint64.ToType(), mp)
 	m.flagState = vector.NewVec(types.T_uint8.ToType(), mp)
 	for _, v := range []*vector.Vector{m.keyState, m.flagState} {
 		if err := v.PreExtend(witnessSlots, mp); err != nil {
-			g.releaseMembership()
+			group.releaseMembership()
 			return false
 		}
 		v.SetLength(witnessSlots)
@@ -108,19 +108,19 @@ func witnessKey(x int32) uint64 { return uint64(uint32(x)) | 1<<32 }
 
 // This hook is solely on raw successful BatchFill, not capacity retries or
 // spill reload/partial merges. Never release or overwrite the exact count.
-func (g *Group) observeMembership(offset int, ids []uint64) {
-	m := g.membership
+func (group *Group) observeMembership(offset int, ids []uint64) {
+	m := group.membership
 	if m.cooldown > 0 || len(ids) == 0 {
 		return
 	}
-	if len(g.ctr.aggList) != 1 || g.ctr.aggList[0].IsDistinct() {
+	if len(group.ctr.aggList) != 1 || group.ctr.aggList[0].IsDistinct() {
 		return
 	}
-	counter, ok := g.ctr.aggList[0].(interface{ CommittedStarCount(uint64) int64 })
+	counter, ok := group.ctr.aggList[0].(interface{ CommittedStarCount(uint64) int64 })
 	if !ok {
 		return
 	}
-	v := g.ctr.groupByEvaluate.Vec[g.MembershipKeyIndex]
+	v := group.ctr.groupByEvaluate.Vec[group.MembershipKeyIndex]
 	if v.IsConst() || v.GetType().Oid != types.T_int32 {
 		return
 	}
@@ -130,7 +130,7 @@ func (g *Group) observeMembership(offset int, ids []uint64) {
 	}
 	at := func(i int) (uint64, bool) {
 		if ids[i] == 0 || ids[i] == aggexec.GroupNotMatched || v.IsNull(uint64(offset+i)) ||
-			counter.CommittedStarCount(ids[i]) < g.MembershipThreshold {
+			counter.CommittedStarCount(ids[i]) < group.MembershipThreshold {
 			return 0, false
 		}
 		return witnessKey(x[offset+i]), true
@@ -147,7 +147,7 @@ func (g *Group) observeMembership(offset int, ids []uint64) {
 			m.seedProof = key
 			return
 		}
-		if m.keyState == nil && !g.activateMembership() {
+		if m.keyState == nil && !group.activateMembership() {
 			return
 		}
 		c := vector.MustFixedColNoTypeCheck[uint64](m.keyState)
@@ -165,8 +165,8 @@ func (g *Group) observeMembership(offset int, ids []uint64) {
 
 // Only suppress future raw input. Previously confirmed rows, including
 // pending/finished spill partitions, remain in the original exact protocol.
-func (g *Group) filterMembership(b *batch.Batch) *batch.Batch {
-	m := g.membership
+func (group *Group) filterMembership(b *batch.Batch) *batch.Batch {
+	m := group.membership
 	if m.cooldown > 0 {
 		m.cooldown--
 		return b
@@ -227,11 +227,11 @@ func (g *Group) filterMembership(b *batch.Batch) *batch.Batch {
 	for i, src := range b.Vecs {
 		dst := m.compact.Vecs[i]
 		if dst == nil {
-			dst = vector.NewVec(*src.GetType(), g.ctr.groupByMP())
+			dst = vector.NewVec(*src.GetType(), group.ctr.groupByMP())
 			m.compact.Vecs[i] = dst
 		}
-		if err := dst.UnionBatch(src, 0, n, flags, g.ctr.groupByMP()); err != nil {
-			g.releaseMembership()
+		if err := dst.UnionBatch(src, 0, n, flags, group.ctr.groupByMP()); err != nil {
+			group.releaseMembership()
 			return b
 		}
 	}

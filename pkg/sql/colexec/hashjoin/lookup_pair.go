@@ -49,11 +49,11 @@ func strictIntLookup(j *HashJoin) bool {
 	}
 	return true
 }
-func (p *HashJoin) lendLookup(c *HashJoin) bool {
-	if c.siblingLookup.parent != nil || !c.siblingLookup.eligible || p.ctr.mp == nil || p.ctr.spillEngine != nil || p.ctr.leftBat != nil {
+func (hashJoin *HashJoin) lendLookup(c *HashJoin) bool {
+	if c.siblingLookup.parent != nil || !c.siblingLookup.eligible || hashJoin.ctr.mp == nil || hashJoin.ctr.spillEngine != nil || hashJoin.ctr.leftBat != nil {
 		return false
 	}
-	idx := int(p.EqConds[0][0].GetCol().ColPos)
+	idx := int(hashJoin.EqConds[0][0].GetCol().ColPos)
 	if idx < 0 || idx >= len(c.ResultCols) {
 		return false
 	}
@@ -61,24 +61,24 @@ func (p *HashJoin) lendLookup(c *HashJoin) bool {
 	if pos < 0 || pos == int(c.EqConds[0][0].GetCol().ColPos) {
 		return false
 	}
-	c.siblingLookup.parent = p
+	c.siblingLookup.parent = hashJoin
 	c.siblingLookup.col = pos
 	return true
 }
-func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
-	p := j.siblingLookup.parent
-	c := &j.ctr
+func (hashJoin *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
+	p := hashJoin.siblingLookup.parent
+	c := &hashJoin.ctr
 	if c.mp == nil || c.spillEngine != nil || c.skipProbe || !c.probeHashOnPK || c.rightRowCnt <= p.ctr.rightRowCnt ||
-		p.ctr.rightRowCnt <= 0 || j.siblingLookup.col >= len(c.leftBat.Vecs) || len(c.eqCondVecs) != 1 {
+		p.ctr.rightRowCnt <= 0 || hashJoin.siblingLookup.col >= len(c.leftBat.Vecs) || len(c.eqCondVecs) != 1 {
 		return nil, nil, false
 	}
 	if start == 0 {
-		j.siblingLookup.prefer = false
-		j.siblingLookup.unverified = 0
-	} else if !j.siblingLookup.prefer {
+		hashJoin.siblingLookup.prefer = false
+		hashJoin.siblingLookup.unverified = 0
+	} else if !hashJoin.siblingLookup.prefer {
 		return nil, nil, false
 	}
-	raw, inner := c.leftBat.Vecs[j.siblingLookup.col], c.eqCondVecs[0]
+	raw, inner := c.leftBat.Vecs[hashJoin.siblingLookup.col], c.eqCondVecs[0]
 	if c.itr == p.ctr.itr {
 		return nil, nil, false
 	}
@@ -95,15 +95,15 @@ func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
 	if start != 0 && parentHits >= n-parentHits {
 		// At most N-P rows can avoid a parent verification; the P parent
 		// hits alone already cost that much. No child selectivity can win.
-		j.siblingLookup.prefer = false
+		hashJoin.siblingLookup.prefer = false
 		return nil, nil, false
 	}
-	j.siblingLookup.unverified += parentHits
-	if start == 0 || j.siblingLookup.unverified >= hashmap.UnitLimit {
+	hashJoin.siblingLookup.unverified += parentHits
+	if start == 0 || hashJoin.siblingLookup.unverified >= hashmap.UnitLimit {
 		// A reordered chunk can waste at most P probes (child hits include
 		// all joint hits). After one chunk's worth of possible overhead,
 		// measure both orders again, even if the parent hit rate is stable.
-		j.siblingLookup.unverified = 0
+		hashJoin.siblingLookup.unverified = 0
 		original, valid, ok := hashmap.FindInt32Subset(c.itr, inner, start, n, nil)
 		if !ok {
 			return nil, nil, false
@@ -124,10 +124,10 @@ func (j *HashJoin) probeLookupChunk(start, n int) ([]uint64, []int64, bool) {
 		// n + parentHits + both. Require a measured reduction, not just a
 		// smaller parent hit rate.
 		if parentHits+both >= childHits {
-			j.siblingLookup.prefer = false
+			hashJoin.siblingLookup.prefer = false
 			return original, valid, true
 		}
-		j.siblingLookup.prefer = true
+		hashJoin.siblingLookup.prefer = true
 		// Both lookups are already known for the sample; do not probe twice.
 		for i := range n {
 			if outer[i] == 0 {

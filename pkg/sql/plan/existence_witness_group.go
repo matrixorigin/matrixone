@@ -27,10 +27,10 @@ import (
 // In a key-only positive membership, two unfiltered copies of the same
 // relation need not enumerate all equal-key pairs to find two unequal values.
 // Multiple occurrences of a value and NULL never create an unequal witness.
-func (b *QueryBuilder) groupUnequalWitnesses(root int32) bool {
-	if b.qry.StmtType != plan.Query_SELECT || b.isForUpdate || b.isPrepareStatement || b.qry.Correlation != nil ||
-		(b.optimizerHints != nil && (b.optimizerHints.joinOrdering != 0 || b.optimizerHints.aggPushDown != 0 ||
-			b.optimizerHints.pushDownSemiAntiJoins != 0)) {
+func (builder *QueryBuilder) groupUnequalWitnesses(root int32) bool {
+	if builder.qry.StmtType != plan.Query_SELECT || builder.isForUpdate || builder.isPrepareStatement || builder.qry.Correlation != nil ||
+		(builder.optimizerHints != nil && (builder.optimizerHints.joinOrdering != 0 || builder.optimizerHints.aggPushDown != 0 ||
+			builder.optimizerHints.pushDownSemiAntiJoins != 0)) {
 		return false
 	}
 	owners := make(map[int32]int)
@@ -38,14 +38,14 @@ func (b *QueryBuilder) groupUnequalWitnesses(root int32) bool {
 	count = func(id int32) {
 		owners[id]++
 		if owners[id] == 1 {
-			for _, child := range b.qry.Nodes[id].Children {
+			for _, child := range builder.qry.Nodes[id].Children {
 				count(child)
 			}
 		}
 	}
 	count(root)
 	skipped := false
-	for _, step := range b.qry.Steps {
+	for _, step := range builder.qry.Steps {
 		if step == root && !skipped {
 			skipped = true
 			continue
@@ -58,21 +58,21 @@ func (b *QueryBuilder) groupUnequalWitnesses(root int32) bool {
 		if owners[id] != 1 {
 			return
 		}
-		n := b.qry.Nodes[id]
+		n := builder.qry.Nodes[id]
 		for _, child := range n.Children {
 			visit(child)
 		}
 		if plainLogicalSemiJoin(n) && scalarAggPlainNode(n) && !joinNodeHasLocalSemantics(n) &&
-			len(n.PhysicalEqualityKeyList) == 0 && len(n.OnList) == 1 && !b.joinOwnsConstantDiagnostic(n) {
-			changed = b.groupUnequalWitness(n, owners) || changed
+			len(n.PhysicalEqualityKeyList) == 0 && len(n.OnList) == 1 && !builder.joinOwnsConstantDiagnostic(n) {
+			changed = builder.groupUnequalWitness(n, owners) || changed
 		}
 	}
 	visit(root)
 	return changed
 }
 
-func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int) bool {
-	r, ok := b.readSemiContainmentRelation(semi.Children[1])
+func (builder *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int) bool {
+	r, ok := builder.readSemiContainmentRelation(semi.Children[1])
 	if !ok || (len(r.scans) != 2 && len(r.scans) != 3) || len(r.predicates) != len(r.scans) {
 		return false
 	}
@@ -81,7 +81,7 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 	var oldJoins []*plan.Node
 	var check func(int32) bool
 	check = func(id int32) bool {
-		n := b.qry.Nodes[id]
+		n := builder.qry.Nodes[id]
 		if owners[id] != 1 || !scalarAggPlainNode(n) || n.FilterIsBarrier || len(n.PhysicalEqualityKeyList) != 0 ||
 			len(n.GroupBy) != 0 || len(n.AggList) != 0 || len(n.WinSpecList) != 0 || len(n.LockTargets) != 0 ||
 			len(n.ViewPath) != 0 || len(n.BlockFilterList) != 0 {
@@ -91,11 +91,11 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 		case plan.Node_TABLE_SCAN:
 			return len(n.OnList) == 0 && len(n.FilterList) == 0 && n.ObjRef != nil && n.TableDef != nil &&
 				n.ParentObjRef == nil && n.IndexReaderParam == nil && n.ClusterTable == nil && n.ExternScan == nil &&
-				!n.IndexScanInfo.IsIndexScan && n.IndexSearchScan == nil && b.indexHintsByScan[id] == nil &&
+				!n.IndexScanInfo.IsIndexScan && n.IndexSearchScan == nil && builder.indexHintsByScan[id] == nil &&
 				(n.TableDef.TableType == "" || n.TableDef.TableType == catalog.SystemOrdinaryRel) &&
 				n.ObjRef.SchemaName != catalog.MO_CATALOG
 		case plan.Node_JOIN:
-			if n.IsRightJoin || len(n.BindingTags) != 0 || joinNodeHasLocalSemantics(n) || b.joinOwnsConstantDiagnostic(n) {
+			if n.IsRightJoin || len(n.BindingTags) != 0 || joinNodeHasLocalSemantics(n) || builder.joinOwnsConstantDiagnostic(n) {
 				return false
 			}
 			oldJoins = append(oldJoins, n)
@@ -122,7 +122,7 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 	}
 	out, original := mainKeys[0].outer, mainKeys[0].build
 	if !types.T(out.Typ.Id).IsInteger() || !sameSemiContainmentType(out.Typ, original.Typ) ||
-		!slices.Contains(b.enumerateTags(semi.Children[0]), out.GetCol().RelPos) {
+		!slices.Contains(builder.enumerateTags(semi.Children[0]), out.GetCol().RelPos) {
 		return false
 	}
 	lookup := func(e *plan.Expr) (*plan.Node, bool) {
@@ -195,13 +195,13 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 		}
 	}
 	// A different empty build can change which sibling is evaluated.
-	if !b.subtreeIsDeterministic(semi.Children[0], make(map[int32]bool), false) ||
-		!b.scalarRuntimeFilterSiblingIsSafeToSkip(semi.Children[0]) ||
-		(extra != nil && !b.scalarRuntimeFilterSiblingIsSafeToSkip(extra.NodeId)) {
+	if !builder.subtreeIsDeterministic(semi.Children[0], make(map[int32]bool), false) ||
+		!builder.scalarRuntimeFilterSiblingIsSafeToSkip(semi.Children[0]) ||
+		(extra != nil && !builder.scalarRuntimeFilterSiblingIsSafeToSkip(extra.NodeId)) {
 		return false
 	}
 	kcopy := *factKey.GetCol()
-	groups := b.getColNdv(&kcopy)
+	groups := builder.getColNdv(&kcopy)
 	// Only count a direct witness-source hash build whose probe contains
 	// the opposite alias. The unrelated retained relation is not saved work.
 	twin, _ := lookup(vals[1])
@@ -215,8 +215,8 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 		if buildID == fact.NodeId {
 			partner = twin
 		}
-		if slices.Contains(b.enumerateTags(j.Children[0]), partner.BindingTags[0]) {
-			oldBuildRows = min(j.GetStats().GetHashmapStats().GetHashmapSize(), b.qry.Nodes[buildID].GetStats().GetOutcnt())
+		if slices.Contains(builder.enumerateTags(j.Children[0]), partner.BindingTags[0]) {
+			oldBuildRows = min(j.GetStats().GetHashmapStats().GetHashmapSize(), builder.qry.Nodes[buildID].GetStats().GetOutcnt())
 			break
 		}
 	}
@@ -230,7 +230,7 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 		return false
 	}
 	bind := func(name string, x ...*plan.Expr) (*plan.Expr, error) {
-		return BindFuncExprImplByPlanExpr(b.GetContext(), name, x)
+		return BindFuncExprImplByPlanExpr(builder.GetContext(), name, x)
 	}
 	lo, err := bind("min", DeepCopyExpr(vals[0]))
 	if err != nil {
@@ -240,7 +240,7 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 	if err != nil {
 		return false
 	}
-	gt, at := b.genNewBindTag(), b.genNewBindTag()
+	gt, at := builder.genNewBindTag(), builder.genNewBindTag()
 	having, err := bind("<>", GetColExpr(lo.Typ, at, 0), GetColExpr(hi.Typ, at, 1))
 	if err != nil {
 		return false
@@ -256,10 +256,10 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 			return false
 		}
 	}
-	ctx := b.ctxByNode[semi.NodeId]
-	group := b.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{fact.NodeId},
+	ctx := builder.ctxByNode[semi.NodeId]
+	group := builder.appendNode(&plan.Node{NodeType: plan.Node_AGG, Children: []int32{fact.NodeId},
 		BindingTags: []int32{gt, at}, GroupBy: []*plan.Expr{DeepCopyExpr(factKey)}, AggList: []*plan.Expr{lo, hi},
-		FilterList: []*plan.Expr{having}, SpillMem: b.aggSpillMem}, ctx)
+		FilterList: []*plan.Expr{having}, SpillMem: builder.aggSpillMem}, ctx)
 	// At this stage input 0 is the logical probe even when IsRightJoin
 	// records a previous *physical* costing choice. swapJoinChildren runs
 	// later. Re-cost the new edges instead of inheriting the old estimate.
@@ -267,7 +267,7 @@ func (b *QueryBuilder) groupUnequalWitness(semi *plan.Node, owners map[int32]int
 	if extra == nil {
 		semi.Children[1], semi.OnList = group, []*plan.Expr{byGroup}
 	} else {
-		s := b.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
+		s := builder.appendNode(&plan.Node{NodeType: plan.Node_JOIN, JoinType: plan.Node_SEMI,
 			Children: []int32{semi.Children[0], group}, OnList: []*plan.Expr{byGroup}, SpillMem: semi.SpillMem}, ctx)
 		semi.Children, semi.OnList = []int32{s, extra.NodeId}, []*plan.Expr{byExtra}
 	}
