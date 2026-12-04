@@ -223,9 +223,10 @@ func (f AppendRuntimeCoordinatorFactory) newCoordinator(ctx context.Context, req
 		TargetFileSizeBytes: f.opts.TargetFileSizeBytes,
 		TimeZone:            req.TimeZone,
 	}, bufferedDataFileOutputFactory{
-		Writer:                objectWriter,
-		MemoryBudget:          appendWriteBudget,
-		RetainedMetadataBytes: retainedDMLDataFileMetadataBytesForSchema(schema, spec),
+		Writer:                 objectWriter,
+		MemoryBudget:           appendWriteBudget,
+		RetainedMetadataBytes:  retainedDMLDataFileMetadataBytesForSchema(schema, spec),
+		metadataStructureBytes: dmlDataFileMetadataBytesForSchema(schema, spec, dmlDataFileMetadataStructurePerColumn),
 	})
 	if err != nil {
 		return nil, api.ToMOErr(ctx, err)

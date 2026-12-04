@@ -17,9 +17,9 @@
 package filter
 
 import (
-	"encoding/json"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

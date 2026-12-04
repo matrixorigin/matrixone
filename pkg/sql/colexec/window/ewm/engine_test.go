@@ -17,12 +17,13 @@ package ewm
 import (
 	"context"
 	"embed"
-	"encoding/json"
 	"errors"
 	"math"
 	"math/big"
 	"strconv"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 //go:embed testdata/oracle_vectors.json

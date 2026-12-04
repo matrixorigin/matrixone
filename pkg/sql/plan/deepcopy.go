@@ -752,6 +752,16 @@ func CloneTableDefForPlan(table *plan.TableDef, withCols bool) *plan.TableDef {
 	return &cloned
 }
 
+func deepCopyCheckDef(check *plan.CheckDef) *plan.CheckDef {
+	if check == nil {
+		return nil
+	}
+	copy := *check
+	copy.Check = DeepCopyExpr(check.Check)
+	copy.XXX_unrecognized = slices.Clone(check.XXX_unrecognized)
+	return &copy
+}
+
 func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 	if table == nil {
 		return nil
@@ -795,12 +805,8 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		newTable.Fkeys[idx] = DeepCopyFkey(fkey)
 	}
 
-	for idx, col := range table.Checks {
-		newTable.Checks[idx] = &plan.CheckDef{
-			Name:      col.Name,
-			Check:     DeepCopyExpr(col.Check),
-			OriginSql: col.OriginSql,
-		}
+	for idx, check := range table.Checks {
+		newTable.Checks[idx] = deepCopyCheckDef(check)
 	}
 
 	for idx, prop := range table.Props {
@@ -1306,6 +1312,7 @@ func DeepCopyExpr(expr *Expr) *Expr {
 			LiteralForm:               item.Lit.GetLiteralForm(),
 			StringSource:              item.Lit.GetStringSource(),
 			DecimalLiteralRequiresV82: item.Lit.GetDecimalLiteralRequiresV82(),
+			FloatConversionSource:     item.Lit.GetFloatConversionSource(),
 		}
 
 		switch c := item.Lit.Value.(type) {
@@ -1398,12 +1405,13 @@ func DeepCopyExpr(expr *Expr) *Expr {
 		}
 		newExpr.Expr = &plan.Expr_F{
 			F: &plan.Function{
-				Func:               DeepCopyObjectRef(item.F.Func),
-				Args:               newArgs,
-				AggConfig:          bytes.Clone(item.F.AggConfig),
-				AggConfigType:      item.F.AggConfigType,
-				SyntaxExplicitCast: item.F.SyntaxExplicitCast,
-				RoutineCall:        routineCall,
+				Func:                DeepCopyObjectRef(item.F.Func),
+				Args:                newArgs,
+				AggConfig:           bytes.Clone(item.F.AggConfig),
+				AggConfigType:       item.F.AggConfigType,
+				SyntaxExplicitCast:  item.F.SyntaxExplicitCast,
+				MysqlEnumConversion: item.F.MysqlEnumConversion,
+				RoutineCall:         routineCall,
 			},
 		}
 

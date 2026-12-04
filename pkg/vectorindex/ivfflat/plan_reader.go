@@ -16,7 +16,6 @@ package ivfflat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -40,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -535,8 +535,7 @@ func searchPlanReader[T types.RealNumbers](
 	// A multi-round scan, and an iterative membership search on one reader, widen in the
 	// rounds of IterativeSearch; readers that share a generation across partitions search
 	// once.
-	widen := hasFirstRound || r.opts.BucketExpandStep > 0 || r.opts.ExpandShortPage ||
-		(r.opts.Iterative && r.widensMembership())
+	widen := hasFirstRound || r.opts.BucketExpandStep > 0 || (r.opts.Iterative && r.widensMembership())
 	policy := IterativeSearch{}
 	stats := searchplugin.SearchStats{Lists: uint64(idxcfg.Ivfflat.Lists)}
 	round := searchplugin.Round{ITopK: uint64(limit), NProbe: uint64(max(uint32(1), r.opts.InitialProbeCount))}
@@ -551,15 +550,11 @@ func searchPlanReader[T types.RealNumbers](
 		}
 		round = policy.StartRound(r.spec, r.req, stats)
 	}
-	// PRE only needs the SQL window, even when a round fetches extra candidates.
-	widenRequest := r.req
-	if r.opts.ExpandShortPage && widenRequest.ResultLimit != 0 {
-		widenRequest.CandidateBudget = min(widenRequest.CandidateBudget, widenRequest.ResultLimit)
-	}
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
 		cursor = &vectorindex.IvfSearchCursor{RankedCentroidIDs: r.generation.route}
-	} else if widen {
+	} else if widen || r.recordExplainDiagnostics {
+		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
@@ -604,7 +599,7 @@ func searchPlanReader[T types.RealNumbers](
 		}
 		stats.Lists = uint64(len(cursor.RankedCentroidIDs))
 		stats.Probed = uint64(cursor.NextBucketOffset + cursor.CurrentBucketCount)
-		next, more := policy.NextRound(r.spec, widenRequest, stats, round, uint64(len(r.keys)))
+		next, more := policy.NextRound(r.spec, r.req, stats, round, uint64(len(r.keys)))
 		if !more {
 			break
 		}
@@ -671,6 +666,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 			RowLimit:     uint64(rowLimit),
 			OutputRows:   rows,
 			Exhausted:    cursor.Exhausted,
+			Partitioned:  r.req.Identity.PartitionCount > 1,
 		}))
 }
 

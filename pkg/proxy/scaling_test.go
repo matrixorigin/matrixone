@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/lni/goutils/leaktest"
+	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
@@ -108,5 +110,64 @@ func TestDoScalingIn(t *testing.T) {
 			}
 			tp.re.connManager.Unlock()
 		}
+	}
+}
+
+func TestScalingRetainsUnqueuedDrain(t *testing.T) {
+	for _, reason := range []string{"busy", "full"} {
+		t.Run(reason, func(t *testing.T) {
+			logger := runtime.DefaultRuntime().Logger()
+			hc := &mockHAKeeperClient{}
+			hc.updateCN("draining", "draining-addr", nil)
+			require.NoError(t, hc.updateCNWorkState(t.Context(), logpb.CNWorkState{
+				UUID: "draining", State: metadata.WorkState_Draining,
+			}))
+			mc := clusterservice.NewMOCluster("", hc, time.Hour)
+			defer mc.Close()
+			mc.ForceRefresh(true)
+			queue := make(chan transferRequest, 1)
+			manager := newConnManager()
+			s := newScaling(manager, newTunnelDeliver(queue, logger, manager), mc, logger, false)
+			tun := newTunnel(t.Context(), logger, nil, withRebalancePolicy(RebalancePolicyPassive))
+			defer func() { require.NoError(t, tun.Close()) }()
+			tun.cc = &clientConn{}
+			tun.mu.started = true
+			source := &CNServer{uuid: "draining", pluginSelected: true}
+			tun.mu.sc = &mockServerConn{cn: source}
+			manager.connect(source, tun)
+			if reason == "busy" {
+				func() {
+					tun.mu.Lock()
+					defer tun.mu.Unlock()
+					done := make(chan struct{})
+					go func() {
+						s.doScaling(t.Context())
+						close(done)
+					}()
+					select {
+					case <-done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("scaling waited on a busy tunnel")
+					}
+				}()
+			} else {
+				queue <- transferRequest{}
+				s.doScaling(t.Context())
+				require.Equal(t, transferRequest{}, <-queue)
+			}
+			require.False(t, tun.mu.inTransfer)
+			require.Empty(t, queue)
+			hc.Lock()
+			hc.value.CNStores = nil
+			hc.Unlock()
+			mc.ForceRefresh(true)
+			s.doScaling(t.Context())
+			require.Len(t, queue, 1, "retain the drain after discovery removes the source")
+			require.Equal(t, transferRequest{tunnel: tun, source: source.uuid, typ: transferByScaling}, <-queue)
+
+			manager.disconnect(source, tun)
+			s.doScaling(t.Context())
+			require.Empty(t, s.draining)
+		})
 	}
 }

@@ -26,6 +26,31 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+// DecodePartitionExpressions restores a stored predicate once when loading
+// partition metadata. A batch with a leading row ID needs an independent
+// expression with its input columns shifted by one.
+func DecodePartitionExpressions(ctx context.Context, data []byte) (*plan.Expr, *plan.Expr, error) {
+	var stored plan.Expr
+	if err := stored.Unmarshal(data); err != nil {
+		return nil, nil, err
+	}
+	if stored.Expr == nil {
+		return nil, nil, moerr.NewInvalidInput(ctx, "empty partition expression")
+	}
+	expr, _, err := normalizeCatalogExpr(ctx, &stored)
+	if err != nil {
+		return nil, nil, err
+	}
+	shifted := DeepCopyExpr(expr)
+	err = plan.VisitExprTree(shifted, func(e *plan.Expr) error {
+		if col := e.GetCol(); col != nil {
+			col.ColPos++
+		}
+		return nil
+	})
+	return expr, shifted, err
+}
+
 func NewPartitionBinder(builder *QueryBuilder, ctx *BindContext) *PartitionBinder {
 	p := &PartitionBinder{}
 	p.sysCtx = builder.GetContext()

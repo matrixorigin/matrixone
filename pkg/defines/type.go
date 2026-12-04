@@ -300,6 +300,13 @@ func AttachDDLOwnerRoleIDProvider(ctx context.Context, provider DDLOwnerRoleIDPr
 // EngineKey use EngineKey{} to get engine from Context
 type EngineKey struct{}
 
+// TableIdentity is the catalog identity inherited by a physical replacement of a table.
+// LogicalID is nonzero for an existing table. OwnerRoleID may be zero.
+type TableIdentity struct {
+	LogicalID   uint64
+	OwnerRoleID uint32
+}
+
 // SqlKey use SqlKey{} to get string value from Context
 type SqlKey struct{}
 type DatTypKey struct{}
@@ -399,8 +406,17 @@ func IsIndexMaintenanceViewBinding(ctx context.Context) bool {
 	return value
 }
 
+type authorizationViewBindingKey struct{}
+
+// WithAuthorizationViewBinding keeps stored expressions unevaluated while
+// resolving their source dependencies for an authorization-only query.
+func WithAuthorizationViewBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authorizationViewBindingKey{}, true)
+}
+
 func IsNoEvaluationViewBinding(ctx context.Context) bool {
-	return IsPublicationViewBinding(ctx) || IsIndexMaintenanceViewBinding(ctx)
+	authorization, _ := ctx.Value(authorizationViewBindingKey{}).(bool)
+	return authorization || IsPublicationViewBinding(ctx) || IsIndexMaintenanceViewBinding(ctx)
 }
 
 // Sp variable scope

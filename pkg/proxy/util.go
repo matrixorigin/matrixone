@@ -17,13 +17,13 @@ package proxy
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"net"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // makeOKPacket returns an OK packet
@@ -159,35 +159,6 @@ func bytesToPacket(bs []byte) *frontend.Packet {
 // getStatement gets a statement from message bytes which is MySQL protocol.
 func getStatement(msg []byte) string {
 	return string(msg[5:])
-}
-
-// pickTunnels pick N tunnels from the given tunnels. Simply, just
-// pick the first N tunnels.
-func pickTunnels(tuns tunnelSet, n int) []*tunnel {
-	if len(tuns) == 0 || n <= 0 {
-		return nil
-	}
-	size := n
-	if len(tuns) < n {
-		size = len(tuns)
-	}
-	ret := make([]*tunnel, 0, size)
-	i := 1
-	for t := range tuns {
-		// if the tunnel is in transfer intent state, we need to put it
-		// into the queue to speed up its transfer, and it does not count
-		// in the 'size'.
-		if t.transferIntent.Load() {
-			ret = append(ret, t)
-			continue
-		}
-		ret = append(ret, t)
-		i++
-		if i > size {
-			break
-		}
-	}
-	return ret
 }
 
 // sortMap sorts a complex map instance.

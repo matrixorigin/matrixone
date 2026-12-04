@@ -1162,3 +1162,22 @@ alter table geo_srid_alter_bad modify column g point not null srid 0;
 drop table geo_srid_alter_bad;
 
 drop database geo_srid_db;
+
+-- #33312: ST_Intersects and ST_Disjoint return NULL when either operand is a
+-- valid empty geometry; invalid WGS 84 coordinates keep their typed errors.
+select st_intersects(st_geomfromtext('point(0 0)', 4326), st_geomfromtext('point empty', 4326)) as intersects_empty_null;
+select st_disjoint(st_geomfromtext('point empty', 4326), st_geomfromtext('point(0 0)', 4326)) as disjoint_empty_null;
+select st_intersects(st_geomfromtext('point(181 0)', 4326), st_geomfromtext('point empty', 4326)) as intersects_invalid_longitude;
+select st_disjoint(st_geomfromtext('point empty', 4326), st_geomfromtext('point(0 91)', 4326)) as disjoint_invalid_latitude;
+create database geo_empty_pred_db;
+use geo_empty_pred_db;
+create table geo_empty_relations(g geometry not null srid 4326);
+insert into geo_empty_relations values (st_geomfromtext('point(0 0)', 4326)), (st_geomfromtext('point empty', 4326)), (st_geomfromtext('point(2 2)', 4326));
+select st_intersects(g, st_geomfromtext('point(0 0)', 4326)) as rel, count(*) as cnt from geo_empty_relations group by rel order by rel;
+select st_disjoint(g, st_geomfromtext('point(0 0)', 4326)) as rel, count(*) as cnt from geo_empty_relations group by rel order by rel;
+delete from geo_empty_relations where st_intersects(g, st_geomfromtext('point empty', 4326));
+select count(*) as rows_after_empty_predicate_delete from geo_empty_relations;
+delete from geo_empty_relations where st_intersects(g, st_geomfromtext('point(0 0)', 4326));
+select count(*) as rows_after_true_delete from geo_empty_relations;
+drop table geo_empty_relations;
+drop database geo_empty_pred_db;

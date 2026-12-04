@@ -17,6 +17,7 @@ package vector
 import (
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -28,27 +29,37 @@ import (
 
 // unionMaskSource builds a flat vector of n rows of typ with some NULLs.
 func unionMaskSource(t *testing.T, rng *rand.Rand, typ types.Type, n int, nullRate float64, mp *mpool.MPool) *Vector {
+	t.Helper()
 	v := NewVec(typ, mp)
+	var raw []byte
+	if !typ.IsVarlen() {
+		raw = make([]byte, typ.TypeSize())
+	}
+	var value []byte
 	for i := 0; i < n; i++ {
 		isNull := rng.Float64() < nullRate
 		var err error
 		if typ.IsVarlen() {
 			// Mix inline (short) and out-of-line (long) values.
 			// T_text sources hold only inline values (no area).
-			s := fmt.Sprintf("v%d", i)
+			value = strconv.AppendInt(append(value[:0], 'v'), int64(i), 10)
 			if i%3 == 0 && typ.Oid != types.T_text {
-				s = strings.Repeat(s, 10)
+				size := len(value)
+				for repeat := 1; repeat < 10; repeat++ {
+					value = append(value, value[:size]...)
+				}
 			}
-			err = AppendBytes(v, []byte(s), isNull, mp)
+			err = AppendBytes(v, value, isNull, mp)
 		} else {
-			raw := make([]byte, typ.TypeSize())
 			rng.Read(raw)
 			if typ.Oid == types.T_bool {
 				raw[0] &= 1
 			}
 			err = appendRawFixed(v, raw, isNull, mp)
 		}
-		require.NoError(t, err)
+		if err != nil {
+			t.Fatalf("append row %d to %s: %v", i, typ, err)
+		}
 	}
 	return v
 }

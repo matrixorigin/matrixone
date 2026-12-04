@@ -15,6 +15,7 @@
 package fulltext2
 
 import (
+	"container/heap"
 	"math"
 	"math/bits"
 	"slices"
@@ -72,14 +73,18 @@ func (s *Segment) lookup(term string) (*termPostings, bool) {
 // SearchPhrase runs an NL exact-phrase query: the terms (the tokenized query, in
 // order) must occur as a CONTIGUOUS phrase in a document (MatrixOne NL semantics,
 // §6). A single term degenerates to a plain term query. Returns up to k hits
-// ordered by score desc (ties by ascending doc ord, for determinism).
-//
-// This is the correctness-first evaluator: it intersects the terms' posting
-// lists and verifies positional adjacency exactly, without WAND block-max early
-// termination (that optimization layers on later without changing results).
+// ordered by score desc (equal scores are order-unspecified).
 func (s *Segment) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int) []Result {
 	if k <= 0 || s.N == 0 {
 		return nil
+	}
+	if exactPhraseSlots(slots) {
+		top := s.collectExactPhraseTopK(slots, algo, k, nil)
+		// Preserve segment NL scoring: scoreTerm multiplies by IDF in
+		// float64 before rounding the result to float32.
+		return top.results([]*Segment{s}, s.N, func(idf2, factor float64) float32 {
+			return float32(idf2 * factor)
+		})
 	}
 	hits := s.matchPhrase(slots)
 	if len(hits) == 0 {
@@ -337,91 +342,172 @@ func sortedIndexInt64(a []int64, v int64) int {
 	return -1
 }
 
-// phraseCursor walks one exact term's Block-Max postings in doc order for the phrase
-// intersection, decoding ONE docID block + ONE position block at a time (never the whole
-// list). It is the phrase analogue of wandIter, but also carries the block's positions.
+// phraseCursor walks exact postings in document order. Loaded terms keep one
+// directory entry and one decoded block of each payload. Skipped blocks need
+// only their directory entry.
 type phraseCursor struct {
 	tp        *termPostings
-	off       int32      // this slot's byte offset within the phrase
-	idx       int        // current global posting index (0..df-1)
-	curDocBlk int        // block currently decoded into bDocs (-1 = none)
-	curPosBlk int        // block currently decoded into bPos (-1 = none)
-	blen      int        // valid entries in bDocs
-	bDocs     []int64    // decoded docIDs of curDocBlk (cap BlockSize); backed by buf
-	bPos      [][]int32  // decoded positions of curPosBlk (cap BlockSize); backed by buf
-	buf       *phraseBuf // pooled backing for bDocs/bPos; returned by releasePhraseCursors
+	loaded    *loadedPhraseCursor
+	df        int
+	idx       int
+	curDocBlk int
+	curPosBlk int
+	blen      int
+	buf       *phraseBuf
 }
 
-func newPhraseCursor(tp *termPostings, off int32) *phraseCursor {
-	b := getPhraseBuf()
-	return &phraseCursor{
-		tp: tp, off: off, curDocBlk: -1, curPosBlk: -1,
-		bDocs: b.docs,
-		bPos:  b.pos,
-		buf:   b,
+// Keep encoded directory state with the loaded cursor allocation so build-side
+// searches only allocate the common cursor.
+type loadedPhraseCursor struct {
+	cursor    phraseCursor
+	directory termDirectoryReader
+	block     termDirectoryBlock
+	dirIndex  int
+	docLimit  int64
+}
+
+// validatedPhraseDirectory checks every encoded entry before either counting
+// its document frequency or emitting hits. The reader copy avoids retaining
+// a directory of decoded block offsets.
+func (s *Segment) validatedPhraseDirectory(term string) (termDirectoryReader, bool) {
+	off, found, err := s.dict.get(term)
+	if err != nil || !found || off >= uint64(len(s.ranking)) {
+		return termDirectoryReader{}, false
+	}
+	directory, ok := s.readTermDirectory(int(off))
+	if !ok {
+		return termDirectoryReader{}, false
+	}
+	validation := directory
+	for range directory.blockCount {
+		if _, ok := validation.next(); !ok {
+			return termDirectoryReader{}, false
+		}
+	}
+	return directory, true
+}
+
+func (s *Segment) newPhraseCursor(term string) *phraseCursor {
+	var c *phraseCursor
+	if s.dict == nil {
+		tp := s.terms[term]
+		if tp == nil {
+			return nil
+		}
+		c = &phraseCursor{tp: tp, df: tp.df()}
+	} else {
+		directory, ok := s.validatedPhraseDirectory(term)
+		if !ok {
+			return nil
+		}
+		loaded := &loadedPhraseCursor{directory: directory, dirIndex: -1, docLimit: s.N}
+		c = &loaded.cursor
+		c.loaded, c.df = loaded, directory.df
+	}
+	c.buf, c.curDocBlk, c.curPosBlk = getPhraseBuf(), -1, -1
+	return c
+}
+
+func (c *phraseCursor) atEnd() bool { return c.idx >= c.df }
+
+func (c *loadedPhraseCursor) seekDirectory(b int) {
+	for c.dirIndex < b {
+		// The entire directory was validated before the cursor was returned.
+		c.block, _ = c.directory.next()
+		c.dirIndex++
 	}
 }
 
-func (c *phraseCursor) atEnd() bool { return c.idx >= c.tp.df() }
+func (c *phraseCursor) lastDoc(b int) int64 {
+	if c.loaded == nil {
+		return c.tp.blockLastDoc[b]
+	}
+	c.loaded.seekDirectory(b)
+	return c.loaded.block.lastDoc
+}
 
-// ensureDocBlock loads only doc IDs. Positional payload stays compressed until all
-// phrase cursors reach the same document.
+func (c *phraseCursor) blockLen(b int) int {
+	return min(BlockSize, c.df-b*BlockSize)
+}
+
+// ensureDocBlock leaves positions compressed until the phrase needs them.
 func (c *phraseCursor) ensureDocBlock(b int) {
 	if b == c.curDocBlk {
 		return
 	}
-	c.blen = c.tp.fillBlockDocs(b, c.bDocs)
+	if c.loaded == nil {
+		c.blen = c.tp.fillBlockDocs(b, c.buf.docs)
+	} else {
+		c.loaded.seekDirectory(b)
+		block := &c.loaded.block
+		c.blen = decodeBlockDocs(block.docs, block.prevDoc, c.buf.docs[:c.blockLen(b)])
+	}
 	c.curDocBlk = b
 }
 
-// ensurePositionBlock loads positions for block b on first use. A cursor can skip many
-// doc blocks without ever calling this method.
-func (c *phraseCursor) ensurePositionBlock(b int) {
-	if b == c.curPosBlk {
-		return
-	}
-	c.tp.fillBlockPositions(b, c.bPos)
-	c.curPosBlk = b
-}
-
-// doc returns the current doc ord, or MaxInt64 when exhausted (sorts last).
 func (c *phraseCursor) doc() int64 {
 	if c.atEnd() {
 		return math.MaxInt64
 	}
 	c.ensureDocBlock(c.idx / BlockSize)
-	return c.bDocs[c.idx%BlockSize]
+	i := c.idx % BlockSize
+	doc := c.buf.docs[i]
+	if c.loaded != nil && (i >= c.blen || doc < 0 || doc >= c.loaded.docLimit) {
+		return math.MaxInt64
+	}
+	return doc
 }
 
-// positions returns the current doc's ascending byte positions.
 func (c *phraseCursor) positions() []int32 {
-	c.ensurePositionBlock(c.idx / BlockSize)
-	return c.bPos[c.idx%BlockSize]
+	b := c.idx / BlockSize
+	if b != c.curPosBlk {
+		if c.loaded == nil {
+			if c.tp.positions == nil {
+				return nil
+			}
+			c.tp.fillBlockPositions(b, c.buf.pos)
+		} else {
+			c.loaded.seekDirectory(b)
+			decodeBlockPositions(c.loaded.block.positions, c.buf.pos[:c.blockLen(b)])
+		}
+		c.curPosBlk = b
+	}
+	return c.buf.pos[c.idx%BlockSize]
 }
 
-// skipTo advances (forward only) to the first doc >= target, using the resident
-// blockLastDoc to pick the block so non-overlapping blocks are skipped without decoding.
+// skipTo advances to the first document at or after target. Only a block
+// that can contain target needs its document IDs decoded.
 func (c *phraseCursor) skipTo(target int64) {
-	bl := c.tp.blockLastDoc
-	b := c.idx / BlockSize
-	for b < len(bl) && bl[b] < target {
-		b++
+	initialBlock := c.idx / BlockSize
+	var blockCount int
+	if c.loaded == nil {
+		blockCount = c.tp.nblk()
+	} else {
+		blockCount = c.loaded.directory.blockCount
 	}
-	if b >= c.tp.nblk() {
-		c.idx = c.tp.df() // past the last posting → exhausted
-		return
-	}
-	c.ensureDocBlock(b)
-	lo, hi := 0, c.blen
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if c.bDocs[mid] < target {
-			lo = mid + 1
-		} else {
-			hi = mid
+	for b := initialBlock; b < blockCount; b++ {
+		if c.lastDoc(b) < target {
+			continue
+		}
+		c.ensureDocBlock(b)
+		lo, hi := 0, c.blen
+		if b == initialBlock {
+			lo = c.idx % BlockSize
+		}
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if c.buf.docs[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo < c.blen {
+			c.idx = b*BlockSize + lo
+			return
 		}
 	}
-	c.idx = b*BlockSize + lo
+	c.idx = c.df
 }
 
 // matchPhraseCursor runs the block-cursor conjunctive phrase intersection over EXACT
@@ -430,23 +516,64 @@ func (c *phraseCursor) skipTo(target int64) {
 // position adjacency. Peak memory is O(nslots × BlockSize) — one decoded block per
 // cursor — independent of corpus size, vs the fallback's whole-posting-list materialize.
 func (s *Segment) matchPhraseCursor(slots []phraseSlot) []docTf {
+	var hits []docTf
+	s.visitExactPhrase(slots, func(ord int64, tf int) {
+		hits = append(hits, docTf{ord, tf})
+	})
+	return hits
+}
+
+func exactPhraseSlots(slots []phraseSlot) bool {
+	for _, slot := range slots {
+		if slot.star {
+			return false
+		}
+	}
+	return len(slots) > 0
+}
+
+// visitExactPhrase reports hits in ordinal order without retaining a hit list.
+func (s *Segment) visitExactPhrase(slots []phraseSlot, visit func(int64, int)) {
+	if len(slots) == 0 {
+		return
+	}
+	if len(slots) == 1 && s.dict == nil {
+		if p := s.terms[slots[0].term]; p != nil {
+			for i, ord := range p.docIDs {
+				tf := 0
+				if p.positions != nil {
+					tf = len(p.positions[i])
+				}
+				visit(ord, tf)
+			}
+		}
+		return
+	}
 	cursors := make([]*phraseCursor, len(slots))
-	defer releasePhraseCursors(cursors) // recycle block buffers, incl. the early-return path
+	defer releasePhraseCursors(cursors)
 	rare := 0
 	for i, sl := range slots {
-		pl, ok := s.lookup(sl.term)
-		if !ok {
-			return nil // a slot no doc satisfies ⇒ the phrase can't occur
+		c := s.newPhraseCursor(sl.term)
+		if c == nil {
+			return
 		}
-		cursors[i] = newPhraseCursor(pl, sl.off)
-		if pl.df() < cursors[rare].tp.df() {
+		cursors[i] = c
+		if c.df < cursors[rare].df {
 			rare = i
 		}
 	}
 	rc := cursors[rare]
-	var hits []docTf
 	for !rc.atEnd() {
 		d := rc.doc()
+		if d == math.MaxInt64 {
+			rc.idx++
+			continue
+		}
+		if len(cursors) == 1 {
+			visit(d, len(rc.positions()))
+			rc.idx++
+			continue
+		}
 		present := true
 		for j, c := range cursors {
 			if j == rare {
@@ -477,12 +604,97 @@ func (s *Segment) matchPhraseCursor(slots []phraseSlot) []docTf {
 				}
 			}
 			if cnt > 0 {
-				hits = append(hits, docTf{d, cnt})
+				visit(d, cnt)
 			}
 		}
 		rc.idx++
 	}
-	return hits
+}
+
+type exactPhraseCandidate struct {
+	docLoc
+	rawFactor float64
+}
+
+type exactPhraseHeap []exactPhraseCandidate
+
+func (h exactPhraseHeap) Len() int           { return len(h) }
+func (h exactPhraseHeap) Less(i, j int) bool { return h[i].rawFactor < h[j].rawFactor }
+func (h exactPhraseHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *exactPhraseHeap) Push(item any)     { *h = append(*h, item.(exactPhraseCandidate)) }
+func (h *exactPhraseHeap) Pop() any {
+	last := len(*h) - 1
+	item := (*h)[last]
+	*h = (*h)[:last]
+	return item
+}
+
+// exactPhraseTopK counts live phrase matches and lazily retains up to k candidates.
+// The common IDF and positive clause weight can only preserve or collapse the
+// raw factor order. If IDF is zero, all retained scores tie at zero.
+type exactPhraseTopK struct {
+	k          int
+	algo       ScoreAlgo
+	avg        float64
+	segmentAvg func() float64 // lazy local average for standalone BM25 searches
+	df         int
+	hits       exactPhraseHeap
+}
+
+func (s *Segment) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, allow Membership) *exactPhraseTopK {
+	top := &exactPhraseTopK{k: min(k, int(s.N)), algo: algo, segmentAvg: s.avgDocLenOrMean}
+	top.collect(s, 0, slots, nil, allow)
+	return top
+}
+
+func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership) {
+	seg.visitExactPhrase(slots, func(ord int64, tf int) {
+		if isLive != nil && !isLive(ord) {
+			return
+		}
+		t.df++ // WHERE membership does not change the corpus statistics.
+		if !allowed(allow, ord) {
+			return
+		}
+		factor := float64(tf)
+		if t.algo == BM25 {
+			// A standalone loaded segment can need a docLen scan for the
+			// average. Defer it until the first admissible BM25 match.
+			if t.segmentAvg != nil {
+				t.avg = t.segmentAvg()
+				t.segmentAvg = nil
+			}
+			factor = bm25Factor(factor, seg.docLen[ord], t.avg)
+		}
+		item := exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor}
+		if len(t.hits) < t.k {
+			heap.Push(&t.hits, item)
+		} else if factor > t.hits[0].rawFactor {
+			t.hits[0] = item
+			heap.Fix(&t.hits, 0)
+		}
+	})
+}
+
+func (t *exactPhraseTopK) booleanResults(segments []*Segment, n int64, weight float32) []Result {
+	return t.results(segments, n, func(idf2, factor float64) float32 {
+		// Match evalBoolean's weighted contribution and addition to zero.
+		return 0 + weight*float32(idf2*factor)
+	})
+}
+
+func (t *exactPhraseTopK) results(segments []*Segment, n int64, score func(idf2, factor float64) float32) []Result {
+	if len(t.hits) == 0 {
+		return nil
+	}
+	idf2 := idfSquared(n, t.df)
+	results := make([]Result, len(t.hits))
+	for i := len(results) - 1; i >= 0; i-- {
+		hit := heap.Pop(&t.hits).(exactPhraseCandidate)
+		seg := segments[hit.si]
+		results[i] = Result{Pk: seg.pk(hit.ord), Score: score(idf2, hit.rawFactor), Include: seg.decodeInclude(hit.ord)}
+	}
+	return results
 }
 
 // idfSquared is MatrixOne's squared inverse document frequency: (log10(N/df))².

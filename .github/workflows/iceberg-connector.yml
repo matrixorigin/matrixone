@@ -40,9 +40,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            pkg/iceberg/adapter/iceberggo/go.sum
+          # PR-scoped module copies compete with the trusted SCA cache.
+          cache: false
 
       - name: Verify nested adapter module is in sync
         working-directory: pkg/iceberg/adapter/iceberggo

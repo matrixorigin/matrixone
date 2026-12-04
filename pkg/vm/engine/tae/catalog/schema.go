@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -35,6 +34,7 @@ import (
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/tidwall/pretty"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -327,6 +327,9 @@ func (s *Schema) ApplyAlterTable(req *apipb.AlterTableReq) error {
 		}
 		if s.Extra.OldName == "" {
 			s.Extra.OldName = s.Name
+		}
+		if rename.Checks != nil {
+			s.Extra.Checks = apipb.CloneExtra(&apipb.SchemaExtra{Checks: rename.Checks}).Checks
 		}
 		logutil.Infof("[Alter] rename table %s -> %s", s.Name, rename.NewName)
 		s.Name = rename.NewName

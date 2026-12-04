@@ -27,6 +27,18 @@ type legacyUnixTimestampDatetimeContextKey struct{}
 
 type legacyPowerContextKey struct{}
 
+type v42TableDumpBindingKey struct{}
+
+// WithV42TableDumpBinding selects published v4.2 coercions and overloads
+// when rebinding a stored definition for table dump verification.
+func WithV42TableDumpBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, v42TableDumpBindingKey{}, true)
+}
+
+func V42TableDumpBinding(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(v42TableDumpBindingKey{}) != nil
+}
+
 // WithLegacyPowerForTableDump selects the released POW and decimal literal
 // bindings only while verifying an expression's SQL origin in DUMP/LOAD.
 func WithLegacyPowerForTableDump(ctx context.Context) context.Context {

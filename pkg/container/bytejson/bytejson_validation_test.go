@@ -17,12 +17,10 @@ package bytejson
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/stretchr/testify/require"
 	"math"
 	"strings"
 	"testing"
-
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
-	"github.com/stretchr/testify/require"
 )
 
 // Preserve the complete original root dispatch and scalar callback from
@@ -97,7 +95,7 @@ func uvarintSizeBeforeStringPrefix(value uint64) int {
 }
 
 func isValidByteJsonContainerBeforeContainerString(value ByteJson) bool {
-	return bytejsonvalidate.Container(value.Type, value.Data, func(tp byte, data []byte) bool {
+	return ValidContainer(value.Type, value.Data, func(tp byte, data []byte) bool {
 		_, ok := byteJsonTypeRankBeforeContainerString(ByteJson{Type: TpCode(tp), Data: data})
 		return ok
 	})

@@ -215,19 +215,17 @@ func (idx *Index) SearchPhrase(slots []phraseSlot, algo ScoreAlgo, k int, filter
 	if k <= 0 || idx.globalN == 0 || len(slots) == 0 {
 		return nil
 	}
-	// A phrase can match at most globalN live docs, so cap k to it: a huge pushed LIMIT
-	// (clamped to MaxInt32 upstream) must never size the top-k beyond the live corpus.
-	if int64(k) > idx.globalN {
-		k = int(idx.globalN)
+	if exactPhraseSlots(slots) {
+		top := idx.collectExactPhraseTopK(slots, algo, k, filter)
+		// Preserve index NL scoring: round the factor and IDF separately
+		// before multiplying, as on the prefix path and in streamPhrase.
+		return top.results(idx.segments, idx.globalN, func(idf2, factor float64) float32 {
+			return float32(factor) * float32(idf2)
+		})
 	}
-	// Single pass, O(min(k, #matches)) memory (was O(matches): a matched map + a full results slice,
-	// which OOMs on a low-selectivity phrase that hits most of the corpus). A lone
-	// phrase has ONE idf² (idfSquared over its live df), and scoreTerm multiplies the
-	// per-doc factor by that constant, so idf² does not change the top-k order — rank on
-	// the idf²-free partial score in a bounded top-k, count the (filter-independent) live
-	// df alongside, and scale the k winners by idf² at the end. isLive is true for exactly
-	// one (si,ord) per pk, so counting live hits IS the distinct-live df (no dedup set).
-	tk := newBoundedTopK(k)
+
+	// Prefix slots use the materializing phrase matcher one segment at a time.
+	tk := newBoundedTopK(min(k, int(idx.globalN)))
 	df := 0
 	for si, seg := range idx.segments {
 		allow := mkAllow(seg, filter) // WHERE prefilter over this segment's ords (nil = none)
@@ -490,12 +488,42 @@ func (gs *globalStats) idfFor(seg *Segment, term string, pl *termPostings) float
 	return idfSquared(gs.n, gs.df(term))
 }
 
-// phraseDf returns the corpus-global LIVE document frequency of a phrase (the number of LIVE
-// docs matching the contiguous phrase, summed over segments), memoizing only the COUNT. Each
-// segment's matchPhrase slice is counted and immediately discarded (count-and-discard), so the
-// df scan holds at most one segment's hits at a time — never the whole corpus. Only live ords
-// are counted (mirrors the live term df above and streamPhrase's pass 1), so a dirty tail does
-// not inflate the phrase idf relative to the compacted corpus.
+// liveSinglePhraseDF uses term document frequencies for one exact slot. Dirty
+// loaded segments can count live postings from the encoded directory without
+// allocating a directory or decoding positional payloads.
+func (idx *Index) liveSinglePhraseDF(si int, seg *Segment, term string) int {
+	if seg.dict == nil {
+		if p := seg.terms[term]; p != nil {
+			return idx.liveTermDF(si, p)
+		}
+		return 0
+	}
+	if idx.liveOrd[si] == nil {
+		directory, ok := seg.validatedPhraseDirectory(term)
+		if !ok {
+			return 0
+		}
+		return directory.df
+	}
+	c := seg.newPhraseCursor(term)
+	if c == nil {
+		return 0
+	}
+	defer releasePhraseCursors([]*phraseCursor{c})
+	df := 0
+	for !c.atEnd() {
+		ord := c.doc()
+		if ord != math.MaxInt64 && idx.isLive(si, ord) {
+			df++
+		}
+		c.idx++
+	}
+	return df
+}
+
+// phraseDf memoizes the corpus-global LIVE document count for a phrase.
+// Exact slots stream through positional cursors. Prefix slots use the fallback
+// matcher one segment at a time. Both paths exclude superseded ordinals.
 func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 	gs.mu.Lock()
 	defer gs.mu.Unlock()
@@ -504,10 +532,22 @@ func (gs *globalStats) phraseDf(slots []phraseSlot) int {
 		return d
 	}
 	d := 0
+	exact := exactPhraseSlots(slots)
 	for si, seg := range gs.idx.segments {
-		for _, h := range seg.matchPhrase(slots) { // counted, then the slice is released this iteration
-			if gs.idx.isLive(si, h.ord) {
+		if exact && len(slots) == 1 {
+			d += gs.idx.liveSinglePhraseDF(si, seg, slots[0].term)
+			continue
+		}
+		count := func(ord int64, _ int) {
+			if gs.idx.isLive(si, ord) {
 				d++
+			}
+		}
+		if exact {
+			seg.visitExactPhrase(slots, count)
+		} else {
+			for _, h := range seg.matchPhrase(slots) {
+				count(h.ord, h.tf)
 			}
 		}
 	}
@@ -663,6 +703,10 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
+	if c, ok := singleExactPhrase(q); ok && c.canDeferPhraseIDF() {
+		top := idx.collectExactPhraseTopK(c.phrase, algo, k, filter)
+		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
+	}
 	gs := idx.newGlobalStats()
 	// Ranked bag-of-words high-df cutoff (fulltext2_search_df_cutoff, carried on the query):
 	// drop pure-disjunction SHOULD terms whose global df reaches the cutoff before the WAND
@@ -743,6 +787,18 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		results = append(results, r)
 	}
 	return topKResults(results, k), nil
+}
+
+func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, filter *prefilter) *exactPhraseTopK {
+	top := &exactPhraseTopK{k: min(k, int(idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
+	// Keep phrase traversal serial and share one bounded heap across all segments.
+	// resolve made exactly one ordinal live per PK, so no result dedup is needed.
+	for si, seg := range idx.segments {
+		top.collect(seg, si, slots, func(ord int64) bool {
+			return idx.isLive(si, ord)
+		}, mkAllow(seg, filter))
+	}
+	return top
 }
 
 // streamBoolean emits every LIVE, WHERE-admitted boolean match (pk, score) through sink

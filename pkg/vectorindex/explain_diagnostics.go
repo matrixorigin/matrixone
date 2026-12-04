@@ -21,6 +21,7 @@ import (
 )
 
 const ivfSearchRoundDiagnosticHeading = "__mo_ivf_search_round_v1"
+const ivfPartitionRoundDiagnosticHeading = "__mo_ivf_partition_round_v1"
 const ivfExecutionDiagnosticHeading = "__mo_ivf_execution_v1"
 
 // IvfSearchRoundDiagnostic is the bounded, execution-owned account of one
@@ -35,6 +36,7 @@ type IvfSearchRoundDiagnostic struct {
 	RowLimit     uint64
 	OutputRows   uint64
 	Exhausted    bool
+	Partitioned  bool // The round covers one CN partition of a scalar scan.
 }
 
 // EncodeIvfSearchRoundDiagnostic creates a plan-protobuf-safe diagnostic. It
@@ -46,8 +48,12 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 	if d.Exhausted {
 		exhausted = "1"
 	}
+	heading := ivfSearchRoundDiagnosticHeading
+	if d.Partitioned {
+		heading = ivfPartitionRoundDiagnosticHeading
+	}
 	return &plan.Query{Headings: []string{
-		ivfSearchRoundDiagnosticHeading,
+		heading,
 		strconv.FormatUint(d.Round, 10),
 		strconv.FormatUint(d.BucketOffset, 10),
 		strconv.FormatUint(d.BucketCount, 10),
@@ -62,7 +68,14 @@ func EncodeIvfSearchRoundDiagnostic(d IvfSearchRoundDiagnostic) *plan.Query {
 // to the ordinary background-query path instead of being partially rendered.
 func DecodeIvfSearchRoundDiagnostic(q *plan.Query) (IvfSearchRoundDiagnostic, bool) {
 	var d IvfSearchRoundDiagnostic
-	if q == nil || len(q.Headings) != 7 || q.Headings[0] != ivfSearchRoundDiagnosticHeading {
+	if q == nil || len(q.Headings) != 7 {
+		return d, false
+	}
+	switch q.Headings[0] {
+	case ivfSearchRoundDiagnosticHeading:
+	case ivfPartitionRoundDiagnosticHeading:
+		d.Partitioned = true
+	default:
 		return d, false
 	}
 	values := []*uint64{&d.Round, &d.BucketOffset, &d.BucketCount, &d.RowLimit, &d.OutputRows}
