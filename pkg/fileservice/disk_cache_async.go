@@ -129,10 +129,10 @@ type publisher struct {
 		// inJobs holds, by object, the seq of each publication being submitted to jobs or
 		// in it, in ascending order.
 		inJobs map[string][]uint64
-		// publishing counts, by object, the publications that are not removals among
-		// those of inJobs.
-		publishing map[string]int
-		seq        uint64
+		// fences holds, by object, the fences of the publications begun and not yet
+		// released.
+		fences map[string]map[*fence]struct{}
+		seq    uint64
 	}
 }
 
@@ -185,7 +185,7 @@ func (p *publisher) init(d *DiskCache) {
 	p.mu.taken = make(map[string][]*publication)
 	p.mu.waiting = make(map[queuedJob]*publication)
 	p.mu.inJobs = make(map[string][]uint64)
-	p.mu.publishing = make(map[string]int)
+	p.mu.fences = make(map[string]map[*fence]struct{})
 	p.mu.finished = make(chan struct{})
 	p.taking = make(chan struct{}, 1)
 	p.taking <- struct{}{}
@@ -284,6 +284,20 @@ func cleanupDiskCacheTempFile(file *os.File) error {
 func (p *publisher) begin() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.beginLocked()
+}
+
+// beginFenced is begin for a publication of object, with its fence.
+func (p *publisher) beginFenced(object string) (*fence, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.beginLocked() {
+		return nil, false
+	}
+	return p.fenceLocked(object), true
+}
+
+func (p *publisher) beginLocked() bool {
 	if p.mu.closed {
 		return false
 	}
@@ -322,9 +336,6 @@ func (p *publisher) submit(ctx context.Context, pub *publication) bool {
 	p.mu.seq++
 	pub.seq = p.mu.seq
 	p.mu.inJobs[pub.object] = append(p.mu.inJobs[pub.object], pub.seq)
-	if !pub.removal {
-		p.mu.publishing[pub.object]++
-	}
 	p.mu.Unlock()
 	select {
 	case p.jobs <- pub:
@@ -384,11 +395,6 @@ func (p *publisher) leftJobs(pub *publication) {
 	} else {
 		p.mu.inJobs[pub.object] = seqs
 	}
-	if !pub.removal {
-		if p.mu.publishing[pub.object]--; p.mu.publishing[pub.object] == 0 {
-			delete(p.mu.publishing, pub.object)
-		}
-	}
 	queued := p.mu.queued.Len() > 0
 	p.mu.Unlock()
 	if queued {
@@ -420,6 +426,59 @@ func (p *publisher) claim() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return !p.mu.closed
+}
+
+// fence is tripped by a delete of the object of a publication begun before it: the
+// publication is then not published, or its file is removed once published.
+// A fence with a parent is tripped also once its parent is.
+type fence struct {
+	tripped atomic.Bool
+	parent  *fence
+}
+
+func (f *fence) isTripped() bool {
+	return f.tripped.Load() || (f.parent != nil && f.parent.tripped.Load())
+}
+
+// fence returns a fence of object, which a delete of object trips until unfence.
+func (p *publisher) fence(object string) *fence {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fenceLocked(object)
+}
+
+func (p *publisher) fenceLocked(object string) *fence {
+	f := new(fence)
+	if p.mu.fences[object] == nil {
+		p.mu.fences[object] = make(map[*fence]struct{})
+	}
+	p.mu.fences[object][f] = struct{}{}
+	return f
+}
+
+func (p *publisher) unfence(object string, f *fence) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.mu.fences[object], f)
+	if len(p.mu.fences[object]) == 0 {
+		delete(p.mu.fences, object)
+	}
+}
+
+// trip trips the fences of the publications of object begun.
+func (p *publisher) trip(object string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for f := range p.mu.fences[object] {
+		f.tripped.Store(true)
+	}
+}
+
+// claimFenced is claim for a publication with fence f: f is not tripped.
+func (p *publisher) claimFenced(f *fence) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.mu.closed && !f.isTripped()
 }
 
 // start starts the workers; done is closed once all of them exit.
@@ -520,7 +579,7 @@ func (p *publisher) queue(object string, job queuedJob, remove func() error) boo
 
 // queueWithin is queue; when bounded, while publisherQueueSize removals are queued and job
 // is not, it first waits for room until ctx ends, and then queues job while a publication
-// of object is submitted or taken, and the sweep in its place otherwise.
+// of object is taken, and the sweep in its place otherwise.
 func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string, job queuedJob, remove func() error) bool {
 	publish := func(context.Context) (bool, error) { return true, remove() }
 	var start time.Time
@@ -594,12 +653,8 @@ func (p *publisher) queueWithin(ctx context.Context, bounded bool, object string
 	return true
 }
 
-// publishingLocked reports whether a publication of object is submitted to jobs, in it,
-// or taken and not done.
+// publishingLocked reports whether a publication of object is taken and not done.
 func (p *publisher) publishingLocked(object string) bool {
-	if p.mu.publishing[object] > 0 {
-		return true
-	}
 	for _, q := range p.mu.taken[object] {
 		if !q.removal {
 			return true
@@ -850,7 +905,7 @@ type fillTarget interface {
 	// within.
 	createTemp() (*os.File, error)
 	// publish makes the file written at tempPath, of size bytes, the target's file.
-	publish(ctx context.Context, tempPath string, size int64) error
+	publish(ctx context.Context, tempPath string, size int64, fc *fence) error
 	// cache returns the cache whose files the target holds, which frees room when a write
 	// of its files finds the disk full.
 	cache() *DiskCache
@@ -901,7 +956,7 @@ func (t diskFillTarget) createTemp() (*os.File, error) {
 	return t.d.createCacheTempFile(filepath.Dir(t.diskPath))
 }
 
-func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64) error {
+func (t diskFillTarget) publish(ctx context.Context, tempPath string, size int64, _ *fence) error {
 	err := t.rename(tempPath)
 	t.d.files.changed(t.diskPath)
 	if err != nil {
@@ -990,10 +1045,10 @@ func (t *wholeFillTarget) place(ctx context.Context, n int64) bool {
 	return !t.diskFillTarget.held(ctx)
 }
 
-func (t *wholeFillTarget) publish(ctx context.Context, tempPath string, size int64) error {
+func (t *wholeFillTarget) publish(ctx context.Context, tempPath string, size int64, fc *fence) error {
 	if t.download != nil {
 		t.d.wholePublications.Store(t.diskPath, wholePublication{key: t.key, download: t.download})
 		defer t.d.wholePublications.Delete(t.diskPath)
 	}
-	return t.diskFillTarget.publish(ctx, tempPath, size)
+	return t.diskFillTarget.publish(ctx, tempPath, size, fc)
 }

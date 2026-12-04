@@ -184,7 +184,10 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   whose bytes come from the caller's reader copies them into a temporary file of the disk
   cache while the copies of all writes of that cache fit its capacity. A copy that would
   pass it is emptied and dropped: the write uploads without filling the cache, and does
-  not fail. Main kept this copy in memory, without a bound.
+  not fail. Main kept this copy in memory, without a bound. The cache file a write stages
+  from its bytes, in memory or in that copy, counts as one of these copies from its first
+  byte until its publication is released, so a write from the caller's reader holds two
+  while it stages; a staged file that would pass the capacity is dropped the same way.
 
 ### Caller code never runs inside a request
 
@@ -214,7 +217,7 @@ snapshots, `load_file` and datalinks, legacy column replay.
   of a caller's reader to object storage without multipart upload, are governed by the
   stream governor. Neither takes room, connections or memory from the other.
 - **Streams have connections of their own (decision, 2026-12-02; reaffirmed
-  2026-12-03).** A file service reads its streams through a connection pool of its own,
+  2026-12-03 and 2026-12-04).** A file service reads its streams through a connection pool of its own,
   sized to the open stream limit. Only the pool is apart:
   the credentials and the rest of the client are the server's, set up once per file
   service. A stream never goes through the server, never waits for its room, and its
@@ -280,8 +283,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   objects taken before it, and the publications of them taken after it wait for it. A
   delete makes its object's files stale before it queues, so the sweep needs nothing of
   the delete. Past its bound, the queue holds for deletes at most one removal per object
-  with a publication in flight, which the publication queue and the fills bound, and the
-  sweep, however many deletes end their context. Evictions, repairs, reindexes and
+  with a publication taken by a worker, at most one per worker, and the sweep, however
+  many deletes end their context. Evictions, repairs, reindexes and
   unloads never wait for room: they come from the publisher, fills and reads, at most
   one per cache file and reason.
 - Only the publisher writes, renames or removes a published path. There are no path owners.
@@ -306,9 +309,14 @@ snapshots, `load_file` and datalinks, legacy column replay.
   waiting for the removals; it may wait for room to queue them, until its context ends.
   A delete whose context ends still has them removed, by the sweep when the queue is
   full.
-- Removing the files is cleanup: the bytes are unreadable before it runs. A publication of
-  a deleted object that lands after the delete holds bytes no read asks for, and evicts
-  like any file.
+- Removing the files is cleanup: the bytes are unreadable before it runs.
+- **A delete drops the publications begun before it (decision, 2026-12-04).** A write
+  fences its object from before its upload until it returns, and every publication fences
+  its object from its begin until it is released. A delete trips the fences of its
+  object before it makes the cached bytes unreadable. A publication whose fence is tripped
+  is not published; one published while the delete runs is not indexed (a disk-cache
+  range) or not made readable (an index-file entry), and removes its file. So no cache file of a write, fill or prefetch begun before a delete is read after
+  the delete returns, at any stage of its staging, submission or publication.
 - Eviction removes ranges. A range whose file cannot be removed is never read again and
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed
@@ -404,13 +412,24 @@ on its own streams: it has at most one.
   caps the requests of each file service made for that path, as on main, not of the
   whole query; any value from 1 up to the configured `max-conns-per-host` is the room of
   that file service's server, and a larger one is rejected.
+- **`max-conns-per-host` and `concurrency` do not cap stream connections (decision,
+  2026-12-02; reaffirmed 2026-12-03 and 2026-12-04).** They cap the room of a file
+  service's server, from the configuration or from a SQL file path's options, as above.
+  Streams read through a connection pool of their own, so the connections of a process
+  to an endpoint in use at once are at most the rooms of its file services plus the
+  open stream limit, max(256, `GOMAXPROCS` × 16), which every file service of the
+  process shares. Main capped both with one setting. The step of the stopped upgrade
+  from 4.2 (`docs/guides/upgrade-4.2-to-main.md`, "File-service configuration") states
+  the bound for deployments whose endpoint limits connections.
 - **Removals of one path are queued once.** A removal of a path already queued for the
   same reason (evict, reindex, repair, unload, delete) is not queued again; the newest
   request's work runs.
 - **A delete whose context ends past the bound queues the sweep (decision, 2026-12-03;
   replaces queuing its removals past the bound).** The sweep removes the files the delete
-  made stale; an object with a publication in flight has its own removal queued, which
-  removes that publication once it is published. The sweep also removes the
+  made stale; an object with a publication taken by a worker has its own removal queued,
+  which removes that publication once it is published. A publication of the object not yet
+  taken was dropped by the delete (see "A delete drops the publications begun before
+  it"). The sweep also removes the
   other stale files of the cache, which no read opens either. A removal of an idle or
   unlisted index-file entry whose context ends with the queue full is not queued: the
   entry stays indexed, and a later collection or load removes it.

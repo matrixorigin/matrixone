@@ -564,6 +564,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 		storageFill,
 		layout,
 		target,
+		nil,
 	); err != nil {
 		return err
 	}
@@ -741,6 +742,13 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	size := vector.size()
 	writeDiskCache := s.diskCache != nil && !vector.Policy.Any(SkipDiskCacheWrites)
 	replayDiskCache := writeDiskCache && size != nil && canReplayWriteEntries(vector.Entries)
+	// A delete of the object from here drops the write's cache file.
+	var written *fence
+	if writeDiskCache {
+		object := s.diskCache.objectKey(path.File)
+		written = s.diskCache.pub.fence(object)
+		defer s.diskCache.pub.unfence(object, written)
+	}
 	// Bytes the vector holds in memory are written as they are; others are read from it.
 	var reader io.Reader
 	var body io.ReaderAt
@@ -823,16 +831,16 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 		switch {
 		case replayDiskCache:
 			consumed := n.Load()
-			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
+			cacheErr = s.diskCache.fillFileTo(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(&replayDataReader{ctx: context.Background(), entries: vector.Entries, remaining: consumed}), nil
-			}, true, contentFill, nil)
+			}, true, contentFill, nil, nil, written)
 		case diskCacheCopy.dropped:
 		case diskCacheCopy.err != nil:
 			cacheErr = s.diskCache.observeWriteResult(diskCacheCopy.f.Name(), diskCacheCopy.err)
 		default:
-			cacheErr = s.diskCache.fillFile(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
+			cacheErr = s.diskCache.fillFileTo(ctx, vector.FilePath, func(context.Context) (io.ReadCloser, error) {
 				return io.NopCloser(io.NewSectionReader(diskCacheCopy.f, 0, diskCacheCopy.n)), nil
-			}, true, contentFill, nil)
+			}, true, contentFill, nil, nil, written)
 		}
 		if cacheErr != nil {
 			return 0, cacheErr
@@ -2119,7 +2127,7 @@ func (s *S3FS) readFullObjectToDiskCacheStreaming(
 			}
 			started <- admitted
 			return &src, nil
-		}, true, storageFill, s.prefetchedSize(file, firstNeeded(vector)), s.fillTarget(vector.Policy, vector.FilePath))
+		}, true, storageFill, s.prefetchedSize(file, firstNeeded(vector)), s.fillTarget(vector.Policy, vector.FilePath), nil)
 		setDone <- err
 	}()
 	var setErr error

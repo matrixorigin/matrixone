@@ -1440,7 +1440,7 @@ func (d *DiskCache) downloadFile(ctx context.Context, filePath string, start, en
 	src.start, src.end, src.objectEnd = start, end, &objectEnd
 	openReader := func(context.Context) (io.ReadCloser, error) { return &src, nil }
 	layout := func(context.Context) (int64, int64, error) { return end - start, 0, nil }
-	written, err = d.writeFileTo(ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, d.objectKey(filePath))
+	written, err = d.writeFileTo(ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, d.objectKey(filePath), nil)
 	if err != nil {
 		if size := objectEnd.Load(); size > start {
 			// A later run of the object ends at its size.

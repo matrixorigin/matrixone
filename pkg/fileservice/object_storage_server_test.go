@@ -2476,6 +2476,7 @@ func TestWriteCacheCopyFitsTheCacheCapacity(t *testing.T) {
 			require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Entries: []IOEntry{
 				{Size: -1, ReaderForWrite: io.MultiReader(bytes.NewReader(data), r)}}}))
 			require.LessOrEqual(t, most, int64(capacity))
+			fs.diskCache.Flush(ctx)
 			require.Zero(t, fs.diskCache.writeCopies.Load())
 			cached := &IOVector{FilePath: name, Entries: []IOEntry{{Size: int64(tc.size)}}}
 			require.NoError(t, readCache(ctx, fs.diskCache, cached))

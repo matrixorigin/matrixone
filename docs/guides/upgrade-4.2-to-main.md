@@ -231,6 +231,13 @@ before starting the new version:
 - `concurrency` and `max-conns-per-host` set from 1 to 7: change them to 0 (the
   default) or to 8 or more. The new version rejects 1 to 7 and the file service does
   not start. Other values start as before.
+- `concurrency` and `max-conns-per-host` no longer cap the connections of streams
+  (LOAD and external tables, backup, dump, export and other entries read as a stream),
+  in the configuration or in a SQL file path's options. Streams use a connection pool
+  of their own: a process has at most the room of each file service plus
+  max(256, `GOMAXPROCS` × 16) stream connections to an endpoint in use at once. If the
+  endpoint or a proxy in front of it limits connections per client, raise that limit
+  by the stream bound before starting the new version.
 - `fix-missing`: the setting is removed. A `fix-missing` key is ignored, and the
   `-fs-fix-missing` flag and `MO_FS_FIX_MISSING` no longer exist. Lost objects are
   recovered from the backup.

@@ -835,7 +835,7 @@ func TestDiskCacheBadWrite(t *testing.T) {
 			// bad reader
 			return nil, io.ErrUnexpectedEOF
 		},
-		false, notWholeFill, nil, diskFillTarget{d: cache, diskPath: filepath.Join(dir, "foo")}, "foo",
+		false, notWholeFill, nil, diskFillTarget{d: cache, diskPath: filepath.Join(dir, "foo")}, "foo", nil,
 	)
 	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	if written {

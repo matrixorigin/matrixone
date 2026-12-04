@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -538,6 +540,8 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 				return claimed
 			},
 			diskFillTarget{d: cache, diskPath: diskPath},
+			new(fence),
+			cache.objectKey("object"),
 		)
 		cleanupErr := cleanupTemp()
 		releaseReservation()
@@ -1705,4 +1709,336 @@ func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
 	p.flush(ctx)
 	require.LessOrEqual(t, queued, publisherQueueSize+1,
 		"without publications of these entries, canceled deletes must share one sweep")
+}
+
+func newWriteCacheFS(t *testing.T, capacity int64) *S3FS {
+	t.Helper()
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "write-cache", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo(toml.ByteSize(capacity))}, nil, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, fs.diskCache)
+	<-fs.diskCache.load.done
+	t.Cleanup(func() { fs.Close(ctx) })
+	return fs
+}
+
+func writeInMemory(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: int64(len(data)), Data: data}}})
+}
+
+func writeStream(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: int64(len(data)), ReaderForWrite: bytes.NewReader(data)}}})
+}
+
+func readSkippingMemory(ctx context.Context, fs *S3FS, path string, size int64) ([]byte, error) {
+	v := &IOVector{FilePath: path, Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 0, Size: size}}}
+	if err := fs.Read(ctx, v); err != nil {
+		return nil, err
+	}
+	defer v.Release()
+	return bytes.Clone(v.Entries[0].Data), nil
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timeout waiting for %s", what)
+	}
+}
+
+// cacheTempBytes sums the sizes of the cache temporary files under dir.
+func cacheTempBytes(dir string) (n int64) {
+	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() && strings.HasSuffix(p, cacheFileTempSuffix) {
+			if info, err := e.Info(); err == nil {
+				n += info.Size()
+			}
+		}
+		return nil
+	})
+	return
+}
+
+// A delete of an object while a write stages its cache file leaves no cache file of the
+// object and no readable bytes.
+func TestDeleteDropsAWriteStagedBeforeIt(t *testing.T) {
+	for _, stall := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stall=%v", stall), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			old := bytes.Repeat([]byte("O"), 4096)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var gated atomic.Bool
+			if stall {
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
+					if gated.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "x", old) }()
+			if stall {
+				waitClosed(t, entered, "staging")
+			} else {
+				require.NoError(t, <-done)
+				fs.diskCache.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "x"))
+			if !stall {
+				fs.diskCache.Flush(ctx)
+			}
+			if stall {
+				close(release)
+				require.NoError(t, <-done)
+			}
+			fs.diskCache.Flush(ctx)
+			files := fs.diskCache.objectFiles("x")
+			_, err := readSkippingMemory(ctx, fs, "x", int64(len(old)))
+			require.Empty(t, files, "a cache file of the deleted object exists after the publication finished")
+			require.Error(t, err, "a read after the committed delete was served the deleted bytes")
+		})
+	}
+}
+
+// A write staged before a delete, released after the object is written again, leaves the
+// new bytes readable.
+func TestRewriteAfterDeleteReadsTheNewBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stall   bool
+		newSize int
+		// holdNew holds the new write's publication in the publisher until the stale
+		// staging is submitted, and publishes it first.
+		holdNew bool
+	}{
+		{name: "control_same_size", newSize: 4096},
+		{name: "control_other_size", newSize: 8192},
+		{name: "stale_same_size_new_published", stall: true, newSize: 4096},
+		{name: "stale_other_size", stall: true, newSize: 8192},
+		{name: "stale_same_size_new_queued", stall: true, newSize: 4096, holdNew: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			old := bytes.Repeat([]byte("O"), 4096)
+			fresh := bytes.Repeat([]byte("N"), tc.newSize)
+			stagingIn, stagingGo := make(chan struct{}), make(chan struct{})
+			var staged atomic.Bool
+			pubIn := make(chan int, 4)
+			pubGo := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			pubOut := make(chan struct{}, 4)
+			var holding atomic.Bool
+			var pubs atomic.Int32
+			if tc.stall {
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
+					if staged.CompareAndSwap(false, true) {
+						close(stagingIn)
+						<-stagingGo
+					}
+				}
+			}
+			fs.diskCache.hooks.beforeFilePublication = func() {
+				if !holding.Load() {
+					return
+				}
+				i := int(pubs.Add(1)) - 1
+				if i < 2 {
+					pubIn <- i
+					<-pubGo[i]
+				}
+			}
+			fs.diskCache.hooks.afterFilePublication = func() {
+				if holding.Load() {
+					pubOut <- struct{}{}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "x", old) }()
+			if tc.stall {
+				waitClosed(t, stagingIn, "staging")
+			} else {
+				require.NoError(t, <-done)
+				fs.diskCache.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "x"))
+			if !tc.stall {
+				fs.diskCache.Flush(ctx)
+			}
+			holding.Store(tc.holdNew)
+			require.NoError(t, writeInMemory(ctx, fs, "x", fresh))
+			if tc.holdNew {
+				// The new write's publication is held before it renames.
+				select {
+				case i := <-pubIn:
+					require.Equal(t, 0, i)
+				case <-time.After(10 * time.Second):
+					t.Fatal("new publication did not reach the publisher")
+				}
+			} else if !tc.stall {
+				fs.diskCache.Flush(ctx)
+			} else {
+				// Flush would wait for the stalled staging; wait for the new file instead.
+				require.Eventually(t, func() bool { return len(fs.diskCache.objectFiles("x")) == 1 }, 10*time.Second, time.Millisecond)
+			}
+			if tc.stall {
+				close(stagingGo)
+				require.NoError(t, <-done)
+			}
+			if tc.holdNew {
+				select {
+				case i := <-pubIn:
+					require.Equal(t, 1, i)
+				case <-time.After(3 * time.Second):
+					t.Log("stale publication not submitted")
+				}
+				close(pubGo[0])
+				waitClosed(t, closedOnReceive(pubOut), "new publication")
+				close(pubGo[1])
+			}
+			fs.diskCache.Flush(ctx)
+			got, err := readSkippingMemory(ctx, fs, "x", int64(len(fresh)))
+			require.NoError(t, err)
+			require.Equal(t, fresh, got, "read after delete+rewrite returned stale bytes")
+			// A read of the first bytes of the new object.
+			head, err := readSkippingMemory(ctx, fs, "x", 4096)
+			require.NoError(t, err)
+			require.Equal(t, fresh[:4096], head, "read of a prefix after delete+rewrite returned stale bytes")
+		})
+	}
+}
+
+func closedOnReceive(c chan struct{}) <-chan struct{} {
+	out := make(chan struct{})
+	go func() { <-c; close(out) }()
+	return out
+}
+
+// The cache files writes stage while the publisher is busy fit the write copies: the
+// capacity of the disk cache.
+func TestWriteStagingFitsTheWriteCopies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		writes int
+		stream bool
+	}{
+		{name: "control_fits", writes: 2, stream: true},
+		{name: "stream", writes: 32, stream: true},
+		{name: "replay", writes: 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const capacity = 1 << 20
+			const size = 256 << 10
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, capacity)
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			fs.diskCache.hooks.beforeFilePublication = func() { <-release }
+			var wg sync.WaitGroup
+			for i := 0; i < tc.writes; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					data := bytes.Repeat([]byte{byte(i)}, size)
+					if tc.stream {
+						_ = writeStream(ctx, fs, fmt.Sprintf("w%d", i), data)
+					} else {
+						_ = writeInMemory(ctx, fs, fmt.Sprintf("w%d", i), data)
+					}
+				}(i)
+			}
+			wg.Wait()
+			staged := cacheTempBytes(fs.diskCache.path)
+			unblock()
+			fs.diskCache.Flush(ctx)
+			require.LessOrEqual(t, staged, int64(capacity), "staged cache bytes exceed the upload-copy byte budget")
+		})
+	}
+}
+
+// Deletes whose context ends with the removal queue full queue the sweep, not a removal of
+// their own, for an object whose publication is submitted and not taken.
+func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		publishing bool
+	}{
+		{name: "control_not_publishing"},
+		{name: "publishing_submitters", publishing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const extra = 64
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			d := fs.diskCache
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			var inHook atomic.Int32
+			d.hooks.beforeFilePublication = func() { inHook.Add(1); <-release }
+			data := []byte("d")
+			// Stall every worker.
+			for i := 0; i < publisherWorkers; i++ {
+				require.NoError(t, writeInMemory(ctx, fs, fmt.Sprintf("busy%d", i), data))
+			}
+			require.Eventually(t, func() bool { return inHook.Load() == publisherWorkers }, 10*time.Second, time.Millisecond)
+			// Fill the channel.
+			for i := 0; i < publisherQueueSize; i++ {
+				require.NoError(t, writeInMemory(ctx, fs, fmt.Sprintf("q%d", i), data))
+			}
+			require.Equal(t, publisherQueueSize, len(d.pub.jobs))
+			// Submitters not admitted to the channel.
+			var writers sync.WaitGroup
+			if tc.publishing {
+				for i := 0; i < extra; i++ {
+					writers.Add(1)
+					go func(i int) {
+						defer writers.Done()
+						_ = writeInMemory(ctx, fs, fmt.Sprintf("p%d", i), data)
+					}(i)
+				}
+				require.Eventually(t, func() bool {
+					d.pub.mu.Lock()
+					defer d.pub.mu.Unlock()
+					n := 0
+					for i := 0; i < extra; i++ {
+						n += len(d.pub.mu.inJobs[d.objectKey(fmt.Sprintf("p%d", i))])
+					}
+					return n == extra
+				}, 10*time.Second, time.Millisecond)
+			}
+			// Fill the removal queue.
+			for i := 0; i < publisherQueueSize; i++ {
+				require.NoError(t, fs.Delete(ctx, fmt.Sprintf("r%d", i)))
+			}
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			require.Equal(t, publisherQueueSize, queued())
+			// Deletes whose context ends while the queue is full.
+			for i := 0; i < extra; i++ {
+				name := fmt.Sprintf("p%d", i)
+				if !tc.publishing {
+					name = fmt.Sprintf("n%d", i)
+				}
+				dctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				_ = fs.Delete(dctx, name)
+				cancel()
+			}
+			n := queued()
+			unblock()
+			writers.Wait()
+			d.Flush(ctx)
+			require.LessOrEqual(t, n, publisherQueueSize+1, "queued removals exceed the bound")
+		})
+	}
 }

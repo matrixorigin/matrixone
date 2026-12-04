@@ -901,7 +901,7 @@ func (d *DiskCache) Update(
 func (d *DiskCache) writeEntry(ctx context.Context, key, diskPath string, entry IOEntry, async bool) error {
 	_, err := d.writeFileTo(ctx, diskPath, func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(entry.Data)), nil
-	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, key)
+	}, async, notWholeFill, nil, diskFillTarget{d: d, diskPath: diskPath}, key, nil)
 	if err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
@@ -1002,6 +1002,7 @@ func (d *DiskCache) writeFileTo(
 	objectSize objectLayout,
 	target fillTarget,
 	object string,
+	parent *fence,
 ) (written bool, err error) {
 	callerCtx := ctx
 	defer func() {
@@ -1018,10 +1019,16 @@ func (d *DiskCache) writeFileTo(
 		return false, nil
 	}
 	pub := &target.cache().pub
-	if !pub.begin() {
+	fenceKey := object
+	if t, ok := target.(indexFillTarget); ok {
+		fenceKey = t.dir
+	}
+	fc, ok := pub.beginFenced(fenceKey)
+	if !ok {
 		return false, nil
 	}
-	w := fileWrite{pub: pub}
+	fc.parent = parent
+	w := fileWrite{pub: pub, fence: fc, fenceKey: fenceKey}
 	defer func() { d.endFileWrite(diskPath, &w, &err) }()
 	// The size of a whole object the disk cache knows is its end before it registers; one
 	// its layout learns, after.
@@ -1081,10 +1088,18 @@ func (d *DiskCache) writeFileTo(
 		d.startDownload(own, download)
 		w.finish = func() { d.finishDownload(download, own) }
 		own.started(download)
-		dst = downloadProgressWriter{w: f, download: download}
+		var to io.Writer = f
+		if fill == contentFill {
+			w.staged = &stagedCopy{d: d, w: f}
+			to = w.staged
+		}
+		dst = downloadProgressWriter{w: to, download: download}
 	}
 
 	n, err := d.copyFrom(ctx, openReader, f, dst, download, whole, splitAt, sized)
+	if errors.Is(err, errStagingFull) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
@@ -1104,17 +1119,25 @@ func (d *DiskCache) writeFileTo(
 	if t, ok := target.(indexFillTarget); ok {
 		object = t.dir
 	}
+	if fc.isTripped() {
+		if _, ok := target.(*wholeFillTarget); ok {
+			d.prefetched.forget(object)
+		}
+		return false, nil
+	}
 
-	finish := w.finish
+	finish, staged := w.finish, w.staged
 	job := &publication{
 		diskPath: diskPath,
 		object:   object,
 		publish: func(ctx context.Context) (bool, error) {
-			err := d.finalizeFileTo(ctx, diskPath, f, pub.claim, target)
+			err := d.finalizeFileTo(ctx, diskPath, f, func() bool { return pub.claimFenced(fc) }, target, fc, object)
 			return err == nil, err
 		},
 		release: func() error {
 			err := cleanupDiskCacheTempFile(f)
+			staged.release()
+			pub.unfence(fenceKey, fc)
 			if finish != nil {
 				finish()
 			}
@@ -1217,8 +1240,13 @@ func sourceStopped(err error) bool {
 // fileWrite is what a write of a cache file holds until it hands the file to its
 // publisher.
 type fileWrite struct {
-	pub  *publisher // the publisher the write began a publication of
-	file *os.File
+	pub *publisher // the publisher the write began a publication of
+	// fence is the fence of the publication, of the object fenceKey.
+	fence    *fence
+	fenceKey string
+	// staged charges the bytes of file to the write copies of the disk cache.
+	staged *stagedCopy
+	file   *os.File
 	// finish ends the download of the file, once the file is published or dropped.
 	finish func()
 }
@@ -1228,6 +1256,10 @@ func (d *DiskCache) endFileWrite(diskPath string, w *fileWrite, err *error) {
 	if w.file != nil {
 		d.mergeWriteCleanupError(diskPath, err, cleanupDiskCacheTempFile(w.file))
 	}
+	w.staged.release()
+	if w.fence != nil {
+		w.pub.unfence(w.fenceKey, w.fence)
+	}
 	if w.finish != nil {
 		w.finish()
 	}
@@ -1235,6 +1267,41 @@ func (d *DiskCache) endFileWrite(diskPath string, w *fileWrite, err *error) {
 		w.pub.end()
 	}
 }
+
+// stagedCopy writes the bytes of a write into a cache file, charging them to the write
+// copies of d; a write that would take them past the capacity of d fails with
+// errStagingFull.
+type stagedCopy struct {
+	d *DiskCache
+	w io.Writer
+	n int64
+}
+
+func (c *stagedCopy) Write(p []byte) (int, error) {
+	if c.d.writeCopies.Add(int64(len(p))) > c.d.capacityFunc() {
+		c.d.writeCopies.Add(-int64(len(p)))
+		return 0, errStagingFull
+	}
+	n, err := c.w.Write(p)
+	c.n += int64(len(p))
+	return n, err
+}
+
+// release frees the bytes c charged.
+func (c *stagedCopy) release() {
+	if c == nil {
+		return
+	}
+	c.d.writeCopies.Add(-c.n)
+	c.n = 0
+}
+
+// errStagingFull drops the cache file of a write whose bytes do not fit the write copies.
+var errStagingFull error = stagingFullError{}
+
+type stagingFullError struct{}
+
+func (stagingFullError) Error() string { return "disk cache write copies full" }
 
 // finalizeFileTo makes f durable, makes room for it and publishes it into target once
 // claimPublication holds.
@@ -1244,6 +1311,8 @@ func (d *DiskCache) finalizeFileTo(
 	f *os.File,
 	claimPublication func() bool,
 	target fillTarget,
+	fc *fence,
+	object string,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1275,8 +1344,25 @@ func (d *DiskCache) finalizeFileTo(
 		return context.Canceled
 	}
 	runHook(d.hooks.afterPublicationClaim)
-	if err := target.publish(ctx, tempPath, size); err != nil {
+	// A range file is indexed only while fc is not tripped; one published once it is, is
+	// removed.
+	var rangePath string
+	switch t := target.(type) {
+	case diskFillTarget:
+		rangePath = t.diskPath
+	case *wholeFillTarget:
+		rangePath = t.diskPath
+	}
+	if rangePath != "" {
+		d.ranges.fence(rangePath, fc)
+		defer d.ranges.unfence(rangePath)
+	}
+	if err := target.publish(ctx, tempPath, size, fc); err != nil {
 		return err
+	}
+	if rangePath != "" && fc.isTripped() {
+		_ = d.removeRange(rangePath, object)
+		return context.Canceled
 	}
 	runHook(d.hooks.afterFilePublication)
 
@@ -1454,7 +1540,7 @@ func (d *DiskCache) fillFile(
 	fill wholeFill,
 	objectSize objectLayout,
 ) error {
-	return d.fillFileTo(ctx, filePath, openReader, async, fill, objectSize, nil)
+	return d.fillFileTo(ctx, filePath, openReader, async, fill, objectSize, nil, nil)
 }
 
 // fillFileTo fills the file of the object at filePath and has it published into target,
@@ -1467,6 +1553,7 @@ func (d *DiskCache) fillFileTo(
 	fill wholeFill,
 	objectSize objectLayout,
 	target fillTarget,
+	parent *fence,
 ) error {
 	path, err := ParsePath(filePath)
 	if err != nil {
@@ -1480,7 +1567,7 @@ func (d *DiskCache) fillFileTo(
 		defer d.wholeFills.Add(-1)
 	}
 	// The publisher observes the result of a publication.
-	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, diskPath); err != nil {
+	if _, err = d.writeFileTo(ctx, diskPath, openReader, async, fill, objectSize, target, diskPath, parent); err != nil {
 		return d.observeWriteResult(diskPath, err)
 	}
 	return nil
@@ -1509,17 +1596,17 @@ func (d *DiskCache) DeletePaths(
 	return nil
 }
 
-// clearPath stops the fills of the object at path without waiting for them, forgets its
-// prefetched size and makes its cached ranges stale, so no read opens them. It returns the
-// object's key and the removal of its ranges, for the publisher.
+// clearPath stops the fills of the object at path without waiting for them, trips the
+// fences of its publications begun, forgets its prefetched size and makes its cached
+// ranges stale, so no read opens them. It returns the object's key and the removal of its
+// ranges, for the publisher.
 func (d *DiskCache) clearPath(path string) (string, func() error) {
 	key := d.objectKey(path)
 	d.loadDeletes.deleted(key)
+	d.pub.trip(key)
 	d.stopFills(key)
 	d.prefetched.forget(key)
-	for _, r := range d.ranges.of(key) {
-		d.ranges.retire(r.diskPath, key)
-	}
+	d.ranges.retireAll(key)
 	return key, func() error { return d.removeRanges(key) }
 }
 
@@ -1633,6 +1720,9 @@ type cachedRanges struct {
 	mu       sync.Mutex        // held by add and remove
 	byObject sync.Map          // object key -> *rangeSnapshot
 	objectOf map[string]string // diskPath -> object key, under mu
+	// fenced holds, by diskPath, the fence of the publication indexing it, under mu: a
+	// file whose fence is tripped is not indexed and is stale.
+	fenced map[string]*fence
 	// stale holds, by diskPath, the object keys of the range files that could not be
 	// removed: they stay in the cache for their bytes and are not indexed or read.
 	stale sync.Map
@@ -1820,6 +1910,10 @@ func (c *cachedRanges) add(root, diskPath string) {
 	if _, ok := c.objectOf[diskPath]; ok {
 		return
 	}
+	if f := c.fenced[diskPath]; f != nil && f.tripped.Load() {
+		c.stale.Store(diskPath, key)
+		return
+	}
 	if _, ok := c.stale.Load(diskPath); ok {
 		return
 	}
@@ -1842,6 +1936,57 @@ func (c *cachedRanges) objectOfFile(diskPath string) string {
 		return key.(string)
 	}
 	return diskPath
+}
+
+// fence has the file at diskPath indexed only while f is not tripped, until unfence.
+func (c *cachedRanges) fence(diskPath string, f *fence) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fenced == nil {
+		c.fenced = make(map[string]*fence)
+	}
+	c.fenced[diskPath] = f
+}
+
+func (c *cachedRanges) unfence(diskPath string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.fenced, diskPath)
+}
+
+// unstale makes the file at diskPath no longer stale, unless f is tripped; it reports
+// whether it did.
+func (c *cachedRanges) unstale(diskPath string, f *fence) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f != nil && f.isTripped() {
+		return false
+	}
+	c.stale.Delete(diskPath)
+	return true
+}
+
+// markStale makes the file at diskPath of the object with key stale, at once with unstale.
+func (c *cachedRanges) markStale(diskPath, key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.stale.Store(diskPath, key)
+}
+
+// retireAll makes every range file of the object with key stale, at once with the
+// indexing of its files.
+func (c *cachedRanges) retireAll(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.snapshot(key)
+	if s == nil {
+		return
+	}
+	for _, r := range s.ranges {
+		c.stale.Store(r.diskPath, key)
+		delete(c.objectOf, r.diskPath)
+	}
+	c.byObject.Delete(key)
 }
 
 // retire makes the range file at diskPath of the object with key stale until it is

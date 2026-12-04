@@ -3237,3 +3237,37 @@ func TestOversizedIndexObjectEvictsNoOtherEntry(t *testing.T) {
 		})
 	}
 }
+
+// An index-object fill claimed for publication when a delete of the object runs publishes
+// no entry a read finds after the delete returns.
+func TestDeleteDropsAClaimedIndexObjectPublication(t *testing.T) {
+	for _, del := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete=%v", del), func(t *testing.T) {
+			fs, _, _ := newIndexObjectFS(t, true)
+			ctx := context.Background()
+			claimed, release := make(chan struct{}), make(chan struct{})
+			published := make(chan bool, 1)
+			var once sync.Once
+			fs.diskCache.hooks.afterPublicationClaim = func() {
+				once.Do(func() {
+					close(claimed)
+					<-release
+				})
+			}
+			fs.diskCache.hooks.afterFilePublication = func() {
+				_, cached := fs.indexObjectCached("object")
+				published <- cached
+			}
+			require.NoError(t, fs.PrefetchFile(WithFileServicePolicy(ctx, IndexFileObject), "object"))
+			<-claimed
+			if del {
+				require.NoError(t, fs.Delete(ctx, "object"))
+			}
+			close(release)
+			require.Equal(t, !del, <-published)
+			flushPublishers(fs)
+			_, cached := fs.indexObjectCached("object")
+			require.Equal(t, !del, cached)
+		})
+	}
+}
