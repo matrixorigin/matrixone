@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"strings"
+
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -112,6 +114,13 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 		}
 		if newSum != nil {
 			node.AggList = append(node.AggList, newSum)
+			// EXPLAIN names aggregate outputs by the call that bound them.
+			avgName := builder.nameByColRef[[2]int32{aggTag, int32(i)}]
+			sumName := "sum(" + arg.GetCol().Name + ")"
+			if len(avgName) > 3 && strings.EqualFold(avgName[:3], "avg") {
+				sumName = "sum" + avgName[3:]
+			}
+			builder.nameByColRef[[2]int32{aggTag, int32(sum)}] = sumName
 		}
 		remap[[2]int32{aggTag, int32(i)}] = avg
 	}

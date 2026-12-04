@@ -118,3 +118,22 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		})
 	}
 }
+
+// TestSplitAvgAggregatesNamesSums checks that EXPLAIN can name the SUM a
+// finalizer reads, both a written one and one the rewrite added.
+func TestSplitAvgAggregatesNamesSums(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t,
+		`select sum(l_quantity), avg(l_quantity), avg(l_discount), count(*) from lineitem`)
+	require.NoError(t, err)
+	var names []string
+	query := p.GetQuery()
+	for nodeID := range cteReachablePlanNodes(query) {
+		for _, expr := range query.Nodes[nodeID].ProjectList {
+			if f := expr.GetF(); f != nil && f.Func.ObjName == "_avg_from_sum" {
+				names = append(names, f.Args[0].GetCol().GetName())
+			}
+		}
+	}
+	sort.Strings(names)
+	require.Equal(t, []string{"sum(lineitem.l_discount)", "sum(lineitem.l_quantity)"}, names)
+}
