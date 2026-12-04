@@ -60,7 +60,11 @@ def live_environment(source):
         ["name=cs", "is-minio=true", *(f"{key}={value}" for key, value in values)]
     )
     env["TEST_S3FS_CS"] = fixture.getvalue().removesuffix("\n")
-    env["MO_CI_S3_PREFIX"] = f"ci-ut/{run_id}-{attempt}/postcommit"
+    slot = source.get("S3_POST_COMMIT_CANARY_SLOT", "")
+    if slot and not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,31}", slot):
+        raise ValueError("Invalid S3 canary slot")
+    suffix = f"/{slot}" if slot else ""
+    env["MO_CI_S3_PREFIX"] = f"ci-ut/{run_id}-{attempt}/postcommit{suffix}"
     return env
 
 

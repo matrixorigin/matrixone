@@ -1,0 +1,105 @@
+name: S3 Post-Commit canary worker
+
+on:
+  workflow_call:
+    inputs:
+      target-sha:
+        required: true
+        type: string
+      slot:
+        required: true
+        type: string
+      expect-cache-hit:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  s3:
+    name: Shanghai live S3 · ${{ inputs.slot }}
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll' && github.run_attempt == '1'
+    runs-on: amd64-mo-shanghai-ut-safe
+    environment: ci
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
+      CGO_ENABLED: '1'
+    steps:
+      - name: Verify Shanghai runner isolation
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == amd64-mo-shanghai-ut-safe-*-runner-* && "$(uname -m)" == x86_64 ]]
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Unexpected privileged mount on Shanghai runner: $path"
+              exit 1
+            fi
+          done
+      - name: Checkout the canary workflow helpers only
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ github.sha }}
+          path: canary-controls
+          sparse-checkout: |
+            /.github/ci/s3_post_commit.py
+            /.github/actions/s3-native/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Checkout the exact official revision for this canary
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ inputs.target-sha }}
+          path: source
+          persist-credentials: false
+      - name: Verify the source revision under test
+        working-directory: source
+        env:
+          TARGET_SHA: ${{ inputs.target-sha }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_SHA" =~ ^[a-f0-9]{40}$ && "$(git rev-parse HEAD)" == "$TARGET_SHA" ]]
+          echo "Source revision under test: $TARGET_SHA"
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        timeout-minutes: 10
+        with:
+          go-version-file: source/go.mod
+          cache: true
+          cache-dependency-path: source/go.sum
+      - name: Set up CMake
+        uses: matrixorigin/CI/actions/setup-cmake@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+      - name: Restore or build native dependencies
+        id: native
+        uses: ./canary-controls/.github/actions/s3-native
+        timeout-minutes: 25
+        with:
+          source-directory: source
+          cache-namespace: ${{ format('canary-{0}', github.run_id) }}
+          expect-cache-hit: ${{ inputs.expect-cache-hit && 'true' || 'false' }}
+      - name: Compile only the fileservice tests
+        timeout-minutes: 15
+        working-directory: source
+        env:
+          NATIVE_FINGERPRINT: ${{ steps.native.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          [[ "$NATIVE_FINGERPRINT" =~ ^[a-f0-9]{64}$ ]]
+          export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include -DMO_S3_NATIVE_${NATIVE_FINGERPRINT}=1"
+          export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
+      - name: "Live S3: object operations, streaming upload, prefix tree"
+        timeout-minutes: 6
+        env:
+          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          IDC_REGION: ${{ secrets.S3REGION }}
+          IDC_BUCKET: ${{ secrets.S3BUCKET }}
+          IDC_KEY: ${{ secrets.S3APIKEY }}
+          IDC_SECRET: ${{ secrets.S3APISECRET }}
+          S3_POST_COMMIT_CANARY_SLOT: ${{ inputs.slot }}
+        working-directory: source
+        run: python3 "$GITHUB_WORKSPACE/canary-controls/.github/ci/s3_post_commit.py" "$RUNNER_TEMP/s3-post-commit-fileservice.test"
