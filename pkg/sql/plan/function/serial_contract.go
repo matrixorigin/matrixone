@@ -116,7 +116,7 @@ func serialTypePayloadSizeBound(typ types.Type) (uint64, bool) {
 		format, _ := typ.Oid.BlockScaledFormat()
 		dimension := declaredOr(types.MaxArrayDimension)
 		return uint64(types.BlockScaledCellSize(format, int(dimension))), true
-	case types.T_json, types.T_blob, types.T_text, types.T_geometry, types.T_datalink:
+	case types.T_json, types.T_blob, types.T_text, types.T_geometry, types.T_geometry32, types.T_datalink:
 		bound := int64(types.MaxBlobLen)
 		if declared > bound {
 			bound = declared
@@ -169,7 +169,7 @@ func SerialEncodedValueSizeBound(
 	switch v.GetType().Oid {
 	case types.T_json, types.T_char, types.T_varchar,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_text,
-		types.T_geometry,
+		types.T_geometry, types.T_geometry32,
 		types.T_array_float32, types.T_array_float64,
 		types.T_array_bf16, types.T_array_float16,
 		types.T_array_int8, types.T_array_uint8,

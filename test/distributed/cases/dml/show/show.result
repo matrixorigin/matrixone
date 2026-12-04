@@ -242,6 +242,7 @@ set autocommit = 1;
 show variables like 'autocommit';
 ➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
 autocommit  ¦  on
+drop view v1;
 drop table if exists t1;
 create table t1(c1 int primary key auto_increment,c2 tinyint not null default 4,c3 smallint,c4 bigint,c5 tinyint unsigned,c6 smallint unsigned,c7 int unsigned,c8 bigint unsigned,c9 float,c10 double,c11 date,c12 datetime,c13 timestamp on update current_timestamp,c14 char,c15 varchar default 'q',c16 json,c17 decimal(38,0),c18 text,c19 blob,c20 uuid);
 show create table t1;
@@ -277,6 +278,7 @@ use mo_catalog;
 show tables;
 ➤ Tables_in_mo_catalog[12,-1,0]  𝄀
 mo_account  𝄀
+mo_branch_fork_keys  𝄀
 mo_branch_metadata  𝄀
 mo_cache  𝄀
 mo_ccpr_dbs  𝄀
@@ -340,7 +342,7 @@ mo_view_dependencies  𝄀
 mo_view_refresh
 show table_number from mo_catalog;
 ➤ Number of tables in mo_catalog[-5,64,0]  𝄀
-62
+63
 show column_number from mo_database;
 ➤ Number of columns in mo_database[-5,64,0]  𝄀
 9

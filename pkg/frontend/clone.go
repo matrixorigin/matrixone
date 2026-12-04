@@ -2048,8 +2048,13 @@ func updateBranchMetaTable(
 		// Restore does not publish branch metadata.
 		return nil
 	}
+	if len(receipts) == 0 {
+		return nil
+	}
+	cloneTxnOp := bh.(*backExec).backSes.GetTxnHandler().GetTxn()
+	destinations := make([]*plan.TableDef, 0, len(receipts))
 	prefix := fmt.Sprintf(insertIntoBranchMetadataSql, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
-	return execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
+	err := execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
 		resolved, err := resolveBranchCloneSource(ctx, ses, bh,
 			branchCloneSource{receipt.srcAccount, receipt.srcDb, receipt.srcTbl, receipt.snapshot})
 		if err != nil {
@@ -2058,7 +2063,6 @@ func updateBranchMetaTable(
 		receipt.srcAccount, receipt.srcDb, receipt.srcTbl = resolved.source.account, resolved.source.database, resolved.source.table
 		dstCtx := defines.AttachAccountId(ctx, receipt.toAccount)
 		// The background owner can resolve the uncommitted target definition.
-		cloneTxnOp := bh.(*backExec).backSes.GetTxnHandler().GetTxn()
 		dstDB, err := ses.proc.GetSessionInfo().StorageEngine.Database(dstCtx, receipt.dstDb, cloneTxnOp)
 		if err != nil {
 			return "", err
@@ -2071,10 +2075,22 @@ func updateBranchMetaTable(
 			receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
 		}
 		receipt.srcTableID = resolved.def.TblId
-		receipt.dstTableID = dstRel.GetTableDef(dstCtx).TblId
+		destination := dstRel.GetTableDef(dstCtx)
+		receipt.dstTableID = destination.TblId
+		destinations = append(destinations, destination)
 		return fmt.Sprintf("(%d, %d, %d, %d, '%s', false)", receipt.dstTableID,
 			receipt.snapshotTS, receipt.srcTableID, receipt.toAccount, level), nil
 	})
+	if err != nil {
+		return err
+	}
+	// Keep the catalog batches and fork evidence in the same clone transaction.
+	for i, receipt := range receipts {
+		if err := captureDataBranchForkKeys(ctx, ses, bh, receipt, cloneTxnOp, destinations[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Routine publication must share RENAME USER's pessimistic-RC creator exclusion.
