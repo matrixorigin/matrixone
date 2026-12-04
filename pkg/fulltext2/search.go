@@ -325,18 +325,22 @@ func sortedIndexInt64(a []int64, v int64) int {
 }
 
 // phraseCursor walks exact postings in document order. Loaded terms keep one
-// directory entry and one decoded block of each payload. Skipped blocks need
-// only their directory entry.
+// directory entry, one decoded doc-ID block and one decoded position list.
 type phraseCursor struct {
-	tp        *termPostings
-	loaded    *loadedPhraseCursor
-	df        int
-	idx       int
-	curDocBlk int
-	curPosBlk int
-	blen      int
-	buf       *phraseBuf
-	off       int32
+	tp          *termPostings
+	loaded      *loadedPhraseCursor
+	buf         *phraseBuf
+	df          int
+	idx         int
+	curDocBlk   int
+	blen        int
+	off         int32
+	curPosBlk   int
+	nextPosSlot int
+	posBlock    []byte // start of the opened block, for a defensive same-block rewind
+	posData     []byte // unread bytes starting at nextPosSlot
+	curPosIdx   int
+	curPos      []int32
 }
 
 // Keep encoded directory state with the loaded cursor allocation so build-side
@@ -388,6 +392,7 @@ func (s *Segment) newPhraseCursor(term string) *phraseCursor {
 		c.loaded, c.df = loaded, directory.df
 	}
 	c.buf, c.curDocBlk, c.curPosBlk = getPhraseBuf(), -1, -1
+	c.curPosIdx = -1
 	return c
 }
 
@@ -419,7 +424,7 @@ func (c *phraseCursor) ensureDocBlock(b int) {
 		return
 	}
 	if c.loaded == nil {
-		c.blen = c.tp.fillBlockDocs(b, c.buf.docs)
+		c.blen = c.tp.fillBlockDocs(b, c.buf.docs[:])
 	} else {
 		c.loaded.seekDirectory(b)
 		block := &c.loaded.block
@@ -441,21 +446,39 @@ func (c *phraseCursor) doc() int64 {
 	return doc
 }
 
+// positions returns a read-only list valid until this cursor decodes another
+// document or releases its buffer.
 func (c *phraseCursor) positions() []int32 {
-	b := c.idx / BlockSize
+	if c.idx == c.curPosIdx {
+		return c.curPos
+	}
+	if c.loaded == nil && c.tp.positions != nil {
+		c.curPosIdx, c.curPos = c.idx, c.tp.positions[c.idx]
+		return c.curPos
+	}
+	if c.loaded == nil && c.tp.posRaw == nil {
+		return nil
+	}
+	b, slot := c.idx/BlockSize, c.idx%BlockSize
 	if b != c.curPosBlk {
 		if c.loaded == nil {
-			if c.tp.positions == nil {
-				return nil
-			}
-			c.tp.fillBlockPositions(b, c.buf.pos)
+			c.posBlock = c.tp.posRaw[c.tp.blockPosOff[b]:c.tp.blockPosOff[b+1]]
 		} else {
 			c.loaded.seekDirectory(b)
-			decodeBlockPositions(c.loaded.block.positions, c.buf.pos[:c.blockLen(b)])
+			c.posBlock = c.loaded.block.positions
 		}
-		c.curPosBlk = b
+		c.curPosBlk, c.nextPosSlot, c.posData = b, 0, c.posBlock
+	} else if slot < c.nextPosSlot {
+		c.nextPosSlot, c.posData = 0, c.posBlock
 	}
-	return c.buf.pos[c.idx%BlockSize]
+	for c.nextPosSlot < slot {
+		c.posData = skipDocPositions(c.posData)
+		c.nextPosSlot++
+	}
+	c.buf.pos, c.posData = decodeDocPositions(c.posData, c.buf.pos)
+	c.nextPosSlot = slot + 1
+	c.curPosIdx, c.curPos = c.idx, c.buf.pos
+	return c.curPos
 }
 
 // skipTo advances to the first document at or after target. Only a block
@@ -496,8 +519,8 @@ func (c *phraseCursor) skipTo(target int64) {
 // matchPhraseCursor runs the block-cursor conjunctive phrase intersection over EXACT
 // slots: it drives the rarest slot in doc order and, for each of its docs, skips the
 // other cursors to that doc (block-skipping non-overlapping regions) and verifies byte-
-// position adjacency. Peak memory is O(nslots × BlockSize) — one decoded block per
-// cursor — independent of corpus size, vs the fallback's whole-posting-list materialize.
+// position adjacency. Each cursor holds one doc-ID block and at most one
+// document's decoded positions.
 func (s *Segment) matchPhraseCursor(slots []phraseSlot) []docTf {
 	var hits []docTf
 	s.visitExactPhrase(slots, func(ord int64, tf int) {
@@ -521,7 +544,11 @@ func (s *Segment) visitExactPhrase(slots []phraseSlot, visit func(int64, int)) {
 		return
 	}
 	if len(slots) == 1 && s.dict == nil {
-		if p := s.terms[slots[0].term]; p != nil {
+		p := s.terms[slots[0].term]
+		if p == nil {
+			return
+		}
+		if p.posRaw == nil {
 			for i, ord := range p.docIDs {
 				tf := 0
 				if p.positions != nil {
@@ -529,8 +556,8 @@ func (s *Segment) visitExactPhrase(slots []phraseSlot, visit func(int64, int)) {
 				}
 				visit(ord, tf)
 			}
+			return
 		}
-		return
 	}
 	cursors := make([]*phraseCursor, len(slots))
 	defer releasePhraseCursors(cursors)
