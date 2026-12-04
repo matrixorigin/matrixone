@@ -68,6 +68,36 @@ func (s historicalSnapshotScope) predicate() string {
 	return " and (" + strings.Join(scopes, " or ") + ")"
 }
 
+// HistoricalSnapshotSourcesForRetiredBranches removes account snapshots
+// that cannot contain any candidate generation. The branch catalog records
+// the destination account in Creator; zero or missing ownership leaves the
+// lookup conservative.
+func (d BranchReclaimDag) HistoricalSnapshotSourcesForRetiredBranches(
+	sources []HistoricalSource, tableIDs []uint64,
+) []HistoricalSource {
+	if len(tableIDs) == 0 {
+		return nil
+	}
+	owners := make(map[uint64]struct{})
+	for _, id := range tableIDs {
+		node, ok := d.Info[id]
+		if !ok || node.Creator == 0 {
+			return sources
+		}
+		owners[node.Creator] = struct{}{}
+	}
+	filtered := make([]HistoricalSource, 0, len(sources))
+	for _, source := range sources {
+		if source.UserSnapshot && source.Level == "account" && source.ObjectID != 0 {
+			if _, ok := owners[source.ObjectID]; !ok {
+				continue
+			}
+		}
+		filtered = append(filtered, source)
+	}
+	return filtered
+}
+
 // HistoricalSnapshotTableQueries looks up actual catalog membership at each
 // user snapshot. Multiple scopes at the same cut share one read. Different
 // cuts require distinct statements because the executor shares its snapshot

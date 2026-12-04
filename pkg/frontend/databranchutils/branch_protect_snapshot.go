@@ -361,7 +361,8 @@ func CompleteAlterLineageCompactionPlan(
 	}
 	// Find retired branch generations that a user snapshot can restore.
 	// Their links to current tables can predate the user snapshot.
-	tables, err := loadSnapshotTables(sources, slices.Sorted(maps.Keys(retiredBranches)))
+	retired := slices.Sorted(maps.Keys(retiredBranches))
+	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
 	if err != nil {
 		return AlterLineageCompactionPlan{}, err
 	}
