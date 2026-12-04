@@ -45,7 +45,6 @@ jobs:
           import http.client
           import json
           import os
-          import re
           from contextlib import closing
           from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -77,26 +76,13 @@ jobs:
           requested = [value.strip() for value in os.environ.get("QE_MENTION_USERIDS", "").split(",")]
           if requested != ["Ariznawl"]:
               raise SystemExit("Single-member canary requires exactly the approved test account; no message sent")
-          recipients = []
-          for userid in dict.fromkeys(value for value in requested if value):
-              if userid.casefold() in {"all", "@all"} or not re.fullmatch(r"[A-Za-z0-9_.-][A-Za-z0-9_.@-]{0,63}", userid):
-                  print("::warning::Ignored an invalid or group-wide WeCom mention")
-                  continue
-              recipients.append(userid)
-          if recipients:
-              # Use the group bot's structured text mention field to notify members.
-              content = (
-                  f"【测试】S3 Post-Commit 模拟失败（没有运行 S3 用例）\n分支：{branch}\n提交：{commit[:12]}\n"
-                  f"失败详情：{detail}\n查看 Actions：{run_url}"
-              )
-              payload = {"msgtype": "text", "text": {"content": content, "mentioned_list": recipients}}
-          else:
-              content = (
-                  f"**【测试】S3 Post-Commit 模拟失败（没有运行 S3 用例）**\n> 分支：`{branch}`\n"
-                  f"> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n"
-                  f"> 失败详情：{detail}\n> [查看 Actions]({run_url})"
-              )
-              payload = {"msgtype": "markdown", "markdown": {"content": content}}
+          # Inline mentions are supported by markdown, not markdown_v2.
+          content = (
+              f"**【测试】S3 Post-Commit 模拟失败（没有运行 S3 用例）**\n"
+              f"> 分支：`{branch}`\n> 提交：`{commit[:12]}`\n> 失败详情：{detail}\n\n"
+              f"<@{requested[0]}> · [查看 CI]({run_url})"
+          )
+          payload = {"msgtype": "markdown", "markdown": {"content": content}}
           body = json.dumps(payload).encode()
           try:
               with closing(http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=15)) as conn:
@@ -109,5 +95,5 @@ jobs:
               raise SystemExit("Could not deliver the QE WeCom notification") from None
           if status != 200 or not isinstance(result, dict) or result.get("errcode") != 0:
               raise SystemExit("QE WeCom did not accept the notification")
-          print("QE WeCom notification accepted (one configured member mention)")
+          print("QE WeCom notification accepted (Markdown: one inline mention and one CI link)")
           PY
