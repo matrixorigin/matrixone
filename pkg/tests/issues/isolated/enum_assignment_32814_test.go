@@ -261,6 +261,50 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "update update_dst set e='a' where id=2")
 		assert.Equal(t, want, read(t, "update_dst"))
 	})
+	t.Run("update defaults", func(t *testing.T) {
+		exec(t, "create table update_defaults (id int primary key, e enum('a','b','c') not null default 'c', n enum('a,b','c') null, key(e))")
+		exec(t, "insert into update_defaults values (1,'a','a,b'),(2,'b','c')")
+		exec(t, "update update_defaults set e=default,n=default where id=1")
+		stmt, err := conn.PrepareContext(ctx, "update update_defaults set e=default,n=default where id=?")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, stmt.Close()) })
+		_, err = stmt.ExecContext(ctx, 2)
+		require.NoError(t, err)
+		rows, err := conn.QueryContext(ctx, "select id,cast(e as char),e+0,n is null from update_defaults order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		for id := 1; id <= 2; id++ {
+			require.True(t, rows.Next())
+			var gotID, ordinal, isNull int
+			var label string
+			require.NoError(t, rows.Scan(&gotID, &label, &ordinal, &isNull))
+			require.Equal(t, id, gotID)
+			require.Equal(t, "c", label)
+			require.Equal(t, 3, ordinal)
+			require.Equal(t, 1, isNull)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		exec(t, "create table implicit_enum_default (id int primary key, e enum('','b') not null)")
+		exec(t, "insert into implicit_enum_default(id) values(1)")
+		exec(t, "insert into implicit_enum_default values(2,'b')")
+		exec(t, "update implicit_enum_default set e=default where id=2")
+		rows, err = conn.QueryContext(ctx, "select id,cast(e as char),e+0 from implicit_enum_default order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		for id := 1; id <= 2; id++ {
+			require.True(t, rows.Next())
+			var gotID, ordinal int
+			var label string
+			require.NoError(t, rows.Scan(&gotID, &label, &ordinal))
+			require.Equal(t, id, gotID)
+			require.Equal(t, "", label)
+			require.Equal(t, 1, ordinal)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	})
 	t.Run("duplicate key assignments", func(t *testing.T) {
 		exec(t, "create table dup(id int primary key,e "+dst+" default 'a', incoming "+src+")")
 		exec(t, "insert into dup values(1,1,1),(2,2,2)")
