@@ -737,6 +737,47 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.ErrorAs(t, err, &mysqlErr)
 		require.EqualValues(t, 1067, mysqlErr.Number)
 	})
+	t.Run("set filters respect output boundaries", func(t *testing.T) {
+		exec(t, "create table set_filter_enum (e enum('x','y'))")
+		exec(t, "insert into set_filter_enum values ('x'),('y')")
+		var count, left, right int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from (select e from set_filter_enum union all select e from set_filter_enum) d where e='x'").Scan(&count))
+		require.Equal(t, 2, count)
+
+		for _, table := range []string{"set_filter_a", "set_filter_b", "set_filter_c"} {
+			exec(t, "create table "+table+" (i int)")
+			exec(t, "insert into "+table+" values (1),(2)")
+		}
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(k),count(u) from (select i k,uuid() u from set_filter_a union all select i,uuid() from set_filter_c) d where k=2").Scan(&left, &right))
+		require.Equal(t, []int{4, 2}, []int{left, right})
+		for _, query := range []string{
+			"select sum(k),count(u) from (select i k,'plain' u from set_filter_a union all select i,uuid() from set_filter_c) d where k=2",
+			"select sum(k),count(u) from (select i k,uuid() u from set_filter_a union all select i,'plain' from set_filter_c) d where k=2",
+		} {
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&left, &right))
+			require.Equal(t, []int{4, 2}, []int{left, right}, query)
+		}
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from ((select i+10 k from set_filter_a order by i limit 1) union all (select i+10 from set_filter_c order by i limit 1)) d where k=12").Scan(&count))
+		require.Zero(t, count)
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(v) from ((select i k,i+10 v from set_filter_a) union all (select i,i+20 from set_filter_c order by i limit 1)) d where k=1").Scan(&left))
+		require.Equal(t, 32, left)
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(a),sum(b) from (select i a,10-i b from set_filter_a union all select 10-i,i from set_filter_c) d where b=2").Scan(&left, &right))
+		require.Equal(t, []int{8, 2}, []int{left, right})
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(k) from ((select i+10 k from set_filter_a union all select i+20 from set_filter_b) union all select i+30 from set_filter_c) d where k in (12,21,32)").Scan(&count, &left))
+		require.Equal(t, []int{3, 65}, []int{count, left})
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from (select i k from set_filter_a union all select i from set_filter_c) d where k in (k,2)").Scan(&count))
+		require.Equal(t, 4, count)
+		for _, query := range []struct {
+			sql  string
+			want int
+		}{
+			{"select k from (select i k from set_filter_a except select i+1 from set_filter_c) d where k<2", 1},
+			{"select k from (select i k from set_filter_a intersect all select i from set_filter_c) d where k>1", 2},
+		} {
+			require.NoError(t, conn.QueryRowContext(ctx, query.sql).Scan(&left))
+			require.Equal(t, query.want, left, query.sql)
+		}
+	})
 	t.Run("duplicate key assignments", func(t *testing.T) {
 		exec(t, "create table dup(id int primary key,e "+dst+" default 'a', incoming "+src+")")
 		exec(t, "insert into dup values(1,1,1),(2,2,2)")

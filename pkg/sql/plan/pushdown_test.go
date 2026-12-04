@@ -38,6 +38,55 @@ type fixedProcessCompilerContext struct {
 	proc *process.Process
 }
 
+func TestSetFilterPushdownKeepsVolatilePredicateAboveSet(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	leftScan, rightScan := builder.genNewBindTag(), builder.genNewBindTag()
+	leftTag, rightTag, setTag, outerTag := builder.genNewBindTag(), builder.genNewBindTag(), builder.genNewBindTag(), builder.genNewBindTag()
+	intType := Type{Id: int32(types.T_int64)}
+	builder.qry.Nodes = []*plan.Node{
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{leftScan}},
+		{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{rightScan}},
+		{NodeType: plan.Node_PROJECT, BindingTags: []int32{leftTag}, Children: []int32{0}, ProjectList: []*plan.Expr{GetColExpr(intType, leftScan, 0)}},
+		{NodeType: plan.Node_PROJECT, BindingTags: []int32{rightTag}, Children: []int32{1}, ProjectList: []*plan.Expr{GetColExpr(intType, rightScan, 0)}},
+		{NodeType: plan.Node_UNION, BindingTags: []int32{setTag}, Children: []int32{2, 3}, ProjectList: []*plan.Expr{GetColExpr(intType, leftTag, 0)}},
+	}
+	col := GetColExpr(intType, setTag, 0)
+	stable, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*plan.Expr{col, makePlan2Int64ConstExprWithType(1)})
+	require.NoError(t, err)
+	rand, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "rand", nil)
+	require.NoError(t, err)
+	volatile, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*plan.Expr{rand, makePlan2Float64ConstExprWithType(0.5)})
+	require.NoError(t, err)
+	outer := GetColExpr(Type{Id: int32(types.T_bool)}, outerTag, 0)
+
+	root, remaining := builder.pushdownFilters(4, []*plan.Expr{stable, volatile, outer}, false)
+	require.EqualValues(t, 4, root)
+	require.Equal(t, []*plan.Expr{volatile, outer}, remaining)
+	require.Len(t, builder.qry.Nodes[0].FilterList, 1)
+	require.Len(t, builder.qry.Nodes[1].FilterList, 1)
+	require.True(t, containsOnlyTags(builder.qry.Nodes[0].FilterList[0], map[int32]bool{leftScan: true}))
+	require.True(t, containsOnlyTags(builder.qry.Nodes[1].FilterList[0], map[int32]bool{rightScan: true}))
+}
+
+func TestFilterDoesNotCrossOffsetWithoutLimit(t *testing.T) {
+	ctx := NewMockCompilerContext(true)
+	builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
+	tag := builder.genNewBindTag()
+	col := GetColExpr(Type{Id: int32(types.T_int64)}, tag, 0)
+	builder.qry.Nodes = []*plan.Node{{
+		NodeType:    plan.Node_TABLE_SCAN,
+		BindingTags: []int32{tag},
+		Offset:      makePlan2Int64ConstExprWithType(1),
+	}}
+	filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*plan.Expr{col, makePlan2Int64ConstExprWithType(1)})
+	require.NoError(t, err)
+	root, remaining := builder.pushdownFilters(0, []*plan.Expr{filter}, false)
+	require.Zero(t, root)
+	require.Equal(t, []*plan.Expr{filter}, remaining)
+	require.Empty(t, builder.qry.Nodes[0].FilterList)
+}
+
 func (c *fixedProcessCompilerContext) GetProcess() *process.Process {
 	return c.proc
 }

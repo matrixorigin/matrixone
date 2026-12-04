@@ -335,6 +335,10 @@ func replaceColRefs(expr *plan.Expr, tag int32, projects []*plan.Expr) *plan.Exp
 		for i, arg := range exprImpl.F.Args {
 			exprImpl.F.Args[i] = replaceColRefs(arg, tag, projects)
 		}
+	case *plan.Expr_List:
+		for i, item := range exprImpl.List.List {
+			exprImpl.List.List[i] = replaceColRefs(item, tag, projects)
+		}
 
 	case *plan.Expr_Col:
 		colRef := exprImpl.Col
@@ -354,18 +358,24 @@ func replaceColRefs(expr *plan.Expr, tag int32, projects []*plan.Expr) *plan.Exp
 	return expr
 }
 
-func replaceColRefsForSet(expr *plan.Expr, projects []*plan.Expr) *plan.Expr {
-	switch exprImpl := expr.Expr.(type) {
-	case *plan.Expr_F:
-		for i, arg := range exprImpl.F.Args {
-			exprImpl.F.Args[i] = replaceColRefsForSet(arg, projects)
-		}
-
-	case *plan.Expr_Col:
-		expr = DeepCopyExpr(projects[exprImpl.Col.ColPos])
+func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
+	if expr == nil {
+		return
 	}
-
-	return expr
+	switch impl := expr.Expr.(type) {
+	case *plan.Expr_Col:
+		if impl.Col.RelPos == oldTag {
+			impl.Col.RelPos = newTag
+		}
+	case *plan.Expr_F:
+		for _, arg := range impl.F.Args {
+			replaceColRefTag(arg, oldTag, newTag)
+		}
+	case *plan.Expr_List:
+		for _, sub := range impl.List.List {
+			replaceColRefTag(sub, oldTag, newTag)
+		}
+	}
 }
 
 func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext) ([]*plan.Expr, error) {
@@ -2483,6 +2493,13 @@ func onlyContainsTag(filter *Expr, tag int32) bool {
 	case *plan.Expr_F:
 		for _, arg := range ex.F.Args {
 			if !onlyContainsTag(arg, tag) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_List:
+		for _, item := range ex.List.List {
+			if !onlyContainsTag(item, tag) {
 				return false
 			}
 		}
