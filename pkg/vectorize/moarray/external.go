@@ -178,14 +178,7 @@ func sqlDistanceResult[T types.RealNumbers](value T, err error, name string) (fl
 	if _, ok := any(value).(float64); !ok {
 		return float64(value), nil
 	}
-	d := float64(value)
-	if name != metric.DistFn_L2sqDistance {
-		d = float64(float32(d))
-	}
-	if math.IsInf(d, 0) || math.IsNaN(d) {
-		return 0, moerr.NewInternalErrorNoCtx(name + ": vector magnitude is too large, the result overflows the element domain")
-	}
-	return d, nil
+	return metric.SQLDistanceF64(float64(value), name)
 }
 
 func InnerProduct[T types.RealNumbers](v1, v2 []T) (float64, error) {

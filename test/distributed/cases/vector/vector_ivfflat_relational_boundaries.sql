@@ -214,6 +214,28 @@ order by l2_distance(v,'[0,0]') limit 10;
 explain select id from scalar_docs order by l2_distance(v,'[0,0]') limit 2;
 select id from scalar_docs order by l2_distance(v,'[0,0]') limit 2;
 
+-- Reject an unrepresentable indexed score before a row can be committed.
+create table extreme_scores(id int primary key, v vecf64(2) not null);
+insert into extreme_scores values (2,'[1e39,0]');
+create index extreme_scores_ivf using ivfflat on extreme_scores(v) lists=1 op_type 'vector_ip_ops';
+create table saved_extreme_scores(id int, d double);
+-- @regex("Table Function on ivf_search",true)
+explain insert into saved_extreme_scores
+select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;
+insert into saved_extreme_scores
+select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;
+-- @session:id=1{
+select count(*) as row_count from ivfflat_relational_boundaries.saved_extreme_scores;
+-- @session}
+-- This neighbor above MaxFloat32 rounds to a finite negative score.
+update extreme_scores set v = '[3.402823466385289e38,0]' where id = 2;
+insert into saved_extreme_scores
+select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;
+-- @session:id=1{
+select id, case when d = cast('-3.4028234663852886e38' as double) then 1 else 0 end as rounded
+from ivfflat_relational_boundaries.saved_extreme_scores;
+-- @session}
+
 set enable_vector_auto_mode_by_default = @saved_auto;
 set enable_vector_prefilter_by_default = @saved_pre;
 set probe_limit = @saved_probe;

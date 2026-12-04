@@ -1731,6 +1731,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		includeColumnTypes = append(includeColumnTypes, scanNode.TableDef.Cols[colIdx].Typ.Id)
 	}
 
+	projectsScore := projectsIvfOrderScore(projNode, childNode, orderExpr)
+	checkF64Score := projectsScore && types.T(ivfCtx.partType.Id) == types.T_array_float64
 	tblCfg := vectorindex.IndexTableConfig{
 		DbName:             scanNode.ObjRef.SchemaName,
 		SrcTable:           scanNode.TableDef.Name,
@@ -1744,6 +1746,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		KeyPart:            ivfCtx.idxDef.Parts[0],
 		KeyPartType:        ivfCtx.partType.Id,
 		OrigFuncName:       ivfCtx.origFuncName,
+		CheckF64Score:      checkF64Score,
 		IncludeColumns:     includeColumns,
 		IncludeColumnTypes: includeColumnTypes,
 	}
@@ -2197,29 +2200,19 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if projectsIvfOrderScore(projNode, childNode, orderExpr) {
-		// Only convert the exposed value above the final sort. Both Top-K
-		// stages can continue ordering by the original index score.
-		if types.T(ivfCtx.partType.Id) == types.T_array_float64 && ivfCtx.origFuncName != metric.DistFn_L2sqDistance {
-			projectedScore, err = makePlan2CastExpr(builder.GetContext(), projectedScore, makeSimplePlan2Type(types.T_float32))
-			if err != nil {
-				return nodeID, err
-			}
-			projectedScore, err = makePlan2CastExpr(builder.GetContext(), projectedScore, makeSimplePlan2Type(types.T_float64))
-			if err != nil {
-				return nodeID, err
-			}
-		} else if (ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
-			projectedScore = &plan.Expr{
-				Typ: makeSimplePlan2Type(types.T_float64),
-				Expr: &plan.Expr_F{F: &plan.Function{
-					Func: &plan.ObjectRef{
-						Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
-						ObjName: "_ivf_f32_l2_score",
-					},
-					Args: []*plan.Expr{projectedScore},
-				}},
-			}
+	roundF64Score := checkF64Score && ivfCtx.origFuncName != metric.DistFn_L2sqDistance
+	if roundF64Score || (projectsScore && (ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
+		// Keep raw scores in both sorts. The private projection widens the
+		// rounded float32 back to DOUBLE without SQL CAST's range rules.
+		projectedScore = &plan.Expr{
+			Typ: makeSimplePlan2Type(types.T_float64),
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{
+					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
+					ObjName: "_ivf_f32_l2_score",
+				},
+				Args: []*plan.Expr{projectedScore},
+			}},
 		}
 	}
 

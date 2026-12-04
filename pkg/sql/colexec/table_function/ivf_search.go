@@ -669,6 +669,16 @@ func runIvfSearchQuery[T types.RealNumbers](tf *TableFunction, u *ivfSearchState
 		}
 	}
 
+	if u.tblcfg.CheckF64Score {
+		// Keep the ranking key unrounded. Validate the SQL projection before
+		// publishing the batch, including finite values that round to infinity.
+		for _, score := range distances {
+			if _, err := metric.SQLDistanceF64(score, u.tblcfg.OrigFuncName); err != nil {
+				return err
+			}
+		}
+	}
+
 	u.keys = u.keys[:0]
 	u.distances = u.distances[:0]
 	for _, col := range u.includeColumns {

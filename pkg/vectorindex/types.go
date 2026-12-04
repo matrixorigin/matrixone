@@ -139,6 +139,8 @@ type IndexTableConfig struct {
 	IncludeColumns     []string `json:"include_columns,omitempty"`
 	IncludeColumnTypes []int32  `json:"include_column_types,omitempty"`
 
+	// The projected F64 SQL score must be representable after final rounding.
+	CheckF64Score bool           `json:"check_f64_score,omitempty"`
 	CoveredScalar *CoveredScalar `json:"covered_scalar,omitempty"`
 
 	// GPU related

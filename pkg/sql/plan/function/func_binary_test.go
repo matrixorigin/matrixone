@@ -8832,28 +8832,37 @@ func TestDistanceArrayF64ResultDomain(t *testing.T) {
 func TestDistanceArrayF64Overflow(t *testing.T) {
 	vecType := types.T_array_float64.ToType()
 	magnitude := 1e39
+	max := float64(math.MaxFloat32)
+	inside, outside := math.Nextafter(max, 0), math.Nextafter(max, math.Inf(1))
+	neighbors := [][]float64{{inside}, {outside}, {-inside}, {-outside}}
+
 	for _, tc := range []struct {
 		name     string
 		fn       fEvalFn
+		rows     [][]float64
 		probe    float64
+		want     []float64
 		overflow bool
 	}{
-		{"l2", L2DistanceArray[float64], 0, true},
-		{"inner_product", InnerProductArray[float64], 1, true},
-		{"l2_squared", L2DistanceSqArray[float64], 0, false},
+		{name: "positive L2 overflow", fn: L2DistanceArray[float64], rows: [][]float64{{magnitude}}, overflow: true},
+		{name: "negative inner product overflow", fn: InnerProductArray[float64], rows: [][]float64{{magnitude}}, probe: 1, overflow: true},
+		{name: "positive inner product overflow", fn: InnerProductArray[float64], rows: [][]float64{{-magnitude}}, probe: 1, overflow: true},
+		{name: "raw squared L2", fn: L2DistanceSqArray[float64], rows: [][]float64{{magnitude}}, want: []float64{magnitude * magnitude}},
+		{name: "L2 neighbors of FLOAT extrema", fn: L2DistanceArray[float64], rows: neighbors, want: []float64{max, max, max, max}},
+		{name: "inner product neighbors of FLOAT extrema", fn: InnerProductArray[float64], rows: neighbors, probe: 1, want: []float64{-max, -max, max, max}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			test := NewFunctionTestCase(testutil.NewProcess(t),
 				[]FunctionTestInput{
-					NewFunctionTestInput(vecType, [][]float64{{magnitude}}, nil),
+					NewFunctionTestInput(vecType, tc.rows, nil),
 					NewFunctionTestConstInput(vecType, [][]float64{{tc.probe}}, nil),
 				},
-				NewFunctionTestResult(types.T_float64.ToType(), tc.overflow, []float64{magnitude * magnitude}, nil),
+				NewFunctionTestResult(types.T_float64.ToType(), tc.overflow, tc.want, nil),
 				tc.fn,
 			)
 			defer test.Free()
 			if tc.overflow {
-				require.NoError(t, test.result.PreExtendAndReset(1))
+				require.NoError(t, test.result.PreExtendAndReset(len(tc.rows)))
 				_, err := test.DebugRun()
 				require.ErrorContains(t, err, "overflows the element domain")
 				return

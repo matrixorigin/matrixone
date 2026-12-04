@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	fj "github.com/matrixorigin/matrixone/pkg/sql/plan/function/fault"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -13060,9 +13061,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
 			newOp: func() executeLogicOfOverload {
 				return func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-					return opUnaryFixedToFixed(inputs, result, proc, length, func(score float64) float64 {
-						return float64(float32(score))
-					}, selectList)
+					return opUnaryFixedToFixed(inputs, result, proc, length, metric.RoundDistanceToElemDomain, selectList)
 				}
 			},
 		}},

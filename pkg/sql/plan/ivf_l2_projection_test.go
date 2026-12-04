@@ -15,38 +15,42 @@
 package plan
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
 )
 
 func TestIvfL2ScoreProjection(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		vectorType  types.T
-		params      string
-		fn          string
-		baseRow     bool
-		rankMode    string
-		idOnly      bool
-		wantRounded bool
-		wantCasts   bool
+		name         string
+		vectorType   types.T
+		params       string
+		fn           string
+		baseRow      bool
+		rankMode     string
+		idOnly       bool
+		wantRounded  bool
+		wantF64Check bool
 	}{
 		{name: "implicit float32 entries", wantRounded: true},
 		{name: "explicit float32 entries with base fetch", params: `,"quantization":"float32"`, baseRow: true, wantRounded: true},
-		{name: "float64 entries", vectorType: types.T_array_float64, wantCasts: true},
-		{name: "float64 source downcast to float32", vectorType: types.T_array_float64, params: `,"quantization":"float32"`, wantCasts: true},
+		{name: "float64 entries", vectorType: types.T_array_float64, wantRounded: true, wantF64Check: true},
+		{name: "float64 source downcast to float32", vectorType: types.T_array_float64, params: `,"quantization":"float32"`, wantRounded: true, wantF64Check: true},
 		{name: "float16 entries", params: `,"quantization":"float16"`},
 		{name: "asynchronous entries", params: `,"async":"true"`},
 		{name: "explicit rank", rankMode: "post"},
 		{name: "force keeps relational sort", rankMode: "force"},
 		{name: "ID only", idOnly: true},
+		{name: "float64 ID only", vectorType: types.T_array_float64, idOnly: true},
 		{name: "squared L2", fn: metric.DistFn_L2sqDistance},
+		{name: "float64 squared L2", vectorType: types.T_array_float64, fn: metric.DistFn_L2sqDistance, wantF64Check: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
@@ -91,6 +95,13 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			sort := builder.qry.Nodes[ctx.projNode.Children[0]]
 			search := findIvfTableFunctionNode(builder, sort.NodeId)
 			require.NotNil(t, search)
+			configJSON := search.TblFuncExprList[0].GetLit().GetSval()
+			var config vectorindex.IndexTableConfig
+			require.NoError(t, json.Unmarshal([]byte(configJSON), &config))
+			require.Equal(t, tc.wantF64Check, config.CheckF64Score)
+			if !tc.wantF64Check {
+				require.NotContains(t, configJSON, `"check_f64_score"`)
+			}
 			input := builder.qry.Nodes[sort.Children[0]]
 			if tc.baseRow {
 				require.Equal(t, pb.Node_JOIN, input.NodeType)
@@ -106,19 +117,7 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			}
 			projected := ctx.projNode.ProjectList[0]
 			require.EqualValues(t, types.T_float64, projected.Typ.Id)
-			if tc.wantCasts {
-				widen := projected.GetF()
-				require.Equal(t, "cast", widen.GetFunc().GetObjName())
-				require.Len(t, widen.GetArgs(), 2)
-				narrowed := widen.Args[0]
-				require.EqualValues(t, types.T_float32, narrowed.Typ.Id)
-				narrow := narrowed.GetF()
-				require.Equal(t, "cast", narrow.GetFunc().GetObjName())
-				require.Len(t, narrow.GetArgs(), 2)
-				require.Equal(t, scoreColumn, narrow.Args[0], "cast the same raw score used by the sort")
-				return
-			}
-			if !tc.wantRounded || gpumode.GpuMode {
+			if !tc.wantRounded || (gpumode.GpuMode && !tc.wantF64Check) {
 				require.Equal(t, scoreColumn, projected)
 				return
 			}
