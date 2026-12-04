@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/util"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 
@@ -411,5 +412,63 @@ func decodeBlockColumns(entries []fileservice.IOEntry) (*batch.Batch, error) {
 		bat.Vecs[i] = obj.(*vector.Vector)
 		bat.SetRowCount(bat.Vecs[i].Length())
 	}
+	return bat, nil
+}
+
+// ReadOneBlockAllColumnsWindow materializes only the requested rows and reads
+// columns sequentially. This keeps the retained source working set to one
+// decoded column plus the bounded output window.
+func ReadOneBlockAllColumnsWindow(
+	ctx context.Context,
+	meta *ObjectDataMeta,
+	name string,
+	id uint32,
+	cols []uint16,
+	offset, length int,
+	cachePolicy fileservice.Policy,
+	fs fileservice.FileService,
+	mp *mpool.MPool,
+	maxSourceBytes int,
+	spillFactory ColumnWindowSpillFactory,
+) (bat *batch.Batch, err error) {
+	if length <= 0 {
+		return nil, moerr.NewInvalidInputNoCtx("object block window must contain rows")
+	}
+	bat = batch.NewWithSize(len(cols))
+	ownedBat := bat
+	defer func() {
+		if err != nil {
+			// An explicit `return nil, err` assigns nil to the named result
+			// before deferred functions run. Keep the owned allocation in a
+			// separate variable so partially materialized vectors are still
+			// released on every error path.
+			ownedBat.Clean(mp)
+			bat = nil
+		}
+	}()
+	for i, seqnum := range cols {
+		col := meta.GetBlockMeta(id).ColumnMeta(seqnum)
+		ext := col.Location()
+		if maxSourceBytes > 0 && int64(ext.OriginSize()) > int64(maxSourceBytes) {
+			bat.Vecs[i], err = readLegacyColumnWindow(
+				ctx, name, ext, offset, length, fs, mp, spillFactory,
+			)
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		data, err := readCachedColumnRange(ctx, name, ext, cachePolicy, fs)
+		if err != nil {
+			return nil, err
+		}
+		vec, materializeErr := MaterializeCachedVectorWindow(data, offset, length, mp)
+		data.Release()
+		if materializeErr != nil {
+			return nil, materializeErr
+		}
+		bat.Vecs[i] = vec
+	}
+	bat.SetRowCount(length)
 	return bat, nil
 }
