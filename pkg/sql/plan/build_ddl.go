@@ -566,7 +566,7 @@ func formatStableViewSQL(stmt *tree.CreateView, parserSQLMode string) string {
 	return formatViewSQL(stmt, parserSQLMode,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
-		tree.WithModeIndependentStringLiterals(),
+		tree.WithModeIndependentHexTextLiterals(),
 	)
 }
 

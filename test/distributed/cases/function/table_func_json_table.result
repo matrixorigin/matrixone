@@ -267,6 +267,26 @@ set @jt_replay_sql=null;
 select n,hex(v) as encoded from jt_literal_view;
 ➤ n[4,32,0]  ¦  encoded[12,160,0]  𝄀
 8  ¦  615C6227632F2A6B6565702A2F
+set sql_mode='NO_BACKSLASH_ESCAPES';
+set @jt_long_doc=concat('["\n","',repeat('x',65536),'",7]');
+set @jt_long_source=concat('json_table(''',@jt_long_doc,''', ''$[2]'' columns(n int path ''$'')) jt');
+set @jt_long_sql=concat('create view jt_long_view as select * from ',@jt_long_source);
+prepare jt_long from @jt_long_sql;
+execute jt_long;
+deallocate prepare jt_long;
+select n from jt_long_view;
+➤ n[4,32,0]  𝄀
+7
+set @jt_long_sql=concat('alter view jt_long_view as select * from ',replace(@jt_long_source,',7]',',8]'));
+prepare jt_long from @jt_long_sql;
+execute jt_long;
+deallocate prepare jt_long;
+set sql_mode='';
+select n from jt_long_view;
+➤ n[4,32,0]  𝄀
+8
+drop view jt_long_view;
+set @jt_long_doc=null,@jt_long_source=null,@jt_long_sql=null;
 create view jt_comment_literal as select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt;
 select hex(v) as encoded from jt_comment_literal;
 ➤ encoded[12,160,0]  𝄀

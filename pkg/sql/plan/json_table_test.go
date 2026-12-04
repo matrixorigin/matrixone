@@ -246,6 +246,36 @@ func TestJSONTableViewStoredLiterals(t *testing.T) {
 	}
 }
 
+func TestJSONTableViewPreservesLongSourceLiteral(t *testing.T) {
+	const mode = "NO_BACKSLASH_ESCAPES"
+	doc := `["\n","` + strings.Repeat("x", 65536) + `",7]`
+	authored := "create view v as select * from json_table('" + doc + "', '$[2]' columns(n int path '$')) jt"
+	ctx := &rootSQLCompilerContext{
+		MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)),
+		rootSQL:             authored,
+	}
+	ctx.SetSqlModeOverride(mode)
+	stmt, err := parsers.ParseOneWithSQLMode(t.Context(), dialect.MYSQL, authored, 1, mode)
+	require.NoError(t, err)
+	defer stmt.Free()
+	built, err := BuildPlan(ctx, stmt, false, nil)
+	require.NoError(t, err)
+
+	tableDef := built.GetDdl().GetCreateView().GetTableDef()
+	parsed, err := parsePersistedViewDefinition(ctx, tableDef.GetViewSql().GetView())
+	require.NoError(t, err)
+	defer parsed.free()
+
+	clause := parsed.selectStmt.Select.(*tree.SelectClause)
+	require.IsType(t, &tree.UnresolvedName{}, clause.Exprs[0].Expr)
+	from := clause.From.Tables[0].(*tree.JoinTableExpr)
+	source := from.Left.(*tree.AliasedTableExpr).Expr.(*tree.TableFunction).Func.Exprs[0]
+	require.IsType(t, &tree.NumVal{}, source)
+	literal := source.(*tree.NumVal)
+	require.Equal(t, tree.P_char, literal.ValType)
+	require.Equal(t, doc, literal.String())
+}
+
 func TestJSONTableViewCommentLiteral(t *testing.T) {
 	const authored = `create view v as/* remove */select jt.v from json_table('{}', '$' columns(v varchar(20) path '$.missing' default '"a/*keep*/b"' on empty)) jt`
 	ctx := &rootSQLCompilerContext{
