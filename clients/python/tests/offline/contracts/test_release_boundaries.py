@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import socket
 import subprocess
 import sys
 from decimal import Decimal
@@ -219,9 +220,7 @@ async def test_async_driver_tuple_with_collection_first_item_is_single_execution
     client = AsyncClient(logger=Mock(), sql_log_mode='off')
     client._engine = SimpleNamespace(begin=lambda: Begin())
     assert (await client.execute_driver(sql, params)).affected_rows == 1
-    connection.exec_driver_sql.assert_awaited_once_with(
-        sql, [params], execution_options={'no_parameters': False}
-    )
+    connection.exec_driver_sql.assert_awaited_once_with(sql, [params], execution_options={'no_parameters': False})
 
 
 @pytest.mark.parametrize(
@@ -660,7 +659,7 @@ async def test_async_driver_adoption_keeps_owner_and_compiles_snapshots():
         await engine.dispose()
 
 
-@pytest.mark.parametrize('version', ['4.1.0', '4.1.6', '4.2.0', '4.2.6', '4.2.8-hotfix-20261114'])
+@pytest.mark.parametrize('version', ['4.1.0', '4.1.6', '4.2.0', '4.2.6', '4.2.9', '4.2.8-hotfix-20261114'])
 def test_release_target_requires_exact_observed_identity(version):
     assert release_target(version) == version
     validate_server_identity('8.0.30-MatrixOne-v' + version, 'gitsha', version)
@@ -676,9 +675,39 @@ def test_source_identity_requires_revision_and_banner():
         validate_server_identity('8.0.30-MatrixOne-v20261026', 'abcdef', 'v20261026')
 
 
-def test_hotfix_cannot_be_reported_as_the_original_release():
+@pytest.mark.parametrize('version', ['4.2.8', '4.2.9'])
+def test_hotfix_cannot_be_reported_as_the_original_release(version):
     with pytest.raises(ValueError, match='differs'):
-        validate_server_identity('8.0.30-MatrixOne-v4.2.8-hotfix-20261114', 'c660300', '4.2.8')
+        validate_server_identity('8.0.30-MatrixOne-v' + version + '-hotfix-20261114', 'c660300', version)
+
+
+def test_vector_release_skip_requires_a_connected_server():
+    env = dict(
+        os.environ,
+        MO_SDK_ONLINE='1',
+        MO_SDK_TARGET='4.2.9',
+        MATRIXONE_HOST='127.0.0.1',
+        PYTEST_DISABLE_PLUGIN_AUTOLOAD='1',
+    )
+    env.pop('PYTEST_ADDOPTS', None)
+    env.pop('PYTEST_PLUGINS', None)
+    command = [sys.executable, '-m', 'pytest', 'tests/online/test_block_vector_reflection_online.py']
+    command += ['-k', 'vecf4 or vecf8', '-o', 'addopts=', '-q', '--tb=short']
+    with socket.socket() as port:
+        port.bind(('127.0.0.1', 0))  # Keep the unlistened port reserved until pytest exits.
+        env['MATRIXONE_PORT'] = str(port.getsockname()[1])
+        result = subprocess.run(
+            command,
+            cwd=str(Path(__file__).resolve().parents[3]),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert 'Explicitly selected MatrixOne server is unavailable' in output
+    assert '4 errors' in output
 
 
 def test_full_server_contracts_require_explicit_disposable_opt_in(tmp_path):

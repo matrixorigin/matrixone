@@ -11,22 +11,26 @@ import pytest
 import sqlalchemy as sa
 
 from matrixone.sqlalchemy_ext.vector_type import VectorType
+from scripts.run_contracts import validate_server_identity
 
-# The published 4.2.9 server rejects these column types. Keep the positive
-# tests enabled for source builds and later releases: https://github.com/matrixorigin/matrixone/issues/33838
-_missing_in_429 = pytest.mark.skipif(
-    os.environ.get('MO_SDK_TARGET') == '4.2.9',
-    reason='4.2.9 lacks VECF4/VECF8 columns: https://github.com/matrixorigin/matrixone/issues/33838',
-)
-_vector_kinds = [
-    pytest.param('vecf8', marks=_missing_in_429),
-    pytest.param('vecf4', marks=_missing_in_429),
-    'vecf16',
-    'vecf32',
-]
+_vector_kinds = ('vecf8', 'vecf4', 'vecf16', 'vecf32')
+
+
+@pytest.fixture
+def _verify_429_vector_skip(test_client, kind):
+    if os.environ.get('MO_SDK_TARGET') != '4.2.9' or kind not in ('vecf8', 'vecf4'):
+        return
+    version, revision = test_client.execute('SELECT version(),git_version()').rows[0]
+    try:
+        validate_server_identity(version, revision, '4.2.9', os.environ.get('MO_SDK_EXPECT_REVISION'))
+    except ValueError as error:
+        pytest.fail(f'{error}; target=4.2.9, observed={version}, revision={revision}', pytrace=False)
+    # Keep source builds and later releases under the positive tests.
+    pytest.skip('4.2.9 lacks VECF4/VECF8 columns: https://github.com/matrixorigin/matrixone/issues/33838')
 
 
 @pytest.mark.online
+@pytest.mark.usefixtures('_verify_429_vector_skip')
 @pytest.mark.parametrize('kind', _vector_kinds)
 def test_reflect_vector_table_and_views(test_client, kind, record_property):
     suffix = uuid4().hex[:12]
@@ -81,6 +85,7 @@ def test_reflect_vector_table_and_views(test_client, kind, record_property):
 
 
 @pytest.mark.online
+@pytest.mark.usefixtures('_verify_429_vector_skip')
 @pytest.mark.parametrize('kind', _vector_kinds)
 def test_adopt_engine_after_mysql_parser_was_used(test_client, kind, record_property):
     from matrixone import Client
