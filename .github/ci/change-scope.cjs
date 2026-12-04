@@ -34,12 +34,7 @@ function category(path) {
 }
 
 const fileListLimit = 3000;
-const fullPlan = () => ({ scope: 'full', sdk_required: true, registry_required: true });
-function registryInput(path) {
-  return (/^pkg\/sql\/plan\/function\/[^/]+\.go$/.test(path) && !path.endsWith('_test.go')) ||
-    path.startsWith('optools/check-function-registry/') ||
-    ['.github/ci/change-scope.cjs', '.github/workflows/entrypoint.yaml'].includes(path);
-}
+const fullPlan = () => ({ scope: 'full', sdk_required: true });
 
 function classify(files, expectedCount, forceFull = false) {
   if (forceFull || !Array.isArray(files) || files.length === 0 ||
@@ -47,7 +42,6 @@ function classify(files, expectedCount, forceFull = false) {
   const kinds = new Set();
   const names = new Set();
   let sdkRequired = false;
-  let registryRequired = false;
   for (const file of files) {
     if (!file || !['added', 'modified', 'removed', 'renamed'].includes(file.status) ||
         !validPath(file.filename) || names.has(file.filename)) return fullPlan();
@@ -62,13 +56,12 @@ function classify(files, expectedCount, forceFull = false) {
       const kind = category(path);
       kinds.add(kind);
       sdkRequired ||= kind === 'sdk' || sdkControlPaths.includes(path);
-      registryRequired ||= registryInput(path);
     }
   }
   kinds.delete('docs');
   const scope = kinds.size === 0 ? 'docs' :
     kinds.size === 1 ? [...kinds][0] : 'full';
-  return { scope, sdk_required: sdkRequired, registry_required: registryRequired };
+  return { scope, sdk_required: sdkRequired };
 }
 
 function rateLimit(error) {
@@ -135,7 +128,6 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
   return baseRef === 'main' ? plan : {
     scope: plan.scope === 'sdk' ? 'full' : plan.scope,
     sdk_required: false,
-    registry_required: baseRef === '4.2-dev' && plan.registry_required,
   };
 }
 

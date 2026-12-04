@@ -1,5 +1,8 @@
 # Systemic SDK boundaries — revision 2.4
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 This revision extends the existing synchronous file/Arrow designs. Its scope is
 shared query/type/DDL behavior, async analytics, capability/outcome observation,
 and Stage catalog/URI correctness. Existing native interfaces remain the data

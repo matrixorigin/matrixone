@@ -153,6 +153,120 @@ func TestFromVectorMySQLConstructorTypes(t *testing.T) {
 	}
 }
 
+func TestOpaqueValueEncoderSizeAndEncoding(t *testing.T) {
+	mp := mpool.MustNewZero()
+
+	tests := []struct {
+		name      string
+		typ       types.Type
+		append    func(*vector.Vector) error
+		wantValue string
+	}{
+		{
+			name: "bit-width-seven", typ: types.New(types.T_bit, 7, 0),
+			append: func(v *vector.Vector) error {
+				return vector.AppendFixed(v, uint64(0xff), false, mp)
+			},
+			wantValue: `"base64:type16:fw=="`,
+		},
+		{
+			name: "binary", typ: types.T_binary.ToType(),
+			append: func(v *vector.Vector) error {
+				return vector.AppendBytes(v, []byte{0, 0xff, 'A'}, false, mp)
+			},
+			wantValue: `"base64:type254:AP9B"`,
+		},
+		{
+			name: "empty-varbinary", typ: types.T_varbinary.ToType(),
+			append: func(v *vector.Vector) error {
+				return vector.AppendBytes(v, nil, false, mp)
+			},
+			wantValue: `"base64:type15:"`,
+		},
+		{
+			name: "blob", typ: types.T_blob.ToType(),
+			append: func(v *vector.Vector) error {
+				return vector.AppendBytes(v, []byte{0}, false, mp)
+			},
+			wantValue: `"base64:type252:AA=="`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			v := vector.NewVec(tc.typ, mp)
+			defer v.Free(mp)
+			require.NoError(t, tc.append(v))
+
+			encoder, ok := NewOpaqueValueEncoder(context.Background(), v)
+			require.True(t, ok)
+			size, err := encoder.Size(0)
+			require.NoError(t, err)
+			dst := []byte("prefix")
+			start := len(dst)
+			appended, err := encoder.Append(dst, 0)
+			require.NoError(t, err)
+			require.Len(t, appended, start+size)
+			require.Equal(t, []byte("prefix"), appended[:start])
+
+			require.Equal(t, tc.wantValue, types.DecodeJson(appended[start:]).String())
+		})
+	}
+
+	nulls := vector.NewVec(types.T_binary.ToType(), mp)
+	defer nulls.Free(mp)
+	require.NoError(t, vector.AppendBytes(nulls, nil, true, mp))
+	encoder, ok := NewOpaqueValueEncoder(context.Background(), nulls)
+	require.True(t, ok)
+	size, err := encoder.Size(0)
+	require.NoError(t, err)
+	require.Equal(t, 2, size)
+	encoded, err := encoder.Append(nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, []byte{byte(bytejson.TpCodeLiteral), bytejson.LiteralNull}, encoded)
+
+	unsupported := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer unsupported.Free(mp)
+	require.NoError(t, vector.AppendBytes(unsupported, []byte("x"), false, mp))
+	_, ok = NewOpaqueValueEncoder(context.Background(), unsupported)
+	require.False(t, ok)
+}
+
+func TestOpaqueValueEncoderConstantAndNullableRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	bitType := types.New(types.T_bit, 9, 0)
+	constBit, err := vector.NewConstFixed(bitType, ^uint64(0), 4, mp)
+	require.NoError(t, err)
+	defer constBit.Free(mp)
+	bitEncoder, ok := NewOpaqueValueEncoder(nil, constBit)
+	require.True(t, ok)
+	encoded, err := bitEncoder.Append(nil, 0)
+	require.NoError(t, err)
+	require.Equal(t, `"base64:type16:Af8="`, types.DecodeJson(encoded).String())
+	size, err := bitEncoder.Size(0)
+	require.NoError(t, err)
+	require.Len(t, encoded, size)
+
+	invalid := vector.NewVec(types.New(types.T_bit, 65, 0), mp)
+	defer invalid.Free(mp)
+	require.NoError(t, vector.AppendFixed(invalid, uint64(0), true, mp))
+	require.NoError(t, vector.AppendFixed(invalid, uint64(1), false, mp))
+	encoder, ok := NewOpaqueValueEncoder(nil, invalid)
+	require.True(t, ok)
+	size, err = encoder.Size(0)
+	require.NoError(t, err)
+	require.Equal(t, 2, size)
+	encoded, err = encoder.Append(nil, 0)
+	require.NoError(t, err)
+	require.True(t, types.DecodeJson(encoded).IsNull())
+	_, err = encoder.Size(1)
+	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
+	prefix := []byte("prefix")
+	encoded, err = encoder.Append(prefix, 1)
+	require.ErrorContains(t, err, "cannot cast BIT(65) to json")
+	require.Equal(t, prefix, encoded)
+}
+
 func TestFromVectorGeometryAndNull(t *testing.T) {
 	mp := mpool.MustNewZero()
 	geometry := vector.NewVec(types.T_geometry.ToType(), mp)

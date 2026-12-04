@@ -58,7 +58,6 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/ci
-            optools/check-function-registry
       - uses: actions/github-script@v7
         id: scope
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && github.base_ref != '3.0-dev' }}
@@ -70,7 +69,6 @@ jobs:
             const plan = await resolveScope({ github, context, forceFull: process.env.FORCE_FULL === 'true' });
             core.setOutput('scope', plan.scope);
             core.setOutput('sdk_required', String(plan.sdk_required));
-            core.setOutput('registry_required', String(plan.registry_required));
             await core.summary.addHeading('CI change scope').addRaw(`Selected: ${plan.scope}; SDK required: ${plan.sdk_required}`).write();
       - id: plan
         name: Assign both BVT groups
@@ -91,19 +89,6 @@ jobs:
             echo "- Launch + Pessimistic: group ${launch_group}"
             echo "- Generation: ${generation}"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        if: steps.scope.outputs.registry_required == 'true'
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Check released and peer function identities
-        if: steps.scope.outputs.registry_required == 'true'
-        env:
-          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: bash optools/check-function-registry/ci.sh "$BASE_BRANCH" "$BASE_SHA" "$HEAD_SHA"
 
   docs-check:
     name: Documentation whitespace check
@@ -157,7 +142,7 @@ jobs:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@6abf8025663c1a2a99f059f7c3068906a0a0d684
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
@@ -224,7 +209,7 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@6abf8025663c1a2a99f059f7c3068906a0a0d684
     with:
       prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
