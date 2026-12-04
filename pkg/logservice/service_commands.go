@@ -110,6 +110,9 @@ func (s *Service) handleStartReplica(cmd pb.ScheduleCommand) {
 	change := cmd.ConfigChange
 	shardID, replicaID := change.Replica.ShardID, change.Replica.ReplicaID
 	nonVoting := change.ChangeType == pb.StartNonVotingReplica
+	if s.store.localReplicaPresentWithRole(shardID, replicaID, nonVoting) {
+		return
+	}
 	if cmd.UUID != s.ID() || change.Replica.UUID != s.ID() ||
 		(len(change.InitialMembers) > 0 && (nonVoting || change.InitialMembers[replicaID] != s.ID())) {
 		return

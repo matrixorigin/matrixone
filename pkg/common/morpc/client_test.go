@@ -51,6 +51,120 @@ type blockingCreateFactory struct {
 	backend *testBackend
 }
 
+type contextInitFactory struct {
+	BackendFactory
+	started chan struct{}
+	first   Backend
+	calls   atomic.Int32
+}
+
+func (f *contextInitFactory) CreateWithContext(ctx context.Context, _ string, _ ...BackendOption) (Backend, error) {
+	if f.calls.Add(1) == 1 {
+		return f.first, nil
+	}
+	close(f.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestNewClientWithContextCancelsInitialBackend(t *testing.T) {
+	first := &testBackend{activeTime: time.Now()}
+	factory := &contextInitFactory{
+		BackendFactory: newTestBackendFactory(),
+		started:        make(chan struct{}),
+		first:          first,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	type result struct {
+		client RPCClient
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := NewClientWithContext(ctx, "", factory, WithClientInitBackends([]string{"first", "target"}, []int{1, 1}))
+		done <- result{client: c, err: err}
+	}()
+	select {
+	case <-factory.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend initialization did not start")
+	}
+	cancel()
+	select {
+	case got := <-done:
+		require.Nil(t, got.client)
+		require.ErrorIs(t, got.err, context.Canceled)
+		require.Eventually(t, func() bool {
+			first.RLock()
+			defer first.RUnlock()
+			return first.closed
+		}, time.Second, 10*time.Millisecond, "partially initialized backends must be closed")
+	case <-time.After(time.Second):
+		t.Fatal("backend initialization did not stop after cancellation")
+	}
+}
+
+func TestNewClientWithContextDoesNotWaitForPartialCleanup(t *testing.T) {
+	blocked := &blockingCloseBackend{
+		testBackend: &testBackend{activeTime: time.Now()},
+		started:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(blocked.release) }) }
+	t.Cleanup(unblock)
+	factory := &contextInitFactory{
+		BackendFactory: newTestBackendFactory(),
+		started:        make(chan struct{}),
+		first:          blocked,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewClientWithContext(ctx, "", factory, WithClientInitBackends([]string{"first", "target"}, []int{1, 1}))
+		done <- err
+	}()
+	select {
+	case <-factory.started:
+	case <-time.After(time.Second):
+		t.Fatal("second backend initialization did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("constructor waited for partial backend cleanup")
+	}
+	select {
+	case <-blocked.started:
+	case <-time.After(time.Second):
+		t.Fatal("partial backend cleanup did not start")
+	}
+	unblock()
+	require.Eventually(t, func() bool {
+		blocked.RLock()
+		defer blocked.RUnlock()
+		return blocked.closed
+	}, time.Second, 10*time.Millisecond, "partial backend cleanup did not finish")
+}
+
+func TestNewClientWithContextDoesNotStartCanceledBackend(t *testing.T) {
+	factory := &contextInitFactory{
+		BackendFactory: newTestBackendFactory(),
+		started:        make(chan struct{}),
+		first:          &testBackend{activeTime: time.Now()},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c, err := NewClientWithContext(ctx, "", factory, WithClientInitBackends([]string{"target"}, []int{1}))
+	require.Nil(t, c)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, factory.calls.Load())
+}
+
 type resetPublicationFactory struct {
 	firstEntered  chan struct{}
 	firstRelease  chan struct{}
@@ -277,12 +391,12 @@ func TestCreateBackendLocked(t *testing.T) {
 		assert.NoError(t, c.Close())
 	}()
 
-	b, err := c.createBackendLocked("b1")
+	b, err := c.createBackendLocked(context.Background(), "b1")
 	assert.NoError(t, err)
 	assert.Equal(t, 1, len(c.mu.backends["b1"]))
 	assert.NotNil(t, b)
 
-	b, err = c.createBackendLocked("b1")
+	b, err = c.createBackendLocked(context.Background(), "b1")
 	assert.Error(t, err)
 	assert.Nil(t, b)
 	assert.Equal(t, 1, len(c.mu.backends["b1"]))
@@ -1096,7 +1210,7 @@ func TestCloseBackendForSynchronouslyDetachesOnlyTarget(t *testing.T) {
 	require.False(t, otherClosed)
 
 	c.mu.Lock()
-	replacement, err := c.createBackendLocked("target")
+	replacement, err := c.createBackendLocked(context.Background(), "target")
 	c.mu.Unlock()
 	require.NoError(t, err)
 	require.NotNil(t, replacement)
@@ -1797,7 +1911,7 @@ func TestLockedBackendCannotClosedWithGCIdleTask(t *testing.T) {
 	globalClientGC.unregister(c)
 
 	c.mu.Lock()
-	b, err := c.createBackendLocked("b1")
+	b, err := c.createBackendLocked(context.Background(), "b1")
 	c.mu.Unlock()
 	assert.NoError(t, err)
 	assert.NotNil(t, b)
