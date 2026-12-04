@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1265,9 +1266,9 @@ func (s *trackingTempTableSession) RemoveTempTable(dbName, alias string) {
 	delete(s.tables, dbName+"."+alias)
 }
 
-func (s *trackingTempTableSession) RemoveTempTableByRealName(realName string) {
+func (s *trackingTempTableSession) RemoveTempTableByRealName(dbName, realName string) {
 	for alias, real := range s.tables {
-		if real == realName {
+		if real == realName && strings.HasPrefix(alias, dbName+".") {
 			delete(s.tables, alias)
 		}
 	}
@@ -2528,13 +2529,11 @@ func TestDropIndexChildRelationPreservesCleanupOnFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name                          string
 		lookupErr, incrErr, deleteErr error
-		temporary                     bool
 	}{
-		{name: "lookup", lookupErr: failure, temporary: true},
-		{name: "auto increment", incrErr: failure, temporary: true},
-		{name: "delete", deleteErr: failure, temporary: true},
-		{name: "temporary success", temporary: true},
-		{name: "persistent success"},
+		{name: "lookup", lookupErr: failure},
+		{name: "auto increment", incrErr: failure},
+		{name: "delete", deleteErr: failure},
+		{name: "success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -2563,20 +2562,15 @@ func TestDropIndexChildRelationPreservesCleanupOnFailure(t *testing.T) {
 				}
 			}
 			c := &Compile{proc: proc}
-			err := c.dropIndexChildRelation(db, "hidden", tc.temporary)
+			err := c.dropIndexChildRelation(db, "hidden")
 			if tc.lookupErr != nil || tc.incrErr != nil || tc.deleteErr != nil {
 				require.ErrorIs(t, err, failure)
 			} else {
 				require.NoError(t, err)
 			}
-			if err == nil && tc.temporary {
-				_, ok := session.GetTempTable("db", "uk")
-				require.False(t, ok)
-			} else {
-				real, ok := session.GetTempTable("db", "uk")
-				require.True(t, ok)
-				require.Equal(t, "hidden", real)
-			}
+			real, ok := session.GetTempTable("db", "uk")
+			require.True(t, ok)
+			require.Equal(t, "hidden", real)
 			require.Equal(t, "other", session.tables["db.keep"])
 			if tc.lookupErr != nil {
 				require.Zero(t, service.calls)

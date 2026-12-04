@@ -277,8 +277,7 @@ func (s *service) reconcileUncertainBootstrapTxn(ctx context.Context) error {
 			return err
 		}
 		if bootstrapped {
-			s.completeBootstrap()
-			return nil
+			return s.completeBootstrap(ctx)
 		}
 		if err := waitBootstrapRetry(ctx); err != nil {
 			return err
@@ -411,11 +410,10 @@ func (s *service) execBootstrap(ctx context.Context) (bool, error) {
 		s.logger.Error("bootstrap system init failed", zap.Error(err))
 		return txnBodyCompleted, err
 	}
-	s.completeBootstrap()
-	return true, nil
+	return true, s.completeBootstrap(ctx)
 }
 
-func (s *service) completeBootstrap() {
+func (s *service) completeBootstrap(ctx context.Context) error {
 	s.logger.Info("bootstrap system init completed")
 
 	if s.client != nil {
@@ -423,10 +421,13 @@ func (s *service) completeBootstrap() {
 
 		// if we bootstrapped, in current cn, we must wait logtails to be applied. All subsequence operations need to see the
 		// bootstrap data.
-		s.client.SyncLatestCommitTS(s.now())
+		if err := s.client.SyncLatestCommitTS(ctx, s.now()); err != nil {
+			return err
+		}
 	}
 
 	s.logger.Info("successfully completed bootstrap")
+	return nil
 }
 
 func (s *service) now() timestamp.Timestamp {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -51,6 +52,7 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
@@ -154,11 +156,11 @@ type Session struct {
 	showStmtType    ShowStatementType
 	userDefinedVars map[string]*UserDefinedVar
 	// tempTables records the relationship between the temporary table created by the session and the actual table.
-	// Key: dbName.alias, Value: realName
-	tempTables map[string]string
+	// Key: database and alias, Value: realName
+	tempTables map[tempTableEntry]string
 	// tempTablesRev records the reverse relationship.
-	// Key: realName, Value: dbName.alias
-	tempTablesRev map[string]string
+	// Key: database and realName, Value: database and alias
+	tempTablesRev map[tempTableEntry]tempTableEntry
 	// tempTableVersion changes whenever the session's temporary-table name
 	// resolution changes. Prepared statements use it to invalidate plans that
 	// were built against an older temporary-table mapping.
@@ -429,15 +431,18 @@ func (ses *Session) GetUserDefinedVar(name string) (*UserDefinedVar, error) {
 func (ses *Session) AddTempTable(dbName, alias, realName string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := dbName + "." + alias
+	key := tempTableEntry{db: dbName, name: alias}
 	if oldRealName, ok := ses.tempTables[key]; ok {
 		if oldRealName == realName {
 			return
 		}
-		delete(ses.tempTablesRev, oldRealName)
+		reverseKey := tempTableEntry{db: dbName, name: oldRealName}
+		if ses.tempTablesRev[reverseKey] == key {
+			delete(ses.tempTablesRev, reverseKey)
+		}
 	}
 	ses.tempTables[key] = realName
-	ses.tempTablesRev[realName] = key
+	ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}] = key
 	ses.tempTableVersion++
 }
 
@@ -445,7 +450,7 @@ func (ses *Session) AddTempTable(dbName, alias, realName string) {
 func (ses *Session) GetTempTable(dbName, alias string) (string, bool) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	val, ok := ses.tempTables[dbName+"."+alias]
+	val, ok := ses.tempTables[tempTableEntry{db: dbName, name: alias}]
 	return val, ok
 }
 
@@ -469,22 +474,31 @@ func (ses *Session) advanceDDLVersion() {
 func (ses *Session) RemoveTempTable(dbName, alias string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	key := dbName + "." + alias
+	key := tempTableEntry{db: dbName, name: alias}
 	if realName, ok := ses.tempTables[key]; ok {
-		delete(ses.tempTables, key)
-		delete(ses.tempTablesRev, realName)
-		ses.tempTableVersion++
+		ses.removeTempTableLocked(key, realName)
 	}
 }
 
-// RemoveTempTableByRealName removes the temporary table alias by its real name
-func (ses *Session) RemoveTempTableByRealName(realName string) {
+// removeTempTableLocked removes the mapping only if it still names the expected table.
+func (ses *Session) removeTempTableLocked(key tempTableEntry, realName string) {
+	if current, ok := ses.tempTables[key]; !ok || current != realName {
+		return
+	}
+	delete(ses.tempTables, key)
+	reverseKey := tempTableEntry{db: key.db, name: realName}
+	if ses.tempTablesRev[reverseKey] == key {
+		delete(ses.tempTablesRev, reverseKey)
+	}
+	ses.tempTableVersion++
+}
+
+// RemoveTempTableByRealName removes the temporary table alias by its qualified real name.
+func (ses *Session) RemoveTempTableByRealName(dbName, realName string) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	if alias, ok := ses.tempTablesRev[realName]; ok {
-		delete(ses.tempTables, alias)
-		delete(ses.tempTablesRev, realName)
-		ses.tempTableVersion++
+	if alias, ok := ses.tempTablesRev[tempTableEntry{db: dbName, name: realName}]; ok {
+		ses.removeTempTableLocked(alias, realName)
 	}
 }
 
@@ -825,8 +839,8 @@ func NewSession(
 	atomic.StoreInt32(&ses.sqlModeNoAutoValueOnZero, -1)
 
 	ses.userDefinedVars = make(map[string]*UserDefinedVar)
-	ses.tempTables = make(map[string]string)
-	ses.tempTablesRev = make(map[string]string)
+	ses.tempTables = make(map[tempTableEntry]string)
+	ses.tempTablesRev = make(map[tempTableEntry]tempTableEntry)
 	ses.prepareStmts = make(map[string]*PrepareStmt)
 	// For seq init values.
 	ses.seqCurValues = make(map[uint64]string)
@@ -888,57 +902,85 @@ func (ses *Session) ReserveConnAndClose() {
 	ses.Close()
 }
 
-func (ses *Session) Close() {
-	// Clean up temporary tables
-	type tempTableEntry struct {
-		dbName   string
+// dropTemporaryTables drops the registered owner tables within the caller's
+// context and the session cleanup budget. Each owner DROP handles its indexes.
+func (ses *Session) dropTemporaryTables(ctx context.Context) error {
+	type cleanupTable struct {
+		alias    tempTableEntry
 		realName string
 	}
-	var tempTables []tempTableEntry
 	ses.mu.Lock()
-	for key, realName := range ses.tempTables {
-		if db, _, ok := strings.Cut(key, "."); ok {
-			tempTables = append(tempTables, tempTableEntry{dbName: db, realName: realName})
-		} else {
-			tempTables = append(tempTables, tempTableEntry{realName: realName})
-		}
+	tables := make([]cleanupTable, 0, len(ses.tempTables))
+	for alias, realName := range ses.tempTables {
+		tables = append(tables, cleanupTable{alias: alias, realName: realName})
 	}
-	ses.tempTables = nil
-	ses.tempTablesRev = nil
 	ses.mu.Unlock()
+	if len(tables) == 0 {
+		return nil
+	}
 
-	if len(tempTables) > 0 {
-		go func() {
-			// use a new context to clean up temp tables
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if tenant := ses.GetTenantInfo(); tenant != nil {
+		ctx = defines.AttachAccount(ctx, tenant.GetTenantID(), tenant.GetUserID(), tenant.GetDefaultRoleID())
+	}
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
 
-			_, _ = ExecuteFuncWithRecover(func() error {
-				// Use an independent background executor.
-				// We use a "minimal" session or just a way to run SQL.
-				// Here we can use the service's background executor if available,
-				// or just create one that doesn't depend on the closing session's pool.
-				// For now, to keep it simple and following the suggestion of "independent executor",
-				// we'll use GetBackgroundExec but we need to be careful.
-				// Actually, the suggestion implies we should not block Close.
-				// In MatrixOne, we can use the internal executor.
+	// Use the service SQL executor for physical table names. Its transaction
+	// uses the cleanup context through admission and commit, and it cannot
+	// drop the session alias before the catalog change commits.
+	rt := moruntime.ServiceRuntime(ses.GetService())
+	if rt == nil {
+		return moerr.NewInternalError(ctx, "temporary table cleanup SQL executor is unavailable")
+	}
+	value, _ := rt.GetGlobalVariables(moruntime.InternalSQLExecutor)
+	sqlExecutor, ok := value.(executor.SQLExecutor)
+	if !ok {
+		return moerr.NewInternalError(ctx, "temporary table cleanup SQL executor is unavailable")
+	}
+	preserveIdentifierCase := int64(0)
+	opts := executor.Options{}.
+		WithAccountID(accountID).
+		WithMinCommittedTS(ses.getLastCommitTS()).
+		WithLowerCaseTableNames(&preserveIdentifierCase)
+	var dropErrors []error
+	for _, table := range tables {
+		if ctx.Err() != nil {
+			break
+		}
+		name := quoteIdentifierForSQL(table.realName)
+		if table.alias.db != "" {
+			name = quoteIdentifierForSQL(table.alias.db) + "." + name
+		}
+		err, _ := ExecuteFuncWithRecover(func() error {
+			result, err := sqlExecutor.Exec(ctx, "DROP TABLE IF EXISTS "+name, opts)
+			result.Close()
+			return err
+		})
+		if err != nil {
+			dropErrors = append(dropErrors, errors.Join(
+				moerr.NewInternalErrorf(ctx, "drop temporary table %s", name), err))
+			continue
+		}
+		ses.mu.Lock()
+		ses.removeTempTableLocked(table.alias, table.realName)
+		ses.mu.Unlock()
+	}
+	return errors.Join(append(dropErrors, context.Cause(ctx))...)
+}
 
-				bh := ses.GetBackgroundExec(ctx)
-				defer bh.Close()
-				for _, tbl := range tempTables {
-					var dropSQL string
-					if tbl.dbName != "" {
-						dropSQL = fmt.Sprintf("DROP TABLE IF EXISTS `%s`.`%s`", tbl.dbName, tbl.realName)
-					} else {
-						dropSQL = fmt.Sprintf("DROP TABLE IF EXISTS %s", tbl.realName)
-					}
-					if err := bh.Exec(ctx, dropSQL); err != nil {
-						logutil.Errorf("failed to drop temp table %s: %v", tbl.realName, err)
-					}
-				}
-				return nil
-			})
-		}()
+func (ses *Session) Close() {
+	// The connection is already being closed, but its catalog cleanup is
+	// still owned by the frontend and can use the remaining dependencies.
+	cleanupCtx := context.WithoutCancel(ses.getCleanupContext())
+	if err := ses.dropTemporaryTables(cleanupCtx); err != nil {
+		logutil.Error("temporary table cleanup failed", zap.Error(err))
 	}
 
 	if ses.proc != nil {
@@ -959,6 +1001,8 @@ func (ses *Session) Close() {
 	defer ses.mu.Unlock()
 	ses.feSessionImpl.Close()
 	ses.feSessionImpl.Clear()
+	ses.tempTables = nil
+	ses.tempTablesRev = nil
 	ses.respr = nil
 	ses.mrs = nil
 	ses.data = nil
@@ -1038,23 +1082,6 @@ func (ses *Session) IsBackgroundSession() bool {
 	return false
 }
 
-func (ses *Session) cachePlan(sql string, stmts []tree.Statement, plans []*plan.Plan, versions ...int64) {
-	if len(sql) == 0 {
-		return
-	}
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	if ses.planCache == nil {
-		freeStmts(stmts)
-		return
-	}
-	protocolVersion := currentProtocolVersion(ses.proc)
-	if len(versions) > 0 {
-		protocolVersion = versions[0]
-	}
-	ses.planCache.cache(sql, stmts, plans, protocolVersion)
-}
-
 func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 	if len(sql) == 0 {
 		return nil
@@ -1070,18 +1097,6 @@ func (ses *Session) getCachedPlan(sql string) *cachedPlan {
 		return nil
 	}
 	return cached
-}
-
-func (ses *Session) isCached(sql string) bool {
-	if len(sql) == 0 {
-		return false
-	}
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	if ses.planCache == nil {
-		return false
-	}
-	return ses.planCache.isCached(sql)
 }
 
 func (ses *Session) cleanCache() {
@@ -2219,12 +2234,18 @@ func (ses *Session) reset(ctx context.Context, prev *Session) error {
 			zap.Error(err))
 		return err
 	}
-	if ctx != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
+	cleanupCtx := ctx
+	if cleanupCtx == nil {
+		cleanupCtx = rollbackCtx
 	}
-	// close the previous session.
+	// Keep the previous session registered and responsible for any unfinished
+	// drops until cleanup succeeds and the connection can be reused.
+	if err := prev.dropTemporaryTables(cleanupCtx); err != nil {
+		return err
+	}
+	if cause := context.Cause(cleanupCtx); cause != nil {
+		return cause
+	}
 	prev.ReserveConnAndClose()
 	return nil
 }

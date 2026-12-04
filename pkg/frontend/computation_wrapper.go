@@ -100,6 +100,7 @@ type TxnComputationWrapper struct {
 	// protocolVersion is captured when plan is built. The session plan cache
 	// uses it instead of the version observed later when execution completes.
 	protocolVersion int64
+	indexStats      []indexPrefixDependency
 }
 
 func InitTxnComputationWrapper(
@@ -159,6 +160,7 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 }
 
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
+	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.publishedView = nil
 	cwft.freeStmt()
@@ -184,6 +186,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
+	cwft.indexStats = nil
 	cwft.plan = nil
 	cwft.publishedView = nil
 	cwft.proc = nil
@@ -295,18 +298,22 @@ func (cwft *TxnComputationWrapper) bindStatementPlan(execCtx *ExecCtx, foregroun
 		cwft.ses.SetAccountId(accountID)
 	}
 	if cwft.plan != nil {
-		return nil
+		if len(cwft.indexStats) == 0 || !cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
+			return nil
+		}
+		cwft.plan, cwft.publishedView = nil, nil
 	}
-	cwft.protocolVersion = currentProtocolVersion(cwft.proc)
-	p, err := withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
+	var attempt *publishedViewAttempt
+	p, err := withMaxExecutionBinding(execCtx, func() (p *plan.Plan, err error) {
 		if tcc, selectStmt := publishedViewSelectEntry(execCtx, cwft.ses, cwft.stmt); tcc != nil {
-			p, attempt, err := buildForegroundPublishedView(tcc, selectStmt, execCtx.input.isPreparedExpr())
-			cwft.publishedView = attempt
+			p, attempt, err = buildForegroundPublishedView(tcc, selectStmt, execCtx.input.isPreparedExpr())
 			return p, err
 		}
 		return buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr())
 	})
-	cwft.plan = p
+	if err == nil {
+		cwft.plan, cwft.publishedView = p, attempt
+	}
 	return err
 }
 

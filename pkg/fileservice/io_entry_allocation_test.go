@@ -20,6 +20,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -132,9 +133,9 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 				Policy:   SkipMemoryCache | SkipDiskCacheWrites | SkipFullFilePreloads,
 				Entries: []IOEntry{{
 					Size: 1,
-					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
-						return CacheOriginalData(ctx, r, data, cacheAllocator)
-					},
+					ToCacheData: CacheDataConstructor{Decode: func(ctx context.Context, r io.Reader, data []byte, _ CacheDataAllocator) (fscache.Data, error) {
+						return CacheOriginalData.Decode(ctx, r, data, cacheAllocator)
+					}},
 				}},
 			}
 			t.Cleanup(vector.Release)
@@ -304,7 +305,7 @@ func TestLocalFSReadPublishesReusedDataOnSuccess(t *testing.T) {
 			reserved := []byte("abc")[:1]
 			vector := &IOVector{
 				FilePath: path,
-				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: tc.convert}},
+				Entries:  []IOEntry{{Size: tc.size, Data: reserved, ToCacheData: CacheDataConstructor{Decode: tc.convert}}},
 			}
 			t.Cleanup(vector.Release)
 
@@ -325,4 +326,64 @@ func TestLocalFSReadPublishesReusedDataOnSuccess(t *testing.T) {
 			require.Zero(t, allocator.calls)
 		})
 	}
+}
+
+func TestStreamConversionOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		size      int64
+		readAll   bool
+		wantValue bool
+		wantErr   error
+	}{
+		{"close after a prefix", 3, false, false, nil},
+		{"unknown length prefix", -1, false, false, nil},
+		{"confirmed EOF", -1, true, true, nil},
+		{"short source", 4, true, false, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rc io.ReadCloser
+			e := IOEntry{Size: tc.size, ReadCloserForRead: &rc, ToCacheData: CacheOriginalData}
+			e.setReadCloser(t.Context(), io.NopCloser(strings.NewReader("abc")), DefaultCacheDataAllocator())
+			if tc.readAll {
+				_, err := io.Copy(io.Discard, rc)
+				require.ErrorIs(t, err, tc.wantErr)
+			} else {
+				_, err := io.ReadFull(rc, make([]byte, 1))
+				require.NoError(t, err)
+			}
+			require.ErrorIs(t, rc.Close(), tc.wantErr)
+			value := e.CachedData
+			require.ErrorIs(t, rc.Close(), tc.wantErr)
+			require.Equal(t, value, e.CachedData)
+			if tc.wantValue {
+				require.NotNil(t, value)
+				defer value.Release()
+				require.Equal(t, "abc", string(value.Bytes()))
+			} else {
+				require.Nil(t, value)
+			}
+		})
+	}
+
+	t.Run("close unblocks an active read", func(t *testing.T) {
+		r, w := io.Pipe()
+		defer w.Close()
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		var rc io.ReadCloser
+		e := IOEntry{Size: -1, ReadCloserForRead: &rc, ToCacheData: CacheOriginalData}
+		e.setReadCloser(t.Context(), &readCloser{r: readerFunc(func(b []byte) (int, error) {
+			close(started)
+			return r.Read(b)
+		}), closeFunc: r.Close}, DefaultCacheDataAllocator())
+		go func() {
+			_, err := rc.Read(make([]byte, 1))
+			done <- err
+		}()
+		<-started
+		require.ErrorIs(t, rc.Close(), io.ErrClosedPipe)
+		require.ErrorIs(t, <-done, io.ErrClosedPipe)
+		require.Nil(t, e.CachedData)
+	})
 }

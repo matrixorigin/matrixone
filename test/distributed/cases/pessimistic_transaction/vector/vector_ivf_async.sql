@@ -148,7 +148,9 @@ select * from ivf3 order by L2_DISTANCE(b, "[0, 0, 0, 0, 0, 101, 82, 4, 2, 0, 0,
 
 -- select ivf4
 
--- Ordinary ordering includes the NULL row. Explicit POST exercises the async index.
+-- Ordinary ID-only ANN omits the NULL row once the async entries are ready.
+select a, b from ivf4 order by L2_DISTANCE(c, "[2,2,3]") LIMIT 6;
+-- Projecting the async score instead keeps the ordinary SQL distance and NULL row.
 select *, L2_DISTANCE(c, "[2,2,3]") from ivf4 order by L2_DISTANCE(c, "[2,2,3]") LIMIT 6;
 select *, L2_DISTANCE(c, "[2,2,3]") from ivf4 order by L2_DISTANCE(c, "[2,2,3]") LIMIT 6 by rank with option 'mode=post';
 

@@ -60,7 +60,7 @@ func syncAuthenticatedClusterCommit(t *testing.T, ctx context.Context, c embed.C
 	for _, cn := range services {
 		_, err := cn.GetTimestampWaiter().GetTimestamp(ctx, committed)
 		require.NoError(t, err, "wait for commit %s on CN %s", committed.DebugString(), cn.ID())
-		cn.GetTxnClient().SyncLatestCommitTS(committed)
+		require.NoError(t, cn.GetTxnClient().SyncLatestCommitTS(ctx, committed))
 	}
 }
 

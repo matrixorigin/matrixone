@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -55,6 +57,7 @@ type ivfIndexContext struct {
 	params          string
 	nThread         int64
 	nProbe          int64
+	probesAllLists  bool
 	pushdownEnabled bool
 
 	// Auto mode support.
@@ -1131,6 +1134,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
+	// ivf_search reads index metadata, centroids and entries in the statement
+	// transaction. A historical table scan must rank the vectors at its own timestamp.
+	if vecCtx.rankOption == nil && IsSnapshotValid(vecCtx.scanNode.GetScanSnapshot()) {
+		return nil, nil
+	}
 
 	if vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "force" {
 		return nil, nil
@@ -1217,8 +1225,10 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	scanTag := scanNode.BindingTags[0]
 	partType := scanNode.TableDef.Cols[partPos].Typ
 	ordinarySort := vecCtx.rankOption == nil
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
+	// Stored NULL vectors are not ANN candidates. Only relax the old
+	// restriction for a literal probe against the current source snapshot.
+	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
+	if nullableSource && (isAutoMode || vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
@@ -1244,6 +1254,14 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		lit := vecLitArg.GetLit()
 		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
+		}
+		// The reader checks width even on an empty or all-NULL source, where
+		// the relational expression need not evaluate a distance at all.
+		if nullableSource {
+			t := types.T(partType.Id)
+			if !t.IsArrayRelate() || partType.Width <= 0 || len(lit.GetVecVal()) != int(partType.Width)*t.ToType().GetArrayElementSize() {
+				return nil, nil
+			}
 		}
 	}
 
@@ -1275,7 +1293,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 
-	return &ivfIndexContext{
+	ivf := &ivfIndexContext{
 		vecCtx:          vecCtx,
 		metaDef:         metaDef,
 		idxDef:          idxDef,
@@ -1289,12 +1307,28 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		params:          idxDef.IndexAlgoParams,
 		nThread:         nThread.(int64),
 		nProbe:          nProbe,
+		probesAllLists:  totalLists > 0 && nProbe >= totalLists,
 		pushdownEnabled: (mode == "pre"),
 
 		// Auto mode fields.
 		isAutoMode:      isAutoMode,
 		initialStrategy: mode,
-	}, nil
+	}
+	if nullableSource {
+		// Fetching an IVF candidate by SQL equality cannot distinguish signed zeros.
+		if types.T(pkType.Id).IsFloat() {
+			return nil, nil
+		}
+		// A lossy index score is a ranking key, not the SQL distance on the
+		// business row. Only expose a score we can convert to the source value.
+		if projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) {
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourceF32L2(ivf, async) {
+				return nil, err
+			}
+		}
+	}
+	return ivf, nil
 }
 
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
@@ -1358,12 +1392,17 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// IVF opens its internal tables by name in the current account.
+func ivfCanReadSourceByName(scan *plan.Node) bool {
+	ref := scan.ObjRef
+	return ref != nil && ref.SchemaName != "" && ref.SubscriptionName == "" && ref.PubInfo == nil &&
+		!IsSnapshotValid(ref.Snapshot) && !scan.TableDef.IsTemporary
+}
+
 // coveredIvfScalar describes a source equality that the entries query can
 // repeat in the statement transaction without changing its comparison.
 func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
-	ref := scan.ObjRef
-	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
-		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+	if !ivfCanReadSourceByName(scan) {
 		return nil
 	}
 	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
@@ -1477,14 +1516,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if err != nil {
 		return nodeID, err
 	}
-	if distRange != nil {
-		// An exact WHERE bound needs the current source vector in its original precision.
-		// A quantized or asynchronously maintained entry can straddle that bound.
-		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		if asyncIndex || quantization.Exists() {
-			return nodeID, nil
-		}
-	}
 	includeColumns, err := getVectorIndexIncludedColumns(multiTableIndex)
 	if err != nil {
 		return 0, err
@@ -1518,8 +1549,31 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if pushdownFilterSQL == "" && len(includeColumns) == 0 && coveredIvfL2Domain(ivfCtx, filtersWithoutRange, distRange, asyncIndex) {
 		coveredBounds = distRange
 		coveredScalar = coveredIvfScalar(scanNode, filtersWithoutRange[0])
-		// The source or the covered entries search evaluates the original L2.
-		// A squared storage bound can reject a qualifying float32 distance.
+	}
+	// The explicit PRE producer below copies remainingFilters before ranking.
+	// If it enforces the complete source range, the reader must not round it again.
+	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
+		// PRE matches floating keys by numeric equality and reads current IVF
+		// entries. Keep the source sort when either can change row identity.
+		if types.T(ivfCtx.pkType.Id).IsFloat() || IsSnapshotValid(scanNode.ScanSnapshot) {
+			return nodeID, nil
+		}
+		// A projected ORDER BY slot is rewritten to the IVF score below. For
+		// VECF32 its square root can differ from the SQL L2 used by WHERE.
+		if childNode != nil {
+			return nodeID, nil
+		}
+		distRange = nil
+	} else if distRange != nil {
+		// An exact WHERE bound needs the current source vector in its original precision.
+		// A quantized or asynchronously maintained entry can straddle that bound.
+		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
+		if asyncIndex || quantization.Exists() {
+			return nodeID, nil
+		}
+	}
+	if coveredBounds != nil {
+		// Covered entries search applies the original L2 range before ranking.
 		distRange = nil
 	}
 	// Multi-round search may stop on a candidate count only when ivf_search has
@@ -1545,6 +1599,37 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// The exact pre-filter payload can use TagSorted64. During a rolling
 		// upgrade an older remote reader cannot decode that tag, so retain the
 		// original relational plan until the deployment-wide protocol gate rises.
+		return nodeID, nil
+	}
+	if IsSnapshotValid(scanNode.ScanSnapshot) {
+		// An explicit IVF search omits NULL distances before pagination. Rank the
+		// same domain using the source snapshot, after the usual applicability
+		// and protocol checks, without reading current index tables.
+		nonNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(orderExpr)})
+		if err != nil {
+			return nodeID, err
+		}
+		// The source snapshot gives the complete result. An empty AUTO search
+		// would otherwise replay the same exact ranking in PRE mode.
+		if vecCtx.rankOption.GetMode() == "auto" {
+			vecCtx.rankOption.Mode = "force"
+		}
+		builder.stabilizeExactVectorSort(vecCtx)
+		historicalSort := DeepCopyNode(sortNode)
+		historicalSort.Children[0] = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_FILTER, Children: []int32{sortNode.Children[0]}, FilterList: []*plan.Expr{nonNull},
+		}, ctx)
+		if sortNode.Limit == nil {
+			// The pagination owner may be the scan or the projection. Move its
+			// window above the NULL check and apply OFFSET exactly once.
+			if scanNode.Limit != nil {
+				scanNode.Limit, scanNode.Offset = nil, nil
+			} else {
+				projNode.Limit, projNode.Offset = nil, nil
+			}
+			historicalSort.Limit, historicalSort.Offset = vectorResultPagination(vecCtx)
+		}
+		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
 		return nodeID, nil
 	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
@@ -2075,6 +2160,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 	projNode.Children[0] = sortByID
 
+	projectedScore := orderByScore[0].Expr
+	if ordinaryOrder && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+		// Match the SQL distance only in the projection above the final sort.
+		// The unrounded score remains the key for both Top-K stages.
+		projectedScore = &plan.Expr{
+			Typ: makeSimplePlan2Type(types.T_float64),
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{
+					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
+					ObjName: "_ivf_f32_l2_score",
+				},
+				Args: []*plan.Expr{projectedScore},
+			}},
+		}
+	}
+
 	if canIndexOnly {
 		scanToTFMap := buildIvfScanToTableFuncMap(tableFuncTag, tableFuncIncludeColumns, scanNode)
 		if childNode != nil {
@@ -2082,7 +2183,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			projMap := make(map[[2]int32]*plan.Expr)
 			for i, proj := range childNode.ProjectList {
 				if i == int(sortIdx) {
-					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+					projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 					continue
 				}
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = replaceColumnsForExpr(DeepCopyExpr(proj), scanToTFMap)
@@ -2096,7 +2197,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projMap := make(map[[2]int32]*plan.Expr)
 		for i, proj := range childNode.ProjectList {
 			if i == int(sortIdx) {
-				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = DeepCopyExpr(orderByScore[0].Expr)
+				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = projectedScore
 			} else {
 				projMap[[2]int32{childNode.BindingTags[0], int32(i)}] = proj
 			}
@@ -2106,6 +2207,34 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	return nodeID, nil
+}
+
+func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
+	if async || gpumode.GpuMode || ivf.origFuncName != metric.DistFn_L2Distance ||
+		types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	for _, arg := range ivf.vecCtx.distFnExpr.Args {
+		if types.T(arg.Typ.Id) != types.T_array_float32 {
+			return false
+		}
+	}
+	q, _ := sonic.GetFromString(ivf.params, catalog.Quantization)
+	if !q.Exists() {
+		return true
+	}
+	name, err := q.String()
+	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
+}
+
+func projectsIvfOrderScore(proj, child *plan.Node, order *plan.Expr) bool {
+	orderCol := order.GetCol()
+	if child == nil || orderCol == nil || orderCol.RelPos != child.BindingTags[0] {
+		return false
+	}
+	refs := make(map[[2]int32]int)
+	increaseRefCntForExprList(proj.ProjectList, 1, refs)
+	return refs[[2]int32{orderCol.RelPos, orderCol.ColPos}] != 0
 }
 
 func (builder *QueryBuilder) buildPkExprFromNode(nodeID int32, pkType plan.Type, pkName string) *plan.Expr {
@@ -2315,4 +2444,26 @@ func extractColRefs(expr *plan.Expr, tag int32, colRefCnt map[[2]int32]int) {
 			extractColRefs(sub, tag, colRefCnt)
 		}
 	}
+}
+
+// A PRE key producer can evaluate the original L2 predicate before LIMIT.
+// Reapplying it in a reader that ranks by squared L2 can lose keys at a
+// float32 rounding boundary. Keep the reader range when the producer only
+// enforces a scalar domain or the entries have different distance semantics.
+func (builder *QueryBuilder) ivfPreSourceOwnsL2Range(ivf *ivfIndexContext, filters []*plan.Expr, bounds *plan.DistRange, async bool) bool {
+	if bounds == nil || len(filters) == 0 || !ivf.pushdownEnabled || async || gpumode.GpuMode ||
+		ivf.vecCtx.rankOption.GetMode() != "pre" || ivf.vecCtx.hasMembership ||
+		ivf.origFuncName != metric.DistFn_L2Distance || types.T(ivf.partType.Id) != types.T_array_float32 {
+		return false
+	}
+	if q, _ := sonic.Get([]byte(ivf.params), catalog.Quantization); q.Exists() {
+		name, err := q.String()
+		// Explicit quantization previously kept a source sort. A partial
+		// probe can miss every qualifying key in an unprobed list.
+		if err != nil || !strings.EqualFold(name, "float32") || !ivf.probesAllLists {
+			return false
+		}
+	}
+	_, sourceRange := builder.getDistRangeFromFilters(filters, ivf.partPos, ivf.origFuncName, ivf.vecLitArg)
+	return proto.Equal(sourceRange, bounds)
 }

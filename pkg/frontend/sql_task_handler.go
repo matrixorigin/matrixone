@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -93,8 +94,7 @@ func handleCreateSQLTask(ctx context.Context, ses *Session, stmt *tree.CreateSQL
 	if _, err = store.AddSQLTask(ctx, sqlTask); err != nil {
 		return err
 	}
-	syncSQLTaskMetadataCommitTimestamp(ctx, ses)
-	return nil
+	return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
 }
 
 func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTask) error {
@@ -144,8 +144,7 @@ func handleAlterSQLTask(ctx context.Context, ses *Session, stmt *tree.AlterSQLTa
 	if _, err = store.UpdateSQLTask(ctx, []taskservice.SQLTask{sqlTask}, taskservice.WithTaskIDCond(taskservice.EQ, sqlTask.TaskID)); err != nil {
 		return err
 	}
-	syncSQLTaskMetadataCommitTimestamp(ctx, ses)
-	return nil
+	return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
 }
 
 func handleDropSQLTask(ctx context.Context, ses *Session, stmt *tree.DropSQLTask) error {
@@ -171,8 +170,7 @@ func handleDropSQLTask(ctx context.Context, ses *Session, stmt *tree.DropSQLTask
 	if _, err = store.DeleteSQLTask(ctx, taskservice.WithTaskIDCond(taskservice.EQ, sqlTask.TaskID)); err != nil {
 		return err
 	}
-	syncSQLTaskMetadataCommitTimestamp(ctx, ses)
-	return nil
+	return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
 }
 
 func handleExecuteSQLTask(ctx context.Context, ses *Session, stmt *tree.ExecuteSQLTask) error {
@@ -202,14 +200,26 @@ func handleExecuteSQLTask(ctx context.Context, ses *Session, stmt *tree.ExecuteS
 	executor := taskservice.NewSQLTaskExecutor(func() ie.InternalExecutor {
 		return NewInternalExecutor(ses.GetService())
 	}, ts, ses.GetService())
-	if err := executor.ExecuteContext(detachSQLTaskExecuteContext(ctx), spec, true); err != nil {
+	taskCtx := ctx
+	finishTask := func() {}
+	if rm := ses.getRoutineManager(); rm != nil {
+		var err error
+		taskCtx, finishTask, err = rm.startSQLTask(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	err = func() error {
+		defer finishTask()
+		return executor.ExecuteContext(taskCtx, spec, true)
+	}()
+	if err != nil {
 		if err == taskservice.ErrSQLTaskOverlap {
 			return moerr.NewInternalError(ctx, "sql task is already running")
 		}
 		return err
 	}
-	syncSQLTaskMetadataCommitTimestamp(ctx, ses)
-	return nil
+	return syncSQLTaskMetadataCommitTimestamp(ctx, ses)
 }
 
 func handleShowSQLTasks(ctx context.Context, ses *Session, _ *ExecCtx, _ *tree.ShowSQLTasks) error {
@@ -300,10 +310,6 @@ func handleShowSQLTaskRuns(ctx context.Context, ses *Session, _ *ExecCtx, stmt *
 	return trySaveQueryResult(ctx, ses, mrs)
 }
 
-func detachSQLTaskExecuteContext(ctx context.Context) context.Context {
-	return context.WithoutCancel(ctx)
-}
-
 func buildSQLTaskFromStmt(ses *Session, stmt *tree.CreateSQLTask, timeoutSeconds int, now time.Time) (taskservice.SQLTask, error) {
 	tenant := ses.GetTenantInfo()
 	timezone := normalizeSQLTaskTimezone(stmt.Timezone)
@@ -352,18 +358,23 @@ func getSQLTaskService(ctx context.Context, ses *Session) (taskservice.TaskServi
 
 // SQL task metadata is written through task storage, which may connect through another CN.
 // Sync the current CN to the cluster's latest commit ts before returning to the session.
-func syncSQLTaskMetadataCommitTimestamp(ctx context.Context, ses *Session) {
+func syncSQLTaskMetadataCommitTimestamp(ctx context.Context, ses *Session) (err error) {
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, moerr.NewInternalErrorNoCtx("SQL task operation completed, but its metadata visibility wait failed"))
+		}
+	}()
 	if ses == nil || ses.proc == nil || ses.proc.Base == nil {
-		return
+		return nil
 	}
 	qc := ses.proc.Base.QueryClient
 	txnClient := ses.proc.Base.TxnClient
 	if qc == nil || txnClient == nil {
-		return
+		return nil
 	}
 	cluster := clusterservice.GetMOCluster(qc.ServiceID())
 	if cluster == nil {
-		return
+		return nil
 	}
 
 	addresses := make([]string, 0, 4)
@@ -406,9 +417,13 @@ func syncSQLTaskMetadataCommitTimestamp(ctx context.Context, ses *Session) {
 		qc.Release(resp)
 	}
 
-	if hasTS {
-		txnClient.SyncLatestCommitTS(maxCommitTS)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if hasTS {
+		return txnClient.SyncLatestCommitTS(ctx, maxCommitTS)
+	}
+	return nil
 }
 
 func getSQLTaskByName(ctx context.Context, store taskservice.TaskStorage, name string, accountID uint32) (taskservice.SQLTask, error) {

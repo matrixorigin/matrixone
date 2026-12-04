@@ -31,6 +31,7 @@ func TestAggregateExecutorIDs(t *testing.T) {
 	}{
 		{"any_value", ANY_VALUE, aggexec.AggIdOfAny},
 		{"approx_count", APPROX_COUNT, aggexec.AggIdOfApproxCount},
+		{"_index_prefix_frequencies", INDEX_PREFIX_FREQUENCIES, aggexec.AggIdOfIndexPrefixFrequencies},
 		{"avg", AVG, aggexec.AggIdOfAvg},
 		{"avg_tw_cache", AVG_TW_CACHE, aggexec.AggIdOfAvgTwCache},
 		{"avg_tw_result", AVG_TW_RESULT, aggexec.AggIdOfAvgTwResult},
@@ -744,7 +745,9 @@ var predefinedFunids = map[int]int{
 	IVF_EXACT_PK_IN:             638,
 	COMPRESS_V2:                 639,
 	UNCOMPRESS_V2:               640,
-	FUNCTION_END_NUMBER:         641,
+	IVF_F32_L2_SCORE:            641,
+	INDEX_PREFIX_FREQUENCIES:    642,
+	FUNCTION_END_NUMBER:         643,
 }
 
 func Test_funids(t *testing.T) {

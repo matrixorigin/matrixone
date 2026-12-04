@@ -89,9 +89,24 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 	require.NotNil(t, ctx, "exercise the new foreground branch")
 	var first []*plan.Expr
 	for i := range 2 {
-		cw := &TxnComputationWrapper{ses: ses, proc: exec.proc, stmt: stmt}
+		cw := &TxnComputationWrapper{ses: ses, proc: exec.proc, stmt: stmt, protocolVersion: -1}
+		exec.cw = cw
+		if i == 1 {
+			// No sample is available in this fixture. Reuse a plan that saw
+			// the same absence, then simulate invalidation of an older sample.
+			cached := &plan.Plan{}
+			cw.plan = cached
+			cw.indexStats = []indexPrefixDependency{{}}
+			require.NoError(t, cw.bindStatementPlan(exec, true))
+			require.Same(t, cached, cw.plan)
+			require.EqualValues(t, -1, cw.protocolVersion)
+			cw.publishedView = &publishedViewAttempt{bound: &plan2.PublishedViewBindingPlan{Plan: cached}, authorized: true}
+			cw.indexStats[0].version.Revision = 1
+		}
 		require.NoError(t, cw.bindStatementPlan(exec, true))
 		require.Nil(t, cw.publishedView)
+		require.Empty(t, cw.indexStats)
+		require.Equal(t, currentProtocolVersion(exec.proc), cw.protocolVersion)
 		var filters []*plan.Expr
 		for _, n := range cw.plan.GetQuery().Nodes {
 			if n.GetNodeType() == plan.Node_TABLE_SCAN {
@@ -106,6 +121,24 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 			require.Equal(t, first, filters)
 		}
 	}
+
+	// A fresh normal build and its definition-change retry both start a new
+	// dependency generation, even if the wrapper already collected samples.
+	exec.clientSQLRequest = false
+	ordinary := &TxnComputationWrapper{ses: ses, proc: exec.proc, stmt: stmt}
+	exec.cw = ordinary
+	ordinary.indexStats = []indexPrefixDependency{{}}
+	require.NoError(t, ordinary.bindStatementPlan(exec, true))
+	require.Empty(t, ordinary.indexStats)
+	require.Equal(t, currentProtocolVersion(exec.proc), ordinary.protocolVersion)
+	ordinary.indexStats = []indexPrefixDependency{{}}
+	ordinary.protocolVersion = -1
+	retryPlan, err := buildPlanForCompileRetry(exec.reqCtx, ses, ctx, stmt, false)
+	require.NoError(t, err)
+	require.NotSame(t, ordinary.plan, retryPlan)
+	require.Empty(t, ordinary.indexStats)
+	require.Equal(t, currentProtocolVersion(exec.proc), ordinary.protocolVersion)
+	exec.clientSQLRequest = true
 
 	paramSQL, err := mysql.ParseOne(exec.reqCtx, "select k as n from fixture.t where k = ?", 1)
 	require.NoError(t, err)

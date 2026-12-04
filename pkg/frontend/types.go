@@ -879,7 +879,7 @@ type FeSession interface {
 	GetTempTable(dbName, alias string) (string, bool)
 	AddTempTable(dbName, alias, realName string)
 	RemoveTempTable(dbName, alias string)
-	RemoveTempTableByRealName(realName string)
+	RemoveTempTableByRealName(dbName, realName string)
 	SessionLogger
 }
 
