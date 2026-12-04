@@ -31,7 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
-	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1483,57 +1482,11 @@ func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
 	if min(index.TableCnt, objectio.BlockMaxRows)*vectorBytes > keycodec.MembershipKeyChunkBytes {
 		return true
 	}
-	// At narrower widths, budget one global witness pass over the entries'
+	// At narrower widths, compare a conservative full pass over the entries'
 	// fixed key and vector slots before replacing the estimated backfill.
 	backfillBytes := index.Outcnt * vectorBytes
-	witnessSlots := index.TableCnt * float64(pk.FixedLength()+types.VarlenaSize)
-	return backfillBytes > witnessSlots
-}
-
-// stageExactIvfL2Range keeps a declined IVF query on its original source sort.
-// With the scalar equality on the scan, the reader can materialize the wide
-// source vector only for surviving rows. The original L2 comparison still
-// runs before sorting and pagination.
-func (builder *QueryBuilder) stageExactIvfL2Range(nodeID int32, ivf *ivfIndexContext, scalar []*plan.Expr, covered *vectorindex.CoveredScalar) {
-	if covered == nil {
-		return
-	}
-	ctx := ivf.vecCtx
-	scan := ctx.scanNode
-	// Another vector plugin may still choose an indexed plan. It must see
-	// the complete original predicate while considering that plan.
-	for _, idx := range scan.TableDef.Indexes {
-		if idx.IndexName != ivf.metaDef.IndexName && indexplugin.IsVectorIndexAlgo(idx.IndexAlgo) {
-			return
-		}
-	}
-	parent := ctx.childNode
-	if parent == nil {
-		parent = ctx.sortNode
-	}
-	if len(parent.Children) != 1 || parent.Children[0] != scan.NodeId ||
-		scan.Limit != nil || scan.Offset != nil || scan.FilterList[0] != scalar[0] ||
-		!builder.singleConsumerCheck(nodeID)(scan.NodeId) {
-		return
-	}
-	rangeFilter := scan.FilterList[1]
-	// Copying most of a wide column into a second operator costs more than
-	// applying a selective range in the scan. Require a measured scalar NDV
-	// and compare the planner's existing estimates for the two predicates.
-	sel := scalar[0].Selectivity
-	if !hasKnownScanCardinality(scan.Stats) || !(sel > 0 && sel < rangeFilter.Selectivity) ||
-		!(builder.getColNdv(scalar[0].GetF().Args[0].GetCol()) > 0) {
-		return
-	}
-	scan.FilterList = scalar
-	// The range cannot prune blocks. Keep the scan's physical estimates.
-	scan.Stats.Selectivity = sel
-	scan.Stats.Outcnt = scan.Stats.TableCnt * sel
-	parent.Children[0] = builder.appendNode(&plan.Node{
-		NodeType:   plan.Node_FILTER,
-		Children:   []int32{scan.NodeId},
-		FilterList: []*plan.Expr{rangeFilter},
-	}, builder.ctxByNode[scan.NodeId])
+	entrySlots := index.TableCnt * float64(pk.FixedLength()+types.VarlenaSize)
+	return backfillBytes > entrySlots
 }
 
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
@@ -1599,6 +1552,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	// The explicit PRE producer below copies remainingFilters before ranking.
 	// If it enforces the complete source range, the reader must not round it again.
+	requireCoveredL2 := false
 	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
 		// PRE matches floating keys by numeric equality and reads current IVF
 		// entries. Keep the source sort when either can change row identity.
@@ -1607,19 +1561,19 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		// A projected ORDER BY slot is rewritten to the IVF score below. For
 		// VECF32 its square root can differ from the SQL L2 used by WHERE.
-		if childNode != nil {
-			builder.stageExactIvfL2Range(nodeID, ivfCtx, filtersWithoutRange, coveredScalar)
-			return nodeID, nil
-		}
+		requireCoveredL2 = childNode != nil
 		distRange = nil
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.
 		// A quantized or asynchronously maintained entry can straddle that bound.
 		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		if asyncIndex || quantization.Exists() {
-			builder.stageExactIvfL2Range(nodeID, ivfCtx, filtersWithoutRange, coveredScalar)
-			return nodeID, nil
-		}
+		requireCoveredL2 = asyncIndex || quantization.Exists()
+	}
+	// An explicit PRE with matching source-precision entries can apply the
+	// bound in the selected lists and project the SQL F32 distance. Decline
+	// unless the scalar-only index producer below is actually selected.
+	if requireCoveredL2 && (coveredScalar == nil || !ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
+		return nodeID, nil
 	}
 	if coveredBounds != nil {
 		// Covered entries search applies the original L2 range before ranking.
@@ -1795,11 +1749,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	tableFuncNodeID := builder.appendNode(tableFuncNode, ctx)
 
-	err = builder.addBinding(tableFuncNodeID, tree.AliasClause{Alias: tree.Identifier("mo_ivf_alias_0")}, ctx)
-	if err != nil {
-		return 0, err
-	}
-
 	// change doc_id type to the primary type here
 	tableFuncNode.TableDef.Cols[0].Typ = ivfCtx.pkType
 
@@ -1934,6 +1883,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			}
 		}
 
+		if requireCoveredL2 && tblCfg.CoveredScalar == nil {
+			return nodeID, nil
+		}
+
 		// Otherwise the runtime filter will only see the truncated primary key set, causing data loss.
 		// Clear candidate limits only from the copied indexed-table side. A membership subquery may
 		// have its own semantic LIMIT/OFFSET, which must remain intact.
@@ -2055,6 +2008,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 		// The producer already qualified these PKs. Only repeatable predicates
 		// may also serve as access conditions on the row fetch after Top-K.
+		if tblCfg.CoveredScalar != nil {
+			// The synchronous entries already qualified the exact source L2.
+			// A row fetch can use the scalar index without rereading the vector.
+			remainingFilters = filtersWithoutRange
+		}
 		scanNode.FilterList = slices.DeleteFunc(remainingFilters, scalarResultMayChangeWhenRepeated)
 		if builder.canApplyRegularIndex(scanNode) {
 			builder.withSuspendedScanProtection(scanNode.NodeId, func() {
@@ -2169,6 +2127,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = joinNodeID
 	}
 
+	// Register the search only after accepting the plan. The business query
+	// can already use the default alias for its own table.
+	alias := "mo_ivf_alias_0"
+	for i := 1; ctx.bindingByTable[alias] != nil; i++ {
+		alias = fmt.Sprintf("mo_ivf_alias_%d", i)
+	}
+	err = builder.addBinding(tableFuncNodeID, tree.AliasClause{Alias: tree.Identifier(alias)}, ctx)
+	if err != nil {
+		return 0, err
+	}
+
 	tblCfgBytes, err := json.Marshal(tblCfg)
 	if err != nil {
 		return nodeID, err
@@ -2210,7 +2179,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if ordinaryOrder && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+	if (ordinaryOrder || tblCfg.CoveredScalar != nil) && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
 		// Match the SQL distance only in the projection above the final sort.
 		// The unrounded score remains the key for both Top-K stages.
 		projectedScore = &plan.Expr{

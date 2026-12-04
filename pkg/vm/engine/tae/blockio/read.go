@@ -609,7 +609,6 @@ func materializeBlockData(
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
-	options ...objectio.ReadOneBlockOption,
 ) (deleteMask objectio.Bitmap, err error) {
 	if len(columns) != len(colTypes) {
 		return deleteMask, moerr.NewInvalidInputNoCtxf(
@@ -657,7 +656,6 @@ func materializeBlockData(
 		visibilityTS,
 		mp,
 		policy,
-		options...,
 	)
 	if err != nil {
 		return
@@ -762,7 +760,6 @@ func materializeBlockColumnsAtPositions(
 	outputBat *batch.Batch,
 	mp *mpool.MPool,
 	fs fileservice.FileService,
-	options ...objectio.ReadOneBlockOption,
 ) (objectio.Bitmap, error) {
 	if outputBat == nil {
 		return objectio.NullBitmap, moerr.NewInvalidInputNoCtx("nil output batch for block columns")
@@ -797,7 +794,6 @@ func materializeBlockColumnsAtPositions(
 		selectedOutput,
 		mp,
 		fs,
-		options...,
 	)
 }
 
@@ -1012,11 +1008,6 @@ func blockDataReadWithFilter(
 	}
 
 	lateColumns := columnPositionsComplement(earlyColumns, len(columns))
-	var options []objectio.ReadOneBlockOption
-	if len(selectedPhysicalRows) > 0 && len(lateColumns) == 1 && colTypes[lateColumns[0]].Oid == types.T_array_float32 {
-		// The filtered rows are copied into the caller's batch while the sharing lease is held.
-		options = []objectio.ReadOneBlockOption{objectio.ShareScopedDecodedColumn}
-	}
 	ignoredMask, readErr := materializeBlockColumnsAtPositions(
 		ctx,
 		info,
@@ -1030,7 +1021,6 @@ func blockDataReadWithFilter(
 		outputBat,
 		mp,
 		fs,
-		options...,
 	)
 	ignoredMask.Release()
 	if readErr != nil {

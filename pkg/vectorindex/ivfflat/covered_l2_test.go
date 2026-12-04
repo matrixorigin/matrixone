@@ -15,8 +15,6 @@
 package ivfflat
 
 import (
-	"errors"
-	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -39,22 +37,18 @@ import (
 func TestCoveredL2SearchCrossover(t *testing.T) {
 	old, oldNative := runIvfScalarSearch, runIvfCandidateSearch
 	t.Cleanup(func() { runIvfScalarSearch, runIvfCandidateSearch = old, oldNative })
-	// An unverified native result must route all cases through strict SQL.
-	runIvfCandidateSearch = func(_ *sqlexec.SqlProcess, _ string, _ []byte) (executor.Result, error) {
-		return executor.Result{Batches: []*batch.Batch{batch.NewWithSize(0)}}, nil
-	}
 	for _, tc := range []struct {
-		name                                 string
-		domain, lists, probeRows, globalRows int
-		wantProbe, wantGlobal, returnGlobal  bool
+		name                string
+		domain, lists, rows int
+		restrictList        bool
+		nativeEmpty         bool
 	}{
-		{"small scalar domain", 100, 2, 0, 5, false, true, true},
-		{"all lists", 101, 1, 0, 5, false, true, true},
-		{"probe proves large domain", 200, 2, 101, 0, true, false, false},
-		{"global exactly one hundred", 200, 2, 6, 100, true, true, true},
-		{"large global retains sparse probe", 200, 2, 2, 101, true, true, false},
-		{"empty probe and large global", 200, 2, 0, 101, true, true, false},
-		{"empty global", 200, 2, 0, 0, true, true, true},
+		{name: "small scalar domain", domain: 100, lists: 2, rows: 4},
+		{name: "all lists", domain: 101, lists: 1, rows: 4},
+		{name: "full page in selected list", domain: 101, lists: 2, rows: 4, restrictList: true},
+		{name: "short page in selected list", domain: 101, lists: 2, rows: 2, restrictList: true},
+		{name: "empty selected list", domain: 101, lists: 2, restrictList: true},
+		{name: "certified empty selected list", domain: 101, lists: 2, restrictList: true, nativeEmpty: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
@@ -83,72 +77,55 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 			rt.CoveredL2Table = &vectorindex.IndexTableConfig{DbName: "db", SrcTable: "new`name", PKey: "id", EntriesTable: "entries", PKeyType: int32(types.T_int64), UpperBoundType: int8(plan.BoundType_EXCLUSIVE), UpperBound: 2.5, CoveredScalar: &scalar}
 			// The cached index may come from a different statement.
 			tbl := vectorindex.IndexTableConfig{SrcTable: "old_name"}
-			var sawProbe, sawGlobal bool
+			nativeCalls, strictCalls := 0, 0
+			checkScope := func(sql string) {
+				t.Helper()
+				require.Equal(t, tc.restrictList, strings.Contains(sql, " IN (1)"))
+				require.Contains(t, sql, " ORDER BY vec_dist LIMIT 4")
+			}
+			runIvfCandidateSearch = func(_ *sqlexec.SqlProcess, sql string, _ []byte) (executor.Result, error) {
+				nativeCalls++
+				checkScope(sql)
+				if tc.nativeEmpty {
+					return executor.Result{}, nil
+				}
+				// An invalid certificate forces strict SQL to check the same lists.
+				return executor.Result{Batches: []*batch.Batch{batch.NewWithSize(0)}}, nil
+			}
 			runIvfScalarSearch = func(_ *sqlexec.SqlProcess, sql, value string) (executor.Result, error) {
+				strictCalls++
+				checkScope(sql)
 				require.Contains(t, sql, "`__mo_index_pri_col` IN (SELECT `id` FROM `db`.`new``name` WHERE `fi``le` = "+comparison+")")
 				require.Equal(t, scalar.Value, value)
 				require.NotContains(t, sql, value)
 				require.Contains(t, sql, " < CAST('2.5' AS DOUBLE)")
 				require.Contains(t, sql, metric.MetricTypeToDistFuncName[metric.Metric_L2sqDistance]+"(")
-				probed := strings.Contains(sql, " IN (1)")
-				rows := tc.globalRows
-				var first int64 = 1
-				if probed {
-					require.False(t, sawProbe)
-					sawProbe = true
-					rows = tc.probeRows
-					first = 11
-				} else {
-					require.False(t, sawGlobal)
-					sawGlobal = true
-				}
-				fetch := 101
-				if !tc.wantProbe {
-					fetch = 4
-				}
-				require.Contains(t, sql, fmt.Sprintf(" LIMIT %d", fetch))
-				witness := !probed && tc.wantProbe
-				require.Equal(t, !witness, strings.Contains(sql, " ORDER BY vec_dist"))
 				bat := batch.NewWithSize(2)
 				bat.Vecs[0] = vector.NewVec(types.T_int64.ToType())
 				bat.Vecs[1] = vector.NewVec(types.T_float64.ToType())
-				for i := 0; i < min(rows, fetch); i++ {
-					row := i
-					if witness {
-						row = min(rows, fetch) - 1 - i
-					}
-					require.NoError(t, vector.AppendFixed(bat.Vecs[0], first+int64(row), false, mp))
-					require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(row)+1.5625, false, mp))
+				for i := 0; i < tc.rows; i++ {
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(i+1), false, mp))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], float64(i)+1.5625, false, mp))
 				}
-				bat.SetRowCount(bat.Vecs[0].Length())
+				bat.SetRowCount(tc.rows)
 				return executor.Result{Mp: mp, Batches: []*batch.Batch{bat}}, nil
 			}
 			out, dist, err := idx.Search(sqlproc, cfg, tbl, []float32{1, 2}, rt, 1)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantProbe, sawProbe)
-			require.Equal(t, tc.wantGlobal, sawGlobal)
-			rows, first := tc.probeRows, int64(11)
-			if tc.returnGlobal {
-				rows, first = tc.globalRows, 1
+			if tc.domain <= keycodec.SmallMembershipKeyRows {
+				require.Zero(t, nativeCalls)
+			} else {
+				require.Equal(t, 1, nativeCalls)
 			}
-			require.Len(t, out, min(rows, 4))
-			if rows > 0 {
-				require.Equal(t, first, out.([]any)[0])
+			if tc.nativeEmpty {
+				require.Zero(t, strictCalls)
+			} else {
+				require.Equal(t, 1, strictCalls)
+			}
+			require.Len(t, out, tc.rows)
+			if tc.rows > 0 {
+				require.Equal(t, int64(1), out.([]any)[0])
 				require.Equal(t, 1.25, dist[0])
-			}
-			if tc.wantProbe && tc.wantGlobal {
-				sentinel := errors.New("cancelled while checking the global domain")
-				run := runIvfScalarSearch
-				sawProbe = false
-				runIvfScalarSearch = func(proc *sqlexec.SqlProcess, sql, value string) (executor.Result, error) {
-					if strings.Contains(sql, " IN (1)") {
-						return run(proc, sql, value)
-					}
-					return executor.Result{}, sentinel
-				}
-				_, dist, err = idx.Search(sqlproc, cfg, tbl, []float32{1, 2}, rt, 1)
-				require.ErrorIs(t, err, sentinel)
-				require.Nil(t, dist)
 			}
 		})
 	}
@@ -211,7 +188,7 @@ func TestCoveredL2CandidateBoundsBeforeEncoding(t *testing.T) {
 	require.False(t, boundedCandidateSet(268435453))
 }
 
-func TestCoveredL2LargeDomainUsesSourceForGlobalWitness(t *testing.T) {
+func TestCoveredL2LargeDomainUsesScalarSemijoinInSelectedLists(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithMPool(t, "", mp)
 	defer proc.Free()
@@ -255,10 +232,8 @@ func TestCoveredL2LargeDomainUsesSourceForGlobalWitness(t *testing.T) {
 	ids, _, err := idx.searchCoveredL2(sqlproc, cfg, tbl, []float32{0, 0}, rt, true)
 	require.NoError(t, err)
 	require.Empty(t, ids)
-	require.Len(t, statements, 2)
+	require.Len(t, statements, 1)
 	require.Contains(t, statements[0], " IN (1)")
-	require.Contains(t, statements[0], " ORDER BY vec_dist LIMIT 101")
-	require.NotContains(t, statements[1], " IN (1)")
-	require.NotContains(t, statements[1], "ORDER BY")
-	require.Contains(t, statements[1], " LIMIT 101")
+	require.Contains(t, statements[0], " IN (SELECT `id` FROM `db`.`src` WHERE `g` = ?)")
+	require.Contains(t, statements[0], " ORDER BY vec_dist LIMIT 10")
 }

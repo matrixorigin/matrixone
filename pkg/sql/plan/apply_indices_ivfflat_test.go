@@ -25,7 +25,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
@@ -2199,76 +2198,6 @@ func TestIvfHistoricalAutoUsesExactRanking(t *testing.T) {
 				return n.GetRankOption().GetMode() == "auto"
 			})
 			require.Equal(t, tc.useIVF, adaptive)
-		})
-	}
-}
-
-func TestExactIvfProjectedL2RangeFiltersAfterScalarScan(t *testing.T) {
-	const query = "select id,l2_distance(v,'[0,0]') as d from equi_chunks where document_id='wiki' and l2_distance(v,'[0,0]')<=2.5 order by d limit 10 by rank with option 'mode=pre'"
-	for _, tc := range []struct {
-		name                string
-		ndv                 float64
-		secondIndex, staged bool
-	}{
-		{"selective equality", 50, false, true},
-		{"dense equality", 2, false, false},
-		{"missing statistics", 0, false, false},
-		{"multiple vector indexes", 50, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q := equiVectorPlanFixture(t, query, false, false, func(ctx *customMockCompilerContext) {
-				table := ctx.tables["equi_chunks"]
-				table.Cols[0].Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
-				for _, index := range table.Indexes {
-					index.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"8","quantization":"float32"}`
-					if tc.secondIndex {
-						second := *index
-						second.IndexName += "_another"
-						table.Indexes = append(table.Indexes, &second)
-					}
-				}
-				equiVectorDocumentIndexFixture(ctx, table.Name)
-				if tc.ndv > 0 {
-					ctx.statsCache = NewStatsCache()
-					ctx.statsCache.Set(table.TblId, &statsinfo.StatsInfo{
-						TableCnt: 65536, BlockNumber: 8,
-						NdvMap: map[string]float64{"id": 65536, "document_id": tc.ndv},
-					})
-				}
-			})
-			require.Empty(t, equiVectorSearchNodes(q))
-			var scan, rangeFilter, sort *plan.Node
-			for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
-				node := q.Nodes[id]
-				switch node.NodeType {
-				case plan.Node_TABLE_SCAN:
-					if node.TableDef.Name == "equi_chunks" {
-						scan = node
-					}
-				case plan.Node_FILTER:
-					rangeFilter = node
-				case plan.Node_SORT:
-					sort = node
-				}
-			}
-			require.NotNil(t, scan)
-			require.NotNil(t, sort)
-			require.NotNil(t, sort.Limit)
-			require.Equal(t, "=", scan.FilterList[0].GetF().Func.ObjName)
-			if !tc.staged || gpumode.GpuMode {
-				require.Nil(t, rangeFilter)
-				require.Len(t, scan.FilterList, 2)
-				return
-			}
-			require.Len(t, scan.FilterList, 1)
-			require.Equal(t, scan.Stats.TableCnt/tc.ndv, scan.Stats.Outcnt)
-			require.NotNil(t, rangeFilter)
-			require.Equal(t, []int32{scan.NodeId}, rangeFilter.Children)
-			require.Len(t, rangeFilter.FilterList, 1)
-			rangeExpr := rangeFilter.FilterList[0].GetF()
-			require.Equal(t, "<=", rangeExpr.Func.ObjName)
-			require.Equal(t, "l2_distance", rangeExpr.Args[0].GetF().Func.ObjName)
-			require.Contains(t, reachableVectorJoinNodeIDs(q, sort.NodeId), rangeFilter.NodeId)
 		})
 	}
 }
