@@ -10,7 +10,12 @@
 --     are returned in SQL order.
 --
 -- Data: 300 rows; id <= 200 and id % 3 != 0 has v = [id]*8, every other row
--- has v NULL. category = id % 2 is an INCLUDE column.
+-- has v NULL. category = id % 2 is an INCLUDE column; tag = id is not.
+--
+-- Index-mode probes project one column (mode=auto builds ADAPTIVE_TOP only for a
+-- single projected column) and assert properties, not approximate ranks: the
+-- NULL flag of each row, or that each row passes the filter. Exact ids are
+-- asserted for mode=force and for the top-1 of the exact CDC tail.
 -- =====================================================================
 
 SET experimental_cagra_index = 1;
@@ -23,8 +28,8 @@ drop database if exists cagra_null_vector_rank;
 create database cagra_null_vector_rank;
 use cagra_null_vector_rank;
 
-create table docs (id bigint primary key, category int, v vecf32(8));
-insert into docs select result, result % 2, if(result <= 200 and result % 3 != 0, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)), null) from generate_series(1, 300) g;
+create table docs (id bigint primary key, category int, tag int, v vecf32(8));
+insert into docs select result, result % 2, result, if(result <= 200 and result % 3 != 0, cast(concat('[', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ',', result, ']') as vecf32(8)), null) from generate_series(1, 300) g;
 create index ix using cagra on docs (v) op_type 'vector_l2_ops' intermediate_graph_degree=16 graph_degree=8 INCLUDE (category);
 set @stbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 'docs' and reldatabase = 'cagra_null_vector_rank') and name = 'ix' and algo_table_type = 'cagra_index');
 set @q = concat('select count(*) > 0 as has_base from `', @stbl, '` where tag = 0');
@@ -33,48 +38,70 @@ prepare s from @q;
 execute s;
 deallocate prepare s;
 
--- BY RANK never returns a row whose vector is NULL, in any mode.
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=auto';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=post';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=force';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') desc limit 5 by rank with option 'mode=force';
-select v is null as vnull from docs order by cosine_distance(v, '[1,1,1,1,1,1,1,1]') limit 5 by rank with option 'mode=force';
-select id, v is null as vnull, l2_distance(v, '[0,0,0,0,0,0,0,0]') as d from docs order by d limit 5 by rank with option 'mode=force';
+-- Base-row control: the index answers an exact-match probe.
+select id from docs order by l2_distance(v, '[77,77,77,77,77,77,77,77]') limit 1 by rank with option 'mode=post';
 
--- With an INCLUDE-column filter.
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+-- BY RANK never returns a row whose vector is NULL, in any mode; each page is full.
+-- @regex("Adaptive Top", true)
+-- @regex("Vector Index Scan on ix", true)
+explain select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=auto';
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=auto';
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=post';
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=pre';
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5 by rank with option 'mode=force';
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') desc limit 5 by rank with option 'mode=force';
+select v is null as vnull from docs order by cosine_distance(v, '[1,1,1,1,1,1,1,1]') limit 5 by rank with option 'mode=force';
+select id, l2_distance(v, '[0,0,0,0,0,0,0,0]') as d from docs order by d limit 5 by rank with option 'mode=force';
+
+-- An INCLUDE-column filter.
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
+select id from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+
+-- A filter the index does not serve (tag): the post page is short (its candidates
+-- near [0]*8 all have tag <= 150), and mode=auto falls back to a full page.
+-- @regex("Adaptive Top", true)
+explain select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
+select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
+select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
 
 -- LIMIT and OFFSET count only rows whose vector is not NULL.
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=post';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=pre';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=force';
-select id, v is null as vnull from docs order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 3 offset 133 by rank with option 'mode=force';
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=post';
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=pre';
+select id from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=force';
+select id from docs order by l2_distance(v, '[1000,1000,1000,1000,1000,1000,1000,1000]') limit 3 offset 133 by rank with option 'mode=force';
 
 -- Without BY RANK, the index that serves the query returns no NULL vector.
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+-- @regex("Vector Index Scan on ix", true)
+explain select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
 set session enable_vector_prefilter_by_default = 1;
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+select category = 1 and v is not null as ok from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
 set session enable_vector_prefilter_by_default = 0;
 set session enable_vector_auto_mode_by_default = 1;
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 5;
+-- The session auto default applies to ivfflat only: this query keeps post, whose page
+-- is short (empty) because its candidates all have tag <= 150 (design doc short-page matrix).
+select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
 set session enable_vector_auto_mode_by_default = 0;
 
--- Rows written after the build reach the index through CDC: a new NULL-vector row is
--- never a candidate, a vector set to NULL leaves the index, and a new vector is found.
-insert into docs values (1001, 1, null), (1002, 1, '[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]');
+-- Rows written after the build reach the index through CDC: a NULL row inserted
+-- (1001) and a vector set to NULL (id 1, at distance 0 from [1]*8) are never
+-- candidates, and the new vector (1002) is the exact top-1 of the CDC tail.
+insert into docs values (1001, 1, 1001, null), (1002, 1, 1002, '[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]');
 update docs set v = null where id = 1;
 -- @wait_expect(2, 60)
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 3 by rank with option 'mode=force';
 -- @wait_expect(2, 60)
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
-select id, v is null as vnull from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=pre';
-select id, v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3;
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=post';
+-- @wait_expect(2, 60)
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=pre';
+select id from docs where category = 1 order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1 by rank with option 'mode=pre';
+select id from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 1;
+select v is null as vnull from docs order by l2_distance(v, '[1,1,1,1,1,1,1,1]') limit 5 by rank with option 'mode=post';
 
 -- Without BY RANK and without an index that serves the query, NULL-vector rows stay.
 select id, v is null as vnull from docs order by cosine_distance(v, '[1,1,1,1,1,1,1,1]'), id limit 3;
