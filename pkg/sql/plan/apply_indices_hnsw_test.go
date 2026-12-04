@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	hnswplan "github.com/matrixorigin/matrixone/pkg/vectorindex/hnsw/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/assert"
@@ -32,6 +33,19 @@ import (
 type customMockCompilerContext struct {
 	*MockCompilerContext
 	resolveVarFunc func(string, bool, bool) (interface{}, error)
+	statsCache     *StatsCache
+}
+
+func (c *customMockCompilerContext) GetStatsCache() *StatsCache {
+	return c.statsCache
+}
+
+func (c *customMockCompilerContext) Stats(obj *ObjectRef, snapshot *Snapshot) (*statsinfo.StatsInfo, error) {
+	if c.statsCache == nil {
+		return c.MockCompilerContext.Stats(obj, snapshot)
+	}
+	entry := c.statsCache.Get(uint64(obj.GetObj()))
+	return entry.GetStats(), nil
 }
 
 func (c *customMockCompilerContext) ResolveVariable(varName string, isSystemVar, isGlobalVar bool) (interface{}, error) {

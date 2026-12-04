@@ -165,6 +165,7 @@ func LoadColumnsDataInto(
 	visibilityTS *types.TS,
 	m *mpool.MPool,
 	policy fileservice.Policy,
+	options ...objectio.ReadOneBlockOption,
 ) (deleteMask objectio.Bitmap, fromCache bool, err error) {
 	if len(columns) != len(destinations) {
 		err = moerr.NewInvalidInputNoCtxf(
@@ -208,6 +209,7 @@ func LoadColumnsDataInto(
 		commitTSColumn,
 		m,
 		policy,
+		options...,
 	)
 	if err != nil {
 		return deleteMask, false, err

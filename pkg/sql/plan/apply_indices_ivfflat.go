@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -1489,6 +1490,52 @@ func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
 	return backfillBytes > witnessSlots
 }
 
+// stageExactIvfL2Range keeps a declined IVF query on its original source sort.
+// With the scalar equality on the scan, the reader can materialize the wide
+// source vector only for surviving rows. The original L2 comparison still
+// runs before sorting and pagination.
+func (builder *QueryBuilder) stageExactIvfL2Range(nodeID int32, ivf *ivfIndexContext, scalar []*plan.Expr, covered *vectorindex.CoveredScalar) {
+	if covered == nil {
+		return
+	}
+	ctx := ivf.vecCtx
+	scan := ctx.scanNode
+	// Another vector plugin may still choose an indexed plan. It must see
+	// the complete original predicate while considering that plan.
+	for _, idx := range scan.TableDef.Indexes {
+		if idx.IndexName != ivf.metaDef.IndexName && indexplugin.IsVectorIndexAlgo(idx.IndexAlgo) {
+			return
+		}
+	}
+	parent := ctx.childNode
+	if parent == nil {
+		parent = ctx.sortNode
+	}
+	if len(parent.Children) != 1 || parent.Children[0] != scan.NodeId ||
+		scan.Limit != nil || scan.Offset != nil || scan.FilterList[0] != scalar[0] ||
+		!builder.singleConsumerCheck(nodeID)(scan.NodeId) {
+		return
+	}
+	rangeFilter := scan.FilterList[1]
+	// Copying most of a wide column into a second operator costs more than
+	// applying a selective range in the scan. Require a measured scalar NDV
+	// and compare the planner's existing estimates for the two predicates.
+	sel := scalar[0].Selectivity
+	if !hasKnownScanCardinality(scan.Stats) || !(sel > 0 && sel < rangeFilter.Selectivity) ||
+		!(builder.getColNdv(scalar[0].GetF().Args[0].GetCol()) > 0) {
+		return
+	}
+	scan.FilterList = scalar
+	// The range cannot prune blocks. Keep the scan's physical estimates.
+	scan.Stats.Selectivity = sel
+	scan.Stats.Outcnt = scan.Stats.TableCnt * sel
+	parent.Children[0] = builder.appendNode(&plan.Node{
+		NodeType:   plan.Node_FILTER,
+		Children:   []int32{scan.NodeId},
+		FilterList: []*plan.Expr{rangeFilter},
+	}, builder.ctxByNode[scan.NodeId])
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1561,6 +1608,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A projected ORDER BY slot is rewritten to the IVF score below. For
 		// VECF32 its square root can differ from the SQL L2 used by WHERE.
 		if childNode != nil {
+			builder.stageExactIvfL2Range(nodeID, ivfCtx, filtersWithoutRange, coveredScalar)
 			return nodeID, nil
 		}
 		distRange = nil
@@ -1569,6 +1617,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A quantized or asynchronously maintained entry can straddle that bound.
 		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
 		if asyncIndex || quantization.Exists() {
+			builder.stageExactIvfL2Range(nodeID, ivfCtx, filtersWithoutRange, coveredScalar)
 			return nodeID, nil
 		}
 	}
