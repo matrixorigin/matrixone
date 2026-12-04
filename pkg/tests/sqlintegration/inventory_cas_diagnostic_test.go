@@ -484,11 +484,18 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 		for _, r := range flush.Result {
 			require.Equal(t, "OK", r.ReturnStr)
 		}
+		// A successful TN flush does not mean the CN has applied its logtail.
+		// Wait before COMMIT so the transfer can observe the replaced objects.
+		txnClient := cn.RawService().(cnservice.Service).GetTxnClient()
+		flushFrontier := txnClient.GetLatestCommitTS()
+		require.False(t, flushFrontier.IsEmpty())
+		flushApplied, err := txnClient.WaitLogTailAppliedAt(ctx, flushFrontier)
+		require.NoError(t, err)
+		require.False(t, flushApplied.Less(flushFrontier), "the transfer must see the flushed objects")
 		require.NoError(t, tx.Commit())
 		require.Greater(t, transferCount(), beforeTransfer, "the original delete RowID must actually transfer")
 		// The pooled reader is a different SQL session. The optimistic test
 		// override does not enable CN-wide read-after-commit consistency.
-		txnClient := cn.RawService().(cnservice.Service).GetTxnClient()
 		frontier := txnClient.GetLatestCommitTS()
 		require.False(t, frontier.IsEmpty())
 		applied, err := txnClient.WaitLogTailAppliedAt(ctx, frontier)
