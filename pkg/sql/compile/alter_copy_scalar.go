@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -31,10 +32,20 @@ import (
 )
 
 func scalarAlterCopyDefinition(def *plan.TableDef) bool {
+	return scopedAlterCopyDefinition(def) && len(def.Indexes) == 0
+}
+
+func scopedAlterCopyDefinition(def *plan.TableDef) bool {
 	if def == nil || def.TableType != catalog.SystemOrdinaryRel || def.IsTemporary || def.Hidden ||
-		def.FeatureFlag != 0 || def.Partition != nil || def.ClusterBy != nil || def.ViewSql != nil || def.TblFunc != nil ||
-		len(def.Indexes) != 0 || len(def.Fkeys) != 0 || len(def.RefChildTbls) != 0 || len(def.Checks) != 0 || len(def.Cols) == 0 {
+		def.IsDynamic || def.FeatureFlag != 0 || def.Partition != nil || def.ClusterBy != nil ||
+		def.ViewSql != nil || def.TblFunc != nil || len(def.Fkeys) != 0 || len(def.RefChildTbls) != 0 ||
+		len(def.Checks) != 0 || len(def.Cols) == 0 {
 		return false
+	}
+	for _, index := range def.Indexes {
+		if index == nil || !catalog.IsRegularIndexAlgo(index.IndexAlgo) || catalog.IsRTreeIndexAlgo(index.IndexAlgo) {
+			return false
+		}
 	}
 	for _, col := range def.Cols {
 		if col == nil || col.Name == "" || col.GeneratedCol != nil {
@@ -173,44 +184,77 @@ func (c *Compile) scalarAlterCopyEligible(q *plan.AlterTable, rel engine.Relatio
 	if err != nil || !shape {
 		return false, err
 	}
+	definition := rel.GetTableDef(c.proc.Ctx)
 	protected, err := c.scalarReplacementProtected(q.Database, q.TableDef.Name,
-		rel.GetTableID(c.proc.Ctx), plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx)))
+		definition.GetDbId(), rel.GetTableID(c.proc.Ctx), plan2.SnapshotTableID(definition))
 	return !protected && err == nil, err
 }
 
-func scalarAlterCopyReceipt(database, name string, rel engine.Relation, ctx context.Context) dropLifecycleAdmission {
+// An explicit user transaction can rebuild an independent ordinary table while
+// retaining shared admission. FK endpoints and special storage owners keep the
+// broad protocol. Include unresolved catalog FKs even when the relation has
+// no materialized ForeignKeyDef.
+func (c *Compile) explicitAlterCopyEligible(
+	q *plan.AlterTable, rel engine.Relation, source *plan.TableDef, database string,
+) (bool, error) {
+	opts := c.proc.GetTxnOperator().TxnOptions()
+	if !opts.UserTxn() || !isExplicitAlterTxn(opts.GetByBegin(), opts.GetAutocommit()) ||
+		plan2.IsFkBannedDatabase(database) || q.IsClusterTable || q.AlterPartition != nil ||
+		len(q.UpdateFkSqls) != 0 || len(q.DetectSqls) != 0 ||
+		!scopedAlterCopyDefinition(source) || !scopedAlterCopyDefinition(q.CopyTableDef) {
+		return false, nil
+	}
+	extra := rel.GetExtraInfo()
+	if extra == nil || extra.FeatureFlag != 0 || extra.ParentTableID != 0 {
+		return false, nil
+	}
+	keys, children, err := snapshotAlterCopyForeignKeyState(c.proc.Ctx, rel)
+	if err != nil || len(keys) != 0 || len(children) != 0 {
+		return false, err
+	}
+	accountID, err := defines.GetAccountId(c.proc.Ctx)
+	if err != nil {
+		return false, err
+	}
+	hasFK, err := c.replacementHasCatalogForeignKeys(accountID, database, q.TableDef.Name)
+	return !hasFK && err == nil, err
+}
+
+func scopedAlterCopyReceipt(database, name string, rel engine.Relation, ctx context.Context) dropLifecycleAdmission {
 	return dropLifecycleAdmission{rootID: rel.GetTableID(ctx), root: dropLifecycleIdentity{
 		database: database, table: name, databaseID: rel.GetDBID(ctx),
 		logicalID: plan2.SnapshotTableID(rel.GetTableDef(ctx)),
 	}}
 }
 
-func (c *Compile) validateScalarAlterCopyReplica(rel engine.Relation, sourceID, databaseID, logicalID uint64) error {
+func (c *Compile) validateScopedAlterCopyReplica(rel engine.Relation, sourceID, databaseID, logicalID uint64) error {
 	id := rel.GetTableID(c.proc.Ctx)
 	created, ok := c.proc.GetTxnOperator().GetWorkspace().(client.TableCreationView)
 	if !ok || id == 0 || id == sourceID || !created.IsTableCreatedInTxn(id) ||
 		rel.GetDBID(c.proc.Ctx) != databaseID || plan2.SnapshotTableID(rel.GetTableDef(c.proc.Ctx)) != logicalID {
-		return c.alterCopyPostPublicationConflict("private scalar replacement identity changed")
+		return c.alterCopyPostPublicationConflict("private replacement identity changed")
 	}
 	return nil
 }
 
 // Unlike TRUNCATE's transaction-local shortcut, COPY always takes full C/G/D
 // admission. Only locks acquired by this preparation may be allowlisted.
-func (c *Compile) admitScalarAlterCopyRC(database, table string, id uint64, private []uint64) (engine.Database, engine.Relation, bool, lock.WaitPolicy, error) {
+func (c *Compile) admitScopedAlterCopyRC(database, table string, id uint64, private []uint64) (
+	engine.Database, engine.Relation, databranchutils.BranchReclaimDag, lock.WaitPolicy, error,
+) {
 	retained, err := c.proc.GetTxnOperator().Snapshot()
 	if err != nil {
-		return nil, nil, false, lock.WaitPolicy_FastFail, err
+		return nil, nil, databranchutils.BranchReclaimDag{}, lock.WaitPolicy_FastFail, err
 	}
 	// Capture before C/G/D are added. Compatible G S cannot by itself exclude
 	// a reverse edge from a caller's prior DML through K or metadata names.
 	policy := lifecycleAdmissionWaitPolicy(retained.LockTables, private...)
-	db, rel, err := c.admitTableLifecycleRC(database, table, id, false, private...)
+	db, rel, err := c.admitTableLifecycleRC(database, table, id, lifecycleSnapshotWriterFair, private...)
 	if err != nil {
-		return nil, nil, false, policy, err
+		return nil, nil, databranchutils.BranchReclaimDag{}, policy, err
 	}
 	dag, err := c.loadBranchReclaimComponentsRC([]uint64{id}, policy)
-	return db, rel, len(dag.Info) == 0, policy, err
+	return db, rel, dag, policy, err
 }
 
 type scalarAlterCopyCreateKey struct{}

@@ -162,7 +162,7 @@ func TestScalarAlterCopyReplicaIdentity(t *testing.T) {
 			rel.EXPECT().GetTableID(gomock.Any()).Return(id).AnyTimes()
 			rel.EXPECT().GetDBID(gomock.Any()).Return(dbID).AnyTimes()
 			rel.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{TblId: id, LogicalId: logicalID}).AnyTimes()
-			err := (&Compile{proc: proc}).validateScalarAlterCopyReplica(rel, 1, 9, 1)
+			err := (&Compile{proc: proc}).validateScopedAlterCopyReplica(rel, 1, 9, 1)
 			if mode == "owned" {
 				require.NoError(t, err)
 			} else {
