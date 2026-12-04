@@ -691,6 +691,9 @@ func (builder *QueryBuilder) applyLogicalVectorIndexForSortContext(
 	if len(indexes) == 0 {
 		return nodeID, false, nil
 	}
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, indexes, colRefCnt); err != nil {
+		return nodeID, true, err
+	}
 	opts := planplugin.ApplyForSortOpts{ColRefCnt: colRefCnt, IdxColMap: idxColMap}
 	for _, multi := range indexes {
 		p, ok := indexplugin.Get(multi.IndexAlgo)
@@ -1023,6 +1026,10 @@ func (builder *QueryBuilder) applyVectorIndexForSortContext(
 	// away the owning TABLE_SCAN. The final plan shape cannot be used as the
 	// source of truth after an index-only rewrite.
 	if err := builder.recordPreparedPluginDependencies(vecCtx.scanNode); err != nil {
+		return nodeID, true, err
+	}
+
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, multiTableIndexes, colRefCnt); err != nil {
 		return nodeID, true, err
 	}
 
