@@ -804,3 +804,44 @@ func TestMatchRuneLikeUsesConstantScratch(t *testing.T) {
 		t.Fatalf("canceled match returned %v", err)
 	}
 }
+
+func TestMatchUCA400LikeAgainstWeightedMatcher(t *testing.T) {
+	patterns := []string{"", "e", "ss", "ß", "a!%", "%_%_ß", "a%é%_", "a!", "!!", "_", "🧪", "\uffff", "\u0301", "\ufffd", "\xff"}
+	values := []string{"", "É", "SS", "ß", "a%", "aaÉß", "aÉx!", "a!", "!", "🧪", "🔬", "\uffff", "\ufffd", "\u0300", "\u0301", "\xff", "\xfe"}
+	for _, pattern := range patterns {
+		for _, escapeEnabled := range []bool{false, true} {
+			tokens, err := TokenizeLikePattern(t.Context(), []byte(pattern), '!', escapeEnabled, UCA400CharWeight)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, value := range values {
+				want, err := MatchLikePattern(t.Context(), tokens, []byte(value), UCA400CharWeight)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := MatchUCA400Like(t.Context(), []byte(value), []byte(pattern), '!', escapeEnabled)
+				if err != nil || got != want {
+					t.Fatalf("value %q LIKE %q (escape enabled %t) = %t, %v; want %t", value, pattern, escapeEnabled, got, err, want)
+				}
+			}
+		}
+	}
+}
+
+func TestMatchUCA400LikeUsesConstantScratch(t *testing.T) {
+	allocs := func(length int) float64 {
+		value := []byte(strings.Repeat("É", length))
+		pattern := []byte(strings.Repeat("e", length))
+		ctx := t.Context()
+		return testing.AllocsPerRun(3, func() {
+			got, err := MatchUCA400Like(ctx, value, pattern, '!', true)
+			if err != nil || !got {
+				t.Fatalf("accent-insensitive match = %t, %v", got, err)
+			}
+		})
+	}
+	short, long := allocs(1), allocs(8192)
+	if long > short {
+		t.Fatalf("allocations grew with input length: short %g, long %g", short, long)
+	}
+}
