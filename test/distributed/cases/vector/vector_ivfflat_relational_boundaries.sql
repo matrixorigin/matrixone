@@ -85,31 +85,21 @@ from precise order by l2_distance(v,'[0,0]') limit 10
 create table precise_metrics(id int primary key, v vecf64(2));
 insert into precise_metrics values (1,'[1.000000014,1]'),(2,'[1.00000003,1]'),(3,null);
 create index precise_metrics_ivf using ivfflat on precise_metrics(v) lists=1 op_type 'vector_l2_ops';
--- The returned L2 score and CASE use the SQL domain inside the IVF range.
+-- Check indexed score projections through the committed result tables.
 create table precise_scores(id int primary key, v vecf64(2) not null);
 insert into precise_scores select id,v from precise_metrics where v is not null;
 create index precise_scores_ivf using ivfflat on precise_scores(v) lists=1 op_type 'vector_l2_ops';
+create table saved_public_l2(id int, d double, flag int);
+create table saved_public_sq(id int, d double);
 -- @regex("Table Function on ivf_search",true)
-explain select id,d,flag from (
+explain insert into saved_public_l2
 select id, l2_distance(v,'[0,0]') as d,
 case when l2_distance(v,'[0,0]') > cast('1.414213578' as double) then 1 else 0 end as flag
 from precise_scores where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
-order by d limit 8
-) p where id = 2;
-select id,d,flag from (
-select id, l2_distance(v,'[0,0]') as d,
-case when l2_distance(v,'[0,0]') > cast('1.414213578' as double) then 1 else 0 end as flag
-from precise_scores where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
-order by d limit 8
-) p where id = 2;
--- A projected squared score retains its F64 value.
+order by d limit 8;
 -- @regex("Table Function on ivf_search",true)
-explain select id,d,case when d > cast('2.00000004' as double) then 1 else 0 end as flag from (
-select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8
-) p where id = 2;
-select id,d,case when d > cast('2.00000004' as double) then 1 else 0 end as flag from (
-select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8
-) p where id = 2;
+explain insert into saved_public_sq
+select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8;
 
 create table saved_metric_flags(id int, cosine_flag int, similarity_flag int, squared_l2_flag int, ip_flag int);
 -- @regex("Table Function on ivf_search",true)
@@ -153,6 +143,13 @@ insert into saved_nullable_page
 select 'pre', id, tag from nullable_docs order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=pre';
 insert into saved_nullable_page
 select 'post', id, tag from nullable_docs order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=post';
+insert into saved_public_l2
+select id, l2_distance(v,'[0,0]') as d,
+case when l2_distance(v,'[0,0]') > cast('1.414213578' as double) then 1 else 0 end as flag
+from precise_scores where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
+order by d limit 8;
+insert into saved_public_sq
+select id, l2_distance_sq(v,'[0,0]') as d from precise_scores order by d limit 8;
 insert into saved_metric_flags
 select id,
 case when cosine_distance(v,'[1,0]') > cast('0.292893210' as double) then 1 else 0 end,
@@ -179,6 +176,10 @@ select id from ivfflat_relational_boundaries.saved_lt order by id;
 select id from ivfflat_relational_boundaries.saved_gt order by id;
 select tag, score from ivfflat_relational_boundaries.saved_signed order by tag;
 select rank_mode, id, tag from ivfflat_relational_boundaries.saved_nullable_page order by rank_mode, id;
+select id,d,flag,case when d = cast('1.4142135381698608' as double) then 1 else 0 end as rounded
+from ivfflat_relational_boundaries.saved_public_l2 where id = 2;
+select id,d,case when d > cast('2.00000004' as double) then 1 else 0 end as flag
+from ivfflat_relational_boundaries.saved_public_sq where id = 2;
 select id, cosine_flag, similarity_flag, squared_l2_flag, ip_flag from ivfflat_relational_boundaries.saved_metric_flags order by id;
 select id, flag from ivfflat_relational_boundaries.saved_flag where id in (2,5) order by id;
 select id, flag from ivfflat_relational_boundaries.saved_probe_flag where id in (2,5) order by id;

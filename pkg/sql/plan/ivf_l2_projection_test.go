@@ -35,11 +35,12 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 		rankMode    string
 		idOnly      bool
 		wantRounded bool
+		wantCasts   bool
 	}{
 		{name: "implicit float32 entries", wantRounded: true},
 		{name: "explicit float32 entries with base fetch", params: `,"quantization":"float32"`, baseRow: true, wantRounded: true},
-		{name: "float64 entries", vectorType: types.T_array_float64},
-		{name: "float64 source downcast to float32", vectorType: types.T_array_float64, params: `,"quantization":"float32"`},
+		{name: "float64 entries", vectorType: types.T_array_float64, wantCasts: true},
+		{name: "float64 source downcast to float32", vectorType: types.T_array_float64, params: `,"quantization":"float32"`, wantCasts: true},
 		{name: "float16 entries", params: `,"quantization":"float16"`},
 		{name: "asynchronous entries", params: `,"async":"true"`},
 		{name: "explicit rank", rankMode: "post"},
@@ -105,6 +106,18 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			}
 			projected := ctx.projNode.ProjectList[0]
 			require.EqualValues(t, types.T_float64, projected.Typ.Id)
+			if tc.wantCasts {
+				widen := projected.GetF()
+				require.Equal(t, "cast", widen.GetFunc().GetObjName())
+				require.Len(t, widen.GetArgs(), 2)
+				narrowed := widen.Args[0]
+				require.EqualValues(t, types.T_float32, narrowed.Typ.Id)
+				narrow := narrowed.GetF()
+				require.Equal(t, "cast", narrow.GetFunc().GetObjName())
+				require.Len(t, narrow.GetArgs(), 2)
+				require.Equal(t, scoreColumn, narrow.Args[0], "cast the same raw score used by the sort")
+				return
+			}
 			if !tc.wantRounded || gpumode.GpuMode {
 				require.Equal(t, scoreColumn, projected)
 				return
