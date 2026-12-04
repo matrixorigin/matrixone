@@ -378,11 +378,15 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 		execSQLRequire(t, ctx, writer, "create account evo_admit_sub admin_name 'admin' identified by '111'")
 		execSQLRequire(t, ctx, writer, "create database evo_admit_db")
 		execSQLRequire(t, ctx, writer, "create table evo_admit_db.src (id int primary key)")
+		execSQLRequire(t, ctx, writer, "create database evo_admit_writer")
+		execSQLRequire(t, ctx, writer, "create table evo_admit_writer.marker (id int primary key)")
 		t.Cleanup(func() {
 			clean, stop := context.WithTimeout(context.Background(), 15*time.Second)
 			defer stop()
 			execSQLMaybe(t, clean, writer, "drop publication if exists evo_admit_pub")
+			execSQLMaybe(t, clean, writer, "drop snapshot if exists evo_admit_snap")
 			execSQLMaybe(t, clean, writer, "drop database if exists evo_admit_db")
+			execSQLMaybe(t, clean, writer, "drop database if exists evo_admit_writer")
 			execSQLMaybe(t, clean, writer, "drop account if exists evo_admit_sub")
 		})
 
@@ -391,8 +395,13 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 		}{
 			{"create", "create publication evo_admit_pub database evo_admit_db account evo_admit_sub", "*"},
 			{"alter", "alter publication evo_admit_pub table src", "src"},
+			{"restore", "restore database evo_admit_db {snapshot='evo_admit_snap'}", "src"},
 		} {
-			t.Run(step.name, func(t *testing.T) {
+			if !t.Run(step.name, func(t *testing.T) {
+				if step.name == "restore" {
+					execSQLRequire(t, ctx, writer, "create snapshot evo_admit_snap for database evo_admit_db")
+					execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
+				}
 				holder, err := writer.BeginTx(ctx, nil)
 				require.NoError(t, err)
 				defer holder.Rollback()
@@ -409,6 +418,9 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				require.Eventually(t, func() bool {
 					return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
 				}, 15*time.Second, 10*time.Millisecond)
+				// A write makes the holder publish a commit timestamp when it releases the lock.
+				_, err = holder.ExecContext(ctx, "insert into evo_admit_writer.marker values (1)")
+				require.NoError(t, err)
 				require.NoError(t, holder.Commit())
 				select {
 				case err := <-done:
@@ -421,7 +433,10 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				require.NoError(t, publisher.QueryRowContext(ctx,
 					"select table_list from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'evo_admit_pub'").Scan(&tables))
 				require.Equal(t, step.tables, tables)
-			})
+				execSQLRequire(t, ctx, writer, "delete from evo_admit_writer.marker")
+			}) {
+				break
+			}
 		}
 	})
 }

@@ -516,7 +516,7 @@ func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) erro
 			return err
 		}
 		defer keys.Vecs[0].Free(proc.Mp())
-		return lockop.LockSharedRowsWithoutWidening(eng, proc, rel, rel.GetTableID(ctx),
+		return lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
 			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account)
 	})
 	if err != nil {
