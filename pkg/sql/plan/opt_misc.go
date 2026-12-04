@@ -745,6 +745,13 @@ func (builder *QueryBuilder) removeRedundantJoinCond(nodeID int32, colMap map[[2
 		return colGroup
 	}
 	node := builder.qry.Nodes[nodeID]
+	if node.NodeType == plan.Node_APPLY && node.ApplyType == plan.Node_OUTERAPPLY {
+		// Only equalities from the preserved input hold on null-extended rows.
+		// Keep ON predicates intact, including nullable self-comparisons.
+		colGroup = builder.removeRedundantJoinCond(node.Children[0], colMap, colGroup)
+		builder.removeRedundantJoinCond(node.Children[1], make(map[[2]int32]int), nil)
+		return colGroup
+	}
 	for i := range node.Children {
 		colGroup = builder.removeRedundantJoinCond(node.Children[i], colMap, colGroup)
 	}
