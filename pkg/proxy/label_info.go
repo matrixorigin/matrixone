@@ -15,13 +15,13 @@
 package proxy
 
 import (
-	"encoding/json"
 	"net"
 	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // LabelHash defines hash value, which is hashed from labelInfo.

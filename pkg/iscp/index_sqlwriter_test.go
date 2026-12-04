@@ -22,12 +22,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
@@ -606,7 +606,7 @@ func testHnswSqlWriterNarrow[T types.ArrayElement](t *testing.T, typ types.T, ve
 	payload, err := writer.ToSql()
 	require.NoError(t, err)
 	var cdc vectorindex.VectorIndexCdc[T]
-	require.NoError(t, sonic.Unmarshal(payload, &cdc))
+	require.NoError(t, json.Unmarshal(payload, &cdc))
 	require.Len(t, cdc.Data, 1)
 	require.Equal(t, vec, cdc.Data[0].Vec)
 }
@@ -626,7 +626,7 @@ func TestHnswSqlWriterCopiesVectors(t *testing.T) {
 	payload, err := writer.ToSql()
 	require.NoError(t, err)
 	var cdc vectorindex.VectorIndexCdc[float32]
-	require.NoError(t, sonic.Unmarshal(payload, &cdc))
+	require.NoError(t, json.Unmarshal(payload, &cdc))
 	require.Len(t, cdc.Data, 2)
 	require.Equal(t, []float32{1, 2}, cdc.Data[0].Vec)
 	require.Equal(t, []float32{3, 4}, cdc.Data[1].Vec)

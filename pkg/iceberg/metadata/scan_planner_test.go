@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -36,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/iceberg/catalog"
 	icebergio "github.com/matrixorigin/matrixone/pkg/iceberg/io"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestLocalScanPlannerBuildsSnapshotTasksAndProfile(t *testing.T) {

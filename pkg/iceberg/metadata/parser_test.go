@@ -16,11 +16,11 @@ package metadata
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const sampleMetadataJSON = `{

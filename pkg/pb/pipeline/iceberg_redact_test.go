@@ -17,7 +17,6 @@ package pipeline
 import (
 	"bytes"
 	"compress/gzip"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -27,6 +26,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/gogo/protobuf/protoc-gen-gogo/descriptor"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestIcebergRedactionDisablesGeneratedStringers(t *testing.T) {

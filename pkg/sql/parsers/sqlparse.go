@@ -16,7 +16,6 @@ package parsers
 
 import (
 	"context"
-	"encoding/json"
 	gotrace "runtime/trace"
 	"slices"
 	"strings"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/postgresql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func Parse(ctx context.Context, dialectType dialect.DialectType, sql string, lower int64) ([]tree.Statement, error) {

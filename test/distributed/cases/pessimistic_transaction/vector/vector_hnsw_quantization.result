@@ -347,6 +347,7 @@ Project  𝄀
               Join Cond: (t_u8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_u8  𝄀
+                    Filter Cond: (t_u8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_u8.id  𝄀
               ->  Vector Index Scan on i_u8 [l2_distance]  𝄀
                     Vector Index: i_u8, Metric: l2_distance, Candidate Limit: 3
@@ -401,6 +402,7 @@ Project  𝄀
               Join Cond: (t_i8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_i8  𝄀
+                    Filter Cond: (t_i8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_i8.id  𝄀
               ->  Vector Index Scan on i_i8 [l2_distance]  𝄀
                     Vector Index: i_i8, Metric: l2_distance, Candidate Limit: 1
@@ -419,6 +421,7 @@ Project  𝄀
               Join Cond: (t_i8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_i8  𝄀
+                    Filter Cond: (t_i8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_i8.id  𝄀
               ->  Vector Index Scan on i_i8 [l2_distance]  𝄀
                     Vector Index: i_i8, Metric: l2_distance, Candidate Limit: 1
@@ -437,6 +440,7 @@ Project  𝄀
               Join Cond: (t_ci8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_ci8  𝄀
+                    Filter Cond: (t_ci8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_ci8.id  𝄀
               ->  Vector Index Scan on i_ci8 [l2_distance]  𝄀
                     Vector Index: i_ci8, Metric: l2_distance, Candidate Limit: 1
@@ -457,6 +461,7 @@ Project  𝄀
               Join Cond: (t_empty.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_empty  𝄀
+                    Filter Cond: (t_empty.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_empty.id  𝄀
               ->  Vector Index Scan on i_empty [l2_distance]  𝄀
                     Vector Index: i_empty, Metric: l2_distance, Candidate Limit: 3
@@ -481,6 +486,7 @@ Project  𝄀
               Join Cond: (t_i8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_i8  𝄀
+                    Filter Cond: (t_i8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_i8.id  𝄀
               ->  Vector Index Scan on i_i8 [l2_distance]  𝄀
                     Vector Index: i_i8, Metric: l2_distance, Candidate Limit: 2
@@ -563,6 +569,7 @@ Project  𝄀
               Join Cond: (t_alt.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_alt  𝄀
+                    Filter Cond: (t_alt.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_alt.id  𝄀
               ->  Vector Index Scan on i_alt [l2_distance]  𝄀
                     Vector Index: i_alt, Metric: l2_distance, Candidate Limit: 3
@@ -591,6 +598,7 @@ Project  𝄀
               Join Cond: (t_cln.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_cln  𝄀
+                    Filter Cond: (t_cln.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_cln.id  𝄀
               ->  Vector Index Scan on i_u8 [l2_distance]  𝄀
                     Vector Index: i_u8, Metric: l2_distance, Candidate Limit: 3
@@ -620,6 +628,7 @@ Project  𝄀
               Join Cond: (t_u8.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_u8  𝄀
+                    Filter Cond: (t_u8.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_u8.id  𝄀
               ->  Vector Index Scan on i_u8 [l2_distance]  𝄀
                     Vector Index: i_u8, Metric: l2_distance, Candidate Limit: 3
@@ -830,6 +839,7 @@ Project  𝄀
               Join Cond: (t_cap.id = #[1,0])  𝄀
               Runtime Filter Build: #[-1,0]  𝄀
               ->  Table Scan on hnsw_quantization.t_cap  𝄀
+                    Filter Cond: (t_cap.v IS NOT NULL)  𝄀
                     Runtime Filter Probe: t_cap.id  𝄀
               ->  Vector Index Scan on i_cap [l2_distance]  𝄀
                     Vector Index: i_cap, Metric: l2_distance, Candidate Limit: 1

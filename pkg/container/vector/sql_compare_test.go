@@ -63,8 +63,13 @@ func TestSQLCompareEveryType(t *testing.T) {
 		typ := r.oid.ToType()
 		typ.Charset = types.CharsetBinary // other collations: TestSQLCompareCollation
 		v := orderVector(t, rng, typ, 40, true, mp)
-		isNaN := func(i int) bool {
-			return r.oid.IsFloat() && math.IsNaN(mustFloat(t, r.oid, v.GetRawBytesAt(i)))
+		nanRows := make([]bool, v.Length())
+		if r.oid.IsFloat() {
+			for i := range nanRows {
+				if !v.IsNull(uint64(i)) {
+					nanRows[i] = math.IsNaN(mustFloat(t, r.oid, v.GetRawBytesAt(i)))
+				}
+			}
 		}
 		raw := types.RawComparator(r.oid)
 		for _, desc := range []bool{false, true} {
@@ -82,7 +87,12 @@ func TestSQLCompareEveryType(t *testing.T) {
 						require.NoError(t, setConstRow(constant, v, i, 1000, mp))
 					}
 					for j := 0; j < v.Length(); j++ {
-						msg := fmt.Sprintf("%s desc=%v nullsLast=%v %d %d", r.oid.OidString(), desc, nullsLast, i, j)
+						check := func(kind string, want, got int) {
+							if want != got {
+								t.Helper()
+								t.Fatalf("%s desc=%v nullsLast=%v %d %d %s: got %d, want %d", r.oid.OidString(), desc, nullsLast, i, j, kind, got, want)
+							}
+						}
 						got := sign(order.cmp(v, int64(i), v, int64(j)))
 						iNull, jNull := v.IsNull(uint64(i)), v.IsNull(uint64(j))
 						switch {
@@ -94,28 +104,28 @@ func TestSQLCompareEveryType(t *testing.T) {
 									want = 1
 								}
 							}
-							require.Equal(t, want, got, msg)
-						case isNaN(i) || isNaN(j):
+							check("null order", want, got)
+						case nanRows[i] || nanRows[j]:
 							want := 0
-							if isNaN(i) != isNaN(j) {
+							if nanRows[i] != nanRows[j] {
 								want = -1
-								if isNaN(i) {
+								if nanRows[i] {
 									want = 1
 								}
 							}
-							require.Equal(t, want, got, msg) // last in both directions
+							check("NaN order", want, got) // last in both directions
 						default:
 							want := sign(raw(v.GetRawBytesAt(i), v.GetRawBytesAt(j), 0, 0))
 							if desc {
 								want = -want
 							}
-							require.Equal(t, want, got, msg)
+							check("raw order", want, got)
 						}
-						require.Equal(t, -got, sign(order.cmp(v, int64(j), v, int64(i))), msg)
-						require.Equal(t, got, sign(order.cmp(ci, int64(i), v, int64(j))), msg)
-						require.Equal(t, got, sign(order.cmp(constant, 999, v, int64(j))), msg)
-						require.Equal(t, -got, sign(order.cmp(v, int64(j), constant, 7)), msg)
-						require.Equal(t, got, sign(identity.cmp(v, int64(i), v, int64(j))), msg)
+						check("reverse", -got, sign(order.cmp(v, int64(j), v, int64(i))))
+						check("copy", got, sign(order.cmp(ci, int64(i), v, int64(j))))
+						check("constant", got, sign(order.cmp(constant, 999, v, int64(j))))
+						check("reverse constant", -got, sign(order.cmp(v, int64(j), constant, 7)))
+						check("identity", got, sign(identity.cmp(v, int64(i), v, int64(j))))
 					}
 					ci.Free(mp)
 					constant.Free(mp)

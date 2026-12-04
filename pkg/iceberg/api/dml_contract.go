@@ -16,8 +16,9 @@ package api
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
