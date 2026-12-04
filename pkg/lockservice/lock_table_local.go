@@ -121,7 +121,6 @@ func (l *localLockTable) doLock(
 			if old != nil && old != c.w {
 				old.disableNotify()
 				old.close("doLock, previous waiter consumed", l.logger)
-				c.txn.clearBlocked(old, l.logger)
 				old = nil
 			}
 			if err != nil {
@@ -238,6 +237,9 @@ func (l *localLockTable) doLock(
 			time.Sleep(time.Duration(c.opts.RetryWait))
 		}
 
+		// The completed generation no longer owns a transaction wait. A retry
+		// may register the same waiter again under this transaction mutex.
+		c.txn.clearBlocked(c.w, l.logger)
 		c.w.resetWait(l.logger)
 		c.result.Timestamp = v.ts
 		c.result.HasConflict = true
@@ -267,11 +269,7 @@ func (l *localLockTable) detachFailedWaiter(c *lockContext, w *waiter) {
 	l.events.removeBlockedWaiter(w)
 	c.txn.clearBlocked(w, l.logger)
 
-	var ck []byte
-	if conflictKey := w.conflictKey.Load(); conflictKey != nil {
-		ck = *conflictKey
-	}
-	if len(ck) > 0 {
+	if key := w.conflictKey.Load(); key != nil {
 		if c.opts.Granularity == pb.Granularity_Row &&
 			l.options.beforeCloseFirstWaiter != nil {
 			l.options.beforeCloseFirstWaiter(c)
@@ -280,16 +278,7 @@ func (l *localLockTable) detachFailedWaiter(c *lockContext, w *waiter) {
 		l.mu.Lock()
 		switch c.opts.Granularity {
 		case pb.Granularity_Row:
-			conflictWith, ok := l.mu.store.Get(ck)
-			if ok {
-				removed, empty := conflictWith.removeWaiter(w, l.logger)
-				if removed && empty {
-					l.deleteEmptyLockLocked(ck, conflictWith)
-				}
-				if removed && !empty {
-					l.removeInactiveOwnerLocalWaitEdgesLocked(conflictWith)
-				}
-			}
+			l.removeRowWaiterLocked(w, *key, nil)
 			l.removeOwnerLocalWaitEdgeLocked(w)
 		case pb.Granularity_Range:
 			l.closeRangeWaiterLocked(c, w, true)
@@ -300,6 +289,26 @@ func (l *localLockTable) detachFailedWaiter(c *lockContext, w *waiter) {
 	w.close("doLock, detach failed waiter", l.logger)
 	if c.w == w {
 		c.w = nil
+	}
+}
+
+// removeRowWaiterLocked locates the committed queue for a prior row admission.
+// A range merge can replace the old key with a covering range. Its two endpoints
+// share a queue, and releasing the range detaches all entries. Never unlink from
+// keep: re-admission to that queue must preserve the original position.
+func (l *localLockTable) removeRowWaiterLocked(w *waiter, previousKey []byte, keep waiterQueue) {
+	key, lock, ok := l.mu.store.Seek(previousKey)
+	if !ok || (!bytes.Equal(key, previousKey) && !lock.isLockRangeEnd()) || lock.waiters == keep {
+		return
+	}
+	removed, empty := lock.removeWaiter(w, l.logger)
+	if !removed {
+		return
+	}
+	if empty {
+		l.deleteEmptyLockLocked(key, lock)
+	} else {
+		l.removeInactiveOwnerLocalWaitEdgesLocked(lock)
 	}
 }
 
@@ -1157,6 +1166,15 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 					c.txn.markTableNonCoarsenableLocked(c.txn.getHoldLocksLocked(l.bind.Group), l.bind.Table, c.opts.LockOptions)
 				}
 				if c.w != nil {
+					if prev := c.w.conflictKey.Load(); prev != nil {
+						// addHolder already removes this transaction from the
+						// destination queue. Re-entry does not call addHolder.
+						if !newHolder {
+							l.removeRowWaiterLocked(c.w, *prev, nil)
+						} else if !bytes.Equal(*prev, key) {
+							l.removeRowWaiterLocked(c.w, *prev, lock.waiters)
+						}
+					}
 					l.removeOwnerLocalWaitEdgeLocked(c.w)
 					c.w = nil
 				}
@@ -1182,7 +1200,13 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 			return err
 		}
 
-		// lock added, need create new waiter next time
+		// A retry can succeed on a newly created row after a range disappeared.
+		if c.w != nil {
+			if prev := c.w.conflictKey.Load(); prev != nil {
+				l.removeRowWaiterLocked(c.w, *prev, nil)
+			}
+			l.removeOwnerLocalWaitEdgeLocked(c.w)
+		}
 		c.w = nil
 	}
 
@@ -1277,8 +1301,18 @@ func (l *localLockTable) handleLockConflictLocked(
 		return ErrDeadLockDetected
 	}
 
+	alreadyQueued := false
 	if c.opts.Granularity == pb.Granularity_Range {
 		l.closeRangeWaiterLocked(c, c.w, false)
+	} else if prev := c.w.conflictKey.Load(); prev != nil {
+		if !bytes.Equal(*prev, key) {
+			l.removeRowWaiterLocked(c.w, *prev, conflictWith.waiters)
+		}
+		l.removeOwnerLocalWaitEdgeLocked(c.w)
+		conflictWith.waiters.iter(func(queued *waiter) bool {
+			alreadyQueued = queued == c.w
+			return !alreadyQueued
+		})
 	}
 
 	c.w.conflictKey.Store(&key)
@@ -1302,7 +1336,9 @@ func (l *localLockTable) handleLockConflictLocked(
 	}
 
 	resource.ObserveLocalLockConflict(c.ctx, c.w.waitFor)
-	conflictWith.addWaiter(l.logger, c.w)
+	if !alreadyQueued {
+		conflictWith.addWaiter(l.logger, c.w)
+	}
 	// Set waiter to blocking before adding to events.mu.blockedWaiters so
 	// waiter_events.check() won't remove it (check removes only non-blocking).
 	c.txn.setBlocked(c.w, l.logger)

@@ -17,20 +17,28 @@ insert into t select * from t;
 insert into t select * from t;
 insert into t select * from t;
 select count(*) from t;
-count(*)
+➤ count(*)[-5,64,0]  𝄀
 8192
 select mo_ctl("dn", "flush", "table_func_metadata_scan_idx_tb.t");
-mo_ctl(dn, flush, table_func_metadata_scan_idx_tb.t)
-{\n  "method": "Flush",\n  "result": [\n    {\n      "returnStr": "OK"\n    }\n  ]\n}\n
+➤ mo_ctl(dn, flush, table_func_metadata_scan_idx_tb.t)[12,-1,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
 CREATE INDEX idx_a ON t(a);
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_a", "*")g;
-col_name
-__mo_index_idx_col
+➤ col_name[12,-1,0]  𝄀
+__mo_index_idx_col  𝄀
 __mo_index_pri_col
 CREATE INDEX idx_c_d ON t(c, d);
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_c_d", "*")g;
-col_name
-__mo_index_idx_col
+➤ col_name[12,-1,0]  𝄀
+__mo_index_idx_col  𝄀
 __mo_index_pri_col
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_invalid", "*")g;
 internal error: check whether the index "idx_invalid" really exists
@@ -39,21 +47,32 @@ internal error: index name must start with ? and follow identifier rules
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_invalid.#", "*")g;
 internal error: check whether the index "idx_invalid" really exists
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_a.#", "*")g;
-col_name
+➤ col_name[12,-1,0]
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.#", "*")g;
-col_name
+➤ col_name[12,-1,0]
 delete from t where a = 1;
 select count(*) from t;
-count(*)
+➤ count(*)[-5,64,0]  𝄀
 4096
+select mo_ctl("dn", "flush", "table_func_metadata_scan_idx_tb.t");
+➤ mo_ctl(dn, flush, table_func_metadata_scan_idx_tb.t)[12,-1,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.#", "*")g;
-col_name
-a
-b
-c
-d
+➤ col_name[12,-1,0]  𝄀
+a  𝄀
+b  𝄀
+c  𝄀
+d  𝄀
 e
 select distinct(col_name) from metadata_scan("table_func_metadata_scan_idx_tb.t.?idx_a.#", "*")g;
-col_name
-__mo_index_idx_col
+➤ col_name[12,-1,0]  𝄀
+__mo_index_idx_col  𝄀
 __mo_index_pri_col

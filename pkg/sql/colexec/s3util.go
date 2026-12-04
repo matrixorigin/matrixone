@@ -295,6 +295,17 @@ func (w *CNS3Writer) Write(ctx context.Context, bat *batch.Batch) error {
 	return w.sinker.Write(ctx, bat)
 }
 
+// TakeStagedBatches transfers the not-yet-persisted tail to the caller. The
+// batches keep the writer's pool; the caller must release them with that pool.
+// If the tail exceeds maxBytes, it stays with the writer for normal Sync.
+// Objects already spilled remain owned by this writer and are returned by Sync.
+func (w *CNS3Writer) TakeStagedBatches(maxBytes int) []*batch.Batch {
+	if w.sinker.StagedSize() > maxBytes {
+		return nil
+	}
+	return w.sinker.TakeStagedBatches()
+}
+
 func (w *CNS3Writer) MemorySizeThreshold() int {
 	return w.memorySizeThreshold
 }

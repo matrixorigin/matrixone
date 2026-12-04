@@ -64,6 +64,9 @@ func (ctr *container) ensureRecoveryCapacity(
 	if err != nil {
 		return err
 	}
+	// The floor is charged to the shared hard budget, which nothing reclaims
+	// before rejecting another allocation, so it reserves exactly what spill
+	// needs and no slack.
 	if err = ctr.recoveryCapacity.EnsureCapacity(target); err != nil {
 		if analyzer != nil {
 			analyzer.GetOpStats().AddExtraStat(

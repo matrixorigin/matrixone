@@ -18,11 +18,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -40,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // ConstructCreateTableSQL used to build CREATE Table statement
@@ -127,7 +126,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -136,10 +135,30 @@ func constructCreateTableSQL(
 // fingerprints. Its output is hash input, not replayable SQL. Ordinary SQL
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, false)
+}
+
+// ConstructCreateTableSQLForReleasedV1DumpHash renders the v4.2 physical
+// fingerprint. The caller proves the native layout or bytewise text payload.
+func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, true)
+}
+
+func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
 	)
 	return sql, err
+}
+
+// ConstructCreateTableSQLForDump renders the current schema for replay in the
+// default parser mode, with explicit database-independent defaults.
+func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
+	var replay string
+	_, _, err := constructCreateTableSQLWithCommentFormat(
+		nil, tableDef, nil, false, nil, true, nil, false, false, true, false, "", &replay, nil, nil,
+	)
+	return replay, err
 }
 
 func constructCreateTableSQLWithCommentFormat(
@@ -152,6 +171,8 @@ func constructCreateTableSQLWithCommentFormat(
 	sourceSubscription *SubscriptionMeta,
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
+	omitImplicitNullDefault bool,
+	releasedV1Fingerprint bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -261,6 +282,10 @@ func constructCreateTableSQLWithCommentFormat(
 		}
 
 		typeStr := formatColTypeForSQLMode(col.Typ, sqlMode)
+		if releasedV1Fingerprint && col.Typ.Id == int32(types.T_bool) {
+			// Released v1 writers hashed BOOL for the native boolean type.
+			typeStr = "BOOL"
+		}
 		if strings.HasPrefix(typeStr, "ENUM") || strings.HasPrefix(typeStr, "SET") {
 			prefix := strings.IndexByte(typeStr, '(')
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
@@ -268,7 +293,14 @@ func constructCreateTableSQLWithCommentFormat(
 			typeStr = strings.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
-		appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		// The released writer had no column clause for the proven v1
+		// bytewise VARCHAR. Its replay-safe collation is modern metadata.
+		releasedBytewisePayload := releasedV1Fingerprint && col.Typ.Id == int32(types.T_varchar) &&
+			col.Typ.Charset == uint32(types.CharsetUTF8MB4Bin) &&
+			columnTableCharset == uint32(types.CharsetUTF8MB4Bin)
+		if !releasedBytewisePayload {
+			appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
@@ -295,7 +327,9 @@ func constructCreateTableSQLWithCommentFormat(
 					if col.Typ.Id == int32(types.T_timestamp) {
 						buf.WriteString(" NULL")
 					}
-					buf.WriteString(" DEFAULT NULL")
+					if !omitImplicitNullDefault || col.Default.OriginString != "" {
+						buf.WriteString(" DEFAULT NULL")
+					}
 				}
 			} else if len(col.Default.OriginString) > 0 {
 				defaultSQL := strings.TrimSpace(col.Default.OriginString)
@@ -418,7 +452,7 @@ func constructCreateTableSQLWithCommentFormat(
 				indexStr += indexIncludeColumnsToString(includedColumns, colNameToOriginName, legacyStoredComments)
 
 				if indexdef.IndexAlgoParams != "" {
-					val, err := sonic.Get([]byte(indexdef.IndexAlgoParams), "parser")
+					val, err := json.Get([]byte(indexdef.IndexAlgoParams), "parser")
 					// ignore err != nil --> value not found
 					if err == nil {
 						parser, err := val.StrictString()
@@ -444,7 +478,7 @@ func constructCreateTableSQLWithCommentFormat(
 						}
 						indexStr += paramStr
 					} else {
-						val, err = sonic.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
+						val, err = json.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
 						// ignore err != nil --> value not found
 						if err == nil {
 							async, err := val.StrictString()
@@ -748,7 +782,7 @@ func constructCreateTableSQLWithCommentFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
-	if tableDef.TableType != catalog.SystemExternalRel {
+	if !releasedV1Fingerprint && tableDef.TableType != catalog.SystemExternalRel {
 		// Replayed definitions (LIKE, rebuilds and historical restore) must not
 		// inherit a different target database default. Ordinary SHOW can omit
 		// general_ci only when the current database would actually supply it.
@@ -1215,6 +1249,10 @@ func constructCheckDefs(tableDef *plan.TableDef, historicalDumpIdent bool) []str
 	checks := make([]string, 0, len(tableDef.Checks))
 	for _, check := range tableDef.Checks {
 		if check == nil || check.OriginSql == "" {
+			continue
+		}
+		if check.Name == "" {
+			checks = append(checks, "CHECK ("+check.OriginSql+")")
 			continue
 		}
 		// CHECK names are identifiers. Backtick quoting must not also apply

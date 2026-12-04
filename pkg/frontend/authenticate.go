@@ -17,7 +17,6 @@ package frontend
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +31,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/tidwall/btree"
 	"golang.org/x/sync/errgroup"
@@ -1098,38 +1098,38 @@ var (
 
 	// drop tables for the tenant
 	dropSqls = []string{
-		`drop table if exists mo_catalog.mo_user;`,
-		`drop table if exists mo_catalog.mo_role;`,
-		`drop table if exists mo_catalog.mo_user_grant;`,
-		`drop table if exists mo_catalog.mo_role_grant;`,
-		`drop table if exists mo_catalog.mo_role_privs;`,
-		`drop table if exists mo_catalog.mo_user_defined_function;`,
-		`drop table if exists mo_catalog.mo_function_revisions;`,
-		`drop table if exists mo_catalog.mo_stored_procedure;`,
-		`drop table if exists mo_catalog.mo_stages;`,
+		dropTenantCatalogTables(
+			"mo_user",
+			"mo_role",
+			"mo_user_grant",
+			"mo_role_grant",
+			"mo_role_privs",
+			"mo_user_defined_function",
+			"mo_function_revisions",
+			"mo_stored_procedure",
+			"mo_stages",
+		),
 		`drop view if exists mo_catalog.mo_sessions;`,
 		`drop view if exists mo_catalog.mo_configurations;`,
 		`drop view if exists mo_catalog.mo_locks;`,
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
-		`drop table if exists mo_catalog.mo_role_rule;`,
+		dropTenantCatalogTables("mo_snapshots", "mo_role_rule"),
 	}
-	dropIcebergSqls = []string{
-		`drop table if exists mo_catalog.mo_iceberg_refs;`,
-		`drop table if exists mo_catalog.mo_iceberg_maintenance_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_orphan_files;`,
-		`drop table if exists mo_catalog.mo_iceberg_publish_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_tables;`,
-		`drop table if exists mo_catalog.mo_iceberg_residency_policy;`,
-		`drop table if exists mo_catalog.mo_iceberg_principal_map;`,
-		`drop table if exists mo_catalog.mo_iceberg_catalogs;`,
+	dropIntegrationTables = []string{
+		"mo_iceberg_refs",
+		"mo_iceberg_maintenance_jobs",
+		"mo_iceberg_orphan_files",
+		"mo_iceberg_publish_jobs",
+		"mo_iceberg_tables",
+		"mo_iceberg_residency_policy",
+		"mo_iceberg_principal_map",
+		"mo_iceberg_catalogs",
+		"mo_mongodb_tables",
+		"mo_mongodb_connections",
 	}
-	dropMongoDBSqls = []string{
-		`drop table if exists mo_catalog.mo_mongodb_tables;`,
-		`drop table if exists mo_catalog.mo_mongodb_connections;`,
-	}
+	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
 	dropMoMysqlCompatibilityModeSql = `drop table if exists mo_catalog.mo_mysql_compatibility_mode;`
 	dropAutoIcrColSql               = fmt.Sprintf("drop table if exists mo_catalog.`%s`;", catalog.MOAutoIncrTable)
 	dropMoIndexes                   = fmt.Sprintf("drop table if exists `%s`.`%s`;", catalog.MO_CATALOG, catalog.MO_INDEXES)
@@ -2323,6 +2323,11 @@ func getSqlForDeleteRole(roleId int64) []string {
 		fmt.Sprintf(deleteRoleFromMoRoleGrantFormat, roleId, roleId),
 		fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, roleId),
 	}
+}
+
+// A multi-table DROP admits the full target set once and retires its members in order.
+func dropTenantCatalogTables(names ...string) string {
+	return "drop table if exists mo_catalog." + strings.Join(names, ", mo_catalog.") + ";"
 }
 
 func getSqlForDropAccount() []string {
@@ -4476,20 +4481,9 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			}
 		}
 
-		for _, sql = range dropIcebergSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
-		}
-
-		for _, sql = range dropMongoDBSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
+		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, dropIntegrationCatalogSQL)
+		if rtnErr = bh.Exec(deleteCtx, dropIntegrationCatalogSQL); rtnErr != nil {
+			return rtnErr
 		}
 
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, getSubsSql)

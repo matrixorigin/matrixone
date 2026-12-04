@@ -16,6 +16,7 @@ package compile
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -53,6 +55,89 @@ func checkConstraintIdentities(ctx context.Context, def *plan.TableDef) ([]*plan
 		checks = append(checks, &plan.CheckDef{Name: check.Name})
 	}
 	return checks, nil
+}
+
+// checkConstraintNamesAvailable reports ER_CHECK_CONSTRAINT_DUP_NAME (3822)
+// when any CHECK of the new table reuses a name already declared by another
+// table in the same database.
+func checkConstraintNamesAvailable(ctx context.Context, dbSource engine.Database, newTable string, checks []*plan.CheckDef) error {
+	if len(checks) == 0 {
+		return nil
+	}
+	wanted := make(map[string]struct{}, len(checks))
+	for _, check := range checks {
+		if check != nil {
+			wanted[strings.ToLower(check.GetName())] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	return visitSiblingCheckConstraintNames(ctx, dbSource, newTable, func(name string) error {
+		if _, dup := wanted[strings.ToLower(name)]; dup {
+			return moerr.NewDuplicateCheckConstraintName(ctx, name)
+		}
+		return nil
+	})
+}
+
+func visitSiblingCheckConstraintNames(ctx context.Context, dbSource engine.Database, newTable string, visit func(string) error) error {
+	relNames, err := dbSource.Relations(ctx)
+	if err != nil {
+		return err
+	}
+	for _, relName := range relNames {
+		if relName == newTable {
+			continue
+		}
+		rel, err := dbSource.Relation(ctx, relName, nil)
+		if err != nil {
+			// A sibling may vanish between Relations and Relation when an
+			// internal recreate (e.g. TRUNCATE) drops it in the same
+			// transaction, or when a concurrent DROP commits. Nothing remains
+			// to collide with.
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				continue
+			}
+			return err
+		}
+		def := rel.GetTableDef(ctx)
+		// Physical partitions and index tables borrow their logical owner's
+		// identities. Only logical tables participate in the schema namespace.
+		if def == nil || features.IsPartition(def.FeatureFlag) || features.IsIndexTable(def.FeatureFlag) {
+			continue
+		}
+		checks, err := checkConstraintIdentities(ctx, def)
+		if err != nil {
+			return err
+		}
+		for _, check := range checks {
+			if check == nil {
+				continue
+			}
+			if err := visit(check.GetName()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Choose available generated names for archive CREATE. The caller still
+// claims the final names and validates them against the locked snapshot.
+func allocateTableDumpCheckNames(ctx context.Context, db engine.Database, table string, checks []*plan.CheckDef) ([]*plan.CheckDef, error) {
+	if !slices.ContainsFunc(checks, func(check *plan.CheckDef) bool { return check.GetGeneratedNameOrdinal() != 0 }) {
+		return checks, nil
+	}
+	occupied := make(map[string]bool)
+	err := visitSiblingCheckConstraintNames(ctx, db, table, func(name string) error {
+		occupied[strings.ToLower(name)] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return plan2.AllocateTableDumpCheckNames(table, checks, occupied), nil
 }
 
 // introducedCheckConstraints excludes identities already owned by the source.

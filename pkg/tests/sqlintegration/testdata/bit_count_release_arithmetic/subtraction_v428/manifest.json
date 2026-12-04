@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "interval_writer",
+  "source_table": "subtract",
+  "create_sql": "CREATE TABLE subtract (id INT PRIMARY KEY,d DOUBLE, c BIGINT AS (64 - BIT_COUNT(CAST(d AS DOUBLE))) STORED)",
+  "schema_hash": "9ba5bfbae2813fe21f38a2eea6cf0e69929246049a3da8d6d4010d1529f32a04",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "subtract",
+      "schema_hash": "9ba5bfbae2813fe21f38a2eea6cf0e69929246049a3da8d6d4010d1529f32a04",
+      "objects": [
+        {
+          "name": "01a235f5-a72e-71c2-989e-cae5c77688d0_00000",
+          "stats": "AaI19acuccKYnsrlx3aI0AAAMDFhMjM1ZjUtYTcyZS03MWMyLTk4OWUtY2FlNWM3NzY4OGQwXzAwMDAwAS4CAACdAQAALwYAAAQAAAABAAAAAQAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FgsEAAB3CQAAAg==",
+          "tombstone": false,
+          "size": 1035,
+          "sha256": "a7b790eaa1b772aae51af437fad96d292c3a62dae22110f2c876ab667e69f17f",
+          "fixture_path": "objects/01a235f5-a72e-71c2-989e-cae5c77688d0_00000"
+        }
+      ]
+    }
+  ]
+}

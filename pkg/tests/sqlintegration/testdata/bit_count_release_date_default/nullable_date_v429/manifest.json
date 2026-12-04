@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "dated",
+  "create_sql": "CREATE TABLE IF NOT EXISTS dated (id INT PRIMARY KEY,d DOUBLE,stamp DATE,b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED)",
+  "schema_hash": "823cbc70b916a6ccba44fcf3ff50c2f405ec2aef834eecdbe2d982ae9fb086e6",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "dated",
+      "schema_hash": "823cbc70b916a6ccba44fcf3ff50c2f405ec2aef834eecdbe2d982ae9fb086e6",
+      "objects": [
+        {
+          "name": "01a2373e-e013-7ef2-89cb-68a500851246_00000",
+          "stats": "AaI3PuATfvKJy2ilAIUSRgAAMDFhMjM3M2UtZTAxMy03ZWYyLTg5Y2ItNjhhNTAwODUxMjQ2XzAwMDAwAYkCAADUAQAAJwcAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/Fp0EAADhCgAAAg==",
+          "tombstone": false,
+          "size": 1181,
+          "sha256": "358d062ce9ad0dea57807dd6b9c0486206caf7d4e6d36c946f4ffd8eacdd1878",
+          "fixture_path": "objects/01a2373e-e013-7ef2-89cb-68a500851246_00000"
+        }
+      ]
+    }
+  ]
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -314,9 +315,49 @@ func updateScopesLastFlag(updateScopes []*Scope) {
 	}
 }
 
+type partitionRoundKey struct {
+	nodeIdx                                    int
+	round, bucketOffset, bucketCount, rowLimit uint64
+}
+
+type backgroundQueryCollector struct {
+	query           *plan.Query
+	partitionRounds map[partitionRoundKey]int
+}
+
+func (c *backgroundQueryCollector) add(nodeIdx int, queries []*plan.Query) {
+	for _, query := range queries {
+		round, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(query)
+		if !ok || !round.Partitioned {
+			c.query.BackgroundQueries = append(c.query.BackgroundQueries, query)
+			continue
+		}
+
+		// A distributed scalar scan uses the same logical plan node across CNs.
+		// Keep independent scans and different probe windows separate.
+		key := partitionRoundKey{
+			nodeIdx: nodeIdx, round: round.Round, rowLimit: round.RowLimit,
+			bucketOffset: round.BucketOffset, bucketCount: round.BucketCount,
+		}
+		if index, found := c.partitionRounds[key]; found {
+			merged, _ := vectorindex.DecodeIvfSearchRoundDiagnostic(c.query.BackgroundQueries[index])
+			merged.OutputRows += round.OutputRows
+			merged.Exhausted = merged.Exhausted && round.Exhausted
+			c.query.BackgroundQueries[index] = vectorindex.EncodeIvfSearchRoundDiagnostic(merged)
+			continue
+		}
+		if c.partitionRounds == nil {
+			c.partitionRounds = make(map[partitionRoundKey]int)
+		}
+		c.partitionRounds[key] = len(c.query.BackgroundQueries)
+		round.Partitioned = false
+		c.query.BackgroundQueries = append(c.query.BackgroundQueries, vectorindex.EncodeIvfSearchRoundDiagnostic(round))
+	}
+}
+
 // applyOpStatsToNode Recursive traversal of PhyOperator tree,
 // and add OpStats statistics to the corresponding NodeAnalyze Info
-func applyOpStatsToNode(op *models.PhyOperator, qry *plan.Query, nodes []*plan.Node, scopeParalleInfo *ParallelScopeInfo) {
+func applyOpStatsToNode(op *models.PhyOperator, background *backgroundQueryCollector, nodes []*plan.Node, scopeParalleInfo *ParallelScopeInfo) {
 	if op == nil {
 		return
 	}
@@ -406,19 +447,19 @@ func applyOpStatsToNode(op *models.PhyOperator, qry *plan.Query, nodes []*plan.N
 			scopeParalleInfo.NodeIdxTimeConsumeMajor[op.NodeIdx] += op.OpStats.TimeConsumed
 		}
 
-		if qry != nil {
-			qry.BackgroundQueries = append(qry.BackgroundQueries, op.OpStats.BackgroundQueries...)
+		if background != nil {
+			background.add(op.NodeIdx, op.OpStats.BackgroundQueries)
 		}
 	}
 
 	// Recursive processing of sub operators
 	for _, childOp := range op.Children {
-		applyOpStatsToNode(childOp, qry, nodes, scopeParalleInfo)
+		applyOpStatsToNode(childOp, background, nodes, scopeParalleInfo)
 	}
 }
 
 // processPhyScope Recursive traversal of PhyScope and processing of PhyOperators within it
-func processPhyScope(scope *models.PhyScope, qry *plan.Query, nodes []*plan.Node, stats *statistic.StatsInfo) {
+func processPhyScope(scope *models.PhyScope, background *backgroundQueryCollector, nodes []*plan.Node, stats *statistic.StatsInfo) {
 	if scope == nil {
 		return
 	}
@@ -427,7 +468,7 @@ func processPhyScope(scope *models.PhyScope, qry *plan.Query, nodes []*plan.Node
 	// handle current Scope operator pipeline
 	if scope.RootOperator != nil {
 		scopeParallInfo := NewParallelScopeInfo()
-		applyOpStatsToNode(scope.RootOperator, qry, nodes, scopeParallInfo)
+		applyOpStatsToNode(scope.RootOperator, background, nodes, scopeParallInfo)
 
 		for nodeIdx, timeConsumeMajor := range scopeParallInfo.NodeIdxTimeConsumeMajor {
 			nodes[nodeIdx].AnalyzeInfo.TimeConsumedArrayMajor = append(nodes[nodeIdx].AnalyzeInfo.TimeConsumedArrayMajor, timeConsumeMajor)
@@ -440,7 +481,7 @@ func processPhyScope(scope *models.PhyScope, qry *plan.Query, nodes []*plan.Node
 
 	// handle preScopes recursively
 	for _, preScope := range scope.PreScopes {
-		processPhyScope(&preScope, qry, nodes, stats)
+		processPhyScope(&preScope, background, nodes, stats)
 	}
 }
 
@@ -449,14 +490,15 @@ func (c *Compile) fillPlanNodeAnalyzeInfo(stats *statistic.StatsInfo) {
 		return
 	}
 
+	background := backgroundQueryCollector{query: c.anal.qry}
 	// handle local scopes
 	for _, localScope := range c.anal.phyPlan.LocalScope {
-		processPhyScope(&localScope, c.anal.qry, c.anal.qry.Nodes, stats)
+		processPhyScope(&localScope, &background, c.anal.qry.Nodes, stats)
 	}
 
 	// handle remote run scopes
 	for _, remoteScope := range c.anal.phyPlan.RemoteScope {
-		processPhyScope(&remoteScope, c.anal.qry, c.anal.qry.Nodes, stats)
+		processPhyScope(&remoteScope, &background, c.anal.qry.Nodes, stats)
 	}
 }
 
@@ -558,11 +600,20 @@ func countOperators(op vm.Operator) int {
 	if op == nil {
 		return 0
 	}
-	n := 1
+	n := 1 + len(privateNodes(op))
 	for _, child := range op.GetOperatorBase().Children {
 		n += countOperators(child)
 	}
 	return n
+}
+
+// privateNodes returns the plan nodes op executes outside its Children. They
+// are published as op's children, after the real ones.
+func privateNodes(op vm.Operator) []vm.AnalyzedNode {
+	if p, ok := op.(vm.PrivateAnalysis); ok {
+		return p.AnalyzedNodes()
+	}
+	return nil
 }
 
 func convertOperatorToPhyOperator(op vm.Operator, rmp map[*process.WaitRegister]int, arena *phyOpArena) *models.PhyOperator {
@@ -592,14 +643,32 @@ func convertOperatorToPhyOperator(op vm.Operator, rmp map[*process.WaitRegister]
 	}
 
 	children := base.Children
-	if len(children) > 0 {
+	private := privateNodes(op)
+	if total := len(children) + len(private); total > 0 {
 		start := len(arena.childBuf)
-		for range children {
+		for range total {
 			arena.childBuf = append(arena.childBuf, nil)
 		}
-		phyOp.Children = arena.childBuf[start : start+len(children)]
+		phyOp.Children = arena.childBuf[start : start+total]
 		for i, child := range children {
 			phyOp.Children[i] = convertOperatorToPhyOperator(child, rmp, arena)
+		}
+		for i, node := range private {
+			arena.nodes = append(arena.nodes, models.PhyOperator{
+				OpName:  op.OpType().String(),
+				NodeIdx: node.Idx,
+				IsFirst: node.IsFirst,
+				IsLast:  node.IsLast,
+				OpStats: node.Analyzer.GetOpStats(),
+			})
+			nodeOp := &arena.nodes[len(arena.nodes)-1]
+			if node.IsFirst {
+				nodeOp.Status |= 1 << 0
+			}
+			if node.IsLast {
+				nodeOp.Status |= 1 << 1
+			}
+			phyOp.Children[len(children)+i] = nodeOp
 		}
 	}
 	return phyOp
@@ -618,7 +687,8 @@ func UpdatePreparePhyOperator(op vm.Operator, phyOp *models.PhyOperator) bool {
 	}
 
 	children := op.GetOperatorBase().Children
-	if len(children) != len(phyOp.Children) {
+	private := privateNodes(op)
+	if len(children)+len(private) != len(phyOp.Children) {
 		return false
 	}
 	for i, child := range children {
@@ -626,6 +696,13 @@ func UpdatePreparePhyOperator(op vm.Operator, phyOp *models.PhyOperator) bool {
 		if !res {
 			return res
 		}
+	}
+	for i, node := range private {
+		nodeOp := phyOp.Children[len(children)+i]
+		if nodeOp == nil || nodeOp.NodeIdx != node.Idx {
+			return false
+		}
+		nodeOp.OpStats = node.Analyzer.GetOpStats()
 	}
 	return true
 }

@@ -2271,47 +2271,66 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 	for _, cachedFunction := range []string{metric.DistFn_L2Distance, metric.DistFn_L2sqDistance} {
 		cache.Cache.Remove(cacheKey)
 		tblcfg.OrigFuncName = cachedFunction
-		for _, requestFunction := range []string{cachedFunction, metric.DistFn_L2Distance, metric.DistFn_L2sqDistance, cachedFunction} {
-			currentFunction = requestFunction
-			r := &planReader{
-				opts: ivfflatplan.ScanOptions{InitialProbeCount: 1},
-				spec: &plan.IndexSearchScan{
-					DistanceFunction: requestFunction,
-					IncludedColumns:  []string{"payload"},
-					SourceTable:      &plan.ObjectRef{PubInfo: &plan.PubInfo{TenantId: 42}},
-				},
-				req: searchplugin.Request{
-					ResultLimit:         2,
-					CandidateBudget:     12,
-					MembershipFilter:    testutil.RuntimeKeyPayload(t, membership),
-					HasMembershipFilter: true,
-					DistanceRange: &plan.DistRange{
-						LowerBoundType: plan.BoundType_UNBOUNDED,
-						UpperBoundType: plan.BoundType_INCLUSIVE,
-						UpperBound:     ivfFloat64Expr(3),
+		for _, diagnosticsEnabled := range []bool{false, true} {
+			for _, requestFunction := range []string{cachedFunction, metric.DistFn_L2Distance, metric.DistFn_L2sqDistance, cachedFunction} {
+				currentFunction = requestFunction
+				r := &planReader{
+					recordExplainDiagnostics: diagnosticsEnabled,
+					opts:                     ivfflatplan.ScanOptions{InitialProbeCount: 1},
+					spec: &plan.IndexSearchScan{
+						DistanceFunction: requestFunction,
+						IncludedColumns:  []string{"payload"},
+						SourceTable:      &plan.ObjectRef{PubInfo: &plan.PubInfo{TenantId: 42}},
 					},
-					Identity: searchplugin.ScanIdentity{
-						PartitionCount: 2,
-						PartitionIndex: 1,
+					req: searchplugin.Request{
+						ResultLimit:         2,
+						CandidateBudget:     12,
+						MembershipFilter:    testutil.RuntimeKeyPayload(t, membership),
+						HasMembershipFilter: true,
+						DistanceRange: &plan.DistRange{
+							LowerBoundType: plan.BoundType_UNBOUNDED,
+							UpperBoundType: plan.BoundType_INCLUSIVE,
+							UpperBound:     ivfFloat64Expr(3),
+						},
+						Identity: searchplugin.ScanIdentity{
+							PartitionCount: 2,
+							PartitionIndex: 1,
+						},
 					},
-				},
-			}
+				}
 
-			require.NoError(t, searchPlanReader(r, sqlproc, idxcfg, tblcfg, []float32{0, 0}, false))
+				require.NoError(t, searchPlanReader(r, sqlproc, idxcfg, tblcfg, []float32{0, 0}, false))
 
-			if requestFunction == metric.DistFn_L2Distance {
-				require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, r.keys)
-				require.Equal(t, []float64{0, 1, 2, 3}, r.distances)
-				require.Equal(t, []any{int32(10), int32(20), int32(30), int32(40)}, r.includeData["payload"])
-			} else {
-				require.Equal(t, []any{int64(1), int64(2)}, r.keys)
-				require.Equal(t, []float64{0, 1}, r.distances)
-				require.Equal(t, []any{int32(10), int32(20)}, r.includeData["payload"])
+				diagnostics := r.TakeExplainDiagnostics()
+				if diagnosticsEnabled {
+					require.Len(t, diagnostics, 1)
+					round, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(diagnostics[0])
+					require.True(t, ok)
+					require.Equal(t, vectorindex.IvfSearchRoundDiagnostic{
+						Round:       1,
+						BucketCount: 1,
+						RowLimit:    12,
+						OutputRows:  uint64(len(r.keys)),
+						Partitioned: true,
+					}, round)
+				} else {
+					require.Empty(t, diagnostics)
+				}
+
+				if requestFunction == metric.DistFn_L2Distance {
+					require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, r.keys)
+					require.Equal(t, []float64{0, 1, 2, 3}, r.distances)
+					require.Equal(t, []any{int32(10), int32(20), int32(30), int32(40)}, r.includeData["payload"])
+				} else {
+					require.Equal(t, []any{int64(1), int64(2)}, r.keys)
+					require.Equal(t, []float64{0, 1}, r.distances)
+					require.Equal(t, []any{int32(10), int32(20)}, r.includeData["payload"])
+				}
+				require.Equal(t, cachedFunction, tblcfg.OrigFuncName)
 			}
-			require.Equal(t, cachedFunction, tblcfg.OrigFuncName)
 		}
 	}
-	require.Len(t, scanner.requests, 10) // One centroid load and four searches per generation.
+	require.Len(t, scanner.requests, 18) // One centroid load and eight searches per generation.
 }
 
 func TestPlanReaderInitializesThroughTypedEngineRelations(t *testing.T) {

@@ -19,8 +19,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -178,9 +178,9 @@ func TestVectorIndexCdcFloat32RoundTrip(t *testing.T) {
 	var direct VectorIndexCdc[float32]
 	require.NoError(t, direct.UnmarshalJSON([]byte(text)))
 	check(direct)
-	var viaSonic VectorIndexCdc[float32]
-	require.NoError(t, sonic.Unmarshal([]byte(text), &viaSonic))
-	check(viaSonic)
+	var viaUnmarshal VectorIndexCdc[float32]
+	require.NoError(t, json.Unmarshal([]byte(text), &viaUnmarshal))
+	check(viaUnmarshal)
 
 	// other element types decode as before
 	c64 := NewVectorIndexCdc[float64](2)

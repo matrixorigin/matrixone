@@ -445,7 +445,7 @@ type shutdownTransferClient struct {
 	started, canceled, release chan struct{}
 }
 
-func (c *shutdownTransferClient) BuildConnWithServer(ctx context.Context, _ string) (ServerConn, error) {
+func (c *shutdownTransferClient) BuildConnWithServer(ctx context.Context, _ transferSource) (ServerConn, error) {
 	close(c.started)
 	<-ctx.Done()
 	close(c.canceled)
@@ -471,7 +471,7 @@ func TestTunnelCloseWaitsForTransfer(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(transfer.release) })
 	t.Cleanup(unblock)
 	tun.cc = transfer
-	go func() { _ = tun.transfer(context.Background()) }()
+	go func() { _ = tun.transfer(context.Background(), transferByRebalance) }()
 	select {
 	case <-transfer.started:
 	case <-time.After(time.Second):

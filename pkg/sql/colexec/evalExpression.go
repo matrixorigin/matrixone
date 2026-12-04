@@ -1585,7 +1585,14 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 						selectedBranch.Add(uint64(j))
 					}
 				}
-			} else {
+			} else if !remaining.IsEmpty() {
+				// An exhausted remaining mask can no longer select a row, and
+				// Bitmap.IsEmpty reads the maintained popCount in O(1), so a
+				// later ordinary-BOOL branch skips the physical-row member scan
+				// instead of walking every row to find none remaining. The
+				// condition above stays evaluated and the arm selector stays
+				// initialized empty, so parameter filling, the selected rows,
+				// and every observable error are unchanged.
 				bs := vector.GenerateFunctionFixedTypeParameter[bool](expr.parameterResults[i])
 
 				for j := 0; j < rowCount; j++ {

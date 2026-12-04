@@ -23,7 +23,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
@@ -143,7 +143,7 @@ func (t *IndexUpdateTaskInfo) saveStatus(sqlproc *sqlexec.SqlProcess, updated bo
 		sqlfmt = updatesqlfmt
 	}
 
-	bytes, err := sonic.Marshal(&status)
+	bytes, err := json.Marshal(&status)
 	if err != nil {
 		return err
 	}
@@ -373,7 +373,7 @@ func runReindex(ctx context.Context,
 				if idx.IndexName != task.IndexName {
 					continue
 				}
-				autoUpdateAst, err2 := sonic.Get([]byte(idx.IndexAlgoParams), catalog.AutoUpdate)
+				autoUpdateAst, err2 := json.Get([]byte(idx.IndexAlgoParams), catalog.AutoUpdate)
 				if err2 == nil {
 					auto_update_str, err2 := autoUpdateAst.StrictString()
 					if err2 != nil {
@@ -384,7 +384,7 @@ func runReindex(ctx context.Context,
 					}
 				}
 
-				dayAst, err2 := sonic.Get([]byte(idx.IndexAlgoParams), catalog.Day)
+				dayAst, err2 := json.Get([]byte(idx.IndexAlgoParams), catalog.Day)
 				if err2 == nil {
 					day, err2 := dayAst.Int64()
 					if err2 != nil {
@@ -395,7 +395,7 @@ func runReindex(ctx context.Context,
 					}
 				}
 
-				hourAst, err2 := sonic.Get([]byte(idx.IndexAlgoParams), catalog.Hour)
+				hourAst, err2 := json.Get([]byte(idx.IndexAlgoParams), catalog.Hour)
 				if err2 == nil {
 					hour, err2 = hourAst.Int64()
 					if err2 != nil {
@@ -408,7 +408,7 @@ func runReindex(ctx context.Context,
 				// currentHour) since it is meaningless at second granularity. Lets an
 				// index set a short interval in DDL (auto_update=true second=5) without
 				// the MO_IDXCRON_INTERVAL_SEC env override.
-				secondAst, err2 := sonic.Get([]byte(idx.IndexAlgoParams), catalog.Second)
+				secondAst, err2 := json.Get([]byte(idx.IndexAlgoParams), catalog.Second)
 				if err2 == nil {
 					second, err2 := secondAst.Int64()
 					if err2 != nil {

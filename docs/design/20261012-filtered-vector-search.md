@@ -39,7 +39,7 @@ without the index) is the only mode that never returns a short page.
 
 ### Goals
 
-1. `mode=pre` on every vector index: the filter runs inside the index search.
+1. `mode=pre` on every vector index: the filter runs inside one index search.
 2. `mode=iterative` on every vector index: `pre` whose search widens while the page is short,
    up to a cap the user can set.
 3. `mode=auto` on every vector index.
@@ -65,8 +65,8 @@ without a mode or knob return the rows they return on main.
 
 pgvector filters each tuple while its scan runs, so the scan learns how many rows qualify: in
 MatrixOne's terms that is `iterative`. MatrixOne's `post` filters in the join after the index
-search has returned, like pgvector with `iterative_scan = off`; its `pre` applies the filter inside
-the search. usearch (hnsw) and cuVS (cagra, ivfpq) return a fixed top-k per call and expose no resume
+search has returned, like pgvector with `iterative_scan = off`; its `pre` is the filter inside one
+search. usearch (hnsw) and cuVS (cagra, ivfpq) return a fixed top-k per call and expose no resume
 or list-subset API, so their widening restarts the search with larger knobs. ivfflat has a
 resumable cursor (`IvfSearchCursor`), so its widening continues.
 
@@ -78,23 +78,41 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 |---|---|
 | `post` | one index search; filters on the primary-key column run inside it, every other filter (INCLUDE columns too) after it; on ivfflat a filter on an INCLUDE column adds a `force` fallback for an empty page |
 | no option (default) | `post`, except that filters on INCLUDE columns also run inside the index search |
-| `pre` | the filter runs inside the index search (per algorithm below) |
+| `pre` | the filter runs inside one index search (per algorithm below) |
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
 | `auto` | `ADAPTIVE_TOP [post, pre, force]`: the next branch runs when the previous one is short |
-| `force` | exact search without the vector index |
+| `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:
 
 | | `pre` | `iterative` |
 |---|---|---|
 | hnsw | membership: the keys of the filtered rows (PRE shape) | membership, widening |
-| ivfflat | INCLUDE-column and primary-key filters in the search, with membership for other filters. Widens on a short page | Same filter paths, with widening to the candidate budget |
+| ivfflat | INCLUDE-column and primary-key filters in the search; any other filter through membership | as `pre`, widening |
 | cagra, ivfpq | INCLUDE-column and primary-key filters in the GPU search; any other filter through membership, ANDed into the GPU filter mask | as `pre`, widening |
 
 `mode=include` is accepted as an alias of `iterative` for compatibility. Every vector index supports `pre`,
 `iterative` and `auto`; the capability check is by interface (below), so an index that supports
 neither membership nor an index filter rejects them.
+
+### NULL vectors
+
+A NULL vector is never a nearest-neighbor candidate: no index holds an entry for it that a
+search returns. "The vector" of a query is each column argument of the distance function of
+its first `ORDER BY` key, or of the select-list expression that key names.
+
+| query | rows whose vector is NULL |
+|---|---|
+| `BY RANK`, any mode, either direction, with or without an index; joins, `UNION`, `GROUP BY` and window functions included (a window function is computed over the rows whose vector is not NULL) | never returned |
+| no `BY RANK`; the first key is an ascending distance function, the query has `LIMIT`, and the column has a vector index whose metric serves the function | never returned, whichever plan runs: the index search, an `auto` branch, the exact sort |
+| no `BY RANK`, otherwise (`DESC`, another metric, no index on the column, no `LIMIT`, not a distance function) | returned in SQL order |
+
+`force` is the exact result over the rows whose vector is not NULL; `auto`'s qualifying rows
+are those rows. `LIMIT` and `OFFSET` count only those rows: pages of one query in any mode
+concatenate to the larger page, and `auto` returns `min(LIMIT, max(m - OFFSET, 0))` rows for
+`m` qualifying rows. A NULL query vector makes every distance NULL; comparing it with `force` is
+the oracle.
 
 ### Knobs
 
@@ -116,8 +134,8 @@ literal that is not one `key=value` pair, is an error. `LIMIT` rows are
 returned; the knobs only size the internal search.
 
 With `itopk` set, the candidate budget of a search is `max(itopk, LIMIT)`, lowered to
-`max_itopk`; without it, the budget is the algorithm's over-fetch of `LIMIT`. The caps bound the widening of `iterative`
-and filtered ivfflat `pre` (see below). A
+`max_itopk`; without it, the budget is the algorithm's over-fetch of `LIMIT`. `pre` and `post` run
+one search with that budget. Otherwise the caps bound only the widening of `iterative`. A
 budget above the indexed rows searches every row: hnsw and ivfpq bound it by the index rows,
 ivfflat by the rows of the probed lists.
 
@@ -128,7 +146,7 @@ Defaults and precedence (most specific wins):
 | `itopk` | `itopk` | `vector_itopk` | `ef_search` (hnsw), `itopk_size` (cagra) | the over-fetch of `LIMIT` |
 | `max_itopk` | `max_itopk` | `vector_max_itopk` | — | `iterative`: 20000 (hnsw), 1024 (cagra) |
 | `nprobe` | `nprobe` | `probe_limit` | — | `probe_limit` default |
-| `max_nprobe` | `max_nprobe` | `vector_max_nprobe` | — | Widening IVF searches: every list |
+| `max_nprobe` | `max_nprobe` | `vector_max_nprobe` | — | `iterative`: every list |
 
 The session variables default to 0 (unset). `probe_limit` keeps its name, range, default and
 plan-time read. The plan carries only the SQL options. `vector_itopk`, `vector_max_itopk` and
@@ -145,7 +163,7 @@ the next `EXECUTE`. A session knob is written only into a scan of an algorithm t
 | hnsw | `itopk` start, `max_itopk` cap | `itopk` | `itopk` |
 | cagra | `itopk` start, `max_itopk` cap; cuVS `filtering_rate` (auto) scales the internal list | `itopk` | `itopk` |
 | ivfpq | `nprobe` start, `max_nprobe` cap; `itopk` per round | `nprobe`, `itopk` | `nprobe`, `itopk` |
-| ivfflat | `nprobe` start, `max_nprobe` cap; `itopk` matters with a bloom membership (non-integer key) | `nprobe` start, `max_nprobe` cap for widening, `itopk` | `nprobe`, `itopk` |
+| ivfflat | `nprobe` start, `max_nprobe` cap; `itopk` matters with a bloom membership (non-integer key) | `nprobe`, `itopk` | `nprobe`, `itopk` |
 
 A knob with no effect in the chosen mode is accepted, so the same SQL runs in every mode.
 
@@ -267,17 +285,16 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
   membership producer scan applies every filter, those the index search evaluates included, so
   the key set holds only rows that pass all of them. A membership set of 100 keys or fewer
   (`exactPkFilterThreshold`) scans those keys in every list.
-- Explicit filtered `pre` starts with `nprobe` lists. When the reader can count the exact
-  filter matches, it continues with the next lists until it fills `LIMIT + OFFSET`, reaches
-  `max_nprobe`, or exhausts the lists or exact membership set. A single reader owns the
-  rounds. Small exact membership sets still search every list. An unfiltered `pre`,
-  the default mode and `post` normally search one round. `post` with a filter on an INCLUDE
-  column builds `ADAPTIVE_TOP [post, force]` where a non-empty `post` page wins, so an
+- `pre`, `post` and the default mode search one round of `nprobe` lists. `post` with a filter on
+  an INCLUDE column builds `ADAPTIVE_TOP [post, force]` where a non-empty `post` page wins, so an
   empty page runs the exact sort.
-- `auto`: the `post` branch probes `ceil(nprobe × sqrt(1 / selectivity))` lists, at least `nprobe`
-  and at most `n_lists`, from the scan's estimated filter selectivity. `nprobe` is the `nprobe`
-  option when set, else `probe_limit`: `'mode=auto', 'nprobe=4'` at selectivity 0.25 probes 8
-  lists. Without a selectivity estimate or the list count, the branch probes `nprobe` lists.
+- `auto`: the `post` and `pre` index branches each use one round with the same probe budget.
+  The budget is `ceil(nprobe × sqrt(1 / selectivity))`, clamped to `[nprobe, n_lists]`, using
+  the scan's estimated filter selectivity. The base is the `nprobe` option when set, or
+  `probe_limit` otherwise. At selectivity 0.25, `'mode=auto', 'nprobe=4'` gives both branches
+  a budget of 8 lists if the index has at least 8 lists. Without a selectivity estimate or
+  list count, both use the base budget. The all-list exception above still applies to
+  membership sets of at most 100 keys.
 - `iterative`: `ivfflat.IterativeSearch` (`pkg/vectorindex/ivfflat/iterative.go`) runs in the
   reader (`plan_reader.go`). Each further round continues the cursor with twice the previous
   round's lists (at most 4096 per round) until the reader holds the candidate budget (at most
@@ -312,7 +329,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 | ivfflat | as ivfpq; with a filter on an INCLUDE column, never empty in a bare top-k | the `nprobe` lists hold too few qualifying rows, also when only a few rows pass a filter on INCLUDE columns and the primary key (it runs in the search; no exact membership set); never for 100 keys or fewer through membership | `max_nprobe < n_lists` reached, or the search split across readers; never for 100 keys or fewer | as hnsw | never |
 
 `auto` runs `force` after a short `pre` (or a short `post` when it has no pre branch), and
-`force` is never short.
+`force` is never short. Qualifying rows exclude rows whose vector is NULL (NULL vectors, above).
 
 ## Architecture
 
@@ -425,8 +442,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   `MembershipFilterRequired`, so a CN of an older build fails a PRE plan instead of ignoring the
   filter. The cuVS filtered-search C functions take a `mo_membership_t`; libmo and the Go
   bindings ship together.
-- **Defaults**: the default mode is unchanged. Explicit `iterative` and filtered ivfflat
-  `pre` can widen.
+- **Defaults**: the default mode is unchanged; widening runs only under `mode=iterative`.
   `mode=include`, ivfflat's earlier name for it (#24168), stays accepted as an alias of `iterative`,
   so existing queries keep running.
 - **Scan options**: `iterative` is a field of the hnsw, cagra, ivfpq and ivfflat `algo_options`
@@ -481,7 +497,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 9 | The issue fixture returns ids 501..510 in `pre` and `iterative` through the hnsw index, for l2 on a five-sub-index table and for cosine, where the default mode returns none. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_modes.sql` |
 | 10 | With the filter on an INCLUDE column, the issue fixture returns a full page in `pre` and `iterative` on cagra, and ids 501..510 in `iterative` on ivfpq where `pre` with `nprobe=1` returns none; with a filter outside the INCLUDE columns `pre` and `iterative` run it through membership and return the `force` rows. | `gpu_cases/vector/vector_filtered_search_gpu.sql` |
 | 11 | `iterative` (hnsw, ivfflat) and `pre` (hnsw) return zero rows for zero qualifying rows, all qualifying rows when fewer than `LIMIT` qualify, and the `force` rows when exactly or more than `LIMIT` qualify, with periodic, `IN`, combined and `NULL` filters, `OFFSET` and a prepared `LIMIT`. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql` |
-| 12 | Each short-page cell a fixture reaches: with `max_nprobe` below what the filter needs the `iterative` page is short on ivfflat and ivfpq, and with the cap raised it fills; ivfpq `pre` searches one round and is short on the issue fixture; ivfflat `pre` fills a short page for membership and INCLUDE/primary-key filters, and respects the probe cap; hnsw `iterative` fills at `max_itopk` = `LIMIT`. | `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`, `cases/vector/vector_filtered_search_hnsw.sql` |
+| 12 | Each short-page cell a fixture reaches: with `max_nprobe` below what the filter needs the `iterative` page is short on ivfflat and ivfpq, and with the cap raised it fills; ivfflat and ivfpq `pre` search one round and are short on the issue fixture; ivfflat `pre` with a filter on INCLUDE columns and the primary key that 10 rows pass is short where `iterative` fills; hnsw `iterative` fills at `max_itopk` = `LIMIT`. | `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`, `cases/vector/vector_filtered_search_hnsw.sql` |
 | 13 | A bare `auto` top-k builds `ADAPTIVE_TOP` on hnsw, cagra and ivfpq; on hnsw it has a pre branch only with a filter, returns the `force` rows where `post` is short and where it fills, with a prepared `LIMIT`, and runs `force` for a region with more than one output column; on cagra and ivfpq it returns a full page where `post` is short. | `cases/vector/vector_filtered_search_hnsw.sql` (hnsw), `gpu_cases/vector/vector_filtered_search_gpu.sql` (cagra, ivfpq) |
 | 14 | A hybrid `MATCH` + vector top-k on hnsw uses the fulltext index and the vector index through the PRE shape and returns the rows of the table without a vector index; with a query vector from a provider row it keeps the exact sort. cagra and ivfpq use the PRE shape under `MATCH` and for a primary-key join with another table: cagra returns the rows of the table without a vector index, ivfpq a full page of matching rows ranked by PQ distance. | `cases/vector/vector_hybrid_fulltext.sql` (hnsw), `gpu_cases/vector/vector_hybrid_fulltext_gpu.sql` (cagra, ivfpq) |
 | 15 | ivfflat rounds scan each list once: a query vector that ties every centroid (a zero vector under cosine) returns no duplicate rows in `iterative`. | `cases/vector/vector_filtered_search_ivfflat.sql` |
@@ -492,6 +508,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 20 | On cagra and ivfpq a filter outside the INCLUDE columns in `pre` and `iterative` builds the PRE shape, whose producer scan also applies the INCLUDE filter, and the default mode does not; `iterative` fills the page with qualifying rows (the `force` rows, up to PQ ranking on ivfpq) and an `id IN (subquery)` membership join returns the `force` rows; the GPU mask ANDs a cbitmap, CRoaring or sorted64 membership with the predicates and deletes, also on a shard slice, and rejects other kinds and an index without `host_ids`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/filter_test.cu` `EvalFilterMembershipTest`, `cagra_test.cu` / `ivf_pq_test.cu` `FilteredSearchAppliesMembership`; `pkg/common/docfilter/cmembership_test.go` `TestNewForCPicksByEstimate`, `TestNewForCAdmissionDenied` |
 | 21 | `pre` and `iterative` with a `nextval` filter return the `force` rows and advance the sequence once per row, on all four indexes. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/sql/plan/vector_pre_replay_test.go` `TestVectorPreVolatileFilterRunsOnce` |
 | 22 | `itopk` at the largest unsigned 64-bit value returns `LIMIT` rows on hnsw, ivfflat (INCLUDE columns) and ivfpq, in the default mode and `pre`; on cagra it is an error (above 1024). | `cases/vector/vector_filtered_search_knobs.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/vectorindex/ivfflat` `TestIvfSearchIncludeModeOversizedRoundLimit`, `TestSortAndLimitExactResultsOversizedLimit`, `TestScanEntriesOversizedLimitKeepsStorageTopK` |
+| 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL`, `GROUP BY` and a window function in the select list (whose values match the `v IS NOT NULL` query), and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
 
 ## Decision log
 
@@ -500,9 +517,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   `pre` and no `exact` option.
 - The default mode is unchanged. `post` is one search with only primary-key filters inside it;
   there is no `post` widening.
-- `pre` filters inside the search. Filtered ivfflat `pre` can widen a short page (#26241).
-  This search uses one reader to count matches across all index objects before probing more lists.
-  `iterative` is the explicit widening mode across index types.
+- `pre` is the filter inside one search; widening is `iterative` (pgvector's iterative scan).
   `include`, ivfflat's earlier name for it, is an alias of `iterative` on every index. `auto`'s
   middle branch is `pre`.
 - ivfflat `pre` runs filters on INCLUDE columns in the index search, as the default mode,
@@ -527,6 +542,12 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - With `gpu_mode` on, cagra and ivfpq never fall back to a CPU search.
 - A session knob is written only into a scan of an algorithm that uses it, so a fulltext search
   does not require `vectorscan.SearchKnobsProtocolVersion`.
+- 2026-12-03 (#33766, #33769): rows whose vector is NULL follow "NULL vectors" above. One rule
+  for every mode and plan replaces per-path behavior, under which `auto` returned NULL-vector
+  rows only when it fell back to the exact sort and `force` returned them while index modes did
+  not. The NULL-candidate scan of #33597 is reverted (#33768). Without `BY RANK` the rule keys on
+  the index existing for the column and metric, not on the plan the optimizer picks, so the
+  rows do not depend on statistics. A query that no index can serve keeps SQL semantics.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

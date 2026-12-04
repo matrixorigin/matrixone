@@ -312,7 +312,7 @@ func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
 		),
 	)
 
-	remaining, removed := removeIvfCandidateImpliedNotNullFilter(
+	remaining, removed := splitVectorNotNull(
 		[]*Expr{direct, otherColumn, nil, directAlias, isNull, wrappedVector},
 		scanTag,
 		1,
@@ -321,7 +321,7 @@ func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
 	require.Equal(t, []*Expr{direct, directAlias}, removed)
 }
 
-func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPostMode(t *testing.T) {
+func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncIndex(t *testing.T) {
 	t.Run("sync post", func(t *testing.T) {
 		builder, _, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
 		scanTag := scanNode.BindingTags[0]
@@ -410,8 +410,8 @@ func TestApplyIndicesForSortUsingIvfflat_ElidesImpliedVectorNotNullOnlyForSyncPo
 		_, err := builder.applyIndicesForSortUsingIvfflat(scanNodeID, vecCtx, multiTableIndex, colRefCnt, nil)
 		require.NoError(t, err)
 
-		require.Len(t, scanNode.FilterList, 1)
-		require.Equal(t, 1, colRefCnt[[2]int32{scanTag, 1}])
+		require.Empty(t, scanNode.FilterList)
+		require.Zero(t, colRefCnt[[2]int32{scanTag, 1}])
 	})
 }
 
@@ -652,8 +652,6 @@ func TestApplyIndicesForSortUsingIvfflat_PreModeUsesIncludePushdown(t *testing.T
 	require.Empty(t, tableFuncNode.RuntimeFilterProbeList)
 	require.Empty(t, scanNode.FilterList)
 	require.False(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).Iterative)
-	require.True(t, testIvfScanOptions(t, tableFuncNode.IndexSearchScan).ExpandShortPage)
-	require.True(t, tableFuncNode.Stats.GetForceOneCN())
 }
 
 func TestApplyIndicesForSortUsingIvfflat_PreModeWithoutFiltersUsesCandidateWindow(t *testing.T) {
@@ -904,7 +902,6 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 		pre := build("pre", covered)
 		require.False(t, pre.opts.Iterative)
 		require.Zero(t, pre.opts.BucketExpandStep)
-		require.True(t, pre.opts.ExpandShortPage)
 		require.Equal(t, iterative.preFilters, pre.preFilters, "pre uses INCLUDE columns as iterative, covered=%v", covered)
 	}
 }

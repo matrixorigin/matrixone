@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "integer_witness",
+  "source_table": "out_of_range",
+  "create_sql": "CREATE TABLE out_of_range (id INT PRIMARY KEY, s SMALLINT, u BIGINT UNSIGNED, d DOUBLE, b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, CHECK ((s \u003c 32768) AND BIT_COUNT(CAST(d AS DOUBLE)) = 1))",
+  "schema_hash": "9d10ce084e360a1efdc643bd67e09ed700427f442a4cfb9755941aa96f45df7b",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "out_of_range",
+      "schema_hash": "9d10ce084e360a1efdc643bd67e09ed700427f442a4cfb9755941aa96f45df7b",
+      "objects": [
+        {
+          "name": "01a2399e-38d0-7e21-af93-05825e53c54c_00000",
+          "stats": "AaI5njjQfiGvkwWCXlPFTAAAMDFhMjM5OWUtMzhkMC03ZTIxLWFmOTMtMDU4MjVlNTNjNTRjXzAwMDAwAT8CAADTAQAAHwgAAAEAAAABAAAAAQAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAABAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FlIEAACRCwAAAg==",
+          "tombstone": false,
+          "size": 1106,
+          "sha256": "e177014f7e4b7d5b04e377855c74b6cb1d6e8fdef8f4db01f24982b780a522c1",
+          "fixture_path": "objects/01a2399e-38d0-7e21-af93-05825e53c54c_00000"
+        }
+      ]
+    }
+  ]
+}

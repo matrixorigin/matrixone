@@ -28,10 +28,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/geo"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
+
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -687,6 +691,9 @@ func (builder *QueryBuilder) applyLogicalVectorIndexForSortContext(
 	if len(indexes) == 0 {
 		return nodeID, false, nil
 	}
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, indexes, colRefCnt); err != nil {
+		return nodeID, true, err
+	}
 	opts := planplugin.ApplyForSortOpts{ColRefCnt: colRefCnt, IdxColMap: idxColMap}
 	for _, multi := range indexes {
 		p, ok := indexplugin.Get(multi.IndexAlgo)
@@ -1019,6 +1026,10 @@ func (builder *QueryBuilder) applyVectorIndexForSortContext(
 	// away the owning TABLE_SCAN. The final plan shape cannot be used as the
 	// source of truth after an index-only rewrite.
 	if err := builder.recordPreparedPluginDependencies(vecCtx.scanNode); err != nil {
+		return nodeID, true, err
+	}
+
+	if err := builder.rejectNullVectorsForIndexes(vecCtx, multiTableIndexes, colRefCnt); err != nil {
 		return nodeID, true, err
 	}
 
@@ -2538,7 +2549,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		// Default statistics leave expression selectivities unset (zero).
 		// Only actual estimates can justify a sorted-scan cost preference.
 		if !forceIndex && node.Stats != nil && !IsDefaultStats(node.Stats) && finitePositive(node.Stats.TableCnt) &&
-			GetSortOrder(node.TableDef, col.ColPos) == 0 && expr.Selectivity >= 0 && expr.Selectivity <= 0.001 {
+			sqlutil.GetSortOrder(node.TableDef, col.ColPos) == 0 && expr.Selectivity >= 0 && expr.Selectivity <= 0.001 {
 			preferSortedScan = true
 			break
 		}
@@ -4062,7 +4073,7 @@ func (builder *QueryBuilder) newEncodedRegularIndexCostContext(
 			if col == nil || col.RelPos != ctx.relPos || col.ColPos < 0 || int(col.ColPos) >= numCols {
 				continue
 			}
-			sortOrder := GetSortOrder(node.TableDef, col.ColPos)
+			sortOrder := sqlutil.GetSortOrder(node.TableDef, col.ColPos)
 			if logicalPrefixOnTable(filter.GetF(), node.TableDef) && sortOrder != 0 {
 				continue
 			}
@@ -4886,7 +4897,7 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 	if hasPK && slices.Contains(ctx.requiredCols, pkIdx) {
 		lookupOtherWidth -= pkWidth
 	}
-	sortedPK := hasPK && !catalog.IsFakePkName(ctx.node.TableDef.Pkey.PkeyColName) && GetSortOrder(ctx.node.TableDef, pkIdx) == 0
+	sortedPK := hasPK && !catalog.IsFakePkName(ctx.node.TableDef.Pkey.PkeyColName) && sqlutil.GetSortOrder(ctx.node.TableDef, pkIdx) == 0
 	hiddenInputWidth := encodedWidth
 	needsPhysicalPK := false
 	if hasPK {

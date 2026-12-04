@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
@@ -39,7 +40,7 @@ func TestAlterCopyCreateOptionsCarriesRelKind(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			qry := &plan.AlterTable{TableDef: &plan.TableDef{TableType: kind}}
 
-			got, ok := alterCopyCreateOptions(qry).KeepRelKind()
+			got, ok := alterCopyCreateOptions(qry, defines.TableIdentity{}).KeepRelKind()
 			require.True(t, ok, "the replica create must carry a kind")
 			require.Equal(t, kind, got)
 		})
@@ -52,22 +53,15 @@ func TestAlterCopyCreateOptionsCarriesRelKind(t *testing.T) {
 func TestAlterCopyCreateOptionsCarriesEmptyRelKind(t *testing.T) {
 	qry := &plan.AlterTable{TableDef: &plan.TableDef{TableType: ""}}
 
-	got, ok := alterCopyCreateOptions(qry).KeepRelKind()
+	got, ok := alterCopyCreateOptions(qry, defines.TableIdentity{}).KeepRelKind()
 	require.True(t, ok, "empty is carried as present, not treated as unset")
 	require.Equal(t, "", got)
 }
 
-// The logical id is carried only when there is one, and the two carried values coexist.
-func TestAlterCopyCreateOptionsCarriesLogicalId(t *testing.T) {
-	withID := &plan.AlterTable{TableDef: &plan.TableDef{TableType: "r", LogicalId: 77}}
-	opts := alterCopyCreateOptions(withID)
-	require.Equal(t, uint64(77), opts.KeepLogicalId())
-	kind, ok := opts.KeepRelKind()
-	require.True(t, ok)
-	require.Equal(t, "r", kind)
-
-	none := &plan.AlterTable{TableDef: &plan.TableDef{TableType: "r"}}
-	require.Equal(t, uint64(0), alterCopyCreateOptions(none).KeepLogicalId())
+func TestAlterCopyCreateOptionsCarriesIdentity(t *testing.T) {
+	id := defines.TableIdentity{LogicalID: 77, OwnerRoleID: 42}
+	qry := &plan.AlterTable{TableDef: &plan.TableDef{TableType: "r"}}
+	require.Equal(t, id, alterCopyCreateOptions(qry, id).ReplacementTable())
 }
 
 // The replica keeps the source CHECK constraint names on purpose: it replaces
@@ -76,7 +70,7 @@ func TestAlterCopyCreateOptionsCarriesLogicalId(t *testing.T) {
 // trips ER_CHECK_CONSTRAINT_DUP_NAME (3822) on the source's own names.
 func TestAlterCopyCreateOptionsTrustsInheritedCheckNames(t *testing.T) {
 	qry := &plan.AlterTable{TableDef: &plan.TableDef{TableType: "r"}}
-	opts := alterCopyCreateOptions(qry)
+	opts := alterCopyCreateOptions(qry, defines.TableIdentity{})
 	require.True(t, opts.TrustedCheckConstraintNames())
 	require.True(t, opts.IgnoreForeignKey())
 }
