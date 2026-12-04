@@ -768,9 +768,9 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 					l.removeOwnerLocalWaitEdgeLocked(c.w)
 					c.w = nil
 				}
-				// only new holder can added lock into txn.
-				// newHolder is false means prev op of txn has already added lock into txn
-				if newHolder {
+				// Only an owner-routed exact request may promote on re-entry.
+				// A proxy representative can still stand for other shared holders.
+				if newHolder || (c.opts.ExactRows && c.opts.Mode == pb.LockMode_Exclusive) {
 					if updated, changed := lock.setMode(c.opts.Mode); changed {
 						l.mu.store.Add(key, updated)
 						// Range lock is stored as two entries (start + end) with
@@ -780,6 +780,8 @@ func (l *localLockTable) acquireRowLockLocked(c *lockContext) error {
 						// correct mode.
 						l.setModePairedRangeLock(key, updated, c.opts.Mode)
 					}
+				}
+				if newHolder {
 					c.result.NewLockAdd = true
 				}
 				continue
@@ -879,9 +881,12 @@ func (l *localLockTable) handleLockConflictLocked(
 
 	c.w.conflictKey.Store(&key)
 	c.w.lt.Store(l)
+	c.w.lockWaitMode = c.opts.Mode
 	c.w.waitFor = c.w.waitFor[:0]
 	for _, txn := range conflictWith.holders.txns {
-		c.w.waitFor = append(c.w.waitFor, txn.TxnID)
+		if !bytes.Equal(txn.TxnID, c.txn.txnID) {
+			c.w.waitFor = append(c.w.waitFor, txn.TxnID)
+		}
 	}
 	c.result.ConflictKey = key
 	if len(c.w.waitFor) > 0 {

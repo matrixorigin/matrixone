@@ -15,12 +15,17 @@
 package databranchutils
 
 import (
+	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
 )
@@ -123,6 +128,7 @@ type HistoricalSource struct {
 	TableName    string
 	ObjectID     uint64
 	OldestTS     int64
+	UserSnapshot bool
 }
 
 // AlterLineageCompactionPlan lists the paired catalog rows that can be
@@ -225,6 +231,13 @@ func ComputeAlterLineageCompactionPlan(
 	edges map[uint64]HistoricalLineageEdge,
 	sources []HistoricalSource,
 ) AlterLineageCompactionPlan {
+	return computeAlterLineageCompactionPlan(dag, edges, sources, nil)
+}
+
+func computeAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	historicalBranches map[uint64]struct{},
+) AlterLineageCompactionPlan {
 	visited := make(map[uint64]struct{}, len(dag.Info))
 	plan := AlterLineageCompactionPlan{}
 
@@ -236,6 +249,16 @@ func ComputeAlterLineageCompactionPlan(
 
 		if logicalOwner {
 			continue
+		}
+		var liveAncestors map[uint64]struct{}
+		if len(historicalBranches) != 0 && slices.ContainsFunc(component, func(id uint64) bool {
+			_, retained := historicalBranches[id]
+			return retained
+		}) {
+			// Restore can reconstruct the snapshot branch's own historical
+			// ancestors. The paths from the current tables to their old
+			// generations must survive for comparisons with a restored branch.
+			liveAncestors = dag.liveGenerationAncestors(component)
 		}
 		componentNodeIDs := make(map[uint64]struct{}, len(component))
 		componentEdges := make([]HistoricalLineageEdge, 0, len(component))
@@ -254,6 +277,9 @@ func ComputeAlterLineageCompactionPlan(
 		for _, tableID := range component {
 			meta, ok := dag.Info[tableID]
 			if !ok || !IsAlterLineageLevel(meta.Level) {
+				continue
+			}
+			if _, needed := liveAncestors[tableID]; needed {
 				continue
 			}
 			edge, ok := edges[tableID]
@@ -288,6 +314,113 @@ func ComputeAlterLineageCompactionPlan(
 	sort.Slice(plan.TableIDs, func(i, j int) bool { return plan.TableIDs[i] < plan.TableIDs[j] })
 	sort.Strings(plan.SnapshotNames)
 	return plan
+}
+
+// CompleteAlterLineageCompactionPlan checks the physical owners' snapshot
+// catalogs before deleting any edge. Only components still eligible for
+// reclamation after the system owners have been evaluated need tenant reads.
+func CompleteAlterLineageCompactionPlan(
+	dag BranchReclaimDag, edges map[uint64]HistoricalLineageEdge, sources []HistoricalSource,
+	loadTenantSnapshots func([]string, []uint32) ([]HistoricalSource, error),
+	loadSnapshotTables func([]HistoricalSource, []uint64) ([]HistoricalSnapshotTable, error),
+) (AlterLineageCompactionPlan, error) {
+	plan := ComputeAlterLineageCompactionPlan(dag, edges, sources)
+	if len(plan.TableIDs) == 0 {
+		return plan, nil
+	}
+	accounts := make(map[string]struct{})
+	branchOwners := make(map[uint32]struct{})
+	retiredBranches := make(map[uint64]struct{})
+	visited := make(map[uint64]struct{})
+	for _, start := range plan.TableIDs {
+		component, _ := dag.connectedComponent(start, visited)
+		for _, id := range component {
+			if edge, ok := edges[id]; ok && edge.AccountName != "" && edge.AccountName != "sys" {
+				accounts[edge.AccountName] = struct{}{}
+			}
+			if node, ok := dag.Info[id]; ok && node.Deleted && isLogicalBranchOwnerLevel(node.Level) {
+				retiredBranches[id] = struct{}{}
+				if node.Creator != 0 {
+					branchOwners[uint32(node.Creator)] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(accounts) != 0 || len(branchOwners) != 0 {
+		local, err := loadTenantSnapshots(slices.Sorted(maps.Keys(accounts)), slices.Sorted(maps.Keys(branchOwners)))
+		if err != nil {
+			return AlterLineageCompactionPlan{}, err
+		}
+		if len(local) != 0 {
+			sources = append(sources, local...)
+			plan = ComputeAlterLineageCompactionPlan(dag, edges, sources)
+		}
+	}
+	if len(plan.TableIDs) == 0 || len(retiredBranches) == 0 {
+		return plan, nil
+	}
+	// Find retired branch generations that a user snapshot can restore.
+	// Their links to current tables can predate the user snapshot.
+	retired := slices.Sorted(maps.Keys(retiredBranches))
+	tables, err := loadSnapshotTables(dag.HistoricalSnapshotSourcesForRetiredBranches(sources, retired), retired)
+	if err != nil {
+		return AlterLineageCompactionPlan{}, err
+	}
+	if len(tables) == 0 {
+		return plan, nil
+	}
+	historicalBranches := make(map[uint64]struct{}, len(tables))
+	for _, table := range tables {
+		historicalBranches[table.TableID] = struct{}{}
+	}
+	return computeAlterLineageCompactionPlan(dag, edges, sources, historicalBranches), nil
+}
+
+func HistoricalSnapshotSourceSQL() string {
+	return fmt.Sprintf(
+		"select ts, level, account_name, database_name, table_name, obj_id from %s.%s where kind = 'user'",
+		catalog.MO_CATALOG, catalog.MO_SNAPSHOTS,
+	)
+}
+
+func LineageSnapshotAccountsSQL(accounts []string, branchOwners ...uint32) string {
+	var scopes []string
+	names := make([]string, len(accounts))
+	for i, account := range accounts {
+		names[i] = sqlquote.String(account)
+	}
+	if len(names) != 0 {
+		scopes = append(scopes, "account_name in ("+strings.Join(names, ",")+")")
+	}
+	if len(branchOwners) != 0 {
+		ids := make([]uint64, len(branchOwners))
+		for i, id := range branchOwners {
+			ids[i] = uint64(id)
+		}
+		scopes = append(scopes, "account_id in ("+catalogObjectIDsSQL(ids)+")")
+	}
+	scope := strings.Join(scopes, " or ")
+	if len(scopes) > 1 {
+		scope = "(" + scope + ")"
+	}
+	return "select account_id from mo_catalog.mo_account where account_id > 0 and " + scope + " order by account_id"
+}
+
+func (d BranchReclaimDag) liveGenerationAncestors(component []uint64) map[uint64]struct{} {
+	ancestors := make(map[uint64]struct{})
+	for _, id := range component {
+		node, ok := d.Info[id]
+		if !ok || node.Deleted {
+			continue
+		}
+		for ancestor := id; ancestor != 0; ancestor = d.Info[ancestor].ParentTableID {
+			if _, visited := ancestors[ancestor]; visited {
+				break
+			}
+			ancestors[ancestor] = struct{}{}
+		}
+	}
+	return ancestors
 }
 
 func (d BranchReclaimDag) connectedComponent(
@@ -325,11 +458,14 @@ func (d BranchReclaimDag) connectedComponent(
 // contains start has a live logical branch owner. Plain "alter" rows only pin
 // historical physical generations and do not represent logical branches.
 func (d BranchReclaimDag) ComponentHasLiveLogicalBranch(start uint64) bool {
-	_, hasLiveLogicalBranch := d.connectedComponent(
-		start,
-		make(map[uint64]struct{}, len(d.Info)),
-	)
+	_, hasLiveLogicalBranch := d.LineageComponent(start)
 	return hasLiveLogicalBranch
+}
+
+// LineageComponent returns all related physical table IDs, including deleted
+// generations and roots, and reports whether a live logical branch owns them.
+func (d BranchReclaimDag) LineageComponent(start uint64) ([]uint64, bool) {
+	return d.connectedComponent(start, make(map[uint64]struct{}))
 }
 
 // BuildAlterLineageSnapshotDeleteSQL deletes only branch-managed snapshots.
