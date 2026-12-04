@@ -456,6 +456,9 @@ func shouldDropLogServiceReply(ctx context.Context, method pb.MethodType) bool {
 		return false
 	}
 	_, _, hit := fault.TriggerFaultWithContext(ctx, point)
+	if hit {
+		logutil.Info("logservice reply loss injected", zap.String("fault_point", point))
+	}
 	return hit
 }
 
