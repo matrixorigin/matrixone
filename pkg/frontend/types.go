@@ -321,6 +321,9 @@ type PrepareStmt struct {
 	preparedMetadataCheckTS timestamp.Timestamp
 	// Protected SELECTs must rebind on every EXECUTE; no grant is retained.
 	rebindPublishedView bool
+	// A bind used the list expansion exception; EXECUTE must recheck it.
+	// This is a rebuild policy, not a grant or a bypass of ordinary authorization.
+	recheckPublishedView bool
 	// cloneSQL is an immutable, fully qualified SQL representation captured
 	// before clone planning can mutate the parsed AST.
 	cloneSQL string

@@ -148,9 +148,10 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 	require.NoError(t, err)
 	legacyReads := local.reads
 	require.Positive(t, legacyReads)
-	gotPlan, attempt, err := tryBuildPublishedViewPrepare(exec, ses, prepare)
+	gotPlan, attempt, checkedPublic, err := tryBuildPublishedViewPrepare(exec, ses, prepare)
 	require.NoError(t, err)
 	require.Nil(t, attempt)
+	require.False(t, checkedPublic)
 	require.Equal(t, legacyReads, local.reads-legacyReads)
 	want, got := legacyPlan.GetDcl().GetPrepare(), gotPlan.GetDcl().GetPrepare()
 	require.Len(t, got.ParamTypes, 1)
@@ -160,18 +161,21 @@ func TestPublishedViewForegroundOrdinaryBinding(t *testing.T) {
 }
 
 func TestPublishedViewExplainExecuteDoesNotRebind(t *testing.T) {
-	ses, handle, cw, exec := newPreparedExecuteEnv(t, 314)
-	defer handle.Close()
-	exec.clientSQLRequest = true
-	handle.rebindPublishedView = true
-	// Any attempt to reach rebuild's engine/catalog work fails this test.
-	exec.proc.Base.SessionInfo.StorageEngine = nil
-	tcc := ses.GetTxnCompileCtx()
-	tcc.tcw = cw
-	_, _, err := tcc.InitExecuteStmtParam(&plan.Execute{Name: handle.Name})
-	require.ErrorContains(t, err, "outside client EXECUTE")
-	require.Nil(t, cw.publishedView)
-	require.Nil(t, exec.prepareStmt)
+	for _, recheckPublic := range []bool{false, true} {
+		ses, handle, cw, exec := newPreparedExecuteEnv(t, 314)
+		t.Cleanup(handle.Close)
+		exec.clientSQLRequest = true
+		handle.rebindPublishedView = !recheckPublic
+		handle.recheckPublishedView = recheckPublic
+		// Any attempt to reach rebuild's engine/catalog work fails this test.
+		exec.proc.Base.SessionInfo.StorageEngine = nil
+		tcc := ses.GetTxnCompileCtx()
+		tcc.tcw = cw
+		_, _, err := tcc.InitExecuteStmtParam(&plan.Execute{Name: handle.Name})
+		require.ErrorContains(t, err, "outside client EXECUTE")
+		require.Nil(t, cw.publishedView)
+		require.Nil(t, exec.prepareStmt)
+	}
 }
 
 func TestPublishedViewPlanBuildAccounting(t *testing.T) {

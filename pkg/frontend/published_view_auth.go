@@ -60,6 +60,7 @@ type publishedViewSource struct {
 	statement *ExecCtx
 	txn       TxnOperator
 	dataTS    timestamp.Timestamp
+	dataExec  BackgroundExec // borrowed reader on D for the expansion check
 	db        engine.Database
 }
 
@@ -237,7 +238,7 @@ func capturePublishedViewOnDataSnapshot(ctx context.Context, ses *Session, state
 	if db == nil || db.IsSubscription(pubCtx) || db.GetDatabaseId(pubCtx) != strconv.FormatUint(mapping.dbID, 10) || !ts.Equal(txn.SnapshotTS()) {
 		return nil, publishedViewDenied(ctx)
 	}
-	return &publishedViewSource{mapping: mapping, root: root, statement: statement, txn: txn, dataTS: ts, db: db}, nil
+	return &publishedViewSource{mapping: mapping, root: root, statement: statement, txn: txn, dataTS: ts, dataExec: bh, db: db}, nil
 }
 
 // A view edge belongs to this evaluator, at this occurrence only. The role is
@@ -253,7 +254,8 @@ type publishedViewAuthEdge struct {
 type publishedViewAuth struct {
 	bh              BackgroundExec
 	source          *publishedViewSource
-	namedTables     map[string]struct{} // immutable after verifying the same list on A and D
+	namedTables     map[string]struct{} // explicit members on D, never A-only names
+	expanded        bool                // strict expansion, ordinary binding only
 	sourceRoles     map[int64][]int64
 	subscriber      *Session
 	subscriberRoles []int64
@@ -331,6 +333,8 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if err != nil {
 		return nil, err
 	}
+	currentTables := current.tables
+	current.tables = m.tables
 	if current != m {
 		return nil, publishedViewDenied(ctx)
 	}
@@ -340,6 +344,21 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	}
 	if !a.named(source.root.name) {
 		return nil, publishedViewDenied(ctx)
+	}
+	if currentTables != m.tables {
+		members := make(map[string]struct{})
+		for name := range strings.SplitSeq(currentTables, pubsub.Sep) {
+			members[name] = struct{}{}
+		}
+		if len(members) <= len(a.namedTables) {
+			return nil, publishedViewDenied(ctx)
+		}
+		for name := range a.namedTables {
+			if _, retained := members[name]; !retained {
+				return nil, publishedViewDenied(ctx)
+			}
+		}
+		a.expanded = true
 	}
 	active := &btree.Set[int64]{}
 	if err := loadActiveRolesForAuthorization(ctx, a.bh, ses, active); err != nil {
@@ -354,10 +373,96 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 		return nil, err
 	}
 	root, err := a.matchObject(ctx, nil, source.root)
-	if err == nil {
-		a.pending = append(a.pending, root)
+	if err != nil {
+		return nil, err
 	}
-	return root, err
+	if a.expanded {
+		if err := a.checkRetainedMembers(ctx); err != nil {
+			return nil, err
+		}
+	}
+	a.pending = append(a.pending, root)
+	return root, nil
+}
+
+// Ordinary binding can take over before the protected draft reaches any
+// leaves (e.g. for an aggregate). Prove all old names on both snapshots in
+// two catalog queries; neither snapshot resolves A-only publication members.
+func (a *publishedViewAuth) checkRetainedMembers(ctx context.Context) error {
+	m := a.source.mapping
+	ctx = defines.AttachAccountId(ctx, m.publisher)
+	names := make([]string, 0, len(a.namedTables))
+	for name := range a.namedTables {
+		names = append(names, sqlquote.String(name))
+	}
+	slices.Sort(names)
+	sql := fmt.Sprintf("select rel_id, rel_logical_id, rel_version, relkind, relname, coalesce(viewdef, ''), coalesce(relpersistence, '') from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d and reldatabase = %s and relname in (%s)",
+		m.publisher, m.dbID, sqlquote.String(m.database), strings.Join(names, ","))
+	d, err := a.readMemberIdentities(ctx, a.source.dataExec, sql)
+	if err != nil {
+		return err
+	}
+	current, err := a.readMemberIdentities(ctx, a.bh, sql)
+	if err != nil {
+		return err
+	}
+	for name, identity := range d {
+		if current[name] != identity {
+			return publishedViewDenied(ctx)
+		}
+	}
+	return nil
+}
+
+type publishedViewMemberIdentity struct {
+	ids        [3]uint64 // physical ID, logical ID, version
+	kind, view string
+}
+
+func (a *publishedViewAuth) readMemberIdentities(ctx context.Context, bh BackgroundExec, sql string) (map[string]publishedViewMemberIdentity, error) {
+	rows, err := publishedViewQuery(ctx, bh, sql)
+	if err != nil {
+		return nil, err
+	}
+	members := make(map[string]publishedViewMemberIdentity, len(a.namedTables))
+	for _, row := range rows {
+		for i := uint64(0); i < row.GetRowCount(); i++ {
+			name, err := row.GetString(ctx, i, 4)
+			if err != nil {
+				return nil, err
+			}
+			if _, duplicate := members[name]; !a.named(name) || duplicate {
+				return nil, publishedViewDenied(ctx)
+			}
+			var identity publishedViewMemberIdentity
+			for col := range identity.ids {
+				identity.ids[col], err = row.GetUint64(ctx, i, uint64(col))
+				if err != nil {
+					return nil, err
+				}
+			}
+			identity.kind, err = row.GetString(ctx, i, 3)
+			if err != nil {
+				return nil, err
+			}
+			identity.view, err = row.GetString(ctx, i, 5)
+			if err != nil {
+				return nil, err
+			}
+			persistence, err := row.GetString(ctx, i, 6)
+			if err != nil {
+				return nil, err
+			}
+			if identity.ids[0] == 0 || identity.ids[1] == 0 || (persistence != "" && persistence != catalog.SystemPersistRel) {
+				return nil, publishedViewDenied(ctx)
+			}
+			members[name] = identity
+		}
+	}
+	if len(members) != len(a.namedTables) {
+		return nil, publishedViewDenied(ctx)
+	}
+	return members, nil
 }
 
 func (a *publishedViewAuth) requireSubscriberView(ctx context.Context, name string) error {
@@ -600,6 +705,11 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		return nil, nil, nil, false, err
 	}
 	named := a.named(name)
+	if a.expanded && !named {
+		// Do not promote pending edges, open private relations or request a
+		// public fallback for an unlisted dependency under this exception.
+		return nil, nil, nil, false, publishedViewDenied(ctx)
+	}
 	tempLikeName := defines.IsTempTableName(strings.ToLower(name))
 	if tempLikeName && (!named || a.private) {
 		return nil, nil, nil, false, publishedViewDenied(ctx)

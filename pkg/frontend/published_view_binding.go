@@ -63,52 +63,52 @@ func publishedViewSelectEntry(execCtx *ExecCtx, ses FeSession, stmt tree.Stateme
 	return tcc, selectStmt
 }
 
-func buildForegroundPublishedView(tcc *TxnCompilerContext, stmt *tree.Select, prepare bool) (_ *plan.Plan, _ *publishedViewAttempt, err error) {
+func buildForegroundPublishedView(tcc *TxnCompilerContext, stmt *tree.Select, prepare bool) (_ *plan.Plan, _ *publishedViewAttempt, _ bool, err error) {
 	finishBuild := beginStatementPlanBuild(tcc, tcc.GetSession())
 	defer func() { finishBuild(err) }()
 
 	txn := tcc.execCtx.proc.GetTxnOperator()
 	txnID, snapshot := slices.Clone(txn.Txn().ID), txn.SnapshotTS()
-	bound, err := tcc.buildPublishedViewSelect(stmt, prepare)
+	bound, expanded, err := tcc.buildPublishedViewSelect(stmt, prepare)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if len(bound.Requirements) == 0 {
-		return bound.Plan, nil, nil
+		return bound.Plan, nil, expanded, nil
 	}
 	if !compile.IsReadOnlySelectPlan(bound.Plan) || txn != tcc.execCtx.proc.GetTxnOperator() ||
 		!slices.Equal(txnID, txn.Txn().ID) || !snapshot.Equal(txn.SnapshotTS()) {
-		return nil, nil, publishedViewDenied(tcc.GetContext())
+		return nil, nil, false, publishedViewDenied(tcc.GetContext())
 	}
-	return bound.Plan, &publishedViewAttempt{bound: bound, txnID: txnID, snapshot: snapshot}, nil
+	return bound.Plan, &publishedViewAttempt{bound: bound, txnID: txnID, snapshot: snapshot}, expanded, nil
 }
 
 // tryBuildPublishedViewPrepare keeps the pair out of PrepareStmt. Its caller
 // either validates PREPARE metadata or hands this execution's pair to Compile.
-func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Statement) (*plan.Plan, *publishedViewAttempt, error) {
+func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Statement) (*plan.Plan, *publishedViewAttempt, bool, error) {
 	prepare, ok := stmt.(*tree.PrepareStmt)
 	if !ok {
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
 	tcc, selectStmt := publishedViewSelectEntry(execCtx, ses, prepare.Stmt)
 	if tcc == nil {
-		return nil, nil, nil
+		return nil, nil, false, nil
 	}
 	accountID, err := defines.GetAccountId(execCtx.reqCtx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	ses.SetAccountId(accountID)
-	p, attempt, err := buildForegroundPublishedView(tcc, selectStmt, true)
+	p, attempt, expanded, err := buildForegroundPublishedView(tcc, selectStmt, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	bound := &plan.PublishedViewBindingPlan{Plan: p}
 	if attempt != nil {
 		bound = attempt.bound
 	}
 	p, err = plan.FinishPublishedViewPrepare(tcc, prepare, bound)
-	return p, attempt, err
+	return p, attempt, expanded, err
 }
 
 // The private occurrence checks ran in binding, synchronously on the same A.
@@ -157,16 +157,17 @@ func (cwft *TxnComputationWrapper) authenticateSelectedPrepared(execCtx *ExecCtx
 }
 
 // Binding only. No authorization results enter the plan.
-func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepare bool) (*plan.PublishedViewBindingPlan, error) {
+func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepare bool) (*plan.PublishedViewBindingPlan, bool, error) {
 	if tcc.execCtx == nil {
-		return nil, publishedViewDenied(context.Background())
+		return nil, false, publishedViewDenied(context.Background())
 	}
 	ctx := tcc.GetContext()
 	ses, ok := tcc.GetSession().(*Session)
 	if !ok || ses.IsBackgroundSession() || tcc.execCtx.showMetadataRead != nil || statementAuthorizationContext(ses) != tcc.execCtx {
-		return nil, publishedViewDenied(ctx)
+		return nil, false, publishedViewDenied(ctx)
 	}
-	return plan.BuildPublishedViewSelect(tcc, stmt, prepare, func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
+	var expanded bool
+	bound, err := plan.BuildPublishedViewSelect(tcc, stmt, prepare, func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
 		if defines.IsTempTableName(strings.ToLower(name)) || meta.Tables == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || !pubsub.InSubMetaTables(meta, name) {
 			return nil
 		}
@@ -184,10 +185,12 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 			return nil
 		}
 		return withPublishedViewAuthorization(ctx, ses, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
+			expanded = expanded || auth.expanded
 			mapping := plan.PublishedViewBindingMapping{Subscriber: m.subscriber, AliasID: m.aliasID, Publication: m.publication}
 			return bind(mapping, publishedViewBindingAccess(auth, root))
 		})
 	})
+	return bound, expanded, err
 }
 
 func publishedViewBindingAccess(auth *publishedViewAuth, edge *publishedViewAuthEdge) plan.PublishedViewBindingAccess {

@@ -2049,9 +2049,10 @@ func createPrepareStmtInSession(
 	}
 	var preparePlan *plan.Plan
 	var protected *publishedViewAttempt
+	var expanded bool
 	protocolVersion := currentProtocolVersion(executionProc)
 	err := execCtx.withRootSQL(originSQL, func() (err error) {
-		preparePlan, protected, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
+		preparePlan, protected, expanded, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
 		if err != nil {
 			return err
 		}
@@ -2083,7 +2084,7 @@ func createPrepareStmtInSession(
 		roleRules = execCtx.input.rewritePolicy.roleRules
 		optionalRewrites = execCtx.input.rewritePolicy.sessionEnabled
 	}
-	if !executionSes.IsBackgroundSession() &&
+	if !expanded && !executionSes.IsBackgroundSession() &&
 		isQueryPlan && canCachePreparedMetadataCompile(saveStmt) &&
 		shouldCachePrepareCompile(prepareControl.Plan) &&
 		(!prepareSchedulingIntent.Explicit ||
@@ -2104,23 +2105,24 @@ func createPrepareStmtInSession(
 	}
 
 	prepareStmt := &PrepareStmt{
-		Name:                preparePlan.GetDcl().GetPrepare().GetName(),
-		Sql:                 originSQL,
-		compile:             comp,
-		PreparePlan:         preparePlan,
-		PrepareStmt:         saveStmt,
-		rebindPublishedView: protected != nil,
-		NativeMode:          owner.sqlModeHasMatrixOneNative(),
-		remapDb:             maps.Clone(execCtx.remapDb),
-		defaultDatabase:     executionSes.GetTxnCompileCtx().GetDatabase(),
-		tempTableVersion:    owner.GetTempTableVersion(),
-		ddlVersion:          owner.getDDLVersion(),
-		cloneSQL:            cloneSQL,
-		protocolVersion:     protocolVersion,
-		getFromSendLongData: make(map[int]struct{}),
-		schedulingSQLMode:   schedulingSQLMode,
-		roleRules:           roleRules,
-		optionalRewrites:    optionalRewrites,
+		Name:                 preparePlan.GetDcl().GetPrepare().GetName(),
+		Sql:                  originSQL,
+		compile:              comp,
+		PreparePlan:          preparePlan,
+		PrepareStmt:          saveStmt,
+		rebindPublishedView:  protected != nil,
+		recheckPublishedView: expanded,
+		NativeMode:           owner.sqlModeHasMatrixOneNative(),
+		remapDb:              maps.Clone(execCtx.remapDb),
+		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
+		tempTableVersion:     owner.GetTempTableVersion(),
+		ddlVersion:           owner.getDDLVersion(),
+		cloneSQL:             cloneSQL,
+		protocolVersion:      protocolVersion,
+		getFromSendLongData:  make(map[int]struct{}),
+		schedulingSQLMode:    schedulingSQLMode,
+		roleRules:            roleRules,
+		optionalRewrites:     optionalRewrites,
 	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)

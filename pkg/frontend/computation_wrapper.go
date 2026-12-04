@@ -306,7 +306,7 @@ func (cwft *TxnComputationWrapper) bindStatementPlan(execCtx *ExecCtx, foregroun
 	var attempt *publishedViewAttempt
 	p, err := withMaxExecutionBinding(execCtx, func() (p *plan.Plan, err error) {
 		if tcc, selectStmt := publishedViewSelectEntry(execCtx, cwft.ses, cwft.stmt); tcc != nil {
-			p, attempt, err = buildForegroundPublishedView(tcc, selectStmt, execCtx.input.isPreparedExpr())
+			p, attempt, _, err = buildForegroundPublishedView(tcc, selectStmt, execCtx.input.isPreparedExpr())
 			return p, err
 		}
 		return buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr())
@@ -753,7 +753,8 @@ func initExecuteStmtParamWithResolverInSession(
 		return nil, nil, nil, "", false, err
 	}
 	allowPublishedViewRebind = allowPublishedViewRebind && execCtx.clientSQLRequest && !execCtx.analyzeDerived
-	if prepareStmt.rebindPublishedView && !allowPublishedViewRebind {
+	mustRebindPublishedView := prepareStmt.rebindPublishedView || prepareStmt.recheckPublishedView
+	if mustRebindPublishedView && !allowPublishedViewRebind {
 		return nil, nil, nil, "", false, moerr.NewNotSupported(reqCtx, "published view prepared statement outside client EXECUTE")
 	}
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner); err != nil {
@@ -789,8 +790,8 @@ func initExecuteStmtParamWithResolverInSession(
 		change = true
 	}
 	for _, obj := range preparePlan.GetSchemas() {
-		if prepareStmt.rebindPublishedView {
-			// Protected schema refs are physical facts, not public names.
+		if mustRebindPublishedView {
+			// A fresh bind checks the current authorization snapshot.
 			break
 		}
 		if obj.GetSubscriptionName() != "" && validateSubscriptions {
@@ -852,20 +853,25 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := prepareStmt.rebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints
 
 	// Rebuild the plan when catalog schema, session temporary-table name
 	// resolution, FK-check state, protocol, or compatibility mode changed.
 	if needRebuild {
+		var expanded bool
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
 				if allowPublishedViewRebind {
-					p, attempt, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
+					p, attempt, usedExpansion, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
 					if err != nil || p != nil {
 						cwft.publishedView = attempt
+						expanded = usedExpansion
 						return p, err
 					}
+				}
+				if prepareStmt.recheckPublishedView {
+					return nil, publishedViewDenied(ctx)
 				}
 				return buildPlan(ctx, ses, compiler, stmt)
 			})
@@ -893,6 +899,7 @@ func initExecuteStmtParamWithResolverInSession(
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
 		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
+		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || expanded
 		prepareStmt.authorization = nil
 		prepareStmt.ColDefData = newColDefData
 		if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
@@ -941,7 +948,7 @@ func initExecuteStmtParamWithResolverInSession(
 	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
-		if !prepareStmt.rebindPublishedView && !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
+		if !prepareStmt.rebindPublishedView && !prepareStmt.recheckPublishedView && !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				shouldCachePrepareCompile(preparePlan.Plan) && !executionIntent.Explicit {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.

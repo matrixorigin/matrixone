@@ -23,6 +23,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -35,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/btree"
 )
 
 const (
@@ -197,6 +199,22 @@ func (c *pvAuthCatalog) query(account uint32, sql string) (*MysqlResultSet, erro
 	case strings.HasPrefix(sql, "select rel_id"):
 		require.Equal(t, pvPublisher, account)
 		require.Contains(t, sql, "account_id = 20 and reldatabase_id = 45 and reldatabase = 'src'")
+		if _, names, batch := strings.Cut(sql, " and relname in ("); batch {
+			rs := &MysqlResultSet{Columns: make([]Column, 7)}
+			for _, name := range strings.Split(strings.TrimSuffix(names, ")"), ",") {
+				for i, d := range []*plan.TableDef{c.root, c.nested, c.leaf} {
+					if name != "'"+d.Name+"'" || i == 2 && c.noLeaf {
+						continue
+					}
+					data := []any{d.TblId, d.LogicalId, uint64(d.Version), d.TableType, d.Name, d.GetViewSql().GetView(), ""}
+					rs.AddRow(data)
+					if i == 2 && c.duplicateLeaf {
+						rs.AddRow(data)
+					}
+				}
+			}
+			return rs, nil
+		}
 		for i, d := range []*plan.TableDef{c.root, c.nested, c.leaf} {
 			if !strings.HasSuffix(sql, "relname = '"+d.Name+"'") {
 				continue
@@ -301,7 +319,7 @@ func TestPublishedViewSourceStatementSnapshot(t *testing.T) {
 
 func TestPublishedViewBindingRequiresStatement(t *testing.T) {
 	var tcc TxnCompilerContext
-	bound, err := tcc.buildPublishedViewSelect(nil, false)
+	bound, _, err := tcc.buildPublishedViewSelect(nil, false)
 	require.ErrorContains(t, err, "do not have privilege")
 	require.Nil(t, bound)
 }
@@ -312,9 +330,13 @@ type pvBindingCompiler struct {
 	ref     *plan.ObjectRef
 	def     *plan.TableDef
 	lookups []string
+	leaf    *plan.TableDef
+	local   *plan.TableDef
 }
 
-func (p *pvBindingCompiler) DatabaseExists(db string, _ *plan.Snapshot) bool { return db == "sub" }
+func (p *pvBindingCompiler) DatabaseExists(db string, _ *plan.Snapshot) bool {
+	return db == "sub" || p.local != nil && db == p.local.DbName
+}
 func (p *pvBindingCompiler) GetSubscriptionMeta(db string, _ *plan.Snapshot) (*plan.SubscriptionMeta, error) {
 	if db == "sub" {
 		return p.meta, nil
@@ -325,6 +347,12 @@ func (p *pvBindingCompiler) Resolve(db, name string, _ *plan.Snapshot) (*plan.Ob
 	p.lookups = append(p.lookups, db+"."+name)
 	if db == "sub" && name == "v" {
 		return p.ref, p.def, nil
+	}
+	if db == "sub" && p.leaf != nil && pubsub.InSubMetaTables(p.meta, name) && name == p.leaf.Name {
+		return &plan.ObjectRef{SchemaName: "src", SubscriptionName: db, ObjName: name, Obj: int64(p.leaf.TblId), PubInfo: p.ref.PubInfo}, p.leaf, nil
+	}
+	if p.local != nil && db == p.local.DbName && name == p.local.Name {
+		return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(p.local.TblId)}, p.local, nil
 	}
 	return nil, nil, nil
 }
@@ -409,6 +437,180 @@ func TestPublishedViewBindingAuthorizationAdapter(t *testing.T) {
 			require.Equal(t, uint64(173), leaf.LogicalID)
 			require.Equal(t, pvPublisher, leaf.Publisher)
 			require.Equal(t, uint64(44), leaf.Mapping.AliasID)
+		})
+	}
+}
+
+func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
+	for _, tc := range []struct {
+		name, dataTables, authTables            string
+		aggregate, denyView, denyTable, replace bool
+		localOutside, nestedPrivate, redefine   bool
+		missing, duplicate, reject, batch       bool
+	}{
+		{name: "projection unchanged", dataTables: "v,t", authTables: "v,t"},
+		{name: "projection expanded", dataTables: "v,t", authTables: "v,t,x", batch: true},
+		{name: "aggregate unchanged", dataTables: "v,t", authTables: "v,t", aggregate: true},
+		{name: "aggregate expanded", dataTables: "v,t", authTables: "x,t,v", aggregate: true, batch: true},
+		{name: "local name outside view", dataTables: "v,t", authTables: "v,t,x", localOutside: true, batch: true},
+		{name: "root removed", dataTables: "v,t", authTables: "t,x,y", reject: true},
+		{name: "unreferenced member removed", dataTables: "v,t,n", authTables: "v,t,x,y", aggregate: true, reject: true},
+		{name: "exact names only", dataTables: "v,t", authTables: "v,T,tt,x", reject: true},
+		{name: "only reordered", dataTables: "v,t", authTables: "t,v", reject: true},
+		{name: "first private edge in nested view", dataTables: "v,n", authTables: "v,n,t,x", nestedPrivate: true, reject: true, batch: true},
+		{name: "leaf replaced before aggregate fallback", dataTables: "v,t", authTables: "v,t,x", aggregate: true, replace: true, reject: true, batch: true},
+		{name: "unreferenced view redefined", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, reject: true, batch: true},
+		{name: "missing old object", dataTables: "v,t", authTables: "v,t,x", missing: true, reject: true, batch: true},
+		{name: "duplicate old object", dataTables: "v,t", authTables: "v,t,x", duplicate: true, reject: true, batch: true},
+		{name: "view select revoked", dataTables: "v,t", authTables: "v,t,x", denyView: true, reject: true},
+		{name: "table select revoked", dataTables: "v,t", authTables: "v,t,x", denyTable: true, batch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dc, ac := pvNewAuthCatalog(t), pvNewAuthCatalog(t)
+			dc.tables, ac.tables = tc.dataTables, tc.authTables
+			definition := `{"Stmt":"create view v as select k from t","DefaultDatabase":"src"}`
+			if tc.aggregate {
+				definition = `{"Stmt":"create view v as select sum(k) as k from t","DefaultDatabase":"src"}`
+			}
+			if tc.nestedPrivate {
+				definition = `{"Stmt":"create view v as select k from n","DefaultDatabase":"src"}`
+			}
+			if tc.redefine {
+				ac.nested.ViewSql.View = `{"Stmt":"create view n as select 0 as k","DefaultDatabase":"src"}`
+			}
+			ac.noLeaf, ac.duplicateLeaf = tc.missing, tc.duplicate
+			dc.root.ViewSql.View, ac.root.ViewSql.View = definition, definition
+			dc.leaf.Cols = []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}}}
+			if tc.replace {
+				ac.leaf.TblId++
+			}
+			ac.allowEntry = !tc.denyView
+			ctx := defines.AttachAccountId(t.Context(), pvSubscriber)
+			ses := &Session{}
+			ses.SetTenantInfo(dc.tenant)
+			d := &pvTestTxn{ts: timestamp.Timestamp{PhysicalTime: 100}}
+			a := timestamp.Timestamp{PhysicalTime: 200}
+			ab := &pvAuthExec{txn: &pvTestTxn{ts: a, readOnly: true}, query: ac.query}
+			db := &pvAuthExec{txn: d, query: dc.query}
+			var opened []string
+			storage := &pvTestEngine{open: func(_ context.Context, name string, txn TxnOperator) (engine.Database, error) {
+				require.Equal(t, "src", name)
+				require.Same(t, d, txn)
+				return &pvTestDB{open: func(_ context.Context, name string) (engine.Relation, error) {
+					opened = append(opened, name)
+					switch name {
+					case "n":
+						return &pvTestRel{def: dc.nested}, nil
+					case "t":
+						return &pvTestRel{def: dc.leaf}, nil
+					default:
+						return nil, fmt.Errorf("unexpected relation %q", name)
+					}
+				}}, nil
+			}}
+			comp := &pvBindingCompiler{
+				CompilerContext: plan2.NewMockOptimizer(false).CurrentContext(),
+				meta:            &plan.SubscriptionMeta{SubName: "sub", Name: "p", AccountId: int32(pvPublisher), DbName: "src", Tables: dc.tables},
+				ref:             &plan.ObjectRef{SchemaName: "src", SubscriptionName: "sub", ObjName: "v", Obj: 71, PubInfo: &plan.PubInfo{TenantId: int32(pvPublisher)}},
+				def:             dc.root,
+				leaf:            dc.leaf,
+			}
+			if tc.localOutside {
+				comp.local = &plan.TableDef{Name: "t", DbName: "src", DbId: 54, TblId: 74, LogicalId: 174, TableType: catalog.SystemOrdinaryRel,
+					Cols: []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}}}}
+			}
+			query := "select k from sub.v"
+			if tc.localOutside {
+				query = "select v.k from sub.v cross join src.t"
+			}
+			stmt, err := mysql.ParseOne(ctx, query, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			bound, err := plan2.BuildPublishedViewSelect(comp, stmt.(*tree.Select), false, func(alias, name string, meta *plan.SubscriptionMeta, ref *plan.ObjectRef, def *plan.TableDef, bind func(plan2.PublishedViewBindingMapping, plan2.PublishedViewBindingAccess) error) error {
+				source, err := capturePublishedViewOnDataSnapshot(ctx, ses, nil, d, storage, db, alias, name, ref, def)
+				if err != nil {
+					return err
+				}
+				require.Equal(t, meta.Tables, source.mapping.tables)
+				return runPublishedViewAuthorization(ctx, ses, ab, a, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
+					return bind(plan2.PublishedViewBindingMapping{}, publishedViewBindingAccess(auth, root))
+				})
+			})
+			require.True(t, ab.closed)
+			require.Equal(t, timestamp.Timestamp{PhysicalTime: 100}, d.SnapshotTS())
+			if tc.reject {
+				require.ErrorContains(t, err, "published view source authorization failed")
+				require.Nil(t, bound)
+				require.Equal(t, []string{"sub.v"}, comp.lookups, "no ordinary fallback")
+				if tc.nestedPrivate {
+					require.Equal(t, []string{"n"}, opened, "only the named edge may open")
+				} else {
+					require.Empty(t, opened)
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			for _, calls := range [][]string{db.calls, ab.calls} {
+				var batches []string
+				for _, sql := range calls {
+					if _, names, ok := strings.Cut(sql, " and relname in ("); ok {
+						batches = append(batches, strings.TrimSuffix(names, ")"))
+					}
+				}
+				if tc.batch {
+					names := map[string]string{"v,t": "'t','v'", "v,t,n": "'n','t','v'", "v,n": "'n','v'"}
+					require.Equal(t, []string{names[dc.tables]}, batches)
+				} else {
+					require.Empty(t, batches)
+				}
+			}
+			if tc.reject {
+				return
+			}
+			wantLookups := []string{"sub.v", "sub.t"}
+			if tc.localOutside {
+				wantLookups = append(wantLookups, "src.t")
+				var localScan bool
+				for _, node := range bound.Plan.GetQuery().Nodes {
+					ref := node.GetObjRef()
+					localScan = localScan || node.NodeType == plan.Node_TABLE_SCAN && ref.GetObj() == int64(comp.local.TblId) && ref.GetPubInfo() == nil
+				}
+				require.True(t, localScan)
+			}
+			require.Equal(t, wantLookups, comp.lookups)
+			require.Empty(t, bound.Requirements)
+			var publicScan bool
+			for _, node := range bound.Plan.GetQuery().Nodes {
+				ref := node.GetObjRef()
+				publicScan = publicScan || node.NodeType == plan.Node_TABLE_SCAN && ref.GetObj() == int64(dc.leaf.TblId) && ref.GetSubscriptionName() == "sub"
+			}
+			require.True(t, publicScan, "ordinary scan must retain D's leaf and subscription alias")
+			require.False(t, checkNodeCanCache(bound.Plan), "a statement must not reuse this authorization snapshot")
+			require.Equal(t, []string{"k"}, bound.Plan.GetQuery().Headings)
+			// Use the ordinary plan privilege evaluator, including its base-table
+			// check on the subscriber alias, not a protected edge grant.
+			ordinary := &pvAuthExec{query: func(account uint32, sql string) (*MysqlResultSet, error) {
+				require.Equal(t, pvSubscriber, account)
+				switch {
+				case strings.HasPrefix(sql, "select viewdef, owner"):
+					require.Contains(t, sql, "reldatabase = 'sub'")
+					return pvRow(definition, int64(7)), nil
+				case strings.Contains(sql, `obj_type = "table"`) || strings.Contains(sql, "obj_type = 'table'"):
+					if !tc.denyTable && (strings.Contains(sql, "'sub'") || tc.localOutside && strings.Contains(sql, "'src'")) &&
+						strings.Contains(sql, fmt.Sprintf("privilege_id = %d", PrivilegeTypeSelect)) {
+						return pvRow(int64(1), false), nil
+					}
+					return nil, nil
+				}
+				return ac.query(account, sql)
+			}}
+			roles := &btree.Set[int64]{}
+			roles.Insert(7)
+			req := derivePlanAuthorization(ses, stmt, bound.Plan, determinePrivilegeSetOfStatement(stmt))
+			require.True(t, req.required)
+			allowed, _, err := determineRoleSetHasPrivilegeSet(ctx, ordinary, ses, roles, &req.privilege, false, nil)
+			require.NoError(t, err)
+			require.Equal(t, !tc.denyTable, allowed)
 		})
 	}
 }
