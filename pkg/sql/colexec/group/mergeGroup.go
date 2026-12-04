@@ -336,7 +336,7 @@ func (mergeGroup *MergeGroup) buildOneBatch(proc *process.Process, bat *batch.Ba
 						growth, err = mergeGroup.ctr.recoveryCapacityGrowth(preview.newGroups)
 						if err == nil {
 							var spill bool
-							spill, err = mergeGroup.ctr.needAdaptiveSpillForGrowth(
+							spill, err = mergeGroup.ctr.needAdaptiveSpillForChunk(
 								mergeGroup.OpAnalyzer, growth)
 							if err == nil && spill {
 								mergeGroup.ctr.freeSpillAggList()
