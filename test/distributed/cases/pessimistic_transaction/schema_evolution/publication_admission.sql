@@ -1,3 +1,4 @@
+drop snapshot if exists evolution_admission_snap;
 drop publication if exists evolution_admission_pub;
 drop database if exists evolution_admission_db;
 drop account if exists evolution_admission_reader;
@@ -14,6 +15,12 @@ create publication evolution_admission_pub database evolution_admission_db accou
 select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'evolution_admission_pub';
 -- @session}
 rollback;
+alter publication evolution_admission_pub table src;
+create snapshot evolution_admission_snap for database evolution_admission_db;
+drop publication evolution_admission_pub;
+restore database evolution_admission_db {snapshot='evolution_admission_snap'};
+select count(*) from mo_catalog.mo_pubs where account_id = 0 and pub_name = 'evolution_admission_pub' and table_list = 'src';
+drop snapshot evolution_admission_snap;
 
 drop publication evolution_admission_pub;
 drop database evolution_admission_db;

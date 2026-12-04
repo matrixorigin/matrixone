@@ -1922,7 +1922,7 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 		return err
 	}, executor.Options{}.WithAccountID(catalog.System_Account).WithDatabase(catalog.MOTaskDB).
 		WithTimeZone(time.UTC).WithTxnMode(txn.TxnMode_Pessimistic).WithTxnIsolation(txn.TxnIsolation_RC).
-		WithLockWaitTimeout(cdcRegistrationTimeout).WithBoundedTxnUnlock())
+		WithLockWaitTimeout(cdcRegistrationTimeout).WithBoundedTxnUnlock(cdcRegistrationTimeout))
 	if err != nil {
 		return 0, err
 	}
