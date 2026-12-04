@@ -443,9 +443,8 @@ func TestBuildDefaultExprParenthesizedNullMatchesNullDefault(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "not null rejects parenthesized null",
-			sql:     "create table t (a int not null default (null))",
-			wantErr: "invalid default value for column 'a'",
+			name: "not null allows parenthesized expression",
+			sql:  "create table t (a int not null default (null))",
 		},
 		{
 			name: "json allows parenthesized null",

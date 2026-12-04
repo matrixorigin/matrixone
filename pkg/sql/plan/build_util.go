@@ -19,12 +19,14 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -391,10 +393,10 @@ func applyColumnCharset(typ *plan.Type, attrs []tree.ColumnAttribute) bool {
 }
 
 func buildDefaultExpr(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.Default, error) {
-	return buildDefaultExprForColumn(col, typ, proc, false)
+	return buildDefaultExprForColumn(col, typ, proc, true, nil)
 }
 
-func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process, inheritedEnum bool) (*plan.Default, error) {
+func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process, validateEnumLiteral bool, invalidEnumLiteral *bool) (*plan.Default, error) {
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {
@@ -425,7 +427,10 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 			return nil, moerr.NewNotSupported(proc.Ctx, fmt.Sprintf("GEOMETRY column '%s' cannot have default value", colNameOrigin))
 		}
 	}
-	if !nullAbility && isNullAstExpr(semanticExpr) {
+	if !nullAbility && isNullAstExpr(expr) {
+		if typ.Id == int32(types.T_enum) {
+			return nil, moerr.NewErrInvalidDefault(proc.Ctx, colNameOrigin)
+		}
 		return nil, moerr.NewInvalidInputf(proc.Ctx, "invalid default value for column '%s'", colNameOrigin)
 	}
 
@@ -438,8 +443,35 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 	}
 	_, isExpressionDefault := originExpr.(*tree.ParenExpr)
 
-	binder := NewDefaultBinder(proc.Ctx, nil, nil, typ, nil)
-	planExpr, err := binder.BindExpr(semanticExpr, 0, false)
+	binderType := typ
+	if typ.Id == int32(types.T_enum) && validateEnumLiteral && !isExpressionDefault {
+		// Keep the literal's own type: a numeric ENUM default is validated as
+		// text and then stored as an ordinal, not converted to a label first.
+		binderType = plan.Type{}
+	}
+	var planExpr *plan.Expr
+	var decimalText string
+	var err error
+	if binderType.IsEmpty() && typ.Id == int32(types.T_enum) {
+		if text, ok := enumDecimalLiteral(semanticExpr); ok {
+			// The ordinary decimal binder has a 38-digit limit. An ENUM
+			// default first compares the full decimal text to its members,
+			// then converts it to double for ordinal assignment.
+			decimalText = text
+			value, parseErr := strconv.ParseFloat(text, 64)
+			if parseErr != nil {
+				if invalidEnumLiteral != nil {
+					*invalidEnumLiteral = true
+				}
+				return nil, moerr.NewErrInvalidDefault(proc.Ctx, colNameOrigin)
+			}
+			planExpr = makePlan2Float64ConstExprWithType(value)
+		}
+	}
+	if planExpr == nil {
+		binder := NewDefaultBinder(proc.Ctx, nil, nil, binderType, nil)
+		planExpr, err = binder.BindExpr(semanticExpr, 0, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -450,26 +482,18 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		}
 	}
 
-	defaultExpr, err := makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
+	var defaultExpr *plan.Expr
+	var normalizedEnumDefault string
+	if typ.Id == int32(types.T_enum) && validateEnumLiteral && !isExpressionDefault && rule.IsConstant(planExpr, false) {
+		defaultExpr, normalizedEnumDefault, err = buildEnumLiteralDefault(proc, planExpr, typ, colNameOrigin, decimalText)
+		if err != nil && invalidEnumLiteral != nil && moerr.IsMoErrCode(err, moerr.ErrInvalidDefault) {
+			*invalidEnumLiteral = true
+		}
+	} else {
+		defaultExpr, err = makePlan2AssignmentCastExpr(proc.Ctx, planExpr, typ)
+	}
 	if err != nil {
 		return nil, err
-	}
-	// ENUM assignment conversions cannot be constant-folded because ordinary
-	// statements can use IGNORE. Validate an authored literal at DDL time using
-	// the same conversion, while expression defaults keep their runtime timing.
-	if isEnumPlanType(&typ) && !inheritedEnum && !isExpressionDefault && rule.IsConstant(planExpr, false) {
-		executor, err := colexec.NewExpressionExecutor(proc, defaultExpr)
-		if err != nil {
-			return nil, err
-		}
-		_, err = executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
-		executor.Free()
-		if err != nil {
-			if moerr.IsMoErrCode(err, moerr.ErrInternal) || moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
-				return nil, moerr.NewErrInvalidDefault(proc.Ctx, colNameOrigin)
-			}
-			return nil, err
-		}
 	}
 
 	// try to calculate default value, return err if fails
@@ -480,11 +504,163 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
 	fmtCtx.PrintExpr(originExpr, originExpr, false)
+	originSQL := fmtCtx.String()
+	if normalizedEnumDefault != "" {
+		originSQL = normalizedEnumDefault
+	}
 	return &plan.Default{
 		NullAbility:  nullAbility,
 		Expr:         newExpr,
-		OriginString: fmtCtx.String(),
+		OriginString: originSQL,
 	}, nil
+}
+
+// enumDecimalLiteral returns the text MySQL uses to compare a decimal literal
+// with an ENUM member. MySQL stores decimals in nine groups of nine digits;
+// leading zeroes do not consume groups and excess fractional digits are lost.
+func enumDecimalLiteral(expr tree.Expr) (string, bool) {
+	negative := false
+	for {
+		unary, ok := expr.(*tree.UnaryExpr)
+		if !ok {
+			break
+		}
+		switch unary.Op {
+		case tree.UNARY_MINUS:
+			negative = !negative
+		case tree.UNARY_PLUS:
+		default:
+			return "", false
+		}
+		expr = unary.Expr
+	}
+	num, ok := expr.(*tree.NumVal)
+	if !ok || (num.ValType != tree.P_decimal &&
+		(num.ValType != tree.P_float64 || strings.ContainsAny(num.String(), "eE"))) {
+		return "", false
+	}
+	integer, fraction, _ := strings.Cut(num.String(), ".")
+	integer = strings.TrimLeft(integer, "0")
+	if integer == "" {
+		integer = "0"
+	}
+	maxFraction := 81 - ((len(integer)+8)/9)*9
+	if maxFraction < 0 {
+		maxFraction = 0
+	}
+	if len(fraction) > maxFraction {
+		fraction = fraction[:maxFraction]
+	}
+	result := integer
+	if fraction != "" {
+		result += "." + fraction
+	}
+	if negative && strings.Trim(integer+fraction, "0") != "" {
+		result = "-" + result
+	}
+	return result, true
+}
+
+// buildEnumLiteralDefault validates the literal's textual member name first,
+// then its assignment: a numeric literal selects an ordinal, not that member.
+func buildEnumLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Type, colName, decimalText string) (*plan.Expr, string, error) {
+	if isNullExpr(expr) {
+		bound, err := makePlan2AssignmentCastExpr(proc.Ctx, expr, typ)
+		return bound, "", err
+	}
+	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.EnumEncoding)
+	if err != nil {
+		return nil, "", err
+	}
+	lookup, err := types.NewEnumLookup(members, typ.EnumCollation, false)
+	if err != nil {
+		return nil, "", err
+	}
+	numeric := makeTypeByPlan2Type(expr.Typ).IsNumeric() || expr.Typ.Id == int32(types.T_bool)
+	if decimalText != "" {
+		if lookup.LookupName(decimalText) == 0 {
+			return nil, "", moerr.NewErrInvalidDefault(proc.Ctx, colName)
+		}
+	} else {
+		textExpr := expr
+		if textExpr.Typ.Id == int32(types.T_bool) {
+			textExpr, err = appendCastBeforeExpr(proc.Ctx, textExpr, plan.Type{Id: int32(types.T_int64)})
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		textExpr, err = appendCastBeforeExpr(proc.Ctx, textExpr, plan.Type{Id: int32(types.T_varchar), Width: types.MaxVarcharLen})
+		if err != nil {
+			return nil, "", err
+		}
+		textExecutor, execErr := colexec.NewExpressionExecutor(proc, textExpr)
+		if execErr != nil {
+			return nil, "", execErr
+		}
+		textValue, execErr := textExecutor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+		if execErr == nil && !textValue.IsNull(0) && lookup.LookupName(textValue.GetStringAt(0)) == 0 {
+			execErr = moerr.NewErrInvalidDefault(proc.Ctx, colName)
+		}
+		textExecutor.Free()
+		if execErr != nil {
+			return nil, "", execErr
+		}
+	}
+
+	// MySQL converts decimal values to double and truncates toward zero before
+	// interpreting them as ENUM ordinals. Member lookup above uses exact text.
+	if t := types.T(expr.Typ.Id); t.IsFloat() || t.IsDecimal() {
+		if t.IsDecimal() {
+			expr, err = appendCastBeforeExpr(proc.Ctx, expr, plan.Type{Id: int32(types.T_float64)})
+		}
+		if err == nil {
+			expr, err = BindFuncExprImplByPlanExpr(proc.Ctx, "truncate", []*plan.Expr{expr, makePlan2Int64ConstExprWithType(0)})
+		}
+		if err == nil {
+			expr, err = appendCastBeforeExpr(proc.Ctx, expr, plan.Type{Id: int32(types.T_int64)})
+		}
+	} else if t == types.T_bool {
+		expr, err = appendCastBeforeExpr(proc.Ctx, expr, plan.Type{Id: int32(types.T_int64)})
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	bound, err := makePlan2AssignmentCastExpr(proc.Ctx, expr, typ)
+	if err != nil {
+		return nil, "", err
+	}
+	// ENUM assignment functions are not constant-folded, since ordinary
+	// statements can use IGNORE. Validate the completed conversion once here.
+	executor, err := colexec.NewExpressionExecutor(proc, bound)
+	if err != nil {
+		return nil, "", err
+	}
+	value, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+	var normalized string
+	if err == nil && numeric && !value.IsNull(0) {
+		ordinal := vector.GetFixedAtWithTypeCheck[types.Enum](value, 0)
+		label, valueErr := members.Value(ordinal)
+		if valueErr != nil {
+			err = valueErr
+		} else if lookup.LookupName(label) == ordinal {
+			labelExpr := tree.NewNumVal(label, label, false, tree.P_char)
+			labelCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
+			labelCtx.PrintExpr(labelExpr, labelExpr, false)
+			normalized = labelCtx.String()
+		} else {
+			// Released domains may contain collating duplicate labels. Preserve
+			// the exact ordinal when their default is reconstructed.
+			normalized = fmt.Sprintf("(%d)", ordinal)
+		}
+	}
+	executor.Free()
+	if err != nil {
+		if moerr.IsMoErrCode(err, moerr.ErrInternal) || moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+			return nil, "", moerr.NewErrInvalidDefault(proc.Ctx, colName)
+		}
+		return nil, "", err
+	}
+	return bound, normalized, nil
 }
 
 func buildOnUpdate(col *tree.ColumnTableDef, typ plan.Type, proc *process.Process) (*plan.OnUpdate, error) {

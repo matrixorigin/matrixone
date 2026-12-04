@@ -451,9 +451,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	t.Run("enum literal defaults", func(t *testing.T) {
 		for _, ddl := range []string{
 			"create table invalid_default (e enum('a','b') default 'missing')",
+			"create table invalid_default (e enum('a','b') default '1')",
+			"create table invalid_default (e enum('a','b') default '65537')",
+			"create table invalid_default (e enum('a','b') default 1)",
 			"create table invalid_default (e enum('a','b') default 3)",
 			"create table invalid_default (e enum('a','b') default 0)",
 			"create table invalid_default (e enum('a','b') default 65537)",
+			"create table invalid_default (e enum('3','b') default 3)",
+			"create table invalid_default (e enum('a','b') not null default null)",
 		} {
 			_, err := conn.ExecContext(ctx, ddl)
 			var mysqlErr *mysql.MySQLError
@@ -497,10 +502,125 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "insert into enum_expr_default(id) values(1)")
 		require.Error(t, err)
 		exec(t, "create table enum_not_null_default (id int primary key, e enum('a','b') not null default 'b')")
-		exec(t, "alter table enum_not_null_default alter column e set default null")
-		_, err = conn.ExecContext(ctx, "insert into enum_not_null_default(id) values(1)")
+		for _, value := range []string{"null", "(null)", "'1'"} {
+			_, err = conn.ExecContext(ctx, "alter table enum_not_null_default alter column e set default "+value)
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1067, mysqlErr.Number, value)
+		}
+		exec(t, "insert into enum_not_null_default(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from enum_not_null_default where id=1").Scan(&a))
+		require.Equal(t, 2, a)
+		exec(t, "alter table enum_defaults alter column a set default null")
+		exec(t, "insert into enum_defaults(id) values(3)")
+		var nullable sql.NullInt64
+		require.NoError(t, conn.QueryRowContext(ctx, "select a+0 from enum_defaults where id=3").Scan(&nullable))
+		require.False(t, nullable.Valid)
+		exec(t, "create table enum_numeric_label (e enum('65537','b') default '65537')")
+		exec(t, "insert into enum_numeric_label values ()")
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from enum_numeric_label").Scan(&a))
+		require.Equal(t, 1, a)
+		exec(t, "create table enum_numeric_defaults (id int primary key, i enum('x','1') default 01, d enum('x','1.5') default 1.5, f enum('x','1') default 1e0, b enum('1','x') default true)")
+		exec(t, "insert into enum_numeric_defaults(id) values(1)")
+		var decimalDefault, floatDefault, boolDefault int
+		require.NoError(t, conn.QueryRowContext(ctx, "select i+0,d+0,f+0,b+0 from enum_numeric_defaults where id=1").Scan(&a, &decimalDefault, &floatDefault, &boolDefault))
+		require.Equal(t, []int{1, 1, 1, 1}, []int{a, decimalDefault, floatDefault, boolDefault})
+		exec(t, "create table enum_numeric_defaults_copy like enum_numeric_defaults")
+		exec(t, "insert into enum_numeric_defaults_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select i+0,d+0,f+0,b+0 from enum_numeric_defaults_copy where id=1").Scan(&a, &decimalDefault, &floatDefault, &boolDefault))
+		require.Equal(t, []int{1, 1, 1, 1}, []int{a, decimalDefault, floatDefault, boolDefault})
+		exec(t, "alter table enum_numeric_defaults algorithm=copy, add column note int")
+		exec(t, "insert into enum_numeric_defaults(id) values(2)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select i+0,d+0,f+0,b+0 from enum_numeric_defaults where id=2").Scan(&a, &decimalDefault, &floatDefault, &boolDefault))
+		require.Equal(t, []int{1, 1, 1, 1}, []int{a, decimalDefault, floatDefault, boolDefault})
+		exec(t, "create table enum_rounded_defaults (a enum('one','two','1.9999999999999999') default 1.9999999999999999, b enum('one','0.99999999999999999') default 0.99999999999999999)")
+		exec(t, "insert into enum_rounded_defaults values ()")
+		require.NoError(t, conn.QueryRowContext(ctx, "select a+0,b+0 from enum_rounded_defaults").Scan(&a, &b))
+		require.Equal(t, []int{2, 1}, []int{a, b})
+		wideDecimal := "1." + strings.Repeat("9", 38)
+		maxDecimal := "1." + strings.Repeat("9", 72)
+		exec(t, fmt.Sprintf("create table enum_wide_decimal (a enum('one','two','%s') default %s, b enum('one','two','%s') default %s9, c enum('one','1.5000') default +0001.5000)", wideDecimal, wideDecimal, maxDecimal, maxDecimal))
+		exec(t, "insert into enum_wide_decimal values ()")
+		var c int
+		require.NoError(t, conn.QueryRowContext(ctx, "select a+0,b+0,c+0 from enum_wide_decimal").Scan(&a, &b, &c))
+		require.Equal(t, []int{2, 2, 1}, []int{a, b, c})
+		_, err = conn.ExecContext(ctx, fmt.Sprintf("create table invalid_default (e enum('one','two','%s9') default %s9)", maxDecimal, maxDecimal))
 		require.ErrorAs(t, err, &mysqlErr)
-		require.EqualValues(t, 20301, mysqlErr.Number)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		exec(t, "create table enum_ctas_default (e enum('one','two','1.5') default 1.5, f enum('one','1') default 1e0, b enum('one','1') default true) select 1 as id")
+		exec(t, "insert into enum_ctas_default(id) values(2)")
+		for _, id := range []int{1, 2} {
+			require.NoError(t, conn.QueryRowContext(ctx, "select e+0,f+0,b+0 from enum_ctas_default where id=?", id).Scan(&a, &b, &c))
+			require.Equal(t, []int{1, 1, 1}, []int{a, b, c})
+		}
+		exec(t, `create table enum_ctas_escaped (e enum('a\\%','1') default 1) select 1 as id`)
+		var escaped string
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(cast(e as char)) from enum_ctas_escaped").Scan(&escaped))
+		require.Equal(t, "615C25", escaped)
+		exec(t, `create table enum_numeric_escaped (id int, e enum('a\\%','1') default 1)`)
+		exec(t, "create table enum_numeric_escaped_copy like enum_numeric_escaped")
+		exec(t, "insert into enum_numeric_escaped(id) values(1)")
+		exec(t, "insert into enum_numeric_escaped_copy(id) values(1)")
+		var source, copied string
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(cast(e as char)) from enum_numeric_escaped").Scan(&source))
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(cast(e as char)) from enum_numeric_escaped_copy").Scan(&copied))
+		require.Equal(t, "615C25", source)
+		require.Equal(t, source, copied)
+		require.NoError(t, conn.QueryRowContext(ctx, "select column_default from information_schema.columns where table_schema='enum_validation_32824' and table_name='enum_numeric_escaped' and column_name='e'").Scan(&source))
+		require.NoError(t, conn.QueryRowContext(ctx, "select column_default from information_schema.columns where table_schema='enum_validation_32824' and table_name='enum_numeric_escaped_copy' and column_name='e'").Scan(&copied))
+		require.Equal(t, source, copied)
+		exec(t, "create table enum_null_expression (e enum('a','b') not null default (null))")
+		_, err = conn.ExecContext(ctx, "insert into enum_null_expression values ()")
+		require.Error(t, err)
+		exec(t, "create table integer_null_default (n int not null default 7)")
+		for _, value := range []string{"null", "(null)"} {
+			_, err = conn.ExecContext(ctx, "alter table integer_null_default alter column n set default "+value)
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1067, mysqlErr.Number, value)
+		}
+		exec(t, "insert into integer_null_default values ()")
+		require.NoError(t, conn.QueryRowContext(ctx, "select n from integer_null_default").Scan(&a))
+		require.Equal(t, 7, a)
+	})
+	t.Run("create if not exists with enum default", func(t *testing.T) {
+		exec(t, "create table enum_ifne (id int)")
+		const ddl = "create table if not exists enum_ifne (id int, e enum('a','b') default 'missing', index by_e(e))"
+		exec(t, ddl)
+		exec(t, "create table if not exists enum_ifne (e enum('a','b') default 'missing') select 1 as id")
+		// Other existing DDL validation remains unchanged.
+		_, err := conn.ExecContext(ctx, "create table if not exists enum_ifne (v varchar(1) default 'xyz')")
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+
+		stmt, err := conn.PrepareContext(ctx, ddl)
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx)
+		require.NoError(t, err)
+		exec(t, "drop table enum_ifne")
+		_, err = stmt.ExecContext(ctx)
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='enum_ifne'").Scan(&count))
+		require.Zero(t, count, "a failed prepared CREATE must not create its table or index")
+		exec(t, "create table enum_ifne (id int)")
+		_, err = stmt.ExecContext(ctx)
+		require.NoError(t, err)
+
+		plain, err := conn.PrepareContext(ctx, "create table enum_prepared_invalid (e enum('a','b') default 'missing')")
+		require.NoError(t, err)
+		defer plain.Close()
+		_, err = plain.ExecContext(ctx)
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+
+		exec(t, "create temporary table enum_ifne_temp (id int)")
+		exec(t, "create temporary table if not exists enum_ifne_temp (e enum('a','b') default 'missing')")
+		exec(t, "drop temporary table enum_ifne_temp")
+		_, err = conn.ExecContext(ctx, "create temporary table if not exists enum_ifne_temp (e enum('a','b') default 'missing')")
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
 	})
 	t.Run("duplicate key assignments", func(t *testing.T) {
 		exec(t, "create table dup(id int primary key,e "+dst+" default 'a', incoming "+src+")")
