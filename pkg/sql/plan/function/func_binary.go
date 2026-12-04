@@ -8529,8 +8529,8 @@ func SplitSingle(str, sep string, cnt uint32) (string, bool) {
 
 // batchArrayDistanceSync computes a 1×N pairwise distance when exactly one input vector is
 // constant (the typical "ORDER BY distance(col, query)" SQL pattern).
-// Uses GPU for float32 workloads above GPUThresholdSync; falls back to CPU pairwise for
-// float64 or small batches. Returns (dist, true, nil) on success, or (nil, false, nil) when
+// Uses GPU for float32 workloads above GPUThresholdSync and CPU pairwise for
+// smaller float32 batches. Returns (dist, true, nil) on success, or (nil, false, nil) when
 // neither (or both) inputs are const, or when null propagation requires per-row handling.
 func batchArrayDistanceSync[T types.RealNumbers](
 	ivecs []*vector.Vector,
@@ -8538,9 +8538,9 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	m metric.MetricType,
 	proc *process.Process,
 ) ([]float32, bool, error) {
-	// SQL L2_DISTANCE on VECF64 returns F64. The pairwise result buffer is
-	// F32, so use the same F64 kernel as nullable batches for this overload.
-	if m == metric.Metric_L2Distance && ivecs[0].GetType().Oid == types.T_array_float64 {
+	// SQL distances on VECF64 return F64. Use the same F64 kernels as nullable
+	// batches instead of rounding business expressions through the F32 buffer.
+	if ivecs[0].GetType().Oid == types.T_array_float64 {
 		return nil, false, nil
 	}
 	c0, c1 := ivecs[0].IsConst(), ivecs[1].IsConst()

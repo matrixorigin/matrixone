@@ -32,6 +32,10 @@ create table signed_docs(id double primary key, v vecf32(2) not null, tag int);
 insert into signed_docs values
 (cast('0.0' as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
 create index signed_docs_ivf using ivfflat on signed_docs(v) lists=1 op_type 'vector_l2_ops';
+explain select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 1;
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
 select tag, round(l2_distance(v,'[0,0]'),6) as score
 from signed_docs order by l2_distance(v,'[0,0]') limit 1;
 tag    score
@@ -43,6 +47,19 @@ tag    score
 3    4
 1    7
 4    9
+explain select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs where tag = 1
+order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
+select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs where tag = 1
+order by l2_distance(v,'[0,0]') limit 1 by rank with option 'mode=pre';
+tag    score
+1    7
+create table nullable_docs(id double primary key, v vecf32(2), tag int);
+insert into nullable_docs values (101,'[1,0]',11),(102,null,12),(103,'[3,0]',13),(104,null,14);
+create index nullable_docs_ivf using ivfflat on nullable_docs(v) lists=1 op_type 'vector_l2_ops';
 create table precise(id int primary key, v vecf64(2));
 insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]');
 create index precise_ivf using ivfflat on precise(v) lists=1 op_type 'vector_l2_ops';
@@ -72,6 +89,18 @@ from precise order by l2_distance(v,'[0,0]') limit 10
 ) p where id = 2;
 id    flag
 2    1
+create table precise_metrics(id int primary key, v vecf64(2));
+insert into precise_metrics values (1,'[1.000000014,1]'),(2,'[1.00000003,1]'),(3,null);
+create index precise_metrics_ivf using ivfflat on precise_metrics(v) lists=1 op_type 'vector_l2_ops';
+create table saved_metric_flags(id int, cosine_flag int, squared_l2_flag int, ip_flag int);
+explain insert into saved_metric_flags
+select id,
+case when cosine_distance(v,'[1,0]') > cast('0.292893210' as double) then 1 else 0 end,
+case when l2_distance_sq(v,'[0,0]') > cast('2.00000004' as double) then 1 else 0 end,
+case when inner_product(v,'[1,0]') > cast('-1.00000002' as double) then 1 else 0 end
+from precise_metrics order by l2_distance(v,'[0,0]') limit 8;
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
 create table saved_limit(id int);
 create table saved_offset(id int);
 create table saved_probe_page(id int);
@@ -79,6 +108,7 @@ create table saved_probe_empty(id int);
 create table saved_lt(id int);
 create table saved_gt(id int);
 create table saved_signed(tag int, score double);
+create table saved_nullable_page(rank_mode varchar(4), id double, tag int);
 create table saved_flag(id int, flag int);
 create table saved_probe_flag(id int, flag int);
 begin;
@@ -96,6 +126,16 @@ insert into saved_gt select id from precise where l2_distance(v,'[0,0]') > cast(
 order by l2_distance(v,'[0,0]') limit 10;
 insert into saved_signed select tag, round(l2_distance(v,'[0,0]'),6) as score
 from signed_docs order by l2_distance(v,'[0,0]') limit 4;
+insert into saved_nullable_page
+select 'pre', id, tag from nullable_docs order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=pre';
+insert into saved_nullable_page
+select 'post', id, tag from nullable_docs order by l2_distance(v,'[0,0]') limit 1 offset 1 by rank with option 'mode=post';
+insert into saved_metric_flags
+select id,
+case when cosine_distance(v,'[1,0]') > cast('0.292893210' as double) then 1 else 0 end,
+case when l2_distance_sq(v,'[0,0]') > cast('2.00000004' as double) then 1 else 0 end,
+case when inner_product(v,'[1,0]') > cast('-1.00000002' as double) then 1 else 0 end
+from precise_metrics order by l2_distance(v,'[0,0]') limit 8;
 insert into saved_flag
 select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
 from precise order by l2_distance(v,'[0,0]') limit 10;
@@ -131,6 +171,14 @@ tag    score
 2    1
 3    4
 4    9
+select rank_mode, id, tag from ivfflat_relational_boundaries.saved_nullable_page order by rank_mode, id;
+rank_mode    id    tag
+post    103    13
+pre    103    13
+select id, cosine_flag, squared_l2_flag, ip_flag from ivfflat_relational_boundaries.saved_metric_flags order by id;
+id    cosine_flag    squared_l2_flag    ip_flag
+1    1    0    1
+2    0    1    0
 select id, flag from ivfflat_relational_boundaries.saved_flag where id = 2;
 id    flag
 2    1

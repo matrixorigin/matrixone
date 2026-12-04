@@ -1508,6 +1508,40 @@ func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
 	return backfillBytes > witnessSlots
 }
 
+// Use the native PK equality for hash lookup and runtime block pruning. SQL
+// equality treats +0 and -0 alike, but they can identify distinct stored rows.
+// Compare the packed keys on those matches before applying the result window.
+func (builder *QueryBuilder) ivfPkJoinConditions(left, right *Expr, buildMembership bool) ([]*Expr, error) {
+	ctx := builder.GetContext()
+	match, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{left, right})
+	if err != nil {
+		return nil, err
+	}
+	if !types.T(left.Typ.Id).IsFloat() {
+		return []*Expr{match}, nil
+	}
+	lkey, err := BindFuncExprImplByPlanExpr(ctx, function.SerialFunctionName, []*Expr{DeepCopyExpr(left)})
+	if err != nil {
+		return nil, err
+	}
+	rkey, err := BindFuncExprImplByPlanExpr(ctx, function.SerialFunctionName, []*Expr{DeepCopyExpr(right)})
+	if err != nil {
+		return nil, err
+	}
+	// A fetch needs one typed hash key for runtime pruning, followed by a
+	// residual identity check. A membership producer must also group by the
+	// packed key so that it publishes both signs in its typed slot zero.
+	op := "<=>"
+	if buildMembership {
+		op = "="
+	}
+	sameKey, err := BindFuncExprImplByPlanExpr(ctx, op, []*Expr{lkey, rkey})
+	if err != nil {
+		return nil, err
+	}
+	return []*Expr{match, sameKey}, nil
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1652,10 +1686,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	canIndexOnly := !vecCtx.hasMembership &&
 		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
-	if !canIndexOnly && types.T(ivfCtx.pkType.Id).IsFloat() {
-		// A PK equality join cannot distinguish the stored +0 and -0 rows.
-		return nodeID, nil
-	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
 	// adaptive-vector-search checks see the same mode consistently.
 	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
@@ -1943,26 +1973,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}, ctx)
 
 		// inner join: (ivf_search table function JOIN second table project)
-		innerJoinOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 0, // tf.pkid
-					},
-				},
-			},
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0, // only pk column from second scan
-					},
-				},
-			},
-		})
+		candidatePk := GetColExpr(ivfCtx.pkType, tableFuncTag, 0)
+		innerJoinOn, err := builder.ivfPkJoinConditions(candidatePk, GetColExpr(ivfCtx.pkType, secondProjectTag, 0), true)
+		if err != nil {
+			return nodeID, err
+		}
 
 		joinType := plan.Node_INNER
 		if tblCfg.CoveredScalar != nil {
@@ -1977,7 +1992,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			NodeType: plan.Node_JOIN,
 			Children: []int32{tableFuncNodeID, secondProjectNodeID},
 			JoinType: joinType,
-			OnList:   []*Expr{innerJoinOn},
+			OnList:   innerJoinOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
@@ -2041,24 +2056,16 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 
 		// outer join: optimized outer subtree JOIN (inner ivf join)
-		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			DeepCopyExpr(outerPkExpr),
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag, // tf pkid from inner join subtree
-						ColPos: 0,
-					},
-				},
-			},
-		})
+		outerOn, err := builder.ivfPkJoinConditions(DeepCopyExpr(outerPkExpr), DeepCopyExpr(candidatePk), false)
+		if err != nil {
+			return nodeID, err
+		}
 
 		outerJoinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{outerScanNodeID, innerJoinNodeID},
 			JoinType: plan.Node_INNER,
-			OnList:   []*Expr{outerOn},
+			OnList:   outerOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
@@ -2109,32 +2116,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = outerJoinNodeID
 	} else {
 		// JOIN( table, ivf )
-		wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanNode.BindingTags[0],
-						ColPos: ivfCtx.pkPos, // tbl.pk
-					},
-				},
-			},
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 0, // tf.pkid
-					},
-				},
-			},
-		})
+		joinOn, err := builder.ivfPkJoinConditions(GetColExpr(ivfCtx.pkType, scanNode.BindingTags[0], ivfCtx.pkPos),
+			GetColExpr(ivfCtx.pkType, tableFuncTag, 0), false)
+		if err != nil {
+			return nodeID, err
+		}
 
 		joinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{scanNode.NodeId, tableFuncNodeID},
 			JoinType: plan.Node_INNER,
-			OnList:   []*Expr{wherePkEqPk},
+			OnList:   joinOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 

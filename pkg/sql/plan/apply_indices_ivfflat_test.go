@@ -57,32 +57,46 @@ func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
 	}
 }
 
-func TestIvfNotNullSourcePrimaryKeyCoverage(t *testing.T) {
-	const query = "select %s from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+func TestIvfPrimaryKeyBackfetchPlan(t *testing.T) {
+	const query = "select %s from equi_chunks order by l2_distance(v,'[0,0]') limit 2%s"
 	for _, tc := range []struct {
-		name, projection string
-		pkType           types.T
-		usesIVF          bool
-		readsSource      bool
+		name, projection, rankOption string
+		pkType                       types.T
+		nullableVector, readsSource  bool
 	}{
-		{"double_id_only", "id", types.T_float64, true, false},
-		{"double_noncovered_payload", "id, category", types.T_float64, false, true},
-		{"int_noncovered_payload", "id, category", types.T_int64, true, true},
+		{"double_id_only", "id", "", types.T_float64, false, false},
+		{"double_payload", "id, category", "", types.T_float64, false, true},
+		{"float_pre_nullable_payload", "id, category", " by rank with option 'mode=pre'", types.T_float32, true, true},
+		{"double_post_nullable_payload", "id, category", " by rank with option 'mode=post'", types.T_float64, true, true},
+		{"bigint_payload", "id, category", "", types.T_int64, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.projection), false, false, func(ctx *customMockCompilerContext) {
-				ctx.tables["equi_chunks"].Cols[0].Typ = plan.Type{Id: int32(tc.pkType), NotNullable: true}
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.projection, tc.rankOption), false, false, func(ctx *customMockCompilerContext) {
+				table := ctx.tables["equi_chunks"]
+				table.Cols[0].Typ = plan.Type{Id: int32(tc.pkType), NotNullable: true}
+				table.Cols[1].Typ.NotNullable = !tc.nullableVector
 			})
-			require.Equal(t, tc.usesIVF, len(equiVectorSearchNodes(q)) != 0)
-			var readsSource bool
+			searches := equiVectorSearchNodes(q)
+			require.Len(t, searches, 1)
+			require.Equal(t, int32(tc.pkType), searches[0].TableDef.Cols[0].Typ.Id)
+
+			var source *plan.Node
 			for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
 				node := q.Nodes[id]
 				if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == "equi_chunks" {
-					readsSource = true
+					source = node
 					break
 				}
 			}
-			require.Equal(t, tc.readsSource, readsSource)
+			if !tc.readsSource {
+				require.Nil(t, source)
+				return
+			}
+			require.NotNil(t, source)
+			require.Len(t, source.RuntimeFilterProbeList, 1)
+			probe := source.RuntimeFilterProbeList[0].GetExpr()
+			require.NotNil(t, probe.GetCol())
+			require.Equal(t, int32(tc.pkType), probe.Typ.Id, "source pruning must use the original PK type")
 		})
 	}
 }

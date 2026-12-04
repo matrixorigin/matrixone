@@ -8778,21 +8778,43 @@ func TestL2DistanceArray(t *testing.T) {
 	}
 }
 
-func TestL2DistanceArrayF64ConstantProbe(t *testing.T) {
+func TestDistanceArrayF64ConstantProbe(t *testing.T) {
 	vecType := types.T_array_float64.ToType()
-	tc := NewFunctionTestCase(testutil.NewProcess(t),
-		[]FunctionTestInput{
-			NewFunctionTestInput(vecType, [][]float64{{1.000000014, 0}, {1.00000003, 0}}, nil),
-			NewFunctionTestConstInput(vecType, [][]float64{{0, 0}}, nil),
-		},
-		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.000000014, 1.00000003}, nil),
-		L2DistanceArray[float64],
-	)
-	defer tc.Free()
-	ok, info := tc.Run()
-	require.True(t, ok, info)
-	// Both distances round to 1 in F32 and must stay on opposite sides of 1.00000002.
-	require.Equal(t, []float64{1.000000014, 1.00000003}, vector.MustFixedColNoTypeCheck[float64](tc.GetResultVectorDirectly()))
+	x, y := 1.000000014, 1.00000003
+	rows := [][]float64{{x, 1}, {y, 1}}
+	xSq, ySq := x*x+1, y*y+1
+	xCos, yCos := x/math.Sqrt(xSq), y/math.Sqrt(ySq)
+
+	// Narrowing these results to F32 changes the SQL comparisons used by
+	// the constant-probe queries in vector_ivfflat_relational_boundaries.
+	for _, tc := range []struct {
+		name  string
+		fn    fEvalFn
+		probe []float64
+		want  []float64
+	}{
+		{"l2", L2DistanceArray[float64], []float64{0, 1}, []float64{x, y}},
+		{"l2_squared", L2DistanceSqArray[float64], []float64{0, 0}, []float64{xSq, ySq}},
+		{"inner_product", InnerProductArray[float64], []float64{1, 0}, []float64{-x, -y}},
+		{"cosine_distance", CosineDistanceArray[float64], []float64{1, 0}, []float64{1 - xCos, 1 - yCos}},
+		{"cosine_similarity", CosineSimilarityArray[float64], []float64{1, 0}, []float64{xCos, yCos}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := NewFunctionTestCase(testutil.NewProcess(t),
+				[]FunctionTestInput{
+					NewFunctionTestInput(vecType, rows, nil),
+					NewFunctionTestConstInput(vecType, [][]float64{tc.probe}, nil),
+				},
+				NewFunctionTestResult(types.T_float64.ToType(), false, tc.want, nil),
+				tc.fn,
+			)
+			defer test.Free()
+			ok, info := test.Run()
+			require.True(t, ok, info)
+			got := vector.MustFixedColNoTypeCheck[float64](test.GetResultVectorDirectly())
+			require.InDeltaSlice(t, tc.want, got, 1e-15)
+		})
+	}
 }
 
 // Cosine Distance

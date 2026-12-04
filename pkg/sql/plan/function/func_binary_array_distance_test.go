@@ -190,27 +190,21 @@ func TestBatchArrayDistanceSync_QueryAsSecondArg(t *testing.T) {
 	}
 }
 
-// TestBatchArrayDistanceSync_Float64 verifies that the float64 type uses the CPU pairwise path.
-func TestBatchArrayDistanceSync_Float64(t *testing.T) {
+func TestBatchArrayDistanceSync_Float64UsesScalar(t *testing.T) {
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 
-	query := []float64{1, 0, 0}
-	rows := [][]float64{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}}
-	N := len(rows)
-	want := []float32{0, 2, 2, 1}
-
-	constVec := makeConstArrayVec64(t, mp, query, N)
+	rows := [][]float64{{1.000000014, 1}, {1.00000003, 1}}
 	colVec := makeColArrayVec[float64](t, mp, types.T_array_float64.ToType(), rows)
+	defer colVec.Free(mp)
+	constVec := makeConstArrayVec64(t, mp, []float64{0, 0}, len(rows))
+	defer constVec.Free(mp)
 
 	dist, ok, err := batchArrayDistanceSync[float64](
-		[]*vector.Vector{constVec, colVec}, N, metric.Metric_L2sqDistance, nil)
+		[]*vector.Vector{constVec, colVec}, len(rows), metric.Metric_L2sqDistance, nil)
 	require.NoError(t, err)
-	require.True(t, ok)
-	require.Equal(t, N, len(dist))
-	for i, w := range want {
-		require.True(t, approxEqF32(dist[i], w), "row %d: got %v want %v", i, dist[i], w)
-	}
+	require.False(t, ok, "use the scalar kernel to keep the F64 result")
+	require.Nil(t, dist)
 }
 
 // TestBatchArrayDistanceSync_BothConst verifies that both-const input returns ok=false.
