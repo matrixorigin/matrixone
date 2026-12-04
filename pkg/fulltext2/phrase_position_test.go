@@ -109,6 +109,8 @@ func TestPhrasePositionListParity(t *testing.T) {
 		{"balanced partial match", positions(500, 0), positions(500, 1005), 250},
 		{"skewed long probe", []int32{3996}, positions(1000, 5), 1},
 		{"skewed long anchor", positions(1000, 0), []int32{3997}, 1},
+		{"unsorted anchor after probe exhaustion", []int32{10, 0, 15}, []int32{5}, 1},
+		{"unsorted duplicate anchors", []int32{10, 0, 15, 0}, []int32{5}, 2},
 		{"anchor duplicates", []int32{3, 3, 4, 5, 5}, []int32{8, 10}, 4},
 		{"probe duplicates", []int32{3, 5}, []int32{8, 8, 10, 10, 10}, 2},
 		{"both duplicate", []int32{3, 3, 5, 5}, []int32{8, 8, 8, 10}, 4},

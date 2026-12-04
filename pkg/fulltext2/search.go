@@ -639,22 +639,24 @@ candidate:
 }
 
 func countPhrasePair(anchor []int32, anchorOff int32, probe []int32, probeOff int32) int {
+	if len(probe) == 0 {
+		return 0
+	}
 	next, count := 0, 0
 	prev := int32(math.MinInt32)
-	// A wrapped target can still match after reaching the end of the probe.
-	wraps := anchor[0]-anchorOff+probeOff > anchor[len(anchor)-1]-anchorOff+probeOff
 	for _, pr := range anchor {
 		target := pr - anchorOff + probeOff
 		if target < prev {
+			// An out-of-order anchor or an int32 wrap can make the probe
+			// match again even after it reached the end.
 			next = 0
 		}
 		prev = target
-		next = advancePhrasePosition(probe, next, target)
 		if next == len(probe) {
-			if !wraps {
-				break
-			}
-		} else if probe[next] == target {
+			continue
+		}
+		next = advancePhrasePosition(probe, next, target)
+		if next < len(probe) && probe[next] == target {
 			// Leave the probe on the match so each duplicate anchor counts.
 			count++
 		}
