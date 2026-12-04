@@ -1134,6 +1134,11 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
+	// ivf_search reads index metadata, centroids and entries in the statement
+	// transaction. A historical table scan must rank the vectors at its own timestamp.
+	if vecCtx.rankOption == nil && IsSnapshotValid(vecCtx.scanNode.GetScanSnapshot()) {
+		return nil, nil
+	}
 
 	if vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "force" {
 		return nil, nil
@@ -1220,8 +1225,10 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	scanTag := scanNode.BindingTags[0]
 	partType := scanNode.TableDef.Cols[partPos].Typ
 	ordinarySort := vecCtx.rankOption == nil
-	// IVF search omits NULL distances, but an ordinary SQL sort can rank them.
-	if ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos) {
+	// Stored NULL vectors are not ANN candidates. Only relax the old
+	// restriction for a literal probe against the current source snapshot.
+	nullableSource := ordinarySort && !partType.NotNullable && !filterListHasIsNotNullOnCol(scanNode.FilterList, scanTag, partPos)
+	if nullableSource && (isAutoMode || vecCtx.vecArgExpr != nil || IsSnapshotValid(scanNode.ScanSnapshot) || !ivfCanReadSourceByName(scanNode)) {
 		return nil, nil
 	}
 	if ordinarySort && vecCtx.vecArgExpr == nil && slices.ContainsFunc(vecCtx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
@@ -1247,6 +1254,14 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		lit := vecLitArg.GetLit()
 		if lit == nil || lit.Isnull || lit.Src != nil {
 			return nil, nil
+		}
+		// The reader checks width even on an empty or all-NULL source, where
+		// the relational expression need not evaluate a distance at all.
+		if nullableSource {
+			t := types.T(partType.Id)
+			if !t.IsArrayRelate() || partType.Width <= 0 || len(lit.GetVecVal()) != int(partType.Width)*t.ToType().GetArrayElementSize() {
+				return nil, nil
+			}
 		}
 	}
 
@@ -1278,7 +1293,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	pkPos := vecCtx.scanNode.TableDef.Name2ColIndex[vecCtx.scanNode.TableDef.Pkey.PkeyColName]
 	pkType := vecCtx.scanNode.TableDef.Cols[pkPos].Typ
 
-	return &ivfIndexContext{
+	ivf := &ivfIndexContext{
 		vecCtx:          vecCtx,
 		metaDef:         metaDef,
 		idxDef:          idxDef,
@@ -1298,7 +1313,22 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 		// Auto mode fields.
 		isAutoMode:      isAutoMode,
 		initialStrategy: mode,
-	}, nil
+	}
+	if nullableSource {
+		// Fetching an IVF candidate by SQL equality cannot distinguish signed zeros.
+		if types.T(pkType.Id).IsFloat() {
+			return nil, nil
+		}
+		// A lossy index score is a ranking key, not the SQL distance on the
+		// business row. Only expose a score we can convert to the source value.
+		if projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) {
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourceF32L2(ivf, async) {
+				return nil, err
+			}
+		}
+	}
+	return ivf, nil
 }
 
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
@@ -1362,12 +1392,17 @@ func coveredIvfL2Domain(ivf *ivfIndexContext, scalar []*plan.Expr, bounds *plan.
 	})
 }
 
+// IVF opens its internal tables by name in the current account.
+func ivfCanReadSourceByName(scan *plan.Node) bool {
+	ref := scan.ObjRef
+	return ref != nil && ref.SchemaName != "" && ref.SubscriptionName == "" && ref.PubInfo == nil &&
+		!IsSnapshotValid(ref.Snapshot) && !scan.TableDef.IsTemporary
+}
+
 // coveredIvfScalar describes a source equality that the entries query can
 // repeat in the statement transaction without changing its comparison.
 func coveredIvfScalar(scan *plan.Node, equality *plan.Expr) *vectorindex.CoveredScalar {
-	ref := scan.ObjRef
-	if ref == nil || ref.SchemaName == "" || ref.SubscriptionName != "" || ref.PubInfo != nil ||
-		IsSnapshotValid(ref.Snapshot) || scan.TableDef.IsTemporary {
+	if !ivfCanReadSourceByName(scan) {
 		return nil
 	}
 	args := equality.GetF().Args // coveredIvfL2Domain validated column = literal.
@@ -1564,6 +1599,37 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// The exact pre-filter payload can use TagSorted64. During a rolling
 		// upgrade an older remote reader cannot decode that tag, so retain the
 		// original relational plan until the deployment-wide protocol gate rises.
+		return nodeID, nil
+	}
+	if IsSnapshotValid(scanNode.ScanSnapshot) {
+		// An explicit IVF search omits NULL distances before pagination. Rank the
+		// same domain using the source snapshot, after the usual applicability
+		// and protocol checks, without reading current index tables.
+		nonNull, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "isnotnull", []*plan.Expr{DeepCopyExpr(orderExpr)})
+		if err != nil {
+			return nodeID, err
+		}
+		// The source snapshot gives the complete result. An empty AUTO search
+		// would otherwise replay the same exact ranking in PRE mode.
+		if vecCtx.rankOption.GetMode() == "auto" {
+			vecCtx.rankOption.Mode = "force"
+		}
+		builder.stabilizeExactVectorSort(vecCtx)
+		historicalSort := DeepCopyNode(sortNode)
+		historicalSort.Children[0] = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_FILTER, Children: []int32{sortNode.Children[0]}, FilterList: []*plan.Expr{nonNull},
+		}, ctx)
+		if sortNode.Limit == nil {
+			// The pagination owner may be the scan or the projection. Move its
+			// window above the NULL check and apply OFFSET exactly once.
+			if scanNode.Limit != nil {
+				scanNode.Limit, scanNode.Offset = nil, nil
+			} else {
+				projNode.Limit, projNode.Offset = nil, nil
+			}
+			historicalSort.Limit, historicalSort.Offset = vectorResultPagination(vecCtx)
+		}
+		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
 		return nodeID, nil
 	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
