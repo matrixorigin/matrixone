@@ -1,0 +1,132 @@
+name: S3 Post-Commit isolated canary
+
+on:
+  push:
+    branches: [weilu-runner-test]
+    paths: [.github/workflows/s3-post-commit-canary.yaml]
+
+permissions:
+  contents: read
+
+jobs:
+  s3:
+    name: Shanghai live S3
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/weilu-runner-test' && github.actor == 'Ariznawlll'
+    runs-on: amd64-mo-shanghai-ut-safe
+    environment: ci
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOPROXY: http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct
+      CGO_ENABLED: '1'
+    steps:
+      - name: Verify Shanghai runner isolation
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_NAME" == amd64-mo-shanghai-ut-safe-*-runner-* && "$(uname -m)" == x86_64 ]]
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Unexpected privileged mount on Shanghai runner: $path"
+              exit 1
+            fi
+          done
+      - name: Checkout the unchanged post-commit validation script
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: ${{ github.sha }}
+          path: canary-controls
+          sparse-checkout: .github/ci/s3_post_commit.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Checkout the exact main revision for the canary
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          ref: 74fc1a7dcd838613983cfc7d9f305003c37a86fa
+          path: source
+          persist-credentials: false
+      - name: Set up Go
+        uses: matrixorigin/CI/actions/setup-env@79d51833cb3c11f559a15c74b189cc51d1d1fe62
+        timeout-minutes: 10
+        with:
+          setup-java: false
+          go-version-file: source/go.mod
+          cache: 'true'
+      - name: Build native dependencies
+        timeout-minutes: 28
+        working-directory: source
+        run: make cgo
+      - name: Compile only the fileservice tests
+        timeout-minutes: 20
+        working-directory: source
+        run: |
+          set -euo pipefail
+          export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include"
+          export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
+          go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
+      - name: Run and verify the three real S3 cases
+        timeout-minutes: 6
+        env:
+          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          IDC_REGION: ${{ secrets.S3REGION }}
+          IDC_BUCKET: ${{ secrets.S3BUCKET }}
+          IDC_KEY: ${{ secrets.S3APIKEY }}
+          IDC_SECRET: ${{ secrets.S3APISECRET }}
+        working-directory: source
+        run: python3 "$GITHUB_WORKSPACE/canary-controls/.github/ci/s3_post_commit.py" "$RUNNER_TEMP/s3-post-commit-fileservice.test"
+
+  notify:
+    name: Report to Quality Engineering
+    needs: s3
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    environment: qe-s3-notify
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      # Do not check out tested code or give the S3 runner the QE webhook.
+      - name: Send the result to the QE WeCom group
+        shell: bash
+        env:
+          QE_WEBHOOK: ${{ secrets.WECHAT_QE_S3_BOT_WEBHOOK }}
+          S3_RESULT: ${{ needs.s3.result }}
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          from contextlib import closing
+          from urllib.parse import parse_qs, urlencode, urlsplit
+
+          try:
+              hook = urlsplit(os.environ.get("QE_WEBHOOK", ""))
+              keys = parse_qs(hook.query, strict_parsing=True).get("key", [])
+          except ValueError:
+              raise SystemExit("Invalid QE WeCom webhook configuration") from None
+          if (hook.scheme != "https" or hook.netloc != "qyapi.weixin.qq.com"
+                  or hook.path != "/cgi-bin/webhook/send" or hook.fragment
+                  or len(keys) != 1 or not keys[0]):
+              raise SystemExit("Configure WECHAT_QE_S3_BOT_WEBHOOK in qe-s3-notify")
+
+          result = os.environ["S3_RESULT"]
+          branch = os.environ["GITHUB_REF_NAME"]
+          commit = os.environ["GITHUB_SHA"]
+          repo_url = f'https://github.com/{os.environ["GITHUB_REPOSITORY"]}'
+          run_url = f'{repo_url}/actions/runs/{os.environ["GITHUB_RUN_ID"]}/attempts/{os.environ["GITHUB_RUN_ATTEMPT"]}'
+          title = "S3 检查通过" if result == "success" else "S3 检查未通过，请检查"
+          content = f"**{title} ({result})**\n> 分支：`{branch}`\n> 提交：[{commit[:12]}]({repo_url}/commit/{commit})\n> [查看 Actions]({run_url})"
+          body = json.dumps({"msgtype": "markdown", "markdown": {"content": content}}).encode()
+          try:
+              with closing(http.client.HTTPSConnection("qyapi.weixin.qq.com", timeout=15)) as conn:
+                  conn.request("POST", hook.path + "?" + urlencode({"key": keys[0]}),
+                               body=body, headers={"Content-Type": "application/json"})
+                  response = conn.getresponse()
+                  status = response.status
+                  result = json.loads(response.read(8192))
+          except (OSError, ValueError, http.client.HTTPException):
+              raise SystemExit("Could not deliver the QE WeCom notification") from None
+          if status != 200 or not isinstance(result, dict) or result.get("errcode") != 0:
+              raise SystemExit("QE WeCom did not accept the notification")
+          print("QE WeCom notification accepted")
+          PY
