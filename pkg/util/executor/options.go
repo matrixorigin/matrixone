@@ -434,8 +434,8 @@ func (opts Options) ExtraTxnOptions() []client.TxnOption {
 
 // WithBoundedTxnUnlock bounds the wait for lock release after the owned
 // transaction has reached its outcome.
-func (opts Options) WithBoundedTxnUnlock() Options {
-	opts.txnOpts = append(opts.txnOpts, client.WithBoundedTxnUnlock())
+func (opts Options) WithBoundedTxnUnlock(wait time.Duration) Options {
+	opts.txnOpts = append(opts.txnOpts, client.WithBoundedTxnUnlock(wait))
 	return opts
 }
 

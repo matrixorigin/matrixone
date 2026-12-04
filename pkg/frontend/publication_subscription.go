@@ -208,13 +208,21 @@ var (
 	}
 )
 
+// Bound only the wait for remote lock cleanup. The lock service retains locks
+// until their owners acknowledge the already-decided transaction outcome.
+const publicationTxnUnlockWait = time.Second
+
 func doCreatePublication(ctx context.Context, ses *Session, cp *tree.CreatePublication) (err error) {
 	start := time.Now()
 	defer func() {
 		v2.CreatePubHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
@@ -535,7 +543,11 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 		dbType          string
 		sql             string
 	)
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true, internalExecution: true})
+	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{
+		forcePessimisticRC: true,
+		internalExecution:  true,
+		txnUnlockWait:      publicationTxnUnlockWait,
+	})
 	defer bh.Close()
 
 	tenantInfo := ses.GetTenantInfo()
