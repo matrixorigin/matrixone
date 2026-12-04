@@ -741,6 +741,88 @@ func TestGroupRecoveryFloorLeavesTheRestOfTheBudgetAdmissible(t *testing.T) {
 	}
 }
 
+// The other arrival order: work admitted first leaves room for exactly the
+// floor. The floor is still admitted, exactly, and a larger one is rejected.
+func TestGroupRecoveryFloorFitsBesideEarlierWork(t *testing.T) {
+	exact := uint64(aggBatchSize) * (groupSpillHashBytes + groupSpillRowIDBytes)
+	const capacity = uint64(1 << 20)
+	for _, concurrent := range []bool{false, true} {
+		name := "same query"
+		if concurrent {
+			name = "concurrent query"
+		}
+		t.Run(name, func(t *testing.T) {
+			budget := process.MustNewExecutionResourceBudget(capacity, capacity)
+			owner, err := budget.OpenGeneration(1)
+			require.NoError(t, err)
+			defer owner.Close()
+			other := owner
+			if concurrent {
+				other, err = budget.OpenGeneration(2)
+				require.NoError(t, err)
+				defer other.Close()
+			}
+			recovery, err := process.NewExecutionRecoveryCapacity(owner)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, recovery.Close()) }()
+			ctr := container{recoveryCapacity: recovery}
+
+			require.NoError(t, other.AcquireAllocationCapacity(capacity-exact))
+			defer other.ReleaseAllocationCapacity(capacity - exact)
+
+			require.NoError(t, ctr.ensureRecoveryCapacity(aggBatchSize, nil),
+				"the floor fits beside the earlier work")
+			require.Equal(t, exact, ctr.recoveryCapacityFloor)
+			reserved, _ := recovery.Snapshot()
+			require.Equal(t, exact, reserved)
+			require.Error(t, ctr.ensureRecoveryCapacity(aggBatchSize+1, nil),
+				"a floor the budget cannot hold is still rejected")
+			require.Equal(t, exact, ctr.recoveryCapacityFloor)
+		})
+	}
+}
+
+// Every chunk that adds groups raises the exact floor. The raises draw on
+// recovery slack, so the floor takes the admission path, with its CN-wide
+// lock and metrics, once per 64 KiB step rather than once per chunk.
+func TestGroupRecoveryFloorIsAdmittedOncePerStep(t *testing.T) {
+	const chunks = 320
+	budget := process.MustNewExecutionResourceBudget(1<<30, 1<<30)
+	owner, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer owner.Close()
+	recovery, err := process.NewExecutionRecoveryCapacity(owner)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, recovery.Close()) }()
+	mp := mpool.MustNewZero()
+	hash, err := hashmap.NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer func() {
+		hash.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	ctr := container{recoveryCapacity: recovery}
+	ctr.hr.Hash = hash
+	ctr.hr.TxnItr = hash.NewTransactionalIterator()
+	require.False(t, ctr.hr.IsEmpty())
+
+	for range chunks {
+		if !ctr.recoveryCapacityCovers(hashmap.UnitLimit) {
+			require.NoError(t, ctr.ensureRecoveryCapacity(hashmap.UnitLimit, nil))
+		}
+		exact, err := ctr.recoveryCapacityTarget(hashmap.UnitLimit)
+		require.NoError(t, err)
+		require.Equal(t, exact, ctr.recoveryCapacityFloor)
+		reserved, _ := recovery.Snapshot()
+		require.Equal(t, exact, reserved)
+		require.Equal(t, exact, owner.Used())
+		hash.AddGroups(hashmap.UnitLimit)
+	}
+	// The floor ends at 320*256 hashes plus 8192 row ids: 704 KiB, 11 steps.
+	require.Equal(t, 11*groupRecoverySlackStep, ctr.recoveryCapacityFloor)
+	require.Equal(t, uint64(11), owner.Snapshot().ReserveCount)
+}
+
 func mustGroupRecoveryAdd(t *testing.T, left, right uint64) uint64 {
 	t.Helper()
 	value, err := groupRecoveryAdd(left, right)
