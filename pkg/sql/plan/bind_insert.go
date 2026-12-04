@@ -341,6 +341,54 @@ func irregularIndexGroupKey(indexdef *plan.IndexDef) string {
 	return strings.ToLower(indexdef.IndexAlgo + "\x00" + indexdef.IndexTableName)
 }
 
+// bindStoredValueEquality compares the old and final row images using the
+// identity that the irregular-index leaf builder observes. SQL <=> applies the
+// expression collation, so it can incorrectly treat case-only or trailing-space
+// changes as equal even though a tokenizer receives different bytes. Convert
+// the hook-supported text families (including CHAR document IDs) to a binary
+// family that can hold the full value before binding <=>. Binary and non-string
+// inputs retain their existing typed
+// comparison. The hook is responsible for rejecting types whose stored
+// representation cannot be proven this way.
+func bindStoredValueEquality(ctx context.Context, oldCol, newCol *plan.Expr) (*plan.Expr, error) {
+	return bindStoredValueEqualityWithCaster(ctx, oldCol, newCol, appendComparisonCastBeforeExpr)
+}
+
+func bindStoredValueEqualityWithCaster(
+	ctx context.Context,
+	oldCol, newCol *plan.Expr,
+	cast func(context.Context, *plan.Expr, Type) (*plan.Expr, error),
+) (*plan.Expr, error) {
+	if oldCol == nil || newCol == nil {
+		return nil, moerr.NewInternalErrorNoCtx("irregular index stored-value comparison received nil expression")
+	}
+
+	oldType := types.T(oldCol.Typ.Id)
+	newType := types.T(newCol.Typ.Id)
+	if oldType == types.T_char || oldType == types.T_varchar || oldType == types.T_text ||
+		newType == types.T_char || newType == types.T_varchar || newType == types.T_text {
+		// CTAS may infer a VARCHAR wider than VARBINARY's limit. A packed
+		// primary key is declared at that limit but can store more bytes.
+		// Compare both cases as BLOB so valid stored values are accepted.
+		binaryType := types.T_varbinary.ToType()
+		if oldType == types.T_text || newType == types.T_text ||
+			(oldType == types.T_varchar && oldCol.Typ.Width >= types.MaxVarBinaryLen) ||
+			(newType == types.T_varchar && newCol.Typ.Width >= types.MaxVarBinaryLen) {
+			binaryType = types.T_blob.ToType()
+		}
+		var err error
+		oldCol, err = cast(ctx, oldCol, makePlan2Type(&binaryType))
+		if err != nil {
+			return nil, err
+		}
+		newCol, err = cast(ctx, newCol, makePlan2Type(&binaryType))
+		if err != nil {
+			return nil, err
+		}
+	}
+	return BindFuncExprImplByPlanExpr(ctx, "<=>", []*plan.Expr{oldCol, newCol})
+}
+
 type irregularIndexValueChangeFilter struct {
 	groupKey string
 	columns  []string
@@ -4637,8 +4685,8 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 						ColPos: newColPos,
 					}},
 				}
-				equal, bindErr := BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "<=>", []*plan.Expr{oldCol, newCol})
+				equal, bindErr := bindStoredValueEquality(
+					builder.GetContext(), oldCol, newCol)
 				if bindErr != nil {
 					return 0, bindErr
 				}
