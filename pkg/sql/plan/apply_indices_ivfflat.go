@@ -1315,6 +1315,13 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 			}
 		}
 	}
+	if ordinarySort && types.T(partType.Id) == types.T_array_float64 && len(scanNode.FilterList) > 0 {
+		// An IVF score may round an F64 distance. Decline during the probe so
+		// scalar indexes remain eligible for the exact source comparison.
+		if _, bounds := builder.getDistRangeFromFilters(scanNode.FilterList, partPos, origFuncName, vecLitArg); bounds != nil {
+			return nil, nil
+		}
+	}
 	return ivf, nil
 }
 
@@ -1518,11 +1525,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
 		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
 	filtersWithoutRange, distRange := builder.getDistRangeFromFilters(scanNode.FilterList, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
-	// A VECF64 entries batch may round a distance to float32. That score
-	// can rank candidates, but cannot replace a SQL comparison on the source.
-	if ordinaryOrder && distRange != nil && types.T(ivfCtx.partType.Id) == types.T_array_float64 {
-		return nodeID, nil
-	}
 	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
 	if err != nil {
 		return nodeID, err

@@ -57,6 +57,23 @@ func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
 	}
 }
 
+func TestIvfF64RangeFallbackKeepsScalarIndex(t *testing.T) {
+	const sql = `select id from equi_chunks where category = 'x' and l2_distance(v,'[0,0]') < 1.1
+		order by l2_distance(v,'[0,0]') limit 2`
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ.Id = int32(types.T_array_float64)
+		equiVectorInputIndexFixture(ctx)
+	})
+	require.Empty(t, equiVectorSearchNodes(q), "compare the distance on the F64 source")
+	var indexes []string
+	for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
+		if name := q.Nodes[id].IndexScanInfo.IndexName; name != "" {
+			indexes = append(indexes, name)
+		}
+	}
+	require.Contains(t, indexes, "idx_category_document", "declining IVF must not suppress scalar access")
+}
+
 func TestIvfNullableSourceDefaultAutoKeepsOriginalPlan(t *testing.T) {
 	const sql = "select id from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
 	q := equiVectorPlanFixture(t, sql, false, true, func(ctx *customMockCompilerContext) {

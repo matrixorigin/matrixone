@@ -63,6 +63,25 @@ explain select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2;
 select id from docs order by l2_distance(v,'[0,0]') limit 2 by rank with option 'mode=force';
 
+-- An exact F64 bound must leave the selective scalar index available.
+create table scalar_docs(id int primary key, category int, v vecf64(2));
+insert into scalar_docs values
+(81,7,'[1.000000014,0]'),(31,7,'[1.00000003,0]'),(61,7,null),(91,7,'[0.75,0]'),(51,8,'[0.25,0]');
+insert into scalar_docs select 100+result,100+result,'[4,0]' from generate_series(1,128) s;
+create index idx_category on scalar_docs(category);
+create index scalar_docs_ivf using ivfflat on scalar_docs(v) lists=1 op_type 'vector_l2_ops';
+-- @regex("Index Table Scan on scalar_docs[.]idx_category",true)
+-- @regex("Table Function on ivf_search",false)
+explain select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
+order by l2_distance(v,'[0,0]') limit 10;
+select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') < cast('1.00000002' as double)
+order by l2_distance(v,'[0,0]') limit 10;
+select id from scalar_docs where category = 7 and l2_distance(v,'[0,0]') > cast('1.00000002' as double)
+order by l2_distance(v,'[0,0]') limit 10;
+-- @regex("Table Function on ivf_search",true)
+explain select id from scalar_docs order by l2_distance(v,'[0,0]') limit 2;
+select id from scalar_docs order by l2_distance(v,'[0,0]') limit 2;
+
 set enable_vector_auto_mode_by_default = @saved_auto;
 set enable_vector_prefilter_by_default = @saved_pre;
 set probe_limit = @saved_probe;
