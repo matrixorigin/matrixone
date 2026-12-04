@@ -51,14 +51,18 @@ def require_non_empty(value: str, param_name: str) -> str:
     return value
 
 
-# The server rejects these statements with "DATA BRANCH MERGE/PICK is not
-# supported in transactions" (pkg/frontend/data_branch.go) when they arrive
-# inside a transaction. SQLAlchemy keeps pooled pymysql/aiomysql connections
-# in implicit-transaction mode (autocommit=False), and its do_begin is a
-# no-op, so a plain engine.begin() lands these statements in an implicit,
-# never-committed transaction. They must execute on an AUTOCOMMIT-mode
-# connection instead. Classification below is a bounded linear scan, not a
-# regex: every user query passes through it, so it must not backtrack.
+# Client.execute() is documented as per-statement autocommit and must not
+# send a server BEGIN: MatrixOne rejects a large, growing set of DDL/DCL
+# inside an explicit transaction (20101). Only a short allowlist of
+# transactional DML uses engine.begin(); everything else is routed onto a
+# STATEMENT_AUTOCOMMIT checkout that is switched to server autocommit for
+# that statement. No engine-level BEGIN is installed; only client.session()
+# starts server transactions.
+# Classification is a bounded linear scan, not a regex: every user query
+# passes through it, so it must not backtrack.
+#
+# The historical cases (DATA BRANCH MERGE/PICK, ALTER TABLE/TRUNCATE,
+# CREATE SEQUENCE, ACCOUNT admin) are a subset of this default.
 
 
 def _skip_space_and_comments(sql: str, pos: int) -> int:
@@ -127,8 +131,59 @@ def _read_word(sql: str, pos: int) -> tuple:
     return sql[pos:end], end
 
 
+# Standalone execute() may start a server transaction only for these.
+_TRANSACTIONAL_DML_LEADERS = frozenset(
+    {
+        'select',
+        'insert',
+        'update',
+        'delete',
+        'replace',
+        'load',
+        'with',
+    }
+)
+
+
+def _statement_text(sql):
+    if isinstance(sql, str):
+        return sql
+    from sqlalchemy.sql.ddl import DDL
+    from sqlalchemy.sql.elements import TextClause
+
+    if isinstance(sql, TextClause):
+        return sql.text
+    if isinstance(sql, DDL):
+        return sql.statement
+    return None
+
+
+def _leading_sql_words(sql, n: int = 1):
+    """Return up to n leading keywords, or None if *sql* is not textual."""
+    sql = _statement_text(sql)
+    if sql is None:
+        return None
+    if not sql:
+        return []
+    pos = 0
+    words = []
+    for _ in range(n):
+        pos = _skip_space_and_comments(sql, pos)
+        word, pos = _read_word(sql, pos)
+        if not word:
+            break
+        words.append(word.lower())
+    return words
+
+
+def is_transactional_dml(sql: Optional[str]) -> bool:
+    """True for the short DML allowlist that may use engine.begin()."""
+    words = _leading_sql_words(sql, 1)
+    return bool(words) and words[0] in _TRANSACTIONAL_DML_LEADERS
+
+
 def is_non_transactional_statement(sql: Optional[str]) -> bool:
-    """True for client-level branch operations and table DDL requiring autocommit.
+    """True when Client.execute() must not start a server transaction.
 
     Leading and inter-keyword whitespace/comments are consumed with the
     server's lexical rules, so "data /* trace */ branch merge ...",
@@ -136,36 +191,105 @@ def is_non_transactional_statement(sql: Optional[str]) -> bool:
     dst */" (MySQL executable comment) classify like the server executes
     them, while a MERGE/PICK-shaped phrase sitting only inside an inert
     comment (e.g. "-- data branch merge a into b\\nSELECT 1") does not.
-    """
-    if not isinstance(sql, str):
-        from sqlalchemy.sql.elements import TextClause
-        from sqlalchemy.sql.ddl import DDL
 
-        if isinstance(sql, TextClause):
-            sql = sql.text
-        elif isinstance(sql, DDL):
-            sql = sql.statement
-        else:
-            return False
+    Typed SQLAlchemy Core constructs (select/insert/...) are not standalone
+    SQL text and keep the SQLAlchemy execution path.
+    """
+    words = _leading_sql_words(sql, 1)
+    if words is None:
+        return False
+    return not is_transactional_dml(sql)
+
+
+def _set_identifier(sql, pos, ansi_quotes):
+    delimiter = sql[pos:pos + 1]
+    if delimiter == '`' or (ansi_quotes and delimiter == '"'):
+        word, end = _read_word(sql, pos + 1)
+        if sql.startswith(delimiter, end):
+            return word, end + 1
+        return '', pos
+    return _read_word(sql, pos)
+
+
+def _set_target_is_session_autocommit(sql: str, pos: int, ansi_quotes: bool) -> bool:
+    """True when the SET-list item at *pos* assigns the session autocommit."""
+    system_variable = sql.startswith('@@', pos)
+    if system_variable:
+        pos = _skip_space_and_comments(sql, pos + 2)
+    elif sql.startswith('@', pos):
+        return False  # user variable, e.g. SET @autocommit = 1
+    name, pos = _set_identifier(sql, pos, ansi_quotes)
+    pos = _skip_space_and_comments(sql, pos)
+    if name.lower() in ('local', 'session'):
+        if system_variable:
+            if not sql.startswith('.', pos):
+                return False
+            pos = _skip_space_and_comments(sql, pos + 1)
+        name, pos = _set_identifier(sql, pos, ansi_quotes)
+        pos = _skip_space_and_comments(sql, pos)
+    return name.lower() == 'autocommit' and sql.startswith(('=', ':='), pos)
+
+
+def _next_set_item(sql: str, pos: int, ansi_quotes: bool, backslash_escapes: bool):
+    """Index after the next top-level comma of a SET list, or None at the end.
+
+    Quoted strings, backquoted identifiers, parentheses and comments are
+    skipped so commas inside values do not start a new assignment.
+    """
+    n = len(sql)
+    depth = 0
+    while True:
+        pos = _skip_space_and_comments(sql, pos)
+        if pos >= n:
+            return None
+        ch = sql[pos]
+        if ch in '\'"`':
+            is_string = ch == "'" or (ch == '"' and not ansi_quotes)
+            pos += 1
+            while pos < n:
+                if sql[pos] == '\\' and is_string and backslash_escapes:
+                    pos += 2
+                    continue
+                if sql[pos] == ch:
+                    if sql.startswith(ch * 2, pos):
+                        pos += 2
+                        continue
+                    break
+                pos += 1
+            pos += 1
+            continue
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth = max(depth - 1, 0)
+        elif ch == ',' and depth == 0:
+            return pos + 1
+        elif ch == ';' and depth == 0:
+            return None
+        pos += 1
+
+
+def sets_session_autocommit(sql, sql_mode='') -> bool:
+    """Recognize assignments to the checkout's own autocommit variable.
+
+    MatrixOne's SET accepts a comma-separated assignment list, so every item
+    is checked, e.g. ``SET @probe = 1, autocommit = 1``.
+    """
+    sql = _statement_text(sql)
     if not sql:
         return False
-    pos = 0
-    words = []
-    for _ in range(3):
+    leader, pos = _read_word(sql, _skip_space_and_comments(sql, 0))
+    if leader.lower() != 'set':
+        return False
+    modes = {token.strip().upper() for token in sql_mode.split(',')}
+    ansi_quotes = bool(modes & {'ANSI', 'ANSI_QUOTES'})
+    backslash_escapes = 'NO_BACKSLASH_ESCAPES' not in modes
+    while pos is not None:
         pos = _skip_space_and_comments(sql, pos)
-        word, pos = _read_word(sql, pos)
-        if not word:
-            break
-        words.append(word.lower())
-    return (
-        bool(words)
-        and words[0] == 'truncate'
-        or len(words) >= 2
-        and words[:2] == ['alter', 'table']
-        or len(words) >= 3
-        and words[:2] == ['data', 'branch']
-        and words[2] in ('merge', 'pick')
-    )
+        if _set_target_is_session_autocommit(sql, pos, ansi_quotes):
+            return True
+        pos = _next_set_item(sql, pos, ansi_quotes, backslash_escapes)
+    return False
 
 
 def discard_unrestored_connection(conn):
@@ -215,3 +339,16 @@ def stage_file_uri(name, filename):
     sql_identifier(name)  # Shared identifier bounds/NUL validation.
     root = 'stage://' + name if re.fullmatch(r'[A-Za-z0-9_.-]+', name) else 'stage:///' + quote(name, safe='')
     return root + '/' + filename
+
+def set_needs_sql_mode(sql):
+    statement = _statement_text(sql)
+    return bool(statement and ('"' in statement or '\\' in statement)
+                and _leading_sql_words(statement) == ['set'])
+
+
+def preserves_session_autocommit(sql, sql_mode=''):
+    """Run variable inspection and explicit assignments with the checkout's setting."""
+    words = _leading_sql_words(sql, 3) or []
+    return (words[:2] == ['show', 'variables']
+            or words[:3] in (['show', 'session', 'variables'], ['show', 'local', 'variables'])
+            or sets_session_autocommit(sql, sql_mode))

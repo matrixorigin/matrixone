@@ -30,8 +30,15 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session as SQLAlchemySession
 
+from ._connection_options import STATEMENT_AUTOCOMMIT, commit_checkout, connection_uses_mysql_autocommit
 from ._telemetry import observe, pool_wait
-from ._utils import discard_unrestored_connection, is_non_transactional_statement, result_returns_rows
+from ._utils import (
+    discard_unrestored_connection,
+    is_non_transactional_statement,
+    result_returns_rows,
+    preserves_session_autocommit,
+    set_needs_sql_mode,
+)
 from .account import AccountManager
 from .base_client import BaseMatrixOneClient, BaseMatrixOneExecutor
 from .branch import BranchManager
@@ -440,6 +447,7 @@ class Client(BaseMatrixOneClient):
                 ssl_key=ssl_key,
                 account=account,
                 role=role,
+                auto_commit=auto_commit,
             )
 
     def get_capabilities(self, refresh=False):
@@ -467,7 +475,7 @@ class Client(BaseMatrixOneClient):
         role: Optional[str] = None,
         charset: str = "utf8mb4",
         connection_timeout: Optional[int] = None,
-        auto_commit: bool = True,
+        auto_commit: Optional[bool] = None,
         on_connect: Optional[Union[ConnectionHook, List[Union[ConnectionAction, str]], Callable]] = None,
         capability_overrides: Optional[dict] = None,
         local_infile: Optional[bool] = None,
@@ -491,7 +499,7 @@ class Client(BaseMatrixOneClient):
             role: Optional role name (will be combined with user if user doesn't contain '#' or ':')
             charset: Character set for the connection (default: utf8mb4)
             connection_timeout: Override constructor connection timeout; None inherits it
-            auto_commit: Enable autocommit (default: True)
+            auto_commit: Override constructor autocommit; None inherits it
             on_connect: Connection hook to execute after successful connection.
                        Can be:
                        - ConnectionHook instance
@@ -550,7 +558,7 @@ class Client(BaseMatrixOneClient):
             "charset": charset,
             "connect_timeout": timeout,
             "ssl_mode": ssl_mode,
-            "autocommit": auto_commit,
+            "autocommit": self.auto_commit if auto_commit is None else auto_commit,
             "local_infile": local_infile,
             "ssl_disabled": ssl_mode == "disabled",
             "ssl_verify_cert": ssl_mode == "required",
@@ -720,6 +728,11 @@ class Client(BaseMatrixOneClient):
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
 
         adapt_engine_dialect(engine)
+        # An adopted engine keeps the caller's own Session semantics (for
+        # example isolation_level='AUTOCOMMIT'); only SDK-created engines get
+        # the class-wide Session BEGIN. client.session() still hooks its own
+        # Session through start_server_transactions().
+        client._adopted_engine = True
 
         # Initialize managers after engine is set
         client._initialize_managers()
@@ -773,6 +786,7 @@ class Client(BaseMatrixOneClient):
         from ._local_infile import connection_options, configure_engine
 
         connect_args = {
+            'autocommit': self._connection_params.get('autocommit', self.auto_commit),
             'connect_timeout': self._connection_params['connect_timeout'],
             'read_timeout': self.query_timeout,
             'write_timeout': self.query_timeout,
@@ -809,8 +823,10 @@ class Client(BaseMatrixOneClient):
         )
 
         from .sqlalchemy_ext.dialect import adapt_engine_dialect
+        from ._connection_options import install_engine_session_transactions
 
         adapt_engine_dialect(engine)
+        install_engine_session_transactions(engine)
 
         return engine
 
@@ -1399,25 +1415,45 @@ class Client(BaseMatrixOneClient):
                 else None if mode_sensitive else self._substitute_parameters(sql_or_stmt, params)
             )
 
-            # Standalone DDL and MERGE/PICK require autocommit. Change
-            # only this checkout, restoring its baseline before pool reuse.
-            # Ordinary SQL retains the engine.begin() transaction path.
+            # Standalone execute() is per-statement autocommit. Only the
+            # short transactional-DML allowlist uses engine.begin(); all
+            # other statements use a no-BEGIN checkout so MatrixOne DDL/DCL
+            # is not rejected (20101). Change only this checkout, restoring
+            # its baseline before pool reuse.
             pool_wait()
-            with self._engine.connect() if non_transactional else self._engine.begin() as conn:
+            # Prefer connect() for non-transactional statements. Engines that
+            # only expose begin() (test doubles) still work.
+            use_connect = non_transactional and callable(getattr(self._engine, 'connect', None))
+            with self._engine.connect() if use_connect else self._engine.begin() as conn:
                 restore_autocommit = False
                 prev_autocommit = None
+                mysql_checkout = non_transactional and connection_uses_mysql_autocommit(conn)
+                from ._sql_literals import connection_sql_mode
+
+                mode = None
+                if mysql_checkout and set_needs_sql_mode(sql_or_stmt):
+                    mode = connection_sql_mode(conn)
                 if non_transactional:
-                    prev_autocommit = conn.exec_driver_sql("SELECT @@autocommit").scalar()
-                    if isinstance(prev_autocommit, bytes):
-                        prev_autocommit = prev_autocommit.decode()
+                    # Mark this checkout as a server-autocommit statement.
+                    # (SQLAlchemy 2.x updates the connection in place.)
+                    apply = getattr(conn, 'execution_options', None)
+                    if callable(apply):
+                        apply(**{STATEMENT_AUTOCOMMIT: True})
+                    if mysql_checkout and not preserves_session_autocommit(sql_or_stmt, mode or ''):
+                        prev_autocommit = conn.exec_driver_sql("SELECT @@autocommit").scalar()
+                        if isinstance(prev_autocommit, bytes):
+                            prev_autocommit = prev_autocommit.decode()
                 execution_failed = False
                 try:
                     if mode_sensitive:
-                        from ._sql_literals import connection_sql_mode
-
-                        mode = connection_sql_mode(conn)
+                        if mode is None:
+                            mode = connection_sql_mode(conn)
                         final_sql = self._substitute_parameters(sql_or_stmt, params, sql_mode=mode)
-                    if non_transactional and str(prev_autocommit).strip().lower() not in ("1", "true", "on"):
+                    if (
+                        non_transactional
+                        and prev_autocommit is not None
+                        and str(prev_autocommit).strip().lower() not in ("1", "true", "on")
+                    ):
                         # Record restoration responsibility BEFORE flipping, so a
                         # SET whose result read dies after the server applied it
                         # is still restored (or the connection invalidated).
@@ -1462,6 +1498,9 @@ class Client(BaseMatrixOneClient):
                                     raise
                             if not execution_failed and not isinstance(restore_error, Exception):
                                 raise
+
+                if non_transactional and prev_autocommit is None:
+                    commit_checkout(conn)
 
                 execution_time = time.time() - start_time
                 sql_display = sql_or_stmt if not typed_statement else f"<SQLAlchemy {type(sql_or_stmt).__name__}>"
@@ -1641,6 +1680,10 @@ class Client(BaseMatrixOneClient):
         assert_not_in_hook(self)
         if not self._engine:
             raise ConnectionError("Not connected to database")
+        if not getattr(self, '_adopted_engine', False):
+            from ._connection_options import install_engine_session_transactions
+
+            install_engine_session_transactions(self._engine)
         return self._engine
 
     def query(self, *columns, snapshot: str = None):
@@ -1731,12 +1774,21 @@ class Client(BaseMatrixOneClient):
         session_wrapper = None
         failed = False
         try:
+            from ._connection_options import start_server_transactions
+
+            # Keep the original bind. Changing isolation (e.g. to SERIALIZABLE)
+            # is rejected by MatrixOne and can leak autocommit=False into the
+            # shared pool via the MySQL dialect. This session (and only this
+            # session) sends BEGIN for each transaction it starts, including
+            # after a manual commit, so its writes roll back as a unit in every
+            # physical autocommit mode and isolation level.
             session_wrapper = Session(bind=self._engine, client=self)
+            start_server_transactions(session_wrapper, self._engine)
             session_wrapper.begin()
             # Logical SQLAlchemy begin alone does not start MatrixOne's DDL
             # transaction. Admit work only after BEGIN on this Session's owner.
             pool_wait()
-            session_wrapper.connection().exec_driver_sql('BEGIN')
+            session_wrapper.connection()
             yield session_wrapper
             session_wrapper.commit()
         except BaseException:

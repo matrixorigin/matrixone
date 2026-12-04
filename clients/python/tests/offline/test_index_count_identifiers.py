@@ -71,3 +71,24 @@ async def test_async_verify_identifiers(main, index, mismatch, monkeypatch):
             assert await client.verify_table_index_counts(main) == 2
     finally:
         await client.disconnect()
+
+
+def test_verify_keeps_catalog_snapshot_after_index_drop(tmp_path, monkeypatch):
+    client = Client(logger=Mock())
+    engine = create_engine(f'sqlite:///{tmp_path / "indexes.db"}', isolation_level='AUTOCOMMIT')
+    client._engine = engine
+
+    def discover_then_drop(connection, table):
+        index = connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE name = 'idx'").scalar_one()
+        with engine.begin() as writer:
+            writer.exec_driver_sql('DROP TABLE idx')
+        return 'main', table, [(1, 'ix', index, 'MULTIPLE', 'id', 1, '', '')]
+
+    monkeypatch.setattr('matrixone.index_utils.read_index_metadata', discover_then_drop)
+    try:
+        with engine.begin() as setup:
+            setup.exec_driver_sql('PRAGMA journal_mode=WAL').close()
+            seed(setup, 'records', 'idx', False)
+        assert client.verify_table_index_counts('records') == 2
+    finally:
+        client.disconnect()
