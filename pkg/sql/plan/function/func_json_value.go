@@ -384,37 +384,69 @@ func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
 		switch {
 		case len(strings.Trim(util.UnsafeBytesToString(doc), " \t\r\n")) == 0:
 			reason, pos = "The document is empty.", len(doc)
-		case syntax.Error() == "unexpected end of JSON input":
+		case message == "unexpected end of JSON input":
 			pos = len(doc)
 			if len(doc) != 0 && doc[pos-1] == '{' {
 				reason = "Missing a name for object member."
+			} else if missing := jsonValueMissingNumberPart(doc); missing != "" && !jsonValueEndsInsideString(doc) {
+				reason = missing
 			}
-		case strings.Contains(syntax.Error(), "after top-level value"):
+		case strings.Contains(message, "after top-level value"):
 			reason = "The document root must not be followed by other values."
-		case strings.Contains(syntax.Error(), "looking for beginning of object key"):
+		case strings.Contains(message, "looking for beginning of object key"):
 			reason = "Missing a name for object member."
-		case strings.Contains(syntax.Error(), "after object key:value pair"):
+		case strings.Contains(message, "after object key:value pair"):
 			reason = "Missing a comma or '}' after an object member."
 		case strings.Contains(message, "after array element"):
 			reason = "Missing a comma or ']' after an array element."
-		case strings.Contains(message, "in exponent of numeric literal"):
-			reason = "Miss exponent in number."
-			pos = jsonValueNumberSyntaxPosition(doc, message, pos)
-		case strings.Contains(message, "after decimal point in numeric literal"):
-			reason = "Miss fraction part in number."
-			pos = jsonValueNumberSyntaxPosition(doc, message, pos)
+		case strings.Contains(message, "numeric literal"):
+			// Older standard scanners detect a missing digit by probing a
+			// synthetic space at EOF while their offset still points at the
+			// last byte. Go 1.27 can report a plain unexpected EOF instead.
+			if pos == len(doc)-1 && doc[pos] != ' ' && strings.HasPrefix(message, "invalid character ' '") {
+				pos = len(doc)
+			}
+			if missing := jsonValueMissingNumberPart(doc[:pos]); missing != "" {
+				reason = missing
+			}
 		}
 	}
 	return moerr.NewJSONValueInvalidDocument(moerr.Context(), reason, pos)
 }
 
-func jsonValueNumberSyntaxPosition(doc []byte, message string, pos int) int {
-	// encoding/json probes a synthetic space at EOF. Its offset still
-	// points to the last real byte when that probe fails.
-	if pos == len(doc)-1 && doc[pos] != ' ' && strings.HasPrefix(message, "invalid character ' '") {
-		return len(doc)
+// Once a syntax error has been located, the bytes already consumed distinguish
+// an unfinished exponent from a missing fractional digit.
+func jsonValueMissingNumberPart(prefix []byte) string {
+	i := len(prefix) - 1
+	if i > 0 && (prefix[i] == '+' || prefix[i] == '-') {
+		i--
+		if prefix[i] != 'e' && prefix[i] != 'E' {
+			return ""
+		}
 	}
-	return pos
+	if i < 1 || prefix[i-1] < '0' || prefix[i-1] > '9' {
+		return ""
+	}
+	switch prefix[i] {
+	case 'e', 'E':
+		return "Miss exponent in number."
+	case '.':
+		return "Miss fraction part in number."
+	default:
+		return ""
+	}
+}
+
+func jsonValueEndsInsideString(doc []byte) bool {
+	quoted := false
+	for i := 0; i < len(doc); i++ {
+		if doc[i] == '"' {
+			quoted = !quoted
+		} else if quoted && doc[i] == '\\' {
+			i++
+		}
+	}
+	return quoted
 }
 
 func appendJSONValueWarning(proc *process.Process, err error) {

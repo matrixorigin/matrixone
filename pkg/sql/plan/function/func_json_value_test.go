@@ -333,6 +333,20 @@ func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
 	}
 }
 
+func TestJSONValueMalformedNumberDiagnostics(t *testing.T) {
+	for _, tc := range []struct{ doc, message string }{
+		{`{"a":1e}`, `Miss exponent in number." at position 7.`},
+		{`1e+`, `Miss exponent in number." at position 3.`},
+		{`{"a":1.}`, `Miss fraction part in number." at position 7.`},
+		{`1.`, `Miss fraction part in number." at position 2.`},
+		{`"1e+`, `Invalid value." at position 4.`},
+	} {
+		t.Run(tc.doc, func(t *testing.T) {
+			require.ErrorContains(t, jsonValueDocumentSyntaxError([]byte(tc.doc)), tc.message)
+		})
+	}
+}
+
 func TestJSONValueTextAndScalarBoundaries(t *testing.T) {
 	require.Equal(t, "abc", func() string {
 		value, err := jsonValueText("abc", types.New(types.T_varchar, 3, 0))
