@@ -265,7 +265,21 @@ func TestTableChangesStartAndCallSuccess(t *testing.T) {
 	relation.EXPECT().CopyTableDef(gomock.Any()).Return(tableDef).Times(3)
 	relation.EXPECT().CollectChanges(
 		gomock.Any(), after.Next(), until, false, proc.Mp(),
-	).Return(handle, nil)
+	).DoAndReturn(func(ctx context.Context, _, _ types.TS, _ bool, _ *mpool.MPool) (engine.ChangesHandle, error) {
+		require.Equal(t, engine.SnapshotReadPolicyVisibleState, engine.SnapshotReadPolicyFromContext(ctx))
+		require.True(t, engine.ChangeRangeLimitFromContext(ctx).Enabled())
+		resources := engine.VisibleStateRecoveryResourcesFromContext(ctx)
+		require.NotNil(t, resources)
+		store, err := resources.NewVisibleStateStore()
+		require.NoError(t, err)
+		require.NoError(t, store.PutBatch([]engine.VisibleStateEntry{{Key: []byte("id"), Value: []byte("row")}}))
+		value, ok, err := store.Pop([]byte("id"))
+		require.NoError(t, err)
+		require.True(t, ok)
+		require.Equal(t, []byte("row"), value)
+		require.NoError(t, store.Close())
+		return handle, nil
+	})
 
 	data := batch.NewWithSize(2)
 	data.Vecs[0] = vector.NewVec(types.T_int64.ToType())

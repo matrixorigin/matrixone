@@ -193,6 +193,7 @@ func (s *tableChangesState) call(tf *TableFunction, proc *process.Process) (vm.C
 			MaxInMemoryBytes: tableChangesMaxInMemoryBytes,
 		})
 		ctx = engine.WithChangeRangeSpill(ctx, tableChangesSpillConfig(proc))
+		ctx = engine.WithVisibleStateRecoveryResources(ctx, newTableChangesRecoveryResources())
 		if s.isAccountFiltered {
 			// Cluster and shared catalog tables are physically owned by the
 			// system account. Read that physical change stream, then apply the
