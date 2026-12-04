@@ -938,13 +938,11 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	return s.alterTableInplace(c, cleanup)
 }
 
-// reseedRenamedPendingInitSQL renames, through the plugin's RenameInitSQL, the table and
-// columns that the ALTER renamed in the InitSQL of each plugin index job of the table that
-// has not run its InitSQL yet.
-func (s *Scope) reseedRenamedPendingInitSQL(
+// renamePendingInitSQL applies the table and column renames of reqs to the InitSQL vars
+// of each job of the table that has not run its InitSQL yet.
+func (s *Scope) renamePendingInitSQL(
 	c *Compile,
 	reqs []*api.AlterTableReq,
-	indexes []*plan.IndexDef,
 	dbName, tblName string,
 	tableID uint64,
 ) error {
@@ -952,18 +950,7 @@ func (s *Scope) reseedRenamedPendingInitSQL(
 	if !renamed {
 		return nil
 	}
-	return iscp.ReseedPendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID,
-		func(indexName string, stmts []string) ([]string, error) {
-			for _, idx := range indexes {
-				if idx.IndexName != indexName || !indexplugin.IsPluginAlgo(idx.IndexAlgo) {
-					continue
-				}
-				if p, ok := indexplugin.Get(idx.IndexAlgo); ok {
-					return p.Compile().RenameInitSQL(stmts, r)
-				}
-			}
-			return stmts, nil
-		})
+	return iscp.RenamePendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID, r)
 }
 
 // initSQLRenameOf returns the table and column renames of reqs, applied in order to
@@ -1863,7 +1850,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
-	if err = s.reseedRenamedPendingInitSQL(c, reqs, qry.TableDef.Indexes, dbName, tblName, tblId); err != nil {
+	if err = s.renamePendingInitSQL(c, reqs, dbName, tblName, tblId); err != nil {
 		return err
 	}
 

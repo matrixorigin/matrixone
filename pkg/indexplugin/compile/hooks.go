@@ -187,6 +187,9 @@ type Hooks interface {
 	// is then true. initSQL=="" means no rebuild (the clone + CDC catch-up
 	// suffice, e.g. fulltext) and startFromNow is false (the CDC catches the
 	// cloned tables up from their watermark). See Scope.RestoreTable.
+	//
+	// An initSQL that names the table, the index or source columns is an InitSQLTemplate
+	// payload (see ReindexInitSQL), so a rename before it runs changes only its vars.
 	RestoreInitSQL(ctx CompileContext, indexDefs map[string]*plan.IndexDef) (startFromNow bool, initSQL string, err error)
 
 	// AlterCopyInitSQL returns (startFromNow, initSQL) for the CDC of an UNAFFECTED
@@ -212,14 +215,6 @@ type Hooks interface {
 	// (This differs from their RestoreInitSQL, valid there only because Restore's block
 	// clone copies the base — copy-alter does not.)
 	AlterCopyInitSQL(ctx CompileContext, indexDefs map[string]*plan.IndexDef) (startFromNow bool, initSQL string, err error)
-
-	// RenameInitSQL returns the statements of the InitSQL of this index's CDC job, which
-	// has not run yet, after the in-place rename r of the index's table or columns. It
-	// changes only the names in stmts, never the operation they perform: a restore, COPY
-	// ALTER or CREATE INDEX InitSQL stays one. RenameInitSQL (the function) renames the
-	// table and its alias-qualified columns; an algorithm whose statements carry names in
-	// string literals also rewrites those literals.
-	RenameInitSQL(stmts []string, r InitSQLRename) ([]string, error)
 
 	// ValidateReindexParams checks a parameter update against the algorithm's
 	// schema and returns the merged params map. Replaces the inner switch

@@ -465,9 +465,8 @@ func (Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[st
 	if idxName == "" {
 		return false, "", moerr.NewInternalErrorNoCtx("fulltext2 AlterCopyInitSQL: no index def")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s FULLTEXT2 FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(idxName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, idxName, "FULLTEXT2")
+	return err == nil, initSQL, err
 }
 
 // ValidateReindexParams — fulltext2 honors position_free on a rebuild (its only
@@ -596,9 +595,4 @@ func registerFulltext2Idxcron(ctx compileplugin.CompileContext, storeDef *plan.I
 		return nil
 	}
 	return ctx.RegisterIdxcronUpdate(origTable.TblId, db, origTable.Name, storeDef.IndexName, actionFulltext2Reindex, metadata)
-}
-
-// RenameInitSQL renames the table and its alias-qualified columns in stmts.
-func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
-	return compileplugin.RenameInitSQL(stmts, r, nil)
 }

@@ -193,8 +193,3 @@ func genInsertSQL(originalTableDef *plan.TableDef, indexDef *plan.IndexDef, qryD
 
 	return []string{sql}, nil
 }
-
-// RenameInitSQL renames the table and its alias-qualified columns in stmts.
-func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
-	return compileplugin.RenameInitSQL(stmts, r, nil)
-}

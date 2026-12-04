@@ -167,10 +167,10 @@ add_fault_point(fj/cdc/executor, :::, echo, 0, processInitSQLNewTxn)
 create table ivf8_ctl clone ivf8;
 create table ivf8_ren clone ivf8;
 alter table ivf8_ren rename to ivf8_new;
-select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), from_base64(json_unquote(json_extract(job_spec, '$.InitSQL')))) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
 job
-ivf8_ctl ALTER TABLE `vector_ivf_async`.`ivf8_ctl` ALTER REINDEX `idx08` ivfflat FORCE_SYNC
-ivf8_new ALTER TABLE `vector_ivf_async`.`ivf8_new` ALTER REINDEX `idx08` ivfflat FORCE_SYNC
+ivf8_ctl {"db": "vector_ivf_async", "index": "idx08", "table": "ivf8_ctl"}
+ivf8_new {"db": "vector_ivf_async", "index": "idx08", "table": "ivf8_new"}
 select disable_fault_injection();
 disable_fault_injection()
 1
@@ -215,9 +215,9 @@ create index idx09 using ivfflat on ivf9(v) lists=1 op_type "vector_l2_ops" ASYN
 alter table ivf9 rename column id to pk2;
 alter table ivf9 rename column v to v2;
 alter table ivf9 rename to ivf9_new;
-select from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"src":"ivf9_new"%' and from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"pkey":"src.pk2"%' and from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))) like '%"part":"v2"%' as renamed from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
-renamed
-1
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
+vars
+{"column_lists": {"include": []}, "columns": {"part": "v2", "pk": "pk2"}, "db": "vector_ivf_async", "index": "idx09", "table": "ivf9_new"}
 select disable_fault_injection();
 disable_fault_injection()
 1

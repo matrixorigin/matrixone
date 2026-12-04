@@ -153,6 +153,7 @@ func TestIvfflatRestoreInitSQLQuotesIdentifiers(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
+	sql = renderedInitSQL(t, sql)
 	require.Contains(t, sql, "ALTER TABLE "+sqlquote.QualifiedIdent("db`name", "base`tbl"))
 	require.Contains(t, sql, "ALTER REINDEX "+sqlquote.Ident("idx`name"))
 	require.NotContains(t, sql, "`idx`name`")

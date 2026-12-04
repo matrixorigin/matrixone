@@ -187,9 +187,8 @@ func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[stri
 	if !ok {
 		return false, "", moerr.NewInternalErrorNoCtx("hnsw_meta index definition not found")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s hnsw FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(metaDef.IndexName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, metaDef.IndexName, "hnsw")
+	return err == nil, initSQL, err
 }
 
 // AlterCopyInitSQL — no InitSQL needed. RunHnsw (the ISCP consumer) rebuilds the whole graph
@@ -320,9 +319,4 @@ func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.In
 
 	sql := fmt.Sprintf(buildHnswIndexFormat, sqlquote.String(idx.IndexAlgoParams), sqlquote.String(string(cfgbytes)))
 	return []string{sql}, nil
-}
-
-// RenameInitSQL renames the table and its alias-qualified columns in stmts.
-func (Hooks) RenameInitSQL(stmts []string, r compileplugin.InitSQLRename) ([]string, error) {
-	return compileplugin.RenameInitSQL(stmts, r, nil)
 }

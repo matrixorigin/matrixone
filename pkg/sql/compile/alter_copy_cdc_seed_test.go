@@ -20,7 +20,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -101,10 +100,10 @@ func TestAlterCopyCdcSeed(t *testing.T) {
 	})
 }
 
-// A rename changes only the names in a pending job's InitSQL: a COPY ALTER rebuild stays a
-// rebuild, an IVF restore stays a restore, a restore without a rebuild keeps its InitSQL,
-// and an IVF CREATE INDEX build keeps its build with the renamed table and column.
-func TestReseedRenamedPendingInitSQL(t *testing.T) {
+// An ALTER that renames the table or its columns changes the vars of a pending job's
+// InitSQL template; the statements stay as they are, and other ALTERs and InitSQLs that
+// are not templates are unchanged.
+func TestRenamePendingInitSQL(t *testing.T) {
 	oldExec := iscp.ExecWithResult
 	t.Cleanup(func() { iscp.ExecWithResult = oldExec })
 	proc := testutil.NewProcess(t)
@@ -117,10 +116,10 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		require.NoError(t, err)
 		return encoded
 	}
-	var index, pendingSQL string
+	var pendingSQL string
 	pendingJob := func() executor.Result {
 		spec, err := iscp.MarshalJobSpec(&iscp.JobSpec{ConsumerInfo: iscp.ConsumerInfo{
-			IndexName: index, InitSQL: base64.StdEncoding.EncodeToString([]byte(pendingSQL)),
+			IndexName: "ix", InitSQL: base64.StdEncoding.EncodeToString([]byte(pendingSQL)),
 		}})
 		require.NoError(t, err)
 		status, err := iscp.MarshalJobStatus(&iscp.JobStatus{Stage: iscp.JobStage_Init})
@@ -129,7 +128,7 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 			types.T_varchar.ToType(), types.T_uint64.ToType(), types.T_json.ToType(), types.T_json.ToType(),
 		}, proc.Mp())
 		rows.NewBatchWithRowCount(1)
-		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_" + index}))
+		require.NoError(t, executor.AppendStringRows(rows, 0, []string{"index_ix"}))
 		require.NoError(t, executor.AppendFixedRows(rows, 1, []uint64{1}))
 		require.NoError(t, executor.AppendBytesRows(rows, 2, [][]byte{encodeJSON(spec)}))
 		require.NoError(t, executor.AppendBytesRows(rows, 3, [][]byte{encodeJSON(status)}))
@@ -143,44 +142,36 @@ func TestReseedRenamedPendingInitSQL(t *testing.T) {
 		}
 		return executor.Result{}, nil
 	}
-	ft := catalog.MoIndexFullText2Algo.ToString()
-	ivf := catalog.MoIndexIvfFlatAlgo.ToString()
-	def := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{
-		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Metadata},
-		{IndexName: "ft", IndexAlgo: ft, IndexAlgoTableType: catalog.FullText2Index_TblType_Storage},
-		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Metadata},
-		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Centroids},
-		{IndexName: "ivf", IndexAlgo: ivf, IndexAlgoTableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
-	}}
+	template := func(table, part string) string {
+		tmpl := compileplugin.NewInitSQLTemplate("db", table, "ix")
+		tmpl.SetColumn("pk", "id")
+		tmpl.SetColumn("part", part)
+		tmpl.SQL = []string{"SELECT {{ident .columns.part}} FROM {{qident .db .table}}"}
+		payload, err := tmpl.Encode()
+		require.NoError(t, err)
+		return payload
+	}
 	renameTable := api.NewRenameTableReq(1, 2, "t", "t_new")
 	renameCol := api.NewRenameColumnReq(1, 2, "v", "v2", 1)
-	ivfBuild := func(cfg string) string {
-		return "SELECT * FROM ivf_create('{\"lists\":\"1\"}', '" + cfg + "') AS f;"
-	}
 	for _, tc := range []struct {
-		name, index, pending string
-		reqs                 []*api.AlterTableReq
-		initSQL              string
+		name, pending string
+		reqs          []*api.AlterTableReq
+		initSQL       string
 	}{
-		{name: "copy alter rebuild, rename table", index: "ft", reqs: []*api.AlterTableReq{renameTable},
-			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC",
-			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "copy alter rebuild, rename column", index: "ft", reqs: []*api.AlterTableReq{renameCol},
-			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
-		{name: "ivf restore, rename table", index: "ivf", reqs: []*api.AlterTableReq{renameTable},
-			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ivf` ivfflat FORCE_SYNC",
-			initSQL: "ALTER TABLE `db`.`t_new` ALTER REINDEX `ivf` ivfflat FORCE_SYNC"},
-		{name: "restore without rebuild, rename table", index: "ft", reqs: []*api.AlterTableReq{renameTable}, pending: "SELECT 1"},
-		{name: "ivf create, rename table and column", index: "ivf", reqs: []*api.AlterTableReq{renameCol, renameTable},
-			pending: ivfBuild(`{"db":"db","src":"t","pkey":"src.id","part":"v"}`),
-			initSQL: ivfBuild(`{"db":"db","part":"v2","pkey":"src.id","src":"t_new"}`)},
-		{name: "no rename", index: "ft", reqs: []*api.AlterTableReq{api.NewRemoveColumnReq(1, 2, 1, 1)},
-			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ft` FULLTEXT2 FORCE_SYNC"},
+		{name: "rename table", reqs: []*api.AlterTableReq{renameTable},
+			pending: template("t", "v"), initSQL: template("t_new", "v")},
+		{name: "rename column", reqs: []*api.AlterTableReq{renameCol},
+			pending: template("t", "v"), initSQL: template("t", "v2")},
+		{name: "rename column and table", reqs: []*api.AlterTableReq{renameCol, renameTable},
+			pending: template("t", "v"), initSQL: template("t_new", "v2")},
+		{name: "not a template", reqs: []*api.AlterTableReq{renameTable},
+			pending: "ALTER TABLE `db`.`t` ALTER REINDEX `ix` FULLTEXT2 FORCE_SYNC"},
+		{name: "no rename", reqs: []*api.AlterTableReq{api.NewRemoveColumnReq(1, 2, 1, 1)},
+			pending: template("t", "v")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sqls, index, pendingSQL = nil, tc.index, tc.pending
-			err := (&Scope{}).reseedRenamedPendingInitSQL(c, tc.reqs, def.Indexes, "db", "t", 2)
-			require.NoError(t, err)
+			sqls, pendingSQL = nil, tc.pending
+			require.NoError(t, (&Scope{}).renamePendingInitSQL(c, tc.reqs, "db", "t", 2))
 			if tc.initSQL == "" {
 				require.LessOrEqual(t, len(sqls), 1)
 				return

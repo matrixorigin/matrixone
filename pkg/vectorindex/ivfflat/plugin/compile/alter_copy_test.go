@@ -77,7 +77,11 @@ func TestAlterCopyInitSQL(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "SELECT 1 FROM `db`.`__mo_index_centroids` LIMIT 1", ctx.query)
 			require.Equal(t, tc.startFromNow, startFromNow)
-			require.Equal(t, tc.initSQL, initSQL)
+			if tc.initSQL == "" {
+				require.Empty(t, initSQL)
+			} else {
+				require.Equal(t, tc.initSQL, renderedInitSQL(t, initSQL))
+			}
 		})
 	}
 
