@@ -37,6 +37,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
@@ -225,6 +226,31 @@ func initRelAndReader(
 	return nil
 }
 
+// SourceSnapshot selects the catalog owner and snapshot of the clone source.
+func (tc *TableCloneCtx) SourceSnapshot(proc *process.Process) (context.Context, client.TxnOperator) {
+	// A historical source belongs to this clone, even when a later
+	// preparation in the same statement uses the current transaction.
+	txnOp := proc.GetTxnOperator()
+	ctx := proc.Ctx
+	if tc.SrcObjDef.PubInfo != nil {
+		// the src table is a publication
+		ctx = defines.AttachAccountId(ctx, uint32(tc.SrcObjDef.PubInfo.TenantId))
+
+	} else if tc.ScanSnapshot != nil {
+		if tc.ScanSnapshot.Tenant != nil {
+			// the source data may be coming from a different account.
+			ctx = defines.AttachAccountId(ctx, tc.ScanSnapshot.Tenant.TenantID)
+		}
+
+		// without setting this scan ts, we could read the newly created table !!!
+		if tc.ScanSnapshot.TS != nil {
+			txnOp = txnOp.CloneSnapshotOp(*tc.ScanSnapshot.TS)
+		}
+	}
+
+	return ctx, txnOp
+}
+
 func (tc *TableClone) Prepare(proc *process.Process) error {
 	if tc.OpAnalyzer == nil {
 		tc.OpAnalyzer = process.NewAnalyzer(
@@ -255,25 +281,8 @@ func (tc *TableClone) Prepare(proc *process.Process) error {
 		dstDB engine.Database
 	)
 
-	// A historical source belongs to this clone, even when a later
-	// preparation in the same statement uses the current transaction.
-	txnOp := proc.GetTxnOperator()
-	tc.Ctx.SrcCtx = proc.Ctx
-	if tc.Ctx.SrcObjDef.PubInfo != nil {
-		// the src table is a publication
-		tc.Ctx.SrcCtx = defines.AttachAccountId(tc.Ctx.SrcCtx, uint32(tc.Ctx.SrcObjDef.PubInfo.TenantId))
-
-	} else if tc.Ctx.ScanSnapshot != nil {
-		if tc.Ctx.ScanSnapshot.Tenant != nil {
-			// the source data may be coming from a different account.
-			tc.Ctx.SrcCtx = defines.AttachAccountId(tc.Ctx.SrcCtx, tc.Ctx.ScanSnapshot.Tenant.TenantID)
-		}
-
-		// without setting this scan ts, we could read the newly created table !!!
-		if tc.Ctx.ScanSnapshot.TS != nil {
-			txnOp = txnOp.CloneSnapshotOp(*tc.Ctx.ScanSnapshot.TS)
-		}
-	}
+	sourceCtx, txnOp := tc.Ctx.SourceSnapshot(proc)
+	tc.Ctx.SrcCtx = sourceCtx
 
 	if srcDB, err = tc.Ctx.Eng.Database(
 		tc.Ctx.SrcCtx, tc.Ctx.SrcTblDef.DbName, txnOp,

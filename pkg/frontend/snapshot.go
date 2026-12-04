@@ -937,9 +937,6 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		return stats, err
 	}
 	defer func() {
-		if err == nil {
-			err = publishRestoredBranchHistory(ctx, bh)
-		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	// Whole-catalog restore can replace the lineage-owner catalogs. Cross the
@@ -2308,6 +2305,11 @@ func recreateTable(
 		return
 	}
 
+	ctx, err = restoreTableBranchOrigin(ctx, bh, curAccountId, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
+
 	if curAccountId == toAccountId {
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
@@ -2329,9 +2331,6 @@ func recreateTable(
 			return
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
-	}
-	if err = recordRestoredBranchHistory(ctx, bh, curAccountId, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
-		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }

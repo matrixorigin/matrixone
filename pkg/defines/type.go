@@ -303,9 +303,19 @@ type EngineKey struct{}
 // TableIdentity is the catalog identity inherited by a physical replacement of a table.
 // LogicalID is nonzero for an existing table. OwnerRoleID may be zero.
 type TableIdentity struct {
-	LogicalID   uint64
-	OwnerRoleID uint32
+	LogicalID    uint64
+	OwnerRoleID  uint32
+	BranchOrigin TableBranchOrigin
 }
+
+// TableBranchOrigin carries restore provenance into a table's CREATE.
+type TableBranchOrigin struct {
+	Restored      bool
+	LogicalRootID uint64
+}
+
+type TableBranchOriginKey struct{}
+type DataBranchCloneKey struct{}
 
 // SqlKey use SqlKey{} to get string value from Context
 type SqlKey struct{}

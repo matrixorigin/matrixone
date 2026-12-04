@@ -68,30 +68,35 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 			checks[i] = proto.Clone(check).(*plan.CheckDef)
 		}
 	}
+	var origin *BranchRestoreOrigin
+	if info.BranchRestoreOrigin != nil {
+		origin = proto.Clone(info.BranchRestoreOrigin).(*BranchRestoreOrigin)
+	}
 	return &SchemaExtra{
-		NextColSeqnum:     info.NextColSeqnum,
-		DroppedAttrs:      append([]string{}, info.DroppedAttrs...),
-		ColumnChanged:     info.ColumnChanged,
-		OldName:           info.OldName,
-		MinOsizeQuailifed: info.MinOsizeQuailifed,
-		MaxObjOnerun:      info.MaxObjOnerun,
-		MaxOsizeMergedObj: info.MaxOsizeMergedObj,
-		Hints:             append([]MergeHint{}, info.Hints...),
-		MinCnMergeSize:    info.MinCnMergeSize,
-		BlockMaxRows:      info.BlockMaxRows,
-		ObjectMaxBlocks:   info.ObjectMaxBlocks,
-		FeatureFlag:       info.FeatureFlag,
-		IndexTables:       append([]uint64{}, info.IndexTables...),
-		ParentTableID:     info.ParentTableID,
-		FromPublication:   info.FromPublication,
-		AutoIncrOffset:    info.AutoIncrOffset,
-		AutoIncrEpoch:     info.AutoIncrEpoch,
-		AutoIdCache:       info.AutoIdCache,
-		DefaultCharset:    info.DefaultCharset,
-		CollationVersion:  info.CollationVersion,
-		KeyFormat:         info.KeyFormat,
-		XXX_unrecognized:  append([]byte(nil), info.XXX_unrecognized...),
-		Checks:            checks,
+		BranchRestoreOrigin: origin,
+		NextColSeqnum:       info.NextColSeqnum,
+		DroppedAttrs:        append([]string{}, info.DroppedAttrs...),
+		ColumnChanged:       info.ColumnChanged,
+		OldName:             info.OldName,
+		MinOsizeQuailifed:   info.MinOsizeQuailifed,
+		MaxObjOnerun:        info.MaxObjOnerun,
+		MaxOsizeMergedObj:   info.MaxOsizeMergedObj,
+		Hints:               append([]MergeHint{}, info.Hints...),
+		MinCnMergeSize:      info.MinCnMergeSize,
+		BlockMaxRows:        info.BlockMaxRows,
+		ObjectMaxBlocks:     info.ObjectMaxBlocks,
+		FeatureFlag:         info.FeatureFlag,
+		IndexTables:         append([]uint64{}, info.IndexTables...),
+		ParentTableID:       info.ParentTableID,
+		FromPublication:     info.FromPublication,
+		AutoIncrOffset:      info.AutoIncrOffset,
+		AutoIncrEpoch:       info.AutoIncrEpoch,
+		AutoIdCache:         info.AutoIdCache,
+		DefaultCharset:      info.DefaultCharset,
+		CollationVersion:    info.CollationVersion,
+		KeyFormat:           info.KeyFormat,
+		XXX_unrecognized:    append([]byte(nil), info.XXX_unrecognized...),
+		Checks:              checks,
 	}
 }
 

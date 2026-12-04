@@ -358,30 +358,48 @@ func openPickForkRoot(
 		}
 		return nil, branchIdentity{}, nil
 	}
+	var rel engine.Relation
+	var owner branchIdentity
+	at, err := lookupPickForkParent(sysCtx, ses, childID, snapshot, forkSnapshot, func(at types.TS) (bool, error) {
+		var err error
+		rel, owner, err = openAt(at)
+		return rel != nil, err
+	})
+	return rel, owner, at, err
+}
+
+// lookupPickForkParent tries the catalog views in which a logical fork's
+// parent can still be visible. A parent created in the same transaction as
+// its child first appears at the child's catalog commit.
+func lookupPickForkParent(ctx context.Context, ses FeSession, childID uint64, snapshot, forkSnapshot types.TS,
+	lookup func(types.TS) (bool, error),
+) (types.TS, error) {
 	for _, at := range []types.TS{snapshot, forkSnapshot} {
 		if at.IsEmpty() {
 			continue
 		}
-		rel, owner, err := openAt(at)
-		if rel != nil || err != nil {
-			return rel, owner, at, err
+		if ok, err := lookup(at); ok || err != nil {
+			return at, err
 		}
 	}
-	if !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
-		// A same-transaction parent is first visible at the child's
-		// creation commit, after the recorded fork snapshot.
+	if ses != nil && !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
 		created, err := getTableCreationCommitTSByCollectChanges(
-			sysCtx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
+			ctx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
 		)
 		if err != nil {
-			return nil, branchIdentity{}, types.TS{}, err
+			// Collected catalog history can expire. Let protected PICK
+			// fail closed if the original root cannot be established.
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
+				return types.TS{}, nil
+			}
+			return types.TS{}, err
 		}
-		rel, owner, err := openAt(created)
-		if rel != nil || err != nil {
-			return rel, owner, created, err
+		if !created.IsEmpty() {
+			_, err = lookup(created)
+			return created, err
 		}
 	}
-	return nil, branchIdentity{}, types.TS{}, moerr.NewInternalErrorNoCtxf("cannot find catalog owner for PICK root table %d", tableID)
+	return types.TS{}, nil
 }
 
 // loadBranchDAGWithBH reads mo_branch_metadata under the sys account and

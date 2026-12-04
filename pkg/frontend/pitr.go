@@ -1011,9 +1011,6 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		return stats, err
 	}
 	defer func() {
-		if err == nil {
-			err = publishRestoredBranchHistory(ctx, bh)
-		}
 		err = finishTxnAndRetireMongoDBAccounts(ctx, bh, ses.GetService(), retiredMongoDBAccountIDs, err)
 	}()
 	if err = lockRestoreLineageOwnerLifecycle(ctx, bh, stmt.Level); err != nil {
@@ -1745,6 +1742,15 @@ func reCreateTableWithPitr(
 		return
 	}
 
+	accountID, accountErr := defines.GetAccountId(ctx)
+	if accountErr != nil {
+		return accountErr
+	}
+	ctx, err = restoreTableBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName)
+	if err != nil {
+		return err
+	}
+
 	// insert data
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
 	beginTime := time.Now()
@@ -1754,13 +1760,6 @@ func reCreateTableWithPitr(
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
-	accountID, err := defines.GetAccountId(ctx)
-	if err != nil {
-		return err
-	}
-	if err = recordRestoredBranchHistory(ctx, bh, accountID, accountID, tblInfo.dbName, tblInfo.tblName); err != nil {
-		return err
-	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 

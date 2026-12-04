@@ -83,3 +83,58 @@ drop snapshot pick_restore_lo;
 drop snapshot pick_restore_state;
 drop database pick_restored;
 drop database pick_independent;
+
+-- @testcase: Restore a surviving fork whose root was dropped, then rebuild it as an ordinary table
+create database pick_lost_root;
+use pick_lost_root;
+begin;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+data branch create table dst from root;
+delete from dst where k=2;
+commit;
+drop table root;
+create snapshot pick_lost_state for database pick_lost_root;
+drop database pick_lost_root;
+restore database pick_lost_root {snapshot=pick_lost_state};
+drop snapshot pick_lost_state;
+use pick_lost_root;
+select k,v from dst order by k;
+alter table src drop column v, add column v int default 17, algorithm=copy;
+alter table src modify column v int, algorithm=copy;
+select k,v from src order by k;
+select count(*) as retained from mo_catalog.mo_snapshots where kind='branch' and database_name='pick_lost_root' and table_name='src';
+data branch create table child from src;
+create table independent_fail(k int primary key,v int);
+create table independent_skip(k int primary key,v int);
+create snapshot pick_lost_lo for account sys;
+update src set v=52 where k=2;
+insert into src values(3,80);
+update child set v=62 where k=2;
+create snapshot pick_lost_hi for account sys;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi;
+select k,v from dst order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict fail;
+select k,v from dst order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from dst order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick child into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from dst order by k;
+data branch pick src into independent_fail between snapshot pick_lost_lo and pick_lost_hi;
+select k,v from independent_fail order by k;
+data branch pick src into independent_skip between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from independent_skip order by k;
+truncate table dst;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from dst order by k;
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict accept;
+select k,v from dst order by k;
+drop snapshot pick_lost_hi;
+drop snapshot pick_lost_lo;
+drop database pick_lost_root;

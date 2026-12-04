@@ -29,7 +29,6 @@ type dagNode struct {
 	TableID  uint64
 	CloneTS  int64
 	ParentID uint64
-	Level    string
 	// LineageOnly marks physical rebuilds (COPY ALTER and TRUNCATE)
 	// that preserve one logical branch rather than creating a new fork.
 	LineageOnly bool
@@ -68,7 +67,6 @@ func NewDAG(rows []DataBranchMetadata) *DataBranchDAG {
 
 		node1.CloneTS = row.CloneTS
 		node1.ParentID = row.PTableID
-		node1.Level = row.Level
 		node1.LineageOnly = row.LineageOnly
 		node1.ClearsRows = row.ClearsRows
 
@@ -166,20 +164,6 @@ func (d *DataBranchDAG) RebuildChain(tableID uint64) []uint64 {
 		}
 	}
 	return ids
-}
-
-// RestoreOrigin reports the provenance at the current root. A restore
-// record carries no parent edge, so it never becomes a common ancestor of
-// tables whose shared history is unavailable.
-func (d *DataBranchDAG) RestoreOrigin(tableID uint64) (uint64, bool) {
-	node := d.nodes[tableID]
-	if node == nil {
-		return 0, false
-	}
-	for node.Parent != nil {
-		node = node.Parent
-	}
-	return restoreLineageOrigin(node.Level)
 }
 
 func (d *DataBranchDAG) HasParent(tableID uint64) bool {

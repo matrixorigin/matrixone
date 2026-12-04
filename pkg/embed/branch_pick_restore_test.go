@@ -95,3 +95,82 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
 	})
 }
+
+func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+		run := func(statements ...string) {
+			t.Helper()
+			for _, statement := range statements {
+				_, err := conn.ExecContext(t.Context(), statement)
+				require.NoError(t, err, statement)
+			}
+		}
+		rows := func(table, want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(t.Context(),
+				"select coalesce(group_concat(concat_ws(':',k,v) order by k),'') from "+table).Scan(&got))
+			require.Equal(t, want, got, table)
+		}
+		run("create database pick_lost_root", "use pick_lost_root",
+			"begin",
+			"create table root(k int primary key,v int)",
+			"insert into root values(1,10),(2,20)",
+			"data branch create table src from root",
+			"data branch create table dst from root",
+			"delete from dst where k=2",
+			"commit",
+			"drop table root",
+			"create snapshot pick_lost_state for database pick_lost_root",
+			"drop database pick_lost_root",
+			"restore database pick_lost_root {snapshot=pick_lost_state}",
+			"drop snapshot pick_lost_state",
+			"use pick_lost_root")
+		rows("dst", "1:10")
+		run("alter table src drop column v, add column v int default 17, algorithm=copy",
+			"alter table src modify column v int, algorithm=copy")
+		rows("src", "1:17,2:17")
+		var retained uint64
+		require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from mo_catalog.mo_snapshots "+
+			"where kind='branch' and database_name='pick_lost_root' and table_name='src'").Scan(&retained))
+		require.Zero(t, retained)
+
+		run("data branch create table child from src",
+			"create table independent_fail(k int primary key,v int)",
+			"create table independent_skip(k int primary key,v int)",
+			"create snapshot pick_lost_lo for account sys",
+			"update src set v=52 where k=2",
+			"insert into src values(3,80)",
+			"update child set v=62 where k=2",
+			"create snapshot pick_lost_hi for account sys")
+		const window = " between snapshot pick_lost_lo and pick_lost_hi"
+		for _, tc := range []struct{ source, mode string }{
+			{"src", ""},
+			{"src", " when conflict fail"},
+			{"src", " when conflict skip"},
+			{"child", " when conflict skip"},
+		} {
+			_, err := conn.ExecContext(t.Context(), "data branch pick "+tc.source+" into dst"+window+tc.mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+			rows("dst", "1:10")
+		}
+		run("data branch pick src into independent_fail"+window,
+			"data branch pick src into independent_skip"+window+" when conflict skip")
+		rows("independent_fail", "2:52,3:80")
+		rows("independent_skip", "2:52,3:80")
+		run("truncate table dst")
+		_, err = conn.ExecContext(t.Context(), "data branch pick src into dst"+window+" when conflict skip")
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		rows("dst", "")
+		run("data branch pick src into dst" + window + " when conflict accept")
+		rows("dst", "2:52,3:80")
+		run("drop snapshot pick_lost_hi", "drop snapshot pick_lost_lo", "drop database pick_lost_root")
+	})
+}

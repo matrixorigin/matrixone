@@ -2002,6 +2002,14 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 		return err
 	}
 
+	origin, _ := c.proc.Ctx.Value(defines.TableBranchOriginKey{}).(defines.TableBranchOrigin)
+	if c.replacementTable.LogicalID != 0 {
+		origin = c.replacementTable.BranchOrigin
+	}
+	if origin.Restored {
+		extra.BranchRestoreOrigin = &api.BranchRestoreOrigin{LogicalRootId: origin.LogicalRootID}
+	}
+
 	if c.adjustTableExtraFunc != nil {
 		if err := c.adjustTableExtraFunc(extra); err != nil {
 			return err
@@ -5475,6 +5483,18 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 		err = func() error {
 			defer func() { c.proc.Ctx = originalCtx }()
+			isDataBranch, _ := originalCtx.Value(defines.DataBranchCloneKey{}).(bool)
+			if isDataBranch && clone != nil {
+				sourceCtx, txn := clone.SourceSnapshot(c.proc)
+				_, _, rel, err := c.e.GetRelationById(sourceCtx, txn, clone.SrcTblDef.TblId)
+				if err != nil {
+					return err
+				}
+				if origin := rel.GetExtraInfo().GetBranchRestoreOrigin(); origin != nil {
+					c.proc.Ctx = context.WithValue(c.proc.Ctx, defines.TableBranchOriginKey{},
+						defines.TableBranchOrigin{Restored: true, LogicalRootID: origin.LogicalRootId})
+				}
+			}
 			defer gotrace.StartRegion(c.proc.Ctx, "clone create table").End()
 			return s.createTable(c, func() { created = true }, clone)
 		}()

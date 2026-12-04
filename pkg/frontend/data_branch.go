@@ -41,6 +41,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -773,6 +774,7 @@ func installDataBranchCloneContext(
 	previous := execCtx.reqCtx
 	derived := context.WithValue(previous, tree.CloneLevelCtxKey{}, level)
 	derived = context.WithValue(derived, dataBranchCloneLockCtxKey{}, true)
+	derived = context.WithValue(derived, defines.DataBranchCloneKey{}, true)
 	if databaseType != "" {
 		derived = context.WithValue(derived, defines.DatTypKey{}, databaseType)
 	}
@@ -3902,7 +3904,7 @@ func readOriginalTableCatalogCommitTS(
 		return types.TS{}, err
 	}
 	created, err = getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, rel, tableID, snapshot, lower, false, true)
-	if err == nil || ctx.Err() != nil {
+	if !created.IsEmpty() || ctx.Err() != nil {
 		return created, err
 	}
 	// A table rename changes the compound catalog key. If the original row
@@ -3916,7 +3918,7 @@ func readOriginalTableCatalogCommitTS(
 // history from BuildTS(0,1).
 func getTableCreationCommitTSByCollectChanges(
 	ctx context.Context,
-	ses *Session,
+	ses FeSession,
 	accountID uint32,
 	targetRel engine.Relation,
 	tableID uint64,
@@ -3927,7 +3929,7 @@ func getTableCreationCommitTSByCollectChanges(
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
-	mp := ses.proc.Mp()
+	mp := ses.GetMemPool()
 	start := time.Now()
 	var (
 		found             bool
@@ -4037,7 +4039,7 @@ func getTableCreationCommitTSByCollectChanges(
 		data.Clean(mp)
 	}
 
-	if found {
+	if found || requireOriginal {
 		return result, nil
 	}
 	return types.TS{}, moerr.NewInternalErrorNoCtxf(
@@ -4219,13 +4221,12 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
-	var sourceOrigin, targetOrigin uint64
-	var sourceRestored, targetRestored bool
+	var sourceOrigin, targetOrigin *api.BranchRestoreOrigin
 	if boundedPick && protectConflictMode && tarTableID != baseTableID {
-		sourceOrigin, sourceRestored = dag.RestoreOrigin(tarLineageID)
-		targetOrigin, targetRestored = dag.RestoreOrigin(baseLineageID)
+		sourceOrigin = tblStuff.tarRel.GetExtraInfo().GetBranchRestoreOrigin()
+		targetOrigin = tblStuff.baseRel.GetExtraInfo().GetBranchRestoreOrigin()
 	}
-	protectRestoredPick := sourceRestored || targetRestored
+	protectRestoredPick := sourceOrigin != nil || targetOrigin != nil
 	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, []bool, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {
@@ -4277,7 +4278,7 @@ func decideLCABranchTSFromBranchDAG(
 		source, target := tblStuff.endpointIdentities(ctx, ses)
 		src := pickRestoreSide{source, tblStuff.tarRel, branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS}
 		dst := pickRestoreSide{target, tblStuff.baseRel, branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS}
-		err = checkRestoredPickHistory(ctx, ses, bh, dag, src, dst, sourceOrigin, targetOrigin, sourceRestored, targetRestored)
+		err = checkRestoredPickHistory(ctx, ses, bh, dag, src, dst, sourceOrigin, targetOrigin)
 	}
 	return
 }
@@ -4395,7 +4396,6 @@ func constructBranchDAGWithLock(
 				CloneTS:      cloneTS[i],
 				PTableID:     pTblIds[i],
 				TableDeleted: tableDeleted[i],
-				Level:        levels[i],
 				LineageOnly:  databranchutils.IsRebuildLineageLevel(levels[i]),
 				ClearsRows:   databranchutils.IsTruncateLineageLevel(levels[i]),
 			})

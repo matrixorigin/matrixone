@@ -380,6 +380,13 @@ message SchemaExtra {
     // Zero retains legacy physical keys and text semantics.
     uint32 key_format = 21;
     uint32 collation_version = 22;
+    // Present on a restored branch family and its subsequent branch clones.
+    BranchRestoreOrigin branch_restore_origin = 23;
+}
+
+message BranchRestoreOrigin {
+    // Zero means that the former root could not be established.
+    uint64 logical_root_id = 1;
 }
 
 // Int64Map mainly used in unit test

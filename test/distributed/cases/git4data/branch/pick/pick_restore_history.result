@@ -121,3 +121,86 @@ drop snapshot pick_restore_lo;
 drop snapshot pick_restore_state;
 drop database pick_restored;
 drop database pick_independent;
+create database pick_lost_root;
+use pick_lost_root;
+begin;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+data branch create table src from root;
+data branch create table dst from root;
+delete from dst where k=2;
+commit;
+drop table root;
+create snapshot pick_lost_state for database pick_lost_root;
+drop database pick_lost_root;
+restore database pick_lost_root {snapshot=pick_lost_state};
+drop snapshot pick_lost_state;
+use pick_lost_root;
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+alter table src drop column v, add column v int default 17, algorithm=copy;
+alter table src modify column v int, algorithm=copy;
+select k,v from src order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  17  𝄀
+2  ¦  17
+select count(*) as retained from mo_catalog.mo_snapshots where kind='branch' and database_name='pick_lost_root' and table_name='src';
+➤ retained[5,64,0]  𝄀
+0
+data branch create table child from src;
+create table independent_fail(k int primary key,v int);
+create table independent_skip(k int primary key,v int);
+create snapshot pick_lost_lo for account sys;
+update src set v=52 where k=2;
+insert into src values(3,80);
+update child set v=62 where k=2;
+create snapshot pick_lost_hi for account sys;
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict fail;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+data branch pick child into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+data branch pick src into independent_fail between snapshot pick_lost_lo and pick_lost_hi;
+select k,v from independent_fail order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  52  𝄀
+3  ¦  80
+data branch pick src into independent_skip between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from independent_skip order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  52  𝄀
+3  ¦  80
+truncate table dst;
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+-- @regex("branch history unavailable after restore", true)
+not supported: DATA BRANCH PICK with FAIL or SKIP requires branch history unavailable after restore
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict accept;
+select k,v from dst order by k;
+➤ k[4,32,0]  ¦  v[4,32,0]  𝄀
+2  ¦  52  𝄀
+3  ¦  80
+drop snapshot pick_lost_hi;
+drop snapshot pick_lost_lo;
+drop database pick_lost_root;
