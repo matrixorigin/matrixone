@@ -129,6 +129,60 @@ func TestCheckIndexFilterRejectsSignedZeroFloatColumns(t *testing.T) {
 	require.NotNil(t, col)
 }
 
+func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	table := mock.ctxt.tables["single_idx_t"]
+	index := table.Indexes[0]
+	index.Unique = true
+	index.IndexName = "uk_val"
+
+	var arms []string
+	for _, upper := range []int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000} {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
+	queryPlan, err := runOneStmt(mock, t, sql)
+	require.NoError(t, err)
+	indexScan := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, indexScan, "the ten narrow ranges must drive the unique index")
+	require.Equal(t, "uk_val", indexScan.IndexScanInfo.IndexName)
+	require.Len(t, indexScan.FilterList, 1)
+	require.Equal(t, "or", indexScan.FilterList[0].GetF().Func.ObjName)
+	var countRanges func(*planpb.Expr) int
+	countRanges = func(expr *planpb.Expr) int {
+		fn := expr.GetF()
+		require.NotNil(t, fn)
+		if fn.Func.ObjName == "in_range" {
+			return 1
+		}
+		require.Equal(t, "or", fn.Func.ObjName)
+		count := 0
+		for _, arm := range fn.Args {
+			count += countRanges(arm)
+		}
+		return count
+	}
+	require.Equal(t, 10, countRanges(indexScan.FilterList[0]))
+	var originalResidual bool
+	for _, node := range queryPlan.GetQuery().Nodes {
+		if node.NodeType != planpb.Node_TABLE_SCAN || node.IndexScanInfo.IsIndexScan || node.TableDef == nil || node.TableDef.Name != "single_idx_t" {
+			continue
+		}
+		require.Len(t, node.FilterList, 1, "index candidates must not become executable base filters")
+		fn := node.FilterList[0].GetF()
+		originalResidual = fn != nil && fn.Func.ObjName == "or" && len(fn.Args) > 0 &&
+			fn.Args[0].GetF() != nil && fn.Args[0].GetF().Func.ObjName == "and"
+	}
+	require.True(t, originalResidual, "the original SQL comparisons must remain exact residuals")
+
+	mixedPlan, err := runOneStmt(mock, t,
+		"select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
+	require.NoError(t, err)
+	require.Empty(t, findFirstIndexScanName(mixedPlan),
+		"an OR arm on a different column cannot be served by the val index")
+}
+
 func TestIndexHintNonExecutingConsumers(t *testing.T) {
 	for _, prefix := range []string{"explain ", "create view v as ", "create table ctas as "} {
 		t.Run(prefix, func(t *testing.T) {
