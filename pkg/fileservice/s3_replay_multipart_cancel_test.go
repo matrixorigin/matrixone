@@ -17,7 +17,6 @@ package fileservice
 import (
 	"bytes"
 	"context"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -36,7 +35,8 @@ func TestReplayWriteAWSMultipartCancelDoesNotCache(t *testing.T) {
 	state.blockUploadPart = release
 	state.uploadPartStarted = make(chan struct{})
 	fs := newReplayWriteTestFS(t)
-	fs.storage = &replaySmallPartsAWS{AwsSDKv2: newTestAWSClient(t, server)}
+	fs.server.raw = &replaySmallPartsAWS{AwsSDKv2: newTestAWSClient(t, server)}
+	smallWriteParts(t)
 	fs.parallelMode = ParallelForce
 
 	data := bytes.Repeat([]byte("abcdefgh"), int((minMultipartPartSize+(128<<10))/8))
@@ -58,6 +58,5 @@ func TestReplayWriteAWSMultipartCancelDoesNotCache(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("multipart cancellation did not return")
 	}
-	_, err := os.Stat(fs.diskCache.pathForFile("multipart-cancel"))
-	require.True(t, os.IsNotExist(err), "canceled upload must not publish a disk-cache entry")
+	require.Empty(t, fs.diskCache.objectFiles("multipart-cancel"), "canceled upload must not publish a disk-cache entry")
 }

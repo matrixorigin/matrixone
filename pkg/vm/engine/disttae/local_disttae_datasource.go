@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -68,7 +69,7 @@ func NewLocalDataSource(
 		}
 
 		source.rangeSlice = rangesSlice
-		source.rc.prefetchDisabled = rangesSlice.Len() < 4
+		source.rc.fewBlocks = rangesSlice.Len() < 4
 	} else {
 		source.rc.prefetchDisabled = true
 	}
@@ -123,8 +124,11 @@ type LocalDisttaeDataSource struct {
 
 	// runtime config
 	rc struct {
-		prefetchDisabled    bool
+		prefetchDisabled bool
+		// fewBlocks disables the whole-object prefetch of a scan of fewer than 4 blocks.
+		fewBlocks           bool
 		batchPrefetchCursor int
+		prefetch            readutil.ScanPrefetch
 		WorkspaceLocked     bool
 		//SkipPStateDeletes   bool
 	}
@@ -200,7 +204,8 @@ func (ls *LocalDisttaeDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
 	ls.nullsLead = len(orderby) > 0 && orderby[0] != nil && readutil.OrderHeadNullsLead(orderby[0].Flag)
 	// Ordered scans prune blocks after reading their zone maps. Prefetching the
 	// original block order can read whole objects that the scan will skip.
-	ls.rc.prefetchDisabled = ls.rangeSlice.Len() < 4 || (len(orderby) > 0 && ls.Limit == 0)
+	ls.rc.fewBlocks = ls.rangeSlice.Len() < 4
+	ls.rc.prefetchDisabled = len(orderby) > 0 && ls.Limit == 0
 }
 
 func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
@@ -463,6 +468,7 @@ func (ls *LocalDisttaeDataSource) sortBlockList() {
 }
 
 func (ls *LocalDisttaeDataSource) Close() {
+	ls.rc.prefetch.End()
 	ls.cachedBat = nil
 	ls.cachedSels.Free()
 	if ls.pStateRows.insIter != nil {
@@ -585,6 +591,9 @@ func (ls *LocalDisttaeDataSource) Next(
 			}
 
 			info = ls.rangeSlice.Get(ls.rangesCursor)
+			if !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+				ls.rc.prefetch.Reach(ctx, ls.fs, info, seqNums)
+			}
 			ls.rangesCursor++
 			state = engine.Persisted
 			return
@@ -1818,35 +1827,61 @@ func (i *reusableObjectStatsIter) next() (*objectio.ObjectStats, error) {
 }
 
 func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []uint16) {
-	if ls.rc.prefetchDisabled {
-		return
-	}
-	if ls.rc.batchPrefetchCursor >= ls.rangeSlice.Len() ||
-		ls.rangesCursor < ls.rc.batchPrefetchCursor {
-		return
-	}
-
-	batchSize := min(readutil.BatchPrefetchSize, ls.rangeSlice.Len()-ls.rangesCursor)
-
-	begin := ls.rangesCursor
-	end := ls.rangesCursor + batchSize
-
 	policy := fileservice.GetFileServicePolicy(ctx)
-	var preObj types.Objectid
-	for idx := begin; idx < end; idx++ {
-		blk := ls.rangeSlice.Get(idx)
-		if blk.BlockID.Object().EQ(&preObj) {
-			continue
-		}
+	columns := policy.Any(fileservice.ColumnPrefetch)
+	// An ordered scan prefetches no columns.
+	if ls.rc.prefetchDisabled || columns && len(ls.OrderBy) > 0 || ls.rc.fewBlocks && !columns {
+		return
+	}
+	n := ls.rangeSlice.Len()
+	// The prefetches stay at least half a window ahead of the scan.
+	if ls.rc.batchPrefetchCursor >= n ||
+		ls.rc.batchPrefetchCursor-ls.rangesCursor >= readutil.BatchPrefetchSize/2 {
+		return
+	}
 
-		preObj = *blk.BlockID.Object()
-		if ioutil.PrefetchSkipped(ctx, ls.fs, policy, blk) {
+	begin := max(ls.rc.batchPrefetchCursor, ls.rangesCursor)
+	end := min(ls.rangesCursor+readutil.BatchPrefetchSize, n)
+	now := time.Now()
+	pace := ls.rc.prefetch.Pace(now, ls.rangesCursor)
+
+	for idx := begin; idx < end; {
+		due := now.Add(time.Duration(float64(idx-ls.rangesCursor) / pace * float64(time.Second))).UnixNano()
+		blk := ls.rangeSlice.Get(idx)
+		obj := *blk.BlockID.Object()
+		first := idx
+		// The object's blocks past the window are its too: the next window does not
+		// prefetch it again.
+		idx++
+		for idx < n && ls.rangeSlice.Get(idx).BlockID.Object().EQ(&obj) {
+			idx++
+		}
+		end = max(end, idx)
+		var size int64
+		var blocks int
+		if ls.pState != nil {
+			if entry, ok := ls.pState.GetObject(*blk.MetaLocation().Name().Short()); ok {
+				size, blocks = int64(entry.ObjectStats.Size()), int(entry.ObjectStats.BlkCnt())
+			}
+		}
+		prefetcher, isPrefetcher := ls.fs.(fileservice.ObjectPrefetcher)
+		if policy.Any(fileservice.ColumnPrefetch) {
+			ls.rc.prefetch.PrefetchColumnsAhead(ctx, ls.fs, blk, seqNums, due)
+			continue
+		} else if ioutil.PrefetchSkipped(ctx, ls.fs, policy, blk) {
 			continue
 		}
 
 		// prefetch blk data
-		err := ioutil.Prefetch(
-			ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		var err error
+		if isPrefetcher && size > 0 {
+			err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
+				FilePath: blk.MetaLocation().Name().String(),
+				Size:     size, Due: due, Reads: idx - first, Blocks: blocks, Scan: ls.rc.prefetch.Scan(),
+			})
+		} else {
+			err = ioutil.PrefetchWithPolicy(ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation(), policy&fileservice.IndexFileObject)
+		}
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s, blk:%s",
 				err.Error(),
@@ -1854,7 +1889,7 @@ func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []u
 		}
 	}
 
-	ls.rc.batchPrefetchCursor = end
+	ls.rc.batchPrefetchCursor = max(end, begin)
 }
 
 func (ls *LocalDisttaeDataSource) batchApplyTombstoneObjects(

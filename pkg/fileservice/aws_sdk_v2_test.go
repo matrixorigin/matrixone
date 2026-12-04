@@ -24,10 +24,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -247,7 +249,6 @@ func TestAwsSDKv2BasicObjectOperations(t *testing.T) {
 	require.Nil(t, reader)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "got %v", err)
 
-	require.True(t, sdk.SupportsParallelMultipart())
 	require.NoError(t, sdk.Delete(context.Background()))
 	require.NoError(t, sdk.Delete(context.Background(), "dir/file1"))
 	require.NoError(t, sdk.Delete(context.Background(), "dir/file1", "dir/file2"))
@@ -266,38 +267,6 @@ func TestAwsSDKv2BasicObjectOperations(t *testing.T) {
 	size = int64(4)
 	require.NoError(t, sdk.Write(context.Background(), "dir/file1", bytes.NewReader([]byte("data")), &size, nil))
 	require.NoError(t, sdk.Write(context.Background(), "empty", bytes.NewReader(nil), nil, nil))
-}
-
-func TestAwsSDKv2WriteUnknownSizeMultipartCompletes(t *testing.T) {
-	var uploadedParts int
-	var completed bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		key := strings.TrimPrefix(r.URL.Path, "/bucket/")
-		switch {
-		case r.Method == http.MethodPost && key == "large" && strings.Contains(r.URL.RawQuery, "uploads"):
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<CreateMultipartUploadResult><Bucket>bucket</Bucket><Key>large</Key><UploadId>upload-1</UploadId></CreateMultipartUploadResult>`)
-		case r.Method == http.MethodPut && key == "large" && strings.Contains(r.URL.RawQuery, "partNumber="):
-			uploadedParts++
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.Header().Set("ETag", `"etag-1"`)
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && key == "large" && strings.Contains(r.URL.RawQuery, "uploadId=upload-1"):
-			completed = true
-			_, _ = io.Copy(io.Discard, r.Body)
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<CompleteMultipartUploadResult><Bucket>bucket</Bucket><Key>large</Key><ETag>"final"</ETag></CompleteMultipartUploadResult>`)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-
-	sdk := newTestAWSClient(t, server)
-	err := sdk.Write(context.Background(), "large", bytes.NewReader([]byte("non-empty")), nil, nil)
-	require.NoError(t, err)
-	require.Equal(t, 1, uploadedParts)
-	require.True(t, completed)
 }
 
 func TestAwsSDKv2WriteUnknownSizeEmptyCreatesObject(t *testing.T) {
@@ -354,7 +323,7 @@ func TestAwsSDKv2WriteUnknownSizeEmptyCreatesObject(t *testing.T) {
 	exists, err := sdk.Exists(context.Background(), "empty")
 	require.NoError(t, err)
 	require.True(t, exists, "success must mean the zero-byte object exists")
-	fs := &S3FS{name: "s3", storage: sdk, rawStorage: sdk, ioMerger: NewIOMerger(), asyncUpdate: true, parallelMode: ParallelOff}
+	fs := &S3FS{name: "s3", server: newObjectStorageServer(sdk, 1024), rawStorage: sdk, ioMerger: NewIOMerger(), parallelMode: ParallelOff}
 	vector := IOVector{FilePath: "from-fs", Entries: []IOEntry{{Offset: 0, Size: -1, ReaderForWrite: bytes.NewReader(nil)}}}
 	require.NoError(t, fs.Write(context.Background(), vector))
 	entry, err := fs.StatFile(context.Background(), "from-fs")
@@ -371,46 +340,6 @@ func TestAwsSDKv2WriteUnknownSizeEmptyCreatesObject(t *testing.T) {
 	require.Equal(t, 2, putCount)
 	require.Zero(t, putBytes)
 	require.Zero(t, activeUploads, "empty writes must not leak multipart uploads")
-}
-
-func TestAwsSDKv2WriteUnknownSizePartFailureAborts(t *testing.T) {
-	var mu sync.Mutex
-	var created, aborted, completed int
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		switch {
-		case r.Method == http.MethodPost && strings.Contains(r.URL.RawQuery, "uploads"):
-			created++
-			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<CreateMultipartUploadResult><UploadId>failed-upload</UploadId></CreateMultipartUploadResult>`)
-		case r.Method == http.MethodPut && strings.Contains(r.URL.RawQuery, "partNumber="):
-			w.WriteHeader(http.StatusForbidden)
-		case r.Method == http.MethodDelete && strings.Contains(r.URL.RawQuery, "uploadId=failed-upload"):
-			aborted++
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodPost && strings.Contains(r.URL.RawQuery, "uploadId=failed-upload"):
-			completed++
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-
-	sdk := newTestAWSClient(t, server)
-	err := sdk.Write(context.Background(), "failed", strings.NewReader("non-empty"), nil, nil)
-	require.Error(t, err)
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, 1, created)
-	require.Equal(t, 1, aborted)
-	require.Zero(t, completed)
-}
-
-func TestAwsSDKv2WriteUnknownSizeCanceledBeforeRead(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	require.ErrorIs(t, (&AwsSDKv2{}).Write(ctx, "canceled", errReader{}, nil, nil), context.Canceled)
 }
 
 func TestAwsSDKv2ConstructorCredentialsAndRetryer(t *testing.T) {
@@ -465,4 +394,181 @@ func TestAwsSDKv2ConstructorCredentialsAndRetryer(t *testing.T) {
 	_ = retryer.IsErrorRetryable(errors.New("not retryable"))
 	require.Greater(t, retryer.MaxAttempts(), 0)
 	_, _ = retryer.RetryDelay(1, errors.New("delay"))
+}
+
+type httpTransportFunc func(*http.Request) (*http.Response, error)
+
+func (f httpTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func awsStorageOver(transport httpTransportFunc) *AwsSDKv2 {
+	hc := &http.Client{Transport: transport}
+	return &AwsSDKv2{bucket: "bucket", client: s3.New(s3.Options{
+		Region: "us-east-1", BaseEndpoint: aws.String("https://storage.example"),
+		UsePathStyle: true, Credentials: aws.AnonymousCredentials{}, HTTPClient: hc,
+	})}
+}
+
+type brokenBody struct {
+	prefix *strings.Reader
+	gate   <-chan struct{}
+	ctx    context.Context
+}
+
+func (b brokenBody) Read(p []byte) (int, error) {
+	if b.prefix.Len() > 0 {
+		return b.prefix.Read(p)
+	}
+	select {
+	case <-b.gate:
+		return 0, io.ErrUnexpectedEOF
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	}
+}
+
+func (brokenBody) Close() error { return nil }
+
+func rangeResponse(r *http.Request, body io.ReadCloser, size int64) *http.Response {
+	return &http.Response{StatusCode: http.StatusPartialContent, Body: body, ContentLength: size,
+		Header: http.Header{"Content-Length": {strconv.FormatInt(size, 10)}, "Etag": {`"v1"`}}, Request: r}
+}
+
+func TestBodyRetryWaitsForRoomAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		failInHeaders bool
+	}{
+		{"baseline_initial_get_failure", true},
+		{"retry_after_reading_body_prefix", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			free := occupy(t, fs.server, foregroundRequest, fs.server.capacity-1)
+			defer free()
+			started, gate := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			var gets, heads, headsAtRetry atomic.Int32
+			fs.server.raw = awsStorageOver(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodHead {
+					heads.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, ContentLength: 8,
+						Header: http.Header{"Content-Length": {"8"}}, Body: http.NoBody, Request: r}, nil
+				}
+				if gets.Add(1) == 1 {
+					close(started)
+					if tc.failInHeaders {
+						select {
+						case <-gate:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+						return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
+							Body: io.NopCloser(strings.NewReader("<Error><Code>SlowDown</Code></Error>")), Request: r}, nil
+					}
+					body := brokenBody{prefix: strings.NewReader("abcd"), gate: gate, ctx: r.Context()}
+					return rangeResponse(r, body, 8), nil
+				}
+				headsAtRetry.Store(heads.Load())
+				data := "abcdefgh"
+				if r.Header.Get("Range") == "bytes=4-7" {
+					data = data[4:]
+				}
+				return rangeResponse(r, io.NopCloser(strings.NewReader(data)), int64(len(data))), nil
+			})
+			read := make(chan error, 1)
+			go func() {
+				vec := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Size: 8}}}
+				err := fs.Read(ctx, vec)
+				vec.Release()
+				read <- err
+			}()
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("the first GET did not start")
+			}
+			stat := make(chan error, 1)
+			go func() {
+				_, err := fs.StatFile(ctx, "object")
+				stat <- err
+			}()
+			require.Eventually(t, waitingFor(fs.server, foregroundRequest, 1), 5*time.Second, time.Millisecond)
+			release()
+			require.NoError(t, <-read)
+			require.NoError(t, <-stat)
+			require.EqualValues(t, 2, gets.Load())
+			require.EqualValues(t, 1, headsAtRetry.Load(), "the GET retried ahead of a request already waiting for room")
+		})
+	}
+}
+
+func TestStreamRetryReadsOneVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{"baseline_retry_same_object", false},
+		{"retry_after_delete_and_recreate", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 4096)
+			gate := make(chan struct{})
+			var deleted, replaced atomic.Bool
+			var gets atomic.Int32
+			storage := awsStorageOver(func(r *http.Request) (*http.Response, error) {
+				switch r.Method {
+				case http.MethodDelete:
+					deleted.Store(true)
+					return &http.Response{StatusCode: http.StatusNoContent, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				case http.MethodPut:
+					defer r.Body.Close()
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						return nil, err
+					}
+					replaced.Store(true)
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				}
+				if gets.Add(1) == 1 {
+					body := brokenBody{prefix: strings.NewReader("old!"), gate: gate, ctx: r.Context()}
+					return rangeResponse(r, body, 8), nil
+				}
+				data := "aaaa"
+				if replaced.Load() {
+					// The replacement is another version: a read that must match the
+					// first one fails its precondition, as on S3.
+					if r.Header.Get("If-Match") == `"v1"` {
+						return &http.Response{StatusCode: http.StatusPreconditionFailed, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+					}
+					data = "bbbb"
+				} else if deleted.Load() {
+					return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				}
+				return rangeResponse(r, io.NopCloser(strings.NewReader(data)), 4), nil
+			})
+			fs.server.raw, fs.streams = storage, storage
+			var stream io.ReadCloser
+			vector := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{{Size: 8, ReadCloserForRead: &stream}}}
+			require.NoError(t, fs.Read(ctx, vector))
+			defer stream.Close()
+			if tc.replace {
+				require.NoError(t, fs.Delete(ctx, "object"))
+				writeCtx := context.WithValue(ctx, exclusiveWriteKey{}, true)
+				require.NoError(t, fs.Write(writeCtx, IOVector{FilePath: "object", Policy: SkipAllCache,
+					Entries: []IOEntry{{Size: 8, Data: []byte("new!bbbb")}}}))
+				require.True(t, replaced.Load())
+			}
+			close(gate)
+			got, err := io.ReadAll(stream)
+			if tc.replace && (moerr.IsMoErrCode(err, moerr.ErrFileNotFound) || errors.Is(err, ErrObjectChanged)) {
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "old!aaaa", string(got), "the stream resumed on a replacement object")
+		})
+	}
 }

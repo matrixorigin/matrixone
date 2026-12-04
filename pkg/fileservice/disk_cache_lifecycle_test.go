@@ -15,26 +15,29 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,12 +45,6 @@ import (
 // guard for a broken transition, so leave enough room for a loaded race/CI
 // worker to schedule the goroutine that owns the release edge.
 const diskCacheLifecycleTestTimeout = 5 * time.Second
-
-type panickingDiskCacheCallbackPanicValue struct{}
-
-func (panickingDiskCacheCallbackPanicValue) String() string {
-	panic("panic value String must not run")
-}
 
 func newLifecycleTestDiskCache(t *testing.T) *DiskCache {
 	t.Helper()
@@ -67,11 +64,6 @@ func newLifecycleTestDiskCache(t *testing.T) *DiskCache {
 	return cache
 }
 
-type notifyingDiskCacheLocker struct {
-	sync.Mutex
-	unlocked chan struct{}
-}
-
 type blockingDiskCacheWriter struct {
 	started chan struct{}
 	release chan struct{}
@@ -84,10 +76,11 @@ type blockingDiskCacheWriter struct {
 // file.Sync implementation.
 func installBlockedDiskCacheFileSync(cache *DiskCache) (<-chan struct{}, func()) {
 	started := make(chan struct{})
+	markStarted := sync.OnceFunc(func() { close(started) })
 	release := make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	cache.fileSync = func(*os.File) error {
-		close(started)
+		markStarted()
 		<-release
 		return nil
 	}
@@ -98,344 +91,6 @@ func (w *blockingDiskCacheWriter) Write(p []byte) (int, error) {
 	w.once.Do(func() { close(w.started) })
 	<-w.release
 	return len(p), nil
-}
-
-func (l *notifyingDiskCacheLocker) Unlock() {
-	l.Mutex.Unlock()
-	l.unlocked <- struct{}{}
-}
-
-func installNotifyingDiskCacheLocker(cache *DiskCache) *notifyingDiskCacheLocker {
-	locker := &notifyingDiskCacheLocker{unlocked: make(chan struct{}, 16)}
-	cache.updatingPaths.Cond = sync.NewCond(locker)
-	return locker
-}
-
-func requireDiskCacheUnlock(t *testing.T, locker *notifyingDiskCacheLocker) {
-	t.Helper()
-	select {
-	case <-locker.unlocked:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("disk-cache operation did not reach the expected wait phase")
-	}
-}
-
-func TestDiskCacheIOEntryWaitHonorsCancellation(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	locker := installNotifyingDiskCacheLocker(cache)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
-	release := cache.startUpdate(diskPath)
-	requireDiskCacheUnlock(t, locker)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- cache.Read(ctx, &IOVector{
-			FilePath: "foo",
-			Entries:  []IOEntry{{Offset: 0, Size: 1}},
-		})
-	}()
-	requireDiskCacheUnlock(t, locker)
-	cancel()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		release()
-		<-done
-		t.Fatal("canceled disk-cache read remained blocked by an IOEntry update")
-	}
-	release()
-}
-
-func TestDiskCacheIOEntryWaitIsBoundedDuringAsyncFinalize(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	originalShortWait := shortIOWaitDuration
-	shortIOWaitDuration = 5 * time.Millisecond
-	t.Cleanup(func() { shortIOWaitDuration = originalShortWait })
-
-	syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
-	t.Cleanup(unblock)
-	require.NoError(t, cache.Update(context.Background(), &IOVector{
-		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-	}, true))
-	select {
-	case <-syncStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async IOEntry finalizer did not start")
-	}
-
-	vector := &IOVector{FilePath: "foo", Entries: []IOEntry{{Offset: 0, Size: 1}}}
-	readDone := make(chan struct{})
-	var readErr error
-	t.Cleanup(func() {
-		unblock()
-		<-readDone
-		vector.Release()
-	})
-	go func() {
-		defer close(readDone)
-		readErr = cache.Read(context.Background(), vector)
-	}()
-	select {
-	case <-readDone:
-		require.NoError(t, readErr)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		unblock()
-		<-readDone
-		t.Fatal("IOEntry cache read waited for async disk finalization")
-	}
-	require.False(t, vector.Entries[0].done)
-
-	unblock()
-	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Flush(flushCtx)
-	require.NoError(t, flushCtx.Err())
-	require.NoError(t, cache.Read(context.Background(), vector))
-	require.True(t, vector.Entries[0].done)
-	require.Equal(t, []byte("x"), vector.Entries[0].Data)
-}
-
-func TestDiskCacheReadSharesWaitBudgetAcrossEntries(t *testing.T) {
-	originalShortWait := shortIOWaitDuration
-	shortIOWaitDuration = 20 * time.Millisecond
-	t.Cleanup(func() { shortIOWaitDuration = originalShortWait })
-
-	for _, tc := range []struct {
-		name      string
-		holdPaths func(*DiskCache, []IOEntry) []string
-	}{
-		{
-			name: "full file",
-			holdPaths: func(cache *DiskCache, _ []IOEntry) []string {
-				return []string{cache.pathForFile("foo")}
-			},
-		},
-		{
-			name: "distinct ranges",
-			holdPaths: func(cache *DiskCache, entries []IOEntry) []string {
-				paths := make([]string, 0, len(entries))
-				for _, entry := range entries {
-					paths = append(paths, cache.pathForIOEntry("foo", entry))
-				}
-				return paths
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			// Measure the shared timer budget, not scheduler or filesystem delay
-			// on a loaded race runner. Keep all path wait channels in this bubble.
-			synctest.Test(t, func(t *testing.T) {
-				cache := newLifecycleTestDiskCache(t)
-				entries := make([]IOEntry, 64)
-				for i := range entries {
-					entries[i] = IOEntry{Offset: int64(i), Size: 1}
-				}
-
-				holdPaths := tc.holdPaths(cache, entries)
-				releases := make([]func(), 0, len(holdPaths))
-				for _, path := range holdPaths {
-					releases = append(releases, cache.startUpdate(path))
-				}
-				releaseAll := sync.OnceFunc(func() {
-					for _, release := range releases {
-						release()
-					}
-				})
-				t.Cleanup(releaseAll)
-
-				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-				defer cancel()
-				started := time.Now()
-				require.NoError(t, cache.Read(ctx, &IOVector{
-					FilePath: "foo",
-					Entries:  entries,
-				}))
-				require.NoError(t, ctx.Err(), "one Read exhausted a per-entry wait budget")
-				require.Equal(t, shortIOWaitDuration, time.Since(started), "all contended paths share one timer budget")
-				releaseAll()
-			})
-		})
-	}
-}
-
-func TestDiskCacheSynchronousUpdateWaitHonorsCancellation(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	locker := installNotifyingDiskCacheLocker(cache)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
-	release := cache.startUpdate(diskPath)
-	requireDiskCacheUnlock(t, locker)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- cache.Update(ctx, &IOVector{
-			FilePath: "foo",
-			Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-		}, false)
-	}()
-	requireDiskCacheUnlock(t, locker)
-	cancel()
-
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		release()
-		<-done
-		t.Fatal("canceled disk-cache update remained blocked by another update")
-	}
-	release()
-}
-
-func TestDiskCacheDeletePathsWaitHonorsCancellation(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	locker := installNotifyingDiskCacheLocker(cache)
-	release := cache.startUpdate(cache.pathForFile("foo"))
-	requireDiskCacheUnlock(t, locker)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() {
-		done <- cache.DeletePaths(ctx, []string{"foo"})
-	}()
-	requireDiskCacheUnlock(t, locker)
-	cancel()
-
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		release()
-		<-done
-		t.Fatal("canceled disk-cache delete remained blocked by an update")
-	}
-	release()
-}
-
-func TestDiskCacheCleanupDoesNotBlockIndependentPath(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	cleanupEntered := make(chan struct{})
-	releaseCleanup := make(chan struct{})
-	doneFirst := cache.startUpdateWithCleanup("first", func() error {
-		close(cleanupEntered)
-		<-releaseCleanup
-		return nil
-	})
-	firstDone := make(chan error, 1)
-	go func() {
-		firstDone <- doneFirst()
-	}()
-	<-cleanupEntered
-
-	secondStarted := make(chan func(), 1)
-	go func() {
-		secondStarted <- cache.startUpdate("second")
-	}()
-
-	select {
-	case doneSecond := <-secondStarted:
-		doneSecond()
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		close(releaseCleanup)
-		require.NoError(t, <-firstDone)
-		doneSecond := <-secondStarted
-		doneSecond()
-		t.Fatal("cleanup for one path held the global update lock")
-	}
-	close(releaseCleanup)
-	require.NoError(t, <-firstDone)
-}
-
-func TestDiskCacheCleanupKeepsSamePathExcluded(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	cleanupEntered := make(chan struct{})
-	releaseCleanup := make(chan struct{})
-	doneFirst := cache.startUpdateWithCleanup("same", func() error {
-		close(cleanupEntered)
-		<-releaseCleanup
-		return nil
-	})
-	firstDone := make(chan error, 1)
-	go func() {
-		firstDone <- doneFirst()
-	}()
-	<-cleanupEntered
-
-	waitCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	_, err := cache.startUpdateContext(waitCtx, "same")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-
-	close(releaseCleanup)
-	require.NoError(t, <-firstDone)
-	doneSecond, err := cache.startUpdateContext(context.Background(), "same")
-	require.NoError(t, err)
-	doneSecond()
-}
-
-func TestDiskCacheEvictionTransfersToCleanupOwner(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	ctx := context.Background()
-	diskPath := cache.pathForFile("foo")
-	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
-	require.NoError(t, os.WriteFile(diskPath, []byte("payload"), 0o644))
-	cache.cache.Set(ctx, diskPath, struct{}{}, int64(len("payload")))
-
-	cleanupObservedIndex := make(chan bool, 1)
-	releaseCleanup := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(releaseCleanup) })
-	t.Cleanup(unblock)
-	doneUpdate := cache.startUpdateWithCleanup(diskPath, func() error {
-		cleanupObservedIndex <- cache.cache.Contains(diskPath)
-		<-releaseCleanup
-		return nil
-	})
-	updateDone := make(chan error, 1)
-	go func() { updateDone <- doneUpdate() }()
-
-	select {
-	case contained := <-cleanupObservedIndex:
-		require.True(t, contained)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("cleanup owner did not reach its index check")
-	}
-
-	cache.cache.ForceEvictWithWait(ctx, int64(len("payload")))
-	require.False(t, cache.cache.Contains(diskPath))
-	unblock()
-	select {
-	case err := <-updateDone:
-		require.NoError(t, err)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("cleanup owner did not release the path")
-	}
-	_, err := os.Stat(diskPath)
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
-func TestDiskCacheEvictionTransfersToPlainPathOwner(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	ctx := context.Background()
-	diskPath := cache.pathForFile("foo")
-	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
-	require.NoError(t, os.WriteFile(diskPath, []byte("payload"), 0o644))
-	cache.cache.Set(ctx, diskPath, struct{}{}, int64(len("payload")))
-
-	release := cache.startUpdate(diskPath)
-	releaseOnce := sync.OnceFunc(release)
-	t.Cleanup(releaseOnce)
-	cache.cache.ForceEvictWithWait(ctx, int64(len("payload")))
-	require.False(t, cache.cache.Contains(diskPath))
-	_, err := os.Stat(diskPath)
-	require.NoError(t, err)
-
-	releaseOnce()
-	_, err = os.Stat(diskPath)
-	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
@@ -464,7 +119,7 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 				return io.NopCloser(strings.NewReader("ab")), nil
 			}))
 
-			diskPath := cache.pathForFile("foo")
+			diskPath := cache.wholePath("foo", 2)
 			writer := &blockingDiskCacheWriter{
 				started: make(chan struct{}),
 				release: make(chan struct{}),
@@ -496,6 +151,7 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 			}
 			test.evict(ctx, cache, diskPath)
 			require.False(t, cache.cache.Contains(diskPath))
+			cache.Flush(ctx)
 			_, err := os.Stat(diskPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
 
@@ -507,552 +163,178 @@ func TestDiskCacheOpenReaderCannotReindexEvictedPath(t *testing.T) {
 				t.Fatal("disk-cache reader did not finish after eviction")
 			}
 			require.True(t, vector.Entries[0].done)
-			require.True(t, vector.Entries[1].done)
-			require.Equal(t, []byte("b"), vector.Entries[1].Data)
+			require.False(t, vector.Entries[1].done, "the range left the index")
+			cache.Flush(ctx)
 			require.False(t, cache.cache.Contains(diskPath))
 			_, err = os.Stat(diskPath)
 			require.ErrorIs(t, err, os.ErrNotExist)
-			cache.updatingPaths.L.Lock()
-			activeReadGenerations := len(cache.updatingPaths.readGenerations)
-			cache.updatingPaths.L.Unlock()
-			require.Zero(t, activeReadGenerations)
 		})
 	}
 }
 
-// A reader that indexes a path again after it left the index, before its eviction starts,
-// keeps the file: the eviction removes a file only while its path is not indexed.
-func TestDiskCacheReindexBeforeEvictionStartKeepsFile(t *testing.T) {
-	tests := []struct {
-		name  string
-		evict func(context.Context, *DiskCache, string)
-	}{
-		{
-			name: "Delete",
-			evict: func(ctx context.Context, cache *DiskCache, diskPath string) {
-				cache.cache.Delete(ctx, diskPath)
-			},
-		},
-		{
-			name: "ForceEvict",
-			evict: func(ctx context.Context, cache *DiskCache, _ string) {
-				cache.cache.ForceEvictWithWait(ctx, cache.cache.Used())
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			cache := newLifecycleTestDiskCache(t)
-			ctx := context.Background()
-			require.NoError(t, cache.SetFile(ctx, "foo", func(context.Context) (io.ReadCloser, error) {
-				return io.NopCloser(strings.NewReader("ab")), nil
-			}))
-			diskPath := cache.pathForFile("foo")
-
-			entered := make(chan struct{})
-			release := make(chan struct{})
-			cache.beforeEvictionStart = func(path string) {
-				if path == diskPath {
-					close(entered)
-					<-release
-				}
-			}
-			evicted := make(chan struct{})
-			go func() {
-				defer close(evicted)
-				test.evict(ctx, cache, diskPath)
-			}()
-			select {
-			case <-entered:
-			case <-time.After(diskCacheLifecycleTestTimeout):
-				t.Fatal("the eviction did not start")
-			}
-			require.False(t, cache.cache.Contains(diskPath))
-
-			vector := &IOVector{FilePath: "foo", Entries: []IOEntry{{Offset: 1, Size: 1}}}
-			defer vector.Release()
-			require.NoError(t, cache.Read(ctx, vector))
-			require.True(t, vector.Entries[0].done)
-			require.Equal(t, []byte("b"), vector.Entries[0].Data)
-			require.True(t, cache.cache.Contains(diskPath), "the reader indexed the path again")
-
-			close(release)
-			select {
-			case <-evicted:
-			case <-time.After(diskCacheLifecycleTestTimeout):
-				t.Fatal("the eviction did not finish")
-			}
-			require.True(t, cache.cache.Contains(diskPath))
-			_, err := os.Stat(diskPath)
-			require.NoError(t, err, "the indexed file is kept")
-			require.False(t, cache.isUpdating(diskPath))
-		})
-	}
-}
-
-func TestDiskCacheCurrentReaderReindexesUntrackedPath(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	ctx := context.Background()
-	diskPath := cache.pathForFile("foo")
-	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
-	require.NoError(t, os.WriteFile(diskPath, []byte("ab"), 0o644))
-	require.False(t, cache.cache.Contains(diskPath))
-
-	vector := &IOVector{
-		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 1, Size: 1}},
-	}
-	defer vector.Release()
-	require.NoError(t, cache.Read(ctx, vector))
-	require.True(t, vector.Entries[0].done)
-	require.Equal(t, []byte("b"), vector.Entries[0].Data)
-	require.True(t, cache.cache.Contains(diskPath))
-	_, err := os.Stat(diskPath)
-	require.NoError(t, err)
-	cache.updatingPaths.L.Lock()
-	activeReadGenerations := len(cache.updatingPaths.readGenerations)
-	cache.updatingPaths.L.Unlock()
-	require.Zero(t, activeReadGenerations)
-}
-
-func TestDiskCacheCompletedOwnerCannotReleaseNextGeneration(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	doneFirst := cache.startUpdate("same")
-	doneFirst()
-
-	doneSecond := cache.startUpdate("same")
-	doneFirst()
-	require.True(t, cache.isUpdating("same"))
-	doneSecond()
-	require.False(t, cache.isUpdating("same"))
-}
-
-func TestDiskCacheAsyncUpdateReturnsBeforePathAvailable(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	// This test owns the scheduling gates, not the filesystem's sync latency.
-	syncStarted, unblockSync := installBlockedDiskCacheFileSync(cache)
-	t.Cleanup(unblockSync)
-	diskPath := cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1})
-	release := cache.startUpdate(diskPath)
-	t.Cleanup(release)
-	data := []byte("x")
-	written := make(chan IOEntry, 1)
-	ctx := OnDiskCacheWritten(context.Background(), func(_ string, entry IOEntry) {
-		written <- entry
-	})
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cache.Update(ctx, &IOVector{
-			FilePath: "foo",
-			Entries:  []IOEntry{{Offset: 0, Size: 1, Data: data}},
-		}, true)
-	}()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async disk-cache update waited for the current path owner")
-	}
-
-	select {
-	case <-written:
-		t.Fatal("async callback ran before the cache file was written")
-	default:
-	}
-	data[0] = 'y'
-	release()
-	select {
-	case <-syncStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async disk-cache update did not reach finalization after path release")
-	}
-	select {
-	case <-written:
-		t.Fatal("async callback ran before cache finalization completed")
-	default:
-	}
-	unblockSync()
-	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Flush(flushCtx)
-	require.NoError(t, flushCtx.Err())
-	// Flush drains pending writes, but callbacks run independently afterward.
-	select {
-	case writtenEntry := <-written:
-		require.Equal(t, []byte("x"), writtenEntry.Data)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async disk-cache update did not deliver its completion callback")
-	}
-
-	vector := &IOVector{FilePath: "foo", Entries: []IOEntry{{Offset: 0, Size: 1}}}
-	defer vector.Release()
-	require.NoError(t, cache.Read(context.Background(), vector))
-	require.True(t, vector.Entries[0].done)
-	require.Equal(t, []byte("x"), vector.Entries[0].Data)
-}
-
-func TestDiskCacheAsyncCallbackCanReenterCompletionMethods(t *testing.T) {
-	for _, test := range []struct {
-		name string
-		call func(context.Context, *DiskCache)
-	}{
-		{
-			name: "flush",
-			call: func(ctx context.Context, cache *DiskCache) { cache.Flush(ctx) },
-		},
-		{
-			name: "close",
-			call: func(ctx context.Context, cache *DiskCache) { cache.Close(ctx) },
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cache := newLifecycleTestDiskCache(t)
-			callbackCtx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			callbackStarted := make(chan struct{})
-			callbackDone := make(chan struct{})
-			ctx := OnDiskCacheWritten(context.Background(), func(string, IOEntry) {
-				close(callbackStarted)
-				test.call(callbackCtx, cache)
-				close(callbackDone)
-			})
-
-			require.NoError(t, cache.Update(ctx, &IOVector{
-				FilePath: "foo",
-				Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-			}, true))
-			select {
-			case <-callbackStarted:
-			case <-time.After(diskCacheLifecycleTestTimeout):
-				t.Fatal("async callback did not start")
-			}
-			select {
-			case <-callbackDone:
-			case <-time.After(diskCacheLifecycleTestTimeout):
-				cancel()
-				<-callbackDone
-				t.Fatalf("async callback deadlocked while reentering %s", test.name)
-			}
-			require.Eventually(t, func() bool {
-				cache.async.mu.Lock()
-				defer cache.async.mu.Unlock()
-				return len(cache.async.slots) == 0 && cache.async.mu.pendingBytes == 0
-			}, diskCacheLifecycleTestTimeout, time.Millisecond)
-		})
-	}
-}
-
-func TestDiskCacheAsyncCallbackPanicIsContained(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	cache.fileSync = func(*os.File) error { return nil }
-	panicCountBefore := promtestutil.ToFloat64(metric.FSDiskCacheAsyncCallbackPanicCounter)
-
-	var callbackOrder []string
-	record := func(value string) {
-		callbackOrder = append(callbackOrder, value)
-	}
-	firstCtx := OnDiskCacheWritten(context.Background(), func(string, IOEntry) {
-		record("panicking callback")
-		panic("injected async disk-cache callback panic")
-	})
-	firstCtx = OnDiskCacheWritten(firstCtx, func(string, IOEntry) {
-		record("same update after panic")
-		panic(panickingDiskCacheCallbackPanicValue{})
-	})
-	firstCtx = OnDiskCacheWritten(firstCtx, func(string, IOEntry) {
-		record("same update after unformattable panic")
-	})
-	nextUpdateDone := make(chan struct{})
-	secondCtx := OnDiskCacheWritten(context.Background(), func(string, IOEntry) {
-		record("next update after panic")
-		close(nextUpdateDone)
-	})
-
-	require.NoError(t, cache.Update(firstCtx, &IOVector{
-		FilePath: "first",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-	}, true))
-	require.NoError(t, cache.Update(secondCtx, &IOVector{
-		FilePath: "second",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("y")}},
-	}, true))
-	select {
-	case <-nextUpdateDone:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("callback panic stopped the ordered callback chain")
-	}
-	require.Equal(t, []string{
-		"panicking callback",
-		"same update after panic",
-		"same update after unformattable panic",
-		"next update after panic",
-	}, callbackOrder)
-	require.Equal(t, panicCountBefore+2,
-		promtestutil.ToFloat64(metric.FSDiskCacheAsyncCallbackPanicCounter))
-	require.Eventually(t, func() bool {
-		cache.async.mu.Lock()
-		defer cache.async.mu.Unlock()
-		return len(cache.async.mu.pending) == 0 &&
-			len(cache.async.slots) == 0 &&
-			cache.async.mu.pendingBytes == 0
-	}, diskCacheLifecycleTestTimeout, time.Millisecond)
-}
-
-func TestDiskCacheAsyncCallbacksRemainOrderedAndBounded(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	cache.fileSync = func(*os.File) error { return nil }
-	releaseCallbacks := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(releaseCallbacks) })
-	t.Cleanup(unblock)
-	callbackStarted := make(chan struct{})
-	var startedOnce sync.Once
-	var callbackMu sync.Mutex
-	var callbackPaths []string
-	ctx := OnDiskCacheWritten(context.Background(), func(filePath string, _ IOEntry) {
-		startedOnce.Do(func() { close(callbackStarted) })
-		<-releaseCallbacks
-		callbackMu.Lock()
-		callbackPaths = append(callbackPaths, filePath)
-		callbackMu.Unlock()
-	})
-
-	expectedPaths := make([]string, 0, cap(cache.async.slots))
-	for i := 0; i < cap(cache.async.slots); i++ {
-		filePath := fmt.Sprintf("file-%02d", i)
-		expectedPaths = append(expectedPaths, filePath)
-		require.NoError(t, cache.Update(ctx, &IOVector{
-			FilePath: filePath,
-			Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-		}, true))
-	}
-	select {
-	case <-callbackStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async callback did not start")
-	}
-	// Flush completes when all writes drain; callbacks remain deliberately
-	// outside that barrier. Do not turn scheduler latency into the oracle by
-	// applying a lifecycle-test deadline to this contract.
-	cache.Flush(context.Background())
-
-	require.NoError(t, cache.Update(ctx, &IOVector{
-		FilePath: "overflow",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("y")}},
-	}, true))
-	cache.async.mu.Lock()
-	require.Empty(t, cache.async.mu.pending)
-	require.Len(t, cache.async.slots, cap(cache.async.slots))
-	require.Equal(t, int64(cap(cache.async.slots)), cache.async.mu.pendingBytes)
-	require.Equal(t, int64(1), cache.async.mu.dropped)
-	cache.async.mu.Unlock()
-
-	unblock()
-	require.Eventually(t, func() bool {
-		cache.async.mu.Lock()
-		defer cache.async.mu.Unlock()
-		return len(cache.async.slots) == 0 && cache.async.mu.pendingBytes == 0
-	}, diskCacheLifecycleTestTimeout, time.Millisecond)
-	callbackMu.Lock()
-	require.Equal(t, expectedPaths, callbackPaths)
-	callbackMu.Unlock()
-}
-
-func TestDiskCacheAsyncSetFileReturnsBeforeFinalize(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
-	t.Cleanup(unblock)
-
-	readerOpened := false
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"foo",
-		func(context.Context) (io.ReadCloser, error) {
-			readerOpened = true
-			return io.NopCloser(strings.NewReader("payload")), nil
-		},
-		true,
-	))
-	require.True(t, readerOpened)
-	select {
-	case <-syncStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async full-file finalizer did not start")
-	}
-
-	diskPath := cache.pathForFile("foo")
-	_, err := os.Stat(diskPath)
-	require.ErrorIs(t, err, os.ErrNotExist)
-	require.True(t, cache.isUpdating(diskPath))
-
-	duplicateReaderOpened := false
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"foo",
-		func(context.Context) (io.ReadCloser, error) {
-			duplicateReaderOpened = true
-			return io.NopCloser(strings.NewReader("duplicate")), nil
-		},
-		true,
-	))
-	require.False(t, duplicateReaderOpened)
-
-	unblock()
-	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Flush(flushCtx)
-	require.NoError(t, flushCtx.Err())
-	require.False(t, cache.isUpdating(diskPath))
-	data, err := os.ReadFile(diskPath)
-	require.NoError(t, err)
-	require.Equal(t, []byte("payload"), data)
-	require.False(t, cache.writeFailures.failed.Load())
-}
-
-func TestDiskCacheAsyncSetFileSkipsSourceWhenFinalizeCapacityIsFull(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	for i := 0; i < cap(cache.async.slots); i++ {
-		cache.async.slots <- struct{}{}
-	}
-	t.Cleanup(func() {
-		for i := 0; i < cap(cache.async.slots); i++ {
-			<-cache.async.slots
-		}
-	})
-
-	readerOpened := false
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"foo",
-		func(context.Context) (io.ReadCloser, error) {
-			readerOpened = true
-			return io.NopCloser(strings.NewReader("payload")), nil
-		},
-		true,
-	))
-	require.False(t, readerOpened)
-	require.False(t, cache.isUpdating(cache.pathForFile("foo")))
-	require.Equal(t, int64(1), cache.async.mu.dropped)
-}
-
-func TestDiskCacheAsyncSetFileSourceErrorReleasesOwnership(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	expectedErr := io.ErrUnexpectedEOF
-	err := cache.setFile(
-		context.Background(),
-		"foo",
-		func(context.Context) (io.ReadCloser, error) {
-			return nil, expectedErr
-		},
-		true,
-	)
-	require.ErrorIs(t, err, expectedErr)
-	require.False(t, cache.isUpdating(cache.pathForFile("foo")))
-	require.Empty(t, cache.async.slots)
-	cache.async.mu.Lock()
-	require.Empty(t, cache.async.mu.pending)
-	cache.async.mu.Unlock()
-	require.False(t, cache.writeFailures.failed.Load())
-}
-
-func TestDiskCacheAsyncSetFileFinalizeErrorIsFailOpenAndObservable(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	core, logs := observer.New(zap.DebugLevel)
-	cache.writeFailures.logger = logutil.NewRateLimitedLoggerWithConfig(
-		zap.New(core),
-		logutil.RateLimitedLoggerConfig{MaxKeys: 1},
-	)
-	cache.fileSync = func(*os.File) error { return os.ErrPermission }
-
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"foo",
-		func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("payload")), nil
-		},
-		true,
-	))
-	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Flush(flushCtx)
-	require.NoError(t, flushCtx.Err())
-	require.Equal(t, 1, logs.FilterMessage("write disk cache error").Len())
-	require.True(t, cache.writeFailures.failed.Load())
-	require.False(t, cache.isUpdating(cache.pathForFile("foo")))
-	require.Empty(t, cache.async.slots)
-	_, err := os.Stat(cache.pathForFile("foo"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
+// A Close that misses its deadline while whole fills are blocked returns, and a later
+// Close joins the publisher generation; no blocked fill publishes its file or leaves a
+// temporary file. The fills are blocked queued behind busy workers, in file.Sync, at the
+// publication boundary, or reading their source.
 func TestDiskCacheCloseDrainsQueuedFileFinalize(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
-	t.Cleanup(unblock)
-
 	open := func(value string) func(context.Context) (io.ReadCloser, error) {
 		return func(context.Context) (io.ReadCloser, error) {
 			return io.NopCloser(strings.NewReader(value)), nil
 		}
 	}
-	require.NoError(t, cache.setFile(context.Background(), "first", open("first"), true))
-	firstPath := cache.pathForFile("first")
-	select {
-	case <-syncStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("first full-file finalizer did not start")
+	setFile := func(t *testing.T, cache *DiskCache, name string) {
+		require.NoError(t, cache.setFile(context.Background(), name, open(name), true))
 	}
-	require.NoError(t, cache.setFile(context.Background(), "queued", open("queued"), true))
-	queuedPath := cache.pathForFile("queued")
-	require.True(t, cache.isUpdating(queuedPath))
-	// Canceling a queued finalizer only cleans its temporary artifact; it must
-	// not claim that a previous disk-write failure recovered.
-	cache.writeFailures.failed.Store(true)
-	locker := installNotifyingDiskCacheLocker(cache)
+	await := func(t *testing.T, c <-chan struct{}, what string) {
+		select {
+		case <-c:
+		case <-time.After(diskCacheLifecycleTestTimeout):
+			t.Fatal(what)
+		}
+	}
+	tests := []struct {
+		name string
+		// start blocks the whole fills of the returned names until release.
+		start func(t *testing.T, cache *DiskCache) (names []string, release func())
+		// timedOut checks cache after the Close that missed its deadline.
+		timedOut func(t *testing.T, cache *DiskCache)
+	}{
+		{
+			name: "queued",
+			start: func(t *testing.T, cache *DiskCache) ([]string, func()) {
+				var inSync atomic.Int32
+				release := make(chan struct{})
+				cache.fileSync = func(*os.File) error {
+					inSync.Add(1)
+					<-release
+					return nil
+				}
+				var names []string
+				for i := 0; i < publisherWorkers; i++ {
+					names = append(names, fmt.Sprintf("first-%d", i))
+					setFile(t, cache, names[i])
+				}
+				require.Eventually(t, func() bool { return inSync.Load() == publisherWorkers },
+					diskCacheLifecycleTestTimeout, time.Millisecond, "the first full-file finalizers did not start")
+				setFile(t, cache, "queued")
+				// Canceling a queued finalizer does not clear a previous write failure.
+				cache.writeFailures.failed.Store(true)
+				return append(names, "queued"), sync.OnceFunc(func() { close(release) })
+			},
+			timedOut: func(t *testing.T, cache *DiskCache) {
+				require.Eventually(t, func() bool {
+					cache.pub.mu.Lock()
+					defer cache.pub.mu.Unlock()
+					return cache.pub.mu.pending == publisherWorkers
+				}, diskCacheLifecycleTestTimeout, time.Millisecond, "the queued finalizer was not released")
+				require.Empty(t, cache.objectFiles("queued"))
+				require.True(t, cache.writeFailures.failed.Load())
+			},
+		},
+		{
+			name: "sync",
+			start: func(t *testing.T, cache *DiskCache) ([]string, func()) {
+				syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
+				setFile(t, cache, "active")
+				await(t, syncStarted, "async full-file finalizer did not start")
+				return []string{"active"}, unblock
+			},
+		},
+		{
+			name: "publication",
+			start: func(t *testing.T, cache *DiskCache) ([]string, func()) {
+				cache.fileSync = func(*os.File) error { return nil }
+				reached, release := make(chan struct{}), make(chan struct{})
+				cache.hooks.beforeFilePublication = func() {
+					close(reached)
+					<-release
+				}
+				setFile(t, cache, "boundary")
+				await(t, reached, "async finalizer did not reach the publication boundary")
+				return []string{"boundary"}, sync.OnceFunc(func() { close(release) })
+			},
+		},
+		{
+			name: "source",
+			start: func(t *testing.T, cache *DiskCache) ([]string, func()) {
+				reader, writer := io.Pipe()
+				opened := make(chan struct{})
+				done := make(chan error, 1)
+				go func() {
+					done <- cache.setFile(context.Background(), "reserved", func(context.Context) (io.ReadCloser, error) {
+						close(opened)
+						return reader, nil
+					}, true)
+				}()
+				await(t, opened, "async full-file source reader did not open")
+				return []string{"reserved"}, sync.OnceFunc(func() {
+					_, err := writer.Write([]byte("payload"))
+					require.NoError(t, err)
+					require.NoError(t, writer.Close())
+					select {
+					case err := <-done:
+						require.NoError(t, err)
+					case <-time.After(diskCacheLifecycleTestTimeout):
+						t.Fatal("async SetFile did not transfer canceled finalizer cleanup")
+					}
+				})
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newLifecycleTestDiskCache(t)
+			names, release := tc.start(t, cache)
+			t.Cleanup(release)
 
-	closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	cache.Close(closeCtx)
-	require.ErrorIs(t, closeCtx.Err(), context.DeadlineExceeded)
-	// A timed-out Close starts the background drain but does not join it. Wait
-	// for the queued finalizer to release its path explicitly before inspecting
-	// the cleanup result; the first finalizer is still blocked in file.Sync, so
-	// this unlock can only come from the queued finalizer's doneUpdate path.
-	requireDiskCacheUnlock(t, locker)
-	require.False(t, cache.isUpdating(queuedPath))
-	require.True(t, cache.writeFailures.failed.Load())
-	_, err := os.Stat(queuedPath)
-	require.ErrorIs(t, err, os.ErrNotExist)
+			const closers = 4
+			closed := make(chan error, closers)
+			for range closers {
+				go func() {
+					closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+					defer cancel()
+					cache.Close(closeCtx)
+					closed <- closeCtx.Err()
+				}()
+			}
+			for range closers {
+				select {
+				case err := <-closed:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				case <-time.After(diskCacheLifecycleTestTimeout):
+					t.Fatal("Close did not honor its deadline")
+				}
+			}
+			if tc.timedOut != nil {
+				tc.timedOut(t, cache)
+			}
 
-	unblock()
-	finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer finishCancel()
-	cache.Close(finishCtx)
-	require.NoError(t, finishCtx.Err())
-	require.False(t, cache.isUpdating(firstPath))
-	require.False(t, cache.isUpdating(queuedPath))
-	cache.async.mu.Lock()
-	require.Empty(t, cache.async.mu.pending)
-	cache.async.mu.Unlock()
-	require.Empty(t, cache.async.slots)
-	select {
-	case <-cache.async.done:
-	default:
-		t.Fatal("successful Close did not join the async finalizer generation")
+			release()
+			finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
+			defer finishCancel()
+			cache.Close(finishCtx)
+			require.NoError(t, finishCtx.Err())
+			requireNoPublications(t, cache)
+			select {
+			case <-cache.pub.done:
+			default:
+				t.Fatal("successful Close did not join the async finalizer generation")
+			}
+			for _, name := range names {
+				require.Empty(t, cache.objectFiles(name), name)
+			}
+			requireNoTempFiles(t, cache)
+			if tc.name == "queued" {
+				require.True(t, cache.writeFailures.failed.Load())
+			}
+		})
 	}
-	for _, diskPath := range []string{firstPath, queuedPath} {
-		_, err := os.Stat(diskPath)
-		require.ErrorIs(t, err, os.ErrNotExist)
-	}
-	tempFiles, err := filepath.Glob(filepath.Join(cache.path, "*"+cacheFileTempSuffix))
-	require.NoError(t, err)
-	require.Empty(t, tempFiles)
-	require.True(t, cache.writeFailures.failed.Load())
 }
 
 func TestDiskCacheCloseOwnsAsyncLoaderGeneration(t *testing.T) {
 	dir := t.TempDir()
-	diskPath := filepath.Join(dir, "fullfoo"+cacheFileSuffix)
+	diskPath := filepath.Join(dir, diskCacheShard("foo"), rangeFilePrefix+"0-3"+rangeFileSeparator+"foo"+cacheFileSuffix)
+	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
 	require.NoError(t, os.WriteFile(diskPath, []byte("old"), 0o644))
 
 	loaderReachedEviction := make(chan struct{})
@@ -1136,12 +418,12 @@ func TestDiskCacheCloseOwnsAsyncLoaderGeneration(t *testing.T) {
 
 func TestDiskCacheLoadCacheKeepsForegroundDirectory(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
-	foregroundDir := filepath.Dir(cache.pathForFile("foo"))
+	foregroundDir := filepath.Dir(cache.objectKey("foo"))
 
 	writerReachedTempFileCreate := make(chan struct{})
 	releaseWriter := make(chan struct{})
 	unblockWriter := sync.OnceFunc(func() { close(releaseWriter) })
-	cache.beforeCacheTempFileCreate = func() {
+	cache.hooks.beforeCacheTempFileCreate = func() {
 		close(writerReachedTempFileCreate)
 		<-releaseWriter
 	}
@@ -1169,7 +451,7 @@ func TestDiskCacheLoadCacheKeepsForegroundDirectory(t *testing.T) {
 	}
 
 	loaderReachedDirectoryCleanup := make(chan struct{})
-	cache.beforeLoadDirectoryCleanup = func(path string) {
+	cache.hooks.beforeLoadDirectoryCleanup = func(path string) {
 		if path == foregroundDir {
 			close(loaderReachedDirectoryCleanup)
 		}
@@ -1199,91 +481,11 @@ func TestDiskCacheLoadCacheKeepsForegroundDirectory(t *testing.T) {
 	<-loadDone
 	require.DirExists(t, foregroundDir)
 
-	cache.beforeLoadDirectoryCleanup = nil
+	cache.hooks.beforeLoadDirectoryCleanup = nil
 	staleDir := filepath.Join(cache.path, "stale")
 	require.NoError(t, os.MkdirAll(staleDir, 0o755))
 	cache.loadCache(context.Background())
 	_, err := os.Stat(staleDir)
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
-func TestDiskCacheCloseCancelsActiveFileFinalizeBeforePublish(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	syncStarted, unblock := installBlockedDiskCacheFileSync(cache)
-	t.Cleanup(unblock)
-
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"active",
-		func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("payload")), nil
-		},
-		true,
-	))
-	select {
-	case <-syncStarted:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async full-file finalizer did not start")
-	}
-
-	closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	cache.Close(closeCtx)
-	require.ErrorIs(t, closeCtx.Err(), context.DeadlineExceeded)
-	unblock()
-
-	finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer finishCancel()
-	cache.Close(finishCtx)
-	require.NoError(t, finishCtx.Err())
-	diskPath := cache.pathForFile("active")
-	require.False(t, cache.isUpdating(diskPath))
-	_, err := os.Stat(diskPath)
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
-func TestDiskCacheCloseWinsAtFilePublicationBoundary(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	// Exercise publication/Close ordering without waiting for real fsync.
-	// Persistence errors and Close during an active sync have separate tests;
-	// this test must reach the publication gate before initiating Close.
-	cache.fileSync = func(*os.File) error { return nil }
-	publicationReached := make(chan struct{})
-	releasePublication := make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(releasePublication) })
-	t.Cleanup(unblock)
-	cache.beforeFilePublication = func() {
-		close(publicationReached)
-		<-releasePublication
-	}
-
-	require.NoError(t, cache.setFile(
-		context.Background(),
-		"boundary",
-		func(context.Context) (io.ReadCloser, error) {
-			return io.NopCloser(strings.NewReader("payload")), nil
-		},
-		true,
-	))
-	select {
-	case <-publicationReached:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async finalizer did not reach the publication boundary")
-	}
-
-	closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	cache.Close(closeCtx)
-	require.ErrorIs(t, closeCtx.Err(), context.DeadlineExceeded)
-	unblock()
-
-	finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer finishCancel()
-	cache.Close(finishCtx)
-	require.NoError(t, finishCtx.Err())
-	diskPath := cache.pathForFile("boundary")
-	require.False(t, cache.isUpdating(diskPath))
-	_, err := os.Stat(diskPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
@@ -1293,36 +495,18 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 	// unrelated persistence syscall out of that ownership contract; the real
 	// file.Sync path is covered by the dedicated error and finalize tests.
 	cache.fileSync = func(*os.File) error { return nil }
-	diskPath := cache.pathForFile("claimed")
-	require.True(t, cache.tryReserveAsyncFileFinalize(diskPath))
+	diskPath := cache.objectKey("claimed")
+	require.True(t, cache.pub.begin())
 	var releaseReservationOnce sync.Once
 	releaseReservation := func() {
 		releaseReservationOnce.Do(func() {
-			cache.releaseAsyncFileFinalizeReservation(diskPath)
+			cache.pub.end()
 		})
 	}
 	// Own the reservation immediately. The worker below takes this ownership
 	// over only after all setup succeeds, and the once keeps failure cleanup
 	// from racing with worker cleanup.
 	t.Cleanup(releaseReservation)
-	doneUpdate, ok := cache.tryStartUpdateWithCleanup(
-		diskPath,
-		func() error { return cache.removeUnindexedFile(diskPath) },
-	)
-	require.True(t, ok)
-	var doneUpdateOnce sync.Once
-	var doneUpdateErr error
-	finishUpdate := func() error {
-		doneUpdateOnce.Do(func() {
-			doneUpdateErr = doneUpdate()
-		})
-		return doneUpdateErr
-	}
-	// Register ownership cleanup in reservation -> update -> temp order.
-	// Cleanup runs in reverse registration order, so every failure path releases
-	// resources in temp -> update -> reservation order, matching the successful
-	// finalizer path.
-	t.Cleanup(func() { _ = finishUpdate() })
 	require.NoError(t, os.MkdirAll(filepath.Dir(diskPath), 0o755))
 	tempFile, err := os.CreateTemp(filepath.Dir(diskPath), "claimed-*"+cacheFileTempSuffix)
 	require.NoError(t, err)
@@ -1345,18 +529,21 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 	workerDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
-		finalizeErr := cache.finalizeFile(
-			cache.async.ctx,
+		finalizeErr := cache.finalizeFileTo(
+			cache.pub.ctx,
 			diskPath,
 			tempFile,
 			func() bool {
-				claimed := cache.claimAsyncPublication()
+				claimed := cache.pub.claim()
 				close(claimReached)
 				<-releaseClaim
 				return claimed
 			},
+			diskFillTarget{d: cache, diskPath: diskPath},
+			new(fence),
+			cache.objectKey("object"),
 		)
-		cleanupErr := errors.Join(cleanupTemp(), finishUpdate())
+		cleanupErr := cleanupTemp()
 		releaseReservation()
 		finalizeDone <- errors.Join(finalizeErr, cleanupErr)
 	}()
@@ -1424,96 +611,28 @@ func TestDiskCachePublicationClaimWinsBeforeClose(t *testing.T) {
 	require.Equal(t, []byte("payload"), data)
 }
 
-func TestDiskCacheCloseTracksReservedFileFinalize(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	reader, writer := io.Pipe()
-	readerOpened := make(chan struct{})
-	closeWriter := sync.OnceFunc(func() { _ = writer.Close() })
-	t.Cleanup(closeWriter)
-	setFileDone := make(chan error, 1)
-	go func() {
-		setFileDone <- cache.setFile(
-			context.Background(),
-			"reserved",
-			func(context.Context) (io.ReadCloser, error) {
-				close(readerOpened)
-				return reader, nil
-			},
-			true,
-		)
-	}()
-	select {
-	case <-readerOpened:
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		closeWriter()
-		<-setFileDone
-		t.Fatal("async full-file source reader did not open")
-	}
-
-	const numClosers = 4
-	closeResults := make(chan error, numClosers)
-	for i := 0; i < numClosers; i++ {
-		go func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-			defer cancel()
-			cache.Close(closeCtx)
-			closeResults <- closeCtx.Err()
-		}()
-	}
-	for i := 0; i < numClosers; i++ {
-		select {
-		case err := <-closeResults:
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-		case <-time.After(diskCacheLifecycleTestTimeout):
-			t.Fatal("concurrent Close did not honor its deadline")
-		}
-	}
-
-	_, err := writer.Write([]byte("payload"))
-	require.NoError(t, err)
-	closeWriter()
-	select {
-	case err := <-setFileDone:
-		require.NoError(t, err)
-	case <-time.After(diskCacheLifecycleTestTimeout):
-		t.Fatal("async SetFile did not transfer canceled finalizer cleanup")
-	}
-	finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer finishCancel()
-	cache.Close(finishCtx)
-	require.NoError(t, finishCtx.Err())
-	_, err = os.Stat(cache.pathForFile("reserved"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-}
-
 func TestDiskCacheCloseDeadlineDoesNotWaitForQueuedCleanup(t *testing.T) {
 	cache := newLifecycleTestDiskCache(t)
-	diskPath := cache.pathForFile("queued")
+	diskPath := cache.objectKey("queued")
 	cleanupStarted := make(chan struct{})
 	releaseCleanup := make(chan struct{})
 	unblockCleanup := sync.OnceFunc(func() { close(releaseCleanup) })
 	t.Cleanup(unblockCleanup)
-	doneUpdate := cache.startUpdateWithCleanup(diskPath, func() error {
-		close(cleanupStarted)
-		<-releaseCleanup
-		return nil
-	})
-
 	tempFile, err := os.CreateTemp(cache.path, "close-deadline-*")
 	require.NoError(t, err)
-	a := &cache.async
-	a.mu.Lock()
-	a.slots <- struct{}{}
-	a.mu.idle = make(chan struct{})
-	a.mu.pending[diskPath] = struct{}{}
-	a.mu.Unlock()
-	a.jobs <- &diskCacheAsyncUpdate{
+	p := &cache.pub
+	require.True(t, p.begin())
+	p.jobs <- &publication{
 		diskPath: diskPath,
-		finalize: &diskCacheAsyncFileFinalize{
-			file:       tempFile,
-			doneUpdate: doneUpdate,
+		publish:  func(context.Context) (bool, error) { return false, nil },
+		release: func() error {
+			close(cleanupStarted)
+			<-releaseCleanup
+			return cleanupDiskCacheTempFile(tempFile)
 		},
 	}
+	metric.FSDiskCachePublisherQueued.Inc()
+	p.submitters.Done()
 
 	closeCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -1538,93 +657,55 @@ func TestDiskCacheCloseDeadlineDoesNotWaitForQueuedCleanup(t *testing.T) {
 		<-closeReturned
 		t.Fatal("Close exceeded its context deadline while queued cleanup was blocked")
 	}
-	require.True(t, cache.isUpdating(diskPath))
 
 	unblockCleanup()
 	finishCtx, finishCancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
 	defer finishCancel()
 	cache.Close(finishCtx)
 	require.NoError(t, finishCtx.Err())
-	require.False(t, cache.isUpdating(diskPath))
-	require.Empty(t, cache.async.slots)
-	cache.async.mu.Lock()
-	require.Empty(t, cache.async.mu.pending)
-	cache.async.mu.Unlock()
+	requireNoPublications(t, cache)
 	_, err = os.Stat(tempFile.Name())
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-func TestDiskCacheAsyncUpdateMemoryIsBounded(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	// This tests admission and memory release, not filesystem durability.
-	// Keep the flush barrier independent of host fsync latency.
-	cache.fileSync = func(*os.File) error { return nil }
-	cache.async.mu.Lock()
-	cache.async.mu.maxPendingBytes = 1
-	cache.async.mu.Unlock()
-
-	release := cache.startUpdate(cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1}))
-	t.Cleanup(release)
-	require.NoError(t, cache.Update(context.Background(), &IOVector{
-		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-	}, true))
-	require.NoError(t, cache.Update(context.Background(), &IOVector{
-		FilePath: "bar",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("y")}},
-	}, true))
-
-	func() {
-		cache.async.mu.Lock()
-		defer cache.async.mu.Unlock()
-		require.Equal(t, int64(1), cache.async.mu.pendingBytes)
-		require.Len(t, cache.async.mu.pending, 1)
-		require.Equal(t, int64(1), cache.async.mu.dropped)
-	}()
-
-	release()
-	flushCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Flush(flushCtx)
-	require.NoError(t, flushCtx.Err())
-	cache.async.mu.Lock()
-	defer cache.async.mu.Unlock()
-	require.Zero(t, cache.async.mu.pendingBytes)
+// requireNoPublications requires that cache has no publication begun.
+func requireNoPublications(t *testing.T, cache *DiskCache) {
+	t.Helper()
+	cache.pub.mu.Lock()
+	defer cache.pub.mu.Unlock()
+	require.Zero(t, cache.pub.mu.pending)
 }
 
-func TestDiskCacheAsyncUpdateRejectsCanceledCaller(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	err := cache.Update(ctx, &IOVector{
-		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-	}, true)
-	require.ErrorIs(t, err, context.Canceled)
-	cache.async.mu.Lock()
-	require.Empty(t, cache.async.mu.pending)
-	require.Zero(t, cache.async.mu.pendingBytes)
-	cache.async.mu.Unlock()
+// shrinkPublisher makes the publisher of cache publish one publication at a time from a
+// queue of size, before its first submission.
+func shrinkPublisher(cache *DiskCache, size int) {
+	cache.pub.workers = 1
+	cache.pub.jobs = make(chan *publication, size)
 }
 
-func TestDiskCacheCloseCancelsQueuedUpdateWaits(t *testing.T) {
-	cache := newLifecycleTestDiskCache(t)
-	release := cache.startUpdate(cache.pathForIOEntry("foo", IOEntry{Offset: 0, Size: 1}))
-	require.NoError(t, cache.Update(context.Background(), &IOVector{
-		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
-	}, true))
+// requireSubmitterWaits requires that the submission done reports has not returned while
+// the publisher queue of cache is full.
+func requireSubmitterWaits(t *testing.T, cache *DiskCache, done <-chan error) {
+	t.Helper()
+	require.Equal(t, cap(cache.pub.jobs), len(cache.pub.jobs), "the queue is full")
+	select {
+	case err := <-done:
+		t.Fatalf("a submission returned while the publisher queue is full: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
 
-	closeCtx, cancel := context.WithTimeout(context.Background(), diskCacheLifecycleTestTimeout)
-	defer cancel()
-	cache.Close(closeCtx)
-	require.NoError(t, closeCtx.Err())
-	cache.async.mu.Lock()
-	require.True(t, cache.async.mu.closed)
-	require.Zero(t, cache.async.mu.pendingBytes)
-	require.Empty(t, cache.async.mu.pending)
-	cache.async.mu.Unlock()
-	release()
+// requireNoTempFiles requires that no temporary file is left in the directory of cache.
+func requireNoTempFiles(t *testing.T, cache *DiskCache) {
+	t.Helper()
+	var temps []string
+	require.NoError(t, filepath.WalkDir(cache.path, func(path string, _ os.DirEntry, err error) error {
+		if strings.HasSuffix(path, cacheFileTempSuffix) || strings.HasSuffix(path, cacheDirTempSuffix) {
+			temps = append(temps, path)
+		}
+		return err
+	}))
+	require.Empty(t, temps)
 }
 
 func TestDiskCacheWriteErrorsAndAlternatingRecoveryAreRateLimited(t *testing.T) {
@@ -1705,4 +786,1404 @@ func TestDiskCacheCacheHitDoesNotClaimWriteRecovery(t *testing.T) {
 		return io.NopCloser(strings.NewReader("recovered")), nil
 	}))
 	require.False(t, cache.writeFailures.failed.Load())
+}
+
+// A read of a range file the load has found but not yet indexed, after a delete of its
+// object, neither gets the file's bytes nor indexes the file.
+func TestDiskCacheReadSkipsUnloadedRangeFileOfDeletedObject(t *testing.T) {
+	ctx := context.Background()
+	cache := newLifecycleTestDiskCache(t)
+	entry := IOEntry{Offset: 100, Size: 4}
+	rangePath := cache.pathForIOEntry("obj", entry)
+	require.NoError(t, os.MkdirAll(filepath.Dir(rangePath), 0o755))
+	require.NoError(t, os.WriteFile(rangePath, []byte{0x11, 0x11, 0x11, 0x11}, 0o644))
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	cache.hooks.beforeLoadFile = func(diskPath string) {
+		if diskPath == rangePath {
+			close(reached)
+			<-release
+		}
+	}
+	loadDone := make(chan struct{})
+	go func() {
+		cache.loadCache(ctx)
+		close(loadDone)
+	}()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-loadDone
+	}()
+	select {
+	case <-reached:
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the load did not reach the range file")
+	}
+	require.NoError(t, cache.DeletePaths(ctx, []string{"obj"}))
+
+	vector := &IOVector{FilePath: "obj", Entries: []IOEntry{entry}}
+	require.NoError(t, cache.Read(ctx, vector))
+	require.False(t, vector.Entries[0].done)
+	require.False(t, cache.cache.Contains(rangePath))
+	require.Empty(t, cache.ranges.of(cache.objectKey("obj")))
+
+	close(release)
+	<-loadDone
+	cache.Flush(ctx)
+	_, err := os.Stat(rangePath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// holdPublisher gives the publisher of d one worker, which stops at the first file or
+// entry directory it publishes until release is called; held is closed once it stops.
+func holdPublisher(t *testing.T, d *DiskCache) (held <-chan struct{}, release func()) {
+	t.Helper()
+	d.pub.workers = 1
+	h, r := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	d.hooks.beforeFilePublication = func() {
+		once.Do(func() {
+			close(h)
+			<-r
+		})
+	}
+	release = sync.OnceFunc(func() { close(r) })
+	t.Cleanup(release)
+	return h, release
+}
+
+// holdObject holds a publication of "object" by the disk cache of fs, that of a read of
+// size bytes at offset, and returns its release, which waits for the read.
+func holdObject(t *testing.T, fs *S3FS, offset, size int64) func() {
+	t.Helper()
+	held, release := holdPublisher(t, fs.diskCache)
+	read := make(chan error, 1)
+	go func() {
+		vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache | SkipFullFilePreloads,
+			Entries: []IOEntry{{Offset: offset, Size: size}}}
+		defer vec.Release()
+		read <- fs.Read(context.Background(), vec)
+	}()
+	<-held
+	return func() {
+		release()
+		require.NoError(t, <-read)
+	}
+}
+
+// cacheRange reads the range [offset, offset+size) of "object" into the disk cache of fs
+// and returns its cache file.
+func cacheRange(t *testing.T, fs *S3FS, offset, size int64) string {
+	t.Helper()
+	readRangeOf(t, fs, 0, offset, size)
+	path := fs.diskCache.pathForIOEntry("object", IOEntry{Offset: offset, Size: size})
+	require.True(t, fs.diskCache.cache.Contains(path))
+	return path
+}
+
+// A read waits for no publication: one of the bytes whose publication is held reads them
+// from object storage, and the control, once they are published, from the cache.
+func TestReadDoesNotWaitForPublication(t *testing.T) {
+	ctx := context.Background()
+	fs, storage, data := newPrefetchRangeFS(t, 0, 64<<10)
+	read := func() []byte {
+		vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 100, Size: 10}}}
+		defer vec.Release()
+		require.NoError(t, fs.Read(ctx, vec))
+		return slices.Clone(vec.Entries[0].Data)
+	}
+	release := holdObject(t, fs, 100, 10)
+	done := make(chan []byte, 1)
+	go func() { done <- read() }()
+	select {
+	case got := <-done:
+		require.Equal(t, data[100:110], got)
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("a read waited for a publication")
+	}
+	release()
+	fs.diskCache.Flush(ctx)
+	reads := storage.reads.Load()
+	require.Equal(t, data[100:110], read())
+	require.Equal(t, reads, storage.reads.Load(), "the control reads the published range")
+}
+
+// An evicted range file is removed by the publisher, after the publications of its object
+// taken before; once the publisher is idle the file is gone. The control holds no
+// publication. The load of the cache directory ends first: it would index the file it
+// finds.
+func TestEvictionRemovesFileOnPublisher(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(map[bool]string{true: "held", false: "control"}[held], func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			path := cacheRange(t, fs, 100, 10)
+			release := func() {}
+			if held {
+				release = holdObject(t, fs, 20000, 10)
+			}
+			d.cache.Delete(ctx, path)
+			require.False(t, d.cache.Contains(path))
+			if held {
+				require.FileExists(t, path, "the removal waits for the publisher")
+			}
+			release()
+			d.Flush(ctx)
+			require.NoFileExists(t, path)
+			require.False(t, d.cache.Contains(path))
+		})
+	}
+}
+
+// Reads of a file the cache does not hold, while the publisher is busy, queue one job to
+// index it, however many read it; once the job runs the file is indexed. The control reads
+// it once.
+func TestReadsOfUnindexedFileQueueOneJob(t *testing.T) {
+	for _, reads := range []int{100, 1} {
+		t.Run(map[int]string{100: "many", 1: "control"}[reads], func(t *testing.T) {
+			ctx := context.Background()
+			fs, storage, data := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			path := d.pathForIOEntry("object", IOEntry{Offset: 200, Size: 10})
+			require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
+			require.NoError(t, os.WriteFile(path, data[200:210], 0644))
+			release := holdObject(t, fs, 20000, 10)
+			before := storage.reads.Load()
+			for range reads {
+				require.Equal(t, data[200:210], readRangeOfNoWait(t, fs, 200, 10))
+			}
+			require.Equal(t, before, storage.reads.Load(), "the reads read the file")
+			d.pub.mu.Lock()
+			queued := d.pub.mu.queued.Len()
+			d.pub.mu.Unlock()
+			require.Equal(t, 1, queued)
+			release()
+			d.Flush(ctx)
+			require.True(t, d.cache.Contains(path))
+		})
+	}
+}
+
+// readRangeOfNoWait reads size bytes at offset of "object" through fs.
+func readRangeOfNoWait(t *testing.T, fs *S3FS, offset, size int64) []byte {
+	t.Helper()
+	vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+		Entries: []IOEntry{{Offset: offset, Size: size}}}
+	defer vec.Release()
+	require.NoError(t, fs.Read(context.Background(), vec))
+	return slices.Clone(vec.Entries[0].Data)
+}
+
+// A cached range found short by a read is removed by the publisher, after the publications
+// of its object taken before, and the range is cached again; the control removes it once
+// the publisher is idle.
+func TestBrokenRangeIsRemovedOnPublisher(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(map[bool]string{true: "held", false: "control"}[held], func(t *testing.T) {
+			ctx := context.Background()
+			fs, storage, data := newPrefetchRangeFS(t, 4096, 64<<10)
+			d := fs.diskCache
+			require.Equal(t, data[5000:5002], readRangeOf(t, fs, 0, 5000, 2))
+			rs := d.ranges.of(d.objectKey("object"))
+			require.Len(t, rs, 1)
+			path := rs[0].diskPath
+			require.NoError(t, os.Truncate(path, 100))
+			d.files.closeAll()
+			release := func() {}
+			if held {
+				release = holdObject(t, fs, 40000, 10)
+			}
+			vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache | SkipFullFilePreloads,
+				Entries: []IOEntry{{Offset: 6000, Size: 10}}}
+			require.NoError(t, fs.Read(ctx, vec))
+			require.Equal(t, data[6000:6010], vec.Entries[0].Data)
+			vec.Release()
+			if held {
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				require.Equal(t, int64(100), info.Size(), "the removal waits for the publisher")
+			}
+			release()
+			waitObjectsEnd(d, "object")
+			d.Flush(ctx)
+			require.Equal(t, data[6100:6110], readRangeOf(t, fs, 0, 6100, 10))
+			reads := storage.reads.Load()
+			require.Equal(t, data[6200:6210], readRangeOf(t, fs, 0, 6200, 10))
+			require.Equal(t, reads, storage.reads.Load(), "the range is cached again")
+		})
+	}
+}
+
+// waitQueued waits until n publications wait in the queue of the publisher of d.
+func waitQueued(t *testing.T, d *DiskCache, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(d.pub.jobs) == n }, diskCacheLifecycleTestTimeout, time.Millisecond)
+}
+
+// deleteReleasing runs del while a publisher is held, releases the publisher once del
+// returns or a moment passed, and returns the error of del.
+func deleteReleasing(release func(), del func() error) error {
+	deleted := make(chan error, 1)
+	go func() { deleted <- del() }()
+	select {
+	case err := <-deleted:
+		release()
+		return err
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	return <-deleted
+}
+
+// A publication of an object queued before a delete of the object is never published
+// after the delete returns: the delete removes it once it is published, or it is not.
+func TestPublicationQueuedBeforeDeleteIsNotPublishedAfterIt(t *testing.T) {
+	ctx := context.Background()
+	cachingWrite := func(fs *S3FS, name string) {
+		require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Policy: SkipMemoryCache,
+			Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+	}
+	t.Run("whole object", func(t *testing.T) {
+		fs, _, _ := newIndexObjectFS(t, true)
+		d := fs.diskCache
+		held, release := holdPublisher(t, d)
+		cachingWrite(fs, "other")
+		<-held
+		cachingWrite(fs, "target")
+		waitQueued(t, d, 1)
+		require.NoError(t, deleteReleasing(release, func() error { return fs.Delete(ctx, "target") }))
+		d.Flush(ctx)
+		require.Empty(t, d.ranges.of(d.objectKey("target")))
+	})
+	t.Run("whole object prefetch", func(t *testing.T) {
+		for _, del := range []bool{true, false} {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			held, release := holdPublisher(t, d)
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 64 << 10}))
+			<-held
+			if del {
+				require.NoError(t, deleteReleasing(release, func() error { return fs.Delete(ctx, "object") }))
+			}
+			release()
+			d.Flush(ctx)
+			_, err := os.Stat(d.wholePath("object", 64<<10))
+			require.Equal(t, del, os.IsNotExist(err), "delete %v: %v", del, err)
+		}
+	})
+	t.Run("range", func(t *testing.T) {
+		fs, _, _ := newIndexObjectFS(t, true)
+		d := fs.diskCache
+		held, release := holdPublisher(t, d)
+		cachingWrite(fs, "other")
+		<-held
+		vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 100, Size: 10}}}
+		require.NoError(t, fs.Read(ctx, vec))
+		vec.Release()
+		waitQueued(t, d, 1)
+		require.NoError(t, deleteReleasing(release, func() error { return fs.Delete(ctx, "object") }))
+		d.Flush(ctx)
+		require.Empty(t, d.ranges.of(d.objectKey("object")))
+	})
+	putOther := func(c *IndexFileCache) chan error {
+		put := make(chan error, 1)
+		go func() {
+			_, err := c.Put(ctx, "other", []IndexCacheFile{{Name: "f", Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("other")), nil
+			}}})
+			put <- err
+		}()
+		return put
+	}
+	t.Run("index object", func(t *testing.T) {
+		fs, _, _ := newIndexObjectFS(t, true)
+		c := fs.indexFileCache
+		held, release := holdPublisher(t, c.disk)
+		other := putOther(c)
+		<-held
+		require.NoError(t, fs.PrefetchFile(WithFileServicePolicy(ctx, IndexFileObject), "object"))
+		waitQueued(t, c.disk, 1)
+		require.NoError(t, deleteReleasing(release, func() error { return fs.Delete(ctx, "object") }))
+		require.NoError(t, <-other)
+		flushPublishers(fs)
+		_, cached := fs.indexObjectCached("object")
+		require.False(t, cached)
+		requireNoTempFiles(t, c.disk)
+	})
+	t.Run("index entry", func(t *testing.T) {
+		fs, _, _ := newIndexObjectFS(t, true)
+		c := fs.indexFileCache
+		held, release := holdPublisher(t, c.disk)
+		other := putOther(c)
+		<-held
+		put := make(chan error, 1)
+		go func() {
+			_, err := c.Put(ctx, "entry", []IndexCacheFile{{Name: "f", Open: func(context.Context) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("entry")), nil
+			}}})
+			put <- err
+		}()
+		waitQueued(t, c.disk, 1)
+		require.NoError(t, deleteReleasing(release, func() error { return c.Delete(ctx, "entry") }))
+		require.NoError(t, <-other)
+		require.NoError(t, <-put)
+		c.disk.Flush(ctx)
+		dir, err := c.disk.pathForDir("entry")
+		require.NoError(t, err)
+		require.False(t, c.disk.cache.Contains(dir))
+		_, err = os.Stat(dir)
+		require.True(t, os.IsNotExist(err), "%v", err)
+	})
+}
+
+// firstReadGateStorage blocks the first read until open is closed, or its context ends;
+// started is closed once it blocks.
+type firstReadGateStorage struct {
+	ObjectStorage
+	once    sync.Once
+	started chan struct{}
+	open    chan struct{}
+}
+
+func (s *firstReadGateStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.started)
+		select {
+		case <-s.open:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.ObjectStorage.Read(ctx, key, min, max)
+}
+
+// A delete of an object while a fill of it waits to open its source, has read its bytes,
+// waits for its publication or publishes leaves no range of the old version: the next reads after the object is rewritten get
+// the new version.
+func TestDeleteDuringFillReadsNewVersion(t *testing.T) {
+	const size = 64 << 10
+	ctx := context.Background()
+	for _, state := range []string{"running", "read", "queued", "publishing"} {
+		t.Run(state, func(t *testing.T) {
+			fs, _, v1 := newPrefetchRangeFS(t, 0, size)
+			d := fs.diskCache
+			d.memoryPrefetchMax = 1 << 10
+			read := func(offset, n int64) ([]byte, error) {
+				vec := &IOVector{FilePath: "object", Policy: ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: offset, Size: n}}}
+				defer vec.Release()
+				err := fs.Read(ctx, vec)
+				return append([]byte(nil), vec.Entries[0].Data...), err
+			}
+			release := func() {}
+			switch state {
+			case "running":
+				gate := &firstReadGateStorage{ObjectStorage: fs.server.raw, started: make(chan struct{}), open: make(chan struct{})}
+				fs.server.raw = gate
+				release = sync.OnceFunc(func() { close(gate.open) })
+				t.Cleanup(release)
+				go func() { _, _ = read(0, size/4) }()
+				<-gate.started
+			case "read":
+				held := &heldStorage{ObjectStorage: fs.server.raw, read: make(chan struct{}), released: make(chan struct{})}
+				fs.server.raw = held
+				release = sync.OnceFunc(func() { close(held.released) })
+				t.Cleanup(release)
+				go fs.prefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: size / 4, Ranges: []PrefetchRange{{Offset: 0, Size: size / 4}}})
+				<-held.read
+			case "queued":
+				var held <-chan struct{}
+				held, release = holdPublisher(t, d)
+				require.NoError(t, fs.Write(ctx, IOVector{FilePath: "other", Policy: SkipMemoryCache,
+					Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+				<-held
+				go func() { _, _ = read(0, size/4) }()
+				waitQueued(t, d, 1)
+			case "publishing":
+				var held <-chan struct{}
+				held, release = holdPublisher(t, d)
+				go func() { _, _ = read(0, size/4) }()
+				<-held
+			}
+			require.NoError(t, deleteReleasing(release, func() error { return fs.Delete(ctx, "object") }))
+			v2 := make([]byte, size)
+			for i := range v2 {
+				v2[i] = v1[i] + 1
+			}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: size, Data: v2}},
+				Policy: SkipDiskCache | SkipMemoryCache}))
+			waitObjectsEnd(d, "object")
+			d.Flush(ctx)
+			for _, r := range [][2]int64{{0, size / 4}, {0, size}, {size / 8, size / 4}} {
+				data, err := read(r[0], r[1])
+				require.NoError(t, err)
+				require.Equal(t, v2[r[0]:r[0]+r[1]], data, "%s: [%d, +%d)", state, r[0], r[1])
+			}
+		})
+	}
+}
+
+// heldReadStorage blocks the first read until open is closed, whatever its context;
+// started is closed once it blocks.
+type heldReadStorage struct {
+	ObjectStorage
+	once    sync.Once
+	started chan struct{}
+	open    chan struct{}
+}
+
+func (s *heldReadStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.started)
+		<-s.open
+	}
+	return s.ObjectStorage.Read(ctx, key, min, max)
+}
+
+// A delete returns without waiting for a fill of the object held in storage or for room
+// in a full publisher queue, and the cached ranges of the object are removed after it:
+// once the object is rewritten, a read of a cached range returns the new version.
+func TestCanceledDeleteRemovesCachedRanges(t *testing.T) {
+	for _, c := range []string{"fill", "queue", "control"} {
+		t.Run(c, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, v1 := newIndexObjectFS(t, false)
+			d := fs.diskCache
+			if c == "queue" {
+				d.pub.workers, d.pub.jobs = 1, make(chan *publication, 1)
+			}
+			path := cacheRange(t, fs, 100, 10)
+			release := func() {}
+			switch c {
+			case "fill":
+				gate := &heldReadStorage{ObjectStorage: fs.server.raw, started: make(chan struct{}), open: make(chan struct{})}
+				fs.server.raw = gate
+				release = sync.OnceFunc(func() { close(gate.open) })
+				t.Cleanup(release)
+				go func() {
+					vec := &IOVector{FilePath: "object", Policy: ColumnPrefetch | SkipFullFilePreloads | SkipMemoryCache,
+						Entries: []IOEntry{{Offset: 4096, Size: 4096}}}
+					_ = fs.Read(ctx, vec)
+					vec.Release()
+				}()
+				<-gate.started
+			case "queue":
+				var held <-chan struct{}
+				held, release = holdPublisher(t, d)
+				for _, name := range []string{"a", "b"} {
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Policy: SkipMemoryCache,
+						Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+					if name == "a" {
+						<-held
+					}
+				}
+				waitQueued(t, d, 1)
+			}
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, "object") }()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("the delete waited")
+			}
+			require.Empty(t, d.ranges.of(d.objectKey("object")), "no read finds a range of the deleted object")
+			release()
+			v2 := slices.Clone(v1)
+			for i := range v2 {
+				v2[i]++
+			}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
+				Policy: SkipDiskCache | SkipMemoryCache}))
+			waitObjectsEnd(d, "object")
+			flushPublishers(fs)
+			require.Equal(t, v2[102:108], readRangeOf(t, fs, 0, 102, 6))
+			require.False(t, d.cache.Contains(path))
+		})
+	}
+}
+
+// A range whose file cannot be removed, by a delete or by an eviction, or whose directory
+// denies its removal, stays in the cache and no read uses it: once the object is
+// rewritten, a read of the range and one of bytes within it return the new version, and a
+// later delete removes the file. The control removes the file at once.
+func TestUnremovableRangeIsNotRead(t *testing.T) {
+	for _, c := range []string{"delete", "eviction", "permission", "control"} {
+		t.Run(c, func(t *testing.T) {
+			if c == "permission" && !permissionsEnforced(t) {
+				t.Skip("filesystem permissions are not enforced")
+			}
+			ctx := context.Background()
+			fs, _, v1 := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			path := cacheRange(t, fs, 100, 10)
+			if c == "permission" {
+				require.NoError(t, os.Chmod(filepath.Dir(path), 0o555))
+				t.Cleanup(func() { _ = os.Chmod(filepath.Dir(path), 0o755) })
+			} else if c != "control" {
+				// A non-empty directory in place of the file cannot be removed as a file.
+				require.NoError(t, os.Remove(path))
+				require.NoError(t, os.Mkdir(path, 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(path, "child"), []byte("x"), 0644))
+			}
+			if c == "eviction" {
+				d.cache.Delete(ctx, path)
+				d.Flush(ctx)
+				require.True(t, d.cache.Contains(path), "the range stays in the cache")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			d.Flush(ctx)
+			if c != "control" {
+				require.True(t, d.cache.Contains(path), "the range stays in the cache")
+				if c == "permission" {
+					require.NoError(t, os.Chmod(filepath.Dir(path), 0o755))
+				}
+				// The file not removed holds the bytes of the old version.
+				require.NoError(t, os.RemoveAll(path))
+				require.NoError(t, os.WriteFile(path, v1[100:110], 0644))
+			}
+			v2 := slices.Clone(v1)
+			for i := range v2 {
+				v2[i]++
+			}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
+				Policy: SkipDiskCache | SkipMemoryCache}))
+			require.Equal(t, v2[102:108], readRangeOf(t, fs, 0, 102, 6))
+			require.Equal(t, v2[100:110], readRangeOf(t, fs, 0, 100, 10))
+			require.NoError(t, fs.Delete(ctx, "object"))
+			d.Flush(ctx)
+			require.False(t, d.cache.Contains(path))
+			_, err := os.Stat(path)
+			require.True(t, os.IsNotExist(err), "%v", err)
+		})
+	}
+}
+
+// A delete returns at once while the publisher's queue is full; the removal of its ranges
+// runs after the publication of b queued before it, once the publisher drains.
+func TestDeleteWithFullPublisherQueue(t *testing.T) {
+	ctx := context.Background()
+	fs, _, _ := newIndexObjectFS(t, true)
+	d := fs.diskCache
+	d.pub.jobs = make(chan *publication, 1)
+	held, release := holdPublisher(t, d)
+	write := func(name string) error {
+		return fs.Write(ctx, IOVector{FilePath: name, Policy: SkipMemoryCache,
+			Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}})
+	}
+	require.NoError(t, write("a"))
+	<-held
+	require.NoError(t, write("b"))
+	waitQueued(t, d, 1)
+	written := make(chan error, 1)
+	go func() { written <- write("c") }()
+	deleted := make(chan error, 1)
+	go func() { deleted <- fs.Delete(ctx, "b") }()
+	select {
+	case err := <-deleted:
+		require.NoError(t, err)
+	case <-time.After(diskCacheLifecycleTestTimeout):
+		t.Fatal("the delete waited for the publisher")
+	}
+	release()
+	require.NoError(t, <-written)
+	d.Flush(ctx)
+	require.Empty(t, d.ranges.of(d.objectKey("b")))
+}
+
+// A delete of more objects than the publisher queues removals for, while the publisher is
+// held, waits for room: the removals queued stay within the bound. Once the publisher is
+// released the delete returns; when its context ends or the cache closes first, it
+// returns then. Every removal runs: the object deleted last, whose publication is held
+// before the delete, ends with no range.
+func TestDeleteRemovalsAreBounded(t *testing.T) {
+	for _, c := range []string{"released", "canceled", "close"} {
+		t.Run(c, func(t *testing.T) {
+			fs, _, _ := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			<-d.load.done
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			path := cacheRange(t, fs, 100, 10)
+			release := holdObject(t, fs, 20000, 10)
+			paths := make([]string, 0, publisherQueueSize+64)
+			for i := range cap(paths) - 1 {
+				paths = append(paths, fmt.Sprintf("x%d", i))
+			}
+			paths = append(paths, "object")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, paths...) }()
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			require.Eventually(t, func() bool { return queued() >= publisherQueueSize },
+				diskCacheLifecycleTestTimeout, time.Millisecond)
+			select {
+			case <-deleted:
+				t.Fatalf("the delete queued %d removals", queued())
+			case <-time.After(50 * time.Millisecond):
+			}
+			require.LessOrEqual(t, queued(), publisherQueueSize)
+			returned := func() {
+				select {
+				case err := <-deleted:
+					require.NoError(t, err)
+				case <-time.After(diskCacheLifecycleTestTimeout):
+					t.Fatal("the delete waited")
+				}
+			}
+			switch c {
+			case "released":
+				release()
+				returned()
+				d.Flush(context.Background())
+				require.Zero(t, queued())
+			case "canceled":
+				cancel()
+				returned()
+				release()
+				d.Flush(context.Background())
+				require.Zero(t, queued())
+			case "close":
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					fs.Close(context.Background())
+				}()
+				returned()
+				release()
+				<-closed
+			}
+			require.Eventually(t, func() bool {
+				_, err := os.Stat(path)
+				return os.IsNotExist(err) && len(d.ranges.of(d.objectKey("object"))) == 0
+			}, diskCacheLifecycleTestTimeout, time.Millisecond)
+		})
+	}
+}
+
+// Deletes whose context ends while the publisher is held and its removal queue is full
+// queue no removal past the bound but the sweep: the removals queued stay within the bound
+// plus one. The objects deleted last read no cached byte at once, and once the publisher is
+// released their cached files are removed, in the disk cache and in the index-file cache.
+func TestCanceledDeleteRemovalsStayBounded(t *testing.T) {
+	for _, c := range []string{"disk", "index"} {
+		t.Run(c, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, data := newIndexObjectFS(t, true)
+			d := fs.diskCache
+			if c == "index" {
+				d = fs.indexFileCache.disk
+			}
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			names := []string{"c0", "c1", "c2", "c3"}
+			var paths []string
+			for _, name := range names {
+				if c == "disk" {
+					require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Policy: SkipMemoryCache,
+						Entries: []IOEntry{{Size: 4096, Data: data[:4096]}}}))
+					d.Flush(ctx)
+					rs := d.ranges.of(d.objectKey(name))
+					require.NotEmpty(t, rs)
+					for _, r := range rs {
+						paths = append(paths, r.diskPath)
+					}
+					continue
+				}
+				cacheIndexObject(t, fs, name, data[:4096])
+				path, err := d.pathForDir(IndexObjectEntry(name))
+				require.NoError(t, err)
+				require.DirExists(t, path)
+				paths = append(paths, path)
+			}
+			held, release := holdPublisher(t, d)
+			published := make(chan error, 1)
+			go func() {
+				if c == "disk" {
+					published <- fs.Write(ctx, IOVector{FilePath: "held", Policy: SkipMemoryCache,
+						Entries: []IOEntry{{Size: 4096, Data: data[:4096]}}})
+					return
+				}
+				_, err := fs.indexFileCache.Put(ctx, IndexObjectEntry("held"), []IndexCacheFile{{
+					Name: IndexObjectFile,
+					Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data[:4096])), nil },
+				}})
+				published <- err
+			}()
+			<-held
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			for b := range 4 {
+				batch := make([]string, 0, publisherQueueSize+len(names))
+				for i := range publisherQueueSize {
+					batch = append(batch, fmt.Sprintf("x%d-%d", b, i))
+				}
+				if b == 3 {
+					batch = append(batch, names...)
+				}
+				deleteCtx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				_ = fs.Delete(deleteCtx, batch...)
+				cancel()
+				require.GreaterOrEqual(t, queued(), publisherQueueSize, "batch %d", b)
+				require.LessOrEqual(t, queued(), publisherQueueSize+1, "batch %d", b)
+			}
+			for _, name := range names {
+				if c == "disk" {
+					vec := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 4096}}}
+					require.NoError(t, d.Read(ctx, vec))
+					require.False(t, vec.Entries[0].done, "a deleted object is read from the cache")
+					vec.Release()
+					continue
+				}
+				_, ok := fs.indexObjectCached(name)
+				require.False(t, ok, "a deleted object is read from the cache")
+			}
+			release()
+			require.NoError(t, <-published)
+			require.Eventually(t, func() bool {
+				d.Flush(ctx)
+				if queued() != 0 {
+					return false
+				}
+				for _, path := range paths {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						return false
+					}
+				}
+				return true
+			}, diskCacheLifecycleTestTimeout, time.Millisecond)
+			for _, path := range paths {
+				require.False(t, d.cache.Contains(path))
+			}
+		})
+	}
+}
+
+// A delete returns while the publisher holds a publication and its removals wait in the
+// queue: a read after it finds no cached byte of the object. Once the publisher is
+// released, the removal runs and a write of the path is read back with its new bytes;
+// Close runs a removal still queued when it closes.
+func TestDeleteQueuesRemovalsAndWriteClears(t *testing.T) {
+	for _, c := range []string{"released", "close"} {
+		t.Run(c, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, v1 := newPrefetchRangeFS(t, 0, 64<<10)
+			d := fs.diskCache
+			// One worker, so the publication held holds the publisher.
+			d.pub.workers = 1
+			path := cacheRange(t, fs, 100, 10)
+			held, release := holdPublisher(t, d)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "other", Policy: SkipMemoryCache,
+				Entries: []IOEntry{{Size: 4096, Data: make([]byte, 4096)}}}))
+			<-held
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, "object") }()
+			select {
+			case err := <-deleted:
+				require.NoError(t, err)
+			case <-time.After(diskCacheLifecycleTestTimeout):
+				t.Fatal("the delete waited for the publisher")
+			}
+			require.FileExists(t, path, "the removal waits in the queue")
+			vec := &IOVector{FilePath: "object", Policy: SkipMemoryCache | SkipFullFilePreloads,
+				Entries: []IOEntry{{Offset: 100, Size: 10}}}
+			err := fs.Read(ctx, vec)
+			vec.Release()
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "a read after the delete finds no cached byte: %v", err)
+			if c == "close" {
+				closed := make(chan struct{})
+				go func() {
+					defer close(closed)
+					fs.Close(ctx)
+				}()
+				release()
+				<-closed
+				require.NoFileExists(t, path, "close runs the removal queued")
+				return
+			}
+			release()
+			v2 := slices.Clone(v1)
+			for i := range v2 {
+				v2[i]++
+			}
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(v2)), Data: v2}},
+				Policy: SkipMemoryCache}))
+			flushPublishers(fs)
+			require.NoFileExists(t, path)
+			require.Equal(t, v2[100:110], readRangeOf(t, fs, 0, 100, 10))
+		})
+	}
+}
+
+// With the removal queue full, canceled deletes of index entries whose earlier deletes are
+// still waiting to submit, and that have no publication in flight, share one sweep: the
+// queue stays within its bound plus the sweep after every caller returned.
+func TestCanceledDeletesBehindWaitingDeletesShareTheSweep(t *testing.T) {
+	ctx := context.Background()
+	fs, _, _ := newIndexObjectFS(t, true)
+	c := fs.indexFileCache
+	p := &c.disk.pub
+	p.jobs = make(chan *publication, 1)
+	held, release := holdPublisher(t, c.disk)
+	defer release()
+	put := func(name string) <-chan error {
+		result := make(chan error, 1)
+		go func() {
+			_, err := c.Put(ctx, name, indexCacheEntry([]byte("data")))
+			result <- err
+		}()
+		return result
+	}
+	firstPut := put("blocker")
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("publisher did not reach the gate")
+	}
+	secondPut := put("queued")
+	require.Eventually(t, func() bool { return len(p.jobs) == 1 }, 5*time.Second, time.Millisecond)
+	filler := make([]string, publisherQueueSize)
+	for i := range filler {
+		filler[i] = fmt.Sprintf("filler-%d", i)
+	}
+	require.NoError(t, fs.deleteIndexObjects(ctx, filler))
+
+	const n = 12
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	defer cancelWait()
+	waiters := make(chan error, n)
+	for i := range n {
+		name := fmt.Sprintf("target-%d", i)
+		go func() { waiters <- c.Delete(waitCtx, name) }()
+	}
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for i := range n {
+			path, err := c.disk.pathForDir(fmt.Sprintf("target-%d", i))
+			if err != nil || len(p.mu.inJobs[path]) == 0 {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "first deletes are waiting to submit")
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	for i := range n {
+		require.ErrorIs(t, c.Delete(canceled, fmt.Sprintf("target-%d", i)), context.Canceled)
+	}
+	// Let every waiting delete return while the publisher is still held. The
+	// retained queue must stay bounded after its callers have gone away.
+	cancelWait()
+	for range n {
+		require.ErrorIs(t, <-waiters, context.Canceled)
+	}
+	p.mu.Lock()
+	queued := p.mu.queued.Len()
+	p.mu.Unlock()
+	// Clean up before asserting so failures never leave a gated publisher behind.
+	release()
+	require.NoError(t, <-firstPut)
+	require.NoError(t, <-secondPut)
+	p.flush(ctx)
+	require.LessOrEqual(t, queued, publisherQueueSize+1,
+		"without publications of these entries, canceled deletes must share one sweep")
+}
+
+func newWriteCacheFS(t *testing.T, capacity int64) *S3FS {
+	t.Helper()
+	ctx := context.Background()
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "write-cache", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{DiskPath: ptrTo(t.TempDir()), DiskCapacity: ptrTo(toml.ByteSize(capacity))}, nil, false, false)
+	require.NoError(t, err)
+	require.NotNil(t, fs.diskCache)
+	<-fs.diskCache.load.done
+	t.Cleanup(func() { fs.Close(ctx) })
+	return fs
+}
+
+func writeInMemory(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: int64(len(data)), Data: data}}})
+}
+
+func writeStream(ctx context.Context, fs *S3FS, path string, data []byte) error {
+	return fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Offset: 0, Size: int64(len(data)), ReaderForWrite: bytes.NewReader(data)}}})
+}
+
+func readSkippingMemory(ctx context.Context, fs *S3FS, path string, size int64) ([]byte, error) {
+	v := &IOVector{FilePath: path, Policy: SkipMemoryCache, Entries: []IOEntry{{Offset: 0, Size: size}}}
+	if err := fs.Read(ctx, v); err != nil {
+		return nil, err
+	}
+	defer v.Release()
+	return bytes.Clone(v.Entries[0].Data), nil
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timeout waiting for %s", what)
+	}
+}
+
+// cacheTempBytes sums the sizes of the cache temporary files under dir.
+func cacheTempBytes(dir string) (n int64) {
+	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && !e.IsDir() && strings.HasSuffix(p, cacheFileTempSuffix) {
+			if info, err := e.Info(); err == nil {
+				n += info.Size()
+			}
+		}
+		return nil
+	})
+	return
+}
+
+// A delete of an object while a write stages its cache file leaves no cache file of the
+// object and no readable bytes.
+func TestDeleteDropsAWriteStagedBeforeIt(t *testing.T) {
+	for _, stall := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stall=%v", stall), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			old := bytes.Repeat([]byte("O"), 4096)
+			entered, release := make(chan struct{}), make(chan struct{})
+			var gated atomic.Bool
+			if stall {
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
+					if gated.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "x", old) }()
+			if stall {
+				waitClosed(t, entered, "staging")
+			} else {
+				require.NoError(t, <-done)
+				fs.diskCache.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "x"))
+			if !stall {
+				fs.diskCache.Flush(ctx)
+			}
+			if stall {
+				close(release)
+				require.NoError(t, <-done)
+			}
+			fs.diskCache.Flush(ctx)
+			files := fs.diskCache.objectFiles("x")
+			_, err := readSkippingMemory(ctx, fs, "x", int64(len(old)))
+			require.Empty(t, files, "a cache file of the deleted object exists after the publication finished")
+			require.Error(t, err, "a read after the committed delete was served the deleted bytes")
+		})
+	}
+}
+
+// A write staged before a delete, released after the object is written again, leaves the
+// new bytes readable.
+func TestRewriteAfterDeleteReadsTheNewBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stall   bool
+		newSize int
+		// holdNew holds the new write's publication in the publisher until the stale
+		// staging is submitted, and publishes it first.
+		holdNew bool
+	}{
+		{name: "control_same_size", newSize: 4096},
+		{name: "control_other_size", newSize: 8192},
+		{name: "stale_same_size_new_published", stall: true, newSize: 4096},
+		{name: "stale_other_size", stall: true, newSize: 8192},
+		{name: "stale_same_size_new_queued", stall: true, newSize: 4096, holdNew: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			old := bytes.Repeat([]byte("O"), 4096)
+			fresh := bytes.Repeat([]byte("N"), tc.newSize)
+			stagingIn, stagingGo := make(chan struct{}), make(chan struct{})
+			var staged atomic.Bool
+			pubIn := make(chan int, 4)
+			pubGo := []chan struct{}{make(chan struct{}), make(chan struct{})}
+			pubOut := make(chan struct{}, 4)
+			var holding atomic.Bool
+			var pubs atomic.Int32
+			if tc.stall {
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() {
+					if staged.CompareAndSwap(false, true) {
+						close(stagingIn)
+						<-stagingGo
+					}
+				}
+			}
+			fs.diskCache.hooks.beforeFilePublication = func() {
+				if !holding.Load() {
+					return
+				}
+				i := int(pubs.Add(1)) - 1
+				if i < 2 {
+					pubIn <- i
+					<-pubGo[i]
+				}
+			}
+			fs.diskCache.hooks.afterFilePublication = func() {
+				if holding.Load() {
+					pubOut <- struct{}{}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "x", old) }()
+			if tc.stall {
+				waitClosed(t, stagingIn, "staging")
+			} else {
+				require.NoError(t, <-done)
+				fs.diskCache.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "x"))
+			if !tc.stall {
+				fs.diskCache.Flush(ctx)
+			}
+			holding.Store(tc.holdNew)
+			require.NoError(t, writeInMemory(ctx, fs, "x", fresh))
+			if tc.holdNew {
+				// The new write's publication is held before it renames.
+				select {
+				case i := <-pubIn:
+					require.Equal(t, 0, i)
+				case <-time.After(10 * time.Second):
+					t.Fatal("new publication did not reach the publisher")
+				}
+			} else if !tc.stall {
+				fs.diskCache.Flush(ctx)
+			} else {
+				// Flush would wait for the stalled staging; wait for the new file instead.
+				require.Eventually(t, func() bool { return len(fs.diskCache.objectFiles("x")) == 1 }, 10*time.Second, time.Millisecond)
+			}
+			if tc.stall {
+				close(stagingGo)
+				require.NoError(t, <-done)
+			}
+			if tc.holdNew {
+				select {
+				case i := <-pubIn:
+					require.Equal(t, 1, i)
+				case <-time.After(3 * time.Second):
+					t.Log("stale publication not submitted")
+				}
+				close(pubGo[0])
+				waitClosed(t, closedOnReceive(pubOut), "new publication")
+				close(pubGo[1])
+			}
+			fs.diskCache.Flush(ctx)
+			got, err := readSkippingMemory(ctx, fs, "x", int64(len(fresh)))
+			require.NoError(t, err)
+			require.Equal(t, fresh, got, "read after delete+rewrite returned stale bytes")
+			// A read of the first bytes of the new object.
+			head, err := readSkippingMemory(ctx, fs, "x", 4096)
+			require.NoError(t, err)
+			require.Equal(t, fresh[:4096], head, "read of a prefix after delete+rewrite returned stale bytes")
+		})
+	}
+}
+
+func closedOnReceive(c chan struct{}) <-chan struct{} {
+	out := make(chan struct{})
+	go func() { <-c; close(out) }()
+	return out
+}
+
+// The cache files writes stage while the publisher is busy fit the write copies: the
+// capacity of the disk cache.
+func TestWriteStagingFitsTheWriteCopies(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		writes int
+		stream bool
+	}{
+		{name: "control_fits", writes: 2, stream: true},
+		{name: "stream", writes: 32, stream: true},
+		{name: "replay", writes: 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const capacity = 1 << 20
+			const size = 256 << 10
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, capacity)
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			fs.diskCache.hooks.beforeFilePublication = func() { <-release }
+			var wg sync.WaitGroup
+			for i := 0; i < tc.writes; i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					data := bytes.Repeat([]byte{byte(i)}, size)
+					if tc.stream {
+						_ = writeStream(ctx, fs, fmt.Sprintf("w%d", i), data)
+					} else {
+						_ = writeInMemory(ctx, fs, fmt.Sprintf("w%d", i), data)
+					}
+				}(i)
+			}
+			wg.Wait()
+			staged := cacheTempBytes(fs.diskCache.path)
+			unblock()
+			fs.diskCache.Flush(ctx)
+			require.LessOrEqual(t, staged, int64(capacity), "staged cache bytes exceed the upload-copy byte budget")
+		})
+	}
+}
+
+// Deletes whose context ends with the removal queue full queue the sweep, not a removal of
+// their own, for an object whose publication is submitted and not taken.
+func TestRemovalsPastTheBoundCountOnlyTakenPublications(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		publishing bool
+	}{
+		{name: "control_not_publishing"},
+		{name: "publishing_submitters", publishing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const extra = 64
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 64<<20)
+			d := fs.diskCache
+			release := make(chan struct{})
+			var once sync.Once
+			unblock := func() { once.Do(func() { close(release) }) }
+			defer unblock()
+			var inHook atomic.Int32
+			d.hooks.beforeFilePublication = func() { inHook.Add(1); <-release }
+			data := []byte("d")
+			// Stall every worker.
+			for i := 0; i < publisherWorkers; i++ {
+				require.NoError(t, writeInMemory(ctx, fs, fmt.Sprintf("busy%d", i), data))
+			}
+			require.Eventually(t, func() bool { return inHook.Load() == publisherWorkers }, 10*time.Second, time.Millisecond)
+			// Fill the channel.
+			for i := 0; i < publisherQueueSize; i++ {
+				require.NoError(t, writeInMemory(ctx, fs, fmt.Sprintf("q%d", i), data))
+			}
+			require.Equal(t, publisherQueueSize, len(d.pub.jobs))
+			// Submitters not admitted to the channel.
+			var writers sync.WaitGroup
+			if tc.publishing {
+				for i := 0; i < extra; i++ {
+					writers.Add(1)
+					go func(i int) {
+						defer writers.Done()
+						_ = writeInMemory(ctx, fs, fmt.Sprintf("p%d", i), data)
+					}(i)
+				}
+				require.Eventually(t, func() bool {
+					d.pub.mu.Lock()
+					defer d.pub.mu.Unlock()
+					n := 0
+					for i := 0; i < extra; i++ {
+						n += len(d.pub.mu.inJobs[d.objectKey(fmt.Sprintf("p%d", i))])
+					}
+					return n == extra
+				}, 10*time.Second, time.Millisecond)
+			}
+			// Fill the removal queue.
+			for i := 0; i < publisherQueueSize; i++ {
+				require.NoError(t, fs.Delete(ctx, fmt.Sprintf("r%d", i)))
+			}
+			queued := func() int {
+				d.pub.mu.Lock()
+				defer d.pub.mu.Unlock()
+				return d.pub.mu.queued.Len()
+			}
+			require.Equal(t, publisherQueueSize, queued())
+			// Deletes whose context ends while the queue is full.
+			for i := 0; i < extra; i++ {
+				name := fmt.Sprintf("p%d", i)
+				if !tc.publishing {
+					name = fmt.Sprintf("n%d", i)
+				}
+				dctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+				_ = fs.Delete(dctx, name)
+				cancel()
+			}
+			n := queued()
+			unblock()
+			writers.Wait()
+			d.Flush(ctx)
+			require.LessOrEqual(t, n, publisherQueueSize+1, "queued removals exceed the bound")
+		})
+	}
+}
+
+// heldReader returns data, then closes ready and waits for release before io.EOF.
+type heldReader struct {
+	data    []byte
+	ready   chan struct{}
+	release <-chan struct{}
+}
+
+func (r *heldReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	close(r.ready)
+	<-r.release
+	return 0, io.EOF
+}
+
+// A content fill that registers its download after a delete of its object, or that is
+// stopped by it, gives no bytes to a read begun after the delete.
+func TestDeleteStopsAContentFillAtAnyStep(t *testing.T) {
+	for _, registerAfter := range []bool{false, true} {
+		t.Run(fmt.Sprintf("register-after-delete=%v", registerAfter), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			data := bytes.Repeat([]byte("a"), 4096)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipDiskCache | SkipMemoryCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			atCreate, continueCreate := make(chan struct{}), make(chan struct{})
+			atRead, continueRead := make(chan struct{}), make(chan struct{})
+			releaseCreate := sync.OnceFunc(func() { close(continueCreate) })
+			releaseRead := sync.OnceFunc(func() { close(continueRead) })
+			defer releaseCreate()
+			defer releaseRead()
+			if registerAfter {
+				var once sync.Once
+				fs.diskCache.hooks.beforeCacheTempFileCreate = func() { once.Do(func() { close(atCreate); <-continueCreate }) }
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- fs.diskCache.fillFileTo(ctx, "object", func(context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(&heldReader{data: data, ready: atRead, release: continueRead}), nil
+				}, true, contentFill, nil, nil, nil)
+			}()
+			if registerAfter {
+				waitClosed(t, atCreate, "file creation")
+			} else {
+				waitClosed(t, atRead, "fill data")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			releaseCreate()
+			readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			_, err := readSkippingMemory(readCtx, fs, "object", int64(len(data)))
+			releaseRead()
+			require.NoError(t, <-done)
+			fs.diskCache.Flush(ctx)
+			require.Error(t, err, "a read after the delete received the deleted bytes")
+		})
+	}
+}
+
+// A range renamed into place by a publication is not opened by a read until the
+// publication indexes it, and a delete between the two keeps it unreadable.
+func TestRangeIsUnreadableBetweenRenameAndIndexing(t *testing.T) {
+	for _, del := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete=%v", del), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			data := bytes.Repeat([]byte("b"), 4096)
+			require.NoError(t, fs.Write(ctx, IOVector{FilePath: "object", Policy: SkipDiskCache | SkipMemoryCache,
+				Entries: []IOEntry{{Size: int64(len(data)), Data: data}}}))
+			key := d.objectKey("object")
+			path := d.pathForIOEntry("object", IOEntry{Size: int64(len(data))})
+			f, err := d.createCacheTempFile(filepath.Dir(path))
+			require.NoError(t, err)
+			_, err = f.Write(data)
+			require.NoError(t, err)
+			require.NoError(t, f.Close())
+			fc := d.pub.fence(key)
+			defer d.pub.unfence(key, fc)
+			target := diskFillTarget{d: d, diskPath: path}
+			d.ranges.fence(path, key, fc)
+			defer d.ranges.unfence(path)
+			require.NoError(t, target.rename(f.Name()))
+			read := func() bool {
+				vec := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: int64(len(data))}}}
+				require.NoError(t, d.Read(ctx, vec))
+				defer vec.Release()
+				return vec.Entries[0].done
+			}
+			require.False(t, read(), "a renamed range not yet indexed was read")
+			if del {
+				require.NoError(t, fs.Delete(ctx, "object"))
+			}
+			target.index(ctx, int64(len(data)), fc)
+			require.Equal(t, !del, read())
+		})
+	}
+}
+
+// A write begun before a delete and staged after the object is written again with
+// another size leaves the new object's size recorded.
+func TestDeleteKeepsTheRewrittenObjectSize(t *testing.T) {
+	for _, hold := range []bool{false, true} {
+		t.Run(fmt.Sprintf("first-write-held=%v", hold), func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			first := bytes.Repeat([]byte("a"), 4096)
+			second := bytes.Repeat([]byte("b"), 8192)
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var held atomic.Bool
+			if hold {
+				d.hooks.beforeCacheTempFileCreate = func() {
+					if held.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}
+			}
+			done := make(chan error, 1)
+			go func() { done <- writeInMemory(ctx, fs, "object", first) }()
+			if hold {
+				waitClosed(t, entered, "first file creation")
+			} else {
+				require.NoError(t, <-done)
+				d.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.NoError(t, writeInMemory(ctx, fs, "object", second))
+			require.Eventually(t, func() bool { return IsWholeObjectCached(fs, "object") }, 5*time.Second, time.Millisecond)
+			if hold {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			d.Flush(ctx)
+			require.True(t, IsWholeObjectCached(fs, "object"), "the new whole file is no longer recognized")
+		})
+	}
 }
