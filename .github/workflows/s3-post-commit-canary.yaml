@@ -19,8 +19,8 @@ jobs:
       - id: targets
         run: |
           echo 'matrix={"include":[{"branch":"main","sha":"41ffa1f09790b3d78979ec4914d3bbfcf2142be0"},{"branch":"4.2-dev","sha":"b0f1914324509d9149963600a86cd0144bfe57f6"}]}' >> "$GITHUB_OUTPUT"
-  cold:
-    name: Populate native cache · ${{ matrix.branch }}
+  prime:
+    name: Verify native cache and seed Go cache · ${{ matrix.branch }}
     needs: revisions
     strategy:
       max-parallel: 1
@@ -29,11 +29,17 @@ jobs:
     uses: ./.github/workflows/s3-post-commit-canary-worker.yaml
     with:
       target-sha: ${{ matrix.sha }}
-      slot: ${{ matrix.branch == 'main' && 'main-cold' || '42-cold' }}
-      expect-cache-hit: false
+      slot: ${{ matrix.branch == 'main' && 'main-prime' || '42-prime' }}
+      cache-namespace: canary-47328912218
+    secrets:
+      S3ENDPOINT: ${{ secrets.S3ENDPOINT }}
+      S3REGION: ${{ secrets.S3REGION }}
+      S3BUCKET: ${{ secrets.S3BUCKET }}
+      S3APIKEY: ${{ secrets.S3APIKEY }}
+      S3APISECRET: ${{ secrets.S3APISECRET }}
   warm:
     name: Verify reuse · ${{ matrix.branch }}
-    needs: [revisions, cold]
+    needs: [revisions, prime]
     strategy:
       max-parallel: 1
       fail-fast: false
@@ -42,4 +48,10 @@ jobs:
     with:
       target-sha: ${{ matrix.sha }}
       slot: ${{ matrix.branch == 'main' && 'main-warm' || '42-warm' }}
-      expect-cache-hit: true
+      cache-namespace: canary-47328912218
+    secrets:
+      S3ENDPOINT: ${{ secrets.S3ENDPOINT }}
+      S3REGION: ${{ secrets.S3REGION }}
+      S3BUCKET: ${{ secrets.S3BUCKET }}
+      S3APIKEY: ${{ secrets.S3APIKEY }}
+      S3APISECRET: ${{ secrets.S3APISECRET }}

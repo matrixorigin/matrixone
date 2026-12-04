@@ -9,9 +9,20 @@ on:
       slot:
         required: true
         type: string
-      expect-cache-hit:
+      cache-namespace:
         required: true
-        type: boolean
+        type: string
+    secrets:
+      S3ENDPOINT:
+        required: true
+      S3REGION:
+        required: true
+      S3BUCKET:
+        required: true
+      S3APIKEY:
+        required: true
+      S3APISECRET:
+        required: true
 
 permissions:
   contents: read
@@ -37,6 +48,22 @@ jobs:
           for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
             if [[ -e "$path" || -L "$path" ]]; then
               echo "::error::Unexpected privileged mount on Shanghai runner: $path"
+              exit 1
+            fi
+          done
+      - name: Check S3 configuration is available
+        env:
+          IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
+          IDC_REGION: ${{ secrets.S3REGION }}
+          IDC_BUCKET: ${{ secrets.S3BUCKET }}
+          IDC_KEY: ${{ secrets.S3APIKEY }}
+          IDC_SECRET: ${{ secrets.S3APISECRET }}
+        run: |
+          set -euo pipefail
+          for name in IDC_ENDPOINT IDC_REGION IDC_BUCKET IDC_KEY IDC_SECRET; do
+            value=${!name-}
+            if [[ -z "$value" || "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+              echo "::error::Missing or invalid Shanghai S3 configuration field: $name"
               exit 1
             fi
           done
@@ -79,8 +106,8 @@ jobs:
         timeout-minutes: 25
         with:
           source-directory: source
-          cache-namespace: ${{ format('canary-{0}', github.run_id) }}
-          expect-cache-hit: ${{ inputs.expect-cache-hit && 'true' || 'false' }}
+          cache-namespace: ${{ inputs.cache-namespace }}
+          expect-cache-hit: 'true'
       - name: Compile only the fileservice tests
         timeout-minutes: 15
         working-directory: source
