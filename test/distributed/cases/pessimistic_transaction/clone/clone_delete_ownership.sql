@@ -58,5 +58,26 @@ select id from rewritten order by id;
 select id from inherited_deletes order by id;
 commit;
 select id from rewritten order by id;
+-- An unflushed source delete must also survive a same-transaction rewrite.
+delete from inherited_deletes where id=3;
+create table unflushed_sibling clone inherited_deletes;
+begin;
+create table unflushed_copy clone inherited_deletes;
+select id from unflushed_copy order by id;
+delete from unflushed_copy where id=4;
+select id from unflushed_copy order by id;
+commit;
+select id from unflushed_copy order by id;
+select id from inherited_deletes order by id;
+select id from unflushed_sibling order by id;
+begin;
+create table unflushed_rollback clone inherited_deletes;
+delete from unflushed_rollback where id=4;
+select id from unflushed_rollback order by id;
+rollback;
+select count(*) as rolled_back_clone from mo_catalog.mo_tables
+ where reldatabase='clone_delete_ownership' and relname='unflushed_rollback';
+select id from inherited_deletes order by id;
+select id from unflushed_sibling order by id;
 set session transaction_isolation=default;
 drop database clone_delete_ownership;
