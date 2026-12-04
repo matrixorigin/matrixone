@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import signal
 import re
 import subprocess
 import sys
@@ -147,6 +148,43 @@ def report(outcomes, started, signals, ok):
             output.write("case_results=" + json.dumps(case_results, separators=(",", ":")) + "\n")
 
 
+def run_live_test(cmd, package_path, env):
+    # Give the driver time after a Go global timeout to run an independent
+    # cleanup process. Kill the entire test2json process group if it stalls.
+    process = subprocess.Popen(
+        cmd, cwd=package_path, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
+    )
+    timed_out = False
+    try:
+        output, _ = process.communicate(timeout=330)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+    return process.returncode, output, timed_out
+
+
+def clean_run_prefix(binary, package_path, env):
+    cleanup_env = dict(env, MO_CI_S3_CLEANUP_ONLY="1")
+    try:
+        cleanup = subprocess.run(
+            [str(Path(binary).resolve()), "-test.run", "^TestCITestS3RunPrefixCleanup$",
+             "-test.v=true", "-test.timeout=110s"],
+            cwd=package_path, env=cleanup_env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, errors="replace", timeout=120,
+        )
+        passed = cleanup.returncode == 0 and (
+            "--- PASS: TestCITestS3RunPrefixCleanup" in cleanup.stdout
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        passed = False
+    print("[PASS] run-specific S3 prefix cleanup" if passed else
+          "[FAIL] run-specific S3 prefix cleanup; inspect isolated S3 job", flush=True)
+    return passed
+
+
 def main(binary):
     try:
         env = live_environment(os.environ)
@@ -160,14 +198,20 @@ def main(binary):
         "-test.v=test2json", "-test.short=true", "-test.count=1",
         "-test.paniconexit0=true", "-test.timeout=5m", "-test.run", TEST_FILTER,
     ]
-    # Do not print raw logs, which may contain endpoint information.
-    with subprocess.Popen(
-        cmd, cwd=package_path, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, errors="replace",
-    ) as process:
-        outcomes, started, package, unexpected, signals = collect_results(process.stdout)
-        status = process.wait()
-    ok = status == 0 and package == ["pass"] and not unexpected and all(
+    status, output, timed_out = 1, "", False
+    try:
+        status, output, timed_out = run_live_test(cmd, package_path, env)
+    finally:
+        # t.Cleanup is skipped when the original Go process times out. This
+        # second process deletes only this run/attempt prefix and verifies it
+        # is empty, even when the functional test exited nonzero.
+        cleanup_ok = clean_run_prefix(binary, package_path, env)
+    outcomes, started, package, unexpected, signals = collect_results(io.StringIO(output))
+    if timed_out:
+        signals.add("test_timeout")
+    if not cleanup_ok:
+        signals.add("fixture_cleanup")
+    ok = status == 0 and cleanup_ok and package == ["pass"] and not unexpected and all(
         [action for action, _ in events] == ["pass"] for events in outcomes.values()
     )
     report(outcomes, started, signals, ok)
