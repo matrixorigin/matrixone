@@ -17,6 +17,7 @@ package lockservice
 import (
 	"context"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -24,84 +25,330 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxDeferredUnlocks = 64
+const (
+	defaultMaxDeferredUnlocks    = 64
+	maxDeferredUnlockConcurrency = 8
+	deferredUnlockRetryDelay     = time.Second
+	deferredUnlockAttemptWait    = time.Second
+)
 
-// TxnUnlockReservation is held from before the first lock until cleanup is
-// complete. Its owner must call either Unlock or Release once.
-type TxnUnlockReservation struct {
-	service *service
+type deferredUnlockEntry struct {
+	txnID       []byte
+	commitTS    timestamp.Timestamp
+	nextAttempt time.Time
 }
 
-func ReserveTxnUnlock(ls LockService) (*TxnUnlockReservation, error) {
+type deferredUnlockController struct {
+	mu            sync.Mutex
+	pending       map[string]deferredUnlockEntry
+	notFull       chan struct{}
+	wake          chan struct{}
+	workerRunning bool
+
+	// Optional test overrides; zero uses package defaults.
+	maxPending  int
+	retryDelay  time.Duration
+	attemptWait time.Duration
+	sweeperRuns int
+}
+
+func (c *deferredUnlockController) limitLocked() int {
+	if c.maxPending > 0 {
+		return c.maxPending
+	}
+	return defaultMaxDeferredUnlocks
+}
+
+func (c *deferredUnlockController) retryInterval() time.Duration {
+	c.mu.Lock()
+	delay := c.retryDelay
+	c.mu.Unlock()
+	if delay > 0 {
+		return delay
+	}
+	return deferredUnlockRetryDelay
+}
+
+func (c *deferredUnlockController) attemptTimeout() time.Duration {
+	c.mu.Lock()
+	wait := c.attemptWait
+	c.mu.Unlock()
+	if wait > 0 {
+		return wait
+	}
+	return deferredUnlockAttemptWait
+}
+
+func (c *deferredUnlockController) signalNotFullLocked() {
+	if c.notFull != nil && len(c.pending) < c.limitLocked() {
+		close(c.notFull)
+		c.notFull = nil
+	}
+}
+
+func (c *deferredUnlockController) pendingCount() int {
+	c.mu.Lock()
+	n := len(c.pending)
+	c.mu.Unlock()
+	return n
+}
+
+func (c *deferredUnlockController) clear() {
+	c.mu.Lock()
+	clear(c.pending)
+	if c.notFull != nil {
+		close(c.notFull)
+		c.notFull = nil
+	}
+	c.workerRunning = false
+	c.mu.Unlock()
+}
+
+// WaitDeferredUnlockCapacity gates new bounded-unlock transactions only when
+// previously failed remote unlocks have filled the deferred cleanup backlog.
+// When remote unlock is healthy (no stuck backlog), this returns immediately
+// without reserving or holding cleanup capacity across the transaction lifetime.
+func WaitDeferredUnlockCapacity(ctx context.Context, ls LockService) error {
 	s, ok := ls.(*service)
 	if !ok {
-		return nil, moerr.NewInternalErrorNoCtx("lock service does not support bounded transaction unlock")
+		return moerr.NewInternalErrorNoCtx("lock service does not support bounded transaction unlock")
 	}
+	for {
+		s.lifecycle.RLock()
+		closing := s.lifecycle.closing
+		serviceCtx := s.lifecycle.ctx
+		s.lifecycle.RUnlock()
+		if closing {
+			return moerr.NewBackendClosedNoCtx()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		c := &s.deferredUnlock
+		c.mu.Lock()
+		if len(c.pending) < c.limitLocked() {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.notFull == nil {
+			c.notFull = make(chan struct{})
+		}
+		wait := c.notFull
+		c.mu.Unlock()
+
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-serviceCtx.Done():
+			return moerr.NewBackendClosedNoCtx()
+		}
+	}
+}
+
+// UnlockBounded attempts inline unlock within ctx first. Healthy unlocks finish
+// synchronously without consuming deferred cleanup capacity or spawning tasks.
+// If inline cleanup fails or times out, ownership transfers to a single
+// lockservice-managed sweeper before returning so the transaction remains live
+// to remote lock owners until cleanup succeeds or lockservice closes.
+func UnlockBounded(ctx context.Context, ls LockService, txnID []byte, commitTS timestamp.Timestamp) error {
+	s, ok := ls.(*service)
+	if !ok {
+		return moerr.NewInternalErrorNoCtx("lock service does not support bounded transaction unlock")
+	}
+	err := s.UnlockWithContext(ctx, txnID, commitTS)
+	if err == nil {
+		return nil
+	}
+	if enqueueErr := s.enqueueDeferredUnlock(txnID, commitTS); enqueueErr != nil {
+		if ctx.Err() != nil && moerr.IsMoErrCode(enqueueErr, moerr.ErrBackendClosed) {
+			return nil
+		}
+		return enqueueErr
+	}
+	if ctx.Err() != nil {
+		// A canceled or expired wait does not change the already-decided outcome.
+		return nil
+	}
+	return err
+}
+
+func (s *service) enqueueDeferredUnlock(txnID []byte, commitTS timestamp.Timestamp) error {
+	if len(txnID) == 0 {
+		return moerr.NewInternalErrorNoCtx("cannot register an empty external transaction ID")
+	}
+	id := slices.Clone(txnID)
+
 	s.lifecycle.RLock()
 	defer s.lifecycle.RUnlock()
 	if s.lifecycle.closing {
-		return nil, moerr.NewBackendClosedNoCtx()
+		// Close owns every remaining local and remote lock once service
+		// admission is sealed.
+		return nil
+	}
+
+	c := &s.deferredUnlock
+	c.mu.Lock()
+	if c.pending == nil {
+		c.pending = make(map[string]deferredUnlockEntry)
+	}
+	if c.wake == nil {
+		c.wake = make(chan struct{}, 1)
+	}
+	key := string(id)
+	_, existed := c.pending[key]
+	c.pending[key] = deferredUnlockEntry{
+		txnID:    id,
+		commitTS: commitTS,
+	}
+	if !existed {
+		s.externalTxns.register(id)
+	}
+	needStart := !c.workerRunning
+	if needStart {
+		c.workerRunning = true
+	}
+	wake := c.wake
+	c.mu.Unlock()
+
+	if needStart {
+		if err := s.stopper.RunNamedTask("deferred-txn-unlock", s.runDeferredUnlockSweeper); err != nil {
+			c.mu.Lock()
+			c.workerRunning = false
+			if _, ok := c.pending[key]; ok {
+				delete(c.pending, key)
+				s.externalTxns.unregister(id)
+			}
+			c.signalNotFullLocked()
+			c.mu.Unlock()
+			return err
+		}
+		return nil
 	}
 	select {
-	case s.deferredUnlockSlots <- struct{}{}:
-		return &TxnUnlockReservation{service: s}, nil
+	case wake <- struct{}{}:
 	default:
-		return nil, moerr.NewAllCNServersBusyNoCtx()
 	}
+	return nil
 }
 
-func (r *TxnUnlockReservation) Release() {
-	<-r.service.deferredUnlockSlots
-}
+func (s *service) runDeferredUnlockSweeper(serviceCtx context.Context) {
+	c := &s.deferredUnlock
+	c.mu.Lock()
+	c.sweeperRuns++
+	c.mu.Unlock()
 
-// Unlock consumes the reservation after the transaction outcome is known.
-// After the caller stops waiting, lockservice retains the original transaction
-// and table generations until all owners acknowledge cleanup or Close takes
-// over. Liveness must survive removal from the txn client's active map.
-func (r *TxnUnlockReservation) Unlock(ctx context.Context, txnID []byte, commitTS timestamp.Timestamp) error {
-	s := r.service
-	id := slices.Clone(txnID)
-	if err := s.RegisterExternalTxn(id); err != nil {
-		r.Release()
-		return err
-	}
+	defer func() {
+		c.mu.Lock()
+		c.workerRunning = false
+		c.signalNotFullLocked()
+		c.mu.Unlock()
+	}()
 
-	result := make(chan error, 1)
-	if err := s.stopper.RunNamedTask("deferred-txn-unlock", func(serviceCtx context.Context) {
-		defer r.Release()
-		defer s.UnregisterExternalTxn(id)
-
-		err := s.UnlockWithContext(ctx, id, commitTS)
-		if err != nil && ctx.Err() != nil {
-			// A canceled wait does not change the already-decided outcome.
-			result <- nil
-		} else {
-			result <- err
+	for {
+		if serviceCtx.Err() != nil {
+			return
 		}
-		for err != nil && serviceCtx.Err() == nil {
-			err = s.Unlock(serviceCtx, id, commitTS)
-			if err == nil || serviceCtx.Err() != nil {
-				return
+		now := time.Now()
+		var due []deferredUnlockEntry
+		var nextWake time.Time
+
+		c.mu.Lock()
+		if len(c.pending) == 0 {
+			c.workerRunning = false
+			c.signalNotFullLocked()
+			c.mu.Unlock()
+			return
+		}
+		for _, entry := range c.pending {
+			if !entry.nextAttempt.After(now) {
+				due = append(due, entry)
+			} else if nextWake.IsZero() || entry.nextAttempt.Before(nextWake) {
+				nextWake = entry.nextAttempt
 			}
-			s.logger.Warn("retrying deferred transaction unlock", zap.Error(err))
-			timer := time.NewTimer(time.Second)
+		}
+		wake := c.wake
+		c.mu.Unlock()
+
+		if len(due) == 0 {
+			delay := time.Until(nextWake)
+			if delay <= 0 {
+				continue
+			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-serviceCtx.Done():
 				timer.Stop()
 				return
+			case <-wake:
+				timer.Stop()
 			case <-timer.C:
 			}
+			continue
 		}
-	}); err != nil {
-		s.UnregisterExternalTxn(id)
-		r.Release()
-		return err
-	}
 
-	select {
-	case err := <-result:
-		return err
-	case <-ctx.Done():
-		return nil
+		s.sweepDeferredUnlocks(serviceCtx, due)
 	}
+}
+
+func (s *service) sweepDeferredUnlocks(serviceCtx context.Context, due []deferredUnlockEntry) {
+	workers := min(len(due), maxDeferredUnlockConcurrency)
+	jobs := make(chan deferredUnlockEntry, len(due))
+	for _, entry := range due {
+		jobs <- entry
+	}
+	close(jobs)
+
+	attemptTimeout := s.deferredUnlock.attemptTimeout()
+	retryInterval := s.deferredUnlock.retryInterval()
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for entry := range jobs {
+				if serviceCtx.Err() != nil {
+					return
+				}
+				attemptCtx, cancel := context.WithTimeout(serviceCtx, attemptTimeout)
+				err := s.UnlockWithContext(attemptCtx, entry.txnID, entry.commitTS)
+				cancel()
+				if serviceCtx.Err() != nil {
+					return
+				}
+				if err == nil {
+					s.completeDeferredUnlock(entry.txnID)
+					continue
+				}
+				s.logger.Warn("retrying deferred transaction unlock", zap.Error(err))
+				s.rescheduleDeferredUnlock(entry.txnID, time.Now().Add(retryInterval))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (s *service) completeDeferredUnlock(txnID []byte) {
+	c := &s.deferredUnlock
+	key := string(txnID)
+	c.mu.Lock()
+	if entry, ok := c.pending[key]; ok {
+		delete(c.pending, key)
+		s.externalTxns.unregister(entry.txnID)
+		c.signalNotFullLocked()
+	}
+	c.mu.Unlock()
+}
+
+func (s *service) rescheduleDeferredUnlock(txnID []byte, nextAttempt time.Time) {
+	c := &s.deferredUnlock
+	key := string(txnID)
+	c.mu.Lock()
+	if entry, ok := c.pending[key]; ok {
+		entry.nextAttempt = nextAttempt
+		c.pending[key] = entry
+	}
+	c.mu.Unlock()
 }
