@@ -61,12 +61,6 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 	}
 	keep := &s.keep
 
-	var gathered *batch.Batch
-	defer func() {
-		if gathered != nil {
-			gathered.Clean(tableScan.gatherMP(proc))
-		}
-	}()
 	none := func() (engine.ReaderFilterResult, error) {
 		if err := keep.InitWithSize(int64(input.RowCount()), mp); err != nil {
 			return engine.ReaderFilterResult{}, err
@@ -138,14 +132,12 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 			return engine.ReaderFilterResult{Mask: keep}, nil
 		}
 		if i+1 < len(executors) {
-			next, err := gatherSelectedColumns(proc, input, loaded, keep, s, tableScan.OutputAllocation)
-			if err != nil {
+			// The survivors are gathered from input by keep, so they may be
+			// refilled while current still names them: value, the only
+			// thing read from current, has been consumed into keep.
+			if current, err = s.gatherSelectedColumns(input, loaded, keep, tableScan.gatherMP(proc)); err != nil {
 				return engine.ReaderFilterResult{}, err
 			}
-			if gathered != nil {
-				gathered.Clean(tableScan.gatherMP(proc))
-			}
-			gathered, current = next, next
 		}
 	}
 	if !selected {
@@ -155,21 +147,24 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 }
 
 // gatherSelectedColumns copies the selected rows of the loaded (or, for nil,
-// every populated) column into a private flat batch with input's schema.
+// every populated) column into s.survivors, a flat batch with input's schema
+// whose other columns are nil, and returns it. The batch is valid until the
+// next gather; on error it is left partly filled and must not be read.
 //
+// The survivor vectors come from mp and are refilled for every block, not
+// created for it: allocating from an accounted pool takes the statement's
+// memory budget, and a selective chain would pay that per column and block.
 // With several columns to copy, the selection is decoded once into the
 // scan's row list (s.gather) and every column is gathered through it.
-func gatherSelectedColumns(proc *process.Process, input *batch.Batch, loaded []int, rows *bitmap.Bitmap, s *selectionState, allocation *mpool.MPool) (_ *batch.Batch, retErr error) {
-	mp := proc.Mp()
-	if allocation != nil {
-		mp = allocation
+func (s *selectionState) gatherSelectedColumns(input *batch.Batch, loaded []int, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
+	if s.survivorMP != mp || len(s.survivorVecs) != len(input.Vecs) {
+		s.freeSurvivors()
+		s.survivorMP = mp
+		s.survivorVecs = make([]*vector.Vector, len(input.Vecs))
+		s.survivors.Vecs = make([]*vector.Vector, len(input.Vecs))
 	}
-	output := batch.NewWithSize(len(input.Vecs))
-	defer func() {
-		if retErr != nil {
-			output.Clean(mp)
-		}
-	}()
+	output := &s.survivors
+	clear(output.Vecs)
 	columns := len(loaded)
 	if loaded == nil {
 		columns = countGathered(input.Vecs, input.RowCount())
@@ -183,7 +178,16 @@ func gatherSelectedColumns(proc *process.Process, input *batch.Batch, loaded []i
 		if source == nil || (source.Length() == 0 && input.RowCount() != 0) {
 			return nil
 		}
-		dst := vector.NewVec(*source.GetType(), mp)
+		dst := s.survivorVecs[pos]
+		if dst == nil || *dst.GetType() != *source.GetType() {
+			if dst != nil {
+				dst.Free(mp)
+			}
+			dst = vector.NewVec(*source.GetType(), mp)
+			s.survivorVecs[pos] = dst
+		} else {
+			dst.CleanOnlyData()
+		}
 		output.Vecs[pos] = dst
 		return unionSelected(dst, source, rows, list, mp)
 	}
@@ -267,7 +271,7 @@ func (tableScan *TableScan) prepareColumnUses() {
 	tableScan.ctr.columnUses = uses
 }
 
-// gatherMP is the pool gatherSelectedColumns creates the gathered batch with.
+// gatherMP is the pool gatherSelectedColumns creates the survivor vectors with.
 func (tableScan *TableScan) gatherMP(proc *process.Process) *mpool.MPool {
 	if tableScan.OutputAllocation != nil {
 		return tableScan.OutputAllocation

@@ -51,6 +51,13 @@ type selectionState struct {
 	// several columns: one decode serves every column, where UnionByMask
 	// scans the bitmap once per column. It is reused across blocks.
 	gather []int64
+	// survivors is the flat batch the predicate chain evaluates its later
+	// predicates on: a block's kept rows of the loaded columns. It views
+	// survivorVecs, which are created once from survivorMP and refilled for
+	// every block, so the chain allocates only while they grow.
+	survivors    batch.Batch
+	survivorVecs []*vector.Vector
+	survivorMP   *mpool.MPool
 }
 
 // minRowListColumns is the number of columns from which a gather decodes
@@ -199,7 +206,19 @@ func (s *selectionState) free(mp *mpool.MPool) {
 	s.pred.Free()
 	s.dep.Free()
 	s.gather = nil
+	s.freeSurvivors()
 	s.freeCompact(mp)
+}
+
+// freeSurvivors returns the survivor vectors to the pool they came from.
+func (s *selectionState) freeSurvivors() {
+	for _, vec := range s.survivorVecs {
+		if vec != nil {
+			vec.Free(s.survivorMP)
+		}
+	}
+	s.survivorVecs, s.survivorMP = nil, nil
+	s.survivors = batch.Batch{}
 }
 
 func (s *selectionState) freeCompact(mp *mpool.MPool) {

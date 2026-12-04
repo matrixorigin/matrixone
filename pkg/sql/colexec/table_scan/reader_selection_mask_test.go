@@ -15,9 +15,11 @@
 package table_scan
 
 import (
+	"fmt"
 	"math/rand"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -114,6 +116,80 @@ func TestSelectReaderFilterMaskMatchesApply(t *testing.T) {
 			} else {
 				require.Equal(t, wantRows, gotRows)
 			}
+		})
+	}
+}
+
+// One scan filters a sequence of blocks of different sizes through a chain
+// whose later predicates read the refilled survivor batch. Every block keeps
+// exactly the rows where all predicates hold, and Free returns everything,
+// to the process pool or to the statement's account.
+func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
+	intType := types.T_int32.ToType()
+	for _, accounted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("accounted=%t", accounted), func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			scan := &TableScan{
+				Attrs: []string{"a", "b"},
+				Types: []pbplan.Type{plan.MakePlan2Type(&intType), plan.MakePlan2Type(&intType)},
+				FilterExprs: []*pbplan.Expr{
+					lateTestCompare(t, ">", 0, 300),
+					lateTestCompare(t, "<", 1, 700),
+					lateTestCompare(t, "<", 0, 900),
+				},
+			}
+			pool := proc.Mp()
+			if accounted {
+				registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+				require.NoError(t, err)
+				account, err := registry.Open(1 << 24)
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					require.Zero(t, account.Snapshot().Used)
+					_, _, err := registry.CompleteTerminal(account)
+					require.NoError(t, err)
+				})
+				pool, err = proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+				require.NoError(t, err)
+				scan.OutputAllocation = pool
+			}
+			require.NoError(t, scan.Prepare(proc))
+			rng := rand.New(rand.NewSource(7))
+			for _, rows := range []int{8192, 1000, 3, 4096, 0, 8192} {
+				bat := batch.NewWithSize(2)
+				bat.Vecs[0] = vector.NewVec(intType, pool)
+				bat.Vecs[1] = vector.NewVec(intType, pool)
+				var want []int64
+				for i := 0; i < rows; i++ {
+					a, b := int32(rng.Intn(1000)), int32(rng.Intn(1000))
+					aNull, bNull := rng.Intn(13) == 0, rng.Intn(17) == 0
+					require.NoError(t, vector.AppendFixed(bat.Vecs[0], a, aNull, pool))
+					require.NoError(t, vector.AppendFixed(bat.Vecs[1], b, bNull, pool))
+					if !aNull && !bNull && a > 300 && b < 700 && a < 900 {
+						want = append(want, int64(i))
+					}
+				}
+				bat.SetRowCount(rows)
+				res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+				require.NoError(t, err)
+				var got []int64
+				if res.All {
+					for i := 0; i < rows; i++ {
+						got = append(got, int64(i))
+					}
+				} else {
+					got = res.RowList(nil)
+				}
+				if len(want) == 0 {
+					require.Empty(t, got, "rows=%d", rows)
+				} else {
+					require.Equal(t, want, got, "rows=%d", rows)
+				}
+				bat.Clean(pool)
+			}
+			scan.Free(proc, false, nil)
+			proc.Free()
+			require.Zero(t, proc.GetMPool().CurrNB())
 		})
 	}
 }
