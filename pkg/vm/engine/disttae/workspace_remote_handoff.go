@@ -116,7 +116,7 @@ func (txn *Transaction) retainRejectedRemoteRecordsLocked(scope ioutil.RemoteWor
 	if txn.engine.workspaceGCClosed.Load() {
 		return 0
 	}
-	var names []string
+	names := make([]string, 0, min(len(ids), ioutil.RemoteWorkspaceHandoffDecisionBatchLimit))
 	for _, id := range ids {
 		name := id.ObjectName
 		if _, ok := q.ownedNames[name]; ok {
