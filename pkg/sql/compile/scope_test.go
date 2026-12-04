@@ -289,6 +289,42 @@ func TestCompileProjectionUserLevelLockSingleRemoteScopeMergesToCoordinator(t *t
 	require.Nil(t, scanScope.RootOp.GetOperatorBase().GetChildren(0).(*table_scan.TableScan).ProjectList)
 }
 
+func TestIVFCandidateListPrefix(t *testing.T) {
+	encoded := &plan.Expr{Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: []byte("key")}}}
+	values := &plan.Expr{Expr: &plan.Expr_Vec{Vec: &plan.LiteralVec{Len: 2}}}
+	filter := func(name, column string, rhs *plan.Expr) *plan.Expr {
+		col := &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{
+			Name: "hidden.entries." + column, TblName: "hidden.entries",
+		}}}
+		return &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: name}, Args: []*plan.Expr{col, rhs},
+		}}}
+	}
+	node := &plan.Node{
+		TableDef:         &plan.TableDef{TableType: catalog.SystemSI_IVFFLAT_TblType_Entries},
+		IndexReaderParam: &plan.IndexReaderParam{SkipNaN: true},
+	}
+	other := filter("prefix_in", catalog.IndexTablePrimaryColName, values)
+	eq := filter("prefix_eq", catalog.CPrimaryKeyColName, encoded)
+	in := filter("prefix_in", catalog.CPrimaryKeyColName, values)
+	require.Same(t, eq, ivfCandidateListPrefix(node, []*plan.Expr{other, eq}))
+	require.Same(t, in, ivfCandidateListPrefix(node, []*plan.Expr{other, in}))
+	require.Nil(t, ivfCandidateListPrefix(node, []*plan.Expr{other,
+		filter("=", catalog.CPrimaryKeyColName, encoded), filter("prefix_in", catalog.CPrimaryKeyColName, encoded)}))
+
+	node.FilterList = []*plan.Expr{other}
+	require.Nil(t, ivfCandidateListPrefix(node, []*plan.Expr{in}))
+	node.FilterList = nil
+	node.RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{}}
+	require.Nil(t, ivfCandidateListPrefix(node, []*plan.Expr{in}))
+	node.RuntimeFilterProbeList = nil
+	node.IndexReaderParam.SkipNaN = false
+	require.Nil(t, ivfCandidateListPrefix(node, []*plan.Expr{in}))
+	node.IndexReaderParam.SkipNaN = true
+	node.TableDef.TableType = ""
+	require.Nil(t, ivfCandidateListPrefix(node, []*plan.Expr{in}))
+}
+
 func TestCompileTableScanOrdinaryFilterIsInlineOnly(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.anal = &AnalyzeModule{curNodeIdx: 1, isFirst: true}
