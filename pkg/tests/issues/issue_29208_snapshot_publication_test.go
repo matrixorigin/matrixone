@@ -15,6 +15,7 @@
 package issues
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/stretchr/testify/require"
 )
@@ -327,6 +329,68 @@ func TestIssue29208CopyAlterMatchesTableSnapshotIdentity(t *testing.T) {
 	})
 }
 
+func TestIssue29208SnapshotPublisherPrecedesNewCopy(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		root := openIssue29715DB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		defer root.Close()
+		peer := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
+		defer peer.Close()
+		const db = "issue29208_publication_order"
+		const snapshot = "issue29208_queued_snapshot"
+		execSQLRequire(t, ctx, root, "create database "+db)
+		defer issue29208Cleanup(t, root, "drop database "+db)
+		defer issue29208Cleanup(t, root, "drop snapshot if exists "+snapshot)
+		execSQLRequire(t, ctx, root, "create table "+db+".a(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+db+".b(id int primary key)")
+		syncAuthenticatedClusterCommit(t, ctx, cluster)
+		tableID := issue29208CatalogID(t, ctx, root, "mo_feature_registry")
+
+		holder, err := root.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer holder.Rollback()
+		_, err = holder.ExecContext(ctx, "/* cloud_nonuser */ alter table "+db+".a add column v int, algorithm=copy")
+		require.NoError(t, err)
+		service := issue29208SnapshotGateOwner(t, cluster, cn0.ServiceID(), tableID)
+
+		publishCtx, stopPublish := context.WithCancel(ctx)
+		defer stopPublish()
+		published := make(chan error, 1)
+		go func() {
+			_, err := root.ExecContext(publishCtx, "create snapshot "+snapshot+" for database "+db)
+			published <- err
+		}()
+		issue29208WaitForSnapshotGate(t, service, tableID, published)
+
+		conn, err := peer.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set session lock_wait_timeout=2")
+		require.NoError(t, err)
+		late, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer late.Rollback()
+		alter := "/* cloud_nonuser */ alter table " + db + ".b add column v int, algorithm=copy"
+		_, err = late.ExecContext(ctx, alter)
+		require.ErrorContains(t, err, "Lock wait timeout exceeded", "later COPY must wait behind the queued publisher")
+		_ = late.Rollback()
+
+		require.NoError(t, holder.Commit())
+		select {
+		case err := <-published:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		execSQLRequire(t, ctx, peer, alter)
+	})
+}
+
 func TestIssue29208ExclusivePublicationUpgrade(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -339,49 +403,112 @@ func TestIssue29208ExclusivePublicationUpgrade(t *testing.T) {
 		defer root.Close()
 		peer := openIssue29715DB(t, cn1.GetServiceConfig().CN.Frontend.Port)
 		defer peer.Close()
-		execSQLRequire(t, ctx, root, "create database issue29208_exclusive_gate")
-		defer issue29208Cleanup(t, root, "drop database issue29208_exclusive_gate")
-		execSQLRequire(t, ctx, root, "create table issue29208_exclusive_gate.parent(id int primary key)")
-		execSQLRequire(t, ctx, root, "create table issue29208_exclusive_gate.child(id int primary key, pid int, foreign key(pid) references issue29208_exclusive_gate.parent(id))")
+		const db = "issue29208_exclusive_gate"
+		execSQLRequire(t, ctx, root, "create database "+db)
+		defer issue29208Cleanup(t, root, "drop database "+db)
+		execSQLRequire(t, ctx, root, "create table "+db+".reader(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+db+".writer(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+db+".parent(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+db+".child(id int primary key, pid int, foreign key(pid) references "+db+".parent(id))")
 		syncAuthenticatedClusterCommit(t, ctx, cluster)
-		writerConn, err := peer.Conn(ctx)
-		require.NoError(t, err)
-		defer writerConn.Close()
-		_, err = writerConn.ExecContext(ctx, "use issue29208_exclusive_gate")
-		require.NoError(t, err)
+		tableID := issue29208CatalogID(t, ctx, root, "mo_feature_registry")
 
-		const gate = "select feature_code from mo_catalog.mo_feature_registry where feature_code='SNAPSHOT' for share"
-		const alter = "/* cloud_nonuser */ alter table issue29208_exclusive_gate.child add column work_id int default 12, algorithm=copy"
-		readGate := func(txn *sql.Tx) {
-			var key string
-			require.NoError(t, txn.QueryRowContext(ctx, gate).Scan(&key))
-			require.Equal(t, "SNAPSHOT", key)
-		}
 		reader, err := root.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer reader.Rollback()
-		readGate(reader)
+		_, err = reader.ExecContext(ctx, "/* cloud_nonuser */ alter table "+db+".reader add column v int, algorithm=copy")
+		require.NoError(t, err)
+		writerConn, err := peer.Conn(ctx)
+		require.NoError(t, err)
+		defer writerConn.Close()
+		_, err = writerConn.ExecContext(ctx, "use "+db)
+		require.NoError(t, err)
 		writer, err := writerConn.BeginTx(ctx, nil)
 		require.NoError(t, err)
 		defer writer.Rollback()
-		readGate(writer)
-		_, err = writer.ExecContext(ctx, alter)
-		require.ErrorContains(t, err, "lock options conflict")
-		require.NoError(t, writer.Rollback())
-		require.NoError(t, reader.Rollback())
+		_, err = writer.ExecContext(ctx, "/* cloud_nonuser */ alter table "+db+".writer add column v int, algorithm=copy")
+		require.NoError(t, err)
+		service := issue29208SnapshotGateOwner(t, cluster, cn0.ServiceID(), tableID)
 
-		writer, err = writerConn.BeginTx(ctx, nil)
-		require.NoError(t, err)
-		defer writer.Rollback()
-		readGate(writer)
-		_, err = writer.ExecContext(ctx, alter)
-		require.NoError(t, err)
-		tableID := issue29208CatalogID(t, ctx, root, "mo_feature_registry")
-		err = issue29208ProbeCatalogLock(t, ctx, lockservice.GetLockServiceByServiceID(cn0.ServiceID()),
-			tableID, "SNAPSHOT", lock.LockMode_Shared)
+		upgradeCtx, stopUpgrade := context.WithCancel(ctx)
+		defer stopUpgrade()
+		upgraded := make(chan error, 1)
+		go func() {
+			_, err := writer.ExecContext(upgradeCtx, "/* cloud_nonuser */ alter table "+db+".child add column work_id int default 12, algorithm=copy")
+			upgraded <- err
+		}()
+		issue29208WaitForSnapshotGate(t, service, tableID, upgraded)
+		require.NoError(t, reader.Commit())
+		select {
+		case err := <-upgraded:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		err = issue29208ProbeCatalogLock(t, ctx, service, tableID, "SNAPSHOT", lock.LockMode_Shared)
 		require.True(t, moerr.IsMoErrCode(err, moerr.ErrLockConflict), "new readers must wait for the exclusive publisher: %v", err)
 		require.NoError(t, writer.Commit())
+		execSQLRequire(t, ctx, root, "insert into "+db+".parent values (1)")
+		execSQLRequire(t, ctx, root, "insert into "+db+".child(id,pid) values (1,1)")
+		_, err = root.ExecContext(ctx, "insert into "+db+".child(id,pid) values (2,2)")
+		require.ErrorContains(t, err, "foreign key constraint")
+		var workID int
+		require.NoError(t, root.QueryRowContext(ctx, "select work_id from "+db+".child where id=1").Scan(&workID))
+		require.Equal(t, 12, workID)
 	})
+}
+
+func issue29208SnapshotGateOwner(t *testing.T, cluster embed.Cluster, readerCN string, tableID uint64) lockservice.LockService {
+	t.Helper()
+	reader := lockservice.GetLockServiceByServiceID(readerCN)
+	bind, err := reader.GetLockTableBind(0, tableID)
+	require.NoError(t, err)
+	var owner lockservice.LockService
+	cluster.ForeachServices(func(cn embed.ServiceOperator) bool {
+		if cn.ServiceType() == metadata.ServiceType_CN {
+			service := lockservice.GetLockServiceByServiceID(cn.ServiceID())
+			if service.GetServiceID() == bind.ServiceID {
+				owner = service
+				return false
+			}
+		}
+		return true
+	})
+	require.NotNil(t, owner, "no fixture CN owns the SNAPSHOT gate")
+	return owner
+}
+
+func issue29208WaitForSnapshotGate(t *testing.T, service lockservice.LockService, tableID uint64, done <-chan error) {
+	t.Helper()
+	key := types.NewPacker()
+	defer key.Close()
+	key.EncodeStringType([]byte("SNAPSHOT"))
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("statement exited before waiting on the publication gate: %v", err)
+		case <-timer.C:
+			t.Fatal("statement did not wait on the SNAPSHOT row")
+		case <-tick.C:
+			var waiting bool
+			service.IterLocks(func(id uint64, rows [][]byte, entry lockservice.Lock) bool {
+				if id == tableID && !entry.IsRangeLock() && bytes.Equal(rows[0], key.Bytes()) {
+					entry.IterWaiters(func(lock.WaitTxn) bool {
+						waiting = true
+						return true
+					})
+				}
+				return !waiting
+			})
+			if waiting {
+				return
+			}
+		}
+	}
 }
 
 func issue29208CatalogID(t *testing.T, ctx context.Context, db *sql.DB, name string) uint64 {

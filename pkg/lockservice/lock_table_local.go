@@ -881,9 +881,12 @@ func (l *localLockTable) handleLockConflictLocked(
 
 	c.w.conflictKey.Store(&key)
 	c.w.lt.Store(l)
+	c.w.lockWaitMode = c.opts.Mode
 	c.w.waitFor = c.w.waitFor[:0]
 	for _, txn := range conflictWith.holders.txns {
-		c.w.waitFor = append(c.w.waitFor, txn.TxnID)
+		if !bytes.Equal(txn.TxnID, c.txn.txnID) {
+			c.w.waitFor = append(c.w.waitFor, txn.TxnID)
+		}
 	}
 	c.result.ConflictKey = key
 	if len(c.w.waitFor) > 0 {
