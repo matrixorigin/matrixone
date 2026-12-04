@@ -65,6 +65,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
@@ -1236,9 +1237,9 @@ func (s *service) initShardService() {
 
 func (s *service) initPartitionService() {
 	store := partitionservice.NewStorage(
-		s.cfg.UUID,
 		s.sqlExecutor,
 		s.storeEngine,
+		plan.DecodePartitionExpressions,
 	)
 	s.partitionService = partitionservice.NewService(
 		s.getPartitionServiceConfig(),

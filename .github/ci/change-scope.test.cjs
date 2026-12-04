@@ -771,7 +771,8 @@ test('SDK workflow-only changes select SDK while trust and mixed kernel edits re
   }
   assert.deepEqual(classify([modified('clients/python/a.py'), modified('.github/workflows/python-sdk.yml')], 2), { scope: 'sdk', sdk_required: true });
   for (const other of ['pkg/a.go', 'pkg/a_test.go', '.github/workflows/entrypoint.yaml', '.github/ci/change-scope.cjs']) {
-    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2), { scope: 'full', sdk_required: true });
+    assert.deepEqual(classify([modified('.github/workflows/python-sdk.yml'), modified(other)], 2),
+      { scope: 'full', sdk_required: true });
   }
   assert.deepEqual(classify([{ filename: '.github/workflows/python-sdk.yml', previous_filename: 'pkg/a.go', status: 'renamed' }], 1), { scope: 'full', sdk_required: true });
 });
@@ -817,4 +818,15 @@ test('main is validated before merge without post-merge test or cache producers'
   assert.ok(saveTools < sca.indexOf('name: Build native SCA prerequisites'));
   assert.match(trigger('entrypoint.yaml'), /branches: \[ main,/);
   assert.match(trigger('ci-cancellation.yml'), /pull_request_target:\n    types: \[closed\]/);
+});
+
+test('preflight keeps PR validation and normal CI routing without the registry check', () => {
+  const block = entrypointJobs().preflight;
+  assert.match(block, /matrixorigin\/CI\/actions\/pulls-content-check@main/);
+  assert.match(block, /ref: \$\{\{ github\.workflow_sha \}\}/);
+  assert.match(block, /require\('\.\/\.github\/ci\/change-scope\.cjs'\)/);
+  assert.doesNotMatch(block, /check-function-registry|registry_required/);
+  for (const path of ['pkg/sql/plan/function/function_id.go', 'optools/check-function-registry/main.go']) {
+    assert.deepEqual(classify([modified(path)], 1), { scope: 'full', sdk_required: false });
+  }
 });

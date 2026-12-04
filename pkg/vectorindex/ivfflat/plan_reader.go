@@ -16,7 +16,6 @@ package ivfflat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -40,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -326,7 +326,19 @@ func (r *planReader) prepareSearch(prepareOnly bool) error {
 		return moerr.NewInvalidInputNoCtxf("IVF source primary key %q not found", pkName)
 	}
 	if r.generation == nil && r.ownedMembership == nil && r.req.HasMembershipFilter {
-		r.ownedMembership, err = newPlanMembership(r.proc, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ))
+		if !types.MembershipKeyTypeCompatible(r.req.MembershipFilter.Type().Oid, types.T(r.spec.SourceTableDef.Cols[pkPos].Typ.Id)) {
+			return moerr.NewInvalidInputNoCtx("IVF membership key type does not match primary key")
+		}
+		if docfilter.SupportsBitset(r.req.MembershipFilter.Type()) {
+			admission := docfilter.AdmissionForService(r.proc.GetService())
+			var data []byte
+			data, err = docfilter.BuildKeysWithMemoryAdmission(r.proc.Ctx, r.req.MembershipFilter, admission)
+			if err == nil {
+				r.ownedMembership, err = docfilter.NewWithMemoryAdmission(data, admission)
+			}
+		} else {
+			r.ownedMembership, err = docfilter.NewExactKeys(r.proc.Ctx, r.req.MembershipFilter, types.MustTypeFromPlan(r.spec.SourceTableDef.Cols[pkPos].Typ), docfilter.AdmissionForService(r.proc.GetService()))
+		}
 		if err != nil {
 			return err
 		}

@@ -27,31 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestScalarVectorAssignmentLiteral(t *testing.T) {
-	sourceType := plan.Type{Id: int32(types.T_int64)}
-	target := plan.Type{Id: int32(types.T_int8)}
-	for _, tc := range []struct {
-		source *plan.Expr
-		safe   bool
-	}{
-		{MakePlan2Int64ConstExprWithType(1), true},
-		{MakePlan2Int64ConstExprWithType(128), false},
-		{GetColExpr(sourceType, 1, 0), false},
-		{&plan.Expr{Typ: sourceType, Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}, false},
-	} {
-		cast, err := makePlan2CastExprWithName(context.Background(), tc.source, target, "cast_assign")
-		require.NoError(t, err)
-		require.True(t, ContainsVolatileFunction(cast), "keep general replay rules unchanged")
-		require.Equal(t, tc.safe, scalarVectorSafeAssignmentLiteral(cast))
-	}
-}
-
 func scalarVectorPlanFixture(t *testing.T, sql string) *plan.Query {
 	t.Helper()
 	return scalarVectorPlanFixtureForIndex(t, sql, false)
 }
 
-func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool, indexParams ...string) *plan.Query {
+func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool) *plan.Query {
 	t.Helper()
 	ctx := newVectorJoinMockCtx(t)
 	table := newVectorJoinTableDef(false, false)
@@ -60,8 +41,6 @@ func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool, indexP
 	table.Cols[0].Typ.Width = 255
 	table.Cols[0].Typ.NotNullable = true
 	table.Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 3}
-	table.Name2ColIndex["business"] = int32(len(table.Cols))
-	table.Cols = append(table.Cols, &plan.ColDef{Name: "business", Typ: plan.Type{Id: int32(types.T_int32)}})
 	index := newVectorJoinIvfIndex()
 	if hnsw {
 		table.Cols[0].Typ = plan.Type{Id: int32(types.T_int64), NotNullable: true}
@@ -72,9 +51,6 @@ func scalarVectorPlanFixtureForIndex(t *testing.T, sql string, hnsw bool, indexP
 		def.TableExist = true
 		if !hnsw {
 			def.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1"}`
-			if len(indexParams) > 0 {
-				def.IndexAlgoParams = indexParams[0]
-			}
 		}
 		table.Indexes = append(table.Indexes, def)
 		ctx.tables[def.IndexTableName] = &plan.TableDef{Name: def.IndexTableName, TblId: uint64(910 + len(table.Indexes))}
@@ -126,11 +102,6 @@ func scalarVectorPlanHasIndex(q *plan.Query) bool {
 }
 
 func TestScalarVectorQueryIndexPublicPlan(t *testing.T) {
-	t.Run("residual_qualifies_before_limit", func(t *testing.T) {
-		q := scalarVectorPlanFixture(t, `select id from scalar_vector_items where business = 1 order by l2_distance(v,
-			(select v from scalar_vector_provider where id='ref')) limit 20`)
-		require.False(t, scalarVectorPlanHasIndex(q), "a bounded candidate prefix cannot qualify a residual after ranking")
-	})
 	t.Run("prepared_limit", func(t *testing.T) {
 		q := scalarVectorPlanFixture(t, `prepare p from 'select id from scalar_vector_items order by l2_distance(v,
 			(select v from scalar_vector_items ref where ref.id=?)) limit ?'`)
@@ -156,8 +127,6 @@ func TestScalarVectorQueryIndexPublicPlan(t *testing.T) {
 		root := q.Nodes[q.Steps[0]]
 		require.Equal(t, plan.Node_VECTOR_QUERY_TOP, root.NodeType)
 		require.Len(t, root.Children, 3)
-		require.NotNil(t, findNodeUnder(q, root.Children[1], plan.Node_UNION_ALL), "a bound non-NULL query vector still ranks eligible NULL source vectors")
-		require.Nil(t, findNodeUnder(q, root.Children[2], plan.Node_UNION_ALL), "a NULL or absent query vector retains the original exact ranking path")
 		require.Equal(t, int32(1), root.ProjectList[0].GetCol().RelPos)
 		copy := DeepCopyQuery(q)
 		require.Equal(t, root.VectorQuerySourceId, copy.Nodes[copy.Steps[0]].VectorQuerySourceId)

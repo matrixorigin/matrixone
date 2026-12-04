@@ -17,7 +17,6 @@ package bootstrap
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 
 	"io"
 	"reflect"
@@ -27,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (

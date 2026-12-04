@@ -34,21 +34,22 @@ function category(path) {
 }
 
 const fileListLimit = 3000;
+const fullPlan = () => ({ scope: 'full', sdk_required: true });
 
 function classify(files, expectedCount, forceFull = false) {
   if (forceFull || !Array.isArray(files) || files.length === 0 ||
-      files.length !== expectedCount || files.length >= fileListLimit) return { scope: 'full', sdk_required: true };
+      files.length !== expectedCount || files.length >= fileListLimit) return fullPlan();
   const kinds = new Set();
   const names = new Set();
   let sdkRequired = false;
   for (const file of files) {
     if (!file || !['added', 'modified', 'removed', 'renamed'].includes(file.status) ||
-        !validPath(file.filename) || names.has(file.filename)) return { scope: 'full', sdk_required: true };
+        !validPath(file.filename) || names.has(file.filename)) return fullPlan();
     names.add(file.filename);
     const paths = [file.filename];
     // Both kernel scope and SDK impact follow both sides of a rename.
     if (file.status === 'renamed') {
-      if (!validPath(file.previous_filename)) return { scope: 'full', sdk_required: true };
+      if (!validPath(file.previous_filename)) return fullPlan();
       paths.push(file.previous_filename);
     }
     for (const path of paths) {
@@ -108,7 +109,7 @@ async function resolveScope({ github, context, forceFull, sleep = require('node:
   }
   const before = await readRevision();
   if (!sameRevision(before)) throw new Error('PR revision changed; use the newer CI run');
-  let plan = { scope: 'full', sdk_required: true };
+  let plan = fullPlan();
   if (!forceFull && before.changed_files > 0 && before.changed_files < fileListLimit) {
     try {
       const files = await github.paginate(github.rest.pulls.listFiles, { ...params, per_page: 100 });

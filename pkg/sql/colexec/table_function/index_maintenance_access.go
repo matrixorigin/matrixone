@@ -19,12 +19,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -45,7 +45,7 @@ func admitVectorIndexMaintenance(proc *process.Process, tf *TableFunction, funct
 	if initialized && config != previous {
 		return cfg, nil, moerr.NewInvalidInput(proc.Ctx, function+": config changed during operator reuse")
 	}
-	if err := sonic.Unmarshal([]byte(config), &cfg); err != nil {
+	if err := json.Unmarshal([]byte(config), &cfg); err != nil {
 		return cfg, nil, err
 	}
 	if cfg.SrcTable == "" {
