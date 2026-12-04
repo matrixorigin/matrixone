@@ -15,6 +15,7 @@
 package issues
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -22,7 +23,11 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/stretchr/testify/require"
@@ -168,6 +173,111 @@ func TestIssue29208TenantSnapshotDuringCopy(t *testing.T) {
 		execSQLRequire(t, ctx, primary, "drop snapshot "+snapshot)
 		require.ErrorIs(t, sys.QueryRowContext(ctx, lineage, replacementID).Scan(&lineageParent), sql.ErrNoRows)
 	})
+}
+
+func TestIssue29208SnapshotPublisherPrecedesNewCopy(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+		root := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
+		defer root.Close()
+		peer := openIssue277xxDB(t, cn1.GetServiceConfig().CN.Frontend.Port)
+		defer peer.Close()
+		const db = "issue29208_publication_order"
+		const snapshot = "issue29208_queued_snapshot"
+		execSQLRequire(t, ctx, root, "create database "+db)
+		defer issue29208Cleanup(t, root, "drop database "+db)
+		defer issue29208Cleanup(t, root, "drop snapshot if exists "+snapshot)
+		execSQLRequire(t, ctx, root, "create table "+db+".a(id int primary key)")
+		execSQLRequire(t, ctx, root, "create table "+db+".b(id int primary key)")
+		execSQLRequire(t, ctx, root, "create snapshot issue29208_original_cluster for cluster")
+		defer issue29208Cleanup(t, root, "drop snapshot issue29208_original_cluster")
+		issue29208Visible(t, cn0, cn1)
+		issue29208Visible(t, cn1, cn0)
+		var tableID uint64
+		require.NoError(t, root.QueryRowContext(ctx, "select rel_id from mo_catalog.mo_tables "+
+			"where account_id=0 and reldatabase='mo_catalog' and relname='mo_feature_registry'").Scan(&tableID))
+
+		holder, err := root.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer holder.Rollback()
+		_, err = holder.ExecContext(ctx, "/* cloud_nonuser */ alter table "+db+".a add column v int, algorithm=copy")
+		require.NoError(t, err)
+
+		publishCtx, stopPublish := context.WithCancel(ctx)
+		defer stopPublish()
+		published := make(chan error, 1)
+		go func() {
+			_, err := root.ExecContext(publishCtx, "create snapshot "+snapshot+" for cluster")
+			published <- err
+		}()
+		waitForIssue29208SnapshotPublisher(t, cluster, tableID, published)
+
+		conn, err := peer.Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+		_, err = conn.ExecContext(ctx, "set session lock_wait_timeout=2")
+		require.NoError(t, err)
+		late, err := conn.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer late.Rollback()
+		alter := "/* cloud_nonuser */ alter table " + db + ".b add column v int, algorithm=copy"
+		_, err = late.ExecContext(ctx, alter)
+		require.ErrorContains(t, err, "Lock wait timeout exceeded", "later COPY must wait behind the queued publisher")
+		_ = late.Rollback()
+
+		require.NoError(t, holder.Commit())
+		select {
+		case err := <-published:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		execSQLRequire(t, ctx, peer, alter)
+	})
+}
+
+func waitForIssue29208SnapshotPublisher(t *testing.T, cluster embed.Cluster, tableID uint64, done <-chan error) {
+	t.Helper()
+	key := types.NewPacker()
+	defer key.Close()
+	key.EncodeStringType([]byte("SNAPSHOT"))
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("publisher exited before entering the SNAPSHOT queue: %v", err)
+		case <-timer.C:
+			t.Fatal("publisher did not enter the SNAPSHOT queue")
+		case <-tick.C:
+			var waiting bool
+			cluster.ForeachServices(func(cn embed.ServiceOperator) bool {
+				if cn.ServiceType() == metadata.ServiceType_CN {
+					service := lockservice.GetLockServiceByServiceID(cn.ServiceID())
+					service.IterLocks(func(id uint64, rows [][]byte, entry lockservice.Lock) bool {
+						if id == tableID && !entry.IsRangeLock() && bytes.Equal(rows[0], key.Bytes()) {
+							entry.IterWaiters(func(lock.WaitTxn) bool {
+								waiting = true
+								return true
+							})
+						}
+						return !waiting
+					})
+				}
+				return !waiting
+			})
+			if waiting {
+				return
+			}
+		}
+	}
 }
 
 func issue29208Tenant(t *testing.T, ctx context.Context, sys *sql.DB, from, to embed.ServiceOperator, name string) *sql.DB {

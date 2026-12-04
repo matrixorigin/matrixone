@@ -249,7 +249,7 @@ func (c *Compile) admitScopedAlterCopyRC(database, table string, id uint64, priv
 	// Capture before C/G/D are added. Compatible G S cannot by itself exclude
 	// a reverse edge from a caller's prior DML through K or metadata names.
 	policy := lifecycleAdmissionWaitPolicy(retained.LockTables, private...)
-	db, rel, err := c.admitTableLifecycleRC(database, table, id, false, private...)
+	db, rel, err := c.admitTableLifecycleRC(database, table, id, lifecycleSnapshotWriterFair, private...)
 	if err != nil {
 		return nil, nil, databranchutils.BranchReclaimDag{}, policy, err
 	}
