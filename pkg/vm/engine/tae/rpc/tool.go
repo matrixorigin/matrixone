@@ -24,7 +24,6 @@ import (
 	"strings"
 	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/spf13/cobra"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -34,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -50,8 +50,6 @@ const (
 	standard = 1
 	detailed = 2
 )
-
-var PrettyJson = jsoniter.ConfigCompatibleWithStandardLibrary
 
 type ColumnJson struct {
 	Index       uint16 `json:"col_index"`
@@ -448,7 +446,7 @@ func (c *moObjStatArg) GetBriefStat(obj *objectio.ObjectMeta) (res string, err e
 		OriDataSize: size[1],
 	}
 
-	if data, err = PrettyJson.MarshalIndent(o, "", "  "); err != nil {
+	if data, err = json.MarshalIndent(o, "", "  "); err != nil {
 		return
 	}
 
@@ -502,7 +500,7 @@ func (c *moObjStatArg) GetStandardStat(obj *objectio.ObjectMeta) (res string, er
 		Columns:     cols,
 	}
 
-	if data, err = PrettyJson.MarshalIndent(o, "", "  "); err != nil {
+	if data, err = json.MarshalIndent(o, "", "  "); err != nil {
 		return
 	}
 
@@ -592,7 +590,7 @@ func (c *moObjStatArg) GetDetailedStat(obj *objectio.ObjectMeta) (res string, er
 		Columns:     cols,
 	}
 
-	data, err = PrettyJson.MarshalIndent(o, "", "  ")
+	data, err = json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -838,7 +836,7 @@ func (c *objGetArg) GetData(ctx context.Context) (res string, err error) {
 		Cols:    blk.GetColumnCount(),
 		Columns: cols,
 	}
-	data, err := PrettyJson.MarshalIndent(o, "", "  ")
+	data, err := json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -977,7 +975,7 @@ func (c *tableStatArg) Run() (err error) {
 		OriginalSize: formatBytes(uint32(c.ori)),
 	}
 
-	data, err := PrettyJson.MarshalIndent(o, "", "  ")
+	data, err := json.MarshalIndent(o, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1296,7 +1294,7 @@ func (c *storageCkpStatArg) runOffline() (err error) {
 		}
 	}
 	// output ranges as json
-	jsonData, err := PrettyJson.MarshalIndent(ranges, "", "  ")
+	jsonData, err := json.MarshalIndent(ranges, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1481,7 +1479,7 @@ func (c *inmemoryCkpStatArg) Run() (err error) {
 		}
 	}
 
-	jsonData, err := PrettyJson.MarshalIndent(checkpointJson, "", "  ")
+	jsonData, err := json.MarshalIndent(checkpointJson, "", "  ")
 	if err != nil {
 		return
 	}
@@ -1519,7 +1517,7 @@ func (c *CkpEntries) Add(entry *checkpoint.CheckpointEntry) {
 }
 
 func (c *CkpEntries) ToJson() (string, error) {
-	jsonData, err := PrettyJson.MarshalIndent(c, "", "  ")
+	jsonData, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return "", err
 	}
@@ -1638,7 +1636,7 @@ func (c *inmemoryCkpListArg) getTableList(ctx context.Context) (res string, err 
 		TableCnt: len(ids),
 		Ids:      ids,
 	}
-	jsonData, err := PrettyJson.MarshalIndent(tables, "", "  ")
+	jsonData, err := json.MarshalIndent(tables, "", "  ")
 	if err != nil {
 		return
 	}

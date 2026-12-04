@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "compound_text_null",
+  "create_sql": "CREATE TABLE compound_text_null (id INT PRIMARY KEY, d DOUBLE, payload VARCHAR(24),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, CHECK (payload IS NULL OR (payload IS NOT NULL AND payload \u003c\u003e 'forbidden' AND BIT_COUNT(CAST(d AS DOUBLE)) = 1)))",
+  "schema_hash": "2daba688a121388ad38b370e75117aa3d7031446588fe200dd3bd97713eeb025",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "compound_text_null",
+      "schema_hash": "2daba688a121388ad38b370e75117aa3d7031446588fe200dd3bd97713eeb025",
+      "objects": [
+        {
+          "name": "01a23966-a0ad-7a90-b8c7-23e54bb4f605_00000",
+          "stats": "AaI5ZqCtepC4xyPlS7T2BQAAMDFhMjM5NjYtYTBhZC03YTkwLWI4YzctMjNlNTRiYjRmNjA1XzAwMDAwAacCAADRAQAAJwcAAAQAAAABAAAAAQAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FrgEAABVCwAAAg==",
+          "tombstone": false,
+          "size": 1208,
+          "sha256": "1659b7964353b9c3229166192c90b68181e8328f745502955601ca8588bec5b6",
+          "fixture_path": "objects/01a23966-a0ad-7a90-b8c7-23e54bb4f605_00000"
+        }
+      ]
+    }
+  ]
+}

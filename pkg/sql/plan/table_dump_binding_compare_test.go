@@ -18,6 +18,8 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/stretchr/testify/require"
 	"sync"
@@ -285,4 +287,44 @@ func TestTableDumpBoundComparisonEdgesAndReaders(t *testing.T) {
 	}
 	require.True(t, proto.Equal(beforeLeft, left))
 	require.True(t, proto.Equal(beforeRight, right))
+}
+
+// In both published binders these unary expressions are narrowed into the
+// column domain. The resulting cast raises 1690, even on a NULL row. A
+// current-only domain proof would incorrectly admit their wider bindings.
+func TestRecoverReleasedBitCountRejectsLossyIntegerCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name, columnType, predicate string
+	}{
+		{name: "signed overflow", columnType: "smallint", predicate: "-32769 < s"},
+		{name: "unsigned underflow", columnType: "smallint unsigned", predicate: "-1 < s"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+			ddl := "create table t (id int primary key, s " + tc.columnType +
+				", d double, constraint native_range check (" + tc.predicate + " and bit_count(cast(d as double)) = 1))"
+			stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, ddl, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			current, err := BuildPlan(compiler, stmt, false, nil)
+			require.NoError(t, err)
+			target := current.GetDdl().GetCreateTable().GetTableDef()
+
+			expressions := tableDumpExpressions(target)
+			require.Len(t, expressions, 1)
+			check := expressions[0]
+			parsed, ast, _, err := parseTableDumpExpression(t.Context(), check.origin, "")
+			require.NoError(t, err)
+			defer parsed.Free()
+			historical, err := bindTableDumpExpression(compiler, target, check, ast, 0, tableDumpBindingReleasedBitCount, &tableDumpDefaultSession{})
+			require.NoError(t, err)
+			proof := releasedBitCountProof{table: target}
+			require.True(t, proof.matches(t.Context(), check, ast, check.expr), "current comparison is lossless")
+			require.False(t, proof.matches(t.Context(), check, ast, historical), "released comparison narrows its constant")
+
+			recovered, _, err := RecoverTableDumpV1BindingsForVerifiedRelease(compiler, target)
+			require.ErrorContains(t, err, "table dump cannot verify bound check expression native_range")
+			require.Nil(t, recovered)
+		})
+	}
 }

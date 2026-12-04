@@ -39,16 +39,16 @@ func LegacyUnixTimestampOverloads(ctx context.Context) bool {
 
 type legacyPowerContextKey struct{}
 
-type releasedRandomBytesContextKey struct{}
+type v42TableDumpBindingKey struct{}
 
-// WithReleasedRandomBytesForTableDump selects the v4.2 argument and result
-// types while verifying a persisted expression against its original SQL.
-func WithReleasedRandomBytesForTableDump(ctx context.Context) context.Context {
-	return context.WithValue(ctx, releasedRandomBytesContextKey{}, true)
+// WithV42TableDumpBinding selects published v4.2 coercions and overloads
+// when rebinding a stored definition for table dump verification.
+func WithV42TableDumpBinding(ctx context.Context) context.Context {
+	return context.WithValue(ctx, v42TableDumpBindingKey{}, true)
 }
 
-func ReleasedRandomBytesForTableDump(ctx context.Context) bool {
-	return ctx != nil && ctx.Value(releasedRandomBytesContextKey{}) != nil
+func V42TableDumpBinding(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(v42TableDumpBindingKey{}) != nil
 }
 
 // WithLegacyPowerForTableDump selects the released POW and decimal literal

@@ -15,9 +15,8 @@
 package onnx
 
 import (
-	"encoding/json"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // DType is the tensor element type, spelled as in the SQL shape json
