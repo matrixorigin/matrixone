@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/bits"
 	"reflect"
 	"slices"
 	"sort"
@@ -430,22 +431,85 @@ func NewMySQLOpaque(protocolVersion int64, fieldType uint8, payload []byte) (Byt
 			"MySQL binary JSON type tags require MORPC protocol version %d",
 			MySQLOpaqueProtocolVersion)
 	}
-	return ByteJson{
-		Type: TpCodeBlob,
-		Data: appendBinaryString(nil, mysqlOpaqueText(fieldType, payload)),
-	}, nil
+	data, err := NewMySQLOpaqueEncoder(fieldType).Append(nil, payload)
+	if err != nil {
+		return ByteJson{}, err
+	}
+	return ByteJson{Type: TpCodeBlob, Data: data[1:]}, nil
 }
 
-func mysqlOpaqueText(fieldType uint8, payload []byte) string {
-	encodedLen := base64.StdEncoding.EncodedLen(len(payload))
-	buf := make([]byte, 0, len(mysqlOpaquePrefix)+3+1+encodedLen)
-	buf = append(buf, mysqlOpaquePrefix...)
-	buf = strconv.AppendUint(buf, uint64(fieldType), 10)
-	buf = append(buf, ':')
-	start := len(buf)
-	buf = append(buf, make([]byte, encodedLen)...)
-	base64.StdEncoding.Encode(buf[start:], payload)
-	return string(buf)
+// MySQLOpaqueEncoder binds the canonical tag for one MySQL field type.
+type MySQLOpaqueEncoder struct {
+	tag    [len(mysqlOpaquePrefix) + 3 + 1]byte
+	tagLen int
+}
+
+// NewMySQLOpaqueEncoder prepares the tag once for reuse across values.
+func NewMySQLOpaqueEncoder(fieldType uint8) MySQLOpaqueEncoder {
+	var encoder MySQLOpaqueEncoder
+	tag := append(encoder.tag[:0], mysqlOpaquePrefix...)
+	tag = strconv.AppendUint(tag, uint64(fieldType), 10)
+	tag = append(tag, ':')
+	encoder.tagLen = len(tag)
+	return encoder
+}
+
+// Size returns the exact binary JSON size, including type and length bytes.
+func (e MySQLOpaqueEncoder) Size(payloadLen int) (int, error) {
+	_, size, err := e.layout(payloadLen)
+	return size, err
+}
+
+func (e MySQLOpaqueEncoder) layout(payloadLen int) (textLen, size int, err error) {
+	encodedLen, err := mysqlOpaqueEncodedLen(payloadLen)
+	if err != nil {
+		return 0, 0, err
+	}
+	if e.tagLen > math.MaxInt-encodedLen {
+		return 0, 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	textLen = e.tagLen + encodedLen
+	lengthBytes := max(1, (bits.Len64(uint64(textLen))+6)/7)
+	if textLen > math.MaxInt-lengthBytes-1 {
+		return 0, 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	return textLen, 1 + lengthBytes + textLen, nil
+}
+
+// Append encodes one scalar directly into the final destination.
+func (e MySQLOpaqueEncoder) Append(dst, payload []byte) ([]byte, error) {
+	textLen, size, err := e.layout(len(payload))
+	if err != nil {
+		return dst, err
+	}
+	oldLen := len(dst)
+	if size > math.MaxInt-oldLen {
+		return dst, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	if dst == nil {
+		// Allocate the final buffer directly. Race-instrumented slices.Grow
+		// can also allocate the zero-filled source used to grow a nil slice.
+		dst = make([]byte, size)
+	} else {
+		dst = slices.Grow(dst, size)[:oldLen+size]
+	}
+	dst[oldLen] = byte(TpCodeBlob)
+	pos := oldLen + 1
+	pos += binary.PutUvarint(dst[pos:], uint64(textLen))
+	pos += copy(dst[pos:], e.tag[:e.tagLen])
+	base64.StdEncoding.Encode(dst[pos:], payload)
+	return dst, nil
+}
+
+func mysqlOpaqueEncodedLen(payloadLen int) (int, error) {
+	if payloadLen < 0 || payloadLen > math.MaxInt-2 {
+		return 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	groups := (payloadLen + 2) / 3
+	if groups > math.MaxInt/4 {
+		return 0, moerr.NewInvalidInputNoCtx("MySQL opaque JSON value is too large")
+	}
+	return groups * 4, nil
 }
 
 // mysqlOpaqueValue parses only the bounded tag header. Consumers validate or
