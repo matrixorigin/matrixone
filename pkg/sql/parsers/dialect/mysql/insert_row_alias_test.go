@@ -83,6 +83,8 @@ func TestInsertRowAliasASTAndFormat(t *testing.T) {
 func TestInsertRowAliasParserRejectsUnsupportedForms(t *testing.T) {
 	for _, sql := range []string{
 		"insert into t values row(1) as n",
+		"insert into t values row(1), (2) as n",
+		"insert into t values (1), row(2) as n",
 		"insert into t values (1) n",
 		"insert into t values (1) (x)",
 		"insert overwrite t values (1) as n",

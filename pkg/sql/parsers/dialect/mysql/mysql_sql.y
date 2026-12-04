@@ -57,20 +57,6 @@ func sqlTaskBodyString(stmt tree.Statement) string {
     return strings.Join(parts, "; ")
 }
 
-// mysqlRowValue/mysqlValuesList retain the explicit ROW keyword while the
-// parser lowers INSERT VALUES rows to the existing []tree.Exprs shape.
-// MySQL treats VALUES ROW(...) as a query expression, so it must not enter the
-// row-alias grammar even though both forms share the same row payload.
-type mysqlRowValue struct {
-    rows       tree.Exprs
-    hasRowWord bool
-}
-
-type mysqlValuesList struct {
-    rows       []tree.Exprs
-    hasRowWord bool
-}
-
 func sqlTaskInt64(v any) int64 {
     switch value := v.(type) {
     case int:
@@ -324,8 +310,6 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 
     insert *tree.Insert
     insertRowAlias *tree.AliasClause
-    valuesList *mysqlValuesList
-    rowValue *mysqlRowValue
     multiInsertTarget *tree.MultiInsertTarget
     multiInsertTargets []*tree.MultiInsertTarget
     multiInsertWhen *tree.MultiInsertWhen
@@ -1090,7 +1074,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <boolVal> global_scope exists_opt temporary_opt drop_table_opt rollup_opt
 %type <item> pwd_expire clear_pwd_opt
 %type <str> name_confict separator_opt kmeans_opt
-%type <insert> insert_data
+%type <insert> insert_data insert_values
 %type <insertRowAlias> insert_row_alias_opt
 %type <statement> multi_insert_stmt
 %type <multiInsertTarget> multi_insert_into
@@ -1098,12 +1082,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <multiInsertWhen> multi_insert_when
 %type <multiInsertWhens> multi_insert_when_list
 %type <replace> replace_data
-%type <valuesList> values_list
+%type <rowsExprs> values_list values_list_with_row replace_values_list
 %type <str> name_datetime_scale braces_opt name_braces
 %type <str> std_dev_pop extended_opt
 %type <expr> expr_or_default
 %type <exprs> data_values data_opt
-%type <rowValue> row_value
+%type <exprs> row_value explicit_row_value
 %type <boolVal> local_opt
 %type <duplicateKey> duplicate_opt
 %type <fields> load_fields field_item export_fields
@@ -1126,7 +1110,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <property> property_elem
 %type <assignments> set_value_list
 %type <assignment> set_value
-%type <str> row_opt substr_option
+%type <str> substr_option
 %type <str> time_unit time_stamp_unit
 %type <str> get_format_type
 %type <whenClause> when_clause
@@ -6433,9 +6417,9 @@ replace_stmt:
     }
 
 replace_data:
-    VALUES values_list
+    VALUES replace_values_list
     {
-        vc := tree.NewValuesClause($2.rows)
+        vc := tree.NewValuesClause($2)
         $$ = &tree.Replace{
             Rows: tree.NewSelect(vc, nil, nil),
         }
@@ -6446,18 +6430,18 @@ replace_data:
             Rows: $1,
         }
     }
-|   '(' insert_column_list ')' VALUES values_list
+|   '(' insert_column_list ')' VALUES replace_values_list
     {
-        vc := tree.NewValuesClause($5.rows)
+        vc := tree.NewValuesClause($5)
         $$ = &tree.Replace{
             Columns: $2.Identifiers,
             ColumnNames: $2.Names,
             Rows: tree.NewSelect(vc, nil, nil),
         }
     }
-|   '(' ')' VALUES values_list
+|   '(' ')' VALUES replace_values_list
     {
-        vc := tree.NewValuesClause($4.rows)
+        vc := tree.NewValuesClause($4)
         $$ = &tree.Replace{
             Rows: tree.NewSelect(vc, nil, nil),
         }
@@ -6822,17 +6806,9 @@ accounts_list:
     }
 
 insert_data:
-    VALUES values_list insert_row_alias_opt
+    VALUES insert_values
     {
-        if $3 != nil && $2.hasRowWord {
-            yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
-            goto ret1
-        }
-        vc := tree.NewValuesClause($2.rows)
-        $$ = &tree.Insert{
-            Rows: tree.NewSelect(vc, nil, nil),
-            RowAlias: $3,
-        }
+        $$ = $2
     }
 |   select_stmt
     {
@@ -6840,31 +6816,16 @@ insert_data:
             Rows: $1,
         }
     }
-|   '(' insert_column_list ')' VALUES values_list insert_row_alias_opt
+|   '(' insert_column_list ')' VALUES insert_values
     {
-        if $6 != nil && $5.hasRowWord {
-            yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
-            goto ret1
-        }
-        vc := tree.NewValuesClause($5.rows)
-        $$ = &tree.Insert{
-            Columns: $2.Identifiers,
-            ColumnNames: $2.Names,
-            Rows: tree.NewSelect(vc, nil, nil),
-            RowAlias: $6,
-        }
+        ins := $5
+        ins.Columns = $2.Identifiers
+        ins.ColumnNames = $2.Names
+        $$ = ins
     }
-|   '(' ')' VALUES values_list insert_row_alias_opt
+|   '(' ')' VALUES insert_values
     {
-        if $5 != nil && $4.hasRowWord {
-            yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
-            goto ret1
-        }
-        vc := tree.NewValuesClause($4.rows)
-        $$ = &tree.Insert{
-            Rows: tree.NewSelect(vc, nil, nil),
-            RowAlias: $5,
-        }
+        $$ = $4
     }
 |   '(' insert_column_list ')' select_stmt
     {
@@ -6894,6 +6855,25 @@ insert_data:
 			ColumnNames: columnNames,
             Rows: tree.NewSelect(vc, nil, nil),
             RowAlias: $3,
+        }
+    }
+
+insert_values:
+    values_list insert_row_alias_opt
+    {
+        $$ = &tree.Insert{
+            Rows: tree.NewSelect(tree.NewValuesClause($1), nil, nil),
+            RowAlias: $2,
+        }
+    }
+|   values_list_with_row insert_row_alias_opt
+    {
+        if $2 != nil {
+            yylex.Error("VALUES ROW(...) does not support an INSERT row alias")
+            goto ret1
+        }
+        $$ = &tree.Insert{
+            Rows: tree.NewSelect(tree.NewValuesClause($1), nil, nil),
         }
     }
 
@@ -7022,38 +7002,50 @@ merge_insert_column_list:
         $$ = append($1, tree.Identifier($5.Compare()))
     }
 
+replace_values_list:
+    values_list
+|   values_list_with_row
+
 values_list:
     row_value
     {
-        $$ = &mysqlValuesList{
-            rows:       []tree.Exprs{$1.rows},
-            hasRowWord: $1.hasRowWord,
-        }
+        $$ = []tree.Exprs{$1}
     }
 |   values_list ',' row_value
     {
-        $$ = &mysqlValuesList{
-            rows:       append($1.rows, $3.rows),
-            hasRowWord: $1.hasRowWord || $3.hasRowWord,
-        }
+        $$ = append($1, $3)
+    }
+
+// Once an explicit ROW has been seen, keep that fact in the grammar and
+// keep both forms on the legacy []tree.Exprs representation.
+values_list_with_row:
+    explicit_row_value
+    {
+        $$ = []tree.Exprs{$1}
+    }
+|   values_list ',' explicit_row_value
+    {
+        $$ = append($1, $3)
+    }
+|   values_list_with_row ',' explicit_row_value
+    {
+        $$ = append($1, $3)
+    }
+|   values_list_with_row ',' row_value
+    {
+        $$ = append($1, $3)
     }
 
 row_value:
-    row_opt '(' data_opt ')'
+    '(' data_opt ')'
     {
-        $$ = &mysqlRowValue{
-            rows:       $3,
-            hasRowWord: $1 != "",
-        }
+        $$ = $2
     }
 
-row_opt:
+explicit_row_value:
+    ROW row_value
     {
-        $$ = ""
-    }
-|    ROW
-    {
-        $$ = "ROW"
+        $$ = $2
     }
 
 data_opt:
