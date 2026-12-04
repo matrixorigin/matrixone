@@ -698,12 +698,14 @@ func TestGroupAdaptiveSpillChunkChecksReuseTheLastLimit(t *testing.T) {
 	require.Equal(t, int64(4), checks(), "the per-batch check always asks")
 }
 
-// The recovery floor is charged to the shared hard budget, so it reserves
-// exactly what spill needs. A byte reserved above it while the budget has room
-// would stay charged, and reject a later allocation that fits beside the exact
-// floor, from the same query or from a concurrent one.
+// The recovery floor is charged to the shared hard budget, and a byte reserved
+// above what spill needs stays charged. The floor therefore grows in bounded
+// steps: the rest of the budget beyond one step stays admissible, to the same
+// query and to a concurrent one.
 func TestGroupRecoveryFloorLeavesTheRestOfTheBudgetAdmissible(t *testing.T) {
-	exact := uint64(aggBatchSize) * (groupSpillHashBytes + groupSpillRowIDBytes)
+	require.Less(t,
+		uint64(hashmap.UnitLimit)*(groupSpillHashBytes+groupSpillRowIDBytes),
+		groupRecoveryFloorQuantum)
 	const capacity = uint64(1 << 20)
 	for _, concurrent := range []bool{false, true} {
 		name := "same query"
@@ -727,18 +729,93 @@ func TestGroupRecoveryFloorLeavesTheRestOfTheBudgetAdmissible(t *testing.T) {
 			ctr := container{recoveryCapacity: recovery}
 
 			// The budget has ample room when the floor is reserved.
-			require.NoError(t, ctr.ensureRecoveryCapacity(aggBatchSize, nil))
+			require.NoError(t, ctr.ensureRecoveryCapacity(hashmap.UnitLimit, nil))
 
-			require.NoError(t, other.AcquireAllocationCapacity(capacity-exact),
-				"necessary work that fits beside the exact floor is admitted")
-			other.ReleaseAllocationCapacity(capacity - exact)
-			require.Error(t, other.AcquireAllocationCapacity(capacity-exact+1),
+			rest := capacity - groupRecoveryFloorQuantum
+			require.NoError(t, other.AcquireAllocationCapacity(rest),
+				"work that fits beside one floor step is admitted")
+			other.ReleaseAllocationCapacity(rest)
+			require.Error(t, other.AcquireAllocationCapacity(rest+1),
 				"the floor itself stays reserved")
-			require.Equal(t, exact, ctr.recoveryCapacityFloor)
+			require.Equal(t, groupRecoveryFloorQuantum, ctr.recoveryCapacityFloor)
 			reserved, _ := recovery.Snapshot()
-			require.Equal(t, exact, reserved)
+			require.Equal(t, groupRecoveryFloorQuantum, reserved)
 		})
 	}
+}
+
+// Rounding the floor up must not reject a floor the exact one would not: when
+// the budget cannot admit the step, the floor is exactly what spill needs.
+func TestGroupRecoveryFloorFallsBackToExactWhenTheStepDoesNotFit(t *testing.T) {
+	exact := uint64(hashmap.UnitLimit) * (groupSpillHashBytes + groupSpillRowIDBytes)
+	const capacity = uint64(1 << 20)
+	budget := process.MustNewExecutionResourceBudget(capacity, capacity)
+	owner, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer owner.Close()
+	recovery, err := process.NewExecutionRecoveryCapacity(owner)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, recovery.Close()) }()
+	ctr := container{recoveryCapacity: recovery}
+
+	require.NoError(t, owner.AcquireAllocationCapacity(capacity-exact))
+	defer owner.ReleaseAllocationCapacity(capacity - exact)
+
+	require.NoError(t, ctr.ensureRecoveryCapacity(hashmap.UnitLimit, nil))
+	require.Equal(t, exact, ctr.recoveryCapacityFloor)
+	reserved, _ := recovery.Snapshot()
+	require.Equal(t, exact, reserved)
+	require.True(t, ctr.recoveryCapacityCovers(hashmap.UnitLimit))
+
+	require.Error(t, ctr.ensureRecoveryCapacity(hashmap.UnitLimit+1, nil),
+		"a floor the budget cannot hold is still rejected")
+	require.Equal(t, exact, ctr.recoveryCapacityFloor)
+}
+
+// Every chunk that adds groups moves the exact floor, and raising it takes the
+// CN-wide budget lock. The stepped floor is raised once per step instead, and
+// never holds a whole step more than spill needs.
+func TestGroupRecoveryFloorIsRaisedOncePerStep(t *testing.T) {
+	const chunks = 320
+	budget := process.MustNewExecutionResourceBudget(1<<30, 1<<30)
+	owner, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer owner.Close()
+	recovery, err := process.NewExecutionRecoveryCapacity(owner)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, recovery.Close()) }()
+	mp := mpool.MustNewZero()
+	hash, err := hashmap.NewIntHashMap(false, mp)
+	require.NoError(t, err)
+	defer func() {
+		hash.Free()
+		require.Zero(t, mp.CurrNB())
+	}()
+	ctr := container{recoveryCapacity: recovery}
+	ctr.hr.Hash = hash
+	ctr.hr.TxnItr = hash.NewTransactionalIterator()
+	require.False(t, ctr.hr.IsEmpty())
+
+	raises := 0
+	for range chunks {
+		if !ctr.recoveryCapacityCovers(hashmap.UnitLimit) {
+			require.NoError(t, ctr.ensureRecoveryCapacity(hashmap.UnitLimit, nil))
+			raises++
+		}
+		require.True(t, ctr.recoveryCapacityCovers(hashmap.UnitLimit))
+		exact, err := ctr.recoveryCapacityTarget(hashmap.UnitLimit)
+		require.NoError(t, err)
+		require.Less(t, ctr.recoveryCapacityFloor-exact, groupRecoveryFloorQuantum)
+		reserved, _ := recovery.Snapshot()
+		require.Equal(t, ctr.recoveryCapacityFloor, reserved)
+		hash.AddGroups(hashmap.UnitLimit)
+	}
+	// Each raise moves the floor by one step: 320 exact raises become 11.
+	require.Equal(t, uint64(raises)*groupRecoveryFloorQuantum, ctr.recoveryCapacityFloor)
+	require.Equal(t, 11, raises)
+
+	require.Equal(t, uint64(math.MaxUint64), roundGroupRecoveryFloor(math.MaxUint64),
+		"an unrepresentable step keeps the exact floor")
 }
 
 func mustGroupRecoveryAdd(t *testing.T, left, right uint64) uint64 {
@@ -765,7 +842,8 @@ func TestOptionalSpillBufferDoesNotBorrowRecoveryFloor(t *testing.T) {
 
 	reserved, borrowed := g.ctr.recoveryCapacity.Snapshot()
 	require.Equal(t,
-		uint64(hashmap.UnitLimit)*(groupSpillHashBytes+groupSpillRowIDBytes),
+		roundGroupRecoveryFloor(
+			uint64(hashmap.UnitLimit)*(groupSpillHashBytes+groupSpillRowIDBytes)),
 		reserved,
 	)
 	require.Zero(t, borrowed)

@@ -23,7 +23,24 @@ import (
 const (
 	groupSpillHashBytes  = uint64(8)
 	groupSpillRowIDBytes = uint64(8)
+
+	// groupRecoveryFloorQuantum is the step in which the recovery floor grows.
+	// The exact floor moves with every chunk that adds groups, and each raise
+	// takes the CN-wide budget lock, so all group workers of a statement would
+	// meet on that lock once per chunk. One step covers 8192 more groups. The
+	// bytes reserved above the exact floor stay below one step per operator,
+	// whatever the group count, unlike slack proportional to the floor.
+	groupRecoveryFloorQuantum = uint64(64 << 10)
 )
+
+// roundGroupRecoveryFloor rounds an exact floor up to the next step. It
+// returns the exact floor when the rounded one is not representable.
+func roundGroupRecoveryFloor(target uint64) uint64 {
+	if target > math.MaxUint64-(groupRecoveryFloorQuantum-1) {
+		return target
+	}
+	return (target + groupRecoveryFloorQuantum - 1) &^ (groupRecoveryFloorQuantum - 1)
+}
 
 func groupRecoveryAdd(left, right uint64) (uint64, error) {
 	if left > math.MaxUint64-right {
@@ -39,9 +56,9 @@ func groupRecoveryMul(left, right uint64) (uint64, error) {
 	return left * right, nil
 }
 
-// ensureRecoveryCapacity reserves the minimum reusable headroom needed to
-// partition all state that can exist after the next input chunk. Spill needs
-// exactly one uint64 hash per resident group plus one int64 row id for the
+// ensureRecoveryCapacity reserves the reusable headroom needed to partition
+// all state that can exist after the next input chunk. Spill needs exactly
+// one uint64 hash per resident group plus one int64 row id for the
 // largest aggregate chunk. The row ids implement an O(rows) counting
 // partition and are also the selection consumed directly by the accounted
 // spill codec; keeping them in the floor avoids an unaccounted 32*8K stack
@@ -65,16 +82,23 @@ func (ctr *container) ensureRecoveryCapacity(
 		return err
 	}
 	// The floor is charged to the shared hard budget, which nothing reclaims
-	// before rejecting another allocation, so it reserves exactly what spill
-	// needs and no slack.
-	if err = ctr.recoveryCapacity.EnsureCapacity(target); err != nil {
+	// before rejecting another allocation. It is therefore reserved in bounded
+	// steps, and when the budget cannot admit the step, as exactly what spill
+	// needs: rounding never rejects a floor the exact one would not.
+	reserve := roundGroupRecoveryFloor(target)
+	err = ctr.recoveryCapacity.EnsureCapacity(reserve)
+	if err != nil && reserve != target {
+		reserve = target
+		err = ctr.recoveryCapacity.EnsureCapacity(reserve)
+	}
+	if err != nil {
 		if analyzer != nil {
 			analyzer.GetOpStats().AddExtraStat(
 				"GroupSpillRecoveryReserveRejects", 1)
 		}
 		return err
 	}
-	ctr.recoveryCapacityFloor = target
+	ctr.recoveryCapacityFloor = reserve
 	return nil
 }
 
