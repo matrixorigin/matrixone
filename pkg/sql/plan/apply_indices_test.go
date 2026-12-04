@@ -136,9 +136,10 @@ func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
 	index.Unique = true
 	index.IndexName = "uk_val"
 
-	var arms []string
-	for _, upper := range []int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
-		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000} {
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
 		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
 	}
 	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
