@@ -2699,7 +2699,13 @@ func testGroupCapacityPressureSpillsAndRetriesSameInput(t *testing.T, key *plan.
 	require.Equal(t, groupsPerWave*2, rows)
 	require.Positive(t, allocation.generation.Snapshot().RejectCount)
 	require.Positive(t, g.OpAnalyzer.GetOpStats().ExtraStats["GroupSpillRecords"])
-	require.Equal(t, direct, g.OpAnalyzer.GetOpStats().ExtraStats["GroupDirectIndexRows"] > 0)
+	// The spill rebuilds a direct index, and the rejected chunk is counted
+	// once, when its retry commits.
+	directRows := int64(0)
+	if direct {
+		directRows = groupsPerWave * 2
+	}
+	require.Equal(t, directRows, g.OpAnalyzer.GetOpStats().ExtraStats["GroupDirectIndexRows"])
 
 	g.Free(proc, false, nil)
 	require.Zero(t, allocation.account.Snapshot().Used)

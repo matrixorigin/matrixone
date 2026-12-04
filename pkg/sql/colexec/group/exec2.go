@@ -625,7 +625,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
 		var hashBytesBefore int64
-		var compactHitRows int64
+		var compactHitRows, directIndexRows int64
 		compactEligible := !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -767,6 +767,12 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						} else {
 							group.ctr.hr.publishCompactGroups(vals[:n])
 						}
+						// Count a chunk once, when it commits. It used the direct
+						// index if its keys are still there: a commit that outgrows
+						// the index moves them to the hash table and publishes there.
+						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok && h.DirectIndexed() {
+							directIndexRows += int64(n)
+						}
 						break
 					}
 				}
@@ -781,8 +787,8 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		if compactHitRows > 0 {
 			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupCompactLookupRows", compactHitRows)
 		}
-		if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok && h.DirectIndexed() {
-			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupDirectIndexRows", int64(count))
+		if directIndexRows > 0 {
+			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupDirectIndexRows", directIndexRows)
 		}
 		observeHashGrowth(group.OpAnalyzer.GetOpStats(), "GroupHashBuild", hashBytesBefore, group.ctr.hr.Hash.Size())
 		// Prefer subdividing eligible exact DISTINCT keys before generic Group

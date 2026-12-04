@@ -31,6 +31,13 @@ func TestGroupDirectIndexGivesHashTableResults(t *testing.T) {
 	const rows = aggBatchSize
 	clustered := func(batch, row int) int64 { return int64(batch*rows+row) / 4 * 3 }
 	sparse := func(batch, row int) int64 { return int64(batch*rows+row) << 32 }
+	// The first sparse chunk outgrows the index, partway through the batch.
+	clusteredThenSparse := func(batch, row int) int64 {
+		if row < rows/2 {
+			return clustered(batch, row)
+		}
+		return sparse(batch, row)
+	}
 	for _, tc := range []struct {
 		name    string
 		notNull bool
@@ -42,6 +49,8 @@ func TestGroupDirectIndexGivesHashTableResults(t *testing.T) {
 			[]func(int, int) int64{clustered, clustered, clustered}, 3 * rows},
 		{"sparse NOT NULL keys move to the hash table", true,
 			[]func(int, int) int64{clustered, clustered, sparse}, 2 * rows},
+		{"keys move to the hash table within a batch", true,
+			[]func(int, int) int64{clustered, clusteredThenSparse, clustered}, rows + rows/2},
 		{"nullable keys use the hash table", false,
 			[]func(int, int) int64{clustered, clustered, clustered}, 0},
 	} {
