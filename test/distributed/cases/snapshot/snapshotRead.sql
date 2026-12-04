@@ -156,6 +156,7 @@ select * from acc01_snap;
 -- @session
 drop snapshot if exists snap01;
 create snapshot snap01 for account acc01;
+set @snap01_account_id = (select account_id from mo_catalog.mo_account where account_name = 'acc01');
 -- @ignore:1
 show snapshots;
 -- @session:id=4&user=acc01:test_account&password=111
@@ -166,14 +167,14 @@ show snapshots;
 select count(*) from acc01_snap{snapshot = 'snap01'};
 select count(*) from mo_catalog.mo_tables{snapshot = 'snap01'} where reldatabase = 'test01';
 -- @ignore:0,6,7
-select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01';
+select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01' and account_id = @snap01_account_id;
 select attname from mo_catalog.mo_columns{snapshot = 'snap01'} where att_database = 'test01';
 -- @session:id=5&user=acc01:test_account&password=111
 drop database test01;
 -- @session
 select count(*) from mo_catalog.mo_tables{snapshot = 'snap01'} where reldatabase = 'test01';
 -- @ignore:0,6,7
-select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01';
+select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01' and account_id = @snap01_account_id;
 select attname from mo_catalog.mo_columns{snapshot = 'snap01'} where att_database = 'test01';
 drop snapshot snap01;
 drop account acc01;
