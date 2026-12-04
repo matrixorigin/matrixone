@@ -16,6 +16,7 @@ package taskservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -90,6 +91,12 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 
 	var lastErr error
 	for attempt := 1; attempt <= sqlTask.RetryLimit+1; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return lastErr
+			}
+			return err
+		}
 		run := SQLTaskRun{
 			TaskID:        sqlTask.TaskID,
 			TaskName:      sqlTask.TaskName,
@@ -132,12 +139,15 @@ func (e *SQLTaskExecutor) ExecuteContext(ctx context.Context, spec *task.SQLTask
 			if err == nil {
 				run.Status = SQLTaskStatusSuccess
 				if _, completeErr := e.finishRun(ctx, &run, nil, false); completeErr != nil {
-					return completeErr
+					return errors.Join(
+						moerr.NewInternalError(ctx, "finalize run record after SQL task statements completed"),
+						completeErr,
+					)
 				}
 				return nil
 			}
 
-			timedOut := ctx.Err() != nil || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")
+			timedOut := errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "deadline exceeded")
 			if timedOut {
 				run.Status = SQLTaskStatusTimeout
 			} else {
@@ -233,7 +243,20 @@ func (e *SQLTaskExecutor) finishRun(ctx context.Context, run *SQLTaskRun, execEr
 	if timedOut {
 		run.Status = SQLTaskStatusTimeout
 	}
-	return e.taskService.GetStorage().CompleteSQLTaskRun(ctx, *run)
+	storage := e.taskService.GetStorage()
+	if ctx.Err() == nil {
+		affected, err := storage.CompleteSQLTaskRun(ctx, *run)
+		if canceled := ctx.Err(); err == nil || canceled == nil || !errors.Is(err, canceled) {
+			return affected, err
+		}
+	}
+
+	// The run has already been admitted. CompleteSQLTaskRun only updates a
+	// RUNNING record for this owner and attempt, so the cancellation path can
+	// finish a pending write safely even if its first response was lost.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return storage.CompleteSQLTaskRun(cleanupCtx, *run)
 }
 
 func toBool(value any) (bool, error) {

@@ -26,6 +26,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
@@ -178,7 +179,7 @@ func TestStopTaskReportsRunnerAndHolderFailures(t *testing.T) {
 	sv.task.holder = holder
 	sv.task.runner = runner
 
-	err := sv.stopTask()
+	err := closeCNServiceSteps(sv.stopTaskRunner, sv.closeTaskHolder)
 	assert.ErrorIs(t, err, holderErr)
 	assert.ErrorIs(t, err, runnerErr)
 	assert.Equal(t, 1, holder.closed)
@@ -203,9 +204,44 @@ func TestStopTaskKeepsStorageOpenUntilRunnerDrains(t *testing.T) {
 	sv := &service{logger: zap.NewNop()}
 	sv.task.holder = holder
 	sv.task.runner = runner
-	require.NoError(t, sv.stopTask())
+	require.NoError(t, closeCNServiceSteps(sv.stopTaskRunner, sv.closeTaskHolder))
 	require.Equal(t, 1, holder.closed)
 	require.Equal(t, 1, runner.stopped)
+}
+
+type crossDrainingRunner struct {
+	*testRunner
+	started, otherCanceled chan struct{}
+}
+
+func (r *crossDrainingRunner) Stop() error {
+	close(r.started)
+	<-r.otherCanceled
+	return nil
+}
+
+func TestStopTaskOwnersSignalsBothBeforeWaiting(t *testing.T) {
+	sv := &service{logger: zap.NewNop(), stopper: stopper.NewStopper(t.Name())}
+	runner := &crossDrainingRunner{testRunner: &testRunner{}, started: make(chan struct{}), otherCanceled: make(chan struct{})}
+	sv.task.runner = runner
+	sv.task.runnerReady.Store(true)
+	entered := make(chan struct{})
+	require.NoError(t, sv.stopper.RunTask(func(ctx context.Context) {
+		close(entered)
+		<-ctx.Done()
+		close(runner.otherCanceled)
+		<-runner.started
+	}))
+	<-entered
+	done := make(chan error, 1)
+	go func() { done <- sv.stopTaskOwners() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("task owners were not canceled before waiting for each other")
+	}
+	require.False(t, sv.task.runnerReady.Load())
 }
 
 var _ taskservice.TaskService = new(testTS)

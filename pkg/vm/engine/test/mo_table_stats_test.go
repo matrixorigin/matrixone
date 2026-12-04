@@ -42,6 +42,15 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+func requireMoStatsControl(t *testing.T, control interface {
+	HandleMoTableStatsCtl(context.Context, string) (string, error)
+}, cmd string) string {
+	t.Helper()
+	result, err := control.HandleMoTableStatsCtl(t.Context(), cmd)
+	require.NoError(t, err)
+	return result
+}
+
 func TestMoTableStatsMoCtl(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	var (
@@ -68,12 +77,12 @@ func TestMoTableStatsMoCtl(t *testing.T) {
 
 	e := p.D.Engine
 	{
-		ret := e.HandleMoTableStatsCtl("restore_default_setting:true")
+		ret := requireMoStatsControl(t, e, "restore_default_setting:true")
 		require.Equal(t, "move_on(true), use_old_impl(false), force_update(false)", ret)
 	}
 
 	{
-		ret := e.HandleMoTableStatsCtl("move_on: false")
+		ret := requireMoStatsControl(t, e, "move_on: false")
 		require.Equal(t, "move on: true to false", ret)
 	}
 
@@ -100,7 +109,7 @@ func TestMoTableStatsMoCtl(t *testing.T) {
 	}
 
 	{
-		ret := e.HandleMoTableStatsCtl("force_update:true")
+		ret := requireMoStatsControl(t, e, "force_update:true")
 		require.Equal(t, "force update: false to true", ret)
 	}
 
@@ -117,7 +126,7 @@ func TestMoTableStatsMoCtl(t *testing.T) {
 	}
 
 	{
-		ret := e.HandleMoTableStatsCtl("use_old_impl:true")
+		ret := requireMoStatsControl(t, e, "use_old_impl:true")
 		require.Equal(t, "use old impl: false to true", ret)
 	}
 
@@ -135,8 +144,8 @@ func TestMoTableStatsMoCtl(t *testing.T) {
 	// Reuse this fixture: its server-state checker prevents background MTS
 	// tasks from starting, so the seeded statistics cannot be overwritten.
 	t.Run("account size aggregation", func(t *testing.T) {
-		e.HandleMoTableStatsCtl("use_old_impl:false")
-		e.HandleMoTableStatsCtl("force_update:false")
+		requireMoStatsControl(t, e, "use_old_impl:false")
+		requireMoStatsControl(t, e, "force_update:false")
 		runSQL := func(sql string) {
 			result, err := exec.Exec(p.Ctx, sql, executor.Options{})
 			require.NoError(t, err)
@@ -261,11 +270,11 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 	e := p.D.Engine
 	e.LaunchMTSTasksForUT()
 
-	ret := e.HandleMoTableStatsCtl("recomputing:0")
+	ret := requireMoStatsControl(t, e, "recomputing:0")
 	fmt.Println(ret)
 
-	e.NotifyCleanDeletes()
-	e.NotifyUpdateForgotten()
+	require.Equal(t, "success", requireMoStatsControl(t, e, "recomputing:gama.clean"))
+	require.Equal(t, "success", requireMoStatsControl(t, e, "recomputing:gama.forgotten"))
 
 	schema := catalog.MockSchemaAll(3, 2)
 	schema.Name = "test1"
@@ -274,7 +283,7 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 	_, rel := p.CreateDBAndTable(txnop, "db1", schema)
 	require.NoError(t, txnop.Commit(p.Ctx))
 
-	ret = e.HandleMoTableStatsCtl("restore_default_setting:true")
+	ret = requireMoStatsControl(t, e, "restore_default_setting:true")
 	require.Equal(t, "move_on(true), use_old_impl(false), force_update(false)", ret)
 
 	dbId := rel.GetDBID(p.Ctx)
@@ -286,7 +295,7 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 		false, false)
 	require.NotNil(t, err)
 
-	ret = e.HandleMoTableStatsCtl("use_old_impl:true")
+	ret = requireMoStatsControl(t, e, "use_old_impl:true")
 	require.Equal(t, "use old impl: false to true", ret)
 
 	_, err, _ = e.QueryTableStats(context.Background(),
@@ -295,10 +304,10 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 		false, false)
 	require.NoError(t, err)
 
-	ret = e.HandleMoTableStatsCtl("use_old_impl:false")
+	ret = requireMoStatsControl(t, e, "use_old_impl:false")
 	require.Equal(t, "use old impl: true to false", ret)
 
-	ret = e.HandleMoTableStatsCtl("force_update:true")
+	ret = requireMoStatsControl(t, e, "force_update:true")
 	require.Equal(t, "force update: false to true", ret)
 
 	_, err, _ = e.QueryTableStats(context.Background(),
@@ -307,7 +316,7 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 		true, false)
 	require.NotNil(t, err)
 
-	ret = e.HandleMoTableStatsCtl("move_on: false")
+	ret = requireMoStatsControl(t, e, "move_on: false")
 	require.Equal(t, "move on: true to false", ret)
 
 	_, err, _ = e.QueryTableStats(context.Background(),
@@ -316,20 +325,20 @@ func TestMoTableStatsMoCtl2(t *testing.T) {
 		false, true)
 	require.NotNil(t, err)
 
-	ret = e.HandleMoTableStatsCtl("echo_current_setting:false")
+	ret = requireMoStatsControl(t, e, "echo_current_setting:false")
 	require.Equal(t, "noop", ret)
 
-	ret = e.HandleMoTableStatsCtl("echo_current_setting:true")
+	ret = requireMoStatsControl(t, e, "echo_current_setting:true")
 	require.Equal(t, "move_on(false), use_old_impl(false), force_update(true)", ret)
 
 	{
-		ret = e.HandleMoTableStatsCtl("no_such_cmd:true")
+		ret = requireMoStatsControl(t, e, "no_such_cmd:true")
 		require.Equal(t, "failed, cmd invalid", ret)
 
-		ret = e.HandleMoTableStatsCtl("force_update:yes")
+		ret = requireMoStatsControl(t, e, "force_update:yes")
 		require.Equal(t, "failed, cmd invalid", ret)
 
-		ret = e.HandleMoTableStatsCtl("force_update:true:false")
+		ret = requireMoStatsControl(t, e, "force_update:true:false")
 		require.Equal(t, "invalid command", ret)
 	}
 

@@ -134,7 +134,7 @@ func TestSingleRemoteWorkerJoinPlacement(t *testing.T) {
 			svc := cn.RawService().(cnservice.Service)
 			_, err := svc.GetTimestampWaiter().GetTimestamp(ctx, newest)
 			require.NoError(t, err, "fence %s at %s", cn.ServiceID(), newest.DebugString())
-			svc.GetTxnClient().SyncLatestCommitTS(newest)
+			require.NoError(t, svc.GetTxnClient().SyncLatestCommitTS(ctx, newest))
 		}
 		for slot, reader := range []*sql.DB{db, peerDB} {
 			var got string
