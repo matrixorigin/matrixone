@@ -1208,26 +1208,26 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	return min(g.cap-used, b.aggregateCap-aggregateUsed), nil
 }
 
-// AvailableSpillDisk observes the smaller remaining query and CN spill-disk
-// allowances in one snapshot. It is a planning hint, not a reservation:
-// actual spill writes must still be admitted against the live budget.
-func (g *ExecutionResourceGeneration) AvailableSpillDisk() (uint64, error) {
+// AvailableSpillResources is a planning hint across the query and CN budgets.
+// Spill reservations still enforce the live limits when resources are used.
+func (g *ExecutionResourceGeneration) AvailableSpillResources() (uint64, uint64, error) {
 	if g == nil || g.budget == nil {
-		return 0, ErrExecutionResourceInvalid
+		return 0, 0, ErrExecutionResourceInvalid
 	}
 	b := g.budget
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if g.closed || b.closed {
-		return 0, ErrExecutionResourceClosed
+		return 0, 0, ErrExecutionResourceClosed
 	}
-	if g.spillDiskUsed >= g.spillDiskCap || b.spillDiskUsed >= b.spillDiskCap {
-		return 0, nil
+	var disk, fds uint64
+	if g.spillDiskUsed < g.spillDiskCap && b.spillDiskUsed < b.spillDiskCap {
+		disk = min(g.spillDiskCap-g.spillDiskUsed, b.spillDiskCap-b.spillDiskUsed)
 	}
-	return min(
-		g.spillDiskCap-g.spillDiskUsed,
-		b.spillDiskCap-b.spillDiskUsed,
-	), nil
+	if g.spillFDUsed < g.spillFDCap && b.spillFDUsed < b.spillFDCap {
+		fds = min(g.spillFDCap-g.spillFDUsed, b.spillFDCap-b.spillFDUsed)
+	}
+	return disk, fds, nil
 }
 
 // Peak reports the maximum physically owned bytes observed by this

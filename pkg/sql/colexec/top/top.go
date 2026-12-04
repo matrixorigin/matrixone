@@ -17,6 +17,7 @@ package top
 import (
 	"bytes"
 	"container/heap"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -194,16 +195,22 @@ func (top *Top) Prepare(proc *process.Process) (err error) {
 		}
 		target = top.ctr.recoveryTargetShare(target)
 		if err = top.ctr.ensureRecoveryCapacity(target); err != nil {
-			// A small resident Top is an optimization. If its complete overlap
-			// window cannot be admitted, switch to the bounded key+row-reference
-			// spill path and reserve only the progress state that path needs.
-			if top.ctr.spilling {
+			if !errors.Is(err, process.ErrExecutionResourceAdmission) {
 				return err
 			}
-			top.ctr.spilling = true
-			if err = top.ctr.ensureRecoveryCapacity(
-				top.ctr.recoveryTargetShare(
-					topSpillRecoveryTarget(top.ctr.limit, top.Fs))); err != nil {
+			if top.ctr.spilling {
+				// A large LIMIT does not require the full spill floor when the
+				// actual input is small. Start resident with the minimum floor;
+				// the build path remains bounded by live memory admission.
+				top.ctr.spilling = false
+				target = topRecoveryMinimum
+			} else {
+				// A small LIMIT whose resident overlap cannot be admitted uses
+				// the existing bounded key and row-reference spill path.
+				top.ctr.spilling = true
+				target = topSpillRecoveryTarget(top.ctr.limit, top.Fs)
+			}
+			if err = top.ctr.ensureRecoveryCapacity(top.ctr.recoveryTargetShare(target)); err != nil {
 				return err
 			}
 		}
@@ -246,8 +253,8 @@ func (top *Top) Prepare(proc *process.Process) (err error) {
 	}
 
 	// OrderedOutput is a topology contract, not a storage policy. Both eval
-	// paths produce sorted rows. Small results use type/actual-byte admission
-	// in build and migrate only under payload pressure; large K still spills.
+	// paths produce sorted rows; build selects resident or spill from actual
+	// input and resource admission.
 	return nil
 }
 
@@ -360,30 +367,19 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 	}
 
 	if len(ctr.cmps) == 0 {
-		// A large LIMIT is only an upper bound. When the query or shared CN spill
-		// storage is below the resident window, keep a small first batch in memory
-		// only if that complete window can still be admitted. Byte admission then
-		// migrates growing results before they exceed the window. A small LIMIT
-		// reaches spill mode only after resident recovery admission failed, so do
-		// not reverse that memory-driven decision here.
-		if ctr.limit > topSpillThreshold && ctr.spilling && ctr.budget != nil &&
-			uint64(bat.RowCount()) <= topSpillThreshold {
-			spillAvailable, err := ctr.budget.AvailableSpillDisk()
-			if err != nil {
-				return err
-			}
-			window := ctr.residentWindow()
-			if spillAvailable < window {
-				memoryAvailable, err := ctr.budget.AvailableMemory()
+		// A large LIMIT is only an upper bound. Avoid setting up spill for a
+		// batch smaller than its write buffer, or when spill cannot admit that
+		// batch. Larger inputs can use the existing bulk spill path immediately.
+		if ctr.limit > topSpillThreshold && ctr.spilling && ctr.budget != nil {
+			size := bat.Size()
+			if size < topSpillWriteBufferSize {
+				ctr.spilling = false
+			} else {
+				disk, fds, err := ctr.budget.AvailableSpillResources()
 				if err != nil {
 					return err
 				}
-				// Resident compaction allocates the replacement batch before it
-				// releases the old one. Require the same overlap headroom used by
-				// Prepare, rather than only one resident window.
-				residentTarget := min(topResidentRecoveryTarget,
-					topRecoveryMul(window, 2))
-				if memoryAvailable >= residentTarget {
+				if fds == 0 || disk < topRecoveryAdd(uint64(size), topSpillWriteBufferSize) {
 					ctr.spilling = false
 				}
 			}
@@ -391,18 +387,15 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 		// Types can prove the fixed-width fast path. Everything else uses
 		// actual winner-byte admission, not unconditional full-input spilling.
 		if !ctr.spilling {
-			remaining := uint64(evalSpillChunkBytes / 4)
-			if ctr.limit > 0 {
-				remaining /= ctr.limit
-			}
-			for _, vec := range bat.Vecs {
-				size := vec.GetType().TypeSize()
-				if size <= 0 || !vec.GetType().Oid.IsFixedLen() || uint64(size)+1 > remaining {
-					ctr.boundedResident = true
-					break
+			window := uint64(evalSpillChunkBytes / 4)
+			if ctr.limit > topSpillThreshold {
+				var err error
+				window, err = ctr.budgetedResidentWindow()
+				if err != nil {
+					return err
 				}
-				remaining -= uint64(size) + 1
 			}
+			ctr.boundedResident = !ctr.fixedResidentFits(bat, window)
 		}
 		if ctr.bat == nil {
 			// The retained rows are created with, and grown through, the
@@ -439,6 +432,16 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 			ctr.cmps = append(ctr.cmps, cmp)
 		}
 		ctr.setRetainedKeys()
+	} else if ctr.limit > topSpillThreshold && !ctr.spilling && !ctr.boundedResident && ctr.budget != nil {
+		// The fixed-width proof used the budget at the first batch. Refresh it
+		// before processing another batch, since other operators can consume
+		// that headroom while this Top is running.
+		ctr.residentBytes = topRecoveryAdd(uint64(ctr.bat.Size()), topRecoveryMul(uint64(len(ctr.sels)), 8))
+		window, err := ctr.budgetedResidentWindow()
+		if err != nil {
+			return err
+		}
+		ctr.boundedResident = !ctr.fixedResidentFits(bat, window)
 	}
 	ctr.setInputKeys(bat)
 
@@ -453,6 +456,27 @@ func (ctr *container) build(ap *Top, bat *batch.Batch, proc *process.Process, an
 		return ctr.processBatchResident(bat, start, proc, analyzer)
 	}
 	return ctr.processBatch(ap.ctr.limit, bat, start, proc)
+}
+
+func (ctr *container) fixedResidentFits(bat *batch.Batch, window uint64) bool {
+	if ctr.limit > 0 {
+		window /= ctr.limit
+	}
+	if ctr.limit > topSpillThreshold {
+		// Each retained row also owns one int64 selection.
+		if window < 8 {
+			return false
+		}
+		window -= 8
+	}
+	for _, vec := range bat.Vecs {
+		size := vec.GetType().TypeSize()
+		if size <= 0 || !vec.GetType().Oid.IsFixedLen() || uint64(size)+1 > window {
+			return false
+		}
+		window -= uint64(size) + 1
+	}
+	return true
 }
 
 // keyPositions are the batch columns of n ORDER BY keys when the batch holds
@@ -513,6 +537,78 @@ func (ctr *container) residentWindow() uint64 {
 		window = min(window, ctr.residentByteLimit)
 	}
 	return min(window, uint64(mpool.MaxAllocationSize()/8))
+}
+
+// budgetedResidentWindow limits growth using the same query, CN, and account
+// budgets that admit the physical allocations. Leave room for vector growth,
+// compaction, and migration; each actual allocation still uses live admission.
+func (ctr *container) budgetedResidentWindow() (uint64, error) {
+	window := ctr.residentWindow()
+	if ctr.limit <= topSpillThreshold {
+		return window, nil
+	}
+	available, err := ctr.availableRecoveryMemory()
+	if err != nil {
+		return 0, err
+	}
+	return min(window, topRecoveryAdd(ctr.residentBytes, available)/4), nil
+}
+
+func (ctr *container) availableRecoveryMemory() (uint64, error) {
+	if ctr.budget == nil || ctr.allocationAccount == nil || ctr.recoveryCapacity == nil {
+		return math.MaxUint64, nil
+	}
+	available, err := ctr.budget.AvailableMemory()
+	if err != nil {
+		return 0, err
+	}
+	capacity, borrowed := ctr.recoveryCapacity.Snapshot()
+	account := ctr.allocationAccount.Snapshot()
+	if borrowed > capacity || account.Used > account.Limit {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	available = min(topRecoveryAdd(available, capacity-borrowed), account.Limit-account.Used)
+	return available, nil
+}
+
+// growResidentWindow admits overlap capacity only when spill resources cannot
+// hold the current data. The larger target amortizes growth; if it cannot be
+// admitted, try only what the next row requires.
+func (ctr *container) growResidentWindow(window, required, spillBytes uint64) (uint64, error) {
+	if ctr.limit <= topSpillThreshold || ctr.budget == nil || ctr.recoveryCapacity == nil ||
+		ctr.allocationAccount == nil || required > ctr.residentWindow() {
+		return window, nil
+	}
+	disk, fds, err := ctr.budget.AvailableSpillResources()
+	if err != nil {
+		return 0, err
+	}
+	if fds > 0 && disk >= spillBytes {
+		return window, nil
+	}
+	_, borrowed := ctr.recoveryCapacity.Snapshot()
+	account := ctr.allocationAccount.Snapshot()
+	if account.Used > account.Limit {
+		return 0, mpool.ErrAllocationAccountInvariant
+	}
+	available := account.Limit - account.Used
+	targetWindow := min(ctr.residentWindow(), max(required, topRecoveryMul(window, 2)))
+	for {
+		overlap := topRecoveryMul(targetWindow, 2)
+		if overlap <= available {
+			err := ctr.ensureRecoveryCapacity(topRecoveryAdd(borrowed, overlap))
+			if err == nil {
+				return targetWindow, nil
+			}
+			if !errors.Is(err, process.ErrExecutionResourceAdmission) {
+				return 0, err
+			}
+		}
+		if targetWindow == required {
+			return window, nil
+		}
+		targetWindow = required
+	}
 }
 
 // compactResident preserves row positions (and hence the heap). Admit the new
@@ -601,7 +697,10 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 	if err != nil {
 		return err
 	}
-	window := ctr.residentWindow()
+	window, err := ctr.budgetedResidentWindow()
+	if err != nil {
+		return err
+	}
 	full := uint64(len(ctr.sels)) == ctr.limit
 	for row := start; row < bat.RowCount(); row++ {
 		if full {
@@ -626,14 +725,23 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 		if err != nil {
 			return err
 		}
+		if ctr.limit > topSpillThreshold {
+			width = topRecoveryAdd(width, 8)
+		}
 		if width > window || ctr.residentBytes > window-width {
-			var live uint64
-			for i := 0; i < ctr.bat.RowCount(); i++ {
-				n, err := spillOutputRowBytes(ctr.bat, len(ctr.bat.Vecs), i)
-				if err != nil {
-					return err
+			live := ctr.residentBytes
+			if full {
+				live = 0
+				for i := 0; i < ctr.bat.RowCount(); i++ {
+					n, err := spillOutputRowBytes(ctr.bat, len(ctr.bat.Vecs), i)
+					if err != nil {
+						return err
+					}
+					if ctr.limit > topSpillThreshold {
+						n = topRecoveryAdd(n, 8)
+					}
+					live += n
 				}
-				live += n
 			}
 			if width <= window/2 && live <= window/2-width {
 				if err := ctr.compactResident(proc); err != nil {
@@ -641,10 +749,17 @@ func (ctr *container) processBatchResident(bat *batch.Batch, start int, proc *pr
 				}
 				ctr.residentBytes = live
 			} else {
-				if err := ctr.startResidentSpill(proc, analyzer); err != nil {
+				required := topRecoveryAdd(ctr.residentBytes, width)
+				window, err = ctr.growResidentWindow(window, required, topRecoveryAdd(live, width))
+				if err != nil {
 					return err
 				}
-				return ctr.processBatchSpillFrom(ctr.limit, bat, row, proc, analyzer)
+				if required > window {
+					if err := ctr.startResidentSpill(proc, analyzer); err != nil {
+						return err
+					}
+					return ctr.processBatchSpillFrom(ctr.limit, bat, row, proc, analyzer)
+				}
 			}
 		}
 		if !full {
@@ -1053,6 +1168,11 @@ func (ctr *container) nextSpillOutputChunkEnd(start int) (int, error) {
 	if ctr.evalSpillOutputBytes != 0 {
 		byteLimit = ctr.evalSpillOutputBytes
 	}
+	available, err := ctr.availableRecoveryMemory()
+	if err != nil {
+		return start, err
+	}
+	byteLimit = min(byteLimit, available/4)
 	// Leave growth/overlap slack under the actual allocator ceiling as well as
 	// the ordinary logical output window. A single oversized row still gets the
 	// existing resource/representation error instead of splitting a SQL row.

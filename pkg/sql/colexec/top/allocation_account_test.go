@@ -15,11 +15,14 @@
 package top
 
 import (
+	"bytes"
 	"context"
+	"math"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/system"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -46,6 +49,16 @@ func installTopTestAllocation(
 	limit uint64,
 ) topTestAllocation {
 	t.Helper()
+	return installTopTestAllocationWithAccountLimit(t, op, proc, limit, limit)
+}
+
+func installTopTestAllocationWithAccountLimit(
+	t testing.TB,
+	op *Top,
+	proc *process.Process,
+	limit, accountLimit uint64,
+) topTestAllocation {
+	t.Helper()
 	proc.Base.Lim.Size = int64(limit)
 	// Tests that exercise spill need disk capacity independently of the memory limit.
 	proc.Base.Lim.SpillSize = 64 << 20
@@ -53,7 +66,7 @@ func installTopTestAllocation(
 	require.NoError(t, err)
 	registry, err := mpool.NewAllocationAccountRegistry(1, 1<<14)
 	require.NoError(t, err)
-	account, err := registry.OpenWithController(limit, generation)
+	account, err := registry.OpenWithController(accountLimit, generation)
 	require.NoError(t, err)
 	require.NoError(t, op.SetAllocationAccount(account))
 	return topTestAllocation{
@@ -167,135 +180,337 @@ func TestAccountedTopResidentLifecycle(t *testing.T) {
 	require.Zero(t, proc.Mp().CurrNB())
 }
 
-func TestAccountedTopLargeLimitSmallInputDoesNotRequireSpillDisk(t *testing.T) {
+func TestAccountedTopLargeLimitSmallInputUnderResourcePressure(t *testing.T) {
+	lowMemoryCap := uint64(max(8, system.GoMaxProcs())) * (512 << 10)
+	for _, tc := range []struct {
+		name          string
+		memory        uint64
+		memoryBlocked uint64
+		reserveFD     bool
+		limit         uint64
+	}{
+		{name: "spill file descriptors unavailable", memory: 64 << 20, reserveFD: true},
+		{name: "spill disk unavailable with small memory budget", memory: 4 << 20},
+		{name: "spill disk unavailable with little memory remaining", memory: lowMemoryCap, memoryBlocked: lowMemoryCap - 256<<10},
+		{name: "maximum limit", memory: 4 << 20, limit: math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			limit := tc.limit
+			if limit == 0 {
+				limit = topSpillThreshold + 1
+			}
+			op := newAccountedTop(limit)
+			state := installTopTestAllocation(t, op, proc, tc.memory)
+			t.Cleanup(func() {
+				op.Free(proc, false, nil)
+				finalizeTopTestAllocation(t, op, state)
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+			if tc.memoryBlocked > 0 {
+				blocker, err := state.generation.ReserveTransientMemory(tc.memoryBlocked)
+				require.NoError(t, err)
+				t.Cleanup(func() { blocker.Release() })
+			}
+			if tc.reserveFD {
+				blocker, err := state.generation.ReserveSpillFD(state.generation.SpillFDCap())
+				require.NoError(t, err)
+				t.Cleanup(func() { blocker.Release() })
+			} else {
+				blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap())
+				require.NoError(t, err)
+				t.Cleanup(func() { blocker.Release() })
+			}
+			child := colexec.NewMockOperator()
+			t.Cleanup(func() { child.Free(proc, false, nil) })
+			for _, key := range []int64{5, 1, 4, 2, 3} {
+				child.WithBatchs([]*batch.Batch{
+					newNullableVarcharTopBatch(t, proc, key, []byte("payload"), false),
+				})
+			}
+			op.AppendChild(child)
+			require.NoError(t, op.Prepare(proc))
+			require.Equal(t, []int64{1, 2, 3, 4, 5}, collectTopInt64(t, op, proc))
+			require.False(t, op.ctr.spilling)
+			require.Nil(t, op.ctr.spillFile)
+		})
+	}
+}
+
+func TestAccountedTopLargeLimitKeepsNarrowInputResident(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(topSpillThreshold + 1)
 	state := installTopTestAllocation(t, op, proc, 64<<20)
-	blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap())
-	require.NoError(t, err)
 	t.Cleanup(func() {
 		op.Free(proc, false, nil)
-		blocker.Release()
 		finalizeTopTestAllocation(t, op, state)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 	})
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-		newInt64TopBatch(t, proc, []int64{5, 1, 4, 2, 3}),
-	})
+	blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap())
+	require.NoError(t, err)
+	t.Cleanup(func() { blocker.Release() })
+	values := make([]int64, int(topSpillThreshold)+2)
+	for i := range values {
+		values[i] = int64(len(values) - i)
+	}
+	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{newInt64TopBatch(t, proc, values)})
 	t.Cleanup(func() { child.Free(proc, false, nil) })
 	op.AppendChild(child)
-
 	require.NoError(t, op.Prepare(proc))
-	require.Equal(t, []int64{1, 2, 3, 4, 5}, collectTopInt64(t, op, proc))
-	require.False(t, op.ctr.spilling)
+	got := collectTopInt64(t, op, proc)
+	require.Len(t, got, int(topSpillThreshold)+1)
+	for i, value := range got {
+		require.Equal(t, int64(i+1), value)
+	}
 	require.Nil(t, op.ctr.spillFile)
 }
 
-func TestAccountedTopLargeLimitUsesSharedSpillHeadroom(t *testing.T) {
+func TestAccountedTopLargeLimitRejectsUnavailableRecoveryCapacity(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(topSpillThreshold + 1)
-	state := installTopTestAllocation(t, op, proc, 64<<20)
-	// The CN spill cap is derived from the host's free spill space, so it can be
-	// far larger than one query's cap. Fill the shared CN headroom from other
-	// generations until less than a resident window remains for this query,
-	// while this query's own spill usage stays zero.
-	var others []*process.ExecutionResourceGeneration
-	var blockers []*process.ExecutionSpillDiskReservation
-	for {
-		available, err := state.generation.AvailableSpillDisk()
-		require.NoError(t, err)
-		if available < op.ctr.residentWindow() {
-			break
-		}
-		require.Less(t, len(others), 1<<16, "shared spill headroom did not shrink")
-		other, err := state.generation.OpenIndependentGeneration()
-		require.NoError(t, err)
-		others = append(others, other)
-		size, err := other.AvailableSpillDisk()
-		require.NoError(t, err)
-		require.Positive(t, size)
-		blocker, err := other.ReserveSpillDisk(size)
-		require.NoError(t, err)
-		blockers = append(blockers, blocker)
-	}
-	require.Zero(t, state.generation.SpillDiskUsed())
+	memoryCap := uint64(max(8, system.GoMaxProcs())) * (512 << 10)
+	state := installTopTestAllocation(t, op, proc, memoryCap)
 	t.Cleanup(func() {
 		op.Free(proc, false, nil)
-		for i := range blockers {
-			blockers[i].Release()
-			others[i].Close()
-		}
 		finalizeTopTestAllocation(t, op, state)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 	})
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-		newInt64TopBatch(t, proc, []int64{5, 1, 4, 2, 3}),
-	})
-	t.Cleanup(func() { child.Free(proc, false, nil) })
-	op.AppendChild(child)
+	blocker, err := state.generation.ReserveTransientMemory(memoryCap - 64<<10)
+	require.NoError(t, err)
+	t.Cleanup(func() { blocker.Release() })
+	err = op.Prepare(proc)
+	require.Error(t, err)
+	require.True(t, mpool.IsRetryableAllocationCapacity(err), err)
+	require.Zero(t, state.generation.SpillFDUsed())
+	require.Zero(t, state.generation.SpillDiskUsed())
+}
 
-	require.NoError(t, op.Prepare(proc))
-	require.Equal(t, []int64{1, 2, 3, 4, 5}, collectTopInt64(t, op, proc))
-	require.False(t, op.ctr.spilling)
-	require.Nil(t, op.ctr.spillFile)
+func TestAccountedTopWideRowFitsMemoryWithoutSpill(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		limit   uint64
+		shared  bool
+		blockFD bool
+	}{
+		{name: "small limit, query disk", limit: 1},
+		{name: "large limit, query disk", limit: topSpillThreshold + 1},
+		{name: "large limit, CN disk", limit: topSpillThreshold + 1, shared: true},
+		{name: "large limit, query file descriptors", limit: topSpillThreshold + 1, blockFD: true},
+		{name: "large limit, CN file descriptors", limit: topSpillThreshold + 1, shared: true, blockFD: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			op := newAccountedTop(tc.limit)
+			memoryCap := uint64(max(8, system.GoMaxProcs())) * (1 << 20)
+			var other *process.ExecutionResourceGeneration
+			if tc.shared {
+				budget := process.MustNewExecutionResourceBudget(memoryCap, memoryCap)
+				t.Cleanup(budget.Close)
+				require.NoError(t, budget.SetSpillCaps(64<<20, 4))
+				generation, err := budget.OpenGenerationWithSpillCaps(1, memoryCap, 64<<20, 4)
+				require.NoError(t, err)
+				t.Cleanup(generation.Close)
+				require.NoError(t, proc.SetExecutionResourceBudgetForTesting(generation))
+				other, err = budget.OpenGenerationWithSpillCaps(2, memoryCap, 64<<20, 4)
+				require.NoError(t, err)
+				t.Cleanup(other.Close)
+			}
+			state := installTopTestAllocation(t, op, proc, memoryCap)
+			t.Cleanup(func() {
+				op.Free(proc, false, nil)
+				finalizeTopTestAllocation(t, op, state)
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+			memory, err := state.generation.ReserveTransientMemory(memoryCap - 4<<20)
+			require.NoError(t, err)
+			t.Cleanup(func() { memory.Release() })
+			owner := state.generation
+			if other != nil {
+				owner = other
+			}
+			if tc.blockFD {
+				fd, err := owner.ReserveSpillFD(owner.SpillFDCap())
+				require.NoError(t, err)
+				t.Cleanup(func() { fd.Release() })
+			} else {
+				disk, err := owner.ReserveSpillDisk(owner.SpillDiskCap())
+				require.NoError(t, err)
+				t.Cleanup(func() { disk.Release() })
+			}
+			if tc.shared {
+				require.Zero(t, state.generation.SpillDiskUsed())
+				require.Zero(t, state.generation.SpillFDUsed())
+			}
+			for attempt := 0; attempt < 2; attempt++ {
+				child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
+					newNullableVarcharTopBatch(t, proc, 1, bytes.Repeat([]byte("x"), 1100<<10), false),
+				})
+				t.Cleanup(func() { child.Free(proc, false, nil) })
+				op.Children = nil
+				op.AppendChild(child)
+				require.NoError(t, op.Prepare(proc))
+				require.Equal(t, []int64{1}, collectTopInt64(t, op, proc))
+				if attempt == 0 {
+					child.Free(proc, false, nil)
+					op.Reset(proc, false, nil)
+					capacity, borrowed := op.ctr.recoveryCapacity.Snapshot()
+					require.Zero(t, capacity)
+					require.Zero(t, borrowed)
+					require.Zero(t, state.account.Snapshot().Used)
+				}
+			}
+		})
+	}
+}
+
+func TestAccountedTopLargeLimitSpillsBeforeMemoryExhaustion(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		queryLimit, accountLimit uint64
+		otherMemory              uint64
+		shared                   bool
+		latePressure             bool
+		fixedWidth               bool
+	}{
+		{name: "query budget", queryLimit: 16 << 20, accountLimit: 16 << 20, otherMemory: 6 << 20},
+		{name: "shared CN budget", queryLimit: 16 << 20, accountLimit: 16 << 20, otherMemory: 6 << 20, shared: true},
+		{name: "account budget", queryLimit: 64 << 20, accountLimit: 8 << 20},
+		{name: "small output budget", queryLimit: 64 << 20, accountLimit: 4 << 20},
+		{name: "memory pressure after first batch", queryLimit: 16 << 20, accountLimit: 16 << 20, latePressure: true},
+		{name: "fixed width memory pressure after first batch", queryLimit: 64 << 20, accountLimit: 64 << 20, latePressure: true, fixedWidth: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			op := newAccountedTop(topSpillThreshold + 1)
+			if tc.shared {
+				budget := process.MustNewExecutionResourceBudget(tc.queryLimit, tc.queryLimit)
+				t.Cleanup(budget.Close)
+				generation, err := budget.OpenGeneration(1)
+				require.NoError(t, err)
+				t.Cleanup(generation.Close)
+				require.NoError(t, proc.SetExecutionResourceBudgetForTesting(generation))
+			}
+			state := installTopTestAllocationWithAccountLimit(t, op, proc, tc.queryLimit, tc.accountLimit)
+			t.Cleanup(func() {
+				op.Free(proc, false, nil)
+				finalizeTopTestAllocation(t, op, state)
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+			if tc.otherMemory > 0 {
+				memoryOwner := state.generation
+				if tc.shared {
+					other, err := state.generation.OpenIndependentGeneration()
+					require.NoError(t, err)
+					t.Cleanup(other.Close)
+					memoryOwner = other
+				}
+				memory, err := memoryOwner.ReserveTransientMemory(tc.otherMemory)
+				require.NoError(t, err)
+				t.Cleanup(func() { memory.Release() })
+			}
+			disk, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - 12<<20)
+			require.NoError(t, err)
+			t.Cleanup(func() { disk.Release() })
+			const rows = 16000
+			const batchRows = 1000
+			child := colexec.NewMockOperator()
+			t.Cleanup(func() { child.Free(proc, false, nil) })
+			if tc.latePressure {
+				child.WithBatchCallback(func(index int) {
+					if index != 1 {
+						return
+					}
+					require.False(t, op.ctr.spilling)
+					if tc.fixedWidth {
+						require.False(t, op.ctr.boundedResident)
+					}
+					snapshot := state.generation.Snapshot()
+					available := uint64(8 << 20)
+					if tc.fixedWidth {
+						available = 512 << 10
+					}
+					require.Greater(t, snapshot.Cap-snapshot.Used, available)
+					memory, err := state.generation.ReserveTransientMemory(snapshot.Cap - snapshot.Used - available)
+					require.NoError(t, err)
+					t.Cleanup(func() { memory.Release() })
+				})
+			}
+			keys := make([]int64, rows)
+			payload := bytes.Repeat([]byte("x"), 300)
+			for start := 0; start < rows; {
+				end := min(start+batchRows, rows)
+				if tc.latePressure && start == 0 {
+					end = 1
+				}
+				columns := 2
+				if tc.fixedWidth {
+					columns = 21
+				}
+				input := batch.NewWithSize(columns)
+				child.WithBatchs([]*batch.Batch{input})
+				input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+				for i := start; i < end; i++ {
+					keys[i] = int64(i)
+				}
+				require.NoError(t, vector.AppendFixedList(input.Vecs[0], keys[start:end], nil, proc.Mp()))
+				if tc.fixedWidth {
+					for i := 1; i < columns; i++ {
+						input.Vecs[i] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+						require.NoError(t, vector.AppendFixedList(input.Vecs[i], keys[start:end], nil, proc.Mp()))
+					}
+				} else {
+					input.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+					for i := start; i < end; i++ {
+						require.NoError(t, vector.AppendBytes(input.Vecs[1], payload, false, proc.Mp()))
+					}
+				}
+				input.SetRowCount(end - start)
+				start = end
+			}
+			op.AppendChild(child)
+			require.NoError(t, op.Prepare(proc))
+			require.Equal(t, keys, collectTopInt64(t, op, proc))
+			require.True(t, op.ctr.spilling)
+			require.Positive(t, op.OpAnalyzer.GetOpStats().SpillSize)
+		})
+	}
 }
 
 func TestAccountedTopDoesNotUndoMemoryDrivenSpill(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(1)
-	state := installTopTestAllocation(t, op, proc, 64<<20)
-	blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - 2<<20)
-	require.NoError(t, err)
+	memoryCap := uint64(max(8, system.GoMaxProcs())) * (512 << 10)
+	state := installTopTestAllocation(t, op, proc, memoryCap)
 	t.Cleanup(func() {
 		op.Free(proc, false, nil)
-		blocker.Release()
 		finalizeTopTestAllocation(t, op, state)
 		proc.Free()
 		require.Zero(t, proc.Mp().CurrNB())
 	})
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-		newInt64TopBatch(t, proc, []int64{5, 1, 4, 2, 3}),
-	})
+	memory, err := state.generation.ReserveTransientMemory(memoryCap - 256<<10)
+	require.NoError(t, err)
+	t.Cleanup(func() { memory.Release() })
+	disk, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - 2<<20)
+	require.NoError(t, err)
+	t.Cleanup(func() { disk.Release() })
+	child := colexec.NewMockOperator()
 	t.Cleanup(func() { child.Free(proc, false, nil) })
+	for key := int64(6); key > 0; key-- {
+		child.WithBatchs([]*batch.Batch{
+			newNullableVarcharTopBatch(t, proc, key, bytes.Repeat([]byte("x"), 16<<10), false),
+		})
+	}
 	op.AppendChild(child)
 
 	require.NoError(t, op.Prepare(proc))
-	// Model the existing Prepare fallback after resident recovery capacity
-	// cannot be admitted. A small LIMIT must remain on that spill path.
-	op.ctr.spilling = true
-	require.Equal(t, []int64{1}, collectTopInt64(t, op, proc))
+	// Resident recovery cannot be admitted, but the smaller spill floor can.
 	require.True(t, op.ctr.spilling)
-	require.Positive(t, op.OpAnalyzer.GetOpStats().SpillSize)
-}
-
-func TestAccountedTopLargeLimitKeepsSpillWithoutOverlapHeadroom(t *testing.T) {
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	op := newAccountedTop(topSpillThreshold + 1)
-	state := installTopTestAllocation(t, op, proc, 64<<20)
-	// Leave 24 MiB available: more than one 16 MiB resident window, but less
-	// than the 32 MiB required while compaction overlaps old and new batches.
-	memoryBlocker, err := state.generation.ReserveTransientMemory(40 << 20)
-	require.NoError(t, err)
-	diskBlocker, err := state.generation.ReserveSpillDisk(52 << 20)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		op.Free(proc, false, nil)
-		diskBlocker.Release()
-		memoryBlocker.Release()
-		finalizeTopTestAllocation(t, op, state)
-		proc.Free()
-		require.Zero(t, proc.Mp().CurrNB())
-	})
-	child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{
-		newInt64TopBatch(t, proc, []int64{5, 1, 4, 2, 3}),
-	})
-	t.Cleanup(func() { child.Free(proc, false, nil) })
-	op.AppendChild(child)
-
-	require.NoError(t, op.Prepare(proc))
-	require.Equal(t, []int64{1, 2, 3, 4, 5}, collectTopInt64(t, op, proc))
+	require.Equal(t, []int64{1}, collectTopInt64(t, op, proc))
 	require.True(t, op.ctr.spilling)
 	require.Positive(t, op.OpAnalyzer.GetOpStats().SpillSize)
 }
@@ -329,6 +544,7 @@ func TestAccountedTopSpillLifecycleAndStableOrder(t *testing.T) {
 	const limit = topSpillThreshold + 1
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(limit)
+	op.ctr.residentByteLimit = 8 << 10
 	state := installTopTestAllocation(t, op, proc, 64<<20)
 	values := make([]int64, 3*8192)
 	for i := range values {
@@ -364,6 +580,7 @@ func TestAccountedTopSpillMetadataIndependentOfInputBatchCount(t *testing.T) {
 	const limit = topSpillThreshold + 1
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	op := newAccountedTop(limit)
+	op.ctr.residentByteLimit = 8 << 10
 	state := installTopTestAllocation(t, op, proc, 64<<20)
 	require.NoError(t, op.Prepare(proc))
 	op.ctr.n = 1
@@ -576,6 +793,7 @@ func TestAccountedTopSpillResourceAdmissionCleans(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 			op := newAccountedTop(topSpillThreshold + 1)
+			op.ctr.residentByteLimit = 8 << 10
 			state := installTopTestAllocation(t, op, proc, 64<<20)
 			releaseBlocker, err := test.reserve(state.generation)
 			require.NoError(t, err)
