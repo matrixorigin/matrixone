@@ -26,10 +26,10 @@ import (
 
 // fuseConditionalScalarCounts replaces a product of singleton counts, not a
 // join of detail rows. A joined row may count towards any number of masks.
-func (b *QueryBuilder) fuseConditionalScalarCounts(root int32) (int32, bool) {
-	q := b.qry
+func (builder *QueryBuilder) fuseConditionalScalarCounts(root int32) (int32, bool) {
+	q := builder.qry
 	if q.StmtType != pb.Query_SELECT || len(q.Steps) != 1 || q.Correlation != nil ||
-		len(q.UnresolvedIndexHints) != 0 || len(b.indexHintsByScan) != 0 {
+		len(q.UnresolvedIndexHints) != 0 || len(builder.indexHintsByScan) != 0 {
 		return root, false
 	}
 	nodes := q.Nodes
@@ -79,7 +79,7 @@ func (b *QueryBuilder) fuseConditionalScalarCounts(root int32) (int32, bool) {
 				}
 			}
 			collect(id)
-			if b.foldCountReports(leaves, parents, replacements) {
+			if builder.foldCountReports(leaves, parents, replacements) {
 				return leaves[0]
 			}
 			// Do not repeatedly attempt overlapping suffixes of a rejected family.
@@ -94,7 +94,7 @@ func (b *QueryBuilder) fuseConditionalScalarCounts(root int32) (int32, bool) {
 	if len(replacements) == 0 {
 		return root, false
 	}
-	b.applyEffectlessAggRemap(root, replacements)
+	builder.applyEffectlessAggRemap(root, replacements)
 	return root, true
 }
 
@@ -104,8 +104,8 @@ type scalarCountReport struct {
 	edges []*pb.Expr
 }
 
-func (b *QueryBuilder) readCountReport(id int32, parents []int) (scalarCountReport, bool) {
-	n := b.qry.Nodes[id]
+func (builder *QueryBuilder) readCountReport(id int32, parents []int) (scalarCountReport, bool) {
+	n := builder.qry.Nodes[id]
 	r := scalarCountReport{agg: n}
 	if parents[id] != 1 || n.NodeType != pb.Node_AGG || len(n.BindingTags) != 2 ||
 		len(n.Children) != 1 || len(n.AggList) != 1 || len(n.GroupBy) != 0 ||
@@ -123,7 +123,7 @@ func (b *QueryBuilder) readCountReport(id int32, parents []int) (scalarCountRepo
 	}
 	var input func(int32) bool
 	input = func(child int32) bool {
-		s := b.qry.Nodes[child]
+		s := builder.qry.Nodes[child]
 		if parents[child] != 1 || !plainCountReportNode(s) {
 			return false
 		}
@@ -285,12 +285,12 @@ func exprUsesCol(e *pb.Expr, tag, pos int32) bool {
 	return false
 }
 
-func (b *QueryBuilder) foldCountReports(ids []int32, parents []int, remap map[[2]int32]*pb.Expr) bool {
+func (builder *QueryBuilder) foldCountReports(ids []int32, parents []int, remap map[[2]int32]*pb.Expr) bool {
 	reports := make([]scalarCountReport, len(ids))
 	var predicates [][][]*pb.Expr
 	varying := -1
 	for j, id := range ids {
-		r, ok := b.readCountReport(id, parents)
+		r, ok := builder.readCountReport(id, parents)
 		if !ok {
 			return false
 		}
@@ -316,7 +316,7 @@ func (b *QueryBuilder) foldCountReports(ids []int32, parents []int, remap map[[2
 	if varying < 0 || !base.plainDimension(varying, predicates[varying]) {
 		return false
 	}
-	ctx := b.compCtx.GetContext()
+	ctx := builder.compCtx.GetContext()
 	var masks, counts []*pb.Expr
 	for _, list := range predicates[varying] {
 		if len(list) == 0 {
@@ -347,7 +347,7 @@ func (b *QueryBuilder) foldCountReports(ids []int32, parents []int, remap map[[2
 	dim.FilterList, dim.BlockFilterList = []*pb.Expr{anyMask}, nil
 	// Join ordering reuses leaf statistics. Re-cost the union rather than
 	// leaving it the cardinality and block pruning of the first mask.
-	ReCalcNodeStats(dim.NodeId, b, false, true, true)
+	ReCalcNodeStats(dim.NodeId, builder, false, true, true)
 	base.agg.AggList = counts
 	for j, report := range reports[1:] {
 		remap[[2]int32{report.agg.BindingTags[1], 0}] = GetColExpr(counts[j+1].Typ, base.agg.BindingTags[1], int32(j+1))

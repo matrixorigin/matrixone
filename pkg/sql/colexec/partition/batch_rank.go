@@ -228,33 +228,33 @@ func (e *batchRankState) call(proc *process.Process, p *Partition) (result vm.Ca
 }
 
 // Returns nil when the concrete batch cannot preserve group/order or payload semantics.
-func (p *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int, func(int64, int64) int) {
+func (partition *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int, func(int64, int64) int) {
 	n := b.RowCount()
 	for _, v := range b.Vecs {
 		if v == nil {
 			return nil, nil
 		}
 	}
-	g, v := b.Vecs[p.BatchRank.GroupCol], b.Vecs[p.BatchRank.OrderCol]
-	gt := types.MustTypeFromPlan(p.OrderBySpecs[0].Expr.Typ)
-	ot := types.MustTypeFromPlan(p.OrderBySpecs[1].Expr.Typ)
+	g, v := b.Vecs[partition.BatchRank.GroupCol], b.Vecs[partition.BatchRank.OrderCol]
+	gt := types.MustTypeFromPlan(partition.OrderBySpecs[0].Expr.Typ)
+	ot := types.MustTypeFromPlan(partition.OrderBySpecs[1].Expr.Typ)
 	// Exclude collation keys that can allocate per comparison and order
 	// domains that require unbudgeted scratch. The global exact operator is unchanged.
 	textWitness := gt.Oid == types.T_varchar
 	admissibleCharset := func(c uint8) bool { return c == types.CharsetLegacy || textWitness && c == types.CharsetUTF8 }
 	if !partitionhash.Compatible(gt.Oid) || !admissibleCharset(gt.Charset) || !admissibleCharset(g.GetType().Charset) || g.GetType().CollationVersion != 0 ||
-		p.OrderBySpecs[0].Expr.Typ.CollationMergeConflict || p.OrderBySpecs[0].Expr.Typ.CollationVersion != 0 ||
+		partition.OrderBySpecs[0].Expr.Typ.CollationMergeConflict || partition.OrderBySpecs[0].Expr.Typ.CollationVersion != 0 ||
 		!(ot.Oid.IsInteger() || ot.IsDecimal() || ot.IsTemporal()) || ot.Oid != v.GetType().Oid {
 		return nil, nil
 	}
-	if (p.BatchRank.ComparisonCharCast && (gt.Oid != types.T_varchar || g.GetType().Oid != types.T_char || gt.Width <= 0)) ||
-		(!p.BatchRank.ComparisonCharCast && gt.Oid != g.GetType().Oid) {
+	if (partition.BatchRank.ComparisonCharCast && (gt.Oid != types.T_varchar || g.GetType().Oid != types.T_char || gt.Width <= 0)) ||
+		(!partition.BatchRank.ComparisonCharCast && gt.Oid != g.GetType().Oid) {
 		return nil, nil
 	}
 	if textWitness {
 		// Source and comparison metadata must agree. No transcoding is inferred.
-		source := p.OrderBySpecs[0].Expr.Typ
-		if f := p.OrderBySpecs[0].Expr.GetF(); f != nil && p.BatchRank.ComparisonCharCast {
+		source := partition.OrderBySpecs[0].Expr.Typ
+		if f := partition.OrderBySpecs[0].Expr.GetF(); f != nil && partition.BatchRank.ComparisonCharCast {
 			source = f.Args[0].Typ
 		}
 		if uint32(g.GetType().Charset) != source.Charset || source.CollationVersion != 0 || source.CollationMergeConflict {
@@ -262,7 +262,7 @@ func (p *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int
 		}
 	}
 	byteGroup := textWitness && (gt.Charset != types.CharsetLegacy || g.GetType().Charset != types.CharsetLegacy)
-	if p.BatchRank.ComparisonCharCast {
+	if partition.BatchRank.ComparisonCharCast {
 		rows := n
 		if g.IsConst() {
 			rows = 1
@@ -277,11 +277,11 @@ func (p *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int
 	if v.IsConst() {
 		return nil, nil
 	}
-	desc := p.OrderBySpecs[1].Flag&plan.OrderBySpec_DESC != 0
+	desc := partition.OrderBySpecs[1].Flag&plan.OrderBySpec_DESC != 0
 	last := desc
-	if p.OrderBySpecs[1].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
+	if partition.OrderBySpecs[1].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
 		last = false
-	} else if p.OrderBySpecs[1].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
+	} else if partition.OrderBySpecs[1].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
 		last = true
 	}
 	oc, err := vector.NewSQLCompare(ot, desc, last)
@@ -293,7 +293,7 @@ func (p *Partition) batchRankComparators(b *batch.Batch) (func(int64, int64) int
 	if g.IsConst() {
 		return func(i, j int64) int { return 0 }, order
 	}
-	if !p.BatchRank.ComparisonCharCast && !byteGroup {
+	if !partition.BatchRank.ComparisonCharCast && !byteGroup {
 		gc, err := vector.NewSQLIdentityCompare(gt, false, false)
 		if err != nil {
 			return nil, nil
