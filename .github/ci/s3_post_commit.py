@@ -309,6 +309,7 @@ def run_live_test(cmd, package_path, env, runtime_limit=330):
 
 def clean_run_prefix(binary, package_path, env):
     cleanup_env = dict(env, MO_CI_S3_CLEANUP_ONLY="1")
+    diagnostics = set()
     try:
         cleanup = subprocess.run(
             [str(Path(binary).resolve()), "-test.run", "^TestCITestS3RunPrefixCleanup$",
@@ -319,11 +320,30 @@ def clean_run_prefix(binary, package_path, env):
         passed = cleanup.returncode == 0 and (
             "--- PASS: TestCITestS3RunPrefixCleanup" in cleanup.stdout
         )
-    except (OSError, subprocess.TimeoutExpired):
+        if not passed:
+            # Never emit raw Go output: it can contain S3 endpoint, object keys,
+            # signed requests or credentials. Keep only fixed diagnostic labels.
+            output = cleanup.stdout.lower()
+            diagnostics.update(
+                f"cleanup_{label}" for text, label in SIGNALS.items() if text in output
+            )
+            for match in re.finditer(
+                r"\b(?:http(?:/\d\.\d)?\s+|status(?:\s+code)?\s*[:=]?\s*|"
+                r"error\s+code\s*[:=]?\s*)(400|401|403|404|408|429|500|502|503|504)\b",
+                output,
+            ):
+                diagnostics.add(f"cleanup_http_{match.group(1)}")
+            diagnostics.add(f"cleanup_exit_{cleanup.returncode}" if 0 <= cleanup.returncode <= 255
+                            else "cleanup_abnormal_exit")
+    except subprocess.TimeoutExpired:
         passed = False
+        diagnostics.add("cleanup_timeout")
+    except OSError:
+        passed = False
+        diagnostics.add("cleanup_process_error")
     print("[PASS] run-specific S3 prefix cleanup" if passed else
-          "[FAIL] run-specific S3 prefix cleanup; inspect isolated S3 job", flush=True)
-    return passed
+          "[FAIL] run-specific S3 prefix cleanup: " + ", ".join(sorted(diagnostics)), flush=True)
+    return passed, diagnostics
 
 
 def main(binary):
@@ -342,10 +362,11 @@ def main(binary):
     status, output, timed_out, stopped, output_limit, interrupted = run_live_test(cmd, package_path, env)
     # A live test descendant could still be writing objects. Never race it
     # with prefix deletion; fail closed if group termination was not proven.
-    cleanup_ok = clean_run_prefix(binary, package_path, env) if stopped else False
+    cleanup_ok, cleanup_signals = clean_run_prefix(binary, package_path, env) if stopped else (False, set())
     if not stopped:
         print("[FAIL] live S3 test group did not stop; prefix cleanup withheld", flush=True)
     outcomes, started, package, unexpected, signals = collect_results(io.StringIO(output), emit=False)
+    signals.update(cleanup_signals)
     if timed_out:
         signals.add("test_timeout")
     if output_limit:
@@ -356,7 +377,7 @@ def main(binary):
         signals.add("test_group_alive")
     if not cleanup_ok:
         signals.add("fixture_cleanup")
-    ok = status == 0 and not interrupted and not output_limit and stopped and cleanup_ok and package == ["pass"] and not unexpected and all(
+    ok = status == 0 and not timed_out and not interrupted and not output_limit and stopped and cleanup_ok and package == ["pass"] and not unexpected and all(
         [action for action, _ in events] == ["pass"] for events in outcomes.values()
     )
     report(outcomes, started, signals, ok)
