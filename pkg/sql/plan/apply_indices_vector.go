@@ -1396,9 +1396,13 @@ func isDistFnRangeFilter(filter *plan.Expr, partPos int32, origFuncName string, 
 	return vecLit != "" && vecLit == vecLitArg.GetLit().GetVecVal()
 }
 
-// hasNonDistFnFilter reports whether filters has a filter isDistFnRangeFilter rejects.
-func hasNonDistFnFilter(filters []*plan.Expr, partPos int32, origFuncName string, vecLitArg *plan.Expr) bool {
+// hasNonDistFnFilter reports whether filters has a filter other than `v IS NOT NULL` on the
+// scan's column partPos that isDistFnRangeFilter rejects.
+func hasNonDistFnFilter(filters []*plan.Expr, scanTag, partPos int32, origFuncName string, vecLitArg *plan.Expr) bool {
 	for _, filter := range filters {
+		if isNotNullOnColumn(filter, scanTag, partPos) {
+			continue
+		}
 		if !isDistFnRangeFilter(filter, partPos, origFuncName, vecLitArg) {
 			return true
 		}
