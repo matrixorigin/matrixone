@@ -302,9 +302,8 @@ func (s *storage) Create(
 
 func (s *storage) Redefine(
 	ctx context.Context,
-	def *plan.TableDef,
+	tableID uint64,
 	options *tree.PartitionOption,
-	metadata partition.PartitionMetadata,
 	txnOp client.TxnOperator,
 ) error {
 	accountID, err := defines.GetAccountId(ctx)
@@ -316,13 +315,19 @@ func (s *storage) Redefine(
 		WithTxn(txnOp).
 		WithAccountID(accountID)
 	if txnOp != nil {
-		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, def.TblId))
+		txnOp.Delete(fmt.Sprintf(txnBasedMetadataCacheKey, tableID))
 		opts = opts.WithDisableIncrStatement()
 	}
 
 	return s.exec.ExecTxn(
 		ctx,
 		func(txn executor.TxnExecutor) error {
+			_, _, source, err := s.eng.GetRelationById(ctx, txn.Txn(), tableID)
+			if err != nil {
+				return err
+			}
+			def := source.GetTableDef(ctx)
+			replacement := executor.StatementOption{}.WithReplacementTable(source.GetTableIdentity())
 			stmt, err := parsePartitionCreate(ctx, def)
 			if err != nil {
 				return err
@@ -350,7 +355,7 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				executor.StatementOption{}.WithInheritedEnums(stmt.InheritedEnums),
+				replacement.WithInheritedEnums(stmt.InheritedEnums),
 			)
 			if err != nil {
 				return err

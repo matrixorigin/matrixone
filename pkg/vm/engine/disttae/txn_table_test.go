@@ -112,6 +112,29 @@ func makeBatchForTest(
 	return bat
 }
 
+func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
+	tbl := &txnTable{tableId: 42, owner: 7}
+	id := tbl.GetTableIdentity()
+	require.Equal(t, uint64(42), id.LogicalID)
+	require.Equal(t, uint32(7), id.OwnerRoleID)
+}
+
+func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
+	eng := &Engine{}
+	op, txn := newResetTxnForTest(t, eng)
+	other, _ := newResetTxnForTest(t, eng)
+	replacement := &txnTable{accountId: 5, db: &txnDatabase{op: op, databaseId: 8}}
+	for _, source := range []*txnTable{
+		{accountId: 7, db: replacement.db},
+		{accountId: 5, db: &txnDatabase{op: op, databaseId: 9}},
+		{accountId: 5, db: &txnDatabase{op: other, databaseId: 8}},
+	} {
+		err := replacement.RenameAsReplacement(t.Context(), source)
+		require.ErrorContains(t, err, "same database and transaction")
+	}
+	require.Empty(t, txn.writes)
+}
+
 func newResetTxnForTest(t *testing.T, eng *Engine) (client.TxnOperator, *Transaction) {
 	t.Helper()
 

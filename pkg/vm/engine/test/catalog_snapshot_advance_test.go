@@ -23,8 +23,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
@@ -42,12 +42,18 @@ func TestRCLineageSnapshotPreservesCatalogReplacement(t *testing.T) {
 	schema := catalog2.MockSchemaEnhanced(1, 0, 2)
 	schema.Name = "original"
 	setup := p.StartCNTxn()
-	p.CreateDBAndTable(setup, "catalog_refresh", schema)
+	const sourceOwner uint32 = 37
+	db := p.CreateDB(setup, "catalog_refresh")
+	defs, err := catalog2.SchemaToDefs(schema)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(defines.AttachDDLOwnerRoleId(p.Ctx, sourceOwner), schema.Name, defs))
 	require.NoError(t, setup.Commit(p.Ctx))
 
 	op := p.StartCNTxn(client.WithTxnMode(pbtxn.TxnMode_Pessimistic), client.WithTxnIsolation(pbtxn.TxnIsolation_RC))
 	defer func() { require.NoError(t, op.Rollback(p.Ctx)) }()
-	db, err := p.D.Engine.Database(p.Ctx, "catalog_refresh", op)
+	db, err = p.D.Engine.Database(p.Ctx, "catalog_refresh", op)
+	require.NoError(t, err)
+	original, err := db.Relation(p.Ctx, "original", nil)
 	require.NoError(t, err)
 	schema.Name = "replacement"
 	replacement := p.CreateTableInDB(op, "catalog_refresh", schema)
@@ -55,10 +61,7 @@ func TestRCLineageSnapshotPreservesCatalogReplacement(t *testing.T) {
 	ws.UpdateSnapshotWriteOffset()
 	require.NoError(t, db.Delete(p.Ctx, "original"))
 	ws.UpdateSnapshotWriteOffset()
-	req := api.NewRenameTableReq(replacement.GetDBID(p.Ctx), replacement.GetTableID(p.Ctx), "replacement", "original")
-	encoded, err := req.Marshal()
-	require.NoError(t, err)
-	require.NoError(t, replacement.TableRenameInTxn(p.Ctx, [][]byte{encoded}))
+	require.NoError(t, replacement.RenameAsReplacement(p.Ctx, original))
 	ws.UpdateSnapshotWriteOffset()
 
 	require.NoError(t, p.T.GetDB().FlushTable(p.Ctx, 0, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID, types.TimestampToTS(p.D.Now())))
@@ -68,13 +71,16 @@ func TestRCLineageSnapshotPreservesCatalogReplacement(t *testing.T) {
 	v, ok := runtime.ServiceRuntime("").GetGlobalVariables(runtime.InternalSQLExecutor)
 	require.True(t, ok)
 	res, err := v.(executor.SQLExecutor).Exec(p.Ctx,
-		"select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='catalog_refresh' and relname='original'",
+		"select rel_id, owner from mo_catalog.mo_tables where account_id=0 and reldatabase='catalog_refresh' and relname='original'",
 		executor.Options{}.WithTxn(op).WithDisableIncrStatement())
 	require.NoError(t, err)
 	defer res.Close()
 	var ids []uint64
 	for _, b := range res.Batches {
 		ids = append(ids, vector.MustFixedColNoTypeCheck[uint64](b.Vecs[0])...)
+		for _, owner := range vector.MustFixedColNoTypeCheck[uint32](b.Vecs[1]) {
+			require.Equal(t, sourceOwner, owner)
+		}
 	}
 	require.Equal(t, []uint64{replacement.GetTableID(p.Ctx)}, ids)
 	// Exercise the real cardinality guard that panicked in the incident.

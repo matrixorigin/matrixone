@@ -23,6 +23,8 @@ import (
 	timestamp "github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	client "github.com/matrixorigin/matrixone/pkg/txn/client"
 	engine "github.com/matrixorigin/matrixone/pkg/vm/engine"
+
+	"github.com/matrixorigin/matrixone/pkg/defines"
 )
 
 // MockQueryCandidateDiscoverer is a mock of QueryCandidateDiscoverer interface.
@@ -1342,6 +1344,20 @@ func (mr *MockRelationMockRecorder) GetTableID(arg0 interface{}) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTableID", reflect.TypeOf((*MockRelation)(nil).GetTableID), arg0)
 }
 
+// GetTableIdentity mocks base method.
+func (m *MockRelation) GetTableIdentity() defines.TableIdentity {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetTableIdentity")
+	ret0, _ := ret[0].(defines.TableIdentity)
+	return ret0
+}
+
+// GetTableIdentity indicates an expected call of GetTableIdentity.
+func (mr *MockRelationMockRecorder) GetTableIdentity() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTableIdentity", reflect.TypeOf((*MockRelation)(nil).GetTableIdentity))
+}
+
 // GetTableName mocks base method.
 func (m *MockRelation) GetTableName() string {
 	m.ctrl.T.Helper()
@@ -1536,18 +1552,18 @@ func (mr *MockRelationMockRecorder) TableDefs(arg0 interface{}) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TableDefs", reflect.TypeOf((*MockRelation)(nil).TableDefs), arg0)
 }
 
-// TableRenameInTxn mocks base method.
-func (m *MockRelation) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
+// RenameAsReplacement mocks base method.
+func (m *MockRelation) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "TableRenameInTxn", ctx, constraint)
+	ret := m.ctrl.Call(m, "RenameAsReplacement", ctx, source)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// TableRenameInTxn indicates an expected call of TableRenameInTxn.
-func (mr *MockRelationMockRecorder) TableRenameInTxn(ctx, constraint interface{}) *gomock.Call {
+// RenameAsReplacement indicates an expected call of RenameAsReplacement.
+func (mr *MockRelationMockRecorder) RenameAsReplacement(ctx, source interface{}) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TableRenameInTxn", reflect.TypeOf((*MockRelation)(nil).TableRenameInTxn), ctx, constraint)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RenameAsReplacement", reflect.TypeOf((*MockRelation)(nil).RenameAsReplacement), ctx, source)
 }
 
 // UpdateConstraint mocks base method.
