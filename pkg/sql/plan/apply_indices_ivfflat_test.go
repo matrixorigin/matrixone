@@ -57,6 +57,44 @@ func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
 	}
 }
 
+func TestIvfNotNullSourcePrimaryKeyCoverage(t *testing.T) {
+	const query = "select %s from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+	for _, tc := range []struct {
+		name, projection string
+		pkType           types.T
+		usesIVF          bool
+		readsSource      bool
+	}{
+		{"double_id_only", "id", types.T_float64, true, false},
+		{"double_noncovered_payload", "id, category", types.T_float64, false, true},
+		{"int_noncovered_payload", "id, category", types.T_int64, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.projection), false, false, func(ctx *customMockCompilerContext) {
+				ctx.tables["equi_chunks"].Cols[0].Typ = plan.Type{Id: int32(tc.pkType), NotNullable: true}
+			})
+			require.Equal(t, tc.usesIVF, len(equiVectorSearchNodes(q)) != 0)
+			var readsSource bool
+			for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
+				node := q.Nodes[id]
+				if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == "equi_chunks" {
+					readsSource = true
+					break
+				}
+			}
+			require.Equal(t, tc.readsSource, readsSource)
+		})
+	}
+}
+
+func TestIvfF64RawPayloadKeepsIndex(t *testing.T) {
+	const sql = "select id, v, category from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 2}
+	})
+	require.Len(t, equiVectorSearchNodes(q), 1)
+}
+
 func TestIvfF64RangeFallbackKeepsScalarIndex(t *testing.T) {
 	const sql = `select id from equi_chunks where category = 'x' and l2_distance(v,'[0,0]') < 1.1
 		order by l2_distance(v,'[0,0]') limit 2`

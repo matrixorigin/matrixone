@@ -21,8 +21,18 @@ from docs order by l2_distance(v,'[0,0]') limit 5;
 select id, case when id > 2 then l2_distance(v,'[0,0]') else -1 end as score
 from docs order by l2_distance(v,'[0,0]') limit 5;
 
+-- Both signed-zero keys are stored. Tags distinguish their source rows.
+create table signed_docs(id double primary key, v vecf32(2) not null, tag int);
+insert into signed_docs values
+(cast('0.0' as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
+create index signed_docs_ivf using ivfflat on signed_docs(v) lists=1 op_type 'vector_l2_ops';
+select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 1;
+select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 4;
+
 -- The boundary separates two F64 distances that both round to 1 in F32.
--- The NULL vector keeps the source SQL's nullable distance path observable.
+-- The NULL vector also exercises the nullable source plan.
 create table precise(id int primary key, v vecf64(2));
 insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]');
 create index precise_ivf using ivfflat on precise(v) lists=1 op_type 'vector_l2_ops';
@@ -30,30 +40,67 @@ select id from precise where l2_distance(v,'[0,0]') < cast('1.00000002' as doubl
 order by l2_distance(v,'[0,0]') limit 10;
 select id from precise where l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
+select id from precise where cast('1.00000002' as double) > l2_distance(v,'[0,0]')
+order by l2_distance(v,'[0,0]') limit 10;
+select id from precise where l2_distance(v,'[0,0]') = 1
+order by l2_distance(v,'[0,0]') limit 10;
+
+-- Check the precision-sensitive projection for the same source row.
+-- @regex("Table Function on ivf_search",true)
+explain select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10;
+select id, flag from (
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10
+) p where id = 2;
 
 -- The outer Top-K may sort the inner page, but cannot enlarge it. OFFSET 4
 -- leaves one row, so dropping just OFFSET also fails. Inner ids are unordered.
 create table saved_limit(id int);
 create table saved_offset(id int);
+create table saved_probe_page(id int);
+create table saved_probe_empty(id int);
 create table saved_lt(id int);
 create table saved_gt(id int);
+create table saved_signed(tag int, score double);
+create table saved_flag(id int, flag int);
+create table saved_probe_flag(id int, flag int);
 begin;
 insert into saved_limit select id from (select id,v from docs limit 2) p
 order by l2_distance(v,'[0,0]') limit 8;
 insert into saved_offset select id from (select id,v from docs limit 2 offset 4) p
 order by l2_distance(v,'[0,0]') limit 8;
+-- An explicit probe count must preserve both the inner limit and its offset.
+insert into saved_probe_page select id from (select id,v from docs limit 2) p
+order by l2_distance(v,'[0,0]') limit 8 by rank with option 'nprobe=1';
+insert into saved_probe_empty select id from (select id,v from docs limit 2 offset 5) p
+order by l2_distance(v,'[0,0]') limit 8 by rank with option 'nprobe=1';
 insert into saved_lt select id from precise where l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
 insert into saved_gt select id from precise where l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
+insert into saved_signed select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 4;
+insert into saved_flag
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10;
+insert into saved_probe_flag
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10 by rank with option 'nprobe=1';
 commit;
 -- @session:id=1{
 select count(*) as row_count, count(distinct id) as distinct_ids, count(case when id between 1 and 5 then 1 end) as source_ids
 from ivfflat_relational_boundaries.saved_limit;
 select count(*) as row_count, count(distinct id) as distinct_ids, count(case when id between 1 and 5 then 1 end) as source_ids
 from ivfflat_relational_boundaries.saved_offset;
+select count(*) as row_count, count(distinct id) as distinct_ids, count(case when id between 1 and 5 then 1 end) as source_ids
+from ivfflat_relational_boundaries.saved_probe_page;
+select count(*) as row_count from ivfflat_relational_boundaries.saved_probe_empty;
 select id from ivfflat_relational_boundaries.saved_lt order by id;
 select id from ivfflat_relational_boundaries.saved_gt order by id;
+select tag, score from ivfflat_relational_boundaries.saved_signed order by tag;
+select id, flag from ivfflat_relational_boundaries.saved_flag where id = 2;
+select id, flag from ivfflat_relational_boundaries.saved_probe_flag where id = 2;
 -- @session}
 
 -- Ordinary Top-K must still use IVF and not spend a page slot on NULL.

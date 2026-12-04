@@ -8538,6 +8538,11 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	m metric.MetricType,
 	proc *process.Process,
 ) ([]float32, bool, error) {
+	// SQL L2_DISTANCE on VECF64 returns F64. The pairwise result buffer is
+	// F32, so use the same F64 kernel as nullable batches for this overload.
+	if m == metric.Metric_L2Distance && ivecs[0].GetType().Oid == types.T_array_float64 {
+		return nil, false, nil
+	}
 	c0, c1 := ivecs[0].IsConst(), ivecs[1].IsConst()
 	if c0 == c1 {
 		return nil, false, nil // both const or neither const

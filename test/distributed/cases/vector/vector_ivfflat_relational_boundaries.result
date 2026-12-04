@@ -28,6 +28,21 @@ id    score
 3    3
 2    -1
 1    -1
+create table signed_docs(id double primary key, v vecf32(2) not null, tag int);
+insert into signed_docs values
+(cast('0.0' as double),'[7,0]',1),(cast('-0.0' as double),'[1,0]',2),(1,'[4,0]',3),(2,'[9,0]',4);
+create index signed_docs_ivf using ivfflat on signed_docs(v) lists=1 op_type 'vector_l2_ops';
+select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 1;
+tag    score
+2    1
+select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 4;
+tag    score
+2    1
+3    4
+1    7
+4    9
 create table precise(id int primary key, v vecf64(2));
 insert into precise values (1,'[1.000000014,0]'),(2,'[1.00000003,0]'),(3,null),(4,'[3.00000001,0]');
 create index precise_ivf using ivfflat on precise(v) lists=1 op_type 'vector_l2_ops';
@@ -40,19 +55,53 @@ order by l2_distance(v,'[0,0]') limit 10;
 id
 2
 4
+select id from precise where cast('1.00000002' as double) > l2_distance(v,'[0,0]')
+order by l2_distance(v,'[0,0]') limit 10;
+id
+1
+select id from precise where l2_distance(v,'[0,0]') = 1
+order by l2_distance(v,'[0,0]') limit 10;
+id
+explain select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10;
+-- @regex("Table Function on ivf_search", true)
+Table Function on ivf_search
+select id, flag from (
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10
+) p where id = 2;
+id    flag
+2    1
 create table saved_limit(id int);
 create table saved_offset(id int);
+create table saved_probe_page(id int);
+create table saved_probe_empty(id int);
 create table saved_lt(id int);
 create table saved_gt(id int);
+create table saved_signed(tag int, score double);
+create table saved_flag(id int, flag int);
+create table saved_probe_flag(id int, flag int);
 begin;
 insert into saved_limit select id from (select id,v from docs limit 2) p
 order by l2_distance(v,'[0,0]') limit 8;
 insert into saved_offset select id from (select id,v from docs limit 2 offset 4) p
 order by l2_distance(v,'[0,0]') limit 8;
+insert into saved_probe_page select id from (select id,v from docs limit 2) p
+order by l2_distance(v,'[0,0]') limit 8 by rank with option 'nprobe=1';
+insert into saved_probe_empty select id from (select id,v from docs limit 2 offset 5) p
+order by l2_distance(v,'[0,0]') limit 8 by rank with option 'nprobe=1';
 insert into saved_lt select id from precise where l2_distance(v,'[0,0]') < cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
 insert into saved_gt select id from precise where l2_distance(v,'[0,0]') > cast('1.00000002' as double)
 order by l2_distance(v,'[0,0]') limit 10;
+insert into saved_signed select tag, round(l2_distance(v,'[0,0]'),6) as score
+from signed_docs order by l2_distance(v,'[0,0]') limit 4;
+insert into saved_flag
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10;
+insert into saved_probe_flag
+select id, case when l2_distance(v,'[0,0]') > cast('1.00000002' as double) then 1 else 0 end as flag
+from precise order by l2_distance(v,'[0,0]') limit 10 by rank with option 'nprobe=1';
 commit;
 select count(*) as row_count, count(distinct id) as distinct_ids, count(case when id between 1 and 5 then 1 end) as source_ids
 from ivfflat_relational_boundaries.saved_limit;
@@ -62,6 +111,13 @@ select count(*) as row_count, count(distinct id) as distinct_ids, count(case whe
 from ivfflat_relational_boundaries.saved_offset;
 row_count    distinct_ids    source_ids
 1    1    1
+select count(*) as row_count, count(distinct id) as distinct_ids, count(case when id between 1 and 5 then 1 end) as source_ids
+from ivfflat_relational_boundaries.saved_probe_page;
+row_count    distinct_ids    source_ids
+2    2    2
+select count(*) as row_count from ivfflat_relational_boundaries.saved_probe_empty;
+row_count
+0
 select id from ivfflat_relational_boundaries.saved_lt order by id;
 id
 1
@@ -69,6 +125,18 @@ select id from ivfflat_relational_boundaries.saved_gt order by id;
 id
 2
 4
+select tag, score from ivfflat_relational_boundaries.saved_signed order by tag;
+tag    score
+1    7
+2    1
+3    4
+4    9
+select id, flag from ivfflat_relational_boundaries.saved_flag where id = 2;
+id    flag
+2    1
+select id, flag from ivfflat_relational_boundaries.saved_probe_flag where id = 2;
+id    flag
+2    1
 insert into docs values (6,null);
 explain select id from docs order by l2_distance(v,'[0,0]') limit 2;
 -- @regex("Table Function on ivf_search", true)

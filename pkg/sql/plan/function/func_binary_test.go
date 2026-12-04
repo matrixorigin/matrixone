@@ -8778,6 +8778,23 @@ func TestL2DistanceArray(t *testing.T) {
 	}
 }
 
+func TestL2DistanceArrayF64ConstantProbe(t *testing.T) {
+	vecType := types.T_array_float64.ToType()
+	tc := NewFunctionTestCase(testutil.NewProcess(t),
+		[]FunctionTestInput{
+			NewFunctionTestInput(vecType, [][]float64{{1.000000014, 0}, {1.00000003, 0}}, nil),
+			NewFunctionTestConstInput(vecType, [][]float64{{0, 0}}, nil),
+		},
+		NewFunctionTestResult(types.T_float64.ToType(), false, []float64{1.000000014, 1.00000003}, nil),
+		L2DistanceArray[float64],
+	)
+	defer tc.Free()
+	ok, info := tc.Run()
+	require.True(t, ok, info)
+	// Both distances round to 1 in F32 and must stay on opposite sides of 1.00000002.
+	require.Equal(t, []float64{1.000000014, 1.00000003}, vector.MustFixedColNoTypeCheck[float64](tc.GetResultVectorDirectly()))
+}
+
 // Cosine Distance
 func initCosineDistanceArrayTestCase() []tcTemp {
 	return []tcTemp{

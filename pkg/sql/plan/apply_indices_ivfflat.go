@@ -1118,7 +1118,7 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
-	if vecCtx.rankOption == nil && builder.ivfInputIsPaged(vecCtx) {
+	if builder.ivfInputIsPaged(vecCtx) {
 		return nil, nil
 	}
 	// ivf_search reads index metadata, centroids and entries in the statement
@@ -1328,11 +1328,17 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 // Replacing a paged input with an index over the entire table changes which
 // rows the outer sort can see. Pagination on the sort itself is fine.
 func (builder *QueryBuilder) ivfInputIsPaged(vec *vectorSortContext) bool {
-	if vec.scanNode.GetLimit() != nil || vec.scanNode.GetOffset() != nil {
+	// The explicit outer rank window can be carried by the scan itself.
+	// When the sort owns a LIMIT, any page below it is a separate input.
+	scanOwnsRank := vec.sortNode.GetLimit() == nil && vec.rankOption != nil && vec.scanNode.GetRankOption() == vec.rankOption
+	if !scanOwnsRank && (vec.scanNode.GetLimit() != nil || vec.scanNode.GetOffset() != nil) {
 		return true
 	}
 	for n := vec.sortNode; len(n.GetChildren()) == 1; {
 		n = builder.qry.Nodes[n.Children[0]]
+		if n == vec.scanNode {
+			break // checked above, including for a scan below a join
+		}
 		if n.Limit != nil || n.Offset != nil {
 			return true
 		}
@@ -1644,6 +1650,12 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
 		return nodeID, nil
 	}
+	canIndexOnly := !vecCtx.hasMembership &&
+		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
+	if !canIndexOnly && types.T(ivfCtx.pkType.Id).IsFloat() {
+		// A PK equality join cannot distinguish the stored +0 and -0 rows.
+		return nodeID, nil
+	}
 	// Persist the inferred auto mode back to the plan nodes so downstream
 	// adaptive-vector-search checks see the same mode consistently.
 	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
@@ -1664,8 +1676,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 	}
 
-	canIndexOnly := !vecCtx.hasMembership &&
-		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
 		for _, col := range includeAwareColumns {
