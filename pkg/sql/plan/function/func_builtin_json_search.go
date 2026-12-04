@@ -450,12 +450,13 @@ func JSONSearch(
 			return compiled.match, nil
 		}
 	case fold == likeFoldUnicodeCI:
-		match := unicodeLikeMatchFn(proc.Ctx, true, escape, escapeEnabled)
 		prepareMatcher = func(term []byte) (func([]byte) (bool, error), error) {
 			if !utf8.Valid(term) {
 				return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
 			}
-			return func(value []byte) (bool, error) { return match(value, term) }, nil
+			return func(value []byte) (bool, error) {
+				return collation.MatchUCA400Like(proc.Ctx, value, term, escape, escapeEnabled)
+			}, nil
 		}
 	default:
 		var foldRune func(rune) rune

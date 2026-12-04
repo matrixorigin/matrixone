@@ -160,6 +160,21 @@ func TestJSONSearchCaseNullAndLikeEscapes(t *testing.T) {
 	require.True(t, vec.IsNull(0))
 }
 
+func TestJSONSearchUnicodePatternVariesByRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	patternType := types.T_varchar.ToType()
+	patternType.Charset = types.CharsetUTF8MB4UnicodeCI
+	doc := `["É","Å"]`
+	vec := runJsonFunctionForTest(t, proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{doc, doc, doc}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
+		NewFunctionTestInput(patternType, []string{"e", "a", "z"}, nil),
+	}, types.T_json.ToType(), JSONSearch)
+	require.Equal(t, `"$[0]"`, jsonVectorRowString(t, vec, 0))
+	require.Equal(t, `"$[1]"`, jsonVectorRowString(t, vec, 1))
+	require.True(t, vec.IsNull(2))
+}
+
 func TestJSONSearchFlatEscapeVectorMustBeUniform(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	for _, tc := range []struct {

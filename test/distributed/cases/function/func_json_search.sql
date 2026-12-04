@@ -125,6 +125,7 @@ INSERT INTO t_json_search VALUES
   (3, '{"a":["x","X"]}', 'missing', 'missing', 'missing');
 SELECT JSON_SEARCH(doc, 'all', term) AS loc FROM t_json_search ORDER BY id;
 SELECT JSON_SEARCH(doc, 'all', term_ci) AS ci_loc FROM t_json_search ORDER BY id;
+SELECT JSON_SEARCH(doc, 'all', term_unicode COLLATE utf8mb4_unicode_ci) AS unicode_loc FROM t_json_search ORDER BY id;
 SELECT JSON_SEARCH(doc, 'one', term_unicode, CAST('!' AS BINARY)) AS binary_tie FROM t_json_search WHERE id = 2;
 SELECT JSON_SEARCH(doc, 'one', term_unicode COLLATE utf8mb4_unicode_ci, CAST('!' AS BINARY)) AS explicit_over_binary FROM t_json_search WHERE id = 2;
 SELECT JSON_SEARCH(IF(id = 2, NULL, doc), IF(JSON_DEPTH(IF(id = 2, 'not-json', '[]')) = 1, 'one', 'all'), 'x') AS masked_mode FROM t_json_search WHERE id IN (1, 2) ORDER BY id;

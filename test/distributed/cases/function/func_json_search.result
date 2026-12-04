@@ -303,6 +303,11 @@ SELECT JSON_SEARCH(doc, 'all', term_ci) AS ci_loc FROM t_json_search ORDER BY id
 ["$.a[0]", "$.a[1]"]  𝄀
 ["$.a[0]", "$.a[1]"]  𝄀
 null
+SELECT JSON_SEARCH(doc, 'all', term_unicode COLLATE utf8mb4_unicode_ci) AS unicode_loc FROM t_json_search ORDER BY id;
+➤ unicode_loc[-1,2147483647,0]  𝄀
+["$.a[0]", "$.a[1]"]  𝄀
+["$.a[0]", "$.a[1]"]  𝄀
+null
 SELECT JSON_SEARCH(doc, 'one', term_unicode, CAST('!' AS BINARY)) AS binary_tie FROM t_json_search WHERE id = 2;
 ➤ binary_tie[-1,2147483647,0]  𝄀
 "$.a[1]"
