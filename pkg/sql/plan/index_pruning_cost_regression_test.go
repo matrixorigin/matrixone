@@ -254,12 +254,10 @@ func TestRegularIndexBackfillUnsortedPKCost(t *testing.T) {
 		&planpb.Stats{TableCnt: 1_000_000, Outcnt: 1_000, Cost: 1_000_000, BlockNum: 123},
 		map[int32]int{0: 1, 3: 1}, false)
 	node := builder.qry.Nodes[scanID]
-	filter.Selectivity = 0.00001
-	node.Stats.Outcnt = 10
 	filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
 	_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 	require.True(t, valid)
-	require.False(t, skip, "a small ordered key set can remain cheaper than a full scan")
+	require.False(t, skip, "ordered PK keys may be concentrated in a few blocks")
 
 	// A different sort key makes the PK rows unordered; the scan must search
 	// each surviving block rather than use ordered PK-row lookup.
@@ -269,14 +267,14 @@ func TestRegularIndexBackfillUnsortedPKCost(t *testing.T) {
 	require.True(t, skip)
 }
 
-func TestRegularIndexBackfillUnsortedPKUsesUnprunedRows(t *testing.T) {
+func TestRegularIndexBackfillUnsortedPKWithPrunedBaseScan(t *testing.T) {
 	filter := makeRangeFilterExpr(0, 0, "=", 7)
 	filter.Selectivity = 0.001
 	builder, scanID, index, refs := newEncodedIndexCostTestCase(t,
-		[]string{"tenant_id"},
+		[]string{"tenant_id", catalog.CreateAlias(catalog.FakePrimaryKeyColName)},
 		[]*planpb.Expr{filter},
-		&planpb.Stats{TableCnt: 1_000_000, Outcnt: 1_000, Cost: 1_000_000, BlockNum: 123},
-		map[int32]int{0: 1, 3: 1}, false)
+		&planpb.Stats{TableCnt: 1_000_000, Outcnt: 1_000, Cost: 500_000, BlockNum: 62},
+		map[int32]int{0: 1, 1: 1, 2: 1}, false)
 	node := builder.qry.Nodes[scanID]
 	pkName := catalog.FakePrimaryKeyColName
 	pkCol := node.TableDef.Cols[4]
@@ -286,14 +284,12 @@ func TestRegularIndexBackfillUnsortedPKUsesUnprunedRows(t *testing.T) {
 	node.TableDef.Name2ColIndex[pkName] = 4
 	node.TableDef.Pkey = &planpb.PrimaryKeyDef{PkeyColName: pkName, Names: []string{pkName}}
 	filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
-	ctx := builder.newEncodedRegularIndexCostContext(node, refs)
-	// The ordinary scan can prune half its rows, but a PK backfill cannot use
-	// that as proof that its probes touch the same subset of physical rows.
-	ctx.baseRows = ctx.node.Stats.TableCnt / 2
-	ctx.baseWork = 15 * ctx.node.Stats.TableCnt
-	_, skip, valid := ctx.score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
+	stats := builder.getStatsInfoByTableID(node.TableDef.TblId).GetStats()
+	node.TableDef.Cols[2].Typ.Width = 64
+	stats.SizeMap["category"] = 24 * uint64(stats.TableCnt)
+	_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 	require.True(t, valid)
-	require.True(t, skip, "ordinary backfill must use its own unpruned probe-row budget")
+	require.True(t, skip, "unsorted PK probing and block materialization can cost more than the pruned scan")
 }
 
 func TestRegularIndexBackfillPackedKeyWidth(t *testing.T) {
@@ -367,14 +363,7 @@ func TestRegularIndexBackfillInt32SingleReader(t *testing.T) {
 	ctx = builder.newEncodedRegularIndexCostContext(node, refs)
 	_, skip, valid = ctx.score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 	require.True(t, valid)
-	require.True(t, skip, "ordinary backfill must account for block-grain base-row probes")
-
-	filter.Selectivity = 0.00001
-	node.Stats.Outcnt = 10
-	ctx = builder.newEncodedRegularIndexCostContext(node, refs)
-	_, skip, valid = ctx.score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
-	require.True(t, valid)
-	require.False(t, skip, "small key sets can still make backfill useful")
+	require.False(t, skip, "adjacent selective keys may still make backfill useful")
 }
 
 func TestRegularIndexCoveringCostWithoutBlockPruning(t *testing.T) {

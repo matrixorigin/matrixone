@@ -4593,6 +4593,35 @@ func regularIndexBackfillInputRows(scanRows, selectedRows float64) float64 {
 	return min(scanRows, max(selectedRows, math.Ceil(selectedRows)*float64(objectio.BlockMaxRows)))
 }
 
+// backfillReadRows estimates PK probes and reads of the other required columns.
+// The reader only fetches those other columns after finding a matching PK.
+func (ctx *encodedRegularIndexCostContext) backfillReadRows(keys float64, sortedPK, prefixAccess bool) (probeRows, lookupRows float64) {
+	if keys <= 0 {
+		return 0, 0
+	}
+	blockPruning := ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2
+	if prefixAccess {
+		lookupRows = max(keys, regularIndexBackfillInputRows(ctx.baseRows, keys))
+		if sortedPK && blockPruning {
+			return lookupRows, lookupRows
+		}
+		return ctx.baseRows, lookupRows
+	}
+
+	if sortedPK && blockPruning {
+		// Cardinality alone gives no block footprint for an ordered lookup.
+		return keys, keys
+	}
+	probeRows = ctx.node.Stats.TableCnt
+	lookupBudget := probeRows
+	if blockPruning {
+		// The base scan still applies the original block filters before
+		// materializing columns for successful probes.
+		lookupBudget = ctx.baseRows
+	}
+	return probeRows, max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
+}
+
 // localScanReaders estimates local reader count using the same DOP policy as
 // scan planning, capped by the query limit and estimated physical blocks.
 func (ctx *encodedRegularIndexCostContext) localScanReaders() float64 {
@@ -5100,32 +5129,8 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 				// Unknown range bounds retain the optimistic per-key estimate.
 				admissionBackfillWork = baseInput + hiddenRows*regularIndexPredicateRowWork
 			} else {
-				lookupRows := hiddenRows
-				probeRows := hiddenRows
-				probeBaseRows := ctx.baseRows
-				orderedBlockLookup := sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2)
-				if !prefixAccess {
-					// Ordinary backfill probes by PK, so the base predicate's pruned
-					// scan budget is not a bound on the rows it may inspect. Ordered
-					// lookups share the block-grain model used by prefix access.
-					probeBaseRows = ctx.node.Stats.TableCnt
-					if orderedBlockLookup {
-						lookupRows = regularIndexBackfillInputRows(probeBaseRows, hiddenRows)
-						probeRows = lookupRows
-					}
-				}
-				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
-					probeRows = probeBaseRows
-				}
+				probeRows, lookupRows := ctx.backfillReadRows(hiddenRows, sortedPK, prefixAccess)
 				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				if prefixAccess {
-					// Retain the established conservative prefix admission guard.
-					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
-					if orderedBlockLookup {
-						probeRows = lookupRows
-					}
-					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				}
 				admissionBackfillWork = probeInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
 				if !sortedPK {
 					admissionBackfillWork += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork
