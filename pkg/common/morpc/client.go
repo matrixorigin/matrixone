@@ -414,6 +414,20 @@ func NewClient(
 	name string,
 	factory BackendFactory,
 	options ...ClientOption) (RPCClient, error) {
+	return NewClientWithContext(context.Background(), name, factory, options...)
+}
+
+// NewClientWithContext creates an RPC client and uses ctx to initialize its
+// configured backends. Factories implementing ContextBackendFactory can stop
+// their initialization when ctx is canceled.
+func NewClientWithContext(
+	ctx context.Context,
+	name string,
+	factory BackendFactory,
+	options ...ClientOption) (RPCClient, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	v2.RPCClientCreateCounter.WithLabelValues(name).Inc()
 	c := &client{
 		name:        name,
@@ -437,7 +451,13 @@ func NewClient(
 	c.adjust()
 	c.stopper = stopper.NewStopper(c.name, stopper.WithLogger(c.logger))
 
-	if err := c.maybeInitBackends(); err != nil {
+	if err := c.maybeInitBackends(ctx); err != nil {
+		if ctx.Err() != nil {
+			// A partially initialized backend can still be closing a stalled
+			// transport. The failed constructor retains ownership of cleanup.
+			go func() { _ = c.Close() }()
+			return nil, ctx.Err()
+		}
 		c.Close()
 		return nil, err
 	}
@@ -508,13 +528,13 @@ func (c *client) adjust() {
 	c.circuitBreakers = NewCircuitBreakerManager(c.name, c.options.circuitBreakerConfig, c.logger)
 }
 
-func (c *client) maybeInitBackends() error {
+func (c *client) maybeInitBackends(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.options.initBackends) > 0 {
 		for idx, backend := range c.options.initBackends {
 			for i := 0; i < c.options.initBackendCounts[idx]; i++ {
-				_, err := c.createBackendLocked(backend)
+				_, err := c.createBackendLocked(ctx, backend)
 				if err != nil {
 					return err
 				}
@@ -1814,13 +1834,17 @@ func (c *client) closeIdleBackends() int {
 	return closed
 }
 
-func (c *client) createBackendLocked(backend string) (Backend, error) {
+func (c *client) createBackendLocked(ctx context.Context, backend string) (Backend, error) {
 	if !c.canCreateLocked(backend) {
 		return nil, moerr.NewBackendClosedNoCtx()
 	}
 
-	b, err := c.doCreate(context.Background(), backend)
+	b, err := c.doCreate(ctx, backend)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		go b.Close()
 		return nil, err
 	}
 	c.mu.backends[backend] = append(c.mu.backends[backend], b)
