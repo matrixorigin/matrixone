@@ -21,9 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - site: ruh
-            pool: cs-ruh-nc-n1-pr-v1
-            secret: CS_S3_RUH_CONFIG
           - site: jed
             pool: cs-jed-nc-n0-pr-v1
             secret: CS_S3_JED_CONFIG

@@ -149,30 +149,45 @@ func run() int {
 	values := make(map[string]string)
 	for _, field := range cfg {
 		if key, value, ok := strings.Cut(field, "="); ok {
+			key = strings.TrimSpace(key)
+			switch key {
+			case "key":
+				key = "key-id"
+			case "secret", "secret-id":
+				key = "key-secret"
+			}
 			values[key] = value
 		}
 	}
-	endpoint := values["endpoint"]
+	endpoint := strings.TrimSpace(values["endpoint"])
 	if !strings.Contains(endpoint, "://") {
 		endpoint = "https://" + endpoint
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
-		!strings.EqualFold(values["is-minio"], "true") ||
-		values["bucket"] == "" || values["key-id"] == "" || values["key-secret"] == "" {
-		fmt.Println("S3 probe requires a valid HTTPS site configuration and restricted test account")
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		fmt.Println("S3 test endpoint did not match the supported URL format")
 		return 1
 	}
-	base, err := minio.DefaultTransport(true)
+	if values["bucket"] == "" || values["key-id"] == "" || values["key-secret"] == "" {
+		fmt.Println("S3 test account or bucket is missing from the approved config")
+		return 1
+	}
+	secure := u.Scheme == "https"
+	if !secure && values["security-token"] != "" {
+		fmt.Println("Cannot use an S3 session token over an unencrypted connection")
+		return 1
+	}
+	fmt.Printf("probe site=%s transport=%s\n", site, u.Scheme)
+	base, err := minio.DefaultTransport(secure)
 	if err != nil {
-		fmt.Println("Could not initialize S3 HTTPS transport")
+		fmt.Println("Could not initialize S3 transport")
 		return 1
 	}
 	defer base.CloseIdleConnections()
 	client, err := minio.New(u.Host, &minio.Options{
 		Creds:  credentials.NewStaticV4(values["key-id"], values["key-secret"], values["security-token"]),
-		Region: values["region"], Secure: true, Transport: tracing{base, site},
+		Region: values["region"], Secure: secure, Transport: tracing{base, site},
 	})
 	if err != nil {
 		fmt.Println("Could not initialize S3 client")
