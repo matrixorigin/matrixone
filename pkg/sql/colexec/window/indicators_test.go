@@ -821,10 +821,16 @@ func (c uCoefficient) oracle(u, y float64) (*big.Rat, float64) {
 	return errR, got
 }
 
+// These constants are read-only operands; every computed bound owns its result.
+var (
+	uCorrectedScale = ratOfPow2(-51)
+	uMinSubnormal   = ratOfPow2(-1074)
+)
+
 func uCorrectedBound(maxU float64) *big.Rat {
 	return new(big.Rat).Add(
-		new(big.Rat).Mul(ratOfPow2(-51), ratF(maxU)),
-		ratOfPow2(-1074))
+		new(big.Rat).Mul(uCorrectedScale, ratF(maxU)),
+		uMinSubnormal)
 }
 
 func uOldBound(maxU float64) *big.Rat {
@@ -838,14 +844,17 @@ func uOldBound(maxU float64) *big.Rat {
 // contract everywhere, with the old r6 2^-52 constant as the must-fail
 // harness and the pinned worst vector at its exact error.
 func TestIndicatorProcedureUBinadeScan(t *testing.T) {
+	var bounds [17]*big.Rat
+	for i := range bounds {
+		bounds[i] = uCorrectedBound(1 + float64(i)*2/32)
+	}
 	for _, c := range uReachableCoefficients() {
 		for iu := 0; iu < 17; iu++ {
 			for iy := 0; iy < 17; iy++ {
 				u := 1 + float64(iu)*2/32
 				y := 1 + float64(iy)*2/32
 				errR, got := c.oracle(u, y)
-				maxU := math.Max(u, y)
-				if errR.Cmp(uCorrectedBound(maxU)) > 0 {
+				if errR.Cmp(bounds[max(iu, iy)]) > 0 {
 					t.Fatalf("corrected bound violated: a=%v u=%v y=%v err=%v got=%v",
 						c.aHat, u, y, errR, got)
 				}

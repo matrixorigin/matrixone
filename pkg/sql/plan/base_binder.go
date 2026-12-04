@@ -10845,8 +10845,9 @@ func bindFuncExprImplByPlanExpr(
 	result := &Expr{
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
-				Func: getFunctionObjRef(funcID, name),
-				Args: args,
+				Func:                getFunctionObjRef(funcID, name),
+				Args:                args,
+				MysqlEnumConversion: isUntaggedEnumConversion(funcID) && !hasMainEnumOperandMetadata(args),
 			},
 		},
 		Typ: Typ,

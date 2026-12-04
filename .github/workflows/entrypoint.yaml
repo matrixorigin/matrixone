@@ -56,7 +56,8 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          sparse-checkout: .github/ci
+          sparse-checkout: |
+            .github/ci
       - uses: actions/github-script@v7
         id: scope
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && github.base_ref != '3.0-dev' }}

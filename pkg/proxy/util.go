@@ -17,13 +17,13 @@ package proxy
 import (
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"net"
 	"sort"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // makeOKPacket returns an OK packet

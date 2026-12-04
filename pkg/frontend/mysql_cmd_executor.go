@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +73,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
@@ -4415,13 +4415,14 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	// an ExecCtx which is closed before a later statement in the same packet is
 	// planned.  Keep planning and the tracing helpers on the current request
 	// context instead of passing nil to context.WithValue.
-	planContext := ctx.GetContext()
-	if planContext == nil {
-		planContext = reqCtx
+	baseContext := ctx.GetContext()
+	if baseContext == nil {
+		baseContext = reqCtx
 	}
-	if planContext == nil {
-		planContext = context.Background()
+	if baseContext == nil {
+		baseContext = context.Background()
 	}
+	planContext := baseContext
 	warningOrigin, ok := plan2.JSONMergeWarningOriginFromContext(planContext)
 	if !ok {
 		warningOrigin = plan2.JSONMergeWarningUser
@@ -4437,6 +4438,18 @@ func buildPlanWithStats(reqCtx context.Context, ses FeSession, ctx plan2.Compile
 	crs := new(perfcounter.CounterSet)
 	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
 	ctx.SetContext(planContext)
+	defer func() {
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+			return
+		}
+		// Rewrites may select a system catalog for the execution that follows
+		// planning (SHOW PITR/publications). End only this planning counter;
+		// restoring the whole request would erase that catalog read scope.
+		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+	}()
 	defer func() {
 		stats.AddBuildPlanS3Request(statistic.S3Request{
 			List:      crs.FileService.S3.List.Load(),

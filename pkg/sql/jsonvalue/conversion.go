@@ -30,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
 )
 
 // ConversionStatus describes the value classification at the JSON_TABLE
@@ -496,12 +495,12 @@ func validJSONValue(value bytejson.ByteJson) bool {
 	case bytejson.TpCodeString,
 		bytejson.TpCodeDate, bytejson.TpCodeTime, bytejson.TpCodeDatetime,
 		bytejson.TpCodeBlob, bytejson.TpCodeOpaque, bytejson.TpCodeBit:
-		_, ok := bytejsonvalidate.UvarintPayload(value.Data)
+		_, ok := bytejson.ValidUvarintPayload(value.Data)
 		return ok
 	case bytejson.TpCodeDecimal:
-		return bytejsonvalidate.DecimalJSONPayload(value.Data)
+		return bytejson.ValidDecimalPayload(value.Data)
 	case bytejson.TpCodeArray, bytejson.TpCodeObject:
-		return bytejsonvalidate.Container(byte(value.Type), value.Data, validJSONScalar)
+		return bytejson.ValidContainer(byte(value.Type), value.Data, validJSONScalar)
 	default:
 		return false
 	}

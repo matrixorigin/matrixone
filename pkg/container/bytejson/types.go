@@ -18,8 +18,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
-
-	"github.com/matrixorigin/matrixone/pkg/internal/bytejsonvalidate"
 )
 
 type subPathType byte
@@ -447,12 +445,12 @@ func byteJsonTypeRank(value ByteJson) (jsonTypeRank, bool) {
 }
 
 func isValidByteJsonStringEncoding(data []byte) bool {
-	_, ok := bytejsonvalidate.UvarintPayload(data)
+	_, ok := ValidUvarintPayload(data)
 	return ok
 }
 
 func isValidByteJsonContainer(value ByteJson) bool {
-	return bytejsonvalidate.ContainerWithNumericEncoding(value.Type, value.Data, validByteJsonScalar)
+	return validContainerWithNumericEncoding(value.Type, value.Data, validByteJsonScalar)
 }
 
 // Container traversal has already sliced each child to its exact encoding.

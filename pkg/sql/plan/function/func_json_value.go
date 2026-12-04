@@ -16,7 +16,6 @@ package function
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"math"
 	"strconv"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -377,9 +377,8 @@ func jsonValueApplyResponse(
 // Format the SQL/JSON diagnostic from the input syntax. The JSON parser's
 // internal error can embed the source text, so do not expose it as a warning.
 func jsonValueDocumentSyntaxError(doc []byte) *moerr.Error {
-	var syntax *json.SyntaxError
 	reason, pos := "Invalid value.", 0
-	if err := json.Unmarshal(doc, new(struct{})); errors.As(err, &syntax) {
+	if syntax := json.StandardSyntaxError(doc); syntax != nil {
 		pos = max(0, int(syntax.Offset)-1)
 		message := syntax.Error()
 		switch {

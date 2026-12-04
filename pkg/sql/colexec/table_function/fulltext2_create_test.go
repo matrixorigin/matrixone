@@ -21,7 +21,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -41,7 +41,7 @@ import (
 // layer passes as argVecs[0]).
 func ft2CreateCfg(t *testing.T, parser string, positionFree bool) string {
 	t.Helper()
-	b, err := sonic.Marshal(fulltext2.TableConfig{
+	b, err := json.Marshal(fulltext2.TableConfig{
 		ThreadsBuild:  1,
 		DbName:        "db",
 		IndexTable:    "__idx",
@@ -199,7 +199,7 @@ func TestFulltext2CreateLongPhysicalIdentity(t *testing.T) {
 			mp := mpool.MustNewZero()
 			proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 			installOrdinaryMaintenanceRelations(t, proc)
-			cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: strings.Repeat("long_physical_generation_", 8) + suffix, MetadataTable: "__meta", Parser: fulltext2.ParserNgram})
+			cfg, err := json.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: strings.Repeat("long_physical_generation_", 8) + suffix, MetadataTable: "__meta", Parser: fulltext2.ParserNgram})
 			require.NoError(t, err)
 			tf, vecs := ft2CreateArgVecs(t, mp, string(cfg), 1, "apple")
 			defer func() {
@@ -221,7 +221,7 @@ func TestFulltext2CreatePartialNullKeepsInclude(t *testing.T) {
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	installOrdinaryMaintenanceRelations(t, proc)
-	cfg, err := sonic.Marshal(fulltext2.TableConfig{
+	cfg, err := json.Marshal(fulltext2.TableConfig{
 		ThreadsBuild: 1,
 		DbName:       "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram,
 		IncludeTypes: []int32{int32(types.T_varchar)},
@@ -590,7 +590,7 @@ func TestFulltext2CreateSealAndEnd(t *testing.T) {
 			})
 
 			// capacity=1 seals one real spill without additional data or services.
-			cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram, Capacity: 1, ThreadsBuild: 1})
+			cfg, err := json.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta", Parser: fulltext2.ParserNgram, Capacity: 1, ThreadsBuild: 1})
 			require.NoError(t, err)
 			st := &fulltext2CreateState{}
 			tf, vecs := ft2CreateArgVecs(t, mp, string(cfg), 1, "hello world")
@@ -658,7 +658,7 @@ func newFT2PipelineHarness(t *testing.T, writeErr error) *ft2PipelineHarness {
 }
 
 func (h *ft2PipelineHarness) feed(st *fulltext2CreateState, threads int64, rows int) error {
-	cfg, err := sonic.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
+	cfg, err := json.Marshal(fulltext2.TableConfig{DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
 		Parser: fulltext2.ParserNgram, Capacity: 2, ThreadsBuild: threads})
 	require.NoError(h.t, err)
 	for i := 0; i < rows; i++ {

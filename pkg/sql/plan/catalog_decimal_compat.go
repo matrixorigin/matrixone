@@ -34,7 +34,7 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, proc *process.Process, ta
 	// The HEX default repair below evaluates a reconstructed expression. These
 	// execution-expression repairs do not change the relation's column types,
 	// and must wait for ordinary compilation after a bind-only view probe.
-	if ctx != nil && defines.IsIndexMaintenanceViewBinding(ctx) {
+	if ctx != nil && defines.IsNoEvaluationViewBinding(ctx) {
 		return ctx.Err()
 	}
 	if err := MigrateLegacyHexTableDef(proc, tableDef); err != nil {
@@ -51,7 +51,7 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, proc *process.Process, ta
 		if check == nil {
 			continue
 		}
-		expr, changed, err := normalizeCatalogDecimalExpr(ctx, check.Check)
+		expr, changed, err := normalizeCatalogExpr(ctx, check.Check)
 		if err != nil {
 			return err
 		}
@@ -69,15 +69,15 @@ func MigrateLegacyCatalogTableDef(ctx context.Context, proc *process.Process, ta
 		if col == nil {
 			continue
 		}
-		defaultExpr, defaultChanged, err := normalizeCatalogDecimalExpr(ctx, col.GetDefault().GetExpr())
+		defaultExpr, defaultChanged, err := normalizeCatalogExpr(ctx, col.GetDefault().GetExpr())
 		if err != nil {
 			return err
 		}
-		onUpdateExpr, onUpdateChanged, err := normalizeCatalogDecimalExpr(ctx, col.GetOnUpdate().GetExpr())
+		onUpdateExpr, onUpdateChanged, err := normalizeCatalogExpr(ctx, col.GetOnUpdate().GetExpr())
 		if err != nil {
 			return err
 		}
-		generatedExpr, generatedChanged, err := normalizeCatalogDecimalExpr(ctx, col.GetGeneratedCol().GetExpr())
+		generatedExpr, generatedChanged, err := normalizeCatalogExpr(ctx, col.GetGeneratedCol().GetExpr())
 		if err != nil {
 			return err
 		}
@@ -168,40 +168,40 @@ func insufficientCatalogIntegerCast(expr *plan.Expr) bool {
 	return digits > expr.Typ.Width-expr.Typ.Scale
 }
 
-// normalizeCatalogDecimalExpr is copy-on-write and structural: do not reparse
+// normalizeCatalogExpr is copy-on-write and structural: do not reparse
 // OriginString using today's SQL mode or reevaluate folded literal provenance.
-// Repair an insufficient implicit integer domain in its numeric operator, then
-// resolve type-dependent ancestors (e.g. ABS) rather than leaving stale overloads.
-func normalizeCatalogDecimalExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, bool, error) {
+// Restore the identity of stored calls and repair insufficient implicit integer
+// domains. Rebind dependent operators only when their argument types change.
+func normalizeCatalogExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, bool, error) {
 	if expr == nil {
 		return nil, false, nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
+	if list := expr.GetList(); list != nil {
+		items, _, err := normalizeCatalogArgs(ctx, list.List)
+		if err != nil || items == nil {
+			return expr, false, err
+		}
+		owned, values := *expr, *list
+		values.List = items
+		owned.Expr = &plan.Expr_List{List: &values}
+		return &owned, true, nil
+	}
 	fn := expr.GetF()
 	if fn == nil || fn.Func == nil {
 		return expr, false, nil
 	}
-	var ownedArgs []*plan.Expr
-	typeChanged := false
-	for i, arg := range fn.Args {
-		owned, changed, err := normalizeCatalogDecimalExpr(ctx, arg)
-		if err != nil {
-			return nil, false, err
-		}
-		if changed {
-			if ownedArgs == nil {
-				ownedArgs = slices.Clone(fn.Args)
-			}
-			ownedArgs[i] = owned
-			typeChanged = typeChanged || arg.Typ.Id != owned.Typ.Id || arg.Typ.Width != owned.Typ.Width || arg.Typ.Scale != owned.Typ.Scale
-		}
+	ownedArgs, typeChanged, err := normalizeCatalogArgs(ctx, fn.Args)
+	if err != nil {
+		return nil, false, err
 	}
 	args := fn.Args
 	if ownedArgs != nil {
 		args = ownedArgs
 	}
+	id, args := catalogFunctionIdentity(ctx, fn, args)
 	operator := catalogDecimalOperator(fn.Func.ObjName, len(args))
 	needsDomainRepair := false
 	if operator {
@@ -209,10 +209,10 @@ func normalizeCatalogDecimalExpr(ctx context.Context, expr *plan.Expr) (*plan.Ex
 			needsDomainRepair = needsDomainRepair || insufficientCatalogIntegerCast(arg)
 		}
 	}
-	if ownedArgs == nil && !needsDomainRepair {
+	if ownedArgs == nil && !needsDomainRepair && id == fn.Func.Obj {
 		return expr, false, nil
 	}
-	if operator && (needsDomainRepair || ownedArgs != nil) {
+	if operator && (needsDomainRepair || typeChanged) {
 		args = slices.Clone(args)
 		for i, arg := range args {
 			if source := catalogImplicitDecimalSource(arg); source != nil {
@@ -225,6 +225,11 @@ func normalizeCatalogDecimalExpr(ctx context.Context, expr *plan.Expr) (*plan.Ex
 	if !typeChanged || fn.Func.ObjName == "cast" || fn.Func.ObjName == "cast_strict" || fn.Func.ObjName == "cast_assign" || fn.Func.ObjName == "cast_assign_ignore" {
 		// Assignment/explicit casts retain both their overload and destination.
 		copyFn := *fn
+		if id != fn.Func.Obj {
+			ref := *fn.Func
+			ref.Obj = id
+			copyFn.Func = &ref
+		}
 		copyFn.Args = args
 		owned.Expr = &plan.Expr_F{F: &copyFn}
 		return &owned, true, nil
@@ -245,4 +250,23 @@ func normalizeCatalogDecimalExpr(ctx context.Context, expr *plan.Expr) (*plan.Ex
 		newFn.AggConfig, newFn.AggConfigType = fn.AggConfig, fn.AggConfigType
 	}
 	return &owned, true, nil
+}
+
+// Copy only the paths that change. A function identity repair can change its
+// value without changing the argument type seen by the parent operator.
+func normalizeCatalogArgs(ctx context.Context, args []*plan.Expr) (owned []*plan.Expr, typeChanged bool, err error) {
+	for i, arg := range args {
+		item, changed, err := normalizeCatalogExpr(ctx, arg)
+		if err != nil {
+			return nil, false, err
+		}
+		if changed {
+			if owned == nil {
+				owned = slices.Clone(args)
+			}
+			owned[i] = item
+			typeChanged = typeChanged || arg.Typ.Id != item.Typ.Id || arg.Typ.Width != item.Typ.Width || arg.Typ.Scale != item.Typ.Scale
+		}
+	}
+	return owned, typeChanged, nil
 }

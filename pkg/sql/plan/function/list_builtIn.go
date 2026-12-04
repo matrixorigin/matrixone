@@ -7823,14 +7823,6 @@ var supportedArrayOperations = []FuncNew{
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
-	{
-		functionId: MO_IVF_EXACT_RANKABLE,
-		class:      plan.Function_INTERNAL,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads:  ivfExactRankableOverloads(),
-	},
-
 	// function `l2_distance`
 	{
 		functionId: L2_DISTANCE,
@@ -16132,6 +16124,15 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastIndexToValue
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_varchar.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexToValue },
+			},
 		},
 	},
 
@@ -16156,7 +16157,33 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastValueToIndex
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+			},
 		},
+	},
+
+	// A released 4.2 expression can carry this exact overload.
+	{
+		functionId: ENUM_DISPLAY_TO_INDEX,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
+			newOp:           func() executeLogicOfOverload { return EnumDisplayToIndex },
+		}},
 	},
 
 	// function `cast_index_value_to_index`
@@ -16182,6 +16209,15 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			{
 				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_uint16, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexValueToIndex },
+			},
+			{
+				overloadId:      2,
 				args:            []types.T{types.T_varchar, types.T_int64},
 				volatile:        true,
 				executionStable: true,
@@ -16191,7 +16227,7 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 
 			{
-				overloadId:      2,
+				overloadId:      3,
 				args:            []types.T{types.T_varchar, types.T_uint64},
 				volatile:        true,
 				executionStable: true,
