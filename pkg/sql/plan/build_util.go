@@ -950,6 +950,16 @@ func getFunctionObjRef(funcID int64, name string) *ObjectRef {
 
 func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 	if !d.Default.NullAbility && d.Default.Expr == nil && !d.Typ.AutoIncr {
+		if isEnumPlanType(&d.Typ) {
+			// A required ENUM without an explicit default uses its first member,
+			// including when that member is the empty string (ordinal 1).
+			return &Expr{
+				Typ: d.Typ,
+				Expr: &plan.Expr_Lit{Lit: &Const{
+					Value: &plan.Literal_EnumVal{EnumVal: 1},
+				}},
+			}, nil
+		}
 		return nil, moerr.NewInvalidInputf(ctx, "invalid default value for column '%s'", d.Name)
 	}
 	if d.Default.Expr == nil {
@@ -960,11 +970,13 @@ func getDefaultExpr(ctx context.Context, d *plan.ColDef) (*Expr, error) {
 				},
 			},
 			Typ: plan.Type{
-				Id:          d.Typ.Id,
-				NotNullable: false,
-				Width:       d.Typ.Width,
-				Scale:       d.Typ.Scale,
-				Enumvalues:  d.Typ.Enumvalues,
+				Id:            d.Typ.Id,
+				NotNullable:   false,
+				Width:         d.Typ.Width,
+				Scale:         d.Typ.Scale,
+				Enumvalues:    d.Typ.Enumvalues,
+				EnumEncoding:  d.Typ.EnumEncoding,
+				EnumCollation: d.Typ.EnumCollation,
 			},
 		}, nil
 	}

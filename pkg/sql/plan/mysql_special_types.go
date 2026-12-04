@@ -1065,6 +1065,11 @@ func wrapAstExprForMySQLSpecialType(ctx context.Context, targetType plan.Type, a
 	if !isEnumOrSetPlanType(&targetType) {
 		return astExpr, nil
 	}
+	// UPDATE resolves DEFAULT against the destination column after binding.
+	// Keep its marker visible instead of converting it as a literal value.
+	if _, ok := astExpr.(*tree.DefaultVal); ok && isEnumPlanType(&targetType) {
+		return astExpr, nil
+	}
 
 	binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
 	boundExpr, err := binder.BindExpr(astExpr, 0, false)
