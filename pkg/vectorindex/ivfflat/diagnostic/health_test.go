@@ -16,13 +16,13 @@ package diagnostic
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

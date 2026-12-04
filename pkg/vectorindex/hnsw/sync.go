@@ -21,13 +21,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/indexfile"
@@ -205,7 +205,7 @@ func NewHnswSync[T types.ArrayElement](sqlproc *sqlexec.SqlProcess,
 			idxtblcfg.KeyPart = idxdef.Parts[0]
 			paramstr := idxdef.IndexAlgoParams
 			if len(paramstr) > 0 {
-				err := sonic.Unmarshal([]byte(paramstr), &param)
+				err := json.Unmarshal([]byte(paramstr), &param)
 				if err != nil {
 					return nil, err
 				}

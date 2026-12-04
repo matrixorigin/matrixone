@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -40,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	veccache "github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	vimemory "github.com/matrixorigin/matrixone/pkg/vectorindex/memory"
@@ -142,7 +142,7 @@ func (u *fulltext2CreateState) start(tf *TableFunction, proc *process.Process, n
 			return moerr.NewInvalidInput(proc.Ctx, "fulltext2_create: config changed during operator reuse")
 		}
 		var cfg fulltext2.TableConfig
-		if err = sonic.Unmarshal([]byte(cfgstr), &cfg); err != nil {
+		if err = json.Unmarshal([]byte(cfgstr), &cfg); err != nil {
 			return err
 		}
 		policy, err := prepareIndexMaintenance(proc, tf, "fulltext2_create", cfg.DbName, "", fulltext2.MaintenanceOperands(cfg)...)

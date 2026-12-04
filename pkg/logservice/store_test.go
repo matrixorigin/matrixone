@@ -1938,7 +1938,27 @@ func TestQueryLogLsn(t *testing.T) {
 	runStoreTest(t, fn)
 }
 
+// stubCommittedMembershipFromGossip keeps routing-only fixtures focused on
+// which endpoints are queried. Real committed membership is covered by the
+// service restart and RPC tests.
+func stubCommittedMembershipFromGossip(t *testing.T) {
+	t.Helper()
+	original := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = original })
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		members, epoch, ok, err := getShardMembershipFn(ctx, sid, address, shardID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			return nil, 0, dragonboat.ErrShardNotFound
+		}
+		return members, epoch, nil
+	}
+}
+
 func TestCheckZombieReplicas_ReplicaPresent(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	// Stub getShardMembership to report that replicaID 7 is a live member of shard 3.
 	orig := getShardMembershipFn
@@ -1965,6 +1985,7 @@ func TestCheckZombieReplicas_ReplicaPresent(t *testing.T) {
 }
 
 func TestCheckZombieReplicas_ReplicaAbsent(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
@@ -1992,6 +2013,7 @@ func TestCheckZombieReplicas_ReplicaAbsent(t *testing.T) {
 }
 
 func TestCheckZombieReplicas_RPCFails(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
@@ -2016,6 +2038,7 @@ func TestCheckZombieReplicas_RPCFails(t *testing.T) {
 }
 
 func TestCheckZombieReplicas_ShardUnknown(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
@@ -2040,6 +2063,7 @@ func TestCheckZombieReplicas_ShardUnknown(t *testing.T) {
 }
 
 func TestCheckZombieReplicas_NoAddresses(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	called := false
 	orig := getShardMembershipFn
@@ -2064,14 +2088,29 @@ func TestCheckZombieReplicas_NoAddresses(t *testing.T) {
 	assert.False(t, called, "should not call getShardMembership when no address is configured")
 }
 
-func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
+func TestCheckZombieReplicas_DiscoveryOnlyVerifiesCommittedMembership(t *testing.T) {
 	defer leaktest.AfterTest(t)()
-	gossipCalled := false
 	origMembership := getShardMembershipFn
 	defer func() { getShardMembershipFn = origMembership }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
-		gossipCalled = true
+		assert.Equal(t, "10.0.0.2:32001", address)
 		return nil, 1, false, nil
+	}
+	origCommitted := getCommittedShardMembershipFn
+	defer func() { getCommittedShardMembershipFn = origCommitted }()
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		assert.Equal(t, "10.0.0.2:32001", address)
+		switch shardID {
+		case hakeeper.DefaultHAKeeperShardID:
+			return map[uint64]string{8: "store-2"}, 12, nil
+		case 3:
+			// HAKeeper's last heartbeat omits 17, but Raft committed its ADD.
+			return map[uint64]string{17: "uuid-1", 18: "store-2", 19: "uuid-1"}, 22, nil
+		case 4:
+			return map[uint64]string{27: "uuid-1"}, 9, nil
+		}
+		t.Fatalf("unexpected shard %d", shardID)
+		return nil, 0, nil
 	}
 	origState := getHAKeeperStateForZombieCheckFn
 	defer func() { getHAKeeperStateForZombieCheckFn = origState }()
@@ -2082,7 +2121,9 @@ func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
 	) (pb.CheckerState, error) {
 		assert.Equal(t, "uuid-1", sid)
 		assert.Equal(t, "10.0.0.100:32001", cfg.DiscoveryAddress)
-		return pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
+		return pb.CheckerState{LogState: pb.LogState{Stores: map[string]pb.LogStoreInfo{
+			"store-2": {ServiceAddress: "10.0.0.2:32001"},
+		}, Shards: map[uint64]pb.LogShardInfo{
 			hakeeper.DefaultHAKeeperShardID: {
 				ShardID:  hakeeper.DefaultHAKeeperShardID,
 				Epoch:    12,
@@ -2131,10 +2172,58 @@ func TestCheckZombieReplicas_DiscoveryOnlyUsesHAKeeperState(t *testing.T) {
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	assert.Equal(t, map[zombieKey]startupAbsence{
 		{shardID: hakeeper.DefaultHAKeeperShardID, replicaID: 7}: {epoch: 12},
-		{shardID: 3, replicaID: 17}:                              {epoch: 21},
 	}, zombies)
-	assert.False(t, gossipCalled,
-		"discovery-only mode must use HAKeeper state, not one proxy-selected gossip view")
+}
+
+func TestCheckZombieReplicas_PartialGossipWithoutQuorumKeepsReplica(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
+		return map[uint64]string{8: "10.0.0.2:32001"}, 1, true, nil
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	getCommittedShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, error) {
+		return nil, 0, context.DeadlineExceeded
+	}
+	l := &store{cfg: Config{
+		UUID:                 "uuid-1",
+		HAKeeperClientConfig: HAKeeperClientConfig{ServiceAddresses: []string{"10.0.0.1:32001", "10.0.0.2:32001"}},
+	}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 7}}
+	require.Empty(t, l.checkZombieReplicas(context.Background(), shards, nil, nil))
+}
+
+func TestCheckZombieReplicas_BlackholedPeerDefersWithinBudget(t *testing.T) {
+	defer leaktest.AfterTest(t)()
+	originalTimeout := zombieSelfCheckTimeout
+	t.Cleanup(func() { zombieSelfCheckTimeout = originalTimeout })
+	zombieSelfCheckTimeout = 200 * time.Millisecond
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
+		if address == "10.0.0.1:32001" {
+			return map[uint64]string{8: "10.0.0.2:32001"}, 1, true, nil
+		}
+		<-ctx.Done()
+		return nil, 0, false, ctx.Err()
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	getCommittedShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, error) {
+		return nil, 0, context.DeadlineExceeded
+	}
+	l := &store{cfg: Config{
+		UUID:                 "uuid-1",
+		HAKeeperClientConfig: HAKeeperClientConfig{ServiceAddresses: []string{"10.0.0.1:32001", "10.0.0.2:32001"}},
+	}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 7}}
+	started := time.Now()
+	require.Empty(t, l.checkZombieReplicas(context.Background(), shards, nil, nil))
+	require.Less(t, time.Since(started), time.Second)
 }
 
 func TestCheckZombieReplicas_DiscoveryFailurePreservesColdStart(t *testing.T) {
@@ -2172,22 +2261,24 @@ func TestCheckZombieReplicas_DiscoveryFailurePreservesColdStart(t *testing.T) {
 		"an unavailable discovery/HAKeeper path must not block local recovery")
 }
 
-func TestClassifyZombiesFromHAKeeperStateRequiresInitializedShard(t *testing.T) {
+func TestCheckZombieReplicas_DiscoveryOnlyWithoutPeerPreservesReplica(t *testing.T) {
+	origState := getHAKeeperStateForZombieCheckFn
+	t.Cleanup(func() { getHAKeeperStateForZombieCheckFn = origState })
+	getHAKeeperStateForZombieCheckFn = func(context.Context, string, HAKeeperClientConfig) (pb.CheckerState, error) {
+		return pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
+			3: {ShardID: 3, Epoch: 5, Replicas: map[uint64]string{9: "other"}},
+		}}}, nil
+	}
 	shards := []metadata.LogShard{
 		{
 			LogShardRecord: metadata.LogShardRecord{ShardID: 3},
 			ReplicaID:      7,
 		},
-		{
-			LogShardRecord: metadata.LogShardRecord{ShardID: 4},
-			ReplicaID:      8,
-		},
 	}
-	state := pb.CheckerState{LogState: pb.LogState{Shards: map[uint64]pb.LogShardInfo{
-		3: {ShardID: 3, Epoch: 0},
-	}}}
-	assert.Empty(t, classifyZombiesFromHAKeeperState(shards, state, nil, nil, ""),
-		"missing and epoch-zero shards are cold-start state, not authoritative absence")
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{DiscoveryAddress: "10.0.0.100:32001"}}}
+	l.runtime = runtime.DefaultRuntime()
+	assert.Empty(t, l.checkZombieReplicas(context.Background(), shards, nil, nil),
+		"an old heartbeat without a reachable shard peer cannot prove removal")
 }
 
 // TestCheckZombieReplicas_SkipsSelfAddress guards against the first pitfall
@@ -2196,13 +2287,17 @@ func TestClassifyZombiesFromHAKeeperStateRequiresInitializedShard(t *testing.T) 
 // before the RPC server is up, so probing self always fails. We must drop
 // self addresses before dialing.
 func TestCheckZombieReplicas_SkipsSelfAddress(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	var probed []string
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
 		probed = append(probed, address)
-		return map[uint64]string{8: "10.0.0.2:1"}, 1, true, nil
+		return map[uint64]string{8: "10.0.0.2:32001", 9: "10.0.0.3:32001"}, 1, true, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		return map[uint64]string{8: "store-2", 9: "store-3"}, 1, nil
 	}
 
 	l := &store{cfg: Config{
@@ -2222,18 +2317,15 @@ func TestCheckZombieReplicas_SkipsSelfAddress(t *testing.T) {
 	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	_, isZombie := zombies[zombieKey{shardID: 3, replicaID: 7}]
-	assert.True(t, isZombie, "peer's authoritative answer must still classify the replica as zombie")
+	assert.True(t, isZombie, "the committed membership excludes the old replica")
 	assert.Equal(t, []string{"10.0.0.2:32001"}, probed,
 		"self address must be filtered out before dialing")
 }
 
-// TestCheckZombieReplicas_FallsThroughAddresses guards against the second
-// pitfall: if some peers return transient "shard unknown" or RPC errors
-// (which is exactly what GetShardInfo used to return when the leader was
-// unknown -- the scenario that *produces* zombies in #24203), we still need
-// to reach every reachable peer before classifying. The legacy implementation
-// probed only one address.
+// An unanswered seed must not prevent a later peer from supplying a committed
+// membership read.
 func TestCheckZombieReplicas_FallsThroughAddresses(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	var probed []string
 	orig := getShardMembershipFn
@@ -2246,10 +2338,16 @@ func TestCheckZombieReplicas_FallsThroughAddresses(t *testing.T) {
 		case "10.0.0.2:32001":
 			return nil, 1, false, nil // peer doesn't know the shard
 		case "10.0.0.3:32001":
-			return map[uint64]string{8: "10.0.0.3:1"}, 1, true, nil // authoritative absent
+			return map[uint64]string{8: "10.0.0.3:32001"}, 1, true, nil // absent in this view
 		}
 		t.Fatalf("unexpected address %q", address)
 		return nil, 1, false, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		if address == "10.0.0.3:32001" {
+			return map[uint64]string{8: "store-3"}, 1, nil
+		}
+		return nil, 0, context.DeadlineExceeded
 	}
 
 	l := &store{cfg: Config{
@@ -2267,24 +2365,58 @@ func TestCheckZombieReplicas_FallsThroughAddresses(t *testing.T) {
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	_, isZombie := zombies[zombieKey{shardID: 3, replicaID: 7}]
 	assert.True(t, isZombie,
-		"the single authoritative peer confirms absence, so the replica is a zombie")
+		"the later peer supplies a quorum-backed absence")
 	assert.Equal(t, []string{"10.0.0.1:32001", "10.0.0.2:32001", "10.0.0.3:32001"}, probed,
-		"every address must be probed; the check does not short-circuit on a single answer")
+		"probe every seed until one committed answer succeeds")
 }
 
-// TestCheckZombieReplicas_ProbesAllAddresses protects the new unanimous-absence
-// rule: a single authoritative reply cannot be the deciding vote, so the
-// probe loop must query every reachable peer even after one of them has
-// already answered. This guards against gossip skew where an early peer has
-// not yet learned of a recent ADD/REMOVE.
-func TestCheckZombieReplicas_ProbesAllAddresses(t *testing.T) {
+func TestCheckZombieReplicas_SeedDiscoversVoterServiceAddress(t *testing.T) {
+	const seed = "10.0.0.1:32001"
+	const voter = "10.0.0.8:32001"
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = getShardMembership
+	originalQuery := queryShardInfoRawFn
+	t.Cleanup(func() { queryShardInfoRawFn = originalQuery })
+	queryShardInfoRawFn = func(_ context.Context, _, address string, shardID uint64, _, _ bool) (pb.ShardInfoQueryResult, bool, error) {
+		assert.Equal(t, uint64(3), shardID)
+		assert.Contains(t, []string{seed, voter}, address)
+		return pb.ShardInfoQueryResult{ShardID: shardID, Epoch: 5, Replicas: map[uint64]pb.ReplicaInfo{
+			8: {UUID: "store-8", ServiceAddress: voter},
+		}}, true, nil
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	var probed []string
+	getCommittedShardMembershipFn = func(_ context.Context, _, address string, _ uint64) (map[uint64]string, uint64, error) {
+		probed = append(probed, address)
+		if address == seed {
+			return nil, 0, dragonboat.ErrShardNotFound
+		}
+		assert.Equal(t, voter, address, "the voter UUID is not a dialable address")
+		return map[uint64]string{8: "store-8"}, 5, nil
+	}
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{ServiceAddresses: []string{seed}}}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 7}}
+	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
+	assert.Contains(t, zombies, zombieKey{shardID: 3, replicaID: 7})
+	assert.Equal(t, []string{seed, voter}, probed)
+}
+
+// A quorum-backed answer is sufficient; later gossip views cannot improve it.
+func TestCheckZombieReplicas_StopsAfterCommittedAnswer(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	var probed []string
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
 		probed = append(probed, address)
-		return map[uint64]string{7: "10.0.0.1:1"}, 1, true, nil
+		return map[uint64]string{8: "10.0.0.1:32001", 9: "10.0.0.2:32001"}, 1, true, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		return map[uint64]string{8: "store-1", 9: "store-2"}, 1, nil
 	}
 
 	l := &store{cfg: Config{
@@ -2300,32 +2432,31 @@ func TestCheckZombieReplicas_ProbesAllAddresses(t *testing.T) {
 		ReplicaID:      7,
 	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
-	assert.Empty(t, zombies)
-	assert.Equal(t, []string{"10.0.0.1:32001", "10.0.0.2:32001", "10.0.0.3:32001"}, probed,
-		"every address must be probed even after an authoritative answer, so the "+
-			"unanimous-absence rule is provable")
+	assert.Contains(t, zombies, zombieKey{shardID: 3, replicaID: 7})
+	assert.Equal(t, []string{"10.0.0.1:32001"}, probed)
 }
 
-// TestCheckZombieReplicas_DisagreeingPeersKeepReplica is the core safety
-// property against gossip skew: if even one reachable peer still lists the
-// replica as a member, we defer to that peer and treat the replica as
-// legitimate. This prevents classifying a freshly-added replica as a zombie
-// just because another peer's gossip registry has not yet observed the ADD.
-func TestCheckZombieReplicas_DisagreeingPeersKeepReplica(t *testing.T) {
+// A stale gossip view that omits a recently added voter cannot override the
+// membership committed by Raft.
+func TestCheckZombieReplicas_StaleGossipCannotOverrideCommittedMember(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
 		switch address {
 		case "10.0.0.1:32001":
-			// This peer has observed the ADD and lists replica 7.
-			return map[uint64]string{7: "10.0.0.7:1", 8: "10.0.0.8:1"}, 1, true, nil
-		case "10.0.0.2:32001":
 			// This peer has not yet observed the ADD; replica 7 is absent.
-			return map[uint64]string{8: "10.0.0.8:1"}, 1, true, nil
+			return map[uint64]string{8: "10.0.0.2:32001"}, 1, true, nil
+		case "10.0.0.2:32001":
+			// This peer has observed the ADD and lists replica 7.
+			return map[uint64]string{7: "10.0.0.1:32001", 8: "10.0.0.2:32001"}, 1, true, nil
 		}
 		t.Fatalf("unexpected address %q", address)
 		return nil, 1, false, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		return map[uint64]string{7: "store-1", 8: "store-2"}, 1, nil
 	}
 
 	l := &store{cfg: Config{
@@ -2341,15 +2472,12 @@ func TestCheckZombieReplicas_DisagreeingPeersKeepReplica(t *testing.T) {
 		ReplicaID:      7,
 	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
-	assert.Empty(t, zombies,
-		"at least one peer still lists the replica, so it must not be classified as a zombie")
+	assert.Empty(t, zombies, "committed membership retains the voter")
 }
 
-// TestCheckZombieReplicas_UnanimousAbsenceClassifies covers the complementary
-// side of the unanimity rule: when every reachable authoritative peer agrees
-// the replica is not a member, we classify as zombie — which is the behavior
-// the fix exists to produce for the #24203 scenario.
-func TestCheckZombieReplicas_UnanimousAbsenceClassifies(t *testing.T) {
+// The committed membership excludes an old voter after a successful REMOVE.
+func TestCheckZombieReplicas_CommittedAbsenceClassifies(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
@@ -2371,20 +2499,14 @@ func TestCheckZombieReplicas_UnanimousAbsenceClassifies(t *testing.T) {
 	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	_, isZombie := zombies[zombieKey{shardID: 3, replicaID: 7}]
-	assert.True(t, isZombie,
-		"all reachable peers agree the replica is absent -> must be classified as zombie")
+	assert.True(t, isZombie, "the quorum-backed membership excludes the replica")
 }
 
-// TestCheckZombieReplicas_NonVotingIsNotChecked protects against a gossip
-// asymmetry: dragonboat's ShardView.Nodes is sourced from Membership.Addresses
-// and does not include NonVotings/Witnesses, so the membership map returned
-// by getShardMembership never lists non-voting replicas. Running the absence
-// rule on a non-voting entry would always classify it as a zombie and
-// permanently skip its startup. Non-voting replicas must therefore be
-// excluded from the check entirely; they cannot cause the cascading quorum
-// failure this self-check exists to prevent, and HAKeeper's checkZombie path
-// still cleans up non-voting zombies if they do occur.
+// A lone non-voter does not compete for this store's shard slot, so startup
+// can preserve it without querying membership. Competing local records are
+// checked using the quorum-backed reply, which includes both voting roles.
 func TestCheckZombieReplicas_NonVotingIsNotChecked(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	called := false
 	orig := getShardMembershipFn
@@ -2413,15 +2535,55 @@ func TestCheckZombieReplicas_NonVotingIsNotChecked(t *testing.T) {
 		"non-voting replicas must be skipped before any membership RPC is issued")
 }
 
-func TestCheckZombieReplicas_StopsWhenStartupBudgetExpires(t *testing.T) {
+func TestCheckZombieReplicas_CompetingLiveNonVoter(t *testing.T) {
+	originalGossip := getShardMembershipFn
+	t.Cleanup(func() { getShardMembershipFn = originalGossip })
+	getShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, bool, error) {
+		return map[uint64]string{2: "10.0.0.2:32001"}, 5, true, nil
+	}
+	originalCommitted := getCommittedShardMembershipFn
+	t.Cleanup(func() { getCommittedShardMembershipFn = originalCommitted })
+	getCommittedShardMembershipFn = func(context.Context, string, string, uint64) (map[uint64]string, uint64, error) {
+		// Replica 3 is an obsolete voter; replica 4 is the current non-voter.
+		return map[uint64]string{2: "other", 4: "local"}, 5, nil
+	}
+	l := &store{cfg: Config{HAKeeperClientConfig: HAKeeperClientConfig{
+		ServiceAddresses: []string{"10.0.0.2:32001"},
+	}}}
+	l.runtime = runtime.DefaultRuntime()
+	shards := []metadata.LogShard{
+		{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 3},
+		{LogShardRecord: metadata.LogShardRecord{ShardID: 3}, ReplicaID: 4, NonVoting: true},
+	}
+	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
+	assert.Contains(t, zombies, zombieKey{shardID: 3, replicaID: 3})
+	assert.NotContains(t, zombies, zombieKey{shardID: 3, replicaID: 4})
+}
+
+func TestCheckZombieReplicas_ProbesLaterPeerAfterTimeoutError(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	var probed []string
+	var firstDeadline time.Time
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
 		probed = append(probed, address)
-		<-ctx.Done()
-		return nil, 1, false, ctx.Err()
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		if address == "10.0.0.1:32001" {
+			firstDeadline = deadline
+			return nil, 0, false, context.DeadlineExceeded
+		}
+		require.True(t, deadline.After(firstDeadline),
+			"the next peer receives the remaining gossip budget")
+		return map[uint64]string{7: "uuid-1"}, 1, true, nil
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		if address == "10.0.0.1:32001" {
+			return nil, 0, context.DeadlineExceeded
+		}
+		return map[uint64]string{7: "uuid-1"}, 1, nil
 	}
 
 	l := &store{cfg: Config{
@@ -2434,25 +2596,20 @@ func TestCheckZombieReplicas_StopsWhenStartupBudgetExpires(t *testing.T) {
 
 	origTimeout := zombieSelfCheckTimeout
 	defer func() { zombieSelfCheckTimeout = origTimeout }()
-	zombieSelfCheckTimeout = 10 * time.Millisecond
+	zombieSelfCheckTimeout = 2 * time.Second
 
-	shards := []metadata.LogShard{
-		{
-			LogShardRecord: metadata.LogShardRecord{ShardID: 3},
-			ReplicaID:      7,
-		},
-		{
-			LogShardRecord: metadata.LogShardRecord{ShardID: 4},
-			ReplicaID:      8,
-		},
-	}
+	shards := []metadata.LogShard{{
+		LogShardRecord: metadata.LogShardRecord{ShardID: 3},
+		ReplicaID:      7,
+	}}
 	zombies := l.checkZombieReplicas(context.Background(), shards, nil, nil)
 	assert.Empty(t, zombies)
-	assert.Equal(t, []string{"10.0.0.1:32001"}, probed,
-		"the self-check must stop when the startup budget expires")
+	assert.Equal(t, []string{"10.0.0.1:32001", "10.0.0.2:32001"}, probed,
+		"per-peer deadlines must leave time to probe the next address before the startup budget expires")
 }
 
 func TestCheckZombieReplicas_StopsWhenParentContextCanceled(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2464,6 +2621,9 @@ func TestCheckZombieReplicas_StopsWhenParentContextCanceled(t *testing.T) {
 		probed = append(probed, address)
 		cancel()
 		return nil, 1, false, ctx.Err()
+	}
+	getCommittedShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, error) {
+		return nil, 0, ctx.Err()
 	}
 
 	l := &store{cfg: Config{
@@ -2485,6 +2645,7 @@ func TestCheckZombieReplicas_StopsWhenParentContextCanceled(t *testing.T) {
 }
 
 func TestStartReplicas_SkipsZombie(t *testing.T) {
+	stubCommittedMembershipFromGossip(t)
 	defer leaktest.AfterTest(t)()
 	cfg := getStoreTestConfig()
 	defer vfs.ReportLeakedFD(cfg.FS, t)
@@ -2507,11 +2668,11 @@ func TestStartReplicas_SkipsZombie(t *testing.T) {
 	store.addMetadata(1, 2, false)
 	store.addMetadata(1, 99, false)
 
-	// Stub getShardMembership: shard 1 membership contains only replica 2.
+	// Stub two distinct members that agree replica 99 is absent.
 	orig := getShardMembershipFn
 	defer func() { getShardMembershipFn = orig }()
 	getShardMembershipFn = func(ctx context.Context, sid, address string, shardID uint64) (map[uint64]string, uint64, bool, error) {
-		return map[uint64]string{2: "127.0.0.1:1"}, 1, true, nil
+		return map[uint64]string{2: "127.0.0.1:1", 3: "127.0.0.1:2"}, 1, true, nil
 	}
 
 	// Configure a service address so checkZombieReplicas actually queries.
