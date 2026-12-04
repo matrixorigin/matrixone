@@ -17,10 +17,11 @@
 package cuvs
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type commonInfo struct {

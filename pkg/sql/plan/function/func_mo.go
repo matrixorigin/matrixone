@@ -1205,7 +1205,10 @@ func buildEnumValueIndex(enumValues string) *enumValueIndex {
 		return nil
 	}
 
-	values := strings.Split(enumValues, ",")
+	return newEnumValueIndex(strings.Split(enumValues, ","))
+}
+
+func newEnumValueIndex(values []string) *enumValueIndex {
 	if len(values) > types.MaxEnumLen {
 		return nil
 	}

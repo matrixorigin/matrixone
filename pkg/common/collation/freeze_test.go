@@ -20,11 +20,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type freezeOracle struct {

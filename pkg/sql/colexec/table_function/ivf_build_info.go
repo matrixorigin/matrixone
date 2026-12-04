@@ -15,7 +15,6 @@
 package table_function
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -24,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
 	"github.com/matrixorigin/matrixone/pkg/indexstats/sqlreader"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/diagnostic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"

@@ -304,3 +304,25 @@ func TestEnumAssignmentParsing(t *testing.T) {
 		require.False(t, truncated)
 	}
 }
+
+func TestDecodeEnumMembers(t *testing.T) {
+	// Neither commas nor multibyte UTF-8 inside a framed label are separators.
+	for _, tc := range []struct {
+		payload  string
+		encoding uint32
+		want     EnumMembers
+	}{
+		{"3#3:a,b3:中0:", EnumEncodingFramed, EnumMembers{"a,b", "中", ""}},
+		{"1#1:a,b", EnumEncodingLegacy, EnumMembers{"1#1:a", "b"}},
+	} {
+		members, err := DecodeEnumMembers(tc.payload, tc.encoding)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, members)
+	}
+	for _, payload := range []string{"0#", "65536#", "2#0:", "1#01:a", "1#x:a", "1#4294967296:", "1#2:a", "1#1:ab"} {
+		_, err := DecodeEnumMembers(payload, EnumEncodingFramed)
+		require.Error(t, err, payload)
+	}
+	_, err := DecodeEnumMembers("a", 2)
+	require.Error(t, err)
+}

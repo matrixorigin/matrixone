@@ -57,6 +57,13 @@ select * from t2 where a in (1,2,3) and a is null;
 -- @separator:table
 explain select * from t2 where a in (1,2,3) and a is null;
 
+-- Contradictory IN lists are UNKNOWN for NULL, which remains observable
+-- under IS NULL and NOT, with or without an unrelated outer point domain.
+select b from t2 where (a in (1,2) and a in (3,4)) is null order by b;
+select b from t2 where b in (1,3) and (a in (1,2) and a in (3,4)) is null order by b;
+select b from t2 where not (a in (1,2) and a in (3,4)) order by b;
+select b from t2 where b in (1,3) and not (a in (1,2) and a in (3,4)) order by b;
+
 -- Bare <> inside OR branch is rewritten through the outer IN domain.
 select a from t1 where a in (1,2,3,4) and (a <> 2 or a = 99) order by a;
 -- @separator:table
