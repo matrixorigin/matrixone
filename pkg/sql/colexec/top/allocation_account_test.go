@@ -17,6 +17,7 @@ package top
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"math"
 	"testing"
 
@@ -286,6 +287,213 @@ func TestAccountedTopLargeLimitRejectsUnavailableRecoveryCapacity(t *testing.T) 
 	require.True(t, mpool.IsRetryableAllocationCapacity(err), err)
 	require.Zero(t, state.generation.SpillFDUsed())
 	require.Zero(t, state.generation.SpillDiskUsed())
+}
+
+func TestAccountedTopMigrationWithinBatchRespectsSpillBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		headroom int
+		wantErr  bool
+	}{
+		{name: "resident to spill", headroom: 32 << 10},
+		{name: "direct spill", headroom: 64 << 10},
+		{name: "spill budget exhausted during suffix", headroom: -(512 << 10), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const rows = 8192
+			proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+			op := newAccountedTop(topSpillThreshold + 1)
+			state := installTopTestAllocation(t, op, proc, 24<<20)
+			var runErr error
+			t.Cleanup(func() {
+				op.Free(proc, runErr != nil, runErr)
+				finalizeTopTestAllocation(t, op, state)
+				proc.Free()
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+			memory, err := state.generation.ReserveTransientMemory(10 << 20)
+			require.NoError(t, err)
+			t.Cleanup(func() { memory.Release() })
+			child := colexec.NewMockOperator()
+			t.Cleanup(func() { child.Free(proc, false, nil) })
+			input := batch.NewWithSize(2)
+			child.WithBatchs([]*batch.Batch{input})
+			input.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+			input.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+			payload := bytes.Repeat([]byte("x"), 512)
+			for i := range rows {
+				require.NoError(t, vector.AppendFixed(input.Vecs[0], int64(i), false, proc.Mp()))
+				binary.LittleEndian.PutUint64(payload, uint64(i))
+				value := payload
+				if i%89 == 0 {
+					value = []byte("inline")
+				}
+				require.NoError(t, vector.AppendBytes(input.Vecs[1], value, i%97 == 0, proc.Mp()))
+			}
+			input.SetRowCount(rows)
+			serialized, err := input.MarshalBinarySize()
+			require.NoError(t, err)
+			availableDisk := uint64(serialized + tc.headroom)
+			disk, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - availableDisk)
+			require.NoError(t, err)
+			t.Cleanup(func() { disk.Release() })
+			op.AppendChild(child)
+			require.NoError(t, op.Prepare(proc))
+			var got int
+			for {
+				result, err := vm.Exec(op, proc)
+				runErr = err
+				if tc.wantErr && err != nil {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrOOM), err)
+					require.Contains(t, err.Error(), "top spill disk budget exceeded")
+					require.Positive(t, op.ctr.spillOffset, "retained rows were written before the suffix failed")
+					require.True(t, input.Vecs[1].IsNull(0))
+					require.Equal(t, uint64(rows-1), binary.LittleEndian.Uint64(input.Vecs[1].GetBytesAt(rows-1)))
+					return
+				}
+				require.NoError(t, err)
+				if result.Batch == nil || result.Status == vm.ExecStop {
+					break
+				}
+				for row, key := range vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]) {
+					require.Equal(t, int64(got), key)
+					value := result.Batch.Vecs[1]
+					require.Equal(t, got%97 == 0, value.IsNull(uint64(row)))
+					if got%97 != 0 {
+						payload := value.GetBytesAt(row)
+						if got%89 == 0 {
+							require.Equal(t, "inline", string(payload))
+						} else {
+							require.Len(t, payload, 512)
+							require.Equal(t, uint64(got), binary.LittleEndian.Uint64(payload))
+						}
+					}
+					got++
+				}
+			}
+			require.False(t, tc.wantErr, "insufficient spill space must be reported")
+			require.Equal(t, rows, got)
+			require.True(t, op.ctr.spilling)
+			require.LessOrEqual(t, op.OpAnalyzer.GetOpStats().SpillSize, int64(serialized+4096))
+			require.Equal(t, int64(rows), op.OpAnalyzer.GetOpStats().SpillRows)
+		})
+	}
+}
+
+func TestAccountedTopMigrationSpillsOnlyLiveWinners(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	op := newAccountedTop(1)
+	op.ctr.residentByteLimit = 1 << 20
+	state := installTopTestAllocation(t, op, proc, 64<<20)
+	var runErr error
+	t.Cleanup(func() {
+		op.Free(proc, runErr != nil, runErr)
+		finalizeTopTestAllocation(t, op, state)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	child := colexec.NewMockOperator()
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	first := batch.NewWithSize(2)
+	child.WithBatchs([]*batch.Batch{first})
+	first.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	first.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	priorPayload := bytes.Repeat([]byte("a"), 64<<10)
+	for _, key := range []int64{100, 101, 99, 98, 97, 96, 95, 94} {
+		require.NoError(t, vector.AppendFixed(first.Vecs[0], key, false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(first.Vecs[1], priorPayload, false, proc.Mp()))
+	}
+	first.SetRowCount(8)
+	winner := bytes.Repeat([]byte("b"), 768<<10)
+	last := batch.NewWithSize(2)
+	child.WithBatchs([]*batch.Batch{last})
+	last.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	last.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	require.NoError(t, vector.AppendFixed(last.Vecs[0], int64(1), false, proc.Mp()))
+	require.NoError(t, vector.AppendBytes(last.Vecs[1], winner, false, proc.Mp()))
+	last.SetRowCount(1)
+	serialized, err := last.MarshalBinarySize()
+	require.NoError(t, err)
+	availableDisk := uint64(serialized + (128 << 10))
+	disk, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - availableDisk)
+	require.NoError(t, err)
+	t.Cleanup(func() { disk.Release() })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	result, err := vm.Exec(op, proc)
+	runErr = err
+	require.NoError(t, err)
+	require.NotNil(t, result.Batch)
+	require.Equal(t, []int64{1}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+	require.Equal(t, winner, result.Batch.Vecs[1].GetBytesAt(0))
+	require.True(t, op.ctr.spilling)
+	require.LessOrEqual(t, op.OpAnalyzer.GetOpStats().SpillSize, int64(serialized+(64<<10)+4096))
+	require.Equal(t, int64(2), op.OpAnalyzer.GetOpStats().SpillRows)
+}
+
+func TestAccountedTopSpillSkipsLosingPrefix(t *testing.T) {
+	const limit = topSpillThreshold + 1
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	op := newAccountedTop(limit)
+	state := installTopTestAllocation(t, op, proc, 64<<20)
+	var runErr error
+	t.Cleanup(func() {
+		op.Free(proc, runErr != nil, runErr)
+		finalizeTopTestAllocation(t, op, state)
+		proc.Free()
+		require.Zero(t, proc.Mp().CurrNB())
+	})
+	child := colexec.NewMockOperator()
+	t.Cleanup(func() { child.Free(proc, false, nil) })
+	first := batch.NewWithSize(2)
+	child.WithBatchs([]*batch.Batch{first})
+	first.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	first.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	payload := bytes.Repeat([]byte("x"), 64)
+	for i := range int(limit) {
+		require.NoError(t, vector.AppendFixed(first.Vecs[0], int64(100+i), false, proc.Mp()))
+		require.NoError(t, vector.AppendBytes(first.Vecs[1], payload, false, proc.Mp()))
+	}
+	first.SetRowCount(int(limit))
+	serialized, err := first.MarshalBinarySize()
+	require.NoError(t, err)
+	second := batch.NewWithSize(2)
+	child.WithBatchs([]*batch.Batch{second})
+	second.Vecs[0] = vector.NewVec(types.T_int64.ToType(), proc.Mp())
+	second.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	loserPayload := bytes.Repeat([]byte("z"), 256<<10)
+	for _, key := range []int64{20000, 20001, 20002, 20003, 1, 2} {
+		require.NoError(t, vector.AppendFixed(second.Vecs[0], key, false, proc.Mp()))
+		value := loserPayload
+		if key < 100 {
+			value = []byte("winner")
+		}
+		require.NoError(t, vector.AppendBytes(second.Vecs[1], value, false, proc.Mp()))
+	}
+	second.SetRowCount(6)
+	availableDisk := uint64(serialized + (128 << 10))
+	disk, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap() - availableDisk)
+	require.NoError(t, err)
+	t.Cleanup(func() { disk.Release() })
+	op.AppendChild(child)
+	require.NoError(t, op.Prepare(proc))
+	var got []int64
+	for {
+		result, err := vm.Exec(op, proc)
+		runErr = err
+		require.NoError(t, err)
+		if result.Batch == nil || result.Status == vm.ExecStop {
+			break
+		}
+		got = append(got, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0])...)
+	}
+	require.Len(t, got, int(limit))
+	require.Equal(t, []int64{1, 2}, got[:2])
+	for i, key := range got[2:] {
+		require.Equal(t, int64(100+i), key)
+	}
+	require.Equal(t, int64(limit+2), op.OpAnalyzer.GetOpStats().SpillRows)
+	require.LessOrEqual(t, op.OpAnalyzer.GetOpStats().SpillSize, int64(serialized+4096))
 }
 
 func TestAccountedTopWideRowFitsMemoryWithoutSpill(t *testing.T) {
@@ -833,6 +1041,7 @@ func TestAccountedTopCorruptSpillFailsClosed(t *testing.T) {
 	src := newInt64TopBatch(t, proc, []int64{1})
 	record, err := op.ctr.spillBatch(
 		src,
+		0,
 		proc,
 		process.NewAnalyzer(0, false, false, "top-corrupt-spill"),
 	)

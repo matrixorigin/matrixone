@@ -660,7 +660,7 @@ func (ctr *container) startResidentSpill(proc *process.Process, analyzer process
 	}
 	rows := ctr.bat.RowCount()
 	if rows > 0 {
-		record, err := ctr.spillBatch(ctr.bat, proc, analyzer)
+		record, err := ctr.spillBatch(ctr.bat, 0, proc, analyzer)
 		if err != nil {
 			return err
 		}
@@ -942,6 +942,7 @@ func (ctr *container) flushSpillWriter() error {
 
 func (ctr *container) spillBatch(
 	bat *batch.Batch,
+	start int,
 	proc *process.Process,
 	analyzer process.Analyzer,
 ) (spillRecordRef, error) {
@@ -962,7 +963,21 @@ func (ctr *container) spillBatch(
 	origBat.Recursive = bat.Recursive
 	origBat.ShuffleIDX = bat.ShuffleIDX
 	origBat.SetRowCount(bat.RowCount())
-	payloadSize, err := origBat.MarshalBinarySize()
+	writeBat := &origBat
+	if start != 0 || bat == ctr.bat {
+		// Retained winners may have dead payloads; an input suffix must not
+		// write the prefix that was already transferred. The window is only
+		// borrowed for this synchronous write.
+		window, err := origBat.Window(start, origBat.RowCount())
+		if err != nil {
+			return spillRecordRef{}, err
+		}
+		defer window.FreeWindow()
+		window.Recursive = origBat.Recursive
+		window.ShuffleIDX = origBat.ShuffleIDX
+		writeBat = window
+	}
+	payloadSize, err := writeBat.MarshalBinarySize()
 	if err != nil {
 		return spillRecordRef{}, err
 	}
@@ -977,7 +992,7 @@ func (ctr *container) spillBatch(
 		return spillRecordRef{}, err
 	}
 	offset := ctr.spillOffset
-	if err = origBat.MarshalBinaryTo(ctr.spillWriter); err != nil {
+	if err = writeBat.MarshalBinaryTo(ctr.spillWriter); err != nil {
 		return spillRecordRef{}, err
 	}
 	ctr.spillOffset += int64(payloadSize)
@@ -986,7 +1001,7 @@ func (ctr *container) spillBatch(
 	}
 	if analyzer != nil {
 		analyzer.Spill(int64(payloadSize))
-		analyzer.SpillRows(int64(bat.RowCount()))
+		analyzer.SpillRows(int64(writeBat.RowCount()))
 	}
 	return spillRecordRef{offset: offset, size: int64(payloadSize)}, nil
 }
@@ -994,6 +1009,7 @@ func (ctr *container) spillBatch(
 func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, start int, proc *process.Process, analyzer process.Analyzer) error {
 	// A complete loser batch must not create a spill file or consume disk.
 	var record spillRecordRef
+	recordStart := start
 	retainedMP, err := ctr.retainedMP(proc)
 	if err != nil {
 		return err
@@ -1003,7 +1019,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 	processCount := colexec.TopRowsToFill(limit, len(ctr.sels), rowCount-start)
 
 	if processCount > 0 {
-		record, err = ctr.spillBatch(bat, proc, analyzer)
+		record, err = ctr.spillBatch(bat, start, proc, analyzer)
 		if err != nil {
 			return err
 		}
@@ -1053,7 +1069,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 			ctr.rowRefs[position] = rowRef{
 				offset:      record.offset,
 				size:        record.size,
-				rowIdx:      int64(start + i),
+				rowIdx:      int64(i),
 				outputBytes: outputBytes,
 			}
 		}
@@ -1073,7 +1089,9 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 		rowIdx := int64(i)
 		if ctr.compareInput(rowIdx, ctr.sels[0]) < 0 {
 			if record.size == 0 {
-				record, err = ctr.spillBatch(bat, proc, analyzer)
+				// Nothing before the first replacement needs a disk reference.
+				recordStart = i
+				record, err = ctr.spillBatch(bat, recordStart, proc, analyzer)
 				if err != nil {
 					return err
 				}
@@ -1090,7 +1108,7 @@ func (ctr *container) processBatchSpillFrom(limit uint64, bat *batch.Batch, star
 			ctr.rowRefs[ctr.sels[0]] = rowRef{
 				offset:      record.offset,
 				size:        record.size,
-				rowIdx:      int64(i),
+				rowIdx:      int64(i - recordStart),
 				outputBytes: outputBytes,
 			}
 			heap.Fix(ctr, 0)
