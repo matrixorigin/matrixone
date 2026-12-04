@@ -1,13 +1,16 @@
 """Run only the Shanghai S3 fixture and report verified, non-secret outcomes."""
 
 import csv
+import ctypes
 import io
 import json
 import os
 import signal
+import selectors
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -69,7 +72,7 @@ def live_environment(source):
     return env
 
 
-def collect_results(lines):
+def collect_results(lines, emit=True):
     outcomes = {name: [] for name in CASES}
     started = set()
     package = []
@@ -85,12 +88,14 @@ def collect_results(lines):
         name, action = record.get("Test"), record.get("Action")
         if action == "run" and name in CASES:
             started.add(name)
-            print(f"[RUN]  {name} — {CASES[name]}", flush=True)
+            if emit:
+                print(f"[RUN]  {name} — {CASES[name]}", flush=True)
         if action in STATUS:
             if name in CASES:
                 elapsed = format_elapsed(record.get("Elapsed"))
                 outcomes[name].append((action, elapsed))
-                print(f"[{STATUS[action]}] {name} ({elapsed})", flush=True)
+                if emit:
+                    print(f"[{STATUS[action]}] {name} ({elapsed})", flush=True)
             elif not name:
                 package.append(action)
         if action == "run" and name and not any(
@@ -148,22 +153,158 @@ def report(outcomes, started, signals, ok):
             output.write("case_results=" + json.dumps(case_results, separators=(",", ":")) + "\n")
 
 
-def run_live_test(cmd, package_path, env):
-    # Give the driver time after a Go global timeout to run an independent
-    # cleanup process. Kill the entire test2json process group if it stalls.
-    process = subprocess.Popen(
-        cmd, cwd=package_path, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True,
-    )
-    timed_out = False
+def enable_child_reaping():
+    # Linux post-commit runner: adopt test2json's descendants if its parent
+    # exits first, so the driver can reap every process in the test group.
+    if sys.platform != "linux":
+        return
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        raise RuntimeError("cannot enable bounded S3 test process reaping")
+
+
+def group_alive(pgid):
     try:
-        output, _ = process.communicate(timeout=330)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-        output, _ = process.communicate()
-    return process.returncode, output, timed_out
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # cannot prove absence; withhold prefix cleanup
+    return True
+
+
+def reap_adopted(pgid):
+    while True:
+        try:
+            pid, _ = os.waitpid(-pgid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def wait_for_group_exit(process, pgid, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        # Popen owns its direct child. Reap only adopted grandchildren after
+        # it has collected that child's status.
+        process.poll()
+        if process.returncode is not None and sys.platform == "linux":
+            reap_adopted(pgid)
+        if not group_alive(pgid):
+            return process.returncode is not None
+        time.sleep(0.05)
+    return False
+
+
+def stop_and_reap_group(process):
+    pgid = process.pid  # start_new_session=True gives this child its own group.
+    if wait_for_group_exit(process, pgid, 0.2):
+        return True
+    for sig, seconds in ((signal.SIGTERM, 3), (signal.SIGKILL, 8)):
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            return False
+        if wait_for_group_exit(process, pgid, seconds):
+            return True
+    return False
+
+
+def show_safe_progress(line):
+    # Only render allowlisted case names and numeric durations. The JSON
+    # Output field can contain endpoint or credentials and is never printed.
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(record, dict) or record.get("Package") != PACKAGE:
+        return
+    name, action = record.get("Test"), record.get("Action")
+    if name not in CASES:
+        return
+    if action == "run":
+        print(f"[RUN]  {name} — {CASES[name]}", flush=True)
+    elif action in STATUS:
+        print(f"[{STATUS[action]}] {name} ({format_elapsed(record.get('Elapsed'))})", flush=True)
+
+
+def run_live_test(cmd, package_path, env, runtime_limit=330):
+    enable_child_reaping()
+    process = None
+    selector = None
+    chunks = []
+    pending = b""
+    total = 0
+    timed_out = False
+    output_limit = False
+    interrupted = False
+    stopped = False
+    old_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+    def interrupt_test(_signum, _frame):
+        raise KeyboardInterrupt
+
+    for sig in old_handlers:
+        signal.signal(sig, interrupt_test)
+    try:
+        process = subprocess.Popen(
+            cmd, cwd=package_path, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + runtime_limit
+        parent_exit_at = None
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            if process.poll() is not None and parent_exit_at is None:
+                parent_exit_at = now
+            if parent_exit_at is not None and now - parent_exit_at >= 5:
+                timed_out = True  # a descendant is holding the stdout pipe
+                break
+            ready = selector.select(min(0.2, deadline - now))
+            if not ready:
+                continue
+            data = os.read(process.stdout.fileno(), 65536)
+            if not data:
+                break
+            total += len(data)
+            if total > 16 * 1024 * 1024:
+                output_limit = True
+                break
+            chunks.append(data)
+            pending += data
+            while b"\n" in pending:
+                line, pending = pending.split(b"\n", 1)
+                show_safe_progress(line.decode("utf-8", errors="replace"))
+    except (KeyboardInterrupt, OSError):
+        interrupted = True
+    finally:
+        # A second cancellation cannot interrupt process teardown. The entire
+        # group must be gone before exact-prefix cleanup is allowed to start.
+        for sig in old_handlers:
+            signal.signal(sig, signal.SIG_IGN)
+        try:
+            if selector is not None:
+                selector.close()
+            if process is not None:
+                stopped = stop_and_reap_group(process)
+                process.stdout.close()
+            else:
+                stopped = True  # no process started, so no writer exists
+        finally:
+            for sig, handler in old_handlers.items():
+                signal.signal(sig, handler)
+    if pending:
+        show_safe_progress(pending.decode("utf-8", errors="replace"))
+    return (process.returncode if process and process.returncode is not None else 1,
+            b"".join(chunks).decode("utf-8", errors="replace"),
+            timed_out, stopped, output_limit, interrupted)
 
 
 def clean_run_prefix(binary, package_path, env):
@@ -198,20 +339,24 @@ def main(binary):
         "-test.v=test2json", "-test.short=true", "-test.count=1",
         "-test.paniconexit0=true", "-test.timeout=5m", "-test.run", TEST_FILTER,
     ]
-    status, output, timed_out = 1, "", False
-    try:
-        status, output, timed_out = run_live_test(cmd, package_path, env)
-    finally:
-        # t.Cleanup is skipped when the original Go process times out. This
-        # second process deletes only this run/attempt prefix and verifies it
-        # is empty, even when the functional test exited nonzero.
-        cleanup_ok = clean_run_prefix(binary, package_path, env)
-    outcomes, started, package, unexpected, signals = collect_results(io.StringIO(output))
+    status, output, timed_out, stopped, output_limit, interrupted = run_live_test(cmd, package_path, env)
+    # A live test descendant could still be writing objects. Never race it
+    # with prefix deletion; fail closed if group termination was not proven.
+    cleanup_ok = clean_run_prefix(binary, package_path, env) if stopped else False
+    if not stopped:
+        print("[FAIL] live S3 test group did not stop; prefix cleanup withheld", flush=True)
+    outcomes, started, package, unexpected, signals = collect_results(io.StringIO(output), emit=False)
     if timed_out:
         signals.add("test_timeout")
+    if output_limit:
+        signals.add("output_limit")
+    if interrupted:
+        signals.add("driver_interrupted")
+    if not stopped:
+        signals.add("test_group_alive")
     if not cleanup_ok:
         signals.add("fixture_cleanup")
-    ok = status == 0 and cleanup_ok and package == ["pass"] and not unexpected and all(
+    ok = status == 0 and not interrupted and not output_limit and stopped and cleanup_ok and package == ["pass"] and not unexpected and all(
         [action for action, _ in events] == ["pass"] for events in outcomes.values()
     )
     report(outcomes, started, signals, ok)
