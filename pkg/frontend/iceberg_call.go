@@ -16,6 +16,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -195,6 +196,15 @@ func executeIcebergRegisterAccessCall(ctx context.Context, ses FeSession, call I
 		return nil, err
 	}
 
+	// Run the account check after the target transaction and executor are closed.
+	callerCtx := ctx
+	catalogLookupFailed := false
+	defer func() {
+		if catalogLookupFailed {
+			err = resolveIcebergAccessCatalogLookupError(callerCtx, ses, targetAccountID, call.Target, err)
+		}
+	}()
+
 	// Iceberg metadata tables belong to the catalog's account, even for cluster policies.
 	ctx = defines.AttachAccountId(ctx, targetAccountID)
 	bh := ses.GetBackgroundExec(ctx)
@@ -210,10 +220,11 @@ func executeIcebergRegisterAccessCall(ctx context.Context, ses FeSession, call I
 	}()
 	catalogID, _, storedCatalogURI, err := queryIcebergCatalogStateForUpdate(ctx, bh, targetAccountID, call.Target)
 	if err != nil {
+		catalogLookupFailed = true
 		return nil, err
 	}
 	if catalogID == 0 {
-		return nil, moerr.NewInvalidInputf(ctx, "iceberg catalog %s does not exist for account %d", call.Target, targetAccountID)
+		return nil, newIcebergAccessMissingCatalog(ctx, call.Target, targetAccountID)
 	}
 	catalogURI := strings.TrimSpace(opts["catalog_uri"])
 	if catalogURI == "" {
@@ -315,6 +326,14 @@ func executeIcebergUnregisterAccessCall(ctx context.Context, ses FeSession, call
 		return nil, err
 	}
 
+	callerCtx := ctx
+	catalogLookupFailed := false
+	defer func() {
+		if catalogLookupFailed {
+			err = resolveIcebergAccessCatalogLookupError(callerCtx, ses, targetAccountID, call.Target, err)
+		}
+	}()
+
 	ctx = defines.AttachAccountId(ctx, targetAccountID)
 	bh := ses.GetBackgroundExec(ctx)
 	defer bh.Close()
@@ -330,10 +349,11 @@ func executeIcebergUnregisterAccessCall(ctx context.Context, ses FeSession, call
 
 	catalogID, _, _, err := queryIcebergCatalogStateForUpdate(ctx, bh, targetAccountID, call.Target)
 	if err != nil {
+		catalogLookupFailed = true
 		return nil, err
 	}
 	if catalogID == 0 {
-		return nil, moerr.NewInvalidInputf(ctx, "iceberg catalog %s does not exist for account %d", call.Target, targetAccountID)
+		return nil, newIcebergAccessMissingCatalog(ctx, call.Target, targetAccountID)
 	}
 	for _, where := range icebergUnregisterResidencyWhere(scopeType, targetAccountID) {
 		if err = bh.Exec(ctx, fmt.Sprintf(
@@ -361,6 +381,38 @@ func executeIcebergUnregisterAccessCall(ctx context.Context, ses FeSession, call
 		}
 	}
 	return []ExecResult{icebergUnregisterAccessResultSet(targetAccountID, catalogID, scopeType)}, nil
+}
+
+func newIcebergAccessMissingCatalog(ctx context.Context, catalogName string, accountID uint32) error {
+	return moerr.NewInvalidInputf(ctx, "iceberg catalog %s does not exist for account %d", catalogName, accountID)
+}
+
+func resolveIcebergAccessCatalogLookupError(ctx context.Context, ses FeSession, accountID uint32, catalogName string, lookupErr error) error {
+	callerAccountID := ses.GetAccountId()
+	// Match the original lookup error. A rollback failure is joined with it.
+	if accountID == callerAccountID || !moerr.IsMoErrCode(lookupErr, moerr.ErrNoSuchTable) {
+		return lookupErr
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// An existing account can also have a missing relation. Only a successful
+	// lookup in the system catalog can establish that the account is absent.
+	ctx = defines.AttachAccountId(ctx, callerAccountID)
+	bh := ses.GetBackgroundExec(ctx)
+	defer bh.Close()
+	_, found, err := lookupAccountNameByID(ctx, bh, accountID)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if err != nil || found {
+		return lookupErr
+	}
+	return newIcebergAccessMissingCatalog(ctx, catalogName, accountID)
 }
 
 func icebergUnregisterAccessScope(ctx context.Context, tenant *TenantInfo, opts map[string]string) (string, error) {

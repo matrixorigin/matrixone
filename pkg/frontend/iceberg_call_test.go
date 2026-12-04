@@ -29,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/prashantv/gostub"
+	"github.com/stretchr/testify/require"
 )
 
 var _ IcebergMaintenanceCallExecutor = IcebergMaintenanceProcedureExecutor{}
@@ -100,11 +101,18 @@ func TestParseIcebergUnregisterAccessCallForFrontendSelfHandle(t *testing.T) {
 type icebergAccessBackgroundExec struct {
 	backgroundExecTest
 	checkContext func(context.Context, string)
+	onClose      func()
 }
 
 func (bh *icebergAccessBackgroundExec) Exec(ctx context.Context, sql string) error {
 	bh.checkContext(ctx, sql)
 	return bh.backgroundExecTest.Exec(ctx, sql)
+}
+
+func (bh *icebergAccessBackgroundExec) Close() {
+	if bh.onClose != nil {
+		bh.onClose()
+	}
 }
 
 func setupIcebergAccessCrossAccountTest(t *testing.T) (context.Context, *Session, *icebergAccessBackgroundExec) {
@@ -192,6 +200,133 @@ func TestExecuteIcebergRegisterAccessCallRollsBackWhenCatalogIsMissing(t *testin
 	wantSQL := []string{"begin;", catalogSQL, "rollback;"}
 	if strings.Join(bh.executedSQLs, "\n") != strings.Join(wantSQL, "\n") {
 		t.Fatalf("unexpected rollback SQL:\n%s", strings.Join(bh.executedSQLs, "\n"))
+	}
+}
+
+func TestExecuteIcebergAccessCallCatalogLookupFailure(t *testing.T) {
+	const accountSQL = "select account_name from mo_catalog.mo_account where account_id = 9"
+	const targetAccountID = 9
+	catalogSQL := icebergsql.GetCatalogByNameForUpdateSQL(targetAccountID, "tiera")
+	cleanupSQL := "delete from mo_catalog.mo_iceberg_residency_policy where catalog_id = 7 and scope_type = 'cluster' and account_id = 0"
+	missingTable := moerr.NewNoSuchTablef(t.Context(), `SQL parser error: table "mo_iceberg_catalogs" does not exist`)
+	otherMissingTable := moerr.NewNoSuchTable(t.Context(), "mo_catalog", "other_relation")
+	missingSequence := moerr.NewNoSuchSequence(t.Context(), "mo_catalog", "other_sequence")
+	queryFailure := moerr.NewTxnNeedRetry(t.Context())
+	rollbackFailure := errors.New("rollback failed")
+	tests := []struct {
+		name         string
+		register     bool
+		failSQL      string
+		targetErr    error
+		rollbackErr  error
+		accountRow   []interface{}
+		accountErr   error
+		checkAccount bool
+		cancelAfter  string
+		wantErr      error
+		wantMissing  bool
+	}{
+		{name: "register absent account", register: true, failSQL: catalogSQL, targetErr: missingTable, checkAccount: true, wantMissing: true},
+		{name: "unregister absent account", failSQL: catalogSQL, targetErr: missingTable, checkAccount: true, wantMissing: true},
+		{name: "existing account without catalog table", failSQL: catalogSQL, targetErr: missingTable, accountRow: []interface{}{"existing"}, checkAccount: true, wantErr: missingTable},
+		{name: "existing account with other missing relation", failSQL: catalogSQL, targetErr: otherMissingTable, accountRow: []interface{}{"existing"}, checkAccount: true, wantErr: otherMissingTable},
+		{name: "account lookup failure", failSQL: catalogSQL, targetErr: missingTable, accountErr: queryFailure, checkAccount: true, wantErr: missingTable},
+		{name: "request canceled after rollback", failSQL: catalogSQL, targetErr: missingTable, cancelAfter: "rollback;", wantErr: context.Canceled},
+		{name: "request canceled in account lookup", failSQL: catalogSQL, targetErr: missingTable, cancelAfter: accountSQL, checkAccount: true, wantErr: context.Canceled},
+		{name: "catalog lookup canceled", failSQL: catalogSQL, targetErr: context.Canceled, wantErr: context.Canceled},
+		{name: "catalog transaction failure", failSQL: catalogSQL, targetErr: queryFailure, wantErr: queryFailure},
+		{name: "different internal error with MySQL 1146", failSQL: catalogSQL, targetErr: missingSequence, wantErr: missingSequence},
+		{name: "begin failure", failSQL: "begin;", targetErr: missingTable, wantErr: missingTable},
+		{name: "rollback failure", failSQL: catalogSQL, targetErr: missingTable, rollbackErr: rollbackFailure, wantErr: missingTable},
+		{name: "cleanup relation missing", failSQL: cleanupSQL, targetErr: otherMissingTable, wantErr: otherMissingTable},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const callerUserID = 11
+			ctx, cancel := context.WithCancel(defines.AttachAccount(t.Context(), sysAccountID, callerUserID, moAdminRoleID))
+			t.Cleanup(cancel)
+			ses := &Session{}
+			ses.SetAccountId(sysAccountID)
+			ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, User: "sysadmin", UserID: callerUserID, DefaultRole: moAdminRoleName})
+
+			makeExec := func(accountID uint32) *icebergAccessBackgroundExec {
+				exec := &icebergAccessBackgroundExec{checkContext: func(execCtx context.Context, sql string) {
+					gotAccountID, err := defines.GetAccountId(execCtx)
+					require.NoError(t, err)
+					require.Equal(t, accountID, gotAccountID)
+					require.Equal(t, uint32(callerUserID), defines.GetUserId(execCtx))
+					require.Equal(t, ctx.Value(defines.RoleIDKey{}), execCtx.Value(defines.RoleIDKey{}))
+					require.Equal(t, ctx.Done(), execCtx.Done())
+					if sql == tt.cancelAfter {
+						cancel()
+					}
+				}}
+				exec.init()
+				return exec
+			}
+			target, account := makeExec(targetAccountID), makeExec(sysAccountID)
+			var targetClosed, accountClosed bool
+			target.onClose = func() { targetClosed = true }
+			account.onClose = func() { accountClosed = true }
+			target.sql2result[catalogSQL] = icebergCallResult([]interface{}{uint32(targetAccountID), uint64(7), "tiera", "rest", "https://catalog.example/rest"})
+			target.sql2err[tt.failSQL] = tt.targetErr
+			if tt.rollbackErr != nil {
+				target.sql2err["rollback;"] = tt.rollbackErr
+			}
+			account.sql2result[accountSQL] = &MysqlResultSet{}
+			if tt.accountRow != nil {
+				account.sql2result[accountSQL] = icebergCallResult(tt.accountRow)
+			}
+			if tt.accountErr != nil {
+				account.sql2err[accountSQL] = tt.accountErr
+			}
+			stub := gostub.Stub(&NewBackgroundExec, func(execCtx context.Context, _ FeSession, _ ...*BackgroundExecOption) BackgroundExec {
+				accountID, err := defines.GetAccountId(execCtx)
+				require.NoError(t, err)
+				if accountID == sysAccountID {
+					require.True(t, targetClosed)
+					return account
+				}
+				require.Equal(t, uint32(targetAccountID), accountID)
+				return target
+			})
+			t.Cleanup(stub.Reset)
+
+			execute := executeIcebergUnregisterAccessCall
+			call := IcebergBuiltinProcedureCall{Target: "tiera", Options: "scope=cluster,account_id=9"}
+			if tt.register {
+				execute = executeIcebergRegisterAccessCall
+				call.Options += ",role_id=2,external_principal=ci-local,endpoint=localhost,region=us-east-1,bucket=mo-iceberg"
+			}
+			results, err := execute(ctx, ses, call)
+			require.Nil(t, results)
+			if tt.wantMissing {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "expected missing catalog, got %v", err)
+				require.ErrorContains(t, err, "iceberg catalog tiera does not exist for account 9")
+			} else {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
+			if tt.rollbackErr != nil {
+				require.ErrorIs(t, err, tt.rollbackErr)
+			}
+
+			wantSQL := []string{"begin;"}
+			if tt.failSQL != "begin;" {
+				wantSQL = append(wantSQL, catalogSQL)
+				if tt.failSQL == cleanupSQL {
+					wantSQL = append(wantSQL, cleanupSQL)
+				}
+				wantSQL = append(wantSQL, "rollback;")
+			}
+			require.Equal(t, wantSQL, target.executedSQLs)
+			require.True(t, targetClosed)
+			require.Equal(t, tt.checkAccount, accountClosed)
+			if tt.checkAccount {
+				require.Equal(t, []string{accountSQL}, account.executedSQLs)
+			} else {
+				require.Empty(t, account.executedSQLs)
+			}
+		})
 	}
 }
 
