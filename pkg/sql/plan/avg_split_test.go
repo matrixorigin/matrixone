@@ -71,8 +71,8 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			avg(l_quantity), avg(l_extendedprice), avg(l_discount), count(*)
 			from lineitem where l_shipdate <= date '1998-09-02'
 			group by l_returnflag, l_linestatus order by l_returnflag, l_linestatus`,
-			// avg(l_discount) has no sum(l_discount) beside it and stays.
-			[]string{"avg", "starcount", "sum", "sum", "sum"}, 2},
+			// avg(l_discount) gets a sum(l_discount); count(*) serves all three.
+			[]string{"starcount", "sum", "sum", "sum", "sum"}, 3},
 		{"scalar aggregate", `select sum(l_quantity), avg(l_quantity), count(*) from lineitem`,
 			[]string{"starcount", "sum"}, 1},
 		{"integer column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
@@ -82,10 +82,20 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			[]string{"starcount", "sum"}, 2},
 		{"nullable column with its count", `select sum(n), avg(n), count(n) from returning_bool`,
 			[]string{"count", "sum"}, 1},
-		{"missing sum", `select avg(l_quantity), count(*) from lineitem`,
+		{"sum added beside a reused count", `select avg(l_quantity), count(*) from lineitem`,
+			[]string{"starcount", "sum"}, 1},
+		{"different column", `select sum(l_tax), avg(l_quantity), count(*) from lineitem`,
+			[]string{"starcount", "sum", "sum"}, 1},
+		{"int32 with its sum", `select sum(l_partkey), avg(l_partkey), count(*) from lineitem`,
+			[]string{"starcount", "sum"}, 1},
+		// SUM(INT32) accumulates in Decimal128, AVG in int64: adding it costs more.
+		{"int32 without its sum", `select avg(l_partkey), count(*) from lineitem`,
 			[]string{"avg", "starcount"}, 0},
+		// Adding a count would turn one executor into two.
 		{"missing count", `select sum(l_quantity), avg(l_quantity) from lineitem`,
 			[]string{"avg", "sum"}, 0},
+		{"standalone avg", `select l_returnflag, avg(l_quantity) from lineitem group by l_returnflag`,
+			[]string{"avg"}, 0},
 		// count(*) also counts the rows where a nullable column is NULL.
 		{"nullable column with count star", `select sum(n), avg(n), count(*) from returning_bool`,
 			[]string{"avg", "starcount", "sum"}, 0},
@@ -97,8 +107,6 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			[]string{"avg", "starcount", "sum"}, 0},
 		// Sharing an expression's sum would evaluate the expression twice.
 		{"expression argument", `select sum(l_quantity + 1), avg(l_quantity + 1), count(*) from lineitem`,
-			[]string{"avg", "starcount", "sum"}, 0},
-		{"different column", `select sum(l_tax), avg(l_quantity), count(*) from lineitem`,
 			[]string{"avg", "starcount", "sum"}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

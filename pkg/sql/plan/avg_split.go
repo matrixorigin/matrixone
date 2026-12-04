@@ -20,17 +20,18 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// splitAvgAggregates finishes AVG(col) from aggregates its node already
-// computes: SUM(col) and a count of the rows where col is not NULL. The AVG
-// slot loses its consumers and remap prunes it, so its executor, which
-// repeats that sum and count, no longer runs. TPC-H Q1 is the case:
-// SUM(l_quantity) and COUNT(*) sit beside AVG(l_quantity).
+// splitAvgAggregates finishes AVG(col) from SUM(col) and a count of the rows
+// where col is not NULL that its node already computes. The AVG slot loses
+// its consumers and remap prunes it, so its executor, which repeats that
+// count, no longer runs. TPC-H Q1 is the case: COUNT(*) sits beside
+// AVG(l_quantity), AVG(l_extendedprice) and AVG(l_discount).
 //
-// The rewrite only removes work: an AVG whose sum or count is missing is
-// kept, because adding them would replace one executor with two. Its
-// argument must be a bare column, so that sharing it evaluates nothing
-// twice. _avg_from_sum applies AVG's own finalization to SUM's result, so the
-// value and type are AVG's.
+// The rewrite never adds work. It needs a count to reuse: adding one would
+// replace one executor with two. It reuses SUM(col) or adds it, but adds it
+// only when SUM accumulates in the type AVG does, so that it costs no more
+// than the AVG it replaces. The argument must be a bare column, so that
+// sharing it evaluates nothing twice. _avg_from_sum applies AVG's own
+// finalization to SUM's result, so the value and type are AVG's.
 func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 	remap := make(map[[2]int32]*plan.Expr)
 	var visit func(int32)
@@ -66,16 +67,34 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 			continue
 		}
 		arg := f.Args[0]
-		if !aggexec.AvgFromSumSupported(makeTypeByPlan2Expr(arg)) {
+		argType := makeTypeByPlan2Expr(arg)
+		if !aggexec.AvgFromSumSupported(argType) {
 			continue
 		}
-		sum := findColumnAggregate(node.AggList, "sum", arg)
 		count := findColumnAggregate(node.AggList, "count", arg)
 		if count < 0 && rowCount >= 0 && builder.aggInputColumnNotNull(node, arg.GetCol()) {
 			count = rowCount
 		}
-		if sum < 0 || count < 0 {
+		if count < 0 {
 			continue
+		}
+		var newSum *plan.Expr
+		sum := findColumnAggregate(node.AggList, "sum", arg)
+		if sum < 0 {
+			if !aggexec.SumSharesAvgAccumulator(argType) {
+				continue
+			}
+			var err error
+			if newSum, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "sum",
+				[]*plan.Expr{DeepCopyExpr(arg)}); err != nil {
+				continue
+			}
+		}
+		var sumType plan.Type
+		if newSum != nil {
+			sum, sumType = len(node.AggList), newSum.Typ
+		} else {
+			sumType = node.AggList[sum].Typ
 		}
 		null := &plan.Expr{
 			Typ:  arg.Typ,
@@ -83,13 +102,16 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 		}
 		null.Typ.NotNullable = false
 		avg, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "_avg_from_sum", []*plan.Expr{
-			GetColExpr(node.AggList[sum].Typ, aggTag, int32(sum)),
+			GetColExpr(sumType, aggTag, int32(sum)),
 			GetColExpr(node.AggList[count].Typ, aggTag, int32(count)),
 			null,
 		})
 		if err != nil || avg.Typ.Id != agg.Typ.Id || avg.Typ.Width != agg.Typ.Width ||
 			avg.Typ.Scale != agg.Typ.Scale {
 			continue
+		}
+		if newSum != nil {
+			node.AggList = append(node.AggList, newSum)
 		}
 		remap[[2]int32{aggTag, int32(i)}] = avg
 	}
