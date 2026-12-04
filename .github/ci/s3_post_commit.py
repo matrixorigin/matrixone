@@ -106,6 +106,7 @@ def format_elapsed(elapsed):
 
 
 def report(outcomes, started, signals, ok):
+    case_results = {}
     rows = [
         "### Shanghai IDC · Live S3 (Go package: `./pkg/fileservice`)",
         "",
@@ -121,6 +122,7 @@ def report(outcomes, started, signals, ok):
             result = "NO RESULT" if case in started else "NOT RUN"
             duration = "—"
             print(f"[{result}] {case}", flush=True)
+        case_results[case.rsplit("/", 1)[1]] = "MULTIPLE RESULTS" if len(events) > 1 else result
         rows.append(f"| `{case}` | {description} | {result} | {duration} |")
     result = (
         "All three live S3 cases passed."
@@ -136,6 +138,9 @@ def report(outcomes, started, signals, ok):
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a") as output:
             output.write("\n".join(rows) + "\n")
+    if output_path := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output_path).open("a") as output:
+            output.write("case_results=" + json.dumps(case_results, separators=(",", ":")) + "\n")
 
 
 def main(binary):
