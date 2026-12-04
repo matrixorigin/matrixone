@@ -15,9 +15,9 @@
 package statistic
 
 import (
-	"encoding/json"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 )
 
