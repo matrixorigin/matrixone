@@ -466,3 +466,44 @@ func TestBackportWorkspaceMergeRowidOnlyStage(t *testing.T) {
 		})
 	}
 }
+
+func TestBackportWorkspaceMergeRetainsSingleRowDeletesAtCapacity(t *testing.T) {
+	colexec.NewServer("")
+	txn := newTransactionWithActivePKTableForTest(t, "pk")
+	txn.deletedBlocks = &deletedBlocks{}
+	budget := process.MustNewHashBuildBudget(1<<20, 1<<20)
+	parent, err := budget.OpenGeneration(1)
+	require.NoError(t, err)
+	defer parent.Close()
+	require.NoError(t, txn.proc.SetHashBuildBudgetForTesting(parent))
+	defer txn.delTransaction()
+
+	const count = 30
+	original := make([]*batch.Batch, 0, count)
+	for i := range count {
+		src := newDeleteBatchForTest(t, txn.proc, []int64{int64(i)})
+		owned, err := txn.copyWorkspaceBatch(src)
+		src.Clean(txn.proc.Mp())
+		require.NoError(t, err)
+		txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, accountId: 1, databaseId: 7, tableId: 42,
+			databaseName: "db", tableName: "tbl", bat: owned})
+		original = append(original, owned)
+		txn.offsets = append(txn.offsets, i+1)
+	}
+	charge := txn.workspaceAccount.Snapshot().Used
+	require.Positive(t, charge)
+	require.Equal(t, charge, budget.AggregateUsed())
+	require.NoError(t, budget.UpdateAggregateCap(charge))
+
+	txn.Lock()
+	err = txn.mergeTxnWorkspaceLocked(t.Context())
+	txn.Unlock()
+	require.NoError(t, err)
+	require.Len(t, txn.writes, count)
+	for i, entry := range txn.writes {
+		require.Same(t, original[i], entry.bat)
+		require.Equal(t, []int64{int64(i)}, vector.MustFixedColNoTypeCheck[int64](entry.bat.Vecs[1]))
+	}
+	require.Equal(t, charge, budget.AggregateUsed())
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
+}

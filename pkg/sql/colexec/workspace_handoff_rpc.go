@@ -93,13 +93,13 @@ func ConfirmWorkspaceHandoffRecords(proc *process.Process, scope ioutil.RemoteWo
 }
 
 // SettleFailedWorkspaceHandoff reports only decisions fenced by the local
-// coordinator. A cancellation, missing provider or unrecorded name stays
-// unknown; the original SQL failure remains the caller's returned error.
+// coordinator. Report known dispositions before statement teardown drops the
+// receipts, even if SQL was canceled. Unfenced objects remain unknown.
 func SettleFailedWorkspaceHandoff(proc *process.Process, source any, scope ioutil.RemoteWorkspaceHandoffScope, bat *batch.Batch, statsColumn int) error {
 	provider, ok := source.(interface {
 		WorkspaceHandoffDecision(ioutil.RemoteWorkspaceHandoffID) (ioutil.RemoteWorkspaceHandoffDecision, error)
 	})
-	if !ok || proc == nil || proc.Ctx == nil || proc.Ctx.Err() != nil || bat == nil || statsColumn < 0 || statsColumn >= len(bat.Vecs) || bat.Vecs[statsColumn] == nil {
+	if !ok || proc == nil || proc.Ctx == nil || bat == nil || statsColumn < 0 || statsColumn >= len(bat.Vecs) || bat.Vecs[statsColumn] == nil {
 		return nil
 	}
 	groups := map[ioutil.RemoteWorkspaceHandoffDecision][]string{}
@@ -124,11 +124,16 @@ func SettleFailedWorkspaceHandoff(proc *process.Process, source any, scope iouti
 			groups[decision] = append(groups[decision], name)
 		}
 	}
-	for _, decision := range []ioutil.RemoteWorkspaceHandoffDecision{ioutil.RemoteWorkspaceHandoffAdopted, ioutil.RemoteWorkspaceHandoffRejected} {
+	// A bounded cleanup RPC may outlive SQL cancellation, but it cannot keep
+	// the pipeline alive indefinitely. Send rejections first so an adoption
+	// transport error cannot prevent an already fenced rejection from settling.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(proc.Ctx), workspaceHandoffRPCTimeout)
+	defer cancel()
+	for _, decision := range []ioutil.RemoteWorkspaceHandoffDecision{ioutil.RemoteWorkspaceHandoffRejected, ioutil.RemoteWorkspaceHandoffAdopted} {
 		names := groups[decision]
 		for len(names) > 0 {
 			n := min(len(names), ioutil.RemoteWorkspaceHandoffDecisionBatchLimit)
-			if err := ConfirmRemoteWorkspaceHandoffs(proc.Ctx, proc, scope, names[:n], decision); err != nil {
+			if err := ConfirmRemoteWorkspaceHandoffs(ctx, proc, scope, names[:n], decision); err != nil {
 				return err
 			}
 			names = names[n:]

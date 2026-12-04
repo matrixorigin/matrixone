@@ -214,3 +214,39 @@ func TestCompactionDoesNotPartiallyRetireChangedSnapshot(t *testing.T) {
 	require.Equal(t, []int64{1}, txn.deletedBlocks.offsets[42][a])
 	require.Equal(t, []int64{9}, txn.deletedBlocks.offsets[42][b])
 }
+
+func TestCompactionRejectsDeleteOnPreviouslyUnmodifiedBlock(t *testing.T) {
+	var object types.Objectid
+	first := types.NewBlockidWithObjectID(&object, 0)
+	second := types.NewBlockidWithObjectID(&object, 1)
+	const tableID = 42
+
+	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}}
+	txn.deletedBlocks.addDeletedBlocks(tableID, &first, []int64{1})
+	undo := &workspaceCompactionUndo{deleted: map[deletedBlockKey][]int64{
+		{tableID: tableID, blockID: first}: {1},
+	}}
+	txn.compactionUndo = undo
+
+	txn.deletedBlocks.addDeletedBlocks(tableID, &second, []int64{2})
+	require.True(t, moerr.IsMoErrCode(txn.finishCompactionLocked(), moerr.ErrInvalidState))
+	require.Same(t, undo, txn.compactionUndo)
+	require.Empty(t, txn.retiredCompactions)
+	require.Equal(t, []int64{1}, txn.deletedBlocks.offsets[tableID][first])
+	require.Equal(t, []int64{2}, txn.deletedBlocks.offsets[tableID][second])
+}
+
+func TestCompactionIgnoresDeletesForAnotherLogicalTable(t *testing.T) {
+	var object types.Objectid
+	first := types.NewBlockidWithObjectID(&object, 0)
+	second := types.NewBlockidWithObjectID(&object, 1)
+	txn := &Transaction{deletedBlocks: &deletedBlocks{offsets: make(map[uint64]map[types.Blockid][]int64)}}
+	txn.deletedBlocks.addDeletedBlocks(42, &first, []int64{1})
+	undo := &workspaceCompactionUndo{deleted: map[deletedBlockKey][]int64{
+		{tableID: 42, blockID: first}: {1},
+	}}
+	txn.deletedBlocks.addDeletedBlocks(43, &second, []int64{2})
+	require.NoError(t, txn.retireCompactionDeletionsLocked(undo))
+	require.Empty(t, txn.deletedBlocks.offsets[42])
+	require.Equal(t, []int64{2}, txn.deletedBlocks.offsets[43][second])
+}

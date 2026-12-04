@@ -2262,7 +2262,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 						rows += src.bat.RowCount()
 					}
 				}
-				if len(indexes) == 1 && dst.typ != DELETE {
+				if len(indexes) == 1 && (dst.typ != DELETE || rows == 1) {
 					continue
 				}
 				staged, err := txn.stageWorkspaceMerge(ctx, indexes, dst.typ == INSERT)
@@ -2739,9 +2739,11 @@ func (txn *Transaction) compactDeletionOnObjsLocked(ctx context.Context) (err er
 		deleted:    make(map[deletedBlockKey][]int64),
 		oldObjects: slices.Clone(dirtyObject),
 	}
-	for key, blocks := range objBlkDeletion {
-		for id, offsets := range blocks {
-			undo.deleted[deletedBlockKey{tableID: key.tableID, blockID: id}] = offsets
+	for i, stats := range dirtyObject {
+		tableID := txn.writes[dirtyAnchors[i]].tableId
+		key := cnObjectKey{tableID: tableID, objectID: *stats.ObjectName().ObjectId()}
+		for id, offsets := range objBlkDeletion[key] {
+			undo.deleted[deletedBlockKey{tableID: tableID, blockID: id}] = offsets
 		}
 	}
 	// Reserve the journal's retirement slot before replacing any anchor.

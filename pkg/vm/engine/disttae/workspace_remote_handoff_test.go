@@ -674,12 +674,18 @@ func TestRemoteWorkspaceHandoffRealWriterRejectedRecordIsCleaned(t *testing.T) {
 	sid := t.Name()
 	moruntime.SetupServiceBasedRuntime(sid, moruntime.DefaultRuntime())
 	moruntime.ServiceRuntime(sid).SetGlobalVariables(moruntime.ClusterService, handoffEngineCluster{})
-	rpcProc := &process.Process{Ctx: ctx, Base: &process.BaseProcess{LockService: handoffEngineLock{sid: sid}, QueryClient: handoffEngineQueryClient{engine: remote.engine}}}
+	sqlCtx, cancelSQL := context.WithCancel(ctx)
+	cancelSQL()
+	rpcProc := &process.Process{Ctx: sqlCtx, Base: &process.BaseProcess{LockService: handoffEngineLock{sid: sid}, QueryClient: handoffEngineQueryClient{engine: remote.engine}}}
 	require.NoError(t, colexec.SettleFailedWorkspaceHandoff(rpcProc, handoffDecisionProvider{engine: coordinator.engine}, scope, meta, 1))
+	require.NoError(t, coordinator.releaseRemoteCoordinatorRecordsLocked())
 	require.True(t, objectExistsInFS(ctx, fs, name), "producer exit must precede deletion")
 	remote.RetainUnrecordedS3Objects(w.AbandonAndRetainableNames(), "remote writer exited after rejection")
 	require.Zero(t, remote.engine.gcProducers)
+	require.Zero(t, remote.engine.unpublishedPending.remotePending)
 	require.Equal(t, []string{name}, remote.engine.unpublishedPending.names)
 	require.NoError(t, remote.engine.deleteQueuedUnpublishedPendingOnce(ctx))
 	require.False(t, objectExistsInFS(ctx, fs, name))
+	require.NoError(t, remote.engine.reserveUnpublishedPendingObject("replacement"))
+	remote.engine.abandonUnpublishedPendingReservations([]string{"replacement"})
 }

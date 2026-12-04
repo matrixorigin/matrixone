@@ -46,16 +46,35 @@ type workspaceCompactionOldSummary struct {
 	present bool
 }
 
-// retireCompactionDeletionsLocked consumes only an unchanged deletion snapshot.
-// New offsets for an old block cannot be applied to the rewritten object and
-// require restoring and retrying the compaction instead.
+// retireCompactionDeletionsLocked consumes masks only if the deletion snapshot
+// still covers every affected block of each rewritten logical-table object.
 func (txn *Transaction) retireCompactionDeletionsLocked(undo *workspaceCompactionUndo) error {
+	if len(undo.deleted) == 0 {
+		return nil
+	}
 	txn.deletedBlocks.Lock()
 	defer txn.deletedBlocks.Unlock()
+
+	rewritten := make(map[cnObjectKey]struct{})
 	for id, captured := range undo.deleted {
 		current := txn.deletedBlocks.offsets[id.tableID][id.blockID]
 		if !slices.Equal(current, captured) {
 			return moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
+		}
+		rewritten[cnObjectKey{tableID: id.tableID, objectID: *id.blockID.Object()}] = struct{}{}
+	}
+	for tableID, blocks := range txn.deletedBlocks.offsets {
+		for blockID, offsets := range blocks {
+			if len(offsets) == 0 {
+				continue
+			}
+			key := cnObjectKey{tableID: tableID, objectID: *blockID.Object()}
+			if _, ok := rewritten[key]; !ok {
+				continue
+			}
+			if _, captured := undo.deleted[deletedBlockKey{tableID: tableID, blockID: blockID}]; !captured {
+				return moerr.NewInvalidStateNoCtx("workspace compaction deletion snapshot changed")
+			}
 		}
 	}
 	for id := range undo.deleted {

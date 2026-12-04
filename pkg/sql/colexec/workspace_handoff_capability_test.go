@@ -203,7 +203,7 @@ func TestWorkspaceHandoffDecisionReportsPartialPerObject(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestWorkspaceHandoffFailureSettlementIsPerObjectAndCancelable(t *testing.T) {
+func TestWorkspaceHandoffFailureSettlementReportsOnlyFencedDecisionsAfterCancellation(t *testing.T) {
 	mp := mpool.MustNewZeroNoFixed()
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(types.T_binary.ToType())
@@ -224,15 +224,13 @@ func TestWorkspaceHandoffFailureSettlementIsPerObjectAndCancelable(t *testing.T)
 	resolver := &handoffCapabilityResolver{states: make(map[ioutil.RemoteWorkspaceHandoffID]ioutil.RemoteWorkspaceHandoffDecision)}
 	client := &handoffCapabilityQuery{version: 1, resolver: resolver}
 	proc := newHandoffCapabilityProcess(t, client)
-	proc.Ctx = context.Background()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	proc.Ctx = ctx
 	require.NoError(t, SettleFailedWorkspaceHandoff(proc, provider, scope, bat, 0))
 	require.Equal(t, ioutil.RemoteWorkspaceHandoffAdopted, resolver.states[scope.Object(names[0])])
 	require.Equal(t, ioutil.RemoteWorkspaceHandoffRejected, resolver.states[scope.Object(names[1])])
 	require.Equal(t, ioutil.RemoteWorkspaceHandoffUnknown, resolver.states[scope.Object(names[2])])
 	require.Equal(t, 2, client.called)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	proc.Ctx = ctx
-	require.NoError(t, SettleFailedWorkspaceHandoff(proc, provider, scope, bat, 0))
-	require.Equal(t, 2, client.called, "cancellation must not start a new decision RPC")
+	require.ErrorIs(t, proc.Ctx.Err(), context.Canceled)
 }
