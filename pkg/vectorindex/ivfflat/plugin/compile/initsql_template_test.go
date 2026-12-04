@@ -83,6 +83,15 @@ func TestIvfCreateTemplateRendersLegacyBuild(t *testing.T) {
 		got := renderedInitSQL(t, asyncIvfCreateInitSQL(t, c[0], c[1], c[2], c[3], params))
 		require.Equal(t, legacyIvfCreateSQL(t, c[0], c[1], c[2], c[3], params), got, "%q", c)
 	}
+	for _, params := range []string{
+		`{"lists":"1","async":"true","included_columns":null}`,
+		`{"lists":"1","async":"true","included_columns":3}`,
+		`{"lists":"1","async":"true","included_columns":"\u0061"}`,
+		`{"lists":"1","async":"true","included_columns":"a","included_columns":"b"}`,
+	} {
+		got := renderedInitSQL(t, asyncIvfCreateInitSQL(t, "db1", "t", "id", "v", params))
+		require.Equal(t, legacyIvfCreateSQL(t, "db1", "t", "id", "v", params), got, params)
+	}
 }
 
 // A rename changes the vars of the stored template only, and the template then renders

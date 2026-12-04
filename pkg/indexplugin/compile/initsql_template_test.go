@@ -89,19 +89,26 @@ func TestTemplateTextAndPlaceholders(t *testing.T) {
 
 func TestParamsTemplate(t *testing.T) {
 	for _, tc := range []struct {
-		params string
-		list   []string
+		params  string
+		list    []string
+		renamed bool
 	}{
-		{`{"op_type":"vector_l2_ops"}`, []string{}},
-		{"", []string{}},
-		{"not json", []string{}},
-		{`{"op_type":"vector_l2_ops","included_columns":"a,b"}`, []string{"a", "b"}},
-		{`{"included_columns" : "a, b` + "`" + `" ,"x":"{{y}}"}`, []string{"a", " b`"}},
-		{`{"n":{"included_columns":"z"},"included_columns":""}`, []string{""}},
+		{`{"op_type":"vector_l2_ops"}`, nil, false},
+		{"", nil, false},
+		{"not json", nil, false},
+		{`{"other":oops}`, nil, false},
+		{`{"op_type":"vector_l2_ops","included_columns":"a,b"}`, []string{"a", "b"}, true},
+		{`{"included_columns" : "a, b` + "`" + `" ,"x":"{{y}}"}`, []string{"a", " b`"}, true},
+		{`{"n":{"included_columns":"z"},"included_columns":""}`, nil, false},
+		{`{"included_columns":null}`, nil, false},
+		{`{"included_columns":3}`, nil, false},
+		{`{"included_columns":"\u0061lpha"}`, []string{"alpha"}, false},
+		{`{"included_columns":"alpha","included_columns":"beta"}`, []string{"beta"}, false},
+		{`{"included_columns":"a"`, nil, false},
 	} {
-		text, list, err := ParamsTemplate(tc.params)
-		require.NoError(t, err, tc.params)
+		text, list, renamed := ParamsTemplate(tc.params)
 		require.Equal(t, tc.list, list, tc.params)
+		require.Equal(t, tc.renamed, renamed, tc.params)
 		tmpl := NewInitSQLTemplate("db", "t", "ix")
 		tmpl.SetColumnList("include", list)
 		tmpl.SQL = []string{text}
@@ -109,10 +116,6 @@ func TestParamsTemplate(t *testing.T) {
 		require.NoError(t, err, tc.params)
 		require.Equal(t, []string{tc.params}, stmts)
 	}
-	_, _, err := ParamsTemplate(`{"included_columns":1}`)
-	require.Error(t, err)
-	_, _, err = ParamsTemplate(`{"included_columns":`)
-	require.Error(t, err)
 }
 
 func TestInitSQLTemplateRename(t *testing.T) {

@@ -173,6 +173,24 @@ func TestBuildTemplateRendersLegacyBuild(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got, "%q", c)
 	}
+	for _, params := range []string{
+		`{"op_type":"vector_l2_ops","included_columns":null}`,
+		`{"op_type":"vector_l2_ops","included_columns":3}`,
+		`{"op_type":"vector_l2_ops","included_columns":"\u0061"}`,
+		`{"op_type":"vector_l2_ops","included_columns":"a","included_columns":"b"}`,
+		`{"op_type":"vector_l2_ops","included_columns":"a",`,
+	} {
+		ctx, defs := buildTemplateCase("t", "id", "v", "")
+		defs[catalog.Ivfpq_TblType_Storage].IndexAlgoParams = params
+		want, wantErr := legacyGenBuildSQL(ctx, defs)
+		got, err := genBuildSQL(ctx, defs)
+		if wantErr != nil {
+			require.Error(t, err, params)
+			continue
+		}
+		require.NoError(t, err, params)
+		require.Equal(t, want, got, params)
+	}
 }
 
 // A rename changes the vars of the stored template only, and the template then renders

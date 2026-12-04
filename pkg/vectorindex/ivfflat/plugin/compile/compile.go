@@ -764,9 +764,9 @@ func ivfCreateTemplate(
 	if err != nil {
 		return nil, err
 	}
-	paramsText, include, err := compileplugin.ParamsTemplate(indexDef.IndexAlgoParams)
-	if err != nil {
-		return nil, err
+	paramsText, include, renamed := compileplugin.ParamsTemplate(indexDef.IndexAlgoParams)
+	if !renamed {
+		include = []string{}
 	}
 	t := compileplugin.NewInitSQLTemplate(qryDatabase, originalTableDef.Name, indexDef.IndexName)
 	t.SetColumn("pk", originalTableDef.Pkey.PkeyColName)

@@ -231,37 +231,62 @@ func (p *Placeholders) JSON(v any) (string, error) {
 	return text, nil
 }
 
-// ParamsTemplate returns index algo params as template text in which the value of
-// catalog.IncludedColumns renders column list "include", and the columns of that list.
-// Params without that key are returned as plain text, with an empty list.
-func ParamsTemplate(params string) (string, []string, error) {
+// ParamsTemplate returns index algo params as template text, and the columns of their
+// catalog.IncludedColumns value. When that key occurs once at the top level and its value
+// is a string in the form the json function renders, renamed is true and the value in the
+// text renders column list "include"; otherwise the text renders params unchanged.
+func ParamsTemplate(params string) (text string, include []string, renamed bool) {
+	text = TemplateText(params)
+	val, err := json.Get([]byte(params), catalog.IncludedColumns)
+	if err != nil {
+		return text, nil, false
+	}
+	joined, err := val.StrictString()
+	if err != nil || joined == "" {
+		return text, nil, false
+	}
+	include = strings.Split(joined, ",")
+	canonical, err := jsonString(joined)
+	if err != nil {
+		return text, include, false
+	}
+	start, end, ok := includedColumnsValue(params)
+	if !ok || params[start:end] != canonical {
+		return text, include, false
+	}
+	return TemplateText(params[:start]) + `{{json (join .column_lists.include ",")}}` + TemplateText(params[end:]), include, true
+}
+
+// includedColumnsValue returns the byte range of the value of the only top-level
+// catalog.IncludedColumns key of the JSON object params.
+func includedColumnsValue(params string) (start, end int, ok bool) {
 	dec := stdjson.NewDecoder(strings.NewReader(params))
 	if tok, err := dec.Token(); err != nil || tok != stdjson.Delim('{') {
-		return TemplateText(params), []string{}, nil
+		return 0, 0, false
 	}
+	found := 0
 	for dec.More() {
-		tok, err := dec.Token()
+		key, err := dec.Token()
 		if err != nil {
-			return "", nil, err
+			return 0, 0, false
 		}
-		start := int(dec.InputOffset())
+		keyEnd := int(dec.InputOffset())
 		var value stdjson.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return "", nil, err
+			return 0, 0, false
 		}
-		if tok != catalog.IncludedColumns {
+		if key != catalog.IncludedColumns {
 			continue
 		}
-		var list string
-		if err := stdjson.Unmarshal(value, &list); err != nil {
-			return "", nil, err
-		}
-		end := int(dec.InputOffset())
-		start += strings.Index(params[start:end], `"`)
-		text := TemplateText(params[:start]) + `{{json (join .column_lists.include ",")}}` + TemplateText(params[end:])
-		return text, strings.Split(list, ","), nil
+		found++
+		end = int(dec.InputOffset())
+		start = keyEnd + strings.IndexByte(params[keyEnd:end], ':') + 1
+		start += len(params[start:end]) - len(strings.TrimLeft(params[start:end], " \t\r\n"))
 	}
-	return TemplateText(params), []string{}, nil
+	if _, err := dec.Token(); err != nil || found != 1 {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 // BuildConfigPlaceholders sets the names of a build config to placeholders of the vars
@@ -277,18 +302,27 @@ func BuildConfigPlaceholders(ph *Placeholders, db, table, pkey, part *string, sr
 // cfg, src.pk, src.part[, src.include...]) AS f;` as a template, with cfgText the
 // template text of the build config.
 func CrossApplyBuildTemplate(db, table, index, fn, pk, part, params, cfgText string) (*InitSQLTemplate, error) {
-	paramsText, include, err := ParamsTemplate(params)
-	if err != nil {
-		return nil, err
-	}
+	paramsText, include, renamed := ParamsTemplate(params)
 	t := NewInitSQLTemplate(db, table, index)
 	t.SetColumn("pk", pk)
 	t.SetColumn("part", part)
-	t.SetColumnList("include", include)
+	includeText := `{{range .column_lists.include}}{{with trim .}}, {{qident "src" .}}{{end}}{{end}}`
+	if renamed {
+		t.SetColumnList("include", include)
+	} else {
+		t.SetColumnList("include", []string{})
+		var sb strings.Builder
+		for _, name := range include {
+			if name = strings.TrimSpace(name); name != "" {
+				sb.WriteString(", " + sqlquote.QualifiedIdent("src", name))
+			}
+		}
+		includeText = TemplateText(sb.String())
+	}
 	t.Templates = map[string]string{"params": paramsText, "cfg": cfgText}
 	t.SQL = []string{"SELECT f.* from {{qident .db .table}} AS `src` CROSS APPLY " + TemplateText(fn) +
 		`({{sqlstr (render "params" .)}}, {{sqlstr (render "cfg" .)}}, {{qident "src" .columns.pk}}, ` +
-		`{{qident "src" .columns.part}}{{range .column_lists.include}}{{with trim .}}, {{qident "src" .}}{{end}}{{end}}) AS f;`}
+		`{{qident "src" .columns.part}}` + includeText + `) AS f;`}
 	return t, nil
 }
 
