@@ -17,6 +17,7 @@ package plan
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -266,54 +267,37 @@ func buildIvfChildProjectionMap(childNode *plan.Node) map[[2]int32]*plan.Expr {
 	return childMap
 }
 
-func collectRequiredColumns(
+func collectIvfColumns(
 	projNode, childNode, scanNode *plan.Node,
 	orderExpr *plan.Expr,
 	partPos int32,
-) map[string]struct{} {
-	required := make(map[string]struct{})
+) (projected, required map[string]struct{}) {
+	projected = make(map[string]struct{})
 	if scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
-		return required
+		return projected, projected
 	}
 
 	scanTag := scanNode.BindingTags[0]
 	childMap := buildIvfChildProjectionMap(childNode)
-
+	// Only the ORDER BY slot is replaced by the IVF score. Other child
+	// expressions, even distances on the same column, still need their inputs.
+	if col := orderExpr.GetCol(); col != nil {
+		delete(childMap, [2]int32{col.RelPos, col.ColPos})
+	}
 	if projNode != nil {
 		for _, expr := range projNode.ProjectList {
 			resolved := replaceColumnsForExpr(DeepCopyExpr(expr), childMap)
-			collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, required)
+			collectScanColumnsFromExpr(resolved, scanTag, -1, scanNode.TableDef, projected)
 		}
 	}
-
-	if orderExpr != nil {
-		resolved := replaceColumnsForExpr(DeepCopyExpr(orderExpr), childMap)
-		collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, required)
+	if len(scanNode.FilterList) == 0 {
+		return projected, projected
 	}
-
+	required = maps.Clone(projected)
 	for _, expr := range scanNode.FilterList {
-		collectScanColumnsFromExpr(DeepCopyExpr(expr), scanTag, partPos, scanNode.TableDef, required)
+		collectScanColumnsFromExpr(expr, scanTag, partPos, scanNode.TableDef, required)
 	}
-
-	return required
-}
-
-func collectProjectedColumns(
-	projNode, childNode, scanNode *plan.Node,
-	partPos int32,
-) map[string]struct{} {
-	projected := make(map[string]struct{})
-	if projNode == nil || scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
-		return projected
-	}
-
-	scanTag := scanNode.BindingTags[0]
-	childMap := buildIvfChildProjectionMap(childNode)
-	for _, expr := range projNode.ProjectList {
-		resolved := replaceColumnsForExpr(DeepCopyExpr(expr), childMap)
-		collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, projected)
-	}
-	return projected
+	return projected, required
 }
 
 // removeIvfCandidateImpliedNotNullFilter removes only a direct IS NOT NULL
@@ -354,7 +338,7 @@ func collectScanColumnsFromExpr(expr *plan.Expr, scanTag, partPos int32, tableDe
 			out[colName] = struct{}{}
 		}
 	case *plan.Expr_F:
-		if isVectorDistanceExpr(expr, scanTag, partPos) {
+		if partPos >= 0 && isVectorDistanceExpr(expr, scanTag, partPos) {
 			return
 		}
 		for _, arg := range impl.F.Args {
@@ -1134,6 +1118,9 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
+	if vecCtx.rankOption == nil && builder.ivfInputIsPaged(vecCtx) {
+		return nil, nil
+	}
 	// ivf_search reads index metadata, centroids and entries in the statement
 	// transaction. A historical table scan must rank the vectors at its own timestamp.
 	if vecCtx.rankOption == nil && IsSnapshotValid(vecCtx.scanNode.GetScanSnapshot()) {
@@ -1331,6 +1318,25 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	return ivf, nil
 }
 
+// Replacing a paged input with an index over the entire table changes which
+// rows the outer sort can see. Pagination on the sort itself is fine.
+func (builder *QueryBuilder) ivfInputIsPaged(vec *vectorSortContext) bool {
+	if vec.scanNode.GetLimit() != nil || vec.scanNode.GetOffset() != nil {
+		return true
+	}
+	for n := vec.sortNode; len(n.GetChildren()) == 1; {
+		n = builder.qry.Nodes[n.Children[0]]
+		if n.Limit != nil || n.Offset != nil {
+			return true
+		}
+		// A scalar probe provider has its own, independent pagination.
+		if n.NodeType != plan.Node_PROJECT {
+			break
+		}
+	}
+	return false
+}
+
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
 // the entire scalar PK domain without fetching the vector column. The entries
 // search will apply the same L2 bound before ranking. The outer fetch still
@@ -1512,6 +1518,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	keepRangePredicate := vecCtx.hasMembership || ivfCtx.pushdownEnabled ||
 		(vecCtx.rankOption != nil && vecCtx.rankOption.Mode == "include")
 	filtersWithoutRange, distRange := builder.getDistRangeFromFilters(scanNode.FilterList, ivfCtx.partPos, ivfCtx.origFuncName, ivfCtx.vecLitArg)
+	// A VECF64 entries batch may round a distance to float32. That score
+	// can rank candidates, but cannot replace a SQL comparison on the source.
+	if ordinaryOrder && distRange != nil && types.T(ivfCtx.partType.Id) == types.T_array_float64 {
+		return nodeID, nil
+	}
 	asyncIndex, err := catalog.IndexParamAsync(ivfCtx.metaDef.IndexAlgoParams)
 	if err != nil {
 		return nodeID, err
@@ -1532,8 +1543,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			includeAwareColumns = nil
 		}
 	}
-	requiredCols := collectRequiredColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
-	projectedCols := collectProjectedColumns(projNode, childNode, scanNode, ivfCtx.partPos)
+	projectedCols, requiredCols := collectIvfColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
 	timeZone := time.UTC
 	if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
 		timeZone = proc.GetSessionInfo().TimeZone
