@@ -222,7 +222,9 @@ func skipDocPositions(data []byte) []byte {
 func decodeDocPositions(data []byte, pos []int32) ([]int32, []byte) {
 	pc, data := docPositionCount(data)
 	if cap(pos) < pc {
-		pos = make([]int32, pc)
+		// Successive documents can have slightly larger position counts.
+		// Grow geometrically without copying the previous document's data.
+		pos = make([]int32, pc, max(pc, cap(pos)+cap(pos)/2))
 	}
 	pos = pos[:pc]
 	var pp int32

@@ -63,6 +63,30 @@ func TestDecodeBlockPositionsVarintParity(t *testing.T) {
 	}
 }
 
+func TestDecodeDocPositionsColdGrowth(t *testing.T) {
+	const firstCount = 4096
+	var block []byte
+	for count := firstCount; count < firstCount+BlockSize; count++ {
+		block = binary.AppendUvarint(block, uint64(count))
+		block = append(block, bytes.Repeat([]byte{1}, count)...)
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		data := block
+		var pos []int32 // Cold buffer on every pass, independent of sync.Pool.
+		for count := firstCount; count < firstCount+BlockSize; count++ {
+			pos, data = decodeDocPositions(data, pos)
+			if len(pos) != count || pos[count-1] != int32(count) {
+				t.Fatalf("wrong positions at count %d", count)
+			}
+		}
+		if len(data) != 0 {
+			t.Fatal("position block was not consumed")
+		}
+	})
+	require.LessOrEqual(t, allocs, 4.0, "position scratch must amortize growth across increasing counts")
+}
+
 // Reference one iteration of the original block decoder, including its
 // byte-consumption rules on malformed counts and gaps.
 func referenceDocPositions(data []byte) ([]int32, []byte) {

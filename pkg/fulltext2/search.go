@@ -748,11 +748,11 @@ type exactPhraseTopK struct {
 
 func (s *Segment) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, allow Membership) *exactPhraseTopK {
 	top := &exactPhraseTopK{k: min(k, int(s.N)), algo: algo, segmentAvg: s.avgDocLenOrMean}
-	top.collect(s, 0, slots, nil, allow)
+	top.collect(s, 0, slots, nil, allow, top.offer)
 	return top
 }
 
-func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership) {
+func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLive func(int64) bool, allow Membership, offer func(exactPhraseCandidate)) {
 	seg.visitExactPhrase(slots, func(ord int64, tf int) {
 		if isLive != nil && !isLive(ord) {
 			return
@@ -771,7 +771,7 @@ func (t *exactPhraseTopK) collect(seg *Segment, si int, slots []phraseSlot, isLi
 			}
 			factor = bm25Factor(factor, seg.docLen[ord], t.avg)
 		}
-		t.offer(exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor})
+		offer(exactPhraseCandidate{docLoc: docLoc{si: si, ord: ord}, rawFactor: factor})
 	})
 }
 

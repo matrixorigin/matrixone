@@ -795,33 +795,67 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 	workers := min(nseg, int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
 	if workers <= 1 {
 		for si := range idx.segments {
-			idx.collectExactPhraseSegment(top, si, slots, filter)
+			idx.collectExactPhraseSegment(top, si, slots, filter, top.offer)
 		}
 		return top
 	}
 
-	// Segments and liveness are read-only. Each visit owns its cursors and
-	// filter scratch, and each worker writes only its own bounded heap.
-	partials := make([]exactPhraseTopK, workers)
+	// Keep one query-wide heap. Small per-worker batches amortize locking and
+	// keep the combined staging space at most max(k, workers) candidates.
+	const maxBatchSize = 64
+	batchSize := min(maxBatchSize, max(1, top.k/workers))
+	var heapMu sync.Mutex
+	merge := func(batch []exactPhraseCandidate) float64 {
+		heapMu.Lock()
+		defer heapMu.Unlock()
+		for _, hit := range batch {
+			top.offer(hit)
+		}
+		if len(top.hits) < top.k {
+			return math.Inf(-1)
+		}
+		return top.hits[0].rawFactor
+	}
+
+	ranking := *top
+	counts := make([]int, workers)
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	var once sync.Once
 	var panicked any
-	for i := range partials {
-		partials[i] = *top
+	for i := range counts {
 		wg.Go(func() {
 			defer func() {
 				if r := recover(); r != nil {
 					once.Do(func() { panicked = r })
 				}
 			}()
+			local := ranking
+			batch := make([]exactPhraseCandidate, 0, batchSize)
+			floor := math.Inf(-1)
+			offer := func(hit exactPhraseCandidate) {
+				// Once the heap is full its floor can only rise. A worker's
+				// last observed floor remains safe across later merges.
+				if hit.rawFactor <= floor {
+					return
+				}
+				batch = append(batch, hit)
+				if len(batch) == batchSize {
+					floor = merge(batch)
+					batch = batch[:0]
+				}
+			}
 			for {
 				si := int(next.Add(1) - 1)
 				if si >= nseg {
-					return
+					break
 				}
-				idx.collectExactPhraseSegment(&partials[i], si, slots, filter)
+				idx.collectExactPhraseSegment(&local, si, slots, filter, offer)
 			}
+			if len(batch) != 0 {
+				merge(batch)
+			}
+			counts[i] = local.df
 		})
 	}
 	wg.Wait()
@@ -829,23 +863,17 @@ func (idx *Index) collectExactPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k i
 		panic(panicked)
 	}
 
-	// resolve admits exactly one ordinal per PK. A candidate below its
-	// worker's top k cannot outrank the global top k.
-	*top = partials[0]
-	for _, part := range partials[1:] {
-		top.df += part.df
-		for _, hit := range part.hits {
-			top.offer(hit)
-		}
+	for _, df := range counts {
+		top.df += df
 	}
 	return top
 }
 
-func (idx *Index) collectExactPhraseSegment(top *exactPhraseTopK, si int, slots []phraseSlot, filter *prefilter) {
+func (idx *Index) collectExactPhraseSegment(top *exactPhraseTopK, si int, slots []phraseSlot, filter *prefilter, offer func(exactPhraseCandidate)) {
 	seg := idx.segments[si]
 	top.collect(seg, si, slots, func(ord int64) bool {
 		return idx.isLive(si, ord)
-	}, mkAllow(seg, filter))
+	}, mkAllow(seg, filter), offer)
 }
 
 // streamBoolean emits every LIVE, WHERE-admitted boolean match (pk, score) through sink
