@@ -17,7 +17,6 @@ package compile
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -32,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
@@ -150,7 +150,7 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 }
 
 func (s *Scope) DropDatabase(c *Compile) error {
-	if c.scalarDropLifecycle() {
+	if c.scopedDropLifecycle() {
 		return moerr.NewInternalError(c.proc.Ctx, "scalar lifecycle cannot authorize DROP DATABASE")
 	}
 
@@ -4284,12 +4284,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
 			return err
 		}
-		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, db, table, "TRUNCATE"); err != nil {
+		logicalID := rel.GetTableIdentity().LogicalID
+		databaseID := rel.GetTableDef(c.proc.Ctx).GetDbId()
+		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "TRUNCATE"); err != nil {
 			return err
 		}
 		if !lineagePlan.enabled {
 			var hasLatestHistory bool
-			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, db, table); err != nil {
+			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID); err != nil {
 				return err
 			}
 			if hasLatestHistory {
@@ -4979,7 +4981,7 @@ func (s *Scope) dropTableSingleResolved(
 	if !c.disableLock &&
 		!isTemp &&
 		c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		if !c.scalarDropLifecycle() {
+		if !c.scopedDropLifecycle() {
 			if err = lockDroppedRelation(c, dbName, tblName, rel, !isView && !isSource); err != nil {
 				return err
 			}

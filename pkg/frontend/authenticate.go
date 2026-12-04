@@ -17,7 +17,6 @@ package frontend
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +31,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/tidwall/btree"
 	"golang.org/x/sync/errgroup"
@@ -1115,7 +1115,7 @@ var (
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		dropTenantCatalogTables("mo_snapshots", "mo_role_rule"),
+		dropTenantCatalogTables("mo_role_rule"),
 	}
 	dropIntegrationTables = []string{
 		"mo_iceberg_refs",
@@ -4479,6 +4479,12 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 				retry = !inTxn && moerr.IsMoErrCode(rtnErr, moerr.ErrLockConflict)
 				return rtnErr
 			}
+		}
+
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, dropTenantCatalogTables(catalog.MO_SNAPSHOTS)); rtnErr != nil {
+			return rtnErr
 		}
 
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, dropIntegrationCatalogSQL)

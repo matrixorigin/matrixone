@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // The regression fixtures here never hand-write a durable rel_createsql. Every

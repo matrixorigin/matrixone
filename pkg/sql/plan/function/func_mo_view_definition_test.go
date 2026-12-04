@@ -17,7 +17,6 @@ package function
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestViewDefinitionFunctionRegistration(t *testing.T) {

@@ -15,11 +15,11 @@
 package motrace
 
 import (
-	"encoding/json"
 	"strings"
 	"unicode/utf8"
 
 	db_holder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const statementOutfileTargetLimit = 4096

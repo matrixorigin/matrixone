@@ -18,11 +18,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
@@ -40,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // ConstructCreateTableSQL used to build CREATE Table statement
@@ -453,7 +452,7 @@ func constructCreateTableSQLWithCommentFormat(
 				indexStr += indexIncludeColumnsToString(includedColumns, colNameToOriginName, legacyStoredComments)
 
 				if indexdef.IndexAlgoParams != "" {
-					val, err := sonic.Get([]byte(indexdef.IndexAlgoParams), "parser")
+					val, err := json.Get([]byte(indexdef.IndexAlgoParams), "parser")
 					// ignore err != nil --> value not found
 					if err == nil {
 						parser, err := val.StrictString()
@@ -479,7 +478,7 @@ func constructCreateTableSQLWithCommentFormat(
 						}
 						indexStr += paramStr
 					} else {
-						val, err = sonic.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
+						val, err = json.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
 						// ignore err != nil --> value not found
 						if err == nil {
 							async, err := val.StrictString()
