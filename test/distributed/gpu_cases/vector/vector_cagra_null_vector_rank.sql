@@ -60,12 +60,20 @@ select category = 1 and v is not null as ok from docs where category = 1 order b
 select id from docs where category = 1 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
 
 -- A filter the index does not serve (tag): the post page is short (its candidates
--- near [0]*8 all have tag <= 150), and mode=auto falls back to a full page.
+-- near [0]*8 all have tag <= 150), and mode=auto falls back to a later branch for a full page.
 -- @regex("Adaptive Top", true)
 explain select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
 select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=post';
 select tag > 150 and v is not null as ok from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=auto';
 select id from docs where tag > 150 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 3 by rank with option 'mode=force';
+
+-- Fewer qualifying rows than LIMIT: tag > 190 keeps 110 rows but only 7 non-NULL
+-- vectors, so post and pre return short pages and mode=auto returns its terminal force
+-- branch, which holds no NULL-vector row; the ids equal mode=force.
+-- @regex("Adaptive Top", true)
+explain select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
+select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=auto';
+select id from docs where tag > 190 order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 10 by rank with option 'mode=force';
 
 -- LIMIT and OFFSET count only rows whose vector is not NULL.
 select v is null as vnull from docs order by l2_distance(v, '[0,0,0,0,0,0,0,0]') limit 2 offset 2 by rank with option 'mode=post';
