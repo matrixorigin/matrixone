@@ -305,6 +305,66 @@ func TestOnDuplicateIrregularMaintenanceUsesOnlyEligibleRows(t *testing.T) {
 	})
 }
 
+func TestReplaceAsyncFulltextPreservesOldRowIdentity(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	logicPlan, err := runOneStmt(mock, t,
+		"replace into constraint_test.docs_ft_async(id, body, payload) values (1, 'replaced', 11), (4, 'new', 44)")
+	require.NoError(t, err)
+	query := logicPlan.GetQuery()
+	require.NotNil(t, query)
+	require.Len(t, query.Steps, 1, "the index is maintained asynchronously")
+	update := query.Nodes[query.Steps[0]]
+	require.Equal(t, planpb.Node_MULTI_UPDATE, update.NodeType)
+	require.Len(t, update.UpdateCtxList, 1)
+	updateCtx := update.UpdateCtxList[0]
+	require.Len(t, updateCtx.DeleteCols, 2)
+	require.Len(t, update.Children, 1)
+	input := query.Nodes[update.Children[0]]
+	require.Equal(t, planpb.Node_LOCK_OP, input.NodeType)
+
+	// Resolve the column MULTI_UPDATE will read through the actual projections.
+	// The new-row placeholder and the captured old RowID can have the same type.
+	resolveDedupInput := func(ref planpb.ColRef) (*planpb.Node, *planpb.ColRef) {
+		pos := ref.ColPos
+		node := input
+		for {
+			require.GreaterOrEqual(t, pos, int32(0))
+			require.Less(t, int(pos), len(node.ProjectList))
+			col := node.ProjectList[pos].GetCol()
+			require.NotNil(t, col)
+			if node.NodeType == planpb.Node_JOIN {
+				require.Equal(t, planpb.Node_DEDUP, node.JoinType)
+				return node, col
+			}
+			require.Contains(t, []planpb.Node_NodeType{planpb.Node_LOCK_OP, planpb.Node_PROJECT}, node.NodeType)
+			require.Len(t, node.Children, 1)
+			require.Zero(t, col.RelPos)
+			pos = col.ColPos
+			node = query.Nodes[node.Children[0]]
+		}
+	}
+
+	for i, name := range []string{catalog.Row_ID, "id"} {
+		join, inputCol := resolveDedupInput(updateCtx.DeleteCols[i])
+		require.NotNil(t, join.DedupJoinCtx)
+		require.Len(t, join.Children, 2)
+		probe := query.Nodes[join.Children[0]]
+		require.Equal(t, planpb.Node_TABLE_SCAN, probe.NodeType)
+		require.Equal(t, "docs_ft_async", probe.ObjRef.ObjName)
+		capturedColumn := ""
+		for _, capture := range join.DedupJoinCtx.OldColCaptureList {
+			if inputCol.RelPos != capture.BuildPlaceholder.RelPos || inputCol.ColPos != capture.BuildPlaceholder.ColPos {
+				continue
+			}
+			probeCol := probe.ProjectList[capture.ProbeSource.ColPos].GetCol()
+			require.NotNil(t, probeCol)
+			capturedColumn = probe.TableDef.Cols[probeCol.ColPos].Name
+			break
+		}
+		require.Equal(t, name, capturedColumn, "delete input must read the captured old column")
+	}
+}
+
 func assertEverySinkStepHasConsumer(t *testing.T, query *planpb.Query) {
 	t.Helper()
 	consumerCount := make([]int, len(query.Steps))
@@ -708,6 +768,59 @@ func TestReduceSinkSinkScanKeepsOtherApplyInput(t *testing.T) {
 	require.Equal(t, []int32{1, 4}, query.Steps)
 	require.Equal(t, []int32{2, 3}, query.Nodes[4].Children,
 		"sink reduction must not replace both APPLY inputs with the sink input")
+}
+
+func TestReduceSinkSinkScanPreservesProjection(t *testing.T) {
+	typ := planpb.Type{Id: int32(types.T_decimal64), Width: 18}
+	input := []*planpb.Expr{GetColExpr(typ, 0, 0), GetColExpr(typ, 0, 1), GetColExpr(typ, 0, 2)}
+	newScale := typ
+	newScale.Scale = 2
+	for _, tc := range []struct {
+		name       string
+		project    []*planpb.Expr
+		orderBy    []*planpb.OrderBySpec
+		limit      *planpb.Expr
+		offset     *planpb.Expr
+		directFold bool
+	}{
+		{name: "empty", directFold: true},
+		{name: "identity", project: input, directFold: true},
+		{name: "prefix", project: input[:2]},
+		{name: "reorder", project: []*planpb.Expr{input[2], input[0], input[1]}},
+		{name: "typed null", project: []*planpb.Expr{GetColExpr(newScale, 0, 0), input[1], input[2]}},
+		{name: "order", project: input, orderBy: []*planpb.OrderBySpec{{Expr: input[0]}}},
+		{name: "limit", project: input, limit: MakePlan2Uint64ConstExprWithType(1)},
+		{name: "offset", project: input, offset: MakePlan2Uint64ConstExprWithType(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := &planpb.Query{
+				Nodes: []*planpb.Node{
+					{NodeType: planpb.Node_VALUE_SCAN, ProjectList: input},
+					{NodeType: planpb.Node_SINK, Children: []int32{0}, ProjectList: input[:2]},
+					{NodeType: planpb.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: tc.project, OrderBy: tc.orderBy, Limit: tc.limit, Offset: tc.offset},
+					{NodeType: planpb.Node_MULTI_UPDATE, Children: []int32{2}},
+				},
+				Steps: []int32{1, 3},
+			}
+
+			reduceSinkSinkScanNodes(query)
+
+			require.Equal(t, []int32{3}, query.Steps)
+			if tc.directFold {
+				require.Equal(t, []int32{0}, query.Nodes[3].Children)
+				return
+			}
+			require.Equal(t, []int32{2}, query.Nodes[3].Children)
+			project := query.Nodes[2]
+			require.Equal(t, planpb.Node_PROJECT, project.NodeType)
+			require.Equal(t, []int32{0}, project.Children)
+			require.Empty(t, project.SourceStep)
+			require.Equal(t, tc.project, project.ProjectList)
+			require.Equal(t, tc.orderBy, project.OrderBy)
+			require.Equal(t, tc.limit, project.Limit)
+			require.Equal(t, tc.offset, project.Offset)
+		})
+	}
 }
 
 func TestReduceSinkSinkScanFoldsChainedSinks(t *testing.T) {
