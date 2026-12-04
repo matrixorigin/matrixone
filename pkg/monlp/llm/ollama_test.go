@@ -16,10 +16,10 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/tmc/langchaingo/llms"
 )
 

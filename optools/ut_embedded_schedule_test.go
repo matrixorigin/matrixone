@@ -15,12 +15,13 @@
 package optools
 
 import (
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const embeddedSetup = `source ./run_ut.sh UT

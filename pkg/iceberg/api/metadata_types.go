@@ -15,9 +15,10 @@
 package api
 
 import (
-	"encoding/json"
 	"strconv"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const MaxMODecimalPrecision = 38

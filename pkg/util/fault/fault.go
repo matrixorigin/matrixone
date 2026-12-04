@@ -25,11 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (
@@ -666,7 +666,7 @@ func ListAllFaultPointsInDomain(domain Domain) string {
 		})
 	}
 
-	data, _ := jsoniter.Marshal(points)
+	data, _ := json.Marshal(points)
 
 	return string(data)
 }

@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -23,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 

@@ -16,10 +16,10 @@ package resource
 
 import (
 	"bytes"
-	"encoding/json"
 	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // AllocationOwnerMaxID mirrors common/mpool.AllocationOwnerMax. This

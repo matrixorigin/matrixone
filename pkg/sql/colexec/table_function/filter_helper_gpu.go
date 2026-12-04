@@ -20,12 +20,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	cuvsfilter "github.com/matrixorigin/matrixone/pkg/cuvs/filter"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 )
 
@@ -55,7 +55,7 @@ func initFilterColumns(build filterColumnBuilder, cols []cuvsfilter.ColumnMeta) 
 	if len(cols) == 0 {
 		return nil
 	}
-	buf, err := sonic.Marshal(cols)
+	buf, err := json.Marshal(cols)
 	if err != nil {
 		return moerr.NewInternalErrorNoCtx(fmt.Sprintf("marshal filter columns: %v", err))
 	}

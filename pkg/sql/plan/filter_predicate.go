@@ -16,11 +16,11 @@ package plan
 
 import (
 	"bytes"
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // Shared predicate-pushdown helpers for GPU vector indexes that use the
