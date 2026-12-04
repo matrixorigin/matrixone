@@ -41,15 +41,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
+type remoteUnlockFault struct {
+	txnID   []byte
+	seen    chan struct{}
+	blocked atomic.Bool
+}
+
+func startSchemaEvolutionUnlockTestCluster(t *testing.T, fault *atomic.Pointer[remoteUnlockFault]) embed.Cluster {
+	t.Helper()
 	require.NoError(t, embed.CloseBaseClusterTests())
 	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
-	type unlockFault struct {
-		txnID   []byte
-		seen    chan struct{}
-		blocked atomic.Bool
-	}
-	var fault atomic.Pointer[unlockFault]
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(2), embed.WithTestAdmissionContext(t.Context()),
 		embed.WithPreStart(func(svc embed.ServiceOperator) {
 			if svc.ServiceType() != metadata.ServiceType_CN {
@@ -80,6 +81,12 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 		fault.Store(nil)
 		require.NoError(t, cluster.Close())
 	})
+	return cluster
+}
+
+func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
+	var fault atomic.Pointer[remoteUnlockFault]
+	cluster := startSchemaEvolutionUnlockTestCluster(t, &fault)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 
@@ -127,7 +134,7 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 	for _, name := range []string{"recover", "shutdown"} {
 		t.Run(name, func(t *testing.T) {
 			taskID := uuid.NewString()
-			f := &unlockFault{seen: make(chan struct{}, 1)}
+			f := &remoteUnlockFault{seen: make(chan struct{}, 1)}
 			registerCtx, stopRegister := context.WithCancel(ctx)
 			defer stopRegister()
 			defer fault.Store(nil)
@@ -199,6 +206,154 @@ func TestCDCRegistrationRemoteUnlockCancellation(t *testing.T) {
 				t.Fatal("exclusive admission did not recover after remote unlock resumed")
 			}
 		})
+	}
+}
+
+func TestPublicationReturnsDuringRemoteUnlock(t *testing.T) {
+	var fault atomic.Pointer[remoteUnlockFault]
+	cluster := startSchemaEvolutionUnlockTestCluster(t, &fault)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+
+	cn0, err := cluster.GetCNService(0)
+	require.NoError(t, err)
+	cn1, err := cluster.GetCNService(1)
+	require.NoError(t, err)
+	connect := func(cn embed.ServiceOperator) *sql.DB {
+		db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		return db
+	}
+	owner, origin := cn0, cn1
+	writer := connect(cn0)
+	admissionSQL := catalog.SchemaEvolutionAdmissionSQL + " for update"
+	var tableID uint64
+	require.NoError(t, writer.QueryRowContext(ctx, admissionSQL).Scan(&tableID))
+	ls0 := lockservice.GetLockServiceByServiceID(cn0.ServiceID())
+	ls1 := lockservice.GetLockServiceByServiceID(cn1.ServiceID())
+	bind, err := ls0.GetLockTableBind(0, catalog.MO_TABLES_ID)
+	require.NoError(t, err)
+	ownerLocks := ls0
+	if bind.ServiceID == ls1.GetServiceID() {
+		owner, origin = cn1, cn0
+		ownerLocks = ls1
+		writer = connect(owner)
+	} else {
+		require.Equal(t, ls0.GetServiceID(), bind.ServiceID)
+	}
+	publisher := connect(origin)
+
+	execSQLRequire(t, ctx, writer, "create account pub_unlock_reader admin_name 'admin' identified by '111'")
+	execSQLRequire(t, ctx, writer, "create database pub_unlock_db")
+	execSQLRequire(t, ctx, writer, "create table pub_unlock_db.src (id int primary key)")
+	const create = "create publication pub_unlock database pub_unlock_db account pub_unlock_reader"
+	for _, step := range []struct {
+		name, statement, tables string
+		duplicate, shutdown     bool
+	}{
+		{name: "create", statement: create, tables: "*"},
+		{name: "rollback", statement: create, tables: "*", duplicate: true},
+		{name: "alter", statement: "alter publication pub_unlock table src", tables: "src"},
+		{name: "restore", statement: "restore database pub_unlock_db {snapshot='pub_unlock_snap'}", tables: "src"},
+		{name: "shutdown", statement: "alter publication pub_unlock table *", tables: "*", shutdown: true},
+	} {
+		if !t.Run(step.name, func(t *testing.T) {
+			if step.name == "restore" {
+				execSQLRequire(t, ctx, writer, "create snapshot pub_unlock_snap for database pub_unlock_db")
+				execSQLRequire(t, ctx, writer, "drop publication pub_unlock")
+			}
+
+			holder, err := writer.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer holder.Rollback()
+			var lockedID uint64
+			require.NoError(t, holder.QueryRowContext(ctx, admissionSQL).Scan(&lockedID))
+			require.Equal(t, tableID, lockedID)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := publisher.ExecContext(ctx, step.statement)
+				done <- err
+			}()
+
+			f := &remoteUnlockFault{seen: make(chan struct{}, 1)}
+			defer fault.Store(nil)
+			require.Eventually(t, func() bool {
+				var txnID []byte
+				ownerLocks.IterLocks(func(id uint64, keys [][]byte, lock lockservice.Lock) bool {
+					if id == catalog.MO_TABLES_ID && slices.ContainsFunc(keys, func(key []byte) bool {
+						return bytes.Contains(key, []byte(catalog.MO_PUBS))
+					}) {
+						lock.IterWaiters(func(waiter lockpb.WaitTxn) bool {
+							txnID = slices.Clone(waiter.TxnID)
+							return false
+						})
+					}
+					return len(txnID) == 0
+				})
+				if len(txnID) == 0 {
+					return false
+				}
+				f.txnID = txnID
+				return true
+			}, 12*time.Second, 10*time.Millisecond, "statement must request the remote admission row")
+			f.blocked.Store(true)
+			fault.Store(f)
+			require.NoError(t, holder.Commit())
+			select {
+			case <-f.seen:
+			case err := <-done:
+				t.Fatalf("statement returned before attempting remote unlock: %v", err)
+			case <-time.After(8 * time.Second):
+				t.Fatal("statement did not reach remote unlock")
+			}
+			select {
+			case err := <-done:
+				if step.duplicate {
+					require.ErrorContains(t, err, "Duplicate entry")
+				} else {
+					require.NoError(t, err)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("publication transaction waited for an unresponsive lock owner")
+			}
+
+			var tables string
+			require.NoError(t, writer.QueryRowContext(ctx, "select table_list from mo_catalog.mo_pubs where account_id=0 and pub_name='pub_unlock'").Scan(&tables))
+			require.Equal(t, step.tables, tables)
+			if step.shutdown {
+				closed := make(chan error, 1)
+				go func() { closed <- origin.Close() }()
+				select {
+				case err := <-closed:
+					require.NoError(t, err)
+				case <-time.After(12 * time.Second):
+					t.Fatal("CN shutdown waited for the unresponsive lock owner")
+				}
+				return
+			}
+
+			lockCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+			defer stop()
+			acquired := make(chan error, 1)
+			go func() {
+				var lockedID uint64
+				acquired <- writer.QueryRowContext(lockCtx, admissionSQL).Scan(&lockedID)
+			}()
+			require.Eventually(t, func() bool {
+				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+			}, 3*time.Second, 10*time.Millisecond, "exclusive admission must wait for acknowledged cleanup")
+			f.blocked.Store(false)
+			select {
+			case err := <-acquired:
+				require.NoError(t, err)
+			case <-lockCtx.Done():
+				t.Fatal("exclusive admission did not recover after remote unlock resumed")
+			}
+		}) {
+			break
+		}
 	}
 }
 
