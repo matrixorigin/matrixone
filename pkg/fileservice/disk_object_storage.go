@@ -275,7 +275,11 @@ func (d *diskObjectStorage) stage(ctx context.Context, key string, r io.Reader, 
 		}
 	}()
 
-	n, err := io.Copy(tempFile, r)
+	var buf []byte
+	put := ioBufferPool.Get(&buf)
+	defer put.Put()
+	// The writer hides ReadFrom, so the copy uses buf.
+	n, err := io.CopyBuffer(struct{ io.Writer }{tempFile}, r, buf)
 	if err != nil {
 		return "", err
 	}
