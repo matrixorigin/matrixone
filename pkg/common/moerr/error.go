@@ -989,6 +989,18 @@ func (e *Error) UnmarshalBinary(data []byte) error {
 	return nil
 }
 
+// JoinWithCleanup preserves the concrete type of a single error so retry
+// classification and wire serialization still see the original *Error.
+func JoinWithCleanup(primary, cleanup error) error {
+	if cleanup == nil {
+		return primary
+	}
+	if primary == nil {
+		return cleanup
+	}
+	return errors.Join(primary, cleanup)
+}
+
 func IsMoErrCode(e error, rc uint16) bool {
 	if e == nil {
 		return rc == Ok

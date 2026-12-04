@@ -54,6 +54,9 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	if hashBuild.DirectInput && (!hashBuild.NeedBatches || hashBuild.IsShuffle || hashBuild.RuntimeFilterSpec != nil) {
 		return moerr.NewInternalError(proc.Ctx, "invalid direct hash build")
 	}
+	// Validate before touching the previous generation. A valid reuse ends any
+	// unpublished named-file ownership before resetting generation fields.
+	hashBuild.cleanupSpillFiles(proc)
 	// A HashBuild can be reused after Reset.  The terminal gate belongs to the
 	// new execution generation; the old MessageBoard is reset by the pipeline
 	// before this generation's consumers are started.
@@ -284,8 +287,7 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 				BudgetRef: ctr.hashmapBuilder.budget,
 			}
 			if err := jm.SetSpillBuildPayload(payload); err != nil {
-				_ = payload.Close()
-				return moerr.NewInternalError(proc.Ctx, err.Error())
+				return moerr.JoinWithCleanup(moerr.NewInternalError(proc.Ctx, err.Error()), payload.Close())
 			}
 			ctr.spillBundle = nil
 		}
@@ -386,7 +388,7 @@ func (hashBuild *HashBuild) build(
 			ctr.hashmapBuilder.mapAllocationAccount,
 			true,
 		); err != nil {
-			retErr = errors.Join(retErr, err)
+			retErr = moerr.JoinWithCleanup(retErr, err)
 		}
 	}()
 
@@ -1493,7 +1495,7 @@ func (hashBuild *HashBuild) materializeSerializedRuntimeFilterChunk(
 			encoders[i](component, row, packer)
 		}
 		if err = packer.Err(); err != nil {
-			return nil, 0, false, errors.Join(
+			return nil, 0, false, moerr.JoinWithCleanup(
 				mpool.ErrAllocationAccountInvariant,
 				err,
 			)
