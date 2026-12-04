@@ -16,7 +16,7 @@ package hashtable
 
 import (
 	"math"
-	"unsafe"
+	"math/bits"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 )
@@ -33,7 +33,7 @@ const (
 	// order.
 	directBytesPerGroup = 32
 	directFloorBytes    = 1 << 20
-	directPointerBytes  = uint64(unsafe.Sizeof((*directPage)(nil)))
+	directPointerBytes  = bits.UintSize / 8 // one page pointer
 )
 
 type directPage = [directPageSlots]uint32
@@ -358,7 +358,7 @@ func (dm *Int64DirectMap) forEachKey(fn func(hashes, values []uint64)) {
 	n := 0
 	flush := func() {
 		if n > 0 {
-			Int64BatchHash(unsafe.Pointer(&keys[0]), &hashes[0], n)
+			hashInt64Keys(keys[:n], hashes[:n])
 			fn(hashes[:n], values[:n])
 			n = 0
 		}

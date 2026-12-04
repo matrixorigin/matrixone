@@ -17,7 +17,6 @@ package hashtable
 import (
 	"math"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/stretchr/testify/require"
@@ -30,6 +29,14 @@ func newTestDirectMap(t *testing.T, selection *AllocationAccountSelection) (*Int
 	dm, err := NewInt64DirectMap(ht)
 	require.NoError(t, err)
 	return ht, dm
+}
+
+// hashesOf returns the hashes the hash table gives keys. The table's batch
+// calls hash only when the first hash is zero, so these need no key pointer.
+func hashesOf(keys []uint64) []uint64 {
+	hashes := make([]uint64, len(keys))
+	hashInt64Keys(keys, hashes)
+	return hashes
 }
 
 // insertDirect publishes one chunk and returns its values and whether the
@@ -106,8 +113,7 @@ func TestInt64DirectMapGivesFirstSeenValuesAndHashTableHashes(t *testing.T) {
 			for start := 0; start < len(firstSeen); start += 256 {
 				chunk := firstSeen[start:min(start+256, len(firstSeen))]
 				require.NoError(t, reference.InsertBatch(len(chunk),
-					make([]uint64, len(chunk)), unsafe.Pointer(&chunk[0]),
-					make([]uint64, len(chunk))))
+					hashesOf(chunk), nil, make([]uint64, len(chunk))))
 			}
 			require.Equal(t,
 				reference.FillGroupHashes(make([]uint64, len(want))),
@@ -120,15 +126,14 @@ func TestInt64DirectMapGivesFirstSeenValuesAndHashTableHashes(t *testing.T) {
 			found := make([]uint64, 256)
 			for start := 0; start < len(firstSeen); start += 256 {
 				chunk := firstSeen[start:min(start+256, len(firstSeen))]
-				ht.FindBatch(len(chunk), make([]uint64, len(chunk)),
-					unsafe.Pointer(&chunk[0]), found[:len(chunk)])
+				ht.FindBatch(len(chunk), hashesOf(chunk), nil, found[:len(chunk)])
 				for row, key := range chunk {
 					require.Equal(t, want[key], found[row])
 				}
 			}
 			fresh := []uint64{keys[0] ^ 1<<62}
 			values := make([]uint64, 1)
-			require.NoError(t, ht.InsertBatch(1, make([]uint64, 1), unsafe.Pointer(&fresh[0]), values))
+			require.NoError(t, ht.InsertBatch(1, hashesOf(fresh), nil, values))
 			require.Equal(t, uint64(len(want)+1), values[0])
 		})
 	}
@@ -210,8 +215,7 @@ func TestInt64DirectMapFailedAllocationChangesNothing(t *testing.T) {
 	// The hash table still fits next to the page, and takes the keys.
 	require.NoError(t, dm.TransferTo(ht, 2))
 	dm.Free()
-	keys := []uint64{1, 2}
-	ht.FindBatch(2, make([]uint64, 2), unsafe.Pointer(&keys[0]), found)
+	ht.FindBatch(2, hashesOf([]uint64{1, 2}), nil, found)
 	require.Equal(t, []uint64{1, 2}, found)
 	ht.Free()
 	completeHashTableAllocation(t, registry, account)
