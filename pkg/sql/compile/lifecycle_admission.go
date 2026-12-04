@@ -374,25 +374,19 @@ func (c *Compile) scalarReplacementProtected(database, table string, databaseID,
 	if err != nil || fk {
 		return fk, err
 	}
-	// User snapshots are owned by the actor catalog. SYS also contains
-	// cross-account history and the reserved branch protection snapshots.
-	if accountID != catalog.System_Account {
-		protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-			return c.runSqlWithResultAndOptions(sql, int32(accountID), executor.StatementOption{}.WithDisableLog())
-		}, []string{alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false)})
-		if err != nil || protected {
-			return protected, err
-		}
+	query := func(owner uint32, sql string) (executor.Result, error) {
+		return c.runSqlWithResultAndOptions(sql, int32(owner), executor.StatementOption{}.WithDisableLog())
 	}
-	sqls := []string{
+	protected, err := alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
+		return query(catalog.System_Account, sql)
+	}, []string{
 		alterDataBranchParticipationSQL(physicalID),
-		alterDataBranchHistoricalSnapshotSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false),
-		alterDataBranchHistoricalPitrSourceProbeSQL(accountName, databaseID, physicalID, logicalID, false),
 		fmt.Sprintf("select 1 from mo_catalog.mo_snapshots where kind='branch' and sname in (%s,%s) limit 1", sqlquote.String(fmt.Sprintf("__mo_branch_%d", physicalID)), sqlquote.String(fmt.Sprintf("__mo_branch_%d", logicalID))),
+	})
+	if err != nil || protected {
+		return protected, err
 	}
-	return alterDataBranchHistoricalSourceExists(func(sql string) (executor.Result, error) {
-		return c.runSqlWithResultAndOptions(sql, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog())
-	}, sqls)
+	return alterCopyHistoricalSourceExists(query, accountID, accountName, databaseID, physicalID, logicalID, false)
 }
 
 func (c *Compile) replacementHasCatalogForeignKeys(accountID uint32, database, table string) (bool, error) {

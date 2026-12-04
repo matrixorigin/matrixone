@@ -276,7 +276,7 @@ func loadHistoricalSnapshotTableIDs(
 	ctx context.Context, bh BackgroundExec, sources []databranchutils.HistoricalSource, tableIDs []uint64,
 ) ([]uint64, error) {
 	var tables []uint64
-	for _, query := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs) {
+	for _, query := range databranchutils.HistoricalSnapshotTableQueries(sources, tableIDs, 0) {
 		results, err := historicalLineageQuery(ctx, bh, query)
 		if err != nil {
 			return nil, err

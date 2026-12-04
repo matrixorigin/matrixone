@@ -92,8 +92,9 @@ func (d BranchReclaimDag) HistoricalSnapshotSourcesForRetiredBranches(
 // HistoricalSnapshotTableQueries looks up actual catalog membership at each
 // user snapshot. Multiple scopes at the same cut share one read. Different
 // cuts require distinct statements because the executor shares its snapshot
-// operator across scans in one statement.
-func HistoricalSnapshotTableQueries(sources []HistoricalSource, tableIDs []uint64) []string {
+// operator across scans in one statement. A nonzero logical ID also matches
+// earlier physical generations of the same table.
+func HistoricalSnapshotTableQueries(sources []HistoricalSource, tableIDs []uint64, logicalID uint64) []string {
 	if len(tableIDs) == 0 {
 		return nil
 	}
@@ -118,11 +119,14 @@ func HistoricalSnapshotTableQueries(sources []HistoricalSource, tableIDs []uint6
 		}
 		byTimestamp[source.OldestTS] = scope
 	}
-	tables := catalogObjectIDsSQL(tableIDs)
+	tables := "rel_id in (" + catalogObjectIDsSQL(tableIDs) + ")"
+	if logicalID != 0 {
+		tables = fmt.Sprintf("(%s or rel_logical_id = %d)", tables, logicalID)
+	}
 	reads := make([]string, 0, len(byTimestamp))
 	for _, ts := range slices.Sorted(maps.Keys(byTimestamp)) {
 		reads = append(reads, fmt.Sprintf(
-			"select rel_id from %s.%s {MO_TS = %d} where rel_id in (%s)%s",
+			"select rel_id from %s.%s {MO_TS = %d} where %s%s",
 			catalog.MO_CATALOG, catalog.MO_TABLES, ts, tables, byTimestamp[ts].predicate(),
 		))
 	}

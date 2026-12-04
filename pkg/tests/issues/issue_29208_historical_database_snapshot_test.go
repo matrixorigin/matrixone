@@ -231,3 +231,72 @@ func TestIssue29208CopyAlterMatchesDatabaseSnapshotIdentity(t *testing.T) {
 		require.Equal(t, 7, value)
 	})
 }
+
+func TestIssue29208CopyAlterChecksSnapshotTableMembership(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		sys := openIssue277xxDB(t, cn.GetServiceConfig().CN.Frontend.Port)
+		t.Cleanup(func() { sys.Close() })
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const account = "issue29208_snapshot_membership"
+		execSQLRequire(t, ctx, sys, "create account "+account+" admin_name 'admin' identified by '111'")
+		t.Cleanup(func() { issue29208Cleanup(t, sys, "drop account "+account) })
+		tenant := issue29208OpenTenant(t, account, cn)
+
+		for _, scope := range []string{"database", "account", "cluster"} {
+			t.Run(scope, func(t *testing.T) {
+				db := tenant
+				if scope == "cluster" {
+					db = sys
+				}
+				database := "issue29208_membership_" + scope
+				snapshot := "issue29208_cut_" + scope
+				original := database + ".items"
+				late := database + ".later"
+				create := func(relation string) {
+					t.Helper()
+					execSQLRequire(t, ctx, db, "create table "+relation+"(id int primary key, v int)")
+					execSQLRequire(t, ctx, db, "insert into "+relation+" values (1,7)")
+				}
+				replace := func(relation string) string {
+					return "alter table " + relation + " drop column v, add column v int default 13, algorithm=copy"
+				}
+				assertValue := func(relation string, want int) {
+					t.Helper()
+					var value int
+					require.NoError(t, db.QueryRowContext(ctx, "select v from "+relation+" where id=1").Scan(&value))
+					require.Equal(t, want, value)
+				}
+				execSQLRequire(t, ctx, db, "create database "+database)
+				defer issue29208Cleanup(t, db, "drop database if exists "+database)
+				create(original)
+				target := scope
+				if scope == "database" {
+					target += " " + database
+				}
+				execSQLRequire(t, ctx, db, "create snapshot "+snapshot+" for "+target)
+				defer issue29208Cleanup(t, db, "drop snapshot "+snapshot)
+				execSQLRequire(t, ctx, db, "alter table "+original+" modify column v int default 9, algorithm=copy")
+				_, err := db.ExecContext(ctx, replace(original))
+				require.ErrorContains(t, err, "data-branch lineage cannot drop and add column 'v'")
+
+				create(late)
+				txn, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer txn.Rollback()
+				_, err = txn.ExecContext(ctx, "/* cloud_nonuser */ "+replace(late))
+				require.NoError(t, err)
+				require.NoError(t, txn.Commit())
+				assertValue(late, 13)
+
+				execSQLRequire(t, ctx, db, "drop table "+original)
+				create(original)
+				execSQLRequire(t, ctx, db, replace(original))
+				assertValue(original, 13)
+				assertValue(original+" {snapshot='"+snapshot+"'}", 7)
+			})
+		}
+	})
+}
