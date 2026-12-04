@@ -65,7 +65,7 @@ jobs:
           export CGO_CFLAGS="-I$PWD/cgo -I$PWD/thirdparties/install/include"
           export CGO_LDFLAGS="-L$PWD/cgo -lmo -Wl,-rpath,$PWD/cgo -L$PWD/thirdparties/install/lib -lusearch_c -Wl,-rpath,$PWD/thirdparties/install/lib -lm"
           go test -mod=readonly -vet=off -tags matrixone_test -c -o "$RUNNER_TEMP/s3-post-commit-fileservice.test" ./pkg/fileservice
-      - name: Run and verify the three real S3 cases
+      - name: "Live S3: object operations, streaming upload, prefix tree"
         timeout-minutes: 6
         env:
           IDC_ENDPOINT: ${{ secrets.S3ENDPOINT }}
