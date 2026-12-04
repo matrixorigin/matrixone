@@ -1,0 +1,83 @@
+drop account if exists dist_iceberg_access;
+create account dist_iceberg_access admin_name 'admin' identified by '111';
+select account_id from mo_catalog.mo_account where account_name = 'dist_iceberg_access';
+select current_user_id();
+create iceberg catalog dist_iceberg_access_cat with ('uri' = 'https://catalog.example.com/rest', 'type' = 'rest');
+select catalog_id from mo_catalog.mo_iceberg_catalogs where account_id = {{access_account_id}} and name = 'dist_iceberg_access_cat';
+select current_role_id();
+select current_user_id();
+call iceberg_register_access('dist_iceberg_access_cat', 'external_principal=tenant-admin,endpoint=s3.example.com,region=us-east-1,bucket=mo-iceberg');
+➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  external_principal[12,0,0]  ¦  scope_type[12,0,0]  𝄀
+register_access  ¦  committed  ¦  1  ¦  1  ¦  tenant-admin  ¦  account
+select scope_type, account_id = {{access_account_id}} as correct_account, policy_state
+from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
+➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  policy_state[12,16,0]  𝄀
+account  ¦  1  ¦  enabled
+call iceberg_register_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}},role_id={{access_role_id}},user_id=0,external_principal=cluster-admin,endpoint=s3.example.com,region=us-east-1,bucket=mo-iceberg');
+➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  external_principal[12,0,0]  ¦  scope_type[12,0,0]  𝄀
+register_access  ¦  committed  ¦  1  ¦  1  ¦  cluster-admin  ¦  cluster
+select scope_type, account_id = if(scope_type = 'cluster', 0, {{access_account_id}}) as correct_account,
+allowed_catalog_uri, allowed_endpoint, allowed_region, allowed_bucket, policy_state,
+created_by = if(scope_type = 'cluster', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator
+from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}} order by scope_type;
+➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  allowed_catalog_uri[12,2048,0]  ¦  allowed_endpoint[12,1024,0]  ¦  allowed_region[12,128,0]  ¦  allowed_bucket[12,1024,0]  ¦  policy_state[12,16,0]  ¦  correct_creator[-6,8,0]  𝄀
+account  ¦  1  ¦  https://catalog.example.com/rest  ¦  s3.example.com  ¦  us-east-1  ¦  mo-iceberg  ¦  enabled  ¦  1  𝄀
+cluster  ¦  1  ¦  https://catalog.example.com/rest  ¦  s3.example.com  ¦  us-east-1  ¦  mo-iceberg  ¦  enabled  ¦  1
+select external_principal, account_id = {{access_account_id}} as correct_account,
+mo_role_id = {{access_role_id}} as correct_role,
+mo_user_id = if(external_principal = 'cluster-admin', 0, {{access_admin_id}}) as correct_user,
+created_by = if(external_principal = 'cluster-admin', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator
+from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}} order by external_principal;
+➤ external_principal[12,1024,0]  ¦  correct_account[-6,8,0]  ¦  correct_role[-6,8,0]  ¦  correct_user[-6,8,0]  ¦  correct_creator[-6,8,0]  𝄀
+cluster-admin  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+tenant-admin  ¦  1  ¦  1  ¦  1  ¦  1
+call iceberg_register_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}},role_id={{access_role_id}},user_id=0,external_principal=cluster-admin,endpoint=s3.example.com,region=us-east-1,bucket=mo-iceberg');
+invalid input: cluster Iceberg access registration requires moadmin role
+call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
+invalid input: cluster Iceberg access unregistration requires moadmin role
+select scope_type, account_id = if(scope_type = 'cluster', 0, {{access_account_id}}) as correct_account,
+allowed_catalog_uri, allowed_endpoint, allowed_region, allowed_bucket, policy_state,
+created_by = if(scope_type = 'cluster', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator, version
+from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}} order by scope_type;
+➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  allowed_catalog_uri[12,2048,0]  ¦  allowed_endpoint[12,1024,0]  ¦  allowed_region[12,128,0]  ¦  allowed_bucket[12,1024,0]  ¦  policy_state[12,16,0]  ¦  correct_creator[-6,8,0]  ¦  version[-5,64,0]  𝄀
+account  ¦  1  ¦  https://catalog.example.com/rest  ¦  s3.example.com  ¦  us-east-1  ¦  mo-iceberg  ¦  enabled  ¦  1  ¦  1  𝄀
+cluster  ¦  1  ¦  https://catalog.example.com/rest  ¦  s3.example.com  ¦  us-east-1  ¦  mo-iceberg  ¦  enabled  ¦  1  ¦  1
+select external_principal, account_id = {{access_account_id}} as correct_account,
+mo_role_id = {{access_role_id}} as correct_role,
+mo_user_id = if(external_principal = 'cluster-admin', 0, {{access_admin_id}}) as correct_user,
+created_by = if(external_principal = 'cluster-admin', {{access_moadmin_id}}, {{access_admin_id}}) as correct_creator,
+scope_json, version
+from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}} order by external_principal;
+➤ external_principal[12,1024,0]  ¦  correct_account[-6,8,0]  ¦  correct_role[-6,8,0]  ¦  correct_user[-6,8,0]  ¦  correct_creator[-6,8,0]  ¦  scope_json[-1,2147483647,0]  ¦  version[-5,64,0]  𝄀
+cluster-admin  ¦  1  ¦  1  ¦  1  ¦  1  ¦  {}  ¦  1  𝄀
+tenant-admin  ¦  1  ¦  1  ¦  1  ¦  1  ¦  {}  ¦  1
+call iceberg_unregister_access('dist_iceberg_access_cat', 'scope=cluster,account_id={{access_account_id}}');
+➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  scope_type[12,0,0]  𝄀
+unregister_access  ¦  committed  ¦  1  ¦  1  ¦  cluster
+select scope_type, account_id = {{access_account_id}} as correct_account, policy_state
+from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
+➤ scope_type[12,16,0]  ¦  correct_account[-6,8,0]  ¦  policy_state[12,16,0]  𝄀
+account  ¦  1  ¦  enabled
+select external_principal, account_id = {{access_account_id}} as correct_account,
+mo_role_id = {{access_role_id}} as correct_role, mo_user_id = {{access_admin_id}} as correct_user
+from mo_catalog.mo_iceberg_principal_map
+where catalog_id = {{access_catalog_id}} and external_principal = 'tenant-admin';
+➤ external_principal[12,1024,0]  ¦  correct_account[-6,8,0]  ¦  correct_role[-6,8,0]  ¦  correct_user[-6,8,0]  𝄀
+tenant-admin  ¦  1  ¦  1  ¦  1
+call iceberg_unregister_access('dist_iceberg_access_cat');
+➤ operation[12,0,0]  ¦  status[12,0,0]  ¦  account_id[4,0,0]  ¦  catalog_id[-5,0,0]  ¦  scope_type[12,0,0]  𝄀
+unregister_access  ¦  committed  ¦  1  ¦  1  ¦  account
+select count(*) as remaining_policies from mo_catalog.mo_iceberg_residency_policy where catalog_id = {{access_catalog_id}};
+➤ remaining_policies[-5,64,0]  𝄀
+0
+select count(*) as remaining_principals from mo_catalog.mo_iceberg_principal_map where catalog_id = {{access_catalog_id}};
+➤ remaining_principals[-5,64,0]  𝄀
+0
+drop iceberg catalog dist_iceberg_access_cat;
+select count(*) as remaining_catalogs from mo_catalog.mo_iceberg_catalogs where name = 'dist_iceberg_access_cat';
+➤ remaining_catalogs[-5,64,0]  𝄀
+0
+drop account dist_iceberg_access;
+select count(*) as remaining_accounts from mo_catalog.mo_account where account_name = 'dist_iceberg_access';
+➤ remaining_accounts[-5,64,0]  𝄀
+0
