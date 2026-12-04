@@ -16,11 +16,11 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type Capability string

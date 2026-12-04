@@ -16,7 +16,6 @@ package iscp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -33,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"

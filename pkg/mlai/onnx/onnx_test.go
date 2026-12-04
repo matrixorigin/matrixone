@@ -16,10 +16,10 @@ package onnx
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

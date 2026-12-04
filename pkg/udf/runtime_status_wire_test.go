@@ -16,8 +16,8 @@ package udf
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"github.com/matrixorigin/matrixone/pkg/pb/query"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 	"os"
 	"testing"

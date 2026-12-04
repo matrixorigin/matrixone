@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "null_with_function",
+  "create_sql": "CREATE TABLE null_with_function (id INT PRIMARY KEY, d DOUBLE, payload VARCHAR(24),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, CHECK (NULLIF(payload,'allowed') IS NULL))",
+  "schema_hash": "5cdfd820b1bfad8c5cb840e319c44a79a08d36f2face0efd3d6f3f418f2b5b00",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "null_with_function",
+      "schema_hash": "5cdfd820b1bfad8c5cb840e319c44a79a08d36f2face0efd3d6f3f418f2b5b00",
+      "objects": [
+        {
+          "name": "01a23966-a6e9-7e4c-85f1-234415a1e331_00000",
+          "stats": "AaI5ZqbpfkyF8SNEFaHjMQAAMDFhMjM5NjYtYTZlOS03ZTRjLTg1ZjEtMjM0NDE1YTFlMzMxXzAwMDAwAVQCAADEAQAAJwcAAAIAAAABAAAAAQAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAAAAAAAABAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FlgEAACZCgAAAg==",
+          "tombstone": false,
+          "size": 1112,
+          "sha256": "fe8086737b3871c71b8e8a73484d49b672bfbaaab2b01eb10fad8aa1d129311a",
+          "fixture_path": "objects/01a23966-a6e9-7e4c-85f1-234415a1e331_00000"
+        }
+      ]
+    }
+  ]
+}

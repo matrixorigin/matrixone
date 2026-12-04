@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"strconv"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/udf/udferr"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/apache/arrow-go/v18/arrow/flight/gen/flight"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"

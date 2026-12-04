@@ -15,7 +15,6 @@
 package function
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -28,7 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	utiljson "github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -183,7 +182,7 @@ func moFeatureAppendPrettyResult(rs *vector.FunctionResult[types.Varlena], ok bo
 		"old": old,
 		"now": now,
 	}
-	return rs.AppendBytes(utiljson.Pretty(out), false)
+	return rs.AppendBytes(json.Pretty(out), false)
 }
 
 func moFeatureValidateLimitTarget(proc *process.Process, exec executor.SQLExecutor, featureCode, scope string) error {

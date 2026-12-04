@@ -255,6 +255,34 @@ func TestTableMetaReaderMaterializesAppendableVisibility(t *testing.T) {
 	}
 	require.Equal(t, []int64{2, 3}, live)
 
+	t.Run("transaction tail preserves appendable visibility", func(t *testing.T) {
+		reader := &TableMetaReader{table: tbl, fs: fs, snapshot: types.BuildTS(2, 0),
+			txnOffset: len(txn.writes), pState: state, sinkerOption: txn.SinkerCapacityOption()}
+		defer reader.Close()
+		data := colexec.AllocCNS3ResultBat(false, mp)
+		defer data.Clean(mp)
+		_, err := reader.ReadForClone(ctx, mp, data)
+		require.NoError(t, err)
+		keys := make([]int64, 0, 1)
+		for _, bat := range reader.cloneTail.data {
+			keys = append(keys, vector.MustFixedColWithTypeCheck[int64](bat.Vecs[0])...)
+		}
+		require.Equal(t, []int64{2}, keys, "future and deleted appendable rows must not enter the transaction tail")
+		for i := range data.RowCount() {
+			stats := objectio.ObjectStats(data.Vecs[1].GetBytesAt(i))
+			require.Equal(t, shared.ObjectName(), stats.ObjectName(), "the immutable source remains a reference")
+		}
+		tombstones := colexec.AllocCNS3ResultBat(true, mp)
+		defer tombstones.Clean(mp)
+		_, err = reader.ReadForClone(ctx, mp, tombstones)
+		require.NoError(t, err)
+		ids := make([]types.Rowid, 0, 2)
+		for _, bat := range reader.cloneTail.tombstones {
+			ids = append(ids, vector.MustFixedColWithTypeCheck[types.Rowid](bat.Vecs[0])...)
+		}
+		require.ElementsMatch(t, []types.Rowid{id, sharedID}, ids)
+	})
+
 	// Fail the actual mixed-object collection after the replacement object is
 	// persisted. The already committed shared source must survive cleanup.
 	fs.armPostPersistFailure(func() bool { return true })
@@ -278,9 +306,12 @@ func TestTableMetaReaderMaterializesEvolvedAppendableLayout(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		secondSeq uint16
+		cloneRows bool
 	}{
 		{name: "missing tail column", secondSeq: 1},
 		{name: "missing interior column", secondSeq: 2},
+		{name: "clone rows/missing tail column", secondSeq: 1, cloneRows: true},
+		{name: "clone rows/missing interior column", secondSeq: 2, cloneRows: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn, _, fs, table := newR32MaterializingFixture(t)
@@ -319,17 +350,39 @@ func TestTableMetaReaderMaterializesEvolvedAppendableLayout(t *testing.T) {
 			reader := &TableMetaReader{
 				table: table, fs: fs, snapshot: types.BuildTS(2, 0), pState: state, sinkerOption: txn.SinkerCapacityOption(),
 			}
+			assertRows := func(rows *batch.Batch) {
+				require.Equal(t, 1, rows.RowCount())
+				require.Equal(t, []int64{7}, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[0]))
+				require.Equal(t, []int64{42}, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[1]))
+				require.Equal(t, intType, *rows.Vecs[2].GetType())
+				require.True(t, rows.Vecs[2].IsNull(0))
+			}
+			wroteRows := false
+			if tc.cloneRows {
+				reader.writeCloneRows = func(rows *batch.Batch) error {
+					wroteRows = true
+					assertRows(rows)
+					return nil
+				}
+			}
 			out := colexec.AllocCNS3ResultBat(false, mp)
 			defer out.Clean(mp)
 			before := fs.persistedSnapshot()
 			_, err = reader.Read(ctx, nil, nil, mp, out)
 			if tc.secondSeq == 2 {
 				require.ErrorContains(t, err, "column sequence 1 is missing within block layout")
+				require.False(t, wroteRows, "invalid source must not reach the destination writer")
 				require.Zero(t, out.RowCount())
 				require.Equal(t, before, fs.persistedSnapshot())
 				return
 			}
 			require.NoError(t, err)
+			if tc.cloneRows {
+				require.True(t, wroteRows, "visible source values must reach the destination writer")
+				require.Zero(t, out.RowCount())
+				require.Equal(t, before, fs.persistedSnapshot())
+				return
+			}
 			require.Equal(t, 1, out.RowCount())
 			written := r32FirstOutBatchStats(t, out)
 			require.NotEqual(t, sourceStats.ObjectName(), written.ObjectName())
@@ -338,11 +391,7 @@ func TestTableMetaReaderMaterializesEvolvedAppendableLayout(t *testing.T) {
 			rows, release, err := objectReader.LoadColumns(ctx, []uint16{0, 1, 2}, nil, 0, mp)
 			require.NoError(t, err)
 			defer release()
-			require.Equal(t, 1, rows.RowCount())
-			require.Equal(t, []int64{7}, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[0]))
-			require.Equal(t, []int64{42}, vector.MustFixedColWithTypeCheck[int64](rows.Vecs[1]))
-			require.Equal(t, intType, *rows.Vecs[2].GetType())
-			require.True(t, rows.Vecs[2].IsNull(0))
+			assertRows(rows)
 		})
 	}
 }

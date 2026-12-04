@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "dated_keyed",
+  "create_sql": "CREATE TABLE dated_keyed (id INT,d DOUBLE,stamp DATE,b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED,PRIMARY KEY(id,stamp),KEY ix_stamp(stamp))",
+  "schema_hash": "f82d613944f5bc30767f42ee0a1e86daab5d99bb04549d58908c2341ee497df7",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "dated_keyed",
+      "schema_hash": "f82d613944f5bc30767f42ee0a1e86daab5d99bb04549d58908c2341ee497df7",
+      "objects": [
+        {
+          "name": "01a23739-43d1-79bb-a1df-2a6e8381d090_00000",
+          "stats": "AaI3OUPRebuh3ypug4HQkAAAMDFhMjM3MzktNDNkMS03OWJiLWExZGYtMmE2ZTgzODFkMDkwXzAwMDAwAY0CAAACAgAAHwgAAAIAAAABAAAAOhUBQRcLRoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACDoVAUEXC0aBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAiAPc8EAADfCwAAAg==",
+          "tombstone": false,
+          "size": 1231,
+          "sha256": "eb270746737ff60d5aa517c1d1acd54f6ba4db343b8f953612504dd07bcc7164",
+          "fixture_path": "objects/01a23739-43d1-79bb-a1df-2a6e8381d090_00000"
+        }
+      ]
+    },
+    {
+      "role": "index",
+      "index_name": "ix_stamp",
+      "source_table": "__mo_index_secondary_01a23736-ec41-74d7-9f62-138f3c6518dd",
+      "schema_hash": "5933a5c55cab5179cd4d71e8cdc0900e3800c326a9a128b180755a45c9ce5b13",
+      "objects": [
+        {
+          "name": "01a2373b-0d70-7419-93a9-2bde9eeaf03c_00000",
+          "stats": "AaI3Ow1wdBmTqSvenurwPAAAMDFhMjM3M2ItMGQ3MC03NDE5LTkzYTktMmJkZTllZWFmMDNjXzAwMDAwAdEBAABlAQAANwUAAAIAAAABAAAAQRcLRoBGAToVAUEXC0aAAAAAAAAAAAAAAAAAAAAAEEEXC0aBRgE6FQFBFwtGgQAAAAAAAAAAAAAAAAAAABCAPXYDAADFBwAAAg==",
+          "tombstone": false,
+          "size": 886,
+          "sha256": "80c0ef13541e8cbac14764fd05661e09cc6d626d33d0e4b30ce6f949b10c4b9d",
+          "fixture_path": "objects/01a2373b-0d70-7419-93a9-2bde9eeaf03c_00000"
+        }
+      ]
+    }
+  ]
+}

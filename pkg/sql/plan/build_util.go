@@ -1602,7 +1602,7 @@ func isNewDDLLiteralDefaultConversionError(
 	if purpose != defaultExprForDDL || expressionDefault {
 		return false
 	}
-	num, ok := bareLiteralDefaultSource(semanticExpr)
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
 	if !ok {
 		return false
 	}
@@ -1615,12 +1615,9 @@ func isNewDDLLiteralDefaultConversionError(
 		moerr.IsMoErrCode(err, moerr.ErrOutOfRange)
 }
 
-// bareLiteralDefaultSource returns the literal behind a bare DEFAULT source:
-// a plain NumVal, or a NumVal in a single leading unary minus or unary plus,
-// which the parser emits for unparenthesized signed literals. The sign
-// belongs to the literal's constant value; parenthesized expression defaults
-// are never unwrapped.
-func bareLiteralDefaultSource(semanticExpr tree.Expr) (*tree.NumVal, bool) {
+// bareLiteralWithOptionalSign recognizes a literal and a single leading SQL
+// sign. Callers choose whether parentheses are meaningful in their context.
+func bareLiteralWithOptionalSign(semanticExpr tree.Expr) (*tree.NumVal, bool) {
 	switch expr := semanticExpr.(type) {
 	case *tree.NumVal:
 		return expr, true
@@ -1686,7 +1683,7 @@ func newDDLNumericLiteralDefaultExceedsCharWidth(
 	if expressionDefault || proc == nil {
 		return false
 	}
-	num, ok := bareLiteralDefaultSource(semanticExpr)
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
 	if !ok {
 		return false
 	}

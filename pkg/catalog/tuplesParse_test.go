@@ -16,6 +16,7 @@ package catalog
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -26,6 +27,34 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGenCreateTableTupleReleasesRejectedAllocation(t *testing.T) {
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(64 << 10)
+	require.NoError(t, err)
+	m := mpool.MustNewZero()
+	t.Cleanup(func() { mpool.DeleteMPool(m) })
+	view, err := m.WithAccount(account, mpool.AllocationOwnerMin, mpool.AllocationSiteMin, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	packer := types.NewPacker()
+	defer packer.Close()
+	before := account.Snapshot().Used
+	bat, err := GenCreateTableTuple(Table{TableId: 10001, Viewdef: strings.Repeat("x", 1<<20)}, view, packer)
+	require.Error(t, err)
+	require.Nil(t, bat)
+	require.Equal(t, before, account.Snapshot().Used, "rejected tuples must release their earlier column allocations")
+	require.Zero(t, m.CurrNB())
+	// The same account remains usable after the rejected CREATE.
+	bat, err = GenCreateTableTuple(Table{TableId: 10002, Viewdef: "select 1"}, view, packer)
+	require.NoError(t, err)
+	require.Equal(t, "select 1", string(bat.Vecs[MO_TABLES_VIEWDEF_IDX].GetBytesAt(0)))
+	bat.Clean(view)
+	require.Equal(t, before, account.Snapshot().Used)
+	account.Seal()
+	_, err = registry.Finalize(account)
+	require.NoError(t, err)
+}
 
 func TestGenCreateTableTuplePreservesExplicitCreatedTime(t *testing.T) {
 	m := mpool.MustNew("created-time")

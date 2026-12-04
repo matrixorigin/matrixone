@@ -114,6 +114,9 @@ message Literal {
   // could round or reject the value differently, so persisted owners carrying
   // this bit require the Decimal256 literal protocol fence.
   bool decimal_literal_requires_v82 = 30;
+  // Source category of a folded native floating expression for BIT_COUNT:
+  // 0 = ordinary real literal, 1 = arithmetic, 2 = transparent cast.
+  uint32 float_conversion_source = 31;
 }
 
 // Bounded param for prepared statement.  User fill on execution.
@@ -272,6 +275,9 @@ message Function {
   // overload while optimizers still distinguish it from an implicit cast.
   // Older CNs safely ignore this unknown field and execute the legacy overload.
   bool syntax_explicit_cast = 5;
+  // Selects main's conversion rules for an untagged ENUM call when its
+  // operands do not identify the writer. 4.2 used release-specific rules.
+  bool mysql_enum_conversion = 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
 }

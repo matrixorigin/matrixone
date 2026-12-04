@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -24,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func (builder *QueryBuilder) buildJSONTable(tbl *tree.TableFunction, ctx *BindContext, exprs []*plan.Expr) (int32, error) {

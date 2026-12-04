@@ -423,7 +423,7 @@ func usesReleasedIntegerArguments(ctx context.Context, name string) bool {
 	case "format", "makedate", "maketime":
 		return function.LegacySpecialConsumers(ctx)
 	case "random_bytes":
-		return function.ReleasedRandomBytesForTableDump(ctx)
+		return function.V42TableDumpBinding(ctx)
 	}
 	return false
 }

@@ -15,7 +15,6 @@
 package diagnostic
 
 import (
-	"encoding/json"
 	"math"
 	"math/rand/v2"
 	"sort"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
 	iscpmeta "github.com/matrixorigin/matrixone/pkg/iscp/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	ivfflatrt "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/runtime"
 )
 
