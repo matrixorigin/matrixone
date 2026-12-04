@@ -16,7 +16,9 @@ package disttae
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -36,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"go.uber.org/zap"
-	"sync"
 )
 
 const DefaultLoadParallism = 20
@@ -96,13 +97,6 @@ func useBoundedVisibleStateRange(ctx context.Context) bool {
 		engine.ChangeRangeLimitFromContext(ctx).Enabled()
 }
 
-type queuedChangeBatch struct {
-	data      *batch.Batch
-	tombstone *batch.Batch
-	hint      engine.ChangesHandle_Hint
-	mp        *mpool.MPool
-}
-
 type PartitionChangesHandle struct {
 	currentChangeHandle engine.ChangesHandle
 	currentPSFrom       types.TS
@@ -123,9 +117,11 @@ type PartitionChangesHandle struct {
 	outputMP            *mpool.MPool
 	fs                  fileservice.FileService
 
-	bufferedBatches     []queuedChangeBatch
+	stagedRange         *changeRangeBuffer
 	currentRangeDrained bool
 	boundedVisibleState bool
+	visibleResources    engine.VisibleStateRecoveryResources
+	visibleStartRel     engine.Relation
 }
 
 func NewPartitionChangesHandle(
@@ -160,6 +156,13 @@ func NewPartitionChangesHandle(
 		mp:                  mp,
 		fs:                  tbl.getTxn().engine.fs,
 		boundedVisibleState: useBoundedVisibleStateRange(ctx),
+	}
+	if snapshotReadPolicy == engine.SnapshotReadPolicyVisibleState {
+		handle.visibleResources = engine.VisibleStateRecoveryResourcesFromContext(ctx)
+		handle.visibleStartRel = engine.VisibleStateStartRelationFromContext(ctx)
+		if handle.visibleResources == nil {
+			return nil, moerr.NewInternalErrorNoCtx("visible-state snapshot recovery requires bounded resources")
+		}
 	}
 	end, err := handle.getNextChangeHandle(ctx)
 	if err != nil {
@@ -213,6 +216,7 @@ func collectChangesSchema(tableDef *plan2.TableDef) (*engine.CollectChangesSchem
 }
 
 func (h *PartitionChangesHandle) withReplayOptions(ctx context.Context) context.Context {
+	ctx = engine.WithSnapshotReadPolicy(ctx, h.snapshotReadPolicy)
 	if h.preserveAllVersions {
 		ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
 	}
@@ -267,16 +271,24 @@ func (h *PartitionChangesHandle) nextReplay(ctx context.Context, mp *mpool.MPool
 }
 
 // nextWithSnapshotRecovery drains one logical sub-range at a time. The whole
-// sub-range is buffered before anything is returned so that a late
+// sub-range is staged before anything is returned so that a late
 // FileNotFound can discard partial output and rebuild the same range via
 // SnapshotStateRange without exposing inconsistent batches.
 func (h *PartitionChangesHandle) nextWithSnapshotRecovery(ctx context.Context, mp *mpool.MPool) (data, tombstone *batch.Batch, hint engine.ChangesHandle_Hint, err error) {
 	hint = engine.ChangesHandle_Tail_done
 	for {
-		if len(h.bufferedBatches) > 0 {
-			next := h.bufferedBatches[0]
-			h.bufferedBatches = h.bufferedBatches[1:]
-			return next.data, next.tombstone, next.hint, nil
+		if h.stagedRange != nil {
+			if err = ctx.Err(); err != nil {
+				return nil, nil, hint, err
+			}
+			if h.stagedRange.hasNext() {
+				return h.stagedRange.next(mp)
+			}
+			err = h.stagedRange.close(mp)
+			h.stagedRange = nil
+			if err != nil {
+				return nil, nil, hint, err
+			}
 		}
 		if h.currentRangeDrained {
 			var end bool
@@ -295,30 +307,32 @@ func (h *PartitionChangesHandle) nextWithSnapshotRecovery(ctx context.Context, m
 	}
 }
 
-// bufferCurrentRange eagerly consumes the current sub-range into memory so
-// that a mid-iteration FileNotFound can discard partial output and rebuild
-// the same range via SnapshotStateRange recovery.
+// bufferCurrentRange stages one range until it can be published atomically.
+// Memory pressure spills the stage. A replay failure discards the whole stage
+// before switching to a boundary snapshot.
 func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpool.MPool) (err error) {
 	if h.currentChangeHandle == nil {
 		return moerr.NewInternalErrorNoCtx("partition changes handle is not initialized")
 	}
-	var queued []queuedChangeBatch
-	snapshotStateRangeTried := false
-	cleanQueued := func() {
-		for i := range queued {
-			allocator := queued[i].mp
-			if allocator == nil {
-				allocator = mp
-			}
-			if queued[i].data != nil {
-				queued[i].data.Clean(allocator)
-			}
-			if queued[i].tombstone != nil {
-				queued[i].tombstone.Clean(allocator)
+	if h.visibleResources == nil {
+		return moerr.NewInternalErrorNoCtx(
+			"visible-state snapshot recovery requires bounded resources",
+		)
+	}
+	staged := &changeRangeBuffer{resources: h.visibleResources}
+	defer func() {
+		if err != nil {
+			if closeErr := staged.close(mp); closeErr != nil {
+				err = errors.Join(err, closeErr)
 			}
 		}
-	}
+	}()
+	snapshotStateRangeTried := false
+	visibleStateTried := false
 	for {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		data, tombstone, hint, nextErr := h.currentChangeHandle.Next(ctx, mp)
 		if nextErr != nil {
 			// A ChangesHandle may return ownership of partially produced batches
@@ -330,13 +344,14 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 			if tombstone != nil {
 				tombstone.Clean(mp)
 			}
-			if moerr.IsMoErrCode(nextErr, moerr.ErrFileNotFound) {
-				// A late FileNotFound means the replay handle for this sub-range is
-				// no longer trustworthy. Drop buffered output for the whole range,
-				// then rebuild from the end-snapshot partition state with
-				// delete-chain object rewrite.
-				cleanQueued()
-				queued = nil
+			if isVisibleStateRecoveryError(nextErr) {
+				// The replay handle for this sub-range is no longer trustworthy.
+				// Drop buffered output for the whole range, then rebuild from the
+				// end-snapshot state or, when row timestamps are unavailable, the
+				// exact boundary snapshots.
+				if err = staged.close(mp); err != nil {
+					return err
+				}
 				if !snapshotStateRangeTried {
 					snapshotStateRangeTried = true
 					swapErr := h.swapCurrentHandleToSnapshotStateRange(ctx)
@@ -349,24 +364,39 @@ func (h *PartitionChangesHandle) bufferCurrentRange(ctx context.Context, mp *mpo
 						zap.String("to", h.currentPSTo.ToString()),
 						zap.Error(swapErr),
 					)
+					if !isVisibleStateRecoveryError(swapErr) {
+						return swapErr
+					}
 				}
-				cleanQueued()
+				if !visibleStateTried {
+					visibleStateTried = true
+					swapErr := h.swapCurrentHandleToVisibleState(ctx)
+					if swapErr == nil {
+						continue
+					}
+					logutil.Error("ChangesHandle-VisibleState rebuild failed",
+						zap.Uint64("table-id", h.tbl.tableId),
+						zap.String("from", h.currentPSFrom.ToString()),
+						zap.String("to", h.currentPSTo.ToString()),
+						zap.Error(swapErr),
+					)
+					return swapErr
+				}
 				return nextErr
 			}
-			cleanQueued()
 			return nextErr
 		}
 		if data == nil && tombstone == nil {
-			h.bufferedBatches = append(h.bufferedBatches, queued...)
+			if err = staged.finish(); err != nil {
+				return err
+			}
+			h.stagedRange = staged
 			h.currentRangeDrained = true
 			return nil
 		}
-		queued = append(queued, queuedChangeBatch{
-			data:      data,
-			tombstone: tombstone,
-			hint:      hint,
-			mp:        mp,
-		})
+		if err = staged.add(queuedChangeBatch{data: data, tombstone: tombstone, hint: hint, mp: mp}); err != nil {
+			return err
+		}
 	}
 }
 
@@ -434,6 +464,7 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 	if h.currentPSTo.EQ(&h.toTs) {
 		return true, nil
 	}
+	ctx = h.withReplayOptions(ctx)
 	if h.boundedVisibleState {
 		if h.currentPSFrom.IsEmpty() {
 			h.currentPSFrom = h.fromTs
@@ -447,7 +478,6 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 		}
 		return false, nil
 	}
-	ctx = h.withReplayOptions(ctx)
 	ctxWithTimeout, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	state, err := h.tbl.getPartitionState(ctxWithTimeout)
@@ -527,15 +557,34 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 		)
 		h.handleIdx++
 		snapshotRangeStart := time.Now()
-		if err = h.swapCurrentHandleToSnapshotStateRange(ctx); err != nil {
-			logutil.Error("ChangesHandle-SnapshotStateRange init failed",
+		var visibleStateStart time.Time
+		usedVisibleState, err := initializeVisibleStateRange(
+			func() error {
+				return h.swapCurrentHandleToSnapshotStateRange(ctx)
+			},
+			func(snapshotErr error) error {
+				logutil.Warn("ChangesHandle-SnapshotStateRange init failed, rebuilding exact visible-state delta",
+					zap.Uint64("table-id", h.tbl.tableId),
+					zap.String("from", h.currentPSFrom.ToString()),
+					zap.String("to", h.currentPSTo.ToString()),
+					zap.Duration("snapshot-range-attempt", time.Since(snapshotRangeStart)),
+					zap.Error(snapshotErr),
+				)
+				visibleStateStart = time.Now()
+				return h.swapCurrentHandleToVisibleState(ctx)
+			},
+		)
+		if err != nil {
+			return false, err
+		}
+		if usedVisibleState {
+			logutil.Info("ChangesHandle-VisibleState-Ready",
 				zap.Uint64("table-id", h.tbl.tableId),
 				zap.String("from", h.currentPSFrom.ToString()),
 				zap.String("to", h.currentPSTo.ToString()),
-				zap.Duration("snapshot-range-attempt", time.Since(snapshotRangeStart)),
-				zap.Error(err),
+				zap.Duration("duration", time.Since(visibleStateStart)),
 			)
-			return false, err
+			return false, nil
 		}
 		logutil.Info("ChangesHandle-SnapshotStateRange-Ready",
 			zap.Uint64("table-id", h.tbl.tableId),
@@ -599,6 +648,28 @@ func (h *PartitionChangesHandle) getNextChangeHandle(ctx context.Context) (end b
 		return
 	}
 	return false, nil
+}
+
+func isVisibleStateRecoveryError(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrFileNotFound) ||
+		logtailreplay.IsCommitTSBlockNotEvaluable(err)
+}
+
+// initializeVisibleStateRange keeps constructor-time and iteration-time
+// recovery consistent: loss of physical history and non-evaluable compacted
+// metadata both select the exact boundary-state reader. Other initialization
+// failures remain visible to the caller.
+func initializeVisibleStateRange(
+	initSnapshotRange func() error,
+	initVisibleState func(snapshotErr error) error,
+) (usedVisibleState bool, err error) {
+	if err = initSnapshotRange(); err == nil {
+		return false, nil
+	}
+	if !isVisibleStateRecoveryError(err) {
+		return false, err
+	}
+	return true, initVisibleState(err)
 }
 
 func (h *PartitionChangesHandle) swapCurrentHandleToSnapshotStateRange(ctx context.Context) (err error) {
@@ -685,6 +756,34 @@ func (h *deferredChangesHandle) Close() error {
 	return err
 }
 
+func (h *PartitionChangesHandle) swapCurrentHandleToVisibleState(ctx context.Context) (err error) {
+	if h.snapshotReadPolicy != engine.SnapshotReadPolicyVisibleState {
+		return nil
+	}
+	if err = h.closeCurrentChangeHandle(); err != nil {
+		return err
+	}
+	h.currentChangeHandle, err = NewVisibleStateChangesHandle(
+		ctx,
+		h.tbl,
+		h.currentPSFrom,
+		h.currentPSTo,
+		h.skipDeletes,
+		objectio.BlockMaxRows,
+		h.mp,
+		h.visibleResources,
+		h.visibleStateStartRelation(),
+	)
+	return err
+}
+
+func (h *PartitionChangesHandle) visibleStateStartRelation() engine.Relation {
+	if h.currentPSFrom.EQ(&h.fromTs) {
+		return h.visibleStartRel
+	}
+	return nil
+}
+
 func (h *PartitionChangesHandle) getTxnTableAt(ctx context.Context, at types.TS) (*txnTable, error) {
 	_, _, rel, err := h.tbl.eng.GetRelationById(
 		ctx,
@@ -709,20 +808,16 @@ func (h *PartitionChangesHandle) Close() error {
 	if h == nil {
 		return nil
 	}
-	for i := range h.bufferedBatches {
-		allocator := h.bufferedBatches[i].mp
-		if allocator == nil {
-			allocator = h.mp
-		}
-		if h.bufferedBatches[i].data != nil {
-			h.bufferedBatches[i].data.Clean(allocator)
-		}
-		if h.bufferedBatches[i].tombstone != nil {
-			h.bufferedBatches[i].tombstone.Clean(allocator)
-		}
+	var err error
+	if h.stagedRange != nil {
+		err = h.stagedRange.close(h.mp)
+		h.stagedRange = nil
 	}
-	h.bufferedBatches = nil
-	return h.closeCurrentChangeHandle()
+	closeErr := h.closeCurrentChangeHandle()
+	if err == nil {
+		return closeErr
+	}
+	return errors.Join(err, closeErr)
 }
 
 func (h *PartitionChangesHandle) closeCurrentChangeHandle() (err error) {

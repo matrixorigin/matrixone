@@ -28,8 +28,7 @@ import (
 	"github.com/tencentyun/cos-go-sdk-v5"
 )
 
-// An unsatisfiable GET has no bytes in the requested range. The buffered
-// reader decides whether that means an empty tail or a short fixed entry.
+// An unsatisfiable GET has no bytes in the requested range.
 func isHTTPRangeNotSatisfiable(err error) bool {
 	var status interface{ HTTPStatusCode() int }
 	if errors.As(err, &status) {

@@ -37,7 +37,7 @@ func tryCachedObjectBlocks(ctx context.Context, location Location, maxBlocks int
 	if ctx == nil || len(location) != LocationLen || location.IsEmpty() || maxBlocks <= 0 || context.Cause(ctx) != nil {
 		return cachedObjectBlocks{}, false
 	}
-	raw, ok := metaCache.Get(ctx, encodeCacheKey(*location.ShortName(), cacheKeyTypeMeta))
+	raw, _, ok, _ := metaCache.Get(encodeCacheKey(*location.ShortName(), cacheKeyTypeMeta), nil)
 	if !ok {
 		return cachedObjectBlocks{}, false
 	}

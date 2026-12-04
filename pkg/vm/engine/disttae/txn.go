@@ -150,6 +150,72 @@ func (txn *Transaction) appendWorkspaceEntryLocked(entry Entry) {
 	txn.writes = append(txn.writes, entry)
 }
 
+func (txn *Transaction) transferWorkspaceWritesForAlterLocked(tableId uint64, tableName string, renameColMap map[string]string) error {
+	for i, n := 0, len(txn.writes); i < n; i++ {
+		if cur := txn.writes[i]; cur.tableId == tableId && cur.bat != nil && cur.bat.RowCount() > 0 {
+			if sels, exist := txn.batchSelectList[cur.bat]; exist && len(sels) == cur.bat.RowCount() {
+				continue
+			}
+			transferred := cur
+			transferred.tableName = tableName // in case renaming
+			var err error
+			transferred.bat, err = cur.bat.Dup(txn.proc.Mp())
+			transferred.accountedSize = 0
+			if err != nil {
+				return err
+			}
+			if len(renameColMap) > 0 {
+				for i, attr := range transferred.bat.Attrs {
+					if newName, ok := renameColMap[attr]; ok {
+						transferred.bat.Attrs[i] = newName
+					}
+				}
+			}
+			txn.appendWorkspaceEntryLocked(transferred)
+			txn.transferWorkspaceObjectSummariesLocked(cur, transferred)
+			txn.selectAllBatchRowsLocked(cur.bat)
+		}
+	}
+	return nil
+}
+
+// Compaction uses the summary both to open the table and to find the metadata
+// batch to rewrite. Both references must follow a file-backed write through ALTER.
+func (txn *Transaction) transferWorkspaceObjectSummariesLocked(from, to Entry) {
+	if from.typ != INSERT || from.fileName == "" || len(from.bat.Attrs) == 0 || from.bat.Attrs[0] != catalog.BlockMeta_BlockInfo {
+		return
+	}
+	objects := txn.cnObjsSummary[from.tableId]
+	if len(objects) == 0 {
+		return
+	}
+	type previousSummary struct {
+		id      types.Objectid
+		summary Summary
+	}
+	col, area := vector.MustVarlenaRawData(from.bat.Vecs[1])
+	previous := make([]previousSummary, 0, len(col))
+	for i := range col {
+		stats := objectio.ObjectStats(col[i].GetByteSlice(area))
+		id := *stats.ObjectName().ObjectId()
+		summary, ok := objects[id]
+		if !ok || summary.objBat != from.bat {
+			continue
+		}
+		previous = append(previous, previousSummary{id: id, summary: summary})
+		summary.tbName = to.tableName
+		summary.objBat = to.bat
+		objects[id] = summary
+	}
+	if len(previous) != 0 {
+		txn.restoreTxnTableFunc = append(txn.restoreTxnTableFunc, func() {
+			for _, obj := range previous {
+				objects[obj.id] = obj.summary
+			}
+		})
+	}
+}
+
 func (txn *Transaction) releaseWorkspaceEntryBatchLocked(idx int) {
 	entry := &txn.writes[idx]
 	if entry.bat == nil {
@@ -2001,6 +2067,7 @@ func (txn *Transaction) mergeTxnWorkspaceLocked(ctx context.Context) error {
 	if txn.compactionErr != nil {
 		return txn.compactionErr
 	}
+	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
 
 	if len(txn.batchSelectList) > 0 {
@@ -2653,8 +2720,15 @@ func (txn *Transaction) ForEachTableWrites(databaseId uint64, tableId uint64, of
 // Spilled data and tombstone files also have workspace entries. Deletes of
 // uncommitted block rows are covered by the entries that added those blocks.
 func (txn *Transaction) HasTableWrites(tableID uint64) bool {
+	return txn.tableMayHaveWrites(tableID, math.MaxInt)
+}
+
+func (txn *Transaction) tableMayHaveWrites(tableID uint64, maxEntries int) bool {
 	txn.Lock()
 	defer txn.Unlock()
+	if len(txn.writes) > maxEntries {
+		return true
+	}
 	for _, entry := range txn.writes {
 		if entry.tableId == tableID && entry.bat != nil && !entry.bat.IsEmpty() {
 			return true
@@ -3037,6 +3111,7 @@ func (txn *Transaction) delTransaction() {
 	txn.haveDDL.Store(false)
 	colexec.MustGetServer(txn.engine.service).DeleteTxnSegmentIds(txn.op.Txn().ID)
 	txn.cnObjsSummary = nil
+	txn.restoreTxnTableFunc = nil
 	txn.loadFiles = nil
 	txn.hasS3Op.Store(false)
 	txn.removed = true

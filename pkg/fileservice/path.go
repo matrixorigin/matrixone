@@ -17,6 +17,7 @@ package fileservice
 import (
 	"encoding/csv"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -171,14 +172,31 @@ func validatePath(path Path) (Path, error) {
 	return path, nil
 }
 
+// LocalFS and S3FS both clean object paths when resolving them in storage.
+// Resolve cache identities the same way, including repeated separators.
+func canonicalCachePath(file string) string {
+	if file != "" && !strings.Contains(file, "/") {
+		return file
+	}
+	return pathpkg.Clean(file)
+}
+
+func parseCachePath(value string) (string, error) {
+	path, err := ParsePath(value)
+	if err != nil {
+		return "", err
+	}
+	return canonicalCachePath(path.File), nil
+}
+
 func canonicalFilePaths(paths []string) ([]string, error) {
 	canonical := make([]string, 0, len(paths))
 	for _, value := range paths {
-		path, err := ParsePath(value)
+		path, err := parseCachePath(value)
 		if err != nil {
 			return nil, err
 		}
-		canonical = append(canonical, path.File)
+		canonical = append(canonical, path)
 	}
 	return canonical, nil
 }
