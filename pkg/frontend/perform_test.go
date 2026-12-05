@@ -314,14 +314,13 @@ func TestPerformStatusResponseMoreResults(t *testing.T) {
 			writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 			resper := NewMysqlResp(writer)
 			ses := &Session{
-				seqLastValue: new(string),
 				feSessionImpl: feSessionImpl{
 					mrs:        &MysqlResultSet{},
 					txnHandler: &TxnHandler{},
 				},
 			}
 			proc := &process.Process{Base: &process.BaseProcess{}}
-			proc.InitSeq()
+			proc.InitSeq(nil, "")
 			execCtx := &ExecCtx{
 				reqCtx:     context.Background(),
 				stmt:       &tree.Select{IsPerform: true},
