@@ -57,7 +57,9 @@ def historical_join(client, server):
         client.execute(f'CREATE TABLE {b_name}(ref INT)')
         client.execute(f'INSERT INTO {a_name} VALUES(1),(2),(3)')
         client.execute(f'INSERT INTO {b_name} VALUES(1)')
-        snapshot_base = name('release_sp_')
+        # Snapshot names are stored lowercase; keep a real marker-like name in
+        # the same fixture that already tests percent characters and caching.
+        snapshot_base = name('release_sp_') + '__[postcompile_minimum]'
         for ref in (1, 2):
             client.execute(f'UPDATE {b_name} SET ref={ref}')
             # Collapsing %% to % would select the other existing snapshot.
