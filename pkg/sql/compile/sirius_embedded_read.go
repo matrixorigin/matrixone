@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -138,6 +139,15 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 		return context.Cause(ctx)
 	}
 	proc := s.parent.NewViewBindingProcess(ctx)
+	// The reader is part of the parent statement: charge the parent's budget
+	// generation instead of opening one this isolated process could not close.
+	generation, err := s.parent.GetExecutionResourceBudget()
+	if err != nil {
+		return err
+	}
+	if err = proc.BorrowViewSchemaResources(s.parent, generation); err != nil {
+		return err
+	}
 	c := allocateNewCompile(proc)
 	defer c.Release()
 	defer c.FreeOperator()
@@ -193,6 +203,18 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	}))
 	c.scopes = []*Scope{root}
 	setContextForParallelScope(root, proc.Ctx, proc.Cancel)
+	// Filtering scans own allocation accounts, and parallel scan workers attach
+	// to the attempt when they are cloned. Open it as Compile.Run does, and seal
+	// it after the pipeline quiesces but before FreeOperator recycles owners.
+	if err = c.ensureAllocationAccountLifecycle(func(mpool.AllocationAccountTerminalSnapshot) {}); err != nil {
+		return err
+	}
+	if _, err = c.beginAllocationAccountAttempt(); err != nil {
+		return err
+	}
+	defer func() {
+		err = joinAllocationLifecycleErrors(err, c.finishAllocationAccountAttempt())
+	}()
 	return c.run(root)
 }
 
