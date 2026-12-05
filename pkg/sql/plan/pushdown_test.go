@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -997,6 +998,24 @@ func TestVectorEntriesTopRequiresQualifiedRows(t *testing.T) {
 			require.Equal(t, tc.wantPush, project.ProjectList[0].GetCol() != nil)
 		})
 	}
+}
+
+func TestIvfExactRankKeepsPublicPredicate(t *testing.T) {
+	builder, scan, project := makeVectorTopPushdownBuilder(2)
+	proc := testutil.NewProcess(t)
+	proc.Ctx = context.WithValue(proc.Ctx, defines.IvfExactSearch{}, true)
+	builder.compCtx = &fixedProcessCompilerContext{MockCompilerContext: NewMockCompilerContext(true), proc: proc}
+	column := GetColExpr(Type{Id: int32(types.T_array_float64), Width: 2}, scan.BindingTags[0], 1)
+	distance, err := BindFuncExprImplByPlanExpr(proc.Ctx, metric.DistFn_InnerProduct, []*plan.Expr{column, MakePlan2Vecf64ConstExprWithType("[1,0]", 2)})
+	require.NoError(t, err)
+	predicate, err := BindFuncExprImplByPlanExpr(proc.Ctx, "<", []*plan.Expr{distance, makePlan2Float64ConstExprWithType(0)})
+	require.NoError(t, err)
+	scan.FilterList = []*plan.Expr{predicate}
+	project.ProjectList[0] = distance
+	builder.pushdownVectorIndexTopToTableScan(2)
+	require.Equal(t, function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 2), project.ProjectList[0].GetF().Func.Obj)
+	require.Equal(t, metric.DistFn_InnerProduct, scan.FilterList[0].GetF().Args[0].GetF().Func.ObjName)
+	require.Nil(t, scan.GetIndexReaderParam().GetLimit())
 }
 
 func TestPushdownVectorIndexTopToTableScanPropagatesExactPkIvfReaderParam(t *testing.T) {
