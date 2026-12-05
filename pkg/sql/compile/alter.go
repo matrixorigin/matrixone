@@ -2319,6 +2319,11 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 	}
 
 	newId := newRel.GetTableID(c.proc.Ctx)
+	if !isTemp {
+		if err := c.reconcileQueryPublicationRebuiltColumns(originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap); err != nil {
+			return err
+		}
+	}
 	if explicitCandidate {
 		if lineagePlan.enabled {
 			if err = c.lockBranchSnapshotNamesRC([]string{databranchutils.BranchSnapshotName(newId)}); err != nil {

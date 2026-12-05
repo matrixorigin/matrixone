@@ -24,13 +24,16 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
 type subscriptionRestoreExec struct {
 	*backgroundExecTest
 	accounts []uint32
+	create   func(context.Context, string) error
 }
 
 func (b *subscriptionRestoreExec) Exec(ctx context.Context, sql string) error {
@@ -39,7 +42,13 @@ func (b *subscriptionRestoreExec) Exec(ctx context.Context, sql string) error {
 		return err
 	}
 	b.accounts = append(b.accounts, account)
-	return b.backgroundExecTest.Exec(ctx, sql)
+	if err := b.backgroundExecTest.Exec(ctx, sql); err != nil {
+		return err
+	}
+	if b.create != nil && strings.HasPrefix(sql, "create database ") {
+		return b.create(ctx, sql)
+	}
+	return nil
 }
 
 func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
@@ -93,20 +102,138 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 		t.Run(fmt.Sprintf("missing publication dependency %d", i), func(t *testing.T) {
 			bh := fixture()
 			bh.sql2result[queries[i]] = newMrsForRestoreStringRows(nil, nil)
-			exists, err := checkPubValid(ctx, "", bh, "publisher", "p")
+			publication, err := lookupSubscriptionPublication(ctx, "", bh, "publisher", "p")
 			require.NoError(t, err)
-			require.False(t, exists)
+			require.Nil(t, publication)
 			bh.executedSQLs = nil
 			require.NoError(t, restoreToSubDb(ctx, "", bh, "s", record))
 			require.NotContains(t, bh.executedSQLs, queries[6])
 		})
 	}
+	t.Run("inactive TABLE alias still follows existing creation path", func(t *testing.T) {
+		bh := fixture()
+		row := bh.sql2result[queries[0]].(*MysqlResultSet).Data[0]
+		row[11] = int64(pubsub.SubStatusNotAuthorized)
+		failure := errors.New("subscription creation rejected")
+		bh.sql2err[queries[6]] = failure
+		require.ErrorIs(t, restoreToSubDb(ctx, "", bh, "s", record), failure)
+		require.Equal(t, queries, bh.executedSQLs)
+	})
 	t.Run("missing snapshot subscription metadata is not absent publication", func(t *testing.T) {
 		bh := fixture()
 		bh.sql2result[queries[0]] = newMrsForRestoreStringRows(nil, nil)
 		require.ErrorContains(t, restoreToSubDb(ctx, "", bh, "s", record), "there is no subscription")
 		require.Equal(t, queries[:1], bh.executedSQLs)
 	})
+}
+
+func TestClusterQuerySubscriptionReplay(t *testing.T) {
+	const (
+		snapshotDB = "historical_alias"
+		sourceID   = 10
+		targetID   = 20
+	)
+	ctx := defines.AttachAccountId(t.Context(), 0)
+	accountSQL, err := getSqlForAccountIdAndStatus(ctx, "publisher", true)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		unavailable bool
+		status      pubsub.SubStatus
+		alias       string
+		targets     string
+		conflict    bool
+		skip        bool
+		wantError   string
+	}{
+		{name: "healthy", alias: snapshotDB, targets: "subscriber"},
+		{name: "unavailable historical alias", unavailable: true, alias: snapshotDB, targets: "subscriber"},
+		{name: "another alias", unavailable: true, alias: "other_alias", targets: "subscriber", wantError: "publication export is unavailable"},
+		{name: "revoked unavailable alias", unavailable: true, status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "other", skip: true},
+		{name: "revoked healthy alias", status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "other", skip: true},
+		{name: "revoked invalid scope", unavailable: true, status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "subscriber", conflict: true, wantError: "publication export is unavailable"},
+		{name: "subscriber not currently authorized", unavailable: true, alias: snapshotDB, targets: "other", wantError: "is not allowed to subscribe"},
+		{name: "invalid query scope", unavailable: true, alias: snapshotDB, targets: "subscriber", conflict: true, wantError: "publication export is unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			definition := pubsub.QueryPublicationDefinition{
+				Version:     pubsub.QueryPublicationVersion,
+				ID:          "fddc9123-3f05-4c09-a397-39dfa4413731",
+				SQL:         "select a from t",
+				Sources:     []pubsub.QueryPublicationSource{{Name: "t", LogicalID: 1}},
+				Columns:     []pubsub.QueryPublicationColumn{{Name: "a"}},
+				Unavailable: tc.unavailable,
+			}
+			encoded, err := json.Marshal(definition)
+			require.NoError(t, err)
+			bh := &subscriptionRestoreExec{backgroundExecTest: &backgroundExecTest{}}
+			bh.init()
+			setRow := func(sql string, row ...any) {
+				bh.sql2result[sql] = newMrsForRestoreStringRows(make([]string, len(row)), [][]any{row})
+			}
+			setRow(fmt.Sprintf(getSubsSqlFmt, "{MO_TS = 42}")+" and sub_account_id = 10 and sub_name = 'historical_alias'",
+				int64(sourceID), "subscriber", snapshotDB, "", int64(1), "publisher", "export", "app", "", "", "", int64(tc.status))
+			setRow(accountSQL, int64(30), "open", uint64(0))
+			setRow("select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_pubs' and attname = 'account_name'", int64(1))
+			publicationSQL := fmt.Sprintf(getPubInfoSql, 30) + " and pub_name = 'export'"
+			setRow(publicationSQL, int64(30), "publisher", "export", "app", uint64(300),
+				"", tc.targets, "", nil, uint64(2), uint64(0), "", tc.conflict, pubsub.PublicationScopeQuery, string(encoded))
+			setRow("select datname, '', cast(creator as char), cast(owner as char) from mo_catalog.mo_database {MO_TS = 42} where account_id = 10", snapshotDB, "", "2", "2")
+			setRow("select reldatabase, relname, cast(creator as char), cast(owner as char), relkind from mo_catalog.mo_tables {MO_TS = 42} where account_id = 10", snapshotDB, "t", "2", "2", "r")
+
+			ses := &backSession{}
+			ses.tenant = &TenantInfo{Tenant: "subscriber", TenantID: targetID}
+			if tc.unavailable && tc.wantError == "" && !tc.skip {
+				targetCtx := defines.AttachAccountId(ctx, targetID)
+				_, err := checkSubscriptionValidForCreate(targetCtx, ses, snapshotDB, "publisher", "export", bh)
+				require.ErrorContains(t, err, "publication export is unavailable")
+			}
+			var created string
+			bh.create = func(execCtx context.Context, sql string) error {
+				account, err := defines.GetAccountId(execCtx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(targetID), account)
+				stmt, err := mysql.ParseOne(execCtx, sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				db := stmt.(*tree.CreateDatabase)
+				option := db.SubscriptionOption
+				meta, err := checkSubscriptionValidForCreate(execCtx, ses, string(db.Name), string(option.From), string(option.Publication), bh)
+				if err != nil {
+					return err
+				}
+				require.Equal(t, string(encoded), meta.QueryDefinition)
+				require.Equal(t, uint64(300), meta.QueryDatabaseId)
+				created = meta.SubName
+				runtimeMeta, readErr := checkSubscriptionValidCommon(execCtx, ses, created, meta.AccountName, meta.Name, bh)
+				if tc.unavailable {
+					require.ErrorContains(t, readErr, "publication export is unavailable")
+					require.Nil(t, runtimeMeta)
+				} else {
+					require.NoError(t, readErr)
+					require.Equal(t, meta, runtimeMeta)
+				}
+				return nil
+			}
+			sql := fmt.Sprintf("create database %s from publisher publication export", tc.alias)
+			record := NewSubDbRestoreRecord(snapshotDB, sourceID, targetID, sql, 42)
+			err = restoreToSubDb(ctx, "", bh, "cluster_snapshot", record)
+			if tc.skip {
+				require.NoError(t, err)
+				require.Empty(t, created)
+				require.NotContains(t, bh.executedSQLs, sql)
+				failure := errors.New("publication lookup failed")
+				bh.sql2err[publicationSQL] = failure
+				require.ErrorIs(t, restoreToSubDb(ctx, "", bh, "cluster_snapshot", record), failure)
+			} else if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Empty(t, created)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, snapshotDB, created)
+			}
+		})
+	}
 }
 
 func TestRestorePublicationsRejectsMissingTarget(t *testing.T) {

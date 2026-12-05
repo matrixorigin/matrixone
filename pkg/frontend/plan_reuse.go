@@ -38,26 +38,45 @@ type planReuseDecision struct {
 func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuseDecision {
 	allow := planReuseDecision{valid: true, reusable: true}
 	deny := planReuseDecision{valid: true}
+	var query *plan.Query
+	var ddl *plan.DataDefinition
+	switch envelope := p.GetPlan().(type) {
+	case *plan.Plan_Query:
+		if envelope == nil {
+			return planReuseDecision{}
+		}
+		query = envelope.Query
+	case *plan.Plan_Ddl:
+		if envelope == nil {
+			return planReuseDecision{}
+		}
+		ddl = envelope.Ddl
+	}
+	queryPublicationReuse := func(q *plan.Query) bool {
+		return !q.GetHasQueryPublicationMetadata() && len(q.GetQueryPublicationReferences()) == 0
+	}
+	reusablePublication := queryPublicationReuse(query) && queryPublicationReuse(ddl.GetQuery())
+
 	switch layer {
 	case ordinaryPlanGeneration:
 		if p == nil {
 			return planReuseDecision{}
 		}
-		if query, ok := p.Plan.(*plan.Plan_Query); ok {
-			if query == nil || query.Query == nil {
+		if _, ok := p.Plan.(*plan.Plan_Query); ok {
+			if query == nil {
 				return planReuseDecision{}
 			}
-			return planReuseDecision{valid: true, reusable: !query.Query.ExecutionDependentAccess}
+			return planReuseDecision{valid: true, reusable: reusablePublication && !query.ExecutionDependentAccess}
 		}
-		return allow
+		return planReuseDecision{valid: true, reusable: reusablePublication}
 	case preparedLogicalPlan:
-		if schemaChanged {
+		if schemaChanged || !reusablePublication {
 			return deny
 		}
 		if p == nil {
 			return allow
 		}
-		if ddl := p.GetDdl(); ddl != nil {
+		if ddl != nil {
 			if create := ddl.GetCreateTable(); create != nil && (create.DatabaseDefaults != nil || create.GetTemporary()) {
 				return deny
 			}
@@ -68,7 +87,6 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 				return deny
 			}
 		}
-		query := p.GetQuery()
 		if query != nil && (query.GetHasForeignKeyAction() ||
 			query.GetViewMetadataDependsOnUdf() || plan2.PreparedPlanDependsOnSubscriptionMetadata(p) ||
 			plan2.PreparedPlanDependsOnIndexCoverage(p)) {
@@ -76,6 +94,9 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 		}
 		return allow
 	case preparedPhysicalCompile:
+		if !reusablePublication {
+			return deny
+		}
 		if p == nil {
 			return allow
 		}
@@ -84,7 +105,6 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 		if plan2.PreparedPlanHasPercentileParams(p) || plan2.PreparedPlanHasEwmParams(p) {
 			return deny
 		}
-		query := p.GetQuery()
 		if query == nil {
 			return allow
 		}

@@ -732,6 +732,8 @@ func Test_doAlterPublication(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -897,6 +899,8 @@ func Test_doAlterPublication2(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -1209,6 +1213,8 @@ func Test_doDropPublication(t *testing.T) {
 	mockedPubInfoResults := func(ctrl *gomock.Controller) []interface{} {
 		er := mock_frontend.NewMockExecResult(ctrl)
 		er.EXPECT().GetRowCount().Return(uint64(1)).AnyTimes()
+		// This catalog has account_name but predates query publication scope.
+		er.EXPECT().GetColumnCount().Return(uint64(12))
 		er.EXPECT().GetInt64(gomock.Any(), uint64(0), uint64(0)).Return(int64(0), nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(1)).Return("sys", nil).AnyTimes()
 		er.EXPECT().GetString(gomock.Any(), uint64(0), uint64(2)).Return("pub1", nil).AnyTimes()
@@ -2168,6 +2174,9 @@ func Test_doShowPublicationCoverage(t *testing.T) {
 		er.EXPECT().GetInt64(gomock.Any(), gomock.Any(), uint64(0)).DoAndReturn(
 			func(_ context.Context, r, _ uint64) (int64, error) { return pubs[r].accountID, nil }).AnyTimes()
 		if newSchema {
+			if len(pubs) != 0 {
+				er.EXPECT().GetColumnCount().Return(uint64(12))
+			}
 			// account_id, account_name, pub_name, database_name, database_id,
 			// table_list, account_list, created_time, update_time, owner, creator, comment
 			getStr(1, func(p pubRow) string { return p.accountName })

@@ -4419,6 +4419,17 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		return err
 	}
 	newID := rel.GetTableID(c.proc.Ctx)
+	if !isTemp {
+		// TRUNCATE recreates the same schema from SHOW CREATE. Its existing
+		// logical columns survive even when the new table compacts sequences.
+		retained := make(map[uint64]*plan.ColDef, len(tableDef.GetCols()))
+		for _, column := range tableDef.GetCols() {
+			retained[column.ColId] = column
+		}
+		if err := c.reconcileQueryPublicationRebuiltColumns(tableDef, rel.GetTableDef(c.proc.Ctx), retained); err != nil {
+			return err
+		}
+	}
 	if lineagePlan.enabled {
 		lineagePlan.clearsRows = true
 		if err = c.preserveAlterDataBranchLineage(

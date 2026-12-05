@@ -1064,6 +1064,14 @@ func (b *baseBinder) useStoredMySQLSpecialTypesForNumericContractWithProvenance(
 	name string,
 	args []*plan.Expr,
 ) ([]*plan.Expr, error) {
+	// The ! operator reaches the general cast binder directly, without
+	// mysqlSpecialBooleanTruthyOperand. Check before that binder recovers
+	// the SET bitmap and drops its declaration.
+	if name == "unary_mark" && len(args) == 1 {
+		if err := b.validateQueryPublicationTruthOperand(ctx, args[0]); err != nil {
+			return nil, err
+		}
+	}
 	// SET storage is UINT64, but MySQL SUM/AVG return DOUBLE. Select that
 	// domain while the operand still carries SET identity; the structural
 	// rewrite below deliberately clears it from the recovered bitmap.
@@ -1325,6 +1333,11 @@ func (b *baseBinder) mysqlSpecialBooleanPredicateOperand(ctx context.Context, ex
 func (b *baseBinder) mysqlSpecialBooleanTruthyOperand(ctx context.Context, expr *plan.Expr) (*plan.Expr, error) {
 	if b == nil || b.ctx == nil || expr == nil {
 		return expr, nil
+	}
+	// Check the unconverted operand before the mode-specific recovery
+	// replaces the display label with an ordinary UINT64 SET bitmap.
+	if err := b.validateQueryPublicationTruthOperand(ctx, expr); err != nil {
+		return nil, err
 	}
 	if !function.MySQLConditionalBooleanContracts(ctx) {
 		// D11: a native-mode statement keeps every boolean context exactly as

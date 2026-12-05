@@ -4455,7 +4455,8 @@ func (builder *QueryBuilder) rewriteStarApproxCount(nodeID int32) {
 			if agg := node.AggList[0].GetF(); agg != nil && agg.Func.ObjName == "approx_count" {
 				if len(node.Children) == 1 {
 					child := builder.qry.Nodes[node.Children[0]]
-					if child.NodeType == plan.Node_TABLE_SCAN && len(child.FilterList) == 0 {
+					// metadata_scan resolves a name in the caller's tenant.
+					if child.NodeType == plan.Node_TABLE_SCAN && child.QueryPublicationRef == 0 && len(child.FilterList) == 0 {
 						agg.Func.ObjName = "sum"
 						fr, _ := function.GetFunctionByName(context.TODO(), "sum", []types.Type{types.T_int64.ToType()})
 						agg.Func.Obj = fr.GetEncodedOverloadID()
@@ -6490,8 +6491,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		ctx.integerPrecisionTransparentBoundary = true
 	}
 	defer func() {
-		if err == nil && isRoot {
+		if err != nil {
+			return
+		}
+		if len(builder.qry.QueryPublicationReferences) != 0 &&
+			(ctx.isDistinct || len(ctx.groups) > 0 || len(ctx.aggregates) > 0 || len(ctx.times) > 0 || len(ctx.windows) > 0) {
+			ctx.clearQueryPublicationProvenance()
+		}
+		if isRoot {
 			builder.captureEnumSetResultTypes(ctx)
+			builder.captureQueryPublicationResultColumns(ctx)
 			if builder.integerPrecision != nil {
 				builder.captureIntegerPrecisionOutputs(ctx)
 			}
@@ -9856,6 +9865,9 @@ func (builder *QueryBuilder) rewriteSqlAutoIsNull(
 	boundFilters []*plan.Expr,
 	fromNodeID int32,
 ) (rewritten []*plan.Expr, matchedSqlAutoIsNull bool, err error) {
+	if builder.queryPublication != nil {
+		return boundFilters, false, nil
+	}
 	// Parentheses are surface syntax: MySQL resolves
 	// `WHERE (auto_increment_column IS NULL)` to the very same expression and
 	// rewrites it, so the shape gate unwraps them before matching.
@@ -13952,6 +13964,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
+		if builder.queryPublication != nil {
+			if schema == "" {
+				schema = ctx.defaultDatabase
+			}
+			nodeID, err = builder.bindQueryPublicationSource(ctx, schema, table)
+			return nodeID, schema, err
+		}
 		if isPlaceholderTableName(schema, table) { //special table name
 			//special dual cases.
 			//CORNER CASE 1:
@@ -14162,8 +14181,14 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			sqlDatabase = catalogDatabase
 		}
 
-		// Preserve the existing probe; full resolution below owns error handling.
-		_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		sub, subErr := builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		if subErr == nil && sub != nil && sub.QueryDefinition != "" {
+			if tree.NewCStr(sub.Name, ctx.lower).Compare() != tree.NewCStr(table, ctx.lower).Compare() {
+				return 0, "", moerr.NewNoSuchTable(builder.GetContext(), catalogDatabase, table)
+			}
+			nodeID, err = builder.bindQueryPublication(sub, ctx, snapshot, table)
+			return nodeID, catalogDatabase, err
+		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
 		parent := showIndexGeneratedSource(builder.GetContext(), tbl)
@@ -15983,6 +16008,10 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	nodeCtx := builder.ctxByNode[nodeID]
 	if callerCtx != nil && !callerCtx.bindingCte() && nodeCtx != nil && nodeCtx.bindingCte() {
 		return targets, nil
+	}
+
+	if node.QueryPublicationRef != 0 || nodeCtx != nil && nodeCtx.queryPublicationOutput {
+		return nil, moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 	}
 
 	if node.NodeType == plan.Node_JOIN {

@@ -934,6 +934,16 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
+		if b.builder != nil && b.builder.queryPublication != nil {
+			if err = b.builder.queryPublication.recordColumn(relPos, colPos, b.builder.compCtx); err != nil {
+				return nil, err
+			}
+			if typ != nil && typ.NotNullable && b.ctx.nullExtendedTags[relPos] {
+				nullable := *typ
+				nullable.NotNullable = false
+				typ = &nullable
+			}
+		}
 		b.boundCols = append(b.boundCols, boundColumn{
 			name:      table + "." + col,
 			relation:  relPos,
