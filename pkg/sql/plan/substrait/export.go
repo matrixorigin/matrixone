@@ -74,6 +74,7 @@ func ExportEmbeddedMO(q *planpb.Query, profile EmbeddedExportProfile) (*Candidat
 	if q.Correlation != nil {
 		return nil, notEligiblef(EligibilityPlanShape, "dependent programs require the MO coordinator")
 	}
+	q = restoreSplitAvg(q)
 	if err := planpb.RequireLegacyCollations(q); err != nil {
 		return nil, notEligiblef(EligibilityExpression, "unsupported collation metadata: %v", err)
 	}
