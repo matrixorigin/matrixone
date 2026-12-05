@@ -954,6 +954,11 @@ finalCheckArmed:
 	case <-ctx.Done():
 		t.Fatal("recovered headroom was missed before the retry deadline")
 	}
+	// The scheduler admits a task after its executor takes it, and a
+	// completion that arrives first releases the reservation at admission. A
+	// query is answered after that scheduling pass.
+	_, err := sched.Query(ctx, table)
+	require.NoError(t, err)
 	require.Zero(t, rc.reserved.Load())
 }
 
