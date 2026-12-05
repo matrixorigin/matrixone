@@ -108,19 +108,48 @@ func (builder *QueryBuilder) makeUpdateChangedRowsExpr(
 	if proc == nil || !proc.Base.SessionInfo.CountUpdateChangedRows {
 		return nil, nil
 	}
-	return builder.makeUpdateChangedRowsPredicate(alias, selectNode, selectNodeTag, oldColName2Idx, newColName2Idx)
+	// The changed-row protocol marker keeps the historical collation-key
+	// comparison (committedBytes=false), so affected-row accounting and
+	// ODKU are unchanged by the automatic ON UPDATE fix.
+	return builder.makeUpdateChangedRowsPredicate(alias, selectNode, selectNodeTag, oldColName2Idx, newColName2Idx, false)
 }
 
 // makeUpdateChangedRowsPredicate is also used to guard automatic ON UPDATE
 // expressions. The changed-row marker is optional protocol metadata, but the
 // predicate itself is required for MySQL's rule that a no-op UPDATE must not
 // refresh CURRENT_TIMESTAMP columns.
+//
+// committedBytes is opt-in. MySQL refreshes an unassigned automatic ON
+// UPDATE timestamp exactly when the stored row image changes, so the
+// automatic ON UPDATE guard in bindUpdate passes true: assigned text columns
+// under a native Unicode collation are compared as serial()-packed
+// committed bytes instead of collation keys, which keeps <=> NULL-safe and
+// byte-exact, with CHAR keeping its trailing-space rtrim above.
+// Byte-identical assignments keep the timestamp. The changed-row protocol
+// marker passes false and keeps the historical collation-key comparison, so
+// ordinary affected-row counts and ODKU are unchanged, even for tables
+// without automatic columns.
+//
+// needCommittedBytesGuard reports which assigned column types <=> would
+// compare as native Unicode collation keys instead of committed bytes. It
+// is consulted only by this opt-in mode, i.e. by the automatic ON UPDATE
+// guard for issue #33660; binary-collated and legacy text identities already
+// compare raw bytes, and no column of any other type is rewritten.
+func needCommittedBytesGuard(typ plan.Type) bool {
+	switch types.T(typ.Id) {
+	case types.T_char, types.T_varchar, types.T_text:
+		return types.IsUnicodeCollation(uint8(typ.Charset))
+	}
+	return false
+}
+
 func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	alias string,
 	selectNode *plan.Node,
 	selectNodeTag int32,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
+	committedBytes bool,
 ) (*plan.Expr, error) {
 
 	updatedCols := make([]string, 0)
@@ -167,6 +196,21 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 				return nil, err
 			}
 			newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "rtrim", []*plan.Expr{newExpr})
+			if err != nil {
+				return nil, err
+			}
+		}
+		if committedBytes && needCommittedBytesGuard(oldTyp) {
+			// <=> below would answer collation-key equality for this column:
+			// pack the committed byte representations first so the guard
+			// follows the stored row image. serial is the lossless packing of
+			// the original value; being strict it maps NULL cells to NULL, so
+			// <=> stays NULL-safe and byte-exact.
+			oldExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{oldExpr})
+			if err != nil {
+				return nil, err
+			}
+			newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{newExpr})
 			if err != nil {
 				return nil, err
 			}
@@ -887,7 +931,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			}
 			needsAutomaticConsumer = true
 			predicate, predicateErr := builder.makeUpdateChangedRowsPredicate(
-				alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx)
+				alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx, true)
 			if predicateErr != nil {
 				return 0, predicateErr
 			}
@@ -3537,6 +3581,42 @@ type physicalTargetFiller struct {
 	outputPos    []int32
 }
 
+// makeMergedTargetCommittedImageChangedExpr compares two committed column
+// images the way the automatic ON UPDATE guard does: CHAR images compare as
+// rtrimmed, guarded types compare their committed byte representations via
+// serial, and the comparison itself stays NULL-safe. The candidate admission
+// prefix and the final accepted map share this one calculation.
+func (builder *QueryBuilder) makeMergedTargetCommittedImageChangedExpr(
+	oldExpr, newExpr *plan.Expr,
+) (*plan.Expr, error) {
+	var err error
+	if newExpr.Typ.Id == int32(types.T_char) {
+		if oldExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "rtrim", []*plan.Expr{oldExpr}); err != nil {
+			return nil, err
+		}
+		if newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "rtrim", []*plan.Expr{newExpr}); err != nil {
+			return nil, err
+		}
+	}
+	if needCommittedBytesGuard(oldExpr.Typ) {
+		// <=> would answer collation-key equality here: pack the
+		// committed byte representations first, as the single-target
+		// automatic guard does. serial maps NULL cells to NULL, so
+		// <=> stays NULL-safe and byte-exact.
+		if oldExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{oldExpr}); err != nil {
+			return nil, err
+		}
+		if newExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "serial", []*plan.Expr{newExpr}); err != nil {
+			return nil, err
+		}
+	}
+	equal, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<=>", []*plan.Expr{oldExpr, newExpr})
+	if err != nil {
+		return nil, err
+	}
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{equal})
+}
+
 // mergeRepeatedPhysicalTargetAssignmentsWithUniqueFallback advances one alias
 // at a time over the current physical row image. If an alias candidate violates
 // a final-row constraint, only that alias is discarded; later aliases still run
@@ -3713,6 +3793,16 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		}
 	}
 	rowIDPos := candidateSource.oldValuePosByCol[catalog.Row_ID]
+	groupAssignedColNames := make([]string, 0, len(candidateSource.contributions))
+	seenAssignedCol := make(map[string]struct{}, len(candidateSource.contributions))
+	for _, contribution := range candidateSource.contributions {
+		if _, seen := seenAssignedCol[contribution.colName]; seen {
+			continue
+		}
+		seenAssignedCol[contribution.colName] = struct{}{}
+		groupAssignedColNames = append(groupAssignedColNames, contribution.colName)
+	}
+	sort.Strings(groupAssignedColNames)
 	// Reserve step slots up front. Compile walks query steps backwards, so assign
 	// the first table target the highest slot and descend from there. The logical
 	// candidate chain and runtime launch order therefore agree without relying on
@@ -3747,10 +3837,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 			})
 		}
 		var activeExpr *plan.Expr
-		for _, contribution := range candidateSource.contributions {
-			if contribution.targetIdx != targetIdx {
-				continue
-			}
+		applyContributionMirror := func(contribution physicalTargetContribution, valueExpr, guardExpr *plan.Expr) error {
 			for _, aliasIdx := range targets {
 				newPos := candidateNewColName2Idx[dmlCtx.aliases[aliasIdx]+"."+contribution.colName]
 				markerExpr := &plan.Expr{
@@ -3759,19 +3846,253 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 						RelPos: 0, ColPos: contribution.outputMarkerPos,
 					}},
 				}
+				applyExpr := markerExpr
+				if guardExpr != nil {
+					anded, andErr := BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "and", []*plan.Expr{markerExpr, guardExpr})
+					if andErr != nil {
+						return andErr
+					}
+					applyExpr = anded
+				}
+				applied, ifErr := BindFuncExprImplByPlanExpr(
+					builder.GetContext(), "if", []*plan.Expr{
+						applyExpr, valueExpr, candidateProject[newPos],
+					})
+				if ifErr != nil {
+					return ifErr
+				}
+				candidateProject[newPos] = applied
+			}
+			return nil
+		}
+		// Pass 1: assignments and explicit contributions build the accepted
+		// prefix. Automatic ON UPDATE values resolve from that prefix in the
+		// second pass, so every admission check and the stored image describe
+		// the same physical row.
+		for _, contribution := range candidateSource.contributions {
+			if contribution.targetIdx != targetIdx {
+				continue
+			}
+			if _, isExplicitContribution := dmlCtx.updateCol2Expr[contribution.targetIdx][contribution.colName]; !isExplicitContribution {
+				if contributionCol := tableDef.Cols[tableDef.Name2ColIndex[contribution.colName]]; contributionCol.OnUpdate != nil && contributionCol.OnUpdate.Expr != nil {
+					continue
+				}
+			}
+			valueExpr := &plan.Expr{
+				Typ: currentNode.ProjectList[contribution.outputValuePos].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: 0, ColPos: contribution.outputValuePos,
+				}},
+			}
+			applyErr := applyContributionMirror(contribution, valueExpr, nil)
+			if applyErr != nil {
+				return 0, nil, applyErr
+			}
+		}
+		// Pass 2: automatic ON UPDATE contributions resolve from the accepted
+		// prefix with the same calculation the final map uses, so CHECK, FK and
+		// unique admission evaluate the image the final accepted write stores.
+		// A mixed column whose earlier explicit contribution was accepted
+		// keeps that value. Attributed decimal automatics keep their
+		// pre-existing per-alias admission composition.
+		for _, contribution := range candidateSource.contributions {
+			if contribution.targetIdx != targetIdx {
+				continue
+			}
+			if _, isExplicitContribution := dmlCtx.updateCol2Expr[contribution.targetIdx][contribution.colName]; isExplicitContribution {
+				continue
+			}
+			contributionCol := tableDef.Cols[tableDef.Name2ColIndex[contribution.colName]]
+			if contributionCol.OnUpdate == nil || contributionCol.OnUpdate.Expr == nil {
+				continue
+			}
+			var earlierExplicitAccepted *plan.Expr
+			for earlierPos, earlierTargetIdx := range targets {
+				if earlierPos >= targetPos {
+					break
+				}
+				if _, earlierIsExplicit := dmlCtx.updateCol2Expr[earlierTargetIdx][contribution.colName]; !earlierIsExplicit {
+					continue
+				}
+				earlierAcceptedExpr := &plan.Expr{
+					Typ: currentNode.ProjectList[targetBranchActivePos[earlierTargetIdx]].Typ,
+					Expr: &plan.Expr_Col{Col: &plan.ColRef{
+						RelPos: 0, ColPos: targetBranchActivePos[earlierTargetIdx],
+					}},
+				}
+				if earlierExplicitAccepted == nil {
+					earlierExplicitAccepted = earlierAcceptedExpr
+				} else {
+					ored, orErr := BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{earlierExplicitAccepted, earlierAcceptedExpr})
+					if orErr != nil {
+						return 0, nil, orErr
+					}
+					earlierExplicitAccepted = ored
+				}
+			}
+			var explicitKeptExpr *plan.Expr
+			if earlierExplicitAccepted != nil {
+				// Rows that already accepted an explicit contribution for
+				// this column keep that value; the candidate preview and the
+				// final map agree on the same physical image.
+				notExpr, notErr := BindFuncExprImplByPlanExpr(
+					builder.GetContext(), "not", []*plan.Expr{earlierExplicitAccepted})
+				if notErr != nil {
+					return 0, nil, notErr
+				}
+				explicitKeptExpr = notExpr
+			}
+			if isAttributedDecimalPlanType(contributionCol.Typ) {
+				// The raw per-alias value replays the unsigned-decimal
+				// admission boundary under the statement's ignore policy; it
+				// applies exactly once here and only where no earlier
+				// explicit contribution was accepted.
 				valueExpr := &plan.Expr{
 					Typ: currentNode.ProjectList[contribution.outputValuePos].Typ,
 					Expr: &plan.Expr_Col{Col: &plan.ColRef{
 						RelPos: 0, ColPos: contribution.outputValuePos,
 					}},
 				}
-				candidateProject[newPos], err = BindFuncExprImplByPlanExpr(
-					builder.GetContext(), "if", []*plan.Expr{
-						markerExpr, valueExpr, candidateProject[newPos],
-					})
-				if err != nil {
-					return 0, nil, err
+				applyErr := applyContributionMirror(contribution, valueExpr, explicitKeptExpr)
+				if applyErr != nil {
+					return 0, nil, applyErr
 				}
+				continue
+			}
+			var anyChanged *plan.Expr
+			for _, updatedColName := range groupAssignedColNames {
+				if updatedColName == contribution.colName {
+					continue
+				}
+				updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+				oldPosD, hasOldD := candidateOldColName2Idx[ownerAlias+"."+updatedColName]
+				if !hasOldD {
+					continue
+				}
+				newPosD, hasNewD := candidateNewColName2Idx[ownerAlias+"."+updatedColName]
+				if !hasNewD {
+					continue
+				}
+				oldExprD := &plan.Expr{
+					Typ: currentNode.ProjectList[oldPosD].Typ,
+					Expr: &plan.Expr_Col{Col: &plan.ColRef{
+						RelPos: 0, ColPos: oldPosD,
+					}},
+				}
+				newExprD := candidateProject[newPosD]
+				if updatedCol.OnUpdate != nil && updatedCol.OnUpdate.Expr != nil {
+					updatedColHasAutomatic := false
+					var updatedColApplyExplicit *plan.Expr
+					for _, relatedContribution := range candidateSource.contributions {
+						if relatedContribution.colName != updatedColName {
+							continue
+						}
+						if _, relatedIsExplicit := dmlCtx.updateCol2Expr[relatedContribution.targetIdx][updatedColName]; !relatedIsExplicit {
+							updatedColHasAutomatic = true
+							continue
+						}
+						relatedMarkerExpr := &plan.Expr{
+							Typ: currentNode.ProjectList[relatedContribution.outputMarkerPos].Typ,
+							Expr: &plan.Expr_Col{Col: &plan.ColRef{
+								RelPos: 0, ColPos: relatedContribution.outputMarkerPos,
+							}},
+						}
+						var relatedApplyExpr *plan.Expr
+						if relatedContribution.targetIdx == targetIdx {
+							// The current alias previews as applied.
+							relatedApplyExpr = relatedMarkerExpr
+						} else {
+							relatedAcceptedExpr := &plan.Expr{
+								Typ: currentNode.ProjectList[targetBranchActivePos[relatedContribution.targetIdx]].Typ,
+								Expr: &plan.Expr_Col{Col: &plan.ColRef{
+									RelPos: 0, ColPos: targetBranchActivePos[relatedContribution.targetIdx],
+								}},
+							}
+							anded, andErr := BindFuncExprImplByPlanExpr(
+								builder.GetContext(), "and", []*plan.Expr{relatedMarkerExpr, relatedAcceptedExpr})
+							if andErr != nil {
+								return 0, nil, andErr
+							}
+							relatedApplyExpr = anded
+						}
+						if updatedColApplyExplicit == nil {
+							updatedColApplyExplicit = relatedApplyExpr
+						} else {
+							ored, orErr := BindFuncExprImplByPlanExpr(
+								builder.GetContext(), "or", []*plan.Expr{updatedColApplyExplicit, relatedApplyExpr})
+							if orErr != nil {
+								return 0, nil, orErr
+							}
+							updatedColApplyExplicit = ored
+						}
+					}
+					if updatedColHasAutomatic {
+						// An automatically resolved sibling never counts as a
+						// user change; where its explicit contribution applies
+						// that value is the user input and counts there only.
+						if updatedColApplyExplicit == nil {
+							continue
+						}
+						condExpr, ifErr := BindFuncExprImplByPlanExpr(
+							builder.GetContext(), "if", []*plan.Expr{updatedColApplyExplicit, newExprD, oldExprD})
+						if ifErr != nil {
+							return 0, nil, ifErr
+						}
+						newExprD = condExpr
+					}
+					// A purely explicit ON UPDATE column counts like assigned
+					// data: its explicit value is the user input.
+				}
+				changedD, changedErr := builder.makeMergedTargetCommittedImageChangedExpr(oldExprD, newExprD)
+				if changedErr != nil {
+					return 0, nil, changedErr
+				}
+				if anyChanged == nil {
+					anyChanged = changedD
+				} else {
+					ored, orErr := BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{anyChanged, changedD})
+					if orErr != nil {
+						return 0, nil, orErr
+					}
+					anyChanged = ored
+				}
+			}
+			if anyChanged == nil {
+				// No other assigned column can drive the refresh here.
+				continue
+			}
+			onUpdateDefExpr := DeepCopyExpr(contributionCol.OnUpdate.Expr)
+			if replaceErr := replaceFuncId(builder.GetContext(), onUpdateDefExpr); replaceErr != nil {
+				return 0, nil, replaceErr
+			}
+			oldPosThis := candidateOldColName2Idx[ownerAlias+"."+contribution.colName]
+			oldExprThis := &plan.Expr{
+				Typ: currentNode.ProjectList[oldPosThis].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: 0, ColPos: oldPosThis,
+				}},
+			}
+			resolvedExpr, resolveErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+				anyChanged,
+				onUpdateDefExpr,
+				oldExprThis,
+			})
+			if resolveErr != nil {
+				return 0, nil, resolveErr
+			}
+			applyErr := applyContributionMirror(contribution, resolvedExpr, explicitKeptExpr)
+			if applyErr != nil {
+				return 0, nil, applyErr
+			}
+		}
+		// The alias stays present wherever any of its contributions carries a
+		// marker; the last contribution keeps deciding, as before.
+		for _, contribution := range candidateSource.contributions {
+			if contribution.targetIdx != targetIdx {
+				continue
 			}
 			markerExpr := &plan.Expr{
 				Typ: currentNode.ProjectList[contribution.outputMarkerPos].Typ,
@@ -4002,50 +4323,293 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 	// scheduling order must not decide which accepted alias wins when multiple
 	// aliases assign the same column.
 	finalByCol := make(map[string]*plan.Expr)
+	oldFinalColExpr := func(colName string) *plan.Expr {
+		oldPos := candidateSource.oldValuePosByCol[colName]
+		return &plan.Expr{
+			Typ: currentNode.ProjectList[oldPos].Typ,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{
+				RelPos: finalTag,
+				ColPos: oldPos,
+			}},
+		}
+	}
+	explicitContribution := func(contribution physicalTargetContribution) bool {
+		_, ok := dmlCtx.updateCol2Expr[contribution.targetIdx][contribution.colName]
+		return ok
+	}
+	contribsByCol := make(map[string][]physicalTargetContribution)
 	for _, contribution := range candidateSource.contributions {
-		finalExpr := finalByCol[contribution.colName]
-		if finalExpr == nil {
-			oldPos := candidateSource.oldValuePosByCol[contribution.colName]
-			finalExpr = &plan.Expr{
-				Typ: currentNode.ProjectList[oldPos].Typ,
-				Expr: &plan.Expr_Col{Col: &plan.ColRef{
-					RelPos: finalTag,
-					ColPos: oldPos,
-				}},
+		contribsByCol[contribution.colName] = append(contribsByCol[contribution.colName], contribution)
+	}
+	finalColNames := make([]string, 0, len(contribsByCol))
+	for colName := range contribsByCol {
+		finalColNames = append(finalColNames, colName)
+	}
+	sort.Strings(finalColNames)
+	// A physical column assigned explicitly through one alias must keep that
+	// value even when a later alias contributes its automatic ON UPDATE
+	// expression for the same column; target order inside each class keeps the
+	// existing conflict semantics.
+	for _, colName := range finalColNames {
+		contribs := contribsByCol[colName]
+		explicitCount, autoCount := 0, 0
+		for _, contribution := range contribs {
+			if explicitContribution(contribution) {
+				explicitCount++
+			} else {
+				autoCount++
 			}
 		}
-		markerExpr := &plan.Expr{
-			Typ: currentNode.ProjectList[contribution.outputMarkerPos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalTag,
-				ColPos: contribution.outputMarkerPos,
-			}},
+		mixed := explicitCount > 0 && autoCount > 0
+		finalExpr := oldFinalColExpr(colName)
+		var explicitFinal *plan.Expr
+		var explicitPresent *plan.Expr
+		if mixed {
+			explicitFinal = oldFinalColExpr(colName)
 		}
-		acceptedExpr := &plan.Expr{
-			Typ: currentNode.ProjectList[targetBranchActivePos[contribution.targetIdx]].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalTag,
-				ColPos: targetBranchActivePos[contribution.targetIdx],
-			}},
+		for _, contribution := range contribs {
+			markerExpr := &plan.Expr{
+				Typ: currentNode.ProjectList[contribution.outputMarkerPos].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: finalTag,
+					ColPos: contribution.outputMarkerPos,
+				}},
+			}
+			acceptedExpr := &plan.Expr{
+				Typ: currentNode.ProjectList[targetBranchActivePos[contribution.targetIdx]].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: finalTag,
+					ColPos: targetBranchActivePos[contribution.targetIdx],
+				}},
+			}
+			applyContribution, buildErr := BindFuncExprImplByPlanExpr(
+				builder.GetContext(), "and", []*plan.Expr{markerExpr, acceptedExpr})
+			if buildErr != nil {
+				return 0, nil, buildErr
+			}
+			valueExpr := &plan.Expr{
+				Typ: currentNode.ProjectList[contribution.outputValuePos].Typ,
+				Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: finalTag,
+					ColPos: contribution.outputValuePos,
+				}},
+			}
+			if mixed && !explicitContribution(contribution) {
+				finalExpr, buildErr = BindFuncExprImplByPlanExpr(
+					builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, finalExpr})
+				if buildErr != nil {
+					return 0, nil, buildErr
+				}
+				continue
+			}
+			if mixed {
+				explicitFinal, buildErr = BindFuncExprImplByPlanExpr(
+					builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, explicitFinal})
+				if buildErr != nil {
+					return 0, nil, buildErr
+				}
+				if explicitPresent == nil {
+					explicitPresent = applyContribution
+				} else {
+					orExpr, orErr := BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{explicitPresent, applyContribution})
+					if orErr != nil {
+						return 0, nil, orErr
+					}
+					explicitPresent = orExpr
+				}
+				continue
+			}
+			finalExpr, buildErr = BindFuncExprImplByPlanExpr(
+				builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, finalExpr})
+			if buildErr != nil {
+				return 0, nil, buildErr
+			}
 		}
-		applyContribution, buildErr := BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "and", []*plan.Expr{markerExpr, acceptedExpr})
-		if buildErr != nil {
-			return 0, nil, buildErr
+		if mixed {
+			combined, comErr := BindFuncExprImplByPlanExpr(
+				builder.GetContext(),
+				"if",
+				[]*plan.Expr{explicitPresent, explicitFinal, finalExpr},
+			)
+			if comErr != nil {
+				return 0, nil, comErr
+			}
+			finalExpr = combined
 		}
-		valueExpr := &plan.Expr{
-			Typ: currentNode.ProjectList[contribution.outputValuePos].Typ,
-			Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: finalTag,
-				ColPos: contribution.outputValuePos,
-			}},
+		finalByCol[colName] = finalExpr
+	}
+	// The per-alias contributions carry their own changed-row predicates, so a
+	// later unchanged alias can hide a real change accepted through an earlier
+	// alias. Resolve every column that receives at least one automatic
+	// contribution from the final accepted image here, at the owner of the
+	// final map; rows that applied an admitted explicit contribution keep it,
+	// and an automatically resolved sibling never counts as a user change.
+	for _, colName := range finalColNames {
+		col := tableDef.Cols[tableDef.Name2ColIndex[colName]]
+		if col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+			continue
 		}
-		finalExpr, buildErr = BindFuncExprImplByPlanExpr(
-			builder.GetContext(), "if", []*plan.Expr{applyContribution, valueExpr, finalExpr})
-		if buildErr != nil {
-			return 0, nil, buildErr
+		if isAttributedDecimalPlanType(col.Typ) {
+			continue
 		}
-		finalByCol[contribution.colName] = finalExpr
+		hasAutomatic, hasExplicit := false, false
+		var explicitPresent *plan.Expr
+		for _, oneContribution := range contribsByCol[colName] {
+			if _, isExplicitContribution := dmlCtx.updateCol2Expr[oneContribution.targetIdx][colName]; isExplicitContribution {
+				hasExplicit = true
+			} else {
+				hasAutomatic = true
+			}
+		}
+		if !hasAutomatic {
+			// Purely explicit ON UPDATE columns keep the composed
+			// contribution order; there is no automatic value to resolve.
+			continue
+		}
+		if hasExplicit {
+			// Explicit contributions decide the accepted image only where
+			// both their marker and their branch admission are active.
+			for _, oneContribution := range contribsByCol[colName] {
+				if _, isExplicitContribution := dmlCtx.updateCol2Expr[oneContribution.targetIdx][colName]; !isExplicitContribution {
+					continue
+				}
+				explicitMarkerExpr := &plan.Expr{
+					Typ: currentNode.ProjectList[oneContribution.outputMarkerPos].Typ,
+					Expr: &plan.Expr_Col{Col: &plan.ColRef{
+						RelPos: finalTag,
+						ColPos: oneContribution.outputMarkerPos,
+					}},
+				}
+				explicitAcceptedExpr := &plan.Expr{
+					Typ: currentNode.ProjectList[targetBranchActivePos[oneContribution.targetIdx]].Typ,
+					Expr: &plan.Expr_Col{Col: &plan.ColRef{
+						RelPos: finalTag,
+						ColPos: targetBranchActivePos[oneContribution.targetIdx],
+					}},
+				}
+				applyExpr, applyErr := BindFuncExprImplByPlanExpr(
+					builder.GetContext(), "and", []*plan.Expr{explicitMarkerExpr, explicitAcceptedExpr})
+				if applyErr != nil {
+					return 0, nil, applyErr
+				}
+				if explicitPresent == nil {
+					explicitPresent = applyExpr
+				} else {
+					explicitPresent, applyErr = BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{explicitPresent, applyExpr})
+					if applyErr != nil {
+						return 0, nil, applyErr
+					}
+				}
+			}
+		}
+		var anyChanged *plan.Expr
+		for _, updatedColName := range finalColNames {
+			if updatedColName == colName {
+				continue
+			}
+			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+			oldExpr := oldFinalColExpr(updatedColName)
+			newExpr := finalByCol[updatedColName]
+			if updatedCol.OnUpdate != nil && updatedCol.OnUpdate.Expr != nil {
+				updatedColHasAutomatic, updatedColApplyExplicit := false, (*plan.Expr)(nil)
+				for _, oneContribution := range contribsByCol[updatedColName] {
+					if _, isExplicitContribution := dmlCtx.updateCol2Expr[oneContribution.targetIdx][updatedColName]; !isExplicitContribution {
+						updatedColHasAutomatic = true
+						continue
+					}
+					contributionMarkerExpr := &plan.Expr{
+						Typ: currentNode.ProjectList[oneContribution.outputMarkerPos].Typ,
+						Expr: &plan.Expr_Col{Col: &plan.ColRef{
+							RelPos: finalTag,
+							ColPos: oneContribution.outputMarkerPos,
+						}},
+					}
+					contributionAcceptedExpr := &plan.Expr{
+						Typ: currentNode.ProjectList[targetBranchActivePos[oneContribution.targetIdx]].Typ,
+						Expr: &plan.Expr_Col{Col: &plan.ColRef{
+							RelPos: finalTag,
+							ColPos: targetBranchActivePos[oneContribution.targetIdx],
+						}},
+					}
+					contributionApplyExpr, applyErr := BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "and", []*plan.Expr{contributionMarkerExpr, contributionAcceptedExpr})
+					if applyErr != nil {
+						return 0, nil, applyErr
+					}
+					if updatedColApplyExplicit == nil {
+						updatedColApplyExplicit = contributionApplyExpr
+					} else {
+						updatedColApplyExplicit, applyErr = BindFuncExprImplByPlanExpr(
+							builder.GetContext(), "or", []*plan.Expr{updatedColApplyExplicit, contributionApplyExpr})
+						if applyErr != nil {
+							return 0, nil, applyErr
+						}
+					}
+				}
+				if updatedColHasAutomatic {
+					// An automatically resolved ON UPDATE sibling is a derived
+					// decision, not a user change; where its explicit
+					// contribution is admitted that value is the user input
+					// and counts on those rows only.
+					if updatedColApplyExplicit == nil {
+						continue
+					}
+					var ifErr error
+					newExpr, ifErr = BindFuncExprImplByPlanExpr(
+						builder.GetContext(),
+						"if",
+						[]*plan.Expr{updatedColApplyExplicit, newExpr, oldExpr},
+					)
+					if ifErr != nil {
+						return 0, nil, ifErr
+					}
+				}
+			}
+			changed, err := builder.makeMergedTargetCommittedImageChangedExpr(oldExpr, newExpr)
+			if err != nil {
+				return 0, nil, err
+			}
+			if anyChanged == nil {
+				anyChanged = changed
+			} else {
+				anyChanged, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{anyChanged, changed})
+				if err != nil {
+					return 0, nil, err
+				}
+			}
+		}
+		if anyChanged == nil {
+			continue
+		}
+		newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
+		if replaceErr := replaceFuncId(builder.GetContext(), newDefExpr); replaceErr != nil {
+			return 0, nil, replaceErr
+		}
+		derived, deriveErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+			anyChanged,
+			newDefExpr,
+			oldFinalColExpr(colName),
+		})
+		if deriveErr != nil {
+			return 0, nil, deriveErr
+		}
+		if hasExplicit {
+			// Rows that applied an admitted explicit contribution keep it;
+			// the remaining rows resolve the column from the final image.
+			composed, comErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+				explicitPresent,
+				finalByCol[colName],
+				derived,
+			})
+			if comErr != nil {
+				return 0, nil, comErr
+			}
+			finalByCol[colName] = composed
+		} else {
+			finalByCol[colName] = derived
+		}
 	}
 	for colName, finalExpr := range finalByCol {
 		for _, targetIdx := range targets {
@@ -4880,8 +5444,33 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		finalProject[activePos] = activeExpr
 	}
 	finalUpdatedExprs := make(map[string]*plan.Expr, len(updatedCols))
+	// A physical column assigned explicitly through one alias must keep that
+	// value even when a later alias contributes its automatic ON UPDATE
+	// expression for the same column; target order inside each class keeps
+	// the existing conflict semantics.
+	explicitContribution := func(contribution physicalTargetContribution) bool {
+		_, ok := dmlCtx.updateCol2Expr[contribution.targetIdx][contribution.colName]
+		return ok
+	}
 	for _, colName := range updatedCols {
+		explicitCount, autoCount := 0, 0
+		for _, contribution := range contributions {
+			if contribution.colName != colName {
+				continue
+			}
+			if explicitContribution(contribution) {
+				explicitCount++
+			} else {
+				autoCount++
+			}
+		}
+		mixed := explicitCount > 0 && autoCount > 0
 		finalExpr := canonicalResultExpr(int32(tableDef.Name2ColIndex[colName]))
+		var explicitFinal *plan.Expr
+		var explicitPresent *plan.Expr
+		if mixed {
+			explicitFinal = canonicalResultExpr(int32(tableDef.Name2ColIndex[colName]))
+		}
 		for _, contribution := range contributions {
 			if contribution.colName != colName {
 				continue
@@ -4899,20 +5488,199 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 			if buildErr != nil {
 				return 0, nil, buildErr
 			}
+			marker := canonicalResultExpr(contribution.markerPos)
+			if mixed && !explicitContribution(contribution) {
+				finalExpr, err = BindFuncExprImplByPlanExpr(
+					builder.GetContext(),
+					"if",
+					[]*plan.Expr{marker, contributionValue, finalExpr},
+				)
+				if err != nil {
+					return 0, nil, err
+				}
+				continue
+			}
+			if mixed {
+				explicitFinal, err = BindFuncExprImplByPlanExpr(
+					builder.GetContext(),
+					"if",
+					[]*plan.Expr{marker, contributionValue, explicitFinal},
+				)
+				if err != nil {
+					return 0, nil, err
+				}
+				if explicitPresent == nil {
+					explicitPresent = marker
+				} else {
+					explicitPresent, err = BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{explicitPresent, marker})
+					if err != nil {
+						return 0, nil, err
+					}
+				}
+				continue
+			}
 			finalExpr, err = BindFuncExprImplByPlanExpr(
 				builder.GetContext(),
 				"if",
-				[]*plan.Expr{
-					canonicalResultExpr(contribution.markerPos),
-					contributionValue,
-					finalExpr,
-				},
+				[]*plan.Expr{marker, contributionValue, finalExpr},
 			)
 			if err != nil {
 				return 0, nil, err
 			}
 		}
+		if mixed {
+			combined, err := BindFuncExprImplByPlanExpr(
+				builder.GetContext(),
+				"if",
+				[]*plan.Expr{explicitPresent, explicitFinal, finalExpr},
+			)
+			if err != nil {
+				return 0, nil, err
+			}
+			finalExpr = combined
+		}
 		finalUpdatedExprs[colName] = finalExpr
+	}
+	// Every alias of a repeated physical target carries its own automatic ON
+	// UPDATE value guarded by a per-alias changed-row predicate, so the loop
+	// above lets an unchanged later alias hide a real change written through
+	// an earlier alias. Resolve every column that receives at least one
+	// automatic contribution from the merged final physical image: refresh
+	// only when a column's final value differs from the stored image. Rows
+	// that applied an explicit contribution keep the explicit value, and an
+	// automatically resolved sibling never counts as a user change.
+	for _, colName := range updatedCols {
+		col := tableDef.Cols[tableDef.Name2ColIndex[colName]]
+		if col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+			continue
+		}
+		if isAttributedDecimalPlanType(col.Typ) {
+			// The automatic per-alias path replays the unsigned-decimal
+			// admission boundary under the statement's ignore policy; keep
+			// that composition untouched here.
+			continue
+		}
+		hasAutomatic, hasExplicit := false, false
+		var explicitPresent *plan.Expr
+		for _, contribution := range contributions {
+			if contribution.colName != colName {
+				continue
+			}
+			if _, ok := dmlCtx.updateCol2Expr[contribution.targetIdx][colName]; ok {
+				hasExplicit = true
+				marker := canonicalResultExpr(contribution.markerPos)
+				if explicitPresent == nil {
+					explicitPresent = marker
+				} else {
+					var err error
+					explicitPresent, err = BindFuncExprImplByPlanExpr(
+						builder.GetContext(), "or", []*plan.Expr{explicitPresent, marker})
+					if err != nil {
+						return 0, nil, err
+					}
+				}
+			} else {
+				hasAutomatic = true
+			}
+		}
+		if !hasAutomatic {
+			// Purely explicit ON UPDATE columns keep the composed
+			// contribution order; there is no automatic value to resolve.
+			continue
+		}
+		var anyChanged *plan.Expr
+		for _, updatedColName := range updatedCols {
+			if updatedColName == colName {
+				continue
+			}
+			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+			oldExpr := canonicalResultExpr(int32(tableDef.Name2ColIndex[updatedColName]))
+			newExpr := finalUpdatedExprs[updatedColName]
+			if updatedCol.OnUpdate != nil && updatedCol.OnUpdate.Expr != nil {
+				updatedColHasAutomatic, updatedColExplicitPresent := false, (*plan.Expr)(nil)
+				for _, contribution := range contributions {
+					if contribution.colName != updatedColName {
+						continue
+					}
+					if _, ok := dmlCtx.updateCol2Expr[contribution.targetIdx][updatedColName]; ok {
+						marker := canonicalResultExpr(contribution.markerPos)
+						if updatedColExplicitPresent == nil {
+							updatedColExplicitPresent = marker
+						} else {
+							var err error
+							updatedColExplicitPresent, err = BindFuncExprImplByPlanExpr(
+								builder.GetContext(), "or", []*plan.Expr{updatedColExplicitPresent, marker})
+							if err != nil {
+								return 0, nil, err
+							}
+						}
+					} else {
+						updatedColHasAutomatic = true
+					}
+				}
+				if updatedColHasAutomatic {
+					// An automatically resolved ON UPDATE sibling is a derived
+					// decision, not a user change, so it never counts. Where
+					// its explicit contribution is active that explicit value
+					// is the user input and counts on those rows only.
+					if updatedColExplicitPresent == nil {
+						continue
+					}
+					var ifErr error
+					newExpr, ifErr = BindFuncExprImplByPlanExpr(
+						builder.GetContext(),
+						"if",
+						[]*plan.Expr{updatedColExplicitPresent, newExpr, oldExpr},
+					)
+					if ifErr != nil {
+						return 0, nil, ifErr
+					}
+				}
+			}
+			changed, err := builder.makeMergedTargetCommittedImageChangedExpr(oldExpr, newExpr)
+			if err != nil {
+				return 0, nil, err
+			}
+			if anyChanged == nil {
+				anyChanged = changed
+			} else {
+				anyChanged, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{anyChanged, changed})
+				if err != nil {
+					return 0, nil, err
+				}
+			}
+		}
+		if anyChanged == nil {
+			continue
+		}
+		newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
+		if err := replaceFuncId(builder.GetContext(), newDefExpr); err != nil {
+			return 0, nil, err
+		}
+		derived, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+			anyChanged,
+			newDefExpr,
+			canonicalResultExpr(int32(tableDef.Name2ColIndex[colName])),
+		})
+		if err != nil {
+			return 0, nil, err
+		}
+		if hasExplicit {
+			// Rows that applied an explicit contribution keep it; the
+			// remaining rows resolve the column from the final image.
+			composed, comErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+				explicitPresent,
+				finalUpdatedExprs[colName],
+				derived,
+			})
+			if comErr != nil {
+				return 0, nil, comErr
+			}
+			finalUpdatedExprs[colName] = composed
+		} else {
+			finalUpdatedExprs[colName] = derived
+		}
 	}
 	for _, targetIdx := range targets {
 		alias := dmlCtx.aliases[targetIdx]
