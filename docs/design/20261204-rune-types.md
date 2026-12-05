@@ -1,0 +1,326 @@
+# RuneX: fixed-width types for short CHAR / VARCHAR columns
+
+## Goal
+
+Add four fixed-width string types, `T_rune1` … `T_rune4`. `RuneX` holds at most
+X Unicode code points, stored as `[X]uint32`:
+
+| Type | Bytes | Holds |
+|---|---|---|
+| `Rune1` | 4 | 0–1 code points |
+| `Rune2` | 8 | 0–2 |
+| `Rune3` | 12 | 0–3 |
+| `Rune4` | 16 | 0–4 |
+
+A code point of 0 ends the string: every slot after the first 0 is 0, and an
+all-zero value is the empty string.
+
+When a user declares `CHAR(N)` or `VARCHAR(N)` with 1 ≤ N ≤ 4, the column is stored
+as `RuneN`. The user does not see this: `SHOW CREATE TABLE`, `information_schema`,
+`DESCRIBE`, the MySQL protocol and every SQL result look exactly as they do for
+`CHAR(N)` / `VARCHAR(N)` today.
+
+Comparison, hashing, grouping, joining, sorting, min/max and zonemap pruning work
+on `RuneX` values directly. For example:
+
+- In TPC-H, `l_returnflag = 'R'` compares a `Rune1` to a `Rune1`.
+- In Q1, `group by l_returnflag, l_linestatus` hashes two `Rune1` keys, 8 bytes
+  in total, with the integer hash map.
+
+Every other string function accepts a `RuneX` argument by first promoting it to
+`VARCHAR`.
+
+### Why
+
+Today `CHAR(1)` is a varlena: 24-byte slots, the string hash map, and per-row
+padding canonicalization (`fillFlatCharStringHashKey`). The 2026-12-03
+measurements on TPC-H SF100 Q1 show the cost:
+
+- Hashing the two flag keys into 4 groups took about 21% of Q1's CPU.
+- `VARCHAR(1)` flags were 19% slower than `CHAR(1)` (11.62 s vs 9.75 s), because
+  only `CHAR` has the flat-key fast path.
+
+`Rune1` is 4 bytes, so the scan carries 6x less data for these columns, and a key
+of two flags fits the 8-byte integer map.
+
+### Non-goals
+
+- No migration of existing tables. They keep `T_char` / `T_varchar` until the
+  user runs an `ALTER TABLE … MODIFY` that rebuilds the column.
+- No `RuneX` for `BINARY(N)`, `VARBINARY(N)`, `TEXT`, or `CAST(x AS CHAR(N))`.
+  A cast still produces `T_char` / `T_varchar`; only column DDL is remapped.
+- No native `RuneX` versions of string functions beyond comparison and key
+  operations. Everything else uses promotion.
+
+## Current behavior this must preserve
+
+Measured on main `104f632b71` (2-CN dev cluster):
+
+| Case | Today |
+|---|---|
+| `CHAR(3)` column holding `'a  '`, `where c = 'a'` | matches: CHAR comparison ignores trailing spaces |
+| same row, `length(c)`, `concat('[',c,']')` | `3`, `[a  ]`: stored and returned with its spaces (MySQL returns `1`, `[a]`) |
+| `VARCHAR(3)` `'a '` vs `'a'` | not equal (NO PAD) |
+| `'a' = 'a '` (literals) | false |
+| `CHAR(2) COLLATE utf8mb4_general_ci`, `'A' = 'a'` | false: comparison is bytewise |
+| `'x\0'` into `CHAR(3)` | stored as `7800` |
+| `'abcd'` into `CHAR(3)` | error 1406 |
+
+Code-point order equals UTF-8 byte order. Because 0 ends the string, a shorter
+string with the same prefix sorts first. So comparing `RuneX` values as integer
+tuples gives the same `=` and `<` results as the bytewise comparison used today,
+provided the CHAR padding rule is handled (decision D1).
+
+## Decisions needed before coding
+
+Each decision lists the recommended option first.
+
+**D1. CHAR trailing spaces.**
+- *Recommended:* strip trailing spaces when storing into a `CHAR(N)` column backed
+  by `RuneN`. Then a raw comparison of the stored values is exactly the current
+  pad-insensitive CHAR comparison, with no per-row trimming. This also matches
+  MySQL. Visible change: `length(c)` and `concat` stop returning the padding that
+  MO returns today, as shown in the table above.
+- *Alternative:* store the spaces and trim at comparison and hash time. That keeps
+  today's output but puts a trim back on every compare and hash, which is the cost
+  this work removes.
+
+`VARCHAR(N)` keeps its trailing spaces and stays NO PAD, as today.
+
+**D2. NUL (U+0000).** A 0-terminated encoding cannot hold an embedded or trailing
+NUL.
+- *Recommended:* reject it with an error naming the column, like the existing
+  length error 1406.
+- *Alternative:* store such a value through a side path. That puts a branch in
+  every kernel.
+
+**D3. Collations.**
+- *Recommended:* remap only columns whose collation compares bytewise, which today
+  is every non-Unicode collation, since `_general_ci` is not honored by CHAR
+  comparison.
+- Columns with a Unicode collation (`IsUnicodeCollation`) and binary-charset
+  columns keep `T_char` / `T_varchar`.
+
+**D4. Remembering CHAR vs VARCHAR.** The OID alone cannot render `char(3)` vs
+`varchar(3)` or choose the padding rule.
+- *Recommended:* keep the four OIDs and record the declared kind in an existing
+  `types.Type` field that strings do not use (`Scale`: 0 = CHAR, 1 = VARCHAR).
+  `Width` keeps the declared N. Both survive `plan.Type` and `Type.Marshal`
+  (`mo_columns.atttyp`).
+- *Alternative:* eight OIDs (char/varchar × 1..4).
+
+**D5. Rollout.** The OIDs are persisted in the catalog, so an older binary cannot
+read a table that uses them.
+- *Recommended:* remap only when the cluster version is at least the release that
+  adds the types, plus a global system variable (default on) that turns the remap
+  off.
+- The variable is a safety valve for a storage-format change, not a tuning knob.
+  It can be removed after one release.
+
+**D6. Comparing CHAR with VARCHAR, or different widths.**
+- *Recommended:*
+  - Same kind, different X (for example `Rune1` vs `Rune3`): widen the narrower
+    side by zero-extension, which is lossless, and compare natively.
+  - CHAR vs VARCHAR: promote both sides to `VARCHAR`, so today's semantics apply
+    unchanged.
+  - Rune vs a constant string: fold the literal into the column's `RuneX` at bind
+    time. If the literal cannot fit (too long after the D1 strip, or contains
+    NUL), fold `=` / `IN` to false and `<>` to true. Order comparisons fall back
+    to promotion.
+
+## Design
+
+### Type core (`pkg/container/types`, `pkg/container/vector`)
+
+- **OIDs.** Pick four free ids outside the full 60–72 string band, for example
+  77–80.
+- **Traits row** in `traits_table.go`: fixed length 4X, a new `flagRune`, not
+  `flagMySQLString`. Adding `flagMySQLString` would send `RuneX` to roughly 328
+  `IsMySQLString()` callers that assume varlena storage.
+  - Add a `rune` family to `TestTypeSwitchFamilies`. Any switch that names one rune
+    type must then name all four, or be tagged.
+- **Go types** `Rune1 … Rune4` (`[X]uint32`), added to `FixedSizeT`. They are kept
+  out of `FixedSizeTExceptStrType` only if a generic kernel needs that; they are
+  plain fixed values.
+- **One row per general operation** in `types`:
+  - `AppendValueText` and `appendSQLLiteral`
+  - `textParserOf` (UTF-8 → runes, with the D1 strip and the D2 / length errors)
+  - `DecodeValue` / `EncodeValue`
+  - `rawCompare`
+  - `FormatSQLColumnType` (renders `char(N)` / `varchar(N)` from D4)
+  - `StringConversionKindForType`
+  - tuple pack / unpack, for composite and serial keys
+  - `membership`, `value_float`
+- **Type-ops row** in `vector/type_ops.go`: `comparedOps(RuneAsc, RuneDesc)`, the
+  same shape as `T_uuid`. Copy, union, shrink, marshal and spill are already
+  generic over fixed size.
+- **Remaining explicit switches in `vector`:** `getConstSetFunction`, `String`,
+  `GetMinMaxValue`.
+
+### Functions, casts, comparison (`pkg/sql/plan/function`)
+
+- **Casts.** Add `RuneX` ↔ `char`, `varchar`, `text`, `blob`, `binary`,
+  `varbinary`, both directions, to `supportedTypeCast`. `RuneX` → other types goes
+  through the string path.
+- **Promotion.** Add implicit-cast rules `RuneX` → `varchar` (and `char`) in
+  `fixedCanImplicitCastRule`, so every string-function overload matches a `RuneX`
+  argument by promotion. Results stay `VARCHAR`: `upper(c)` returns `VARCHAR`.
+- **Native comparison.**
+  - Register `RuneX` in `equalAndNotEqualOperatorSupports` and
+    `otherCompareOperatorSupports`.
+  - Add a `RuneX` arm to each comparison kernel, one generic instance per X (the
+    family is complete, so this is an overload switch). The kernels are `=`, `<>`,
+    `<`, `<=`, `>`, `>=`, `<=>`, `IN`, and `BETWEEN`.
+  - Apply the D6 rules in `comparisonTypeCastRule` and literal folding.
+- **Aggregates.** Native `min`, `max`, `count`, `any_value`, and `count(distinct)`
+  (fixed key). Everything else, for example `group_concat`, promotes.
+- **Guard against the ENUM regression** (2026-12-03 experiment: Q1 +72%, because
+  the planner grouped on a cast as well as on the column). The group and
+  join keys must stay the bare `RuneX` column, with no cast to `varchar` inserted
+  around a key.
+
+### Hashing, grouping, joining, sorting (`pkg/common/hashmap`, `pkg/sql/colexec`)
+
+- **Group.** `RuneX` is fixed length, so `exec2.go` keeps `compactHashKey` and sums
+  `TypeLen`. Two non-null `Rune1` keys are 8 bytes, which selects the `H8` integer
+  map.
+- **Integer map, wider keys.** The integer map's `encodeHashKeys` `default:` sends
+  any size other than 1/2/4/8 (12 and 16 for `Rune3` / `Rune4`) to the varlena
+  key fillers. Route every fixed size through the fixed-row encoder
+  (`encodeFlatFixedKeyRows`) instead. This bug is already latent for UUID.
+- **Join build/probe, dedup join, partition, shuffle, sample, merge group, top-n,
+  window partitioning.** These use `TypeLen` / `HasVariableLengthKey`, which
+  already treat `RuneX` as fixed. Their remaining `case types.T_char` switches are
+  found by the `rune` family check; fix each one by routing through the type-ops
+  table, not by adding a case.
+- **Sort / ORDER BY** uses the type-ops `sort` and `sqlCompare` columns.
+
+### Storage and reading (`pkg/vm/engine`, `pkg/objectio`)
+
+- **Zonemap** (`tae/index/zm.go`): `RuneX` is fixed, at most 16 bytes, so min/max
+  fit. Add rune arms to `SubVecIn`, `AnyIn`, `UpdateZM` and `UpdateZMAny` through
+  `CompareRaw`.
+- **`readutil` PK filters**, tombstone range checks, merge sort, logtail and
+  change handles. These are needed when a `RuneX` column is a primary key or part
+  of one.
+- **Catalog.** `types.Type` is persisted by value. D4's marker must survive
+  `EncodeType` and `Type.Marshal`, including `ValidateCollation`: the charset
+  metadata is allowed for `flagRune`.
+
+### Loading and external data (`pkg/sql/colexec/external`)
+
+- **LOAD / CSV.** The generic `default` arm already parses through
+  `vector.TextAppender` → `types.ParseFunc`, which is the `RuneX` parser from the
+  type core. Apply the strict and truncation checks that `isString` applies today.
+- **Parallel LOAD** stages text as `varchar` and casts, so it is covered by the
+  casts above.
+- **Parquet / Hive / Iceberg:** string source → `RuneX` column through the cast.
+
+### Frontend (`pkg/frontend`) and other outputs
+
+- **Wire format.** Send `RuneX` as `MYSQL_TYPE_STRING` (CHAR) or `VARCHAR`, from
+  D4, with the same column length and charset metadata as today.
+- **Row writers** (text and binary protocol, prepared statements): encode runes to
+  UTF-8 into the row buffer, with no intermediate varlena vector.
+- **Other outputs:** export (CSV, JSON, Parquet), CDC sinker, data-branch diff and
+  pick, user-variable migration, and the Arrow bridge.
+
+### DDL and metadata (`pkg/sql/plan`, `pkg/util/sysview`)
+
+- **Remap in `getColumnTypeFromAst`** (DDL only), after the charset is applied.
+  The conditions are: `CHAR(N)` / `VARCHAR(N)` with 1 ≤ N ≤ 4, a non-binary
+  charset, a bytewise collation (D3), and the gate (D5).
+- **All DDL paths** use that function: CREATE TABLE, ALTER ADD / MODIFY / CHANGE
+  COLUMN, ALTER … CHARSET.
+- **Rendering.** `SHOW CREATE TABLE`, `DESCRIBE`, `information_schema.columns`
+  (`data_type`, `character_maximum_length`, `character_octet_length`,
+  `column_type`), `mo_show_visible_bin`, and the `internal_char_*` helpers all
+  print the declared `char(N)` / `varchar(N)`.
+- **Indexes.** Secondary, unique and composite-PK index tables use `RuneX` key
+  columns through tuple packing. Fulltext indexes on a remapped column get a
+  `VARCHAR` projection.
+
+## Steps
+
+Each step is one PR and leaves `main` working. Until step 7, no DDL produces a
+`RuneX` column, so steps 1–6 cannot change user-visible behavior. They are tested
+by unit tests and by an internal test hook that creates `RuneX` columns directly.
+
+1. **Type core.**
+   - Work: OIDs, traits row and `rune` family, Go types, every general operation
+     in `types`, the type-ops row, the `vector` switches, and the D4 marker
+     round-trip through `plan.Type` / `Marshal` / `EncodeType`.
+   - Tests: coverage tests (`TestTraitsCoverEveryOid`, `TestTypeOpsCoverEveryOid`,
+     `TestRawCompareCoversEveryOid`, `TestValueTextCoversTypeOps`), plus parse /
+     format / compare / tuple round-trips:
+     - every X
+     - empty strings
+     - boundary code points (U+007F, U+0080, U+FFFF, U+10000, U+10FFFF)
+     - the D1 strip
+     - the D2 and length errors
+   - The typeswitch baseline must only shrink.
+2. **Casts and promotion.**
+   - Work: `RuneX` ↔ string casts and the implicit `RuneX` → `varchar` rules.
+   - Tests: a registry-driven unit test. For every function overload that takes a
+     string argument, call it with a `RuneX` argument and with the same value as
+     `VARCHAR`, and require identical results. It runs over generated values,
+     including empty, NULL, multi-byte, and padded per D1.
+3. **Native comparison and aggregates.**
+   - Work: comparison kernels and operator registration, D6 widening and literal
+     folding, `IN` / `BETWEEN`, `min` / `max` / `count` / `any_value` /
+     `count(distinct)`.
+   - Tests:
+     - kernels vs the promoted-`VARCHAR` oracle on random data;
+     - plan tests asserting that `col = 'R'` binds as `RuneX = RuneX` with no cast
+       on the column;
+     - fold-to-false cases.
+4. **Hashing, grouping, joining, sorting.**
+   - Work: the integer-map fixed-width fix, the group key codec, join / dedup /
+     partition / shuffle / top-n / window, ORDER BY, and spill.
+   - Tests:
+     - group and join results vs the `VARCHAR` oracle (nullable and non-null;
+       1–3 keys; mixed with int keys);
+     - spill paths;
+     - a white-box check that two non-null `Rune1` keys pick `H8`.
+5. **Storage.**
+   - Work: zonemap arms, PK / tombstone filters, merge sort, logtail, catalog
+     persistence.
+   - Tests:
+     - zonemap prune tests;
+     - a TAE unit test that flushes, merges and reopens a table with a `RuneX` PK;
+     - checkpoint replay.
+6. **Frontend, load, export.**
+   - Work: wire type and metadata, text / binary / prepared row writers, LOAD
+     (CSV, parallel, Parquet / Hive), export, CDC, data branch, Arrow.
+   - Tests: unit tests per writer, plus `LOAD` → `SELECT` round trips.
+7. **Turn on the remap.**
+   - Work: `getColumnTypeFromAst` with the D3 and D5 conditions; SHOW CREATE /
+     DESCRIBE / information_schema / `mo_show_visible_bin`; ALTER paths; index
+     tables.
+   - Tests:
+     - New BVT cases: DDL rendering; every comparison operator; group / join /
+       order; indexes and PKs on rune columns; D1 / D2 behavior; ALTER.
+     - **Acceptance: the full BVT suite passes with the remap on.** Expected-result
+       changes are limited to the D1 output difference. Each one is reviewed and
+       listed in the PR.
+     - A second full BVT run with the remap off shows the gate works.
+8. **Performance check.**
+   - Reload TPC-H SF100 so the flags (`l_returnflag`, `l_linestatus`,
+     `o_orderstatus`) and any other `CHAR(N ≤ 4)` columns become rune columns.
+   - Confirm in `EXPLAIN` that Q1 groups on `RuneX` keys with `H8`, and that
+     Q10, Q21 and others compare `Rune1` to `Rune1`.
+   - Benchmark the 22 queries against main (same machine, same session, ABBA),
+     and check goldens.
+
+## Risks
+
+- **Reach.** There are about 250 `case types.T_char` lines in about 105 files
+  outside `types` / `vector` (sql 181, frontend 22, vm 10). Any operator that
+  receives a `RuneX` vector and switches on string ids is a potential miss.
+  - Mitigation: the `rune` typeswitch family flags partial switches at build time,
+    and the full BVT run with the remap on is the end-to-end net.
+- **Persisted format.** New OIDs in the catalog are irreversible for the tables
+  that use them. The D5 gate keeps older and mixed-version clusters safe.
+- **The D1 visible change** must be called out in release notes.
+- **Planner casts around keys** would silently lose the benefit, as happened with
+  ENUM. Step 3's plan tests and step 8's `EXPLAIN` check guard this.

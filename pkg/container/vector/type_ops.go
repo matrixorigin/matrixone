@@ -379,6 +379,10 @@ var typeOpsRows = []typeOpsRow{
 
 	{types.T_enum, orderedOps[types.Enum]()},
 	{types.T_uuid, comparedOps(types.UuidAscCompare, types.UuidDescCompare)},
+	{types.T_rune1, comparedOps(types.RuneAscCompare[types.Rune1], types.RuneDescCompare[types.Rune1])},
+	{types.T_rune2, comparedOps(types.RuneAscCompare[types.Rune2], types.RuneDescCompare[types.Rune2])},
+	{types.T_rune3, comparedOps(types.RuneAscCompare[types.Rune3], types.RuneDescCompare[types.Rune3])},
+	{types.T_rune4, comparedOps(types.RuneAscCompare[types.Rune4], types.RuneDescCompare[types.Rune4])},
 	{types.T_TS, comparedOps(types.TxntsAscCompare, types.TxntsDescCompare)},
 	{types.T_Rowid, comparedOps(types.RowidAscCompare, types.RowidDescCompare)},
 	{types.T_Blockid, unsortedOps(comparedOps(types.BlockidAscCompare, types.BlockidDescCompare))},

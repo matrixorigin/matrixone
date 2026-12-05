@@ -24,7 +24,9 @@ import (
 
 func isPlanMySQLStringType(id int32) bool {
 	switch id {
-	case 60, 61, 64, 65, 70, 71:
+	// char, varchar, binary, varbinary, blob, text, and the RuneX types
+	// (77..80) that back short CHAR / VARCHAR columns
+	case 60, 61, 64, 65, 70, 71, 77, 78, 79, 80:
 		return true
 	default:
 		return false

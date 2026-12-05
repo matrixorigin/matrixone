@@ -77,6 +77,10 @@ var rawCompareRows = []rawCompareRow{
 
 	{T_enum, rawCompareOrdered[Enum]},
 	{T_uuid, rawCompare(CompareUuid)},
+	{T_rune1, rawCompareRunes},
+	{T_rune2, rawCompareRunes},
+	{T_rune3, rawCompareRunes},
+	{T_rune4, rawCompareRunes},
 	{T_TS, rawCompare(TxntsAscCompare)},
 	{T_Rowid, rawCompareRowid},
 	{T_Blockid, rawCompare(BlockidAscCompare)},
