@@ -44,20 +44,14 @@ DROP TABLE IF EXISTS ces0010;
 CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT '1'
 );
-desc ces0010;
-Field    Type    Null    Key    Default    Extra    Comment
-CPBPVTYP    ENUM('T','E')    NO        1
-insert into ces0010 values(default);
-select * from ces0010;
-cpbpvtyp
-T
+Invalid default value for 'CPBPVTYP'
 DROP TABLE IF EXISTS ces0010;
 CREATE TABLE ces0010 (
 `CPBPVTYP` enum('T','E') NOT NULL DEFAULT 2
 );
 desc ces0010;
 Field    Type    Null    Key    Default    Extra    Comment
-CPBPVTYP    ENUM('T','E')    NO        2        
+CPBPVTYP    ENUM('T','E')    NO        E
 insert into ces0010 values(default);
 select * from ces0010;
 cpbpvtyp
@@ -66,3 +60,5 @@ create table t_enum(a int,b enum('1','2','3','4','5'));
 show create table t_enum;
 Table    Create Table
 t_enum    CREATE TABLE `t_enum` (\n  `a` int DEFAULT NULL,\n  `b` enum('1','2','3','4','5') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+drop table t_enum;
+drop table ces0010;

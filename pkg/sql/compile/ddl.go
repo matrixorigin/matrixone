@@ -1508,6 +1508,9 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 			return err
 		}
 	}
+	if col := qry.GetInvalidEnumDefaultColumn(); col != "" {
+		return moerr.NewErrInvalidDefault(c.proc.Ctx, col)
+	}
 
 	if len(qry.IndexTables) > 0 {
 		for _, def := range qry.IndexTables {
