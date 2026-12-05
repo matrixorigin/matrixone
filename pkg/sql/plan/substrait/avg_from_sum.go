@@ -60,7 +60,7 @@ func lowersSplitAvg(profile EmbeddedExportProfile, f *planpb.Function, out *plan
 	}
 	// The exact division's domain: a result at least as wide as both operands.
 	return types.T(count.Id) == types.T_int64 && exactDecimalBits(sum) >= 128 &&
-		exactDecimalBits(out) >= exactDecimalBits(sum) && out.Width <= 65 && out.Scale <= 30
+		exactDecimalBits(out) >= exactDecimalBits(sum) && out.Width <= 65 && out.Scale <= function.MaxDecimalDivisionScale
 }
 
 // avgFromSumExpr exports x, an _avg_from_sum call that lowersSplitAvg

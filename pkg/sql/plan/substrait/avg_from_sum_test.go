@@ -22,7 +22,9 @@ import (
 	"testing"
 
 	gogoproto "github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	planbuilder "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -268,4 +270,59 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 			require.Equal(t, wantTypes, gotTypes)
 		})
 	}
+}
+
+// TestEveryAvgSplitExportsAsDivision: for every column type DECIMAL(p,s) can
+// declare, an AVG the planner splits (AvgSplitsAsDivision) must export as the
+// exact division, and the SUM it may add as an exact SUM, so the split never
+// turns an AVG Sirius accepted into a call or a SUM it declines. AVG over DECIMAL(38,30), whose result scale 34 is above
+// the division's, is left whole for that reason.
+func TestEveryAvgSplitExportsAsDivision(t *testing.T) {
+	planType := func(t types.Type, notNullable bool) planpb.Type {
+		return planpb.Type{Id: int32(t.Oid), Width: t.Width, Scale: t.Scale, NotNullable: notNullable}
+	}
+	splits := 0
+	for width := int32(1); width <= 65; width++ {
+		oid := types.T_decimal256
+		switch {
+		case width <= 18:
+			oid = types.T_decimal64
+		case width <= 38:
+			oid = types.T_decimal128
+		}
+		for scale := int32(0); scale <= width; scale++ {
+			arg := types.New(oid, width, scale)
+			if !planbuilder.AvgSplitsAsDivision(arg) {
+				continue
+			}
+			splits++
+			sumType := aggexec.SumReturnType([]types.Type{arg})
+			avgType := aggexec.AvgReturnType([]types.Type{arg})
+			ref, err := functionRef("_avg_from_sum", planType(sumType, true), planType(types.T_int64.ToType(), true), planType(arg, false))
+			require.NoError(t, err, arg.String())
+			f := &planpb.Function{Func: ref, Args: []*planpb.Expr{
+				{Typ: planType(sumType, false), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
+				{Typ: planType(types.T_int64.ToType(), true), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 1}}},
+				{Typ: planType(arg, false), Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}}},
+			}}
+			x := &planpb.Expr{Typ: planType(avgType, false), Expr: &planpb.Expr_F{F: f}}
+			require.True(t, lowersSplitAvg(exactExport, f, &x.Typ), arg.String())
+			e := exporter{query: &planpb.Query{}, profile: exactExport}
+			_, err = e.avgFromSumExpr(x, f, []int{2})
+			require.NoError(t, err, arg.String())
+			// The split may add SUM(col) beside the count; it must export too.
+			sumRef, err := functionRef("sum", planType(arg, true))
+			require.NoError(t, err, arg.String())
+			sumOut := planType(sumType, true)
+			ok, err := e.hasSemanticCapability(semanticAggregate, "sum", sumRef,
+				[]*planpb.Expr{{Typ: planType(arg, true), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{}}}}, &sumOut)
+			require.NoError(t, err, arg.String())
+			require.True(t, ok, "SUM over %s", arg.String())
+		}
+	}
+	require.NotZero(t, splits)
+	above := types.New(types.T_decimal128, 38, 30)
+	require.False(t, planbuilder.AvgSplitsAsDivision(above))
+	out := planType(aggexec.AvgReturnType([]types.Type{above}), false)
+	require.Equal(t, int32(34), out.Scale)
 }

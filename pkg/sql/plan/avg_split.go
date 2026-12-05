@@ -17,6 +17,7 @@ package plan
 import (
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -35,11 +36,9 @@ import (
 // sharing it evaluates nothing twice. _avg_from_sum applies AVG's own
 // finalization to SUM's result, so the value and type are AVG's.
 //
-// It splits only an AVG over a decimal that finishes with one exact division
-// of SUM's result by the count (aggexec.AvgFromSumDivides). The embedded
-// Sirius export sends _avg_from_sum as that division, and SUM over a decimal
-// as an exact SUM; another split would leave it a call or a SUM it declines.
-// SUM(BIGINT) is one: Sirius declines it, so a BIGINT AVG stays whole.
+// It splits only an AVG that AvgSplitsAsDivision accepts: the embedded Sirius
+// export sends _avg_from_sum as a decimal division, and any other split would
+// leave it a call or a SUM it declines where it accepted the AVG.
 func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 	remap := make(map[[2]int32]*plan.Expr)
 	var visit func(int32)
@@ -76,7 +75,7 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 		}
 		arg := f.Args[0]
 		argType := makeTypeByPlan2Expr(arg)
-		if !argType.Oid.IsDecimal() || !aggexec.AvgFromSumDivides(argType) {
+		if !AvgSplitsAsDivision(argType) {
 			continue
 		}
 		count := findColumnAggregate(node.AggList, "count", arg)
@@ -130,6 +129,18 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 		}
 		remap[[2]int32{aggTag, int32(i)}] = avg
 	}
+}
+
+// AvgSplitsAsDivision reports whether the planner splits AVG over arg: arg is
+// a decimal, AvgFromSum finishes AVG with one exact division of SUM's result
+// by the count (aggexec.AvgFromSumDivides), and AVG's result scale is one a
+// decimal division can bind (function.MaxDecimalDivisionScale). The embedded
+// Sirius export sends exactly those _avg_from_sum calls as a division. AVG
+// over DECIMAL(38,30) has scale 34, so it stays whole. So does BIGINT: its
+// split adds a SUM(BIGINT), which the export declines.
+func AvgSplitsAsDivision(arg types.Type) bool {
+	return arg.Oid.IsDecimal() && aggexec.AvgFromSumDivides(arg) &&
+		aggexec.AvgReturnType([]types.Type{arg}).Scale <= function.MaxDecimalDivisionScale
 }
 
 // plainAggregate returns agg's function when agg is a non-DISTINCT call of name.

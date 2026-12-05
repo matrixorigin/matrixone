@@ -18,7 +18,9 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -139,4 +141,27 @@ func TestSplitAvgAggregatesNamesSums(t *testing.T) {
 	}
 	sort.Strings(names)
 	require.Equal(t, []string{"sum(lineitem.l_discount)", "sum(lineitem.l_quantity)"}, names)
+}
+
+// TestAvgSplitsAsDivision: the planner splits only an AVG that the Sirius
+// export can send as a decimal division. AVG over DECIMAL(38,30) has result
+// scale 34, above the division's 30, so it stays whole; DECIMAL(38,26) has
+// scale 30 and splits.
+func TestAvgSplitsAsDivision(t *testing.T) {
+	for _, tc := range []struct {
+		arg      types.Type
+		avgScale int32
+		splits   bool
+	}{
+		{types.New(types.T_decimal128, 38, 30), 34, false},
+		{types.New(types.T_decimal128, 38, 26), 30, true},
+		{types.New(types.T_decimal64, 15, 2), 6, true},
+		// SUM widens to Decimal256 where AVG's result stays Decimal128.
+		{types.New(types.T_decimal64, 18, 0), 4, false},
+		// AVG(BIGINT) divides exactly, but its SUM(BIGINT) is declined.
+		{types.T_int64.ToType(), 4, false},
+	} {
+		require.Equal(t, tc.avgScale, aggexec.AvgReturnType([]types.Type{tc.arg}).Scale, tc.arg.String())
+		require.Equal(t, tc.splits, AvgSplitsAsDivision(tc.arg), tc.arg.String())
+	}
 }
