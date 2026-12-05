@@ -299,6 +299,31 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	)
 
 	phaseDesc := ""
+	mergedFilesRegistered := false
+	defer func() {
+		// The flush rollback entry owns these files only after LogTxnEntry
+		// succeeds. Until then, retain cleanup ownership in the task on every
+		// error and panic path. The normal path creates no cleanup timer.
+		if mergedFilesRegistered ||
+			(task.createdMergedObjectName == "" && task.createdMergedTombstoneName == "") {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		for _, name := range []string{task.createdMergedObjectName, task.createdMergedTombstoneName} {
+			if name == "" {
+				continue
+			}
+			if deleteErr := dbutils.DeleteFileWithRetry(cleanupCtx, task.rt.Fs, name); deleteErr != nil {
+				logutil.Error(
+					"[FLUSH-CLEANUP-ERR]",
+					zap.String("task", task.Name()),
+					zap.String("file", name),
+					zap.Error(deleteErr),
+				)
+			}
+		}
+	}()
 	defer func() {
 		if err != nil {
 			logutil.Error("[FLUSH-ERR]",
@@ -437,6 +462,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	); err != nil {
 		return
 	}
+	mergedFilesRegistered = true
 	statNewFlushEntry := time.Since(inst)
 	/////////////////////
 
@@ -734,6 +760,13 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	if !isTombstone && schema.HasFakePK() {
 		writer.SetFakePK(uint16(schema.GetPrimaryKey().Idx))
 	}
+	// Register cleanup ownership before any write can publish the file. Sync
+	// may return an error after publication (for example, directory sync).
+	if isTombstone {
+		task.createdMergedTombstoneName = name.String()
+	} else {
+		task.createdMergedObjectName = name.String()
+	}
 	for _, bat := range writtenBatches {
 		_, err = writer.WriteBatch(bat)
 		if err != nil {
@@ -743,11 +776,6 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	_, _, err = writer.Sync(ctx)
 	if err != nil {
 		return err
-	}
-	if isTombstone {
-		task.createdMergedTombstoneName = name.String()
-	} else {
-		task.createdMergedObjectName = name.String()
 	}
 
 	sorted := false

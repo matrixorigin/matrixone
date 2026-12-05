@@ -71,6 +71,7 @@ type flushTableTailEntry struct {
 	pageIds              []*common.ID
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
+	transferredDels      transferredDeleteSet
 }
 
 func NewFlushTableTailEntry(
@@ -110,6 +111,7 @@ func NewFlushTableTailEntry(
 		if entry.createdObjHandle != nil {
 			entry.delTbls = make([]*types.Blockid, entry.createdObjHandle.GetMeta().(*catalog.ObjectEntry).GetLatestNode().BlockCnt())
 			entry.nextRoundDirties = make(map[*catalog.ObjectEntry]struct{})
+			entry.transferredDels = make(transferredDeleteSet)
 			// collect deletes phase 1
 			entry.collectTs = rt.Now()
 			if _, _, injected := fault.TriggerFault(objectio.FJ_TransferSlow); injected {
@@ -206,6 +208,7 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 		return
 	}
 	var rowIDVec, pkVec containers.Vector
+	pendingDels := make(transferredDeleteSet)
 	defer func() {
 		if rowIDVec != nil {
 			rowIDVec.Close()
@@ -243,12 +246,20 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 		deletesPK := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
 
 		count := len(rowid)
-		transCnt += count
 		for i := 0; i < count; i++ {
+			if entry.transferredDels.contains(rowid[i]) || pendingDels.contains(rowid[i]) {
+				continue
+			}
 			row := rowid[i].GetRowOffset()
-			if uint32(len(mapping)) <= row || mapping[row].ObjIdx == api.NoTransfer {
+			if uint32(len(mapping)) <= row {
+				bat.Close()
 				err = moerr.NewInternalErrorNoCtxf("%s find no transfer mapping for row %d", obj.ID().String(), row)
 				return
+			}
+			if mapping[row].ObjIdx == api.NoTransfer {
+				// The snapshot merge already omitted this pre-deleted row; a
+				// repeated CN delete has no output row to update.
+				continue
 			}
 			destpos := mapping[row]
 			blkID := objectio.NewBlockidWithObjectID(entry.createdObjHandle.GetID(), destpos.BlkIdx)
@@ -265,12 +276,17 @@ func (entry *flushTableTailEntry) collectDelsAndTransfer(
 			rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*entry.createdObjHandle.GetID(), destpos.BlkIdx, destpos.RowIdx)
 			rowIDVec.Append(rowID, false)
 			pkVec.Append(deletesPK.Get(i), false)
+			pendingDels.add(rowid[i])
+			transCnt++
 		}
 		bat.Close()
 		entry.nextRoundDirties[obj] = struct{}{}
 	}
 	if rowIDVec != nil {
 		err = entry.createdObjHandle.GetRelation().DeleteByPhyAddrKeys(rowIDVec, pkVec, handle.DT_MergeCompact)
+		if err == nil {
+			entry.transferredDels.merge(pendingDels)
+		}
 	}
 	return
 }
@@ -318,6 +334,7 @@ func (entry *flushTableTailEntry) PrepareCommit() error {
 
 // PrepareRollback remove transfer page and written files
 func (entry *flushTableTailEntry) PrepareRollback() (err error) {
+	entry.transferredDels = nil
 	logutil.Warn(
 		"[FLUSH-PREPARE-ROLLBACK]",
 		zap.String("task", entry.taskName),
@@ -367,23 +384,36 @@ func (entry *flushTableTailEntry) PrepareRollback() (err error) {
 		aobjNames = append(aobjNames, name)
 	}
 
-	// for io task, dispatch by round robin, scope can be nil
-	entry.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, func() error {
-		// TODO: variable as timeout
+	names := append([]string{}, aobjNames...)
+	if entry.createdDeletesFile != "" {
+		names = append(names, entry.createdDeletesFile)
+	}
+	if entry.createdMergeFile != "" {
+		names = append(names, entry.createdMergeFile)
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	cleanup := func() error {
 		ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback)
 		defer cancel()
-		for _, name := range aobjNames {
-			_ = fs.Delete(ctx, name)
+		var firstErr error
+		for _, name := range names {
+			if deleteErr := dbutils.DeleteFileWithRetry(ctx, fs, name); deleteErr != nil {
+				logutil.Warnf("[FlushTabletail] delete rollback output %s: %v", name, deleteErr)
+				if firstErr == nil {
+					firstErr = deleteErr
+				}
+			}
 		}
-		if entry.createdDeletesFile != "" {
-			_ = fs.Delete(ctx, entry.createdDeletesFile)
-		}
-		if entry.createdMergeFile != "" {
-			_ = fs.Delete(ctx, entry.createdMergeFile)
-		}
-		return nil
-	})
-	return
+		return firstErr
+	}
+	// A rejected task has not taken ownership, so retain synchronous cleanup responsibility.
+	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+		logutil.Warnf("[FlushTabletail] schedule rollback output cleanup: %v", scheduleErr)
+		return cleanup()
+	}
+	return nil
 }
 
 // ApplyCommit Gc in memory deletes and update table compact status

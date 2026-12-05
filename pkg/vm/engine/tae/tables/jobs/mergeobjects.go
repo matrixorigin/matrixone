@@ -62,6 +62,9 @@ type mergeObjectsTask struct {
 	did, tid          uint64
 	isTombstone       bool
 
+	createdOutputNames       []string
+	createdOutputsRegistered bool
+
 	level int8
 	note  string
 
@@ -436,6 +439,13 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 		task.rt.Fs,
 		task.arena,
 	)
+	// Register the name before any write can publish the output. Until the
+	// transaction entry is logged, cleanup remains owned by this task. Object
+	// stats are not fully populated until Sync, so derive the name from the same
+	// segment and sequence used to construct the writer.
+	outputID := objectio.NewObjectidWithSegmentIDAndNum(task.segmentID, task.num)
+	outputName := objectio.BuildObjectNameWithObjectID(outputID).String()
+	task.createdOutputNames = append(task.createdOutputNames, outputName)
 	if !task.isTombstone && task.schema.HasFakePK() {
 		writer.SetFakePK(uint16(task.schema.GetPrimaryKey().Idx))
 	}
@@ -480,27 +490,32 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				zap.String("phase", phaseDesc),
 				zap.Error(err),
 			)
-			if task.commitEntry == nil || len(task.commitEntry.CreatedObjs) == 0 {
-				return
-			}
-			fs := task.rt.Fs
-			cleanup := func() error {
-				ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
-				defer cancel()
-				for _, obj := range task.commitEntry.CreatedObjs {
-					stat := objectio.ObjectStats(obj)
-					name := stat.ObjectName().String()
-					if deleteErr := fs.Delete(ctx, name); deleteErr != nil && !moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
-						logutil.Warnf("[MergeObjects] delete failed task output %s: %v", name, deleteErr)
+		}
+		// A panic unwinds with the named error still nil. Until the transaction
+		// entry is logged, this task owns every registered output on both error
+		// and panic paths.
+		if task.createdOutputsRegistered || len(task.createdOutputNames) == 0 {
+			return
+		}
+		fs := task.rt.Fs
+		cleanup := func() error {
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
+			defer cancel()
+			var firstErr error
+			for _, name := range task.createdOutputNames {
+				if deleteErr := dbutils.DeleteFileWithRetry(ctx, fs, name); deleteErr != nil {
+					logutil.Warnf("[MergeObjects] delete failed task output %s: %v", name, deleteErr)
+					if firstErr == nil {
+						firstErr = deleteErr
 					}
 				}
-				return nil
 			}
-			// For IO tasks, dispatch by round robin; scope can be nil.
-			if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
-				logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
-				_ = cleanup()
-			}
+			return firstErr
+		}
+		// For IO tasks, dispatch by round robin; scope can be nil.
+		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+			logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
+			_ = cleanup()
 		}
 	}()
 	begin := time.Now()
@@ -537,6 +552,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 	); err != nil {
 		return err
 	}
+	task.createdOutputsRegistered = true
 
 	if task.isTombstone {
 		v2.TaskTombstoneMergeDurationHistogram.Observe(time.Since(begin).Seconds())

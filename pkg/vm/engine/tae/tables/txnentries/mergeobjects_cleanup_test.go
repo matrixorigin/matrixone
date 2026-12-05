@@ -16,6 +16,7 @@ package txnentries
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -35,8 +36,20 @@ func (rejectingMergeCleanupScheduler) ScheduleScopedFn(*tasks.Context, tasks.Tas
 	return nil, tasks.ErrSchedule
 }
 
-func TestMergeRollbackDeletesOutputWhenCleanupScheduleFails(t *testing.T) {
-	ctx := context.Background()
+type transientDeleteFS struct {
+	fileservice.FileService
+	target string
+	calls  atomic.Int32
+}
+
+func (fs *transientDeleteFS) Delete(ctx context.Context, filePaths ...string) error {
+	if len(filePaths) == 1 && filePaths[0] == fs.target && fs.calls.Add(1) == 1 {
+		return moerr.NewInternalErrorNoCtx("injected rollback delete failure")
+	}
+	return fs.FileService.Delete(ctx, filePaths...)
+}
+
+func writeCleanupTestFile(t *testing.T, ctx context.Context) (fileservice.FileService, string, *objectio.ObjectStats) {
 	fs, err := fileservice.NewMemoryFS("merge-cleanup", fileservice.DisabledCacheConfig, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { fs.Close(ctx) })
@@ -50,6 +63,13 @@ func TestMergeRollbackDeletesOutputWhenCleanupScheduleFails(t *testing.T) {
 	}))
 	_, err = fs.StatFile(ctx, name)
 	require.NoError(t, err)
+	return fs, name, stats
+}
+
+func TestMergeRollbackRetriesDeleteWhenCleanupScheduleFails(t *testing.T) {
+	ctx := context.Background()
+	baseFS, name, stats := writeCleanupTestFile(t, ctx)
+	fs := &transientDeleteFS{FileService: baseFS, target: name}
 
 	rt := &dbutils.Runtime{Fs: fs, Scheduler: rejectingMergeCleanupScheduler{}}
 	entry := &mergeObjectsEntry{
@@ -57,6 +77,20 @@ func TestMergeRollbackDeletesOutputWhenCleanupScheduleFails(t *testing.T) {
 		rt:          rt,
 	}
 	require.NoError(t, entry.PrepareRollback())
-	_, err = fs.StatFile(ctx, name)
+	require.Equal(t, int32(2), fs.calls.Load())
+	_, err := fs.StatFile(ctx, name)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "stat error: %v", err)
+}
+
+func TestFlushRollbackRetriesDeleteWhenCleanupScheduleFails(t *testing.T) {
+	ctx := context.Background()
+	baseFS, name, _ := writeCleanupTestFile(t, ctx)
+	fs := &transientDeleteFS{FileService: baseFS, target: name}
+
+	rt := &dbutils.Runtime{Fs: fs, Scheduler: rejectingMergeCleanupScheduler{}}
+	entry := &flushTableTailEntry{rt: rt, createdMergeFile: name}
+	require.NoError(t, entry.PrepareRollback())
+	require.Equal(t, int32(2), fs.calls.Load())
+	_, err := fs.StatFile(ctx, name)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound), "stat error: %v", err)
 }
