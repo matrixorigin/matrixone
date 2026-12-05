@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 )
 
@@ -237,9 +238,11 @@ func (ctx *FmtCtx) writeSQLStringLiteral(literal string) (int, error) {
 func (ctx *FmtCtx) WriteStringQuote(v string) (int, error) {
 	if ctx.quoteString {
 		return ctx.WriteString(fmt.Sprintf("%q", v))
-	} else {
-		return ctx.WriteString(v)
 	}
+	if ctx.singleQuoteString {
+		return ctx.writeSQLStringLiteral(sqlquote.StringWithMode(v, ctx.NoBackslashEscape()))
+	}
+	return ctx.WriteString(v)
 }
 
 // needParens says if we need a parenthesis

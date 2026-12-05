@@ -821,6 +821,7 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 			FkTables:                 slices.Clone(df.CreateTable.FkTables),
 			FkCols:                   make([]*plan.FkColName, len(df.CreateTable.FkCols)),
 			InvalidEnumDefaultColumn: df.CreateTable.InvalidEnumDefaultColumn,
+			EnumSelectStart:          df.CreateTable.EnumSelectStart,
 		}
 		for i, val := range df.CreateTable.FkCols {
 			CreateTable.FkCols[i] = &plan.FkColName{Cols: slices.Clone(val.Cols)}

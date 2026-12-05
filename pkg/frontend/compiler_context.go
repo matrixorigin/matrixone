@@ -226,13 +226,31 @@ func (tcc *TxnCompilerContext) GetRootSql() string {
 	tcc.mu.Lock()
 	execCtx := tcc.execCtx
 	if execCtx != nil && execCtx.rootSQLOverride != nil {
-		rootSQL := *execCtx.rootSQLOverride
+		rootSQL := execCtx.rootSQLOverride.text
 		tcc.mu.Unlock()
 		return rootSQL
 	}
 	ses := execCtx.ses
 	tcc.mu.Unlock()
 	return ses.GetSql()
+}
+
+// GetRootSQLMode reports the mode used to parse the root SQL text when it was
+// supplied explicitly, including an explicitly empty mode.
+func (tcc *TxnCompilerContext) GetRootSQLMode() (string, bool) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil {
+		return "", false
+	}
+	if execCtx.rootSQLOverride != nil {
+		return execCtx.rootSQLOverride.mode, true
+	}
+	if execCtx.input == nil || !execCtx.input.useParserSQLMode {
+		return "", false
+	}
+	return execCtx.input.parserSQLMode, true
 }
 
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
@@ -834,6 +852,13 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	}()
 
 	ctx := tcc.execCtx.reqCtx
+	// Local procedure expressions are bound using the caller's compiler
+	// context, but their session SQL mode belongs to the active procedure.
+	if isSystemVar && !isGlobalVar && strings.EqualFold(varName, "sql_mode") {
+		if procedure, ok := ctx.Value(procedureSQLModeKey{}).(*procedureExecutionScope); ok {
+			return procedure.sqlMode, nil
+		}
+	}
 
 	// Procedure locals belong to ordinary variable lookup, not the system
 	// variable namespace. A same-named local must not shadow system values

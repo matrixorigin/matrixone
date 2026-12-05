@@ -37,6 +37,15 @@ const (
 	SpIterLoop  SpStatus = 4
 )
 
+// procedureExecutionScope belongs to one user-origin CALL. Nested calls get
+// their own saved SQL mode while sharing the client's statement diagnostics.
+type procedureExecutionScope struct {
+	sqlMode     string
+	diagnostics *Session
+}
+
+type procedureSQLModeKey struct{}
+
 type Interpreter struct {
 	ctx          context.Context
 	ses          FeSession
@@ -52,6 +61,19 @@ type Interpreter struct {
 
 	lastAffectedRows    int64
 	initialAffectedRows int64
+	procedure           *procedureExecutionScope
+}
+
+func (interpreter *Interpreter) activateProcedure() {
+	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil {
+		back.backSes.procedure = interpreter.procedure
+	}
+}
+
+func (interpreter *Interpreter) resetProcedureDiagnostics() {
+	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
+		back.backSes.procedure.diagnostics.resetDiagnostics()
+	}
 }
 
 func (interpreter *Interpreter) ensureVariableScopes() {
@@ -96,6 +118,9 @@ func (interpreter *Interpreter) storedProcedureContext() context.Context {
 func (interpreter *Interpreter) evaluateStoredProcedureExpr(e tree.Expr, targetType *plan.Type) (interface{}, error) {
 	ctx := interpreter.storedProcedureContext()
 	interpreter.ctx = ctx
+	if back, ok := interpreter.bh.(*backExec); ok && back.backSes != nil && back.backSes.procedure != nil {
+		ctx = context.WithValue(ctx, procedureSQLModeKey{}, back.backSes.procedure)
+	}
 	return interpreter.evaluateExprInContext(ctx, e, targetType)
 }
 
@@ -139,10 +164,26 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func (interpreter *Interpreter) executeSQL(sql string) (SpStatus, error) {
+// Formatted procedure ASTs use the default parser mode; raw SQL retains the
+// mode saved with the procedure.
+func (interpreter *Interpreter) execFormattedSQL(sql string) error {
+	if interpreter.procedure != nil {
+		return interpreter.bh.ExecWithSQLMode(interpreter.ctx, sql, "")
+	}
+	return interpreter.bh.Exec(interpreter.ctx, sql)
+}
+
+func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if err := interpreter.bh.Exec(interpreter.ctx, sql); err != nil {
+	var err error
+	if _, ok := stmt.(*tree.PrepareString); ok && interpreter.procedure != nil {
+		// The embedded SQL is raw text, not a formatted procedure AST.
+		err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
+	} else {
+		err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
+	}
+	if err != nil {
 		return SpNotOk, err
 	}
 	interpreter.recordAffectedRows()
@@ -289,12 +330,13 @@ func (interpreter *Interpreter) MatchExpr(expr tree.Expr) (tree.Expr, error) {
 
 // Evaluate condition by sending it to bh with a select
 func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
+	interpreter.resetProcedureDiagnostics()
 	savedAffectedRows := interpreter.lastAffectedRows
 	defer interpreter.setAffectedRows(savedAffectedRows)
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	err := interpreter.bh.Exec(interpreter.ctx, "select "+cond)
+	err := interpreter.execFormattedSQL("select " + cond)
 	if err != nil {
 		return 0, err
 	}
@@ -390,6 +432,7 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	}
 
 	interpreter.setAffectedRows(interpreter.initialAffectedRows)
+	interpreter.activateProcedure()
 	_, err = interpreter.interpret(stmt)
 
 	if err != nil {
@@ -613,6 +656,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		}
 		return SpOk, nil
 	case *tree.Declare:
+		interpreter.resetProcedureDiagnostics()
 		interpreter.ensureVariableScopes()
 		declaredType, err := plan2.GetTypeFromAst(interpreter.ctx, st.ColumnType)
 		if err != nil {
@@ -633,6 +677,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		}
 		return SpOk, nil
 	case *tree.SetVar:
+		interpreter.resetProcedureDiagnostics()
 		for _, assign := range st.Assignments {
 			name := assign.Name
 
@@ -666,7 +711,10 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 		}
 	default: // normal sql. Since we don't support SELECT INTO for now, we don't have to worry about updating variables
-		return interpreter.executeSQL(interpreter.GetStatementString(st))
+		if !isDiagnosticsStatement(stmt) {
+			interpreter.resetProcedureDiagnostics()
+		}
+		return interpreter.executeSQL(st)
 	}
 	return SpOk, nil
 }

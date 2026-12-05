@@ -170,6 +170,10 @@ func localProtocolEnablesVersionedExactKeyContract(sid string) bool {
 }
 
 func localProtocolEnablesSortedMembershipFilter(sid string) bool {
+	return localProtocolAtLeast(sid, defines.MORPCVersion10)
+}
+
+func localProtocolAtLeast(sid string, minimum int64) bool {
 	rt := runtime.ServiceRuntime(sid)
 	if rt == nil {
 		return false
@@ -179,7 +183,7 @@ func localProtocolEnablesSortedMembershipFilter(sid string) bool {
 		return false
 	}
 	version, ok := value.(int64)
-	return ok && version >= defines.MORPCVersion10
+	return ok && version >= minimum
 }
 
 // exactFilterEnv resolves planner dependencies only where the existing codec

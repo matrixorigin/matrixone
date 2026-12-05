@@ -18,9 +18,11 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -834,10 +836,6 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 			}
 		}
 	}
-	if builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
-		return
-	}
-
 	if node.NodeType != plan.Node_SORT || node.Limit == nil || node.Offset != nil {
 		return
 	}
@@ -875,10 +873,30 @@ func (builder *QueryBuilder) pushdownVectorIndexTopToTableScan(nodeID int32) {
 	if scanNode.TableDef.TableType != catalog.SystemSI_IVFFLAT_TblType_Entries {
 		return
 	}
+	proc := builder.compCtx.GetProcess()
+	exact := proc.Ctx.Value(defines.IvfExactSearch{}) != nil
+	if f := orderFunc.GetF(); f.Func.ObjName == metric.DistFn_InnerProduct &&
+		len(f.Args) == 2 && types.T(f.Args[0].Typ.Id) == types.T_array_float64 &&
+		(exact || proc.Ctx.Value(defines.IvfReaderParam{}) != nil) &&
+		localProtocolAtLeast(proc.GetService(), defines.MORPCVersion13) {
+		// An internal entries query can rank in SQL when the reader cannot
+		// apply all predicates before Top-K. Rank on the full dot product.
+		// WHERE still uses the SQL domain, as does the outer final projection.
+		projNode.ProjectList[orderCol.ColPos] = &plan.Expr{
+			Typ: orderFunc.Typ,
+			Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 2), ObjName: "_ivf_f64_rank_inner_product"},
+				Args: f.Args,
+			}},
+		}
+	}
+	if builder.optimizerHints != nil && builder.optimizerHints.pushDownLimitToScan != 0 {
+		return
+	}
 	// The reader ranks before the table scan evaluates residual predicates.
 	// Keep the SQL sort/limit (and the real distance expression) if any
 	// qualifying row could be displaced by a row rejected after ranking.
-	if builder.compCtx.GetProcess().Ctx.Value(defines.IvfExactSearch{}) != nil {
+	if exact {
 		return
 	}
 	filters := scanNode.FilterList

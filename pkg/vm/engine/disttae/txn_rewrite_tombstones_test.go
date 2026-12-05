@@ -228,7 +228,15 @@ func testCloneRewriteFailure(t *testing.T, ambiguousUpload bool) {
 	}
 
 	originalA, originalB := txn.writes[0].bat, txn.writes[1].bat
-	txn.offsets = []int{0, 2}
+	// The raw inherited deletes must remain owned if any rewrite fails,
+	// even when an earlier replacement has already been uploaded.
+	inherited := batch.New([]string{catalog.Row_ID})
+	inherited.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+	row := types.NewRowid(&lastBlock, 2)
+	require.NoError(t, vector.AppendFixed(inherited.Vecs[0], row, false, mp))
+	inherited.SetRowCount(1)
+	txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, tableId: 42, databaseId: 7, bat: inherited})
+	txn.offsets = []int{0, 3}
 	txn.statementID = 2
 	txn.StartStatement()
 	admissionErr := txn.IncrStatementID(ctx, false)
@@ -238,13 +246,17 @@ func testCloneRewriteFailure(t *testing.T, ambiguousUpload bool) {
 	}
 	require.ErrorIs(t, txn.RollbackLastStatement(ctx), admissionErr)
 	txn.EndStatement()
-	require.Len(t, txn.writes, 3, "first replacement must remain owned by the transaction")
+	require.Len(t, txn.writes, 4, "first replacement must remain owned by the transaction")
 	require.Same(t, originalA, txn.writes[0].bat)
 	require.Same(t, originalB, txn.writes[1].bat)
+	require.Same(t, inherited, txn.writes[2].bat)
+	require.Equal(t, []types.Rowid{row}, vector.MustFixedColWithTypeCheck[types.Rowid](inherited.Vecs[0]))
+	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 	require.Equal(t, 2, txn.statementID)
-	require.Equal(t, []int{0, 2}, txn.offsets)
+	require.Equal(t, []int{0, 3}, txn.offsets)
 	require.Equal(t, 2, txn.deletedBlocks.size())
-	replacementStats := objectio.ObjectStats(txn.writes[2].bat.Vecs[1].GetBytesAt(0))
+	require.Equal(t, []int64{1}, txn.deletedBlocks.offsets[42][lastBlock])
+	replacementStats := objectio.ObjectStats(txn.writes[3].bat.Vecs[1].GetBytesAt(0))
 	replacement := replacementStats.ObjectName().String()
 
 	reqs, err := txn.Commit(ctx)

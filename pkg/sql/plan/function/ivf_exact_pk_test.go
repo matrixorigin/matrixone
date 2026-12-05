@@ -61,17 +61,18 @@ func TestIvfExactPKIn(t *testing.T) {
 		typ := types.New(types.T_float32, 8, 2)
 		probe, build := vector.NewVec(typ), vector.NewVec(typ)
 		selected, other := math.Float32frombits(0x7fc00001), math.Float32frombits(0x7fc00002)
-		require.NoError(t, vector.AppendFixedList(build, []float32{1.231, float32(math.Copysign(0, -1)), selected}, nil, mp))
-		require.NoError(t, vector.AppendFixedList(probe, []float32{1.234, 1.236, 0, selected, other}, nil, mp))
-		run(t, probe, build, []bool{true, false, true, true, false})
+		negativeZero := float32(math.Copysign(0, -1))
+		require.NoError(t, vector.AppendFixedList(build, []float32{1.231, negativeZero, selected}, nil, mp))
+		require.NoError(t, vector.AppendFixedList(probe, []float32{1.231, 1.234, 1.236, negativeZero, 0, selected, other}, nil, mp))
+		run(t, probe, build, []bool{true, false, false, true, false, true, false})
 	})
 	t.Run("double keys", func(t *testing.T) {
 		typ := types.T_float64.ToType()
 		probe, build := vector.NewVec(typ), vector.NewVec(typ)
 		selected, other := math.Float64frombits(0x7ff8000000000001), math.Float64frombits(0x7ff8000000000002)
 		require.NoError(t, vector.AppendFixedList(build, []float64{math.SmallestNonzeroFloat64, 0, selected}, nil, mp))
-		require.NoError(t, vector.AppendFixedList(probe, []float64{math.SmallestNonzeroFloat64, 1e90, math.Copysign(0, -1), selected, other}, nil, mp))
-		run(t, probe, build, []bool{true, false, true, true, false})
+		require.NoError(t, vector.AppendFixedList(probe, []float64{math.SmallestNonzeroFloat64, 1e90, 0, math.Copysign(0, -1), selected, other}, nil, mp))
+		run(t, probe, build, []bool{true, false, true, false, true, false})
 	})
 }
 

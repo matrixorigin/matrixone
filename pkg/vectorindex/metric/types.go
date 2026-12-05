@@ -18,6 +18,7 @@ import (
 	"math"
 	"reflect"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	usearch "github.com/unum-cloud/usearch/golang"
 )
@@ -184,6 +185,23 @@ func MaxFloat[T types.RealNumbers]() T {
 	default:
 		panic("MaxFloat: type not supported")
 	}
+}
+
+// RoundDistanceToElemDomain widens a float32 distance for SQL's DOUBLE result.
+func RoundDistanceToElemDomain(d float64) float64 {
+	return float64(float32(d))
+}
+
+// SQLDistanceF64 converts a completed VECF64 distance to its SQL domain.
+// Squared L2 stays raw for both SQL and IVF's subsequent square root.
+func SQLDistanceF64(d float64, name string) (float64, error) {
+	if name != DistFn_L2sqDistance {
+		d = RoundDistanceToElemDomain(d)
+	}
+	if math.IsInf(d, 0) || math.IsNaN(d) {
+		return 0, moerr.NewInternalErrorNoCtx(name + ": vector magnitude is too large, the result overflows the element domain")
+	}
+	return d, nil
 }
 
 func DistanceTransformHnsw(dist float64, origMetricType MetricType, metricType usearch.Metric) float64 {

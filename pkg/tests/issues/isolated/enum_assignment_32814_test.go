@@ -31,9 +31,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -112,6 +116,21 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err := conn.ExecContext(ctx, q)
 		require.NoError(t, err, q)
 	}
+	warnings := func(t *testing.T) []string {
+		t.Helper()
+		rows, err := conn.QueryContext(ctx, "show warnings")
+		require.NoError(t, err)
+		defer rows.Close()
+		var result []string
+		for rows.Next() {
+			var level, message string
+			var code int
+			require.NoError(t, rows.Scan(&level, &code, &message))
+			result = append(result, fmt.Sprintf("%s %d %s", level, code, message))
+		}
+		require.NoError(t, rows.Err())
+		return result
+	}
 	type witness struct {
 		id       int
 		label    string
@@ -171,8 +190,531 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "alter table padded_alter algorithm=copy, modify column e enum('A ','B')"+opt)
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
 		_, err := conn.ExecContext(ctx, "alter table padded_alter algorithm=copy, modify column e enum('A','a ') collate utf8mb4_general_ci")
-		require.ErrorContains(t, err, "duplicate ENUM member")
+		require.ErrorContains(t, err, "duplicated value")
 		require.Equal(t, []witness{{1, "A", "41", 1}}, read(t, "padded_alter"))
+	})
+	t.Run("duplicate enum diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		assertDuplicate := func(err error) {
+			t.Helper()
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 1291, sqlErr.Number)
+			require.Equal(t, "HY000", string(sqlErr.SQLState[:]))
+		}
+
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err := conn.ExecContext(ctx, "create table dup_strict(e enum('a','A ') collate utf8mb4_general_ci)")
+		assertDuplicate(err)
+		require.Equal(t, []string{"Error 1291 Column 'e' has duplicated value 'a' in ENUM"}, warnings(t))
+
+		exec(t, "set sql_mode=''")
+		exec(t, "create table dup_permitted(e enum('a','A ','á','a') collate utf8mb4_general_ci)")
+		require.Equal(t, []string{
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'A' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'á' in ENUM",
+		}, warnings(t))
+		func() {
+			rows, err := conn.QueryContext(ctx, "show errors")
+			require.NoError(t, err)
+			defer rows.Close()
+			require.False(t, rows.Next())
+			require.NoError(t, rows.Err())
+		}()
+		exec(t, "insert into dup_permitted values (1),(2),(3),(4)")
+		var ordinals []int
+		func() {
+			rows, err := conn.QueryContext(ctx, "select e+0 from dup_permitted order by e+0")
+			require.NoError(t, err)
+			defer rows.Close()
+			for rows.Next() {
+				var ordinal int
+				require.NoError(t, rows.Scan(&ordinal))
+				ordinals = append(ordinals, ordinal)
+			}
+			require.NoError(t, rows.Err())
+		}()
+		require.Equal(t, []int{1, 2, 3, 4}, ordinals)
+
+		exec(t, "set max_error_count=1")
+		exec(t, "create table dup_limit(e enum('x','x','x'))")
+		require.Equal(t, []string{"Note 1291 Column 'e' has duplicated value 'x' in ENUM"}, warnings(t))
+		exec(t, "set sql_notes=0")
+		exec(t, "create table dup_silent(e enum('x','x'))")
+		require.Empty(t, warnings(t))
+		exec(t, "set sql_notes=1, max_error_count=1024")
+		exec(t, "create table dup_ctas (e enum('a','a'), z enum('b','b')) select 'a' as e, 1 as i")
+		require.Equal(t, []string{
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+			"Note 1291 Column 'z' has duplicated value 'b' in ENUM",
+			"Note 1291 Column 'e' has duplicated value 'a' in ENUM",
+		}, warnings(t))
+		exec(t, "create table dup_ctas_source_x (x int)")
+		exec(t, "create table dup_ctas_no_overlap (e enum('a','a')) select * from dup_ctas_source_x")
+		require.Len(t, warnings(t), 1)
+		exec(t, "create table dup_ctas_source_ex (e varchar(4), x int)")
+		exec(t, "create table dup_ctas_overlap (e enum('a','a')) select * from dup_ctas_source_ex")
+		require.Len(t, warnings(t), 2)
+		ctasPrepared, err := conn.PrepareContext(ctx, "create table dup_ctas_prepared (e enum('x','x')) select 'x' as e")
+		require.NoError(t, err)
+		defer ctasPrepared.Close()
+		_, err = ctasPrepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Len(t, warnings(t), 2)
+		_, err = conn.ExecContext(ctx, "create table dup_ctas_fail (id int primary key, e enum('x','x')) select 1 as id, 'x' as e union all select 1, 'x'")
+		require.Error(t, err)
+		failureWarnings := warnings(t)
+		require.Len(t, failureWarnings, 3)
+		require.Equal(t, "Note 1291 Column 'e' has duplicated value 'x' in ENUM", failureWarnings[0])
+		require.Equal(t, failureWarnings[0], failureWarnings[1])
+		require.Contains(t, failureWarnings[2], "Error 1062 ")
+
+		prepared, err := conn.PrepareContext(ctx, "create table if not exists dup_prepared(e enum('x','x','x'))")
+		require.NoError(t, err)
+		defer prepared.Close()
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = prepared.ExecContext(ctx)
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		_, err = prepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Len(t, warnings(t), 2)
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = prepared.ExecContext(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"Note 1050 Table 'dup_prepared' already exists"}, warnings(t))
+		_, err = conn.ExecContext(ctx, "alter table dup_permitted add index idx_e(e)")
+		assertDuplicate(err)
+		_, err = conn.ExecContext(ctx, "create index idx_e on dup_permitted(e)")
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		exec(t, "create index idx_e on dup_permitted(e)")
+		require.Len(t, warnings(t), 3)
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = conn.ExecContext(ctx, "drop index idx_e on dup_permitted")
+		assertDuplicate(err)
+		exec(t, "set sql_mode=''")
+		exec(t, "drop index idx_e on dup_permitted")
+		require.Len(t, warnings(t), 3)
+		exec(t, "create table dup_partition (id int, e enum('x','x')) partition by range(id) (partition p0 values less than (10), partition p1 values less than (20))")
+		exec(t, "insert into dup_partition values (1,1),(11,2)")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		_, err = conn.ExecContext(ctx, "alter table dup_partition add partition (partition p2 values less than (30))")
+		assertDuplicate(err)
+		_, err = conn.ExecContext(ctx, "alter table dup_partition drop partition p1")
+		assertDuplicate(err)
+		var sum int
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(id) from dup_partition").Scan(&sum))
+		require.Equal(t, 12, sum)
+		exec(t, "alter table dup_partition truncate partition p0")
+		require.NoError(t, conn.QueryRowContext(ctx, "select sum(id) from dup_partition").Scan(&sum))
+		require.Equal(t, 11, sum)
+		exec(t, "set sql_mode=''")
+		exec(t, "alter table dup_partition add partition (partition p2 values less than (30))")
+		require.Len(t, warnings(t), 1)
+		exec(t, "alter table dup_partition drop partition p2")
+		require.Len(t, warnings(t), 1)
+	})
+	t.Run("duplicate enum and invalid default diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		for _, tc := range []struct {
+			name, mode, columns string
+			code                uint16
+			want                []string
+		}{
+			{"strict preceding", "STRICT_TRANS_TABLES", "a enum('x','x'), b enum('y') default 'missing'", 1291,
+				[]string{"Error 1291 Column 'a' has duplicated value 'x' in ENUM"}},
+			{"nonstrict preceding", "", "a enum('x','x'), b enum('y') default 'missing'", 1067,
+				[]string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}},
+			{"nonstrict following", "", "b enum('y') default 'missing', a enum('x','x')", 1067,
+				[]string{"Error 1067 Invalid default value for 'b'"}},
+			{"same column", "", "e enum('x','x') default 'missing'", 1067,
+				[]string{"Error 1067 Invalid default value for 'e'"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "set sql_mode='"+tc.mode+"'")
+				ddl := "create table if not exists enum_diag_missing (" + tc.columns + ")"
+				_, err := conn.ExecContext(ctx, ddl)
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+
+				plainDDL := strings.Replace(ddl, " if not exists", "", 1)
+				_, err = conn.ExecContext(ctx, plainDDL)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+
+				prepared, err := conn.PrepareContext(ctx, plainDDL)
+				require.NoError(t, err)
+				defer prepared.Close()
+				_, err = prepared.ExecContext(ctx)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+			})
+		}
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='enum_diag_missing'").Scan(&count))
+		require.Zero(t, count)
+		exec(t, "create table enum_diag_existing (id int)")
+		exec(t, "create table if not exists enum_diag_existing (a enum('x','x'), b enum('y') default 'missing')")
+		require.Equal(t, []string{"Note 1050 Table 'enum_diag_existing' already exists"}, warnings(t))
+		exec(t, "set sql_mode=''")
+		_, err := conn.ExecContext(ctx, "create table enum_diag_ctas (a enum('x','x'), b enum('y') default 'missing') select 'y' as b, 'x' as a")
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		require.Equal(t, []string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}, warnings(t))
+		_, err = conn.ExecContext(ctx, "create table enum_diag_null (a enum('x','x'), b enum('y') not null default null)")
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		require.Equal(t, []string{"Error 1067 Invalid default value for 'b'"}, warnings(t))
+	})
+	t.Run("duplicate enum numeric default", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "set sql_mode=''")
+		exec(t, "create table dup_default (e enum('a','a','2') default 2)")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default values ()")
+		var ordinal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from dup_default").Scan(&ordinal))
+		require.Equal(t, 2, ordinal)
+
+		exec(t, "create table dup_default_like like dup_default")
+		require.Len(t, warnings(t), 1)
+		exec(t, "alter table dup_default_like algorithm=copy, add column n int")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default_like(e) values (default)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from dup_default_like").Scan(&ordinal))
+		require.Equal(t, 2, ordinal)
+
+		exec(t, "create table dup_default_ctas (e enum('a','a','2') default 2) select 1 as id")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default_ctas(id) values (2)")
+		rows, err := conn.QueryContext(ctx, "select e+0 from dup_default_ctas order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		for range 2 {
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&ordinal))
+			require.Equal(t, 2, ordinal)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	})
+	t.Run("procedure enum diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES', sql_notes=1, max_error_count=1024")
+		assertError := func(err error, code uint16) {
+			t.Helper()
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.Equal(t, code, sqlErr.Number)
+		}
+		tableExists := func(name string) bool {
+			t.Helper()
+			var n int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name=?", name).Scan(&n))
+			return n != 0
+		}
+		note := "Note 1291 Column 'e' has duplicated value 'x' in ENUM"
+
+		// The mode saved at CREATE PROCEDURE, not the caller's current mode,
+		// governs body statements. The caller's mode must be restored.
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create procedure p_dup_strict() 'begin create table p_strict (e enum(''x'',''x'')); end'")
+		exec(t, "set sql_mode=''")
+		_, err := conn.ExecContext(ctx, "call p_dup_strict()")
+		assertError(err, 1291)
+		require.Equal(t, []string{"Error 1291 Column 'e' has duplicated value 'x' in ENUM"}, warnings(t))
+		require.False(t, tableExists("p_strict"))
+		var mode string
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@sql_mode").Scan(&mode))
+		require.Empty(t, mode)
+
+		exec(t, "create procedure p_dup_non() 'begin set @proc_mode = @@sql_mode; create table p_non (e enum(''x'',''x'')); end'")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "call p_dup_non()")
+		require.Equal(t, []string{note}, warnings(t))
+		require.True(t, tableExists("p_non"))
+		require.NoError(t, conn.QueryRowContext(ctx, "select @proc_mode").Scan(&mode))
+		require.Empty(t, mode)
+		require.NoError(t, conn.QueryRowContext(ctx, "select @@sql_mode").Scan(&mode))
+		require.Equal(t, "STRICT_TRANS_TABLES", mode)
+		exec(t, "create procedure p_arg(in incoming varchar(200), out got varchar(200)) 'begin set got = incoming; end'")
+		exec(t, "set sql_mode=''")
+		exec(t, "set @arg_mode='sentinel'")
+		exec(t, "call p_arg(concat(@@sql_mode,''), @arg_mode)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select @arg_mode").Scan(&mode))
+		require.Empty(t, mode, "arguments use the caller's mode")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create procedure p_if_exists() 'begin create table if not exists p_non (e enum(''x'',''x'')); end'")
+		exec(t, "call p_if_exists()")
+		require.Equal(t, []string{"Note 1050 Table 'p_non' already exists"}, warnings(t))
+
+		// Nested routines use their own saved mode and preserve only the last
+		// executed statement's conditions at the outer CALL boundary.
+		exec(t, "create procedure p_inner_strict() 'begin create table p_inner_bad(e enum(''x'',''x'')); end'")
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_outer_non() 'begin call p_inner_strict(); end'")
+		_, err = conn.ExecContext(ctx, "call p_outer_non()")
+		assertError(err, 1291)
+		require.False(t, tableExists("p_inner_bad"))
+		exec(t, "create procedure p_inner_non() 'begin create table p_inner_ok(e enum(''x'',''x'')); end'")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create procedure p_outer_strict() 'begin call p_inner_non(); end'")
+		exec(t, "call p_outer_strict()")
+		require.Equal(t, []string{note}, warnings(t))
+		require.True(t, tableExists("p_inner_ok"))
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_restore_inner() 'begin create table p_restore_child(e enum(''x'',''x'')); end'")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create procedure p_restore_outer() 'begin call p_restore_inner(); create table p_restore_bad(e enum(''x'',''x'')); end'")
+		_, err = conn.ExecContext(ctx, "call p_restore_outer()")
+		assertError(err, 1291)
+		require.False(t, tableExists("p_restore_bad"))
+
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_last_note() 'begin create table p_first(e enum(''a'',''a'')); create table p_last(e enum(''x'',''x'')); end'")
+		exec(t, "call p_last_note()")
+		require.Equal(t, []string{note}, warnings(t))
+		exec(t, "create procedure p_result_note() 'begin select 42; create table p_result(e enum(''x'',''x'')); end'")
+		exec(t, "call p_result_note()")
+		require.Equal(t, []string{note}, warnings(t))
+		exec(t, "create procedure p_clear_note() 'begin create table p_clear(e enum(''x'',''x'')); select 1; end'")
+		exec(t, "call p_clear_note()")
+		require.Empty(t, warnings(t))
+		exec(t, "create procedure p_clear_cond() 'begin create table p_cond(e enum(''x'',''x'')); if 0=1 then set @proc_mode=1; end if; end'")
+		exec(t, "call p_clear_cond()")
+		require.Empty(t, warnings(t))
+		exec(t, "create procedure p_clear_set() 'begin create table p_set(e enum(''x'',''x'')); set @proc_mode=1; end'")
+		exec(t, "call p_clear_set()")
+		require.Empty(t, warnings(t))
+		exec(t, "create procedure p_later_error() 'begin create table p_error(e enum(''x'',''x'')); create table p_error(e int); end'")
+		_, err = conn.ExecContext(ctx, "call p_later_error()")
+		assertError(err, 1050)
+		require.Equal(t, []string{"Error 1050 table p_error already exists"}, warnings(t))
+
+		exec(t, "create procedure p_limit() 'begin create table p_limited(e enum(''x'',''x'',''x'')); end'")
+		exec(t, "set max_error_count=1")
+		exec(t, "call p_limit()")
+		require.Equal(t, []string{note}, warnings(t))
+		exec(t, "set sql_notes=0, max_error_count=1024")
+		exec(t, "create procedure p_silent() 'begin create table p_silent_table(e enum(''x'',''x'')); end'")
+		exec(t, "call p_silent()")
+		require.Empty(t, warnings(t))
+		exec(t, "set sql_notes=1")
+		exec(t, "create table p_auto(id bigint primary key auto_increment)")
+		exec(t, "set sql_mode='NO_AUTO_VALUE_ON_ZERO'")
+		exec(t, "create procedure p_auto_mode() 'begin insert into p_auto values (0); end'")
+		exec(t, "set sql_mode=''")
+		exec(t, "call p_auto_mode()")
+		var autoID int
+		require.NoError(t, conn.QueryRowContext(ctx, "select id from p_auto").Scan(&autoID))
+		require.Zero(t, autoID)
+
+		// Starlark's public mo.sql executes the same user-origin DDL path.
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create procedure p_star_strict(out code int) language 'starlark' $$\nrs, err = mo.sql(\"create table p_star_bad(e enum('x','x'))\")\nout_code = mo.errno()\n$$")
+		exec(t, "set sql_mode=''")
+		exec(t, "set @star_code=0")
+		exec(t, "call p_star_strict(@star_code)")
+		var code int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @star_code").Scan(&code))
+		require.Equal(t, 1291, code)
+		require.False(t, tableExists("p_star_bad"))
+		exec(t, "create procedure p_star_non() language 'starlark' $$\nrs, err = mo.sql(\"create table p_star_ok(e enum('x','x'))\")\n$$")
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "call p_star_non()")
+		require.Equal(t, []string{note}, warnings(t))
+		require.True(t, tableExists("p_star_ok"))
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_star_clear() language 'starlark' $$\nrs, err = mo.sql(\"create table p_star_clear_t(e enum('x','x'))\")\nrs, err = mo.sql(\"select 1\")\n$$")
+		exec(t, "call p_star_clear()")
+		require.Empty(t, warnings(t))
+	})
+	t.Run("procedure prepared statement mode", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		scalar := func(query string) string {
+			t.Helper()
+			var value string
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&value), query)
+			return value
+		}
+		assertWindowError := func(err error) {
+			t.Helper()
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 3593, sqlErr.Number)
+		}
+
+		exec(t, "create table p_prepare_mode(k int)")
+		exec(t, "insert into p_prepare_mode values (7)")
+		exec(t, "create table `odd table` (`odd col` int)")
+		exec(t, "insert into `odd table` values (9)")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, "create procedure p_prepare_ansi() 'begin prepare p_s_ansi from @p_sql; execute p_s_ansi; end'")
+		exec(t, "create procedure p_prepare_quoted() 'begin prepare p_s_quoted from ''create table \"p_quoted_mode\"(k int)''; execute p_s_quoted; end'")
+		exec(t, `create procedure p_format_ansi() 'begin if ''x'' = ''x'' then select ''hello'', "odd col", hex(_binary X''FF5C27'') from "odd table"; end if; end'`)
+		exec(t, `create procedure p_prepare_inline() 'begin prepare p_s_inline from select ''inline'', "odd col" from "odd table"; end'`)
+		exec(t, "create procedure p_create_view() 'begin create view p_string_view as select ''constant'' as c; end'")
+		exec(t, "set sql_mode=''")
+		var greeting, binaryHex string
+		var oddValue int
+		require.NoError(t, conn.QueryRowContext(ctx, "call p_format_ansi()").Scan(&greeting, &oddValue, &binaryHex))
+		require.Equal(t, "hello", greeting)
+		require.Equal(t, 9, oddValue)
+		require.Equal(t, "FF5C27", binaryHex)
+		exec(t, "call p_prepare_inline()")
+		var inline string
+		require.NoError(t, conn.QueryRowContext(ctx, "execute p_s_inline").Scan(&inline, &oddValue))
+		require.Equal(t, "inline", inline)
+		require.Equal(t, 9, oddValue)
+		exec(t, "call p_create_view()")
+		require.Equal(t, "constant", scalar("select c from p_string_view"))
+		exec(t, `set @p_sql='select "k" from p_prepare_mode'`)
+		require.Equal(t, "7", scalar("call p_prepare_ansi()"))
+		require.Equal(t, "7", scalar("execute p_s_ansi"))
+		exec(t, "call p_prepare_quoted()")
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_quoted_mode'"))
+
+		exec(t, "create procedure p_prepare_plain() 'begin prepare p_s_plain from @p_sql; execute p_s_plain; end'")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		require.Equal(t, "k", scalar("call p_prepare_plain()"))
+		require.Equal(t, "k", scalar("execute p_s_plain"))
+		exec(t, `create procedure p_prepare_outer() 'begin call p_prepare_plain(); create table "p_nested_mode" (k int); end'`)
+		exec(t, "create procedure p_star_mode(out code int) language 'starlark' $$\nrs, err = mo.sql('create table \"p_star_mode_table\"(k int)')\nout_code = mo.errno()\n$$")
+		exec(t, "set sql_mode=''")
+		require.Equal(t, "k", scalar("call p_prepare_outer()"))
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_nested_mode'"))
+		exec(t, "set @star_code=-1")
+		exec(t, "call p_star_mode(@star_code)")
+		require.Equal(t, "0", scalar("select @star_code"))
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_star_mode_table'"))
+
+		exec(t, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "create procedure p_prepare_slash() 'begin prepare p_s_slash from @p_sql; execute p_s_slash; end'")
+		exec(t, `set @p_sql='select ''a\'' as v'`)
+		exec(t, "set sql_mode=''")
+		require.Equal(t, `a\`, scalar("call p_prepare_slash()"))
+		require.Equal(t, `a\`, scalar("execute p_s_slash"))
+
+		// A plan prepared in native mode must be revalidated when executed in
+		// ordinary mode, including after the procedure owning the mode returns.
+		exec(t, "create table p_prepare_update(k int)")
+		exec(t, "insert into p_prepare_update values (7),(3)")
+		exec(t, "create table p_runtime_mode(s varchar(20))")
+		exec(t, "insert into p_runtime_mode values ('1e2foo')")
+		exec(t, "set @p_update='update p_prepare_update set k=row_number() over (order by k)'")
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "create procedure p_prepare_native() 'begin prepare p_s_native from @p_update; end'")
+		exec(t, "create procedure p_cast_native() 'begin select cast(s as double) from p_runtime_mode; end'")
+		exec(t, "set sql_mode=''")
+		var castValue float64
+		require.Error(t, conn.QueryRowContext(ctx, "call p_cast_native()").Scan(&castValue))
+		exec(t, "create procedure p_cast_plain() 'begin select cast(s as double) from p_runtime_mode; end'")
+		exec(t, "call p_prepare_native()")
+		_, err := conn.ExecContext(ctx, "execute p_s_native")
+		assertWindowError(err)
+		require.Equal(t, "10", scalar("select sum(k) from p_prepare_update"))
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		require.NoError(t, conn.QueryRowContext(ctx, "call p_cast_plain()").Scan(&castValue))
+		require.Equal(t, float64(100), castValue)
+		exec(t, "execute p_s_native")
+		require.Equal(t, "3", scalar("select sum(k) from p_prepare_update"))
+
+		// In the other direction, a caller-owned handle must honor the mode of
+		// the procedure executing it and survive a failed revalidation.
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_execute_plain() 'begin execute p_s_outside; end'")
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "prepare p_s_outside from @p_update")
+		_, err = conn.ExecContext(ctx, "call p_execute_plain()")
+		assertWindowError(err)
+		exec(t, "execute p_s_outside")
+	})
+	t.Run("prepared view lexical mode", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table pv_source(k int)")
+		exec(t, "insert into pv_source values (7)")
+		exec(t, "set sql_mode='ANSI_QUOTES,MATRIXONE_NATIVE'")
+		exec(t, "create procedure pv_execute_native() 'begin execute pv_plain_stmt; end'")
+		exec(t, "create procedure pv_prepare_native() 'begin prepare pv_ansi_stmt from @pv_sql; end'")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, "create procedure pv_execute_same_native() 'begin execute pv_control_stmt; end'")
+		exec(t, "set sql_mode=''")
+		checkView := func(name, value, dataType string) {
+			t.Helper()
+			var got, typ string
+			require.NoError(t, conn.QueryRowContext(ctx, "select c from "+name).Scan(&got))
+			require.Equal(t, value, got)
+			require.NoError(t, conn.QueryRowContext(ctx, "select data_type from information_schema.columns where table_schema='enum_validation_32824' and table_name=? and column_name='c'", name).Scan(&typ))
+			require.Equal(t, strings.ToLower(dataType), strings.ToLower(typ))
+		}
+
+		// The caller's plain SQL contains a string literal. A routine with ANSI
+		// and native mode forces a replan but must not turn it into a column.
+		exec(t, `prepare pv_plain_stmt from 'create view pv_plain as select "k" as c from pv_source'`)
+		exec(t, "call pv_execute_native()")
+		checkView("pv_plain", "k", "varchar")
+
+		// Changing only the routine's lexical mode does not itself force a replan.
+		exec(t, `prepare pv_control_stmt from 'create view pv_control as select "k" as c from pv_source'`)
+		exec(t, "call pv_execute_same_native()")
+		checkView("pv_control", "k", "varchar")
+
+		// Conversely, SQL parsed in the routine uses the quoted identifier even
+		// after EXECUTE returns to the caller's plain, non-native mode.
+		exec(t, `set @pv_sql='create view pv_ansi as select "k" as c from pv_source'`)
+		exec(t, "call pv_prepare_native()")
+		exec(t, "execute pv_ansi_stmt")
+		checkView("pv_ansi", "7", "int")
+
+		// A schema invalidation also rebuilds from the retained AST; its stored
+		// source mode must agree with the resulting column metadata.
+		exec(t, `set @pv_sql='create view pv_schema as select "k" as c from pv_source'`)
+		exec(t, "call pv_prepare_native()")
+		exec(t, "alter table pv_source add column z int")
+		exec(t, "execute pv_ansi_stmt")
+		checkView("pv_schema", "7", "int")
+	})
+	t.Run("prepared view definition retry", func(t *testing.T) {
+		defer exec(t, "use enum_validation_32824")
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create database pv_retry_a")
+		exec(t, "create database pv_retry_b")
+		exec(t, "use pv_retry_a")
+		exec(t, "create table t(k int)")
+		exec(t, "insert into t values (7)")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, `prepare pv_retry_stmt from 'create view v as select "k" as c from t'`)
+		exec(t, "use pv_retry_b")
+		exec(t, "set sql_mode=''")
+
+		if fault.Enable() {
+			defer fault.Disable()
+		}
+		require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNNeedRetryError, "1:1::", "echo", 20, "mo_database", false))
+		defer func() {
+			_, err := fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNNeedRetryError)
+			assert.NoError(t, err)
+		}()
+		retriesBefore := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
+		exec(t, "execute pv_retry_stmt")
+		require.GreaterOrEqual(t, testutil.ToFloat64(metricv2.TxnStatementRetryCounter), retriesBefore+1)
+
+		var value, dataType, currentDB string
+		require.NoError(t, conn.QueryRowContext(ctx, "select c from pv_retry_a.v").Scan(&value))
+		require.Equal(t, "7", value)
+		require.NoError(t, conn.QueryRowContext(ctx, "select data_type from information_schema.columns where table_schema='pv_retry_a' and table_name='v' and column_name='c'").Scan(&dataType))
+		require.Equal(t, "int", strings.ToLower(dataType))
+		require.NoError(t, conn.QueryRowContext(ctx, "select database()").Scan(&currentDB))
+		require.Equal(t, "pv_retry_b", currentDB)
+		var misplaced int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.views where table_schema='pv_retry_b' and table_name='v'").Scan(&misplaced))
+		require.Zero(t, misplaced)
 	})
 	t.Run("column metadata", func(t *testing.T) {
 		exec(t, "create table meta (b enum('A','a')"+opt+
@@ -736,6 +1278,72 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "create temporary table if not exists enum_ifne_temp (e enum('a','b') default 'missing')")
 		require.ErrorAs(t, err, &mysqlErr)
 		require.EqualValues(t, 1067, mysqlErr.Number)
+	})
+	t.Run("parallel nextval uses one sequence state", func(t *testing.T) {
+		exec(t, "create table seq_parallel_a (i int)")
+		exec(t, "create table seq_parallel_b (i int)")
+		exec(t, "insert into seq_parallel_a values (1),(2)")
+		exec(t, "insert into seq_parallel_b values (1),(2)")
+		exec(t, "create sequence seq_parallel start with 1")
+		rows, err := conn.QueryContext(ctx, "select k from (select cast(nextval('seq_parallel') as unsigned) k from seq_parallel_a union all select cast(nextval('seq_parallel') as unsigned) from seq_parallel_b) d order by k")
+		require.NoError(t, err)
+		defer rows.Close()
+		var values []int
+		for rows.Next() {
+			var value int
+			require.NoError(t, rows.Scan(&value))
+			values = append(values, value)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Equal(t, []int{1, 2, 3, 4}, values)
+
+		var current, last int
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{4, 4}, []int{current, last})
+		_, err = conn.ExecContext(ctx, "select nextval('seq_parallel_missing')")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(nextval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 5, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(setval('seq_parallel', '20') as unsigned)").Scan(&current))
+		require.Equal(t, 20, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{20, 20}, []int{current, last})
+
+		exec(t, "create sequence seq_parallel_mixed start with 1")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(nextval('seq_parallel_mixed') as unsigned)").Scan(&current))
+		require.Equal(t, 1, current)
+		mixedRows, err := conn.QueryContext(ctx, "select k from (select cast(nextval('seq_parallel_mixed') as unsigned) k from seq_parallel_a where i=1 union all select cast(setval('seq_parallel_mixed', '100') as unsigned) from seq_parallel_b where i=1) d order by k")
+		require.NoError(t, err)
+		defer mixedRows.Close()
+		var mixed []int
+		for mixedRows.Next() {
+			var value int
+			require.NoError(t, mixedRows.Scan(&value))
+			mixed = append(mixed, value)
+		}
+		require.NoError(t, mixedRows.Err())
+		require.NoError(t, mixedRows.Close())
+		require.Len(t, mixed, 2)
+		require.Contains(t, [][2]int{{2, 100}, {100, 101}}, [2]int{mixed[0], mixed[1]})
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel_mixed') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{mixed[1], mixed[1]}, []int{current, last})
+
+		second, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer second.Close()
+		_, err = second.ExecContext(ctx, "use enum_validation_32824")
+		require.NoError(t, err)
+		_, err = second.ExecContext(ctx, "select currval('seq_parallel')")
+		require.Error(t, err)
+		require.NoError(t, second.QueryRowContext(ctx, "select cast(nextval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 21, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 20, current)
+		exec(t, "set @seq_value = nextval('seq_parallel')")
+		var variable int
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(@seq_value as unsigned), cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&variable, &current, &last))
+		require.Equal(t, []int{22, 22, 22}, []int{variable, current, last})
 	})
 	t.Run("set filters respect output boundaries", func(t *testing.T) {
 		exec(t, "create table set_filter_enum (e enum('x','y'))")

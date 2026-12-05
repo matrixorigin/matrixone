@@ -1779,6 +1779,10 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	if err = c.validateAlterEnumDomains(qry); err != nil {
+		return err
+	}
+
 	// The source catalog name, table, and indexes stay locked through commit.
 	// Replica CREATEs with FK endpoints can update other tables' metadata.
 	lineageTxnOpts := lineageTxnOp.TxnOptions()
@@ -2349,7 +2353,6 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 	if c.shouldBlockCCPRReadOnly(qry.TableDef) {
 		return moerr.NewCCPRReadOnly(c.proc.Ctx)
 	}
-
 	ps := c.proc.GetPartitionService()
 	if !ps.Enabled() ||
 		!features.IsPartitioned(qry.TableDef.FeatureFlag) {
@@ -2419,6 +2422,13 @@ func (s *Scope) AlterTable(c *Compile) (err error) {
 				}
 			}
 			return nil
+		}
+	}
+	// Partition metadata changes bypass doAlterTable. TRUNCATE only replaces
+	// physical storage and does not redeclare the logical column domains.
+	if qry.AlterPartition.AlterType != plan.AlterPartitionType_TruncatePartitionTables {
+		if err := c.validateAlterEnumDomains(qry); err != nil {
+			return err
 		}
 	}
 

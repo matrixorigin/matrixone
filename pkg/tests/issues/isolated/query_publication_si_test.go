@@ -72,11 +72,16 @@ func TestQueryPublicationPessimisticSI(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	exec(t, ctx, owner, "create database si_pub",
+	writer, err := owner.Conn(ctx)
+	require.NoError(t, err)
+	defer writer.Close()
+	exec(t, ctx, writer, "create database si_pub",
 		"create table si_pub.a(id int primary key)",
 		"create table si_pub.b(id int primary key)",
 		"insert into si_pub.a values (1)",
 		"insert into si_pub.b values (2)")
+	// Separate SI sessions can start from the CN's latest applied logtail.
+	waitAccountLockCommit(t, cluster, 0, 0)
 
 	t.Run("unrelated_source_ddl", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -141,6 +146,7 @@ func TestQueryPublicationPessimisticSI(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+		waitAccountLockCommit(t, cluster, 0, 0)
 		require.Zero(t, number(t, ctx, owner, "select count(*) from si_pub.a"))
 		require.Zero(t, number(t, ctx, owner, "select count(*) from si_pub.b"))
 	})
@@ -148,10 +154,11 @@ func TestQueryPublicationPessimisticSI(t *testing.T) {
 	t.Run("published_source_remap", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
-		exec(t, ctx, owner, "create account si_reader admin_name 'admin' identified by '111'",
+		exec(t, ctx, writer, "create account si_reader admin_name 'admin' identified by '111'",
 			"create table si_pub.source(unused int, id int primary key)",
 			"insert into si_pub.source values (0,7)",
 			"create publication si_result database si_pub query (select id from source) account si_reader")
+		waitAccountLockCommit(t, cluster, 0, 0)
 		subscriber, err := sql.Open("mysql", fmt.Sprintf("si_reader#admin:111@tcp(127.0.0.1:%d)/", cfg.Frontend.Port))
 		require.NoError(t, err)
 		defer subscriber.Close()
@@ -177,7 +184,9 @@ func TestQueryPublicationPessimisticSI(t *testing.T) {
 				defer readTxn.Rollback()
 				require.Equal(t, tc.before, number(t, ctx, readTxn, sqlRead))
 				require.Equal(t, 1, number(t, ctx, readTxn, sqlMetadata))
-				exec(t, ctx, owner, tc.change...)
+				exec(t, ctx, writer, tc.change...)
+				// Apply the remap before checking both the old and new SI snapshots.
+				waitAccountLockCommit(t, cluster, 0, 0)
 				require.Equal(t, tc.before, number(t, ctx, readTxn, sqlRead))
 				require.Equal(t, 1, number(t, ctx, readTxn, sqlMetadata))
 				require.Equal(t, tc.before, number(t, ctx, readTxn, "execute read_result"))

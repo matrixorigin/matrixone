@@ -8529,8 +8529,8 @@ func SplitSingle(str, sep string, cnt uint32) (string, bool) {
 
 // batchArrayDistanceSync computes a 1×N pairwise distance when exactly one input vector is
 // constant (the typical "ORDER BY distance(col, query)" SQL pattern).
-// Uses GPU for float32 workloads above GPUThresholdSync; falls back to CPU pairwise for
-// float64 or small batches. Returns (dist, true, nil) on success, or (nil, false, nil) when
+// Uses GPU for float32 workloads above GPUThresholdSync and CPU pairwise for
+// smaller float32 batches. Returns (dist, true, nil) on success, or (nil, false, nil) when
 // neither (or both) inputs are const, or when null propagation requires per-row handling.
 func batchArrayDistanceSync[T types.RealNumbers](
 	ivecs []*vector.Vector,
@@ -8538,6 +8538,11 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	m metric.MetricType,
 	proc *process.Process,
 ) ([]float32, bool, error) {
+	// The pairwise buffer narrows intermediates (e.g. squared L2 before
+	// sqrt). Use the scalar kernel for VECF64 with or without NULL rows.
+	if ivecs[0].GetType().Oid == types.T_array_float64 {
+		return nil, false, nil
+	}
 	c0, c1 := ivecs[0].IsConst(), ivecs[1].IsConst()
 	if c0 == c1 {
 		return nil, false, nil // both const or neither const
@@ -8586,6 +8591,13 @@ func batchArrayDistanceSync[T types.RealNumbers](
 		return nil, false, err
 	}
 	return dist, true, nil
+}
+
+// The IVF entries sort consumes a raw rank key before the SQL result is checked.
+func ivfF64RankInnerProduct(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(a, b []byte) (float64, error) {
+		return metric.InnerProduct(types.BytesToArray[float64](a), types.BytesToArray[float64](b))
+	}, selectList)
 }
 
 func InnerProductArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
@@ -12173,10 +12185,7 @@ func arrayDistanceNarrow[T types.ArrayElement](
 	}, selectList)
 }
 
-// arrayDistanceViaF32 is retained only for cosine_similarity, whose float32
-// downcast corner-case handling (see moarray.CosineSimilarity) has no integer-
-// kernel equivalent. Operands are upcast to []float32 and run through the f32
-// kernel.
+// Narrow element types use the float32 cosine similarity kernel.
 func arrayDistanceViaF32[T types.ArrayElement](
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList,
 	kernel func(v1, v2 []float32) (float64, error)) error {
