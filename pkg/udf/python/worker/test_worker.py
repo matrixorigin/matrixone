@@ -10,7 +10,6 @@ import os
 import pathlib
 import pickle
 import signal
-import socket
 import struct
 import subprocess
 import sys
@@ -4572,15 +4571,11 @@ except Exception:
             server.shutdown()
 
     def test_real_flight_action_after_construction(self):
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        location = f"grpc://127.0.0.1:{port}"
-        server = worker.RoutineFlightServer(location)
+        server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        client = flight.FlightClient(("127.0.0.1", server.port))
         serve_thread = threading.Thread(target=server.serve, daemon=True)
         serve_thread.start()
         try:
-            client = flight.FlightClient(location)
             action = flight.Action(
                 "GetPythonCapabilities",
                 json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
@@ -4590,6 +4585,7 @@ except Exception:
             response = json.loads(bytes(results[0].body))
             self.assertEqual(worker.PROTOCOL_VERSION, response["protocol_version"])
         finally:
+            client.close()
             server.shutdown()
             serve_thread.join(5)
 
