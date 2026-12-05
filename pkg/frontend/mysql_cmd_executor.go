@@ -513,7 +513,7 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		return err
 	}
 
-	getRoleName := func(roleId uint32) (roleName string, err error) {
+	getRoleName := func(roleId uint32) (roleName any, err error) {
 		accountId, err := defines.GetAccountId(ctx)
 		if err != nil {
 			return
@@ -532,13 +532,9 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 		}
 
 		if !execResultArrayHasData(rets) {
-			return "", moerr.NewInternalError(ctx, "get role name failed")
+			return nil, moerr.NewInternalError(ctx, "get role name failed")
 		}
-
-		if roleName, err = rets[0].GetString(ctx, 0, 0); err != nil {
-			return "", err
-		}
-		return roleName, nil
+		return rets[0].GetString(ctx, 0, 0)
 	}
 
 	needRowsAndSizeTableTypes := []string{catalog.SystemOrdinaryRel, catalog.SystemMaterializedRel}
@@ -691,10 +687,17 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 			return err
 		}
 
-		if slices.Contains(needRowsAndSizeTableTypes, r.GetTableDef(ctx).TableType) {
+		tableDef := r.GetTableDef(ctx)
+		isView := tableDef.TableType == catalog.SystemViewRel
+		if subMeta != nil && isView {
+			// Published view status rows already had their final values when
+			// the SHOW predicate ran. Only legacy rows need decoration below.
+			mrs.AddRow(row)
+			continue
+		}
+		if slices.Contains(needRowsAndSizeTableTypes, tableDef.TableType) {
 			tblNames = append(tblNames, tableName)
 			tblIdxes = append(tblIdxes, i)
-			tableDef := r.GetTableDef(ctx)
 			for _, idx := range tableDef.GetIndexes() {
 				itn := idx.GetIndexTableName()
 				if strings.HasPrefix(itn, catalog.UniqueIndexTableNamePrefix) || strings.HasPrefix(itn, catalog.SecondaryIndexTableNamePrefix) {
@@ -702,7 +705,7 @@ func handleShowTableStatus(ses *Session, execCtx *ExecCtx, stmt *tree.ShowTableS
 					indexTableSet[itn] = struct{}{}
 				}
 			}
-		} else if r.GetTableDef(ctx).TableType == catalog.SystemViewRel {
+		} else if isView {
 			for i := 0; i < 16; i++ {
 				// only remain name and created_time
 				if i == 0 || i == 10 {
@@ -1394,7 +1397,7 @@ func executeAnalyzeDerivedQuery(ses *Session, outerExecCtx *ExecCtx, sql string,
 	})
 	defer ses.ReplaceResponser(liveResponder)
 
-	tempExecCtx := ExecCtx{ses: ses, reqCtx: outerExecCtx.reqCtx}
+	tempExecCtx := ExecCtx{ses: ses, reqCtx: outerExecCtx.reqCtx, analyzeDerived: true}
 	tempExecCtx.inheritAuthorizationSnapshot(outerExecCtx)
 	defer func() {
 		tempExecCtx.Close()
@@ -2045,8 +2048,22 @@ func createPrepareStmtInSession(
 		executionProc = execCtx.proc
 	}
 	var preparePlan *plan.Plan
+	var protected *publishedViewAttempt
+	var manifestChanged bool
 	protocolVersion := currentProtocolVersion(executionProc)
 	err := execCtx.withRootSQL(originSQL, func() (err error) {
+		preparePlan, protected, manifestChanged, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
+		if err != nil {
+			return err
+		}
+		if protected != nil {
+			stats, err := protected.authorizePrepared(execCtx.reqCtx, owner, saveStmt, protected.bound.Plan)
+			statistic.StatsInfoFromContext(execCtx.reqCtx).PermissionAuth.Add(&stats)
+			return err
+		}
+		if preparePlan != nil {
+			return authorizeBuiltPlan(execCtx.reqCtx, executionSes, stmt, preparePlan, statistic.StatsInfoFromContext(executionSes.GetTxnCompileCtx().GetContext()))
+		}
 		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt)
 		return err
 	})
@@ -2067,13 +2084,13 @@ func createPrepareStmtInSession(
 		roleRules = execCtx.input.rewritePolicy.roleRules
 		optionalRewrites = execCtx.input.rewritePolicy.sessionEnabled
 	}
-	if !executionSes.IsBackgroundSession() &&
+	if !manifestChanged && !executionSes.IsBackgroundSession() &&
 		isQueryPlan && canCachePreparedMetadataCompile(saveStmt) &&
 		shouldCachePrepareCompile(prepareControl.Plan) &&
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile
-		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &schedulingSQLMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil)
+		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &schedulingSQLMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil, nil)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 				return nil, err
@@ -2088,22 +2105,24 @@ func createPrepareStmtInSession(
 	}
 
 	prepareStmt := &PrepareStmt{
-		Name:                preparePlan.GetDcl().GetPrepare().GetName(),
-		Sql:                 originSQL,
-		compile:             comp,
-		PreparePlan:         preparePlan,
-		PrepareStmt:         saveStmt,
-		NativeMode:          owner.sqlModeHasMatrixOneNative(),
-		remapDb:             maps.Clone(execCtx.remapDb),
-		defaultDatabase:     executionSes.GetTxnCompileCtx().GetDatabase(),
-		tempTableVersion:    owner.GetTempTableVersion(),
-		ddlVersion:          owner.getDDLVersion(),
-		cloneSQL:            cloneSQL,
-		protocolVersion:     protocolVersion,
-		getFromSendLongData: make(map[int]struct{}),
-		schedulingSQLMode:   schedulingSQLMode,
-		roleRules:           roleRules,
-		optionalRewrites:    optionalRewrites,
+		Name:                 preparePlan.GetDcl().GetPrepare().GetName(),
+		Sql:                  originSQL,
+		compile:              comp,
+		PreparePlan:          preparePlan,
+		PrepareStmt:          saveStmt,
+		rebindPublishedView:  protected != nil,
+		recheckPublishedView: manifestChanged,
+		NativeMode:           owner.sqlModeHasMatrixOneNative(),
+		remapDb:              maps.Clone(execCtx.remapDb),
+		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),
+		tempTableVersion:     owner.GetTempTableVersion(),
+		ddlVersion:           owner.getDDLVersion(),
+		cloneSQL:             cloneSQL,
+		protocolVersion:      protocolVersion,
+		getFromSendLongData:  make(map[int]struct{}),
+		schedulingSQLMode:    schedulingSQLMode,
+		roleRules:            roleRules,
+		optionalRewrites:     optionalRewrites,
 	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
@@ -3045,14 +3064,7 @@ func buildPlanWithPrepareMode(
 	ctx plan2.CompilerContext,
 	stmt tree.Statement,
 	forcePrepare bool,
-) (*plan2.Plan, error) {
-	// A retry can build a different plan for the same statement.
-	if tcc, ok := ctx.(*TxnCompilerContext); ok && tcc.execCtx != nil {
-		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
-			cw.indexStats = nil
-			cw.protocolVersion = currentProtocolVersion(cw.proc)
-		}
-	}
+) (ret *plan2.Plan, err error) {
 	// Prepared SHOW rebuilding refreshes admission. Admit that exact statement
 	// before planning, so neither a stale decision nor a legacy plan is reused.
 	target := authorizationStatement(stmt)
@@ -3092,69 +3104,8 @@ func buildPlanWithPrepareMode(
 			}
 		}
 	}
-	var ret *plan2.Plan
-	var err error
-
-	txnOp := ctx.GetProcess().GetTxnOperator()
-	start := time.Now()
-	seq := uint64(0)
-	if txnOp != nil {
-		seq = txnOp.NextSequence()
-		txnTrace.GetService(ses.GetService()).AddTxnDurationAction(
-			txnOp,
-			client.BuildPlanEvent,
-			seq,
-			0,
-			0,
-			err)
-	}
-
-	defer func() {
-		cost := time.Since(start)
-		if txnOp != nil {
-			txnTrace.GetService(ses.GetService()).AddTxnDurationAction(
-				txnOp,
-				client.BuildPlanEvent,
-				seq,
-				0,
-				cost,
-				err)
-		}
-		v2.TxnStatementBuildPlanDurationHistogram.Observe(cost.Seconds())
-	}()
-
-	// NOTE: The context used by buildPlan comes from the CompilerContext object
-	baseContext := ctx.GetContext()
-	planContext := baseContext
-	defer func() {
-		current := ctx.GetContext()
-		if current == planContext {
-			ctx.SetContext(baseContext)
-			return
-		}
-		// Rewrites may select a system catalog for the execution that follows
-		// planning (SHOW PITR/publications). End only this planning counter;
-		// restoring the whole request would erase that catalog read scope.
-		previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
-		ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
-	}()
-	stats := statistic.StatsInfoFromContext(planContext)
-	stats.PlanStart()
-
-	crs := new(perfcounter.CounterSet)
-	planContext = perfcounter.AttachBuildPlanMarkKey(planContext, crs)
-	ctx.SetContext(planContext)
-	defer func() {
-		stats.AddBuildPlanS3Request(statistic.S3Request{
-			List:      crs.FileService.S3.List.Load(),
-			Head:      crs.FileService.S3.Head.Load(),
-			Put:       crs.FileService.S3.Put.Load(),
-			Get:       crs.FileService.S3.Get.Load(),
-			Delete:    crs.FileService.S3.Delete.Load(),
-			DeleteMul: crs.FileService.S3.DeleteMulti.Load(),
-		})
-		stats.PlanEnd()
-	}()
+	finishBuild := beginStatementPlanBuild(ctx, ses)
+	defer func() { finishBuild(err) }()
 
 	isPrepareStmt := forcePrepare
 	if ses != nil {
@@ -3178,37 +3129,22 @@ func buildPlanWithPrepareMode(
 			}
 		}
 	}
-
-	if ret != nil {
-		ret.IsPrepare = isPrepareStmt
-		if forcePrepare {
-			err = plan2.NormalizePrepareParamRefs(reqCtx, ret)
+	if ret == nil {
+		switch stmt := stmt.(type) {
+		case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
+			*tree.Update, *tree.Delete, *tree.Insert,
+			*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
+			*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex,
+			*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+			optimized, err := plan2.NewBaseOptimizer(ctx).Optimize(stmt, isPrepareStmt)
+			if err != nil {
+				return nil, err
+			}
+			ret = &plan2.Plan{Plan: &plan2.Plan_Query{Query: optimized}}
+		default:
+			ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt)
 		}
-		return ret, err
 	}
-
-	// Default handling of various statements
-	switch stmt := stmt.(type) {
-	case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
-		*tree.Update, *tree.Delete, *tree.Insert,
-		*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
-		*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex,
-		*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-		opt := plan2.NewBaseOptimizer(ctx)
-		optimized, err := opt.Optimize(stmt, isPrepareStmt)
-		if err != nil {
-			return nil, err
-		}
-
-		ret = &plan2.Plan{
-			Plan: &plan2.Plan_Query{
-				Query: optimized,
-			},
-		}
-	default:
-		ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt)
-	}
-
 	if ret != nil {
 		ret.IsPrepare = isPrepareStmt
 		if forcePrepare && err == nil {
@@ -3216,6 +3152,74 @@ func buildPlanWithPrepareMode(
 		}
 	}
 	return ret, err
+}
+
+// beginStatementPlanBuild starts a new planner generation for both the
+// standard planner (including retries) and the foreground SELECT binder.
+func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(error) {
+	// Reset the same wrapper that IndexPrefixStats records dependencies on.
+	if tcc, ok := ctx.(*TxnCompilerContext); ok && tcc.execCtx != nil {
+		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+			cw.indexStats = nil
+			cw.protocolVersion = currentProtocolVersion(cw.proc)
+		}
+	}
+	txnOp := ctx.GetProcess().GetTxnOperator()
+	start := time.Now()
+	seq := uint64(0)
+	if txnOp != nil {
+		seq = txnOp.NextSequence()
+		txnTrace.GetService(ses.GetService()).AddTxnDurationAction(
+			txnOp,
+			client.BuildPlanEvent,
+			seq,
+			0,
+			0,
+			nil)
+	}
+
+	finishTrace := func(err error) {
+		cost := time.Since(start)
+		if txnOp != nil {
+			txnTrace.GetService(ses.GetService()).AddTxnDurationAction(
+				txnOp,
+				client.BuildPlanEvent,
+				seq,
+				0,
+				cost,
+				err)
+		}
+		v2.TxnStatementBuildPlanDurationHistogram.Observe(cost.Seconds())
+	}
+
+	// The planner uses the context on CompilerContext, not the request context.
+	baseContext := ctx.GetContext()
+	stats := statistic.StatsInfoFromContext(baseContext)
+	stats.PlanStart()
+
+	crs := new(perfcounter.CounterSet)
+	planContext := perfcounter.AttachBuildPlanMarkKey(baseContext, crs)
+	ctx.SetContext(planContext)
+	return func(err error) {
+		stats.AddBuildPlanS3Request(statistic.S3Request{
+			List:      crs.FileService.S3.List.Load(),
+			Head:      crs.FileService.S3.Head.Load(),
+			Put:       crs.FileService.S3.Put.Load(),
+			Get:       crs.FileService.S3.Get.Load(),
+			Delete:    crs.FileService.S3.Delete.Load(),
+			DeleteMul: crs.FileService.S3.DeleteMulti.Load(),
+		})
+		stats.PlanEnd()
+		current := ctx.GetContext()
+		if current == planContext {
+			ctx.SetContext(baseContext)
+		} else {
+			// Preserve catalog scope selected by rewrites such as SHOW PITR.
+			previous, _ := baseContext.Value(perfcounter.BuildPlanMarkKey{}).(*perfcounter.CounterSet)
+			ctx.SetContext(perfcounter.AttachBuildPlanMarkKey(current, previous))
+		}
+		finishTrace(err)
+	}
 }
 
 // buildPlanWithAuthorization wraps the buildPlan function to perform permission checks
@@ -3230,16 +3234,22 @@ var buildPlanWithAuthorization = func(reqCtx context.Context, ses FeSession, ctx
 		return nil, err
 	}
 
-	// Step 2: Perform permission check after the plan is built
+	if err := authorizeBuiltPlan(reqCtx, ses, stmt, plan, stats); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func authorizeBuiltPlan(reqCtx context.Context, ses FeSession, stmt tree.Statement, plan *plan2.Plan, stats *statistic.StatsInfo) error {
 	if ses != nil && ses.GetTenantInfo() != nil && !ses.IsBackgroundSession() {
 		authStats, err := authenticateCanExecuteStatementAndPlan(reqCtx, ses.(*Session), stmt, plan)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		// record permission statistics.
 		stats.PermissionAuth.Add(&authStats)
 	}
-	return plan, nil
+	return nil
 }
 
 func checkModify(plan0 *plan.Plan, resolveFn func(string, string, *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error)) (bool, error) {
@@ -5299,7 +5309,7 @@ func checkNodeCanCache(p *plan2.Plan) bool {
 			}
 		}
 		for _, node := range q.Query.Nodes {
-			if node.NotCacheable {
+			if node.NotCacheable || node.GetExtraOptions() == plan2.PublishedViewStreamOption {
 				return false
 			}
 			if node.ObjRef != nil && len(node.ObjRef.SubscriptionName) > 0 {

@@ -59,12 +59,13 @@ type Compile interface {
 }
 
 type TxnComputationWrapper struct {
-	stmt      tree.Statement
-	plan      *plan2.Plan
-	proc      *process.Process
-	ses       FeSession
-	compile   Compile
-	runResult *util2.RunResult
+	stmt          tree.Statement
+	plan          *plan2.Plan
+	proc          *process.Process
+	ses           FeSession
+	compile       Compile
+	runResult     *util2.RunResult
+	publishedView *publishedViewAttempt
 
 	ifIsExeccute bool
 	// stmtBorrowed identifies ASTs owned by a prepared handle, plan cache, or
@@ -161,6 +162,7 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.indexStats = nil
 	cwft.plan = nil
+	cwft.publishedView = nil
 	cwft.freeStmt()
 	cwft.stmt = stmt
 	cwft.stmtBorrowed = false
@@ -186,6 +188,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 func (cwft *TxnComputationWrapper) Clear() {
 	cwft.indexStats = nil
 	cwft.plan = nil
+	cwft.publishedView = nil
 	cwft.proc = nil
 	cwft.ses = nil
 	cwft.compile = nil
@@ -284,6 +287,36 @@ func preparedStatementOwner(ctx context.Context, ses FeSession) (*Session, error
 	return nil, moerr.NewInternalError(ctx, "prepared statement session has no client owner")
 }
 
+// bindStatementPlan sets the request account before either logical planner
+// can resolve catalog scans, including the first query on a new connection.
+func (cwft *TxnComputationWrapper) bindStatementPlan(execCtx *ExecCtx, foregroundTenant bool) error {
+	if foregroundTenant {
+		accountID, err := defines.GetAccountId(execCtx.reqCtx)
+		if err != nil {
+			return err
+		}
+		cwft.ses.SetAccountId(accountID)
+	}
+	if cwft.plan != nil {
+		if len(cwft.indexStats) == 0 || !cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
+			return nil
+		}
+		cwft.plan, cwft.publishedView = nil, nil
+	}
+	var attempt *publishedViewAttempt
+	p, err := withMaxExecutionBinding(execCtx, func() (p *plan.Plan, err error) {
+		if tcc, selectStmt := publishedViewSelectEntry(execCtx, cwft.ses, cwft.stmt); tcc != nil {
+			p, attempt, _, err = buildForegroundPublishedView(tcc, selectStmt, execCtx.input.isPreparedExpr())
+			return p, err
+		}
+		return buildPlanWithPrepareMode(execCtx.reqCtx, cwft.ses, cwft.ses.GetTxnCompileCtx(), cwft.stmt, execCtx.input.isPreparedExpr())
+	})
+	if err == nil {
+		cwft.plan, cwft.publishedView = p, attempt
+	}
+	return err
+}
+
 // Compile build logical plan and then build physical plan `Compile` object
 func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *perfcounter.CounterSet) error) (_ interface{}, err error) {
 	var originSQL string
@@ -302,23 +335,9 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	defer RecordStatementTxnID(execCtx.reqCtx, cwft.ses)
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
 
-	if cwft.plan != nil && len(cwft.indexStats) != 0 && cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
-		cwft.plan = nil
-	}
-	cacheHit := cwft.plan != nil
-	if !cacheHit {
-		cwft.plan, err = withMaxExecutionBinding(execCtx, func() (*plan.Plan, error) {
-			return buildPlanWithPrepareMode(
-				execCtx.reqCtx,
-				cwft.ses,
-				cwft.ses.GetTxnCompileCtx(),
-				cwft.stmt,
-				execCtx.input.isPreparedExpr(),
-			)
-		})
-		if err != nil {
-			return nil, err
-		}
+	foregroundTenant := cwft.ses != nil && cwft.ses.GetTenantInfo() != nil && !cwft.ses.IsBackgroundSession()
+	if err = cwft.bindStatementPlan(execCtx, foregroundTenant); err != nil {
+		return nil, err
 	}
 
 	_, isTextProtExecute := cwft.stmt.(*tree.Execute)
@@ -329,17 +348,15 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		}
 	}
 
-	if cwft.ses != nil && cwft.ses.GetTenantInfo() != nil && !cwft.ses.IsBackgroundSession() {
-		var accId uint32
-		accId, err = defines.GetAccountId(execCtx.reqCtx)
-		if err != nil {
-			return nil, err
-		}
-		cwft.ses.SetAccountId(accId)
-
+	if foregroundTenant {
 		// the content of prepare sql don't need to authenticate when execute stmt
 		if !execCtx.input.isBinaryProtExecute {
-			authStats, err := authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
+			var authStats statistic.StatsArray
+			if cwft.publishedView != nil {
+				authStats, err = cwft.publishedView.authorize(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
+			} else {
+				authStats, err = authenticateCanExecuteStatementAndPlan(execCtx.reqCtx, cwft.ses.(*Session), cwft.stmt, cwft.plan)
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -370,7 +387,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		if isTextProtExecute {
 			executePlan := cwft.plan.GetDcl().GetExecute()
 			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(
-				execCtx, owner, cwft.ses, cwft, executePlan, executePlan.GetName())
+				execCtx, owner, cwft.ses, cwft, executePlan, executePlan.GetName(), true)
 			if err != nil {
 				return nil, err
 			}
@@ -380,7 +397,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.stmtBorrowed = false
 			}
 			if !cwft.ses.IsBackgroundSession() {
-				authStats, err := authenticatePreparedStatement(execCtx.reqCtx, owner, stmt, plan, execCtx.prepareStmt)
+				authStats, err := cwft.authenticateSelectedPrepared(execCtx, owner, stmt, plan)
 				if err != nil {
 					return nil, err
 				}
@@ -396,7 +413,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		} else {
 			// binary protocol execute
 			retComp, plan, stmt, sql, stmtOwned, err = initExecuteStmtParamInSession(
-				execCtx, owner, cwft.ses, cwft, nil, execCtx.input.stmtName)
+				execCtx, owner, cwft.ses, cwft, nil, execCtx.input.stmtName, true)
 			if err != nil {
 				return nil, err
 			}
@@ -408,8 +425,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				cwft.stmtBorrowed = false
 			}
 			if !cwft.ses.IsBackgroundSession() {
-				authStats, err := authenticatePreparedStatement(
-					execCtx.reqCtx, owner, stmt, cwft.plan, execCtx.prepareStmt)
+				authStats, err := cwft.authenticateSelectedPrepared(execCtx, owner, stmt, cwft.plan)
 				if err != nil {
 					return nil, err
 				}
@@ -459,6 +475,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				fill,
 				false,
 				&cwft.schedulingTrace,
+				cwft.publishedView,
 			)
 			if err != nil {
 				return nil, err
@@ -490,6 +507,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			fill,
 			false,
 			&cwft.schedulingTrace,
+			cwft.publishedView,
 		)
 		if err != nil {
 			return nil, err
@@ -653,7 +671,7 @@ func rebuildPreparePlan(
 // initExecuteStmtParam replaces the plan of the EXECUTE by the plan generated by
 // the PREPARE and setups the params for the plan.
 func initExecuteStmtParam(execCtx *ExecCtx, ses *Session, cwft *TxnComputationWrapper, execPlan *plan.Execute, stmtName string) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
-	return initExecuteStmtParamInSession(execCtx, ses, ses, cwft, execPlan, stmtName)
+	return initExecuteStmtParamInSession(execCtx, ses, ses, cwft, execPlan, stmtName, false)
 }
 
 func initExecuteStmtParamInSession(
@@ -663,6 +681,7 @@ func initExecuteStmtParamInSession(
 	cwft *TxnComputationWrapper,
 	execPlan *plan.Execute,
 	stmtName string,
+	allowPublishedViewRebind bool,
 ) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
 	return initExecuteStmtParamWithResolverInSession(
 		execCtx,
@@ -672,6 +691,7 @@ func initExecuteStmtParamInSession(
 		execPlan,
 		stmtName,
 		executionSes.GetTxnCompileCtx().Resolve,
+		allowPublishedViewRebind,
 	)
 }
 
@@ -689,7 +709,7 @@ func initExecuteStmtParamWithResolver(
 	stmtName string,
 	resolve preparedSchemaResolver,
 ) (*compile.Compile, *plan.Plan, tree.Statement, string, bool, error) {
-	return initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cwft, execPlan, stmtName, resolve)
+	return initExecuteStmtParamWithResolverInSession(execCtx, ses, ses, cwft, execPlan, stmtName, resolve, false)
 }
 
 func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareParamKind {
@@ -716,6 +736,7 @@ func initExecuteStmtParamWithResolverInSession(
 	execPlan *plan.Execute,
 	stmtName string,
 	resolve preparedSchemaResolver,
+	allowPublishedViewRebind bool,
 ) (_ *compile.Compile, _ *plan.Plan, _ tree.Statement, _ string, _ bool, err error) {
 	finishBinding := startMaxExecutionBinding(execCtx)
 	defer func() {
@@ -730,6 +751,11 @@ func initExecuteStmtParamWithResolverInSession(
 	prepareStmt, err := owner.GetPrepareStmt(reqCtx, stmtName)
 	if err != nil {
 		return nil, nil, nil, "", false, err
+	}
+	allowPublishedViewRebind = allowPublishedViewRebind && execCtx.clientSQLRequest && !execCtx.analyzeDerived
+	mustRebindPublishedView := prepareStmt.rebindPublishedView || prepareStmt.recheckPublishedView
+	if mustRebindPublishedView && !allowPublishedViewRebind {
+		return nil, nil, nil, "", false, moerr.NewNotSupported(reqCtx, "published view prepared statement outside client EXECUTE")
 	}
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner); err != nil {
 		return nil, nil, nil, "", false, err
@@ -764,6 +790,10 @@ func initExecuteStmtParamWithResolverInSession(
 		change = true
 	}
 	for _, obj := range preparePlan.GetSchemas() {
+		if mustRebindPublishedView {
+			// A fresh bind checks the current authorization snapshot.
+			break
+		}
 		if obj.GetSubscriptionName() != "" && validateSubscriptions {
 			subscriptionChanged, err := preparedSubscriptionSchemaChanged(resolve, obj)
 			if err != nil {
@@ -823,13 +853,28 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
-	needRebuild := prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
+	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints
 
 	// Rebuild the plan when catalog schema, session temporary-table name
 	// resolution, FK-check state, protocol, or compatibility mode changed.
 	if needRebuild {
-		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		var manifestChanged bool
+		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
+			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
+				if allowPublishedViewRebind {
+					p, attempt, changed, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
+					if err != nil || p != nil {
+						cwft.publishedView = attempt
+						manifestChanged = changed
+						return p, err
+					}
+				}
+				if prepareStmt.recheckPublishedView {
+					return nil, publishedViewDenied(ctx)
+				}
+				return buildPlan(ctx, ses, compiler, stmt)
+			})
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -853,6 +898,8 @@ func initExecuteStmtParamWithResolverInSession(
 
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
+		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
+		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || manifestChanged
 		prepareStmt.authorization = nil
 		prepareStmt.ColDefData = newColDefData
 		if execCtx.input != nil && execCtx.input.isBinaryProtExecute {
@@ -901,12 +948,12 @@ func initExecuteStmtParamWithResolverInSession(
 	if hadStaleCompile {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
-		if !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
+		if !prepareStmt.rebindPublishedView && !prepareStmt.recheckPublishedView && !executionSes.IsBackgroundSession() && canCachePreparedMetadataCompile(prepareStmt.PrepareStmt) {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				shouldCachePrepareCompile(preparePlan.Plan) && !executionIntent.Explicit {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.
 				// The execution path attaches the current wrapper trace after cache retrieval.
-				comp, err := createCompile(execCtx, executionSes, cwft.proc, originSQL, originSQL, &prepareStmt.schedulingSQLMode, prepareStmt.PrepareStmt, preparePlan.Plan, owner.GetOutputCallback(execCtx), true, nil)
+				comp, err := createCompile(execCtx, executionSes, cwft.proc, originSQL, originSQL, &prepareStmt.schedulingSQLMode, prepareStmt.PrepareStmt, preparePlan.Plan, owner.GetOutputCallback(execCtx), true, nil, nil)
 				if err != nil {
 					if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 						return nil, nil, nil, "", false, err
@@ -1187,6 +1234,9 @@ func shouldCachePrepareCompile(p *plan.Plan) bool {
 		return true
 	}
 	for _, node := range query.GetNodes() {
+		if node.GetExtraOptions() == plan2.PublishedViewStreamOption {
+			return false
+		}
 		if node != nil && node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
 			// Iceberg tasks are resolved from an external snapshot while the
 			// pipeline is compiled. That snapshot is not covered by MatrixOne's
@@ -1220,6 +1270,7 @@ func createCompile(
 	fill func(*batch.Batch, *perfcounter.CounterSet) error,
 	isPrepare bool,
 	schedulingTrace *schedule.TraceRecorder,
+	published *publishedViewAttempt,
 ) (retCompile *compile.Compile, err error) {
 
 	addr := currentCNPipelineAddress(ses)
@@ -1295,11 +1346,21 @@ func createCompile(
 		retCompile.SetResourceAttemptOwnerEligible()
 	}
 	retCompile.SetSchedulingTraceRecorder(schedulingTrace)
-	forcePrepare := execCtx.input.isPreparedExpr()
-	retCompile.SetBuildPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
-		return buildPlanForCompileRetry(
-			ctx, ses, ses.GetTxnCompileCtx(), stmt, forcePrepare)
-	})
+	if published != nil {
+		if !published.authorized || published.bound.Plan != plan {
+			err = publishedViewDenied(execCtx.reqCtx)
+			return
+		}
+		if err = retCompile.SetAuthorizedPublishedViewExecution(published.bound, published.txnID, published.snapshot); err != nil {
+			return
+		}
+	} else {
+		forcePrepare := execCtx.input.isPreparedExpr()
+		retCompile.SetBuildPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
+			return buildPlanForCompileRetry(
+				ctx, ses, ses.GetTxnCompileCtx(), stmt, forcePrepare)
+		})
+	}
 
 	err = retCompile.Compile(execCtx.reqCtx, plan, compileOutputCallback(stmt, fill))
 	if err != nil {

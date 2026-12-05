@@ -276,8 +276,10 @@ type ViewData struct {
 }
 
 type QueryBuilder struct {
-	qry     *plan.Query
-	compCtx CompilerContext
+	qry            *plan.Query
+	compCtx        CompilerContext
+	publishedViews *publishedViewBuild
+	showMetadata   *showMetadataRewrite
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
@@ -478,7 +480,8 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	binder Binder
+	binder        Binder
+	publishedView *publishedViewScope
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
 	// role. Correlated binders reach it through the ordinary parent binder.
 	repeatedUpdateRole *repeatedUpdateRole

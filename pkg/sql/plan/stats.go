@@ -1721,6 +1721,11 @@ func isSimpleZoneMapFilter(expr *plan.Expr) bool {
 }
 
 func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
+	if int(node.NodeId) < len(builder.ctxByNode) {
+		if ctx := builder.ctxByNode[node.NodeId]; ctx != nil && ctx.publishedView != nil {
+			return DefaultStats()
+		}
+	}
 	if builder.isRestore {
 		return DefaultHugeStats()
 	}

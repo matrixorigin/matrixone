@@ -238,6 +238,44 @@ func TestIssue27261StopSendingDuringParallelReaderBuildStaysGraceful(t *testing.
 		"the cleanup decision must leave a durable internal-cancellation signal")
 }
 
+func TestRemoteWriteBackStopsDuringParallelReaderBuild(t *testing.T) {
+	rootProc := newIssue27261Process(t)
+	queryCtx := rootProc.Base.GetContextBase().BuildQueryCtx(rootProc.GetTopContext())
+	rootProc.BuildPipelineContext(queryCtx)
+	t.Cleanup(func() { rootProc.Cancel(nil) })
+
+	c := &Compile{proc: rootProc, anal: newAnalyzeModule()}
+	rel := &issue27261BlockingRelation{started: make(chan struct{})}
+	s := newScope(Remote)
+	s.Proc = rootProc.NewContextChildProc(0)
+	s.NodeInfo = scopeNodeWithMcpu(toEngineNode(c.currentCNWorker()), 3)
+	s.RootOp = table_scan.NewArgument()
+	s.DataSource = &Source{Rel: rel, FilterList: []*plan.Expr{plan2.MakeFalseExpr()}}
+	receiver := appendWriteBackOperator(c, s)
+	t.Cleanup(receiver.release)
+	edge := receiver.Proc.Reg.MergeReceivers[0]
+	require.Equal(t, 3, edge.NilBatchCnt)
+
+	result := runIssue27261Scope(t, rootProc, func() error { return s.ParallelRun(c) })
+	select {
+	case <-rel.started:
+	case <-time.After(time.Second):
+		t.Fatal("parallel reader construction did not start")
+	}
+	rootProc.Cancel(nil) // StopSending cancels the pipeline, not the query.
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("parallel reader construction did not stop")
+	}
+
+	drain := process.InitPipelineSignalReceiver(context.Background(), []*process.WaitRegister{edge})
+	require.True(t, drain.WaitingEndWithTimeout(time.Second), "the write-back receiver must drain all planned ends")
+	require.NoError(t, edge.Err())
+	require.NoError(t, rootProc.GetQueryContextError())
+}
+
 func TestParallelReaderBuildPreservesQueryCancellation(t *testing.T) {
 	cleanupCounter := metricv2.PipelineCleanupEventCounter.WithLabelValues(
 		parallelScopeBuildQueryCancel,
