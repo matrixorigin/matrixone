@@ -2331,6 +2331,30 @@ func TestDeleteClearsMemoryCacheOfEverySpelling(t *testing.T) {
 	}
 }
 
+// A delete's completion clears the paths it was given even after the caller reuses the
+// slice that held them.
+func TestDeleteCompletionKeepsCallerPaths(t *testing.T) {
+	ctx := context.Background()
+	fs := newMemoryCacheTestS3FS(t)
+	putObject(t, fs, "object", []byte("old"))
+	read := fs.ghosts.enter("object")
+	left := sync.OnceFunc(read.leave)
+	t.Cleanup(left)
+	paths := []string{"object"}
+	require.NoError(t, fs.Delete(ctx, paths...))
+	paths[0] = "other"
+	// The read counted in before the delete caches what it read.
+	late := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 3,
+		CachedData: fs.memCache.AllocateCacheData(ctx, 3)}}}
+	copy(late.Entries[0].CachedData.Bytes(), "old")
+	require.NoError(t, fs.memCache.Update(ctx, late, false))
+	late.Release()
+	left()
+	require.Eventually(t, func() bool { return !fs.ghosts.exist("object") },
+		diskCacheLifecycleTestTimeout, time.Millisecond)
+	require.False(t, memoryCached(t, fs, "object", 0, 3), "the completion cleared another path")
+}
+
 // A range file the loaded cache does not index is not read: it was evicted or deleted,
 // and its bytes may be of an earlier object at the path.
 func TestDiskCacheDoesNotReadAnUnindexedRangeFile(t *testing.T) {

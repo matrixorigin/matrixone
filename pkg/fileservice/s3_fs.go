@@ -2454,7 +2454,8 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	}
 	defer func() {
 		for i, file := range files {
-			s.ghosts.afterReads(cleanObjectPath(file), func() { s.endDelete(filePaths[i], file) })
+			filePath := filePaths[i]
+			s.ghosts.afterReads(cleanObjectPath(file), func() { s.endDelete(filePath, file) })
 		}
 	}()
 	if s.diskCache != nil {
