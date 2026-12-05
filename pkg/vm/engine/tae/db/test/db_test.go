@@ -13949,6 +13949,7 @@ func TestRW3(t *testing.T) {
 	ctx := context.Background()
 	opts := config.WithLongScanAndCKPOpts(nil)
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
 	defer func() {
 		t.Log(tae.Catalog.SimplePPString(common.PPL3))
 	}()
@@ -13969,11 +13970,13 @@ func TestRW3(t *testing.T) {
 		obj := iter.GetObject().GetMeta().(*catalog.ObjectEntry)
 		objs = append(objs, obj)
 	}
+	require.NoError(t, iter.Close())
 	assert.Equal(t, objCount, len(objs))
 	err := txn.Commit(ctx)
 	assert.NoError(t, err)
 
 	var wg sync.WaitGroup
+	workerErrors := make(chan error, objCount)
 
 	txn, rel = tae.GetRelation()
 	pkVec := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
@@ -13992,26 +13995,41 @@ func TestRW3(t *testing.T) {
 			return func() {
 				defer wg.Done()
 				txn, err := tae.StartTxn(nil)
-				assert.NoError(t, err)
+				if err != nil {
+					workerErrors <- err
+					return
+				}
 				obj := objs[offset]
 				task, err := jobs.NewFlushTableTailTask(nil, txn, []*catalog.ObjectEntry{obj}, nil, tae.Runtime)
-				assert.NoError(t, err)
-				err = task.OnExec(context.Background())
-				assert.NoError(t, err)
-				err = txn.Commit(ctx)
-				assert.NoError(t, err)
+				if err == nil {
+					err = task.OnExec(ctx)
+				}
+				if err != nil {
+					_ = txn.Rollback(ctx)
+					workerErrors <- err
+					return
+				}
+				workerErrors <- txn.Commit(ctx)
 			}
 		}
 		workers, err := ants.NewPool(50)
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		defer workers.Release()
 		for i := 0; i < objCount; i++ {
 			wg.Add(1)
-			workers.Submit(deleteObjectFn(i))
+			if err := workers.Submit(deleteObjectFn(i)); err != nil {
+				wg.Done()
+				workerErrors <- err
+			}
 		}
 	}
 	err = txn.Commit(ctx)
 	assert.NoError(t, err)
 	wg.Wait()
+	close(workerErrors)
+	for err := range workerErrors {
+		assert.NoError(t, err)
+	}
 
 	tae.CheckRowsByScan(0, true)
 
