@@ -17,9 +17,11 @@ package cdc
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -48,6 +50,8 @@ type CDCStatementBuilder struct {
 
 	// Column types (excluding internal columns like __mo_rowid)
 	insertColTypes []*types.Type
+	enumColumns    []cdcEnumColumn
+	insertColumns  string
 
 	// Primary key information
 	pkColNames []string
@@ -59,6 +63,11 @@ type CDCStatementBuilder struct {
 
 	// Flags
 	isMO bool // Whether target is MatrixOne (affects DELETE syntax)
+}
+
+type cdcEnumColumn struct {
+	index int
+	count int
 }
 
 // NewCDCStatementBuilder creates a new SQL statement builder for a specific table
@@ -85,11 +94,30 @@ func NewCDCStatementBuilder(
 		if _, ok := catalog.InternalColumns[col.Name]; ok {
 			continue
 		}
+		if col.Typ.Id == int32(types.T_enum) {
+			if err := types.ValidateEnumCollation(col.Typ.EnumCollation); err != nil {
+				return nil, err
+			}
+			members, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.EnumEncoding)
+			if err != nil {
+				return nil, err
+			}
+			b.enumColumns = append(b.enumColumns, cdcEnumColumn{index: len(b.insertColTypes), count: len(members)})
+		}
 		b.insertColTypes = append(b.insertColTypes, &types.Type{
 			Oid:   types.T(col.Typ.Id),
 			Width: col.Typ.Width,
 			Scale: col.Typ.Scale,
 		})
+	}
+	if len(b.enumColumns) != 0 {
+		names := make([]string, 0, len(b.insertColTypes))
+		for _, col := range tableDef.Cols {
+			if _, internal := catalog.InternalColumns[col.Name]; !internal {
+				names = append(names, sqlquote.Ident(col.Name))
+			}
+		}
+		b.insertColumns = " (" + strings.Join(names, ",") + ")"
 	}
 
 	// Extract primary key information
@@ -167,10 +195,51 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 			return nil, err
 		}
 
+		hasZero := false
+		for _, col := range b.enumColumns {
+			if row[col.index] == nil {
+				continue
+			}
+			ordinal, ok := row[col.index].(types.Enum)
+			if !ok || int(ordinal) > col.count {
+				return nil, moerr.NewInvalidInputf(ctx, "invalid stored ENUM ordinal in column %d", col.index)
+			}
+			hasZero = hasZero || ordinal == 0
+		}
 		// Convert row to SQL value tuple: (val1,val2,...)
-		rowSQL, err := b.formatInsertRow(ctx, row)
+		rowSQL, err := b.formatInsertRow(ctx, row, hasZero)
 		if err != nil {
 			return nil, err
+		}
+		if hasZero {
+			if !firstRow {
+				currentSQL = append(currentSQL, suffix...)
+				sqls = append(sqls, currentSQL)
+				currentSQL = make([]byte, v2SQLBufReserved, b.maxSQLSize)
+				currentSQL = append(currentSQL, prefix...)
+				firstRow = true
+			}
+			// Strict SQL cannot assign ordinal zero to an ENUM directly. A
+			// one-row temporary donor preserves it as a typed ENUM in SELECT.
+			// Keep all operations in one call so they use the active transaction
+			// and one connection even when the pool reconnects.
+			donorName := "__mo_cdc_enum_zero"
+			if strings.EqualFold(b.tableName, donorName) {
+				donorName += "_1"
+			}
+			donor := sqlquote.QualifiedIdent(b.dbName, donorName)
+			// A failed earlier attempt may have left its private temporary table
+			// on this connection. Recreate it before using it as a donor.
+			sql := "DROP TEMPORARY TABLE IF EXISTS " + donor + ";" +
+				"CREATE TEMPORARY TABLE " + donor + " (id INT PRIMARY KEY,v ENUM('sentinel') NOT NULL);" +
+				"INSERT IGNORE INTO " + donor + " VALUES (1,0);" + strings.TrimSuffix(string(prefix), "VALUES ") +
+				"SELECT " + string(rowSQL) + " FROM " + donor + ";DROP TEMPORARY TABLE " + donor + ";"
+			if v2SQLBufReserved+len(sql) > int(b.maxSQLSize) {
+				return nil, moerr.NewInternalError(ctx, "ENUM zero row exceeds max SQL size")
+			}
+			statement := make([]byte, v2SQLBufReserved, v2SQLBufReserved+len(sql))
+			sqls = append(sqls, append(statement, sql...))
+			continue
 		}
 
 		// Check if adding this row would exceed max size
@@ -325,7 +394,7 @@ func (b *CDCStatementBuilder) BuildDeleteSQL(
 // buildInsertPrefix builds the INSERT statement prefix with timestamp comment
 func (b *CDCStatementBuilder) buildInsertPrefix(fromTs, toTs types.TS) []byte {
 	tsComment := fmt.Sprintf("/* [%s, %s) */ ", fromTs.ToString(), toTs.ToString())
-	prefix := fmt.Sprintf("%sREPLACE INTO `%s`.`%s` VALUES ", tsComment, b.dbName, b.tableName)
+	prefix := fmt.Sprintf("%sREPLACE INTO %s%s VALUES ", tsComment, sqlquote.QualifiedIdent(b.dbName, b.tableName), b.insertColumns)
 	return []byte(prefix)
 }
 
@@ -382,9 +451,11 @@ func (b *CDCStatementBuilder) buildPKColumnList() string {
 }
 
 // formatInsertRow formats a row for INSERT statement: (val1,val2,...)
-func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([]byte, error) {
+func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any, zeroDonor bool) ([]byte, error) {
 	buf := make([]byte, 0, 256) // Estimated row size
-	buf = append(buf, '(')
+	if !zeroDonor {
+		buf = append(buf, '(')
+	}
 
 	for i, val := range row {
 		if i > 0 {
@@ -392,13 +463,19 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([
 		}
 
 		var err error
+		if zeroDonor && b.insertColTypes[i].Oid == types.T_enum && val != nil && val.(types.Enum) == 0 {
+			buf = append(buf, "v"...)
+			continue
+		}
 		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	buf = append(buf, ')')
+	if !zeroDonor {
+		buf = append(buf, ')')
+	}
 	return buf, nil
 }
 

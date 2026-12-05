@@ -28,7 +28,7 @@ geometry_diff_output  ¦  CREATE TABLE `geometry_diff_output` (
   `a` int NOT NULL,
   `g` point srid 4326 DEFAULT NULL,
   `g32` point32 srid 4326 DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select __mo_diff_source, __mo_diff_flag,
 st_astext(g) as g_wkt, st_srid(g) as g_srid,
 st_astext(g32) as g32_wkt, st_srid(g32) as g32_srid

@@ -657,11 +657,75 @@ func TestGetFunctionIsWinfunByName(t *testing.T) {
 
 func TestGetFunctionIsVolatileOrRealTimeRelatedByName(t *testing.T) {
 	assert.True(t, GetFunctionIsVolatileOrRealTimeRelatedByName("rand"))
+	assert.True(t, GetFunctionIsVolatileOrRealTimeRelatedByName("random_bytes"))
 	assert.True(t, GetFunctionIsVolatileOrRealTimeRelatedByName("uuid"))
 	assert.True(t, GetFunctionIsVolatileOrRealTimeRelatedByName("now"))
 	assert.True(t, GetFunctionIsVolatileOrRealTimeRelatedByName("current_timestamp"))
 	assert.False(t, GetFunctionIsVolatileOrRealTimeRelatedByName("abs"))
 	assert.False(t, GetFunctionIsVolatileOrRealTimeRelatedByName("unknown_function"))
+}
+
+func TestEffectfulBuiltinsAreNeverFoldable(t *testing.T) {
+	for id, hasEffect := range executionEffectIDs {
+		if !hasEffect {
+			continue
+		}
+		for index, overload := range allSupportedFunctions[id].Overloads {
+			require.Truef(t, overload.CannotFold(), "effectful function %d overload %d", id, index)
+		}
+	}
+}
+
+func TestRandomBytesEvaluationContract(t *testing.T) {
+	for _, typ := range []types.T{types.T_int64, types.T_uint64} {
+		t.Run(typ.String(), func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			fn, err := GetFunctionByName(proc.Ctx, "random_bytes", []types.Type{typ.ToType()})
+			require.NoError(t, err)
+			overload, ok := GetFunctionByIdWithoutError(fn.GetEncodedOverloadID())
+			require.True(t, ok)
+			require.True(t, overload.CannotFold())
+
+			var arg *vector.Vector
+			if typ == types.T_int64 {
+				arg, err = vector.NewConstFixed(typ.ToType(), int64(1), 3, proc.Mp())
+			} else {
+				arg, err = vector.NewConstFixed(typ.ToType(), uint64(1), 3, proc.Mp())
+			}
+			require.NoError(t, err)
+			defer arg.Free(proc.Mp())
+			result, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{arg}, 3)
+			require.NoError(t, err)
+			defer result.Free(proc.Mp())
+			require.False(t, result.IsConst())
+			require.Equal(t, 3, result.Length())
+			for i := 0; i < 3; i++ {
+				require.Len(t, result.GetBytesAt(i), 1)
+			}
+
+			nullArg := vector.NewConstNull(typ.ToType(), 3, proc.Mp())
+			defer nullArg.Free(proc.Mp())
+			nullResult, err := RunFunctionDirectly(proc, fn.GetEncodedOverloadID(), []*vector.Vector{nullArg}, 3)
+			require.NoError(t, err)
+			defer nullResult.Free(proc.Mp())
+			for i := uint64(0); i < 3; i++ {
+				require.True(t, nullResult.IsNull(i))
+			}
+		})
+	}
+}
+
+func TestRunFunctionDirectlyKeepsVolatileResults(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	result, err := RunFunctionDirectly(proc, EncodeOverloadID(UUID, 0), nil, 3)
+	if result != nil {
+		defer result.Free(proc.Mp())
+	}
+	require.NoError(t, err)
+	require.Equal(t, 3, result.Length())
+	require.False(t, result.IsConst())
 }
 
 func TestProducesNoNullUsesFunctionContract(t *testing.T) {

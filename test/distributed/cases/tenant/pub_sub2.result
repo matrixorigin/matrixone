@@ -73,7 +73,7 @@ a    INT(32)    YES        null
 b    INT(32)    YES        null        
 show create table t1;
 Table    Create Table
-t1    CREATE TABLE `t1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n)
+t1    CREATE TABLE `t1` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t1;
 a    b
 1    1

@@ -5,7 +5,7 @@ drop table if exists t32;
 create table t32(id int, g geometry32, p point32, l linestring32);
 show create table t32;
 Table    Create Table
-t32    CREATE TABLE `t32` (\n  `id` int DEFAULT NULL,\n  `g` geometry32 DEFAULT NULL,\n  `p` point32 DEFAULT NULL,\n  `l` linestring32 DEFAULT NULL\n)
+t32    CREATE TABLE `t32` (\n  `id` int DEFAULT NULL,\n  `g` geometry32 DEFAULT NULL,\n  `p` point32 DEFAULT NULL,\n  `l` linestring32 DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t32;
 drop table if exists g32;
 create table g32(id int, g geometry32);

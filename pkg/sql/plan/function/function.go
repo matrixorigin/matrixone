@@ -247,9 +247,9 @@ func RunFunctionDirectly(proc *process.Process, overloadID int64, inputs []*vect
 
 	result := vector.NewFunctionResultWrapper(f.retType(inputTypes), mp)
 
-	fold := true
+	fold := !f.CannotFold() && !f.IsRealTimeRelated()
 	evaluateLength := length
-	if !f.CannotFold() && !f.IsRealTimeRelated() {
+	if fold {
 		for _, param := range inputs {
 			if !param.IsConst() {
 				fold = false
@@ -554,6 +554,9 @@ type overload struct {
 	volatile bool
 	// if realTimeRelated, overload cannot be folded when `Prepare`.
 	realTimeRelated bool
+	// Some released schemas accepted a volatile builtin before its execution
+	// metadata was corrected. Keep those definitions replayable in 4.2.
+	allowInSchema bool
 }
 
 func (ov *overload) CannotFold() bool {
@@ -562,6 +565,12 @@ func (ov *overload) CannotFold() bool {
 
 func (ov *overload) IsRealTimeRelated() bool {
 	return ov.realTimeRelated
+}
+
+// InvalidInSchema is the DDL admission policy, distinct from evaluation
+// volatility so definitions accepted by a released version remain replayable.
+func (ov *overload) InvalidInSchema() bool {
+	return (ov.volatile || ov.realTimeRelated) && !ov.allowInSchema
 }
 
 func (ov *overload) IsAgg() bool {

@@ -35,8 +35,8 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 
 	var canPushdown, cantPushdown []*plan.Expr
 
-	if node.Limit != nil {
-		// can not push down over limit
+	if node.Limit != nil || node.Offset != nil {
+		// Filtering before LIMIT or OFFSET changes which rows are selected.
 		cantPushdown = filters
 		filters = nil
 	}
@@ -517,17 +517,35 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		leftChild := builder.qry.Nodes[node.Children[0]]
 		rightChild := builder.qry.Nodes[node.Children[1]]
 		var canPushDownRight []*plan.Expr
+		canPushInputs := len(node.BindingTags) == 1 && len(leftChild.BindingTags) == 1 && len(rightChild.BindingTags) == 1
+		var outputCols map[[2]int32]bool
+		if len(filters) > 0 && canPushInputs {
+			outputCols = make(map[[2]int32]bool, len(node.ProjectList))
+			for i := range node.ProjectList {
+				outputCols[[2]int32{node.BindingTags[0], int32(i)}] = true
+			}
+		}
 
 		for _, filter := range filters {
-			canPushdown = append(canPushdown, replaceColRefsForSet(DeepCopyExpr(filter), leftChild.ProjectList))
-			canPushDownRight = append(canPushDownRight, replaceColRefsForSet(filter, rightChild.ProjectList))
+			// Set columns address each child's output slots. Do not substitute
+			// their underlying expressions here: a child projection or LIMIT may
+			// have to materialize before the predicate is evaluated.
+			if !canPushInputs || !exprColRefsSubsetOfIncludingLists(filter, outputCols) || !exprCanRemoveProject(filter) {
+				cantPushdown = append(cantPushdown, filter)
+				continue
+			}
+			leftFilter, rightFilter := DeepCopyExpr(filter), DeepCopyExpr(filter)
+			replaceColRefTag(leftFilter, node.BindingTags[0], leftChild.BindingTags[0])
+			replaceColRefTag(rightFilter, node.BindingTags[0], rightChild.BindingTags[0])
+			canPushdown = append(canPushdown, leftFilter)
+			canPushDownRight = append(canPushDownRight, rightFilter)
 		}
 
 		childID, cantPushdownChild := builder.pushdownFilters(node.Children[0], canPushdown, separateNonEquiConds)
 		if len(cantPushdownChild) > 0 {
 			childID = builder.appendNode(&plan.Node{
 				NodeType:   plan.Node_FILTER,
-				Children:   []int32{node.Children[0]},
+				Children:   []int32{childID},
 				FilterList: cantPushdownChild,
 			}, nil)
 		}
@@ -537,7 +555,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		if len(cantPushdownChild) > 0 {
 			childID = builder.appendNode(&plan.Node{
 				NodeType:   plan.Node_FILTER,
-				Children:   []int32{node.Children[1]},
+				Children:   []int32{childID},
 				FilterList: cantPushdownChild,
 			}, nil)
 		}
@@ -561,7 +579,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		}
 		child := builder.qry.Nodes[node.Children[0]]
 		if (child.NodeType == plan.Node_VALUE_SCAN || child.NodeType == plan.Node_EXTERNAL_SCAN) && child.RowsetData == nil {
-			cantPushdown = filters
+			cantPushdown = append(cantPushdown, filters...)
 			break
 		}
 
@@ -579,7 +597,7 @@ func (builder *QueryBuilder) pushdownFilters(nodeID int32, filters []*plan.Expr,
 		if len(cantPushdownChild) > 0 {
 			childID = builder.appendNode(&plan.Node{
 				NodeType:   plan.Node_FILTER,
-				Children:   []int32{node.Children[0]},
+				Children:   []int32{childID},
 				FilterList: cantPushdownChild,
 			}, nil)
 		}
@@ -680,9 +698,8 @@ func referencesSyntheticGroupKey(expr *plan.Expr, groupTag int32, groupCount int
 		return exprImpl.W == nil || containsTag(expr, groupTag)
 
 	case *plan.Expr_List:
-		// replaceColRefs does not recurse into Expr_List. Keep a list that
-		// contains any group output reference above the aggregate, including
-		// active keys, rather than pushing an expression with stale tags.
+		// Conservatively keep lists with group output references above the
+		// aggregate, where they may include synthetic group keys.
 		return exprImpl.List == nil || containsTag(expr, groupTag)
 
 	case *plan.Expr_Col:
@@ -945,6 +962,14 @@ func applyIvfReaderParamToEntriesScan(scanNode *plan.Node, readerParam *plan.Ind
 // (e.g. a constant) is considered a subset. Unhandled expression
 // variants conservatively return false to avoid incorrect pushdown.
 func exprColRefsSubsetOf(expr *plan.Expr, set map[[2]int32]bool) bool {
+	return exprColRefsSubsetOfImpl(expr, set, false)
+}
+
+func exprColRefsSubsetOfIncludingLists(expr *plan.Expr, set map[[2]int32]bool) bool {
+	return exprColRefsSubsetOfImpl(expr, set, true)
+}
+
+func exprColRefsSubsetOfImpl(expr *plan.Expr, set map[[2]int32]bool, allowLists bool) bool {
 	if expr == nil {
 		return true
 	}
@@ -953,7 +978,17 @@ func exprColRefsSubsetOf(expr *plan.Expr, set map[[2]int32]bool) bool {
 		return set[[2]int32{e.Col.RelPos, e.Col.ColPos}]
 	case *plan.Expr_F:
 		for _, arg := range e.F.Args {
-			if !exprColRefsSubsetOf(arg, set) {
+			if !exprColRefsSubsetOfImpl(arg, set, allowLists) {
+				return false
+			}
+		}
+		return true
+	case *plan.Expr_List:
+		if !allowLists {
+			return false
+		}
+		for _, item := range e.List.List {
+			if !exprColRefsSubsetOfImpl(item, set, allowLists) {
 				return false
 			}
 		}

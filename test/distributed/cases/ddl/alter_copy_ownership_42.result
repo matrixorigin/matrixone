@@ -47,7 +47,7 @@ prefix_case  ¦  CREATE TABLE `prefix_case` (
   `x` varchar(32) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq` (`x`(4))
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into prefix_case values(2,'abcdzz');
 Duplicate entry 'abcd' for key 'x'
 alter table prefix_case change x y varchar(32);
@@ -58,7 +58,7 @@ prefix_case  ¦  CREATE TABLE `prefix_case` (
   `y` varchar(32) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq` (`y`(4))
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into prefix_case values(2,'abcdzz');
 Duplicate entry 'abcd' for key 'y'
 create table aliases(a bigint primary key,b bigint,key ib(b));
@@ -71,7 +71,7 @@ aliases  ¦  CREATE TABLE `aliases` (
   `b` bigint DEFAULT NULL,
   PRIMARY KEY (`x`),
   KEY `ib` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from aliases force index(ib) where b=10;
 ➤ x[-5,64,0]  ¦  b[-5,64,0]  𝄀
 1  ¦  10

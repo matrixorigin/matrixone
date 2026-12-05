@@ -1880,6 +1880,37 @@ func (s *Source) ivfEntriesHint(proc *process.Process, table *plan.TableDef) eng
 	return engine.FilterHint{MembershipFilterBytes: data, CertifiedIVFCandidate: native}
 }
 
+// A mixed entries block can contain rows from unprobed lists. Give the native
+// reader the exact list prefix before its per-block Top-K. Keeping this out of
+// the scan residual lets the caller certify results if a reader skips the hint.
+func ivfCandidateListPrefix(node *plan.Node, filters []*plan.Expr) *plan.Expr {
+	if !node.GetIndexReaderParam().GetSkipNaN() || node.GetTableDef().GetTableType() != catalog.SystemSI_IVFFLAT_TblType_Entries ||
+		len(node.RuntimeFilterProbeList) != 0 || len(node.FilterList) != 0 {
+		return nil
+	}
+	for _, expr := range filters {
+		f := expr.GetF()
+		if len(f.GetArgs()) != 2 {
+			continue
+		}
+		col := f.Args[0].GetCol()
+		if col == nil || plan2.ColRefColumnName(col) != catalog.CPrimaryKeyColName {
+			continue
+		}
+		switch f.Func.GetObjName() {
+		case "prefix_eq":
+			if key := f.Args[1].GetFold(); key.GetIsConst() && len(key.GetData()) != 0 {
+				return expr
+			}
+		case "prefix_in":
+			if f.Args[1].GetVec() != nil {
+				return expr
+			}
+		}
+	}
+	return nil
+}
+
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 	if s.DataSource != nil && s.DataSource.markGuard != nil {
 		// The scan template can survive a retry while workers reset separately.
@@ -1937,6 +1968,14 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		}
 		return readers, nil
 	}
+
+	readerFilter := s.DataSource.FilterExpr
+	if readerFilter == nil {
+		// prefix_eq becomes a constant Fold after evaluating this scope's
+		// block filters. Remote scopes evaluate it with their own executor.
+		readerFilter = ivfCandidateListPrefix(s.DataSource.node, blockFilterList)
+	}
+
 	readerCount := s.NodeInfo.Mcpu
 	if !emptyScan {
 		readerCount = s.scanReaderCount(c)
@@ -1973,7 +2012,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 			ctx,
 			c.proc,
 			s.DataSource.Timestamp,
-			s.DataSource.FilterExpr,
+			readerFilter,
 			s.DataSource.TableDef,
 			s.NodeInfo.Data,
 			readerCount,
@@ -2011,7 +2050,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		readers, err = s.DataSource.Rel.BuildReaders(
 			newCtx,
 			c.proc,
-			s.DataSource.FilterExpr,
+			readerFilter,
 			s.NodeInfo.Data,
 			readerCount,
 			s.TxnOffset,
@@ -2085,7 +2124,7 @@ func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, err error) {
 		mainRds, err = s.DataSource.Rel.BuildReaders(
 			newCtx,
 			c.proc,
-			s.DataSource.FilterExpr,
+			readerFilter,
 			s.NodeInfo.Data,
 			readerCount,
 			s.TxnOffset,

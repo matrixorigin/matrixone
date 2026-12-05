@@ -8,7 +8,7 @@ a    INT(32)    YES        null
 v    VECUINT8(4)    YES        null        
 show create table u8t;
 Table    Create Table
-u8t    CREATE TABLE `u8t` (\n  `a` int DEFAULT NULL,\n  `v` vecuint8(4) DEFAULT NULL\n)
+u8t    CREATE TABLE `u8t` (\n  `a` int DEFAULT NULL,\n  `v` vecuint8(4) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into u8t values(1, "[0,1,2,3]");
 insert into u8t values(2, "[255,254,0,128]");
 insert into u8t values(3, "[10,20,30,40]");

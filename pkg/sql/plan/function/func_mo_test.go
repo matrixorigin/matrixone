@@ -655,6 +655,30 @@ func TestEnumEncodingIgnoreAndNull(t *testing.T) {
 	require.True(t, ok, info)
 }
 
+func TestEnumNullConstantMetadata(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	text, integer, enum := types.T_varchar.ToType(), types.T_int64.ToType(), types.T_enum.ToType()
+	for _, constantDomain := range []bool{false, true} {
+		for _, nullArg := range []int{2, 3} {
+			domain := NewFunctionTestInput(text, []string{"1#1:a", "1#1:a"}, nil)
+			if constantDomain {
+				domain = NewFunctionTestConstInput(text, []string{"1#1:a", "1#1:a"}, nil)
+			}
+			args := []FunctionTestInput{
+				domain,
+				NewFunctionTestInput(text, []string{"a", "a"}, nil),
+				NewFunctionTestConstInput(integer, []int64{1, 1}, nil),
+				NewFunctionTestConstInput(integer, []int64{2, 2}, nil),
+			}
+			args[nullArg].nullList = []bool{true, true}
+			check := NewFunctionTestCase(proc, args,
+				NewFunctionTestResult(enum, false, []types.Enum{0, 0}, []bool{true, true}), CastValueToIndex)
+			ok, info := check.RunAndFree()
+			require.True(t, ok, "constant domain %t, null argument %d: %s", constantDomain, nullArg, info)
+		}
+	}
+}
+
 func TestCasePreservesEnumStorage(t *testing.T) {
 	typ := types.T_enum.ToType()
 	typ.SetEnumEncoding(1)

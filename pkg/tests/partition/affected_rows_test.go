@@ -34,6 +34,13 @@ func TestAffectedRows(t *testing.T) {
 			db := testutils.GetDatabaseName(t)
 			testutils.CreateTestDatabase(t, db, cn)
 
+			testutils.ExecSQLWithReadResult(t, db, cn, func(_ int, _ string, result executor.Result) {
+				require.Len(t, result.Batches, 1)
+				require.Equal(t, 1, result.Batches[0].RowCount())
+				require.Equal(t, "", string(result.Batches[0].Vecs[0].GetBytesAt(0)))
+				require.Equal(t, "utf8mb4_bin", string(result.Batches[0].Vecs[1].GetBytesAt(0)))
+			}, "select @@sql_mode, @@global.collation_server")
+
 			sql := fmt.Sprintf(
 				"create table %s (c int primary key, d int) partition by hash(c) partitions 2",
 				t.Name(),

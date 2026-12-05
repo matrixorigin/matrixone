@@ -50,19 +50,19 @@ drop index if exists idx_items_emb on items;
 create index idx_items_emb using hnsw on items (emb) op_type "vector_l2_ops" m 48 ef_construction 64 ef_search 64;
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_items_emb` USING hnsw (`emb`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `idx_items_emb` USING hnsw (`emb`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop index idx_items_emb on items;
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table items add column tags varchar(64);
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  `tags` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  `tags` varchar(64) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table items drop column tags;
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `title` varchar(64) DEFAULT NULL,\n  `category` varchar(16) DEFAULT NULL,\n  `price` float DEFAULT NULL,\n  `emb` vecf32(4) DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into items_v2 (id,title,category,price,emb)
 select id,title,category,price,
 '[0.10,0.20,0.30,0.40,0.01,0.02,0.03,0.04]'
@@ -147,7 +147,7 @@ create index idx_items_text_vector_ivf using hnsw on items(text_vector) op_type 
 create index idx_items_image_vector_hnsw using hnsw on items(image_vector) op_type "vector_l2_ops" m 48 ef_construction 64 ef_search 64;
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  `description` text DEFAULT NULL,\n  `image_vector` vecf32(4) DEFAULT NULL,\n  `text_vector` vecf32(10) DEFAULT NULL,\n  `category` varchar(50) DEFAULT NULL,\n  `created_at` timestamp DEFAULT now(),\n  PRIMARY KEY (`id`),\n  KEY `idx_items_text_vector_ivf` USING hnsw (`text_vector`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' ,\n  KEY `idx_items_image_vector_hnsw` USING hnsw (`image_vector`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  `description` text DEFAULT NULL,\n  `image_vector` vecf32(4) DEFAULT NULL,\n  `text_vector` vecf32(10) DEFAULT NULL,\n  `category` varchar(50) DEFAULT NULL,\n  `created_at` timestamp DEFAULT now(),\n  PRIMARY KEY (`id`),\n  KEY `idx_items_text_vector_ivf` USING hnsw (`text_vector`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' ,\n  KEY `idx_items_image_vector_hnsw` USING hnsw (`image_vector`) m = 48  ef_construction = 64  ef_search = 64  op_type 'vector_l2_ops' \n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc items;
 Field    Type    Null    Key    Default    Extra    Comment
 id    BIGINT(64)    NO    PRI    null        
@@ -240,7 +240,7 @@ category    VARCHAR(50)    YES        null
 created_at    TIMESTAMP(0)    YES        now()        
 show create table items;
 Table    Create Table
-items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  `description` text DEFAULT NULL,\n  `text_vector` vecf32(10) DEFAULT NULL,\n  `category` varchar(50) DEFAULT NULL,\n  `created_at` timestamp DEFAULT now(),\n  PRIMARY KEY (`id`)\n)
+items    CREATE TABLE `items` (\n  `id` bigint NOT NULL,\n  `name` varchar(100) DEFAULT NULL,\n  `description` text DEFAULT NULL,\n  `text_vector` vecf32(10) DEFAULT NULL,\n  `category` varchar(50) DEFAULT NULL,\n  `created_at` timestamp DEFAULT now(),\n  PRIMARY KEY (`id`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table items;
 alter table items_new rename to items;
 drop database if exists mo_vec_demo;

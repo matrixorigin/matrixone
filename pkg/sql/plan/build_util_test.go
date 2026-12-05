@@ -443,9 +443,8 @@ func TestBuildDefaultExprParenthesizedNullMatchesNullDefault(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "not null rejects parenthesized null",
-			sql:     "create table t (a int not null default (null))",
-			wantErr: "invalid default value for column 'a'",
+			name: "not null allows parenthesized expression",
+			sql:  "create table t (a int not null default (null))",
 		},
 		{
 			name: "json allows parenthesized null",
@@ -790,8 +789,8 @@ func TestGetTypeFromAstEnumAndSetMemberBoundary(t *testing.T) {
 		{"enum(',')", "1#1:,", 1},
 		{"enum('a',',b')", "2#1:a2:,b", 1},
 		{"enum('')", "1#0:", 1},
-		{"enum('a','b')", "a,b", 0},
-		{"enum('UP','Down word')", "UP,Down word", 0},
+		{"enum('a','b')", "2#1:a1:b", 1},
+		{"enum('UP','Down word')", "2#2:UP9:Down word", 1},
 		{"set('a','b')", "a,b", 0},
 	} {
 		t.Run(tc.typ, func(t *testing.T) {

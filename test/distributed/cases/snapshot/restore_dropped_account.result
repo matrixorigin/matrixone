@@ -162,7 +162,7 @@ rs01  ¦  CREATE TABLE `rs01` (
   `col1` int DEFAULT NULL,
   `col2` decimal(6,0) DEFAULT NULL,
   `col3` varchar(30) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 use test03;
 select * from pri01;
 ➤ deptno[4,32,0]  ¦  dname[12,-1,0]  ¦  loc[12,-1,0]  𝄀

@@ -9,7 +9,7 @@ set01  ¦  CREATE TABLE `set01` (
   `id` int NOT NULL,
   `colors` set('red','green','blue') DEFAULT NULL,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc set01;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
@@ -102,7 +102,7 @@ set_idx  ¦  CREATE TABLE `set_idx` (
   `colors` set('red','green','blue') DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_colors` (`colors`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into set_idx values (1, 'red'), (2, 'red,green');
 select * from set_idx where colors = 'red,green' order by id;
 ➤ id[4,32,0]  ¦  colors[12,-1,0]  𝄀
@@ -139,7 +139,7 @@ show create table set02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 set02  ¦  CREATE TABLE `set02` (
   `colors` set('red','green','blue') DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set02 order by colors;
 ➤ colors[12,-1,0]  𝄀
 null  𝄀
@@ -161,7 +161,7 @@ set03  ¦  CREATE TABLE `set03` (
   `id` int NOT NULL,
   `tags` set('x','y') NOT NULL DEFAULT 'x',
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from set03 order by id;
 ➤ id[4,32,0]  ¦  tags[12,-1,0]  𝄀
 1  ¦  x  𝄀

@@ -9,7 +9,7 @@ show create table foo_shadow;
 foo_shadow  ¦  CREATE TABLE `foo_shadow` (
   `id` int DEFAULT NULL,
   `name` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 create table if not exists foo_shadow like foo;
 create table if not exists foo_shadow like foo;
 show tables;

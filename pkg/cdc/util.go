@@ -393,9 +393,9 @@ func convertColIntoSql(
 		sqlBuff = appendByte(sqlBuff, '\'')
 	case types.T_enum:
 		value := data.(types.Enum)
-		sqlBuff = appendByte(sqlBuff, '\'')
-		sqlBuff = appendString(sqlBuff, value.String())
-		sqlBuff = appendByte(sqlBuff, '\'')
+		// A quoted number may be a declared ENUM label. A numeric literal is
+		// an ordinal in both MatrixOne and MySQL.
+		sqlBuff = strconv.AppendUint(sqlBuff, uint64(value), 10)
 	default:
 		logutil.Error(
 			"Failed to extract row from vector, unsupported type",

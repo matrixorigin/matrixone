@@ -18,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
@@ -34,6 +35,7 @@ type waiterQueue interface {
 	remove(*waiter) (bool, bool)
 	notify(value notifyValue)
 	notifyAll(value notifyValue)
+	notifyWaiter(w *waiter, defChanged bool)
 	first() *waiter
 	removeByTxnID(txnID []byte)
 	beginChange()
@@ -43,6 +45,7 @@ type waiterQueue interface {
 	// read methods, can used any where
 	iter(func(*waiter) bool)
 	size() int
+	hasExclusiveWaiterBefore(*waiter) bool
 }
 
 func newWaiterQueue() waiterQueue {
@@ -162,6 +165,14 @@ func (q *sliceBasedWaiterQueue) notify(value notifyValue) {
 	v2.TxnLockWaitersTotalHistogram.Observe(float64(len(q.waiters)))
 }
 
+// notifyWaiter wakes an eligible waiter without advancing the queue. The
+// caller holds the lock-table mutex, so the queue still owns the waiter.
+func (q *sliceBasedWaiterQueue) notifyWaiter(w *waiter, defChanged bool) {
+	q.RLock()
+	defer q.RUnlock()
+	w.notify(notifyValue{ts: q.keyCommittedAt, defChanged: defChanged}, q.logger)
+}
+
 func (q *sliceBasedWaiterQueue) resetCommittedAt(ts timestamp.Timestamp) {
 	q.Lock()
 	defer q.Unlock()
@@ -263,6 +274,19 @@ func (q *sliceBasedWaiterQueue) size() int {
 	q.RLock()
 	defer q.RUnlock()
 	return q.getCommittedIdx()
+}
+
+// A new reader has no queue entry, so every queued writer precedes it.
+func (q *sliceBasedWaiterQueue) hasExclusiveWaiterBefore(target *waiter) bool {
+	found := false
+	q.iter(func(w *waiter) bool {
+		if w == target {
+			return false
+		}
+		found = w.lockWaitMode == pb.LockMode_Exclusive
+		return !found
+	})
+	return found
 }
 
 func (q *sliceBasedWaiterQueue) reset() {

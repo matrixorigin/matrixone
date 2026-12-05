@@ -200,6 +200,12 @@ func (lookup *EnumLookup) lookupName(name, trimmed string) Enum {
 	return lookup.matchExplicit(trimmed, false)
 }
 
+// LookupName resolves only a declared member; it does not interpret a
+// numeric string as an ordinal. Zero means no member matched.
+func (lookup *EnumLookup) LookupName(name string) Enum {
+	return lookup.lookupName(name, lookup.trimInput(name))
+}
+
 func (lookup *EnumLookup) Parse(name string) (Enum, error) {
 	input := lookup.trimInput(name)
 	if ordinal := lookup.lookupName(name, input); ordinal != 0 {

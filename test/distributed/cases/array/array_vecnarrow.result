@@ -11,7 +11,7 @@ f16    VECF16(3)    YES        null
 i8    VECINT8(3)    YES        null        
 show create table nvec;
 Table    Create Table
-nvec    CREATE TABLE `nvec` (\n  `a` int DEFAULT NULL,\n  `bf` vecbf16(3) DEFAULT NULL,\n  `f16` vecf16(3) DEFAULT NULL,\n  `i8` vecint8(3) DEFAULT NULL\n)
+nvec    CREATE TABLE `nvec` (\n  `a` int DEFAULT NULL,\n  `bf` vecbf16(3) DEFAULT NULL,\n  `f16` vecf16(3) DEFAULT NULL,\n  `i8` vecint8(3) DEFAULT NULL\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into nvec values(1, "[1,2,3]", "[1,2,3]", "[1,2,3]");
 insert into nvec values(2, "[4,5,6]", "[4,5,6]", "[4,5,6]");
 select * from nvec;

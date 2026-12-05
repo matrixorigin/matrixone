@@ -225,7 +225,7 @@ engines  ¦  CREATE TABLE `engines` (
   `TRANSACTIONS` varchar(3) DEFAULT NULL,
   `XA` varchar(3) DEFAULT NULL,
   `SAVEPOINTS` varchar(3) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE information_schema.key_column_usage;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 key_column_usage  ¦  CREATE TABLE `key_column_usage` (
@@ -241,13 +241,13 @@ key_column_usage  ¦  CREATE TABLE `key_column_usage` (
   `REFERENCED_TABLE_SCHEMA` varchar(64) DEFAULT NULL,
   `REFERENCED_TABLE_NAME` varchar(64) DEFAULT NULL,
   `REFERENCED_COLUMN_NAME` varchar(64) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE information_schema.keywords;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 keywords  ¦  CREATE TABLE `keywords` (
   `WORD` varchar(64) DEFAULT NULL,
   `RESERVED` int unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE information_schema.parameters;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 parameters  ¦  CREATE TABLE `parameters` (
@@ -267,7 +267,7 @@ parameters  ¦  CREATE TABLE `parameters` (
   `COLLATION_NAME` varchar(64) DEFAULT NULL,
   `DTD_IDENTIFIER` text DEFAULT NULL,
   `ROUTINE_TYPE` varchar(64) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE mo_catalog.mo_columns;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 mo_columns  ¦  CREATE TABLE `mo_columns` (
@@ -314,7 +314,7 @@ columns_priv  ¦  CREATE TABLE `columns_priv` (
   `Timestamp` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP(),
   `Column_priv` varchar(10) NOT NULL DEFAULT '',
   PRIMARY KEY (`Host`,`Db`,`User`,`Table_name`,`Column_name`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE mysql.db;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 db  ¦  CREATE TABLE `db` (
@@ -342,7 +342,7 @@ db  ¦  CREATE TABLE `db` (
   `Trigger_priv` varchar(10) NOT NULL DEFAULT 'N',
   PRIMARY KEY (`Host`,`Db`,`User`),
   KEY `user` (`User`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE mysql.procs_priv;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 procs_priv  ¦  CREATE TABLE `procs_priv` (
@@ -356,7 +356,7 @@ procs_priv  ¦  CREATE TABLE `procs_priv` (
   `Timestamp` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP() ON UPDATE CURRENT_TIMESTAMP(),
   PRIMARY KEY (`Host`,`Db`,`User`,`Routine_name`,`Routine_type`),
   KEY `grantor` (`Grantor`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE mysql.tables_priv;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 tables_priv  ¦  CREATE TABLE `tables_priv` (
@@ -370,7 +370,7 @@ tables_priv  ¦  CREATE TABLE `tables_priv` (
   `Column_priv` varchar(10) NOT NULL DEFAULT '',
   PRIMARY KEY (`Host`,`Db`,`User`,`Table_name`),
   KEY `grantor` (`Grantor`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE mysql.user;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 user  ¦  CREATE TABLE `user` (
@@ -426,7 +426,7 @@ user  ¦  CREATE TABLE `user` (
   `Password_require_current` varchar(10) DEFAULT NULL,
   `User_attributes` json DEFAULT NULL,
   PRIMARY KEY (`Host`,`User`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 SHOW CREATE TABLE system_metrics.metric;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 metric  ¦  CREATE TABLE `metric` (
@@ -438,7 +438,7 @@ metric  ¦  CREATE TABLE `metric` (
   `account` varchar(1024) DEFAULT 'sys' COMMENT 'account name',
   `account_id` int unsigned DEFAULT '0' COMMENT 'account id',
   `type` varchar(1024) NOT NULL COMMENT 'sql type, like: insert, select, ...'
-) COMMENT='metric data' CLUSTER BY (`collecttime`, `account_id`, `metric_name`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='metric data' CLUSTER BY (`collecttime`, `account_id`, `metric_name`)
 SHOW CREATE TABLE system_metrics.server_connections;
 ➤ View[12,-1,0]  ¦  Create View[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  𝄀
 server_connections  ¦  CREATE VIEW IF NOT EXISTS `system_metrics`.`server_connections` as select `collecttime`, `value`, `node`, `role`, `account`, `account_id` from `system_metrics`.`metric` where `metric_name` = "server_connections"  ¦  utf8mb4  ¦  utf8mb4_general_ci

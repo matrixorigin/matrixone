@@ -58,7 +58,7 @@ func AddColumn(
 			"column name %s is reserved for external table scans", newColName)
 	}
 
-	colType, err := getDDLColumnType(ctx.GetContext(), specNewColumn, enumDDLDefault{})
+	colType, err := getTableDDLColumnType(ctx, specNewColumn, tableDef)
 	if err != nil {
 		return err
 	}

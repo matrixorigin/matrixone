@@ -424,6 +424,13 @@ message ViewDef {
   string view = 1;
 }
 
+// A 4.2 table declaration that ENUM cannot yet inherit. Keeping the actual
+// names allows SHOW CREATE and CREATE LIKE to reproduce the declaration.
+message EnumUnsupportedDefault {
+  string charset = 1;
+  string collation = 2;
+}
+
 message TableDef {
   // XXX: Deprecated and to be removed soon.
   message DefType {
@@ -472,6 +479,11 @@ message TableDef {
   string original_name = 37;
   // Persistent cache epoch for AUTO_INCREMENT allocation.
   uint32 auto_incr_epoch = 38;
+  // Effective table default for newly declared ENUM columns. Zero denotes a
+  // table created before this metadata was persisted.
+  uint32 default_charset = 39;
+  // Field 43 is reserved across 4.2 and main; 40-42 are already used on main.
+  EnumUnsupportedDefault enum_unsupported_default = 43;
 }
 
 message TableFunction {
@@ -1690,6 +1702,9 @@ message CreateTable {
 
   reserved 14;
   string RawSQL = 15;
+  // A newly authored ENUM literal default rejected by DDL validation.
+  // For IF NOT EXISTS or prepared CREATE, report it only if creation proceeds.
+  string invalid_enum_default_column = 16;
 }
 
 message AlterTableDrop {
