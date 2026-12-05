@@ -269,7 +269,7 @@ type publishedViewAuth struct {
 	namedTables     map[string]struct{} // explicit members on D, never A-only names
 	currentMembers  map[string]struct{} // A's explicit members
 	currentAll      bool
-	manifestChanged bool // ordinary binding only
+	manifestChanged bool
 	sourceRoles     map[int64][]int64
 	subscriber      *Session
 	subscriberRoles []int64
@@ -383,9 +383,7 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if err != nil {
 		return nil, err
 	}
-	if !a.manifestChanged {
-		a.pending = append(a.pending, root)
-	}
+	a.pending = append(a.pending, root)
 	return root, nil
 }
 
@@ -397,9 +395,15 @@ func publishedViewManifestMembers(tables string) map[string]struct{} {
 	return members
 }
 
-func (a *publishedViewAuth) publicOnBoth(name string) bool {
+func (a *publishedViewAuth) classifySource(name string) (named, stable bool) {
 	_, current := a.currentMembers[name]
-	return a.named(name) && (a.currentAll || current)
+	named = a.named(name)
+	return named, named == (a.currentAll || current)
+}
+
+func (a *publishedViewAuth) publicOnBoth(name string) bool {
+	named, stable := a.classifySource(name)
+	return named && stable
 }
 
 // Check only the relation bound by the ordinary resolver on D. Other
@@ -726,16 +730,53 @@ func checkPublishedViewSourceSelect(ctx context.Context, bh BackgroundExec, role
 // resolveDependency is called only after the caller's stored-definition AST,
 // lexical and recursion checks. It opens one fixed-source relation on D and
 // checks its identity and grants on A before handing any definition to binding.
-func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publishedViewAuthEdge, name string) (*plan.ObjectRef, *plan.TableDef, *publishedViewAuthEdge, bool, error) {
+func (a *publishedViewAuth) checkSourceParent(ctx context.Context, parent *publishedViewAuthEdge, name string) error {
 	s := a.source
 	if a.bh == nil || parent == nil || parent.auth != a || parent.object.kind != catalog.SystemViewRel ||
 		!publishedViewRelationName(name) || !s.dataTS.Equal(s.txn.SnapshotTS()) {
-		return nil, nil, nil, false, publishedViewDenied(ctx)
+		return publishedViewDenied(ctx)
 	}
-	if err := ctx.Err(); err != nil {
+	return ctx.Err()
+}
+
+// Stage a D candidate without inspecting its A row or its grants unless the
+// root already committed to the private path. Pending edges are in parent order.
+func (a *publishedViewAuth) stagePublicSource(ctx context.Context, parent *publishedViewAuthEdge, name string, ref *plan.ObjectRef, def *plan.TableDef) (*publishedViewAuthEdge, error) {
+	if err := a.checkSourceParent(ctx, parent, name); err != nil {
+		return nil, err
+	}
+	m := a.source.mapping
+	object, err := publishedViewObjectFromDefinition(ctx, m, name, def, true)
+	if err != nil {
+		return nil, err
+	}
+	if !a.publicOnBoth(name) || ref == nil || ref.PubInfo == nil || ref.Snapshot != nil ||
+		uint32(ref.PubInfo.TenantId) != m.publisher || ref.SubscriptionName != m.alias ||
+		ref.SchemaName != m.database || ref.ObjName != name || uint64(ref.Obj) != object.tableID {
+		return nil, publishedViewDenied(ctx)
+	}
+	if defines.IsTempTableName(strings.ToLower(name)) || object.kind == catalog.SystemExternalRel || object.kind == catalog.SystemSequenceRel {
+		return nil, plan2.ErrPublishedViewPublicOnly
+	}
+	if a.private {
+		return a.checkObject(ctx, parent, object)
+	}
+	edge := &publishedViewAuthEdge{auth: a, object: object, parent: parent}
+	a.pending = append(a.pending, edge)
+	return edge, nil
+}
+
+func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publishedViewAuthEdge, name string) (*plan.ObjectRef, *plan.TableDef, *publishedViewAuthEdge, bool, error) {
+	if err := a.checkSourceParent(ctx, parent, name); err != nil {
 		return nil, nil, nil, false, err
 	}
+	s := a.source
 	named := a.named(name)
+	if a.manifestChanged {
+		if _, stable := a.classifySource(name); named || !stable {
+			return nil, nil, nil, false, publishedViewDenied(ctx)
+		}
+	}
 	tempLikeName := defines.IsTempTableName(strings.ToLower(name))
 	if tempLikeName && (!named || a.private) {
 		return nil, nil, nil, false, publishedViewDenied(ctx)
@@ -744,6 +785,13 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		// Establish the source roles of all earlier named occurrences before
 		// opening the first private relation. Each edge follows its parent.
 		for _, edge := range a.pending {
+			if a.manifestChanged && edge.parent != nil {
+				matched, err := a.matchObject(ctx, edge.parent, edge.object)
+				if err != nil {
+					return nil, nil, nil, false, err
+				}
+				edge.owner = matched.owner
+			}
 			if err := a.authorizeSourceEdge(ctx, edge); err != nil {
 				return nil, nil, nil, false, err
 			}

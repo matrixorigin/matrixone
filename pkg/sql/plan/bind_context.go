@@ -171,6 +171,18 @@ func newCTEDeclarationContext(builder *QueryBuilder, ctx *BindContext) *BindCont
 	return declarationCtx
 }
 
+func newNonRecursiveCTEContext(builder *QueryBuilder, cte *CTERef, name string) *BindContext {
+	ctx := NewBindContext(builder, cte.declarationCtx)
+	ctx.cteName = name
+	ctx.snapshot = cte.snapshot
+	ctx.recordCteInBinding(name, CteBindState{cte: cte, cteBindType: CteBindTypeNonRecur, recScanNodeId: -1})
+	return ctx
+}
+
+func (bc *BindContext) nonRecursiveCTESelfReference(name string) bool {
+	return bc.bindingNonRecurCte() && name == bc.cteName
+}
+
 func (bc *BindContext) rootTag() int32 {
 	if bc.bindingRecurCte() && bc.sinkTag > 0 {
 		return bc.sinkTag

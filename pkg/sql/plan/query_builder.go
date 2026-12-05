@@ -4123,17 +4123,10 @@ func (builder *QueryBuilder) bindNoRecursiveCte(
 	s *tree.Select,
 	cteRef *CTERef,
 	table string) (nodeID int32, err error) {
-	subCtx := NewBindContext(builder, cteRef.declarationCtx)
-	subCtx.cteName = table
-	subCtx.snapshot = cteRef.snapshot
+	subCtx := newNonRecursiveCTEContext(builder, cteRef, table)
 	if targets := ctx.numericTableProjectionTypes[sqlcompat.ToLower(table)]; len(targets) > 0 {
 		subCtx.numericProjectionTypes = targets
 	}
-	subCtx.recordCteInBinding(table,
-		CteBindState{
-			cteBindType:   CteBindTypeNonRecur,
-			cte:           cteRef,
-			recScanNodeId: -1})
 	cteRef.isRecursive = false
 
 	oldSnapshot := builder.compCtx.GetSnapshot()
@@ -4527,13 +4520,8 @@ func (builder *QueryBuilder) bindCte(
 	table string,
 ) (nodeID int32, err error) {
 	viewCount := len(cteRef.declarationCtx.views)
-	var s *tree.Select
-	switch stmt := cteRef.ast.Stmt.(type) {
-	case *tree.Select:
-		s = getSelectTree(stmt)
-	case *tree.ParenSelect:
-		s = getSelectTree(stmt.Select)
-	default:
+	s := cteSelectBody(cteRef.ast)
+	if s == nil {
 		err = moerr.NewParseErrorf(builder.GetContext(), "unexpected statement: '%v'", tree.String(stmt, dialect.MYSQL))
 		return
 	}
@@ -4564,6 +4552,20 @@ func (builder *QueryBuilder) bindCte(
 	// resolution, so forward root-owned view dependencies explicitly.
 	ctx.recordViews(cteRef.declarationCtx.views[viewCount:])
 	return
+}
+
+// cteSelectBody matches the SELECT that bindCte hands to bindSelect. Unlike
+// parentheses encountered inside bindSelect, these wrappers are skipped before
+// any WITH is installed.
+func cteSelectBody(cte *tree.CTE) *tree.Select {
+	switch stmt := cte.Stmt.(type) {
+	case *tree.Select:
+		return getSelectTree(stmt)
+	case *tree.ParenSelect:
+		return getSelectTree(stmt.Select)
+	default:
+		return nil
+	}
 }
 
 func (builder *QueryBuilder) preprocessCte(stmt *tree.Select, ctx *BindContext) error {
@@ -9075,10 +9077,22 @@ func (builder *QueryBuilder) bindViewDefinition(ctx *BindContext, tableDef *Tabl
 
 	defaultDatabase := viewData.DefaultDatabase
 	if scope != nil {
+		if scope.depth == 1 && scope.access.ClassifySource != nil && viewData.SecurityType != "" && !strings.EqualFold(viewData.SecurityType, "DEFINER") {
+			return 0, publishedViewBindingUnsupported(builder.GetContext())
+		}
+		admission := publishedViewAdmission{builder: builder, defaultDatabase: defaultDatabase}
+		if scope.access.ClassifySource != nil {
+			// Check the whole definition before binding any edge, so JOIN
+			// order cannot decide whether ordinary binding is still possible.
+			admission.sourceDB = builder.publishedViews.requirements[scope.occurrence].Database
+		}
 		name := viewStmt.Name
 		if name == nil || string(name.Name()) != table ||
 			(name.ExplicitSchema && string(name.Schema()) != obj.SchemaName) ||
-			!publishedViewTableAllowed(name) || !publishedViewSelectAllowed(viewStmt.AsSource) {
+			!admission.tableAllowed(name) {
+			return 0, publishedViewBindingUnsupported(builder.GetContext())
+		}
+		if !admission.selectAllowed(viewStmt.AsSource) {
 			return 0, publishedViewBindingUnsupported(builder.GetContext())
 		}
 	} else if obj.PubInfo != nil {
@@ -9359,6 +9373,10 @@ func transparentDerivedCorrelationTargetsNearestAncestor(ctx *BindContext, corr 
 	return false
 }
 
+func isImplicitValueSource(schema, table string) bool {
+	return len(table) == 0 || len(schema) == 0 && table == "dual"
+}
+
 func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, tableInput *tableFunctionInput) (nodeID int32, err error) {
 	switch tbl := stmt.(type) {
 	case *tree.Select:
@@ -9387,7 +9405,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		schema := string(tbl.SchemaName)
 		table := string(tbl.ObjectName)
 		originTableName := table
-		if len(table) == 0 || len(schema) == 0 && table == "dual" { //special table name
+		if isImplicitValueSource(schema, table) {
 			//special dual cases.
 			//CORNER CASE 1:
 			//  create table `dual`(a int);
@@ -9419,7 +9437,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			break
 		}
 
-		if len(schema) == 0 && ctx.bindingNonRecurCte() && table == ctx.cteName {
+		if len(schema) == 0 && ctx.nonRecursiveCTESelfReference(table) {
 			return 0, moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
 		} else if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)

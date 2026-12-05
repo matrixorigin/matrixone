@@ -226,18 +226,37 @@ func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*
 }
 
 func publishedViewBindingAccess(auth *publishedViewAuth, edge *publishedViewAuthEdge) plan.PublishedViewBindingAccess {
+	access := publishedViewSourceBindingAccess(auth, edge)
 	if auth.manifestChanged {
-		return plan.PublishedViewBindingAccess{CheckPublicDependency: auth.checkPublicDependency}
+		if auth.currentAll || defines.IsTempTableName(strings.ToLower(edge.object.name)) {
+			access = plan.PublishedViewBindingAccess{}
+		}
+		access.CheckPublicDependency = auth.checkPublicDependency
 	}
-	return plan.PublishedViewBindingAccess{
+	return access
+}
+
+func publishedViewSourceBindingAccess(auth *publishedViewAuth, edge *publishedViewAuthEdge) plan.PublishedViewBindingAccess {
+	access := plan.PublishedViewBindingAccess{
 		Named: auth.named,
 		Resolve: func(ctx context.Context, name string) (*pb.ObjectRef, *pb.TableDef, plan.PublishedViewBindingAccess, bool, error) {
 			ref, def, child, named, err := auth.resolveDependency(ctx, edge, name)
 			var next plan.PublishedViewBindingAccess
 			if err == nil && child != nil && child.object.definition != "" {
-				next = publishedViewBindingAccess(auth, child)
+				next = publishedViewSourceBindingAccess(auth, child)
 			}
 			return ref, def, next, named, err
 		},
 	}
+	if auth.manifestChanged {
+		access.ClassifySource = auth.classifySource
+		access.StagePublicSource = func(ctx context.Context, name string, ref *pb.ObjectRef, def *pb.TableDef) (plan.PublishedViewBindingAccess, error) {
+			child, err := auth.stagePublicSource(ctx, edge, name, ref, def)
+			if err != nil || child.object.definition == "" {
+				return plan.PublishedViewBindingAccess{}, err
+			}
+			return publishedViewSourceBindingAccess(auth, child), nil
+		}
+	}
+	return access
 }

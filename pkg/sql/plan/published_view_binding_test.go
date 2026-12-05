@@ -382,7 +382,68 @@ func TestPublishedViewPredicateAdmission(t *testing.T) {
 			stmt, err := mysql.ParseOne(t.Context(), "select k from base where "+tc.predicate, 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			require.Equal(t, tc.allowed, publishedViewSelectAllowed(stmt.(*tree.Select)))
+			require.Equal(t, tc.allowed, (publishedViewAdmission{}).selectAllowed(stmt.(*tree.Select)))
+		})
+	}
+}
+
+func TestPublishedViewForeignDefaultAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql string
+		allowed   bool
+	}{
+		{"physical name", "select t.k from src.t cross join u", false},
+		{"qualified source", "select k from src.t", true},
+		{"dual is not physical", "select t.k from src.t cross join dual", true},
+		{"qualified dual is physical", "select t.k from src.t cross join other.dual", false},
+		{"preceding and enclosing CTEs", "with u as (select k from src.t), v as (select k from u) select k from (select k from v) d", true},
+		{"forward reference is physical", "with v as (select k from u), u as (select 1 as k) select k from v", false},
+		{"later local declaration masks outer name", "with u as (select 1 as k) select k from (with v as (select k from u), u as (select 2 as k) select k from v) d", false},
+		{"active mask survives a nested WITH", "with v as (select k from (with u as (select 1 as k) select k from u) d), u as (select 2 as k) select k from v", false},
+		{"enclosing mask precedes lookup in nested declaration context", "with q as (with u as (select 1 as k) select k from (with p as (select k from u) select k from p) d), u as (select 2 as k) select k from q", false},
+		{"same block name precedes enclosing mask", "with q as (select k from (with u as (select 1 as k), p as (select k from u) select k from p) d), u as (select 2 as k) select k from q", true},
+		{"body WITH replaces inherited declarations", "with q as (with u as (select 1 as k), p as (with z as (select 3 as k) select u.k from u cross join z) select k from p), u as (select 2 as k) select k from q", false},
+		{"derived WITH keeps parent declarations", "with u as (select 1 as k) select k from (with z as (select 3 as k) select u.k from u cross join z) d", true},
+		{"scalar WITH keeps parent declarations", "with u as (select 1 as k) select (with z as (select 3 as k) select u.k from u cross join z)", true},
+		{"unused declaration does not resolve a physical name", "with u as (select k from foreign_input) select k from src.t", true},
+		{"unused declaration does not resolve a qualified name", "with u as (select k from other.t) select k from src.t", true},
+		{"reachable declaration resolves qualified name", "with u as (select k from other.t) select k from u", false},
+		{"unused declaration still checks shape", "with u as (select max(k) from other.t) select k from src.t", false},
+		{"ON subquery resolves from the join context", "with u as (select k from src.t) select t.k from src.t join src.s on exists (with z as (select 1 as k) select u.k from z cross join u)", true},
+		{"duplicate declarations", "with u as (select 1 as k), u as (select 2 as k) select k from u", false},
+		{"nonrecursive self reference", "with u as (select k from u) select k from u", false},
+		{"inner CTE does not escape", "select t.k from (with u as (select 1 as k) select k from u) t cross join u", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(t.Context(), tc.sql, 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			admission := publishedViewAdmission{sourceDB: "src", defaultDatabase: "other"}
+			require.Equal(t, tc.allowed, admission.selectAllowed(stmt.(*tree.Select)))
+		})
+	}
+}
+
+func TestPublishedViewAdmissionParenSelectScope(t *testing.T) {
+	for _, tc := range []struct {
+		inner   string
+		allowed bool
+	}{
+		{"select k from u", true},
+		{"with z as (select 3 as k) select k from u", false},
+	} {
+		t.Run(tc.inner, func(t *testing.T) {
+			// Exercise bindSelect's same-block wrapper independently of the
+			// grammar, which attaches modifiers to WITH ... (SELECT ...).
+			outer, err := mysql.ParseOne(t.Context(), "with u as (select 1 as k) select k from u", 1)
+			require.NoError(t, err)
+			defer outer.Free()
+			inner, err := mysql.ParseOne(t.Context(), tc.inner, 1)
+			require.NoError(t, err)
+			defer inner.Free()
+			wrapped := &tree.Select{With: outer.(*tree.Select).With, Select: &tree.ParenSelect{Select: inner.(*tree.Select)}}
+			admission := publishedViewAdmission{sourceDB: "src", defaultDatabase: "other"}
+			require.Equal(t, tc.allowed, admission.selectAllowed(wrapped))
 		})
 	}
 }
@@ -408,7 +469,7 @@ func TestPublishedViewProjectionOptions(t *testing.T) {
 				require.Equal(t, tree.QuerySpecOptionAll, clause.Option)
 			}
 			clause.Option |= tc.bits
-			require.Equal(t, tc.allowed, publishedViewSelectAllowed(sel))
+			require.Equal(t, tc.allowed, (publishedViewAdmission{}).selectAllowed(sel))
 		})
 	}
 }

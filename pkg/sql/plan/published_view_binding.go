@@ -46,8 +46,12 @@ var ErrPublishedViewPublicOnly error = moerr.NewInternalErrorNoCtx("relation is 
 type PublishedViewBindingAccess struct {
 	Named   func(string) bool
 	Resolve func(context.Context, string) (*ObjectRef, *TableDef, PublishedViewBindingAccess, bool, error)
-	// Mutually exclusive with the private resolver. Checks the ordinary
-	// binder's resolved occurrences while the entry callback is active.
+	// On a changed manifest, ClassifySource reports the D membership and
+	// whether A agrees. StagePublicSource receives only same-source double
+	// public candidates; it never sees ordinary fallback's actual bindings.
+	ClassifySource    func(string) (named, stable bool)
+	StagePublicSource func(context.Context, string, *ObjectRef, *TableDef) (PublishedViewBindingAccess, error)
+	// Checks the ordinary fallback's actual bindings in the same callback.
 	CheckPublicDependency func(context.Context, PublishedViewBoundRelation) error
 	// Checks ordinary occurrences elsewhere in the statement for this alias
 	// on the same authorization snapshot. Called after binding, if needed.
@@ -210,30 +214,36 @@ func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subs
 		}
 		handled = true
 		if access.CheckPublicDependency != nil {
-			if access.Resolve != nil || access.Named != nil || access.CheckPublicSiblings == nil || builder.publishedViews.checkPublicDependency != nil {
+			if access.CheckPublicSiblings == nil || builder.publishedViews.checkPublicDependency != nil {
 				return publishedViewBindingUnsupported(builder.GetContext())
 			}
-			publicBinding = true
 			if builder.publishedViews.manifestChecks == nil {
 				builder.publishedViews.manifestChecks = make(map[string]func([]PublishedViewBoundRelation) error)
 			}
 			builder.publishedViews.manifestChecks[schema] = access.CheckPublicSiblings
+		}
+		if access.Resolve != nil {
+			if access.Named == nil || (access.ClassifySource == nil) != (access.StagePublicSource == nil) {
+				return publishedViewBindingUnsupported(builder.GetContext())
+			}
+			var definitionErr error
+			candidate, node, views, definitionErr = builder.draftPublishedView(ctx, schema, name, ref, def, mapping, access, root)
+			if root.requestedPrivate || root.failedSourceCheck {
+				return definitionErr
+			}
+		}
+		// A discarded draft is not evidence about ordinary binding. Check
+		// the actual dependencies, still on the entry's authorization snapshot.
+		if access.CheckPublicDependency != nil {
+			publicBinding = true
 			builder.publishedViews.checkPublicDependency = access.CheckPublicDependency
 			defer func() { builder.publishedViews.checkPublicDependency = nil }()
 			node, err = builder.bindView(ctx, def, nil, ref, schema, name)
 			return err
 		}
-		if access.Resolve == nil || access.Named == nil {
+		if access.Resolve == nil {
 			return publishedViewBindingUnsupported(builder.GetContext())
 		}
-		var definitionErr error
-		candidate, node, views, definitionErr = builder.draftPublishedView(ctx, schema, name, ref, def, mapping, access, root)
-		if root.requestedPrivate || root.failedSourceCheck {
-			return definitionErr
-		}
-		// A draft that did not request private access may still be outside
-		// the admitted SQL subset. Only the legacy, allowlisted resolver
-		// can finish that occurrence. This is not an entry check failure.
 		return nil
 	})
 	if err := builder.GetContext().Err(); err != nil {
@@ -315,10 +325,35 @@ func (builder *QueryBuilder) bindPublishedViewRelation(ctx *BindContext, schema,
 		return 0, err
 	}
 	named := scope.access.Named(name)
-	if !named {
-		scope.root.requestedPrivate = true
+	changed := scope.access.ClassifySource != nil
+	if changed {
+		var stable bool
+		named, stable = scope.access.ClassifySource(name)
+		if !stable {
+			// This name cannot bind in the source draft. Before any private
+			// request the ordinary binder still gets to bind its own target.
+			if scope.root.requestedPrivate {
+				return 0, publishedViewBindingUnsupported(builder.GetContext())
+			}
+			return 0, ErrPublishedViewPublicOnly
+		}
 	}
-	ref, def, childAccess, checkedNamed, err := scope.access.Resolve(builder.GetContext(), name)
+	var ref *ObjectRef
+	var def *TableDef
+	var childAccess PublishedViewBindingAccess
+	var err error
+	checkedNamed := named
+	if changed && named {
+		ref, def, err = builder.compCtx.Resolve(parent.Alias, name, nil)
+		if err == nil {
+			childAccess, err = scope.access.StagePublicSource(builder.GetContext(), name, ref, def)
+		}
+	} else {
+		if !named {
+			scope.root.requestedPrivate = true
+		}
+		ref, def, childAccess, checkedNamed, err = scope.access.Resolve(builder.GetContext(), name)
+	}
 	if err != nil {
 		scope.root.failedSourceCheck = !named || !errors.Is(err, ErrPublishedViewPublicOnly)
 		return 0, err
@@ -364,7 +399,65 @@ func publishedViewCaseInvariant(name string) bool {
 
 // Positive AST admission. Do not use the general expression visitor: some
 // nodes (including subqueries) do not implement its traversal contract.
-func publishedViewSelectAllowed(stmt *tree.Select) bool {
+type publishedViewAdmission struct {
+	builder *QueryBuilder
+	// Only changed-manifest drafts preflight physical references against the source.
+	sourceDB        string
+	defaultDatabase string
+	// A separate bind context preflights names without binding columns, opening
+	// sources or changing the real view context. Cache only by declaration ref.
+	ctx       *BindContext
+	checkedCT map[*CTERef]bool
+}
+
+func (a publishedViewAdmission) selectAllowed(stmt *tree.Select) bool {
+	// Keep the shape allowlist for all declarations, including unused ones.
+	if !a.walkSelect(stmt) {
+		return false
+	}
+	if a.sourceDB == "" {
+		return true
+	}
+	// Check source ownership only for physical names the binder reaches,
+	// whether qualified or not. Unused declarations never bind their inputs.
+	a.ctx = NewBindContext(nil, nil)
+	a.ctx.defaultDatabase = a.defaultDatabase
+	a.checkedCT = make(map[*CTERef]bool)
+	return a.walkSelect(stmt)
+}
+
+func (a publishedViewAdmission) childBlock() publishedViewAdmission {
+	if a.ctx != nil {
+		a.ctx = NewBindContext(nil, a.ctx)
+	}
+	return a
+}
+
+func (a publishedViewAdmission) physicalSourceAllowed(schema, name string) bool {
+	if schema != "" {
+		return schema == a.sourceDB
+	}
+	if a.ctx.nonRecursiveCTESelfReference(name) {
+		return false
+	}
+	ref := a.ctx.findCTE(name)
+	if ref == nil {
+		return a.ctx.defaultDatabase == a.sourceDB
+	}
+	if a.ctx.cteInBinding(name) {
+		return false
+	}
+	if allowed, ok := a.checkedCT[ref]; ok {
+		return allowed
+	}
+	a.checkedCT[ref] = false // In progress; do not follow a cycle.
+	a.ctx = newNonRecursiveCTEContext(nil, ref, name)
+	allowed := a.walkSelect(cteSelectBody(ref.ast))
+	a.checkedCT[ref] = allowed
+	return allowed
+}
+
+func (a publishedViewAdmission) walkSelect(stmt *tree.Select) bool {
 	if stmt == nil || stmt.IsPerform || stmt.Ep != nil || stmt.HasLockingRead || stmt.SelectLockInfo != nil || stmt.RewriteOption != nil ||
 		stmt.HasExecutionEffectCall || stmt.TimeWindow != nil || stmt.RankOption != nil || len(stmt.OrderBy) != 0 || stmt.Limit != nil {
 		return false
@@ -373,31 +466,39 @@ func publishedViewSelectAllowed(stmt *tree.Select) bool {
 		if stmt.With.IsRecursive {
 			return false
 		}
-		for _, cte := range stmt.With.CTEs {
-			switch s := cte.Stmt.(type) {
-			case *tree.Select:
-				if !publishedViewSelectAllowed(s) {
-					return false
-				}
-			case *tree.ParenSelect:
-				if !publishedViewSelectAllowed(s.Select) {
-					return false
-				}
-			default:
+		if a.ctx != nil {
+			if err := a.builder.preprocessCte(stmt, a.ctx); err != nil {
 				return false
+			}
+		} else {
+			for _, cte := range stmt.With.CTEs {
+				switch s := cte.Stmt.(type) {
+				case *tree.Select:
+					if !a.walkSelect(s) {
+						return false
+					}
+				case *tree.ParenSelect:
+					if !a.walkSelect(s.Select) {
+						return false
+					}
+				default:
+					return false
+				}
 			}
 		}
 	}
 	switch s := stmt.Select.(type) {
 	case *tree.ParenSelect:
-		return publishedViewSelectAllowed(s.Select)
+		// bindSelect strips these parentheses in the same context. Any
+		// inner WITH replaces the current table, rather than pushing a layer.
+		return a.walkSelect(s.Select)
 	case *tree.SelectClause:
 		if s.GroupBy != nil || s.Having != nil || s.Option&^tree.QuerySpecOptionAll != 0 || s.InternalIndexBackfillSourceID != 0 {
 			return false
 		}
 		if s.From != nil {
 			for _, from := range s.From.Tables {
-				if !publishedViewTableAllowed(from) {
+				if !a.tableAllowed(from) {
 					return false
 				}
 			}
@@ -406,41 +507,48 @@ func publishedViewSelectAllowed(stmt *tree.Select) bool {
 			if _, star := e.Expr.(tree.UnqualifiedStar); star {
 				continue
 			}
-			if !publishedViewExprAllowed(e.Expr) {
+			if !a.exprAllowed(e.Expr) {
 				return false
 			}
 		}
-		return s.Where == nil || publishedViewExprAllowed(s.Where.Expr)
+		return s.Where == nil || a.exprAllowed(s.Where.Expr)
 	}
 	return false
 }
 
-func publishedViewTableAllowed(from tree.TableExpr) bool {
+func (a publishedViewAdmission) tableAllowed(from tree.TableExpr) bool {
 	switch t := from.(type) {
 	case *tree.TableName:
+		schema, name := string(t.SchemaName), string(t.ObjectName)
 		return t.AtTsExpr == nil && t.IcebergRef == nil && !t.ExplicitCatalog &&
-			publishedViewCaseInvariant(string(t.SchemaName)) && publishedViewCaseInvariant(string(t.ObjectName))
+			publishedViewCaseInvariant(schema) && publishedViewCaseInvariant(name) &&
+			(a.ctx == nil || isImplicitValueSource(schema, name) || a.physicalSourceAllowed(schema, name))
 	case *tree.AliasedTableExpr:
-		return len(t.IndexHints) == 0 && publishedViewCaseInvariant(string(t.As.Alias)) && publishedViewTableAllowed(t.Expr)
+		return len(t.IndexHints) == 0 && publishedViewCaseInvariant(string(t.As.Alias)) && a.tableAllowed(t.Expr)
 	case *tree.ParenTableExpr:
-		return publishedViewTableAllowed(t.Expr)
+		return a.tableAllowed(t.Expr)
 	case *tree.Select:
-		return publishedViewSelectAllowed(t)
+		return a.childBlock().walkSelect(t)
 	case *tree.JoinTableExpr:
-		if !publishedViewTableAllowed(t.Left) || (t.Right != nil && !publishedViewTableAllowed(t.Right)) {
+		if t.Right == nil {
+			return a.tableAllowed(t.Left)
+		}
+		// buildJoinTable gives each operand its own context; ON is bound
+		// in the original context, not in either operand's context.
+		if !a.childBlock().tableAllowed(t.Left) || !a.childBlock().tableAllowed(t.Right) {
 			return false
 		}
 		switch c := t.Cond.(type) {
 		case nil, *tree.NaturalJoinCond, *tree.UsingJoinCond:
 			return true
 		case *tree.OnJoinCond:
-			return publishedViewExprAllowed(c.Expr)
+			return a.exprAllowed(c.Expr)
 		}
 	}
 	return false
 }
 
-func publishedViewExprAllowed(expr tree.Expr) bool {
+func (a publishedViewAdmission) exprAllowed(expr tree.Expr) bool {
 	switch e := expr.(type) {
 	case *tree.UnresolvedName:
 		for i := 1; i < e.NumParts; i++ {
@@ -452,49 +560,49 @@ func publishedViewExprAllowed(expr tree.Expr) bool {
 	case *tree.NumVal, *tree.StrVal:
 		return true
 	case *tree.ParenExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.NotExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsNullExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsNotNullExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsTrueExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsNotTrueExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsFalseExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsNotFalseExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsUnknownExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.IsNotUnknownExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.RangeCond:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.From) && publishedViewExprAllowed(e.To)
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.From) && a.exprAllowed(e.To)
 	case *tree.AndExpr:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.Right)
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.Right)
 	case *tree.OrExpr:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.Right)
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.Right)
 	case *tree.XorExpr:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.Right)
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.Right)
 	case *tree.BinaryExpr:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.Right)
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.Right)
 	case *tree.UnaryExpr:
-		return publishedViewExprAllowed(e.Expr)
+		return a.exprAllowed(e.Expr)
 	case *tree.ComparisonExpr:
-		return publishedViewExprAllowed(e.Left) && publishedViewExprAllowed(e.Right) && (e.Escape == nil || publishedViewExprAllowed(e.Escape))
+		return a.exprAllowed(e.Left) && a.exprAllowed(e.Right) && (e.Escape == nil || a.exprAllowed(e.Escape))
 	case *tree.Tuple:
 		for _, value := range e.Exprs {
-			if !publishedViewExprAllowed(value) {
+			if !a.exprAllowed(value) {
 				return false
 			}
 		}
 		return true
 	case *tree.Subquery:
 		s, ok := e.Select.(*tree.ParenSelect)
-		return ok && publishedViewSelectAllowed(s.Select)
+		return ok && a.childBlock().walkSelect(s.Select)
 	}
 	return false
 }
