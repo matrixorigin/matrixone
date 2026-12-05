@@ -165,7 +165,7 @@ func (a *arena) column(c Column) C.sirius_column {
 func (d *engine) prepare(ctx context.Context, req Request) (result queryDriver, resultErr error) {
 	if !req.Deadline.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadlineCause(ctx, req.Deadline, moerr.NewInternalErrorNoCtx("Sirius preparation deadline exceeded"))
+		ctx, cancel = context.WithDeadlineCause(ctx, req.Deadline, moerr.CauseSiriusPreparationDeadline)
 		defer cancel()
 	}
 	var q *nativeQuery

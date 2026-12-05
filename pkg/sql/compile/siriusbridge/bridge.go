@@ -310,7 +310,7 @@ func effectiveDeadline(ctx context.Context, requested, now time.Time) time.Time 
 
 func (r *Runtime) cleanupPreparation(ctx context.Context, q *Query) error {
 	cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), r.cleanupTimeout,
-		moerr.NewInternalErrorNoCtx("timed out cleaning up Sirius preparation"))
+		moerr.CauseSiriusPreparationCleanup)
 	defer cancel()
 	return q.Close(cleanupCtx)
 }
@@ -380,7 +380,7 @@ func (r *Runtime) Prepare(ctx context.Context, req Request) (*Query, error) {
 	r.mu.Unlock()
 
 	req.Deadline = effectiveDeadline(ctx, req.Deadline, time.Now())
-	ctx, cancelDeadline := context.WithDeadlineCause(ctx, req.Deadline, moerr.NewInternalErrorNoCtx("Sirius query deadline exceeded"))
+	ctx, cancelDeadline := context.WithDeadlineCause(ctx, req.Deadline, moerr.CauseSiriusQueryDeadline)
 	defer cancelDeadline()
 	if err := ctx.Err(); err != nil {
 		return nil, r.finishPreNative(err)
@@ -551,7 +551,7 @@ type Query struct {
 // Run holds ownership across every native call, producer and borrowed result.
 // Cancellation deliberately does not share the native data-path lock.
 func (q *Query) Run(ctx context.Context, fill func(Result) error) (err error) {
-	ctx, cancelDeadline := context.WithDeadlineCause(ctx, q.deadline, moerr.NewInternalErrorNoCtx("Sirius query deadline exceeded"))
+	ctx, cancelDeadline := context.WithDeadlineCause(ctx, q.deadline, moerr.CauseSiriusQueryDeadline)
 	defer cancelDeadline()
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, context.Cause(ctx))
