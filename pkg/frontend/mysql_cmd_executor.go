@@ -3536,8 +3536,7 @@ func parseSql(execCtx *ExecCtx, p *mysql.MySQLParser) (stmts []tree.Statement, e
 	)
 }
 
-func sessionSQLMode(ses FeSession) string {
-	v, err := ses.GetSessionSysVar("sql_mode")
+func sqlModeValue(v interface{}, err error) string {
 	if err != nil {
 		return ""
 	}
@@ -3548,16 +3547,27 @@ func sessionSQLMode(ses FeSession) string {
 	return mode
 }
 
+func sessionSQLMode(ses FeSession) string {
+	return sqlModeValue(ses.GetSessionSysVar("sql_mode"))
+}
+
 func sessionSQLModeForParser(ses FeSession) string {
 	mode := sessionSQLMode(ses)
 	return mysql.SessionSQLModeForParser(mode)
 }
 
+func activeProcedureScope(ses FeSession) *procedureExecutionScope {
+	if back, ok := ses.(*backSession); ok {
+		return back.procedure
+	}
+	return nil
+}
+
 // A prepared statement belongs to the client, but a user-origin procedure
 // prepares and executes it using the mode saved with the active routine.
 func effectivePreparedSQLMode(owner FeSession, executionSes FeSession) string {
-	if back, ok := executionSes.(*backSession); ok && back.procedure != nil {
-		return mysql.SessionSQLModeForParser(back.procedure.sqlMode)
+	if scope := activeProcedureScope(executionSes); scope != nil {
+		return mysql.SessionSQLModeForParser(scope.sqlMode)
 	}
 	return sessionSQLModeForParser(owner)
 }

@@ -732,7 +732,13 @@ func initExecuteStmtParamWithResolverInSession(
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
-	sqlMode := effectivePreparedSQLMode(owner, executionSes)
+	var mode string
+	if scope := activeProcedureScope(executionSes); scope != nil {
+		mode = scope.sqlMode
+	} else {
+		mode = sqlModeValue(owner.GetSessionSysVar("sql_mode"))
+	}
+	sqlMode := mysql.SessionSQLModeForParser(mode)
 	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
