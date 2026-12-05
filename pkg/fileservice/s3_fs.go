@@ -67,6 +67,9 @@ type S3FS struct {
 	transports   *httpTransports
 
 	parallelMode ParallelMode
+
+	// ghosts holds the objects being deleted, whose reads go to object storage.
+	ghosts deleteGhosts
 }
 
 // key mapping scheme:
@@ -531,6 +534,9 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	if err != nil {
 		return err
 	}
+	if s.ghosts.exist(cleanObjectPath(path.File)) {
+		return nil
+	}
 	// An index object is filled only into the index-file cache.
 	if s.diskCache == nil || s.indexObject(GetFileServicePolicy(ctx)) && !s.indexObjectFillable(GetFileServicePolicy(ctx)) {
 		return nil
@@ -994,9 +1000,39 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			closeStreams(vector)
 		}
 	}()
-	err = s.readEntries(ctx, vector)
+	path, pathErr := parseFilePathAtService(vector.FilePath, s.name)
+	var key string
+	if pathErr == nil {
+		key = cleanObjectPath(path.File)
+		if s.ghosts.exist(key) {
+			err = s.readUncached(ctx, vector)
+			returned = true
+			return err
+		}
+	}
+	err = s.readEntries(ctx, vector, key, pathErr)
 	returned = true
 	return err
+}
+
+// readUncached reads the entries of vector from object storage alone, for an object being
+// deleted: it reads no cache, joins and starts no fill, and caches nothing.
+func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(vector.Entries) == 0 {
+		return moerr.NewEmptyVectorNoCtx()
+	}
+	policy, caches, tier := vector.Policy, vector.Caches, vector.indexTier
+	vector.Policy = (policy | SkipAllCache) &^ IndexFileObject
+	vector.Caches = nil
+	vector.indexTier = false
+	defer func() {
+		vector.Policy, vector.Caches, vector.indexTier = policy, caches, tier
+	}()
+	vector.resetCacheAdmission()
+	return s.readStorage(ctx, vector, true, false, false)
 }
 
 // streamEntries returns the entries of vector not done that stream.
@@ -1039,8 +1075,9 @@ func closeStreams(vector *IOVector) {
 	}
 }
 
-// readEntries reads the entries of vector for Read.
-func (s *S3FS) readEntries(ctx context.Context, vector *IOVector) (err error) {
+// readEntries reads the entries of vector, of the object of key, for Read; pathErr is the
+// error parsing its path.
+func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pathErr error) (err error) {
 	vector.indexTier = s.indexObject(vector.Policy)
 	// The disk cache's eviction of whole objects says nothing of an object the index-file
 	// cache keeps.
@@ -1100,8 +1137,8 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector) (err error) {
 		return moerr.NewEmptyVectorNoCtx()
 	}
 	vector.resetCacheAdmission()
-	if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
-		return err
+	if pathErr != nil {
+		return pathErr
 	}
 
 	// Run queued IOVectorCache updates only after read work succeeds. Deferring
@@ -1145,6 +1182,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector) (err error) {
 	forceMinimalRangeRead := false
 	forcePerEntryRangeRead := false
 	rereadDiskCache := false
+	counted := false
 read_memory_cache:
 	if s.memCache != nil {
 
@@ -1158,6 +1196,18 @@ read_memory_cache:
 		}
 		if vector.allDone() {
 			return finishCacheUpdates()
+		}
+
+		// A read that may cache its bytes in memory is counted until it returns, so a delete
+		// of its object completes after it; one begun while the object is being deleted
+		// reads object storage.
+		if !counted {
+			counted = true
+			sh, parity := s.ghosts.enter(key)
+			defer sh.leave(parity)
+			if s.ghosts.exist(key) {
+				return s.readUncached(ctx, vector)
+			}
 		}
 
 		cacheUpdates = append(cacheUpdates, func(ctx context.Context, leading *ioGeneration) {
@@ -1697,8 +1747,12 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	if len(vector.Entries) == 0 {
 		return moerr.NewEmptyVectorNoCtx()
 	}
-	if _, err := parseFilePathAtService(vector.FilePath, s.name); err != nil {
+	path, err := parseFilePathAtService(vector.FilePath, s.name)
+	if err != nil {
 		return err
+	}
+	if s.ghosts.exist(cleanObjectPath(path.File)) {
+		return nil
 	}
 
 	for _, cache := range vector.Caches {
@@ -2374,7 +2428,9 @@ func (r *fullObjectDiskCacheReader) fillVector(
 
 // Delete deletes the objects of filePaths. It stops their prefetch fills before its
 // request, so it never waits for room they hold, makes their cached bytes unreadable,
-// and has the publishers remove their cached files without waiting for them.
+// and has the publishers remove their cached files without waiting for them. Until it
+// completes, reads of the objects go to object storage and their cache publications are
+// dropped; it completes once the reads that began before it end.
 func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -2393,6 +2449,14 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 		files = append(files, path.File)
 	}
+	for _, file := range files {
+		s.beginDelete(file)
+	}
+	defer func() {
+		for i, file := range files {
+			s.ghosts.afterReads(cleanObjectPath(file), func() { s.endDelete(filePaths[i], file) })
+		}
+	}()
 	if s.diskCache != nil {
 		for _, file := range files {
 			s.diskCache.dropFills(file)
@@ -2422,6 +2486,43 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		}(),
 		s.deleteIndexObjects(ctx, filePaths),
 	)
+}
+
+// beginDelete adds the object at file as being deleted: its reads go to object storage,
+// and the publications of its cache files begun until endDelete are dropped.
+func (s *S3FS) beginDelete(file string) {
+	if s.diskCache != nil {
+		s.diskCache.pub.beginDelete(s.diskCache.objectKey(file))
+	}
+	if dir, ok := s.indexObjectDir(file); ok {
+		s.indexFileCache.disk.pub.beginDelete(dir)
+	}
+	s.ghosts.add(cleanObjectPath(file))
+}
+
+// endDelete completes a delete of the object at file, filePath, once the reads that began
+// before it ended: it clears the memory cache of what they cached, then ends beginDelete.
+func (s *S3FS) endDelete(filePath, file string) {
+	if s.memCache != nil {
+		_ = s.memCache.DeletePaths(context.Background(), []string{filePath})
+	}
+	s.ghosts.remove(cleanObjectPath(file))
+	if s.diskCache != nil {
+		s.diskCache.pub.endDelete(s.diskCache.objectKey(file))
+	}
+	if dir, ok := s.indexObjectDir(file); ok {
+		s.indexFileCache.disk.pub.endDelete(dir)
+	}
+}
+
+// indexObjectDir returns the entry directory of the object at file in the index-file
+// cache, when it keeps objects.
+func (s *S3FS) indexObjectDir(file string) (string, bool) {
+	if !s.cachesIndexObjects() {
+		return "", false
+	}
+	dir, err := s.indexFileCache.disk.pathForDir(IndexObjectEntry(file))
+	return dir, err == nil
 }
 
 var _ ETLFileService = new(S3FS)

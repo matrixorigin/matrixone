@@ -330,10 +330,11 @@ func sameFileAt(info fs.FileInfo, path string) bool {
 
 // reindexRead reports whether the cache file at diskPath that a read opened and the cache
 // does not hold may be read, and has the publisher index it while it is still that file.
-// As in loadFile, a file of an object deleted while the cache loads is neither read nor
-// indexed: the delete may have missed it.
+// Only a file the cache has not loaded yet is: once the cache loads its files, a file it
+// does not hold was evicted or deleted. As in loadFile, a file of an object deleted while
+// the cache loads is neither read nor indexed: the delete may have missed it.
 func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string, file *os.File) (bool, error) {
-	if d.loadDeletes.has(objectPath) {
+	if !d.loadDeletes.isLoading() || d.loadDeletes.has(objectPath) {
 		return false, nil
 	}
 	LogEvent(ctx, str_disk_cache_file_stat_begin)
@@ -343,7 +344,13 @@ func (d *DiskCache) reindexRead(ctx context.Context, diskPath, objectPath string
 		return false, err
 	}
 	d.pub.queue(objectPath, queuedJob{"reindex", diskPath}, func() error {
-		if !d.cache.Contains(diskPath) && !d.loadDeletes.has(objectPath) && sameFileAt(stat, diskPath) {
+		// As in indexLoadedFile, a delete of the object waits for the indexing, or the
+		// indexing sees the delete.
+		stripe := d.loadDeletes.stripe(objectPath)
+		stripe.RLock()
+		defer stripe.RUnlock()
+		if !d.cache.Contains(diskPath) && d.loadDeletes.isLoading() && !d.loadDeletes.has(objectPath) &&
+			sameFileAt(stat, diskPath) {
 			d.cache.Set(context.Background(), diskPath, struct{}{}, fileSize(stat))
 		}
 		return nil
@@ -2217,11 +2224,22 @@ func (o *loadDeletes) has(diskPath string) bool {
 	return ok
 }
 
-// setLoading sets whether the cache loads its files.
+// setLoading sets whether the cache loads its files; the deletes noted while it loaded are
+// forgotten when it ends.
 func (o *loadDeletes) setLoading(loading bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.loading = loading
+	if !loading {
+		o.deletes = nil
+	}
+}
+
+// isLoading reports whether the cache loads its files.
+func (o *loadDeletes) isLoading() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.loading
 }
 
 // diskCacheMissingPathsMax is the most paths noted missing; past it they are forgotten.

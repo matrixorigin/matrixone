@@ -132,7 +132,10 @@ type publisher struct {
 		// fences holds, by object, the fences of the publications begun and not yet
 		// released.
 		fences map[string]map[*fence]struct{}
-		seq    uint64
+		// deleting counts, by object, the deletes of the object not yet complete; a fence
+		// begun for the object meanwhile starts tripped.
+		deleting map[string]int
+		seq      uint64
 	}
 }
 
@@ -186,6 +189,7 @@ func (p *publisher) init(d *DiskCache) {
 	p.mu.waiting = make(map[queuedJob]*publication)
 	p.mu.inJobs = make(map[string][]uint64)
 	p.mu.fences = make(map[string]map[*fence]struct{})
+	p.mu.deleting = make(map[string]int)
 	p.mu.finished = make(chan struct{})
 	p.taking = make(chan struct{}, 1)
 	p.taking <- struct{}{}
@@ -452,6 +456,9 @@ func (p *publisher) fence(object string) *fence {
 
 func (p *publisher) fenceLocked(object string) *fence {
 	f := new(fence)
+	if p.mu.deleting[object] > 0 {
+		f.tripped.Store(true)
+	}
 	if p.mu.fences[object] == nil {
 		p.mu.fences[object] = make(map[*fence]struct{})
 	}
@@ -474,6 +481,31 @@ func (p *publisher) trip(object string) {
 	defer p.mu.Unlock()
 	for f := range p.mu.fences[object] {
 		f.tripped.Store(true)
+	}
+}
+
+// beginDelete trips the fences of object and has the fences begun for it start tripped
+// until endDelete.
+func (p *publisher) beginDelete(object string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.mu.deleting == nil {
+		p.mu.deleting = make(map[string]int)
+	}
+	p.mu.deleting[object]++
+	for f := range p.mu.fences[object] {
+		f.tripped.Store(true)
+	}
+}
+
+// endDelete ends one beginDelete of object.
+func (p *publisher) endDelete(object string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n := p.mu.deleting[object]; n > 1 {
+		p.mu.deleting[object] = n - 1
+	} else {
+		delete(p.mu.deleting, object)
 	}
 }
 

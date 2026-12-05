@@ -94,9 +94,16 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 			v.ReleaseReadResultOnError()
 		}
 	}()
-	if _, err = parseFilePathAtService(v.FilePath, s.name); err != nil {
+	path, err := parseFilePathAtService(v.FilePath, s.name)
+	if err != nil {
 		return err
 	}
+	key := cleanObjectPath(path.File)
+	sh, parity := s.ghosts.enter(key)
+	defer sh.leave(parity)
+	// A decode begun while its object is being deleted caches nothing; one begun before
+	// holds the delete's completion until it ends.
+	deleting := s.ghosts.exist(key)
 	v.resetCacheAdmission()
 	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
@@ -117,7 +124,7 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err = decodeEntryBytes(ctx, v, data, s); err != nil {
 		return err
 	}
-	if s.memCache != nil {
+	if s.memCache != nil && !deleting && !s.ghosts.exist(key) {
 		err = s.memCache.Update(ctx, v, false)
 	}
 	return err

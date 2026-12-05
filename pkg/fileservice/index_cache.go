@@ -785,15 +785,26 @@ type loadedDir struct {
 // entry published or opened meanwhile, in their order of last use, skipping those removed
 // meanwhile.
 func (d *DiskCache) indexLoadedDirs(ctx context.Context, dirs []loadedDir) {
-	lru := d.cache
 	slices.SortFunc(dirs, func(a, b loadedDir) int { return b.lastUse.Compare(a.lastUse) })
 	runHook(d.hooks.beforeIndexLoadedDirs)
 	for _, e := range dirs {
-		if size, err := cacheDirSize(e.path); err == nil {
-			lru.SetOldest(ctx, e.path, struct{}{}, size)
-		} else if !os.IsNotExist(err) {
-			lru.SetOldest(ctx, e.path, struct{}{}, e.size)
-		}
+		d.indexLoadedDir(ctx, e)
+	}
+}
+
+// indexLoadedDir indexes the entry directory e found at startup, unless its entry was
+// deleted while the cache loads.
+func (d *DiskCache) indexLoadedDir(ctx context.Context, e loadedDir) {
+	stripe := d.loadDeletes.stripe(e.path)
+	stripe.RLock()
+	defer stripe.RUnlock()
+	if d.loadDeletes.has(e.path) {
+		return
+	}
+	if size, err := cacheDirSize(e.path); err == nil {
+		d.cache.SetOldest(ctx, e.path, struct{}{}, size)
+	} else if !os.IsNotExist(err) {
+		d.cache.SetOldest(ctx, e.path, struct{}{}, e.size)
 	}
 }
 

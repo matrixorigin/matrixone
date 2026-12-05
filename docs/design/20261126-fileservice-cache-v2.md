@@ -298,10 +298,35 @@ snapshots, `load_file` and datalinks, legacy column replay.
 
 ### Deletes, eviction and close (decision)
 
-- **A cached object is immutable.** A path is written once, and written again only after
-  it is deleted with nothing reading it in between; the caches keep no version of an
-  object, and a read that overlaps a write or delete of its own path has no defined result,
-  as on main (see "Paths written again").
+- **A delete makes the caches miss the object until it completes (decision, 2026-12-05).**
+  A delete marks its objects in this process before its object-storage request, returns
+  after making their cached bytes unreadable, and completes after its counted reads have
+  returned; with none in progress, it completes before it returns. While an object is
+  marked:
+  - a `Read` that checks it obtains its bytes from object storage alone, without reading
+    or filling a cache (caller, memory, disk, index-file or remote) and without joining or
+    starting a fill;
+  - `ReadCache` and the direct memory lookup report a miss;
+  - `DecodeFromBytes` that checks it decodes the caller's bytes without caching them;
+  - a prefetch does nothing;
+  - every publication begun meanwhile (a fill, a prefetch, a write's cache file, an
+    index-file `Put`) starts with its fence tripped, so it is not published.
+
+  A read that may cache bytes in memory counts itself in its object's shard and checks the
+  mark again, and counts out when it returns: a `Read` once it misses the memory cache, a
+  `DecodeFromBytes` from its start. A `Read` the memory cache serves whole, and
+  `ReadCache`, cache nothing in the caches of this file service, and are not counted. A
+  stream a read returns is not counted afterwards; the cache files its reads publish are
+  publications, covered above. At
+  completion the delete clears the memory cache of the object again and unmarks it; the
+  memory, disk and index-file caches of this process then hold no entry of the object's
+  earlier bytes that they can serve, though physical removal of its files may finish later,
+  and a later response of another process's remote cache may bring the earlier bytes back
+  (see "Deletes by another process are not seen"). The caches
+  keep no version of an object; a path written again with different bytes is read with
+  them once its delete completes (see "Paths written again"). The stated limits for a read
+  that checked before the mark, other processes, a restart, caller-supplied caches and
+  caches above the file service still apply (see "Decisions and known limits").
 - A delete stops every fill a prefetch made of the object before its object-storage
   request, so it never waits for room held by fills it stops. Before it returns, it stops
   the fills reads made and makes the object's cached bytes unreadable (memory cache,
@@ -309,7 +334,24 @@ snapshots, `load_file` and datalinks, legacy column replay.
   waiting for the removals; it may wait for room to queue them, until its context ends.
   A delete whose context ends still has them removed, by the sweep when the queue is
   full.
-- Removing the files is cleanup: the bytes are unreadable before it runs.
+- Removing the files is cleanup: the bytes are unreadable before it runs, so a delete's
+  completion does not wait for it.
+- **One object path.** The objects being deleted, the memory and remote cache keys and the
+  memory cache's deletes use the cleaned path at the service, as object storage and the
+  disk cache do, so every spelling of a path within the service (`a/./b`, `a//b`, `/a/b`)
+  names one object. A path whose `..` leaves the service's key prefix may reach in object
+  storage an object another spelling also reaches, under another cache key: with key
+  prefix `base`, `dir/object` and `../base/dir/object` name one object in object storage
+  and two in the caches. MatrixOne builds no such path.
+- **A range file is read only while the cache indexes it.** A range file the cache does
+  not index is read, and indexed, only while the cache loads its files at startup; after
+  that, such a file was evicted or deleted, and its read is a miss. The objects deleted
+  while the cache loads are kept until the load ends, and a delete waits for the indexing
+  of a file of its object under way, so the load indexes no file of one, nor
+  any index-file entry directory of one; they are forgotten when it ends. An index-file
+  entry directory the cache does not index is opened, and indexed, at any time, so
+  instances sharing a directory find each other's entries; an entry being deleted is
+  stale until it is removed, and is not opened.
 - **A delete drops the publications begun before it (decision, 2026-12-04).** A write
   fences its object from before its upload until it returns, and every publication fences
   its object from its begin until it is released: fills, prefetches, writes and
@@ -355,6 +397,22 @@ on its own streams: it has at most one.
 - **Make every fill file-backed.** Rejected: memory prefetch objects are required.
 - **A shared server or pool per process.** Rejected: one file service's work must not
   starve another's.
+- **Deletes ordered against every read and publication (reviewed 2026-12-04).** Deletion
+  generations snapshotted by every read and checked at each publication, with a
+  conditional insert in s3fifo; or a registry entry and lock per read. Rejected for their
+  cost on every read and insert, the s3fifo change, and a lock held across cache
+  callbacks.
+- **A ghost list bounded by time and size, with a persistent delete journal (reviewed
+  2026-12-05).** Rejected: protection could end before a delete returned, and the journal
+  needed its own recovery protocol.
+- **Checks in every cache tier.** Rejected: the service's entries (`Read`, `ReadCache`,
+  `DecodeFromBytes`, the prefetches, and the direct memory lookup `TryReadMemoryCache`)
+  check whether the object is marked; the counted reads and the completion's clear cover
+  what reads add to the memory cache, and the publication fences cover disk and
+  index-file publications. Code outside the file service reaches the caches only through these; a new
+  direct access must check the mark too.
+- **A caller-set flag for whether a read may join others.** Rejected: whether a read may
+  join depends on the file service's deletes, which callers do not see.
 
 ## Compatibility and operations
 
@@ -442,18 +500,76 @@ on its own streams: it has at most one.
   has the same limit.
 - **Ignored settings** (`disk-download-max-extra-wait`,
   `disk-prefetch-object-split-downloads`) are logged once per file service.
-- **A read racing a delete** may return "not found" or the deleted bytes, as on main.
-- **Paths written again** (audited on main, 2026-11-30; UDF rechecked after #29152).
-  Table data, tombstones and metadata are written under new names and deleted by GC.
-  objectio `Sync` deletes and writes again an object a rolled-back flush left behind,
-  which no read has seen. Python UDF artifacts and their admission slots are named by
-  their content and written once, never replaced; the older UDF import, which deleted and
-  wrote its file again, has no caller. The snapshot-upgrade decision file is replaced while readers are
-  stopped. The SQL diff output and `LocalFS` `Replace`/`Mutator` change files that are not
-  cached data. External files (stage, external tables, Iceberg) are assumed immutable.
-- **Deletes by another process are not seen.** An object deleted by another CN or
-  process, or while this one was down, stays readable from this file service's caches
-  until they evict it; the remote cache's deletes do nothing. Main has the same limit.
+- **A read that checks its object before it is marked** follows the work it performs, as
+  on main: it may return the earlier bytes, from a cache or object storage, later bytes,
+  "not found" or another error. At completion, this service has cleared the earlier bytes
+  that such a read added to the caches it owns; caller-supplied caches and results already
+  returned are not cleared, and a later remote-cache response can bring the earlier bytes
+  back.
+- **A delete completes after the reads in progress (decision, 2026-12-05).** A read that
+  may cache bytes in memory (a `Read` that missed the memory cache, a `DecodeFromBytes`)
+  counts itself in its object's shard (a shard holds many objects) before it checks the
+  mark again, and out when it returns. When `Delete` has cleared the caches it starts a
+  wait in each shard of its objects by switching the shard's epoch, and completes once the
+  reads counted before that switch have returned; a read that counts itself in after the
+  switch saw the mark, and does not extend the wait. A shard runs one wait at a time, so a
+  delete may also wait for reads counted before the switch of the wait after an earlier
+  delete's, which ends when those reads return. Without this, a read that checks before a delete begins could cache the
+  earlier bytes after the delete's clear, and a later read of a path written again would
+  get them. Cost, with no delete in progress: every `Read` cleans its path (a scan that
+  allocates only for a path not clean) and loads the number of marks in force (one per
+  delete of an object, overlapping deletes of one object counted separately); a counted
+  read also hashes the path, loads the shard's epoch twice, and increments and decrements
+  its counter, and the last read out of a counter takes the shard's lock; while deletes
+  are in progress, each check is also a lookup in one shard. Measured 2026-12-05 against
+  bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
+  1 to 12 CPUs, 6 runs each) took about 1% longer. A slow
+  read delays only the completion. Not taken: `Delete` waiting for the reads (a cache
+  callback that deletes the same object would wait for the read that runs it; reviewed
+  2026-12-04), and a generation check under the memory cache's own lock (a change to
+  s3fifo's insert path; reviewed 2026-12-04).
+- **A `Read` of an object being deleted uses object storage.** A `Read` that checks an
+  object while it is marked obtains the bytes it needs from object storage, by the read's
+  storage groups and streams, without using or filling caches, and returns its context's
+  error once that ends, as other reads do; `ReadCache`, the direct
+  memory lookup, `DecodeFromBytes` and the prefetches follow their own rules above.
+  MatrixOne reads deleted objects only by mistake.
+  A full removal queue does not delay the completion: removal is cleanup.
+- **Deletes are not tracked across a restart.** Which objects are being deleted is held
+  only in memory. If the process stops before a delete's removals finish, a remaining
+  cache file that the startup load indexes (a range file named as one, or an entry
+  directory) can supply the earlier bytes, as for "A file that cannot be removed". A persistent delete journal was reviewed and not taken
+  (2026-12-05): its ordering, recovery and compaction cost more than the case it covers.
+  Main has the same limit.
+- **Caller-supplied caches** are not read for an object being deleted, but the file
+  service cannot clear them, including entries caller code added during the delete: after
+  the delete completes they may return the earlier bytes. The caller owns them, as it owns results it holds. Main has the same limit.
+- **Caches above the file service** (the objectio metadata cache, caller-held results) are
+  keyed by name: a file-service delete does not clear them or change results callers
+  hold, and either can go on supplying the earlier bytes. Main has the same limit.
+- **Paths written again** (audited on main, 2026-11-30; rechecked 2026-12-05; the
+  inventory checked then, not future callers). Table data,
+  tombstones and object metadata are written under new names and deleted by GC. objectio
+  `Sync` deletes and writes again an object a rolled-back flush left behind, which no read
+  has seen. A retried saved query result writes its blocks under new names (decision,
+  2026-12-05), and its metadata lists only its own blocks; the metadata file is named by
+  the statement and written once, when the result is published. Checkpoint metadata is
+  named by its time range, and a retried checkpoint of the same range writes it again with
+  different bytes: reads in this process are covered by the delete rules above once the
+  delete completes, reads in other processes are not (see the next entry); a new name per version is a change to the
+  TAE file format, outside this design. GC window, snapshot and account metadata can be
+  written again for the same time range; their recovery reads skip all caches. Python UDF
+  artifacts and their admission slots are named by their content and written once, never
+  replaced; the older UDF import, which deleted and wrote its file again, has no caller.
+  The snapshot-upgrade decision file is replaced while readers are stopped, and read and
+  written with `SkipAllCache`. The SQL diff output and `LocalFS` `Replace`/`Mutator` change
+  files that are not cached data. External files (stage, external tables, Iceberg) are
+  assumed immutable.
+- **Deletes by another process are not seen.** Deletes made elsewhere, by another CN or
+  process or while this one was stopped, do not clear this process's caches, which serve
+  the earlier bytes until they evict them; the remote cache's deletes do nothing. After a
+  delete here completes, another process's remote cache may still return the earlier
+  bytes, which this process may cache again. Main has the same limit.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at

@@ -565,6 +565,9 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		return nil
 	}
 	req.FilePath = path.File
+	if s.ghosts.exist(cleanObjectPath(path.File)) {
+		return nil
+	}
 	// An object the index-file cache holds is not downloaded into the disk cache, nor one
 	// that cannot fill it.
 	if policy := GetFileServicePolicy(ctx); s.indexObject(policy) {
