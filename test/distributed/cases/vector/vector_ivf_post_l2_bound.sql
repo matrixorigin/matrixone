@@ -33,4 +33,13 @@ select id from docs where g=8 and l2_distance(v,'[50,0]')<=cast('50' as double)
 order by l2_distance(v,'[50,0]') limit 1 by rank with option 'mode=post', 'nprobe=1';
 select id from docs where g=8 and l2_distance(v,'[50,0]')<=cast('50' as double)
 order by l2_distance(v,'[50,0]') limit 1 by rank with option 'mode=post', 'nprobe=2';
+-- The ordinary filtered query uses the session probe budget and SQL F32 distance.
+drop index iv on docs;
+create index iv using ivfflat on docs(v) lists=2 op_type 'vector_l2_ops' kmeans_train_percent=100;
+select id from (
+    select id, g, l2_distance(v,'[0,0]') as d from docs where v is not null
+) p where g=7 and d<=cast('1.41421355' as double) order by d limit 4;
+select id from (
+    select id, g, l2_distance(v,'[0,0]') as d from docs where v is not null
+) p where g=7 and d<cast('1.41421353816986083984375' as double) order by d limit 4;
 drop database ivf_post_l2_bound;

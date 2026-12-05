@@ -172,6 +172,8 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 	}{
 		{name: "inclusive upper bound", wantSearch: true},
 		{name: "exclusive upper bound", strict: true, wantSearch: true},
+		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
+		{name: "ordinary on explicit encoding keeps source sort", mode: "ordinary"},
 		{name: "distance used only for filtering and sort", idOnly: true, wantSearch: true},
 		{name: "lower bound", lower: true},
 		{name: "multiple upper bounds", twoBounds: true},
@@ -201,6 +203,9 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				quantization = tc.quantization
 			}
 			params := map[string]string{"op_type": "vector_l2_ops", "lists": "2", "quantization": quantization}
+			if tc.quantization == "implicit" {
+				delete(params, "quantization")
+			}
 			if tc.async {
 				params["async"] = "true"
 			}
@@ -217,7 +222,14 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				mode = "post"
 			}
 			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0)
-			ctx.rankOption.Nprobe = 1
+			wantNprobe := uint(1)
+			if mode == "ordinary" {
+				ctx.rankOption = nil
+				scan.TableDef.Cols[1].Typ.NotNullable = true
+				wantNprobe = 10 // session probe_limit
+			} else {
+				ctx.rankOption.Nprobe = 1
+			}
 			ctx.hasMembership = tc.membership
 			setIvfIncludeModeTestPagination(ctx, 3, 1)
 			for _, arg := range ctx.distFnExpr.Args {
@@ -268,18 +280,24 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 			require.NoError(t, err)
 			sort := builder.qry.Nodes[ctx.projNode.Children[0]]
 			search := findIvfTableFunctionNode(builder, sort.NodeId)
-			if !tc.wantSearch || gpumode.GpuMode {
+			if !tc.wantSearch || (gpumode.GpuMode && mode != "ordinary") {
 				require.Nil(t, search)
 				require.Equal(t, originalFilters, scan.FilterList)
 				return
 			}
 			require.NotNil(t, search)
+			if gpumode.GpuMode {
+				// The implicit index already serves ordinary queries on GPU.
+				require.NotNil(t, search.IndexReaderParam.DistRange)
+				require.Empty(t, search.FilterList)
+				return
+			}
 			require.Nil(t, search.IndexReaderParam.DistRange)
 			require.Empty(t, search.RuntimeFilterProbeList)
 			require.EqualValues(t, 20, search.IndexReaderParam.Limit.GetLit().GetU64Val())
 			var config vectorindex.IndexTableConfig
 			require.NoError(t, json.Unmarshal([]byte(search.TblFuncExprList[0].GetLit().GetSval()), &config))
-			require.EqualValues(t, 1, config.Nprobe)
+			require.Equal(t, wantNprobe, config.Nprobe)
 
 			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
 			require.EqualValues(t, 1, sort.Offset.GetLit().GetU64Val())
