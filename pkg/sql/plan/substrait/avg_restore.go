@@ -22,26 +22,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// restoreSplitAvg returns q with every AVG that the planner split restored.
+// restoreSplitAvg returns q with every AVG that the planner split, and that
+// the export does not send as a division (lowersSplitAvg), restored.
 //
 // The planner finishes AVG(x) as _avg_from_sum(SUM(x), count, NULL) when its
-// aggregate already counts x, and drops the AVG measure. Sirius declares AVG
-// but not _avg_from_sum. So the export puts AVG(x) back on the aggregate that
+// aggregate already counts x, and drops the AVG measure. Where Sirius has no
+// equivalent of that call, the export puts AVG(x) back on the aggregate that
 // computes SUM(x), passes it up column by column, and replaces the call with
 // a reference to it. The result is the plan the planner had before the split,
 // plus the SUM and count measures, which it keeps.
 //
 // MO keeps executing the split plan: the restored query is a copy, made only
-// when q has a split AVG. Only the nodes the export reads, those reachable
-// from q's steps, are restored. If a split AVG there cannot be traced to its
-// aggregate, q is returned as is, and the export declines _avg_from_sum as
-// before.
-func restoreSplitAvg(q *planpb.Query) *planpb.Query {
+// when q has such a split AVG. Only the nodes the export reads, those
+// reachable from q's steps, are restored. If a split AVG there cannot be
+// traced to its aggregate, q is returned as is, and the export declines
+// _avg_from_sum as before.
+func restoreSplitAvg(q *planpb.Query, profile EmbeddedExportProfile) *planpb.Query {
 	reachable := reachableNodes(q)
-	if !queryHasSplitAvg(q, reachable) {
+	if !queryHasSplitAvg(q, reachable, profile) {
 		return q
 	}
 	r := avgRestorer{
+		profile:  profile,
 		query:    planbuilder.DeepCopyQuery(q),
 		columns:  make(map[[2]int32]avgRef),
 		measures: make(map[[2]int32]avgRef),
@@ -81,11 +83,13 @@ func reachableNodes(q *planpb.Query) []int32 {
 	return ids
 }
 
-func queryHasSplitAvg(q *planpb.Query, ids []int32) bool {
+// queryHasSplitAvg reports whether a node of ids holds a split AVG that the
+// export restores.
+func queryHasSplitAvg(q *planpb.Query, ids []int32, profile EmbeddedExportProfile) bool {
 	found := false
 	for _, id := range ids {
 		forEachNodeExpr(q.Nodes[id], func(x *planpb.Expr, _, _ bool) bool {
-			found = exprHasSplitAvg(x)
+			found = exprHasSplitAvg(x, profile)
 			return !found
 		})
 		if found {
@@ -95,10 +99,10 @@ func queryHasSplitAvg(q *planpb.Query, ids []int32) bool {
 	return false
 }
 
-func exprHasSplitAvg(x *planpb.Expr) bool {
+func exprHasSplitAvg(x *planpb.Expr, profile EmbeddedExportProfile) bool {
 	if l := x.GetList(); l != nil {
 		for _, item := range l.List {
-			if exprHasSplitAvg(item) {
+			if exprHasSplitAvg(item, profile) {
 				return true
 			}
 		}
@@ -108,11 +112,11 @@ func exprHasSplitAvg(x *planpb.Expr) bool {
 	if f == nil {
 		return false
 	}
-	if isSplitAvg(f) {
+	if isSplitAvg(f) && !lowersSplitAvg(profile, f, &x.Typ) {
 		return true
 	}
 	for _, arg := range f.Args {
-		if exprHasSplitAvg(arg) {
+		if exprHasSplitAvg(arg, profile) {
 			return true
 		}
 	}
@@ -162,7 +166,8 @@ func forEachNodeExpr(n *planpb.Node, visit func(x *planpb.Expr, own, view bool) 
 }
 
 type avgRestorer struct {
-	query *planpb.Query
+	profile EmbeddedExportProfile
+	query   *planpb.Query
 	// columns maps a node and the output column holding a SUM to the output
 	// column holding the restored AVG.
 	columns map[[2]int32]avgRef
@@ -203,7 +208,7 @@ func (r *avgRestorer) restoreExpr(n *planpb.Node, x *planpb.Expr, own, view bool
 			return false
 		}
 	}
-	if !isSplitAvg(f) {
+	if !isSplitAvg(f) || lowersSplitAvg(r.profile, f, &x.Typ) {
 		return true
 	}
 	if len(f.Args) != 3 || f.Args[0] == nil || f.Args[0].GetCol() == nil || f.Args[2] == nil {

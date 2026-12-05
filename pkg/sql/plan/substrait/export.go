@@ -74,7 +74,7 @@ func ExportEmbeddedMO(q *planpb.Query, profile EmbeddedExportProfile) (*Candidat
 	if q.Correlation != nil {
 		return nil, notEligiblef(EligibilityPlanShape, "dependent programs require the MO coordinator")
 	}
-	q = restoreSplitAvg(q)
+	q = restoreSplitAvg(q, profile)
 	if err := planpb.RequireLegacyCollations(q); err != nil {
 		return nil, notEligiblef(EligibilityExpression, "unsupported collation metadata: %v", err)
 	}
@@ -818,6 +818,9 @@ func (e *exporter) expr(x *planpb.Expr, inputs []int) (*spb.Expression, error) {
 			return nil, moerr.NewInternalErrorNoCtxf("substrait: malformed function")
 		}
 		functionID, _ := function.DecodeOverloadID(v.F.Func.Obj)
+		if functionID == function.AVG_FROM_SUM && lowersSplitAvg(e.profile, v.F, &x.Typ) {
+			return e.avgFromSumExpr(x, v.F, inputs)
+		}
 		if e.profile.exactDecimalV1 && (decimalSignature(v.F.Args, &x.Typ) || functionID == function.COALESCE) {
 			return e.exactScalarExpr(x, v.F, inputs)
 		}
@@ -1914,6 +1917,12 @@ func semanticNotNullable(overloadID int64, args []*planpb.Expr) bool {
 	for i, argument := range args {
 		normalized[i] = argument
 		if argument == nil || argument.Typ.NotNullable {
+			continue
+		}
+		if f := argument.GetF(); f != nil && isSplitAvg(f) && splitAvgNotNullable(f) {
+			copy := *argument
+			copy.Typ.NotNullable = true
+			normalized[i] = &copy
 			continue
 		}
 		literal := argument.GetLit()

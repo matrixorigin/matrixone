@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	spb "github.com/substrait-io/substrait-protobuf/go/substraitpb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 const exactProfile = 31
@@ -171,89 +172,152 @@ func rootInput(plan *spb.Plan) *spb.Rel {
 	return plan.Relations[len(plan.Relations)-1].GetRoot().Input
 }
 
-// TestExportRestoresSplitAvgAsTheUnsplitAvg exports TPC-H Q1, whose AVGs the
-// planner finishes from SUM and COUNT(*), and Q1 without COUNT(*), which it
-// leaves alone. Both must reach Sirius as the same AVG measures and output
-// types, and the export must not change the plan MO executes.
-func TestExportRestoresSplitAvgAsTheUnsplitAvg(t *testing.T) {
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
-	sqlBytes, err := os.ReadFile(filepath.Join("..", "tpch", "q1.sql"))
-	require.NoError(t, err)
-	sql := string(sqlBytes)
-	unsplitSQL := strings.Replace(sql, "avg(l_discount) as avg_disc,\n\tcount(*) as count_order", "avg(l_discount) as avg_disc", 1)
-	require.NotEqual(t, sql, unsplitSQL)
+var (
+	exactExport  = NewEmbeddedExportProfile(exactProfile)
+	legacyExport = NewEmbeddedExportProfile(0)
+)
 
-	split := exactSQLQuery(t, mock, sql)
-	require.True(t, queryHasSplitAvg(split, reachableNodes(split)), "the planner splits Q1's AVGs")
-	before := gogoproto.Clone(split)
-	splitCandidate, splitPlan := exportExact(t, split)
-	require.True(t, gogoproto.Equal(before, split), "the export leaves MO's plan as it was")
-
-	unsplit := exactSQLQuery(t, mock, unsplitSQL)
-	require.False(t, queryHasSplitAvg(unsplit, reachableNodes(unsplit)), "without a count the planner keeps AVG")
-	unsplitCandidate, unsplitPlan := exportExact(t, unsplit)
-
-	got := avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan)))
-	want := avgMeasures(aggregateMeasures(unsplitPlan, rootInput(unsplitPlan)))
-	require.Len(t, want, 3)
-	require.Len(t, got, len(want))
-	for i := range want {
-		require.Equal(t, want[i].name, got[i].name)
-		require.True(t, proto.Equal(want[i].out, got[i].out), "measure %d: %v != %v", i, got[i].out, want[i].out)
+// scalarCalls returns every call of the extension function name in plan.
+func scalarCalls(plan *spb.Plan, name string) []*spb.Expression_ScalarFunction {
+	var out []*spb.Expression_ScalarFunction
+	var walk func(protoreflect.Message)
+	walk = func(m protoreflect.Message) {
+		if f, ok := m.Interface().(*spb.Expression_ScalarFunction); ok && scalarFunctionName(plan, f.FunctionReference) == name {
+			out = append(out, f)
+		}
+		m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+			switch {
+			case fd.IsMap() || fd.Message() == nil:
+			case fd.IsList():
+				for i := 0; i < v.List().Len(); i++ {
+					walk(v.List().Get(i).Message())
+				}
+			default:
+				walk(v.Message())
+			}
+			return true
+		})
 	}
-	require.Equal(t, unsplitCandidate.OutputTypes(), splitCandidate.OutputTypes()[:len(unsplitCandidate.OutputTypes())])
-	requireSameAvgSources(t, unsplit, splitCandidate.query)
+	walk(plan.ProtoReflect())
+	return out
 }
 
-// TestExportRestoresSplitAvgThroughPlanShapes restores a split AVG read by a
-// HAVING and an ORDER BY, by a scalar aggregate's projection, and across a
-// join. Each must export as the same query without the count, which the
-// planner leaves unsplit: one AVG measure, the same output types.
-func TestExportRestoresSplitAvgThroughPlanShapes(t *testing.T) {
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
-	for name, sql := range map[string]string{
+// sameIgnoringNullability compares two Substrait types without their
+// nullability: AVG's measure and a reference to it differ only there.
+func sameIgnoringNullability(a, b *spb.Type) bool {
+	clear := func(t *spb.Type) *spb.Type {
+		t = proto.Clone(t).(*spb.Type)
+		if u := t.GetUserDefined(); u != nil {
+			u.Nullability = spb.Type_NULLABILITY_UNSPECIFIED
+		}
+		if d := t.GetDecimal(); d != nil {
+			d.Nullability = spb.Type_NULLABILITY_UNSPECIFIED
+		}
+		return t
+	}
+	return proto.Equal(clear(a), clear(b))
+}
+
+type splitAvgCase struct {
+	name, split, unsplit string
+}
+
+// splitAvgCases are queries whose AVG over a DECIMAL column the planner
+// finishes from SUM and COUNT(*), each with the same query without
+// COUNT(*), which it leaves unsplit. The split query's COUNT(*) is its last
+// output column, except in the join.
+func splitAvgCases(t *testing.T) []splitAvgCase {
+	sqlBytes, err := os.ReadFile(filepath.Join("..", "tpch", "q1.sql"))
+	require.NoError(t, err)
+	q1 := string(sqlBytes)
+	unsplitQ1 := strings.Replace(q1, "avg(l_discount) as avg_disc,\n\tcount(*) as count_order", "avg(l_discount) as avg_disc", 1)
+	require.NotEqual(t, q1, unsplitQ1)
+	shapes := map[string]string{
 		"having-order": "select l_returnflag, avg(l_quantity) as a%s from lineitem group by l_returnflag having avg(l_quantity) > 25 order by avg(l_quantity)",
 		"nested":       "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
 		"scalar":       "select avg(l_quantity) as a%s from lineitem",
 		"join":         "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
-	} {
-		t.Run(name, func(t *testing.T) {
-			split := exactSQLQuery(t, mock, fmt.Sprintf(sql, ", count(*) as c"))
-			require.True(t, queryHasSplitAvg(split, reachableNodes(split)), "the planner splits the AVG")
+	}
+	cases := make([]splitAvgCase, 0, len(shapes)+1)
+	cases = append(cases, splitAvgCase{"q1", q1, unsplitQ1})
+	for name, sql := range shapes {
+		cases = append(cases, splitAvgCase{name, fmt.Sprintf(sql, ", count(*) as c"), fmt.Sprintf(sql, "")})
+	}
+	return cases
+}
+
+// TestExportLowersSplitAvgToTheExactDivision: with exact decimals the
+// export sends each _avg_from_sum as mo_decimal_divide(sum, mo_decimal_cast(
+// count)) typed as the AVG it replaced, which is how Sirius finishes its own
+// AVG. It adds no AVG measure, copies nothing, and leaves MO's plan as it
+// was. The outputs have the types of the unsplit query.
+func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
+	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, c := range splitAvgCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			split := exactSQLQuery(t, mock, c.split)
+			require.True(t, queryHasSplitAvg(split, reachableNodes(split), legacyExport), "the planner splits the AVG")
+			require.Same(t, split, restoreSplitAvg(split, exactExport), "nothing to restore")
 			before := gogoproto.Clone(split)
 			splitCandidate, splitPlan := exportExact(t, split)
 			require.True(t, gogoproto.Equal(before, split), "the export leaves MO's plan as it was")
-			require.Equal(t, split.Headings, splitPlan.Relations[len(splitPlan.Relations)-1].GetRoot().Names)
+			require.Same(t, split, splitCandidate.query)
+			require.Empty(t, avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan))))
 
-			unsplit := exactSQLQuery(t, mock, fmt.Sprintf(sql, ""))
-			require.False(t, queryHasSplitAvg(unsplit, reachableNodes(unsplit)))
+			unsplit := exactSQLQuery(t, mock, c.unsplit)
+			require.False(t, queryHasSplitAvg(unsplit, reachableNodes(unsplit), legacyExport))
 			unsplitCandidate, unsplitPlan := exportExact(t, unsplit)
+			avgs := avgMeasures(aggregateMeasures(unsplitPlan, rootInput(unsplitPlan)))
+			require.NotEmpty(t, avgs)
 
-			got := avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan)))
-			want := avgMeasures(aggregateMeasures(unsplitPlan, rootInput(unsplitPlan)))
-			require.Len(t, want, 1)
-			require.Len(t, got, 1)
-			require.Equal(t, want[0].name, got[0].name)
-			require.True(t, proto.Equal(want[0].out, got[0].out), "%v != %v", got[0].out, want[0].out)
-			wantTypes := unsplitCandidate.OutputTypes()
-			gotTypes := splitCandidate.OutputTypes()
-			if name != "join" {
-				// The count is the last column of the split query.
+			divides := scalarCalls(splitPlan, "mo_decimal_divide")
+			require.NotEmpty(t, divides)
+			for _, divide := range divides {
+				require.Len(t, divide.Arguments, 2)
+				count := divide.Arguments[1].GetValue().GetScalarFunction()
+				require.NotNil(t, count)
+				require.Equal(t, "mo_decimal_cast", scalarFunctionName(splitPlan, count.FunctionReference))
+				typed := false
+				for _, avg := range avgs {
+					typed = typed || sameIgnoringNullability(avg.out, divide.OutputType)
+				}
+				require.True(t, typed, "the division is typed %v, not as an AVG", divide.OutputType)
+			}
+			wantTypes, gotTypes := unsplitCandidate.OutputTypes(), splitCandidate.OutputTypes()
+			if c.name != "join" {
 				gotTypes = gotTypes[:len(gotTypes)-1]
 			}
 			require.Equal(t, wantTypes, gotTypes)
-			requireSameAvgSources(t, unsplit, splitCandidate.query)
+		})
+	}
+}
+
+// TestRestoreSplitAvgWithoutTheExactDivision: without exact decimals the
+// export restores each split AVG on a copy. Every output that reads an AVG in
+// the unsplit query reads an AVG over the same column, and MO's plan is left
+// as it was.
+func TestRestoreSplitAvgWithoutTheExactDivision(t *testing.T) {
+	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, c := range splitAvgCases(t) {
+		t.Run(c.name, func(t *testing.T) {
+			split := exactSQLQuery(t, mock, c.split)
+			before := gogoproto.Clone(split)
+			restored := restoreSplitAvg(split, legacyExport)
+			require.NotSame(t, split, restored)
+			require.True(t, gogoproto.Equal(before, split))
+			require.False(t, queryHasSplitAvg(restored, reachableNodes(restored), legacyExport))
+			requireSameAvgSources(t, exactSQLQuery(t, mock, c.unsplit), restored)
 		})
 	}
 }
 
 // TestRestoreSplitAvgLeavesUntraceablePlans: without a split AVG the query is
 // not copied, and a split AVG whose SUM does not reach its aggregate through
-// column references is left for the export to decline.
+// column references is left as it was.
 func TestRestoreSplitAvgLeavesUntraceablePlans(t *testing.T) {
 	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
 	plain := exactTPCHQuery(t, mock, 3)
-	require.Same(t, plain, restoreSplitAvg(plain))
+	require.Same(t, plain, restoreSplitAvg(plain, legacyExport))
 
 	query := exactTPCHQuery(t, mock, 1)
 	var broken bool
@@ -269,7 +333,5 @@ func TestRestoreSplitAvgLeavesUntraceablePlans(t *testing.T) {
 		}
 	}
 	require.True(t, broken)
-	require.Same(t, query, restoreSplitAvg(query))
-	_, err := ExportEmbeddedMO(query, NewEmbeddedExportProfile(exactProfile))
-	require.True(t, IsNotEligible(err), "%v", err)
+	require.Same(t, query, restoreSplitAvg(query, legacyExport))
 }
