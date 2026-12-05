@@ -2401,26 +2401,6 @@ func (builder *QueryBuilder) rebindScanNode(scanNode *plan.Node) {
 	}
 }
 
-func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
-	if expr == nil {
-		return
-	}
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if impl.Col.RelPos == oldTag {
-			impl.Col.RelPos = newTag
-		}
-	case *plan.Expr_F:
-		for _, arg := range impl.F.Args {
-			replaceColRefTag(arg, oldTag, newTag)
-		}
-	case *plan.Expr_List:
-		for _, sub := range impl.List.List {
-			replaceColRefTag(sub, oldTag, newTag)
-		}
-	}
-}
-
 func (builder *QueryBuilder) canApplyRegularIndex(node *plan.Node) bool {
 	if node == nil || node.TableDef == nil {
 		return false

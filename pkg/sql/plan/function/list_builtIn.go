@@ -3513,8 +3513,10 @@ var supportedStringBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				overloadId: 0,
-				args:       []types.T{types.T_int64},
+				overloadId:    0,
+				args:          []types.T{types.T_int64},
+				volatile:      true,
+				allowInSchema: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -3523,8 +3525,10 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 1,
-				args:       []types.T{types.T_uint64},
+				overloadId:    1,
+				args:          []types.T{types.T_uint64},
+				volatile:      true,
+				allowInSchema: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_blob.ToType()
 				},
@@ -11292,8 +11296,10 @@ var supportedControlBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				overloadId: 0,
-				args:       []types.T{},
+				overloadId:    0,
+				args:          []types.T{},
+				volatile:      true,
+				allowInSchema: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
@@ -11313,8 +11319,10 @@ var supportedControlBuiltIns = []FuncNew{
 
 		Overloads: []overload{
 			{
-				overloadId: 0,
-				args:       []types.T{},
+				overloadId:    0,
+				args:          []types.T{},
+				volatile:      true,
+				allowInSchema: true,
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_bool.ToType()
 				},
@@ -14741,8 +14749,10 @@ var supportedOthersBuiltIns = []FuncNew{
 		checkFn:    checkPythonUdf,
 		Overloads: []overload{
 			{
-				overloadId: 0,
-				retType:    pythonUdfRetType,
+				overloadId:    0,
+				volatile:      true,
+				allowInSchema: true,
+				retType:       pythonUdfRetType,
 				newOp: func() executeLogicOfOverload {
 					return runPythonUdf
 				},

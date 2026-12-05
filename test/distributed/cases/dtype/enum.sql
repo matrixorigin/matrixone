@@ -271,10 +271,6 @@ drop table default01;
 
 drop table if exists default02;
 create table default02 (`col1` enum('T', 'E') not null default '1');
-desc default02;
-insert into default02 values(default);
-select * from default02;
-drop table default02;
 
 drop table if exists default03;
 create table default03 (`col1` enum('T', 'E') not null default 1);
@@ -292,10 +288,6 @@ drop table default04;
 
 drop table if exists default05;
 create table default05 (`col1` enum('T', 'E') not null default '2');
-desc default05;
-insert into default05 values(default);
-select * from default05;
-drop table default05;
 
 
 -- enumeration types support operators

@@ -1137,8 +1137,8 @@ func paginationPreservableBound(expr *plan.Expr) (supported, literal bool) {
 		f.Args[0].GetP() != nil && f.Args[1].GetT() != nil && types.T(f.Args[1].Typ.Id) == types.T_uint64, false
 }
 
-// The existing volatility metadata does not cover every expression variant.
-// In particular, RANDOM_BYTES is currently not marked volatile in the registry.
+// paginationPreservableExpr accepts only supported expression shapes whose
+// function calls do not vary across evaluations.
 func paginationPreservableExpr(expr *plan.Expr) bool {
 	if expr == nil {
 		return false
@@ -1158,8 +1158,9 @@ func paginationPreservableExpr(expr *plan.Expr) bool {
 		if item.F == nil || item.F.Func == nil {
 			return false
 		}
-		fid, _ := function.DecodeOverloadID(item.F.Func.Obj)
-		if fid == function.RANDOM_BYTES {
+		overloadID := item.F.Func.Obj & function.DistinctMask
+		overload, ok := function.GetFunctionByIdWithoutError(overloadID)
+		if !ok || overload.CannotFold() {
 			return false
 		}
 		for _, arg := range item.F.Args {

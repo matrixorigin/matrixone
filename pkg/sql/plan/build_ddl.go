@@ -1083,7 +1083,7 @@ func buildCreateTable(
 		}
 	}
 
-	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols); err != nil {
+	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
 
@@ -1420,7 +1420,7 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding, EnumCollation: source.EnumCollation}, nil
 }
 
-func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef) error {
+func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
 	colMap := make(map[string]*ColDef)
@@ -1610,7 +1610,28 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					OriginString: "",
 				}
 			} else {
-				defaultValue, err = buildDefaultExpr(def, colType, ctx.GetProcess())
+				// Typed inherited ENUMs come from a previously bound definition or
+				// an ALTER target that the outer planner has already validated.
+				_, inheritedEnum := stmt.InheritedEnums[sqlcompat.ToLower(colName)]
+				var invalidEnumLiteral bool
+				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inheritedEnum, &invalidEnumLiteral)
+				if err != nil && invalidEnumLiteral && (stmt.IfNotExists || isPrepareStmt) {
+					// CREATE IF NOT EXISTS may be a no-op, and a prepared CREATE
+					// decides whether to create the table on each execution. The
+					// execution gate rejects this default before creating the table,
+					// so use an inert placeholder instead of binding it a second time.
+					if createTable.InvalidEnumDefaultColumn == "" {
+						createTable.InvalidEnumDefaultColumn = colNameOrigin
+					}
+					placeholder := makePlan2NullConstExprWithType()
+					placeholder.Typ = colType
+					defaultValue = &plan.Default{
+						NullAbility:  getColumnNullAbility(def),
+						Expr:         placeholder,
+						OriginString: "NULL",
+					}
+					err = nil
+				}
 				if err != nil {
 					return err
 				}
@@ -1652,11 +1673,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return ok
 				})
 				if attrIdx != -1 {
-					defaultAttr := def.Attributes[attrIdx].(*tree.AttributeDefault)
-					fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-					defaultAttr.Format(fmtCtx)
-					// defaultAttr.Format start with "default ", trim first 8 chars
-					defaultMap[colName] = fmtCtx.String()[8:]
+					if colType.Id == int32(types.T_enum) {
+						// Numeric ENUM defaults are normalized to the selected member.
+						// CTAS must use the same value as a later omitted-value INSERT.
+						defaultMap[colName] = defaultValue.OriginString
+					} else {
+						defaultAttr := def.Attributes[attrIdx].(*tree.AttributeDefault)
+						fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+						defaultAttr.Format(fmtCtx)
+						// defaultAttr.Format start with "default ", trim first 8 chars
+						defaultMap[colName] = fmtCtx.String()[8:]
+					}
 				} else {
 					defaultMap[colName] = "NULL"
 				}
@@ -2189,6 +2216,10 @@ func appendCheckDef(
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
+	checkExpr, err = bindEnumTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
+	if err != nil {
+		return err
+	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
 			ctx.GetContext(),
@@ -2278,7 +2309,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		if err := checkSchemaExprFunctions(ctx, expr); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",

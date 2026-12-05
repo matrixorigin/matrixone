@@ -1702,6 +1702,9 @@ message CreateTable {
 
   reserved 14;
   string RawSQL = 15;
+  // A newly authored ENUM literal default rejected by DDL validation.
+  // For IF NOT EXISTS or prepared CREATE, report it only if creation proceeds.
+  string invalid_enum_default_column = 16;
 }
 
 message AlterTableDrop {

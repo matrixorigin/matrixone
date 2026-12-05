@@ -435,19 +435,12 @@ T
 drop table default01;
 drop table if exists default02;
 create table default02 (`col1` enum('T', 'E') not null default '1');
-desc default02;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  1  ¦    ¦  
-insert into default02 values(default);
-select * from default02;
-➤ col1[12,-1,0]  𝄀
-T
-drop table default02;
+Invalid default value for 'col1'
 drop table if exists default03;
 create table default03 (`col1` enum('T', 'E') not null default 1);
 desc default03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  1  ¦    ¦  
+col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  T  ¦    ¦  
 insert into default03 values(default);
 select * from default03;
 ➤ col1[12,-1,0]  𝄀
@@ -457,7 +450,7 @@ drop table if exists default04;
 create table default04 (`col1` enum('T', 'E') not null default 2);
 desc default04;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  2  ¦    ¦  
+col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  E  ¦    ¦  
 insert into default04 values(default);
 select * from default04;
 ➤ col1[12,-1,0]  𝄀
@@ -465,14 +458,7 @@ E
 drop table default04;
 drop table if exists default05;
 create table default05 (`col1` enum('T', 'E') not null default '2');
-desc default05;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  2  ¦    ¦  
-insert into default05 values(default);
-select * from default05;
-➤ col1[12,-1,0]  𝄀
-E
-drop table default05;
+Invalid default value for 'col1'
 drop table if exists enum04;
 create table enum04(col1 int,col2 enum('38921384','abc','','MOMOMO','矩阵起源'));
 insert into enum04 values(1,'38921384');

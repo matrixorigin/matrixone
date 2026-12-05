@@ -238,15 +238,19 @@ func alterColumn(
 		if sqlcompat.EqualFold(col.Name, originalCol.Name) {
 			colDef := DeepCopyColDef(col)
 			if spec.OptionType == tree.AlterColumnOptionSetDefault {
-				tmpColumnDef := tree.NewColumnTableDef(spec.ColumnName, nil, []tree.ColumnAttribute{spec.DefaultExpr})
-				defer func() {
-					tmpColumnDef.Free()
-				}()
+				if !colDef.Default.NullAbility && isNullAstExpr(unwrapParenExpr(spec.DefaultExpr.Expr)) {
+					return moerr.NewErrInvalidDefault(ctx.GetContext(), spec.ColumnName.ColNameOrigin())
+				}
+				tmpColumnDef := &tree.ColumnTableDef{
+					Name: spec.ColumnName,
+					Attributes: []tree.ColumnAttribute{
+						spec.DefaultExpr, &tree.AttributeNull{Is: colDef.Default.NullAbility},
+					},
+				}
 				defaultValue, err := buildDefaultExpr(tmpColumnDef, colDef.Typ, ctx.GetProcess())
 				if err != nil {
 					return err
 				}
-				defaultValue.NullAbility = colDef.Default.NullAbility
 				colDef.Default = defaultValue
 			} else if spec.OptionType == tree.AlterColumnOptionDropDefault {
 				colDef.Default.Expr = nil
