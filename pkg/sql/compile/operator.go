@@ -74,6 +74,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/postdml"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
@@ -660,6 +661,13 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*value_scan.ValueScan)
 		op := value_scan.NewArgument()
 		op.ProjectList = t.ProjectList
+		op.SetInfo(&info)
+		return op
+	case vm.Output:
+		// Every copy calls the same Func, so only a parallel pipeline whose
+		// Func is safe for concurrent use may place Output below duplication.
+		t := sourceOp.(*output.Output)
+		op := output.NewArgument().WithData(t.Data).WithFunc(t.Func).WithBlock(t.Blocking())
 		op.SetInfo(&info)
 		return op
 	case vm.UnionAll:
