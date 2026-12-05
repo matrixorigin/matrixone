@@ -47,6 +47,13 @@ CREATE EXTERNAL TABLE `ext_csv` (
 insert into ext_csv select a+20, b, c from src;
 select count(*) from ext_csv;
 
+-- Row alias declarations must be checked before the external writer runs.
+insert into ext_csv values (1001,'bad',1.5) as n(x,x,z);
+insert into ext_csv values (1002,'bad',1.5) as n(x,y);
+insert into ext_csv values (1003,'bad',1.5) as ext_csv;
+insert into ext_csv values (1000,'valid',1.5) as n(x,y,z);
+select a, b, c from ext_csv where a >= 1000 order by a;
+
 -- ---------- CSV default-enclosure round-trip ----------
 -- No ENCLOSED BY on the table: the writer quotes strings with the reader's
 -- default '"' so values containing the field terminator, quotes, newlines or

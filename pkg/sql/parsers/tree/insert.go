@@ -34,7 +34,11 @@ type Insert struct {
 	// Ignore keeps INSERT's error-conversion policy independent from the
 	// duplicate-key action.  In particular, INSERT IGNORE ... ON DUPLICATE KEY
 	// UPDATE must still carry the ordered UPDATE expressions.
-	Ignore            bool
+	Ignore bool
+	// RowAlias is the optional MySQL INSERT VALUES/SET row alias. It is kept
+	// on INSERT rather than registering the alias as a catalog/table binding so
+	// the planner can install it only in the ON DUPLICATE KEY UPDATE scope.
+	RowAlias          *AliasClause
 	OnDuplicateUpdate UpdateExprs
 	Overwrite         bool
 	IsRestore         bool
@@ -107,10 +111,20 @@ func (node *Insert) Format(ctx *FmtCtx) {
 		ctx.WriteByte(' ')
 		node.Rows.Format(ctx)
 	}
+	updateCtx := ctx
+	if node.RowAlias != nil {
+		// The alias names may require quoting in both their declaration
+		// and the UPDATE expressions that refer to them.
+		quoted := *ctx
+		quoted.quoteIdentifier = true
+		updateCtx = &quoted
+		ctx.WriteString(" as ")
+		node.RowAlias.Format(updateCtx)
+	}
 	updates := node.GetOnDuplicateUpdate()
 	if len(updates) > 0 {
 		ctx.WriteString(" on duplicate key update ")
-		updates.Format(ctx)
+		updates.Format(updateCtx)
 	}
 	if node.HasReturning() {
 		ctx.WriteString(" returning ")
