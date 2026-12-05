@@ -702,6 +702,9 @@ func appendLCAProbeValue(
 }
 
 func lcaProbeJoinCastType(typ types.Type) (string, bool) {
+	if typ.Oid.IsRune() {
+		typ = typ.RuneStringType()
+	}
 	switch typ.Oid {
 	case types.T_bit:
 		return typ.DescString(), true

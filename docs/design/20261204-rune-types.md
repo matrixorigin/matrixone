@@ -243,6 +243,32 @@ read a table that uses them.
   UTF-8 into the row buffer, with no intermediate varlena vector.
 - **Other outputs:** export (CSV, JSON, Parquet), CDC sinker, data-branch diff and
   pick, user-variable migration, and the Arrow bridge.
+- **As built (step 6).**
+  - Column metadata: `setMysqlColumnTypeInfo` describes a `RuneX` as its
+    `RuneStringType()`, so the definition packet is byte-for-byte that of the
+    `CHAR(N)` / `VARCHAR(N)`. A prepared parameter typed by a bare `RuneX` id is
+    a `CHAR`.
+  - Rows: `ColumnSlices.GetBytesBased` and both `extractRowFromVector`s write the
+    UTF-8 text straight from the code points. Under `safeRefSlice` they reuse
+    one scratch buffer. The test oracle is the packets of the equivalent string
+    column.
+  - Export (CSV, JSONLINE, Parquet, and data-branch output): the worker batch
+    copy (`cloneExportWorkerBatch`) turns each `RuneX` column into its text with
+    `vector.RuneTextVector`, so the writers see only string types.
+  - LOAD: both planners read a `RuneX` column as its `CHAR(N)` / `VARCHAR(N)`
+    (`loadTimeInputType`, `loadScanTableDef`), so every scan rule (whitespace,
+    strict width, truncation, Parquet / Arrow / JSON mapping) is the string's.
+    The assignment projection packs the value (`loadNeedsAssignmentCast`, now
+    shared by both planners).
+  - CDC writes values through `ExportValue` / `AppendSQLLiteral`, which handle
+    `RuneX` already. The target-collation check counts `RuneX` as text.
+    Data branch keys pack a `RuneX` as its text, the same key as `VARCHAR`.
+  - The Arrow bridge is import-only, and its targets are scan types, so it
+    never sees a `RuneX`.
+  - **For step 7:** do not remap external tables. Their scans read the table
+    definition directly, and they gain nothing from `RuneX`. Do not remap
+    system / bootstrap tables either, because internal code reads their
+    columns with `GetStringAt`.
 
 ### DDL and metadata (`pkg/sql/plan`, `pkg/util/sysview`)
 

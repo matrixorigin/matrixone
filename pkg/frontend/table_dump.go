@@ -455,13 +455,10 @@ func normalizeTableDumpIndexSchema(def *plan.TableDef) {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
-			if col.Typ.Charset == uint32(types.CharsetLegacy) {
-				cloned := *col
-				cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-				def.Cols[i] = &cloned
-			}
+		if isTableDumpTextType(col.Typ) && col.Typ.Charset == uint32(types.CharsetLegacy) {
+			cloned := *col
+			cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+			def.Cols[i] = &cloned
 		}
 	}
 }
@@ -548,8 +545,7 @@ func tableDumpHasLegacyTextMetadata(def *plan.TableDef) bool {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isTableDumpTextType(col.Typ) {
 			hasText = true
 			if col.Typ.Charset == uint32(types.CharsetLegacy) {
 				return true
@@ -567,13 +563,10 @@ func normalizeTableDumpLegacyTextMetadata(def *plan.TableDef) {
 		if col == nil {
 			continue
 		}
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
-			if col.Typ.Charset == uint32(types.CharsetLegacy) {
-				cloned := *col
-				cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-				def.Cols[i] = &cloned
-			}
+		if isTableDumpTextType(col.Typ) && col.Typ.Charset == uint32(types.CharsetLegacy) {
+			cloned := *col
+			cloned.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+			def.Cols[i] = &cloned
 		}
 	}
 }

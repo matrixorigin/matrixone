@@ -244,6 +244,7 @@ func (builder *QueryBuilder) bindExternalScan(
 		return -1, nil, err
 	}
 
+	tableDef = loadScanTableDef(tableDef)
 	if err := checkNullMap(stmt, tableDef.Cols, ctx); err != nil {
 		return -1, nil, err
 	}
@@ -351,6 +352,16 @@ func loadAssignmentIgnore(stmt *tree.Load) bool {
 	return stmt.Local && !replace
 }
 
+// loadNeedsAssignmentCast reports whether LOAD assigns the value it reads
+// for a column of type typ through an explicit assignment cast: BLOB / TEXT
+// payload limits and MEDIUMINT range are not proven by the scan type, and
+// TIME, attributed DECIMAL and RuneX (loadTimeInputType) are read as text.
+func loadNeedsAssignmentCast(typ plan.Type) bool {
+	id := types.T(typ.Id)
+	return id == types.T_blob || id == types.T_text || id == types.T_time ||
+		isMediumIntPlanType(typ) || isAttributedDecimalPlanType(typ) || id.IsRune()
+}
+
 func (builder *QueryBuilder) applyLoadAssignmentCasts(
 	tableDef *plan.TableDef,
 	insertColToExpr map[string]*plan.Expr,
@@ -358,9 +369,7 @@ func (builder *QueryBuilder) applyLoadAssignmentCasts(
 ) error {
 	for _, col := range tableDef.Cols {
 		expr, ok := insertColToExpr[col.Name]
-		if !ok || (col.Typ.Id != int32(types.T_blob) && col.Typ.Id != int32(types.T_text) &&
-			col.Typ.Id != int32(types.T_time) && !isMediumIntPlanType(col.Typ) &&
-			!isAttributedDecimalPlanType(col.Typ)) {
+		if !ok || !loadNeedsAssignmentCast(col.Typ) {
 			continue
 		}
 		// Attributed DECIMAL staged text takes the same admission -> assignment

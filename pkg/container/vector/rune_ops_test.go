@@ -229,3 +229,42 @@ func TestRuneTextAppenderRejects(t *testing.T) {
 	}
 	require.Zero(t, mp.CurrNB())
 }
+
+// TestRuneTextVector: the text vector of a RuneX vector is the CHAR(N) /
+// VARCHAR(N) vector of its texts, with its NULLs and constness.
+func TestRuneTextVector(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for x := int32(1); x <= types.MaxRuneLen; x++ {
+		vec, strs, isNull := runeVectorOf(t, x, types.CharsetUTF8, mp)
+		typ := *vec.GetType()
+		text, err := RuneTextVector(vec, mp)
+		require.NoError(t, err)
+		require.Equal(t, typ.RuneStringType(), *text.GetType())
+		require.Equal(t, vec.Length(), text.Length())
+		for i, s := range strs {
+			require.Equal(t, isNull[i], text.IsNull(uint64(i)))
+			if !isNull[i] {
+				require.Equal(t, s, text.GetStringAt(i))
+			}
+		}
+
+		con := NewVec(typ, mp)
+		require.NoError(t, GetConstSetFunction(typ, mp)(con, vec, int64(len(strs)-1), 5))
+		conText, err := RuneTextVector(con, mp)
+		require.NoError(t, err)
+		require.True(t, conText.IsConst())
+		require.Equal(t, 5, conText.Length())
+		require.Equal(t, strs[len(strs)-1], conText.GetStringAt(3))
+
+		null := NewConstNull(typ, 4, mp)
+		nullText, err := RuneTextVector(null, mp)
+		require.NoError(t, err)
+		require.True(t, nullText.IsConstNull())
+		require.Equal(t, 4, nullText.Length())
+
+		for _, v := range []*Vector{vec, text, con, conText, null, nullText} {
+			v.Free(mp)
+		}
+	}
+	require.Zero(t, mp.CurrNB())
+}

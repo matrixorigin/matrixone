@@ -944,6 +944,10 @@ func compareTupleValueWithVector(val any, vec *vector.Vector, rowIdx int) (int, 
 }
 
 func compareValueFromVector(vec *vector.Vector, rowIdx int) (any, error) {
+	if vec.GetType().Oid.IsRune() {
+		// the text of the CHAR(N) / VARCHAR(N) it stands for
+		return types.AppendRawRuneUTF8([]byte{}, vec.GetRawBytesAt(rowIdx)), nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_json:
 		return types.DecodeJson(vec.GetBytesAt(rowIdx)), nil

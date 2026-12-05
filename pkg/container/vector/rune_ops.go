@@ -84,3 +84,37 @@ func runeTextCompare[R types.RuneT](compare func(x, y []byte) int, a, b R) int {
 	var x, y [4 * types.MaxRuneLen]byte
 	return compare(types.RuneToBytes(x[:0], a), types.RuneToBytes(y[:0], b))
 }
+
+// RuneTextVector returns a new vector of the CHAR(N) / VARCHAR(N) type that v,
+// a RuneX vector, stands for (docs/design/20261204-rune-types.md), holding
+// the UTF-8 text of v's rows, with v's NULLs and constness: the form in which
+// code that writes strings out (export, ...) reads a RuneX column.
+func RuneTextVector(v *Vector, mp *mpool.MPool) (*Vector, error) {
+	typ := v.typ.RuneStringType()
+	switch {
+	case v.IsConstNull():
+		return NewConstNull(typ, v.Length(), mp), nil
+	case v.IsConst():
+		return NewConstBytes(typ, types.AppendRawRuneUTF8(nil, v.GetRawBytesAt(0)), v.Length(), mp)
+	}
+	out := NewVec(typ, mp)
+	if err := out.PreExtend(v.Length(), mp); err != nil {
+		out.Free(mp)
+		return nil, err
+	}
+	var buf []byte
+	for i := 0; i < v.Length(); i++ {
+		var err error
+		if v.IsNull(uint64(i)) {
+			err = AppendBytes(out, nil, true, mp)
+		} else {
+			buf = types.AppendRawRuneUTF8(buf[:0], v.GetRawBytesAt(i))
+			err = AppendBytes(out, buf, false, mp)
+		}
+		if err != nil {
+			out.Free(mp)
+			return nil, err
+		}
+	}
+	return out, nil
+}

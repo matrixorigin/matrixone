@@ -555,6 +555,9 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return nil, nil
 	}
+	if vec.GetType().Oid.IsRune() {
+		return string(types.AppendRawRuneUTF8(nil, vec.GetRawBytesAt(0))), nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		return vector.MustFixedColNoTypeCheck[bool](vec)[0], nil
@@ -2196,6 +2199,10 @@ func convertEngineColumnTypeToMysqlType(ctx context.Context, typ types.Type, col
 }
 
 func setMysqlColumnTypeInfo(ctx context.Context, typ types.Type, col *MysqlColumn) error {
+	if typ.Oid.IsRune() {
+		// a RuneX column is described as the CHAR(N) / VARCHAR(N) it stands for
+		typ = typ.RuneStringType()
+	}
 	if err := typ.ValidateCollation(); err != nil {
 		return err
 	}
