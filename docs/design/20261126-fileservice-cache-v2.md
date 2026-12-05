@@ -309,7 +309,7 @@ snapshots, `load_file` and datalinks, legacy column replay.
     the entries it still needs the same way, keeping those it took from the memory cache
     before the mark. Such reads honor `ExactRead` and `ColumnPrefetch`, and allocate their
     buffers outside the memory cache, evicting nothing;
-  - `ReadCache` and the direct memory lookup report a miss;
+  - `ReadCache`, the direct memory lookup and `IsWholeObjectCached` report a miss;
   - `DecodeFromBytes` that sees it reads no cache and decodes the caller's bytes into
     buffers outside the memory cache, without caching them or sharing its result with
     other decodes;
@@ -369,7 +369,10 @@ snapshots, `load_file` and datalinks, legacy column replay.
   check of the mark), writes and index-file `Put`. A delete trips the fences of its object before it stops its fills,
   forgets its size and makes its cached bytes unreadable. A publication whose fence is
   tripped registers no fill for reads to join, records no object size, and is not
-  published. A range file is stale from before its rename until its publication indexes
+  published. A fill registered before the delete is stopped by it: it is not joined, does
+  not count as caching the object, and records no size. So a fill the delete does not stop
+  is one registered after it, and a fill a read makes, which has no fence of its own, is
+  registered while the read is counted. A range file is stale from before its rename until its publication indexes
   it, which it does only while its fence is not tripped; an index-file entry is made
   readable only while its fence is not tripped. One published while the delete runs
   removes its file. So no cache file of a write, fill or prefetch begun before a delete is read after

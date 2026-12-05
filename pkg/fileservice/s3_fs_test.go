@@ -5313,9 +5313,9 @@ func TestFileDownloadPicksLiveObject(t *testing.T) {
 	slow, fast, stoppedFast := object(0, false), object(64<<10, false), object(64<<10, true)
 	f := &d.prefetchObjects
 	f.mu.Lock()
-	f.registerLocked(stoppedFast)
-	f.registerLocked(slow)
-	f.registerLocked(fast)
+	f.registerLocked(stoppedFast, nil)
+	f.registerLocked(slow, nil)
+	f.registerLocked(fast, nil)
 	f.mu.Unlock()
 	got, _ := d.fileDownload(diskPath, 100, 200)
 	require.Same(t, slow.download, got)

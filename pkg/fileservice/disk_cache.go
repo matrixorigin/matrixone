@@ -1049,7 +1049,7 @@ func (d *DiskCache) writeFileTo(
 			whole.endAt(size)
 		}
 		var ok bool
-		if ok, err = whole.admitWhole(); !ok {
+		if ok, err = whole.admitWhole(fc); !ok {
 			return false, err
 		}
 		if fillOf(ctx) != whole {
@@ -1813,6 +1813,9 @@ func IsWholeObjectCached(fs FileService, path string) bool {
 	}
 	p, err := ParsePath(path)
 	if err != nil {
+		return false
+	}
+	if s.ghosts.exist(cleanObjectPath(p.File)) {
 		return false
 	}
 	return s.diskCache.wholeObjectCached(p.File)

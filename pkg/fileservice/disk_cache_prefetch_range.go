@@ -1037,7 +1037,7 @@ func (d *DiskCache) registerFill(ctx context.Context, p *cacheFill, caching bool
 		return j, nil
 	}
 	p.closing, p.running, p.counted = closing, true, true
-	f.registerLocked(p)
+	f.registerLocked(p, nil)
 	f.reads.Add(1)
 	p.hold()
 	return p, nil
@@ -1134,11 +1134,20 @@ type prefetchObjects struct {
 	cancelReads context.CancelFunc
 }
 
-func (f *prefetchObjects) registerLocked(p *cacheFill) {
+// registerLocked registers p, unless fc, the fence the work that made p took before it
+// checked for a delete of the object, is tripped, and reports whether it did. A delete trips
+// fc before it stops, under f.mu, the fills registered; so a fill a delete does not stop
+// is one registered after the delete, and records nothing of the object from before it. A
+// fill a read makes has no fence: the read is counted before it checks for a delete.
+func (f *prefetchObjects) registerLocked(p *cacheFill, fc *fence) bool {
+	if fc.isTripped() {
+		return false
+	}
 	if f.m == nil {
 		f.m = make(map[string][]*cacheFill)
 	}
 	f.m[p.diskPath] = append(f.m[p.diskPath], p)
+	return true
 }
 
 func (f *prefetchObjects) forgetLocked(p *cacheFill) {
@@ -1346,7 +1355,7 @@ func (p *cacheFill) sizeFrom(layout objectLayout) (splitAt int64) {
 	return splitAt
 }
 
-// wholeFill returns the registered fill of the whole object at diskPath whose download
+// wholeFill returns the live registered fill of the whole object at diskPath whose download
 // started, of the index-file cache when index is set, or nil.
 func (d *DiskCache) wholeFill(diskPath string, index bool) *cacheFill {
 	f := &d.prefetchObjects
@@ -1357,7 +1366,7 @@ func (d *DiskCache) wholeFill(diskPath string, index bool) *cacheFill {
 
 func (f *prefetchObjects) wholeFillLocked(diskPath string, index bool) *cacheFill {
 	for _, p := range f.m[diskPath] {
-		if p.whole && p.index == index && p.joinableDownload() != nil {
+		if p.whole && p.index == index && p.live() && p.joinableDownload() != nil {
 			return p
 		}
 	}
@@ -1387,8 +1396,9 @@ func (p *cacheFill) endAt(size int64) {
 // admitWhole registers p, a whole-object download, unless a prefetch registered it. It
 // reports false when the download is skipped, as for bytes another fill of its cache
 // holds, or with why it stopped; a delete of the object or the closing of the cache stops
-// it as a cancel does.
-func (p *cacheFill) admitWhole() (bool, error) {
+// it as a cancel does, and so does fc, the fence of its publication, tripped before it
+// registers.
+func (p *cacheFill) admitWhole(fc *fence) (bool, error) {
 	d := p.d
 	f := &d.prefetchObjects
 	f.mu.Lock()
@@ -1407,8 +1417,10 @@ func (p *cacheFill) admitWhole() (bool, error) {
 		return false, nil
 	}
 	if !p.running {
+		if !f.registerLocked(p, fc) {
+			return false, nil
+		}
 		p.closing, p.running, p.counted = closing, true, true
-		f.registerLocked(p)
 		f.reads.Add(1)
 	}
 	p.stopOnClose = context.AfterFunc(p.closing, p.cancel)

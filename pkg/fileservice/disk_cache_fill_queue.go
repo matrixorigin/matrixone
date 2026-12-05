@@ -202,7 +202,7 @@ const rangeFillPolicy = SkipMemoryCacheWrites | SkipFullFilePreloads | ColumnPre
 // addFills makes waiting background fills of the bytes req asks for, have reporting
 // whether they are cached. Bytes a waiting fill of the same cache holds merge into it,
 // bytes a running fill holds need nothing more, and the other bytes get fills of their
-// own. It adds none once fc, the fence of the prefetch, is tripped.
+// own. It registers none once fc, the fence of the prefetch, is tripped.
 func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc *fence) {
 	if !req.Scan.live() {
 		return
@@ -231,13 +231,12 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// A delete trips fc before it stops the fills of the object under f.mu.
-	if f.closed || fc.isTripped() {
+	if f.closed {
 		return
 	}
 	defer d.startFillsLocked()
 	if pieces == nil {
-		d.addWholeLocked(req, key, src)
+		d.addWholeLocked(req, key, src, fc)
 		return
 	}
 	for _, o := range f.m[key.diskPath] {
@@ -265,7 +264,7 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc
 	for _, r := range pieces {
 		p := d.newFill(req.FilePath, r.Offset, r.Offset+r.Size, src)
 		p.req, p.index = req, key.index
-		d.pushFillLocked(p)
+		d.pushFillLocked(p, fc)
 	}
 }
 
@@ -284,7 +283,7 @@ func (d *DiskCache) countCached() {
 // addWholeLocked is addFills of req, a request of the whole object of key, the range
 // [0, req.Size): it merges into a live fill of the cache holding those bytes, waiting, or
 // is a fill of its own.
-func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSource) {
+func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSource, fc *fence) {
 	f := &d.prefetchObjects
 	end := req.Size
 	if end <= 0 {
@@ -304,15 +303,19 @@ func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSo
 			return
 		}
 	}
-	d.pushFillLocked(whole)
+	d.pushFillLocked(whole, fc)
 }
 
-// pushFillLocked registers p, a new waiting background fill, unless it does not fit the
-// bytes of the waiting background fills, and reports whether it did.
-func (d *DiskCache) pushFillLocked(p *cacheFill) bool {
+// pushFillLocked registers p, a new waiting background fill of a prefetch whose fence is
+// fc, unless it does not fit the bytes of the waiting background fills, and reports
+// whether it did.
+func (d *DiskCache) pushFillLocked(p *cacheFill, fc *fence) bool {
 	f := &d.prefetchObjects
 	if !d.roomLocked(p) {
 		metric.FSPrefetchDroppedCounter.Inc()
+		return false
+	}
+	if !f.registerLocked(p, fc) {
 		return false
 	}
 	f.fillSeq++
@@ -322,7 +325,6 @@ func (d *DiskCache) pushFillLocked(p *cacheFill) bool {
 	}
 	heap.Push(&f.waitingFills, p)
 	f.queuedBytes += p.size()
-	f.registerLocked(p)
 	metric.FSPrefetchQueuedCounter.Inc()
 	return true
 }
@@ -566,17 +568,15 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		return nil
 	}
 	req.FilePath = path.File
-	// A prefetch fences its object before it checks for a delete, and adds no fill once a
-	// delete trips the fence.
-	var fc *fence
-	if s.diskCache != nil && req.Size > 0 && req.Scan.live() {
-		key := s.diskCache.objectKey(req.FilePath)
-		fc = s.diskCache.pub.fence(key)
-		defer s.diskCache.pub.unfence(key, fc)
-	}
-	if s.ghosts.exist(cleanObjectPath(path.File)) {
+	if s.diskCache == nil || req.Size <= 0 || !req.Scan.live() {
 		return nil
 	}
+	// A prefetch adds no fill once a delete trips its fence.
+	fc, release, ok := s.fencePrefetch(req.FilePath)
+	if !ok {
+		return nil
+	}
+	defer release()
 	// An object the index-file cache holds is not downloaded into the disk cache, nor one
 	// that cannot fill it.
 	if policy := GetFileServicePolicy(ctx); s.indexObject(policy) {
@@ -589,14 +589,12 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		}
 		req.indexObject = true
 	}
-	if s.diskCache != nil && req.Size > 0 && req.Scan.live() {
-		have := s.haveObject(req)
-		var src objectSource
-		if !have {
-			src = s.source(req.FilePath)
-		}
-		s.diskCache.addFills(req, have, src, fc)
+	have := s.haveObject(req)
+	var src objectSource
+	if !have {
+		src = s.source(req.FilePath)
 	}
+	s.diskCache.addFills(req, have, src, fc)
 	return nil
 }
 

@@ -3679,3 +3679,115 @@ func TestDeleteMarkedDecodeAllocatesOutsideCache(t *testing.T) {
 		}
 	}
 }
+
+// A PrefetchFile held after its check for a delete records no size once the delete
+// returns. The control lets the prefetch end before the delete.
+func TestDeletePrefetchFileBegunBeforeRecordsNoSize(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_prefetch_finishes_before_delete"
+		if delayed {
+			name = "prefetch_resumes_after_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			old := bytes.Repeat([]byte("o"), 4096)
+			putObject(t, fs, "object", old)
+
+			gate := &prefetchValueGate{Context: ctx, entered: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				done <- fs.PrefetchFile(gate, "object")
+			}()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, gate.entered, "PrefetchFile after its mark check")
+			if !delayed {
+				unblock()
+				require.NoError(t, <-done)
+				flushPublishers(fs)
+				_, known := fs.diskCache.prefetched.size(fs.diskCache.objectKey("object"))
+				require.True(t, known, "control must have cached the object size")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.False(t, fs.ghosts.exist("object"))
+			putObject(t, fs, "object", old)
+			if delayed {
+				unblock()
+				require.NoError(t, <-done)
+				flushPublishers(fs)
+			}
+			size, known := fs.diskCache.prefetched.size(fs.diskCache.objectKey("object"))
+			require.False(t, known, "pre-delete prefetch recorded object size %d after delete returned", size)
+		})
+	}
+}
+
+// IsWholeObjectCached reports a miss while the object is being deleted. The control asks
+// after the delete returns.
+func TestDeleteWholeObjectHintMissesWhileDeleting(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		name := "control_delete_finishes_before_hint"
+		if during {
+			name = "hint_while_delete_is_marked"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			require.NoError(t, writeInMemory(ctx, fs, "object", bytes.Repeat([]byte("o"), 4096)))
+			flushPublishers(fs)
+			require.True(t, IsWholeObjectCached(fs, "object"))
+
+			gate := &gatedStorageDelete{ObjectStorage: fs.server.raw, entered: make(chan struct{}), release: make(chan struct{})}
+			fs.server.raw = gate
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			done := make(chan error, 1)
+			finished := make(chan struct{})
+			go func() { defer close(finished); done <- fs.Delete(ctx, "object") }()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, gate.entered, "marked delete at storage")
+			require.True(t, fs.ghosts.exist("object"))
+			if !during {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			hit := IsWholeObjectCached(fs, "object")
+			unblock()
+			if during {
+				require.NoError(t, <-done)
+			}
+			require.False(t, hit, "whole-object hint reported cached while delete was marked")
+		})
+	}
+}
+
+// A whole fill a delete stopped does not count as caching the object while it ends, so the
+// object written again is prefetched. The control lets the fill end before the check.
+func TestDeleteStoppedWholeFillDoesNotCountAsCaching(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control_fill_ended", true: "stopped_fill_running"}[stopped], func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			old := bytes.Repeat([]byte("o"), 4096)
+			putObject(t, fs, "object", old)
+			b := &blockingStorage{ObjectStorage: fs.server.raw, started: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(b.release) })
+			t.Cleanup(unblock)
+			fs.server.raw, fs.streams = b, b
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: int64(len(old))}))
+			waitClosed(t, b.started, "whole download")
+			require.Eventually(t, func() bool { return d.wholeFill(d.objectKey("object"), false) != nil }, 5*time.Second, time.Millisecond)
+			require.NoError(t, fs.Delete(ctx, "object"))
+			putObject(t, fs, "object", bytes.Repeat([]byte("n"), 8192))
+			if !stopped {
+				unblock()
+				require.Eventually(t, func() bool { return !d.fillsUnderWay("object") }, 5*time.Second, time.Millisecond)
+			}
+			require.Nil(t, d.wholeFill(d.objectKey("object"), false), "a fill a delete stopped still counts as caching the object")
+			require.False(t, fs.haveObject(ObjectPrefetch{FilePath: "object", Size: 8192}))
+		})
+	}
+}

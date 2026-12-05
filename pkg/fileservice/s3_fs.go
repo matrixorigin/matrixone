@@ -521,6 +521,20 @@ func (s *S3FS) WholeObjectPreloadSkipped(filePath string, group uint64) bool {
 	return s.diskCache.preloads.narrowRead(s.diskCache.objectKey(path.File), group, s.diskCache.wholeObjectFits)
 }
 
+// fencePrefetch fences the object at file in the disk cache before it checks for a delete
+// of it, so a delete that the check misses trips the fence. It reports false, with nothing
+// to release, when the object is being deleted.
+func (s *S3FS) fencePrefetch(file string) (*fence, func(), bool) {
+	key := s.diskCache.objectKey(file)
+	fc := s.diskCache.pub.fence(key)
+	release := func() { s.diskCache.pub.unfence(key, fc) }
+	if s.ghosts.exist(cleanObjectPath(file)) {
+		release()
+		return nil, nil, false
+	}
+	return fc, release, true
+}
+
 func (s *S3FS) PrefetchFile(ctx context.Context, filePath string) error {
 	return s.prefetchFile(ctx, filePath, 0)
 }
@@ -534,11 +548,16 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 	if err != nil {
 		return err
 	}
-	if s.ghosts.exist(cleanObjectPath(path.File)) {
+	if s.diskCache == nil {
 		return nil
 	}
+	fc, release, ok := s.fencePrefetch(path.File)
+	if !ok {
+		return nil
+	}
+	defer release()
 	// An index object is filled only into the index-file cache.
-	if s.diskCache == nil || s.indexObject(GetFileServicePolicy(ctx)) && !s.indexObjectFillable(GetFileServicePolicy(ctx)) {
+	if s.indexObject(GetFileServicePolicy(ctx)) && !s.indexObjectFillable(GetFileServicePolicy(ctx)) {
 		return nil
 	}
 
@@ -570,7 +589,7 @@ func (s *S3FS) prefetchFile(ctx context.Context, filePath string, splitAt int64)
 		storageFill,
 		layout,
 		target,
-		nil,
+		fc,
 	); err != nil {
 		return err
 	}
@@ -1082,6 +1101,13 @@ func closeStreams(vector *IOVector) {
 	}
 }
 
+// countRead counts a read of the object of key in, then reports whether the object is being
+// deleted.
+func (s *S3FS) countRead(count *countedRead, key string) bool {
+	count.enter(&s.ghosts, key)
+	return s.ghosts.exist(key)
+}
+
 // readEntries reads the entries of vector, of the object of key, for Read, counting the read
 // in count; pathErr is the error parsing its path.
 func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pathErr error, count *countedRead) (err error) {
@@ -1153,11 +1179,8 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 	// runtime.Goexit, the remaining registered updates still run.
 	// A read that may take bytes from caller-supplied caches is counted before it does: it
 	// may add them to the memory cache.
-	if len(vector.Caches) > 0 {
-		count.enter(&s.ghosts, key)
-		if s.ghosts.exist(key) {
-			return s.readUncached(ctx, vector)
-		}
+	if len(vector.Caches) > 0 && s.countRead(count, key) {
+		return s.readUncached(ctx, vector)
 	}
 
 	var updatesBuf [4]func(context.Context, *ioGeneration)
@@ -1230,11 +1253,8 @@ read_memory_cache:
 	// A read the memory cache did not serve whole may cache what it reads, in memory or on
 	// disk, so it is counted until it returns: a delete of its object completes after it.
 	// One begun while the object is being deleted reads object storage.
-	if !count.counted {
-		count.enter(&s.ghosts, key)
-		if s.ghosts.exist(key) {
-			return s.readUncached(ctx, vector)
-		}
+	if !count.counted && s.countRead(count, key) {
+		return s.readUncached(ctx, vector)
 	}
 
 read_disk_cache:

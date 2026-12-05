@@ -1065,10 +1065,7 @@ func (d *DiskCache) startDownload(p *cacheFill, o *objectDownload, fc *fence) bo
 		f := &d.prefetchObjects
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if fc.isTripped() {
-			return false
-		}
-		f.registerLocked(p)
+		return f.registerLocked(p, fc)
 	}
 	return true
 }
