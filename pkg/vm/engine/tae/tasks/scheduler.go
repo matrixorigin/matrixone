@@ -16,7 +16,6 @@ package tasks
 
 import (
 	"context"
-	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
@@ -52,18 +51,10 @@ type TaskScheduler interface {
 	GetPenddingLSNCnt() uint64
 }
 
-// cancellationConcurrency bounds admitted asynchronous cleanups and allows the
-// accepted cleanup batch to drain concurrently during shutdown.
-const cancellationConcurrency = 4
-
 type BaseScheduler struct {
 	ops.OpWorker
 	idAlloc     *common.IdAllocator
 	Dispatchers map[TaskType]Dispatcher
-	cancelC     chan Task
-	cancelSlots chan struct{}
-	cancelWG    sync.WaitGroup
-	stopOnce    sync.Once
 }
 
 func NewBaseScheduler(ctx context.Context, name string) *BaseScheduler {
@@ -71,58 +62,18 @@ func NewBaseScheduler(ctx context.Context, name string) *BaseScheduler {
 		OpWorker:    *ops.NewOpWorker(ctx, name),
 		idAlloc:     common.NewIdAllocator(1),
 		Dispatchers: make(map[TaskType]Dispatcher),
-		cancelC:     make(chan Task, cancellationConcurrency),
-		cancelSlots: make(chan struct{}, cancellationConcurrency),
 	}
 	scheduler.ExecFunc = scheduler.doDispatch
 	return scheduler
-}
-
-func (s *BaseScheduler) Start() {
-	for i := 0; i < cancellationConcurrency; i++ {
-		s.cancelWG.Add(1)
-		go func() {
-			defer s.cancelWG.Done()
-			for task := range s.cancelC {
-				RejectTask(task)
-			}
-		}()
-	}
-	s.OpWorker.Start()
 }
 
 func (s *BaseScheduler) RegisterDispatcher(t TaskType, dispatcher Dispatcher) {
 	s.Dispatchers[t] = dispatcher
 }
 
-type CancellationReserver interface {
-	ReserveCancellation() *CancellationReservation
-}
-
-func (s *BaseScheduler) ReserveCancellation() *CancellationReservation {
-	select {
-	case s.cancelSlots <- struct{}{}:
-		return &CancellationReservation{slots: s.cancelSlots}
-	default:
-		return nil
-	}
-}
-
 func (s *BaseScheduler) Schedule(task Task) error {
 	// task.AttachID(s.idAlloc())
-	scoped, ok := task.(*ScopedFnTask)
-	if ok && scoped.cancelFn != nil && scoped.cancelReservation == nil {
-		scoped.cancelReservation = s.ReserveCancellation()
-		if scoped.cancelReservation == nil {
-			// Without a reservation the caller retains cleanup ownership and handles
-			// this immediate scheduling rejection synchronously.
-			return ErrSchedule
-		}
-	}
 	if !s.SendOp(task) {
-		if ok {
-			scoped.releaseCancellation()
-		}
 		return ErrSchedule
 	}
 	return nil
@@ -135,30 +86,12 @@ func (s *BaseScheduler) doDispatch(op iops.IOp) {
 		logutil.Errorf("No dispatcher found for %d[T] Task", task.Type())
 		panic(ErrDispatcherNotFound)
 	}
-	if dispatcher.Dispatch(task) {
-		return
-	}
-	scoped, ok := task.(*ScopedFnTask)
-	if !ok || scoped.cancelFn == nil {
-		RejectTask(task)
-		return
-	}
-	select {
-	case s.cancelC <- task:
-	default:
-		// Every accepted slow cleanup owns a reservation until Execute or Cancel
-		// finishes, which guarantees queue capacity at this point.
-		panic("tae: cancellation reservation invariant violated")
-	}
+	dispatcher.Dispatch(task)
 }
 
 func (s *BaseScheduler) Stop() {
-	s.stopOnce.Do(func() {
-		s.OpWorker.Stop()
-		close(s.cancelC)
-		s.cancelWG.Wait()
-		for _, d := range s.Dispatchers {
-			d.Close()
-		}
-	})
+	s.OpWorker.Stop()
+	for _, d := range s.Dispatchers {
+		d.Close()
+	}
 }

@@ -20,7 +20,26 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/logutil"
 )
+
+// DeleteFiles cleans uncommitted output without using scheduler or WAL workers.
+// The caller retains ownership until this function returns.
+func DeleteFiles(fs fileservice.FileService, names ...string) {
+	if len(names) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if err := DeleteFileWithRetry(ctx, fs, name); err != nil {
+			logutil.Warnf("delete uncommitted output %s: %v", name, err)
+		}
+	}
+}
 
 const (
 	outputCleanupMaxAttempts = 3

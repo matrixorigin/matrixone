@@ -36,16 +36,14 @@ func NewBaseEventHandler(ctx context.Context, name string) *BaseTaskHandler {
 	return h
 }
 
-func (h *BaseTaskHandler) Enqueue(task Task) bool {
-	return h.SendOp(task)
-}
-
-// RejectTask completes cleanup before publishing rejection to waiters and observers.
-func RejectTask(task Task) {
-	if err := task.Cancel(); err != nil {
-		logutil.Warnf("%v", err)
+func (h *BaseTaskHandler) Enqueue(task Task) {
+	if !h.SendOp(task) {
+		task.SetError(ErrTaskHandleEnqueue)
+		err := task.Cancel()
+		if err != nil {
+			logutil.Warnf("%v", err)
+		}
 	}
-	task.SetError(ErrTaskHandleEnqueue)
 }
 
 func (h *BaseTaskHandler) Execute(task Task) {

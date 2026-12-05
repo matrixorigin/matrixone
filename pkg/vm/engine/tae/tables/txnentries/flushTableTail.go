@@ -17,7 +17,6 @@ package txnentries
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"time"
 
@@ -39,7 +38,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -53,6 +51,7 @@ type flushTableTailEntry struct {
 	aobjHandles      []handle.Object
 	createdObjHandle handle.Object
 	createdMergeFile string
+	snapshotFiles    []string
 	transMappings    api.TransferMaps
 
 	atombstonesMetas        []*catalog.ObjectEntry
@@ -72,7 +71,6 @@ type flushTableTailEntry struct {
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
 	transferredDels      transferredDeleteSet
-	cleanupReservation   *tasks.CancellationReservation
 }
 
 func NewFlushTableTailEntry(
@@ -90,8 +88,8 @@ func NewFlushTableTailEntry(
 	createdTombstoneHandles handle.Object,
 	createdMergedTombstoneFile string,
 	rt *dbutils.Runtime,
-	cleanupReservation *tasks.CancellationReservation,
-) (*flushTableTailEntry, error) {
+	snapshotFiles []string,
+) (_ *flushTableTailEntry, err error) {
 
 	entry := &flushTableTailEntry{
 		txn:                     txn,
@@ -107,8 +105,14 @@ func NewFlushTableTailEntry(
 		createdTombstoneHandles: createdTombstoneHandles,
 		createdDeletesFile:      createdMergedTombstoneFile,
 		rt:                      rt,
-		cleanupReservation:      cleanupReservation,
+		snapshotFiles:           snapshotFiles,
 	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			entry.RollbackTransferState()
+		}
+	}()
 
 	if entry.transMappings != nil {
 		if entry.createdObjHandle != nil {
@@ -132,6 +136,7 @@ func NewFlushTableTailEntry(
 		}
 	}
 
+	prepared = true
 	return entry, nil
 }
 
@@ -149,7 +154,6 @@ func (entry *flushTableTailEntry) addTransferPages(ctx context.Context) error {
 			continue
 		}
 		id := entry.aobjHandles[i].Fingerprint()
-		entry.pageIds = append(entry.pageIds, id)
 		objectIDs := []*objectio.ObjectId{entry.createdObjHandle.GetID()}
 		page := model.NewTransferHashPage(
 			id,
@@ -190,7 +194,9 @@ func (entry *flushTableTailEntry) addTransferPages(ctx context.Context) error {
 		} else {
 			page.SetBornTS(now)
 		}
-		entry.rt.TransferTable.AddPage(page)
+		if !entry.rt.TransferTable.AddPage(page) {
+			entry.pageIds = append(entry.pageIds, page.ID())
+		}
 	}
 	duration += time.Since(start)
 	v2.TransferPageFlushLatencyHistogram.Observe(duration.Seconds())
@@ -335,98 +341,41 @@ func (entry *flushTableTailEntry) PrepareCommit() error {
 	return nil
 }
 
-// PrepareRollback remove transfer page and written files
-func (entry *flushTableTailEntry) PrepareRollback() (err error) {
+// RollbackTransferState removes only pages and delete mappings owned by this entry.
+func (entry *flushTableTailEntry) RollbackTransferState() {
 	entry.transferredDels = nil
-	logutil.Warn(
-		"[FLUSH-PREPARE-ROLLBACK]",
-		zap.String("task", entry.taskName),
-	)
-	// remove transfer page
 	for _, id := range entry.pageIds {
-		_ = entry.rt.TransferTable.DeletePage(id)
+		entry.rt.TransferTable.DeletePage(id)
 	}
-
+	entry.pageIds = nil
 	for _, blkID := range entry.delTbls {
 		if blkID != nil {
 			entry.rt.TransferDelsMap.DeleteDelsForBlk(*blkID)
 		}
 	}
+	entry.delTbls = nil
+}
 
-	// why not clean TranDel?
-	// 1. There's little tiny chance for a txn to fail after PrepareCommit
-	// 2. If txn failed, no txn will see the transfered deletes,
-	//    so no one will consult the TransferDelsMap about the right commite time.
-	//    It's ok to leave the DelsMap fade away naturally.
-
-	// remove written file
-	fs := entry.rt.Fs
-
-	// object for snapshot read of aobjects
-	aobjNames := make([]string, 0, len(entry.aobjMetas))
-	for _, obj := range entry.aobjMetas {
-		if !obj.HasPersistedData() {
-			logutil.Info(
-				"[FLUSH-PREPARE-ROLLBACK]",
-				zap.String("task", entry.taskName),
-				zap.String("extra-info", fmt.Sprintf("skip empty ablk %s when rollback", obj.ID().String())),
-			)
-			continue
-		}
-		seg := obj.ID().Segment()
-		name := objectio.BuildObjectName(seg, 0).String()
-		aobjNames = append(aobjNames, name)
-	}
-	for _, obj := range entry.atombstonesMetas {
-		if !obj.HasPersistedData() {
-			logutil.Infof("[FlushTabletail] skip empty atombstone %s when rollback", obj.ID().String())
-			continue
-		}
-		seg := obj.ID().Segment()
-		name := objectio.BuildObjectName(seg, 0).String()
-		aobjNames = append(aobjNames, name)
-	}
-
-	names := append([]string{}, aobjNames...)
+// PrepareRollback stages owned files for the transaction caller to clean.
+func (entry *flushTableTailEntry) PrepareRollback() error {
+	logutil.Warn("[FLUSH-PREPARE-ROLLBACK]", zap.String("task", entry.taskName))
+	entry.RollbackTransferState()
+	names := entry.snapshotFiles
+	entry.snapshotFiles = nil
 	if entry.createdDeletesFile != "" {
 		names = append(names, entry.createdDeletesFile)
+		entry.createdDeletesFile = ""
 	}
 	if entry.createdMergeFile != "" {
 		names = append(names, entry.createdMergeFile)
+		entry.createdMergeFile = ""
 	}
-	reservation := entry.cleanupReservation
-	entry.cleanupReservation = nil
-	if len(names) == 0 {
-		reservation.Release()
-		return nil
-	}
-	cleanup := func() error {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback)
-		defer cancel()
-		var firstErr error
-		for _, name := range names {
-			if deleteErr := dbutils.DeleteFileWithRetry(ctx, fs, name); deleteErr != nil {
-				logutil.Warnf("[FlushTabletail] delete rollback output %s: %v", name, deleteErr)
-				if firstErr == nil {
-					firstErr = deleteErr
-				}
-			}
-		}
-		return firstErr
-	}
-	ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
-	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); scheduleErr != nil {
-		logutil.Warnf("[FlushTabletail] schedule rollback output cleanup: %v", scheduleErr)
-		defer reservation.Release()
-		return cleanup()
-	}
+	entry.txn.GetStore().AddRollbackFiles(names...)
 	return nil
 }
 
 // ApplyCommit Gc in memory deletes and update table compact status
 func (entry *flushTableTailEntry) ApplyCommit(_ string) (err error) {
-	entry.cleanupReservation.Release()
-	entry.cleanupReservation = nil
 	for _, obj := range entry.aobjMetas {
 		_ = obj.GetObjectData().TryUpgrade()
 	}

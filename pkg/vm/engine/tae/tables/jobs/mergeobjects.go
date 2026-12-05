@@ -64,7 +64,6 @@ type mergeObjectsTask struct {
 
 	createdOutputNames       []string
 	createdOutputsRegistered bool
-	cleanupReservation       *tasks.CancellationReservation
 
 	level int8
 	note  string
@@ -199,9 +198,6 @@ func newMergeObjectsTask(
 	task.attrs = append(task.attrs, objectio.TombstoneAttr_CommitTs_Attr)
 	task.BaseTask = tasks.NewBaseTask(task, tasks.DataCompactionTask, ctx)
 
-	if task.targetObjSize > 0 {
-		task.arena = objectio.GetArena(objectio.ArenaLarge)
-	}
 	return
 }
 
@@ -468,15 +464,8 @@ func (task *mergeObjectsTask) Name() string {
 }
 
 func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
-	if task.cleanupReservation, err = reserveTaskCleanup(task.rt); err != nil {
-		// Fail before creating output files; no cleanup is needed on this path.
-		return err
-	}
 	phaseDesc := ""
 	defer func() {
-		reservation := task.cleanupReservation
-		task.cleanupReservation = nil
-		defer reservation.Release()
 		if task.arena != nil {
 			task.arena.Reset()
 			objectio.PutArena(task.arena)
@@ -505,27 +494,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		if task.createdOutputsRegistered || len(task.createdOutputNames) == 0 {
 			return
 		}
-		fs := task.rt.Fs
-		cleanup := func() error {
-			ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
-			defer cancel()
-			var firstErr error
-			for _, name := range task.createdOutputNames {
-				if deleteErr := dbutils.DeleteFileWithRetry(ctx, fs, name); deleteErr != nil {
-					logutil.Warnf("[MergeObjects] delete failed task output %s: %v", name, deleteErr)
-					if firstErr == nil {
-						firstErr = deleteErr
-					}
-				}
-			}
-			return firstErr
-		}
-		// For IO tasks, dispatch by round robin; scope can be nil. CancelCB
-		// also covers rejection after scheduler admission.
-		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup, CancelReservation: reservation}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
-			logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
-			_ = cleanup()
-		}
+		dbutils.DeleteFiles(task.rt.Fs, task.createdOutputNames...)
 	}()
 	begin := time.Now()
 
@@ -544,6 +513,9 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 	if task.HasBigDelEvent() {
 		return moerr.NewInternalErrorNoCtxf("LockMerge give up in exec %v", task.Name())
 	}
+	if task.targetObjSize > 0 {
+		task.arena = objectio.GetArena(objectio.ArenaLarge)
+	}
 	phaseDesc = "1-DoMergeAndWrite"
 	if err = mergesort.DoMergeAndWrite(ctx, task.txn.String(), sortkeyPos, task); err != nil {
 		return err
@@ -557,15 +529,11 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		task.commitEntry,
 		task.transferTable,
 		task.rt,
-		task.cleanupReservation,
 		task.isTombstone,
 	); err != nil {
 		return err
 	}
 	task.createdOutputsRegistered = true
-	if len(task.createdBObjs) > 0 {
-		task.cleanupReservation = nil
-	}
 
 	if task.isTombstone {
 		v2.TaskTombstoneMergeDurationHistogram.Observe(time.Since(begin).Seconds())
@@ -583,12 +551,11 @@ func HandleMergeEntryInTxn(
 	entry *api.MergeCommitEntry,
 	transferTable *mergesort.TransferTable,
 	rt *dbutils.Runtime,
-	cleanupReservation *tasks.CancellationReservation,
 	isTombstone bool,
 ) (createdObjs []*catalog.ObjectEntry, err error) {
 	transferTableOwned := true
 	defer func() {
-		if err != nil && transferTableOwned && transferTable != nil {
+		if transferTableOwned && transferTable != nil {
 			transferTable.Release()
 		}
 	}()
@@ -604,7 +571,6 @@ func HandleMergeEntryInTxn(
 
 	mergedObjs := make([]*catalog.ObjectEntry, 0, len(entry.MergedObjs))
 	createdObjs = make([]*catalog.ObjectEntry, 0, len(entry.CreatedObjs))
-	ids := make([]*common.ID, 0, len(entry.MergedObjs)*2)
 
 	// drop merged blocks and objects
 	for _, item := range entry.MergedObjs {
@@ -656,9 +622,8 @@ func HandleMergeEntryInTxn(
 		createdObjs = append(createdObjs, obj.GetMeta().(*catalog.ObjectEntry))
 	}
 
-	if len(createdObjs) == 0 {
-		cleanupReservation = nil
-	}
+	// The constructor owns the transfer table, including on error or panic.
+	transferTableOwned = false
 	txnEntry, err := txnentries.NewMergeObjectsEntry(
 		ctx,
 		txn,
@@ -669,30 +634,21 @@ func HandleMergeEntryInTxn(
 		transferTable,
 		isTombstone,
 		rt,
-		cleanupReservation,
 	)
-	// NewMergeObjectsEntry owns transferTable even when its preparation fails:
-	// its error path rolls the transfer state back before returning.
-	transferTableOwned = false
 	if err != nil {
 		return nil, err
 	}
 
-	if isTombstone {
-		if err = txn.LogTxnEntry(
-			entry.DbId, entry.TblId, txnEntry, nil, ids,
-		); err != nil {
+	entryRegistered := false
+	defer func() {
+		if !entryRegistered {
 			txnEntry.RollbackTransferState()
-			return nil, err
 		}
-	} else {
-		if err = txn.LogTxnEntry(
-			entry.DbId, entry.TblId, txnEntry, ids, nil,
-		); err != nil {
-			txnEntry.RollbackTransferState()
-			return nil, err
-		}
+	}()
+	if err = txn.LogTxnEntry(entry.DbId, entry.TblId, txnEntry, nil, nil); err != nil {
+		return nil, err
 	}
+	entryRegistered = true
 
 	return createdObjs, nil
 }

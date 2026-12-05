@@ -17,7 +17,6 @@ package txnentries
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -42,7 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
 type mergeObjectsEntry struct {
@@ -62,7 +60,6 @@ type mergeObjectsEntry struct {
 	transferredDels      transferredDeleteSet
 	collectTs            types.TS
 	transCntBeforeCommit int
-	cleanupReservation   *tasks.CancellationReservation
 }
 
 func NewMergeObjectsEntry(
@@ -74,30 +71,29 @@ func NewMergeObjectsEntry(
 	transferTable *mergesort.TransferTable,
 	isTombstone bool,
 	rt *dbutils.Runtime,
-	cleanupReservation *tasks.CancellationReservation,
 ) (_ *mergeObjectsEntry, err error) {
+	entry := &mergeObjectsEntry{
+		txn:           txn,
+		relation:      relation,
+		createdObjs:   createdObjs,
+		droppedObjs:   droppedObjs,
+		transferTable: transferTable,
+		skipTransfer:  transferTable == nil,
+		rt:            rt,
+		isTombstone:   isTombstone,
+		taskName:      taskName,
+	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			entry.RollbackTransferState()
+		}
+	}()
 	totalCreatedBlkCnt := 0
 	for i, obj := range createdObjs {
 		createdObjs[i] = obj.GetLatestNode()
 		totalCreatedBlkCnt += createdObjs[i].BlockCnt()
 	}
-	entry := &mergeObjectsEntry{
-		txn:                txn,
-		relation:           relation,
-		createdObjs:        createdObjs,
-		droppedObjs:        droppedObjs,
-		transferTable:      transferTable,
-		skipTransfer:       transferTable == nil,
-		rt:                 rt,
-		isTombstone:        isTombstone,
-		taskName:           taskName,
-		cleanupReservation: cleanupReservation,
-	}
-	defer func() {
-		if err != nil {
-			entry.RollbackTransferState()
-		}
-	}()
 
 	startTS := entry.txn.GetStartTS()
 	if entry.rt.BigDeleteHinter.HasBigDelAfter(entry.relation.ID(), &startTS) {
@@ -131,6 +127,7 @@ func NewMergeObjectsEntry(
 			return nil, err
 		}
 	}
+	prepared = true
 	return entry, nil
 }
 
@@ -176,7 +173,6 @@ func (entry *mergeObjectsEntry) prepareTransferPage(ctx context.Context) error {
 			}
 			duration += time.Since(start)
 
-			entry.pageIds = append(entry.pageIds, id)
 			pages = append(pages, page)
 		}
 
@@ -216,7 +212,9 @@ func (entry *mergeObjectsEntry) prepareTransferPage(ctx context.Context) error {
 			// window instead of being evicted after the short ttl (5s).
 			status.page.SetBornTS(now.Add(model.GetDiskTTL() - model.GetTTL()))
 		}
-		entry.rt.TransferTable.AddPage(status.page)
+		if !entry.rt.TransferTable.AddPage(status.page) {
+			entry.pageIds = append(entry.pageIds, status.page.ID())
+		}
 	}
 
 	if k != entry.transferTable.Len() {
@@ -253,36 +251,7 @@ func (entry *mergeObjectsEntry) PrepareRollback() error {
 	for _, obj := range entry.createdObjs {
 		names = append(names, obj.ObjectName().String())
 	}
-	reservation := entry.cleanupReservation
-	entry.cleanupReservation = nil
-	return scheduleMergeOutputCleanup(entry.rt, names, reservation)
-}
-
-func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string, reservation *tasks.CancellationReservation) error {
-	if len(names) == 0 {
-		reservation.Release()
-		return nil
-	}
-	cleanup := func() error {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
-		defer cancel()
-		var result error
-		for _, name := range names {
-			if err := dbutils.DeleteFileWithRetry(ctx, rt.Fs, name); err != nil {
-				logutil.Warnf("[MergeObjects] delete rollback output %s: %v", name, err)
-				result = errors.Join(result, err)
-			}
-		}
-		return result
-	}
-	ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
-	if _, err := rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); err != nil {
-		// A pre-owned reservation avoids capacity rejection here. Terminal scheduler
-		// rejection still leaves cleanup ownership with this caller.
-		logutil.Warnf("[MergeObjects] schedule rollback output cleanup: %v", err)
-		defer reservation.Release()
-		return cleanup()
-	}
+	entry.txn.GetStore().AddRollbackFiles(names...)
 	return nil
 }
 
@@ -292,8 +261,6 @@ func (entry *mergeObjectsEntry) ApplyRollback() (err error) {
 }
 
 func (entry *mergeObjectsEntry) ApplyCommit(_ string) (err error) {
-	entry.cleanupReservation.Release()
-	entry.cleanupReservation = nil
 	return
 }
 

@@ -62,6 +62,8 @@ func (store *NoopTxnStore) PrepareWAL() error                    { return nil }
 func (store *NoopTxnStore) DoneWaitEvent(cnt int)            {}
 func (store *NoopTxnStore) AddWaitEvent(cnt int)             {}
 func (store *NoopTxnStore) AddTxnEntry(entry txnif.TxnEntry) {}
+func (store *NoopTxnStore) AddRollbackFiles(...string)       {}
+func (store *NoopTxnStore) CleanupRollbackFiles()            {}
 
 func (store *NoopTxnStore) CreateRelation(dbId uint64, def any) (rel handle.Relation, err error) {
 	return

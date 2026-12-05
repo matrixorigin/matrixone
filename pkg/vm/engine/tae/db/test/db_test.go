@@ -12345,47 +12345,67 @@ func TestMergeBlocks4(t *testing.T) {
 	tae.CheckRowsByScan(0, true)
 }
 
-func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+type tombstoneMergeFixture struct {
+	ctx      context.Context
+	tae      *testutil.TestEngine
+	schema   *catalog.Schema
+	batch    *containers.Batch
+	dataTxn  txnif.AsyncTxn
+	dataTask tasks.Task
+}
 
-	opts := config.WithLongScanAndCKPOpts(nil)
-	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer tae.Close()
+func newTombstoneMergeFixture(t *testing.T) *tombstoneMergeFixture {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	t.Cleanup(func() { _ = tae.Close() })
 	schema := catalog.MockSchemaAll(1, 0)
 	schema.Extra.BlockMaxRows = 8
 	schema.Extra.ObjectMaxBlocks = 5
 	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
-	defer bat.Close()
-	tae.CreateRelAndAppend(bat, true)
+	batch := catalog.MockBatch(schema, 10)
+	t.Cleanup(batch.Close)
+	tae.CreateRelAndAppend(batch, true)
 	tae.CompactBlocks(true)
-
-	dataTxn, dataRel := tae.GetRelation()
-	dataObj := testutil.GetOneBlockMeta(dataRel)
-	dataTask, err := jobs.NewMergeObjectsTask(
-		nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
-	)
+	txn, rel := tae.GetRelation()
+	t.Cleanup(func() {
+		if txn.GetTxnState(false) == txnif.TxnStateActive {
+			_ = txn.Rollback(context.Background())
+		}
+	})
+	obj := testutil.GetOneBlockMeta(rel)
+	task, err := jobs.NewMergeObjectsTask(nil, txn, []*catalog.ObjectEntry{obj}, tae.Runtime, 0, false)
 	require.NoError(t, err)
+	return &tombstoneMergeFixture{ctx: ctx, tae: tae, schema: schema, batch: batch, dataTxn: txn, dataTask: task}
+}
 
-	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer pkVec.Close()
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer rowIDVec.Close()
+func tombstoneDeleteVectors(t *testing.T, ctx context.Context, schema *catalog.Schema, bat *containers.Batch, rel handle.Relation) (*common.ID, containers.Vector, containers.Vector) {
+	t.Helper()
+	pks := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	t.Cleanup(pks.Close)
+	rows := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	t.Cleanup(rows.Close)
 	var dataID *common.ID
 	for i := 0; i < bat.Length(); i++ {
 		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
-		id, offset, err := deleteRel.GetByFilter(ctx, handle.NewEQFilter(pk))
+		id, offset, err := rel.GetByFilter(ctx, handle.NewEQFilter(pk))
 		require.NoError(t, err)
 		if dataID == nil {
 			dataID = id
 		}
-		rowIDVec.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(
-			*id.ObjectID(), id.BlockID.Sequence(), offset,
-		), false)
-		pkVec.Append(pk, false)
+		rows.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(*id.ObjectID(), id.BlockID.Sequence(), offset), false)
+		pks.Append(pk, false)
 	}
+	return dataID, rows, pks
+}
+
+func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
 	)
@@ -12470,48 +12490,11 @@ func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
 }
 
 func TestMergeBlocksWithTombstoneMergeCommittedInsideTransferRange(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer tae.Close()
-	schema := catalog.MockSchemaAll(1, 0)
-	schema.Extra.BlockMaxRows = 8
-	schema.Extra.ObjectMaxBlocks = 5
-	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
-	defer bat.Close()
-	tae.CreateRelAndAppend(bat, true)
-	tae.CompactBlocks(true)
-
-	// Fix the data merge snapshot before the delete. The merge output cannot
-	// observe the later tombstone and must transfer it before committing.
-	dataTxn, dataRel := tae.GetRelation()
-	dataObj := testutil.GetOneBlockMeta(dataRel)
-	dataTask, err := jobs.NewMergeObjectsTask(
-		nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
-	)
-	require.NoError(t, err)
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer pkVec.Close()
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer rowIDVec.Close()
-	var dataID *common.ID
-	for i := 0; i < bat.Length(); i++ {
-		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
-		id, offset, err := deleteRel.GetByFilter(ctx, handle.NewEQFilter(pk))
-		require.NoError(t, err)
-		if dataID == nil {
-			dataID = id
-		}
-		rowIDVec.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(
-			*id.ObjectID(), id.BlockID.Sequence(), offset,
-		), false)
-		pkVec.Append(pk, false)
-	}
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
 	)
@@ -12544,48 +12527,11 @@ func TestMergeBlocksWithTombstoneMergeCommittedInsideTransferRange(t *testing.T)
 }
 
 func TestMergeBlocksWithTombstoneMergeAfterCNDeleteRollback(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer tae.Close()
-	schema := catalog.MockSchemaAll(1, 0)
-	schema.Extra.BlockMaxRows = 8
-	schema.Extra.ObjectMaxBlocks = 5
-	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
-	defer bat.Close()
-	tae.CreateRelAndAppend(bat, true)
-	tae.CompactBlocks(true)
-
-	// Fix the data merge snapshot before the delete. The merge output cannot
-	// observe the later tombstone and must transfer it before committing.
-	dataTxn, dataRel := tae.GetRelation()
-	dataObj := testutil.GetOneBlockMeta(dataRel)
-	dataTask, err := jobs.NewMergeObjectsTask(
-		nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
-	)
-	require.NoError(t, err)
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer pkVec.Close()
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer rowIDVec.Close()
-	var dataID *common.ID
-	for i := 0; i < bat.Length(); i++ {
-		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
-		id, offset, err := deleteRel.GetByFilter(ctx, handle.NewEQFilter(pk))
-		require.NoError(t, err)
-		if dataID == nil {
-			dataID = id
-		}
-		rowIDVec.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(
-			*id.ObjectID(), id.BlockID.Sequence(), offset,
-		), false)
-		pkVec.Append(pk, false)
-	}
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
 	stats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
 	)
@@ -12624,47 +12570,11 @@ func TestMergeBlocksWithTombstoneMergeAfterCNDeleteRollback(t *testing.T) {
 }
 
 func TestMergeBlocksWithCNRewrittenTombstoneInsideTransferRange(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer tae.Close()
-	schema := catalog.MockSchemaAll(1, 0)
-	schema.Extra.BlockMaxRows = 8
-	schema.Extra.ObjectMaxBlocks = 5
-	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
-	defer bat.Close()
-	tae.CreateRelAndAppend(bat, true)
-	tae.CompactBlocks(true)
-
-	// Fix the data merge snapshot before either CN tombstone generation exists.
-	dataTxn, dataRel := tae.GetRelation()
-	dataObj := testutil.GetOneBlockMeta(dataRel)
-	dataTask, err := jobs.NewMergeObjectsTask(
-		nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
-	)
-	require.NoError(t, err)
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
 
 	deleteTxn, deleteRel := tae.GetRelation()
-	pkVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
-	defer pkVec.Close()
-	rowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
-	defer rowIDVec.Close()
-	var dataID *common.ID
-	for i := 0; i < bat.Length(); i++ {
-		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
-		id, offset, err := deleteRel.GetByFilter(ctx, handle.NewEQFilter(pk))
-		require.NoError(t, err)
-		if dataID == nil {
-			dataID = id
-		}
-		rowIDVec.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(
-			*id.ObjectID(), id.BlockID.Sequence(), offset,
-		), false)
-		pkVec.Append(pk, false)
-	}
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
 	sourceStats, err := testutil.MockCNDeleteInS3(
 		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
 	)
@@ -12745,28 +12655,8 @@ func TestMergeBlocksWithCNRewrittenTombstoneInsideTransferRange(t *testing.T) {
 }
 
 func TestMergeBlocksWithCNRewriteAcrossTransferPhases(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	opts := config.WithLongScanAndCKPOpts(nil)
-	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
-	defer tae.Close()
-	schema := catalog.MockSchemaAll(1, 0)
-	schema.Extra.BlockMaxRows = 8
-	schema.Extra.ObjectMaxBlocks = 5
-	tae.BindSchema(schema)
-	bat := catalog.MockBatch(schema, 10)
-	defer bat.Close()
-	tae.CreateRelAndAppend(bat, true)
-	tae.CompactBlocks(true)
-
-	// Fix the data merge snapshot before either CN tombstone generation exists.
-	dataTxn, dataRel := tae.GetRelation()
-	dataObj := testutil.GetOneBlockMeta(dataRel)
-	dataTask, err := jobs.NewMergeObjectsTask(
-		nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
-	)
-	require.NoError(t, err)
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
 
 	deleteTxn, deleteRel := tae.GetRelation()
 	sourcePKVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)

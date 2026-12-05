@@ -48,7 +48,6 @@ import (
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
@@ -1016,12 +1015,24 @@ func (h *Handle) HandleCommitMerge(
 				zap.String("error", e.Display()))
 		}
 	}()
+	defer func() {
+		if err == nil || req.Err != "" {
+			return
+		}
+		resp.ReturnStr = err.Error()
+		for _, raw := range req.CreatedObjs {
+			if len(raw) >= objectio.ObjectStatsLen {
+				stats := objectio.ObjectStats(raw)
+				logutil.Warnf("merge request failed; retaining output with uncertain ownership: %s", stats.ObjectName().String())
+			}
+		}
+	}()
 	txn, err := h.db.GetOrCreateTxnWithMeta(nil, meta.GetID(),
 		types.TimestampToTS(meta.GetSnapshotTS()))
-	txn.GetMemo().IsFlushOrMerge = true
 	if err != nil {
 		return
 	}
+	txn.GetMemo().IsFlushOrMerge = true
 	ids := make([]objectio.ObjectId, 0, len(req.MergedObjs))
 	for _, o := range req.MergedObjs {
 		stat := objectio.ObjectStats(o)
@@ -1034,18 +1045,11 @@ func (h *Handle) HandleCommitMerge(
 		return
 	}
 
-	defer func() {
-		if err != nil {
-			resp.ReturnStr = err.Error()
-			merge.CleanUpUselessFiles(req, h.db.Runtime.Fs)
-		}
-	}()
-
 	transferMaps, err := marshalTransferMaps(ctx, req, h.db.Runtime.SID(), h.db.Runtime.Fs)
 	if err != nil {
 		return err
 	}
-	_, err = jobs.HandleMergeEntryInTxn(ctx, txn, txn.String(), req, mergesort.NewTransferTableFromMaps(transferMaps), h.db.Runtime, nil, false)
+	_, err = jobs.HandleMergeEntryInTxn(ctx, txn, txn.String(), req, mergesort.NewTransferTableFromMaps(transferMaps), h.db.Runtime, false)
 	if err != nil {
 		return
 	}

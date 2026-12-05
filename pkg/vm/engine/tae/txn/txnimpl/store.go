@@ -148,6 +148,7 @@ type txnStore struct {
 	warChecker    *warChecker
 	writeOps      atomic.Uint32
 	tracer        *txnTracer
+	rollbackFiles []string
 
 	isOffline bool
 
@@ -260,6 +261,18 @@ func (store *txnStore) Close() error {
 	store.logs = nil
 	store.warChecker = nil
 	return err
+}
+
+func (store *txnStore) AddRollbackFiles(names ...string) {
+	store.rollbackFiles = append(store.rollbackFiles, names...)
+}
+
+func (store *txnStore) CleanupRollbackFiles() {
+	names := store.rollbackFiles
+	store.rollbackFiles = nil
+	if len(names) > 0 {
+		dbutils.DeleteFiles(store.rt.Fs, names...)
+	}
 }
 
 func (store *txnStore) BindTxn(txn txnif.AsyncTxn, offline bool) {

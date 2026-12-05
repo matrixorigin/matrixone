@@ -87,7 +87,6 @@ type flushTableTailTask struct {
 
 	createdMergedObjectName    string
 	createdMergedTombstoneName string
-	cleanupReservation         *tasks.CancellationReservation
 
 	mergeRowsCnt, aObjDeletesCnt, tombstoneMergeRowsCnt int
 	createAt                                            time.Time
@@ -291,10 +290,6 @@ var (
 )
 
 func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
-	if task.cleanupReservation, err = reserveTaskCleanup(task.rt); err != nil {
-		// Fail before creating output files; no cleanup is needed on this path.
-		return err
-	}
 	logutil.Info(
 		"[FLUSH-START]",
 		zap.String("task", task.Name()),
@@ -305,38 +300,18 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc := ""
 	mergedFilesRegistered := false
+	var snapshotSubtasks, tombstoneSnapshotSubtasks []*flushObjTask
 	defer func() {
-		reservation := task.cleanupReservation
-		task.cleanupReservation = nil
-		defer reservation.Release()
-		// The flush rollback entry owns these files only after LogTxnEntry
-		// succeeds. Until then, retain cleanup ownership in the task on every
-		// error and panic path. The normal path creates no cleanup timer.
-		if mergedFilesRegistered ||
-			(task.createdMergedObjectName == "" && task.createdMergedTombstoneName == "") {
+		if mergedFilesRegistered {
 			return
 		}
-		cleanup := func() error {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			for _, name := range []string{task.createdMergedObjectName, task.createdMergedTombstoneName} {
-				if name == "" {
-					continue
-				}
-				if deleteErr := dbutils.DeleteFileWithRetry(cleanupCtx, task.rt.Fs, name); deleteErr != nil {
-					logutil.Error(
-						"[FLUSH-CLEANUP-ERR]",
-						zap.String("task", task.Name()),
-						zap.String("file", name),
-						zap.Error(deleteErr),
-					)
-				}
-			}
-			return nil
+		// Snapshot names can be reused. Roll back their catalog changes before
+		// deleting them, while the scheduled task still owns the input scopes.
+		if names := snapshotFileNames(snapshotSubtasks, tombstoneSnapshotSubtasks); len(names) > 0 {
+			task.txn.GetStore().AddRollbackFiles(names...)
 		}
-		ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
-		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); scheduleErr != nil {
-			_ = cleanup()
+		if task.createdMergedObjectName != "" || task.createdMergedTombstoneName != "" {
+			dbutils.DeleteFiles(task.rt.Fs, task.createdMergedObjectName, task.createdMergedTombstoneName)
 		}
 	}()
 	defer func() {
@@ -357,7 +332,6 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-flushing appendable objects for snapshot"
 	inst := time.Now()
-	var snapshotSubtasks, tombstoneSnapshotSubtasks []*flushObjTask
 	snapshotsDone := false
 	defer func() {
 		// A panic can unwind Execute before it assigns err.
@@ -449,12 +423,6 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-wait LogTxnEntry"
 	inst = time.Now()
-	needsCleanup := task.createdMergedObjectName != "" || task.createdMergedTombstoneName != "" ||
-		len(task.aObjMetas) > 0 || len(task.aTombstoneMetas) > 0
-	var entryReservation *tasks.CancellationReservation
-	if needsCleanup {
-		entryReservation = task.cleanupReservation
-	}
 	txnEntry, err := txnentries.NewFlushTableTailEntry(
 		ctx,
 		task.txn,
@@ -470,11 +438,16 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		task.createdTombstoneHandles,
 		task.createdMergedTombstoneName,
 		task.rt,
-		entryReservation,
+		snapshotFileNames(snapshotSubtasks, tombstoneSnapshotSubtasks),
 	)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if !mergedFilesRegistered {
+			txnEntry.RollbackTransferState()
+		}
+	}()
 	if err = task.txn.LogTxnEntry(
 		task.dbid,
 		task.rel.ID(),
@@ -483,9 +456,6 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		nil,
 	); err != nil {
 		return
-	}
-	if needsCleanup {
-		task.cleanupReservation = nil
 	}
 	mergedFilesRegistered = true
 	statNewFlushEntry := time.Since(inst)
@@ -966,6 +936,18 @@ func abortSnapshotWrites(groups ...[]*flushObjTask) {
 			}
 		}
 	}
+}
+
+func snapshotFileNames(groups ...[]*flushObjTask) []string {
+	var names []string
+	for _, group := range groups {
+		for _, subtask := range group {
+			if subtask != nil && subtask.attempted {
+				names = append(names, subtask.name.String())
+			}
+		}
+	}
+	return names
 }
 
 // For unit test
