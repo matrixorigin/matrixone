@@ -202,8 +202,8 @@ const rangeFillPolicy = SkipMemoryCacheWrites | SkipFullFilePreloads | ColumnPre
 // addFills makes waiting background fills of the bytes req asks for, have reporting
 // whether they are cached. Bytes a waiting fill of the same cache holds merge into it,
 // bytes a running fill holds need nothing more, and the other bytes get fills of their
-// own.
-func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
+// own. It adds none once fc, the fence of the prefetch, is tripped.
+func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc *fence) {
 	if !req.Scan.live() {
 		return
 	}
@@ -231,7 +231,8 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.closed {
+	// A delete trips fc before it stops the fills of the object under f.mu.
+	if f.closed || fc.isTripped() {
 		return
 	}
 	defer d.startFillsLocked()
@@ -565,6 +566,14 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		return nil
 	}
 	req.FilePath = path.File
+	// A prefetch fences its object before it checks for a delete, and adds no fill once a
+	// delete trips the fence.
+	var fc *fence
+	if s.diskCache != nil && req.Size > 0 && req.Scan.live() {
+		key := s.diskCache.objectKey(req.FilePath)
+		fc = s.diskCache.pub.fence(key)
+		defer s.diskCache.pub.unfence(key, fc)
+	}
 	if s.ghosts.exist(cleanObjectPath(path.File)) {
 		return nil
 	}
@@ -586,7 +595,7 @@ func (s *S3FS) PrefetchObject(ctx context.Context, req ObjectPrefetch) error {
 		if !have {
 			src = s.source(req.FilePath)
 		}
-		s.diskCache.addFills(req, have, src)
+		s.diskCache.addFills(req, have, src, fc)
 	}
 	return nil
 }

@@ -1062,11 +1062,7 @@ func (t *wholeFillTarget) cached(ctx context.Context) bool {
 		return false
 	}
 	path := t.d.pathForIOEntry(t.filePath, IOEntry{Size: t.size})
-	if !(diskFillTarget{d: t.d, diskPath: path}).held(ctx) {
-		return false
-	}
-	t.d.prefetched.store(t.key, t.size)
-	return true
+	return (diskFillTarget{d: t.d, diskPath: path}).held(ctx)
 }
 
 func (t *wholeFillTarget) held(ctx context.Context) bool { return t.cached(ctx) }

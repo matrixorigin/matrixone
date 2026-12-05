@@ -993,6 +993,9 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if n, limit := int64(streamEntries(vector)), openStreams.limit(); n > limit {
 		return moerr.NewInvalidInputNoCtxf("%d stream entries in one read, at most %d allowed", n, limit)
 	}
+	// A counted read leaves after every deferred step of the read has run.
+	var count countedRead
+	defer count.leave()
 	returned := false
 	defer func() {
 		vector.joined = nil
@@ -1010,7 +1013,7 @@ func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 			return err
 		}
 	}
-	err = s.readEntries(ctx, vector, key, pathErr)
+	err = s.readEntries(ctx, vector, key, pathErr, &count)
 	returned = true
 	return err
 }
@@ -1079,9 +1082,9 @@ func closeStreams(vector *IOVector) {
 	}
 }
 
-// readEntries reads the entries of vector, of the object of key, for Read; pathErr is the
-// error parsing its path.
-func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pathErr error) (err error) {
+// readEntries reads the entries of vector, of the object of key, for Read, counting the read
+// in count; pathErr is the error parsing its path.
+func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pathErr error, count *countedRead) (err error) {
 	vector.indexTier = s.indexObject(vector.Policy)
 	// The disk cache's eviction of whole objects says nothing of an object the index-file
 	// cache keeps.
@@ -1090,14 +1093,6 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 		s.WholeObjectPreloadSkipped(vector.FilePath, GetPreloadGroup(ctx)) {
 		vector.Policy |= SkipFullFilePreloads
 	}
-	// A counted read leaves after every deferred step of the read has run.
-	var count readCount
-	counted := false
-	defer func() {
-		if counted {
-			count.leave()
-		}
-	}()
 	var finishDecode func()
 	var decodePrepared bool
 	var fillTicket *decodedFillTicket
@@ -1159,8 +1154,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 	// A read that may take bytes from caller-supplied caches is counted before it does: it
 	// may add them to the memory cache.
 	if len(vector.Caches) > 0 {
-		counted = true
-		count = s.ghosts.enter(key)
+		count.enter(&s.ghosts, key)
 		if s.ghosts.exist(key) {
 			return s.readUncached(ctx, vector)
 		}
@@ -1236,9 +1230,8 @@ read_memory_cache:
 	// A read the memory cache did not serve whole may cache what it reads, in memory or on
 	// disk, so it is counted until it returns: a delete of its object completes after it.
 	// One begun while the object is being deleted reads object storage.
-	if !counted {
-		counted = true
-		count = s.ghosts.enter(key)
+	if !count.counted {
+		count.enter(&s.ghosts, key)
 		if s.ghosts.exist(key) {
 			return s.readUncached(ctx, vector)
 		}

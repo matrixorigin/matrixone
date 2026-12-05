@@ -310,9 +310,11 @@ snapshots, `load_file` and datalinks, legacy column replay.
     before the mark. Such reads honor `ExactRead` and `ColumnPrefetch`, and allocate their
     buffers outside the memory cache, evicting nothing;
   - `ReadCache` and the direct memory lookup report a miss;
-  - `DecodeFromBytes` that sees it decodes the caller's bytes without caching them or
-    sharing its result with other decodes;
-  - a prefetch does nothing;
+  - `DecodeFromBytes` that sees it reads no cache and decodes the caller's bytes into
+    buffers outside the memory cache, without caching them or sharing its result with
+    other decodes;
+  - a prefetch does nothing; a prefetch fences its object before it checks the mark, so
+    one that passed the check before a delete adds no fill once the delete trips it;
   - every publication begun meanwhile (a fill, a prefetch, a write's cache file, an
     index-file `Put` of the object's entry, whether or not the range disk cache is
     configured) starts with its fence tripped, so it is not published.
@@ -363,8 +365,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   stale until it is removed, and is not opened.
 - **A delete drops the publications begun before it (decision, 2026-12-04).** A write
   fences its object from before its upload until it returns, and every publication fences
-  its object from its begin until it is released: fills, prefetches, writes and
-  index-file `Put`. A delete trips the fences of its object before it stops its fills,
+  its object from its begin until it is released: fills, prefetches (from before their
+  check of the mark), writes and index-file `Put`. A delete trips the fences of its object before it stops its fills,
   forgets its size and makes its cached bytes unreadable. A publication whose fence is
   tripped registers no fill for reads to join, records no object size, and is not
   published. A range file is stale from before its rename until its publication indexes

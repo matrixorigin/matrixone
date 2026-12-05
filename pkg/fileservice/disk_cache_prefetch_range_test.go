@@ -2337,7 +2337,7 @@ func (s *S3FS) prefetchObject(_ context.Context, req ObjectPrefetch) {
 		return
 	}
 	req.FilePath = path.File
-	s.diskCache.addFills(req, false, s.source(req.FilePath))
+	s.diskCache.addFills(req, false, s.source(req.FilePath), nil)
 	waitFillsEnd(s.diskCache, req.FilePath)
 }
 

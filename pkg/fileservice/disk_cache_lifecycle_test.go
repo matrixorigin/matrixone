@@ -3230,3 +3230,452 @@ func TestDeleteCompletionWaitsForReadReturn(t *testing.T) {
 		})
 	}
 }
+
+// prefetchValueGate pauses PrefetchObject at its policy lookup, after
+// its delete-mark check and before it can register a fill.
+type prefetchValueGate struct {
+	context.Context
+	entered chan struct{}
+	release chan struct{}
+	first   atomic.Bool
+}
+
+func (c *prefetchValueGate) Value(key any) any {
+	if c.first.CompareAndSwap(false, true) {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Context.Value(key)
+}
+
+func TestDeletePrefetchBegunBeforeAddsNoFill(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_prefetch_before_delete"
+		if delayed {
+			name = "prefetch_registers_after_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			old := bytes.Repeat([]byte("o"), 4096)
+			fresh := bytes.Repeat([]byte("n"), 8192)
+			putObject(t, fs, "object", old)
+
+			gate := &prefetchValueGate{Context: ctx, entered: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() {
+				done <- fs.PrefetchObject(gate, ObjectPrefetch{FilePath: "object", Size: int64(len(old))})
+				close(finished)
+			}()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, gate.entered, "prefetch after its delete-mark check")
+			if !delayed {
+				unblock()
+				require.NoError(t, <-done)
+				waitFillsIdle(t, d)
+				flushPublishers(fs)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.False(t, fs.ghosts.exist("object"))
+			flushPublishers(fs)
+			putObject(t, fs, "object", fresh)
+			if delayed {
+				unblock()
+				require.NoError(t, <-done)
+				waitFillsIdle(t, d)
+				flushPublishers(fs)
+			}
+			partial := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheReads,
+				Entries: []IOEntry{{Size: int64(len(old))}}}
+			defer partial.Release()
+			require.NoError(t, fs.Read(ctx, partial))
+			require.Equal(t, fresh[:len(old)], partial.Entries[0].Data)
+			flushPublishers(fs)
+			size, known := d.prefetched.size(d.objectKey("object"))
+			t.Logf("known size: %d, present: %v", size, known)
+			require.False(t, IsWholeObjectCached(fs, "object"), "a pre-delete prefetch restored the old size and made a partial new object appear whole")
+		})
+	}
+}
+
+func TestDeleteCachedWholeTargetRecordsNoSize(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_target_returns_before_delete"
+		if delayed {
+			name = "target_returns_after_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			old := bytes.Repeat([]byte("o"), 4096)
+			fresh := bytes.Repeat([]byte("n"), 8192)
+			require.NoError(t, writeInMemory(ctx, fs, "object", old))
+			flushPublishers(fs)
+			key := d.objectKey("object")
+			path := d.pathForIOEntry("object", IOEntry{Size: int64(len(old))})
+			size, known := d.prefetched.size(key)
+			require.True(t, known)
+			require.Equal(t, int64(len(old)), size)
+			require.True(t, d.cache.Contains(path))
+
+			// Keep the asynchronous removal behind another job of this object,
+			// so its stale physical file remains until the target's Stat.
+			removalStarted, removalRelease := make(chan struct{}), make(chan struct{})
+			allowRemoval := sync.OnceFunc(func() { close(removalRelease) })
+			t.Cleanup(allowRemoval)
+			require.True(t, d.pub.queue(key, queuedJob{kind: "held", path: key}, func() error {
+				close(removalStarted)
+				<-removalRelease
+				return nil
+			}))
+			waitClosed(t, removalStarted, "earlier publisher job")
+
+			// An index whose Get calls back holds the target after its lookup,
+			// before it stats the file.
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			var first atomic.Bool
+			original := d.cache
+			index := lrucache.NewWithPrepareEvict[string, struct{}](d.capacityFunc, nil,
+				func(_ context.Context, got string, _ struct{}, _ int64) {
+					if got == path && first.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}, nil, nil)
+			index.Set(ctx, path, struct{}{}, int64(len(old)))
+			d.cache = index
+			restore := sync.OnceFunc(func() { d.cache = original })
+			t.Cleanup(restore)
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() { done <- fs.PrefetchFile(ctx, "object"); close(finished) }()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, entered, "whole target's cached-file lookup")
+			if !delayed {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.False(t, fs.ghosts.exist("object"))
+			putObject(t, fs, "object", fresh)
+			if delayed {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			restore()
+			allowRemoval()
+			flushPublishers(fs)
+			partial := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheReads,
+				Entries: []IOEntry{{Size: int64(len(old))}}}
+			defer partial.Release()
+			require.NoError(t, fs.Read(ctx, partial))
+			require.Equal(t, fresh[:len(old)], partial.Entries[0].Data)
+			flushPublishers(fs)
+			size, known = d.prefetched.size(key)
+			t.Logf("known size: %d, present: %v", size, known)
+			require.False(t, IsWholeObjectCached(fs, "object"), "a pre-delete whole target restored the old size and made a partial new object appear whole")
+		})
+	}
+}
+
+// cacheLookupErrGate holds DecodeFromBytes at its second context check, after it has
+// observed its object's delete mark.
+type cacheLookupErrGate struct {
+	context.Context
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *cacheLookupErrGate) Err() error {
+	if c.calls.Add(1) == 2 {
+		close(c.entered)
+		<-c.release
+	}
+	return c.Context.Err()
+}
+
+// objectReadCount reports whether the one read under test is still counted.
+func objectReadCount(fs *S3FS, key string) int {
+	sh := fs.ghosts.shard(key)
+	sh.readsMu.Lock()
+	defer sh.readsMu.Unlock()
+	if reads := sh.reads[key]; reads != nil {
+		return reads.reads[0] + reads.reads[1]
+	}
+	return 0
+}
+
+func TestDeleteMarkedDecodeReadsNoCache(t *testing.T) {
+	for _, complete := range []bool{false, true} {
+		name := "control_mark_remains"
+		if complete {
+			name = "mark_clears_before_cache_lookup"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newMemoryCacheTestS3FS(t)
+			putObject(t, fs, "object", []byte("abc"))
+
+			// Hold a real read that is already counted when Delete switches epochs.
+			priorStarted, priorRelease := make(chan struct{}), make(chan struct{})
+			leave := sync.OnceFunc(func() { close(priorRelease) })
+			prior := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
+				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					close(priorStarted)
+					<-priorRelease
+					return copyToCacheData(ctx, r, data, a)
+				},
+			}}}
+			priorDone, priorFinished := make(chan error, 1), make(chan struct{})
+			go func() { priorDone <- fs.Read(ctx, prior); close(priorFinished) }()
+			t.Cleanup(func() { leave(); <-priorFinished; prior.Release() })
+			waitClosed(t, priorStarted, "pre-delete counted read")
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.True(t, fs.ghosts.exist("object"))
+
+			gate := &cacheLookupErrGate{Context: ctx, entered: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			var conversions atomic.Int32
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3,
+				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					conversions.Add(1)
+					return copyToCacheData(ctx, r, data, allocator)
+				},
+			}}}
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() {
+				done <- fs.DecodeFromBytes(gate, v, []byte("abc"))
+				close(finished)
+			}()
+			t.Cleanup(func() { unblock(); <-finished; v.Release() })
+			waitClosed(t, gate.entered, "marked decode")
+
+			if complete {
+				leave()
+				require.NoError(t, <-priorDone)
+				require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+				// Recreate the same immutable bytes and cache them through Read.
+				putObject(t, fs, "object", []byte("abc"))
+				warm := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: copyToCacheData}}}
+				require.NoError(t, fs.Read(ctx, warm))
+				warm.Release()
+			} else {
+				// Earlier counted reads may populate memory while the mark is held.
+				seed := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, CachedData: fs.memCache.CopyToCacheData(ctx, []byte("abc"))}}}
+				require.NoError(t, fs.memCache.Update(ctx, seed, false))
+				seed.Release()
+			}
+			require.True(t, memoryCached(t, fs, "object", 0, 3))
+			unblock()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("decode did not finish")
+			}
+			require.Equal(t, []byte("abc"), v.Entries[0].CachedData.Bytes())
+			require.Equal(t, int32(1), conversions.Load(), "a decode that saw the mark must decode its supplied bytes")
+			require.False(t, v.Entries[0].WasFromCache())
+		})
+	}
+}
+
+type heldReleaseData struct {
+	fscache.DataOwnership
+	reservation    fscache.DataCacheReservation
+	updateEntered  chan struct{}
+	updateRelease  chan struct{}
+	releaseEntered chan struct{}
+	releaseBlocked chan struct{}
+}
+
+func (d *heldReleaseData) Capacity() int64 {
+	close(d.updateEntered)
+	<-d.updateRelease
+	return d.DataOwnership.Capacity()
+}
+
+func (d *heldReleaseData) CommitCacheReservation() {
+	d.reservation.CommitCacheReservation()
+}
+
+func (d *heldReleaseData) Release() {
+	close(d.releaseEntered)
+	<-d.releaseBlocked
+	d.DataOwnership.Release()
+}
+
+func TestDeleteDecodeErrorCleanupHoldsCompletion(t *testing.T) {
+	for _, blockCleanup := range []bool{false, true} {
+		name := "control_cleanup_finishes"
+		if blockCleanup {
+			name = "cleanup_still_running"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fs := newMemoryCacheTestS3FS(t)
+			putObject(t, fs, "object", []byte("abc"))
+			updateEntered, updateBlocked := make(chan struct{}), make(chan struct{})
+			allowSet := sync.OnceFunc(func() { close(updateBlocked) })
+			releaseEntered, releaseBlocked := make(chan struct{}), make(chan struct{})
+			allowCleanup := sync.OnceFunc(func() { close(releaseBlocked) })
+			v := &IOVector{FilePath: "object", Policy: MemoryCacheNoEvict, Entries: []IOEntry{{Size: 3,
+				ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+					allocated := a.AllocateCacheData(ctx, len(data))
+					owned := allocated.(fscache.DataOwnership)
+					copy(owned.Bytes(), data)
+					return &heldReleaseData{DataOwnership: owned, reservation: allocated.(fscache.DataCacheReservation),
+						updateEntered: updateEntered, updateRelease: updateBlocked, releaseEntered: releaseEntered, releaseBlocked: releaseBlocked}, nil
+				},
+			}}}
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() { done <- fs.DecodeFromBytes(ctx, v, []byte("abc")); close(finished) }()
+			t.Cleanup(func() { allowSet(); allowCleanup(); <-finished })
+			waitClosed(t, updateEntered, "memory update")
+			require.NoError(t, fs.Delete(context.Background(), "object"))
+			require.True(t, fs.ghosts.exist("object"), "the blocked update is part of the read")
+			cancel()
+			allowSet()
+			waitClosed(t, releaseEntered, "error cleanup")
+			if blockCleanup {
+				select {
+				case <-finished:
+					t.Fatal("read returned while result release was blocked")
+				default:
+				}
+				count := objectReadCount(fs, "object")
+				if count == 0 {
+					// Confirm the prematurely released count actually lets completion run.
+					require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+				}
+				require.Equal(t, 1, count, "DecodeFromBytes must stay counted through error cleanup")
+				require.True(t, fs.ghosts.exist("object"))
+			}
+			allowCleanup()
+			require.ErrorIs(t, <-done, context.Canceled)
+			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
+type heldCloseStreamStorage struct {
+	ObjectStorage
+	secondEntered chan struct{}
+	secondRelease chan struct{}
+	closeEntered  chan struct{}
+	closeRelease  chan struct{}
+}
+
+func (s *heldCloseStreamStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
+	if *min == 1 {
+		close(s.secondEntered)
+		<-s.secondRelease
+		return nil, errors.New("injected second stream failure")
+	}
+	r, err := s.ObjectStorage.Read(ctx, key, min, max)
+	if err != nil {
+		return nil, err
+	}
+	return &heldCloseStreamBody{ReadCloser: r, entered: s.closeEntered, release: s.closeRelease}, nil
+}
+
+type heldCloseStreamBody struct {
+	io.ReadCloser
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *heldCloseStreamBody) Close() error {
+	close(r.entered)
+	<-r.release
+	return r.ReadCloser.Close()
+}
+
+func TestDeleteReadErrorCleanupHoldsCompletion(t *testing.T) {
+	for _, blockCleanup := range []bool{false, true} {
+		name := "control_stream_closes"
+		if blockCleanup {
+			name = "stream_close_still_running"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newMemoryCacheTestS3FS(t)
+			putObject(t, fs, "object", []byte("abc"))
+			streams := &heldCloseStreamStorage{ObjectStorage: fs.streams, secondEntered: make(chan struct{}),
+				secondRelease: make(chan struct{}), closeEntered: make(chan struct{}), closeRelease: make(chan struct{})}
+			fs.streams = streams
+			allowSecond := sync.OnceFunc(func() { close(streams.secondRelease) })
+			allowClose := sync.OnceFunc(func() { close(streams.closeRelease) })
+			var first, second io.ReadCloser
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache, Entries: []IOEntry{
+				{Offset: 0, Size: 1, ReadCloserForRead: &first},
+				{Offset: 1, Size: 1, ReadCloserForRead: &second},
+			}}
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() { done <- fs.Read(ctx, v); close(finished) }()
+			t.Cleanup(func() { allowSecond(); allowClose(); <-finished; v.Release() })
+			waitClosed(t, streams.secondEntered, "second stream open")
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.True(t, fs.ghosts.exist("object"))
+			allowSecond()
+			waitClosed(t, streams.closeEntered, "first stream cleanup")
+			if blockCleanup {
+				select {
+				case <-finished:
+					t.Fatal("read returned while stream close was blocked")
+				default:
+				}
+				count := objectReadCount(fs, "object")
+				if count == 0 {
+					require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+				}
+				require.Equal(t, 1, count, "Read must stay counted through stream cleanup")
+				require.True(t, fs.ghosts.exist("object"))
+			}
+			allowClose()
+			require.ErrorContains(t, <-done, "injected second stream failure")
+			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestDeleteMarkedDecodeAllocatesOutsideCache(t *testing.T) {
+	for _, policy := range []struct {
+		name string
+		bits Policy
+	}{{"no_evict", MemoryCacheNoEvict}, {"skip_memory", SkipMemoryCache}} {
+		for _, marked := range []bool{false, true} {
+			name := policy.name + "/control_unmarked"
+			if marked {
+				name = policy.name + "/marked"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				const size = 4096
+				capacity := toml.ByteSize(DefaultCacheDataAllocator().BackingSize(size))
+				fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+					MemoryCapacity: &capacity, DiskCapacity: ptrTo[toml.ByteSize](0),
+				}, nil, false, false)
+				require.NoError(t, err)
+				t.Cleanup(func() { fs.Close(ctx) })
+				putObject(t, fs, "object", make([]byte, size))
+				seed := &IOVector{FilePath: "other", Entries: []IOEntry{{Size: size, CachedData: fs.memCache.AllocateCacheData(ctx, size)}}}
+				require.NoError(t, fs.memCache.Update(ctx, seed, false))
+				seed.Release()
+				require.True(t, memoryCached(t, fs, "other", 0, size))
+				if marked {
+					holdDeleteInStorage(t, fs, "object")
+				}
+				v := &IOVector{FilePath: "object", Policy: policy.bits, Entries: []IOEntry{{Size: size, ToCacheData: copyToCacheData}}}
+				defer v.Release()
+				require.NoError(t, fs.DecodeFromBytes(ctx, v, make([]byte, size)))
+				require.True(t, memoryCached(t, fs, "other", 0, size), "byte decode evicted an unrelated object despite its memory policy")
+			})
+		}
+	}
+}

@@ -89,23 +89,30 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err := validateByteDecode(ctx, v, data); err != nil {
 		return err
 	}
+	path, err := parseFilePathAtService(v.FilePath, s.name)
+	if err != nil {
+		v.ReleaseReadResultOnError()
+		return err
+	}
+	key := cleanObjectPath(path.File)
+	// A decode leaves the count after every deferred step of the decode has run.
+	count := s.ghosts.enter(key)
+	defer count.leave()
 	defer func() {
 		if err != nil {
 			v.ReleaseReadResultOnError()
 		}
 	}()
-	path, err := parseFilePathAtService(v.FilePath, s.name)
-	if err != nil {
-		return err
-	}
-	key := cleanObjectPath(path.File)
-	count := s.ghosts.enter(key)
-	defer count.leave()
-	// A decode begun while its object is being deleted caches nothing; one begun before
-	// holds the delete's completion until it ends.
+	// A decode begun while its object is being deleted reads no cache, decodes its bytes
+	// outside the memory cache and caches nothing; one begun before holds the delete's
+	// completion until it ends.
 	deleting := s.ghosts.exist(key)
 	v.resetCacheAdmission()
-	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
+	if deleting {
+		if s.memCache != nil {
+			s.memCache.setDecodeAllocation(v, cacheAllocationTransient)
+		}
+	} else if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
 	var finish func()

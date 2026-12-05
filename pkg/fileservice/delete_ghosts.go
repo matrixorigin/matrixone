@@ -84,6 +84,24 @@ type readCount struct {
 	parity uint64
 }
 
+// countedRead is a read counted in at most once, by enter, and out by leave.
+type countedRead struct {
+	c       readCount
+	counted bool
+}
+
+func (r *countedRead) enter(g *deleteGhosts, key string) {
+	if !r.counted {
+		r.c, r.counted = g.enter(key), true
+	}
+}
+
+func (r *countedRead) leave() {
+	if r.counted {
+		r.c.leave()
+	}
+}
+
 var objectReadsPool = sync.Pool{New: func() any { return new(objectReads) }}
 
 // cleanObjectPath returns the path at the service file cleaned: every spelling of the path
