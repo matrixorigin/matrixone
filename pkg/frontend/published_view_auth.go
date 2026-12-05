@@ -267,7 +267,9 @@ type publishedViewAuth struct {
 	bh              BackgroundExec
 	source          *publishedViewSource
 	namedTables     map[string]struct{} // explicit members on D, never A-only names
-	expanded        bool                // strict expansion, ordinary binding only
+	currentMembers  map[string]struct{} // A's explicit members
+	currentAll      bool
+	manifestChanged bool // ordinary binding only
 	sourceRoles     map[int64][]int64
 	subscriber      *Session
 	subscriberRoles []int64
@@ -350,29 +352,15 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if current != m {
 		return nil, publishedViewDenied(ctx)
 	}
-	a.namedTables = make(map[string]struct{})
-	for name := range strings.SplitSeq(m.tables, pubsub.Sep) {
-		a.namedTables[name] = struct{}{}
+	a.namedTables = publishedViewManifestMembers(m.tables)
+	a.manifestChanged = currentTables != m.tables
+	a.currentAll = currentTables == pubsub.TableAll
+	a.currentMembers = a.namedTables
+	if a.manifestChanged && !a.currentAll {
+		a.currentMembers = publishedViewManifestMembers(currentTables)
 	}
-	if !a.named(source.root.name) {
+	if !a.publicOnBoth(source.root.name) {
 		return nil, publishedViewDenied(ctx)
-	}
-	if currentTables == pubsub.TableAll {
-		a.expanded = true
-	} else if currentTables != m.tables {
-		members := make(map[string]struct{})
-		for name := range strings.SplitSeq(currentTables, pubsub.Sep) {
-			members[name] = struct{}{}
-		}
-		if len(members) <= len(a.namedTables) {
-			return nil, publishedViewDenied(ctx)
-		}
-		for name := range a.namedTables {
-			if _, retained := members[name]; !retained {
-				return nil, publishedViewDenied(ctx)
-			}
-		}
-		a.expanded = true
 	}
 	active := &btree.Set[int64]{}
 	if err := loadActiveRolesForAuthorization(ctx, a.bh, ses, active); err != nil {
@@ -386,7 +374,7 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if err := a.requireSubscriberView(ctx, source.root.name); err != nil {
 		return nil, err
 	}
-	if !a.expanded && defines.IsTempTableName(strings.ToLower(source.root.name)) {
+	if !a.manifestChanged && defines.IsTempTableName(strings.ToLower(source.root.name)) {
 		// With an unchanged manifest, preserve ordinary binding on D for
 		// prefix-named views. They never enter the private binding draft.
 		return nil, nil
@@ -395,14 +383,27 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if err != nil {
 		return nil, err
 	}
-	if !a.expanded {
+	if !a.manifestChanged {
 		a.pending = append(a.pending, root)
 	}
 	return root, nil
 }
 
-// Check only the relation bound by the ordinary resolver on D. The root's
-// expansion proves retention for its own members, not for another subscription.
+func publishedViewManifestMembers(tables string) map[string]struct{} {
+	members := make(map[string]struct{})
+	for name := range strings.SplitSeq(tables, pubsub.Sep) {
+		members[name] = struct{}{}
+	}
+	return members
+}
+
+func (a *publishedViewAuth) publicOnBoth(name string) bool {
+	_, current := a.currentMembers[name]
+	return a.named(name) && (a.currentAll || current)
+}
+
+// Check only the relation bound by the ordinary resolver on D. Other
+// subscriptions must supply their own mappings and membership on D and A.
 func (a *publishedViewAuth) checkPublicDependency(ctx context.Context, relation plan2.PublishedViewBoundRelation) error {
 	schema, name, meta, snapshot, ref, def := relation.Schema, relation.Name, relation.Meta, relation.Snapshot, relation.Ref, relation.Def
 	if err := ctx.Err(); err != nil {
@@ -426,7 +427,7 @@ func (a *publishedViewAuth) checkPublicDependency(ctx context.Context, relation 
 		return publishedViewDenied(ctx)
 	}
 	if schema == m.alias {
-		if !m.matchesSubscription(meta) || !a.named(name) {
+		if !m.matchesSubscription(meta) || !a.publicOnBoth(name) {
 			return publishedViewDenied(ctx)
 		}
 	} else {

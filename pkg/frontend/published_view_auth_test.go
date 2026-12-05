@@ -493,16 +493,20 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 		{name: "same subscription missing bound identity", dataTables: "v,t", authTables: "v,t,x", missingIdentity: true, objects: "v", rejection: "authorization failed"},
 		{name: "other subscription missing bound identity", dataTables: "v,t", authTables: pubsub.TableAll, otherDataTables: "t", otherAuthTables: "t", missingIdentity: true, objects: "v", rejection: "authorization failed"},
 		{name: "root removed", dataTables: "v,t", authTables: "t,x,y", rejection: "authorization failed"},
-		{name: "used member removed", dataTables: "v,t", authTables: "v,x,y", aggregate: true, rejection: "authorization failed"},
-		{name: "unreferenced member removed", dataTables: "v,t,n", authTables: "v,t,x,y", aggregate: true, rejection: "authorization failed"},
-		{name: "exact names only", dataTables: "v,t", authTables: "v,T,tt,x", rejection: "authorization failed"},
-		{name: "only reordered", dataTables: "v,t", authTables: "t,v", rejection: "authorization failed"},
+		{name: "used member removed", dataTables: "v,t", authTables: "v,x,y", aggregate: true, objects: "v", rejection: "authorization failed"},
+		{name: "used nested member removed", dataTables: "v,t,n", authTables: "v,t", nested: true, objects: "v", rejection: "authorization failed"},
+		{name: "used sibling removed before root", dataTables: "v,t,s", authTables: "v,t", siblingBefore: true, objects: "v,t,v", rejection: "authorization failed"},
+		{name: "used sibling removed after root", dataTables: "v,t,s", authTables: "v,t,x", siblingAfter: true, objects: "v,t,v", rejection: "authorization failed"},
+		{name: "unreferenced member removed", dataTables: "v,t,n", authTables: "v,t", objects: "v,t"},
+		{name: "unreferenced member replaced", dataTables: "v,t,n", authTables: "v,t,x", aggregate: true, objects: "v,t"},
+		{name: "exact names only", dataTables: "v,t", authTables: "v,T,tt,x", objects: "v", rejection: "authorization failed"},
+		{name: "only reordered", dataTables: "v,t", authTables: "t,v", objects: "v,t"},
 		{name: "first private edge in nested view", dataTables: "v,n", authTables: "v,n,t,x", nested: true, objects: "v,n", rejection: `table "t" does not exist`},
 		{name: "all tables cannot supply D private dependency", dataTables: "v,n", authTables: pubsub.TableAll, nested: true, objects: "v,n", rejection: `table "t" does not exist`},
 		{name: "leaf replaced under aggregate", dataTables: "v,t", authTables: "v,t,x", aggregate: true, replace: true, objects: "v,t", rejection: "authorization failed"},
 		{name: "unreferenced view redefined", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, objects: "v,t"},
 		{name: "aggregate with many unreferenced members", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, aggregate: true, wide: true, objects: "v,t"},
-		{name: "used nested view redefined under aggregate", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, aggregate: true, nested: true, objects: "v,n", rejection: "authorization failed"},
+		{name: "used nested view redefined under aggregate", dataTables: "v,t,n,x", authTables: "v,t,n", redefine: true, aggregate: true, nested: true, objects: "v,n", rejection: "authorization failed"},
 		{name: "all tables expanded", dataTables: "v,t", authTables: pubsub.TableAll, objects: "v,t"},
 		{name: "all tables with aggregate and nested view", dataTables: "v,t,n", authTables: pubsub.TableAll, aggregate: true, nested: true, objects: "v,n,t"},
 		{name: "permanent prefix under explicit expansion", dataTables: "v,__mo_tmp_customer", authTables: "v,__mo_tmp_customer,x", leafName: "__mo_tmp_customer", objects: "v,__mo_tmp_customer"},
@@ -521,7 +525,7 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 		{name: "missing used object", dataTables: "v,t", authTables: "v,t,x", missing: true, objects: "v,t", rejection: "authorization failed"},
 		{name: "duplicate used object", dataTables: "v,t", authTables: "v,t,x", duplicate: true, objects: "v,t", rejection: "authorization failed"},
 		{name: "view select revoked", dataTables: "v,t", authTables: "v,t,x", denyView: true, rejection: "authorization failed"},
-		{name: "table select revoked", dataTables: "v,t", authTables: "v,t,x", denyTable: true, objects: "v,t"},
+		{name: "table select revoked", dataTables: "v,t,n", authTables: "v,t", denyTable: true, objects: "v,t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dc, ac := pvNewAuthCatalog(t), pvNewAuthCatalog(t)
@@ -707,7 +711,7 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 			}
 			require.Empty(t, checkedNames(db.calls), "consume ordinary D binding facts instead of rereading the D catalog")
 			if dc.tables != ac.tables || tc.rootName != "" {
-				require.Empty(t, opened, "expansion and prefix-named roots must not open relations through the private resolver")
+				require.Empty(t, opened, "manifest changes and prefix-named roots must not open relations through the private resolver")
 			}
 			if tc.rejection != "" {
 				require.ErrorContains(t, err, tc.rejection)

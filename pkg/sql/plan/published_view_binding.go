@@ -97,7 +97,7 @@ type publishedViewBuild struct {
 	requirements          []PublishedViewBindingRequirement
 	checkPublicDependency func(context.Context, PublishedViewBoundRelation) error
 	ordinary              map[string][]PublishedViewBoundRelation
-	expansions            map[string]func([]PublishedViewBoundRelation) error
+	manifestChecks        map[string]func([]PublishedViewBoundRelation) error
 }
 
 func (b *publishedViewBuild) recordOrdinary(rel PublishedViewBoundRelation) {
@@ -111,8 +111,8 @@ func (b *publishedViewBuild) recordOrdinary(rel PublishedViewBoundRelation) {
 }
 
 func (b *publishedViewBuild) checkSiblings() error {
-	// A table can bind before or after the root that detects the expansion.
-	for alias, check := range b.expansions {
+	// A table can bind before or after the root that detects the manifest change.
+	for alias, check := range b.manifestChecks {
 		if siblings := b.ordinary[alias]; len(siblings) != 0 {
 			if err := check(siblings); err != nil {
 				return err
@@ -214,10 +214,10 @@ func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subs
 				return publishedViewBindingUnsupported(builder.GetContext())
 			}
 			publicBinding = true
-			if builder.publishedViews.expansions == nil {
-				builder.publishedViews.expansions = make(map[string]func([]PublishedViewBoundRelation) error)
+			if builder.publishedViews.manifestChecks == nil {
+				builder.publishedViews.manifestChecks = make(map[string]func([]PublishedViewBoundRelation) error)
 			}
-			builder.publishedViews.expansions[schema] = access.CheckPublicSiblings
+			builder.publishedViews.manifestChecks[schema] = access.CheckPublicSiblings
 			builder.publishedViews.checkPublicDependency = access.CheckPublicDependency
 			defer func() { builder.publishedViews.checkPublicDependency = nil }()
 			node, err = builder.bindView(ctx, def, nil, ref, schema, name)

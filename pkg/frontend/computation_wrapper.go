@@ -859,14 +859,14 @@ func initExecuteStmtParamWithResolverInSession(
 	// Rebuild the plan when catalog schema, session temporary-table name
 	// resolution, FK-check state, protocol, or compatibility mode changed.
 	if needRebuild {
-		var expanded bool
+		var manifestChanged bool
 		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
 				if allowPublishedViewRebind {
-					p, attempt, usedExpansion, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
+					p, attempt, changed, err := tryBuildPublishedViewPrepare(execCtx, ses, stmt)
 					if err != nil || p != nil {
 						cwft.publishedView = attempt
-						expanded = usedExpansion
+						manifestChanged = changed
 						return p, err
 					}
 				}
@@ -899,7 +899,7 @@ func initExecuteStmtParamWithResolverInSession(
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
 		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
-		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || expanded
+		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || manifestChanged
 		prepareStmt.authorization = nil
 		prepareStmt.ColDefData = newColDefData
 		if execCtx.input != nil && execCtx.input.isBinaryProtExecute {

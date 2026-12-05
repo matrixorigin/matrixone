@@ -2049,10 +2049,10 @@ func createPrepareStmtInSession(
 	}
 	var preparePlan *plan.Plan
 	var protected *publishedViewAttempt
-	var expanded bool
+	var manifestChanged bool
 	protocolVersion := currentProtocolVersion(executionProc)
 	err := execCtx.withRootSQL(originSQL, func() (err error) {
-		preparePlan, protected, expanded, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
+		preparePlan, protected, manifestChanged, err = tryBuildPublishedViewPrepare(execCtx, executionSes, stmt)
 		if err != nil {
 			return err
 		}
@@ -2084,7 +2084,7 @@ func createPrepareStmtInSession(
 		roleRules = execCtx.input.rewritePolicy.roleRules
 		optionalRewrites = execCtx.input.rewritePolicy.sessionEnabled
 	}
-	if !expanded && !executionSes.IsBackgroundSession() &&
+	if !manifestChanged && !executionSes.IsBackgroundSession() &&
 		isQueryPlan && canCachePreparedMetadataCompile(saveStmt) &&
 		shouldCachePrepareCompile(prepareControl.Plan) &&
 		(!prepareSchedulingIntent.Explicit ||
@@ -2111,7 +2111,7 @@ func createPrepareStmtInSession(
 		PreparePlan:          preparePlan,
 		PrepareStmt:          saveStmt,
 		rebindPublishedView:  protected != nil,
-		recheckPublishedView: expanded,
+		recheckPublishedView: manifestChanged,
 		NativeMode:           owner.sqlModeHasMatrixOneNative(),
 		remapDb:              maps.Clone(execCtx.remapDb),
 		defaultDatabase:      executionSes.GetTxnCompileCtx().GetDatabase(),

@@ -69,18 +69,18 @@ func buildForegroundPublishedView(tcc *TxnCompilerContext, stmt *tree.Select, pr
 
 	txn := tcc.execCtx.proc.GetTxnOperator()
 	txnID, snapshot := slices.Clone(txn.Txn().ID), txn.SnapshotTS()
-	bound, expanded, err := tcc.buildPublishedViewSelect(stmt, prepare)
+	bound, manifestChanged, err := tcc.buildPublishedViewSelect(stmt, prepare)
 	if err != nil {
 		return nil, nil, false, err
 	}
 	if len(bound.Requirements) == 0 {
-		return bound.Plan, nil, expanded, nil
+		return bound.Plan, nil, manifestChanged, nil
 	}
 	if !compile.IsReadOnlySelectPlan(bound.Plan) || txn != tcc.execCtx.proc.GetTxnOperator() ||
 		!slices.Equal(txnID, txn.Txn().ID) || !snapshot.Equal(txn.SnapshotTS()) {
 		return nil, nil, false, publishedViewDenied(tcc.GetContext())
 	}
-	return bound.Plan, &publishedViewAttempt{bound: bound, txnID: txnID, snapshot: snapshot}, expanded, nil
+	return bound.Plan, &publishedViewAttempt{bound: bound, txnID: txnID, snapshot: snapshot}, manifestChanged, nil
 }
 
 // tryBuildPublishedViewPrepare keeps the pair out of PrepareStmt. Its caller
@@ -99,7 +99,7 @@ func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Sta
 		return nil, nil, false, err
 	}
 	ses.SetAccountId(accountID)
-	p, attempt, expanded, err := buildForegroundPublishedView(tcc, selectStmt, true)
+	p, attempt, manifestChanged, err := buildForegroundPublishedView(tcc, selectStmt, true)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -108,7 +108,7 @@ func tryBuildPublishedViewPrepare(execCtx *ExecCtx, ses FeSession, stmt tree.Sta
 		bound = attempt.bound
 	}
 	p, err = plan.FinishPublishedViewPrepare(tcc, prepare, bound)
-	return p, attempt, expanded, err
+	return p, attempt, manifestChanged, err
 }
 
 // The private occurrence checks ran in binding, synchronously on the same A.
@@ -166,7 +166,7 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 	if !ok || ses.IsBackgroundSession() || tcc.execCtx.showMetadataRead != nil || statementAuthorizationContext(ses) != tcc.execCtx {
 		return nil, false, publishedViewDenied(ctx)
 	}
-	var expanded bool
+	var manifestChanged bool
 	bound, err := plan.BuildPublishedViewSelect(tcc, stmt, prepare, func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
 		if meta.Tables == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || !pubsub.InSubMetaTables(meta, name) {
 			return nil
@@ -184,17 +184,17 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 		if m.databaseKind == catalog.SystemDBTypeDataBranch {
 			return nil
 		}
-		usedExpansion, err := bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
+		changed, err := bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
 			return withPublishedViewAuthorization(ctx, ses, source, use)
 		}, bind)
-		expanded = expanded || usedExpansion
+		manifestChanged = manifestChanged || changed
 		return err
 	})
-	return bound, expanded, err
+	return bound, manifestChanged, err
 }
 
 func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*publishedViewAuth, *publishedViewAuthEdge) error) error, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) (bool, error) {
-	var expanded bool
+	var manifestChanged bool
 	err := authorize(func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
 		if root == nil { // ordinary binding after checking the unchanged manifest
 			return nil
@@ -202,13 +202,13 @@ func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*
 		m := auth.source.mapping
 		mapping := plan.PublishedViewBindingMapping{Subscriber: m.subscriber, AliasID: m.aliasID, Publication: m.publication}
 		access := publishedViewBindingAccess(auth, root)
-		expanded = auth.expanded
-		if expanded {
+		manifestChanged = auth.manifestChanged
+		if manifestChanged {
 			// Reenter the fixed statement snapshot for the sibling batch;
 			// do not keep the first reader or its grants past this callback.
 			access.CheckPublicSiblings = func(relations []plan.PublishedViewBoundRelation) error {
 				return authorize(func(current *publishedViewAuth, _ *publishedViewAuthEdge) error {
-					if !current.expanded {
+					if !current.manifestChanged {
 						return publishedViewDenied(ctx)
 					}
 					for _, relation := range relations {
@@ -222,11 +222,11 @@ func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*
 		}
 		return bind(mapping, access)
 	})
-	return expanded, err
+	return manifestChanged, err
 }
 
 func publishedViewBindingAccess(auth *publishedViewAuth, edge *publishedViewAuthEdge) plan.PublishedViewBindingAccess {
-	if auth.expanded {
+	if auth.manifestChanged {
 		return plan.PublishedViewBindingAccess{CheckPublicDependency: auth.checkPublicDependency}
 	}
 	return plan.PublishedViewBindingAccess{
