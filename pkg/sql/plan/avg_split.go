@@ -34,6 +34,12 @@ import (
 // than the AVG it replaces. The argument must be a bare column, so that
 // sharing it evaluates nothing twice. _avg_from_sum applies AVG's own
 // finalization to SUM's result, so the value and type are AVG's.
+//
+// It splits only an AVG over a decimal that finishes with one exact division
+// of SUM's result by the count (aggexec.AvgFromSumDivides). The embedded
+// Sirius export sends _avg_from_sum as that division, and SUM over a decimal
+// as an exact SUM; another split would leave it a call or a SUM it declines.
+// SUM(BIGINT) is one: Sirius declines it, so a BIGINT AVG stays whole.
 func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 	remap := make(map[[2]int32]*plan.Expr)
 	var visit func(int32)
@@ -70,7 +76,7 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 		}
 		arg := f.Args[0]
 		argType := makeTypeByPlan2Expr(arg)
-		if !aggexec.AvgFromSumSupported(argType) {
+		if !argType.Oid.IsDecimal() || !aggexec.AvgFromSumDivides(argType) {
 			continue
 		}
 		count := findColumnAggregate(node.AggList, "count", arg)

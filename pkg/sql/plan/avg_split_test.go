@@ -75,20 +75,23 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			[]string{"starcount", "sum", "sum", "sum", "sum"}, 3},
 		{"scalar aggregate", `select sum(l_quantity), avg(l_quantity), count(*) from lineitem`,
 			[]string{"starcount", "sum"}, 1},
-		{"integer column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
-			[]string{"starcount", "sum"}, 1},
+		// AVG(BIGINT) divides exactly, but the split would add or reuse a
+		// SUM(BIGINT), which the Sirius export declines.
+		{"bigint column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
+			[]string{"avg", "starcount", "sum"}, 0},
 		{"avg in having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
 			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`,
 			[]string{"starcount", "sum"}, 2},
-		{"nullable column with its count", `select sum(n), avg(n), count(n) from returning_bool`,
+		{"nullable column with its count", `select sum(sal), avg(sal), count(sal) from constraint_test.emp`,
 			[]string{"count", "sum"}, 1},
 		{"sum added beside a reused count", `select avg(l_quantity), count(*) from lineitem`,
 			[]string{"starcount", "sum"}, 1},
 		{"different column", `select sum(l_tax), avg(l_quantity), count(*) from lineitem`,
 			[]string{"starcount", "sum", "sum"}, 1},
+		// AVG(INT32) keeps a native int64 sum, not one exact division of SUM's
+		// result by the count: it stays whole, even beside its SUM.
 		{"int32 with its sum", `select sum(l_partkey), avg(l_partkey), count(*) from lineitem`,
-			[]string{"starcount", "sum"}, 1},
-		// SUM(INT32) accumulates in Decimal128, AVG in int64: adding it costs more.
+			[]string{"avg", "starcount", "sum"}, 0},
 		{"int32 without its sum", `select avg(l_partkey), count(*) from lineitem`,
 			[]string{"avg", "starcount"}, 0},
 		// Adding a count would turn one executor into two.
@@ -97,7 +100,7 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		{"standalone avg", `select l_returnflag, avg(l_quantity) from lineitem group by l_returnflag`,
 			[]string{"avg"}, 0},
 		// count(*) also counts the rows where a nullable column is NULL.
-		{"nullable column with count star", `select sum(n), avg(n), count(*) from returning_bool`,
+		{"nullable column with count star", `select sum(sal), avg(sal), count(*) from constraint_test.emp`,
 			[]string{"avg", "starcount", "sum"}, 0},
 		// A left join can make a NOT NULL column NULL in the aggregate input.
 		{"outer join input", `select sum(l_quantity), avg(l_quantity), count(*)

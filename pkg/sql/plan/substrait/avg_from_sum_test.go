@@ -111,61 +111,34 @@ func avgMeasures(measures []exportedMeasure) []exportedMeasure {
 	return out
 }
 
-// outputSource follows output column pos of node id down the first column
-// each expression reads to the aggregate measure it comes from, or nil.
-func outputSource(q *planpb.Query, id, pos int32) *planpb.Expr {
-	n := q.Nodes[id]
-	if len(n.ProjectList) == 0 {
-		if (n.NodeType == planpb.Node_FILTER || n.NodeType == planpb.Node_SORT) && len(n.Children) == 1 {
-			return outputSource(q, n.Children[0], pos)
+// splitAvgCalls returns the _avg_from_sum calls in q's expressions.
+func splitAvgCalls(q *planpb.Query) []*planpb.Expr {
+	var out []*planpb.Expr
+	var walk func(*planpb.Expr)
+	walk = func(x *planpb.Expr) {
+		if x == nil {
+			return
 		}
-		return nil
-	}
-	col := firstColumn(n.ProjectList[pos])
-	switch {
-	case col == nil:
-		return nil
-	case n.NodeType == planpb.Node_AGG:
-		if col.RelPos != -2 {
-			return nil
-		}
-		return n.AggList[col.ColPos-int32(len(n.GroupBy))]
-	case int(col.RelPos) < len(n.Children):
-		return outputSource(q, n.Children[col.RelPos], col.ColPos)
-	}
-	return nil
-}
-
-func firstColumn(x *planpb.Expr) *planpb.ColRef {
-	if col := x.GetCol(); col != nil {
-		return col
-	}
-	for _, arg := range x.GetF().GetArgs() {
-		if col := firstColumn(arg); col != nil {
-			return col
+		if f := x.GetF(); f != nil {
+			if isSplitAvg(f) {
+				out = append(out, x)
+			}
+			for _, arg := range f.Args {
+				walk(arg)
+			}
 		}
 	}
-	return nil
-}
-
-// requireSameAvgSources checks that each output column of unsplit that reads
-// an AVG reads, in restored, an AVG over the same column.
-func requireSameAvgSources(t *testing.T, unsplit, restored *planpb.Query) {
-	t.Helper()
-	unsplitRoot, restoredRoot := unsplit.Steps[len(unsplit.Steps)-1], restored.Steps[len(restored.Steps)-1]
-	avgs := 0
-	for pos := range unsplit.Nodes[unsplitRoot].ProjectList {
-		want := outputSource(unsplit, unsplitRoot, int32(pos))
-		if want.GetF().GetFunc().GetObjName() != "avg" {
-			continue
+	for _, n := range q.Nodes {
+		for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList, n.AggList} {
+			for _, x := range list {
+				walk(x)
+			}
 		}
-		avgs++
-		got := outputSource(restored, restoredRoot, int32(pos))
-		require.NotNil(t, got, "output %d reads no aggregate", pos)
-		require.Equal(t, "avg", got.GetF().GetFunc().GetObjName(), "output %d", pos)
-		require.Equal(t, want.GetF().Args[0].GetCol().GetName(), got.GetF().Args[0].GetCol().GetName(), "output %d", pos)
+		for _, order := range n.OrderBy {
+			walk(order.Expr)
+		}
 	}
-	require.NotZero(t, avgs)
+	return out
 }
 
 func rootInput(plan *spb.Plan) *spb.Rel {
@@ -250,14 +223,19 @@ func splitAvgCases(t *testing.T) []splitAvgCase {
 // export sends each _avg_from_sum as mo_decimal_divide(sum, mo_decimal_cast(
 // count)) typed as the AVG it replaced, which is how Sirius finishes its own
 // AVG. It adds no AVG measure, copies nothing, and leaves MO's plan as it
-// was. The outputs have the types of the unsplit query.
+// was. The outputs have the types of the unsplit query. Without exact
+// decimals there is no division to send, and the export declines the call.
 func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
 	for _, c := range splitAvgCases(t) {
 		t.Run(c.name, func(t *testing.T) {
 			split := exactSQLQuery(t, mock, c.split)
-			require.True(t, queryHasSplitAvg(split, reachableNodes(split), legacyExport), "the planner splits the AVG")
-			require.Same(t, split, restoreSplitAvg(split, exactExport), "nothing to restore")
+			calls := splitAvgCalls(split)
+			require.NotEmpty(t, calls, "the planner splits the AVG")
+			for _, call := range calls {
+				require.True(t, lowersSplitAvg(exactExport, call.GetF(), &call.Typ))
+				require.False(t, lowersSplitAvg(legacyExport, call.GetF(), &call.Typ), "only exact decimals divide")
+			}
 			before := gogoproto.Clone(split)
 			splitCandidate, splitPlan := exportExact(t, split)
 			require.True(t, gogoproto.Equal(before, split), "the export leaves MO's plan as it was")
@@ -265,7 +243,7 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 			require.Empty(t, avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan))))
 
 			unsplit := exactSQLQuery(t, mock, c.unsplit)
-			require.False(t, queryHasSplitAvg(unsplit, reachableNodes(unsplit), legacyExport))
+			require.Empty(t, splitAvgCalls(unsplit))
 			unsplitCandidate, unsplitPlan := exportExact(t, unsplit)
 			avgs := avgMeasures(aggregateMeasures(unsplitPlan, rootInput(unsplitPlan)))
 			require.NotEmpty(t, avgs)
@@ -290,48 +268,4 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 			require.Equal(t, wantTypes, gotTypes)
 		})
 	}
-}
-
-// TestRestoreSplitAvgWithoutTheExactDivision: without exact decimals the
-// export restores each split AVG on a copy. Every output that reads an AVG in
-// the unsplit query reads an AVG over the same column, and MO's plan is left
-// as it was.
-func TestRestoreSplitAvgWithoutTheExactDivision(t *testing.T) {
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
-	for _, c := range splitAvgCases(t) {
-		t.Run(c.name, func(t *testing.T) {
-			split := exactSQLQuery(t, mock, c.split)
-			before := gogoproto.Clone(split)
-			restored := restoreSplitAvg(split, legacyExport)
-			require.NotSame(t, split, restored)
-			require.True(t, gogoproto.Equal(before, split))
-			require.False(t, queryHasSplitAvg(restored, reachableNodes(restored), legacyExport))
-			requireSameAvgSources(t, exactSQLQuery(t, mock, c.unsplit), restored)
-		})
-	}
-}
-
-// TestRestoreSplitAvgLeavesUntraceablePlans: without a split AVG the query is
-// not copied, and a split AVG whose SUM does not reach its aggregate through
-// column references is left as it was.
-func TestRestoreSplitAvgLeavesUntraceablePlans(t *testing.T) {
-	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
-	plain := exactTPCHQuery(t, mock, 3)
-	require.Same(t, plain, restoreSplitAvg(plain, legacyExport))
-
-	query := exactTPCHQuery(t, mock, 1)
-	var broken bool
-	for _, n := range query.Nodes {
-		if n.NodeType != planpb.Node_SORT {
-			continue
-		}
-		for i, x := range n.ProjectList {
-			if x.GetCol() != nil && x.GetCol().ColPos == 2 {
-				n.ProjectList[i] = &planpb.Expr{Typ: x.Typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Isnull: true}}}
-				broken = true
-			}
-		}
-	}
-	require.True(t, broken)
-	require.Same(t, query, restoreSplitAvg(query, legacyExport))
 }

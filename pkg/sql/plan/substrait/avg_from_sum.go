@@ -33,10 +33,19 @@ import (
 //
 //	mo_decimal_divide(sum, mo_decimal_cast(count AS DECIMAL128(19,0)))
 //
-// typed as AVG's result. Other split AVGs are restored (restoreSplitAvg).
+// typed as AVG's result. The planner splits no other AVG; without the exact
+// decimal profile the export declines the call.
 
 // avgCountType holds every BIGINT count, as the exact cast requires.
 var avgCountType = planpb.Type{Id: int32(types.T_decimal128), Width: 19}
+
+func isSplitAvg(f *planpb.Function) bool {
+	if f.Func == nil {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	return id == function.AVG_FROM_SUM
+}
 
 // lowersSplitAvg reports whether the export sends the _avg_from_sum call f,
 // with result type out, as a division.

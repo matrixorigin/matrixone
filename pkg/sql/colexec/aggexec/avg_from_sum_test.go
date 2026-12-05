@@ -17,8 +17,11 @@ package aggexec
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -337,4 +340,124 @@ func TestSumSharesAvgAccumulator(t *testing.T) {
 	// 17-28 digits: six of the arguments.
 	require.Equal(t, 6, outcomes[false])
 	require.Equal(t, 22, outcomes[true])
+}
+
+// TestAvgFromSumDividesRoundsTheExactQuotientOnce: where the predicate holds,
+// AvgFromSum must be SUM's result divided by the count, computed exactly and
+// rounded once, half away from zero, at AVG's scale. An engine that finishes
+// AVG with one exact division into AVG's type (Sirius) then returns the same
+// value. The predicate must hold for every decimal whose SUM is no wider than
+// AVG's result and for the 64-bit integers, and for nothing else.
+func TestAvgFromSumDividesRoundsTheExactQuotientOnce(t *testing.T) {
+	bits := map[types.T]int{types.T_decimal64: 64, types.T_decimal128: 128, types.T_decimal256: 256}
+	rng := rand.New(rand.NewSource(42))
+	divides := 0
+	for _, arg := range avgFromSumArgs() {
+		sumType := SumReturnType([]types.Type{arg.typ})
+		avgType := AvgReturnType([]types.Type{arg.typ})
+		integer64 := arg.typ.Oid == types.T_int64 || arg.typ.Oid == types.T_uint64
+		want := (arg.typ.Oid.IsDecimal() || integer64) && sumType.Oid.IsDecimal() && bits[avgType.Oid] >= bits[sumType.Oid]
+		require.Equal(t, want, AvgFromSumDivides(arg.typ), arg.typ.String())
+		if !want {
+			continue
+		}
+		divides++
+		t.Run(arg.typ.String(), func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			t.Cleanup(func() { defer mpool.DeleteMPool(mp); require.Zero(t, mp.CurrNB()) })
+			sums, counts := vector.NewVec(sumType, mp), vector.NewVec(types.T_int64.ToType(), mp)
+			defer sums.Free(mp)
+			defer counts.Free(mp)
+			// A sum of count values of arg: its mean has at most arg's
+			// digits, so it has at most that many plus count's. Count 2
+			// makes half-unit quotients.
+			argDigits := arg.typ.Width
+			if !arg.typ.Oid.IsDecimal() {
+				argDigits = 18
+			}
+			var texts []string
+			for i := 0; i < 400; i++ {
+				count := int64(2)
+				if rng.Intn(2) == 0 {
+					count = 1 + rng.Int63n(math.MaxInt64/2)
+				}
+				digits := min(sumType.Width, argDigits+int32(len(strconv.FormatInt(count, 10)))-1)
+				n := 1 + rng.Int31n(digits)
+				text := make([]byte, 0, n+2)
+				if rng.Intn(2) == 0 {
+					text = append(text, '-')
+				}
+				for j := int32(0); j < n; j++ {
+					text = append(text, byte('0'+rng.Intn(10)))
+				}
+				coefficient := string(text)
+				if sumType.Scale > 0 {
+					digitsOnly := strings.TrimPrefix(coefficient, "-")
+					for int32(len(digitsOnly)) <= sumType.Scale {
+						digitsOnly = "0" + digitsOnly
+					}
+					point := int32(len(digitsOnly)) - sumType.Scale
+					coefficient = strings.Repeat("-", len(coefficient)-len(strings.TrimPrefix(coefficient, "-"))) +
+						digitsOnly[:point] + "." + digitsOnly[point:]
+				}
+				var err error
+				if sumType.Oid == types.T_decimal128 {
+					var d types.Decimal128
+					d, err = types.ParseDecimal128(coefficient, sumType.Width, sumType.Scale)
+					require.NoError(t, err, coefficient)
+					require.NoError(t, vector.AppendFixed(sums, d, false, mp))
+				} else {
+					var d types.Decimal256
+					d, err = types.ParseDecimal256(coefficient, sumType.Width, sumType.Scale)
+					require.NoError(t, err, coefficient)
+					require.NoError(t, vector.AppendFixed(sums, d, false, mp))
+				}
+				require.NoError(t, vector.AppendFixed(counts, count, false, mp))
+				texts = append(texts, coefficient)
+			}
+			got, err := avgFromSum(t, arg.typ, sums, counts, mp)
+			require.NoError(t, err)
+			defer got.Free(mp)
+			countValues := vector.MustFixedColWithTypeCheck[int64](counts)
+			for i, text := range texts {
+				quotient, ok := new(big.Rat).SetString(text)
+				require.True(t, ok, text)
+				quotient.Quo(quotient, new(big.Rat).SetInt64(countValues[i]))
+				want := roundHalfAwayFromZero(quotient, avgType.Scale)
+				var value string
+				if avgType.Oid == types.T_decimal128 {
+					value = vector.MustFixedColWithTypeCheck[types.Decimal128](got)[i].Format(avgType.Scale)
+				} else {
+					value = vector.MustFixedColWithTypeCheck[types.Decimal256](got)[i].Format(avgType.Scale)
+				}
+				require.Equal(t, want, value, "%s / %d", text, countValues[i])
+			}
+		})
+	}
+	// INT64, UINT64, Decimal64 of up to 16 digits, Decimal128 of up to 16
+	// digits or with a Decimal256 result (35-38 here), and every Decimal256.
+	require.Equal(t, 12, divides)
+}
+
+// roundHalfAwayFromZero formats q with scale digits after the point, rounding
+// half away from zero, as Decimal.Format prints it.
+func roundHalfAwayFromZero(q *big.Rat, scale int32) string {
+	shift := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
+	scaled := new(big.Rat).Mul(q, new(big.Rat).SetInt(shift))
+	num, den := scaled.Num(), scaled.Denom()
+	quo, rem := new(big.Int).QuoRem(new(big.Int).Abs(num), den, new(big.Int))
+	if new(big.Int).Mul(rem, big.NewInt(2)).Cmp(den) >= 0 {
+		quo.Add(quo, big.NewInt(1))
+	}
+	digits := quo.String()
+	if scale > 0 {
+		if pad := int(scale) + 1 - len(digits); pad > 0 {
+			digits = strings.Repeat("0", pad) + digits
+		}
+		digits = digits[:len(digits)-int(scale)] + "." + digits[len(digits)-int(scale):]
+	}
+	if num.Sign() < 0 && quo.Sign() != 0 {
+		digits = "-" + digits
+	}
+	return digits
 }

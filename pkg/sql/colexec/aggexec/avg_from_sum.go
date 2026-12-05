@@ -102,6 +102,24 @@ func AvgFromSumSupported(arg types.Type) bool {
 	return avgFinalFor(arg) != avgFinalNone
 }
 
+// AvgFromSumDivides reports whether AvgFromSum finishes AVG over arg with one
+// exact division: SUM's result divided by the count, rounded once to AVG's
+// result type, which is at least as wide as SUM's (decAvg). That holds for
+// the decimals and 64-bit integers whose SUM result is AVG's sum, not where
+// AVG keeps a native sum, divides floats, or narrows a Decimal256 sum to a
+// Decimal128 result. An engine with an exact decimal division into a
+// declared type, as Sirius has, can finish such an AVG itself.
+func AvgFromSumDivides(arg types.Type) bool {
+	sum := SumReturnType([]types.Type{arg}).Oid
+	switch avgFinalFor(arg) {
+	case avgFinalDecimal128:
+		return sum == types.T_decimal128
+	case avgFinalDecimal256:
+		return sum == types.T_decimal256
+	}
+	return false
+}
+
 // SumSharesAvgAccumulator reports whether SUM over arg accumulates in the
 // type AVG's executor keeps its sum in, so that SUM does no more work per row
 // than the AVG it replaces. It is false where SUM widens: INT32 sums in
