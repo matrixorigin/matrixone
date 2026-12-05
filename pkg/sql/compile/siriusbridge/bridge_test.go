@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -382,7 +383,8 @@ func TestRunUsesPreparationDeadline(t *testing.T) {
 	}
 	// Put the already-prepared owner beyond its deadline without sleeps.
 	q.deadline = time.Unix(1, 0)
-	if err = q.Run(context.Background(), func(Result) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+	if err = q.Run(context.Background(), func(Result) error { return nil }); !errors.Is(err, context.DeadlineExceeded) ||
+		!errors.Is(err, moerr.CauseSiriusQueryDeadline) {
 		t.Fatalf("Run: %v", err)
 	}
 	if d.q.starts.Load() != 0 {
@@ -391,6 +393,41 @@ func TestRunUsesPreparationDeadline(t *testing.T) {
 	if err = q.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A moerr reports when it is constructed, so a deadline or cleanup cause
+// built per query logs an ERROR even when that deadline never fires.
+func TestSuccessfulQueryReportsNoErrors(t *testing.T) {
+	previous := errutil.GetReportErrorFunc()
+	var reports atomic.Int32
+	errutil.SetErrorReporter(func(_ context.Context, err error, _ int) {
+		reports.Add(1)
+		t.Logf("reported: %v", err)
+	})
+	t.Cleanup(func() { errutil.SetErrorReporter(previous) })
+	_ = moerr.NewInternalErrorNoCtx("construction-time reporting control")
+	require.Equal(t, int32(1), reports.Load())
+	reports.Store(0)
+
+	r, d := testRuntime()
+	// testQuery.next may be entered once: deliver one batch, then EOF.
+	d.q.nextFn = func(fill func(Result) error) error {
+		if err := fill(Result{Rows: 1}); err != nil {
+			return err
+		}
+		return errEOF
+	}
+	q, err := r.Prepare(t.Context(), testRequest())
+	require.NoError(t, err)
+	var rows uint32
+	require.NoError(t, q.Run(t.Context(), func(result Result) error {
+		rows += result.Rows
+		return nil
+	}))
+	require.Equal(t, uint32(1), rows)
+	require.NoError(t, q.Close(t.Context()))
+	require.NoError(t, r.Close(t.Context()))
+	require.Zero(t, reports.Load())
 }
 
 func TestAdmissionBoundsPreparingAndOwnedQueries(t *testing.T) {

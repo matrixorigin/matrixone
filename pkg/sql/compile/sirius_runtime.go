@@ -100,7 +100,7 @@ func (o *siriusReadOwner) finish(ctx context.Context, succeeded bool) error {
 		return nil
 	}
 	cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), o.runtime.CleanupTimeout,
-		moerr.NewInternalErrorNoCtx("substrait: timed out cleaning up Sirius execution"))
+		moerr.CauseSiriusExecutionCleanup)
 	defer cancel()
 	if succeeded {
 		return o.execution.CleanupAfterRun(cleanupCtx, nil)
