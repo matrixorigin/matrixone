@@ -84,3 +84,7 @@ func (b *ReplaceValueBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (
 func (b *ReplaceValueBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
+
+func (b *ReplaceValueBinder) BindDefaultFunc(astExpr *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	return resolveTableDefColumnDefaultFuncExpr(b.GetContext(), b.builder, b.ctx, b.tableDef, astExpr)
+}

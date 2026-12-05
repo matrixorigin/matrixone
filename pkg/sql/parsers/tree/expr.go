@@ -1862,7 +1862,9 @@ type DefaultVal struct {
 func (node *DefaultVal) Format(ctx *FmtCtx) {
 	ctx.WriteString("default")
 	if node.Expr != nil {
+		ctx.WriteByte('(')
 		node.Expr.Format(ctx)
+		ctx.WriteByte(')')
 	}
 }
 
@@ -1873,11 +1875,13 @@ func (node *DefaultVal) Accept(v Visitor) (Expr, bool) {
 		return v.Exit(newNode)
 	}
 	node = newNode.(*DefaultVal)
-	tmpNode, ok := node.Expr.Accept(v)
-	if !ok {
-		return node, false
+	if node.Expr != nil {
+		tmpNode, ok := node.Expr.Accept(v)
+		if !ok {
+			return node, false
+		}
+		node.Expr = tmpNode
 	}
-	node.Expr = tmpNode
 	return v.Exit(node)
 }
 
@@ -1885,6 +1889,12 @@ func NewDefaultVal(e Expr) *DefaultVal {
 	return &DefaultVal{
 		Expr: e,
 	}
+}
+
+// IsBareDefaultVal reports whether expr is a bare DEFAULT keyword (without a column argument).
+func IsBareDefaultVal(expr Expr) bool {
+	d, ok := expr.(*DefaultVal)
+	return ok && d.Expr == nil
 }
 
 type UpdateVal struct {

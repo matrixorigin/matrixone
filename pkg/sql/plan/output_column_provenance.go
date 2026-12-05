@@ -50,9 +50,12 @@ const (
 // query boundaries can share it without retaining or repeatedly copying a
 // complete catalog ColDef.
 type SourceColumnMetadata struct {
-	Typ         plan.Type
-	Default     *plan.Default
-	NullAbility bool
+	Typ               plan.Type
+	Default           *plan.Default
+	NullAbility       bool
+	SourceNotNullable bool
+	IsGenerated       bool
+	OwnerDb           string
 }
 
 type SourceColumn struct {
@@ -78,7 +81,9 @@ type OutputColumnProvenance struct {
 func snapshotSourceColumnMetadata(col *plan.ColDef) SourceColumnMetadata {
 	typ := col.Typ
 	metadata := SourceColumnMetadata{
-		NullAbility: col.Default == nil || col.Default.NullAbility,
+		NullAbility:       col.Default == nil || col.Default.NullAbility,
+		SourceNotNullable: typ.NotNullable || (col.Default != nil && !col.Default.NullAbility),
+		IsGenerated:       col.GeneratedCol != nil,
 		Typ: plan.Type{
 			Id:          typ.Id,
 			NotNullable: typ.NotNullable,

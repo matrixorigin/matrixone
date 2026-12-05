@@ -56,7 +56,7 @@ func validateCharsetAssignment(assign *tree.VarAssignmentExpr, value interface{}
 	if !assign.SetNames && !assign.CharsetRequest {
 		return nil
 	}
-	if _, isDefault := assign.Value.(*tree.DefaultVal); isDefault {
+	if tree.IsBareDefaultVal(assign.Value) {
 		return nil
 	}
 	if err := validateCharsetSystemVariable("character_set_connection", value); err != nil {

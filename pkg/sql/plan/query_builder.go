@@ -9188,15 +9188,14 @@ func rewriteRollupWindowExpr(expr tree.Expr, state *rollupWindowRewriteState) (t
 		}
 		return &next, true
 	case *tree.DefaultVal:
-		next := *e
 		if e.Expr != nil {
-			child, ok := rewriteRollupWindowExpr(e.Expr, state)
+			alias, ok := state.ensureInnerExpr(expr)
 			if !ok {
 				return nil, false
 			}
-			next.Expr = child
+			return tree.NewUnresolvedColName(alias), true
 		}
-		return &next, true
+		return e, true
 	case *tree.VarExpr:
 		next := *e
 		if e.Expr != nil {
@@ -14828,6 +14827,8 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		binding.headingProvenance = headingMetadata
 		binding.outputColumnProvenance = make([]OutputColumnProvenance, colLength)
 		for i, col := range node.TableDef.Cols {
+			meta := snapshotSourceColumnMetadata(col)
+			meta.OwnerDb = node.TableDef.DbName
 			binding.outputColumnProvenance[i] = OutputColumnProvenance{
 				State:             ProvenanceSingleSource,
 				CTASDefaultPolicy: CTASDefaultInheritSource,
@@ -14835,7 +14836,7 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 					RelPos:   tag,
 					ColPos:   int32(i),
 					TableID:  node.TableDef.TblId,
-					Metadata: snapshotSourceColumnMetadata(col),
+					Metadata: meta,
 				},
 			}
 		}

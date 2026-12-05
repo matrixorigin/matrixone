@@ -176,14 +176,19 @@ const (
 	// keeping ErrNoSuchTable (1146) for query/DML lookups.
 	ErrDropNonExistsTable uint16 = 20345
 	// Reasons an index cannot store a row, and the limits on ignored rows.
-	ErrIndexVectorDimension   uint16 = 20346
-	ErrIndexVectorNonFinite   uint16 = 20347
-	ErrIndexVectorOutOfRange  uint16 = 20348
-	ErrIndexTooManyBadRecords uint16 = 20349
-	ErrIndexAllRowsBad        uint16 = 20350
-	ErrIndexInvalidJSON       uint16 = 20351
-	ErrIndexDatalink          uint16 = 20352
-	ErrBadNullError           uint16 = 20353
+	ErrIndexVectorDimension            uint16 = 20346
+	ErrIndexVectorNonFinite            uint16 = 20347
+	ErrIndexVectorOutOfRange           uint16 = 20348
+	ErrIndexTooManyBadRecords          uint16 = 20349
+	ErrIndexAllRowsBad                 uint16 = 20350
+	ErrIndexInvalidJSON                uint16 = 20351
+	ErrIndexDatalink                   uint16 = 20352
+	ErrBadNullError                    uint16 = 20353
+	ErrNoDefaultForField               uint16 = 20354
+	ErrNoDefaultForViewField           uint16 = 20355
+	ErrParseErrorInDigestFn            uint16 = 20356
+	ErrUndisclosedParseErrorInDigestFn uint16 = 20357
+	ErrDefaultAsValGenerated           uint16 = 20358
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -611,6 +616,11 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrWrongParamCountToNativeFct:          {ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, []string{"42000"}, "Incorrect parameter count in the call to native function '%-.192s'"},
 	ErrAESInvalidIV:                        {ER_AES_INVALID_IV, []string{"HY000"}, "The initialization vector supplied to %s is too short. Must be at least %d bytes long"},
 	ErrUserLockWrongName:                   {ER_USER_LOCK_WRONG_NAME, []string{"42000"}, "Incorrect user-level lock name '%-.192s'."},
+	ErrNoDefaultForField:                   {ER_NO_DEFAULT_FOR_FIELD, []string{MySQLDefaultSqlState}, "Field '%-.192s' doesn't have a default value"},
+	ErrNoDefaultForViewField:               {ER_NO_DEFAULT_FOR_VIEW_FIELD, []string{MySQLDefaultSqlState}, "Field of view '%-.192s.%-.192s' underlying table doesn't have a default value"},
+	ErrParseErrorInDigestFn:                {ER_PARSE_ERROR_IN_DIGEST_FN, []string{MySQLDefaultSqlState}, "Could not parse argument to digest function: \"%s\"."},
+	ErrUndisclosedParseErrorInDigestFn:     {ER_UNDISCLOSED_PARSE_ERROR_IN_DIGEST_FN, []string{MySQLDefaultSqlState}, "Could not parse argument to digest function."},
+	ErrDefaultAsValGenerated:               {ER_DEFAULT_AS_VAL_GENERATED, []string{MySQLDefaultSqlState}, "DEFAULT function cannot be used with default value expressions"},
 
 	// Group 4: unexpected state or file io error
 	ErrInvalidState:                             {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "invalid state %s"},
@@ -2106,6 +2116,26 @@ func NewChangeWatchCapacity(ctx context.Context, detail string) *Error {
 // transaction is in READ ONLY access mode.
 func NewCantExecuteInReadOnlyTransaction(ctx context.Context) *Error {
 	return newError(ctx, ErrCantExecuteInReadOnlyTransaction)
+}
+
+func NewNoDefaultForField(ctx context.Context, field string) *Error {
+	return newError(ctx, ErrNoDefaultForField, field)
+}
+
+func NewNoDefaultForViewField(ctx context.Context, db, view string) *Error {
+	return newError(ctx, ErrNoDefaultForViewField, db, view)
+}
+
+func NewParseErrorInDigestFn(ctx context.Context, msg string) *Error {
+	return newError(ctx, ErrParseErrorInDigestFn, msg)
+}
+
+func NewUndisclosedParseErrorInDigestFn(ctx context.Context) *Error {
+	return newError(ctx, ErrUndisclosedParseErrorInDigestFn)
+}
+
+func NewDefaultAsValGenerated(ctx context.Context) *Error {
+	return newError(ctx, ErrDefaultAsValGenerated)
 }
 
 var contextFunc atomic.Value

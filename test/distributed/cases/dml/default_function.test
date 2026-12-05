@@ -1,0 +1,75 @@
+# DEFAULT(col_name) across SELECT, WHERE, GROUP BY, DML, views and errors
+DROP VIEW IF EXISTS v_def_func;
+DROP TABLE IF EXISTS t_def_func;
+
+CREATE TABLE t_def_func (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  a INT DEFAULT 10,
+  b VARCHAR(20) DEFAULT 'mo',
+  c INT NULL,
+  d DECIMAL(10, 2) DEFAULT 3.14,
+  du DECIMAL(10, 2) UNSIGNED DEFAULT 3.14,
+  e ENUM('a', 'b') DEFAULT 'b',
+  s SET('x', 'y') DEFAULT 'x',
+  nn INT NOT NULL,
+  expr_col INT DEFAULT (1 + 2),
+  ts_col DATETIME DEFAULT CURRENT_TIMESTAMP,
+  gen_col INT GENERATED ALWAYS AS (a + 1) STORED
+);
+
+INSERT INTO t_def_func (a, b, c, d, nn) VALUES (1, 'x', 5, 1.00, 100), (2, 'y', 6, 2.00, 200);
+
+# SELECT with unqualified, table-qualified, unsigned decimal, enum/set, and expression usage
+SELECT id, DEFAULT(a), DEFAULT(t_def_func.b), DEFAULT(c), DEFAULT(d), DEFAULT(du), DEFAULT(e), DEFAULT(e) + 0, DEFAULT(s), DEFAULT(a) + 100 AS plus_hundred FROM t_def_func ORDER BY id;
+
+# WHERE, GROUP BY with ONLY_FULL_GROUP_BY, and WITH ROLLUP + window function
+SELECT DEFAULT(a), COUNT(*) FROM t_def_func WHERE a < DEFAULT(a);
+SELECT a, DEFAULT(b), ROW_NUMBER() OVER () FROM t_def_func GROUP BY a WITH ROLLUP;
+
+# INSERT VALUES and ON DUPLICATE KEY UPDATE
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, DEFAULT(a), CONCAT(DEFAULT(b), '_1'), 300);
+INSERT INTO t_def_func (id, a, b, nn) VALUES (10, 99, 'zz', 300) ON DUPLICATE KEY UPDATE a = DEFAULT(a), b = DEFAULT(b);
+SELECT id, a, b FROM t_def_func WHERE id = 10;
+
+# UPDATE and REPLACE
+UPDATE t_def_func SET a = DEFAULT(a) + 5, e = DEFAULT(e) WHERE id = 1;
+SELECT id, a, e FROM t_def_func WHERE id = 1;
+REPLACE INTO t_def_func SET id = 2, a = DEFAULT(a), nn = 222;
+SELECT id, a, b, nn FROM t_def_func WHERE id = 2;
+
+# Views: single-source passthrough vs expression / NOT NULL without default
+CREATE VIEW v_def_func AS SELECT a, b, nn, a + 1 AS calc_a FROM t_def_func;
+SELECT DEFAULT(a), DEFAULT(b) FROM v_def_func LIMIT 1;
+
+--error 1423
+SELECT DEFAULT(nn) FROM v_def_func;
+--error 1423
+SELECT DEFAULT(calc_a) FROM v_def_func;
+
+# Derived table and CTE (no default)
+--error 1364
+SELECT DEFAULT(a) FROM (SELECT a FROM t_def_func) dt;
+--error 1364
+WITH cte AS (SELECT a FROM t_def_func) SELECT DEFAULT(a) FROM cte;
+
+# Base table error cases: NOT NULL without default, GENERATED, expression default
+--error 1364
+SELECT DEFAULT(nn) FROM t_def_func;
+--error 1364
+SELECT DEFAULT(gen_col) FROM t_def_func;
+
+# AUTO_INCREMENT column returns implicit zero default while INSERT still auto-increments
+SELECT DEFAULT(id) FROM t_def_func;
+INSERT INTO t_def_func (nn) VALUES (99);
+SELECT id, nn FROM t_def_func ORDER BY id;
+--error 3773
+SELECT DEFAULT(expr_col) FROM t_def_func;
+--error 3773
+SELECT DEFAULT(ts_col) FROM t_def_func;
+
+# Reject SELECT alias
+--error 1054
+SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
+
+DROP VIEW v_def_func;
+DROP TABLE t_def_func;

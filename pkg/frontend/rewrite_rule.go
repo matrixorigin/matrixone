@@ -617,8 +617,7 @@ func isStandaloneSQLModeAssignment(a *tree.VarAssignmentExpr) bool {
 	if value, ok := a.Value.(*tree.NumVal); ok {
 		return value.ValType == tree.P_char
 	}
-	_, ok := a.Value.(*tree.DefaultVal)
-	return ok
+	return tree.IsBareDefaultVal(a.Value)
 }
 
 // rewriteSingleSQL merges a policy snapshot with one statement's own leading
