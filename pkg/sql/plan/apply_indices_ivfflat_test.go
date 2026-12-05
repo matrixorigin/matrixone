@@ -57,6 +57,95 @@ func TestIvfOrdinaryNullableColumnPlan(t *testing.T) {
 	}
 }
 
+func TestIvfPrimaryKeyBackfetchPlan(t *testing.T) {
+	const query = "select %s from equi_chunks order by l2_distance(v,'[0,0]') limit 2%s"
+	for _, tc := range []struct {
+		name, projection, rankOption string
+		pkType                       types.T
+		nullableVector, readsSource  bool
+	}{
+		{"double_id_only", "id", "", types.T_float64, false, false},
+		{"double_payload", "id, category", "", types.T_float64, false, true},
+		{"float_pre_nullable_payload", "id, category", " by rank with option 'mode=pre'", types.T_float32, true, true},
+		{"double_post_nullable_payload", "id, category", " by rank with option 'mode=post'", types.T_float64, true, true},
+		{"bigint_payload", "id, category", "", types.T_int64, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := equiVectorPlanFixture(t, fmt.Sprintf(query, tc.projection, tc.rankOption), false, false, func(ctx *customMockCompilerContext) {
+				table := ctx.tables["equi_chunks"]
+				table.Cols[0].Typ = plan.Type{Id: int32(tc.pkType), NotNullable: true}
+				table.Cols[1].Typ.NotNullable = !tc.nullableVector
+			})
+			searches := equiVectorSearchNodes(q)
+			require.Len(t, searches, 1)
+			require.Equal(t, int32(tc.pkType), searches[0].TableDef.Cols[0].Typ.Id)
+
+			var source *plan.Node
+			for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
+				node := q.Nodes[id]
+				if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == "equi_chunks" {
+					source = node
+					break
+				}
+			}
+			if !tc.readsSource {
+				require.Nil(t, source)
+				return
+			}
+			require.NotNil(t, source)
+			require.Len(t, source.RuntimeFilterProbeList, 1)
+			probe := source.RuntimeFilterProbeList[0].GetExpr()
+			require.NotNil(t, probe.GetCol())
+			require.Equal(t, int32(tc.pkType), probe.Typ.Id, "source pruning must use the original PK type")
+		})
+	}
+}
+
+func TestIvfF64RawPayloadKeepsIndex(t *testing.T) {
+	const sql = "select id, v, category from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 2}
+	})
+	require.Len(t, equiVectorSearchNodes(q), 1)
+}
+
+func TestIvfF64RangeOnlyKeepsIndex(t *testing.T) {
+	const sql = `select id from equi_chunks where l2_distance(v,'[0,0]') < cast('1.414213578' as double)
+		order by l2_distance(v,'[0,0]') limit 2`
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		ctx.tables["equi_chunks"].Cols[1].Typ = plan.Type{Id: int32(types.T_array_float64), Width: 2, NotNullable: true}
+	})
+	searches := equiVectorSearchNodes(q)
+	require.Len(t, searches, 1)
+	bound := searches[0].GetIndexReaderParam().GetDistRange()
+	require.NotNil(t, bound, "qualify the distance before selecting the candidate page")
+	require.Equal(t, plan.BoundType_EXCLUSIVE, bound.UpperBoundType)
+	upper, ok := plan.GetLiteralFloat64(bound.UpperBound)
+	require.True(t, ok)
+	require.Equal(t, 1.414213578, upper)
+}
+
+func TestIvfF64LossyRangeFallbackKeepsScalarIndex(t *testing.T) {
+	const sql = `select id from equi_chunks where category = 'x' and l2_distance(v,'[0,0]') < 1.1
+		order by l2_distance(v,'[0,0]') limit 2`
+	q := equiVectorPlanFixture(t, sql, false, false, func(ctx *customMockCompilerContext) {
+		table := ctx.tables["equi_chunks"]
+		table.Cols[1].Typ.Id = int32(types.T_array_float64)
+		for _, index := range table.Indexes {
+			index.IndexAlgoParams = `{"op_type":"vector_l2_ops","lists":"1","quantization":"bf16"}`
+		}
+		equiVectorInputIndexFixture(ctx)
+	})
+	require.Empty(t, equiVectorSearchNodes(q), "compare the distance on the F64 source")
+	var indexes []string
+	for id := range reachableVectorJoinNodeIDs(q, q.Steps[0]) {
+		if name := q.Nodes[id].IndexScanInfo.IndexName; name != "" {
+			indexes = append(indexes, name)
+		}
+	}
+	require.Contains(t, indexes, "idx_category_document", "declining IVF must not suppress scalar access")
+}
+
 func TestIvfNullableSourceDefaultAutoKeepsOriginalPlan(t *testing.T) {
 	const sql = "select id from equi_chunks order by l2_distance(v,'[0,0]') limit 2"
 	q := equiVectorPlanFixture(t, sql, false, true, func(ctx *customMockCompilerContext) {
