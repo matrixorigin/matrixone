@@ -10,6 +10,7 @@ import os
 import pathlib
 import pickle
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -4544,6 +4545,65 @@ except Exception:
         state.ack_result(1)
         state.ack_result(2)
         self.assertEqual((2, 2, 2), state.sequences())
+
+
+    def test_action_during_construction_observes_initialized_state(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        location = f"grpc://127.0.0.1:{port}"
+        real_event = worker.threading.Event
+        event_creation_started = real_event()
+        outcome = []
+
+        def delayed_event():
+            event_creation_started.set()
+            time.sleep(1)
+            return real_event()
+
+        def call_action():
+            event_creation_started.wait()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    client = flight.FlightClient(location)
+                    action = flight.Action(
+                        "GetPythonCapabilities",
+                        json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
+                    )
+                    results = list(client.do_action(action))
+                    outcome.append(("ok", len(results)))
+                    return
+                except Exception as exc:
+                    text = str(exc)
+                    if "_shutdown_event" in text:
+                        outcome.append(("error", text))
+                        return
+                    time.sleep(0.05)
+            outcome.append(("error", "client did not complete before deadline"))
+
+        client_thread = threading.Thread(target=call_action, daemon=True)
+        server = None
+        serve_thread = None
+        try:
+            worker.threading.Event = delayed_event
+            client_thread.start()
+            try:
+                server = worker.RoutineFlightServer(location)
+            finally:
+                worker.threading.Event = real_event
+            serve_thread = threading.Thread(target=server.serve, daemon=True)
+            serve_thread.start()
+            client_thread.join(6)
+            self.assertFalse(client_thread.is_alive(), "capability action did not finish")
+            self.assertTrue(outcome)
+            self.assertEqual("ok", outcome[0][0], outcome[0][1])
+        finally:
+            worker.threading.Event = real_event
+            if server is not None:
+                server.shutdown()
+            if serve_thread is not None:
+                serve_thread.join(5)
 
 
 if __name__ == "__main__":

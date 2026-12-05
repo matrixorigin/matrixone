@@ -3252,7 +3252,6 @@ class RoutineFlightServer(_FlightServerBase):
     ):
         if isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch <= 0 or lease_epoch > (1 << 64) - 1:
             raise ValueError("PROTOCOL: invalid worker lease epoch")
-        super().__init__(location)
         self._lock = threading.RLock()
         self._active: Dict[tuple, _InvocationState] = {}
         self._terminal: OrderedDict[tuple, _TerminalRecord] = OrderedDict()
@@ -3291,6 +3290,9 @@ class RoutineFlightServer(_FlightServerBase):
         # and ACK waits have an independent cancellation source during a
         # graceful worker shutdown.
         self._shutdown_event = threading.Event()
+        # The Flight base constructor can accept RPCs before serve() blocks.
+        # Activate it only after every subclass field used by an action exists.
+        super().__init__(location)
 
     @staticmethod
     def _entry_bytes(key: tuple) -> int:
