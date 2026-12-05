@@ -2378,11 +2378,11 @@ function run_prebuilt_race_commands(){
     previous_term_trap=$(trap -p TERM)
     function stop_prebuilt_race_commands(){
         local expired_file index
-        # Preserve started reports before any drain failure can terminate the
-        # shell. Hard links remain valid while stopped writers finish closing.
+        # A pre-drain copy is explicitly live and potentially partial. Hard
+        # links stay attached to the writer; copy fallbacks are finalized below.
         for index in ${!test_pids[@]}; do
             if [[ "${test_pids[index]:-0}" != 0 ]]; then
-                retain_prebuilt_race_failure "${reports[index]}" "${index}"
+                retain_prebuilt_race_failure "${reports[index]}" "${index}" live-potentially-partial
             fi
         done
         # Failed ownership is terminal: keep TERM ignored until the parent
@@ -2394,6 +2394,14 @@ function run_prebuilt_race_commands(){
         # after a later successful sweep or another error.
         for expired_file in ${expired[@]+"${expired[@]}"}; do
             if [[ -e "${expired_file}.drain" ]]; then exit 125; fi
+        done
+        # Drain succeeded: copied snapshots now include every shutdown write.
+        # Hard-linked targets already share the drained inode; only metadata is
+        # appended for them.
+        for index in ${!test_pids[@]}; do
+            if [[ "${test_pids[index]:-0}" != 0 ]]; then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}" complete
+            fi
         done
     }
     function cancel_prebuilt_race_commands(){
@@ -2409,7 +2417,7 @@ function run_prebuilt_race_commands(){
             [[ -n "${UT_HELPER_COMPLETION:-}" && -e "${UT_HELPER_COMPLETION:-}.cancel" ]]
     }
     function retain_prebuilt_race_failure(){
-        local source=$1 index=$2 destination target report_name=${report##*/}
+        local source=$1 index=$2 destination target report_name=${report##*/} state=${3:-complete}
         [[ -f "${source}" ]] || return 0
         if [[ -z "${UT_DIAGNOSTIC_DIR:-}" ]]; then
             logger "ERR" "full failed batch report remains at ${source}" >&2
@@ -2439,9 +2447,13 @@ function run_prebuilt_race_commands(){
                 fi
             fi
         fi
-        printf 'package=%s batch=%s source=%s\n' \
-            "${race_packages[index]}" "${index}" "${source}" >> "${destination}/origin.txt"
-        logger "ERR" "full failed batch report retained: ${target} (source ${source})" >&2
+        printf 'package=%s batch=%s source=%s state=%s\n' \
+            "${race_packages[index]}" "${index}" "${source}" "${state}" >> "${destination}/origin.txt"
+        if [[ "${state}" == complete ]]; then
+            logger "ERR" "full failed batch report retained: ${target} (source ${source})" >&2
+        else
+            logger "ERR" "live/potentially partial batch report retained: ${target} (source ${source})" >&2
+        fi
     }
     # Keep one sticky TERM latch for the entire admission/drain lifetime.
     # Swapping traps around each $! publication creates a signal handoff

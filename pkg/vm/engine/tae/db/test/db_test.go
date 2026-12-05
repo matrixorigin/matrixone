@@ -15478,58 +15478,71 @@ func Test_RWDB3(t *testing.T) {
 	}()
 
 	checkName := func(tae *testutil.TestEngine) {
-		require.Eventually(
-			t,
-			func() bool {
-				txn, err := tae.StartTxn(nil)
-				assert.NoError(t, err)
-				db, err := txn.GetDatabase("db")
-				if err != nil {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				rel, err := db.GetRelationByName(schema.Name)
-				if err != nil {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				rows := testutil.GetColumnRowsByScan(t, rel, 3, true)
-				if rows == 0 {
-					assert.NoError(t, txn.Commit(ctx))
-					return false
-				}
-				assert.Equal(t, 5, rows)
-
-				found := false
-				currentVal := int64(0)
-				testutil.ForEachObject(t, rel, func(obj handle.Object) error {
-					var view *batch.BatchWithDeletes
-					err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, engine.DefaultAllocator)
-					if err != nil {
-						return err
-					}
-					defer view.Close()
-					pks := vector.MustFixedColNoTypeCheck[int32](view.Vecs[0])
-					vals := vector.MustFixedColNoTypeCheck[int64](view.Vecs[1])
-					for i, pk := range pks {
-						if pk == pkv && !view.Deletes.Contains(uint64(i)) {
-							if found {
-								return moerr.NewInternalErrorNoCtx("found more than one value")
-							}
-							found = true
-							currentVal = vals[i]
-							return nil
-						}
-					}
-					return nil
-				})
-				assert.NoError(t, err)
+		hasValue99 := func() bool {
+			txn, err := tae.StartTxn(nil)
+			assert.NoError(t, err)
+			db, err := txn.GetDatabase("db")
+			if err != nil {
 				assert.NoError(t, txn.Commit(ctx))
-				return currentVal == 99
-			},
-			4*time.Second,
-			10*time.Millisecond,
-		)
+				return false
+			}
+			rel, err := db.GetRelationByName(schema.Name)
+			if err != nil {
+				assert.NoError(t, txn.Commit(ctx))
+				return false
+			}
+			rows := testutil.GetColumnRowsByScan(t, rel, 3, true)
+			if rows == 0 {
+				assert.NoError(t, txn.Commit(ctx))
+				return false
+			}
+			assert.Equal(t, 5, rows)
+
+			found := false
+			currentVal := int64(0)
+			testutil.ForEachObject(t, rel, func(obj handle.Object) error {
+				var view *batch.BatchWithDeletes
+				err := obj.HybridScan(context.Background(), &view, 0, []int{2, 3}, engine.DefaultAllocator)
+				if err != nil {
+					return err
+				}
+				defer view.Close()
+				pks := vector.MustFixedColNoTypeCheck[int32](view.Vecs[0])
+				vals := vector.MustFixedColNoTypeCheck[int64](view.Vecs[1])
+				for i, pk := range pks {
+					if pk == pkv && !view.Deletes.Contains(uint64(i)) {
+						if found {
+							return moerr.NewInternalErrorNoCtx("found more than one value")
+						}
+						found = true
+						currentVal = vals[i]
+						return nil
+					}
+				}
+				return nil
+			})
+			assert.NoError(t, err)
+			assert.NoError(t, txn.Commit(ctx))
+			return currentVal == 99
+		}
+
+		waitForValue := func(timeout time.Duration) bool {
+			deadline := time.Now().Add(timeout)
+			for {
+				if hasValue99() {
+					return true
+				}
+				if !time.Now().Before(deadline) {
+					return false
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		// Observe replay concurrently with the writer, then give replay a
+		// bounded final catch-up interval after the writer has completed.
+		_ = waitForValue(4 * time.Second)
+		wg.Wait()
+		require.True(t, waitForValue(4*time.Second), "replay did not expose 99 after writer completed")
 
 		tae.BindSchema(schema)
 		txn, rel := tae.GetRelation()

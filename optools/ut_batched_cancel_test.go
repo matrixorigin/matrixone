@@ -715,6 +715,52 @@ esac
 	}
 }
 
+func TestBatchedDrainFinalizesCopiedReportAfterShutdownWrites(t *testing.T) {
+	t.Parallel()
+	script := batchedOwnerSetup + `
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+export UT_HELPER_COMPLETION="$CASE_DIR/helper-completion"
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+function ln() { return 1; }
+race_packages=(example/package)
+race_dirs=("$CASE_DIR")
+race_binaries=("$CASE_DIR/fake.test")
+race_patterns=('TestCancelled')
+race_deadlines=(0)
+status=0
+(
+ run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10
+) || status=$?
+[[ "$status" == 143 ]] || { cat "$CASE_DIR/messages"; exit 90; }
+live="$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/batch-00.jsonl"
+[[ -f "$live" ]] || { cat "$CASE_DIR/messages"; exit 91; }
+! grep -q 'shutdown line' "$live" || exit 92
+final=("$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"/issues-report-batch-00.jsonl.*)
+[[ ${#final[@]} == 1 && -f "${final[0]}" ]] || { ls -la "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"; exit 93; }
+grep -q 'before line' "${final[0]}" || exit 94
+grep -q 'shutdown line' "${final[0]}" || exit 95
+grep -q 'state=live-potentially-partial' "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/origin.txt" || exit 96
+grep -q 'state=complete' "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/origin.txt" || exit 97
+`
+	mock := `#!/bin/bash
+if [[ "$1 $2" == "tool test2json" ]]; then
+ trap 'printf "%s\n" "{\"Action\":\"output\",\"Package\":\"example/package\",\"Test\":\"TestCancelled\",\"Output\":\"shutdown line\\n\"}"; exit 0' TERM
+ printf '%s\n' '{"Action":"run","Package":"example/package","Test":"TestCancelled"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestCancelled","Output":"before line\n"}'
+ : > "${UT_HELPER_COMPLETION}.cancel"
+ while :; do sleep 1; done
+fi
+case "$1" in
+ version|env|list|test) exit 0 ;;
+ *) exit 81 ;;
+esac
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("drain did not finalize the copied report after shutdown writes: %v\n%s", err, out)
+	}
+}
+
 func TestBatchedFailureRetentionDoesNotOverwriteAcrossInvocations(t *testing.T) {
 	t.Parallel()
 	script := batchedOwnerSetup + `
