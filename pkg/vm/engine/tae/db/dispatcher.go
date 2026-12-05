@@ -67,7 +67,9 @@ func (dispatcher *asyncJobDispatcher) TryDispatch(task tasks.Task) (err error) {
 	mscoped := task.(tasks.MScopedTask)
 	scopes := mscoped.Scopes()
 	if len(scopes) == 0 {
-		dispatcher.Dispatch(task)
+		if !dispatcher.Dispatch(task) {
+			tasks.RejectTask(task)
+		}
 		return
 	}
 	dispatcher.Lock()
@@ -80,7 +82,9 @@ func (dispatcher *asyncJobDispatcher) TryDispatch(task tasks.Task) (err error) {
 	}
 	task.AddObserver(dispatcher)
 	dispatcher.Unlock()
-	dispatcher.Dispatch(task)
+	if !dispatcher.Dispatch(task) {
+		tasks.RejectTask(task)
+	}
 	return
 }
 

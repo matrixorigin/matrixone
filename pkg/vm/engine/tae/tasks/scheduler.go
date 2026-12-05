@@ -16,6 +16,7 @@ package tasks
 
 import (
 	"context"
+	"sync"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 
@@ -55,6 +56,9 @@ type BaseScheduler struct {
 	ops.OpWorker
 	idAlloc     *common.IdAllocator
 	Dispatchers map[TaskType]Dispatcher
+	cancelC     chan Task
+	cancelWG    sync.WaitGroup
+	stopOnce    sync.Once
 }
 
 func NewBaseScheduler(ctx context.Context, name string) *BaseScheduler {
@@ -62,9 +66,21 @@ func NewBaseScheduler(ctx context.Context, name string) *BaseScheduler {
 		OpWorker:    *ops.NewOpWorker(ctx, name),
 		idAlloc:     common.NewIdAllocator(1),
 		Dispatchers: make(map[TaskType]Dispatcher),
+		cancelC:     make(chan Task, ops.QueueSize),
 	}
 	scheduler.ExecFunc = scheduler.doDispatch
 	return scheduler
+}
+
+func (s *BaseScheduler) Start() {
+	s.cancelWG.Add(1)
+	go func() {
+		defer s.cancelWG.Done()
+		for task := range s.cancelC {
+			RejectTask(task)
+		}
+	}()
+	s.OpWorker.Start()
 }
 
 func (s *BaseScheduler) RegisterDispatcher(t TaskType, dispatcher Dispatcher) {
@@ -86,12 +102,20 @@ func (s *BaseScheduler) doDispatch(op iops.IOp) {
 		logutil.Errorf("No dispatcher found for %d[T] Task", task.Type())
 		panic(ErrDispatcherNotFound)
 	}
-	dispatcher.Dispatch(task)
+	if !dispatcher.Dispatch(task) {
+		// Only the dispatch goroutine sends here. A full queue applies bounded
+		// backpressure without running cancellation on the dispatch goroutine.
+		s.cancelC <- task
+	}
 }
 
 func (s *BaseScheduler) Stop() {
-	s.OpWorker.Stop()
-	for _, d := range s.Dispatchers {
-		d.Close()
-	}
+	s.stopOnce.Do(func() {
+		s.OpWorker.Stop()
+		close(s.cancelC)
+		s.cancelWG.Wait()
+		for _, d := range s.Dispatchers {
+			d.Close()
+		}
+	})
 }

@@ -28,13 +28,13 @@ var (
 
 type Dispatcher interface {
 	io.Closer
-	Dispatch(Task)
+	Dispatch(Task) bool
 }
 
 type TaskHandler interface {
 	io.Closer
 	Start()
-	Enqueue(Task)
+	Enqueue(Task) bool
 	Execute(Task)
 }
 
@@ -49,12 +49,12 @@ func NewBaseDispatcher() *BaseDispatcher {
 	return d
 }
 
-func (d *BaseDispatcher) Dispatch(task Task) {
+func (d *BaseDispatcher) Dispatch(task Task) bool {
 	handler, ok := d.handlers[task.Type()]
 	if !ok {
 		panic(ErrDispatchWrongTask)
 	}
-	handler.Enqueue(task)
+	return handler.Enqueue(task)
 }
 
 func (d *BaseDispatcher) RegisterHandler(t TaskType, h TaskHandler) {
@@ -97,12 +97,12 @@ func (d *BaseScopedDispatcher) roundRobinSharder(scope *common.ID) int {
 	return int(curr)
 }
 
-func (d *BaseScopedDispatcher) Dispatch(task Task) {
+func (d *BaseScopedDispatcher) Dispatch(task Task) bool {
 	scoped := task.(ScopedTask)
 	val := d.sharder(scoped.Scope())
 
 	shardIdx := val % len(d.handlers)
-	d.handlers[shardIdx].Enqueue(task)
+	return d.handlers[shardIdx].Enqueue(task)
 }
 
 func (d *BaseScopedDispatcher) Close() error {
