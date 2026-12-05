@@ -347,6 +347,7 @@ enum MethodType {
   CLAIM_REQUIRED_LSN = 32;
   APPEND_WAL = 33;
   GET_COMMITTED_SHARD_MEMBERSHIP = 34;
+  FAULT_INJECT = 35;
 };
 
 enum RecordType {
@@ -417,6 +418,11 @@ message CNStateLabel {
   map<string, metadata.LabelList> Labels = 3 [(gogoproto.nullable) = false];
 }
 
+message FaultInjectRequest {
+  string Method = 1;
+  string Parameters = 2;
+}
+
 message Request {
   uint64 RequestID               = 1;
   MethodType Method              = 2;
@@ -435,6 +441,7 @@ message Request {
   Locality NonVotingLocality     = 15;
   CheckHealth CheckHealth        = 16;
   ScheduleCommandQuery ScheduleCommandQuery = 17;
+  FaultInjectRequest FaultInjectRequest = 18;
 };
 
 message LogResponse {
@@ -465,6 +472,7 @@ message Response {
   ShardInfoQueryResult ShardInfo = 10;
   AllocateIDResponse AllocateID  = 11;
   CheckerState CheckerState      = 12;
+  string FaultInjectResult        = 13;
 };
 
 message LogRecordResponse {

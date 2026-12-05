@@ -212,11 +212,26 @@ func NewStandbyClientWithRetry(
 			return nil
 
 		case <-timer.C:
+			if ctx.Err() != nil {
+				return nil
+			}
 			panic("failed to create logservice client")
 
 		default:
 			if err := createFn(); err != nil {
-				time.Sleep(time.Second * 3)
+				retry := time.NewTimer(time.Second * 3)
+				select {
+				case <-ctx.Done():
+					retry.Stop()
+					return nil
+				case <-timer.C:
+					retry.Stop()
+					if ctx.Err() != nil {
+						return nil
+					}
+					panic("failed to create logservice client")
+				case <-retry.C:
+				}
 				continue
 			}
 			return c
