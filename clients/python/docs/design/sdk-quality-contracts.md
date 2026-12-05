@@ -1,5 +1,8 @@
 # Python SDK quality and compatibility contracts
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 Revision: 1, 2026-10-26. Status: accepted design; implementation and validation
 remain required. Owner: Python SDK. Primary issues: #31202–#31213; related
 requirements: #30242, #30067 and #30069. Implementation: one SDK quality PR from

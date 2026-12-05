@@ -80,6 +80,18 @@ func (c *ExecutionRecoveryCapacity) Activate(
 // EnsureCapacity raises the reusable recovery floor before an operator retains
 // state which may later need that floor to make spill progress.
 func (c *ExecutionRecoveryCapacity) EnsureCapacity(target uint64) error {
+	return c.ensureCapacity(target, 0)
+}
+
+// EnsureCapacityInSteps raises the floor to target exactly as EnsureCapacity
+// does, for a floor raised often by small amounts. The raise may draw on the
+// generation's recovery slack, and a raise the slack cannot cover may admit
+// up to step more bytes of slack; see execution_recovery_slack.go.
+func (c *ExecutionRecoveryCapacity) EnsureCapacityInSteps(target, step uint64) error {
+	return c.ensureCapacity(target, step)
+}
+
+func (c *ExecutionRecoveryCapacity) ensureCapacity(target, step uint64) error {
 	if c == nil {
 		return ErrExecutionResourceInvalid
 	}
@@ -92,7 +104,13 @@ func (c *ExecutionRecoveryCapacity) EnsureCapacity(target uint64) error {
 		return nil
 	}
 	delta := target - c.capacity
-	if err := c.generation.acquireRecoveryCapacity(delta); err != nil {
+	var err error
+	if step == 0 {
+		err = c.generation.acquireRecoveryCapacity(delta)
+	} else {
+		err = c.generation.acquireRecoveryCapacityInSteps(delta, step)
+	}
+	if err != nil {
 		return errors.Join(mpool.ErrAllocationAccountCapacity, err)
 	}
 	c.capacity = target
@@ -185,7 +203,8 @@ func (c *ExecutionRecoveryCapacity) TrimUnusedCapacity() (uint64, error) {
 }
 
 // Close releases the recovery floor only after all physical borrowers have
-// returned it. A failed close keeps ownership intact for terminal diagnostics.
+// returned it, and the generation's recovery slack. A failed close keeps
+// ownership intact for terminal diagnostics.
 func (c *ExecutionRecoveryCapacity) Close() error {
 	if c == nil {
 		return nil
@@ -201,6 +220,8 @@ func (c *ExecutionRecoveryCapacity) Close() error {
 	if c.capacity != 0 {
 		c.generation.releaseRecoveryCapacity(c.capacity)
 	}
+	// Slack serves the floors being raised; a later raise refills it.
+	c.generation.releaseRecoverySlack()
 	c.capacity = 0
 	c.generation = nil
 	c.closed = true

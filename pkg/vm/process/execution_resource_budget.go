@@ -271,8 +271,13 @@ type ExecutionResourceBudget struct {
 	// continue to reserve it; aggregateUsed alone cannot distinguish it from
 	// bytes already visible in the sampled process working set.
 	recoveryCapacityUnused uint64
-	queryCap               uint64
-	capProvider            func() (uint64, error)
+	// recoverySlack is the part of aggregateUsed held by generations as
+	// optional recovery slack, and recoverySlackOwners the generations holding
+	// any; see execution_recovery_slack.go.
+	recoverySlack       uint64
+	recoverySlackOwners map[*ExecutionResourceGeneration]struct{}
+	queryCap            uint64
+	capProvider         func() (uint64, error)
 	// cap cache fields are protected by b.mu. refreshMu serializes only cache
 	// misses/provider calls. refreshEpoch lets a failed admission avoid a second
 	// provider call when another goroutine has already refreshed.
@@ -463,7 +468,7 @@ func (b *ExecutionResourceBudget) Snapshot() ExecutionResourceBudgetSnapshot {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return ExecutionResourceBudgetSnapshot{b.aggregateCap, b.aggregateUsed, b.spillDiskCap, b.spillDiskUsed, b.spillFDCap, b.spillFDUsed, b.closed}
+	return ExecutionResourceBudgetSnapshot{b.aggregateCap, b.committedLocked(), b.spillDiskCap, b.spillDiskUsed, b.spillFDCap, b.spillFDUsed, b.closed}
 }
 
 func (b *ExecutionResourceBudget) SpillDiskCap() uint64 {
@@ -652,7 +657,7 @@ func (b *ExecutionResourceBudget) AggregateUsed() uint64 {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.aggregateUsed
+	return b.committedLocked()
 }
 
 // Closed reports whether no new generation or reservation may be opened.
@@ -989,6 +994,7 @@ type ExecutionResourceGeneration struct {
 	memoryGrowthParticipants                                uint64
 	memoryGrowthReportedBytes                               uint64
 	recoveryCapacityUnused                                  uint64
+	recoverySlack                                           uint64
 	reserveCount, rejectCount, reconcileCount, releaseCount uint64
 	peakUsed                                                uint64
 }
@@ -1173,7 +1179,7 @@ func (g *ExecutionResourceGeneration) Used() uint64 {
 	}
 	g.budget.mu.Lock()
 	defer g.budget.mu.Unlock()
-	return g.used
+	return g.committedLocked()
 }
 
 // AvailableMemory observes the smaller remaining query and CN allowances in
@@ -1189,16 +1195,39 @@ func (g *ExecutionResourceGeneration) AvailableMemory() (uint64, error) {
 	if g.closed || b.closed {
 		return 0, ErrExecutionResourceClosed
 	}
-	if g.used > g.cap {
+	used, aggregateUsed := g.committedLocked(), b.committedLocked()
+	if used > g.cap {
 		return 0, ErrExecutionResourceInvalid
 	}
 	// The live CN ceiling can shrink below already admitted allocations.
 	// This is ordinary capacity pressure; existing leases remain valid and no
 	// additional parallel admission is possible until usage falls below it.
-	if b.aggregateUsed >= b.aggregateCap {
+	if aggregateUsed >= b.aggregateCap {
 		return 0, nil
 	}
-	return min(g.cap-g.used, b.aggregateCap-b.aggregateUsed), nil
+	return min(g.cap-used, b.aggregateCap-aggregateUsed), nil
+}
+
+// AvailableSpillResources is a planning hint across the query and CN budgets.
+// Spill reservations still enforce the live limits when resources are used.
+func (g *ExecutionResourceGeneration) AvailableSpillResources() (uint64, uint64, error) {
+	if g == nil || g.budget == nil {
+		return 0, 0, ErrExecutionResourceInvalid
+	}
+	b := g.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if g.closed || b.closed {
+		return 0, 0, ErrExecutionResourceClosed
+	}
+	var disk, fds uint64
+	if g.spillDiskUsed < g.spillDiskCap && b.spillDiskUsed < b.spillDiskCap {
+		disk = min(g.spillDiskCap-g.spillDiskUsed, b.spillDiskCap-b.spillDiskUsed)
+	}
+	if g.spillFDUsed < g.spillFDCap && b.spillFDUsed < b.spillFDCap {
+		fds = min(g.spillFDCap-g.spillFDUsed, b.spillFDCap-b.spillFDUsed)
+	}
+	return disk, fds, nil
 }
 
 // Peak reports the maximum physically owned bytes observed by this
@@ -1254,7 +1283,7 @@ func (g *ExecutionResourceGeneration) Snapshot() ExecutionResourceGenerationSnap
 	g.budget.mu.Lock()
 	defer g.budget.mu.Unlock()
 	return ExecutionResourceGenerationSnapshot{
-		ID: g.id, Cap: g.cap, Used: g.used, PeakUsed: g.peakUsed,
+		ID: g.id, Cap: g.cap, Used: g.committedLocked(), PeakUsed: g.peakUsed,
 		ReserveCount: g.reserveCount, RejectCount: g.rejectCount, ReconcileCount: g.reconcileCount, ReleaseCount: g.releaseCount,
 		SpillDiskCap: g.spillDiskCap, SpillDiskUsed: g.spillDiskUsed, SpillFDCap: g.spillFDCap, SpillFDUsed: g.spillFDUsed,
 		MemoryGrowthParticipants:  g.memoryGrowthParticipants,
@@ -1314,6 +1343,7 @@ func (g *ExecutionResourceGeneration) Close() {
 	}
 	g.budget.mu.Lock()
 	g.closed = true
+	g.releaseRecoverySlackLocked()
 	g.budget.mu.Unlock()
 }
 
@@ -1349,7 +1379,7 @@ func (g *ExecutionResourceGeneration) ReleaseAllocationCapacity(size uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
-	if g.used < size || b.aggregateUsed < size {
+	if g.committedLocked() < size || b.committedLocked() < size {
 		b.mu.Unlock()
 		panic("execution allocation capacity release underflow")
 	}
@@ -1434,7 +1464,7 @@ func (r *ExecutionTransientMemoryReservation) Release() bool {
 	}
 	b := r.budget
 	b.mu.Lock()
-	if r.generation.used < r.size || b.aggregateUsed < r.size {
+	if r.generation.committedLocked() < r.size || b.committedLocked() < r.size {
 		b.mu.Unlock()
 		panic("execution transient memory reservation release underflow")
 	}
@@ -1607,6 +1637,11 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		observeExecutionResourceBudget("memory", "reject", "query", size)
 		return memoryAdmissionComplete, &ExecutionResourceError{Kind: ExecutionResourceErrorClosed, Requested: size, Used: g.used, Cap: g.cap}
 	}
+	// Recovery slack is optional: release it before any check below rejects
+	// this request.
+	if b.recoverySlack != 0 && !g.memoryFitsLocked(size) {
+		b.reclaimRecoverySlackLocked()
+	}
 	if physicalHeadroom, measured, unbacked := b.physicalGrowthHeadroomLocked(); measured && size > physicalHeadroom {
 		if confirmPhysical && b.memoryHeadroomTTL > 0 && !b.memoryHeadroomConfirmed &&
 			b.aggregateUsed <= b.aggregateCap && size <= b.aggregateCap-b.aggregateUsed &&
@@ -1659,8 +1694,8 @@ func (g *ExecutionResourceGeneration) acquireMemoryLocked(
 		b.recoveryCapacityUnused += size
 	}
 	g.reserveCount++
-	if g.used > g.peakUsed {
-		g.peakUsed = g.used
+	if used := g.committedLocked(); used > g.peakUsed {
+		g.peakUsed = used
 	}
 	return memoryAdmissionComplete, nil
 }
@@ -1703,10 +1738,11 @@ func (g *ExecutionResourceGeneration) returnRecoveryCapacity(size uint64) {
 	}
 	b := g.budget
 	b.mu.Lock()
-	if g.recoveryCapacityUnused > g.used ||
-		b.recoveryCapacityUnused > b.aggregateUsed ||
-		size > g.used-g.recoveryCapacityUnused ||
-		size > b.aggregateUsed-b.recoveryCapacityUnused {
+	used, aggregateUsed := g.committedLocked(), b.committedLocked()
+	if g.recoveryCapacityUnused > used ||
+		b.recoveryCapacityUnused > aggregateUsed ||
+		size > used-g.recoveryCapacityUnused ||
+		size > aggregateUsed-b.recoveryCapacityUnused {
 		b.mu.Unlock()
 		panic("execution recovery capacity return overflow")
 	}
@@ -1728,7 +1764,7 @@ func (g *ExecutionResourceGeneration) releaseRecoveryCapacity(size uint64) {
 	b.mu.Lock()
 	if size > g.recoveryCapacityUnused ||
 		size > b.recoveryCapacityUnused ||
-		size > g.used || size > b.aggregateUsed {
+		size > g.committedLocked() || size > b.committedLocked() {
 		b.mu.Unlock()
 		panic("execution recovery capacity release underflow")
 	}
