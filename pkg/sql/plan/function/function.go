@@ -17,6 +17,7 @@ package function
 import (
 	"context"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -1565,9 +1566,40 @@ var blockScaledWideningFunctions = map[int]bool{
 // float4 arguments widened to float32, which holds them exactly, so a function without
 // an overload for them runs on float32 as their arithmetic does; for the functions in
 // blockScaledWideningFunctions, vecf8/vecf4 arguments are dequantized to vecf32.
+func (fn FuncNew) checkRuneArgumentsAsStrings(inputs []types.Type, modes []StringDomainCheckMode) (checkResult, bool) {
+	var asStrings []types.Type
+	for i, t := range inputs {
+		if t.Oid.IsRune() {
+			if asStrings == nil {
+				asStrings = slices.Clone(inputs)
+			}
+			asStrings[i] = t.RuneStringType()
+		}
+	}
+	if asStrings == nil {
+		return checkResult{}, false
+	}
+	switch retry := fn.checkArgumentTypes(asStrings, modes); retry.status {
+	case succeedMatched:
+		return newCheckResultWithCast(retry.idx, asStrings), true
+	case succeedWithCast:
+		return retry, true
+	}
+	return checkResult{}, false
+}
+
 func (fn FuncNew) checkArgumentTypesWidening(inputs []types.Type, modes []StringDomainCheckMode) checkResult {
 	check := fn.checkArgumentTypes(inputs, modes)
-	if check.status == succeedMatched || check.status == succeedWithCast {
+	if check.status == succeedMatched {
+		return check
+	}
+	// A RuneX argument without an overload of its own binds as the CHAR(N) /
+	// VARCHAR(N) it stands for, so it picks the overload, casts and result
+	// width that string would.
+	if retry, ok := fn.checkRuneArgumentsAsStrings(inputs, modes); ok {
+		return retry
+	}
+	if check.status == succeedWithCast {
 		return check
 	}
 	var widened []types.Type
