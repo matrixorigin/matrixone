@@ -48,7 +48,7 @@ func (tcc *TxnCompilerContext) BindPublishedView(obj *plan.ObjectRef, def *plan.
 	if sub.Tables == pubsub.TableAll {
 		return sub, nil, nil
 	}
-	refs, err := publicationViewRelationRefs(ctx, def.ViewSql.View, sub.DbName, uint32(sub.AccountId), obj.ObjName, lower, sub.SubName)
+	refs, err := publicationViewRelationRefs(ctx, def.ViewSql.View, sub.DbName, uint32(sub.AccountId), obj.ObjName, lower, sub)
 	if err != nil {
 		return nil, nil, err
 	}

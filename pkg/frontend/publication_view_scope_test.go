@@ -1180,7 +1180,7 @@ func TestPublicationViewRelationRefsSharedSystemRelations(t *testing.T) {
 		viewDef := publicationViewDefWithDependencies(t,
 			fmt.Sprintf("CREATE VIEW v AS SELECT 1 FROM %s.%s", shared.DatabaseName, shared.RelationName),
 			[]plan.ViewDependency{shared})
-		refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), "")
+		refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), nil)
 		require.NoError(t, err)
 		require.Len(t, refs, 1)
 		require.False(t, refs[0].foreign,
@@ -1194,7 +1194,7 @@ func TestPublicationViewRelationRefsSharedSystemRelations(t *testing.T) {
 				dependency.AccountID = sysAccountID + 7
 			}),
 		})
-	refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), "")
+	refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), nil)
 	require.NoError(t, err)
 	require.Len(t, refs, 1)
 	require.True(t, refs[0].foreign, "a user relation of another account must stay foreign")
@@ -1547,7 +1547,7 @@ func TestCurrentFormatViewDefinitionWithoutDependenciesRoundTrip(t *testing.T) {
 		"an empty dependency set must not survive serialization")
 
 	refs, err := publicationViewRelationRefs(
-		context.Background(), string(encoded), testPublicationScopeDatabase, sysAccountID, "v", int64(1), "")
+		context.Background(), string(encoded), testPublicationScopeDatabase, sysAccountID, "v", int64(1), nil)
 	require.NoError(t, err)
 	require.Empty(t, refs)
 }
@@ -2780,10 +2780,45 @@ func TestValidatePublicationTableScopeRejectsTableFunctionViews(t *testing.T) {
 	})
 }
 
+func TestPublicationViewRelationRefsQualifiedMembership(t *testing.T) {
+	ctx := context.Background()
+	const db = testPublicationScopeDatabase
+	const stmt = "CREATE VIEW v AS SELECT a FROM view_pub_db.base"
+	for _, tc := range []struct {
+		name      string
+		def       string
+		qualified bool
+		foreign   bool
+	}{
+		{"legacy parse", publicationLegacyViewDefWithoutCaseMode(t, stmt), true, false},
+		{"dependency snapshot", publicationViewDefWithDependencies(t, stmt, []plan.ViewDependency{
+			publicationDependency(db, "base", nil),
+		}), false, false},
+		{"foreign dependency snapshot", publicationViewDefWithDependencies(t, stmt, []plan.ViewDependency{
+			publicationDependency(db, "base", func(dep *plan.ViewDependency) { dep.AccountID = sysAccountID + 1 }),
+		}), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &plan.SubscriptionMeta{SubName: "sub_db", DbName: db, Tables: "v,base"}
+			refs, err := publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, sub)
+			require.NoError(t, err)
+			require.Equal(t, []publicationRelationRef{{database: db, relation: "base", qualified: tc.qualified, foreign: tc.foreign}}, refs)
+
+			_, err = publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, nil)
+			require.ErrorContains(t, err, "with a qualified name")
+
+			sub.Tables = "v"
+			_, err = publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, sub)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "got %v", err)
+		})
+	}
+}
+
 func TestPublishedViewFunctionScope(t *testing.T) {
 	ctx := context.Background()
-	const db, view, sub = testPublicationScopeDatabase, "v", "sub_db"
+	const db, view = testPublicationScopeDatabase, "v"
 	const generalPublisher uint32 = 10
+	sub := &plan.SubscriptionMeta{SubName: "sub_db"}
 	for _, tc := range []struct {
 		name, query, diagnostic string
 	}{
@@ -2793,7 +2828,7 @@ func TestPublishedViewFunctionScope(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			def := publicationViewDefWithDependencies(t, "CREATE VIEW v AS "+tc.query, nil)
-			_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, "")
+			_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, nil)
 			require.True(t, moerr.IsMoErrCode(ddlErr, moerr.ErrInternal))
 			require.ErrorContains(t, ddlErr, tc.diagnostic)
 			_, readErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, sub)
@@ -2809,7 +2844,7 @@ func TestPublishedViewFunctionScope(t *testing.T) {
 
 	t.Run("parser errors are not reclassified", func(t *testing.T) {
 		def := publicationLegacyViewDef(t, "CREATE VIEW")
-		_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, "")
+		_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, nil)
 		_, readErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, sub)
 		require.Error(t, ddlErr)
 		require.False(t, moerr.IsMoErrCode(readErr, moerr.ErrBadView))

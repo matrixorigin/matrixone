@@ -70,9 +70,8 @@ type publicationRelationRef struct {
 	// account, a nested subscription, or a snapshot time travel.
 	foreign bool
 	// qualified marks references written with an explicit database prefix.
-	// A subscriber routes only unqualified references through the
-	// subscription, so a qualified reference to the publication database can
-	// never resolve at query time.
+	// Same-database qualified references cannot be admitted by DDL or use
+	// the private-dependency allowance at runtime.
 	qualified bool
 }
 
@@ -253,7 +252,7 @@ func publicationScopeWalkViews(
 		visitedViews[viewName] = struct{}{}
 		boundViews = append(boundViews, viewName)
 
-		refs, err := publicationViewRelationRefs(ctx, relations[viewName].viewDef, dbName, sourceAccountID, viewName, sessionLowerCaseTableNames, "")
+		refs, err := publicationViewRelationRefs(ctx, relations[viewName].viewDef, dbName, sourceAccountID, viewName, sessionLowerCaseTableNames, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -752,12 +751,10 @@ func isPublicationSharedSystemRelation(database, relation string) bool {
 // binder-resolved dependencies; older persisted definitions fall back to
 // parsing the view SQL with the same CTE-aware collector used by database
 // clone, so aliases and CTE names are never reported as catalog relations.
-// The statement is parsed on both paths: a qualified reference to the
-// publication database is accepted by the binder but a subscriber routes only
-// unqualified references through the subscription (query_builder keeps the
-// creation namespace for qualified names), so such a view would publish
-// successfully and fail on every subscriber query. A nonempty subscription
-// name selects the runtime invalid-View error instead of the DDL diagnostic.
+// The statement is parsed on both paths because dependency snapshots do not
+// record SQL qualification. DDL still rejects same-database qualified names.
+// For an already admitted subscription, only a current explicit member may
+// be read through such a name; the normal dependency checks still apply.
 func publicationViewRelationRefs(
 	ctx context.Context,
 	viewDef string,
@@ -765,8 +762,12 @@ func publicationViewRelationRefs(
 	sourceAccountID uint32,
 	viewName string,
 	sessionLowerCaseTableNames int64,
-	subscriptionName string,
+	sub *plan.SubscriptionMeta,
 ) ([]publicationRelationRef, error) {
+	var subscriptionName string
+	if sub != nil {
+		subscriptionName = sub.SubName
+	}
 	var viewData plan.ViewData
 	if err := json.Unmarshal([]byte(viewDef), &viewData); err != nil {
 		return nil, err
@@ -776,7 +777,7 @@ func publicationViewRelationRefs(
 		return nil, err
 	}
 	for _, ref := range parsedRefs {
-		if ref.qualified && ref.database == dbName {
+		if ref.qualified && ref.database == dbName && (sub == nil || !pubsub.InSubMetaTables(sub, ref.relation)) {
 			return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 				"table-level publication for database '%s' cannot publish view '%s': view references relation '%s.%s' with a qualified name, which its subscriber accounts cannot resolve",
 				dbName, viewName, ref.database, ref.relation)

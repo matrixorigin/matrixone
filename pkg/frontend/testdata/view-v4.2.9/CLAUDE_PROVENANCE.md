@@ -55,10 +55,33 @@ create database subscribed from sys publication schema_publication;
 select * from subscribed.legacy_release_view order by id;
 ```
 
+## 已存在的表级发布：限定名源表
+
+同一官方 v4.2.9 二进制在独立实例中写出的 `qualified-viewdef.json` 为 332 字节，
+SHA-256 为 `f3555d5167e7e6b1a8e113e79a176a3cf630e1942f0e2ca0355c681f242929d1`。
+沿用上面的建库、建表、种子数据和账号，以同一 `HEX(viewdef)` 方法归档
+`legacy_qualified_view`。视图列与上例相同。发布方执行：
+
+```sql
+use schema_publisher;
+create view legacy_qualified_view as select id, amount * 2 as doubled from schema_publisher.legacy_source where amount > 0;
+create publication qualified_pub database schema_publisher table legacy_qualified_view, legacy_source account schema_subscriber;
+```
+
+订阅方执行：
+
+```sql
+create database schema_publisher from sys publication qualified_pub;
+select * from schema_publisher.legacy_qualified_view order by id;
+```
+
+v4.2.9 在订阅库与发布库同名时返回 `(1,14)`，发布方追加上述两行后返回
+`(1,14),(3,22)`。若订阅库改名为 `qualified_sub` 且订阅方无 `schema_publisher`
+库，旧版本的查询报 `Unknown database schema_publisher`。两种情况不应混为一谈。
+
 ## 目标端回归
 
-`TestNativeViewSchemaSubscriptionHistoryAndRoleDenial/v4.2.9_published_view`
-复用现有嵌入集群。底表和种子数据在目标端用 SQL 重建；View 通过引擎目录接口
+`TestNativeViewSchemaSubscriptionHistoryAndRoleDenial` 的两个 v4.2.9 子用例复用现有嵌入集群。未限定源用例沿用如下步骤。底表和种子数据在目标端用 SQL 重建；View 通过引擎目录接口
 安装归档字节，不走现代 `CREATE VIEW`，校验目录字节一致且无依赖记录。目标端执行：
 
 ```sql
@@ -71,10 +94,11 @@ create database legacy_release_sub from sys publication legacy_release_pub;
 显式 `TABLE` 列表只包含 View，不包含底表 `legacy_source`。普通订阅查询因此
 不会走 `BindPublishedView` 的整库发布快速返回，而会解析旧定义中的底表引用。
 发布和订阅两个会话均检查种子行 `(1,14)`，以及追加写入后的 `(1,14),(3,22)`。
-此测试验证旧定义的执行兼容性，不涵盖停机切换二进制或读旧集群物理数据。
+限定源用例安装发布版的限定名定义后，为 `legacy_source` 建立同名订阅库 `schema_publisher`，再回放包含视图和源表的显式成员列表，使已有订阅读取不经过新建发布的校验。发布方和订阅方分别读取相同的种子行和追加行。撤下源表前，订阅方可读快照；撤下后，同一个视图的当前读和快照读均须失败。
+两个用例验证旧定义与成员列表的读取兼容性，不涵盖停机升级或读取旧集群物理数据。
 
 ```sh
 GOTOOLCHAIN=go1.27.1 .agents/skills/mo-dev/scripts/mo-cgo-test -tags=integration \
   -v -count=1 -timeout=3m \
-  -run '^TestNativeViewSchemaSubscriptionHistoryAndRoleDenial$/^v4\.2\.9_published_view$' ./pkg/frontend
+  -run '^TestNativeViewSchemaSubscriptionHistoryAndRoleDenial$/^v4\.2\.9_(qualified_)?published_view$' ./pkg/frontend
 ```
