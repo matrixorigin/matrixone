@@ -1238,6 +1238,13 @@ func (exec *CDCTaskExecutor) Start(rootCtx context.Context) (err error) {
 		exec.runningReaders = &sync.Map{}
 	}
 
+	// A worker can claim the task on a CN where the source tenant has never logged in.
+	releaseCatalog, err := engine.AcquireTenantCatalog(ctx, exec.cnEngine, accountId)
+	if err != nil {
+		return err
+	}
+	defer releaseCatalog()
+
 	// register to table scanner
 	callbackGeneration := restartGeneration
 	if !detector.RegisterIfAbsent(taskId, accountId, dbs, tables, func(tbls map[uint32]cdc.TblMap) error {
@@ -2955,6 +2962,14 @@ func closedChan() chan struct{} {
 	return ch
 }
 
+// A callback or reader can outlive Start's catalog pin during task teardown.
+func (exec *CDCTaskExecutor) acquireChildCatalog(ctx context.Context, id uint32) (func(), error) {
+	if h, ok := exec.cnEngine.(engine.TenantCatalogHolder); ok && id != catalog.System_Account && h.TracksTenantCatalog() {
+		return h.AcquireTenantCatalog(ctx, id)
+	}
+	return func() {}, nil
+}
+
 func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 	callbackGeneration uint64,
 	allAccountTbls map[uint32]cdc.TblMap,
@@ -2982,6 +2997,11 @@ func (exec *CDCTaskExecutor) handleNewTablesForGeneration(
 	}()
 	accountId := uint32(exec.spec.Accounts[0].GetId())
 	ctx := defines.AttachAccountId(callbackCtx, accountId)
+	releaseCatalog, err := exec.acquireChildCatalog(ctx, accountId)
+	if err != nil {
+		return err
+	}
+	defer releaseCatalog()
 
 	// lock to avoid create pipelines for the same table
 	// 2025.7, this lock might be needless now
@@ -3668,6 +3688,11 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 	}
 
 	// step 3. new reader (using V2 tableChangeStream)
+	releaseReaderCatalog, err := exec.acquireChildCatalog(ctx, uint32(watermarkKey.AccountId))
+	if err != nil {
+		sinker.Close()
+		return err
+	}
 	frequencyStr := exec.additionalConfig[cdc.CDCTaskExtraOptions_Frequency].(string)
 	frequency := cdc.ParseFrequencyToDuration(frequencyStr)
 	initSnapshotSplitTxn := exec.additionalConfig[cdc.CDCTaskExtraOptions_InitSnapshotSplitTxn].(bool)
@@ -3711,7 +3736,10 @@ func (exec *CDCTaskExecutor) addExecPipelineForTable(
 	// Note: Reader will register itself in runningReaders during Run()
 	// to prevent duplicate readers (see TableChangeStream.Run line 287)
 	go sinker.Run(ctx, routine)
-	go reader.Run(ctx, routine)
+	go func() {
+		defer releaseReaderCatalog()
+		reader.Run(ctx, routine)
+	}()
 	// Reader publication happens inside Run. Do not let this callback return
 	// before publication, otherwise Cancel can observe both callbackDone and an
 	// empty reader map while the newly launched reader is still starting.

@@ -37,6 +37,7 @@ func consumeEntry(
 	state *logtailreplay.PartitionState,
 	e *api.Entry,
 	isSub bool,
+	skipCatalogCache bool,
 	keys ...*readutil.ClusterKeyDescriptor,
 ) error {
 	// for test only.
@@ -59,7 +60,7 @@ func consumeEntry(
 	}
 
 	// Maintain catalog identities and prepared-plan metadata generations.
-	if (!catalog.IsSystemTable(e.TableId) &&
+	if (!catalog.IsLazyCatalogTableID(e.TableId) &&
 		!isPreparedMetadataTable(e.DatabaseName, e.TableName)) ||
 		logtailreplay.IsMetaEntry(e.TableName) ||
 		e.EntryType == api.Entry_DataObject ||
@@ -67,11 +68,39 @@ func consumeEntry(
 		return nil
 	}
 
+	// Activation response data should only populate PartitionState; the
+	// catalog cache is built later by replayCatalogCacheAt. Skip all
+	// catalog-cache operations (both global DCA and per-account DCA).
+	if skipCatalogCache {
+		return nil
+	}
+	if isSub && cache != nil {
+		cache = cache.WithoutActivity()
+	}
+	if s := engine.PushClient().lazyCatalog; !isSub && s != nil && s.idle != nil && s.idle.filteredAccounts.Load() != 0 && catalog.IsLazyCatalogTableID(e.TableId) {
+		if handled, err := s.routeIdleEntry(cache, e); handled || err != nil {
+			return err
+		}
+	}
+
 	if engine.PushClient().dcaTryDelayEntry(isSub, cache, e) {
 		return nil
 	}
 
-	applyToCatalogCache(cache, e)
+	lc := engine.PushClient().lazyCatalog
+	if lc != nil {
+		accountID, shouldDelay, err := lc.shouldDelayCatalogCacheApplyEntry(*e)
+		if err != nil {
+			return err
+		}
+		if shouldDelay && lc.delayAccountCacheApply(accountID, e.ProtoSize()+idleEntryOverhead, func() func() { return detachedCatalogApply(cache, e) }) {
+			return nil
+		}
+	}
+
+	engine.PushClient().applyCatalogCacheChange(func() {
+		applyToCatalogCache(cache, e)
+	})
 	return nil
 }
 

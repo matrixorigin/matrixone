@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	icebergsql "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -63,7 +64,24 @@ func preflightHistoricalCDCAccountRestore(ctx context.Context, bh BackgroundExec
 	return nil
 }
 
-func preflightRestoreAccountMetadata(ctx context.Context, bh BackgroundExec, ts int64, sourceAccount, targetAccount uint32, targetExists bool) error {
+func acquireExistingRestoreTarget(ctx context.Context, ses *Session, targetAccount uint32, targetExists bool) (func(), error) {
+	if targetExists {
+		return acquireAccountCatalog(ctx, ses, targetAccount)
+	}
+	return func() {}, nil
+}
+
+func preflightRestoreAccountMetadata(ctx context.Context, ses *Session, bh BackgroundExec, ts int64, sourceAccount, targetAccount uint32, targetExists bool) error {
+	if !targetExists || sourceAccount != targetAccount {
+		if err := ensureAccountCatalogHistory(ctx, ses, sourceAccount, timestamp.Timestamp{PhysicalTime: ts}); err != nil {
+			return err
+		}
+	}
+	releaseTarget, err := acquireExistingRestoreTarget(ctx, ses, targetAccount, targetExists)
+	if err != nil {
+		return err
+	}
+	defer releaseTarget()
 	if err := preflightHistoricalCDCAccountRestore(ctx, bh, ts, sourceAccount); err != nil {
 		return err
 	}

@@ -43,8 +43,9 @@ type scanSnapshotTestTxn struct {
 func (op *scanSnapshotTestTxn) Txn() txn.TxnMeta {
 	return txn.TxnMeta{SnapshotTS: op.ts}
 }
-func (op *scanSnapshotTestTxn) Status() txn.TxnStatus          { return txn.TxnStatus_Active }
-func (op *scanSnapshotTestTxn) GetWorkspace() client.Workspace { return &Ws{} }
+func (op *scanSnapshotTestTxn) SnapshotTS() timestamp.Timestamp { return op.ts }
+func (op *scanSnapshotTestTxn) Status() txn.TxnStatus           { return txn.TxnStatus_Active }
+func (op *scanSnapshotTestTxn) GetWorkspace() client.Workspace  { return &Ws{} }
 func (op *scanSnapshotTestTxn) CloneSnapshotOp(ts timestamp.Timestamp) client.TxnOperator {
 	return &scanSnapshotTestTxn{ts: ts, parent: op}
 }
@@ -55,6 +56,29 @@ func snapshotScanTestNode(ts *timestamp.Timestamp) *plan.Node {
 		TableDef:     &plan.TableDef{Name: "t"},
 		ScanSnapshot: &plan.Snapshot{TS: ts, Tenant: &plan.SnapshotTenant{TenantID: 7}},
 	}
+}
+
+func TestRemoteSnapshotAdmitsSourceBeforeOpeningRelation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.Base.TxnOperator = &scanSnapshotTestTxn{ts: timestamp.Timestamp{PhysicalTime: 20}}
+	at := timestamp.Timestamp{PhysicalTime: 10}
+	sentinel := errors.New("source catalog history unavailable")
+	calls := 0
+	c := &Compile{proc: proc, e: &remoteCatalogTestEngine{
+		activate: func(context.Context, uint32) error {
+			t.Fatal("historical scan must not activate the live source account")
+			return nil
+		},
+		history: func(_ context.Context, accountID uint32, readAt timestamp.Timestamp) error {
+			calls++
+			require.Equal(t, uint32(7), accountID)
+			require.Equal(t, at, readAt)
+			return sentinel
+		},
+	}}
+	_, _, _, err := c.handleDbRelContext(snapshotScanTestNode(&at), true)
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, 1, calls)
 }
 
 func TestScanSnapshotTransactionsAreRelationLocal(t *testing.T) {

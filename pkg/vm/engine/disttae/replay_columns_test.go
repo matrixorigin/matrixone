@@ -88,7 +88,7 @@ func TestConsumeReplayColumns(t *testing.T) {
 		defer mpool.DeleteMPool(mp)
 		bs := []*batch.Batch{replayTestBatch(t, mp, 1, 2), replayTestBatch(t, mp), replayTestBatch(t, mp, 2), replayTestBatch(t, mp, 2, 3, 4)}
 		var groups [][]uint64
-		err := consumeReplayColumns(context.Background(), bs, mp, types.TS{}, func(b *batch.Batch) {
+		err := consumeReplayColumns(context.Background(), bs, mp, types.TS{}, func(_ context.Context, b *batch.Batch) error {
 			if len(groups) != 0 {
 				require.Empty(t, bs[0].Vecs, "release the first source before consuming the next group")
 			}
@@ -97,6 +97,7 @@ func TestConsumeReplayColumns(t *testing.T) {
 				got = append(got, replayKey(b, i, 2).table)
 			}
 			groups = append(groups, got)
+			return nil
 		})
 		require.NoError(t, err)
 		require.Equal(t, [][]uint64{{1}, {2, 2, 2}, {3, 4}}, groups)
@@ -112,7 +113,7 @@ func TestConsumeReplayColumns(t *testing.T) {
 			bs = append(bs, nil)
 			copy(bs[position+1:], bs[position:])
 			bs[position] = nil
-			err := consumeReplayColumns(context.Background(), bs, mp, types.TS{}, func(*batch.Batch) { t.Fatal("unexpected insert") })
+			err := consumeReplayColumns(context.Background(), bs, mp, types.TS{}, rejectReplayInsert(t))
 			require.Error(t, err)
 			require.Zero(t, mp.CurrNB())
 			require.Zero(t, mp.OnHeapCurrNB())
@@ -121,7 +122,7 @@ func TestConsumeReplayColumns(t *testing.T) {
 	t.Run("order", func(t *testing.T) {
 		mp := mpool.MustNewZero()
 		defer mpool.DeleteMPool(mp)
-		err := consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 2, 1)}, mp, types.TS{}, func(*batch.Batch) { t.Fatal("unexpected insert") })
+		err := consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 2, 1)}, mp, types.TS{}, rejectReplayInsert(t))
 		require.Error(t, err)
 		require.Zero(t, mp.CurrNB())
 		require.Zero(t, mp.OnHeapCurrNB())
@@ -131,11 +132,18 @@ func TestConsumeReplayColumns(t *testing.T) {
 		defer mpool.DeleteMPool(mp)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1)}, mp, types.TS{}, func(*batch.Batch) { t.Fatal("unexpected insert") })
+		err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1)}, mp, types.TS{}, rejectReplayInsert(t))
 		require.ErrorIs(t, err, context.Canceled)
 		require.Zero(t, mp.CurrNB())
 		require.Zero(t, mp.OnHeapCurrNB())
 	})
+}
+
+func rejectReplayInsert(t *testing.T) func(context.Context, *batch.Batch) error {
+	return func(context.Context, *batch.Batch) error {
+		t.Error("unexpected replay publication")
+		return errors.New("unexpected replay publication")
+	}
 }
 
 // TestReplayColumnsParserOwnership exercises actual catalog tuples and parser after
@@ -176,13 +184,14 @@ func TestReplayColumnsParserOwnership(t *testing.T) {
 	}
 	var parsed []cache.Columns
 	var keys []cache.TableItemKey
-	insert := func(bat *batch.Batch) {
+	insert := func(_ context.Context, bat *batch.Batch) error {
 		cache.ParseColumnsBatchAnd(bat, func(groups map[cache.TableItemKey]cache.Columns) {
 			for k, cols := range groups {
 				keys = append(keys, k)
 				parsed = append(parsed, cols)
 			}
 		})
+		return nil
 	}
 	err = consumeReplayColumns(context.Background(), []*batch.Batch{makeBatch(a), makeBatch(b), makeBatch(c, d), makeBatch(e)}, mp, types.BuildTS(100, 0), insert)
 	require.NoError(t, err)
@@ -220,19 +229,21 @@ func TestReplayColumnsCancelAndRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var first []uint64
-	err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 2)}, mp, types.TS{}, func(b *batch.Batch) {
+	err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 2)}, mp, types.TS{}, func(_ context.Context, b *batch.Batch) error {
 		first = append(first, replayKey(b, 0, 2).table)
 		cancel()
+		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []uint64{1}, first)
 	require.Zero(t, mp.CurrNB())
 	require.Zero(t, mp.OnHeapCurrNB())
 	var retry []uint64
-	err = consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 2)}, mp, types.TS{}, func(b *batch.Batch) {
+	err = consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 2)}, mp, types.TS{}, func(_ context.Context, b *batch.Batch) error {
 		for i := 0; i < b.RowCount(); i++ {
 			retry = append(retry, replayKey(b, i, 2).table)
 		}
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1, 2}, retry)
@@ -247,7 +258,7 @@ func TestReplayColumnsRejectsConflictingNames(t *testing.T) {
 	second.Vecs[6].Free(mp)
 	second.Vecs[6] = vector.NewVec(types.T_varchar.ToType(), mp)
 	require.NoError(t, vector.AppendBytes(second.Vecs[6], []byte("different"), false, mp))
-	err := consumeReplayColumns(context.Background(), []*batch.Batch{first, second}, mp, types.TS{}, func(*batch.Batch) { t.Fatal("invalid input was published") })
+	err := consumeReplayColumns(context.Background(), []*batch.Batch{first, second}, mp, types.TS{}, rejectReplayInsert(t))
 	require.Error(t, err)
 	require.Zero(t, mp.CurrNB())
 	require.Zero(t, mp.OnHeapCurrNB())
@@ -260,9 +271,10 @@ func TestReplayColumnsCancelWithCarryAndDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var inserted []uint64
-	err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1, 2), replayTestBatch(t, mp, 2, 3)}, mp, types.TS{}, func(b *batch.Batch) {
+	err := consumeReplayColumns(ctx, []*batch.Batch{replayTestBatch(t, mp, 1, 2), replayTestBatch(t, mp, 2, 3)}, mp, types.TS{}, func(_ context.Context, b *batch.Batch) error {
 		inserted = append(inserted, replayKey(b, 0, 2).table)
 		cancel()
+		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, []uint64{1}, inserted)
@@ -271,18 +283,17 @@ func TestReplayColumnsCancelWithCarryAndDeadline(t *testing.T) {
 
 	deadline, stop := context.WithDeadline(context.Background(), time.Unix(0, 0))
 	defer stop()
-	err = consumeReplayColumns(deadline, []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 1)}, mp, types.TS{}, func(*batch.Batch) {
-		t.Fatal("expired replay inserted data")
-	})
+	err = consumeReplayColumns(deadline, []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 1)}, mp, types.TS{}, rejectReplayInsert(t))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, mp.CurrNB())
 	require.Zero(t, mp.OnHeapCurrNB())
 
 	inserted = nil
-	err = consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 1, 2), replayTestBatch(t, mp, 2, 3)}, mp, types.TS{}, func(b *batch.Batch) {
+	err = consumeReplayColumns(context.Background(), []*batch.Batch{replayTestBatch(t, mp, 1, 2), replayTestBatch(t, mp, 2, 3)}, mp, types.TS{}, func(_ context.Context, b *batch.Batch) error {
 		for i := 0; i < b.RowCount(); i++ {
 			inserted = append(inserted, replayKey(b, i, 2).table)
 		}
+		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{1, 2, 2, 3}, inserted)
@@ -300,9 +311,7 @@ func TestReplayPartialCopyFailure(t *testing.T) {
 		bs := []*batch.Batch{replayTestBatch(t, mp, 1, 1), replayTestBatch(t, mp, 2)}
 		beforeHeap := mp.CurrNB()
 		calls := 0
-		err := consumeReplayColumnsWithFaults(context.Background(), bs, mp, types.TS{}, func(*batch.Batch) {
-			t.Fatal("incomplete timestamp was inserted")
-		}, nil, func(v *vector.Vector, ts types.TS, mp *mpool.MPool) error {
+		err := consumeReplayColumnsWithFaults(context.Background(), bs, mp, types.TS{}, rejectReplayInsert(t), nil, func(v *vector.Vector, ts types.TS, mp *mpool.MPool) error {
 			calls++
 			if calls == 2 {
 				require.Greater(t, mp.CurrNB(), beforeHeap)
@@ -320,9 +329,7 @@ func TestReplayPartialCopyFailure(t *testing.T) {
 		defer mpool.DeleteMPool(mp)
 		bs := []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, 1)}
 		called := false
-		err := consumeReplayColumnsWithFaults(context.Background(), bs, mp, types.TS{}, func(*batch.Batch) {
-			t.Fatal("partial carry was inserted")
-		}, func(dst, src *batch.Batch, offset, count int, mp *mpool.MPool) error {
+		err := consumeReplayColumnsWithFaults(context.Background(), bs, mp, types.TS{}, rejectReplayInsert(t), func(dst, src *batch.Batch, offset, count int, mp *mpool.MPool) error {
 			called = true
 			before := mp.CurrNB()
 			require.NoError(t, dst.Vecs[0].UnionBatch(src.Vecs[0], int64(offset), count, nil, mp))
@@ -334,6 +341,29 @@ func TestReplayPartialCopyFailure(t *testing.T) {
 		require.Zero(t, mp.CurrNB())
 		require.Zero(t, mp.CurrNB())
 	})
+}
+
+func TestReplayPublicationFailureReleasesBatches(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		second uint64
+	}{{"window", 2}, {"carry", 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			bs := []*batch.Batch{replayTestBatch(t, mp, 1), replayTestBatch(t, mp, tc.second, 3)}
+			injected := errors.New("stale schema")
+			calls := 0
+			err := consumeReplayColumns(t.Context(), bs, mp, types.TS{}, func(context.Context, *batch.Batch) error {
+				calls++
+				return injected
+			})
+			require.ErrorIs(t, err, injected)
+			require.Equal(t, 1, calls)
+			require.Zero(t, mp.CurrNB())
+			require.Zero(t, mp.OnHeapCurrNB())
+		})
+	}
 }
 
 // Exercise the real cache across a failed column consumer and a retry at the
@@ -388,7 +418,7 @@ func TestReplayPartialInsertRetryCache(t *testing.T) {
 	insertTables()
 	injected := errors.New("second batch failure")
 	calls := 0
-	err = consumeReplayColumnsWithFaults(t.Context(), []*batch.Batch{makeBatch(first, stale), makeBatch(second)}, mp, ts, cc.InsertColumns, nil,
+	err = consumeReplayColumnsWithFaults(t.Context(), []*batch.Batch{makeBatch(first, stale), makeBatch(second)}, mp, ts, cc.ReplayColumns, nil,
 		func(v *vector.Vector, ts types.TS, mp *mpool.MPool) error {
 			calls++
 			if calls == 3 {
@@ -404,7 +434,7 @@ func TestReplayPartialInsertRetryCache(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 
 	insertTables()
-	err = consumeReplayColumns(t.Context(), []*batch.Batch{makeBatch(first), makeBatch(second)}, mp, ts, cc.InsertColumns)
+	err = consumeReplayColumns(t.Context(), []*batch.Batch{makeBatch(first), makeBatch(second)}, mp, ts, cc.ReplayColumns)
 	require.NoError(t, err)
 	got := cc.GetTableByName(1, 8, "first")
 	require.NotNil(t, got.ReadPlanTableDef())

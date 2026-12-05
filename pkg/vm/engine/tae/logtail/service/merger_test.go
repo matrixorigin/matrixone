@@ -65,4 +65,15 @@ func TestLogtailMerge(t *testing.T) {
 	assert.Equal(t, 2, len(tail.Commands))
 	assert.Equal(t, int64(200), tail.Ts.PhysicalTime)
 	assert.Equal(t, "aaa;bbb;ccc;ddd", tail.CkpLocation)
+	// Activation applies to a live, shared partition. A newer checkpoint
+	// replaces the first phase's rows, not its cleanup obligations.
+	tail2.tail.Commands[0].EntryType = api.Entry_Delete
+	tail, cb = mergeActivationPhases(*tail1, *tail2)
+	assert.Equal(t, tail2.tail.Commands, tail.Commands)
+	cb()
+	tail2.tail.CkpLocation = ""
+	tail, cb = mergeActivationPhases(*tail1, *tail2)
+	assert.Len(t, tail.Commands, 2)
+	cb()
+	assert.Equal(t, 6, cbValue)
 }

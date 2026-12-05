@@ -15,6 +15,7 @@
 package cache
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -133,7 +134,10 @@ func TestColumnOnlyUpdatePreservesPublishedSchema(t *testing.T) {
 	cc.setTableItem(next, true)
 	cols[0].Comment = "DDL change"
 	cc.InsertColumns(columnUpdateBatch(t, cols, 300))
-	require.Equal(t, "DDL change", next.ReadPlanTableDef().Cols[0].Comment)
+	require.Nil(t, next.ReadPlanTableDef(), "column replay must not mutate a published item")
+	require.True(t, cc.GetTable(lookup))
+	require.NotNil(t, lookup.ReadPlanTableDef())
+	require.Equal(t, "DDL change", lookup.ReadPlanTableDef().Cols[0].Comment)
 	require.True(t, proto.Equal(before, item.ReadPlanTableDef()))
 	require.Zero(t, misses.Load())
 }
@@ -308,6 +312,41 @@ func BenchmarkColumnAttributeDecode(b *testing.B) {
 	for b.Loop() {
 		_ = genTableDefOfColumn(cols[0])
 	}
+}
+
+func TestReplaySchemaPublication(t *testing.T) {
+	cc, old, cols := columnUpdateFixture(t, 1)
+	cols[0].Name = "replayed"
+	next := old.withColumns(cols)
+	checkIndexes := func(want *TableItem) {
+		t.Helper()
+		primary, _ := cc.tables.data.Get(old)
+		secondary, _ := cc.tables.cpkeyIndex.Get(old)
+		require.Same(t, want, primary)
+		require.Same(t, want, secondary)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, cc.publishReplaySchema(ctx, old, next), context.Canceled)
+	checkIndexes(old)
+
+	require.NoError(t, cc.ReplayColumns(t.Context(), columnUpdateBatch(t, cols, old.Ts.PhysicalTime)))
+	current := cc.GetTableByName(old.AccountId, old.DatabaseId, old.Name)
+	require.NotNil(t, current)
+	require.Equal(t, "replayed", current.ReadPlanTableDef().Cols[0].Name)
+	require.Equal(t, "c0", old.ReadPlanTableDef().Cols[0].Name)
+	// Same key, table ID and timestamp, but another writer published since preparation.
+	require.Error(t, cc.publishReplaySchema(t.Context(), old, next))
+	checkIndexes(current)
+
+	dropped := *current
+	dropped.deleted = true
+	dropped.Ts.PhysicalTime++
+	cc.setTableItem(&dropped, false)
+	cc.GC(timestamp.Timestamp{PhysicalTime: dropped.Ts.PhysicalTime + 1})
+	require.Error(t, cc.publishReplaySchema(t.Context(), current, next))
+	checkIndexes(nil)
 }
 
 func TestInsertColumnsReplayDescriptorOldReader(t *testing.T) {

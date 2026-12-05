@@ -25,6 +25,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -108,6 +109,29 @@ func TestValidateRejectsRemovedMemoryEngines(t *testing.T) {
 			cfg.Engine.Type = engineType
 			require.ErrorContains(t, cfg.Validate(), "unsupported CN engine")
 		})
+	}
+}
+
+func TestCatalogSubscriptionMode(t *testing.T) {
+	const serviceID = "catalog-mode-config"
+	rt := moruntime.DefaultRuntime()
+	moruntime.SetupServiceBasedRuntime(serviceID, rt)
+	t.Cleanup(func() { moruntime.CompareAndDeleteServiceBasedRuntime(serviceID, rt) })
+	for _, mode := range []string{"", "lazy", "full", "auto"} {
+		cfg := Config{UUID: serviceID}
+		_, err := toml.Decode("[Engine]\ncatalog-subscription-mode = \""+mode+"\"", &cfg)
+		require.NoError(t, err)
+		if mode == "auto" {
+			require.ErrorContains(t, cfg.Validate(), "catalog-subscription-mode")
+			continue
+		}
+		require.NoError(t, cfg.Validate())
+		if mode == "" {
+			mode = "full"
+		}
+		require.Equal(t, mode, cfg.Engine.CatalogSubscriptionMode)
+		s := &service{cfg: &cfg, config: util.NewConfigData(nil)}
+		require.Equal(t, mode == "full", s.newCNStoreHeartbeat().FullCatalogSubscription)
 	}
 }
 
