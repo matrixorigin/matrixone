@@ -108,11 +108,18 @@ func greatEqualRows[T fixedCompareT](a, b []T, r []bool) {
 	}
 }
 
+// bothColumns reports whether neither argument is constant. It inlines into
+// each comparison below, so a constant argument goes straight to
+// opBinaryFixedFixedToFixed without the call to compareFixedColumns.
+func bothColumns(parameters []*vector.Vector) bool {
+	return !parameters[0].IsConst() && !parameters[1].IsConst()
+}
+
 // The comparisons of two T arguments: two columns through their row loop,
 // any constant argument through opBinaryFixedFixedToFixed.
 
 func equalFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, equalRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, equalRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
@@ -121,7 +128,7 @@ func equalFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.Functio
 }
 
 func notEqualFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, notEqualRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, notEqualRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
@@ -130,7 +137,7 @@ func notEqualFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.Func
 }
 
 func lessThanFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, lessThanRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, lessThanRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
@@ -139,7 +146,7 @@ func lessThanFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.Func
 }
 
 func lessEqualFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, lessEqualRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, lessEqualRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
@@ -148,7 +155,7 @@ func lessEqualFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.Fun
 }
 
 func greatThanFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, greatThanRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, greatThanRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
@@ -157,7 +164,7 @@ func greatThanFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.Fun
 }
 
 func greatEqualFixed[T fixedCompareT](parameters []*vector.Vector, rs *vector.FunctionResult[bool], proc *process.Process, length int) error {
-	if compareFixedColumns(parameters, rs, length, greatEqualRows[T]) {
+	if bothColumns(parameters) && compareFixedColumns(parameters, rs, length, greatEqualRows[T]) {
 		return nil
 	}
 	return opBinaryFixedFixedToFixed[T, T, bool](parameters, rs, proc, length, func(a, b T) bool {
