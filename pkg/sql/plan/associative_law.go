@@ -76,6 +76,9 @@ func formatStatsInfo(stats *plan.Stats) string {
 
 // for A*(B*C), if C.sel>0.9 and B<C, change this to (A*B)*C
 func (builder *QueryBuilder) applyAssociativeLawRule1(nodeID int32) int32 {
+	if builder.hasPartialQueryPublication(nodeID) {
+		return nodeID
+	}
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for i, child := range node.Children {
@@ -127,6 +130,9 @@ func (builder *QueryBuilder) applyAssociativeLawRule1(nodeID int32) int32 {
 
 // for （A*B)*C, if C.sel<0.5, change this to A*(B*C)
 func (builder *QueryBuilder) applyAssociativeLawRule2(nodeID int32) int32 {
+	if builder.hasPartialQueryPublication(nodeID) {
+		return nodeID
+	}
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for i, child := range node.Children {
@@ -178,6 +184,9 @@ func (builder *QueryBuilder) applyAssociativeLawRule2(nodeID int32) int32 {
 
 // for （A*B)*C, if A.outcnt>C.outcnt and C.sel<B.sel, change this to (A*C)*B
 func (builder *QueryBuilder) applyAssociativeLawRule3(nodeID int32) int32 {
+	if builder.hasPartialQueryPublication(nodeID) {
+		return nodeID
+	}
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for i, child := range node.Children {

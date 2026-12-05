@@ -59,6 +59,7 @@ func bindAndOptimizeSelectQueryWithValidator(
 	if err != nil {
 		return nil, err
 	}
+	builder.recordQueryPublicationResultColumns(rootId)
 	builder.skipStats = skipStats
 	rootId = builder.reuseMultiReferenceCTEs(rootId)
 	ctx.SetViews(bindCtx.views)
@@ -506,6 +507,9 @@ func buildExplainPlan(ctx CompilerContext, stmt tree.Statement, isPrepareStmt bo
 	if plan.GetQuery() == nil {
 		return nil, moerr.NewNotSupported(ctx.GetContext(), "the sql query plan does not support explain.")
 	}
+	if len(plan.GetQuery().GetQueryPublicationReferences()) != 0 {
+		return nil, moerr.NewNotSupported(ctx.GetContext(), "EXPLAIN for a query publication")
+	}
 
 	return plan, nil
 }
@@ -763,7 +767,18 @@ func GetResultColumnsFromPlan(p *Plan) []*ColDef {
 					columns[idx].DbName = col.DbName
 				}
 			}
-
+		}
+		for _, result := range query.QueryPublicationResultColumns {
+			if result == nil || int(result.Position) >= len(columns) ||
+				result.Reference == 0 || int(result.Reference) > len(query.QueryPublicationReferences) {
+				continue
+			}
+			column := columns[result.Position]
+			ref := query.QueryPublicationReferences[result.Reference-1]
+			column.DbName, column.TblName, column.OriginName = ref.SubscriptionName, ref.PublicationName, result.Name
+			column.Typ.AutoIncr = false
+			column.Typ.Table = ""
+			column.QueryPublicationMetadata = result.Metadata
 		}
 
 		return columns

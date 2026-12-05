@@ -61,30 +61,20 @@ func getPreparePlan(ctx CompilerContext, stmt tree.Statement) (*Plan, *Query, er
 }
 
 func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
-	// Views belong to the statement currently being built. Query/DML builders
-	// replace this state, but pure DDL builders do not, so clear the previous
-	// statement's dependencies before planning this PREPARE.
+	// Views belong to the statement currently being built. Pure DDL builders
+	// do not set them, so clear the previous statement's dependencies.
 	ctx.SetViews(nil)
 
-	var preparePlan *Plan
 	var preparedStmt tree.Statement
-	var transientQuery *Query
-	var err error
 	var stmtName string
 
 	switch pstmt := stmt.(type) {
 	case *tree.PrepareStmt:
 		stmtName = string(pstmt.Name)
 		preparedStmt = pstmt.Stmt
-		preparePlan, transientQuery, err = getPreparePlan(ctx, pstmt.Stmt)
-		if err != nil {
-			return nil, err
-		}
-		preparePlan.IsPrepare = true
 
 	case *tree.PrepareString:
-		var v interface{}
-		v, err = ctx.ResolveVariable("lower_case_table_names", true, false)
+		v, err := ctx.ResolveVariable("lower_case_table_names", true, false)
 		if err != nil {
 			v = int64(1)
 		}
@@ -108,14 +98,65 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		}
 		stmtName = string(pstmt.Name)
 		preparedStmt = stmts[0]
-		preparePlan, transientQuery, err = getPreparePlan(ctx, stmts[0])
-		if err != nil {
-			return nil, err
-		}
-		preparePlan.IsPrepare = true
 	}
 
-	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery)
+	params, _ := ctx.GetContext().Value(queryPublicationPrepareParamsKey{}).(*queryPublicationPrepareParams)
+	if params != nil && params.proc != nil {
+		if bound := params.proc.GetPrepareParams(); bound != nil && bound.Length() > 0 {
+			return buildQueryPublicationPreparedStatement(ctx, preparedStmt, stmtName, params, bound.Length())
+		}
+	}
+	return buildPreparedStatement(ctx, preparedStmt, stmtName, nil)
+}
+
+func buildQueryPublicationPreparedStatement(
+	ctx CompilerContext, stmt tree.Statement, name string, params *queryPublicationPrepareParams,
+	paramCount int,
+) (*Plan, error) {
+	baseContext := ctx.GetContext()
+	snapshot := ctx.GetSnapshot()
+	subscription := ctx.GetQueryingSubscription()
+	var allowed map[queryPublicationParamCast]struct{}
+
+	// Try all eligible casts first, then only the casts proved by that plan.
+	// A retry must start from the same AST and prove its own compacted slots.
+	for range 2 {
+		proof := &queryPublicationParamProof{used: make(map[queryPublicationParamCast]struct{}), allowed: allowed}
+		var slots map[int]int
+		planned, err := func() (*Plan, error) {
+			params.proof = proof
+			defer func() { params.proof = nil }()
+			return buildPreparedStatement(ctx, cloneTreeNode(stmt), name, &slots)
+		}()
+		if len(proof.used) == 0 {
+			return planned, err
+		}
+		allProven := err == nil && proof.retainProven(params.proc, slots)
+		if allProven && len(slots) == paramCount {
+			return planned, nil
+		}
+		ctx.SetContext(baseContext)
+		ctx.SetSnapshot(snapshot)
+		ctx.SetQueryingSubscription(subscription)
+		ctx.SetViews(nil)
+		if err := baseContext.Err(); err != nil {
+			return nil, err
+		}
+		if err != nil || allProven || len(proof.used) == 0 {
+			break
+		}
+		allowed = proof.used
+	}
+	return buildPreparedStatement(ctx, cloneTreeNode(stmt), name, nil)
+}
+
+func buildPreparedStatement(ctx CompilerContext, preparedStmt tree.Statement, stmtName string, paramSlots *map[int]int) (*Plan, error) {
+	preparePlan, transientQuery, err := getPreparePlan(ctx, preparedStmt)
+	if err != nil {
+		return nil, err
+	}
+	preparePlan.IsPrepare = true
+	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, paramSlots)
 	if err != nil {
 		return nil, err
 	}

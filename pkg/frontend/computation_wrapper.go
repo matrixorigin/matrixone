@@ -715,6 +715,52 @@ func binaryProtocolPrepareParamKind(mysqlType defines.MysqlType) vector.PrepareP
 	}
 }
 
+func bindExecutePreparedParams(reqCtx context.Context, cwft *TxnComputationWrapper, prepareStmt *PrepareStmt, execPlan *plan.Execute, numParams int) error {
+	cwft.paramVals = nil
+	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
+		if prepareStmt.params.Length() != numParams {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+		paramCount := prepareStmt.params.Length()
+		var kinds []vector.PrepareParamKind
+		for i := 0; i < paramCount && i*2+1 < len(prepareStmt.ParamTypes); i++ {
+			mysqlType := defines.MysqlType(prepareStmt.ParamTypes[i*2])
+			kind := binaryProtocolPrepareParamKind(mysqlType)
+			if kind != vector.PrepareParamNone {
+				if kinds == nil {
+					kinds = make([]vector.PrepareParamKind, paramCount)
+				}
+				kinds[i] = kind
+			}
+		}
+		if kinds == nil {
+			cwft.proc.SetPrepareParams(prepareStmt.params)
+		} else {
+			cwft.proc.SetPrepareParamsWithMeta(prepareStmt.params, nil, kinds)
+		}
+		paramVals, err := preparedParamValues(cwft.proc)
+		if err != nil {
+			return err
+		}
+		cwft.paramVals = paramVals
+	} else if execPlan != nil && len(execPlan.Args) > 0 {
+		if len(execPlan.Args) != numParams {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
+		if err != nil {
+			return err
+		}
+		cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds)
+		cwft.paramVals = paramVals
+	} else {
+		if numParams > 0 {
+			return moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
+		}
+	}
+	return nil
+}
+
 func initExecuteStmtParamWithResolverInSession(
 	execCtx *ExecCtx,
 	owner *Session,
@@ -840,10 +886,27 @@ func initExecuteStmtParamWithResolverInSession(
 	needRebuild := prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
 		prepareStmt.optimizerHints != currentOptimizerHints
 
+	// QUERY publications already rebind on every execute. Bound arguments
+	// allow the planner to prove a parameter conversion independently of rows.
+	publicationParamCount := len(preparePlan.ParamTypes)
+	bindPublicationParams := publicationParamCount > 0 && len(preparePlan.Plan.GetQuery().GetQueryPublicationReferences()) != 0
+	rebuild := buildPlan
+	if bindPublicationParams {
+		if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, publicationParamCount); err != nil {
+			return nil, nil, nil, originSQL, false, err
+		}
+		rebuild = func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan2.Plan, error) {
+			previous := compiler.GetContext()
+			compiler.SetContext(plan2.WithQueryPublicationPrepareParams(previous, cwft.proc))
+			defer compiler.SetContext(previous)
+			return buildPlan(ctx, ses, compiler, stmt)
+		}
+	}
+
 	// Rebuild the plan when catalog schema, session temporary-table name
 	// resolution, FK-check state, protocol, or compatibility mode changed.
 	if needRebuild {
-		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, buildPlan)
+		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt, rebuild)
 		if err != nil {
 			return nil, nil, nil, "", false, err
 		}
@@ -936,47 +999,12 @@ func initExecuteStmtParamWithResolverInSession(
 			}
 		}
 	}
-	numParams := len(preparePlan.ParamTypes)
-	cwft.paramVals = nil
-	if prepareStmt.params != nil && prepareStmt.params.Length() > 0 { // use binary protocol
-		if prepareStmt.params.Length() != numParams {
+	if bindPublicationParams {
+		if len(preparePlan.ParamTypes) != publicationParamCount {
 			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
 		}
-		paramCount := prepareStmt.params.Length()
-		var kinds []vector.PrepareParamKind
-		for i := 0; i < paramCount && i*2+1 < len(prepareStmt.ParamTypes); i++ {
-			mysqlType := defines.MysqlType(prepareStmt.ParamTypes[i*2])
-			kind := binaryProtocolPrepareParamKind(mysqlType)
-			if kind != vector.PrepareParamNone {
-				if kinds == nil {
-					kinds = make([]vector.PrepareParamKind, paramCount)
-				}
-				kinds[i] = kind
-			}
-		}
-		if kinds == nil {
-			cwft.proc.SetPrepareParams(prepareStmt.params)
-		} else {
-			cwft.proc.SetPrepareParamsWithMeta(prepareStmt.params, nil, kinds)
-		}
-		cwft.paramVals, err = preparedParamValues(cwft.proc)
-		if err != nil {
-			return nil, nil, nil, originSQL, false, err
-		}
-	} else if execPlan != nil && len(execPlan.Args) > 0 {
-		if len(execPlan.Args) != numParams {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
-		}
-		params, paramVals, paramIsBin, paramKinds, err := buildExecuteUserParams(cwft.proc, execPlan.Args)
-		if err != nil {
-			return nil, nil, nil, originSQL, false, err
-		}
-		cwft.proc.SetOwnedPrepareParamsWithMeta(params, paramIsBin, paramKinds)
-		cwft.paramVals = paramVals
-	} else {
-		if numParams > 0 {
-			return nil, nil, nil, originSQL, false, moerr.NewInvalidInput(reqCtx, "Incorrect arguments to EXECUTE")
-		}
+	} else if err := bindExecutePreparedParams(reqCtx, cwft, prepareStmt, execPlan, len(preparePlan.ParamTypes)); err != nil {
+		return nil, nil, nil, originSQL, false, err
 	}
 	// A cached prepared Compile already owns a materialized worker topology.
 	// Explicit scheduling intent must be evaluated for this execution, so it
@@ -988,7 +1016,7 @@ func initExecuteStmtParamWithResolverInSession(
 	cwft.hasPreparedSchedulingSQLMode = true
 	cwft.preparedSchedulingSQL = originSQL
 	retComp := prepareStmt.compile
-	if executionSes.IsBackgroundSession() {
+	if executionSes.IsBackgroundSession() || queryPublicationPlanIsDynamic(preparePlan.Plan) {
 		// A cached compile owns pipelines tied to the client process used at
 		// PREPARE time. A procedure executes with a distinct background process.
 		retComp = nil
@@ -1193,6 +1221,9 @@ func buildExecuteUserParams(
 }
 
 func shouldCachePrepareCompile(p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return false
+	}
 	if p == nil {
 		return true
 	}
@@ -1215,6 +1246,9 @@ func shouldCachePrepareCompile(p *plan.Plan) bool {
 }
 
 func shouldRebuildPreparePlan(schemaChanged bool, p *plan.Plan) bool {
+	if queryPublicationPlanIsDynamic(p) {
+		return true
+	}
 	if schemaChanged || p == nil {
 		return schemaChanged
 	}

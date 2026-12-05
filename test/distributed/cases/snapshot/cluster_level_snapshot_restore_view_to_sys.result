@@ -643,6 +643,7 @@ name    salary
 Lucy    20000.00
 Job    10000.00
 Mary    10000.00
+use test02;
 drop view if exists employees_view;
 drop view if exists it_employees_view;
 drop view if exists employees_by_department_view;

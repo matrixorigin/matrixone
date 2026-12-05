@@ -939,7 +939,7 @@ func TestResetPreparedSetMergesTransientCatalogDependencies(t *testing.T) {
 	}
 
 	schemas, _, err := resetPreparePlan(
-		NewMockCompilerContext(false), preparePlan, transientQuery)
+		NewMockCompilerContext(false), preparePlan, transientQuery, nil)
 	require.NoError(t, err)
 	require.Equal(t, []*planpb.ObjectRef{dependency}, schemas)
 }

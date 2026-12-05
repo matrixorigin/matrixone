@@ -121,7 +121,7 @@ func (tbl *baseTable) addObjsWithMetaLoc(ctx context.Context, stats objectio.Obj
 	}
 	schema := tbl.schema
 	if schema.HasPK() && !tbl.schema.IsSecondaryIndexTable() {
-		dedupType := tbl.txnTable.store.txn.GetDedupType()
+		dedupType := tbl.txnTable.writeDedupPolicy()
 		if !dedupType.SkipSourcePersisted() {
 			for _, loc := range metaLocs {
 				var vectors []containers.Vector

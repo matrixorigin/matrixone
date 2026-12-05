@@ -1,0 +1,32 @@
+drop account if exists query_case_author;
+drop account if exists query_case_reader;
+create account query_case_author admin_name 'admin' identified by '111';
+create account query_case_reader admin_name 'admin' identified by '111';
+set global lower_case_table_names = 0;
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+0
+create database case_source;
+create table case_source.orders(id int primary key);
+create table case_source.Rates(id int primary key, rate int);
+insert into case_source.orders values (1),(2);
+insert into case_source.Rates values (1,10);
+create publication wrong_case database case_source query
+(select orders.id as order_id, Rates.rate from orders join Rates on orders.id = rates.id)
+account query_case_reader;
+invalid input: missing FROM-clause entry for table 'rates'
+create publication exact_case database case_source query
+(select orders.id as order_id, Rates.rate from orders join Rates on orders.id = Rates.id)
+account query_case_reader;
+select @@lower_case_table_names;
+➤ @@lower_case_table_names[12,0,0]  𝄀
+1
+create database case_sub from query_case_author publication exact_case;
+select order_id, rate from case_sub.exact_case order by order_id;
+➤ order_id[4,32,0]  ¦  rate[4,32,0]  𝄀
+1  ¦  10
+drop database case_sub;
+drop publication exact_case;
+drop database case_source;
+drop account query_case_reader;
+drop account query_case_author;

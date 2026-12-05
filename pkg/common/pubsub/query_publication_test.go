@@ -1,0 +1,208 @@
+// Copyright 2026 Matrix Origin
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pubsub
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+func TestQueryPublicationDefinitionAdmission(t *testing.T) {
+	d := QueryPublicationDefinition{
+		Version: QueryPublicationVersion,
+		ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+		SQL:     "select t.id from t",
+		Sources: []QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns: []QueryPublicationColumn{{Name: "id"}},
+	}
+	b, err := json.Marshal(d)
+	require.NoError(t, err)
+	actual, err := DecodeQueryPublication(string(b))
+	require.NoError(t, err)
+	require.Equal(t, d, *actual)
+
+	for _, raw := range []string{"", strings.Repeat(" ", MaxQueryPublicationDefinitionBytes+1)} {
+		_, err = DecodeQueryPublication(raw)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	}
+	_, err = DecodeQueryPublication("{")
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, err, &syntaxErr)
+
+	for _, mutate := range []func(*QueryPublicationDefinition){
+		func(a *QueryPublicationDefinition) { a.Version++ },
+		func(a *QueryPublicationDefinition) { a.ID = "" },
+		func(a *QueryPublicationDefinition) { a.Sources = nil },
+		func(a *QueryPublicationDefinition) {
+			a.Columns = []QueryPublicationColumn{{Name: "id", Type: plan.Type{Id: 256}}}
+		},
+		func(a *QueryPublicationDefinition) {
+			a.Columns = []QueryPublicationColumn{{Name: "id", Type: plan.Type{Id: 254}}}
+		},
+
+		func(a *QueryPublicationDefinition) {
+			columns := append([]QueryPublicationColumn(nil), a.Columns...)
+			a.Columns = append(columns, QueryPublicationColumn{Name: "ID"})
+		},
+		func(a *QueryPublicationDefinition) { a.Sources = []QueryPublicationSource{{Name: "t"}} },
+		func(a *QueryPublicationDefinition) {
+			a.Sources = []QueryPublicationSource{
+				{Name: "t", LogicalID: 1, Columns: []QueryPublicationColumn{{Name: "id"}, {Name: "id"}}},
+			}
+		},
+	} {
+		candidate := d
+		mutate(&candidate)
+		raw, marshalErr := json.Marshal(candidate)
+		require.NoError(t, marshalErr)
+		_, err = DecodeQueryPublication(string(raw))
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+	}
+
+	publication := &PubInfo{
+		PubName: "a-b", DbName: "sale-db", SubAccountsStr: "one,two",
+		ScopeKind: PublicationScopeQuery, QueryDefinition: string(b),
+	}
+	require.Equal(t, "a-b", publication.DisplayTables())
+	require.Contains(t, publication.GetCreateSql(), "QUERY (select t.id from t)")
+	require.False(t, InSubMetaTables(&plan.SubscriptionMeta{QueryDefinition: string(b), Tables: TableAll}, "a-b"))
+	publication.InvalidScope = true
+	require.Empty(t, publication.DisplayTables())
+}
+
+func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {
+	execution := plan.Type{Id: int32(types.T_varchar), Width: 65535, NotNullable: true}
+	col := QueryPublicationColumn{Name: "label", Type: execution}
+	require.Equal(t, execution, col.MetadataType())
+	for _, declared := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: "x,wide", NotNullable: true},
+		{Id: int32(types.T_enum), NotNullable: true},
+		{Id: int32(types.T_uint64), Enumvalues: "x,wide", NotNullable: true},
+	} {
+		col.DeclaredType = &declared
+		definition := QueryPublicationDefinition{
+			Version: QueryPublicationVersion,
+			ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+			SQL:     "select t.label from t",
+			Sources: []QueryPublicationSource{{Name: "t", LogicalID: 1}},
+			Columns: []QueryPublicationColumn{col},
+		}
+		raw, err := json.Marshal(definition)
+		require.NoError(t, err)
+		loaded, err := DecodeQueryPublication(string(raw))
+		require.NoError(t, err)
+		require.Equal(t, execution, loaded.Columns[0].Type)
+		require.Equal(t, declared, loaded.Columns[0].MetadataType())
+	}
+	for _, invalid := range []plan.Type{
+		{Id: int32(types.T_int32), NotNullable: true},
+		{Id: int32(types.T_uint64), NotNullable: true},
+		{Id: int32(types.T_enum), Enumvalues: "nullable"},
+		{Id: int32(types.T_enum), NotNullable: true, Table: "private"},
+		{Id: int32(types.T_enum), NotNullable: true, AutoIncr: true},
+	} {
+		col.DeclaredType = &invalid
+		require.False(t, col.validOutputType())
+	}
+}
+
+func TestQueryPublicationJSONUsesCatalogCharset(t *testing.T) {
+	text := plan.Type{Id: int32(types.T_varchar), Width: 12, NotNullable: true}
+	legacy := QueryPublicationColumn{Name: "legacy", Type: text, Charset: QueryPublicationCharset(text, false)}
+	derived := QueryPublicationColumn{Name: "derived", Type: text, Charset: QueryPublicationCharset(text, true)}
+	legacyJSON, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	require.NotContains(t, string(legacyJSON), "charset")
+	derivedJSON, err := json.Marshal(derived)
+	require.NoError(t, err)
+	require.Contains(t, string(derivedJSON), `"charset":3`)
+	var decoded QueryPublicationColumn
+	require.NoError(t, json.Unmarshal(derivedJSON, &decoded))
+	require.Equal(t, derived, decoded)
+}
+
+func TestMatchQueryPublicationReadDefinitions(t *testing.T) {
+	newDefinition := func() *QueryPublicationDefinition {
+		return &QueryPublicationDefinition{
+			Version: QueryPublicationVersion,
+			ID:      "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+			SQL:     "select t.id from t",
+			Sources: []QueryPublicationSource{{
+				Name: "t", LogicalID: 1, PhysicalID: 2,
+				Columns: []QueryPublicationColumn{{Name: "id", Sequence: 3}},
+			}},
+			Columns: []QueryPublicationColumn{{Name: "id"}},
+		}
+	}
+	encode := func(d *QueryPublicationDefinition) string {
+		t.Helper()
+		raw, err := json.Marshal(d)
+		require.NoError(t, err)
+		return string(raw)
+	}
+	data := newDefinition()
+	for _, tc := range []struct {
+		name   string
+		change func(*QueryPublicationDefinition)
+		valid  bool
+	}{
+		{"same", func(*QueryPublicationDefinition) {}, true},
+		{"truncate", func(d *QueryPublicationDefinition) { d.Sources[0].PhysicalID++ }, true},
+		{"alter copy", func(d *QueryPublicationDefinition) {
+			d.Sources[0].PhysicalID++
+			d.Sources[0].Columns[0].Sequence++
+		}, true},
+		{"same physical table with different column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].Columns[0].Sequence++
+		}, false},
+		{"recreated publication", func(d *QueryPublicationDefinition) {
+			d.ID = "f6fc634f-d5c5-4d6c-808f-e99117f04fb4"
+		}, false},
+		{"changed SQL", func(d *QueryPublicationDefinition) { d.SQL += " where 1=0" }, false},
+		{"changed author settings", func(d *QueryPublicationDefinition) { d.SQLMode = "MATRIXONE_NATIVE" }, false},
+		{"changed output contract", func(d *QueryPublicationDefinition) { d.Columns[0].Type.NotNullable = true }, false},
+		{"changed source column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].PhysicalID++
+			d.Sources[0].Columns[0].Type.Id = int32(types.T_int32)
+		}, false},
+		{"different logical table", func(d *QueryPublicationDefinition) { d.Sources[0].LogicalID++ }, false},
+		{"missing physical table", func(d *QueryPublicationDefinition) { d.Sources[0].PhysicalID = 0 }, false},
+		{"invalid table", func(d *QueryPublicationDefinition) { d.Sources[0].LogicalID = InvalidQueryPublicationTable }, false},
+		{"invalid column", func(d *QueryPublicationDefinition) {
+			d.Sources[0].Columns[0].Sequence = InvalidQueryPublicationColumn
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			authority := newDefinition()
+			tc.change(authority)
+			gotData, gotAuthority := MatchQueryPublicationReadDefinitions(encode(data), encode(authority))
+			if tc.valid {
+				require.Equal(t, data, gotData)
+				require.Equal(t, authority, gotAuthority)
+			} else {
+				require.Nil(t, gotData)
+				require.Nil(t, gotAuthority)
+			}
+		})
+	}
+	invalid := newDefinition()
+	invalid.Sources[0].Columns[0].Sequence = InvalidQueryPublicationColumn
+	gotData, gotAuthority := MatchQueryPublicationReadDefinitions(encode(invalid), encode(invalid))
+	require.Nil(t, gotData)
+	require.Nil(t, gotAuthority)
+}

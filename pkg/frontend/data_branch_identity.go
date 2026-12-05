@@ -62,22 +62,34 @@ func preflightLogicalRestoreDatabases(ctx context.Context, names []string, load 
 	return nil
 }
 
-// Hold the same account/name catalog key as CREATE/ALTER/DROP object DDL.
-// Validation and the nested DROP then observe one stable ordinary-table set.
-func lockDataBranchDatabaseCatalogRow(ctx context.Context, ses *Session, bh BackgroundExec, accountID uint32, databaseName string) error {
+// Hold the publisher row and the same account/name catalog key as DROP
+// DATABASE, in its lock order. Validation and the nested DROP then observe
+// one stable ordinary-table set.
+func lockDataBranchDeleteDatabaseTarget(ctx context.Context, ses *Session, bh BackgroundExec, accountID uint32, databaseName string) (context.Context, error) {
 	back, ok := bh.(*backExec)
 	if !ok || back.backSes == nil {
-		return moerr.NewInternalError(ctx, "database branch lock requires a background executor")
+		return ctx, moerr.NewInternalError(ctx, "database branch lock requires a background executor")
 	}
 	txnOp := cloneSnapshotTxnOperator(ses, bh)
-	if !txnOp.Txn().IsPessimistic() {
-		return moerr.NewNotSupportedNoCtx("DATA BRANCH DELETE DATABASE requires a pessimistic transaction")
+	txn := txnOp.Txn()
+	if !txn.IsPessimistic() {
+		return ctx, moerr.NewNotSupportedNoCtx("DATA BRANCH DELETE DATABASE requires a pessimistic transaction")
 	}
-	// This catalog's primary key is (account_id, datname), the same key used
-	// by lockMoDatabase during object DDL. Use the ordinary statement executor
-	// so its existing RC retry owner refreshes a lock wait before validation.
+	if !defines.QueryPublicationPublisherLocked(ctx, accountID) {
+		lockCtx := ctx
+		if !txn.IsRCIsolation() {
+			lockCtx = defines.WithQueryPublicationSourcePublisher(ctx, accountID)
+		}
+		// The nested DROP can reacquire the shared lock. Leave the caller's
+		// context unchanged so the marker applies only to this account probe.
+		if err := lockQueryPublicationPublisherShared(lockCtx, bh, accountID); err != nil {
+			return ctx, err
+		}
+	}
+	// Lock the database row through the ordinary statement executor so its RC
+	// retry owner refreshes a lock wait before branch validation.
 	query := fmt.Sprintf("select dat_id from mo_catalog.mo_database where account_id = %d and datname = %s for update", accountID, quoteSQLStringLiteral(databaseName))
 	result, err := runSqlWithBackExec(ctx, ses, bh, query)
 	result.Close()
-	return err
+	return ctx, err
 }

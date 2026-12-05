@@ -1683,6 +1683,12 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 	lineageCloneTS := int64(0)
 	lineageTxnOp := c.proc.GetTxnOperator()
 
+	if queryPublicationDependencySource(dbName, tblName, qry.TableDef) {
+		if err = c.lockQueryPublicationSource(dbSource, originRel.GetTableDef(c.proc.Ctx)); err != nil {
+			return err
+		}
+	}
+
 	if lineageTxnOp.Txn().IsPessimistic() {
 		var retryErr error
 		// 0. lock origin database metadata in catalog
@@ -1988,6 +1994,19 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		}
 	}
 
+	// get and update the change mapping information of table colIds
+	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
+		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
+			zap.String("origin tableName", qry.GetTableDef().Name),
+			zap.String("copy table name", qry.CopyTableDef.Name),
+			zap.Error(err))
+		return err
+	}
+
+	if err := c.updateQueryPublicationDependencies(dbName, tblName, originRel.GetTableDef(c.proc.Ctx), newRel.GetTableDef(c.proc.Ctx), qry.ChangeTblColIdMap, false); err != nil {
+		return err
+	}
+
 	// 7. drop original table.
 	// ISCP: That will also drop ISCP related jobs and pitr of the original table.
 	dropSql := "drop table " + sqlquote.QualifiedIdent(dbName, tblName)
@@ -2147,15 +2166,6 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 				return err
 			}
 		}
-	}
-
-	// get and update the change mapping information of table colIds
-	if err = updateNewTableColId(c, newRel, qry.ChangeTblColIdMap); err != nil {
-		c.proc.Error(c.proc.Ctx, "get and update the change mapping information of table colIds for alter table",
-			zap.String("origin tableName", qry.GetTableDef().Name),
-			zap.String("copy table name", qry.CopyTableDef.Name),
-			zap.Error(err))
-		return err
 	}
 
 	if len(qry.CopyTableDef.RefChildTbls) > 0 {
