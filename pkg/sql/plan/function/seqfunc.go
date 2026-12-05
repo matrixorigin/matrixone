@@ -76,7 +76,7 @@ func Nextval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 			}
 			// set last val
 			if res != "" {
-				proc.GetSessionInfo().SeqLastValue[0] = res
+				proc.GetSessionInfo().SetSeqLastValue(res)
 			}
 		}
 	}
@@ -253,7 +253,7 @@ func setSeq[T constraints.Integer](proc *process.Process, setv T, rel engine.Rel
 	ress := fmt.Sprint(setv)
 
 	// Set Curvalues here. Add new slot to proc's related field.
-	proc.GetSessionInfo().SeqAddValues[tblId] = ress
+	proc.GetSessionInfo().SetSeqAddValue(tblId, ress)
 
 	return ress, nil
 }
@@ -269,7 +269,7 @@ func setIsCalled[T constraints.Integer](proc *process.Process, rel engine.Relati
 	ress := fmt.Sprint(lsn)
 
 	// Set Curvalues here. Add new slot to proc's related field.
-	proc.GetSessionInfo().SeqAddValues[tblId] = ress
+	proc.GetSessionInfo().SetSeqAddValue(tblId, ress)
 
 	return ress, nil
 }
@@ -422,11 +422,11 @@ func setVal[T constraints.Integer](proc *process.Process, setv T, setisCalled bo
 	if setisCalled {
 		tblId := rel.GetTableID(proc.Ctx)
 
-		proc.GetSessionInfo().SeqAddValues[tblId] = ress
+		proc.GetSessionInfo().SetSeqAddValue(tblId, ress)
 
 		// Only set lastvalue when it is already initialized.
-		if proc.GetSessionInfo().SeqLastValue[0] != "" {
-			proc.GetSessionInfo().SeqLastValue[0] = ress
+		if proc.GetSessionInfo().GetSeqLastValue() != "" {
+			proc.GetSessionInfo().SetSeqLastValue(ress)
 		}
 	}
 
@@ -462,10 +462,8 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 				return
 			}
 			tblId := rel.GetTableID(proc.Ctx)
-			// Get cur values here.
-			ss, exists := proc.GetSessionInfo().SeqCurValues[tblId]
-			// If nextval called before this currval.Check add values
-			ss1, existsAdd := proc.GetSessionInfo().SeqAddValues[tblId]
+			// Read current and pending values atomically; pending values take precedence.
+			ss, ss1, exists, existsAdd := proc.GetSessionInfo().GetSeqValues(tblId)
 			if !exists && !existsAdd {
 				err = moerr.NewInternalErrorf(proc.Ctx, "Currvalue of %s in current session is not initialized", v)
 				return
@@ -486,7 +484,7 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 
 func Lastval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
 	// Get last value
-	lastv := proc.GetSessionInfo().SeqLastValue[0]
+	lastv := proc.GetSessionInfo().GetSeqLastValue()
 	if lastv == "" {
 		return moerr.NewInternalError(proc.Ctx, "Last value of current session is not initialized.")
 	}

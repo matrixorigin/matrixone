@@ -350,7 +350,7 @@ func (resper *MysqlResp) respStreamResultRow(ses *Session,
 
 	switch statement := execCtx.stmt.(type) {
 	case *tree.Select:
-		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
+		if execCtx.proc.GetSessionInfo().HasSeqAddValues() {
 			ses.AddSeqValues(execCtx.proc)
 		}
 		ses.SetSeqLastValue(execCtx.proc)

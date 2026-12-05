@@ -3584,7 +3584,7 @@ func (s *Scope) DropSequence(c *Compile) error {
 	}
 
 	// Delete the stored session value.
-	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, rel.GetTableID(c.proc.Ctx))
+	c.proc.GetSessionInfo().AppendSeqDeleteKey(rel.GetTableID(c.proc.Ctx))
 
 	return dbSource.Delete(c.proc.Ctx, tblName)
 }
@@ -4093,7 +4093,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 
 		// get pre curval
 
-		curval = c.proc.GetSessionInfo().SeqCurValues[rel.GetTableID(c.proc.Ctx)]
+		curval, _ = c.proc.GetSessionInfo().GetSeqCurValue(rel.GetTableID(c.proc.Ctx))
 		// dorp the pre sequence
 		if err = c.runSqlWithOptions(
 			fmt.Sprintf("DROP SEQUENCE %s", tblName), executor.StatementOption{}.WithDisableLog(),

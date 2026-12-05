@@ -268,7 +268,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 	switch execCtx.stmt.(type) {
 	case *tree.Select:
 		//select ... into ...
-		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
+		if execCtx.proc.GetSessionInfo().HasSeqAddValues() {
 			ses.AddSeqValues(execCtx.proc)
 		}
 		ses.SetSeqLastValue(execCtx.proc)
@@ -307,7 +307,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	case *tree.CreateTable:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
-		if len(execCtx.proc.GetSessionInfo().SeqDeleteKeys) != 0 {
+		if execCtx.proc.GetSessionInfo().HasSeqDeleteKeys() {
 			ses.DeleteSeqValues(execCtx.proc)
 		}
 		if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
@@ -324,10 +324,10 @@ func (resper *MysqlResp) respStatus(ses *Session,
 	default:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
 
-		if len(execCtx.proc.GetSessionInfo().SeqDeleteKeys) != 0 {
+		if execCtx.proc.GetSessionInfo().HasSeqDeleteKeys() {
 			ses.DeleteSeqValues(execCtx.proc)
 		}
-		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
+		if execCtx.proc.GetSessionInfo().HasSeqAddValues() {
 			ses.AddSeqValues(execCtx.proc)
 		}
 		ses.SetSeqLastValue(execCtx.proc)

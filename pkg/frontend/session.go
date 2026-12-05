@@ -575,13 +575,13 @@ func (ses *Session) getRoutine() *Routine {
 func (ses *Session) SetSeqLastValue(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	*ses.seqLastValue = proc.GetSessionInfo().SeqLastValue[0]
+	*ses.seqLastValue = proc.GetSessionInfo().GetSeqLastValue()
 }
 
 func (ses *Session) DeleteSeqValues(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	for _, k := range proc.GetSessionInfo().SeqDeleteKeys {
+	for _, k := range proc.GetSessionInfo().SnapshotSeqDeleteKeys() {
 		delete(ses.seqCurValues, k)
 	}
 }
@@ -589,7 +589,7 @@ func (ses *Session) DeleteSeqValues(proc *process.Process) {
 func (ses *Session) AddSeqValues(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	for k, v := range proc.GetSessionInfo().SeqAddValues {
+	for k, v := range proc.GetSessionInfo().SnapshotSeqAddValues() {
 		ses.seqCurValues[k] = v
 	}
 }
@@ -604,9 +604,9 @@ func (ses *Session) CopySeqToProc(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
 	for k, v := range ses.seqCurValues {
-		proc.GetSessionInfo().SeqCurValues[k] = v
+		proc.GetSessionInfo().SetSeqCurValue(k, v)
 	}
-	proc.GetSessionInfo().SeqLastValue[0] = *ses.seqLastValue
+	proc.GetSessionInfo().SetSeqLastValue(*ses.seqLastValue)
 }
 
 func (ses *Session) InheritSequenceData(other *Session) {
