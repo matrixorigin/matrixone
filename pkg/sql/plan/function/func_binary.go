@@ -8593,6 +8593,13 @@ func batchArrayDistanceSync[T types.RealNumbers](
 	return dist, true, nil
 }
 
+// The IVF entries sort consumes a raw rank key before the SQL result is checked.
+func ivfF64RankInnerProduct(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(a, b []byte) (float64, error) {
+		return metric.InnerProduct(types.BytesToArray[float64](a), types.BytesToArray[float64](b))
+	}, selectList)
+}
+
 func InnerProductArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	if dist, ok, err := batchArrayDistanceSync[T](ivecs, length, metric.Metric_InnerProduct, proc); err != nil {
 		return err

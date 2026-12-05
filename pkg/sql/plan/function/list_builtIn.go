@@ -13081,6 +13081,11 @@ var supportedOthersBuiltIns = []FuncNew{
 					return opBinaryFixedStrToFixedWithErrorCheck(inputs, result, proc, length, metric.SQLDistanceF64, selectList)
 				}
 			},
+		}, {
+			overloadId: 2,
+			args:       []types.T{types.T_array_float64, types.T_array_float64},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp:      func() executeLogicOfOverload { return ivfF64RankInnerProduct },
 		}},
 	},
 
