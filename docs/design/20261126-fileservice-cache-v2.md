@@ -312,8 +312,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   - every publication begun meanwhile (a fill, a prefetch, a write's cache file, an
     index-file `Put`) starts with its fence tripped, so it is not published.
 
-  A read that may cache what it reads, in memory or on disk, counts itself in its object's
-  shard and checks the mark again, and counts out when it returns: a `Read` once the
+  A read that may cache what it reads, in memory or on disk, counts itself in under its
+  object and checks the mark again, and counts out when it returns: a `Read` once the
   memory cache, when there is one, has not served it whole, and a `DecodeFromBytes` from its
   start. A `Read` the memory cache serves whole, and `ReadCache`, cache nothing in the
   caches of this file service, and are not counted. A read's own disk-cache publication of
@@ -511,19 +511,23 @@ on its own streams: it has at most one.
   back.
 - **A delete completes after the reads in progress (decision, 2026-12-05).** A read that
   may cache what it reads (a `Read` the memory cache did not serve whole, a
-  `DecodeFromBytes`) counts itself in its object's shard (a shard holds many objects) before it checks the
-  mark again, and out when it returns. When `Delete` has cleared the caches it starts a
-  wait in each shard of its objects by switching the shard's epoch, and completes once the
-  reads counted before that switch have returned; a read that counts itself in after the
-  switch saw the mark, and does not extend the wait. A shard runs one wait at a time, so a
-  delete may also wait for reads counted before the switch of the wait after an earlier
-  delete's, which ends when those reads return. Without this, a read that checks before a delete begins could cache the
+  `DecodeFromBytes`) counts itself in under its object before it checks the mark again,
+  and out when it returns. When `Delete` has cleared the caches it starts a wait on each
+  of its objects by switching the object's epoch, and completes once the reads of the
+  object counted before that switch have returned; a read that counts itself in after the
+  switch saw the mark, and does not extend the wait. Reads of other objects never hold the
+  completion, so the completions waiting are those of deletes of objects with a read
+  counted before the delete still in progress. An object runs one wait at a time, so a
+  delete may also wait for reads of its object counted before the switch of the wait after
+  an earlier delete's, which ends when those reads return. The per-object state is kept
+  only while the object has a read counted or a completion waiting. Without this, a read that checks before a delete begins could cache the
   earlier bytes after the delete's clear, and a later read of a path written again would
   get them. Cost, with no delete in progress: every `Read` cleans its path (a scan that
   allocates only for a path not clean) and loads the number of marks in force (one per
   delete of an object, overlapping deletes of one object counted separately); a counted
-  read also hashes the path, loads the shard's epoch twice, and increments and decrements
-  its counter, and the last read out of a counter takes the shard's lock; while deletes
+  read also hashes the path, and in and out takes its shard's lock and looks the object up
+  (about 35 ns more than lock-free shard counters, against a read that then goes to the
+  disk cache or object storage, measured 2026-12-05); while deletes
   are in progress, each check is also a lookup in one shard. Measured 2026-12-05 against
   bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
   1 to 12 CPUs, 6 runs each) took about 1% longer. A slow

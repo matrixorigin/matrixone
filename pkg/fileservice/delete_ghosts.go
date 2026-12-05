@@ -26,7 +26,8 @@ import (
 const deleteGhostShards = 64
 
 // deleteGhosts holds the objects being deleted, by cleanObjectPath, and counts the reads in
-// progress, so a delete completes after the reads that began before it.
+// progress by object, so a delete completes after the reads of its object that began
+// before it.
 type deleteGhosts struct {
 	// total is the number of objects being deleted, counted before an object is added and
 	// after it is removed.
@@ -38,11 +39,18 @@ type ghostShard struct {
 	mu      sync.RWMutex
 	deletes map[string]int
 
-	// epoch selects the counter of reads, reads[epoch&1], a read counts itself in.
-	epoch atomic.Uint64
-	reads [2]atomic.Int64
+	readsMu sync.Mutex
+	// reads holds the objects with reads in progress or delete completions waiting.
+	reads map[string]*objectReads
+}
 
-	graceMu sync.Mutex
+// objectReads counts the reads in progress of one object and holds the completions of its
+// deletes waiting for them.
+type objectReads struct {
+	key string
+	// epoch selects the counter of reads, reads[epoch&1], a read counts itself in.
+	epoch uint64
+	reads [2]int
 	// waiting are the completions of deletes waiting for the next grace period.
 	waiting []func()
 	// draining is set while the reads counted in reads[drainParity] are waited for, by
@@ -51,6 +59,15 @@ type ghostShard struct {
 	drainParity uint64
 	drained     []func()
 }
+
+// readCount is a read counted in by enter.
+type readCount struct {
+	sh     *ghostShard
+	r      *objectReads
+	parity uint64
+}
+
+var objectReadsPool = sync.Pool{New: func() any { return new(objectReads) }}
 
 // cleanObjectPath returns the path at the service file cleaned: every spelling of the path
 // of an object names it by one key.
@@ -116,71 +133,37 @@ func (g *deleteGhosts) exist(key string) bool {
 	return ok
 }
 
-// enter counts a read of the object of key in. The read calls leave with the results
-// once it has made its last cache update.
-func (g *deleteGhosts) enter(key string) (*ghostShard, uint64) {
+// enter counts a read of the object of key in. The read calls leave once it has made its
+// last cache update.
+func (g *deleteGhosts) enter(key string) readCount {
 	sh := g.shard(key)
-	for {
-		e := sh.epoch.Load()
-		sh.reads[e&1].Add(1)
-		if sh.epoch.Load() == e {
-			return sh, e & 1
+	sh.readsMu.Lock()
+	r := sh.reads[key]
+	if r == nil {
+		if sh.reads == nil {
+			sh.reads = make(map[string]*objectReads)
 		}
-		sh.leave(e & 1)
+		r = objectReadsPool.Get().(*objectReads)
+		r.key = key
+		sh.reads[key] = r
 	}
+	parity := r.epoch & 1
+	r.reads[parity]++
+	sh.readsMu.Unlock()
+	return readCount{sh: sh, r: r, parity: parity}
 }
 
-// leave counts a read out.
-func (sh *ghostShard) leave(parity uint64) {
-	if sh.reads[parity].Add(-1) == 0 {
-		sh.drain(parity)
-	}
-}
-
-// afterReads runs done once every read of the shard of key counted in before it has
-// left: before it returns when none is in progress, otherwise on a goroutine of its own
-// once the last of them leaves.
-func (g *deleteGhosts) afterReads(key string, done func()) {
-	sh := g.shard(key)
-	sh.graceMu.Lock()
-	sh.waiting = append(sh.waiting, done)
-	ready := sh.flipLocked()
-	sh.graceMu.Unlock()
-	for _, fn := range ready {
-		fn()
-	}
-}
-
-// flipLocked starts a grace period for the completions waiting, unless one is under way,
-// and returns the completions whose grace period ended.
-func (sh *ghostShard) flipLocked() []func() {
-	if sh.draining || len(sh.waiting) == 0 {
-		return nil
-	}
-	parity := (sh.epoch.Add(1) - 1) & 1
-	sh.draining, sh.drainParity = true, parity
-	sh.drained, sh.waiting = sh.waiting, nil
-	if sh.reads[parity].Load() != 0 {
-		return nil
-	}
-	return sh.endGraceLocked()
-}
-
-// endGraceLocked ends the grace period under way and starts the next one.
-func (sh *ghostShard) endGraceLocked() []func() {
-	ready := sh.drained
-	sh.drained, sh.draining = nil, false
-	return append(ready, sh.flipLocked()...)
-}
-
-// drain ends the grace period waiting for the reads of parity once none is left.
-func (sh *ghostShard) drain(parity uint64) {
-	sh.graceMu.Lock()
+// leave counts the read out.
+func (c readCount) leave() {
+	sh, r := c.sh, c.r
+	sh.readsMu.Lock()
+	r.reads[c.parity]--
 	var ready []func()
-	if sh.draining && sh.drainParity == parity && sh.reads[parity].Load() == 0 {
-		ready = sh.endGraceLocked()
+	if r.reads[c.parity] == 0 && r.draining && r.drainParity == c.parity {
+		ready = r.endGraceLocked()
 	}
-	sh.graceMu.Unlock()
+	sh.releaseLocked(r)
+	sh.readsMu.Unlock()
 	if len(ready) > 0 {
 		go func() {
 			for _, fn := range ready {
@@ -188,4 +171,58 @@ func (sh *ghostShard) drain(parity uint64) {
 			}
 		}()
 	}
+}
+
+// afterReads runs done once every read of the object of key counted in before it has
+// left: before it returns when none is in progress, otherwise on a goroutine of its own
+// once the last of them leaves.
+func (g *deleteGhosts) afterReads(key string, done func()) {
+	sh := g.shard(key)
+	sh.readsMu.Lock()
+	r := sh.reads[key]
+	if r == nil {
+		sh.readsMu.Unlock()
+		done()
+		return
+	}
+	r.waiting = append(r.waiting, done)
+	ready := r.flipLocked()
+	sh.releaseLocked(r)
+	sh.readsMu.Unlock()
+	for _, fn := range ready {
+		fn()
+	}
+}
+
+// releaseLocked removes r from the shard once it counts no read and holds no completion.
+func (sh *ghostShard) releaseLocked(r *objectReads) {
+	if r.reads[0] != 0 || r.reads[1] != 0 || r.draining || len(r.waiting) != 0 {
+		return
+	}
+	delete(sh.reads, r.key)
+	*r = objectReads{}
+	objectReadsPool.Put(r)
+}
+
+// flipLocked starts a grace period for the completions waiting, unless one is under way,
+// and returns the completions whose grace period ended.
+func (r *objectReads) flipLocked() []func() {
+	if r.draining || len(r.waiting) == 0 {
+		return nil
+	}
+	parity := r.epoch & 1
+	r.epoch++
+	r.draining, r.drainParity = true, parity
+	r.drained, r.waiting = r.waiting, nil
+	if r.reads[parity] != 0 {
+		return nil
+	}
+	return r.endGraceLocked()
+}
+
+// endGraceLocked ends the grace period under way and starts the next one.
+func (r *objectReads) endGraceLocked() []func() {
+	ready := r.drained
+	r.drained, r.draining = nil, false
+	return append(ready, r.flipLocked()...)
 }

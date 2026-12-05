@@ -2382,22 +2382,34 @@ func TestDeleteGhostsGracePeriod(t *testing.T) {
 	}
 
 	first, firstDone := done()
-	sh, parity := g.enter("a")
+	read := g.enter("a")
 	g.afterReads("a", first)
 	require.False(t, ended(firstDone), "a read counted in before holds the completion")
-	later, laterParity := g.enter("a")
+	later := g.enter("a")
 	second, secondDone := done()
 	g.afterReads("a", second)
-	sh.leave(parity)
+	read.leave()
 	require.Eventually(t, func() bool { return ended(firstDone) }, diskCacheLifecycleTestTimeout, time.Millisecond)
 	require.False(t, ended(secondDone), "the read counted in after the first completion holds the second")
-	later.leave(laterParity)
+	later.leave()
 	require.Eventually(t, func() bool { return ended(secondDone) }, diskCacheLifecycleTestTimeout, time.Millisecond)
 
 	idle, idleDone := done()
 	g.afterReads("a", idle)
 	require.Eventually(t, func() bool { return ended(idleDone) }, diskCacheLifecycleTestTimeout, time.Millisecond,
 		"with no read in progress the completion runs at once")
+
+	// A read of another object of the same shard does not hold the completion.
+	other := "b"
+	for i := 0; g.shard(other) != g.shard("a"); i++ {
+		other = fmt.Sprintf("b%d", i)
+	}
+	read = g.enter(other)
+	unrelated, unrelatedDone := done()
+	g.afterReads("a", unrelated)
+	require.True(t, ended(unrelatedDone), "a read of another object holds the completion")
+	read.leave()
+	require.Empty(t, g.shard("a").reads, "the shard keeps no state once its reads and deletes end")
 }
 
 // A publication begun while its object is being deleted starts tripped, and one begun
@@ -2447,8 +2459,8 @@ func TestDecodeAndMemoryLookupDuringDelete(t *testing.T) {
 			require.NoError(t, fs.Read(ctx, cached))
 			cached.Release()
 			// A read in progress holds the delete's completion.
-			sh, parity := fs.ghosts.enter("object")
-			left := sync.OnceFunc(func() { sh.leave(parity) })
+			read := fs.ghosts.enter("object")
+			left := sync.OnceFunc(read.leave)
 			t.Cleanup(left)
 			require.NoError(t, fs.Delete(ctx, "object"))
 			putObject(t, fs, "object", []byte("new"))

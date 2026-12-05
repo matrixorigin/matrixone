@@ -99,8 +99,8 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 		return err
 	}
 	key := cleanObjectPath(path.File)
-	sh, parity := s.ghosts.enter(key)
-	defer sh.leave(parity)
+	count := s.ghosts.enter(key)
+	defer count.leave()
 	// A decode begun while its object is being deleted caches nothing; one begun before
 	// holds the delete's completion until it ends.
 	deleting := s.ghosts.exist(key)

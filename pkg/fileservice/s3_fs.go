@@ -1217,8 +1217,8 @@ read_memory_cache:
 	// One begun while the object is being deleted reads object storage.
 	if !counted {
 		counted = true
-		sh, parity := s.ghosts.enter(key)
-		defer sh.leave(parity)
+		count := s.ghosts.enter(key)
+		defer count.leave()
 		if s.ghosts.exist(key) {
 			return s.readUncached(ctx, vector)
 		}
