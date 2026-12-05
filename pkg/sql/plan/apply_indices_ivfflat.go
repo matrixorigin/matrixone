@@ -1630,7 +1630,13 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A quantized or asynchronously maintained entry can straddle that bound.
 		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
 		requireCoveredL2 = asyncIndex || quantization.Exists()
-		if requireCoveredL2 && len(includeColumns) == 0 {
+		// Ordinary filtered searches already using IVF can keep the entries
+		// reader's Top-K when their only distance predicate is an upper bound.
+		// Keep the original plan choice for ordinary queries on explicit encodings.
+		ordinaryPost := ordinaryOrder && !ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode &&
+			!requireCoveredL2 && len(remainingFilters) > 0
+		explicitPost := vecCtx.rankOption.GetMode() == "post" && requireCoveredL2
+		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) {
 			postL2Predicate = ivfPostL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
 			if postL2Predicate != nil {
 				distRange = nil
@@ -2275,7 +2281,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 func ivfPostL2UpperPredicate(ivf *ivfIndexContext, remaining []*plan.Expr, bounds *plan.DistRange, async bool) *plan.Expr {
 	ctx := ivf.vecCtx
 	scan := ctx.scanNode
-	if ctx.rankOption.GetMode() != "post" || ctx.hasMembership || ctx.vecArgExpr != nil ||
+	if ctx.hasMembership || ctx.vecArgExpr != nil ||
 		IsSnapshotValid(scan.ScanSnapshot) || types.T(ivf.pkType.Id).IsFloat() ||
 		bounds.LowerBoundType != plan.BoundType_UNBOUNDED || len(scan.FilterList) != len(remaining)+1 ||
 		!ivfUsesSourceF32L2(ivf, async) || slices.ContainsFunc(ctx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
