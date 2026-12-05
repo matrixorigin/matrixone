@@ -1977,6 +1977,16 @@ func implicitFilledChildDefaultExpr(ctx context.Context, typ plan.Type) (*plan.E
 	fallback := func() (*plan.Expr, implicitFillMode) {
 		return nil, implicitFillRejected
 	}
+	if types.T(typ.Id).IsRune() {
+		// A RuneX column stores the implicit default of the CHAR / VARCHAR
+		// it declares, '', packed by the same assignment cast an INSERT of
+		// '' uses, so the checked value and the stored fill agree.
+		cast, err := makePlan2AssignmentCastExpr(ctx, makePlan2StringConstExprWithType(""), typ)
+		if err != nil {
+			return nil, implicitFillUnmirrored
+		}
+		return result(cast)
+	}
 	switch types.T(typ.Id) {
 	case types.T_bool:
 		return result(makePlan2BoolConstExprWithType(false))

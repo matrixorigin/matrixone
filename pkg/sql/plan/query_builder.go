@@ -771,12 +771,13 @@ func setOperationPureCharCommonType(source []types.Type) (types.Type, bool) {
 	if len(source) == 0 {
 		return types.Type{}, false
 	}
-	result := source[0]
+	// a RuneX CHAR branch is in the CHAR domain it stands for
+	result := source[0].DeclaredType()
 	if result.Oid != types.T_char {
 		return types.Type{}, false
 	}
 	for _, typ := range source[1:] {
-		if typ.Oid != types.T_char {
+		if typ = typ.DeclaredType(); typ.Oid != types.T_char {
 			return types.Type{}, false
 		}
 		if result.Width < typ.Width {
@@ -11812,7 +11813,8 @@ func (builder *QueryBuilder) coerceValuesColumnToCommonType(
 			continue
 		}
 		hasDecimal = hasDecimal || types.T(expr.Typ.Id).IsDecimal()
-		hasPadSpace = hasPadSpace || types.T(expr.Typ.Id) == types.T_char || hasPadSpaceStringProvenance(expr)
+		hasPadSpace = hasPadSpace || makeTypeByPlan2Expr(expr).DeclaredType().Oid == types.T_char ||
+			hasPadSpaceStringProvenance(expr)
 	}
 
 	commonInputs := make([]types.Type, 0, len(exprs))
@@ -15409,6 +15411,12 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		}
 		nodeId, err = b(builder, tbl, ctx, exprs, nil, inputNode)
 	} else {
+		// No built-in table function takes RuneX: its arguments are the
+		// CHAR / VARCHAR they stand for. (Index plugins get the column types
+		// their index tables store.)
+		if exprs, err = promoteRuneArguments(builder.GetContext(), id, exprs); err != nil {
+			return 0, err
+		}
 		switch id {
 		case "json_table":
 			nodeId, err = builder.buildJSONTable(tbl, ctx, exprs)

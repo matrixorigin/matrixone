@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -247,4 +248,31 @@ func TestRuneFrontendValues(t *testing.T) {
 	con.Free(mp)
 	keys.Free(mp)
 	require.Zero(t, mp.CurrNB())
+}
+
+// TestRuneUserVariableType: a value read from a RuneX column is held as the
+// CHAR / VARCHAR the column declares.
+func TestRuneUserVariableType(t *testing.T) {
+	ses, prepareStmt, _, _ := newPreparedExecuteEnv(t, 131)
+	defer prepareStmt.Close()
+	rt, ok := types.NewRuneType(3, true, types.CharsetUTF8)
+	require.True(t, ok)
+	require.NoError(t, ses.setUserDefinedVarWithTypeAndReplayability(
+		"rv", "abc", "", false, plan2.MakePlan2Type(&rt), false))
+	v, err := ses.GetUserDefinedVar("rv")
+	require.NoError(t, err)
+	require.Equal(t, int32(types.T_varchar), v.Type.Id)
+	require.Equal(t, int32(3), v.Type.Width)
+	require.Equal(t, "abc", v.Value)
+}
+
+// TestRuneStorageFingerprint: a table dump's fingerprint tells RuneX storage
+// from the CHAR it declares, and is unchanged for a table without RuneX.
+func TestRuneStorageFingerprint(t *testing.T) {
+	plain := &plan.TableDef{Cols: []*plan.ColDef{{Name: "c", Typ: plan.Type{Id: int32(types.T_char), Width: 2}}}}
+	require.Equal(t, "h", withRuneStorageFingerprint("h", plain))
+	runes := &plan.TableDef{Cols: []*plan.ColDef{{Name: "c", Typ: plan.Type{Id: int32(types.T_rune2), Width: 2}}}}
+	got := withRuneStorageFingerprint("h", runes)
+	require.NotEqual(t, "h", got)
+	require.Equal(t, got, withRuneStorageFingerprint("h", runes))
 }

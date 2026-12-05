@@ -16,6 +16,7 @@ package function
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,4 +192,47 @@ func TestRuneSerial(t *testing.T) {
 		})
 	}
 	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// TestTakesRuneAs: the comparisons compare RuneX, the native kernels take it
+// as it is, every other function as its string.
+func TestTakesRuneAs(t *testing.T) {
+	for name, want := range map[string]RuneUse{
+		"=": RuneCompared, "<=>": RuneCompared, "in": RuneCompared, "between": RuneCompared, "in_range": RuneCompared,
+		"max": RuneNative, "any_value": RuneNative, "count": RuneNative, "serial": RuneNative, "isnull": RuneNative,
+		"concat": RuneAsString, "left": RuneAsString, "approx_count_distinct": RuneAsString, "no_such_function": RuneAsString,
+	} {
+		require.Equal(t, want, TakesRuneAs(name), name)
+	}
+}
+
+// TestRuneSerialSizeBound: a RuneX component is bounded as the CHAR /
+// VARCHAR text it is packed as.
+func TestRuneSerialSizeBound(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	for x := 1; x <= types.MaxRuneLen; x++ {
+		for _, varchar := range []bool{false, true} {
+			rt, ok := types.NewRuneType(int32(x), varchar, types.CharsetUTF8)
+			require.True(t, ok)
+			got, ok := SerialEncodedTypeSizeBound(rt)
+			require.True(t, ok)
+			want, ok := SerialEncodedTypeSizeBound(rt.RuneStringType())
+			require.True(t, ok)
+			require.Equal(t, want, got)
+			require.True(t, SerialTypeSupported(rt.Oid))
+
+			vec := vector.NewVec(rt, proc.Mp())
+			val, err := types.ParseValue(rt, strings.Repeat("中", x), nil)
+			require.NoError(t, err)
+			require.NoError(t, vector.AppendAny(vec, val, false, proc.Mp()))
+			bound, err := SerialEncodedValueSizeBound(vec, 0)
+			require.NoError(t, err)
+			require.Equal(t, got, bound)
+			packer := types.NewPacker()
+			packer.EncodeRawRune(vec.GetRawBytesAt(0))
+			require.LessOrEqual(t, uint64(len(packer.Bytes())), bound)
+			packer.Close()
+			vec.Free(proc.Mp())
+		}
+	}
 }

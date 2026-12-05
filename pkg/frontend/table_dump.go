@@ -372,7 +372,30 @@ func tableSchemaHashWithOptions(
 	} else if tableDumpHasLegacyTextMetadata(def) {
 		normalizeTableDumpLegacyTextMetadata(def)
 	}
-	return tableSchemaFingerprint(def, format)
+	hash, err := tableSchemaFingerprint(def, format)
+	if err != nil {
+		return "", err
+	}
+	return withRuneStorageFingerprint(hash, def), nil
+}
+
+// withRuneStorageFingerprint adds to a schema hash which columns are stored
+// as RuneX. The fingerprints above see a RuneX column as the CHAR / VARCHAR
+// it declares, but the dumped objects hold its stored type, so a restore must
+// recreate exactly that storage. A table without RuneX columns keeps the hash
+// it always had.
+func withRuneStorageFingerprint(hash string, def *plan.TableDef) string {
+	var b strings.Builder
+	for _, col := range def.Cols {
+		if types.T(col.Typ.Id).IsRune() {
+			fmt.Fprintf(&b, "\x00%s:%d", col.Name, col.Typ.Id)
+		}
+	}
+	if b.Len() == 0 {
+		return hash
+	}
+	sum := sha256.Sum256([]byte(hash + "\x00rune-storage" + b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 func tableSchemaFingerprint(def *plan.TableDef, format tableDumpSchemaFormat) (string, error) {
@@ -2967,6 +2990,27 @@ func createTableDumpTarget(
 	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
 ) (string, error) {
 	ctx = sqlplan.WithTableDumpSchemaReplay(ctx, manifest.CheckOrdinals)
+	// The archive's objects are copied as they are, so the target stores
+	// every column as the source did. The CREATE TABLE text declares short
+	// CHAR / VARCHAR columns but not whether the source stored them as RuneX
+	// (the session's map_short_char_type when it was created): recreate the
+	// one the schema fingerprint proves.
+	for _, runes := range [2]bool{true, false} {
+		mode, ok, err := createTableDumpTargetWithStorage(
+			sqlplan.WithShortCharStorage(ctx, runes), ses, manifest, dbName, tableName, verifiedRelease)
+		if err != nil || ok {
+			return mode, err
+		}
+	}
+	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+}
+
+// createTableDumpTargetWithStorage is createTableDumpTarget for the short
+// CHAR / VARCHAR storage fixed in ctx. ok is false when no definition
+// matches the schema fingerprint.
+func createTableDumpTargetWithStorage(
+	ctx context.Context, ses *Session, manifest *tableDumpManifest, dbName, tableName string, verifiedRelease bool,
+) (string, bool, error) {
 	lower := parserLowerCaseTableNames(ses)
 	parent := ses.GetTxnCompileCtx()
 	proc := parent.GetProcess().NewViewBindingProcess(ctx)
@@ -2979,7 +3023,7 @@ func createTableDumpTarget(
 	proc.SetResolveVariableFunc(compiler.ResolveVariable)
 	for _, mode := range sqlplan.TableDumpParserModesForOrigin(manifest.CreateSQL) {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return "", false, err
 		}
 		node, err := mysql.ParseOneWithSQLMode(ctx, manifest.CreateSQL, lower, mode)
 		if err != nil {
@@ -2989,7 +3033,7 @@ func createTableDumpTarget(
 		valid := ok && sqlplan.IsTableDumpTargetDefinition(create)
 		node.Free()
 		if !valid {
-			return "", moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
+			return "", false, moerr.NewInvalidInput(ctx, "table dump requires a self-contained CREATE TABLE definition to create the target")
 		}
 		sql := tableDumpTargetSQL(manifest.CreateSQL, mode, dbName, tableName)
 		if sql == "" {
@@ -3024,24 +3068,27 @@ func createTableDumpTarget(
 			}
 		}
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if match.hash == "" && !verifiedRelease && manifest.Version == tableDumpFormatVersion && tableDumpHasBoundExpressions(def) {
 			recovered, _, recoverErr := sqlplan.RecoverTableDumpV1Bindings(&compiler, def)
 			if recoverErr == nil {
 				match.hash, err = tableDumpRecoveredBindingMainHash(ctx, recovered, manifest)
 				if err != nil {
-					return "", err
+					return "", false, err
 				}
 			}
 		}
 		if match.hash != "" {
 			exec := ses.GetShareTxnBackgroundExec(ctx, false)
 			defer exec.Close()
-			return mode, exec.ExecWithSQLMode(ctx, sql, mode)
+			if err := exec.ExecWithSQLMode(ctx, sql, mode); err != nil {
+				return "", false, err
+			}
+			return mode, true, nil
 		}
 	}
-	return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+	return "", false, nil
 }
 
 // A pre-reconciliation writer could use the visibility recorded on the index

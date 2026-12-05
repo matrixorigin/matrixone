@@ -1196,6 +1196,12 @@ func forceUnsignedDecimalAdmissionExpr(
 	admissionFuncName string,
 	columnName string,
 ) (*Expr, error) {
+	// the admission parses a RuneX source as the CHAR / VARCHAR it stands for
+	promoted, err := promoteRuneArguments(ctx, admissionFuncName, []*Expr{expr})
+	if err != nil {
+		return nil, err
+	}
+	expr = promoted[0]
 	t1 := makeTypeByPlan2Expr(expr)
 	t2 := makeTypeByPlan2Type(targetType)
 	nameType := types.T_varchar.ToType()

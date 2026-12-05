@@ -8757,6 +8757,9 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
+	if args, err = promoteRuneArguments(ctx, name, args); err != nil {
+		return nil, err
+	}
 	if newName, newArgs, folded, ok := rewriteRuneOverlongComparison(name, args); ok {
 		if folded != nil {
 			return folded, nil

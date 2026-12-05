@@ -210,7 +210,7 @@ select upper(c4), lower(c4), reverse(c4), substring(c4, 2), concat(c4, v2), lpad
 ➤ upper(c4)[12,4,0]  ¦  lower(c4)[12,4,0]  ¦  reverse(c4)[12,4,0]  ¦  substring(c4, 2)[12,4,0]  ¦  concat(c4, v2)[12,6,0]  ¦  lpad(c1, 3, *)[12,3,0]  ¦  replace(c4, b, B)[12,4,0]  𝄀
 ABCD  ¦  abcd  ¦  dcba  ¦  bcd  ¦  abcdxy  ¦  **a  ¦  aBcd
 select hex(c4), ascii(c1), instr(c4, 'c'), left(v4, 2), trim(v4) from r1 where id in (1, 2) order by id;
-➤ hex(c4)[12,32,0]  ¦  ascii(c1)[4,32,0]  ¦  instr(c4, c)[-5,64,0]  ¦  left(v4, 2)[12,4,0]  ¦  trim(v4)[12,4,0]  𝄀
+➤ hex(c4)[12,32,0]  ¦  ascii(c1)[4,32,0]  ¦  instr(c4, c)[-5,64,0]  ¦  left(v4, 2)[12,2,0]  ¦  trim(v4)[12,4,0]  𝄀
 61626364  ¦  97  ¦  3  ¦  wx  ¦  wxyz  𝄀
 E4B8ADE69687  ¦  228  ¦  0  ¦  😀   ¦  😀 b
 select cast(c4 as char(2)), cast(c4 as varchar(10)), cast(c4 as signed) from r1 where id = 3;
@@ -559,5 +559,149 @@ p1  ¦  one  𝄀
 p2  ¦  two  𝄀
 zz  ¦  zz  𝄀
 中  ¦  cjk
+set map_short_char_type = on;
+create table au(id int primary key, c char(3), v varchar(4), u char(2), dd date, nn char(2) not null default 'x');
+insert into au (id, c, v, u, dd) values (1, 'a', '1.25', '3x', '2020-01-01'), (2, 'b', '2', 'ab', '2020-01-02'), (3, 'c', '[1]', '7', '2020-01-03');
+create unique index au_c on au(c);
+select id from au where c = 'a' and c = 'a ';
+➤ id[4,32,0]  𝄀
+1
+select id from au where c = 'a' and c <> 'a ';
+➤ id[4,32,0]
+select id from au where c > 'a' and c < 'c';
+➤ id[4,32,0]  𝄀
+2
+select c + u, u & 1, left('abcdef', u), repeat('x', u) from au where id = 3;
+➤ c + u[12,5,0]  ¦  u & 1[-5,64,0]  ¦  left(abcdef, u)[12,6,0]  ¦  repeat(x, u)[-1,16383,0]  𝄀
+c7  ¦  1  ¦  abcdef  ¦  xxxxxxx
+select timestamp('2020-01-01', v) from au where id = 1;
+➤ timestamp(2020-01-01, v)[93,26,0]  𝄀
+2020-01-01 00:00:01.250000000
+select date_add(dd, interval u day) from au where id = 3;
+➤ date_add(dd, INTERVAL u day)[91,10,0]  𝄀
+2020-01-10
+select bit_and(u), approx_count_distinct(c) from au;
+➤ bit_and(u)[-5,64,0]  ¦  approx_count_distinct(c)[-5,64,0]  𝄀
+0  ¦  3
+select json_arrayagg(c), json_objectagg(c, u) from au;
+➤ json_arrayagg(c)[-1,2147483647,0]  ¦  json_objectagg(c, u)[-1,2147483647,0]  𝄀
+["a", "b", "c"]  ¦  {"a": "3x", "b": "ab", "c": "7"}
+select count(*) from au cross apply unnest(au.v, '$') x where au.id = 3;
+➤ count(*)[-5,64,0]  𝄀
+1
+select x.a from au, json_table(au.v, '$[*]' columns (a int path '$')) x where au.id = 3;
+➤ a[4,32,0]  𝄀
+1
+select id from au where cast('"a"' as json) < c;
+invalid argument operator <, bad value [JSON CHAR]
+create table aud(x decimal(10, 2) unsigned);
+insert into aud select u from au where id = 3;
+select x from aud;
+➤ x[3,10,2]  𝄀
+7.00
+insert ignore into au (id, c, u, dd, nn) values (4, 'd', 'dd', '2020-01-04', null);
+update ignore au set nn = null where id = 1;
+constraint violation: Column 'nn' cannot be null
+select id, concat('[', nn, ']') from au order by id;
+➤ id[4,32,0]  ¦  concat([, nn, ])[12,4,0]  𝄀
+1  ¦  [x]  𝄀
+2  ¦  [x]  𝄀
+3  ¦  [x]  𝄀
+4  ¦  []
+select c into @rv from au where id = 1;
+select @rv, concat(@rv, 'z');
+➤ @rv[1,3,0]  ¦  concat(@rv, z)[12,4,0]  𝄀
+a  ¦  az
+set @rw = (select v from au where id = 2);
+select @rw;
+➤ @rw[12,4,0]  𝄀
+2
+create table aw(id int primary key, c char(2), ts datetime);
+insert into aw values (1, 'ab', '2024-01-01 00:00:10'), (2, 'cd', '2024-01-01 00:01:20'), (3, null, '2024-01-01 00:03:30');
+select _wstart, max(c) from aw interval(ts, 1, minute) fill(prev);
+➤ _wstart[93,19,0]  ¦  max(c)[1,2,0]  𝄀
+2024-01-01 00:00:00  ¦  ab  𝄀
+2024-01-01 00:01:00  ¦  cd  𝄀
+2024-01-01 00:03:00  ¦  cd
+set map_short_char_type = off;
+create table au_off as select c, v from au;
+set map_short_char_type = on;
+create table au_on as select c, v from au;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('au_off', 'au_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+au_off  ¦  c  ¦  3C  𝄀
+au_off  ¦  v  ¦  3D  𝄀
+au_on  ¦  c  ¦  4F  𝄀
+au_on  ¦  v  ¦  50
+drop stage if exists rune_dump_stage;
+create stage rune_dump_stage url = 'file:///tmp/mo-rune-types-dump/';
+remove files from stage if exists 'stage://rune_dump_stage/on/*';
+remove files from stage if exists 'stage://rune_dump_stage/off/*';
+create table dump_on(id int primary key, c char(2), v varchar(3));
+insert into dump_on values (1, 'ab', 'xyz'), (2, 'c', '');
+select mo_ctl('dn', 'flush', 'rune_types.dump_on');
+➤ mo_ctl(dn, flush, rune_types.dump_on)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+dump table dump_on to 'stage://rune_dump_stage/on';
+set map_short_char_type = off;
+create table dump_off(id int primary key, c char(2), v varchar(3));
+insert into dump_off values (1, 'ab', 'xyz'), (2, 'c ', '');
+select mo_ctl('dn', 'flush', 'rune_types.dump_off');
+➤ mo_ctl(dn, flush, rune_types.dump_off)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+dump table dump_off to 'stage://rune_dump_stage/off';
+load table load_on from 'stage://rune_dump_stage/on';
+set map_short_char_type = on;
+load table load_off from 'stage://rune_dump_stage/off';
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('dump_on', 'dump_off', 'load_on', 'load_off') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+dump_off  ¦  id  ¦  16  𝄀
+dump_off  ¦  c  ¦  3C  𝄀
+dump_off  ¦  v  ¦  3D  𝄀
+dump_on  ¦  id  ¦  16  𝄀
+dump_on  ¦  c  ¦  4E  𝄀
+dump_on  ¦  v  ¦  4F  𝄀
+load_off  ¦  id  ¦  16  𝄀
+load_off  ¦  c  ¦  3C  𝄀
+load_off  ¦  v  ¦  3D  𝄀
+load_on  ¦  id  ¦  16  𝄀
+load_on  ¦  c  ¦  4E  𝄀
+load_on  ¦  v  ¦  4F
+select id, concat('[', c, ']'), concat('[', v, ']') from load_on order by id;
+➤ id[4,32,0]  ¦  concat([, c, ])[12,4,0]  ¦  concat([, v, ])[12,5,0]  𝄀
+1  ¦  [ab]  ¦  [xyz]  𝄀
+2  ¦  [c]  ¦  []
+select id, concat('[', c, ']'), concat('[', v, ']') from load_off order by id;
+➤ id[4,32,0]  ¦  concat([, c, ])[12,4,0]  ¦  concat([, v, ])[12,5,0]  𝄀
+1  ¦  [ab]  ¦  [xyz]  𝄀
+2  ¦  [c ]  ¦  []
+select count(*) from load_on where c = 'ab';
+➤ count(*)[-5,64,0]  𝄀
+1
+remove files from stage if exists 'stage://rune_dump_stage/on/*';
+remove files from stage if exists 'stage://rune_dump_stage/off/*';
+drop stage rune_dump_stage;
 set map_short_char_type = @@global.map_short_char_type;
 drop database rune_types;

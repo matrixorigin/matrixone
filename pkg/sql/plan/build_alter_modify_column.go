@@ -247,8 +247,10 @@ func checkChangeTypeCompatible(
 		return nil
 	}
 
-	oTy := types.T(origin.GetId())
-	nTy := types.T(to.GetId())
+	// a RuneX column changes type as the CHAR / VARCHAR it stands for: its
+	// cast goes through that string
+	oTy := makeTypeByPlan2Type(*origin).DeclaredType().Oid
+	nTy := makeTypeByPlan2Type(*to).DeclaredType().Oid
 	if nTy == types.T_json && !isSupportedDDLTargetJSONCast(oTy) {
 		return moerr.NewNotSupportedf(ctx,
 			"currently unsupport change from original type %v to %v ",

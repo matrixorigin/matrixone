@@ -123,6 +123,19 @@ func TestRuneCompareMatchesVarchar(t *testing.T) {
 		got := evalBool(t, proc, betweenImpl, runeVecs, n)
 		require.Equal(t, want, got, "%s between", rt.Oid)
 
+		// in_range with constant bounds, for every open / closed flag
+		strHigh, runeHigh := constOf(t, proc, strVecs[0], n), constOf(t, proc, runeVecs[0], n)
+		for flag := uint8(0); flag < 4; flag++ {
+			flagVec, err := vector.NewConstFixed(types.T_uint8.ToType(), flag, n, mp)
+			require.NoError(t, err)
+			want := evalBool(t, proc, inRangeImpl, []*vector.Vector{strVecs[2], strConst, strHigh, flagVec}, n)
+			got := evalBool(t, proc, inRangeImpl, []*vector.Vector{runeVecs[2], runeConst, runeHigh, flagVec}, n)
+			require.Equal(t, want, got, "%s in_range flag %d", rt.Oid, flag)
+			flagVec.Free(mp)
+		}
+		strHigh.Free(mp)
+		runeHigh.Free(mp)
+
 		// IN and NOT IN a list of the values of strVecs[2]
 		inRunes := map[types.T]func() (executeLogicOfOverload, executeLogicOfOverload){
 			types.T_rune1: func() (executeLogicOfOverload, executeLogicOfOverload) {

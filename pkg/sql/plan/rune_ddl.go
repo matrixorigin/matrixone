@@ -16,10 +16,12 @@ package plan
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -47,10 +49,29 @@ type runeRemapKey struct{}
 //   - not in system databases, whose tables internal code reads as strings;
 //   - only while MapShortCharTypeVariable is on in the session.
 func withRuneRemap(ctx CompilerContext, db string, external bool) context.Context {
-	if external || parsers.IsSystemDatabase(db) || !runeTypesEnabled(ctx) {
+	if external || parsers.IsSystemDatabase(db) {
+		return ctx.GetContext()
+	}
+	enabled, fixed := ctx.GetContext().Value(shortCharStorageKey{}).(bool)
+	if !fixed {
+		enabled = runeTypesEnabled(ctx)
+	}
+	if !enabled {
 		return ctx.GetContext()
 	}
 	return context.WithValue(ctx.GetContext(), runeRemapKey{}, true)
+}
+
+// shortCharStorageKey fixes whether a DDL statement stores short CHAR /
+// VARCHAR columns as RuneX; see WithShortCharStorage.
+type shortCharStorageKey struct{}
+
+// WithShortCharStorage returns ctx, in which DDL stores the CHAR(N) /
+// VARCHAR(N), N <= 4, columns it declares as RuneX when runes is true and as
+// declared otherwise, whatever MapShortCharTypeVariable says. A restore uses
+// it to recreate the storage types of the table it copies data into.
+func WithShortCharStorage(ctx context.Context, runes bool) context.Context {
+	return context.WithValue(ctx, shortCharStorageKey{}, runes)
 }
 
 // tableRuneRemap is withRuneRemap for a DDL statement that changes the
@@ -91,6 +112,13 @@ func columnStorageType(ctx context.Context, column *tree.ColumnTableDef, typ pla
 			return typ
 		}
 	}
+	return declaredStorageType(ctx, typ)
+}
+
+// declaredStorageType returns the type that stores a column declared as typ
+// in the DDL statement context ctx: RuneX when withRuneRemap marked ctx and
+// typ has one, typ otherwise.
+func declaredStorageType(ctx context.Context, typ plan.Type) plan.Type {
 	if marked, _ := ctx.Value(runeRemapKey{}).(bool); !marked || defines.IsInternalExecutor(ctx) {
 		return typ
 	}
@@ -99,6 +127,18 @@ func columnStorageType(ctx context.Context, column *tree.ColumnTableDef, typ pla
 		return typ
 	}
 	return withRuneStorage(typ, runeTyp.PlanType())
+}
+
+// ctasColumnStorageType returns the type that stores a CREATE TABLE ... AS
+// SELECT column whose query output has type typ. The column declares the
+// CHAR / VARCHAR the output stands for, whatever stores the source, and is
+// stored as such a declaration is in the statement context ctx.
+func ctasColumnStorageType(ctx context.Context, typ plan.Type) plan.Type {
+	if t := makeTypeByPlan2Type(typ); t.Oid.IsRune() {
+		str := t.RuneStringType()
+		typ.Id, typ.Width, typ.Scale = int32(str.Oid), str.Width, str.Scale
+	}
+	return declaredStorageType(ctx, typ)
 }
 
 // declaresRuneType reports whether planned is a RuneX type that stores
@@ -261,4 +301,59 @@ func castChangedColumnRefs(ctx context.Context, expr *Expr, changes map[int32]re
 		}
 	}
 	return nil
+}
+
+// promoteRuneArguments casts every RuneX argument of a function that does not
+// take RuneX natively (function.TakesRuneAs) to the CHAR / VARCHAR it
+// stands for. It runs before any function-specific binding, so the binding of
+// every other function sees the string type a CHAR(N) / VARCHAR(N) column
+// would have, and none of its special cases has to know RuneX.
+//
+// A comparison keeps RuneX only beside operands of a RuneX or string type (or
+// an untyped NULL): compared with a number, a temporal value or JSON, a RuneX
+// operand binds as its string, as a CHAR(N) column would.
+func promoteRuneArguments(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {
+	switch function.TakesRuneAs(name) {
+	case function.RuneNative:
+		return args, nil
+	case function.RuneCompared:
+		if !slices.ContainsFunc(args, notRuneComparable) {
+			return args, nil
+		}
+	}
+	var promoted []*Expr
+	for i, arg := range args {
+		if arg == nil || !types.T(arg.Typ.Id).IsRune() {
+			continue
+		}
+		if promoted == nil {
+			promoted = append([]*Expr(nil), args...)
+		}
+		str := makeTypeByPlan2Type(arg.Typ).RuneStringType()
+		target := makePlan2Type(&str)
+		target.NotNullable = arg.Typ.NotNullable
+		cast, err := appendCastBeforeExpr(ctx, arg, target)
+		if err != nil {
+			return nil, err
+		}
+		promoted[i] = cast
+	}
+	if promoted == nil {
+		return args, nil
+	}
+	return promoted, nil
+}
+
+// notRuneComparable reports an operand beside which a RuneX operand binds as
+// its string: one that is not RuneX, a string or an untyped NULL. An IN list
+// is judged by its items.
+func notRuneComparable(arg *Expr) bool {
+	if arg == nil {
+		return false
+	}
+	if list := arg.GetList(); list != nil {
+		return slices.ContainsFunc(list.List, notRuneComparable)
+	}
+	t := types.T(arg.Typ.Id)
+	return !t.IsRune() && !t.IsMySQLString() && t != types.T_any
 }

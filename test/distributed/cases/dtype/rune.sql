@@ -265,5 +265,80 @@ select id, c1, c4, g from oclone where id = 9;
 insert into nclone values ('zz', 'zz');
 select * from nclone order by k;
 
+-- A RuneX value is the CHAR / VARCHAR it stands for everywhere except in the
+-- native comparisons, IN, BETWEEN, MIN / MAX / ANY_VALUE, COUNT and the serial
+-- key builders: every other function, table function and integer argument
+-- binds it as that string. Each case below behaves as on a CHAR(10) column.
+set map_short_char_type = on;
+create table au(id int primary key, c char(3), v varchar(4), u char(2), dd date, nn char(2) not null default 'x');
+insert into au (id, c, v, u, dd) values (1, 'a', '1.25', '3x', '2020-01-01'), (2, 'b', '2', 'ab', '2020-01-02'), (3, 'c', '[1]', '7', '2020-01-03');
+create unique index au_c on au(c);
+-- PAD SPACE domain folding: 'a' = 'a ' for a CHAR
+select id from au where c = 'a' and c = 'a ';
+select id from au where c = 'a' and c <> 'a ';
+-- an exclusive range on a unique key builds in_range
+select id from au where c > 'a' and c < 'c';
+select c + u, u & 1, left('abcdef', u), repeat('x', u) from au where id = 3;
+select timestamp('2020-01-01', v) from au where id = 1;
+select date_add(dd, interval u day) from au where id = 3;
+select bit_and(u), approx_count_distinct(c) from au;
+select json_arrayagg(c), json_objectagg(c, u) from au;
+select count(*) from au cross apply unnest(au.v, '$') x where au.id = 3;
+select x.a from au, json_table(au.v, '$[*]' columns (a int path '$')) x where au.id = 3;
+select id from au where cast('"a"' as json) < c;
+create table aud(x decimal(10, 2) unsigned);
+insert into aud select u from au where id = 3;
+select x from aud;
+insert ignore into au (id, c, u, dd, nn) values (4, 'd', 'dd', '2020-01-04', null);
+update ignore au set nn = null where id = 1;
+select id, concat('[', nn, ']') from au order by id;
+select c into @rv from au where id = 1;
+select @rv, concat(@rv, 'z');
+set @rw = (select v from au where id = 2);
+select @rw;
+create table aw(id int primary key, c char(2), ts datetime);
+insert into aw values (1, 'ab', '2024-01-01 00:00:10'), (2, 'cd', '2024-01-01 00:01:20'), (3, null, '2024-01-01 00:03:30');
+select _wstart, max(c) from aw interval(ts, 1, minute) fill(prev);
+-- CREATE TABLE AS SELECT stores its columns as declared columns are stored
+set map_short_char_type = off;
+create table au_off as select c, v from au;
+set map_short_char_type = on;
+create table au_on as select c, v from au;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('au_off', 'au_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+
+-- LOAD TABLE copies a dump's objects, so the target stores each column as
+-- the dumped table did, whatever map_short_char_type says now
+drop stage if exists rune_dump_stage;
+create stage rune_dump_stage url = 'file:///tmp/mo-rune-types-dump/';
+remove files from stage if exists 'stage://rune_dump_stage/on/*';
+remove files from stage if exists 'stage://rune_dump_stage/off/*';
+create table dump_on(id int primary key, c char(2), v varchar(3));
+insert into dump_on values (1, 'ab', 'xyz'), (2, 'c', '');
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'rune_types.dump_on');
+dump table dump_on to 'stage://rune_dump_stage/on';
+set map_short_char_type = off;
+create table dump_off(id int primary key, c char(2), v varchar(3));
+insert into dump_off values (1, 'ab', 'xyz'), (2, 'c ', '');
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'rune_types.dump_off');
+dump table dump_off to 'stage://rune_dump_stage/off';
+load table load_on from 'stage://rune_dump_stage/on';
+set map_short_char_type = on;
+load table load_off from 'stage://rune_dump_stage/off';
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('dump_on', 'dump_off', 'load_on', 'load_off') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+select id, concat('[', c, ']'), concat('[', v, ']') from load_on order by id;
+select id, concat('[', c, ']'), concat('[', v, ']') from load_off order by id;
+select count(*) from load_on where c = 'ab';
+remove files from stage if exists 'stage://rune_dump_stage/on/*';
+remove files from stage if exists 'stage://rune_dump_stage/off/*';
+drop stage rune_dump_stage;
+
 set map_short_char_type = @@global.map_short_char_type;
 drop database rune_types;

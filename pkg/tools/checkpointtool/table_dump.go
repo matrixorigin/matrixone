@@ -3081,7 +3081,8 @@ func escapeSQLLoadString(s string, enclosed byte) string {
 }
 
 func shouldQuoteSQLLoadType(typ types.Type) bool {
-	switch typ.Oid {
+	// a RuneX value is the text of the CHAR / VARCHAR it stands for
+	switch typ.DeclaredType().Oid {
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_array_float32, types.T_array_float64,

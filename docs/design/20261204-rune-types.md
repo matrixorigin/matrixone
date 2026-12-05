@@ -208,6 +208,25 @@ read a table that uses them.
   - Apply the D6 rules in `comparisonTypeCastRule` and literal folding.
 - **Aggregates.** Native `min`, `max`, `count`, `any_value`, and `count(distinct)`
   (fixed key). Everything else, for example `group_concat`, promotes.
+- **One promotion rule at the binder entry (as built, after the switch audit).**
+  `function.TakesRuneAs(name)` classifies every function:
+  - `RuneNative`: `min`, `max`, `any_value`, `count`, the NULL tests and the
+    serial key builders take `RuneX` as it is.
+  - `RuneCompared`: the comparisons, `IN`, `BETWEEN` and `in_range` keep
+    `RuneX` only when every other operand is `RuneX`, a string or an untyped
+    NULL (an `IN` list is judged by its items). Beside a number, a temporal
+    value or JSON the `RuneX` operand binds as its string, as a CHAR column does.
+  - `RuneAsString`: every other function.
+  - `promoteRuneArguments` applies it first thing in
+    `bindFuncExprImplByPlanExpr`, and also to integer-argument sources, built-in
+    table-function arguments and the unsigned-DECIMAL admission. A `RuneX`
+    argument becomes `cast(x AS CHAR(N) / VARCHAR(N))` before any
+    function-specific binding runs, so no special case (numeric-prefix casts,
+    `+` on text, `INTERVAL`, TIMESTAMP FSP, `BIT_*` conversion, json ordering,
+    result-width bounds) has to know `RuneX`. Missing a native function only
+    costs speed, never correctness. The overload retry
+    (`checkRuneArgumentsAsStrings`) stays as the backstop for function nodes
+    the planner builds directly.
 - **Guard against the ENUM regression** (2026-12-03 experiment: Q1 +72%, because
   the planner grouped on a cast as well as on the column). The group and
   join keys must stay the bare `RuneX` column, with no cast to `varchar` inserted
@@ -471,6 +490,30 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
   receives a `RuneX` vector and switches on string ids is a potential miss.
   - Mitigation: the `rune` typeswitch family flags partial switches at build time,
     and the full BVT run with the remap on is the end-to-end net.
+  - **Audit (2026-12-05).** Every `case … T_char` (293 sites), every
+    `case … T_varchar` without `T_char` (35) and every `== T_char/T_varchar`
+    test (220) was classified as unreachable, handled, a clear error, or a risk.
+    Each risk was reproduced on a server and fixed at its root:
+    - binder sites that looked at the raw type (wrong PAD SPACE domain folding,
+      numeric-prefix and FSP rules, `BIT_*`, `INTERVAL`, `+` on text, unnest /
+      json_table / unsigned DECIMAL rejections, json aggregates): the promotion
+      rule above;
+    - `in_range` panicked on a unique `RuneX` key: overload arms;
+    - INSERT / UPDATE IGNORE of NULL into a NOT NULL `RuneX` column: the
+      all-zero value '' (runtime and plan mirror);
+    - user variables stored a `RuneX` type: normalized to `DeclaredType()`;
+    - CTAS copied `RuneX` regardless of the variable: CTAS columns are stored as
+      declared columns are;
+    - table-dump restore: the schema fingerprint now records which columns
+      are stored as `RuneX` (unchanged for tables without any), and LOAD TABLE
+      recreates exactly that storage by trying `RuneX` and declared storage
+      against it (`WithShortCharStorage`), whatever `map_short_char_type` says;
+    - lost pruning: `RuneX` constants fold to their raw bytes for zonemaps and
+      PK filters; serial size bounds use `DeclaredType()`;
+    - FILL(PREV), the LOAD duplicate check, ALTER MODIFY to JSON, set-operation
+      and VALUES CHAR domains, checkpointtool quoting.
+    - Kept as fail-closed (correct, slower): Sirius GPU offload, shuffle and
+      scan-cutoff decline `RuneX` keys.
 - **Persisted format.** New OIDs in the catalog are irreversible for the tables
   that use them. Upgrades are shutdown-only (D5), so no older binary reads
   them; `map_short_char_type = OFF` stops new RuneX columns.

@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/csv"
@@ -9004,6 +9005,11 @@ func getConstantBytes(vec *vector.Vector, transAll bool, row uint64) (ret []byte
 		ret = types.EncodeUuid(&val)
 
 	default:
+		if vec.GetType().Oid.IsRune() {
+			// a RuneX value is its fixed-width code points, as stored
+			ret = bytes.Clone(vec.GetRawBytesAt(int(row)))
+			return
+		}
 		can = false
 	}
 

@@ -1664,6 +1664,7 @@ func RefreshPreparedCTASInferredColumns(ctx context.Context, p, original *Plan, 
 
 func genAsSelectCols(
 	ctx CompilerContext,
+	storageCtx context.Context,
 	stmt *tree.Select,
 	isPrepareStmt bool,
 	explicitTargetColumns map[string]struct{},
@@ -1729,6 +1730,7 @@ func genAsSelectCols(
 		if g := query.IntegerPrecision; g != nil && i < len(g.Outputs) {
 			typ = integerSchemaType(typ, g, g.Outputs[i], false, integerValues)
 		}
+		typ = ctasColumnStorageType(storageCtx, typ)
 
 		// CTAS creates a new table from the query result.  A source column's
 		// AUTO_INCREMENT attribute is not part of that result schema and must
@@ -1749,6 +1751,14 @@ func genAsSelectCols(
 				if provenance.Source.Metadata.Default != nil {
 					defaultDef = DeepCopyDefault(provenance.Source.Metadata.Default)
 					defaultDef.NullAbility = nullAbility
+					if defaultDef.Expr != nil && defaultDef.OriginString != "" &&
+						provenance.Source.Metadata.Typ.Id != typ.Id &&
+						(types.T(typ.Id).IsRune() || types.T(provenance.Source.Metadata.Typ.Id).IsRune()) {
+						// the column is stored as another type than its source
+						// (CHAR vs RuneX): the bound default packs the source's
+						// type, so bind it again for this column
+						defaultDef.Expr = nil
+					}
 					if defaultDef.Expr == nil && defaultDef.OriginString != "" {
 						defaultDef, err = buildCTASDefaultFromOrigin(
 							ctx, typ, nullAbility, defaultDef.OriginString, "inherited default")
@@ -3184,8 +3194,9 @@ func buildCreateTable(
 				explicitTargetColumns[strings.ToLower(colDef.Name.ColName())] = struct{}{}
 			}
 		}
+		storageCtx := withRuneRemap(ctx, createTable.Database, createsExternalTable(stmt))
 		if asSelectCols, asSelectQuery, createTable.CtasExecutionProtocolVersion, err = genAsSelectCols(
-			ctx, stmt.AsSource, isPrepareStmt, explicitTargetColumns,
+			ctx, storageCtx, stmt.AsSource, isPrepareStmt, explicitTargetColumns,
 		); err != nil {
 			return nil, err
 		}
