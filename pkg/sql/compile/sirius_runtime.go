@@ -23,6 +23,7 @@ import (
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"go.uber.org/zap"
 )
 
 // SiriusRuntimeKey isolates native engine ownership between CN services.
@@ -132,6 +133,11 @@ func (c *Compile) tryCompileSiriusRead(ctx context.Context, queryPlan *planpb.Pl
 	return c.compileEmbeddedSiriusRead(ctx, queryPlan, runtime)
 }
 
+// reportSiriusPanicCleanupError is a variable so tests can observe reports.
+var reportSiriusPanicCleanupError = func(ctx context.Context, c *Compile, err error) {
+	c.proc.Error(ctx, "failed to clean up Sirius read after panic", zap.Error(err))
+}
+
 func (c *Compile) runSiriusRead(ctx context.Context) (err error) {
 	owner := c.siriusRead
 	if owner == nil {
@@ -139,7 +145,11 @@ func (c *Compile) runSiriusRead(ctx context.Context) (err error) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			_ = owner.finish(ctx, false)
+			// The panic owns the return path, so a cleanup failure here, such as
+			// an expired budget that sealed Sirius admission, must be reported.
+			if cleanupErr := owner.finish(ctx, false); cleanupErr != nil {
+				reportSiriusPanicCleanupError(ctx, c, cleanupErr)
+			}
 			panic(recovered)
 		}
 	}()

@@ -142,3 +142,47 @@ func TestSiriusReadOwnerCleanupTimeoutReturnsCause(t *testing.T) {
 	err := owner.finish(context.Background(), true)
 	require.Same(t, cleanupErr, err)
 }
+
+// A consumer panic owns the return path, so a cleanup that then exhausts its
+// budget must still be reported with the Sirius cause, and the panic preserved.
+func TestSiriusReadPanicReportsCleanupTimeout(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	var reported []error
+	prev := reportSiriusPanicCleanupError
+	reportSiriusPanicCleanupError = func(_ context.Context, _ *Compile, err error) { reported = append(reported, err) }
+	defer func() { reportSiriusPanicCleanupError = prev }()
+
+	consumerErr := errors.New("consumer failed")
+	input := batch.NewWithSize(0)
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(1)
+	c := &Compile{
+		proc: proc, counterSet: &perfcounter.CounterSet{},
+		fill: func(*batch.Batch, *perfcounter.CounterSet) error { panic(consumerErr) },
+		siriusRead: newSiriusReadOwner(&siriusExecutionStub{
+			run: func(_ context.Context, _ *mpool.MPool, counters *perfcounter.CounterSet, fill func(*batch.Batch, *perfcounter.CounterSet) error) error {
+				return fill(input, counters)
+			},
+			cleanup: func(ctx context.Context, succeeded bool) error {
+				require.False(t, succeeded)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}, &SiriusRuntime{CleanupTimeout: 20 * time.Millisecond}),
+	}
+	require.PanicsWithValue(t, consumerErr, func() { _ = c.runSiriusRead(context.Background()) })
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], context.DeadlineExceeded)
+	require.ErrorIs(t, reported[0], moerr.CauseSiriusExecutionCleanup)
+
+	// A clean cleanup after a panic reports nothing.
+	reported = nil
+	c.siriusRead = newSiriusReadOwner(&siriusExecutionStub{
+		run: func(_ context.Context, _ *mpool.MPool, counters *perfcounter.CounterSet, fill func(*batch.Batch, *perfcounter.CounterSet) error) error {
+			return fill(input, counters)
+		},
+		cleanup: func(context.Context, bool) error { return nil },
+	}, &SiriusRuntime{CleanupTimeout: time.Second})
+	require.PanicsWithValue(t, consumerErr, func() { _ = c.runSiriusRead(context.Background()) })
+	require.Empty(t, reported)
+}
