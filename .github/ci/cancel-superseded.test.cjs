@@ -322,6 +322,15 @@ function coverageHarness({ children, parentOverride = {}, tick, receipts = [], l
   return { rows, parent, child, calls, options, run: () => releaseCompletedCoverageWorkers(options) };
 }
 
+
+function addShortCoverageWorker(h, id) {
+  const run = h.child(id, 0, 'cs');
+  h.rows.set(id, { ...run, display_title: 'GROUP0', fixtureJobs: [{
+    name: run.display_title + ' / Run identity', run_id: id, run_attempt: 1,
+    status: 'completed', conclusion: 'skipped',
+  }] });
+}
+
 test('congested standby discovery paginates and only cancels the owned child', async () => {
   for (const n of [101, 1001]) {
     const h = coverageHarness({ children: [] });
@@ -631,6 +640,254 @@ test('repeated identity Retry-After stays within the shared recovery budget', as
   await assert.rejects(h.run(), /707:.*404/);
   assert.deepEqual(reads, [10000, 16000]);
   assert.deepEqual(h.calls, []);
+});
+
+test('last grace cooldown is honored without delaying other workers or acting on a stale parent', async () => {
+  for (const outcome of ['recover', 'still pending', 'parent changed']) {
+    let elapsed = 0;
+    const h = coverageHarness({ children: [], tick(_rows, parent, now) {
+      elapsed = now;
+      if (outcome === 'parent changed' && now === 140000) parent.status = 'in_progress';
+    } });
+    addShortCoverageWorker(h, 708);
+    h.rows.set(709, h.child(709, 1, 'idc'));
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    const reads = [];
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      reads.push(elapsed);
+      if (elapsed === 130000 || (outcome === 'still pending' && elapsed === 140000)) {
+        throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '10' } } });
+      }
+      return list(args);
+    };
+    if (outcome === 'still pending') await assert.rejects(h.run(), /708:.*Retry-After/);
+    else await h.run();
+    assert.deepEqual(reads.filter(time => time >= 130000), outcome === 'parent changed' ? [130000] : [130000, 140000]);
+    assert.deepEqual(h.calls, [['cancel', 708, 10000], ['cancel', 709, 10000], ['force', 709, 130000],
+      ...(outcome === 'recover' ? [['force', 708, 140000]] : [])]);
+  }
+});
+
+test('short global read throttles recover without repeating cancellation writes', async () => {
+  for (const phase of ['reservations', 'grants', 'run', 'jobs', 'grace', 'force']) {
+    let elapsed = 0, injected = false, finalReads = 0;
+    const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+    addShortCoverageWorker(h, 710);
+    const actions = h.options.github.rest.actions;
+    const method = phase === 'reservations' ? 'listWorkflowRuns' : phase === 'grants' ? 'listWorkflowRunArtifacts' :
+      phase === 'run' ? 'getWorkflowRun' : 'listJobsForWorkflowRunAttempt';
+    const original = actions[method], reads = [];
+    actions[method] = async args => {
+      const shouldInject = !injected && (phase === 'grace' ? elapsed === 20000 :
+        phase === 'force' ? elapsed === 130000 && ++finalReads === 2 : true);
+      if (shouldInject) {
+        injected = true;
+        reads.push(elapsed);
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+      }
+      if (injected) reads.push(elapsed);
+      return original(args);
+    };
+    await h.run();
+    assert.equal(injected, true, phase);
+    assert.equal(reads[1] - reads[0], 5000, phase);
+    assert.deepEqual(h.calls.filter(([op]) => op === 'cancel').map(([, id]) => id), [710], phase);
+    assert.deepEqual(h.calls.filter(([op]) => op === 'force').map(([, id]) => id), [710], phase);
+  }
+});
+
+test('a throttle recovery rechecks the parent and never retries an uncertain cancellation', async () => {
+  for (const phase of ['identity', 'force', 'post']) {
+    let elapsed = 0, injected = false, finalReads = 0;
+    const h = coverageHarness({ children: [], tick(_rows, parent, now) {
+      elapsed = now;
+      if (phase !== 'post' && now === (phase === 'force' ? 135000 : 15000)) parent.status = 'in_progress';
+    } });
+    addShortCoverageWorker(h, 711);
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      if (!injected && (phase === 'identity' ? elapsed === 10000 :
+        phase === 'force' && elapsed === 130000 && ++finalReads === 2)) {
+        injected = true;
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+      }
+      return list(args);
+    };
+    if (phase === 'post') actions.cancelWorkflowRun = async ({ run_id }) => {
+      h.calls.push(['cancel', run_id, elapsed]);
+      throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+    };
+    if (phase === 'post') await assert.rejects(h.run(), /rate limited/);
+    else await h.run();
+    assert.deepEqual(h.calls, phase === 'identity' ? [] : [['cancel', 711, 10000]], phase);
+  }
+});
+
+test('a depleted retry budget does not block another candidate whose cooldown fits', async () => {
+  let elapsed = 0, throttled = false, shortFailed = false;
+  const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+  for (const id of [715, 716, 717]) {
+    addShortCoverageWorker(h, id);
+  }
+  const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+  actions.listJobsForWorkflowRunAttempt = async args => {
+    if (args.run_id === 715) throw Object.assign(new Error('not indexed'), {
+      status: 404, response: { headers: { 'retry-after': '10' } },
+    });
+    if (args.run_id === 716 && !throttled) {
+      throttled = true;
+      throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+    }
+    if (args.run_id === 717 && !shortFailed) {
+      shortFailed = true;
+      throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '5' } } });
+    }
+    return list(args);
+  };
+  actions.cancelWorkflowRun = async ({ run_id }) => {
+    h.calls.push(['cancel', run_id, elapsed]);
+    h.rows.get(run_id).status = 'completed';
+  };
+  await assert.rejects(h.run(), /715:.*budget/);
+  assert.deepEqual(h.calls, [['cancel', 716, 15000], ['cancel', 717, 20000]]);
+});
+
+test('time spent on global cooldown also advances each worker cooldown', async () => {
+  for (const phase of ['lookup', 'grace']) {
+    let elapsed = 0, workerPending = false, throttled = false;
+    const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+    for (const id of [720, 721]) {
+      addShortCoverageWorker(h, id);
+    }
+    const at = phase === 'lookup' ? 10000 : 130000;
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    const reads = [];
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      reads.push([args.run_id, elapsed]);
+      if (args.run_id === 720 && !workerPending && elapsed === at) {
+        workerPending = true;
+        throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '10' } } });
+      }
+      if (args.run_id === 721 && !throttled && elapsed === at) {
+        throttled = true;
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+      }
+      return list(args);
+    };
+    if (phase === 'lookup') actions.cancelWorkflowRun = async ({ run_id }) => {
+      h.calls.push(['cancel', run_id, elapsed]);
+      h.rows.get(run_id).status = 'completed';
+    };
+    await h.run();
+    assert.deepEqual(reads.filter(([id, time]) => id === 720 && time >= at), [[720, at], [720, at + 10000]]);
+    assert.deepEqual(h.calls, phase === 'lookup' ? [['cancel', 721, 15000], ['cancel', 720, 20000]] :
+      [['cancel', 720, 10000], ['cancel', 721, 10000], ['force', 721, 135000], ['force', 720, 140000]]);
+  }
+});
+
+test('global read recovery shares its budget with final identity cooldown', async () => {
+  let elapsed = 0, injected = false;
+  const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+  addShortCoverageWorker(h, 712);
+  h.rows.set(713, h.child(713, 1, 'idc'));
+  const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+  const reads = [];
+  actions.listJobsForWorkflowRunAttempt = async args => {
+    reads.push(elapsed);
+    if (!injected) {
+      injected = true;
+      throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+    }
+    if (elapsed === 135000) {
+      throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '10' } } });
+    }
+    return list(args);
+  };
+  await assert.rejects(h.run(), /712:.*Retry-After.*budget/);
+  assert.deepEqual(reads.slice(-2), [125000, 135000]);
+  assert.deepEqual(h.calls, [['cancel', 712, 15000], ['cancel', 713, 15000], ['force', 713, 135000]]);
+});
+
+test('primary rate reset and Retry-After both constrain global read recovery', async () => {
+  for (const resetAfter of [6, 60]) {
+    let elapsed = 0, reads = 0;
+    const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+    h.rows.set(714, h.child(714, 0, 'cs'));
+    const actions = h.options.github.rest.actions, original = actions.listWorkflowRuns;
+    const realNow = Date.now;
+    Date.now = () => 1_000_000 + elapsed;
+    actions.listWorkflowRuns = async args => {
+      reads++;
+      if (reads === 1) throw Object.assign(new Error('rate limited'), {
+        status: 429, response: { headers: { 'retry-after': '5', 'x-ratelimit-remaining': '0',
+          'x-ratelimit-reset': String(1000 + resetAfter) } },
+      });
+      return original(args);
+    };
+    try {
+      if (resetAfter > 10) await assert.rejects(h.run(), /rate limited/);
+      else await h.run();
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(reads, resetAfter > 10 ? 1 : 4);
+    assert.deepEqual(h.calls.filter(([op]) => op === 'cancel'), resetAfter > 10 ? [] : [['cancel', 714, 16000]]);
+  }
+});
+
+test('persistent global throttling backs off without exhausting the API', async () => {
+  let elapsed = 0;
+  const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+  h.rows.set(722, h.child(722, 0, 'cs', { display_title: 'GROUP0' }));
+  const reads = [];
+  h.options.github.rest.actions.listJobsForWorkflowRunAttempt = async () => {
+    reads.push(elapsed);
+    throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '5' } } });
+  };
+  await assert.rejects(h.run(), /rate limited/);
+  assert.deepEqual(reads, [10000, 15000]);
+  assert.deepEqual(h.calls, []);
+});
+
+test('a cancellation conflict that exhausts quota waits before confirming the worker', async () => {
+  let elapsed = 0;
+  const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+  h.rows.set(723, h.child(723, 0, 'cs'));
+  const actions = h.options.github.rest.actions, get = actions.getWorkflowRun;
+  const reads = [], realNow = Date.now;
+  Date.now = () => 1_000_000 + elapsed;
+  actions.getWorkflowRun = async args => {
+    if (h.calls.length) {
+      reads.push(elapsed);
+      h.rows.get(723).status = 'completed';
+    }
+    return get(args);
+  };
+  actions.cancelWorkflowRun = async ({ run_id }) => {
+    h.calls.push(['cancel', run_id, elapsed]);
+    throw Object.assign(new Error('conflict'), { status: 409, response: { headers: {
+      'retry-after': '5', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1016',
+    } } });
+  };
+  try { await h.run(); } finally { Date.now = realNow; }
+  assert.deepEqual(reads, [16000, 26000]);
+  assert.deepEqual(h.calls, [['cancel', 723, 10000]]);
+});
+
+test('superseded and closed-run discovery recover from a bounded global throttle', async () => {
+  for (const h of [harness(), closedHarness()]) {
+    const actions = h.options.github.rest.actions, original = actions.listWorkflowRuns;
+    let reads = 0;
+    actions.listWorkflowRuns = async args => {
+      if (reads++ === 0) throw Object.assign(new Error('rate limited'), {
+        status: 429, response: { headers: { 'retry-after': '5' } },
+      });
+      return original(args);
+    };
+    await h.run();
+    assert.ok(reads > 1);
+    assert.deepEqual(h.calls, [['cancel', 100, 5000], ['force', 100, 125000]]);
+  }
 });
 
 test('temporarily missing or incomplete identity during grace does not fail a completed teardown', async () => {
