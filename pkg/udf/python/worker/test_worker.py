@@ -4547,63 +4547,51 @@ except Exception:
         self.assertEqual((2, 2, 2), state.sequences())
 
 
-    def test_action_during_construction_observes_initialized_state(self):
+    def test_activation_observes_initialized_state(self):
+        observed = []
+        original_activate = worker.RoutineFlightServer._activate_flight_server
+
+        def checked_activate(server, location):
+            action = flight.Action(
+                "GetPythonCapabilities",
+                json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
+            )
+            results = list(server.do_action(None, action))
+            observed.append(json.loads(bytes(results[0].body)))
+            original_activate(server, location)
+
+        with mock.patch.object(
+            worker.RoutineFlightServer, "_activate_flight_server", checked_activate
+        ):
+            server = worker.RoutineFlightServer("grpc://127.0.0.1:0")
+        try:
+            self.assertEqual(1, len(observed))
+            self.assertEqual(worker.PROTOCOL_VERSION, observed[0]["protocol_version"])
+            self.assertEqual(1, observed[0]["lease_epoch"])
+        finally:
+            server.shutdown()
+
+    def test_real_flight_action_after_construction(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         location = f"grpc://127.0.0.1:{port}"
-        real_event = worker.threading.Event
-        event_creation_started = real_event()
-        outcome = []
-
-        def delayed_event():
-            event_creation_started.set()
-            time.sleep(1)
-            return real_event()
-
-        def call_action():
-            event_creation_started.wait()
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                try:
-                    client = flight.FlightClient(location)
-                    action = flight.Action(
-                        "GetPythonCapabilities",
-                        json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
-                    )
-                    results = list(client.do_action(action))
-                    outcome.append(("ok", len(results)))
-                    return
-                except Exception as exc:
-                    text = str(exc)
-                    if "_shutdown_event" in text:
-                        outcome.append(("error", text))
-                        return
-                    time.sleep(0.05)
-            outcome.append(("error", "client did not complete before deadline"))
-
-        client_thread = threading.Thread(target=call_action, daemon=True)
-        server = None
-        serve_thread = None
+        server = worker.RoutineFlightServer(location)
+        serve_thread = threading.Thread(target=server.serve, daemon=True)
+        serve_thread.start()
         try:
-            worker.threading.Event = delayed_event
-            client_thread.start()
-            try:
-                server = worker.RoutineFlightServer(location)
-            finally:
-                worker.threading.Event = real_event
-            serve_thread = threading.Thread(target=server.serve, daemon=True)
-            serve_thread.start()
-            client_thread.join(6)
-            self.assertFalse(client_thread.is_alive(), "capability action did not finish")
-            self.assertTrue(outcome)
-            self.assertEqual("ok", outcome[0][0], outcome[0][1])
+            client = flight.FlightClient(location)
+            action = flight.Action(
+                "GetPythonCapabilities",
+                json.dumps({"protocol_version": worker.PROTOCOL_VERSION}).encode(),
+            )
+            results = list(client.do_action(action))
+            self.assertEqual(1, len(results))
+            response = json.loads(bytes(results[0].body))
+            self.assertEqual(worker.PROTOCOL_VERSION, response["protocol_version"])
         finally:
-            worker.threading.Event = real_event
-            if server is not None:
-                server.shutdown()
-            if serve_thread is not None:
-                serve_thread.join(5)
+            server.shutdown()
+            serve_thread.join(5)
 
 
 if __name__ == "__main__":

@@ -3292,6 +3292,9 @@ class RoutineFlightServer(_FlightServerBase):
         self._shutdown_event = threading.Event()
         # The Flight base constructor can accept RPCs before serve() blocks.
         # Activate it only after every subclass field used by an action exists.
+        self._activate_flight_server(location)
+
+    def _activate_flight_server(self, location):
         super().__init__(location)
 
     @staticmethod
