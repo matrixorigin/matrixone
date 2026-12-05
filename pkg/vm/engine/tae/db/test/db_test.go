@@ -15469,11 +15469,17 @@ func Test_RWDB3(t *testing.T) {
 		}
 	}()
 
-	// maxLSN := wTae.DB.Wal.GetLSNWatermark()
+	// Keep replay polling concurrent with the writer, but never turn an expired
+	// poll into an early final-value assertion. Cleanup always joins the writer.
+	defer func() {
+		wg.Wait()
+		rTae1.Close()
+		rTae2.Close()
+	}()
 
 	checkName := func(tae *testutil.TestEngine) {
-		testutils.WaitExpect(
-			4000,
+		require.Eventually(
+			t,
 			func() bool {
 				txn, err := tae.StartTxn(nil)
 				assert.NoError(t, err)
@@ -15521,6 +15527,8 @@ func Test_RWDB3(t *testing.T) {
 				assert.NoError(t, txn.Commit(ctx))
 				return currentVal == 99
 			},
+			4*time.Second,
+			10*time.Millisecond,
 		)
 
 		tae.BindSchema(schema)
@@ -15537,10 +15545,6 @@ func Test_RWDB3(t *testing.T) {
 
 	checkName(rTae1)
 	checkName(rTae2)
-	wg.Wait()
-
-	rTae1.Close()
-	rTae2.Close()
 }
 
 func Test_RWDB4(t *testing.T) {

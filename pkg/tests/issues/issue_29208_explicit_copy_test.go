@@ -53,22 +53,28 @@ func testIssue29208ConcurrentTenantCopy(t *testing.T, cluster embed.Cluster, own
 	require.NoError(t, err)
 	sys := openIssue277xxDB(t, cn0.GetServiceConfig().CN.Frontend.Port)
 	t.Cleanup(func() { sys.Close() })
-	first := issue29208Tenant(t, ctx, sys, cn0, cn0, "issue29208_copy_first")
-	second := issue29208Tenant(t, ctx, sys, cn0, cn1, "issue29208_copy_second")
+
+	// A failed cleanup in one subtest must not make the next subtest fail at
+	// CREATE ACCOUNT or CREATE SNAPSHOT before it reaches its actual assertions.
+	prefix := "issue29208_" + owner + "_"
+	snapshotA := prefix + "snapshot_a"
+	snapshotB := prefix + "snapshot_b"
+	first := issue29208Tenant(t, ctx, sys, cn0, cn0, prefix+"copy_first")
+	second := issue29208Tenant(t, ctx, sys, cn0, cn1, prefix+"copy_second")
 	var snapTS int64
 	switch owner {
 	case "cluster":
-		for _, snapshot := range []string{"issue29208_snapshot_a", "issue29208_snapshot_b"} {
+		for _, snapshot := range []string{snapshotA, snapshotB} {
 			execSQLRequire(t, ctx, sys, "create snapshot "+snapshot+" for cluster")
 			t.Cleanup(func() { issue29208Cleanup(t, sys, "drop snapshot "+snapshot) })
 		}
 		require.NoError(t, sys.QueryRowContext(ctx,
-			"select ts from mo_catalog.mo_snapshots where sname='issue29208_snapshot_b'").Scan(&snapTS))
+			"select ts from mo_catalog.mo_snapshots where sname=?", snapshotB).Scan(&snapTS))
 	case "account":
-		execSQLRequire(t, ctx, second, "create snapshot issue29208_snapshot_b for account")
-		t.Cleanup(func() { issue29208Cleanup(t, second, "drop snapshot issue29208_snapshot_b") })
+		execSQLRequire(t, ctx, second, "create snapshot "+snapshotB+" for account")
+		t.Cleanup(func() { issue29208Cleanup(t, second, "drop snapshot "+snapshotB) })
 		require.NoError(t, second.QueryRowContext(ctx,
-			"select ts from mo_catalog.mo_snapshots where sname='issue29208_snapshot_b'").Scan(&snapTS))
+			"select ts from mo_catalog.mo_snapshots where sname=?", snapshotB).Scan(&snapTS))
 	}
 	issue29208Visible(t, cn0, cn1)
 	issue29208Visible(t, cn1, cn0)

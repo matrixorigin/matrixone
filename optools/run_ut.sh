@@ -2377,7 +2377,14 @@ function run_prebuilt_race_commands(){
     fi
     previous_term_trap=$(trap -p TERM)
     function stop_prebuilt_race_commands(){
-        local expired_file
+        local expired_file index
+        # Preserve started reports before any drain failure can terminate the
+        # shell. Hard links remain valid while stopped writers finish closing.
+        for index in ${!test_pids[@]}; do
+            if [[ "${test_pids[index]:-0}" != 0 ]]; then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}"
+            fi
+        done
         # Failed ownership is terminal: keep TERM ignored until the parent
         # receives 125, rather than restoring a trap that can replace it.
         trap '' TERM
@@ -2400,6 +2407,41 @@ function run_prebuilt_race_commands(){
         (( term_pending != 0 )) ||
             batched_race_cancel_requested ||
             [[ -n "${UT_HELPER_COMPLETION:-}" && -e "${UT_HELPER_COMPLETION:-}.cancel" ]]
+    }
+    function retain_prebuilt_race_failure(){
+        local source=$1 index=$2 destination target report_name=${report##*/}
+        [[ -f "${source}" ]] || return 0
+        if [[ -z "${UT_DIAGNOSTIC_DIR:-}" ]]; then
+            logger "ERR" "full failed batch report remains at ${source}" >&2
+            return 0
+        fi
+        destination="${UT_DIAGNOSTIC_DIR}/failed-prebuilt-${G_TS}"
+        target="${destination}/batch-$(printf '%02d' "${index}").jsonl"
+        mkdir -p "${destination}" || {
+            logger "ERR" "cannot create failed batch diagnostic directory; original remains at ${source}" >&2
+            return 0
+        }
+        if [[ -e "${target}" && ! "${source}" -ef "${target}" ]]; then
+            target=$(mktemp "${destination}/${report_name}-batch-$(printf '%02d' "${index}").jsonl.XXXXXX") || {
+                logger "ERR" "cannot allocate a unique failed batch report name; original remains at ${source}" >&2
+                return 0
+            }
+            rm -f "${target}" || {
+                logger "ERR" "cannot prepare unique failed batch report ${target}; original remains at ${source}" >&2
+                return 0
+            }
+        fi
+        if [[ ! -e "${target}" ]]; then
+            if ! ln "${source}" "${target}" 2>/dev/null; then
+                if ! cp "${source}" "${target}"; then
+                    logger "ERR" "cannot retain full failed batch report; original remains at ${source}" >&2
+                    return 0
+                fi
+            fi
+        fi
+        printf 'package=%s batch=%s source=%s\n' \
+            "${race_packages[index]}" "${index}" "${source}" >> "${destination}/origin.txt"
+        logger "ERR" "full failed batch report retained: ${target} (source ${source})" >&2
     }
     # Keep one sticky TERM latch for the entire admission/drain lifetime.
     # Swapping traps around each $! publication creates a signal handoff
@@ -2458,6 +2500,7 @@ function run_prebuilt_race_commands(){
                     break
                 fi
                 status=1
+                retain_prebuilt_race_failure "${reports[index]}" "${index}"
                 scheduled=${#race_packages[@]}
                 break
             fi
@@ -2548,6 +2591,7 @@ function run_prebuilt_race_commands(){
             fi
             rm -f "${expired[index]}"
             if (( child_status != 0 )); then
+                retain_prebuilt_race_failure "${reports[index]}" "${index}"
                 status=1
                 logger "ERR" "prebuilt ${stage} package ${race_packages[index]} failed with status ${child_status}" >&2
             fi
