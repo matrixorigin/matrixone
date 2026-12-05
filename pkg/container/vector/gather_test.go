@@ -168,6 +168,33 @@ func TestUnionRowsEmptyAndPoolMismatch(t *testing.T) {
 // building the same rows with UnionOne: for every width, NULL rate, and
 // lists that repeat, drop or add rows. PermuteWithScratch agrees whenever the
 // row count is kept.
+func TestPooledPermutationScratch(t *testing.T) {
+	base := mpool.MustNewZero()
+	var live, grants int
+	mp, err := base.WithAdmission(func(n uint64) (func(), error) {
+		live += int(n)
+		grants++
+		return func() { live -= int(n) }, nil
+	})
+	require.NoError(t, err)
+	v := NewVec(types.T_int32.ToType(), mp)
+	defer func() { v.Free(mp); require.Zero(t, live) }()
+	require.NoError(t, AppendFixedList(v, []int32{1, 2, 3}, nil, mp))
+	before := live
+	var scratch PermutationScratch
+	defer scratch.Free()
+	for i := 0; i < 2; i++ {
+		previous := grants
+		require.NoError(t, scratch.Permute(v, []int64{2, 0, 1}, mp))
+		if i == 1 {
+			require.Equal(t, previous, grants)
+		}
+	}
+	require.Equal(t, []int32{2, 3, 1}, MustFixedColWithTypeCheck[int32](v))
+	scratch.Free()
+	require.Equal(t, before, live)
+}
+
 func TestPermuteMatchesUnionOne(t *testing.T) {
 	mp := mpool.MustNewZero()
 	rng := rand.New(rand.NewSource(10))
