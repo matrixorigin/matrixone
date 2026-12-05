@@ -1627,22 +1627,39 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				_, inheritedEnum := stmt.InheritedEnums[sqlcompat.ToLower(colName)]
 				var invalidEnumLiteral bool
 				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inheritedEnum, &invalidEnumLiteral)
-				if err != nil && invalidEnumLiteral && (stmt.IfNotExists || isPrepareStmt) {
-					// CREATE IF NOT EXISTS may be a no-op, and a prepared CREATE
-					// decides whether to create the table on each execution. The
-					// execution gate rejects this default before creating the table,
-					// so use an inert placeholder instead of binding it a second time.
-					if createTable.InvalidEnumDefaultColumn == "" {
-						createTable.InvalidEnumDefaultColumn = colNameOrigin
+				if err != nil && invalidEnumLiteral {
+					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidEnumDefaultColumn != ""
+					if !deferDefault {
+						// Earlier duplicate domains must be diagnosed before this
+						// default, using the executing session's mode and diagnostics.
+						for _, previous := range allColDefs[:genColIdx] {
+							scanErr := WalkEnumDuplicates(previous.Typ, ctx.GetProcess().GetQueryContextError, func(string) (bool, error) {
+								deferDefault = true
+								return true, nil
+							})
+							if scanErr != nil {
+								return scanErr
+							}
+							if deferDefault {
+								break
+							}
+						}
 					}
-					placeholder := makePlan2NullConstExprWithType()
-					placeholder.Typ = colType
-					defaultValue = &plan.Default{
-						NullAbility:  getColumnNullAbility(def),
-						Expr:         placeholder,
-						OriginString: "NULL",
+					if deferDefault {
+						// The execution gate handles existence and ordered diagnostics.
+						// The placeholder is never persisted when creation proceeds.
+						if createTable.InvalidEnumDefaultColumn == "" {
+							createTable.InvalidEnumDefaultColumn = colNameOrigin
+						}
+						placeholder := makePlan2NullConstExprWithType()
+						placeholder.Typ = colType
+						defaultValue = &plan.Default{
+							NullAbility:  getColumnNullAbility(def),
+							Expr:         placeholder,
+							OriginString: "NULL",
+						}
+						err = nil
 					}
-					err = nil
 				}
 				if err != nil {
 					return err

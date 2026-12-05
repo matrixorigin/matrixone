@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 func (c *Compile) validateCreateEnumDomains(qry *plan.CreateTable, stmt *tree.CreateTable) error {
@@ -92,58 +93,25 @@ func (c *Compile) validateEnumDomains(columns []*plan.ColDef) error {
 		if column.Hidden || column.Typ.Id != int32(types.T_enum) || column.Typ.EnumCollation == types.EnumCollationLegacy {
 			continue
 		}
-		if err := c.proc.GetQueryContextError(); err != nil {
-			return err
-		}
-		members, err := types.DecodeEnumMembers(column.Typ.Enumvalues, column.Typ.EnumEncoding)
-		if err != nil {
-			return err
-		}
-		if err = c.proc.GetQueryContextError(); err != nil {
-			return err
-		}
-		if len(members) < 2 {
-			continue
-		}
-		keys := make([]string, len(members))
-		last := make(map[string]int, len(members))
-		for i, member := range members {
-			if i&255 == 0 {
-				if err = c.proc.GetQueryContextError(); err != nil {
-					return err
-				}
-			}
-			key, err := types.EnumMemberKey(column.Typ.EnumCollation, member)
-			if err != nil {
-				return err
-			}
-			keys[i], last[key] = key, i
-		}
-		for i, member := range members {
-			if i&255 == 0 {
-				if err = c.proc.GetQueryContextError(); err != nil {
-					return err
-				}
-			}
-			if last[keys[i]] == i {
-				continue
-			}
+		err := plan2.WalkEnumDuplicates(column.Typ, c.proc.GetQueryContextError, func(member string) (bool, error) {
 			if !modeChecked {
-				err, strict = StrictSqlMode(c.proc)
-				if err != nil {
-					return err
+				modeErr, isStrict := StrictSqlMode(c.proc)
+				if modeErr != nil {
+					return false, modeErr
 				}
+				strict = isStrict
 				modeChecked = true
 			}
 			name := column.GetOriginCaseName()
 			if strict {
-				return moerr.NewDuplicatedValueInType(c.proc.Ctx, name, member, "ENUM")
+				return false, moerr.NewDuplicatedValueInType(c.proc.Ctx, name, member, "ENUM")
 			}
 			c.addNote(moerr.ER_DUPLICATED_VALUE_IN_TYPE, func() string {
 				return moerr.FormatDuplicatedValueInType(name, member, "ENUM")
 			})
-		}
-		if err = c.proc.GetQueryContextError(); err != nil {
+			return false, nil
+		})
+		if err != nil {
 			return err
 		}
 	}

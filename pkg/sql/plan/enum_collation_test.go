@@ -19,6 +19,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -89,6 +90,7 @@ func TestEnumAssignmentDomainIncludesCollation(t *testing.T) {
 }
 
 func TestCreateTableEnumSelectBoundarySurvivesPlanCopy(t *testing.T) {
+	require.NotEmpty(t, proto.FileDescriptor("plan.proto"))
 	ddl := &planpb.DataDefinition{
 		Definition: &planpb.DataDefinition_CreateTable{CreateTable: &planpb.CreateTable{
 			TableDef:                 &planpb.TableDef{},

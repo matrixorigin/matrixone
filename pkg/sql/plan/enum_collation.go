@@ -147,6 +147,58 @@ func makeEnumType(ctx context.Context, members []string, identity uint32) (plan.
 	}, nil
 }
 
+// WalkEnumDuplicates visits all but the last member of each equal-key group
+// in declaration order. A visitor may stop early after finding a duplicate.
+func WalkEnumDuplicates(typ plan.Type, check func() error, visit func(string) (bool, error)) error {
+	if typ.Id != int32(types.T_enum) || typ.EnumCollation == types.EnumCollationLegacy {
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.EnumEncoding)
+	if err != nil {
+		return err
+	}
+	if err = check(); err != nil {
+		return err
+	}
+	if len(members) < 2 {
+		return nil
+	}
+	keys := make([]string, len(members))
+	last := make(map[string]int, len(members))
+	for i, member := range members {
+		if i&255 == 0 {
+			if err = check(); err != nil {
+				return err
+			}
+		}
+		key, err := types.EnumMemberKey(typ.EnumCollation, member)
+		if err != nil {
+			return err
+		}
+		keys[i], last[key] = key, i
+	}
+	for i, member := range members {
+		if i&255 == 0 {
+			if err = check(); err != nil {
+				return err
+			}
+		}
+		if last[keys[i]] != i {
+			stop, err := visit(member)
+			if err != nil {
+				return err
+			}
+			if stop {
+				return nil
+			}
+		}
+	}
+	return check()
+}
+
 // An explicit column COLLATE overrides the default in its CREATE statement.
 func resolveEnumColumnCollation(ctx context.Context, attrs []tree.ColumnAttribute, fallback enumDDLDefault) (uint32, error) {
 	var collation string

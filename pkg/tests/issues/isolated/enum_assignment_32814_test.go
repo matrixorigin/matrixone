@@ -312,6 +312,95 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "alter table dup_partition drop partition p2")
 		require.Len(t, warnings(t), 1)
 	})
+	t.Run("duplicate enum and invalid default diagnostics", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		for _, tc := range []struct {
+			name, mode, columns string
+			code                uint16
+			want                []string
+		}{
+			{"strict preceding", "STRICT_TRANS_TABLES", "a enum('x','x'), b enum('y') default 'missing'", 1291,
+				[]string{"Error 1291 Column 'a' has duplicated value 'x' in ENUM"}},
+			{"nonstrict preceding", "", "a enum('x','x'), b enum('y') default 'missing'", 1067,
+				[]string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}},
+			{"nonstrict following", "", "b enum('y') default 'missing', a enum('x','x')", 1067,
+				[]string{"Error 1067 Invalid default value for 'b'"}},
+			{"same column", "", "e enum('x','x') default 'missing'", 1067,
+				[]string{"Error 1067 Invalid default value for 'e'"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "set sql_mode='"+tc.mode+"'")
+				ddl := "create table if not exists enum_diag_missing (" + tc.columns + ")"
+				_, err := conn.ExecContext(ctx, ddl)
+				var mysqlErr *mysql.MySQLError
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+
+				plainDDL := strings.Replace(ddl, " if not exists", "", 1)
+				_, err = conn.ExecContext(ctx, plainDDL)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+
+				prepared, err := conn.PrepareContext(ctx, plainDDL)
+				require.NoError(t, err)
+				defer prepared.Close()
+				_, err = prepared.ExecContext(ctx)
+				require.ErrorAs(t, err, &mysqlErr)
+				require.Equal(t, tc.code, mysqlErr.Number)
+				require.Equal(t, tc.want, warnings(t))
+			})
+		}
+		var count int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='enum_diag_missing'").Scan(&count))
+		require.Zero(t, count)
+		exec(t, "create table enum_diag_existing (id int)")
+		exec(t, "create table if not exists enum_diag_existing (a enum('x','x'), b enum('y') default 'missing')")
+		require.Equal(t, []string{"Note 1050 Table 'enum_diag_existing' already exists"}, warnings(t))
+		exec(t, "set sql_mode=''")
+		_, err := conn.ExecContext(ctx, "create table enum_diag_ctas (a enum('x','x'), b enum('y') default 'missing') select 'y' as b, 'x' as a")
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		require.Equal(t, []string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}, warnings(t))
+		_, err = conn.ExecContext(ctx, "create table enum_diag_null (a enum('x','x'), b enum('y') not null default null)")
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		require.Equal(t, []string{"Error 1067 Invalid default value for 'b'"}, warnings(t))
+	})
+	t.Run("duplicate enum numeric default", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "set sql_mode=''")
+		exec(t, "create table dup_default (e enum('a','a','2') default 2)")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default values ()")
+		var ordinal int
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from dup_default").Scan(&ordinal))
+		require.Equal(t, 2, ordinal)
+
+		exec(t, "create table dup_default_like like dup_default")
+		require.Len(t, warnings(t), 1)
+		exec(t, "alter table dup_default_like algorithm=copy, add column n int")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default_like(e) values (default)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select e+0 from dup_default_like").Scan(&ordinal))
+		require.Equal(t, 2, ordinal)
+
+		exec(t, "create table dup_default_ctas (e enum('a','a','2') default 2) select 1 as id")
+		require.Len(t, warnings(t), 1)
+		exec(t, "insert into dup_default_ctas(id) values (2)")
+		rows, err := conn.QueryContext(ctx, "select e+0 from dup_default_ctas order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		for range 2 {
+			require.True(t, rows.Next())
+			require.NoError(t, rows.Scan(&ordinal))
+			require.Equal(t, 2, ordinal)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	})
 	t.Run("procedure enum diagnostics", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES', sql_notes=1, max_error_count=1024")
 		assertError := func(err error, code uint16) {
