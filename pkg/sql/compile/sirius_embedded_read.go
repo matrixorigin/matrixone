@@ -206,13 +206,17 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	if !perWorker && !c.IsSingleScope(scopes) {
 		root = c.newMergeScope(scopes)
 	}
+	// Publishers wait for native credit under the pipeline context: a failed
+	// scan worker cancels it, which must release a sibling blocked in Acquire
+	// before the parallel scope can join its workers.
+	pipelineCtx := proc.Ctx
 	publish := func(bat *batch.Batch) error {
-		return publishSiriusBatch(ctx, input, bat, s.columns, s.stringOffsets)
+		return publishSiriusBatch(pipelineCtx, input, bat, s.columns, s.stringOffsets)
 	}
 	var coalescer *siriusCoalescer
 	if s.stringOffsets {
-		coalescer = newSiriusCoalescer(dop, s.columns)
-		publish = func(bat *batch.Batch) error { return coalescer.add(ctx, input, bat) }
+		coalescer = newSiriusCoalescer(proc.Mp(), dop, s.columns)
+		publish = func(bat *batch.Batch) error { return coalescer.add(pipelineCtx, input, bat) }
 	}
 	root.setRootOperator(output.NewArgument().WithBlock(false).WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
 		return publish(bat)
@@ -231,6 +235,9 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	defer func() {
 		err = joinAllocationLifecycleErrors(err, c.finishAllocationAccountAttempt())
 	}()
+	if coalescer != nil {
+		defer coalescer.free() // before the attempt above is sealed
+	}
 	if err = c.run(root); err != nil || coalescer == nil {
 		return err
 	}

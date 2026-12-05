@@ -480,6 +480,75 @@ func TestEmbeddedSiriusReaderPreservesParallelScanAndCleanup(t *testing.T) {
 	}
 }
 
+// siriusFailingReader fails its first read once release is closed.
+type siriusFailingReader struct {
+	readutil.EmptyReader
+	release <-chan struct{}
+	err     error
+	closes  atomic.Int32
+}
+
+func (r *siriusFailingReader) Read(ctx context.Context, _ []string, _ *planpb.Expr, _ *mpool.MPool, _ *batch.Batch) (bool, error) {
+	select {
+	case <-r.release:
+		return false, r.err
+	case <-ctx.Done():
+		return false, context.Cause(ctx)
+	}
+}
+func (r *siriusFailingReader) Close() error { r.closes.Add(1); return nil }
+
+func TestEmbeddedSiriusReaderSiblingFailureReleasesBlockedPublisher(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctrl := gomock.NewController(t)
+	tx := mock_frontend.NewMockTxnOperator(ctrl)
+	tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+
+	proc.Base.TxnOperator = tx
+	intType, strType := planpb.Type{Id: int32(types.T_int64)}, planpb.Type{Id: int32(types.T_varchar)}
+	definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "n", Typ: intType}, {Name: "s", Typ: strType}}}
+	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
+		Stats:       &planpb.Stats{Outcnt: 6, BlockNum: 16},
+		ProjectList: []*planpb.Expr{plan2.GetColExpr(intType, 0, 0), plan2.GetColExpr(strType, 0, 1)},
+	}
+	// One worker's first batch reaches the coalescing target and waits for
+	// native credit that never comes; then the other worker's reader fails.
+	blocked := make(chan struct{})
+	boom := errors.New("sibling scan failed")
+	publisher := &siriusCountingReader{wide: siriusCoalesceTarget / 3}
+	failing := &siriusFailingReader{release: blocked, err: boom}
+	relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition,
+		readers: []engine.Reader{publisher, failing}}
+	eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+	spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: 2, txnOffset: 3, node: node,
+		columns: []SiriusReadColumn{{Type: intType}, {Type: strType}}, stringOffsets: true}
+	var once sync.Once
+	recorder := &siriusBatchRecorder{onAcquire: func(ctx context.Context) error {
+		once.Do(func() { close(blocked) })
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}}
+	// The statement itself is never cancelled during the test: only the
+	// sibling failure can release the blocked publisher.
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- spec.run(ctx, recorder) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case err := <-done:
+		done <- err // for the cleanup
+		require.ErrorIs(t, err, boom)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a sibling failure did not release the publisher waiting for credit")
+	}
+	require.Zero(t, recorder.published)
+	require.Equal(t, int32(1), publisher.closes.Load())
+	require.Equal(t, int32(1), failing.closes.Load())
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
 func TestEmbeddedSiriusReaderLimitKeepsOnePublisher(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	ctrl := gomock.NewController(t)

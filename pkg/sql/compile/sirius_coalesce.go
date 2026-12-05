@@ -21,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -35,9 +36,14 @@ const siriusCoalesceTarget = 4 << 20
 // siriusCoalescer gathers reader batches into fuller leases in the string
 // offsets layout. Scan workers share it: each add uses whichever shard it can
 // lock, so workers rarely contend. Flush publishes what remains once every
-// worker has finished. Go memory is bounded by the shard count times the
-// target plus one batch.
+// worker has finished.
+//
+// The shard buffers stage rows before native credit is acquired, so they are
+// allocated from the producer's mpool and charged to the statement like any
+// other operator memory. Each shard holds less than twice the target, and
+// keeps its capacity across publications; free returns it on every exit.
 type siriusCoalescer struct {
+	mp      *mpool.MPool
 	columns []SiriusReadColumn
 	next    atomic.Uint32
 	shards  []siriusCoalesceShard
@@ -61,8 +67,8 @@ type siriusCoalesceColumn struct {
 	str, hasNull      bool
 }
 
-func newSiriusCoalescer(shards int, columns []SiriusReadColumn) *siriusCoalescer {
-	c := &siriusCoalescer{columns: columns, shards: make([]siriusCoalesceShard, max(1, shards))}
+func newSiriusCoalescer(mp *mpool.MPool, shards int, columns []SiriusReadColumn) *siriusCoalescer {
+	c := &siriusCoalescer{mp: mp, columns: columns, shards: make([]siriusCoalesceShard, max(1, shards))}
 	for i := range c.shards {
 		c.shards[i].columns = make([]siriusCoalesceColumn, len(columns))
 		for j, column := range columns {
@@ -87,6 +93,9 @@ func (c *siriusCoalescer) add(ctx context.Context, input SiriusInput, bat *batch
 	}
 	shard := c.lock()
 	defer shard.mu.Unlock()
+	if err := shard.reserve(c.mp, bat); err != nil {
+		return err
+	}
 	shard.append(bat, size)
 	if shard.bytes < siriusCoalesceTarget {
 		return nil
@@ -106,6 +115,24 @@ func (c *siriusCoalescer) flush(ctx context.Context, input SiriusInput) error {
 		}
 	}
 	return nil
+}
+
+// free returns every shard buffer to the mpool. Call it once no worker can
+// add, on success and failure alike; buffered rows are discarded.
+func (c *siriusCoalescer) free() {
+	for i := range c.shards {
+		shard := &c.shards[i]
+		shard.mu.Lock()
+		for j := range shard.columns {
+			col := &shard.columns[j]
+			for _, buf := range []*[]byte{&col.data, &col.area, &col.nulls} {
+				c.mp.Free(*buf)
+				*buf = nil
+			}
+		}
+		shard.rows, shard.bytes = 0, 0
+		shard.mu.Unlock()
+	}
 }
 
 func (c *siriusCoalescer) lock() *siriusCoalesceShard {
@@ -142,6 +169,54 @@ func siriusCoalescibleBytes(bat *batch.Batch) (int, bool) {
 	return size, true
 }
 
+// reserve grows the buffers from mp so that append, and the NULL word
+// padding of a later publish, fit without allocating. It changes no
+// lengths: a failure leaves the buffered rows intact.
+func (b *siriusCoalesceBuffer) reserve(mp *mpool.MPool, bat *batch.Batch) error {
+	rows := bat.RowCount()
+	for i, v := range bat.Vecs {
+		col := &b.columns[i]
+		if v.HasNull() || col.hasNull {
+			if err := siriusReserve(mp, &col.nulls, (b.rows+rows+63)/64*8-len(col.nulls)); err != nil {
+				return err
+			}
+		}
+		if !v.GetType().IsVarlen() {
+			width, _ := siriusElementSize(v.GetType().Oid)
+			if err := siriusReserve(mp, &col.data, rows*width); err != nil {
+				return err
+			}
+			continue
+		}
+		offsets := rows * 4
+		if len(col.data) == 0 {
+			offsets += 4 // the leading offset
+		}
+		if err := siriusReserve(mp, &col.data, offsets); err != nil {
+			return err
+		}
+		if err := siriusReserve(mp, &col.area, siriusStringBytes(v, 0, rows)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// siriusReserve makes room for n more bytes in *buf, allocating from mp.
+func siriusReserve(mp *mpool.MPool, buf *[]byte, n int) error {
+	if n <= cap(*buf)-len(*buf) {
+		return nil
+	}
+	grown, err := mp.Grow(*buf, len(*buf)+n, true)
+	if err != nil {
+		return err
+	}
+	*buf = grown[:len(*buf)]
+	return nil
+}
+
+// append copies bat into the buffers. reserve must have made room for it:
+// every append below stays within capacity, so all bytes remain in mp.
 func (b *siriusCoalesceBuffer) append(bat *batch.Batch, size int) {
 	rows := bat.RowCount()
 	for i, v := range bat.Vecs {
@@ -183,7 +258,7 @@ func (b *siriusCoalesceBuffer) append(bat *batch.Batch, size int) {
 }
 
 // publish sends the buffered rows as one lease and empties the buffer, which
-// keeps its capacity. Publish copies the Go buffers before returning.
+// keeps its capacity. Publish copies the buffers before returning.
 func (b *siriusCoalesceBuffer) publish(ctx context.Context, input SiriusInput) (err error) {
 	if b.rows == 0 {
 		return nil

@@ -71,10 +71,12 @@ func TestSiriusCoalescerConcatenatesRowsInNativeLayout(t *testing.T) {
 	first := siriusCoalesceBatch(t, proc.Mp(), []int64{1, 2}, nil, []*string{&a, nil})
 	second := siriusCoalesceBatch(t, proc.Mp(), []int64{3, 4, 5}, map[int]bool{1: true}, []*string{&b, &c, &a})
 	recorder := &siriusBatchRecorder{}
-	coalescer := newSiriusCoalescer(1, siriusCoalesceColumns)
+	inputs := proc.Mp().CurrNB()
+	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns)
 	require.NoError(t, coalescer.add(t.Context(), recorder, first))
 	require.NoError(t, coalescer.add(t.Context(), recorder, second))
 	require.Zero(t, recorder.acquired, "small batches wait for the target")
+	require.Greater(t, proc.Mp().CurrNB(), inputs, "buffered rows are charged to the statement mpool")
 	require.NoError(t, coalescer.flush(t.Context(), recorder))
 	require.Equal(t, 1, recorder.published)
 	require.Equal(t, 1, recorder.released)
@@ -104,12 +106,38 @@ func TestSiriusCoalescerConcatenatesRowsInNativeLayout(t *testing.T) {
 	require.Equal(t, uint32(2), recorder.rows)
 	require.Nil(t, recorder.vectors[0].Nulls)
 	require.Equal(t, []uint32{0, 1, 1}, siriusUint32s(recorder.vectors[1].Data))
+	coalescer.free()
+	require.Equal(t, inputs, proc.Mp().CurrNB(), "free returns every buffer")
+}
+
+func TestSiriusCoalescerChargesBuffersBeforeCopying(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	a, b := "a", strings.Repeat("b", 2<<20)
+	small := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, nil, []*string{&a})
+	big := siriusCoalesceBatch(t, proc.Mp(), []int64{2}, map[int]bool{0: true}, []*string{&b})
+	// A capped pool admits the first batch's buffers but not the second's.
+	limited, err := mpool.NewMPool("sirius_coalesce_limit", 1<<20, mpool.NoFixed)
+	require.NoError(t, err)
+	recorder := &siriusBatchRecorder{}
+	coalescer := newSiriusCoalescer(limited, 1, siriusCoalesceColumns)
+	require.NoError(t, coalescer.add(t.Context(), recorder, small))
+	charged := limited.CurrNB()
+	require.Positive(t, charged)
+	require.Error(t, coalescer.add(t.Context(), recorder, big), "a buffer the pool cannot admit fails the add")
+	require.Equal(t, 1, coalescer.shards[0].rows, "a failed add leaves the buffered rows intact")
+	require.NoError(t, coalescer.flush(t.Context(), recorder))
+	require.Equal(t, uint32(1), recorder.rows)
+	require.Equal(t, []uint32{0, 1}, siriusUint32s(recorder.vectors[1].Data))
+	require.Equal(t, []byte("a"), recorder.vectors[1].Area)
+	coalescer.free()
+	require.Zero(t, limited.CurrNB())
 }
 
 func TestSiriusCoalescerPublishesUnbufferableBatchesDirectly(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	recorder := &siriusBatchRecorder{}
-	coalescer := newSiriusCoalescer(1, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(proc.Mp(), 1, siriusCoalesceColumns)
+	t.Cleanup(coalescer.free)
 
 	huge := strings.Repeat("z", siriusCoalesceTarget)
 	big := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, nil, []*string{&huge})
@@ -129,7 +157,7 @@ func TestSiriusCoalescerPublishesUnbufferableBatchesDirectly(t *testing.T) {
 	notNull := []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_int64), NotNullable: true}}, siriusCoalesceColumns[1]}
 	a := "a"
 	withNull := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, map[int]bool{0: true}, []*string{&a})
-	require.ErrorContains(t, newSiriusCoalescer(1, notNull).add(t.Context(), recorder, withNull), "nonnullable")
+	require.ErrorContains(t, newSiriusCoalescer(proc.Mp(), 1, notNull).add(t.Context(), recorder, withNull), "nonnullable")
 
 	recorder.acquireErr = errors.New("no credit")
 	small := siriusCoalesceBatch(t, proc.Mp(), []int64{1}, nil, []*string{&a})
@@ -171,7 +199,8 @@ func TestSiriusCoalescerPublishesEveryRowOnceUnderConcurrency(t *testing.T) {
 			inputs[w] = append(inputs[w], siriusCoalesceBatch(t, proc.Mp(), ints, nil, strs))
 		}
 	}
-	coalescer := newSiriusCoalescer(workers, siriusCoalesceColumns)
+	coalescer := newSiriusCoalescer(proc.Mp(), workers, siriusCoalesceColumns)
+	defer coalescer.free()
 	var wg sync.WaitGroup
 	errs := make([]error, workers)
 	for w := range inputs {
