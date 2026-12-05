@@ -15,14 +15,17 @@
 package plan
 
 import (
+	"encoding/json"
 	"testing"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/stretchr/testify/require"
 )
@@ -145,6 +148,176 @@ func TestIvfL2ScoreProjection(t *testing.T) {
 			require.NotNil(t, f)
 			require.Equal(t, function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), f.Func.Obj)
 			require.Equal(t, []*pb.Expr{scoreColumn}, f.Args)
+		})
+	}
+}
+
+func TestIvfPostL2UpperBoundPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		quantization string
+		mode         string
+		strict       bool
+		idOnly       bool
+		lower        bool
+		twoBounds    bool
+		runtimeBound bool
+		async        bool
+		float64      bool
+		floatKey     bool
+		historical   bool
+		include      bool
+		membership   bool
+		wantSearch   bool
+	}{
+		{name: "inclusive upper bound", wantSearch: true},
+		{name: "exclusive upper bound", strict: true, wantSearch: true},
+		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
+		{name: "ordinary on explicit encoding keeps source sort", mode: "ordinary"},
+		{name: "distance used only for filtering and sort", idOnly: true, wantSearch: true},
+		{name: "lower bound", lower: true},
+		{name: "multiple upper bounds", twoBounds: true},
+		{name: "runtime-sourced bound", runtimeBound: true},
+		{name: "lossy entries", quantization: "float16"},
+		{name: "asynchronous entries", async: true},
+		{name: "float64 source", float64: true},
+		{name: "floating key", floatKey: true},
+		{name: "historical source", historical: true},
+		{name: "membership", membership: true},
+		{name: "include index in POST mode", include: true},
+		{name: "INCLUDE mode", include: true, mode: "include"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, bindCtx, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			if tc.float64 {
+				scan.TableDef.Cols[1].Typ.Id = int32(types.T_array_float64)
+			}
+			if tc.floatKey {
+				scan.TableDef.Cols[0].Typ.Id = int32(types.T_float64)
+			}
+			if tc.historical {
+				scan.ScanSnapshot = &pb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+			}
+			quantization := "float32"
+			if tc.quantization != "" {
+				quantization = tc.quantization
+			}
+			params := map[string]string{"op_type": "vector_l2_ops", "lists": "2", "quantization": quantization}
+			if tc.quantization == "implicit" {
+				delete(params, "quantization")
+			}
+			if tc.async {
+				params["async"] = "true"
+			}
+			indexParams, err := json.Marshal(params)
+			require.NoError(t, err)
+			for _, def := range index.IndexDefs {
+				def.IndexAlgoParams = string(indexParams)
+				if !tc.include {
+					def.IncludedColumns = nil
+				}
+			}
+			mode := tc.mode
+			if mode == "" {
+				mode = "post"
+			}
+			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, mode, 0)
+			wantNprobe := uint(1)
+			if mode == "ordinary" {
+				ctx.rankOption = nil
+				scan.TableDef.Cols[1].Typ.NotNullable = true
+				wantNprobe = 10 // session probe_limit
+			} else {
+				ctx.rankOption.Nprobe = 1
+			}
+			ctx.hasMembership = tc.membership
+			setIvfIncludeModeTestPagination(ctx, 3, 1)
+			for _, arg := range ctx.distFnExpr.Args {
+				arg.Typ = scan.TableDef.Cols[1].Typ
+			}
+			score, err := BindFuncExprImplByPlanExpr(t.Context(), metric.DistFn_L2Distance, ctx.distFnExpr.Args)
+			require.NoError(t, err)
+			ctx.distFnExpr = score.GetF()
+			childTag := builder.genNewBindTag()
+			ctx.childNode = &pb.Node{
+				NodeType: pb.Node_PROJECT, Children: []int32{scanID}, BindingTags: []int32{childTag},
+				ProjectList: []*pb.Expr{score},
+			}
+			ctx.orderExpr = GetColExpr(score.Typ, childTag, 0)
+			ctx.sortNode.Children = []int32{builder.appendNode(ctx.childNode, bindCtx)}
+			ctx.sortNode.OrderBy = []*pb.OrderBySpec{{Expr: ctx.orderExpr}}
+			ctx.projNode.Children[0] = builder.appendNode(ctx.sortNode, bindCtx)
+			if !tc.idOnly {
+				ctx.projNode.ProjectList = append(ctx.projNode.ProjectList, DeepCopyExpr(ctx.orderExpr))
+			}
+
+			business, err := BindFuncExprImplByPlanExpr(t.Context(), "=", []*pb.Expr{
+				GetColExpr(scan.TableDef.Cols[3].Typ, scan.BindingTags[0], 3), MakePlan2Int32ConstExprWithType(7),
+			})
+			require.NoError(t, err)
+			op := "<="
+			if tc.strict {
+				op = "<"
+			}
+			if tc.lower {
+				op = ">="
+			}
+			bound := makePlan2Float64ConstExprWithType(1.41421355)
+			if tc.runtimeBound {
+				bound.GetLit().Src = &pb.Expr{Expr: &pb.Expr_V{V: &pb.VarRef{Name: "radius"}}}
+			}
+			distance, err := BindFuncExprImplByPlanExpr(t.Context(), op, []*pb.Expr{score, bound})
+			require.NoError(t, err)
+			scan.FilterList = []*pb.Expr{business, distance}
+			if tc.twoBounds {
+				additional, err := BindFuncExprImplByPlanExpr(t.Context(), "<", []*pb.Expr{score, makePlan2Float64ConstExprWithType(2)})
+				require.NoError(t, err)
+				scan.FilterList = append(scan.FilterList, additional)
+			}
+			originalFilters := DeepCopyExprList(scan.FilterList)
+
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+			require.NoError(t, err)
+			sort := builder.qry.Nodes[ctx.projNode.Children[0]]
+			search := findIvfTableFunctionNode(builder, sort.NodeId)
+			if !tc.wantSearch || (gpumode.GpuMode && mode != "ordinary") {
+				require.Nil(t, search)
+				require.Equal(t, originalFilters, scan.FilterList)
+				return
+			}
+			require.NotNil(t, search)
+			if gpumode.GpuMode {
+				// The implicit index already serves ordinary queries on GPU.
+				require.NotNil(t, search.IndexReaderParam.DistRange)
+				require.Empty(t, search.FilterList)
+				return
+			}
+			require.Nil(t, search.IndexReaderParam.DistRange)
+			require.Empty(t, search.RuntimeFilterProbeList)
+			require.EqualValues(t, 20, search.IndexReaderParam.Limit.GetLit().GetU64Val())
+			var config vectorindex.IndexTableConfig
+			require.NoError(t, json.Unmarshal([]byte(search.TblFuncExprList[0].GetLit().GetSval()), &config))
+			require.Equal(t, wantNprobe, config.Nprobe)
+
+			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
+			require.EqualValues(t, 1, sort.Offset.GetLit().GetU64Val())
+			require.Equal(t, []*pb.Expr{business}, scan.FilterList)
+			join := builder.qry.Nodes[sort.Children[0]]
+			require.Equal(t, pb.Node_JOIN, join.NodeType)
+			require.Contains(t, join.Children, search.NodeId)
+			require.Len(t, search.FilterList, 1)
+			predicate := search.FilterList[0].GetF()
+			require.Equal(t, op, predicate.GetFunc().GetObjName())
+			require.Equal(t, bound, predicate.Args[1])
+			if tc.idOnly {
+				require.Len(t, ctx.projNode.ProjectList, 1)
+			} else {
+				require.Equal(t, ctx.projNode.ProjectList[1], predicate.Args[0])
+			}
+			round := predicate.Args[0].GetF()
+			require.Equal(t, function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), round.GetFunc().GetObj())
+			require.Equal(t, []*pb.Expr{sort.OrderBy[0].Expr}, round.Args)
+			require.Equal(t, search.BindingTags[0], round.Args[0].GetCol().GetRelPos())
 		})
 	}
 }
