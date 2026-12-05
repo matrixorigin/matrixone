@@ -208,10 +208,12 @@ func splitAvgCases(t *testing.T) []splitAvgCase {
 	unsplitQ1 := strings.Replace(q1, "avg(l_discount) as avg_disc,\n\tcount(*) as count_order", "avg(l_discount) as avg_disc", 1)
 	require.NotEqual(t, q1, unsplitQ1)
 	shapes := map[string]string{
-		"having-order": "select l_returnflag, avg(l_quantity) as a%s from lineitem group by l_returnflag having avg(l_quantity) > 25 order by avg(l_quantity)",
-		"nested":       "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
-		"scalar":       "select avg(l_quantity) as a%s from lineitem",
-		"join":         "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
+		// The planner splits only an AVG with one consumer.
+		"having": "select l_returnflag%s from lineitem group by l_returnflag having avg(l_quantity) > 25",
+		"order":  "select l_returnflag%s from lineitem group by l_returnflag order by avg(l_quantity)",
+		"nested": "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
+		"scalar": "select avg(l_quantity) as a%s from lineitem",
+		"join":   "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
 	}
 	cases := make([]splitAvgCase, 0, len(shapes)+1)
 	cases = append(cases, splitAvgCase{"q1", q1, unsplitQ1})

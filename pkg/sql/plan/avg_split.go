@@ -30,7 +30,10 @@ import (
 // AVG(l_quantity), AVG(l_extendedprice) and AVG(l_discount).
 //
 // The rewrite never adds work. It needs a count to reuse: adding one would
-// replace one executor with two. It reuses SUM(col) or adds it, but adds it
+// replace one executor with two. The AVG must have one consumer: remap copies
+// _avg_from_sum into every expression that reads the slot, and each copy
+// finalizes again where AVG finalized once, so an AVG read by both HAVING and
+// ORDER BY stays whole. It reuses SUM(col) or adds it, but adds it
 // only when SUM accumulates in the type AVG does, so that it costs no more
 // than the AVG it replaces. The argument must be a bare column, so that
 // sharing it evaluates nothing twice. _avg_from_sum applies AVG's own
@@ -41,6 +44,8 @@ import (
 // leave it a call or a SUM it declines where it accepted the AVG.
 func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 	remap := make(map[[2]int32]*plan.Expr)
+	colRefCnt := make(map[[2]int32]int)
+	builder.countColRefs(rootID, colRefCnt)
 	var visit func(int32)
 	visit = func(id int32) {
 		node := builder.qry.Nodes[id]
@@ -48,7 +53,7 @@ func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 			visit(child)
 		}
 		if node.NodeType == plan.Node_AGG && len(node.BindingTags) == 2 {
-			builder.splitAvgInAgg(node, remap)
+			builder.splitAvgInAgg(node, colRefCnt, remap)
 		}
 	}
 	visit(rootID)
@@ -59,7 +64,7 @@ func (builder *QueryBuilder) splitAvgAggregates(rootID int32) bool {
 	return true
 }
 
-func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*plan.Expr) {
+func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, colRefCnt map[[2]int32]int, remap map[[2]int32]*plan.Expr) {
 	aggTag := node.BindingTags[1]
 	rowCount := -1
 	for i, agg := range node.AggList {
@@ -70,7 +75,8 @@ func (builder *QueryBuilder) splitAvgInAgg(node *plan.Node, remap map[[2]int32]*
 	}
 	for i, agg := range node.AggList {
 		f := plainAggregate(agg, "avg")
-		if f == nil || len(f.Args) != 1 || f.Args[0].GetCol() == nil {
+		if f == nil || len(f.Args) != 1 || f.Args[0].GetCol() == nil ||
+			colRefCnt[[2]int32{aggTag, int32(i)}] != 1 {
 			continue
 		}
 		arg := f.Args[0]

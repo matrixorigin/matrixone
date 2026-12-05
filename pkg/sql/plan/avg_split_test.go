@@ -81,9 +81,23 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		// SUM(BIGINT), which the Sirius export declines.
 		{"bigint column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
 			[]string{"avg", "starcount", "sum"}, 0},
+		// Each consumer of the slot would finalize AVG again.
 		{"avg in having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
 			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`,
-			[]string{"starcount", "sum"}, 2},
+			[]string{"avg", "starcount", "sum"}, 0},
+		{"avg in select and having", `select l_returnflag, avg(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1`,
+			[]string{"avg", "starcount"}, 0},
+		{"avg in having", `select l_returnflag, sum(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1`,
+			[]string{"starcount", "sum"}, 1},
+		{"avg in order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
+			group by l_returnflag order by avg(l_quantity)`,
+			[]string{"starcount", "sum"}, 1},
+		// The sort reads the slot itself, not the projected column.
+		{"avg in select and order by", `select l_returnflag, avg(l_quantity), count(*) from lineitem
+			group by l_returnflag order by avg(l_quantity)`,
+			[]string{"avg", "starcount"}, 0},
 		{"nullable column with its count", `select sum(sal), avg(sal), count(sal) from constraint_test.emp`,
 			[]string{"count", "sum"}, 1},
 		{"sum added beside a reused count", `select avg(l_quantity), count(*) from lineitem`,
