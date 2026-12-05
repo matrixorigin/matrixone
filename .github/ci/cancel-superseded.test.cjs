@@ -485,6 +485,139 @@ test('a previously verified short worker cannot be force-cancelled with a missin
   assert.deepEqual(h.calls, [['cancel', 722, 10000]]);
 });
 
+test('worker identity Retry-After does not cause early retries or block unrelated cleanup', async () => {
+  const later = new Date(Date.now() + 86_400_000).toUTCString();
+  for (const [phase, status, hint] of [['lookup', 404, '900'], ['lookup', 404, later], ['lookup', 404, 'invalid'],
+    ['conflict', 404, '900'], ['grace', 404, '900'], ['grace', 503, '900']]) {
+    let elapsed = 0;
+    const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+    const owned = h.child(700, 0, 'cs');
+    h.rows.set(700, { ...owned, display_title: 'GROUP0', fixtureJobs: [{
+      name: owned.display_title + ' / Run identity', run_id: 700, run_attempt: 1,
+      status: 'completed', conclusion: 'skipped',
+    }] });
+    h.rows.set(701, h.child(701, 1, 'idc'));
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    const reads = [];
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      reads.push(elapsed);
+      if (phase === 'lookup' || (phase === 'conflict' && reads.length > 1) ||
+          (phase === 'grace' && elapsed >= 20000)) {
+        throw Object.assign(new Error('not indexed'), { status, response: { headers: { 'retry-after': hint } } });
+      }
+      return list(args);
+    };
+    actions.cancelWorkflowRun = async ({ run_id }) => {
+      h.calls.push(['cancel', run_id, elapsed]);
+      if (run_id === 700 && phase === 'conflict') throw Object.assign(new Error('conflict'), { status: 409 });
+      if (run_id === 701) h.rows.get(701).status = 'completed';
+    };
+    await assert.rejects(h.run(), /700:.*Retry-After/);
+    assert.deepEqual(reads, phase === 'lookup' ? [10000] : phase === 'conflict' ? [10000, 10000] : [10000, 20000]);
+    assert.ok(h.calls.some(([op, id]) => op === 'cancel' && id === 701));
+    assert.ok(!h.calls.some(([op, id]) => op === 'force' && id === 700));
+  }
+});
+
+test('confirmed global throttling stops cleanup without making further API calls', async () => {
+  for (const phase of ['jobs', 'run']) {
+    const h = coverageHarness({ children: [] });
+    const owned = h.child(703, 0, 'cs');
+    h.rows.set(703, { ...owned, display_title: 'GROUP0' });
+    h.rows.set(704, h.child(704, 1, 'idc'));
+    let reads = 0;
+    const actions = h.options.github.rest.actions;
+    if (phase === 'jobs') {
+      actions.listJobsForWorkflowRunAttempt = async () => {
+        reads++;
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '120' } } });
+      };
+    } else {
+      actions.getWorkflowRun = async () => {
+        reads++;
+        throw Object.assign(new Error('rate limited'), { status: 404, response: { headers: { 'x-ratelimit-remaining': '0' } } });
+      };
+    }
+    await assert.rejects(h.run(), /rate limited/);
+    assert.equal(reads, 1);
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test('global throttling during discovery does not trigger the other discovery path', async () => {
+  for (const phase of ['reservations', 'grants']) {
+    const h = coverageHarness();
+    const actions = h.options.github.rest.actions;
+    let grantReads = 0, workerReads = 0;
+    const artifacts = actions.listWorkflowRunArtifacts, get = actions.getWorkflowRun;
+    actions.listWorkflowRunArtifacts = async args => {
+      grantReads++;
+      if (phase === 'grants') {
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '120' } } });
+      }
+      return artifacts(args);
+    };
+    actions.getWorkflowRun = async args => { workerReads++; return get(args); };
+    if (phase === 'reservations') {
+      actions.listWorkflowRuns = async () => {
+        throw Object.assign(new Error('rate limited'), { status: 429, response: { headers: { 'retry-after': '120' } } });
+      };
+    }
+    await assert.rejects(h.run(), /rate limited/);
+    assert.equal(grantReads, phase === 'reservations' ? 0 : 1);
+    assert.equal(workerReads, 0);
+    assert.deepEqual(h.calls, []);
+  }
+});
+
+test('a worker run lookup with Retry-After is not mistaken for a deleted worker', async () => {
+  const h = coverageHarness({ children: [] });
+  h.rows.set(705, h.child(705, 0, 'cs', { display_title: 'GROUP0' }));
+  h.rows.set(706, h.child(706, 1, 'idc'));
+  const actions = h.options.github.rest.actions, get = actions.getWorkflowRun;
+  let reads = 0;
+  actions.getWorkflowRun = async args => {
+    if (args.run_id !== 705) return get(args);
+    reads++;
+    throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '900' } } });
+  };
+  actions.cancelWorkflowRun = async ({ run_id }) => {
+    h.calls.push(['cancel', run_id]);
+    h.rows.get(run_id).status = 'completed';
+  };
+  await assert.rejects(h.run(), /705:.*Retry-After/);
+  assert.equal(reads, 1);
+  assert.deepEqual(h.calls, [['cancel', 706]]);
+});
+
+test('short worker identity Retry-After can recover within the existing retry cadence', async () => {
+  for (const hint of ['5', new Date(Date.now() + 2_000).toUTCString()]) {
+    let elapsed = 0;
+    const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+    const owned = h.child(702, 0, 'cs');
+    h.rows.set(702, { ...owned, display_title: 'GROUP0', fixtureJobs: [{
+      name: owned.display_title + ' / Run identity', run_id: 702, run_attempt: 1,
+      status: 'completed', conclusion: 'skipped',
+    }] });
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    const reads = [];
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      reads.push(elapsed);
+      if (reads.length === 1) {
+        throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': hint } } });
+      }
+      return list(args);
+    };
+    actions.cancelWorkflowRun = async ({ run_id }) => {
+      h.calls.push(['cancel', run_id, elapsed]);
+      h.rows.get(run_id).status = 'completed';
+    };
+    await h.run();
+    assert.deepEqual(reads, [10000, 15000]);
+    assert.deepEqual(h.calls, [['cancel', 702, 15000]]);
+  }
+});
+
 test('temporarily missing or incomplete identity during grace does not fail a completed teardown', async () => {
   for (const issue of ['missing', 'incomplete']) {
     let elapsed = 0;

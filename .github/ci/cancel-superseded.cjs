@@ -10,6 +10,23 @@
 
 const active = new Set(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const identityRetryDelayMs = 5_000;
+
+function globalThrottle(error) {
+  const headers = error?.response?.headers ?? {};
+  return error?.status === 429 || headers['x-ratelimit-remaining'] === '0' ||
+    (error?.status === 403 && (headers['retry-after'] !== undefined ||
+      /^api rate limit exceeded|secondary rate limit/i.test(error.message ?? '')));
+}
+
+function retryAfterExceedsCleanupCadence(error) {
+  const value = error?.response?.headers?.['retry-after'];
+  if (value === undefined) return false;
+  const hint = String(value).trim();
+  if (/^\d+$/.test(hint)) return Number(hint) * 1000 > identityRetryDelayMs;
+  const retryAt = /GMT$/i.test(hint) ? Date.parse(hint) : NaN;
+  return !Number.isFinite(retryAt) || retryAt > Date.now() + identityRetryDelayMs;
+}
 
 // Match entrypoint's head-repository/branch concurrency identity, never branch
 // name alone (two forks can have identically named branches). Run IDs order new
@@ -198,7 +215,10 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
   // API fails, clean up verified candidates from the other, then surface it.
   const failures = new Map();
   for (const discover of [scanReservations, scanGrants]) {
-    try { await discover(); } catch (err) { failures.set(discover.name, err); }
+    try { await discover(); } catch (err) {
+      if (globalThrottle(err)) throw err;
+      failures.set(discover.name, err);
+    }
   }
   const get = async id => {
     let run;
@@ -207,7 +227,12 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       if (data.id !== id) throw new Error('Coverage worker lookup ID mismatch');
       run = { ...data, canonicalTitle: null };
     } catch (err) {
-      if (err.status === 404) return { id, status: 'missing' };
+      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsCleanupCadence(err)) {
+        if (err.response?.headers?.['retry-after'] !== undefined) {
+          throw new CoverageIdentityPending('Coverage worker run lookup returned HTTP 404 with Retry-After');
+        }
+        return { id, status: 'missing' };
+      }
       throw err;
     }
     if (!hasWorkerIdentity(run) || !isShortTitle(run)) return run;
@@ -215,7 +240,9 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       ...repo, run_id: id, attempt_number: 1, per_page: 100,
     }).catch(err => {
       // The run is visible, but GitHub may not have indexed its attempt jobs yet.
-      if (err.status === 404) throw new CoverageIdentityPending('Coverage worker attempt jobs returned HTTP 404');
+      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsCleanupCadence(err)) {
+        throw new CoverageIdentityPending('Coverage worker attempt jobs returned HTTP 404');
+      }
       throw err;
     });
     if (!Array.isArray(data.jobs) || !Number.isSafeInteger(data.total_count) ||
@@ -261,7 +288,15 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
   // errors checking the shared parent must still stop the entire cleanup.
   const forRun = async (id, operation) => {
     try { await operation(); } catch (err) {
+      if (globalThrottle(err)) throw err;
       if (!onRunError) throw err;
+      if (retryAfterExceedsCleanupCadence(err)) {
+        // Do not re-read this worker during discovery or the grace loop. A
+        // different worker can still be cleaned up without shortening its hint.
+        pending.delete(id);
+        onRunError(id, new Error('GitHub requested Retry-After beyond the cleanup retry window'));
+        return;
+      }
       onRunError(id, err);
     }
   };
@@ -318,7 +353,7 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
       });
     }
     if (!deferred.length) break;
-    await wait(5_000);
+    await wait(identityRetryDelayMs);
     lookups = deferred;
   }
   // Give ordinary cancellation two minutes for process teardown and bounded
