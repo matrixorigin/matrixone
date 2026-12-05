@@ -30,6 +30,9 @@ func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	if isMixedDatetimeTimestampTypes(parameters) {
 		return opBetweenDatetimeTimestamp(parameters, rs, proc, length)
 	}
+	if paramType.Oid.IsRune() {
+		return runeBetween(parameters, rs, proc, length)
+	}
 	switch paramType.Oid {
 	case types.T_bool:
 		return opBetweenBool(parameters, rs, proc, length)

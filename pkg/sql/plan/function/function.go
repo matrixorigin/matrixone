@@ -1590,7 +1590,9 @@ func (fn FuncNew) checkRuneArgumentsAsStrings(inputs []types.Type, modes []Strin
 
 func (fn FuncNew) checkArgumentTypesWidening(inputs []types.Type, modes []StringDomainCheckMode) checkResult {
 	check := fn.checkArgumentTypes(inputs, modes)
-	if check.status == succeedMatched {
+	if check.status == succeedMatched ||
+		(check.status == succeedWithCast && slices.ContainsFunc(check.finalType, func(t types.Type) bool { return t.Oid.IsRune() })) {
+		// matched, or a RuneX operand widened to another RuneX
 		return check
 	}
 	// A RuneX argument without an overload of its own binds as the CHAR(N) /

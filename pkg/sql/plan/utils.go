@@ -2544,7 +2544,31 @@ func integerConstantFitsDeclaredDecimalDomain(columnT types.Type, magnitude uint
 	return magnitude < bound
 }
 
+// runeLiteralFits reports whether expr is a text literal that the RuneX
+// type columnT holds exactly, so a comparison with a column of columnT can
+// cast the literal instead of promoting the column (D6 of
+// docs/design/20261204-rune-types.md). For a CHAR column the literal's
+// trailing spaces are dropped, as PAD SPACE comparison ignores them.
+func runeLiteralFits(columnT types.Type, expr *plan.Expr) bool {
+	lit := expr.GetLit()
+	if lit == nil || lit.Isnull || lit.IsBin {
+		return false
+	}
+	sval, ok := lit.Value.(*plan.Literal_Sval)
+	if !ok {
+		return false
+	}
+	_, err := types.ParseValue(columnT, sval.Sval, nil)
+	return err == nil
+}
+
 func checkNoNeedCast(ctx context.Context, constT, columnT types.Type, constExpr *plan.Expr) bool {
+	if columnT.Oid.IsRune() {
+		if constT.Eq(columnT) && (function.IsConstant(constExpr, false) || isCastOfConstant(constExpr)) {
+			return true
+		}
+		return constT.Oid.IsMySQLString() && runeLiteralFits(columnT, constExpr)
+	}
 	if columnT.Oid.IsInteger() && constT.Oid.IsDecimal() {
 		return exactDecimalIntegerFits(constExpr, columnT.Oid)
 	}

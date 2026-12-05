@@ -8741,6 +8741,12 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
+	if newName, newArgs, folded, ok := rewriteRuneOverlongComparison(name, args); ok {
+		if folded != nil {
+			return folded, nil
+		}
+		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+	}
 	if strings.EqualFold(name, "crc32") && len(args) == 1 && args[0] != nil &&
 		types.T(args[0].Typ.Id) == types.T_json {
 		// New JSON bindings hash the visible JSON document. Keep CRC32's
@@ -9788,8 +9794,10 @@ func bindFuncExprImplByPlanExpr(
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
 	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
-		// != and <=> take this rounding only for bf16/float16/float8/float4 operands
-		if (name == "!=" || name == "<=>") && !anyLowPrecisionFloat(argsType) {
+		// != and <=> take this path only for bf16/float16/float8/float4 operands
+		// (rounding the literal) and RuneX operands (packing it)
+		if (name == "!=" || name == "<=>") && !anyLowPrecisionFloat(argsType) &&
+			!argsType[0].Oid.IsRune() && (len(argsType) < 2 || !argsType[1].Oid.IsRune()) {
 			break
 		}
 		if len(args) == 2 && len(argsType) == 2 {
@@ -9803,6 +9811,11 @@ func bindFuncExprImplByPlanExpr(
 				// Check if we can use column type to avoid casting it
 				canUse := func(colType, otherType types.Type, colExpr, otherExpr *plan.Expr) bool {
 					colOid, otherOid := colType.Oid, otherType.Oid
+
+					// a RuneX column compares natively with a text literal it holds
+					if colOid.IsRune() {
+						return otherExpr != nil && checkNoNeedCast(ctx, otherType, colType, otherExpr)
+					}
 
 					// bf16/float16/float8/float4: a numeric literal inside the type's finite
 					// range compares in the column's precision, rounded as a stored value is,

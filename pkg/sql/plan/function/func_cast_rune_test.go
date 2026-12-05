@@ -158,7 +158,7 @@ func TestRuneCastNumbersAndErrors(t *testing.T) {
 }
 
 // TestRuneBindsAsString: every function with a CHAR or VARCHAR parameter
-// binds a RuneX argument as the CHAR(N) / VARCHAR(N) the RuneX stands for:
+// and no RuneX overload of its own binds a RuneX argument as the CHAR(N) / VARCHAR(N) the RuneX stands for:
 // the same overload and the same result type.
 func TestRuneBindsAsString(t *testing.T) {
 	ctx := context.Background()
@@ -202,6 +202,9 @@ func TestRuneBindsAsString(t *testing.T) {
 						continue // a type mix the function refuses anyway
 					}
 					require.NoError(t, err, what)
+					if slices.ContainsFunc(allSupportedFunctions[fid].Overloads[got.overloadId].args, types.T.IsRune) {
+						continue // a RuneX overload of its own: IN, NOT IN
+					}
 					require.Equal(t, want.overloadId, got.overloadId, what)
 					require.Equal(t, want.retType, got.retType, what)
 					checked++

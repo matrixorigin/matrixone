@@ -518,6 +518,9 @@ func makeMinMaxExecWithLegacyText(
 	param types.Type,
 	legacyTextComparator bool,
 ) AggFuncExec {
+	if param.Oid.IsRune() {
+		return newRuneMinMaxExec(mp, aggID, isMin, param)
+	}
 	switch param.Oid {
 	case types.T_bool:
 		return newBoolMinMaxExec(mp, aggID, isMin, param)
