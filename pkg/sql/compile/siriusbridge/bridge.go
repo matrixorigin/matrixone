@@ -310,9 +310,41 @@ func effectiveDeadline(ctx context.Context, requested, now time.Time) time.Time 
 
 func (r *Runtime) cleanupPreparation(ctx context.Context, q *Query) error {
 	cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), r.cleanupTimeout,
-		moerr.NewInternalErrorNoCtx("timed out cleaning up Sirius preparation"))
+		moerr.CauseSiriusPreparationCleanup)
 	defer cancel()
-	return q.Close(cleanupCtx)
+	return withContextCause(cleanupCtx, q.Close(cleanupCtx))
+}
+
+// contextError is ctx.Err() plus the cause the context was cancelled with, so
+// an expired Sirius deadline names itself while errors.Is still matches
+// context.DeadlineExceeded or context.Canceled.
+func contextError(ctx context.Context) error {
+	err := ctx.Err()
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil && cause != err {
+		return errors.Join(err, cause)
+	}
+	return err
+}
+
+// withContextCause attaches ctx's cause to err when ctx has ended and err does
+// not already carry it. A boundary that owns a deadline uses it so a callee
+// that returns only the generic context error still reports which deadline
+// expired. It never turns a nil err into an error.
+func withContextCause(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	ctxErr := ctx.Err()
+	if ctxErr == nil {
+		return err
+	}
+	if cause := context.Cause(ctx); cause != nil && cause != ctxErr && !errors.Is(err, cause) {
+		return errors.Join(err, cause)
+	}
+	return err
 }
 
 func panicError(operation string, recovered any) error {
@@ -380,9 +412,9 @@ func (r *Runtime) Prepare(ctx context.Context, req Request) (*Query, error) {
 	r.mu.Unlock()
 
 	req.Deadline = effectiveDeadline(ctx, req.Deadline, time.Now())
-	ctx, cancelDeadline := context.WithDeadlineCause(ctx, req.Deadline, moerr.NewInternalErrorNoCtx("Sirius query deadline exceeded"))
+	ctx, cancelDeadline := context.WithDeadlineCause(ctx, req.Deadline, moerr.CauseSiriusQueryDeadline)
 	defer cancelDeadline()
-	if err := ctx.Err(); err != nil {
+	if err := contextError(ctx); err != nil {
 		return nil, r.finishPreNative(err)
 	}
 	if overCapacity {
@@ -392,6 +424,7 @@ func (r *Runtime) Prepare(ctx context.Context, req Request) (*Query, error) {
 		return nil, r.finishPreNative(err)
 	}
 	native, err := callPrepare(d, ctx, req)
+	err = withContextCause(ctx, err)
 	if native == nil && err == nil {
 		err = moerr.NewInternalErrorNoCtx("Sirius native preparation returned no query")
 	}
@@ -551,10 +584,10 @@ type Query struct {
 // Run holds ownership across every native call, producer and borrowed result.
 // Cancellation deliberately does not share the native data-path lock.
 func (q *Query) Run(ctx context.Context, fill func(Result) error) (err error) {
-	ctx, cancelDeadline := context.WithDeadlineCause(ctx, q.deadline, moerr.NewInternalErrorNoCtx("Sirius query deadline exceeded"))
+	ctx, cancelDeadline := context.WithDeadlineCause(ctx, q.deadline, moerr.CauseSiriusQueryDeadline)
 	defer cancelDeadline()
-	if err := ctx.Err(); err != nil {
-		return errors.Join(err, context.Cause(ctx))
+	if err := contextError(ctx); err != nil {
+		return err
 	}
 	q.mu.Lock()
 	if q.running || q.closing || q.native == nil {
@@ -696,7 +729,7 @@ func (q *Query) Close(ctx context.Context) (resultErr error) {
 			case <-done:
 				continue
 			case <-ctx.Done():
-				return ctx.Err()
+				return contextError(ctx)
 			}
 		}
 		// Claim the entire attempt before borrowing the native handle for
@@ -734,10 +767,11 @@ func (q *Query) closeAttempt(ctx context.Context, native queryDriver, idle <-cha
 	select {
 	case <-idle:
 	case <-ctx.Done():
-		return errors.Join(err, ctx.Err())
+		return errors.Join(err, contextError(ctx))
 	}
 	if native != nil {
 		closeErr := callCleanup("native query close", func() error { return native.close(ctx) })
+		closeErr = withContextCause(ctx, closeErr)
 		err = errors.Join(err, closeErr)
 		if source, ok := native.(interface{ statisticsSnapshot() ExecutionStats }); ok {
 			q.mu.Lock()
