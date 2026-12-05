@@ -53,13 +53,14 @@ type mergeObjectsEntry struct {
 	transferTable *mergesort.TransferTable
 	skipTransfer  bool
 
-	rt                   *dbutils.Runtime
-	pageIds              []*common.ID
-	isTombstone          bool
-	delTbls              map[objectio.ObjectId]map[uint16]struct{}
-	transferredDels      transferredDeleteSet
-	collectTs            types.TS
-	transCntBeforeCommit int
+	rt                     *dbutils.Runtime
+	pageIds                []*common.ID
+	isTombstone            bool
+	delTbls                map[objectio.ObjectId]map[uint16]struct{}
+	transferredDels        transferredDeleteSet
+	collectTs              types.TS
+	transCntBeforeCommit   int
+	retainOutputOnRollback bool
 }
 
 func NewMergeObjectsEntry(
@@ -71,17 +72,19 @@ func NewMergeObjectsEntry(
 	transferTable *mergesort.TransferTable,
 	isTombstone bool,
 	rt *dbutils.Runtime,
+	retainOutputOnRollback bool,
 ) (_ *mergeObjectsEntry, err error) {
 	entry := &mergeObjectsEntry{
-		txn:           txn,
-		relation:      relation,
-		createdObjs:   createdObjs,
-		droppedObjs:   droppedObjs,
-		transferTable: transferTable,
-		skipTransfer:  transferTable == nil,
-		rt:            rt,
-		isTombstone:   isTombstone,
-		taskName:      taskName,
+		txn:                    txn,
+		relation:               relation,
+		createdObjs:            createdObjs,
+		droppedObjs:            droppedObjs,
+		transferTable:          transferTable,
+		skipTransfer:           transferTable == nil,
+		rt:                     rt,
+		isTombstone:            isTombstone,
+		taskName:               taskName,
+		retainOutputOnRollback: retainOutputOnRollback,
 	}
 	prepared := false
 	defer func() {
@@ -250,6 +253,12 @@ func (entry *mergeObjectsEntry) PrepareRollback() error {
 	names := make([]string, 0, len(entry.createdObjs))
 	for _, obj := range entry.createdObjs {
 		names = append(names, obj.ObjectName().String())
+	}
+	if entry.retainOutputOnRollback {
+		for _, name := range names {
+			logutil.Warnf("CN merge rollback retains output with uncertain ownership: %s", name)
+		}
+		return nil
 	}
 	entry.txn.GetStore().AddRollbackFiles(names...)
 	return nil

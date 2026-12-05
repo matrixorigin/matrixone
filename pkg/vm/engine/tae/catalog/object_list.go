@@ -197,6 +197,13 @@ func (l *ObjectList) GetObjectByID(objectID *objectio.ObjectId) (obj *ObjectEntr
 	return
 }
 
+func (l *ObjectList) containsObject(id *objectio.ObjectId) bool {
+	l.RLock()
+	defer l.RUnlock()
+	_, ok := l.objectID_index[*id]
+	return ok
+}
+
 /// write part
 
 func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntry {
@@ -258,6 +265,10 @@ func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntr
 func (l *ObjectList) modify(del, ins, updated *ObjectEntry) (deleted, replaced1, replaced2 bool) {
 	l.Lock()
 	defer l.Unlock()
+	return l.modifyLocked(del, ins, updated)
+}
+
+func (l *ObjectList) modifyLocked(del, ins, updated *ObjectEntry) (deleted, replaced1, replaced2 bool) {
 	oldIndex, existed := l.objectID_index[*ins.ID()]
 	l.objectID_index[*ins.ID()] = objectListIndex{
 		ts:    ins.ObjectListCommitTS(),
@@ -364,6 +375,27 @@ func (l *ObjectList) dropObjectByID(
 	if err := obj.CreateNode.CheckConflict(txn); err != nil {
 		return nil, false, err
 	}
+	return l.dropObjectIfCurrent(obj, txn, deleteByCN)
+}
+
+func (l *ObjectList) dropObjectIfCurrent(
+	obj *ObjectEntry,
+	txn txnif.TxnReader,
+	deleteByCN bool,
+) (droppedObj *ObjectEntry, isNew bool, err error) {
+	// Conflict checks can wait, and another transaction may have dropped the
+	// object in the meantime. Publish only if the checked version is current.
+	l.Lock()
+	defer l.Unlock()
+	objectID := obj.ID()
+	index, ok := l.objectID_index[*objectID]
+	if !ok {
+		return nil, false, moerr.GetOkExpectedEOB()
+	}
+	current := l.getNodesSnap(l.loadTree(), index, objectID, true)
+	if len(current) == 0 || current[0] != obj {
+		return nil, false, txnif.ErrTxnWWConflict
+	}
 	droppedObj, updatedCEntry, isNew := obj.GetDropEntry(txn, deleteByCN)
 	if !isNew && obj.IsCreating() {
 		tableDesc := fmt.Sprintf("%v-%s", obj.table.ID, obj.table.GetLastestSchema(false).Name)
@@ -371,7 +403,7 @@ func (l *ObjectList) dropObjectByID(
 		return nil, false, moerr.NewNYINoCtx("DropObjectByID creating obj.")
 	}
 	// insert the D Entry and update the C Entry
-	l.modify(nil, droppedObj, updatedCEntry)
+	l.modifyLocked(nil, droppedObj, updatedCEntry)
 	return
 }
 

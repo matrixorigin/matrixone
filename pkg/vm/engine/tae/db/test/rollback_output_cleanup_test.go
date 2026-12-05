@@ -325,3 +325,100 @@ func TestPartialRollbackCleansFilesWhenTransactionCommits(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, check.Commit(ctx))
 }
+
+type rollbackBarrierEntry struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (*rollbackBarrierEntry) PrepareCommit() error { return nil }
+func (entry *rollbackBarrierEntry) PrepareRollback() error {
+	close(entry.started)
+	<-entry.release
+	return nil
+}
+func (*rollbackBarrierEntry) ApplyCommit(string) error                 { return nil }
+func (*rollbackBarrierEntry) ApplyRollback() error                     { return nil }
+func (*rollbackBarrierEntry) MakeCommand(uint32) (txnif.TxnCmd, error) { return nil, nil }
+
+func TestMergeRollbackRetiresTransferBeforeSourceIsReusable(t *testing.T) {
+	for _, failedCommit := range []bool{false, true} {
+		name := "rollback"
+		if failedCommit {
+			name = "failed_commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			defer cancel()
+			tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+			defer tae.Close()
+			schema := catalog.MockSchemaAll(1, 0)
+			schema.Extra.BlockMaxRows = 20
+			schema.Extra.ObjectMaxBlocks = 5
+			tae.BindSchema(schema)
+			batch := catalog.MockBatch(schema, 10)
+			defer batch.Close()
+			tae.CreateRelAndAppend(batch, true)
+			tae.CompactBlocks(false)
+
+			txn, rel := tae.GetRelation()
+			source := testutil.GetOneBlockMeta(rel)
+			table := rel.GetMeta().(*catalog.TableEntry)
+			barrier := &rollbackBarrierEntry{started: make(chan struct{}), release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(barrier.release) })
+			defer release()
+			require.NoError(t, txn.LogTxnEntry(table.GetDB().ID, table.ID, barrier, nil, nil))
+			merge, err := jobs.NewMergeObjectsTask(nil, txn, []*catalog.ObjectEntry{source}, tae.Runtime, 0, false)
+			require.NoError(t, err)
+			require.NoError(t, merge.OnExec(ctx))
+			pageID := *source.AsCommonID()
+			pageID.SetBlockOffset(0)
+			page, err := tae.Runtime.TransferTable.Pin(pageID)
+			require.NoError(t, err)
+			page.Close()
+
+			rolledBack := make(chan error, 1)
+			if failedCommit {
+				start := txn.GetStartTS()
+				tae.Runtime.BigDeleteHinter.RecordBigDel([]uint64{rel.ID()}, start.Next())
+				go func() { rolledBack <- txn.Commit(ctx) }()
+			} else {
+				go func() { rolledBack <- txn.Rollback(ctx) }()
+			}
+			select {
+			case <-barrier.started:
+			case <-ctx.Done():
+				t.Fatal("rollback did not reach its catalog boundary")
+			}
+			_, err = tae.Runtime.TransferTable.Pin(pageID)
+			require.Error(t, err, "old transfer state must be removed before the source is released")
+			contender, contenderRel := tae.GetRelation()
+			err = contenderRel.SoftDeleteObject(source.ID(), false)
+			require.Error(t, err, "the source must remain claimed until rollback continues")
+			require.NoError(t, contender.Rollback(ctx))
+			release()
+			select {
+			case err := <-rolledBack:
+				if failedCommit {
+					require.Error(t, err)
+					tae.Runtime.BigDeleteHinter.DeleteBigDel(rel.ID())
+				} else {
+					require.NoError(t, err)
+				}
+			case <-ctx.Done():
+				t.Fatal("rollback did not finish")
+			}
+
+			retryTxn, retryRel := tae.GetRelation()
+			retrySource := testutil.GetOneBlockMeta(retryRel)
+			retry, err := jobs.NewMergeObjectsTask(nil, retryTxn, []*catalog.ObjectEntry{retrySource}, tae.Runtime, 0, false)
+			require.NoError(t, err)
+			require.NoError(t, retry.OnExec(ctx))
+			page, err = tae.Runtime.TransferTable.Pin(pageID)
+			require.NoError(t, err, "retry must install its own transfer page")
+			page.Close()
+			require.NoError(t, retryTxn.Commit(ctx))
+			tae.CheckRowsByScan(10, true)
+		})
+	}
+}

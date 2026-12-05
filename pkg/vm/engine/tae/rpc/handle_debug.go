@@ -1027,12 +1027,6 @@ func (h *Handle) HandleCommitMerge(
 			}
 		}
 	}()
-	txn, err := h.db.GetOrCreateTxnWithMeta(nil, meta.GetID(),
-		types.TimestampToTS(meta.GetSnapshotTS()))
-	if err != nil {
-		return
-	}
-	txn.GetMemo().IsFlushOrMerge = true
 	ids := make([]objectio.ObjectId, 0, len(req.MergedObjs))
 	for _, o := range req.MergedObjs {
 		stat := objectio.ObjectStats(o)
@@ -1044,12 +1038,26 @@ func (h *Handle) HandleCommitMerge(
 		err = moerr.NewInternalErrorf(ctx, "merge err in cn: %s", req.Err)
 		return
 	}
+	if !req.StartTs.Equal(meta.GetSnapshotTS()) {
+		return moerr.NewInternalErrorNoCtx("merge output snapshot does not match transaction request")
+	}
+	txn, err := h.db.GetOrCreateTxnWithMeta(nil, meta.GetID(),
+		types.TimestampToTS(meta.GetSnapshotTS()))
+	if err != nil {
+		return
+	}
+	producerTS := types.TimestampToTS(req.StartTs)
+	txnStart := txn.GetStartTS()
+	if txnStart.GT(&producerTS) {
+		return moerr.NewInternalErrorNoCtx("transaction started after merge output snapshot")
+	}
+	txn.GetMemo().IsFlushOrMerge = true
 
 	transferMaps, err := marshalTransferMaps(ctx, req, h.db.Runtime.SID(), h.db.Runtime.Fs)
 	if err != nil {
 		return err
 	}
-	_, err = jobs.HandleMergeEntryInTxn(ctx, txn, txn.String(), req, mergesort.NewTransferTableFromMaps(transferMaps), h.db.Runtime, false)
+	_, err = jobs.HandleMergeEntryInTxn(ctx, txn, txn.String(), req, mergesort.NewTransferTableFromMaps(transferMaps), h.db.Runtime, false, true)
 	if err != nil {
 		return
 	}

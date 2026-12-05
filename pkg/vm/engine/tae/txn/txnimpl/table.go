@@ -1514,6 +1514,17 @@ func (tbl *txnTable) BatchDedupLocal(bat *containers.Batch) (err error) {
 }
 
 func (tbl *txnTable) PrepareRollback() (err error) {
+	// Source and output catalog entries precede their merge/flush entry.
+	// Remove transfer state before restoring those entries so a retry cannot
+	// inherit or have its new mappings removed by the old transaction.
+	for idx, txnEntry := range tbl.txnEntries.entries {
+		if tbl.txnEntries.IsDeleted(idx) {
+			continue
+		}
+		if transfer, ok := txnEntry.(interface{ RollbackTransferState() }); ok {
+			transfer.RollbackTransferState()
+		}
+	}
 	for idx, txnEntry := range tbl.txnEntries.entries {
 		if tbl.txnEntries.IsDeleted(idx) {
 			continue

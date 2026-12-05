@@ -149,6 +149,7 @@ type txnStore struct {
 	writeOps      atomic.Uint32
 	tracer        *txnTracer
 	rollbackFiles []string
+	rollbackOnly  atomic.Pointer[rollbackOnlyError]
 
 	isOffline bool
 
@@ -157,6 +158,8 @@ type txnStore struct {
 		cmdMarshal  sync.WaitGroup
 	}
 }
+
+type rollbackOnlyError struct{ err error }
 
 var TxnStoreFactory = func(
 	ctx context.Context,
@@ -273,6 +276,10 @@ func (store *txnStore) CleanupRollbackFiles() {
 	if len(names) > 0 {
 		dbutils.DeleteFiles(store.rt.Fs, names...)
 	}
+}
+
+func (store *txnStore) SetRollbackOnly(err error) {
+	store.rollbackOnly.CompareAndSwap(nil, &rollbackOnlyError{err: err})
 }
 
 func (store *txnStore) BindTxn(txn txnif.AsyncTxn, offline bool) {
@@ -807,6 +814,9 @@ func (store *txnStore) ApplyCommit() (err error) {
 }
 
 func (store *txnStore) Freeze(ctx context.Context) (err error) {
+	if failure := store.rollbackOnly.Load(); failure != nil {
+		return failure.err
+	}
 	for _, db := range store.dbs {
 		if db.NeedRollback() {
 			if err = db.PrepareRollback(); err != nil {

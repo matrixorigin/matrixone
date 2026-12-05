@@ -303,6 +303,7 @@ type TxnStore interface {
 	// by the initiating caller after the transaction has finished applying.
 	AddRollbackFiles(...string)
 	CleanupRollbackFiles()
+	SetRollbackOnly(error)
 
 	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*common.ID) error
 	DoneWaitEvent(cnt int)

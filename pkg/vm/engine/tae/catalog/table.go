@@ -334,6 +334,11 @@ func (entry *TableEntry) CreateObject(
 ) (created *ObjectEntry, err error) {
 	entry.Lock()
 	defer entry.Unlock()
+	// A live object ID is a single catalog claim. Replacing it would let one
+	// transaction roll back another transaction's object of the same name.
+	if entry.getObjectList(opts.IsTombstone).containsObject(opts.Stats.ObjectName().ObjectId()) {
+		return nil, moerr.GetOkExpectedDup()
+	}
 	created = NewObjectEntry(entry, txn, *opts.Stats, dataFactory, opts.IsTombstone)
 	if !opts.Stats.GetAppendable() {
 		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {

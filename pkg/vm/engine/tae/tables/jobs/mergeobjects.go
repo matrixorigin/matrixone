@@ -530,6 +530,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		task.transferTable,
 		task.rt,
 		task.isTombstone,
+		false,
 	); err != nil {
 		return err
 	}
@@ -552,13 +553,25 @@ func HandleMergeEntryInTxn(
 	transferTable *mergesort.TransferTable,
 	rt *dbutils.Runtime,
 	isTombstone bool,
+	fromCN bool,
 ) (createdObjs []*catalog.ObjectEntry, err error) {
 	transferTableOwned := true
+	mutated, mutationPending, completed := false, false, false
 	defer func() {
 		if transferTableOwned && transferTable != nil {
 			transferTable.Release()
 		}
+		if fromCN && !completed && (mutated || mutationPending) {
+			failure := err
+			if failure == nil {
+				failure = moerr.NewInternalErrorNoCtx("CN merge interrupted after catalog mutation")
+			}
+			txn.GetStore().SetRollbackOnly(failure)
+		}
 	}()
+	if len(entry.MergedObjs) == 0 {
+		return nil, moerr.NewInternalErrorNoCtx("merge has no source objects")
+	}
 
 	database, err := txn.GetDatabaseByID(entry.DbId)
 	if err != nil {
@@ -584,9 +597,13 @@ func HandleMergeEntryInTxn(
 			return nil, err
 		}
 		mergedObjs = append(mergedObjs, obj.GetMeta().(*catalog.ObjectEntry))
-		if err = rel.SoftDeleteObject(objID, isTombstone); err != nil {
+		mutationPending = true
+		err = rel.SoftDeleteObject(objID, isTombstone)
+		mutationPending = false
+		if err != nil {
 			return nil, err
 		}
+		mutated = true
 	}
 
 	sorted := false
@@ -634,6 +651,7 @@ func HandleMergeEntryInTxn(
 		transferTable,
 		isTombstone,
 		rt,
+		fromCN,
 	)
 	if err != nil {
 		return nil, err
@@ -649,6 +667,7 @@ func HandleMergeEntryInTxn(
 		return nil, err
 	}
 	entryRegistered = true
+	completed = true
 
 	return createdObjs, nil
 }
