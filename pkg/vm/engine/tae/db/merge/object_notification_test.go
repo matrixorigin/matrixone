@@ -75,6 +75,45 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 	}
 }
 
+func TestObjectOpsDoesNotPostponeEarlierTrigger(t *testing.T) {
+	table := newObjectOpsTestTable(1, 1001)
+	sched := newObjectOpsTestScheduler(table)
+	supp := sched.supps[table.ID()]
+	supp.nextDue = 4 * sched.baseInterval
+	for i := 0; i <= objectOpsTriggerThreshold; i++ {
+		sched.OnCreateNonAppendObject(table)
+	}
+	sched.handleTaskTrigger(sched.generation.Load(), NewMMsgTaskTrigger(table).WithByUser(true))
+	readyAt := supp.todo.readyAt
+
+	sched.drainPendingObjectOps()
+	require.True(t, supp.todo.readyAt.Equal(readyAt))
+	require.Equal(t, sched.baseInterval, supp.nextDue)
+}
+
+func TestObjectOpsQueryAppliesPendingBeforeAnswering(t *testing.T) {
+	table := newObjectOpsTestTable(1, 1001)
+	sched := NewMergeScheduler(
+		time.Minute,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}},
+		&dummyExecutor{},
+		NewStdClock(),
+	)
+	supp := sched.supps[table.ID()]
+	supp.nextDue = 4 * sched.baseInterval
+	supp.todo.readyAt = sched.clock.Now().Add(4 * sched.baseInterval)
+	for i := 0; i <= objectOpsTriggerThreshold; i++ {
+		sched.OnCreateNonAppendObject(table)
+	}
+	answerCh := make(chan *QueryAnswer, 1)
+
+	sched.handleQuery(MMsgQuery{Table: table, Answer: answerCh})
+	answer := <-answerCh
+	require.Empty(t, sched.pendingObjectOps)
+	require.Positive(t, answer.NextCheckDue)
+	require.LessOrEqual(t, answer.NextCheckDue, sched.baseInterval)
+}
+
 func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
 	first := newObjectOpsTestTable(1, 1001)
 	second := newObjectOpsTestTable(1, 1002)

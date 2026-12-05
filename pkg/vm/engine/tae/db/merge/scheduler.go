@@ -1324,6 +1324,9 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 }
 
 func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
+	// A query is also a scheduling barrier: counts completed before its message
+	// was queued must be visible in the answer, not after a later loop iteration.
+	a.drainPendingObjectOps()
 	answer := &QueryAnswer{
 		GlobalAutoMergeOn: !a.allPaused,
 		MsgQueueLen:       len(a.msgChan),
@@ -1438,8 +1441,12 @@ func (a *MergeScheduler) handleObjectOpsN(table catalog.MergeTable, count int) {
 	supp.objectOperations = total % (objectOpsTriggerThreshold + 1)
 	base := a.baseInterval
 	nextEvent := a.clock.Now().Add(base)
-	if supp.nextDue > base || supp.todo.readyAt.After(nextEvent) {
+	if supp.nextDue > base {
 		supp.nextDue = base
+	}
+	// Object pressure may advance scheduling, but must never postpone an
+	// earlier manual or policy trigger handled while these counts were pending.
+	if supp.todo.readyAt.After(nextEvent) {
 		a.pq.Update(supp.todo, nextEvent)
 	}
 }
