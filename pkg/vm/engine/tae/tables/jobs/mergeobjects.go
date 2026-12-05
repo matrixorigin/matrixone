@@ -64,6 +64,7 @@ type mergeObjectsTask struct {
 
 	createdOutputNames       []string
 	createdOutputsRegistered bool
+	cleanupReservation       *tasks.CancellationReservation
 
 	level int8
 	note  string
@@ -467,8 +468,15 @@ func (task *mergeObjectsTask) Name() string {
 }
 
 func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
+	if task.cleanupReservation, err = reserveTaskCleanup(task.rt); err != nil {
+		// Fail before creating output files; no cleanup is needed on this path.
+		return err
+	}
 	phaseDesc := ""
 	defer func() {
+		reservation := task.cleanupReservation
+		task.cleanupReservation = nil
+		defer reservation.Release()
 		if task.arena != nil {
 			task.arena.Reset()
 			objectio.PutArena(task.arena)
@@ -514,7 +522,7 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		}
 		// For IO tasks, dispatch by round robin; scope can be nil. CancelCB
 		// also covers rejection after scheduler admission.
-		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup, CancelReservation: reservation}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
 			logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
 			_ = cleanup()
 		}
@@ -549,11 +557,15 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		task.commitEntry,
 		task.transferTable,
 		task.rt,
+		task.cleanupReservation,
 		task.isTombstone,
 	); err != nil {
 		return err
 	}
 	task.createdOutputsRegistered = true
+	if len(task.createdBObjs) > 0 {
+		task.cleanupReservation = nil
+	}
 
 	if task.isTombstone {
 		v2.TaskTombstoneMergeDurationHistogram.Observe(time.Since(begin).Seconds())
@@ -571,6 +583,7 @@ func HandleMergeEntryInTxn(
 	entry *api.MergeCommitEntry,
 	transferTable *mergesort.TransferTable,
 	rt *dbutils.Runtime,
+	cleanupReservation *tasks.CancellationReservation,
 	isTombstone bool,
 ) (createdObjs []*catalog.ObjectEntry, err error) {
 	transferTableOwned := true
@@ -643,21 +656,9 @@ func HandleMergeEntryInTxn(
 		createdObjs = append(createdObjs, obj.GetMeta().(*catalog.ObjectEntry))
 	}
 
-	var cleanupReservation *tasks.CancellationReservation
-	if len(createdObjs) > 0 {
-		if reserver, ok := rt.Scheduler.(tasks.CancellationReserver); ok {
-			cleanupReservation = reserver.ReserveCancellation()
-			if cleanupReservation == nil {
-				return nil, tasks.ErrSchedule
-			}
-		}
+	if len(createdObjs) == 0 {
+		cleanupReservation = nil
 	}
-	reservationTransferred := false
-	defer func() {
-		if !reservationTransferred && cleanupReservation != nil {
-			cleanupReservation.Release()
-		}
-	}()
 	txnEntry, err := txnentries.NewMergeObjectsEntry(
 		ctx,
 		txn,
@@ -693,7 +694,6 @@ func HandleMergeEntryInTxn(
 		}
 	}
 
-	reservationTransferred = true
 	return createdObjs, nil
 }
 

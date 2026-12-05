@@ -87,6 +87,7 @@ type flushTableTailTask struct {
 
 	createdMergedObjectName    string
 	createdMergedTombstoneName string
+	cleanupReservation         *tasks.CancellationReservation
 
 	mergeRowsCnt, aObjDeletesCnt, tombstoneMergeRowsCnt int
 	createAt                                            time.Time
@@ -290,6 +291,10 @@ var (
 )
 
 func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
+	if task.cleanupReservation, err = reserveTaskCleanup(task.rt); err != nil {
+		// Fail before creating output files; no cleanup is needed on this path.
+		return err
+	}
 	logutil.Info(
 		"[FLUSH-START]",
 		zap.String("task", task.Name()),
@@ -301,6 +306,9 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	phaseDesc := ""
 	mergedFilesRegistered := false
 	defer func() {
+		reservation := task.cleanupReservation
+		task.cleanupReservation = nil
+		defer reservation.Release()
 		// The flush rollback entry owns these files only after LogTxnEntry
 		// succeeds. Until then, retain cleanup ownership in the task on every
 		// error and panic path. The normal path creates no cleanup timer.
@@ -308,20 +316,27 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 			(task.createdMergedObjectName == "" && task.createdMergedTombstoneName == "") {
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		for _, name := range []string{task.createdMergedObjectName, task.createdMergedTombstoneName} {
-			if name == "" {
-				continue
+		cleanup := func() error {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			for _, name := range []string{task.createdMergedObjectName, task.createdMergedTombstoneName} {
+				if name == "" {
+					continue
+				}
+				if deleteErr := dbutils.DeleteFileWithRetry(cleanupCtx, task.rt.Fs, name); deleteErr != nil {
+					logutil.Error(
+						"[FLUSH-CLEANUP-ERR]",
+						zap.String("task", task.Name()),
+						zap.String("file", name),
+						zap.Error(deleteErr),
+					)
+				}
 			}
-			if deleteErr := dbutils.DeleteFileWithRetry(cleanupCtx, task.rt.Fs, name); deleteErr != nil {
-				logutil.Error(
-					"[FLUSH-CLEANUP-ERR]",
-					zap.String("task", task.Name()),
-					zap.String("file", name),
-					zap.Error(deleteErr),
-				)
-			}
+			return nil
+		}
+		ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
+		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+			_ = cleanup()
 		}
 	}()
 	defer func() {
@@ -434,23 +449,12 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-wait LogTxnEntry"
 	inst = time.Now()
-	var cleanupReservation *tasks.CancellationReservation
 	needsCleanup := task.createdMergedObjectName != "" || task.createdMergedTombstoneName != "" ||
 		len(task.aObjMetas) > 0 || len(task.aTombstoneMetas) > 0
+	var entryReservation *tasks.CancellationReservation
 	if needsCleanup {
-		if reserver, ok := task.rt.Scheduler.(tasks.CancellationReserver); ok {
-			cleanupReservation = reserver.ReserveCancellation()
-			if cleanupReservation == nil {
-				return tasks.ErrSchedule
-			}
-		}
+		entryReservation = task.cleanupReservation
 	}
-	reservationTransferred := false
-	defer func() {
-		if !reservationTransferred && cleanupReservation != nil {
-			cleanupReservation.Release()
-		}
-	}()
 	txnEntry, err := txnentries.NewFlushTableTailEntry(
 		ctx,
 		task.txn,
@@ -466,7 +470,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		task.createdTombstoneHandles,
 		task.createdMergedTombstoneName,
 		task.rt,
-		cleanupReservation,
+		entryReservation,
 	)
 	if err != nil {
 		return err
@@ -480,7 +484,9 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	); err != nil {
 		return
 	}
-	reservationTransferred = true
+	if needsCleanup {
+		task.cleanupReservation = nil
+	}
 	mergedFilesRegistered = true
 	statNewFlushEntry := time.Since(inst)
 	/////////////////////
