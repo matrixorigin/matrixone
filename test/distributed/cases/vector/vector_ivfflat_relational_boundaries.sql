@@ -224,6 +224,13 @@ explain insert into saved_extreme_scores
 select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;
 insert into saved_extreme_scores
 select id, inner_product(v,'[1,0]') as d from extreme_scores order by d limit 1;
+-- @regex("Table Function on ivf_search",true)
+explain insert into saved_extreme_scores
+select id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed >= 0 order by d limit 1 by rank with option 'mode=pre';
+insert into saved_extreme_scores
+select id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed >= 0 order by d limit 1 by rank with option 'mode=pre';
 -- @session:id=1{
 select count(*) as row_count from ivfflat_relational_boundaries.saved_extreme_scores;
 -- @session}
@@ -237,6 +244,13 @@ where allowed = 1 order by d limit 1 by rank with option 'mode=post';
 explain insert into saved_filtered_scores
 select 'offset', id, inner_product(v,'[1,0]') as d from extreme_scores
 order by d limit 1 offset 1 by rank with option 'mode=post';
+-- Both keys qualify for PRE. Only the finite score is exposed after OFFSET.
+-- @regex("Table Function on ivf_search[^\r\n]*\r?\n[^\r\n]*Analyze:[^\r\n]*\boutputRows=2\b",true)
+-- @regex("Limit: 1, Offset: 1",true)
+explain analyze select id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed >= 0 order by d limit 1 offset 1 by rank with option 'mode=pre';
+select id from extreme_scores where allowed >= 0
+order by inner_product(v,'[1,0]') limit 1 offset 1 by rank with option 'mode=pre';
 begin;
 insert into saved_filtered_scores
 select 'where', id, inner_product(v,'[1,0]') as d from extreme_scores
@@ -244,6 +258,9 @@ where allowed = 1 order by d limit 1 by rank with option 'mode=post';
 insert into saved_filtered_scores
 select 'offset', id, inner_product(v,'[1,0]') as d from extreme_scores
 order by d limit 1 offset 1 by rank with option 'mode=post';
+insert into saved_filtered_scores
+select 'pre', id, inner_product(v,'[1,0]') as d from extreme_scores
+where allowed >= 0 order by d limit 1 offset 1 by rank with option 'mode=pre';
 commit;
 -- @session:id=1{
 select selection, id, d from ivfflat_relational_boundaries.saved_filtered_scores order by selection;
