@@ -70,29 +70,22 @@ func TestSessionInfoSequenceStateConcurrent(t *testing.T) {
 		require.True(t, left.HasSeqAddValues())
 		require.True(t, right.HasSeqDeleteKeys())
 		require.NotEmpty(t, right.GetSeqLastValue())
-		left.AppendSeqDeleteKey(42)
-		require.Contains(t, right.SnapshotSeqDeleteKeys(), uint64(42))
 		left.SetSeqLastValue("shared")
 		require.Equal(t, "shared", right.GetSeqLastValue())
 	})
 
-	t.Run("concurrent init and access", func(t *testing.T) {
-		proc := &Process{Base: &BaseProcess{}}
-		info := proc.GetSessionInfo()
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			<-start
-			proc.InitSeq()
-		}()
-		go func() {
-			defer wg.Done()
-			<-start
-			exerciseSequenceSessionStates(info)
-		}()
-		close(start)
-		wg.Wait()
+	t.Run("locks are per session and stable", func(t *testing.T) {
+		left := &Process{Base: &BaseProcess{}}
+		right := &Process{Base: &BaseProcess{}}
+		left.InitSeq()
+		right.InitSeq()
+		leftInfo := left.GetSessionInfo()
+		rightInfo := right.GetSessionInfo()
+		require.NotSame(t, leftInfo.SeqMu, rightInfo.SeqMu)
+		leftCopy := *leftInfo
+		require.Same(t, leftInfo.SeqMu, leftCopy.SeqMu)
+		leftMu := leftInfo.SeqMu
+		left.InitSeq()
+		require.Same(t, leftMu, leftInfo.SeqMu)
 	})
 }

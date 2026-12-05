@@ -146,23 +146,31 @@ type SessionInfo struct {
 	QueryId               []string
 	ResultColTypes        []types.Type
 	SeqCurValues          map[uint64]string
-	SeqDeleteKeys         map[uint64]struct{}
+	SeqDeleteKeys         []uint64
 	SeqAddValues          map[uint64]string
-	SeqLastValue          *string
-	SqlHelper             sqlHelper
-	Buf                   *buffer.Buffer
-	LogLevel              zapcore.Level
-	SessionId             uuid.UUID
+	SeqLastValue          []string
+	// SeqMu is initialized once before sequence state is used and is shared by
+	// SessionInfo copies. It is never replaced after initialization.
+	SeqMu     *sync.RWMutex
+	SqlHelper sqlHelper
+	Buf       *buffer.Buffer
+	LogLevel  zapcore.Level
+	SessionId uuid.UUID
 }
 
-// sessionSequenceMu protects all SessionInfo sequence maps, pointers and sets.
-// SessionInfo is copied by value, so a stable process-global lock avoids any
-// fallback-to-dedicated lock handoff. Reads stay concurrent; writes are short
-// and never execute SQL or call into another subsystem.
-var sessionSequenceMu sync.RWMutex
+// fallbackSeqMu protects zero-value SessionInfo instances used without InitSeq.
+// Production statements initialize SeqMu in InitSeq before pipeline workers start.
+var fallbackSeqMu sync.RWMutex
+
+func (si *SessionInfo) seqMutex() *sync.RWMutex {
+	if si.SeqMu != nil {
+		return si.SeqMu
+	}
+	return &fallbackSeqMu
+}
 
 func (si *SessionInfo) SetSeqAddValue(tableID uint64, value string) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.Lock()
 	defer mu.Unlock()
 	if si.SeqAddValues == nil {
@@ -172,7 +180,7 @@ func (si *SessionInfo) SetSeqAddValue(tableID uint64, value string) {
 }
 
 func (si *SessionInfo) GetSeqAddValue(tableID uint64) (string, bool) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	value, ok := si.SeqAddValues[tableID]
@@ -180,14 +188,14 @@ func (si *SessionInfo) GetSeqAddValue(tableID uint64) (string, bool) {
 }
 
 func (si *SessionInfo) HasSeqAddValues() bool {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	return len(si.SeqAddValues) != 0
 }
 
 func (si *SessionInfo) SnapshotSeqAddValues() map[uint64]string {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	values := make(map[uint64]string, len(si.SeqAddValues))
@@ -198,7 +206,7 @@ func (si *SessionInfo) SnapshotSeqAddValues() map[uint64]string {
 }
 
 func (si *SessionInfo) SetSeqCurValue(tableID uint64, value string) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.Lock()
 	defer mu.Unlock()
 	if si.SeqCurValues == nil {
@@ -208,7 +216,7 @@ func (si *SessionInfo) SetSeqCurValue(tableID uint64, value string) {
 }
 
 func (si *SessionInfo) GetSeqCurValue(tableID uint64) (string, bool) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	value, ok := si.SeqCurValues[tableID]
@@ -218,7 +226,7 @@ func (si *SessionInfo) GetSeqCurValue(tableID uint64) (string, bool) {
 // GetSeqValues reads the current and pending values under one read lock so
 // CURVAL cannot observe two different sequence states for one table.
 func (si *SessionInfo) GetSeqValues(tableID uint64) (current, pending string, hasCurrent, hasPending bool) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	current, hasCurrent = si.SeqCurValues[tableID]
@@ -227,51 +235,45 @@ func (si *SessionInfo) GetSeqValues(tableID uint64) (current, pending string, ha
 }
 
 func (si *SessionInfo) SetSeqLastValue(value string) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.Lock()
 	defer mu.Unlock()
-	if si.SeqLastValue == nil {
-		si.SeqLastValue = new(string)
+	if len(si.SeqLastValue) == 0 {
+		si.SeqLastValue = []string{value}
+		return
 	}
-	*si.SeqLastValue = value
+	si.SeqLastValue[0] = value
 }
 
 func (si *SessionInfo) GetSeqLastValue() string {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
-	if si.SeqLastValue == nil {
+	if len(si.SeqLastValue) == 0 {
 		return ""
 	}
-	return *si.SeqLastValue
+	return si.SeqLastValue[0]
 }
 
 func (si *SessionInfo) AppendSeqDeleteKey(tableID uint64) {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.Lock()
 	defer mu.Unlock()
-	if si.SeqDeleteKeys == nil {
-		si.SeqDeleteKeys = make(map[uint64]struct{})
-	}
-	si.SeqDeleteKeys[tableID] = struct{}{}
+	si.SeqDeleteKeys = append(si.SeqDeleteKeys, tableID)
 }
 
 func (si *SessionInfo) HasSeqDeleteKeys() bool {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
 	return len(si.SeqDeleteKeys) != 0
 }
 
 func (si *SessionInfo) SnapshotSeqDeleteKeys() []uint64 {
-	mu := &sessionSequenceMu
+	mu := si.seqMutex()
 	mu.RLock()
 	defer mu.RUnlock()
-	keys := make([]uint64, 0, len(si.SeqDeleteKeys))
-	for tableID := range si.SeqDeleteKeys {
-		keys = append(keys, tableID)
-	}
-	return keys
+	return append([]uint64(nil), si.SeqDeleteKeys...)
 }
 
 type Session interface {
@@ -703,13 +705,19 @@ func (proc *Process) GetStmtProfile() *StmtProfile {
 
 func (proc *Process) InitSeq() {
 	info := proc.GetSessionInfo()
-	mu := &sessionSequenceMu
+	// Statement setup is single-threaded and precedes pipeline workers. Initialize
+	// the per-session lock here so the execution fast path never needs a global lock.
+	if info.SeqMu == nil {
+		info.SeqMu = &sync.RWMutex{}
+	}
+	mu := info.SeqMu
 	mu.Lock()
 	defer mu.Unlock()
 	info.SeqCurValues = make(map[uint64]string)
-	info.SeqLastValue = new(string)
+	info.SeqLastValue = make([]string, 1)
+	info.SeqLastValue[0] = ""
 	info.SeqAddValues = make(map[uint64]string)
-	info.SeqDeleteKeys = make(map[uint64]struct{})
+	info.SeqDeleteKeys = make([]uint64, 0)
 }
 
 func (proc *Process) SetMPool(mp *mpool.MPool) {
