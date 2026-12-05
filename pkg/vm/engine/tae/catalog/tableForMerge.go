@@ -47,6 +47,9 @@ type MergeNotifierOnCatalog interface {
 	// locks. Object operations may be coalesced by table, but their count must be
 	// preserved. CreateNonAppendObject only triggers merge work; rollback is fine.
 	OnCreateNonAppendObject(table MergeTable)
+	// OnCreateTableRollback reports terminal rollback of an uncommitted table
+	// creation. Implementations must not block on scheduler capacity.
+	OnCreateTableRollback(table MergeTable)
 }
 
 type CatalogEventSource interface {
@@ -79,6 +82,9 @@ type MergeTable interface {
 	GetNameDesc() string
 	ID() uint64
 	HasDropCommitted() bool
+	// IsCreateRolledBack reports terminal rollback of an uncommitted creation.
+	// Unlike HasDropCommitted, it needs no committed delete node.
+	IsCreateRolledBack() bool
 
 	IsSpecialBigTable() bool // upgrade: old objects in big table is not merged by default
 	IsFromPublication() bool // check if table is created by publication, should skip merge
@@ -159,6 +165,10 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+func (t TNMergeTable) IsCreateRolledBack() bool {
+	return t.TableEntry.createRolledBack.Load()
 }
 
 func (t TNMergeTable) IsSpecialBigTable() bool {

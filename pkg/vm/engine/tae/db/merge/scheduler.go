@@ -225,6 +225,9 @@ func (a *MergeScheduler) OnCreateTableCommit(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
+	if table.IsCreateRolledBack() {
+		return
+	}
 	a.objectOpsMu.Lock()
 	if a.pendingObjectOps == nil {
 		a.pendingObjectOps = make(map[uint64]pendingObjectOps)
@@ -237,6 +240,19 @@ func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
 
 	// Coalesced notifications need a wake-up, not one queue slot per object.
 	// A nil channel (manually constructed scheduler) is deliberately a no-op.
+	select {
+	case a.objectWake <- struct{}{}:
+	default:
+	}
+}
+
+// OnCreateTableRollback drops pending operations for a table creation that
+// will never register. The wake also makes an in-flight drain re-check the
+// terminal state instead of re-queueing a stale snapshot.
+func (a *MergeScheduler) OnCreateTableRollback(table catalog.MergeTable) {
+	a.objectOpsMu.Lock()
+	delete(a.pendingObjectOps, table.ID())
+	a.objectOpsMu.Unlock()
 	select {
 	case a.objectWake <- struct{}{}:
 	default:
@@ -1361,6 +1377,9 @@ func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
 }
 
 func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
+	if table.IsCreateRolledBack() {
+		return
+	}
 	if supp := a.supps[table.ID()]; supp != nil {
 		// ALTER commits publish a new table projection under the same ID.
 		// Preserve the queue, in-flight accounting and one-shot retries.
@@ -1459,7 +1478,9 @@ func (a *MergeScheduler) drainPendingObjectOps() {
 	a.objectOpsMu.Unlock()
 	deferred := make([]pendingObjectOps, 0)
 	for _, change := range pending {
-		if a.supps[change.table.ID()] == nil && !change.table.HasDropCommitted() {
+		if a.supps[change.table.ID()] == nil &&
+			!change.table.HasDropCommitted() &&
+			!change.table.IsCreateRolledBack() {
 			// The table registration message may still be queued behind this
 			// object notification. Retain the count for handleAddTable instead
 			// of losing it through cross-channel reordering.

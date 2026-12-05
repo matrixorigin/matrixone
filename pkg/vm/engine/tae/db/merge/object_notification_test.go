@@ -343,3 +343,89 @@ func TestObjectNotificationDoesNotWaitForMsgChan(t *testing.T) {
 	// The scheduler, rather than the test, may now drain the legacy queue.
 	require.LessOrEqual(t, len(sched.msgChan), 1)
 }
+
+func newCreateRollbackFixture(t *testing.T, tableID uint64) (*MergeScheduler, *catalog.TableEntry, catalog.MergeTable) {
+	cata := catalog.MockCatalog(nil)
+	t.Cleanup(func() { cata.Close() })
+	txnMgr := txnbase.NewTxnManager(
+		catalog.MockTxnStoreFactory(cata),
+		catalog.MockTxnFactory(cata),
+		types.NewMockHLCClock(1),
+	)
+	txnMgr.Start(context.Background())
+	t.Cleanup(txnMgr.Stop)
+	txn, err := txnMgr.StartTxn(nil)
+	require.NoError(t, err)
+	db, err := cata.CreateDBEntry("rollback_db", "", "", txn)
+	require.NoError(t, err)
+	entry, err := db.CreateTableEntryWithTableId(
+		catalog.NewEmptySchema("rollback_test"), txn, nil, tableID,
+	)
+	require.NoError(t, err)
+	sched := newObjectOpsTestScheduler()
+	cata.SetMergeNotifier(sched)
+	stats := newTestObjectStats(t, 1, 2, 1024, 10, 1, nil, 0)
+	_, err = entry.CreateObject(txn, &objectio.CreateObjOpt{Stats: stats}, nil)
+	require.NoError(t, err)
+	return sched, entry, catalog.ToMergeTable(entry)
+}
+
+func TestObjectOpsCreateRollbackReclaimsPending(t *testing.T) {
+	sched, entry, table := newCreateRollbackFixture(t, 1001)
+	sched.drainPendingObjectOps()
+	require.Len(t, sched.pendingObjectOps, 1)
+
+	require.NoError(t, entry.PrepareRollback())
+	require.True(t, table.IsCreateRolledBack())
+	require.Empty(t, sched.pendingObjectOps)
+
+	// A late object notification or stale registration cannot resurrect the
+	// rolled-back table after its terminal state has been published.
+	sched.OnCreateNonAppendObject(table)
+	sched.handleAddTable(table)
+	sched.drainPendingObjectOps()
+	require.Empty(t, sched.pendingObjectOps)
+	require.Empty(t, sched.supps)
+}
+
+type rollbackObservedMergeTable struct {
+	catalog.MergeTable
+	atCheck chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (t *rollbackObservedMergeTable) IsCreateRolledBack() bool {
+	t.once.Do(func() { close(t.atCheck) })
+	<-t.release
+	return t.MergeTable.IsCreateRolledBack()
+}
+
+func TestObjectOpsCreateRollbackDuringDrain(t *testing.T) {
+	sched, entry, table := newCreateRollbackFixture(t, 1001)
+	observed := &rollbackObservedMergeTable{
+		MergeTable: table,
+		atCheck:    make(chan struct{}),
+		release:    make(chan struct{}),
+	}
+	sched.objectOpsMu.Lock()
+	change := sched.pendingObjectOps[table.ID()]
+	change.table = observed
+	sched.pendingObjectOps[table.ID()] = change
+	sched.objectOpsMu.Unlock()
+
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(observed.release) }) }
+	defer release()
+	drained := make(chan struct{})
+	go func() {
+		sched.drainPendingObjectOps()
+		close(drained)
+	}()
+	waitMergeNotification(t, observed.atCheck, "pending drain terminal-state check")
+	require.NoError(t, entry.PrepareRollback())
+	release()
+	waitMergeNotification(t, drained, "drain completion after rollback")
+	require.True(t, table.IsCreateRolledBack())
+	require.Empty(t, sched.pendingObjectOps)
+}
