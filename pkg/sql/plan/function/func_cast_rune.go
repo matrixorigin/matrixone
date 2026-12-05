@@ -51,12 +51,23 @@ func castRune(
 	length int, mode castMode, allowTrailingSpaceTrim bool,
 ) error {
 	from, to := parameters[0], parameters[1]
-	if fromType := *from.GetType(); fromType.Oid.IsRune() {
-		str := vector.NewVec(fromType.RuneStringType(), proc.Mp())
-		defer str.Free(proc.Mp())
-		if err := runesToStrings(from, str, length, proc); err != nil {
+	if from.GetType().Oid.IsRune() {
+		// A CHAR reads padded under PAD_CHAR_TO_FULL_LENGTH, except as a
+		// comparison operand, which is PAD SPACE.
+		padChar := false
+		if mode != castModeComparison && !from.GetType().IsRuneVarchar() {
+			var err error
+			if padChar, err = process.ResolvePadCharToFullLength(proc); err != nil {
+				return err
+			}
+		}
+		// The text keeps the source's constness, so a constant source keeps
+		// the string cast's constant-value diagnostics.
+		str, err := vector.RuneTextVector(from, padChar, proc.Mp())
+		if err != nil {
 			return err
 		}
+		defer str.Free(proc.Mp())
 		from = str
 		if !to.GetType().Oid.IsRune() {
 			return newCast([]*vector.Vector{from, to}, result, proc, length, mode, allowTrailingSpaceTrim)
@@ -76,41 +87,6 @@ func castRune(
 		return err
 	}
 	return stringsToRunes(str.GetResultVector(), toType, result, length)
-}
-
-// runesToStrings appends the UTF-8 text of rows [0, length) of src, a RuneX
-// vector, to dst, a string vector.
-func runesToStrings(src, dst *vector.Vector, length int, proc *process.Process) error {
-	switch src.GetType().Oid {
-	case types.T_rune1:
-		return appendRunesAsStrings[types.Rune1](src, dst, length, proc)
-	case types.T_rune2:
-		return appendRunesAsStrings[types.Rune2](src, dst, length, proc)
-	case types.T_rune3:
-		return appendRunesAsStrings[types.Rune3](src, dst, length, proc)
-	case types.T_rune4:
-		return appendRunesAsStrings[types.Rune4](src, dst, length, proc)
-	}
-	return moerr.NewInternalErrorNoCtxf("not a rune type: %s", src.GetType())
-}
-
-func appendRunesAsStrings[R types.RuneT](src, dst *vector.Vector, length int, proc *process.Process) error {
-	p := vector.GenerateFunctionFixedTypeParameter[R](src)
-	var buf []byte
-	for i := uint64(0); i < uint64(length); i++ {
-		v, null := p.GetValue(i)
-		if null {
-			if err := vector.AppendBytes(dst, nil, true, proc.Mp()); err != nil {
-				return err
-			}
-			continue
-		}
-		buf = types.RuneToBytes(buf[:0], v)
-		if err := vector.AppendBytes(dst, buf, false, proc.Mp()); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // stringsToRunes packs rows [0, length) of src, a string vector already cast

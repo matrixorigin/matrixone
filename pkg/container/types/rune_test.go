@@ -289,3 +289,56 @@ func TestRuneRawUTF8(t *testing.T) {
 	_, ok := AppendRuneValueUTF8(nil, "a")
 	require.False(t, ok)
 }
+
+// TestRuneStorageType: CHAR(N) / VARCHAR(N), N <= 4, of a bytewise
+// collation is stored as RuneN of the same kind, and is declared back as
+// itself; anything else keeps its type.
+func TestRuneStorageType(t *testing.T) {
+	for n := int32(1); n <= MaxRuneLen+1; n++ {
+		for _, oid := range []T{T_char, T_varchar} {
+			for _, charset := range []uint8{CharsetLegacy, CharsetUTF8MB4Bin, CharsetUTF8, CharsetBinary,
+				CharsetUTF8MB4UnicodeCI, CharsetUTF8MB3UnicodeCI} {
+				str := New(oid, n, 0)
+				str.Charset = charset
+				if IsUnicodeCollation(charset) {
+					str.CollationVersion = CollationVersionV1
+				}
+				typ, ok := str.RuneStorageType()
+				bytewise := charset == CharsetLegacy || charset == CharsetUTF8MB4Bin || charset == CharsetUTF8
+				require.Equal(t, n <= MaxRuneLen && bytewise, ok, "%s(%d) charset %d", oid, n, charset)
+				if !ok {
+					require.Equal(t, str, str.DeclaredType())
+					continue
+				}
+				require.Equal(t, int(n), typ.Oid.RuneLen())
+				require.Equal(t, oid == T_varchar, typ.IsRuneVarchar())
+				require.Equal(t, str, typ.DeclaredType())
+			}
+		}
+	}
+	for _, typ := range []Type{T_text.ToType(), T_int32.ToType(), New(T_binary, 2, 0)} {
+		_, ok := typ.RuneStorageType()
+		require.False(t, ok)
+		require.Equal(t, typ, typ.DeclaredType())
+	}
+}
+
+// TestPackerEncodeRawRune: a RuneX key packs exactly as its text.
+func TestPackerEncodeRawRune(t *testing.T) {
+	for _, oid := range runeOids {
+		typ, _ := NewRuneType(int32(oid.RuneLen()), true, CharsetUTF8)
+		for _, s := range runeSamples() {
+			if utf8.RuneCountInString(s) > oid.RuneLen() {
+				continue
+			}
+			v, err := ParseValue(typ, s, nil)
+			require.NoError(t, err)
+			got, want := NewPacker(), NewPacker()
+			got.EncodeRawRune(EncodeValue(v, oid))
+			want.EncodeStringType([]byte(s))
+			require.Equal(t, want.Bytes(), got.Bytes(), "%q", s)
+			got.Close()
+			want.Close()
+		}
+	}
+}

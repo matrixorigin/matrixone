@@ -115,6 +115,26 @@ func (t Type) RuneStringType() Type {
 	return typ
 }
 
+// RuneStorageType returns the RuneX type that stores the string type t: a
+// CHAR(N) or VARCHAR(N), 1 <= N <= MaxRuneLen, whose collation compares and
+// hashes equal values bytewise (legacy, utf8mb4_bin, utf8mb4_general_ci).
+// RuneX equality and hashing are bytewise on the code points, so a Unicode
+// collation or the binary charset keeps its string type.
+func (t Type) RuneStorageType() (Type, bool) {
+	if t.Oid != T_char && t.Oid != T_varchar {
+		return Type{}, false
+	}
+	if t.Charset != CharsetLegacy && t.Charset != CharsetUTF8MB4Bin && t.Charset != CharsetUTF8 {
+		return Type{}, false
+	}
+	typ, ok := NewRuneType(t.Width, t.Oid == T_varchar, t.Charset)
+	if !ok {
+		return Type{}, false
+	}
+	typ.CollationVersion = t.CollationVersion
+	return typ, true
+}
+
 // runeSlots views the slots of a RuneX value.
 func runeSlots[R RuneT](v *R) []uint32 {
 	return unsafe.Slice((*uint32)(unsafe.Pointer(v)), unsafe.Sizeof(*v)/4)
@@ -303,4 +323,14 @@ func AppendRuneValueUTF8(buf []byte, v any) ([]byte, bool) {
 		return RuneToBytes(buf, r), true
 	}
 	return buf, false
+}
+
+// DeclaredType returns the type DDL declared for a column stored as t: the
+// CHAR(N) / VARCHAR(N) a RuneX stands for, and t itself for any other type.
+// Metadata (DESCRIBE, information_schema) describes a column by it.
+func (t Type) DeclaredType() Type {
+	if t.Oid.IsRune() {
+		return t.RuneStringType()
+	}
+	return t
 }

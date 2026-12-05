@@ -1,0 +1,563 @@
+set map_short_char_type = on;
+drop database if exists rune_types;
+create database rune_types;
+use rune_types;
+create table r1 (
+id int primary key,
+c1 char(1),
+c4 char(4) not null default 'ab',
+v2 varchar(2),
+v4 varchar(4) collate utf8mb4_bin,
+c5 char(5),
+vu varchar(3) collate utf8mb4_unicode_ci,
+b2 binary(2),
+vb varchar(3) character set binary,
+ch char
+);
+select attname, hex(substring(atttyp, 2, 1)) as oid, mo_show_visible_bin(atttyp, 3) as declared
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname = 'r1' and attnum > 0 and attname not like '\_\_mo%'
+order by attnum;
+➤ attname[12,256,0]  ¦  oid[12,8,0]  ¦  declared[12,65535,0]  𝄀
+id  ¦  16  ¦  int  𝄀
+c1  ¦  4D  ¦  char(1)  𝄀
+c4  ¦  50  ¦  char(4)  𝄀
+v2  ¦  4E  ¦  varchar(2)  𝄀
+v4  ¦  50  ¦  varchar(4)  𝄀
+c5  ¦  3C  ¦  char(5)  𝄀
+vu  ¦  3D  ¦  varchar(3)  𝄀
+b2  ¦  40  ¦  binary(2)  𝄀
+vb  ¦  41  ¦  varbinary(3)  𝄀
+ch  ¦  4D  ¦  char(1)
+show create table r1;
+➤ Table[12,2,0]  ¦  Create Table[12,396,0]  𝄀
+r1  ¦  CREATE TABLE `r1` (
+  `id` int NOT NULL,
+  `c1` char(1) DEFAULT NULL,
+  `c4` char(4) NOT NULL DEFAULT 'ab',
+  `v2` varchar(2) DEFAULT NULL,
+  `v4` varchar(4) COLLATE utf8mb4_bin DEFAULT NULL,
+  `c5` char(5) DEFAULT NULL,
+  `vu` varchar(3) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `b2` binary(2) DEFAULT NULL,
+  `vb` varbinary(3) DEFAULT NULL,
+  `ch` char(1) DEFAULT NULL,
+  PRIMARY KEY (`id`)
+)
+desc r1;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+id  ¦  int  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
+c1  ¦  char(1)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+c4  ¦  char(4)  ¦  NO  ¦    ¦  ab  ¦    ¦    𝄀
+v2  ¦  varchar(2)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+v4  ¦  varchar(4)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+c5  ¦  char(5)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+vu  ¦  varchar(3)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+b2  ¦  binary(2)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+vb  ¦  varbinary(3)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+ch  ¦  char(1)  ¦  YES  ¦    ¦  null  ¦    ¦  
+select column_name, data_type, column_type, character_maximum_length, character_octet_length, collation_name
+from information_schema.columns
+where table_schema = 'rune_types' and table_name = 'r1'
+order by ordinal_position;
+➤ column_name[12,256,0]  ¦  data_type[12,65535,0]  ¦  column_type[12,65535,0]  ¦  character_maximum_length[-5,64,0]  ¦  character_octet_length[-5,64,0]  ¦  collation_name[12,18,0]  𝄀
+id  ¦  int  ¦  int  ¦  null  ¦  null  ¦  null  𝄀
+c1  ¦  char  ¦  char(1)  ¦  1  ¦  4  ¦  utf8mb4_general_ci  𝄀
+c4  ¦  char  ¦  char(4)  ¦  4  ¦  16  ¦  utf8mb4_general_ci  𝄀
+v2  ¦  varchar  ¦  varchar(2)  ¦  2  ¦  8  ¦  utf8mb4_general_ci  𝄀
+v4  ¦  varchar  ¦  varchar(4)  ¦  4  ¦  16  ¦  utf8mb4_bin  𝄀
+c5  ¦  char  ¦  char(5)  ¦  5  ¦  20  ¦  utf8mb4_general_ci  𝄀
+vu  ¦  varchar  ¦  varchar(3)  ¦  3  ¦  12  ¦  utf8mb4_unicode_ci  𝄀
+b2  ¦  binary  ¦  binary(2)  ¦  2  ¦  2  ¦  null  𝄀
+vb  ¦  varbinary  ¦  varbinary(3)  ¦  3  ¦  3  ¦  null  𝄀
+ch  ¦  char  ¦  char(1)  ¦  1  ¦  4  ¦  utf8mb4_general_ci
+insert into r1 (id, c1, c4, v2, v4) values (1, 'a', 'abcd', 'xy', 'wxyz');
+insert into r1 (id, c1, c4, v2, v4) values (2, '中', '中文 ', 'é ', '😀 b ');
+insert into r1 (id, c1, c4, v2, v4) values (3, '', '', '', '');
+insert into r1 (id) values (4);
+insert into r1 (id, c1, c4, v2, v4) values (5, null, 'ab  ', null, null);
+select id, c1, c4, v2, v4, length(c4), char_length(c4), length(v4), concat('[', c4, ']', v2, ']') from r1 order by id;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  v2[12,2,0]  ¦  v4[12,4,0]  ¦  length(c4)[-5,64,0]  ¦  char_length(c4)[-5,64,0]  ¦  length(v4)[-5,64,0]  ¦  concat([, c4, ], v2, ])[12,9,0]  𝄀
+1  ¦  a  ¦  abcd  ¦  xy  ¦  wxyz  ¦  4  ¦  4  ¦  4  ¦  [abcd]xy]  𝄀
+2  ¦  中  ¦  中文  ¦  é   ¦  😀 b   ¦  6  ¦  2  ¦  7  ¦  [中文]é ]  𝄀
+3  ¦    ¦    ¦    ¦    ¦  0  ¦  0  ¦  0  ¦  []]  𝄀
+4  ¦  null  ¦  ab  ¦  null  ¦  null  ¦  2  ¦  2  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  ab  ¦  null  ¦  null  ¦  2  ¦  2  ¦  null  ¦  null
+insert into r1 (id, c1) values (6, 'ab');
+Data truncation: Can't cast 'ab' to CHAR type. Src length 2 is larger than Dest length 1
+insert into r1 (id, c4) values (6, 'abcde');
+Data truncation: Can't cast 'abcde' to CHAR type. Src length 5 is larger than Dest length 4
+insert into r1 (id, v2) values (6, 'abc');
+Data truncation: Can't cast 'abc' to VARCHAR type. Src length 3 is larger than Dest length 2
+insert into r1 (id, c4) values (6, concat('a', char(0), 'b'));
+invalid input: a NUL character cannot be stored in a CHAR or VARCHAR of 4 or fewer characters
+insert into r1 (id, c1) values (6, 'a   ');
+select id, c1, length(c1) from r1 where id = 6;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  length(c1)[-5,64,0]  𝄀
+6  ¦  a  ¦  1
+delete from r1 where id = 6;
+select id from r1 where c4 = 'ab' order by id;
+➤ id[4,32,0]  𝄀
+4  𝄀
+5
+select id from r1 where c4 = 'ab   ' order by id;
+➤ id[4,32,0]  𝄀
+4  𝄀
+5
+select id from r1 where v4 = '😀 b' order by id;
+➤ id[4,32,0]
+select id from r1 where v4 = '😀 b ' order by id;
+➤ id[4,32,0]  𝄀
+2
+select id from r1 where c4 > 'ab' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from r1 where c4 between 'a' and 'abcz' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4  𝄀
+5
+select id from r1 where c1 in ('a', '中') order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from r1 where c4 like 'ab%' order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+4  𝄀
+5
+select id from r1 where c4 = v4 order by id;
+➤ id[4,32,0]  𝄀
+3
+select c4 from r1 order by c4, id;
+➤ c4[1,4,0]  𝄀
+  𝄀
+ab  𝄀
+ab  𝄀
+abcd  𝄀
+中文
+select c4 from r1 order by c4 desc, id;
+➤ c4[1,4,0]  𝄀
+中文  𝄀
+abcd  𝄀
+ab  𝄀
+ab  𝄀
+
+select c4, count(*) from r1 group by c4 order by c4;
+➤ c4[1,4,0]  ¦  count(*)[-5,64,0]  𝄀
+  ¦  1  𝄀
+ab  ¦  2  𝄀
+abcd  ¦  1  𝄀
+中文  ¦  1
+select distinct c4 from r1 order by c4;
+➤ c4[1,4,0]  𝄀
+  𝄀
+ab  𝄀
+abcd  𝄀
+中文
+select min(c4), max(c4), min(v4), max(v4), count(distinct c4) from r1;
+➤ min(c4)[1,4,0]  ¦  max(c4)[1,4,0]  ¦  min(v4)[12,4,0]  ¦  max(v4)[12,4,0]  ¦  count(distinct c4)[-5,64,0]  𝄀
+  ¦  中文  ¦    ¦  😀 b   ¦  4
+create table r2 (k varchar(4) primary key, name varchar(20));
+insert into r2 values ('ab', 'short'), ('abcd', 'full'), ('中文', 'cjk'), ('', 'empty');
+select r1.id, r2.name from r1 join r2 on r1.c4 = r2.k order by r1.id;
+➤ id[4,32,0]  ¦  name[12,20,0]  𝄀
+1  ¦  full  𝄀
+2  ¦  cjk  𝄀
+3  ¦  empty  𝄀
+4  ¦  short  𝄀
+5  ¦  short
+select r1.id, r2.name from r1 left join r2 on r1.c4 = r2.k order by r1.id;
+➤ id[4,32,0]  ¦  name[12,20,0]  𝄀
+1  ¦  full  𝄀
+2  ¦  cjk  𝄀
+3  ¦  empty  𝄀
+4  ¦  short  𝄀
+5  ¦  short
+create table r3 (k varchar(10));
+insert into r3 values ('ab'), ('abcd'), ('nope');
+select r1.id, r3.k from r1 join r3 on r1.c4 = r3.k order by r1.id;
+➤ id[4,32,0]  ¦  k[12,10,0]  𝄀
+1  ¦  abcd  𝄀
+4  ¦  ab  𝄀
+5  ¦  ab
+select c4 from r1 union select k from r2 order by 1;
+➤ c4[12,4,0]  𝄀
+  𝄀
+ab  𝄀
+abcd  𝄀
+中文
+select c4 from r1 intersect select k from r2 order by 1;
+➤ c4[12,4,0]  𝄀
+  𝄀
+ab  𝄀
+abcd  𝄀
+中文
+select c1 from r1 union all select c4 from r1 order by 1;
+➤ c1[1,4,0]  𝄀
+null  𝄀
+null  𝄀
+  𝄀
+  𝄀
+a  𝄀
+ab  𝄀
+ab  𝄀
+abcd  𝄀
+中  𝄀
+中文
+select upper(c4), lower(c4), reverse(c4), substring(c4, 2), concat(c4, v2), lpad(c1, 3, '*'), replace(c4, 'b', 'B') from r1 where id = 1;
+➤ upper(c4)[12,4,0]  ¦  lower(c4)[12,4,0]  ¦  reverse(c4)[12,4,0]  ¦  substring(c4, 2)[12,4,0]  ¦  concat(c4, v2)[12,6,0]  ¦  lpad(c1, 3, *)[12,3,0]  ¦  replace(c4, b, B)[12,4,0]  𝄀
+ABCD  ¦  abcd  ¦  dcba  ¦  bcd  ¦  abcdxy  ¦  **a  ¦  aBcd
+select hex(c4), ascii(c1), instr(c4, 'c'), left(v4, 2), trim(v4) from r1 where id in (1, 2) order by id;
+➤ hex(c4)[12,32,0]  ¦  ascii(c1)[4,32,0]  ¦  instr(c4, c)[-5,64,0]  ¦  left(v4, 2)[12,4,0]  ¦  trim(v4)[12,4,0]  𝄀
+61626364  ¦  97  ¦  3  ¦  wx  ¦  wxyz  𝄀
+E4B8ADE69687  ¦  228  ¦  0  ¦  😀   ¦  😀 b
+select cast(c4 as char(2)), cast(c4 as varchar(10)), cast(c4 as signed) from r1 where id = 3;
+➤ cast(c4 as char(2))[1,2,0]  ¦  cast(c4 as varchar(10))[12,10,0]  ¦  cast(c4 as signed)[-5,64,0]  𝄀
+  ¦    ¦  0
+select coalesce(c1, v2, 'none'), ifnull(v2, c4), if(id > 2, c1, c4), case when id = 1 then c4 else v4 end from r1 order by id;
+➤ coalesce(c1, v2, none)[12,4,0]  ¦  ifnull(v2, c4)[12,4,0]  ¦  if(id > 2, c1, c4)[12,4,0]  ¦  case when id = 1 then c4 else v4 end[12,4,0]  𝄀
+a  ¦  xy  ¦  abcd  ¦  abcd  𝄀
+中  ¦  é   ¦  中文  ¦  😀 b   𝄀
+  ¦    ¦    ¦    𝄀
+none  ¦  ab  ¦  null  ¦  null  𝄀
+none  ¦  ab  ¦  null  ¦  null
+create table r4 (a char(3), b varchar(2), c int, primary key (a, b));
+insert into r4 values ('x', 'y', 1), ('x', 'z', 2), ('中', 'y', 3);
+insert into r4 values ('x  ', 'y', 4);
+Duplicate entry '(x,y)' for key '(a,b)'
+create unique index r4_c on r4 (c);
+create index r4_b on r4 (b);
+select * from r4 where b = 'y' order by a;
+➤ a[1,3,0]  ¦  b[12,2,0]  ¦  c[4,32,0]  𝄀
+x  ¦  y  ¦  1  𝄀
+中  ¦  y  ¦  3
+select * from r4 where a = 'x' and b = 'z';
+➤ a[1,3,0]  ¦  b[12,2,0]  ¦  c[4,32,0]  𝄀
+x  ¦  z  ¦  2
+create table r5 (u char(2) unique key, n int);
+insert into r5 values ('a', 1), ('b', 2);
+insert into r5 values ('a ', 3);
+Duplicate entry 'a' for key 'u'
+insert into r5 values ('a', 4) on duplicate key update n = n + 10;
+select * from r5 order by u;
+➤ u[1,2,0]  ¦  n[4,32,0]  𝄀
+a  ¦  11  𝄀
+b  ¦  2
+update r5 set u = 'c' where n = 2;
+select * from r5 order by u;
+➤ u[1,2,0]  ¦  n[4,32,0]  𝄀
+a  ¦  11  𝄀
+c  ¦  2
+create table rf (k char(2) primary key, w varchar(4), c4 char(4), fulltext index rf_w (w), fulltext index rf_wc (w, c4));
+insert into rf values ('k1', 'abc', 'zz'), ('k2', 'abc', 'qq'), ('中', 'de', 'zz');
+select k from rf where match(w) against('abc') order by k;
+➤ k[1,2,0]  𝄀
+k1  𝄀
+k2
+select k from rf where match(w) against('de');
+➤ k[1,2,0]  𝄀
+中
+select k from rf where match(w, c4) against('zz') order by k;
+➤ k[1,2,0]  𝄀
+k1  𝄀
+中
+select k from rf where match(w) against('+abc' in boolean mode) and k = 'k2';
+➤ k[1,2,0]  𝄀
+k2
+insert into rf values ('k3', 'abc', 'ab');
+delete from rf where k = 'k1';
+update rf set w = 'xyz' where k = 'k2';
+select k from rf where match(w) against('abc') order by k;
+➤ k[1,2,0]  𝄀
+k3
+select k from rf where match(w) against('xyz');
+➤ k[1,2,0]  𝄀
+k2
+create table rv (id int primary key, emb vecf32(2), ch char(4));
+insert into rv values (1, '[0,0]', 'a'), (2, '[1,0]', 'bb'), (3, '[0,1]', 'a');
+create index rv_emb using ivfflat on rv(emb) lists=1 op_type 'vector_l2_ops' include(ch);
+select id from rv where ch = 'a' order by l2_distance(emb, '[0,0]') limit 5;
+➤ id[4,32,0]  𝄀
+1  𝄀
+3
+create table r6 (a varchar(3) default 'abcd');
+Invalid default value for 'a'
+create table r6 (a char(3) default 12345);
+Invalid default value for 'a'
+create table r6 (a char(3) default 123, b varchar(2) default '中文', c char(1) default '');
+insert into r6 values ();
+select a, b, c, length(c) from r6;
+➤ a[1,3,0]  ¦  b[12,2,0]  ¦  c[1,1,0]  ¦  length(c)[-5,64,0]  𝄀
+123  ¦  中文  ¦    ¦  0
+drop table r6;
+create table r7 (id int primary key, a char(2), b varchar(10));
+insert into r7 values (1, 'x', 'abc'), (2, 'yz', 'de');
+alter table r7 add column c varchar(3) default 'q';
+alter table r7 modify column a char(4);
+alter table r7 modify column b varchar(4);
+alter table r7 change column c cc char(3);
+create table r8 like r7;
+insert into r8 select * from r7;
+truncate table r7;
+insert into r7 select * from r8;
+create table r9 as select a, b, cc, concat(a, b) as ab from r7;
+select attname, hex(substring(atttyp, 2, 1)) as oid, mo_show_visible_bin(atttyp, 3) as declared
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('r7', 'r8', 'r9') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ attname[12,256,0]  ¦  oid[12,8,0]  ¦  declared[12,65535,0]  𝄀
+id  ¦  16  ¦  int  𝄀
+a  ¦  50  ¦  char(4)  𝄀
+b  ¦  50  ¦  varchar(4)  𝄀
+cc  ¦  4F  ¦  char(3)  𝄀
+id  ¦  16  ¦  int  𝄀
+a  ¦  50  ¦  char(4)  𝄀
+b  ¦  50  ¦  varchar(4)  𝄀
+cc  ¦  4F  ¦  char(3)  𝄀
+a  ¦  50  ¦  char(4)  𝄀
+b  ¦  50  ¦  varchar(4)  𝄀
+cc  ¦  4F  ¦  char(3)  𝄀
+ab  ¦  3D  ¦  varchar(8)
+select * from r7 order by id;
+➤ id[4,32,0]  ¦  a[1,4,0]  ¦  b[12,4,0]  ¦  cc[1,3,0]  𝄀
+1  ¦  x  ¦  abc  ¦  q  𝄀
+2  ¦  yz  ¦  de  ¦  q
+select * from r9 order by a;
+➤ a[1,4,0]  ¦  b[12,4,0]  ¦  cc[1,3,0]  ¦  ab[12,8,0]  𝄀
+x  ¦  abc  ¦  q  ¦  xabc  𝄀
+yz  ¦  de  ¦  q  ¦  yzde
+alter table r7 add column d char(1);
+select id, d from r7 order by id;
+➤ id[4,32,0]  ¦  d[1,1,0]  𝄀
+1  ¦  null  𝄀
+2  ¦  null
+alter table r7 drop column d;
+alter table r7 modify column b varchar(10);
+select attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname = 'r7' and attname = 'b';
+➤ attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+b  ¦  3D
+select * from r7 order by id;
+➤ id[4,32,0]  ¦  a[1,4,0]  ¦  b[12,10,0]  ¦  cc[1,3,0]  𝄀
+1  ¦  x  ¦  abc  ¦  q  𝄀
+2  ¦  yz  ¦  de  ¦  q
+set @saved_sql_mode = @@sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES,PAD_CHAR_TO_FULL_LENGTH';
+select id, c4, length(c4), concat('[', c4, ']'), v4 from r1 where id in (1, 2, 3) order by id;
+➤ id[4,32,0]  ¦  c4[1,4,0]  ¦  length(c4)[-5,64,0]  ¦  concat([, c4, ])[12,6,0]  ¦  v4[12,4,0]  𝄀
+1  ¦  abcd  ¦  4  ¦  [abcd]  ¦  wxyz  𝄀
+2  ¦  中文    ¦  8  ¦  [中文  ]  ¦  😀 b   𝄀
+3  ¦        ¦  4  ¦  [    ]  ¦  
+select id from r1 where c4 = 'ab' order by id;
+➤ id[4,32,0]  𝄀
+4  𝄀
+5
+select length(c), hex(c) from (select c4 as c from r1 where id = 5 union select c4 from r1 where id = 4) u;
+➤ length(c)[-5,64,0]  ¦  hex(c)[12,32,0]  𝄀
+4  ¦  61622020
+select count(*) from (select c4 as c from r1 where id = 5 union select k from r2 where k = 'ab') u;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table rp (c8 char(8), c4 char(4), v8 varchar(8));
+insert into rp values ('MO', 'MO', 'MO');
+select hex(c8), hex(c4), c8 = c4, c4 = v8, c4 = cast('MO' as char(8)) from rp;
+➤ hex(c8)[12,64,0]  ¦  hex(c4)[12,32,0]  ¦  c8 = c4[-6,8,0]  ¦  c4 = v8[-6,8,0]  ¦  c4 = cast(MO as char(8))[-6,8,0]  𝄀
+4D4F202020202020  ¦  4D4F2020  ¦  1  ¦  1  ¦  1
+select count(*) from rp l join rp r on l.c8 = r.c4;
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from rp l join rp r on l.c4 = r.v8;
+➤ count(*)[-5,64,0]  𝄀
+1
+set sql_mode = @saved_sql_mode;
+show variables like 'map_short_char_type';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+map_short_char_type  ¦  on
+set map_short_char_type = off;
+show variables like 'map_short_char_type';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+map_short_char_type  ¦  off
+create table op (k char(2) primary key, name varchar(10));
+create table ot (
+id int primary key,
+c1 char(1) not null default 'x',
+c4 char(4),
+v4 varchar(4),
+g char(1) generated always as (left(c4, 1)) stored,
+pk2 char(2),
+unique key uk_v4 (v4),
+key k_c1 (c1),
+check (c4 <> 'bad'),
+constraint fk_op foreign key (pk2) references op(k)
+);
+create table ocpk (a char(3), b varchar(2), n int, primary key (a, b));
+insert into op values ('p1', 'one'), ('p2', 'two'), ('中', 'cjk');
+insert into ot (id, c1, c4, v4, pk2) values (1, 'a', 'abcd', 'wxyz', 'p1'), (2, '中', '中文 ', '😀 b ', 'p2'), (3, 'b', '', '', null);
+insert into ot (id) values (4);
+insert into ocpk values ('x', 'y', 1), ('中', 'y', 2);
+set map_short_char_type = on;
+create table nt (k char(2) primary key, w varchar(4));
+insert into nt values ('p1', 'one'), ('p2', 'two'), ('中', 'cjk');
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('op', 'ot', 'ocpk', 'nt') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+nt  ¦  k  ¦  4E  𝄀
+nt  ¦  w  ¦  50  𝄀
+ocpk  ¦  a  ¦  3C  𝄀
+ocpk  ¦  b  ¦  3D  𝄀
+ocpk  ¦  n  ¦  16  𝄀
+op  ¦  k  ¦  3C  𝄀
+op  ¦  name  ¦  3D  𝄀
+ot  ¦  id  ¦  16  𝄀
+ot  ¦  c1  ¦  3C  𝄀
+ot  ¦  c4  ¦  3C  𝄀
+ot  ¦  v4  ¦  3D  𝄀
+ot  ¦  g  ¦  3C  𝄀
+ot  ¦  pk2  ¦  3C
+select * from ot order by id;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  v4[12,4,0]  ¦  g[1,1,0]  ¦  pk2[1,2,0]  𝄀
+1  ¦  a  ¦  abcd  ¦  wxyz  ¦  a  ¦  p1  𝄀
+2  ¦  中  ¦  中文   ¦  😀 b   ¦  中  ¦  p2  𝄀
+3  ¦  b  ¦    ¦    ¦    ¦  null  𝄀
+4  ¦  x  ¦  null  ¦  null  ¦  null  ¦  null
+select id from ot where c1 = 'a' and c4 = 'abcd';
+➤ id[4,32,0]  𝄀
+1
+select id from ot where c4 = '中文' order by id;
+➤ id[4,32,0]  𝄀
+2
+select c1, count(*) from ot group by c1 order by c1;
+➤ c1[1,1,0]  ¦  count(*)[-5,64,0]  𝄀
+a  ¦  1  𝄀
+b  ¦  1  𝄀
+x  ¦  1  𝄀
+中  ¦  1
+insert into ot (id, c1, c4, v4, pk2) values (5, 'q', 'qrst', 'qqqq', '中');
+insert into ot (id, v4) values (6, 'wxyz');
+Duplicate entry 'wxyz' for key 'v4'
+insert into ot (id, pk2) values (6, 'no');
+Cannot add or update a child row: a foreign key constraint fails
+insert into ot (id, c4) values (6, 'bad');
+constraint violation: Check constraint 'ot_chk_1' is violated
+insert into ot (id, c1) values (6, 'ab');
+Data truncation: Can't cast 'ab' to CHAR type. Src length 2 is larger than Dest length 1
+update ot set c4 = 'upd', c1 = 'u' where id = 3;
+delete from ot where id = 4;
+insert into ot (id, c1) values (1, 'a') on duplicate key update c4 = 'odku';
+replace into ot (id, c1, c4) values (2, 'r', 'repl');
+insert into ocpk values ('x', 'y', 9);
+Duplicate entry '(x,y)' for key '(a,b)'
+update op set k = 'p9' where k = 'p1';
+Cannot delete or update a parent row: a foreign key constraint fails
+select * from ot order by id;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  v4[12,4,0]  ¦  g[1,1,0]  ¦  pk2[1,2,0]  𝄀
+1  ¦  a  ¦  odku  ¦  wxyz  ¦  o  ¦  p1  𝄀
+2  ¦  r  ¦  repl  ¦  null  ¦  r  ¦  null  𝄀
+3  ¦  u  ¦  upd  ¦    ¦  u  ¦  null  𝄀
+5  ¦  q  ¦  qrst  ¦  qqqq  ¦  q  ¦  中
+select ot.id, nt.w from ot join nt on ot.pk2 = nt.k order by ot.id;
+➤ id[4,32,0]  ¦  w[12,4,0]  𝄀
+1  ¦  one  𝄀
+5  ¦  cjk
+select op.name, nt.w from op join nt on op.k = nt.k order by 1;
+➤ name[12,10,0]  ¦  w[12,4,0]  𝄀
+cjk  ¦  cjk  𝄀
+one  ¦  one  𝄀
+two  ¦  two
+select c4 from ot union select k from nt order by 1;
+➤ c4[1,4,0]  𝄀
+odku  𝄀
+p1  𝄀
+p2  𝄀
+qrst  𝄀
+repl  𝄀
+upd  𝄀
+中
+create table nchild (x char(2), foreign key (x) references op(k));
+insert into nchild values ('p2'), ('中');
+insert into nchild values ('no');
+Cannot add or update a child row: a foreign key constraint fails
+alter table ot add column extra char(2) default 'e';
+truncate table ocpk;
+insert into ocpk values ('a', 'b', 1);
+create table olike like ot;
+create table oclone clone ot;
+set map_short_char_type = off;
+create table nclone clone nt;
+set map_short_char_type = on;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('ot', 'ocpk', 'nchild', 'olike', 'oclone', 'nclone') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+nchild  ¦  x  ¦  4E  𝄀
+nclone  ¦  k  ¦  4E  𝄀
+nclone  ¦  w  ¦  50  𝄀
+oclone  ¦  id  ¦  16  𝄀
+oclone  ¦  c1  ¦  3C  𝄀
+oclone  ¦  c4  ¦  3C  𝄀
+oclone  ¦  v4  ¦  3D  𝄀
+oclone  ¦  g  ¦  3C  𝄀
+oclone  ¦  pk2  ¦  3C  𝄀
+oclone  ¦  extra  ¦  4E  𝄀
+ocpk  ¦  a  ¦  3C  𝄀
+ocpk  ¦  b  ¦  3D  𝄀
+ocpk  ¦  n  ¦  16  𝄀
+olike  ¦  id  ¦  16  𝄀
+olike  ¦  c1  ¦  4D  𝄀
+olike  ¦  c4  ¦  50  𝄀
+olike  ¦  v4  ¦  50  𝄀
+olike  ¦  g  ¦  4D  𝄀
+olike  ¦  pk2  ¦  4E  𝄀
+olike  ¦  extra  ¦  4E  𝄀
+ot  ¦  id  ¦  16  𝄀
+ot  ¦  c1  ¦  3C  𝄀
+ot  ¦  c4  ¦  3C  𝄀
+ot  ¦  v4  ¦  3D  𝄀
+ot  ¦  g  ¦  3C  𝄀
+ot  ¦  pk2  ¦  3C  𝄀
+ot  ¦  extra  ¦  4E
+select * from ocpk;
+➤ a[1,3,0]  ¦  b[12,2,0]  ¦  n[4,32,0]  𝄀
+a  ¦  b  ¦  1
+select * from oclone order by id;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  v4[12,4,0]  ¦  g[1,1,0]  ¦  pk2[1,2,0]  ¦  extra[1,2,0]  𝄀
+1  ¦  a  ¦  odku  ¦  wxyz  ¦  o  ¦  p1  ¦  e  𝄀
+2  ¦  r  ¦  repl  ¦  null  ¦  r  ¦  null  ¦  e  𝄀
+3  ¦  u  ¦  upd  ¦    ¦  u  ¦  null  ¦  e  𝄀
+5  ¦  q  ¦  qrst  ¦  qqqq  ¦  q  ¦  中  ¦  e
+select * from nclone order by k;
+➤ k[1,2,0]  ¦  w[12,4,0]  𝄀
+p1  ¦  one  𝄀
+p2  ¦  two  𝄀
+中  ¦  cjk
+insert into olike (id, c1, c4, v4, pk2) values (1, 'l', 'like', 'lk', 'p2');
+insert into olike (id, c4) values (2, 'dflt');
+insert into olike (id, c4) values (3, 'bad');
+constraint violation: Check constraint 'olike_chk_1' is violated
+insert into olike (id, pk2) values (3, 'no');
+Cannot add or update a child row: a foreign key constraint fails
+select id, c1, c4, v4, g, pk2, extra from olike order by id;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  v4[12,4,0]  ¦  g[1,1,0]  ¦  pk2[1,2,0]  ¦  extra[1,2,0]  𝄀
+1  ¦  l  ¦  like  ¦  lk  ¦  l  ¦  p2  ¦  e  𝄀
+2  ¦  x  ¦  dflt  ¦  null  ¦  d  ¦  null  ¦  e
+insert into oclone (id, c1, c4) values (9, 'c', 'cl');
+insert into oclone (id, c4) values (10, 'bad');
+constraint violation: Check constraint 'oclone_chk_1' is violated
+select id, c1, c4, g from oclone where id = 9;
+➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  c4[1,4,0]  ¦  g[1,1,0]  𝄀
+9  ¦  c  ¦  cl  ¦  c
+insert into nclone values ('zz', 'zz');
+select * from nclone order by k;
+➤ k[1,2,0]  ¦  w[12,4,0]  𝄀
+p1  ¦  one  𝄀
+p2  ¦  two  𝄀
+zz  ¦  zz  𝄀
+中  ¦  cjk
+set map_short_char_type = @@global.map_short_char_type;
+drop database rune_types;

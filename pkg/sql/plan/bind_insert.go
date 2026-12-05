@@ -5315,6 +5315,13 @@ func buildODKUPKIdentityGuard(builder *QueryBuilder, oldPrimaryKey, candidate *p
 	if err != nil {
 		return nil, err
 	}
+	if guard.Typ.Id != oldPrimaryKey.Typ.Id {
+		// IF computes a RuneX key as the string it stands for; the guard
+		// returns the key at its own type.
+		if guard, err = appendCastBeforeExpr(builder.GetContext(), guard, oldPrimaryKey.Typ); err != nil {
+			return nil, err
+		}
+	}
 	// A successful assert can only return true; false or NULL comparisons fail
 	// before the IF can select its NULL branch. The old value is a primary key,
 	// so every successful evaluation returns a non-NULL value. Keep the NULL

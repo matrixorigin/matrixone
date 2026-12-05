@@ -5121,7 +5121,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			}
 			allCharInputs := len(tmpArgsType) > 0
 			for _, typ := range tmpArgsType {
-				if typ.Oid != types.T_char {
+				// a RuneX CHAR is a CHAR here
+				if typ.DeclaredType().Oid != types.T_char {
 					allCharInputs = false
 					break
 				}
@@ -5144,7 +5145,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				targetArgType.Oid == types.T_varchar || targetArgType.Oid == types.T_text {
 				hasChar, hasPromotedChar := false, false
 				for _, typ := range tmpArgsType {
-					switch typ.Oid {
+					switch typ.DeclaredType().Oid {
 					case types.T_char:
 						hasChar = true
 					}

@@ -15,6 +15,8 @@
 package vector
 
 import (
+	"unicode/utf8"
+
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
@@ -89,13 +91,20 @@ func runeTextCompare[R types.RuneT](compare func(x, y []byte) int, a, b R) int {
 // a RuneX vector, stands for (docs/design/20261204-rune-types.md), holding
 // the UTF-8 text of v's rows, with v's NULLs and constness: the form in which
 // code that writes strings out (export, ...) reads a RuneX column.
-func RuneTextVector(v *Vector, mp *mpool.MPool) (*Vector, error) {
+//
+// With padChar (sql_mode PAD_CHAR_TO_FULL_LENGTH) a CHAR(N)'s text is padded
+// with spaces to N characters, as a CHAR column reads in that mode.
+func RuneTextVector(v *Vector, padChar bool, mp *mpool.MPool) (*Vector, error) {
 	typ := v.typ.RuneStringType()
+	padTo := 0
+	if padChar && !v.typ.IsRuneVarchar() {
+		padTo = int(v.typ.Width)
+	}
 	switch {
 	case v.IsConstNull():
 		return NewConstNull(typ, v.Length(), mp), nil
 	case v.IsConst():
-		return NewConstBytes(typ, types.AppendRawRuneUTF8(nil, v.GetRawBytesAt(0)), v.Length(), mp)
+		return NewConstBytes(typ, appendRuneText(nil, v.GetRawBytesAt(0), padTo), v.Length(), mp)
 	}
 	out := NewVec(typ, mp)
 	if err := out.PreExtend(v.Length(), mp); err != nil {
@@ -108,7 +117,7 @@ func RuneTextVector(v *Vector, mp *mpool.MPool) (*Vector, error) {
 		if v.IsNull(uint64(i)) {
 			err = AppendBytes(out, nil, true, mp)
 		} else {
-			buf = types.AppendRawRuneUTF8(buf[:0], v.GetRawBytesAt(i))
+			buf = appendRuneText(buf[:0], v.GetRawBytesAt(i), padTo)
 			err = AppendBytes(out, buf, false, mp)
 		}
 		if err != nil {
@@ -117,4 +126,15 @@ func RuneTextVector(v *Vector, mp *mpool.MPool) (*Vector, error) {
 		}
 	}
 	return out, nil
+}
+
+// appendRuneText appends the text of the raw RuneX value raw to buf, padded
+// with spaces to padTo characters.
+func appendRuneText(buf, raw []byte, padTo int) []byte {
+	start := len(buf)
+	buf = types.AppendRawRuneUTF8(buf, raw)
+	for n := utf8.RuneCount(buf[start:]); n < padTo; n++ {
+		buf = append(buf, ' ')
+	}
+	return buf
 }

@@ -237,7 +237,7 @@ func TestRuneTextVector(t *testing.T) {
 	for x := int32(1); x <= types.MaxRuneLen; x++ {
 		vec, strs, isNull := runeVectorOf(t, x, types.CharsetUTF8, mp)
 		typ := *vec.GetType()
-		text, err := RuneTextVector(vec, mp)
+		text, err := RuneTextVector(vec, false, mp)
 		require.NoError(t, err)
 		require.Equal(t, typ.RuneStringType(), *text.GetType())
 		require.Equal(t, vec.Length(), text.Length())
@@ -250,14 +250,14 @@ func TestRuneTextVector(t *testing.T) {
 
 		con := NewVec(typ, mp)
 		require.NoError(t, GetConstSetFunction(typ, mp)(con, vec, int64(len(strs)-1), 5))
-		conText, err := RuneTextVector(con, mp)
+		conText, err := RuneTextVector(con, false, mp)
 		require.NoError(t, err)
 		require.True(t, conText.IsConst())
 		require.Equal(t, 5, conText.Length())
 		require.Equal(t, strs[len(strs)-1], conText.GetStringAt(3))
 
 		null := NewConstNull(typ, 4, mp)
-		nullText, err := RuneTextVector(null, mp)
+		nullText, err := RuneTextVector(null, false, mp)
 		require.NoError(t, err)
 		require.True(t, nullText.IsConstNull())
 		require.Equal(t, 4, nullText.Length())
@@ -265,6 +265,35 @@ func TestRuneTextVector(t *testing.T) {
 		for _, v := range []*Vector{vec, text, con, conText, null, nullText} {
 			v.Free(mp)
 		}
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+// TestRuneTextVectorPadChar: under PAD_CHAR_TO_FULL_LENGTH a CHAR(N) text is
+// padded with spaces to N characters, a VARCHAR(N) text is not.
+func TestRuneTextVectorPadChar(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, varchar := range []bool{false, true} {
+		typ, _ := types.NewRuneType(4, varchar, types.CharsetUTF8)
+		vec := NewVec(typ, mp)
+		appendText, err := TextAppender(typ, types.TextParseOptions{})
+		require.NoError(t, err)
+		for _, s := range []string{"", "中é", "abcd"} {
+			require.NoError(t, appendText(vec, s, mp))
+		}
+		require.NoError(t, AppendAny(vec, nil, true, mp))
+		text, err := RuneTextVector(vec, true, mp)
+		require.NoError(t, err)
+		want := []string{"    ", "中é  ", "abcd"}
+		if varchar {
+			want = []string{"", "中é", "abcd"}
+		}
+		for i, s := range want {
+			require.Equal(t, s, text.GetStringAt(i))
+		}
+		require.True(t, text.IsNull(3))
+		text.Free(mp)
+		vec.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB())
 }

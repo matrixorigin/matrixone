@@ -1786,7 +1786,7 @@ func cloneExportWorkerBatch(
 		if vec == nil || !vec.GetType().Oid.IsRune() {
 			continue
 		}
-		text, err := vector.RuneTextVector(vec, mp)
+		text, err := vector.RuneTextVector(vec, false, mp)
 		if err != nil {
 			copied.Clean(mp)
 			return nil, err

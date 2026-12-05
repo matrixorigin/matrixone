@@ -125,6 +125,31 @@ read a table that uses them.
   off.
 - The variable is a safety valve for a storage-format change, not a tuning knob.
   It can be removed after one release.
+- *Revised 2026-12-05:* upgrades are shutdown-upgrades only, so no older binary
+  ever runs next to one that writes the new OIDs. The cluster-version condition
+  is dropped. The gate is the system variable **`map_short_char_type`**:
+  - bool, session and global scope, default `ON`;
+  - read once per DDL statement, from the session running it;
+  - it decides only the storage of the columns that statement declares. The
+    mapping happens at DDL time and nowhere else.
+- **Upgrade contract.** A table created before RuneX, or with
+  `map_short_char_type = OFF`, stores `CHAR(N)` / `VARCHAR(N)` as varlena and
+  keeps doing so. Every read, write, index, constraint, join (including with
+  RuneX columns of other tables) and FK (in either direction) works as before.
+  Only a column a later DDL declares anew (ALTER ADD / MODIFY / CHANGE) is
+  remapped. Existing RuneX columns stay RuneX when the variable is turned off.
+- **LIKE and CLONE.** `CREATE TABLE ... LIKE` declares its columns anew, so it
+  follows the variable; the bound expressions it copies from the source
+  (DEFAULT, generated, ON UPDATE, CHECK) read a remapped column back as the type
+  they were bound with (`adaptReplayedExpr`). `CLONE` (and restore / data-branch
+  clones built on it) copies data objects as stored, so every column keeps the
+  source's exact type whatever the variable says (`persistedDDLReplay.exactStorage`).
+- **Verified (2026-12-05).** Tables written by a binary built before RuneX
+  (`90c4e1b2b6`), flushed and unflushed, were opened by the new binary: all old
+  columns stay `CHAR` / `VARCHAR`, and reads, DML, PK / unique / secondary /
+  composite / fulltext indexes, FK, generated columns, views, ODKU, REPLACE,
+  ALTER, TRUNCATE, LIKE and CLONE work. The BVT case covers the same contract
+  with the variable (see step 7).
 
 **D6. Comparing CHAR with VARCHAR, or different widths.**
 - *Recommended:*
@@ -284,6 +309,54 @@ read a table that uses them.
 - **Indexes.** Secondary, unique and composite-PK index tables use `RuneX` key
   columns through tuple packing. Fulltext indexes on a remapped column get a
   `VARCHAR` projection.
+- **As built (step 7).**
+  - The remap decision is made once per statement: `withRuneRemap` returns a
+    context marked for remapping unless the table is external, the database is
+    a system database (`mo_*`, `information_schema`, `mysql`, `system`,
+    `system_metrics`), or `map_short_char_type` is off in the session. CREATE
+    passes it, and ALTER passes `tableRuneRemap(ctx, tableDef)`, to each
+    `getColumnTypeFromAst` call; the `CompilerContext` itself is never changed
+    (wrappers such as the table-dump context return their own context).
+    `columnStorageType` then remaps through `Type.RuneStorageType`, never in
+    internal-executor DDL. A rebuild (COPY ALTER, TRUNCATE, LIKE) keeps the
+    RuneX type of its planned schema, whoever runs it; CLONE keeps every
+    planned type. LIKE copies bound DEFAULT / generated / CHECK expressions
+    of the source; `adaptReplayedExpr` reads a remapped column back as the
+    type they were bound with and casts their result to the new column type.
+  - FK column types match by declared type, so RuneX and CHAR / VARCHAR keys
+    reference each other.
+  - Metadata decodes `atttyp` through `Type.DeclaredType`, so every rendering
+    shows the declared `char(N)` / `varchar(N)`. `isCharacterColumnType` replaces
+    the char/varchar/text switches of SHOW CREATE and ALTER … CHARSET.
+  - DEFAULT is admitted as for the declared type and then cast to the RuneX
+    (`buildRuneDefaultExpr`); a constant default is packed at DDL time, so a NUL
+    default fails the DDL. A NULL default stays a NULL literal of the RuneX
+    type, as for CHAR, so a scalar COPY ALTER sees the CREATE it replays as
+    unchanged. Assignments use `cast_strict` / `cast_assign` like CHAR /
+    VARCHAR.
+  - Tuples and lock keys pack a RuneX as its UTF-8 text (`Packer.EncodeRawRune`),
+    the same key as VARCHAR. `serial` / `serial_extract`, lock-op fetch, the
+    index-table builders (`pkg/sql/util`, whose null-compaction switches became
+    `Union` over a row selection) and data-branch tuples go through it.
+  - `PAD_CHAR_TO_FULL_LENGTH` pads a RuneX CHAR where it becomes text: the
+    RuneX → string cast (except comparison operands) and the `output` operator,
+    which sends padded text vectors in a view batch; it resolves `sql_mode`
+    only on the first batch with a RuneX CHAR column. Set operations over CHAR
+    branches keep the CHAR common type, as for `T_char`. A RuneX CHAR operand
+    of a comparison promoted to VARCHAR uses the comparison cast (PAD SPACE),
+    as a CHAR does, so it still equals a padded `CHAR(N)` (N > 4).
+  - Functions whose result type is computed from argument types (control-flow
+    width, set operations, the ODKU PK guard) read a RuneX as its declared type.
+  - Indexes. A classic FULLTEXT index tokenizes a RuneX column as its text and
+    passes a RuneX primary key through as the doc id; `fulltext_match` keeps
+    RuneX key parts as bare columns (it is never evaluated) so the index
+    planner finds the index. IVF-FLAT INCLUDE accepts a RuneX column by its
+    declared type and pushes its filter down. **Gap:** FULLTEXT2 stores
+    INCLUDE values and primary keys through its own per-type codec, which has
+    no RuneX case; a RuneX INCLUDE column is refused at DDL with a message
+    naming the declared type, and a RuneX primary key is refused by the
+    existing pk-type check. Supporting it means routing that codec through the
+    shared type operations, a follow-up.
 
 ## Steps
 
@@ -343,12 +416,18 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
      DESCRIBE / information_schema / `mo_show_visible_bin`; ALTER paths; index
      tables.
    - Tests:
-     - New BVT cases: DDL rendering; every comparison operator; group / join /
-       order; indexes and PKs on rune columns; D1 / D2 behavior; ALTER.
+     - New BVT cases (`test/distributed/cases/dtype/rune.sql`): DDL rendering;
+       every comparison operator; group / join / order; indexes and PKs on rune
+       columns; D1 / D2 behavior; ALTER; PAD_CHAR_TO_FULL_LENGTH; and the
+       `map_short_char_type` contract: tables created with it `OFF` keep
+       `CHAR` / `VARCHAR` and keep working once it is `ON` (DML, indexes, FK both
+       ways, joins with RuneX tables, ALTER, TRUNCATE), LIKE remaps, CLONE keeps
+       the exact source types.
      - **Acceptance: the full BVT suite passes with the remap on.** Expected-result
        changes are limited to the D1 output difference. Each one is reviewed and
        listed in the PR.
-     - A second full BVT run with the remap off shows the gate works.
+     - A second full BVT run with `set global map_short_char_type = off` shows
+       the gate works.
 8. **Performance check.**
    - Reload TPC-H SF100 so the flags (`l_returnflag`, `l_linestatus`,
      `o_orderstatus`) and any other `CHAR(N ≤ 4)` columns become rune columns.
@@ -365,7 +444,8 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
   - Mitigation: the `rune` typeswitch family flags partial switches at build time,
     and the full BVT run with the remap on is the end-to-end net.
 - **Persisted format.** New OIDs in the catalog are irreversible for the tables
-  that use them. The D5 gate keeps older and mixed-version clusters safe.
+  that use them. Upgrades are shutdown-only (D5), so no older binary reads
+  them; `map_short_char_type = OFF` stops new RuneX columns.
 - **The D1 visible change** must be called out in release notes.
 - **Planner casts around keys** would silently lose the benefit, as happened with
   ENUM. Step 3's plan tests and step 8's `EXPLAIN` check guard this.

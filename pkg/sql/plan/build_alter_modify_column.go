@@ -50,7 +50,7 @@ func updateNewColumnInTableDef(
 	ctx := cctx.GetContext()
 	primaryAffected := alterColumnIsPrimary(tableDef, oCol)
 
-	nTy, err := getColumnTypeFromAst(ctx, nColSpec, tableDef.DefaultCharset, nil)
+	nTy, err := getColumnTypeFromAst(tableRuneRemap(cctx, tableDef), nColSpec, tableDef.DefaultCharset, nil)
 	if err != nil {
 		return false, err
 	}
