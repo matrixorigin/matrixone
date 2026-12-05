@@ -644,14 +644,8 @@ func (s *S3FS) haveObject(req ObjectPrefetch) bool {
 func (s *S3FS) runWholeFill(ctx context.Context, q *cacheFill) {
 	req := q.req
 	ctx = withBackgroundRequests(ctx)
-	// A fill a delete stopped records no size: the delete forgets sizes after it stops fills.
 	if req.Size > 0 {
-		f := &s.diskCache.prefetchObjects
-		f.mu.Lock()
-		if !q.dropped.Load() {
-			s.diskCache.prefetched.store(s.diskCache.objectKey(req.FilePath), req.Size)
-		}
-		f.mu.Unlock()
+		s.diskCache.storeFillSize(q, s.diskCache.objectKey(req.FilePath), req.Size)
 	}
 	if req.indexObject {
 		ctx = WithFileServicePolicy(ctx, GetFileServicePolicy(ctx)|IndexFileObject)

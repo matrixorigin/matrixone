@@ -1069,7 +1069,7 @@ func (p *cacheFill) run(admitted func()) {
 		return
 	}
 	once()
-	_, _ = d.downloadFile(p.ctx, p.filePath, p.start, p.end, p.src, p.finish)
+	d.downloadFile(p)
 }
 
 // runBuffered reads the bytes of p into a buffer in one request, once its request holds
@@ -1427,29 +1427,39 @@ func (p *cacheFill) endWhole(err error) {
 	p.finish(err)
 }
 
-// downloadFile downloads under ctx, the context of a fill, its bytes [start, end) of the
-// object at filePath from src, waits for the publication of their file, and ends it
-// through done.
-func (d *DiskCache) downloadFile(ctx context.Context, filePath string, start, end int64, src objectSource, done func(error)) (bool, error) {
-	var written bool
+// downloadFile downloads the bytes of p, a fill, from its source into a file, waits for
+// the publication of the file, and ends p.
+func (d *DiskCache) downloadFile(p *cacheFill) {
 	var err error
-	defer func() { done(err) }()
-	diskPath := d.pathForIOEntry(filePath, IOEntry{Offset: start, Size: end - start})
+	defer func() { p.finish(err) }()
+	start, end := p.start, p.end
+	diskPath := d.pathForIOEntry(p.filePath, IOEntry{Offset: start, Size: end - start})
 	// objectEnd is where a source ended before its range did: the object's size.
 	var objectEnd atomic.Int64
+	src := p.src
 	src.start, src.end, src.objectEnd = start, end, &objectEnd
 	openReader := func(context.Context) (io.ReadCloser, error) { return &src, nil }
 	layout := func(context.Context) (int64, int64, error) { return end - start, 0, nil }
-	written, err = d.writeFileTo(ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, d.objectKey(filePath), nil)
+	key := d.objectKey(p.filePath)
+	_, err = d.writeFileTo(p.ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, key, nil)
 	if err != nil {
 		if size := objectEnd.Load(); size > start {
 			// A later run of the object ends at its size.
-			d.prefetched.store(d.objectKey(filePath), size)
+			d.storeFillSize(p, key, size)
 		}
 		err = d.observeWriteResult(diskPath, err)
-		return false, err
 	}
-	return written, nil
+}
+
+// storeFillSize records size as the size of the object with key, learned by p, unless a
+// delete stopped p: the delete forgets sizes after it stops fills.
+func (d *DiskCache) storeFillSize(p *cacheFill, key string, size int64) {
+	f := &d.prefetchObjects
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !p.dropped.Load() {
+		d.prefetched.store(key, size)
+	}
 }
 
 // fileFill returns the live file-backed fill of the object at objectPath, of the

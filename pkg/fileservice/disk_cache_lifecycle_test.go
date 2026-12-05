@@ -2832,6 +2832,81 @@ func TestDeleteStoppedWholePrefetchCannotRestoreOldSize(t *testing.T) {
 	}
 }
 
+// A file-backed range fill that runs past the object's end and is stopped by a delete
+// records no size once it ends. The control lets the fill end before the delete.
+func TestDeleteStoppedRangeFillCannotRestoreOldSize(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_fill_ends_before_delete"
+		if delayed {
+			name = "fill_ends_after_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newPrefetchRangeFS(t, 4096, 10000)
+			d := fs.diskCache
+			d.memoryPrefetchMax = 4096
+			g := &eofGateStorage{ObjectStorage: fs.server.raw, from: 4096, atEOF: make(chan struct{}), release: make(chan struct{})}
+			unblock := sync.OnceFunc(func() { close(g.release) })
+			t.Cleanup(unblock)
+			fs.server.raw, fs.streams = g, g
+			read := make(chan struct{})
+			go func() {
+				defer close(read)
+				vec := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads | SkipMemoryCache,
+					Entries: []IOEntry{{Offset: 5000, Size: 4990}}}
+				_ = fs.Read(ctx, vec)
+				vec.Release()
+			}()
+			waitClosed(t, g.atEOF, "the fill's read at the object's end")
+			if !delayed {
+				unblock()
+				waitClosed(t, read, "read return")
+				waitObjectsEnd(d, "object")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			putObject(t, fs, "object", bytes.Repeat([]byte("n"), 20000))
+			unblock()
+			waitClosed(t, read, "read return")
+			waitObjectsEnd(d, "object")
+			flushPublishers(fs)
+			size, known := d.prefetched.size(d.objectKey("object"))
+			require.False(t, known && size == 10000, "a stopped range fill recorded the deleted object's size")
+		})
+	}
+}
+
+// eofGateStorage holds a read starting at from at the end of its bytes, before it returns
+// io.EOF, until release is closed.
+type eofGateStorage struct {
+	ObjectStorage
+	from    int64
+	atEOF   chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *eofGateStorage) Read(ctx context.Context, key string, min, max *int64) (io.ReadCloser, error) {
+	r, err := s.ObjectStorage.Read(ctx, key, min, max)
+	if err != nil || min == nil || *min != s.from {
+		return r, err
+	}
+	return &eofGateReader{ReadCloser: r, s: s}, nil
+}
+
+type eofGateReader struct {
+	io.ReadCloser
+	s *eofGateStorage
+}
+
+func (r *eofGateReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if err == io.EOF {
+		r.s.once.Do(func() { close(r.s.atEOF) })
+		<-r.s.release
+	}
+	return n, err
+}
+
 // A delete fences an object's index-file Put even when the separate range disk
 // cache is disabled. The control enables both caches with identical operations.
 func TestDeleteIndexObjectPutIsFencedWithoutRangeDiskCache(t *testing.T) {
