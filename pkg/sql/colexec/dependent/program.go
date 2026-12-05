@@ -21,6 +21,7 @@ import (
 	"errors"
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"time"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -39,6 +41,13 @@ import (
 type Source interface {
 	Read(context.Context) (*batch.Batch, error)
 	Close() error
+}
+
+// NativeSource is a Source that reads through a native operator. The node that
+// reads it takes over the waits that operator records (see nativeWait).
+type NativeSource interface {
+	Source
+	NativeOperator() vm.Operator
 }
 type SourceFactory func(*process.Process, *mpool.MPool, *mpool.AllocationAccount) (Source, error)
 type SourceCompiler func(*plan.Node) (SourceFactory, error)
@@ -57,6 +66,9 @@ type nodeTemplate struct {
 	bounds           *colexec.DependentExpressionProgram
 	limitIndex       int
 	offsetIndex      int
+	// inputProjection marks the virtual projection feeding one kernel input.
+	// It shares the kernel node's id; that node counts the rows it is supplied.
+	inputProjection bool
 }
 type regionTemplate struct {
 	owner         uint32
@@ -222,7 +234,7 @@ func Compile(ctx context.Context, query *plan.Query, compileSource SourceCompile
 						continue
 					}
 					projection := &plan.Node{NodeType: plan.Node_PROJECT, NodeId: n.NodeId, Children: []int32{n.Children[j]}, ProjectList: exprs}
-					input := &nodeTemplate{node: projection, children: projection.Children}
+					input := &nodeTemplate{node: projection, children: projection.Children, inputProjection: true}
 					if err = input.compileExpressions(ctx, exprs); err != nil {
 						return nil, err
 					}
@@ -313,6 +325,13 @@ type Execution struct {
 	allocation   *mpool.MPool
 	main         *region
 	account      *mpool.AllocationAccount
+	// analysis, indexed by plan node id, receives each node's rows and time.
+	// It is nil when nothing analyzes this execution.
+	analysis []vm.AnalyzedNode
+	// analysisOwner is the dependent operator's analyzer. Each node step is a
+	// child call of it, so the operator keeps the work between steps, such as
+	// materializing a source in Accept.
+	analysisOwner process.Analyzer
 }
 
 // CountFoundRowsAt designates the main statement's pagination before the
@@ -642,7 +661,102 @@ type pullTask struct {
 	charged uint64
 }
 
+// analyzer returns the analyzer of the plan node this cursor runs, or nil when
+// the execution is not analyzed.
+func (c *cursor) analyzer() process.Analyzer {
+	nodes := c.region.execution.analysis
+	if id := int(c.template.node.NodeId); id >= 0 && id < len(nodes) {
+		return nodes[id].Analyzer
+	}
+	return nil
+}
+
+// recordInput counts a batch this node consumes. A kernel's input projection
+// counts nothing: the kernel node counts the projected batches it is supplied.
+func (c *cursor) recordInput(b *batch.Batch) {
+	if a := c.analyzer(); a != nil && !c.template.inputProjection {
+		a.Input(b)
+	}
+}
+
+// readSourceBatch reads the cursor's source; a native source's waits go to
+// this node (see nativeWait).
+func (c *cursor) readSourceBatch(ctx context.Context) (*batch.Batch, error) {
+	native, ok := c.source.(NativeSource)
+	if !ok {
+		return c.source.Read(ctx)
+	}
+	op := native.NativeOperator()
+	wait := startNativeWait(c.analyzer(), op)
+	b, err := c.source.Read(ctx)
+	wait.stop(op)
+	return b, err
+}
+
+// nativeWait gives a node the waits that the native operators it calls record,
+// such as a scan's storage reads. Each operator records them on its own
+// analyzer, which is not published. The call runs inside the node's step, so
+// without this the node would count them as active time. The operators'
+// active time stays in the node's, counted once.
+type nativeWait struct {
+	node   process.Analyzer
+	before [resource.WaitKindCount]int64
+}
+
+// startNativeWait starts a call that node makes to ops; a nil node records
+// nothing.
+func startNativeWait(node process.Analyzer, ops ...vm.Operator) nativeWait {
+	w := nativeWait{node: node}
+	if node != nil {
+		w.before = waitTotals(ops)
+	}
+	return w
+}
+
+// stop gives the node, inside its step, the waits ops recorded since start.
+func (w *nativeWait) stop(ops ...vm.Operator) {
+	if w.node == nil {
+		return
+	}
+	after := waitTotals(ops)
+	for kind := range after {
+		if ns := after[kind] - w.before[kind]; ns > 0 {
+			process.StopAnalyzerWaitDuration(w.node, time.Duration(ns), resource.WaitKind(kind))
+		}
+	}
+}
+
+// waitTotals sums, by kind, the waits ops recorded on their own analyzers.
+func waitTotals(ops []vm.Operator) (total [resource.WaitKindCount]int64) {
+	for _, op := range ops {
+		if a := op.GetOperatorBase().OpAnalyzer; a != nil {
+			for kind, ns := range a.GetOpStats().ResourceWaitNS {
+				total[kind] += ns
+			}
+		}
+	}
+	return total
+}
+
+// Step runs only this node's work, because its children run as separate
+// continuations; so the node's analyzer times exactly this node.
 func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
+	c := t.cursor
+	a := c.analyzer()
+	if a == nil {
+		return t.step(ctx)
+	}
+	defer c.region.execution.analysisOwner.ChildrenCallStop(time.Now())
+	a.Start()
+	defer a.Stop()
+	step, err := t.step(ctx)
+	if err == nil && step.Done && t.result != nil && !c.template.inputProjection {
+		a.Output(t.result)
+	}
+	return step, err
+}
+
+func (t *pullTask) step(ctx context.Context) (vm.ContinuationStep, error) {
 	c := t.cursor
 	r := c.region
 	if !t.started {
@@ -749,7 +863,7 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 				var need int
 				var err error
 				var continuation vm.Continuation
-				c.input, need, continuation, err = c.kernel.read()
+				c.input, need, continuation, err = c.kernel.read(c.analyzer())
 				if err != nil {
 					return vm.ContinuationStep{}, err
 				}
@@ -784,10 +898,11 @@ func (t *pullTask) Step(ctx context.Context) (vm.ContinuationStep, error) {
 				}
 			}
 			var err error
-			c.input, err = c.source.Read(ctx)
+			c.input, err = c.readSourceBatch(ctx)
 			if err != nil {
 				return vm.ContinuationStep{}, err
 			}
+			c.recordInput(c.input)
 			if c.input == nil {
 				c.eof = true
 			}
@@ -884,6 +999,7 @@ func (t *pullTask) Accept(child vm.Continuation) error {
 			t.cursor.sourcePending = false
 			return t.cursor.edge.accept(p.result)
 		}
+		t.cursor.recordInput(p.result)
 		if t.cursor.kernel != nil {
 			return t.cursor.kernel.supply(t.cursor.pendingInput, p.result)
 		}
