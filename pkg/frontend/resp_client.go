@@ -392,9 +392,7 @@ func (resper *NullResp) RespPostMeta(execCtx *ExecCtx, a any) error {
 	//for sequence, "set @var = nextval('xxxx')" need
 	//refresh the sequence values.
 	if ses, ok := execCtx.ses.(*Session); ok && execCtx.stmt != nil {
-		if execCtx.proc.GetSessionInfo().HasSeqAddValues() {
-			ses.AddSeqValues(execCtx.proc)
-		}
+		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)
 	}
 

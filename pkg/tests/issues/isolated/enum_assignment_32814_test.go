@@ -737,6 +737,72 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.ErrorAs(t, err, &mysqlErr)
 		require.EqualValues(t, 1067, mysqlErr.Number)
 	})
+	t.Run("parallel nextval uses one sequence state", func(t *testing.T) {
+		exec(t, "create table seq_parallel_a (i int)")
+		exec(t, "create table seq_parallel_b (i int)")
+		exec(t, "insert into seq_parallel_a values (1),(2)")
+		exec(t, "insert into seq_parallel_b values (1),(2)")
+		exec(t, "create sequence seq_parallel start with 1")
+		rows, err := conn.QueryContext(ctx, "select k from (select cast(nextval('seq_parallel') as unsigned) k from seq_parallel_a union all select cast(nextval('seq_parallel') as unsigned) from seq_parallel_b) d order by k")
+		require.NoError(t, err)
+		defer rows.Close()
+		var values []int
+		for rows.Next() {
+			var value int
+			require.NoError(t, rows.Scan(&value))
+			values = append(values, value)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Equal(t, []int{1, 2, 3, 4}, values)
+
+		var current, last int
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{4, 4}, []int{current, last})
+		_, err = conn.ExecContext(ctx, "select nextval('seq_parallel_missing')")
+		require.Error(t, err)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(nextval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 5, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(setval('seq_parallel', '20') as unsigned)").Scan(&current))
+		require.Equal(t, 20, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{20, 20}, []int{current, last})
+
+		exec(t, "create sequence seq_parallel_mixed start with 1")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(nextval('seq_parallel_mixed') as unsigned)").Scan(&current))
+		require.Equal(t, 1, current)
+		mixedRows, err := conn.QueryContext(ctx, "select k from (select cast(nextval('seq_parallel_mixed') as unsigned) k from seq_parallel_a where i=1 union all select cast(setval('seq_parallel_mixed', '100') as unsigned) from seq_parallel_b where i=1) d order by k")
+		require.NoError(t, err)
+		defer mixedRows.Close()
+		var mixed []int
+		for mixedRows.Next() {
+			var value int
+			require.NoError(t, mixedRows.Scan(&value))
+			mixed = append(mixed, value)
+		}
+		require.NoError(t, mixedRows.Err())
+		require.NoError(t, mixedRows.Close())
+		require.Len(t, mixed, 2)
+		require.Contains(t, [][2]int{{2, 100}, {100, 101}}, [2]int{mixed[0], mixed[1]})
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel_mixed') as unsigned), cast(lastval() as unsigned)").Scan(&current, &last))
+		require.Equal(t, []int{mixed[1], mixed[1]}, []int{current, last})
+
+		second, err := db.Conn(ctx)
+		require.NoError(t, err)
+		defer second.Close()
+		_, err = second.ExecContext(ctx, "use enum_validation_32824")
+		require.NoError(t, err)
+		_, err = second.ExecContext(ctx, "select currval('seq_parallel')")
+		require.Error(t, err)
+		require.NoError(t, second.QueryRowContext(ctx, "select cast(nextval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 21, current)
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('seq_parallel') as unsigned)").Scan(&current))
+		require.Equal(t, 20, current)
+		exec(t, "set @seq_value = nextval('seq_parallel')")
+		var variable int
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(@seq_value as unsigned), cast(currval('seq_parallel') as unsigned), cast(lastval() as unsigned)").Scan(&variable, &current, &last))
+		require.Equal(t, []int{22, 22, 22}, []int{variable, current, last})
+	})
 	t.Run("set filters respect output boundaries", func(t *testing.T) {
 		exec(t, "create table set_filter_enum (e enum('x','y'))")
 		exec(t, "insert into set_filter_enum values ('x'),('y')")

@@ -139,10 +139,6 @@ func Test_EncodeProcessInfo(t *testing.T) {
 		StorageEngine:  nil,
 		QueryId:        nil,
 		ResultColTypes: nil,
-		SeqCurValues:   nil,
-		SeqDeleteKeys:  nil,
-		SeqAddValues:   nil,
-		SeqLastValue:   nil,
 		SqlHelper:      nil,
 	}
 

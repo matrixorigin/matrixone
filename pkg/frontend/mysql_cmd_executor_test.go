@@ -2940,7 +2940,6 @@ func Test_CMD_FIELD_LIST(t *testing.T) {
 
 				ses.mrs = &MysqlResultSet{}
 				ses.SetDatabaseName("t")
-				ses.seqLastValue = new(string)
 
 				ec := newTestExecCtx(ctx, ctrl)
 

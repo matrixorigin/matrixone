@@ -145,135 +145,10 @@ type SessionInfo struct {
 	StorageEngine         engine.Engine
 	QueryId               []string
 	ResultColTypes        []types.Type
-	SeqCurValues          map[uint64]string
-	SeqDeleteKeys         []uint64
-	SeqAddValues          map[uint64]string
-	SeqLastValue          []string
-	// SeqMu is initialized once before sequence state is used and is shared by
-	// SessionInfo copies. It is never replaced after initialization.
-	SeqMu     *sync.RWMutex
-	SqlHelper sqlHelper
-	Buf       *buffer.Buffer
-	LogLevel  zapcore.Level
-	SessionId uuid.UUID
-}
-
-// fallbackSeqMu protects zero-value SessionInfo instances used without InitSeq.
-// Production statements initialize SeqMu in InitSeq before pipeline workers start.
-var fallbackSeqMu sync.RWMutex
-
-func (si *SessionInfo) seqMutex() *sync.RWMutex {
-	if si.SeqMu != nil {
-		return si.SeqMu
-	}
-	return &fallbackSeqMu
-}
-
-func (si *SessionInfo) SetSeqAddValue(tableID uint64, value string) {
-	mu := si.seqMutex()
-	mu.Lock()
-	defer mu.Unlock()
-	if si.SeqAddValues == nil {
-		si.SeqAddValues = make(map[uint64]string)
-	}
-	si.SeqAddValues[tableID] = value
-}
-
-func (si *SessionInfo) GetSeqAddValue(tableID uint64) (string, bool) {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	value, ok := si.SeqAddValues[tableID]
-	return value, ok
-}
-
-func (si *SessionInfo) HasSeqAddValues() bool {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	return len(si.SeqAddValues) != 0
-}
-
-func (si *SessionInfo) SnapshotSeqAddValues() map[uint64]string {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	values := make(map[uint64]string, len(si.SeqAddValues))
-	for tableID, value := range si.SeqAddValues {
-		values[tableID] = value
-	}
-	return values
-}
-
-func (si *SessionInfo) SetSeqCurValue(tableID uint64, value string) {
-	mu := si.seqMutex()
-	mu.Lock()
-	defer mu.Unlock()
-	if si.SeqCurValues == nil {
-		si.SeqCurValues = make(map[uint64]string)
-	}
-	si.SeqCurValues[tableID] = value
-}
-
-func (si *SessionInfo) GetSeqCurValue(tableID uint64) (string, bool) {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	value, ok := si.SeqCurValues[tableID]
-	return value, ok
-}
-
-// GetSeqValues reads the current and pending values under one read lock so
-// CURVAL cannot observe two different sequence states for one table.
-func (si *SessionInfo) GetSeqValues(tableID uint64) (current, pending string, hasCurrent, hasPending bool) {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	current, hasCurrent = si.SeqCurValues[tableID]
-	pending, hasPending = si.SeqAddValues[tableID]
-	return
-}
-
-func (si *SessionInfo) SetSeqLastValue(value string) {
-	mu := si.seqMutex()
-	mu.Lock()
-	defer mu.Unlock()
-	if len(si.SeqLastValue) == 0 {
-		si.SeqLastValue = []string{value}
-		return
-	}
-	si.SeqLastValue[0] = value
-}
-
-func (si *SessionInfo) GetSeqLastValue() string {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	if len(si.SeqLastValue) == 0 {
-		return ""
-	}
-	return si.SeqLastValue[0]
-}
-
-func (si *SessionInfo) AppendSeqDeleteKey(tableID uint64) {
-	mu := si.seqMutex()
-	mu.Lock()
-	defer mu.Unlock()
-	si.SeqDeleteKeys = append(si.SeqDeleteKeys, tableID)
-}
-
-func (si *SessionInfo) HasSeqDeleteKeys() bool {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	return len(si.SeqDeleteKeys) != 0
-}
-
-func (si *SessionInfo) SnapshotSeqDeleteKeys() []uint64 {
-	mu := si.seqMutex()
-	mu.RLock()
-	defer mu.RUnlock()
-	return append([]uint64(nil), si.SeqDeleteKeys...)
+	SqlHelper             sqlHelper
+	Buf                   *buffer.Buffer
+	LogLevel              zapcore.Level
+	SessionId             uuid.UUID
 }
 
 type Session interface {
@@ -538,6 +413,7 @@ type BaseProcess struct {
 	UnixTime         int64
 	TxnClient        client.TxnClient
 	SessionInfo      SessionInfo
+	sequence         SequenceState
 	FileService      fileservice.FileService
 	LockService      lockservice.LockService
 	TaskService      taskservice.TaskService
@@ -701,23 +577,6 @@ func (proc *Process) GetStmtProfile() *StmtProfile {
 		return proc.Base.StmtProfile
 	}
 	return &StmtProfile{}
-}
-
-func (proc *Process) InitSeq() {
-	info := proc.GetSessionInfo()
-	// Statement setup is single-threaded and precedes pipeline workers. Initialize
-	// the per-session lock here so the execution fast path never needs a global lock.
-	if info.SeqMu == nil {
-		info.SeqMu = &sync.RWMutex{}
-	}
-	mu := info.SeqMu
-	mu.Lock()
-	defer mu.Unlock()
-	info.SeqCurValues = make(map[uint64]string)
-	info.SeqLastValue = make([]string, 1)
-	info.SeqLastValue[0] = ""
-	info.SeqAddValues = make(map[uint64]string)
-	info.SeqDeleteKeys = make([]uint64, 0)
 }
 
 func (proc *Process) SetMPool(mp *mpool.MPool) {

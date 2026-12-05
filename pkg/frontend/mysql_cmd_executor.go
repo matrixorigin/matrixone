@@ -4865,10 +4865,9 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 	// paired with the resolver bind above as the "I have a session"
 	// signal.
 	proc.Base.IsFrontend = true
-	proc.InitSeq()
 	// Copy curvalues stored in session to this proc.
-	// Deep copy the map, takes some memory.
-	ses.CopySeqToProc(proc)
+	// Initialize the statement state with an independent copy.
+	ses.initSequence(proc)
 
 	// MySQL semantics: when a statement fails (parse / compile / execution error),
 	// ROW_COUNT() for the following statement must return -1. recordLastAffectedRows
