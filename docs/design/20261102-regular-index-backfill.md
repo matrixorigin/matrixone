@@ -30,3 +30,11 @@ Focused reader tests compare unsorted results to an independent linear oracle, i
 The prior warm 2-CN baseline is reused; the corrected binary is measured against the same no-PK 1k/2k/5k forced cases, broad real-PK AUTO/scan case, and selective/covering controls with matching results and actual plan shapes. The quadratic hotspot must disappear. Final validation includes owning packages and directly affected reader/planner consumers in normal and race modes, affected incremental static checks, and an independent final review of the exact change.
 
 Workspace amendment: design by gpt-6.1-terra/max, session 01a19f3f-c459-7560-be56-27798fc405ac, reviewed source 2dc705f6f342405fbb4ff4bc554cd35af003f972. Preserve existing unsupported-type and row-count panics, NULL behavior and canonical byte encoding. Final validation covers simultaneous IN first use, replacement, disjunction, owned/borrowed key lifetimes, shared encoder consumers, transaction SQL, and measured CPU/allocated/live memory tradeoffs.
+
+## Ordinary-backfill admission amendment
+
+An ordinary backfill without ordered PK block pruning must price PK probing independently of the ordinary scan's estimated row count. A retained block can require a PK-column read and search even if none of its rows qualify. Use the table row count as the conservative probe budget. Other columns are read after a successful probe, at block granularity. For that input estimate, reuse the original block filters' scan budget when pruning is enabled. Unordered PK searches continue to account for logarithmic search work.
+
+Ordered PKs with pruning retain the per-key estimate. Available statistics describe marginal selectivity and object ranges, so they cannot distinguish a set of adjacent base PKs from a scattered set of the same size. A one-block-per-key estimate can reject a measured clustered lookup even when it reads a single block. Changing that ordered decision requires evidence about the secondary-to-primary key layout. The prefix model, unknown-range comparison, candidate ranking and FORCE behavior retain their own existing estimates.
+
+Validation compares ordinary backfill with a pruned base scan in the planner and exercises AUTO, FORCE and IGNORE on flushed narrow and wide tables. It checks the result independently of elapsed time and uses the ordered clustered case as a positive control.
