@@ -787,6 +787,16 @@ func chooseUnionRowCarrier(left, right []*plan.Expr, size int) int {
 	return best
 }
 
+// A filter introduced by pushdown passes its child's output slots through.
+// Before remapping it has no projection of its own, so inspect the owner of
+// those slots when deciding which set-operation columns must be preserved.
+func (builder *QueryBuilder) setInputProjection(node *plan.Node) *plan.Node {
+	for node.NodeType == plan.Node_FILTER && len(node.BindingTags) == 0 && len(node.ProjectList) == 0 && len(node.Children) == 1 {
+		node = builder.qry.Nodes[node.Children[0]]
+	}
+	return node
+}
+
 func canPruneSampleExprs(node, child *plan.Node) bool {
 	if len(node.AggList) <= 1 {
 		return true
@@ -1229,6 +1239,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		rightID := node.Children[1]
 		leftNode := builder.qry.Nodes[leftID]
 		rightNode := builder.qry.Nodes[rightID]
+		leftOutput := builder.setInputProjection(leftNode)
+		rightOutput := builder.setInputProjection(rightNode)
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
@@ -1239,10 +1251,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftNode.ProjectList) && !exprCanRemoveProject(leftNode.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
 					canPrune = false
 				}
-				if i < len(rightNode.ProjectList) && !exprCanRemoveProject(rightNode.ProjectList[i]) {
+				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
 					canPrune = false
 				}
 				if canPrune {
@@ -1253,7 +1265,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(globalRef)
 			}
 			if remapping.preserveRowCount && len(neededProj) == 0 && len(node.ProjectList) > 0 {
-				carrier := chooseUnionRowCarrier(leftNode.ProjectList, rightNode.ProjectList, len(node.ProjectList))
+				carrier := chooseUnionRowCarrier(leftOutput.ProjectList, rightOutput.ProjectList, len(node.ProjectList))
 				if carrier < 0 {
 					carrier = chooseRowCarrier(node.ProjectList, false)
 				}
@@ -1272,8 +1284,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
-		if rightNode.NodeType == plan.Node_PROJECT {
-			projectTag := rightNode.BindingTags[0]
+		switch rightOutput.NodeType {
+		case plan.Node_PROJECT, plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+			projectTag := rightOutput.BindingTags[0]
 			if pruneOutput {
 				for _, i := range neededProj {
 					increaseRefCnt(&plan.Expr{
@@ -1285,7 +1298,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 						}}, 1, colRefCnt)
 				}
 			} else {
-				for i := range rightNode.ProjectList {
+				for i := range node.ProjectList {
 					increaseRefCnt(&plan.Expr{
 						Expr: &plan.Expr_Col{
 							Col: &plan.ColRef{
@@ -6784,10 +6797,7 @@ func (builder *QueryBuilder) bindSelectClause(
 			err = moerr.NewNotSupported(builder.GetContext(), "locking reads of a query publication")
 			return
 		}
-		lockTargets := builder.collectLockTargets(nodeID, ctx)
-		for _, target := range lockTargets {
-			target.Mode = selectLockMode
-		}
+		lockTargets := builder.collectLockTargets(nodeID, ctx, selectLockMode)
 		if len(lockTargets) > 0 {
 			lockNode = &Node{
 				NodeType:    plan.Node_LOCK_OP,
@@ -6860,7 +6870,7 @@ func (builder *QueryBuilder) bindWhere(
 	nodeID int32,
 ) (newNodeID int32, boundFilterList []*plan.Expr, notCacheable bool, err error) {
 	convertedExpr := builder.convertAccountToAccountIdIfNeeded(ctx, clause.Expr)
-	whereList, err := splitAndBindCondition(convertedExpr, NoAlias, ctx)
+	whereList, err := splitAndBindCondition(builder, convertedExpr, NoAlias, ctx)
 	if err != nil {
 		return
 	}
@@ -7072,7 +7082,7 @@ func (builder *QueryBuilder) bindHaving(
 	}
 	havingBinder.rollupHaving = clause.RollupHaving
 	ctx.binder = havingBinder
-	return splitAndBindCondition(clause.Expr, AliasAfterColumn, ctx)
+	return splitAndBindCondition(builder, clause.Expr, AliasAfterColumn, ctx)
 }
 
 func (builder *QueryBuilder) bindProjection(
@@ -9922,7 +9932,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				if dbName == catalog.MO_CATALOG && tableName == catalog.MO_DATABASE {
 					modatabaseFilter := util.BuildMoDataBaseFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(modatabaseFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, modatabaseFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9930,7 +9940,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM_METRICS && (tableName == catalog.MO_METRIC || tableName == catalog.MO_SQL_STMT_CU) {
 					motablesFilter := util.BuildSysMetricFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9938,7 +9948,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_SYSTEM && tableName == catalog.MO_STATEMENT {
 					motablesFilter := util.BuildSysStatementInfoFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9946,7 +9956,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_TABLES {
 					motablesFilter := util.BuildMoTablesFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(motablesFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, motablesFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9954,7 +9964,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				} else if dbName == catalog.MO_CATALOG && tableName == catalog.MO_COLUMNS {
 					moColumnsFilter := util.BuildMoColumnsFilter(uint64(currentAccountID))
 					ctx.binder = NewWhereBinder(builder, ctx)
-					accountFilterExprs, err := splitAndBindCondition(moColumnsFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, moColumnsFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -9969,7 +9979,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						Left:  left,
 						Right: right,
 					}
-					accountFilterExprs, err := splitAndBindCondition(accountFilter, NoAlias, ctx)
+					accountFilterExprs, err := splitAndBindCondition(builder, accountFilter, NoAlias, ctx)
 					if err != nil {
 						return 0, err
 					}
@@ -10282,7 +10292,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	switch cond := tbl.Cond.(type) {
 	case *tree.OnJoinCond:
-		joinConds, err := splitAndBindCondition(cond.Expr, NoAlias, ctx)
+		joinConds, err := splitAndBindCondition(builder, cond.Expr, NoAlias, ctx)
 		if err != nil {
 			return 0, err
 		}
@@ -10466,6 +10476,10 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 			nodeId, err = builder.buildMetaScan(tbl, ctx, exprs, nil)
 		case "current_account":
 			nodeId, err = builder.buildCurrentAccount(tbl, ctx, exprs, nil)
+		case "change_watermark":
+			nodeId, err = builder.buildChangeWatermark(tbl, ctx, exprs, nil)
+		case "table_changes":
+			nodeId, err = builder.buildTableChanges(tbl, ctx, exprs, nil)
 		case "metadata_scan":
 			nodeId = builder.buildMetadataScan(tbl, ctx, exprs, nil)
 		case "processlist", "mo_sessions":
@@ -10892,7 +10906,7 @@ func getPartitionColNameFromExpr(expr *plan.Expr) string {
 // (typically the flattened body of an EXISTS / IN / scalar subquery) does not
 // contribute to the outer result rows and must not be locked, matching MySQL's
 // rule that an outer FOR UPDATE does not lock subquery tables.
-func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindContext) []*plan.LockTarget {
+func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindContext, mode lockpb.LockMode) []*plan.LockTarget {
 	node := builder.qry.Nodes[nodeID]
 	var targets []*plan.LockTarget
 
@@ -10905,7 +10919,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 		switch node.JoinType {
 		case plan.Node_SEMI, plan.Node_ANTI, plan.Node_SINGLE, plan.Node_MARK:
 			if len(node.Children) > 0 {
-				targets = append(targets, builder.collectLockTargets(node.Children[0], callerCtx)...)
+				targets = append(targets, builder.collectLockTargets(node.Children[0], callerCtx, mode)...)
 			}
 			return targets
 		}
@@ -10917,7 +10931,8 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 			pkPos, pkTyp := getPkPos(tableDef, false)
 			if pkPos >= 0 {
 				lockTarget := &plan.LockTarget{
-					RequireExactRows:   builder.requiresExactCatalogRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName()),
+					RequireExactRows:   builder.requiresExactLockingReadRows(node.ObjRef.GetSchemaName(), node.ObjRef.GetObjName(), mode),
+					Mode:               mode,
 					TableId:            tableDef.TblId,
 					PrimaryColIdxInBat: int32(pkPos),
 					PrimaryColRelPos:   node.BindingTags[0],
@@ -10941,7 +10956,7 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	for _, childID := range node.Children {
-		targets = append(targets, builder.collectLockTargets(childID, callerCtx)...)
+		targets = append(targets, builder.collectLockTargets(childID, callerCtx, mode)...)
 	}
 
 	return targets

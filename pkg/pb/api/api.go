@@ -96,6 +96,8 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 		ParentTableID:               info.ParentTableID,
 		AutoIncrOffset:              info.AutoIncrOffset,
 		AutoIncrEpoch:               info.AutoIncrEpoch,
+		DefaultCharset:              info.DefaultCharset,
+		EnumUnsupportedDefault:      plan.CloneEnumUnsupportedDefault(info.EnumUnsupportedDefault),
 		Checks:                      checks,
 		TruncateOriginTableId:       info.TruncateOriginTableId,
 		TruncateOriginSchemaVersion: info.TruncateOriginSchemaVersion,

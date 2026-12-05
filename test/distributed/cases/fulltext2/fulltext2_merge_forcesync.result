@@ -14,7 +14,7 @@ t  ¦  CREATE TABLE `t` (
   `body` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT2 `ft`(`body`) WITH PARSER ngram max_index_capacity = 2
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id from t where match(body) against('alpha' in bm25 mode) order by id;
 ➤ id[-5,64,0]  𝄀
 1  𝄀

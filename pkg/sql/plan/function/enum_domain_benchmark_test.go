@@ -38,9 +38,6 @@ func benchmarkEnumDomainConversions(b *testing.B, framed bool) {
 		for i := range members {
 			members[i] = fmt.Sprintf("value_%d", i)
 		}
-		if framed {
-			members[0] = "value,0"
-		}
 		for _, rows := range []int{1, 64, 1024} {
 			for _, constant := range []bool{true, false} {
 				for _, op := range []string{"display", "label", "numeric"} {
@@ -105,6 +102,14 @@ func benchmarkEnumDomainConversions(b *testing.B, framed bool) {
 							}
 							defer encoding.Free(proc.Mp())
 							parameters = append(parameters, encoding)
+							if op == "label" {
+								identity, err := vector.NewConstFixed(types.T_int64.ToType(), int64(types.EnumCollationUTF8Bin), rows, proc.Mp())
+								if err != nil {
+									b.Fatal(err)
+								}
+								defer identity.Free(proc.Mp())
+								parameters = append(parameters, identity)
+							}
 						}
 						b.ReportAllocs()
 						b.ResetTimer()

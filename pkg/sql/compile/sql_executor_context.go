@@ -392,7 +392,7 @@ func (c *compilerContext) Resolve(dbName string, tableName string, snapshot *pla
 }
 
 func (c *compilerContext) ResolveVariable(varName string, isSystemVar bool, isGlobalVar bool) (interface{}, error) {
-	return nil, nil
+	return resolveVariableOrDefault(c.proc, varName, isSystemVar, isGlobalVar)
 }
 
 func (c *compilerContext) SetBuildingAlterView(yesOrNo bool, dbName, viewName string) {

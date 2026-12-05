@@ -406,10 +406,13 @@ type Compile struct {
 	replacementTable         defines.TableIdentity
 	// lastInsertIDBaseline is the session-visible LAST_INSERT_ID when this
 	// statement started; a retry restores it.
-	lastInsertIDBaseline    uint64
-	ignorePublish           bool
-	ignoreCheckExperimental bool
-	disableLock             bool
+	lastInsertIDBaseline      uint64
+	ignorePublish             bool
+	ignoreCheckExperimental   bool
+	disableLock               bool
+	skipIndexTaskRegistration bool
+
+	alterCopyLineageReplacement bool
 
 	icebergScanPlanner icebergapi.ScanPlanner
 	icebergScanPlans   map[int32]*icebergapi.IcebergScanPlan

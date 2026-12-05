@@ -1105,7 +1105,6 @@ var (
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
 		`drop table if exists mo_catalog.mo_role_rule;`,
 	}
 	dropIcebergSqls = []string{
@@ -4278,6 +4277,12 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			}
 		}
 
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, "drop table if exists mo_catalog.mo_snapshots;"); rtnErr != nil {
+			return rtnErr
+		}
+
 		for _, sql = range dropIcebergSqls {
 			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
 			rtnErr = bh.Exec(deleteCtx, sql)
@@ -7140,10 +7145,7 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 			if node == nil || node.QueryPublicationRef != 0 {
 				continue
 			}
-			if node.NodeType == plan.Node_TABLE_SCAN ||
-				(node.NodeType == plan.Node_EXTERNAL_SCAN &&
-					node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
-					node.GetExternScan().GetType() == int32(plan.ExternType_EXTERNAL_TB)) {
+			if isPrivilegeBearingTableScan(node) {
 				if node.ObjRef != nil {
 					if node.TableDef != nil && node.TableDef.TableType == catalog.SystemClusterRel {
 						clusterTable = true
@@ -7468,6 +7470,21 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		}
 	}
 	return pts, insertTarget
+}
+
+func isPrivilegeBearingTableScan(node *plan.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.NodeType == plan.Node_TABLE_SCAN {
+		return true
+	}
+	if node.NodeType == plan.Node_EXTERNAL_SCAN {
+		return node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
+			node.GetExternScan().GetType() == int32(plan.ExternType_EXTERNAL_TB)
+	}
+	return node.NodeType == plan.Node_FUNCTION_SCAN &&
+		node.GetTableDef().GetTblFunc().GetName() == "table_changes"
 }
 
 func addReplaceDeletePrivilegeTips(arr privilegeTipsArray, p *plan2.Plan) privilegeTipsArray {

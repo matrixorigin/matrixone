@@ -14,6 +14,17 @@
 
 package plan
 
+import "github.com/gogo/protobuf/proto"
+
+// CloneEnumUnsupportedDefault keeps schema copies independent, including
+// unknown fields from a newer writer.
+func CloneEnumUnsupportedDefault(value *EnumUnsupportedDefault) *EnumUnsupportedDefault {
+	if value == nil {
+		return nil
+	}
+	return proto.Clone(value).(*EnumUnsupportedDefault)
+}
+
 const (
 	SystemExternalRel = "e"
 )

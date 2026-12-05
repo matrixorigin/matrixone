@@ -110,6 +110,57 @@ func TestNewCDCStatementBuilder(t *testing.T) {
 	})
 }
 
+func TestCDCEnumOrdinals(t *testing.T) {
+	mp, err := mpool.NewMPool("cdc-enum", 0, mpool.NoFixed)
+	require.NoError(t, err)
+	t.Cleanup(func() { mpool.DeleteMPool(mp) })
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "3#1:20:1:A", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}},
+			{Name: "other", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:q0:", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}},
+		},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
+	}
+	builder, err := NewCDCStatementBuilder("dst", "t", def, 4096, false)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(3)
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	bat.Vecs[1] = vector.NewVec(types.T_enum.ToType())
+	bat.Vecs[2] = vector.NewVec(types.T_enum.ToType())
+	t.Cleanup(func() { bat.Clean(mp) })
+	for _, row := range []struct {
+		id          int32
+		first, last types.Enum
+		null        bool
+	}{{1, 1, 2, false}, {2, 0, 1, false}, {3, 2, 0, true}} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], row.id, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], row.first, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[2], row.last, row.null, mp))
+	}
+	bat.SetRowCount(3)
+	sqls, err := builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{})
+	require.NoError(t, err)
+	require.Len(t, sqls, 3)
+	require.Contains(t, string(sqls[0][v2SQLBufReserved:]), "VALUES (1,1,2)")
+	require.Contains(t, string(sqls[1][v2SQLBufReserved:]), "SELECT 2,v,1 FROM `dst`.`__mo_cdc_enum_zero`")
+	require.Contains(t, string(sqls[1][v2SQLBufReserved:]), "DROP TEMPORARY TABLE IF EXISTS `dst`.`__mo_cdc_enum_zero`")
+	require.NotContains(t, string(sqls[1][v2SQLBufReserved:]), "IGNORE INTO `dst`.`t`")
+	require.Contains(t, string(sqls[2][v2SQLBufReserved:]), "VALUES (3,2,NULL)")
+
+	builder.tableName = "__MO_CDC_ENUM_ZERO"
+	sqls, err = builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{})
+	require.NoError(t, err)
+	require.Contains(t, string(sqls[1][v2SQLBufReserved:]), "REPLACE INTO `dst`.`__MO_CDC_ENUM_ZERO` (`id`,`e`,`other`) SELECT 2,v,1 FROM `dst`.`__mo_cdc_enum_zero_1`")
+
+	require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(4), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.Enum(4), false, mp))
+	require.NoError(t, vector.AppendFixed(bat.Vecs[2], types.Enum(1), false, mp))
+	bat.SetRowCount(4)
+	_, err = builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{})
+	require.ErrorContains(t, err, "invalid stored ENUM ordinal")
+}
+
 func TestCDCStatementBuilder_BuildInsertSQL(t *testing.T) {
 	mp, err := mpool.NewMPool("test", 0, mpool.NoFixed)
 	require.NoError(t, err)

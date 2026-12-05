@@ -18,7 +18,7 @@ where table_schema = 'query_collation_source' and table_name = 'source_columns' 
 legacy_text  ¦  utf8  ¦  utf8_bin  𝄀
 charset_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 binary_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
-legacy_enum  ¦  null  ¦  null  𝄀
+legacy_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 binary_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 general_enum  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
 amount  ¦  null  ¦  null
@@ -27,7 +27,7 @@ show full columns from query_collation_source.source_columns;
 legacy_text  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 charset_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 binary_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
-legacy_enum  ¦  ENUM('red','blue')  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
+legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select,insert,update,references  ¦    𝄀
 amount  ¦  INT(32)  ¦  null  ¦  NO  ¦  PRI  ¦  null  ¦    ¦  select,insert,update,references  ¦  
@@ -41,7 +41,7 @@ where table_schema = 'query_collation_sub' and table_name = 'query_collation_pro
 legacy_text  ¦  utf8  ¦  utf8_bin  𝄀
 charset_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 binary_text  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
-legacy_enum  ¦  null  ¦  null  𝄀
+legacy_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 binary_enum  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
 general_enum  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
 amount  ¦  null  ¦  null
@@ -50,7 +50,7 @@ show full columns from query_collation_sub.query_collation_projection;
 legacy_text  ¦  VARCHAR(10)  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 charset_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 binary_text  ¦  VARCHAR(10)  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
-legacy_enum  ¦  ENUM('red','blue')  ¦  null  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
+legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 amount  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select  ¦  

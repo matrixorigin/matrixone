@@ -204,15 +204,13 @@ func (l *LockMeta) lockMetaRows(e engine.Engine, proc *process.Process, rel engi
 		return err
 	}
 	service := proc.GetLockService()
-	if !exactRows || keys.Length() < 2 || service == nil {
+	if exactRows || keys.Length() < 2 || service == nil || !service.GetConfig().EnableRemoteLocalProxy {
 		return lockKeys(keys)
 	}
-	limit := max(1, int(service.GetConfig().MaxLockRowCount))
-	if keys.Length() <= limit {
-		return lockKeys(keys)
-	}
+	// The shared-lock proxy accepts one row per request. These metadata
+	// keys are already ordered by database and table name.
 	defer b.SetVector(0, keys)
-	return lockMetaKeyBatches(keys, limit, proc.Mp(), lockKeys)
+	return lockMetaKeyBatches(keys, 1, proc.Mp(), lockKeys)
 }
 
 // A transaction retains shared metadata keys across statements. Covering ranges

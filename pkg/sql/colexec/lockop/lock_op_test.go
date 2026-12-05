@@ -322,6 +322,7 @@ func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
 			result       lock.Result
 			unmarked     bool
 			badKey       bool
+			twoKeys      bool
 			missingBatch bool
 			wait         bool
 			applied      timestamp.Timestamp
@@ -342,6 +343,7 @@ func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
 			{name: "applied frontier below lock watermark", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: locked, wantError: moerr.ErrTxnWWConflict},
 			{name: "missing account relation", result: lock.Result{Timestamp: locked, NewLockAdd: true}, wait: true, applied: applied, inspect: true, missingTable: true, wantError: moerr.ErrInternal},
 			{name: "invalid key", badKey: true, wantError: moerr.ErrInternal},
+			{name: "duplicate rows cannot enter exact lock batching", twoKeys: true, wantError: moerr.ErrInternal},
 			{name: "missing batch", missingBatch: true, wantError: moerr.ErrInternal},
 			{name: "ordinary SI locking read still returns conflict", result: lock.Result{Timestamp: locked, HasConflict: true, HasPrevCommit: true}, unmarked: true, wantError: moerr.ErrTxnWWConflict},
 		} {
@@ -366,8 +368,12 @@ func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
 				var bat *batch.Batch
 				if !tc.missingBatch {
 					bat = batch.NewWithSize(1)
-					bat.Vecs[0] = testutil.MakeInt32Vector([]int32{key}, nil, mp)
-					bat.SetRowCount(1)
+					keys := []int32{key}
+					if tc.twoKeys {
+						keys = append(keys, key)
+					}
+					bat.Vecs[0] = testutil.MakeInt32Vector(keys, nil, mp)
+					bat.SetRowCount(len(keys))
 					defer bat.Clean(mp)
 				}
 
@@ -384,7 +390,7 @@ func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
 					Mode: lock.LockMode_Shared, Granularity: lock.Granularity_Row, SnapShotTs: snapshot,
 				}.WithExactRows()
 				var addLock *gomock.Call
-				if !tc.badKey && !tc.missingBatch {
+				if !tc.badKey && !tc.missingBatch && !tc.twoKeys {
 					txnOp.EXPECT().NextSequence().Return(uint64(1))
 					txnOp.EXPECT().CreateTS().Return(snapshot)
 					txnOp.EXPECT().TxnOptions().Return(txnpb.TxnOptions{}).AnyTimes()
@@ -412,6 +418,7 @@ func TestQueryPublicationPublisherSnapshotAfterPointLock(t *testing.T) {
 
 				opts := DefaultLockOptions(packer).WithLockMode(lock.LockMode_Shared)
 				opts.requireExactRows = true
+				opts.maxCountPerLock = 1
 				acquired, defChanged, refresh, err := doLock(ctx, eng, process.NewTempAnalyzer(), nil, tableID, proc, bat, 0, pkType, -1, opts)
 				if tc.wantError == 0 {
 					require.NoError(t, err)

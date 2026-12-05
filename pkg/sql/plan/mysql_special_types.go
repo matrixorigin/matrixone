@@ -71,6 +71,51 @@ func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
 	return ordinal
 }
 
+// bindEnumTruthOperand uses the ordinal only when a boolean context reads an
+// ENUM column directly. Explicit string expressions keep their own semantics.
+func bindEnumTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
+	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct {
+		return expr, nil
+	}
+	raw := enumDisplayColumn(expr)
+	if raw == nil {
+		// A transparent projection can carry only the display value. If its
+		// domain has no empty member, the empty display uniquely denotes the
+		// zero ordinal; every nonempty display denotes a true ordinal.
+		typ := bindCtx.mysqlSpecialNumericTypeForExpr(expr)
+		if !isEnumPlanType(typ) || enumHasEmptyMember(typ) || !isDirectEnumTruthProjection(builder, bindCtx, expr) {
+			return expr, nil
+		}
+		length, err := BindFuncExprImplByPlanExpr(ctx, "octet_length", []*plan.Expr{expr})
+		if err != nil {
+			return nil, err
+		}
+		return BindFuncExprImplByPlanExpr(ctx, ">", []*plan.Expr{length, makePlan2Int64ConstExprWithType(0)})
+	}
+	ordinal, err := appendCastBeforeExpr(ctx, raw, plan.Type{Id: int32(types.T_uint16)})
+	if err != nil {
+		return nil, err
+	}
+	return makePlan2CastExpr(ctx, ordinal, plan.Type{Id: int32(types.T_bool)})
+}
+
+// Sort-order provenance also crosses set operations whose result is a string.
+// Boolean ENUM semantics are valid only through a direct ENUM projection.
+func isDirectEnumTruthProjection(builder *QueryBuilder, bindCtx *BindContext, expr *plan.Expr) bool {
+	if builder == nil || bindCtx == nil {
+		return false
+	}
+	if col := expr.GetCol(); col != nil && bindCtx.groupTag > 0 && col.RelPos == bindCtx.groupTag {
+		if col.ColPos < 0 || int(col.ColPos) >= len(bindCtx.groups) {
+			return false
+		}
+		expr = bindCtx.groups[col.ColPos]
+	}
+	return builder.isProjectedDisplayValueExpr(expr,
+		func(e *plan.Expr) bool { return enumDisplayColumn(e) != nil }, true,
+		func(n *plan.Node, _ int32) bool { return n.NodeType == plan.Node_PROJECT }, nil)
+}
+
 // isSetPlanType identifies a SET column. SET is stored as T_uint64 with a non-empty
 // Enumvalues field holding the comma-separated member list. This is the sole
 // discriminator between a plain uint64 column and a SET column — no other code
@@ -1064,6 +1109,11 @@ func makeMySQLSpecialOrderKey(ctx context.Context, displayExpr *plan.Expr, stora
 
 func wrapAstExprForMySQLSpecialType(ctx context.Context, targetType plan.Type, astExpr tree.Expr) (tree.Expr, error) {
 	if !isEnumOrSetPlanType(&targetType) {
+		return astExpr, nil
+	}
+	// UPDATE resolves DEFAULT against the destination column after binding.
+	// Keep its marker visible instead of converting it as a literal value.
+	if _, ok := astExpr.(*tree.DefaultVal); ok && isEnumPlanType(&targetType) {
 		return astExpr, nil
 	}
 

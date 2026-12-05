@@ -363,12 +363,14 @@ func (c *Compile) clear() {
 	c.hasMergeOp = false
 	c.needBlock = false
 	c.ignorePublish = false
+	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
+	c.skipIndexTaskRegistration = false
 	c.icebergScanPlanner = nil
 
 	c.freeFilterExprExecutors()

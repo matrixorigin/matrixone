@@ -27,7 +27,7 @@ set @publication_old_sql_mode = @@sql_mode;
 set sql_mode = '';
 create publication mode_predicate database query_sales query
 (select id from mode_sensitive where flag) account query_reader;
-not supported: session-dependent predicate in a query publication
+not supported: session-dependent implicit conversion in a query publication
 create publication mode_not database query_sales query
 (select id from mode_sensitive where not flag) account query_reader;
 not supported: session-dependent implicit conversion in a query publication
@@ -52,7 +52,7 @@ not supported: query publication SELECT
 set sql_mode = 'MATRIXONE_NATIVE';
 create publication mode_predicate_native database query_sales query
 (select id from mode_sensitive where flag) account query_reader;
-not supported: session-dependent predicate in a query publication
+not supported: session-dependent implicit conversion in a query publication
 create publication mode_not_native database query_sales query
 (select id from mode_sensitive where not flag) account query_reader;
 not supported: session-dependent implicit conversion in a query publication

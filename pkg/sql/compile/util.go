@@ -57,16 +57,17 @@ const moIndexesColumnList = "(id, table_id, database_id, name, type, algo, algo_
 // fallback is available (tests that construct a bare Process and
 // don't blank-import pkg/frontend) returns an error rather than panic.
 func resolveVariableOrDefault(proc *process.Process, name string, isSystemVar, isGlobalVar bool) (any, error) {
-	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
-		v, err := resolver(name, isSystemVar, isGlobalVar)
-		if err != nil {
-			return nil, err
+	if proc != nil {
+		if resolver := proc.GetResolveVariableFunc(); resolver != nil {
+			v, err := resolver(name, isSystemVar, isGlobalVar)
+			if err != nil {
+				return nil, err
+			}
+			if v != nil {
+				return v, nil
+			}
+			// A partial process resolver can defer to the executor default.
 		}
-		if v != nil {
-			return v, nil
-		}
-		// proc resolver returned (nil, nil) — fall through to the
-		// executor default below to surface the gSysVarsDefs default.
 	}
 	if executor.DefaultResolveVariable != nil {
 		return executor.DefaultResolveVariable(name, isSystemVar, isGlobalVar)

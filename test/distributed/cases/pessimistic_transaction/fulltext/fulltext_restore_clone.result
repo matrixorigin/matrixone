@@ -20,7 +20,7 @@ count(*)
 4
 show create table dst;
 Table    Create Table
-dst    CREATE TABLE `dst` (\n  `id` int NOT NULL,\n  `body` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `ftidx`(`body`) ASYNC\n)
+dst    CREATE TABLE `dst` (\n  `id` int NOT NULL,\n  `body` text DEFAULT NULL,\n  PRIMARY KEY (`id`),\n FULLTEXT `ftidx`(`body`) ASYNC\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select id from dst where match(body) against('beta' in boolean mode) order by id;
 id
 2

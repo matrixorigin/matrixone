@@ -36,7 +36,7 @@ fulltext01  ¦  CREATE TABLE `fulltext01` (
   `Age` int DEFAULT NULL,
   PRIMARY KEY (`LastName`),
  FULLTEXT `ftidx`(`LastName`,`FirstName`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from fulltext01;
 ➤ lastname[1,10,0]  ¦  newcolumn[3,38,0]  ¦  firstname[1,10,0]  ¦  gender[1,1,0]  ¦  departmentname[1,20,0]  ¦  age[4,32,0]  𝄀
 Gilbert  ¦  null  ¦  Kevin  ¦  M  ¦  Tool Design  ¦  33  𝄀
@@ -81,7 +81,7 @@ employees  ¦  CREATE TABLE `employees` (
   `jobTitle` varchar(50) NOT NULL,
   PRIMARY KEY (`employeeNumber`),
  FULLTEXT `f01`(`firstName`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from employees;
 ➤ employeenumber[4,32,0]  ¦  firstname[12,-1,0]  ¦  extension[12,-1,0]  ¦  email[12,-1,0]  ¦  officecode[12,-1,0]  ¦  reportsto[4,32,0]  ¦  jobtitle[12,-1,0]  𝄀
 1002  ¦  Diane  ¦  x5800  ¦  dmurphy@classicmodelcars.com  ¦  1  ¦  null  ¦  President  𝄀
@@ -107,7 +107,7 @@ t1  ¦  CREATE TABLE `t1` (
   `col2` text DEFAULT NULL,
   PRIMARY KEY (`col1`),
  FULLTEXT `f02`(`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t1;
 ➤ col1[4,32,0]  ¦  col2[12,0,0]  𝄀
 1  ¦  abcdef  𝄀
@@ -173,7 +173,7 @@ char01  ¦  CREATE TABLE `char01` (
   PRIMARY KEY (`col1`),
  FULLTEXT `f01`(`col1`),
  FULLTEXT `f02`(`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table char01;
 drop table if exists ab02;
 create table ab02 (a bigint unsigned not null, primary key(a));
@@ -233,7 +233,7 @@ articles  ¦  CREATE TABLE `articles` (
   `content` text DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT (`title`,`content`) WITH PARSER ngram
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from articles where match(title, content) against('全文索引' IN NATURAL LANGUAGE MODE);
 ➤ id[4,32,0]  ¦  title[12,-1,0]  ¦  content[12,0,0]  𝄀
 1  ¦  MO全文索引示例  ¦  这是一个关于MO全文索引的例子。它展示了如何使用ngram解析器进行全文搜索。
@@ -260,7 +260,7 @@ products  ¦  CREATE TABLE `products` (
   `details` json DEFAULT NULL,
   PRIMARY KEY (`id`),
  FULLTEXT (`details`) WITH PARSER json
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into products (name, details) values('手机', '{"brand": "Apple", "model": "iPhone 12", "price": 800}');
 select * from products;
 ➤ id[4,32,0]  ¦  name[12,-1,0]  ¦  details[-1,2147483647,0]  𝄀
@@ -287,7 +287,7 @@ prepare_fulltext  ¦  CREATE TABLE `prepare_fulltext` (
   `b` varchar(20) DEFAULT NULL,
   PRIMARY KEY (`a`),
  FULLTEXT `f06`(`a`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from prepare_fulltext;
 ➤ a[1,1,0]  ¦  b[12,-1,0]  𝄀
 1  ¦  11  𝄀
@@ -313,7 +313,7 @@ pro  ¦  CREATE TABLE `pro` (
   PRIMARY KEY (`id`),
  FULLTEXT `pro1`(`details`) WITH PARSER json,
  FULLTEXT `pro2`(`name`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into pro (name, details) values('手机', '{"brand": "Apple", "model": "iPhone 12", "price": 800}');
 select * from pro;
 ➤ id[4,32,0]  ¦  name[12,-1,0]  ¦  details[-1,2147483647,0]  𝄀
@@ -341,7 +341,7 @@ test_table  ¦  CREATE TABLE `test_table` (
   `col6` text DEFAULT NULL,
   PRIMARY KEY (`col1`),
  FULLTEXT (`col5`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 set @old_sql_mode = @@sql_mode;
 set sql_mode = concat_ws(',', @@sql_mode, 'NO_AUTO_VALUE_ON_ZERO');
 load data infile '$resources/load_data/test_1.csv' into table test_table fields terminated by ',' parallel 'true';
@@ -456,7 +456,7 @@ t1  ¦  CREATE TABLE `t1` (
   `col12` bool DEFAULT NULL,
   PRIMARY KEY (`col2`),
  FULLTEXT `f06`(`col9`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t1;
 drop table if exists articles;
 create table articles (
@@ -716,7 +716,7 @@ fulltext_test01  ¦  CREATE TABLE `fulltext_test01` (
   `col4` varchar(200) DEFAULT NULL,
   PRIMARY KEY (`col2`),
  FULLTEXT `f01`(`col3`) WITH PARSER ngram
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table fulltext_test01 drop index f01;
 show create table fulltext_test01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -726,7 +726,7 @@ fulltext_test01  ¦  CREATE TABLE `fulltext_test01` (
   `col3` varchar(200) DEFAULT NULL,
   `col4` varchar(200) DEFAULT NULL,
   PRIMARY KEY (`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from fulltext_test01;
 ➤ col1[-5,64,0]  ¦  col2[4,32,0]  ¦  col3[12,-1,0]  ¦  col4[12,-1,0]  𝄀
 608  ¦  1  ¦  Wikipedia  ¦  上载纪录/存档/2002年  𝄀

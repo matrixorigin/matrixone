@@ -34,7 +34,7 @@ default_probe  ¦  CREATE TABLE `default_probe` (
   `text_value` varchar(32) DEFAULT 'hello',
   `numeric_value` int DEFAULT 7,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc default_probe;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
@@ -78,7 +78,7 @@ default_probe  ¦  CREATE TABLE `default_probe` (
   `text_value` varchar(32) DEFAULT 'hello',
   `numeric_value` int DEFAULT 7,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc default_probe;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀

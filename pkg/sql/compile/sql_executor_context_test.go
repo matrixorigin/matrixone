@@ -36,6 +36,24 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
 
+func TestInternalCompilerResolvesProcessVariables(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	wantErr := errors.New("variable unavailable")
+	proc.SetResolveVariableFunc(func(name string, system, global bool) (any, error) {
+		require.True(t, system && global)
+		if name == "collation_server" {
+			return "utf8mb4_general_ci", nil
+		}
+		return nil, wantErr
+	})
+	ctx := &compilerContext{proc: proc}
+	value, err := ctx.ResolveVariable("collation_server", true, true)
+	require.NoError(t, err)
+	require.Equal(t, "utf8mb4_general_ci", value)
+	_, err = ctx.ResolveVariable("unknown", true, true)
+	require.ErrorIs(t, err, wantErr)
+}
+
 func TestInternalExecutorCommittedLogWaitHonorsCallerCancellation(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	txnClient := mock_frontend.NewMockTxnClient(ctrl)

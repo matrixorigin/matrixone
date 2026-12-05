@@ -303,13 +303,13 @@ show create table t5;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t5  ¦  CREATE TABLE `t5` (
   `a` int DEFAULT NULL
-) COMMENT='comment_1'
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='comment_1'
 alter table t5 comment = "comment_2", comment = "comment_3";
 show create table t5;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t5  ¦  CREATE TABLE `t5` (
   `a` int DEFAULT NULL
-) COMMENT='comment_3'
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='comment_3'
 alter table t5 add column a int;
 Duplicate column name 'a'
 alter table t5 add column b tinyint, add column c smallint, add column d int, add column e bigint, add column f tinyint unsigned;
@@ -337,7 +337,7 @@ t5  ¦  CREATE TABLE `t5` (
   `p` bool DEFAULT NULL,
   `q` decimal(5,2) DEFAULT NULL,
   `r` text DEFAULT NULL
-) COMMENT='comment_3'
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin COMMENT='comment_3'
 show columns from t5;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 a  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀

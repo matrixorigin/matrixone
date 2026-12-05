@@ -56,7 +56,7 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 	col := astExpr.ColName()
 	for i, c := range b.colNames {
 		if c == col {
-			return &plan.Expr{
+			ref := &plan.Expr{
 				Typ: b.colTypes[i],
 				Expr: &plan.Expr_Col{
 					Col: &plan.ColRef{
@@ -64,7 +64,11 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 						ColPos: int32(i),
 					},
 				},
-			}, nil
+			}
+			if isEnumPlanType(&b.colTypes[i]) && b.bindRawMySQLSpecialType != mysqlSpecialRawAll {
+				return makeEnumOrSetDisplayValue(b.GetContext(), ref)
+			}
+			return ref, nil
 		}
 	}
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "column '%s' does not exist or cannot be referenced by a generated column", astExpr.ColNameOrigin())

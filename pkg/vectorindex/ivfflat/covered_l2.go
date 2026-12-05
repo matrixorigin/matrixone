@@ -40,10 +40,8 @@ var runIvfCandidateSearch = sqlexec.RunIvfCandidateSearch
 var runIvfScalarSearch = sqlexec.RunIvfScalarSearch
 
 // searchCoveredL2 receives the complete scalar PK domain from a covering
-// index. The legacy PRE crossover counts keys after the distance predicate:
-// up to 100 qualifying keys are searched globally, otherwise only nprobe
-// lists are searched. If probing finds at most 100 matches, the global
-// witness query returns at most 101 rows but may scan all visible entries.
+// index. Small scalar domains search all lists. Larger domains search only
+// the selected lists, even when the distance bound leaves a short page.
 func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	sqlproc *sqlexec.SqlProcess, idxcfg vectorindex.IndexConfig, tblcfg vectorindex.IndexTableConfig,
 	query []T, rt vectorindex.RuntimeConfig, required bool,
@@ -98,100 +96,71 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 	// Squaring the upper bound changes membership at float32 rounding edges.
 	bound := strconv.FormatFloat(tblcfg.UpperBound, 'g', -1, 64)
 	limit := exactResultLimit(sqlproc, rt.Limit)
-	readStrict := func(condition string, fetch uint, ordered bool) ([]any, []float64, error) {
-		if err := sqlproc.GetContext().Err(); err != nil {
-			return nil, nil, err
-		}
-		orderBy := ""
-		if ordered {
-			orderBy = " ORDER BY vec_dist"
-		}
-		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist FROM %s%s AND %s %s CAST('%s' AS DOUBLE)%s LIMIT %d",
-			pk, score, from, condition, distance, op, bound, orderBy, fetch)
-		res, err := runIvfScalarSearch(sqlproc, sql, scalar.Value)
+	var centroids []int64
+	condition := ""
+	if keys.Rows() > keycodec.SmallMembershipKeyRows {
+		selected, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
 		if err != nil {
 			return nil, nil, err
 		}
-		// The historical ranking and output use the index score, whose square
-		// root can differ from the source predicate's float32-rounded L2.
-		ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
-		return ids, distances, nil
-	}
-	read := func(centroids []int64, fetch uint, ordered bool) ([]any, []float64, error) {
-		condition := ""
-		if centroids != nil {
-			values := make([]string, len(centroids))
-			for i, id := range centroids {
+		if len(selected) == 0 {
+			return []any{}, nil, nil
+		}
+		if uint(len(selected)) < max(1, idxcfg.Ivfflat.Lists) {
+			centroids = selected
+			values := make([]string, len(selected))
+			for i, id := range selected {
 				values[i] = strconv.FormatInt(id, 10)
 			}
 			condition = fmt.Sprintf(" AND %s IN (%s)", sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id), strings.Join(values, ","))
 		}
-		if ordered && fetch <= keycodec.KeyChunkRows && sqlproc.IndexReaderParam.GetDistRange() == nil &&
-			sqlproc.IndexReaderParam.GetPartitionCnCnt() <= 1 && metric.MetricType(idxcfg.Ivfflat.Metric) == metric.Metric_L2sqDistance &&
-			!gpumode.EffectiveGpuMode(sqlproc.GetResolveVariableFunc()) && boundedCandidateSet(keys.Rows()) {
-			// The reader hint is optional. The source semijoin can still prove
-			// eligibility when this CN cannot reserve the hint or its certificate.
-			var denied *docfilter.MemoryAdmissionError
-			set, err := docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.GetService()))
-			if err != nil {
-				if errors.As(err, &denied) {
-					return readStrict(condition, fetch, ordered)
-				}
-				return nil, nil, err
-			}
-			version := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version)
-			list := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id)
-			sql := fmt.Sprintf("SELECT %s, %s AS vec_dist, %s, %s, %s FROM %s WHERE %s = %d%s ORDER BY vec_dist LIMIT %d",
-				pk, score, version, list, sqlquote.Ident(catalog.CPrimaryKeyColName), sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable), version, idx.Version, condition, fetch)
-			res, err := runIvfCandidateSearch(sqlproc, sql, set)
-			if err != nil {
-				return nil, nil, err
-			}
-			count, ok, err := certifyCoveredL2(res.Batches, set, sqlproc, keys.Type().Oid, idx.Version, centroids, plan.BoundType(tblcfg.UpperBoundType), tblcfg.UpperBound)
-			if err != nil || !ok {
-				res.Close()
-				if err != nil && !errors.As(err, &denied) {
-					return nil, nil, err
-				}
-			} else {
-				ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
-				return ids[:count], distances[:count], nil
-			}
+	}
+	readStrict := func() ([]any, []float64, error) {
+		if err := sqlproc.GetContext().Err(); err != nil {
+			return nil, nil, err
 		}
-		return readStrict(condition, fetch, ordered)
-	}
-	if keys.Rows() <= keycodec.SmallMembershipKeyRows {
-		return read(nil, limit, true)
-	}
-	centroids, err := idx.findCentroids(sqlproc, query, idxcfg, rt.Probe, 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	if uint(len(centroids)) >= max(1, idxcfg.Ivfflat.Lists) {
-		return read(nil, limit, true)
-	}
-	witness := max(limit, keycodec.SmallMembershipKeyRows+1)
-	var ids []any
-	var distances []float64
-	if len(centroids) != 0 {
-		ids, distances, err = read(centroids, witness, true)
+		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist FROM %s%s AND %s %s CAST('%s' AS DOUBLE) ORDER BY vec_dist LIMIT %d",
+			pk, score, from, condition, distance, op, bound, limit)
+		res, err := runIvfScalarSearch(sqlproc, sql, scalar.Value)
 		if err != nil {
 			return nil, nil, err
 		}
+		ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
+		return ids, distances, nil
 	}
-	if len(ids) <= keycodec.SmallMembershipKeyRows {
-		// The 101st qualifying row proves the domain is large. No global
-		// order is needed to find this witness, and the scan can stop early.
-		globalIDs, globalDistances, err := read(nil, keycodec.SmallMembershipKeyRows+1, false)
+	if limit <= keycodec.KeyChunkRows && sqlproc.IndexReaderParam.GetDistRange() == nil &&
+		sqlproc.IndexReaderParam.GetPartitionCnCnt() <= 1 && metric.MetricType(idxcfg.Ivfflat.Metric) == metric.Metric_L2sqDistance &&
+		!gpumode.EffectiveGpuMode(sqlproc.GetResolveVariableFunc()) && boundedCandidateSet(keys.Rows()) {
+		// The reader hint is optional. The source semijoin can still prove
+		// eligibility when this CN cannot reserve the hint or its certificate.
+		var denied *docfilter.MemoryAdmissionError
+		set, err := docfilter.BuildKeysWithMemoryAdmission(sqlproc.GetContext(), keys, docfilter.AdmissionForService(sqlproc.GetService()))
+		if err != nil {
+			if errors.As(err, &denied) {
+				return readStrict()
+			}
+			return nil, nil, err
+		}
+		version := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_version)
+		list := sqlquote.Ident(catalog.SystemSI_IVFFLAT_TblCol_Entries_id)
+		sql := fmt.Sprintf("SELECT %s, %s AS vec_dist, %s, %s, %s FROM %s WHERE %s = %d%s ORDER BY vec_dist LIMIT %d",
+			pk, score, version, list, sqlquote.Ident(catalog.CPrimaryKeyColName), sqlquote.QualifiedIdent(tblcfg.DbName, tblcfg.EntriesTable), version, idx.Version, condition, limit)
+		res, err := runIvfCandidateSearch(sqlproc, sql, set)
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(globalIDs) <= keycodec.SmallMembershipKeyRows {
-			ids, distances, _, _ = sortAndLimitExactResults(globalIDs, globalDistances, nil, nil, nil, limit)
+		count, ok, err := certifyCoveredL2(res.Batches, set, sqlproc, keys.Type().Oid, idx.Version, centroids, plan.BoundType(tblcfg.UpperBoundType), tblcfg.UpperBound)
+		if err != nil || !ok {
+			res.Close()
+			if err != nil && !errors.As(err, &denied) {
+				return nil, nil, err
+			}
+		} else {
+			ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
+			return ids[:count], distances[:count], nil
 		}
 	}
-	count := min(limit, uint(len(ids)))
-	return ids[:count], distances[:count], nil
+	return readStrict()
 }
 
 // A tagged Sorted64 set has one tag byte, one uint64 count and at most one
@@ -205,8 +174,8 @@ func boundedCandidateSet(rows uint64) bool {
 // certifyCoveredL2 accepts a prefix only when the native Top-K is also a
 // Top-K of the requested domain. Nonnegative squared scores are monotone in
 // source L2, so the first score outside the bound ends the qualifying prefix.
-// The float32 CPU L2 kernel rounds the square root back to float32; ranking
-// and displayed distance still use the original squared score and sqrt64.
+// The float32 CPU L2 kernel rounds the square root back to float32. Ordering
+// by squared score preserves the ordering of distinct SQL distances.
 func certifyCoveredL2(batches []*batch.Batch, set []byte, proc *sqlexec.SqlProcess, pkType types.T,
 	version int64, centroids []int64, boundType plan.BoundType, bound float64) (int, bool, error) {
 	filter, err := docfilter.NewWithMemoryAdmission(set, docfilter.AdmissionForService(proc.GetService()))

@@ -25,6 +25,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestImplicitNullDefaultRetainsEnumDomain(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b1:c", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin, NotNullable: true}
+	col := &plan.ColDef{Name: "e", Typ: typ, Default: &plan.Default{NullAbility: true}}
+	got, err := getDefaultExpr(context.Background(), col)
+	require.NoError(t, err)
+	require.True(t, got.GetLit().Isnull)
+	typ.NotNullable = false
+	require.Equal(t, typ, got.Typ)
+}
+
+func TestRequiredEnumImplicitDefaultUsesFirstOrdinal(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#0:1:b", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin, NotNullable: true}
+	col := &plan.ColDef{Name: "e", Typ: typ, Default: &plan.Default{NullAbility: false}}
+	got, err := getDefaultExpr(context.Background(), col)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, got.GetLit().GetEnumVal())
+	require.Equal(t, typ, got.Typ)
+}
+
 func TestFuncCastForEnumTypeKeepsMatchingErrorMember(t *testing.T) {
 	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
 	expr := &plan.Expr{

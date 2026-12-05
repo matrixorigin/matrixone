@@ -158,8 +158,8 @@ create table table03(type enum('1','2','3','4','5') not null comment 'type');
 show create table table03;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 table03  ¦  CREATE TABLE `table03` (
-  `type` enum('1','2','3','4','5') NOT NULL COMMENT 'type'
-)
+  `type` enum('1','2','3','4','5') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL COMMENT 'type'
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc table03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 type  ¦  ENUM('1','2','3','4','5')  ¦  NO  ¦    ¦  null  ¦    ¦  type

@@ -5543,9 +5543,19 @@ func TestExactAccountLockScope(t *testing.T) {
 	ctx.GetProcessFunc = func() *process.Process { return proc }
 	builder := &QueryBuilder{compCtx: ctx}
 	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	for _, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY} {
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Exclusive))
+		require.False(t, builder.requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, table))
+	}
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
 	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	require.True(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_PUBS))
+	for _, mode := range []lockpb.LockMode{lockpb.LockMode_Shared, lockpb.LockMode_Exclusive} {
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MOAccountTable, mode))
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, catalog.MO_PUBS, mode))
+	}
 	require.False(t, builder.requiresExactCatalogRows("app", catalog.MOAccountTable))
 	require.False(t, builder.requiresExactCatalogRows("app", catalog.MO_PUBS))
 	require.False(t, builder.requiresExactCatalogRows(catalog.MO_CATALOG, catalog.MO_TABLES))

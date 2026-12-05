@@ -242,17 +242,21 @@ type ExternParam struct {
 	ExParam
 }
 
+// EnumOrdinalOption declares that CSV ENUM values are stored ordinals.
+const EnumOrdinalOption = "enum_as_ordinal"
+
 type ExParamConst struct {
-	ScanType     int
-	FileSize     int64
-	FileStartOff int64
-	Filepath     string
-	CompressType string
-	Format       string
-	Option       []string
-	Data         string
-	Tail         *TailParameter
-	StageName    Identifier
+	ScanType      int
+	FileSize      int64
+	FileStartOff  int64
+	Filepath      string
+	CompressType  string
+	Format        string
+	EnumAsOrdinal bool
+	Option        []string
+	Data          string
+	Tail          *TailParameter
+	StageName     Identifier
 
 	HivePartitioning      bool
 	HivePartitionCols     []string

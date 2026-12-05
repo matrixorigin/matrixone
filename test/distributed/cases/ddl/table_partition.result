@@ -5,7 +5,7 @@ tp1  ¦  CREATE TABLE `tp1` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by key algorithm = 2 (`col3`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col3`) partitions 4
 CREATE TABLE tp2 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY KEY(col3) PARTITIONS 4;
 show create table tp2;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -13,7 +13,7 @@ tp2  ¦  CREATE TABLE `tp2` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by key algorithm = 2 (`col3`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col3`) partitions 4
 CREATE TABLE tp3 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY LINEAR KEY(col3) PARTITIONS 5;
 show create table tp3;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -21,7 +21,7 @@ tp3  ¦  CREATE TABLE `tp3` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by linear key algorithm = 2 (`col3`) partitions 5
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by linear key algorithm = 2 (`col3`) partitions 5
 CREATE TABLE tp4 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY KEY ALGORITHM = 1 (col3) PARTITIONS 5;
 show create table tp4;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -29,7 +29,7 @@ tp4  ¦  CREATE TABLE `tp4` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by key algorithm = 1 (`col3`) partitions 5
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 1 (`col3`) partitions 5
 CREATE TABLE tp5 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY LINEAR KEY ALGORITHM = 1 (col3) PARTITIONS 5;
 show create table tp5;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -37,7 +37,7 @@ tp5  ¦  CREATE TABLE `tp5` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by linear key algorithm = 1 (`col3`) partitions 5
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by linear key algorithm = 1 (`col3`) partitions 5
 CREATE TABLE tp6 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY KEY(col1, col2) PARTITIONS 4;
 show create table tp6;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -45,7 +45,7 @@ tp6  ¦  CREATE TABLE `tp6` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by key algorithm = 2 (`col1`, `col2`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col1`, `col2`) partitions 4
 CREATE TABLE tp7 (col1 INT NOT NULL PRIMARY KEY, col2 DATE NOT NULL, col3 INT NOT NULL, col4 INT NOT NULL) PARTITION BY KEY(col1) PARTITIONS 4;
 show create table tp7;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -55,21 +55,21 @@ tp7  ¦  CREATE TABLE `tp7` (
   `col3` int NOT NULL,
   `col4` int NOT NULL,
   PRIMARY KEY (`col1`)
-) partition by key algorithm = 2 (`col1`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col1`) partitions 4
 CREATE TABLE tp8 (col1 INT, col2 CHAR(5)) PARTITION BY HASH(col1) PARTITIONS 4;
 show create table tp8;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 tp8  ¦  CREATE TABLE `tp8` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL
-) partition by hash (`col1`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`col1`) partitions 4
 CREATE TABLE tp9 (col1 INT, col2 CHAR(5)) PARTITION BY HASH(col1) PARTITIONS 4;
 show create table tp9;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 tp9  ¦  CREATE TABLE `tp9` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL
-) partition by hash (`col1`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`col1`) partitions 4
 CREATE TABLE tp10 (col1 INT, col2 CHAR(5), col3 DATETIME) PARTITION BY HASH (YEAR(col3)) PARTITIONS 4;
 show create table tp10;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -77,7 +77,7 @@ tp10  ¦  CREATE TABLE `tp10` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` datetime DEFAULT NULL
-) partition by hash (YEAR(`col3`)) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (YEAR(`col3`)) partitions 4
 CREATE TABLE tp11 (col1 INT, col2 CHAR(5), col3 DATE) PARTITION BY LINEAR HASH( YEAR(col3)) PARTITIONS 6;
 show create table tp11;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -85,7 +85,7 @@ tp11  ¦  CREATE TABLE `tp11` (
   `col1` int DEFAULT NULL,
   `col2` char(5) DEFAULT NULL,
   `col3` date DEFAULT NULL
-) partition by linear hash (YEAR(`col3`)) partitions 6
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by linear hash (YEAR(`col3`)) partitions 6
 CREATE TABLE tp12 (col1 INT NOT NULL PRIMARY KEY, col2 DATE NOT NULL, col3 INT NOT NULL, col4 INT NOT NULL) PARTITION BY HASH(col1) PARTITIONS 4;
 show create table tp12;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -95,7 +95,7 @@ tp12  ¦  CREATE TABLE `tp12` (
   `col3` int NOT NULL,
   `col4` int NOT NULL,
   PRIMARY KEY (`col1`)
-) partition by hash (`col1`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`col1`) partitions 4
 CREATE TABLE tp13 (
 id INT NOT NULL PRIMARY KEY,
 fname VARCHAR(30),
@@ -122,7 +122,7 @@ tp13  ¦  CREATE TABLE `tp13` (
   `job_code` int NOT NULL,
   `store_id` int NOT NULL,
   PRIMARY KEY (`id`)
-) partition by range (`id`) (partition p0 values less than (6), partition p1 values less than (11), partition p2 values less than (16), partition p3 values less than (21))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by range (`id`) (partition p0 values less than (6), partition p1 values less than (11), partition p2 values less than (16), partition p3 values less than (21))
 CREATE TABLE tp14 (
 id INT NOT NULL,
 fname VARCHAR(30),
@@ -148,7 +148,7 @@ tp14  ¦  CREATE TABLE `tp14` (
   `separated` date NOT NULL DEFAULT '9999-12-31',
   `job_code` int DEFAULT NULL,
   `store_id` int DEFAULT NULL
-) partition by range (YEAR(`separated`)) (partition p0 values less than (1991), partition p1 values less than (1996), partition p2 values less than (2001), partition p3 values less than (MAXVALUE))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by range (YEAR(`separated`)) (partition p0 values less than (1991), partition p1 values less than (1996), partition p2 values less than (2001), partition p3 values less than (MAXVALUE))
 CREATE TABLE tp16 (
 id   INT PRIMARY KEY,
 name VARCHAR(35),
@@ -167,7 +167,7 @@ tp16  ¦  CREATE TABLE `tp16` (
   `name` varchar(35) DEFAULT NULL,
   `age` int unsigned DEFAULT NULL,
   PRIMARY KEY (`id`)
-) partition by list (`id`) (partition r0 values in (1, 5, 9, 13, 17, 21), partition r1 values in (2, 6, 10, 14, 18, 22), partition r2 values in (3, 7, 11, 15, 19, 23), partition r3 values in (4, 8, 12, 16, 20, 24))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by list (`id`) (partition r0 values in (1, 5, 9, 13, 17, 21), partition r1 values in (2, 6, 10, 14, 18, 22), partition r2 values in (3, 7, 11, 15, 19, 23), partition r3 values in (4, 8, 12, 16, 20, 24))
 CREATE TABLE tp17 (
 id   INT,
 name VARCHAR(35),
@@ -185,7 +185,7 @@ tp17  ¦  CREATE TABLE `tp17` (
   `id` int DEFAULT NULL,
   `name` varchar(35) DEFAULT NULL,
   `age` int unsigned DEFAULT NULL
-) partition by list (`id`) (partition r0 values in (1, 5, 9, 13, 17, 21), partition r1 values in (2, 6, 10, 14, 18, 22), partition r2 values in (3, 7, 11, 15, 19, 23), partition r3 values in (4, 8, 12, 16, 20, 24))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by list (`id`) (partition r0 values in (1, 5, 9, 13, 17, 21), partition r1 values in (2, 6, 10, 14, 18, 22), partition r2 values in (3, 7, 11, 15, 19, 23), partition r3 values in (4, 8, 12, 16, 20, 24))
 CREATE TABLE tp19 (
 col1 INT NOT NULL,
 col2 DATE NOT NULL,
@@ -202,7 +202,7 @@ tp19  ¦  CREATE TABLE `tp19` (
   `col3` int NOT NULL,
   `col4` int NOT NULL,
   UNIQUE KEY `col3` (`col3`)
-) partition by key algorithm = 2 (`col3`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by key algorithm = 2 (`col3`) partitions 4
 CREATE TABLE tp20 (
 col1 INT NOT NULL,
 col2 DATE NOT NULL,
@@ -219,7 +219,7 @@ tp20  ¦  CREATE TABLE `tp20` (
   `col3` int NOT NULL,
   `col4` int NOT NULL,
   UNIQUE KEY `col3` (`col3`)
-) partition by hash (`col3`) partitions 4
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin partition by hash (`col3`) partitions 4
 drop table tp1;
 drop table tp2;
 drop table tp3;
@@ -287,7 +287,7 @@ test01  ¦  CREATE TABLE `test01` (
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP(),
   PRIMARY KEY (`id`,`create_time`),
   UNIQUE KEY `trace_id` (`trace_id`,`create_time`)
-) COMMENT='trace id' partition by range columns (`create_time`) (partition p20240115 values less than ('2024-01-15 00:00:00'), partition p20240116 values less than ('2024-01-16 00:00:00'), partition p20240117 values less than ('2024-01-17 00:00:00'), partition p20240118 values less than ('2024-01-18 00:00:00'), partition p20240119 values less than ('2024-01-19 00:00:00'), partition p20240120 values less than ('2024-01-20 00:00:00'), partition p20240121 values less than ('2024-01-21 00:00:00'), partition p20240122 values less than ('2024-01-22 00:00:00'), partition p20240123 values less than ('2024-01-23 00:00:00'), partition p20240124 values less than ('2024-01-24 00:00:00'), partition p20240125 values less than ('2024-01-25 00:00:00'))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci COMMENT='trace id' partition by range columns (`create_time`) (partition p20240115 values less than ('2024-01-15 00:00:00'), partition p20240116 values less than ('2024-01-16 00:00:00'), partition p20240117 values less than ('2024-01-17 00:00:00'), partition p20240118 values less than ('2024-01-18 00:00:00'), partition p20240119 values less than ('2024-01-19 00:00:00'), partition p20240120 values less than ('2024-01-20 00:00:00'), partition p20240121 values less than ('2024-01-21 00:00:00'), partition p20240122 values less than ('2024-01-22 00:00:00'), partition p20240123 values less than ('2024-01-23 00:00:00'), partition p20240124 values less than ('2024-01-24 00:00:00'), partition p20240125 values less than ('2024-01-25 00:00:00'))
 drop table test01;
 /*!40101 SET @saved_cs_client = @@character_set_client */;
 /*!50503 SET character_set_client = utf8mb4 */;
@@ -335,7 +335,7 @@ test02  ¦  CREATE TABLE `test02` (
   `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP(),
   PRIMARY KEY (`id`,`create_time`),
   UNIQUE KEY `trace_id` (`trace_id`,`create_time`)
-) COMMENT='trace id' partition by range columns (`create_time`) (partition p20240115 values less than ('2024-01-15 00:00:00'), partition p20240116 values less than ('2024-01-16 00:00:00'), partition p20240117 values less than ('2024-01-17 00:00:00'), partition p20240118 values less than ('2024-01-18 00:00:00'), partition p20240119 values less than ('2024-01-19 00:00:00'), partition p20240120 values less than ('2024-01-20 00:00:00'), partition p20240121 values less than ('2024-01-21 00:00:00'), partition p20240122 values less than ('2024-01-22 00:00:00'), partition p20240123 values less than ('2024-01-23 00:00:00'), partition p20240124 values less than ('2024-01-24 00:00:00'), partition p20240125 values less than ('2024-01-25 00:00:00'))
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci COMMENT='trace id' partition by range columns (`create_time`) (partition p20240115 values less than ('2024-01-15 00:00:00'), partition p20240116 values less than ('2024-01-16 00:00:00'), partition p20240117 values less than ('2024-01-17 00:00:00'), partition p20240118 values less than ('2024-01-18 00:00:00'), partition p20240119 values less than ('2024-01-19 00:00:00'), partition p20240120 values less than ('2024-01-20 00:00:00'), partition p20240121 values less than ('2024-01-21 00:00:00'), partition p20240122 values less than ('2024-01-22 00:00:00'), partition p20240123 values less than ('2024-01-23 00:00:00'), partition p20240124 values less than ('2024-01-24 00:00:00'), partition p20240125 values less than ('2024-01-25 00:00:00'))
 drop table test02;
 drop table if exists sql_mode_partition;
 set sql_mode = 'ANSI_QUOTES,NO_BACKSLASH_ESCAPES';

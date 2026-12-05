@@ -17,7 +17,6 @@ package plan
 import (
 	"bytes"
 	"math"
-	"strings"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -264,7 +263,7 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 			return true
 		}
 		functionID, _ := function.DecodeOverloadID(item.F.Func.Obj)
-		if function.HasExecutionSideEffects(functionID) || functionID == function.RANDOM_BYTES || strings.EqualFold(item.F.Func.ObjName, "random_bytes") {
+		if function.HasExecutionSideEffects(functionID) {
 			return true
 		}
 		for _, arg := range item.F.Args {
@@ -1038,9 +1037,6 @@ func scalarProjectionLiftable(expr *plan.Expr) bool {
 			return false
 		}
 		id, overloadIndex := function.DecodeOverloadID(item.F.Func.Obj)
-		if id == function.RANDOM_BYTES {
-			return false
-		}
 		overload, ok := function.GetFunctionByIdWithoutError(item.F.Func.Obj)
 		if !ok || (overload.CannotFold() || overload.IsRealTimeRelated()) && !scalarSpecialValueConversion(expr, id, overloadIndex) {
 			return false

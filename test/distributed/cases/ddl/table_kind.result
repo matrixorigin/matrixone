@@ -93,7 +93,7 @@ t3  ¦  CREATE TABLE `t3` (
   `b` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`a`),
   KEY `idx10` USING ivfflat (`b`) lists = 1  op_type 'vector_l2_ops' 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name from mo_catalog.mo_indexes where name = 'idx10' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 't3');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  𝄀
 idx10  ¦  MULTIPLE  ¦  b  𝄀
@@ -113,7 +113,7 @@ show create table t3;
 t3  ¦  CREATE TABLE `t3` (
   `a` int NOT NULL,
   PRIMARY KEY (`a`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name from mo_catalog.mo_indexes where name = 'idx10' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 't3');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]
 select relkind from mo_catalog.mo_tables where relname in (select distinct index_table_name from mo_catalog.mo_indexes where name = 'idx10' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 't3'));
@@ -140,7 +140,7 @@ tbl  ¦  CREATE TABLE `tbl` (
   `embedding` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx1` USING ivfflat (`embedding`) lists = 2  op_type 'vector_l2_ops' 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name, algo, algo_table_type,algo_params from mo_catalog.mo_indexes where name = 'idx1' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 'tbl');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  ¦  algo[12,-1,0]  ¦  algo_table_type[12,-1,0]  ¦  algo_params[12,-1,0]  𝄀
 idx1  ¦  MULTIPLE  ¦  embedding  ¦  ivfflat  ¦  metadata  ¦  {"lists":"2","op_type":"vector_l2_ops"}  𝄀
@@ -163,7 +163,7 @@ tbl  ¦  CREATE TABLE `tbl` (
   `embedding` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx1` USING ivfflat (`embedding`) lists = 3  op_type 'vector_l2_ops' 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name, algo, algo_table_type,algo_params from mo_catalog.mo_indexes where name = 'idx1' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 'tbl');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  ¦  algo[12,-1,0]  ¦  algo_table_type[12,-1,0]  ¦  algo_params[12,-1,0]  𝄀
 idx1  ¦  MULTIPLE  ¦  embedding  ¦  ivfflat  ¦  metadata  ¦  {"lists":"3","op_type":"vector_l2_ops"}  𝄀
@@ -187,7 +187,7 @@ tbl  ¦  CREATE TABLE `tbl` (
   `c` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx1` USING ivfflat (`embedding`) lists = 3  op_type 'vector_l2_ops' 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name, algo, algo_table_type,algo_params from mo_catalog.mo_indexes where name = 'idx1' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 'tbl');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  ¦  algo[12,-1,0]  ¦  algo_table_type[12,-1,0]  ¦  algo_params[12,-1,0]  𝄀
 idx1  ¦  MULTIPLE  ¦  embedding  ¦  ivfflat  ¦  metadata  ¦  {"lists":"3","op_type":"vector_l2_ops"}  𝄀
@@ -213,7 +213,7 @@ tbl  ¦  CREATE TABLE `tbl` (
   `c` vecf64(5) DEFAULT NULL,
   PRIMARY KEY (`a`),
   KEY `idx2` USING ivfflat (`b`) lists = 2  op_type 'vector_l2_ops' 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select name, type, column_name, algo, algo_table_type,algo_params from mo_catalog.mo_indexes where name = 'idx2' and table_id in (select rel_id from mo_catalog.mo_tables where relname = 'tbl');
 ➤ name[12,-1,0]  ¦  type[12,-1,0]  ¦  column_name[12,-1,0]  ¦  algo[12,-1,0]  ¦  algo_table_type[12,-1,0]  ¦  algo_params[12,-1,0]  𝄀
 idx2  ¦  MULTIPLE  ¦  b  ¦  ivfflat  ¦  metadata  ¦  {"lists":"2","op_type":"vector_l2_ops"}  𝄀

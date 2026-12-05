@@ -424,8 +424,11 @@ func TestCreateLikePreservesEnumAndDefaultInSessionMode(t *testing.T) {
 	mock.ctxt.tables[source.Name] = source
 	mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
 	before := proto.Clone(source)
-	const wantDomain = "line\nbreak,cr\rend,nul\x00byte,q'uote,plain"
-	require.Equal(t, wantDomain, FindColumn(source.Cols, "e").Typ.Enumvalues)
+	wantDomain := []string{"line\nbreak", "cr\rend", "nul\x00byte", "q'uote", "plain"}
+	sourceType := FindColumn(source.Cols, "e").Typ
+	members, err := types.DecodeEnumMembers(sourceType.Enumvalues, sourceType.EnumEncoding)
+	require.NoError(t, err)
+	require.Equal(t, wantDomain, []string(members))
 
 	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"} {
 		t.Run(mode, func(t *testing.T) {
@@ -436,7 +439,7 @@ func TestCreateLikePreservesEnumAndDefaultInSessionMode(t *testing.T) {
 			built, err := BuildPlan(&mock.ctxt, stmt, false)
 			require.NoError(t, err)
 			clone := built.GetDdl().GetCreateTable().TableDef
-			require.Equal(t, wantDomain, FindColumn(clone.Cols, "e").Typ.Enumvalues)
+			require.Equal(t, sourceType, FindColumn(clone.Cols, "e").Typ)
 			require.True(t, proto.Equal(FindColumn(source.Cols, "v").Default.Expr, FindColumn(clone.Cols, "v").Default.Expr))
 			require.True(t, proto.Equal(before, source), "CREATE LIKE must not mutate the source")
 		})

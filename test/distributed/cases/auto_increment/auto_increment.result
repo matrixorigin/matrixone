@@ -275,7 +275,7 @@ e bigint auto_increment
 );
 show create table auto_increment15;
 Table    Create Table
-auto_increment15    CREATE TABLE `auto_increment15` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` bigint NOT NULL AUTO_INCREMENT,\n  `c` int NOT NULL AUTO_INCREMENT,\n  `d` int NOT NULL AUTO_INCREMENT,\n  `e` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`a`)\n)
+auto_increment15    CREATE TABLE `auto_increment15` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` bigint NOT NULL AUTO_INCREMENT,\n  `c` int NOT NULL AUTO_INCREMENT,\n  `d` int NOT NULL AUTO_INCREMENT,\n  `e` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into auto_increment15 values (),(),(),();
 select * from auto_increment15 order by a;
 a    b    c    d    e
@@ -594,7 +594,7 @@ e bigint auto_increment
 )auto_increment = 100;
 show create table auto_increment15;
 Table    Create Table
-auto_increment15    CREATE TEMPORARY TABLE `auto_increment15` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` bigint NOT NULL AUTO_INCREMENT,\n  `c` int NOT NULL AUTO_INCREMENT,\n  `d` int NOT NULL AUTO_INCREMENT,\n  `e` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`a`)\n)
+auto_increment15    CREATE TEMPORARY TABLE `auto_increment15` (\n  `a` int NOT NULL AUTO_INCREMENT,\n  `b` bigint NOT NULL AUTO_INCREMENT,\n  `c` int NOT NULL AUTO_INCREMENT,\n  `d` int NOT NULL AUTO_INCREMENT,\n  `e` bigint NOT NULL AUTO_INCREMENT,\n  PRIMARY KEY (`a`)\n) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into auto_increment15 values (),(),(),();
 select * from auto_increment15 order by a;
 a    b    c    d    e

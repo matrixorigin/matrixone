@@ -1553,6 +1553,9 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 			return err
 		}
 	}
+	if col := qry.GetInvalidEnumDefaultColumn(); col != "" {
+		return moerr.NewErrInvalidDefault(c.proc.Ctx, col)
+	}
 
 	if len(qry.IndexTables) > 0 {
 		for _, def := range qry.IndexTables {
@@ -2045,23 +2048,20 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 			return err
 		}
 
-		// create iscp jobs for index async update
-		ct, err := GetConstraintDef(c.proc.Ctx, newRelation)
-		if err != nil {
-			return err
-		}
-		for _, constraint := range ct.Cts {
-			if idxdef, ok := constraint.(*engine.IndexDef); ok && len(idxdef.Indexes) > 0 {
-				tableID := newRelation.GetTableID(c.proc.Ctx)
-				err = CreateAllIndexCdcTasks(c, idxdef.Indexes, dbName, tblName, tableID, false, qry.GetTableDef())
-				if err != nil {
-					return err
-				}
-
-				// register index update for IVFFLAT
-				err = CreateAllIndexUpdateTasks(c, idxdef.Indexes, dbName, tblName, tableID)
-				if err != nil {
-					return err
+		if !c.skipIndexTaskRegistration {
+			ct, err := GetConstraintDef(c.proc.Ctx, newRelation)
+			if err != nil {
+				return err
+			}
+			for _, constraint := range ct.Cts {
+				if idxdef, ok := constraint.(*engine.IndexDef); ok && len(idxdef.Indexes) > 0 {
+					tableID := newRelation.GetTableID(c.proc.Ctx)
+					if err = CreateAllIndexCdcTasks(c, idxdef.Indexes, dbName, tblName, tableID, false, qry.GetTableDef()); err != nil {
+						return err
+					}
+					if err = CreateAllIndexUpdateTasks(c, idxdef.Indexes, dbName, tblName, tableID); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -2507,12 +2507,7 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 		})
 		return databranchutils.NewBranchReclaimDag(rows), nil
 	}
-	markDeleted := func() error {
-		return c.runSqlWithSystemTenant(fmt.Sprintf(
-			"update %s.%s set table_deleted = true where table_id in (%s)",
-			catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, idList.String(),
-		))
-	}
+	markDeleted := func() error { return c.markBranchTablesDeleted(idList.String()) }
 	execDelete := func(snames []string) error {
 		sql := databranchutils.BuildBranchSnapshotDeleteSQL(snames)
 		return c.runSqlWithSystemTenant(sql)
@@ -2520,6 +2515,13 @@ func (c *Compile) reclaimBranchProtectSnapshots(deadTIDs []uint64) (bool, error)
 	return true, databranchutils.MarkAndReclaimBranchSnapshotsCore(
 		deadTIDs, loadDAG, markDeleted, execDelete,
 	)
+}
+
+func (c *Compile) markBranchTablesDeleted(ids string) error {
+	return c.runSqlWithSystemTenant(fmt.Sprintf(
+		"update %s.%s set table_deleted = true where table_id in (%s)",
+		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, ids,
+	))
 }
 
 func (s *Scope) CreateView(c *Compile) error {
@@ -4069,27 +4071,32 @@ func (s *Scope) dropTableSingle(c *Compile, qry *plan.DropTable) error {
 		}
 	}
 
-	// Branch Protect Snapshot reclaim: lock the complete metadata DAG before
-	// flipping table_deleted=true for this tid, then check whether any subtree
-	// has become fully deleted and release the corresponding
-	// `__mo_branch_*` snapshots. This must run synchronously so drop paths have
-	// identical semantics in the frontend and compile-layer paths (design
-	// §5.3 / §9.2).
-	var branchParticipates bool
-	if branchParticipates, err = c.reclaimBranchProtectSnapshots([]uint64{tblID}); err != nil {
-		logutil.Error("reclaim branch protect snapshots failed",
-			zap.Uint64("tblID", tblID),
-			zap.Error(err),
-		)
-		return err
-	}
-	if branchParticipates {
-		if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
-			logutil.Error("compact historical ALTER lineage failed",
+	if c.alterCopyLineageReplacement {
+		// Scoped COPY retires its exact source row. An active historical
+		// component already has its successor, and ordinary compaction
+		// handles expired owners independently of the replacement.
+		if err = c.markBranchTablesDeleted(strconv.FormatUint(tblID, 10)); err != nil {
+			return err
+		}
+	} else {
+		// A true drop can remove the last descendant. Reclaim synchronously
+		// under the graph lock, as in the frontend data branch delete path.
+		var branchParticipates bool
+		if branchParticipates, err = c.reclaimBranchProtectSnapshots([]uint64{tblID}); err != nil {
+			logutil.Error("reclaim branch protect snapshots failed",
 				zap.Uint64("tblID", tblID),
 				zap.Error(err),
 			)
 			return err
+		}
+		if branchParticipates {
+			if err = c.compactExpiredAlterDataBranchLineage(time.Time{}); err != nil {
+				logutil.Error("compact historical ALTER lineage failed",
+					zap.Uint64("tblID", tblID),
+					zap.Error(err),
+				)
+				return err
+			}
 		}
 	}
 

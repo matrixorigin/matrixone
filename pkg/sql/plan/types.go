@@ -656,6 +656,14 @@ type Binder interface {
 	GetContext() context.Context
 }
 
+type mysqlSpecialRawMode uint8
+
+const (
+	mysqlSpecialDisplay mysqlSpecialRawMode = iota
+	mysqlSpecialRawAll
+	mysqlSpecialRawSet
+)
+
 type baseBinder struct {
 	sysCtx                           context.Context
 	builder                          *QueryBuilder
@@ -666,7 +674,7 @@ type baseBinder struct {
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
-	bindRawMySQLSpecialType          bool
+	bindRawMySQLSpecialType          mysqlSpecialRawMode
 }
 
 type DefaultBinder struct {

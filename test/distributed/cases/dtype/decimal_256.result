@@ -9,7 +9,7 @@ decimal_256_t  ¦  CREATE TABLE `decimal_256_t` (
   `id` int NOT NULL,
   `d` decimal(65,30) DEFAULT NULL,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into decimal_256_t values
 (1, 12345678901234567890123456789012345.123456789012345678901234567890),
 (2, cast(42 as decimal(65,30))),
