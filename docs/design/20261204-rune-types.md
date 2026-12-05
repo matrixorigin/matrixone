@@ -94,10 +94,16 @@ NUL.
 - *Alternative:* store such a value through a side path. That puts a branch in
   every kernel.
 
-**D3. Collations.**
-- *Recommended:* remap only columns whose collation compares bytewise, which today
-  is every non-Unicode collation, since `_general_ci` is not honored by CHAR
-  comparison.
+**D3. Collations.** *Decided 2026-12-04:* remap columns of the legacy,
+`utf8mb4_bin` and `utf8mb4_general_ci` collations, the default
+`collation_server`, so default tables such as TPC-H benefit.
+- Checked on the server: for all three, `=`, `<`, GROUP BY and DISTINCT on
+  CHAR / VARCHAR are bytewise and case-sensitive today; VARCHAR keeps
+  trailing spaces and CHAR ignores them. RuneX comparison and hashing are
+  bytewise on the slots, so they match.
+- MIN / MAX follow the column collation today (general_ci folds case,
+  utf8mb4_bin pads). A RuneX MIN / MAX uses the same comparator as the
+  VARCHAR one, on the UTF-8 text, for any non-bytewise collation.
 - Columns with a Unicode collation (`IsUnicodeCollation`) and binary-charset
   columns keep `T_char` / `T_varchar`.
 

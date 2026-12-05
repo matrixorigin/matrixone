@@ -27,18 +27,23 @@ import (
 )
 
 // TestRuneMinMaxMatchesVarchar: MIN and MAX of a RuneX column, by group,
-// equal MIN and MAX of the same values as a bytewise VARCHAR (RuneX backs
-// only bytewise-collated columns, D3), through a spill round trip and a
-// merge.
+// equal MIN and MAX of the same values as a VARCHAR of the same collation,
+// through a spill round trip and a merge.
 func TestRuneMinMaxMatchesVarchar(t *testing.T) {
+	for _, charset := range []uint8{types.CharsetLegacy, types.CharsetUTF8MB4Bin, types.CharsetUTF8} {
+		testRuneMinMaxMatchesVarchar(t, charset)
+	}
+}
+
+func testRuneMinMaxMatchesVarchar(t *testing.T, charset uint8) {
 	mp := mpool.MustNewZero()
 	rng := rand.New(rand.NewSource(5))
-	alphabet := []rune{' ', 'a', 'b', 'é', '中', 0x10ffff}
+	alphabet := []rune{'\t', ' ', 'a', 'A', 'b', 'B', 'é', 'É', '中', 0x10ffff}
 	const rows, groups = 200, 7
 	varchar := types.T_varchar.ToType()
-	varchar.Charset = types.CharsetLegacy
+	varchar.Charset = charset
 	for x := int32(1); x <= types.MaxRuneLen; x++ {
-		rt, _ := types.NewRuneType(x, true, types.CharsetLegacy)
+		rt, _ := types.NewRuneType(x, true, charset)
 		appendRune, err := vector.TextAppender(rt, types.TextParseOptions{Loc: time.UTC})
 		require.NoError(t, err)
 		runes := vector.NewVec(rt, mp)
@@ -108,7 +113,7 @@ func TestRuneMinMaxMatchesVarchar(t *testing.T) {
 			want := run(varchar, strs)
 			got := run(rt, runes)
 			require.Len(t, got, groups+1)
-			require.Equal(t, want, got, "%s min=%v", rt.Oid, isMin)
+			require.Equal(t, want, got, "%s charset=%d min=%v", rt.Oid, charset, isMin)
 		}
 		runes.Free(mp)
 		strs.Free(mp)
