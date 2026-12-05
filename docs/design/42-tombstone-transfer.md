@@ -10,7 +10,10 @@ by a committed operation. See [#31853](https://github.com/matrixorigin/matrixone
 and the upstream [design and fix](https://github.com/matrixorigin/matrixone/pull/27278).
 The original production duplicate's exact first writer has not been proven.
 
-The 4.2 backport must preserve released data, use the existing catalog,
+Concurrent copies of a CN merge request can pass an unlocked source check and
+register the same output in different transactions. Rolling one back can remove
+the other's catalog entry and file. The 4.2 backport must preserve released
+data, use the existing catalog,
 transaction and scheduler owners, and avoid restricting healthy work. The
 existing flag does not distinguish a CN replacement from a TN copy; range
 scanning or deduplication alone cannot infer that origin. The four-slot cleanup reservation in the initial backport violates the last
@@ -40,20 +43,42 @@ unregistered outputs before leaving the existing task. After registration the
 entry owns its outputs. Rollback stages exact names in the transaction and the
 commit or rollback caller drains them after transaction completion, including
 partial rollback during an otherwise successful commit. Pre-WAL, WAL and apply
-workers do not wait for file deletion. Entries that commit do no output cleanup
+workers do not wait for file deletion. Before rolling back catalog entries, the
+existing table rollback owner first tears down each registered merge or flush
+entry's transient transfer pages and delete maps; its normal forward rollback
+then releases source and output catalog ownership. This prevents a retry from
+inheriting a stale page or losing its new mapping. The extra entry walk occurs
+only on rollback and performs no I/O. Entries that commit do no output cleanup
 I/O; an otherwise successful transaction can still contain a partial rollback.
 The scheduled task rolls back its private transaction on a panic before commit,
 while it owns the input scopes, then preserves the panic. Once commit begins,
 retain files when its result is uncertain.
 
-CN may clean its own fresh output before sending it. After dispatch, an error in
-one TN request does not prove that an earlier or concurrent request did not
-register the same names. Keep and report these outputs on an unsuccessful
-pre-registration TN request; do not delete possibly owned files. The ordinary CN
-sender retries only a shard-not-found result before storage handles the request,
-but the receiver must remain safe on duplicate delivery. After registration,
-definitive entry rollback owns cleanup. Booking files are temporary input and
-are disposed of separately after consumption, not as evidence of output ownership.
+CN may clean its own fresh output before sending it. After dispatch, a request
+cannot prove that its file name is exclusive, even after registration: another
+request could have been accepted, or could register the same name after rollback
+releases the catalog entry. Keep and report CN-produced outputs on rejection and
+rollback. Temporary booking files are disposed of separately after consumption.
+
+Catalog admission must independently protect logical ownership. Under the
+existing object-list lock, revalidate the source version observed by the drop
+conflict check before publishing its drop. Reject an output object ID already
+present in the target table before live creation; replay retains its existing
+replacement semantics, and different tables may intentionally share physical
+objects. Do not hold the catalog lock while waiting for a transaction or doing
+file I/O. Serialize CN merge writes within the same transaction through the
+existing transaction-service lock; ordinary writes retain their current path.
+A busy merge admission uses the existing retriable shard-not-found response.
+
+An admission failure before mutation leaves the transaction usable. If a CN
+merge fails or panics after staging a catalog mutation, retain its first failure
+on the existing transaction store. `Freeze` returns that failure before WAL,
+so the normal commit caller rolls back the transaction rather than committing
+partial source drops or outputs. The per-transaction error is allocated only on
+this failure path. The payload's producer snapshot must match the incoming
+transaction request snapshot; reject a mismatch before mutation, so an older
+merge output cannot omit newer deletes. Normal CN merge production already
+supplies that snapshot. This is not a durable request-deduplication protocol.
 
 Flush snapshots use stable input object names. A child is eligible only for a
 live in-memory appendable input; track attempts at the actual write. On definite
@@ -74,8 +99,8 @@ slow storage can therefore delay other work sharing that producer pool. No new
 scheduler, reservation, worker or durable queue is needed. The transient name
 list is bounded by outputs of active failed transactions. Cancellation and
 joining cannot guarantee removal after a process crash, permanent file-service
-failure, a remote write completing after cancellation, or an unsuccessful CN
-request whose ownership is uncertain. Checkpoint GC cannot recover unpublished names; durable orphan reconciliation is outside this fix.
+failure, a remote write completing after cancellation, or any failed CN merge
+after dispatch whose file ownership is uncertain. Checkpoint GC cannot recover unpublished names; durable orphan reconciliation is outside this fix.
 
 ## Upgrade and operation
 
@@ -100,7 +125,12 @@ deletes, rollback and replay, invalid mapping and `NoTransfer`. Use real rows
 and both merge and flush. Open an artifact written by the published 4.2.9 release
 on the upgraded binary with retained CN and TN drop histories; check old reads,
 new deletes, WAL and checkpoint restart, and restore a release backup. Exercise
-a repeated CN payload and confirm an accepted output survives the failed retry.
+simultaneous and repeated CN payloads, including disjoint sources sharing an
+output ID; ensure a losing request cannot remove the winning catalog entry or
+file. Test an admission failure after an earlier mutation followed by commit,
+and reject a producer/request snapshot mismatch without catalog mutation. Hold
+rollback at the ownership boundary and verify a retry cannot publish until old
+transfer state has been removed; its new mapping must survive old rollback.
 Test a
 committed snapshot alongside a failed writer and same-scope retry. Inject
 publication error and panic, cancellation, scheduler shutdown, pre-WAL failure
