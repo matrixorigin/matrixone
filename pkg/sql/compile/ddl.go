@@ -938,6 +938,55 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	return s.alterTableInplace(c, cleanup)
 }
 
+// renamePendingInitSQL applies the table and column renames of reqs to the InitSQL vars
+// of each job of the table that has not run its InitSQL yet.
+func (s *Scope) renamePendingInitSQL(
+	c *Compile,
+	reqs []*api.AlterTableReq,
+	dbName, tblName string,
+	tableID uint64,
+) error {
+	r, renamed := initSQLRenameOf(reqs, dbName, tblName)
+	if !renamed {
+		return nil
+	}
+	return iscp.RenamePendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID, r)
+}
+
+// initSQLRenameOf returns the table and column renames of reqs, applied in order to
+// table dbName.tblName, and whether reqs rename anything.
+func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compileplugin.InitSQLRename, bool) {
+	r := compileplugin.InitSQLRename{DbName: dbName, OldTable: tblName, NewTable: tblName}
+	renamed := false
+	current := make(map[string]string)
+	for _, req := range reqs {
+		switch op := req.Operation.(type) {
+		case *api.AlterTableReq_RenameTable:
+			r.NewTable, renamed = op.RenameTable.NewName, true
+		case *api.AlterTableReq_RenameCol:
+			renamed = true
+			found := false
+			for orig, cur := range current {
+				if strings.EqualFold(cur, op.RenameCol.OldName) {
+					current[orig], found = op.RenameCol.NewName, true
+				}
+			}
+			if !found {
+				current[op.RenameCol.OldName] = op.RenameCol.NewName
+			}
+		}
+	}
+	for orig, cur := range current {
+		if orig != cur {
+			if r.Columns == nil {
+				r.Columns = make(map[string]string)
+			}
+			r.Columns[orig] = cur
+		}
+	}
+	return r, renamed
+}
+
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
 	qry := s.Plan.GetDdl().GetAlterTable()
 	dbName := qry.Database
@@ -1799,6 +1848,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				}
 			}
 		}
+	}
+
+	if err = s.renamePendingInitSQL(c, reqs, dbName, tblName, tblId); err != nil {
+		return err
 	}
 
 	finalForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
