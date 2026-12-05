@@ -15,6 +15,8 @@
 package function
 
 import (
+	"math"
+
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -90,15 +92,14 @@ func ivfKeyMatcher(encoded []byte, probeType types.Type) (func(*vector.Vector, i
 
 	switch keyType.Oid {
 	case types.T_float32:
-		// These are identities of already-qualified rows, not a SQL "="
-		// predicate. Floating map keys cannot find even the same NaN again.
-		codec := keycodec.NewFloat32Codec(keyType.Scale)
+		// The payload identifies stored rows. Keep signed zeros and NaN
+		// payloads distinct when qualifying entries before the search limit.
 		return newIVFKeySet(&keys, func(v *vector.Vector, row int) uint32 {
-			return codec.CanonicalBits(vector.GetFixedAtNoTypeCheck[float32](v, row))
+			return math.Float32bits(vector.GetFixedAtNoTypeCheck[float32](v, row))
 		}), nil
 	case types.T_float64:
 		return newIVFKeySet(&keys, func(v *vector.Vector, row int) uint64 {
-			return keycodec.CanonicalFloat64Bits(vector.GetFixedAtNoTypeCheck[float64](v, row))
+			return math.Float64bits(vector.GetFixedAtNoTypeCheck[float64](v, row))
 		}), nil
 	}
 

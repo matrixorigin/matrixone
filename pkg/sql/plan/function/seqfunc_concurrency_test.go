@@ -41,6 +41,7 @@ type blockedSequenceSQL struct {
 	last       int64
 	called     bool
 	reads      int
+	writes     int
 	selected   chan struct{}
 	unblock    chan struct{}
 	afterRead  func()
@@ -80,6 +81,7 @@ func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) (
 		return [][]interface{}{{last, int64(1), int64(100), int64(1), int64(1), false, called}}, nil
 	}
 	defer s.mu.Unlock()
+	s.writes++
 	if strings.HasSuffix(query, "set is_called = true") {
 		s.called = true
 		if s.afterWrite != nil {
@@ -89,17 +91,76 @@ func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) (
 	}
 	const assignment = "set last_seq_num = "
 	if _, value, ok := strings.Cut(query, assignment); ok {
+		value, _, called := strings.Cut(value, ", is_called = true")
 		last, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
 			return nil, err
 		}
 		s.last = last
+		if called {
+			s.called = true
+		}
 		if s.afterWrite != nil {
 			s.afterWrite()
 		}
 		return nil, nil
 	}
 	return nil, fmt.Errorf("unexpected SQL: %s", query)
+}
+
+func TestNextvalBatchesConsecutiveValues(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	proc.InitSeq(nil, "")
+	proc.Base.SessionInfo.Database = "db"
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	proc.Base.TxnOperator = txn
+	proc.Ctx = context.WithValue(context.Background(), defines.EngineKey{}, eng)
+	eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil).AnyTimes()
+	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).AnyTimes()
+	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
+		&engine.PropertiesDef{Properties: []engine.Property{{Value: catalog.SystemSequenceRel}}},
+	}, nil).AnyTimes()
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).AnyTimes()
+	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
+	close(helper.unblock)
+	proc.Base.SessionInfo.SqlHelper = helper
+
+	input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("seq"), 4, proc.Mp())
+	require.NoError(t, err)
+	defer input.Free(proc.Mp())
+	output := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+	defer output.Free()
+	require.NoError(t, output.PreExtendAndReset(4))
+	require.NoError(t, Nextval([]*vector.Vector{input}, output, proc, 4, nil))
+	for i, want := range []string{"1", "2", "3", "4"} {
+		require.Equal(t, want, string(output.GetResultVector().GetBytesAt(i)))
+	}
+	require.Equal(t, 1, helper.reads)
+	require.Equal(t, 1, helper.writes)
+	require.True(t, helper.called)
+	require.EqualValues(t, 4, helper.last)
+	value, ok := proc.Sequence().Value(7)
+	require.True(t, ok)
+	require.Equal(t, "4", value)
+	require.Equal(t, "4", proc.Sequence().LastValue())
+
+	// A completed metadata update is not published when cancellation races
+	// the response; the caller's transaction is responsible for rollback.
+	ctx, cancel := context.WithCancel(proc.Ctx)
+	defer cancel()
+	proc.Ctx = ctx
+	helper.afterWrite = cancel
+	require.NoError(t, output.PreExtendAndReset(4))
+	require.ErrorIs(t, Nextval([]*vector.Vector{input}, output, proc, 4, nil), context.Canceled)
+	value, ok = proc.Sequence().Value(7)
+	require.True(t, ok)
+	require.Equal(t, "4", value)
+	require.Equal(t, "4", proc.Sequence().LastValue())
 }
 
 func TestReadSequenceMetadataRejectsInvalidRows(t *testing.T) {

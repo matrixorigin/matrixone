@@ -168,14 +168,23 @@ func Divide[T types.RealNumbers](p, q []T) ([]T, error) {
 
 /* ------------ [START] Performance critical functions. ------- */
 
-func InnerProduct[T types.RealNumbers](v1, v2 []T) (float64, error) {
-
-	ret, err := metric.InnerProduct(v1, v2)
+// SQL exposes these distances as DOUBLE in the float32 result domain. A
+// VECF64 kernel must finish in float64 before narrowing (especially the L2
+// square root). Squared L2 is also an intermediate for IVF and stays raw.
+func sqlDistanceResult[T types.RealNumbers](value T, err error, name string) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
+	if _, ok := any(value).(float64); !ok {
+		return float64(value), nil
+	}
+	return metric.SQLDistanceF64(float64(value), name)
+}
 
-	return float64(ret), err
+func InnerProduct[T types.RealNumbers](v1, v2 []T) (float64, error) {
+
+	ret, err := metric.InnerProduct(v1, v2)
+	return sqlDistanceResult(ret, err, metric.DistFn_InnerProduct)
 }
 
 func L2Distance[T types.RealNumbers](v1, v2 []T) (float64, error) {
@@ -184,7 +193,7 @@ func L2Distance[T types.RealNumbers](v1, v2 []T) (float64, error) {
 	}
 
 	ret, err := metric.L2Distance[T](v1, v2)
-	return float64(ret), err
+	return sqlDistanceResult(ret, err, metric.DistFn_L2Distance)
 }
 
 // L2DistanceSq returns the squared L2 distance between two vectors.
@@ -195,7 +204,7 @@ func L2DistanceSq[T types.RealNumbers](v1, v2 []T) (float64, error) {
 	}
 
 	ret, err := metric.L2DistanceSq[T](v1, v2)
-	return float64(ret), err
+	return sqlDistanceResult(ret, err, metric.DistFn_L2sqDistance)
 }
 
 func CosineDistance[T types.RealNumbers](v1, v2 []T) (float64, error) {
@@ -204,7 +213,7 @@ func CosineDistance[T types.RealNumbers](v1, v2 []T) (float64, error) {
 	}
 
 	ret, err := metric.CosineDistance[T](v1, v2)
-	return float64(ret), err
+	return sqlDistanceResult(ret, err, metric.DistFn_CosineDistance)
 }
 
 func CosineSimilarity[T types.RealNumbers](v1, v2 []T) (float64, error) {
@@ -213,50 +222,7 @@ func CosineSimilarity[T types.RealNumbers](v1, v2 []T) (float64, error) {
 	}
 
 	ret, err := metric.CosineSimilarity[T](v1, v2)
-	if err != nil {
-		return 0, err
-	}
-	cosine := float64(ret)
-
-	// NOTE: Downcast the float64 cosine_similarity to float32 and check if it is
-	// 1.0 or -1.0 to avoid precision issue.
-	//
-	//  Example for corner case:
-	// - cosine_similarity(a,a) = 1:
-	// - Without downcasting check, we get the following results:
-	//   cosine_similarity( [0.46323407, 23.498016, 563.923, 56.076736, 8732.958] ,
-	//					    [0.46323407, 23.498016, 563.923, 56.076736, 8732.958] ) =   0.9999999999999998
-	// - With downcasting, we get the following results:
-	//   cosine_similarity( [0.46323407, 23.498016, 563.923, 56.076736, 8732.958] ,
-	//					    [0.46323407, 23.498016, 563.923, 56.076736, 8732.958] ) =   1
-	//
-	//  Reason:
-	// The reason for this check is
-	// 1. gonums mat.Dot, mat.Norm returns float64. In other databases, we mostly do float32 operations.
-	// 2. float64 operations are not exact.
-	// mysql> select 76586261.65813679/(8751.35770370157 *8751.35770370157);
-	//+-----------------------------------------------------------+
-	//| 76586261.65813679 / (8751.35770370157 * 8751.35770370157) |
-	//+-----------------------------------------------------------+
-	//|                                            1.000000000000 |
-	//+-----------------------------------------------------------+
-	//mysql> select cast(76586261.65813679 as double)/(8751.35770370157 * 8751.35770370157);
-	//+---------------------------------------------------------------------------+
-	//| cast(76586261.65813679 as double) / (8751.35770370157 * 8751.35770370157) |
-	//+---------------------------------------------------------------------------+
-	//|                                                        0.9999999999999996 |
-	//+---------------------------------------------------------------------------+
-	// 3. We only need to handle the case for 1.0 and -1.0 with float32 precision.
-	//    Rest of the cases can have float64 precision.
-
-	cosinef32 := float32(cosine)
-	if cosinef32 == 1 {
-		cosine = 1
-	} else if cosinef32 == -1 {
-		cosine = -1
-	}
-
-	return cosine, nil
+	return sqlDistanceResult(ret, err, "cosine_similarity")
 }
 
 func NormalizeL2[T types.RealNumbers](v1 []T, normalized []T) error {

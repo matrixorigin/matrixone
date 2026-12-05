@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	fj "github.com/matrixorigin/matrixone/pkg/sql/plan/function/fault"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
+	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -13068,11 +13069,23 @@ var supportedOthersBuiltIns = []FuncNew{
 			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
 			newOp: func() executeLogicOfOverload {
 				return func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
-					return opUnaryFixedToFixed(inputs, result, proc, length, func(score float64) float64 {
-						return float64(float32(score))
-					}, selectList)
+					return opUnaryFixedToFixed(inputs, result, proc, length, metric.RoundDistanceToElemDomain, selectList)
 				}
 			},
+		}, {
+			overloadId: 1,
+			args:       []types.T{types.T_float64, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp: func() executeLogicOfOverload {
+				return func(inputs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+					return opBinaryFixedStrToFixedWithErrorCheck(inputs, result, proc, length, metric.SQLDistanceF64, selectList)
+				}
+			},
+		}, {
+			overloadId: 2,
+			args:       []types.T{types.T_array_float64, types.T_array_float64},
+			retType:    func([]types.Type) types.Type { return types.T_float64.ToType() },
+			newOp:      func() executeLogicOfOverload { return ivfF64RankInnerProduct },
 		}},
 	},
 

@@ -28,4 +28,98 @@ set @seq_value = nextval('s');
 select cast(@seq_value as unsigned) as v, cast(currval('s') as unsigned) as current_value, cast(lastval() as unsigned) as last_value;
 ➤ v[-5,64,0]  ¦  current_value[-5,64,0]  ¦  last_value[-5,64,0]  𝄀
 6  ¦  6  ¦  6
+create table batch_input (i int, seq varchar(20));
+insert into batch_input values (1, 'batch_seq'), (2, 'batch_seq'), (3, null), (4, 'other_seq'), (5, 'batch_seq');
+create sequence batch_seq minvalue 1 maxvalue 100;
+create sequence other_seq minvalue 10 maxvalue 100;
+select i, nextval(seq) as v from batch_input order by i;
+➤ i[4,32,0]  ¦  v[12,-1,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2  𝄀
+3  ¦  null  𝄀
+4  ¦  10  𝄀
+5  ¦  3
+select currval('batch_seq') as current_value, lastval() as last_value;
+➤ current_value[12,-1,0]  ¦  last_value[12,-1,0]  𝄀
+3  ¦  3
+create sequence batch_cycle as smallint minvalue 1 maxvalue 2 cycle;
+create sequence batch_desc as smallint unsigned increment by -2 minvalue 1 maxvalue 5 start with 5 cycle;
+select nextval('batch_cycle') as v from batch_input;
+➤ v[12,-1,0]  𝄀
+1  𝄀
+2  𝄀
+1  𝄀
+2  𝄀
+1
+select nextval('batch_desc') as v from batch_input;
+➤ v[12,-1,0]  𝄀
+5  𝄀
+3  𝄀
+1  𝄀
+5  𝄀
+3
+create sequence batch_int as int minvalue 1 maxvalue 2 cycle;
+create sequence batch_uint as int unsigned minvalue 1 maxvalue 2 cycle;
+create sequence batch_biguint as bigint unsigned minvalue 1 maxvalue 2 cycle;
+select nextval('batch_int'), nextval('batch_uint'), nextval('batch_biguint') from batch_input;
+➤ nextval(batch_int)[12,-1,0]  ¦  nextval(batch_uint)[12,-1,0]  ¦  nextval(batch_biguint)[12,-1,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  2  𝄀
+1  ¦  1  ¦  1
+select nextval(case when i < 3 then 'batch_seq' else 'missing_sequence' end) from batch_input;
+no such table seq_parallel_33895.missing_sequence
+select nextval('batch_seq') as v;
+➤ v[12,-1,0]  𝄀
+4
+create sequence batch_limit_auto minvalue 1 maxvalue 2 no cycle;
+select nextval('batch_limit_auto') from batch_input;
+internal error: Reached maximum value of sequence batch_limit_auto
+select currval('batch_limit_auto');
+internal error: Currvalue of batch_limit_auto in current session is not initialized
+select nextval('batch_limit_auto') as v;
+➤ v[12,-1,0]  𝄀
+1
+create sequence batch_limit_tx minvalue 1 maxvalue 2 no cycle;
+begin;
+select nextval('batch_limit_tx') from batch_input;
+internal error: Reached maximum value of sequence batch_limit_tx
+select currval('batch_limit_tx');
+internal error: Currvalue of batch_limit_tx in current session is not initialized
+select nextval('batch_limit_tx') as v;
+➤ v[12,-1,0]  𝄀
+1
+commit;
+create sequence batch_limit_called minvalue 1 maxvalue 2 no cycle;
+select nextval('batch_limit_called') as v;
+➤ v[12,-1,0]  𝄀
+1
+select nextval('batch_limit_called') from batch_input;
+internal error: Reached maximum value of sequence batch_limit_called
+select currval('batch_limit_called') as current_value;
+➤ current_value[12,-1,0]  𝄀
+1
+select nextval('batch_limit_called') as v;
+➤ v[12,-1,0]  𝄀
+2
+create table batch_sink (v bigint);
+create sequence batch_insert;
+insert into batch_sink select nextval('batch_insert') from batch_input;
+select v from batch_sink order by v;
+➤ v[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4  𝄀
+5
+create sequence batch_insert_limit minvalue 1 maxvalue 2 no cycle;
+insert into batch_sink select nextval('batch_insert_limit') from batch_input;
+internal error: Reached maximum value of sequence batch_insert_limit
+select count(*) from batch_sink;
+➤ count(*)[-5,64,0]  𝄀
+5
+select nextval('batch_insert_limit') as v;
+➤ v[12,-1,0]  𝄀
+1
 drop database seq_parallel_33895;
