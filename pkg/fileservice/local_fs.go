@@ -68,20 +68,19 @@ type LocalFS struct {
 	// DISK-V2 backend.
 	noChecksum bool
 
-	// dropPageCacheOnRead, when true, advises the kernel to drop the page cache
-	// for every byte range served by Read/ReadCache/NewReader. It caps the page
-	// cache charged to the process (cgroup) at the cost of re-reading the disk
-	// on every scan. When LocalFS is the primary object store (DISK / DISK-V2
-	// backends), the page cache is the only cache large enough to hold a scan
-	// working set (the memory cache stores decoded columns and is usually far
-	// smaller), so the default keeps the pages. Writes always drop their pages.
+	// dropPageCacheOnRead, when true, advises the kernel (fadvise DONTNEED) to
+	// drop the page cache of every byte range served by Read/ReadCache/NewReader.
+	// The advice is best effort: it lowers the page cache charged to the process
+	// (cgroup) but does not cap it, and every scan then re-reads the disk. When
+	// LocalFS is the primary object store (DISK / DISK-V2 backends), the page
+	// cache is the only cache large enough to hold a scan working set (the memory
+	// cache stores decoded columns and is usually far smaller), so the default
+	// keeps the pages. Writes are unaffected: NewWriter and LocalFSMutator advise
+	// dropping what they wrote after syncing it, and Write gives no advice.
+	//
+	// Set by newDiskFileService/newDiskV2FileService before the LocalFS is
+	// returned, and never changed afterwards, so reads need no synchronization.
 	dropPageCacheOnRead bool
-}
-
-// SetDropPageCacheOnRead controls whether reads advise the kernel to drop the
-// page cache of the ranges they read. See LocalFS.dropPageCacheOnRead.
-func (l *LocalFS) SetDropPageCacheOnRead(drop bool) {
-	l.dropPageCacheOnRead = drop
 }
 
 // readPageCacheDropper drops the page cache of a range served by a read.

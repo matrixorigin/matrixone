@@ -56,12 +56,6 @@ func (r *pageCacheDropRecorder) count() int {
 	return len(r.hits)
 }
 
-func (r *pageCacheDropRecorder) reset() {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.hits = nil
-}
-
 // readEveryWay reads path through each LocalFS read path that may drop the
 // page cache, and checks the bytes it gets back.
 func readEveryWay(t *testing.T, ctx context.Context, fs *LocalFS, path string, content []byte) {
@@ -162,16 +156,6 @@ func TestLocalFSPageCacheOnRead(t *testing.T) {
 					}
 				} else {
 					require.Zero(t, rec.count())
-				}
-
-				// the setter flips the behavior of a live LocalFS
-				rec.reset()
-				local.SetDropPageCacheOnRead(!drop)
-				readEveryWay(t, ctx, local, "obj", content)
-				if drop {
-					require.Zero(t, rec.count())
-				} else {
-					require.Equal(t, 6, rec.count())
 				}
 			})
 		}
