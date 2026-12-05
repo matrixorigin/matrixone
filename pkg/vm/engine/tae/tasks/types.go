@@ -130,13 +130,32 @@ func (task *FnTask) Execute(ctx context.Context) error {
 	return task.Fn()
 }
 
+// CancellationReservation transfers one bounded cleanup slot between owners.
+// Release is idempotent and safe for concurrent terminal paths.
+type CancellationReservation struct {
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (r *CancellationReservation) Release() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() {
+		if r.slots != nil {
+			<-r.slots
+			r.slots = nil
+		}
+	})
+}
+
 type ScopedFnTask struct {
 	*FnTask
-	scope       *common.ID
-	cancelFn    FuncT
-	cancelSlots chan struct{}
-	once        sync.Once
-	err         error
+	scope             *common.ID
+	cancelFn          FuncT
+	cancelReservation *CancellationReservation
+	once              sync.Once
+	err               error
 }
 
 func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT) *ScopedFnTask {
@@ -146,6 +165,7 @@ func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT
 	}
 	if ctx != nil {
 		task.cancelFn = ctx.CancelCB
+		task.cancelReservation = ctx.CancelReservation
 	}
 	task.Fn = fn
 	task.BaseTask = NewBaseTask(task, taskType, ctx)
@@ -154,23 +174,10 @@ func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT
 
 func (task *ScopedFnTask) Scope() *common.ID { return task.scope }
 
-func (task *ScopedFnTask) reserveCancellation(slots chan struct{}) bool {
-	if task.cancelFn == nil {
-		return true
-	}
-	select {
-	case slots <- struct{}{}:
-		task.cancelSlots = slots
-		return true
-	default:
-		return false
-	}
-}
-
 func (task *ScopedFnTask) releaseCancellation() {
-	if task.cancelSlots != nil {
-		<-task.cancelSlots
-		task.cancelSlots = nil
+	if task.cancelReservation != nil {
+		task.cancelReservation.Release()
+		task.cancelReservation = nil
 	}
 }
 

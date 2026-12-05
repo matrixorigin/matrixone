@@ -62,6 +62,7 @@ type mergeObjectsEntry struct {
 	transferredDels      transferredDeleteSet
 	collectTs            types.TS
 	transCntBeforeCommit int
+	cleanupReservation   *tasks.CancellationReservation
 }
 
 func NewMergeObjectsEntry(
@@ -73,6 +74,7 @@ func NewMergeObjectsEntry(
 	transferTable *mergesort.TransferTable,
 	isTombstone bool,
 	rt *dbutils.Runtime,
+	cleanupReservation *tasks.CancellationReservation,
 ) (_ *mergeObjectsEntry, err error) {
 	totalCreatedBlkCnt := 0
 	for i, obj := range createdObjs {
@@ -80,15 +82,16 @@ func NewMergeObjectsEntry(
 		totalCreatedBlkCnt += createdObjs[i].BlockCnt()
 	}
 	entry := &mergeObjectsEntry{
-		txn:           txn,
-		relation:      relation,
-		createdObjs:   createdObjs,
-		droppedObjs:   droppedObjs,
-		transferTable: transferTable,
-		skipTransfer:  transferTable == nil,
-		rt:            rt,
-		isTombstone:   isTombstone,
-		taskName:      taskName,
+		txn:                txn,
+		relation:           relation,
+		createdObjs:        createdObjs,
+		droppedObjs:        droppedObjs,
+		transferTable:      transferTable,
+		skipTransfer:       transferTable == nil,
+		rt:                 rt,
+		isTombstone:        isTombstone,
+		taskName:           taskName,
+		cleanupReservation: cleanupReservation,
 	}
 	defer func() {
 		if err != nil {
@@ -250,11 +253,14 @@ func (entry *mergeObjectsEntry) PrepareRollback() error {
 	for _, obj := range entry.createdObjs {
 		names = append(names, obj.ObjectName().String())
 	}
-	return scheduleMergeOutputCleanup(entry.rt, names)
+	reservation := entry.cleanupReservation
+	entry.cleanupReservation = nil
+	return scheduleMergeOutputCleanup(entry.rt, names, reservation)
 }
 
-func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string) error {
+func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string, reservation *tasks.CancellationReservation) error {
 	if len(names) == 0 {
+		reservation.Release()
 		return nil
 	}
 	cleanup := func() error {
@@ -269,10 +275,12 @@ func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string) error {
 		}
 		return result
 	}
-	if _, err := rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); err != nil {
-		// Immediate rejection keeps synchronous ownership here; CancelCB covers
-		// rejection after the scheduler has accepted the task.
+	ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
+	if _, err := rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); err != nil {
+		// A pre-owned reservation avoids capacity rejection here. Terminal scheduler
+		// rejection still leaves cleanup ownership with this caller.
 		logutil.Warnf("[MergeObjects] schedule rollback output cleanup: %v", err)
+		defer reservation.Release()
 		return cleanup()
 	}
 	return nil
@@ -284,6 +292,8 @@ func (entry *mergeObjectsEntry) ApplyRollback() (err error) {
 }
 
 func (entry *mergeObjectsEntry) ApplyCommit(_ string) (err error) {
+	entry.cleanupReservation.Release()
+	entry.cleanupReservation = nil
 	return
 }
 

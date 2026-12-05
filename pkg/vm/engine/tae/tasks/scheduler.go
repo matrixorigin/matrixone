@@ -95,13 +95,29 @@ func (s *BaseScheduler) RegisterDispatcher(t TaskType, dispatcher Dispatcher) {
 	s.Dispatchers[t] = dispatcher
 }
 
+type CancellationReserver interface {
+	ReserveCancellation() *CancellationReservation
+}
+
+func (s *BaseScheduler) ReserveCancellation() *CancellationReservation {
+	select {
+	case s.cancelSlots <- struct{}{}:
+		return &CancellationReservation{slots: s.cancelSlots}
+	default:
+		return nil
+	}
+}
+
 func (s *BaseScheduler) Schedule(task Task) error {
 	// task.AttachID(s.idAlloc())
 	scoped, ok := task.(*ScopedFnTask)
-	if ok && !scoped.reserveCancellation(s.cancelSlots) {
-		// Without a reservation the caller retains cleanup ownership and handles
-		// this immediate scheduling rejection synchronously.
-		return ErrSchedule
+	if ok && scoped.cancelFn != nil && scoped.cancelReservation == nil {
+		scoped.cancelReservation = s.ReserveCancellation()
+		if scoped.cancelReservation == nil {
+			// Without a reservation the caller retains cleanup ownership and handles
+			// this immediate scheduling rejection synchronously.
+			return ErrSchedule
+		}
 	}
 	if !s.SendOp(task) {
 		if ok {

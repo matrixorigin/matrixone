@@ -33,6 +33,8 @@ type Context struct {
 	// CancelCB runs when a scoped function task is rejected after scheduler
 	// admission. Execute and CancelCB share one terminal execution.
 	CancelCB FuncT
+	// CancelReservation transfers an already-owned cleanup slot to this task.
+	CancelReservation *CancellationReservation
 }
 
 // func NewWaitableCtx() *Context {

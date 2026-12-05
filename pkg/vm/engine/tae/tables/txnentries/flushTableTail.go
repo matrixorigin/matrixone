@@ -72,6 +72,7 @@ type flushTableTailEntry struct {
 	transCntBeforeCommit int
 	nextRoundDirties     map[*catalog.ObjectEntry]struct{}
 	transferredDels      transferredDeleteSet
+	cleanupReservation   *tasks.CancellationReservation
 }
 
 func NewFlushTableTailEntry(
@@ -89,6 +90,7 @@ func NewFlushTableTailEntry(
 	createdTombstoneHandles handle.Object,
 	createdMergedTombstoneFile string,
 	rt *dbutils.Runtime,
+	cleanupReservation *tasks.CancellationReservation,
 ) (*flushTableTailEntry, error) {
 
 	entry := &flushTableTailEntry{
@@ -105,6 +107,7 @@ func NewFlushTableTailEntry(
 		createdTombstoneHandles: createdTombstoneHandles,
 		createdDeletesFile:      createdMergedTombstoneFile,
 		rt:                      rt,
+		cleanupReservation:      cleanupReservation,
 	}
 
 	if entry.transMappings != nil {
@@ -391,7 +394,10 @@ func (entry *flushTableTailEntry) PrepareRollback() (err error) {
 	if entry.createdMergeFile != "" {
 		names = append(names, entry.createdMergeFile)
 	}
+	reservation := entry.cleanupReservation
+	entry.cleanupReservation = nil
 	if len(names) == 0 {
+		reservation.Release()
 		return nil
 	}
 	cleanup := func() error {
@@ -408,10 +414,10 @@ func (entry *flushTableTailEntry) PrepareRollback() (err error) {
 		}
 		return firstErr
 	}
-	// Immediate rejection keeps synchronous ownership here; CancelCB covers
-	// rejection after the scheduler has accepted the task.
-	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+	ctx := &tasks.Context{CancelCB: cleanup, CancelReservation: reservation}
+	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(ctx, tasks.IOTask, nil, cleanup); scheduleErr != nil {
 		logutil.Warnf("[FlushTabletail] schedule rollback output cleanup: %v", scheduleErr)
+		defer reservation.Release()
 		return cleanup()
 	}
 	return nil
@@ -419,6 +425,8 @@ func (entry *flushTableTailEntry) PrepareRollback() (err error) {
 
 // ApplyCommit Gc in memory deletes and update table compact status
 func (entry *flushTableTailEntry) ApplyCommit(_ string) (err error) {
+	entry.cleanupReservation.Release()
+	entry.cleanupReservation = nil
 	for _, obj := range entry.aobjMetas {
 		_ = obj.GetObjectData().TryUpgrade()
 	}

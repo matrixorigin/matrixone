@@ -434,6 +434,23 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-wait LogTxnEntry"
 	inst = time.Now()
+	var cleanupReservation *tasks.CancellationReservation
+	needsCleanup := task.createdMergedObjectName != "" || task.createdMergedTombstoneName != "" ||
+		len(task.aObjMetas) > 0 || len(task.aTombstoneMetas) > 0
+	if needsCleanup {
+		if reserver, ok := task.rt.Scheduler.(tasks.CancellationReserver); ok {
+			cleanupReservation = reserver.ReserveCancellation()
+			if cleanupReservation == nil {
+				return tasks.ErrSchedule
+			}
+		}
+	}
+	reservationTransferred := false
+	defer func() {
+		if !reservationTransferred && cleanupReservation != nil {
+			cleanupReservation.Release()
+		}
+	}()
 	txnEntry, err := txnentries.NewFlushTableTailEntry(
 		ctx,
 		task.txn,
@@ -449,6 +466,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		task.createdTombstoneHandles,
 		task.createdMergedTombstoneName,
 		task.rt,
+		cleanupReservation,
 	)
 	if err != nil {
 		return err
@@ -462,6 +480,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	); err != nil {
 		return
 	}
+	reservationTransferred = true
 	mergedFilesRegistered = true
 	statNewFlushEntry := time.Since(inst)
 	/////////////////////

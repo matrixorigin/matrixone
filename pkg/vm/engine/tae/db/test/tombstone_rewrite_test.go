@@ -233,7 +233,7 @@ func TestFlushTableTailSkipsPreSnapshotDeleteMapping(t *testing.T) {
 	flushEntry, err := txnentries.NewFlushTableTailEntry(
 		ctx, flushTxn, "pre-snapshot-delete-rewrite", mapping,
 		flushRel.GetMeta().(*catalog.TableEntry), metas, []handle.Object{sourceHandle},
-		createdHandle, "", nil, nil, nil, "", tae.Runtime,
+		createdHandle, "", nil, nil, nil, "", tae.Runtime, nil,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, flushEntry)

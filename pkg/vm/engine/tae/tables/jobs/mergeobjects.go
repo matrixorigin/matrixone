@@ -643,6 +643,21 @@ func HandleMergeEntryInTxn(
 		createdObjs = append(createdObjs, obj.GetMeta().(*catalog.ObjectEntry))
 	}
 
+	var cleanupReservation *tasks.CancellationReservation
+	if len(createdObjs) > 0 {
+		if reserver, ok := rt.Scheduler.(tasks.CancellationReserver); ok {
+			cleanupReservation = reserver.ReserveCancellation()
+			if cleanupReservation == nil {
+				return nil, tasks.ErrSchedule
+			}
+		}
+	}
+	reservationTransferred := false
+	defer func() {
+		if !reservationTransferred && cleanupReservation != nil {
+			cleanupReservation.Release()
+		}
+	}()
 	txnEntry, err := txnentries.NewMergeObjectsEntry(
 		ctx,
 		txn,
@@ -653,6 +668,7 @@ func HandleMergeEntryInTxn(
 		transferTable,
 		isTombstone,
 		rt,
+		cleanupReservation,
 	)
 	// NewMergeObjectsEntry owns transferTable even when its preparation fails:
 	// its error path rolls the transfer state back before returning.
@@ -677,6 +693,7 @@ func HandleMergeEntryInTxn(
 		}
 	}
 
+	reservationTransferred = true
 	return createdObjs, nil
 }
 
