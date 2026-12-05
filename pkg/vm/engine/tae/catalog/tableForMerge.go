@@ -42,8 +42,10 @@ type MergeNotifierOnCatalog interface {
 	// OnCreateTableCommit is called when a table is created and committed.
 	// The table is not visible to users until it is committed.
 	OnCreateTableCommit(table MergeTable)
-	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required
-	// CreateNonAppendObject is just used for trigger merge task, it is not a big deal if the object is rollbacked
+	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required.
+	// Implementations must not block on scheduler capacity: calls may hold catalog
+	// locks. Object operations may be coalesced by table, but their count must be
+	// preserved. CreateNonAppendObject only triggers merge work; rollback is fine.
 	OnCreateNonAppendObject(table MergeTable)
 }
 
