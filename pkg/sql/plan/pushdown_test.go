@@ -58,11 +58,15 @@ func TestSetFilterPushdownKeepsVolatilePredicateAboveSet(t *testing.T) {
 	require.NoError(t, err)
 	volatile, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), ">", []*plan.Expr{rand, makePlan2Float64ConstExprWithType(0.5)})
 	require.NoError(t, err)
+	randomBytes, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "random_bytes", []*plan.Expr{col})
+	require.NoError(t, err)
+	randomFilter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{randomBytes})
+	require.NoError(t, err)
 	outer := GetColExpr(Type{Id: int32(types.T_bool)}, outerTag, 0)
 
-	root, remaining := builder.pushdownFilters(4, []*plan.Expr{stable, volatile, outer}, false)
+	root, remaining := builder.pushdownFilters(4, []*plan.Expr{stable, volatile, randomFilter, outer}, false)
 	require.EqualValues(t, 4, root)
-	require.Equal(t, []*plan.Expr{volatile, outer}, remaining)
+	require.Equal(t, []*plan.Expr{volatile, randomFilter, outer}, remaining)
 	require.Len(t, builder.qry.Nodes[0].FilterList, 1)
 	require.Len(t, builder.qry.Nodes[1].FilterList, 1)
 	require.True(t, containsOnlyTags(builder.qry.Nodes[0].FilterList[0], map[int32]bool{leftScan: true}))
@@ -843,15 +847,27 @@ func TestFunctionScanDoesNotDropMixedTagFilter(t *testing.T) {
 }
 
 func TestPushdownKeepsVolatileProjectBoundary(t *testing.T) {
-	for _, volatile := range []bool{false, true} {
-		t.Run(fmt.Sprintf("volatile=%t", volatile), func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		function string
+		volatile bool
+	}{
+		{name: "column"},
+		{name: "uuid", function: "uuid", volatile: true},
+		{name: "random bytes", function: "random_bytes", volatile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := NewMockCompilerContext(true)
 			builder := NewQueryBuilder(plan.Query_SELECT, ctx, false, false)
 			scanTag, projectTag := builder.GenNewBindTag(), builder.GenNewBindTag()
 			expr := GetColExpr(Type{Id: int32(types.T_int64)}, scanTag, 0)
-			if volatile {
+			if tc.function != "" {
 				var err error
-				expr, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), "uuid", nil)
+				var args []*plan.Expr
+				if tc.function == "random_bytes" {
+					args = []*plan.Expr{expr}
+				}
+				expr, err = BindFuncExprImplByPlanExpr(ctx.GetContext(), tc.function, args)
 				require.NoError(t, err)
 			}
 			filter, err := BindFuncExprImplByPlanExpr(ctx.GetContext(), "isnotnull", []*plan.Expr{GetColExpr(expr.Typ, projectTag, 0)})
@@ -861,7 +877,7 @@ func TestPushdownKeepsVolatileProjectBoundary(t *testing.T) {
 				{NodeType: plan.Node_PROJECT, BindingTags: []int32{projectTag}, Children: []int32{0}, ProjectList: []*plan.Expr{expr}},
 			}
 			_, remaining := builder.pushdownFilters(1, []*plan.Expr{filter}, false)
-			if volatile {
+			if tc.volatile {
 				require.Equal(t, []*plan.Expr{filter}, remaining)
 				require.Empty(t, builder.qry.Nodes[0].FilterList)
 			} else {

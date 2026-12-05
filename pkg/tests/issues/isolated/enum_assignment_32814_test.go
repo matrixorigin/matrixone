@@ -748,6 +748,24 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			exec(t, "create table "+table+" (i int)")
 			exec(t, "insert into "+table+" values (1),(2)")
 		}
+		exec(t, "create sequence set_filter_seq_a start with 1")
+		exec(t, "create sequence set_filter_seq_c start with 1")
+		rows, err := conn.QueryContext(ctx, "select k from (select cast(nextval('set_filter_seq_a') as unsigned) k from set_filter_a union all select cast(nextval('set_filter_seq_c') as unsigned) from set_filter_c) d where k<=2 order by k")
+		require.NoError(t, err)
+		defer rows.Close()
+		var sequence []int
+		for rows.Next() {
+			var k int
+			require.NoError(t, rows.Scan(&k))
+			sequence = append(sequence, k)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		require.Equal(t, []int{1, 1, 2, 2}, sequence)
+		for _, name := range []string{"set_filter_seq_a", "set_filter_seq_c"} {
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(currval('"+name+"') as unsigned)").Scan(&count))
+			require.Equal(t, 2, count, "each input must evaluate its projection exactly once")
+		}
 		require.NoError(t, conn.QueryRowContext(ctx, "select sum(k),count(u) from (select i k,uuid() u from set_filter_a union all select i,uuid() from set_filter_c) d where k=2").Scan(&left, &right))
 		require.Equal(t, []int{4, 2}, []int{left, right})
 		for _, query := range []string{
@@ -777,6 +795,32 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			require.NoError(t, conn.QueryRowContext(ctx, query.sql).Scan(&left))
 			require.Equal(t, query.want, left, query.sql)
 		}
+	})
+	t.Run("released random generated schema", func(t *testing.T) {
+		exec(t, "create table random_schema (id int primary key, n bigint, s varchar(2) generated always as (hex(random_bytes(n))) stored, v varchar(2) generated always as (hex(random_bytes(n))) virtual, constraint c check(length(random_bytes(n))=n), key by_s(s))")
+		exec(t, "insert into random_schema(id,n) values (1,1),(2,1)")
+		var n, stored, virtual int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*),sum(length(s)),sum(length(v)) from random_schema").Scan(&n, &stored, &virtual))
+		require.Equal(t, []int{2, 4, 4}, []int{n, stored, virtual})
+		var before, after string
+		require.NoError(t, conn.QueryRowContext(ctx, "select s from random_schema where id=1").Scan(&before))
+		exec(t, "alter table random_schema algorithm=copy, add column extra int default 1")
+		require.NoError(t, conn.QueryRowContext(ctx, "select s from random_schema where id=1").Scan(&after))
+		require.Equal(t, before, after, "ALTER COPY preserves the stored value")
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from random_schema force index(by_s) where s=? and id=1", before).Scan(&n))
+		require.Equal(t, 1, n, "the rebuilt index must reference the stored value")
+		exec(t, "create table random_schema_copy like random_schema")
+		exec(t, "insert into random_schema_copy(id,n) values (1,1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select length(s)+length(v) from random_schema_copy").Scan(&n))
+		require.Equal(t, 4, n)
+		var name, ddl string
+		require.NoError(t, conn.QueryRowContext(ctx, "show create table random_schema").Scan(&name, &ddl))
+		exec(t, strings.Replace(ddl, "CREATE TABLE `random_schema`", "CREATE TABLE `random_schema_replay`", 1))
+		exec(t, "insert into random_schema_replay(id,n) values (1,1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select length(s)+length(v) from random_schema_replay").Scan(&n))
+		require.Equal(t, 4, n)
+		_, err := conn.ExecContext(ctx, "create table random_schema_bad (n int, v varchar(36) generated always as (uuid()) virtual)")
+		require.Error(t, err, "other volatile functions remain rejected in schema")
 	})
 	t.Run("duplicate key assignments", func(t *testing.T) {
 		exec(t, "create table dup(id int primary key,e "+dst+" default 'a', incoming "+src+")")

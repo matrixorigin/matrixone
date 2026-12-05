@@ -791,8 +791,8 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, err
 	}
 
-	// Validate: generated column expression cannot contain non-deterministic functions
-	if err := checkExprForVolatileFunc(proc.Ctx, planExpr); err != nil {
+	// Validate functions according to the schema's admission policy.
+	if err := checkSchemaExprFunctions(proc.Ctx, planExpr); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExprReferences(proc.Ctx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -876,10 +876,8 @@ func checkGeneratedExprReferences(ctx context.Context, expr *plan.Expr, currentC
 	return nil
 }
 
-// checkExprForVolatileFunc walks a plan expression tree and reports an error
-// if any function call is volatile or real-time related, which is not allowed
-// in generated column expressions.
-func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
+// checkSchemaExprFunctions applies the schema admission policy to an expression.
+func checkSchemaExprFunctions(ctx context.Context, expr *plan.Expr) error {
 	if expr == nil {
 		return nil
 	}
@@ -888,18 +886,18 @@ func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
 		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
 		// ENUM display is deterministic for a bound domain and stored ordinal.
 		// Its volatile classification is used to prevent unrelated folding.
-		if exists && (ov.CannotFold() || ov.IsRealTimeRelated()) && enumDisplayColumn(expr) == nil {
+		if exists && ov.InvalidInSchema() && enumDisplayColumn(expr) == nil {
 			return moerr.NewInvalidInputf(ctx,
 				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
 		}
 		for _, arg := range e.F.Args {
-			if err := checkExprForVolatileFunc(ctx, arg); err != nil {
+			if err := checkSchemaExprFunctions(ctx, arg); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range e.List.List {
-			if err := checkExprForVolatileFunc(ctx, item); err != nil {
+			if err := checkSchemaExprFunctions(ctx, item); err != nil {
 				return err
 			}
 		}

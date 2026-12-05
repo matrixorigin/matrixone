@@ -104,3 +104,30 @@ func TestConstantFoldStillFoldsUnaffectedCasts(t *testing.T) {
 	preparedStrictTemporal := makeConstantCastExpr(t, "cast_strict", stringType, types.T_date.ToType(), "2024-01-02")
 	require.NotNil(t, NewConstantFold(true).constantFold(preparedStrictTemporal, proc).GetLit())
 }
+
+func TestConstantFoldKeepsRandomBytesPerEvaluation(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	for _, tc := range []struct {
+		name string
+		typ  types.T
+		lit  *plan.Literal
+	}{
+		{"signed", types.T_int64, &plan.Literal{Value: &plan.Literal_I64Val{I64Val: 1}}},
+		{"unsigned", types.T_uint64, &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fn, err := function.GetFunctionByName(context.Background(), "random_bytes", []types.Type{tc.typ.ToType()})
+			require.NoError(t, err)
+			expr := &plan.Expr{Typ: plan.Type{Id: int32(types.T_blob)}, Expr: &plan.Expr_F{F: &plan.Function{
+				Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "random_bytes"},
+				Args: []*plan.Expr{{Typ: plan.Type{Id: int32(tc.typ)}, Expr: &plan.Expr_Lit{Lit: tc.lit}}},
+			}}}
+			require.False(t, IsConstant(expr, false))
+			require.False(t, IsConstant(expr, true))
+			for _, prepared := range []bool{false, true} {
+				require.NotNil(t, NewConstantFold(prepared).constantFold(expr, proc).GetF())
+			}
+		})
+	}
+}
