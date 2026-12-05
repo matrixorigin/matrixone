@@ -234,7 +234,8 @@ func execInFrontend(ses *Session, execCtx *ExecCtx) (stats statistic.StatsArray,
 	case *tree.ShowErrors, *tree.ShowWarnings:
 		ses.EnterFPrint(FPShowErrors)
 		defer ses.ExitFPrint(FPShowErrors)
-		err = handleShowErrors(ses, execCtx)
+		_, errorsOnly := st.(*tree.ShowErrors)
+		err = handleShowErrors(ses, execCtx, errorsOnly)
 		if err != nil {
 			return
 		}

@@ -267,3 +267,36 @@ func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
 	_, err = owner.GetPrepareStmt(ctx, prepared.Name)
 	require.Error(t, err)
 }
+
+func TestProcedurePreparedTransactionAdmissionUsesSavedMode(t *testing.T) {
+	ctx := context.Background()
+	owner := newTestSession(t, gomock.NewController(t))
+	defer owner.Close()
+	require.NoError(t, owner.SetSessionSysVar(ctx, "sql_mode", ""))
+	back := &backSession{feSessionImpl: feSessionImpl{upstream: owner},
+		procedure: &procedureExecutionScope{sqlMode: "ANSI_QUOTES"}}
+	sql := `create table "quoted name" (id int)`
+	literal := tree.NewPrepareString("literal", sql)
+	defer literal.Free()
+	allowed, err := statementCanBeExecutedInUncommittedTransaction(ctx, back, literal)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	require.NoError(t, back.SetUserDefinedVar("sql", sql, ""))
+	variable := tree.NewPrepareVar("variable", tree.NewVarExpr("sql", false, false, nil))
+	defer variable.Free()
+	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, back, variable)
+	require.NoError(t, err)
+	require.True(t, allowed)
+
+	// The reverse direction must not borrow ANSI_QUOTES from the caller.
+	require.NoError(t, owner.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	back.procedure.sqlMode = ""
+	_, err = statementCanBeExecutedInUncommittedTransaction(ctx, back, literal)
+	require.Error(t, err)
+	blocked := tree.NewPrepareString("blocked", "use role moadmin")
+	defer blocked.Free()
+	allowed, err = statementCanBeExecutedInUncommittedTransaction(ctx, back, blocked)
+	require.NoError(t, err)
+	require.False(t, allowed)
+}

@@ -903,6 +903,11 @@ type SessionLoggerGetter interface {
 	GetLogLevel() zapcore.Level
 }
 
+type rootSQLSource struct {
+	text string
+	mode string
+}
+
 type ExecCtx struct {
 	reqCtx               context.Context
 	selectExecutionLimit *selectExecutionLimit
@@ -917,10 +922,9 @@ type ExecCtx struct {
 	protectedPolicyRaw          string
 	sequenceAuthorization       sync.Once
 	sequenceAuthErr             error
-	// rootSQLOverride is the authoritative SQL for a statement planned
-	// recursively inside this request, such as the statement owned by PREPARE.
-	// A nil value falls back to the session SQL.
-	rootSQLOverride *string
+	// rootSQLOverride pairs recursively planned SQL with its lexical mode.
+	// A nil value falls back to the session SQL and its input mode.
+	rootSQLOverride *rootSQLSource
 	//stmt will be replaced by the Execute
 	stmt tree.Statement
 	// persistentDropTableTargets captures the per-target classification before
@@ -965,9 +969,9 @@ type ExecCtx struct {
 	rewriteEnabled bool
 }
 
-func (execCtx *ExecCtx) withRootSQL(rootSQL string, fn func() error) error {
+func (execCtx *ExecCtx) withRootSQL(rootSQL, mode string, fn func() error) error {
 	previous := execCtx.rootSQLOverride
-	execCtx.rootSQLOverride = &rootSQL
+	execCtx.rootSQLOverride = &rootSQLSource{text: rootSQL, mode: mode}
 	defer func() {
 		execCtx.rootSQLOverride = previous
 	}()
