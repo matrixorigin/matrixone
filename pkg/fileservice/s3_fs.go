@@ -1032,7 +1032,11 @@ func (s *S3FS) readUncached(ctx context.Context, vector *IOVector) error {
 		vector.Policy, vector.Caches, vector.indexTier = policy, caches, tier
 	}()
 	vector.resetCacheAdmission()
-	return s.readStorage(ctx, vector, true, false, false)
+	if s.memCache != nil {
+		s.memCache.prepareDecodeAllocation(vector)
+	}
+	apart := vector.Policy.Any(ColumnPrefetch, ExactRead) && vector.sparse()
+	return s.readStorage(ctx, vector, true, apart, false)
 }
 
 // streamEntries returns the entries of vector not done that stream.
@@ -1086,6 +1090,14 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 		s.WholeObjectPreloadSkipped(vector.FilePath, GetPreloadGroup(ctx)) {
 		vector.Policy |= SkipFullFilePreloads
 	}
+	// A counted read leaves after every deferred step of the read has run.
+	var count readCount
+	counted := false
+	defer func() {
+		if counted {
+			count.leave()
+		}
+	}()
 	var finishDecode func()
 	var decodePrepared bool
 	var fillTicket *decodedFillTicket
@@ -1144,6 +1156,16 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 	// Run queued IOVectorCache updates only after read work succeeds. Deferring
 	// them in registration order runs them in reverse; if one panics or calls
 	// runtime.Goexit, the remaining registered updates still run.
+	// A read that may take bytes from caller-supplied caches is counted before it does: it
+	// may add them to the memory cache.
+	if len(vector.Caches) > 0 {
+		counted = true
+		count = s.ghosts.enter(key)
+		if s.ghosts.exist(key) {
+			return s.readUncached(ctx, vector)
+		}
+	}
+
 	var updatesBuf [4]func(context.Context, *ioGeneration)
 	cacheUpdates := updatesBuf[:0]
 	var leading *ioGeneration
@@ -1182,7 +1204,6 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 	forceMinimalRangeRead := false
 	forcePerEntryRangeRead := false
 	rereadDiskCache := false
-	counted := false
 read_memory_cache:
 	if s.memCache != nil {
 
@@ -1217,8 +1238,7 @@ read_memory_cache:
 	// One begun while the object is being deleted reads object storage.
 	if !counted {
 		counted = true
-		count := s.ghosts.enter(key)
-		defer count.leave()
+		count = s.ghosts.enter(key)
 		if s.ghosts.exist(key) {
 			return s.readUncached(ctx, vector)
 		}
@@ -2455,7 +2475,7 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 	defer func() {
 		for i, file := range files {
 			filePath := filePaths[i]
-			s.ghosts.afterReads(cleanObjectPath(file), func() { s.endDelete(filePath, file) })
+			s.ghosts.afterReads(cleanObjectPath(file), filePath, func() { s.endDelete(filePath, file) })
 		}
 	}()
 	if s.diskCache != nil {
@@ -2519,7 +2539,7 @@ func (s *S3FS) endDelete(filePath, file string) {
 // indexObjectDir returns the entry directory of the object at file in the index-file
 // cache, when it keeps objects.
 func (s *S3FS) indexObjectDir(file string) (string, bool) {
-	if !s.cachesIndexObjects() {
+	if s.indexFileCache == nil {
 		return "", false
 	}
 	dir, err := s.indexFileCache.disk.pathForDir(IndexObjectEntry(file))

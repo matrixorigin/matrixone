@@ -1852,7 +1852,7 @@ func (s *S3FS) readIndexObject(ctx context.Context, vector *IOVector) error {
 // unreadable and has its publisher remove them without waiting for it; it may wait for
 // room in the publisher's queue until ctx ends.
 func (s *S3FS) deleteIndexObjects(ctx context.Context, filePaths []string) error {
-	if !s.cachesIndexObjects() {
+	if s.indexFileCache == nil {
 		return nil
 	}
 	errs := make([]error, 0, len(filePaths))

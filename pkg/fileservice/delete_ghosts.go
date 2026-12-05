@@ -17,6 +17,7 @@ package fileservice
 import (
 	"hash/maphash"
 	pathpkg "path"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -52,12 +53,28 @@ type objectReads struct {
 	epoch uint64
 	reads [2]int
 	// waiting are the completions of deletes waiting for the next grace period.
-	waiting []func()
+	waiting []completion
 	// draining is set while the reads counted in reads[drainParity] are waited for, by
 	// the completions in drained.
 	draining    bool
 	drainParity uint64
-	drained     []func()
+	drained     []completion
+}
+
+// completion is a completion of n deletes with the same id, each running fn once.
+type completion struct {
+	id string
+	fn func()
+	n  int
+}
+
+// runCompletions runs each completion of cs n times.
+func runCompletions(cs []completion) {
+	for _, c := range cs {
+		for range c.n {
+			c.fn()
+		}
+	}
 }
 
 // readCount is a read counted in by enter.
@@ -158,25 +175,22 @@ func (c readCount) leave() {
 	sh, r := c.sh, c.r
 	sh.readsMu.Lock()
 	r.reads[c.parity]--
-	var ready []func()
+	var ready []completion
 	if r.reads[c.parity] == 0 && r.draining && r.drainParity == c.parity {
 		ready = r.endGraceLocked()
 	}
 	sh.releaseLocked(r)
 	sh.readsMu.Unlock()
 	if len(ready) > 0 {
-		go func() {
-			for _, fn := range ready {
-				fn()
-			}
-		}()
+		go runCompletions(ready)
 	}
 }
 
 // afterReads runs done once every read of the object of key counted in before it has
 // left: before it returns when none is in progress, otherwise on a goroutine of its own
-// once the last of them leaves.
-func (g *deleteGhosts) afterReads(key string, done func()) {
+// once the last of them leaves. Completions waiting with the same id are kept as one with
+// a count; done of each runs as many times as it was added.
+func (g *deleteGhosts) afterReads(key, id string, done func()) {
 	sh := g.shard(key)
 	sh.readsMu.Lock()
 	r := sh.reads[key]
@@ -185,13 +199,15 @@ func (g *deleteGhosts) afterReads(key string, done func()) {
 		done()
 		return
 	}
-	r.waiting = append(r.waiting, done)
+	if i := slices.IndexFunc(r.waiting, func(c completion) bool { return c.id == id }); i >= 0 {
+		r.waiting[i].n++
+	} else {
+		r.waiting = append(r.waiting, completion{id: id, fn: done, n: 1})
+	}
 	ready := r.flipLocked()
 	sh.releaseLocked(r)
 	sh.readsMu.Unlock()
-	for _, fn := range ready {
-		fn()
-	}
+	runCompletions(ready)
 }
 
 // releaseLocked removes r from the shard once it counts no read and holds no completion.
@@ -206,7 +222,7 @@ func (sh *ghostShard) releaseLocked(r *objectReads) {
 
 // flipLocked starts a grace period for the completions waiting, unless one is under way,
 // and returns the completions whose grace period ended.
-func (r *objectReads) flipLocked() []func() {
+func (r *objectReads) flipLocked() []completion {
 	if r.draining || len(r.waiting) == 0 {
 		return nil
 	}
@@ -221,7 +237,7 @@ func (r *objectReads) flipLocked() []func() {
 }
 
 // endGraceLocked ends the grace period under way and starts the next one.
-func (r *objectReads) endGraceLocked() []func() {
+func (r *objectReads) endGraceLocked() []completion {
 	ready := r.drained
 	r.drained, r.draining = nil, false
 	return append(ready, r.flipLocked()...)

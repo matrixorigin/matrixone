@@ -2407,11 +2407,11 @@ func TestDeleteGhostsGracePeriod(t *testing.T) {
 
 	first, firstDone := done()
 	read := g.enter("a")
-	g.afterReads("a", first)
+	g.afterReads("a", "first", first)
 	require.False(t, ended(firstDone), "a read counted in before holds the completion")
 	later := g.enter("a")
 	second, secondDone := done()
-	g.afterReads("a", second)
+	g.afterReads("a", "second", second)
 	read.leave()
 	require.Eventually(t, func() bool { return ended(firstDone) }, diskCacheLifecycleTestTimeout, time.Millisecond)
 	require.False(t, ended(secondDone), "the read counted in after the first completion holds the second")
@@ -2419,7 +2419,7 @@ func TestDeleteGhostsGracePeriod(t *testing.T) {
 	require.Eventually(t, func() bool { return ended(secondDone) }, diskCacheLifecycleTestTimeout, time.Millisecond)
 
 	idle, idleDone := done()
-	g.afterReads("a", idle)
+	g.afterReads("a", "idle", idle)
 	require.Eventually(t, func() bool { return ended(idleDone) }, diskCacheLifecycleTestTimeout, time.Millisecond,
 		"with no read in progress the completion runs at once")
 
@@ -2430,10 +2430,21 @@ func TestDeleteGhostsGracePeriod(t *testing.T) {
 	}
 	read = g.enter(other)
 	unrelated, unrelatedDone := done()
-	g.afterReads("a", unrelated)
+	g.afterReads("a", "unrelated", unrelated)
 	require.True(t, ended(unrelatedDone), "a read of another object holds the completion")
 	read.leave()
 	require.Empty(t, g.shard("a").reads, "the shard keeps no state once its reads and deletes end")
+
+	// Deletes of one path behind a read in progress wait as one completion with a count.
+	read = g.enter("a")
+	var runs atomic.Int32
+	for range 256 {
+		g.afterReads("a", "a", func() { runs.Add(1) })
+	}
+	r := g.shard("a").reads["a"]
+	require.Len(t, append(r.drained, r.waiting...), 2)
+	read.leave()
+	require.Eventually(t, func() bool { return runs.Load() == 256 }, diskCacheLifecycleTestTimeout, time.Millisecond)
 }
 
 // A publication begun while its object is being deleted starts tripped, and one begun
@@ -2670,6 +2681,477 @@ func TestDiskOnlyReadInProgressAcrossDeleteAndRewrite(t *testing.T) {
 			require.NoError(t, fs.Read(ctx, v))
 			require.Equal(t, fresh, v.Entries[0].Data, "a later read got the deleted bytes")
 			v.Release()
+		})
+	}
+}
+
+// A read after deletion must not wait for an already stopped prefetch. Holding
+// its goroutine before runWhole models a fill that has not resumed to retire.
+func TestDeleteReadDoesNotJoinStoppedPrefetch(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		name := "control_prefetch_retired"
+		if stopped {
+			name = "stopped_prefetch_still_registered"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			old := bytes.Repeat([]byte("o"), 4096)
+			fresh := bytes.Repeat([]byte("n"), 4096)
+			putObject(t, fs, "object", old)
+			started := make(chan *cacheFill, 1)
+			release, returned := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			d.prefetchObjects.mu.Lock()
+			run := d.prefetchObjects.runWhole
+			d.prefetchObjects.runWhole = func(ctx context.Context, q *cacheFill) {
+				started <- q
+				<-release
+				defer close(returned)
+				run(ctx, q)
+			}
+			d.prefetchObjects.mu.Unlock()
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: int64(len(old))}))
+			var fill *cacheFill
+			select {
+			case fill = <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prefetch did not start")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.True(t, fill.dropped.Load())
+			require.False(t, fs.ghosts.exist("object"))
+			putObject(t, fs, "object", fresh)
+			if !stopped {
+				unblock()
+				waitClosed(t, returned, "stopped prefetch return")
+				require.Eventually(t, func() bool { return !d.fillsUnderWay("object") }, 5*time.Second, time.Millisecond)
+			}
+			readCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			v := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads, Entries: []IOEntry{{Size: int64(len(fresh))}}}
+			done := make(chan error, 1)
+			go func() { done <- fs.Read(readCtx, v) }()
+			var readErr error
+			var returnedRead, joined bool
+			require.Eventually(t, func() bool {
+				select {
+				case readErr = <-done:
+					returnedRead = true
+					return true
+				default:
+				}
+				d.prefetchObjects.mu.Lock()
+				joined = fill.joiners > 0
+				d.prefetchObjects.mu.Unlock()
+				return joined
+			}, 5*time.Second, time.Millisecond, "read neither returned nor joined the fill")
+			if joined {
+				// At this point q.ready is still open and the read's context is live;
+				// only its cancellation or the stopped fill retiring can release it.
+				select {
+				case <-fill.ready:
+					t.Fatal("the stopped fill unexpectedly became ready")
+				default:
+				}
+				cancel()
+				readErr = <-done
+			}
+			unblock()
+			waitClosed(t, returned, "prefetch return")
+			if returnedRead && readErr == nil {
+				require.Equal(t, fresh, v.Entries[0].Data)
+			}
+			v.Release()
+			require.False(t, joined, "a new read joined the canceled prefetch after the delete completed; canceling the read returned %v", readErr)
+			require.True(t, returnedRead)
+			require.NoError(t, readErr)
+		})
+	}
+}
+
+// A whole prefetch stopped by a delete must not restore the earlier object's
+// size after a rewrite. The control lets the prefetch finish before the delete.
+func TestDeleteStoppedWholePrefetchCannotRestoreOldSize(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_prefetch_finishes_before_delete"
+		if delayed {
+			name = "prefetch_resumes_after_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			old := bytes.Repeat([]byte("o"), 4096)
+			fresh := bytes.Repeat([]byte("n"), 8192)
+			putObject(t, fs, "object", old)
+
+			started, release, returned := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			f := &d.prefetchObjects
+			f.mu.Lock()
+			run := f.runWhole
+			f.runWhole = func(ctx context.Context, q *cacheFill) {
+				close(started)
+				<-release
+				defer close(returned)
+				run(ctx, q)
+			}
+			f.mu.Unlock()
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: int64(len(old))}))
+			waitClosed(t, started, "whole prefetch")
+			if !delayed {
+				unblock()
+				waitClosed(t, returned, "prefetch return")
+				require.Eventually(t, func() bool { return !d.fillsUnderWay("object") }, 5*time.Second, time.Millisecond)
+				d.Flush(ctx)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.False(t, fs.ghosts.exist("object"))
+			putObject(t, fs, "object", fresh)
+			partial := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipDiskCacheReads, Entries: []IOEntry{{Size: int64(len(old))}}}
+			defer partial.Release()
+			require.NoError(t, fs.Read(ctx, partial))
+			require.Equal(t, fresh[:len(old)], partial.Entries[0].Data)
+			d.Flush(ctx)
+			require.NotEmpty(t, d.ranges.of(d.objectKey("object")))
+			if delayed {
+				unblock()
+				waitClosed(t, returned, "stopped prefetch return")
+			}
+			actualSize, err := fs.rawStorage.Stat(ctx, fs.pathToKey("object"))
+			require.NoError(t, err)
+			require.Equal(t, int64(len(fresh)), actualSize)
+			knownSize, known := d.prefetched.size(d.objectKey("object"))
+			t.Logf("known size: %d, present: %v; cached ranges: %v", knownSize, known, d.ranges.of(d.objectKey("object")))
+			require.False(t, IsWholeObjectCached(fs, "object"), "a stopped prefetch restored the old size and made a partial new object appear complete")
+		})
+	}
+}
+
+// A delete fences an object's index-file Put even when the separate range disk
+// cache is disabled. The control enables both caches with identical operations.
+func TestDeleteIndexObjectPutIsFencedWithoutRangeDiskCache(t *testing.T) {
+	for _, diskEnabled := range []bool{true, false} {
+		name := "control_both_disk_caches"
+		if !diskEnabled {
+			name = "index_cache_only"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			capacity := int64(0)
+			if diskEnabled {
+				capacity = 1 << 20
+			}
+			config := indexCacheConfig(t, capacity, 1<<20)
+			config.MemoryCapacity = ptrTo[toml.ByteSize](0)
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			require.NotNil(t, fs.indexFileCache)
+			require.Equal(t, diskEnabled, fs.diskCache != nil)
+			<-fs.indexFileCache.disk.load.done
+			putObject(t, fs, "object", []byte("old"))
+			gate := &gatedStorageDelete{ObjectStorage: fs.server.raw, entered: make(chan struct{}), release: make(chan struct{})}
+			fs.server.raw = gate
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			t.Cleanup(unblock)
+			deleted := make(chan error, 1)
+			go func() { deleted <- fs.Delete(ctx, "object") }()
+			waitClosed(t, gate.entered, "storage delete")
+			require.True(t, fs.ghosts.exist("object"))
+			written, err := fs.indexFileCache.Put(ctx, IndexObjectEntry("object"), []IndexCacheFile{{
+				Name: IndexObjectFile,
+				Open: func(context.Context) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader([]byte("old"))), nil },
+			}})
+			require.NoError(t, err)
+			open := func() ([]byte, error) {
+				files, err := fs.indexFileCache.Open(ctx, IndexObjectEntry("object"), IndexObjectFile)
+				if err != nil {
+					return nil, err
+				}
+				defer files[0].Close()
+				return io.ReadAll(files[0])
+			}
+			before, beforeErr := open()
+			unblock()
+			require.NoError(t, <-deleted)
+			require.False(t, fs.ghosts.exist("object"))
+			after, afterErr := open()
+			t.Logf("Put written=%v; while marked: %q, error %v; after completion: %q, error %v", written, before, beforeErr, after, afterErr)
+			require.False(t, written, "an index-object Put published while its object was marked")
+			require.Error(t, beforeErr, "the index-file cache can open the publication while marked")
+			require.Error(t, afterErr, "the index-file cache can open the earlier bytes after completion")
+		})
+	}
+}
+
+// gatedStorageDelete stops a real Delete after it has marked its object, but
+// before the underlying storage removes it. Reads can still use storage.
+type gatedStorageDelete struct {
+	ObjectStorage
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedStorageDelete) Delete(ctx context.Context, keys ...string) error {
+	close(s.entered)
+	select {
+	case <-s.release:
+		return s.ObjectStorage.Delete(ctx, keys...)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func holdDeleteInStorage(t *testing.T, fs *S3FS, file string) {
+	t.Helper()
+	gate := &gatedStorageDelete{ObjectStorage: fs.server.raw, entered: make(chan struct{}), release: make(chan struct{})}
+	fs.server.raw = gate
+	done := make(chan error, 1)
+	go func() { done <- fs.Delete(context.Background(), file) }()
+	t.Cleanup(func() {
+		close(gate.release)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("delete cleanup: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("delete cleanup did not finish")
+		}
+	})
+	select {
+	case <-gate.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("delete did not reach storage")
+	}
+	require.True(t, fs.ghosts.exist(file))
+}
+
+func TestDeleteMarkedReadPreservesExactRanges(t *testing.T) {
+	for _, policy := range []struct {
+		name string
+		flag Policy
+	}{{"exact", ExactRead}, {"column", ColumnPrefetch}} {
+		for _, marked := range []bool{false, true} {
+			name := policy.name + "/control"
+			if marked {
+				name = policy.name + "/marked"
+			}
+			t.Run(name, func(t *testing.T) {
+				fs, storage, data := newPrefetchRangeFS(t, 0, 1024)
+				if marked {
+					holdDeleteInStorage(t, fs, "object")
+				}
+				v := &IOVector{FilePath: "object", Policy: policy.flag | SkipAllCache,
+					Entries: []IOEntry{{Offset: 0, Size: 16}, {Offset: 1008, Size: 16}}}
+				defer v.Release()
+				require.NoError(t, fs.Read(context.Background(), v))
+				require.Equal(t, data[:16], v.Entries[0].Data)
+				require.Equal(t, data[1008:], v.Entries[1].Data)
+				storage.mu.Lock()
+				starts := append([]int64(nil), storage.starts...)
+				storage.mu.Unlock()
+				require.Equal(t, []int64{0, 1008}, starts, "the policy must not read the gap")
+				require.Equal(t, int64(32), storage.bytes.Load(), "the policy must read exactly the requested bytes")
+			})
+		}
+	}
+}
+
+func TestDeleteMarkedDecodeDoesNotShare(t *testing.T) {
+	for _, sharing := range []bool{false, true} {
+		name := "control_without_sharing"
+		if sharing {
+			name = "sharing_enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			fs := newMemoryCacheTestS3FS(t)
+			putObject(t, fs, "object", []byte("abc"))
+			holdDeleteInStorage(t, fs, "object")
+			var calls atomic.Int32
+			newVector := func() *IOVector {
+				v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{
+					Size: 3, CachedDataSize: 3,
+					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+						calls.Add(1)
+						return copyToCacheData(ctx, r, data, allocator)
+					},
+				}}}
+				if sharing {
+					v.Entries[0].DecodeSharing = DecodeSharing{Codec: "review-copy"}
+				}
+				return v
+			}
+			first, second := newVector(), newVector()
+			defer first.Release()
+			defer second.Release()
+			require.NoError(t, fs.DecodeFromBytes(context.Background(), first, []byte("abc")))
+			require.NoError(t, fs.DecodeFromBytes(context.Background(), second, []byte("abc")))
+			require.Equal(t, []byte("abc"), second.Entries[0].CachedData.Bytes())
+			require.Equal(t, int32(2), calls.Load(), "each decode of a marked object must decode its caller's bytes")
+			require.Nil(t, second.Entries[0].decodeLease, "a marked decode must not retain a shared result")
+		})
+	}
+}
+
+func TestDeleteMarkedReadDoesNotEvictMemory(t *testing.T) {
+	for _, marked := range []bool{false, true} {
+		name := "control"
+		if marked {
+			name = "marked"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			const size = 4096
+			capacity := toml.ByteSize(DefaultCacheDataAllocator().BackingSize(size))
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+				MemoryCapacity: &capacity, DiskCapacity: ptrTo[toml.ByteSize](0),
+			}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			putObject(t, fs, "object", make([]byte, size))
+			resident := fs.memCache.AllocateCacheData(ctx, size)
+			seed := &IOVector{FilePath: "other", Entries: []IOEntry{{Size: size, CachedData: resident}}}
+			require.NoError(t, fs.memCache.Update(ctx, seed, false))
+			seed.Release()
+			require.True(t, memoryCached(t, fs, "other", 0, size))
+			if marked {
+				holdDeleteInStorage(t, fs, "object")
+			}
+			v := &IOVector{FilePath: "object", Policy: SkipAllCache | MemoryCacheNoEvict,
+				Entries: []IOEntry{{Size: size, ToCacheData: copyToCacheData}}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			require.True(t, memoryCached(t, fs, "other", 0, size), "an uncached, no-evict read evicted an unrelated object")
+		})
+	}
+}
+
+func TestDeletePartialCacheHitBeforeCountDoesNotRepopulateAfterDelete(t *testing.T) {
+	for _, partialHit := range []bool{false, true} {
+		name := "control_caller_cache_miss"
+		if partialHit {
+			name = "caller_cache_hit_before_delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			atMemoryGet, releaseMemoryGet := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(releaseMemoryGet) })
+			callbacks := CacheCallbacks{PostGet: []CacheCallbackFunc{func(key fscache.CacheKey, _ fscache.Data) {
+				if key.Path == "object" && key.Offset == 3 {
+					close(atMemoryGet)
+					<-releaseMemoryGet
+				}
+			}}}
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+				MemoryCapacity: ptrTo[toml.ByteSize](1 << 20), DiskCapacity: ptrTo[toml.ByteSize](0), CacheCallbacks: callbacks,
+			}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			putObject(t, fs, "object", []byte("oldoldold"))
+			seed := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 3, Size: 3, CachedData: fs.memCache.CopyToCacheData(ctx, []byte("old"))}}}
+			require.NoError(t, fs.memCache.Update(ctx, seed, false))
+			seed.Release()
+			custom := NewMemCache(fscache.ConstCapacity(1<<20), nil, nil, "")
+			t.Cleanup(func() { custom.Close(ctx) })
+			if partialHit {
+				customSeed := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, CachedData: custom.CopyToCacheData(ctx, []byte("old"))}}}
+				require.NoError(t, custom.Update(ctx, customSeed, false))
+				customSeed.Release()
+			}
+			v := &IOVector{FilePath: "object", Caches: []IOVectorCache{custom}, Entries: []IOEntry{
+				{Offset: 0, Size: 3, ToCacheData: copyToCacheData},
+				{Offset: 3, Size: 3, ToCacheData: copyToCacheData},
+				{Offset: 6, Size: 3, ToCacheData: copyToCacheData},
+			}}
+			readDone, finished := make(chan error, 1), make(chan struct{})
+			go func() { readDone <- fs.Read(ctx, v); close(finished) }()
+			t.Cleanup(func() { unblock(); <-finished; v.Release() })
+			select {
+			case <-atMemoryGet:
+			case <-time.After(5 * time.Second):
+				t.Fatal("read did not reach the partial memory hit")
+			}
+			// Reaching this service's PostGet proves the earlier caller-cache
+			// lookup returned before deletion started.
+			require.NoError(t, fs.Delete(ctx, "object"))
+			t.Logf("mark retained after Delete returned: %v", fs.ghosts.exist("object"))
+			putObject(t, fs, "object", []byte("NEWNEWNEW"))
+			unblock()
+			require.NoError(t, <-readDone)
+			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
+			fresh := &IOVector{FilePath: "object", Entries: []IOEntry{{Size: 3, ToCacheData: copyToCacheData}}}
+			defer fresh.Release()
+			require.NoError(t, fs.Read(ctx, fresh))
+			require.Equal(t, []byte("NEW"), fresh.Entries[0].CachedData.Bytes(), "the earlier read repopulated this service's memory cache after delete completion")
+		})
+	}
+}
+
+func TestDeleteCompletionWaitsForReadReturn(t *testing.T) {
+	for _, blockFinalizer := range []bool{false, true} {
+		name := "control"
+		if blockFinalizer {
+			name = "blocked_finalizer"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			entered, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			callbacks := CacheCallbacks{PostSet: []CacheCallbackFunc{func(fscache.CacheKey, fscache.Data) {
+				close(entered)
+				<-release
+			}}}
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()}, CacheConfig{
+				MemoryCapacity: ptrTo[toml.ByteSize](1 << 20), DiskCapacity: ptrTo[toml.ByteSize](0), CacheCallbacks: callbacks,
+			}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { unblock(); fs.Close(ctx) })
+			putObject(t, fs, "object", []byte("abc"))
+			v := &IOVector{FilePath: "object", Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 3, CachedDataSize: 3,
+				ToCacheData: copyToCacheData, DecodeSharing: DecodeSharing{Codec: "review-finalizer"}}}}
+			readDone := make(chan error, 1)
+			go func() { readDone <- fs.Read(ctx, v) }()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("read did not reach memory callback")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			require.True(t, fs.ghosts.exist("object"), "the callback is part of the counted read")
+			if blockFinalizer {
+				fs.decodedReads.mu.Lock()
+			}
+			unblock()
+			if blockFinalizer {
+				// The read must acquire decodedReads.mu in its deferred finalizer. A
+				// cleared mark here means completion ran while Read was still blocked.
+				deadline := time.Now().Add(5 * time.Second)
+				for fs.ghosts.exist("object") && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+				completedEarly := !fs.ghosts.exist("object")
+				select {
+				case <-readDone:
+					fs.decodedReads.mu.Unlock()
+					t.Fatal("read returned while its finalizer lock was held")
+				default:
+				}
+				fs.decodedReads.mu.Unlock()
+				require.NoError(t, <-readDone)
+				v.Release()
+				require.False(t, completedEarly, "delete completed while the counted read was still in its finalizer")
+				return
+			}
+			require.NoError(t, <-readDone)
+			v.Release()
+			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") }, 5*time.Second, time.Millisecond)
 		})
 	}
 }

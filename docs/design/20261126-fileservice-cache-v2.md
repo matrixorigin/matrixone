@@ -303,19 +303,25 @@ snapshots, `load_file` and datalinks, legacy column replay.
   after making their cached bytes unreadable, and completes after its counted reads have
   returned; with none in progress, it completes before it returns. While an object is
   marked:
-  - a `Read` that checks it obtains its bytes from object storage alone, without reading
-    or filling a cache (caller, memory, disk, index-file or remote) and without joining or
-    starting a fill;
+  - a `Read` whose first check sees the mark obtains its bytes from object storage alone,
+    without reading or filling a cache (caller, memory, disk, index-file or remote) and
+    without joining or starting a fill; one whose later check, once counted, sees it reads
+    the entries it still needs the same way, keeping those it took from the memory cache
+    before the mark. Such reads honor `ExactRead` and `ColumnPrefetch`, and allocate their
+    buffers outside the memory cache, evicting nothing;
   - `ReadCache` and the direct memory lookup report a miss;
-  - `DecodeFromBytes` that checks it decodes the caller's bytes without caching them;
+  - `DecodeFromBytes` that sees it decodes the caller's bytes without caching them or
+    sharing its result with other decodes;
   - a prefetch does nothing;
   - every publication begun meanwhile (a fill, a prefetch, a write's cache file, an
-    index-file `Put`) starts with its fence tripped, so it is not published.
+    index-file `Put` of the object's entry, whether or not the range disk cache is
+    configured) starts with its fence tripped, so it is not published.
 
   A read that may cache what it reads, in memory or on disk, counts itself in under its
-  object and checks the mark again, and counts out when it returns: a `Read` once the
-  memory cache, when there is one, has not served it whole, and a `DecodeFromBytes` from its
-  start. A `Read` the memory cache serves whole, and `ReadCache`, cache nothing in the
+  object and checks the mark again, and counts out when it returns, after every step it
+  defers: a `Read` before it reads caller-supplied caches when it has any, otherwise once
+  the memory cache, when there is one, has not served it whole, and a `DecodeFromBytes`
+  from its start. A `Read` the memory cache serves whole, and `ReadCache`, cache nothing in the
   caches of this file service, and are not counted. A read's own disk-cache publication of
   bytes it read before the delete therefore begins while the object is marked, and starts
   tripped. A
@@ -406,14 +412,18 @@ on its own streams: it has at most one.
   cost on every read and insert, the s3fifo change, and a lock held across cache
   callbacks.
 - **A ghost list bounded by time and size, with a persistent delete journal (reviewed
-  2026-12-05).** Rejected: protection could end before a delete returned, and the journal
-  needed its own recovery protocol.
+  2026-12-05).** Rejected: a mark bounded by time or size alone could expire before a
+  delete returned; a journal consulted as the fallback would keep the protection, but adds
+  work to reads and needs ordered persistence, recovery and compaction.
 - **Checks in every cache tier.** Rejected: the service's entries (`Read`, `ReadCache`,
   `DecodeFromBytes`, the prefetches, and the direct memory lookup `TryReadMemoryCache`)
   check whether the object is marked; the counted reads and the completion's clear cover
   what reads add to the memory cache, and the publication fences, with reads counted
-  until their own publications begin, cover disk and index-file publications. Code outside the file service reaches the caches only through these; a new
-  direct access must check the mark too.
+  until their own publications begin, cover disk and index-file publications. These are the file service's entries for
+  reading and prefetching object data. The index-file cache also has direct APIs
+  (`GetIndexFileCache`) that vector indexes use for their own entries; a `Put` of an
+  object's entry is fenced as above, and a new direct access to object entries must check
+  the mark too.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
 
@@ -514,24 +524,33 @@ on its own streams: it has at most one.
   `DecodeFromBytes`) counts itself in under its object before it checks the mark again,
   and out when it returns. When `Delete` has cleared the caches it starts a wait on each
   of its objects by switching the object's epoch, and completes once the reads of the
-  object counted before that switch have returned; a read that counts itself in after the
-  switch saw the mark, and does not extend the wait. Reads of other objects never hold the
-  completion, so the completions waiting are those of deletes of objects with a read
-  counted before the delete still in progress. An object runs one wait at a time, so a
-  delete may also wait for reads of its object counted before the switch of the wait after
-  an earlier delete's, which ends when those reads return. The per-object state is kept
-  only while the object has a read counted or a completion waiting. Without this, a read that checks before a delete begins could cache the
+  object counted before that switch have returned, including one counted after the mark
+  and before the switch; a read counted after the switch checks while the object is still
+  marked, sees the mark, and does not extend the wait. Reads of other objects never hold
+  the completion. An object runs one wait at a time, so a delete may also wait for reads
+  of its object counted before the switch of the wait after an earlier delete's, which
+  ends when those reads return. Deletes of one path waiting for the same switch are kept
+  as one completion with a count, so the completions waiting behind a read in progress
+  number at most the spellings of the object's path deleted, twice. The per-object state
+  is kept only while the object has a read counted or a completion waiting; a completion
+  runs after it is taken from that state. Without this, a read that checks before a delete begins could cache the
   earlier bytes after the delete's clear, and a later read of a path written again would
   get them. Cost, with no delete in progress: every `Read` cleans its path (a scan that
   allocates only for a path not clean) and loads the number of marks in force (one per
   delete of an object, overlapping deletes of one object counted separately); a counted
-  read also hashes the path, and in and out takes its shard's lock and looks the object up
-  (about 35 ns more than lock-free shard counters, against a read that then goes to the
-  disk cache or object storage, measured 2026-12-05); while deletes
+  read also hashes the path, and in and out takes its shard's lock and looks the object up;
+  the first read in of an object with no state adds it to the shard's map from a pool,
+  and the last out removes it (about 35 ns more in all than lock-free shard counters,
+  against a read that then goes to the disk cache or object storage, measured 2026-12-05
+  with a parallel benchmark of counting in and out over 1,024 objects on an Apple M2 Max,
+  1 and 8 CPUs); while deletes
   are in progress, each check is also a lookup in one shard. Measured 2026-12-05 against
   bf8b28a928, a `Read` served whole by the memory cache (4 KiB entries, 256 objects or one,
-  1 to 12 CPUs, 6 runs each) took about 1% longer. A slow
-  read delays only the completion. Not taken: `Delete` waiting for the reads (a cache
+  1 to 12 CPUs, 6 runs each, Apple M2 Max) took about 1% longer. A slow read delays only
+  the completion of deletes of its own object. Memory-cache callbacks (`PostSet`,
+  `PostEvict`) run under per-key callback locks, as on main: a callback that deletes an
+  object whose removal notifies under the lock it holds waits for itself. No caller in
+  the repository sets these callbacks. Not taken: `Delete` waiting for the reads (a cache
   callback that deletes the same object would wait for the read that runs it; reviewed
   2026-12-04), and a generation check under the memory cache's own lock (a change to
   s3fifo's insert path; reviewed 2026-12-04).
@@ -563,7 +582,9 @@ on its own streams: it has at most one.
   the statement and written once, when the result is published. Checkpoint metadata is
   named by its time range, and a retried checkpoint of the same range writes it again with
   different bytes: reads in this process are covered by the delete rules above once the
-  delete completes, reads in other processes are not (see the next entry); a new name per version is a change to the
+  delete completes, reads in other processes are not (see the next entry). `DecodeSharing`
+  and `DecodeFromBytes` require write-once paths: a shared decode result held across a
+  delete and rewrite of its path is outside the delete rules. A new name per version is a change to the
   TAE file format, outside this design. GC window, snapshot and account metadata can be
   written again for the same time range; their recovery reads skip all caches. Python UDF
   artifacts and their admission slots are named by their content and written once, never

@@ -108,9 +108,11 @@ func (s *S3FS) DecodeFromBytes(ctx context.Context, v *IOVector, data []byte) (e
 	if err = s.ReadCache(ctx, v); err != nil || v.allDone() {
 		return err
 	}
-	finish, err := s.prepareSharedDecode(v)
-	if err != nil {
-		return err
+	var finish func()
+	if !deleting {
+		if finish, err = s.prepareSharedDecode(v); err != nil {
+			return err
+		}
 	}
 	if finish == nil && s.decodedReads != nil {
 		if !s.decodedReads.beginRead() {
