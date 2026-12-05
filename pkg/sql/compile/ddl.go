@@ -736,6 +736,10 @@ func (s *Scope) AlterTableInplace(c *Compile) error {
 		}
 	}
 
+	if err = c.validateAlterEnumDomains(qry); err != nil {
+		return err
+	}
+
 	// ADD INDEX reads the base relation just like CREATE INDEX. Once the
 	// existing ALTER locks are held, advance an RC snapshot before any index
 	// backfill when the TN supports the ordered barrier.
@@ -1385,6 +1389,9 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 		}
 		if _, exists := session.GetTempTable(dbName, aliasName); exists {
 			if qry.GetIfNotExists() {
+				c.addNote(moerr.ER_TABLE_EXISTS_ERROR, func() string {
+					return fmt.Sprintf("Table '%-.192s' already exists", aliasName)
+				})
 				return nil
 			}
 			return moerr.NewTableAlreadyExists(c.proc.Ctx, aliasName)
@@ -1493,6 +1500,9 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 	}
 	if exists {
 		if qry.GetIfNotExists() {
+			c.addNote(moerr.ER_TABLE_EXISTS_ERROR, func() string {
+				return fmt.Sprintf("Table '%-.192s' already exists", aliasName)
+			})
 			return nil
 		}
 		return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
@@ -1505,6 +1515,13 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 				zap.String("tableName", qry.GetTableDef().GetName()),
 				zap.Error(err),
 			)
+			return err
+		}
+	}
+	// Internal reconstruction carries its inherited domains explicitly; it
+	// must not reinterpret those domains under the caller's current SQL mode.
+	if stmt, ok := c.stmt.(*tree.CreateTable); ok && s.Magic == CreateTable && len(stmt.InheritedEnums) == 0 {
+		if err = c.validateCreateEnumDomains(qry, stmt); err != nil {
 			return err
 		}
 	}
@@ -2658,6 +2675,11 @@ func (s *Scope) CreateIndex(c *Compile) error {
 	if err = lockTable(c.proc.Ctx, c.e, c.proc, r, dbName, true); err != nil {
 		return err
 	}
+	if !c.proc.IncrStatementDisabled() {
+		if err = c.validateEnumDomains(qry.TableDef.Cols); err != nil {
+			return err
+		}
+	}
 	if !qry.GetTableDef().GetIsTemporary() {
 		if err = c.advanceIndexDDLSnapshot(); err != nil {
 			return err
@@ -2968,6 +2990,11 @@ func (s *Scope) DropIndex(c *Compile) error {
 	}
 	// old tabledef
 	oldTableDef := r.GetTableDef(c.proc.Ctx)
+	if !c.proc.IncrStatementDisabled() {
+		if err = c.validateEnumDomains(oldTableDef.Cols); err != nil {
+			return err
+		}
+	}
 
 	//1. build and update constraint def
 	oldCt, err := GetConstraintDef(c.proc.Ctx, r)
@@ -3584,7 +3611,7 @@ func (s *Scope) DropSequence(c *Compile) error {
 	}
 
 	// Delete the stored session value.
-	c.proc.GetSessionInfo().SeqDeleteKeys = append(c.proc.GetSessionInfo().SeqDeleteKeys, rel.GetTableID(c.proc.Ctx))
+	c.proc.Sequence().MarkDeleted(rel.GetTableID(c.proc.Ctx))
 
 	return dbSource.Delete(c.proc.Ctx, tblName)
 }
@@ -4093,7 +4120,7 @@ func (s *Scope) AlterSequence(c *Compile) error {
 
 		// get pre curval
 
-		curval = c.proc.GetSessionInfo().SeqCurValues[rel.GetTableID(c.proc.Ctx)]
+		curval, _ = c.proc.Sequence().CurrentValue(rel.GetTableID(c.proc.Ctx))
 		// dorp the pre sequence
 		if err = c.runSqlWithOptions(
 			fmt.Sprintf("DROP SEQUENCE %s", tblName), executor.StatementOption{}.WithDisableLog(),

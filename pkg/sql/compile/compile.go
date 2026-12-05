@@ -229,6 +229,7 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 		return moerr.NewInternalError(proc.Ctx, "published view execution cannot be reset")
 	}
 	c.closeCurrentRolesExecutionCache()
+	c.finishWarnings(false)
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
@@ -298,6 +299,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 
 func (c *Compile) clear() {
 	defer c.endImportMemory()
+	c.finishWarnings(false)
 	if c.anal != nil {
 		c.anal.release()
 	}

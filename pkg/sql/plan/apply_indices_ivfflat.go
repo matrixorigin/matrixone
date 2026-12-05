@@ -17,6 +17,7 @@ package plan
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -266,54 +267,37 @@ func buildIvfChildProjectionMap(childNode *plan.Node) map[[2]int32]*plan.Expr {
 	return childMap
 }
 
-func collectRequiredColumns(
+func collectIvfColumns(
 	projNode, childNode, scanNode *plan.Node,
 	orderExpr *plan.Expr,
 	partPos int32,
-) map[string]struct{} {
-	required := make(map[string]struct{})
+) (projected, required map[string]struct{}) {
+	projected = make(map[string]struct{})
 	if scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
-		return required
+		return projected, projected
 	}
 
 	scanTag := scanNode.BindingTags[0]
 	childMap := buildIvfChildProjectionMap(childNode)
-
+	// Only the ORDER BY slot is replaced by the IVF score. Other child
+	// expressions, even distances on the same column, still need their inputs.
+	if col := orderExpr.GetCol(); col != nil {
+		delete(childMap, [2]int32{col.RelPos, col.ColPos})
+	}
 	if projNode != nil {
 		for _, expr := range projNode.ProjectList {
 			resolved := replaceColumnsForExpr(DeepCopyExpr(expr), childMap)
-			collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, required)
+			collectScanColumnsFromExpr(resolved, scanTag, -1, scanNode.TableDef, projected)
 		}
 	}
-
-	if orderExpr != nil {
-		resolved := replaceColumnsForExpr(DeepCopyExpr(orderExpr), childMap)
-		collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, required)
+	if len(scanNode.FilterList) == 0 {
+		return projected, projected
 	}
-
+	required = maps.Clone(projected)
 	for _, expr := range scanNode.FilterList {
-		collectScanColumnsFromExpr(DeepCopyExpr(expr), scanTag, partPos, scanNode.TableDef, required)
+		collectScanColumnsFromExpr(expr, scanTag, partPos, scanNode.TableDef, required)
 	}
-
-	return required
-}
-
-func collectProjectedColumns(
-	projNode, childNode, scanNode *plan.Node,
-	partPos int32,
-) map[string]struct{} {
-	projected := make(map[string]struct{})
-	if projNode == nil || scanNode == nil || scanNode.TableDef == nil || len(scanNode.BindingTags) == 0 {
-		return projected
-	}
-
-	scanTag := scanNode.BindingTags[0]
-	childMap := buildIvfChildProjectionMap(childNode)
-	for _, expr := range projNode.ProjectList {
-		resolved := replaceColumnsForExpr(DeepCopyExpr(expr), childMap)
-		collectScanColumnsFromExpr(resolved, scanTag, partPos, scanNode.TableDef, projected)
-	}
-	return projected
+	return projected, required
 }
 
 // removeIvfCandidateImpliedNotNullFilter removes only a direct IS NOT NULL
@@ -354,7 +338,7 @@ func collectScanColumnsFromExpr(expr *plan.Expr, scanTag, partPos int32, tableDe
 			out[colName] = struct{}{}
 		}
 	case *plan.Expr_F:
-		if isVectorDistanceExpr(expr, scanTag, partPos) {
+		if partPos >= 0 && isVectorDistanceExpr(expr, scanTag, partPos) {
 			return
 		}
 		for _, arg := range impl.F.Args {
@@ -1134,6 +1118,9 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 	if vecCtx.distFnExpr == nil {
 		return nil, nil
 	}
+	if builder.ivfInputIsPaged(vecCtx) {
+		return nil, nil
+	}
 	// ivf_search reads index metadata, centroids and entries in the statement
 	// transaction. A historical table scan must rank the vectors at its own timestamp.
 	if vecCtx.rankOption == nil && IsSnapshotValid(vecCtx.scanNode.GetScanSnapshot()) {
@@ -1328,7 +1315,48 @@ func (builder *QueryBuilder) prepareIvfIndexContext(vecCtx *vectorSortContext, m
 			}
 		}
 	}
+	if types.T(partType.Id) == types.T_array_float64 && projectsIvfOrderScore(vecCtx.projNode, vecCtx.childNode, vecCtx.orderExpr) &&
+		!localProtocolAtLeast(builder.compCtx.GetProcess().GetService(), defines.MORPCVersion13) {
+		// Older workers cannot evaluate the checked projection overload.
+		return nil, nil
+	}
+	if ordinarySort && types.T(partType.Id) == types.T_array_float64 && len(scanNode.FilterList) > 0 {
+		if _, bounds := builder.getDistRangeFromFilters(scanNode.FilterList, partPos, origFuncName, vecLitArg); bounds != nil {
+			// The entries SQL evaluates the original distance predicate before
+			// LIMIT. Lossy or stale entries need the source comparison; decline
+			// here so that any selective scalar index is still available.
+			async, err := catalog.IndexParamAsync(metaDef.IndexAlgoParams)
+			if err != nil || !ivfUsesSourcePrecision(ivf, async, types.T_array_float64) {
+				return nil, err
+			}
+		}
+	}
 	return ivf, nil
+}
+
+// Replacing a paged input with an index over the entire table changes which
+// rows the outer sort can see. Pagination on the sort itself is fine.
+func (builder *QueryBuilder) ivfInputIsPaged(vec *vectorSortContext) bool {
+	// The explicit outer rank window can be carried by the scan itself.
+	// When the sort owns a LIMIT, any page below it is a separate input.
+	scanOwnsRank := vec.sortNode.GetLimit() == nil && vec.rankOption != nil && vec.scanNode.GetRankOption() == vec.rankOption
+	if !scanOwnsRank && (vec.scanNode.GetLimit() != nil || vec.scanNode.GetOffset() != nil) {
+		return true
+	}
+	for n := vec.sortNode; len(n.GetChildren()) == 1; {
+		n = builder.qry.Nodes[n.Children[0]]
+		if n == vec.scanNode {
+			break // checked above, including for a scan below a join
+		}
+		if n.Limit != nil || n.Offset != nil {
+			return true
+		}
+		// A scalar probe provider has its own, independent pagination.
+		if n.NodeType != plan.Node_PROJECT {
+			break
+		}
+	}
+	return false
 }
 
 // coveredIvfL2Domain recognizes a secondary-index equality that can supply
@@ -1489,6 +1517,40 @@ func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
 	return backfillBytes > entrySlots
 }
 
+// Use the native PK equality for hash lookup and runtime block pruning. SQL
+// equality treats +0 and -0 alike, but they can identify distinct stored rows.
+// Compare the packed keys on those matches before applying the result window.
+func (builder *QueryBuilder) ivfPkJoinConditions(left, right *Expr, buildMembership bool) ([]*Expr, error) {
+	ctx := builder.GetContext()
+	match, err := BindFuncExprImplByPlanExpr(ctx, "=", []*Expr{left, right})
+	if err != nil {
+		return nil, err
+	}
+	if !types.T(left.Typ.Id).IsFloat() {
+		return []*Expr{match}, nil
+	}
+	lkey, err := BindFuncExprImplByPlanExpr(ctx, function.SerialFunctionName, []*Expr{DeepCopyExpr(left)})
+	if err != nil {
+		return nil, err
+	}
+	rkey, err := BindFuncExprImplByPlanExpr(ctx, function.SerialFunctionName, []*Expr{DeepCopyExpr(right)})
+	if err != nil {
+		return nil, err
+	}
+	// A fetch needs one typed hash key for runtime pruning, followed by a
+	// residual identity check. A membership producer must also group by the
+	// packed key so that it publishes both signs in its typed slot zero.
+	op := "<=>"
+	if buildMembership {
+		op = "="
+	}
+	sameKey, err := BindFuncExprImplByPlanExpr(ctx, op, []*Expr{lkey, rkey})
+	if err != nil {
+		return nil, err
+	}
+	return []*Expr{match, sameKey}, nil
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1532,8 +1594,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			includeAwareColumns = nil
 		}
 	}
-	requiredCols := collectRequiredColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
-	projectedCols := collectProjectedColumns(projNode, childNode, scanNode, ivfCtx.partPos)
+	projectedCols, requiredCols := collectIvfColumns(projNode, childNode, scanNode, orderExpr, ivfCtx.partPos)
 	timeZone := time.UTC
 	if proc := builder.compCtx.GetProcess(); proc != nil && proc.GetSessionInfo() != nil && proc.GetSessionInfo().TimeZone != nil {
 		timeZone = proc.GetSessionInfo().TimeZone
@@ -1635,6 +1696,8 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		projNode.Children[0] = builder.appendNode(historicalSort, ctx)
 		return nodeID, nil
 	}
+	canIndexOnly := !vecCtx.hasMembership &&
+		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
 	// Persist the inferred auto mode back to the plan nodes so downstream
 	// adaptive-vector-search checks see the same mode consistently.
 	if ivfCtx.isAutoMode && (vecCtx.rankOption == nil || vecCtx.rankOption.Mode == "") {
@@ -1655,8 +1718,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 	}
 
-	canIndexOnly := !vecCtx.hasMembership &&
-		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
 		for _, col := range includeAwareColumns {
@@ -1923,26 +1984,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}, ctx)
 
 		// inner join: (ivf_search table function JOIN second table project)
-		innerJoinOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 0, // tf.pkid
-					},
-				},
-			},
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: secondProjectTag,
-						ColPos: 0, // only pk column from second scan
-					},
-				},
-			},
-		})
+		candidatePk := GetColExpr(ivfCtx.pkType, tableFuncTag, 0)
+		innerJoinOn, err := builder.ivfPkJoinConditions(candidatePk, GetColExpr(ivfCtx.pkType, secondProjectTag, 0), true)
+		if err != nil {
+			return nodeID, err
+		}
 
 		joinType := plan.Node_INNER
 		if tblCfg.CoveredScalar != nil {
@@ -1957,7 +2003,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			NodeType: plan.Node_JOIN,
 			Children: []int32{tableFuncNodeID, secondProjectNodeID},
 			JoinType: joinType,
-			OnList:   []*Expr{innerJoinOn},
+			OnList:   innerJoinOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
@@ -2026,24 +2072,16 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 
 		// outer join: optimized outer subtree JOIN (inner ivf join)
-		outerOn, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			DeepCopyExpr(outerPkExpr),
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag, // tf pkid from inner join subtree
-						ColPos: 0,
-					},
-				},
-			},
-		})
+		outerOn, err := builder.ivfPkJoinConditions(DeepCopyExpr(outerPkExpr), DeepCopyExpr(candidatePk), false)
+		if err != nil {
+			return nodeID, err
+		}
 
 		outerJoinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{outerScanNodeID, innerJoinNodeID},
 			JoinType: plan.Node_INNER,
-			OnList:   []*Expr{outerOn},
+			OnList:   outerOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
@@ -2094,32 +2132,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = outerJoinNodeID
 	} else {
 		// JOIN( table, ivf )
-		wherePkEqPk, _ := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*Expr{
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: scanNode.BindingTags[0],
-						ColPos: ivfCtx.pkPos, // tbl.pk
-					},
-				},
-			},
-			{
-				Typ: ivfCtx.pkType,
-				Expr: &plan.Expr_Col{
-					Col: &plan.ColRef{
-						RelPos: tableFuncTag,
-						ColPos: 0, // tf.pkid
-					},
-				},
-			},
-		})
+		joinOn, err := builder.ivfPkJoinConditions(GetColExpr(ivfCtx.pkType, scanNode.BindingTags[0], ivfCtx.pkPos),
+			GetColExpr(ivfCtx.pkType, tableFuncTag, 0), false)
+		if err != nil {
+			return nodeID, err
+		}
 
 		joinNodeID := builder.appendNode(&plan.Node{
 			NodeType: plan.Node_JOIN,
 			Children: []int32{scanNode.NodeId, tableFuncNodeID},
 			JoinType: plan.Node_INNER,
-			OnList:   []*Expr{wherePkEqPk},
+			OnList:   joinOn,
 			// Don't set Limit/Offset on JOIN - they should be applied after SORT
 		}, ctx)
 
@@ -2179,18 +2202,22 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if (ordinaryOrder || tblCfg.CoveredScalar != nil) && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
-		// Match the SQL distance only in the projection above the final sort.
-		// The unrounded score remains the key for both Top-K stages.
-		projectedScore = &plan.Expr{
-			Typ: makeSimplePlan2Type(types.T_float64),
-			Expr: &plan.Expr_F{F: &plan.Function{
-				Func: &plan.ObjectRef{
-					Obj:     function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0),
-					ObjName: "_ivf_f32_l2_score",
-				},
-				Args: []*plan.Expr{projectedScore},
-			}},
+	if projectsIvfOrderScore(projNode, childNode, orderExpr) {
+		f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
+		if f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
+			// Convert only the rows exposed by the final projection. POST
+			// filters and OFFSET may discard an overflowing candidate.
+			ref := &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), ObjName: "_ivf_f32_l2_score"}
+			args := []*plan.Expr{projectedScore}
+			if f64 {
+				ref.Obj = function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 1)
+				ref.ObjName = "_ivf_f64_sql_score"
+				args = append(args, makePlan2StringConstExprWithType(ivfCtx.origFuncName))
+			}
+			projectedScore = &plan.Expr{
+				Typ:  makeSimplePlan2Type(types.T_float64),
+				Expr: &plan.Expr_F{F: &plan.Function{Func: ref, Args: args}},
+			}
 		}
 	}
 
@@ -2228,12 +2255,15 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 }
 
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
-	if async || gpumode.GpuMode || ivf.origFuncName != metric.DistFn_L2Distance ||
-		types.T(ivf.partType.Id) != types.T_array_float32 {
+	return ivf.origFuncName == metric.DistFn_L2Distance && ivfUsesSourcePrecision(ivf, async, types.T_array_float32)
+}
+
+func ivfUsesSourcePrecision(ivf *ivfIndexContext, async bool, elemType types.T) bool {
+	if async || gpumode.GpuMode || types.T(ivf.partType.Id) != elemType {
 		return false
 	}
 	for _, arg := range ivf.vecCtx.distFnExpr.Args {
-		if types.T(arg.Typ.Id) != types.T_array_float32 {
+		if types.T(arg.Typ.Id) != elemType {
 			return false
 		}
 	}
@@ -2242,6 +2272,9 @@ func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {
 		return true
 	}
 	name, err := q.String()
+	if elemType == types.T_array_float64 {
+		return err == nil && strings.EqualFold(name, metric.Quantization_F64_Str)
+	}
 	return err == nil && strings.EqualFold(name, metric.Quantization_F32_Str)
 }
 

@@ -268,9 +268,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 	switch execCtx.stmt.(type) {
 	case *tree.Select:
 		//select ... into ...
-		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
-			ses.AddSeqValues(execCtx.proc)
-		}
+		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)
 
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
@@ -307,9 +305,7 @@ func (resper *MysqlResp) respStatus(ses *Session,
 		}
 	case *tree.CreateTable:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
-		if len(execCtx.proc.GetSessionInfo().SeqDeleteKeys) != 0 {
-			ses.DeleteSeqValues(execCtx.proc)
-		}
+		ses.DeleteSeqValues(execCtx.proc)
 		if err2 := resper.mysqlRrWr.WriteResponse(execCtx.reqCtx, res); err2 != nil {
 			err = moerr.NewInternalErrorf(execCtx.reqCtx, "routine send response failed. error:%v ", err2)
 			logStatementStatus(execCtx.reqCtx, ses, execCtx.stmt, fail, err)
@@ -324,12 +320,8 @@ func (resper *MysqlResp) respStatus(ses *Session,
 	default:
 		res := setResponse(ses, execCtx.isLastStmt, rspLen)
 
-		if len(execCtx.proc.GetSessionInfo().SeqDeleteKeys) != 0 {
-			ses.DeleteSeqValues(execCtx.proc)
-		}
-		if len(execCtx.proc.GetSessionInfo().SeqAddValues) != 0 {
-			ses.AddSeqValues(execCtx.proc)
-		}
+		ses.DeleteSeqValues(execCtx.proc)
+		ses.AddSeqValues(execCtx.proc)
 		ses.SetSeqLastValue(execCtx.proc)
 
 		isIssue3482 := false

@@ -290,6 +290,8 @@ type scopeContext struct {
 type Compile struct {
 	currentRolesCache *table_function.CurrentRolesExecutionCache
 	scopes            []*Scope
+	warningMu         sync.Mutex
+	warningBatch      atomic.Pointer[process.WarningDiagnosticBatch]
 
 	pn *plan.Plan
 

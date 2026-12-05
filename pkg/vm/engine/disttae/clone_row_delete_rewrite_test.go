@@ -1,0 +1,156 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package disttae
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCloneRewriteMergesWorkspaceRowDeletes(t *testing.T) {
+	proc := testutil.NewProc(t)
+	mp := proc.Mp()
+	name := objectio.BuildObjectName(objectio.NewSegmentid(), 0)
+	blockA := types.NewBlockidWithObjectID(name.ObjectId(), 0)
+	blockB := types.NewBlockidWithObjectID(name.ObjectId(), 1)
+	unrelated := types.RandomRowid()
+	deleted := func(rows ...types.Rowid) *batch.Batch {
+		b := batch.New([]string{catalog.Row_ID})
+		b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+		require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
+		b.SetRowCount(len(rows))
+		t.Cleanup(func() { b.Clean(mp) })
+		return b
+	}
+	rowA := func(offset uint32) types.Rowid { return types.NewRowid(&blockA, offset) }
+	inherited := deleted(rowA(1), rowA(3), types.NewRowid(&blockB, 2), unrelated)
+	sibling := deleted(rowA(0))
+	selected := deleted(rowA(4), rowA(5))
+	ignored := deleted(rowA(6))
+	txn := &Transaction{
+		writes: []Entry{
+			{typ: DELETE, tableId: 42, bat: inherited},
+			{typ: DELETE, tableId: 43, bat: sibling},
+			{typ: DELETE, tableId: 42, bat: selected},
+			{typ: DELETE, tableId: 44, bat: ignored},
+			{typ: INSERT, tableId: 42, bat: ignored},
+			{typ: DELETE, tableId: 42, fileName: "flushed", bat: ignored},
+			{typ: DELETE, tableId: 42}, // released/rolled-back entry
+			{typ: DELETE, tableId: 42, bat: deleted()},
+		},
+		batchSelectList: map[*batch.Batch][]int64{selected: {0}},
+	}
+	// The original offsets are transaction-owned. A failed rewrite must not
+	// mutate them while constructing the union, including spare capacity.
+	pending := []int64{3, 1, 3, 99}
+	first := cnObjectKey{tableID: 42, objectID: *name.ObjectId()}
+	second := cnObjectKey{tableID: 43, objectID: *name.ObjectId()}
+	objects := map[cnObjectKey]map[objectio.Blockid][]int64{
+		first:  {blockA: pending[:3]},
+		second: {blockA: {2}},
+	}
+	txn.mergeCloneRowDeletesLocked(objects)
+	require.Len(t, objects, 2, "inherited deletes must not schedule clean objects for rewriting")
+	require.Equal(t, map[objectio.Blockid][]int64{blockA: {1, 3, 5}, blockB: {2}}, objects[first])
+	require.Equal(t, map[objectio.Blockid][]int64{blockA: {0, 2}}, objects[second],
+		"identical physical RowIDs in sibling tables must retain separate visibility")
+	require.Equal(t, []int64{3, 1, 3, 99}, pending)
+	require.Equal(t, []types.Rowid{rowA(1), rowA(3), types.NewRowid(&blockB, 2), unrelated},
+		vector.MustFixedColWithTypeCheck[types.Rowid](inherited.Vecs[0]))
+	require.Equal(t, []int64{0}, txn.batchSelectList[selected])
+}
+
+func TestCloneRewriteRetiresOnlyMaterializedRowDeletes(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned=%t", pinned), func(t *testing.T) {
+			proc := testutil.NewProc(t)
+			mp := proc.Mp()
+			txn := &Transaction{proc: proc, batchSelectList: make(map[*batch.Batch][]int64)}
+			original := types.RandomRowid()
+			unrelated := types.RandomRowid()
+			row := func(base types.Rowid, offset uint32) types.Rowid {
+				return types.NewRowid(base.BorrowBlockID(), offset)
+			}
+			write := func(table uint64, rows ...types.Rowid) *batch.Batch {
+				b := batch.New([]string{catalog.Row_ID, "pk"})
+				b.Vecs[0] = vector.NewVec(types.T_Rowid.ToType())
+				b.Vecs[1] = vector.NewVec(types.T_int32.ToType())
+				require.NoError(t, vector.AppendFixedList(b.Vecs[0], rows, nil, mp))
+				for _, r := range rows {
+					require.NoError(t, vector.AppendFixed(b.Vecs[1], int32(r.GetRowOffset()), false, mp))
+				}
+				b.SetRowCount(len(rows))
+				txn.appendWorkspaceEntryLocked(Entry{typ: DELETE, tableId: table, bat: b})
+				return b
+			}
+			full := write(42, row(original, 1))
+			mixedRows := []types.Rowid{row(original, 3), row(unrelated, 7), row(unrelated, 4), row(unrelated, 9)}
+			mixed := write(42, mixedRows...)
+			sibling := write(43, row(original, 5))
+			txn.batchSelectList[mixed] = []int64{2}
+			if pinned {
+				txn.statementKeyPins.Store(&statementKeyPins{batches: map[*batch.Batch]*statementBatchPin{
+					full: {refs: 1}, mixed: {refs: 1},
+				}})
+			}
+			defer func() {
+				for i := range txn.writes {
+					txn.releaseWorkspaceEntryBatchLocked(i)
+				}
+				if pinned {
+					// Simulate the last reader releasing its detached snapshots.
+					full.Clean(mp)
+					mixed.Clean(mp)
+				}
+				require.Zero(t, mp.CurrNB())
+			}()
+			objects := map[cnObjectKey]struct{}{{tableID: 42, objectID: *original.BorrowObjectID()}: {}}
+			require.NoError(t, txn.retireCloneRowDeletesLocked(objects))
+			require.Nil(t, txn.writes[0].bat)
+			remaining := txn.writes[1].bat
+			require.Equal(t, []types.Rowid{row(unrelated, 7), row(unrelated, 9)},
+				vector.MustFixedColWithTypeCheck[types.Rowid](remaining.Vecs[0]),
+				"remaining delete RowIDs must not be renumbered")
+			require.Equal(t, []int32{7, 9}, vector.MustFixedColWithTypeCheck[int32](remaining.Vecs[1]))
+			require.Same(t, sibling, txn.writes[2].bat)
+			require.Equal(t, []types.Rowid{row(original, 5)}, vector.MustFixedColWithTypeCheck[types.Rowid](sibling.Vecs[0]))
+			require.Empty(t, txn.batchSelectList)
+			require.NoError(t, txn.checkWorkspaceAccountingLocked())
+			require.Equal(t, 3, txn.approximateInMemDeleteCnt)
+			if pinned {
+				require.NotSame(t, mixed, remaining)
+				require.Equal(t, mixedRows, vector.MustFixedColWithTypeCheck[types.Rowid](mixed.Vecs[0]))
+				require.Equal(t, []types.Rowid{row(original, 1)}, vector.MustFixedColWithTypeCheck[types.Rowid](full.Vecs[0]))
+				require.True(t, txn.statementKeyPins.Load().batches[full].detached)
+				require.True(t, txn.statementKeyPins.Load().batches[mixed].detached)
+			} else {
+				require.Same(t, mixed, remaining)
+			}
+			// Repeated maintenance must neither consume unrelated rows nor
+			// change accounting after the old object has been retired.
+			require.NoError(t, txn.retireCloneRowDeletesLocked(objects))
+			require.NoError(t, txn.checkWorkspaceAccountingLocked())
+			require.Equal(t, 3, txn.approximateInMemDeleteCnt)
+		})
+	}
+}

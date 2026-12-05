@@ -15,6 +15,7 @@
 package frontend
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -24,20 +25,35 @@ import (
 func TestExecCtxWithRootSQLRestoresScopedValues(t *testing.T) {
 	ses := &Session{}
 	ses.SetSql("session SQL")
-	execCtx := &ExecCtx{ses: ses}
+	execCtx := &ExecCtx{ses: ses, input: &UserInput{useParserSQLMode: true}}
 	tcc := &TxnCompilerContext{execCtx: execCtx}
 	wantErr := errors.New("stop")
+	mode, explicit := tcc.GetRootSQLMode()
+	require.True(t, explicit)
+	require.Empty(t, mode)
 
-	require.NoError(t, execCtx.withRootSQL("outer SQL", func() error {
+	require.NoError(t, execCtx.withRootSQL("outer SQL", "ANSI_QUOTES", func() error {
 		require.Equal(t, "outer SQL", tcc.GetRootSql())
-		require.ErrorIs(t, execCtx.withRootSQL("inner SQL", func() error {
+		mode, explicit = tcc.GetRootSQLMode()
+		require.True(t, explicit)
+		require.Equal(t, "ANSI_QUOTES", mode)
+		require.ErrorIs(t, execCtx.withRootSQL("inner SQL", "", func() error {
 			require.Equal(t, "inner SQL", tcc.GetRootSql())
+			mode, explicit = tcc.GetRootSQLMode()
+			require.True(t, explicit)
+			require.Empty(t, mode)
 			return wantErr
 		}), wantErr)
 		require.Equal(t, "outer SQL", tcc.GetRootSql())
+		mode, explicit = tcc.GetRootSQLMode()
+		require.True(t, explicit)
+		require.Equal(t, "ANSI_QUOTES", mode)
 		return nil
 	}))
 	require.Equal(t, "session SQL", tcc.GetRootSql())
+	mode, explicit = tcc.GetRootSQLMode()
+	require.True(t, explicit)
+	require.Empty(t, mode)
 }
 
 func TestExecCtxWithRootSQLRestoresAfterPanic(t *testing.T) {
@@ -47,7 +63,7 @@ func TestExecCtxWithRootSQLRestoresAfterPanic(t *testing.T) {
 	tcc := &TxnCompilerContext{execCtx: execCtx}
 
 	require.PanicsWithValue(t, "boom", func() {
-		_ = execCtx.withRootSQL("prepared SQL", func() error {
+		_ = execCtx.withRootSQL("prepared SQL", "ANSI_QUOTES", func() error {
 			require.Equal(t, "prepared SQL", tcc.GetRootSql())
 			panic("boom")
 		})
@@ -56,10 +72,45 @@ func TestExecCtxWithRootSQLRestoresAfterPanic(t *testing.T) {
 }
 
 func TestExecCtxCloseClearsRootSQLOverride(t *testing.T) {
-	rootSQL := "prepared SQL"
+	rootSQL := rootSQLSource{text: "prepared SQL", mode: "ANSI_QUOTES"}
 	execCtx := &ExecCtx{rootSQLOverride: &rootSQL}
 	execCtx.Close()
 	require.Nil(t, execCtx.rootSQLOverride)
+}
+
+func TestPreparedPlanningContextRestoresCallerOnFailure(t *testing.T) {
+	ses := &Session{}
+	ses.SetSql("execute s")
+	execCtx := &ExecCtx{ses: ses, input: &UserInput{useParserSQLMode: true, parserSQLMode: "caller mode"}}
+	tcc := &TxnCompilerContext{execCtx: execCtx, dbName: "caller_db"}
+	prepared := &PrepareStmt{Sql: "create view v as select 1", schedulingSQLMode: "", defaultDatabase: "prepare_db"}
+	wantErr := context.Canceled
+	checkPrepared := func() {
+		require.Equal(t, prepared.Sql, tcc.GetRootSql())
+		mode, explicit := tcc.GetRootSQLMode()
+		require.True(t, explicit)
+		require.Empty(t, mode)
+		require.Equal(t, "prepare_db", tcc.GetDatabase())
+	}
+	checkCaller := func() {
+		require.Equal(t, "execute s", tcc.GetRootSql())
+		mode, explicit := tcc.GetRootSQLMode()
+		require.True(t, explicit)
+		require.Equal(t, "caller mode", mode)
+		require.Equal(t, "caller_db", tcc.GetDatabase())
+	}
+	require.ErrorIs(t, withPreparedPlanningContext(execCtx, tcc, prepared, func() error {
+		checkPrepared()
+		return wantErr
+	}), wantErr)
+	checkCaller()
+	require.PanicsWithValue(t, "boom", func() {
+		_ = withPreparedPlanningContext(execCtx, tcc, prepared, func() error {
+			checkPrepared()
+			panic("boom")
+		})
+	})
+	checkCaller()
 }
 
 func TestGetConfig(t *testing.T) {

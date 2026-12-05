@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
@@ -634,6 +635,15 @@ func preparePlanNeedsRebuild(schemaChanged, modeMismatch, protocolMismatch bool)
 	return schemaChanged || modeMismatch || protocolMismatch
 }
 
+func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerContext, prepared *PrepareStmt, fn func() error) error {
+	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
+		previousDB := compilerCtx.GetDatabase()
+		compilerCtx.SetDatabase(prepared.defaultDatabase)
+		defer compilerCtx.SetDatabase(previousDB)
+		return fn()
+	})
+}
+
 func rebuildPreparePlan(
 	execCtx *ExecCtx,
 	executionSes FeSession,
@@ -657,11 +667,8 @@ func rebuildPreparePlan(
 		Stmt: innerStmt,
 	}
 	var newPlan *plan2.Plan
-	err = execCtx.withRootSQL(prepareStmt.Sql, func() (err error) {
-		compilerCtx := executionSes.GetTxnCompileCtx()
-		currentDatabase := compilerCtx.GetDatabase()
-		compilerCtx.SetDatabase(prepareStmt.defaultDatabase)
-		defer compilerCtx.SetDatabase(currentDatabase)
+	compilerCtx := executionSes.GetTxnCompileCtx()
+	err = withPreparedPlanningContext(execCtx, compilerCtx, prepareStmt, func() (err error) {
 		newPlan, err = buildFn(execCtx.reqCtx, executionSes, compilerCtx, originPrepareStmt)
 		return err
 	})
@@ -757,13 +764,20 @@ func initExecuteStmtParamWithResolverInSession(
 	if mustRebindPublishedView && !allowPublishedViewRebind {
 		return nil, nil, nil, "", false, moerr.NewNotSupported(reqCtx, "published view prepared statement outside client EXECUTE")
 	}
-	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner); err != nil {
+	var mode string
+	if scope := activeProcedureScope(executionSes); scope != nil {
+		mode = scope.sqlMode
+	} else {
+		mode = sqlModeValue(owner.GetSessionSysVar("sql_mode"))
+	}
+	sqlMode := mysql.SessionSQLModeForParser(mode)
+	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
 	execCtx.prepareStmt = prepareStmt
 	originSQL := prepareStmt.Sql
 	preparePlan := prepareStmt.PreparePlan.GetDcl().GetPrepare()
-	currentNativeMode := owner.sqlModeHasMatrixOneNative()
+	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(sqlMode)
 	currentOptimizerHintsValue, err := owner.GetSessionSysVar("optimizer_hints")
 	if err != nil {
 		return nil, nil, nil, "", false, err
@@ -1357,8 +1371,7 @@ func createCompile(
 	} else {
 		forcePrepare := execCtx.input.isPreparedExpr()
 		retCompile.SetBuildPlanFunc(func(ctx context.Context) (*plan2.Plan, error) {
-			return buildPlanForCompileRetry(
-				ctx, ses, ses.GetTxnCompileCtx(), stmt, forcePrepare)
+			return buildCurrentPlanForCompileRetry(ctx, ses, stmt, forcePrepare)
 		})
 	}
 
@@ -1379,6 +1392,24 @@ func compileOutputCallback(stmt tree.Statement, fill func(*batch.Batch, *perfcou
 	default:
 		return fill
 	}
+}
+
+func buildCurrentPlanForCompileRetry(ctx context.Context, ses FeSession, stmt tree.Statement, forcePrepare bool) (*plan2.Plan, error) {
+	compilerCtx := ses.GetTxnCompileCtx()
+	compilerCtx.mu.Lock()
+	execCtx := compilerCtx.execCtx
+	compilerCtx.mu.Unlock()
+	if execCtx != nil {
+		if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok && cw.hasPreparedSchedulingSQLMode && execCtx.prepareStmt != nil {
+			var retryPlan *plan2.Plan
+			err := withPreparedPlanningContext(execCtx, compilerCtx, execCtx.prepareStmt, func() (err error) {
+				retryPlan, err = buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare)
+				return err
+			})
+			return retryPlan, err
+		}
+	}
+	return buildPlanForCompileRetry(ctx, ses, compilerCtx, stmt, forcePrepare)
 }
 
 func buildPlanForCompileRetry(

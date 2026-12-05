@@ -55,6 +55,22 @@ func makeIvfHelperFnExpr(name string, typ Type, args ...*Expr) *Expr {
 	}
 }
 
+func TestIvfInputPaginationBoundary(t *testing.T) {
+	limit := MakePlan2Uint64ConstExprWithType(2)
+	scan := &Node{NodeType: planpb.Node_TABLE_SCAN}
+	probe := &Node{NodeType: planpb.Node_TABLE_SCAN, Limit: limit}
+	join := &Node{NodeType: planpb.Node_JOIN, Children: []int32{0, 1}}
+	proj := &Node{NodeType: planpb.Node_PROJECT, Children: []int32{2}}
+	builder := &QueryBuilder{qry: &planpb.Query{Nodes: []*Node{scan, probe, join, proj}}}
+	ctx := &vectorSortContext{scanNode: scan, sortNode: &Node{Children: []int32{3}, Limit: limit}}
+	require.False(t, builder.ivfInputIsPaged(ctx), "the probe and outer sort do not page the indexed input")
+	for _, input := range []*Node{scan, join, proj} {
+		input.Offset = limit
+		require.True(t, builder.ivfInputIsPaged(ctx))
+		input.Offset = nil
+	}
+}
+
 func TestIvfIncludeHelperColumnCollection(t *testing.T) {
 	_, _, scanNode, _, _ := newIvfIncludeModeTestBuilder(t)
 	scanTag := scanNode.BindingTags[0]
@@ -65,15 +81,18 @@ func TestIvfIncludeHelperColumnCollection(t *testing.T) {
 		ProjectList: []*Expr{
 			makeIvfHelperColExpr(scanTag, 2, scanNode.TableDef),
 			makeIvfHelperColExpr(scanTag, 3, scanNode.TableDef),
+			makeIvfHelperFnExpr("l2_distance", Type{Id: int32(types.T_float64)},
+				makeIvfHelperColExpr(scanTag, 1, scanNode.TableDef), makePlan2StringConstExprWithType("[0,0,0]")),
 		},
 	}
 	projNode := &Node{
 		ProjectList: []*Expr{
 			makeIvfHelperColExpr(childTag, 0, scanNode.TableDef),
 			makeIvfHelperColExpr(childTag, 1, scanNode.TableDef),
+			makeIvfHelperColExpr(childTag, 2, scanNode.TableDef),
 		},
 	}
-	orderExpr := makeIvfHelperColExpr(childTag, 1, scanNode.TableDef)
+	orderExpr := makeIvfHelperColExpr(childTag, 2, scanNode.TableDef)
 	scanNode.FilterList = []*Expr{
 		makeIvfHelperFnExpr(
 			"=",
@@ -100,21 +119,28 @@ func TestIvfIncludeHelperColumnCollection(t *testing.T) {
 	}
 
 	childMap := buildIvfChildProjectionMap(childNode)
-	require.Len(t, childMap, 2)
+	require.Len(t, childMap, 3)
 	require.NotSame(t, childNode.ProjectList[0], childMap[[2]int32{childTag, 0}])
 	require.Nil(t, buildIvfChildProjectionMap(nil))
 
-	required := collectRequiredColumns(projNode, childNode, scanNode, orderExpr, 1)
+	projected, required := collectIvfColumns(projNode, childNode, scanNode, orderExpr, 1)
 	assert.Contains(t, required, "title")
 	assert.Contains(t, required, "category")
 	assert.Contains(t, required, "note")
 	assert.NotContains(t, required, "embedding")
 
-	projected := collectProjectedColumns(projNode, childNode, scanNode, 1)
 	assert.Equal(t, map[string]struct{}{
 		"title":    {},
 		"category": {},
 	}, projected)
+
+	// A different projected distance slot still consumes the base vector.
+	childNode.ProjectList = append(childNode.ProjectList, makeIvfHelperFnExpr("l2_distance", Type{Id: int32(types.T_float64)},
+		makeIvfHelperColExpr(scanTag, 1, scanNode.TableDef), makePlan2StringConstExprWithType("[1,1,1]")))
+	projNode.ProjectList = append(projNode.ProjectList, makeIvfHelperColExpr(childTag, 3, scanNode.TableDef))
+	projected, required = collectIvfColumns(projNode, childNode, scanNode, orderExpr, 1)
+	assert.Contains(t, projected, "embedding")
+	assert.Contains(t, required, "embedding")
 }
 
 func TestRemoveIvfCandidateImpliedNotNullFilterIsNarrow(t *testing.T) {
