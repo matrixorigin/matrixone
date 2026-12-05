@@ -42,9 +42,14 @@ type MergeNotifierOnCatalog interface {
 	// OnCreateTableCommit is called when a table is created and committed.
 	// The table is not visible to users until it is committed.
 	OnCreateTableCommit(table MergeTable)
-	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required
-	// CreateNonAppendObject is just used for trigger merge task, it is not a big deal if the object is rollbacked
+	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required.
+	// Implementations must not block on scheduler capacity: calls may hold catalog
+	// locks. Object operations may be coalesced by table, but their count must be
+	// preserved. CreateNonAppendObject only triggers merge work; rollback is fine.
 	OnCreateNonAppendObject(table MergeTable)
+	// OnCreateTableRollback reports terminal rollback of an uncommitted table
+	// creation. Implementations must not block on scheduler capacity.
+	OnCreateTableRollback(table MergeTable)
 }
 
 type CatalogEventSource interface {
@@ -77,6 +82,9 @@ type MergeTable interface {
 	GetNameDesc() string
 	ID() uint64
 	HasDropCommitted() bool
+	// IsCreateRolledBack reports terminal rollback of an uncommitted creation.
+	// Unlike HasDropCommitted, it needs no committed delete node.
+	IsCreateRolledBack() bool
 
 	IsSpecialBigTable() bool // upgrade: old objects in big table is not merged by default
 	IsFromPublication() bool // check if table is created by publication, should skip merge
@@ -157,6 +165,10 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+func (t TNMergeTable) IsCreateRolledBack() bool {
+	return t.TableEntry.createRolledBack.Load()
 }
 
 func (t TNMergeTable) IsSpecialBigTable() bool {
