@@ -46,6 +46,27 @@ var ErrPublishedViewPublicOnly error = moerr.NewInternalErrorNoCtx("relation is 
 type PublishedViewBindingAccess struct {
 	Named   func(string) bool
 	Resolve func(context.Context, string) (*ObjectRef, *TableDef, PublishedViewBindingAccess, bool, error)
+	// Mutually exclusive with the private resolver. Checks the ordinary
+	// binder's resolved occurrences while the entry callback is active.
+	CheckPublicDependency func(context.Context, PublishedViewBoundRelation) error
+	// Checks ordinary occurrences elsewhere in the statement for this alias
+	// on the same authorization snapshot. Called after binding, if needed.
+	CheckPublicSiblings func([]PublishedViewBoundRelation) error
+}
+
+// PublishedViewBoundRelation holds facts from the ordinary resolver, not a
+// permission grant. These facts are statement-local and never enter the plan.
+type PublishedViewBoundRelation struct {
+	Schema, Name string
+	Meta         *SubscriptionMeta
+	Snapshot     *Snapshot
+	Ref          *ObjectRef
+	Def          *TableDef
+	Local        bool // positively identified by ordinary relation resolution
+}
+
+type publishedViewRelationResolver interface {
+	ResolvePublishedViewRelation(string, string, *Snapshot) (*ObjectRef, *TableDef, bool, error)
 }
 
 // PublishedViewBindingRequirement records D facts at one occurrence, not a
@@ -72,8 +93,33 @@ type PublishedViewBindingPlan struct {
 }
 
 type publishedViewBuild struct {
-	entry        PublishedViewBindingEntry
-	requirements []PublishedViewBindingRequirement
+	entry                 PublishedViewBindingEntry
+	requirements          []PublishedViewBindingRequirement
+	checkPublicDependency func(context.Context, PublishedViewBoundRelation) error
+	ordinary              map[string][]PublishedViewBoundRelation
+	expansions            map[string]func([]PublishedViewBoundRelation) error
+}
+
+func (b *publishedViewBuild) recordOrdinary(rel PublishedViewBoundRelation) {
+	if b == nil || b.checkPublicDependency != nil {
+		return
+	}
+	if b.ordinary == nil {
+		b.ordinary = make(map[string][]PublishedViewBoundRelation)
+	}
+	b.ordinary[rel.Schema] = append(b.ordinary[rel.Schema], rel)
+}
+
+func (b *publishedViewBuild) checkSiblings() error {
+	// A table can bind before or after the root that detects the expansion.
+	for alias, check := range b.expansions {
+		if siblings := b.ordinary[alias]; len(siblings) != 0 {
+			if err := check(siblings); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // A private lookup is irreversible for this root, not for its siblings.
@@ -101,6 +147,9 @@ func BuildPublishedViewSelect(ctx CompilerContext, stmt *tree.Select, prepare bo
 		return nil, err
 	}
 	if err = ctx.GetContext().Err(); err != nil {
+		return nil, err
+	}
+	if err = state.checkSiblings(); err != nil {
 		return nil, err
 	}
 	if len(state.requirements) == 0 {
@@ -154,11 +203,29 @@ func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subs
 	root := &publishedViewRoot{}
 	var candidate *QueryBuilder
 	var views []string
+	var publicBinding bool
 	entryErr := builder.publishedViews.entry(schema, name, meta, ref, def, func(mapping PublishedViewBindingMapping, access PublishedViewBindingAccess) error {
-		if handled || access.Resolve == nil || access.Named == nil {
+		if handled {
 			return publishedViewBindingUnsupported(builder.GetContext())
 		}
 		handled = true
+		if access.CheckPublicDependency != nil {
+			if access.Resolve != nil || access.Named != nil || access.CheckPublicSiblings == nil || builder.publishedViews.checkPublicDependency != nil {
+				return publishedViewBindingUnsupported(builder.GetContext())
+			}
+			publicBinding = true
+			if builder.publishedViews.expansions == nil {
+				builder.publishedViews.expansions = make(map[string]func([]PublishedViewBoundRelation) error)
+			}
+			builder.publishedViews.expansions[schema] = access.CheckPublicSiblings
+			builder.publishedViews.checkPublicDependency = access.CheckPublicDependency
+			defer func() { builder.publishedViews.checkPublicDependency = nil }()
+			node, err = builder.bindView(ctx, def, nil, ref, schema, name)
+			return err
+		}
+		if access.Resolve == nil || access.Named == nil {
+			return publishedViewBindingUnsupported(builder.GetContext())
+		}
 		var definitionErr error
 		candidate, node, views, definitionErr = builder.draftPublishedView(ctx, schema, name, ref, def, mapping, access, root)
 		if root.requestedPrivate || root.failedSourceCheck {
@@ -174,6 +241,9 @@ func (builder *QueryBuilder) bindPublishedViewEntry(ctx *BindContext, meta *Subs
 	}
 	if entryErr != nil {
 		return 0, true, entryErr
+	}
+	if publicBinding {
+		return node, true, err
 	}
 	if !root.requestedPrivate {
 		return 0, false, nil

@@ -168,7 +168,7 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 	}
 	var expanded bool
 	bound, err := plan.BuildPublishedViewSelect(tcc, stmt, prepare, func(alias, name string, meta *pb.SubscriptionMeta, ref *pb.ObjectRef, def *pb.TableDef, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) error {
-		if defines.IsTempTableName(strings.ToLower(name)) || meta.Tables == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || !pubsub.InSubMetaTables(meta, name) {
+		if meta.Tables == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || !pubsub.InSubMetaTables(meta, name) {
 			return nil
 		}
 		source, err := tcc.capturePublishedViewSource(ctx, alias, name, ref, def)
@@ -176,7 +176,7 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 			return err
 		}
 		m := source.mapping
-		if meta.SubName != m.alias || meta.Name != m.publication || uint32(meta.AccountId) != m.publisher || meta.DbName != m.database || meta.Tables != m.tables {
+		if !m.matchesSubscription(meta) {
 			return publishedViewDenied(ctx)
 		}
 		// A verified branch database retains legacy, allowlisted resolution.
@@ -184,16 +184,51 @@ func (tcc *TxnCompilerContext) buildPublishedViewSelect(stmt *tree.Select, prepa
 		if m.databaseKind == catalog.SystemDBTypeDataBranch {
 			return nil
 		}
-		return withPublishedViewAuthorization(ctx, ses, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
-			expanded = expanded || auth.expanded
-			mapping := plan.PublishedViewBindingMapping{Subscriber: m.subscriber, AliasID: m.aliasID, Publication: m.publication}
-			return bind(mapping, publishedViewBindingAccess(auth, root))
-		})
+		usedExpansion, err := bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
+			return withPublishedViewAuthorization(ctx, ses, source, use)
+		}, bind)
+		expanded = expanded || usedExpansion
+		return err
 	})
 	return bound, expanded, err
 }
 
+func bindPublishedViewOnAuthorization(ctx context.Context, authorize func(func(*publishedViewAuth, *publishedViewAuthEdge) error) error, bind func(plan.PublishedViewBindingMapping, plan.PublishedViewBindingAccess) error) (bool, error) {
+	var expanded bool
+	err := authorize(func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
+		if root == nil { // ordinary binding after checking the unchanged manifest
+			return nil
+		}
+		m := auth.source.mapping
+		mapping := plan.PublishedViewBindingMapping{Subscriber: m.subscriber, AliasID: m.aliasID, Publication: m.publication}
+		access := publishedViewBindingAccess(auth, root)
+		expanded = auth.expanded
+		if expanded {
+			// Reenter the fixed statement snapshot for the sibling batch;
+			// do not keep the first reader or its grants past this callback.
+			access.CheckPublicSiblings = func(relations []plan.PublishedViewBoundRelation) error {
+				return authorize(func(current *publishedViewAuth, _ *publishedViewAuthEdge) error {
+					if !current.expanded {
+						return publishedViewDenied(ctx)
+					}
+					for _, relation := range relations {
+						if err := current.checkPublicDependency(ctx, relation); err != nil {
+							return err
+						}
+					}
+					return nil
+				})
+			}
+		}
+		return bind(mapping, access)
+	})
+	return expanded, err
+}
+
 func publishedViewBindingAccess(auth *publishedViewAuth, edge *publishedViewAuthEdge) plan.PublishedViewBindingAccess {
+	if auth.expanded {
+		return plan.PublishedViewBindingAccess{CheckPublicDependency: auth.checkPublicDependency}
+	}
 	return plan.PublishedViewBindingAccess{
 		Named: auth.named,
 		Resolve: func(ctx context.Context, name string) (*pb.ObjectRef, *pb.TableDef, plan.PublishedViewBindingAccess, bool, error) {

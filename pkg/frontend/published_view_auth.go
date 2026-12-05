@@ -60,8 +60,8 @@ type publishedViewSource struct {
 	statement *ExecCtx
 	txn       TxnOperator
 	dataTS    timestamp.Timestamp
-	dataExec  BackgroundExec // borrowed reader on D for the expansion check
 	db        engine.Database
+	dataExec  BackgroundExec // borrowed from the statement on D; only for another bound subscription
 }
 
 func publishedViewDenied(ctx context.Context) error {
@@ -80,6 +80,10 @@ func publishedViewRelationName(name string) bool {
 }
 
 func publishedViewDefinition(ctx context.Context, m publishedViewMapping, name string, def *plan.TableDef) (publishedViewObject, error) {
+	return publishedViewObjectFromDefinition(ctx, m, name, def, false)
+}
+
+func publishedViewObjectFromDefinition(ctx context.Context, m publishedViewMapping, name string, def *plan.TableDef, publicDependency bool) (publishedViewObject, error) {
 	if !publishedViewRelationName(name) || def == nil || def.Name != name || def.DbName != m.database || def.DbId != m.dbID ||
 		def.TblId == 0 || def.LogicalId == 0 || def.Hidden || def.IsTemporary || def.IsDynamic || def.TblFunc != nil {
 		return publishedViewObject{}, publishedViewDenied(ctx)
@@ -89,6 +93,11 @@ func publishedViewDefinition(ctx context.Context, m publishedViewMapping, name s
 	case catalog.SystemViewRel:
 		o.definition = def.GetViewSql().GetView()
 		if o.definition == "" {
+			return publishedViewObject{}, publishedViewDenied(ctx)
+		}
+	case catalog.SystemSequenceRel:
+		// An ordinary scan can bind a sequence, but private resolution cannot.
+		if !publicDependency || def.ViewSql != nil {
 			return publishedViewObject{}, publishedViewDenied(ctx)
 		}
 	case catalog.SystemOrdinaryRel, catalog.SystemExternalRel:
@@ -126,7 +135,7 @@ func readPublishedViewMapping(ctx context.Context, ses *Session, bh BackgroundEx
 		return publishedViewMapping{}, err
 	}
 	publisher := uint32(meta.AccountId)
-	if meta.AccountId != sub.PubAccountId || publisher == subscriber || !publishedViewDatabaseName(meta.DbName) || meta.Name == "" || meta.AccountName == "" || strings.EqualFold(meta.Tables, pubsub.TableAll) || meta.Tables == "" {
+	if meta.AccountId != sub.PubAccountId || publisher == subscriber || !publishedViewDatabaseName(meta.DbName) || meta.Name == "" || meta.AccountName == "" || meta.Tables == "" {
 		return publishedViewMapping{}, publishedViewDenied(ctx)
 	}
 	aliasID, aliasKind, err := readPublishedViewDatabase(ctx, bh, subscriber, alias)
@@ -223,11 +232,14 @@ func capturePublishedViewOnDataSnapshot(ctx context.Context, ses *Session, state
 	if err != nil {
 		return nil, err
 	}
+	if mapping.tables == pubsub.TableAll {
+		return nil, publishedViewDenied(ctx)
+	}
 	root, err := publishedViewDefinition(ctx, mapping, name, def)
 	if err != nil {
 		return nil, err
 	}
-	if defines.IsTempTableName(strings.ToLower(name)) || ref.SchemaName != root.database || uint64(ref.Obj) != root.tableID || uint32(ref.PubInfo.TenantId) != root.account {
+	if ref.SchemaName != root.database || uint64(ref.Obj) != root.tableID || uint32(ref.PubInfo.TenantId) != root.account {
 		return nil, publishedViewDenied(ctx)
 	}
 	pubCtx := defines.AttachAccountId(ctx, mapping.publisher)
@@ -238,7 +250,7 @@ func capturePublishedViewOnDataSnapshot(ctx context.Context, ses *Session, state
 	if db == nil || db.IsSubscription(pubCtx) || db.GetDatabaseId(pubCtx) != strconv.FormatUint(mapping.dbID, 10) || !ts.Equal(txn.SnapshotTS()) {
 		return nil, publishedViewDenied(ctx)
 	}
-	return &publishedViewSource{mapping: mapping, root: root, statement: statement, txn: txn, dataTS: ts, dataExec: bh, db: db}, nil
+	return &publishedViewSource{mapping: mapping, root: root, statement: statement, txn: txn, dataTS: ts, db: db, dataExec: bh}, nil
 }
 
 // A view edge belongs to this evaluator, at this occurrence only. The role is
@@ -345,7 +357,9 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if !a.named(source.root.name) {
 		return nil, publishedViewDenied(ctx)
 	}
-	if currentTables != m.tables {
+	if currentTables == pubsub.TableAll {
+		a.expanded = true
+	} else if currentTables != m.tables {
 		members := make(map[string]struct{})
 		for name := range strings.SplitSeq(currentTables, pubsub.Sep) {
 			members[name] = struct{}{}
@@ -372,97 +386,99 @@ func (a *publishedViewAuth) checkRoot(ctx context.Context, ses *Session) (*publi
 	if err := a.requireSubscriberView(ctx, source.root.name); err != nil {
 		return nil, err
 	}
+	if !a.expanded && defines.IsTempTableName(strings.ToLower(source.root.name)) {
+		// With an unchanged manifest, preserve ordinary binding on D for
+		// prefix-named views. They never enter the private binding draft.
+		return nil, nil
+	}
 	root, err := a.matchObject(ctx, nil, source.root)
 	if err != nil {
 		return nil, err
 	}
-	if a.expanded {
-		if err := a.checkRetainedMembers(ctx); err != nil {
-			return nil, err
-		}
+	if !a.expanded {
+		a.pending = append(a.pending, root)
 	}
-	a.pending = append(a.pending, root)
 	return root, nil
 }
 
-// Ordinary binding can take over before the protected draft reaches any
-// leaves (e.g. for an aggregate). Prove all old names on both snapshots in
-// two catalog queries; neither snapshot resolves A-only publication members.
-func (a *publishedViewAuth) checkRetainedMembers(ctx context.Context) error {
+// Check only the relation bound by the ordinary resolver on D. The root's
+// expansion proves retention for its own members, not for another subscription.
+func (a *publishedViewAuth) checkPublicDependency(ctx context.Context, relation plan2.PublishedViewBoundRelation) error {
+	schema, name, meta, snapshot, ref, def := relation.Schema, relation.Name, relation.Meta, relation.Snapshot, relation.Ref, relation.Def
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m := a.source.mapping
-	ctx = defines.AttachAccountId(ctx, m.publisher)
-	names := make([]string, 0, len(a.namedTables))
-	for name := range a.namedTables {
-		names = append(names, sqlquote.String(name))
+	if relation.Local && schema != m.alias && meta == nil && ref != nil && ref.PubInfo == nil && ref.SubscriptionName == "" {
+		// An independent local relation retains ordinary subscriber authorization.
+		return nil
 	}
-	slices.Sort(names)
-	sql := fmt.Sprintf("select rel_id, rel_logical_id, rel_version, relkind, relname, coalesce(viewdef, ''), coalesce(relpersistence, '') from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d and reldatabase = %s and relname in (%s)",
-		m.publisher, m.dbID, sqlquote.String(m.database), strings.Join(names, ","))
-	d, err := a.readMemberIdentities(ctx, a.source.dataExec, sql)
-	if err != nil {
-		return err
+	// The ordinary resolver and scan only switch transactions for hints older
+	// than D. Equal or later hints still read D, but only accept a hint that
+	// does not name another subscriber account.
+	if snapshot != nil && (!plan2.IsSnapshotValid(snapshot) || snapshot.TS.Less(a.source.dataTS) ||
+		snapshot.Tenant != nil && snapshot.Tenant.TenantID != m.subscriber) {
+		return publishedViewDenied(ctx)
 	}
-	current, err := a.readMemberIdentities(ctx, a.bh, sql)
-	if err != nil {
-		return err
+	if a.bh == nil || ref == nil || ref.PubInfo == nil || ref.Snapshot != nil ||
+		meta == nil || meta.SubName != schema || ref.SubscriptionName != schema ||
+		ref.SchemaName != meta.DbName || ref.ObjName != name || ref.PubInfo.TenantId != meta.AccountId {
+		return publishedViewDenied(ctx)
 	}
-	for name, identity := range d {
-		if current[name] != identity {
+	if schema == m.alias {
+		if !m.matchesSubscription(meta) || !a.named(name) {
 			return publishedViewDenied(ctx)
 		}
-	}
-	return nil
-}
-
-type publishedViewMemberIdentity struct {
-	ids        [3]uint64 // physical ID, logical ID, version
-	kind, view string
-}
-
-func (a *publishedViewAuth) readMemberIdentities(ctx context.Context, bh BackgroundExec, sql string) (map[string]publishedViewMemberIdentity, error) {
-	rows, err := publishedViewQuery(ctx, bh, sql)
-	if err != nil {
-		return nil, err
-	}
-	members := make(map[string]publishedViewMemberIdentity, len(a.namedTables))
-	for _, row := range rows {
-		for i := uint64(0); i < row.GetRowCount(); i++ {
-			name, err := row.GetString(ctx, i, 4)
-			if err != nil {
-				return nil, err
-			}
-			if _, duplicate := members[name]; !a.named(name) || duplicate {
-				return nil, publishedViewDenied(ctx)
-			}
-			var identity publishedViewMemberIdentity
-			for col := range identity.ids {
-				identity.ids[col], err = row.GetUint64(ctx, i, uint64(col))
-				if err != nil {
-					return nil, err
-				}
-			}
-			identity.kind, err = row.GetString(ctx, i, 3)
-			if err != nil {
-				return nil, err
-			}
-			identity.view, err = row.GetString(ctx, i, 5)
-			if err != nil {
-				return nil, err
-			}
-			persistence, err := row.GetString(ctx, i, 6)
-			if err != nil {
-				return nil, err
-			}
-			if identity.ids[0] == 0 || identity.ids[1] == 0 || (persistence != "" && persistence != catalog.SystemPersistRel) {
-				return nil, publishedViewDenied(ctx)
-			}
-			members[name] = identity
+	} else {
+		var err error
+		m, err = a.checkPublicSubscription(ctx, meta, name)
+		if err != nil {
+			return err
 		}
 	}
-	if len(members) != len(a.namedTables) {
-		return nil, publishedViewDenied(ctx)
+	object, err := publishedViewObjectFromDefinition(ctx, m, name, def, true)
+	if err != nil {
+		return err
 	}
-	return members, nil
+	if uint64(ref.Obj) != object.tableID {
+		return publishedViewDenied(ctx)
+	}
+	// A prefix alone is not temporary identity. The bound definition rejects
+	// session aliases and new temporary kinds; check legacy rows in the same A
+	// lookup when the name could be a legacy physical name.
+	_, err = matchPublishedViewCatalogObject(defines.AttachAccountId(ctx, m.publisher), a.bh, object, defines.IsTempTableName(strings.ToLower(name)))
+	return err
+}
+
+// Check the independent mapping's identity and just this member on both
+// snapshots. No publisher role is used; subscriber SELECT is still checked
+// by ordinary plan authorization using this relation's subscription alias.
+func (a *publishedViewAuth) checkPublicSubscription(ctx context.Context, meta *plan.SubscriptionMeta, name string) (publishedViewMapping, error) {
+	if a.source.dataExec == nil || !pubsub.InSubMetaTables(meta, name) {
+		return publishedViewMapping{}, publishedViewDenied(ctx)
+	}
+	data, err := readPublishedViewMapping(ctx, a.subscriber, a.source.dataExec, meta.SubName)
+	if err != nil {
+		return publishedViewMapping{}, err
+	}
+	if !data.matchesSubscription(meta) {
+		return publishedViewMapping{}, publishedViewDenied(ctx)
+	}
+	current, err := readPublishedViewMapping(ctx, a.subscriber, a.bh, meta.SubName)
+	if err != nil {
+		return publishedViewMapping{}, err
+	}
+	currentMeta := plan.SubscriptionMeta{Tables: current.tables}
+	current.tables = data.tables
+	if current != data || !pubsub.InSubMetaTables(&currentMeta, name) {
+		return publishedViewMapping{}, publishedViewDenied(ctx)
+	}
+	return data, nil
+}
+
+func (m publishedViewMapping) matchesSubscription(meta *plan.SubscriptionMeta) bool {
+	return meta != nil && meta.SubName == m.alias && meta.Name == m.publication &&
+		uint32(meta.AccountId) == m.publisher && meta.DbName == m.database && meta.Tables == m.tables
 }
 
 func (a *publishedViewAuth) requireSubscriberView(ctx context.Context, name string) error {
@@ -516,7 +532,7 @@ func (a *publishedViewAuth) matchObject(ctx context.Context, parent *publishedVi
 	if parent != nil && (parent.auth != a || parent.object.kind != catalog.SystemViewRel) {
 		return nil, publishedViewDenied(ctx)
 	}
-	owner, err := matchPublishedViewCatalogObject(ctx, a.bh, object)
+	owner, err := matchPublishedViewCatalogObject(ctx, a.bh, object, defines.IsTempTableName(strings.ToLower(object.name)))
 	if err != nil {
 		return nil, err
 	}
@@ -561,9 +577,14 @@ func (a *publishedViewAuth) authorizeSourceEdge(ctx context.Context, edge *publi
 	return nil
 }
 
-func matchPublishedViewCatalogObject(ctx context.Context, bh BackgroundExec, object publishedViewObject) (int64, error) {
-	row, err := publishedViewSingleRow(ctx, bh, fmt.Sprintf("select rel_id, rel_logical_id, rel_version, relkind, relname, coalesce(viewdef, ''), coalesce(relpersistence, ''), owner from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d and reldatabase = %s and relname = %s",
-		object.account, object.dbID, sqlquote.String(object.database), sqlquote.String(object.name)))
+func matchPublishedViewCatalogObject(ctx context.Context, bh BackgroundExec, object publishedViewObject, checkLegacyTemporary bool) (int64, error) {
+	columns := "rel_id, rel_logical_id, rel_version, relkind, relname, coalesce(viewdef, ''), coalesce(relpersistence, ''), owner"
+	if checkLegacyTemporary {
+		// Select rather than filter, so a temporary row cannot mask duplicates.
+		columns += ", " + catalog.NonTemporaryTableSQLPredicate("")
+	}
+	row, err := publishedViewSingleRow(ctx, bh, fmt.Sprintf("select %s from mo_catalog.mo_tables where account_id = %d and reldatabase_id = %d and reldatabase = %s and relname = %s",
+		columns, object.account, object.dbID, sqlquote.String(object.database), sqlquote.String(object.name)))
 	if err != nil {
 		return 0, err
 	}
@@ -590,10 +611,19 @@ func matchPublishedViewCatalogObject(ctx context.Context, bh BackgroundExec, obj
 		return 0, err
 	}
 	// GenCreateTableTuple writes the empty string for ordinary durable rows.
-	// Kind, physical temporary names and the bound definition are checked
-	// independently; the empty persistence field is not proof by itself.
+	// Kind and temporary identity are checked independently; the empty
+	// persistence field is not proof by itself.
 	if persistence != "" && persistence != catalog.SystemPersistRel {
 		return 0, publishedViewDenied(ctx)
+	}
+	if checkLegacyTemporary {
+		nonTemporary, err := row.GetUint64(ctx, 0, 8)
+		if err != nil {
+			return 0, err
+		}
+		if nonTemporary != 1 {
+			return 0, publishedViewDenied(ctx)
+		}
 	}
 	if object.kind != catalog.SystemViewRel {
 		return 0, nil
@@ -705,11 +735,6 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		return nil, nil, nil, false, err
 	}
 	named := a.named(name)
-	if a.expanded && !named {
-		// Do not promote pending edges, open private relations or request a
-		// public fallback for an unlisted dependency under this exception.
-		return nil, nil, nil, false, publishedViewDenied(ctx)
-	}
 	tempLikeName := defines.IsTempTableName(strings.ToLower(name))
 	if tempLikeName && (!named || a.private) {
 		return nil, nil, nil, false, publishedViewDenied(ctx)
@@ -747,7 +772,7 @@ func (a *publishedViewAuth) resolveDependency(ctx context.Context, parent *publi
 		if !named || a.private {
 			return nil, nil, nil, false, publishedViewDenied(ctx)
 		}
-		if _, err := matchPublishedViewCatalogObject(pubCtx, a.bh, object); err != nil {
+		if _, err := matchPublishedViewCatalogObject(pubCtx, a.bh, object, false); err != nil {
 			return nil, nil, nil, false, err
 		}
 		return nil, nil, nil, true, plan2.ErrPublishedViewPublicOnly

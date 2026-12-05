@@ -382,6 +382,12 @@ func (tcc *TxnCompilerContext) getRelation(
 	sub *plan.SubscriptionMeta,
 	snapshot *plan2.Snapshot,
 ) (context.Context, engine.Relation, error) {
+	return tcc.getRelationWithLocalBinding(dbName, tableName, sub, snapshot, nil)
+}
+
+func (tcc *TxnCompilerContext) getRelationWithLocalBinding(
+	dbName, tableName string, sub *plan.SubscriptionMeta, snapshot *plan2.Snapshot, local *bool,
+) (context.Context, engine.Relation, error) {
 	dbName, _, err := tcc.ensureDatabaseIsNotEmpty(dbName, false, snapshot)
 	if err != nil {
 		return nil, nil, err
@@ -460,6 +466,9 @@ func (tcc *TxnCompilerContext) getRelation(
 	}
 	v2.OpenTableDurationHistogram.Observe(time.Since(start).Seconds())
 
+	if local != nil {
+		*local = sub == nil && !db.IsSubscription(tempCtx)
+	}
 	return tempCtx, table, nil
 }
 
@@ -540,6 +549,18 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 }
 
 func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveTable(dbName, tableName, snapshot, nil)
+}
+
+// ResolvePublishedViewRelation uses ordinary resolution and reports whether the
+// relation came from a non-subscription database in the effective binder context.
+func (tcc *TxnCompilerContext) ResolvePublishedViewRelation(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, bool, error) {
+	var local bool
+	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local)
+	return ref, def, local, err
+}
+
+func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
 		end := time.Since(start).Seconds()
@@ -574,7 +595,7 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 		tableName = realName
 	}
 
-	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot)
+	ctx, table, err := tcc.getRelationWithLocalBinding(dbName, tableName, sub, snapshot, local)
 	if err != nil {
 		return nil, nil, err
 	}

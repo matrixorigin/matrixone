@@ -143,11 +143,11 @@ func pvDefinition(name, definition string, physical, logical uint64) *plan.Table
 type pvAuthCatalog struct {
 	t                                           *testing.T
 	tenant                                      *TenantInfo
-	tables, databaseKind                        string
-	root, nested, leaf                          *plan.TableDef
+	tables, databaseKind, alias, publication    string
+	root, nested, leaf, sibling                 *plan.TableDef
 	aliasID, dbID, publicationDBID              uint64
 	allowEntry, allowSource, missingOwner, rule bool
-	noLeaf, duplicateLeaf                       bool
+	noLeaf, duplicateLeaf, legacyTemporaryLeaf  bool
 	pubStatus, allowedSubscribers               string
 	wantedTableRole                             int64
 	subscriberViewChecks                        int
@@ -155,7 +155,7 @@ type pvAuthCatalog struct {
 }
 
 func pvNewAuthCatalog(t *testing.T) *pvAuthCatalog {
-	return &pvAuthCatalog{t: t, tenant: &TenantInfo{Tenant: "subscriber", User: "reader", TenantID: pvSubscriber, UserID: 101, DefaultRoleID: 7}, tables: "v", root: pvDefinition("v", pvRoot, 71, 171), nested: pvDefinition("n", pvInvoker, 72, 172), leaf: pvDefinition("t", "", 73, 173), aliasID: 44, dbID: 45, publicationDBID: 45, allowEntry: true, allowSource: true, pubStatus: "open", allowedSubscribers: "subscriber", wantedTableRole: 8}
+	return &pvAuthCatalog{t: t, tenant: &TenantInfo{Tenant: "subscriber", User: "reader", TenantID: pvSubscriber, UserID: 101, DefaultRoleID: 7}, tables: "v", alias: "sub", publication: "p", root: pvDefinition("v", pvRoot, 71, 171), nested: pvDefinition("n", pvInvoker, 72, 172), leaf: pvDefinition("t", "", 73, 173), aliasID: 44, dbID: 45, publicationDBID: 45, allowEntry: true, allowSource: true, pubStatus: "open", allowedSubscribers: "subscriber", wantedTableRole: 8}
 }
 
 func (c *pvAuthCatalog) query(account uint32, sql string) (*MysqlResultSet, error) {
@@ -166,20 +166,20 @@ func (c *pvAuthCatalog) query(account uint32, sql string) (*MysqlResultSet, erro
 		return pvRow(int64(1)), nil
 	case strings.HasPrefix(sql, getSubsSql):
 		require.Equal(t, uint32(0), account)
-		require.Contains(t, sql, "sub_account_id = 10 and sub_name = 'sub'")
-		return pvRow(int64(10), "subscriber", "sub", "", int64(20), "publisher", "p", c.root.DbName, "v", "", "", int64(0)), nil
+		require.Contains(t, sql, "sub_account_id = 10 and sub_name = '"+c.alias+"'")
+		return pvRow(int64(10), "subscriber", c.alias, "", int64(20), "publisher", c.publication, c.root.DbName, "v", "", "", int64(0)), nil
 	case strings.Contains(sql, "mo_catalog.mo_account"):
 		require.Equal(t, uint32(0), account)
 		require.Contains(t, sql, "account_name = 'publisher'")
 		return pvRow(int64(20), c.pubStatus), nil
 	case strings.Contains(sql, "mo_catalog.mo_pubs"):
 		require.Equal(t, uint32(0), account)
-		require.Contains(t, sql, "account_id = 20 and pub_name = 'p'")
-		return pvRow(int64(20), "publisher", "p", c.root.DbName, c.publicationDBID, c.tables, c.allowedSubscribers, "", nil, uint64(1), uint64(1), ""), nil
+		require.Contains(t, sql, "account_id = 20 and pub_name = '"+c.publication+"'")
+		return pvRow(int64(20), "publisher", c.publication, c.root.DbName, c.publicationDBID, c.tables, c.allowedSubscribers, "", nil, uint64(1), uint64(1), ""), nil
 	case strings.HasPrefix(sql, "select dat_id"):
 		if account == pvSubscriber {
-			require.Contains(t, sql, "account_id = 10 and datname = 'sub'")
-			return pvRow(c.aliasID, "sub", catalog.SystemDBTypeSubscription), nil
+			require.Contains(t, sql, "account_id = 10 and datname = '"+c.alias+"'")
+			return pvRow(c.aliasID, c.alias, catalog.SystemDBTypeSubscription), nil
 		}
 		require.Equal(t, pvPublisher, account)
 		require.Contains(t, sql, "account_id = 20 and datname = '"+c.root.DbName+"'")
@@ -199,30 +199,17 @@ func (c *pvAuthCatalog) query(account uint32, sql string) (*MysqlResultSet, erro
 	case strings.HasPrefix(sql, "select rel_id"):
 		require.Equal(t, pvPublisher, account)
 		require.Contains(t, sql, "account_id = 20 and reldatabase_id = 45 and reldatabase = 'src'")
-		if _, names, batch := strings.Cut(sql, " and relname in ("); batch {
-			rs := &MysqlResultSet{Columns: make([]Column, 7)}
-			for _, name := range strings.Split(strings.TrimSuffix(names, ")"), ",") {
-				for i, d := range []*plan.TableDef{c.root, c.nested, c.leaf} {
-					if name != "'"+d.Name+"'" || i == 2 && c.noLeaf {
-						continue
-					}
-					data := []any{d.TblId, d.LogicalId, uint64(d.Version), d.TableType, d.Name, d.GetViewSql().GetView(), ""}
-					rs.AddRow(data)
-					if i == 2 && c.duplicateLeaf {
-						rs.AddRow(data)
-					}
-				}
-			}
-			return rs, nil
-		}
-		for i, d := range []*plan.TableDef{c.root, c.nested, c.leaf} {
-			if !strings.HasSuffix(sql, "relname = '"+d.Name+"'") {
+		for i, d := range []*plan.TableDef{c.root, c.nested, c.leaf, c.sibling} {
+			if d == nil || !strings.HasSuffix(sql, "relname = '"+d.Name+"'") {
 				continue
 			}
 			if i == 2 && c.noLeaf {
 				return nil, nil
 			}
 			data := []any{d.TblId, d.LogicalId, uint64(d.Version), d.TableType, d.Name, d.GetViewSql().GetView(), "", int64(8 + i)}
+			if strings.Contains(sql, catalog.NonTemporaryTableSQLPredicate("")) {
+				data = append(data, i != 2 || !c.legacyTemporaryLeaf)
+			}
 			rs := pvRow(data...)
 			if i == 2 && c.duplicateLeaf {
 				rs.AddRow(data)
@@ -326,30 +313,53 @@ func TestPublishedViewBindingRequiresStatement(t *testing.T) {
 
 type pvBindingCompiler struct {
 	plan2.CompilerContext
-	meta    *plan.SubscriptionMeta
-	ref     *plan.ObjectRef
-	def     *plan.TableDef
-	lookups []string
-	leaf    *plan.TableDef
-	local   *plan.TableDef
+	meta, otherMeta  *plan.SubscriptionMeta
+	ref              *plan.ObjectRef
+	def              *plan.TableDef
+	lookups          []string
+	leaf             *plan.TableDef
+	nested           *plan.TableDef
+	sibling          *plan.TableDef
+	local, localView *plan.TableDef
+	missingIdentity  bool
+}
+
+func (p *pvBindingCompiler) ResolvePublishedViewRelation(db, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, bool, error) {
+	ref, def, err := p.Resolve(db, name, snapshot)
+	local := def != nil && (def == p.localView || def == p.local && !p.missingIdentity)
+	return ref, def, local, err
 }
 
 func (p *pvBindingCompiler) DatabaseExists(db string, _ *plan.Snapshot) bool {
-	return db == "sub" || p.local != nil && db == p.local.DbName
+	return db == "sub" || p.otherMeta != nil && db == p.otherMeta.SubName || p.local != nil && db == p.local.DbName || p.localView != nil && db == p.localView.DbName
 }
 func (p *pvBindingCompiler) GetSubscriptionMeta(db string, _ *plan.Snapshot) (*plan.SubscriptionMeta, error) {
 	if db == "sub" {
 		return p.meta, nil
 	}
+	if p.otherMeta != nil && db == p.otherMeta.SubName {
+		return p.otherMeta, nil
+	}
 	return nil, nil
 }
 func (p *pvBindingCompiler) Resolve(db, name string, _ *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
 	p.lookups = append(p.lookups, db+"."+name)
-	if db == "sub" && name == "v" {
+	if db == "sub" && name == p.def.Name {
 		return p.ref, p.def, nil
 	}
-	if db == "sub" && p.leaf != nil && pubsub.InSubMetaTables(p.meta, name) && name == p.leaf.Name {
-		return &plan.ObjectRef{SchemaName: "src", SubscriptionName: db, ObjName: name, Obj: int64(p.leaf.TblId), PubInfo: p.ref.PubInfo}, p.leaf, nil
+	meta, _ := p.GetSubscriptionMeta(db, nil)
+	if meta != nil && pubsub.InSubMetaTables(meta, name) {
+		for _, def := range []*plan.TableDef{p.leaf, p.nested, p.sibling} {
+			if def != nil && name == def.Name {
+				if p.missingIdentity {
+					return &plan.ObjectRef{SchemaName: "src", ObjName: name, Obj: int64(def.TblId)}, def, nil
+				}
+				return &plan.ObjectRef{SchemaName: "src", SubscriptionName: db, ObjName: name, Obj: int64(def.TblId), PubInfo: p.ref.PubInfo}, def, nil
+			}
+		}
+	}
+	if p.localView != nil && db == p.localView.DbName && name == p.localView.Name {
+		return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(p.localView.TblId)}, p.localView, nil
 	}
 	if p.local != nil && db == p.local.DbName && name == p.local.Name {
 		return &plan.ObjectRef{SchemaName: db, ObjName: name, Obj: int64(p.local.TblId)}, p.local, nil
@@ -443,44 +453,143 @@ func TestPublishedViewBindingAuthorizationAdapter(t *testing.T) {
 
 func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 	for _, tc := range []struct {
-		name, dataTables, authTables            string
-		aggregate, denyView, denyTable, replace bool
-		localOutside, nestedPrivate, redefine   bool
-		missing, duplicate, reject, batch       bool
+		name, dataTables, authTables, objects, rejection string
+		aggregate, nested, denyView, denyTable, replace  bool
+		localOutside, redefine, wide, repeated           bool
+		missing, duplicate, temporary, legacyTemporary   bool
+		prefixSibling, localNested, missingIdentity      bool
+		leafName, rootName                               string
+		rootRedefined                                    bool
+		siblingBefore, siblingAfter, siblingChanged      bool
+		siblingHint                                      string
+		otherDataTables, otherAuthTables                 string
+		otherAliasChanged, sequence, sequenceKindChanged bool
 	}{
-		{name: "projection unchanged", dataTables: "v,t", authTables: "v,t"},
-		{name: "projection expanded", dataTables: "v,t", authTables: "v,t,x", batch: true},
-		{name: "aggregate unchanged", dataTables: "v,t", authTables: "v,t", aggregate: true},
-		{name: "aggregate expanded", dataTables: "v,t", authTables: "x,t,v", aggregate: true, batch: true},
-		{name: "local name outside view", dataTables: "v,t", authTables: "v,t,x", localOutside: true, batch: true},
-		{name: "root removed", dataTables: "v,t", authTables: "t,x,y", reject: true},
-		{name: "unreferenced member removed", dataTables: "v,t,n", authTables: "v,t,x,y", aggregate: true, reject: true},
-		{name: "exact names only", dataTables: "v,t", authTables: "v,T,tt,x", reject: true},
-		{name: "only reordered", dataTables: "v,t", authTables: "t,v", reject: true},
-		{name: "first private edge in nested view", dataTables: "v,n", authTables: "v,n,t,x", nestedPrivate: true, reject: true, batch: true},
-		{name: "leaf replaced before aggregate fallback", dataTables: "v,t", authTables: "v,t,x", aggregate: true, replace: true, reject: true, batch: true},
-		{name: "unreferenced view redefined", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, reject: true, batch: true},
-		{name: "missing old object", dataTables: "v,t", authTables: "v,t,x", missing: true, reject: true, batch: true},
-		{name: "duplicate old object", dataTables: "v,t", authTables: "v,t,x", duplicate: true, reject: true, batch: true},
-		{name: "view select revoked", dataTables: "v,t", authTables: "v,t,x", denyView: true, reject: true},
-		{name: "table select revoked", dataTables: "v,t", authTables: "v,t,x", denyTable: true, batch: true},
+		{name: "projection unchanged", dataTables: "v,t", authTables: "v,t", objects: "v,t"},
+		{name: "projection expanded", dataTables: "v,t", authTables: "v,t,x", objects: "v,t"},
+		{name: "other subscription sequence under explicit expansion", rootName: "__mo_tmp_v", dataTables: "__mo_tmp_v", authTables: "__mo_tmp_v,x", otherDataTables: pubsub.TableAll, otherAuthTables: pubsub.TableAll, sequence: true, objects: "__mo_tmp_v,t"},
+		{name: "other subscription sequence under wildcard expansion", rootName: "__mo_tmp_v", dataTables: "__mo_tmp_v", authTables: pubsub.TableAll, otherDataTables: pubsub.TableAll, otherAuthTables: pubsub.TableAll, sequence: true, aggregate: true, objects: "__mo_tmp_v,t"},
+		{name: "other subscription sequence kind changed", rootName: "__mo_tmp_v", dataTables: "__mo_tmp_v", authTables: pubsub.TableAll, otherDataTables: pubsub.TableAll, otherAuthTables: pubsub.TableAll, sequence: true, sequenceKindChanged: true, objects: "__mo_tmp_v,t", rejection: "authorization failed"},
+		{name: "other subscription sequence select revoked", rootName: "__mo_tmp_v", dataTables: "__mo_tmp_v", authTables: pubsub.TableAll, otherDataTables: pubsub.TableAll, otherAuthTables: pubsub.TableAll, sequence: true, denyTable: true, objects: "__mo_tmp_v,t"},
+		{name: "other subscription unchanged", dataTables: "v,t", authTables: "v,t,x", otherDataTables: "t", otherAuthTables: "t", objects: "v,t"},
+		{name: "other subscription member revoked", dataTables: "v,t", authTables: "v,t,x", otherDataTables: "t", otherAuthTables: "x", objects: "v", rejection: "authorization failed"},
+		{name: "other subscription alias replaced", dataTables: "v,t", authTables: pubsub.TableAll, otherDataTables: "t", otherAuthTables: "t", otherAliasChanged: true, objects: "v", rejection: "authorization failed"},
+		{name: "other subscription object replaced under aggregate", dataTables: "v,t", authTables: pubsub.TableAll, otherDataTables: pubsub.TableAll, otherAuthTables: "t", aggregate: true, replace: true, objects: "v,t", rejection: "authorization failed"},
+		{name: "other subscription select revoked", dataTables: "v,t", authTables: pubsub.TableAll, otherDataTables: pubsub.TableAll, otherAuthTables: "t", aggregate: true, denyTable: true, objects: "v,t"},
+		{name: "aggregate unchanged", dataTables: "v,t", authTables: "v,t", aggregate: true, objects: "v"},
+		{name: "aggregate expanded", dataTables: "v,t", authTables: "x,t,v", aggregate: true, objects: "v,t"},
+		{name: "ordinary sibling unchanged", dataTables: "v,t,s", authTables: "v,t,s,x", siblingAfter: true, objects: "v,t,v,s"},
+		{name: "ordinary sibling changed before root", dataTables: "v,t,s", authTables: "v,t,s,x", siblingBefore: true, siblingChanged: true, objects: "v,t,v,s", rejection: "authorization failed"},
+		{name: "ordinary sibling changed after root", dataTables: "v,t,s", authTables: pubsub.TableAll, siblingAfter: true, siblingChanged: true, objects: "v,t,v,s", rejection: "authorization failed"},
+		{name: "hinted sibling at D unchanged", dataTables: "v,t,s", authTables: "v,t,s,x", siblingAfter: true, siblingHint: "100-1", objects: "v,t,v,s"},
+		{name: "hinted sibling at D changed", dataTables: "v,t,s", authTables: pubsub.TableAll, siblingBefore: true, siblingHint: "100-1", siblingChanged: true, objects: "v,t,v,s", rejection: "authorization failed"},
+		{name: "hinted sibling after D unchanged", dataTables: "v,t,s", authTables: "v,t,s,x", siblingAfter: true, siblingHint: "100-2", objects: "v,t,v,s"},
+		{name: "hinted sibling after D changed", dataTables: "v,t,s", authTables: pubsub.TableAll, siblingBefore: true, siblingHint: "101-0", siblingChanged: true, objects: "v,t,v,s", rejection: "authorization failed"},
+		{name: "hinted sibling earlier logical time", dataTables: "v,t,s", authTables: pubsub.TableAll, siblingAfter: true, siblingHint: "100-0", objects: "v,t,v", rejection: "authorization failed"},
+		{name: "local name outside view", dataTables: "v,t", authTables: "v,t,x", localOutside: true, objects: "v,t"},
+		{name: "local nested view with same source database name", dataTables: "v,t", authTables: "v,t,x", localNested: true, objects: "v"},
+		{name: "local nested view without leaf select", dataTables: "v,t", authTables: pubsub.TableAll, localNested: true, denyTable: true, objects: "v"},
+		{name: "nested same source name without proven identity", dataTables: "v,t", authTables: "v,t,x", localNested: true, missingIdentity: true, objects: "v", rejection: "authorization failed"},
+		{name: "same subscription missing bound identity", dataTables: "v,t", authTables: "v,t,x", missingIdentity: true, objects: "v", rejection: "authorization failed"},
+		{name: "other subscription missing bound identity", dataTables: "v,t", authTables: pubsub.TableAll, otherDataTables: "t", otherAuthTables: "t", missingIdentity: true, objects: "v", rejection: "authorization failed"},
+		{name: "root removed", dataTables: "v,t", authTables: "t,x,y", rejection: "authorization failed"},
+		{name: "used member removed", dataTables: "v,t", authTables: "v,x,y", aggregate: true, rejection: "authorization failed"},
+		{name: "unreferenced member removed", dataTables: "v,t,n", authTables: "v,t,x,y", aggregate: true, rejection: "authorization failed"},
+		{name: "exact names only", dataTables: "v,t", authTables: "v,T,tt,x", rejection: "authorization failed"},
+		{name: "only reordered", dataTables: "v,t", authTables: "t,v", rejection: "authorization failed"},
+		{name: "first private edge in nested view", dataTables: "v,n", authTables: "v,n,t,x", nested: true, objects: "v,n", rejection: `table "t" does not exist`},
+		{name: "all tables cannot supply D private dependency", dataTables: "v,n", authTables: pubsub.TableAll, nested: true, objects: "v,n", rejection: `table "t" does not exist`},
+		{name: "leaf replaced under aggregate", dataTables: "v,t", authTables: "v,t,x", aggregate: true, replace: true, objects: "v,t", rejection: "authorization failed"},
+		{name: "unreferenced view redefined", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, objects: "v,t"},
+		{name: "aggregate with many unreferenced members", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, aggregate: true, wide: true, objects: "v,t"},
+		{name: "used nested view redefined under aggregate", dataTables: "v,t,n", authTables: "v,t,n,x", redefine: true, aggregate: true, nested: true, objects: "v,n", rejection: "authorization failed"},
+		{name: "all tables expanded", dataTables: "v,t", authTables: pubsub.TableAll, objects: "v,t"},
+		{name: "all tables with aggregate and nested view", dataTables: "v,t,n", authTables: pubsub.TableAll, aggregate: true, nested: true, objects: "v,n,t"},
+		{name: "permanent prefix under explicit expansion", dataTables: "v,__mo_tmp_customer", authTables: "v,__mo_tmp_customer,x", leafName: "__mo_tmp_customer", objects: "v,__mo_tmp_customer"},
+		{name: "permanent prefix under wildcard expansion", dataTables: "v,__mo_tmp_customer", authTables: pubsub.TableAll, leafName: "__mo_tmp_customer", objects: "v,__mo_tmp_customer"},
+		{name: "redefined permanent prefix root without expansion", rootName: "__mo_tmp_v", rootRedefined: true, dataTables: "__mo_tmp_v,t", authTables: "__mo_tmp_v,t"},
+		{name: "redefined permanent prefix root with revoked view select", rootName: "__mo_tmp_v", rootRedefined: true, dataTables: "__mo_tmp_v,t", authTables: "__mo_tmp_v,t", denyView: true, rejection: "authorization failed"},
+		{name: "intact permanent prefix root under explicit expansion", rootName: "__mo_tmp_v", dataTables: "__mo_tmp_v,t", authTables: "__mo_tmp_v,t,x", objects: "__mo_tmp_v,t"},
+		{name: "redefined permanent prefix root under explicit expansion", rootName: "__mo_tmp_v", rootRedefined: true, dataTables: "__mo_tmp_v,t", authTables: "__mo_tmp_v,t,x", objects: "__mo_tmp_v", rejection: "authorization failed"},
+		{name: "redefined permanent prefix root under wildcard expansion", rootName: "__mo_tmp_v", rootRedefined: true, dataTables: "__mo_tmp_v,t", authTables: pubsub.TableAll, objects: "__mo_tmp_v", rejection: "authorization failed"},
+		{name: "permanent prefix sibling under explicit expansion", dataTables: "v,t,__mo_tmp_n", authTables: "v,t,__mo_tmp_n,x", prefixSibling: true, objects: "v,t,__mo_tmp_n,t"},
+		{name: "permanent prefix sibling under wildcard expansion", dataTables: "v,t,__mo_tmp_n", authTables: pubsub.TableAll, prefixSibling: true, objects: "v,t,__mo_tmp_n,t"},
+		{name: "used permanent prefix sibling redefined", dataTables: "v,t,__mo_tmp_n", authTables: "v,t,__mo_tmp_n,x", prefixSibling: true, redefine: true, objects: "v,t,__mo_tmp_n", rejection: "authorization failed"},
+		{name: "temporary bound object", dataTables: "v,t", authTables: pubsub.TableAll, temporary: true, objects: "v", rejection: "authorization failed"},
+		{name: "legacy temporary catalog object", dataTables: "v,__mo_tmp_0123456789abcdef0123456789abcdef_src_t", authTables: pubsub.TableAll, leafName: "__mo_tmp_0123456789abcdef0123456789abcdef_src_t", legacyTemporary: true, objects: "v,__mo_tmp_0123456789abcdef0123456789abcdef_src_t", rejection: "authorization failed"},
+		{name: "repeated bound leaf", dataTables: "v,t", authTables: pubsub.TableAll, repeated: true, objects: "v,t,t"},
+		{name: "missing used object", dataTables: "v,t", authTables: "v,t,x", missing: true, objects: "v,t", rejection: "authorization failed"},
+		{name: "duplicate used object", dataTables: "v,t", authTables: "v,t,x", duplicate: true, objects: "v,t", rejection: "authorization failed"},
+		{name: "view select revoked", dataTables: "v,t", authTables: "v,t,x", denyView: true, rejection: "authorization failed"},
+		{name: "table select revoked", dataTables: "v,t", authTables: "v,t,x", denyTable: true, objects: "v,t"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dc, ac := pvNewAuthCatalog(t), pvNewAuthCatalog(t)
 			dc.tables, ac.tables = tc.dataTables, tc.authTables
-			definition := `{"Stmt":"create view v as select k from t","DefaultDatabase":"src"}`
+			if tc.wide {
+				for i := range 256 {
+					member := fmt.Sprintf(",unreferenced_%d", i)
+					dc.tables += member
+					ac.tables += member
+				}
+			}
+			input, projection := "t", "k"
+			if tc.leafName != "" {
+				input = tc.leafName
+				dc.leaf.Name, ac.leaf.Name = input, input
+			}
+			ac.legacyTemporaryLeaf = tc.legacyTemporary
+			if tc.temporary {
+				dc.leaf.IsTemporary = true
+			}
+			if tc.nested {
+				input = "n"
+			}
 			if tc.aggregate {
-				definition = `{"Stmt":"create view v as select sum(k) as k from t","DefaultDatabase":"src"}`
+				projection = "sum(k) as k"
 			}
-			if tc.nestedPrivate {
-				definition = `{"Stmt":"create view v as select k from n","DefaultDatabase":"src"}`
+			if tc.repeated {
+				projection, input = "a.k", "t a cross join t b"
 			}
+			leafAlias := "sub"
+			if tc.otherDataTables != "" {
+				leafAlias = "other_sub"
+				input = leafAlias + ".t"
+			}
+			if tc.localNested {
+				input = "helper.lv"
+			}
+			rootName := dc.root.Name
+			if tc.rootName != "" {
+				rootName = tc.rootName
+				dc.root.Name, ac.root.Name = rootName, rootName
+			}
+			definition := fmt.Sprintf(`{"Stmt":"create view %s as select %s from %s","DefaultDatabase":"src"}`, rootName, projection, input)
+			localDefinition := `{"Stmt":"create view helper.lv as select k from t","DefaultDatabase":"src"}`
 			if tc.redefine {
 				ac.nested.ViewSql.View = `{"Stmt":"create view n as select 0 as k","DefaultDatabase":"src"}`
 			}
+			if tc.prefixSibling {
+				dc.nested.Name, ac.nested.Name = "__mo_tmp_n", "__mo_tmp_n"
+				dc.nested.ViewSql.View = `{"Stmt":"create view __mo_tmp_n as select sum(k) as k from t","DefaultDatabase":"src"}`
+				if tc.redefine {
+					ac.nested.ViewSql.View = `{"Stmt":"create view __mo_tmp_n as select sum(k) + 0 as k from t","DefaultDatabase":"src"}`
+				} else {
+					ac.nested.ViewSql.View = dc.nested.ViewSql.View
+				}
+			}
 			ac.noLeaf, ac.duplicateLeaf = tc.missing, tc.duplicate
 			dc.root.ViewSql.View, ac.root.ViewSql.View = definition, definition
+			if tc.rootRedefined {
+				ac.root.ViewSql.View = fmt.Sprintf(`{"Stmt":"create view %s as select k + 0 as k from t","DefaultDatabase":"src"}`, rootName)
+			}
 			dc.leaf.Cols = []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}}}
+			if tc.sequence {
+				dc.leaf.TableType = catalog.SystemSequenceRel
+				if !tc.sequenceKindChanged {
+					ac.leaf.TableType = catalog.SystemSequenceRel
+				}
+			}
 			if tc.replace {
 				ac.leaf.TblId++
 			}
@@ -488,7 +597,8 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 			ctx := defines.AttachAccountId(t.Context(), pvSubscriber)
 			ses := &Session{}
 			ses.SetTenantInfo(dc.tenant)
-			d := &pvTestTxn{ts: timestamp.Timestamp{PhysicalTime: 100}}
+			dataTS := timestamp.Timestamp{PhysicalTime: 100, LogicalTime: 1}
+			d := &pvTestTxn{ts: dataTS}
 			a := timestamp.Timestamp{PhysicalTime: 200}
 			ab := &pvAuthExec{txn: &pvTestTxn{ts: a, readOnly: true}, query: ac.query}
 			db := &pvAuthExec{txn: d, query: dc.query}
@@ -511,17 +621,62 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 			comp := &pvBindingCompiler{
 				CompilerContext: plan2.NewMockOptimizer(false).CurrentContext(),
 				meta:            &plan.SubscriptionMeta{SubName: "sub", Name: "p", AccountId: int32(pvPublisher), DbName: "src", Tables: dc.tables},
-				ref:             &plan.ObjectRef{SchemaName: "src", SubscriptionName: "sub", ObjName: "v", Obj: 71, PubInfo: &plan.PubInfo{TenantId: int32(pvPublisher)}},
+				ref:             &plan.ObjectRef{SchemaName: "src", SubscriptionName: "sub", ObjName: rootName, Obj: 71, PubInfo: &plan.PubInfo{TenantId: int32(pvPublisher)}},
 				def:             dc.root,
 				leaf:            dc.leaf,
+				nested:          dc.nested,
 			}
-			if tc.localOutside {
+			if tc.otherDataTables != "" {
+				otherCatalog := func(primary *pvAuthCatalog, tables string, id uint64) func(uint32, string) (*MysqlResultSet, error) {
+					other := pvNewAuthCatalog(t)
+					other.alias, other.publication, other.aliasID, other.tables = leafAlias, "other_p", id, tables
+					return func(account uint32, sql string) (*MysqlResultSet, error) {
+						if strings.Contains(sql, "'other_sub'") || strings.Contains(sql, "'other_p'") {
+							return other.query(account, sql)
+						}
+						return primary.query(account, sql)
+					}
+				}
+				id := uint64(46)
+				db.query = otherCatalog(dc, tc.otherDataTables, id)
+				if tc.otherAliasChanged {
+					id++
+				}
+				ab.query = otherCatalog(ac, tc.otherAuthTables, id)
+				comp.otherMeta = &plan.SubscriptionMeta{SubName: leafAlias, Name: "other_p", AccountId: int32(pvPublisher), DbName: "src", Tables: tc.otherDataTables}
+			}
+			comp.missingIdentity = tc.missingIdentity
+			if tc.localNested {
+				comp.localView = pvDefinition("lv", localDefinition, 78, 178)
+				comp.localView.DbName, comp.localView.DbId = "helper", 55
+			}
+			if tc.localOutside || tc.localNested {
 				comp.local = &plan.TableDef{Name: "t", DbName: "src", DbId: 54, TblId: 74, LogicalId: 174, TableType: catalog.SystemOrdinaryRel,
 					Cols: []*plan.ColDef{{Name: "k", Typ: plan.Type{Id: int32(types.T_int64)}}}}
 			}
-			query := "select k from sub.v"
+			query := "select k from sub." + rootName
+			if tc.siblingBefore || tc.siblingAfter {
+				dc.sibling, ac.sibling = pvDefinition("s", "", 75, 175), pvDefinition("s", "", 75, 175)
+				dc.sibling.Cols = dc.leaf.Cols
+				comp.sibling = dc.sibling
+				if tc.siblingChanged {
+					ac.sibling.Version++
+				}
+				sibling := "sub.s"
+				if tc.siblingHint != "" {
+					sibling += fmt.Sprintf(" {MO_TS = '%s'}", tc.siblingHint)
+				}
+				if tc.siblingBefore {
+					query = "select v.k from " + sibling + " cross join sub.v"
+				} else {
+					query = "select v.k from sub.v cross join " + sibling
+				}
+			}
 			if tc.localOutside {
 				query = "select v.k from sub.v cross join src.t"
+			}
+			if tc.prefixSibling {
+				query = "select v.k from sub.v cross join sub.__mo_tmp_n"
 			}
 			stmt, err := mysql.ParseOne(ctx, query, 1)
 			require.NoError(t, err)
@@ -532,44 +687,58 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 					return err
 				}
 				require.Equal(t, meta.Tables, source.mapping.tables)
-				return runPublishedViewAuthorization(ctx, ses, ab, a, source, func(auth *publishedViewAuth, root *publishedViewAuthEdge) error {
-					return bind(plan2.PublishedViewBindingMapping{}, publishedViewBindingAccess(auth, root))
-				})
+				_, err = bindPublishedViewOnAuthorization(ctx, func(use func(*publishedViewAuth, *publishedViewAuthEdge) error) error {
+					return runPublishedViewAuthorization(ctx, ses, ab, a, source, use)
+				}, bind)
+				return err
 			})
 			require.True(t, ab.closed)
-			require.Equal(t, timestamp.Timestamp{PhysicalTime: 100}, d.SnapshotTS())
-			if tc.reject {
-				require.ErrorContains(t, err, "published view source authorization failed")
-				require.Nil(t, bound)
-				require.Equal(t, []string{"sub.v"}, comp.lookups, "no ordinary fallback")
-				if tc.nestedPrivate {
-					require.Equal(t, []string{"n"}, opened, "only the named edge may open")
-				} else {
-					require.Empty(t, opened)
-				}
-			} else {
-				require.NoError(t, err)
-			}
-			for _, calls := range [][]string{db.calls, ab.calls} {
-				var batches []string
+			require.Equal(t, dataTS, d.SnapshotTS())
+			checkedNames := func(calls []string) string {
+				var names []string
 				for _, sql := range calls {
-					if _, names, ok := strings.Cut(sql, " and relname in ("); ok {
-						batches = append(batches, strings.TrimSuffix(names, ")"))
+					if strings.HasPrefix(sql, "select rel_id") {
+						_, name, exact := strings.Cut(sql, " and relname = '")
+						require.True(t, exact, "expected a single bound object: %s", sql)
+						names = append(names, strings.TrimSuffix(name, "'"))
 					}
 				}
-				if tc.batch {
-					names := map[string]string{"v,t": "'t','v'", "v,t,n": "'n','t','v'", "v,n": "'n','v'"}
-					require.Equal(t, []string{names[dc.tables]}, batches)
-				} else {
-					require.Empty(t, batches)
-				}
+				return strings.Join(names, ",")
 			}
-			if tc.reject {
+			require.Empty(t, checkedNames(db.calls), "consume ordinary D binding facts instead of rereading the D catalog")
+			if dc.tables != ac.tables || tc.rootName != "" {
+				require.Empty(t, opened, "expansion and prefix-named roots must not open relations through the private resolver")
+			}
+			if tc.rejection != "" {
+				require.ErrorContains(t, err, tc.rejection)
+				require.Nil(t, bound)
+				require.Equal(t, tc.objects, checkedNames(ab.calls))
 				return
 			}
-			wantLookups := []string{"sub.v", "sub.t"}
+			require.NoError(t, err)
+			require.Equal(t, tc.objects, checkedNames(ab.calls))
+			wantLookups := []string{"sub." + rootName}
+			if tc.nested {
+				wantLookups = append(wantLookups, "sub.n")
+			}
+			if tc.localNested {
+				wantLookups = append(wantLookups, "helper.lv", "src.t")
+			} else {
+				wantLookups = append(wantLookups, leafAlias+"."+dc.leaf.Name)
+			}
+			if tc.repeated {
+				wantLookups = append(wantLookups, "sub.t")
+			}
+			if tc.siblingAfter {
+				wantLookups = append(wantLookups, "sub.s")
+			}
+			if tc.prefixSibling {
+				wantLookups = append(wantLookups, "sub.__mo_tmp_n", "sub.t")
+			}
 			if tc.localOutside {
 				wantLookups = append(wantLookups, "src.t")
+			}
+			if tc.localOutside || tc.localNested {
 				var localScan bool
 				for _, node := range bound.Plan.GetQuery().Nodes {
 					ref := node.GetObjRef()
@@ -582,9 +751,9 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 			var publicScan bool
 			for _, node := range bound.Plan.GetQuery().Nodes {
 				ref := node.GetObjRef()
-				publicScan = publicScan || node.NodeType == plan.Node_TABLE_SCAN && ref.GetObj() == int64(dc.leaf.TblId) && ref.GetSubscriptionName() == "sub"
+				publicScan = publicScan || node.NodeType == plan.Node_TABLE_SCAN && ref.GetObj() == int64(dc.leaf.TblId) && ref.GetSubscriptionName() == leafAlias
 			}
-			require.True(t, publicScan, "ordinary scan must retain D's leaf and subscription alias")
+			require.Equal(t, !tc.localNested, publicScan, "a published leaf must retain D's leaf and subscription alias")
 			require.False(t, checkNodeCanCache(bound.Plan), "a statement must not reuse this authorization snapshot")
 			require.Equal(t, []string{"k"}, bound.Plan.GetQuery().Headings)
 			// Use the ordinary plan privilege evaluator, including its base-table
@@ -593,10 +762,16 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 				require.Equal(t, pvSubscriber, account)
 				switch {
 				case strings.HasPrefix(sql, "select viewdef, owner"):
+					if tc.localNested && strings.Contains(sql, "reldatabase = 'helper'") {
+						return pvRow(localDefinition, int64(7)), nil
+					}
 					require.Contains(t, sql, "reldatabase = 'sub'")
 					return pvRow(definition, int64(7)), nil
+				case tc.localNested && strings.Contains(sql, `rp.obj_type = "view"`) && strings.Contains(sql, "d.datname = 'helper'") &&
+					strings.Contains(sql, fmt.Sprintf("privilege_id = %d", PrivilegeTypeSelect)):
+					return pvRow(int64(1), false), nil
 				case strings.Contains(sql, `obj_type = "table"`) || strings.Contains(sql, "obj_type = 'table'"):
-					if !tc.denyTable && (strings.Contains(sql, "'sub'") || tc.localOutside && strings.Contains(sql, "'src'")) &&
+					if !tc.denyTable && (strings.Contains(sql, "'"+leafAlias+"'") || (tc.localOutside || tc.localNested) && strings.Contains(sql, "'src'")) &&
 						strings.Contains(sql, fmt.Sprintf("privilege_id = %d", PrivilegeTypeSelect)) {
 						return pvRow(int64(1), false), nil
 					}
@@ -610,9 +785,17 @@ func TestPublishedViewBindingAuthorizationPublicListChange(t *testing.T) {
 			require.True(t, req.required)
 			allowed, _, err := determineRoleSetHasPrivilegeSet(ctx, ordinary, ses, roles, &req.privilege, false, nil)
 			require.NoError(t, err)
-			require.Equal(t, !tc.denyTable, allowed)
+			require.Equal(t, !tc.denyTable, allowed, "ordinary catalog queries: %v", ordinary.calls)
 		})
 	}
+}
+
+func TestPublishedViewSequenceExcludedFromPrivateDefinition(t *testing.T) {
+	def := pvDefinition("t", "", 73, 173)
+	def.TableType = catalog.SystemSequenceRel
+	mapping := publishedViewMapping{publisher: pvPublisher, database: def.DbName, dbID: def.DbId}
+	_, err := publishedViewDefinition(t.Context(), mapping, def.Name, def)
+	require.ErrorContains(t, err, "authorization failed")
 }
 
 func TestPublishedViewExternalDependencyIsPublicOnly(t *testing.T) {
@@ -713,7 +896,10 @@ func TestPublishedViewSourceAuthorization(t *testing.T) {
 		{name: "publication db id mismatch", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.publicationDBID++ }},
 		{name: "same source db name different id", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.dbID++; c.publicationDBID++ }},
 		{name: "root unlisted", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.tables = "n" }},
-		{name: "wildcard", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.tables = "*" }},
+		{name: "wildcard with redefined root", change: func(c *pvAuthCatalog, _ *pvAuthExec) {
+			c.tables = pubsub.TableAll
+			c.root.ViewSql.View = pvInvoker
+		}},
 		{name: "same leaf name new physical id", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.leaf.TblId++ }, opens: 2},
 		{name: "same physical id new logical id", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.leaf.LogicalId++ }, opens: 2},
 		{name: "version zero does not match new version", change: func(c *pvAuthCatalog, _ *pvAuthExec) { c.leaf.Version++ }, opens: 2},

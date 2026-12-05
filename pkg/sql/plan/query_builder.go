@@ -9566,7 +9566,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 		var subMeta *SubscriptionMeta
 		subMeta, err = builder.compCtx.GetSubscriptionMeta(schema, snapshot)
-		if err == nil && builder.isSkipResolveTableDef && snapshot == nil && subMeta == nil {
+		checkPublicDependency := builder.publishedViews != nil && builder.publishedViews.checkPublicDependency != nil
+		if checkPublicDependency && err != nil {
+			return 0, err
+		}
+		if err == nil && builder.isSkipResolveTableDef && snapshot == nil && subMeta == nil && !checkPublicDependency {
 			var tableDef *TableDef
 			tableDef, err = builder.compCtx.BuildTableDefByMoColumns(schema, table)
 			if err != nil {
@@ -9585,13 +9589,27 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return
 		}
 
-		// TODO
-		obj, tableDef, err := builder.compCtx.Resolve(schema, table, snapshot)
+		var obj *ObjectRef
+		var tableDef *TableDef
+		var local bool
+		if resolver, ok := builder.compCtx.(publishedViewRelationResolver); checkPublicDependency && ok {
+			obj, tableDef, local, err = resolver.ResolvePublishedViewRelation(schema, table, snapshot)
+		} else {
+			obj, tableDef, err = builder.compCtx.Resolve(schema, table, snapshot)
+		}
 		if err != nil {
 			return 0, err
 		}
 		if tableDef == nil {
 			return 0, moerr.NewParseErrorf(builder.GetContext(), "table %q does not exist", table)
+		}
+		relation := PublishedViewBoundRelation{Schema: schema, Name: table, Meta: subMeta, Snapshot: snapshot, Ref: obj, Def: tableDef, Local: local}
+		if checkPublicDependency {
+			if err := builder.publishedViews.checkPublicDependency(builder.GetContext(), relation); err != nil {
+				return 0, err
+			}
+		} else if tableDef.TableType != catalog.SystemViewRel {
+			builder.publishedViews.recordOrdinary(relation)
 		}
 
 		tableDef.Name2ColIndex = map[string]int32{}
@@ -9825,6 +9843,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return bound, bindErr
 				}
 			}
+			builder.publishedViews.recordOrdinary(relation)
 			nodeID, err = builder.bindView(ctx, tableDef, snapshot, obj, schema, table)
 			if err != nil {
 				return 0, err
