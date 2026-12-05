@@ -175,8 +175,7 @@ type Session struct {
 
 	ddlOwnerRoleID uint32
 
-	errInfo      *errInfo
-	warningCount atomic.Uint64 // Exact total; OK packets saturate it to uint16.
+	errInfo *errInfo
 
 	cache             *privilegeCache
 	ruleCache         *roleRuleCache                                      // nil means not loaded
@@ -773,6 +772,7 @@ type errInfo struct {
 	maxCnt  int
 	budget  *process.WarningDiagnosticBudget
 	charge  uint64
+	total   uint64
 	sealed  bool
 }
 
@@ -787,6 +787,7 @@ func (e *errInfo) reset() {
 		e.records = e.records[:0]
 	}
 	e.charge = 0
+	e.total = 0
 	e.sealed = false
 	e.budget = nil
 }
@@ -795,11 +796,19 @@ func (e *errInfo) snapshot() errInfo {
 	return errInfo{
 		records: append([]process.WarningDiagnostic(nil), e.records...),
 		maxCnt:  e.maxCnt,
+		total:   e.total,
 	}
 }
 
 func (e errInfo) length() int {
 	return len(e.records)
+}
+
+func (e *errInfo) warningCount() uint16 {
+	if e.total >= uint64(^uint16(0)) {
+		return ^uint16(0)
+	}
+	return uint16(e.total)
 }
 
 func NewSession(
@@ -1025,7 +1034,6 @@ func (ses *Session) Close() {
 	if ses.errInfo != nil {
 		ses.errInfo.reset()
 	}
-	ses.warningCount.Store(0)
 	ses.errInfo = nil
 	ses.cache = nil
 	ses.debugStr = ""
@@ -1308,7 +1316,6 @@ func (ses *Session) resetDiagnostics() {
 	if ses.errInfo != nil {
 		ses.errInfo.reset()
 	}
-	ses.warningCount.Store(0)
 }
 
 func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
@@ -1399,11 +1406,10 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 	info := ses.errInfo
 	previouslySealed := info.sealed
 	info.sealed = info.sealed || sealed
-	current := ses.warningCount.Load()
-	if ^uint64(0)-current < total {
-		ses.warningCount.Store(^uint64(0))
+	if ^uint64(0)-info.total < total {
+		info.total = ^uint64(0)
 	} else {
-		ses.warningCount.Store(current + total)
+		info.total += total
 	}
 	for _, record := range records {
 		recordCharge := process.WarningDiagnosticRecordBytes(record.Message)
@@ -1416,12 +1422,14 @@ func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnost
 	}
 }
 
-func (ses *Session) currentWarningCount() uint16 {
-	count := ses.warningCount.Load()
-	if count >= uint64(^uint16(0)) {
-		return ^uint16(0)
+// A CALL returns at most the number of conditions retained for its final
+// statement; direct statements still report their full condition count.
+func (ses *Session) capProcedureWarningCount() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo != nil && ses.errInfo.total > uint64(ses.errInfo.maxCnt) {
+		ses.errInfo.total = uint64(ses.errInfo.maxCnt)
 	}
-	return uint16(count)
 }
 
 func (ses *Session) diagnosticsSnapshot() errInfo {
@@ -2170,10 +2178,13 @@ func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d
 	// If the stmt has next stmt, should add SERVER_MORE_RESULTS_EXISTS to the server status.
 	var resp *Response
 	var warnings uint16
-	if category == OkResponse {
-		warnings = ses.currentWarningCount()
+	ses.mu.Lock()
+	txnHandler := ses.txnHandler
+	if category == OkResponse && ses.errInfo != nil {
+		warnings = ses.errInfo.warningCount()
 	}
-	serverStatus := ses.GetTxnHandler().GetServerStatus()
+	ses.mu.Unlock()
+	serverStatus := txnHandler.GetServerStatus()
 	if !isLastStmt {
 		resp = NewResponse(category, affectedRows, 0, warnings,
 			serverStatus|SERVER_MORE_RESULTS_EXISTS, cmd, d)

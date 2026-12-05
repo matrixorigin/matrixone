@@ -11971,6 +11971,7 @@ func doInterpretCall(
 	bg bool,
 	callerAffectedRows int64,
 	affectedRows *int64,
+	diagnostics *Session,
 ) ([]ExecResult, error) {
 	if parsed, ok, err := parseIcebergBuiltinCall(ctx, call); ok || err != nil {
 		if err != nil {
@@ -12107,6 +12108,10 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
+	if diagnostics != nil {
+		interpreter.procedure = &procedureExecutionScope{sqlMode: spSQLMode, diagnostics: diagnostics}
+		defer diagnostics.capProcedureWarningCount()
+	}
 
 	switch spLang {
 	case "sql":

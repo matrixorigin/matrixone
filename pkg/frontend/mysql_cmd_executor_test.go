@@ -170,6 +170,7 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
 	budget := process.NewWarningDiagnosticBudget(2*process.WarningDiagnosticRecordOverhead + 1)
 	ses := &Session{errInfo: &errInfo{maxCnt: 1024, budget: budget}}
+	ses.txnHandler = &TxnHandler{}
 	batch := process.NewWarningDiagnosticBatch(1024, true, budget)
 	batch.AddNote(1291, func() string { return "a" })
 	batch.AddNote(1291, func() string { return "ab" })
@@ -178,12 +179,39 @@ func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
 	// would no longer be a prefix of the statement's diagnostics.
 	ses.appendErrorDiagnostic(1062, "")
 	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "a"}}, ses.diagnosticsSnapshot().records)
-	require.EqualValues(t, 2, ses.currentWarningCount())
-	ses.warningCount.Store(1 << 16)
-	require.Equal(t, uint16(math.MaxUint16), ses.currentWarningCount())
+	require.EqualValues(t, 2, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.errInfo.total = 1 << 16
+	require.Equal(t, uint16(math.MaxUint16), ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	require.Zero(t, ses.SetNewResponse(ErrorResponse, 0, int(COM_QUERY), nil, true).warnings)
 	ses.resetDiagnostics()
 	require.Zero(t, budget.Used())
-	require.Zero(t, ses.currentWarningCount())
+	require.Zero(t, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+}
+
+func TestProcedureDiagnosticCountAndStaleAttempt(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(1024)
+	ses := &Session{errInfo: &errInfo{maxCnt: 1, budget: budget}}
+	ses.txnHandler = &TxnHandler{}
+	batch := process.NewWarningDiagnosticBatch(1, true, budget)
+	for i := 0; i < 3; i++ {
+		batch.AddNote(1291, func() string { return "duplicate" })
+	}
+	ses.PublishWarningDiagnosticBatch(batch)
+	require.EqualValues(t, 3, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.capProcedureWarningCount()
+	require.EqualValues(t, 1, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.resetDiagnostics()
+	require.Zero(t, budget.Used())
+
+	oldBudget := process.NewWarningDiagnosticBudget(1024)
+	ses.errInfo.budget = oldBudget
+	stale := process.NewWarningDiagnosticBatch(1, true, oldBudget)
+	stale.AddNote(1291, func() string { return "old attempt" })
+	ses.resetDiagnostics()
+	ses.PublishWarningDiagnosticBatch(stale)
+	require.Zero(t, oldBudget.Used())
+	require.Empty(t, ses.diagnosticsSnapshot().records)
+	require.Zero(t, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
 }
 
 func TestRecordStatementResetsDivByZeroErrorMode(t *testing.T) {

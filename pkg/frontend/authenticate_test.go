@@ -9623,7 +9623,7 @@ func Test_doInterpretCall(t *testing.T) {
 		}
 		ses := newSes(ctrl)
 
-		_, err := doInterpretCall(context.Background(), ses, call, false, 0, new(int64))
+		_, err := doInterpretCall(context.Background(), ses, call, false, 0, new(int64), nil)
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
@@ -9665,7 +9665,7 @@ func Test_doInterpretCall(t *testing.T) {
 		mrs := newMrsForPasswordOfUser([][]interface{}{})
 		bh.sql2result[sql] = mrs
 
-		_, err = doInterpretCall(ctx, ses, call, false, 0, new(int64))
+		_, err = doInterpretCall(ctx, ses, call, false, 0, new(int64), nil)
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
@@ -9717,7 +9717,7 @@ func Test_doInterpretCall(t *testing.T) {
 		})
 		bh.sql2result[sql] = mrs
 
-		_, err = doInterpretCall(ctx, ses, call, false, 0, new(int64))
+		_, err = doInterpretCall(ctx, ses, call, false, 0, new(int64), nil)
 		convey.So(err, convey.ShouldNotBeNil)
 	})
 
@@ -9771,7 +9771,7 @@ func Test_doInterpretCall(t *testing.T) {
 		bh.sql2result[sql] = mrs
 
 		var affectedRows int64
-		_, err = doInterpretCall(ctx, ses, call, false, 7, &affectedRows)
+		_, err = doInterpretCall(ctx, ses, call, false, 7, &affectedRows, nil)
 		convey.So(err, convey.ShouldBeNil)
 		convey.So(affectedRows, convey.ShouldEqual, int64(7))
 	})

@@ -2504,6 +2504,17 @@ func handleDropProcedure(ses FeSession, execCtx *ExecCtx, dp *tree.DropProcedure
 
 func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, bg bool) error {
 	var affectedRows int64
+	var diagnostics *Session
+	switch caller := ses.(type) {
+	case *Session:
+		if isTopLevelClientStatement(caller, execCtx, execCtx.input) {
+			diagnostics = caller
+		}
+	case *backSession:
+		if caller.procedure != nil {
+			diagnostics = caller.procedure.diagnostics
+		}
+	}
 	results, err := doInterpretCall(
 		execCtx.reqCtx,
 		ses,
@@ -2511,6 +2522,7 @@ func handleCallProcedure(ses FeSession, execCtx *ExecCtx, call *tree.CallStmt, b
 		bg,
 		procedureCallerAffectedRows(execCtx),
 		&affectedRows,
+		diagnostics,
 	)
 	if err != nil {
 		return err

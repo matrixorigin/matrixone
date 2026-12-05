@@ -831,6 +831,13 @@ func (tcc *TxnCompilerContext) ResolveVariable(varName string, isSystemVar, isGl
 	}()
 
 	ctx := tcc.execCtx.reqCtx
+	// Local procedure expressions are bound using the caller's compiler
+	// context, but their session SQL mode belongs to the active procedure.
+	if isSystemVar && !isGlobalVar && strings.EqualFold(varName, "sql_mode") {
+		if procedure, ok := ctx.Value(procedureSQLModeKey{}).(*procedureExecutionScope); ok {
+			return procedure.sqlMode, nil
+		}
+	}
 
 	// Procedure locals belong to ordinary variable lookup, not the system
 	// variable namespace. A same-named local must not shadow system values
