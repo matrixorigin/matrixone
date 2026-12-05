@@ -15,11 +15,14 @@
 package catalog
 
 import (
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/require"
@@ -55,4 +58,52 @@ func TestObjectAdmissionPreservesCurrentOwner(t *testing.T) {
 	_, err = table.CreateObject(txnbase.MockTxnReaderWithNow(), &objectio.CreateObjOpt{Stats: output}, factory.MakeObjectFactory())
 	require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedDup), "%v", err)
 	require.Same(t, owner, list.GetLastestNode(&outputID))
+}
+
+// observedMetaObject tracks whether a rejected drop changed live object metadata.
+type observedMetaObject struct {
+	replayCNObject
+	updates atomic.Int32
+}
+
+func (obj *observedMetaObject) UpdateMeta(any) { obj.updates.Add(1) }
+
+func TestDropCreatingObjectDoesNotAcquireTableLock(t *testing.T) {
+	factory := &replayCNDataFactory{}
+	c := MockCatalog(factory)
+	defer c.Close()
+	db, err := c.CreateDBEntry("db", "", "", nil)
+	require.NoError(t, err)
+	table, err := db.CreateTableEntry(MockSchema(1, 0), nil, nil)
+	require.NoError(t, err)
+	txn := txnbase.MockTxnReaderWithNow()
+	id := objectio.NewObjectid()
+	stats := objectio.NewObjectStatsWithObjectID(&id, false, false, false)
+	observed := &observedMetaObject{}
+	original, err := table.CreateObject(txn, &objectio.CreateObjOpt{Stats: stats}, func(*ObjectEntry) data.Object { return observed })
+	require.NoError(t, err)
+
+	// A concurrent creator holds the table lock before taking the list lock.
+	// A drop holding the list lock must not wait on the table lock.
+	table.Lock()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		_, _, dropErr := table.getObjectList(false).DropObjectByID(&id, txn)
+		done <- dropErr
+	}()
+	<-started
+	var dropErr error
+	select {
+	case dropErr = <-done:
+		table.Unlock()
+	case <-time.After(3 * time.Second):
+		table.Unlock()
+		<-done
+		t.Fatal("drop of a creating object waited for the table lock")
+	}
+	require.Error(t, dropErr)
+	require.Same(t, original, table.getObjectList(false).GetLastestNode(&id))
+	require.Zero(t, observed.updates.Load(), "rejected drop must not publish object metadata")
 }

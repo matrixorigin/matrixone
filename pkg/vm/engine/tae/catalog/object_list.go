@@ -396,12 +396,13 @@ func (l *ObjectList) dropObjectIfCurrent(
 	if len(current) == 0 || current[0] != obj {
 		return nil, false, txnif.ErrTxnWWConflict
 	}
-	droppedObj, updatedCEntry, isNew := obj.GetDropEntry(txn, deleteByCN)
-	if !isNew && obj.IsCreating() {
-		tableDesc := fmt.Sprintf("%v-%s", obj.table.ID, obj.table.GetLastestSchema(false).Name)
-		logutil.Error("DropObjectByID IsCreating", zap.String("obj", objectID.ShortStringEx()), zap.String("table", tableDesc))
+	if obj.IsCreating() && obj.CreateNode.Txn != nil && txn.GetID() == obj.CreateNode.Txn.GetID() {
+		// Do not publish object metadata or acquire the table lock while holding
+		// the object-list lock for an unsupported same-transaction drop.
+		logutil.Error("DropObjectByID IsCreating", zap.String("obj", objectID.ShortStringEx()), zap.Uint64("tableID", obj.table.ID))
 		return nil, false, moerr.NewNYINoCtx("DropObjectByID creating obj.")
 	}
+	droppedObj, updatedCEntry, isNew := obj.GetDropEntry(txn, deleteByCN)
 	// insert the D Entry and update the C Entry
 	l.modifyLocked(nil, droppedObj, updatedCEntry)
 	return
