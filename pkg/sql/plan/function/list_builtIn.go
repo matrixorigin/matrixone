@@ -2093,9 +2093,12 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `json_value`
 	{
 		functionId: JSON_VALUE,
-		class:      plan.Function_STRICT,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
+		// The class is shared by all overloads. Overloads 0 and 1 return
+		// NULL for either NULL input. Overload 2 validates a non-NULL path
+		// before returning NULL for a NULL document. Each kernel handles NULLs.
+		class:   plan.Function_NONE,
+		layout:  STANDARD_FUNCTION,
+		checkFn: jsonValueCheckFn,
 
 		Overloads: []overload{
 			{
@@ -2116,6 +2119,20 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return JsonValue
+				},
+			},
+			{
+				overloadId:           2,
+				rowScopedDiagnostics: true,
+				args:                 []types.T{types.T_any, types.T_any, types.T_any, types.T_any, types.T_any, types.T_any, types.T_any},
+				retType: func(parameters []types.Type) types.Type {
+					if len(parameters) > 2 && parameters[2].Oid != types.T_any {
+						return parameters[2]
+					}
+					return types.NewWithCharset(types.T_varchar, 512, 0, types.CharsetUTF8MB4Bin)
+				},
+				newOp: func() executeLogicOfOverload {
+					return jsonValueContract
 				},
 			},
 		},

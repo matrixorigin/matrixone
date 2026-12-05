@@ -70,6 +70,14 @@ type (
 	InvalidUnmarshalError = json.InvalidUnmarshalError
 )
 
+// StandardSyntaxError reports the standard library's syntax error without
+// decoding a value. It lets callers translate diagnostics consistently
+// regardless of the configured tokenizer or decoder backend.
+func StandardSyntaxError(data []byte) *SyntaxError {
+	syntax, _ := json.Unmarshal(data, new(struct{})).(*SyntaxError)
+	return syntax
+}
+
 // jsonError is the package's error type: this package cannot use moerr,
 // which depends on it, and its errors are constants that errors.Is matches.
 type jsonError string

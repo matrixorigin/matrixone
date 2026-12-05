@@ -33,6 +33,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestJSONValueOverloadRemoteRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		documentType types.T
+		minimum      int64
+	}{
+		{types.T_varchar, 0},
+		{types.T_json, defines.MORPCVersion129},
+	} {
+		t.Run(tc.documentType.String(), func(t *testing.T) {
+			c, _ := expressionProtocolTestCompile(t)
+			number := plan2.MakePlan2Int64ConstExprWithType
+			typ := types.T_int64.ToType().PlanType()
+			expr := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_F{F: &planpb.Function{
+				Func: &planpb.ObjectRef{Obj: function.EncodeOverloadID(function.JSON_VALUE, 2), ObjName: "json_value"},
+				Args: []*planpb.Expr{
+					{Typ: tc.documentType.ToType().PlanType(), Expr: &planpb.Expr_Col{Col: &planpb.ColRef{ColPos: 0}}},
+					plan2.MakePlan2StringConstExprWithType("$"),
+					{Typ: typ, Expr: &planpb.Expr_T{T: &planpb.TargetType{}}},
+					number(1), number(0), number(3), number(7),
+				},
+			}}}
+			project := projection.NewArgument()
+			t.Cleanup(project.Release)
+			project.ProjectList = []*planpb.Expr{expr}
+			scope := &Scope{Magic: Remote, Proc: c.proc, NodeInfo: engine.Node{Addr: "remote:6001"}, RootOp: project}
+			wire, err := encodeRemoteScope(scope, c.proc)
+			require.NoError(t, err)
+			decoded, err := decodeScope(wire, c.proc, true, nil)
+			require.NoError(t, err)
+			t.Cleanup(decoded.release)
+			got := decoded.RootOp.(*projection.Projection).ProjectList
+			require.Len(t, got, 1)
+			require.True(t, proto.Equal(expr, got[0]))
+
+			features, err := planpb.RequiredRemoteExpressionFeatures(got[0])
+			require.NoError(t, err)
+			require.Equal(t, tc.documentType == types.T_json, features.JSONOpaqueTextContracts)
+			floor, err := plan2.RequiredPersistedExpressionProtocolVersion(got[0])
+			require.NoError(t, err)
+			require.Equal(t, tc.minimum, floor)
+		})
+	}
+}
+
 func TestRoutinePayloadRemoteRoundTrip(t *testing.T) {
 	c, client := expressionProtocolTestCompile(t)
 	typ := types.T_int64.ToType().PlanType()
