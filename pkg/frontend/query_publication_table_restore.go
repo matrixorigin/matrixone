@@ -24,11 +24,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type tableQueryPublicationRestoreKey struct{}
@@ -88,14 +88,14 @@ func prepareTableQueryPublicationRestore(ctx context.Context, ses *Session, bh B
 		if index < 0 {
 			continue
 		}
-		before, err := pending.bind(pub, frozen, nil)
+		before, beforeExtra, err := pending.bind(pub, frozen, nil)
 		if err != nil {
 			return ctx, err
 		}
 		if before == nil || !plan2.QueryPublicationContractMatches(frozen, before, true) {
 			continue
 		}
-		previous, err := pending.bind(pub, frozen, historical)
+		previous, historicalExtra, err := pending.bind(pub, frozen, historical)
 		if err != nil {
 			return ctx, err
 		}
@@ -103,7 +103,8 @@ func prepareTableQueryPublicationRestore(ctx context.Context, ses *Session, bh B
 			continue
 		}
 		priorSource := previous.Sources[index]
-		if !matchesTableQueryPublicationHistory(frozen.Sources[index], before.Sources[index], priorSource) {
+		if !matchesTableQueryPublicationHistory(frozen.Sources[index], before.Sources[index], priorSource) &&
+			!matchesTableQueryPublicationCopyHistory(frozen.Sources[index], before.Sources[index], priorSource, beforeExtra, historicalExtra) {
 			earlier, err := readTableQueryPublicationDefinitionAtTS(owner, bh, pub, ts)
 			if err != nil {
 				return ctx, err
@@ -114,7 +115,7 @@ func prepareTableQueryPublicationRestore(ctx context.Context, ses *Session, bh B
 		}
 		origin := frozen.Sources[index].RestoreOrigin
 		if origin == nil {
-			origin = tableQueryPublicationOrigin(priorSource)
+			origin = tableQueryPublicationOriginWithCopyIdentity(priorSource, historicalExtra)
 		}
 		pending.candidates = append(pending.candidates, tableQueryPublicationRestoreCandidate{pub, frozen, before, index, origin})
 	}
@@ -128,9 +129,10 @@ func prepareTableQueryPublicationRestore(ctx context.Context, ses *Session, bh B
 // evaluated exactly as it will be when subscribers query the restored table.
 type tableQueryPublicationRestoreCompiler struct {
 	*TxnCompilerContext
-	table      string
-	historical *plan.Snapshot
-	sourceErr  error
+	table       string
+	historical  *plan.Snapshot
+	sourceErr   error
+	sourceExtra *api.SchemaExtra
 }
 
 func (c *tableQueryPublicationRestoreCompiler) ResolveQueryPublicationSource(meta *plan.SubscriptionMeta, name string, _ *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
@@ -138,9 +140,12 @@ func (c *tableQueryPublicationRestoreCompiler) ResolveQueryPublicationSource(met
 	if name == c.table {
 		snapshot = c.historical
 	}
-	obj, table, err := c.TxnCompilerContext.ResolveQueryPublicationSource(meta, name, snapshot)
+	obj, table, relation, err := c.TxnCompilerContext.resolveQueryPublicationSource(meta, name, snapshot)
 	if err != nil && !missingTableQueryPublicationRestoreSource(c.GetContext(), meta.DbName, name, err) {
 		c.sourceErr = err
+	}
+	if err == nil && name == c.table {
+		c.sourceExtra = relation.GetExtraInfo()
 	}
 	return obj, table, err
 }
@@ -158,17 +163,18 @@ func missingTableQueryPublicationRestoreSource(ctx context.Context, database, ta
 	}
 }
 
-func (p *tableQueryPublicationRestore) bind(pub *pubsub.PubInfo, frozen *pubsub.QueryPublicationDefinition, snapshot *plan.Snapshot) (*pubsub.QueryPublicationDefinition, error) {
+func (p *tableQueryPublicationRestore) bind(pub *pubsub.PubInfo, frozen *pubsub.QueryPublicationDefinition, snapshot *plan.Snapshot) (*pubsub.QueryPublicationDefinition, *api.SchemaExtra, error) {
 	ctx := p.compiler.GetContext()
 	stmt, err := plan2.ParseQueryPublicationSelect(ctx, frozen)
 	if err != nil {
-		return nil, CancelCheck(ctx)
+		return nil, nil, CancelCheck(ctx)
 	}
 	defer stmt.Free()
 	compiler := &tableQueryPublicationRestoreCompiler{TxnCompilerContext: p.compiler, table: p.table, historical: snapshot}
 	meta := &plan.SubscriptionMeta{DbName: p.database, AccountId: int32(p.account), QueryDatabaseId: pub.DbId}
 	bound, err := plan2.RebindQueryPublicationDefinition(compiler, stmt, meta, nil, frozen)
-	return tableQueryPublicationRestoreBindResult(ctx, bound, err, compiler.sourceErr)
+	bound, err = tableQueryPublicationRestoreBindResult(ctx, bound, err, compiler.sourceErr)
+	return bound, compiler.sourceExtra, err
 }
 
 func tableQueryPublicationRestoreBindResult(ctx context.Context, bound *pubsub.QueryPublicationDefinition, bindErr, sourceErr error) (*pubsub.QueryPublicationDefinition, error) {
@@ -254,9 +260,74 @@ func sameTableQueryPublicationLogicalBinding(a, b pubsub.QueryPublicationSource)
 	return a.Name == b.Name && a.LogicalID != 0 && a.LogicalID == b.LogicalID && reflect.DeepEqual(a.Columns, b.Columns)
 }
 
+func sameTableQueryPublicationOrigin(a, b *pubsub.QueryPublicationRestoreOrigin) bool {
+	return a != nil && b != nil && a.LogicalID == b.LogicalID && a.PhysicalID == b.PhysicalID &&
+		slices.Equal(a.ColumnSequences, b.ColumnSequences)
+}
+
+func tableQueryPublicationOriginWithCopyIdentity(source pubsub.QueryPublicationSource, extra *api.SchemaExtra) *pubsub.QueryPublicationRestoreOrigin {
+	origin := tableQueryPublicationOrigin(source)
+	if extra.GetCopyColumnOrigins().GetPhysicalId() != source.PhysicalID {
+		return origin
+	}
+	identities := make([]api.CopyColumnIdentity, len(source.Columns))
+	inherited := false
+	for i, column := range source.Columns {
+		identities[i] = api.ResolveCopyColumnIdentity(extra, source.PhysicalID, column.Sequence)
+		inherited = inherited || identities[i].PhysicalID != source.PhysicalID
+	}
+	if inherited {
+		origin.ColumnOrigins = identities
+	}
+	return origin
+}
+
 func matchesTableQueryPublicationHistory(frozen, before, historical pubsub.QueryPublicationSource) bool {
 	return sameTableQueryPublicationBinding(before, historical) || sameTableQueryPublicationBinding(frozen, historical) ||
-		frozen.RestoreOrigin != nil && reflect.DeepEqual(frozen.RestoreOrigin, tableQueryPublicationOrigin(historical))
+		sameTableQueryPublicationOrigin(frozen.RestoreOrigin, tableQueryPublicationOrigin(historical))
+}
+
+func matchesTableQueryPublicationCopyHistory(frozen, before, historical pubsub.QueryPublicationSource, beforeExtra, historicalExtra *api.SchemaExtra) bool {
+	if !sameTableQueryPublicationSourceContract(before, historical) {
+		return false
+	}
+	if len(historical.Columns) == 0 {
+		// A constant-only projection depends on the table's row set. Its
+		// table identity suffices because there are no source column bindings.
+		logicalID := historical.LogicalID
+		return logicalID != 0 && (before.LogicalID == logicalID || frozen.RestoreOrigin != nil && frozen.RestoreOrigin.LogicalID == logicalID)
+	}
+	prior := tableQueryPublicationOriginWithCopyIdentity(historical, historicalExtra)
+	return sameTableQueryPublicationCopyOrigin(tableQueryPublicationOriginWithCopyIdentity(before, beforeExtra), prior) ||
+		sameTableQueryPublicationCopyOrigin(frozen.RestoreOrigin, prior)
+}
+
+func sameTableQueryPublicationSourceContract(a, b pubsub.QueryPublicationSource) bool {
+	return a.Name == b.Name && slices.EqualFunc(a.Columns, b.Columns, func(a, b pubsub.QueryPublicationColumn) bool {
+		return a.Name == b.Name && reflect.DeepEqual(a.Type, b.Type)
+	})
+}
+
+// COPY provenance identifies the same column even when replacement assigns a
+// new sequence. A column missing provenance has only its own generation's
+// identity, so an older COPY without a certificate cannot create a match.
+func sameTableQueryPublicationCopyOrigin(a, b *pubsub.QueryPublicationRestoreOrigin) bool {
+	if a == nil || b == nil || a.LogicalID == 0 || a.LogicalID != b.LogicalID || a.PhysicalID == 0 || b.PhysicalID == 0 ||
+		len(a.ColumnSequences) == 0 || len(a.ColumnSequences) != len(b.ColumnSequences) {
+		return false
+	}
+	identity := func(origin *pubsub.QueryPublicationRestoreOrigin, i int) api.CopyColumnIdentity {
+		if len(origin.ColumnOrigins) == len(origin.ColumnSequences) {
+			return origin.ColumnOrigins[i]
+		}
+		return api.CopyColumnIdentity{PhysicalID: origin.PhysicalID, Sequence: origin.ColumnSequences[i]}
+	}
+	for i := range a.ColumnSequences {
+		if x, y := identity(a, i), identity(b, i); x.PhysicalID == 0 || x != y {
+			return false
+		}
+	}
+	return true
 }
 
 func matchesEarlierTableQueryPublication(frozen *pubsub.QueryPublicationDefinition, index int, historical pubsub.QueryPublicationSource,
@@ -277,7 +348,7 @@ func matchesEarlierTableQueryPublication(frozen *pubsub.QueryPublicationDefiniti
 	}
 	origin := current.RestoreOrigin
 	return previous.LogicalID == current.LogicalID || origin != nil &&
-		(previous.LogicalID == origin.LogicalID || reflect.DeepEqual(origin, previous.RestoreOrigin))
+		(previous.LogicalID == origin.LogicalID || sameTableQueryPublicationOrigin(origin, previous.RestoreOrigin))
 }
 
 func unchangedTableQueryPublicationSources(before, after *pubsub.QueryPublicationDefinition, restored int) bool {
@@ -323,13 +394,21 @@ func remapRestoredTableQueryPublication(candidate tableQueryPublicationRestoreCa
 	return &result
 }
 
+func marshalRestoredTableQueryPublication(ctx context.Context, definition *pubsub.QueryPublicationDefinition) ([]byte, error) {
+	raw, err := pubsub.MarshalQueryPublication(definition)
+	if err != nil || len(raw) <= pubsub.MaxQueryPublicationDefinitionBytes {
+		return raw, err
+	}
+	return nil, moerr.NewInvalidInput(ctx, "query publication definition exceeds catalog limit after table restore")
+}
+
 func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh BackgroundExec) error {
 	pending, _ := ctx.Value(tableQueryPublicationRestoreKey{}).(*tableQueryPublicationRestore)
 	if pending == nil {
 		return nil
 	}
 	for _, candidate := range pending.candidates {
-		bound, err := pending.bind(candidate.pub, candidate.frozen, nil)
+		bound, _, err := pending.bind(candidate.pub, candidate.frozen, nil)
 		if err != nil {
 			return err
 		}
@@ -346,12 +425,9 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 		if err := lockPublicationForAlter(ctx, bh, candidate.pub); err != nil {
 			return err
 		}
-		raw, err := json.Marshal(definition)
+		raw, err := marshalRestoredTableQueryPublication(ctx, definition)
 		if err != nil {
 			return err
-		}
-		if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
-			return moerr.NewInvalidInput(ctx, "query publication definition exceeds catalog limit after table restore")
 		}
 		sql := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition = unhex('%s') where account_id = %d and database_id = %d and pub_name = %s",
 			hex.EncodeToString(raw), candidate.pub.PubAccountId, candidate.pub.DbId, sqlquote.String(candidate.pub.PubName))

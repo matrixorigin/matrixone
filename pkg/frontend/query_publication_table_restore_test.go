@@ -13,6 +13,7 @@ package frontend
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -21,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
@@ -225,4 +227,99 @@ func TestTableQueryPublicationRestoreHistoricalDefinition(t *testing.T) {
 			require.False(t, matchesEarlierTableQueryPublication(current, 0, historical, bad))
 		})
 	}
+}
+
+func TestTableQueryPublicationRestoreCopyOrigins(t *testing.T) {
+	source := func(physical uint64, sequence uint32) pubsub.QueryPublicationSource {
+		return pubsub.QueryPublicationSource{Name: "orders", LogicalID: 5, PhysicalID: physical,
+			Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: sequence}}}
+	}
+	proof := func(physical uint64, sequence, birthSequence uint32) *api.SchemaExtra {
+		return &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: physical, Columns: []*api.CopyColumnOrigin{
+			{Sequence: sequence, OriginalPhysicalId: 5, OriginalSequence: birthSequence},
+		}}}
+	}
+	original, middle, latest := source(5, 1), source(9, 3), source(11, 2)
+	middleProof, latestProof := proof(9, 3, 1), proof(11, 2, 1)
+	require.True(t, matchesTableQueryPublicationCopyHistory(latest, latest, original, latestProof, nil))
+	require.True(t, matchesTableQueryPublicationCopyHistory(latest, latest, middle, latestProof, middleProof))
+	require.False(t, matchesTableQueryPublicationCopyHistory(latest, latest, original, nil, nil))
+	// A same-name replacement in the original table can reuse the snapshot's
+	// local sequence in a later COPY. The certificate still records a new birth.
+	reused := source(11, 1)
+	require.False(t, matchesTableQueryPublicationCopyHistory(reused, reused, original, proof(11, 1, 7), nil))
+	require.False(t, matchesTableQueryPublicationCopyHistory(reused, reused, original, middleProof, nil))
+
+	clone := source(20, 4)
+	clone.LogicalID = 20
+	require.False(t, matchesTableQueryPublicationCopyHistory(clone, clone, middle, middleProof, middleProof))
+	clone.RestoreOrigin = tableQueryPublicationOrigin(original)
+	require.True(t, matchesTableQueryPublicationCopyHistory(clone, clone, middle, nil, middleProof))
+	clone.RestoreOrigin = tableQueryPublicationOriginWithCopyIdentity(middle, middleProof)
+	require.True(t, matchesTableQueryPublicationCopyHistory(clone, clone, original, nil, nil))
+	differentTable := source(5, 1)
+	differentTable.LogicalID = 34
+	require.False(t, matchesTableQueryPublicationCopyHistory(clone, clone, differentTable, nil, nil))
+
+	// A constant-only publication grants this table's row set, with no
+	// column provenance to compare. A sibling clone owns a different row set.
+	original.Columns, latest.Columns, clone.Columns, differentTable.Columns = nil, nil, nil, nil
+	clone.RestoreOrigin = nil
+	require.True(t, matchesTableQueryPublicationCopyHistory(latest, latest, original, nil, nil))
+	require.False(t, matchesTableQueryPublicationCopyHistory(clone, clone, original, nil, nil))
+	clone.RestoreOrigin = tableQueryPublicationOrigin(original)
+	require.True(t, matchesTableQueryPublicationCopyHistory(clone, clone, original, nil, nil))
+	require.False(t, matchesTableQueryPublicationCopyHistory(clone, clone, differentTable, nil, nil))
+}
+
+func TestTableQueryPublicationRestoreCopyOriginCatalogLimit(t *testing.T) {
+	frozen := &pubsub.QueryPublicationDefinition{
+		ID: "9259fd04-e41c-4514-9bcb-4ad79a9ea052", Version: pubsub.QueryPublicationVersion,
+		SQL: "select orders.id from orders join customers on orders.id = customers.id",
+		Sources: []pubsub.QueryPublicationSource{
+			{Name: "customers", LogicalID: 8, PhysicalID: 12, Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 2}}},
+			{Name: "orders", LogicalID: 5, PhysicalID: 9, Columns: []pubsub.QueryPublicationColumn{{Name: "id", Sequence: 2}}},
+		},
+		Columns: []pubsub.QueryPublicationColumn{{Name: "id"}},
+	}
+	origin := &pubsub.QueryPublicationRestoreOrigin{LogicalID: 5, PhysicalID: 9, ColumnSequences: []uint32{2}}
+	otherOrigin := &pubsub.QueryPublicationRestoreOrigin{LogicalID: 8, PhysicalID: 12, ColumnSequences: []uint32{2}}
+	restored := *frozen
+	restored.Sources = []pubsub.QueryPublicationSource{frozen.Sources[0], frozen.Sources[1]}
+	restored.Sources[0].LogicalID, restored.Sources[0].PhysicalID = 19, 19
+	restored.Sources[0].RestoreOrigin = otherOrigin
+	restored.Sources[1].LogicalID, restored.Sources[1].PhysicalID = 18, 18
+	restored.Sources[1].RestoreOrigin = origin
+	minimal, err := json.Marshal(&restored)
+	require.NoError(t, err)
+	origin.ColumnOrigins = []api.CopyColumnIdentity{{PhysicalID: 5, Sequence: 1}}
+	otherOrigin.ColumnOrigins = []api.CopyColumnIdentity{{PhysicalID: 8, Sequence: 1}}
+	belowLimit, err := marshalRestoredTableQueryPublication(t.Context(), &restored)
+	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(string(belowLimit), "ColumnOrigins"))
+
+	baseSQL := restored.SQL
+	copyOriginOverhead := (len(belowLimit) - len(minimal)) / 2
+	restored.SQL += strings.Repeat(" ", pubsub.MaxQueryPublicationDefinitionBytes-len(minimal)-copyOriginOverhead)
+	trimmed, err := marshalRestoredTableQueryPublication(t.Context(), &restored)
+	require.NoError(t, err)
+	require.Len(t, trimmed, pubsub.MaxQueryPublicationDefinitionBytes)
+	require.Equal(t, 1, strings.Count(string(trimmed), "ColumnOrigins"))
+
+	restored.SQL = baseSQL + strings.Repeat(" ", pubsub.MaxQueryPublicationDefinitionBytes-len(minimal))
+	trimmed, err = marshalRestoredTableQueryPublication(t.Context(), &restored)
+	require.NoError(t, err)
+	require.Len(t, trimmed, pubsub.MaxQueryPublicationDefinitionBytes)
+	loaded, err := pubsub.DecodeQueryPublication(string(trimmed))
+	require.NoError(t, err)
+	require.True(t, sameTableQueryPublicationOrigin(loaded.Sources[0].RestoreOrigin, otherOrigin))
+	require.True(t, sameTableQueryPublicationOrigin(loaded.Sources[1].RestoreOrigin, origin))
+	require.Empty(t, loaded.Sources[0].RestoreOrigin.ColumnOrigins)
+	require.Empty(t, loaded.Sources[1].RestoreOrigin.ColumnOrigins)
+	require.Len(t, origin.ColumnOrigins, 1)
+	require.Len(t, otherOrigin.ColumnOrigins, 1)
+
+	restored.SQL += " "
+	_, err = marshalRestoredTableQueryPublication(t.Context(), &restored)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }

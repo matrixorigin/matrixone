@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 func publicationCatalogProjection(ctx context.Context, bh BackgroundExec, sql string, restoreTS int64) string {
@@ -135,8 +136,15 @@ func lockQueryPublicationSources(ctx context.Context, bh BackgroundExec, binding
 func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 	meta *plan2.SubscriptionMeta, name string, snapshot *plan2.Snapshot,
 ) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	obj, def, _, err := tcc.resolveQueryPublicationSource(meta, name, snapshot)
+	return obj, def, err
+}
+
+func (tcc *TxnCompilerContext) resolveQueryPublicationSource(
+	meta *plan2.SubscriptionMeta, name string, snapshot *plan2.Snapshot,
+) (*plan2.ObjectRef, *plan2.TableDef, engine.Relation, error) {
 	if meta.DbName == "" || meta.QueryDatabaseId == 0 || defines.IsTempTableName(name) {
-		return nil, nil, moerr.NewInvalidInput(tcc.GetContext(), "invalid query publication source")
+		return nil, nil, nil, moerr.NewInvalidInput(tcc.GetContext(), "invalid query publication source")
 	}
 	ctx := defines.AttachAccountId(tcc.GetContext(), uint32(meta.AccountId))
 	txn := tcc.GetTxnHandler().GetTxn()
@@ -145,23 +153,23 @@ func (tcc *TxnCompilerContext) ResolveQueryPublicationSource(
 	}
 	db, err := tcc.GetTxnHandler().GetStorage().Database(ctx, meta.DbName, txn)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if db.IsSubscription(ctx) || db.GetDatabaseId(ctx) != strconv.FormatUint(meta.QueryDatabaseId, 10) {
-		return nil, nil, moerr.NewBadDB(ctx, meta.DbName)
+		return nil, nil, nil, moerr.NewBadDB(ctx, meta.DbName)
 	}
 	table, err := db.Relation(ctx, name, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	def := table.GetTableDef(ctx)
 	if def == nil {
-		return nil, nil, moerr.NewInvalidInput(ctx, "query publication source definition is unavailable")
+		return nil, nil, nil, moerr.NewInvalidInput(ctx, "query publication source definition is unavailable")
 	}
 	return &plan2.ObjectRef{
 		SchemaName: meta.DbName, ObjName: name, Obj: int64(table.GetTableID(ctx)),
 		PubInfo: &plan.PubInfo{TenantId: meta.AccountId},
-	}, def, nil
+	}, def, table, nil
 }
 
 func queryPublicationSubscriptionAtStatement(

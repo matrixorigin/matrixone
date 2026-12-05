@@ -479,7 +479,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 				return err
 			}
 		}
-		encoded, encodeErr := json.Marshal(definition)
+		encoded, encodeErr := pubsub.MarshalQueryPublication(definition)
 		if encodeErr != nil {
 			return encodeErr
 		}

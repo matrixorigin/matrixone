@@ -36,7 +36,9 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		next, want uint32
-	}{{"retain high-water mark", 31, 31}, {"advance over largest sequence", 3, 10}} {
+		alterNote  bool
+	}{{"retain high-water mark", 31, 31, true}, {"advance over largest sequence", 3, 10, true},
+		{"rewrite private replacement before commit", 31, 31, false}} {
 		t.Run(tc.name, func(t *testing.T) {
 			txn := newTransactionWithActivePKTableForTest(t, "pk")
 			defer txn.closeWorkspaceAllocation()
@@ -65,8 +67,9 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 				&engine.AttributeDef{Attr: engine.Attribute{Name: "pk", Seqnum: 3, Type: typ, Primary: true}},
 				&engine.AttributeDef{Attr: engine.Attribute{Name: "original", Seqnum: 0, Type: typ}},
 			}
-			extra := &api.SchemaExtra{NextColSeqnum: tc.next}
-			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, true, extra, tableCatalogOwnership{}))
+			extra := &api.SchemaExtra{NextColSeqnum: tc.next, CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 45,
+				Columns: []*api.CopyColumnOrigin{{Sequence: 9, OriginalPhysicalId: 30, OriginalSequence: 2}}}}
+			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, tc.alterNote, extra, tableCatalogOwnership{}))
 			recreated := txn.tableOps.existAndActive(genTableKey(1, "evolved", 7, "db"))
 			require.NotNil(t, recreated)
 			require.Equal(t, tc.want, recreated.extraInfo.NextColSeqnum)
@@ -77,7 +80,9 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 			written := txn.writes[1].bat
 			seq := vector.MustFixedColWithTypeCheck[uint16](written.Vecs[1+catalog.MO_COLUMNS_ATT_SEQNUM_IDX])
 			require.Equal(t, []uint16{9, 3, 0, objectio.SEQNUM_ROWID}, seq)
-			require.Equal(t, tc.want, api.MustUnmarshalTblExtra(txn.writes[0].bat.Vecs[1+catalog.MO_TABLES_EXTRA_INFO_IDX].GetBytesAt(0)).NextColSeqnum)
+			persisted := api.MustUnmarshalTblExtra(txn.writes[0].bat.Vecs[1+catalog.MO_TABLES_EXTRA_INFO_IDX].GetBytesAt(0))
+			require.Equal(t, tc.want, persisted.NextColSeqnum)
+			require.Equal(t, api.CopyColumnIdentity{PhysicalID: 30, Sequence: 2}, api.ResolveCopyColumnIdentity(persisted, 45, 9))
 		})
 	}
 }
@@ -110,4 +115,24 @@ func TestCreateIndexTableKeepsOwnLogicalIdentity(t *testing.T) {
 	rel, err := db.Relation(ctx, name, nil)
 	require.NoError(t, err)
 	require.Equal(t, uint64(101), rel.GetTableDef(ctx).GetLogicalId())
+}
+
+func TestPhysicalCopyColumnOrigins(t *testing.T) {
+	definitions := []engine.TableDef{
+		&engine.AttributeDef{Attr: engine.Attribute{Name: "new_first", Type: types.T_int32.ToType()}},
+		&engine.AttributeDef{Attr: engine.Attribute{Name: "Kept", Type: types.T_int32.ToType()}},
+	}
+	columns, err := catalog.GenColumnsFromDefs(1, "replica", "db", 33, 4, definitions)
+	require.NoError(t, err)
+	byName := map[string]api.CopyColumnIdentity{"kept": {PhysicalID: 22, Sequence: 0}}
+	ctx := api.WithCopyColumnOrigins(t.Context(), "db", "replica", 22, byName)
+	require.Nil(t, api.CopyColumnOriginsForTable(ctx, "other_db", "replica", 33, 22))
+	require.Nil(t, api.CopyColumnOriginsForTable(ctx, "db", "index", 33, 22))
+	require.Nil(t, api.CopyColumnOriginsForTable(ctx, "db", "replica", 33, 30))
+	extra := &api.SchemaExtra{CopyColumnOrigins: physicalCopyColumnOrigins(33, columns,
+		api.CopyColumnOriginsForTable(ctx, "db", "replica", 33, 22))}
+	durable := api.MustUnmarshalTblExtra(api.MustMarshalTblExtra(api.CloneExtra(extra)))
+	require.Equal(t, api.CopyColumnIdentity{PhysicalID: 22, Sequence: 0}, api.ResolveCopyColumnIdentity(durable, 33, 1))
+	require.Equal(t, api.CopyColumnIdentity{PhysicalID: 33, Sequence: 0}, api.ResolveCopyColumnIdentity(durable, 33, 0))
+	require.Equal(t, api.CopyColumnIdentity{PhysicalID: 99, Sequence: 1}, api.ResolveCopyColumnIdentity(durable, 99, 1))
 }

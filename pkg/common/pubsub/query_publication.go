@@ -22,6 +22,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
@@ -63,6 +64,9 @@ type QueryPublicationRestoreOrigin struct {
 	LogicalID       uint64
 	PhysicalID      uint64
 	ColumnSequences []uint32 `json:",omitempty"`
+	// ColumnOrigins is present when the original snapshot itself was taken
+	// after a COPY. Older origins use the physical IDs and sequences above.
+	ColumnOrigins []api.CopyColumnIdentity `json:",omitempty"`
 }
 
 type QueryPublicationDefinition struct {
@@ -76,6 +80,32 @@ type QueryPublicationDefinition struct {
 	Columns               []QueryPublicationColumn
 	// Unavailable records a restored definition already stale in its snapshot.
 	Unavailable bool `json:",omitempty"`
+}
+
+// MarshalQueryPublication preserves the exact restore origins and discards
+// optional COPY origins only when necessary to fit the catalog limit. The
+// caller handles definitions that remain oversized after this compaction.
+func MarshalQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
+	raw, err := json.Marshal(definition)
+	if err != nil || len(raw) <= MaxQueryPublicationDefinitionBytes {
+		return raw, err
+	}
+	compact := *definition
+	compact.Sources = slices.Clone(definition.Sources)
+	for index, source := range definition.Sources {
+		origin := source.RestoreOrigin
+		if origin == nil || len(origin.ColumnOrigins) == 0 {
+			continue
+		}
+		exact := *origin
+		exact.ColumnOrigins = nil
+		compact.Sources[index].RestoreOrigin = &exact
+		raw, err = json.Marshal(&compact)
+		if err != nil || len(raw) <= MaxQueryPublicationDefinitionBytes {
+			break
+		}
+	}
+	return raw, err
 }
 
 func (c QueryPublicationColumn) MatchesSource(col *plan.ColDef) bool {
@@ -139,8 +169,12 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 		if _, duplicate := seen[source.Name]; duplicate || source.Name == "" || source.LogicalID == 0 {
 			return nil, moerr.NewInvalidInputNoCtx("invalid query publication source")
 		}
-		if origin := source.RestoreOrigin; origin != nil && (origin.LogicalID == 0 || origin.PhysicalID == 0 || len(origin.ColumnSequences) != len(source.Columns)) {
-			return nil, moerr.NewInvalidInputNoCtx("invalid query publication restore origin")
+		if origin := source.RestoreOrigin; origin != nil {
+			if origin.LogicalID == 0 || origin.PhysicalID == 0 || len(origin.ColumnSequences) != len(source.Columns) ||
+				len(origin.ColumnOrigins) != 0 && len(origin.ColumnOrigins) != len(source.Columns) ||
+				slices.ContainsFunc(origin.ColumnOrigins, func(column api.CopyColumnIdentity) bool { return column.PhysicalID == 0 }) {
+				return nil, moerr.NewInvalidInputNoCtx("invalid query publication restore origin")
+			}
 		}
 		seen[source.Name] = struct{}{}
 	}

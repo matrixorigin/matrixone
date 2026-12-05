@@ -18,17 +18,49 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
+
+// queryPublicationCopyColumnOrigins records only columns that the COPY plan
+// maps from the actual source schema. Names and types alone also match a
+// same-name DROP/ADD, which must receive its own identity.
+func queryPublicationCopyColumnOrigins(old, next *plan.TableDef, extra *api.SchemaExtra, retained map[uint64]*plan.ColDef) map[string]api.CopyColumnIdentity {
+	if old.GetTableType() != catalog.SystemOrdinaryRel || old.GetTblId() == 0 {
+		return nil
+	}
+	nextByName := make(map[string]*plan.ColDef, len(next.GetCols()))
+	for _, column := range next.GetCols() {
+		if column != nil {
+			nextByName[column.Name] = column
+		}
+	}
+	origins := make(map[string]api.CopyColumnIdentity)
+	for _, column := range old.GetCols() {
+		if column == nil {
+			continue
+		}
+		mapped := retained[column.ColId]
+		if mapped == nil {
+			continue
+		}
+		contract := pubsub.QueryPublicationColumn{Name: column.Name, Sequence: column.Seqnum, Type: column.Typ}
+		contract.Type.Table = ""
+		if contract.MatchesSourceType(column) && contract.MatchesSourceType(nextByName[mapped.Name]) {
+			origins[strings.ToLower(mapped.Name)] = api.ResolveCopyColumnIdentity(extra, old.TblId, column.Seqnum)
+		}
+	}
+	return origins
+}
 
 func queryPublicationCopyColumnChanges(old, next *plan.TableDef, retained map[uint64]*plan.ColDef) (changes map[string]*plan.ColDef, introduced bool) {
 	nextColumns := make(map[string]*plan.ColDef, len(next.GetCols()))
@@ -156,7 +188,7 @@ func (c *Compile) reconcileQueryPublicationRebuiltColumns(old, next *plan.TableD
 			if !changed {
 				continue
 			}
-			raw, err := json.Marshal(definition)
+			raw, err := pubsub.MarshalQueryPublication(definition)
 			if err != nil {
 				return err
 			}

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
@@ -100,4 +101,28 @@ func TestQueryPublicationCopyColumnContinuityUsesMapping(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, changed)
 	})
+}
+
+func TestQueryPublicationCopyColumnOriginsUsesRetainedColumns(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int32)}
+	kept := &plan.ColDef{Name: "kept", ColId: 4, Seqnum: 3, Typ: typ}
+	replaced := &plan.ColDef{Name: "replaced", ColId: 5, Seqnum: 4, Typ: typ}
+	old := &plan.TableDef{TblId: 11, LogicalId: 5, TableType: catalog.SystemOrdinaryRel,
+		Cols: []*plan.ColDef{kept, replaced}}
+	next := &plan.TableDef{TblId: 15, LogicalId: 5, TableType: catalog.SystemOrdinaryRel,
+		Cols: []*plan.ColDef{{Name: "replaced", Seqnum: 4, Typ: typ}, {Name: "kept", Seqnum: 1, Typ: typ}}}
+	prior := &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 11, Columns: []*api.CopyColumnOrigin{
+		{Sequence: 3, OriginalPhysicalId: 5, OriginalSequence: 2},
+	}}}
+	retained := map[uint64]*plan.ColDef{kept.ColId: kept}
+	require.Equal(t, map[string]api.CopyColumnIdentity{"kept": {PhysicalID: 5, Sequence: 2}},
+		queryPublicationCopyColumnOrigins(old, next, prior, retained))
+	require.Equal(t, map[string]api.CopyColumnIdentity{"kept": {PhysicalID: 11, Sequence: 3}},
+		queryPublicationCopyColumnOrigins(old, next, nil, retained))
+	next.Cols[1].Name = "renamed"
+	retained[kept.ColId] = next.Cols[1]
+	require.Equal(t, map[string]api.CopyColumnIdentity{"renamed": {PhysicalID: 5, Sequence: 2}},
+		queryPublicationCopyColumnOrigins(old, next, prior, retained))
+	next.Cols[1].Typ.Width++
+	require.Empty(t, queryPublicationCopyColumnOrigins(old, next, prior, retained))
 }
