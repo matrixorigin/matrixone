@@ -132,10 +132,11 @@ func (task *FnTask) Execute(ctx context.Context) error {
 
 type ScopedFnTask struct {
 	*FnTask
-	scope    *common.ID
-	cancelFn FuncT
-	once     sync.Once
-	err      error
+	scope       *common.ID
+	cancelFn    FuncT
+	cancelSlots chan struct{}
+	once        sync.Once
+	err         error
 }
 
 func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT) *ScopedFnTask {
@@ -153,13 +154,36 @@ func NewScopedFnTask(ctx *Context, taskType TaskType, scope *common.ID, fn FuncT
 
 func (task *ScopedFnTask) Scope() *common.ID { return task.scope }
 
+func (task *ScopedFnTask) reserveCancellation(slots chan struct{}) bool {
+	if task.cancelFn == nil {
+		return true
+	}
+	select {
+	case slots <- struct{}{}:
+		task.cancelSlots = slots
+		return true
+	default:
+		return false
+	}
+}
+
+func (task *ScopedFnTask) releaseCancellation() {
+	if task.cancelSlots != nil {
+		<-task.cancelSlots
+		task.cancelSlots = nil
+	}
+}
+
 // Execute and Cancel share one terminal execution when a cancellation callback
 // is configured. A final worker rejection therefore runs the same cleanup once.
 func (task *ScopedFnTask) Execute(ctx context.Context) error {
 	if task.cancelFn == nil {
 		return task.Fn()
 	}
-	task.once.Do(func() { task.err = task.Fn() })
+	task.once.Do(func() {
+		defer task.releaseCancellation()
+		task.err = task.Fn()
+	})
 	return task.err
 }
 
@@ -167,7 +191,10 @@ func (task *ScopedFnTask) Cancel() error {
 	if task.cancelFn == nil {
 		return nil
 	}
-	task.once.Do(func() { task.err = task.cancelFn() })
+	task.once.Do(func() {
+		defer task.releaseCancellation()
+		task.err = task.cancelFn()
+	})
 	return task.err
 }
 

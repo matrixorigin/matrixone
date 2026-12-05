@@ -52,11 +52,16 @@ type TaskScheduler interface {
 	GetPenddingLSNCnt() uint64
 }
 
+// cancellationConcurrency bounds admitted asynchronous cleanups and allows the
+// accepted cleanup batch to drain concurrently during shutdown.
+const cancellationConcurrency = 4
+
 type BaseScheduler struct {
 	ops.OpWorker
 	idAlloc     *common.IdAllocator
 	Dispatchers map[TaskType]Dispatcher
 	cancelC     chan Task
+	cancelSlots chan struct{}
 	cancelWG    sync.WaitGroup
 	stopOnce    sync.Once
 }
@@ -66,20 +71,23 @@ func NewBaseScheduler(ctx context.Context, name string) *BaseScheduler {
 		OpWorker:    *ops.NewOpWorker(ctx, name),
 		idAlloc:     common.NewIdAllocator(1),
 		Dispatchers: make(map[TaskType]Dispatcher),
-		cancelC:     make(chan Task, ops.QueueSize),
+		cancelC:     make(chan Task, cancellationConcurrency),
+		cancelSlots: make(chan struct{}, cancellationConcurrency),
 	}
 	scheduler.ExecFunc = scheduler.doDispatch
 	return scheduler
 }
 
 func (s *BaseScheduler) Start() {
-	s.cancelWG.Add(1)
-	go func() {
-		defer s.cancelWG.Done()
-		for task := range s.cancelC {
-			RejectTask(task)
-		}
-	}()
+	for i := 0; i < cancellationConcurrency; i++ {
+		s.cancelWG.Add(1)
+		go func() {
+			defer s.cancelWG.Done()
+			for task := range s.cancelC {
+				RejectTask(task)
+			}
+		}()
+	}
 	s.OpWorker.Start()
 }
 
@@ -89,7 +97,16 @@ func (s *BaseScheduler) RegisterDispatcher(t TaskType, dispatcher Dispatcher) {
 
 func (s *BaseScheduler) Schedule(task Task) error {
 	// task.AttachID(s.idAlloc())
+	scoped, ok := task.(*ScopedFnTask)
+	if ok && !scoped.reserveCancellation(s.cancelSlots) {
+		// Without a reservation the caller retains cleanup ownership and handles
+		// this immediate scheduling rejection synchronously.
+		return ErrSchedule
+	}
 	if !s.SendOp(task) {
+		if ok {
+			scoped.releaseCancellation()
+		}
 		return ErrSchedule
 	}
 	return nil
@@ -102,10 +119,20 @@ func (s *BaseScheduler) doDispatch(op iops.IOp) {
 		logutil.Errorf("No dispatcher found for %d[T] Task", task.Type())
 		panic(ErrDispatcherNotFound)
 	}
-	if !dispatcher.Dispatch(task) {
-		// Only the dispatch goroutine sends here. A full queue applies bounded
-		// backpressure without running cancellation on the dispatch goroutine.
-		s.cancelC <- task
+	if dispatcher.Dispatch(task) {
+		return
+	}
+	scoped, ok := task.(*ScopedFnTask)
+	if !ok || scoped.cancelFn == nil {
+		RejectTask(task)
+		return
+	}
+	select {
+	case s.cancelC <- task:
+	default:
+		// Every accepted slow cleanup owns a reservation until Execute or Cancel
+		// finishes, which guarantees queue capacity at this point.
+		panic("tae: cancellation reservation invariant violated")
 	}
 }
 

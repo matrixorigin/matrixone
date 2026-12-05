@@ -28,17 +28,11 @@ import (
 )
 
 type rejectingDispatcher struct {
-	handler    *BaseTaskHandler
-	onDispatch func()
+	handler *BaseTaskHandler
 }
 
-func (d rejectingDispatcher) Dispatch(task Task) bool {
-	if d.onDispatch != nil {
-		d.onDispatch()
-	}
-	return d.handler.Enqueue(task)
-}
-func (rejectingDispatcher) Close() error { return nil }
+func (d rejectingDispatcher) Dispatch(task Task) bool { return d.handler.Enqueue(task) }
+func (rejectingDispatcher) Close() error              { return nil }
 
 func TestScopedFnTaskCancelAndExecuteRunOnce(t *testing.T) {
 	sentinel := errors.New("sentinel")
@@ -197,37 +191,24 @@ func TestScopedFnTaskRejectionDrainOnSchedulerStop(t *testing.T) {
 		}
 		for i := 0; i < taskCount; i++ {
 			task := NewScopedFnTask(&Context{CancelCB: cleanup}, IOTask, nil, cleanup)
-			require.NoError(t, scheduler.Schedule(task))
+			if err := scheduler.Schedule(task); err != nil {
+				require.ErrorIs(t, err, ErrSchedule)
+				require.NoError(t, cleanup())
+			}
 		}
 	}()
 	require.Equal(t, int32(taskCount), runs.Load())
 }
 
-func TestScopedFnTaskRejectionBackpressureAndRecovery(t *testing.T) {
+func TestScopedFnTaskRejectionOverloadDoesNotBlockDispatch(t *testing.T) {
 	ctx := context.Background()
 	handler := NewBaseEventHandler(ctx, "io-full")
 	handler.OpC = make(chan iops.IOp, 1)
 	handler.State.Store(ops.RUNNING)
 	require.True(t, handler.SendOp(NewFnTask(&Context{}, MockTask, func() error { return nil })))
 
-	var dispatches atomic.Int32
-	secondDispatch := make(chan struct{})
-	thirdDispatch := make(chan struct{})
-	dispatcher := rejectingDispatcher{
-		handler: handler,
-		onDispatch: func() {
-			switch dispatches.Add(1) {
-			case 2:
-				close(secondDispatch)
-			case 3:
-				close(thirdDispatch)
-			}
-		},
-	}
 	scheduler := NewBaseScheduler(ctx, "scheduler")
-	// An unbuffered rejection queue makes the backpressure boundary deterministic.
-	scheduler.cancelC = make(chan Task)
-	scheduler.RegisterDispatcher(IOTask, dispatcher)
+	scheduler.RegisterDispatcher(IOTask, rejectingDispatcher{handler: handler})
 	scheduler.Start()
 	defer scheduler.Stop()
 
@@ -237,49 +218,92 @@ func TestScopedFnTaskRejectionBackpressureAndRecovery(t *testing.T) {
 		releaseOnce.Do(func() { close(releaseCleanup) })
 	}
 	defer release()
-	var runs atomic.Int32
-	firstCleanupStarted := make(chan struct{})
-	allCleaned := make(chan struct{})
+	started := make(chan struct{}, cancellationConcurrency)
 	cleanup := func() error {
-		switch runs.Add(1) {
-		case 1:
-			close(firstCleanupStarted)
-			<-releaseCleanup
-		case 3:
-			close(allCleaned)
-		}
+		started <- struct{}{}
+		<-releaseCleanup
 		return nil
 	}
-	for i := 0; i < 3; i++ {
-		task := NewScopedFnTask(&Context{CancelCB: cleanup}, IOTask, nil, cleanup)
+	tasks := make([]*ScopedFnTask, 0, cancellationConcurrency)
+	for i := 0; i < cancellationConcurrency; i++ {
+		task := NewScopedFnTask(&Context{Waitable: true, CancelCB: cleanup}, IOTask, nil, cleanup)
 		require.NoError(t, scheduler.Schedule(task))
-		switch i {
-		case 0:
-			select {
-			case <-firstCleanupStarted:
-			case <-time.After(2 * time.Second):
-				t.Fatal("first cleanup did not start")
-			}
-		case 1:
-			select {
-			case <-secondDispatch:
-			case <-time.After(2 * time.Second):
-				t.Fatal("second rejection was not dispatched")
-			}
+		tasks = append(tasks, task)
+	}
+	for i := 0; i < cancellationConcurrency; i++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancellation workers did not start the accepted cleanups")
 		}
 	}
-	require.Equal(t, int32(2), dispatches.Load())
-	require.Equal(t, int32(1), runs.Load())
-	release()
-	select {
-	case <-thirdDispatch:
-	case <-time.After(2 * time.Second):
-		t.Fatal("dispatch did not recover after cleanup released capacity")
+
+	var overflowRuns atomic.Int32
+	overflowCleanup := func() error {
+		overflowRuns.Add(1)
+		return nil
 	}
+	overflow := NewScopedFnTask(&Context{CancelCB: overflowCleanup}, IOTask, nil, overflowCleanup)
+	require.ErrorIs(t, scheduler.Schedule(overflow), ErrSchedule)
+	require.NoError(t, overflow.Cancel())
+	require.Equal(t, int32(1), overflowRuns.Load())
+
+	ordinary := NewFnTask(&Context{Waitable: true}, IOTask, func() error { return nil })
+	require.NoError(t, scheduler.Schedule(ordinary))
+	ordinaryDone := make(chan error, 1)
+	go func() { ordinaryDone <- ordinary.WaitDone(ctx) }()
 	select {
-	case <-allCleaned:
+	case err := <-ordinaryDone:
+		require.ErrorIs(t, err, ErrTaskHandleEnqueue)
 	case <-time.After(2 * time.Second):
-		t.Fatal("queued cancellations did not drain after capacity recovered")
+		t.Fatal("ordinary rejection queued behind slow cleanups")
+	}
+
+	release()
+	for _, task := range tasks {
+		require.ErrorIs(t, task.WaitDone(ctx), ErrTaskHandleEnqueue)
+	}
+}
+
+func TestScopedFnTaskReservationReleasedAfterExecute(t *testing.T) {
+	ctx := context.Background()
+	handler := NewBaseEventHandler(ctx, "io")
+	handler.Start()
+	dispatcher := NewBaseDispatcher()
+	dispatcher.RegisterHandler(IOTask, handler)
+	scheduler := NewBaseScheduler(ctx, "scheduler")
+	scheduler.RegisterDispatcher(IOTask, dispatcher)
+	scheduler.Start()
+	defer scheduler.Stop()
+
+	const taskCount = 2 * cancellationConcurrency
+	var executes atomic.Int32
+	var cancels atomic.Int32
+	for i := 0; i < taskCount; i++ {
+		execute := func() error {
+			executes.Add(1)
+			return nil
+		}
+		cancel := func() error {
+			cancels.Add(1)
+			return nil
+		}
+		task := NewScopedFnTask(&Context{Waitable: true, CancelCB: cancel}, IOTask, nil, execute)
+		require.NoError(t, scheduler.Schedule(task))
+		require.NoError(t, task.WaitDone(ctx))
+	}
+	require.Equal(t, int32(taskCount), executes.Load())
+	require.Zero(t, cancels.Load())
+	require.Equal(t, 0, len(scheduler.cancelSlots))
+}
+
+func TestScopedFnTaskReservationReleasedOnScheduleFailure(t *testing.T) {
+	scheduler := NewBaseScheduler(context.Background(), "scheduler")
+	cleanup := func() error { return nil }
+	for i := 0; i < 2*cancellationConcurrency; i++ {
+		task := NewScopedFnTask(&Context{CancelCB: cleanup}, IOTask, nil, cleanup)
+		require.ErrorIs(t, scheduler.Schedule(task), ErrSchedule)
+		require.Equal(t, 0, len(scheduler.cancelSlots))
 	}
 }
 
