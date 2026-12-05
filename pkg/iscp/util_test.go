@@ -282,6 +282,34 @@ func TestRowFromVector(t *testing.T) {
 
 }
 
+func TestHistoricalRowValuesConvertIntoSQL(t *testing.T) {
+	m := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", m)
+	bat, expected := mockUtilVector(t, proc)
+	// Historical rows use GetAny; live batches use ExportValue. Both forms
+	// must produce the same SQL literals for an MV refresh.
+	for _, index := range []int{0, 2, 3, 4, 5, 6, 7} {
+		value := vector.GetAny(bat.Vecs[index], 0, true)
+		got, err := convertColIntoSql(t.Context(), value, bat.Vecs[index].GetType(), nil)
+		require.NoError(t, err)
+		require.Equal(t, expected[index], string(got))
+	}
+	for _, tc := range []struct {
+		typ   types.T
+		value any
+	}{
+		{types.T_bf16, types.BF16FromFloat32(1.5)},
+		{types.T_float16, types.Float16(0x3e00)},
+		{types.T_float8, types.Float8(0)},
+		{types.T_float4, types.Float4(0)},
+	} {
+		got, err := convertColIntoSql(t.Context(), tc.value, ptrType(tc.typ.ToType()), nil)
+		require.NoError(t, err)
+		_, err = mysql.ParseOne(t.Context(), "SELECT "+string(got), 1)
+		require.NoError(t, err)
+	}
+}
+
 // TestExtractRowNative checks that the temporal / decimal / uuid types come out as their
 // exact native Go value, which binary CDC consumers (the WAND retrieval index) encode and
 // convertColIntoSql writes as SQL.
