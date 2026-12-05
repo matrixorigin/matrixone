@@ -10,6 +10,62 @@
 
 const active = new Set(['queued', 'in_progress', 'pending', 'waiting', 'requested']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const identityRetryDelayMs = 5_000;
+const cleanupRetryBudgetMs = 2 * identityRetryDelayMs;
+
+function globalThrottle(error) {
+  const headers = error?.response?.headers ?? {};
+  return error?.status === 429 || headers['x-ratelimit-remaining'] === '0' ||
+    (error?.status === 403 && (headers['retry-after'] !== undefined ||
+      /^api rate limit exceeded|secondary rate limit/i.test(error.message ?? '')));
+}
+
+function retryAfterMs(error) {
+  const value = error?.response?.headers?.['retry-after'];
+  if (value === undefined) return undefined;
+  const hint = String(value).trim();
+  if (/^\d+$/.test(hint)) return Number(hint) * 1000;
+  const retryAt = /GMT$/i.test(hint) ? Date.parse(hint) : NaN;
+  return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : Infinity;
+}
+
+function readRecovery(wait) {
+  let remaining = cleanupRetryBudgetMs;
+  async function pause(delay) {
+    if (!Number.isFinite(delay) || delay > remaining) return false;
+    remaining -= delay;
+    await wait(delay);
+    return true;
+  }
+  async function cooldown(error, backoff = 0) {
+    const headers = error.response?.headers ?? {};
+    let delay = retryAfterMs(error);
+    if (headers['x-ratelimit-remaining'] === '0') {
+      const reset = headers['x-ratelimit-reset'];
+      if (!/^\d+$/.test(String(reset))) throw error;
+      delay = Math.max(delay ?? 0, Number(reset) * 1000 - Date.now());
+    } else if (delay === undefined) {
+      delay = 60_000;
+    }
+    backoff = Math.max(identityRetryDelayMs, delay, backoff * 2);
+    if (!await pause(backoff)) throw error;
+    return backoff;
+  }
+  return {
+    get remaining() { return remaining; },
+    pause,
+    cooldown,
+    async read(operation) {
+      let backoff = 0;
+      for (;;) {
+        try { return await operation(); } catch (error) {
+          if (!globalThrottle(error)) throw error;
+          backoff = await cooldown(error, backoff);
+        }
+      }
+    },
+  };
+}
 
 // Match entrypoint's head-repository/branch concurrency identity, never branch
 // name alone (two forks can have identically named branches). Run IDs order new
@@ -28,10 +84,11 @@ async function releaseSupersededRuns({ github, context, core, runId, wait = slee
   if (!/^[1-9][0-9]*$/.test(String(runId)) || !Number.isSafeInteger(Number(runId))) {
     throw new Error('Invalid successor run ID');
   }
+  const recovery = readRecovery(wait);
   const repo = context.repo;
   const get = async id => (await github.rest.actions.getWorkflowRun({ ...repo, run_id: id })).data;
-  const successor = await get(Number(runId));
-  const workflow = (await github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' })).data;
+  const successor = await recovery.read(() => get(Number(runId)));
+  const workflow = (await recovery.read(() => github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' }))).data;
   if (successor.workflow_id !== workflow.id || successor.event !== 'pull_request_target' ||
       !successor.head_repository?.id || !successor.head_branch) {
     throw new Error('Successor must be a MatrixOne ALL CI pull_request_target run');
@@ -39,24 +96,24 @@ async function releaseSupersededRuns({ github, context, core, runId, wait = slee
   if (!active.has(successor.status)) return;
 
   const matches = run => isSuperseded(run, successor);
-  const candidates = await findActiveRuns(github, repo, workflow.id, successor.head_branch, matches);
+  const candidates = await findActiveRuns(github, repo, workflow.id, successor.head_branch, matches, recovery);
   const stillCurrent = async () => {
     const current = await get(successor.id);
     return active.has(current.status) && current.run_attempt === successor.run_attempt;
   };
-  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait });
+  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery });
 }
 
 // Both policies use the same bounded discovery, teardown grace and escalation.
-async function findActiveRuns(github, repo, workflowId, branch, matches) {
+async function findActiveRuns(github, repo, workflowId, branch, matches, recovery) {
   const candidates = new Map();
   // Bound discovery to active runs of this workflow and branch. Reject an
   // unexpectedly incomplete response rather than silently claiming recovery.
   for (const status of active) {
-    const { data } = await github.rest.actions.listWorkflowRuns({
+    const { data } = await recovery.read(() => github.rest.actions.listWorkflowRuns({
       ...repo, workflow_id: workflowId, branch,
       event: 'pull_request_target', status, per_page: 100,
-    });
+    }));
     if (data.total_count > 100) throw new Error('Too many active runs; inspect cancellation manually');
     for (const run of data.workflow_runs) {
       if (matches(run)) candidates.set(run.id, run);
@@ -70,6 +127,7 @@ async function releaseClosedPullRequestRuns({ github, context, core, wait = slee
   if (context.payload.action !== 'closed' || !closed?.number || !closed.closed_at) {
     throw new Error('Expected a closed pull request event');
   }
+  const recovery = readRecovery(wait);
   const repo = context.repo;
   const stillCurrent = async () => {
     const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: closed.number });
@@ -83,19 +141,41 @@ async function releaseClosedPullRequestRuns({ github, context, core, wait = slee
     });
     return open.length === 0;
   };
-  if (!await stillCurrent()) return;
-  const workflow = (await github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' })).data;
+  if (!await recovery.read(stillCurrent)) return;
+  const workflow = (await recovery.read(() => github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' }))).data;
   const matches = run => active.has(run.status) && run.event === 'pull_request_target' &&
     run.workflow_id === workflow.id && run.head_repository?.id === closed.head.repo.id &&
     run.head_branch === closed.head.ref &&
     Date.parse(run.created_at) <= Date.parse(closed.closed_at) &&
     Date.parse(run.run_started_at) <= Date.parse(closed.closed_at);
-  const candidates = await findActiveRuns(github, repo, workflow.id, closed.head.ref, matches);
+  const candidates = await findActiveRuns(github, repo, workflow.id, closed.head.ref, matches, recovery);
   const get = async id => (await github.rest.actions.getWorkflowRun({ ...repo, run_id: id })).data;
-  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait });
+  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery });
 }
 
-class CoverageIdentityPending extends Error {}
+class CoverageMetadataPending extends Error {
+  constructor(message, retryDelayMs = 0) {
+    super(message);
+    this.retryDelayMs = retryDelayMs;
+  }
+}
+
+function workerMetadataError(error, resource) {
+  const delay = retryAfterMs(error);
+  const retryable = error.status === 404 || (delay !== undefined &&
+    (error.status === 408 || (error.status >= 500 && error.status < 600)));
+  if (!globalThrottle(error) && retryable && (delay === undefined || delay <= cleanupRetryBudgetMs)) {
+    const detail = delay === undefined ? '' : ' with Retry-After';
+    return new CoverageMetadataPending(`${resource} returned HTTP ${error.status}${detail}`, delay);
+  }
+  return error;
+}
+
+class CleanupAuthorityError extends Error {
+  constructor(cause) {
+    super('Cannot verify cleanup authority', { cause });
+  }
+}
 
 // workflow_dispatch children do not inherit entrypoint's concurrency group.
 // A separate default-branch controller is needed because the parent collector
@@ -110,11 +190,12 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
   // A successful selector observed its worker finish. Failed and cancelled
   // attempts still need discovery because they can lose a dispatch response.
   if (event.status === 'completed' && event.conclusion === 'success') return;
+  const recovery = readRecovery(wait);
   const repo = context.repo;
-  const entry = (await github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' })).data;
-  const parent = (await github.rest.actions.getWorkflowRunAttempt({
+  const entry = (await recovery.read(() => github.rest.actions.getWorkflow({ ...repo, workflow_id: 'entrypoint.yaml' }))).data;
+  const parent = (await recovery.read(() => github.rest.actions.getWorkflowRunAttempt({
     ...repo, run_id: event.id, attempt_number: event.run_attempt,
-  })).data;
+  }))).data;
   if (parent.id !== event.id || parent.run_attempt !== event.run_attempt ||
       parent.workflow_id !== entry.id || parent.event !== 'pull_request_target' ||
       parent.path !== '.github/workflows/entrypoint.yaml' ||
@@ -124,9 +205,9 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       event.head_sha !== parent.head_sha) {
     throw new Error('Completed parent attempt identity mismatch');
   }
-  const worker = (await github.rest.actions.getWorkflow({
+  const worker = (await recovery.read(() => github.rest.actions.getWorkflow({
     ...repo, workflow_id: 'coverage-standby-worker.yaml',
-  })).data;
+  }))).data;
   const title = new RegExp(`^Coverage standby / ${parent.id}/${parent.run_attempt}/[01]/` +
     `${parent.head_sha}/(?:cs|idc)/[a-f0-9]{64}$`);
   const isShortTitle = run => /^GROUP[01]$/.test(run.display_title || '');
@@ -147,10 +228,10 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
   const stamp = sec => new Date(sec * 1000).toISOString().replace('.000Z', 'Z');
   async function scan(lo, hi) {
     for (let page = 1; ; page++) {
-      const { data } = await github.rest.actions.listWorkflowRuns({
+      const { data } = await recovery.read(() => github.rest.actions.listWorkflowRuns({
         ...repo, workflow_id: worker.id, branch: 'main', event: 'workflow_dispatch',
         created: `${stamp(lo)}..${stamp(hi)}`, per_page: 100, page,
-      });
+      }));
       // GitHub caps filtered searches at 1000 results, even with pagination.
       if (data.total_count > 1000) {
         if (lo === hi) throw new Error('Coverage worker search saturated within one second');
@@ -180,9 +261,9 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
     // A receipt is a lookup hint, not cancellation authority. Do not download
     // grant.json. Artifacts can span attempts; matches() checks the live run.
     for (let page = 1; ; page++) {
-      const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+      const { data } = await recovery.read(() => github.rest.actions.listWorkflowRunArtifacts({
         ...repo, run_id: parent.id, per_page: 100, page,
-      });
+      }));
       for (const { name } of data.artifacts) {
         const match = /^coverage-admit-([1-9][0-9]*)$/.exec(name);
         if (!match) continue;
@@ -198,7 +279,10 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
   // API fails, clean up verified candidates from the other, then surface it.
   const failures = new Map();
   for (const discover of [scanReservations, scanGrants]) {
-    try { await discover(); } catch (err) { failures.set(discover.name, err); }
+    try { await discover(); } catch (err) {
+      if (globalThrottle(err)) throw err;
+      failures.set(discover.name, err);
+    }
   }
   const get = async id => {
     let run;
@@ -207,25 +291,32 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       if (data.id !== id) throw new Error('Coverage worker lookup ID mismatch');
       run = { ...data, canonicalTitle: null };
     } catch (err) {
-      if (err.status === 404) return { id, status: 'missing' };
-      throw err;
+      if (err.status === 404 && !globalThrottle(err) && err.response?.headers?.['retry-after'] === undefined) {
+        return { id, status: 'missing' };
+      }
+      throw workerMetadataError(err, 'Coverage worker run lookup');
     }
     if (!hasWorkerIdentity(run) || !isShortTitle(run)) return run;
     const { data } = await github.rest.actions.listJobsForWorkflowRunAttempt({
       ...repo, run_id: id, attempt_number: 1, per_page: 100,
     }).catch(err => {
-      // The run is visible, but GitHub may not have indexed its attempt jobs yet.
-      if (err.status === 404) throw new CoverageIdentityPending('Coverage worker attempt jobs returned HTTP 404');
-      throw err;
+      // A run can be visible before its jobs, or metadata can be temporarily unavailable.
+      throw workerMetadataError(err, 'Coverage worker attempt jobs');
     });
-    if (data.jobs.length !== data.total_count) throw new Error('Incomplete coverage worker identity');
+    if (!Array.isArray(data.jobs) || !Number.isSafeInteger(data.total_count) ||
+        data.total_count < 0 || data.total_count > 100 || data.jobs.length > 100) {
+      throw new Error('Invalid or oversized coverage worker identity response');
+    }
+    if (data.jobs.length !== data.total_count) {
+      throw new CoverageMetadataPending(`Incomplete coverage worker identity (${data.jobs.length}/${data.total_count})`);
+    }
     const suffix = ' / Run identity';
     const markers = data.jobs.filter(job => job.name.endsWith(suffix));
-    if (!markers.length) throw new CoverageIdentityPending('Coverage worker identity is not visible');
+    if (!markers.length) throw new CoverageMetadataPending('Coverage worker identity is not visible');
     if (markers.length !== 1) throw new Error('Ambiguous coverage worker identity');
     const [marker] = markers;
     if (marker.run_id !== id || marker.run_attempt !== 1) throw new Error('Coverage worker identity run/attempt mismatch');
-    if (marker.status !== 'completed') throw new CoverageIdentityPending('Coverage worker identity has not completed');
+    if (marker.status !== 'completed') throw new CoverageMetadataPending('Coverage worker identity has not completed');
     if (marker.conclusion !== 'skipped') throw new Error('Coverage worker identity job was not skipped');
     const canonicalTitle = marker.name.slice(0, -suffix.length);
     const identity = /^Coverage standby \/ [1-9]\d*\/[1-9]\d*\/([01])\/[a-f0-9]{40}\/(?:cs|idc)\/[a-f0-9]{64}$/.exec(canonicalTitle);
@@ -239,7 +330,7 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
     return current.id === parent.id && current.run_attempt === parent.run_attempt &&
       current.status === 'completed' && current.head_sha === parent.head_sha;
   };
-  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait,
+  await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery,
     onRunError(id, err) {
       if (!failures.has(id)) failures.set(id, err);
     } });
@@ -249,13 +340,37 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
   }
 }
 
-async function cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, onRunError }) {
+async function cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery, onRunError }) {
   const pending = new Map();
+  const readOwned = id => recovery.read(async () => {
+    let current;
+    try {
+      current = await stillCurrent();
+    } catch (error) {
+      // Shared throttling is retried by readRecovery; other authority errors
+      // must not be isolated as failures of an individual worker.
+      if (globalThrottle(error)) throw error;
+      throw new CleanupAuthorityError(error);
+    }
+    if (!current) return null;
+    return get(id);
+  });
   // Coverage receipts can span attempts. Isolate only per-run operations;
   // errors checking the shared parent must still stop the entire cleanup.
   const forRun = async (id, operation) => {
     try { await operation(); } catch (err) {
+      if (err instanceof CleanupAuthorityError) throw err.cause;
+      if (globalThrottle(err)) throw err;
       if (!onRunError) throw err;
+      const delay = retryAfterMs(err);
+      if (delay !== undefined) {
+        // This error cannot be retried here. Do not re-read this worker before
+        // its hint expires; unrelated workers can still be cleaned up.
+        pending.delete(id);
+        onRunError(id, delay > cleanupRetryBudgetMs ?
+          new Error('GitHub requested Retry-After beyond the cleanup retry window') : err);
+        return;
+      }
       onRunError(id, err);
     }
   };
@@ -270,8 +385,19 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
       // Completion can race either cancellation request. Do not hide real API
       // failures or retry against an attempt that has since been rerun.
       if (error.status !== 409) throw error;
-      const current = await get(run.id);
-      if (current.status === 'completed') return;
+      if (globalThrottle(error)) await recovery.cooldown(error);
+      let current;
+      try {
+        current = await readOwned(run.id);
+      } catch (err) {
+        // A 409 may mean that cancellation was already requested. Keep the
+        // verified candidate in the grace loop without repeating the request;
+        // escalation still requires a fresh, complete identity.
+        if (force || !(err instanceof CoverageMetadataPending)) throw err;
+        core.info(`Run ${run.id} metadata is temporarily unavailable after cancellation conflict; waiting before escalation`);
+        return;
+      }
+      if (!current || current.status === 'completed') return;
       if (force) throw error;
       // Normal cancellation may already have been requested by concurrency.
       // Revalidate before allowing the ordinary grace/escalation path; a 409
@@ -281,55 +407,101 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
     }
     core.info(`${force ? 'Force cancellation' : 'Cancellation'} requested for run ${run.id}, attempt ${run.run_attempt}`);
   };
-  // A dispatched run can be visible before GitHub indexes its skipped job.
+  // Worker metadata can be temporarily unavailable or not yet indexed.
   // Retry only unresolved lookups, with one shared wait per round. Never
   // retry a cancellation request or infer identity from a short title.
   let lookups = candidates.values();
   for (let round = 0; ; round++) {
     const deferred = [];
     for (const candidate of lookups) {
-      if (!await stillCurrent()) return;
+      let parentActive = true;
       await forRun(candidate.id, async () => {
         let run;
-        try { run = await get(candidate.id); } catch (err) {
-          if (!(err instanceof CoverageIdentityPending) || round >= 2) throw err;
-          deferred.push(candidate);
+        try { run = await readOwned(candidate.id); } catch (err) {
+          if (!(err instanceof CoverageMetadataPending) || round >= 2) throw err;
+          const delay = Math.max(identityRetryDelayMs, err.retryDelayMs);
+          if (delay > recovery.remaining) throw new Error(`${err.message}; retry budget exhausted`);
+          deferred.push({ candidate, delay, remaining: recovery.remaining });
           return;
         }
+        if (!run) { parentActive = false; return; }
         if (!matches(run) || run.run_attempt !== candidate.run_attempt) return;
         await requestCancel(run, false);
         pending.set(run.id, run);
       });
+      if (!parentActive) return;
     }
     if (!deferred.length) break;
-    await wait(5_000);
-    lookups = deferred;
+    const eligible = [];
+    for (const item of deferred) {
+      // Time spent recovering a later global throttle also satisfies this hint.
+      item.delay = Math.max(0, item.delay - (item.remaining - recovery.remaining));
+      if (item.delay <= recovery.remaining) {
+        eligible.push(item);
+      } else {
+        if (!onRunError) throw new Error('Coverage worker identity retry budget exhausted');
+        onRunError(item.candidate.id, new Error('Coverage worker identity retry budget exhausted'));
+      }
+    }
+    if (!eligible.length) break;
+    const retryDelay = eligible.reduce((longest, item) => Math.max(longest, item.delay), 0);
+    await recovery.pause(retryDelay);
+    lookups = eligible.map(item => item.candidate);
   }
   // Give ordinary cancellation two minutes for process teardown and bounded
   // diagnostics. Poll all candidates together, so cost is not N grace periods.
+  const lastCooldowns = new Map();
   for (let round = 0; pending.size && round < 12; round++) {
     await wait(10_000);
-    if (!await stillCurrent()) return;
+    if (!await recovery.read(stillCurrent)) return;
     for (const [id, initial] of pending) {
       await forRun(id, async () => {
         let run;
-        try { run = await get(id); } catch (err) {
-          // The grace poll takes no action. Defer an unindexed marker to the
-          // next poll; escalation below still requires fresh positive evidence.
-          if (err instanceof CoverageIdentityPending) return;
+        try { run = await recovery.read(() => get(id)); } catch (err) {
+          // The grace poll takes no action. Defer transient metadata failures;
+          // escalation below still requires fresh positive evidence.
+          if (err instanceof CoverageMetadataPending) {
+            if (round === 11 && err.retryDelayMs > 0) {
+              lastCooldowns.set(id, { delay: err.retryDelayMs, remaining: recovery.remaining });
+            }
+            return;
+          }
           throw err;
         }
         if (!matches(run) || run.run_attempt !== initial.run_attempt) pending.delete(id);
       });
     }
   }
-  for (const [id, initial] of pending) {
-    if (!await stillCurrent()) return;
+  const forceVerified = async (id, initial) => {
+    let parentActive = true;
     await forRun(id, async () => {
-      const run = await get(id);
+      const run = await readOwned(id);
+      if (!run) { parentActive = false; return; }
       if (!matches(run) || run.run_attempt !== initial.run_attempt) return;
       await requestCancel(run, true);
     });
+    return parentActive;
+  };
+  for (const [id, initial] of pending) {
+    if (lastCooldowns.has(id)) continue;
+    if (!await forceVerified(id, initial)) return;
+  }
+  const delayed = [];
+  for (const [id, cooldown] of lastCooldowns) {
+    if (!pending.has(id)) continue;
+    const delay = Math.max(0, cooldown.delay - (cooldown.remaining - recovery.remaining));
+    if (delay > recovery.remaining) {
+      if (!onRunError) throw new Error('Coverage worker Retry-After exceeds the cleanup retry budget');
+      onRunError(id, new Error('Coverage worker Retry-After exceeds the cleanup retry budget'));
+    } else {
+      delayed.push([id, pending.get(id), delay]);
+    }
+  }
+  if (delayed.length) {
+    await recovery.pause(delayed.reduce((longest, [, , delay]) => Math.max(longest, delay), 0));
+    for (const [id, initial] of delayed) {
+      if (!await forceVerified(id, initial)) return;
+    }
   }
   await core.summary.addHeading('CI cancellation')
     .addRaw(`Matched obsolete runs: ${candidates.size}; escalation candidates after grace: ${pending.size}. Cancellation acceptance is not proof that runner cleanup has finished.`)

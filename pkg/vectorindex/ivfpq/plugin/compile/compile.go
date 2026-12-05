@@ -45,7 +45,6 @@ package compile
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -54,19 +53,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfpqruntime "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfpq/plugin/runtime"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/quantizer"
 )
-
-// insertIntoIvfpqIndexTableFormat is the SQL template used to populate the
-// IVF-PQ index storage table. Lifted from pkg/sql/compile/util.go:126.
-// The %s placeholders are pre-quoted/escaped via pkg/common/sqlquote: the
-// source table and alias are quoted identifiers, params + config are escaped
-// string literals, and the pk / part are quoted column references.
-const insertIntoIvfpqIndexTableFormat = "SELECT f.* from %s AS %s CROSS APPLY ivfpq_create(%s, %s, %s, %s) AS f;"
 
 // actionIvfpqReindex mirrors idxcron.Action_*. Inlined to avoid an
 // import cycle through pkg/vectorindex/idxcron. Stays in lock-step with
@@ -131,9 +122,8 @@ func (Hooks) RestoreInitSQL(ctx compileplugin.CompileContext, indexDefs map[stri
 	if !ok {
 		return false, "", moerr.NewInternalErrorNoCtx("ivfpq_meta index definition not found")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s ivfpq FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(metaDef.IndexName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, metaDef.IndexName, "ivfpq")
+	return err == nil, initSQL, err
 }
 
 // AlterCopyInitSQL — a COPY ALTER's cloneUnaffectedIndexes SKIPS this (SkipWholeIndex) async
@@ -149,9 +139,8 @@ func (Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[st
 	if !ok {
 		return false, "", moerr.NewInternalErrorNoCtx("ivfpq_meta index definition not found")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s ivfpq FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(metaDef.IndexName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, metaDef.IndexName, "ivfpq")
+	return err == nil, initSQL, err
 }
 
 // handleCreate is the shared body for HandleCreateIndex and
@@ -223,7 +212,15 @@ func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string
 	// 5. Generate the ivfpq_create build SQL. forceSync controls when
 	// it actually runs. See CAGRA's compile.go for the full rationale
 	// on why we stash the build SQL as InitSQL rather than passing "".
-	buildSqls, err := genBuildSQL(ctx, indexDefs)
+	buildTemplate, err := genBuildTemplate(ctx, indexDefs)
+	if err != nil {
+		return err
+	}
+	buildSqls, err := buildTemplate.Render()
+	if err != nil {
+		return err
+	}
+	initSQL, err := buildTemplate.Encode()
 	if err != nil {
 		return err
 	}
@@ -257,7 +254,7 @@ func (Hooks) handleCreate(ctx compileplugin.CompileContext, indexDefs map[string
 		return err
 	}
 	if err = ctx.CreateIndexCdcTask(ctx.QryDatabase(), originalTableDef.Name, originalTableDef.TblId,
-		indexName, sinkerType, false, strings.Join(buildSqls, ";"), originalTableDef); err != nil {
+		indexName, sinkerType, false, initSQL, originalTableDef); err != nil {
 		return err
 	}
 	return registerIdxcronUpdate(ctx, indexDefs[catalog.Ivfpq_TblType_Metadata], ctx.QryDatabase(), originalTableDef)
@@ -407,7 +404,8 @@ func genDeleteSQL(indexDefs map[string]*plan.IndexDef, qryDatabase string) ([]st
 }
 
 // genBuildSQL is lifted from pkg/sql/compile/util.go:757.
-func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) ([]string, error) {
+// genBuildTemplate returns the build of the index as an InitSQL template.
+func genBuildTemplate(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) (*compileplugin.InitSQLTemplate, error) {
 	originalTableDef := ctx.OriginalTableDef()
 	qryDatabase := ctx.QryDatabase()
 	const srcAlias = "src"
@@ -453,52 +451,21 @@ func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.In
 	}
 	cfg.GpuMultiSimulation = gpusim.(int64)
 
-	cfgbytes, err := json.Marshal(cfg)
+	var ph compileplugin.Placeholders
+	compileplugin.BuildConfigPlaceholders(&ph, &cfg.DbName, &cfg.SrcTable, &cfg.PKey, &cfg.KeyPart, srcAlias)
+	cfgText, err := ph.JSON(cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	params := idx.IndexAlgoParams
-
-	// Quoted column references for the ivfpq_create CROSS APPLY args: `src`.`pk`
-	// and `src`.`vec`[, `src`.`inc`...]. Quoting via sqlquote keeps identifiers
-	// containing backticks or reserved words valid.
-	pkColExpr := sqlquote.QualifiedIdent(srcAlias, pkCol)
-	part := sqlquote.QualifiedIdent(srcAlias, idx.Parts[0]) + filterColumnsFromParams(params, srcAlias)
-
-	sql := fmt.Sprintf(insertIntoIvfpqIndexTableFormat,
-		sqlquote.QualifiedIdent(qryDatabase, originalTableDef.Name),
-		sqlquote.Ident(srcAlias),
-		sqlquote.String(params),
-		sqlquote.String(string(cfgbytes)),
-		pkColExpr,
-		part)
-	return []string{sql}, nil
+	return compileplugin.CrossApplyBuildTemplate(qryDatabase, originalTableDef.Name, idx.IndexName,
+		"ivfpq_create", pkCol, idx.Parts[0], idx.IndexAlgoParams, cfgText)
 }
 
-// filterColumnsFromParams is lifted from pkg/sql/compile/util.go:640.
-// Reads the comma-joined "included_columns" entry from the JSON algo-params
-// blob and returns ", src.col1, src.col2, …".
-func filterColumnsFromParams(indexAlgoParams, srcAlias string) string {
-	if len(indexAlgoParams) == 0 {
-		return ""
-	}
-	val, err := json.Get([]byte(indexAlgoParams), catalog.IncludedColumns)
+// genBuildSQL returns the build statements of genBuildTemplate.
+func genBuildSQL(ctx compileplugin.CompileContext, indexDefs map[string]*plan.IndexDef) ([]string, error) {
+	t, err := genBuildTemplate(ctx, indexDefs)
 	if err != nil {
-		return ""
+		return nil, err
 	}
-	joined, err := val.StrictString()
-	if err != nil || len(joined) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for _, name := range strings.Split(joined, ",") {
-		name = strings.TrimSpace(name)
-		if name == "" {
-			continue
-		}
-		sb.WriteString(", ")
-		sb.WriteString(sqlquote.QualifiedIdent(srcAlias, name))
-	}
-	return sb.String()
+	return t.Render()
 }
