@@ -128,6 +128,9 @@ func installBackExecStatsInfo(
 }
 
 func (back *backExec) Exec(ctx context.Context, sql string) (retErr error) {
+	if back.backSes.procedure != nil {
+		return back.exec(ctx, sql, back.backSes.procedure.sqlMode, true, nil)
+	}
 	return back.exec(ctx, sql, "", false, nil)
 }
 
@@ -607,7 +610,7 @@ func doComQueryInBack(
 
 func refreshBackgroundStatementScopedSessionInfo(backSes *backSession, input *UserInput, proc *process.Process) {
 	nativeMode := backSes.currentMatrixOneNativeMode()
-	if input != nil && input.useParserSQLMode {
+	if input != nil && input.useParserSQLMode && backSes.procedure == nil {
 		nativeMode = mysql.HasMatrixOneNativeSQLMode(input.parserSQLMode)
 	}
 	backSes.effectiveMatrixOneNativeMode = nativeMode

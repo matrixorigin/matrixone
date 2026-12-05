@@ -442,6 +442,106 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "call p_star_clear()")
 		require.Empty(t, warnings(t))
 	})
+	t.Run("procedure prepared statement mode", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		scalar := func(query string) string {
+			t.Helper()
+			var value string
+			require.NoError(t, conn.QueryRowContext(ctx, query).Scan(&value), query)
+			return value
+		}
+		assertWindowError := func(err error) {
+			t.Helper()
+			var sqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &sqlErr)
+			require.EqualValues(t, 3593, sqlErr.Number)
+		}
+
+		exec(t, "create table p_prepare_mode(k int)")
+		exec(t, "insert into p_prepare_mode values (7)")
+		exec(t, "create table `odd table` (`odd col` int)")
+		exec(t, "insert into `odd table` values (9)")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, "create procedure p_prepare_ansi() 'begin prepare p_s_ansi from @p_sql; execute p_s_ansi; end'")
+		exec(t, "create procedure p_prepare_quoted() 'begin prepare p_s_quoted from ''create table \"p_quoted_mode\"(k int)''; execute p_s_quoted; end'")
+		exec(t, `create procedure p_format_ansi() 'begin if ''x'' = ''x'' then select ''hello'', "odd col", hex(_binary X''FF5C27'') from "odd table"; end if; end'`)
+		exec(t, `create procedure p_prepare_inline() 'begin prepare p_s_inline from select ''inline'', "odd col" from "odd table"; end'`)
+		exec(t, "create procedure p_create_view() 'begin create view p_string_view as select ''constant'' as c; end'")
+		exec(t, "set sql_mode=''")
+		var greeting, binaryHex string
+		var oddValue int
+		require.NoError(t, conn.QueryRowContext(ctx, "call p_format_ansi()").Scan(&greeting, &oddValue, &binaryHex))
+		require.Equal(t, "hello", greeting)
+		require.Equal(t, 9, oddValue)
+		require.Equal(t, "FF5C27", binaryHex)
+		exec(t, "call p_prepare_inline()")
+		var inline string
+		require.NoError(t, conn.QueryRowContext(ctx, "execute p_s_inline").Scan(&inline, &oddValue))
+		require.Equal(t, "inline", inline)
+		require.Equal(t, 9, oddValue)
+		exec(t, "call p_create_view()")
+		require.Equal(t, "constant", scalar("select c from p_string_view"))
+		exec(t, `set @p_sql='select "k" from p_prepare_mode'`)
+		require.Equal(t, "7", scalar("call p_prepare_ansi()"))
+		require.Equal(t, "7", scalar("execute p_s_ansi"))
+		exec(t, "call p_prepare_quoted()")
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_quoted_mode'"))
+
+		exec(t, "create procedure p_prepare_plain() 'begin prepare p_s_plain from @p_sql; execute p_s_plain; end'")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		require.Equal(t, "k", scalar("call p_prepare_plain()"))
+		require.Equal(t, "k", scalar("execute p_s_plain"))
+		exec(t, `create procedure p_prepare_outer() 'begin call p_prepare_plain(); create table "p_nested_mode" (k int); end'`)
+		exec(t, "create procedure p_star_mode(out code int) language 'starlark' $$\nrs, err = mo.sql('create table \"p_star_mode_table\"(k int)')\nout_code = mo.errno()\n$$")
+		exec(t, "set sql_mode=''")
+		require.Equal(t, "k", scalar("call p_prepare_outer()"))
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_nested_mode'"))
+		exec(t, "set @star_code=-1")
+		exec(t, "call p_star_mode(@star_code)")
+		require.Equal(t, "0", scalar("select @star_code"))
+		require.Equal(t, "1", scalar("select count(*) from information_schema.tables where table_schema='enum_validation_32824' and table_name='p_star_mode_table'"))
+
+		exec(t, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "create procedure p_prepare_slash() 'begin prepare p_s_slash from @p_sql; execute p_s_slash; end'")
+		exec(t, `set @p_sql='select ''a\'' as v'`)
+		exec(t, "set sql_mode=''")
+		require.Equal(t, `a\`, scalar("call p_prepare_slash()"))
+		require.Equal(t, `a\`, scalar("execute p_s_slash"))
+
+		// A plan prepared in native mode must be revalidated when executed in
+		// ordinary mode, including after the procedure owning the mode returns.
+		exec(t, "create table p_prepare_update(k int)")
+		exec(t, "insert into p_prepare_update values (7),(3)")
+		exec(t, "create table p_runtime_mode(s varchar(20))")
+		exec(t, "insert into p_runtime_mode values ('1e2foo')")
+		exec(t, "set @p_update='update p_prepare_update set k=row_number() over (order by k)'")
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "create procedure p_prepare_native() 'begin prepare p_s_native from @p_update; end'")
+		exec(t, "create procedure p_cast_native() 'begin select cast(s as double) from p_runtime_mode; end'")
+		exec(t, "set sql_mode=''")
+		var castValue float64
+		require.Error(t, conn.QueryRowContext(ctx, "call p_cast_native()").Scan(&castValue))
+		exec(t, "create procedure p_cast_plain() 'begin select cast(s as double) from p_runtime_mode; end'")
+		exec(t, "call p_prepare_native()")
+		_, err := conn.ExecContext(ctx, "execute p_s_native")
+		assertWindowError(err)
+		require.Equal(t, "10", scalar("select sum(k) from p_prepare_update"))
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		require.NoError(t, conn.QueryRowContext(ctx, "call p_cast_plain()").Scan(&castValue))
+		require.Equal(t, float64(100), castValue)
+		exec(t, "execute p_s_native")
+		require.Equal(t, "3", scalar("select sum(k) from p_prepare_update"))
+
+		// In the other direction, a caller-owned handle must honor the mode of
+		// the procedure executing it and survive a failed revalidation.
+		exec(t, "set sql_mode=''")
+		exec(t, "create procedure p_execute_plain() 'begin execute p_s_outside; end'")
+		exec(t, "set sql_mode='MATRIXONE_NATIVE'")
+		exec(t, "prepare p_s_outside from @p_update")
+		_, err = conn.ExecContext(ctx, "call p_execute_plain()")
+		assertWindowError(err)
+		exec(t, "execute p_s_outside")
+	})
 	t.Run("column metadata", func(t *testing.T) {
 		exec(t, "create table meta (b enum('A','a')"+opt+
 			", g enum('A','Other') collate utf8mb4_general_ci, e enum('A','Other'), s varchar(5)"+opt+")")

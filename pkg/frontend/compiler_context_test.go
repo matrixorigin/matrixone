@@ -24,12 +24,17 @@ import (
 func TestExecCtxWithRootSQLRestoresScopedValues(t *testing.T) {
 	ses := &Session{}
 	ses.SetSql("session SQL")
-	execCtx := &ExecCtx{ses: ses}
+	execCtx := &ExecCtx{ses: ses, input: &UserInput{useParserSQLMode: true}}
 	tcc := &TxnCompilerContext{execCtx: execCtx}
 	wantErr := errors.New("stop")
+	mode, explicit := tcc.GetRootSQLMode()
+	require.True(t, explicit)
+	require.Empty(t, mode)
 
 	require.NoError(t, execCtx.withRootSQL("outer SQL", func() error {
 		require.Equal(t, "outer SQL", tcc.GetRootSql())
+		_, explicit = tcc.GetRootSQLMode()
+		require.False(t, explicit)
 		require.ErrorIs(t, execCtx.withRootSQL("inner SQL", func() error {
 			require.Equal(t, "inner SQL", tcc.GetRootSql())
 			return wantErr
@@ -38,6 +43,9 @@ func TestExecCtxWithRootSQLRestoresScopedValues(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, "session SQL", tcc.GetRootSql())
+	mode, explicit = tcc.GetRootSQLMode()
+	require.True(t, explicit)
+	require.Empty(t, mode)
 }
 
 func TestExecCtxWithRootSQLRestoresAfterPanic(t *testing.T) {

@@ -1847,10 +1847,20 @@ func doPrepareStmtInSession(
 	sql string,
 	paramTypes []byte,
 ) (*PrepareStmt, error) {
-	sqlMode := sessionSQLModeForParser(owner)
-	originSql, err := extractPrepareStmtSQL(execCtx.reqCtx, sql, sqlMode)
-	if err != nil {
-		return nil, err
+	sqlMode := effectivePreparedSQLMode(owner, executionSes)
+	var originSql string
+	var err error
+	back, inProcedure := executionSes.(*backSession)
+	if inProcedure && back.procedure != nil && execCtx.input != nil && execCtx.input.useParserSQLMode &&
+		mysql.ParseSQLModeFlags(execCtx.input.parserSQLMode) != mysql.ParseSQLModeFlags(sqlMode) {
+		// Inline PREPARE's AST came from the procedure's formatted SQL. Store
+		// an equivalent inner SQL text that can be parsed under the saved mode.
+		originSql = tree.StringWithOpts(st.Stmt, dialect.MYSQL, sqlFormatOptions(sqlMode)...)
+	} else {
+		originSql, err = extractPrepareStmtSQL(execCtx.reqCtx, sql, sqlMode)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if execCtx.rewriteEnabled {
 		if execCtx.input != nil && !execCtx.input.rewritePolicyMaterialized {
@@ -1864,7 +1874,7 @@ func doPrepareStmtInSession(
 			return nil, err
 		}
 	}
-	prepareStmt, err := createPrepareStmtInSession(execCtx, owner, executionSes, originSql, st, st.Stmt)
+	prepareStmt, err := createPrepareStmtInSession(execCtx, owner, executionSes, originSql, st, st.Stmt, sqlMode)
 	if err != nil {
 		return nil, err
 	}
@@ -1920,9 +1930,10 @@ func doPrepareString(ses *Session, execCtx *ExecCtx, st *tree.PrepareString) (*P
 }
 
 func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *ExecCtx, st *tree.PrepareString) (*PrepareStmt, error) {
+	sqlMode := effectivePreparedSQLMode(owner, executionSes)
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql ||
-		statementSQLSource(st.Sql, sessionSQLModeForParser(owner)) == constant.CloudNoUserSql
-	rewritten, innerStmt, remapDb, err := prepareStringStatement(execCtx, owner, st.Sql)
+		statementSQLSource(st.Sql, sqlMode) == constant.CloudNoUserSql
+	rewritten, innerStmt, remapDb, err := prepareStringStatement(execCtx, owner, st.Sql, sqlMode)
 	if err != nil {
 		return nil, err
 	}
@@ -1935,7 +1946,7 @@ func doPrepareStringInSession(owner *Session, executionSes FeSession, execCtx *E
 
 	previousRemapDb := execCtx.remapDb
 	execCtx.remapDb = remapDb
-	prepareStmt, err := createPrepareStmtInSession(execCtx, owner, executionSes, rewritten, prepareNode, innerStmt)
+	prepareStmt, err := createPrepareStmtInSession(execCtx, owner, executionSes, rewritten, prepareNode, innerStmt, sqlMode)
 	execCtx.remapDb = previousRemapDb
 	if err != nil {
 		innerStmt.Free()
@@ -1957,7 +1968,7 @@ func optionalRewritesEnabled(execCtx *ExecCtx, ses *Session) bool {
 	return ses.rewriteEnabled.Load()
 }
 
-func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string) (string, tree.Statement, map[string]string, error) {
+func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string, sqlMode string) (string, tree.Statement, map[string]string, error) {
 	rewritten := sql
 	var err error
 	if execCtx.rewriteEnabled {
@@ -1976,7 +1987,7 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string) (string,
 		execCtx.reqCtx,
 		rewritten,
 		v.(int64),
-		sessionSQLModeForParser(ses),
+		sqlMode,
 	)
 	if err != nil {
 		return rewritten, nil, nil, err
@@ -1991,12 +2002,11 @@ func prepareStringStatement(execCtx *ExecCtx, ses *Session, sql string) (string,
 
 	var remapDb map[string]string
 	if execCtx.rewriteEnabled {
-		parserSQLMode := sessionSQLModeForParser(ses)
-		if err = addStatementRewriteHints(execCtx.reqCtx, stmts, rewritten, parserSQLMode, execCtx.input); err != nil {
+		if err = addStatementRewriteHints(execCtx.reqCtx, stmts, rewritten, sqlMode, execCtx.input); err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
 		}
-		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, parserSQLMode)
+		remaps, err := extractRemapDbByStatementWithSQLMode(execCtx.reqCtx, rewritten, sqlMode)
 		if err != nil {
 			stmts[0].Free()
 			return rewritten, nil, nil, err
@@ -2021,7 +2031,7 @@ func createPrepareStmt(
 	originSQL string,
 	stmt tree.Statement,
 	saveStmt tree.Statement) (*PrepareStmt, error) {
-	return createPrepareStmtInSession(execCtx, ses, ses, originSQL, stmt, saveStmt)
+	return createPrepareStmtInSession(execCtx, ses, ses, originSQL, stmt, saveStmt, sessionSQLModeForParser(ses))
 }
 
 func createPrepareStmtInSession(
@@ -2030,7 +2040,8 @@ func createPrepareStmtInSession(
 	executionSes FeSession,
 	originSQL string,
 	stmt tree.Statement,
-	saveStmt tree.Statement) (*PrepareStmt, error) {
+	saveStmt tree.Statement,
+	sqlMode string) (*PrepareStmt, error) {
 	// Nested planning may change the session's current statement. Capture the
 	// owner statement now; neighboring statements in the request are irrelevant.
 	nonuser := executionSes.GetStmtProfile().GetSqlSourceType() == constant.CloudNoUserSql
@@ -2057,9 +2068,8 @@ func createPrepareStmtInSession(
 	}
 	prepareTs := currentTxnSnapshotTSForProcess(executionProc)
 
-	schedulingSQLMode := sessionSQLModeForParser(owner)
 	prepareSchedulingIntent := querySchedulingIntentForStatementWithSQLMode(
-		owner, originSQL, schedulingSQLMode)
+		owner, originSQL, sqlMode)
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
@@ -2075,7 +2085,7 @@ func createPrepareStmtInSession(
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
 		//only DQL & DML will pre compile
-		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &schedulingSQLMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil)
+		comp, err = createCompile(execCtx, executionSes, executionProc, originSQL, originSQL, &sqlMode, saveStmt, prepareControl.Plan, owner.GetOutputCallback(execCtx), true, nil)
 		if err != nil {
 			if !moerr.IsMoErrCode(err, moerr.ErrCantCompileForPrepare) {
 				return nil, err
@@ -2095,7 +2105,7 @@ func createPrepareStmtInSession(
 		compile:             comp,
 		PreparePlan:         preparePlan,
 		PrepareStmt:         saveStmt,
-		NativeMode:          owner.sqlModeHasMatrixOneNative(),
+		NativeMode:          mysql.HasMatrixOneNativeSQLMode(sqlMode),
 		remapDb:             maps.Clone(execCtx.remapDb),
 		defaultDatabase:     executionSes.GetTxnCompileCtx().GetDatabase(),
 		tempTableVersion:    owner.GetTempTableVersion(),
@@ -2103,7 +2113,7 @@ func createPrepareStmtInSession(
 		cloneSQL:            cloneSQL,
 		protocolVersion:     protocolVersion,
 		getFromSendLongData: make(map[int]struct{}),
-		schedulingSQLMode:   schedulingSQLMode,
+		schedulingSQLMode:   sqlMode,
 		roleRules:           roleRules,
 		optionalRewrites:    optionalRewrites,
 	}
@@ -3541,6 +3551,15 @@ func sessionSQLMode(ses FeSession) string {
 func sessionSQLModeForParser(ses FeSession) string {
 	mode := sessionSQLMode(ses)
 	return mysql.SessionSQLModeForParser(mode)
+}
+
+// A prepared statement belongs to the client, but a user-origin procedure
+// prepares and executes it using the mode saved with the active routine.
+func effectivePreparedSQLMode(owner FeSession, executionSes FeSession) string {
+	if back, ok := executionSes.(*backSession); ok && back.procedure != nil {
+		return mysql.SessionSQLModeForParser(back.procedure.sqlMode)
+	}
+	return sessionSQLModeForParser(owner)
 }
 
 func refreshStatementScopedSessionInfo(ses FeSession, proc *process.Process) {

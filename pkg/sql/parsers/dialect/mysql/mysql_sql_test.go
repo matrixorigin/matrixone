@@ -4969,6 +4969,30 @@ func TestSQLStringFmt(t *testing.T) {
 	}
 }
 
+func TestFieldsAndLinesSingleQuoteFormattingRoundTrip(t *testing.T) {
+	for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+		for _, delimiter := range []string{",", `a\b`, "a'b"} {
+			opts := []tree.FmtCtxOption{tree.WithSingleQuoteString()}
+			if mode != "" {
+				opts = append(opts, tree.WithNoBackslashEscape())
+			}
+			formatted := tree.NewFmtCtx(dialect.MYSQL, opts...)
+			(&tree.Fields{Terminated: &tree.Terminated{Value: delimiter}}).Format(formatted)
+			formatted.WriteByte(' ')
+			(&tree.Lines{StartingBy: `#\`, TerminatedBy: &tree.Terminated{Value: delimiter}}).Format(formatted)
+			stmt, err := ParseOneWithSQLMode(context.Background(),
+				"load data infile 'data' into table t "+formatted.String(), 1, mode)
+			require.NoError(t, err, "mode %q: %s", mode, formatted.String())
+			load, ok := stmt.(*tree.Load)
+			require.True(t, ok)
+			require.Equal(t, delimiter, load.Param.Tail.Fields.Terminated.Value)
+			require.Equal(t, `#\`, load.Param.Tail.Lines.StartingBy)
+			require.Equal(t, delimiter, load.Param.Tail.Lines.TerminatedBy.Value)
+			stmt.Free()
+		}
+	}
+}
+
 func TestTaskKeywordIsNonReservedForIdentifiers(t *testing.T) {
 	for _, sql := range []string{
 		"create table task (task int, id int)",

@@ -14,7 +14,18 @@
 
 package frontend
 
-import "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+import (
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+)
+
+func sqlFormatOptions(sqlMode string) []tree.FmtCtxOption {
+	opts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithByteExactBinaryLiterals()}
+	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return opts
+}
 
 func sqlModeHasMatrixOneNativeValue(value interface{}) (bool, bool) {
 	mode, ok := value.(string)

@@ -235,6 +235,18 @@ func (tcc *TxnCompilerContext) GetRootSql() string {
 	return ses.GetSql()
 }
 
+// GetRootSQLMode reports the mode used to parse the root SQL text when it was
+// supplied explicitly. A nested root SQL override has its own source mode.
+func (tcc *TxnCompilerContext) GetRootSQLMode() (string, bool) {
+	tcc.mu.Lock()
+	defer tcc.mu.Unlock()
+	execCtx := tcc.execCtx
+	if execCtx == nil || execCtx.rootSQLOverride != nil || execCtx.input == nil || !execCtx.input.useParserSQLMode {
+		return "", false
+	}
+	return execCtx.input.parserSQLMode, true
+}
+
 func (tcc *TxnCompilerContext) GetAccountId() (uint32, error) {
 	return tcc.execCtx.ses.GetAccountId(), nil
 }

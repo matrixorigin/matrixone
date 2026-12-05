@@ -81,6 +81,17 @@ func parserSQLModeFromContext(ctx CompilerContext) *string {
 	return &sqlMode
 }
 
+// rootSQLModeFromContext follows the parser mode of the actual root SQL text,
+// which may differ from the execution session's mode.
+func rootSQLModeFromContext(ctx CompilerContext) *string {
+	if provider, ok := ctx.(interface{ GetRootSQLMode() (string, bool) }); ok {
+		if mode, available := provider.GetRootSQLMode(); available {
+			return &mode
+		}
+	}
+	return parserSQLModeFromContext(ctx)
+}
+
 func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 	fmtCtx := tree.NewFmtCtx(
 		dialect.MYSQL,
@@ -118,7 +129,7 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 
 	rootSQL := ctx.GetRootSql()
 	if rootSQL != "" {
-		sqlMode := parserSQLModeFromContext(ctx)
+		sqlMode := rootSQLModeFromContext(ctx)
 		statements, err := parsers.ParseWithSQLMode(
 			ctx.GetContext(), dialect.MYSQL, rootSQL, 1, *sqlMode,
 		)
@@ -230,7 +241,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	viewData, err := json.Marshal(ViewData{
 		Stmt:            viewSql,
 		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         parserSQLModeFromContext(ctx),
+		SQLMode:         rootSQLModeFromContext(ctx),
 		SecurityType:    getViewSecurityTypeFromContext(ctx),
 	})
 	if err != nil {

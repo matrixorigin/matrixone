@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/models"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
@@ -731,13 +732,14 @@ func initExecuteStmtParamWithResolverInSession(
 	if err != nil {
 		return nil, nil, nil, "", false, err
 	}
-	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner); err != nil {
+	sqlMode := effectivePreparedSQLMode(owner, executionSes)
+	if err := prepareStmt.checkRoleRulePolicy(reqCtx, owner, sqlMode); err != nil {
 		return nil, nil, nil, "", false, err
 	}
 	execCtx.prepareStmt = prepareStmt
 	originSQL := prepareStmt.Sql
 	preparePlan := prepareStmt.PreparePlan.GetDcl().GetPrepare()
-	currentNativeMode := owner.sqlModeHasMatrixOneNative()
+	currentNativeMode := mysql.HasMatrixOneNativeSQLMode(sqlMode)
 	currentOptimizerHintsValue, err := owner.GetSessionSysVar("optimizer_hints")
 	if err != nil {
 		return nil, nil, nil, "", false, err

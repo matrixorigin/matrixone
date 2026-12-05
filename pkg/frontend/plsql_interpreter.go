@@ -164,10 +164,26 @@ func (interpreter *Interpreter) GetStatementString(input tree.Statement) string 
 	return interpreter.fmtctx.String()
 }
 
-func (interpreter *Interpreter) executeSQL(sql string) (SpStatus, error) {
+// Formatted procedure ASTs use the default parser mode; raw SQL retains the
+// mode saved with the procedure.
+func (interpreter *Interpreter) execFormattedSQL(sql string) error {
+	if interpreter.procedure != nil {
+		return interpreter.bh.ExecWithSQLMode(interpreter.ctx, sql, "")
+	}
+	return interpreter.bh.Exec(interpreter.ctx, sql)
+}
+
+func (interpreter *Interpreter) executeSQL(stmt tree.Statement) (SpStatus, error) {
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	if err := interpreter.bh.Exec(interpreter.ctx, sql); err != nil {
+	var err error
+	if _, ok := stmt.(*tree.PrepareString); ok && interpreter.procedure != nil {
+		// The embedded SQL is raw text, not a formatted procedure AST.
+		err = interpreter.bh.ExecStmt(interpreter.ctx, stmt)
+	} else {
+		err = interpreter.execFormattedSQL(interpreter.GetStatementString(stmt))
+	}
+	if err != nil {
 		return SpNotOk, err
 	}
 	interpreter.recordAffectedRows()
@@ -320,7 +336,7 @@ func (interpreter *Interpreter) EvalCond(cond string) (int, error) {
 
 	interpreter.bh.ClearExecResultSet()
 	interpreter.ctx = interpreter.storedProcedureContext()
-	err := interpreter.bh.Exec(interpreter.ctx, "select "+cond)
+	err := interpreter.execFormattedSQL("select " + cond)
 	if err != nil {
 		return 0, err
 	}
@@ -698,7 +714,7 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		if !isDiagnosticsStatement(stmt) {
 			interpreter.resetProcedureDiagnostics()
 		}
-		return interpreter.executeSQL(interpreter.GetStatementString(st))
+		return interpreter.executeSQL(st)
 	}
 	return SpOk, nil
 }
