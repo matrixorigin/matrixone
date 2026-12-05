@@ -15,6 +15,7 @@
 package function
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"strconv"
@@ -30,17 +31,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
 )
-
-// sequence functions
-// XXX current impl of sequence starts its own transaction, which is debatable.
-// We really should have done this the sameway as auto incr, but well, we did not.
-// We may fix this in the future. For now, all code are moved from old seq without
-// any change.
-
-// seq function tests are not ported.  mock table and txn are simply too much.
-// we rely on bvt for sequence function tests.
-
-var setEdge = true
 
 // Sequence metadata SQL shares the caller's transaction. Check cancellation
 // before and after the call, before publishing its result to session state.
@@ -69,163 +59,98 @@ func readSequenceMetadata(proc *process.Process, db, table string) ([]interface{
 	return rows[0], nil
 }
 
-// Retrieve values of this sequence.
-// Set curval,lastval of current session.
-// Set is_called to true if it is false, if is_]called is true Advance last_seq_num.
-// Return advanced last_seq_num.
-
-func Nextval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+// Nextval advances each sequence in the caller's transaction and publishes its
+// current and last values to the session.
+func Nextval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	ivec := vector.GenerateFunctionStrParameter(ivecs[0])
-
-	// Here is the transaction
 	e := proc.Ctx.Value(defines.EngineKey{}).(engine.Engine)
 	txn := proc.GetTxnOperator()
 	if txn == nil {
 		return moerr.NewInternalError(proc.Ctx, "Nextval: txn operator is nil")
 	}
 
-	// nextval is the real implementation of nextval function.
-	for i := uint64(0); i < uint64(length); i++ {
-		v, null := ivec.GetStrValue(i)
+	for i := 0; i < length; {
+		name, null := ivec.GetStrValue(uint64(i))
 		if null {
-			if err = rs.AppendBytes(nil, true); err != nil {
-				return
+			if err := rs.AppendBytes(nil, true); err != nil {
+				return err
 			}
-		} else {
-			release, gateErr := proc.AcquireSequence(proc.Ctx)
-			if gateErr != nil {
-				return gateErr
-			}
-			func() {
-				defer release()
-				var res string
-				res, err = nextval(string(v), proc, e, txn)
-				if err == nil {
-					err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), false)
-				}
-				if err == nil && res != "" {
-					proc.Sequence().SetLastValue(res)
-				}
-			}()
-			if err != nil {
-				return
-			}
+			i++
+			continue
 		}
+
+		// One sequence metadata read and update suffices for consecutive rows.
+		// Keep the entire read/compute/write and session publication under the
+		// existing gate so sibling pipelines cannot allocate the same values.
+		end := i + 1
+		for end < length {
+			next, nextNull := ivec.GetStrValue(uint64(end))
+			if nextNull || !bytes.Equal(name, next) {
+				break
+			}
+			end++
+		}
+		release, err := proc.AcquireSequence(proc.Ctx)
+		if err != nil {
+			return err
+		}
+		err = func() error {
+			defer release()
+			return nextval(string(name), end-i, rs, proc, e, txn)
+		}()
+		if err != nil {
+			return err
+		}
+		i = end
 	}
 	return nil
 }
 
-func nextval(tblname string, proc *process.Process, e engine.Engine, txn client.TxnOperator) (string, error) {
+func nextval(tblname string, count int, rs *vector.FunctionResult[types.Varlena], proc *process.Process, e engine.Engine, txn client.TxnOperator) error {
 	db := proc.GetSessionInfo().Database
 	dbHandler, err := e.Database(proc.Ctx, db, txn)
 	if err != nil {
-		return "", err
+		return err
 	}
 	rel, err := dbHandler.Relation(proc.Ctx, tblname, nil)
 	if err != nil {
-		return "", err
+		return err
 	}
 
-	// Check is sequence table.
 	td, err := rel.TableDefs(proc.Ctx)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if td[len(td)-1].(*engine.PropertiesDef).Properties[0].Value != catalog.SystemSequenceRel {
-		return "", moerr.NewInternalError(proc.Ctx, "Table input is not a sequence")
+		return moerr.NewInternalError(proc.Ctx, "Table input is not a sequence")
 	}
 	if err := proc.GetSessionInfo().SqlHelper.CheckDatabaseWrite(proc.Ctx, db); err != nil {
-		return "", err
+		return err
 	}
 
 	values, err := readSequenceMetadata(proc, db, tblname)
 	if err != nil {
-		return "", err
+		return err
 	}
-
 	switch values[0].(type) {
 	case int16:
-		// Get values store in sequence table.
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(int16), values[1].(int16), values[2].(int16),
-			values[3].(int16), values[4].(int64), values[5].(bool), values[6].(bool)
-		// When iscalled is not set, set it and do not advance sequence number.
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		// When incr is over the range of this datatype.
-		if incrv > math.MaxInt16 || incrv < math.MinInt16 {
-			if cycle {
-				return advanceSeq(lsn, minv, maxv, int16(incrv), cycle, incrv < 0, setEdge, rel, proc, db, tblname)
-			} else {
-				return "", moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-			}
-		}
-		// Tranforming incrv to this datatype and make it positive for generic use.
-		return advanceSeq(lsn, minv, maxv, makePosIncr[int16](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		incr := values[4].(int64)
+		return nextvalValues[int16](values, count, incr > math.MaxInt16 || incr < math.MinInt16, rs, proc, rel, db, tblname)
 	case int32:
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(int32), values[1].(int32), values[2].(int32),
-			values[3].(int32), values[4].(int64), values[5].(bool), values[6].(bool)
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		/*
-			no incrv can be bigger than maxint64 or smaller than minint64, therefore the following is noop
-
-			if incrv > math.MaxInt64 || incrv < math.MinInt64 {
-				if cycle {
-					return advanceSeq(lsn, minv, maxv, int32(incrv), cycle, incrv < 0, setEdge, rel, proc, db, tblname)
-				} else {
-					return "", moerr.NewInternalError(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-				}
-			}
-		*/
-		return advanceSeq(lsn, minv, maxv, makePosIncr[int32](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		return nextvalValues[int32](values, count, false, rs, proc, rel, db, tblname)
 	case int64:
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(int64), values[1].(int64), values[2].(int64),
-			values[3].(int64), values[4].(int64), values[5].(bool), values[6].(bool)
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		return advanceSeq(lsn, minv, maxv, makePosIncr[int64](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		return nextvalValues[int64](values, count, false, rs, proc, rel, db, tblname)
 	case uint16:
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(uint16), values[1].(uint16), values[2].(uint16),
-			values[3].(uint16), values[4].(int64), values[5].(bool), values[6].(bool)
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		if incrv > math.MaxUint16 || -incrv > math.MaxUint16 {
-			if cycle {
-				return advanceSeq(lsn, minv, maxv, uint16(incrv), cycle, incrv < 0, setEdge, rel, proc, db, tblname)
-			} else {
-				return "", moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-			}
-		}
-		return advanceSeq(lsn, minv, maxv, makePosIncr[uint16](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		incr := values[4].(int64)
+		return nextvalValues[uint16](values, count, incr > math.MaxUint16 || -incr > math.MaxUint16, rs, proc, rel, db, tblname)
 	case uint32:
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(uint32), values[1].(uint32), values[2].(uint32),
-			values[3].(uint32), values[4].(int64), values[5].(bool), values[6].(bool)
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		if incrv > math.MaxUint32 || -incrv > math.MaxUint32 {
-			if cycle {
-				return advanceSeq(lsn, minv, maxv, uint32(incrv), cycle, incrv < 0, setEdge, rel, proc, db, tblname)
-			} else {
-				return "", moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-			}
-		}
-		return advanceSeq(lsn, minv, maxv, makePosIncr[uint32](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		incr := values[4].(int64)
+		return nextvalValues[uint32](values, count, incr > math.MaxUint32 || -incr > math.MaxUint32, rs, proc, rel, db, tblname)
 	case uint64:
-		lsn, minv, maxv, _, incrv, cycle, isCalled := values[0].(uint64), values[1].(uint64), values[2].(uint64),
-			values[3].(uint64), values[4].(int64), values[5].(bool), values[6].(bool)
-		if !isCalled {
-			return setIsCalled(proc, rel, lsn, db, tblname)
-		}
-		return advanceSeq(lsn, minv, maxv, makePosIncr[uint64](incrv), cycle, incrv < 0, !setEdge, rel, proc, db, tblname)
+		return nextvalValues[uint64](values, count, false, rs, proc, rel, db, tblname)
 	}
-
-	return "", moerr.NewInternalError(proc.Ctx, "Wrong types of sequence number or failed to read the sequence table")
+	return moerr.NewInternalError(proc.Ctx, "Wrong types of sequence number or failed to read the sequence table")
 }
 
 func makePosIncr[T constraints.Integer](incr int64) T {
@@ -235,72 +160,58 @@ func makePosIncr[T constraints.Integer](incr int64) T {
 	return T(incr)
 }
 
-func advanceSeq[T constraints.Integer](lsn, minv, maxv, incrv T,
-	cycle, minus, setEdge bool, rel engine.Relation, proc *process.Process, db, tblname string) (string, error) {
-	if setEdge {
-		// Set lastseqnum to maxv when this is a descending sequence.
-		if minus {
-			return setSeq(proc, maxv, rel, db, tblname)
+func nextvalValues[T constraints.Integer](values []interface{}, count int, tooWide bool, rs *vector.FunctionResult[types.Varlena], proc *process.Process, rel engine.Relation, db, tbl string) error {
+	last, minv, maxv := values[0].(T), values[1].(T), values[2].(T)
+	incr := values[4].(int64)
+	cycle, called := values[5].(bool), values[6].(bool)
+	initiallyCalled := called
+	step, minus := makePosIncr[T](incr), incr < 0
+	var value string
+
+	// Compute the batch first so exhaustion cannot publish a partial update.
+	for i := 0; i < count; i++ {
+		if called {
+			var next T
+			if minus {
+				next = last - step
+			} else {
+				next = last + step
+			}
+			outOfRange := tooWide || (minus && (next < minv || next > last)) || (!minus && (next > maxv || next < last))
+			if outOfRange {
+				if !cycle {
+					return moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tbl)
+				}
+				if minus {
+					next = maxv
+				} else {
+					next = minv
+				}
+			}
+			last = next
+		} else {
+			called = true
 		}
-		// Set lastseqnum to minv
-		return setSeq(proc, minv, rel, db, tblname)
+		value = fmt.Sprint(last)
+		if err := rs.AppendBytes(functionUtil.QuickStrToBytes(value), false); err != nil {
+			return err
+		}
 	}
-	var adseq T
-	if minus {
-		adseq = lsn - incrv
+
+	var query string
+	if !initiallyCalled && count == 1 {
+		query = fmt.Sprintf("update `%s`.`%s` set is_called = true", db, tbl)
+	} else if !initiallyCalled {
+		query = fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d, is_called = true", db, tbl, last)
 	} else {
-		adseq = lsn + incrv
+		query = fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, last)
 	}
-
-	// check descending sequence and reach edge
-	if minus && (adseq < minv || adseq > lsn) {
-		if !cycle {
-			return "", moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-		}
-		return setSeq(proc, maxv, rel, db, tblname)
+	if _, err := sequenceSQL(proc, query); err != nil {
+		return err
 	}
-
-	// checkout ascending sequence and reach edge
-	if !minus && (adseq > maxv || adseq < lsn) {
-		if !cycle {
-			return "", moerr.NewInternalErrorf(proc.Ctx, "Reached maximum value of sequence %s", tblname)
-		}
-		return setSeq(proc, minv, rel, db, tblname)
-	}
-
-	// Otherwise set to adseq.
-	return setSeq(proc, adseq, rel, db, tblname)
-}
-
-func setSeq[T constraints.Integer](proc *process.Process, setv T, rel engine.Relation, db, tbl string) (string, error) {
-	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
-	if err != nil {
-		return "", err
-	}
-
-	tblId := rel.GetTableID(proc.Ctx)
-	ress := fmt.Sprint(setv)
-
-	// Set Curvalues here. Add new slot to proc's related field.
-	proc.Sequence().RecordValue(tblId, ress)
-
-	return ress, nil
-}
-
-func setIsCalled[T constraints.Integer](proc *process.Process, rel engine.Relation, lsn T, db, tbl string) (string, error) {
-	// Set is called to true.
-	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set is_called = true", db, tbl))
-	if err != nil {
-		return "", err
-	}
-
-	tblId := rel.GetTableID(proc.Ctx)
-	ress := fmt.Sprint(lsn)
-
-	// Set Curvalues here. Add new slot to proc's related field.
-	proc.Sequence().RecordValue(tblId, ress)
-
-	return ress, nil
+	proc.Sequence().RecordValue(rel.GetTableID(proc.Ctx), value)
+	proc.Sequence().SetLastValue(value)
+	return nil
 }
 
 func Setval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
