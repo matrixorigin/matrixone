@@ -435,6 +435,34 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
      Q10, Q21 and others compare `Rune1` to `Rune1`.
    - Benchmark the 22 queries against main (same machine, same session, ABBA),
      and check goldens.
+   - **As built (step 8, 2026-12-05).**
+     - **Setup:**
+       - 2-CN dev cluster on SF100, with the spec DDL (`CHAR(1)` flags).
+       - Two images: base `9c445cb365` and this branch.
+       - Every pass starts from a fresh cluster and a fresh load, then runs the
+         22 queries 3 times.
+       - Pass order: base, rune, rune, base, then rune with
+         `map_short_char_type = off`. A second gate-off/base pair followed.
+     - **Storage:** `l_returnflag`, `l_linestatus` and `o_orderstatus` are
+       stored as `Rune1` (oid 0x4D). With the gate off they stay `CHAR`.
+     - **Correctness:** all 154 query runs match the goldens.
+     - **Overall time:** the sum of per-query bests is 111.9 s with rune storage
+       vs 113.7 s on base (−1.6%). With the gate off (the new binary on the old
+       storage) it is 116.5 s; the back-to-back gate-off/base pair alone is
+       +0.8%.
+     - **Q1:** 6.11 s vs 8.53 s (−28%). It groups on the two `Rune1` flags.
+     - **Q10:** 5.52 s vs 7.20 s (−23%). It filters on `l_returnflag = 'R'`.
+     - **Other queries:** within load-to-load noise. Q17 and Q8 looked 5–8%
+       slower across separate loads. On the same loaded data, alternating
+       images, both binaries time the same (Q17 4.81 vs 4.82 s, Q8 5.51 vs
+       5.52 s median of 6). So the gap was data layout from separate loads, not
+       code.
+     - **`EXPLAIN`:**
+       - Q1 groups directly on `l_returnflag, l_linestatus`, with no cast.
+         Two `Rune1` keys take the compact group lookup.
+       - Q10 and Q21 compare the column to `cast('R' AS RUNE1)` and
+         `cast('F' AS RUNE1)`: one constant, packed once.
+     - **Load time:** unchanged (332–372 s).
 
 ## Risks
 
