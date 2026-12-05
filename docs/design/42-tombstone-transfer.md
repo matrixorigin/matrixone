@@ -76,8 +76,9 @@ on the existing transaction store. `Freeze` returns that failure before WAL,
 so the normal commit caller rolls back the transaction rather than committing
 partial source drops or outputs. The per-transaction error is allocated only on
 this failure path. The payload's producer snapshot must match the incoming
-transaction request snapshot; reject a mismatch before mutation, so an older
-merge output cannot omit newer deletes. Normal CN merge production already
+transaction request snapshot, and an already loaded TN transaction must not
+start after that producer snapshot. Reject a mismatch before mutation, so an
+older merge output cannot omit newer deletes. Normal CN merge production already
 supplies that snapshot. This is not a durable request-deduplication protocol.
 
 Flush snapshots use stable input object names. A child is eligible only for a
