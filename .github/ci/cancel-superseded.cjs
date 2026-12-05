@@ -218,7 +218,13 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       if (err.status === 404) throw new CoverageIdentityPending('Coverage worker attempt jobs returned HTTP 404');
       throw err;
     });
-    if (data.jobs.length !== data.total_count) throw new Error('Incomplete coverage worker identity');
+    if (!Array.isArray(data.jobs) || !Number.isSafeInteger(data.total_count) ||
+        data.total_count < 0 || data.total_count > 100 || data.jobs.length > 100) {
+      throw new Error('Invalid or oversized coverage worker identity response');
+    }
+    if (data.jobs.length !== data.total_count) {
+      throw new CoverageIdentityPending(`Incomplete coverage worker identity (${data.jobs.length}/${data.total_count})`);
+    }
     const suffix = ' / Run identity';
     const markers = data.jobs.filter(job => job.name.endsWith(suffix));
     if (!markers.length) throw new CoverageIdentityPending('Coverage worker identity is not visible');
@@ -270,7 +276,17 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
       // Completion can race either cancellation request. Do not hide real API
       // failures or retry against an attempt that has since been rerun.
       if (error.status !== 409) throw error;
-      const current = await get(run.id);
+      let current;
+      try {
+        current = await get(run.id);
+      } catch (err) {
+        // A 409 may mean that cancellation was already requested. Keep the
+        // verified candidate in the grace loop without repeating the request;
+        // escalation still requires a fresh, complete identity.
+        if (force || !(err instanceof CoverageIdentityPending)) throw err;
+        core.info(`Run ${run.id} identity is incomplete after cancellation conflict; waiting before escalation`);
+        return;
+      }
       if (current.status === 'completed') return;
       if (force) throw error;
       // Normal cancellation may already have been requested by concurrency.

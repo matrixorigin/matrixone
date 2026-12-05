@@ -393,12 +393,18 @@ test('short worker names never authorize cleanup without the original exact iden
     [['cancel', 700], ['cancel', 707], ['force', 700], ['force', 707]]);
 });
 
-test('queued and running short workers retry jobs 404 and empty markers without delaying proven siblings', async () => {
+test('short workers retry 404, incomplete jobs and empty markers without delaying proven siblings', async () => {
+  let elapsed = 0;
   const h = coverageHarness({
     children: [],
     jobsError: (_id, elapsed) => elapsed === 10000 ? 404 : null,
-    tick(rows, _parent, elapsed) {
-      if (elapsed !== 20000) return;
+    tick(rows, _parent, now) {
+      elapsed = now;
+      if (now === 15000) {
+        rows.get(710).fixtureJobs = [{ name: h.child(710, 0, 'cs').display_title + ' / Run identity',
+          run_id: 710, run_attempt: 1, status: 'completed', conclusion: 'skipped' }];
+      }
+      if (now !== 20000) return;
       for (const [id, group, pool] of [[710, 0, 'cs'], [711, 1, 'idc'], [712, 0, 'cs']]) {
         const title = h.child(id, group, pool).display_title;
         rows.get(id).fixtureJobs = [{ name: (id === 712 ? title.replace('600/2/', '601/2/') : title) +
@@ -411,6 +417,12 @@ test('queued and running short workers retry jobs 404 and empty markers without 
       status: group ? 'in_progress' : 'queued' }));
   }
   h.rows.set(713, h.child(713, 1, 'cs'));
+  const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+  actions.listJobsForWorkflowRunAttempt = async args => {
+    const response = await list(args);
+    if (args.run_id === 710 && elapsed === 15000) response.data.total_count++;
+    return response;
+  };
   await h.run();
   assert.deepEqual(h.calls.filter(([op]) => op === 'cancel'),
     [['cancel', 713, 10000], ['cancel', 710, 20000], ['cancel', 711, 20000]]);
@@ -436,19 +448,27 @@ test('permanently missing and ambiguous identities fail visibly without cancella
   assert.deepEqual(h.calls, []);
 });
 
-test('persistent jobs 404 exhausts the lookup budget; jobs 403 is not retried', async () => {
+test('persistent missing or incomplete jobs exhaust the budget; permission and invalid errors do not retry', async () => {
   const reads = [];
-  const h = coverageHarness({ children: [], jobsError(id) {
-    reads.push(id);
-    return id === 730 ? 404 : 403;
-  } });
-  for (const id of [730, 731]) h.rows.set(id, h.child(id, 0, 'cs', { display_title: 'GROUP0' }));
+  const h = coverageHarness({ children: [], jobsError: id => id === 730 ? 404 : id === 731 ? 403 : null });
+  for (const id of [730, 731, 732, 733, 734]) h.rows.set(id, h.child(id, 0, 'cs', { display_title: 'GROUP0' }));
+  const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+  actions.listJobsForWorkflowRunAttempt = async args => {
+    reads.push(args.run_id);
+    if (args.run_id === 732) return { data: { jobs: [], total_count: 1 } };
+    if (args.run_id === 733) return { data: { jobs: [], total_count: 101 } };
+    if (args.run_id === 734) return { data: { jobs: [], total_count: '1' } };
+    return list(args);
+  };
   await assert.rejects(h.run(), err => {
     assert.match(err.message, /730: [^;]*404/);
     assert.match(err.message, /731: jobs HTTP 403/);
+    assert.match(err.message, /732: Incomplete coverage worker identity/);
+    assert.match(err.message, /733: Invalid or oversized/);
+    assert.match(err.message, /734: Invalid or oversized/);
     return true;
   });
-  assert.deepEqual(reads, [730, 731, 730, 730]);
+  assert.deepEqual(reads, [730, 731, 732, 733, 734, 730, 732, 730, 732]);
   assert.deepEqual(h.calls, []);
 });
 
@@ -465,18 +485,58 @@ test('a previously verified short worker cannot be force-cancelled with a missin
   assert.deepEqual(h.calls, [['cancel', 722, 10000]]);
 });
 
-test('a temporary missing marker during grace does not fail a completed teardown', async () => {
-  const h = coverageHarness({ children: [], tick(rows, _parent, elapsed) {
-    if (elapsed === 20000) rows.get(724).fixtureJobs = [];
-    if (elapsed === 30000) rows.get(724).status = 'completed';
-  } });
-  const run = h.child(724, 1, 'idc');
-  h.rows.set(724, { ...run, display_title: 'GROUP1', fixtureJobs: [{
-    name: run.display_title + ' / Run identity', run_id: 724, run_attempt: 1,
-    status: 'completed', conclusion: 'skipped',
-  }] });
-  await h.run();
-  assert.deepEqual(h.calls, [['cancel', 724, 10000]]);
+test('temporarily missing or incomplete identity during grace does not fail a completed teardown', async () => {
+  for (const issue of ['missing', 'incomplete']) {
+    let elapsed = 0;
+    const h = coverageHarness({ children: [], tick(rows, _parent, now) {
+      elapsed = now;
+      if (now === 20000 && issue === 'missing') rows.get(724).fixtureJobs = [];
+      if (now === 30000) rows.get(724).status = 'completed';
+    } });
+    const run = h.child(724, 1, 'idc');
+    h.rows.set(724, { ...run, display_title: 'GROUP1', fixtureJobs: [{
+      name: run.display_title + ' / Run identity', run_id: 724, run_attempt: 1,
+      status: 'completed', conclusion: 'skipped',
+    }] });
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      const response = await list(args);
+      if (issue === 'incomplete' && elapsed === 20000) response.data.total_count++;
+      return response;
+    };
+    await h.run();
+    assert.deepEqual(h.calls, [['cancel', 724, 10000]]);
+  }
+});
+
+test('cancellation conflict with incomplete identity enters grace without repeating or forcing blindly', async () => {
+  for (const persistent of [false, true]) {
+    const h = coverageHarness({ children: [], tick(rows, _parent, elapsed) {
+      if (!persistent && elapsed === 20000) rows.get(725).status = 'completed';
+    } });
+    const run = h.child(725, 0, 'cs');
+    h.rows.set(725, { ...run, display_title: 'GROUP0', fixtureJobs: [{
+      name: run.display_title + ' / Run identity', run_id: 725, run_attempt: 1,
+      status: 'completed', conclusion: 'skipped',
+    }] });
+    const actions = h.options.github.rest.actions, list = actions.listJobsForWorkflowRunAttempt;
+    let reads = 0;
+    actions.listJobsForWorkflowRunAttempt = async args => {
+      const response = await list(args);
+      if (++reads > 1) response.data.total_count++;
+      return response;
+    };
+    actions.cancelWorkflowRun = async ({ run_id }) => {
+      h.calls.push(['cancel', run_id, 10000]);
+      throw Object.assign(new Error('cancellation already requested'), { status: 409 });
+    };
+    if (persistent) {
+      await assert.rejects(h.run(), /725: Incomplete coverage worker identity/);
+    } else {
+      await h.run();
+    }
+    assert.deepEqual(h.calls, [['cancel', 725, 10000]]);
+  }
 });
 
 test('a deferred short worker is not cancelled if the parent no longer matches', async () => {
