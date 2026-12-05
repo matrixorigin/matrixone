@@ -130,7 +130,15 @@ func splitAvgCalls(q *planpb.Query) []*planpb.Expr {
 			}
 		}
 	}
-	for _, n := range q.Nodes {
+	// The plan keeps nodes that no step reaches any more.
+	seen := make(map[int32]bool)
+	var visit func(int32)
+	visit = func(id int32) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		n := q.Nodes[id]
 		for _, list := range [][]*planpb.Expr{n.ProjectList, n.FilterList, n.OnList, n.AggList} {
 			for _, x := range list {
 				walk(x)
@@ -139,6 +147,12 @@ func splitAvgCalls(q *planpb.Query) []*planpb.Expr {
 		for _, order := range n.OrderBy {
 			walk(order.Expr)
 		}
+		for _, child := range n.Children {
+			visit(child)
+		}
+	}
+	for _, step := range q.Steps {
+		visit(step)
 	}
 	return out
 }
@@ -208,12 +222,15 @@ func splitAvgCases(t *testing.T) []splitAvgCase {
 	unsplitQ1 := strings.Replace(q1, "avg(l_discount) as avg_disc,\n\tcount(*) as count_order", "avg(l_discount) as avg_disc", 1)
 	require.NotEqual(t, q1, unsplitQ1)
 	shapes := map[string]string{
-		// The planner splits only an AVG with one consumer.
 		"having": "select l_returnflag%s from lineitem group by l_returnflag having avg(l_quantity) > 25",
 		"order":  "select l_returnflag%s from lineitem group by l_returnflag order by avg(l_quantity)",
-		"nested": "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
-		"scalar": "select avg(l_quantity) as a%s from lineitem",
-		"join":   "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
+		// Several readers share one call, in a PROJECT above the aggregate.
+		"having-order": "select l_returnflag, avg(l_quantity) as a%s from lineitem group by l_returnflag having avg(l_quantity) > 25 order by avg(l_quantity)",
+		"select-order": "select l_returnflag, avg(l_quantity) as a%s from lineitem group by l_returnflag order by avg(l_quantity)",
+		"twice":        "select avg(l_quantity) as a, avg(l_quantity) + 1 as b%s from lineitem",
+		"nested":       "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
+		"scalar":       "select avg(l_quantity) as a%s from lineitem",
+		"join":         "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
 	}
 	cases := make([]splitAvgCase, 0, len(shapes)+1)
 	cases = append(cases, splitAvgCase{"q1", q1, unsplitQ1})
@@ -253,7 +270,7 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 			require.NotEmpty(t, avgs)
 
 			divides := scalarCalls(splitPlan, "mo_decimal_divide")
-			require.NotEmpty(t, divides)
+			require.Len(t, divides, len(calls), "one division for each call, however many read it")
 			for _, divide := range divides {
 				require.Len(t, divide.Arguments, 2)
 				count := divide.Arguments[1].GetValue().GetScalarFunction()

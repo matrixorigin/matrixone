@@ -81,23 +81,25 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		// SUM(BIGINT), which the Sirius export declines.
 		{"bigint column", `select sum(l_orderkey), avg(l_orderkey), count(*) from lineitem`,
 			[]string{"avg", "starcount", "sum"}, 0},
-		// Each consumer of the slot would finalize AVG again.
-		{"avg in having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
-			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`,
-			[]string{"avg", "starcount", "sum"}, 0},
-		{"avg in select and having", `select l_returnflag, avg(l_quantity), count(*) from lineitem
-			group by l_returnflag having avg(l_quantity) > 1`,
-			[]string{"avg", "starcount"}, 0},
+		// One reader takes the call; more readers share one in a PROJECT.
 		{"avg in having", `select l_returnflag, sum(l_quantity), count(*) from lineitem
 			group by l_returnflag having avg(l_quantity) > 1`,
 			[]string{"starcount", "sum"}, 1},
 		{"avg in order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
 			group by l_returnflag order by avg(l_quantity)`,
 			[]string{"starcount", "sum"}, 1},
+		{"avg in having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`,
+			[]string{"starcount", "sum"}, 1},
+		{"avg in select and having", `select l_returnflag, avg(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1`,
+			[]string{"starcount", "sum"}, 1},
 		// The sort reads the slot itself, not the projected column.
 		{"avg in select and order by", `select l_returnflag, avg(l_quantity), count(*) from lineitem
 			group by l_returnflag order by avg(l_quantity)`,
-			[]string{"avg", "starcount"}, 0},
+			[]string{"starcount", "sum"}, 1},
+		{"avg twice in select", `select avg(l_quantity), avg(l_quantity) + 1, count(*) from lineitem`,
+			[]string{"starcount", "sum"}, 1},
 		{"nullable column with its count", `select sum(sal), avg(sal), count(sal) from constraint_test.emp`,
 			[]string{"count", "sum"}, 1},
 		{"sum added beside a reused count", `select avg(l_quantity), count(*) from lineitem`,
@@ -135,6 +137,91 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			require.Equal(t, tc.aggs, aggs)
 			require.Equal(t, tc.finalizers, finalizers)
 		})
+	}
+}
+
+// TestSharedAvgFinalizerPlan: an AVG that several expressions read is
+// finalized once, in a PROJECT directly above its aggregate, and every reader
+// takes that column. A HAVING that reads it becomes a FILTER above the
+// PROJECT, since the aggregate filters before it projects; any other HAVING
+// stays in the aggregate.
+func TestSharedAvgFinalizerPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql    string
+		havingMoves  bool
+		havingStays  bool
+		inlineBeside int
+	}{
+		{"having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
+			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`, true, false, 0},
+		{"select and order by", `select l_returnflag, avg(l_quantity), count(*) from lineitem
+			group by l_returnflag order by avg(l_quantity)`, false, false, 0},
+		{"twice in select", `select avg(l_quantity), avg(l_quantity) + 1, count(*) from lineitem`, false, false, 0},
+		// avg(l_discount) has one reader, which takes its call.
+		{"beside a single reader and another having", `select l_returnflag, avg(l_quantity), avg(l_quantity) * 2,
+			avg(l_discount), count(*) from lineitem group by l_returnflag having sum(l_tax) > 1`, false, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			parent := make(map[int32]*planpb.Node)
+			var agg *planpb.Node
+			for nodeID := range cteReachablePlanNodes(query) {
+				node := query.Nodes[nodeID]
+				for _, child := range node.Children {
+					parent[child] = node
+				}
+				if node.NodeType == planpb.Node_AGG {
+					require.Nil(t, agg, "one aggregate")
+					agg = node
+				}
+			}
+			require.NotNil(t, agg)
+			project := parent[agg.NodeId]
+			require.Equal(t, planpb.Node_PROJECT, project.NodeType)
+			shared := 0
+			for _, expr := range project.ProjectList {
+				if f := expr.GetF(); f != nil && f.Func.ObjName == "_avg_from_sum" {
+					shared++
+				} else {
+					require.NotNil(t, expr.GetCol(), "the PROJECT passes the other outputs on")
+				}
+			}
+			require.Equal(t, 1, shared)
+			_, finalizers := planAggregatesAndFinalizers(query)
+			require.Equal(t, 1+tc.inlineBeside, finalizers)
+
+			above := parent[project.NodeId]
+			require.NotNil(t, above)
+			require.Equal(t, tc.havingMoves, above.NodeType == planpb.Node_FILTER)
+			require.Equal(t, tc.havingStays, len(agg.FilterList) > 0)
+		})
+	}
+}
+
+// TestCanProjectAboveAgg: a PROJECT above an aggregate, with its HAVING in a
+// FILTER above that, stands only for a plain aggregate.
+func TestCanProjectAboveAgg(t *testing.T) {
+	builder := &QueryBuilder{scalarReaggAliases: map[int32][]scalarReaggAlias{7: {{}}}}
+	plain := func() *planpb.Node {
+		return &planpb.Node{NodeType: planpb.Node_AGG, BindingTags: []int32{1, 2}, GroupingFlag: []bool{true, true}}
+	}
+	require.True(t, builder.canProjectAboveAgg(plain()))
+	for name, change := range map[string]func(*planpb.Node){
+		// The aggregate types a key that its grouping set leaves out as nullable.
+		"grouping set":  func(n *planpb.Node) { n.GroupingFlag[1] = false },
+		"rollup option": func(n *planpb.Node) { n.ExtraOptions = "sort_rollup" },
+		// The aggregate applies its limit after HAVING.
+		"limit":      func(n *planpb.Node) { n.Limit = &planpb.Expr{} },
+		"offset":     func(n *planpb.Node) { n.Offset = &planpb.Expr{} },
+		"positional": func(n *planpb.Node) { n.BindingTags = n.BindingTags[:1] },
+		"projected":  func(n *planpb.Node) { n.ProjectList = []*planpb.Expr{{}} },
+		"aliases":    func(n *planpb.Node) { n.NodeId = 7 },
+	} {
+		node := plain()
+		change(node)
+		require.False(t, builder.canProjectAboveAgg(node), name)
 	}
 }
 
