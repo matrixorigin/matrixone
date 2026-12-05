@@ -42,6 +42,33 @@ import (
 
 var setEdge = true
 
+// Sequence metadata SQL shares the caller's transaction. Check cancellation
+// before and after the call, before publishing its result to session state.
+func sequenceSQL(proc *process.Process, sql string) ([][]interface{}, error) {
+	if err := proc.Ctx.Err(); err != nil {
+		return nil, err
+	}
+	result, err := proc.GetSessionInfo().SqlHelper.ExecSqlWithCtx(proc.Ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	if err := proc.Ctx.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func readSequenceMetadata(proc *process.Process, db, table string) ([]interface{}, error) {
+	rows, err := sequenceSQL(proc, fmt.Sprintf("select * from `%s`.`%s`", db, table))
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) != 1 || len(rows[0]) < 7 {
+		return nil, moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
+	}
+	return rows[0], nil
+}
+
 // Retrieve values of this sequence.
 // Set curval,lastval of current session.
 // Set is_called to true if it is false, if is_]called is true Advance last_seq_num.
@@ -66,17 +93,23 @@ func Nextval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 				return
 			}
 		} else {
-			var res string
-			res, err = nextval(string(v), proc, e, txn)
-			if err == nil {
-				err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), false)
+			release, gateErr := proc.AcquireSequence(proc.Ctx)
+			if gateErr != nil {
+				return gateErr
 			}
+			func() {
+				defer release()
+				var res string
+				res, err = nextval(string(v), proc, e, txn)
+				if err == nil {
+					err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), false)
+				}
+				if err == nil && res != "" {
+					proc.Sequence().SetLastValue(res)
+				}
+			}()
 			if err != nil {
 				return
-			}
-			// set last val
-			if res != "" {
-				proc.GetSessionInfo().SeqLastValue[0] = res
 			}
 		}
 	}
@@ -106,13 +139,9 @@ func nextval(tblname string, proc *process.Process, e engine.Engine, txn client.
 		return "", err
 	}
 
-	_values, err := proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("select * from `%s`.`%s`", db, tblname))
+	values, err := readSequenceMetadata(proc, db, tblname)
 	if err != nil {
 		return "", err
-	}
-	values := _values[0]
-	if values == nil {
-		return "", moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
 	}
 
 	switch values[0].(type) {
@@ -244,7 +273,7 @@ func advanceSeq[T constraints.Integer](lsn, minv, maxv, incrv T,
 }
 
 func setSeq[T constraints.Integer](proc *process.Process, setv T, rel engine.Relation, db, tbl string) (string, error) {
-	_, err := proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
+	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
 	if err != nil {
 		return "", err
 	}
@@ -253,14 +282,14 @@ func setSeq[T constraints.Integer](proc *process.Process, setv T, rel engine.Rel
 	ress := fmt.Sprint(setv)
 
 	// Set Curvalues here. Add new slot to proc's related field.
-	proc.GetSessionInfo().SeqAddValues[tblId] = ress
+	proc.Sequence().RecordValue(tblId, ress)
 
 	return ress, nil
 }
 
 func setIsCalled[T constraints.Integer](proc *process.Process, rel engine.Relation, lsn T, db, tbl string) (string, error) {
 	// Set is called to true.
-	_, err := proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("update `%s`.`%s` set is_called = true", db, tbl))
+	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set is_called = true", db, tbl))
 	if err != nil {
 		return "", err
 	}
@@ -269,7 +298,7 @@ func setIsCalled[T constraints.Integer](proc *process.Process, rel engine.Relati
 	ress := fmt.Sprint(lsn)
 
 	// Set Curvalues here. Add new slot to proc's related field.
-	proc.GetSessionInfo().SeqAddValues[tblId] = ress
+	proc.Sequence().RecordValue(tblId, ress)
 
 	return ress, nil
 }
@@ -305,7 +334,14 @@ func Setval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *p
 			}
 		} else {
 			var res string
-			res, err = setval(string(tn), string(sn), isc, proc, txn, e)
+			release, gateErr := proc.AcquireSequence(proc.Ctx)
+			if gateErr != nil {
+				return gateErr
+			}
+			func() {
+				defer release()
+				res, err = setval(string(tn), string(sn), isc, proc, txn, e)
+			}()
 			if err == nil {
 				err = rs.AppendBytes(functionUtil.QuickStrToBytes(res), false)
 			}
@@ -331,13 +367,9 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 		return "", err
 	}
 
-	_values, err := proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("select * from `%s`.`%s`", db, tblname))
+	values, err := readSequenceMetadata(proc, db, tblname)
 	if err != nil {
 		return "", err
-	}
-	values := _values[0]
-	if values == nil {
-		return "", moerr.NewInternalError(proc.Ctx, "Failed to get sequence meta data.")
 	}
 
 	switch values[0].(type) {
@@ -413,7 +445,7 @@ func setval(tblname, setnum string, iscalled bool, proc *process.Process, txn cl
 }
 
 func setVal[T constraints.Integer](proc *process.Process, setv T, setisCalled bool, rel engine.Relation, db, tbl string) (string, error) {
-	_, err := proc.GetSessionInfo().SqlHelper.ExecSql(fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
+	_, err := sequenceSQL(proc, fmt.Sprintf("update `%s`.`%s` set last_seq_num = %d", db, tbl, setv))
 	if err != nil {
 		return "", err
 	}
@@ -422,11 +454,11 @@ func setVal[T constraints.Integer](proc *process.Process, setv T, setisCalled bo
 	if setisCalled {
 		tblId := rel.GetTableID(proc.Ctx)
 
-		proc.GetSessionInfo().SeqAddValues[tblId] = ress
+		proc.Sequence().RecordValue(tblId, ress)
 
 		// Only set lastvalue when it is already initialized.
-		if proc.GetSessionInfo().SeqLastValue[0] != "" {
-			proc.GetSessionInfo().SeqLastValue[0] = ress
+		if proc.Sequence().LastValue() != "" {
+			proc.Sequence().SetLastValue(ress)
 		}
 	}
 
@@ -443,6 +475,11 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 	if txn == nil {
 		return moerr.NewInternalError(proc.Ctx, "Currval: txn operator is nil")
 	}
+	release, err := proc.AcquireSequence(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	dbHandler, err := e.Database(proc.Ctx, proc.GetSessionInfo().Database, txn)
 	if err != nil {
@@ -462,20 +499,12 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 				return
 			}
 			tblId := rel.GetTableID(proc.Ctx)
-			// Get cur values here.
-			ss, exists := proc.GetSessionInfo().SeqCurValues[tblId]
-			// If nextval called before this currval.Check add values
-			ss1, existsAdd := proc.GetSessionInfo().SeqAddValues[tblId]
-			if !exists && !existsAdd {
+			value, exists := proc.Sequence().Value(tblId)
+			if !exists {
 				err = moerr.NewInternalErrorf(proc.Ctx, "Currvalue of %s in current session is not initialized", v)
 				return
 			}
-			// Assign the values of SeqAddValues first, cause this values is the updated curvals.
-			if existsAdd {
-				err = rs.AppendBytes(functionUtil.QuickStrToBytes(ss1), false)
-			} else {
-				err = rs.AppendBytes(functionUtil.QuickStrToBytes(ss), false)
-			}
+			err = rs.AppendBytes(functionUtil.QuickStrToBytes(value), false)
 			if err != nil {
 				return
 			}
@@ -485,8 +514,13 @@ func Currval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *
 }
 
 func Lastval(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) (err error) {
+	release, err := proc.AcquireSequence(proc.Ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Get last value
-	lastv := proc.GetSessionInfo().SeqLastValue[0]
+	lastv := proc.Sequence().LastValue()
 	if lastv == "" {
 		return moerr.NewInternalError(proc.Ctx, "Last value of current session is not initialized.")
 	}
