@@ -2059,7 +2059,7 @@ func createPrepareStmtInSession(
 	}
 	var preparePlan *plan.Plan
 	protocolVersion := currentProtocolVersion(executionProc)
-	err := execCtx.withRootSQL(originSQL, func() (err error) {
+	err := execCtx.withRootSQL(originSQL, sqlMode, func() (err error) {
 		preparePlan, err = buildPlanWithAuthorization(execCtx.reqCtx, executionSes, executionSes.GetTxnCompileCtx(), stmt)
 		return err
 	})

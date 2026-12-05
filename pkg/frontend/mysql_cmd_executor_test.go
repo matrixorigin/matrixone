@@ -3247,6 +3247,13 @@ func (c *preparedViewCompilerContext) DatabaseExists(string, *plan.Snapshot) boo
 	return false
 }
 
+func (c *preparedViewCompilerContext) GetRootSQLMode() (string, bool) {
+	if provider, ok := c.CompilerContext.(interface{ GetRootSQLMode() (string, bool) }); ok {
+		return provider.GetRootSQLMode()
+	}
+	return "", false
+}
+
 func requirePreparedViewRootSQL(t *testing.T, prepared *PrepareStmt, wantRootSQL string) {
 	t.Helper()
 	preparePlan := prepared.PreparePlan.GetDcl().GetPrepare().GetPlan()
@@ -3256,6 +3263,8 @@ func requirePreparedViewRootSQL(t *testing.T, prepared *PrepareStmt, wantRootSQL
 
 	var viewData plan.ViewData
 	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
+	require.NotNil(t, viewData.SQLMode)
+	require.Equal(t, prepared.schedulingSQLMode, *viewData.SQLMode)
 	wantViewSQL := strings.TrimSpace(wantRootSQL)
 	if hintEnd := strings.Index(wantViewSQL, "*/"); strings.HasPrefix(wantViewSQL, "/*+") && hintEnd >= 0 {
 		wantViewSQL = strings.TrimSpace(wantViewSQL[hintEnd+2:])

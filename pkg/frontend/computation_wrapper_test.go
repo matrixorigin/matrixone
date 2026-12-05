@@ -1087,13 +1087,16 @@ func TestRebuildPreparePlanUsesPreparedRootSQL(t *testing.T) {
 	ses, prepareStmt, _, execCtx := newPreparedExecuteEnvForSQL(t, 106, preparedSQL)
 	defer prepareStmt.Close()
 	prepareStmt.Name = "prepared_view"
+	prepareStmt.schedulingSQLMode = "ANSI_QUOTES"
 	ses.SetSql(executeSQL)
+	ses.GetTxnCompileCtx().SetDatabase("execute_db")
 
 	rebuilt, err := rebuildPreparePlan(
 		execCtx,
 		ses,
 		prepareStmt,
 		func(_ context.Context, _ FeSession, compilerCtx plan2.CompilerContext, stmt tree.Statement) (*plan2.Plan, error) {
+			require.Equal(t, prepareStmt.defaultDatabase, compilerCtx.DefaultDatabase())
 			return plan2.BuildPlan(&preparedViewCompilerContext{CompilerContext: compilerCtx}, stmt, false)
 		},
 	)
@@ -1102,6 +1105,7 @@ func TestRebuildPreparePlanUsesPreparedRootSQL(t *testing.T) {
 	requirePreparedViewRootSQL(t, prepareStmt, preparedSQL)
 	require.Equal(t, executeSQL, ses.GetSql())
 	require.Equal(t, executeSQL, ses.GetTxnCompileCtx().GetRootSql())
+	require.Equal(t, "execute_db", ses.GetTxnCompileCtx().GetDatabase())
 }
 
 func TestRebuildPreparePlanUsesFreshCloneStatement(t *testing.T) {

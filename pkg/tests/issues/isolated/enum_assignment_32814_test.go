@@ -31,9 +31,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
+	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -630,6 +634,87 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "call p_execute_plain()")
 		assertWindowError(err)
 		exec(t, "execute p_s_outside")
+	})
+	t.Run("prepared view lexical mode", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table pv_source(k int)")
+		exec(t, "insert into pv_source values (7)")
+		exec(t, "set sql_mode='ANSI_QUOTES,MATRIXONE_NATIVE'")
+		exec(t, "create procedure pv_execute_native() 'begin execute pv_plain_stmt; end'")
+		exec(t, "create procedure pv_prepare_native() 'begin prepare pv_ansi_stmt from @pv_sql; end'")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, "create procedure pv_execute_same_native() 'begin execute pv_control_stmt; end'")
+		exec(t, "set sql_mode=''")
+		checkView := func(name, value, dataType string) {
+			t.Helper()
+			var got, typ string
+			require.NoError(t, conn.QueryRowContext(ctx, "select c from "+name).Scan(&got))
+			require.Equal(t, value, got)
+			require.NoError(t, conn.QueryRowContext(ctx, "select data_type from information_schema.columns where table_schema='enum_validation_32824' and table_name=? and column_name='c'", name).Scan(&typ))
+			require.Equal(t, strings.ToLower(dataType), strings.ToLower(typ))
+		}
+
+		// The caller's plain SQL contains a string literal. A routine with ANSI
+		// and native mode forces a replan but must not turn it into a column.
+		exec(t, `prepare pv_plain_stmt from 'create view pv_plain as select "k" as c from pv_source'`)
+		exec(t, "call pv_execute_native()")
+		checkView("pv_plain", "k", "varchar")
+
+		// Changing only the routine's lexical mode does not itself force a replan.
+		exec(t, `prepare pv_control_stmt from 'create view pv_control as select "k" as c from pv_source'`)
+		exec(t, "call pv_execute_same_native()")
+		checkView("pv_control", "k", "varchar")
+
+		// Conversely, SQL parsed in the routine uses the quoted identifier even
+		// after EXECUTE returns to the caller's plain, non-native mode.
+		exec(t, `set @pv_sql='create view pv_ansi as select "k" as c from pv_source'`)
+		exec(t, "call pv_prepare_native()")
+		exec(t, "execute pv_ansi_stmt")
+		checkView("pv_ansi", "7", "int")
+
+		// A schema invalidation also rebuilds from the retained AST; its stored
+		// source mode must agree with the resulting column metadata.
+		exec(t, `set @pv_sql='create view pv_schema as select "k" as c from pv_source'`)
+		exec(t, "call pv_prepare_native()")
+		exec(t, "alter table pv_source add column z int")
+		exec(t, "execute pv_ansi_stmt")
+		checkView("pv_schema", "7", "int")
+	})
+	t.Run("prepared view definition retry", func(t *testing.T) {
+		defer exec(t, "use enum_validation_32824")
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create database pv_retry_a")
+		exec(t, "create database pv_retry_b")
+		exec(t, "use pv_retry_a")
+		exec(t, "create table t(k int)")
+		exec(t, "insert into t values (7)")
+		exec(t, "set sql_mode='ANSI_QUOTES'")
+		exec(t, `prepare pv_retry_stmt from 'create view v as select "k" as c from t'`)
+		exec(t, "use pv_retry_b")
+		exec(t, "set sql_mode=''")
+
+		if fault.Enable() {
+			defer fault.Disable()
+		}
+		require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNNeedRetryError, "1:1::", "echo", 20, "mo_database", false))
+		defer func() {
+			_, err := fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNNeedRetryError)
+			assert.NoError(t, err)
+		}()
+		retriesBefore := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
+		exec(t, "execute pv_retry_stmt")
+		require.GreaterOrEqual(t, testutil.ToFloat64(metricv2.TxnStatementRetryCounter), retriesBefore+1)
+
+		var value, dataType, currentDB string
+		require.NoError(t, conn.QueryRowContext(ctx, "select c from pv_retry_a.v").Scan(&value))
+		require.Equal(t, "7", value)
+		require.NoError(t, conn.QueryRowContext(ctx, "select data_type from information_schema.columns where table_schema='pv_retry_a' and table_name='v' and column_name='c'").Scan(&dataType))
+		require.Equal(t, "int", strings.ToLower(dataType))
+		require.NoError(t, conn.QueryRowContext(ctx, "select database()").Scan(&currentDB))
+		require.Equal(t, "pv_retry_b", currentDB)
+		var misplaced int
+		require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from information_schema.views where table_schema='pv_retry_b' and table_name='v'").Scan(&misplaced))
+		require.Zero(t, misplaced)
 	})
 	t.Run("column metadata", func(t *testing.T) {
 		exec(t, "create table meta (b enum('A','a')"+opt+
