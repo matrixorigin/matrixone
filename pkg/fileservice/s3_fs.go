@@ -1198,18 +1198,6 @@ read_memory_cache:
 			return finishCacheUpdates()
 		}
 
-		// A read that may cache its bytes in memory is counted until it returns, so a delete
-		// of its object completes after it; one begun while the object is being deleted
-		// reads object storage.
-		if !counted {
-			counted = true
-			sh, parity := s.ghosts.enter(key)
-			defer sh.leave(parity)
-			if s.ghosts.exist(key) {
-				return s.readUncached(ctx, vector)
-			}
-		}
-
 		cacheUpdates = append(cacheUpdates, func(ctx context.Context, leading *ioGeneration) {
 			t0 := time.Now()
 			LogEvent(ctx, str_update_memory_cache_begin)
@@ -1222,6 +1210,18 @@ read_memory_cache:
 			LogEvent(ctx, str_update_memory_cache_end)
 			metric.FSReadDurationUpdateMemoryCache.Observe(time.Since(t0).Seconds())
 		})
+	}
+
+	// A read the memory cache did not serve whole may cache what it reads, in memory or on
+	// disk, so it is counted until it returns: a delete of its object completes after it.
+	// One begun while the object is being deleted reads object storage.
+	if !counted {
+		counted = true
+		sh, parity := s.ghosts.enter(key)
+		defer sh.leave(parity)
+		if s.ghosts.exist(key) {
+			return s.readUncached(ctx, vector)
+		}
 	}
 
 read_disk_cache:

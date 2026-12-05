@@ -312,10 +312,13 @@ snapshots, `load_file` and datalinks, legacy column replay.
   - every publication begun meanwhile (a fill, a prefetch, a write's cache file, an
     index-file `Put`) starts with its fence tripped, so it is not published.
 
-  A read that may cache bytes in memory counts itself in its object's shard and checks the
-  mark again, and counts out when it returns: a `Read` once it misses the memory cache, a
-  `DecodeFromBytes` from its start. A `Read` the memory cache serves whole, and
-  `ReadCache`, cache nothing in the caches of this file service, and are not counted. A
+  A read that may cache what it reads, in memory or on disk, counts itself in its object's
+  shard and checks the mark again, and counts out when it returns: a `Read` once the
+  memory cache, when there is one, has not served it whole, and a `DecodeFromBytes` from its
+  start. A `Read` the memory cache serves whole, and `ReadCache`, cache nothing in the
+  caches of this file service, and are not counted. A read's own disk-cache publication of
+  bytes it read before the delete therefore begins while the object is marked, and starts
+  tripped. A
   stream a read returns is not counted afterwards; the cache files its reads publish are
   publications, covered above. At
   completion the delete clears the memory cache of the object again and unmarks it; the
@@ -408,8 +411,8 @@ on its own streams: it has at most one.
 - **Checks in every cache tier.** Rejected: the service's entries (`Read`, `ReadCache`,
   `DecodeFromBytes`, the prefetches, and the direct memory lookup `TryReadMemoryCache`)
   check whether the object is marked; the counted reads and the completion's clear cover
-  what reads add to the memory cache, and the publication fences cover disk and
-  index-file publications. Code outside the file service reaches the caches only through these; a new
+  what reads add to the memory cache, and the publication fences, with reads counted
+  until their own publications begin, cover disk and index-file publications. Code outside the file service reaches the caches only through these; a new
   direct access must check the mark too.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
@@ -507,8 +510,8 @@ on its own streams: it has at most one.
   returned are not cleared, and a later remote-cache response can bring the earlier bytes
   back.
 - **A delete completes after the reads in progress (decision, 2026-12-05).** A read that
-  may cache bytes in memory (a `Read` that missed the memory cache, a `DecodeFromBytes`)
-  counts itself in its object's shard (a shard holds many objects) before it checks the
+  may cache what it reads (a `Read` the memory cache did not serve whole, a
+  `DecodeFromBytes`) counts itself in its object's shard (a shard holds many objects) before it checks the
   mark again, and out when it returns. When `Delete` has cleared the caches it starts a
   wait in each shard of its objects by switching the shard's epoch, and completes once the
   reads counted before that switch have returned; a read that counts itself in after the

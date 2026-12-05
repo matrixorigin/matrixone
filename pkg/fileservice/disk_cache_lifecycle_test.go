@@ -2561,3 +2561,79 @@ func TestReadOfObjectBeingDeletedHonorsContext(t *testing.T) {
 	v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 4, done: true}}}
 	require.ErrorIs(t, fs.Read(ctx, v), context.Canceled)
 }
+
+// With no memory cache, an exact or column read in progress when its object is deleted
+// and written again caches nothing a later read gets: the delete completes after it, and
+// the disk-cache publication it makes of the bytes a fill gave it is dropped. The control
+// has no read in progress.
+func TestDiskOnlyReadInProgressAcrossDeleteAndRewrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		during bool
+		policy Policy
+	}{
+		{name: "exact_read_during_delete", during: true, policy: ExactRead | SkipFullFilePreloads},
+		{name: "column_read_during_delete", during: true, policy: ColumnPrefetch | SkipFullFilePreloads},
+		{name: "control", policy: ExactRead | SkipFullFilePreloads},
+	} {
+		during := tc.during
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "disk-only", Endpoint: "disk", Bucket: t.TempDir()},
+				CacheConfig{
+					MemoryCapacity: ptrTo[toml.ByteSize](0),
+					DiskPath:       ptrTo(t.TempDir()),
+					DiskCapacity:   ptrTo[toml.ByteSize](64 << 20),
+				}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			require.Nil(t, fs.memCache)
+			require.NotNil(t, fs.diskCache)
+			<-fs.diskCache.load.done
+			old, fresh := bytes.Repeat([]byte("o"), 4096), bytes.Repeat([]byte("n"), 4096)
+			putObject(t, fs, "object", old)
+
+			started, resume := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			t.Cleanup(release)
+			read := func() *IOVector {
+				return &IOVector{FilePath: "object", Policy: tc.policy, Entries: []IOEntry{{Offset: 0, Size: 4096,
+					ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+						if during {
+							select {
+							case <-started:
+							default:
+								close(started)
+								<-resume
+							}
+						}
+						return copyToCacheData(ctx, r, data, alloc)
+					}}}}
+			}
+			done := make(chan error, 1)
+			if during {
+				v := read()
+				go func() {
+					err := fs.Read(ctx, v)
+					v.Release()
+					done <- err
+				}()
+				waitClosed(t, started, "read")
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			putObject(t, fs, "object", fresh)
+			if during {
+				release()
+				require.NoError(t, <-done)
+			}
+			fs.diskCache.Flush(ctx)
+			require.Eventually(t, func() bool { return !fs.ghosts.exist("object") },
+				diskCacheLifecycleTestTimeout, time.Millisecond)
+			fs.diskCache.Flush(ctx)
+			v := &IOVector{FilePath: "object", Entries: []IOEntry{{Offset: 0, Size: 4096}}}
+			require.NoError(t, fs.Read(ctx, v))
+			require.Equal(t, fresh, v.Entries[0].Data, "a later read got the deleted bytes")
+			v.Release()
+		})
+	}
+}
