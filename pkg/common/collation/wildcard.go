@@ -15,11 +15,13 @@
 package collation
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -249,6 +251,211 @@ func (b *likeSearchBudget) charge() error {
 		return b.ctx.Err()
 	}
 	return nil
+}
+
+type runeLikeResourceLimitError int64
+
+func (limit runeLikeResourceLimitError) Error() string {
+	return fmt.Sprintf("LIKE pattern resource limit exceeded: rune match work bound of %d steps", int64(limit))
+}
+
+// MatchRuneLike reports whether value matches a LIKE pattern under a
+// collation with one comparison rune per character. A nil fold compares
+// code points directly.
+//
+// It uses constant scratch space. Literals and patterns with one '%' take
+// linear work. Patterns with multiple '%' can retry interior segments, but
+// the total work and the interval between cancellation checks are bounded.
+func MatchRuneLike(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, fold func(rune) rune) (bool, error) {
+	equal := func(left, right rune) bool { return left == right }
+	if fold != nil {
+		equal = func(left, right rune) bool { return fold(left) == fold(right) }
+	}
+	return matchRuneLike(ctx, value, pattern, escape, escapeEnabled, func(left, right rune) bool {
+		// This matcher has always treated malformed bytes as U+FFFD.
+		if left == malformedLikeRune {
+			left = utf8.RuneError
+		}
+		if right == malformedLikeRune {
+			right = utf8.RuneError
+		}
+		return equal(left, right)
+	})
+}
+
+// MatchUCA400Like matches UTF-8 text using UCA 4.0.0 weights. Each literal
+// consumes one character even when that character has several weights.
+func MatchUCA400Like(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool) (bool, error) {
+	return matchRuneLike(ctx, value, pattern, escape, escapeEnabled, equalUCA400LikeRunes)
+}
+
+func equalUCA400LikeRunes(left, right rune) bool {
+	if left == right {
+		return true
+	}
+	if uint32(left) > 0xFFFF || uint32(right) > 0xFFFF {
+		return false
+	}
+	classes := uca400LikeClasses()
+	return classes[left] != 0 && classes[left] == classes[right]
+}
+
+// Like comparisons use the full weight sequence of one character. Build
+// immutable equivalence classes from the pinned backend once, so matching
+// needs neither per-character iterators nor input-sized scratch. The table
+// retains 128 KiB per process, independent of queries and their input sizes.
+var uca400LikeClasses = sync.OnceValue(func() *[1 << 16]uint16 {
+	classes := new([1 << 16]uint16)
+	ids := make(map[string]uint16)
+	var raw [utf8.UTFMax]byte
+	var scratch [32]byte
+	for i := range classes {
+		r := rune(i)
+		if !utf8.ValidRune(r) {
+			continue
+		}
+		width := utf8.EncodeRune(raw[:], r)
+		weights := uca400Weights(scratch[:0], raw[:width])
+		if bytes.Equal(weights, []byte{0xFF, 0xFD}) {
+			continue // An unweighted scalar compares by identity.
+		}
+		id := ids[string(weights)]
+		if id == 0 {
+			id = uint16(len(ids) + 1)
+			ids[string(weights)] = id
+		}
+		classes[i] = id
+	}
+	return classes
+})
+
+const malformedLikeRune rune = -1
+
+func decodeLikeRune(value []byte) (rune, int) {
+	r, width := utf8.DecodeRune(value)
+	if r == utf8.RuneError && width == 1 {
+		return malformedLikeRune, width
+	}
+	return r, width
+}
+
+func matchRuneLike(ctx context.Context, value, pattern []byte, escape rune, escapeEnabled bool, equal func(rune, rune) bool) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	budget := likeSearchBudget{ctx: ctx}
+	limit := max(int64(1<<20), 8*(int64(len(value))+int64(len(pattern))))
+	patternPos, valuePos := 0, 0
+	retryPattern, retryValue := -1, 0
+	for {
+		if budget.total >= limit {
+			return false, runeLikeResourceLimitError(limit)
+		}
+		if err := budget.charge(); err != nil {
+			return false, err
+		}
+
+		if patternPos < len(pattern) {
+			token, kind, width := nextRuneLikeToken(pattern[patternPos:], escape, escapeEnabled)
+			if kind == LikeTokenAnySeq {
+				if retryPattern < 0 {
+					// Anchor the last fixed-width segment to the end before
+					// allowing any wildcard to consume subject characters.
+					prefix, tail, ok, err := anchorRuneLikeTail(&budget, value[valuePos:], pattern[patternPos+width:], escape, escapeEnabled, equal)
+					if err != nil || !ok {
+						return false, err
+					}
+					value = value[:valuePos+prefix]
+					pattern = pattern[:patternPos+width+tail]
+				}
+				patternPos += width
+				if patternPos == len(pattern) {
+					return true, nil
+				}
+				retryPattern, retryValue = patternPos, valuePos
+				continue
+			}
+			if valuePos < len(value) {
+				r, valueWidth := decodeLikeRune(value[valuePos:])
+				if runeLikeTokenMatches(token, kind, r, equal) {
+					patternPos += width
+					valuePos += valueWidth
+					continue
+				}
+			}
+		} else if valuePos == len(value) {
+			return true, nil
+		}
+		if retryPattern < 0 || retryValue == len(value) {
+			return false, nil
+		}
+		_, width := utf8.DecodeRune(value[retryValue:])
+		retryValue += width
+		patternPos, valuePos = retryPattern, retryValue
+	}
+}
+
+func nextRuneLikeToken(pattern []byte, escape rune, escapeEnabled bool) (rune, LikeTokenKind, int) {
+	token, width := decodeLikeRune(pattern)
+	switch {
+	case escapeEnabled && token == escape:
+		if width < len(pattern) {
+			next, nextWidth := decodeLikeRune(pattern[width:])
+			return next, LikeTokenLiteral, width + nextWidth
+		}
+	case token == '%':
+		return token, LikeTokenAnySeq, width
+	case token == '_':
+		return token, LikeTokenAnyOne, width
+	}
+	return token, LikeTokenLiteral, width
+}
+
+func runeLikeTokenMatches(token rune, kind LikeTokenKind, value rune, equal func(rune, rune) bool) bool {
+	return kind == LikeTokenAnyOne || equal(token, value)
+}
+
+// anchorRuneLikeTail checks the tokens following the last '%' against the
+// subject suffix and returns the byte lengths of the prefixes to match.
+func anchorRuneLikeTail(budget *likeSearchBudget, value, pattern []byte, escape rune, escapeEnabled bool, equal func(rune, rune) bool) (valuePrefix, patternPrefix int, ok bool, err error) {
+	suffixChars := 0
+	for pos := 0; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		_, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		pos += width
+		if kind == LikeTokenAnySeq {
+			patternPrefix, suffixChars = pos, 0
+		} else {
+			suffixChars++
+		}
+	}
+	valuePrefix = len(value)
+	for i := 0; i < suffixChars; i++ {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		if valuePrefix == 0 {
+			return 0, 0, false, nil
+		}
+		_, width := utf8.DecodeLastRune(value[:valuePrefix])
+		valuePrefix -= width
+	}
+	valuePos := valuePrefix
+	for pos := patternPrefix; pos < len(pattern); {
+		if err := budget.charge(); err != nil {
+			return 0, 0, false, err
+		}
+		token, kind, width := nextRuneLikeToken(pattern[pos:], escape, escapeEnabled)
+		r, valueWidth := decodeLikeRune(value[valuePos:])
+		if !runeLikeTokenMatches(token, kind, r, equal) {
+			return 0, 0, false, nil
+		}
+		pos += width
+		valuePos += valueWidth
+	}
+	return valuePrefix, patternPrefix, true, nil
 }
 
 // MatchLikePattern reports whether value matches the tokenized pattern:

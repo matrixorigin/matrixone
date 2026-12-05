@@ -6839,6 +6839,9 @@ func bindFuncExprAndConstFoldInternal(
 	allowInternalFunctionArgs bool,
 	observer func(*plan.Expr) error,
 ) (*plan.Expr, error) {
+	if err := validateJSONSearchEscape(ctx, proc, name, args); err != nil {
+		return nil, err
+	}
 	// The two comparison folders run ConstantFold on non-literal constant
 	// operands before the resolver, and a constant expression of a stored
 	// definition can wrap a side-effect builtin (CAST(enable_fault_injection()
@@ -8712,6 +8715,9 @@ func bindFuncExprImplByPlanExpr(
 	allowInternalFunctionArgs bool,
 ) (*plan.Expr, error) {
 	var err error
+	if err = validateJSONSearchEscape(ctx, nil, name, args); err != nil {
+		return nil, err
+	}
 	// The unsigned-DECIMAL admission entries exist only for the plan-composed
 	// assignment boundary. Their retType mirrors the source type, so a public
 	// call with an ANY-typed source (for example a bare NULL) would publish an
@@ -10569,6 +10575,107 @@ func isXMLXPathConstant(expr *Expr) bool {
 		}
 	}
 	return true
+}
+
+// validateJSONSearchEscape enforces the binder-owned constant escape contract.
+// The folded value also supplies the mode-dependent empty-escape diagnostic
+// before runtime document NULL can suppress it.
+func validateJSONSearchEscape(
+	ctx context.Context,
+	proc *process.Process,
+	name string,
+	args []*Expr,
+) error {
+	if !strings.EqualFold(name, "json_search") || len(args) < 4 || args[3] == nil {
+		return nil
+	}
+	escape := args[3]
+	if !function.IsConstantArgument(escape) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	escapeType, err := types.TypeFromPlan(escape.Typ)
+	if err != nil {
+		return err
+	}
+	if function.JSONSearchNumericStringArgument(escapeType) {
+		// LIKE validates the escape after converting its scalar value to text.
+		target := types.T_varchar.ToType()
+		cast, err := appendCastBeforeExpr(ctx, escape, target.PlanType())
+		if err != nil {
+			return err
+		}
+		escape = cast
+		escapeType = target
+		args[3] = cast
+	}
+	if defines.IsNoEvaluationViewBinding(ctx) {
+		return nil
+	}
+	binaryEscape := types.StaticStringDomain(escapeType) == types.StringDomainBinary
+	if proc == nil || escape.GetLit() != nil {
+		return validateJSONSearchEscapeValue(ctx, proc, escape.GetLit(), binaryEscape)
+	}
+
+	// Evaluate the entire expression so CASE and other lazy functions retain
+	// their branch semantics. A metadata-only bind never reaches this path.
+	vec, free, warned, err := rule.EvaluateConstantExpression(
+		processForBoundExpr(ctx, escape, proc), escape, batch.EmptyForConstFoldBatch)
+	if err != nil {
+		return err
+	}
+	defer free()
+	if vec == nil || vec.Length() != 1 {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	literal := rule.GetConstantValue(vec, false, 0, rule.ExprStringSource(escape, proc))
+	if literal == nil {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if err := validateJSONSearchEscapeValue(ctx, proc, literal, binaryEscape); err != nil {
+		return err
+	}
+	if warned {
+		// Preserve execution diagnostics without skipping escape validation.
+		return nil
+	}
+	rule.PreserveFoldedLiteralStringDomain(escape, literal)
+	folded := *escape
+	folded.Expr = &plan.Expr_Lit{Lit: literal}
+	args[3] = &folded
+	return nil
+}
+
+func validateJSONSearchEscapeValue(
+	ctx context.Context,
+	proc *process.Process,
+	literal *plan.Literal,
+	binaryEscape bool,
+) error {
+	if literal == nil || literal.Isnull {
+		return nil
+	}
+	value, ok := literal.Value.(*plan.Literal_Sval)
+	if !ok || !function.ValidJSONSearchEscape([]byte(value.Sval), binaryEscape || literal.IsBin) {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	if value.Sval != "" || proc == nil {
+		return nil
+	}
+	mode := proc.GetSessionInfo().SqlMode
+	if resolver := proc.GetResolveVariableFunc(); resolver != nil {
+		if resolved, err := resolver("sql_mode", true, false); err == nil {
+			if sessionMode, ok := resolved.(string); ok {
+				mode = sessionMode
+			}
+		}
+	}
+	if mode == process.EmptySqlModeSentinel {
+		mode = ""
+	}
+	if mysqlparser.HasSQLMode(mode, "NO_BACKSLASH_ESCAPES") {
+		return moerr.NewWrongArguments(ctx, "json_search")
+	}
+	return nil
 }
 
 // reconcileLagLeadDefaultType refines COALESCE's common domain for LAG/LEAD.

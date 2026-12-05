@@ -39,6 +39,34 @@ func TestBuildPartitionDefs(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestJSONSearchRejectedInPartitionDefinition(t *testing.T) {
+	ctx := NewMockCompilerContext(false, newPlanTestProcess(t))
+	build := func(partition string) (*Plan, error) {
+		t.Helper()
+		sql := "CREATE TABLE j(id INT, doc VARCHAR(32), search_mode VARCHAR(8), term VARCHAR(32)) " + partition
+		stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+		require.NoError(t, err)
+		defer stmt.Free()
+		return BuildPlan(ctx, stmt, false, nil)
+	}
+
+	const ordinary = "PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(LENGTH(doc)) SUBPARTITIONS 2"
+	planned, err := build(ordinary)
+	require.NoError(t, err)
+	require.Len(t, planned.GetDdl().GetCreateTable().GetTableDef().GetPartition().GetPartitionDefs(), 2)
+
+	const key = "JSON_LENGTH(JSON_SEARCH(doc, search_mode, term))"
+	for _, partition := range []string{
+		"PARTITION BY HASH(" + key + ")",
+		"PARTITION BY HASH(" + key + ") PARTITIONS 2",
+		"PARTITION BY HASH(id) PARTITIONS 2 SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2",
+		"PARTITION BY RANGE(id) SUBPARTITION BY HASH(" + key + ") SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (MAXVALUE))",
+	} {
+		_, err = build(partition)
+		require.ErrorContains(t, err, "JSON_SEARCH is not supported in non-view persisted expressions", partition)
+	}
+}
+
 func TestPartitionJSONBoundsUseRequestContext(t *testing.T) {
 	proc := newPlanTestProcess(t)
 	previous, cancelPrevious := context.WithCancel(t.Context())

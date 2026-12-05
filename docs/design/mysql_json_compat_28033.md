@@ -94,8 +94,13 @@ arguments and SQL NULL path filters return SQL NULL. No match returns SQL
 NULL. One match returns a JSON string location; multiple all matches return
 a JSON array of string locations.
 
-Reuse the LIKE regexp converter with case-sensitive matching, percent and
-underscore wildcards. In the normal SQL mode, an omitted escape uses
+Use LIKE percent and underscore wildcards under the collation resolved from
+the coercible utf8mb4_bin JSON leaf, the search pattern and any supplied
+escape. The leaf's binary collation wins a tie with a coercible
+case-insensitive pattern. An explicit case-insensitive collation can match
+text regardless of case or accent according to that collation's weights.
+If resolution selects the binary character set, matching uses bytes.
+In the normal SQL mode, an omitted escape uses
 backslash, an explicit SQL NULL also selects backslash, an explicit empty
 escape disables escaping, and one Unicode rune is accepted as a custom
 escape. With `NO_BACKSLASH_ESCAPES`, an omitted escape has no escape

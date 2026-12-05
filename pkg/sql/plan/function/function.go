@@ -416,6 +416,13 @@ func IsFoldCandidate(expr *plan.Expr, varAndParamIsConst bool) bool {
 	return isConstant(expr, varAndParamIsConst, varAndParamIsConst, constantForFoldCandidate)
 }
 
+// IsConstantArgument decides whether an explicitly constant SQL argument can
+// be evaluated without row, parameter, or statement-clock inputs. The normal
+// expression executor preserves lazy branches when such an argument is a CASE.
+func IsConstantArgument(expr *plan.Expr) bool {
+	return isConstant(expr, false, false, constantForArgument)
+}
+
 // IsStatementConstant conservatively admits speculative evaluation and endpoint
 // CONST provenance. Parameters and variables must already be materialized.
 func IsStatementConstant(expr *plan.Expr) bool {
@@ -472,6 +479,7 @@ const (
 	constantForFolding constantPurpose = iota
 	constantForRuntime
 	constantForFoldCandidate
+	constantForArgument
 )
 
 func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose constantPurpose) bool {
@@ -503,16 +511,16 @@ func isConstant(expr *plan.Expr, allowParameters, currentExecution bool, purpose
 		if purpose != constantForRuntime && RequiresRuntimeEvaluation(expr) {
 			return false
 		}
-		if fid == CASE && purpose != constantForRuntime {
+		if fid == CASE && (purpose == constantForFolding || purpose == constantForFoldCandidate) {
 			return false
 		}
 		f, ok := GetFunctionByIdWithoutError(e.F.Func.GetObj())
 		if !ok || f.IsVolatile() ||
-			(f.HasRowScopedDiagnostics() && purpose != constantForFoldCandidate) ||
+			(f.HasRowScopedDiagnostics() && purpose != constantForFoldCandidate && purpose != constantForArgument) ||
 			(f.IsRealTimeRelated() && !currentExecution) {
 			return false
 		}
-		if purpose == constantForRuntime && (allSupportedFunctions[fid].isAggregate() || allSupportedFunctions[fid].isWindow()) {
+		if (purpose == constantForRuntime || purpose == constantForArgument) && (allSupportedFunctions[fid].isAggregate() || allSupportedFunctions[fid].isWindow()) {
 			return false
 		}
 		for _, arg := range e.F.Args {
@@ -1065,6 +1073,9 @@ func deduceNotNullable(ctx context.Context, overloadID int64, args []*plan.Expr)
 				return false
 			}
 		}
+	case JSON_SEARCH:
+		// A valid non-NULL call can return SQL NULL for no match or a NULL path.
+		return false
 	case CASE:
 		if caseHasTemporalPromotion(args) {
 			return false
