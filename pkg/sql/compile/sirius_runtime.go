@@ -102,10 +102,20 @@ func (o *siriusReadOwner) finish(ctx context.Context, succeeded bool) error {
 	cleanupCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), o.runtime.CleanupTimeout,
 		moerr.CauseSiriusExecutionCleanup)
 	defer cancel()
+	var err error
 	if succeeded {
-		return o.execution.CleanupAfterRun(cleanupCtx, nil)
+		err = o.execution.CleanupAfterRun(cleanupCtx, nil)
+	} else {
+		err = o.execution.Cleanup(cleanupCtx)
 	}
-	return o.execution.Cleanup(cleanupCtx)
+	// Name the expired cleanup budget even when the execution returns only the
+	// generic context error.
+	if ctxErr := cleanupCtx.Err(); err != nil && ctxErr != nil {
+		if cause := context.Cause(cleanupCtx); cause != nil && cause != ctxErr && !errors.Is(err, cause) {
+			err = errors.Join(err, cause)
+		}
+	}
+	return err
 }
 
 func (c *Compile) tryCompileSiriusRead(ctx context.Context, queryPlan *planpb.Plan) (bool, error) {

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
@@ -121,4 +122,23 @@ func TestSiriusEngineExecutionUsesCompilerCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The cleanup budget is owned here; an execution that returns only the generic
+// context error on a real expiry must still yield the Sirius cleanup cause.
+func TestSiriusReadOwnerCleanupTimeoutReturnsCause(t *testing.T) {
+	for _, succeeded := range []bool{true, false} {
+		owner := newSiriusReadOwner(&siriusExecutionStub{cleanup: func(ctx context.Context, _ bool) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}, &SiriusRuntime{CleanupTimeout: 20 * time.Millisecond})
+		err := owner.finish(context.Background(), succeeded)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, moerr.CauseSiriusExecutionCleanup)
+	}
+	cleanupErr := errors.New("cleanup failed")
+	owner := newSiriusReadOwner(&siriusExecutionStub{cleanup: func(context.Context, bool) error { return cleanupErr }},
+		&SiriusRuntime{CleanupTimeout: time.Second})
+	err := owner.finish(context.Background(), true)
+	require.Same(t, cleanupErr, err)
 }
