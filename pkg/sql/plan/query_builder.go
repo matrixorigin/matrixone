@@ -787,6 +787,16 @@ func chooseUnionRowCarrier(left, right []*plan.Expr, size int) int {
 	return best
 }
 
+// A filter introduced by pushdown passes its child's output slots through.
+// Before remapping it has no projection of its own, so inspect the owner of
+// those slots when deciding which set-operation columns must be preserved.
+func (builder *QueryBuilder) setInputProjection(node *plan.Node) *plan.Node {
+	for node.NodeType == plan.Node_FILTER && len(node.BindingTags) == 0 && len(node.ProjectList) == 0 && len(node.Children) == 1 {
+		node = builder.qry.Nodes[node.Children[0]]
+	}
+	return node
+}
+
 func canPruneSampleExprs(node, child *plan.Node) bool {
 	if len(node.AggList) <= 1 {
 		return true
@@ -1229,6 +1239,8 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 		rightID := node.Children[1]
 		leftNode := builder.qry.Nodes[leftID]
 		rightNode := builder.qry.Nodes[rightID]
+		leftOutput := builder.setInputProjection(leftNode)
+		rightOutput := builder.setInputProjection(rightNode)
 		pruneOutput := node.NodeType == plan.Node_UNION_ALL
 		var neededProj []int
 		if pruneOutput {
@@ -1239,10 +1251,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				// can be removed from both children unless evaluating that
 				// position has an observable side effect.
 				canPrune := colRefCnt[globalRef] == 0
-				if i < len(leftNode.ProjectList) && !exprCanRemoveProject(leftNode.ProjectList[i]) {
+				if i < len(leftOutput.ProjectList) && !exprCanRemoveProject(leftOutput.ProjectList[i]) {
 					canPrune = false
 				}
-				if i < len(rightNode.ProjectList) && !exprCanRemoveProject(rightNode.ProjectList[i]) {
+				if i < len(rightOutput.ProjectList) && !exprCanRemoveProject(rightOutput.ProjectList[i]) {
 					canPrune = false
 				}
 				if canPrune {
@@ -1253,7 +1265,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef(globalRef)
 			}
 			if remapping.preserveRowCount && len(neededProj) == 0 && len(node.ProjectList) > 0 {
-				carrier := chooseUnionRowCarrier(leftNode.ProjectList, rightNode.ProjectList, len(node.ProjectList))
+				carrier := chooseUnionRowCarrier(leftOutput.ProjectList, rightOutput.ProjectList, len(node.ProjectList))
 				if carrier < 0 {
 					carrier = chooseRowCarrier(node.ProjectList, false)
 				}
@@ -1272,8 +1284,9 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 		}
 
-		if rightNode.NodeType == plan.Node_PROJECT {
-			projectTag := rightNode.BindingTags[0]
+		switch rightOutput.NodeType {
+		case plan.Node_PROJECT, plan.Node_UNION, plan.Node_UNION_ALL, plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+			projectTag := rightOutput.BindingTags[0]
 			if pruneOutput {
 				for _, i := range neededProj {
 					increaseRefCnt(&plan.Expr{
@@ -1285,7 +1298,7 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 						}}, 1, colRefCnt)
 				}
 			} else {
-				for i := range rightNode.ProjectList {
+				for i := range node.ProjectList {
 					increaseRefCnt(&plan.Expr{
 						Expr: &plan.Expr_Col{
 							Col: &plan.ColRef{

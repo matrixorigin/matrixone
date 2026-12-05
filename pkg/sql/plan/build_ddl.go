@@ -2309,7 +2309,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		if err := checkSchemaExprFunctions(ctx, expr); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",
