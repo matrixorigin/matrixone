@@ -267,6 +267,7 @@ func NewService(
 	defer func() {
 		if err != nil {
 			_ = srv.mo.Stop()
+			_ = srv.unregisterWorkspaceHandoffHandler()
 			srv.cancelEngine()
 			srv.stopEngineStats()
 		}
@@ -466,6 +467,7 @@ func (s *service) closeService() error {
 			s.closePipelineAdmission,
 			s.server.Close,
 			s.waitPipelineHandlers,
+			s.unregisterWorkspaceHandoffHandler,
 			s.stopEngineStats,
 			func() error {
 				if storage, ok := s.storeEngine.(*disttae.Engine); ok {
@@ -505,6 +507,14 @@ func (s *service) closeService() error {
 		)
 	})
 	return s.closeErr
+}
+
+func (s *service) unregisterWorkspaceHandoffHandler() error {
+	if s.workspaceHandoffHandler != nil {
+		runtime.ServiceRuntime(s.cfg.UUID).CompareAndDeleteGlobalVariables(runtime.WorkspaceHandoffHandlerKey, s.workspaceHandoffHandler)
+		s.workspaceHandoffHandler = nil
+	}
+	return nil
 }
 
 func (s *service) stopEngineStats() error {
@@ -818,6 +828,12 @@ func (s *service) initMOServer(ctx context.Context, pu *config.ParameterUnit, ai
 		return err
 	}
 	s.cancelEngine = cancelEngine
+	if resolver, ok := s.storeEngine.(ioutil.RemoteWorkspaceHandoffResolver); ok {
+		s.workspaceHandoffHandler = &runtime.WorkspaceHandoffHandler{Handle: func(data []byte) ([]byte, error) {
+			return ioutil.ExecuteRemoteWorkspaceHandoff(data, s.pipelineServiceServiceAddr(), resolver)
+		}}
+		runtime.ServiceRuntime(s.cfg.UUID).SetGlobalVariables(runtime.WorkspaceHandoffHandlerKey, s.workspaceHandoffHandler)
+	}
 
 	// The frontend must remain available while admitted tasks write their
 	// terminal records during shutdown, even after the startup caller cancels.

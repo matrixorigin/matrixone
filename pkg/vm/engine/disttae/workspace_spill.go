@@ -23,13 +23,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -81,64 +80,35 @@ func (txn *Transaction) retainSmallDeleteTablesLocked(offset int) map[uint64]boo
 	return keep
 }
 
-// spillWorkspaceBatchesLocked materializes independent table batches under the
-// existing concurrency and byte bounds. Workers only own writers; publication
-// into the transaction and cleanup of unpublished outputs remain with the owner.
+type workspaceDumpJob struct {
+	key        workspaceTableKey
+	definition *plan.TableDef
+	indexes    []int
+	size       uint64
+	metadata   *batch.Batch
+	fileName   string
+	persisted  []string
+}
+
+// Workers materialize independent groups. The transaction owner stages their
+// records at the original anchors after all producers have joined.
 func (txn *Transaction) spillWorkspaceBatchesLocked(
 	ctx context.Context, fs fileservice.FileService, typ int,
-	mp map[workspaceTableKey][]*batch.Batch, tables map[tableKey]engine.Relation,
-	parallel bool,
-) (err error) {
-	if len(mp) == 0 {
-		return nil
-	}
-	owner := txn.engine.NewLocalInsertObjectStream()
-	if owner == nil {
-		return moerr.NewInternalErrorNoCtx("missing object reservation registry for workspace spill")
-	}
-	if err := owner.Begin(ctx); err != nil {
-		return err
-	}
-	// Reserve before upload, adopt after publication, and retain every other
-	// output in the CN cleanup owner after all producers and writers stop.
-	defer owner.Finish()
-	// Workers own their writers. Only the transaction owner publishes records.
-	type dumpJob struct {
-		key        workspaceTableKey
-		table      *txnTable
-		definition *plan.TableDef
-		batches    []*batch.Batch
-		size       uint64
-		writer     *colexec.CNS3Writer
-		metadata   *batch.Batch
-		fileName   string
-		objects    []objectio.ObjectId
-	}
-	jobs := make([]dumpJob, 0, len(mp))
-	for key, batches := range mp {
-		relation := tables[key.tableKey]
-		table, ok := relation.(*txnTable)
-		if !ok {
-			table = relation.(*txnTableDelegate).origin
-		}
-		var size uint64
-		for _, bat := range batches {
-			size += uint64(bat.Size())
-		}
-		jobs = append(jobs, dumpJob{key: key, table: table, definition: table.GetTableDef(txn.proc.Ctx), batches: batches, size: size})
-	}
+	jobs []workspaceDumpJob, parallel bool,
+) (prepared workspaceDumpStage, err error) {
 	defer func() {
 		for i := range jobs {
 			job := &jobs[i]
-			if job.writer != nil {
-				err = errors.Join(err, job.writer.Close())
-			}
 			if job.metadata != nil {
-				job.metadata.Clean(txn.proc.GetMPool())
+				job.metadata.Clean(txn.proc.Mp())
 			}
 		}
+		if err != nil {
+			prepared.abort(txn)
+			err = errors.Join(err, txn.handoffPendingObjectCleanupLocked(false))
+		}
 	}()
-	materialize := func(runCtx context.Context, job *dumpJob) (err error) {
+	materialize := func(runCtx context.Context, job *workspaceDumpJob) (err error) {
 		defer func() {
 			if failure := recover(); failure != nil {
 				err = moerr.ConvertPanicError(runCtx, failure)
@@ -147,113 +117,129 @@ func (txn *Transaction) spillWorkspaceBatchesLocked(
 		if err := runCtx.Err(); err != nil {
 			return err
 		}
+		var writer *colexec.CNS3Writer
 		if typ == INSERT {
-			job.writer = colexec.NewCNS3DataWriter(txn.proc.GetMPool(), fs, job.definition, -1, false,
-				ioutil.WithObjectReservation(owner.Reserve))
+			writer = colexec.NewCNS3DataWriter(txn.proc.Mp(), fs, job.definition, -1, false, txn.dumpSinkerCapacityOption())
 		} else {
 			pk := plan2.PkColByTableDef(job.definition)
-			job.writer = colexec.NewCNS3TombstoneWriter(txn.proc.GetMPool(), fs, plan2.ExprType2Type(&pk.Typ), -1,
-				ioutil.WithObjectReservation(owner.Reserve))
+			writer = colexec.NewCNS3TombstoneWriter(txn.proc.Mp(), fs, plan2.ExprType2Type(&pk.Typ), -1, txn.dumpSinkerCapacityOption())
 		}
-		for _, bat := range job.batches {
-			if err = job.writer.Write(runCtx, bat); err != nil {
+		defer func() {
+			job.persisted = writer.AbandonAndRetainableNames()
+			err = errors.Join(err, writer.Close())
+		}()
+		for _, index := range job.indexes {
+			src := txn.writes[index].bat
+			var view batch.Batch
+			view.Attrs, view.Vecs = src.Attrs, src.Vecs
+			if typ == INSERT {
+				view.Attrs, view.Vecs = src.Attrs[1:], src.Vecs[1:]
+			}
+			view.Recursive, view.ShuffleIDX = src.Recursive, src.ShuffleIDX
+			view.SetRowCount(src.RowCount())
+			if err := txn.writeWorkspaceSpillBatch(runCtx, writer, &view, txn.batchSelectList[src]); err != nil {
 				return err
 			}
 		}
-		stats, err := job.writer.Sync(runCtx)
+		stats, err := writer.Sync(runCtx)
 		if err != nil {
 			return err
+		}
+		if len(stats) == 0 {
+			return nil // Every row was already deleted.
 		}
 		job.fileName = stats[0].ObjectLocation().String()
-		metadata, err := job.writer.FillBlockInfoBat()
+		meta, err := writer.FillBlockInfoBat()
 		if err != nil {
 			return err
 		}
-		owned, err := metadata.Dup(txn.proc.GetMPool())
-		if err != nil {
-			return err
-		}
-		transferred := false
-		defer func() {
-			if !transferred {
-				owned.Clean(txn.proc.GetMPool())
-			}
-		}()
-		objects := make([]objectio.ObjectId, 0, len(stats))
-		for _, stat := range stats {
-			objects = append(objects, *stat.ObjectName().ObjectId())
-		}
-		// Sync has completed every upload. Drop the writer's buffers before
-		// releasing its byte reservation; this call then owns only small
-		// output metadata and the files until publication or discard.
-		if err := job.writer.Close(); err != nil {
-			return err
-		}
-		job.writer = nil
-		job.metadata, job.objects = owned, objects
-		transferred = true
-		return nil
-	}
-	publish := func(job *dumpJob) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		table := job.table
-		if err := txn.writeFileLockedWithAutoIncrEpochKnown(typ, table.accountId, table.db.databaseId,
-			table.tableId, table.db.databaseName, table.tableName, job.fileName, job.metadata,
-			txn.tnStores[0], job.key.autoIncrEpoch, job.key.autoIncrEpochKnown); err != nil {
-			return err
-		}
-		for _, id := range job.objects {
-			owner.Adopt(id)
-		}
-		job.metadata.Clean(txn.proc.GetMPool())
-		job.metadata, job.objects = nil, nil
-		return nil
-	}
-	if !parallel || txn.writeWorkspaceThreshold == 0 {
-		for i := range jobs {
-			if err := materialize(ctx, &jobs[i]); err != nil {
-				return err
-			}
-			if err := publish(&jobs[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	limit := min(16, 2*runtime.GOMAXPROCS(0))
-	group, workCtx := errgroup.WithContext(ctx)
-	group.SetLimit(limit)
-	budget := int64(txn.writeWorkspaceThreshold)
-	bytes := semaphore.NewWeighted(budget)
-	var admissionErr error
-	for i := range jobs {
-		job := &jobs[i]
-		// An indivisible table larger than the budget still runs alone,
-		// exactly as before. Finished jobs hold no writer buffers and may
-		// immediately admit another table without waiting for slow peers.
-		weight := int64(min(job.size, txn.writeWorkspaceThreshold))
-		if admissionErr = bytes.Acquire(workCtx, weight); admissionErr != nil {
-			break
-		}
-		group.Go(func() error {
-			defer bytes.Release(weight)
-			return materialize(workCtx, job)
-		})
-	}
-	if err := group.Wait(); err != nil {
+		job.metadata, err = meta.Dup(txn.proc.Mp())
 		return err
 	}
-	if admissionErr != nil {
-		return admissionErr
-	}
-	// A failed materialization publishes none of this spill's outputs.
-	// Only the owner mutates the transaction, after every producer joined.
-	for i := range jobs {
-		if err := publish(&jobs[i]); err != nil {
-			return err
+	if !parallel || txn.writeWorkspaceThreshold == 0 || len(jobs) <= 1 {
+		for i := range jobs {
+			if err = materialize(ctx, &jobs[i]); err != nil {
+				break
+			}
+		}
+	} else {
+		group, workCtx := errgroup.WithContext(ctx)
+		group.SetLimit(min(16, 2*runtime.GOMAXPROCS(0)))
+		bytes := semaphore.NewWeighted(int64(txn.writeWorkspaceThreshold))
+		for i := range jobs {
+			job := &jobs[i]
+			weight := int64(min(job.size, txn.writeWorkspaceThreshold))
+			if err = bytes.Acquire(workCtx, weight); err != nil {
+				break
+			}
+			group.Go(func() error {
+				defer bytes.Release(weight)
+				return materialize(workCtx, job)
+			})
+		}
+		if workerErr := group.Wait(); workerErr != nil {
+			err = workerErr
 		}
 	}
-	return nil
+	for i := range jobs {
+		prepared.persisted = append(prepared.persisted, jobs[i].persisted...)
+	}
+	if err != nil {
+		return prepared, err
+	}
+	if err := context.Cause(ctx); err != nil {
+		return prepared, err
+	}
+	for i := range jobs {
+		job := &jobs[i]
+		prepared.retired = append(prepared.retired, job.indexes...)
+		if job.metadata == nil {
+			continue
+		}
+		anchor := job.indexes[0]
+		e := txn.writes[anchor]
+		record, err := txn.stageWorkspaceRecordLocked(typ, e.accountId, e.databaseId, e.tableId,
+			e.databaseName, e.tableName, job.fileName, job.metadata, e.tnStore,
+			job.key.autoIncrEpoch, job.key.autoIncrEpochKnown, false)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.records = append(prepared.records, record)
+		prepared.anchors = append(prepared.anchors, anchor)
+	}
+	return prepared, nil
+}
+
+// Pending row deletes are applied to a scratch batch. The original and its
+// selections remain available if any table fails to spill.
+func (txn *Transaction) writeWorkspaceSpillBatch(
+	ctx context.Context, writer *colexec.CNS3Writer, src *batch.Batch, pending []int64,
+) error {
+	if len(pending) == 0 {
+		return writer.Write(ctx, src)
+	}
+	deleted := slices.Clone(pending)
+	slices.Sort(deleted)
+	keep := vector.GetSels()
+	defer func() { vector.PutSels(keep) }()
+	for row := int64(0); row < int64(src.RowCount()); row++ {
+		for len(deleted) > 0 && deleted[0] < row {
+			deleted = deleted[1:]
+		}
+		if len(deleted) == 0 || deleted[0] != row {
+			keep = append(keep, row)
+		}
+	}
+	if len(keep) == 0 {
+		return nil
+	}
+	dst := batch.New(src.Attrs)
+	defer dst.Clean(txn.proc.Mp())
+	for i, v := range src.Vecs {
+		dst.Vecs[i] = vector.NewVec(*v.GetType())
+	}
+	if err := dst.Union(src, keep, txn.proc.Mp()); err != nil {
+		return err
+	}
+	return writer.Write(ctx, dst)
 }

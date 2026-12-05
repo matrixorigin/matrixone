@@ -307,3 +307,30 @@ func TestStatementObjectGCShutdownCancelsIOAndRetainsLateHandoff(t *testing.T) {
 	require.NoError(t, e.CloseStatementObjects())
 	require.Nil(t, e.statementGC.done)
 }
+
+func TestStatementObjectGCRespectsPublishedWorkspaceShare(t *testing.T) {
+	e := newStatementGCTestEngine(t, 1)
+	reader, other := &Transaction{engine: e}, &Transaction{engine: e}
+	names := []string{"shared"}
+	for _, txn := range []*Transaction{reader, other} {
+		require.NoError(t, e.admitUnpublishedPendingRecordedNames(txn, names))
+		txn.mergeRecordedUnpublishedObjectNames(names)
+	}
+	require.NoError(t, e.registerStatementView())
+	pin := &statementObjectPin{name: names[0], refs: 1}
+	reader.statementKeyPins.Store(&statementKeyPins{
+		objects: map[string]*statementObjectPin{pin.name: pin},
+	})
+	require.Empty(t, reader.deferPinnedObjectGC(names))
+	reader.releaseRecordedUnpublishedObjectsLocked()
+	require.Contains(t, e.unpublishedPending.ownedNames[pin.name], reader)
+	other.releaseRecordedUnpublishedObjectsLocked()
+
+	view := &statementKeyView{txn: reader, registered: true}
+	view.finishRegistration(pin)
+	require.Empty(t, e.unpublishedPending.names)
+	require.Empty(t, e.unpublishedPending.ownedNames)
+	require.Zero(t, e.unpublishedPending.live)
+	require.Equal(t, statementObjectPinQuota, e.config.memThrottler.Available())
+	require.NoError(t, e.CloseStatementObjects())
+}

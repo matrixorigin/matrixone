@@ -38,11 +38,12 @@ type statementBatchPin struct {
 	detached bool
 }
 type statementObjectPin struct {
-	refs      int
-	pendingGC bool
-	name      string
-	retryOne  bool
-	next      *statementObjectPin
+	refs        int
+	pendingGC   bool
+	workspaceGC bool
+	name        string
+	retryOne    bool
+	next        *statementObjectPin
 }
 
 // An object name is a UUID and a uint16 suffix (at most 42 bytes). Include
@@ -101,16 +102,31 @@ func (txn *Transaction) deferPinnedObjectGC(names []string) []string {
 	defer p.Unlock()
 	out := names[:0]
 	for _, name := range names {
-		if pin := p.objects[name]; pin != nil {
-			pin.pendingGC = true
-		} else {
+		pin := p.objects[name]
+		if pin == nil {
 			out = append(out, name)
+			continue
+		}
+		q := &txn.engine.unpublishedPending
+		q.mu.Lock()
+		claims, tracked := q.ownedNames[name]
+		_, ownClaim := claims[txn]
+		if ownClaim {
+			// Keep the cleanup claim through the last reader. Remove the
+			// publication record so terminal cleanup cannot treat it as committed.
+			txn.recordedUnpublishedObjects.retract([]string{name})
+			pin.workspaceGC = true
+		}
+		q.mu.Unlock()
+		if !tracked || ownClaim {
+			pin.pendingGC = true
 		}
 	}
 	return out
 }
 
-func (v *statementKeyView) releasePins() (head, tail *statementObjectPin) {
+func (v *statementKeyView) releasePins() *statementObjectPin {
+	var head, tail *statementObjectPin
 	txn := v.txn
 	txn.Lock()
 	p := txn.statementKeyPins.Load()
@@ -159,7 +175,7 @@ func (v *statementKeyView) releasePins() (head, tail *statementObjectPin) {
 		reservation.Release()
 	}
 	v.reservations = nil
-	return head, tail
+	return head
 }
 
 func statementViewCause(ctx context.Context, v *statementKeyView) error {

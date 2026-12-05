@@ -30,7 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/panjf2000/ants/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,10 +85,14 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 				writeErr := errors.New("injected workspace object write failure")
 				fs := &cloneCommitSpillFS{FileService: base, mode: mode, failure: writeErr,
 					first: make(chan struct{}), entered: make(chan struct{}, 2), deleteFailed: make(chan struct{}, 1)}
-				txn.engine.localInsertObjects = colexec.NewLocalInsertObjectRegistry(t.Context(), fs, 8)
+				txn.engine.fs = fs
+				pool, err := ants.NewPool(1)
+				require.NoError(t, err)
+				txn.engine.gcPool = pool
+				t.Cleanup(pool.Release)
 				t.Cleanup(func() {
 					fs.recovered.Store(true)
-					require.NoError(t, txn.engine.CloseLocalInsertObjects())
+					txn.engine.waitUnpublishedPendingDrains(time.Second)
 				})
 				if mode == "cleanup fails then recovers" {
 					// A one-writer byte budget admits the peer only after the
@@ -144,14 +148,14 @@ func TestCloneCommitSpillPublishesOrDiscardsWholeWriterGroup(t *testing.T) {
 						require.NotEqual(t, before, pending, "failed deletion must leave a durable object to retry")
 						fs.recovered.Store(true)
 					}
-					require.NoError(t, txn.engine.CloseLocalInsertObjects())
+					txn.engine.waitUnpublishedPendingDrains(time.Second)
 					after, err := fileservice.SortedList(base.List(t.Context(), ""))
 					require.NoError(t, err)
 					require.Equal(t, before, after, "unpublished durable objects must be discarded")
 					return
 				}
 				require.NoError(t, err)
-				require.NoError(t, txn.engine.CloseLocalInsertObjects())
+				txn.engine.waitUnpublishedPendingDrains(time.Second)
 				got := make(map[string][]int64)
 				for _, entry := range txn.writes {
 					if entry.typ != entryType || entry.fileName == "" {

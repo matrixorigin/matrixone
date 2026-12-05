@@ -91,8 +91,11 @@ func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
 	objectID := *stats[0].ObjectName().ObjectId()
 	objects := txn.cnObjsSummary[table.tableId]
 	original := objects[objectID]
+	require.NotNil(t, txn.workspaceAccount)
+	originalCharge := txn.workspaceAccount.Snapshot().Used
 
 	record(stats[1]) // A file first written in the rolled-back statement must still be collected.
+	preAlterCharge := txn.workspaceAccount.Snapshot().Used
 	transfer := func(name string) {
 		t.Helper()
 		txn.Lock()
@@ -102,6 +105,7 @@ func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
 	}
 	transfer("intermediate")
 	transfer("renamed")
+	require.Greater(t, txn.workspaceAccount.Snapshot().Used, preAlterCharge)
 	require.Equal(t, "renamed", objects[objectID].tbName)
 	require.Same(t, txn.writes[len(txn.writes)-2].bat, objects[objectID].objBat)
 
@@ -110,7 +114,8 @@ func TestAlterWorkspaceObjectTransferRollback(t *testing.T) {
 	require.Same(t, original.objBat, txn.writes[0].bat)
 	require.Equal(t, original, objects[objectID])
 	require.Empty(t, txn.batchSelectList)
-	require.NoError(t, gcPool.ReleaseTimeout(5*time.Second))
+	require.Equal(t, originalCharge, txn.workspaceAccount.Snapshot().Used)
+	engine.waitUnpublishedPendingDrains(5 * time.Second)
 	_, err = fs.StatFile(ctx, stats[0].ObjectName().String())
 	require.NoError(t, err)
 	_, err = fs.StatFile(ctx, stats[1].ObjectName().String())

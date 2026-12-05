@@ -17,7 +17,6 @@ package disttae
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -1853,6 +1852,12 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		if err != nil {
 			return err
 		}
+		owned, copyErr := txn.copyWorkspaceBatch(bat)
+		bat.Clean(txn.proc.Mp())
+		if copyErr != nil {
+			return copyErr
+		}
+		bat = owned
 		if _, err = txn.WriteBatch(ALTER, "", tbl.accountId, tbl.db.databaseId, tbl.tableId,
 			tbl.db.databaseName, tbl.tableName, bat, txn.tnStores[0]); err != nil {
 			bat.Clean(txn.proc.Mp())
@@ -1910,6 +1915,16 @@ func (tbl *txnTable) GetPrimaryKeys(ctx context.Context) ([]*engine.Attribute, e
 	return attrs, nil
 }
 
+// WorkspaceHandoffDecision exposes only this transaction's fenced result to
+// the local coordinator after an object-recording failure.
+func (tbl *txnTable) WorkspaceHandoffDecision(id ioutil.RemoteWorkspaceHandoffID) (ioutil.RemoteWorkspaceHandoffDecision, error) {
+	txn := tbl.getTxn()
+	if txn == nil || txn.op == nil || string(txn.op.Txn().ID) != id.TxnID {
+		return ioutil.RemoteWorkspaceHandoffUnknown, moerr.NewInvalidStateNoCtx("remote workspace decision transaction mismatch")
+	}
+	return txn.engine.QueryCoordinatorWorkspaceHandoff(id)
+}
+
 func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 	if tbl.db.op.IsSnapOp() {
 		return moerr.NewInternalErrorNoCtx("write operation is not allowed in snapshot transaction")
@@ -1933,7 +1948,7 @@ func (tbl *txnTable) Write(ctx context.Context, bat *batch.Batch) error {
 			bat,
 			tbl.getTxn().tnStores[0], tbl.extraInfo.AutoIncrEpoch)
 	}
-	ibat, err := util.CopyBatch(bat, tbl.getTxn().proc)
+	ibat, err := tbl.getTxn().copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
 	if err != nil {
 		return err
 	}
@@ -2027,16 +2042,17 @@ func mergeTombstoneOffsets(
 
 // rewriteObjectByDeletion transfers its writer and metadata to the caller
 // after Sync. Uploads remain owned by the stream until workspace publication.
+// rewriteObjectByDeletion returns independent metadata and any objects that
+// must retain a cleanup owner until workspace publication.
 func (tbl *txnTable) rewriteObjectByDeletion(
 	ctx context.Context,
 	obj objectio.ObjectStats,
 	blockDeletes map[objectio.Blockid][]int64,
-	owner *colexec.LocalInsertObjects,
-) (_ *colexec.CNS3Writer, _ *batch.Batch, _ string, err error) {
+) (_ *batch.Batch, _ string, persisted []string, err error) {
 	proc := tbl.proc.Load()
 	fs, err := colexec.GetSharedFSFromProc(proc)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, "", nil, err
 	}
 
 	txn := tbl.getTxn()
@@ -2051,14 +2067,12 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	}
 
 	writer := colexec.NewCNS3DataWriter(
-		proc.Mp(), fs, tbl.tableDef, -1, false, ioutil.WithObjectReservation(owner.Reserve),
+		proc.Mp(), fs, tbl.tableDef, -1, false, txn.SinkerCapacityOption(),
 	)
-	handedOff := false
 	defer func() {
-		if !handedOff {
-			if closeErr := writer.Close(); closeErr != nil {
-				err = errors.Join(err, closeErr)
-			}
+		persisted = writer.AbandonAndRetainableNames()
+		if closeErr := writer.Close(); err == nil {
+			err = closeErr
 		}
 	}()
 
@@ -2072,11 +2086,11 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	iter := objectio.NewStatsBlkIter(&obj, nil)
 	for iter.Next() {
 		blk := iter.Entry()
-		deletes := blockDeletes[blk.BlockID]
+		deletes := slices.Clone(blockDeletes[blk.BlockID])
 		if len(tombstones) != 0 {
 			deletes, err = mergeTombstoneOffsets(ctx, fs, &snapshot, &blk.BlockID, tombstones, deletes, &offsetsScratch)
 			if err != nil {
-				return nil, nil, "", err
+				return nil, "", nil, err
 			}
 		}
 		slices.Sort(deletes)
@@ -2085,29 +2099,28 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		}
 		rows.CleanOnlyData()
 		if err := blockio.CopyBlockData(ctx, blk.MetaLoc[:], deletes, tbl.seqnums, tbl.typs, rows, fs, proc.GetMPool()); err != nil {
-			return nil, nil, "", err
+			return nil, "", nil, err
 		}
 		if rows.RowCount() > 0 {
 			if err := writer.Write(ctx, rows); err != nil {
-				return nil, nil, "", err
+				return nil, "", nil, err
 			}
 		}
 	}
 
 	stats, err := writer.Sync(ctx)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, "", nil, err
+	}
+	if len(stats) == 0 {
+		return nil, "", nil, nil
 	}
 	meta, err := writer.FillBlockInfoBat()
 	if err != nil {
-		return nil, nil, "", err
+		return nil, "", nil, err
 	}
-	var fileName string
-	if len(stats) != 0 {
-		fileName = stats[0].ObjectLocation().String()
-	}
-	handedOff = true
-	return writer, meta, fileName, nil
+	copied, err := meta.Dup(proc.Mp())
+	return copied, stats[0].ObjectLocation().String(), nil, err
 }
 
 // writeClonedTombstoneRows imports deletes of objects already registered by the
@@ -2121,7 +2134,7 @@ func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Ba
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	copy, err := util.CopyBatch(bat, txn.proc)
+	copy, err := txn.copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
 	if err != nil {
 		return err
 	}
@@ -2283,15 +2296,18 @@ func (tbl *txnTable) writeTnPartition(ctx context.Context, bat *batch.Batch) err
 		// internal SQL or I/O. All-workspace deletes allocate no TN batch.
 		owned := batch.NewWithSize(len(bat.Vecs))
 		owned.Attrs = append(owned.Attrs, bat.Attrs...)
-		for i, src := range bat.Vecs {
-			owned.Vecs[i] = vector.NewVec(*src.GetType())
-		}
 		published := false
 		defer func() {
 			if !published {
 				owned.Clean(txn.proc.Mp())
 			}
 		}()
+		for i, src := range bat.Vecs {
+			owned.Vecs[i], err = txn.newWorkspaceVectorForTable(*src.GetType(), tbl.db.databaseName)
+			if err != nil {
+				return err
+			}
+		}
 		if err = owned.Union(bat, partition.remaining, txn.proc.Mp()); err != nil {
 			return err
 		}

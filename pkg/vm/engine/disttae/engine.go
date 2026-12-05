@@ -115,14 +115,15 @@ func New(
 	}
 
 	e := &Engine{
-		service:  service,
-		mp:       mp,
-		fs:       fs,
-		ls:       ls.(lockservice.LockService),
-		hakeeper: hakeeper,
-		cli:      cli,
-		idGen:    hakeeper,
-		tnID:     tnID,
+		service:            service,
+		mp:                 mp,
+		fs:                 fs,
+		ls:                 ls.(lockservice.LockService),
+		hakeeper:           hakeeper,
+		cli:                cli,
+		idGen:              hakeeper,
+		tnID:               tnID,
+		unpublishedPending: unpublishedPendingQueue{remoteRejectionWake: make(chan struct{}, 1)},
 		packerPool: fileservice.NewPool(
 			128,
 			func() *types.Packer {
@@ -214,17 +215,21 @@ func New(
 }
 
 func (e *Engine) Close() error {
-	e.CloseStats()
-	err := e.CloseLocalInsertObjects()
-	gcErr := e.CloseStatementObjects()
-	if e.gcPool != nil {
-		_ = e.gcPool.ReleaseTimeout(time.Second * 3)
-	}
-
-	e.cloneTxnCache = nil
-	e.ccprTxnCache = nil
-
-	return errors.Join(err, gcErr)
+	e.workspaceCloseOnce.Do(func() {
+		e.CloseStats()
+		e.workspaceCloseErr = errors.Join(e.CloseLocalInsertObjects(), e.CloseStatementObjects())
+		deadline := time.Now().Add(unpublishedPendingCloseDrainTimeout)
+		e.workspaceCloseErr = errors.Join(e.workspaceCloseErr, e.closeWorkspaceGC(deadline))
+		if e.gcPool != nil {
+			e.workspaceCloseErr = errors.Join(e.workspaceCloseErr, e.gcPool.ReleaseTimeout(max(time.Millisecond, time.Until(deadline))))
+		}
+		// Keep dependencies reachable for a detached cleanup attempt on timeout.
+		if e.workspaceCloseErr == nil {
+			e.cloneTxnCache = nil
+			e.ccprTxnCache = nil
+		}
+	})
+	return e.workspaceCloseErr
 }
 
 // CloseStats joins statistics work while logtail and transaction dependencies
@@ -1339,10 +1344,13 @@ func (e *Engine) AcquirePeerTableReadSnapshot(ctx context.Context, table api.Tab
 }
 
 // RunGCScheduler runs all GC tasks in a single goroutine with different intervals
-func (e *Engine) RunGCScheduler(ctx context.Context) {
+func (e *Engine) RunGCScheduler(ctx context.Context, workspaceQueryClient client2.QueryClient) {
+	go e.runRemoteWorkspaceRejections(ctx, workspaceQueryClient)
 	unusedTableTicker := time.NewTicker(unsubscribeProcessTicker)
 	partitionStateTicker := time.NewTicker(gcPartitionStateTicker)
 	snapshotTicker := time.NewTicker(gcSnapshotTicker)
+	unpublishedTicker := time.NewTicker(gcUnpublishedPendingObjectTicker)
+	defer unpublishedTicker.Stop()
 
 	defer unusedTableTicker.Stop()
 	defer partitionStateTicker.Stop()
@@ -1354,6 +1362,8 @@ func (e *Engine) RunGCScheduler(ctx context.Context) {
 			logutil.Info("engine.gc.scheduler.stopped")
 			return
 
+		case <-unpublishedTicker.C:
+			e.scheduleUnpublishedPendingDrain()
 		case <-unusedTableTicker.C:
 			// GC unused tables in PushClient
 			e.pClient.TryGC(ctx)

@@ -17,6 +17,7 @@ package disttae
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,7 +133,7 @@ func (f *rewriteGCWitness) Write(ctx context.Context, io fileservice.IOVector) e
 }
 
 func (f *rewriteGCWitness) Delete(ctx context.Context, names ...string) error {
-	if len(names) == 1 && names[0] == f.ambiguousName.Load() && f.deleteRetried.CompareAndSwap(false, true) {
+	if name, ok := f.ambiguousName.Load().(string); ok && slices.Contains(names, name) && f.deleteRetried.CompareAndSwap(false, true) {
 		return errors.New("temporary delete failure")
 	}
 	err := f.FileService.Delete(ctx, names...)
@@ -238,25 +239,26 @@ func testCloneRewriteFailure(t *testing.T, ambiguousUpload bool) {
 	}
 	require.ErrorIs(t, txn.RollbackLastStatement(ctx), admissionErr)
 	txn.EndStatement()
-	require.Len(t, txn.writes, 3, "first replacement must remain owned by the transaction")
+	require.Len(t, txn.writes, 2, "a failed rewrite must publish no replacement")
 	require.Same(t, originalA, txn.writes[0].bat)
 	require.Same(t, originalB, txn.writes[1].bat)
 	require.Equal(t, 2, txn.statementID)
 	require.Equal(t, []int{0, 2}, txn.offsets)
 	require.Equal(t, 2, txn.deletedBlocks.size())
-	replacementStats := objectio.ObjectStats(txn.writes[2].bat.Vecs[1].GetBytesAt(0))
-	replacement := replacementStats.ObjectName().String()
+	expectedGC := txn.pendingObjectCleanupNames()
+	if ambiguousUpload {
+		name, _ := gc.ambiguousName.Load().(string)
+		require.NotEmpty(t, name)
+		require.Len(t, expectedGC, 2)
+		require.Contains(t, expectedGC, name)
+	} else {
+		require.Len(t, expectedGC, 1)
+	}
 
 	reqs, err := txn.Commit(ctx)
 	require.ErrorIs(t, err, admissionErr)
 	require.Empty(t, reqs)
 	require.NoError(t, txn.Rollback(ctx))
-	expectedGC := []string{replacement}
-	if ambiguousUpload {
-		name, _ := gc.ambiguousName.Load().(string)
-		require.NotEmpty(t, name)
-		expectedGC = append(expectedGC, name)
-	}
 	var deleted []string
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
@@ -270,7 +272,7 @@ func testCloneRewriteFailure(t *testing.T, ambiguousUpload bool) {
 	}
 	require.ElementsMatch(t, expectedGC, deleted)
 	if ambiguousUpload {
-		require.True(t, gc.deleteRetried.Load(), "the registry must retry the transient delete failure")
+		require.True(t, gc.deleteRetried.Load(), "the cleanup queue must retry the transient delete failure")
 	}
 
 	for _, name := range source {

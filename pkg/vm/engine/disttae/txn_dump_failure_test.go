@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/panjf2000/ants/v2"
@@ -38,14 +37,16 @@ var errDumpSecondWrite = errors.New("injected second object write failure")
 
 type dumpFailSecondWriteFS struct {
 	fileservice.FileService
-	writes  atomic.Int64
-	deleted chan error
+	writes    atomic.Int64
+	firstName string
+	deleted   chan error
 }
 
 func (fs *dumpFailSecondWriteFS) Write(ctx context.Context, data fileservice.IOVector) error {
 	if fs.writes.Add(1) == 2 {
 		return errDumpSecondWrite
 	}
+	fs.firstName = data.FilePath
 	return fs.FileService.Write(ctx, data)
 }
 
@@ -110,13 +111,12 @@ func TestDumpInsertFailureRollsBackFlushedObjects(t *testing.T) {
 	txn.Unlock()
 	require.ErrorIs(t, err, errDumpSecondWrite)
 	require.EqualValues(t, 2, fail.writes.Load())
-	require.Equal(t, 8, pkCount)
-	require.Len(t, txn.writes, 2)
+	require.Zero(t, pkCount)
+	require.Len(t, txn.writes, 3)
 	require.Same(t, prior, txn.writes[0].bat)
-	stats := objectio.ObjectStats(txn.writes[1].bat.Vecs[1].GetBytesAt(0))
-	name := stats.ObjectName().String()
-	_, err = fs.StatFile(context.Background(), name)
-	require.NoError(t, err)
+	require.Same(t, a, txn.writes[1].bat)
+	require.Same(t, b, txn.writes[2].bat)
+	require.NotEmpty(t, fail.firstName)
 	require.NoError(t, txn.checkWorkspaceAccountingLocked())
 	require.NoError(t, txn.RollbackLastStatement(context.Background()))
 	select {
@@ -125,7 +125,7 @@ func TestDumpInsertFailureRollsBackFlushedObjects(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("rollback did not schedule GC")
 	}
-	_, err = fs.StatFile(context.Background(), name)
+	_, err = fs.StatFile(context.Background(), fail.firstName)
 	require.Error(t, err)
 	require.Len(t, txn.writes, 1)
 	require.Same(t, prior, txn.writes[0].bat)

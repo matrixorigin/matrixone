@@ -687,6 +687,8 @@ type service struct {
 		ctx     context.Context
 		cancel  context.CancelFunc
 	}
+	workspaceHandoffHandler *moruntime.WorkspaceHandoffHandler
+
 	// udfService is used to handle non-sql udf
 	udfService       udf.Service
 	bootstrapMu      sync.RWMutex

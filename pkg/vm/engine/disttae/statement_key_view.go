@@ -1132,8 +1132,7 @@ func (v *statementKeyView) Close() (err error) {
 		_, captured := pins.views[v]
 		pins.Unlock()
 		if captured {
-			head, tail := v.releasePins()
-			v.finishRegistration(head, tail)
+			v.finishRegistration(v.releasePins())
 			return nil
 		}
 	}
@@ -1142,14 +1141,36 @@ func (v *statementKeyView) Close() (err error) {
 		r.Release()
 	}
 	v.reservations = nil
-	v.finishRegistration(nil, nil)
+	v.finishRegistration(nil)
 	return nil
 }
 
-func (v *statementKeyView) finishRegistration(head, tail *statementObjectPin) {
+func (v *statementKeyView) finishRegistration(head *statementObjectPin) {
 	if v.registered {
 		v.registered = false
-		v.txn.engine.releaseStatementView(head, tail)
+		engine := v.txn.engine
+		var names []string
+		var statementHead, statementTail *statementObjectPin
+		for pin := head; pin != nil; {
+			next := pin.next
+			pin.next = nil
+			if pin.workspaceGC {
+				names = append(names, pin.name)
+			} else {
+				if statementTail == nil {
+					statementHead = pin
+				} else {
+					statementTail.next = pin
+				}
+				statementTail = pin
+			}
+			pin = next
+		}
+		if len(names) != 0 {
+			engine.enqueueUnpublishedPendingFrom(v.txn, names)
+			engine.ReleaseQuota(int64(len(names)) * statementObjectPinQuota)
+		}
+		engine.releaseStatementView(statementHead, statementTail)
 	}
 }
 
