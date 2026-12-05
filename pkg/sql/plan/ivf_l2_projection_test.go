@@ -168,12 +168,22 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 		historical   bool
 		include      bool
 		membership   bool
+		offset       uint64
+		wantBudget   uint64
+		readerBound  bool
+		dynamicPage  bool
 		wantSearch   bool
 	}{
 		{name: "inclusive upper bound", wantSearch: true},
 		{name: "exclusive upper bound", strict: true, wantSearch: true},
 		{name: "ordinary upper bound on implicit F32", mode: "ordinary", quantization: "implicit", strict: true, wantSearch: true},
 		{name: "ordinary on explicit encoding keeps source sort", mode: "ordinary"},
+		{name: "filtered budget 150", offset: 27, wantBudget: 150, wantSearch: true},
+		{name: "filtered budget 155", offset: 28},
+		{name: "smaller over-fetch factor gives budget 100", offset: 47, wantBudget: 100, wantSearch: true},
+		{name: "explicit POST deep page keeps source sort", offset: 100000},
+		{name: "ordinary deep page keeps entries bound", mode: "ordinary", quantization: "implicit", offset: 100000, readerBound: true, wantSearch: true},
+		{name: "folded runtime offset", dynamicPage: true},
 		{name: "distance used only for filtering and sort", idOnly: true, wantSearch: true},
 		{name: "lower bound", lower: true},
 		{name: "multiple upper bounds", twoBounds: true},
@@ -231,7 +241,14 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				ctx.rankOption.Nprobe = 1
 			}
 			ctx.hasMembership = tc.membership
-			setIvfIncludeModeTestPagination(ctx, 3, 1)
+			offset := tc.offset
+			if offset == 0 {
+				offset = 1
+			}
+			setIvfIncludeModeTestPagination(ctx, 3, offset)
+			if tc.dynamicPage {
+				ctx.resultOffset.GetLit().Src = &pb.Expr{Expr: &pb.Expr_V{V: &pb.VarRef{Name: "start_row"}}}
+			}
 			for _, arg := range ctx.distFnExpr.Args {
 				arg.Typ = scan.TableDef.Cols[1].Typ
 			}
@@ -286,21 +303,25 @@ func TestIvfPostL2UpperBoundPlan(t *testing.T) {
 				return
 			}
 			require.NotNil(t, search)
-			if gpumode.GpuMode {
-				// The implicit index already serves ordinary queries on GPU.
+			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
+			require.EqualValues(t, offset, sort.Offset.GetLit().GetU64Val())
+			if gpumode.GpuMode || tc.readerBound {
+				// The ordinary fallback keeps the range inside the entries reader.
 				require.NotNil(t, search.IndexReaderParam.DistRange)
 				require.Empty(t, search.FilterList)
 				return
 			}
 			require.Nil(t, search.IndexReaderParam.DistRange)
 			require.Empty(t, search.RuntimeFilterProbeList)
-			require.EqualValues(t, 20, search.IndexReaderParam.Limit.GetLit().GetU64Val())
+			wantBudget := tc.wantBudget
+			if wantBudget == 0 {
+				wantBudget = 20
+			}
+			require.EqualValues(t, wantBudget, search.IndexReaderParam.Limit.GetLit().GetU64Val())
 			var config vectorindex.IndexTableConfig
 			require.NoError(t, json.Unmarshal([]byte(search.TblFuncExprList[0].GetLit().GetSval()), &config))
 			require.Equal(t, wantNprobe, config.Nprobe)
 
-			require.EqualValues(t, 3, sort.Limit.GetLit().GetU64Val())
-			require.EqualValues(t, 1, sort.Offset.GetLit().GetU64Val())
 			require.Equal(t, []*pb.Expr{business}, scan.FilterList)
 			join := builder.qry.Nodes[sort.Children[0]]
 			require.Equal(t, pb.Node_JOIN, join.NodeType)

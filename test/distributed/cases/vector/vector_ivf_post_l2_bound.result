@@ -34,6 +34,12 @@ order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=post'
 ➤ id[-5,64,0]  𝄀
 3  𝄀
 4
+select id from docs where g=7 and l2_distance(v,'[0,0]')<=cast('3.5' as double)
+order by l2_distance(v,'[0,0]') limit 151 offset 1 by rank with option 'mode=post', 'nprobe=1';
+➤ id[-5,64,0]  𝄀
+3  𝄀
+4  𝄀
+5
 select id from docs where g=8 and l2_distance(v,'[50,0]')<=cast('50' as double)
 order by l2_distance(v,'[50,0]') limit 1 by rank with option 'mode=post', 'nprobe=1';
 ➤ id[-5,64,0]  𝄀

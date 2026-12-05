@@ -28,6 +28,9 @@ order by l2_distance(v,'[0,0]') limit 4 by rank with option 'mode=post', 'nprobe
 -- Row 1 fails the business predicate. Offset and limit count qualifying rows.
 select id from docs where g=7 and l2_distance(v,'[0,0]')<=cast('3.5' as double)
 order by l2_distance(v,'[0,0]') limit 2 offset 1 by rank with option 'mode=post', 'nprobe=1';
+-- Large windows retain the original qualifying page after OFFSET.
+select id from docs where g=7 and l2_distance(v,'[0,0]')<=cast('3.5' as double)
+order by l2_distance(v,'[0,0]') limit 151 offset 1 by rank with option 'mode=post', 'nprobe=1';
 -- The nearest list has row 6. Searching both lists finds the closer row 263.
 select id from docs where g=8 and l2_distance(v,'[50,0]')<=cast('50' as double)
 order by l2_distance(v,'[50,0]') limit 1 by rank with option 'mode=post', 'nprobe=1';

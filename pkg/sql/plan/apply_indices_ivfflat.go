@@ -1636,7 +1636,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		ordinaryPost := ordinaryOrder && !ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode &&
 			!requireCoveredL2 && len(remainingFilters) > 0
 		explicitPost := vecCtx.rankOption.GetMode() == "post" && requireCoveredL2
-		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) {
+		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfPostL2Budget(ivfCtx, remainingFilters) {
 			postL2Predicate = ivfPostL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
 			if postL2Predicate != nil {
 				distRange = nil
@@ -2273,6 +2273,25 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	return nodeID, nil
+}
+
+// Removing the entries range makes the reader materialize candidate keys and
+// distances before ivf_search checks the SQL bound. Keep that rewrite within
+// the validated small-page budget, including OFFSET and filtered POST over-fetch.
+func smallIvfPostL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
+	const maxCandidates = 150
+	ctx := ivf.vecCtx
+	window, ok := getLiteralUint64(ctx.limit)
+	if !ok || window == 0 || window > maxCandidates ||
+		vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+		return false
+	}
+	// Synchronous POST drops this implied predicate before sizing the reader.
+	residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, ctx.scanNode.BindingTags[0], ivf.partPos)
+	if len(residual) == 0 {
+		return true
+	}
+	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxCandidates
 }
 
 // A single upper bound on the ascending L2 score can only remove a suffix
