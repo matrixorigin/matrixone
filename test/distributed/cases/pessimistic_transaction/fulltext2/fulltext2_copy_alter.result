@@ -126,6 +126,40 @@ execute check_info;
 ➤ cached[-1,2147483647,0]  𝄀
 0
 deallocate prepare check_info;
+create table docs_ctl(id bigint primary key, body text, note int);
+create table docs_ren(id bigint primary key, body text, note int);
+insert into docs_ctl values (1,'quantum physics is deep',0),(2,'classical mechanics only',0),(3,'quantum computing rocks',0);
+insert into docs_ren values (1,'quantum physics is deep',0),(2,'classical mechanics only',0),(3,'quantum computing rocks',0);
+create fulltext2 index ftidx on docs_ctl(body);
+create fulltext2 index ftidx on docs_ren(body);
+begin;
+alter table docs_ctl add column extra int;
+commit;
+begin;
+alter table docs_ren add column extra int;
+alter table docs_ren rename column note to note2;
+commit;
+set @wait_ren_sql = concat(
+'select (select count(*) from `', database(), '`.`',
+(select index_table_name from mo_catalog.mo_indexes where name = 'ftidx' and algo_table_type = 'ftv2_index'
+and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs_ctl') limit 1),
+'` where tag = 0) > 0 as ctl_ready, (select count(*) from `', database(), '`.`',
+(select index_table_name from mo_catalog.mo_indexes where name = 'ftidx' and algo_table_type = 'ftv2_index'
+and table_id in (select rel_id from mo_catalog.mo_tables where reldatabase = database() and relname = 'docs_ren') limit 1),
+'` where tag = 0) > 0 as ren_ready');
+prepare wait_ren from @wait_ren_sql;
+execute wait_ren;
+➤ ctl_ready[-6,8,0]  ¦  ren_ready[-6,8,0]  𝄀
+1  ¦  1
+deallocate prepare wait_ren;
+select id from docs_ctl where match(body) against('quantum') order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+3
+select id from docs_ren where match(body) against('quantum') order by id;
+➤ id[-5,64,0]  𝄀
+1  𝄀
+3
 select mo_ctl('cn', 'SetVectorIndexFreshnessInterval', '0');
 ➤ mo_ctl(cn, SetVectorIndexFreshnessInterval, 0)[12,65535,0]  𝄀
 {
