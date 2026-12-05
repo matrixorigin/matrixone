@@ -122,8 +122,9 @@ func TestSelectReaderFilterMaskMatchesApply(t *testing.T) {
 
 // One scan filters a sequence of blocks of different sizes through a chain
 // whose later predicates read the refilled survivor batch. Every block keeps
-// exactly the rows where all predicates hold, and Free returns everything,
-// to the process pool or to the statement's account.
+// exactly the rows where all predicates hold, the survivors keep no data
+// once a block's chain returns, and Free returns everything, to the process
+// pool or to the statement's account.
 func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 	intType := types.T_int32.ToType()
 	for _, accounted := range []bool{false, true} {
@@ -172,6 +173,11 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 				bat.SetRowCount(rows)
 				res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
 				require.NoError(t, err)
+				for pos, vec := range scan.ctr.selection.survivorVecs {
+					if vec != nil {
+						require.Zero(t, vec.Allocated(), "rows=%d: survivor %d keeps no data past the chain", rows, pos)
+					}
+				}
 				var got []int64
 				if res.All {
 					for i := 0; i < rows; i++ {
@@ -192,4 +198,72 @@ func TestSelectReaderFilterReusesSurvivorsAcrossBlocks(t *testing.T) {
 			require.Zero(t, proc.GetMPool().CurrNB())
 		})
 	}
+}
+
+// The reader materializes a block's output through the scan's allocation
+// after the filter callback returns. A statement limit that admits the
+// chain's survivors and, separately, an output filling the rest of the
+// account admits both in turn: the survivors are not charged once the chain
+// returns. A first block every predicate keeps sizes the filter executors'
+// results, which the scan keeps across blocks, without gathering survivors;
+// the output fills what is left after it.
+func TestSelectReaderFilterAdmitsOutputAfterTheChain(t *testing.T) {
+	intType := types.T_int32.ToType()
+	proc := testutil.NewProc(t)
+	const limit, rows = 1 << 20, 8192
+	registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+	require.NoError(t, err)
+	account, err := registry.Open(limit)
+	require.NoError(t, err)
+	allocation, err := proc.Mp().WithAccount(account, mpool.AllocationOwnerSelection, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	scan := &TableScan{
+		Attrs: []string{"a", "b"},
+		Types: []pbplan.Type{plan.MakePlan2Type(&intType), plan.MakePlan2Type(&intType)},
+		FilterExprs: []*pbplan.Expr{
+			lateTestCompare(t, ">", 0, 300),
+			lateTestCompare(t, "<", 1, 700),
+			lateTestCompare(t, "<", 0, 900),
+		},
+		OutputAllocation: allocation,
+	}
+	require.NoError(t, scan.Prepare(proc))
+	bat := batch.NewWithSize(2)
+	bat.Vecs[0] = vector.NewVec(intType, allocation)
+	bat.Vecs[1] = vector.NewVec(intType, allocation)
+	for i := 0; i < rows; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32((i*7919)%1000), false, allocation))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32((i*104729)%1000), false, allocation))
+	}
+	bat.SetRowCount(rows)
+	kept := batch.NewWithSize(2)
+	kept.Vecs[0] = vector.NewVec(intType, allocation)
+	kept.Vecs[1] = vector.NewVec(intType, allocation)
+	for i := 0; i < rows; i++ {
+		require.NoError(t, vector.AppendFixed(kept.Vecs[0], int32(500), false, allocation))
+		require.NoError(t, vector.AppendFixed(kept.Vecs[1], int32(500), false, allocation))
+	}
+	kept.SetRowCount(rows)
+	res, err := scan.selectReaderFilter(proc, kept, []int{0, 1})
+	require.NoError(t, err)
+	require.True(t, res.All)
+	used := account.Snapshot().Used
+
+	for block := 0; block < 3; block++ {
+		res, err := scan.selectReaderFilter(proc, bat, []int{0, 1})
+		require.NoError(t, err)
+		require.False(t, res.All)
+		require.NotZero(t, res.Count(rows))
+		output, err := allocation.Alloc(int(limit-used), true)
+		require.NoError(t, err, "block %d: the output is admitted after the chain", block)
+		allocation.Free(output)
+	}
+
+	bat.Clean(allocation)
+	kept.Clean(allocation)
+	scan.Free(proc, false, nil)
+	require.Zero(t, account.Snapshot().Used)
+	_, _, err = registry.CompleteTerminal(account)
+	require.NoError(t, err)
+	proc.Free()
 }

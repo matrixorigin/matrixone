@@ -60,6 +60,7 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 		}
 	}
 	keep := &s.keep
+	defer s.releaseSurvivorData()
 
 	none := func() (engine.ReaderFilterResult, error) {
 		if err := keep.InitWithSize(int64(input.RowCount()), mp); err != nil {
@@ -149,11 +150,12 @@ func (tableScan *TableScan) selectPredicateMask(proc *process.Process, input *ba
 // gatherSelectedColumns copies the selected rows of the loaded (or, for nil,
 // every populated) column into s.survivors, a flat batch with input's schema
 // whose other columns are nil, and returns it. The batch is valid until the
-// next gather; on error it is left partly filled and must not be read.
+// next gather or releaseSurvivorData; on error it is left partly filled and
+// must not be read.
 //
-// The survivor vectors come from mp and are refilled for every block, not
+// The survivor vectors come from mp and are refilled by every gather, not
 // created for it: allocating from an accounted pool takes the statement's
-// memory budget, and a selective chain would pay that per column and block.
+// memory budget, and a selective chain would pay that per column and gather.
 // With several columns to copy, the selection is decoded once into the
 // scan's row list (s.gather) and every column is gathered through it.
 func (s *selectionState) gatherSelectedColumns(input *batch.Batch, loaded []int, rows *bitmap.Bitmap, mp *mpool.MPool) (*batch.Batch, error) {
