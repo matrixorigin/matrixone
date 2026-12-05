@@ -358,9 +358,9 @@ func evalValue(
 	if isVec {
 		if columnType.Oid.IsDecimal() {
 			// MakeInExpr labels the argument with the column type, while the
-			// serialized vector carries its own type and scale. Inspect the actual
-			// vector before allowing raw sort-key encoding.
-			vec, err := unmarshalPKInVector(val)
+			// serialized vector carries its own type and scale. Inspect only the
+			// decoded metadata; filter construction owns NULL removal and sorting.
+			vec, err := decodePKInVector(val)
 			if err != nil {
 				return false, 0, nil
 			}

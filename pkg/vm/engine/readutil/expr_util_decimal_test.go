@@ -15,12 +15,15 @@
 package readutil
 
 import (
+	"context"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -133,4 +136,66 @@ func TestConstructBasePKFilterDecimalScaleBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, filter.Valid)
 	})
+}
+
+func TestDecodePKInVectorMetadataDoesNotNormalize(t *testing.T) {
+	m := mpool.MustNew(t.Name())
+	t.Cleanup(func() { mpool.DeleteMPool(m) })
+	vec := vector.NewVec(types.New(types.T_decimal128, 20, 4), m)
+	for i := 3; i >= 1; i-- {
+		require.NoError(t, vector.AppendFixed(vec, types.Decimal128{B0_63: uint64(i)}, i == 2, m))
+	}
+	data, err := vec.MarshalBinary()
+	require.NoError(t, err)
+	vec.Free(m)
+
+	decoded, err := decodePKInVector(data)
+	require.NoError(t, err)
+	defer decoded.Free(nil)
+	require.True(t, decoded.GetNulls().Any(), "metadata decode must not remove NULLs")
+	require.False(t, decoded.GetSorted(), "metadata decode must not sort the payload")
+
+	normalized, err := unmarshalPKInVector(data)
+	require.NoError(t, err)
+	defer normalized.Free(nil)
+	require.False(t, normalized.GetNulls().Any())
+	require.True(t, normalized.GetSorted())
+	require.Equal(t, 2, normalized.Length())
+}
+
+func BenchmarkConstructBasePKFilterDecimalINWithNull(b *testing.B) {
+	colType := plan.Type{Id: int32(types.T_decimal128), Width: 20, Scale: 4}
+	tableDef := decimalPKTableDefForTest(colType)
+	m := mpool.MustNew(b.Name())
+	b.Cleanup(func() { mpool.DeleteMPool(m) })
+	vec := vector.NewVec(types.New(types.T_decimal128, 20, 4), m)
+	const count = 2048
+	for i := count; i >= 1; i-- {
+		if err := vector.AppendFixed(vec, types.Decimal128{B0_63: uint64(i)}, i%16 == 0, m); err != nil {
+			b.Fatal(err)
+		}
+	}
+	data, err := vec.MarshalBinary()
+	if err != nil {
+		b.Fatal(err)
+	}
+	vec.Free(m)
+	colExpr := &plan.Expr{
+		Typ:  colType,
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: 0, Name: "amount"}},
+	}
+	expr := sqlutil.MakeInExpr(context.Background(), colExpr, count, data, false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		filter, err := ConstructBasePKFilter(expr, tableDef, m)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !filter.Valid {
+			b.Fatal("expected valid filter")
+		}
+		filter.Cleanup()
+		filter.Vec = nil
+	}
 }

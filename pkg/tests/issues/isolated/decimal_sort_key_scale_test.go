@@ -80,6 +80,8 @@ func TestDecimalSortKeyLiteralScale(t *testing.T) {
 		{"or_mixed_scale", "select id from t where p=0 or p=1.0001 order by id", []int{2, 7}},
 		{"or_lossy_scale", "select id from t where p=0 or p<0.50005 order by id", []int{1, 2, 3, 4}},
 		{"in_lossy_scale", "select id from t where p in (0.5,0.50005) order by id", []int{4}},
+		{"in_with_null", "select id from t where p in (0.5,null) order by id", []int{4}},
+		{"in_only_null", "select id from t where p in (null) order by id", []int{}},
 		{"negative_lower", "select id from t where p between -1 and 0.5 order by id", []int{1, 2, 3, 4}},
 		{"exact_high_scale", "select id from t where p<0.00010 order by id", []int{1, 2}},
 		{"lossy_high_scale_lt", "select id from t where p<0.50005 order by id", []int{1, 2, 3, 4}},
@@ -171,6 +173,12 @@ func TestDecimalSortKeyLiteralScale(t *testing.T) {
 	defer inRows.Close()
 	assert.Equal(t, []int{4}, readIDs(inRows), "prepared in lossy")
 	require.NoError(t, inRows.Err())
+
+	nullRows, err := inStmt.QueryContext(ctx, 0.5, nil)
+	require.NoError(t, err)
+	defer nullRows.Close()
+	assert.Equal(t, []int{4}, readIDs(nullRows), "prepared in null")
+	require.NoError(t, nullRows.Err())
 
 	tx, err := conn.BeginTx(ctx, nil)
 	require.NoError(t, err)
