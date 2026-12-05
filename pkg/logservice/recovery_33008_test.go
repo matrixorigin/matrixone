@@ -88,7 +88,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	readMembership := func(s *Service, shard uint64, expected map[uint64]string) *dragonboat.Membership {
 		t.Helper()
 		var membership *dragonboat.Membership
-		waitForRecovery(t, ctx, "exact Raft membership", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+		waitForRecovery(t, ctx, "exact Raft membership", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 			var err error
 			membership, err = s.store.nh.SyncGetShardMembership(attempt, shard)
 			return err == nil && maps.Equal(membership.Nodes, expected)
@@ -161,7 +161,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 		require.True(t, c.store.localReplicaPresent(1, 13))
 		require.NoError(t, c.store.processTruncateLog(ctx))
 		require.True(t, c.store.localReplicaPresent(1, 13))
-		waitForRecovery(t, ctx, "quorum after stale startup view", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+		waitForRecovery(t, ctx, "quorum after stale startup view", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 			_, err := a.store.nh.SyncPropose(attempt, a.store.nh.GetNoOPSession(1), getTestUserEntry())
 			return err == nil
 		})
@@ -225,12 +225,12 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	}
 	readMembership(c, 1, dataMembers)
 	var next uint64
-	waitForRecovery(t, ctx, "post-recovery write", 10*time.Second, 500*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "post-recovery write", 10*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		result, err := a.store.nh.SyncPropose(attempt, a.store.nh.GetNoOPSession(1), getTestUserEntry())
 		next = result.Value
 		return err == nil && next > old.Value
 	})
-	waitForRecovery(t, ctx, "post-recovery read", 10*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "post-recovery read", 10*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		lsn, err := c.store.getLatestLsn(attempt, 1)
 		return err == nil && lsn >= next
 	})
