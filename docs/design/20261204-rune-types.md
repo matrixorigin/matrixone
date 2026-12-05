@@ -212,6 +212,16 @@ read a table that uses them.
 - **`readutil` PK filters**, tombstone range checks, merge sort, logtail and
   change handles. These are needed when a `RuneX` column is a primary key or part
   of one.
+- **As built (step 5).** No storage switch names a RuneX. Where a switch
+  had no default for an unnamed fixed type, the default now routes through
+  the shared ops: zonemap `AnyIn` uses `vector.AnyInRange`; flush/merge
+  (`mergesort`) and the CN sorted-write merge (`mergeutil`) merge raw keys by
+  `types.RawComparator`; TN PK dedup probes raw keys (sorted search / equal
+  scan); logtail `appendFromEntry` uses `GetAny`/`AppendAny`. A RuneX
+  primary key packs as its UTF-8 text, the same key as the CHAR/VARCHAR it
+  stands for (byte order = text order). The persisted-block PK point search
+  (`readutil` `buildBlockPKSearchFuncs`) stays fail-open for a RuneX key:
+  correct, without that pruning; a RuneX PK is rare (CHAR(N<=4) keys).
 - **Catalog.** `types.Type` is persisted by value. D4's marker must survive
   `EncodeType` and `Type.Marshal`, including `ValidateCollation`: the charset
   metadata is allowed for `flagRune`.

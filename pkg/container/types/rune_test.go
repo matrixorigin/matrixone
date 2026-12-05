@@ -267,3 +267,25 @@ func TestRuneValueText(t *testing.T) {
 	require.Equal(t, Rune2{'a', 'b'}, v)
 	require.True(t, slices.Contains(AllOids(), T_rune2))
 }
+
+// TestRuneRawUTF8: the UTF-8 text read from a value's raw bytes, or from
+// the value itself, is its text, for every RuneX.
+func TestRuneRawUTF8(t *testing.T) {
+	for _, oid := range runeOids {
+		x := oid.RuneLen()
+		typ, _ := NewRuneType(int32(x), true, CharsetUTF8)
+		for _, s := range runeSamples() {
+			if utf8.RuneCountInString(s) > x {
+				continue
+			}
+			v, err := ParseValue(typ, s, nil)
+			require.NoError(t, err)
+			require.Equal(t, s, string(AppendRawRuneUTF8([]byte("p"), EncodeValue(v, oid))[1:]))
+			got, ok := AppendRuneValueUTF8(nil, v)
+			require.True(t, ok)
+			require.Equal(t, s, string(got))
+		}
+	}
+	_, ok := AppendRuneValueUTF8(nil, "a")
+	require.False(t, ok)
+}

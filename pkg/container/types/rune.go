@@ -275,3 +275,32 @@ func rawCompareRunes(a, b []byte, _, _ int32) int {
 	}
 	return 0
 }
+
+// AppendRawRuneUTF8 appends the UTF-8 text of a RuneX value of any X, given
+// as its raw bytes (X code-point slots in native byte order), to buf.
+func AppendRawRuneUTF8(buf, raw []byte) []byte {
+	for i := 0; i+4 <= len(raw); i += 4 {
+		c := binary.NativeEndian.Uint32(raw[i:])
+		if c == 0 {
+			break
+		}
+		buf = utf8.AppendRune(buf, rune(c))
+	}
+	return buf
+}
+
+// AppendRuneValueUTF8 appends the UTF-8 text of v to buf when v is a RuneX
+// value, and reports whether it was.
+func AppendRuneValueUTF8(buf []byte, v any) ([]byte, bool) {
+	switch r := v.(type) {
+	case Rune1:
+		return RuneToBytes(buf, r), true
+	case Rune2:
+		return RuneToBytes(buf, r), true
+	case Rune3:
+		return RuneToBytes(buf, r), true
+	case Rune4:
+		return RuneToBytes(buf, r), true
+	}
+	return buf, false
+}
