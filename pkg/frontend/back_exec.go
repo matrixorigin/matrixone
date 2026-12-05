@@ -1334,10 +1334,6 @@ func (backSes *backSession) getQueryId(internal bool) []string {
 	return nil
 }
 
-func (backSes *backSession) CopySeqToProc(proc *process.Process) {
-
-}
-
 func (backSes *backSession) GetSqlHelper() *SqlHelper {
 	return nil
 }

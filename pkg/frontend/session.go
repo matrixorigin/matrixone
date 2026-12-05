@@ -266,26 +266,7 @@ type Session struct {
 
 	statsCache   *plan2.StatsCache
 	seqCurValues map[uint64]string
-
-	/*
-		CORNER CASE:
-
-		create sequence seq1;
-		set @@a = (select nextval(seq1)); // a = 1
-		select currval('seq1');// 1
-		select lastval('seq1');// right value is 1
-
-		We execute the expr of 'set var = expr' in a background session,
-		the last value of the seq1 is saved in the background session.
-
-		If we want to get the right value the lastval('seq1'), we need save
-		the last value of the seq1 in the session that starts the background session.
-
-		So, we define the type of seqLastValue as *string for updating its value conveniently.
-
-		TODO: we need to reimplement the sequence in some extent traced by issue #9847.
-	*/
-	seqLastValue *string
+	seqLastValue string
 
 	sqlHelper *SqlHelper
 
@@ -573,47 +554,40 @@ func (ses *Session) getRoutine() *Routine {
 }
 
 func (ses *Session) SetSeqLastValue(proc *process.Process) {
+	value := proc.Sequence().LastValue()
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	*ses.seqLastValue = proc.GetSessionInfo().SeqLastValue[0]
+	ses.seqLastValue = value
 }
 
 func (ses *Session) DeleteSeqValues(proc *process.Process) {
+	deleted := proc.Sequence().DeletedKeys()
+	if len(deleted) == 0 {
+		return
+	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	for _, k := range proc.GetSessionInfo().SeqDeleteKeys {
+	for _, k := range deleted {
 		delete(ses.seqCurValues, k)
 	}
 }
 
 func (ses *Session) AddSeqValues(proc *process.Process) {
+	added := proc.Sequence().AddedValues()
+	if len(added) == 0 {
+		return
+	}
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	for k, v := range proc.GetSessionInfo().SeqAddValues {
+	for k, v := range added {
 		ses.seqCurValues[k] = v
 	}
 }
 
-func (ses *Session) GetSeqLastValue() string {
+func (ses *Session) initSequence(proc *process.Process) {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	return *ses.seqLastValue
-}
-
-func (ses *Session) CopySeqToProc(proc *process.Process) {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	for k, v := range ses.seqCurValues {
-		proc.GetSessionInfo().SeqCurValues[k] = v
-	}
-	proc.GetSessionInfo().SeqLastValue[0] = *ses.seqLastValue
-}
-
-func (ses *Session) InheritSequenceData(other *Session) {
-	ses.mu.Lock()
-	defer ses.mu.Unlock()
-	ses.seqCurValues = other.seqCurValues
-	ses.seqLastValue = other.seqLastValue
+	proc.InitSeq(ses.seqCurValues, ses.seqLastValue)
 }
 
 func (ses *Session) GetSqlHelper() *SqlHelper {
@@ -852,7 +826,6 @@ func NewSession(
 	ses.prepareStmts = make(map[string]*PrepareStmt)
 	// For seq init values.
 	ses.seqCurValues = make(map[uint64]string)
-	ses.seqLastValue = new(string)
 
 	ses.buf = buffer.New()
 	ses.sqlHelper = &SqlHelper{ses: ses}
@@ -1045,7 +1018,7 @@ func (ses *Session) Close() {
 	ses.releasePlanCache()
 	ses.planCache = nil
 	ses.seqCurValues = nil
-	ses.seqLastValue = nil
+	ses.seqLastValue = ""
 	if ses.sqlHelper != nil {
 		ses.sqlHelper.ses = nil
 		ses.sqlHelper = nil

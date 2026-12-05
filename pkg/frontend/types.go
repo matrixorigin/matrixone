@@ -842,7 +842,6 @@ type FeSession interface {
 	GetSqlHelper() *SqlHelper
 	GetBuffer() *buffer.Buffer
 	GetStmtProfile() *process.StmtProfile
-	CopySeqToProc(proc *process.Process)
 	getQueryId(internal bool) []string
 	SetMysqlResultSet(mrs *MysqlResultSet)
 	GetConnectionID() uint32

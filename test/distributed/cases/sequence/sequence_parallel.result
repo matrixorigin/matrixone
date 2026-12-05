@@ -1,0 +1,31 @@
+drop database if exists seq_parallel_33895;
+create database seq_parallel_33895;
+use seq_parallel_33895;
+create table a (i int);
+create table b (i int);
+insert into a values (1), (2);
+insert into b values (1), (2);
+create sequence s start with 1;
+select k from (
+select cast(nextval('s') as unsigned) k from a
+union all
+select cast(nextval('s') as unsigned) from b
+) d order by k;
+➤ k[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3  𝄀
+4
+select cast(currval('s') as unsigned) as current_value, cast(lastval() as unsigned) as last_value;
+➤ current_value[-5,64,0]  ¦  last_value[-5,64,0]  𝄀
+4  ¦  4
+select nextval('missing_sequence');
+no such table seq_parallel_33895.missing_sequence
+select cast(nextval('s') as unsigned) as next_value;
+➤ next_value[-5,64,0]  𝄀
+5
+set @seq_value = nextval('s');
+select cast(@seq_value as unsigned) as v, cast(currval('s') as unsigned) as current_value, cast(lastval() as unsigned) as last_value;
+➤ v[-5,64,0]  ¦  current_value[-5,64,0]  ¦  last_value[-5,64,0]  𝄀
+6  ¦  6  ¦  6
+drop database seq_parallel_33895;

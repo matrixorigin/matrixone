@@ -1,0 +1,135 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package process
+
+import (
+	"context"
+	"maps"
+	"slices"
+	"sync"
+)
+
+// SequenceState belongs to the process base shared by a statement's local
+// pipelines. Its zero value is usable, including by background processes.
+type SequenceState struct {
+	mu      sync.RWMutex
+	current map[uint64]string
+	added   map[uint64]string
+	deleted []uint64
+	last    string
+
+	// A metadata read/modify/write may block in SQL, so it cannot hold mu.
+	// The gate serializes those operations within the shared transaction and
+	// lets a canceled sibling stop waiting independently of the holder.
+	gateOnce sync.Once
+	gate     chan struct{}
+}
+
+// Sequence returns the state shared by this process and its local children.
+func (proc *Process) Sequence() *SequenceState {
+	return &proc.Base.sequence
+}
+
+// InitSeq starts a statement after the previous statement's workers have
+// stopped. The session retains its own copy of current values.
+func (proc *Process) InitSeq(current map[uint64]string, last string) {
+	s := proc.Sequence()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.current = maps.Clone(current)
+	s.added = nil
+	s.deleted = nil
+	s.last = last
+}
+
+// AcquireSequence serializes a complete sequence operation among sibling
+// pipelines. The caller must release the returned permit exactly once.
+func (proc *Process) AcquireSequence(ctx context.Context) (func(), error) {
+	s := proc.Sequence()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.gateOnce.Do(func() {
+		s.gate = make(chan struct{}, 1)
+		s.gate <- struct{}{}
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.gate:
+	}
+	if err := ctx.Err(); err != nil {
+		s.gate <- struct{}{}
+		return nil, err
+	}
+	return func() { s.gate <- struct{}{} }, nil
+}
+
+func (s *SequenceState) RecordValue(tableID uint64, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.added == nil {
+		s.added = make(map[uint64]string)
+	}
+	s.added[tableID] = value
+}
+
+// Value prefers this statement's value over the session baseline.
+func (s *SequenceState) Value(tableID uint64) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if value, ok := s.added[tableID]; ok {
+		return value, true
+	}
+	value, ok := s.current[tableID]
+	return value, ok
+}
+
+func (s *SequenceState) CurrentValue(tableID uint64) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	value, ok := s.current[tableID]
+	return value, ok
+}
+
+func (s *SequenceState) SetLastValue(value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.last = value
+}
+
+func (s *SequenceState) LastValue() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.last
+}
+
+func (s *SequenceState) MarkDeleted(tableID uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deleted = append(s.deleted, tableID)
+}
+
+func (s *SequenceState) AddedValues() map[uint64]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.added)
+}
+
+func (s *SequenceState) DeletedKeys() []uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clone(s.deleted)
+}
