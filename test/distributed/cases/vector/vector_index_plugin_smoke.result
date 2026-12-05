@@ -23,7 +23,7 @@ h  ¦  CREATE TABLE `h` (
   `v` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`a`),
   KEY `ix` USING hnsw (`v`) op_type 'vector_l2_ops'  max_index_capacity = 1000000 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select a from h order by l2_distance(v, '[1,1,1]') asc limit 2;
 ➤ a[-5,64,0]  𝄀
 1  𝄀
@@ -49,7 +49,7 @@ f  ¦  CREATE TABLE `f` (
   `v` vecf32(3) DEFAULT NULL,
   PRIMARY KEY (`a`),
   KEY `ix` USING ivfflat (`v`) lists = 2  op_type 'vector_l2_ops'  kmeans_train_percent = 5  kmeans_max_iteration = 20 
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select a from f order by l2_distance(v, '[1,1,1]') asc limit 2;
 ➤ a[-5,64,0]  𝄀
 1  𝄀

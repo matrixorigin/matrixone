@@ -71,6 +71,49 @@ func TestTableDumpEnumHashPreserves42(t *testing.T) {
 	require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(legacySQL))), got)
 }
 
+func TestTableDumpEnumIdentity(t *testing.T) {
+	makeTable := func(payload string, encoding, collation uint32) *plan.TableDef {
+		return &plan.TableDef{Name: "source", Cols: []*plan.ColDef{{
+			Name: "e", Default: &plan.Default{NullAbility: true},
+			Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: payload, EnumEncoding: encoding, EnumCollation: collation},
+		}}}
+	}
+	legacy := makeTable("a,b", types.EnumEncodingLegacy, types.EnumCollationLegacy)
+	framed := makeTable("2#1:a1:b", types.EnumEncodingFramed, types.EnumCollationLegacy)
+	binary := makeTable("2#1:a1:b", types.EnumEncodingFramed, types.EnumCollationUTF8Bin)
+	ci := makeTable("2#1:a1:b", types.EnumEncodingFramed, types.EnumCollationGeneralCI)
+	for _, tc := range []struct {
+		table   *plan.TableDef
+		version int
+	}{
+		{legacy, tableDumpFormatVersion}, {framed, tableDumpFormatVersion},
+		{binary, tableDumpEnumVersion}, {ci, tableDumpEnumVersion},
+	} {
+		require.Equal(t, tc.version, tableDumpVersion(tc.table))
+	}
+
+	legacyHash, err := tableSchemaHashForVersion(legacy, tableDumpEnumVersion)
+	require.NoError(t, err)
+	framedHash, err := tableSchemaHashForVersion(framed, tableDumpEnumVersion)
+	require.NoError(t, err)
+	require.Equal(t, legacyHash, framedHash, "equivalent member definitions must not depend on encoding")
+	binaryHash, err := tableSchemaHashForVersion(binary, tableDumpEnumVersion)
+	require.NoError(t, err)
+	ciHash, err := tableSchemaHashForVersion(ci, tableDumpEnumVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, binaryHash, ciHash, "a different assignment identity must not admit the same archive")
+	reversed := makeTable("2#1:b1:a", types.EnumEncodingFramed, types.EnumCollationUTF8Bin)
+	reversedHash, err := tableSchemaHashForVersion(reversed, tableDumpEnumVersion)
+	require.NoError(t, err)
+	require.NotEqual(t, binaryHash, reversedHash, "a different ordinal mapping must not admit the same archive")
+
+	require.ErrorContains(t, validateTableDumpSchema(binary, tableDumpFormatVersion), "explicit ENUM collation")
+	require.NoError(t, validateTableDumpSchema(binary, tableDumpEnumVersion))
+	malformed := makeTable("2#1:a", types.EnumEncodingFramed, types.EnumCollationUTF8Bin)
+	_, err = tableSchemaHashForVersion(malformed, tableDumpEnumVersion)
+	require.Error(t, err)
+}
+
 func TestTableDumpSetHashPreserves42(t *testing.T) {
 	for _, tc := range []struct{ member, legacy string }{
 		{"Ɤ", "Ɤ"},

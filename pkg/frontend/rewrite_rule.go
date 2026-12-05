@@ -646,7 +646,7 @@ func applyRoleRulesToSetExpression(execCtx *ExecCtx, ses *Session, stmt *tree.Se
 	return parsers.AddRewriteHintsWithRoleRules(ctx, []tree.Statement{stmt}, hint+" select 1", sqlMode, rules, cache.lowerCaseTableNames, cache.provenFoldedTargets)
 }
 
-func (prepareStmt *PrepareStmt) checkRoleRulePolicy(ctx context.Context, ses *Session) error {
+func (prepareStmt *PrepareStmt) checkRoleRulePolicy(ctx context.Context, ses *Session, sqlMode string) error {
 	current, err := captureRoleRuleCache(ctx, ses)
 	if err != nil {
 		return err
@@ -660,18 +660,17 @@ func (prepareStmt *PrepareStmt) checkRoleRulePolicy(ctx context.Context, ses *Se
 	if len(prepareStmt.roleRules.first) == 0 && len(current.first) == 0 {
 		return nil
 	}
-	mode := sessionSQLModeForParser(ses)
 	if current.proof.principal == prepareStmt.roleRules.proof.principal &&
 		current.lowerCaseTableNames == prepareStmt.roleRules.lowerCaseTableNames &&
-		mysql.ParseSQLModeFlags(mode) == mysql.ParseSQLModeFlags(prepareStmt.schedulingSQLMode) {
+		mysql.ParseSQLModeFlags(sqlMode) == mysql.ParseSQLModeFlags(prepareStmt.schedulingSQLMode) {
 		if current == prepareStmt.roleRules {
 			return nil
 		}
-		oldRules, err := prepareStmt.roleRules.forSQLMode(ctx, mode)
+		oldRules, err := prepareStmt.roleRules.forSQLMode(ctx, sqlMode)
 		if err != nil {
 			return err
 		}
-		activeRules, err := current.forSQLMode(ctx, mode)
+		activeRules, err := current.forSQLMode(ctx, sqlMode)
 		if err != nil {
 			return err
 		}
@@ -877,7 +876,13 @@ func parseSessionRewrites(ctx context.Context, value string) (rewrites map[strin
 
 	var bare map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(value), &bare); err != nil {
+		if json.Valid([]byte(value)) {
+			return nil, nil, moerr.NewInvalidInputf(ctx, "invalid remap_rewrites value %q: expected a JSON object", value)
+		}
 		return nil, nil, moerr.NewInvalidInputf(ctx, "invalid remap_rewrites value %q: %v", value, err)
+	}
+	if bare == nil {
+		return nil, nil, moerr.NewInvalidInputf(ctx, "invalid remap_rewrites value %q: expected a JSON object", value)
 	}
 	rules, derr := stringRewrites(ctx, value, bare)
 	if derr != nil {
@@ -1400,15 +1405,7 @@ func mergeRewriteRulesSafely(ctx context.Context, lower int64, leftRule, rightRu
 	merged.Select = &mergedClause
 
 	// The merged rule is reparsed as SQL, so literals must retain their string type and value.
-	return tree.StringWithOpts(&merged, dialect.MYSQL, rewriteRuleFormatOptions(sqlMode)...), true, nil
-}
-
-func rewriteRuleFormatOptions(sqlMode string) []tree.FmtCtxOption {
-	opts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier(), tree.WithByteExactBinaryLiterals()}
-	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
-		opts = append(opts, tree.WithNoBackslashEscape())
-	}
-	return opts
+	return tree.StringWithOpts(&merged, dialect.MYSQL, sqlFormatOptions(sqlMode)...), true, nil
 }
 
 func rewriteRuleMergeShapeForRule(ctx context.Context, lower int64, rule, sqlMode string) (*rewriteRuleMergeShape, bool, error) {
@@ -1552,10 +1549,10 @@ func mergeRewriteRuleWhere(left, right *tree.Where) *tree.Where {
 // SQL as before. In particular, the column `x` is not the string '`x`'.
 func rewriteRuleProjectionKey(exprs *tree.SelectExprs, lower int64, sqlMode string) string {
 	if lower != 1 {
-		return tree.StringWithOpts(exprs, dialect.MYSQL, rewriteRuleFormatOptions(sqlMode)...)
+		return tree.StringWithOpts(exprs, dialect.MYSQL, sqlFormatOptions(sqlMode)...)
 	}
 	var literals []tree.StringLiteralPosition
-	opts := append(rewriteRuleFormatOptions(sqlMode), tree.WithStringLiteralPositions(&literals))
+	opts := append(sqlFormatOptions(sqlMode), tree.WithStringLiteralPositions(&literals))
 	sql := tree.StringWithOpts(exprs, dialect.MYSQL, opts...)
 	if len(literals) == 0 {
 		return normalizeRewriteSQL(sql)

@@ -169,6 +169,7 @@ func (interpreter *Interpreter) ExecuteStarlark(spBody string, dbName string, bg
 	}
 
 	interpreter.setAffectedRows(interpreter.initialAffectedRows)
+	interpreter.activateProcedure()
 	globals, err := starlark.ExecFileOptions(
 		&syntax.FileOptions{
 			While:           true,
@@ -291,6 +292,7 @@ func (si *starlarkInterpreter) moSql(thread *starlark.Thread, b *starlark.Builti
 		return starlark.NewList(ret), nil
 	}
 
+	si.interp.resetProcedureDiagnostics()
 	si.interp.bh.ClearExecResultSet()
 	err := si.interp.bh.Exec(si.interp.ctx, sql)
 	si.interp.recordAffectedRows()

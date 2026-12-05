@@ -16,9 +16,12 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -36,11 +39,15 @@ func TestEnumAssignmentDDLIdentity(t *testing.T) {
 		{"explicit general ci", "create table t(e enum('A','Other') collate utf8mb4_general_ci)", types.EnumCollationGeneralCI, 1, false, false},
 		{"same CREATE default", "create table t(e enum('A','a')) collate=utf8mb4_bin", types.EnumCollationUTF8Bin, 2, false, false},
 		{"explicit overrides CREATE default", "create table t(e enum('A','a') collate utf8mb4_bin) collate=utf8mb4_general_ci", types.EnumCollationUTF8Bin, 2, false, false},
-		{"bare stays legacy", "create table t(e enum('A','a'))", types.EnumCollationLegacy, 1, false, false},
+		{"column charset overrides table collation", "create table t(e enum('A','a') character set utf8mb4) collate=utf8mb4_general_ci", types.EnumCollationUTF8Bin, 2, false, false},
+		{"utf8 table charset", "create table t(e enum('A','a')) default charset=utf8", types.EnumCollationUTF8Bin, 2, false, false},
+		{"utf8 column charset", "create table t(e enum('A','a') character set utf8) collate=utf8mb4_general_ci", types.EnumCollationUTF8Bin, 2, false, false},
+		{"utf8 general ci", "create table t(e enum('A','Other') collate utf8_general_ci)", types.EnumCollationGeneralCI, 1, false, false},
+		{"bare uses server default", "create table t(e enum('A','a'))", types.EnumCollationUTF8Bin, 2, false, false},
 		{"typed legacy overrides displayed options", "create table t(e enum('A','a')) collate=utf8mb4_bin", types.EnumCollationLegacy, 1, true, false},
 		{"binary padding", "create table t(e enum('B','a ')) collate=utf8mb4_bin", types.EnumCollationUTF8Bin, 2, false, false},
-		{"binary duplicate after normalization", "create table t(e enum('a','a ') collate utf8mb4_bin)", 0, 0, false, true},
-		{"general ci equivalent duplicate", "create table t(e enum('a','A ') collate utf8mb4_general_ci)", 0, 0, false, true},
+		{"binary duplicate after normalization", "create table t(e enum('a','a ') collate utf8mb4_bin)", types.EnumCollationUTF8Bin, 1, false, false},
+		{"general ci equivalent duplicate", "create table t(e enum('a','A ') collate utf8mb4_general_ci)", types.EnumCollationGeneralCI, 1, false, false},
 		{"unsupported explicit collation", "create table t(e enum('A','a') collate utf8mb4_0900_bin)", 0, 0, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,13 +60,18 @@ func TestEnumAssignmentDDLIdentity(t *testing.T) {
 					"e": {Id: int32(types.T_enum), Enumvalues: "A,a", EnumEncoding: types.EnumEncodingLegacy},
 				}
 			}
-			col, err := getCreateColumnType(ctx, stmt, stmt.Defs[0].(*tree.ColumnTableDef))
+			col, err := getCreateColumnType(ctx, stmt, stmt.Defs[0].(*tree.ColumnTableDef), enumCreateTableDefault(stmt.Options))
 			if tc.reject {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantIdentity, col.EnumCollation)
+			if tc.inherited {
+				require.Equal(t, types.EnumEncodingLegacy, col.EnumEncoding)
+			} else {
+				require.Equal(t, types.EnumEncodingFramed, col.EnumEncoding)
+			}
 			members, err := types.DecodeEnumMembers(col.Enumvalues, col.EnumEncoding)
 			require.NoError(t, err)
 			got, err := members.ParseCollated("a", col.EnumCollation)
@@ -75,6 +87,91 @@ func TestEnumAssignmentDomainIncludesCollation(t *testing.T) {
 	bin.EnumCollation = types.EnumCollationUTF8Bin
 	require.False(t, isSameColumnType(legacy, bin), "different assignment domains cannot pass through an ordinal")
 	require.True(t, isSameColumnType(bin, *DeepCopyType(&bin)), "typed plan copies retain identity")
+}
+
+func TestCreateTableEnumSelectBoundarySurvivesPlanCopy(t *testing.T) {
+	require.NotEmpty(t, proto.FileDescriptor("plan.proto"))
+	ddl := &planpb.DataDefinition{
+		Definition: &planpb.DataDefinition_CreateTable{CreateTable: &planpb.CreateTable{
+			TableDef:                 &planpb.TableDef{},
+			EnumSelectStart:          4,
+			InvalidEnumDefaultColumn: "E",
+		}},
+	}
+	copy := DeepCopyDataDefinition(ddl)
+	encoded, err := copy.Marshal()
+	require.NoError(t, err)
+	var decoded planpb.DataDefinition
+	require.NoError(t, decoded.Unmarshal(encoded))
+	require.EqualValues(t, 4, decoded.GetCreateTable().GetEnumSelectStart())
+	require.Equal(t, "E", decoded.GetCreateTable().GetInvalidEnumDefaultColumn())
+}
+
+func TestEnumTableDefault(t *testing.T) {
+	for _, tc := range []struct {
+		server, table string
+		want          uint32
+		unsupported   *planpb.EnumUnsupportedDefault
+	}{
+		{"utf8mb4_general_ci", "", types.EnumCollationGeneralCI, nil},
+		{"", "", types.EnumCollationUTF8Bin, nil},
+		{"utf8mb4_general_ci", "collate=utf8mb4_bin", types.EnumCollationUTF8Bin, nil},
+		{"utf8mb4_general_ci", "default charset=utf8mb4", types.EnumCollationUTF8Bin, nil},
+		{"utf8mb4_general_ci", "default charset=utf8", types.EnumCollationUTF8Bin, nil},
+		{"utf8mb4_0900_ai_ci", "", 0, &planpb.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"}},
+		{"utf8mb4_bin", "collate=utf8mb4_0900_ai_ci", 0, &planpb.EnumUnsupportedDefault{Collation: "utf8mb4_0900_ai_ci"}},
+		{"utf8mb4_bin", "default charset=latin1", 0, &planpb.EnumUnsupportedDefault{Charset: "latin1"}},
+	} {
+		t.Run(tc.server+"/"+tc.table, func(t *testing.T) {
+			optimizer := NewMockOptimizer(true)
+			optimizer.ctxt.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				require.Equal(t, "collation_server", name)
+				require.True(t, system && global)
+				return tc.server, nil
+			}
+			stmt, err := mysql.ParseOne(t.Context(), "create table t(id int) "+tc.table, 1)
+			require.NoError(t, err)
+			t.Cleanup(stmt.Free)
+			id, unsupported, err := enumTableDefault(&optimizer.ctxt, stmt.(*tree.CreateTable).Options)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, id)
+			require.Equal(t, tc.unsupported, unsupported)
+			fallback, err := enumDefaultForTable(&optimizer.ctxt, &TableDef{DefaultCharset: id, EnumUnsupportedDefault: unsupported})
+			require.NoError(t, err)
+			_, err = resolveEnumColumnCollation(t.Context(), nil, fallback)
+			if tc.unsupported != nil {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+	t.Run("server error is preserved", func(t *testing.T) {
+		optimizer := NewMockOptimizer(true)
+		want := errors.New("global variable unavailable")
+		optimizer.ctxt.ResolveVariableFunc = func(string, bool, bool) (any, error) { return nil, want }
+		_, _, err := enumTableDefault(&optimizer.ctxt, nil)
+		require.ErrorIs(t, err, want)
+	})
+	t.Run("invalid persisted metadata is rejected", func(t *testing.T) {
+		optimizer := NewMockOptimizer(true)
+		for _, table := range []*TableDef{
+			{EnumUnsupportedDefault: &planpb.EnumUnsupportedDefault{}},
+			{DefaultCharset: types.EnumCollationUTF8Bin, EnumUnsupportedDefault: &planpb.EnumUnsupportedDefault{Charset: "latin1"}},
+		} {
+			_, err := enumDefaultForTable(&optimizer.ctxt, table)
+			require.ErrorContains(t, err, "invalid ENUM table default metadata")
+		}
+	})
+}
+
+func TestExternalTableRejectsOrdinalLoadOption(t *testing.T) {
+	opt := NewMockOptimizer(false)
+	stmt, err := mysql.ParseOne(t.Context(), "create external table ext(e enum('2','1')) infile {'filepath'='/tmp/enum.csv','enum_as_ordinal'='true'}", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	_, err = BuildPlan(&opt.ctxt, stmt, false)
+	require.ErrorContains(t, err, "enum_as_ordinal")
 }
 
 func TestEnumAssignmentBindsSourceOnce(t *testing.T) {

@@ -145,10 +145,6 @@ type SessionInfo struct {
 	StorageEngine         engine.Engine
 	QueryId               []string
 	ResultColTypes        []types.Type
-	SeqCurValues          map[uint64]string
-	SeqDeleteKeys         []uint64
-	SeqAddValues          map[uint64]string
-	SeqLastValue          []string
 	SqlHelper             sqlHelper
 	Buf                   *buffer.Buffer
 	LogLevel              zapcore.Level
@@ -417,6 +413,7 @@ type BaseProcess struct {
 	UnixTime         int64
 	TxnClient        client.TxnClient
 	SessionInfo      SessionInfo
+	sequence         SequenceState
 	FileService      fileservice.FileService
 	LockService      lockservice.LockService
 	TaskService      taskservice.TaskService
@@ -580,14 +577,6 @@ func (proc *Process) GetStmtProfile() *StmtProfile {
 		return proc.Base.StmtProfile
 	}
 	return &StmtProfile{}
-}
-
-func (proc *Process) InitSeq() {
-	proc.Base.SessionInfo.SeqCurValues = make(map[uint64]string)
-	proc.Base.SessionInfo.SeqLastValue = make([]string, 1)
-	proc.Base.SessionInfo.SeqLastValue[0] = ""
-	proc.Base.SessionInfo.SeqAddValues = make(map[uint64]string)
-	proc.Base.SessionInfo.SeqDeleteKeys = make([]uint64, 0)
 }
 
 func (proc *Process) SetMPool(mp *mpool.MPool) {

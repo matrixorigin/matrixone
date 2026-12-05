@@ -37,6 +37,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
+func TestPreparedRoleRuleUsesProcedureExecutionMode(t *testing.T) {
+	ctx := context.Background()
+	ses := newTestSession(t, gomock.NewController(t))
+	cache := &roleRuleCache{first: map[string]string{"db.t": "select * from db.t"}}
+	ses.ruleCache = cache
+	prepared := &PrepareStmt{roleRules: cache, schedulingSQLMode: "ANSI_QUOTES"}
+
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", ""))
+	back := &backSession{procedure: &procedureExecutionScope{sqlMode: "ANSI_QUOTES"}}
+	require.NoError(t, prepared.checkRoleRulePolicy(ctx, ses, effectivePreparedSQLMode(ses, back)))
+	require.ErrorContains(t, prepared.checkRoleRulePolicy(ctx, ses, effectivePreparedSQLMode(ses, ses)), "role rule policy changed")
+
+	// An explicitly empty routine mode must not fall back to the owner.
+	require.NoError(t, ses.SetSessionSysVar(ctx, "sql_mode", "ANSI_QUOTES"))
+	back.procedure.sqlMode = ""
+	prepared.schedulingSQLMode = ""
+	require.NoError(t, prepared.checkRoleRulePolicy(ctx, ses, effectivePreparedSQLMode(ses, back)))
+	back.procedure = nil
+	require.ErrorContains(t, prepared.checkRoleRulePolicy(ctx, ses, effectivePreparedSQLMode(ses, back)), "role rule policy changed")
+}
+
 // Feature: role-rewrite-rules, Property 9: Hint 序列化往返一致性
 // Validates: Requirements 8.1, 8.2, 8.3, 8.4
 //
@@ -989,6 +1010,12 @@ func TestParseSessionRewrites(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid remap_rewrites value")
 	})
+	for _, input := range []string{"[1,2,3]", "123", "null"} {
+		t.Run("non-object "+input, func(t *testing.T) {
+			_, _, err := parseSessionRewrites(ctx, input)
+			require.ErrorContains(t, err, "expected a JSON object")
+		})
+	}
 	t.Run("array (chain) rewrite value is rejected", func(t *testing.T) {
 		// A table must map to a single SQL string, not a list.
 		_, _, err := parseSessionRewrites(ctx,

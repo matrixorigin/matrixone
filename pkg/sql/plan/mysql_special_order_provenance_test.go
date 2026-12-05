@@ -216,14 +216,13 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 }
 
 func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
-	t.Run("DDL currently accepts duplicate and EqualFold-equivalent labels", func(t *testing.T) {
-		for _, sql := range []string{
-			"create table enum_duplicate_ddl (e enum('same', 'same', 'other'))",
-			"create table enum_equal_fold_ddl (e enum('low', 'LOW', 'high'))",
-		} {
-			_, err := runOneStmt(newMySQLSpecialOrderMock(), t, sql)
-			require.NoError(t, err)
-		}
+	t.Run("DDL planning preserves duplicate domains for execution-time SQL mode", func(t *testing.T) {
+		_, err := runOneStmt(newMySQLSpecialOrderMock(), t, "create table enum_duplicate_ddl (e enum('same', 'same', 'other'))")
+		require.NoError(t, err)
+		_, err = runOneStmt(newMySQLSpecialOrderMock(), t, "create table enum_equal_fold_ddl (e enum('low', 'LOW', 'high') collate utf8mb4_general_ci)")
+		require.NoError(t, err)
+		_, err = runOneStmt(newMySQLSpecialOrderMock(), t, "create table enum_binary_ddl (e enum('low', 'LOW', 'high'))")
+		require.NoError(t, err)
 	})
 
 	for _, table := range []string{"enum_duplicate_t", "enum_equal_fold_t"} {

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 )
@@ -98,6 +99,9 @@ func (l Lock) addHolder(
 	l.holders.add(c.waitTxn)
 	l.waiters.removeByTxnID(c.waitTxn.TxnID)
 	logHolderAdded(logger, c, l)
+	if c.opts.ExactRows && l.isLockRow() && c.opts.Mode == pb.LockMode_Shared {
+		l.notifyNextSharedWaiter()
+	}
 }
 
 // setMode updates the lock's mode to match the requested mode. Returns the
@@ -137,8 +141,25 @@ func (l Lock) tryHold(
 		return false, false, errEmptyLock
 	}
 
-	// txn already hold the lock
 	if l.holders.contains(c.txn.txnID) {
+		if c.opts.ExactRows && l.isShared() && c.opts.Mode == pb.LockMode_Exclusive {
+			if l.holders.size() == 1 {
+				if c.w != nil {
+					l.waiters.removeByTxnID(c.txn.txnID)
+				}
+				return true, false, nil
+			}
+			if !l.isLockRow() || c.opts.Policy == pb.WaitPolicy_FastFail {
+				return false, false, moerr.NewLockConflict(c.ctx)
+			}
+			// A point owner can wait for the other readers without giving up
+			// its existing lock. Two holders attempting this would deadlock.
+			if pending := l.waitingPromotion(); pending != nil && !pending.isTxn(c.txn.txnID) {
+				c.txn.deadlockFound = true
+				return false, false, ErrDeadLockDetected
+			}
+			return false, false, nil
+		}
 		return true, false, nil
 	}
 
@@ -163,14 +184,37 @@ func (l Lock) tryHold(
 	return false, false, nil
 }
 
-// (no holders && is first waiter txn) || (both shared lock) can hold lock
 func (l Lock) canHold(c *lockContext) bool {
 	if c.closed {
 		panic("BUG: closed context should not call canHold")
 	}
+	if l.holders.size() == 0 && l.waiters.first().isTxn(c.txn.txnID) {
+		return true
+	}
+	if !l.isLockModeAllowed(c) {
+		return false
+	}
+	// Readers at the front can share the row. New exact readers must
+	// wait behind an earlier publisher.
+	return !c.opts.ExactRows || !l.isLockRow() || !l.waiters.hasExclusiveWaiterBefore(c.w)
+}
 
-	return (l.holders.size() == 0 && l.waiters.first().isTxn(c.txn.txnID)) ||
-		l.isLockModeAllowed(c)
+func (l Lock) waitingPromotion() *waiter {
+	var pending *waiter
+	l.waiters.iter(func(w *waiter) bool {
+		if w.lockWaitMode == pb.LockMode_Exclusive && w.getStatus() != completed && l.holders.contains(w.txn.TxnID) {
+			pending = w
+			return false
+		}
+		return true
+	})
+	return pending
+}
+
+func (l Lock) notifyNextSharedWaiter() {
+	if first := l.waiters.first(); first != nil && first.lockWaitMode == pb.LockMode_Shared {
+		l.waiters.notifyWaiter(first, l.isLockTableDefChanged())
+	}
 }
 
 func (l Lock) isLockModeAllowed(c *lockContext) bool {
@@ -197,8 +241,12 @@ func (l Lock) removeWaiter(w *waiter, logger *log.MOLogger) (bool, bool) {
 	if !removed {
 		return false, l.isEmpty()
 	}
-	if l.holders.size() == 0 && wasFirst && l.waiters.size() > 0 {
-		l.waiters.notify(notifyValue{defChanged: l.isLockTableDefChanged()})
+	if wasFirst {
+		if l.holders.size() == 0 {
+			l.waiters.notify(notifyValue{defChanged: l.isLockTableDefChanged()})
+		} else if l.isLockRow() && l.isShared() {
+			l.notifyNextSharedWaiter()
+		}
 	}
 	return true, l.isEmpty()
 }
@@ -212,6 +260,13 @@ func (l Lock) closeTxn(
 	// transaction's commit timestamp even if nobody is waiting yet.
 	if l.holders.size() > 0 {
 		l.waiters.resetCommittedAt(notify.ts)
+		if l.isLockRow() && l.isShared() && l.holders.size() == 1 {
+			// A waiting promoter is the last shared holder. An earlier
+			// publisher cannot go first while that holder is still active.
+			if pending := l.waitingPromotion(); pending != nil {
+				l.waiters.notifyWaiter(pending, l.isLockTableDefChanged())
+			}
+		}
 		return false
 	}
 

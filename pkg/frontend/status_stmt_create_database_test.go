@@ -65,7 +65,6 @@ func TestRespStatusCreateDatabaseWritesCompatibilityOnlyAfterCreation(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses := &Session{
-				seqLastValue:  new(string),
 				feSessionImpl: feSessionImpl{txnHandler: &TxnHandler{}},
 			}
 			ses.SetTenantInfo(&TenantInfo{
@@ -84,7 +83,7 @@ func TestRespStatusCreateDatabaseWritesCompatibilityOnlyAfterCreation(t *testing
 
 			writer := &countingMysqlWriter{testMysqlWriter: &testMysqlWriter{}}
 			proc := &process.Process{Base: &process.BaseProcess{}}
-			proc.InitSeq()
+			proc.InitSeq(nil, "")
 			execCtx := &ExecCtx{
 				reqCtx:    context.Background(),
 				stmt:      &tree.CreateDatabase{Name: tree.Identifier("metadata_db")},

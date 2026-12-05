@@ -31,7 +31,7 @@ no such table enum.enum02
 drop table if exists enum02;
 create table enum02(col1 enum('123214','*&*(234','database数据库'));
 insert into enum02 values('1232145');
-internal error: convert to MySQL enum failed: number 52497 overflow enum boundary [1, 3]
+internal error: convert to MySQL enum failed: number 1232145 overflow enum boundary [1, 3]
 insert into enum02 values('*&*(2344');
 internal error: convert to MySQL enum failed: item *&*(2344 is not in enum [123214 *&*(234 database数据库]
 drop table enum02;
@@ -51,8 +51,8 @@ delete from enum01 where col1 = 'blue';
 show create table enum01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 enum01  ¦  CREATE TABLE `enum01` (
-  `col1` enum('red','blue','green') DEFAULT NULL
-)
+  `col1` enum('red','blue','green') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name, COLUMN_NAME, data_type, is_nullable from information_schema.columns where table_name like 'enum01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 enum01  ¦  col1  ¦  ENUM  ¦  YES
@@ -88,8 +88,8 @@ ejwuijfew
 show create table enum03;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 enum03  ¦  CREATE TABLE `enum03` (
-  `col1` enum('ejwuijfew','ewrwrewretr','werwre') NOT NULL
-)
+  `col1` enum('ejwuijfew','ewrwrewretr','werwre') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from enum03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  ENUM('ejwuijfew','ewrwrewretr','werwre')  ¦  NO  ¦    ¦  null  ¦    ¦  
@@ -147,8 +147,8 @@ create table pri01 (col1 enum('qy4iujd3wi4fu4h3f', '323242r34df432432', '32e3ewf
 show create table pri01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri01  ¦  CREATE TABLE `pri01` (
-  `col1` enum('qy4iujd3wi4fu4h3f','323242r34df432432','32e3ewfdewrew') DEFAULT NULL
-)
+  `col1` enum('qy4iujd3wi4fu4h3f','323242r34df432432','32e3ewfdewrew') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into pri01 values ('qy4iujd3wi4fu4h3f');
 insert into pri01 values ('qy4iujd3wi4fu4h3f');
 insert into pri01 (col1) values ('323242r34df432432');
@@ -162,8 +162,8 @@ null
 show create table pri01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri01  ¦  CREATE TABLE `pri01` (
-  `col1` enum('qy4iujd3wi4fu4h3f','323242r34df432432','32e3ewfdewrew') DEFAULT NULL
-)
+  `col1` enum('qy4iujd3wi4fu4h3f','323242r34df432432','32e3ewfdewrew') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from pri01;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  ENUM('qy4iujd3wi4fu4h3f','323242r34df432432','32e3ewfdewrew')  ¦  YES  ¦    ¦  null  ¦    ¦  
@@ -182,8 +182,8 @@ show create table pri02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri02  ¦  CREATE TABLE `pri02` (
   `col1` int DEFAULT NULL,
-  `col2` enum('数据库','数据库系统','数据库管理系统') DEFAULT NULL
-)
+  `col2` enum('数据库','数据库系统','数据库管理系统') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from pri02;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -207,8 +207,8 @@ show create table pri03;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri03  ¦  CREATE TABLE `pri03` (
   `col1` int DEFAULT NULL,
-  `col2` enum('数据库','数据库系统','数据库管理系统') DEFAULT NULL
-)
+  `col2` enum('数据库','数据库系统','数据库管理系统') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from pri03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -226,14 +226,14 @@ show create table pri04;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri04  ¦  CREATE TABLE `pri04` (
   `col1` int DEFAULT NULL,
-  `col2` enum('database','database management','database management system') DEFAULT NULL
-)
+  `col2` enum('database','database management','database management system') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table pri04;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 pri04  ¦  CREATE TABLE `pri04` (
   `col1` int DEFAULT NULL,
-  `col2` enum('database','database management','database management system') DEFAULT NULL
-)
+  `col2` enum('database','database management','database management system') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from pri04;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 col1  ¦  INT(32)  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
@@ -252,10 +252,10 @@ show create table enum_idx01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 enum_idx01  ¦  CREATE TABLE `enum_idx01` (
   `id` varchar(191) NOT NULL,
-  `role` enum('a','b','c') DEFAULT NULL,
+  `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_role` (`role`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table enum_idx01;
 drop table if exists enum_idx02;
 create table enum_idx02 (id varchar(191) primary key, role enum('a','b','c'), unique index uq_role(role));
@@ -263,10 +263,10 @@ show create table enum_idx02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 enum_idx02  ¦  CREATE TABLE `enum_idx02` (
   `id` varchar(191) NOT NULL,
-  `role` enum('a','b','c') DEFAULT NULL,
+  `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_role` (`role`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table enum_idx02;
 drop table if exists enum_idx03;
 create table enum_idx03 (id varchar(191) primary key, name varchar(191), role enum('a','b','c'), index idx_name_role(name, role));
@@ -275,10 +275,10 @@ show create table enum_idx03;
 enum_idx03  ¦  CREATE TABLE `enum_idx03` (
   `id` varchar(191) NOT NULL,
   `name` varchar(191) DEFAULT NULL,
-  `role` enum('a','b','c') DEFAULT NULL,
+  `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   KEY `idx_name_role` (`name`,`role`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table enum_idx03;
 drop table if exists enum_idx04;
 create table enum_idx04 (id varchar(191) primary key, name varchar(191), role enum('a','b','c'), unique index uq_role_name(role, name));
@@ -287,10 +287,10 @@ show create table enum_idx04;
 enum_idx04  ¦  CREATE TABLE `enum_idx04` (
   `id` varchar(191) NOT NULL,
   `name` varchar(191) DEFAULT NULL,
-  `role` enum('a','b','c') DEFAULT NULL,
+  `role` enum('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `uq_role_name` (`role`,`name`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into enum_idx04 values ('1','alice','a'),('2','bob','b'),('3','carol','c');
 select * from enum_idx04 where role = 'b';
 ➤ id[12,-1,0]  ¦  name[12,-1,0]  ¦  role[12,-1,0]  𝄀
@@ -319,9 +319,9 @@ show create table insert01;
 insert01  ¦  CREATE TABLE `insert01` (
   `id` int NOT NULL,
   `order_number` varchar(20) DEFAULT NULL,
-  `status` enum('Pending','Processing','Completed','Cancelled') DEFAULT NULL,
+  `status` enum('Pending','Processing','Completed','Cancelled') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   PRIMARY KEY (`id`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show columns from insert01;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 id  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
@@ -435,19 +435,12 @@ T
 drop table default01;
 drop table if exists default02;
 create table default02 (`col1` enum('T', 'E') not null default '1');
-desc default02;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  1  ¦    ¦  
-insert into default02 values(default);
-select * from default02;
-➤ col1[12,-1,0]  𝄀
-T
-drop table default02;
+Invalid default value for 'col1'
 drop table if exists default03;
 create table default03 (`col1` enum('T', 'E') not null default 1);
 desc default03;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  1  ¦    ¦  
+col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  T  ¦    ¦  
 insert into default03 values(default);
 select * from default03;
 ➤ col1[12,-1,0]  𝄀
@@ -457,7 +450,7 @@ drop table if exists default04;
 create table default04 (`col1` enum('T', 'E') not null default 2);
 desc default04;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  2  ¦    ¦  
+col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  E  ¦    ¦  
 insert into default04 values(default);
 select * from default04;
 ➤ col1[12,-1,0]  𝄀
@@ -465,14 +458,7 @@ E
 drop table default04;
 drop table if exists default05;
 create table default05 (`col1` enum('T', 'E') not null default '2');
-desc default05;
-➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
-col1  ¦  ENUM('T','E')  ¦  NO  ¦    ¦  2  ¦    ¦  
-insert into default05 values(default);
-select * from default05;
-➤ col1[12,-1,0]  𝄀
-E
-drop table default05;
+Invalid default value for 'col1'
 drop table if exists enum04;
 create table enum04(col1 int,col2 enum('38921384','abc','','MOMOMO','矩阵起源'));
 insert into enum04 values(1,'38921384');
@@ -536,32 +522,32 @@ insert into builtin01 values('存储引擎 TAE','engine ');
 insert into builtin01 values('database system','engine ');
 select * from builtin01;
 ➤ col1[12,-1,0]  ¦  col2[12,-1,0]  𝄀
-  云原生数据库    ¦   database  𝄀
-存储引擎 TAE  ¦  engine   𝄀
-database system  ¦  engine 
+  云原生数据库  ¦   database  𝄀
+存储引擎 TAE  ¦  engine  𝄀
+database system  ¦  engine
 select concat_ws(',,,',col1,col2) from builtin01;
 ➤ concat_ws(,,,, col1, col2)[12,-1,0]  𝄀
-  云原生数据库  ,,, database  𝄀
-存储引擎 TAE,,,engine   𝄀
-database system,,,engine 
+  云原生数据库,,, database  𝄀
+存储引擎 TAE,,,engine  𝄀
+database system,,,engine
 select find_in_set('  云原生数据库  ',col1) from builtin01;
 ➤ find_in_set(  云原生数据库  , col1)[-5,64,0]  𝄀
-1  𝄀
+0  𝄀
 0  𝄀
 0
 select length(col1) as length_col1, length(col2) as length_col2 from builtin01;
 ➤ length_col1[-5,64,0]  ¦  length_col2[-5,64,0]  𝄀
-22  ¦  9  𝄀
-16  ¦  7  𝄀
-15  ¦  7
+20  ¦  9  𝄀
+16  ¦  6  𝄀
+15  ¦  6
 select char_length(col1),char_length(col2) from builtin01;
 ➤ char_length(col1)[-5,64,0]  ¦  char_length(col2)[-5,64,0]  𝄀
-10  ¦  9  𝄀
-8  ¦  7  𝄀
-15  ¦  7
+8  ¦  9  𝄀
+8  ¦  6  𝄀
+15  ¦  6
 select ltrim(col1) from builtin01;
 ➤ ltrim(col1)[12,-1,0]  𝄀
-云原生数据库    𝄀
+云原生数据库  𝄀
 存储引擎 TAE  𝄀
 database system
 select rtrim(col2) from builtin01;
@@ -571,14 +557,14 @@ engine  𝄀
 engine
 select lpad(col1,20,'-') from builtin01;
 ➤ lpad(col1, 20, -)[12,-1,0]  𝄀
-----------  云原生数据库    𝄀
+------------  云原生数据库  𝄀
 ------------存储引擎 TAE  𝄀
 -----database system
 select rpad(col2,10,'****') from builtin01;
 ➤ rpad(col2, 10, ****)[12,-1,0]  𝄀
  database*  𝄀
-engine ***  𝄀
-engine ***
+engine****  𝄀
+engine****
 select startswith(col2,'eng') from builtin01;
 ➤ startswith(col2, eng)[-7,1,0]  𝄀
 0  𝄀
@@ -591,12 +577,12 @@ select endswith(col1,'数据表') from builtin01;
 0
 select reverse(col1),reverse(col2) from builtin01;
 ➤ reverse(col1)[12,-1,0]  ¦  reverse(col2)[12,-1,0]  𝄀
-  库据数生原云    ¦  esabatad   𝄀
-EAT 擎引储存  ¦   enigne  𝄀
-metsys esabatad  ¦   enigne
+库据数生原云    ¦  esabatad   𝄀
+EAT 擎引储存  ¦  enigne  𝄀
+metsys esabatad  ¦  enigne
 select substring(col1,4,6),substring(col2,1,6) from builtin01;
 ➤ substring(col1, 4, 6)[12,-1,0]  ¦  substring(col2, 1, 6)[12,-1,0]  𝄀
-原生数据库   ¦   datab  𝄀
+原生数据库  ¦   datab  𝄀
 擎 TAE  ¦  engine  𝄀
 abase   ¦  engine
 select * from builtin01 where col1 = space(5);
@@ -604,8 +590,8 @@ select * from builtin01 where col1 = space(5);
 select bit_length(col2) from builtin01;
 ➤ bit_length(col2)[-5,64,0]  𝄀
 72  𝄀
-56  𝄀
-56
+48  𝄀
+48
 select empty(col2) from builtin01;
 ➤ empty(col2)[-7,1,0]  𝄀
 0  𝄀
@@ -616,13 +602,13 @@ select count(col1) as count_col1 from builtin01;
 3
 select max(col1), max(col2) from builtin01;
 ➤ max(col1)[12,-1,0]  ¦  max(col2)[12,-1,0]  𝄀
-存储引擎 TAE  ¦  engine 
+存储引擎 TAE  ¦  engine
 select min(col1), min(col2) from builtin01;
 ➤ min(col1)[12,-1,0]  ¦  min(col2)[12,-1,0]  𝄀
-  云原生数据库    ¦   database
+  云原生数据库  ¦   database
 select group_concat(col1,col2) from builtin01;
 ➤ group_concat(col1, col2 separator ,)[12,0,0]  𝄀
-  云原生数据库   database,存储引擎 TAEengine ,database systemengine 
+  云原生数据库 database,存储引擎 TAEengine,database systemengine
 drop table builtin01;
 drop table if exists agg01;
 create table agg01 (col1 int, col2 enum('egwjqebwq', 'qwewqewqeqewq', 'weueiwqeowqehwgqjhenw'));

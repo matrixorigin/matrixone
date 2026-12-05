@@ -81,6 +81,17 @@ func parserSQLModeFromContext(ctx CompilerContext) *string {
 	return &sqlMode
 }
 
+// rootSQLModeFromContext follows the parser mode of the actual root SQL text,
+// which may differ from the execution session's mode.
+func rootSQLModeFromContext(ctx CompilerContext) *string {
+	if provider, ok := ctx.(interface{ GetRootSQLMode() (string, bool) }); ok {
+		if mode, available := provider.GetRootSQLMode(); available {
+			return &mode
+		}
+	}
+	return parserSQLModeFromContext(ctx)
+}
+
 func canonicalCreateTableSQL(stmt *tree.CreateTable) string {
 	fmtCtx := tree.NewFmtCtx(
 		dialect.MYSQL,
@@ -118,7 +129,7 @@ func createTableSQLForCatalog(ctx CompilerContext, stmt *tree.CreateTable) strin
 
 	rootSQL := ctx.GetRootSql()
 	if rootSQL != "" {
-		sqlMode := parserSQLModeFromContext(ctx)
+		sqlMode := rootSQLModeFromContext(ctx)
 		statements, err := parsers.ParseWithSQLMode(
 			ctx.GetContext(), dialect.MYSQL, rootSQL, 1, *sqlMode,
 		)
@@ -230,7 +241,7 @@ func genViewTableDef(ctx CompilerContext, stmt *tree.Select, colNames tree.Ident
 	viewData, err := json.Marshal(ViewData{
 		Stmt:            viewSql,
 		DefaultDatabase: ctx.DefaultDatabase(),
-		SQLMode:         parserSQLModeFromContext(ctx),
+		SQLMode:         rootSQLModeFromContext(ctx),
 		SecurityType:    getViewSecurityTypeFromContext(ctx),
 	})
 	if err != nil {
@@ -1020,6 +1031,8 @@ func buildCreateTable(
 			if err != nil {
 				return nil, err
 			}
+			p.GetDdl().GetCreateTable().TableDef.DefaultCharset = tableDef.DefaultCharset
+			p.GetDdl().GetCreateTable().TableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault)
 			// ConstructCreateTableSQL above rebuilds each index from its flat
 			// options only (session_vars is not an index option), so re-attach the
 			// source's algo_params.session_vars onto the clone — otherwise the
@@ -1035,11 +1048,17 @@ func buildCreateTable(
 		return nil, moerr.NewInternalError(ctx.GetContext(), "rewrite for create table like failed")
 	}
 
+	defaultCharset, unsupportedDefault, defaultErr := enumTableDefault(ctx, stmt.Options)
+	if defaultErr != nil {
+		return nil, defaultErr
+	}
 	createTable := &plan.CreateTable{
 		IfNotExists: stmt.IfNotExists,
 		Temporary:   stmt.Temporary,
 		TableDef: &TableDef{
-			Name: string(stmt.Table.ObjectName),
+			Name:                   string(stmt.Table.ObjectName),
+			DefaultCharset:         defaultCharset,
+			EnumUnsupportedDefault: unsupportedDefault,
 		},
 	}
 
@@ -1075,7 +1094,7 @@ func buildCreateTable(
 		}
 	}
 
-	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols); err != nil {
+	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
 
@@ -1390,10 +1409,10 @@ func buildCreateTable(
 	}, nil
 }
 
-func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef) (Type, error) {
+func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.ColumnTableDef, fallback enumDDLDefault) (Type, error) {
 	source, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
 	if !ok {
-		return getDDLColumnType(ctx, col, enumCreateTableDefault(stmt.Options))
+		return getDDLColumnType(ctx, col, fallback)
 	}
 	decl, ok := col.Type.(*tree.T)
 	if !ok || decl.InternalType.Oid != uint32(defines.MYSQL_TYPE_ENUM) {
@@ -1412,9 +1431,10 @@ func getCreateColumnType(ctx context.Context, stmt *tree.CreateTable, col *tree.
 	return Type{Id: source.Id, Enumvalues: source.Enumvalues, EnumEncoding: source.EnumEncoding, EnumCollation: source.EnumCollation}, nil
 }
 
-func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef) error {
+func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	// all below fields' key is lower case
 	var primaryKeys []string
+	var enumSelectOverride bool
 	colMap := make(map[string]*ColDef)
 	defaultMap := make(map[string]string)
 	uniqueIndexInfos := make([]*tree.UniqueIndex, 0)
@@ -1436,13 +1456,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		}
 	}
 
+	fallback, fallbackErr := enumDefaultForTable(ctx, createTable.TableDef)
+	if fallbackErr != nil {
+		return fallbackErr
+	}
 	// Pre-scan all column definitions so that generated columns can reference
 	// base columns defined later in the CREATE TABLE statement (forward reference).
 	var allColDefs []*ColDef
 	var isGeneratedCol []bool
 	for _, item := range stmt.Defs {
 		if def, ok := item.(*tree.ColumnTableDef); ok {
-			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def)
+			cType, err := getCreateColumnType(ctx.GetContext(), stmt, def, fallback)
 			if err != nil {
 				return err
 			}
@@ -1598,7 +1622,45 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					OriginString: "",
 				}
 			} else {
-				defaultValue, err = buildDefaultExpr(def, colType, ctx.GetProcess())
+				// Typed inherited ENUMs come from a previously bound definition or
+				// an ALTER target that the outer planner has already validated.
+				_, inheritedEnum := stmt.InheritedEnums[sqlcompat.ToLower(colName)]
+				var invalidEnumLiteral bool
+				defaultValue, err = buildDefaultExprForColumn(def, colType, ctx.GetProcess(), !inheritedEnum, &invalidEnumLiteral)
+				if err != nil && invalidEnumLiteral {
+					deferDefault := stmt.IfNotExists || isPrepareStmt || createTable.InvalidEnumDefaultColumn != ""
+					if !deferDefault {
+						// Earlier duplicate domains must be diagnosed before this
+						// default, using the executing session's mode and diagnostics.
+						for _, previous := range allColDefs[:genColIdx] {
+							scanErr := WalkEnumDuplicates(previous.Typ, ctx.GetProcess().GetQueryContextError, func(string) (bool, error) {
+								deferDefault = true
+								return true, nil
+							})
+							if scanErr != nil {
+								return scanErr
+							}
+							if deferDefault {
+								break
+							}
+						}
+					}
+					if deferDefault {
+						// The execution gate handles existence and ordered diagnostics.
+						// The placeholder is never persisted when creation proceeds.
+						if createTable.InvalidEnumDefaultColumn == "" {
+							createTable.InvalidEnumDefaultColumn = colNameOrigin
+						}
+						placeholder := makePlan2NullConstExprWithType()
+						placeholder.Typ = colType
+						defaultValue = &plan.Default{
+							NullAbility:  getColumnNullAbility(def),
+							Expr:         placeholder,
+							OriginString: "NULL",
+						}
+						err = nil
+					}
+				}
 				if err != nil {
 					return err
 				}
@@ -1629,6 +1691,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			// if same name col in asSelectCols, overwrite it; add into colMap && createTable.TableDef.Cols later
 			if idx := slices.IndexFunc(asSelectCols, func(c *ColDef) bool { return c.Name == col.Name }); idx != -1 {
+				if isEnumPlanType(&col.Typ) {
+					enumSelectOverride = true
+				}
 				asSelectCols[idx] = col
 			} else {
 				colMap[colName] = col
@@ -1640,11 +1705,17 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return ok
 				})
 				if attrIdx != -1 {
-					defaultAttr := def.Attributes[attrIdx].(*tree.AttributeDefault)
-					fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
-					defaultAttr.Format(fmtCtx)
-					// defaultAttr.Format start with "default ", trim first 8 chars
-					defaultMap[colName] = fmtCtx.String()[8:]
+					if colType.Id == int32(types.T_enum) {
+						// Numeric ENUM defaults are normalized to the selected member.
+						// CTAS must use the same value as a later omitted-value INSERT.
+						defaultMap[colName] = defaultValue.OriginString
+					} else {
+						defaultAttr := def.Attributes[attrIdx].(*tree.AttributeDefault)
+						fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+						defaultAttr.Format(fmtCtx)
+						// defaultAttr.Format start with "default ", trim first 8 chars
+						defaultMap[colName] = fmtCtx.String()[8:]
+					}
 				} else {
 					defaultMap[colName] = "NULL"
 				}
@@ -1802,6 +1873,9 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 	}
 
 	if stmt.IsAsSelect {
+		if enumSelectOverride {
+			createTable.EnumSelectStart = uint32(len(createTable.TableDef.Cols)) + 1
+		}
 		// add as select cols
 		for _, col := range asSelectCols {
 			colMap[col.Name] = col
@@ -2177,6 +2251,10 @@ func appendCheckDef(
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
+	checkExpr, err = bindEnumTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
+	if err != nil {
+		return err
+	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
 			ctx.GetContext(),
@@ -2266,7 +2344,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		if err := checkSchemaExprFunctions(ctx, expr); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",

@@ -226,6 +226,7 @@ func (c *Compile) GetPlan() *plan.Plan {
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string) error {
 	c.closeCurrentRolesExecutionCache()
+	c.finishWarnings(false)
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
@@ -295,6 +296,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 
 func (c *Compile) clear() {
 	defer c.endImportMemory()
+	c.finishWarnings(false)
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -362,12 +364,14 @@ func (c *Compile) clear() {
 	c.hasMergeOp = false
 	c.needBlock = false
 	c.ignorePublish = false
+	c.alterCopyLineageReplacement = false
 	c.adjustTableExtraFunc = nil
 	c.disableDropAutoIncrement = false
 	c.keepAutoIncrement = 0
 	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
+	c.skipIndexTaskRegistration = false
 	c.icebergScanPlanner = nil
 
 	c.freeFilterExprExecutors()

@@ -1482,11 +1482,11 @@ func worthIvfL2Backfill(index *plan.Stats, dimensions int32, pk types.T) bool {
 	if min(index.TableCnt, objectio.BlockMaxRows)*vectorBytes > keycodec.MembershipKeyChunkBytes {
 		return true
 	}
-	// At narrower widths, budget one global witness pass over the entries'
+	// At narrower widths, compare a conservative full pass over the entries'
 	// fixed key and vector slots before replacing the estimated backfill.
 	backfillBytes := index.Outcnt * vectorBytes
-	witnessSlots := index.TableCnt * float64(pk.FixedLength()+types.VarlenaSize)
-	return backfillBytes > witnessSlots
+	entrySlots := index.TableCnt * float64(pk.FixedLength()+types.VarlenaSize)
+	return backfillBytes > entrySlots
 }
 
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
@@ -1552,6 +1552,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	// The explicit PRE producer below copies remainingFilters before ranking.
 	// If it enforces the complete source range, the reader must not round it again.
+	requireCoveredL2 := false
 	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
 		// PRE matches floating keys by numeric equality and reads current IVF
 		// entries. Keep the source sort when either can change row identity.
@@ -1560,17 +1561,19 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		}
 		// A projected ORDER BY slot is rewritten to the IVF score below. For
 		// VECF32 its square root can differ from the SQL L2 used by WHERE.
-		if childNode != nil {
-			return nodeID, nil
-		}
+		requireCoveredL2 = childNode != nil
 		distRange = nil
 	} else if distRange != nil {
 		// An exact WHERE bound needs the current source vector in its original precision.
 		// A quantized or asynchronously maintained entry can straddle that bound.
 		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
-		if asyncIndex || quantization.Exists() {
-			return nodeID, nil
-		}
+		requireCoveredL2 = asyncIndex || quantization.Exists()
+	}
+	// An explicit PRE with matching source-precision entries can apply the
+	// bound in the selected lists and project the SQL F32 distance. Decline
+	// unless the scalar-only index producer below is actually selected.
+	if requireCoveredL2 && (coveredScalar == nil || !ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
+		return nodeID, nil
 	}
 	if coveredBounds != nil {
 		// Covered entries search applies the original L2 range before ranking.
@@ -1746,11 +1749,6 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 	tableFuncNodeID := builder.appendNode(tableFuncNode, ctx)
 
-	err = builder.addBinding(tableFuncNodeID, tree.AliasClause{Alias: tree.Identifier("mo_ivf_alias_0")}, ctx)
-	if err != nil {
-		return 0, err
-	}
-
 	// change doc_id type to the primary type here
 	tableFuncNode.TableDef.Cols[0].Typ = ivfCtx.pkType
 
@@ -1885,6 +1883,10 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 			}
 		}
 
+		if requireCoveredL2 && tblCfg.CoveredScalar == nil {
+			return nodeID, nil
+		}
+
 		// Otherwise the runtime filter will only see the truncated primary key set, causing data loss.
 		// Clear candidate limits only from the copied indexed-table side. A membership subquery may
 		// have its own semantic LIMIT/OFFSET, which must remain intact.
@@ -2006,6 +2008,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 
 		// The producer already qualified these PKs. Only repeatable predicates
 		// may also serve as access conditions on the row fetch after Top-K.
+		if tblCfg.CoveredScalar != nil {
+			// The synchronous entries already qualified the exact source L2.
+			// A row fetch can use the scalar index without rereading the vector.
+			remainingFilters = filtersWithoutRange
+		}
 		scanNode.FilterList = slices.DeleteFunc(remainingFilters, scalarResultMayChangeWhenRepeated)
 		if builder.canApplyRegularIndex(scanNode) {
 			builder.withSuspendedScanProtection(scanNode.NodeId, func() {
@@ -2120,6 +2127,17 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		joinRootID = joinNodeID
 	}
 
+	// Register the search only after accepting the plan. The business query
+	// can already use the default alias for its own table.
+	alias := "mo_ivf_alias_0"
+	for i := 1; ctx.bindingByTable[alias] != nil; i++ {
+		alias = fmt.Sprintf("mo_ivf_alias_%d", i)
+	}
+	err = builder.addBinding(tableFuncNodeID, tree.AliasClause{Alias: tree.Identifier(alias)}, ctx)
+	if err != nil {
+		return 0, err
+	}
+
 	tblCfgBytes, err := json.Marshal(tblCfg)
 	if err != nil {
 		return nodeID, err
@@ -2161,7 +2179,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if ordinaryOrder && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
+	if (ordinaryOrder || tblCfg.CoveredScalar != nil) && projectsIvfOrderScore(projNode, childNode, orderExpr) && ivfUsesSourceF32L2(ivfCtx, asyncIndex) {
 		// Match the SQL distance only in the projection above the final sort.
 		// The unrounded score remains the key for both Top-K stages.
 		projectedScore = &plan.Expr{
@@ -2347,26 +2365,6 @@ func (builder *QueryBuilder) rebindScanNode(scanNode *plan.Node) {
 	// and still contains references to the old binding tag
 	for _, expr := range scanNode.BlockFilterList {
 		replaceColRefTag(expr, oldTag, newTag)
-	}
-}
-
-func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
-	if expr == nil {
-		return
-	}
-	switch impl := expr.Expr.(type) {
-	case *plan.Expr_Col:
-		if impl.Col.RelPos == oldTag {
-			impl.Col.RelPos = newTag
-		}
-	case *plan.Expr_F:
-		for _, arg := range impl.F.Args {
-			replaceColRefTag(arg, oldTag, newTag)
-		}
-	case *plan.Expr_List:
-		for _, sub := range impl.List.List {
-			replaceColRefTag(sub, oldTag, newTag)
-		}
 	}
 }
 

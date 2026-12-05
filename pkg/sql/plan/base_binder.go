@@ -57,6 +57,15 @@ var kAlwaysFalseExpr = &plan.Expr{
 }
 
 func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (expr *Expr, err error) {
+	// A numeric consumer reads a direct ENUM operand's storage value. Nested
+	// expressions establish their own ENUM contracts: CONCAT(e, '0'), for
+	// example, still receives the label. Keep the existing SET binding mode.
+	if b.bindRawMySQLSpecialType == mysqlSpecialRawAll {
+		if _, direct := unwrapParenExpr(astExpr).(*tree.UnresolvedName); !direct {
+			b.bindRawMySQLSpecialType = mysqlSpecialRawSet
+			defer func() { b.bindRawMySQLSpecialType = mysqlSpecialRawAll }()
+		}
+	}
 	if b.numericParamType != nil && !b.isNumericContextNode(astExpr, depth) {
 		paramType := b.numericParamType
 		b.numericParamType = nil
@@ -89,6 +98,10 @@ func (b *baseBinder) baseBindExpr(astExpr tree.Expr, depth int32, isRoot bool) (
 			}
 		} else {
 			expr, err = b.impl.BindExpr(exprImpl.Expr, depth, false)
+			if err != nil {
+				return
+			}
+			expr, err = bindEnumTruthOperand(b.GetContext(), b.builder, b.ctx, exprImpl.Expr, expr)
 			if err != nil {
 				return
 			}
@@ -530,7 +543,8 @@ func (b *baseBinder) baseBindColRef(astExpr *tree.UnresolvedName, depth int32, i
 	}
 
 	if colPos != NotFound {
-		rawSpecial := b.bindRawMySQLSpecialType
+		rawSpecial := b.bindRawMySQLSpecialType == mysqlSpecialRawAll ||
+			(b.bindRawMySQLSpecialType == mysqlSpecialRawSet && isSetPlanType(typ))
 		binding := b.ctx.bindingByTag[relPos]
 		if binding != nil && binding.indexBackfillRaw {
 			rawSpecial = true
@@ -1839,6 +1853,20 @@ func (b *baseBinder) numericColumnType(astExpr *tree.UnresolvedName) (Type, bool
 	return Type{}, false
 }
 
+// mysqlSpecialOperandColumnType resolves columns for ENUM's numeric operand
+// rules without changing generic numeric type inference for generated columns.
+func (b *baseBinder) mysqlSpecialOperandColumnType(name *tree.UnresolvedName) (Type, bool) {
+	if binder, ok := b.impl.(*GeneratedColBinder); ok && name.NumParts == 1 {
+		for i, colName := range binder.colNames {
+			if colName == name.ColName() && !isSetPlanType(&binder.colTypes[i]) {
+				return binder.colTypes[i], true
+			}
+		}
+		return Type{}, false
+	}
+	return b.numericColumnType(name)
+}
+
 func (b *baseBinder) numericColumnTypeInContext(
 	ctx *BindContext,
 	astExpr *tree.UnresolvedName,
@@ -2362,7 +2390,7 @@ func (b *baseBinder) bindComparisonExprWithRepeatedOperands(
 
 func (b *baseBinder) bindWithRawMySQLSpecialTypes(bind func() (*Expr, error)) (*Expr, error) {
 	previous := b.bindRawMySQLSpecialType
-	b.bindRawMySQLSpecialType = true
+	b.bindRawMySQLSpecialType = mysqlSpecialRawAll
 	defer func() { b.bindRawMySQLSpecialType = previous }()
 	return bind()
 }
@@ -2380,7 +2408,7 @@ func (b *baseBinder) mysqlSpecialTypeNumericContext(expr tree.Expr) bool {
 	case *tree.NumVal:
 		return mysqlSpecialTypeNumericLiteral(value)
 	case *tree.UnresolvedName:
-		typ, ok := b.numericColumnType(value)
+		typ, ok := b.mysqlSpecialOperandColumnType(value)
 		return ok && makeTypeByPlan2Type(typ).IsNumeric()
 	case *tree.UnaryExpr:
 		return (value.Op == tree.UNARY_PLUS || value.Op == tree.UNARY_MINUS) &&
@@ -2420,7 +2448,7 @@ func (b *baseBinder) mysqlSpecialTypeAst(expr tree.Expr) bool {
 	if !ok {
 		return false
 	}
-	typ, ok := b.numericColumnType(name)
+	typ, ok := b.mysqlSpecialOperandColumnType(name)
 	return ok && isEnumOrSetPlanType(&typ)
 }
 
@@ -2828,6 +2856,12 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 			if err != nil {
 				return nil, err
 			}
+			if booleanFunctionOperand(name, idx, len(astArgs)) {
+				expr, err = bindEnumTruthOperand(b.GetContext(), b.builder, b.ctx, arg, expr)
+				if err != nil {
+					return nil, err
+				}
+			}
 
 			args[idx] = expr
 			if b.builder != nil && ((idx == 0 && repeatedLeft) || (idx == 1 && repeatedRight)) &&
@@ -2937,6 +2971,19 @@ func (b *baseBinder) bindFuncExprImplByAstExprWithRepeatedOperands(
 		return nil, moerr.NewNYI(b.GetContext(), "SQL UDF with a pre-flattened correlated scalar LIMIT 0 argument")
 	}
 	return bindFuncExprImplUdf(b, name, udf, astArgs, args, depth)
+}
+
+func booleanFunctionOperand(name string, index, count int) bool {
+	switch name {
+	case "and", "or", "xor", "not", "istrue", "isnottrue", "isfalse", "isnotfalse":
+		return true
+	case "case":
+		return index < count-1 && index%2 == 0
+	case "if", "iff":
+		return index == 0
+	default:
+		return false
+	}
 }
 
 func (b *baseBinder) resolvePreparedNumericArgs(name string, args []*Expr) ([]*Expr, error) {
@@ -3201,12 +3248,24 @@ func bindFuncExprImplUdf(
 		sql, udfArgs := b.expandSQLUdfArguments(udf.Body, boundArgs, parserSQLMode)
 		restoreUdfArgs := b.pushSQLUdfArguments(udfArgs)
 		defer restoreUdfArgs()
-		// if does not contain SELECT, an expression. In order to pass the parser,
-		// make it start with a 'SELECT'.
+		// A SQL UDF body may be either a SELECT statement or an expression.
+		// Parse the body first so SELECT in an expression literal or identifier
+		// does not make us treat that expression as a statement.
+		substmts, parseErr := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
+		isSelect := false
+		if parseErr == nil && len(substmts) == 1 {
+			_, isSelect = substmts[0].(*tree.Select)
+		}
 
-		var expr *plan.Expr
+		var (
+			expr *plan.Expr
+			err  error
+		)
 
-		if !strings.Contains(sql, "select") {
+		if !isSelect {
+			for _, stmt := range substmts {
+				stmt.Free()
+			}
 			sql = "select " + sql
 			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
 			if err != nil {
@@ -3222,10 +3281,6 @@ func bindFuncExprImplUdf(
 				return nil, err
 			}
 		} else {
-			substmts, err := parsers.ParseWithSQLMode(b.GetContext(), dialect.MYSQL, sql, 1, parserSQLMode)
-			if err != nil {
-				return nil, err
-			}
 			defer func() {
 				for _, stmt := range substmts {
 					stmt.Free()

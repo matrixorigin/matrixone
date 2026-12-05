@@ -588,7 +588,7 @@ show create table bool01;
 bool01  ¦  CREATE TABLE `bool01` (
   `col1` int DEFAULT NULL,
   `col2` char(1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'bool01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 bool01  ¦  col1  ¦  INT  ¦  YES  𝄀
@@ -612,7 +612,7 @@ show create table char01;
 char01  ¦  CREATE TABLE `char01` (
   `col1` int DEFAULT NULL,
   `col2` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into char01 values (100, '**(*(&(*UJHI');
 truncate table char01;
 select * from char01;
@@ -638,7 +638,7 @@ show create table char02;
 char02  ¦  CREATE TABLE `char02` (
   `col2` char(20) DEFAULT NULL,
   `col1` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into char02 values ('738fewhu&^YUH', 100);
 select * from char02;
 ➤ col2[1,20,0]  ¦  col1[4,32,0]  𝄀
@@ -675,7 +675,7 @@ show create table char03;
 char03  ¦  CREATE TABLE `char03` (
   `col1` int DEFAULT NULL,
   `col2` char(10) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into char03 values (4, 'eyuiwqewq3');
 select * from char03;
 ➤ col1[4,32,0]  ¦  col2[1,10,0]  𝄀
@@ -713,7 +713,7 @@ show create table char04;
 char04  ¦  CREATE TABLE `char04` (
   `col1` varchar(200) DEFAULT NULL,
   `col2` char(10) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into char04 values (4, 'eyuiwqewq3');
 select * from char04;
 ➤ col1[12,-1,0]  ¦  col2[1,10,0]  𝄀
@@ -756,7 +756,7 @@ alter03  ¦  CREATE TABLE `alter03` (
   `col2` varbinary(20) DEFAULT NULL,
   `col3` decimal(38,0) DEFAULT NULL,
   `col1` decimal(38,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter03 values ('32143124', 42432321.000, 132432.214234);
 select * from alter03;
 ➤ col2[12,60,0]  ¦  col3[3,38,0]  ¦  col1[3,38,0]  𝄀
@@ -779,7 +779,7 @@ show create table alter04;
 alter04  ¦  CREATE TABLE `alter04` (
   `col1` int NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter04 values ();
 insert into alter04 values ();
 select * from alter04;
@@ -807,7 +807,7 @@ alter05  ¦  CREATE TABLE `alter05` (
   `col1` int NOT NULL,
   PRIMARY KEY (`col1`),
   UNIQUE KEY `col1` (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into alter05 values ();
 invalid input: invalid default value for column 'col1'
 insert into alter05 values ();
@@ -831,7 +831,7 @@ primary01  ¦  CREATE TABLE `primary01` (
   `col1` float NOT NULL,
   `col2` text DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into primary01 values (1, '432r2f234day89ujfw42342');
 Duplicate entry '1' for key 'col1'
 insert into primary01 values (2378.32423, '234242))())_');
@@ -860,7 +860,7 @@ show create table primary02;
 primary02  ¦  CREATE TABLE `primary02` (
   `col1` int DEFAULT NULL,
   `col2` binary(10) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary02' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 primary02  ¦  col1  ¦  INT  ¦  YES  𝄀
@@ -877,7 +877,7 @@ primary03  ¦  CREATE TABLE `primary03` (
   `col1` int NOT NULL,
   `col2` binary(10) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into primary03 values (3, '*');
 insert into primary03 values (3, 'assad');
 Duplicate entry '3' for key 'col1'
@@ -902,7 +902,7 @@ primary04  ¦  CREATE TABLE `primary04` (
   `col1` float NOT NULL,
   `col2` varbinary(20) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into primary04 values (1, '324342__');
 Duplicate entry '1' for key 'col1'
 insert into primary04 values (3, 'qw');
@@ -928,7 +928,7 @@ primary05  ¦  CREATE TABLE `primary05` (
   `col1` int NOT NULL,
   `col2` varbinary(20) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary05' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 primary05  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -948,7 +948,7 @@ primary06  ¦  CREATE TABLE `primary06` (
   `col1` int NOT NULL,
   `col2` varbinary(20) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary06' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 primary06  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -969,7 +969,7 @@ primary07  ¦  CREATE TABLE `primary07` (
   `col2` float NOT NULL,
   `col3` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`,`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'primary07' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 primary07  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -989,7 +989,7 @@ primary07  ¦  CREATE TABLE `primary07` (
   `col2` decimal(28,10) NOT NULL,
   `col3` decimal(38,0) DEFAULT NULL,
   PRIMARY KEY (`col1`,`col2`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table primary07;
 drop table if exists index01;
 CREATE TABLE index01(a INTEGER not null , b CHAR(10), c date, d decimal(7,2), UNIQUE KEY(a, b));
@@ -1001,7 +1001,7 @@ index01  ¦  CREATE TABLE `index01` (
   `c` date DEFAULT NULL,
   `d` decimal(7,2) DEFAULT NULL,
   UNIQUE KEY `a` (`a`,`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into index01 values(1, 'ab', '1980-12-17', 800);
 insert into index01 values(2, 'ac', '1981-02-20', 1600);
 insert into index01 values(3, 'ad', '1981-02-22', 500);
@@ -1019,7 +1019,7 @@ index01  ¦  CREATE TABLE `index01` (
   `c` date DEFAULT NULL,
   `d` decimal(7,2) DEFAULT NULL,
   UNIQUE KEY `a` (`a`,`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show index from index01;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
 index01  ¦  0  ¦  a  ¦  1  ¦  a  ¦  A  ¦  0  ¦  NULL  ¦  NULL  ¦    ¦    ¦    ¦    ¦    ¦  YES  ¦  a  𝄀
@@ -1039,7 +1039,7 @@ index01  ¦  CREATE TABLE `index01` (
   `d` decimal(7,2) DEFAULT NULL,
   UNIQUE KEY `a` (`a`,`b`),
   UNIQUE KEY `b` (`b`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from index01;
 ➤ a[4,32,0]  ¦  b[12,-1,0]  ¦  c[91,64,0]  ¦  d[3,7,2]  𝄀
 1  ¦  ab  ¦  1980-12-17  ¦  800.00  𝄀
@@ -1081,7 +1081,7 @@ index02  ¦  CREATE TABLE `index02` (
   PRIMARY KEY (`a`),
   KEY `a` (`a`,`b`),
   KEY `c` (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table index02 modify b VARCHAR(20) UNIQUE KEY;
 show index from index02;
 ➤ Table[12,-1,0]  ¦  Non_unique[-5,64,0]  ¦  Key_name[12,-1,0]  ¦  Seq_in_index[4,32,0]  ¦  Column_name[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Cardinality[-5,64,0]  ¦  Sub_part[12,-1,0]  ¦  Packed[12,-1,0]  ¦  Null[12,-1,0]  ¦  Index_type[12,-1,0]  ¦  Comment[1,0,0]  ¦  Index_comment[12,-1,0]  ¦  Index_params[12,-1,0]  ¦  Visible[12,-1,0]  ¦  Expression[12,-1,0]  𝄀
@@ -1111,7 +1111,7 @@ index02  ¦  CREATE TABLE `index02` (
   UNIQUE KEY `c_2` (`c`),
   KEY `a` (`a`,`b`),
   KEY `c` (`c`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 desc index02;
 ➤ Field[1,0,0]  ¦  Type[1,0,0]  ¦  Null[1,0,0]  ¦  Key[1,0,0]  ¦  Default[1,0,0]  ¦  Extra[1,0,0]  ¦  Comment[1,0,0]  𝄀
 a  ¦  INT(32)  ¦  NO  ¦  PRI  ¦  null  ¦    ¦    𝄀
@@ -1148,7 +1148,7 @@ foreign01  ¦  CREATE TABLE `foreign01` (
   `col3` int DEFAULT NULL,
   `col4` bigint DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table foreign02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 foreign02  ¦  CREATE TABLE `foreign02` (
@@ -1157,7 +1157,7 @@ foreign02  ¦  CREATE TABLE `foreign02` (
   `col3` int NOT NULL,
   PRIMARY KEY (`col3`),
   CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into foreign01 values(1,'sfhuwe',1,1);
 insert into foreign01 values(2,'37829901k3d',2,2);
 insert into foreign02 values(1,1,1);
@@ -1182,7 +1182,7 @@ foreign01  ¦  CREATE TABLE `foreign01` (
   `col3` int DEFAULT NULL,
   `col4` bigint DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table foreign02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 foreign02  ¦  CREATE TABLE `foreign02` (
@@ -1191,7 +1191,7 @@ foreign02  ¦  CREATE TABLE `foreign02` (
   `col3` int NOT NULL,
   PRIMARY KEY (`col3`),
   CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table foreign01 modify col2 varchar(100);
 alter table foreign02 modify col2 double after col3;
 show create table foreign01;
@@ -1202,7 +1202,7 @@ foreign01  ¦  CREATE TABLE `foreign01` (
   `col3` int DEFAULT NULL,
   `col4` bigint DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create table foreign02;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 foreign02  ¦  CREATE TABLE `foreign02` (
@@ -1211,7 +1211,7 @@ foreign02  ¦  CREATE TABLE `foreign02` (
   `col2` double DEFAULT NULL,
   PRIMARY KEY (`col3`),
   CONSTRAINT `c1` FOREIGN KEY (`col1`) REFERENCES `foreign01` (`col1`) ON DELETE RESTRICT ON UPDATE RESTRICT
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'foreign01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 foreign01  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -1236,7 +1236,7 @@ show create table decimal01;
 decimal01  ¦  CREATE TABLE `decimal01` (
   `col1` decimal(38,6) DEFAULT NULL,
   `col2` decimal(38,9) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from decimal01;
 ➤ col1[3,38,6]  ¦  col2[3,38,9]  𝄀
 23746723468723.000000  ¦  38208439024234.432423424  𝄀
@@ -1249,7 +1249,7 @@ decimal01  ¦  CREATE TABLE `decimal01` (
   `col3` decimal(19,0) DEFAULT NULL,
   `col1` decimal(38,6) DEFAULT NULL,
   `col2` decimal(38,9) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into decimal01 values (37298342.123, -37829342.3244234, -283794324.2342);
 select * from decimal01;
 ➤ col3[3,19,0]  ¦  col1[3,38,6]  ¦  col2[3,38,9]  𝄀
@@ -1266,7 +1266,7 @@ show create table null01;
 null01  ¦  CREATE TABLE `null01` (
   `col1` int DEFAULT NULL,
   `col2` binary(10) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from null01;
 ➤ col1[4,32,0]  ¦  col2[12,30,0]  𝄀
 1  ¦  32143       𝄀
@@ -1286,7 +1286,7 @@ show create table null02;
 null02  ¦  CREATE TABLE `null02` (
   `col1` int NOT NULL,
   `col2` varbinary(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into null02 values (null, '1');
 constraint violation: Column 'col1' cannot be null
 insert into null02 values (342, 'aesd');
@@ -1320,7 +1320,7 @@ cast01  ¦  CREATE TABLE `cast01` (
   `col2` smallint DEFAULT NULL,
   `col3` bigint unsigned DEFAULT NULL,
   `col4` tinyint unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast01 values (3271.312432, null, 323254324321432, 100);
 select * from cast01;
 ➤ col1[7,24,0]  ¦  col2[5,16,0]  ¦  col3[-5,64,0]  ¦  col4[-6,8,0]  𝄀
@@ -1337,7 +1337,7 @@ cast01  ¦  CREATE TABLE `cast01` (
   `col1` float DEFAULT NULL,
   `col3` bigint unsigned DEFAULT NULL,
   `col4` tinyint unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast01 values (3271834.2134, -3892843.214, 328943232, 255);
 select * from cast01;
 ➤ col2[8,54,0]  ¦  col1[7,24,0]  ¦  col3[-5,64,0]  ¦  col4[-6,8,0]  𝄀
@@ -1355,7 +1355,7 @@ cast01  ¦  CREATE TABLE `cast01` (
   `col1` float DEFAULT NULL,
   `col3` double DEFAULT NULL,
   `col4` tinyint unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast01 values (3271834.2134, -3892843.214, 328943232.3234, 255);
 select * from cast01;
 ➤ col2[8,54,0]  ¦  col1[7,24,0]  ¦  col3[8,54,0]  ¦  col4[-6,8,0]  𝄀
@@ -1374,7 +1374,7 @@ cast01  ¦  CREATE TABLE `cast01` (
   `col4` decimal(28,10) DEFAULT NULL,
   `col1` float DEFAULT NULL,
   `col3` double DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast01 values (3271834.2134, -3823243.4324, 328943232.3234, -32423.43243);
 select * from cast01;
 ➤ col2[8,54,0]  ¦  col4[3,28,10]  ¦  col1[7,24,0]  ¦  col3[8,54,0]  𝄀
@@ -1411,7 +1411,7 @@ cast02  ¦  CREATE TABLE `cast02` (
   `col2` double DEFAULT NULL,
   `col3` decimal(30,5) DEFAULT NULL,
   `col4` decimal(37,1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast02 values (2724.327832, null, 32325432421432, 100.3322142142);
 select * from cast02;
 ➤ col1[4,32,0]  ¦  col2[8,54,0]  ¦  col3[3,30,5]  ¦  col4[3,37,1]  𝄀
@@ -1427,7 +1427,7 @@ cast02  ¦  CREATE TABLE `cast02` (
   `col2` bigint DEFAULT NULL,
   `col3` decimal(30,5) DEFAULT NULL,
   `col4` decimal(37,1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast02 values (1000, 323421423421342, 328943232.321424, -255.321151234);
 select * from cast02;
 ➤ col1[4,32,0]  ¦  col2[-5,64,0]  ¦  col3[3,30,5]  ¦  col4[3,37,1]  𝄀
@@ -1444,7 +1444,7 @@ cast02  ¦  CREATE TABLE `cast02` (
   `col2` bigint DEFAULT NULL,
   `col3` bigint unsigned DEFAULT NULL,
   `col4` decimal(37,1) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast02 values (32718, 100, 32894323237289, 234);
 select * from cast02;
 ➤ col1[4,32,0]  ¦  col2[-5,64,0]  ¦  col3[-5,64,0]  ¦  col4[3,37,1]  𝄀
@@ -1462,7 +1462,7 @@ cast02  ¦  CREATE TABLE `cast02` (
   `col1` int unsigned DEFAULT NULL,
   `col2` bigint DEFAULT NULL,
   `col3` bigint unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast02 values (234, 32718, 100, 32894323237289);
 select * from cast02;
 ➤ col4[5,16,0]  ¦  col1[4,32,0]  ¦  col2[-5,64,0]  ¦  col3[-5,64,0]  𝄀
@@ -1487,7 +1487,7 @@ cast03  ¦  CREATE TABLE `cast03` (
   `col1` char(50) DEFAULT NULL,
   `col2` char(100) DEFAULT NULL,
   `col3` varchar(50) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast03 values ('3243342', '3242f()', '4728947234342,', '457328990r3if943i4u9owiuo4ewfr3w4r3fre');
 select * from cast03;
 ➤ col4[12,-1,0]  ¦  col1[1,50,0]  ¦  col2[1,100,0]  ¦  col3[12,-1,0]  𝄀
@@ -1510,7 +1510,7 @@ cast04  ¦  CREATE TABLE `cast04` (
   `col3` text DEFAULT NULL,
   `col4` blob DEFAULT NULL,
   `col2` decimal(34,4) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 alter table cast04 modify col3 double, modify col4 float;
 show create table cast04;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -1519,7 +1519,7 @@ cast04  ¦  CREATE TABLE `cast04` (
   `col3` double DEFAULT NULL,
   `col4` float DEFAULT NULL,
   `col2` decimal(34,4) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into cast04 values ();
 select * from cast04;
 ➤ col1[4,32,0]  ¦  col3[8,54,0]  ¦  col4[7,24,0]  ¦  col2[3,34,4]  𝄀
@@ -1555,7 +1555,7 @@ show create table cast05;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 cast05  ¦  CREATE TABLE `cast05` (
   `col1` datetime DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'cast05' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 cast05  ¦  col1  ¦  DATETIME  ¦  YES
@@ -1579,7 +1579,7 @@ show create table abnormal02;
 abnormal02  ¦  CREATE TABLE `abnormal02` (
   `col1` int DEFAULT NULL,
   `col2` smallint DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal02' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 abnormal02  ¦  col1  ¦  INT  ¦  YES  𝄀
@@ -1611,7 +1611,7 @@ abnormal01  ¦  CREATE TABLE `abnormal01` (
   `col1` int DEFAULT NULL,
   `col2` bigint DEFAULT NULL,
   `col3` decimal(10,0) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 abnormal01  ¦  col1  ¦  INT  ¦  YES  𝄀
@@ -1639,7 +1639,7 @@ show create table abnormal02;
 abnormal02  ¦  CREATE TABLE `abnormal02` (
   `col1` int NOT NULL,
   `col2` smallint DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal02' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 abnormal02  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -1665,7 +1665,7 @@ show create table abnormal03;
 abnormal03  ¦  CREATE TABLE `abnormal03` (
   `col1` varchar(100) DEFAULT NULL,
   `col2` blob DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal03' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 abnormal03  ¦  col1  ¦  VARCHAR  ¦  YES  𝄀
@@ -1691,8 +1691,8 @@ show create table abnormal04;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 abnormal04  ¦  CREATE TABLE `abnormal04` (
   `col1` json DEFAULT NULL,
-  `col2` enum('a','b') DEFAULT NULL
-)
+  `col2` enum('a','b') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal04' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 abnormal04  ¦  col1  ¦  JSON  ¦  YES  𝄀
@@ -1719,7 +1719,7 @@ show create table abnormal05;
 abnormal05  ¦  CREATE TEMPORARY TABLE `abnormal05` (
   `col1` datetime DEFAULT NULL,
   `col2` blob DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'abnormal05' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]
 drop table abnormal05;
@@ -1738,7 +1738,7 @@ show create table view01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 view01  ¦  CREATE TABLE `view01` (
   `a` float DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 show create view v0;
 ➤ View[12,-1,0]  ¦  Create View[12,-1,0]  ¦  character_set_client[12,-1,0]  ¦  collation_connection[12,-1,0]  𝄀
 v0  ¦  create view v0 as select view01.a, view02.a as b from view01 left join view02 using(a);  ¦  utf8mb4  ¦  utf8mb4_general_ci
@@ -1756,7 +1756,7 @@ show create table cluster01;
 cluster01  ¦  CREATE TABLE `cluster01` (
   `col2` float DEFAULT NULL,
   `col1` double DEFAULT NULL
-) CLUSTER BY (`col1`)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin CLUSTER BY (`col1`)
 select * from cluster01;
 ➤ col2[7,24,0]  ¦  col1[8,54,0]  𝄀
 3.892349E8  ¦  1.0  𝄀
@@ -1779,7 +1779,7 @@ insert01  ¦  CREATE TABLE `insert01` (
   `col1` float DEFAULT NULL,
   `col2` decimal(30,1) DEFAULT NULL,
   `col3` date DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 insert into insert01 select * from insert01;
 select * from insert01;
 ➤ col1[7,24,0]  ¦  col2[3,30,1]  ¦  col3[91,64,0]  𝄀
@@ -1807,7 +1807,7 @@ time01  ¦  CREATE TABLE `time01` (
   `col2` datetime DEFAULT NULL,
   `col3` timestamp NULL DEFAULT NULL,
   `col4` time DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'time01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 time01  ¦  col1  ¦  DATE  ¦  YES  𝄀
@@ -1833,7 +1833,7 @@ time02  ¦  CREATE TABLE `time02` (
   `col2` datetime DEFAULT NULL,
   `col3` timestamp NULL DEFAULT NULL,
   `col4` time DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'time02' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 time02  ¦  col2  ¦  DATETIME  ¦  YES  𝄀
@@ -1851,7 +1851,7 @@ prepare01  ¦  CREATE TABLE `prepare01` (
   `col1` decimal(38,0) NOT NULL,
   `col2` char(1) DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 prepare s2 from 'alter table prepare01 modify col2 varchar(100) not null';
 execute s2;
 show create table prepare01;
@@ -1860,7 +1860,7 @@ prepare01  ¦  CREATE TABLE `prepare01` (
   `col1` decimal(38,0) NOT NULL,
   `col2` varchar(100) NOT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table prepare01;
 drop role if exists role_r1;
 drop user if exists role_u1;
@@ -1888,7 +1888,7 @@ show create table test01;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 test01  ¦  CREATE TABLE `test01` (
   `col1` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table test01;
 drop role role_r1;
 drop user role_u1;
@@ -1911,7 +1911,7 @@ mix01  ¦  CREATE TABLE `mix01` (
   `col2` decimal(38,0) DEFAULT NULL,
   `col3` date DEFAULT NULL,
   `col4` varchar(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 mix01  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -1928,7 +1928,7 @@ mix01  ¦  CREATE TABLE `mix01` (
   `col2` decimal(38,0) DEFAULT NULL,
   `col3` date DEFAULT NULL,
   `col4` varchar(100) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 mix01  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -1947,7 +1947,7 @@ mix01  ¦  CREATE TABLE `mix01` (
   `col3` date DEFAULT NULL,
   `col4` varchar(100) DEFAULT NULL,
   `col5` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select table_name,COLUMN_NAME, data_type,is_nullable from information_schema.columns where table_name like 'mix01' and COLUMN_NAME not like '__mo%';
 ➤ table_name[12,-1,0]  ¦  COLUMN_NAME[12,-1,0]  ¦  data_type[12,-1,0]  ¦  is_nullable[12,-1,0]  𝄀
 mix01  ¦  col1  ¦  INT  ¦  NO  𝄀
@@ -1982,9 +1982,9 @@ alter table t1 modify column b enum('abc','def','database') first;
 show create table t1;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
 t1  ¦  CREATE TABLE `t1` (
-  `b` enum('abc','def','database') DEFAULT NULL,
+  `b` enum('abc','def','database') CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
   `a` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 select * from t1;
 ➤ b[12,-1,0]  ¦  a[4,32,0]  𝄀
 abc  ¦  1  𝄀
@@ -2002,7 +2002,7 @@ president  ¦  CREATE TABLE `president` (
   `name` varchar(100) NOT NULL,
   `nth` int NOT NULL,
   `impeached` bool DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE president MODIFY impeached INTEGER;
 show create table president;
 ➤ Table[12,-1,0]  ¦  Create Table[12,-1,0]  𝄀
@@ -2010,7 +2010,7 @@ president  ¦  CREATE TABLE `president` (
   `name` varchar(100) NOT NULL,
   `nth` int NOT NULL,
   `impeached` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 ALTER TABLE president MODIFY nth JSON;
 not supported: currently unsupport change from original type INT to JSON
 show create table president;
@@ -2019,6 +2019,6 @@ president  ¦  CREATE TABLE `president` (
   `name` varchar(100) NOT NULL,
   `nth` int NOT NULL,
   `impeached` int DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 DROP TABLE president;
 drop database test;

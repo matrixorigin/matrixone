@@ -38,7 +38,7 @@ t1  ¦  CREATE TABLE `t1` (
   `col2` datetime DEFAULT NULL,
   `col3` timestamp NULL DEFAULT NULL,
   `col4` bool DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t1;
 drop stage stage01;
 drop table if exists t2;
@@ -73,7 +73,7 @@ t2  ¦  CREATE TABLE `t2` (
   `col2` double DEFAULT NULL,
   `col3` decimal(5,2) DEFAULT NULL,
   `col4` decimal(20,5) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t2;
 drop stage stage02;
 drop table if exists t3;
@@ -148,7 +148,7 @@ t3  ¦  CREATE TABLE `t3` (
   `col2` varchar(225) DEFAULT NULL,
   `col3` text DEFAULT NULL,
   `col4` varchar(225) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t3;
 drop stage stage03;
 drop table if exists t4;
@@ -203,7 +203,7 @@ t4  ¦  CREATE TABLE `t4` (
   `col6` smallint unsigned DEFAULT NULL,
   `col7` int unsigned DEFAULT NULL,
   `col8` bigint unsigned DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t4;
 drop stage stage04;
 drop table if exists t5;
@@ -247,7 +247,7 @@ t5  ¦  CREATE TABLE `t5` (
   `col2` int DEFAULT NULL,
   `col3` int DEFAULT NULL,
   PRIMARY KEY (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t5;
 drop stage stage05;
 drop table if exists t6;
@@ -277,7 +277,7 @@ show create table t6;
 t6  ¦  CREATE TABLE `t6` (
   `col1` varchar(20) DEFAULT NULL,
   `col2` varchar(20) DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t6;
 drop stage stage06;
 drop table if exists t7;
@@ -307,7 +307,7 @@ show create table t7;
 t7  ¦  CREATE TABLE `t7` (
   `col1` text DEFAULT NULL,
   `col2` text DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t7;
 drop stage stage07;
 drop table if exists t8;
@@ -337,7 +337,7 @@ show create table t8;
 t8  ¦  CREATE TABLE `t8` (
   `col1` text DEFAULT NULL,
   `col2` text DEFAULT NULL
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t8;
 drop stage stage08;
 drop table if exists t9;
@@ -373,7 +373,7 @@ t9  ¦  CREATE TABLE `t9` (
   `col2` bigint DEFAULT NULL,
   `col3` varchar(30) DEFAULT NULL,
   UNIQUE KEY `col1` (`col1`)
-)
+) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
 drop table t9;
 drop stage stage09;
 select * from mo_catalog.mo_stages;

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -51,12 +52,14 @@ import (
 
 const (
 	tableDumpFormatVersion = 1
-	tableDumpManifestName  = "manifest.json"
-	tableDumpReadyName     = "READY"
-	tableDumpMaxManifest   = 64 << 20
-	tableDumpMaxRelations  = 4_096
-	tableDumpMaxObjects    = 250_000
-	tableDumpMaxBlocks     = 1_000_000
+	// Main already uses versions 2 and 3 for bound-table dump formats.
+	tableDumpEnumVersion  = 4
+	tableDumpManifestName = "manifest.json"
+	tableDumpReadyName    = "READY"
+	tableDumpMaxManifest  = 64 << 20
+	tableDumpMaxRelations = 4_096
+	tableDumpMaxObjects   = 250_000
+	tableDumpMaxBlocks    = 1_000_000
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -177,6 +180,7 @@ func getTableDumpRelations(
 	ses *Session,
 	dbName string,
 	master engine.Relation,
+	version int,
 ) ([]tableDumpRelationRef, error) {
 	def := master.GetTableDef(ctx)
 	if def == nil {
@@ -186,7 +190,7 @@ func getTableDumpRelations(
 	if err != nil {
 		return nil, err
 	}
-	masterHash, err := tableSchemaHash(def)
+	masterHash, err := tableSchemaHashForVersion(def, version)
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +212,7 @@ func getTableDumpRelations(
 		if err != nil {
 			return nil, err
 		}
-		indexHash, err := tableSchemaHash(indexRel.GetTableDef(ctx))
+		indexHash, err := tableSchemaHashForVersion(indexRel.GetTableDef(ctx), version)
 		if err != nil {
 			return nil, err
 		}
@@ -225,6 +229,55 @@ func getTableDumpRelations(
 		})
 	}
 	return refs, nil
+}
+
+// Version 1 predates ENUM assignment identities. Version 4 supplements its
+// schema hash with the actual ordered domain and collation for each ENUM.
+func tableSchemaHashForVersion(def *plan.TableDef, version int) (string, error) {
+	legacy, err := tableSchemaHash(def)
+	if err != nil || version == tableDumpFormatVersion {
+		return legacy, err
+	}
+	if version != tableDumpEnumVersion {
+		return "", moerr.NewInvalidInputNoCtxf("unsupported table dump format version %d", version)
+	}
+	hash := sha256.New()
+	_, _ = hash.Write([]byte("matrixone-table-dump-v4\x00"))
+	_, _ = hash.Write([]byte(legacy))
+	var length [8]byte
+	writeUint := func(n uint64) {
+		binary.BigEndian.PutUint64(length[:], n)
+		_, _ = hash.Write(length[:])
+	}
+	for i, col := range def.Cols {
+		if col == nil || col.Typ.Id != int32(types.T_enum) {
+			continue
+		}
+		if err := types.ValidateEnumCollation(col.Typ.EnumCollation); err != nil {
+			return "", err
+		}
+		members, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.EnumEncoding)
+		if err != nil {
+			return "", err
+		}
+		writeUint(uint64(i))
+		writeUint(uint64(col.Typ.EnumCollation))
+		writeUint(uint64(len(members)))
+		for _, member := range members {
+			writeUint(uint64(len(member)))
+			_, _ = hash.Write([]byte(member))
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func tableDumpVersion(def *plan.TableDef) int {
+	for _, col := range def.Cols {
+		if col != nil && col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
+			return tableDumpEnumVersion
+		}
+	}
+	return tableDumpFormatVersion
 }
 
 func tableSchemaHash(def *plan.TableDef) (string, error) {
@@ -284,6 +337,9 @@ func tableSchemaHash(def *plan.TableDef) (string, error) {
 	clone.AutoIncrOffset = 0
 	clone.LogicalId = 0
 	clone.OriginalName = ""
+	// These fields were not present in the v1 schema fingerprint.
+	clone.DefaultCharset = 0
+	clone.EnumUnsupportedDefault = nil
 	data, err := clone.Marshal()
 	if err != nil {
 		return "", err
@@ -292,7 +348,7 @@ func tableSchemaHash(def *plan.TableDef) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func validateTableDumpSchema(def *plan.TableDef) error {
+func validateTableDumpSchema(def *plan.TableDef, version int) error {
 	if def == nil {
 		return moerr.NewInternalErrorNoCtx("table definition is unavailable")
 	}
@@ -323,7 +379,7 @@ func validateTableDumpSchema(def *plan.TableDef) error {
 			return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with auto-increment columns")
 		}
 		// The v1 schema hash does not distinguish ENUM assignment identities.
-		if col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
+		if version == tableDumpFormatVersion && col.Typ.Id == int32(types.T_enum) && col.Typ.EnumCollation != types.EnumCollationLegacy {
 			return moerr.NewNotSupportedNoCtx("DUMP TABLE and LOAD TABLE with explicit ENUM collation")
 		}
 	}
@@ -333,9 +389,9 @@ func validateTableDumpSchema(def *plan.TableDef) error {
 	return nil
 }
 
-func validateTableDumpRelations(ctx context.Context, refs []tableDumpRelationRef) error {
+func validateTableDumpRelations(ctx context.Context, refs []tableDumpRelationRef, version int) error {
 	for _, ref := range refs {
-		if err := validateTableDumpSchema(ref.relation.GetTableDef(ctx)); err != nil {
+		if err := validateTableDumpSchema(ref.relation.GetTableDef(ctx), version); err != nil {
 			return err
 		}
 	}
@@ -552,7 +608,7 @@ func readTableDumpManifest(ctx context.Context, fs fileservice.FileService) (*ta
 	if err != nil {
 		return nil, moerr.NewInvalidInputNoCtxf("invalid table dump manifest: %v", err)
 	}
-	if manifest.Version != tableDumpFormatVersion {
+	if manifest.Version != tableDumpFormatVersion && manifest.Version != tableDumpEnumVersion {
 		return nil, moerr.NewInvalidInputNoCtxf("unsupported table dump format version %d", manifest.Version)
 	}
 	return manifest, nil
@@ -837,24 +893,24 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		return err
 	}
 	def := rel.GetTableDef(ctx)
-	if err = validateTableDumpSchema(def); err != nil {
+	if def == nil {
+		return moerr.NewInternalErrorNoCtx("table definition is unavailable")
+	}
+	version := tableDumpVersion(def)
+	if err = validateTableDumpSchema(def, version); err != nil {
 		return err
 	}
-	schemaHash, err := tableSchemaHash(def)
+	refs, err := getTableDumpRelations(ctx, ses, dbName, rel, version)
 	if err != nil {
 		return err
 	}
-	refs, err := getTableDumpRelations(ctx, ses, dbName, rel)
-	if err != nil {
-		return err
-	}
-	if err = validateTableDumpRelations(ctx, refs); err != nil {
+	if err = validateTableDumpRelations(ctx, refs, version); err != nil {
 		return err
 	}
 
 	manifest := &tableDumpManifest{
-		Version: tableDumpFormatVersion, SourceDatabase: dbName, SourceTable: tableName,
-		CreateSQL: def.Createsql, SchemaHash: schemaHash, MetadataOnly: stmt.MetadataOnly,
+		Version: version, SourceDatabase: dbName, SourceTable: tableName,
+		CreateSQL: def.Createsql, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
 		Relations: make([]tableDumpRelation, 0, len(refs)),
 	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
@@ -1130,9 +1186,6 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 		return err
 	}
 	targetDef := rel.GetTableDef(ctx)
-	if err = validateTableDumpSchema(targetDef); err != nil {
-		return err
-	}
 	dumpFS, closeDumpFS, err := openTableDumpFS(ctx, ses, stmt.Path)
 	if err != nil {
 		return err
@@ -1142,23 +1195,26 @@ func handleLoadTable(ctx context.Context, ses *Session, stmt *tree.LoadTable) (e
 	if err != nil {
 		return err
 	}
+	if err = validateTableDumpSchema(targetDef, manifest.Version); err != nil {
+		return err
+	}
 	if !manifest.MetadataOnly {
 		if _, err = dumpFS.StatFile(ctx, tableDumpReadyName); err != nil {
 			return moerr.NewInvalidInputNoCtx("table dump is incomplete: READY marker is missing")
 		}
 	}
-	targetHash, err := tableSchemaHash(targetDef)
+	targetHash, err := tableSchemaHashForVersion(targetDef, manifest.Version)
 	if err != nil {
 		return err
 	}
 	if targetHash != manifest.SchemaHash {
 		return moerr.NewInvalidInputNoCtx("target table schema does not match table dump")
 	}
-	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel)
+	targetRefs, err := getTableDumpRelations(ctx, ses, dbName, rel, manifest.Version)
 	if err != nil {
 		return err
 	}
-	if err = validateTableDumpRelations(ctx, targetRefs); err != nil {
+	if err = validateTableDumpRelations(ctx, targetRefs, manifest.Version); err != nil {
 		return err
 	}
 	if len(targetRefs) != len(manifest.Relations) {

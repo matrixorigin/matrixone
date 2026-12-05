@@ -882,23 +882,25 @@ func (entry *TableEntry) AlterTable(ctx context.Context, txn txnif.TxnReader, re
 
 	newSchema = node.BaseNode.Schema
 	if isNewNode {
-		checks := apipb.CloneExtra(newSchema.Extra).Checks
+		clonedExtra := apipb.CloneExtra(newSchema.Extra)
 		// Extra info(except seqnnum etc.) is meaningful to the previous version schema
 		// reset in new Schema
 		var hints []apipb.MergeHint
 		copy(hints, newSchema.Extra.Hints)
 		newSchema.Extra = &apipb.SchemaExtra{
-			NextColSeqnum:     newSchema.Extra.NextColSeqnum,
-			MinOsizeQuailifed: newSchema.Extra.MinOsizeQuailifed,
-			MaxObjOnerun:      newSchema.Extra.MaxObjOnerun,
-			MaxOsizeMergedObj: newSchema.Extra.MaxOsizeMergedObj,
-			MinCnMergeSize:    newSchema.Extra.MinCnMergeSize,
-			BlockMaxRows:      newSchema.Extra.BlockMaxRows,
-			ObjectMaxBlocks:   newSchema.Extra.ObjectMaxBlocks,
-			Hints:             hints,
-			AutoIncrOffset:    newSchema.Extra.AutoIncrOffset,
-			AutoIncrEpoch:     newSchema.Extra.AutoIncrEpoch,
-			Checks:            checks,
+			NextColSeqnum:          newSchema.Extra.NextColSeqnum,
+			MinOsizeQuailifed:      newSchema.Extra.MinOsizeQuailifed,
+			MaxObjOnerun:           newSchema.Extra.MaxObjOnerun,
+			MaxOsizeMergedObj:      newSchema.Extra.MaxOsizeMergedObj,
+			MinCnMergeSize:         newSchema.Extra.MinCnMergeSize,
+			BlockMaxRows:           newSchema.Extra.BlockMaxRows,
+			ObjectMaxBlocks:        newSchema.Extra.ObjectMaxBlocks,
+			Hints:                  hints,
+			AutoIncrOffset:         newSchema.Extra.AutoIncrOffset,
+			AutoIncrEpoch:          newSchema.Extra.AutoIncrEpoch,
+			DefaultCharset:         newSchema.Extra.DefaultCharset,
+			EnumUnsupportedDefault: clonedExtra.EnumUnsupportedDefault,
+			Checks:                 clonedExtra.Checks,
 		}
 
 	}

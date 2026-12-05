@@ -362,7 +362,9 @@ func (w *objectWriterV1) Write(batch *batch.Batch) (BlockObject, error) {
 		panic(fmt.Sprintf("Unmatched Write Batch, expect %d, get %d, %v", col, len(batch.Vecs), batch.Attrs))
 	}
 	block := NewBlock(w.seqnums)
-	w.AddBlock(block, batch, w.seqnums)
+	if _, err := w.AddBlock(block, batch, w.seqnums); err != nil {
+		return nil, err
+	}
 	return block, nil
 }
 
@@ -382,7 +384,9 @@ func (w *objectWriterV1) WriteWithoutSeqnum(batch *batch.Batch) (BlockObject, er
 	denseSeqnums := NewSeqnums(nil)
 	denseSeqnums.InitWithColCnt(len(batch.Vecs))
 	block := NewBlock(denseSeqnums)
-	w.AddBlock(block, batch, denseSeqnums)
+	if _, err := w.AddBlock(block, batch, denseSeqnums); err != nil {
+		return nil, err
+	}
 	return block, nil
 }
 

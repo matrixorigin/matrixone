@@ -46,6 +46,21 @@ type rootSQLCompilerContext struct {
 	calls   int
 }
 
+func TestDeferredEnumDefaultSurvivesPlanCopyAndSerialization(t *testing.T) {
+	original := &plan.Plan{Plan: &plan.Plan_Ddl{Ddl: &plan.DataDefinition{
+		Definition: &plan.DataDefinition_CreateTable{CreateTable: &plan.CreateTable{
+			TableDef:                 &plan.TableDef{Name: "t"},
+			InvalidEnumDefaultColumn: "e",
+		}},
+	}}}
+	copy := DeepCopyPlan(original)
+	data, err := copy.Marshal()
+	require.NoError(t, err)
+	var restored plan.Plan
+	require.NoError(t, restored.Unmarshal(data))
+	require.Equal(t, "e", restored.GetDdl().GetCreateTable().GetInvalidEnumDefaultColumn())
+}
+
 func TestViewColumnsPreserveEnumSetDomains(t *testing.T) {
 	for _, domain := range []struct {
 		name string
@@ -1719,7 +1734,7 @@ func Test_buildTableDefs(t *testing.T) {
 		},
 	}
 
-	err := buildTableDefs(stmt, ctx, createTable, nil)
+	err := buildTableDefs(stmt, ctx, createTable, nil, false)
 	assert.Error(t, err)
 }
 

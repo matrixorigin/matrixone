@@ -58,6 +58,25 @@ func TestMemoryInputSchemaMatchesPhysicalPrepare(t *testing.T) {
 	}
 }
 
+func TestParallelEnumOrdinalInputUsesEnumVector(t *testing.T) {
+	proc := testutil.NewProc(t)
+	t.Cleanup(proc.Free)
+	col := &plan.ColDef{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "2#1:20:", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin}}
+	param := &ExternalParam{ExParamConst: ExParamConst{
+		ParallelLoad: true,
+		Extern:       &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV, ScanType: tree.INLINE, Tail: &tree.TailParameter{}, EnumAsOrdinal: true}},
+		Cols:         []*plan.ColDef{col},
+		Attrs:        []plan.ExternAttr{{ColName: "e", ColIndex: 0, ColFieldIndex: 0}},
+	}, ExParam: ExParam{Fileparam: &ExFileparam{}}}
+	op := &External{Es: param}
+	t.Cleanup(func() { op.Free(proc, false, nil) })
+	schema, ok := op.MemoryInputSchema()
+	require.True(t, ok)
+	require.Equal(t, types.T_enum, schema[0].Oid)
+	require.NoError(t, op.Prepare(proc))
+	require.Equal(t, types.T_enum, op.ctr.buf.Vecs[0].GetType().Oid)
+}
+
 func TestMemoryInputSchemaRejectsUnprovenSyntheticPath(t *testing.T) {
 	op := &External{Es: &ExternalParam{ExParamConst: ExParamConst{Extern: &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV}, ExParam: tree.ExParam{ExternType: int32(plan.ExternType_EXTERNAL_TB)}}, Cols: []*plan.ColDef{{Name: catalog.ExternalFilePath, Typ: plan.Type{Id: int32(types.T_varchar)}}}, Attrs: []plan.ExternAttr{{ColName: catalog.ExternalFilePath}}}}}
 	require.False(t, op.UsesMemoryInput())

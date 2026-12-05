@@ -637,6 +637,21 @@ func constructCreateTableSQLWithFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
+	if !legacySchemaHash && tableDef.TableType != catalog.SystemExternalRel {
+		if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
+			if unsupported.Charset != "" {
+				createStr += " DEFAULT CHARACTER SET " + sqlquote.Ident(unsupported.Charset)
+			}
+			if unsupported.Collation != "" {
+				if unsupported.Charset == "" {
+					createStr += " DEFAULT"
+				}
+				createStr += " COLLATE " + sqlquote.Ident(unsupported.Collation)
+			}
+		} else if name := types.EnumCollationName(tableDef.DefaultCharset); name != "" {
+			createStr += " DEFAULT CHARACTER SET utf8mb4 COLLATE " + name
+		}
+	}
 
 	var comment string
 	var properties []*plan.Property // Collect non-system properties for PROPERTIES clause

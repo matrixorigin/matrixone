@@ -24,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -107,6 +108,13 @@ const (
 	TableTailAttrCommitTs    = objectio.TombstoneAttr_CommitTs_Attr
 	TableTailAttrAborted     = objectio.TombstoneAttr_Abort_Attr
 	TableTailAttrPKVal       = objectio.TombstoneAttr_PK_Attr
+
+	// TableChanges metadata columns are reserved because table_changes exposes
+	// them in the same row shape as source-table columns.
+	TableChangesAttrChangeType    = "change_type"
+	TableChangesAttrCommitTS      = "commit_ts"
+	TableChangesAttrTableID       = "table_id"
+	TableChangesAttrSchemaVersion = "schema_version"
 
 	MOAccountTable = "mo_account"
 	// MOVersionTable mo version table. This table records information about the
@@ -255,6 +263,18 @@ const (
 	System_Role    = uint32(0)
 	System_Account = uint32(0)
 )
+
+func IsTableChangesMetadataColumn(name string) bool {
+	switch sqlcompat.ToLower(name) {
+	case TableChangesAttrChangeType,
+		TableChangesAttrCommitTS,
+		TableChangesAttrTableID,
+		TableChangesAttrSchemaVersion:
+		return true
+	default:
+		return false
+	}
+}
 
 const (
 	MO_COMMENT_NO_DEL_HINT = "[mo_no_del_hint]"

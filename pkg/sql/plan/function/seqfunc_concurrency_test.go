@@ -1,0 +1,305 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package function
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+type blockedSequenceSQL struct {
+	mu         sync.Mutex
+	last       int64
+	called     bool
+	reads      int
+	selected   chan struct{}
+	unblock    chan struct{}
+	afterRead  func()
+	afterWrite func()
+	rows       [][]interface{}
+	override   bool
+}
+
+func (*blockedSequenceSQL) GetCompilerContext() any                          { return nil }
+func (*blockedSequenceSQL) CheckDatabaseWrite(context.Context, string) error { return nil }
+func (*blockedSequenceSQL) GetSubscriptionMeta(string) (*plan.SubscriptionMeta, error) {
+	return nil, nil
+}
+func (*blockedSequenceSQL) ExecSql(string) ([][]interface{}, error) {
+	return nil, fmt.Errorf("unexpected SQL without context")
+}
+func (s *blockedSequenceSQL) ExecSqlWithCtx(ctx context.Context, query string) ([][]interface{}, error) {
+	s.mu.Lock()
+	if strings.HasPrefix(query, "select ") {
+		s.reads++
+		reads, last, called := s.reads, s.last, s.called
+		s.mu.Unlock()
+		if reads == 1 {
+			close(s.selected)
+			select {
+			case <-s.unblock:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if s.afterRead != nil {
+			s.afterRead()
+		}
+		if s.override {
+			return s.rows, nil
+		}
+		return [][]interface{}{{last, int64(1), int64(100), int64(1), int64(1), false, called}}, nil
+	}
+	defer s.mu.Unlock()
+	if strings.HasSuffix(query, "set is_called = true") {
+		s.called = true
+		if s.afterWrite != nil {
+			s.afterWrite()
+		}
+		return nil, nil
+	}
+	const assignment = "set last_seq_num = "
+	if _, value, ok := strings.Cut(query, assignment); ok {
+		last, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		s.last = last
+		if s.afterWrite != nil {
+			s.afterWrite()
+		}
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unexpected SQL: %s", query)
+}
+
+func TestReadSequenceMetadataRejectsInvalidRows(t *testing.T) {
+	for _, rows := range [][][]interface{}{
+		nil,
+		{nil},
+		{{int64(1)}},
+		{make([]interface{}, 7), make([]interface{}, 7)},
+	} {
+		helper := &blockedSequenceSQL{selected: make(chan struct{}), unblock: make(chan struct{}), rows: rows, override: true}
+		close(helper.unblock)
+		proc := &process.Process{Ctx: context.Background(), Base: &process.BaseProcess{}}
+		proc.Base.SessionInfo.SqlHelper = helper
+		_, err := readSequenceMetadata(proc, "db", "seq")
+		require.ErrorContains(t, err, "Failed to get sequence meta data")
+	}
+	helper := &blockedSequenceSQL{selected: make(chan struct{}), unblock: make(chan struct{}), rows: [][]interface{}{make([]interface{}, 8)}, override: true}
+	close(helper.unblock)
+	proc := &process.Process{Ctx: context.Background(), Base: &process.BaseProcess{}}
+	proc.Base.SessionInfo.SqlHelper = helper
+	row, err := readSequenceMetadata(proc, "db", "seq")
+	require.NoError(t, err)
+	require.Len(t, row, 8)
+}
+
+type sequenceAdmissionContext struct {
+	context.Context
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (ctx *sequenceAdmissionContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.entered) })
+	return ctx.Context.Done()
+}
+
+func awaitSequenceTest[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("sequence operation did not reach the expected phase")
+		var zero T
+		return zero
+	}
+}
+
+func TestNextvalSerializesMetadataAndAllowsCanceledWaiter(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	parent := testutil.NewProcess(t)
+	t.Cleanup(parent.Free)
+	parent.InitSeq(nil, "")
+	parent.Base.SessionInfo.Database = "db"
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	eng := mock_frontend.NewMockEngine(ctrl)
+	db := mock_frontend.NewMockDatabase(ctrl)
+	rel := mock_frontend.NewMockRelation(ctrl)
+	parent.Base.TxnOperator = txn
+	baseCtx, stop := context.WithCancel(context.Background())
+	parent.Ctx = context.WithValue(baseCtx, defines.EngineKey{}, eng)
+	eng.EXPECT().Database(gomock.Any(), "db", txn).Return(db, nil).Times(6)
+	db.EXPECT().Relation(gomock.Any(), "seq", nil).Return(rel, nil).Times(6)
+	rel.EXPECT().TableDefs(gomock.Any()).Return([]engine.TableDef{
+		&engine.PropertiesDef{Properties: []engine.Property{{Value: catalog.SystemSequenceRel}}},
+	}, nil).Times(6)
+	rel.EXPECT().GetTableID(gomock.Any()).Return(uint64(7)).Times(3)
+	helper := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
+	parent.Base.SessionInfo.SqlHelper = helper
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(helper.unblock) }) }
+	var workers sync.WaitGroup
+	t.Cleanup(func() {
+		stop()
+		unblock()
+		workers.Wait()
+	})
+
+	type result struct {
+		value string
+		err   error
+	}
+	call := func(proc *process.Process) result {
+		input, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("seq"), 1, proc.Mp())
+		if err != nil {
+			return result{err: err}
+		}
+		defer input.Free(proc.Mp())
+		output := vector.NewFunctionResultWrapper(types.T_varchar.ToType(), proc.Mp())
+		defer output.Free()
+		if err := output.PreExtendAndReset(1); err != nil {
+			return result{err: err}
+		}
+		if err := Nextval([]*vector.Vector{input}, output, proc, 1, nil); err != nil {
+			return result{err: err}
+		}
+		return result{value: string(output.GetResultVector().GetBytesAt(0))}
+	}
+	start := func(proc *process.Process) <-chan result {
+		done := make(chan result, 1)
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			done <- call(proc)
+		}()
+		return done
+	}
+
+	first := parent.NewNoContextChildProc(0)
+	first.Ctx = parent.Ctx
+	firstDone := start(first)
+	awaitSequenceTest(t, helper.selected)
+
+	waiterCtx, cancel := context.WithCancel(parent.Ctx)
+	defer cancel()
+	waiter := parent.NewNoContextChildProc(0)
+	waiterProbe := &sequenceAdmissionContext{Context: waiterCtx, entered: make(chan struct{})}
+	waiter.Ctx = waiterProbe
+	waiterDone := start(waiter)
+	awaitSequenceTest(t, waiterProbe.entered)
+	cancel()
+	require.ErrorIs(t, awaitSequenceTest(t, waiterDone).err, context.Canceled)
+
+	second := parent.NewNoContextChildProc(0)
+	secondProbe := &sequenceAdmissionContext{Context: parent.Ctx, entered: make(chan struct{})}
+	second.Ctx = secondProbe
+	secondDone := start(second)
+	awaitSequenceTest(t, secondProbe.entered)
+	helper.mu.Lock()
+	reads := helper.reads
+	helper.mu.Unlock()
+	require.Equal(t, 1, reads, "a sibling must not read metadata before the first update")
+	unblock()
+	firstResult := awaitSequenceTest(t, firstDone)
+	secondResult := awaitSequenceTest(t, secondDone)
+	require.NoError(t, firstResult.err)
+	require.NoError(t, secondResult.err)
+	require.Equal(t, "1", firstResult.value)
+	require.Equal(t, "2", secondResult.value)
+	value, ok := parent.Sequence().Value(7)
+	require.True(t, ok)
+	require.Equal(t, "2", value)
+	require.Equal(t, "2", parent.Sequence().LastValue())
+
+	// Canceling the holder must also cancel its in-flight metadata SQL, so a
+	// sibling can proceed without waiting for the request's parent context.
+	parent.InitSeq(nil, "")
+	blocked := &blockedSequenceSQL{last: 1, selected: make(chan struct{}), unblock: make(chan struct{})}
+	defer close(blocked.unblock)
+	parent.Base.SessionInfo.SqlHelper = blocked
+	holderCtx, cancelHolder := context.WithCancel(parent.Ctx)
+	defer cancelHolder()
+	holder := parent.NewNoContextChildProc(0)
+	holder.Ctx = holderCtx
+	holderDone := start(holder)
+	awaitSequenceTest(t, blocked.selected)
+	follower := parent.NewNoContextChildProc(0)
+	followerProbe := &sequenceAdmissionContext{Context: parent.Ctx, entered: make(chan struct{})}
+	follower.Ctx = followerProbe
+	followerDone := start(follower)
+	awaitSequenceTest(t, followerProbe.entered)
+	cancelHolder()
+	require.ErrorIs(t, awaitSequenceTest(t, holderDone).err, context.Canceled)
+	followerResult := awaitSequenceTest(t, followerDone)
+	require.NoError(t, followerResult.err)
+	require.Equal(t, "1", followerResult.value)
+	value, ok = parent.Sequence().Value(7)
+	require.True(t, ok)
+	require.Equal(t, "1", value)
+	require.Equal(t, "1", parent.Sequence().LastValue())
+
+	// A SQL helper can complete as cancellation arrives. Do not start the
+	// update or publish a value after observing that cancellation.
+	parent.InitSeq(nil, "")
+	lateCtx, cancelLate := context.WithCancel(parent.Ctx)
+	defer cancelLate()
+	late := &blockedSequenceSQL{
+		last: 1, selected: make(chan struct{}), unblock: make(chan struct{}), afterRead: cancelLate,
+	}
+	close(late.unblock)
+	parent.Base.SessionInfo.SqlHelper = late
+	lateProc := parent.NewNoContextChildProc(0)
+	lateProc.Ctx = lateCtx
+	require.ErrorIs(t, awaitSequenceTest(t, start(lateProc)).err, context.Canceled)
+	require.Empty(t, parent.Sequence().AddedValues())
+	require.Empty(t, parent.Sequence().LastValue())
+	require.False(t, late.called)
+
+	// The same rule applies when cancellation races a successful UPDATE.
+	parent.InitSeq(nil, "")
+	writeCtx, cancelWrite := context.WithCancel(parent.Ctx)
+	defer cancelWrite()
+	lateWrite := &blockedSequenceSQL{
+		last: 1, called: true, selected: make(chan struct{}), unblock: make(chan struct{}), afterWrite: cancelWrite,
+	}
+	close(lateWrite.unblock)
+	parent.Base.SessionInfo.SqlHelper = lateWrite
+	writeProc := parent.NewNoContextChildProc(0)
+	writeProc.Ctx = writeCtx
+	require.ErrorIs(t, awaitSequenceTest(t, start(writeProc)).err, context.Canceled)
+	require.Empty(t, parent.Sequence().AddedValues())
+	require.Empty(t, parent.Sequence().LastValue())
+}

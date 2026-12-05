@@ -795,6 +795,30 @@ func TestFunctionExpressionExecutor(t *testing.T) {
 	}
 }
 
+func TestRandomBytesExpressionIsEvaluatedPerRow(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	fn, err := function.GetFunctionByName(proc.Ctx, "random_bytes", []types.Type{types.T_int64.ToType()})
+	require.NoError(t, err)
+	expr := &plan.Expr{Typ: plan.Type{Id: int32(types.T_blob)}, Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{Obj: fn.GetEncodedOverloadID(), ObjName: "random_bytes"},
+		Args: []*plan.Expr{makePlan2Int64ConstExprWithType(1)},
+	}}}
+	executor, err := NewExpressionExecutor(proc, expr)
+	require.NoError(t, err)
+	defer executor.Free()
+	input := batch.NewWithSize(0)
+	input.SetRowCount(3)
+	defer input.Clean(proc.Mp())
+	result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.False(t, result.IsConst())
+	require.Equal(t, 3, result.Length())
+	for i := 0; i < 3; i++ {
+		require.Len(t, result.GetBytesAt(i), 1)
+	}
+}
+
 func TestFunctionExpressionExecutorShrinkingSelectList(t *testing.T) {
 	for _, tc := range []struct {
 		op   string

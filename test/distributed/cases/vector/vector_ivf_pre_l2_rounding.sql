@@ -22,6 +22,7 @@ set @l2_entries=(select index_table_name from mo_catalog.mo_indexes where name='
 select mo_ctl('dn','flush','ivf_pre_l2_rounding.wide') like '%"OK"%' as flushed;
 select mo_ctl('dn','flush',concat('ivf_pre_l2_rounding.',@l2_entries)) like '%"OK"%' as flushed;
 create table inclusive_page(id int primary key);
+-- With no scalar index on g this query ranks the base rows directly.
 create table two_lists(id int primary key, g int, v vecf32(2));
 insert into two_lists select result,if(result<=600,0,7),cast(concat('[',if(result<=600,result/10000,100+(result-600)/10000),',0]') as vecf32(2)) from generate_series(1,1200) gs;
 create index iv_two using ivfflat on two_lists(v) lists=2 op_type 'vector_l2_ops' quantization 'float32';

@@ -5541,6 +5541,12 @@ func TestExactAccountLockScope(t *testing.T) {
 	ctx.GetProcessFunc = func() *process.Process { return proc }
 	builder := &QueryBuilder{compCtx: ctx}
 	require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
+	for _, table := range []string{catalog.MO_SNAPSHOTS, catalog.MO_FEATURE_REGISTRY} {
+		require.True(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactLockingReadRows(catalog.MO_CATALOG, table, lockpb.LockMode_Exclusive))
+		require.False(t, builder.requiresExactLockingReadRows("app", table, lockpb.LockMode_Shared))
+		require.False(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, table))
+	}
 	proc.Ctx = defines.WithExactCatalogRows(proc.Ctx)
 	require.True(t, builder.requiresExactAccountRows(catalog.MO_CATALOG, catalog.MOAccountTable))
 	require.False(t, builder.requiresExactAccountRows("app", catalog.MOAccountTable))

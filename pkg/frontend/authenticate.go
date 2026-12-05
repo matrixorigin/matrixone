@@ -1105,7 +1105,6 @@ var (
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
 		`drop table if exists mo_catalog.mo_role_rule;`,
 	}
 	dropIcebergSqls = []string{
@@ -4277,6 +4276,12 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			}
 		}
 
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, "drop table if exists mo_catalog.mo_snapshots;"); rtnErr != nil {
+			return rtnErr
+		}
+
 		for _, sql = range dropIcebergSqls {
 			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
 			rtnErr = bh.Exec(deleteCtx, sql)
@@ -7125,10 +7130,7 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		}
 
 		for _, node := range q.Nodes {
-			if node.NodeType == plan.Node_TABLE_SCAN ||
-				(node.NodeType == plan.Node_EXTERNAL_SCAN &&
-					node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
-					node.GetExternScan().GetType() == int32(plan.ExternType_EXTERNAL_TB)) {
+			if isPrivilegeBearingTableScan(node) {
 				if node.ObjRef != nil {
 					if node.TableDef != nil && node.TableDef.TableType == catalog.SystemClusterRel {
 						clusterTable = true
@@ -7453,6 +7455,21 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		}
 	}
 	return pts, insertTarget
+}
+
+func isPrivilegeBearingTableScan(node *plan.Node) bool {
+	if node == nil {
+		return false
+	}
+	if node.NodeType == plan.Node_TABLE_SCAN {
+		return true
+	}
+	if node.NodeType == plan.Node_EXTERNAL_SCAN {
+		return node.GetTableDef().GetTableType() == catalog.SystemExternalRel &&
+			node.GetExternScan().GetType() == int32(plan.ExternType_EXTERNAL_TB)
+	}
+	return node.NodeType == plan.Node_FUNCTION_SCAN &&
+		node.GetTableDef().GetTblFunc().GetName() == "table_changes"
 }
 
 func addReplaceDeletePrivilegeTips(arr privilegeTipsArray, p *plan2.Plan) privilegeTipsArray {
@@ -11954,6 +11971,7 @@ func doInterpretCall(
 	bg bool,
 	callerAffectedRows int64,
 	affectedRows *int64,
+	diagnostics *Session,
 ) ([]ExecResult, error) {
 	if parsed, ok, err := parseIcebergBuiltinCall(ctx, call); ok || err != nil {
 		if err != nil {
@@ -12046,7 +12064,11 @@ func doInterpretCall(
 		return nil, moerr.NewNoUDFNoCtx(string(call.Name.Name.ObjectName))
 	}
 
-	fmtctx := tree.NewFmtCtx(dialect.MYSQL, tree.WithQuoteString(true))
+	formatOptions := []tree.FmtCtxOption{tree.WithQuoteString(true)}
+	if diagnostics != nil {
+		formatOptions = append(formatOptions, tree.WithQuoteIdentifier())
+	}
+	fmtctx := tree.NewFmtCtx(dialect.MYSQL, formatOptions...)
 	argsAttr = make(map[string]tree.InOutArgType)
 	argsMap = make(map[string]tree.Expr) // map arg to param
 	argsType = make(map[string]plan.Type)
@@ -12090,6 +12112,10 @@ func doInterpretCall(
 	interpreter.argsType = argsType
 	interpreter.outParamMap = make(map[string]interface{})
 	interpreter.initialAffectedRows = callerAffectedRows
+	if diagnostics != nil {
+		interpreter.procedure = &procedureExecutionScope{sqlMode: spSQLMode, diagnostics: diagnostics}
+		defer diagnostics.capProcedureWarningCount()
+	}
 
 	switch spLang {
 	case "sql":
