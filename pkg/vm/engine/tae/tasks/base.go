@@ -30,6 +30,9 @@ type Context struct {
 	ID       uint64
 	DoneCB   ops.OpDoneCB
 	Waitable bool
+	// CancelCB runs when a scoped function task is rejected after scheduler
+	// admission. Execute and CancelCB share one terminal execution.
+	CancelCB FuncT
 }
 
 // func NewWaitableCtx() *Context {

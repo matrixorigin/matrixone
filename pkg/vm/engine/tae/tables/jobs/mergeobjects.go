@@ -512,8 +512,9 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 			}
 			return firstErr
 		}
-		// For IO tasks, dispatch by round robin; scope can be nil.
-		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+		// For IO tasks, dispatch by round robin; scope can be nil. CancelCB
+		// also covers rejection after scheduler admission.
+		if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
 			logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
 			_ = cleanup()
 		}

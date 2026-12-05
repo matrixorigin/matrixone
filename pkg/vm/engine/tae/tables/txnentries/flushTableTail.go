@@ -408,8 +408,9 @@ func (entry *flushTableTailEntry) PrepareRollback() (err error) {
 		}
 		return firstErr
 	}
-	// A rejected task has not taken ownership, so retain synchronous cleanup responsibility.
-	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
+	// Immediate rejection keeps synchronous ownership here; CancelCB covers
+	// rejection after the scheduler has accepted the task.
+	if _, scheduleErr := entry.rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
 		logutil.Warnf("[FlushTabletail] schedule rollback output cleanup: %v", scheduleErr)
 		return cleanup()
 	}

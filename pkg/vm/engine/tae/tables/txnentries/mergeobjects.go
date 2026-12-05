@@ -269,8 +269,9 @@ func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string) error {
 		}
 		return result
 	}
-	if _, err := rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); err != nil {
-		// A rejected task has no owner left to delete these uncommitted files.
+	if _, err := rt.Scheduler.ScheduleScopedFn(&tasks.Context{CancelCB: cleanup}, tasks.IOTask, nil, cleanup); err != nil {
+		// Immediate rejection keeps synchronous ownership here; CancelCB covers
+		// rejection after the scheduler has accepted the task.
 		logutil.Warnf("[MergeObjects] schedule rollback output cleanup: %v", err)
 		return cleanup()
 	}
