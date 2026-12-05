@@ -2189,6 +2189,10 @@ func appendCheckDef(
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
+	checkExpr, err = bindEnumTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
+	if err != nil {
+		return err
+	}
 	if checkExpr.Typ.Id != int32(types.T_bool) {
 		checkExpr, err = makePlan2CastExpr(
 			ctx.GetContext(),

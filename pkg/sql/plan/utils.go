@@ -368,7 +368,7 @@ func replaceColRefsForSet(expr *plan.Expr, projects []*plan.Expr) *plan.Expr {
 	return expr
 }
 
-func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext) ([]*plan.Expr, error) {
+func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *BindContext) ([]*plan.Expr, error) {
 	conds := splitAstConjunction(astExpr)
 	exprs := make([]*plan.Expr, len(conds))
 	for i, cond := range conds {
@@ -378,6 +378,10 @@ func splitAndBindCondition(astExpr tree.Expr, expandAlias ExpandAliasMode, ctx *
 		}
 
 		expr, err := ctx.binder.BindExpr(cond, 0, true)
+		if err != nil {
+			return nil, err
+		}
+		expr, err = bindEnumTruthOperand(ctx.binder.GetContext(), builder, ctx, cond, expr)
 		if err != nil {
 			return nil, err
 		}
