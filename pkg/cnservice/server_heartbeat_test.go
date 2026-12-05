@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_heartbeat(t *testing.T) {
@@ -27,6 +28,7 @@ func Test_heartbeat(t *testing.T) {
 	defer cancel()
 
 	conf := &Config{}
+	conf.Frontend.Port = 10120
 	client := &testHAKClient{
 		cfg: conf,
 	}
@@ -38,4 +40,5 @@ func Test_heartbeat(t *testing.T) {
 		logger:          logutil.GetPanicLogger(),
 	}
 	sv.heartbeat(ctx)
+	require.Equal(t, "127.0.0.1:10120", client.heartbeat.SQLAddress)
 }
