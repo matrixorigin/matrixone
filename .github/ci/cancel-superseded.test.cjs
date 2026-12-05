@@ -1022,16 +1022,92 @@ test('a worker API failure during cancellation, grace or escalation does not blo
   }
 });
 
-test('failure to verify the common parent stops all further cancellation', async () => {
-  const h = coverageHarness();
-  const actions = h.options.github.rest.actions;
-  const parent = actions.getWorkflowRunAttempt;
-  actions.getWorkflowRunAttempt = async args => {
-    if (h.calls.length) throw new Error('cannot verify parent');
-    return parent(args);
-  };
-  await assert.rejects(h.run(), /cannot verify parent/);
-  assert.deepEqual(h.calls, [['cancel', 700, 10000]]);
+test('a common parent failure stops cleanup without repeating the shared read', async () => {
+  for (const phase of ['initial', 'next worker', 'conflict', 'grace', 'force', 'force conflict']) {
+    for (const status of [403, 503]) {
+      let elapsed = 0, failures = 0;
+      const h = coverageHarness({ tick(_rows, _parent, now) { elapsed = now; } });
+      const actions = h.options.github.rest.actions, parent = actions.getWorkflowRunAttempt;
+      const expectedError = Object.assign(new Error('cannot verify parent'), {
+        status, response: { headers: status === 503 ? { 'retry-after': '120' } : {} },
+      });
+      if (phase === 'conflict') actions.cancelWorkflowRun = async ({ run_id }) => {
+        h.calls.push(['cancel', run_id, elapsed]);
+        throw Object.assign(new Error('already cancelling'), { status: 409 });
+      };
+      if (phase === 'force conflict') h.options.github.request = async (_route, { run_id }) => {
+        h.calls.push(['force', run_id, elapsed]);
+        throw Object.assign(new Error('already cancelling'), { status: 409 });
+      };
+      actions.getWorkflowRunAttempt = async args => {
+        const shouldFail = phase === 'initial' ? elapsed >= 10000 :
+          phase === 'grace' ? elapsed >= 20000 :
+          phase.startsWith('force') ? h.calls.some(([op]) => op === 'force') : h.calls.length > 0;
+        if (shouldFail) { failures++; throw expectedError; }
+        return parent(args);
+      };
+      await assert.rejects(h.run(), error => error === expectedError, `${phase} HTTP ${status}`);
+      assert.equal(failures, 1, `${phase} HTTP ${status}`);
+      const expected = phase === 'initial' ? [] : phase === 'next worker' || phase === 'conflict' ?
+        [['cancel', 700, 10000]] : [['cancel', 700, 10000], ['cancel', 701, 10000],
+          ...(phase.startsWith('force') ? [['force', 700, 130000]] : [])];
+      assert.deepEqual(h.calls, expected, `${phase} HTTP ${status}`);
+    }
+  }
+});
+
+test('a throttled common parent is rechecked before cleanup resumes', async () => {
+  for (const phase of ['initial', 'conflict', 'grace', 'force', 'force conflict']) {
+    for (const outcome of ['recover', 'parent changed', 'budget exhausted']) {
+      let elapsed = 0, injected = false;
+      const h = coverageHarness({ tick(_rows, parent, now) {
+        elapsed = now;
+        if (injected && outcome === 'parent changed') parent.status = 'in_progress';
+      } });
+      const actions = h.options.github.rest.actions, parent = actions.getWorkflowRunAttempt;
+      const reads = [];
+      if (phase === 'conflict') actions.cancelWorkflowRun = async ({ run_id }) => {
+        h.calls.push(['cancel', run_id, elapsed]);
+        if (run_id === 700) throw Object.assign(new Error('already cancelling'), { status: 409 });
+      };
+      if (phase === 'force conflict') {
+        const request = h.options.github.request;
+        h.options.github.request = async (...args) => {
+          await request(...args);
+          if (args[1].run_id === 700) {
+            h.rows.get(700).status = 'completed';
+            throw Object.assign(new Error('already completed'), { status: 409 });
+          }
+        };
+      }
+      actions.getWorkflowRunAttempt = async args => {
+        const shouldThrottle = phase === 'initial' ? elapsed >= 10000 :
+          phase === 'conflict' ? h.calls.length > 0 : phase === 'grace' ? elapsed >= 20000 :
+            h.calls.some(([op]) => op === 'force');
+        if (!injected && shouldThrottle) {
+          injected = true;
+          reads.push(elapsed);
+          throw Object.assign(new Error('parent rate limited'), { status: 429,
+            response: { headers: { 'retry-after': outcome === 'budget exhausted' ? '120' : '5' } } });
+        }
+        if (injected) reads.push(elapsed);
+        return parent(args);
+      };
+      if (outcome === 'budget exhausted') await assert.rejects(h.run(), /parent rate limited/);
+      else await h.run();
+      assert.ok(injected, `${phase} ${outcome}`);
+      if (outcome === 'budget exhausted') assert.equal(reads.length, 1, phase);
+      else assert.equal(reads[1] - reads[0], 5000, phase);
+      const before = phase === 'initial' ? [] : phase === 'conflict' ? [['cancel', 700, 10000]] :
+        [['cancel', 700, 10000], ['cancel', 701, 10000],
+          ...(phase.startsWith('force') ? [['force', 700, 130000]] : [])];
+      if (outcome !== 'recover') assert.deepEqual(h.calls, before, `${phase} ${outcome}`);
+      else {
+        assert.deepEqual(h.calls.filter(([op]) => op === 'cancel').map(([, id]) => id), [700, 701], phase);
+        assert.deepEqual(h.calls.filter(([op]) => op === 'force').map(([, id]) => id), [700, 701], phase);
+      }
+    }
+  }
 });
 
 test('failed discovery does not strand a verified child, or report successful cleanup', async () => {

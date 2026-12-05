@@ -164,6 +164,12 @@ class CoverageIdentityPending extends Error {
   }
 }
 
+class CleanupAuthorityError extends Error {
+  constructor(cause) {
+    super('Cannot verify cleanup authority', { cause });
+  }
+}
+
 // workflow_dispatch children do not inherit entrypoint's concurrency group.
 // A separate default-branch controller is needed because the parent collector
 // is itself cancelled when its parent terminates. Bind cleanup to the exact
@@ -339,13 +345,23 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
 async function cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait, recovery, onRunError }) {
   const pending = new Map();
   const readOwned = id => recovery.read(async () => {
-    if (!await stillCurrent()) return null;
+    let current;
+    try {
+      current = await stillCurrent();
+    } catch (error) {
+      // Shared throttling is retried by readRecovery; other authority errors
+      // must not be isolated as failures of an individual worker.
+      if (globalThrottle(error)) throw error;
+      throw new CleanupAuthorityError(error);
+    }
+    if (!current) return null;
     return get(id);
   });
   // Coverage receipts can span attempts. Isolate only per-run operations;
   // errors checking the shared parent must still stop the entire cleanup.
   const forRun = async (id, operation) => {
     try { await operation(); } catch (err) {
+      if (err instanceof CleanupAuthorityError) throw err.cause;
       if (globalThrottle(err)) throw err;
       if (!onRunError) throw err;
       if (retryAfterExceedsRecoveryBudget(err)) {
