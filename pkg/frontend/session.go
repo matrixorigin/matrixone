@@ -768,35 +768,47 @@ func parseNoAutoValueOnZero(val interface{}) (bool, bool) {
 }
 
 type errInfo struct {
-	codes  []uint16
-	msgs   []string
-	maxCnt int
-}
-
-func (e *errInfo) push(code uint16, msg string) {
-	if e.maxCnt > 0 && len(e.codes) > e.maxCnt {
-		e.codes = e.codes[1:]
-		e.msgs = e.msgs[1:]
-	}
-	e.codes = append(e.codes, code)
-	e.msgs = append(e.msgs, msg)
+	records []process.WarningDiagnostic
+	maxCnt  int
+	budget  *process.WarningDiagnosticBudget
+	charge  uint64
+	total   uint64
+	sealed  bool
 }
 
 func (e *errInfo) reset() {
-	e.codes = e.codes[:0]
-	e.msgs = e.msgs[:0]
+	if e.charge != 0 {
+		e.budget.Release(e.charge)
+	}
+	clear(e.records)
+	if cap(e.records) > MoDefaultErrorCount {
+		e.records = nil
+	} else {
+		e.records = e.records[:0]
+	}
+	e.charge = 0
+	e.total = 0
+	e.sealed = false
+	e.budget = nil
 }
 
 func (e *errInfo) snapshot() errInfo {
 	return errInfo{
-		codes:  append([]uint16(nil), e.codes...),
-		msgs:   append([]string(nil), e.msgs...),
-		maxCnt: e.maxCnt,
+		records: append([]process.WarningDiagnostic(nil), e.records...),
+		maxCnt:  e.maxCnt,
+		total:   e.total,
 	}
 }
 
 func (e errInfo) length() int {
-	return len(e.codes)
+	return len(e.records)
+}
+
+func (e *errInfo) warningCount() uint16 {
+	if e.total >= uint64(^uint16(0)) {
+		return ^uint16(0)
+	}
+	return uint16(e.total)
 }
 
 func NewSession(
@@ -822,11 +834,7 @@ func NewSession(
 			respr:          NewMysqlResp(proto),
 			service:        service,
 		},
-		errInfo: &errInfo{
-			codes:  make([]uint16, 0, MoDefaultErrorCount),
-			msgs:   make([]string, 0, MoDefaultErrorCount),
-			maxCnt: MoDefaultErrorCount,
-		},
+		errInfo:   &errInfo{maxCnt: MoDefaultErrorCount},
 		cache:     &privilegeCache{},
 		blockIdx:  0,
 		planCache: newPlanCache(100),
@@ -1023,6 +1031,9 @@ func (ses *Session) Close() {
 	ses.prepareStmts = nil
 	ses.allResultSet = nil
 	ses.tenant = nil
+	if ses.errInfo != nil {
+		ses.errInfo.reset()
+	}
 	ses.errInfo = nil
 	ses.cache = nil
 	ses.debugStr = ""
@@ -1308,10 +1319,116 @@ func (ses *Session) resetDiagnostics() {
 }
 
 func (ses *Session) appendErrorDiagnostic(code uint16, msg string) {
+	limit := ses.warningRetentionLimit()
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	if ses.errInfo != nil {
-		ses.errInfo.push(code, msg)
+	info := ses.errInfo
+	if info == nil {
+		return
+	}
+	info.maxCnt = limit
+	if info.sealed || len(info.records) >= limit {
+		return
+	}
+	if info.budget == nil {
+		info.budget = process.NewWarningDiagnosticBudget(ses.warningBudgetLimitLocked())
+	}
+	msg = process.BoundWarningMessage(msg)
+	charge := process.WarningDiagnosticRecordBytes(msg)
+	if !info.budget.Reserve(charge) {
+		info.sealed = true
+		return
+	}
+	info.charge += charge
+	info.records = append(info.records, process.WarningDiagnostic{Level: "Error", Code: code, Message: msg})
+}
+
+func (ses *Session) warningRetentionLimit() int {
+	value, err := ses.GetSessionSysVar("max_error_count")
+	if err == nil {
+		switch limit := value.(type) {
+		case int64:
+			if limit >= 0 && limit <= int64(^uint16(0)) {
+				return int(limit)
+			}
+		case uint64:
+			if limit <= uint64(^uint16(0)) {
+				return int(limit)
+			}
+		}
+	}
+	return 1024
+}
+
+func (ses *Session) warningBudgetLimitLocked() uint64 {
+	budgetLimit := uint64(process.WarningDiagnosticMaxBytes)
+	if ses.proc != nil && ses.proc.Base != nil && ses.proc.Base.Lim.Size > 0 && uint64(ses.proc.Base.Lim.Size) < budgetLimit {
+		budgetLimit = uint64(ses.proc.Base.Lim.Size)
+	}
+	return budgetLimit
+}
+
+// NewWarningDiagnosticBatch starts an attempt-owned diagnostic buffer only
+// when a statement actually produces a condition.
+func (ses *Session) NewWarningDiagnosticBatch() *process.WarningDiagnosticBatch {
+	limit := ses.warningRetentionLimit()
+	notes := true
+	if value, err := ses.GetSessionSysVar("sql_notes"); err == nil {
+		notes = InitSystemVariableBoolType("sql_notes").IsTrue(value)
+	}
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil {
+		return nil
+	}
+	ses.errInfo.maxCnt = limit
+	if ses.errInfo.budget == nil {
+		ses.errInfo.budget = process.NewWarningDiagnosticBudget(ses.warningBudgetLimitLocked())
+	}
+	return process.NewWarningDiagnosticBatch(limit, notes, ses.errInfo.budget)
+}
+
+// PublishWarningDiagnosticBatch transfers the final attempt's retained
+// conditions and their budget charge into the current statement area.
+func (ses *Session) PublishWarningDiagnosticBatch(batch *process.WarningDiagnosticBatch) {
+	if batch == nil {
+		return
+	}
+	total, records, budget, charge, sealed := batch.Take()
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo == nil || ses.errInfo.budget != budget {
+		if charge != 0 {
+			budget.Release(charge)
+		}
+		return
+	}
+	info := ses.errInfo
+	previouslySealed := info.sealed
+	info.sealed = info.sealed || sealed
+	if ^uint64(0)-info.total < total {
+		info.total = ^uint64(0)
+	} else {
+		info.total += total
+	}
+	for _, record := range records {
+		recordCharge := process.WarningDiagnosticRecordBytes(record.Message)
+		if !previouslySealed && len(info.records) < info.maxCnt {
+			info.records = append(info.records, record)
+			info.charge += recordCharge
+		} else {
+			budget.Release(recordCharge)
+		}
+	}
+}
+
+// A CALL returns at most the number of conditions retained for its final
+// statement; direct statements still report their full condition count.
+func (ses *Session) capProcedureWarningCount() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo != nil && ses.errInfo.total > uint64(ses.errInfo.maxCnt) {
+		ses.errInfo.total = uint64(ses.errInfo.maxCnt)
 	}
 }
 
@@ -2060,12 +2177,19 @@ func (ses *Session) getCNLabels() map[string]string {
 func (ses *Session) SetNewResponse(category int, affectedRows uint64, cmd int, d interface{}, isLastStmt bool) *Response {
 	// If the stmt has next stmt, should add SERVER_MORE_RESULTS_EXISTS to the server status.
 	var resp *Response
-	serverStatus := ses.GetTxnHandler().GetServerStatus()
+	var warnings uint16
+	ses.mu.Lock()
+	txnHandler := ses.txnHandler
+	if category == OkResponse && ses.errInfo != nil {
+		warnings = ses.errInfo.warningCount()
+	}
+	ses.mu.Unlock()
+	serverStatus := txnHandler.GetServerStatus()
 	if !isLastStmt {
-		resp = NewResponse(category, affectedRows, 0, 0,
+		resp = NewResponse(category, affectedRows, 0, warnings,
 			serverStatus|SERVER_MORE_RESULTS_EXISTS, cmd, d)
 	} else {
-		resp = NewResponse(category, affectedRows, 0, 0, serverStatus, cmd, d)
+		resp = NewResponse(category, affectedRows, 0, warnings, serverStatus, cmd, d)
 	}
 	return resp
 }

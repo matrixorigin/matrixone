@@ -104,8 +104,8 @@ func TestDoComQueryParseErrorReplacesPreviousDiagnostics(t *testing.T) {
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, []uint16{1064}, info.codes)
-	require.NotContains(t, info.msgs, "stale diagnostic marker")
+	require.Equal(t, uint16(1064), info.records[0].Code)
+	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
 func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
@@ -126,8 +126,8 @@ func TestDoComQueryPrepareMultiReplacesPreviousDiagnostics(t *testing.T) {
 
 	info := ses.diagnosticsSnapshot()
 	require.Equal(t, 1, info.length())
-	require.Equal(t, []uint16{1235}, info.codes)
-	require.NotContains(t, info.msgs, "stale diagnostic marker")
+	require.Equal(t, uint16(1235), info.records[0].Code)
+	require.NotContains(t, info.records[0].Message, "stale diagnostic marker")
 }
 
 func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
@@ -163,8 +163,55 @@ func TestResetDiagnosticsForStatementLifecycle(t *testing.T) {
 	ses.ReplaceDerivedStmt(false)
 
 	snapshot := ses.diagnosticsSnapshot()
-	snapshot.codes[0] = 2000
-	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().codes[0])
+	snapshot.records[0].Code = 2000
+	require.Equal(t, uint16(1001), ses.diagnosticsSnapshot().records[0].Code)
+}
+
+func TestDiagnosticBudgetRetainsAnOrderedPrefix(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(2*process.WarningDiagnosticRecordOverhead + 1)
+	ses := &Session{errInfo: &errInfo{maxCnt: 1024, budget: budget}}
+	ses.txnHandler = &TxnHandler{}
+	batch := process.NewWarningDiagnosticBatch(1024, true, budget)
+	batch.AddNote(1291, func() string { return "a" })
+	batch.AddNote(1291, func() string { return "ab" })
+	ses.PublishWarningDiagnosticBatch(batch)
+	// This error would fit, but keeping it after a rejected earlier condition
+	// would no longer be a prefix of the statement's diagnostics.
+	ses.appendErrorDiagnostic(1062, "")
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "a"}}, ses.diagnosticsSnapshot().records)
+	require.EqualValues(t, 2, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.errInfo.total = 1 << 16
+	require.Equal(t, uint16(math.MaxUint16), ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	require.Zero(t, ses.SetNewResponse(ErrorResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.resetDiagnostics()
+	require.Zero(t, budget.Used())
+	require.Zero(t, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+}
+
+func TestProcedureDiagnosticCountAndStaleAttempt(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(1024)
+	ses := &Session{errInfo: &errInfo{maxCnt: 1, budget: budget}}
+	ses.txnHandler = &TxnHandler{}
+	batch := process.NewWarningDiagnosticBatch(1, true, budget)
+	for i := 0; i < 3; i++ {
+		batch.AddNote(1291, func() string { return "duplicate" })
+	}
+	ses.PublishWarningDiagnosticBatch(batch)
+	require.EqualValues(t, 3, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.capProcedureWarningCount()
+	require.EqualValues(t, 1, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
+	ses.resetDiagnostics()
+	require.Zero(t, budget.Used())
+
+	oldBudget := process.NewWarningDiagnosticBudget(1024)
+	ses.errInfo.budget = oldBudget
+	stale := process.NewWarningDiagnosticBatch(1, true, oldBudget)
+	stale.AddNote(1291, func() string { return "old attempt" })
+	ses.resetDiagnostics()
+	ses.PublishWarningDiagnosticBatch(stale)
+	require.Zero(t, oldBudget.Used())
+	require.Empty(t, ses.diagnosticsSnapshot().records)
+	require.Zero(t, ses.SetNewResponse(OkResponse, 0, int(COM_QUERY), nil, true).warnings)
 }
 
 func TestRecordStatementResetsDivByZeroErrorMode(t *testing.T) {
@@ -1588,7 +1635,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 				`prepare test_stmt from 'select 1'`)
 			require.NoError(t, err)
 			execCtx.sqlOfStmt = outerSQL
-			rewritten, stmt, remap, err := prepareStringStatement(execCtx, ses, tt.sql)
+			rewritten, stmt, remap, err := prepareStringStatement(execCtx, ses, tt.sql, sessionSQLModeForParser(ses))
 			require.NoError(t, err)
 			require.NotNil(t, stmt)
 			defer stmt.Free()
@@ -1607,7 +1654,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 	t.Run("inner inline works without outer policy", func(t *testing.T) {
 		execCtx.sqlOfStmt = `prepare inline_only from 'select 1'`
 		_, stmt, remap, err := prepareStringStatement(execCtx, ses,
-			`/*+ {"remapdb":{"src":"inline_only_db"}} */ select * from src.t`)
+			`/*+ {"remapdb":{"src":"inline_only_db"}} */ select * from src.t`, sessionSQLModeForParser(ses))
 		require.NoError(t, err)
 		defer stmt.Free()
 		require.Equal(t, "inline_only_db", remap["src"])
@@ -1622,7 +1669,7 @@ func TestPrepareStringStatementAppliesRemapPolicy(t *testing.T) {
 			`{"remapdb":{"src":"new_db"}}`))
 		execCtx.sqlOfStmt = outerSQL
 
-		_, stmt, remap, err := prepareStringStatement(execCtx, ses, "select * from src.t")
+		_, stmt, remap, err := prepareStringStatement(execCtx, ses, "select * from src.t", sessionSQLModeForParser(ses))
 		require.NoError(t, err)
 		defer stmt.Free()
 		require.Equal(t, "session_db", remap["src"])
@@ -1648,7 +1695,7 @@ func TestPrepareStringStatementCombinesSQLModeAndRemapPolicy(t *testing.T) {
 	execCtx.sqlOfStmt = outerSQL
 
 	_, stmt, remap, err := prepareStringStatement(execCtx, ses,
-		`select "c" from src.t`)
+		`select "c" from src.t`, sessionSQLModeForParser(ses))
 	require.NoError(t, err)
 	require.NotNil(t, stmt)
 	defer stmt.Free()
@@ -3200,6 +3247,13 @@ func (c *preparedViewCompilerContext) DatabaseExists(string, *plan.Snapshot) boo
 	return false
 }
 
+func (c *preparedViewCompilerContext) GetRootSQLMode() (string, bool) {
+	if provider, ok := c.CompilerContext.(interface{ GetRootSQLMode() (string, bool) }); ok {
+		return provider.GetRootSQLMode()
+	}
+	return "", false
+}
+
 func requirePreparedViewRootSQL(t *testing.T, prepared *PrepareStmt, wantRootSQL string) {
 	t.Helper()
 	preparePlan := prepared.PreparePlan.GetDcl().GetPrepare().GetPlan()
@@ -3209,6 +3263,8 @@ func requirePreparedViewRootSQL(t *testing.T, prepared *PrepareStmt, wantRootSQL
 
 	var viewData plan.ViewData
 	require.NoError(t, json.Unmarshal([]byte(tableDef.GetViewSql().GetView()), &viewData))
+	require.NotNil(t, viewData.SQLMode)
+	require.Equal(t, prepared.schedulingSQLMode, *viewData.SQLMode)
 	wantViewSQL := strings.TrimSpace(wantRootSQL)
 	if hintEnd := strings.Index(wantViewSQL, "*/"); strings.HasPrefix(wantViewSQL, "/*+") && hintEnd >= 0 {
 		wantViewSQL = strings.TrimSpace(wantViewSQL[hintEnd+2:])

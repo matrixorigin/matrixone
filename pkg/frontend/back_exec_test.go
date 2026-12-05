@@ -36,6 +36,38 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
+func TestBackSessionProcedureScope(t *testing.T) {
+	back := &backSession{}
+	mode, err := back.GetSessionSysVar("sql_mode")
+	require.NoError(t, err)
+	require.Equal(t, "", mode)
+	require.Nil(t, back.NewWarningDiagnosticBatch())
+
+	ses := &Session{errInfo: &errInfo{maxCnt: 1024}}
+	back.procedure = &procedureExecutionScope{sqlMode: "STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO", diagnostics: ses}
+	mode, err = back.GetSessionSysVar("sql_mode")
+	require.NoError(t, err)
+	require.Equal(t, "STRICT_TRANS_TABLES,NO_AUTO_VALUE_ON_ZERO", mode)
+	noAuto, known := back.GetSqlModeNoAutoValueOnZero()
+	require.True(t, known)
+	require.True(t, noAuto)
+	batch := back.NewWarningDiagnosticBatch()
+	require.NotNil(t, batch)
+	batch.AddNote(1291, func() string { return "duplicate" })
+	back.PublishWarningDiagnosticBatch(batch)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Note", Code: 1291, Message: "duplicate"}}, ses.diagnosticsSnapshot().records)
+	ses.resetDiagnostics()
+
+	// Internal background executors do not publish into the user session.
+	budget := process.NewWarningDiagnosticBudget(1024)
+	orphan := process.NewWarningDiagnosticBatch(1, true, budget)
+	orphan.AddNote(1291, func() string { return "internal" })
+	back.procedure = nil
+	back.PublishWarningDiagnosticBatch(orphan)
+	require.Zero(t, budget.Used())
+	require.Empty(t, ses.diagnosticsSnapshot().records)
+}
+
 type frontendBackSchedulingTestEngine struct {
 	engine.Engine
 	candidates      engine.QueryCandidates

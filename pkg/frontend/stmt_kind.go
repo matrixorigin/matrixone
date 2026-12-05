@@ -346,7 +346,7 @@ func preparedSQLCanBeExecutedInUncommittedTransaction(
 	if err != nil {
 		v = int64(1)
 	}
-	preStmt, err := mysql.ParseOneWithSQLMode(ctx, sql, v.(int64), sessionSQLModeForParser(parserSes))
+	preStmt, err := mysql.ParseOneWithSQLMode(ctx, sql, v.(int64), effectivePreparedSQLMode(parserSes, ses))
 	if err != nil {
 		return false, err
 	}

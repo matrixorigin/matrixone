@@ -128,6 +128,9 @@ func installBackExecStatsInfo(
 }
 
 func (back *backExec) Exec(ctx context.Context, sql string) (retErr error) {
+	if back.backSes.procedure != nil {
+		return back.exec(ctx, sql, back.backSes.procedure.sqlMode, true, nil)
+	}
 	return back.exec(ctx, sql, "", false, nil)
 }
 
@@ -607,7 +610,7 @@ func doComQueryInBack(
 
 func refreshBackgroundStatementScopedSessionInfo(backSes *backSession, input *UserInput, proc *process.Process) {
 	nativeMode := backSes.currentMatrixOneNativeMode()
-	if input != nil && input.useParserSQLMode {
+	if input != nil && input.useParserSQLMode && backSes.procedure == nil {
 		nativeMode = mysql.HasMatrixOneNativeSQLMode(input.parserSQLMode)
 	}
 	backSes.effectiveMatrixOneNativeMode = nativeMode
@@ -1077,6 +1080,8 @@ type backSession struct {
 	feSessionImpl
 	parentBackSession *backSession
 	protectedPolicy   *derivedProtectedPolicy
+	// Internal background work does not share a client's procedure scope.
+	procedure *procedureExecutionScope
 	// routingIntent is the immutable statement-owned scheduling snapshot. A
 	// back session has no process of its own, so it must keep the snapshot here
 	// until doComQueryInBack seeds the child process. In particular, this keeps
@@ -1153,6 +1158,9 @@ func (backSes *backSession) initFeSes(
 }
 
 func (backSes *backSession) currentMatrixOneNativeMode() bool {
+	if backSes.procedure != nil {
+		return mysql.HasMatrixOneNativeSQLMode(backSes.procedure.sqlMode)
+	}
 	if backSes.parentBackSession != nil {
 		parent := backSes.parentBackSession
 		if parent.hasEffectiveMatrixOneNativeMode {
@@ -1458,6 +1466,9 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 		}
 		return int64(1), nil
 	case "sql_mode":
+		if backSes.procedure != nil {
+			return backSes.procedure.sqlMode, nil
+		}
 		return "", nil
 	case queryMaxWorkers, queryPoolStrict, "optimizer_hints":
 		return getUpstreamSysVar()
@@ -1465,6 +1476,21 @@ func (backSes *backSession) GetSessionSysVar(name string) (interface{}, error) {
 		return getUpstreamSysVar()
 	}
 	return nil, nil
+}
+
+func (backSes *backSession) NewWarningDiagnosticBatch() *process.WarningDiagnosticBatch {
+	if backSes.procedure == nil {
+		return nil
+	}
+	return backSes.procedure.diagnostics.NewWarningDiagnosticBatch()
+}
+
+func (backSes *backSession) PublishWarningDiagnosticBatch(batch *process.WarningDiagnosticBatch) {
+	if backSes.procedure == nil {
+		batch.Discard()
+		return
+	}
+	backSes.procedure.diagnostics.PublishWarningDiagnosticBatch(batch)
 }
 
 func (backSes *backSession) GetBackgroundExec(ctx context.Context, opts ...*BackgroundExecOption) BackgroundExec {
@@ -1715,6 +1741,9 @@ func (backSes *backSession) RemoveTempTable(dbName, alias string) {
 }
 
 func (backSes *backSession) GetSqlModeNoAutoValueOnZero() (bool, bool) {
+	if backSes != nil && backSes.procedure != nil {
+		return parseNoAutoValueOnZero(backSes.procedure.sqlMode)
+	}
 	if backSes == nil || backSes.upstream == nil {
 		return false, false
 	}
