@@ -101,9 +101,12 @@ NUL.
   CHAR / VARCHAR are bytewise and case-sensitive today; VARCHAR keeps
   trailing spaces and CHAR ignores them. RuneX comparison and hashing are
   bytewise on the slots, so they match.
-- MIN / MAX follow the column collation today (general_ci folds case,
-  utf8mb4_bin pads). A RuneX MIN / MAX uses the same comparator as the
-  VARCHAR one, on the UTF-8 text, for any non-bytewise collation.
+- MIN / MAX, ORDER BY (sort, top-n, merge) and ORDER BY peers (window
+  ranks) follow the column collation today (general_ci folds case and pads,
+  utf8mb4_bin pads). A RuneX uses the same comparator as the VARCHAR, on the
+  UTF-8 text, for its SQL order (type-ops `sqlCompare`, non-identity); its
+  identity order (grouping, hashing, storage sort, runtime-filter encoding)
+  stays bytewise.
 - Columns with a Unicode collation (`IsUnicodeCollation`) and binary-charset
   columns keep `T_char` / `T_varchar`.
 

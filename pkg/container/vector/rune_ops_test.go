@@ -32,7 +32,11 @@ var runeTestStrings = []string{"b", "", "a", "中", "a ", "ab", "\U0010ffff", "a
 // with a NULL after every third row; it returns the strings, with "" for NULL
 // rows, and the NULL rows.
 func runeVector(t *testing.T, x int32, mp *mpool.MPool) (*Vector, []string, []bool) {
-	typ, ok := types.NewRuneType(x, true, types.CharsetUTF8)
+	return runeVectorOf(t, x, types.CharsetLegacy, mp)
+}
+
+func runeVectorOf(t *testing.T, x int32, charset uint8, mp *mpool.MPool) (*Vector, []string, []bool) {
+	typ, ok := types.NewRuneType(x, true, charset)
 	require.True(t, ok)
 	appendText, err := TextAppender(typ, types.TextParseOptions{Loc: time.UTC})
 	require.NoError(t, err)
@@ -158,6 +162,44 @@ func TestRuneTypeOps(t *testing.T) {
 		for _, v := range []*Vector{vec, dup, back, union, con, sorted} {
 			v.Free(mp)
 		}
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
+// TestRuneCollatedSQLOrder: the SQL order of a RuneX of a case-insensitive
+// collation is the order of the VARCHAR it stands for; its identity
+// comparison stays bytewise.
+func TestRuneCollatedSQLOrder(t *testing.T) {
+	mp := mpool.MustNewZero()
+	extra := []string{"A", "B", "a ", "\t"}
+	for x := int32(1); x <= types.MaxRuneLen; x++ {
+		vec, strs, isNull := runeVectorOf(t, x, types.CharsetUTF8, mp)
+		typ := *vec.GetType()
+		appendText, err := TextAppender(typ, types.TextParseOptions{Loc: time.UTC})
+		require.NoError(t, err)
+		for _, s := range extra {
+			if len([]rune(s)) <= int(x) {
+				require.NoError(t, appendText(vec, s, mp))
+				strs = append(strs, s)
+				isNull = append(isNull, false)
+			}
+		}
+		order := types.StringOrderCompare(typ.RuneStringType())
+		compare, err := NewSQLCompare(typ, false, false)
+		require.NoError(t, err)
+		identity, err := NewSQLIdentityCompare(typ, false, false)
+		require.NoError(t, err)
+		col := NewSQLColumn(vec)
+		for i := range strs {
+			for j := range strs {
+				if isNull[i] || isNull[j] {
+					continue
+				}
+				require.Equal(t, order([]byte(strs[i]), []byte(strs[j])), compare(col, int64(i), col, int64(j)), "%q vs %q", strs[i], strs[j])
+				require.Equal(t, bytes.Compare([]byte(strs[i]), []byte(strs[j])), identity(col, int64(i), col, int64(j)), "%q vs %q", strs[i], strs[j])
+			}
+		}
+		vec.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB())
 }

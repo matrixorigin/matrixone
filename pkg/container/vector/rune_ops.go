@@ -59,3 +59,28 @@ func minMaxCompared[T types.FixedSizeT](v *Vector, compare func(a, b T) int) (mi
 	}
 	return types.EncodeFixed(minVal), types.EncodeFixed(maxVal)
 }
+
+// runeOps are the type ops of a RuneX type: values order as their UTF-8
+// bytes, except that the SQL order (not identity) of a case-insensitive or
+// Unicode collation is that collation's order of the text, as for the CHAR /
+// VARCHAR the RuneX stands for.
+func runeOps[R types.RuneT]() typeOps {
+	ops := comparedOps(types.RuneAscCompare[R], types.RuneDescCompare[R])
+	bytewise := ops.sqlCompare
+	ops.sqlCompare = func(o sqlOrder) SQLCompare {
+		if o.identity || !(types.IsCaseInsensitiveCollation(o.typ.Charset) || types.IsUnicodeCollation(o.typ.Charset)) {
+			return bytewise(o)
+		}
+		compare := types.StringOrderCompare(o.typ.RuneStringType())
+		return fixedSQLCompare(o,
+			func(x, y R) int { return runeTextCompare(compare, x, y) },
+			func(x, y R) int { return runeTextCompare(compare, y, x) })
+	}
+	return ops
+}
+
+// runeTextCompare compares the UTF-8 text of two RuneX values by compare.
+func runeTextCompare[R types.RuneT](compare func(x, y []byte) int, a, b R) int {
+	var x, y [4 * types.MaxRuneLen]byte
+	return compare(types.RuneToBytes(x[:0], a), types.RuneToBytes(y[:0], b))
+}
