@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -59,6 +60,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -622,17 +624,29 @@ func Test_handleCreateCdc(t *testing.T) {
 		reqCtx: context.Background(),
 	}
 
-	db, mock, err := sqlmock.New()
-	assert.NoError(t, err)
-
-	mock.ExpectQuery("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0").
-		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
-	sql4 := "INSERT INTO mo_catalog.mo_cdc_task .*"
-	mock.ExpectExec(sql4).WillReturnResult(sqlmock.NewResult(1, 1))
-
-	pu := config.ParameterUnit{}
+	const kek = "0123456789abcdef"
+	encryptedKey, err := cdc.AesCFBEncodeWithKey([]byte("abcdef0123456789"), []byte(kek))
+	require.NoError(t, err)
+	key := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
+	key.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendStringRows(key, 0, []string{encryptedKey}))
+	var statements []string
+	pu := config.ParameterUnit{SV: &config.FrontendParameters{KeyEncryptionKey: kek}}
 	pu.TaskService = &testTaskService{
-		db: db,
+		createTxn: executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			statements = append(statements, sql)
+			switch len(statements) {
+			case 1:
+				require.Contains(t, sql, "target_identity FROM mo_catalog.mo_cdc_watermark")
+				return executor.Result{}, nil
+			case 2:
+				require.Equal(t, cdc.CDCSQLBuilder.GetDataKeySQL(0, cdc.InitKeyId), sql)
+				return key.GetResult(), nil
+			default:
+				require.Contains(t, sql, "INSERT INTO mo_catalog.mo_cdc_task")
+				return executor.Result{AffectedRows: 1}, nil
+			}
+		}, nil),
 	}
 	setPu("", &pu)
 
@@ -664,13 +678,6 @@ func Test_handleCreateCdc(t *testing.T) {
 	}
 
 	ses.GetTxnCompileCtx().execCtx.stmt = create
-
-	cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-	defer func() { cdc.AesKey = "" }()
-	stub := gostub.Stub(&initAesKeyBySqlExecutor, func(context.Context, taskservice.SqlExecutor, uint32, string) (err error) {
-		return nil
-	})
-	defer stub.Reset()
 
 	stubCheckPitr := gostub.Stub(&CDCCheckPitrGranularity, func(ctx context.Context, bh BackgroundExec, accName string, pts *cdc.PatternTuples, minLength ...int64) error {
 		return nil
@@ -713,6 +720,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		})
 	}
 
+	require.Len(t, statements, 3)
 }
 
 func Test_doCreateCdc_invalidStartTs(t *testing.T) {
@@ -880,6 +888,7 @@ type testTaskData struct {
 var _ taskservice.TaskService = new(testTaskService)
 
 type testTaskService struct {
+	createTxn             executor.TxnExecutor
 	data                  []testTaskData
 	db                    *sql.DB
 	dTask                 []task.DaemonTask
@@ -963,12 +972,12 @@ func (ts *testTaskService) TruncateCompletedTasks(ctx context.Context) error {
 func (ts *testTaskService) AddCDCTask(ctx context.Context,
 	metadata task.TaskMetadata,
 	details *task.Details,
-	callback func(context.Context, taskservice.SqlExecutor) (int, error)) (int, error) {
+	callback taskservice.CDCTaskWriter) (int, error) {
 	ts.data = append(ts.data, testTaskData{
 		metadata: metadata,
 		details:  details,
 	})
-	return callback(ctx, ts.db)
+	return callback(ctx, ts.createTxn)
 }
 
 func (ts *testTaskService) UpdateCDCTask(
@@ -4529,11 +4538,22 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		ctx context.Context
 	}
 
-	cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-	defer func() { cdc.AesKey = "" }()
+	t.Cleanup(gostub.Stub(&cdc.AesKey, strings.Repeat("s", 32)).Reset)
+	dataKey := strings.Repeat("d", 32)
+	keyEncryptionKey := strings.Repeat("k", 32)
+	t.Cleanup(gostub.Stub(&getGlobalPuWrapper, func(string) *config.ParameterUnit {
+		return &config.ParameterUnit{SV: &config.FrontendParameters{KeyEncryptionKey: keyEncryptionKey}}
+	}).Reset)
+	wrappedKey, err := cdc.AesCFBEncodeWithKey([]byte(dataKey), []byte(keyEncryptionKey))
+	require.NoError(t, err)
+	keySQL := cdc.CDCSQLBuilder.GetDataKeySQL(uint64(catalog.System_Account), cdc.InitKeyId)
 
 	db, mock, err := sqlmock.New()
 	assert.NoError(t, err)
+	expectDataKey := func() {
+		mock.ExpectQuery(regexp.QuoteMeta(keySQL)).
+			WillReturnRows(sqlmock.NewRows([]string{"encrypted_key"}).AddRow(wrappedKey))
+	}
 
 	targetGuardErr := error(&gomysql.MySQLError{Number: moerr.ER_SP_DOES_NOT_EXIST})
 	var targetMocks []sqlmock.Sqlmock
@@ -4563,7 +4583,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		Port: 3306,
 	})
 	assert.NoError(t, err)
-	pwd, err := cdc.AesCFBEncode([]byte("111"))
+	pwd, err := cdc.AesCFBEncodeWithKey([]byte("111"), []byte(dataKey))
 	assert.NoError(t, err)
 	tables, err := cdc.JsonEncode(cdc.PatternTuples{ //tables
 		Pts: []*cdc.PatternTuple{
@@ -4612,6 +4632,9 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	)
 
 	genIdx := func(s string) int {
+		if s == keySQL {
+			return mSqlIdx5
+		}
 		mSqlx, err := regexp.MatchString(sqlx, s)
 		assert.NoError(t, err)
 
@@ -4625,6 +4648,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 		db:     db,
 		genIdx: genIdx,
 	}
+	expectDataKey()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")).
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 
@@ -4676,6 +4700,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 			err := executor.retrieveCdcTask(tt.args.ctx)
 			assert.NoError(t, err, fmt.Sprintf("retrieveCdcTask(%v)", tt.args.ctx))
 			require.Equal(t, cdc.CDCSinkType_MySQL, executor.sinkUri.SinkTyp)
+			require.Equal(t, "111", executor.sinkUri.Password)
 		})
 	}
 
@@ -4692,6 +4717,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 			cdc.CDCTaskExtraOptions_InitialSnapshotProtocol, cdc.CDCInitialSnapshotProtocolStableEpoch,
 			cdc.CDCTaskExtraOptions_GenerationProtocol, cdc.CDCGenerationAwareProtocolV2),
 	))
+	expectDataKey()
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT pending_source_table_id, target_identity FROM mo_catalog.mo_cdc_watermark LIMIT 0")).
 		WillReturnRows(sqlmock.NewRows([]string{"pending_source_table_id", "target_identity"}))
 	matrixOneTarget := &CDCTaskExecutor{ie: tie, spec: &task.CreateCdcDetails{
@@ -4699,6 +4725,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	}}
 	require.NoError(t, matrixOneTarget.retrieveCdcTask(context.Background()))
 	require.Equal(t, cdc.CDCSinkType_MO, matrixOneTarget.sinkUri.SinkTyp)
+	require.Equal(t, "111", matrixOneTarget.sinkUri.Password)
 	require.Len(t, targetMocks, 2)
 	for _, targetMock := range targetMocks {
 		require.NoError(t, targetMock.ExpectationsWereMet())
@@ -4715,6 +4742,7 @@ func TestCdcTask_retrieveCdcTask(t *testing.T) {
 	legacy := &CDCTaskExecutor{ie: tie, spec: &task.CreateCdcDetails{
 		TaskId: "taskID_legacy", Accounts: []*task.Account{{Id: 0, Name: "sys"}},
 	}}
+	expectDataKey()
 	require.ErrorContains(t, legacy.retrieveCdcTask(context.Background()), "no durable target identity")
 }
 
@@ -4843,91 +4871,6 @@ func TestCDCControlConcurrentTaskServicePublication(t *testing.T) {
 	defer func() { <-done }()
 	for i := 0; i < 100; i++ {
 		require.NoError(t, doUpdateCDCTask(context.Background(), task.TaskStatus_PauseRequested, 1, "task", false, service))
-	}
-}
-
-func Test_initAesKey(t *testing.T) {
-	{
-		cdc.AesKey = "test-aes-key-not-use-it-in-cloud"
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.NoError(t, err)
-
-		cdc.AesKey = ""
-	}
-
-	{
-		e := moerr.NewInternalErrorNoCtx("error")
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(context.Context, *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 0, e
-			},
-		)
-		defer queryTableStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.Equal(t, e, err)
-	}
-
-	{
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(ctx context.Context, rows *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 0, nil
-			})
-		defer queryTableStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.Error(t, err)
-	}
-
-	{
-		queryTableStub := gostub.Stub(
-			&ForeachQueriedRow,
-			func(
-				context.Context,
-				taskservice.SqlExecutor,
-				string,
-				func(ctx context.Context, rows *sql.Rows) (bool, error),
-			) (int64, error) {
-				return 1, nil
-			})
-		defer queryTableStub.Reset()
-
-		decryptStub := gostub.Stub(
-			&cdc.AesCFBDecodeWithKey,
-			func(context.Context, string, []byte) (string, error) {
-				return "aesKey", nil
-			},
-		)
-		defer decryptStub.Reset()
-
-		getGlobalPuStub := gostub.Stub(
-			&getGlobalPuWrapper,
-			func(string) *config.ParameterUnit {
-				return &config.ParameterUnit{
-					SV: &config.FrontendParameters{
-						KeyEncryptionKey: "kek",
-					},
-				}
-			},
-		)
-		defer getGlobalPuStub.Reset()
-
-		err := initAesKeyBySqlExecutor(context.Background(), nil, 0, "")
-		assert.NoError(t, err)
-		assert.Equal(t, "aesKey", cdc.AesKey)
-		cdc.AesKey = ""
 	}
 }
 
@@ -5073,7 +5016,7 @@ func (r *mockIeResult) GetString(ctx context.Context, u uint64, u2 uint64) (stri
 	return "", nil
 }
 
-func TestTaskExecutor_initAesKeyByInternalExecutor(t *testing.T) {
+func TestTaskExecutor_loadTaskDataKey(t *testing.T) {
 	mie := &mockIe{}
 	taskExecutor := &CDCTaskExecutor{
 		ie: mie,
@@ -5093,17 +5036,17 @@ func TestTaskExecutor_initAesKeyByInternalExecutor(t *testing.T) {
 	})
 	defer getGlobalPuStub.Reset()
 
-	err := taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	key, err := taskExecutor.loadTaskDataKey(context.Background())
 	assert.NoError(t, err)
-	cdc.AesKey = ""
+	assert.Equal(t, "aesKey", key)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 
-	err = taskExecutor.initAesKeyByInternalExecutor(context.Background(), 0)
+	_, err = taskExecutor.loadTaskDataKey(context.Background())
 	assert.Error(t, err)
 }
 
