@@ -213,6 +213,11 @@ type dependentNativeSource struct {
 	closeErr error
 }
 
+var _ dependent.NativeSource = (*dependentNativeSource)(nil)
+
+// NativeOperator returns the operator Read runs.
+func (s *dependentNativeSource) NativeOperator() vm.Operator { return s.op }
+
 func (s *dependentNativeSource) Read(ctx context.Context) (*batch.Batch, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
