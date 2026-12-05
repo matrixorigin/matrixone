@@ -148,7 +148,7 @@ func (op *operator) Close() error {
 		op.reset.stopper.Stop()
 		op.reset.stopper = nil
 	}
-	if op.reset.fs != nil {
+	if (err == nil || !op.testing) && op.reset.fs != nil {
 		op.reset.fs.Close(context.Background())
 		op.reset.fs = nil
 	}
@@ -182,6 +182,8 @@ func (op *operator) Start() error {
 		context.Background(),
 		op.serviceType,
 		op.sid,
+		op.testing,
+		op.index,
 	)
 	if err != nil {
 		return err

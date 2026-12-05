@@ -16,7 +16,9 @@ package fileservice
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"iter"
 
@@ -85,7 +87,96 @@ func TestTmpFileServiceGCHandlesNilEntry(t *testing.T) {
 
 	require.NotPanics(t, func() {
 		fs.gc(context.Background())
+		fs.init()
 	})
+}
+
+func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
+	ctx := context.Background()
+	tmpServiceMu.Lock()
+	previous := tmpService
+	tmpServiceMu.Unlock()
+	if previous != nil {
+		previous.Close(ctx)
+	}
+	root := t.TempDir()
+	fs, err := NewTmpFileService("TMP", root, time.Millisecond)
+	require.NoError(t, err)
+	instances := make(chan *TmpFileService, 8)
+	errs := make(chan error, 8)
+	for i := 0; i < cap(instances); i++ {
+		go func() {
+			instance, err := NewTmpFileService("TMP", root, time.Millisecond)
+			instances <- instance
+			errs <- err
+		}()
+	}
+	for i := 0; i < cap(instances); i++ {
+		require.NoError(t, <-errs)
+		require.Same(t, fs, <-instances)
+	}
+
+	entered := make(chan struct{})
+	proceed := make(chan struct{})
+	result := make(chan error, 1)
+	var enteredOnce, proceedOnce sync.Once
+	t.Cleanup(func() {
+		proceedOnce.Do(func() { close(proceed) })
+		fs.Close(ctx)
+	})
+	app, err := fs.GetOrCreateApp(&AppConfig{
+		Name: "constructor-during-gc",
+		GCFn: func(string, FileService) (bool, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-proceed
+			_, err := NewTmpFileService("TMP", root, time.Millisecond)
+			select {
+			case result <- err:
+			default:
+			}
+			return false, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, app.Write(ctx, IOVector{
+		FilePath: "probe", Entries: []IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
+	}))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("temporary file GC did not start")
+	}
+	done := make(chan struct{})
+	go func() {
+		fs.Close(ctx)
+		close(done)
+	}()
+	require.Eventually(t, fs.closed.Load, 5*time.Second, time.Millisecond)
+	proceedOnce.Do(func() { close(proceed) })
+	select {
+	case err := <-result:
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("constructor waited for the GC callback that called it")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("temporary file service did not close")
+	}
+
+	next, err := NewTmpFileService("TMP", root, time.Hour)
+	require.NoError(t, err)
+	require.NotSame(t, fs, next)
+	var callers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			next.Close(ctx)
+		}()
+	}
+	callers.Wait()
 }
 
 func TestTmpFileServiceGCHandlesErrorWithEntry(t *testing.T) {

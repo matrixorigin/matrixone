@@ -27,9 +27,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,14 +40,12 @@ type showAccountStorage struct {
 	snapshot  float64
 }
 
-// A failed cluster close retains ownership until the next test invocation can
-// retry it. In particular, it must not replace the process-global TMP service.
+// A failed cluster close retains ownership until the next test invocation can retry it.
 var pendingStorageFixture *storageFixture
 
 type storageFixture struct {
 	root    string
 	cluster embed.Cluster
-	tmpFS   *fileservice.TmpFileService
 }
 
 func (f *storageFixture) close() error {
@@ -58,10 +54,6 @@ func (f *storageFixture) close() error {
 			return err
 		}
 		f.cluster = nil
-	}
-	if f.tmpFS != nil {
-		f.tmpFS.Close(context.Background())
-		f.tmpFS = nil
 	}
 	return os.RemoveAll(f.root)
 }
@@ -93,20 +85,10 @@ func TestShowAccountsStorageAggregation(t *testing.T) {
 	})
 	clusterPath := filepath.Join(root, "cluster")
 	require.NoError(t, os.Mkdir(clusterPath, 0755))
-	// The TMP service is process-global; give every test run a fresh instance.
-	fixture.tmpFS, err = fileservice.NewTestTmpFileService(defines.TmpFileServiceName, filepath.Join(root, "tmp"), fileservice.TmpFileGCInterval)
-	require.NoError(t, err)
-
 	// Disable periodic and correction work before startup so the forced and
 	// aggregate reads use the same statistics.
 	fixture.cluster, err = embed.StartTestCluster(embed.WithDataPath(clusterPath), embed.WithCNCount(2), embed.WithPreStart(func(s embed.ServiceOperator) {
 		s.Adjust(func(cfg *embed.ServiceConfig) {
-			// Keep the test cluster's TMP file service in its owned directory.
-			for i := range cfg.FileServices {
-				if strings.EqualFold(cfg.FileServices[i].Name, defines.TmpFileServiceName) {
-					cfg.FileServices[i].DataDir = filepath.Join(root, "tmp")
-				}
-			}
 			if s.ServiceType() == metadata.ServiceType_CN {
 				cfg.CN.Frontend.SkipCheckUser = false
 				cfg.CN.SQLAddress = fmt.Sprintf("127.0.0.1:%d", cfg.CN.Frontend.Port)

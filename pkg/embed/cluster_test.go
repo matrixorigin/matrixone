@@ -322,7 +322,7 @@ func TestWithDataPath(t *testing.T) {
 			path := t.TempDir()
 			marker := filepath.Join(path, "caller-owned")
 			require.NoError(t, os.WriteFile(marker, []byte("keep"), 0600))
-			opts := []Option{WithDataPath(path)}
+			opts := []Option{WithDataPath(path), WithTesting()}
 			if failInit {
 				opts = append(opts, WithConfigs([]string{filepath.Join(path, "missing.toml")}))
 			}
@@ -337,7 +337,17 @@ func TestWithDataPath(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, path, c.(*cluster).options.dataPath)
 				require.FileExists(t, filepath.Join(path, "cn-0.toml"))
+				indices := make([]int, len(c.(*cluster).services))
+				for i, op := range c.(*cluster).services {
+					indices[i] = op.Index()
+				}
 				require.NoError(t, c.Close())
+				recreated, err := NewCluster(opts...)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, recreated.Close()) })
+				for i, op := range recreated.(*cluster).services {
+					require.Equal(t, indices[i], op.Index())
+				}
 			}
 			require.FileExists(t, marker, "cluster must not remove caller-owned data")
 		})
@@ -384,7 +394,32 @@ func TestClusterCanStartNewCNServices(t *testing.T) {
 	validCNCanWork(t, c, 2)
 
 	require.NoError(t, c.StartNewCNService(1))
+	operators := c.(*cluster).services
+	require.Equal(t, len(operators)-1, operators[len(operators)-1].Index())
 	validCNCanWork(t, c, 3)
+}
+
+func TestAddedOperatorIndexRespectsTestingMode(t *testing.T) {
+	for _, testingMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("testing=%t", testingMode), func(t *testing.T) {
+			opts := []Option{WithDataPath(t.TempDir())}
+			if testingMode {
+				opts = append(opts, WithTesting())
+			}
+			value, err := NewCluster(opts...)
+			require.NoError(t, err)
+			c := value.(*cluster)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			from := len(c.files)
+			c.files = append(c.files, c.files[from-1])
+			require.NoError(t, c.createServiceOperators(from))
+			want := 0
+			if testingMode {
+				want = from
+			}
+			require.Equal(t, want, c.services[len(c.services)-1].Index())
+		})
+	}
 }
 
 func TestMultiClusterCanWork(t *testing.T) {
@@ -1007,10 +1042,12 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	first := &closeTrackingService{}
 	secondErr := errors.New("close second")
 	second := &closeTrackingService{closeErr: secondErr}
+	secondFS := &closeTrackingFileService{}
 	firstOp := &operator{state: started}
 	firstOp.reset.svc = first
-	secondOp := &operator{state: started}
+	secondOp := &operator{state: started, testing: true}
 	secondOp.reset.svc = second
+	secondOp.reset.fs = secondFS
 	c := &cluster{
 		state:    started,
 		services: []*operator{firstOp, secondOp},
@@ -1023,6 +1060,7 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	require.ErrorIs(t, err, secondErr)
 	require.Equal(t, int32(1), first.closeCount.Load())
 	require.Equal(t, int32(1), second.closeCount.Load())
+	require.Zero(t, secondFS.closeCount.Load(), "failed service may still use its file service")
 	require.Equal(t, stopped, c.state)
 	require.NotNil(t, c.testAdmission)
 
@@ -1030,7 +1068,19 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	require.NoError(t, c.Close())
 	require.Equal(t, int32(1), first.closeCount.Load())
 	require.Equal(t, int32(2), second.closeCount.Load())
+	require.Equal(t, int32(1), secondFS.closeCount.Load())
 	require.Nil(t, c.testAdmission)
+}
+
+func TestNonTestingOperatorClosesFSOnServiceError(t *testing.T) {
+	closeErr := errors.New("service close failed")
+	fs := &closeTrackingFileService{}
+	op := &operator{state: started}
+	op.reset.svc = &closeTrackingService{closeErr: closeErr}
+	op.reset.fs = fs
+	require.ErrorIs(t, op.Close(), closeErr)
+	require.Equal(t, int32(1), fs.closeCount.Load())
+	require.Nil(t, op.reset.fs)
 }
 
 func TestRollbackNewServicesKeepsRunningCluster(t *testing.T) {

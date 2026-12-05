@@ -231,7 +231,6 @@ func TestCatalogReplayReadFailureReleasesPools(t *testing.T) {
 	opts.Fs = fs
 	defer opts.Fs.Close(ctx)
 	defer opts.LocalFs.Close(ctx)
-	defer opts.TmpFs.Close(ctx)
 	for i := 0; i < 3; i++ {
 		failed, openErr := db.Open(ctx, dir, opts)
 		require.ErrorIs(t, openErr, want)

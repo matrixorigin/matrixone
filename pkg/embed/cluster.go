@@ -415,9 +415,13 @@ func (c *cluster) adjust() error {
 
 func (c *cluster) createServiceOperators(from int) error {
 	for i, f := range c.files[from:] {
+		index := i
+		if c.options.testing {
+			index += from
+		}
 		s, err := newService(
 			f,
-			i,
+			index,
 			func(o *operator) {
 				if o.serviceType == metadata.ServiceType_LOG {
 					o.cfg.LogService.UpdateAddresses(
