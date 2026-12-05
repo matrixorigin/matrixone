@@ -19,13 +19,18 @@ function globalThrottle(error) {
       /^api rate limit exceeded|secondary rate limit/i.test(error.message ?? '')));
 }
 
-function retryAfterExceedsCleanupCadence(error) {
+function retryAfterMs(error) {
   const value = error?.response?.headers?.['retry-after'];
-  if (value === undefined) return false;
+  if (value === undefined) return undefined;
   const hint = String(value).trim();
-  if (/^\d+$/.test(hint)) return Number(hint) * 1000 > identityRetryDelayMs;
+  if (/^\d+$/.test(hint)) return Number(hint) * 1000;
   const retryAt = /GMT$/i.test(hint) ? Date.parse(hint) : NaN;
-  return !Number.isFinite(retryAt) || retryAt > Date.now() + identityRetryDelayMs;
+  return Number.isFinite(retryAt) ? Math.max(0, retryAt - Date.now()) : Infinity;
+}
+
+function retryAfterExceedsRecoveryBudget(error) {
+  const delay = retryAfterMs(error);
+  return delay !== undefined && delay > 2 * identityRetryDelayMs;
 }
 
 // Match entrypoint's head-repository/branch concurrency identity, never branch
@@ -112,7 +117,12 @@ async function releaseClosedPullRequestRuns({ github, context, core, wait = slee
   await cancelMatchingRuns({ github, repo, core, get, candidates, matches, stillCurrent, wait });
 }
 
-class CoverageIdentityPending extends Error {}
+class CoverageIdentityPending extends Error {
+  constructor(message, retryDelayMs = 0) {
+    super(message);
+    this.retryDelayMs = retryDelayMs;
+  }
+}
 
 // workflow_dispatch children do not inherit entrypoint's concurrency group.
 // A separate default-branch controller is needed because the parent collector
@@ -227,9 +237,10 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       if (data.id !== id) throw new Error('Coverage worker lookup ID mismatch');
       run = { ...data, canonicalTitle: null };
     } catch (err) {
-      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsCleanupCadence(err)) {
+      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsRecoveryBudget(err)) {
         if (err.response?.headers?.['retry-after'] !== undefined) {
-          throw new CoverageIdentityPending('Coverage worker run lookup returned HTTP 404 with Retry-After');
+          throw new CoverageIdentityPending('Coverage worker run lookup returned HTTP 404 with Retry-After',
+            retryAfterMs(err));
         }
         return { id, status: 'missing' };
       }
@@ -240,8 +251,10 @@ async function releaseCompletedCoverageWorkers({ github, context, core, wait = s
       ...repo, run_id: id, attempt_number: 1, per_page: 100,
     }).catch(err => {
       // The run is visible, but GitHub may not have indexed its attempt jobs yet.
-      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsCleanupCadence(err)) {
-        throw new CoverageIdentityPending('Coverage worker attempt jobs returned HTTP 404');
+      if (err.status === 404 && !globalThrottle(err) && !retryAfterExceedsRecoveryBudget(err)) {
+        const delay = retryAfterMs(err);
+        const detail = delay === undefined ? '' : ' with Retry-After';
+        throw new CoverageIdentityPending(`Coverage worker attempt jobs returned HTTP 404${detail}`, delay);
       }
       throw err;
     });
@@ -290,7 +303,7 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
     try { await operation(); } catch (err) {
       if (globalThrottle(err)) throw err;
       if (!onRunError) throw err;
-      if (retryAfterExceedsCleanupCadence(err)) {
+      if (retryAfterExceedsRecoveryBudget(err)) {
         // Do not re-read this worker during discovery or the grace loop. A
         // different worker can still be cleaned up without shortening its hint.
         pending.delete(id);
@@ -336,14 +349,19 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
   // Retry only unresolved lookups, with one shared wait per round. Never
   // retry a cancellation request or infer identity from a short title.
   let lookups = candidates.values();
+  let retryWaitBudgetMs = 2 * identityRetryDelayMs;
   for (let round = 0; ; round++) {
     const deferred = [];
+    let retryDelayMs = identityRetryDelayMs;
     for (const candidate of lookups) {
       if (!await stillCurrent()) return;
       await forRun(candidate.id, async () => {
         let run;
         try { run = await get(candidate.id); } catch (err) {
           if (!(err instanceof CoverageIdentityPending) || round >= 2) throw err;
+          const delay = Math.max(identityRetryDelayMs, err.retryDelayMs);
+          if (delay > retryWaitBudgetMs) throw err;
+          retryDelayMs = Math.max(retryDelayMs, delay);
           deferred.push(candidate);
           return;
         }
@@ -353,7 +371,8 @@ async function cancelMatchingRuns({ github, repo, core, get, candidates, matches
       });
     }
     if (!deferred.length) break;
-    await wait(identityRetryDelayMs);
+    await wait(retryDelayMs);
+    retryWaitBudgetMs -= retryDelayMs;
     lookups = deferred;
   }
   // Give ordinary cancellation two minutes for process teardown and bounded

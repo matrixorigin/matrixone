@@ -591,7 +591,8 @@ test('a worker run lookup with Retry-After is not mistaken for a deleted worker'
 });
 
 test('short worker identity Retry-After can recover within the existing retry cadence', async () => {
-  for (const hint of ['5', new Date(Date.now() + 2_000).toUTCString()]) {
+  for (const [hint, delay] of [['5', 5000], ['6', 6000], ['10', 10000],
+    [new Date(Date.now() + 2_000).toUTCString(), 5000]]) {
     let elapsed = 0;
     const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
     const owned = h.child(702, 0, 'cs');
@@ -613,9 +614,23 @@ test('short worker identity Retry-After can recover within the existing retry ca
       h.rows.get(run_id).status = 'completed';
     };
     await h.run();
-    assert.deepEqual(reads, [10000, 15000]);
-    assert.deepEqual(h.calls, [['cancel', 702, 15000]]);
+    assert.deepEqual(reads, [10000, 10000 + delay]);
+    assert.deepEqual(h.calls, [['cancel', 702, 10000 + delay]]);
   }
+});
+
+test('repeated identity Retry-After stays within the shared recovery budget', async () => {
+  let elapsed = 0;
+  const h = coverageHarness({ children: [], tick(_rows, _parent, now) { elapsed = now; } });
+  h.rows.set(707, h.child(707, 0, 'cs', { display_title: 'GROUP0' }));
+  const reads = [];
+  h.options.github.rest.actions.listJobsForWorkflowRunAttempt = async () => {
+    reads.push(elapsed);
+    throw Object.assign(new Error('not indexed'), { status: 404, response: { headers: { 'retry-after': '6' } } });
+  };
+  await assert.rejects(h.run(), /707:.*404/);
+  assert.deepEqual(reads, [10000, 16000]);
+  assert.deepEqual(h.calls, []);
 });
 
 test('temporarily missing or incomplete identity during grace does not fail a completed teardown', async () => {
