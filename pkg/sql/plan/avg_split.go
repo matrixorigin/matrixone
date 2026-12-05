@@ -78,12 +78,15 @@ func (builder *QueryBuilder) splitAvgAggregates(rootID int32) {
 //
 // It runs after the last pass that matches an aggregate against its parent
 // or inlines a projection, so those passes see the AVG they see without it.
+//
+// A node takes the new columns of the aggregates below it before the pass
+// looks at the node itself. An aggregate that gets a PROJECT therefore reads
+// the PROJECT of an aggregate below it, and still reads its own outputs in
+// the HAVING it keeps.
 func (builder *QueryBuilder) shareSplitAvgAggregates(rootID int32) int32 {
 	remap := make(map[[2]int32]*plan.Expr)
 	colRefCnt := make(map[[2]int32]int)
 	builder.countColRefs(rootID, colRefCnt)
-	// The aggregates and their PROJECTs keep reading the aggregate's tags.
-	below := make(map[int32]bool)
 	tops := make(map[int32]int32)
 	var visit func(int32) int32
 	visit = func(id int32) int32 {
@@ -94,6 +97,9 @@ func (builder *QueryBuilder) shareSplitAvgAggregates(rootID int32) int32 {
 		for i, child := range node.Children {
 			node.Children[i] = visit(child)
 		}
+		if len(remap) > 0 {
+			replaceColumnsForNode(node, remap)
+		}
 		top := id
 		if node.NodeType == plan.Node_AGG && builder.canProjectAboveAgg(node) {
 			aggTag := node.BindingTags[1]
@@ -101,28 +107,13 @@ func (builder *QueryBuilder) shareSplitAvgAggregates(rootID int32) int32 {
 				return colRefCnt[[2]int32{aggTag, slot}] > 1
 			})
 			if len(avgs) > 0 {
-				top = builder.projectAboveAgg(node, avgs, remap, below)
+				top = builder.projectAboveAgg(node, avgs, remap)
 			}
 		}
 		tops[id] = top
 		return top
 	}
-	rootID = visit(rootID)
-	if len(remap) == 0 {
-		return rootID
-	}
-	var apply func(int32)
-	apply = func(id int32) {
-		node := builder.qry.Nodes[id]
-		if !below[id] {
-			replaceColumnsForNode(node, remap)
-		}
-		for _, child := range node.Children {
-			apply(child)
-		}
-	}
-	apply(rootID)
-	return rootID
+	return visit(rootID)
 }
 
 // canProjectAboveAgg reports whether a PROJECT of node's outputs, with its
@@ -139,11 +130,10 @@ func (builder *QueryBuilder) canProjectAboveAgg(node *plan.Node) bool {
 
 // projectAboveAgg puts a PROJECT above the aggregate node that passes on its
 // group and aggregate outputs, with avgs[slot] in place of each split AVG. It
-// returns the node that now stands for the aggregate, records in remap the
-// column that replaces each output, and marks in below the nodes that keep
-// the aggregate's own columns.
+// returns the node that now stands for the aggregate and records in remap the
+// column that replaces each output for the nodes above.
 func (builder *QueryBuilder) projectAboveAgg(
-	node *plan.Node, avgs map[int32]*plan.Expr, remap map[[2]int32]*plan.Expr, below map[int32]bool,
+	node *plan.Node, avgs map[int32]*plan.Expr, remap map[[2]int32]*plan.Expr,
 ) int32 {
 	groupTag, aggTag := node.BindingTags[0], node.BindingTags[1]
 	projectTag := builder.genNewBindTag()
@@ -171,7 +161,6 @@ func (builder *QueryBuilder) projectAboveAgg(
 		ProjectList: project,
 		BindingTags: []int32{projectTag},
 	}, ctx)
-	below[node.NodeId], below[top] = true, true
 
 	having := make(map[[2]int32]int)
 	increaseRefCntForExprList(node.FilterList, 1, having)
@@ -179,6 +168,8 @@ func (builder *QueryBuilder) projectAboveAgg(
 		if having[[2]int32{aggTag, slot}] == 0 {
 			continue
 		}
+		// The FILTER is above the PROJECT, so it reads the PROJECT's columns.
+		replaceColumnsForExprList(node.FilterList, remap)
 		top = builder.appendNode(&plan.Node{
 			NodeType:   plan.Node_FILTER,
 			Children:   []int32{top},

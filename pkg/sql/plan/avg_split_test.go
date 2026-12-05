@@ -200,6 +200,71 @@ func TestSharedAvgFinalizerPlan(t *testing.T) {
 	}
 }
 
+// TestNestedSharedAvgFinalizerPlan: an aggregate over a grouped derived table
+// reads the PROJECT that shares the inner aggregate's AVG, whether or not it
+// gets a PROJECT of its own. Building the plan resolves every column, so a
+// reader left on the inner aggregate's columns fails it.
+func TestNestedSharedAvgFinalizerPlan(t *testing.T) {
+	// The inner AVG has its HAVING and the outer MAX as readers.
+	const inner = `(select l_returnflag k, l_quantity q, avg(l_discount) a, count(*) c
+		from lineitem group by l_returnflag, l_quantity having avg(l_discount) > 0.01) v`
+	for _, tc := range []struct {
+		name, sql string
+		// shared counts the aggregates with a PROJECT that finalizes above
+		// them and all their other outputs passed on as columns.
+		shared, finalizers int
+		aggs               []string
+	}{
+		{"both levels", `select k, avg(q), count(q), max(a) from ` + inner + `
+			group by k having avg(q) > 1`,
+			2, 2, []string{"count", "max", "starcount", "sum", "sum"}},
+		{"both levels, outer having stays", `select k, avg(q), avg(q) + 1, count(q), max(a) from ` + inner + `
+			group by k having max(a) > 0.02`,
+			2, 2, []string{"count", "max", "starcount", "sum", "sum"}},
+		// The outer AVG has one reader, which takes its call.
+		{"inner level only", `select k, avg(q) + 1, count(q), max(a) from ` + inner + ` group by k`,
+			1, 2, []string{"count", "max", "starcount", "sum", "sum"}},
+		{"inner level only, outer avg whole", `select k, avg(q), max(a) from ` + inner + ` group by k`,
+			1, 1, []string{"avg", "max", "starcount", "sum"}},
+		// The middle AVG has its HAVING and the top MAX as readers, and the
+		// top reads the inner AVG through the middle MAX.
+		{"three levels", `select avg(x), avg(x) + 1, count(x), max(y), max(m) from (
+			select k, max(q) x, avg(q) y, count(q), max(a) m from ` + inner + `
+			group by k having avg(q) > 1) w`,
+			3, 3, []string{"count", "count", "max", "max", "max", "max", "starcount", "sum", "sum", "sum"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			aggs, finalizers := planAggregatesAndFinalizers(query)
+			require.Equal(t, tc.aggs, aggs)
+			require.Equal(t, tc.finalizers, finalizers)
+
+			shared := 0
+			for nodeID := range cteReachablePlanNodes(query) {
+				node := query.Nodes[nodeID]
+				if node.NodeType != planpb.Node_PROJECT ||
+					query.Nodes[node.Children[0]].NodeType != planpb.Node_AGG {
+					continue
+				}
+				calls, others := 0, 0
+				for _, expr := range node.ProjectList {
+					if f := expr.GetF(); f != nil && f.Func.ObjName == "_avg_from_sum" {
+						calls++
+					} else if expr.GetCol() == nil {
+						others++
+					}
+				}
+				if calls > 0 && others == 0 {
+					shared++
+				}
+			}
+			require.Equal(t, tc.shared, shared)
+		})
+	}
+}
+
 // TestCanProjectAboveAgg: a PROJECT above an aggregate, with its HAVING in a
 // FILTER above that, stands only for a plain aggregate.
 func TestCanProjectAboveAgg(t *testing.T) {

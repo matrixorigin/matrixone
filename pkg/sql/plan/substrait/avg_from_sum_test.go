@@ -291,6 +291,30 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 	}
 }
 
+// TestExportNestedSharedAvg: an aggregate over a grouped derived table, with
+// an AVG that several expressions read at both levels, exports one division
+// for each level, and its outputs have the types of the query that splits
+// neither AVG.
+func TestExportNestedSharedAvg(t *testing.T) {
+	mock := planbuilder.NewMockOptimizer(false, newPlanTestProcess(t))
+	const sql = `select k, avg(q) as b, max(a) as m%s from (
+		select l_returnflag k, l_quantity q, avg(l_discount) a%s
+		from lineitem group by l_returnflag, l_quantity having avg(l_discount) > 0.01) v
+		group by k having avg(q) > 1`
+	split := exactSQLQuery(t, mock, fmt.Sprintf(sql, ", count(q) as c", ", count(*) as c"))
+	require.Len(t, splitAvgCalls(split), 2)
+	splitCandidate, splitPlan := exportExact(t, split)
+	require.Empty(t, avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan))))
+	require.Len(t, scalarCalls(splitPlan, "mo_decimal_divide"), 2)
+
+	whole := exactSQLQuery(t, mock, fmt.Sprintf(sql, "", ""))
+	require.Empty(t, splitAvgCalls(whole))
+	wholeCandidate, wholePlan := exportExact(t, whole)
+	require.Len(t, avgMeasures(aggregateMeasures(wholePlan, rootInput(wholePlan))), 2)
+	gotTypes := splitCandidate.OutputTypes()
+	require.Equal(t, wholeCandidate.OutputTypes(), gotTypes[:len(gotTypes)-1])
+}
+
 // TestEveryAvgSplitExportsAsDivision: for every column type DECIMAL(p,s) can
 // declare, an AVG the planner splits (AvgSplitsAsDivision) must export as the
 // exact division, and the SUM it may add as an exact SUM, so the split never
