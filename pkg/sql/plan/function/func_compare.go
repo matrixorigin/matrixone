@@ -904,41 +904,23 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return a == b
 		})
 	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		})
+		return equalFixed[uint64](parameters, rs, proc, length)
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a == b
-		})
+		return equalFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a == b
-		})
+		return equalFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a == b
-		})
+		return equalFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a == b
-		})
+		return equalFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a == b
-		})
+		return equalFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a == b
-		})
+		return equalFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a == b
-		})
+		return equalFixed[uint32](parameters, rs, proc, length)
 	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a == b
-		})
+		return equalFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(a, b types.Uuid) bool {
 			return a == b
@@ -955,13 +937,9 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 				return a == b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a == b
-		})
+		return equalFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a == b
-		})
+		return equalFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c == 0
@@ -1006,21 +984,13 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return types.ArrayElementCompare[uint8](types.BytesToArray[uint8](v1), types.BytesToArray[uint8](v2)) == 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a == b
-		})
+		return equalFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a == b
-		})
+		return equalFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a == b
-		})
+		return equalFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a == b
-		})
+		return equalFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a == b
@@ -1042,9 +1012,7 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 			return a == b
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a == b
-		})
+		return equalFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
@@ -1309,45 +1277,27 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	}
 	switch paramType.Oid {
 	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a > b
-		})
+		return greatThanFixed[uint64](parameters, rs, proc, length)
 	case types.T_bool:
 		return opBinaryFixedFixedToFixed[bool, bool, bool](parameters, rs, proc, length, func(x, y bool) bool {
 			return x && !y
 		})
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a > b
-		})
+		return greatThanFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a > b
-		})
+		return greatThanFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a > b
-		})
+		return greatThanFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a > b
-		})
+		return greatThanFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a > b
-		})
+		return greatThanFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a > b
-		})
+		return greatThanFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a > b
-		})
+		return greatThanFixed[uint32](parameters, rs, proc, length)
 	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a > b
-		})
+		return greatThanFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
 			return types.CompareUuid(v1, v2) > 0
@@ -1364,13 +1314,9 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				return a > b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a > b
-		})
+		return greatThanFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a > b
-		})
+		return greatThanFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c > 0
@@ -1426,21 +1372,13 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return types.ArrayElementCompare[uint8](_v1, _v2) > 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a > b
-		})
+		return greatThanFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a > b
-		})
+		return greatThanFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a > b
-		})
+		return greatThanFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a > b
-		})
+		return greatThanFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a.Compare(b) > 0
@@ -1458,9 +1396,7 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return a.GT(&b)
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a > b
-		})
+		return greatThanFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
@@ -1488,41 +1424,23 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			return x || !y
 		})
 	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a >= b
-		})
+		return greatEqualFixed[uint64](parameters, rs, proc, length)
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a >= b
-		})
+		return greatEqualFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a >= b
-		})
+		return greatEqualFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a >= b
-		})
+		return greatEqualFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a >= b
-		})
+		return greatEqualFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a >= b
-		})
+		return greatEqualFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a >= b
-		})
+		return greatEqualFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a >= b
-		})
+		return greatEqualFixed[uint32](parameters, rs, proc, length)
 	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a >= b
-		})
+		return greatEqualFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
 			return types.CompareUuid(v1, v2) >= 0
@@ -1539,13 +1457,9 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 				return a >= b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a >= b
-		})
+		return greatEqualFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a >= b
-		})
+		return greatEqualFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c >= 0
@@ -1601,21 +1515,13 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			return types.ArrayElementCompare[uint8](_v1, _v2) >= 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a >= b
-		})
+		return greatEqualFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a >= b
-		})
+		return greatEqualFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a >= b
-		})
+		return greatEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a >= b
-		})
+		return greatEqualFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a.Compare(b) >= 0
@@ -1633,9 +1539,7 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 			return a.GE(&b)
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a >= b
-		})
+		return greatEqualFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
@@ -1666,37 +1570,21 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return a != b
 		})
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a != b
-		})
+		return notEqualFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a != b
-		})
+		return notEqualFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a != b
-		})
+		return notEqualFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a != b
-		})
+		return notEqualFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a != b
-		})
+		return notEqualFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a != b
-		})
+		return notEqualFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a != b
-		})
+		return notEqualFixed[uint32](parameters, rs, proc, length)
 	case types.T_bit, types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a != b
-		})
+		return notEqualFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(a, b types.Uuid) bool {
 			return a != b
@@ -1713,13 +1601,9 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return a != b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a != b
-		})
+		return notEqualFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a != b
-		})
+		return notEqualFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c != 0
@@ -1780,21 +1664,13 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return types.ArrayElementCompare[uint8](_v1, _v2) != 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a != b
-		})
+		return notEqualFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a != b
-		})
+		return notEqualFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a != b
-		})
+		return notEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a != b
-		})
+		return notEqualFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a != b
@@ -1812,9 +1688,7 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return !a.EQ(&b)
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a != b
-		})
+		return notEqualFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
@@ -1842,41 +1716,23 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return !x && y
 		})
 	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a < b
-		})
+		return lessThanFixed[uint64](parameters, rs, proc, length)
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a < b
-		})
+		return lessThanFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a < b
-		})
+		return lessThanFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a < b
-		})
+		return lessThanFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a < b
-		})
+		return lessThanFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a < b
-		})
+		return lessThanFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a < b
-		})
+		return lessThanFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a < b
-		})
+		return lessThanFixed[uint32](parameters, rs, proc, length)
 	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a < b
-		})
+		return lessThanFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
 			return types.CompareUuid(v1, v2) < 0
@@ -1893,13 +1749,9 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 				return a < b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a < b
-		})
+		return lessThanFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a < b
-		})
+		return lessThanFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c < 0
@@ -1955,21 +1807,13 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return types.ArrayElementCompare[uint8](_v1, _v2) < 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a < b
-		})
+		return lessThanFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a < b
-		})
+		return lessThanFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a < b
-		})
+		return lessThanFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a < b
-		})
+		return lessThanFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a.Compare(b) < 0
@@ -1987,9 +1831,7 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 			return a.LT(&b)
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a < b
-		})
+		return lessThanFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
@@ -2017,41 +1859,23 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return !x || y
 		})
 	case types.T_bit:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a <= b
-		})
+		return lessEqualFixed[uint64](parameters, rs, proc, length)
 	case types.T_int8:
-		return opBinaryFixedFixedToFixed[int8, int8, bool](parameters, rs, proc, length, func(a, b int8) bool {
-			return a <= b
-		})
+		return lessEqualFixed[int8](parameters, rs, proc, length)
 	case types.T_int16:
-		return opBinaryFixedFixedToFixed[int16, int16, bool](parameters, rs, proc, length, func(a, b int16) bool {
-			return a <= b
-		})
+		return lessEqualFixed[int16](parameters, rs, proc, length)
 	case types.T_int32:
-		return opBinaryFixedFixedToFixed[int32, int32, bool](parameters, rs, proc, length, func(a, b int32) bool {
-			return a <= b
-		})
+		return lessEqualFixed[int32](parameters, rs, proc, length)
 	case types.T_int64:
-		return opBinaryFixedFixedToFixed[int64, int64, bool](parameters, rs, proc, length, func(a, b int64) bool {
-			return a <= b
-		})
+		return lessEqualFixed[int64](parameters, rs, proc, length)
 	case types.T_uint8:
-		return opBinaryFixedFixedToFixed[uint8, uint8, bool](parameters, rs, proc, length, func(a, b uint8) bool {
-			return a <= b
-		})
+		return lessEqualFixed[uint8](parameters, rs, proc, length)
 	case types.T_uint16:
-		return opBinaryFixedFixedToFixed[uint16, uint16, bool](parameters, rs, proc, length, func(a, b uint16) bool {
-			return a <= b
-		})
+		return lessEqualFixed[uint16](parameters, rs, proc, length)
 	case types.T_uint32:
-		return opBinaryFixedFixedToFixed[uint32, uint32, bool](parameters, rs, proc, length, func(a, b uint32) bool {
-			return a <= b
-		})
+		return lessEqualFixed[uint32](parameters, rs, proc, length)
 	case types.T_uint64:
-		return opBinaryFixedFixedToFixed[uint64, uint64, bool](parameters, rs, proc, length, func(a, b uint64) bool {
-			return a <= b
-		})
+		return lessEqualFixed[uint64](parameters, rs, proc, length)
 	case types.T_uuid:
 		return opBinaryFixedFixedToFixed[types.Uuid, types.Uuid, bool](parameters, rs, proc, length, func(v1, v2 types.Uuid) bool {
 			return types.CompareUuid(v1, v2) <= 0
@@ -2068,13 +1892,9 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 				return a <= b
 			})
 		}
-		return opBinaryFixedFixedToFixed[float32, float32, bool](parameters, rs, proc, length, func(a, b float32) bool {
-			return a <= b
-		})
+		return lessEqualFixed[float32](parameters, rs, proc, length)
 	case types.T_float64:
-		return opBinaryFixedFixedToFixed[float64, float64, bool](parameters, rs, proc, length, func(a, b float64) bool {
-			return a <= b
-		})
+		return lessEqualFixed[float64](parameters, rs, proc, length)
 	case types.T_json:
 		return opBinaryJSONBytesBytesToFixed(parameters, rs, proc, length, func(c int) bool {
 			return c <= 0
@@ -2130,21 +1950,13 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return types.ArrayElementCompare[uint8](_v1, _v2) <= 0
 		})
 	case types.T_date:
-		return opBinaryFixedFixedToFixed[types.Date, types.Date, bool](parameters, rs, proc, length, func(a, b types.Date) bool {
-			return a <= b
-		})
+		return lessEqualFixed[types.Date](parameters, rs, proc, length)
 	case types.T_datetime:
-		return opBinaryFixedFixedToFixed[types.Datetime, types.Datetime, bool](parameters, rs, proc, length, func(a, b types.Datetime) bool {
-			return a <= b
-		})
+		return lessEqualFixed[types.Datetime](parameters, rs, proc, length)
 	case types.T_time:
-		return opBinaryFixedFixedToFixed[types.Time, types.Time, bool](parameters, rs, proc, length, func(a, b types.Time) bool {
-			return a <= b
-		})
+		return lessEqualFixed[types.Time](parameters, rs, proc, length)
 	case types.T_timestamp:
-		return opBinaryFixedFixedToFixed[types.Timestamp, types.Timestamp, bool](parameters, rs, proc, length, func(a, b types.Timestamp) bool {
-			return a <= b
-		})
+		return lessEqualFixed[types.Timestamp](parameters, rs, proc, length)
 	case types.T_decimal64:
 		return valueDec64Compare(parameters, rs, uint64(length), func(a, b types.Decimal64) bool {
 			return a.Compare(b) <= 0
@@ -2162,9 +1974,7 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 			return a.LE(&b)
 		})
 	case types.T_year:
-		return opBinaryFixedFixedToFixed[types.MoYear, types.MoYear, bool](parameters, rs, proc, length, func(a, b types.MoYear) bool {
-			return a <= b
-		})
+		return lessEqualFixed[types.MoYear](parameters, rs, proc, length)
 	}
 	panic("unreached code")
 }
