@@ -3757,6 +3757,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		for _, pred := range node.OnList {
+			increaseRefCnt(pred, 1, colRefCnt)
+		}
 		leftID := node.Children[0]
 		leftRemapping, err := builder.remapAllColRefs(leftID, step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
@@ -3767,6 +3770,16 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			internalMap[k] = v
 		}
 
+		for i := range right.TableDef.Cols {
+			internalMap[[2]int32{rightTag, int32(i)}] = [2]int32{1, int32(i)}
+		}
+		for i, pred := range node.OnList {
+			increaseRefCnt(pred, -1, colRefCnt)
+			remapInfo.srcExprIdx = i
+			if err := builder.remapColRefForExpr(pred, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
 		childProjList := builder.qry.Nodes[leftID].ProjectList
 		for i, globalRef := range leftRemapping.localToGlobal {
 			if colRefCnt[globalRef] == 0 {
@@ -15047,16 +15060,24 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		right := builder.qry.Nodes[rightChildID]
-		if right.TableDef.TblFunc.Name == "json_table" && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
-			if joinType != plan.Node_INNER {
+		isJSONTable := right.TableDef.TblFunc.Name == "json_table"
+		if isJSONTable && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
+			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
 				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated JSON_TABLE requires INNER or CROSS JOIN")
 			}
 			right.Children = nil
 			if err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx); err != nil {
 				return 0, err
 			}
-			nodeID := builder.appendNode(&plan.Node{NodeType: plan.Node_APPLY, Children: []int32{leftChildID, rightChildID}, ApplyType: plan.Node_CROSSAPPLY}, ctx)
 			ctx.binder = NewJoinOnBinder(builder, ctx)
+			applyType := plan.Node_CROSSAPPLY
+			if joinType == plan.Node_LEFT {
+				for _, binding := range rightCtx.bindings {
+					ctx.nullExtendedTags[binding.tag] = true
+				}
+				applyType = plan.Node_OUTERAPPLY
+			}
+			nodeID := builder.appendNode(&plan.Node{NodeType: plan.Node_APPLY, Children: []int32{leftChildID, rightChildID}, ApplyType: applyType}, ctx)
 			var filters []*plan.Expr
 			switch cond := tbl.Cond.(type) {
 			case *tree.OnJoinCond:
@@ -15066,6 +15087,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				}
 				for i, filter := range filters {
 					if hasSubquery(filter) {
+						if applyType == plan.Node_OUTERAPPLY {
+							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated JSON_TABLE LEFT JOIN condition")
+						}
 						nodeID, filters[i], err = builder.flattenFilterSubqueries(nodeID, filter, ctx)
 						if err != nil {
 							return 0, err
@@ -15081,7 +15105,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					filters = append(filters, filter)
 				}
 			default:
-				if tbl.JoinType == tree.JOIN_TYPE_NATURAL {
+				if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT {
 					usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
 					if err != nil {
 						return 0, err
@@ -15095,12 +15119,16 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					}
 				}
 			}
+			if applyType == plan.Node_OUTERAPPLY {
+				builder.qry.Nodes[nodeID].OnList = filters
+				return nodeID, nil
+			}
 			if len(filters) > 0 {
 				nodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{nodeID}, FilterList: filters}, ctx)
 			}
 			return nodeID, nil
 		}
-		if joinType != plan.Node_INNER {
+		if joinType != plan.Node_INNER && !(isJSONTable && joinType == plan.Node_LEFT) {
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "table function can only be used in a inner join")
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -66,6 +67,30 @@ func (apply *Apply) Prepare(proc *process.Process) (err error) {
 	}
 	if apply.Source == nil {
 		return moerr.NewInvalidState(proc.Ctx, "apply operator missing parameterized source")
+	}
+	if len(apply.Conditions) > 0 && len(apply.ctr.conditionExecutors) == 0 {
+		seen := make(map[int32]struct{})
+		var columns []conditionColumn
+		for _, condition := range apply.Conditions {
+			if err := plan.VisitExprTree(condition, func(expr *plan.Expr) error {
+				col := expr.GetCol()
+				if col == nil || col.RelPos != 0 {
+					return nil
+				}
+				if _, ok := seen[col.ColPos]; !ok {
+					seen[col.ColPos] = struct{}{}
+					columns = append(columns, conditionColumn{pos: col.ColPos})
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		apply.ctr.conditionExecutors, err = colexec.NewExpressionExecutorsFromPlanExpressions(proc, apply.Conditions)
+		if err != nil {
+			return err
+		}
+		apply.ctr.conditionColumns = columns
 	}
 
 	apply.ctr.preserveSourceBatch = false
@@ -158,6 +183,7 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 	var err error
 	for i := ctr.batIdx; i < count; i++ {
 		if ctr.tfFinish {
+			ctr.conditionRowBound = false
 			err = ap.Source.ApplyStart(i, proc, analyzer)
 			ctr.tfNull = true
 			if err != nil {
@@ -187,16 +213,20 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 				ctr.tfFinish = true
 				break
 			}
+			selected, err := ctr.selectRows(tfResult.Batch, i, proc)
+			if err != nil {
+				return err
+			}
+			rowCountIncrease := len(selected)
+			if rowCountIncrease == 0 {
+				continue
+			}
 			ctr.tfNull = false
-			rowCountIncrease := tfResult.Batch.RowCount()
 			for j, rp := range ap.Result {
 				if rp.Rel == 0 {
 					err = ctr.rbat.Vecs[j].UnionMulti(ctr.inbat.Vecs[rp.Pos], int64(i), rowCountIncrease, proc.Mp())
 				} else {
-					for len(ctr.sels) < rowCountIncrease {
-						ctr.sels = append(ctr.sels, int64(len(ctr.sels)))
-					}
-					err = ctr.rbat.Vecs[j].Union(tfResult.Batch.Vecs[rp.Pos], ctr.sels[:rowCountIncrease], proc.Mp())
+					err = ctr.rbat.Vecs[j].Union(tfResult.Batch.Vecs[rp.Pos], selected, proc.Mp())
 				}
 				if err != nil {
 					return err
@@ -216,5 +246,77 @@ func (ctr *container) probe(ap *Apply, proc *process.Process, result *vm.CallRes
 		ctr.inbat = nil
 	}
 	result.Batch = ctr.rbat
+	return nil
+}
+
+// selectRows returns right rows whose ON predicates all evaluate to TRUE.
+func (ctr *container) selectRows(right *batch.Batch, leftRow int, proc *process.Process) ([]int64, error) {
+	rowCount := right.RowCount()
+	if rowCount == 0 {
+		return nil, nil
+	}
+	for len(ctr.sels) < rowCount {
+		ctr.sels = append(ctr.sels, int64(len(ctr.sels)))
+	}
+	if len(ctr.conditionExecutors) == 0 {
+		return ctr.sels[:rowCount], nil
+	}
+
+	if err := ctr.bindConditionLeft(proc, leftRow, rowCount); err != nil {
+		return nil, err
+	}
+	selected := ctr.sels[:rowCount]
+	for i := range selected {
+		selected[i] = int64(i)
+	}
+	inputs := []*batch.Batch{ctr.conditionLeft, right}
+	for _, executor := range ctr.conditionExecutors {
+		vec, err := executor.Eval(proc, inputs, nil)
+		if err != nil {
+			return nil, err
+		}
+		if vec == nil || !vec.GetType().IsBoolean() {
+			return nil, moerr.NewInvalidInput(proc.Ctx, "APPLY condition is not boolean")
+		}
+		values := vector.GenerateFunctionFixedTypeParameter[bool](vec)
+		kept := selected[:0]
+		for _, row := range selected {
+			value, isNull := values.GetValue(uint64(row))
+			if !isNull && value {
+				kept = append(kept, row)
+			}
+		}
+		selected = kept
+		if len(selected) == 0 {
+			break
+		}
+	}
+
+	return selected, nil
+}
+
+// bindConditionLeft keeps the compiled column positions, materializing only
+// referenced vectors. On later chunks of the same left row, only their logical
+// lengths change.
+func (ctr *container) bindConditionLeft(proc *process.Process, leftRow, rowCount int) error {
+	if ctr.conditionLeft == nil {
+		ctr.conditionLeft = batch.NewWithSize(ctr.inbat.VectorCount())
+		for i := range ctr.conditionColumns {
+			col := &ctr.conditionColumns[i]
+			typ := *ctr.inbat.Vecs[col.pos].GetType()
+			ctr.conditionLeft.Vecs[col.pos] = vector.NewConstNull(typ, 0, proc.Mp())
+			col.set = vector.GetConstSetFunction(typ, proc.Mp())
+		}
+	}
+	for _, col := range ctr.conditionColumns {
+		vec := ctr.conditionLeft.Vecs[col.pos]
+		if ctr.conditionRowBound {
+			vec.SetLength(rowCount)
+		} else if err := col.set(vec, ctr.inbat.Vecs[col.pos], int64(leftRow), rowCount); err != nil {
+			return err
+		}
+	}
+	ctr.conditionRowBound = true
+	ctr.conditionLeft.SetRowCount(rowCount)
 	return nil
 }

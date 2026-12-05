@@ -930,17 +930,25 @@ func (v *Vector) GetArea() []byte {
 // ranges otherwise. Const vectors never report it, because a broadcast
 // descriptor changes the materialized multiplicity.
 func (v *Vector) VarlenaAreaIsDisjoint() bool {
+	disjoint, _ := v.varlenaAreaUsage()
+	return disjoint
+}
+
+// varlenaAreaUsage returns whether live payloads are disjoint and, if so,
+// their total size. The same scan drives both admission and encoding.
+func (v *Vector) varlenaAreaUsage() (disjoint bool, used uint64) {
 	if v == nil || !v.typ.IsVarlen() || v.IsConst() {
-		return false
+		return false, 0
 	}
-	return varlenaRangesDisjoint(
+	return varlenaRangesUsage(
 		toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length), v.area, &v.nsp)
 }
 
-func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls) bool {
+func varlenaRangesUsage(values []types.Varlena, area []byte, nsp *nulls.Nulls) (bool, uint64) {
 	hasNull := !nsp.IsEmpty()
 	areaLen := uint64(len(area))
 	end := uint64(0)
+	var used uint64
 	var ranges [][2]uint64
 	for i := range values {
 		value := &values[i]
@@ -950,10 +958,14 @@ func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls
 		offset, length := value.OffsetLen()
 		start, stop := uint64(offset), uint64(offset)+uint64(length)
 		if stop > areaLen {
-			return false
+			return false, 0
 		}
 		if length == 0 {
 			continue
+		}
+		used += uint64(length)
+		if used > areaLen {
+			return false, 0
 		}
 		if ranges == nil && start >= end {
 			end = stop
@@ -976,15 +988,15 @@ func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls
 		ranges = append(ranges, [2]uint64{start, stop})
 	}
 	if ranges == nil {
-		return true
+		return true, used
 	}
 	slices.SortFunc(ranges, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
 	for i := 1; i < len(ranges); i++ {
 		if ranges[i][0] < ranges[i-1][1] {
-			return false
+			return false, 0
 		}
 	}
-	return true
+	return true, used
 }
 
 // VarlenaPayloadSize returns the external bytes a selected non-NULL value
@@ -1073,12 +1085,14 @@ func (v *Vector) MarshalBinaryWithBuffer(buf *bytes.Buffer) error {
 // MarshalBinaryPlan is a validated snapshot of one Vector's wire layout. It
 // lets batch writers size once and encode once.
 type MarshalBinaryPlan struct {
-	vector               *Vector
-	size                 int
-	dataLength           uint32
-	areaLength           uint32
-	nullLength           uint32
-	canonicalVarlen      bool
+	vector          *Vector
+	size            int
+	dataLength      uint32
+	areaLength      uint32
+	nullLength      uint32
+	canonicalVarlen bool
+	// Disjoint payloads need no per-row offset or deduplication plan.
+	canonicalDisjoint    bool
 	normalizedVarlenData []byte
 	// zeroNullVarlen asks MarshalToBytes to clear the descriptors of null
 	// rows in place of normalizedVarlenData, which trusted plans skip.
@@ -1132,12 +1146,16 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 	} else if v.IsConstNull() {
 		dataLength = 0
 	}
-	areaLength := uint64(len(v.area))
-	canonicalVarlen := !trusted && v.requiresCanonicalVarlenMarshal(dataLength)
 	if dataLength > uint64(len(v.data)) {
 		return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
 			"vector data is shorter than its marshal length",
 		)
+	}
+	areaLength := uint64(len(v.area))
+	var canonicalVarlen, disjoint bool
+	var used uint64
+	if !trusted {
+		canonicalVarlen, disjoint, used = v.varlenaMarshalState(dataLength)
 	}
 	var canonicalOffset []uint32
 	var canonicalFirst []bool
@@ -1147,42 +1165,42 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 				"varlen vector data is not descriptor aligned",
 			)
 		}
-		areaLength = 0
-		descriptors := MustFixedColNoTypeCheck[types.Varlena](v)
-		if uint64(len(descriptors))*types.VarlenaSize != dataLength {
-			return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-				"varlen vector descriptor count does not match marshal length",
-			)
-		}
-		canonicalOffset = make([]uint32, len(descriptors))
-		canonicalFirst = make([]bool, len(descriptors))
-		type areaSpan struct{ offset, length uint32 }
-		seen := make(map[areaSpan]uint32, len(descriptors))
-		for index := range descriptors {
-			if v.IsNull(uint64(index)) || descriptors[index].IsSmall() {
-				continue
+		if disjoint {
+			// Offsets can be derived while writing; no per-row plan is needed.
+			areaLength = used
+		} else {
+			areaLength = 0
+			descriptors := toSliceOfLengthNoTypeCheck[types.Varlena](v, int(dataLength/types.VarlenaSize))
+			canonicalOffset = make([]uint32, len(descriptors))
+			canonicalFirst = make([]bool, len(descriptors))
+			type areaSpan struct{ offset, length uint32 }
+			seen := make(map[areaSpan]uint32, len(descriptors))
+			for index := range descriptors {
+				if v.IsNull(uint64(index)) || descriptors[index].IsSmall() {
+					continue
+				}
+				offset, length := descriptors[index].OffsetLen()
+				end := uint64(offset) + uint64(length)
+				if end > uint64(len(v.area)) {
+					return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
+						"varlen vector descriptor is outside its area",
+					)
+				}
+				span := areaSpan{offset: offset, length: length}
+				if compactOffset, ok := seen[span]; ok {
+					canonicalOffset[index] = compactOffset
+					continue
+				}
+				if uint64(length) > maxWireBuffer-areaLength {
+					return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
+						"canonical varlen area exceeds marshal format",
+					)
+				}
+				canonicalOffset[index] = uint32(areaLength)
+				canonicalFirst[index] = true
+				seen[span] = uint32(areaLength)
+				areaLength += uint64(length)
 			}
-			offset, length := descriptors[index].OffsetLen()
-			end := uint64(offset) + uint64(length)
-			if end > uint64(len(v.area)) {
-				return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-					"varlen vector descriptor is outside its area",
-				)
-			}
-			span := areaSpan{offset: offset, length: length}
-			if compactOffset, ok := seen[span]; ok {
-				canonicalOffset[index] = compactOffset
-				continue
-			}
-			if uint64(length) > maxWireBuffer-areaLength {
-				return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-					"canonical varlen area exceeds marshal format",
-				)
-			}
-			canonicalOffset[index] = uint32(areaLength)
-			canonicalFirst[index] = true
-			seen[span] = uint32(areaLength)
-			areaLength += uint64(length)
 		}
 	}
 	normalizeNullVarlen := false
@@ -1251,6 +1269,7 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 		areaLength:           uint32(areaLength),
 		nullLength:           uint32(nullLength),
 		canonicalVarlen:      canonicalVarlen,
+		canonicalDisjoint:    disjoint,
 		normalizedVarlenData: normalizedVarlenData,
 		canonicalOffset:      canonicalOffset,
 		canonicalFirst:       canonicalFirst,
@@ -1262,17 +1281,18 @@ func isVarlenaMarshalType(oid types.T) bool {
 	return vectorTypeOps[oid].varlen
 }
 
-// requiresCanonicalVarlenMarshal keeps the original bulk wire image for an
-// ordinary owned vector whose area layout has already been proven safe. A
-// borrowed/aliased area or a window retaining a larger source area still takes
-// the canonical path so offsets and payload reachability are validated before
-// they are written. Ordinary nullable vectors stay on the bulk path; stale
-// non-small NULL descriptors are normalized by PrepareMarshalBinary.
-func (v *Vector) requiresCanonicalVarlenMarshal(dataLength uint64) bool {
-	if !isVarlenaMarshalType(v.typ.Oid) || dataLength == 0 {
-		return false
+// varlenaMarshalState reports whether canonical encoding is required, whether
+// live payloads are disjoint, and their total size. Borrowed areas with
+// unreferenced bytes and aliased payloads need canonical encoding.
+func (v *Vector) varlenaMarshalState(dataLength uint64) (canonical, disjoint bool, used uint64) {
+	if !isVarlenaMarshalType(v.typ.Oid) {
+		return false, false, 0
 	}
-	return !v.VarlenaAreaIsDisjoint()
+	if dataLength == 0 {
+		return v.IsReadOnly() && len(v.area) != 0, true, 0
+	}
+	disjoint, used = v.varlenaAreaUsage()
+	return !disjoint || v.IsReadOnly() && used != uint64(len(v.area)), disjoint, used
 }
 
 func (v *Vector) MarshalBinarySize() (int, error) {
@@ -1309,16 +1329,23 @@ func (p MarshalBinaryPlan) MarshalTo(w io.Writer) error {
 	}
 	if p.dataLength > 0 {
 		if p.canonicalVarlen {
+			var encoded [types.VarlenaSize]byte
+			var nextOffset uint32
 			for index, descriptor := range MustFixedColNoTypeCheck[types.Varlena](v) {
 				canonical := descriptor
 				if v.IsNull(uint64(index)) {
 					canonical = types.Varlena{}
 				} else if !descriptor.IsSmall() {
 					_, length := descriptor.OffsetLen()
-					canonical.SetOffsetLen(p.canonicalOffset[index], length)
+					if p.canonicalDisjoint {
+						canonical.SetOffsetLen(nextOffset, length)
+						nextOffset += length
+					} else {
+						canonical.SetOffsetLen(p.canonicalOffset[index], length)
+					}
 				}
-				bytes := unsafe.Slice((*byte)(unsafe.Pointer(&canonical)), types.VarlenaSize)
-				if err := types.WriteFull(w, bytes); err != nil {
+				copy(encoded[:], unsafe.Slice((*byte)(unsafe.Pointer(&canonical)), types.VarlenaSize))
+				if err := types.WriteFull(w, encoded[:]); err != nil {
 					return err
 				}
 			}
@@ -1339,7 +1366,7 @@ func (p MarshalBinaryPlan) MarshalTo(w io.Writer) error {
 	if p.areaLength > 0 {
 		if p.canonicalVarlen {
 			for index, descriptor := range MustFixedColNoTypeCheck[types.Varlena](v) {
-				if v.IsNull(uint64(index)) || descriptor.IsSmall() || !p.canonicalFirst[index] {
+				if v.IsNull(uint64(index)) || descriptor.IsSmall() || (!p.canonicalDisjoint && !p.canonicalFirst[index]) {
 					continue
 				}
 				offset, length := descriptor.OffsetLen()

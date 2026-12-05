@@ -127,8 +127,8 @@ def test_adopted_engine_preserves_legacy_string_execution(mysql_transport):
         'snapshot%%name',
         'snapshot%s',
         'snapshot%(id)s',
-        'snapshot__[POSTCOMPILE_id]',
-        'snapshot__[POSTCOMPILE_ids]',
+        'snapshot__[postcompile_id]',
+        'snapshot__[postcompile_ids]',
         "quo'te%漢",
     ],
 )
@@ -169,6 +169,49 @@ def test_snapshot_driver_formatting_preserves_identity(mysql_transport, snapshot
             check(session)
     assert all(cache[key] is value for key, value in warmed.items())
     assert statement._annotations['matrixone_snapshot'] == snapshot
+
+
+@pytest.mark.parametrize('snapshot', ['snapshot__[POSTCOMPILE_id]', 'snapshot__[POSTCOMPILE_ids]'])
+def test_snapshot_reserved_compiler_marker_fails_closed_or_stays_literal(mysql_transport, snapshot):
+    # CREATE SNAPSHOT stores identifiers in lowercase. This uppercase marker
+    # is deliberately hostile input, not a stored snapshot name.
+    engine, wire, _ = mysql_transport
+    table = sa.table('t', sa.column('id'))
+    statement = with_snapshot(
+        select(table.c.id).where(table.c.id.in_(sa.bindparam('ids', [7, 8], expanding=True))), snapshot
+    )
+    try:
+        sa.select(sa.literal(snapshot).render_literal_execute()).compile(
+            dialect=engine.dialect, compile_kwargs={'render_postcompile': True}
+        )
+        upstream_rejects = False
+    except sa.exc.CompileError as error:
+        assert 'reserved for SQLAlchemy placeholder tokens' in str(error)
+        upstream_rejects = True
+    client = Client.from_engine(engine, logger=Mock(), sql_log_mode='off')
+    if upstream_rejects:
+        # Newer SQLAlchemy rejects its internal marker even in literal-execute
+        # values; the annotated query must not reach the DBAPI.
+        with pytest.raises(QueryError, match='reserved for SQLAlchemy placeholder tokens') as exc:
+            client.execute(statement)
+        error = exc.value
+        assert isinstance(error.__cause__, sa.exc.StatementError)
+        assert isinstance(error.__cause__.__cause__, sa.exc.CompileError)
+        assert not any('snapshot =' in sql for sql in wire)
+    else:
+        # Older SQLAlchemy accepts it; no part may be treated as a bind marker.
+        result = client.execute(statement)
+        assert result.scalar() == 1
+        assert "{snapshot = '" + snapshot + "'}" in wire[-1]
+        assert 't.id IN (7, 8)' in wire[-1]
+    for compile_sql in (compile_select_to_sql, compile_expression, _query_to_sql):
+        if upstream_rejects:
+            with pytest.raises((sa.exc.CompileError, ValueError), match='reserved for SQLAlchemy placeholder tokens'):
+                compile_sql(statement)
+        else:
+            sql = compile_sql(statement)
+            assert "{snapshot = '" + snapshot + "'}" in sql
+            assert 't.id IN (7, 8)' in sql
 
 
 @pytest.mark.parametrize('owner', ['client', 'session'])
@@ -225,7 +268,7 @@ async def test_async_driver_tuple_with_collection_first_item_is_single_execution
 
 @pytest.mark.parametrize(
     'snapshot',
-    ['snapshot%name', 'snapshot%%name', 'snapshot%s', 'snapshot%(id)s', 'snapshot__[POSTCOMPILE_id]', "quo'te%漢"],
+    ['snapshot%name', 'snapshot%%name', 'snapshot%s', 'snapshot%(id)s', 'snapshot__[postcompile_id]', "quo'te%漢"],
 )
 def test_snapshot_raw_export_sql_keeps_original_percents(mysql_transport, snapshot):
     engine, wire, formatter = mysql_transport

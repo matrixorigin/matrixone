@@ -27,12 +27,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
 func TestTopOrderedResidentDoesNotRequireSpillResources(t *testing.T) {
-	for _, resource := range []string{"disk", "fd"} {
-		t.Run(resource, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name     string
+		resource string
+		window   uint64
+	}{
+		{name: "disk, large reclamation", resource: "disk", window: 1024},
+		{name: "fd, large reclamation", resource: "fd", window: 1024},
+		{name: "disk, bounded reclamation", resource: "disk", window: 320},
+		{name: "fd, bounded reclamation", resource: "fd", window: 320},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			expr := newExpression(0)
 			expr.Typ.Id = int32(types.T_varchar)
 			tc := newTestCase(t, mpool.MustNewZero(), []types.Type{types.T_varchar.ToType()}, 2,
@@ -40,7 +50,7 @@ func TestTopOrderedResidentDoesNotRequireSpillResources(t *testing.T) {
 			tc.arg.WithOrderedOutput()
 			// Twelve improving keys cross this window; the two live winners fit.
 			// Reclamation, not input-sized replacement history, must bound memory.
-			tc.arg.ctr.residentByteLimit = 1024
+			tc.arg.ctr.residentByteLimit = scenario.window
 			state := installTopTestAllocation(t, tc.arg, tc.proc, 4<<20)
 			t.Cleanup(func() {
 				if tc.arg.NumChildren() > 0 {
@@ -51,7 +61,7 @@ func TestTopOrderedResidentDoesNotRequireSpillResources(t *testing.T) {
 				tc.proc.Free()
 				require.Zero(t, tc.proc.Mp().CurrNB())
 			})
-			if resource == "disk" {
+			if scenario.resource == "disk" {
 				blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap())
 				require.NoError(t, err)
 				t.Cleanup(func() { blocker.Release() })
@@ -89,13 +99,148 @@ func TestTopOrderedResidentDoesNotRequireSpillResources(t *testing.T) {
 				require.False(t, tc.arg.ctr.spilling)
 				require.Nil(t, tc.arg.ctr.spillFile)
 				require.Zero(t, tc.arg.ctr.spillOffset)
-				require.LessOrEqual(t, tc.arg.ctr.residentBytes, uint64(1024))
+				require.LessOrEqual(t, tc.arg.ctr.residentBytes, scenario.window)
 				result, err = vm.Exec(tc.arg, tc.proc)
 				require.NoError(t, err)
 				require.Nil(t, result.Batch)
 				tc.arg.GetChildren(0).Free(tc.proc, false, nil)
 				tc.arg.Reset(tc.proc, false, nil)
 				require.Zero(t, state.account.Snapshot().Used)
+			}
+		})
+	}
+}
+
+func TestTopResidentSkipsUnproductiveCompaction(t *testing.T) {
+	tc := newTestCase(t, mpool.MustNewZero(), []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}, 10,
+		[]*plan.OrderBySpec{{Expr: newExpression(0)}})
+	tc.arg.ctr.residentByteLimit = 1200
+	state := installTopTestAllocation(t, tc.arg, tc.proc, 4<<20)
+	var runErr error
+	t.Cleanup(func() {
+		tc.arg.Free(tc.proc, runErr != nil, runErr)
+		finalizeTopTestAllocation(t, tc.arg, state)
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	})
+	require.NoError(t, tc.arg.Prepare(tc.proc))
+	tc.arg.ctr.n = 2
+	feed := func(key int64) error {
+		bat := newNullableVarcharTopBatch(t, tc.proc, key, bytes.Repeat([]byte("x"), 64), false)
+		defer bat.Clean(tc.proc.Mp())
+		return tc.arg.ctr.build(tc.arg, bat, tc.proc, tc.arg.OpAnalyzer)
+	}
+	for key := int64(100); key < 110; key++ {
+		require.NoError(t, feed(key))
+	}
+	require.NoError(t, feed(1))
+	require.NoError(t, feed(2))
+	require.False(t, tc.arg.ctr.spilling)
+	// The next row still fits after compaction, but discarding the small
+	// replacement history would copy more than twice the estimated history.
+	runErr = feed(3)
+	require.NoError(t, runErr)
+	require.True(t, tc.arg.ctr.spilling)
+	result := vm.NewCallResult()
+	done, err := tc.arg.ctr.eval(tc.arg.ctr.limit, tc.arg.ctr.n, tc.proc, &result)
+	runErr = err
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Equal(t, []int64{1, 2, 3, 100, 101, 102, 103, 104, 105, 106},
+		vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0]))
+}
+
+func TestTopResidentCompactionFailure(t *testing.T) {
+	for _, scenario := range []struct {
+		name        string
+		sealed      bool
+		diskBlocked bool
+	}{
+		{name: "capacity falls back to spill"},
+		{name: "capacity and disk exhausted", diskBlocked: true},
+		{name: "sealed account remains terminal", sealed: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			mp, err := mpool.NewMPool("top-compaction-fallback", 4<<20, mpool.NoFixed)
+			require.NoError(t, err)
+			t.Cleanup(func() { mpool.DeleteMPool(mp) })
+			tc := newTestCase(t, mp, []types.Type{types.T_int64.ToType(), types.T_varchar.ToType()}, 2,
+				[]*plan.OrderBySpec{{Expr: newExpression(0)}})
+			tc.arg.ctr.residentByteLimit = 1400 << 10
+			state := installTopTestAllocation(t, tc.arg, tc.proc, 64<<20)
+			var runErr error
+			t.Cleanup(func() {
+				tc.arg.Free(tc.proc, runErr != nil, runErr)
+				finalizeTopTestAllocation(t, tc.arg, state)
+				tc.proc.Free()
+				require.Zero(t, mp.CurrNB())
+			})
+			require.NoError(t, tc.arg.Prepare(tc.proc))
+			tc.arg.ctr.n = 2
+			feed := func(key int64) error {
+				bat := newNullableVarcharTopBatch(t, tc.proc, key, bytes.Repeat([]byte{byte(key)}, 400<<10), false)
+				defer bat.Clean(tc.proc.Mp())
+				return tc.arg.ctr.build(tc.arg, bat, tc.proc, tc.arg.OpAnalyzer)
+			}
+			for _, key := range []int64{10, 11, 9} {
+				require.NoError(t, feed(key))
+			}
+			require.False(t, tc.arg.ctr.spilling)
+			if scenario.sealed {
+				owner := tc.arg.ctr.bat
+				state.account.Seal()
+				runErr = feed(8)
+				require.ErrorIs(t, runErr, mpool.ErrAllocationAccountSealed)
+				require.Same(t, owner, tc.arg.ctr.bat)
+				require.False(t, tc.arg.ctr.spilling)
+				require.Zero(t, state.generation.SpillDiskUsed())
+				require.Zero(t, state.generation.SpillFDUsed())
+				return
+			}
+
+			// Leave enough room for spill keys and references but not for another copy
+			// of the live payload during resident compaction.
+			pool := tc.arg.ctr.bufMP
+			free := pool.Cap() - pool.CurrNB()
+			require.Greater(t, free, int64(256<<10))
+			filler, err := pool.Alloc(int(free-(128<<10)), true)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				if filler != nil {
+					pool.Free(filler)
+				}
+			})
+			owner, used := tc.arg.ctr.bat, pool.CurrNB()
+			err = tc.arg.ctr.compactResident(tc.proc)
+			require.True(t, mpool.IsRetryableAllocationCapacity(err), err)
+			require.Same(t, owner, tc.arg.ctr.bat)
+			require.Equal(t, used, pool.CurrNB())
+			if scenario.diskBlocked {
+				blocker, err := state.generation.ReserveSpillDisk(state.generation.SpillDiskCap())
+				require.NoError(t, err)
+				t.Cleanup(func() { blocker.Release() })
+			}
+
+			runErr = feed(8)
+			if scenario.diskBlocked {
+				require.ErrorIs(t, runErr, process.ErrExecutionResourceAdmission)
+				require.Same(t, owner, tc.arg.ctr.bat)
+				require.False(t, tc.arg.ctr.spilling)
+				return
+			}
+			require.NoError(t, runErr)
+			require.True(t, tc.arg.ctr.spilling)
+			pool.Free(filler)
+			filler = nil
+
+			result := vm.NewCallResult()
+			done, err := tc.arg.ctr.eval(tc.arg.ctr.limit, tc.arg.ctr.n, tc.proc, &result)
+			runErr = err
+			require.NoError(t, err)
+			require.True(t, done)
+			require.Equal(t, []int64{8, 9}, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0]))
+			for row, key := range []byte{8, 9} {
+				require.Equal(t, bytes.Repeat([]byte{key}, 400<<10), result.Batch.Vecs[1].GetBytesAt(row))
 			}
 		})
 	}
