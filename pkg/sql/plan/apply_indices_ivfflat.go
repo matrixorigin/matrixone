@@ -1551,6 +1551,33 @@ func (builder *QueryBuilder) ivfPkJoinConditions(left, right *Expr, buildMembers
 	return []*Expr{match, sameKey}, nil
 }
 
+// isIvfLiteralPKRange identifies a VARCHAR PK BETWEEN that can qualify the
+// source keys as well as the entries. Its endpoints must be fixed literals.
+func isIvfLiteralPKRange(expr *plan.Expr, tag, pkPos int32) bool {
+	fn := expr.GetF()
+	if fn.GetFunc().GetObjName() != "between" || len(fn.GetArgs()) != 3 {
+		return false
+	}
+	if !exprIsCol(fn.Args[0], tag, pkPos) {
+		return false
+	}
+	for _, bound := range fn.Args[1:] {
+		// Binding BETWEEN can cast a string literal to the PK's width.
+		if cast := bound.GetF(); cast != nil {
+			if cast.GetFunc().GetObjName() != "cast" || len(cast.Args) != 2 ||
+				types.T(bound.Typ.Id) != types.T_varchar || cast.Args[1].GetT() == nil {
+				return false
+			}
+			bound = cast.Args[0]
+		}
+		lit := bound.GetLit()
+		if _, ok := lit.GetValue().(*plan.Literal_Sval); !ok || lit.Isnull || lit.Src != nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCtx *vectorSortContext, multiTableIndex *MultiTableIndex, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr) (int32, error) {
 
 	if !hasCompleteVectorPagination(vecCtx) || vecCtx.sortNode == nil || vecCtx.scanNode == nil {
@@ -1894,8 +1921,21 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	if canIndexOnly {
 		joinRootID = tableFuncNodeID
 	} else if pushdownEnabled {
-		// secondScanNode: copy original scanNode for JOIN(ivf, table)
-		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, remainingFilters)
+		producerFilters := remainingFilters
+		if len(serializedPushdownFilters) != 0 && vecCtx.rankOption.GetMode() == "pre" && !vecCtx.hasMembership && !asyncIndex &&
+			types.T(ivfCtx.pkType.Id) == types.T_varchar && len(scanNode.TableDef.Pkey.Names) == 1 &&
+			!slices.ContainsFunc(remainingFilters, scalarResultMayChangeWhenRepeated) {
+			// Keep a serialized PK range on the copied producer too, so the
+			// category index can discard out-of-range keys before membership
+			// without changing which rows reach a volatile predicate.
+			producerFilters = slices.Clip(remainingFilters)
+			for _, filter := range serializedPushdownFilters {
+				if isIvfLiteralPKRange(filter, scanNode.BindingTags[0], ivfCtx.pkPos) {
+					producerFilters = append(producerFilters, filter)
+				}
+			}
+		}
+		secondScanNodeID := builder.copyScanForIndexPrefilter(ctx, scanNode, producerFilters)
 		secondScanNode := builder.qry.Nodes[secondScanNodeID]
 		oldTag := scanNode.BindingTags[0]
 		newTag := secondScanNode.BindingTags[0]
