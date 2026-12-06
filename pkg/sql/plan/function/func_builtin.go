@@ -812,7 +812,10 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 			}
 			members = types.DecodeSetValues(enumStr)
 		} else {
-			members = strings.Split(enumStr, ",")
+			members, err = types.DecodeEnumMembers(enumStr, typ.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
 		}
 		for i := range members {
 			members[i] = sqlquote.String(members[i])
@@ -901,31 +904,32 @@ func moShowColUnique(constraintStr string, colName string) bool {
 // columns, so an empty or NULL label argument keeps the ordinary unsigned
 // integer identity. Geometry SRID annotations and JSON array declarations
 // share the attribute storage but never under these two OIDs.
-func internalDeclaredLabelCharLength(oid types.T, declaredLabels string) (int64, bool) {
-	switch oid {
+func internalDeclaredLabelCharLength(typ types.Type, declaredLabels string) (int64, bool, error) {
+	switch typ.Oid {
 	case types.T_enum:
-		if len(declaredLabels) == 0 {
-			return 0, true
+		members, err := types.DecodeEnumMembers(declaredLabels, typ.GetEnumEncoding())
+		if err != nil {
+			return 0, false, err
 		}
 		longest := 0
-		for _, member := range strings.Split(declaredLabels, ",") {
+		for _, member := range members {
 			if width := utf8.RuneCountInString(member); width > longest {
 				longest = width
 			}
 		}
-		return int64(longest), true
+		return int64(longest), true, nil
 	case types.T_uint64:
 		members := types.DecodeSetValues(declaredLabels)
 		if len(members) == 0 {
-			return 0, false
+			return 0, false, nil
 		}
 		length := int64(len(members) - 1)
 		for _, member := range members {
 			length += int64(utf8.RuneCountInString(member))
 		}
-		return length, true
+		return length, true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // builtInInternalIndexSubPart reports the retained prefix length of one
@@ -997,8 +1001,10 @@ func declaredLabelColumn(declaredLabels vector.FunctionParameterWrapper[types.Va
 	if labelNull {
 		return false
 	}
-	_, declared := internalDeclaredLabelCharLength(oid, functionUtil.QuickBytesToStr(labels))
-	return declared
+	if oid == types.T_enum {
+		return true
+	}
+	return oid == types.T_uint64 && len(types.DecodeSetValues(functionUtil.QuickBytesToStr(labels))) > 0
 }
 
 func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
@@ -1023,8 +1029,11 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(charLength, false); err != nil {
 							return err
 						}
@@ -1070,8 +1079,11 @@ func builtInInternalCharSize(parameters []*vector.Vector, result vector.Function
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(internalDeclaredLabelOctetLength(charLength), false); err != nil {
 							return err
 						}
@@ -1340,6 +1352,24 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 					return err
 				}
 				continue
+			case types.T_enum:
+				// ENUM carries its member collation in the same native type header,
+				// but zero denotes a physical value without a declared domain.
+				var identity int64
+				switch uint32(typ.Charset) {
+				case types.EnumCollationUTF8Bin:
+					identity = 1
+				case types.EnumCollationGeneralCI:
+					identity = 3
+				case types.EnumCollationUTF8MB4UnicodeCI:
+					identity = 5
+				}
+				if identity != 0 {
+					if err := rs.Append(identity, false); err != nil {
+						return err
+					}
+					continue
+				}
 			case types.T_varchar, types.T_char, types.T_text, types.T_datalink:
 				identity := int64(0)
 				switch typ.Charset {

@@ -2175,8 +2175,8 @@ func ctasViewTypeDefaultOrigin(typ plan.Type) (string, bool) {
 		return "''", true
 	}
 	if isEnumPlanType(&typ) {
-		elements := strings.Split(typ.Enumvalues, ",")
-		if len(elements) == 0 {
+		elements, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+		if err != nil || len(elements) == 0 {
 			return "", false
 		}
 		return "'" + formatStrInSingleQuotes(elements[0]) + "'", true
@@ -3132,6 +3132,14 @@ func buildCreateTable(
 			if err != nil {
 				return nil, err
 			}
+			if tableDef.EnumUnsupportedDefault != nil {
+				// The parser skeleton uses a supported default; retain the source
+				// table's durable default after its columns have been reconstructed.
+				definition := p.GetDdl().GetCreateTable().TableDef
+				definition.DefaultCharset = 0
+				definition.CollationVersion = 0
+				definition.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault)
+			}
 			// ConstructCreateTableSQL above rebuilds each index from its flat
 			// options only (session_vars is not an index option), so re-attach the
 			// source's algo_params.session_vars onto the clone — otherwise the
@@ -3213,7 +3221,7 @@ func buildCreateTable(
 		}
 	}
 
-	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols); err != nil {
+	if err = buildTableDefs(stmt, ctx, createTable, asSelectCols, isPrepareStmt); err != nil {
 		return nil, err
 	}
 	// The catalog stores MEDIUMINT using the existing 32-bit OIDs plus Width=24.
@@ -3771,6 +3779,7 @@ func normalizeLegacyTextCollationForCreateLike(tableDef *plan.TableDef) *plan.Ta
 	if clone.DefaultCharset == uint32(types.CharsetLegacy) {
 		clone.DefaultCharset = uint32(types.CharsetUTF8MB4Bin)
 	}
+	clone.EnumUnsupportedDefault = nil
 	for _, col := range clone.Cols {
 		switch types.T(col.Typ.Id) {
 		case types.T_char, types.T_varchar, types.T_text:
@@ -3849,7 +3858,7 @@ func createsExternalTable(stmt *tree.CreateTable) bool {
 		stmt.DataStreamParam != nil || stmt.ForeignParam != nil || stmt.KafkaParam != nil
 }
 
-func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef) error {
+func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *plan.CreateTable, asSelectCols []*ColDef, isPrepareStmt bool) error {
 	columnLimit := TableColumnCountLimit
 	columnLimit = max(columnLimit, defines.AlterCopyColumnLimit(ctx.GetContext(), createTable.Database, string(stmt.Table.ObjectName)))
 	if userColumnCount(asSelectCols, stmt.IsClusterTable) > columnLimit {
@@ -4178,6 +4187,40 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 							defaultDef = &copy
 						}
 						defaultValue, err = buildDefaultExprWithColumns(ddlExpressionContext(ctx, ctx.GetContext()), defaultDef, colType, ctx.GetProcess(), allColDefs, crc32CopyColumn(replay, colName))
+					}
+				}
+				if err != nil && isEnumPlanType(&colType) && moerr.IsMoErrCode(err, moerr.ErrInvalidDefault) {
+					deferDefault := stmt.IfNotExists || isPrepareStmt
+					// A preceding duplicate has a statement diagnostic of its own.
+					// Let the execution owner report it in column order.
+					for i := 0; i < genColIdx && !deferDefault; i++ {
+						previous := allColDefs[i]
+						if !isEnumPlanType(&previous.Typ) {
+							continue
+						}
+						members, decodeErr := types.DecodeEnumMembers(previous.Typ.Enumvalues, previous.Typ.GetEnumEncoding())
+						if decodeErr != nil {
+							return decodeErr
+						}
+						scanErr := members.WalkDuplicates(previous.Typ.EnumCollation, ctx.GetContext().Err, func(string) (bool, error) {
+							deferDefault = true
+							return true, nil
+						})
+						if scanErr != nil {
+							return scanErr
+						}
+					}
+					if deferDefault {
+						// The existing-table check belongs to execution, and a prepared
+						// statement can observe a different catalog at execution. This
+						// placeholder is never persisted when the CREATE proceeds.
+						if createTable.InvalidEnumDefaultColumn == "" {
+							createTable.InvalidEnumDefaultColumn = colNameOrigin
+						}
+						placeholder := makePlan2NullConstExprWithType()
+						placeholder.Typ = colType
+						defaultValue = &plan.Default{NullAbility: getColumnNullAbility(def), Expr: placeholder, OriginString: "NULL"}
+						err = nil
 					}
 				}
 				if err != nil {
@@ -5249,16 +5292,11 @@ func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colN
 		return bound, false
 	}
 	fn := bound.GetF()
-	if fn == nil || fn.Func == nil {
+	if !validMySQLSpecialDisplayCall(fn) {
 		return bound, false
 	}
-	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
-		return bound, false
-	}
-	if len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
-		return bound, false
-	}
-	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != colTypes[index].Enumvalues {
+	if fn.Args[1].Typ.Enumvalues != colTypes[index].Enumvalues ||
+		fn.Args[1].Typ.Charset != colTypes[index].Charset || fn.Args[1].Typ.EnumCollation != colTypes[index].EnumCollation {
 		return bound, false
 	}
 	colRef := fn.Args[1].GetCol()
@@ -5720,17 +5758,7 @@ func buildUniqueIndexTable(createTable *plan.CreateTable, indexInfos []*tree.Uni
 			colDef := &ColDef{
 				Name: catalog.IndexTablePrimaryColName,
 				Alg:  plan.CompressType_Lz4,
-				Typ: plan.Type{
-					// don't copy auto increment
-					Id:                       colMap[pkeyName].Typ.Id,
-					Width:                    colMap[pkeyName].Typ.Width,
-					Scale:                    colMap[pkeyName].Typ.Scale,
-					Charset:                  colMap[pkeyName].Typ.Charset,
-					CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-					CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-					CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-					CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-				},
+				Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 				Default: &plan.Default{
 					NullAbility:  false,
 					Expr:         nil,
@@ -5951,17 +5979,7 @@ func buildMasterSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, co
 		pkColDef := &ColDef{
 			Name: catalog.MasterIndexTablePrimaryColName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:                       colMap[pkeyName].Typ.Id,
-				Width:                    colMap[pkeyName].Typ.Width,
-				Scale:                    colMap[pkeyName].Typ.Scale,
-				Charset:                  colMap[pkeyName].Typ.Charset,
-				CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-				CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-				CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-				CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-			},
+			Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,
@@ -6137,17 +6155,7 @@ func buildRegularSecondaryIndexDef(ctx CompilerContext, indexInfo *tree.Index, c
 		colDef := &ColDef{
 			Name: catalog.IndexTablePrimaryColName,
 			Alg:  plan.CompressType_Lz4,
-			Typ: plan.Type{
-				// don't copy auto increment
-				Id:                       colMap[pkeyName].Typ.Id,
-				Width:                    colMap[pkeyName].Typ.Width,
-				Scale:                    colMap[pkeyName].Typ.Scale,
-				Charset:                  colMap[pkeyName].Typ.Charset,
-				CollationVersion:         colMap[pkeyName].Typ.CollationVersion,
-				CollationCoercibility:    colMap[pkeyName].Typ.CollationCoercibility,
-				CollationCoercibilitySet: colMap[pkeyName].Typ.CollationCoercibilitySet,
-				CollationMergeConflict:   colMap[pkeyName].Typ.CollationMergeConflict,
-			},
+			Typ:  indexTablePrimaryKeyPayloadType(colMap[pkeyName].Typ),
 			Default: &plan.Default{
 				NullAbility:  false,
 				Expr:         nil,

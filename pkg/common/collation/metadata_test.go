@@ -17,6 +17,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFormatTableDefault(t *testing.T) {
+	require.Empty(t, FormatTableDefault("", ""))
+	require.Equal(t, " DEFAULT COLLATE `utf8mb4_bin`", FormatTableDefault("", "utf8mb4_bin"))
+	require.Equal(t, " DEFAULT CHARACTER SET `latin``1` COLLATE `latin1_ci`", FormatTableDefault("latin`1", "latin1_ci"))
+}
+
 func TestCollationIdentityAndCompatibility(t *testing.T) {
 	cases := []struct {
 		name     string

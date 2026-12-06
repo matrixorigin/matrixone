@@ -15,8 +15,6 @@
 package function
 
 import (
-	"strconv"
-	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -299,83 +297,6 @@ func TestInsertIgnoreAdjustsMySQLSpecialTypeValues(t *testing.T) {
 	require.False(t, statementIgnore(nil))
 }
 
-func TestEnumValueIndexPreservesParseEnumSemantics(t *testing.T) {
-	for _, definition := range []string{
-		"low,LOW,2,high,high",
-		"K,K,Σ,ς,σ",
-	} {
-		index := buildEnumValueIndex(definition)
-		require.NotNil(t, index)
-		for _, input := range []string{
-			"low", "LOW", "LoW", "2", "0x2", "K", "k", "Σ", "ς", "σ",
-			"missing", "0", "65537", "18446744073709551615",
-		} {
-			want, wantTruncated, wantErr := types.ParseEnumAssignment(definition, input)
-			got, gotTruncated, gotErr := index.parse(input)
-			require.Equal(t, wantTruncated, gotTruncated)
-			require.Equal(t, want, got, "definition=%q input=%q", definition, input)
-			if wantErr == nil {
-				require.NoError(t, gotErr, "definition=%q input=%q", definition, input)
-			} else {
-				require.EqualError(t, gotErr, wantErr.Error(), "definition=%q input=%q", definition, input)
-			}
-		}
-	}
-
-	require.Nil(t, buildEnumValueIndex(""))
-	largeDefinition := strings.Repeat("a,", 1023) + "a"
-	require.Nil(t, buildEnumValueIndexForBatch(largeDefinition, 8))
-	require.Nil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g", 1024))
-	require.Nil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g,h", enumValueIndexMinRows-1))
-	require.NotNil(t, buildEnumValueIndexForBatch("a,b,c,d,e,f,g,h", enumValueIndexMinRows))
-}
-
-func BenchmarkEnumValueIndex(b *testing.B) {
-	for _, labelCount := range []int{8, 32, 64, 256, 512, 1024} {
-		labels := make([]string, labelCount)
-		for i := range labels {
-			labels[i] = "value" + strconv.Itoa(i)
-		}
-		definition := strings.Join(labels, ",")
-		batchSize := enumValueIndexMinRows
-		inputs := []struct {
-			name  string
-			value string
-		}{
-			{name: "exact", value: labels[len(labels)-1]},
-			{name: "case-insensitive", value: strings.ToUpper(labels[len(labels)-1])},
-			{name: "numeric", value: strconv.Itoa(labelCount)},
-		}
-		for _, input := range inputs {
-			prefix := strconv.Itoa(labelCount) + "-labels/" + strconv.Itoa(batchSize) + "-rows/" + input.name
-			b.Run(prefix+"/linear", func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					for row := 0; row < batchSize; row++ {
-						if _, err := types.ParseEnum(definition, input.value); err != nil {
-							b.Fatal(err)
-						}
-					}
-				}
-			})
-			b.Run(prefix+"/indexed", func(b *testing.B) {
-				b.ReportAllocs()
-				for i := 0; i < b.N; i++ {
-					index := buildEnumValueIndexForBatch(definition, batchSize)
-					if index == nil {
-						b.Fatal("batch should use the enum value index")
-					}
-					for row := 0; row < batchSize; row++ {
-						if _, truncated, err := index.parse(input.value); err != nil || truncated {
-							b.Fatal(err)
-						}
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestCastGeometryToSubtypeRejectMismatch(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	inputs := []FunctionTestInput{
@@ -590,8 +511,8 @@ func TestEmptyDomainVectorConversions(t *testing.T) {
 		ok, info := tc.RunAndFree()
 		require.True(t, ok, info)
 	}
-	run([]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1", ""}, []bool{false, false, true})}, NewFunctionTestResult(types.T_enum.ToType(), false, []types.Enum{1, 1, 0}, []bool{false, false, true}), CastValueToIndex)
-	run([]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{""}, nil), NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 0}, []bool{false, false, true})}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "", ""}, []bool{false, false, true}), CastIndexToValue)
+	run(enumAssignmentTestInputs(NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"1#0:"}, nil), NewFunctionTestInput(types.T_varchar.ToType(), []string{"", "1", ""}, []bool{false, false, true})), NewFunctionTestResult(types.T_enum.ToType(), false, []types.Enum{1, 1, 0}, []bool{false, false, true}), castCollatedEnumValueToIndex)
+	run([]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"1#0:"}, nil), NewFunctionTestInput(types.T_enum.ToType(), []types.Enum{0, 1, 0}, []bool{false, false, true}), NewFunctionTestConstInput(types.T_int64.ToType(), []int64{1}, nil)}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "", ""}, []bool{false, false, true}), castTaggedEnumIndexToValue)
 	run([]FunctionTestInput{NewFunctionTestConstInput(types.T_varchar.ToType(), []string{","}, nil), NewFunctionTestInput(types.T_uint64.ToType(), []uint64{0, 1, 0}, []bool{false, false, true})}, NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"", "", ""}, []bool{false, false, true}), CastSetIndexToValue)
 	proc.SetStmtProfile(&process.StmtProfile{})
 	proc.GetStmtProfile().SetStatementRuntimeProfile("Insert", "DML", true)

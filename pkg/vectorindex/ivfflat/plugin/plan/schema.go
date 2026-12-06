@@ -35,15 +35,20 @@ const maxIvfflatIncludeColumns = 10
 
 // copyIvfflatColumnType copies the physical type attributes that an IVF
 // secondary table needs from a source column.  Constraint and auto-increment
-// flags deliberately stay on the source table; Enumvalues is part of the
-// physical type, however, and omitting it creates an unusable ENUM(0) column.
+// flags deliberately stay on the source table. ENUM members, encoding and
+// collation are all needed to preserve the stored ordinal during backfill.
 func copyIvfflatColumnType(src plan.Type) plan.Type {
-	return plan.Type{
+	typ := plan.Type{
 		Id:         src.Id,
 		Width:      src.Width,
 		Scale:      src.Scale,
 		Enumvalues: src.Enumvalues,
 	}
+	if src.Id == int32(types.T_enum) {
+		typ.Charset = src.Charset
+		typ.EnumCollation = src.EnumCollation
+	}
+	return typ
 }
 
 func ivfflatIncludeColumnNames(indexInfo *tree.Index) []string {

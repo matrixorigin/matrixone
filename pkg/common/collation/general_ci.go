@@ -20,6 +20,7 @@ package collation
 
 import (
 	"bytes"
+	"encoding/binary"
 	"unicode/utf8"
 )
 
@@ -28,6 +29,30 @@ import (
 // weight every remaining character is measured against once the other key is
 // exhausted.
 const generalCISpaceWeight = 0x20
+
+// AppendGeneralCIKey writes the same non-padding weights as EqualGeneralCI.
+func AppendGeneralCIKey(dst []byte, value []byte) []byte {
+	for len(value) > 0 {
+		weight, size := NextGeneralCIWeight(value)
+		dst = binary.BigEndian.AppendUint32(dst, weight)
+		value = value[size:]
+	}
+	return dst
+}
+
+// EqualGeneralCI compares the non-padding weights used by ENUM member lookup.
+// The caller applies the input-only trailing-space rule before this comparison.
+func EqualGeneralCI(a, b []byte) bool {
+	for len(a) > 0 && len(b) > 0 {
+		left, leftSize := NextGeneralCIWeight(a)
+		right, rightSize := NextGeneralCIWeight(b)
+		if left != right {
+			return false
+		}
+		a, b = a[leftSize:], b[rightSize:]
+	}
+	return len(a) == 0 && len(b) == 0
+}
 
 // CompareGeneralCI compares two utf8mb4_general_ci values: PAD SPACE with one
 // case-folded weight per character and no multi-character expansions. Invalid
@@ -81,6 +106,9 @@ func CompareGeneralCI(a, b []byte) int {
 }
 
 func NextGeneralCIWeight(value []byte) (uint32, int) {
+	if value[0] < utf8.RuneSelf {
+		return uint32(plane00[value[0]]), 1
+	}
 	r, size := utf8.DecodeRune(value)
 	if r == utf8.RuneError && size == 1 {
 		// Invalid leading bytes live above the complete valid-rune weight range.

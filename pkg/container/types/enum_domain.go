@@ -16,6 +16,7 @@ package types
 
 import (
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -27,6 +28,61 @@ const (
 )
 
 type EnumMembers []string
+
+// EncodeEnumMembers records member boundaries without interpreting the bytes.
+// Every new ENUM column uses this encoding, including singleton empty domains.
+func EncodeEnumMembers(members []string) (string, uint32, error) {
+	if len(members) == 0 || len(members) > MaxEnumLen {
+		return "", 0, moerr.NewInvalidInputNoCtxf("invalid ENUM member count %d", len(members))
+	}
+	size := uint64(len(strconv.Itoa(len(members))) + 1)
+	for _, member := range members {
+		size += uint64(len(strconv.Itoa(len(member)))+1) + uint64(len(member))
+		if size > math.MaxUint32 {
+			return "", 0, moerr.NewInvalidInputNoCtx("ENUM member definition is too large")
+		}
+	}
+	if size > uint64(^uint(0)>>1) {
+		return "", 0, moerr.NewInvalidInputNoCtx("ENUM member definition exceeds addressable size")
+	}
+	var out strings.Builder
+	out.Grow(int(size))
+	out.WriteString(strconv.Itoa(len(members)))
+	out.WriteByte('#')
+	for _, member := range members {
+		out.WriteString(strconv.Itoa(len(member)))
+		out.WriteByte(':')
+		out.WriteString(member)
+	}
+	return out.String(), EnumEncodingFramed, nil
+}
+
+func ValidateEnumEncoding(encoding uint32) error {
+	if encoding > EnumEncodingFramed {
+		return moerr.NewInvalidInputNoCtxf("unsupported ENUM member encoding %d", encoding)
+	}
+	return nil
+}
+
+// GetEnumEncoding interprets the last header byte only for ENUM. For text
+// types that byte remains the collation revision.
+func (t Type) GetEnumEncoding() uint32 {
+	if t.Oid == T_enum {
+		return uint32(t.CollationVersion)
+	}
+	return 0
+}
+
+func (t *Type) SetEnumEncoding(encoding uint32) error {
+	if t.Oid != T_enum {
+		return moerr.NewInvalidInputNoCtx("ENUM encoding on a non-ENUM type")
+	}
+	if err := ValidateEnumEncoding(encoding); err != nil {
+		return err
+	}
+	t.CollationVersion = uint8(encoding)
+	return nil
+}
 
 // DecodeEnumMembers reads the explicitly tagged domain used by released 4.2
 // expressions. Framed members can contain commas and empty strings.

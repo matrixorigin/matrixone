@@ -94,12 +94,8 @@ func (builder *QueryBuilder) buildIndexStats(_ *tree.TableFunction, ctx *BindCon
 		cfg.PrimaryKey = source.Pkey.PkeyColName
 		for _, col := range source.Cols {
 			if col.Name == cfg.PrimaryKey {
-				// SERIAL receives an ENUM label from the expression binder.
-				// Decode that label so the comparison uses the same collation.
+				// Decode sampled keys using the same physical type SERIAL used.
 				cfg.SerializedKeyType = FormatColType(col.Typ)
-				if types.T(col.Typ.Id) == types.T_enum {
-					cfg.SerializedKeyType = "VARCHAR"
-				}
 				break
 			}
 		}

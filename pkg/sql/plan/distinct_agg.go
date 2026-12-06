@@ -87,13 +87,14 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 		oldGroupLen := len(node.GroupBy)
 		oldGroupBy := node.GroupBy
 		distinctArg := aggFunc.Args[0]
-		distinctArgNeedsPadSpaceKey := hasPadSpaceStringProvenance(distinctArg)
+		distinctArgNeedsEqualityKey := hasPadSpaceStringProvenance(distinctArg) ||
+			(functionID == function.COUNT && storedEnumDisplayType(distinctArg) != nil)
 		innerGroupBy := append(slices.Clone(oldGroupBy), distinctArg)
 		var innerGroupByHashKey []int32
-		hasPadSpaceGroupKey := hasPadSpacePhysicalGroupKey(node)
-		if hasPadSpaceGroupKey {
+		hasPhysicalGroupKey := hasSemanticPhysicalGroupKey(node)
+		if hasPhysicalGroupKey {
 			innerGroupByHashKey = slices.Clone(node.GroupByHashKey)
-			if !distinctArgNeedsPadSpaceKey {
+			if !distinctArgNeedsEqualityKey {
 				innerGroupByHashKey = append(innerGroupByHashKey, int32(oldGroupLen))
 			}
 		} else {
@@ -101,16 +102,16 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 			builder.determineGroupByHashKey(candidate)
 			innerGroupByHashKey = candidate.GroupByHashKey
 		}
-		if distinctArgNeedsPadSpaceKey &&
-			(hasPadSpaceGroupKey || hashKeyContains(innerGroupByHashKey, int32(oldGroupLen)) || len(innerGroupByHashKey) == 0) {
-			physicalKeys, err := builder.buildPadSpacePhysicalKeyList(
+		if distinctArgNeedsEqualityKey &&
+			(hasPhysicalGroupKey || hashKeyContains(innerGroupByHashKey, int32(oldGroupLen)) || len(innerGroupByHashKey) == 0) {
+			physicalKeys, err := builder.buildPhysicalEqualityKeyList(
 				[]*plan.Expr{distinctArg}, []bool{true},
 			)
 			if err != nil {
 				return err
 			}
 			physicalKeyPos := int32(len(innerGroupBy))
-			if hasPadSpaceGroupKey {
+			if hasPhysicalGroupKey {
 				innerGroupByHashKey = append(innerGroupByHashKey, physicalKeyPos)
 			} else if len(innerGroupByHashKey) == 0 {
 				innerGroupByHashKey = make([]int32, oldGroupLen, oldGroupLen+1)
@@ -132,7 +133,7 @@ func (builder *QueryBuilder) optimizeDistinctAgg(nodeID int32) error {
 		// has a separate physical key, so retain the local pre-dedup topology and
 		// distribute that canonical key instead of the visible representation.
 		distinctKeyShuffleCol := int32(oldGroupLen)
-		if distinctArgNeedsPadSpaceKey {
+		if distinctArgNeedsEqualityKey {
 			distinctKeyShuffleCol = int32(len(innerGroupBy) - 1)
 		}
 		useDistinctKeyPreAgg := functionID == function.COUNT &&
@@ -236,6 +237,18 @@ func normalizeUnrewrittenDistinctAggArguments(ctx context.Context, node *plan.No
 		}
 		for i := range f.Args {
 			var err error
+			if functionID == function.COUNT {
+				var key *plan.Expr
+				var isEnum bool
+				key, isEnum, err = enumEqualityKey(ctx, f.Args[i])
+				if err != nil {
+					return err
+				}
+				if isEnum {
+					f.Args[i] = key
+					continue
+				}
+			}
 			f.Args[i], err = appendPadSpaceComparisonCastIfNeeded(ctx, f.Args[i])
 			if err != nil {
 				return err
@@ -245,11 +258,12 @@ func normalizeUnrewrittenDistinctAggArguments(ctx context.Context, node *plan.No
 	return nil
 }
 
-// A PAD SPACE physical group key is a semantic equality key, not a functional
-// dependency proof. A rewritten DISTINCT argument must therefore extend it.
-func hasPadSpacePhysicalGroupKey(node *plan.Node) bool {
+// A semantic equality key is not a functional dependency proof. A rewritten
+// DISTINCT argument must therefore extend it.
+func hasSemanticPhysicalGroupKey(node *plan.Node) bool {
 	for _, pos := range node.GroupByHashKey {
-		if pos >= 0 && int(pos) < len(node.GroupBy) && isCastOverload(node.GroupBy[pos], 3) {
+		if pos >= 0 && int(pos) < len(node.GroupBy) &&
+			(isCastOverload(node.GroupBy[pos], 3) || isEnumPlanType(&node.GroupBy[pos].Typ)) {
 			return true
 		}
 	}
