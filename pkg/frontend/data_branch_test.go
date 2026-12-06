@@ -43,6 +43,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -2472,7 +2473,7 @@ func TestDataBranchGetRelationsUsesOpeningTransactionSnapshots(t *testing.T) {
 				txnOp := backgroundTxn
 				wantObserved, wantOpened := foreground, background
 				if pin {
-					hint = newMoTimestampHint(pinned.Physical())
+					hint = newMoTimestampHint(timestamp.Timestamp{PhysicalTime: pinned.Physical(), LogicalTime: pinned.Logical()})
 					txnOp = mock_frontend.NewMockTxnOperator(ctrl)
 					backgroundTxn.EXPECT().CloneSnapshotOp(pinned.ToTimestamp()).Return(txnOp)
 					txnOp.EXPECT().SnapshotTS().Return(pinned.ToTimestamp())

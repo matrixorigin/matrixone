@@ -118,9 +118,9 @@ func TestGeneratedCloneRestoreSnapshotTS(t *testing.T) {
 	for _, test := range []struct {
 		name       string
 		optionBits uint32
-		want       int64
+		want       timestamp.Timestamp
 	}{
-		{name: "autocommit keeps generated timestamp", want: 42},
+		{name: "autocommit keeps generated timestamp", want: timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7}},
 		{name: "explicit transaction keeps shared visibility", optionBits: OPTION_BEGIN},
 		{name: "autocommit disabled keeps shared visibility", optionBits: OPTION_NOT_AUTOCOMMIT},
 	} {
@@ -128,7 +128,7 @@ func TestGeneratedCloneRestoreSnapshotTS(t *testing.T) {
 			ses := &Session{feSessionImpl: feSessionImpl{
 				txnHandler: &TxnHandler{optionBits: test.optionBits},
 			}}
-			require.Equal(t, test.want, generatedCloneRestoreSnapshotTS(ses, 42))
+			require.Equal(t, test.want, generatedCloneRestoreSnapshotTS(ses, timestamp.Timestamp{PhysicalTime: 42, LogicalTime: 7}))
 		})
 	}
 }
@@ -1236,7 +1236,7 @@ func Test_prepareCloneViewSnapshot(t *testing.T) {
 		Tenant: &plan.SnapshotTenant{TenantID: 1001},
 	}
 
-	rewritten := prepareCloneViewSnapshot(original, 42)
+	rewritten := prepareCloneViewSnapshot(original, timestamp.Timestamp{PhysicalTime: 42})
 	require.NotNil(t, rewritten)
 	require.NotNil(t, rewritten.TS)
 	require.Equal(t, int64(42), rewritten.TS.PhysicalTime)
@@ -1247,15 +1247,15 @@ func Test_prepareCloneViewSnapshot(t *testing.T) {
 		TS:     &timestamp.Timestamp{PhysicalTime: 99},
 		Tenant: &plan.SnapshotTenant{TenantID: 2002},
 	}
-	require.Same(t, valid, prepareCloneViewSnapshot(valid, 42))
+	require.Same(t, valid, prepareCloneViewSnapshot(valid, timestamp.Timestamp{PhysicalTime: 42}))
 
-	fromNil := prepareCloneViewSnapshot(nil, 24)
+	fromNil := prepareCloneViewSnapshot(nil, timestamp.Timestamp{PhysicalTime: 24})
 	require.NotNil(t, fromNil)
 	require.NotNil(t, fromNil.TS)
 	require.Equal(t, int64(24), fromNil.TS.PhysicalTime)
 	require.Nil(t, fromNil.Tenant)
 
-	require.Nil(t, prepareCloneViewSnapshot(nil, 0))
+	require.Nil(t, prepareCloneViewSnapshot(nil, timestamp.Timestamp{PhysicalTime: 0}))
 }
 
 func Test_rewriteCloneViewInfos(t *testing.T) {

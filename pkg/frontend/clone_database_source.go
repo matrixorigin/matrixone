@@ -576,6 +576,13 @@ func collectCloneDatabaseSource(
 	// the caller's snapshot still names the subscriber's logical database.
 	snapshot := accounts.snapshot
 	requestSnapshot := snapshot
+	if stmt.AtTsExpr == nil && cloneUsesCallerSISnapshot(ctx, ses) {
+		// Catalog discovery belongs to the caller's SI view even when target
+		// writes are owned by a private RC transaction.
+		reader := ses.GetShareTxnBackgroundExec(ctx, false)
+		defer reader.Close()
+		bh = reader
+	}
 
 	srcDBName := stmt.SrcDatabase.String()
 	subMeta, err := ses.GetTxnCompileCtx().GetSubscriptionMeta(srcDBName, snapshot)
