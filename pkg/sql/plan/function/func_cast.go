@@ -10219,6 +10219,16 @@ func strToStr(
 			return err
 		}
 	}
+	// Without padding or assignment diagnostics a CHAR value that already
+	// fits needs no conversion. Byte length is a sufficient (not necessary)
+	// proof of the rune bound, including for malformed UTF-8.
+	if toType.Oid == types.T_char && destLen > 0 && !padSetOperationChar &&
+		(mode == castModeSetOperation || mode == castModeComparison || mode == castModeNormal) &&
+		from.GetSourceVector().GetType().Eq(toType) && totype == toType {
+		if done, err := to.TryAppendInlineBytes(from.GetSourceVector(), length, destLen); done {
+			return err
+		}
+	}
 	var i uint64
 	var l = uint64(length)
 	// Here cast using cast(data_type as binary[(n)]).

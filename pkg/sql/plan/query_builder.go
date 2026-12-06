@@ -4628,7 +4628,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		rootID, _ = builder.fuseScalarAggregates(rootID)
-		builder.splitAvgAggregates(rootID)
+		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
@@ -4680,13 +4680,16 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		rootID = builder.applyAssociativeLaw(rootID)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
-		rootID = builder.pushDownGroupedSums(rootID)
+		rootID = builder.pushDownGroupedMeasures(rootID)
 		// Preserve INNER-join reordering before introducing an existence boundary.
 		// Otherwise a set arm can retain fact multiplicity behind a dimension SEMI.
 		builder.reduceSetMembershipJoins(rootID, i)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.pushdownSemiAntiJoins(rootID)
 		rootID = builder.removeImpliedSemiJoins(rootID)
+		if builder.groupUnequalWitnesses(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		// Keep qualification as SEMI through join ordering and pushdown before
 		// carrying its grouped measure through the surviving dimension joins.
 		if builder.reuseGroupedMeasures(rootID) {
@@ -4759,8 +4762,6 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		rootID = builder.shareSplitAvgAggregates(rootID)
-		builder.qry.Steps[i] = rootID
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)
@@ -4785,6 +4786,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	applyLockTableFallback(builder)
+	thresholdCatalog := thresholdMembershipCatalog(builder.qry)
 
 	for i := range builder.qry.Steps {
 		rootID := builder.qry.Steps[i]
@@ -4868,6 +4870,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	builder.hintQueryType()
+	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err
 	}

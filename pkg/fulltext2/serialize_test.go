@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -33,30 +34,17 @@ func TestDecodeBlockPositionsVarintParity(t *testing.T) {
 	}
 	valid = append(valid, 0x80, 0, 0, 2, 1, 2)
 
-	out := [][]int32{{99, 99}, {99}, {99, 99}, {99}}
 	check := func(input []byte) {
 		data := input
-		want := make([][]int32, len(out))
-		for doc := range want {
-			want[doc] = []int32{}
-			pc, n := binary.Uvarint(data)
-			if n <= 0 {
-				continue
-			}
-			data = data[n:]
-			var prev int32
-			for range min(pc, uint64(len(data))) {
-				gap, n := binary.Uvarint(data)
-				if n <= 0 {
-					break
-				}
-				data = data[n:]
-				prev += int32(gap)
-				want[doc] = append(want[doc], prev)
-			}
+		pos := []int32{99, 99}
+		for slot := range 4 {
+			want, rest := referenceDocPositions(data)
+			got, afterDecode := decodeDocPositions(data, pos)
+			require.True(t, slices.Equal(want, got), "input %x slot %d: got %v, want %v", input, slot, got, want)
+			require.Equal(t, rest, afterDecode, "input %x slot %d after decode", input, slot)
+			require.Equal(t, rest, skipDocPositions(data), "input %x slot %d after skip", input, slot)
+			pos, data = got, rest
 		}
-		decodeBlockPositions(input, out)
-		require.Equal(t, want, out, "input %x", input)
 	}
 	for _, input := range [][]byte{
 		valid,
@@ -64,6 +52,7 @@ func TestDecodeBlockPositionsVarintParity(t *testing.T) {
 		{6, 0x80, 1, 5}, // count exceeds remaining bytes
 		append([]byte{1}, bytes.Repeat([]byte{0xff}, 11)...), // overflowing gap
 		bytes.Repeat([]byte{0xff}, 11),                       // overflowing count
+		append(append([]byte{2, 1, 1, 1, 9, 2, 7}, bytes.Repeat([]byte{0xff}, 9)...), 2, 1, 3),
 		nil,
 	} {
 		check(input)
@@ -72,6 +61,52 @@ func TestDecodeBlockPositionsVarintParity(t *testing.T) {
 	for n := range valid {
 		check(valid[:n])
 	}
+}
+
+func TestDecodeDocPositionsColdGrowth(t *testing.T) {
+	const firstCount = 4096
+	var block []byte
+	for count := firstCount; count < firstCount+BlockSize; count++ {
+		block = binary.AppendUvarint(block, uint64(count))
+		block = append(block, bytes.Repeat([]byte{1}, count)...)
+	}
+
+	allocs := testing.AllocsPerRun(5, func() {
+		data := block
+		var pos []int32 // Cold buffer on every pass, independent of sync.Pool.
+		for count := firstCount; count < firstCount+BlockSize; count++ {
+			pos, data = decodeDocPositions(data, pos)
+			if len(pos) != count || pos[count-1] != int32(count) {
+				t.Fatalf("wrong positions at count %d", count)
+			}
+		}
+		if len(data) != 0 {
+			t.Fatal("position block was not consumed")
+		}
+	})
+	require.LessOrEqual(t, allocs, 4.0, "position scratch must amortize growth across increasing counts")
+}
+
+// Reference one iteration of the original block decoder, including its
+// byte-consumption rules on malformed counts and gaps.
+func referenceDocPositions(data []byte) ([]int32, []byte) {
+	pc, n := binary.Uvarint(data)
+	if n <= 0 {
+		return nil, data
+	}
+	data = data[n:]
+	var pos []int32
+	var prev int32
+	for range min(pc, uint64(len(data))) {
+		gap, n := binary.Uvarint(data)
+		if n <= 0 {
+			break
+		}
+		data = data[n:]
+		prev += int32(gap)
+		pos = append(pos, prev)
+	}
+	return pos, data
 }
 
 // buildSegment assembles a build-side segment directly (as the build sink will).

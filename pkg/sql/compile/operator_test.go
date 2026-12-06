@@ -189,6 +189,41 @@ func TestIdentityProjectionOfChild(t *testing.T) {
 	require.False(t, isIdentityProjectionOfChild(nonIdentity, child))
 }
 
+func TestHashBuildRowSelectionsForMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		kind                               plan.Node_JoinType
+		right, residual, buildOutput, want bool
+	}{
+		{name: "left semi", kind: plan.Node_SEMI},
+		{name: "left anti", kind: plan.Node_ANTI},
+		{name: "right semi tracks matches", kind: plan.Node_SEMI, right: true, want: true},
+		{name: "residual checks build rows", kind: plan.Node_ANTI, residual: true, want: true},
+		{name: "build row projected", kind: plan.Node_SEMI, buildOutput: true, want: true},
+		{name: "inner preserves duplicates", kind: plan.Node_INNER, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := hashjoin.NewArgument()
+			defer j.Release()
+			j.JoinType, j.IsRightJoin = tc.kind, tc.right
+			j.EqConds = [][]*plan.Expr{{makeMarkJoinTestColumn(0, 0, false)}, {makeMarkJoinTestColumn(1, 0, false)}}
+			j.ResultCols = []colexec.ResultPos{colexec.NewResultPos(0, 0)}
+			if tc.buildOutput {
+				j.ResultCols[0] = colexec.NewResultPos(1, 0)
+			}
+			if tc.residual {
+				j.NonEqCond = &plan.Expr{}
+			}
+			b := constructBroadcastHashBuild(j, nil, 1)
+			defer b.Release()
+			sh := constructShuffleHashBuild(&plan.Node{}, j, nil)
+			defer sh.Release()
+			require.Equal(t, tc.want, b.NeedAllocateSels)
+			require.Equal(t, tc.want, sh.NeedAllocateSels)
+		})
+	}
+}
+
 func TestJoinHashBuildTopologyPinsSpillToSingleConsumer(t *testing.T) {
 	operators := []vm.Operator{
 		&hashjoin.HashJoin{EqConds: [][]*plan.Expr{{}, {}}},
