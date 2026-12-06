@@ -119,16 +119,44 @@ func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 	_, err = index.Parse("65537 ")
 	require.Error(t, err)
 
-	// Identity zero retains the existing legacy conversion behavior.
+	// A new assignment to a released domain cannot wrap an out-of-range ordinal.
 	legacy := EnumMembers{"a", "b"}
-	value, err := legacy.ParseCollated("65537", EnumCollationLegacy)
+	lookup, err := NewEnumLookup(legacy, EnumCollationLegacy, false)
 	require.NoError(t, err)
-	require.Equal(t, Enum(1), value)
+	_, err = lookup.Parse("65537")
+	require.Error(t, err)
 	_, err = legacy.ParseCollated("65537 ", EnumCollationLegacy)
 	require.Error(t, err)
 }
 
 // Include index construction in every batch, as the expression evaluator does.
+func TestEnumNumericTextUsesDecimalOrdinal(t *testing.T) {
+	members := EnumMembers{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	for _, identity := range []uint32{EnumCollationUTF8Bin, EnumCollationGeneralCI} {
+		for _, tc := range []struct {
+			text string
+			want Enum
+			bad  bool
+		}{
+			{"1", 1, false}, {"01", 1, false}, {"+1", 1, false},
+			{" 1 ", 1, false}, {"    1", 1, false}, {"     1", 0, true},
+			{"0", 0, false}, {"-0", 0, false}, {"00000", 0, false},
+			{"000001", 0, true}, {"1\t", 0, true}, {"\t1", 1, false},
+			{"0x1", 0, true}, {"0b1", 0, true},
+			{"1_0", 0, true}, {"1.0", 0, true}, {"1e0", 0, true},
+			{"65537", 0, true},
+		} {
+			got, err := members.ParseCollated(tc.text, identity)
+			if tc.bad {
+				require.Error(t, err, "identity=%d input=%q", identity, tc.text)
+			} else {
+				require.NoError(t, err, "identity=%d input=%q", identity, tc.text)
+				require.Equal(t, tc.want, got, "identity=%d input=%q", identity, tc.text)
+			}
+		}
+	}
+}
+
 func BenchmarkEnumCollatedAssignment(b *testing.B) {
 	for _, tc := range []struct {
 		rows, labels int

@@ -94,3 +94,43 @@ func TestWarningDiagnosticBatchSuppressionAndDiscard(t *testing.T) {
 	require.Zero(t, total)
 	require.Empty(t, records)
 }
+
+func TestWarningDiagnosticChildTransferAndClosedParent(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(4096)
+	parent := NewWarningDiagnosticBatch(2, true, budget)
+	child := parent.NewWarningDiagnosticBatch()
+	child.AddWarning(1265, func() string { return "child" })
+	child.AddWarning(1265, func() string { return "second" })
+	child.AddWarning(1265, func() string { t.Fatal("retention limit must avoid formatting"); return "" })
+	charged := budget.Used()
+	parent.PublishWarningDiagnosticBatch(child)
+	require.Equal(t, charged, budget.Used(), "same-budget transfer must not reserve twice")
+	total, records, owner, charge, _ := parent.Take()
+	require.EqualValues(t, 3, total)
+	require.Equal(t, []WarningDiagnostic{
+		{Level: "Warning", Code: 1265, Message: "child"},
+		{Level: "Warning", Code: 1265, Message: "second"},
+	}, records)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+
+	parent = NewWarningDiagnosticBatch(10, true, budget)
+	child = parent.NewWarningDiagnosticBatch()
+	child.AddWarning(1265, func() string { return "late" })
+	parent.CloseForWrites()
+	parent.PublishWarningDiagnosticBatch(child)
+	parent.Discard()
+	require.Zero(t, budget.Used(), "a late child must release its reservation")
+}
+
+func TestWarningDiagnosticBatchRemoteCountAndSeal(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(4096)
+	batch := NewWarningDiagnosticBatch(0, true, budget)
+	batch.AppendBatch(3, []WarningDiagnostic{{Level: "Warning", Code: 1265, Message: "dropped"}})
+	batch.CloseForWrites()
+	batch.AddWarning(1265, func() string { t.Fatal("closed batch formatted a warning"); return "" })
+	total, records, _, _, _ := batch.Take()
+	require.EqualValues(t, 3, total)
+	require.Empty(t, records)
+	require.Zero(t, budget.Used())
+}

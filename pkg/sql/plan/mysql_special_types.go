@@ -52,6 +52,30 @@ func enumHasEmptyMember(typ *plan.Type) bool {
 	return err == nil && slices.Contains(members, "")
 }
 
+// distinctEnumRawProject retains the representative ordinal alongside its
+// visible label. The DISTINCT equality key excludes this payload slot.
+func distinctEnumRawProject(ctx *BindContext, visible int32) (int32, bool, error) {
+	if pos, ok := ctx.mysqlSpecialRawProjectPositions[visible]; ok {
+		return pos, true, nil
+	}
+	if visible < 0 || int(visible) >= len(ctx.projects) {
+		return 0, false, nil
+	}
+	raw, ok := storedMySQLSpecialTypeExpr(ctx.projects[visible])
+	if !ok || !isEnumPlanType(&raw.Typ) {
+		return 0, false, nil
+	}
+	pos, err := appendOrderByProjectExpr(ctx, DeepCopyExpr(raw))
+	if err != nil {
+		return 0, false, err
+	}
+	if ctx.mysqlSpecialRawProjectPositions == nil {
+		ctx.mysqlSpecialRawProjectPositions = make(map[int32]int32)
+	}
+	ctx.mysqlSpecialRawProjectPositions[visible] = pos
+	return pos, true, nil
+}
+
 // enumDisplayColumn recognizes a read of one stored ordinal with a fixed
 // domain. A computed operand or a sourced literal can have other dependencies.
 func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
@@ -71,11 +95,36 @@ func enumDisplayColumn(expr *plan.Expr) *plan.Expr {
 	return ordinal
 }
 
-// bindEnumTruthOperand uses the ordinal only when a boolean context reads an
-// ENUM column directly. Explicit string expressions keep their own semantics.
-func bindEnumTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
+// mysqlSpecialDisplayColumn recognizes the deterministic wrapper the binder
+// creates for a stored ENUM or SET column and its fixed member domain.
+func mysqlSpecialDisplayColumn(expr *plan.Expr) *plan.Expr {
+	if raw := enumDisplayColumn(expr); raw != nil {
+		return raw
+	}
+	if !isSetDisplayValueExpr(expr) {
+		return nil
+	}
+	fn := expr.GetF()
+	id, overload := function.DecodeOverloadID(fn.Func.Obj)
+	if id != function.CAST_INDEX_TO_SET_VALUE || overload != 0 || fn.Args[0].GetLit().Src != nil {
+		return nil
+	}
+	raw := fn.Args[1]
+	if raw.GetCol() == nil && raw.GetCorr() == nil {
+		return nil
+	}
+	return raw
+}
+
+// bindMySQLSpecialTruthOperand uses the ordinal or bitmap only for a direct
+// column in a boolean context. Explicit string expressions keep their semantics.
+func bindMySQLSpecialTruthOperand(ctx context.Context, builder *QueryBuilder, bindCtx *BindContext, ast tree.Expr, expr *plan.Expr) (*plan.Expr, error) {
 	if _, direct := unwrapParenExpr(ast).(*tree.UnresolvedName); !direct {
 		return expr, nil
+	}
+	if mysqlSpecialDisplayColumn(expr) != nil && isSetDisplayValueExpr(expr) {
+		bitmap, _ := storedSetBitmapExpr(expr)
+		return makePlan2CastExpr(ctx, bitmap, plan.Type{Id: int32(types.T_bool)})
 	}
 	raw := enumDisplayColumn(expr)
 	if raw == nil {
@@ -116,10 +165,6 @@ func isDirectEnumTruthProjection(builder *QueryBuilder, bindCtx *BindContext, ex
 		func(n *plan.Node, _ int32) bool { return n.NodeType == plan.Node_PROJECT }, nil)
 }
 
-// isSetPlanType identifies a SET column. SET is stored as T_uint64 with a non-empty
-// Enumvalues field holding the comma-separated member list. This is the sole
-// discriminator between a plain uint64 column and a SET column — no other code
-// path should populate Enumvalues on a T_uint64 type.
 func sameTypeMemberDomain(left, right *plan.Type) bool {
 	if left.Id == int32(types.T_enum) && right.Id == int32(types.T_enum) {
 		return left.EnumCollation == right.EnumCollation && types.EnumMembersEqual(left.Enumvalues, left.EnumEncoding, right.Enumvalues, right.EnumEncoding)
@@ -137,13 +182,14 @@ func mysqlSpecialTypeArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 }
 
 func enumValueToIndexArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
-	if isEnumPlanType(typ) && typ.EnumCollation != 0 {
+	if isEnumPlanType(typ) {
 		return []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value,
 			makePlan2Int64ConstExprWithType(int64(typ.EnumEncoding)), makePlan2Int64ConstExprWithType(int64(typ.EnumCollation))}
 	}
 	return mysqlSpecialTypeArgs(typ, value)
 }
 
+// SET uses T_uint64 plus a nonempty member definition as its type marker.
 func isSetPlanType(typ *plan.Type) bool {
 	return typ != nil && typ.Id == int32(types.T_uint64) && len(typ.GetEnumvalues()) > 0
 }
@@ -175,7 +221,8 @@ func makeInsertIgnoreMySQLSpecialTypeConstExpr(
 		}
 		index, err := mysqlEnumMembersLiteralIndex(members, value, targetType.EnumCollation)
 		if err != nil {
-			index = 0 // invalid ENUM values are stored as the empty-error member
+			// The executor must observe invalid input to emit its warning.
+			return nil, false, nil
 		}
 		return &plan.Expr{
 			Typ: targetType,
@@ -1012,66 +1059,13 @@ func makeMySQLSpecialNumericValue(
 	displayExpr *plan.Expr,
 	storageType *plan.Type,
 ) (*plan.Expr, error) {
-	if isEnumPlanType(storageType) {
-		_, valueToIndex, _, err := mysqlSpecialTypeFuncNames(storageType)
-		if err != nil {
-			return nil, err
-		}
-		// A reversible ENUM definition has no empty label, so an empty grouped
-		// display uniquely represents the error member at ordinal zero. The
-		// text parser cannot convert that display, so feed it a valid label
-		// first and restore ordinal zero after parsing.
-		emptyDisplay, err := BindFuncExprImplByPlanExpr(ctx, "=", []*plan.Expr{
-			DeepCopyExpr(displayExpr), makePlan2StringConstExprWithType(""),
-		})
-		if err != nil {
-			return nil, err
-		}
-		members, err := types.DecodeEnumMembers(storageType.Enumvalues, storageType.EnumEncoding)
-		if err != nil {
-			return nil, err
-		}
-		firstLabel := members[0]
-		safeDisplay, err := BindFuncExprImplByPlanExpr(ctx, "if", []*plan.Expr{
-			DeepCopyExpr(emptyDisplay),
-			makePlan2StringConstExprWithType(firstLabel),
-			DeepCopyExpr(displayExpr),
-		})
-		if err != nil {
-			return nil, err
-		}
-		numericExpr, err := BindFuncExprImplByPlanExpr(ctx, valueToIndex, enumValueToIndexArgs(storageType, safeDisplay))
-		if err != nil {
-			return nil, err
-		}
-		numericExpr.Typ.NotNullable = displayExpr.Typ.NotNullable
-		numericExpr.Typ.Enumvalues = storageType.Enumvalues
-		numericExpr.Typ.EnumEncoding = storageType.EnumEncoding
-		numericExpr.Typ.EnumCollation = storageType.EnumCollation
-
-		numericZero := &plan.Expr{
-			Typ: *DeepCopyType(storageType),
-			Expr: &plan.Expr_Lit{Lit: &plan.Literal{
-				Value: &plan.Literal_EnumVal{EnumVal: 0},
-			}},
-		}
-		recovered, err := BindFuncExprImplByPlanExpr(ctx, "if", []*plan.Expr{
-			DeepCopyExpr(emptyDisplay), numericZero, numericExpr,
-		})
-		if err != nil {
-			return nil, err
-		}
-		recovered.Typ.NotNullable = displayExpr.Typ.NotNullable
-		recovered.Typ.Enumvalues = storageType.Enumvalues
-		recovered.Typ.EnumEncoding = storageType.EnumEncoding
-		recovered.Typ.EnumCollation = storageType.EnumCollation
-		return recovered, nil
-	}
-
-	if isSetPlanType(storageType) {
+	if isEnumPlanType(storageType) || isSetPlanType(storageType) {
 		numericExpr, err := makeMySQLSpecialOrderKey(ctx, displayExpr, storageType)
 		if err != nil {
 			return nil, err
+		}
+		if isEnumPlanType(storageType) {
+			return numericExpr, nil
 		}
 		// The SET value-to-index function returns an ordinary uint64 bitmap.
 		// Do not let later SET-aware casts reinterpret it as a display value.
@@ -1091,11 +1085,20 @@ func makeMySQLSpecialOrderKey(ctx context.Context, displayExpr *plan.Expr, stora
 	if !mysqlSpecialOrderTypeReversible(storageType) {
 		return nil, newNonReversibleMySQLSpecialOrderError(ctx)
 	}
-	_, valueToIndex, _, err := mysqlSpecialTypeFuncNames(storageType)
-	if err != nil {
-		return nil, err
+	var name string
+	var args []*plan.Expr
+	if isEnumPlanType(storageType) {
+		name = moEnumDisplayToIndexFun
+		args = []*plan.Expr{makePlan2StringConstExprWithType(storageType.Enumvalues), DeepCopyExpr(displayExpr),
+			makePlan2Int64ConstExprWithType(int64(storageType.EnumEncoding))}
+	} else {
+		_, valueToIndex, _, err := mysqlSpecialTypeFuncNames(storageType)
+		if err != nil {
+			return nil, err
+		}
+		name, args = valueToIndex, enumValueToIndexArgs(storageType, DeepCopyExpr(displayExpr))
 	}
-	orderKey, err := BindFuncExprImplByPlanExpr(ctx, valueToIndex, enumValueToIndexArgs(storageType, DeepCopyExpr(displayExpr)))
+	orderKey, err := BindFuncExprImplByPlanExpr(ctx, name, args)
 	if err != nil {
 		return nil, err
 	}
@@ -1104,46 +1107,6 @@ func makeMySQLSpecialOrderKey(ctx context.Context, displayExpr *plan.Expr, stora
 	orderKey.Typ.EnumEncoding = storageType.EnumEncoding
 	orderKey.Typ.EnumCollation = storageType.EnumCollation
 	return orderKey, nil
-}
-
-func wrapAstExprForMySQLSpecialType(ctx context.Context, targetType plan.Type, astExpr tree.Expr) (tree.Expr, error) {
-	if !isEnumOrSetPlanType(&targetType) {
-		return astExpr, nil
-	}
-	// UPDATE resolves DEFAULT against the destination column after binding.
-	// Keep its marker visible instead of converting it as a literal value.
-	if _, ok := astExpr.(*tree.DefaultVal); ok && isEnumPlanType(&targetType) {
-		return astExpr, nil
-	}
-
-	binder := NewDefaultBinder(ctx, nil, nil, targetType, nil)
-	boundExpr, err := binder.BindExpr(astExpr, 0, false)
-	if err != nil {
-		return nil, err
-	}
-
-	_, valueToIndex, indexValueToIndex, err := mysqlSpecialTypeFuncNames(&targetType)
-	if err != nil {
-		return nil, err
-	}
-
-	funcName := valueToIndex
-	if types.T(boundExpr.Typ.Id).IsInteger() {
-		funcName = indexValueToIndex
-	}
-
-	args := []tree.Expr{tree.NewNumVal(targetType.Enumvalues, targetType.Enumvalues, false, tree.P_char), astExpr}
-	if targetType.Id == int32(types.T_enum) && (targetType.EnumEncoding != 0 || (funcName == valueToIndex && targetType.EnumCollation != 0)) {
-		args = append(args, tree.NewNumVal(int64(targetType.EnumEncoding), strconv.FormatUint(uint64(targetType.EnumEncoding), 10), false, tree.P_int64))
-	}
-	if funcName == valueToIndex && isEnumPlanType(&targetType) && targetType.EnumCollation != 0 {
-		args = append(args, tree.NewNumVal(int64(targetType.EnumCollation), strconv.FormatUint(uint64(targetType.EnumCollation), 10), false, tree.P_int64))
-	}
-	return &tree.FuncExpr{
-		Func:  tree.FuncName2ResolvableFunctionReference(tree.NewUnresolvedColName(funcName)),
-		Type:  tree.FUNC_TYPE_DEFAULT,
-		Exprs: args,
-	}, nil
 }
 
 func funcCastForGeometryType(ctx context.Context, expr *Expr, targetType Type) (*Expr, error) {

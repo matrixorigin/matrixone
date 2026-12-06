@@ -232,9 +232,14 @@ func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
 			require.NoError(t, err)
 			requireSingleSortKeyType(t, logicPlan, types.T_enum)
 		})
+		t.Run(table+" distinct keeps representative ordinal", func(t *testing.T) {
+			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(), t,
+				"select distinct e from "+table+" order by e")
+			require.NoError(t, err)
+			requireSingleSortKeyType(t, logicPlan, types.T_enum)
+		})
 
 		for _, sql := range []string{
-			"select distinct e from " + table + " order by e",
 			"select e from (select e from " + table + ") d order by e",
 			"with c as (select e from " + table + ") select row_number() over (order by e) from c",
 			"select e from " + table + " union all select e from " + table + " order by e",

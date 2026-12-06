@@ -251,12 +251,6 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			for _, colDef := range tableDef.Cols {
 				if colDef.Name == colName {
 					deferSpecial = builder.isPreparedSpecialUpdateParam(colDef.Typ, updateExpr)
-					if !deferSpecial && isEnumOrSetPlanType(&colDef.Typ) {
-						updateExpr, err = wrapAstExprForMySQLSpecialType(builder.GetContext(), colDef.Typ, updateExpr)
-						if err != nil {
-							return 0, err
-						}
-					}
 
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {

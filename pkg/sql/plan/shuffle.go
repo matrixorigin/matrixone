@@ -17,6 +17,7 @@ package plan
 import (
 	"math"
 	"math/bits"
+	"slices"
 	"unsafe"
 
 	"github.com/cespare/xxhash/v2"
@@ -592,7 +593,7 @@ func determineShuffleForJoin(node *plan.Node, builder *QueryBuilder) {
 	determineShuffleForJoinWithColRefMode(node, builder, false)
 }
 
-func isSupportedShuffleJoinKeyType(typ int32) bool {
+func isSupportedShuffleKeyType(typ int32) bool {
 	switch types.T(typ) {
 	case types.T_int64, types.T_int32, types.T_int16,
 		types.T_uint64, types.T_uint32, types.T_uint16,
@@ -712,7 +713,7 @@ func selectShuffleJoinCondition(
 		rightHashCol, rightType := GetHashColumn(fn.Args[1])
 		if (leftHashCol == nil && leftType == -1) ||
 			(rightHashCol == nil && rightType == -1) ||
-			!isSupportedShuffleJoinKeyType(leftType) {
+			!isSupportedShuffleKeyType(leftType) {
 			continue
 		}
 
@@ -841,7 +842,7 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 
 	// Only integer and string keys are supported by the shuffle executor.
 	isExprBasedShuffle := leftHashCol == nil || rightHashCol == nil
-	if isSupportedShuffleJoinKeyType(typ) {
+	if isSupportedShuffleKeyType(typ) {
 		candidateHashmapStats.ShuffleColIdx = int32(idx)
 		candidateHashmapStats.Shuffle = true
 		*node.Stats.HashmapStats = candidateHashmapStats
@@ -1175,6 +1176,9 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder) {
 	if len(node.GroupBy) == 0 {
 		return
 	}
+	if len(node.GroupByHashKey) > 0 {
+		node.Stats.HashmapStats.Shuffle = false
+	}
 	// Non-COUNT DISTINCT states cannot be combined by MergeGroup today. DOP
 	// planning therefore keeps the complete aggregate on one CN. A shuffle in
 	// front of that single owner adds hashing and dispatch without exposing any
@@ -1218,13 +1222,21 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder) {
 		return
 	}
 
-	// Any logical group-by column is constant for a physical equality key, so
-	// it remains a valid distribution key even when it is omitted from the
-	// local hash table. Preserve the highest-NDV choice to avoid skewing a
-	// composite primary key on one of its lower-cardinality components.
+	// A retained representative need not be constant across equal physical
+	// keys. Only a physical key is safe for pre-group distribution. Preserve
+	// the highest-NDV choice among safe keys to avoid unnecessary skew.
 	idx := -1
 	highestNDV := float64(0)
 	for i := range node.GroupBy {
+		if len(node.GroupByHashKey) > 0 {
+			if !slices.Contains(node.GroupByHashKey, int32(i)) {
+				continue
+			}
+			col, typ := GetHashColumn(node.GroupBy[i])
+			if col == nil || !isSupportedShuffleKeyType(typ) {
+				continue
+			}
+		}
 		// Grouping-set branches replace inactive keys with the rollup
 		// constant inside Group. A shuffle must happen before Group, so an
 		// inactive key is not a valid distribution key: all rows would be
@@ -1258,9 +1270,8 @@ func determineShuffleForGroupBy(node *plan.Node, builder *QueryBuilder) {
 	if hashCol == nil {
 		return
 	}
-	//for now ,only support integer and string type
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16, types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text:
+	// For now only integer and string keys can be shuffled.
+	if isSupportedShuffleKeyType(typ) {
 		node.Stats.HashmapStats.ShuffleColIdx = int32(idx)
 		node.Stats.HashmapStats.Shuffle = true
 		determineShuffleType(hashCol, node, builder)

@@ -1586,6 +1586,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 			}
 			return remapping, nil
 		}
+		if len(node.GroupByHashKey) > 0 {
+			// DISTINCT lowering's positional projection is provisional.
+			node.ProjectList = nil
+		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 		groupSize := int32(len(node.GroupBy))
@@ -3304,7 +3308,9 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
-		builder.rewriteDistinctToAGG(rootID)
+		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
+			return nil, err
+		}
 		builder.rewriteEffectlessAggToProject(rootID)
 		rootID = builder.optimizeFilters(rootID, deferredPoints)
 		builder.pushdownLimitToTableScan(rootID)
@@ -3514,48 +3520,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if err != nil {
 		return 0, err
 	}
-
-	if len(selectStmts) == 1 {
-		switch sltStmt := selectStmts[0].(type) {
-		case *tree.Select:
-			if sltClause, ok := sltStmt.Select.(*tree.SelectClause); ok {
-				sltClause.Distinct = true
-				return builder.bindSelect(sltStmt, ctx, isRoot)
-			} else {
-				// rewrite sltStmt to select distinct * from (sltStmt) a
-				tmpSltStmt := &tree.Select{
-					Select: &tree.SelectClause{
-						Distinct: true,
-
-						Exprs: []tree.SelectExpr{
-							{Expr: tree.StarExpr()},
-						},
-						From: &tree.From{
-							Tables: tree.TableExprs{
-								&tree.AliasedTableExpr{
-									Expr: &tree.ParenTableExpr{
-										Expr: sltStmt,
-									},
-									As: tree.AliasClause{
-										Alias: "a",
-									},
-								},
-							},
-						},
-					},
-					Limit:   astLimit,
-					OrderBy: astOrderBy,
-				}
-				return builder.bindSelect(tmpSltStmt, ctx, isRoot)
-			}
-
-		case *tree.SelectClause:
-			if !sltStmt.Distinct {
-				sltStmt.Distinct = true
-			}
-			return builder.bindSelect(&tree.Select{Select: sltStmt, Limit: astLimit, OrderBy: astOrderBy}, ctx, isRoot)
-		}
-	}
+	identicalUnion := len(selectStmts) == 2 && len(unionTypes) == 1 && unionTypes[0] == plan.Node_UNION &&
+		tree.String(selectStmts[0], dialect.MYSQL) == tree.String(selectStmts[1], dialect.MYSQL)
 
 	// build selects
 	var projectTypList [][]types.Type
@@ -3719,6 +3685,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		return projectList
 	}
 
+	// Reuse one scan only when binding proves both operands are plain reads of
+	// the same ordinary columns. ENUM display equality and volatile expressions
+	// do not satisfy this proof, even when their SQL text is identical.
+	reuseUnionInput := identicalUnion && builder.canReuseIdenticalUnionInputs(nodes[0], nodes[1])
+
 	// build intersect node first.  because intersect has higher precedence then UNION and MINUS
 	var newNodes []int32
 	var newUnionType []plan.Node_NodeType
@@ -3752,7 +3723,11 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	// build UNION/MINUS node one by one
 	lastNodeID := newNodes[0]
-	for i := 1; i < len(newNodes); i++ {
+	if reuseUnionInput {
+		lastTag = builder.qry.Nodes[nodes[0]].BindingTags[0]
+		lastNodeID = builder.appendDistinctNode(subCtxList[0], nodes[0])
+	}
+	for i := 1; i < len(newNodes) && !reuseUnionInput; i++ {
 		utIdx := i - 1
 		lastTag = builder.genNewBindTag()
 		leftNodeTag := builder.qry.Nodes[lastNodeID].BindingTags[0]
@@ -3783,6 +3758,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
 	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
+	if reuseUnionInput {
+		setOutputProjectList = builder.qry.Nodes[nodes[0]].ProjectList
+	}
 	for i, expr := range setOutputProjectList {
 		ctx.projects = append(ctx.projects, &plan.Expr{
 			Typ: expr.Typ,
@@ -4986,6 +4964,15 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	// Preserve the representative ENUM ordinal across a DISTINCT subquery.
+	if ctx.isDistinct && !isRoot && !ctx.normalizeGroupingSetDistinct {
+		for i := 0; i < resultLen; i++ {
+			if _, _, err = distinctEnumRawProject(ctx, int32(i)); err != nil {
+				return
+			}
+		}
+	}
+
 	// append PROJECT node
 	if ctx.normalizeGroupingSetDistinct {
 		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable)
@@ -5025,7 +5012,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// append result PROJECT node
 	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
-		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag)
+		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot)
 	} else {
 		ctx.results = ctx.projects
 	}
@@ -7897,6 +7884,15 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	}
 
 	projectExpr := ctx.projects[col.ColPos]
+	if ctx.isDistinct {
+		pos, ok, err := distinctEnumRawProject(ctx, col.ColPos)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos), nil
+		}
+	}
 	var orderKeyExpr *plan.Expr
 	if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
@@ -8127,14 +8123,50 @@ func (builder *QueryBuilder) appendAggNode(
 		return
 	}
 
+	groups := ctx.groups
+	groupingFlags := ctx.groupingFlag
+	var hashKeys []int32
+	var physical []*plan.Expr
+	for i, expr := range groups {
+		if i < len(groupingFlags) && !groupingFlags[i] {
+			continue
+		}
+		if !isEnumPlanType(&expr.Typ) {
+			continue
+		}
+		key, ok, keyErr := enumEqualityKey(builder.GetContext(), expr)
+		if keyErr != nil {
+			err = keyErr
+			return
+		}
+		if ok && key != expr {
+			if physical == nil {
+				physical = slices.Clone(groups)
+			}
+			physical[i] = key
+		}
+	}
+	if physical != nil {
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		if err != nil {
+			return
+		}
+		if len(groupingFlags) > 0 && len(groups) > len(ctx.groups) {
+			groupingFlags = slices.Clone(groupingFlags)
+			for len(groupingFlags) < len(groups) {
+				groupingFlags = append(groupingFlags, true)
+			}
+		}
+	}
 	nodeID = builder.appendNode(&plan.Node{
-		NodeType:     plan.Node_AGG,
-		Children:     []int32{nodeID},
-		GroupBy:      ctx.groups,
-		GroupingFlag: ctx.groupingFlag,
-		AggList:      ctx.aggregates,
-		BindingTags:  []int32{ctx.groupTag, ctx.aggregateTag},
-		SpillMem:     builder.aggSpillMem,
+		NodeType:       plan.Node_AGG,
+		Children:       []int32{nodeID},
+		GroupBy:        groups,
+		GroupByHashKey: hashKeys,
+		GroupingFlag:   groupingFlags,
+		AggList:        ctx.aggregates,
+		BindingTags:    []int32{ctx.groupTag, ctx.aggregateTag},
+		SpillMem:       builder.aggSpillMem,
 	}, ctx)
 
 	// Plan-level rewrite: count(not_null_col) -> starcount (ObjName + Obj) so compile uses countStarExec.
@@ -8501,9 +8533,13 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 	return newNodeID, outputTag, nil
 }
 
-func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32) int32 {
+func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreEnum bool) int32 {
 	for i := 0; i < resultLen; i++ {
-		ctx.results = append(ctx.results, GetColExpr(ctx.projects[i].Typ, sourceTag, int32(i)))
+		pos := int32(i)
+		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreEnum {
+			pos = raw
+		}
+		ctx.results = append(ctx.results, GetColExpr(ctx.projects[pos].Typ, sourceTag, pos))
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
@@ -10208,6 +10244,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
+		// A DISTINCT subquery can expose a representative storage value instead
+		// of its display projection. Bind its consumers to the emitted type.
+		if subCtx.isDistinct && len(subCtx.mysqlSpecialRawProjectPositions) > 0 && len(subCtx.results) >= len(headings) {
+			projects = subCtx.results
+		}
 
 		if len(alias.Cols) > len(headings) {
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table %q has %d columns available but %d columns specified", alias.Alias, len(headings), len(alias.Cols))

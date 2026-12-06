@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
 type executionResourceRecorder struct {
@@ -55,6 +56,8 @@ type remoteTerminalEnvelope struct {
 	MissingMemoryDomainCount  uint64                           `json:"missing_memory_domain_count,omitempty"`
 	PendingAllocationGroups   []remoteAllocationGroupPending   `json:"pending_allocation_groups,omitempty"`
 	CompletedAllocationGroups []string                         `json:"completed_allocation_groups,omitempty"`
+	WarningTotal              uint64                           `json:"warning_total,omitempty"`
+	WarningRecords            []process.WarningDiagnostic      `json:"warning_records,omitempty"`
 }
 
 type remoteAllocationGroupPending struct {

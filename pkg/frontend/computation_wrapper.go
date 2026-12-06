@@ -1227,6 +1227,11 @@ func buildExecuteUserParams(
 			if err != nil {
 				return
 			}
+			// SQL EXECUTE markers use their resolved string type, even when
+			// the supplying user variable is a binary string.
+			if paramKinds[i] == vector.PrepareParamBinaryString {
+				paramKinds[i] = vector.PrepareParamNone
+			}
 		} else {
 			paramKinds[i] = prepareParamKindFromValue(param)
 		}

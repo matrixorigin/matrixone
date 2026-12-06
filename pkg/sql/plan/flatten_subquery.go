@@ -1072,6 +1072,20 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 		return false
 	}
 	switch id {
+	case function.ENUM_DISPLAY_TO_INDEX:
+		if overloadIndex != 0 || len(f.Args) != 3 || !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != value.Sval {
+			return false
+		}
+		encoding := f.Args[2]
+		if encoding == nil || types.T(encoding.Typ.Id) != types.T_int64 {
+			return false
+		}
+		tag := encoding.GetLit()
+		if tag == nil || tag.Isnull || tag.Src != nil {
+			return false
+		}
+		v, ok := tag.Value.(*plan.Literal_I64Val)
+		return ok && v.I64Val == int64(expr.Typ.EnumEncoding) && mysqlSpecialOrderTypeReversible(&expr.Typ)
 	case function.CAST_VALUE_TO_INDEX:
 		if !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != value.Sval {
 			return false
@@ -2485,6 +2499,13 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 		}
 
 		colPos := int32(len(node.GroupBy))
+		if len(node.GroupByHashKey) > 0 {
+			// The pulled-up value is a new independent grouping component.
+			node.GroupByHashKey = append(node.GroupByHashKey, colPos)
+			if len(node.GroupingFlag) > 0 {
+				node.GroupingFlag = append(node.GroupingFlag, true)
+			}
+		}
 		node.GroupBy = append(node.GroupBy, expr)
 
 		if colRef, ok := expr.Expr.(*plan.Expr_Col); ok {

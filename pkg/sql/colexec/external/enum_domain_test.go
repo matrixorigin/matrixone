@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/parquet-go/parquet-go"
 	"github.com/stretchr/testify/require"
 )
@@ -75,10 +76,10 @@ func TestEnumCSVNumericFallback(t *testing.T) {
 		ordinal   types.Enum
 		valid     bool
 	}{
-		{types.EnumCollationUTF8Bin, "010 ", 8, true},
+		{types.EnumCollationUTF8Bin, "010 ", 10, true},
 		{types.EnumCollationGeneralCI, "0X2 ", 1, true},
-		{types.EnumCollationUTF8Bin, "08", 0, false},
-		{types.EnumCollationGeneralCI, "0", 0, false},
+		{types.EnumCollationUTF8Bin, "08", 8, true},
+		{types.EnumCollationGeneralCI, "0", 0, true},
 		{types.EnumCollationLegacy, "010", 10, true},
 		{types.EnumCollationLegacy, "010 ", 0, false},
 		{types.EnumCollationLegacy, "0x2", 1, true},
@@ -157,6 +158,61 @@ func TestEnumParquetDomain(t *testing.T) {
 			mapper = handler.getMapper(file.Root().Column("e"), target)
 			require.NotNil(t, mapper)
 			require.Error(t, mapper.mapping(page, proc, out))
+		})
+	}
+}
+
+func TestEnumLoadAdjustmentAndBoundaryProbe(t *testing.T) {
+	col := &plan.ColDef{Name: "e", Typ: plan.Type{
+		Id: int32(types.T_enum), Enumvalues: "a,b", EnumCollation: types.EnumCollationGeneralCI,
+	}, Default: &plan.Default{NullAbility: true}}
+	fields := []csvparser.Field{{Val: "bad"}}
+	members := []types.EnumMembers{{"a", "b"}}
+	for _, tc := range []struct {
+		name      string
+		load      bool
+		local     bool
+		strict    bool
+		ordinal   bool
+		wantError bool
+		wantWarn  uint64
+	}{
+		{"non-strict load", true, false, false, false, false, 1},
+		{"strict local load", true, true, true, false, false, 1},
+		{"strict load", true, false, true, false, true, 0},
+		{"external scan", false, false, false, false, true, 0},
+		{"stored ordinal restore", true, true, false, true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			budget := process.NewWarningDiagnosticBudget(4096)
+			warnings := process.NewWarningDiagnosticBatch(10, true, budget)
+			proc.SetWarningDiagnosticBatch(warnings)
+			ext := &tree.ExternParam{ExParamConst: tree.ExParamConst{EnumAsOrdinal: tc.ordinal}}
+			if tc.load {
+				ext.ExternType = int32(plan.ExternType_LOAD)
+			} else {
+				ext.ExternType = int32(plan.ExternType_EXTERNAL_TB)
+			}
+			ext.Local = tc.local
+			param := &ExternalParam{ExParamConst: ExParamConst{Ctx: t.Context(), Cols: []*plan.ColDef{col}, Extern: ext, StrictSqlMode: tc.strict}}
+			adjust := tc.load && !tc.ordinal && (tc.local || !tc.strict)
+			require.Equal(t, adjust, isLegalLineWithEnums(ext, param.Cols, fields, members, adjust))
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_enum.ToType())
+			defer bat.Clean(proc.Mp())
+			err := getColData(bat, fields, 0, param, proc.Mp(), plan.ExternAttr{ColIndex: 0, ColName: "e", ColFieldIndex: 0}, proc)
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, []types.Enum{0}, vector.MustFixedColWithTypeCheck[types.Enum](bat.Vecs[0]))
+			}
+			total, records, owner, charge, _ := warnings.Take()
+			require.Equal(t, tc.wantWarn, total)
+			require.Len(t, records, int(tc.wantWarn))
+			owner.Release(charge)
+			require.Zero(t, budget.Used())
 		})
 	}
 }

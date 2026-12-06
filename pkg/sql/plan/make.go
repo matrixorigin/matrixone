@@ -800,7 +800,27 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 			makePlan2StringConstExprWithType(expr.Typ.Enumvalues),
 			makePlan2Int64ConstExprWithType(int64(expr.Typ.EnumEncoding)),
 		}
-	case types.T(expr.Typ.Id).IsInteger():
+	case types.T(expr.Typ.Id).IsInteger() || types.T(expr.Typ.Id).IsFloat() ||
+		types.T(expr.Typ.Id).IsDecimal() || types.T(expr.Typ.Id) == types.T_bool || types.T(expr.Typ.Id) == types.T_bit:
+		source := types.T(expr.Typ.Id)
+		numeric := source
+		switch {
+		case source.IsFloat() || source.IsDecimal():
+			numeric = types.T_float64
+		case source.IsUnsignedInt() || source == types.T_bit || source == types.T_bool:
+			if source != types.T_uint16 {
+				numeric = types.T_uint64
+			}
+		default:
+			numeric = types.T_int64
+		}
+		if numeric != source {
+			var err error
+			expr, err = appendCastBeforeExpr(ctx, expr, Type{Id: int32(numeric)})
+			if err != nil {
+				return nil, err
+			}
+		}
 		funcName = moEnumCastIndexValueToIndexFun
 		args = mysqlSpecialTypeArgs(&targetType, expr)
 	default:

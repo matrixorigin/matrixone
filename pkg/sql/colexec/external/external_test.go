@@ -1329,7 +1329,7 @@ func TestReadFileOffsetCompressedUnsafe(t *testing.T) {
 		},
 	}
 
-	_, err = ReadFileOffset(param, 2, int64(len(data)), nil)
+	_, err = ReadFileOffset(param, 2, int64(len(data)), nil, false)
 	require.Error(t, err)
 }
 

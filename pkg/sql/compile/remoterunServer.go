@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -128,6 +127,7 @@ func CnServerMessageHandler(
 		}
 		return nil
 	}
+	defer receiver.releaseWarningBudget()
 
 	finishNegotiated := false
 	if receiver.supportsFinishAck() {
@@ -395,6 +395,11 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 				return nil
 			}))
 			var terminal remoteAllocationStatementTerminal
+			if warnings := runCompile.proc.GetWarningDiagnosticBatch(); warnings != nil {
+				warnings.CloseForWrites()
+				receiver.warningTotal, receiver.warningRecords, receiver.warningBudget, receiver.warningCharge, _ = warnings.Take()
+				runCompile.proc.SetWarningDiagnosticBatch(nil)
+			}
 			if allocationAttempt != nil {
 				runCompile.allocationAttempt = nil
 			}
@@ -776,6 +781,8 @@ type processHelper struct {
 	StmtId                 uuid.UUID
 	statementRuntimeIgnore bool
 	maxExecutionTimeActive bool
+	collectWarnings        bool
+	warningRetentionLimit  uint32
 	prepareParams          pipeline.PrepareParamInfo
 	affectedRows           int64
 	remoteFragmentCounts   map[string]uint32
@@ -817,6 +824,10 @@ type messageReceiverOnServer struct {
 	resourceMissingMemoryDomains      uint64
 	resourcePendingAllocationGroups   []remoteAllocationGroupPending
 	resourceCompletedAllocationGroups []string
+	warningTotal                      uint64
+	warningRecords                    []process.WarningDiagnostic
+	warningBudget                     *process.WarningDiagnosticBudget
+	warningCharge                     uint64
 }
 
 func newMessageReceiverOnServer(
@@ -947,6 +958,10 @@ func (receiver *messageReceiverOnServer) newCompile() (*Compile, error) {
 	proc.Base.Lim = pHelper.lim
 	proc.Base.SessionInfo = pHelper.sessionInfo
 	proc.Base.SessionInfo.StorageEngine = cnInfo.storeEngine
+	if pHelper.collectWarnings {
+		budget := process.NewWarningDiagnosticBudget(remoteWarningBudget(pHelper.lim, pHelper.remoteFragmentCounts))
+		proc.SetWarningDiagnosticBatch(process.NewWarningDiagnosticBatch(int(pHelper.warningRetentionLimit), false, budget))
+	}
 	if pHelper.prepareParams.Length > 0 {
 		prepareParams, err := vector.NewVecWithDataCopy(
 			types.T_text.ToType(),
@@ -1166,11 +1181,13 @@ func (receiver *messageReceiverOnServer) setTerminalAnalysis(message *pipeline.M
 		MissingMemoryDomainCount:  receiver.resourceMissingMemoryDomains,
 		PendingAllocationGroups:   receiver.resourcePendingAllocationGroups,
 		CompletedAllocationGroups: receiver.resourceCompletedAllocationGroups,
+		WarningTotal:              receiver.warningTotal,
+		WarningRecords:            receiver.warningRecords,
 	}
 	if receiver.phyPlan != nil {
 		envelope.PhyPlan = *receiver.phyPlan
 	}
-	data, err := json.Marshal(envelope)
+	data, err := marshalRemoteTerminalWithWarnings(envelope, receiver.maxMessageSize-1024)
 	if err != nil {
 		return err
 	}
@@ -1184,6 +1201,9 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 	if err != nil {
 		return processHelper{}, err
 	}
+	if procInfo.WarningRetentionLimit > uint32(^uint16(0)) {
+		return processHelper{}, moerr.NewInvalidInputNoCtx("invalid remote warning retention limit")
+	}
 
 	result := processHelper{
 		id:                     procInfo.Id,
@@ -1194,6 +1214,8 @@ func generateProcessHelper(ctx context.Context, data []byte, cli client.TxnClien
 		affectedRows:           procInfo.AffectedRows,
 		statementRuntimeIgnore: procInfo.StatementRuntimeIgnore,
 		maxExecutionTimeActive: procInfo.MaxExecutionTimeActive,
+		collectWarnings:        procInfo.CollectWarningDiagnostics,
+		warningRetentionLimit:  procInfo.WarningRetentionLimit,
 		remoteFragmentCounts:   maps.Clone(procInfo.RemoteFragmentCounts),
 	}
 	if len(procInfo.RemoteExecutionId) > 0 {

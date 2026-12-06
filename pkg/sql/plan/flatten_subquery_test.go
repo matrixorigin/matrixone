@@ -51,7 +51,7 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 	findConversion := func(expr *plan.Expr) *plan.Expr {
 		var found *plan.Expr
 		walkPlanExpr(expr, func(e *plan.Expr) {
-			if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == moEnumCastValueToIndexFun {
+			if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == moEnumDisplayToIndexFun {
 				found = e
 			}
 		})
@@ -61,11 +61,13 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 		name   string
 		mutate func(*plan.Expr)
 	}{
-		{"overload out of range", func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_VALUE_TO_INDEX, 12345) }},
-		{"overload arity", func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_VALUE_TO_INDEX, 1) }},
+		{"overload out of range", func(e *plan.Expr) {
+			e.GetF().Func.Obj = function.EncodeOverloadID(function.ENUM_DISPLAY_TO_INDEX, 12345)
+		}},
+		{"overload arity", func(e *plan.Expr) { e.GetF().Args = e.GetF().Args[:2] }},
 		{"domain type", func(e *plan.Expr) { e.GetF().Args[0] = makePlan2Int64ConstExprWithType(1) }},
 		{"domain mismatch", func(e *plan.Expr) { e.GetF().Args[0].GetLit().Value = &plan.Literal_Sval{Sval: "b,a"} }},
-		{"collation mismatch", func(e *plan.Expr) { e.Typ.EnumCollation = types.EnumCollationUTF8Bin }},
+		{"encoding mismatch", func(e *plan.Expr) { e.Typ.EnumEncoding = types.EnumEncodingFramed }},
 		{"literal source", func(e *plan.Expr) { e.GetF().Args[0].GetLit().Src = DeepCopyExpr(display) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

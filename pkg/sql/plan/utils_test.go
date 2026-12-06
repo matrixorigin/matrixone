@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/stage"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -33,6 +34,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestUnionKeepsBothVolatileOperands(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "select rand() union select rand()", 1)
+	require.NoError(t, err)
+	t.Cleanup(stmt.Free)
+	union := stmt.(*tree.Select).Select.(*tree.UnionClause)
+	var selects []tree.Statement
+	var operators []plan.Node_NodeType
+	require.NoError(t, getUnionSelects(t.Context(), union, &selects, &operators))
+	require.Len(t, selects, 2)
+	require.Equal(t, []plan.Node_NodeType{plan.Node_UNION}, operators)
+}
 
 func TestNormalizePrepareParamRefsIsIdempotentAcrossVisitedAliases(t *testing.T) {
 	newParam := func(pos int32) *plan.Expr {

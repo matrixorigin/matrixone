@@ -230,10 +230,14 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	c.closeCurrentRolesExecutionCache()
 	c.finishWarnings(false)
+	c.restoreWarningBindings()
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
 	proc.ResetCloneTxnOperator()
+	c.warningMu.Lock()
 	c.proc = proc
+	c.warningClosed = false
+	c.warningMu.Unlock()
 
 	c.fill = fill
 	c.sql = sql
@@ -300,6 +304,7 @@ func UpdateScopeTxnOffset(scope *Scope, txnOffset int) {
 func (c *Compile) clear() {
 	defer c.endImportMemory()
 	c.finishWarnings(false)
+	c.restoreWarningBindings()
 	if c.anal != nil {
 		c.anal.release()
 	}
@@ -344,7 +349,9 @@ func (c *Compile) clear() {
 	_ = c.closeODKUPriorData()
 
 	c.proc.Free()
+	c.warningMu.Lock()
 	c.proc = nil
+	c.warningMu.Unlock()
 
 	c.cnList = c.cnList[:0]
 	c.queryPlacement = schedule.QueryDecision{}
@@ -3648,7 +3655,8 @@ func (c *Compile) compileExternScanParallelReadWrite(node *plan.Node, param *tre
 	var fileOffset [][]int64
 	for i := 0; i < len(fileList); i++ {
 		param.Filepath = fileList[i]
-		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols)
+		adjustEnum := param.ExternType == int32(plan.ExternType_LOAD) && !param.EnumAsOrdinal && (param.Local || !strictSqlMode)
+		arr, err := external.ReadFileOffset(param, parallelSize, fileSize[i], visibleCols, adjustEnum)
 		fileOffset = append(fileOffset, arr)
 		if err != nil {
 			return nil, err
@@ -7759,6 +7767,7 @@ func (c *Compile) runSqlWithResultAndOptionsInDatabase(
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = attachInternalExecutorWarnings(ctx, c.proc.GetWarningDiagnosticBatch())
 	// Ensure ParameterUnit is available in ctx for downstream helpers which call config.GetParameterUnit(ctx)
 	if ctx.Value(config.ParameterUnitKey) == nil {
 		if v, ok := moruntime.ServiceRuntime(c.proc.GetService()).GetGlobalVariables("parameter-unit"); ok {

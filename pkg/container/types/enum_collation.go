@@ -211,11 +211,28 @@ func (lookup *EnumLookup) Parse(name string) (Enum, error) {
 	if ordinal := lookup.lookupName(name, input); ordinal != 0 {
 		return ordinal, nil
 	}
-	if num, err := strconv.ParseUint(input, 0, 64); err == nil {
-		if lookup.identity == EnumCollationLegacy {
-			return lookup.members.ParseValue(uint16(num))
+	if lookup.identity == EnumCollationLegacy {
+		if num, err := strconv.ParseUint(input, 0, 64); err == nil {
+			return parseCollatedEnumOrdinal(lookup.members, num)
 		}
-		return parseCollatedEnumOrdinal(lookup.members, num)
+	} else {
+		// MySQL accepts at most five bytes after removing trailing spaces,
+		// then parses a decimal integer with optional leading whitespace/sign.
+		numeric := strings.TrimRight(input, " ")
+		if len(numeric) > 0 && len(numeric) <= 5 {
+			numeric = strings.TrimLeft(numeric, " \t\n\r\v\f")
+			negative := strings.HasPrefix(numeric, "-")
+			if strings.HasPrefix(numeric, "+") || negative {
+				numeric = numeric[1:]
+			}
+			if num, err := strconv.ParseUint(numeric, 10, 64); err == nil && (!negative || num == 0) {
+				// A quoted numeric zero denotes the error member without truncation.
+				if num == 0 {
+					return 0, nil
+				}
+				return parseCollatedEnumOrdinal(lookup.members, num)
+			}
+		}
 	}
 	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: item %s is not in enum %v", name, lookup.members)
 }

@@ -840,11 +840,18 @@ const (
 	IVF_F32_L2_SCORE = 641
 
 	INDEX_PREFIX_FREQUENCIES = 642
-	FUNCTION_END_NUMBER      = 643
+	// Keep these IDs aligned with the main-branch ENUM implementation.
+	ENUM_GENERAL_CI_KEY     = 653
+	ENUM_GENERAL_CI_COMPARE = 654
+	ENUM_PARAM_COMPARE      = 655
+	FUNCTION_END_NUMBER     = 656
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
+	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,
+	"_enum_general_ci_compare":     ENUM_GENERAL_CI_COMPARE,
+	"_enum_param_compare":          ENUM_PARAM_COMPARE,
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
 	"_index_prefix_frequencies":    INDEX_PREFIX_FREQUENCIES,

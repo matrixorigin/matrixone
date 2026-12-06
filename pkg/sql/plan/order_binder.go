@@ -49,33 +49,54 @@ func (b *distinctOrderBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bo
 }
 
 func (b *distinctOrderBinder) BindColRef(astExpr *tree.UnresolvedName, depth int32, isRoot bool) (*plan.Expr, error) {
+	pos, err := b.projectColPosition(astExpr, isRoot)
+	if err != nil {
+		return nil, err
+	}
+	return b.projectColRef(pos)
+}
+
+func (b *distinctOrderBinder) projectColPosition(astExpr *tree.UnresolvedName, isRoot bool) (int32, error) {
 	if astExpr.NumParts == 1 {
 		name := astExpr.ColName()
 		if isRoot {
 			if b.ctx.aliasFrequency[name] > 1 {
-				return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", name)
+				return 0, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", name)
 			}
 			if selectItem, ok := b.ctx.aliasMap[name]; ok {
-				return makeProjectColRef(b.ctx, selectItem.idx), nil
+				return selectItem.idx, nil
 			}
 		} else if _, found := b.ctx.bindingByCol[name]; !found {
 			if b.ctx.aliasFrequency[name] > 1 {
-				return nil, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", name)
+				return 0, moerr.NewInvalidInputf(b.GetContext(), "Column '%s' in order clause is ambiguous", name)
 			}
 			if selectItem, ok := b.ctx.aliasMap[name]; ok {
-				return makeProjectColRef(b.ctx, selectItem.idx), nil
+				return selectItem.idx, nil
 			}
 		}
 	}
 
 	qualified, err := b.ctx.qualifyColumnNames(astExpr, NoAlias)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	if pos, ok := b.ctx.projectColByAst[windowExprAstKey(qualified)]; ok {
-		return makeProjectColRef(b.ctx, pos), nil
+		return pos, nil
 	}
-	return nil, errDistinctOrderNotProjected
+	return 0, errDistinctOrderNotProjected
+}
+
+func (b *distinctOrderBinder) projectColRef(pos int32) (*plan.Expr, error) {
+	if b.bindRawMySQLSpecialType {
+		raw, ok, err := distinctEnumRawProject(b.ctx, pos)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return makeProjectColRef(b.ctx, raw), nil
+		}
+	}
+	return makeProjectColRef(b.ctx, pos), nil
 }
 
 func (b *distinctOrderBinder) BindAggFunc(string, *tree.FuncExpr, int32, bool) (*plan.Expr, error) {
@@ -102,6 +123,7 @@ func NewOrderBinder(projectionBinder *ProjectionBinder, selectList tree.SelectEx
 	return &OrderBinder{
 		ProjectionBinder: projectionBinder,
 		selectList:       selectList,
+		visibleProjects:  len(projectionBinder.ctx.projects),
 	}
 }
 
@@ -180,7 +202,7 @@ func (b *OrderBinder) BindExpr(astExpr tree.Expr) (*plan.Expr, error) {
 			if numVal.Negative() {
 				colPos = -colPos
 			}
-			if colPos < 1 || int(colPos) > len(b.ctx.projects) {
+			if colPos < 1 || int(colPos) > b.visibleProjects {
 				return nil, moerr.NewSyntaxErrorf(b.GetContext(), "ORDER BY position %v is not in select list", colPos)
 			}
 

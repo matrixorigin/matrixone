@@ -91,9 +91,9 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		handled  bool
 	}{
 		{"enum valid label", enumType, tree.NewNumVal("b", "b", false, tree.P_char), 2, 0, true},
-		{"enum invalid label", enumType, tree.NewNumVal("bad", "bad", false, tree.P_char), 0, 0, true},
+		{"enum invalid label", enumType, tree.NewNumVal("bad", "bad", false, tree.P_char), 0, 0, false},
 		{"enum numeric ordinal", enumType, tree.NewNumVal(int64(1), "1", false, tree.P_int64), 1, 0, true},
-		{"enum invalid numeric ordinal", enumType, tree.NewNumVal(uint64(9), "9", false, tree.P_uint64), 0, 0, true},
+		{"enum invalid numeric ordinal", enumType, tree.NewNumVal(uint64(9), "9", false, tree.P_uint64), 0, 0, false},
 		{"set label drops invalid member", setType, tree.NewNumVal("x,bad", "x,bad", false, tree.P_char), 0, 1, true},
 		{"set numeric masks unknown bits", setType, tree.NewNumVal(uint64(99), "99", false, tree.P_uint64), 0, 3, true},
 		{"set negative numeric becomes empty", setType, tree.NewNumVal(int64(-1), "-1", false, tree.P_int64), 0, 0, true},
@@ -291,4 +291,12 @@ func TestFuncCastForGeometryTypeNull(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, lit.Lit.Isnull)
 	}
+}
+
+func TestNewEnumAssignmentUsesCurrentSemanticsForReleasedDomain(t *testing.T) {
+	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}
+	expr, err := funcCastForEnumType(context.Background(), makePlan2StringConstExprWithType("65537"), target)
+	require.NoError(t, err)
+	require.NotNil(t, expr.GetF())
+	require.Len(t, expr.GetF().Args, 4)
 }
