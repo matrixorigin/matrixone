@@ -257,14 +257,16 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 	alias string,
 	assignments []UpdateAssignment,
 	ignore bool,
+	orderPos int32,
 	oldColName2Idx map[string]int32,
 	newColName2Idx map[string]int32,
 ) (int32, *plan.Node, int32, error) {
-	if len(selectNode.ProjectList) != len(tableDef.Cols) {
+	columnCount := len(tableDef.Cols)
+	if len(selectNode.ProjectList) != columnCount &&
+		!(orderPos == int32(columnCount) && len(selectNode.ProjectList) == columnCount+1) {
 		return 0, nil, 0, moerr.NewInternalError(builder.GetContext(), "invalid single-table UPDATE assignment projection")
 	}
 
-	columnCount := len(tableDef.Cols)
 	if !withinSequentialUpdateProjectionLimit(columnCount, len(assignments)) {
 		return 0, nil, 0, moerr.NewInvalidInputf(
 			builder.GetContext(),
@@ -274,9 +276,8 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 
 	// The initial SELECT projects the original row. Preserve one copy for OLD
 	// values, then carry it through every assignment projection unchanged.
-	for pos := 0; pos < columnCount; pos++ {
-		selectNode.ProjectList = append(selectNode.ProjectList, DeepCopyExpr(selectNode.ProjectList[pos]))
-	}
+	oldImage := DeepCopyExprList(selectNode.ProjectList[:columnCount])
+	selectNode.ProjectList = slices.Insert(selectNode.ProjectList, columnCount, oldImage...)
 	for pos, col := range tableDef.Cols {
 		oldColName2Idx[alias+"."+col.Name] = int32(columnCount + pos)
 	}
@@ -710,6 +711,22 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 	selectNode := builder.qry.Nodes[lastNodeID]
 	selectNodeTag := selectNode.BindingTags[0]
+	orderPos := int32(-1)
+	if !stmt.Ignore && len(dmlCtx.tableDefs) == 1 && !updateHasMultipleSourceTables(stmt) && stmt.From == nil {
+		tableDef := dmlCtx.tableDefs[0]
+		keyChanged, keyErr := singleTableUpdateMayChangeUniqueKey(builder.GetContext(), tableDef, dmlCtx.updateCol2Expr[0])
+		if keyErr != nil {
+			return 0, keyErr
+		}
+		if keyChanged {
+			oldPK := oldColName2Idx[dmlCtx.aliases[0]+"."+tableDef.Pkey.PkeyColName]
+			orderPos = int32(len(selectNode.ProjectList))
+			lastNodeID, selectNode, selectNodeTag, err = builder.appendUpdateKeyOrder(bindCtx, lastNodeID, oldPK)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	if sequentialAssignments {
 		lastNodeID, selectNode, selectNodeTag, err = builder.appendSequentialSingleTableUpdateAssignments(
 			bindCtx,
@@ -720,11 +737,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			dmlCtx.aliases[0],
 			sequentialExprs[0],
 			stmt.Ignore,
+			orderPos,
 			oldColName2Idx,
 			newColName2Idx,
 		)
 		if err != nil {
 			return 0, err
+		}
+		if orderPos >= 0 {
+			orderPos += int32(len(dmlCtx.tableDefs[0].Cols))
 		}
 	}
 	isMultiTargetUpdate := updatedTargetCount > 1
@@ -1496,6 +1517,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 		dedupInputID := builder.appendNode(newProjNode, bindCtx)
 		lastNodeID = dedupInputID
+		var orderedChecks []*plan.Node
 
 		makeUpdateIndexPartExpr := func(colPos int32, partName string, prefixLengths map[string]int) (*plan.Expr, error) {
 			partName = catalog.ResolveAlias(partName)
@@ -1693,6 +1715,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 
 				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+				if orderPos >= 0 {
+					orderedChecks = append(orderedChecks, dedupJoinNode)
+				}
 			}
 
 			idxScanNodes[i] = make([]*plan.Node, len(tableDef.Indexes))
@@ -1951,6 +1976,15 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 
 				lastNodeID = builder.appendNode(dedupJoinNode, bindCtx)
+				if orderPos >= 0 {
+					orderedChecks = append(orderedChecks, dedupJoinNode)
+				}
+			}
+		}
+
+		if len(orderedChecks) > 0 {
+			if err := builder.addUpdateKeyOrderChecks(bindCtx, dedupInputID, orderPos, orderedChecks); err != nil {
+				return 0, err
 			}
 		}
 
