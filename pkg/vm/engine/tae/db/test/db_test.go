@@ -1311,6 +1311,29 @@ func TestFlushTableErrorHandle(t *testing.T) {
 		worker.SendOp(task)
 		err = task.WaitDone(ctx)
 		assert.Error(t, err)
+
+		// The merge output belongs to the task until its flush entry is logged.
+		// A post-write failure must remove the physical file before txn rollback
+		// drops the catalog metadata.
+		var mergedNames []string
+		for _, isTombstone := range []bool{false, true} {
+			it := rel.MakeObjectIt(isTombstone)
+			for it.Next() {
+				obj := it.GetObject()
+				meta := obj.GetMeta().(*catalog.ObjectEntry)
+				if !meta.IsAppendable() {
+					mergedNames = append(mergedNames, meta.GetObjectStats().ObjectName().String())
+				}
+				require.NoError(t, obj.Close())
+			}
+			require.NoError(t, it.Close())
+		}
+		require.NotEmpty(t, mergedNames)
+		for _, name := range mergedNames {
+			_, statErr := tae.Runtime.Fs.StatFile(context.Background(), name)
+			require.Error(t, statErr)
+			require.True(t, moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound), "%s: %v", name, statErr)
+		}
 		assert.NoError(t, txn.Rollback(context.Background()))
 	}
 	for i := 0; i < 20; i++ {
@@ -1387,6 +1410,100 @@ func TestFlushTableTailRetiresQueuedSnapshotOnPanic(t *testing.T) {
 	release()
 	require.NoError(t, fence.WaitDone(ctx))
 	require.Zero(t, fs.snapshotWrites.Load(), "a queued snapshot wrote after the parent panicked")
+}
+
+type flushPublishErrorFS struct {
+	fileservice.FileService
+	snapshotNames     map[string]struct{}
+	failedPath        atomic.Value
+	deleteCalls       atomic.Int32
+	panicAfterPublish bool
+}
+
+func (fs *flushPublishErrorFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	if _, isSnapshot := fs.snapshotNames[vec.FilePath]; isSnapshot {
+		return nil
+	}
+	// Simulate a local-file publication followed by a directory-sync error or panic.
+	fs.failedPath.Store(vec.FilePath)
+	if fs.panicAfterPublish {
+		panic(flushMergePanic)
+	}
+	return moerr.NewInternalErrorNoCtx("injected merged output publish failure")
+}
+
+func (fs *flushPublishErrorFS) Delete(ctx context.Context, filePaths ...string) error {
+	if len(filePaths) == 1 {
+		failedPath, _ := fs.failedPath.Load().(string)
+		if filePaths[0] == failedPath && fs.deleteCalls.Add(1) == 1 {
+			return moerr.NewInternalErrorNoCtx("injected merged output delete failure")
+		}
+	}
+	return fs.FileService.Delete(ctx, filePaths...)
+}
+
+func TestFlushTableTailCleansPublishedOutputOnSyncError(t *testing.T) {
+	for _, isTombstone := range []bool{false, true} {
+		name := "data"
+		if isTombstone {
+			name = "tombstone"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), testutil.TestCheckpointTimeout)
+			defer cancel()
+			opts := config.WithLongScanAndCKPOpts(nil)
+			tae := testutil.NewTestEngineWithDir(ctx, t.TempDir(), t, opts)
+			defer tae.Close()
+
+			schema := catalog.MockSchemaAll(2, 0)
+			bat := catalog.MockBatch(schema, 3)
+			defer bat.Close()
+			tae.BindSchema(schema)
+			tae.CreateRelAndAppend(bat, true)
+			if isTombstone {
+				tae.DeleteAll(true)
+			}
+
+			txn, rel := testutil.GetDefaultRelation(t, tae.DB, schema.Name)
+			defer func() { _ = txn.Rollback(context.Background()) }()
+			metas := testutil.GetAllAppendableMetas(rel, isTombstone)
+			require.Len(t, metas, 1)
+			snapshotNames := make(map[string]struct{}, len(metas))
+			for _, meta := range metas {
+				snapshotNames[meta.GetObjectStats().ObjectName().String()] = struct{}{}
+			}
+
+			fs := &flushPublishErrorFS{FileService: tae.Runtime.Fs, snapshotNames: snapshotNames}
+			rt := dbutils.NewRuntime(
+				dbutils.WithRuntimeObjectFS(fs),
+				dbutils.WithRuntimeSmallPool(tae.Runtime.VectorPool.Small),
+				dbutils.WithRuntimeTransientPool(tae.Runtime.VectorPool.Transient),
+				dbutils.WithRuntimeScheduler(tae.Runtime.Scheduler),
+				dbutils.WithRuntimeOptions(opts),
+			)
+			var dataMetas, tombstoneMetas []*catalog.ObjectEntry
+			if isTombstone {
+				tombstoneMetas = metas
+			} else {
+				dataMetas = metas
+			}
+			flush, err := jobs.NewFlushTableTailTask(tasks.WaitableCtx, txn, dataMetas, tombstoneMetas, rt)
+			require.NoError(t, err)
+			require.ErrorContains(t, flush.Execute(ctx), "injected merged output publish failure")
+			require.Equal(t, int32(2), fs.deleteCalls.Load(), "the first delete failure must be retried")
+
+			failedPath, ok := fs.failedPath.Load().(string)
+			require.True(t, ok)
+			require.NotEmpty(t, failedPath)
+			_, statErr := fs.StatFile(context.Background(), failedPath)
+			require.Error(t, statErr)
+			require.True(t, moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound), "%s: %v", failedPath, statErr)
+			require.NoError(t, txn.Rollback(context.Background()))
+		})
+	}
 }
 
 func TestFlushTableErrorHandle2(t *testing.T) {
@@ -12228,6 +12345,520 @@ func TestMergeBlocks4(t *testing.T) {
 	tae.CheckRowsByScan(0, true)
 }
 
+type tombstoneMergeFixture struct {
+	ctx      context.Context
+	tae      *testutil.TestEngine
+	schema   *catalog.Schema
+	batch    *containers.Batch
+	dataTxn  txnif.AsyncTxn
+	dataTask tasks.Task
+}
+
+func newTombstoneMergeFixture(t *testing.T) *tombstoneMergeFixture {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, config.WithLongScanAndCKPOpts(nil))
+	t.Cleanup(func() { _ = tae.Close() })
+	schema := catalog.MockSchemaAll(1, 0)
+	schema.Extra.BlockMaxRows = 8
+	schema.Extra.ObjectMaxBlocks = 5
+	tae.BindSchema(schema)
+	batch := catalog.MockBatch(schema, 10)
+	t.Cleanup(batch.Close)
+	tae.CreateRelAndAppend(batch, true)
+	tae.CompactBlocks(true)
+	txn, rel := tae.GetRelation()
+	t.Cleanup(func() {
+		if txn.GetTxnState(false) == txnif.TxnStateActive {
+			_ = txn.Rollback(context.Background())
+		}
+	})
+	obj := testutil.GetOneBlockMeta(rel)
+	task, err := jobs.NewMergeObjectsTask(nil, txn, []*catalog.ObjectEntry{obj}, tae.Runtime, 0, false)
+	require.NoError(t, err)
+	return &tombstoneMergeFixture{ctx: ctx, tae: tae, schema: schema, batch: batch, dataTxn: txn, dataTask: task}
+}
+
+func tombstoneDeleteVectors(t *testing.T, ctx context.Context, schema *catalog.Schema, bat *containers.Batch, rel handle.Relation) (*common.ID, containers.Vector, containers.Vector) {
+	t.Helper()
+	pks := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	t.Cleanup(pks.Close)
+	rows := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	t.Cleanup(rows.Close)
+	var dataID *common.ID
+	for i := 0; i < bat.Length(); i++ {
+		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
+		id, offset, err := rel.GetByFilter(ctx, handle.NewEQFilter(pk))
+		require.NoError(t, err)
+		if dataID == nil {
+			dataID = id
+		}
+		rows.Append(types.NewRowIDWithObjectIDBlkNumAndRowID(*id.ObjectID(), id.BlockID.Sequence(), offset), false)
+		pks.Append(pk, false)
+	}
+	return dataID, rows, pks
+}
+
+func TestMergeBlocksWithConcurrentTombstoneMergeCommit(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
+	stats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
+	)
+	require.NoError(t, err)
+	ok, err := deleteRel.AddPersistedTombstoneFile(dataID, stats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, deleteTxn.Commit(ctx))
+	tombstoneTxn, tombstoneRel := tae.GetRelation()
+	tombstoneObj := testutil.GetOneTombstoneMeta(tombstoneRel)
+	require.False(t, tombstoneObj.IsAppendable())
+	tombstoneTask, err := jobs.NewMergeObjectsTask(
+		nil, tombstoneTxn, []*catalog.ObjectEntry{tombstoneObj}, tae.Runtime, 0, true,
+	)
+	require.NoError(t, err)
+
+	require.True(t, fault.Enable())
+	defer fault.Disable()
+
+	addWaiterProbe := func(name, target string) {
+		t.Helper()
+		require.NoError(t, fault.AddFaultPoint(ctx, name, ":::", "getwaiters", 0, target, false))
+		t.Cleanup(func() {
+			_, _ = fault.RemoveFaultPoint(context.Background(), name)
+		})
+	}
+	waitForWaiter := func(probe string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			waiters, _, ok := fault.TriggerFault(probe)
+			return ok && waiters == 1
+		}, 10*time.Second, 10*time.Millisecond)
+	}
+	releaseWaiter := func(name string) {
+		t.Helper()
+		removed, err := fault.RemoveFaultPoint(ctx, name)
+		require.NoError(t, err)
+		require.True(t, removed)
+	}
+
+	require.NoError(t, fault.AddFaultPoint(
+		ctx, objectio.FJ_DataMergeAfterCollectTS, ":::", "wait", 0, "", false,
+	))
+	defer fault.RemoveFaultPoint(context.Background(), objectio.FJ_DataMergeAfterCollectTS)
+	dataMergeWaiters := t.Name() + "/data-merge-waiters"
+	addWaiterProbe(dataMergeWaiters, objectio.FJ_DataMergeAfterCollectTS)
+
+	dataErrC := make(chan error, 1)
+	dataDone := false
+	go func() {
+		dataErrC <- dataTask.OnExec(ctx)
+	}()
+	defer func() {
+		if dataDone {
+			return
+		}
+		_, _ = fault.RemoveFaultPoint(context.Background(), objectio.FJ_DataMergeAfterCollectTS)
+		select {
+		case <-dataErrC:
+		case <-time.After(10 * time.Second):
+			t.Errorf("data merge did not terminate during cleanup")
+		}
+	}()
+	waitForWaiter(dataMergeWaiters)
+
+	// The data merge has captured its collection upper bound. Commit a
+	// tombstone merge after that bound, then let the data merge scan the
+	// historical range whose tombstones were just rewritten.
+	require.NoError(t, tombstoneTask.OnExec(ctx))
+	require.NoError(t, tombstoneTxn.Commit(ctx))
+	releaseWaiter(objectio.FJ_DataMergeAfterCollectTS)
+	select {
+	case err := <-dataErrC:
+		dataDone = true
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("data merge did not finish")
+	}
+	require.NoError(t, dataTxn.Commit(ctx))
+
+	tae.CheckRowsByScan(0, true)
+}
+
+func TestMergeBlocksWithTombstoneMergeCommittedInsideTransferRange(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
+	stats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
+	)
+	require.NoError(t, err)
+	ok, err := deleteRel.AddPersistedTombstoneFile(dataID, stats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, deleteTxn.Commit(ctx))
+
+	// Rewrite the CN-created tombstone into a TN-created tombstone object and
+	// commit it before the data merge captures its collection upper bound.
+	tombstoneTxn, tombstoneRel := tae.GetRelation()
+	tombstoneObj := testutil.GetOneTombstoneMeta(tombstoneRel)
+	require.False(t, tombstoneObj.IsAppendable())
+	require.True(t, tombstoneObj.ObjectStats.GetCNCreated())
+	tombstoneTask, err := jobs.NewMergeObjectsTask(
+		nil, tombstoneTxn, []*catalog.ObjectEntry{tombstoneObj}, tae.Runtime, 0, true,
+	)
+	require.NoError(t, err)
+	require.NoError(t, tombstoneTask.OnExec(ctx))
+	require.NoError(t, tombstoneTxn.Commit(ctx))
+
+	require.NoError(t, dataTask.OnExec(ctx))
+	require.NoError(t, dataTxn.Commit(ctx))
+
+	// Every row was deleted after the data merge snapshot. Missing the
+	// delete after its source is replaced resurrects all ten rows in the merged
+	// data object.
+	tae.CheckRowsByScan(0, true)
+}
+
+func TestMergeBlocksWithTombstoneMergeAfterCNDeleteRollback(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
+	stats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
+	)
+	require.NoError(t, err)
+	ok, err := deleteRel.AddPersistedTombstoneFile(dataID, stats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, deleteTxn.Commit(ctx))
+
+	// A failed publication rewrite must restore the source generation without
+	// carrying the CN-delete provenance into its next ownership transition.
+	abortedTxn, abortedRel := tae.GetRelation()
+	source := testutil.GetOneTombstoneMeta(abortedRel)
+	sourceID := *source.ID()
+	require.NoError(t, abortedRel.SoftDeleteObjectByCN(&sourceID, true))
+	require.NoError(t, abortedTxn.Rollback(ctx))
+
+	// A later TN tombstone merge must remain distinguishable from the aborted CN
+	// rewrite. Otherwise the range scan skips the source and filters the
+	// TN-created replacement, resurrecting all rows in the data merge output.
+	tombstoneTxn, tombstoneRel := tae.GetRelation()
+	tombstoneObj := testutil.GetOneTombstoneMeta(tombstoneRel)
+	require.Equal(t, sourceID, *tombstoneObj.ID())
+	require.False(t, tombstoneObj.ObjectStats.GetCNDeleted())
+	tombstoneTask, err := jobs.NewMergeObjectsTask(
+		nil, tombstoneTxn, []*catalog.ObjectEntry{tombstoneObj}, tae.Runtime, 0, true,
+	)
+	require.NoError(t, err)
+	require.NoError(t, tombstoneTask.OnExec(ctx))
+	require.NoError(t, tombstoneTxn.Commit(ctx))
+	require.False(t, tombstoneObj.GetLatestNode().ObjectStats.GetCNDeleted())
+
+	require.NoError(t, dataTask.OnExec(ctx))
+	require.NoError(t, dataTxn.Commit(ctx))
+	tae.CheckRowsByScan(0, true)
+}
+
+func TestMergeBlocksWithCNRewrittenTombstoneInsideTransferRange(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	dataID, rowIDVec, pkVec := tombstoneDeleteVectors(t, ctx, schema, bat, deleteRel)
+	sourceStats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, rowIDVec, pkVec, schema, deleteTxn,
+	)
+	require.NoError(t, err)
+	ok, err := deleteRel.AddPersistedTombstoneFile(dataID, sourceStats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, deleteTxn.Commit(ctx))
+
+	// Publication rewrites CN tombstones as CN tombstones. The old generation
+	// must stop owning its rows when the replacement is committed.
+	rewriteTxn, rewriteRel := tae.GetRelation()
+	source := testutil.GetOneTombstoneMeta(rewriteRel)
+	sourceID := *source.ID()
+	require.True(t, source.ObjectStats.GetCNCreated())
+	require.NoError(t, rewriteRel.SoftDeleteObjectByCN(&sourceID, true))
+	replacementStats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, rowIDVec, pkVec, schema, rewriteTxn,
+	)
+	require.NoError(t, err)
+	ok, err = rewriteRel.AddPersistedTombstoneFile(dataID, replacementStats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, rewriteTxn.Commit(ctx))
+
+	tableEntry := rewriteRel.GetMeta().(*catalog.TableEntry)
+	it := tableEntry.MakeTombstoneObjectIt()
+	markedSource := false
+	for ok := it.Last(); ok; ok = it.Prev() {
+		entry := it.Item()
+		if entry.IsDEntry() && *entry.ID() == sourceID {
+			markedSource = entry.ObjectStats.GetCNDeleted()
+			break
+		}
+	}
+	it.Release()
+	require.True(t, markedSource)
+
+	require.NoError(t, dataTask.OnExec(ctx))
+	require.NoError(t, dataTxn.Commit(ctx))
+
+	verifyTxn, verifyRel := tae.GetRelation()
+	newDataObj := testutil.GetOneBlockMeta(verifyRel)
+	transferred, err := tables.TombstoneRangeScanByObject(
+		ctx,
+		verifyRel.GetMeta().(*catalog.TableEntry),
+		*newDataObj.ID(),
+		types.TS{},
+		verifyTxn.GetStartTS(),
+		common.DefaultAllocator,
+		tae.Runtime.VectorPool.Small,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, transferred)
+	transferredRows := transferred.Length()
+	transferred.Close()
+	require.Equal(t, bat.Length(), transferredRows)
+	require.NoError(t, verifyTxn.Commit(ctx))
+	tae.CheckRowsByScan(0, true)
+
+	// The provenance bit is catalog state, so replay must preserve it rather
+	// than falling back to treating both CN generations as owners.
+	tae.Restart(ctx)
+	replayTxn, replayRel := tae.GetRelation()
+	it = replayRel.GetMeta().(*catalog.TableEntry).MakeTombstoneObjectIt()
+	markedSource = false
+	for ok := it.Last(); ok; ok = it.Prev() {
+		entry := it.Item()
+		if entry.IsDEntry() && *entry.ID() == sourceID {
+			markedSource = entry.ObjectStats.GetCNDeleted()
+			break
+		}
+	}
+	it.Release()
+	require.True(t, markedSource)
+	require.NoError(t, replayTxn.Commit(ctx))
+	tae.CheckRowsByScan(0, true)
+}
+
+func TestMergeBlocksWithCNRewriteAcrossTransferPhases(t *testing.T) {
+	f := newTombstoneMergeFixture(t)
+	ctx, tae, schema, bat, dataTxn, dataTask := f.ctx, f.tae, f.schema, f.batch, f.dataTxn, f.dataTask
+
+	deleteTxn, deleteRel := tae.GetRelation()
+	sourcePKVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer sourcePKVec.Close()
+	sourceRowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer sourceRowIDVec.Close()
+	replacementPKVec := containers.MakeVector(schema.GetPrimaryKey().Type, common.DebugAllocator)
+	defer replacementPKVec.Close()
+	replacementRowIDVec := containers.MakeVector(types.T_Rowid.ToType(), common.DebugAllocator)
+	defer replacementRowIDVec.Close()
+	var dataID *common.ID
+	for i := 0; i < bat.Length(); i++ {
+		pk := bat.Vecs[schema.GetSingleSortKeyIdx()].Get(i)
+		id, offset, err := deleteRel.GetByFilter(ctx, handle.NewEQFilter(pk))
+		require.NoError(t, err)
+		if dataID == nil {
+			dataID = id
+		}
+		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(
+			*id.ObjectID(), id.BlockID.Sequence(), offset,
+		)
+		replacementRowIDVec.Append(rowID, false)
+		replacementPKVec.Append(pk, false)
+		if i < bat.Length()/2 {
+			sourceRowIDVec.Append(rowID, false)
+			sourcePKVec.Append(pk, false)
+		}
+	}
+	sourceStats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, sourceRowIDVec, sourcePKVec, schema, deleteTxn,
+	)
+	require.NoError(t, err)
+	ok, err := deleteRel.AddPersistedTombstoneFile(dataID, sourceStats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, deleteTxn.Commit(ctx))
+
+	require.True(t, fault.Enable())
+	defer fault.Disable()
+	require.NoError(t, fault.AddFaultPoint(
+		ctx, objectio.FJ_DataMergeAfterCollectTS, ":::", "wait", 0, "", false,
+	))
+	defer fault.RemoveFaultPoint(context.Background(), objectio.FJ_DataMergeAfterCollectTS)
+	waiterProbe := t.Name() + "/data-merge-waiters"
+	require.NoError(t, fault.AddFaultPoint(
+		ctx, waiterProbe, ":::", "getwaiters", 0,
+		objectio.FJ_DataMergeAfterCollectTS, false,
+	))
+	defer fault.RemoveFaultPoint(context.Background(), waiterProbe)
+
+	dataErrC := make(chan error, 1)
+	dataDone := false
+	go func() {
+		dataErrC <- dataTask.OnExec(ctx)
+	}()
+	defer func() {
+		if dataDone {
+			return
+		}
+		_, _ = fault.RemoveFaultPoint(context.Background(), objectio.FJ_DataMergeAfterCollectTS)
+		select {
+		case <-dataErrC:
+		case <-time.After(10 * time.Second):
+			t.Errorf("data merge did not terminate during cleanup")
+		}
+	}()
+	require.Eventually(t, func() bool {
+		waiters, _, ok := fault.TriggerFault(waiterProbe)
+		return ok && waiters == 1
+	}, 10*time.Second, 10*time.Millisecond)
+
+	// The source generation is consumed by phase 1 because the rewrite commits
+	// after collectTs. Its CN replacement is consumed by phase 2 because it is
+	// created after collectTs. The replacement is a superset so the merge must
+	// skip the five already-transferred rows without losing the five new rows.
+	rewriteTxn, rewriteRel := tae.GetRelation()
+	source := testutil.GetOneTombstoneMeta(rewriteRel)
+	sourceID := *source.ID()
+	require.NoError(t, rewriteRel.SoftDeleteObjectByCN(&sourceID, true))
+	replacementStats, err := testutil.MockCNDeleteInS3(
+		tae.Runtime.Fs, replacementRowIDVec, replacementPKVec, schema, rewriteTxn,
+	)
+	require.NoError(t, err)
+	ok, err = rewriteRel.AddPersistedTombstoneFile(dataID, replacementStats)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, rewriteTxn.Commit(ctx))
+
+	removed, err := fault.RemoveFaultPoint(ctx, objectio.FJ_DataMergeAfterCollectTS)
+	require.NoError(t, err)
+	require.True(t, removed)
+	select {
+	case err := <-dataErrC:
+		dataDone = true
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("data merge did not finish")
+	}
+	require.NoError(t, dataTxn.Commit(ctx))
+
+	verifyTxn, verifyRel := tae.GetRelation()
+	newDataObj := testutil.GetOneBlockMeta(verifyRel)
+	transferred, err := tables.TombstoneRangeScanByObject(
+		ctx,
+		verifyRel.GetMeta().(*catalog.TableEntry),
+		*newDataObj.ID(),
+		types.TS{},
+		verifyTxn.GetStartTS(),
+		common.DefaultAllocator,
+		tae.Runtime.VectorPool.Small,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, transferred)
+	require.Equal(t, bat.Length(), transferred.Length())
+	transferred.Close()
+	require.NoError(t, verifyTxn.Commit(ctx))
+	tae.CheckRowsByScan(0, true)
+}
+
+func TestMergeBlocksDataMergeWaitTermination(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		disableFault bool
+	}{
+		{name: "cancel"},
+		{name: "disable", disableFault: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			opts := config.WithLongScanAndCKPOpts(nil)
+			tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+			defer tae.Close()
+			schema := catalog.MockSchemaAll(1, 0)
+			schema.Extra.BlockMaxRows = 8
+			schema.Extra.ObjectMaxBlocks = 5
+			tae.BindSchema(schema)
+			bat := catalog.MockBatch(schema, 10)
+			defer bat.Close()
+			tae.CreateRelAndAppend(bat, true)
+			tae.CompactBlocks(true)
+
+			dataTxn, dataRel := tae.GetRelation()
+			dataObj := testutil.GetOneBlockMeta(dataRel)
+			dataTask, err := jobs.NewMergeObjectsTask(
+				nil, dataTxn, []*catalog.ObjectEntry{dataObj}, tae.Runtime, 0, false,
+			)
+			require.NoError(t, err)
+			require.True(t, fault.Enable())
+			defer func() {
+				_, _ = fault.RemoveFaultPoint(context.Background(), objectio.FJ_DataMergeAfterCollectTS)
+				fault.Disable()
+			}()
+			require.NoError(t, fault.AddFaultPoint(
+				ctx, objectio.FJ_DataMergeAfterCollectTS, ":::", "wait", 0, "", false,
+			))
+			waiterProbe := t.Name() + "/data-merge-waiters"
+			require.NoError(t, fault.AddFaultPoint(
+				ctx, waiterProbe, ":::", "getwaiters", 0,
+				objectio.FJ_DataMergeAfterCollectTS, false,
+			))
+
+			taskCtx, taskCancel := context.WithCancel(context.Background())
+			defer taskCancel()
+			dataErrC := make(chan error, 1)
+			go func() { dataErrC <- dataTask.OnExec(taskCtx) }()
+			if !assert.Eventually(t, func() bool {
+				waiters, _, ok := fault.TriggerFault(waiterProbe)
+				return ok && waiters == 1
+			}, 10*time.Second, 10*time.Millisecond) {
+				taskCancel()
+				select {
+				case <-dataErrC:
+				case <-time.After(2 * time.Second):
+				}
+				t.Fatalf("data merge did not reach the fault barrier")
+			}
+
+			// Trigger the requested change only after the waiter exists. Disable
+			// does not release an already registered waiter, so explicitly cancel
+			// the task on both paths rather than relying on an early deadline.
+			if tc.disableFault {
+				require.True(t, fault.Disable())
+			}
+			taskCancel()
+			select {
+			case err := <-dataErrC:
+				require.Error(t, err)
+				require.ErrorContains(t, err, "context canceled")
+			case <-time.After(5 * time.Second):
+				taskCancel()
+				select {
+				case <-dataErrC:
+				case <-time.After(2 * time.Second):
+				}
+				t.Fatalf("data merge did not terminate after %s", tc.name)
+			}
+			require.NoError(t, dataTxn.Rollback(context.Background()))
+		})
+	}
+}
+
 func TestDedup3(t *testing.T) {
 	ctx := context.Background()
 
@@ -12475,6 +13106,82 @@ func TestRollbackMergeInQueue(t *testing.T) {
 	require.Equal(t, catalog.ObjectState_Create_ApplyCommit, meta.ObjectState)
 	require.True(t, meta.DeletedAt.IsEmpty())
 	require.Equal(t, 3, rel.GetMeta().(*catalog.TableEntry).ObjectCnt(false) /*Aobj(created + deleted), Nobj(rollbacked)*/)
+}
+
+func testMergeObjectsPublishedOutputCleanup(t *testing.T, isTombstone, panicAfterPublish bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), testutil.TestCheckpointTimeout)
+	defer cancel()
+	opts := config.WithLongScanAndCKPOpts(nil)
+	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
+	schema := catalog.MockSchemaAll(1, 0)
+	schema.Extra.BlockMaxRows = 20
+	schema.Extra.ObjectMaxBlocks = 5
+	tae.BindSchema(schema)
+	bat := catalog.MockBatch(schema, 10)
+	defer bat.Close()
+	tae.CreateRelAndAppend(bat, true)
+	tae.CompactBlocks(true)
+	if isTombstone {
+		tae.DeleteAll(true)
+		tae.CompactBlocks(true)
+	}
+
+	txn, rel := tae.GetRelation()
+	defer func() { _ = txn.Rollback(context.Background()) }()
+	obj := testutil.GetOneBlockMeta(rel)
+	if isTombstone {
+		obj = testutil.GetOneTombstoneMeta(rel)
+	}
+	fs := &flushPublishErrorFS{
+		FileService:       tae.Runtime.Fs,
+		snapshotNames:     map[string]struct{}{},
+		panicAfterPublish: panicAfterPublish,
+	}
+	rt := tae.Runtime
+	originalFS := rt.Fs
+	rt.Fs = fs
+	defer func() { rt.Fs = originalFS }()
+	task, err := jobs.NewMergeObjectsTask(nil, txn, []*catalog.ObjectEntry{obj}, rt, 0, isTombstone)
+	require.NoError(t, err)
+	if panicAfterPublish {
+		// Execute directly so the panic unwinds Execute's named error result.
+		require.PanicsWithValue(t, flushMergePanic, func() { _ = task.Execute(ctx) })
+	} else {
+		require.ErrorContains(t, task.OnExec(ctx), "injected merged output publish failure")
+	}
+
+	failedPath, ok := fs.failedPath.Load().(string)
+	require.True(t, ok)
+	require.NotEmpty(t, failedPath)
+	require.Eventually(t, func() bool {
+		_, statErr := fs.StatFile(context.Background(), failedPath)
+		return moerr.IsMoErrCode(statErr, moerr.ErrFileNotFound)
+	}, 30*time.Second, 20*time.Millisecond, "merge output %s survived cleanup", failedPath)
+}
+
+func TestMergeObjectsCleansPublishedOutputOnWriteError(t *testing.T) {
+	for _, isTombstone := range []bool{false, true} {
+		name := "data"
+		if isTombstone {
+			name = "tombstone"
+		}
+		t.Run(name, func(t *testing.T) {
+			testMergeObjectsPublishedOutputCleanup(t, isTombstone, false)
+		})
+	}
+}
+
+func TestMergeObjectsCleansPublishedOutputOnPanic(t *testing.T) {
+	for _, isTombstone := range []bool{false, true} {
+		name := "data"
+		if isTombstone {
+			name = "tombstone"
+		}
+		t.Run(name, func(t *testing.T) {
+			testMergeObjectsPublishedOutputCleanup(t, isTombstone, true)
+		})
+	}
 }
 
 func TestRollbackMergeOnTransferError(t *testing.T) {
@@ -13242,6 +13949,7 @@ func TestRW3(t *testing.T) {
 	ctx := context.Background()
 	opts := config.WithLongScanAndCKPOpts(nil)
 	tae := testutil.NewTestEngine(ctx, ModuleName, t, opts)
+	defer tae.Close()
 	defer func() {
 		t.Log(tae.Catalog.SimplePPString(common.PPL3))
 	}()
@@ -13262,11 +13970,13 @@ func TestRW3(t *testing.T) {
 		obj := iter.GetObject().GetMeta().(*catalog.ObjectEntry)
 		objs = append(objs, obj)
 	}
+	require.NoError(t, iter.Close())
 	assert.Equal(t, objCount, len(objs))
 	err := txn.Commit(ctx)
 	assert.NoError(t, err)
 
 	var wg sync.WaitGroup
+	workerErrors := make(chan error, objCount)
 
 	txn, rel = tae.GetRelation()
 	pkVec := containers.MakeVector(types.T_uint64.ToType(), common.DefaultAllocator)
@@ -13285,26 +13995,41 @@ func TestRW3(t *testing.T) {
 			return func() {
 				defer wg.Done()
 				txn, err := tae.StartTxn(nil)
-				assert.NoError(t, err)
+				if err != nil {
+					workerErrors <- err
+					return
+				}
 				obj := objs[offset]
 				task, err := jobs.NewFlushTableTailTask(nil, txn, []*catalog.ObjectEntry{obj}, nil, tae.Runtime)
-				assert.NoError(t, err)
-				err = task.OnExec(context.Background())
-				assert.NoError(t, err)
-				err = txn.Commit(ctx)
-				assert.NoError(t, err)
+				if err == nil {
+					err = task.OnExec(ctx)
+				}
+				if err != nil {
+					_ = txn.Rollback(ctx)
+					workerErrors <- err
+					return
+				}
+				workerErrors <- txn.Commit(ctx)
 			}
 		}
 		workers, err := ants.NewPool(50)
-		assert.NoError(t, err)
+		require.NoError(t, err)
+		defer workers.Release()
 		for i := 0; i < objCount; i++ {
 			wg.Add(1)
-			workers.Submit(deleteObjectFn(i))
+			if err := workers.Submit(deleteObjectFn(i)); err != nil {
+				wg.Done()
+				workerErrors <- err
+			}
 		}
 	}
 	err = txn.Commit(ctx)
 	assert.NoError(t, err)
 	wg.Wait()
+	close(workerErrors)
+	for err := range workerErrors {
+		assert.NoError(t, err)
+	}
 
 	tae.CheckRowsByScan(0, true)
 

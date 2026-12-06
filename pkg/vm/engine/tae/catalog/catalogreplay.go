@@ -714,6 +714,9 @@ func (catalog *Catalog) OnReplayObjectBatch_V2(
 		if obj.DeletedAt.IsEmpty() && !delete.IsEmpty() {
 			updatedCreate := obj.Clone()
 			dropped := obj.Clone()
+			// The create and drop may arrive in separate checkpoints. The cloned
+			// create stats do not carry the drop's CN publication provenance.
+			objectio.SetObjectStatsCNDeleted(&dropped.ObjectStats, stats.GetCNDeleted())
 			dropped.DeletedAt = delete
 			dropped.DeleteNode = txnbase.TxnMVCCNode{
 				Start:   delete.Prev(),

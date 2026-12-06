@@ -296,8 +296,14 @@ type TxnStore interface {
 	CreateObjectWithOpt(dbId, tid uint64, isTombstone bool, opt *objectio.CreateObjOpt) (handle.Object, error)
 	CreateNonAppendableObject(dbId, tid uint64, isTombstone bool, opt *objectio.CreateObjOpt) (handle.Object, error)
 	SoftDeleteObject(isTombstone bool, id *common.ID) error
+	SoftDeleteObjectByCN(isTombstone bool, id *common.ID) error
 
 	AddTxnEntry(TxnEntry)
+	// Rollback output cleanup is staged during transaction processing and run
+	// by the initiating caller after the transaction has finished applying.
+	AddRollbackFiles(...string)
+	CleanupRollbackFiles()
+	SetRollbackOnly(error)
 
 	LogTxnEntry(dbId, tableId uint64, entry TxnEntry, readedObject, readedTombstone []*common.ID) error
 	DoneWaitEvent(cnt int)

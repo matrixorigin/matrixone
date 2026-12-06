@@ -172,6 +172,7 @@ func (txn *Txn) Rollback(ctx context.Context) (err error) {
 		return
 	}
 	if txn.Store.IsReadonly() {
+		defer txn.Store.CleanupRollbackFiles()
 		err = txn.Mgr.DeleteTxn(txn.GetID())
 		return
 	}
@@ -198,6 +199,7 @@ func (txn *Txn) doCommit(ctx context.Context) (err error) {
 	}
 	// Skip readonly txn
 	if txn.Store.IsReadonly() {
+		defer txn.Store.CleanupRollbackFiles()
 		txn.Mgr.DeleteTxn(txn.GetID())
 		return nil
 	}

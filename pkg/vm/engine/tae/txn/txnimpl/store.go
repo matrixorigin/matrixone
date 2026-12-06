@@ -148,6 +148,8 @@ type txnStore struct {
 	warChecker    *warChecker
 	writeOps      atomic.Uint32
 	tracer        *txnTracer
+	rollbackFiles []string
+	rollbackOnly  atomic.Pointer[rollbackOnlyError]
 
 	isOffline bool
 
@@ -156,6 +158,8 @@ type txnStore struct {
 		cmdMarshal  sync.WaitGroup
 	}
 }
+
+type rollbackOnlyError struct{ err error }
 
 var TxnStoreFactory = func(
 	ctx context.Context,
@@ -260,6 +264,22 @@ func (store *txnStore) Close() error {
 	store.logs = nil
 	store.warChecker = nil
 	return err
+}
+
+func (store *txnStore) AddRollbackFiles(names ...string) {
+	store.rollbackFiles = append(store.rollbackFiles, names...)
+}
+
+func (store *txnStore) CleanupRollbackFiles() {
+	names := store.rollbackFiles
+	store.rollbackFiles = nil
+	if len(names) > 0 {
+		dbutils.DeleteFiles(store.rt.Fs, names...)
+	}
+}
+
+func (store *txnStore) SetRollbackOnly(err error) {
+	store.rollbackOnly.CompareAndSwap(nil, &rollbackOnlyError{err: err})
 }
 
 func (store *txnStore) BindTxn(txn txnif.AsyncTxn, offline bool) {
@@ -743,6 +763,17 @@ func (store *txnStore) SoftDeleteObject(isTombstone bool, id *common.ID) (err er
 	return db.SoftDeleteObject(id, isTombstone)
 }
 
+func (store *txnStore) SoftDeleteObjectByCN(isTombstone bool, id *common.ID) (err error) {
+	if err = store.WantWrite("SoftDeleteObjectByCN"); err != nil {
+		return
+	}
+	var db *txnDB
+	if db, err = store.getOrSetDB(id.DbID); err != nil {
+		return
+	}
+	return db.SoftDeleteObjectByCN(id, isTombstone)
+}
+
 func (store *txnStore) ApplyRollback() (err error) {
 	if store.cmdMgr.GetCSN() != 0 {
 		for _, db := range store.dbs {
@@ -783,6 +814,9 @@ func (store *txnStore) ApplyCommit() (err error) {
 }
 
 func (store *txnStore) Freeze(ctx context.Context) (err error) {
+	if failure := store.rollbackOnly.Load(); failure != nil {
+		return failure.err
+	}
 	for _, db := range store.dbs {
 		if db.NeedRollback() {
 			if err = db.PrepareRollback(); err != nil {

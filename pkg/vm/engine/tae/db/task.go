@@ -52,8 +52,27 @@ func (task *ScheduledTxnTask) Execute(ctx context.Context) (err error) {
 	if err != nil {
 		return
 	}
+	beforeTerminal := true
+	defer func() {
+		if cause := recover(); cause != nil {
+			if beforeTerminal {
+				func() {
+					defer func() {
+						if rollbackPanic := recover(); rollbackPanic != nil {
+							logutil.Errorf("rollback scheduled task after panic: %v", rollbackPanic)
+						}
+					}()
+					if rollbackErr := txn.Rollback(context.Background()); rollbackErr != nil {
+						logutil.Errorf("rollback scheduled task after panic: %v", rollbackErr)
+					}
+				}()
+			}
+			panic(cause)
+		}
+	}()
 	txnTask, err := task.factory(&tasks.Context{ID: task.ID()}, txn)
 	if err != nil {
+		beforeTerminal = false
 		err2 := txn.Rollback(ctx)
 		if err2 != nil {
 			panic(err2)
@@ -64,11 +83,13 @@ func (task *ScheduledTxnTask) Execute(ctx context.Context) (err error) {
 	err = txnTask.OnExec(task.db.Opts.Ctx)
 	if err != nil {
 		logutil.Warnf("Task[%d] exec error: %v", task.ID(), err)
+		beforeTerminal = false
 		err2 := txn.Rollback(ctx)
 		if err2 != nil {
 			panic(err)
 		}
 	} else {
+		beforeTerminal = false
 		err = txn.Commit(ctx)
 		if err != nil {
 			return
