@@ -60,12 +60,6 @@ func TestTransparentMySQLSpecialValueProof(t *testing.T) {
 	for name, block := range map[string]func(*QueryBuilder){
 		"distinct owner": func(b *QueryBuilder) { b.ctxByNode[1].isDistinct = true },
 		"group owner":    func(b *QueryBuilder) { b.ctxByNode[1].groups = []*planpb.Expr{display} },
-		"project limit":  func(b *QueryBuilder) { b.qry.Nodes[1].Limit = makePlan2Int64ConstExprWithType(2) },
-		"project offset": func(b *QueryBuilder) { b.qry.Nodes[1].Offset = makePlan2Int64ConstExprWithType(1) },
-		"sort limit below result projection": func(b *QueryBuilder) {
-			b.qry.Nodes = append(b.qry.Nodes, &planpb.Node{NodeType: planpb.Node_SORT, Children: []int32{1}, Limit: makePlan2Int64ConstExprWithType(2)})
-			b.qry.Nodes[2].Children = []int32{3}
-		},
 		"distinct below result projection": func(b *QueryBuilder) {
 			b.qry.Nodes = append(b.qry.Nodes, &planpb.Node{NodeType: planpb.Node_DISTINCT, Children: []int32{1}})
 			b.qry.Nodes[2].Children = []int32{3}
@@ -85,6 +79,63 @@ func TestTransparentMySQLSpecialValueProof(t *testing.T) {
 			require.Empty(t, b.setBitmapByDisplayNode)
 		})
 	}
+	for name, page := range map[string]func(*QueryBuilder){
+		"project limit":  func(b *QueryBuilder) { b.qry.Nodes[1].Limit = makePlan2Int64ConstExprWithType(2) },
+		"project offset": func(b *QueryBuilder) { b.qry.Nodes[1].Offset = makePlan2Int64ConstExprWithType(1) },
+		"sort limit": func(b *QueryBuilder) {
+			b.qry.Nodes = append(b.qry.Nodes, &planpb.Node{NodeType: planpb.Node_SORT, Children: []int32{1}, Limit: makePlan2Int64ConstExprWithType(2)})
+			b.qry.Nodes[2].Children = []int32{3}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newBuilder()
+			page(b)
+			_, ok := b.materializeTransparentMySQLSpecialValue(expr)
+			require.True(t, ok)
+		})
+	}
+}
+
+func TestGroupedMySQLSpecialValueProof(t *testing.T) {
+	storage := planpb.Type{Id: int32(types.T_enum), Enumvalues: ",a"}
+	display := planpb.Type{Id: int32(types.T_varchar)}
+	owner := &BindContext{
+		groupTag: 10,
+		groups: []*planpb.Expr{
+			GetColExpr(display, 9, 0), GetColExpr(storage, 9, 1),
+		},
+		mysqlSpecialGroupStorageSlots: map[int32]int32{0: 1},
+	}
+	newBuilder := func() *QueryBuilder {
+		return &QueryBuilder{
+			qry: &planpb.Query{Nodes: []*planpb.Node{
+				{NodeType: planpb.Node_AGG, BindingTags: []int32{10}},
+				{NodeType: planpb.Node_PROJECT, BindingTags: []int32{11}, Children: []int32{0}, ProjectList: []*planpb.Expr{GetColExpr(display, 10, 0)}},
+				{NodeType: planpb.Node_PROJECT, BindingTags: []int32{12}, Children: []int32{1}, ProjectList: []*planpb.Expr{GetColExpr(display, 11, 0)}},
+			}},
+			tag2NodeID:             map[int32]int32{11: 1, 12: 2},
+			ctxByNode:              []*BindContext{owner, owner, owner},
+			setBitmapByDisplayNode: make(map[[2]int32]int32),
+		}
+	}
+	input := GetColExpr(display, 12, 0)
+	b := newBuilder()
+	raw, ok := b.materializeTransparentMySQLSpecialValue(input)
+	require.True(t, ok)
+	require.Equal(t, int32(types.T_enum), raw.Typ.Id)
+	require.Equal(t, int32(1), raw.GetCol().ColPos)
+	require.Equal(t, int32(10), b.qry.Nodes[1].ProjectList[1].GetCol().RelPos)
+	require.Equal(t, int32(1), b.qry.Nodes[1].ProjectList[1].GetCol().ColPos)
+
+	b = newBuilder()
+	b.qry.Nodes[0].BindingTags[0] = 99
+	before, err := b.qry.Marshal()
+	require.NoError(t, err)
+	_, ok = b.materializeTransparentMySQLSpecialValue(input)
+	require.False(t, ok)
+	after, err := b.qry.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
 }
 
 func newMySQLSpecialOrderMock(t testing.TB) *MockOptimizer {
@@ -158,9 +209,7 @@ func singleSortSpec(t *testing.T, logicPlan *planpb.Plan) *planpb.OrderBySpec {
 	return found[0]
 }
 
-// Display recovery uses an unsigned ordinal IF to preserve the error member
-// without feeding its empty display into the assignment converter. Raw ENUM
-// keys retain their ENUM type; both representations have definition ordering.
+// Raw ENUM and its numeric representation both have definition ordering.
 func requireMySQLSpecialOrderKeyType(t *testing.T, expr *planpb.Expr, typ types.T) {
 	t.Helper()
 	if typ == types.T_enum && expr.Typ.Id == int32(types.T_uint16) {
@@ -168,48 +217,6 @@ func requireMySQLSpecialOrderKeyType(t *testing.T, expr *planpb.Expr, typ types.
 		return
 	}
 	require.Equal(t, int32(typ), expr.Typ.Id)
-}
-
-func TestEnumOrderRecoveryPreservesErrorMember(t *testing.T) {
-	storage := &planpb.Type{Id: int32(types.T_enum), Enumvalues: "z,a"}
-	display := &planpb.Expr{Typ: planpb.Type{Id: int32(types.T_varchar)}, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{Name: "e"}}}
-	key, err := makeMySQLSpecialOrderKey(context.Background(), display, storage)
-	require.NoError(t, err)
-	require.Equal(t, int32(types.T_uint16), key.Typ.Id)
-	require.Equal(t, storage.Enumvalues, key.Typ.Enumvalues)
-	require.False(t, key.Typ.NotNullable)
-	fn := key.GetF()
-	require.Equal(t, "if", fn.Func.ObjName)
-	require.Len(t, fn.Args, 3)
-	require.Equal(t, "=", fn.Args[0].GetF().Func.ObjName)
-	converted := fn.Args[2]
-	if cast := converted.GetF(); cast != nil && cast.Func.ObjName == "cast" {
-		converted = cast.Args[0]
-	}
-	converter := converted.GetF()
-	require.Equal(t, "cast_value_to_index", converter.Func.ObjName)
-	require.Equal(t, storage.Enumvalues, converter.Args[0].GetLit().GetSval())
-	placeholder := converter.Args[1].GetF()
-	require.Equal(t, "if", placeholder.Func.ObjName)
-	label := placeholder.Args[1]
-	for label.GetF() != nil && label.GetF().Func.ObjName == "cast" {
-		label = label.GetF().Args[0]
-	}
-	require.Equal(t, "z", label.GetLit().GetSval())
-	// Numeric coercion of the enum zero is represented as a cast by IF binding.
-	zero := fn.Args[1]
-	if cast := zero.GetF(); cast != nil {
-		zero = cast.Args[0]
-	}
-	require.NotNil(t, zero.GetLit())
-	switch value := zero.GetLit().Value.(type) {
-	case *planpb.Literal_EnumVal:
-		require.Zero(t, value.EnumVal)
-	case *planpb.Literal_U16Val:
-		require.Zero(t, value.U16Val)
-	default:
-		t.Fatalf("unexpected zero literal %T", value)
-	}
 }
 
 func requireSingleSortKeyType(t *testing.T, logicPlan *planpb.Plan, typ types.T) {
@@ -357,19 +364,7 @@ func TestMySQLSpecialOrderProvenanceThroughQueryBoundaries(t *testing.T) {
 	}
 }
 
-func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
-	// New DDL rejects these, as MySQL does; the mocked tables below stand in
-	// for definitions created before that check existed.
-	t.Run("DDL rejects duplicate and EqualFold-equivalent labels", func(t *testing.T) {
-		for _, sql := range []string{
-			"create table enum_duplicate_ddl (e enum('same', 'same', 'other'))",
-			"create table enum_equal_fold_ddl (e enum('low', 'LOW', 'high'))",
-		} {
-			_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-			require.ErrorContains(t, err, "duplicate enum member")
-		}
-	})
-
+func TestMySQLSpecialOrderProvenanceWithDuplicateEnumLabels(t *testing.T) {
 	for _, table := range []string{"enum_duplicate_t", "enum_equal_fold_t"} {
 		t.Run(table+" direct keeps raw ordinal", func(t *testing.T) {
 			logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
@@ -382,15 +377,18 @@ func TestMySQLSpecialOrderProvenanceRejectsNonReversibleEnum(t *testing.T) {
 			"select distinct e from " + table + " order by e",
 			"select e from (select e from " + table + ") d order by e",
 			"with c as (select e from " + table + ") select row_number() over (order by e) from c",
-			"select e from " + table + " union all select e from " + table + " order by e",
 		} {
 			t.Run(sql, func(t *testing.T) {
 				_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, sql)
-				require.Error(t, err)
-				require.Contains(t, err.Error(), "non-unique display labels")
+				require.NoError(t, err)
 			})
 		}
 	}
+	// A set-operation output which loses storage identity must not invent an
+	// ordinal for two exactly equal labels.
+	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
+		"select e from enum_duplicate_t union all select e from enum_duplicate_t order by e")
+	require.ErrorContains(t, err, "non-unique display labels")
 }
 
 func TestMySQLSpecialOrderProvenanceSetWithEmptyMember(t *testing.T) {
@@ -481,7 +479,7 @@ func TestMySQLSpecialNumericAggregateIdentity(t *testing.T) {
 		require.Equal(t, int32(types.T_float64), sumAvgTestExpression(t, p, "sum").Typ.Id)
 	}
 	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select s + 0 from set_empty_member_t group by s")
-	require.ErrorContains(t, err, "without retained storage identity")
+	require.NoError(t, err)
 	for _, name := range []string{"sum", "avg"} {
 		p, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select "+name+"(v) from enum_order_t")
 		require.NoError(t, err)
@@ -627,7 +625,7 @@ func TestBitCountMySQLSpecialIdentity(t *testing.T) {
 		})
 	}
 	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t, "select bit_count(s) from set_empty_member_t group by s")
-	require.ErrorContains(t, err, "without retained storage identity")
+	require.NoError(t, err)
 }
 
 func TestStatisticalAggregateNumericDomains(t *testing.T) {
@@ -661,13 +659,7 @@ func TestStatisticalAggregateNumericDomains(t *testing.T) {
 					require.Equal(t, int32(types.T_float64), fn.Typ.Id)
 					require.Len(t, fn.GetF().Args, 1)
 					require.Equal(t, int32(tc.want), fn.GetF().Args[0].Typ.Id, tc.label)
-					if tc.label == "materialized enum" {
-						// The existing label-to-ordinal recovery retains the ENUM
-						// definition on its numeric expression.
-						require.NotNil(t, findPlanFunctionExpr(p, moEnumCastValueToIndexFun))
-					} else {
-						require.Empty(t, fn.GetF().Args[0].Typ.Enumvalues)
-					}
+					require.Empty(t, fn.GetF().Args[0].Typ.Enumvalues)
 				})
 			}
 		}
@@ -791,6 +783,5 @@ func TestMySQLSpecialOrderProvenanceInGroupConcat(t *testing.T) {
 
 	_, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
 		"select group_concat(e order by e) from (select e from enum_duplicate_t) d")
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "non-unique display labels")
+	require.NoError(t, err)
 }

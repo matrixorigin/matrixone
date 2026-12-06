@@ -160,7 +160,10 @@ func TestViewSchemaPlanningExecutionObjectAccount(t *testing.T) {
 			require.Len(t, state.planDependencies, 1)
 			require.Equal(t, tc.subscription, obj.SubscriptionName)
 			if tc.view && tc.pub != nil {
-				_, _, err := viewSchemaSubscriptionContext(t.Context(), obj, nil, "tpch")
+				if tc.subscription != "" {
+					f.compiler.catalogSub = &SubscriptionMeta{AccountId: tc.pub.TenantId, DbName: "tpch", SubName: tc.subscription, Tables: "*"}
+				}
+				_, _, err := BindPublishedView(f.compiler, obj, nil, nil, 1, nil)
 				if tc.subscription == "" {
 					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 				} else {
@@ -312,17 +315,21 @@ func TestViewSchemaPlanningCTASPreservesBoundaryDefaults(t *testing.T) {
 }
 
 func TestViewSchemaPlanningPrepareCapturesTransitiveSchemas(t *testing.T) {
-	for _, textPrepare := range []bool{false, true} {
-		t.Run(strconv.FormatBool(textPrepare), func(t *testing.T) {
+	for _, variant := range []string{"ast", "text", "published"} {
+		t.Run(variant, func(t *testing.T) {
 			f := newViewSchemaTestFixture(t)
 			f.addView(t, "middle_v", "select n_nationkey as k from nation")
 			f.addView(t, "root_v", "select k from middle_v")
-			const sourceSQL = "select k from root_v where k > ?"
+			sourceSQL := "select k from root_v where k > ?"
+			if variant == "published" {
+				f.binding.Compiler = newPublishedViewTestCompiler(t, f)
+				sourceSQL = "select k from sub.root_v where k > ?"
+			}
 			statements, err := mysql.Parse(t.Context(), sourceSQL, 1)
 			require.NoError(t, err)
 			defer statements[0].Free()
 			var input tree.Statement = &tree.PrepareStmt{Name: "derived_plan", Stmt: statements[0]}
-			if textPrepare {
+			if variant == "text" {
 				input = &tree.PrepareString{Name: "derived_plan", Sql: sourceSQL}
 			}
 			request := f.request(t)
@@ -334,15 +341,22 @@ func TestViewSchemaPlanningPrepareCapturesTransitiveSchemas(t *testing.T) {
 			require.True(t, prepared.Plan.IsPrepare)
 			require.Len(t, prepared.ParamTypes, 1)
 			require.Equal(t, "k", GetResultColumnsFromPlan(prepared.Plan)[0].Name)
-			names := make([]string, 0, len(prepared.Schemas))
-			for _, ref := range prepared.Schemas {
-				names = append(names, ref.ObjName)
-				def := f.compiler.tables[ref.ObjName]
-				require.EqualValues(t, def.TblId, ref.Obj)
-				require.EqualValues(t, def.Version, ref.Server)
+			for _, refs := range [][]*ObjectRef{prepared.Schemas, prepared.Plan.GetQuery().CatalogDependencies} {
+				names := make([]string, 0, len(refs))
+				for _, ref := range refs {
+					names = append(names, ref.ObjName)
+					def := f.compiler.tables[ref.ObjName]
+					require.NotNil(t, def)
+					require.EqualValues(t, def.TblId, ref.Obj)
+					require.EqualValues(t, def.Version, ref.Server)
+					if variant == "published" {
+						require.Equal(t, "tpch", ref.SchemaName)
+						require.Equal(t, "sub", ref.SubscriptionName, "relation %s; refs: %v", ref.ObjName, refs)
+						require.EqualValues(t, 17, ref.GetPubInfo().GetTenantId())
+					}
+				}
+				require.ElementsMatch(t, []string{"root_v", "middle_v", "nation"}, names)
 			}
-			require.ElementsMatch(t, []string{"root_v", "middle_v", "nation"}, names)
-			require.Len(t, prepared.Plan.GetQuery().CatalogDependencies, 3)
 			require.Zero(t, f.generation.Used())
 		})
 	}

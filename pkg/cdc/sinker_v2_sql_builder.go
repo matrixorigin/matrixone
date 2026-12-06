@@ -15,6 +15,7 @@
 package cdc
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -29,7 +30,7 @@ import (
 // CDCStatementBuilder constructs SQL statements for CDC sink operations.
 //
 // Design Principles:
-// - Stateless: Each method is a pure function with no side effects
+// - Stateless: Statements and target session decisions are scoped to each batch
 // - Reusable: Can be shared across multiple sinkers
 // - Testable: Easy to unit test in isolation
 // - Efficient: Minimizes allocations through buffer reuse
@@ -42,6 +43,8 @@ import (
 type CDCStatementBuilder struct {
 	// Column types (excluding internal columns like __mo_rowid)
 	insertColTypes []*types.Type
+	enumColumns    []cdcEnumColumn
+	enumZeroDonor  string
 
 	// Primary key information
 	pkColTypes []*types.Type
@@ -54,6 +57,11 @@ type CDCStatementBuilder struct {
 
 	// SQL size limit
 	maxSQLSize uint64
+}
+
+type cdcEnumColumn struct {
+	index int
+	count int
 }
 
 // NewCDCStatementBuilder creates a new SQL statement builder for a specific table
@@ -84,6 +92,16 @@ func NewCDCStatementBuilder(
 		if _, ok := catalog.InternalColumns[col.Name]; ok || col.Hidden {
 			continue
 		}
+		if types.T(col.Typ.Id) == types.T_enum {
+			if err := col.Typ.ValidateCollation(); err != nil {
+				return nil, err
+			}
+			members, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
+			b.enumColumns = append(b.enumColumns, cdcEnumColumn{index: len(b.insertColTypes), count: len(members)})
+		}
 		b.insertColTypes = append(b.insertColTypes, &types.Type{
 			Oid:   types.T(col.Typ.Id),
 			Width: col.Typ.Width,
@@ -93,6 +111,13 @@ func NewCDCStatementBuilder(
 	}
 	if len(b.insertColTypes) == 0 {
 		return nil, moerr.NewInternalErrorNoCtx("tableDef has no visible columns")
+	}
+	if len(b.enumColumns) > 0 {
+		donor := "__mo_cdc_enum_zero"
+		if strings.EqualFold(tableName, donor) {
+			donor += "_1"
+		}
+		b.enumZeroDonor = quoteSQLIdentifier(dbName) + "." + quoteSQLIdentifier(donor)
 	}
 
 	// Extract primary key information
@@ -190,6 +215,7 @@ func buildPKColumnList(names []string) string {
 type statementAssembler struct {
 	ctx       context.Context
 	prefix    []byte
+	separator []byte
 	suffix    []byte
 	limit     uint64
 	current   []byte
@@ -202,7 +228,7 @@ type statementAssembler struct {
 const initialStatementCapacity = 256
 
 func newStatementAssembler(ctx context.Context, prefix, suffix []byte, limit uint64) *statementAssembler {
-	return &statementAssembler{ctx: ctx, prefix: prefix, suffix: suffix, limit: limit}
+	return &statementAssembler{ctx: ctx, prefix: prefix, separator: []byte(","), suffix: suffix, limit: limit}
 }
 
 func fitsWithin(limit uint64, lengths ...int) bool {
@@ -234,7 +260,7 @@ func (a *statementAssembler) appendRow(rowSQL []byte) error {
 			fmt.Sprintf("single row too large for max SQL size: row=%d bytes, max=%d bytes", len(rowSQL), a.limit))
 	}
 
-	if a.hasRows && !fitsWithin(a.limit, len(a.current), 1, len(rowSQL), len(a.suffix)) {
+	if a.hasRows && !fitsWithin(a.limit, len(a.current), len(a.separator), len(rowSQL), len(a.suffix)) {
 		a.flush()
 	}
 	if !a.hasRows {
@@ -248,7 +274,7 @@ func (a *statementAssembler) appendRow(rowSQL []byte) error {
 		a.current = make([]byte, v2SQLBufReserved, capacity)
 		a.current = append(a.current, a.prefix...)
 	} else {
-		a.current = append(a.current, ',')
+		a.current = append(a.current, a.separator...)
 	}
 	a.current = append(a.current, rowSQL...)
 	a.hasRows = true
@@ -283,11 +309,12 @@ func (b *CDCStatementBuilder) BuildInsertSQL(
 	ctx context.Context,
 	bat *batch.Batch,
 	fromTs, toTs types.TS,
+	strictEnumZero func(context.Context) (bool, error),
 ) ([][]byte, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return nil, nil
 	}
-	return b.buildInsertSQL(ctx, newBatchRowIterator(bat), fromTs, toTs)
+	return b.buildInsertSQL(ctx, newBatchRowIterator(bat), fromTs, toTs, strictEnumZero)
 }
 
 // buildAtomicInsertSQL constructs bounded INSERT statements from the ordered,
@@ -299,39 +326,98 @@ func (b *CDCStatementBuilder) buildAtomicInsertSQL(
 	ctx context.Context,
 	bat *AtomicBatch,
 	fromTs, toTs types.TS,
+	strictEnumZero func(context.Context) (bool, error),
 ) ([][]byte, error) {
 	if bat == nil || bat.RowCount() == 0 {
 		return nil, nil
 	}
-	return b.buildInsertSQL(ctx, bat.GetRowIterator(), fromTs, toTs)
+	return b.buildInsertSQL(ctx, bat.GetRowIterator(), fromTs, toTs, strictEnumZero)
 }
 
 func (b *CDCStatementBuilder) buildInsertSQL(
 	ctx context.Context,
 	iter RowIterator,
 	fromTs, toTs types.TS,
+	strictEnumZero func(context.Context) (bool, error),
 ) ([][]byte, error) {
 	defer iter.Close()
 
 	prefix := b.buildInsertPrefix(fromTs, toTs)
 	assembler := newStatementAssembler(ctx, prefix, b.insertSuffix, b.maxSQLSize)
+	var donorAssembler *statementAssembler
+	finishDonor := func() {
+		if donorAssembler != nil {
+			assembler.completed = append(assembler.completed, donorAssembler.finish()...)
+			donorAssembler = nil
+		}
+	}
 
 	row := make([]any, len(b.insertColTypes))
+	modeKnown, useDonor := false, false
 	for iter.Next() {
 		if err := iter.Row(ctx, row); err != nil {
 			return nil, err
 		}
 
-		// Convert row to SQL value tuple: (val1,val2,...)
-		rowSQL, err := b.formatInsertRow(ctx, row)
+		zero := false
+		for _, col := range b.enumColumns {
+			if row[col.index] == nil {
+				continue
+			}
+			ordinal, ok := row[col.index].(types.Enum)
+			if !ok || int(ordinal) > col.count {
+				return nil, moerr.NewInvalidInputf(ctx, "invalid stored ENUM ordinal in column %d", col.index)
+			}
+			zero = zero || ordinal == 0
+		}
+		if zero && !modeKnown {
+			if strictEnumZero == nil {
+				return nil, moerr.NewInternalError(ctx, "target SQL mode is required for ENUM zero")
+			}
+			var err error
+			useDonor, err = strictEnumZero(ctx)
+			if err != nil {
+				return nil, err
+			}
+			modeKnown = true
+		}
+		zero = zero && useDonor
+		rowSQL, err := b.formatInsertRow(ctx, row, zero)
 		if err != nil {
 			return nil, err
 		}
+		if zero {
+			// MySQL strict mode rejects a literal zero. A typed temporary
+			// donor keeps the stored error member without relaxing the target
+			// session's validation for other columns. Execute all operations on
+			// the same connection and within the current sink transaction.
+			assembler.flush()
+			donor := b.enumZeroDonor
+			if donorAssembler == nil {
+				donorPrefix := []byte("DROP TEMPORARY TABLE IF EXISTS " + donor + ";CREATE TEMPORARY TABLE " + donor +
+					" (id INT PRIMARY KEY,v ENUM('sentinel') NOT NULL);INSERT IGNORE INTO " + donor + " VALUES (1,0);")
+				donorAssembler = newStatementAssembler(ctx, donorPrefix, []byte("DROP TEMPORARY TABLE "+donor+";"), b.maxSQLSize)
+				donorAssembler.separator = nil
+			}
+			statement := append([]byte(nil), bytes.TrimSuffix(prefix, []byte("VALUES "))...)
+			statement = append(statement, "SELECT "...)
+			statement = append(statement, rowSQL...)
+			statement = append(statement, " FROM "...)
+			statement = append(statement, donor...)
+			statement = append(statement, " WHERE 1=1"...)
+			statement = append(statement, b.insertSuffix...)
+			if err = donorAssembler.appendRow(statement); err != nil {
+				return nil, err
+			}
+			continue
+		}
 
+		finishDonor()
 		if err = assembler.appendRow(rowSQL); err != nil {
 			return nil, err
 		}
 	}
+	finishDonor()
 	return assembler.finish(), nil
 }
 
@@ -411,15 +497,21 @@ func (b *CDCStatementBuilder) buildDeletePrefix(fromTs, toTs types.TS) []byte {
 }
 
 // formatInsertRow formats a row for INSERT statement: (val1,val2,...)
-func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([]byte, error) {
+func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any, zeroDonor bool) ([]byte, error) {
 	buf := make([]byte, 0, 256) // Estimated row size
-	buf = append(buf, '(')
+	if !zeroDonor {
+		buf = append(buf, '(')
+	}
 
 	for i, val := range row {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
 
+		if zeroDonor && b.insertColTypes[i].Oid == types.T_enum && val != nil && val.(types.Enum) == 0 {
+			buf = append(buf, 'v')
+			continue
+		}
 		var err error
 		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
 		if err != nil {
@@ -427,7 +519,9 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any) ([
 		}
 	}
 
-	buf = append(buf, ')')
+	if !zeroDonor {
+		buf = append(buf, ')')
+	}
 	return buf, nil
 }
 

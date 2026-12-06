@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	fj "github.com/matrixorigin/matrixone/pkg/sql/plan/function/fault"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
@@ -16087,6 +16086,31 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: ENUM_GENERAL_CI_KEY,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCIKey },
+		}},
+	},
+	{
+		functionId: ENUM_GENERAL_CI_COMPARE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}},
+	},
+
 	// function `cast_index_to_value`
 	{
 		functionId: CAST_INDEX_TO_VALUE,
@@ -16149,6 +16173,34 @@ var supportedOthersBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castCollatedEnumValueToIndex },
+			},
+			{
+				overloadId: 3,
+				args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
+					types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castEnumToEnum },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return validateEnumOrdinal },
 			},
 		},
 	},
@@ -16218,6 +16270,24 @@ var supportedOthersBuiltIns = []FuncNew{
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[uint64] },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[int64] },
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[uint64] },
 			},
 		},
 	},
@@ -17436,34 +17506,6 @@ var supportedOthersBuiltIns = []FuncNew{
 						res.AppendMustValue(true)
 					}
 					return nil
-				}
-			},
-		}},
-	},
-
-	// function `_avg_from_sum`: AVG(x) finished from SUM(x) and the count
-	// of non-NULL x. The third argument is a NULL of x's type, which fixes
-	// AVG's result type and the finalization AvgFromSum applies.
-	{
-		functionId: AVG_FROM_SUM,
-		class:      plan.Function_INTERNAL,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(_ []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 3 && inputs[1].Oid == types.T_int64 &&
-				aggexec.AvgFromSumSupported(inputs[2]) &&
-				inputs[0].Oid == aggexec.SumReturnType(inputs[2:]).Oid {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{{
-			overloadId: 0,
-			retType: func(parameters []types.Type) types.Type {
-				return aggexec.AvgReturnType(parameters[2:])
-			},
-			newOp: func() executeLogicOfOverload {
-				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
-					return aggexec.AvgFromSum(*parameters[2].GetType(), parameters[0], parameters[1], result, length)
 				}
 			},
 		}},

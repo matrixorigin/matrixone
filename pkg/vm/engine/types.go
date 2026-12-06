@@ -189,14 +189,15 @@ var PlanDefsToExeDefs = func(tableDef *plan.TableDef) ([]TableDef, *api.SchemaEx
 		exeDefs = append(exeDefs, propDef)
 	}
 	extra := &api.SchemaExtra{
-		FeatureFlag:      tableDef.FeatureFlag,
-		AutoIncrOffset:   tableDef.AutoIncrOffset,
-		AutoIncrEpoch:    tableDef.AutoIncrEpoch,
-		AutoIdCache:      tableDef.AutoIdCache,
-		Checks:           tableDef.Checks,
-		DefaultCharset:   tableDef.DefaultCharset,
-		CollationVersion: tableDef.CollationVersion,
-		KeyFormat:        tableDef.KeyFormat,
+		FeatureFlag:            tableDef.FeatureFlag,
+		AutoIncrOffset:         tableDef.AutoIncrOffset,
+		AutoIncrEpoch:          tableDef.AutoIncrEpoch,
+		AutoIdCache:            tableDef.AutoIdCache,
+		Checks:                 tableDef.Checks,
+		DefaultCharset:         tableDef.DefaultCharset,
+		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(tableDef.EnumUnsupportedDefault),
+		CollationVersion:       tableDef.CollationVersion,
+		KeyFormat:              tableDef.KeyFormat,
 	}
 	propDef.Properties = append(
 		propDef.Properties,
@@ -310,6 +311,17 @@ type Attribute struct {
 	// mo_columns.att_is_unsigned, rebuilt into this field on every catalog
 	// read. Zero for every non-decimal type.
 	NumericAttributes uint8
+}
+
+// PlanType restores the complete persisted column type at the catalog boundary.
+func (def *Attribute) PlanType(table string) plan.Type {
+	typ := def.Type.PlanType()
+	typ.AutoIncr = def.AutoIncrement
+	typ.Table = table
+	typ.NotNullable = def.Default != nil && !def.Default.NullAbility
+	typ.Enumvalues = def.EnumVlaues
+	typ.NumericAttributes = uint32(def.NumericAttributes)
+	return typ
 }
 
 type PropertiesDef struct {

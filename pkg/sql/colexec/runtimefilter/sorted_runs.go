@@ -165,7 +165,9 @@ func MarshalExactFilterRuns(ctx context.Context, runs []*vector.Vector, mp *mpoo
 		return bytes.Compare(heap[a].key, heap[b].key) < 0
 	}
 	if !typ.IsVarlen() {
-		compare, err := vector.NewSQLCompare(typ, false, false)
+		// identity order: a RuneX of a case-insensitive collation still
+		// encodes in raw-byte order
+		compare, err := vector.NewSQLIdentityCompare(typ, false, false)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -222,8 +222,8 @@ where att_database = database() and att_relname = @enum_async_entries
 and attname in ('__mo_index_pri_col', '__mo_index_include_status')
 order by attname;
 ➤ column_name[12,-1,0]  ¦  enum_values[12,-1,0]  𝄀
-__mo_index_include_status  ¦  warm,cold,hot  𝄀
-__mo_index_pri_col  ¦  cold,hot,warm
+__mo_index_include_status  ¦  3#4:warm4:cold3:hot  𝄀
+__mo_index_pri_col  ¦  3#4:cold3:hot4:warm
 set @enum_async_q = concat(
 'select __mo_index_pri_col as id, __mo_index_pri_col+0 as pk_ordinal, ',
 '__mo_index_include_status as status, __mo_index_include_status+0 as status_ordinal ',

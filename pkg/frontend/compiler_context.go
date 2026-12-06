@@ -505,6 +505,18 @@ func ShouldSwitchToSysAccount(dbName string, tableName string) bool {
 	return false
 }
 
+// relationReadSnapshot selects the data transaction and its logical tenant
+// before any physical redirection for shared relations or subscriptions.
+func relationReadSnapshot(ctx context.Context, txn TxnOperator, snapshot *plan2.Snapshot) (context.Context, TxnOperator, bool) {
+	if !plan2.IsSnapshotValid(snapshot) || !snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		return ctx, txn, false
+	}
+	if snapshot.Tenant != nil {
+		ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
+	}
+	return ctx, txn.CloneSnapshotOp(*snapshot.TS), true
+}
+
 // getRelation returns the context (maybe updated) and the relation
 func (tcc *TxnCompilerContext) getRelation(
 	dbName string,
@@ -519,24 +531,15 @@ func (tcc *TxnCompilerContext) getRelation(
 	}
 
 	var (
-		start   = time.Now()
-		ses     = tcc.GetSession()
-		txn     = tcc.GetTxnHandler().GetTxn()
-		tempCtx = tcc.execCtx.reqCtx
+		start = time.Now()
+		ses   = tcc.GetSession()
 	)
 
 	defer func() {
 		v2.GetRelationDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
-		txn = txn.CloneSnapshotOp(*snapshot.TS)
-
-		if snapshot.Tenant != nil {
-			tempCtx = context.WithValue(tempCtx, defines.TenantIDKey{}, snapshot.Tenant.TenantID)
-		}
-	}
-
+	tempCtx, txn, _ := relationReadSnapshot(tcc.execCtx.reqCtx, tcc.GetTxnHandler().GetTxn(), snapshot)
 	account := ses.GetTenantInfo()
 	if isClusterTable(dbName, tableName) {
 		//if it is the cluster table in the general account, switch into the sys account
@@ -874,13 +877,13 @@ func (tcc *TxnCompilerContext) resolve(dbName string, tableName string, snapshot
 		return nil, nil, err
 	}
 
-	if sub != nil {
-		isSubMetaTable := pubsub.InSubMetaTables(sub, tableName)
-		if !isSubMetaTable {
-			return nil, nil, nil
-		}
+	if sub != nil && !pubsub.InSubMetaTables(sub, tableName) {
+		return nil, nil, nil
 	}
+	return tcc.resolveAdmittedRelation(dbName, tableName, snapshot, sub, resolveTemporaryAlias, result, nil)
+}
 
+func (tcc *TxnCompilerContext) resolveAdmittedRelation(dbName, tableName string, snapshot *plan2.Snapshot, sub *plan.SubscriptionMeta, resolveTemporaryAlias bool, result *plan2.TableResolution, physicalAccount *uint32) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	// Session temporary names belong to its account, not to a publisher (or
 	// historical foreign tenant) whose catalog this private View reader uses.
 	useSessionTemporary := true
@@ -961,6 +964,12 @@ func (tcc *TxnCompilerContext) resolve(dbName string, tableName string, snapshot
 	if pubAccountId != -1 {
 		obj.PubInfo = &plan.PubInfo{
 			TenantId: pubAccountId,
+		}
+	}
+	if physicalAccount != nil {
+		*physicalAccount, err = defines.GetAccountId(ctx)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	if result != nil {
@@ -2275,6 +2284,10 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 	if sub := tcc.GetQueryingSubscription(); sub != nil && strings.EqualFold(dbName, sub.DbName) {
 		return sub, nil
 	}
+	return tcc.getCatalogSubscriptionMeta(dbName, snapshot)
+}
+
+func (tcc *TxnCompilerContext) getCatalogSubscriptionMeta(dbName string, snapshot *plan2.Snapshot) (*plan.SubscriptionMeta, error) {
 	start := time.Now()
 	defer func() {
 		v2.GetSubMetaDurationHistogram.Observe(time.Since(start).Seconds())
@@ -2282,31 +2295,28 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 
 	// Subscription metadata SQL is a trusted catalog read, including when
 	// executed in a cloned historical transaction, not another user root.
-	tempCtx := plan2.ViewSchemaCatalogContext(tcc.execCtx.reqCtx)
-	txn := tcc.GetTxnHandler().GetTxn()
-	historical := plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS)
-	if historical {
-		txn = txn.CloneSnapshotOp(*snapshot.TS)
-
-		if snapshot.Tenant != nil {
-			tempCtx = context.WithValue(tempCtx, defines.TenantIDKey{}, snapshot.Tenant.TenantID)
-		}
-	}
+	tempCtx, txn, historical := relationReadSnapshot(plan2.ViewSchemaCatalogContext(tcc.execCtx.reqCtx), tcc.GetTxnHandler().GetTxn(), snapshot)
 
 	// The subscription alias belongs to data T even on the ordinary SELECT
 	// path. checkSubscriptionValid separately admits its publication at A.
-	if historical {
-		ses := tcc.GetSession()
-		bh := ses.InitBackExec(txn, ses.GetDatabaseName(), fakeDataSetFetcher2)
-		if back, ok := bh.(*backExec); ok {
-			back.backSes.ReplaceDerivedStmt(true)
-		}
-		defer bh.Close()
-		return getSubscriptionMeta(tempCtx, dbName, ses, txn, bh)
-	}
-	bh := tcc.getOrCreateBackExec(tempCtx)
+	bh, closeExec := tcc.openDataCatalogExec(tempCtx, txn, historical)
+	defer closeExec()
 	bh.ClearExecResultSet()
 	return getSubscriptionMeta(tempCtx, dbName, tcc.GetSession(), txn, bh)
+}
+
+// openDataCatalogExec borrows the session executor for current data. A snapshot
+// clone needs a separate executor so it never changes the cached transaction.
+func (tcc *TxnCompilerContext) openDataCatalogExec(ctx context.Context, txn TxnOperator, historical bool) (BackgroundExec, func()) {
+	if !historical {
+		return tcc.getOrCreateBackExec(ctx), func() {}
+	}
+	ses := tcc.GetSession()
+	bh := ses.InitBackExec(txn, ses.GetDatabaseName(), fakeDataSetFetcher2)
+	if back, ok := bh.(*backExec); ok {
+		back.backSes.ReplaceDerivedStmt(true)
+	}
+	return bh, bh.Close
 }
 
 // GetSubscriptionMetadata returns every active subscription schema visible to
