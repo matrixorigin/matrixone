@@ -608,10 +608,11 @@ on its own streams: it has at most one.
   the earlier bytes until they evict them; the remote cache's deletes do nothing. After a
   delete here completes, another process's remote cache may still return the earlier
   bytes, which this process may cache again. Main has the same limit.
-- **A shared index-file cache** (recorded 2026-12-06). No two file services share an
-  index-file directory by default: each service's is its own disk path plus
-  `-index-file`. Services of one process share a cache only when configured with the
-  same index-file directory, and then the following applies. Its object entries are named
+- **A shared index-file cache** (recorded 2026-12-06). File services of one process with
+  the same index-file directory share its cache. The directory is the disk path plus
+  `-index-file` unless set, so the services that one `mo-service` launches with the same
+  disk path share it, as the TN and CNs of the local launch configurations do; services
+  in separate processes never share it. Its object entries are named
   by the object's path only, not by bucket or key prefix: the services sharing a directory
   must address the same objects, as the services of one cluster do. Main has the same
   limit. Beyond the shared cache's misses during a delete, each service's own memory
