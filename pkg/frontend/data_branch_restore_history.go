@@ -39,11 +39,20 @@ type restoreBranchHistory struct {
 
 func withRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapshotTS int64) (context.Context, error) {
 	defer bh.ClearExecResultSet()
+	state := restoreBranchHistory{}
+	if back, ok := bh.(*backExec); ok {
+		state.session = back.backSes
+	}
 	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	results, err := historicalLineageQuery(sysCtx, bh, fmt.Sprintf(
 		"select table_id,p_table_id,level,clone_ts from mo_catalog.mo_branch_metadata {MO_TS = %d}", snapshotTS))
-	if err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-		return ctx, err
+	if err != nil {
+		if !restoreBranchHistoryUnavailable(err) && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return ctx, err
+		}
+		// Older snapshots can retain tenant data after the branch catalog's
+		// objects have expired. A nil DAG records unknown history.
+		return context.WithValue(ctx, restoreBranchHistoryKey{}, state), nil
 	}
 	var rows []databranchutils.DataBranchMetadata
 	for _, result := range results {
@@ -71,11 +80,12 @@ func withRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapshotTS
 			})
 		}
 	}
-	state := restoreBranchHistory{dag: databranchutils.NewDAG(rows)}
-	if back, ok := bh.(*backExec); ok {
-		state.session = back.backSes
-	}
+	state.dag = databranchutils.NewDAG(rows)
 	return context.WithValue(ctx, restoreBranchHistoryKey{}, state), nil
+}
+
+func restoreBranchHistoryUnavailable(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrFileNotFound) || moerr.IsMoErrCode(err, moerr.ErrStaleRead)
 }
 
 type pickRestoreOrigin struct {
@@ -166,24 +176,32 @@ func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshot
 		return err
 	}
 
-	snapshot := types.BuildTS(snapshotTS, 0)
-	previous, err := readBranchRestoreOrigins(ctx, bh, snapshot, source.logical)
-	if err != nil {
-		return err
-	}
-	root := source.logical
-	if previous[0].present {
-		root = previous[0].root
-	} else {
-		root, err = restoredBranchRoot(ctx, bh, state, snapshot, *source)
-		if err != nil {
-			return err
-		}
-	}
 	if target == 0 {
 		return moerr.NewInternalError(ctx, "restore branch history: missing target identity")
 	}
+	root, err := resolveRestoredBranchOrigin(ctx, bh, state, types.BuildTS(snapshotTS, 0), *source)
+	if err != nil && !restoreBranchHistoryUnavailable(err) {
+		return err
+	}
+	// Missing historical objects leave root 0. Persist that marker so
+	// bounded PICK cannot mistake this table for an independent root.
 	return writeBranchRestoreOrigins(ctx, bh, []string{fmt.Sprintf("(%d,%d)", target, root)})
+}
+
+func resolveRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, state restoreBranchHistory,
+	snapshot types.TS, source restoreTableIdentity,
+) (uint64, error) {
+	previous, err := readBranchRestoreOrigins(ctx, bh, snapshot, source.logical)
+	if err != nil {
+		return 0, err
+	}
+	if previous[0].present {
+		return previous[0].root, nil
+	}
+	if state.dag == nil {
+		return 0, nil
+	}
+	return restoredBranchRoot(ctx, bh, state, snapshot, source)
 }
 
 type restoreTableIdentity struct {
