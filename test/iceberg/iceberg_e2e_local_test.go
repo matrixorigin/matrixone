@@ -1180,16 +1180,17 @@ func TestLocalE2EIdentityPartitionDateCase(t *testing.T) {
 
 	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
 	expectIdentityPartitionDateQueries(mock)
-	expectIdentityPartitionDateExplains(mock, 2, 1, 1)
+	const stats = "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:1"
+	expectIdentityPartitionDateExplains(mock, stats, stats)
 
 	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
 	if result.Status != "passed" {
 		t.Fatalf("identity partition date case failed: %+v", result)
 	}
-	if result.Details["equality_data_tasks_pruned"] != "1" || result.Details["range_data_tasks_pruned"] != "1" {
+	if result.Details["equality_data_files_pruned"] != "1" || result.Details["range_data_files_pruned"] != "1" {
 		t.Fatalf("identity pruning details missing: %+v", result.Details)
 	}
-	if !strings.Contains(result.Details["equality_explain"], "blockNum=1") || !strings.Contains(result.Details["range_explain"], "blockNum=1") {
+	if !strings.Contains(result.Details["equality_explain"], "IcebergDataFilesPruned:1") || !strings.Contains(result.Details["range_explain"], "IcebergDataFilesPruned:1") {
 		t.Fatalf("identity explain details missing: %+v", result.Details)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -1198,26 +1199,52 @@ func TestLocalE2EIdentityPartitionDateCase(t *testing.T) {
 }
 
 func TestLocalE2EIdentityPartitionDateCaseRequiresPruningEvidence(t *testing.T) {
-	db, mock := newLocalE2ESQLMock(t)
-	defer db.Close()
-
-	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
-	expectIdentityPartitionDateQueries(mock)
-	expectIdentityPartitionDateExplains(mock, 2, 2, 1)
-
-	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
-	if result.Status != "failed" || !strings.Contains(result.Error, "identity DATE pruning not observed") {
-		t.Fatalf("expected missing pruning evidence failure, got %+v", result)
+	const pruned = "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:1"
+	tests := []struct {
+		name          string
+		equalityStats string
+		rangeStats    string
+	}{
+		{
+			name:          "equality did not prune",
+			equalityStats: "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:0",
+			rangeStats:    pruned,
+		},
+		{
+			name:          "range did not prune",
+			equalityStats: pruned,
+			rangeStats:    "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:0",
+		},
+		{
+			name:          "runtime statistics missing",
+			equalityStats: "External Scan",
+			rangeStats:    "External Scan",
+		},
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet expectations: %v", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newLocalE2ESQLMock(t)
+			defer db.Close()
+
+			mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
+			expectIdentityPartitionDateQueries(mock)
+			expectIdentityPartitionDateExplains(mock, tt.equalityStats, tt.rangeStats)
+
+			result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
+			if result.Status != "failed" || !strings.Contains(result.Error, "physical EXPLAIN ANALYZE omitted positive Iceberg selected/pruned counts") {
+				t.Fatalf("expected missing pruning evidence failure, got %+v", result)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet expectations: %v", err)
+			}
+		})
 	}
 }
 
-func expectIdentityPartitionDateExplains(mock sqlmock.Sqlmock, selected ...int) {
-	for _, tasks := range selected {
-		mock.ExpectQuery("EXPLAIN VERBOSE SELECT id FROM").
-			WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("External Scan (cost=1 blockNum=" + strconv.Itoa(tasks) + ")"))
+func expectIdentityPartitionDateExplains(mock sqlmock.Sqlmock, stats ...string) {
+	for _, stat := range stats {
+		mock.ExpectQuery("EXPLAIN PHYPLAN ANALYZE SELECT id FROM").
+			WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow(stat))
 	}
 }
 
