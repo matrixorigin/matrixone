@@ -141,6 +141,17 @@ func WithTxnLockWaitTimeout(timeout time.Duration) TxnOption {
 	}
 }
 
+// WithBoundedTxnUnlock bounds the wait for remote lock release after the
+// transaction outcome is known. Healthy unlocks complete inline without
+// consuming deferred cleanup capacity; failed or timed-out unlocks hand off to
+// lockservice's bounded sweeper, and new transactions wait cancellably before
+// acquiring locks only when deferred cleanup backlog is full.
+func WithBoundedTxnUnlock(wait time.Duration) TxnOption {
+	return func(tc *txnOperator) {
+		tc.opts.unlockWait = wait
+	}
+}
+
 // WithTxnCreateBy set txn create by.
 func WithTxnCreateBy(
 	accountID uint32,
@@ -316,6 +327,7 @@ type txnOperator struct {
 		snapshotAdmission     *SnapshotAdmission
 		authorizationSnapshot *SnapshotAdmission
 		explicitSnapshot      bool
+		unlockWait            time.Duration
 	}
 }
 
@@ -725,6 +737,7 @@ func (tc *txnOperator) initWithRunSQLGate(
 }
 
 func (tc *txnOperator) initReset(sealRunSQL bool) {
+	tc.opts.unlockWait = 0
 	tc.reset.txnID = nil
 	tc.reset.parent.Store(nil)
 	tc.reset.waiter = nil
@@ -2012,7 +2025,14 @@ func (tc *txnOperator) unlock(ctx context.Context) error {
 		}
 	}
 
-	err := tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	var err error
+	if tc.opts.unlockWait > 0 {
+		unlockCtx, cancel := context.WithTimeout(ctx, tc.opts.unlockWait)
+		defer cancel()
+		err = lockservice.UnlockBounded(unlockCtx, tc.lockService, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	} else {
+		err = tc.lockService.Unlock(ctx, tc.mu.txn.ID, tc.mu.txn.CommitTS)
+	}
 	if err != nil {
 		tc.logger.Error("failed to unlock txn",
 			util.TxnField(tc.mu.txn),

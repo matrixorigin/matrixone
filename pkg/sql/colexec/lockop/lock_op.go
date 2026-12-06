@@ -775,6 +775,19 @@ func LockSharedRowsWithoutWidening(
 	})
 }
 
+// LockSharedRowsForSnapshotRefresh acquires the supplied keys without widening
+// the request and accepts an RC snapshot refresh before the caller reads them.
+// A covering lock already held by the transaction is sufficient. The caller
+// must verify the rows under the same transaction.
+func LockSharedRowsForSnapshotRefresh(
+	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
+	bat *batch.Batch, idx int32, pkType types.Type, group uint32,
+) error {
+	return lockRows(eng, proc, rel, tableID, bat, idx, pkType, false, LockOptions{
+		mode: lock.LockMode_Shared, group: group, reuseOwnedRange: true,
+	})
+}
+
 // LockRowsWithWaitPolicy uses the existing row-lock path with a request-local policy.
 func LockRowsWithWaitPolicy(
 	eng engine.Engine, proc *process.Process, rel engine.Relation, tableID uint64,
