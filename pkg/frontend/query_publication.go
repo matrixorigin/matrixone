@@ -189,6 +189,7 @@ func (tcc *TxnCompilerContext) resolveQueryPublicationSource(
 	if identity != nil {
 		identity.version = tableQueryPublicationVersion{PhysicalID: tableID, SchemaVersion: def.Version}
 		extra := table.GetExtraInfo()
+		identity.extra = extra
 		identity.restoreSourceLogicalID = extra.GetRestoreSourceLogicalId()
 		originTableID, originVersion := extra.TableTruncateOrigin(
 			plan2.QueryPublicationLogicalID(def), tableID, def.Version,

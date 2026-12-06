@@ -3,10 +3,14 @@ drop snapshot if exists qp_table_restore_replaced;
 drop snapshot if exists qp_table_restore_before;
 drop snapshot if exists qp_table_restore_between;
 drop snapshot if exists qp_table_restore_before_replacement;
+drop snapshot if exists qp_table_restore_copy_before;
+drop snapshot if exists qp_table_restore_copy_after;
 drop publication if exists qp_table_restore_join;
 drop publication if exists qp_table_restore_new;
 drop publication if exists qp_table_restore_new_replacement;
 drop publication if exists qp_table_restore_retired;
+drop publication if exists qp_table_restore_copy_columns;
+drop publication if exists qp_table_restore_copy_rows;
 drop database if exists qp_table_restore;
 drop account if exists qp_table_restore_reader;
 drop account if exists qp_table_restore_revoked;
@@ -106,6 +110,41 @@ restore table qp_table_restore.before_registration{snapshot='qp_table_restore_be
 select * from qp_table_sub.qp_table_restore_new;
 drop database qp_table_sub;
 -- @session
+
+-- 注册之前的 COPY 改变列序号。两份快照都没有发布定义，恢复时使用实际继承的列。
+create table qp_table_restore.copy_source(id int primary key, amount int, label varchar(10));
+insert into qp_table_restore.copy_source values (1,10,'before');
+create snapshot qp_table_restore_copy_before for table qp_table_restore copy_source;
+alter table qp_table_restore.copy_source add column prefix int default 8 first, algorithm=copy;
+update qp_table_restore.copy_source set amount=20, label='after';
+insert into qp_table_restore.copy_source(id,amount,label) values (2,30,'second');
+create snapshot qp_table_restore_copy_after for table qp_table_restore copy_source;
+create publication qp_table_restore_copy_columns database qp_table_restore query
+    (select id, amount, label from copy_source) account qp_table_restore_reader;
+create publication qp_table_restore_copy_rows database qp_table_restore query
+    (select 1 as marker from copy_source) account qp_table_restore_reader;
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+create database qp_table_copy_columns_sub from sys publication qp_table_restore_copy_columns;
+create database qp_table_copy_rows_sub from sys publication qp_table_restore_copy_rows;
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+-- @session
+restore table qp_table_restore.copy_source{snapshot='qp_table_restore_copy_before'};
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+-- @session
+restore table qp_table_restore.copy_source{snapshot='qp_table_restore_copy_after'};
+-- @session:id=1&user=qp_table_restore_reader:admin&password=111
+select * from qp_table_copy_columns_sub.qp_table_restore_copy_columns order by id;
+select count(*) from qp_table_copy_rows_sub.qp_table_restore_copy_rows;
+drop database qp_table_copy_columns_sub;
+drop database qp_table_copy_rows_sub;
+-- @session
+drop publication qp_table_restore_copy_columns;
+drop publication qp_table_restore_copy_rows;
+drop snapshot qp_table_restore_copy_before;
+drop snapshot qp_table_restore_copy_after;
 
 -- 同一事务中的列替换终止截断证明。随后截断可以重用列号。
 create table qp_table_restore.before_replacement(id int primary key, amount int);

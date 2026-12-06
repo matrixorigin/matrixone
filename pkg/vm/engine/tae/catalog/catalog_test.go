@@ -261,7 +261,7 @@ func TestDropTableSharesSchemaAndAlterKeepsCopyOnWrite(t *testing.T) {
 	require.NoError(t, dropTxn.Commit(context.Background()))
 }
 
-func TestTableAlterPreservesRestoreSourceLogicalID(t *testing.T) {
+func TestTableAlterPreservesRestoreSourceProvenance(t *testing.T) {
 	defer testutils.AfterTest(t)()
 	ctx := t.Context()
 	catalog := MockCatalog(nil)
@@ -279,6 +279,10 @@ func TestTableAlterPreservesRestoreSourceLogicalID(t *testing.T) {
 	schema.Name = "tb1"
 	schema.Extra.TruncateOriginTableId = 31
 	schema.Extra.RestoreSourceLogicalId = 17
+	origins := &api.CopyColumnOrigins{PhysicalId: 31,
+		Columns: []*api.CopyColumnOrigin{{Sequence: 1, OriginalPhysicalId: 17, OriginalSequence: 2}},
+	}
+	schema.Extra.CopyColumnOrigins = origins
 	rel, err := db.CreateRelation(schema)
 	require.NoError(t, err)
 	require.NoError(t, createTxn.Commit(ctx))
@@ -290,6 +294,8 @@ func TestTableAlterPreservesRestoreSourceLogicalID(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, updated.Extra.GetTruncateOriginTableId())
 	require.Equal(t, uint64(17), updated.Extra.GetRestoreSourceLogicalId())
+	require.Equal(t, origins, updated.Extra.CopyColumnOrigins)
+	require.NotSame(t, origins, updated.Extra.CopyColumnOrigins)
 	require.NoError(t, alterTxn.Commit(ctx))
 }
 

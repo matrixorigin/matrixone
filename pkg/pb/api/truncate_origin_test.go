@@ -20,6 +20,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSchemaExtraCopyColumnOriginsWire(t *testing.T) {
+	extra := &SchemaExtra{CopyColumnOrigins: &CopyColumnOrigins{
+		PhysicalId: 20, Columns: []*CopyColumnOrigin{{Sequence: 2, OriginalPhysicalId: 10, OriginalSequence: 1, UnknownAncestor: true}},
+	}}
+	wire := MustMarshalTblExtra(extra)
+	require.Equal(t, []byte{0xc2, 1, 12, 8, 20, 18, 8, 8, 2, 16, 10, 24, 1, 32, 1}, wire)
+	decoded := MustUnmarshalTblExtra(wire)
+	cloned := CloneExtra(decoded)
+	require.Equal(t, extra.CopyColumnOrigins, cloned.CopyColumnOrigins)
+	decoded.CopyColumnOrigins.Columns[0].OriginalSequence++
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 10, Sequence: 1, UnknownAncestor: true}, ResolveCopyColumnIdentity(cloned, 20, 10, 2))
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 20, Sequence: 3}, ResolveCopyColumnIdentity(cloned, 20, 10, 3))
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 21, Sequence: 2, UnknownAncestor: true}, ResolveCopyColumnIdentity(cloned, 21, 10, 2))
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 20, Sequence: 2, UnknownAncestor: true}, ResolveCopyColumnIdentity(nil, 20, 10, 2))
+}
+
+func TestSchemaExtraCopyColumnLegacyTruncateWire(t *testing.T) {
+	extra := &SchemaExtra{CopyColumnOrigins: &CopyColumnOrigins{PhysicalId: 20, BirthAfter: 100, Columns: []*CopyColumnOrigin{
+		{Sequence: 2, OriginalPhysicalId: 10, OriginalSequence: 1, UnknownAncestor: true,
+			TruncateOriginTableId: 5, TruncateOriginSchemaVersion: 2, TruncateOriginColumn: "amount"},
+		{Sequence: 3, OriginalPhysicalId: 11, OriginalSequence: 2, OriginalBirthAfter: 90},
+	}}}
+	decoded := MustUnmarshalTblExtra(MustMarshalTblExtra(CloneExtra(extra)))
+	require.Equal(t, extra.CopyColumnOrigins, decoded.CopyColumnOrigins)
+	require.Equal(t, TruncateColumnIdentity{PhysicalID: 5, SchemaVersion: 2, Name: "amount"}, ResolveCopyColumnIdentity(decoded, 20, 5, 2).TruncateOrigin)
+	require.Zero(t, ResolveCopyColumnIdentity(decoded, 20, 5, 2).BirthAfter)
+	require.Equal(t, int64(90), ResolveCopyColumnIdentity(decoded, 20, 5, 3).BirthAfter)
+	require.Equal(t, int64(100), ResolveCopyColumnIdentity(decoded, 20, 5, 4).BirthAfter)
+}
+
 func TestSchemaExtraRestoreSourceLogicalIDWire(t *testing.T) {
 	extra := &SchemaExtra{RestoreSourceLogicalId: 9}
 	wire := MustMarshalTblExtra(extra)

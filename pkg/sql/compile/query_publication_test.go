@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -38,6 +39,83 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
+
+func TestQueryPublicationCopyColumnOriginsUsesRetainedColumns(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_varchar), Width: 10}
+	amount := &plan.ColDef{Name: "amount", ColId: 10, Seqnum: 0, Typ: typ}
+	retained := &plan.ColDef{Name: "retained", ColId: 11, Seqnum: 2, Typ: typ}
+	changed := &plan.ColDef{Name: "changed", ColId: 12, Seqnum: 3, Typ: typ}
+	wider := *changed
+	wider.Typ.Width = 20
+	hidden := &plan.ColDef{Name: "hidden", ColId: 13, Seqnum: 4, Typ: typ, Hidden: true}
+	old := &plan.TableDef{TblId: 20, LogicalId: 10, Cols: []*plan.ColDef{amount, retained, changed, hidden}}
+	replacement := &plan.TableDef{Cols: []*plan.ColDef{amount, retained, &wider, hidden}}
+	mapping := map[uint64]*plan.ColDef{retained.ColId: retained, changed.ColId: &wider, hidden.ColId: hidden}
+	oldExtra := &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{
+		PhysicalId: 20, Columns: []*api.CopyColumnOrigin{{Sequence: retained.Seqnum, OriginalPhysicalId: 10, OriginalSequence: 5, OriginalBirthAfter: 123}},
+	}}
+	want := map[string]api.CopyColumnIdentity{"retained": {PhysicalID: 10, Sequence: 5, BirthAfter: 123}}
+	require.Equal(t, want, queryPublicationCopyColumnOrigins(old, replacement, oldExtra, mapping))
+	require.Equal(t, want["retained"], queryPublicationRecreatedColumnOrigins(old, old, oldExtra)["retained"])
+	require.Equal(t, map[string]api.CopyColumnIdentity{}, queryPublicationCopyColumnOrigins(old, replacement, oldExtra, nil))
+}
+
+func TestQueryPublicationCopyColumnOriginsUsesDDLNullability(t *testing.T) {
+	catalogColumn := &plan.ColDef{Name: "k", ColId: 12, Seqnum: 2,
+		Typ: plan.Type{Id: int32(types.T_int32), NotNullable: true}, Default: &plan.Default{NullAbility: false}}
+	old := &plan.TableDef{TblId: 20, LogicalId: 20, Cols: []*plan.ColDef{catalogColumn}}
+	for _, tt := range []struct {
+		name       string
+		defaultDef *plan.Default
+		notNull    bool
+		typeFlag   bool
+		inherited  bool
+	}{
+		{name: "explicit NOT NULL in COPY plan", defaultDef: &plan.Default{NullAbility: false}, inherited: true},
+		{name: "NOT NULL on column definition", notNull: true, inherited: true},
+		{name: "primary key with derived type nullability", typeFlag: true, inherited: true},
+		{name: "real change to nullable", defaultDef: &plan.Default{NullAbility: true}},
+		{name: "nullable DDL constraint overrides an inherited type flag", defaultDef: &plan.Default{NullAbility: true}, typeFlag: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			planned := &plan.ColDef{Name: "k", NotNull: tt.notNull, Default: tt.defaultDef,
+				Typ: plan.Type{Id: int32(types.T_int32), NotNullable: tt.typeFlag}}
+			replacement := &plan.TableDef{Cols: []*plan.ColDef{planned}}
+			mapping := map[uint64]*plan.ColDef{catalogColumn.ColId: planned}
+			origins := queryPublicationCopyColumnOrigins(old, replacement, nil, mapping)
+			if tt.inherited {
+				require.Equal(t, map[string]api.CopyColumnIdentity{"k": {PhysicalID: 20, Sequence: 2}}, origins)
+			} else {
+				require.Empty(t, origins)
+			}
+			require.Equal(t, tt.typeFlag, planned.Typ.NotNullable)
+		})
+	}
+}
+
+func TestQueryPublicationCopyColumnOriginsPreservesLegacyTruncateProof(t *testing.T) {
+	column := &plan.ColDef{Name: "amount", ColId: 12, Seqnum: 1, Typ: plan.Type{Id: int32(types.T_int32)}}
+	source := &plan.TableDef{TblId: 20, LogicalId: 10, Cols: []*plan.ColDef{column}}
+	legacy := &api.SchemaExtra{TruncateOriginTableId: 10, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 10}
+	renamed := *column
+	renamed.Name = "renamed"
+	copyTable := &plan.TableDef{TblId: 30, LogicalId: 10, Cols: []*plan.ColDef{&renamed}}
+	mapping := map[uint64]*plan.ColDef{column.ColId: &renamed}
+	want := api.CopyColumnIdentity{PhysicalID: 20, Sequence: 1, UnknownAncestor: true,
+		TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 10, SchemaVersion: 3, Name: "amount"}}
+	require.Equal(t, map[string]api.CopyColumnIdentity{"renamed": want}, queryPublicationCopyColumnOrigins(source, copyTable, legacy, mapping))
+
+	source.Version++
+	incomplete := want
+	incomplete.TruncateOrigin = api.TruncateColumnIdentity{}
+	require.Equal(t, map[string]api.CopyColumnIdentity{"renamed": incomplete}, queryPublicationCopyColumnOrigins(source, copyTable, legacy, mapping))
+
+	extra := &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 30, Columns: []*api.CopyColumnOrigin{{
+		Sequence: renamed.Seqnum, OriginalPhysicalId: want.PhysicalID, OriginalSequence: want.Sequence, UnknownAncestor: true,
+		TruncateOriginTableId: want.TruncateOrigin.PhysicalID, TruncateOriginSchemaVersion: want.TruncateOrigin.SchemaVersion, TruncateOriginColumn: want.TruncateOrigin.Name,
+	}}}}
+	require.Equal(t, map[string]api.CopyColumnIdentity{"renamed": want}, queryPublicationRecreatedColumnOrigins(copyTable, copyTable, extra))
+}
 
 func TestRemapQueryPublicationCopyUsesColumnMapping(t *testing.T) {
 	tp := plan.Type{Id: int32(types.T_int32), Width: 32, Scale: -1}

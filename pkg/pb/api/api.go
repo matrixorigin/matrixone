@@ -79,7 +79,12 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 			checks[i] = proto.Clone(check).(*plan.CheckDef)
 		}
 	}
+	var copyColumnOrigins *CopyColumnOrigins
+	if info.CopyColumnOrigins != nil {
+		copyColumnOrigins = proto.Clone(info.CopyColumnOrigins).(*CopyColumnOrigins)
+	}
 	return &SchemaExtra{
+		CopyColumnOrigins:           copyColumnOrigins,
 		NextColSeqnum:               info.NextColSeqnum,
 		DroppedAttrs:                append([]string{}, info.DroppedAttrs...),
 		ColumnChanged:               info.ColumnChanged,

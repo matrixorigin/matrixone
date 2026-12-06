@@ -26,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -40,6 +42,66 @@ func queryPublicationDependencySource(database, name string, old *plan.TableDef)
 	return old != nil && !old.GetIsTemporary() && old.GetTableType() == catalog.SystemOrdinaryRel &&
 		!catalog.IsSystemTable(old.TblId) && !catalog.IsHiddenTable(name) && !defines.IsTempTableName(name) &&
 		!slices.Contains(sysDatabases, database)
+}
+
+// queryPublicationCopyColumnOrigins uses the COPY plan's retained-column map.
+// A column added by the same statement has no source, even if it reuses a name
+// or sequence number that belonged to a dropped column.
+func queryPublicationCopyColumnOrigins(old, replacement *plan.TableDef, extra *api.SchemaExtra, retained map[uint64]*plan.ColDef) map[string]api.CopyColumnIdentity {
+	nextByName := make(map[string]*plan.ColDef, len(replacement.Cols))
+	for _, column := range replacement.Cols {
+		nextByName[column.Name] = column
+	}
+	origins := make(map[string]api.CopyColumnIdentity)
+	for _, oldColumn := range old.Cols {
+		mapped := retained[oldColumn.ColId]
+		if mapped == nil {
+			continue
+		}
+		if next := nextByName[mapped.Name]; next != nil {
+			addQueryPublicationColumnOrigin(origins, old, oldColumn, next, extra)
+		}
+	}
+	return origins
+}
+
+// Table restore and TRUNCATE reconstruct the verified source's schema. Unlike
+// ALTER COPY, neither operation can introduce a new user column.
+func queryPublicationRecreatedColumnOrigins(source, destination *plan.TableDef, extra *api.SchemaExtra) map[string]api.CopyColumnIdentity {
+	byName := make(map[string]*plan.ColDef, len(source.Cols))
+	for _, column := range source.Cols {
+		byName[column.Name] = column
+	}
+	origins := make(map[string]api.CopyColumnIdentity)
+	for _, column := range destination.Cols {
+		if old := byName[column.Name]; old != nil {
+			addQueryPublicationColumnOrigin(origins, source, old, column, extra)
+		}
+	}
+	return origins
+}
+
+func addQueryPublicationColumnOrigin(origins map[string]api.CopyColumnIdentity, source *plan.TableDef, old, next *plan.ColDef, extra *api.SchemaExtra) {
+	typ := old.Typ
+	typ.Table = ""
+	contract := pubsub.QueryPublicationColumn{Type: typ, Charset: pubsub.QueryPublicationCharset(typ, false)}
+	// The source comes from the catalog. The destination can still be a DDL
+	// plan whose Type.NotNullable has not been derived from its constraint.
+	planned := *next
+	planned.Typ.NotNullable = plan2.AlterCopyColumnNotNull(next)
+	if contract.MatchesSourceColumn(old) && contract.MatchesSourceColumn(&planned) {
+		logicalID := plan2.QueryPublicationLogicalID(source)
+		origin := api.ResolveCopyColumnIdentity(extra, source.TblId, logicalID, old.Seqnum)
+		if origin.UnknownAncestor && origin.PhysicalID == source.TblId {
+			// A legacy TRUNCATE recorded its unchanged schema, before it
+			// recorded individual column slots. Preserve the source name in
+			// that schema because the reconstruction may compact sequences.
+			if id, version := extra.TableTruncateOrigin(logicalID, source.TblId, source.Version); id != source.TblId {
+				origin.TruncateOrigin = api.TruncateColumnIdentity{PhysicalID: id, SchemaVersion: version, Name: old.Name}
+			}
+		}
+		origins[sqlcompat.ToLower(next.Name)] = origin
+	}
 }
 
 func (c *Compile) lockQueryPublicationPublisher(account uint32) error {

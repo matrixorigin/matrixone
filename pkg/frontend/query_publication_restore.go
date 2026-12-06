@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -298,6 +299,7 @@ type tableQueryPublicationSourceIdentity struct {
 	version                tableQueryPublicationVersion
 	origin                 tableQueryPublicationVersion
 	restoreSourceLogicalID uint64
+	extra                  *api.SchemaExtra
 }
 
 type tableQueryPublicationSourceResolver func(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
@@ -407,7 +409,8 @@ func prepareTableQueryPublicationRestore(
 		currentSource, previousSource := definition.Sources[index], previous.Sources[index]
 		sameOrigin := tableQueryPublicationOriginMatches(currentSource, previousSource, currentIdentity, historicalIdentity)
 		if !sameOrigin {
-			proven, err := proveTableQueryPublicationRestoreHistory(owner, bh, pub, definition, index, previousSource, currentIdentity, ts)
+			copyHistory := tableQueryPublicationCopyHistory(currentSource, previousSource, currentIdentity, historicalIdentity, ts)
+			proven, err := proveTableQueryPublicationRestoreHistory(owner, bh, pub, definition, index, previousSource, currentIdentity, copyHistory, ts)
 			if err != nil {
 				return ctx, err
 			}
@@ -428,11 +431,9 @@ func prepareTableQueryPublicationRestore(
 			Account: account, Database: dbName, Table: tableName, Snapshot: ts,
 			SourceTableID:          historicalIdentity.version.PhysicalID,
 			SourceVersion:          historicalIdentity.version.SchemaVersion,
+			OriginTableID:          historicalIdentity.origin.PhysicalID,
+			OriginVersion:          historicalIdentity.origin.SchemaVersion,
 			RestoreSourceLogicalID: restoreSourceLogicalID,
-		}
-		if sameOrigin || currentSource.PhysicalID == previousSource.PhysicalID {
-			pending.cloneProof.OriginTableID = historicalIdentity.origin.PhysicalID
-			pending.cloneProof.OriginVersion = historicalIdentity.origin.SchemaVersion
 		}
 		pending.publications = append(pending.publications, tableQueryPublicationRestoreCandidate{pub, definition, index})
 	}
@@ -578,10 +579,75 @@ func readTableQueryPublicationAtRestoreTime(
 	return historical, nil
 }
 
+type tableQueryPublicationColumnHistory uint8
+
+const (
+	tableQueryPublicationDifferentColumns tableQueryPublicationColumnHistory = iota
+	tableQueryPublicationInheritedColumns
+	tableQueryPublicationUnknownColumns
+)
+
+// The caller has checked both bindings and their column contracts. Column
+// origins prove continuity across COPY and verified table restores. Matching
+// logical IDs alone does not prove which columns a COPY inherited.
+func tableQueryPublicationCopyHistory(current, previous pubsub.QueryPublicationSource, currentIdentity, historicalIdentity tableQueryPublicationSourceIdentity, restoreTS int64) tableQueryPublicationColumnHistory {
+	if current.PhysicalID == 0 || previous.PhysicalID == 0 ||
+		current.PhysicalID != currentIdentity.version.PhysicalID || previous.PhysicalID != historicalIdentity.version.PhysicalID ||
+		len(current.Columns) != len(previous.Columns) {
+		return tableQueryPublicationDifferentColumns
+	}
+	currentRoot, historicalRoot := currentIdentity.restoreSourceLogicalID, historicalIdentity.restoreSourceLogicalID
+	if currentRoot == 0 {
+		currentRoot = current.LogicalID
+	}
+	if historicalRoot == 0 {
+		historicalRoot = previous.LogicalID
+	}
+	if currentRoot == 0 || currentRoot != historicalRoot {
+		return tableQueryPublicationDifferentColumns
+	}
+	// A constant-only SELECT observes the table's rows and has no column
+	// dependencies. The verified logical root proves that table identity.
+	history := tableQueryPublicationInheritedColumns
+	for i, column := range current.Columns {
+		a := api.ResolveCopyColumnIdentity(currentIdentity.extra, current.PhysicalID, current.LogicalID, column.Sequence)
+		b := api.ResolveCopyColumnIdentity(historicalIdentity.extra, previous.PhysicalID, previous.LogicalID, previous.Columns[i].Sequence)
+		if a.PhysicalID == b.PhysicalID && a.Sequence == b.Sequence {
+			continue
+		}
+		if a.PhysicalID == b.PhysicalID || (!a.UnknownAncestor && !b.UnknownAncestor) {
+			return tableQueryPublicationDifferentColumns
+		}
+		// The same slot has been checked above. Even an opaque old slot
+		// cannot be the current column when the snapshot predates the COPY
+		// that first created it. Later rewrites carry the original bound.
+		if !a.UnknownAncestor && restoreTS > 0 && restoreTS < a.BirthAfter {
+			return tableQueryPublicationDifferentColumns
+		}
+		if a.TruncateOrigin.PhysicalID != 0 || b.TruncateOrigin.PhysicalID != 0 {
+			left := truncateQueryPublicationColumnOrigin(a, currentIdentity.origin, column.Name)
+			right := truncateQueryPublicationColumnOrigin(b, historicalIdentity.origin, previous.Columns[i].Name)
+			if left.PhysicalID != 0 && left == right {
+				continue
+			}
+		}
+		history = tableQueryPublicationUnknownColumns
+	}
+	return history
+}
+
+func truncateQueryPublicationColumnOrigin(column api.CopyColumnIdentity, schema tableQueryPublicationVersion, name string) api.TruncateColumnIdentity {
+	if column.TruncateOrigin.PhysicalID != 0 {
+		return column.TruncateOrigin
+	}
+	return api.TruncateColumnIdentity{PhysicalID: schema.PhysicalID, SchemaVersion: schema.SchemaVersion, Name: name}
+}
+
 // The caller has checked the current binding and both column contracts.
 func proveTableQueryPublicationRestoreHistory(
 	ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, current *pubsub.QueryPublicationDefinition,
-	index int, previous pubsub.QueryPublicationSource, identity tableQueryPublicationSourceIdentity, ts int64,
+	index int, previous pubsub.QueryPublicationSource, identity tableQueryPublicationSourceIdentity,
+	copyHistory tableQueryPublicationColumnHistory, ts int64,
 ) (bool, error) {
 	source := current.Sources[index]
 	if source.LogicalID == previous.LogicalID && source.PhysicalID == previous.PhysicalID {
@@ -592,16 +658,24 @@ func proveTableQueryPublicationRestoreHistory(
 		return false, err
 	}
 	if hasCatalog {
+		if copyHistory == tableQueryPublicationInheritedColumns {
+			return true, nil
+		}
 		earlier, err := readTableQueryPublicationAtRestoreTime(ctx, bh, pub, ts)
 		if err != nil {
 			return false, err
 		}
-		return tableQueryPublicationHistoryMatches(current, index, previous, earlier), nil
+		if tableQueryPublicationHistoryMatches(current, index, previous, earlier) {
+			return true, nil
+		}
+		if copyHistory != tableQueryPublicationUnknownColumns {
+			return false, nil
+		}
 	}
-	// An old TRUNCATE kept the logical ID without recording its physical
-	// origin. A verified restore can later change that logical ID, so also
-	// check the initial logical ID retained by the current table.
-	if previous.LogicalID != 0 && (previous.LogicalID == source.LogicalID ||
+	// An older COPY or TRUNCATE can retain a logical ID without recording
+	// column or physical ancestry. A verified restore can later change that
+	// logical ID, so also check the initial logical ID retained by the table.
+	if copyHistory == tableQueryPublicationUnknownColumns || previous.LogicalID != 0 && (previous.LogicalID == source.LogicalID ||
 		identity.version.PhysicalID == source.PhysicalID && previous.LogicalID == identity.restoreSourceLogicalID) {
 		return false, moerr.NewInvalidInputf(ctx,
 			"cannot verify the source identity of %q.%q for query publication %q at this restore point. Choose a restore point with verifiable source identity or explicitly drop the publication before restoring",

@@ -1604,29 +1604,40 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx, restor
 	}
 
 	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
-	if restored != nil {
+	var restoreSource tableRestoreSourceInfo
+	if clone != nil {
+		restoreSource, err = c.queryPublicationTableRestoreSource(clone, dbSource, qry.TableDef)
+		if err != nil {
+			return err
+		}
+	}
+	if restored != nil && (restoreSource.originTableID != restored.OriginTableID || restoreSource.originVersion != restored.OriginVersion) {
+		return defines.NewQueryPublicationRestoreGenerationError(c.proc.Ctx)
+	}
+	if restored != nil || restoreSource.logicalID != 0 {
 		dstID, err := c.e.AllocateIDByKey(c.proc.Ctx, "")
 		if err != nil {
 			return err
 		}
-		if restored.OriginTableID != 0 {
-			extra.TruncateOriginTableId = restored.OriginTableID
-			extra.TruncateOriginSchemaVersion = restored.OriginVersion
+		if restoreSource.originTableID != 0 {
+			extra.TruncateOriginTableId = restoreSource.originTableID
+			extra.TruncateOriginSchemaVersion = restoreSource.originVersion
 			extra.TruncateOriginLogicalId = dstID
 		}
-		extra.RestoreSourceLogicalId = restored.RestoreSourceLogicalID
+		extra.RestoreSourceLogicalId = restoreSource.logicalID
+		if restored != nil {
+			extra.RestoreSourceLogicalId = restored.RestoreSourceLogicalID
+		}
 		createCtx = context.WithValue(createCtx, defines.TableIDKey{}, dstID)
+		if restoreSource.columnOrigins != nil {
+			createCtx = api.WithCopyColumnOrigins(createCtx, dbName, tblName, dstID, 0, restoreSource.columnOrigins)
+		}
 	} else if id := c.replacementTable; id.LogicalID != 0 {
 		// Only the table being replaced inherits its identity. Its new partition
 		// and index tables are created independently below.
 		extra.RestoreSourceLogicalId = id.RestoreSourceLogicalID
 		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
 		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
-	} else if clone != nil {
-		extra.RestoreSourceLogicalId, err = c.tableRestoreSourceLogicalID(clone, dbSource)
-		if err != nil {
-			return err
-		}
 	}
 	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
@@ -3562,8 +3573,11 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		WithInheritedEnums(tree.InheritedEnumTypes(tableDef)).
 		WithReplacementTable(identity)
 	var createExecOpts executor.Options
+	var columnOrigins map[string]api.CopyColumnIdentity
 	if protectQueryPublication && identity.LogicalID != 0 {
-		originTableID, originVersion := rel.GetExtraInfo().TableTruncateOrigin(
+		extra := rel.GetExtraInfo()
+		columnOrigins = queryPublicationRecreatedColumnOrigins(tableDef, tableDef, extra)
+		originTableID, originVersion := extra.TableTruncateOrigin(
 			identity.LogicalID, rel.GetTableID(c.proc.Ctx), tableDef.Version,
 		)
 		// TRUNCATE and the equivalent DELETE fast path both re-create the
@@ -3614,7 +3628,12 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// create table
+	originalCtx := c.proc.Ctx
+	if columnOrigins != nil {
+		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, db, table, identity.LogicalID, 0, columnOrigins)
+	}
 	created, err := c.runInternalSQL(createSQL, int32(accountID), createOpts, db, createExecOpts)
+	c.proc.Ctx = originalCtx
 	if err != nil {
 		return err
 	}
@@ -4312,10 +4331,16 @@ func (s *Scope) AlterSequence(c *Compile) error {
 	return nil
 }
 
-// A table-level restore preserves the selected historical table's original
-// logical ID even before it has a QUERY publication. This extra is only a
-// guard for future restores. The clone still starts a new physical origin.
-func (c *Compile) tableRestoreSourceLogicalID(clone *table_clone.TableCloneCtx, target engine.Database) (uint64, error) {
+type tableRestoreSourceInfo struct {
+	logicalID     uint64
+	originTableID uint64
+	originVersion uint32
+	columnOrigins map[string]api.CopyColumnIdentity
+}
+
+// A table-level restore carries the historical columns' identity even before
+// its table has a QUERY publication. An ordinary clone starts fresh.
+func (c *Compile) queryPublicationTableRestoreSource(clone *table_clone.TableCloneCtx, target engine.Database, destination *plan.TableDef) (tableRestoreSourceInfo, error) {
 	ctx := c.proc.Ctx
 	level, _ := ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType)
 	source := clone.SrcTblDef
@@ -4323,38 +4348,58 @@ func (c *Compile) tableRestoreSourceLogicalID(clone *table_clone.TableCloneCtx, 
 	if level != tree.RestoreCloneLevelTable || clone.SrcObjDef.GetPubInfo() != nil ||
 		snapshot.GetTS().GetPhysicalTime() <= 0 || !queryPublicationDependencySource(clone.DstDatabaseName, clone.DstTblName, source) ||
 		source.DbName != clone.DstDatabaseName || source.Name != clone.DstTblName || source.DbId == 0 {
-		return 0, nil
+		return tableRestoreSourceInfo{}, nil
 	}
 	if tenant := snapshot.GetTenant(); tenant != nil {
 		account, err := defines.GetAccountId(ctx)
 		if err != nil {
-			return 0, err
+			return tableRestoreSourceInfo{}, err
 		}
 		if tenant.TenantID != account {
-			return 0, nil
+			return tableRestoreSourceInfo{}, nil
 		}
 	}
 	sourceDBID := strconv.FormatUint(source.DbId, 10)
 	if target.GetDatabaseId(ctx) != sourceDBID {
-		return 0, nil
+		return tableRestoreSourceInfo{}, nil
 	}
 	txn := c.proc.GetTxnOperator().CloneSnapshotOp(*snapshot.TS)
 	db, err := c.e.Database(ctx, source.DbName, txn)
 	if err != nil {
-		return 0, err
+		return tableRestoreSourceInfo{}, err
 	}
 	rel, err := db.Relation(ctx, source.Name, nil)
 	if err != nil {
-		return 0, err
+		return tableRestoreSourceInfo{}, err
 	}
 	if db.GetDatabaseId(ctx) != sourceDBID || rel.GetTableID(ctx) != source.TblId {
-		return 0, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
+	}
+	actual := rel.GetTableDef(ctx)
+	if actual == nil || actual.TblId != source.TblId || actual.Version != source.Version {
+		return tableRestoreSourceInfo{}, moerr.NewInvalidInputf(ctx, "historical source table %q.%q changed during restore. Retry the entire restore", source.DbName, source.Name)
 	}
 	identity := rel.GetTableIdentity()
+	logicalID := identity.LogicalID
 	if identity.RestoreSourceLogicalID != 0 {
-		return identity.RestoreSourceLogicalID, nil
+		logicalID = identity.RestoreSourceLogicalID
 	}
-	return identity.LogicalID, nil
+	extra := rel.GetExtraInfo()
+	originTableID, originVersion := extra.TableTruncateOrigin(plan2.QueryPublicationLogicalID(actual), actual.TblId, actual.Version)
+	columnOrigins := queryPublicationRecreatedColumnOrigins(actual, destination, extra)
+	// A verified restore selects the whole historical schema. Keep its exact
+	// identity and the selected column name even if subsequent DDL expires
+	// the new table's whole-schema proof. An opaque source still anchors to
+	// its own physical schema unless it has a verified earlier schema root.
+	for name, column := range columnOrigins {
+		if column.TruncateOrigin.PhysicalID == 0 {
+			column.TruncateOrigin = api.TruncateColumnIdentity{PhysicalID: originTableID, SchemaVersion: originVersion, Name: name}
+			columnOrigins[name] = column
+		}
+	}
+	return tableRestoreSourceInfo{
+		logicalID: logicalID, originTableID: originTableID, originVersion: originVersion, columnOrigins: columnOrigins,
+	}, nil
 }
 
 func (s *Scope) TableClone(c *Compile) error {

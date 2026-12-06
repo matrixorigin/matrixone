@@ -30,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
@@ -41,7 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-func TestTableRestoreSourceLogicalID(t *testing.T) {
+func TestTableRestoreSourceProvenance(t *testing.T) {
 	const account = 3
 	ts := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 5}
 	for _, tt := range []struct {
@@ -52,12 +53,40 @@ func TestTableRestoreSourceLogicalID(t *testing.T) {
 		destinationDB string
 		lookup        bool
 		wrongPhysical bool
+		wrongVersion  bool
+		extra         *api.SchemaExtra
 		wantID        uint64
+		wantOriginID  uint64
+		wantOriginVer uint32
+		wantColumn    api.CopyColumnIdentity
 	}{
-		{name: "first table restore", level: tree.RestoreCloneLevelTable, lookup: true, identity: defines.TableIdentity{LogicalID: 40000}, wantID: 40000},
-		{name: "preserve the historical table's retained ID", level: tree.RestoreCloneLevelTable, lookup: true,
-			identity: defines.TableIdentity{LogicalID: 40003, RestoreSourceLogicalID: 40002}, wantID: 40002},
+		{name: "first table restore anchors the exact historical schema without a publication", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40001}, adjust: func(clone *table_clone.TableCloneCtx) { clone.SrcTblDef.Version = 3 },
+			wantID: 40001, wantOriginID: 40001, wantOriginVer: 3,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40001, SchemaVersion: 3, Name: "a"}}},
+		{name: "preserve verified legacy truncate root and version", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40000},
+			extra:    &api.SchemaExtra{TruncateOriginTableId: 40000, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 40000},
+			wantID:   40000, wantOriginID: 40000, wantOriginVer: 3,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40000, SchemaVersion: 3, Name: "a"}}},
+		{name: "opaque legacy source anchors its own version and remains unknown further back", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40000}, adjust: func(clone *table_clone.TableCloneCtx) { clone.SrcTblDef.Version = 4 },
+			extra:  &api.SchemaExtra{TruncateOriginTableId: 40000, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 40000},
+			wantID: 40000, wantOriginID: 40001, wantOriginVer: 4,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40001, Sequence: 2, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 40001, SchemaVersion: 4, Name: "a"}}},
+		{name: "preserve the historical table's retained ID and existing original column name", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40001, RestoreSourceLogicalID: 40000},
+			extra: &api.SchemaExtra{RestoreSourceLogicalId: 40000, CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 40001, Columns: []*api.CopyColumnOrigin{{
+				Sequence: 2, OriginalPhysicalId: 40000, OriginalSequence: 1, UnknownAncestor: true,
+				TruncateOriginTableId: 39999, TruncateOriginSchemaVersion: 2, TruncateOriginColumn: "original",
+			}}}},
+			wantID: 40000, wantOriginID: 40001,
+			wantColumn: api.CopyColumnIdentity{PhysicalID: 40000, Sequence: 1, UnknownAncestor: true,
+				TruncateOrigin: api.TruncateColumnIdentity{PhysicalID: 39999, SchemaVersion: 2, Name: "original"}}},
 		{name: "revalidate the physical table selected in the plan", level: tree.RestoreCloneLevelTable, lookup: true, wrongPhysical: true},
+		{name: "revalidate the schema version selected in the plan", level: tree.RestoreCloneLevelTable, lookup: true, wrongVersion: true},
 		{name: "new destination database incarnation", level: tree.RestoreCloneLevelTable, destinationDB: "51"},
 		{name: "ordinary table clone", level: tree.NormalCloneLevelTable},
 		{name: "database restore", level: tree.RestoreCloneLevelDatabase},
@@ -89,6 +118,8 @@ func TestTableRestoreSourceLogicalID(t *testing.T) {
 				DstTblName:      "t",
 				DstDatabaseName: "db",
 			}
+			clone.SrcTblDef.Cols = []*plan.ColDef{{Name: "a", Seqnum: 2, Typ: plan.Type{Id: int32(types.T_int32)}}}
+			clone.SrcTblDef.LogicalId = tt.identity.LogicalID
 			if tt.adjust != nil {
 				tt.adjust(clone)
 			}
@@ -108,17 +139,31 @@ func TestTableRestoreSourceLogicalID(t *testing.T) {
 				if tt.wrongPhysical {
 					physical++
 				} else {
-					relation.EXPECT().GetTableIdentity().Return(tt.identity)
+					actual := *clone.SrcTblDef
+					if tt.wrongVersion {
+						actual.Version++
+					} else {
+						relation.EXPECT().GetTableIdentity().Return(tt.identity)
+						relation.EXPECT().GetExtraInfo().Return(tt.extra)
+					}
+					relation.EXPECT().GetTableDef(ctx).Return(&actual)
 				}
 				relation.EXPECT().GetTableID(ctx).Return(physical)
 			}
-			got, err := c.tableRestoreSourceLogicalID(clone, target)
-			if tt.wrongPhysical {
+			got, err := c.queryPublicationTableRestoreSource(clone, target, clone.SrcTblDef)
+			if tt.wrongPhysical || tt.wrongVersion {
 				require.ErrorContains(t, err, "historical source table")
 			} else {
 				require.NoError(t, err)
 			}
-			require.Equal(t, tt.wantID, got)
+			require.Equal(t, tt.wantID, got.logicalID)
+			require.Equal(t, tt.wantOriginID, got.originTableID)
+			require.Equal(t, tt.wantOriginVer, got.originVersion)
+			if tt.wantID == 0 {
+				require.Nil(t, got.columnOrigins)
+			} else {
+				require.Equal(t, map[string]api.CopyColumnIdentity{"a": tt.wantColumn}, got.columnOrigins)
+			}
 		})
 	}
 }

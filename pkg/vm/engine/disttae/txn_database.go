@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -413,6 +415,32 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	return db.createWithID(ctx, name, tableId, getDDLOwnerRoleId(ctx), defs, false, nil)
 }
 
+// physicalCopyColumnOrigins records sequences after the destination's catalog
+// columns have been allocated. Only proven, visible inherited columns qualify.
+func physicalCopyColumnOrigins(tableID uint64, columns []catalog.Column, origins map[string]api.CopyColumnIdentity, birthAfter int64) *api.CopyColumnOrigins {
+	if origins == nil {
+		return nil
+	}
+	result := &api.CopyColumnOrigins{PhysicalId: tableID, BirthAfter: birthAfter}
+	for _, column := range columns {
+		origin, inherited := origins[sqlcompat.ToLower(column.Name)]
+		if inherited && column.IsHidden == 0 {
+			result.Columns = append(result.Columns, &api.CopyColumnOrigin{
+				Sequence: uint32(column.Seqnum), OriginalPhysicalId: origin.PhysicalID, OriginalSequence: origin.Sequence,
+				UnknownAncestor:             origin.UnknownAncestor,
+				TruncateOriginTableId:       origin.TruncateOrigin.PhysicalID,
+				TruncateOriginSchemaVersion: origin.TruncateOrigin.SchemaVersion,
+				TruncateOriginColumn:        origin.TruncateOrigin.Name,
+				OriginalBirthAfter:          origin.BirthAfter,
+			})
+		}
+	}
+	slices.SortFunc(result.Columns, func(a, b *api.CopyColumnOrigin) int {
+		return int(a.Sequence) - int(b.Sequence)
+	})
+	return result
+}
+
 func (db *txnDatabase) createWithID(
 	ctx context.Context,
 	name string,
@@ -512,6 +540,13 @@ func (db *txnDatabase) createWithID(
 			}
 		}
 		tbl.extraInfo.NextColSeqnum = uint32(len(cols) - 1 /*rowid doesn't occupy seqnum*/)
+		if extra == nil {
+			origins, birthAfter := api.CopyColumnOriginsForTable(ctx, db.databaseName, name, logicalId)
+			tbl.extraInfo.CopyColumnOrigins = physicalCopyColumnOrigins(tableId, cols, origins, birthAfter)
+		} else if extra.GetCopyColumnOrigins().GetPhysicalId() != tableId {
+			// Only a same-generation metadata rewrite may retain explicit proof.
+			tbl.extraInfo.CopyColumnOrigins = nil
+		}
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}

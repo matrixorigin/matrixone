@@ -42,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
@@ -1839,7 +1840,18 @@ func (s *Scope) AlterTableCopy(c *Compile) (err error) {
 		WithInheritedEnums(tree.InheritedEnumTypes(qry.GetCopyTableDef())).
 		WithReplacementTable(originRel.GetTableIdentity()).
 		WithSkipIndexTaskRegistration()
+	originalCtx := c.proc.Ctx
+	oldDef := originRel.GetTableDef(originalCtx)
+	if queryPublicationDependencySource(dbName, tblName, oldDef) &&
+		oldDef.TblId == qry.TableDef.TblId && oldDef.Version == qry.TableDef.Version {
+		origins := queryPublicationCopyColumnOrigins(oldDef, qry.CopyTableDef, originRel.GetExtraInfo(), qry.ChangeTblColIdMap)
+		// A snapshot from before this transaction's read timestamp cannot
+		// contain columns born by the replacement that it will commit.
+		birthAfter := lineageTxnOp.SnapshotTS().PhysicalTime
+		c.proc.Ctx = api.WithCopyColumnOrigins(originalCtx, dbName, qry.CopyTableDef.Name, plan2.QueryPublicationLogicalID(oldDef), birthAfter, origins)
+	}
 	err = c.runSqlWithOptions(qry.CreateTmpTableSql, createTmpOpts)
+	c.proc.Ctx = originalCtx
 	if err != nil {
 		c.proc.Error(c.proc.Ctx, "Create copy table for alter table",
 			zap.String("databaseName", dbName),

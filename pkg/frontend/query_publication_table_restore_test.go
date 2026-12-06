@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -238,7 +239,7 @@ func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing
 	previous := definition.Sources[1]
 	previous.LogicalID++
 	previous.PhysicalID--
-	proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, ts.PhysicalTime)
+	proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, tableQueryPublicationDifferentColumns, ts.PhysicalTime)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.False(t, proven)
 
@@ -247,7 +248,7 @@ func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing
 	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historicalTxn).Return(database, nil)
 	database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(relation, nil)
 	relation.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: []*plan.ColDef{{Name: "comment"}}})
-	proven, err = proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, ts.PhysicalTime)
+	proven, err = proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, tableQueryPublicationDifferentColumns, ts.PhysicalTime)
 	require.NoError(t, err)
 	require.False(t, proven)
 }
@@ -311,6 +312,7 @@ func TestTableQueryPublicationRestoreProofDistinguishesLegacyCatalog(t *testing.
 		previous      pubsub.QueryPublicationSource
 		current       *pubsub.QueryPublicationDefinition
 		identity      tableQueryPublicationSourceIdentity
+		copyHistory   tableQueryPublicationColumnHistory
 		sameTable     bool
 		queryCatalog  bool
 		partial       bool
@@ -326,6 +328,10 @@ func TestTableQueryPublicationRestoreProofDistinguishesLegacyCatalog(t *testing.
 		{name: "legacy after a verified restore of an unrelated replacement", previous: older, current: afterUnrelatedRestore, identity: unrelatedIdentity},
 		{name: "unchanged physical and column identities", previous: source, sameTable: true, wantProof: true},
 		{name: "same physical table with a replacement column", previous: replacedColumn, sameTable: true},
+		{name: "modern catalog with matching provenance", previous: older, queryCatalog: true, copyHistory: tableQueryPublicationInheritedColumns, wantProof: true},
+		{name: "legacy catalog retains its guard", previous: older, copyHistory: tableQueryPublicationInheritedColumns, wantLegacyErr: true},
+		{name: "modern catalog with unverifiable ancestry", previous: older, queryCatalog: true, copyHistory: tableQueryPublicationUnknownColumns, wantLegacyErr: true},
+		{name: "modern catalog with unverifiable ancestry and matching historical publication", previous: older, queryCatalog: true, copyHistory: tableQueryPublicationUnknownColumns, rows: [][]any{{string(provenDefinition)}}, wantProof: true},
 		{name: "modern catalog without historical publication", previous: older, queryCatalog: true},
 		{name: "modern unproved restore after a verified restore", previous: older, current: afterRestore, identity: restoredIdentity, queryCatalog: true},
 		{name: "modern missing definition", previous: older, queryCatalog: true, rows: [][]any{{nil}}},
@@ -379,7 +385,7 @@ func TestTableQueryPublicationRestoreProofDistinguishesLegacyCatalog(t *testing.
 			if definition == nil {
 				definition = current
 			}
-			proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), bh, pub, definition, index, tt.previous, tt.identity, ts.PhysicalTime)
+			proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), bh, pub, definition, index, tt.previous, tt.identity, tt.copyHistory, ts.PhysicalTime)
 			require.Equal(t, tt.wantProof, proven)
 			switch {
 			case tt.wantLegacyErr:
@@ -393,13 +399,141 @@ func TestTableQueryPublicationRestoreProofDistinguishesLegacyCatalog(t *testing.
 			default:
 				require.NoError(t, err)
 			}
-			if tt.queryCatalog {
+			if tt.queryCatalog && tt.copyHistory != tableQueryPublicationInheritedColumns {
 				require.Equal(t, 1, calls)
 			} else {
 				require.Zero(t, calls)
 			}
 		})
 	}
+}
+
+func TestTableQueryPublicationRestoreCopyHistory(t *testing.T) {
+	source := func(physical, logical uint64, sequence uint32) pubsub.QueryPublicationSource {
+		return pubsub.QueryPublicationSource{PhysicalID: physical, LogicalID: logical,
+			Columns: []pubsub.QueryPublicationColumn{{Name: "amount", Sequence: sequence}}}
+	}
+	identity := func(physical uint64, extra *api.SchemaExtra) tableQueryPublicationSourceIdentity {
+		return tableQueryPublicationSourceIdentity{version: tableQueryPublicationVersion{PhysicalID: physical},
+			extra: extra, restoreSourceLogicalID: extra.GetRestoreSourceLogicalId()}
+	}
+	proof := func(physical uint64, columns ...*api.CopyColumnOrigin) *api.SchemaExtra {
+		return &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: physical, Columns: columns}}
+	}
+	historical := source(10, 10, 0)
+	current := source(20, 10, 1)
+	original := &api.CopyColumnOrigin{Sequence: 1, OriginalPhysicalId: 10, OriginalSequence: 0}
+	inherited := proof(20, original)
+	for _, tt := range []struct {
+		name              string
+		current, previous pubsub.QueryPublicationSource
+		before, snapshot  *api.SchemaExtra
+		want              tableQueryPublicationColumnHistory
+	}{
+		{name: "COPY shifts actual inherited sequence", current: current, previous: historical, before: inherited, want: tableQueryPublicationInheritedColumns},
+		{name: "new COPY records a same-slot replacement", current: source(20, 10, 0), previous: historical, before: proof(20), want: tableQueryPublicationDifferentColumns},
+		{name: "certified new slot differs from an opaque earlier COPY", current: source(20, 10, 0), previous: source(12, 10, 0),
+			before: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 101}}, want: tableQueryPublicationDifferentColumns},
+		{name: "equal physical time does not prove order", current: source(20, 10, 0), previous: source(12, 10, 0),
+			before: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 100}}, want: tableQueryPublicationUnknownColumns},
+		{name: "restore after the COPY lower bound may contain the column", current: source(20, 10, 0), previous: source(12, 10, 0),
+			before: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 20, BirthAfter: 99}}, want: tableQueryPublicationUnknownColumns},
+		{name: "a slot inherited from another generation preserves its original bound", current: source(30, 10, 0), previous: source(12, 10, 0),
+			before: proof(30, &api.CopyColumnOrigin{Sequence: 0, OriginalPhysicalId: 20, OriginalBirthAfter: 101}), want: tableQueryPublicationDifferentColumns},
+		{name: "the same exact physical slot takes priority over time", current: source(30, 10, 0), previous: source(20, 10, 0),
+			before: proof(30, &api.CopyColumnOrigin{Sequence: 0, OriginalPhysicalId: 20, OriginalBirthAfter: 101}), want: tableQueryPublicationInheritedColumns},
+		{name: "an older slot without bound never uses the descendant COPY's bound", current: source(30, 10, 0), previous: source(12, 10, 0),
+			before: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 30, BirthAfter: 101, Columns: []*api.CopyColumnOrigin{{Sequence: 0, OriginalPhysicalId: 20}}}},
+			want:   tableQueryPublicationUnknownColumns},
+		{name: "old COPY does not prove an inherited slot", current: current, previous: historical, want: tableQueryPublicationUnknownColumns},
+		{name: "binding to the wrong schema generation", current: current, previous: historical, before: proof(19, original), want: tableQueryPublicationUnknownColumns},
+		{name: "new COPY retains incomplete ancestry", current: source(30, 10, 1), previous: historical,
+			before: proof(30, &api.CopyColumnOrigin{Sequence: 1, OriginalPhysicalId: 20, OriginalSequence: 1, UnknownAncestor: true}), want: tableQueryPublicationUnknownColumns},
+		{name: "an actual source slot still matches across older generations", current: source(30, 10, 1), previous: current,
+			before: proof(30, &api.CopyColumnOrigin{Sequence: 1, OriginalPhysicalId: 20, OriginalSequence: 1, UnknownAncestor: true}), want: tableQueryPublicationInheritedColumns},
+		{name: "an ordinary clone has an independent logical ID", current: source(20, 20, 1), previous: historical, want: tableQueryPublicationDifferentColumns},
+		{name: "table restore adopts the verified source columns", current: source(20, 20, 1), previous: historical,
+			before: &api.SchemaExtra{RestoreSourceLogicalId: 10, CopyColumnOrigins: inherited.CopyColumnOrigins}, want: tableQueryPublicationInheritedColumns},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tableQueryPublicationCopyHistory(tt.current, tt.previous,
+				identity(tt.current.PhysicalID, tt.before), identity(tt.previous.PhysicalID, tt.snapshot), 100))
+		})
+	}
+	current.Columns, historical.Columns = nil, nil
+	require.Equal(t, tableQueryPublicationInheritedColumns, tableQueryPublicationCopyHistory(current, historical, identity(20, nil), identity(10, nil), 100))
+	historical.LogicalID++
+	require.Equal(t, tableQueryPublicationDifferentColumns, tableQueryPublicationCopyHistory(current, historical, identity(20, nil), identity(10, nil), 100))
+}
+
+func TestTableQueryPublicationRestoreLegacyTruncateColumnProof(t *testing.T) {
+	current := pubsub.QueryPublicationSource{PhysicalID: 30, LogicalID: 10,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "amount", Sequence: 1}}}
+	historical := pubsub.QueryPublicationSource{PhysicalID: 10, LogicalID: 10,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "amount", Sequence: 4}}}
+	historicalIdentity := tableQueryPublicationSourceIdentity{
+		version: tableQueryPublicationVersion{PhysicalID: 10, SchemaVersion: 2},
+		origin:  tableQueryPublicationVersion{PhysicalID: 10, SchemaVersion: 2},
+	}
+	for _, tt := range []struct {
+		name            string
+		originTable     uint64
+		originVersion   uint32
+		inheritedName   string
+		unknownAncestor bool
+		want            tableQueryPublicationColumnHistory
+	}{
+		{name: "verified same schema and source name despite compacted sequence", originTable: 10, originVersion: 2, inheritedName: "amount", unknownAncestor: true, want: tableQueryPublicationInheritedColumns},
+		{name: "same name in a different physical schema", originTable: 11, originVersion: 2, inheritedName: "amount", unknownAncestor: true, want: tableQueryPublicationUnknownColumns},
+		{name: "same name in a different version of the physical schema", originTable: 10, originVersion: 3, inheritedName: "amount", unknownAncestor: true, want: tableQueryPublicationUnknownColumns},
+		{name: "column renamed into the original name", originTable: 10, originVersion: 2, inheritedName: "other", unknownAncestor: true, want: tableQueryPublicationUnknownColumns},
+		{name: "schema bridge cannot override two different exact slots", originTable: 10, originVersion: 2, inheritedName: "amount", want: tableQueryPublicationDifferentColumns},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			currentIdentity := tableQueryPublicationSourceIdentity{
+				version: tableQueryPublicationVersion{PhysicalID: 30},
+				extra: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 30, Columns: []*api.CopyColumnOrigin{{
+					Sequence: 1, OriginalPhysicalId: 20, OriginalSequence: 0, UnknownAncestor: tt.unknownAncestor,
+					TruncateOriginTableId: tt.originTable, TruncateOriginSchemaVersion: tt.originVersion, TruncateOriginColumn: tt.inheritedName,
+				}}}},
+			}
+			require.Equal(t, tt.want, tableQueryPublicationCopyHistory(current, historical, currentIdentity, historicalIdentity, 100))
+		})
+	}
+}
+
+func TestTableQueryPublicationRestoreEarlierSchemaThenLegacyTruncate(t *testing.T) {
+	published := pubsub.QueryPublicationSource{PhysicalID: 40, LogicalID: 40,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "amount", Sequence: 1}}}
+	truncated := pubsub.QueryPublicationSource{PhysicalID: 20, LogicalID: 10,
+		Columns: []pubsub.QueryPublicationColumn{{Name: "amount", Sequence: 0}}}
+	// The restored table's whole-schema root has expired after later DDL.
+	// The published column still carries the exact selected schema and name.
+	currentIdentity := tableQueryPublicationSourceIdentity{
+		version: tableQueryPublicationVersion{PhysicalID: 40, SchemaVersion: 1},
+		origin:  tableQueryPublicationVersion{PhysicalID: 40, SchemaVersion: 1}, restoreSourceLogicalID: 10,
+		extra: &api.SchemaExtra{CopyColumnOrigins: &api.CopyColumnOrigins{PhysicalId: 40, Columns: []*api.CopyColumnOrigin{{
+			Sequence: 1, OriginalPhysicalId: 10, OriginalSequence: 4,
+			TruncateOriginTableId: 10, TruncateOriginSchemaVersion: 3, TruncateOriginColumn: "amount",
+		}}}},
+	}
+	historicalIdentity := tableQueryPublicationSourceIdentity{
+		version: tableQueryPublicationVersion{PhysicalID: 20},
+		origin:  tableQueryPublicationVersion{PhysicalID: 10, SchemaVersion: 3},
+	}
+	require.Equal(t, tableQueryPublicationInheritedColumns, tableQueryPublicationCopyHistory(published, truncated, currentIdentity, historicalIdentity, 100))
+
+	// An older writer may have retained the logical ID alone through COPY.
+	// Restoring a valid schema does not make that unrelated physical slot part
+	// of the restored column's history.
+	opaque := historicalIdentity
+	opaque.origin = opaque.version
+	require.Equal(t, tableQueryPublicationUnknownColumns, tableQueryPublicationCopyHistory(published, truncated, currentIdentity, opaque, 100))
+
+	replacement := historicalIdentity
+	replacement.origin = replacement.version
+	truncated.LogicalID = truncated.PhysicalID
+	require.Equal(t, tableQueryPublicationDifferentColumns, tableQueryPublicationCopyHistory(published, truncated, currentIdentity, replacement, 100))
 }
 
 func TestTableQueryPublicationRestoreRecordsCloneOrPropagatesFailure(t *testing.T) {
