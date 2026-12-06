@@ -2943,6 +2943,14 @@ func getConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel
 			}
 			return SetConstFixed(v, ws[sel], length, mp)
 		}
+	case types.T_rune1:
+		return constSetFixedFunc[types.Rune1](mp)
+	case types.T_rune2:
+		return constSetFixedFunc[types.Rune2](mp)
+	case types.T_rune3:
+		return constSetFixedFunc[types.Rune3](mp)
+	case types.T_rune4:
+		return constSetFixedFunc[types.Rune4](mp)
 	case types.T_uuid:
 		return func(v, w *Vector, sel int64, length int) error {
 			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
@@ -3560,6 +3568,14 @@ func (v *Vector) String() string {
 		return vecToString[types.Decimal256](v)
 	case types.T_uuid:
 		return vecToString[types.Uuid](v)
+	case types.T_rune1:
+		return vecToString[types.Rune1](v)
+	case types.T_rune2:
+		return vecToString[types.Rune2](v)
+	case types.T_rune3:
+		return vecToString[types.Rune3](v)
+	case types.T_rune4:
+		return vecToString[types.Rune4](v)
 	case types.T_TS:
 		return vecToString[types.TS](v)
 	case types.T_Rowid:
@@ -5465,6 +5481,14 @@ func (v *Vector) GetMinMaxValue() (ok bool, minv, maxv []byte) {
 		minv = types.EncodeFixed(minVal)
 		maxv = types.EncodeFixed(maxVal)
 
+	case types.T_rune1:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune1])
+	case types.T_rune2:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune2])
+	case types.T_rune3:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune3])
+	case types.T_rune4:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune4])
 	case types.T_uuid:
 		col := MustFixedColNoTypeCheck[types.Uuid](v)
 		var minVal, maxVal types.Uuid

@@ -89,6 +89,7 @@ func TestAppendDictionaryNullSupportsEveryTargetStorageClass(t *testing.T) {
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
 		types.T_uuid, types.T_TS, types.T_Rowid, types.T_Blockid,
 		types.T_date, types.T_time, types.T_datetime, types.T_timestamp,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 	} {
 		t.Run(oid.String(), func(t *testing.T) {
 			mp := mpool.MustNewZero()

@@ -1989,6 +1989,11 @@ func encodeDecodedDecimal256(p *types.Packer, v any) error {
 }
 
 func encodeValue(p *types.Packer, vec *vector.Vector, row int) error {
+	if vec.GetType().Oid.IsRune() {
+		// the key of the CHAR(N) / VARCHAR(N) it stands for: its text
+		p.EncodeStringType(types.AppendRawRuneUTF8(nil, vec.GetRawBytesAt(row)))
+		return nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_bool:
 		v := vector.GetFixedAtNoTypeCheck[bool](vec, row)
