@@ -60,6 +60,12 @@ func (builder *QueryBuilder) retainZeroScalarAuthorizationSources(root int32, co
 		}
 		seen[id] = struct{}{}
 		node := builder.qry.Nodes[id]
+		if node.NodeType == plan.Node_SINK_SCAN && node.ExtraOptions == PublishedViewStreamOption {
+			// The protected occurrence already retains its own authorization,
+			// even if this rewrite removes the consumer. Do not manufacture
+			// ordinary privilege carriers for the producer's private inputs.
+			continue
+		}
 		pending = append(pending, node.Children...)
 		for _, step := range node.SourceStep {
 			if step < 0 || int(step) >= len(builder.qry.Steps) {

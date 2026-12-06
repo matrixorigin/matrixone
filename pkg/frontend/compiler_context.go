@@ -134,6 +134,7 @@ func (tcc *TxnCompilerContext) InitExecuteStmtParam(execPlan *plan.Execute) (*pl
 		tcc.tcw.(*TxnComputationWrapper),
 		execPlan,
 		"",
+		false, // EXPLAIN must never rebind private view dependencies.
 	)
 	if err == nil && !tcc.execCtx.ses.IsBackgroundSession() {
 		var authStats statistic.StatsArray
@@ -399,6 +400,12 @@ func (tcc *TxnCompilerContext) getRelation(
 	sub *plan.SubscriptionMeta,
 	snapshot *plan2.Snapshot,
 ) (context.Context, engine.Relation, error) {
+	return tcc.getRelationWithLocalBinding(dbName, tableName, sub, snapshot, nil)
+}
+
+func (tcc *TxnCompilerContext) getRelationWithLocalBinding(
+	dbName, tableName string, sub *plan.SubscriptionMeta, snapshot *plan2.Snapshot, local *bool,
+) (context.Context, engine.Relation, error) {
 	dbName, _, err := tcc.ensureDatabaseIsNotEmpty(dbName, false, snapshot)
 	if err != nil {
 		return nil, nil, err
@@ -477,6 +484,9 @@ func (tcc *TxnCompilerContext) getRelation(
 	}
 	v2.OpenTableDurationHistogram.Observe(time.Since(start).Seconds())
 
+	if local != nil {
+		*local = sub == nil && !db.IsSubscription(tempCtx)
+	}
 	return tempCtx, table, nil
 }
 
@@ -557,6 +567,18 @@ func (tcc *TxnCompilerContext) ResolveSubscriptionTableById(tableId uint64, subM
 }
 
 func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, error) {
+	return tcc.resolveTable(dbName, tableName, snapshot, nil)
+}
+
+// ResolvePublishedViewRelation uses ordinary resolution and reports whether the
+// relation came from a non-subscription database in the effective binder context.
+func (tcc *TxnCompilerContext) ResolvePublishedViewRelation(dbName, tableName string, snapshot *plan2.Snapshot) (*plan2.ObjectRef, *plan2.TableDef, bool, error) {
+	var local bool
+	ref, def, err := tcc.resolveTable(dbName, tableName, snapshot, &local)
+	return ref, def, local, err
+}
+
+func (tcc *TxnCompilerContext) resolveTable(dbName, tableName string, snapshot *plan2.Snapshot, local *bool) (*plan2.ObjectRef, *plan2.TableDef, error) {
 	start := time.Now()
 	defer func() {
 		end := time.Since(start).Seconds()
@@ -591,7 +613,7 @@ func (tcc *TxnCompilerContext) Resolve(dbName string, tableName string, snapshot
 		tableName = realName
 	}
 
-	ctx, table, err := tcc.getRelation(dbName, tableName, sub, snapshot)
+	ctx, table, err := tcc.getRelationWithLocalBinding(dbName, tableName, sub, snapshot, local)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1139,6 +1161,49 @@ func (tcc *TxnCompilerContext) GetQueryResultMeta(uuid string) ([]*plan.ColDef, 
 }
 
 func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan2.Snapshot) (*plan.SubscriptionMeta, error) {
+	return tcc.getSubscriptionMetadata(dbName, snapshot, nil)
+}
+
+func (tcc *TxnCompilerContext) GetSubscriptionShowMetadata(dbName string, snapshot *plan2.Snapshot, withOwners bool) (*plan.SubscriptionMeta, uint64, map[uint32]string, error) {
+	if plan2.IsSnapshotValid(snapshot) {
+		// The legacy lookup uses a shared background transaction for publication
+		// records. It does not prove the mapping in a historical catalog snapshot.
+		sub, err := tcc.GetSubscriptionMeta(dbName, snapshot)
+		return sub, 0, nil, err
+	}
+	var sourceID uint64
+	sub, err := tcc.getSubscriptionMetadata(dbName, snapshot, &sourceID)
+	if err != nil || sub == nil || sub.Tables == pubsub.TableAll || sourceID == 0 || !withOwners {
+		return sub, sourceID, nil, err
+	}
+
+	// Only the names of existing owners of listed source view rows are needed.
+	// The publisher's role catalog stays in the trusted metadata read, never in
+	// the plan that evaluates subscriber expressions.
+	ctx := defines.AttachAccountId(tcc.execCtx.reqCtx, uint32(sub.AccountId))
+	bh := tcc.getOrCreateBackExec(ctx)
+	results, err := executeSQLInBackgroundSession(ctx, bh, plan2.PublishedViewOwnersSQL(sub, sourceID))
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	owners := make(map[uint32]string)
+	for _, rs := range results {
+		for row := uint64(0); row < rs.GetRowCount(); row++ {
+			id, err := rs.GetUint64(ctx, row, 0)
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			name, err := rs.GetString(ctx, row, 1)
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			owners[uint32(id)] = name
+		}
+	}
+	return sub, sourceID, owners, nil
+}
+
+func (tcc *TxnCompilerContext) getSubscriptionMetadata(dbName string, snapshot *plan2.Snapshot, source *uint64) (*plan.SubscriptionMeta, error) {
 	start := time.Now()
 	defer func() {
 		v2.GetSubMetaDurationHistogram.Observe(time.Since(start).Seconds())
@@ -1156,7 +1221,7 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 
 	bh := tcc.getOrCreateBackExec(tempCtx)
 	bh.ClearExecResultSet()
-	return getSubscriptionMeta(tempCtx, dbName, tcc.GetSession(), txn, bh)
+	return getSubscriptionMetaWithSource(tempCtx, dbName, tcc.GetSession(), txn, bh, source)
 }
 
 func (tcc *TxnCompilerContext) CheckSubscriptionValid(subName, accName, pubName string) error {

@@ -1,0 +1,374 @@
+drop account if exists pv_subscriber;
+drop account if exists pv_publisher;
+drop database if exists pv_wild_source;
+create account pv_publisher admin_name 'root' identified by '111';
+create account pv_subscriber admin_name 'root' identified by '111';
+create database pv_source;
+create table pv_source.t(k int, ok int, note varchar(10));
+insert into pv_source.t values (1,1,'a'),(2,0,'b');
+create role pv_owner;
+create user pv_creator identified by '111' default role pv_owner;
+grant connect on account * to pv_owner;
+grant create view on database pv_source to pv_owner;
+grant alter view on database pv_source to pv_owner;
+grant select on table pv_source.t to pv_owner;
+use pv_source;
+set view_security_type = 'DEFINER';
+create view inner_v as select k from t where ok = 1;
+grant select on view pv_source.inner_v to pv_owner;
+use pv_source;
+set view_security_type = 'DEFINER';
+create view v as select k as n from pv_source.inner_v;
+select * from pv_source.v;
+➤ n[4,32,0]  𝄀
+1
+create publication pv_pub database pv_source table pv_source.v account pv_subscriber;
+create database pv_alias from pv_publisher publication pv_pub;
+create role pv_reader;
+create user pv_client identified by '111' default role pv_reader;
+grant connect on account * to pv_reader;
+grant show tables on database pv_alias to pv_reader;
+grant select on view pv_alias.* to pv_reader;
+create database pv_local;
+create table pv_local.outer_rows(k int);
+create table pv_local.scalar_rows(k int);
+insert into pv_local.outer_rows values (1);
+insert into pv_local.scalar_rows values (2);
+grant select on table pv_local.outer_rows to pv_reader;
+grant select on table pv_local.scalar_rows to pv_reader;
+select exists (select 1 from mo_catalog.mo_database where datname = 'pv_local') as has_local_schema;
+➤ has_local_schema[-7,1,0]  𝄀
+1
+show full tables from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+v  ¦  VIEW
+show table status from pv_alias where exists (select 1 from mo_catalog.mo_database where datname = 'pv_local');
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  pv_owner
+select * from pv_alias.v;
+➤ n[4,32,0]  𝄀
+1
+select n from pv_alias.v limit 1;
+➤ n[4,32,0]  𝄀
+1
+select count(*) from pv_alias.v;
+➤ count(*)[-5,64,0]  𝄀
+1
+select x.n + 10 from pv_alias.v as x where x.n = 1;
+➤ x.n + 10[-5,64,0]  𝄀
+11
+select x.n, y.n from pv_alias.v as x join pv_alias.v as y on x.n = y.n;
+➤ n[4,32,0]  ¦  n[4,32,0]  𝄀
+1  ¦  1
+show tables from pv_alias;
+➤ Tables_in_pv_alias[12,-1,0]  𝄀
+v
+show full tables from pv_alias;
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+v  ¦  VIEW
+show table_number from pv_alias;
+➤ Number of tables in pv_alias[-5,64,0]  𝄀
+1
+show create view pv_alias.v;
+internal error: do not have privilege to execute the statement
+show create table pv_alias.v;
+invalid input: cannot show view definition from subscription database pv_alias
+select note from pv_alias.v;
+invalid input: column note does not exist
+select * from pv_alias.t;
+SQL parser error: table "t" does not exist
+select * from pv_alias.inner_v;
+SQL parser error: table "inner_v" does not exist
+update pv_alias.t set ok = 1 where k = 2;
+no such table pv_alias.t
+select x.n from pv_alias.v as x join pv_alias.t as y on x.n = y.k;
+SQL parser error: table "t" does not exist
+use pv_alias;
+prepare pv_read from 'select n from v where n >= ?';
+use mo_catalog;
+set @pv_min = 1;
+execute pv_read using @pv_min;
+➤ n[4,32,0]  𝄀
+1
+explain execute pv_read;
+internal error: do not have privilege to execute the statement
+execute pv_read using @pv_min;
+➤ n[4,32,0]  𝄀
+1
+execute pv_read;
+invalid input: Incorrect arguments to EXECUTE
+select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
+➤ n[4,32,0]  ¦  scalar_value[0,2147483647,0]  𝄀
+1  ¦  null
+show full tables from pv_alias where exists (select 1 from pv_local.scalar_rows);
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+v  ¦  VIEW
+show table status from pv_alias where exists (select 1 from pv_local.scalar_rows);
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  pv_owner
+revoke select on table pv_local.scalar_rows from pv_reader;
+select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
+internal error: do not have privilege: published view source authorization failed
+show full tables from pv_alias where exists (select 1 from pv_local.scalar_rows);
+internal error: do not have privilege to execute the statement
+show table status from pv_alias where exists (select 1 from pv_local.scalar_rows);
+internal error: do not have privilege to execute the statement
+grant select on table pv_local.scalar_rows to pv_reader;
+use pv_source;
+set view_security_type = 'DEFINER';
+alter view inner_v as select k from t where ok = 0;
+execute pv_read using @pv_min;
+internal error: do not have privilege: published view source authorization failed
+grant select on view pv_source.inner_v to pv_owner;
+execute pv_read using @pv_min;
+➤ n[4,32,0]  𝄀
+2
+revoke select on view pv_alias.* from pv_reader;
+execute pv_read using @pv_min;
+internal error: do not have privilege: published view source authorization failed
+select v.n, null + (select o.k from pv_local.scalar_rows s where s.k > o.k limit 0) as scalar_value from pv_local.outer_rows o cross join pv_alias.v v;
+internal error: do not have privilege: published view source authorization failed
+deallocate prepare pv_read;
+alter publication pv_pub database pv_source table v,t;
+grant select on view pv_alias.* to pv_reader;
+select n from pv_alias.v;
+internal error: do not have privilege: published view source authorization failed
+grant select on table pv_alias.* to pv_reader;
+select k from pv_alias.t order by k;
+➤ k[4,32,0]  𝄀
+1  𝄀
+2
+select n from pv_alias.v;
+➤ n[4,32,0]  𝄀
+2
+show full tables from pv_alias;
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+t  ¦  BASE TABLE  𝄀
+v  ¦  VIEW
+use pv_source;
+create view `quoted'view` as select k as n from t;
+create view unlisted_v as select k from t;
+alter publication pv_pub database pv_source table v,t,`quoted'view`;
+alter publication pv_pub database pv_source table pv_local.v;
+invalid input: table "v" in a publication must refer to a current object in database "pv_source"
+alter publication pv_pub database pv_source table v{snapshot = prior};
+invalid input: table "v" in a publication must refer to a current object in database "pv_source"
+show full tables from pv_alias;
+➤ Tables_in_pv_alias[12,-1,0]  ¦  Table_type[12,-1,0]  𝄀
+quoted'view  ¦  VIEW  𝄀
+t  ¦  BASE TABLE  𝄀
+v  ¦  VIEW
+show table_number from pv_alias;
+➤ Number of tables in pv_alias[-5,64,0]  𝄀
+3
+show table status from pv_alias where name = 'quoted\'view';
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+quoted'view  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:30  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  2  ¦  accountadmin
+alter publication pv_pub database pv_source table v;
+select k from pv_alias.t;
+SQL parser error: table "t" does not exist
+select n from pv_alias.v;
+➤ n[4,32,0]  𝄀
+2
+use pv_source;
+create table __mo_tmp_customer(k int);
+insert into __mo_tmp_customer values (7);
+create view customer_v as select k from __mo_tmp_customer;
+create table domains(e enum('z','a'), s set('z','a'));
+insert into domains values ('a','a'),('z','z');
+create view domain_v as select e,s from domains;
+select e,s from domain_v order by e;
+➤ e[12,-1,0]  ¦  s[12,-1,0]  𝄀
+z  ¦  z  𝄀
+a  ¦  a
+select e,s from domain_v order by s;
+➤ e[12,-1,0]  ¦  s[12,-1,0]  𝄀
+z  ¦  z  𝄀
+a  ¦  a
+create table enum_input(id int, e enum('z','','a') collate utf8mb4_bin);
+insert into enum_input values (1,'a'),(2,''),(3,'z');
+create view derived_enum_v as select d.id, d.e as member from (select id,e from enum_input) as d;
+select * from derived_enum_v order by id;
+➤ id[4,32,0]  ¦  member[12,-1,0]  𝄀
+1  ¦  a  𝄀
+2  ¦    𝄀
+3  ¦  z
+alter publication pv_pub database pv_source table customer_v,__mo_tmp_customer,domain_v,derived_enum_v;
+select k from pv_alias.customer_v;
+➤ k[4,32,0]  𝄀
+7
+select e,s from pv_alias.domain_v order by e;
+➤ e[12,-1,0]  ¦  s[12,-1,0]  𝄀
+z  ¦  z  𝄀
+a  ¦  a
+select e,s from pv_alias.domain_v order by s;
+➤ e[12,-1,0]  ¦  s[12,-1,0]  𝄀
+z  ¦  z  𝄀
+a  ¦  a
+prepare pv_domains from 'select e,s from pv_alias.domain_v order by e';
+execute pv_domains;
+➤ e[12,-1,0]  ¦  s[12,-1,0]  𝄀
+z  ¦  z  𝄀
+a  ¦  a
+deallocate prepare pv_domains;
+select * from pv_alias.derived_enum_v order by id;
+➤ id[4,32,0]  ¦  member[12,-1,0]  𝄀
+1  ¦  a  𝄀
+2  ¦    𝄀
+3  ¦  z
+use pv_source;
+create table bag_input(k int, ok int);
+insert into bag_input values (3,1),(3,1),(4,0);
+create view bag_v as select k from bag_input where ok = 1;
+create view bag_all_v as select all k from bag_input where ok = 1;
+create view unicode_v as select k as `İ` from bag_input where ok = 0;
+select * from unicode_v;
+➤ İ[4,32,0]  𝄀
+4
+create view numeric_v as select 1 + (select k from bag_input where ok = 0) as n;
+select n from numeric_v;
+➤ n[-5,64,0]  𝄀
+5
+alter publication pv_pub database pv_source table bag_v,bag_all_v,unicode_v,numeric_v;
+select k from pv_alias.bag_v;
+➤ k[4,32,0]  𝄀
+3  𝄀
+3
+select k from pv_alias.bag_all_v;
+➤ k[4,32,0]  𝄀
+3  𝄀
+3
+select * from pv_alias.unicode_v;
+➤ İ[4,32,0]  𝄀
+4
+select n from pv_alias.numeric_v;
+➤ n[-5,64,0]  𝄀
+5
+prepare pv_numeric from 'select n from pv_alias.numeric_v';
+execute pv_numeric;
+➤ n[-5,64,0]  𝄀
+5
+execute pv_numeric;
+➤ n[-5,64,0]  𝄀
+5
+deallocate prepare pv_numeric;
+select k from pv_alias.bag_input;
+SQL parser error: table "bag_input" does not exist
+use pv_source;
+create view comparison_v as select k from t where k >= 1 and k <= 2 and ok = 1;
+create view range_v as select k from t where k between 1 and 2 and (ok = 1) is true;
+select k from comparison_v;
+➤ k[4,32,0]  𝄀
+1
+select k from range_v;
+➤ k[4,32,0]  𝄀
+1
+create external table pv_csv(id int, name varchar(50), v int) infile{"filepath"='$resources/load_data/glob/one/solo_0.csv'} fields terminated by ',' lines terminated by '\n' ignore 1 lines;
+create view csv_v as select id from pv_csv;
+create publication pv_csv_pub database pv_source table csv_v,pv_csv account sys;
+alter publication pv_pub database pv_source table comparison_v,range_v;
+select k from pv_alias.comparison_v;
+➤ k[4,32,0]  𝄀
+1
+select k from pv_alias.range_v;
+➤ k[4,32,0]  𝄀
+1
+select k from pv_alias.t;
+SQL parser error: table "t" does not exist
+create database pv_csv_alias from pv_publisher publication pv_csv_pub;
+select id from pv_csv_alias.pv_csv order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+select id from pv_csv_alias.csv_v order by id;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+alter publication pv_csv_pub database pv_source table csv_v;
+alter publication pv_pub database pv_source table comparison_v,v;
+drop role pv_owner;
+select id from pv_csv_alias.csv_v order by id;
+internal error: do not have privilege: published view source authorization failed
+drop database pv_csv_alias;
+show table status from pv_alias where name in ('v','comparison_v');
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+comparison_v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:30  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  2  ¦  accountadmin  𝄀
+v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  null
+show table status from pv_alias where Role_name is null;
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:29  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  3  ¦  null
+show table status from pv_alias where Role_name = 'accountadmin' and Comment = 'VIEW';
+➤ Name[12,-1,0]  ¦  Engine[12,-1,0]  ¦  Row_format[12,-1,0]  ¦  Rows[-5,64,0]  ¦  Avg_row_length[-5,64,0]  ¦  Data_length[-5,64,0]  ¦  Max_data_length[-5,64,0]  ¦  Index_length[-5,64,0]  ¦  Data_free[12,-1,0]  ¦  Auto_increment[-5,64,0]  ¦  Create_time[93,64,0]  ¦  Update_time[12,-1,0]  ¦  Check_time[12,-1,0]  ¦  Collation[12,-1,0]  ¦  Checksum[12,-1,0]  ¦  Create_options[1,0,0]  ¦  Comment[12,-1,0]  ¦  Role_id[4,32,0]  ¦  Role_name[12,-1,0]  𝄀
+comparison_v  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  2026-12-02 22:55:30  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  VIEW  ¦  2  ¦  accountadmin
+select n from pv_alias.v;
+internal error: do not have privilege: published view source authorization failed
+select k from pv_alias.comparison_v;
+➤ k[4,32,0]  𝄀
+1
+use pv_source;
+create view `spaced view` as select k from t where ok = 1;
+create view `owner's view` as select k from t where ok = 1;
+create table removable(k int);
+alter publication pv_pub database pv_source table `spaced view`,`owner's view`,removable;
+create publication pv_drop database pv_source table `spaced view`,removable account pv_subscriber;
+create publication pv_neighbor database pv_source table comparison_v account pv_subscriber;
+drop table removable;
+select pub_name, table_list from mo_catalog.mo_pubs where account_name = 'pv_publisher' and pub_name in ('pv_drop','pv_neighbor') order by pub_name;
+➤ pub_name[12,-1,0]  ¦  table_list[12,0,0]  𝄀
+pv_drop  ¦  spaced view  𝄀
+pv_neighbor  ¦  comparison_v
+select pub_name, pub_tables from mo_catalog.mo_subs where pub_account_name = 'pv_publisher' and pub_name in ('pv_drop','pv_neighbor') order by pub_name;
+➤ pub_name[12,-1,0]  ¦  pub_tables[12,0,0]  𝄀
+pv_drop  ¦  spaced view  𝄀
+pv_neighbor  ¦  comparison_v
+show tables from pv_alias;
+➤ Tables_in_pv_alias[12,-1,0]  𝄀
+owner's view  𝄀
+spaced view
+select k from pv_alias.`spaced view`;
+➤ k[4,32,0]  𝄀
+1
+create database pv_branch_origin;
+create table pv_branch_origin.input_rows(k int);
+insert into pv_branch_origin.input_rows values (13);
+data branch create database pv_branch from pv_branch_origin;
+use pv_branch;
+create view branch_v as select k from input_rows;
+create publication pv_branch_pub database pv_branch table branch_v,input_rows account pv_subscriber;
+create database pv_branch_alias from pv_publisher publication pv_branch_pub;
+grant select on view pv_branch_alias.* to pv_reader;
+grant select on table pv_branch_alias.* to pv_reader;
+select k from pv_branch_alias.branch_v;
+➤ k[4,32,0]  𝄀
+13
+alter publication pv_branch_pub database pv_branch table branch_v;
+select k from pv_branch_alias.branch_v;
+SQL parser error: table "input_rows" does not exist
+drop database pv_branch_alias;
+drop database pv_alias;
+drop publication pv_pub;
+drop publication pv_csv_pub;
+drop publication pv_drop;
+drop publication pv_neighbor;
+drop publication pv_branch_pub;
+drop database pv_branch;
+drop database pv_branch_origin;
+create database pv_wild_source;
+create table pv_wild_source.`*`(k int);
+create database pv_wild_source;
+create table pv_wild_source.listed(k int);
+create publication pv_wild database pv_wild_source table `*` account pv_subscriber;
+select table_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'pv_wild';
+➤ table_list[12,0,0]  𝄀
+*
+alter publication pv_wild database pv_wild_source table listed;
+create table pv_wild_source.`*`(k int);
+alter publication pv_wild database pv_wild_source table `*`;
+invalid input: table name '*' cannot be represented in an explicit publication table list
+select table_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'pv_wild';
+➤ table_list[12,0,0]  𝄀
+listed
+drop publication pv_wild;
+drop database pv_wild_source;
+drop account pv_subscriber;
+drop account pv_publisher;

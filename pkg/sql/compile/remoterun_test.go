@@ -146,7 +146,7 @@ func Test_EncodeProcessInfo(t *testing.T) {
 	data, err := encodeProcessInfo(proc, "", map[string]uint32{
 		"cn-a:6001": 2,
 		"cn-b:6001": 1,
-	}, remoteExecutionID)
+	}, remoteExecutionID, nil)
 	require.Nil(t, err)
 	restored := new(pipeline.ProcessInfo)
 	require.NoError(t, restored.Unmarshal(data))
@@ -2930,7 +2930,7 @@ func Test_prepareRemoteRunSendingData(t *testing.T) {
 		Proc:   proc,
 		RootOp: connector.NewArgument(),
 	}
-	_, withoutOut, _, _, err := prepareRemoteRunSendingData("", s1, proc, nil, uuid.Nil)
+	_, withoutOut, _, _, err := prepareRemoteRunSendingData("", s1, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.False(t, withoutOut)
 	require.NotNil(t, s1.RootOp)
@@ -2944,7 +2944,7 @@ func Test_prepareRemoteRunSendingData(t *testing.T) {
 	}
 	s2.RootOp.AppendChild(value_scan.NewArgument())
 	originChild := s2.RootOp.GetOperatorBase().GetChildren(0)
-	_, withoutOut, _, _, err = prepareRemoteRunSendingData("", s2, proc, nil, uuid.Nil)
+	_, withoutOut, _, _, err = prepareRemoteRunSendingData("", s2, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.False(t, withoutOut)
 	require.Equal(t, 1, s2.RootOp.GetOperatorBase().NumChildren())
@@ -2957,7 +2957,7 @@ func Test_prepareRemoteRunSendingData(t *testing.T) {
 		RootOp: value_scan.NewArgument(),
 	}
 	s3.RootOp.AppendChild(value_scan.NewArgument())
-	_, withoutOut, _, _, err = prepareRemoteRunSendingData("", s3, proc, nil, uuid.Nil)
+	_, withoutOut, _, _, err = prepareRemoteRunSendingData("", s3, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.True(t, withoutOut)
 }
@@ -3009,7 +3009,7 @@ func TestPrepareRemoteRunSendingDataPreservesBlockFilters(t *testing.T) {
 		},
 	}
 
-	scopeData, _, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil)
+	scopeData, _, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.True(t, plan.HasFoldExprForList(s.DataSource.BlockFilterList))
 	require.Nil(t, compiledFilter.GetF().Args[1].GetFold().Data)
@@ -3091,7 +3091,7 @@ func TestPrepareRemoteRunSendingDataPreservesBlockFilters(t *testing.T) {
 			},
 		}},
 	}
-	nestedData, _, _, _, err := prepareRemoteRunSendingData("", nested, proc, nil, uuid.Nil)
+	nestedData, _, _, _, err := prepareRemoteRunSendingData("", nested, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	nestedRestored, err := decodeScope(nestedData, proc, true, nil)
 	require.NoError(t, err)
@@ -3145,7 +3145,7 @@ func TestPrepareRemoteRunSendingDataPreservesEmptyScalarBlockFilter(t *testing.T
 	require.False(t, fold.IsConst)
 	require.Nil(t, fold.Data)
 
-	scopeData, _, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil)
+	scopeData, _, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	restored, err := decodeScope(scopeData, proc, true, nil)
 	require.NoError(t, err)
@@ -3216,7 +3216,7 @@ func TestPrepareRemoteRunSendingDataFoldsBlockFilterVariables(t *testing.T) {
 			BlockFilterList: []*planpb.Expr{compiledFilter},
 		},
 	}
-	scopeData, _, _, folded, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil)
+	scopeData, _, _, folded, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.True(t, folded)
 	require.True(t, containsVarExpr(originalFilter))
@@ -3274,7 +3274,7 @@ func TestPrepareRemoteRunSendingDataKeepsConnectorChildTableFunctionParams(t *te
 		RootOp: conn,
 	}
 
-	scopeData, withoutOut, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil)
+	scopeData, withoutOut, _, _, err := prepareRemoteRunSendingData("", s, proc, nil, uuid.Nil, nil)
 	require.NoError(t, err)
 	require.False(t, withoutOut)
 
