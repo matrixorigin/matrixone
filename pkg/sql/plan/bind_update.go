@@ -5150,7 +5150,8 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 		newType.Id == oldType.Id && newType.Enumvalues == oldType.Enumvalues
 	sameGeometry := isGeometryPlanType(&newType) && isGeometryPlanType(&oldType) &&
 		makeTypeByPlan2Type(newType).Eq(makeTypeByPlan2Type(oldType))
-	if sameLabels || sameGeometry {
+	sameYear := newType.Id == int32(types.T_year) && oldType.Id == newType.Id
+	if sameLabels || sameGeometry || sameYear {
 		// Both arms are already normalized to the destination storage
 		// type. Select the exact value without ordinary SQL IF coercion.
 		newType.NotNullable = newType.NotNullable && oldType.NotNullable
@@ -5162,16 +5163,7 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 			}},
 		}, nil
 	}
-	guarded, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", args)
-	if err != nil {
-		return nil, err
-	}
-	if newType.Id == int32(types.T_year) && oldType.Id == newType.Id {
-		// SQL IF widens YEAR arms to BIGINT. Restore the storage type before
-		// the changed-row predicate and the writer consume the projection.
-		return forceCastExpr(builder.GetContext(), guarded, newType)
-	}
-	return guarded, nil
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", args)
 }
 
 func (builder *QueryBuilder) appendSelectedTargetNotNullAssertions(

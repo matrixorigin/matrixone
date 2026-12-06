@@ -980,13 +980,13 @@ SELECT a,n,g FROM multi_update_generated_partition_guard ORDER BY g;
 2  ¦  20  ¦  5
 DROP TABLE multi_update_generated_partition_guard;
 
-CREATE TABLE join_storage_source (id INT PRIMARY KEY);
+CREATE TABLE join_storage_source (id INT PRIMARY KEY, d DATE);
 CREATE TABLE join_storage_enum (id INT PRIMARY KEY, v ENUM('a','b','c') NOT NULL);
-CREATE TABLE join_storage_year (id INT PRIMARY KEY, v YEAR, touched TIMESTAMP DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP);
+CREATE TABLE join_storage_year (id INT PRIMARY KEY, v YEAR, d DATE, touched TIMESTAMP DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP);
 CREATE TABLE join_storage_geometry (id INT PRIMARY KEY, v GEOMETRY);
-INSERT INTO join_storage_source VALUES (1);
+INSERT INTO join_storage_source VALUES (1,'0069-01-01');
 INSERT INTO join_storage_enum VALUES (1,'b');
-INSERT INTO join_storage_year (id,v) VALUES (1,'2020'),(2,NULL);
+INSERT INTO join_storage_year (id,v,d) VALUES (1,'2020','0069-01-01'),(2,NULL,NULL);
 INSERT INTO join_storage_geometry VALUES (1,ST_GeomFromText('POINT(3 4)'));
 UPDATE join_storage_enum t JOIN join_storage_source s ON t.id=s.id SET t.v='a';
 SELECT ROW_COUNT();
@@ -1045,6 +1045,24 @@ SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
 ➤ id[4,32,0]  ¦  year_value[-5,64,0]  𝄀
 1  ¦  2026  𝄀
 2  ¦  null
+UPDATE join_storage_year SET v=CAST(d AS YEAR) WHERE id=1;
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+➤ id[4,32,0]  ¦  year_value[-5,64,0]  𝄀
+1  ¦  69  𝄀
+2  ¦  null
+UPDATE join_storage_year SET v='2026' WHERE id=1;
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v=CAST(s.d AS YEAR);
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+1
+SELECT id,v+0 AS year_value FROM join_storage_year ORDER BY id;
+➤ id[4,32,0]  ¦  year_value[-5,64,0]  𝄀
+1  ¦  69  𝄀
+2  ¦  null
+UPDATE join_storage_year t JOIN join_storage_source s ON t.id=s.id SET t.v=CAST(s.d AS YEAR);
+SELECT ROW_COUNT();
+➤ ROW_COUNT()[-5,64,0]  𝄀
+0
 UPDATE join_storage_geometry t JOIN join_storage_source s ON t.id=s.id SET t.v=ST_GeomFromText('POINT(1 2)');
 SELECT id,ST_AsText(v) AS wkt FROM join_storage_geometry;
 ➤ id[4,32,0]  ¦  wkt[12,65535,0]  𝄀

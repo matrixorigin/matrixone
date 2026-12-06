@@ -60,9 +60,9 @@ func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
 	input.Vecs[1] = vector.NewVec(types.T_year.ToType(), proc.Mp())
 	input.Vecs[2] = vector.NewVec(types.T_year.ToType(), proc.Mp())
 	require.NoError(t, vector.AppendFixedList(input.Vecs[0], []bool{true, false, true, false}, nil, proc.Mp()))
-	require.NoError(t, vector.AppendFixedList(input.Vecs[1], []types.MoYear{2026, 2026, 0, 2026},
+	require.NoError(t, vector.AppendFixedList(input.Vecs[1], []types.MoYear{69, 2026, 0, 2026},
 		[]bool{false, false, true, false}, proc.Mp()))
-	require.NoError(t, vector.AppendFixedList(input.Vecs[2], []types.MoYear{2020, 2021, 2022, 0}, nil, proc.Mp()))
+	require.NoError(t, vector.AppendFixedList(input.Vecs[2], []types.MoYear{2020, 70, 2022, 0}, nil, proc.Mp()))
 	input.SetRowCount(4)
 
 	executor, err := colexec.NewExpressionExecutor(proc, guarded)
@@ -71,7 +71,7 @@ func TestGuardTargetLocalExprPreservesYear(t *testing.T) {
 	result, err := executor.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
 	require.Equal(t, types.T_year, result.GetType().Oid)
-	require.Equal(t, []types.MoYear{2026, 2021, 0, 0}, vector.MustFixedColWithTypeCheck[types.MoYear](result))
+	require.Equal(t, []types.MoYear{69, 70, 0, 0}, vector.MustFixedColWithTypeCheck[types.MoYear](result))
 	require.True(t, result.GetNulls().Contains(2))
 	require.Equal(t, 1, result.GetNulls().Count())
 }
