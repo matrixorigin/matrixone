@@ -147,7 +147,7 @@ func TestAlterCopyInitSQL(t *testing.T) {
 	// would CollectChanges from ts=0 and replay every copied row into cdc_tail on top of the
 	// complete base -- a full-table tail replay that duplicates postings/cache/storage (#28837).
 	require.True(t, startFromNow, "false would arm the tail from ts=0 -> full-table replay of copied rows")
-	require.Equal(t, "ALTER TABLE `db`.`src` ALTER REINDEX `idx` FULLTEXT2 FORCE_SYNC", initSQL)
+	require.Equal(t, "ALTER TABLE `db`.`src` ALTER REINDEX `idx` FULLTEXT2 FORCE_SYNC", renderedInitSQL(t, initSQL))
 
 	// Contrast: RestoreInitSQL is the clone-optimized no-op (the base is cloned there).
 	_, restoreSQL, err := (Hooks{}).RestoreInitSQL(ctx, indexDefs(""))
@@ -164,7 +164,7 @@ func TestAlterCopyInitSQL(t *testing.T) {
 	}
 	_, btSQL, err := (Hooks{}).AlterCopyInitSQL(btctx, btdefs)
 	require.NoError(t, err)
-	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` FULLTEXT2 FORCE_SYNC", btSQL)
+	require.Equal(t, "ALTER TABLE `d``b`.`s``rc` ALTER REINDEX `id``x` FULLTEXT2 FORCE_SYNC", renderedInitSQL(t, btSQL))
 
 	// Fail closed when no index def is available.
 	_, _, err = (Hooks{}).AlterCopyInitSQL(ctx, map[string]*plan.IndexDef{})
@@ -490,4 +490,11 @@ func TestBuildFromSourceCarriesThreadsBuild(t *testing.T) {
 
 func (s *stubCtx) RunIndexMaintenanceSQL(sql, _ string, _ string) error {
 	return s.RunSql(sql)
+}
+
+func renderedInitSQL(t *testing.T, payload string) string {
+	stmts, err := compileplugin.RenderInitSQL(payload)
+	require.NoError(t, err)
+	require.Len(t, stmts, 1)
+	return stmts[0]
 }

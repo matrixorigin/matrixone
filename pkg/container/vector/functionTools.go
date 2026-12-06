@@ -779,6 +779,42 @@ func (fr *FunctionResult[T]) AppendBytes(val []byte, isnull bool) error {
 	return nil
 }
 
+// TryAppendInlineBytes materializes ordinary text expression values, not the
+// source column's provenance. It never publishes an external area offset.
+// If any row needs scalar handling, leave the destination untouched.
+func (fr *FunctionResult[T]) TryAppendInlineBytes(src *Vector, n, maxBytes int) (bool, error) {
+	dst := fr.vec
+	if !fr.isVarlena || n < 2 || maxBytes < 0 || !src.typ.Eq(dst.typ) ||
+		(dst.typ.Oid != types.T_char && dst.typ.Oid != types.T_varchar && dst.typ.Oid != types.T_text) ||
+		types.IsUnicodeCollation(dst.typ.Charset) ||
+		src.IsConst() || src.length != n || len(src.area) != 0 ||
+		dst.length != 0 || dst.IsConst() || dst.IsReadOnly() || dst == src || dst.dataAliases(src) {
+		return false, nil
+	}
+	values := MustFixedColNoTypeCheck[types.Varlena](src)
+	limit := min(maxBytes, types.VarlenaInlineSize)
+	for i := range values {
+		if int(values[i][0]) > limit {
+			return false, nil
+		}
+	}
+	if err := extendWithBitmaps(dst, n, fr.mp, src.nsp.Any()); err != nil {
+		return true, err
+	}
+	out := toSliceOfLengthNoTypeCheck[types.Varlena](dst, n)
+	copy(out, values)
+	src.nsp.Foreach(func(row uint64) bool {
+		if row >= uint64(n) {
+			return false
+		}
+		out[row] = types.Varlena{}
+		dst.nsp.Add(row)
+		return true
+	})
+	dst.setLengthAfterExtend(n)
+	return true, nil
+}
+
 // AppendMultiBytes appends cnt logical rows backed by one materialized varlena
 // payload. Non-inline descriptors intentionally share the same area range.
 func (fr *FunctionResult[T]) AppendMultiBytes(val []byte, isnull bool, cnt int) error {

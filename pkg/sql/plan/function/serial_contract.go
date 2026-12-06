@@ -32,6 +32,9 @@ import (
 // The bool is false only when the production encoder does not support typ.
 // Callers must retain their representation-independent fallback in that case.
 func SerialEncodedTypeSizeBound(typ types.Type) (uint64, bool) {
+	// a RuneX component is packed as the text of the CHAR / VARCHAR it
+	// stands for (EncodeRawRune)
+	typ = typ.DeclaredType()
 	if fixed, ok := serialFixedEncodedTypeSizeBound(typ.Oid); ok {
 		return fixed, true
 	}
@@ -165,6 +168,12 @@ func SerialEncodedValueSizeBound(
 	}
 	if fixed, ok := serialFixedEncodedTypeSizeBound(v.GetType().Oid); ok {
 		return fixed, nil
+	}
+	if typ := v.GetType(); typ.Oid.IsRune() {
+		// at most the declared width in UTF-8, which has no zero byte
+		if bound, ok := SerialEncodedTypeSizeBound(*typ); ok {
+			return bound, nil
+		}
 	}
 	switch v.GetType().Oid {
 	case types.T_json, types.T_char, types.T_varchar,

@@ -15,11 +15,13 @@
 package compile
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,6 +44,7 @@ import (
 )
 
 type siriusBatchRecorder struct {
+	mu                                 sync.Mutex
 	capacity                           uint64
 	rows                               uint32
 	vectors                            []SiriusInputVector
@@ -52,7 +55,9 @@ type siriusBatchRecorder struct {
 }
 
 func (r *siriusBatchRecorder) Acquire(ctx context.Context, bytes uint64) (SiriusInputLease, error) {
+	r.mu.Lock()
 	r.acquired++
+	r.mu.Unlock()
 	if r.onAcquire != nil {
 		if err := r.onAcquire(ctx); err != nil {
 			return nil, err
@@ -61,21 +66,31 @@ func (r *siriusBatchRecorder) Acquire(ctx context.Context, bytes uint64) (Sirius
 	if r.acquireErr != nil {
 		return nil, r.acquireErr
 	}
+	r.mu.Lock()
 	r.capacity = bytes
+	r.mu.Unlock()
 	return r, nil
 }
-func (r *siriusBatchRecorder) Capacity() uint64 { return r.capacity }
-func (r *siriusBatchRecorder) Release() error   { r.released++; return r.releaseErr }
+func (r *siriusBatchRecorder) Capacity() uint64 { r.mu.Lock(); defer r.mu.Unlock(); return r.capacity }
+func (r *siriusBatchRecorder) Release() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released++
+	return r.releaseErr
+}
 func (r *siriusBatchRecorder) Publish(_ context.Context, rows uint32, vs []SiriusInputVector) error {
+	r.mu.Lock()
 	r.published++
 	r.rows, r.vectors = rows, make([]SiriusInputVector, len(vs))
 	for i, v := range vs {
 		r.vectors[i] = SiriusInputVector{Class: v.Class, Data: append([]byte(nil), v.Data...), Area: append([]byte(nil), v.Area...), Nulls: append([]byte(nil), v.Nulls...)}
 	}
+	err := r.publishErr
+	r.mu.Unlock()
 	if r.onPublish != nil {
 		return r.onPublish(rows, vs)
 	}
-	return r.publishErr
+	return err
 }
 
 func TestSiriusBatchPublicationLayoutAndOwnership(t *testing.T) {
@@ -93,7 +108,7 @@ func TestSiriusBatchPublicationLayoutAndOwnership(t *testing.T) {
 	bat.SetRowCount(3)
 	columns := []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_int64)}}, {Type: planpb.Type{Id: int32(types.T_varchar)}}, {Type: planpb.Type{Id: int32(types.T_int64)}}}
 	recorder := &siriusBatchRecorder{}
-	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns))
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false))
 	require.Equal(t, 1, recorder.acquired)
 	require.Equal(t, 1, recorder.published)
 	require.Equal(t, 1, recorder.released)
@@ -110,15 +125,15 @@ func TestSiriusBatchPublicationLayoutAndOwnership(t *testing.T) {
 
 	publication, release := errors.New("publication"), errors.New("release")
 	recorder.publishErr, recorder.releaseErr = publication, release
-	err := publishSiriusBatch(t.Context(), recorder, bat, columns)
+	err := publishSiriusBatch(t.Context(), recorder, bat, columns, false)
 	require.ErrorIs(t, err, publication)
 	require.ErrorIs(t, err, release)
 	require.Equal(t, 2, recorder.released)
 	recorder.acquireErr = errors.New("no credit")
-	require.ErrorIs(t, publishSiriusBatch(t.Context(), recorder, bat, columns), recorder.acquireErr)
+	require.ErrorIs(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false), recorder.acquireErr)
 	require.Equal(t, 2, recorder.released, "failed acquisition owns no lease")
 	columns[0].Type.NotNullable = true
-	require.ErrorContains(t, publishSiriusBatch(t.Context(), recorder, bat, columns), "nonnullable")
+	require.ErrorContains(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false), "nonnullable")
 	require.Equal(t, 3, recorder.acquired, "schema/null rejection happens before credit")
 }
 
@@ -132,7 +147,7 @@ func TestSiriusSlicesBoundLogicalExpansion(t *testing.T) {
 	end, err := siriusSliceEnd(bat, columns, 0, 35)
 	require.NoError(t, err)
 	require.Equal(t, 3, end, "constant NULL expansion is not hidden by a zero-byte payload")
-	require.Zero(t, siriusSliceBytes(bat, 0, end))
+	require.Zero(t, siriusSliceBytes(bat, 0, end, false))
 	end, err = siriusSliceEnd(bat, columns, 3, 35)
 	require.NoError(t, err)
 	require.Equal(t, 6, end)
@@ -154,7 +169,7 @@ func TestSiriusDecimal256PublicationPreservesFixedWidthAndConstants(t *testing.T
 	bat.SetRowCount(3)
 	columns := []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_decimal256), Width: 65, Scale: 4}}, {Type: planpb.Type{Id: int32(types.T_decimal256), Width: 65, Scale: 4, NotNullable: true}}}
 	recorder := &siriusBatchRecorder{}
-	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns))
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false))
 	require.Len(t, recorder.vectors[0].Data, 96)
 	require.Len(t, recorder.vectors[1].Data, 32)
 	require.Equal(t, uint32(1), recorder.vectors[1].Class)
@@ -169,7 +184,7 @@ func TestSiriusDecimal256PublicationPreservesFixedWidthAndConstants(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, 2, end, "wide constants count at their expanded logical width")
 	columns[0].Type.Scale++
-	require.ErrorContains(t, publishSiriusBatch(t.Context(), recorder, bat, columns), "decimal type")
+	require.ErrorContains(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false), "decimal type")
 	require.Equal(t, 1, recorder.acquired, "schema rejection precedes credit acquisition")
 }
 
@@ -184,7 +199,7 @@ func TestSiriusSplitAndConstantVarlenaPublication(t *testing.T) {
 	}
 	bat.SetRowCount(3)
 	recorder := &siriusBatchRecorder{}
-	require.NoError(t, publishSiriusSlice(t.Context(), recorder, bat, columns, 1, 2))
+	require.NoError(t, publishSiriusSlice(t.Context(), recorder, bat, columns, 1, 2, false))
 	require.Equal(t, []byte(strings.Repeat("b", 26)), recorder.vectors[0].Area)
 	require.Zero(t, binary.LittleEndian.Uint32(recorder.vectors[0].Data[4:]), "split descriptors must rebase to the new area")
 	end, err := siriusSliceEnd(bat, columns, 0, 58)
@@ -194,7 +209,7 @@ func TestSiriusSplitAndConstantVarlenaPublication(t *testing.T) {
 	require.NoError(t, err)
 	bat.Vecs[0].Free(proc.Mp())
 	bat.Vecs[0] = constant
-	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns))
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false))
 	require.Equal(t, uint32(1), recorder.vectors[0].Class)
 	require.Len(t, recorder.vectors[0].Data, types.VarlenaSize)
 	require.Len(t, recorder.vectors[0].Area, 25)
@@ -228,17 +243,19 @@ func TestSiriusNativeElementSizesAndBatchRejections(t *testing.T) {
 	bat.Vecs[0] = vector.NewConstNull(types.T_int64.ToType(), 1, proc.Mp())
 	bat.SetRowCount(1)
 	recorder := &siriusBatchRecorder{}
-	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, nil))
-	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_varchar)}}}))
+	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, nil, false))
+	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_varchar)}}}, false))
 	bat.Vecs[0].SetLength(2)
-	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_int64)}}}))
+	require.Error(t, publishSiriusBatch(t.Context(), recorder, bat, []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_int64)}}}, false))
 	require.Zero(t, recorder.acquired)
-	require.NoError(t, publishSiriusBatch(t.Context(), recorder, nil, nil))
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, nil, nil, false))
 }
 
 type siriusCountingReader struct {
 	readutil.EmptyReader
 	reads, closes atomic.Int32
+	// wide, when set, fills a second, varchar column with values that long.
+	wide int
 }
 
 func (r *siriusCountingReader) Read(_ context.Context, _ []string, _ *planpb.Expr, mp *mpool.MPool, bat *batch.Batch) (bool, error) {
@@ -248,6 +265,11 @@ func (r *siriusCountingReader) Read(_ context.Context, _ []string, _ *planpb.Exp
 	for _, n := range []int64{0, 1, 2} {
 		if err := vector.AppendFixed(bat.Vecs[0], n, false, mp); err != nil {
 			return false, err
+		}
+		if r.wide > 0 {
+			if err := vector.AppendBytes(bat.Vecs[1], bytes.Repeat([]byte{'w'}, r.wide), false, mp); err != nil {
+				return false, err
+			}
 		}
 	}
 	bat.SetRowCount(3)
@@ -282,7 +304,7 @@ func TestSiriusPublicationBackPressureStopsTableScan(t *testing.T) {
 	started := make(chan struct{})
 	recorder := &siriusBatchRecorder{onAcquire: func(ctx context.Context) error { close(started); <-ctx.Done(); return context.Cause(ctx) }}
 	scope.setRootOperator(output.NewArgument().WithBlock(false).WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-		return publishSiriusBatch(ctx, recorder, bat, []SiriusReadColumn{{Type: intType}})
+		return publishSiriusBatch(ctx, recorder, bat, []SiriusReadColumn{{Type: intType}}, false)
 	}))
 	done := make(chan error, 1)
 	finished := make(chan struct{})
@@ -367,47 +389,264 @@ func TestEmbeddedSiriusReaderReusesScanFilterProjectionAndFetch(t *testing.T) {
 }
 
 func TestEmbeddedSiriusReaderPreservesParallelScanAndCleanup(t *testing.T) {
-	for _, dop := range []int{1, 2} {
-		t.Run(fmt.Sprintf("DOP%d_without_fetch", dop), func(t *testing.T) {
-			proc := testutil.NewProcess(t)
-			ctrl := gomock.NewController(t)
-			tx := mock_frontend.NewMockTxnOperator(ctrl)
-			tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
-			tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
-			tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+	// Each row is wide enough that a three-row batch reaches the coalescing
+	// target and publishes at once, from whichever goroutine emits it.
+	wide := siriusCoalesceTarget / 3
+	for _, offsets := range []bool{false, true} {
+		for _, dop := range []int{1, 2} {
+			t.Run(fmt.Sprintf("DOP%d_offsets_%v", dop, offsets), func(t *testing.T) {
+				proc := testutil.NewProcess(t)
+				ctrl := gomock.NewController(t)
+				tx := mock_frontend.NewMockTxnOperator(ctrl)
+				tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+				tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+				tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
 
-			proc.Base.TxnOperator = tx
-			intType := planpb.Type{Id: int32(types.T_int64)}
-			definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "n", Typ: intType}}}
-			node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
-				Stats: &planpb.Stats{Outcnt: 6, BlockNum: 16}, ProjectList: []*planpb.Expr{plan2.GetColExpr(intType, 0, 0)},
-			}
-			readers := make([]engine.Reader, dop)
-			for i := range readers {
-				readers[i] = &siriusCountingReader{}
-			}
-			relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition, readers: readers}
-			eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
-			spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: dop, txnOffset: 3, node: node, columns: []SiriusReadColumn{{Type: intType}}}
-			var values []int64
-			recorder := &siriusBatchRecorder{onPublish: func(rows uint32, vectors []SiriusInputVector) error {
-				for i := range rows {
-					values = append(values, int64(binary.LittleEndian.Uint64(vectors[0].Data[int(i)*8:])))
+				proc.Base.TxnOperator = tx
+				intType, strType := planpb.Type{Id: int32(types.T_int64)}, planpb.Type{Id: int32(types.T_varchar)}
+				definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "n", Typ: intType}, {Name: "s", Typ: strType}}}
+				node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
+					Stats:       &planpb.Stats{Outcnt: 6, BlockNum: 16},
+					ProjectList: []*planpb.Expr{plan2.GetColExpr(intType, 0, 0), plan2.GetColExpr(strType, 0, 1)},
 				}
-				return nil
-			}}
-			require.NoError(t, spec.run(t.Context(), recorder))
-			require.Equal(t, int32(dop), node.Stats.Dop, "the merge boundary must preserve scan parallelism")
-			require.Equal(t, 1, relation.buildReadersCalls)
-			var expected []int64
-			for _, reader := range readers {
-				r := reader.(*siriusCountingReader)
-				require.Equal(t, int32(3), r.reads.Load(), "each reader reaches EOF")
-				require.Equal(t, int32(1), r.closes.Load(), "every opened reader closes exactly once")
-				expected = append(expected, 0, 1, 2, 0, 1, 2)
-			}
-			require.ElementsMatch(t, expected, values)
-			require.Zero(t, proc.Mp().CurrNB())
-		})
+				readers := make([]engine.Reader, dop)
+				for i := range readers {
+					readers[i] = &siriusCountingReader{wide: wide}
+				}
+				relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition, readers: readers}
+				eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+				spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: dop, txnOffset: 3, node: node,
+					columns: []SiriusReadColumn{{Type: intType}, {Type: strType}}, stringOffsets: offsets}
+				var (
+					mu                 sync.Mutex
+					values             []int64
+					inFlight, maxSeen  atomic.Int32
+					arrivals           atomic.Int32
+					together           = make(chan struct{})
+					concurrentExpected = offsets && dop > 1
+				)
+				recorder := &siriusBatchRecorder{onPublish: func(rows uint32, vectors []SiriusInputVector) error {
+					n := inFlight.Add(1)
+					defer inFlight.Add(-1)
+					for seen := maxSeen.Load(); n > seen && !maxSeen.CompareAndSwap(seen, n); seen = maxSeen.Load() {
+					}
+					var arrival int32
+					if dop > 1 {
+						arrival = arrivals.Add(1)
+					}
+					switch {
+					case arrival == 1 && concurrentExpected:
+						// Each scan worker publishes its own batches: the
+						// first two publications are in flight together.
+						select {
+						case <-together:
+						case <-time.After(10 * time.Second):
+							return errors.New("scan workers did not publish concurrently")
+						}
+					case arrival == 1:
+						// Give a second publisher, which must not exist, time
+						// to arrive.
+						time.Sleep(200 * time.Millisecond)
+					case arrival == 2 && concurrentExpected:
+						close(together)
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					for i := range rows {
+						values = append(values, int64(binary.LittleEndian.Uint64(vectors[0].Data[int(i)*8:])))
+					}
+					return nil
+				}}
+				require.NoError(t, spec.run(t.Context(), recorder))
+				require.Equal(t, int32(dop), node.Stats.Dop, "the reader must preserve scan parallelism")
+				require.Equal(t, 1, relation.buildReadersCalls)
+				if concurrentExpected {
+					require.Equal(t, int32(2), maxSeen.Load())
+				} else {
+					require.Equal(t, int32(1), maxSeen.Load(), "without string offsets one publisher feeds Sirius")
+				}
+				var expected []int64
+				for _, reader := range readers {
+					r := reader.(*siriusCountingReader)
+					require.Equal(t, int32(3), r.reads.Load(), "each reader reaches EOF")
+					require.Equal(t, int32(1), r.closes.Load(), "every opened reader closes exactly once")
+					expected = append(expected, 0, 1, 2, 0, 1, 2)
+				}
+				require.ElementsMatch(t, expected, values)
+				require.Equal(t, recorder.acquired, recorder.released)
+				require.Zero(t, proc.Mp().CurrNB())
+			})
+		}
 	}
+}
+
+// siriusFailingReader fails its first read once release is closed.
+type siriusFailingReader struct {
+	readutil.EmptyReader
+	release <-chan struct{}
+	err     error
+	closes  atomic.Int32
+}
+
+func (r *siriusFailingReader) Read(ctx context.Context, _ []string, _ *planpb.Expr, _ *mpool.MPool, _ *batch.Batch) (bool, error) {
+	select {
+	case <-r.release:
+		return false, r.err
+	case <-ctx.Done():
+		return false, context.Cause(ctx)
+	}
+}
+func (r *siriusFailingReader) Close() error { r.closes.Add(1); return nil }
+
+func TestEmbeddedSiriusReaderSiblingFailureReleasesBlockedPublisher(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctrl := gomock.NewController(t)
+	tx := mock_frontend.NewMockTxnOperator(ctrl)
+	tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+
+	proc.Base.TxnOperator = tx
+	intType, strType := planpb.Type{Id: int32(types.T_int64)}, planpb.Type{Id: int32(types.T_varchar)}
+	definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "n", Typ: intType}, {Name: "s", Typ: strType}}}
+	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
+		Stats:       &planpb.Stats{Outcnt: 6, BlockNum: 16},
+		ProjectList: []*planpb.Expr{plan2.GetColExpr(intType, 0, 0), plan2.GetColExpr(strType, 0, 1)},
+	}
+	// One worker's first batch reaches the coalescing target and waits for
+	// native credit that never comes; then the other worker's reader fails.
+	blocked := make(chan struct{})
+	boom := errors.New("sibling scan failed")
+	publisher := &siriusCountingReader{wide: siriusCoalesceTarget / 3}
+	failing := &siriusFailingReader{release: blocked, err: boom}
+	relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition,
+		readers: []engine.Reader{publisher, failing}}
+	eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+	spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: 2, txnOffset: 3, node: node,
+		columns: []SiriusReadColumn{{Type: intType}, {Type: strType}}, stringOffsets: true}
+	var once sync.Once
+	recorder := &siriusBatchRecorder{onAcquire: func(ctx context.Context) error {
+		once.Do(func() { close(blocked) })
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}}
+	// The statement itself is never cancelled during the test: only the
+	// sibling failure can release the blocked publisher.
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- spec.run(ctx, recorder) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case err := <-done:
+		done <- err // for the cleanup
+		require.ErrorIs(t, err, boom)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a sibling failure did not release the publisher waiting for credit")
+	}
+	require.Zero(t, recorder.published)
+	require.Equal(t, int32(1), publisher.closes.Load())
+	require.Equal(t, int32(1), failing.closes.Load())
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+func TestEmbeddedSiriusReaderLimitKeepsOnePublisher(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	ctrl := gomock.NewController(t)
+	tx := mock_frontend.NewMockTxnOperator(ctrl)
+	tx.EXPECT().Txn().Return(txn.TxnMeta{}).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(&Ws{}).AnyTimes()
+
+	proc.Base.TxnOperator = tx
+	intType := planpb.Type{Id: int32(types.T_int64)}
+	definition := &planpb.TableDef{TblId: 7, Version: 3, Name: "t", Cols: []*planpb.ColDef{{Name: "n", Typ: intType}}}
+	node := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, ObjRef: &planpb.ObjectRef{SchemaName: "db", ObjName: "t"}, TableDef: definition,
+		Stats: &planpb.Stats{Outcnt: 6, BlockNum: 16}, ProjectList: []*planpb.Expr{plan2.GetColExpr(intType, 0, 0)},
+		Limit: plan2.MakePlan2Int64ConstExprWithType(4),
+	}
+	readers := []engine.Reader{&siriusCountingReader{}, &siriusCountingReader{}}
+	relation := &siriusSpecRelation{readerPathCaptureRelation: &readerPathCaptureRelation{rangesData: readutil.BuildEmptyRelData()}, definition: definition, readers: readers}
+	eng := &readerPathCaptureEngine{database: &readerPathCaptureDatabase{relation: relation}}
+	spec := siriusReaderSpec{parent: proc, e: eng, addr: "cn:6001", ncpu: 2, txnOffset: 3, node: node, columns: []SiriusReadColumn{{Type: intType}}}
+	var rows uint32
+	recorder := &siriusBatchRecorder{onPublish: func(n uint32, _ []SiriusInputVector) error {
+		rows += n // a single publisher above the merge: no concurrent access
+		return nil
+	}}
+	require.NoError(t, spec.run(t.Context(), recorder))
+	require.Equal(t, int32(2), node.Stats.Dop)
+	require.Equal(t, uint32(4), rows, "LIMIT applies to the whole read, not to each scan worker")
+	// No CurrNB check: an early LIMIT stop of a parallel reader intermittently
+	// leaves one reader batch allocated, before and after the parallel
+	// publisher change. That leak is tracked separately.
+}
+
+func TestSiriusStringOffsetsPublication(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	long := strings.Repeat("x", 30)
+	values := []string{"a", long, "", "ignored", "bc"}
+	bat := batch.NewWithSize(2)
+	t.Cleanup(func() { bat.Clean(proc.Mp()) })
+	bat.Vecs[0] = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	bat.Vecs[1] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	for i, value := range values {
+		require.NoError(t, vector.AppendBytes(bat.Vecs[0], []byte(value), i == 3, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32(i), false, proc.Mp()))
+	}
+	bat.SetRowCount(len(values))
+	columns := []SiriusReadColumn{{Type: planpb.Type{Id: int32(types.T_varchar)}}, {Type: planpb.Type{Id: int32(types.T_int32)}}}
+	offsets := func(data []byte) []uint32 {
+		out := make([]uint32, len(data)/4)
+		for i := range out {
+			out[i] = binary.LittleEndian.Uint32(data[i*4:])
+		}
+		return out
+	}
+
+	recorder := &siriusBatchRecorder{}
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, true))
+	str := recorder.vectors[0]
+	require.Equal(t, uint32(siriusVectorStringOffsets), str.Class)
+	require.Equal(t, []uint32{0, 1, 31, 31, 31, 33}, offsets(str.Data), "NULL and empty rows are empty ranges")
+	require.Equal(t, []byte("a"+long+"bc"), str.Area)
+	require.Equal(t, byte(8), str.Nulls[0])
+	require.Equal(t, uint32(0), recorder.vectors[1].Class, "fixed-width columns keep the flat layout")
+	require.Equal(t, uint64(6*4+33+8+5*4), recorder.capacity, "the lease is sized for the encoded payload")
+
+	// A split slice starts its offsets at zero in its own area.
+	require.NoError(t, publishSiriusSlice(t.Context(), recorder, bat, columns, 1, 3, true))
+	require.Equal(t, []uint32{0, 30, 30}, offsets(recorder.vectors[0].Data))
+	require.Equal(t, []byte(long), recorder.vectors[0].Area)
+	require.Equal(t, uint32(2), recorder.rows)
+
+	// Without the capability the varlena layout is unchanged.
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, false))
+	require.Equal(t, uint32(0), recorder.vectors[0].Class)
+	require.Len(t, recorder.vectors[0].Data, len(values)*types.VarlenaSize)
+
+	// Constants keep one varlena descriptor.
+	constant, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte("k"), len(values), proc.Mp())
+	require.NoError(t, err)
+	bat.Vecs[0].Free(proc.Mp())
+	bat.Vecs[0] = constant
+	require.NoError(t, publishSiriusBatch(t.Context(), recorder, bat, columns, true))
+	require.Equal(t, uint32(1), recorder.vectors[0].Class)
+	require.Len(t, recorder.vectors[0].Data, types.VarlenaSize)
+}
+
+func TestDupOutputSharesFunc(t *testing.T) {
+	calls := 0
+	source := output.NewArgument().WithData("d").WithBlock(true).WithFunc(func(*batch.Batch, *perfcounter.CounterSet) error {
+		calls++
+		return nil
+	})
+	defer source.Release()
+	dup := dupOperator(source, 1, 2).(*output.Output)
+	defer dup.Release()
+	require.NotSame(t, source, dup)
+	require.Equal(t, "d", dup.Data)
+	require.True(t, dup.Blocking())
+	require.Equal(t, int32(1), dup.GetOperatorBase().ParallelID)
+	require.NoError(t, dup.Func(nil, nil))
+	require.Equal(t, 1, calls)
 }

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // TextParseOptions are the choices a text parse leaves to its caller.
@@ -260,6 +261,14 @@ func textParserOf(t Type, opts TextParseOptions) (textParser, error) {
 		return newTextParser(func(s string) (MoYear, error) { return ParseMoYearWithContext(ctx, s) }), nil
 	case T_uuid:
 		return newTextParser(ParseUuid), nil
+	case T_rune1:
+		return newTextParser(runeTextParser[Rune1](t)), nil
+	case T_rune2:
+		return newTextParser(runeTextParser[Rune2](t)), nil
+	case T_rune3:
+		return newTextParser(runeTextParser[Rune3](t)), nil
+	case T_rune4:
+		return newTextParser(runeTextParser[Rune4](t)), nil
 	case T_json:
 		return newTextParser(func(s string) ([]byte, error) {
 			j, err := ParseStringToByteJsonWithContext(ctx, s)
@@ -459,4 +468,13 @@ func parseUintWithFloatFallback(s string, bitSize int) (uint64, error) {
 		}
 	}
 	return uint64(f), nil
+}
+
+// runeTextParser parses the text of a RuneX value of type t: a CHAR drops
+// trailing spaces, a VARCHAR keeps them.
+func runeTextParser[R RuneT](t Type) func(string) (R, error) {
+	keep := t.IsRuneVarchar()
+	return func(s string) (R, error) {
+		return ParseRune[R](util.UnsafeStringToBytes(s), keep)
+	}
 }

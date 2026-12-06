@@ -1,4 +1,5 @@
 set experimental_fulltext2_index = 1;
+set map_short_char_type = off;
 drop database if exists ft2_char_padding;
 create database ft2_char_padding;
 use ft2_char_padding;
@@ -104,4 +105,9 @@ Project  𝄀
               Sort Key: mo_fulltext_alias_0.__mo_ft_score DESC  𝄀
               ->  Fulltext Index Scan on ft  𝄀
                     Fulltext Index: ft
+set map_short_char_type = on;
+create table r(id bigint primary key, body text, ch char(4));
+create fulltext2 index ft on r(body) include(ch);
+not supported: INCLUDE column 'ch' is a CHAR(4) stored as RUNE4, which this index does not support; create the table with map_short_char_type off to store it as CHAR
+set map_short_char_type = @@global.map_short_char_type;
 drop database ft2_char_padding;
