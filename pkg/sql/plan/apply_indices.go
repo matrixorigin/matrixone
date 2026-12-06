@@ -4610,7 +4610,7 @@ func regularIndexBackfillInputRows(scanRows, selectedRows float64) float64 {
 // to a hidden-PK lookup, not as a change to row selectivity or scan pruning.
 func (ctx *encodedRegularIndexCostContext) pointBackfillScanRows(s *statspb.StatsInfo) float64 {
 	node := ctx.node
-	if !catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) || len(node.FilterList) != 1 ||
+	if node.Limit != nil || node.Offset != nil || !catalog.IsFakePkName(node.TableDef.Pkey.PkeyColName) || len(node.FilterList) != 1 ||
 		node.FilterList[0].GetF().GetFunc().GetObjName() != "in" {
 		return ctx.baseRows
 	}
@@ -4637,6 +4637,13 @@ func (ctx *encodedRegularIndexCostContext) pointBackfillScanRows(s *statspb.Stat
 		return ctx.baseRows
 	}
 	coverage := min(1.0, layout.Overlap+1/objects)
+	// Overlapping objects can each contain locally ordered, easily pruned
+	// blocks. Require independent block evidence before displacing the old
+	// estimate. A paginated scan above also need not exhaust those blocks.
+	if !finitePositive(layout.BlockSpanRatio) || layout.BlockSpanRatio > 1 {
+		return ctx.baseRows
+	}
+	coverage *= layout.BlockSpanRatio
 	if coverage < overlapThreshold {
 		return ctx.baseRows
 	}

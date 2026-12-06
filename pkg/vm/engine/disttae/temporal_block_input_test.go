@@ -159,6 +159,27 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 	t.Cleanup(func() { fs.Close(f.ctx) })
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
+	replayRow := func(t *testing.T, ps *logtailreplay.PartitionState, id types.Rowid, key *vector.Vector, tombstone bool) {
+		t.Helper()
+		rowIDs := vector.NewVec(types.T_Rowid.ToType(), mp)
+		times := vector.NewVec(types.T_TS.ToType(), mp)
+		defer rowIDs.Free(mp)
+		defer times.Free(mp)
+		require.NoError(t, vector.AppendFixed(rowIDs, id, false, mp))
+		require.NoError(t, vector.AppendFixed(times, types.BuildTS(2, 0), false, mp))
+		packer := types.NewPacker()
+		defer packer.Close()
+		if tombstone {
+			tombstoneIDs := vector.NewVec(types.T_Rowid.ToType(), mp)
+			defer tombstoneIDs.Free(mp)
+			require.NoError(t, vector.AppendFixed(tombstoneIDs, types.BuildTestRowid(99, 0), false, mp))
+			ps.HandleRowsDelete(f.ctx, mustMarshalVectors(rowIDs, times, key, tombstoneIDs), packer, mp)
+			require.Positive(t, ps.ApproxInMemTombstones())
+		} else {
+			ps.HandleRowsInsert(f.ctx, mustMarshalVectors(rowIDs, times, key), nil, 0, packer, mp)
+			require.Positive(t, ps.ApproxInMemRows())
+		}
+	}
 	data := batch.NewWithSize(2)
 	data.Vecs[0] = vector.NewVec(types.New(types.T_uint64, 64, -1), mp)
 	data.Vecs[1] = vector.NewVec(types.New(types.T_datetime, 0, 6), mp)
@@ -244,7 +265,8 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 		require.NoError(t, err)
 		obj := w.GetObjectStats(objectio.WithSorted())
 		dbID := hidden.origin.db.databaseId
-		e.pClient.subscribed.m[def.TblId] = &subEntry{dbID: dbID, state: Subscribed}
+		sub := &subEntry{dbID: dbID, state: Subscribed}
+		e.pClient.subscribed.m[def.TblId] = sub
 		partition := e.GetOrCreateLatestPart(f.ctx, uint64(hidden.origin.accountId), dbID, def.TblId)
 		func() {
 			ps, publish := partition.MutateState()
@@ -260,6 +282,41 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1))
 		require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 2), "matching the limit is not overflow")
+
+		t.Run("unrelated in-memory append", func(t *testing.T) {
+			p.Reset()
+			p.EncodeInt32(8)
+			p.EncodeUint64(3)
+			key := vector.NewVec(keyType, mp)
+			defer key.Free(mp)
+			require.NoError(t, vector.AppendBytes(key, p.GetBuf(), false, mp))
+			func() {
+				ps, publish := partition.MutateState()
+				defer publish()
+				replayRow(t, ps, types.BuildTestRowid(8, 0), key, false)
+				require.Zero(t, ps.ApproxInMemTombstones())
+			}()
+			require.True(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1), "an append cannot subtract sealed rows")
+			require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 2), "the append does not add to the sealed lower bound")
+		})
+		t.Run("pending replay", func(t *testing.T) {
+			sub.pendingTo.Store(&f.read.Snapshot)
+			t.Cleanup(func() { sub.pendingTo.Store(nil) })
+			require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1))
+		})
+		t.Run("in-memory tombstone of a sealed row", func(t *testing.T) {
+			require.True(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1), "replay is current before the delete")
+			key := vector.NewVec(keyType, mp)
+			defer key.Free(mp)
+			require.NoError(t, vector.AppendBytes(key, keys.Vecs[0].GetBytesAt(0), false, mp))
+			block := obj.ConstructBlockId(0)
+			func() {
+				ps, publish := partition.MutateState()
+				defer publish()
+				replayRow(t, ps, types.NewRowid(&block, 0), key, true)
+			}()
+			require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1), "the cached block still counts the deleted row")
+		})
 	})
 	t.Run("equality includes uncached rows", func(t *testing.T) {
 		value := uint64(1)
@@ -582,27 +639,10 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 				defer publish()
 				ps.UpdateDuration(types.TS{}, types.MaxTs())
 				require.NoError(t, ps.HandleObjectEntry(f.ctx, nil, objectio.ObjectEntry{ObjectStats: stats, CreateTime: types.BuildTS(1, 0)}, false))
-				rows := batch.NewWithSize(4)
-				defer rows.Clean(mp)
-				rows.Vecs[0], rows.Vecs[1] = vector.NewVec(types.T_Rowid.ToType(), mp), vector.NewVec(types.T_TS.ToType(), mp)
-				rows.Vecs[2], rows.Vecs[3] = vector.NewVec(types.T_uint64.ToType(), mp), vector.NewVec(types.T_Rowid.ToType(), mp)
-				id := types.RandomRowid()
-				require.NoError(t, vector.AppendFixed(rows.Vecs[0], id, false, mp))
-				require.NoError(t, vector.AppendFixed(rows.Vecs[1], types.BuildTS(1, 0), false, mp))
-				require.NoError(t, vector.AppendFixed(rows.Vecs[2], uint64(1), false, mp))
-				require.NoError(t, vector.AppendFixed(rows.Vecs[3], id, false, mp))
-				rows.SetRowCount(1)
-				encoded, err := rows.MarshalBinary()
-				require.NoError(t, err)
-				packer := types.NewPacker()
-				defer packer.Close()
-				if tombstone {
-					ps.HandleRowsDelete(f.ctx, encoded, packer, mp)
-					require.Positive(t, ps.ApproxInMemTombstones())
-				} else {
-					ps.HandleRowsInsert(f.ctx, encoded, nil, 0, packer, mp)
-					require.Positive(t, ps.ApproxInMemRows())
-				}
+				key := vector.NewVec(types.T_uint64.ToType(), mp)
+				defer key.Free(mp)
+				require.NoError(t, vector.AppendFixed(key, uint64(1), false, mp))
+				replayRow(t, ps, types.BuildTestRowid(1, 0), key, tombstone)
 			}()
 			e.Lock()
 			e.partitions[[2]uint64{10, 98}] = fresh

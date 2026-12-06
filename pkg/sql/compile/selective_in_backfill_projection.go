@@ -94,8 +94,8 @@ func (c *Compile) projectSelectiveInBackfill(node, left, right *plan.Node, scope
 
 type fusedBackfillOutput struct{ join, scan int }
 
-func (a *AnalyzeModule) applyFusedBackfillOutputs(nodes []*plan.Node) {
-	for _, f := range a.fusedBackfillOutputs {
+func (anal *AnalyzeModule) applyFusedBackfillOutputs(nodes []*plan.Node) {
+	for _, f := range anal.fusedBackfillOutputs {
 		from := nodes[f.scan].AnalyzeInfo
 		if from == nil { // the scan was not observed in a partial execution
 			continue

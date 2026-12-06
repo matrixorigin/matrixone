@@ -70,7 +70,9 @@ func (tbl *txnTableDelegate) CachedIndexPrefixExceeds(ctx context.Context, prefi
 		return false
 	}
 	state, sub, ok := push.planningInputSnapshot(t.db.databaseId, t.tableId, read)
-	if !ok || state.ApproxInMemRows() != 0 || state.ApproxInMemTombstones() != 0 ||
+	// Appends cannot subtract from the sealed, visible rows counted below.
+	// Deletes can, so retain both the in-memory and persisted tombstone guards.
+	if !ok || state.ApproxInMemTombstones() != 0 ||
 		state.ApproxTombstoneObjectsNum() != 0 || state.ApproxDataObjectsNum() > maxCachedIndexPrefixObjs {
 		return false
 	}

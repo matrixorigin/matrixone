@@ -39,14 +39,18 @@ Ordered PKs with pruning retain the per-key estimate. Available statistics descr
 
 For hidden-PK backfill with a single IN on an unordered column, few output rows
 do not imply that the ordinary scan can prune most blocks. If statistics
-show nearly complete overlap across sampled objects, use the estimated
-coverage of the observed rows (without extrapolating to the whole table) to
+show nearly complete overlap across sampled objects and broad key ranges
+inside their blocks, use the estimated coverage of the observed rows to
 estimate the competing scan and the block budget for materializing lookup
 payloads. Charge extra scan blocks only for eager columns and the predicate;
-late output columns need not be read on misses. Object overlap is an estimate, not a guarantee about individual
+late output columns need not be read on misses. During a stats refresh, sample up
+to four evenly spaced block zone maps per already-loaded object for a leading
+integer index column. Weight the fraction of the object key range covered by
+each sample by its row count. Wide object ranges alone may hide well-clustered
 blocks. This does not change row cardinalities, executable filters, or the
 full-table charge for probing an unordered PK. Keep the original estimate for
-independent filters, ordered columns, and missing or unusable layout data.
+independent filters, ordered columns, missing or unusable layout data (including
+older statistics), and scans with LIMIT or OFFSET that may stop early.
 
 High object overlap does not imply that each bound value is rare. If an
 optional PK filter exceeds its capacity, the original IN on the base table
@@ -61,7 +65,8 @@ values to check immutable index blocks already in the metadata cache. Count
 only whole visible blocks whose two untruncated key bounds share a requested
 prefix, without double-counting overlapping needles. If that lower bound
 exceeds the existing PK filter limit, skip the index read and publish PASS
-(never DROP). Missing metadata, deletes, or exhausting the inspection budget
+(never DROP). An unflushed insert cannot reduce the sealed lower bound; its
+rows are not counted. Missing metadata, deletes, or exhausting the inspection budget
 cannot establish overflow; run the ordinary build. This is a performance
 decision, not a source of rows. No I/O or per-key cache is added; prepared
 executions make a fresh decision from their own values.

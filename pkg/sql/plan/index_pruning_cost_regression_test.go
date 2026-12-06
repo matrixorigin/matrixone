@@ -296,19 +296,24 @@ func TestRegularIndexBackfillUnsortedPKWithPrunedBaseScan(t *testing.T) {
 func TestHiddenPKInBackfillCost(t *testing.T) {
 	const rows = 1_000_000
 	for _, tc := range []struct {
-		name     string
-		matches  float64
-		overlap  float64
-		sample   float64
-		wantScan bool
+		name                     string
+		matches, overlap, sample float64
+		blockSpan, wantPointRows float64
+		limit, offset, force     bool
+		wantScan                 bool
 	}{
-		{"few matches across overlapping objects", 5, 0.9, 1, false},
-		{"sampled overlapping objects", 5, 0.8, 0.5, false},
-		{"do not extrapolate two overlapping objects", 50, 0.5, 0.2, true},
-		{"many matches for the same list", 1000, 0.9, 1, true},
-		{"disjoint objects", 5, 0, 1, true},
-		{"partial overlap retains scan estimate", 5, 0.3, 1, true},
-		{"only one observed object", 5, 0.9, 0.1, true},
+		{name: "few matches across overlapping objects", matches: 5, overlap: 0.9, sample: 1, blockSpan: 1, wantPointRows: rows},
+		{name: "sampled overlapping objects", matches: 5, overlap: 0.8, sample: 0.5, blockSpan: 1, wantPointRows: 500_000},
+		{name: "do not extrapolate two overlapping objects", matches: 50, overlap: 0.5, sample: 0.2, blockSpan: 1, wantPointRows: 200_000, wantScan: true},
+		{name: "many matches for the same list", matches: 1000, overlap: 0.9, sample: 1, blockSpan: 1, wantPointRows: rows, wantScan: true},
+		{name: "disjoint objects", matches: 5, sample: 1, blockSpan: 1, wantScan: true},
+		{name: "partial overlap retains scan estimate", matches: 5, overlap: 0.3, sample: 1, blockSpan: 1, wantScan: true},
+		{name: "only one observed object", matches: 5, overlap: 0.9, sample: 0.1, blockSpan: 1, wantScan: true},
+		{name: "no block evidence", matches: 5, overlap: 0.9, sample: 1, wantScan: true},
+		{name: "narrow blocks in overlapping objects", matches: 5, overlap: 0.9, sample: 1, blockSpan: 0.1, wantScan: true},
+		{name: "limit retains scan estimate", matches: 5, overlap: 0.9, sample: 1, blockSpan: 1, limit: true, wantScan: true},
+		{name: "offset retains scan estimate", matches: 5, overlap: 0.9, sample: 1, blockSpan: 1, offset: true, wantScan: true},
+		{name: "force keeps a regular backfill", matches: 1000, overlap: 0.9, sample: 1, blockSpan: 1, wantPointRows: rows, force: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			filter := makeIntInFilterExpr(0, 0, 2, 17, 119)
@@ -317,8 +322,14 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			builder, scan, index, refs := newEncodedIndexCostTestCase(t,
 				[]string{"tenant_id", catalog.CreateAlias(pk)}, []*planpb.Expr{filter},
 				&planpb.Stats{TableCnt: rows, Outcnt: tc.matches, Cost: 4000, BlockNum: 1},
-				map[int32]int{0: 1, 2: 1}, false)
+				map[int32]int{0: 1, 2: 1}, tc.force)
 			node := builder.qry.Nodes[scan]
+			if tc.limit {
+				node.Limit = MakePlan2Uint64ConstExprWithType(1)
+			}
+			if tc.offset {
+				node.Offset = MakePlan2Uint64ConstExprWithType(1)
+			}
 			filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
 			delete(node.TableDef.Name2ColIndex, node.TableDef.Cols[4].Name)
 			node.TableDef.Cols[4] = &planpb.ColDef{Name: pk, Typ: planpb.Type{Id: int32(types.T_uint64)}, Hidden: true}
@@ -327,24 +338,39 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			stats := builder.getStatsInfoByTableID(node.TableDef.TblId).GetStats()
 			stats.TableCnt, stats.AccurateObjectNumber, stats.BlockNumber = rows, 10, 123
 			stats.SizeMap["category"] = rows * 120
-			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap}
-			_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
+			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{
+				Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap, BlockSpanRatio: tc.blockSpan,
+			}
+			cost := builder.newEncodedRegularIndexCostContext(node, refs)
+			if tc.wantPointRows == 0 {
+				require.Equal(t, cost.baseRows, cost.pointBackfillRows)
+			} else {
+				require.Equal(t, tc.wantPointRows, cost.pointBackfillRows)
+			}
+			_, skip, valid := cost.score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 			require.True(t, valid)
 			require.Equal(t, tc.wantScan, skip)
-			if !tc.wantScan {
-				node.TableDef.Indexes = []*planpb.IndexDef{index}
-				result, err := builder.applyIndicesForFiltersRegularIndex(scan, node, refs, map[[2]int32]*planpb.Expr{})
-				require.NoError(t, err)
+			node.TableDef.Indexes = []*planpb.IndexDef{index}
+			result, err := builder.applyIndicesForFiltersRegularIndex(scan, node, refs, map[[2]int32]*planpb.Expr{})
+			require.NoError(t, err)
+			if tc.wantScan {
+				require.Equal(t, scan, result)
+			} else {
 				join := builder.qry.Nodes[result]
 				require.Equal(t, planpb.Node_INDEX, join.JoinType)
-				require.Equal(t, SelectiveInBackfillOption, builder.qry.Nodes[join.Children[1]].ExtraOptions)
-				require.Same(t, filter, node.FilterList[0], "the base predicate remains authoritative on PASS")
+				hidden := builder.qry.Nodes[join.Children[1]]
+				if tc.force {
+					require.Empty(t, hidden.ExtraOptions)
+				} else {
+					require.Equal(t, SelectiveInBackfillOption, hidden.ExtraOptions)
+					require.Same(t, filter, node.FilterList[0], "the base predicate remains authoritative on PASS")
+				}
 			}
 			// A wide but deferred output does not make scan misses expensive.
 			node.TableDef.Cols[2].Typ.Id = int32(types.T_text)
 			_, skip, valid = builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 			require.True(t, valid)
-			require.True(t, skip)
+			require.Equal(t, !tc.force, skip)
 		})
 	}
 }
