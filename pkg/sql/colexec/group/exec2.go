@@ -610,9 +610,10 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						return false, retryErr
 					}
 				}
+				counts := group.rowCounts(groups, 1)
 				for i, agg := range group.ctr.aggList {
 					aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-					if err = group.batchFillAgg(i, offset, groups); err != nil {
+					if err = group.batchFillAgg(i, offset, groups, counts); err != nil {
 						return false, err
 					}
 				}
@@ -767,9 +768,10 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 								return false, err
 							}
 						}
+						counts := group.rowCounts(aggregateGroups, int(group.ctr.hr.Hash.GroupCount()))
 						for j, agg := range group.ctr.aggList {
 							aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-							if err = group.batchFillAgg(j, i, aggregateGroups); err != nil {
+							if err = group.batchFillAgg(j, i, aggregateGroups, counts); err != nil {
 								return false, err
 							}
 						}

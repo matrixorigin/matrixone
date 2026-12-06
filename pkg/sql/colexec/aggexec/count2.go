@@ -43,6 +43,18 @@ func (exec *countStarExec) BulkFill(groupIndex int, vectors []*vector.Vector) er
 	return nil
 }
 
+// BatchFillCounted adds counts to a few groups' counts directly.
+func (exec *countStarExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
+	if !narrowDenseApplies(exec.state, false) {
+		return exec.BatchFill(offset, groups, vectors)
+	}
+	vals := chunkArr[int64](exec.state[0].vecs[0])
+	for g := 1; g <= int(exec.state[0].length); g++ {
+		vals[g-1] += counts[g]
+	}
+	return nil
+}
+
 func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	n := len(groups)
 	if n == 0 {

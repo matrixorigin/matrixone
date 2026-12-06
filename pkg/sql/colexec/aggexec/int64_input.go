@@ -34,15 +34,20 @@ type Int64DecimalFiller interface {
 	PrefersInt64Input() bool
 	// BatchFillInt64 is BatchFill with the argument given as int64: vals
 	// holds one coefficient per input row, none NULL, and row offset+i
-	// belongs to groups[i]. PreflightBatchFill of an aggregate that prefers
-	// int64 input does not read its argument vectors.
-	BatchFillInt64(offset int, groups []uint64, vals []int64) error
+	// belongs to groups[i]. counts, when not nil, holds the number of rows
+	// of each group in groups (CountGroupRows). PreflightBatchFill of an
+	// aggregate that prefers int64 input does not read its argument vectors.
+	BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error
 }
 
 var (
 	_ Int64DecimalFiller = (*sumDecimal64FastExec)(nil)
 	_ Int64DecimalFiller = (*sumDecimal128FastExec)(nil)
 	_ Int64DecimalFiller = (*sumAvgDecExec[types.Decimal256, types.Decimal256])(nil)
+
+	_ RowCountFiller = (*sumDecimal64FastExec)(nil)
+	_ RowCountFiller = (*sumAvgDecExec[types.Decimal64, types.Decimal128])(nil)
+	_ RowCountFiller = (*countStarExec)(nil)
 )
 
 func int64AsDecimal64(vals []int64) []types.Decimal64 {
@@ -57,13 +62,13 @@ func (exec *sumDecimal64FastExec) PrefersInt64Input() bool {
 	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
 }
 
-func (exec *sumDecimal64FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64) error {
+func (exec *sumDecimal64FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
 	if exec.IsDistinct() {
 		return errInt64InputDistinct()
 	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
-		if d.addDecimal64(groups, int64AsDecimal64(vals), offset, -1) {
+		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
 			return exec.foldNarrow(&d)
 		}
 	}
@@ -87,13 +92,13 @@ func (exec *sumDecimal128FastExec) PrefersInt64Input() bool {
 	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
 }
 
-func (exec *sumDecimal128FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64) error {
+func (exec *sumDecimal128FastExec) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
 	if exec.IsDistinct() {
 		return errInt64InputDistinct()
 	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
-		if d.addDecimal64(groups, int64AsDecimal64(vals), offset, -1) {
+		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
 			return exec.foldNarrow(&d)
 		}
 	}
@@ -124,13 +129,13 @@ func (exec *sumAvgDecExec[A, S]) PrefersInt64Input() bool {
 	return !exec.IsDistinct() && narrowDenseApplies(exec.state, false)
 }
 
-func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, vals []int64) error {
+func (exec *sumAvgDecExec[A, S]) BatchFillInt64(offset int, groups []uint64, vals []int64, counts *[RowCountSlots]int64) error {
 	if exec.IsDistinct() {
 		return errInt64InputDistinct()
 	}
 	if narrowDenseApplies(exec.state, false) {
 		var d narrowDense
-		if d.addDecimal64(groups, int64AsDecimal64(vals), offset, -1) {
+		if d.fillDecimal64(groups, int64AsDecimal64(vals), offset, -1, counts) {
 			return exec.foldNarrow(&d)
 		}
 	}

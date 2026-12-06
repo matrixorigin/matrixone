@@ -54,7 +54,8 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 			return err
 		}
 	}
-	stats, err := ioutil.LoadColumnsDataByExactFilter(ctx, columns, typs, fs, info.MetaLocation(), output.Vecs[:len(columns)], rows, filter.Exact, mp, policy)
+	out := exactScanOutput(filter, len(columns), len(output.Vecs))
+	stats, err := ioutil.LoadColumnsDataByExactFilter(ctx, columns, typs, fs, info.MetaLocation(), output.Vecs[:len(columns)], rows, filter.Exact, out, mp, policy)
 	if stats.Applied && filter.Observe != nil {
 		filter.Observe(stats)
 	}
@@ -63,6 +64,20 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 	}
 	if err != nil {
 		return err
+	}
+	if stats.Published {
+		// The columns keep the block's physical rows: the kept rows are every
+		// row, or a dense selection the batch carries as its own.
+		output.SetRowCount(stats.OutputRows)
+		if stats.Selection != nil {
+			physical := int(stats.Selection.Len())
+			output.SetRowCount(physical)
+			res := engine.ReaderFilterResult{Mask: stats.Selection}
+			if err = publishBatchSelection(output, nil, res, physical, filter, mp); err != nil {
+				return err
+			}
+		}
+		return checkExactOutput(output, len(columns), output.PhysicalRowCount(), out)
 	}
 	output.SetRowCount(stats.OutputRows)
 	if !stats.Applied && !output.IsEmpty() {
@@ -76,8 +91,38 @@ func blockDataReadExactFilter(ctx context.Context, info *objectio.BlockInfo, ds 
 			return moerr.NewInvalidInputNoCtx("invalid exact-read generic fallback row count")
 		}
 	}
-	for i := range columns {
-		if output.Vecs[i].Length() != output.RowCount() {
+	if !stats.Applied {
+		out = nil
+	}
+	return checkExactOutput(output, len(columns), output.RowCount(), out)
+}
+
+// exactScanOutput tells the exact scan what the request reads: columns it
+// marks unused are skipped, and a consumer that reads selected batches
+// (PublishSelection) gets a dense result with its physical rows, borrowing
+// the columns the request lends.
+func exactScanOutput(filter *engine.ReaderFilterRequest, columns, width int) *objectio.ExactScanOutput {
+	out := filter.ExactScanOutput(columns)
+	for i := range out.Skip {
+		out.Skip[i] = filter.ColumnUse(i, width) == engine.ReaderColumnUnused
+	}
+	out.Publish = filter.PublishSelection && filter.OutputAllocation != nil
+	out.Pins, out.Borrow = nil, nil
+	if out.Publish {
+		out.Pins, out.Borrow = filter.Pins(), filter.ExactBorrowColumns(columns, width)
+	}
+	return out
+}
+
+// checkExactOutput checks that every column the exact read materialized has
+// rows rows; a column out skipped is empty.
+func checkExactOutput(output *batch.Batch, columns, rows int, out *objectio.ExactScanOutput) error {
+	for i := 0; i < columns; i++ {
+		length := output.Vecs[i].Length()
+		if out != nil && i < len(out.Skip) && out.Skip[i] && length == 0 {
+			continue
+		}
+		if length != rows {
 			return moerr.NewInvalidInputNoCtx("exact read left inconsistent output rows")
 		}
 	}

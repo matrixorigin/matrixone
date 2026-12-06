@@ -297,6 +297,8 @@ type container struct {
 	// current batch as int64 (aggexec.Int64DecimalFiller), in place of
 	// aggArgEvaluate[i].Vec[0], which is then nil.
 	aggArgInt64 [][]int64
+	// rowCounts is the scratch of Group.rowCounts.
+	rowCounts [aggexec.RowCountSlots]int64
 
 	// group by columns
 	groupByTypes   []types.Type
@@ -1085,12 +1087,45 @@ func (group *Group) evaluateAggArgInt64(proc *process.Process, input []*batch.Ba
 }
 
 // batchFillAgg fills aggregate j from the current batch's arguments.
-func (group *Group) batchFillAgg(j int, offset int, groups []uint64) error {
+// batchFillAgg fills aggregate j. counts, from rowCounts, is the number of
+// rows of each group in groups, or nil.
+func (group *Group) batchFillAgg(j int, offset int, groups []uint64, counts *[aggexec.RowCountSlots]int64) error {
 	agg := group.ctr.aggList[j]
-	if j < len(group.ctr.aggArgInt64) && group.ctr.aggArgInt64[j] != nil {
-		return agg.(aggexec.Int64DecimalFiller).BatchFillInt64(offset, groups, group.ctr.aggArgInt64[j])
+	if group.takesInt64Arg(j) {
+		return agg.(aggexec.Int64DecimalFiller).BatchFillInt64(offset, groups, group.ctr.aggArgInt64[j], counts)
+	}
+	if counts != nil {
+		if filler, ok := agg.(aggexec.RowCountFiller); ok {
+			return filler.BatchFillCounted(offset, groups, group.ctr.aggArgEvaluate[j].Vec, counts)
+		}
 	}
 	return agg.BatchFill(offset, groups, group.ctr.aggArgEvaluate[j].Vec)
+}
+
+func (group *Group) takesInt64Arg(j int) bool {
+	return j < len(group.ctr.aggArgInt64) && group.ctr.aggArgInt64[j] != nil
+}
+
+// rowCounts counts the rows of each group in groups once, for all the
+// aggregates that take counts instead of counting them themselves. ngroups
+// is the number of groups the aggregates hold. It returns nil when the
+// aggregates would not use counts (too many groups), when fewer than two of
+// them take counts (one counting for itself costs the same), or when a group
+// id is too large to count.
+func (group *Group) rowCounts(groups []uint64, ngroups int) *[aggexec.RowCountSlots]int64 {
+	if ngroups > aggexec.RowCountGroups {
+		return nil
+	}
+	takers := 0
+	for j, agg := range group.ctr.aggList {
+		if _, ok := agg.(aggexec.RowCountFiller); ok || group.takesInt64Arg(j) {
+			takers++
+		}
+	}
+	if takers < 2 || !aggexec.CountGroupRows(&group.ctr.rowCounts, groups) {
+		return nil
+	}
+	return &group.ctr.rowCounts
 }
 
 func (group *Group) AnyDistinctAgg() bool {

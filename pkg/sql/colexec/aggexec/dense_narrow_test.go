@@ -282,6 +282,18 @@ func testNarrowDenseMatchesFill(
 	}
 	execs := []AggFuncExec{batch}
 	errs := []error{batch.BatchFill(offset, groups, []*vector.Vector{vec})}
+	// The same call given its rows' counts, as the group operator gives them
+	// to the aggregates of a few groups.
+	var counts [RowCountSlots]int64
+	counted := CountGroupRows(&counts, groups)
+	if counted {
+		// A Decimal128 SUM sums its vector in Decimal128 and takes no counts.
+		countedExec := newExec()
+		if filler, ok := countedExec.(RowCountFiller); ok {
+			execs = append(execs, countedExec)
+			errs = append(errs, filler.BatchFillCounted(offset, groups, []*vector.Vector{vec}, &counts))
+		}
+	}
 	// The same values given as int64, when they fit: BatchFillInt64 must
 	// leave the state Fill does, on its dense path and on its per-row one.
 	vals := make([]int64, offset+rows)
@@ -297,7 +309,12 @@ func testNarrowDenseMatchesFill(
 		require.True(t, ok, "%T takes no int64 input", int64Exec)
 		require.Equal(t, groupCount <= narrowDenseGroups, filler.PrefersInt64Input())
 		execs = append(execs, int64Exec)
-		errs = append(errs, filler.BatchFillInt64(offset, groups, vals))
+		errs = append(errs, filler.BatchFillInt64(offset, groups, vals, nil))
+		if counted {
+			countedExec := newExec()
+			execs = append(execs, countedExec)
+			errs = append(errs, countedExec.(Int64DecimalFiller).BatchFillInt64(offset, groups, vals, &counts))
+		}
 	}
 	var want bytes.Buffer
 	if scalarErr == nil {
@@ -328,7 +345,8 @@ func TestNarrowDenseCountStar(t *testing.T) {
 		}
 		scalar := newCountStarExec(mp, AggIdOfCountStar, false, []types.Type{types.T_int64.ToType()})
 		batch := newCountStarExec(mp, AggIdOfCountStar, false, []types.Type{types.T_int64.ToType()})
-		for _, exec := range []AggFuncExec{scalar, batch} {
+		counted := newCountStarExec(mp, AggIdOfCountStar, false, []types.Type{types.T_int64.ToType()})
+		for _, exec := range []AggFuncExec{scalar, batch, counted} {
 			require.NoError(t, exec.GroupGrow(groupCount))
 		}
 		for i, group := range groups {
@@ -337,11 +355,94 @@ func TestNarrowDenseCountStar(t *testing.T) {
 			}
 		}
 		require.NoError(t, batch.BatchFill(0, groups, nil))
-		var want, got bytes.Buffer
+		var counts [RowCountSlots]int64
+		require.True(t, CountGroupRows(&counts, groups))
+		require.NoError(t, counted.(RowCountFiller).BatchFillCounted(0, groups, nil, &counts))
+		var want bytes.Buffer
 		require.NoError(t, scalar.SaveIntermediateResultOfChunk(0, &want))
-		require.NoError(t, batch.SaveIntermediateResultOfChunk(0, &got))
-		require.Equal(t, want.Bytes(), got.Bytes(), "groups=%d", groupCount)
+		for _, exec := range []AggFuncExec{batch, counted} {
+			var got bytes.Buffer
+			require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &got))
+			require.Equal(t, want.Bytes(), got.Bytes(), "groups=%d %p", groupCount, exec)
+		}
 		scalar.Free()
 		batch.Free()
+		counted.Free()
 	}
+}
+
+// TestNarrowDenseSumOnly checks the four-lane sum the counted fills use
+// against exact totals: whenever it succeeds its totals are exact, and it
+// fails rather than wrap.
+func TestNarrowDenseSumOnly(t *testing.T) {
+	r := rand.New(rand.NewSource(7))
+	half := int64(math.MaxInt64/2 + 1)
+	gens := map[string]func() int64{
+		"small": func() int64 { return r.Int63n(2_000_000_000) - 1_000_000_000 },
+		"huge": func() int64 {
+			return []int64{half, -half, math.MaxInt64, math.MinInt64, 1, -1}[r.Intn(6)]
+		},
+	}
+	for name, gen := range gens {
+		for _, rows := range []int{0, 1, 3, 4, 5, 7, 8, 255, 256} {
+			for _, groupCount := range []int{1, 2, 4, 16} {
+				for _, constant := range []bool{false, true} {
+					offset := rows % 3
+					vals := make([]types.Decimal64, max(offset+rows, 1))
+					for i := range vals {
+						vals[i] = types.Decimal64(gen())
+					}
+					constMask := -1
+					if constant {
+						vals = vals[:1]
+						constMask = 0
+						offset = 0
+					}
+					groups := make([]uint64, rows)
+					for i := range groups {
+						groups[i] = uint64(r.Intn(groupCount + 1))
+					}
+					var counts [RowCountSlots]int64
+					require.True(t, CountGroupRows(&counts, groups))
+					var d narrowDense
+					if !d.fillDecimal64(groups, vals, offset, constMask, &counts) {
+						continue
+					}
+					for g := 1; g <= groupCount; g++ {
+						want, cnt := new(big.Int), int64(0)
+						for i, grp := range groups {
+							if int(grp) == g {
+								want.Add(want, big.NewInt(int64(vals[(offset+i)&constMask])))
+								cnt++
+							}
+						}
+						lo, hi, count := d.total(g)
+						require.Zero(t, want.Cmp(int128Big(lo, hi)), "%s rows=%d groups=%d const=%v g=%d", name, rows, groupCount, constant, g)
+						require.Equal(t, cnt, count)
+					}
+				}
+			}
+		}
+	}
+	// A lane that overflows fails the call: rows 0 and 4 share lane 0.
+	groups := []uint64{1, 1, 1, 1, 1}
+	vals := []types.Decimal64{types.Decimal64(half), 0, 0, 0, types.Decimal64(half)}
+	var d narrowDense
+	require.False(t, d.sumDecimal64(groups, vals, 0, -1))
+	// Spread over lanes, the same values are exact.
+	d = narrowDense{}
+	require.True(t, d.sumDecimal64(groups[:4], []types.Decimal64{types.Decimal64(half), types.Decimal64(half), 0, 0}, 0, -1))
+	lo, hi, _ := d.total(1)
+	require.Zero(t, new(big.Int).Lsh(big.NewInt(1), 63).Cmp(int128Big(lo, hi)))
+}
+
+func TestCountGroupRows(t *testing.T) {
+	var counts [RowCountSlots]int64
+	require.True(t, CountGroupRows(&counts, []uint64{0, 1, 1, 31, 2, 1, 0}))
+	want := [RowCountSlots]int64{0: 2, 1: 3, 2: 1, 31: 1}
+	require.Equal(t, want, counts)
+	require.True(t, CountGroupRows(&counts, nil))
+	require.Equal(t, [RowCountSlots]int64{}, counts)
+	require.False(t, CountGroupRows(&counts, []uint64{1, RowCountSlots}))
+	require.False(t, CountGroupRows(&counts, []uint64{1, 2, 3, 1 << 40}))
 }

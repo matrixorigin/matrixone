@@ -142,6 +142,12 @@ func (exec *sumAvgDecExec[A, S]) batchFillDense(offset int, groups []uint64, vec
 // returns false, before changing any state, when the call does not qualify
 // or a value or sum does not fit; the caller then takes its general path.
 func (exec *sumAvgDecExec[A, S]) batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	return exec.batchFillNarrowCounted(offset, groups, vec, nil)
+}
+
+// batchFillNarrowCounted is batchFillNarrow taking each group's row count
+// from counts, when it is not nil, for a Decimal64 argument.
+func (exec *sumAvgDecExec[A, S]) batchFillNarrowCounted(offset int, groups []uint64, vec *vector.Vector, counts *[RowCountSlots]int64) (bool, error) {
 	if !narrowDenseApplies(exec.state, vec.HasNull()) {
 		return false, nil
 	}
@@ -152,7 +158,7 @@ func (exec *sumAvgDecExec[A, S]) batchFillNarrow(offset int, groups []uint64, ve
 	// Integer arguments keep their own executors' paths.
 	switch args := any(vals).(type) {
 	case []types.Decimal64:
-		fits = d.addDecimal64(groups, args, offset, constMask)
+		fits = d.fillDecimal64(groups, args, offset, constMask, counts)
 	case []types.Decimal128:
 		fits = d.addDecimal128(groups, args, offset, constMask)
 	case []types.Decimal256:

@@ -218,7 +218,7 @@ func (exec *sumDecimal64FastExec) BatchFill(offset int, groups []uint64, vectors
 	if vectors[0].IsConst() && vectors[0].IsConstNull() {
 		return nil
 	}
-	if done, err := exec.batchFillNarrow(offset, groups, vectors[0]); done {
+	if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], nil); done {
 		return err
 	}
 	// Keep the original general-path frame unchanged. Small admitted states
@@ -229,17 +229,34 @@ func (exec *sumDecimal64FastExec) BatchFill(offset int, groups []uint64, vectors
 	return exec.batchFill(offset, groups, vectors)
 }
 
+// BatchFillCounted is BatchFill taking the rows of each group from counts
+// on its narrow path.
+func (exec *sumDecimal64FastExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
+	if !exec.IsDistinct() && !vectors[0].IsConstNull() {
+		if done, err := exec.batchFillNarrowCounted(offset, groups, vectors[0], counts); done {
+			return err
+		}
+	}
+	return exec.BatchFill(offset, groups, vectors)
+}
+
 // batchFillNarrow sums the call in int64 (narrowDense) and adds each group's
 // total to its Decimal128 state once. It returns false, before changing any
 // state, when the call does not qualify or a sum overflows int64; the caller
 // then takes its general path, which adds the same totals.
 func (exec *sumDecimal64FastExec) batchFillNarrow(offset int, groups []uint64, vec *vector.Vector) (bool, error) {
+	return exec.batchFillNarrowCounted(offset, groups, vec, nil)
+}
+
+// batchFillNarrowCounted is batchFillNarrow taking each group's row count
+// from counts when it is not nil.
+func (exec *sumDecimal64FastExec) batchFillNarrowCounted(offset int, groups []uint64, vec *vector.Vector, counts *[RowCountSlots]int64) (bool, error) {
 	if !narrowDenseApplies(exec.state, vec.HasNull()) {
 		return false, nil
 	}
 	vals := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
 	var d narrowDense
-	if !d.addDecimal64(groups, vals, offset, -min(1, len(vals)-1)) {
+	if !d.fillDecimal64(groups, vals, offset, -min(1, len(vals)-1), counts) {
 		return false, nil
 	}
 	return true, exec.foldNarrow(&d)
