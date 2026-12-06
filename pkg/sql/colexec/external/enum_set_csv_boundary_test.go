@@ -41,14 +41,14 @@ func TestCSVEnumSetBoundaryMatchesConversion(t *testing.T) {
 		null, fieldNull, invalid bool
 		nullValues               []string
 	}{
-		{name: "padded enum", oid: types.T_enum, domain: " ,red,", raw: " red ", text: "red", want: 2},
-		{name: "declared space", oid: types.T_enum, domain: " ,red,", raw: " ", text: " ", want: 1},
-		{name: "declared empty", oid: types.T_enum, domain: " ,red,", want: 3},
+		{name: "padded enum", oid: types.T_enum, domain: " lead,red,", raw: " red ", text: "red", want: 2},
+		{name: "declared leading space", oid: types.T_enum, domain: " lead,red,", raw: " lead", text: " lead", want: 1},
+		{name: "declared empty", oid: types.T_enum, domain: " lead,red,", want: 3},
 		{name: "single empty enum", oid: types.T_enum, want: 1},
 		{name: "padded single empty enum", oid: types.T_enum, raw: "\u3000", want: 1},
 		{name: "nullable enum empty", oid: types.T_enum, domain: "red,blue", null: true},
 		{name: "nullable enum whitespace", oid: types.T_enum, domain: "red,blue", raw: "\u3000 ", null: true},
-		{name: "enum case folding", oid: types.T_enum, domain: " ,red,", raw: " RED ", text: "RED", want: 2},
+		{name: "enum case folding", oid: types.T_enum, domain: " lead,red,", raw: " RED ", text: "RED", want: 2},
 		{name: "enum unicode member", oid: types.T_enum, domain: "\u00a0red,red,", raw: "\u00a0red", text: "\u00a0red", want: 1},
 		{name: "enum unicode fallback", oid: types.T_enum, domain: "\u00a0red,red,", raw: "\u3000red\u3000", text: "red", want: 2},
 		{name: "padded set bitmap", oid: types.T_uint64, domain: " a,a,中文", raw: " 4 ", text: "4", want: 4},
@@ -62,7 +62,7 @@ func TestCSVEnumSetBoundaryMatchesConversion(t *testing.T) {
 		{name: "single empty set bitmap", oid: types.T_uint64, domain: ",", raw: "1", text: "1", want: 1},
 		{name: "parser null", oid: types.T_enum, domain: "red,blue", raw: "invalid", fieldNull: true, null: true},
 		{name: "normalized mapped null", oid: types.T_uint64, domain: " a,a,中文", raw: " 4 ", nullValues: []string{"4"}, null: true},
-		{name: "raw marker is not normalized marker", oid: types.T_enum, domain: " ,red,", raw: " red ", text: "red", nullValues: []string{" red "}, want: 2},
+		{name: "raw marker is not normalized marker", oid: types.T_enum, domain: " lead,red,", raw: " red ", text: "red", nullValues: []string{" red "}, want: 2},
 		{name: "mapped declared empty", oid: types.T_enum, nullValues: []string{""}, null: true},
 		{name: "invalid enum", oid: types.T_enum, domain: "red,blue", raw: "missing", invalid: true},
 		{name: "enum ordinal overflow", oid: types.T_enum, domain: "red,blue", raw: " 3 ", invalid: true},
@@ -76,7 +76,7 @@ func TestCSVEnumSetBoundaryMatchesConversion(t *testing.T) {
 				proc := testutil.NewProcess(t)
 				defer proc.Free()
 				typ := plan.Type{Id: int32(tc.oid), Enumvalues: tc.domain, Width: 8}
-				param := enumSetLoadParam(typ, mode)
+				param := enumSetLoadParam(t, typ, mode)
 				param.Extern.NullMap = map[string][]string{"d": tc.nullValues}
 				field := csvparser.Field{Val: tc.raw, IsNull: tc.fieldNull, HasStringQuote: true}
 				line := []csvparser.Field{field}
@@ -117,15 +117,62 @@ func TestCSVEnumSetBoundaryMatchesConversion(t *testing.T) {
 	}
 }
 
+func TestCSVFramedEnumBoundaryAndConversion(t *testing.T) {
+	payload, encoding, err := types.EncodeEnumMembers([]string{"a,b", "", "Blue"})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		identity  uint32
+		input     string
+		want      types.Enum
+		wantError bool
+	}{
+		{"comma", types.EnumCollationUTF8Bin, "a,b", 1, false},
+		{"empty", types.EnumCollationUTF8Bin, "", 2, false},
+		{"ci", types.EnumCollationGeneralCI, "blue", 3, false},
+		{"binary", types.EnumCollationUTF8Bin, "blue", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			typ := plan.Type{Id: int32(types.T_enum), Enumvalues: payload, Charset: encoding, EnumCollation: tc.identity}
+			param := decimal256ExternalParam(tree.CSV, "", typ)
+			param.Extern.ExternType = int32(plan.ExternType_LOAD)
+			field := csvparser.Field{Val: tc.input, HasStringQuote: true}
+			require.Equal(t, !tc.wantError, isLegalLine(param.Extern, param.Cols, []csvparser.Field{field}))
+			bat := batch.NewWithSize(1)
+			bat.Vecs[0] = vector.NewVec(types.T_enum.ToType(), proc.Mp())
+			defer bat.Clean(proc.Mp())
+			err := getColData(bat, []csvparser.Field{field}, 0, param, proc.Mp(), param.Attrs[0], proc)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Enum](bat.Vecs[0], 0))
+		})
+	}
+
+	// Invalid metadata cannot be treated as an empty or NULL input.
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "1#4:a", Charset: encoding, EnumCollation: types.EnumCollationUTF8Bin}
+	param := decimal256ExternalParam(tree.CSV, "", typ)
+	bat := batch.NewWithSize(1)
+	bat.Vecs[0] = vector.NewVec(types.T_enum.ToType(), proc.Mp())
+	defer bat.Clean(proc.Mp())
+	require.Error(t, getColData(bat, []csvparser.Field{{IsNull: true}}, 0, param, proc.Mp(), param.Attrs[0], proc))
+}
+
 func TestReadFileOffsetStrictEnumSet(t *testing.T) {
 	for _, tc := range []struct {
 		name, values string
 		types        []plan.Type
 	}{
-		{"padded enum", " red ", []plan.Type{{Id: int32(types.T_enum), Enumvalues: " ,red,"}}},
+		{"padded enum", " red ", []plan.Type{{Id: int32(types.T_enum), Enumvalues: " lead,red,"}}},
 		{"padded set bitmap", " 4 ", []plan.Type{{Id: int32(types.T_uint64), Enumvalues: " a,a,中文"}}},
 		{"nullable enum empty", "", []plan.Type{{Id: int32(types.T_enum), Enumvalues: "red,blue"}}},
-		{"mixed", " red , 4 ,", []plan.Type{{Id: int32(types.T_enum), Enumvalues: " ,red,"}, {Id: int32(types.T_uint64), Enumvalues: " a,a,中文"}, {Id: int32(types.T_enum), Enumvalues: "red,blue"}}},
+		{"mixed", " red , 4 ,", []plan.Type{{Id: int32(types.T_enum), Enumvalues: " lead,red,"}, {Id: int32(types.T_uint64), Enumvalues: " a,a,中文"}, {Id: int32(types.T_enum), Enumvalues: "red,blue"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := fileservice.WithSQLFileAccess(t.Context(), "sys", "moadmin")
@@ -134,7 +181,7 @@ func TestReadFileOffsetStrictEnumSet(t *testing.T) {
 			cols := make([]*plan.ColDef, 0, 1+len(tc.types))
 			cols = append(cols, &plan.ColDef{Name: "id", Typ: plan.Type{Id: int32(types.T_uint64)}})
 			for i, typ := range tc.types {
-				cols = append(cols, &plan.ColDef{Name: fmt.Sprintf("v%d", i), Typ: typ})
+				cols = append(cols, &plan.ColDef{Name: fmt.Sprintf("v%d", i), Typ: freshEnumTestType(t, typ)})
 			}
 			// The caller's size threshold is not part of ReadFileOffset. A
 			// small real file exercises its exact boundary and parser path.
@@ -203,7 +250,7 @@ func TestReadFileOffsetStrictEnumSet(t *testing.T) {
 
 func TestStrictEnumBoundarySkipsInvalidPrefix(t *testing.T) {
 	param := &tree.ExternParam{ExParamConst: tree.ExParamConst{Format: tree.CSV, Tail: &tree.TailParameter{}}}
-	cols := []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_uint64)}}, {Name: "v", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}}}
+	cols := []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_uint64)}}, {Name: "v", Typ: freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"})}}
 	for _, input := range []string{"partial\n001, red \n", "001,missing\n002, red \n", "001,\\N\n"} {
 		tail, err := getTailSizeStrict(param, cols, io.NopCloser(strings.NewReader(input)))
 		require.NoError(t, err)

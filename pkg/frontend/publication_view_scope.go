@@ -70,9 +70,8 @@ type publicationRelationRef struct {
 	// account, a nested subscription, or a snapshot time travel.
 	foreign bool
 	// qualified marks references written with an explicit database prefix.
-	// A subscriber routes only unqualified references through the
-	// subscription, so a qualified reference to the publication database can
-	// never resolve at query time.
+	// Same-database qualified references cannot be admitted by DDL or use
+	// the private-dependency allowance at runtime.
 	qualified bool
 }
 
@@ -115,16 +114,16 @@ func publicationBackgroundLowerCaseTableNames(ctx context.Context, bh Background
 	return publicationSessionLowerCaseTableNames(ctx, executor.backSes)
 }
 
-// validatePublicationTableScope rejects an explicit table-level publication
-// list whose views need relations outside that list. The subscriber resolves
-// every relation inside the persisted view SQL against the publication's table
-// list, so a view whose dependency closure is incomplete would accept CREATE
-// PUBLICATION/CREATE DATABASE ... FROM and then fail on every query (issue
-// #27767). tableNames are the deduplicated requested members; ctx is bound to
-// the source account of dbName and bh is inside the publication transaction.
+// validatePublicationTableScope checks the explicit publication members and
+// the dependency closure of their Views. Same-database dependencies can stay
+// private, but missing or unsupported sources must not make CREATE PUBLICATION
+// or CREATE DATABASE ... FROM accept a definition that cannot bind.
+// tableNames are the deduplicated requested members; ctx is bound to the
+// source account of dbName and bh is inside the publication transaction.
+// Neither the walk nor the binding probes add members to the publication.
 // targetAccountIDs are the accounts that may subscribe to the publication.
 //
-// Membership only proves that a relation of the requested name exists: after
+// The name walk only proves the dependency names exist: after
 // the closure walk every selected view is also bound through its stored
 // definition - the same persisted-view binding a subscriber repeats on every
 // query - inside the caller's transaction as pure metadata binding, so a view
@@ -139,7 +138,7 @@ func publicationBackgroundLowerCaseTableNames(ctx context.Context, bh Background
 // statements, and RC advances the catalog snapshot per statement while ALTER
 // VIEW and ALTER TABLE need only the shared database lock this transaction
 // already holds. A view redefined between those statements could pass
-// membership through its old definition and the probe through its new one,
+// the name walk through its old definition and the probe through its new one,
 // and schema changes are split across the catalog's own identity fields:
 // row-replacing alters allocate a new rel_id while leaving kind and definition
 // text untouched, and an in-place ALTER TABLE RENAME COLUMN preserves the
@@ -168,16 +167,15 @@ func validatePublicationTableScope(
 		if err != nil {
 			return err
 		}
-		boundViews, err := publicationScopeWalkViews(
+		boundViews, checked, err := publicationScopeWalkViews(
 			ctx, bh, dbName, tableNames, targetAccountIDs, sourceAccountID, relations,
 			sessionLowerCaseTableNames)
 		if err != nil {
 			return err
 		}
 		if len(boundViews) > 0 {
-			// Every relation of each view survived the name and membership
-			// checks; now prove the stored definitions still bind the
-			// current catalog.
+			// Dependency names are independent of the public table list. Prove
+			// that all stored definitions still bind the current catalog.
 			if err := validatePublicationViewBindings(ctx, bh, dbName, boundViews); err != nil {
 				return err
 			}
@@ -187,7 +185,7 @@ func validatePublicationTableScope(
 			return err
 		}
 		changed := ""
-		for _, name := range tableNames {
+		for _, name := range checked {
 			if latest[name] != relations[name] {
 				changed = name
 				break
@@ -209,8 +207,8 @@ func validatePublicationTableScope(
 const publicationScopeMaxValidationAttempts = 3
 
 // publicationScopeWalkViews proves every requested view's dependency closure
-// stays inside the requested membership, using the relation snapshot read by
-// the caller, and returns the views that must still pass the binding probe.
+// stays in the permitted catalog domain. It returns the views to bind and
+// the relations whose identities must stay stable across those probes.
 // sessionLowerCaseTableNames is the validating session's own case mode; it
 // is the resolution context for definitions stored before relations recorded
 // their creation-time mode, the same mode the DDL session and every
@@ -224,8 +222,10 @@ func publicationScopeWalkViews(
 	sourceAccountID uint32,
 	relations map[string]publicationRelation,
 	sessionLowerCaseTableNames int64,
-) ([]string, error) {
-	included := make(map[string]struct{}, len(tableNames))
+) ([]string, []string, error) {
+	checked := append([]string(nil), tableNames...)
+	explicit := make(map[string]struct{}, len(tableNames))
+	seenPrivate := make(map[string]struct{})
 	pendingViews := make([]string, 0, len(tableNames))
 	for _, name := range tableNames {
 		relation, ok := relations[name]
@@ -233,9 +233,9 @@ func publicationScopeWalkViews(
 			// The inherited table list of an ALTER that switches the source
 			// database is checked here; CREATE/ALTER TABLE lists were already
 			// checked against SHOW TABLES.
-			return nil, moerr.NewInternalErrorf(ctx, "table '%s' not exists", name)
+			return nil, nil, moerr.NewInternalErrorf(ctx, "table '%s' not exists", name)
 		}
-		included[name] = struct{}{}
+		explicit[name] = struct{}{}
 		if relation.relKind == catalog.SystemViewRel {
 			pendingViews = append(pendingViews, name)
 		}
@@ -252,13 +252,13 @@ func publicationScopeWalkViews(
 		visitedViews[viewName] = struct{}{}
 		boundViews = append(boundViews, viewName)
 
-		refs, err := publicationViewRelationRefs(ctx, relations[viewName].viewDef, dbName, sourceAccountID, viewName, sessionLowerCaseTableNames)
+		refs, err := publicationViewRelationRefs(ctx, relations[viewName].viewDef, dbName, sourceAccountID, viewName, sessionLowerCaseTableNames, nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for _, ref := range refs {
 			if ref.foreign {
-				return nil, moerr.NewInternalErrorf(ctx,
+				return nil, nil, moerr.NewInternalErrorf(ctx,
 					"table-level publication for database '%s' cannot publish view '%s': it depends on relation '%s.%s' bound to another account, subscription, or snapshot",
 					dbName, viewName, ref.database, ref.relation)
 			}
@@ -268,36 +268,45 @@ func publicationScopeWalkViews(
 				// subscriber accounts can actually resolve them.
 				available, err := publicationSystemRelationAvailable(ctx, bh, ref.database, ref.relation, targetAccountIDs)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if !available {
-					return nil, moerr.NewInternalErrorf(ctx,
+					return nil, nil, moerr.NewInternalErrorf(ctx,
 						"table-level publication for database '%s' cannot publish view '%s': system relation '%s.%s' is not available to its subscriber accounts",
 						dbName, viewName, ref.database, ref.relation)
 				}
 				continue
 			}
 			if ref.database != dbName {
-				return nil, moerr.NewInternalErrorf(ctx,
+				return nil, nil, moerr.NewInternalErrorf(ctx,
 					"table-level publication for database '%s' cannot publish view '%s': it depends on relation '%s.%s' outside the publication database",
 					dbName, viewName, ref.database, ref.relation)
 			}
-			if _, ok := relations[ref.relation]; !ok {
-				return nil, moerr.NewInternalErrorf(ctx,
+			relation, exists := relations[ref.relation]
+			if !exists {
+				return nil, nil, moerr.NewInternalErrorf(ctx,
 					"view '%s' depends on table '%s' which does not exist in database '%s'",
 					viewName, ref.relation, dbName)
 			}
-			if _, ok := included[ref.relation]; !ok {
-				return nil, moerr.NewInternalErrorf(ctx,
-					"table-level publication for database '%s' must include table '%s' required by view '%s'",
-					dbName, ref.relation, viewName)
+			if _, listed := explicit[ref.relation]; listed {
+				continue // All explicit Views were enqueued at entry.
 			}
-			if relations[ref.relation].relKind == catalog.SystemViewRel {
+			if _, seen := seenPrivate[ref.relation]; seen {
+				continue
+			}
+			if !publicationAllowsPrivateRelation(relation.relKind) {
+				return nil, nil, moerr.NewNotSupportedf(ctx,
+					"published view '%s' cannot use private relation '%s.%s' of kind '%s'",
+					viewName, dbName, ref.relation, relation.relKind)
+			}
+			seenPrivate[ref.relation] = struct{}{}
+			checked = append(checked, ref.relation)
+			if relation.relKind == catalog.SystemViewRel {
 				pendingViews = append(pendingViews, ref.relation)
 			}
 		}
 	}
-	return boundViews, nil
+	return boundViews, checked, nil
 }
 
 // validatePublicationViewBindings binds one published view through its stored
@@ -500,11 +509,8 @@ func publicationSystemRelationAvailable(
 	relation string,
 	targetAccountIDs []uint32,
 ) (bool, error) {
-	if strings.EqualFold(database, catalog.MO_CATALOG) {
-		switch strings.ToLower(relation) {
-		case catalog.MO_DATABASE, catalog.MO_TABLES, catalog.MO_COLUMNS:
-			return true, nil
-		}
+	if publicationSharedCatalogRelation(database, relation) {
+		return true, nil
 	}
 
 	sql := fmt.Sprintf(
@@ -563,6 +569,30 @@ func publicationSystemRelationAvailable(
 		}
 	}
 	return true, nil
+}
+
+func publicationSharedCatalogRelation(database, relation string) bool {
+	if strings.EqualFold(database, catalog.MO_CATALOG) {
+		switch strings.ToLower(relation) {
+		case catalog.MO_DATABASE, catalog.MO_TABLES, catalog.MO_COLUMNS:
+			return true
+		}
+	}
+	return false
+}
+
+// publicationSystemRelationAvailableToAccount is the binding-time check. It
+// does not retrieve or accumulate catalog rows owned by unrelated tenants.
+func publicationSystemRelationAvailableToAccount(ctx context.Context, bh BackgroundExec, database, relation string, account uint32) (bool, error) {
+	sql := fmt.Sprintf(`select 1 from mo_catalog.mo_tables where reldatabase = '%s' and relname = '%s' and (account_id = %d or relkind = '%s') limit 1`,
+		sanitizeSQLInput(database), sanitizeSQLInput(relation), account, catalog.SystemClusterRel)
+	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
+	bh.ClearExecResultSet()
+	if err := bh.Exec(systemCtx, sql); err != nil {
+		return false, err
+	}
+	results, err := getResultSet(systemCtx, bh)
+	return execResultArrayHasData(results), err
 }
 
 // publicationProvisionedSystemRelations is built once per process from the
@@ -721,11 +751,10 @@ func isPublicationSharedSystemRelation(database, relation string) bool {
 // binder-resolved dependencies; older persisted definitions fall back to
 // parsing the view SQL with the same CTE-aware collector used by database
 // clone, so aliases and CTE names are never reported as catalog relations.
-// The statement is parsed on both paths: a qualified reference to the
-// publication database is accepted by the binder but a subscriber routes only
-// unqualified references through the subscription (query_builder keeps the
-// creation namespace for qualified names), so such a view would publish
-// successfully and fail on every subscriber query.
+// The statement is parsed on both paths because dependency snapshots do not
+// record SQL qualification. DDL still rejects same-database qualified names.
+// For an already admitted subscription, only a current explicit member may
+// be read through such a name; the normal dependency checks still apply.
 func publicationViewRelationRefs(
 	ctx context.Context,
 	viewDef string,
@@ -733,18 +762,23 @@ func publicationViewRelationRefs(
 	sourceAccountID uint32,
 	viewName string,
 	sessionLowerCaseTableNames int64,
+	sub *plan.SubscriptionMeta,
 ) ([]publicationRelationRef, error) {
+	var subscriptionName string
+	if sub != nil {
+		subscriptionName = sub.SubName
+	}
 	var viewData plan.ViewData
 	if err := json.Unmarshal([]byte(viewDef), &viewData); err != nil {
 		return nil, err
 	}
-	parsedRefs, err := parsePublicationViewRelationRefs(ctx, &viewData, dbName, viewName, sessionLowerCaseTableNames)
+	parsedRefs, err := parsePublicationViewRelationRefs(ctx, &viewData, dbName, viewName, sessionLowerCaseTableNames, subscriptionName)
 	if err != nil {
 		return nil, err
 	}
 	for _, ref := range parsedRefs {
-		if ref.qualified && ref.database == dbName {
-			return nil, moerr.NewInternalErrorf(ctx,
+		if ref.qualified && ref.database == dbName && (sub == nil || !pubsub.InSubMetaTables(sub, ref.relation)) {
+			return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 				"table-level publication for database '%s' cannot publish view '%s': view references relation '%s.%s' with a qualified name, which its subscriber accounts cannot resolve",
 				dbName, viewName, ref.database, ref.relation)
 		}
@@ -768,12 +802,22 @@ func publicationViewRelationRefs(
 	return refs, nil
 }
 
+// publicationViewScopeError is for a definition known to violate the scope
+// rules, not for failures while attempting to check the definition.
+func publicationViewScopeError(ctx context.Context, subscriptionName, viewName, format string, args ...any) error {
+	if subscriptionName != "" {
+		return moerr.NewBadView(ctx, subscriptionName, viewName)
+	}
+	return moerr.NewInternalErrorf(ctx, format, args...)
+}
+
 func parsePublicationViewRelationRefs(
 	ctx context.Context,
 	viewData *plan.ViewData,
 	dbName string,
 	viewName string,
 	sessionLowerCaseTableNames int64,
+	subscriptionName string,
 ) ([]publicationRelationRef, error) {
 	// The parse mode is the resolution context of the whole walk chain: the
 	// creation-time mode recorded by the binder when it persisted the
@@ -854,7 +898,7 @@ func parsePublicationViewRelationRefs(
 		// on every query. Detection is a pure syntax walk: the validation
 		// never executes the function, so it can never consume a sequence
 		// value.
-		return nil, moerr.NewInternalErrorf(ctx,
+		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it calls sequence function '%s', and sequence objects do not resolve through subscriptions",
 			dbName, viewName, collector.sequenceFunctions[0])
 	}
@@ -873,7 +917,7 @@ func parsePublicationViewRelationRefs(
 		// validator would otherwise admit a permanently unqueryable view after
 		// publication and subscription creation both succeed. Reject the call
 		// before any catalog write.
-		return nil, moerr.NewInternalErrorf(ctx,
+		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it reads table function '%s', which resolves its source through the executing account and does not operate through subscriptions",
 			dbName, viewName, collector.tableFunctions[0])
 	}
@@ -890,7 +934,7 @@ func parsePublicationViewRelationRefs(
 		// captured - the literals never appear as relation references - so
 		// including the base relations proves nothing. Reject the call before
 		// any catalog write.
-		return nil, moerr.NewInternalErrorf(ctx,
+		return nil, publicationViewScopeError(ctx, subscriptionName, viewName,
 			"table-level publication for database '%s' cannot publish view '%s': it calls function '%s', which resolves its source relation through the executing account and does not operate through subscriptions",
 			dbName, viewName, collector.relationResolvingFunctions[0])
 	}

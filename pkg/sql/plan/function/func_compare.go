@@ -1708,6 +1708,10 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return !a.EQ(&b)
 		})
+	case types.T_enum:
+		return opBinaryFixedFixedToFixed[types.Enum, types.Enum, bool](parameters, rs, proc, length, func(a, b types.Enum) bool {
+			return a != b
+		})
 	case types.T_year:
 		return notEqualFixed[types.MoYear](parameters, rs, proc, length)
 	}

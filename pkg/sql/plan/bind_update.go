@@ -190,10 +190,10 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{allEqual})
 }
 
-// Parameterized compound ENUM/SET values must bind in the UPDATE row scope;
-// normalization can then select the converter from the bound result type.
-func (builder *QueryBuilder) deferSpecialUpdateConversion(typ plan.Type, expr tree.Expr) bool {
-	if !isEnumOrSetPlanType(&typ) ||
+// A parameterized SET expression must retain its source type until the final
+// assignment conversion, rather than inheriting the SET bitmap's numeric type.
+func (builder *QueryBuilder) deferSetUpdateNumericContext(typ plan.Type, expr tree.Expr) bool {
+	if !isSetPlanType(&typ) ||
 		(!builder.isReusablePlan() && preparedSourceBindings(builder.GetContext()) == nil) {
 		return false
 	}
@@ -323,7 +323,7 @@ func (builder *QueryBuilder) appendSequentialSingleTableUpdateAssignments(
 		_, columnAssignment := unwrapParenExpr(astExpr).(*tree.UnresolvedName)
 		if target := tableDef.Cols[columnIndex].Typ; (useNumericAssignmentContext(target, ignore) ||
 			columnAssignment && isEnumOrSetPlanType(&target)) &&
-			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSpecialUpdateConversion(target, astExpr) {
+			!isPreparedAssignmentParam(builder, astExpr) && !builder.deferSetUpdateNumericContext(target, astExpr) {
 			rhsBinder.numericTargetType = &target
 		}
 		rhs, err := rhsBinder.BindExpr(astExpr, 0, true)
@@ -610,19 +610,11 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				}
 			}
 
-			deferSpecial := false
+			deferNumericContext := false
 			_, columnAssignment := unwrapParenExpr(updateExpr).(*tree.UnresolvedName)
 			for _, colDef := range tableDef.Cols {
 				if colDef.Name == colName {
-					deferSpecial = builder.deferSpecialUpdateConversion(colDef.Typ, updateExpr)
-					// A column assignment must bind in the source row scope.
-					// Projection supplies the storage type for the later cast.
-					if isEnumOrSetPlanType(&colDef.Typ) && !deferSpecial && !columnAssignment {
-						updateExpr, err = wrapAstExprForMySQLSpecialType(builder.GetContext(), colDef.Typ, updateExpr)
-						if err != nil {
-							return 0, err
-						}
-					}
+					deferNumericContext = builder.deferSetUpdateNumericContext(colDef.Typ, updateExpr)
 
 					if colDef.Typ.AutoIncr {
 						if constExpr, ok := updateExpr.(*tree.NumVal); ok {
@@ -646,7 +638,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 			oldPos := oldColName2Idx[alias+"."+colName]
 			if typ := tableDef.Cols[tableDef.Name2ColIndex[colName]].Typ; (useNumericAssignmentContext(typ, stmt.Ignore) ||
-				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferSpecial && !isPreparedAssignmentParam(builder, updateExpr) {
+				columnAssignment && isEnumOrSetPlanType(&typ)) && !deferNumericContext && !isPreparedAssignmentParam(builder, updateExpr) {
 				updateNumericTargets[oldPos] = typ
 			}
 			newColName2Idx[alias+"."+colName] = oldPos
@@ -5150,7 +5142,8 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 		newType.Id == oldType.Id && newType.Enumvalues == oldType.Enumvalues
 	sameGeometry := isGeometryPlanType(&newType) && isGeometryPlanType(&oldType) &&
 		makeTypeByPlan2Type(newType).Eq(makeTypeByPlan2Type(oldType))
-	if sameLabels || sameGeometry {
+	sameYear := newType.Id == int32(types.T_year) && oldType.Id == newType.Id
+	if sameLabels || sameGeometry || sameYear {
 		// Both arms are already normalized to the destination storage
 		// type. Select the exact value without ordinary SQL IF coercion.
 		newType.NotNullable = newType.NotNullable && oldType.NotNullable

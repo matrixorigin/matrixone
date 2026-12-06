@@ -461,9 +461,16 @@ func makeGroupAgg(
 	extraInformation any,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
-	exec, err := makeAgg(
-		mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
-		legacyDecimalSumState, legacyDecimalSumResult, param...)
+	var exec AggFuncExec
+	var err error
+	if !legacyDecimalSumState && !legacyDecimalSumResult && groupSumDecimal64(aggID, isDistinct, param) {
+		// A group operator's SUM keeps no count.
+		exec = newSumDecimal64Exec(mg, aggID, param[0])
+	} else {
+		exec, err = makeAgg(
+			mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
+			legacyDecimalSumState, legacyDecimalSumResult, param...)
+	}
 	if err != nil {
 		return nil, err
 	}
