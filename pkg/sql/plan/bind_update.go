@@ -491,6 +491,20 @@ func (builder *QueryBuilder) newSequentialUpdateProjectionBinder(
 	return ctx, binder
 }
 
+// bindUpdateAutomaticValue applies the current UPDATE statement's policy to
+// the stored ON UPDATE expression before it is guarded by the row image.
+func (builder *QueryBuilder) bindUpdateAutomaticValue(col *plan.ColDef, ignore bool) (*plan.Expr, error) {
+	ctx := builder.GetContext()
+	expr := DeepCopyExpr(col.OnUpdate.Expr)
+	if err := replaceFuncId(ctx, expr); err != nil {
+		return nil, err
+	}
+	if isAttributedDecimalPlanType(col.Typ) {
+		return rePoliceUnsignedDecimalAssignmentBoundary(ctx, expr, ignore, builder.compCtx.GetProcess())
+	}
+	return expr, nil
+}
+
 func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext, dmlCtx *DMLContext) (rootID int32, err error) {
 	if err := validateUpdateWindowFunctions(builder.compCtx, stmt); err != nil {
 		return 0, err
@@ -956,18 +970,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if _, assigned := newColName2Idx[qualifiedName]; assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
 				continue
 			}
-			newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-			if err = replaceFuncId(builder.GetContext(), newDefExpr); err != nil {
-				return 0, err
-			}
-			if isAttributedDecimalPlanType(col.Typ) {
-				// Replay the persisted admission boundary under this
-				// statement's ignore policy instead of reusing the
-				// DDL-authored one verbatim.
-				if newDefExpr, err = rePoliceUnsignedDecimalAssignmentBoundary(
-					builder.GetContext(), newDefExpr, stmt.Ignore, builder.compCtx.GetProcess()); err != nil {
-					return 0, err
-				}
+			newDefExpr, bindErr := builder.bindUpdateAutomaticValue(col, stmt.Ignore)
+			if bindErr != nil {
+				return 0, bindErr
 			}
 			oldPos := oldColName2Idx[qualifiedName]
 			newPos := oldPos
@@ -3361,6 +3366,7 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignments(
 					newColName2Idx,
 					assignedColsByTarget,
 					targetBranchActivePos,
+					false,
 					nil,
 				)
 			}
@@ -3643,6 +3649,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		candidateNewColName2Idx,
 		assignedColsByTarget,
 		targetBranchActivePos,
+		true,
 		&candidateSource,
 	)
 	if err != nil {
@@ -3886,8 +3893,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		// prefix with the same calculation the final map uses, so CHECK, FK and
 		// unique admission evaluate the image the final accepted write stores.
 		// A mixed column whose earlier explicit contribution was accepted
-		// keeps that value. Attributed decimal automatics keep their
-		// pre-existing per-alias admission composition.
+		// keeps that value.
 		for _, contribution := range candidateSource.contributions {
 			if contribution.targetIdx != targetIdx {
 				continue
@@ -3935,23 +3941,6 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					return 0, nil, notErr
 				}
 				explicitKeptExpr = notExpr
-			}
-			if isAttributedDecimalPlanType(contributionCol.Typ) {
-				// The raw per-alias value replays the unsigned-decimal
-				// admission boundary under the statement's ignore policy; it
-				// applies exactly once here and only where no earlier
-				// explicit contribution was accepted.
-				valueExpr := &plan.Expr{
-					Typ: currentNode.ProjectList[contribution.outputValuePos].Typ,
-					Expr: &plan.Expr_Col{Col: &plan.ColRef{
-						RelPos: 0, ColPos: contribution.outputValuePos,
-					}},
-				}
-				applyErr := applyContributionMirror(contribution, valueExpr, explicitKeptExpr)
-				if applyErr != nil {
-					return 0, nil, applyErr
-				}
-				continue
 			}
 			var anyChanged *plan.Expr
 			for _, updatedColName := range groupAssignedColNames {
@@ -4056,9 +4045,9 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 				// No other assigned column can drive the refresh here.
 				continue
 			}
-			onUpdateDefExpr := DeepCopyExpr(contributionCol.OnUpdate.Expr)
-			if replaceErr := replaceFuncId(builder.GetContext(), onUpdateDefExpr); replaceErr != nil {
-				return 0, nil, replaceErr
+			onUpdateDefExpr, bindErr := builder.bindUpdateAutomaticValue(contributionCol, true)
+			if bindErr != nil {
+				return 0, nil, bindErr
 			}
 			oldPosThis := candidateOldColName2Idx[ownerAlias+"."+contribution.colName]
 			oldExprThis := &plan.Expr{
@@ -4442,9 +4431,6 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		if col.OnUpdate == nil || col.OnUpdate.Expr == nil {
 			continue
 		}
-		if isAttributedDecimalPlanType(col.Typ) {
-			continue
-		}
 		hasAutomatic, hasExplicit := false, false
 		var explicitPresent *plan.Expr
 		for _, oneContribution := range contribsByCol[colName] {
@@ -4575,9 +4561,9 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 		if anyChanged == nil {
 			continue
 		}
-		newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-		if replaceErr := replaceFuncId(builder.GetContext(), newDefExpr); replaceErr != nil {
-			return 0, nil, replaceErr
+		newDefExpr, bindErr := builder.bindUpdateAutomaticValue(col, true)
+		if bindErr != nil {
+			return 0, nil, bindErr
 		}
 		derived, deriveErr := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
 			anyChanged,
@@ -5090,6 +5076,7 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 	newColName2Idx map[string]int32,
 	assignedColsByTarget map[int]map[string]struct{},
 	targetBranchActivePos []int32,
+	ignore bool,
 	candidateSource *physicalTargetCandidateSource,
 ) (int32, *plan.Node, error) {
 	if err := builder.checkPlanningCanceled(); err != nil {
@@ -5547,12 +5534,6 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		if col.OnUpdate == nil || col.OnUpdate.Expr == nil {
 			continue
 		}
-		if isAttributedDecimalPlanType(col.Typ) {
-			// The automatic per-alias path replays the unsigned-decimal
-			// admission boundary under the statement's ignore policy; keep
-			// that composition untouched here.
-			continue
-		}
 		hasAutomatic, hasExplicit := false, false
 		var explicitPresent *plan.Expr
 		for _, contribution := range contributions {
@@ -5646,9 +5627,9 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 		if anyChanged == nil {
 			continue
 		}
-		newDefExpr := DeepCopyExpr(col.OnUpdate.Expr)
-		if err := replaceFuncId(builder.GetContext(), newDefExpr); err != nil {
-			return 0, nil, err
+		newDefExpr, bindErr := builder.bindUpdateAutomaticValue(col, ignore)
+		if bindErr != nil {
+			return 0, nil, bindErr
 		}
 		derived, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
 			anyChanged,
