@@ -24,12 +24,16 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-// BenchmarkCountFill measures COUNT(*) and COUNT(col) per input row. A grouped
-// aggregate fills in chunks of hashmap.UnitLimit rows; a scalar aggregate
-// fills one group in bulk. The groups come in a random order, in runs of 32
-// rows of one group, or sorted. The small batches are the ones a filter leaves
-// behind. The column has no NULLs, one every 17th row, one every 1000th row,
-// or is a constant or a constant NULL.
+// BenchmarkCountFill measures COUNT(*) and COUNT(col) per input row. The
+// grouped shapes call BatchFill in chunks of hashmap.UnitLimit rows. The
+// "scalar" shape calls BulkFill with the whole batch. Without GROUP BY, the
+// group operator does that for a COUNT(*) that is its only aggregate; it fills
+// a COUNT(col) with BatchFill, every row in group 1, which is the "groups=1"
+// shape. COUNT(col) reaches BulkFill only on the sorted ROLLUP path, when an
+// aggregate of the list cannot reuse a single group. The groups come in a
+// random order, in runs of 32 rows of one group, or sorted. The small batches
+// are the ones a filter leaves behind. The column has no NULLs, one every 17th
+// row, one every 1000th row, or is a constant or a constant NULL.
 func BenchmarkCountFill(b *testing.B) {
 	const rows = 8192
 	type shape struct {
@@ -134,8 +138,9 @@ func BenchmarkCountFill(b *testing.B) {
 }
 
 // BenchmarkCountBulkFillWindow measures BulkFill of COUNT(col) on a read-only
-// window of 8192 rows, as the sorted ROLLUP path fills it, per input row. The
-// column has no NULLs or one every 17th row.
+// window of 8192 rows, as the sorted ROLLUP path fills it when an aggregate of
+// its list cannot reuse a single group, per input row. The column has no NULLs
+// or one every 17th row.
 func BenchmarkCountBulkFillWindow(b *testing.B) {
 	const rows = 8192
 	for _, mode := range []string{"column", "nullable"} {
