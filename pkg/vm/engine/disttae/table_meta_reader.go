@@ -567,7 +567,9 @@ func (r *TableMetaReader) collectDataOfAObjsAndInMem(
 		objRelData.GetBlockInfoSlice(),
 		nil,
 		false,
-		engine.Policy_SkipUncommitedInMemory,
+		// Materialized rows receive new RowIDs. Apply the caller's deletes
+		// before that rewrite; they cannot match the new RowIDs afterwards.
+		engine.Policy_CheckAll,
 		engine.GeneralLocalDataSource,
 	)
 	if err != nil {
