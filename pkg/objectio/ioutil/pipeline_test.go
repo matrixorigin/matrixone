@@ -102,6 +102,81 @@ func TestNewIOPipeline(t *testing.T) {
 
 }
 
+type prefetchTestScheduler struct {
+	schedule func(*tasks.Job) error
+	calls    int
+}
+
+func (s *prefetchTestScheduler) Schedule(job *tasks.Job) error {
+	s.calls++
+	return s.schedule(job)
+}
+
+func (s *prefetchTestScheduler) Stop() {}
+
+func stopQueueForTest(t *testing.T, queue sm.Queue) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		queue.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queue did not stop")
+	}
+}
+
+func TestSchedulerPrefetchRejectsStoppedWaitQueue(t *testing.T) {
+	p := &IoPipeline{}
+	p.waitQ = sm.NewSafeQueue(1, 1, p.onWait)
+	p.waitQ.Start()
+	stopQueueForTest(t, p.waitQ)
+	scheduler := &prefetchTestScheduler{schedule: func(*tasks.Job) error { return nil }}
+	p.prefetch.scheduler = scheduler
+
+	job := getJob(context.Background(), "stopped", tasks.JTAny, func(context.Context) *tasks.JobResult {
+		return &tasks.JobResult{}
+	})
+	p.schedulerPrefetch(job)
+	require.Zero(t, scheduler.calls, "a stopped waiter must reject the job before worker admission")
+}
+
+func TestSchedulerPrefetchCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		scheduleErr error
+		wantRun     int
+	}{
+		{name: "success", wantRun: 1},
+		{name: "schedule failure", scheduleErr: moerr.NewInternalErrorNoCtx("injected schedule failure")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &IoPipeline{}
+			p.waitQ = sm.NewSafeQueue(1, 1, p.onWait)
+			p.waitQ.Start()
+			scheduler := &prefetchTestScheduler{schedule: func(job *tasks.Job) error {
+				if tc.scheduleErr == nil {
+					go job.Run()
+				}
+				return tc.scheduleErr
+			}}
+			p.prefetch.scheduler = scheduler
+			ran := make(chan struct{}, 1)
+			job := getJob(context.Background(), tc.name, tasks.JTAny, func(context.Context) *tasks.JobResult {
+				ran <- struct{}{}
+				return &tasks.JobResult{}
+			})
+
+			p.schedulerPrefetch(job)
+			stopQueueForTest(t, p.waitQ)
+			require.Equal(t, 1, scheduler.calls)
+			require.Equal(t, tc.wantRun, len(ran))
+		})
+	}
+}
+
 func TestStartAfterStopCreatesActivePipeline(t *testing.T) {
 	const sid = "pipeline-restart"
 	rt.SetupServiceBasedRuntime(sid, rt.DefaultRuntime())
