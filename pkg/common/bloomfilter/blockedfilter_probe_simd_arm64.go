@@ -41,32 +41,39 @@ func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []
 	}
 }
 
-// blockedFilterTest checks a key's eight words as two NEON vectors: one
+// blockedFilterTestHashes checks a key's eight words as two NEON vectors: one
 // multiply and one per-lane shift make four bit masks at once.
-func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	if len(keys) == 0 {
-		return
-	}
-	result = result[:len(keys)]
+func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
 	mask := uint64(len(blocks) - 1)
+	found = found[:len(hashes)]
 	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
 	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
 	one := archsimd.BroadcastUint32x4(1)
-	prev, r := ^keys[0], uint8(0)
-	for i, k := range keys {
-		if k != prev {
-			h := blockedFilterHash(uint64(int64(k)))
-			b := &blocks[(h>>32)&mask]
-			hv := archsimd.BroadcastUint32x4(uint32(h))
-			bitLo := one.Shift(hv.Mul(saltLo).ShiftAllRight(27).BitsToInt32())
-			bitHi := one.Shift(hv.Mul(saltHi).ShiftAllRight(27).BitsToInt32())
-			missing := bitLo.AndNot(archsimd.LoadUint32x4(b[0:4])).Or(bitHi.AndNot(archsimd.LoadUint32x4(b[4:8])))
-			r = 0
-			if missing.ReduceMax() == 0 {
-				r = 1
-			}
-			prev = k
-		}
-		result[i] = r
+	for i, h := range hashes {
+		found[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one)
 	}
+}
+
+// blockedFilterTestKeys hashes and checks each key in one pass.
+func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	mask := uint64(len(blocks) - 1)
+	result = result[:len(keys)]
+	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
+	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
+	one := archsimd.BroadcastUint32x4(1)
+	for i, k := range keys {
+		h := blockedFilterHash(uint64(int64(k)))
+		result[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one)
+	}
+}
+
+func blockedFilterTestBlock(b *[8]uint32, h32 uint32, saltLo, saltHi, one archsimd.Uint32x4) uint8 {
+	hv := archsimd.BroadcastUint32x4(h32)
+	bitLo := one.Shift(hv.Mul(saltLo).ShiftAllRight(27).BitsToInt32())
+	bitHi := one.Shift(hv.Mul(saltHi).ShiftAllRight(27).BitsToInt32())
+	missing := bitLo.AndNot(archsimd.LoadUint32x4(b[0:4])).Or(bitHi.AndNot(archsimd.LoadUint32x4(b[4:8])))
+	if missing.ReduceMax() == 0 {
+		return 1
+	}
+	return 0
 }

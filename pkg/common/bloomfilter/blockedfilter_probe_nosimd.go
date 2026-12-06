@@ -20,6 +20,10 @@ func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []
 	blockedFilterAddScalar(blocks, keys, nulls)
 }
 
-func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	blockedFilterTestScalar(blocks, keys, result)
+func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
+	blockedFilterTestHashesScalar(blocks, hashes, found)
+}
+
+func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	blockedFilterTestKeysScalar(blocks, keys, result)
 }

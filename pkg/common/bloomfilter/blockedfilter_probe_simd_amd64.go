@@ -45,36 +45,42 @@ func blockedFilterAddAVX2[T blockedFilterInt](blocks [][8]uint32, keys []T, null
 	}
 }
 
-// blockedFilterTest checks a key's eight words as one AVX2 vector, when the
-// CPU has AVX2, and falls back to the scalar loop otherwise.
-func blockedFilterTest[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+// blockedFilterTestHashes checks a key's eight words as one AVX2 vector,
+// when the CPU has AVX2, and falls back to the scalar loop otherwise.
+func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8) {
 	if !blockedFilterAVX2 {
-		blockedFilterTestScalar(blocks, keys, result)
+		blockedFilterTestHashesScalar(blocks, hashes, found)
 		return
 	}
-	blockedFilterTestAVX2(blocks, keys, result)
-}
-
-func blockedFilterTestAVX2[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
-	if len(keys) == 0 {
-		return
-	}
-	result = result[:len(keys)]
 	mask := uint64(len(blocks) - 1)
+	found = found[:len(hashes)]
 	salt := archsimd.LoadUint32x8Array(&blockedFilterSalt)
 	one := archsimd.BroadcastUint32x8(1)
-	prev, r := ^keys[0], uint8(0)
-	for i, k := range keys {
-		if k != prev {
-			h := blockedFilterHash(uint64(int64(k)))
-			b := &blocks[(h>>32)&mask]
-			bit := one.ShiftLeft(archsimd.BroadcastUint32x8(uint32(h)).Mul(salt).ShiftAllRight(27))
-			r = 0
-			if bit.AndNot(archsimd.LoadUint32x8Array(b)).IsZero() {
-				r = 1
-			}
-			prev = k
-		}
-		result[i] = r
+	for i, h := range hashes {
+		found[i] = blockedFilterTestBlockAVX2(&blocks[(h>>32)&mask], uint32(h), salt, one)
 	}
+}
+
+// blockedFilterTestKeys hashes and checks each key in one pass.
+func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	if !blockedFilterAVX2 {
+		blockedFilterTestKeysScalar(blocks, keys, result)
+		return
+	}
+	mask := uint64(len(blocks) - 1)
+	result = result[:len(keys)]
+	salt := archsimd.LoadUint32x8Array(&blockedFilterSalt)
+	one := archsimd.BroadcastUint32x8(1)
+	for i, k := range keys {
+		h := blockedFilterHash(uint64(int64(k)))
+		result[i] = blockedFilterTestBlockAVX2(&blocks[(h>>32)&mask], uint32(h), salt, one)
+	}
+}
+
+func blockedFilterTestBlockAVX2(b *[8]uint32, h32 uint32, salt, one archsimd.Uint32x8) uint8 {
+	bit := one.ShiftLeft(archsimd.BroadcastUint32x8(h32).Mul(salt).ShiftAllRight(27))
+	if bit.AndNot(archsimd.LoadUint32x8Array(b)).IsZero() {
+		return 1
+	}
+	return 0
 }
