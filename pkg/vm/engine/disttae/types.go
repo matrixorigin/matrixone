@@ -176,6 +176,16 @@ type IDGenerator interface {
 
 type EngineOptions func(*Engine)
 
+func WithFullCatalogSubscription(full bool) EngineOptions {
+	return func(e *Engine) { e.config.lazyCatalogSubscription = !full }
+}
+
+func WithCatalogIdlePolicy(mode string, ttl time.Duration, retain []uint32) EngineOptions {
+	return func(e *Engine) {
+		e.config.idleMode, e.config.idleTTL, e.config.retainAccounts = mode, ttl, slices.Clone(retain)
+	}
+}
+
 // WithWorkspaceAccountingChecksForTest enables workspace invariant checks
 // independently of the process logger. It is intended for test engines only.
 func WithWorkspaceAccountingChecksForTest() EngineOptions {
@@ -275,6 +285,10 @@ type Engine struct {
 
 	config struct {
 		checkWorkspaceAccounting bool
+		lazyCatalogSubscription  bool
+		idleMode                 string
+		idleTTL                  time.Duration
+		retainAccounts           []uint32
 		insertEntryMaxCount      int
 		commitWorkspaceThreshold uint64
 		writeWorkspaceThreshold  uint64

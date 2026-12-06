@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/morpc"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -730,6 +731,17 @@ func handlePipelineMessage(receiver *messageReceiverOnServer) (err error) {
 		defer registrations.cleanup()
 		receiver.colexecServer.RecordBuiltPipeline(receiver.clientSession, receiver.messageId, runCompile.proc)
 
+		if engine.TracksTenantCatalog(runCompile.e) {
+			runCompile.remoteCatalogPins = new(engine.TenantCatalogPins)
+			defer func() {
+				runCompile.remoteCatalogPins.Close()
+				runCompile.remoteCatalogPins = nil
+			}()
+		}
+		if runErr = runCompile.prepareRemoteTenantCatalog(runCompile.proc.Ctx, nil); runErr != nil {
+			return runErr
+		}
+
 		// running pipeline.
 		if runErr = TryMarkQueryRunning(runCompile, runCompile.proc.GetTxnOperator()); runErr != nil {
 			return runErr
@@ -1147,6 +1159,29 @@ func (receiver *messageReceiverOnServer) acquireMessage() (*pipeline.Message, er
 		message.AcceptedBatchCreditBytes = bytes
 	}
 	return message, nil
+}
+
+func (c *Compile) prepareRemoteTenantCatalog(ctx context.Context, at *timestamp.Timestamp) error {
+	activator, ok := c.e.(engine.TenantCatalogActivator)
+	if !ok {
+		return nil
+	}
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return err
+	}
+	// Sys catalog replay bootstraps the engine and may itself send pipelines.
+	if accountID == catalog.System_Account {
+		return nil
+	}
+	if at != nil {
+		return engine.EnsureTenantCatalogHistory(ctx, c.e, accountID, *at)
+	}
+	// Remote operators can resolve names without authenticating a local session.
+	if c.remoteCatalogPins != nil {
+		return c.remoteCatalogPins.Hold(ctx, c.e, accountID)
+	}
+	return activator.ActivateTenantCatalog(ctx, accountID)
 }
 
 // newCompile make and return a new compile to run a pipeline.

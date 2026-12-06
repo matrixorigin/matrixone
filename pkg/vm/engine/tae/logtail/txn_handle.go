@@ -263,6 +263,7 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 		Attrs:        b.attrs[batchIdx],
 		Bat:          apiBat,
 	}
+	b.annotateLazyCatalogEntryAccountSummary(entry, bat)
 	ts := b.txn.GetPrepareTS().ToTimestamp()
 	tableID := &api.TableID{
 		AccId:         b.currentAccID,
@@ -289,6 +290,75 @@ func (b *TxnLogtailRespBuilder) buildLogtailEntry(tid, dbid uint64, tableName, d
 		}
 	}
 	b.currentLogtail.Commands = append(b.currentLogtail.Commands, *entry)
+}
+
+func (b *TxnLogtailRespBuilder) annotateLazyCatalogEntryAccountSummary(
+	entry *api.Entry,
+	bat *batch.BatchWithDeletes,
+) {
+	if entry == nil || bat == nil || !pkgcatalog.IsLazyCatalogTableID(entry.GetTableId()) {
+		return
+	}
+
+	switch entry.GetEntryType() {
+	case api.Entry_Insert, api.Entry_Update:
+		accountID, ok := batchSingleAccountID(bat, entry.Attrs)
+		if !ok {
+			return
+		}
+		pkgcatalog.SetLazyCatalogEntryAccountSummary(entry, accountID)
+	case api.Entry_Delete:
+		accountID, ok, err := batchSingleCPKeyAccountID(bat, entry.Attrs)
+		if err != nil {
+			panic(err)
+		}
+		if !ok {
+			return
+		}
+		pkgcatalog.SetLazyCatalogEntryAccountSummary(entry, accountID)
+	}
+}
+
+func batchSingleAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, bool) {
+	attrIdx := pkgcatalog.FindBatchAttrIndex(attrs, pkgcatalog.SystemDBAttr_AccID)
+	if attrIdx < 0 || bat.Length() == 0 {
+		return 0, false
+	}
+
+	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.Vecs[attrIdx])
+	if len(accounts) == 0 {
+		return 0, false
+	}
+
+	first := accounts[0]
+	for row := 1; row < len(accounts); row++ {
+		if accounts[row] != first {
+			// Mixed-account batch (e.g., from restore). Don't set
+			// entry-level summary; TN filter will fall back to row-level.
+			return 0, false
+		}
+	}
+	return first, true
+}
+
+func batchSingleCPKeyAccountID(bat *batch.BatchWithDeletes, attrs []string) (uint32, bool, error) {
+	idx := pkgcatalog.FindCatalogDeletePKIndex(attrs)
+	if idx < 0 || bat.Length() == 0 {
+		return 0, false, nil
+	}
+	var first uint32
+	for row := 0; row < bat.Length(); row++ {
+		id, err := pkgcatalog.DecodeLazyCatalogAccountFromCPKey(bat.Vecs[idx].GetBytesAt(row))
+		if err != nil {
+			return 0, false, err
+		}
+		if row == 0 {
+			first = id
+		} else if id != first {
+			return 0, false, nil
+		}
+	}
+	return first, true, nil
 }
 
 func (b *TxnLogtailRespBuilder) rotateTable(aid uint32, dbName, tableName string, dbid, tid uint64, pkSeqnum uint16) {

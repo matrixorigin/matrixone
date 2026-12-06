@@ -387,6 +387,7 @@ select * from acc01_snap;
 10  ¦  m  ¦  null
 drop snapshot if exists snap01;
 create snapshot snap01 for account acc01;
+set @snap01_account_id = (select account_id from mo_catalog.mo_account where account_name = 'acc01');
 show snapshots;
 ➤ SNAPSHOT_NAME[12,64,0]  ¦  TIMESTAMP[12,65535,0]  ¦  SNAPSHOT_LEVEL[12,65535,0]  ¦  ACCOUNT_NAME[12,300,0]  ¦  DATABASE_NAME[12,5000,0]  ¦  TABLE_NAME[12,5000,0]  𝄀
 snap01  ¦  2026-10-10 18:17:37.840804999  ¦  account  ¦  acc01
@@ -398,7 +399,7 @@ No database selected
 select count(*) from mo_catalog.mo_tables{snapshot = 'snap01'} where reldatabase = 'test01';
 ➤ count(*)[-5,64,0]  𝄀
 1
-select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01';
+select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01' and account_id = @snap01_account_id;
 ➤ dat_id[-5,64,0]  ¦  datname[12,5000,0]  ¦  dat_catalog_name[12,5000,0]  ¦  dat_createsql[12,5000,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  created_time[93,19,0]  ¦  account_id[4,32,0]  ¦  dat_type[12,32,0]  𝄀
 275076  ¦  test01  ¦  def  ¦  create database test01  ¦  2  ¦  2  ¦  2026-10-11 02:17:37  ¦  5
 select attname from mo_catalog.mo_columns{snapshot = 'snap01'} where att_database = 'test01';
@@ -412,7 +413,7 @@ drop database test01;
 select count(*) from mo_catalog.mo_tables{snapshot = 'snap01'} where reldatabase = 'test01';
 ➤ count(*)[-5,64,0]  𝄀
 1
-select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01';
+select * from mo_catalog.mo_database{snapshot = 'snap01'} where datname = 'test01' and account_id = @snap01_account_id;
 ➤ dat_id[-5,64,0]  ¦  datname[12,5000,0]  ¦  dat_catalog_name[12,5000,0]  ¦  dat_createsql[12,5000,0]  ¦  owner[4,32,0]  ¦  creator[4,32,0]  ¦  created_time[93,19,0]  ¦  account_id[4,32,0]  ¦  dat_type[12,32,0]  𝄀
 275076  ¦  test01  ¦  def  ¦  create database test01  ¦  2  ¦  2  ¦  2026-10-11 02:17:37  ¦  5
 select attname from mo_catalog.mo_columns{snapshot = 'snap01'} where att_database = 'test01';

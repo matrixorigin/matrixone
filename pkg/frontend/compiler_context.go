@@ -121,6 +121,7 @@ func (tcc *TxnCompilerContext) NewViewDescriptionCompilerContext(
 		execCopy.proc.GetSessionInfo().CompilerContext = child
 	}
 	return child, func() {
+		defer execCopy.releaseCatalogPins()
 		child.Close()
 		if execCopy.proc != nil {
 			execCopy.proc.Free()
@@ -138,6 +139,29 @@ func (tcc *TxnCompilerContext) Close() {
 	tcc.execCtx = nil
 	tcc.snapshot = nil
 	tcc.views = nil
+}
+
+func (tcc *TxnCompilerContext) holdCatalog(ctx context.Context, id uint32) error {
+	tcc.mu.Lock()
+	exec := tcc.execCtx
+	if exec == nil {
+		tcc.mu.Unlock()
+		return context.Canceled
+	}
+	eng := exec.ses.GetTxnHandler().GetStorage()
+	if !engine.TracksTenantCatalog(eng) {
+		tcc.mu.Unlock()
+		if a, ok := eng.(engine.TenantCatalogActivator); ok {
+			return a.ActivateTenantCatalog(ctx, id)
+		}
+		return nil
+	}
+	if exec.catalogPinsOwner != exec {
+		exec.catalogPins, exec.catalogPinsOwner = new(engine.TenantCatalogPins), exec
+	}
+	pins := exec.catalogPins
+	tcc.mu.Unlock()
+	return pins.Hold(ctx, eng, id)
 }
 
 func (tcc *TxnCompilerContext) GetLowerCaseTableNames() int64 {
@@ -2306,7 +2330,22 @@ func (tcc *TxnCompilerContext) GetSubscriptionMeta(dbName string, snapshot *plan
 	}
 	bh := tcc.getOrCreateBackExec(tempCtx)
 	bh.ClearExecResultSet()
-	return getSubscriptionMeta(tempCtx, dbName, tcc.GetSession(), txn, bh)
+	sub, err := getSubscriptionMeta(tempCtx, dbName, tcc.GetSession(), txn, bh)
+	if err != nil {
+		return nil, err
+	}
+
+	// Lazy catalog: if this is a subscription database, ensure the
+	// publisher's account catalog is activated on this CN so that any
+	// subsequent catalog queries (show tables, desc, select) can see
+	// the publisher's table metadata.
+	if sub != nil && sub.AccountId != 0 {
+		if err = tcc.holdCatalog(tempCtx, uint32(sub.AccountId)); err != nil {
+			return nil, err
+		}
+	}
+
+	return sub, nil
 }
 
 // GetSubscriptionMetadata returns every active subscription schema visible to
@@ -2542,7 +2581,18 @@ func (tcc *TxnCompilerContext) ResolveSnapshotWithSnapshotName(snapshotName stri
 	if snapshot := tcc.GetSnapshot(); snapshot != nil && snapshot.GetTenant() != nil {
 		tenantCtx = defines.AttachAccount(tenantCtx, snapshot.Tenant.TenantID, GetAdminUserId(), GetAccountAdminRoleId())
 	}
-	return doResolveSnapshotWithSnapshotName(tenantCtx, tcc.GetSession(), snapshotName)
+	snap, err := doResolveSnapshotWithSnapshotName(tenantCtx, tcc.GetSession(), snapshotName)
+	if err != nil {
+		return nil, err
+	}
+
+	if snap.GetTenant() != nil && snap.GetTS() != nil {
+		if err = ensureAccountCatalogHistory(tenantCtx, tcc.GetSession(), snap.Tenant.TenantID, *snap.TS); err != nil {
+			return nil, err
+		}
+	}
+
+	return snap, nil
 }
 
 func (tcc *TxnCompilerContext) CheckTimeStampValid(ts int64) (bool, error) {

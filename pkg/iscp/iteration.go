@@ -89,6 +89,12 @@ func ExecuteIterationWithRuntime(
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Hour, moerr.CauseISCPIterationTimeout)
 	defer cancel()
 
+	// The worker may run on a CN where the source tenant has never logged in.
+	release, err := engine.AcquireTenantCatalog(ctx, cnEngine, iterCtx.accountID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	nowTs := cnEngine.LatestLogtailAppliedTime()
 	createByOpt := client.WithTxnCreateBy(
 		0,
