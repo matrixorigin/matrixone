@@ -21,7 +21,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"go.uber.org/zap"
 )
@@ -44,7 +43,6 @@ func RegisterAppConfig(appConfig *AppConfig) {
 type TmpFileService struct {
 	closed    atomic.Bool
 	closeOnce sync.Once
-	closeDone chan struct{}
 	FileService
 	apps   map[string]*AppFS
 	appsMu sync.RWMutex
@@ -63,14 +61,7 @@ func NewTmpFileService(name, rootPath string, gcInterval time.Duration) (*TmpFil
 	tmpServiceMu.Lock()
 	defer tmpServiceMu.Unlock()
 	if tmpService != nil {
-		if !tmpService.closed.Load() {
-			return tmpService, nil
-		}
-		select {
-		case <-tmpService.closeDone:
-		default:
-			return nil, moerr.NewInvalidStateNoCtx("temporary file service is closing")
-		}
+		return tmpService, nil
 	}
 	service, err := newTmpFS(name, rootPath, gcInterval)
 	if err != nil {
@@ -95,7 +86,6 @@ func newTmpFS(name, rootPath string, gcInterval time.Duration) (*TmpFileService,
 		FileService: etlfs,
 		gcInterval:  gcInterval,
 		apps:        make(map[string]*AppFS),
-		closeDone:   make(chan struct{}),
 	}
 	var ctx context.Context
 	ctx, service.cancel = context.WithCancel(context.Background())
@@ -205,7 +195,6 @@ func (fs *TmpFileService) tmpFileServiceGCTicker(ctx context.Context) {
 func (fs *TmpFileService) Close(ctx context.Context) {
 	fs.closeOnce.Do(func() {
 		fs.closed.Store(true)
-		defer close(fs.closeDone)
 		fs.cancel()
 		fs.wg.Wait()
 		fs.FileService.Close(ctx)

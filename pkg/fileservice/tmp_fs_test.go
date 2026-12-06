@@ -95,6 +95,7 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 	ctx := context.Background()
 	tmpServiceMu.Lock()
 	previous := tmpService
+	tmpService = nil
 	tmpServiceMu.Unlock()
 	if previous != nil {
 		previous.Close(ctx)
@@ -118,20 +119,29 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 
 	entered := make(chan struct{})
 	proceed := make(chan struct{})
-	result := make(chan error, 1)
+	type constructorResult struct {
+		fs  *TmpFileService
+		err error
+	}
+	result := make(chan constructorResult, 1)
 	var enteredOnce, proceedOnce sync.Once
 	t.Cleanup(func() {
 		proceedOnce.Do(func() { close(proceed) })
 		fs.Close(ctx)
+		tmpServiceMu.Lock()
+		if tmpService == fs {
+			tmpService = nil
+		}
+		tmpServiceMu.Unlock()
 	})
 	app, err := fs.GetOrCreateApp(&AppConfig{
 		Name: "constructor-during-gc",
 		GCFn: func(string, FileService) (bool, error) {
 			enteredOnce.Do(func() { close(entered) })
 			<-proceed
-			_, err := NewTmpFileService("TMP", root, time.Millisecond)
+			instance, err := NewTmpFileService("TMP", root, time.Millisecond)
 			select {
-			case result <- err:
+			case result <- constructorResult{fs: instance, err: err}:
 			default:
 			}
 			return false, nil
@@ -154,8 +164,9 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 	require.Eventually(t, fs.closed.Load, 5*time.Second, time.Millisecond)
 	proceedOnce.Do(func() { close(proceed) })
 	select {
-	case err := <-result:
-		require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+	case result := <-result:
+		require.NoError(t, result.err)
+		require.Same(t, fs, result.fs, "a closing singleton must not be replaced while another holder may still reference it")
 	case <-time.After(5 * time.Second):
 		t.Fatal("constructor waited for the GC callback that called it")
 	}
@@ -167,13 +178,13 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 
 	next, err := NewTmpFileService("TMP", root, time.Hour)
 	require.NoError(t, err)
-	require.NotSame(t, fs, next)
+	require.Same(t, fs, next, "closed production singleton behavior remains stable")
 	var callers sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		callers.Add(1)
 		go func() {
 			defer callers.Done()
-			next.Close(ctx)
+			fs.Close(ctx)
 		}()
 	}
 	callers.Wait()
