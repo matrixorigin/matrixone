@@ -367,6 +367,67 @@ func TestApplyIndicesForSortUsingIvfflat_PushdownOptimization(t *testing.T) {
 	})
 }
 
+func TestIvfExplicitPreProducerKeepsVarcharPKRange(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		volatile bool
+	}{
+		{"repeatable", false},
+		{"volatile residual", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, _, scan, scanID, index := newIvfIncludeModeTestBuilder(t)
+			scan.TableDef.Cols[0].Typ = plan.Type{Id: int32(types.T_varchar), Width: 32, NotNullable: true}
+			tag := scan.BindingTags[0]
+			pk := GetColExpr(scan.TableDef.Cols[0].Typ, tag, 0)
+			note := GetColExpr(scan.TableDef.Cols[4].Typ, tag, 4)
+			pkRange, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "between", []*plan.Expr{
+				pk, makePlan2StringConstExprWithType("00000002"), makePlan2StringConstExprWithType("00000202"),
+			})
+			require.NoError(t, err)
+			scalar, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "=", []*plan.Expr{note, makePlan2StringConstExprWithType("text")})
+			require.NoError(t, err)
+			scan.FilterList = []*plan.Expr{pkRange, scalar}
+			if tc.volatile {
+				randExpr, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "rand", nil)
+				require.NoError(t, err)
+				randFilter, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "<", []*plan.Expr{randExpr, makePlan2Float64ConstExprWithType(0.5)})
+				require.NoError(t, err)
+				require.True(t, scalarResultMayChangeWhenRepeated(randFilter))
+				scan.FilterList = append(scan.FilterList, randFilter)
+			}
+			ctx := newIvfIncludeModeVectorSortContext(scan, scanID, "pre", 0, 4)
+			_, err = builder.applyIndicesForSortUsingIvfflat(scanID, ctx, index, nil, nil)
+			require.NoError(t, err)
+			search := findIvfTableFunctionNode(builder, ctx.projNode.Children[0])
+			require.NotNil(t, search)
+			require.Contains(t, search.TblFuncExprList[2].GetLit().GetSval(), "between")
+			require.Len(t, search.RuntimeFilterProbeList, 1)
+			filterTag := search.RuntimeFilterProbeList[0].Tag
+
+			for _, node := range builder.qry.Nodes {
+				build := node.GetRuntimeFilterBuildList()
+				if len(build) != 1 || build[0].Tag != filterTag {
+					continue
+				}
+				project := builder.qry.Nodes[node.Children[1]]
+				producer := builder.qry.Nodes[project.Children[0]]
+				require.NotEqual(t, tag, producer.BindingTags[0])
+				reboundRange := DeepCopyExpr(pkRange)
+				replaceColRefTag(reboundRange, tag, producer.BindingTags[0])
+				if tc.volatile {
+					require.NotContains(t, producer.FilterList, reboundRange)
+				} else {
+					require.Contains(t, producer.FilterList, reboundRange)
+				}
+				require.NotContains(t, scan.FilterList, pkRange)
+				return
+			}
+			t.Fatal("IVF membership producer not found")
+		})
+	}
+}
+
 func TestApplyIndicesForSortUsingIvfflat_OuterScanRegularIndexPreservesProtection(t *testing.T) {
 	baseMockCtx := NewMockCompilerContext(false)
 	mockCtx := &customMockCompilerContext{
