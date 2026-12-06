@@ -337,6 +337,11 @@ func (expr *FunctionExpressionExecutor) doFold(proc *process.Process, atRuntime 
 
 	expr.folded.needFoldingCheck = false
 	expr.folded.canFold = false
+	if expr.fid == function.JSON_SEARCH {
+		// Runtime SQL mode and the active document rows determine whether
+		// arguments may be evaluated. Folding children here bypasses that mask.
+		return nil
+	}
 	if expr.fid == function.IFF || expr.fid == function.CASE || expr.fid == function.COALESCE ||
 		(expr.fid == function.ELT && int32(expr.overloadID) == 1) {
 		if expr.volatile || (!atRuntime && expr.timeDependent) {

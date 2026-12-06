@@ -104,12 +104,12 @@ func TestRuntimeEvaluationBoundariesKeepExistingFamilies(t *testing.T) {
 	// Freeze the admitted families across the complete registry. Another
 	// annotation must not silently change existing expression-folding policy.
 	for id := int32(0); id < FUNCTION_END_NUMBER; id++ {
-		want := id == TEMPORAL_DATETIME_BOUND || id == TEMPORAL_TIMESTAMP_BOUND
+		want := id == TEMPORAL_DATETIME_BOUND || id == TEMPORAL_TIMESTAMP_BOUND || id == JSON_SEARCH
 		require.Equal(t, want, RequiresRuntimeEvaluation(call(id, 0)), "family %d", id)
 	}
 	require.False(t, RequiresRuntimeEvaluation(nil))
 	require.False(t, ContainsRuntimeBound(nil))
-	for _, id := range []int32{TEMPORAL_DATETIME_BOUND, TEMPORAL_TIMESTAMP_BOUND} {
+	for _, id := range []int32{TEMPORAL_DATETIME_BOUND, TEMPORAL_TIMESTAMP_BOUND, JSON_SEARCH} {
 		require.True(t, RequiresRuntimeEvaluation(call(id, 0)))
 		malformed := call(id, math.MaxInt32)
 		require.True(t, RequiresRuntimeEvaluation(malformed), "folding must preserve the function-family boundary")

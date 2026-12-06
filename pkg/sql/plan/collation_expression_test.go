@@ -965,6 +965,7 @@ func TestPatternBinaryColumnCastTieRestored(t *testing.T) {
 	}{
 		{"select s like cast('alice%' as binary) from collation_binary_tie", 0},
 		{"select cast('alice%' as binary) like s from collation_binary_tie", 0},
+		{"select json_search('[\"A\",\"a\"]', 'one', s, cast('!' as binary)) from collation_binary_tie", 0},
 		{"select s not like cast('alice%' as binary) from collation_binary_tie", 0},
 		{"select find_in_set(s, cast('alice,bob' as binary)) from collation_binary_tie", 0},
 		{"select find_in_set(cast('Alice' as binary), s) from collation_binary_tie", 0},
