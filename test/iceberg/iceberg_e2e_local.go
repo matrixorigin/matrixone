@@ -448,13 +448,17 @@ func (r *caseRunner) yearPartitionDateCase(ctx context.Context) caseResult {
 
 func (r *caseRunner) identityPartitionDateCase(ctx context.Context) caseResult {
 	table := fmt.Sprintf("%s.%s", ident(r.cfg.Database), ident("identity_partition_tiny"))
+	fullSQL := fmt.Sprintf("SELECT id FROM %s ORDER BY id", table)
+	equalitySQL := fmt.Sprintf("SELECT id FROM %s WHERE capture_day = DATE '2026-06-01' ORDER BY id", table)
 	rangeSQL := fmt.Sprintf("SELECT id FROM %s WHERE capture_day >= DATE '2026-06-01' AND capture_day < DATE '2026-06-02' ORDER BY id", table)
 	sqls := []string{
 		fmt.Sprintf("INSERT INTO %s VALUES (1,DATE '2026-06-01'),(2,DATE '2026-06-01'),(3,DATE '2026-06-02')", table),
-		fmt.Sprintf("SELECT id FROM %s ORDER BY id", table),
-		fmt.Sprintf("SELECT id FROM %s WHERE capture_day = DATE '2026-06-01' ORDER BY id", table),
+		fullSQL,
+		equalitySQL,
 		rangeSQL,
-		"EXPLAIN ANALYZE " + rangeSQL,
+		"EXPLAIN VERBOSE " + fullSQL,
+		"EXPLAIN VERBOSE " + equalitySQL,
+		"EXPLAIN VERBOSE " + rangeSQL,
 	}
 	if _, err := r.db.ExecContext(ctx, sqls[0]); err != nil {
 		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, nil, nil, err.Error())
@@ -471,16 +475,48 @@ func (r *caseRunner) identityPartitionDateCase(ctx context.Context) caseResult {
 	if !sameLines(expected, actual) {
 		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, "identity partition date filter result mismatch")
 	}
-	explain, err := queryLines(ctx, r.db, sqls[4])
-	if err != nil {
-		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, err.Error())
+	selected := make([]int, 3)
+	details := map[string]string{}
+	for i, stmt := range sqls[4:] {
+		explain, err := queryLines(ctx, r.db, stmt)
+		if err != nil {
+			return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, err.Error())
+		}
+		selected[i], err = explainBlockNum(explain)
+		if err != nil {
+			return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, "EXPLAIN VERBOSE omitted selected data-task count")
+		}
+		details[[]string{"full", "equality", "range"}[i]+"_explain"] = strings.Join(explain, "\n")
 	}
-	if !linesContain(explain, "IcebergDataFilesPruned:") {
-		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, "EXPLAIN ANALYZE omitted identity DATE pruning evidence")
+	if selected[0] <= 0 || selected[1] <= 0 || selected[2] <= 0 || selected[1] >= selected[0] || selected[2] >= selected[0] {
+		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual,
+			fmt.Sprintf("identity DATE pruning not observed: full=%d equality=%d range=%d", selected[0], selected[1], selected[2]))
 	}
-	return passedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, map[string]string{
-		"explain": strings.Join(explain, "\n"),
-	})
+	details["full_data_tasks_selected"] = strconv.Itoa(selected[0])
+	details["equality_data_tasks_selected"] = strconv.Itoa(selected[1])
+	details["equality_data_tasks_pruned"] = strconv.Itoa(selected[0] - selected[1])
+	details["range_data_tasks_selected"] = strconv.Itoa(selected[2])
+	details["range_data_tasks_pruned"] = strconv.Itoa(selected[0] - selected[2])
+	return passedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, details)
+}
+
+func explainBlockNum(lines []string) (int, error) {
+	const marker = "blockNum="
+	for _, line := range lines {
+		start := strings.Index(line, marker)
+		if start < 0 {
+			continue
+		}
+		value := line[start+len(marker):]
+		if end := strings.IndexAny(value, " )"); end >= 0 {
+			value = value[:end]
+		}
+		tasks, err := strconv.Atoi(value)
+		if err == nil {
+			return tasks, nil
+		}
+	}
+	return 0, fmt.Errorf("blockNum not found")
 }
 
 func (r *caseRunner) mergeOnReadDeleteCase(ctx context.Context) caseResult {

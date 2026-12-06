@@ -1180,15 +1180,17 @@ func TestLocalE2EIdentityPartitionDateCase(t *testing.T) {
 
 	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
 	expectIdentityPartitionDateQueries(mock)
-	mock.ExpectQuery("EXPLAIN ANALYZE SELECT id FROM").
-		WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("Iceberg: IcebergDataFilesPruned:1"))
+	expectIdentityPartitionDateExplains(mock, 2, 1, 1)
 
 	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
 	if result.Status != "passed" {
 		t.Fatalf("identity partition date case failed: %+v", result)
 	}
-	if !strings.Contains(result.Details["explain"], "IcebergDataFilesPruned:1") {
-		t.Fatalf("identity pruning detail missing: %+v", result.Details)
+	if result.Details["equality_data_tasks_pruned"] != "1" || result.Details["range_data_tasks_pruned"] != "1" {
+		t.Fatalf("identity pruning details missing: %+v", result.Details)
+	}
+	if !strings.Contains(result.Details["equality_explain"], "blockNum=1") || !strings.Contains(result.Details["range_explain"], "blockNum=1") {
+		t.Fatalf("identity explain details missing: %+v", result.Details)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
@@ -1201,15 +1203,21 @@ func TestLocalE2EIdentityPartitionDateCaseRequiresPruningEvidence(t *testing.T) 
 
 	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
 	expectIdentityPartitionDateQueries(mock)
-	mock.ExpectQuery("EXPLAIN ANALYZE SELECT id FROM").
-		WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("Iceberg: residual_filter=true"))
+	expectIdentityPartitionDateExplains(mock, 2, 2, 1)
 
 	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
-	if result.Status != "failed" || !strings.Contains(result.Error, "identity DATE pruning evidence") {
+	if result.Status != "failed" || !strings.Contains(result.Error, "identity DATE pruning not observed") {
 		t.Fatalf("expected missing pruning evidence failure, got %+v", result)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func expectIdentityPartitionDateExplains(mock sqlmock.Sqlmock, selected ...int) {
+	for _, tasks := range selected {
+		mock.ExpectQuery("EXPLAIN VERBOSE SELECT id FROM").
+			WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("External Scan (cost=1 blockNum=" + strconv.Itoa(tasks) + ")"))
 	}
 }
 
