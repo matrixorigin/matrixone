@@ -4196,6 +4196,31 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// Row-dependent candidates cannot use the shared candidate-set matcher or
+	// zone-map extrema: neither represents pairs of values from the same row.
+	{
+		functionId: PREFIX_IN_ROW,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) < 2 {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			for _, input := range inputs {
+				if input.Oid != types.T_varchar && input.Oid != types.T_varbinary && input.Oid != types.T_any {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
+			}
+			return newCheckResultWithSuccess(0)
+		},
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_bool.ToType() },
+			newOp:      func() executeLogicOfOverload { return prefixInRow },
+		}},
+	},
+
 	// function `prefix_between`
 	{
 		functionId: PREFIX_BETWEEN,

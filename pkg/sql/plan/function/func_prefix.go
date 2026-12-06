@@ -95,6 +95,12 @@ func newImplPrefixIn() *implPrefixIn {
 func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.ready = true
 	op.hasNull = rvec.HasNull()
+	if rvec.IsConst() && rvec.Length() > 0 {
+		if !rvec.IsNull(0) {
+			op.vals = [][]byte{rvec.CloneBytesAt(0)}
+		}
+		return
+	}
 	op.vals = make([][]byte, 0, rvec.Length())
 	for i := 0; i < rvec.Length(); i++ {
 		if rvec.IsNull(uint64(i)) {
@@ -122,6 +128,42 @@ func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
 		return types.PrefixCompare(lval, op.vals[j])
 	})
 	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
+}
+
+// prefixInRow compares each row with its own candidates. The shared-set
+// matcher remains responsible for materialized index and runtime-filter sets.
+func prefixInRow(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	lhsValue := vector.GenerateFunctionStrParameter(parameters[0])
+	candidates := make([]vector.FunctionParameterWrapper[types.Varlena], len(parameters)-1)
+	for i, parameter := range parameters[1:] {
+		candidates[i] = vector.GenerateFunctionStrParameter(parameter)
+	}
+	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
+	nulls := result.GetResultVector().GetNulls()
+	for i := range length {
+		row := uint64(i)
+		lhs, isNull := lhsValue.GetStrValue(row)
+		if isNull {
+			nulls.Add(row)
+			res[i] = false
+			continue
+		}
+		matched, hasNull := false, false
+		for _, candidate := range candidates {
+			rhs, isNull := candidate.GetStrValue(row)
+			if isNull {
+				hasNull = true
+			} else if bytes.HasPrefix(lhs, rhs) {
+				matched = true
+				break
+			}
+		}
+		res[i] = matched
+		if !matched && hasNull {
+			nulls.Add(row)
+		}
+	}
+	return nil
 }
 
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
@@ -166,13 +208,15 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	}
 
 	if op.hasNull {
+		lcol, larea := vector.MustVarlenaRawData(lvec)
+		lNulls := lvec.GetNulls()
 		for i := range length {
-			if lvec.IsNull(uint64(i)) {
+			if lNulls.Contains(uint64(i)) {
 				res[i] = false
 				rNulls.Add(uint64(i))
 				continue
 			}
-			matched := op.matchesPrefix(lvec.GetBytesAt(i))
+			matched := op.matchesPrefix(lcol[i].GetByteSlice(larea))
 			res[i] = matched
 			if !matched {
 				rNulls.Add(uint64(i))

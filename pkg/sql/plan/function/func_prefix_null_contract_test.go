@@ -30,6 +30,7 @@ type prefixInNullContractCase struct {
 	lhsConst  bool
 	rhsValues []string
 	rhsNulls  []bool
+	rhsConst  bool
 	rhsSorted bool
 	want      []bool
 	wantNulls []bool
@@ -57,11 +58,22 @@ func runPrefixInNullContractCase(t *testing.T, tc prefixInNullContractCase) {
 	}
 	defer lhs.Free(proc.Mp())
 
-	rhs := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
-	defer rhs.Free(proc.Mp())
-	for i, value := range tc.rhsValues {
-		require.NoError(t, vector.AppendBytes(rhs, []byte(value), tc.rhsNulls[i], proc.Mp()))
+	var rhs *vector.Vector
+	if tc.rhsConst {
+		if tc.rhsNulls[0] {
+			rhs = vector.NewConstNull(types.T_varchar.ToType(), len(tc.rhsValues), proc.Mp())
+		} else {
+			var err error
+			rhs, err = vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.rhsValues[0]), len(tc.rhsValues), proc.Mp())
+			require.NoError(t, err)
+		}
+	} else {
+		rhs = vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+		for i, value := range tc.rhsValues {
+			require.NoError(t, vector.AppendBytes(rhs, []byte(value), tc.rhsNulls[i], proc.Mp()))
+		}
 	}
+	defer rhs.Free(proc.Mp())
 	rhs.SetSorted(tc.rhsSorted)
 
 	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
@@ -74,7 +86,41 @@ func runPrefixInNullContractCase(t *testing.T, tc prefixInNullContractCase) {
 	actual := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
 	for i := range tc.lhsValues {
 		require.Equal(t, tc.wantNulls[i], result.GetResultVector().GetNulls().Contains(uint64(i)), "row %d NULL", i)
-		require.Equal(t, tc.want[i], actual[i], "row %d value", i)
+		if !tc.wantNulls[i] {
+			require.Equal(t, tc.want[i], actual[i], "row %d value", i)
+		}
+	}
+}
+
+func TestPrefixInConstantCandidate(t *testing.T) {
+	for _, sorted := range []bool{false, true} {
+		for _, tc := range []struct {
+			prefix string
+			want   []bool
+		}{
+			{prefix: "aa", want: []bool{true, false, true}},
+			{prefix: "", want: []bool{true, true, true}},
+		} {
+			t.Run(fmt.Sprintf("sorted=%v/prefix=%q", sorted, tc.prefix), func(t *testing.T) {
+				runPrefixInNullContractCase(t, prefixInNullContractCase{
+					lhsValues: []string{"aa12", "bb22", "aa33"}, lhsNulls: []bool{false, false, false},
+					rhsValues: []string{tc.prefix, tc.prefix, tc.prefix}, rhsNulls: []bool{false, false, false},
+					rhsConst: true, rhsSorted: sorted, want: tc.want, wantNulls: []bool{false, false, false},
+				})
+			})
+		}
+	}
+}
+
+func TestPrefixInAllNullCandidate(t *testing.T) {
+	for _, constant := range []bool{false, true} {
+		t.Run(fmt.Sprintf("constant=%v", constant), func(t *testing.T) {
+			runPrefixInNullContractCase(t, prefixInNullContractCase{
+				lhsValues: []string{"aa12", "bb22", "aa33"}, lhsNulls: []bool{false, false, false},
+				rhsValues: []string{"", "", ""}, rhsNulls: []bool{true, true, true}, rhsConst: constant,
+				wantNulls: []bool{true, true, true},
+			})
+		})
 	}
 }
 
