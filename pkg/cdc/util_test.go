@@ -1300,3 +1300,26 @@ func Test_narrowVectorCdcRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestCDCFloatLiteralPreservesNegativeZeroDomain(t *testing.T) {
+	negativeZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		name  string
+		oid   types.T
+		value any
+		want  string
+	}{
+		{"float-negative-zero", types.T_float32, float32(negativeZero), "-0e0"},
+		{"double-negative-zero", types.T_float64, negativeZero, "-0e0"},
+		{"float-positive-zero", types.T_float32, float32(0), "0"},
+		{"double-nonzero", types.T_float64, -1.25, "-1.25"},
+		{"null", types.T_float64, nil, "NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ := tc.oid.ToType()
+			got, err := convertColIntoSql(t.Context(), tc.value, &typ, []byte("VALUES("))
+			require.NoError(t, err)
+			require.Equal(t, "VALUES("+tc.want, string(got))
+		})
+	}
+}

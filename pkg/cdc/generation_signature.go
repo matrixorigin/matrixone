@@ -156,6 +156,13 @@ func safeGeneratedExpr(e *plan.Expr, ordinaryOrdinal func(int32) bool, resultTyp
 	}
 	switch n := e.Expr.(type) {
 	case *plan.Expr_Lit:
+		if resultType == types.T_time {
+			if types.T(e.Typ.Id) != types.T_time || n == nil || n.Lit == nil || n.Lit.GetIsnull() {
+				return false
+			}
+			v, ok := n.Lit.Value.(*plan.Literal_Timeval)
+			return ok && v != nil && safeGeneratedTimeValue(types.Time(v.Timeval), e.Typ.Scale)
+		}
 		value, ok := literalExpr(e)
 		if !ok {
 			return false
@@ -194,6 +201,9 @@ func safeGeneratedExpr(e *plan.Expr, ordinaryOrdinal func(int32) bool, resultTyp
 		}
 		name := strings.ToLower(n.F.Func.GetObjName())
 		if name == "cast" {
+			if resultType == types.T_time {
+				return safeGeneratedTimeCast(e, n.F.Args)
+			}
 			// Persisted int arithmetic binds as explicit casts around the
 			// operands and the arithmetic result. Casts are admitted only
 			// with an int-family result and int-family typed arguments, so
@@ -272,6 +282,42 @@ func safeGeneratedExpr(e *plan.Expr, ordinaryOrdinal func(int32) bool, resultTyp
 		return true
 	}
 	return false
+}
+
+// safeGeneratedTimeValue admits only values that fit a TIME column
+// exactly at its declared scale: no clipping, rounding or session warnings.
+func safeGeneratedTimeValue(value types.Time, scale int32) bool {
+	if scale < 0 || scale > 6 || value < -types.MySQLTimeMax || value > types.MySQLTimeMax {
+		return false
+	}
+	// The value is in microseconds. Reject precision discarded by the
+	// declared column scale instead of relying on the sink session mode.
+	unit := types.Time(1)
+	for i := scale; i < 6; i++ {
+		unit *= 10
+	}
+	return value%unit == 0
+}
+
+// safeGeneratedTimeCast is deliberately restricted to a fixed canonical
+// clock literal. Temporal columns, numeric, malformed and date-bearing
+// inputs, and precision-changing casts remain outside the recompute contract.
+func safeGeneratedTimeCast(expr *plan.Expr, args []*plan.Expr) bool {
+	if types.T(expr.Typ.Id) != types.T_time || len(args) != 2 || args[0] == nil || args[1] == nil ||
+		args[1].GetT() == nil || types.T(args[1].Typ.Id) != types.T_time ||
+		args[1].Typ.Scale != expr.Typ.Scale {
+		return false
+	}
+	if oid := types.T(args[0].Typ.Id); oid != types.T_char && oid != types.T_varchar {
+		return false
+	}
+	literal, ok := literalExpr(args[0])
+	text, isString := literal.(string)
+	if !ok || !isString || expr.Typ.Scale < 0 || expr.Typ.Scale > 6 {
+		return false
+	}
+	value, err := types.ParseTime(text, expr.Typ.Scale)
+	return err == nil && safeGeneratedTimeValue(value, expr.Typ.Scale) && value.String2(expr.Typ.Scale) == text
 }
 
 // CDCGeneratedExprSafe reports whether the bound generated expression belongs
@@ -387,6 +433,9 @@ func digestExpr(h *fnv64, e *plan.Expr, depth int) bool {
 		case *plan.Literal_Dval:
 			h.write("d")
 			h.i64(int64(v.Dval))
+		case *plan.Literal_Timeval:
+			h.write("time")
+			h.i64(v.Timeval)
 		default:
 			// Unhandled literal variants never alias to "other": the
 			// signature is incomplete and must fail closed.

@@ -1095,3 +1095,57 @@ func TestCDCSourceHasGeneratedColumn(t *testing.T) {
 		genSigGeneratedStored("g", genSigPersistedAPlusOne(1), int32(types.T_int32)),
 	}))
 }
+
+func TestCDCGeneratedTimeLiteralSafety(t *testing.T) {
+	timeID := int32(types.T_time)
+	stringID := int32(types.T_varchar)
+	cast := func(value *plan.Expr, scale int32) *plan.Expr {
+		marker := genSigTargetType(timeID)
+		marker.Typ.Scale = scale
+		expr := genSigCast(timeID, value, marker)
+		expr.Typ.Scale = scale
+		return expr
+	}
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		safe bool
+	}{
+		{"clock", cast(genSigStrLit("12:34:56", stringID), 0), true},
+		{"fraction", cast(genSigStrLit("-12:34:56.123456", stringID), 6), true},
+		{"range", cast(genSigStrLit("839:00:00", stringID), 0), false},
+		{"rounding", cast(genSigStrLit("12:34:56.1", stringID), 0), false},
+		{"malformed", cast(genSigStrLit("bad", stringID), 0), false},
+		{"date-bearing", cast(genSigStrLit("2026-12-06 12:34:56", stringID), 0), false},
+		{"column", cast(genSigColRef(0, stringID), 0), false},
+		{"timestamp", cast(genSigColRef(0, int32(types.T_timestamp)), 0), false},
+		{"integer", cast(genSigI64(123456), 0), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.safe, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: tc.expr, IsStored: true}, genSigOrdinaryAll(), types.T_time))
+		})
+	}
+}
+
+func TestCDCGeneratedTimeBoundLiteralDigest(t *testing.T) {
+	makeLiteral := func(value int64, scale int32, oid types.T) *plan.Expr {
+		return &plan.Expr{Typ: plan.Type{Id: int32(oid), Scale: scale}, Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_Timeval{Timeval: value}}}}
+	}
+	one := makeLiteral(1_000_000, 0, types.T_time)
+	two := makeLiteral(2_000_000, 0, types.T_time)
+	for _, e := range []*plan.Expr{one, two} {
+		require.True(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: e, IsStored: true}, genSigOrdinaryAll(), types.T_time))
+	}
+	d1, ok1 := CDCColumnTypedDigestFromColDef(genSigGeneratedStored("g", one, int32(types.T_time)), 0)
+	d2, ok2 := CDCColumnTypedDigestFromColDef(genSigGeneratedStored("g", two, int32(types.T_time)), 0)
+	require.True(t, ok1)
+	require.True(t, ok2)
+	require.NotEqual(t, d1, d2)
+	for _, e := range []*plan.Expr{
+		makeLiteral(1_000_001, 0, types.T_time),
+		makeLiteral(int64(types.MySQLTimeMax)+1, 6, types.T_time),
+		makeLiteral(1_000_000, 0, types.T_timestamp),
+	} {
+		require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: e, IsStored: true}, genSigOrdinaryAll(), types.T_time))
+	}
+}
