@@ -3414,7 +3414,7 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 					ctx.GetStatsCache().Set(idxTableDef.TblId, newEqualityObservation(100000, 13))
 				}
 			}
-			colRefCnt := map[[2]int32]int{[2]int32{tag, 1}: 1}
+			colRefCnt := map[[2]int32]int{{tag, 1}: 1}
 			if tc.residual {
 				colRefCnt[[2]int32{tag, 2}] = 1
 			}
