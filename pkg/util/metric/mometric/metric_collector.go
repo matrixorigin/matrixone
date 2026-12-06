@@ -242,19 +242,84 @@ func (s *mfset) GetBatch(ctx context.Context, buf *bytes.Buffer) string {
 var _ MetricCollector = (*metricFSCollector)(nil)
 
 type metricFSCollector struct {
-	*bp.BaseBatchPipe[*pb.MetricFamily, table.ExportRequests]
+	lifecycleMu   sync.Mutex
+	metricPipe    *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
+	cuPipe        *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
 	writerFactory table.WriterFactory
 	opts          collectorOpts
 }
 
-func (c *metricFSCollector) SendMetrics(ctx context.Context, mfs []*pb.MetricFamily) error {
-	for _, mf := range mfs {
-		if err := c.SendItem(ctx, mf); err != nil {
-			return err
+func (c *metricFSCollector) Start(ctx context.Context) bool {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	if !c.metricPipe.Start(ctx) {
+		return false
+	}
+	c.cuPipe.Start(ctx)
+	return true
+}
+
+const metricDrainTimeout = 10 * time.Second
+
+var causeMetricDrain = moerr.NewInternalErrorNoCtx("metric upload drain timed out")
+
+func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	metricDone, stopped := c.metricPipe.Stop(graceful)
+	if !stopped {
+		return nil, false
+	}
+	cuDone, _ := c.cuPipe.Stop(graceful)
+	done := make(chan struct{})
+	drainer, _ := c.writerFactory.(interface {
+		DrainMetricUploads(context.Context, string, string) error
+	})
+	waitAndDrain := func(tbl *table.Table, pipeDone <-chan struct{}) {
+		<-pipeDone
+		if !graceful || drainer == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeoutCause(context.Background(), metricDrainTimeout, causeMetricDrain)
+		defer cancel()
+		if err := drainer.DrainMetricUploads(ctx, tbl.Account, tbl.Table); err != nil {
+			logutil.Errorf("[Metric] pending %s uploads were not drained: %v", tbl.Table, err)
 		}
 	}
-	return nil
+	var drains sync.WaitGroup
+	drains.Go(func() { waitAndDrain(SingleMetricTable, metricDone) })
+	drains.Go(func() { waitAndDrain(SqlStatementCUTable, cuDone) })
+	go func() {
+		drains.Wait()
+		close(done)
+	}()
+	return done, true
 }
+
+func (c *metricFSCollector) SendMetrics(ctx context.Context, mfs []*pb.MetricFamily) error {
+	var sendErr error
+	for _, mf := range mfs {
+		pipe, destination := c.metricPipe, SingleMetricTable.GetName()
+		if mf.GetName() == SqlStatementCUTable.GetName() {
+			pipe, destination = c.cuPipe, SqlStatementCUTable.GetName()
+		}
+		if err := pipe.SendItem(ctx, mf); err != nil {
+			if err == bp.ErrItemQueueFull {
+				v2.GetTraceCollectorDiscardItemCounter(destination).Inc()
+			}
+			if sendErr == nil {
+				sendErr = err
+			}
+		}
+	}
+	return sendErr
+}
+
+const (
+	metricItemQueueCapacity  = 256
+	metricBatchQueueCapacity = 2 // CSV writers may allocate MiB-sized buffers.
+	metricFamiliesPerBatch   = 64
+)
 
 func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOpt) MetricCollector {
 	initOpts := defaultCollectorOpts()
@@ -265,23 +330,30 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 		writerFactory: writerFactory,
 		opts:          initOpts,
 	}
-	pipeOpts := []bp.BaseBatchPipeOpt{bp.PipeWithBatchWorkerNum(c.opts.sqlWorkerNum),
-		bp.PipeWithBufferWorkerNum(1), // only one table
-		bp.PipeWithItemNameFormatter(func(bp.HasName) string {
-			return SingleMetricTable.GetName()
-		}),
+	newPipe := func(tbl *table.Table) *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest] {
+		return bp.NewBaseBatchPipe[*pb.MetricFamily, *table.RowRequest](c,
+			// An unrelated key needs a worker even on small deployments.
+			bp.PipeWithBatchWorkerNum(max(2, c.opts.sqlWorkerNum)),
+			// A full upload retry queue can block until storage recovers.
+			bp.PipeWithGracefulStopTimeout(metricDrainTimeout),
+			bp.PipeWithBoundedQueues{Items: metricItemQueueCapacity, Batches: metricBatchQueueCapacity},
+			bp.PipeWithItemNameFormatter(func(bp.HasName) string { return tbl.GetName() }),
+		)
 	}
-	base := bp.NewBaseBatchPipe[*pb.MetricFamily, table.ExportRequests](c, pipeOpts...)
-	c.BaseBatchPipe = base
+	// Each table has its own publisher. Give it independent queues and
+	// workers so a saturated publisher cannot stall the other table.
+	c.metricPipe = newPipe(SingleMetricTable)
+	c.cuPipe = newPipe(SqlStatementCUTable)
 	return c
 }
 
-func (c *metricFSCollector) NewItemBatchHandler(ctx context.Context) func(batch table.ExportRequests) {
-	return func(batchs table.ExportRequests) {
-		for _, batch := range batchs {
-			if _, err := batch.Handle(); err != nil {
-				logutil.Errorf("[Metric] failed to write, err: %v", err)
-			}
+func (c *metricFSCollector) NewItemBatchHandler(context.Context) func(*table.RowRequest) {
+	return func(batch *table.RowRequest) {
+		if batch == nil {
+			return
+		}
+		if _, err := batch.Handle(); err != nil {
+			logutil.Errorf("[Metric] failed to write, err: %v", err)
 		}
 	}
 }
@@ -289,8 +361,13 @@ func (c *metricFSCollector) NewItemBatchHandler(ctx context.Context) func(batch 
 const bufferInitSize = 128 * mpool.KB
 const backOffThreshold = mpool.MB / bufferInitSize
 
-func (c *metricFSCollector) NewItemBuffer(_ string) bp.ItemBuffer[*pb.MetricFamily, table.ExportRequests] {
+func (c *metricFSCollector) NewItemBuffer(name string) bp.ItemBuffer[*pb.MetricFamily, *table.RowRequest] {
+	tbl := SingleMetricTable
+	if name == SqlStatementCUTable.GetName() {
+		tbl = SqlStatementCUTable
+	}
 	return &mfsetETL{
+		table: tbl,
 		mfset: mfset{
 			Reminder:        bp.NewConstantClock(c.opts.flushInterval),
 			metricThreshold: c.opts.metricThreshold,
@@ -306,6 +383,7 @@ func (c *metricFSCollector) NewItemBuffer(_ string) bp.ItemBuffer[*pb.MetricFami
 type mfsetETL struct {
 	mfset
 	collector *metricFSCollector
+	table     *table.Table
 	// bufferPool adapt backoff strategy
 	bufferPool  *sync.Pool
 	bufferCount atomic.Int32
@@ -313,54 +391,38 @@ type mfsetETL struct {
 	bufferBackOffThreshold int32
 }
 
-// GetBatch implements table.Table.GetBatch.
-// Write metric into two tables: one for metric table, another for sql_statement_cu table.
-func (s *mfsetETL) GetBatch(ctx context.Context, buf *bytes.Buffer) table.ExportRequests {
-	buf.Reset()
+func (s *mfsetETL) Reset() {
+	clear(s.mfs)
+	s.mfset.Reset()
+}
 
+func (s *mfsetETL) ShouldFlush() bool {
+	return len(s.mfs) >= metricFamiliesPerBatch || s.mfset.ShouldFlush()
+}
+
+// GetBatch builds one request for this buffer's destination table.
+func (s *mfsetETL) GetBatch(ctx context.Context, _ *bytes.Buffer) *table.RowRequest {
 	ts := time.Now()
-	writer := make(map[string]table.RowWriter, 2)
-	writeValues := func(row *table.Row) error {
-		w, exist := writer[row.Table.GetName()]
-		if !exist {
-			w = s.collector.writerFactory.GetRowWriter(ctx, row.GetAccount(), row.Table, ts)
-			if setter, ok := (w).(table.BufferSettable); ok && setter.NeedBuffer() {
+	row := s.table.GetRow(ctx)
+	defer row.Free()
+	var writer table.RowWriter
+	writeValues := func() {
+		if writer == nil {
+			writer = s.collector.writerFactory.GetRowWriter(ctx, row.GetAccount(), s.table, ts)
+			if setter, ok := writer.(table.BufferSettable); ok && setter.NeedBuffer() {
 				setter.SetBuffer(s.getBuffer(), s.putBuffer)
 			}
-			writer[row.Table.GetName()] = w
 		}
-		if err := w.WriteRow(row); err != nil {
-			return err
-		}
-		return nil
-	}
-	rows := make(map[string]*table.Row, 2)
-	defer func() {
-		for _, r := range rows {
-			r.Free()
-		}
-	}()
-	getRow := func(metricName string) *table.Row {
-		tbl := SingleMetricTable
-		if metricName == SqlStatementCUTable.GetName() {
-			tbl = SqlStatementCUTable
-		}
-		row, exist := rows[tbl.GetName()]
-		if !exist {
-			row = tbl.GetRow(ctx)
-			rows[tbl.GetName()] = row
-		}
-		return row
+		_ = writer.WriteRow(row)
 	}
 
 	for _, mf := range s.mfs {
 		for _, metric := range mf.Metric {
 			// reserved labels
-			row := getRow(mf.GetName())
 			row.Reset()
 			// table `metric` NEED column `metric_name`
 			// table `sql_statement_cu` NO column `metric_name`
-			if row.Table.GetName() == SingleMetricTable.GetName() {
+			if s.table == SingleMetricTable {
 				row.SetColumnVal(metricNameColumn, table.StringField(mf.GetName()))
 				// Extract account_id from labels for SingleMetricTable
 				var accountId uint32 = 0
@@ -391,18 +453,18 @@ func (s *mfsetETL) GetBatch(ctx context.Context, buf *bytes.Buffer) table.Export
 				time := localTime(metric.GetCollecttime())
 				row.SetColumnVal(metricCollectTimeColumn, table.TimeField(time))
 				row.SetColumnVal(metricValueColumn, table.Float64Field(metric.Counter.GetValue()))
-				_ = writeValues(row)
+				writeValues()
 			case pb.MetricType_GAUGE:
 				time := localTime(metric.GetCollecttime())
 				row.SetColumnVal(metricCollectTimeColumn, table.TimeField(time))
 				row.SetColumnVal(metricValueColumn, table.Float64Field(metric.Gauge.GetValue()))
-				_ = writeValues(row)
+				writeValues()
 			case pb.MetricType_RAWHIST:
 				for _, sample := range metric.RawHist.Samples {
 					time := localTime(sample.GetDatetime())
 					row.SetColumnVal(metricCollectTimeColumn, table.TimeField(time))
 					row.SetColumnVal(metricValueColumn, table.Float64Field(sample.GetValue()))
-					_ = writeValues(row)
+					writeValues()
 				}
 			default:
 				panic(moerr.NewInternalErrorf(ctx, "unsupported metric type %v", mf.GetType()))
@@ -410,12 +472,10 @@ func (s *mfsetETL) GetBatch(ctx context.Context, buf *bytes.Buffer) table.Export
 		}
 	}
 
-	reqs := make([]table.WriteRequest, 0, len(writer))
-	for _, w := range writer {
-		reqs = append(reqs, table.NewRowRequest(w, s /*table.BackOff*/))
+	if writer == nil {
+		return nil
 	}
-
-	return reqs
+	return table.NewRowRequest(writer, s)
 }
 
 func localTime(value int64) time.Time {
