@@ -1002,6 +1002,7 @@ func TestServerProbeOneOrderForRoom(t *testing.T) {
 	order.order = nil
 	order.mu.Unlock()
 
+	waitMemoryHeld(t, fs, 0)
 	freeMemory := holdForegroundBuffer(t, fs, flightBufSize(size))
 	defer freeMemory()
 	frees := probeFillRoom(t, fs)
@@ -1268,7 +1269,7 @@ func TestServerProbeMemoryWithinBudget(t *testing.T) {
 				budget = serverMemoryFloor
 			}
 			require.LessOrEqual(t, peak.Load(), budget, "the memory held never passes the budget")
-			require.Zero(t, probeMemoryHeld(fs))
+			waitMemoryHeld(t, fs, 0)
 			require.Empty(t, fs.diskCache.prefetchObjects.m)
 		})
 	}
@@ -1308,6 +1309,7 @@ func TestServerProbeCallerMemoryBlocksNothing(t *testing.T) {
 		return nil
 	}
 	require.NoError(t, probeOps(), "control")
+	waitMemoryHeld(t, fs, 0)
 
 	streams := openProbeStreams(t, fs, 2, size)
 	defer func() {
@@ -1343,7 +1345,7 @@ func TestServerProbeCallerMemoryBlocksNothing(t *testing.T) {
 	start := time.Now()
 	require.NoError(t, probeOps(), "a read and a write run while caller readers block")
 	require.Less(t, time.Since(start), 2*time.Second)
-	require.Equal(t, held, probeMemoryHeld(fs), "the streams keep their memory")
+	waitMemoryHeld(t, fs, held)
 	openGate()
 	for range blocked {
 		require.NoError(t, <-written)
@@ -1475,6 +1477,13 @@ func probeSetMemory(fs *S3FS, n int64) { fs.server.memoryLimit = n }
 func probeMemoryBudget(fs *S3FS) int64 { return fs.server.memoryBudget() }
 
 func probeMemoryHeld(fs *S3FS) int64 { return heldMemory(fs.diskCache) }
+
+// waitMemoryHeld waits until the memory held of the server of fs is want.
+func waitMemoryHeld(t *testing.T, fs *S3FS, want int64) {
+	t.Helper()
+	require.Eventually(t, func() bool { return probeMemoryHeld(fs) == want }, 5*time.Second, time.Millisecond,
+		"the memory held did not reach %d", want)
+}
 
 func probeMemoryFits(fs *S3FS, n int64) bool { return fs.server.memoryFits(n, foregroundRequest) }
 
