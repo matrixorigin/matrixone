@@ -3615,6 +3615,66 @@ func (builder *QueryBuilder) makeMergedTargetCommittedImageChangedExpr(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{equal})
 }
 
+// addMergedGeneratedImageChanges compares generated values evaluated from the
+// merged user image, not the intermediate results contributed by individual
+// aliases. Missing inputs use the immutable old row, including automatic
+// columns that have not been explicitly assigned. This breaks the dependency
+// cycle between automatic ON UPDATE values and generated columns that read
+// them. After resolving automatic values, the existing final-image projection
+// recomputes the generated columns again using those resolved values.
+func (builder *QueryBuilder) addMergedGeneratedImageChanges(
+	tableDef *plan.TableDef,
+	oldValue func(string) *plan.Expr,
+	userValues map[string]*plan.Expr,
+	baseChanged *plan.Expr,
+	ignore bool,
+) (*plan.Expr, error) {
+	if !slices.ContainsFunc(tableDef.Cols, func(col *plan.ColDef) bool { return col.GeneratedCol != nil }) {
+		return baseChanged, nil
+	}
+	inputs := make([]*plan.Expr, len(tableDef.Cols))
+	for pos, col := range tableDef.Cols {
+		inputs[pos] = userValues[col.Name]
+		if inputs[pos] == nil {
+			inputs[pos] = oldValue(col.Name)
+		}
+	}
+	var generatedChanged *plan.Expr
+	// The catalog disallows forward references to generated columns, so
+	// evaluation in column order also handles transitive generated inputs.
+	for pos, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		gen, err := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), ignore)
+		if err != nil {
+			return nil, err
+		}
+		inputs[pos] = substituteColRefsInExpr(gen, inputs, 0)
+		changed, err := builder.makeMergedTargetCommittedImageChangedExpr(oldValue(col.Name), inputs[pos])
+		if err != nil {
+			return nil, err
+		}
+		if generatedChanged == nil {
+			generatedChanged = changed
+		} else {
+			generatedChanged, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "or", []*plan.Expr{generatedChanged, changed})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	if baseChanged == nil {
+		return generatedChanged, nil
+	}
+	// A changed base image already requires refreshing the automatic column.
+	// Do not evaluate generated expressions against a provisional automatic
+	// value when it will not be used as the final stored row.
+	return BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+		baseChanged, makePlan2BoolConstExprWithType(true), generatedChanged,
+	})
+}
+
 // mergeRepeatedPhysicalTargetAssignmentsWithUniqueFallback advances one alias
 // at a time over the current physical row image. If an alias candidate violates
 // a final-row constraint, only that alias is discarded; later aliases still run
@@ -3943,14 +4003,13 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 				explicitKeptExpr = notExpr
 			}
 			var anyChanged *plan.Expr
+			userValues := make(map[string]*plan.Expr)
 			for _, updatedColName := range groupAssignedColNames {
 				if updatedColName == contribution.colName {
 					continue
 				}
 				updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
-				// Generated contributions can still describe an earlier alias.
-				// Only the merged user inputs drive automatic ON UPDATE;
-				// generated expressions are recomputed after this decision.
+				// Compare generated values only after normalizing their inputs.
 				if updatedCol.GeneratedCol != nil {
 					continue
 				}
@@ -4032,6 +4091,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					// A purely explicit ON UPDATE column counts like assigned
 					// data: its explicit value is the user input.
 				}
+				userValues[updatedColName] = newExprD
 				changedD, changedErr := builder.makeMergedTargetCommittedImageChangedExpr(oldExprD, newExprD)
 				if changedErr != nil {
 					return 0, nil, changedErr
@@ -4046,6 +4106,13 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					}
 					anyChanged = ored
 				}
+			}
+			anyChanged, err = builder.addMergedGeneratedImageChanges(tableDef, func(name string) *plan.Expr {
+				pos := candidateSource.oldValuePosByCol[name]
+				return &plan.Expr{Typ: currentNode.ProjectList[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 0, ColPos: pos}}}
+			}, userValues, anyChanged, true)
+			if err != nil {
+				return 0, nil, err
 			}
 			if anyChanged == nil {
 				// No other assigned column can drive the refresh here.
@@ -4489,14 +4556,13 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 			}
 		}
 		var anyChanged *plan.Expr
+		userValues := make(map[string]*plan.Expr)
 		for _, updatedColName := range finalColNames {
 			if updatedColName == colName {
 				continue
 			}
 			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
-			// Generated contributions can still describe an earlier alias.
-			// Only the merged user inputs drive automatic ON UPDATE;
-			// generated expressions are recomputed after this decision.
+			// Compare generated values only after normalizing their inputs.
 			if updatedCol.GeneratedCol != nil {
 				continue
 			}
@@ -4557,6 +4623,7 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					}
 				}
 			}
+			userValues[updatedColName] = newExpr
 			changed, err := builder.makeMergedTargetCommittedImageChangedExpr(oldExpr, newExpr)
 			if err != nil {
 				return 0, nil, err
@@ -4569,6 +4636,10 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					return 0, nil, err
 				}
 			}
+		}
+		anyChanged, err = builder.addMergedGeneratedImageChanges(tableDef, oldFinalColExpr, userValues, anyChanged, true)
+		if err != nil {
+			return 0, nil, err
 		}
 		if anyChanged == nil {
 			continue
@@ -5575,14 +5646,13 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 			continue
 		}
 		var anyChanged *plan.Expr
+		userValues := make(map[string]*plan.Expr)
 		for _, updatedColName := range updatedCols {
 			if updatedColName == colName {
 				continue
 			}
 			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
-			// Generated contributions can still describe an earlier alias.
-			// Only the merged user inputs drive automatic ON UPDATE;
-			// generated expressions are recomputed after this decision.
+			// Compare generated values only after normalizing their inputs.
 			if updatedCol.GeneratedCol != nil {
 				continue
 			}
@@ -5629,6 +5699,7 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 					}
 				}
 			}
+			userValues[updatedColName] = newExpr
 			changed, err := builder.makeMergedTargetCommittedImageChangedExpr(oldExpr, newExpr)
 			if err != nil {
 				return 0, nil, err
@@ -5640,6 +5711,17 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 				if err != nil {
 					return 0, nil, err
 				}
+			}
+		}
+		// The shared pre-arbitration step is reset to the old row before its
+		// candidate chain. Only the ordinary merge needs this final decision.
+		if candidateSource == nil {
+			var genErr error
+			anyChanged, genErr = builder.addMergedGeneratedImageChanges(tableDef, func(name string) *plan.Expr {
+				return canonicalResultExpr(int32(tableDef.Name2ColIndex[name]))
+			}, userValues, anyChanged, ignore)
+			if genErr != nil {
+				return 0, nil, genErr
 			}
 		}
 		if anyChanged == nil {
