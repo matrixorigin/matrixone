@@ -614,7 +614,10 @@ on its own streams: it has at most one.
   a directory must address the same objects, as the services of one cluster do. Main has
   the same limit. Beyond the shared cache's misses during a delete, each service's own
   memory cache, disk cache, fills and read counts see only its own deletes, as for
-  "Deletes by another process are not seen". A `LocalFS` delete does not touch the shared
+  "Deletes by another process are not seen". A delete trips the shared cache's fence of
+  the object's entry, so another service's fill begun before the delete publishes nothing
+  into the shared cache; that service's reads that take its bytes, including reads begun
+  after the delete that join it, return the earlier bytes to their callers only. A `LocalFS` delete does not touch the shared
   cache: `LocalFS` neither writes nor reads object entries. A cache whose last service
   closed it with a canceled context, before its removals finished, and that the process
   opens again, is restarted: "Deletes are not tracked across a restart" applies.

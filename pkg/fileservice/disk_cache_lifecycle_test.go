@@ -4033,3 +4033,53 @@ func TestDeleteSharedIndexCacheMissesForEachService(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteByPeerKeepsItsFillsOutOfSharedIndexCache(t *testing.T) {
+	ctx := context.Background()
+	newService := func(t *testing.T, indexPath, bucket string) *S3FS {
+		config := indexCacheConfig(t, 8<<20, 1<<20)
+		config.IndexFileDiskPath = &indexPath
+		config.MemoryCapacity = ptrTo[toml.ByteSize](0)
+		fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: bucket}, config, nil, false, false)
+		require.NoError(t, err)
+		t.Cleanup(func() { fs.Close(ctx) })
+		waitClosed(t, fs.indexFileCache.disk.load.done, "index cache load")
+		return fs
+	}
+	read := func(fs *S3FS) (string, error) {
+		v := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{{Size: 3}}}
+		if err := fs.Read(ctx, v); err != nil {
+			return "", err
+		}
+		defer v.Release()
+		return string(v.Entries[0].Data), nil
+	}
+	for _, scenario := range []string{"fill_by_deleter", "fill_by_peer"} {
+		t.Run(scenario, func(t *testing.T) {
+			indexPath, bucket := filepath.Join(t.TempDir(), "index"), t.TempDir()
+			deleter := newService(t, indexPath, bucket)
+			peer := newService(t, indexPath, bucket)
+			putObject(t, deleter, "object", []byte("old"))
+			filler := deleter
+			if scenario == "fill_by_peer" {
+				filler = peer
+			}
+			g := &gatedStorage{ObjectStorage: filler.server.raw, gateAt: 3, release: make(chan struct{})}
+			filler.server.raw = g
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _, _ = read(filler) }()
+			require.Eventually(t, func() bool { return g.opens.Load() == 1 }, 5*time.Second, time.Millisecond)
+			require.NoError(t, deleter.Delete(ctx, "object"))
+			go func() { defer wg.Done(); _, _ = read(filler) }()
+			close(g.release)
+			wg.Wait()
+			deleter.indexFileCache.disk.pub.flush(ctx)
+			for i, fs := range []*S3FS{deleter, peer} {
+				if got, err := read(fs); !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
+					t.Errorf("service %d: deleted object read %q, %v after the delete", i, got, err)
+				}
+			}
+		})
+	}
+}
