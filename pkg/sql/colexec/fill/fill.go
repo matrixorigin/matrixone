@@ -1419,7 +1419,12 @@ func setValue(v, w *vector.Vector, i, j int, mp *mpool.MPool) error {
 		types.T_array_float8, types.T_array_float4, types.T_datalink:
 		err = vector.SetBytesAtFrom(v, i, w, j, mp)
 	default:
-		panic(fmt.Sprintf("unexpect type %s for function set value in fill query", v.GetType()))
+		// Any other type is filled from a row of the same type: copy it
+		// through the vector's generic row copy.
+		if v.GetType().Oid != w.GetType().Oid {
+			panic(fmt.Sprintf("unexpect type %s for function set value in fill query", v.GetType()))
+		}
+		err = v.Copy(w, int64(i), int64(j), mp)
 	}
 	return err
 }

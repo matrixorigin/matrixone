@@ -1092,9 +1092,7 @@ func constructCreateTableSQLWithCommentFormat(
 }
 
 func appendTextCharsetForShowCreate(buf *bytes.Buffer, typ plan.Type, tableCharset uint32) {
-	switch types.T(typ.Id) {
-	case types.T_char, types.T_varchar, types.T_text:
-	default:
+	if !isCharacterColumnType(typ) {
 		return
 	}
 
@@ -1131,8 +1129,7 @@ func effectiveTableCharsetForShowCreate(tableDef *plan.TableDef) uint32 {
 	}
 	hasTextColumn := false
 	for _, col := range tableDef.Cols {
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isCharacterColumnType(col.Typ) {
 			hasTextColumn = true
 			if col.Typ.Charset == uint32(types.CharsetLegacy) {
 				// Legacy text was ordered bytewise before charset metadata became

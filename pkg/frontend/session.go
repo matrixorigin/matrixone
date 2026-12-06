@@ -631,6 +631,12 @@ func (ses *Session) setUserDefinedVarWithTypeAndReplayability(
 	if typ.Id == 0 {
 		typ = inferUserDefinedVarType(value)
 	}
+	if types.T(typ.Id).IsRune() {
+		// A value read from a RuneX column is the text of the CHAR / VARCHAR
+		// the column declares; the variable holds it as that type.
+		declared := plan2.MakeTypeByPlan2Type(typ).DeclaredType()
+		typ = plan2.MakePlan2Type(&declared)
+	}
 	runtimeDomain := types.RuntimeStringInherit
 	if len(runtimeDomains) > 0 {
 		runtimeDomain = runtimeDomains[0]

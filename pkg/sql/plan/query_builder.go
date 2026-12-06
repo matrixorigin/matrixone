@@ -771,12 +771,13 @@ func setOperationPureCharCommonType(source []types.Type) (types.Type, bool) {
 	if len(source) == 0 {
 		return types.Type{}, false
 	}
-	result := source[0]
+	// a RuneX CHAR branch is in the CHAR domain it stands for
+	result := source[0].DeclaredType()
 	if result.Oid != types.T_char {
 		return types.Type{}, false
 	}
 	for _, typ := range source[1:] {
-		if typ.Oid != types.T_char {
+		if typ = typ.DeclaredType(); typ.Oid != types.T_char {
 			return types.Type{}, false
 		}
 		if result.Width < typ.Width {
@@ -4630,7 +4631,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		rootID, _ = builder.fuseScalarAggregates(rootID)
-		builder.splitAvgAggregates(rootID)
+		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
@@ -4682,13 +4683,16 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		rootID = builder.applyAssociativeLaw(rootID)
 		builder.determineBuildAndProbeSide(rootID, true)
 		rootID = builder.aggPullup(rootID, rootID)
-		rootID = builder.pushDownGroupedSums(rootID)
+		rootID = builder.pushDownGroupedMeasures(rootID)
 		// Preserve INNER-join reordering before introducing an existence boundary.
 		// Otherwise a set arm can retain fact multiplicity behind a dimension SEMI.
 		builder.reduceSetMembershipJoins(rootID, i)
 		ReCalcNodeStats(rootID, builder, true, false, true)
 		rootID = builder.pushdownSemiAntiJoins(rootID)
 		rootID = builder.removeImpliedSemiJoins(rootID)
+		if builder.groupUnequalWitnesses(rootID) {
+			ReCalcNodeStats(rootID, builder, true, false, true)
+		}
 		// Keep qualification as SEMI through join ordering and pushdown before
 		// carrying its grouped measure through the surviving dimension joins.
 		if builder.reuseGroupedMeasures(rootID) {
@@ -4761,8 +4765,6 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		rootID = builder.shareSplitAvgAggregates(rootID)
-		builder.qry.Steps[i] = rootID
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)
@@ -4787,6 +4789,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	applyLockTableFallback(builder)
+	thresholdCatalog := thresholdMembershipCatalog(builder.qry)
 
 	for i := range builder.qry.Steps {
 		rootID := builder.qry.Steps[i]
@@ -4870,6 +4873,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		}
 	}
 	builder.hintQueryType()
+	markThresholdMembershipGroups(builder.qry, thresholdCatalog)
 	if err := builder.validateZeroScalarLiveNodes(); err != nil {
 		return nil, err
 	}
@@ -5127,7 +5131,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			}
 			allCharInputs := len(tmpArgsType) > 0
 			for _, typ := range tmpArgsType {
-				if typ.Oid != types.T_char {
+				// a RuneX CHAR is a CHAR here
+				if typ.DeclaredType().Oid != types.T_char {
 					allCharInputs = false
 					break
 				}
@@ -5150,7 +5155,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				targetArgType.Oid == types.T_varchar || targetArgType.Oid == types.T_text {
 				hasChar, hasPromotedChar := false, false
 				for _, typ := range tmpArgsType {
-					switch typ.Oid {
+					switch typ.DeclaredType().Oid {
 					case types.T_char:
 						hasChar = true
 					}
@@ -11817,7 +11822,8 @@ func (builder *QueryBuilder) coerceValuesColumnToCommonType(
 			continue
 		}
 		hasDecimal = hasDecimal || types.T(expr.Typ.Id).IsDecimal()
-		hasPadSpace = hasPadSpace || types.T(expr.Typ.Id) == types.T_char || hasPadSpaceStringProvenance(expr)
+		hasPadSpace = hasPadSpace || makeTypeByPlan2Expr(expr).DeclaredType().Oid == types.T_char ||
+			hasPadSpaceStringProvenance(expr)
 	}
 
 	commonInputs := make([]types.Type, 0, len(exprs))
@@ -15414,6 +15420,12 @@ func (builder *QueryBuilder) buildTableFunction(tbl *tree.TableFunction, ctx *Bi
 		}
 		nodeId, err = b(builder, tbl, ctx, exprs, nil, inputNode)
 	} else {
+		// No built-in table function takes RuneX: its arguments are the
+		// CHAR / VARCHAR they stand for. (Index plugins get the column types
+		// their index tables store.)
+		if exprs, err = promoteRuneArguments(builder.GetContext(), id, exprs); err != nil {
+			return 0, err
+		}
 		switch id {
 		case "json_table":
 			nodeId, err = builder.buildJSONTable(tbl, ctx, exprs)

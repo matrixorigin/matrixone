@@ -702,6 +702,9 @@ func appendLCAProbeValue(
 }
 
 func lcaProbeJoinCastType(typ types.Type) (string, bool) {
+	if typ.Oid.IsRune() {
+		typ = typ.RuneStringType()
+	}
 	switch typ.Oid {
 	case types.T_bit:
 		return typ.DescString(), true
@@ -2488,6 +2491,10 @@ func normalizeTupleColumnValue(val any, typ types.Type) (any, error) {
 	}
 	if typ.IsVarlen() {
 		return raw, nil
+	}
+	if typ.Oid.IsRune() {
+		// a tuple holds a RuneX as its text
+		return types.ParseValue(typ, string(raw), nil)
 	}
 	fixedLen := typ.Oid.FixedLength()
 	if fixedLen < 0 || len(raw) != fixedLen {

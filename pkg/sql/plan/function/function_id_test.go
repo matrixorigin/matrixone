@@ -933,8 +933,7 @@ var predefinedFunids = map[int]int{
 	PERCENTILE_DISC:          648,
 	FK_IGNORE_CHECK:          649,
 	NOT_NULL_ASSERT:          651,
-	AVG_FROM_SUM:             652,
-	FUNCTION_END_NUMBER:      653,
+	FUNCTION_END_NUMBER:      652,
 }
 
 func Test_funids(t *testing.T) {

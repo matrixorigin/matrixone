@@ -95,6 +95,13 @@ const (
 	T_float8  T = 75 // SQL float8  (FP8 e4m3, 1 byte)
 	T_float4  T = 76 // SQL float4  (FP4 e2m1, 1 byte)
 
+	// fixed-width strings of at most X code points, stored as [X]uint32. They
+	// back CHAR(N) / VARCHAR(N) columns with N <= 4; see rune.go.
+	T_rune1 T = 77
+	T_rune2 T = 78
+	T_rune3 T = 79
+	T_rune4 T = 80
+
 	// Transaction TS
 	T_TS       T = 100
 	T_Rowid    T = 101
@@ -373,7 +380,7 @@ func (t *Type) Unmarshal(data []byte) error {
 // ValidateCollation validates a type without admitting new SQL semantics.
 // Numeric CAST's private Charset=255 marker is not a string identity.
 func (t Type) ValidateCollation() error {
-	if t.Oid.IsMySQLString() {
+	if t.Oid.IsMySQLString() || t.Oid.IsRune() {
 		return collation.ValidateMetadata(uint32(t.Charset), uint32(t.CollationVersion))
 	}
 	if t.CollationVersion != 0 {
@@ -552,7 +559,7 @@ type DecimalWithFormat interface {
 }
 
 type FixedWithStringer interface {
-	Date | Time | Datetime | Timestamp | Enum | Uuid
+	Date | Time | Datetime | Timestamp | Enum | Uuid | Rune1 | Rune2 | Rune3 | Rune4
 	String() string
 }
 
@@ -576,7 +583,7 @@ type ArrayElement interface {
 }
 
 type FixedSizeTExceptStrType interface {
-	bool | OrderedT | Decimal | TS | Rowid | Uuid | Blockid
+	bool | OrderedT | Decimal | TS | Rowid | Uuid | Blockid | RuneT
 }
 
 // LowPrecFloat is the set of scalar low-precision float types (bf16/float16/float8/
@@ -685,7 +692,7 @@ func New(oid T, width, scale int32) Type {
 // need the OID-derived binary identity.
 func NewWithCharset(oid T, width, scale int32, charset uint8) Type {
 	typ := New(oid, width, scale)
-	if charset != CharsetLegacy || oid == T_char || oid == T_varchar || oid == T_text {
+	if charset != CharsetLegacy || oid == T_char || oid == T_varchar || oid == T_text || oid.IsRune() {
 		typ.Charset = charset
 	}
 	if IsUnicodeCollation(typ.Charset) {
@@ -699,7 +706,7 @@ func CharsetType(oid T) uint8 {
 	case T_blob, T_varbinary, T_binary, T_geometry, T_geometry32:
 		// binary charset
 		return CharsetBinary
-	case T_char, T_varchar, T_text:
+	case T_char, T_varchar, T_text, T_rune1, T_rune2, T_rune3, T_rune4:
 		return CharsetUTF8
 	default:
 		// Charset is not meaningful for non-string types.
@@ -813,6 +820,8 @@ func (t Type) DescString() string {
 		return fmt.Sprintf("CHAR(%d)", t.Width)
 	case T_varchar:
 		return fmt.Sprintf("VARCHAR(%d)", t.Width)
+	case T_rune1, T_rune2, T_rune3, T_rune4:
+		return t.RuneStringType().DescString()
 	case T_binary:
 		return fmt.Sprintf("BINARY(%d)", t.Width)
 	case T_varbinary:
@@ -879,7 +888,7 @@ func (t Type) Eq(b Type) bool {
 	// XXX need to find out why these types have different size/width
 	case T_bool, T_uint8, T_uint16, T_uint32, T_uint64, T_uint128, T_int8, T_int16, T_int32, T_int64, T_int128:
 		return t.Oid == b.Oid
-	case T_char, T_varchar, T_text:
+	case T_char, T_varchar, T_text, T_rune1, T_rune2, T_rune3, T_rune4:
 		return t.Oid == b.Oid && t.Charset == b.Charset &&
 			t.Size == b.Size && t.Width == b.Width && t.Scale == b.Scale
 	default:
@@ -986,6 +995,11 @@ func (t T) IsEnum() bool {
 // NOTE: types.IsVarlen() and t.IsMySQLString() are different. t.IsMySQLString() doesn't have T_Json type.
 func (t T) IsMySQLString() bool {
 	return t.is(flagMySQLString)
+}
+
+// IsRune reports whether t is one of the fixed-width RuneX string types.
+func (t T) IsRune() bool {
+	return t.is(flagRune)
 }
 
 func (t T) IsDateRelate() bool {
