@@ -780,12 +780,6 @@ func tableDumpBoundExpressionNeedsNormalization(expr *planpb.Expr) bool {
 	return false
 }
 
-func isTemporalBigIntAssignmentWrapper(expr *planpb.Expr) bool {
-	f := expr.GetF()
-	return f != nil && f.GetFunc().GetObjName() == "cast_strict" &&
-		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
-}
-
 func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
 	if a == nil || b == nil {
 		return a == b

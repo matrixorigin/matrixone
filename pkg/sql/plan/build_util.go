@@ -1650,6 +1650,35 @@ func isTemporalBigIntAssignment(source, target plan.Type) bool {
 		(source.Id == int32(types.T_datetime) || source.Id == int32(types.T_time))
 }
 
+func isTemporalBigIntAssignmentWrapper(expr *plan.Expr) bool {
+	f := expr.GetF()
+	return f != nil && f.GetFunc().GetObjName() == "cast_strict" &&
+		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
+}
+
+// MODIFY and COPY's internal CREATE can bind the same generated SQL again.
+// Keep the catalog's assignment semantics while using the freshly bound
+// operand, whose column positions or input types may have changed.
+func preserveLegacyTemporalGeneratedAssignment(ctx context.Context, source, bound *plan.GeneratedCol) error {
+	if !isTemporalBigIntAssignmentWrapper(bound.GetExpr()) ||
+		source.GetOriginString() == "" || source.OriginString != bound.OriginString ||
+		source.IsStored != bound.IsStored {
+		return nil
+	}
+	old := source.Expr.GetF()
+	if !isCastOverload(source.Expr, 0) || old.SyntaxExplicitCast ||
+		len(old.Args) != 2 || old.Args[0] == nil ||
+		!isTemporalBigIntAssignment(old.Args[0].Typ, source.Expr.Typ) {
+		return nil
+	}
+	expr, err := makePlan2CastExpr(ctx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
+	if err != nil {
+		return err
+	}
+	bound.Expr = expr
+	return nil
+}
+
 // isNewDDLLiteralDefaultConversionError reports whether a binding failure of a
 // bare literal DEFAULT authored as new DDL belongs to the literal's
 // conversion domain and must surface as ER_INVALID_DEFAULT (#31894). MySQL's
