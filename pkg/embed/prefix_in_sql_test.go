@@ -54,6 +54,136 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			_, err := db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
 		}
+		t.Run("prepared_lists", func(t *testing.T) {
+			conn, err := db.Conn(ctx)
+			require.NoError(t, err)
+			defer conn.Close()
+
+			trueValue := sql.NullBool{Bool: true, Valid: true}
+			falseValue := sql.NullBool{Valid: true}
+			for _, tc := range []struct {
+				name, candidate string
+				wantZ, wantNull []sql.NullBool
+			}{
+				{"row", "p", []sql.NullBool{trueValue, {}, falseValue, trueValue}, []sql.NullBool{trueValue, {}, {}, trueValue}},
+				{"constant", "''z''", []sql.NullBool{falseValue, falseValue, falseValue, trueValue}, []sql.NullBool{{}, {}, {}, trueValue}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					query := fmt.Sprintf("select id,prefix_in(k,(%s,?)),prefix_in(k,(?,%s)) from prefix_row_scalar.t order by id", tc.candidate, tc.candidate)
+					_, err := conn.ExecContext(ctx, "prepare prefix_row_stmt from '"+query+"'")
+					require.NoError(t, err)
+					defer func() {
+						cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+						defer cancel()
+						_, err := conn.ExecContext(cleanupCtx, "deallocate prepare prefix_row_stmt")
+						if err != nil {
+							t.Errorf("deallocate prepared statement: %v", err)
+						}
+					}()
+					for _, binding := range []struct {
+						value string
+						want  []sql.NullBool
+					}{
+						{"'z'", tc.wantZ},
+						{"'a'", []sql.NullBool{trueValue, trueValue, trueValue, trueValue}},
+						{"NULL", tc.wantNull},
+						{"'z'", tc.wantZ},
+					} {
+						_, err := conn.ExecContext(ctx, "set @prefix_param = "+binding.value)
+						require.NoError(t, err)
+						func() {
+							rows, err := conn.QueryContext(ctx, "execute prefix_row_stmt using @prefix_param,@prefix_param")
+							require.NoError(t, err)
+							defer rows.Close()
+							var gotForward, gotReverse []sql.NullBool
+							for rows.Next() {
+								var id int
+								var forward, reverse sql.NullBool
+								require.NoError(t, rows.Scan(&id, &forward, &reverse))
+								gotForward = append(gotForward, forward)
+								gotReverse = append(gotReverse, reverse)
+							}
+							require.NoError(t, rows.Err())
+							require.Equal(t, binding.want, gotForward, binding.value)
+							require.Equal(t, binding.want, gotReverse, binding.value)
+						}()
+					}
+				})
+			}
+		})
+		t.Run("row_string_storage_types", func(t *testing.T) {
+			for _, statement := range []string{
+				"create table prefix_row_scalar.typed(id int primary key,k varchar(64),p_text text,p_char char(8),p_blob blob,p_binary binary(2),p_short varchar(4),k_short varchar(4))",
+				"insert into prefix_row_scalar.typed values (1,'abc','a','a','a',unhex('6100'),'a','abc'),(2,unhex('006162'),NULL,NULL,unhex('0061'),unhex('0061'),NULL,unhex('006162'))",
+			} {
+				_, err := db.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+			}
+			rows, err := db.QueryContext(ctx, "select id,prefix_in(k,(p_text,'never')),prefix_in(k,(p_char,'never')),prefix_in(k,(p_blob,'never')),prefix_in(k,(p_binary,'never')),prefix_in(k,(p_short,'never')),prefix_in(k_short,(p_short,'never')) from prefix_row_scalar.typed order by id")
+			require.NoError(t, err)
+			defer rows.Close()
+			var got [][]sql.NullBool
+			for rows.Next() {
+				var id int
+				var text, char, blob, binary, short, shortLHS sql.NullBool
+				require.NoError(t, rows.Scan(&id, &text, &char, &blob, &binary, &short, &shortLHS))
+				got = append(got, []sql.NullBool{text, char, blob, binary, short, shortLHS})
+			}
+			require.NoError(t, rows.Err())
+			trueValue := sql.NullBool{Bool: true, Valid: true}
+			falseValue := sql.NullBool{Valid: true}
+			require.Equal(t, [][]sql.NullBool{
+				{trueValue, trueValue, trueValue, falseValue, trueValue, trueValue},
+				{{}, {}, trueValue, trueValue, {}, {}},
+			}, got)
+
+			// COM_STMT binds binary values through a different path than SQL
+			// PREPARE. In particular an empty value is distinct from NULL.
+			stmt, err := db.PrepareContext(ctx, "select prefix_in(k,(?,'never')),prefix_in(k,(p_text,?)) from prefix_row_scalar.typed where id=2")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				value      any
+				fixed, row sql.NullBool
+			}{
+				{[]byte{0, 'a'}, trueValue, trueValue},
+				{[]byte{0xff}, falseValue, sql.NullBool{}},
+				{nil, sql.NullBool{}, sql.NullBool{}},
+				{[]byte{}, trueValue, trueValue},
+			} {
+				var fixed, row sql.NullBool
+				require.NoError(t, stmt.QueryRowContext(ctx, tc.value, tc.value).Scan(&fixed, &row))
+				require.Equal(t, tc.fixed, fixed, "%v", tc.value)
+				require.Equal(t, tc.row, row, "%v", tc.value)
+			}
+		})
+		t.Run("prepared_persisted_filter", func(t *testing.T) {
+			stmt, err := db.PrepareContext(ctx, "select id from prefix_row_scalar.persisted where prefix_in(k,(?,'b')) is null order by id")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				value any
+				want  []int
+			}{
+				{nil, []int{1, 3}},
+				{"a", []int{}},
+				{nil, []int{1, 3}},
+			} {
+				func() {
+					rows, err := stmt.QueryContext(ctx, tc.value)
+					require.NoError(t, err)
+					defer rows.Close()
+					ids := make([]int, 0)
+					for rows.Next() {
+						var id int
+						require.NoError(t, rows.Scan(&id))
+						ids = append(ids, id)
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, tc.want, ids, "%v", tc.value)
+				}()
+			}
+		})
 		t.Run("constant_null_candidates", func(t *testing.T) {
 			for _, tc := range []struct {
 				expr string
@@ -68,6 +198,8 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 				{expr: "prefix_in('abc',(NULL,''))", want: sql.NullBool{Bool: true, Valid: true}},
 				{expr: "prefix_in(NULL,('a',NULL))"},
 				{expr: "prefix_in(cast(char(0) as varchar),(NULL,char(0)))", want: sql.NullBool{Bool: true, Valid: true}},
+				{expr: "prefix_in('abc',(1,'z'))", want: sql.NullBool{Valid: true}},
+				{expr: "prefix_in('123',(1,'z'))", want: sql.NullBool{Bool: true, Valid: true}},
 			} {
 				var got sql.NullBool
 				require.NoError(t, db.QueryRowContext(ctx, "select "+tc.expr).Scan(&got), tc.expr)
@@ -136,6 +268,8 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			// Both pairs of column extrema do not match, but the middle row does.
 			{name: "persisted_scalar", query: "select id from prefix_row_scalar.persisted where prefix_in(k,p) order by id", want: []int{2}},
 			{name: "persisted_list", query: "select id from prefix_row_scalar.persisted where prefix_in(k,(p,'never')) order by id", want: []int{2}},
+			{name: "persisted_list_not", query: "select id from prefix_row_scalar.persisted where not prefix_in(k,(p,'never')) order by id", want: []int{1, 3}},
+			{name: "persisted_row_list_is_null", query: "select id from prefix_row_scalar.persisted where prefix_in(k,(p,NULL)) is null order by id", want: []int{1, 3}},
 			{name: "persisted_like_oracle", query: "select id from prefix_row_scalar.persisted where k like concat(p,'%') order by id", want: []int{2}},
 			{name: "persisted_nullable_list", query: "select id from prefix_row_scalar.persisted where prefix_in(k,('b',NULL)) order by id", want: []int{2}},
 			{name: "persisted_nullable_list_is_null", query: "select id from prefix_row_scalar.persisted where prefix_in(k,('b',NULL)) is null order by id", want: []int{1, 3}},

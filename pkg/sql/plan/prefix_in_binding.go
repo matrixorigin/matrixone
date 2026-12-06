@@ -29,7 +29,7 @@ func preparePrefixInArgs(ctx context.Context, args []*Expr) ([]*Expr, error) {
 		return nil, nil
 	}
 	rhs := args[1]
-	if rhs.GetVec() != nil {
+	if rhs.GetVec() != nil || (rhs.GetFold() != nil && rhs.Typ.Id == int32(types.T_tuple)) {
 		copy := *rhs
 		copy.Typ = pb.Type{Id: int32(types.T_tuple)}
 		args[1] = &copy
@@ -51,19 +51,23 @@ func preparePrefixInArgs(ctx context.Context, args []*Expr) ([]*Expr, error) {
 		}
 	}
 
-	// Constant list materialization uses its first element's type. Give NULL
-	// literals and string literals one storage type before materialization so
-	// candidate ordering cannot change the vector representation.
+	// List materialization uses the first item's physical type. Untyped NULLs
+	// and prepared values may otherwise turn that vector into a non-string
+	// vector at EXECUTE time. All string families already share varlena storage;
+	// keep their bytes intact and normalize only unstable or non-string items.
 	items := append([]*Expr(nil), list.List...)
-	target := pb.Type{Id: int32(types.T_varchar)}
+	target := pb.Type{Id: int32(types.T_varchar), Width: -1}
 	for i, item := range items {
-		if item == nil || item.GetLit() == nil || item.Typ.Id == target.Id {
+		if item == nil {
 			continue
 		}
-		if item.GetLit().Isnull {
+		if item.GetLit().GetIsnull() {
 			copy := *item
 			copy.Typ = target
 			items[i] = &copy
+			continue
+		}
+		if types.T(item.Typ.Id).IsMySQLString() && !preparedExprContainsParam(item) {
 			continue
 		}
 		cast, err := appendCastBeforeExpr(ctx, item, target)

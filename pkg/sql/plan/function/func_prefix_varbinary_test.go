@@ -44,7 +44,7 @@ func TestPrefixInVarbinaryCandidate(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(lhs.Length()))
-	require.NoError(t, prefixInVarbinary([]*vector.Vector{lhs, rhs}, result, proc, lhs.Length()))
+	require.NoError(t, prefixInScalar([]*vector.Vector{lhs, rhs}, result, proc, lhs.Length()))
 	require.Equal(t, []bool{true, false},
 		vector.MustFixedColWithTypeCheck[bool](result.GetResultVector()))
 }
@@ -67,7 +67,7 @@ func TestPrefixInVarbinaryRowCandidates(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(lhs.Length()))
-	require.NoError(t, prefixInVarbinary([]*vector.Vector{lhs, rhs}, result, proc, lhs.Length()))
+	require.NoError(t, prefixInScalar([]*vector.Vector{lhs, rhs}, result, proc, lhs.Length()))
 	require.Equal(t, []bool{false, true, false, false},
 		vector.MustFixedColWithTypeCheck[bool](result.GetResultVector()))
 	nulls := result.GetResultVector().GetNulls()
@@ -98,7 +98,7 @@ func TestPrefixInVarbinaryCandidateRebinding(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(1))
-			require.NoError(t, prefixInVarbinary([]*vector.Vector{lhs, rhs}, result, proc, 1))
+			require.NoError(t, prefixInScalar([]*vector.Vector{lhs, rhs}, result, proc, 1))
 			require.Equal(t, tc.expected,
 				vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())[0])
 		})

@@ -132,7 +132,13 @@ func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
 
 // prefixInRow compares each row with its own candidates. The shared-set
 // matcher remains responsible for materialized index and runtime-filter sets.
-func prefixInRow(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+func prefixInRow(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if len(parameters) == 2 {
+		return prefixInScalar(parameters, result, proc, length)
+	}
+	if length == 0 {
+		return nil
+	}
 	lhsValue := vector.GenerateFunctionStrParameter(parameters[0])
 	candidates := make([]vector.FunctionParameterWrapper[types.Varlena], len(parameters)-1)
 	for i, parameter := range parameters[1:] {
@@ -282,7 +288,10 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 
 // prefixInVarbinary evaluates the scalar overload row by row. Its RHS is a
 // per-row candidate, not a batch-wide set, and must not be cached across evaluations.
-func prefixInVarbinary(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+func prefixInScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	if length == 0 {
+		return nil
+	}
 	lvals := vector.GenerateFunctionStrParameter(parameters[0])
 	rvals := vector.GenerateFunctionStrParameter(parameters[1])
 	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())

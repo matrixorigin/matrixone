@@ -43,7 +43,17 @@ func TestPrefixInSerializedCandidatesUseTupleOverload(t *testing.T) {
 		require.Equal(t, int32(types.T_tuple), expr.GetF().Args[1].Typ.Id)
 		require.Equal(t, int32(types.T_varchar), right.Typ.Id)
 	})
-
+	t.Run("folded_list_remains_a_set", func(t *testing.T) {
+		left := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 0)
+		right := &planpb.Expr{
+			Typ:  planpb.Type{Id: int32(types.T_tuple)},
+			Expr: &planpb.Expr_Fold{Fold: &planpb.FoldVal{}},
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, right})
+		require.NoError(t, err)
+		require.Equal(t, expected.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+		require.Equal(t, int32(types.T_tuple), expr.GetF().Args[1].Typ.Id)
+	})
 }
 
 func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
@@ -97,6 +107,24 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
+	})
+
+	t.Run("row_string_types", func(t *testing.T) {
+		for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text, types.T_binary, types.T_varbinary, types.T_blob} {
+			t.Run(oid.String(), func(t *testing.T) {
+				candidate := GetColExpr(planpb.Type{Id: int32(oid)}, 0, 1)
+				expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, candidate})
+				require.NoError(t, err)
+				require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+				require.Equal(t, int32(oid), expr.GetF().Args[1].Typ.Id)
+				require.False(t, ExprIsZonemappable(ctx, expr))
+			})
+		}
+		for _, oid := range []types.T{types.T_int64, types.T_json} {
+			candidate := GetColExpr(planpb.Type{Id: int32(oid)}, 0, 1)
+			_, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, candidate})
+			require.Error(t, err, "non-string %s must not be read as varlena text", oid)
+		}
 	})
 
 	t.Run("constant_scalar_keeps_prefix_in", func(t *testing.T) {

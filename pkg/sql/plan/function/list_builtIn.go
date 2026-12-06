@@ -4190,7 +4190,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return prefixInVarbinary
+					return prefixInScalar
 				},
 			},
 		},
@@ -4207,7 +4207,7 @@ var supportedStringBuiltIns = []FuncNew{
 				return newCheckResultWithFailure(failedFunctionParametersWrong)
 			}
 			for _, input := range inputs {
-				if input.Oid != types.T_varchar && input.Oid != types.T_varbinary && input.Oid != types.T_any {
+				if !input.Oid.IsMySQLString() && input.Oid != types.T_any {
 					return newCheckResultWithFailure(failedFunctionParametersWrong)
 				}
 			}

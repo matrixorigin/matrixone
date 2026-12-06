@@ -208,5 +208,7 @@ func TestPrefixInEmptyInput(t *testing.T) {
 	require.NoError(t, newImplPrefixIn().doPrefixIn(
 		[]*vector.Vector{lhs, rhs}, result, proc, 0,
 	))
+	require.NoError(t, prefixInRow([]*vector.Vector{lhs, rhs}, result, proc, 0))
+	require.NoError(t, prefixInRow([]*vector.Vector{lhs, rhs, rhs}, result, proc, 0))
 	require.Zero(t, result.GetResultVector().Length())
 }
