@@ -1,0 +1,63 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+func TestKeyedLookupAfterCount(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		primaryKey bool
+		oldGroups  float64
+		want       bool
+	}{
+		{"key-identifies-label", true, 10000, true},
+		{"labels-can-collide", false, 10000, false},
+		{"tiny-pre-having-state", true, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, root := groupedSumTestBuilder(t)
+			dim, join, agg := b.qry.Nodes[1], b.qry.Nodes[2], b.qry.Nodes[3]
+			m, err := BindFuncExprImplByPlanExpr(b.GetContext(), "starcount", []*plan.Expr{makePlan2Int64ConstExprWithType(1)})
+			require.NoError(t, err)
+			agg.AggList = []*plan.Expr{m}
+			join.Stats = &plan.Stats{Outcnt: 10000}
+			agg.Stats = &plan.Stats{Outcnt: 1, HashmapStats: &plan.HashMapStats{HashmapSize: tc.oldGroups}}
+			b.qry.Nodes[root].ProjectList[1].Typ = m.Typ
+			if tc.primaryKey {
+				agg.GroupBy = append(agg.GroupBy, GetColExpr(dim.TableDef.Cols[0].Typ, dim.BindingTags[0], 0))
+				agg.GroupingFlag = append(agg.GroupingFlag, true)
+			}
+			b.pushDownGroupedMeasures(root)
+			top := b.qry.Nodes[b.qry.Nodes[root].Children[0]]
+			if !tc.want {
+				require.Same(t, agg, top)
+				return
+			}
+			require.Equal(t, plan.Node_PROJECT, top.NodeType)
+			require.Same(t, join, b.qry.Nodes[top.Children[0]], "the dimension lookup must still reject missing and NULL foreign keys")
+			count := b.qry.Nodes[join.Children[0]]
+			require.Equal(t, plan.Node_AGG, count.NodeType)
+			require.Len(t, count.GroupBy, 1)
+			require.Equal(t, b.qry.Nodes[0].BindingTags[0], count.GroupBy[0].GetCol().RelPos)
+			require.Equal(t, m.Typ, top.ProjectList[len(agg.GroupBy)].Typ)
+		})
+	}
+}

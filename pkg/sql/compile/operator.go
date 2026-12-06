@@ -213,6 +213,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*group.Group)
 		op := group.NewArgument()
 		op.NeedEval = t.NeedEval
+		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
@@ -366,6 +367,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OrderBySpecs = t.OrderBySpecs
 		op.Limit = t.Limit
 		op.PartitionByCount = t.PartitionByCount
+		op.BatchRank = t.BatchRank
 		op.PreReduce = t.PreReduce
 		op.WithTies = t.WithTies
 		op.Algorithm = t.Algorithm
@@ -2031,6 +2033,9 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 	arg.GroupingFlag = node.GroupingFlag
 	_, arg.DynamicGrouping = plan2.DecodeGroupingSetExpandOption(childNode.ExtraOptions)
 	arg.SortRollup = plan2.IsSortRollupOption(node.ExtraOptions)
+	if needEval && shuffleDop > 0 {
+		arg.MembershipThreshold, arg.MembershipKeyIndex = plan2.RawGroupMembershipThreshold(node)
+	}
 	arg.GroupBy = node.GroupBy
 	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
@@ -3281,7 +3286,7 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
@@ -3372,7 +3377,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark()
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])

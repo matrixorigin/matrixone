@@ -85,6 +85,7 @@ func (group *Group) ProducesGroupingSets() bool {
 }
 
 func (group *Group) Prepare(proc *process.Process) (err error) {
+	group.releaseMembership()
 	group.diagnosticsLogged = false
 	group.ctr.state = vm.Build
 	if group.ctr.mp != nil {
@@ -93,6 +94,7 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	group.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
 	group.ctr.aggExprs = group.Aggs
+	group.prepareMembership()
 	group.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	group.ctr.warningRetentionSet = true
 	group.ctr.groupConcatWarnings.SetWarningBudget(
@@ -435,7 +437,14 @@ func (group *Group) Call(
 
 			// build one batch.
 			var needSpill bool
-			needSpill, err = group.buildOneBatch(proc, r.Batch)
+			input := r.Batch
+			if group.membership != nil {
+				input = group.filterMembership(input)
+				if input == nil {
+					continue
+				}
+			}
+			needSpill, err = group.buildOneBatch(proc, input)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -774,6 +783,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 							if err = group.batchFillAgg(j, i, aggregateGroups, counts); err != nil {
 								return false, err
 							}
+						}
+						if group.membership != nil {
+							group.observeMembership(i, aggregateGroups)
 						}
 						if preview.existingOnly {
 							compactHitRows += int64(n)
