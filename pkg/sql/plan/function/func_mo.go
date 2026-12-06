@@ -1065,6 +1065,7 @@ var (
 		catalog.MO_TABLE_STATS:        0,
 		catalog.MO_MERGE_SETTINGS:     0,
 		catalog.MO_BRANCH_METADATA:    0,
+		catalog.MO_BRANCH_ORIGIN:      0,
 		catalog.MO_CCPR_LOG:           0,
 		catalog.MO_CCPR_TABLES:        0,
 		catalog.MO_CCPR_DBS:           0,
