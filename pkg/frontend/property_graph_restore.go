@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 // Database clone and logical restore copy tables by cloning their data, which
@@ -65,10 +66,12 @@ func loadStoredPropertyGraphs(ctx context.Context, bh BackgroundExec, ts int64, 
 // replayPropertyGraphs creates the graphs in the target account. database
 // maps the database a graph was read from to the one it is created in. A
 // graph that is already there, as in a database the restore left in place,
-// is kept.
+// is kept. The declarations are not checked against the tables.
 func replayPropertyGraphs(ctx context.Context, bh BackgroundExec, toAccount uint32, graphs []storedPropertyGraph, database func(string) string) error {
 	const head = "create property graph "
-	toCtx := defines.AttachAccountId(ctx, toAccount)
+	// A stored declaration is recreated as it is, even when it no longer
+	// fits its tables: the source may hold a graph that is INVALID.
+	toCtx := plan.WithStoredGraphDeclaration(defines.AttachAccountId(ctx, toAccount))
 	for _, g := range graphs {
 		if !strings.HasPrefix(g.declaration, head) {
 			return moerr.NewInternalErrorf(ctx, "invalid declaration of property graph %s.%s", g.database, g.name)

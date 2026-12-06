@@ -210,6 +210,14 @@ func TestPropertyGraphCatalog(t *testing.T) {
 		_, err = conn.ExecContext(ctx, "drop property graph org_graph")
 		require.ErrorContains(t, err, "unknown property graph")
 
+		// IF NOT EXISTS leaves an existing graph alone even when its tables are gone.
+		pgExec(t, ctx, conn, pgEmployeeTable, pgOrgGraph, "drop table employee",
+			strings.Replace(pgOrgGraph, "graph org_graph", "graph if not exists org_graph", 1))
+		require.Equal(t, []string{"org_graph|INVALID"}, pgRows(t, ctx, conn, "show property graphs"))
+		_, err = conn.ExecContext(ctx, strings.Replace(pgOrgGraph, "graph org_graph", "graph if not exists another", 1))
+		require.ErrorContains(t, err, "no such table")
+		pgExec(t, ctx, conn, "drop property graph org_graph")
+
 		// Dropping a database drops its graphs.
 		pgExec(t, ctx, conn, pgEmployeeTable, pgOrgGraph, "use "+other, "drop database "+database)
 		require.Equal(t, []string{"0"}, pgRows(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase = '"+database+"'"))
@@ -311,6 +319,16 @@ func TestPropertyGraphDatabaseClone(t *testing.T) {
 		require.Equal(t, []string{"2"}, pgRows(t, ctx, conn, "select count(distinct rel_id) from mo_catalog.mo_tables where relkind = 'g' and reldatabase in ('"+source+"', '"+clone+"')"))
 		require.Equal(t, []string{source + "|org_graph|select|0"}, pgRows(t, ctx, conn, pgGraphGrants(role)))
 
+		// A graph that is INVALID in the source is cloned as it is.
+		pgExec(t, ctx, conn, "create table gone (id int primary key)",
+			"create property graph orphan vertex tables (gone as v key (id) label l no properties)", "drop table gone",
+			"drop database "+clone, "create database "+clone+" clone "+source)
+		require.Equal(t, []string{"org_graph|VALID", "orphan|INVALID"}, pgRows(t, ctx, conn, "show property graphs from "+clone))
+		require.Equal(t, pgRows(t, ctx, conn, pgGraphs(source)), pgRows(t, ctx, conn, pgGraphs(clone)))
+		pgExec(t, ctx, conn, "create table "+clone+".gone (id int primary key)")
+		require.Equal(t, []string{"org_graph|VALID", "orphan|VALID"}, pgRows(t, ctx, conn, "show property graphs from "+clone))
+		pgExec(t, ctx, conn, "drop property graph orphan", "drop property graph "+clone+".orphan")
+
 		// The two graphs are independent.
 		pgExec(t, ctx, conn, "drop property graph "+clone+".org_graph")
 		require.Equal(t, want, pgRows(t, ctx, conn, pgGraphs(source)))
@@ -403,7 +421,7 @@ func TestPropertyGraphRestore(t *testing.T) {
 		)
 		port := cn.GetServiceConfig().CN.Frontend.Port
 		sys := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
-		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists pgq_recover_account", "drop account if exists "+source, "drop account if exists "+target)
+		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists pgq_recover_account", "drop snapshot if exists pgq_recover_invalid_account", "drop account if exists "+source, "drop account if exists "+target)
 		pgExec(t, ctx, sys, "create account "+source+" admin_name 'root' identified by '111'",
 			"create account "+target+" admin_name 'root' identified by '111'")
 		open := func(account string) *sql.Conn {
@@ -456,6 +474,36 @@ func TestPropertyGraphRestore(t *testing.T) {
 		pgExec(t, ctx, tenant, "drop property graph "+database+".org_graph")
 		pgExec(t, ctx, sys, "restore account "+source+" {snapshot='pgq_recover_account'}")
 		check(tenant, "account snapshot", granted)
+
+		// A graph that is INVALID in a snapshot or at a PITR time is restored as
+		// it is, at every level.
+		pgExec(t, ctx, tenant, "create table "+database+".gone (id int primary key)",
+			"create property graph "+database+".orphan vertex tables (gone as v key (id) label l no properties)",
+			"drop table "+database+".gone",
+			"create snapshot pgq_recover_invalid for database "+database)
+		pgExec(t, ctx, sys, "create snapshot pgq_recover_invalid_account for account "+source)
+		var invalidAt string
+		require.NoError(t, tenant.QueryRowContext(ctx, clock).Scan(&previous))
+		require.Eventually(t, func() bool {
+			err := tenant.QueryRowContext(ctx, clock).Scan(&invalidAt)
+			return err == nil && invalidAt != previous
+		}, 5*time.Second, 20*time.Millisecond)
+		states := []string{"org_graph|VALID", "orphan|INVALID"}
+		for _, restore := range []struct {
+			conn      *sql.Conn
+			statement string
+		}{
+			{tenant, "restore database " + database + " {snapshot='pgq_recover_invalid'}"},
+			{tenant, "restore database " + database + " from pitr pgq_recover_pitr '" + invalidAt + "'"},
+			{sys, "restore account " + source + " {snapshot='pgq_recover_invalid_account'}"},
+		} {
+			pgExec(t, ctx, tenant, "drop property graph if exists "+database+".orphan")
+			pgExec(t, ctx, restore.conn, restore.statement)
+			require.Equal(t, states, pgRows(t, ctx, tenant, "show property graphs from "+database), restore.statement)
+		}
+		pgExec(t, ctx, tenant, "drop property graph "+database+".orphan", "drop snapshot pgq_recover_invalid")
+		pgExec(t, ctx, sys, "drop snapshot pgq_recover_invalid_account")
+		check(tenant, "after restoring an invalid graph", granted)
 
 		pgExec(t, ctx, sys, "restore account "+source+" {snapshot='pgq_recover_account'} to account "+target)
 		other := open(target)

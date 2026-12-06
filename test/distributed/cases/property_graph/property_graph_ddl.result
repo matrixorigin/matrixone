@@ -207,6 +207,12 @@ execute graphs;
 ➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
 org_graph  ¦  INVALID
 deallocate prepare graphs;
+create property graph if not exists org_graph vertex tables (employee as people key (id) label person properties (name));
+create property graph if not exists another vertex tables (employee as people key (id) label person properties (name));
+no such table pgq_ddl.employee
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  INVALID
 drop property graph org_graph;
 drop property graph org_graph;
 invalid input: unknown property graph pgq_ddl.org_graph

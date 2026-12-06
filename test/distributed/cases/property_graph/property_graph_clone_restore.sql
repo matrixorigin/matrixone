@@ -48,6 +48,24 @@ show property graphs from pgq_clone_src;
 show create property graph pgq_clone_src.org_graph;
 select count(*) from information_schema.pg_property_graph_privileges where property_graph_schema like 'pgq_clone%';
 
+-- a graph that is INVALID in the source is cloned and restored as it is
+create table gone (id int primary key);
+create property graph orphan vertex tables (gone as v key (id) label l no properties);
+drop table gone;
+show property graphs from pgq_clone_src;
+create database pgq_clone_dst clone pgq_clone_src;
+show property graphs from pgq_clone_dst;
+show create property graph pgq_clone_dst.orphan;
+create table pgq_clone_dst.gone (id int primary key);
+show property graphs from pgq_clone_dst;
+drop database pgq_clone_dst;
+drop snapshot if exists pgq_clone_invalid;
+create snapshot pgq_clone_invalid for database pgq_clone_src;
+drop property graph pgq_clone_src.orphan;
+restore database pgq_clone_src{snapshot="pgq_clone_invalid"};
+show property graphs from pgq_clone_src;
+drop snapshot pgq_clone_invalid;
+
 drop snapshot pgq_clone_snap;
 drop role pgq_clone_role;
 drop database pgq_clone_src;

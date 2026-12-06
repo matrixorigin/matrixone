@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -233,4 +234,35 @@ func TestDescribePropertyGraph(t *testing.T) {
 
 	require.Equal(t, []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: "INVALID"}},
 		DescribePropertyGraph(compiler, "tpch", "select 1"))
+}
+
+// A declaration that does not fit the base tables is refused, except where it
+// must be accepted as it is: IF NOT EXISTS over an existing relation, and the
+// replay of a stored declaration by clone and restore.
+func TestBuildCreatePropertyGraphWithoutBinding(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	p, err := buildGraphStatement(t, compiler, graphOrgDecl)
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateView().GetTableDef()
+	compiler.tables[def.Name] = def
+	compiler.objects[def.Name] = &ObjectRef{SchemaName: "tpch", ObjName: def.Name}
+	delete(compiler.tables, "pgq_employee")
+	delete(compiler.objects, "pgq_employee")
+
+	const plain = "create property graph org_graph vertex tables (pgq_employee as people key (id) label person properties (name))"
+	const ifNotExists = "create property graph if not exists org_graph vertex tables (pgq_employee as people key (id) label person properties (name))"
+	_, err = buildGraphStatement(t, compiler, plain)
+	require.Error(t, err, "the base table is gone")
+	p, err = buildGraphStatement(t, compiler, ifNotExists)
+	require.NoError(t, err, "the graph exists, so the statement has nothing to check")
+	require.True(t, p.GetDdl().GetCreateView().GetIfNotExists())
+	_, err = buildGraphStatement(t, compiler, strings.Replace(ifNotExists, "org_graph", "another", 1))
+	require.Error(t, err, "a new graph is still checked")
+
+	outer := compiler.GetContext()
+	compiler.SetContext(WithStoredGraphDeclaration(outer))
+	defer compiler.SetContext(outer)
+	p, err = buildGraphStatement(t, compiler, strings.Replace(plain, "org_graph", "replayed", 1))
+	require.NoError(t, err)
+	require.Equal(t, "replayed", p.GetDdl().GetCreateView().GetTableDef().GetName())
 }

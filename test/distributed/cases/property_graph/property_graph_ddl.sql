@@ -130,6 +130,11 @@ drop table employee;
 execute graphs;
 deallocate prepare graphs;
 
+-- IF NOT EXISTS leaves an existing graph alone even when its tables are gone
+create property graph if not exists org_graph vertex tables (employee as people key (id) label person properties (name));
+create property graph if not exists another vertex tables (employee as people key (id) label person properties (name));
+show property graphs;
+
 drop property graph org_graph;
 drop property graph org_graph;
 show property graphs;

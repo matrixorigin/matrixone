@@ -63,6 +63,19 @@ func ParseGraphDeclaration(ctx context.Context, sql string) (*tree.CreatePropert
 	return decl, nil
 }
 
+type storedGraphDeclarationKey struct{}
+
+// WithStoredGraphDeclaration marks ctx for the replay of a declaration that
+// was read from the catalog, so that it is recreated without being checked
+// against the base tables. Only clone and restore set it.
+func WithStoredGraphDeclaration(ctx context.Context) context.Context {
+	return context.WithValue(ctx, storedGraphDeclarationKey{}, true)
+}
+
+func isStoredGraphDeclaration(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(storedGraphDeclarationKey{}) != nil
+}
+
 func graphDatabase(ctx CompilerContext, name *tree.TableName) (string, error) {
 	database := string(name.SchemaName)
 	if database == "" {
@@ -88,8 +101,23 @@ func buildCreatePropertyGraph(stmt *tree.CreatePropertyGraph, ctx CompilerContex
 	} else if sub != nil {
 		return nil, moerr.NewInternalError(ctx.GetContext(), "cannot create property graph in subscription database")
 	}
-	if _, err = bindPropertyGraph(ctx, database, stmt, nil); err != nil {
-		return nil, err
+	// The declaration must fit the base tables when a graph is created, with
+	// two exceptions. IF NOT EXISTS leaves an existing relation of that name
+	// alone, whatever became of its tables. And clone and restore recreate a
+	// stored declaration as it is: a graph that was INVALID in the source,
+	// because a base table had been dropped, is INVALID in the copy too.
+	check := !isStoredGraphDeclaration(ctx.GetContext())
+	if check && stmt.IfNotExists {
+		_, existing, err := ctx.Resolve(database, name, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		check = existing == nil
+	}
+	if check {
+		if _, err = bindPropertyGraph(ctx, database, stmt, nil); err != nil {
+			return nil, err
+		}
 	}
 	tableDef := &TableDef{
 		Name:      name,
