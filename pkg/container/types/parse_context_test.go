@@ -61,8 +61,6 @@ func TestParseContextReporting(t *testing.T) {
 		parseFamily("numeric year", func(s string) (MoYear, error) { return ParseMoYearFromInt(int64(len(s))) }, func(c context.Context, s string) (MoYear, error) {
 			return ParseMoYearFromIntWithContext(c, int64(len(s)))
 		}, []string{"", "x"}, []string{strings.Repeat("x", 100)}),
-		parseFamily("enum", func(s string) (Enum, error) { return ParseEnum("red,blue", s) }, func(c context.Context, s string) (Enum, error) { return ParseEnumWithContext(c, "red,blue", s) }, []string{"RED", "2", "0"}, []string{"bad", "3"}),
-		parseFamily("enum metadata", func(s string) (Enum, error) { return ParseEnum(s, "red") }, func(c context.Context, s string) (Enum, error) { return ParseEnumWithContext(c, s, "red") }, []string{"red,blue"}, []string{strings.Repeat("x,", MaxEnumLen)}),
 		parseFamily("set", func(s string) (uint64, error) { return ParseSet("red,blue", s) }, func(c context.Context, s string) (uint64, error) { return ParseSetWithContext(c, "red,blue", s) }, []string{"red,blue", "2", ""}, []string{"bad", "4", "red,bad"}),
 		parseFamily("set metadata", func(s string) (uint64, error) { return ParseSet(s, "red") }, func(c context.Context, s string) (uint64, error) { return ParseSetWithContext(c, s, "red") }, []string{"red,blue"}, []string{"", "red,RED", strings.Repeat("x,", 65)}),
 		parseFamily("json", ParseStringToByteJson, ParseStringToByteJsonWithContext, []string{`{"x":[1,true,null]}`, `18446744073709551616`}, []string{"", `{"x":}`, `1e9999`, `{"x":1e9999}`, `{"` + strings.Repeat("k", 65536) + `":0}`}),

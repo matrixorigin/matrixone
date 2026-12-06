@@ -2598,29 +2598,44 @@ func (h *ParquetHandler) getMapperWithStaging(sc *parquet.Column, dt plan.Type, 
 			)
 		}
 	case types.T_enum:
+		members, domainErr := types.DecodeEnumMembers(dt.Enumvalues, dt.GetEnumEncoding())
+		if domainErr != nil {
+			mp.mapper = func(*columnMapper, parquet.Page, *process.Process, *vector.Vector) error { return domainErr }
+			break
+		}
 		if st.Kind() != parquet.ByteArray && st.Kind() != parquet.FixedLenByteArray {
 			if isParquetIntegerSource(st, false) {
-				enumValues := dt.Enumvalues
 				mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
 					return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Enum(0), func(v parquet.Value) (types.Enum, error) {
 						val, err := parquetValueToUint64(proc.Ctx, st, v)
 						if err != nil {
 							return 0, err
 						}
-						if val > math.MaxUint16 {
-							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows enum index", val)
+						if val == 0 || val > uint64(len(members)) {
+							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d is outside enum ordinal range [1, %d]", val, len(members))
 						}
-						return types.ParseEnumValue(enumValues, uint16(val))
+						return types.Enum(val), nil
 					})
 				}
 			}
 			break
 		}
-		enumValues := dt.Enumvalues
+		lookup, lookupErr := types.NewEnumLookup(members, dt.EnumCollation, len(members) >= 16)
 		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			if lookupErr != nil {
+				return lookupErr
+			}
 			return processStringToFixed(proc.Ctx, mp, page, proc, vec,
 				func(data []byte) (types.Enum, error) {
-					return types.ParseEnum(enumValues, util.UnsafeBytesToString(data))
+					value := util.UnsafeBytesToString(data)
+					ordinal, truncated, err := lookup.Assign(value)
+					if err != nil {
+						return 0, err
+					}
+					if truncated {
+						return 0, moerr.NewInvalidInputf(proc.Ctx, "invalid enum value %q", value)
+					}
+					return ordinal, nil
 				},
 				types.Enum(0),
 			)

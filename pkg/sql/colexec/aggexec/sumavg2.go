@@ -820,7 +820,7 @@ func (exec *sumAvgExec[T, A]) Flush() (_ []*vector.Vector, retErr error) {
 			sums := vector.MustFixedColNoTypeCheck[T](sumVec)
 
 			// transfer sumVec
-			vecs[i] = sumVec
+			vecs[i] = resultRows(sumVec)
 			exec.state[i].vecs[0] = nil
 
 			if !exec.isSum {
@@ -2161,7 +2161,7 @@ func (exec *sumAvgDecExec[A, S]) Flush() (_ []*vector.Vector, retErr error) {
 			*sumVec.GetType() = resultType
 
 			// transfer sumVec
-			vecs[i] = sumVec
+			vecs[i] = resultRows(sumVec)
 			exec.state[i].vecs[0] = nil
 			exec.state[i].length = 0
 			exec.state[i].capacity = 0

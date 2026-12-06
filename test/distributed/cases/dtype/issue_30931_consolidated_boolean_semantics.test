@@ -105,17 +105,14 @@ select case when e then 1 else 0 end as g_cw, count(*) as cnt, min(id) as minid 
 select count(*) as cnt from te group by e having e order by cnt;
 select count(*) as cnt from te group by e having not e order by cnt;
 select not e as g_not, count(*) as cnt, min(id) as minid from te group by e order by g_not, cnt, minid;
--- Cross-block truth recovery over an ambiguous declaration fails closed
--- (zone 3): the empty label displays exactly like the zero sentinel, so a
--- grouped or DISTINCT boundary cannot decide truth from display text. The
--- same-block statements above stay exact through the hidden storage slot.
-select if(v, 1, 0) as d_if from (select e as v from te group by e) d;
-select if(v, 1, 0) as d_if from (select distinct e as v from te) d;
-select v and 1 as d_and from (select e as v from te group by e) d;
--- The explicit CAST shares the same fail-closure: the ambiguous display
--- cannot decide truth, so the pending bool cast fails with the typed error.
-select cast(v as bool) as d_cast from (select e as v from te group by e) d;
-select cast(v as bool) as d_cast from (select distinct e as v from te) d;
+-- Cross-block consumers retain the ENUM ordinal through GROUP BY and DISTINCT,
+-- distinguishing the zero sentinel, the declared empty label and SQL NULL.
+select if(v, 1, 0) as d_if, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+select if(v, 1, 0) as d_if, v + 0 as ordi from (select distinct e as v from te) d order by ordi;
+select v and 1 as d_and, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+-- Explicit casts consume the same retained ordinal.
+select cast(v as bool) as d_cast, v + 0 as ordi from (select e as v from te group by e) d order by ordi;
+select cast(v as bool) as d_cast, v + 0 as ordi from (select distinct e as v from te) d order by ordi;
 -- The injective control keeps the derived recovery exact (zone 2): the setup
 -- succeeds per statement (valid labels in strict mode, the ordinal-zero
 -- sentinel through a warning insert), so every derived statement reads

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -236,10 +237,11 @@ func constructCreateTableSQLWithCommentFormat(
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
 	displayTableCharset := effectiveTableCharsetForShowCreate(tableDef)
 	columnTableCharset := displayTableCharset
-	if tableDef.TableType == catalog.SystemExternalRel {
+	if tableDef.TableType == catalog.SystemExternalRel || tableDef.EnumUnsupportedDefault != nil {
 		// External-table grammar has no table charset option. Use a sentinel
 		// that makes every text column emit its own replay-safe collation instead
-		// of relying on a table clause that would make the DDL unparsable.
+		// of relying on a table clause that would make the DDL unparsable. A
+		// persisted unsupported default likewise cannot describe its columns.
 		columnTableCharset = uint32(types.CharsetLegacy)
 	}
 
@@ -789,7 +791,7 @@ func constructCreateTableSQLWithCommentFormat(
 		charsetContext := ctx
 		if useDbName || IsSnapshotValid(snapshot) {
 			charsetContext = nil
-		} else if charsetContext != nil && displayTableCharset == uint32(types.CharsetUTF8) {
+		} else if tableDef.EnumUnsupportedDefault == nil && charsetContext != nil && displayTableCharset == uint32(types.CharsetUTF8) {
 			database := schemaName
 			if sourceSubscription != nil {
 				// The compiler owns the subscriber, not the publisher database.
@@ -828,7 +830,11 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			}
 		}
-		createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)
+		if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
+			createStr += collation.FormatTableDefault(unsupported.Charset, unsupported.Collation)
+		} else {
+			createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)
+		}
 	}
 
 	var comment string
@@ -1092,9 +1098,9 @@ func constructCreateTableSQLWithCommentFormat(
 }
 
 func appendTextCharsetForShowCreate(buf *bytes.Buffer, typ plan.Type, tableCharset uint32) {
-	switch types.T(typ.Id) {
-	case types.T_char, types.T_varchar, types.T_text:
-	default:
+	if types.T(typ.Id) == types.T_enum {
+		typ.Charset = typ.EnumCollation
+	} else if !isCharacterColumnType(typ) {
 		return
 	}
 
@@ -1125,14 +1131,21 @@ func appendTextCharsetForShowCreate(buf *bytes.Buffer, typ plan.Type, tableChars
 	}
 }
 
+// ExplicitColumnCollation renders a replayable column collation independent of
+// the receiving table's default.
+func ExplicitColumnCollation(typ plan.Type) string {
+	var buf bytes.Buffer
+	appendTextCharsetForShowCreate(&buf, typ, uint32(types.CharsetLegacy))
+	return buf.String()
+}
+
 func effectiveTableCharsetForShowCreate(tableDef *plan.TableDef) uint32 {
 	if tableDef.DefaultCharset != uint32(types.CharsetLegacy) {
 		return tableDef.DefaultCharset
 	}
 	hasTextColumn := false
 	for _, col := range tableDef.Cols {
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isCharacterColumnType(col.Typ) {
 			hasTextColumn = true
 			if col.Typ.Charset == uint32(types.CharsetLegacy) {
 				// Legacy text was ordered bytewise before charset metadata became
@@ -1489,9 +1502,15 @@ func formatColTypeForSQLMode(colType plan.Type, sqlMode string) string {
 		if isSetPlanType(&colType) {
 			name = "SET"
 		}
-		elements := strings.Split(colType.GetEnumvalues(), ",")
+		var elements []string
 		if isSetPlanType(&colType) {
 			elements = types.DecodeSetValues(colType.Enumvalues)
+		} else {
+			members, err := types.DecodeEnumMembers(colType.Enumvalues, colType.GetEnumEncoding())
+			if err != nil {
+				return "invalid ENUM"
+			}
+			elements = members
 		}
 		for i := range elements {
 			elements[i] = formatStrLitForSQLMode(elements[i], sqlMode)

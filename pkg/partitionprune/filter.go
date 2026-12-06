@@ -721,6 +721,13 @@ func listFilterExprNormalized(
 			if !matchesPartitionColumn(left.Col, colPosition, metadata.Partitions[0].Expr) {
 				return nil, false, nil
 			}
+			// The metadata batch contains only the partition column. Every other
+			// input must be stable for the scan, including correlated expressions.
+			for _, arg := range exprImpl.F.Args[1:] {
+				if !function.IsRuntimeConstant(arg) {
+					return nil, false, nil
+				}
+			}
 			left.Col.ColPos = 0
 
 			bat := batch.NewWithSize(1)
@@ -743,12 +750,14 @@ func listFilterExprNormalized(
 				}
 				bat.SetRowCount(bat.Vecs[0].Length())
 				vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+				bat.Vecs[0].Free(proc.Mp())
+				bat.Vecs[0] = nil
 				if err != nil {
 					return nil, false, err
 				}
 				chosen := vector.MustFixedColNoTypeCheck[bool](vec)
-				for _, c := range chosen {
-					if c {
+				for i, c := range chosen {
+					if c && !vec.IsNull(uint64(i)) {
 						targets = append(targets, int(t.Position))
 						break
 					}

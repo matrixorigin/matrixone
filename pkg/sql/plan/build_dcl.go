@@ -213,11 +213,20 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext, planningInput *Plannin
 		return nil, moerr.NewInvalidInput(ctx.GetContext(),
 			"SHOW COLLATION filters do not support parameter markers")
 	}
-	viewSchemas, err := collectPrepareViewSchemas(ctx)
-	if err != nil {
-		return nil, err
+	state, _ := ctx.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation)
+	ddl := preparePlan.GetDdl()
+	// CREATE/ALTER VIEW collect their bound definition dependencies together
+	// with the DDL target below. The name-only keys cannot resolve private
+	// intermediate Views in the subscriber's catalog.
+	viewDDL := ddl.GetCreateView() != nil || ddl.GetAlterView() != nil
+	if (state != nil && state.planning) ||
+		!viewDDL && !hasPublishedViewReferences(preparePlan.GetQuery()) && !hasPublishedViewReferences(transientQuery) {
+		viewSchemas, err := collectPrepareViewSchemas(ctx)
+		if err != nil {
+			return nil, err
+		}
+		schemas = appendPrepareSchemas(schemas, viewSchemas...)
 	}
-	schemas = appendPrepareSchemas(schemas, viewSchemas...)
 	ddlSchemas, err := collectPrepareDdlSchemas(ctx, preparedStmt, preparePlan)
 	if err != nil {
 		return nil, err
@@ -617,6 +626,20 @@ func collectPrepareDdlSchemas(ctx CompilerContext, stmt tree.Statement, prepareP
 	}
 
 	return schemas, nil
+}
+
+// Published Views already record complete, account-qualified dependencies in
+// the query. Resolving the old name-only View keys again would look for hidden
+// intermediate Views in the subscriber (or open a subscriber's namesake).
+func hasPublishedViewReferences(query *Query) bool {
+	for _, ref := range query.GetViewReferences() {
+		for _, step := range ref.GetViewPath() {
+			if step.GetSubscriptionName() != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func collectPrepareViewSchemas(ctx CompilerContext) ([]*plan.ObjectRef, error) {

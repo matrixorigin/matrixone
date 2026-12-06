@@ -1075,98 +1075,14 @@ var (
 	}
 )
 
-// enum("a","b","c") -> CastIndexToValue(1) -> "a"
-// CastIndexToValue returns enum type index according to the value
-func CastIndexToValue(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	rs := vector.MustFunctionResult[types.Varlena](result)
-	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
-	indexs := vector.GenerateFunctionFixedTypeParameter[types.Enum](ivecs[1])
-
-	for i := uint64(0); i < uint64(length); i++ {
-		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
-		indexVal, indexnull := indexs.GetValue(i)
-		if typeEnumNull || indexnull {
-			if err := rs.AppendBytes(nil, true); err != nil {
-				return err
-			}
-		} else {
-			// MySQL stores an invalid ENUM value as index 0. It is distinct from
-			// NULL and displays as the empty string.
-			if indexVal == 0 {
-				if err := rs.AppendBytes([]byte{}, false); err != nil {
-					return err
-				}
-				continue
-			}
-			typeEnumVal := functionUtil.QuickBytesToStr(typeEnum)
-			var enumVlaue string
-
-			enumVlaue, err := types.ParseEnumIndex(typeEnumVal, indexVal)
-			if err != nil {
-				return err
-			}
-
-			if err = rs.AppendBytes([]byte(enumVlaue), false); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// The two-argument overloads keep the explicit public 4.2 function semantics.
+// Typed ENUM columns use the domain-aware overloads instead.
+func CastIndexToValue(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int) error {
+	return castTaggedEnumIndexToValue(args, result, proc, rows)
 }
 
-// enum("a","b","c") -> CastValueToIndex("a") -> 1
-// CastValueToIndex returns enum type index according to the value
-func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	rs := vector.MustFunctionResult[types.Enum](result)
-	typeEnums := vector.GenerateFunctionStrParameter(ivecs[0])
-	enumValues := vector.GenerateFunctionStrParameter(ivecs[1])
-	var valueIndex *enumValueIndex
-	indexAttempted := false
-	allowAdjustment := allowEnumSetAdjustment(proc)
-	var warnings process.WarningAccumulator
-	defer warnings.Reset()
-
-	for i := uint64(0); i < uint64(length); i++ {
-		typeEnum, typeEnumNull := typeEnums.GetStrValue(i)
-		enumValue, enumValNull := enumValues.GetStrValue(i)
-		if typeEnumNull || enumValNull {
-			if err := rs.Append(0, true); err != nil {
-				return err
-			}
-		} else {
-			typeEnumVal := functionUtil.QuickBytesToStr(typeEnum)
-			enumStr := functionUtil.QuickBytesToStr(enumValue)
-			if !indexAttempted && ivecs[0].IsConst() {
-				indexAttempted = true
-				valueIndex = buildEnumValueIndexForBatch(typeEnumVal, length)
-			}
-
-			var (
-				index     types.Enum
-				truncated bool
-				err       error
-			)
-			if valueIndex != nil {
-				index, truncated, err = valueIndex.parse(enumStr)
-			} else {
-				index, truncated, err = types.ParseEnumAssignment(typeEnumVal, enumStr)
-			}
-			if err != nil {
-				return err
-			}
-			if truncated {
-				if err := recordEnumSetTruncation(proc, &warnings, allowAdjustment, "ENUM", enumStr); err != nil {
-					return err
-				}
-			}
-
-			if err := rs.Append(index, false); err != nil {
-				return err
-			}
-		}
-	}
-	warnings.Flush(proc)
-	return nil
+func CastValueToIndex(args []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, rows int) error {
+	return castTaggedEnumValueToIndex(args, result, proc, rows)
 }
 
 const (
@@ -1174,92 +1090,28 @@ const (
 	enumValueIndexMinLabels = 8
 )
 
-// Small batches and short definitions stay on ParseEnum's existing linear
-// path: benchmarks show that hash/fold overhead does not amortize for fewer
-// than eight labels, especially for numeric and case-insensitive inputs. The
-// index is reserved for batches large enough to amortize both maps.
-func buildEnumValueIndexForBatch(enumValues string, length int) *enumValueIndex {
-	if length < enumValueIndexMinRows {
-		return nil
-	}
-	labelCount := strings.Count(enumValues, ",") + 1
-	if labelCount < enumValueIndexMinLabels || labelCount > types.MaxEnumLen {
-		return nil
-	}
-	return buildEnumValueIndex(enumValues)
-}
-
-// enumValueIndex makes every label lookup O(1) after Unicode case folding. The
-// exact map keeps the planner-generated display-to-index path allocation-free
-// per row, while foldedIndexes preserves ParseEnum's case-insensitive behavior.
+// enumValueIndex accelerates the explicit ENUM conversion overloads when a
+// batch reuses a long domain. Folded duplicates retain the first ordinal.
 type enumValueIndex struct {
-	values        []string
 	exactIndexes  map[string]types.Enum
 	foldedIndexes map[string]types.Enum
-	// trimmedIndexes is non-nil only when a stored label has trailing spaces.
-	trimmedIndexes map[string]types.Enum
-}
-
-func buildEnumValueIndex(enumValues string) *enumValueIndex {
-	if enumValues == "" {
-		return nil
-	}
-
-	return newEnumValueIndex(strings.Split(enumValues, ","))
 }
 
 func newEnumValueIndex(values []string) *enumValueIndex {
-	if len(values) > types.MaxEnumLen {
-		return nil
-	}
 	index := &enumValueIndex{
-		values:        values,
 		exactIndexes:  make(map[string]types.Enum, len(values)),
 		foldedIndexes: make(map[string]types.Enum, len(values)),
 	}
 	for i, value := range values {
-		foldKey := commonutil.EqualFoldKey(value)
-		firstIndex, ok := index.foldedIndexes[foldKey]
+		key := commonutil.EqualFoldKey(value)
+		first, ok := index.foldedIndexes[key]
 		if !ok {
-			firstIndex = types.Enum(i + 1)
-			index.foldedIndexes[foldKey] = firstIndex
+			first = types.Enum(i + 1)
+			index.foldedIndexes[key] = first
 		}
-		index.exactIndexes[value] = firstIndex
-		if strings.HasSuffix(value, " ") && index.trimmedIndexes == nil {
-			// Only definitions stored before CREATE-time trimming carry
-			// padded labels; ordinary domains skip the trimmed-label map.
-			index.trimmedIndexes = make(map[string]types.Enum, len(values))
-		}
-	}
-	if index.trimmedIndexes != nil {
-		for i, value := range values {
-			key := commonutil.EqualFoldKey(strings.TrimRight(value, " "))
-			if _, ok := index.trimmedIndexes[key]; !ok {
-				index.trimmedIndexes[key] = types.Enum(i + 1)
-			}
-		}
+		index.exactIndexes[value] = first
 	}
 	return index
-}
-
-// parse follows types.ParseEnum precedence: raw labels first, then the value
-// without trailing spaces, then padded stored labels compared trimmed.
-func (index *enumValueIndex) parse(value string) (types.Enum, bool, error) {
-	if enumIndex := index.lookupRaw(value); enumIndex != 0 {
-		return enumIndex, false, nil
-	}
-	trimmed := strings.TrimRight(value, " ")
-	if trimmed != value {
-		if enumIndex := index.lookupRaw(trimmed); enumIndex != 0 {
-			return enumIndex, false, nil
-		}
-	}
-	if index.trimmedIndexes != nil {
-		if enumIndex := index.trimmedIndexes[commonutil.EqualFoldKey(trimmed)]; enumIndex != 0 {
-			return enumIndex, false, nil
-		}
-	}
-	return types.ParseEnumNumericText(trimmed, len(index.values))
 }
 
 func (index *enumValueIndex) lookupRaw(value string) types.Enum {
@@ -1272,7 +1124,7 @@ func (index *enumValueIndex) lookupRaw(value string) types.Enum {
 // enum("a","b","c") -> CastIndexValueToIndex(1) -> 1
 // CastIndexValueToIndex returns enum type index according to the index value
 func CastIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
-	return castIntegerToEnum[uint16](ivecs, result, proc, length)
+	return castTaggedEnumIndexValueToIndex(ivecs, result, proc, length)
 }
 
 func castIntegerToEnum[T uint16 | uint64 | int64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
