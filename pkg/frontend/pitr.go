@@ -1746,11 +1746,6 @@ func reCreateTableWithPitr(
 	if accountErr != nil {
 		return accountErr
 	}
-	ctx, err = restoreTableBranchOrigin(ctx, bh, accountID, tblInfo.dbName, tblInfo.tblName)
-	if err != nil {
-		return err
-	}
-
 	// insert data
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, ts)
 	beginTime := time.Now()
@@ -1760,6 +1755,9 @@ func reCreateTableWithPitr(
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%s] insert select table: %v, cost: %v", pitrName, tblInfo.tblName, time.Since(beginTime)))
 
+	if err = recordRestoredBranchOrigin(ctx, bh, ts, accountID, accountID, tblInfo.dbName, tblInfo.tblName); err != nil {
+		return err
+	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }
 

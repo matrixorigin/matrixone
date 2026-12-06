@@ -393,6 +393,27 @@ func TestAccountToTableSnapshots(t *testing.T) {
 		require.Equal(t, userLowerBound, *tablePitrs[userTableID])
 	})
 
+	t.Run("RestoreOriginsRetainOtherTenantsTableSnapshots", func(t *testing.T) {
+		const originTableID = uint64(5001)
+		const tenantTableID = uint64(5002)
+		at := types.BuildTS(1000, 0)
+		snapshots := NewSnapshotInfo()
+		snapshots.tables[tenantTableID] = []types.TS{at}
+		p := types.NewPacker()
+		defer p.Close()
+		p.EncodeUint32(catalog.System_Account)
+		p.EncodeStringType([]byte(catalog.MO_CATALOG))
+		p.EncodeStringType([]byte(catalog.MO_BRANCH_ORIGIN))
+		key, _, _, err := types.DecodeTuple(p.Bytes())
+		require.NoError(t, err)
+		meta := &SnapshotMeta{tableIDIndex: map[uint64]*tableInfo{
+			originTableID: {tid: originTableID, dbID: catalog.MO_CATALOG_ID, pk: key.ErrString(nil)},
+			tenantTableID: {tid: tenantTableID, dbID: 42, accountID: 7},
+		}}
+		tableSnapshots, _ := meta.AccountToTableSnapshots(snapshots, NewPitrInfo())
+		require.Equal(t, []types.TS{at}, tableSnapshots[originTableID])
+	})
+
 	t.Run("MultipleTableSnapshotsInSameDatabase", func(t *testing.T) {
 		// Create snapshots with table-level snapshots for both tables in DB 100
 		snapshots := NewSnapshotInfo()

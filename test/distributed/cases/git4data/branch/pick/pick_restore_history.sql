@@ -138,3 +138,42 @@ select k,v from dst order by k;
 drop snapshot pick_lost_hi;
 drop snapshot pick_lost_lo;
 drop database pick_lost_root;
+
+-- @testcase: A branch taken from an older snapshot after restore retains the target's deletion
+create database pick_late_restore;
+use pick_late_restore;
+create table root(k int primary key,v int);
+insert into root values(1,10),(2,20);
+create snapshot pick_late_a for database pick_late_restore;
+delete from root where k=2;
+create snapshot pick_late_b for database pick_late_restore;
+drop database pick_late_restore;
+restore database pick_late_restore {snapshot=pick_late_b};
+use pick_late_restore;
+alter table root modify column v int, algorithm=copy;
+data branch create table src from root{snapshot='pick_late_a'};
+create snapshot pick_late_lo for account sys;
+update src set v=52 where k=2;
+insert into src values(3,80);
+create snapshot pick_late_hi for account sys;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into root between snapshot pick_late_lo and pick_late_hi;
+select k,v from root order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into root between snapshot pick_late_lo and pick_late_hi when conflict fail;
+select k,v from root order by k;
+-- @regex("branch history unavailable after restore", true)
+data branch pick src into root between snapshot pick_late_lo and pick_late_hi when conflict skip;
+select k,v from root order by k;
+data branch pick src into root between snapshot pick_late_lo and pick_late_hi when conflict accept;
+select k,v from root order by k;
+drop table root;
+create table root(k int primary key,v int);
+insert into root values(1,10);
+data branch pick src into root between snapshot pick_late_lo and pick_late_hi;
+select k,v from root order by k;
+drop snapshot pick_late_hi;
+drop snapshot pick_late_lo;
+drop snapshot pick_late_b;
+drop snapshot pick_late_a;
+drop database pick_late_restore;

@@ -2929,11 +2929,7 @@ func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
 	if logicalID == 0 {
 		logicalID = tbl.tableId
 	}
-	identity := defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
-	if origin := tbl.extraInfo.GetBranchRestoreOrigin(); origin != nil {
-		identity.BranchOrigin = defines.TableBranchOrigin{Restored: true, LogicalRootID: origin.LogicalRootId}
-	}
-	return identity
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.

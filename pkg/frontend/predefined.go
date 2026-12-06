@@ -440,6 +440,11 @@ var (
 		merge.MergeSettingsVersion_Curr,
 		merge.DefaultMergeSettings.String())
 
+	MoCatalogBranchRestoreOriginDDL = `create table mo_catalog.mo_branch_restore_origin (
+		logical_id bigint unsigned primary key,
+		root_logical_id bigint unsigned not null
+	)`
+
 	MoCatalogBranchMetadataDDL = fmt.Sprintf(`create table mo_catalog.%s(
     	table_id bigint unsigned comment 'id of the table this branch points to',
    	 	clone_ts bigint signed not null comment 'branch creation timestamp in nanoseconds',

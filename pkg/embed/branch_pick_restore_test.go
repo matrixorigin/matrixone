@@ -174,3 +174,71 @@ func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {
 		run("drop snapshot pick_lost_hi", "drop snapshot pick_lost_lo", "drop database pick_lost_root")
 	})
 }
+
+func TestBoundedPickBranchCreatedAfterRestore(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+
+		for _, restored := range []bool{true, false} {
+			schema := "pick_late_restored"
+			if !restored {
+				schema = "pick_late_independent"
+			}
+			t.Run(schema, func(t *testing.T) {
+				ctx := t.Context()
+				conn, err := db.Conn(ctx)
+				require.NoError(t, err)
+				defer conn.Close()
+				run := func(statements ...string) {
+					t.Helper()
+					for _, statement := range statements {
+						_, err := conn.ExecContext(ctx, statement)
+						require.NoError(t, err, statement)
+					}
+				}
+				checkRows := func(want string) {
+					t.Helper()
+					var rows string
+					require.NoError(t, conn.QueryRowContext(ctx,
+						"select group_concat(concat_ws(':',k,v) order by k) from root").Scan(&rows))
+					require.Equal(t, want, rows)
+				}
+				a, b, lo, hi := schema+"_a", schema+"_b", schema+"_lo", schema+"_hi"
+				const createRoot = "create table root(k int primary key,v int)"
+				run("create database "+schema, "use "+schema, createRoot,
+					"insert into root values(1,10),(2,20)",
+					"create snapshot "+a+" for database "+schema,
+					"delete from root where k=2", "create snapshot "+b+" for database "+schema,
+					"drop database "+schema)
+				if restored {
+					run("restore database "+schema+" {snapshot="+b+"}", "use "+schema)
+				} else {
+					run("create database "+schema, "use "+schema, createRoot, "insert into root values(1,10)")
+				}
+				run("alter table root modify column v int, algorithm=copy",
+					"data branch create table src from root{snapshot='"+a+"'}",
+					"create snapshot "+lo+" for account sys",
+					"update src set v=52 where k=2", "insert into src values(3,80)",
+					"create snapshot "+hi+" for account sys")
+				checkRows("1:10")
+				pick := "data branch pick src into root between snapshot " + lo + " and " + hi
+				if restored {
+					for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+						_, err := conn.ExecContext(ctx, pick+mode)
+						require.ErrorContains(t, err, "branch history unavailable after restore")
+						checkRows("1:10")
+					}
+					run(pick + " when conflict accept")
+				} else {
+					run(pick)
+				}
+				checkRows("1:10,2:52,3:80")
+				run("drop snapshot "+hi, "drop snapshot "+lo,
+					"drop snapshot "+b, "drop snapshot "+a, "drop database "+schema)
+			})
+		}
+	})
+}

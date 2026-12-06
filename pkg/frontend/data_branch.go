@@ -41,7 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -774,7 +773,6 @@ func installDataBranchCloneContext(
 	previous := execCtx.reqCtx
 	derived := context.WithValue(previous, tree.CloneLevelCtxKey{}, level)
 	derived = context.WithValue(derived, dataBranchCloneLockCtxKey{}, true)
-	derived = context.WithValue(derived, defines.DataBranchCloneKey{}, true)
 	if databaseType != "" {
 		derived = context.WithValue(derived, defines.DatTypKey{}, databaseType)
 	}
@@ -4221,12 +4219,17 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
-	var sourceOrigin, targetOrigin *api.BranchRestoreOrigin
+	var sourceOrigin, targetOrigin pickRestoreOrigin
 	if boundedPick && protectConflictMode && tarTableID != baseTableID {
-		sourceOrigin = tblStuff.tarRel.GetExtraInfo().GetBranchRestoreOrigin()
-		targetOrigin = tblStuff.baseRel.GetExtraInfo().GetBranchRestoreOrigin()
+		origins, readErr := readBranchRestoreOrigins(ctx, bh, types.TS{},
+			plan2.SnapshotTableID(tblStuff.tarRel.GetTableDef(ctx)),
+			plan2.SnapshotTableID(tblStuff.baseRel.GetTableDef(ctx)))
+		if readErr != nil {
+			return branchInfo, readErr
+		}
+		sourceOrigin, targetOrigin = origins[0], origins[1]
 	}
-	protectRestoredPick := sourceOrigin != nil || targetOrigin != nil
+	protectRestoredPick := sourceOrigin.present || targetOrigin.present
 	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, []bool, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {

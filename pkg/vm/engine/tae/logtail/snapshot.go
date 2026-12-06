@@ -2096,6 +2096,10 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	tablePitrs[catalog2.MO_TABLES_ID] = &sysPitr
 	tablePitrs[catalog2.MO_COLUMNS_ID] = &sysPitr
 
+	// Historical branch creation can read origins from any account or table
+	// snapshot. Retain the sidecar catalog at the same frontier as mo_tables.
+	originKey := types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
+
 	// First, collect all table snapshots that should be applied to all tables in the same database
 	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
 	for tableID, tableTSList := range snapshots.tables {
@@ -2116,6 +2120,11 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	}
 
 	for tid, info := range sm.tableIDIndex {
+		if info.pk == originKey {
+			tableSnapshots[tid] = flattenSnapshots
+			tablePitrs[tid] = &sysPitr
+			continue
+		}
 		if catalog2.IsSystemTable(tid) {
 			continue
 		}
