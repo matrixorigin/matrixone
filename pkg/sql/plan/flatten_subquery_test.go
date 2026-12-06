@@ -445,8 +445,8 @@ func TestCorrelatedLimitKeepsNonPartitionableRelation(t *testing.T) {
 	require.NoError(t, p.GetQuery().ValidateCorrelation())
 }
 
-func TestCorrelatedLimitRejectsProjectedCorrelatedOrdering(t *testing.T) {
-	_, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
+func TestCorrelatedLimitKeepsCorrelatedOrdering(t *testing.T) {
+	p, err := runOneStmt(NewMockOptimizer(true, newPlanTestProcess(t)), t, `
 		SELECT n1.N_NATIONKEY,
 		       (SELECT n2.N_NATIONKEY
 		          FROM NATION n2
@@ -454,9 +454,10 @@ func TestCorrelatedLimitRejectsProjectedCorrelatedOrdering(t *testing.T) {
 		         ORDER BY n1.N_NATIONKEY
 		         LIMIT 1)
 		  FROM NATION n1`)
-	require.ErrorContains(t, err, "correlated columns in ORDER BY with LIMIT")
+	require.NoError(t, err)
+	require.NotNil(t, p.GetQuery().Correlation)
+	require.NoError(t, p.GetQuery().ValidateCorrelation())
 }
-
 func TestCorrelatedExistenceLimitIsRemoved(t *testing.T) {
 	for _, test := range []struct {
 		name    string
