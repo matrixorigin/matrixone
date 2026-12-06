@@ -103,6 +103,8 @@ type publisher struct {
 	startOnce  sync.Once
 	closeOnce  sync.Once
 	submitters sync.WaitGroup
+	// deletes counts the deletes begun and not yet ended.
+	deletes atomic.Int64
 	// taking, holding one token, orders the taking of publications from jobs and queued
 	// with their entry in taken.
 	taking chan struct{}
@@ -493,6 +495,7 @@ func (p *publisher) beginDelete(object string) {
 		p.mu.deleting = make(map[string]int)
 	}
 	p.mu.deleting[object]++
+	p.deletes.Add(1)
 	for f := range p.mu.fences[object] {
 		f.tripped.Store(true)
 	}
@@ -507,6 +510,17 @@ func (p *publisher) endDelete(object string) {
 	} else {
 		delete(p.mu.deleting, object)
 	}
+	p.deletes.Add(-1)
+}
+
+// deleting reports whether a delete of object has begun and not ended.
+func (p *publisher) deleting(object string) bool {
+	if p.deletes.Load() == 0 {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.mu.deleting[object] > 0
 }
 
 // claimFenced is claim for a publication with fence f: f is not tripped.

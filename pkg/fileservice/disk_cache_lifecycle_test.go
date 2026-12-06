@@ -3954,50 +3954,82 @@ func TestDeleteDirectIndexAccessMissesWhileDeleting(t *testing.T) {
 
 func TestDeleteSharedIndexCacheMissesForEachService(t *testing.T) {
 	ctx := context.Background()
-	first, _, old := newIndexObjectFS(t, true)
-	cache := first.indexFileCache
-	config := indexCacheConfig(t, 64<<20, 64<<20)
-	config.MemoryCapacity = ptrTo[toml.ByteSize](0)
-	indexPath := cache.Path()
-	config.IndexFileDiskPath = &indexPath
-	second, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
-	require.NoError(t, err)
-	secondOpen := true
-	t.Cleanup(func() {
-		if secondOpen {
-			second.Close(ctx)
-		}
-	})
-	require.Same(t, cache, second.indexFileCache)
-	name := IndexObjectEntry("object")
-	written, err := cache.Put(ctx, name, indexCacheEntry(old))
-	require.NoError(t, err)
-	require.True(t, written)
-	misses := func() bool {
-		hold := cache.HoldCached(name)
+	newService := func(t *testing.T, indexPath, bucket string) (*S3FS, func()) {
+		config := indexCacheConfig(t, 8<<20, 1<<20)
+		config.IndexFileDiskPath = &indexPath
+		config.MemoryCapacity = ptrTo[toml.ByteSize](0)
+		fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: bucket}, config, nil, false, false)
+		require.NoError(t, err)
+		closeFS := sync.OnceFunc(func() { fs.Close(ctx) })
+		t.Cleanup(closeFS)
+		waitClosed(t, fs.indexFileCache.disk.load.done, "index cache load")
+		return fs, closeFS
+	}
+	hit := func(c *IndexFileCache, name string) bool {
+		hold := c.HoldCached(name)
 		if hold != nil {
 			hold.Release()
 		}
-		files, openErr := cache.Open(ctx, name, IndexObjectFile)
+		files, err := c.Open(ctx, name, IndexObjectFile)
 		closeFiles(files)
-		return hold == nil && openErr != nil
+		return hold != nil && err == nil
 	}
-	require.False(t, misses(), "control: an entry no service deletes is served")
-	for i, fs := range []*S3FS{first, second} {
-		fs.ghosts.add("object")
-		if !misses() {
-			t.Errorf("the entry of an object service %d deletes must miss", i)
-		}
-		fs.ghosts.remove("object")
-		require.False(t, misses())
+	readByIndex := func(t *testing.T, fs *S3FS) string {
+		v := &IOVector{FilePath: "object", Policy: IndexFileObject | SkipMemoryCache, Entries: []IOEntry{{Size: 3}}}
+		require.NoError(t, fs.Read(ctx, v))
+		defer v.Release()
+		return string(v.Entries[0].Data)
 	}
-	second.ghosts.add("object")
-	second.Close(ctx)
-	secondOpen = false
-	require.False(t, misses(), "a closed service's marks no longer count")
-	first.ghosts.add("object")
-	if !misses() {
-		t.Error("the entry of an object the remaining service deletes must miss")
+	for _, scenario := range []string{"control_no_delete", "delete_by_first", "delete_by_second", "close_deleting_service", "close_all_and_reopen"} {
+		t.Run(scenario, func(t *testing.T) {
+			indexPath, bucket := filepath.Join(t.TempDir(), "index"), t.TempDir()
+			first, closeFirst := newService(t, indexPath, bucket)
+			second, closeSecond := newService(t, indexPath, bucket)
+			cache := first.indexFileCache
+			require.Same(t, cache, second.indexFileCache)
+			putObject(t, first, "object", []byte("new"))
+			for _, name := range []string{"object", "other"} {
+				written, err := cache.Put(ctx, IndexObjectEntry(name), indexCacheEntry([]byte("old")))
+				require.NoError(t, err)
+				require.True(t, written)
+			}
+			if scenario == "control_no_delete" {
+				require.True(t, hit(cache, "obj/object"))
+				require.Equal(t, "old", readByIndex(t, second))
+				return
+			}
+			deleter, other := first, second
+			if scenario == "delete_by_second" {
+				deleter, other = second, first
+			}
+			gate := &gatedStorageDelete{ObjectStorage: deleter.server.raw, entered: make(chan struct{}), release: make(chan struct{})}
+			deleter.server.raw = gate
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() { defer close(finished); done <- deleter.Delete(ctx, "object") }()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, gate.entered, "storage delete")
+			switch scenario {
+			case "close_deleting_service":
+				closeFirst()
+			case "close_all_and_reopen":
+				closeFirst()
+				closeSecond()
+				third, _ := newService(t, indexPath, bucket)
+				cache, other = third.indexFileCache, third
+			}
+			for _, name := range []string{"obj/object", "./obj/object", "obj/../obj/object"} {
+				if hit(cache, name) {
+					t.Errorf("%s must miss while a service sharing the cache deletes its object", name)
+				}
+			}
+			require.True(t, hit(cache, "obj/other"), "control: an entry no service deletes is served")
+			if got := readByIndex(t, other); got != "new" {
+				t.Errorf("a read through a service sharing the cache returned %q during the delete", got)
+			}
+			unblock()
+			require.NoError(t, <-done)
+			require.False(t, hit(cache, "obj/object"))
+		})
 	}
-	first.ghosts.remove("object")
 }

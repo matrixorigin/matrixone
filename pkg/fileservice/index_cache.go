@@ -106,45 +106,6 @@ type IndexFileCache struct {
 	idleTTL        time.Duration
 	stopGC         context.CancelFunc
 	gcDone         chan struct{}
-	// deletes holds the delete marks of the file services using the cache.
-	deletes struct {
-		sync.RWMutex
-		ghosts []*deleteGhosts
-	}
-}
-
-// watchDeletes adds the delete marks of a file service using the cache.
-func (c *IndexFileCache) watchDeletes(g *deleteGhosts) {
-	c.deletes.Lock()
-	defer c.deletes.Unlock()
-	c.deletes.ghosts = append(c.deletes.ghosts, g)
-}
-
-// unwatchDeletes removes the delete marks added by watchDeletes.
-func (c *IndexFileCache) unwatchDeletes(g *deleteGhosts) {
-	c.deletes.Lock()
-	defer c.deletes.Unlock()
-	if i := slices.Index(c.deletes.ghosts, g); i >= 0 {
-		c.deletes.ghosts = slices.Delete(c.deletes.ghosts, i, i+1)
-	}
-}
-
-// objectEntryDeleting reports whether name is the entry of an object that a file service
-// using the cache is deleting.
-func (c *IndexFileCache) objectEntryDeleting(name string) bool {
-	file, ok := strings.CutPrefix(name, indexObjectPrefix+"/")
-	if !ok {
-		return false
-	}
-	key := cleanObjectPath(file)
-	c.deletes.RLock()
-	defer c.deletes.RUnlock()
-	for _, g := range c.deletes.ghosts {
-		if g.exist(key) {
-			return true
-		}
-	}
-	return false
 }
 
 // IndexCacheFile is one file of an entry written by IndexFileCache.Put. Its content
@@ -281,6 +242,21 @@ func acquireIndexFileCache(
 		zap.Bool("check-on-startup", settings.checkOnStartup),
 	)
 	return c, nil
+}
+
+// retainIndexFileCache takes another reference to c, released by releaseIndexFileCache,
+// unless c is closing or closed.
+func retainIndexFileCache(c *IndexFileCache) bool {
+	p := &sharedIndexFileCaches
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, e := range p.m {
+		if e.cache == c && e.closed == nil {
+			e.refs.Retain()
+			return true
+		}
+	}
+	return false
 }
 
 // releaseIndexFileCache releases a reference from acquireIndexFileCache and closes the
@@ -564,9 +540,6 @@ func (c *IndexFileCache) Open(ctx context.Context, name string, files ...string)
 	if err != nil {
 		return nil, err
 	}
-	if c.objectEntryDeleting(name) {
-		return nil, moerr.NewFileNotFoundNoCtx(name)
-	}
 	for _, f := range files {
 		if err := checkCacheDirFileName(f); err != nil {
 			return nil, err
@@ -597,6 +570,9 @@ func (c *IndexFileCache) openEntryFile(ctx context.Context, name string, file st
 		return nil, nil, err
 	}
 	d := c.disk
+	if d.dirUnreadable(diskPath) {
+		return nil, nil, moerr.NewFileNotFoundNoCtx(name)
+	}
 	read = &entryRead{}
 	kept := d.files.take(diskPath)
 	// A file kept open that another cache instance on the directory removed or replaced
@@ -698,7 +674,7 @@ func (c *IndexFileCache) HoldCached(name string) *IndexFileHold {
 	if err != nil {
 		return nil
 	}
-	if diskPath, err := c.disk.pathForDir(name); err != nil || c.objectEntryDeleting(name) || !c.disk.dirCached(diskPath) {
+	if diskPath, err := c.disk.pathForDir(name); err != nil || !c.disk.dirCached(diskPath) {
 		hold.ReleaseSuperseded()
 		return nil
 	}
@@ -708,7 +684,7 @@ func (c *IndexFileCache) HoldCached(name string) *IndexFileHold {
 // dirCached reports whether the entry directory at diskPath is cached: indexed, or on
 // disk while the index is loading.
 func (d *DiskCache) dirCached(diskPath string) bool {
-	if d.dirStale(diskPath) {
+	if d.dirUnreadable(diskPath) {
 		return false
 	}
 	if d.cache.Contains(diskPath) {
@@ -762,6 +738,12 @@ func (d *DiskCache) removeEntry(diskPath string) error {
 func (d *DiskCache) dirStale(diskPath string) bool {
 	_, stale := d.ranges.stale.Load(diskPath)
 	return stale
+}
+
+// dirUnreadable reports whether the entry directory at diskPath is stale, or is the entry
+// of an object being deleted.
+func (d *DiskCache) dirUnreadable(diskPath string) bool {
+	return d.dirStale(diskPath) || d.pub.deleting(diskPath)
 }
 
 // dropBroken drops entry name while seen, when set, is still what is at file of the
@@ -1307,7 +1289,7 @@ func (d *DiskCache) moveCacheDirFile(ctx context.Context, from, to string) (int6
 // openDir opens files of the entry directory diskPath. An entry the cache does not hold
 // is indexed by the publisher while it is still the directory opened.
 func (d *DiskCache) openDir(ctx context.Context, name string, diskPath string, files []string) ([]*os.File, error) {
-	if d.dirStale(diskPath) {
+	if d.dirUnreadable(diskPath) {
 		return nil, moerr.NewFileNotFoundNoCtx(name)
 	}
 	// Files are opened relative to one directory handle, so all of them come from the

@@ -353,9 +353,6 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 	s.memCachePostSet = s.memCache != nil && len(config.CacheCallbacks.PostSet) > 0
 	s.diskCache = caches.disk
 	s.indexFileCache = caches.index
-	if s.indexFileCache != nil {
-		s.indexFileCache.watchDeletes(&s.ghosts)
-	}
 	if s.memCache != nil {
 		s.decodedReads = newDecodedReadRegistry(min(int64(*config.MemoryCapacity), s.memCache.cache.Capacity()))
 	}
@@ -2485,13 +2482,14 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 		keys = append(keys, s.pathToKey(path.File))
 		files = append(files, path.File)
 	}
-	for _, file := range files {
-		s.beginDelete(file)
+	indexHeld := make([]bool, len(files))
+	for i, file := range files {
+		indexHeld[i] = s.beginDelete(file)
 	}
 	defer func() {
 		for i, file := range files {
-			filePath := filePaths[i]
-			s.ghosts.afterReads(cleanObjectPath(file), filePath, func() { s.endDelete(filePath, file) })
+			filePath, held := filePaths[i], indexHeld[i]
+			s.ghosts.afterReads(cleanObjectPath(file), filePath, func() { s.endDelete(filePath, file, held) })
 		}
 	}()
 	if s.diskCache != nil {
@@ -2526,20 +2524,25 @@ func (s *S3FS) Delete(ctx context.Context, filePaths ...string) error {
 }
 
 // beginDelete adds the object at file as being deleted: its reads go to object storage,
-// and the publications of its cache files begun until endDelete are dropped.
-func (s *S3FS) beginDelete(file string) {
+// and the publications of its cache files begun until endDelete are dropped. Until then,
+// the index-file cache, which file services configured with its directory share, misses
+// the object's entry for each of them and stays open; it reports whether it holds the
+// index-file cache.
+func (s *S3FS) beginDelete(file string) (indexHeld bool) {
 	if s.diskCache != nil {
 		s.diskCache.pub.beginDelete(s.diskCache.objectKey(file))
 	}
 	if dir, ok := s.indexObjectDir(file); ok {
+		indexHeld = retainIndexFileCache(s.indexFileCache)
 		s.indexFileCache.disk.pub.beginDelete(dir)
 	}
 	s.ghosts.add(cleanObjectPath(file))
+	return indexHeld
 }
 
 // endDelete completes a delete of the object at file, filePath, once the reads that began
 // before it ended: it clears the memory cache of what they cached, then ends beginDelete.
-func (s *S3FS) endDelete(filePath, file string) {
+func (s *S3FS) endDelete(filePath, file string, indexHeld bool) {
 	if s.memCache != nil {
 		_ = s.memCache.DeletePaths(context.Background(), []string{filePath})
 	}
@@ -2549,6 +2552,9 @@ func (s *S3FS) endDelete(filePath, file string) {
 	}
 	if dir, ok := s.indexObjectDir(file); ok {
 		s.indexFileCache.disk.pub.endDelete(dir)
+	}
+	if indexHeld {
+		releaseIndexFileCache(context.Background(), s.indexFileCache)
 	}
 }
 
@@ -2581,9 +2587,6 @@ func (s *S3FS) Close(ctx context.Context) {
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)
-	}
-	if s.indexFileCache != nil {
-		s.indexFileCache.unwatchDeletes(&s.ghosts)
 	}
 	caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
 	if s.decodedReads != nil {
