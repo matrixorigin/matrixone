@@ -1510,7 +1510,10 @@ func (builder *QueryBuilder) appendNodesForReplaceStmt(
 
 	for _, i := range generatedColIdxs {
 		col := tableDef.Cols[i]
-		genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, false)
+		genExpr, err := builder.applyGeneratedColumnAssignmentCast(
+			DeepCopyExpr(col.GeneratedCol.Expr),
+			false,
+		)
 		if err != nil {
 			return 0, nil, nil, err
 		}

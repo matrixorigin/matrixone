@@ -1614,7 +1614,15 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	// Persist only stable function IDs in generated-column catalog metadata.
 	// DML plan construction rewrites this wrapper to cast_assign/cast_ignore
 	// when the active protocol supports those functions.
-	genExpr, err := makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, colNameOrigin)
+	var genExpr *plan.Expr
+	if isTemporalBigIntAssignment(planExpr.Typ, typ) {
+		// Virtual reads and DML share the catalog expression. Keep the
+		// rounding boundary on new definitions so legacy casts retain the
+		// semantics of their materialized values and index keys.
+		genExpr, err = makePlan2CastExprWithName(bindCtx, planExpr, typ, "cast_strict")
+	} else {
+		genExpr, err = makePlan2AssignmentCastExprForColumn(bindCtx, planExpr, typ, colNameOrigin)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1635,6 +1643,11 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		OriginString: fmtCtx.String(),
 		IsStored:     genAttr.Stored,
 	}, nil
+}
+
+func isTemporalBigIntAssignment(source, target plan.Type) bool {
+	return target.Id == int32(types.T_int64) &&
+		(source.Id == int32(types.T_datetime) || source.Id == int32(types.T_time))
 }
 
 // isNewDDLLiteralDefaultConversionError reports whether a binding failure of a
@@ -2977,36 +2990,6 @@ func remapGeneratedColExprPositions(expr *plan.Expr, positions map[int32]int32) 
 			remapGeneratedColExprPositions(item, positions)
 		}
 	}
-}
-
-func (builder *QueryBuilder) buildGeneratedColumnAssignmentExpr(column *plan.GeneratedCol, isIgnore bool) (*plan.Expr, error) {
-	expr := DeepCopyExpr(column.Expr)
-	fn := expr.GetF()
-	if expr != nil && expr.Typ.Id == int32(types.T_int64) && isCastOverload(expr, 0) &&
-		!fn.GetSyntaxExplicitCast() && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1].GetT() != nil {
-		source := fn.Args[0]
-		if (source.Typ.Id == int32(types.T_datetime) || source.Typ.Id == int32(types.T_time)) &&
-			isGeneratedTemporalBigIntAssignment(builder.GetContext(), column.OriginString) {
-			return builder.forceAssignmentCastExpr(source, expr.Typ, isIgnore)
-		}
-	}
-	return builder.applyGeneratedColumnAssignmentCast(expr, isIgnore)
-}
-
-// Older catalogs could also encode a user-written CAST with overload 0.
-// Recover the assignment wrapper only when the stored SQL disambiguates it.
-func isGeneratedTemporalBigIntAssignment(ctx context.Context, origin string) bool {
-	stmt, ast, _, err := parseTableDumpExpression(ctx, origin, "")
-	if err != nil {
-		return false
-	}
-	defer stmt.Free()
-	explicit, ok := unwrapParenExpr(ast).(*tree.CastExpr)
-	if !ok {
-		return true
-	}
-	typ, err := getTypeFromAst(ctx, explicit.Type)
-	return err == nil && typ.Id != int32(types.T_int64)
 }
 
 // applyGeneratedColumnAssignmentCast upgrades persisted legacy cast_strict

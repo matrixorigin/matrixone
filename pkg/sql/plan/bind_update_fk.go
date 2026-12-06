@@ -1647,7 +1647,7 @@ func (builder *QueryBuilder) recomputeForeignKeyFunctionalColumns(
 		if _, affected := changed[col.Name]; !affected {
 			continue
 		}
-		expr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, false)
+		expr, err := builder.applyGeneratedColumnAssignmentCast(DeepCopyExpr(col.GeneratedCol.Expr), false)
 		if err != nil {
 			return err
 		}
