@@ -58,7 +58,9 @@ type S3FS struct {
 	memCachePostSet bool
 	diskCache       *DiskCache
 	indexFileCache  *IndexFileCache
-	remoteCache     *RemoteCache
+	// closeCaches releases the caches once, however many times Close runs.
+	closeCaches sync.Once
+	remoteCache *RemoteCache
 
 	perfCounterSets []*perfcounter.CounterSet
 
@@ -2588,12 +2590,14 @@ func (s *S3FS) Close(ctx context.Context) {
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)
 	}
-	caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
-	if s.decodedReads != nil {
-		s.decodedReads.close(func() { caches.close(ctx) })
-	} else {
-		caches.close(ctx)
-	}
+	s.closeCaches.Do(func() {
+		caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
+		if s.decodedReads != nil {
+			s.decodedReads.close(func() { caches.close(ctx) })
+		} else {
+			caches.close(ctx)
+		}
+	})
 }
 
 func (s *S3FS) FlushCache(ctx context.Context) {

@@ -3309,3 +3309,30 @@ func TestDeleteDropsAPutBegunBeforeIt(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexCacheSecondCloseKeepsSharedCache(t *testing.T) {
+	ctx := context.Background()
+	indexPath := filepath.Join(t.TempDir(), "index")
+	config := func() CacheConfig {
+		c := indexCacheConfig(t, 8<<20, 1<<20)
+		c.IndexFileDiskPath = &indexPath
+		c.MemoryCapacity = ptrTo[toml.ByteSize](0)
+		return c
+	}
+	s3, err := NewS3FS(ctx, ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}, config(), nil, false, false)
+	require.NoError(t, err)
+	local, err := NewLocalFS(ctx, "local", t.TempDir(), config(), nil)
+	require.NoError(t, err)
+	live, err := NewS3FS(ctx, ObjectStorageArguments{Name: "shared", Endpoint: "disk", Bucket: t.TempDir()}, config(), nil, false, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { live.Close(ctx) })
+	require.Same(t, s3.indexFileCache, live.indexFileCache)
+	require.Same(t, local.indexFileCache, live.indexFileCache)
+	for _, fs := range []FileService{s3, local} {
+		fs.Close(ctx)
+		fs.Close(ctx)
+	}
+	written, err := live.indexFileCache.Put(ctx, "entry", indexCacheEntry([]byte("v")))
+	require.NoError(t, err)
+	require.True(t, written, "the cache of a service still open must take entries")
+}

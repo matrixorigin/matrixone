@@ -56,7 +56,9 @@ type LocalFS struct {
 	memCache       *MemCache
 	diskCache      *DiskCache
 	indexFileCache *IndexFileCache
-	remoteCache    *RemoteCache
+	// closeCaches releases the caches once, however many times Close runs.
+	closeCaches sync.Once
+	remoteCache *RemoteCache
 
 	perfCounterSets []*perfcounter.CounterSet
 
@@ -1512,8 +1514,10 @@ func (l *LocalFS) IndexFileCache() *IndexFileCache {
 }
 
 func (l *LocalFS) Close(ctx context.Context) {
-	caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
-	caches.close(ctx)
+	l.closeCaches.Do(func() {
+		caches := fileServiceCaches{memory: l.memCache, disk: l.diskCache, index: l.indexFileCache}
+		caches.close(ctx)
+	})
 	closeDirFiles(&l.RWMutex, l.dirFiles)
 }
 
