@@ -76,4 +76,13 @@ show create table changed_pk_fold;
 select id2,payload from changed_pk_fold force index(ix_existing) where payload=200;
 select id2,v from changed_pk_fold force index(ix_v) where v=10;
 select id2,v,payload from changed_pk_fold order by id2;
+-- Only an equivalent name belonging to a different column is a duplicate.
+create table changed_pk_same_fold(sort_id int primary key, v int, payload int, key ix_existing(payload));
+insert into changed_pk_same_fold values (1,10,100),(2,20,200);
+alter table changed_pk_same_fold algorithm=copy, change column sort_id `payload` int, add index ix_v(v);
+alter table changed_pk_same_fold algorithm=copy, change column sort_id `ſort_id` int, add index ix_v(v);
+show create table changed_pk_same_fold;
+select `ſort_id`,payload from changed_pk_same_fold force index(ix_existing) where payload=200;
+select `ſort_id`,v from changed_pk_same_fold force index(ix_v) where v=10;
+select `ſort_id`,v,payload from changed_pk_same_fold order by `ſort_id`;
 drop database alter_copy_primary_index;

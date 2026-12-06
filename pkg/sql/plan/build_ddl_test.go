@@ -5635,6 +5635,23 @@ func TestAlterCopyChangePrimaryKeyAndAddIndex(t *testing.T) {
 	}
 }
 
+func TestAlterCopyChangePrimaryKeyToEquivalentName(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	table := mock.ctxt.tables["nation"]
+	table.Pkey.CompPkeyCol = nil
+	table.Cols[0].Name = "sort_id"
+	table.Cols[0].OriginName = "sort_id"
+	table.Pkey.Names = []string{"sort_id"}
+	table.Pkey.PkeyColName = "sort_id"
+	alter, err := runOneStmt(mock, t,
+		"alter table nation algorithm=copy, change column sort_id `ſort_id` int, add index idx_region(n_regionkey)")
+	require.NoError(t, err)
+	copyDef := alter.GetDdl().GetAlterTable().GetCopyTableDef()
+	require.Equal(t, []string{"ſort_id"}, copyDef.GetPkey().GetNames())
+	require.Equal(t, "ſort_id", copyDef.GetPkey().GetPkeyColName())
+	require.Equal(t, []string{"n_regionkey", catalog.CreateAlias("ſort_id")}, copyDef.GetIndexes()[0].GetParts())
+}
+
 func TestBuildCreateIndexOnExternalTableError(t *testing.T) {
 	mock := NewEmptyMockOptimizer(newPlanTestProcess(t))
 	ctx := mock.CurrentContext().(*MockCompilerContext)

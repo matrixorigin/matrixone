@@ -59,10 +59,8 @@ func ChangeColumn(
 	oldColName := oCol.Name
 	oldColNameOrigin := oCol.GetOriginCaseName()
 
-	// If you want to rename the original column name to new name,
-	// you need to first check if the new name already exists.
-	if newColName != oldColName &&
-		FindColumn(tableDef.Cols, newColName) != nil {
+	// An equivalent spelling may resolve to the source column itself.
+	if existing := FindColumn(tableDef.Cols, newColName); existing != nil && existing != oCol {
 		return false, moerr.NewErrDupFieldName(ctx, newColName)
 	}
 
