@@ -93,9 +93,9 @@ func (builder *QueryBuilder) splitAvgAggregates(rootID int32, lastStep bool) int
 // countDemandedColRefs counts column references under nodeID that remap is
 // sure to keep: those of a FILTER, SORT or JOIN and of an aggregate's keys
 // and HAVING, which always run, and those of the outputs of a PROJECT, an
-// AGG or a set operation that such a reference reads. output says that all
-// of nodeID's outputs are read. A reference from any other node is left out,
-// so the count is a lower bound.
+// AGG, a WINDOW or a set operation that such a reference reads. output says
+// that all of nodeID's outputs are read. A reference from any other node is
+// left out, so the count is a lower bound.
 func (builder *QueryBuilder) countDemandedColRefs(nodeID int32, output bool, demanded map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
 	read := func(tag int32, i int) bool {
@@ -118,6 +118,11 @@ func (builder *QueryBuilder) countDemandedColRefs(nodeID int32, output bool, dem
 			if read(node.BindingTags[1], i) {
 				increaseRefCnt(agg, 1, demanded)
 			}
+		}
+	case node.NodeType == plan.Node_WINDOW && len(node.BindingTags) == 1:
+		increaseRefCntForExprList(node.FilterList, 1, demanded)
+		if read(node.BindingTags[0], int(node.GetWindowIdx())) {
+			increaseRefCntForExprList(node.WinSpecList, 1, demanded)
 		}
 	case isSetOperation(node.NodeType) && len(node.BindingTags) == 1 && len(node.Children) == 2:
 		// Each input feeds the output at the same position, and only

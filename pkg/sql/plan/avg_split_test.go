@@ -209,6 +209,14 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		{"count read by an insert", `insert into nation (n_nationkey, n_name, n_regionkey, n_comment)
 			select l_orderkey, 'x', count(*), cast(avg(l_quantity) as varchar) from lineitem group by l_orderkey`,
 			[]string{"starcount", "sum"}, 1},
+		{"count read only by a window", `select l_returnflag, avg(l_quantity), sum(count(*)) over ()
+			from lineitem group by l_returnflag`,
+			[]string{"starcount", "sum"}, 1},
+		// The window's result is not read, so remap drops it and its count.
+		{"count read only by an unread window", `select k, a from (
+			select l_returnflag k, avg(l_quantity) a, sum(count(*)) over () w
+			from lineitem group by l_returnflag) s`,
+			[]string{"avg"}, 0},
 		{"beside a window", `select l_returnflag, avg(l_quantity), count(*), rank() over (order by l_returnflag)
 			from lineitem group by l_returnflag`,
 			[]string{"starcount", "sum"}, 1},
