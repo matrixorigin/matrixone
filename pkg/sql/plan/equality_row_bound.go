@@ -18,7 +18,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 const equalityRowBoundAttempts = 4
@@ -91,6 +93,13 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 		builder.equalityRowBounds[expr] = selection
 		return selection
 	}
+	if bound, snapshotRows, observed := builder.observedIndexedEqualityRows(node, def, expr); observed && bound < snapshotRows {
+		tightened := min(selection, float64(max(bound, 1))/min(tableRows, float64(snapshotRows)))
+		if tightened < selection {
+			builder.equalityRowBounds[expr] = tightened
+			return tightened
+		}
+	}
 	bound, snapshotRows := provider.BoundEqualityRows(node.TableDef, def, scalar.value, scalar.typ)
 	if bound < snapshotRows {
 		// Cached global statistics can lag this snapshot. A difference in
@@ -101,7 +110,62 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	return selection
 }
 
+// observedIndexedEqualityRows uses the same serialized prefix as an actual
+// index lookup. It only observes cached index metadata and never publishes a plan.
+func (builder *QueryBuilder) observedIndexedEqualityRows(node *plan.Node, def *plan.ColDef, expr *plan.Expr) (uint64, uint64, bool) {
+	provider, ok := builder.compCtx.(interface {
+		ObserveIndexPrefixRows(*plan.ObjectRef, *plan.IndexDef, []byte, types.Type, *plan.Snapshot, *statsinfo.StatsInfo, *int) (uint64, uint64, bool)
+	})
+	if !ok {
+		return 0, 0, false
+	}
+	filterPos := -1
+	for i, filter := range node.FilterList {
+		if filter == expr {
+			filterPos = i
+			break
+		}
+	}
+	if filterPos < 0 {
+		return 0, 0, false
+	}
+	idx := builder.leadingRegularIndexForEquality(builder.filterRegularIndexesByScanHints(node, node.TableDef.Indexes), node.TableDef, def.Name, expr.GetF())
+	if idx == nil {
+		return 0, 0, false
+	}
+	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idx.IndexTableName, node.ScanSnapshot, nil)
+	if err != nil || idxObjRef == nil || idxTableDef == nil {
+		return 0, 0, false
+	}
+	idxFilter, err := builder.replaceEqualCondition(idx, node.FilterList, []int32{int32(filterPos)}, builder.genNewBindTag(), idxTableDef)
+	if err != nil {
+		return 0, 0, false
+	}
+	fn := idxFilter.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "prefix_eq" || len(fn.Args) != 2 {
+		return 0, 0, false
+	}
+	proc := builder.compCtx.GetProcess()
+	if proc == nil {
+		return 0, 0, false
+	}
+	budget := engine.MaxIndexPlanningWork
+	scalar, ok, _ := evaluateIndexCostScalar(builder.GetContext(), proc, fn.Args[1], &budget)
+	if !ok || scalar.null {
+		return 0, 0, false
+	}
+	observed, err := builder.compCtx.Stats(idxObjRef, node.ScanSnapshot)
+	if err != nil || observed == nil {
+		return 0, 0, false
+	}
+	return provider.ObserveIndexPrefixRows(node.ObjRef, idx, scalar.value, scalar.typ, node.ScanSnapshot, observed, &budget)
+}
+
 func (builder *QueryBuilder) leadingRegularIndexEquality(indexes []*plan.IndexDef, table *plan.TableDef, name string, fn *plan.Function) bool {
+	return builder.leadingRegularIndexForEquality(indexes, table, name, fn) != nil
+}
+
+func (builder *QueryBuilder) leadingRegularIndexForEquality(indexes []*plan.IndexDef, table *plan.TableDef, name string, fn *plan.Function) *plan.IndexDef {
 	for _, idx := range indexes {
 		if !usableRegularHintIndex(idx) || len(idx.Parts) == 0 || (!idx.Unique && len(idx.Parts) < 2) ||
 			catalog.ResolveAlias(idx.Parts[0]) != name || indexUnsafeForRead(idx, table) {
@@ -109,8 +173,8 @@ func (builder *QueryBuilder) leadingRegularIndexEquality(indexes []*plan.IndexDe
 		}
 		prefixLengths, err := catalog.IndexPrefixLengthsFromParamsWithError(idx.IndexAlgoParams)
 		if err == nil && prefixLengths[name] == 0 && builder.regularIndexEqualityUsable(idx, table, fn, 0) {
-			return true
+			return idx
 		}
 	}
-	return false
+	return nil
 }

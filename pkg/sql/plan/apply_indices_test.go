@@ -3324,6 +3324,55 @@ func makeJoinHintTestTableDef() *planpb.TableDef {
 	}
 }
 
+func TestIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		value            int32
+		reverse          bool
+		prefixCandidates uint64
+		prefixTotal      uint64
+		metadataRows     uint64
+		metadataTotal    uint64
+		want             float64
+		wantPrefixCalls  int
+		wantMetadataCall int
+	}{
+		{name: "rare literal", value: 500, prefixCandidates: 240, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.0024, wantPrefixCalls: 1},
+		{name: "reversed rare literal", value: 500, reverse: true, prefixCandidates: 240, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.0024, wantPrefixCalls: 1},
+		{name: "hot literal keeps broad estimate", value: 1, prefixCandidates: 99760, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.5, wantPrefixCalls: 1, wantMetadataCall: 1},
+		{name: "missing observation falls back", value: 500, metadataRows: 8000, metadataTotal: 100000, want: 0.08, wantPrefixCalls: 1, wantMetadataCall: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			addIndexHintChoiceTableForTest(mock)
+			ctx := &equalityBoundContext{
+				CompilerContext: mock.CurrentContext(), rows: tc.metadataRows, total: tc.metadataTotal,
+				observed: newEqualityObservation(100000, 13), prefixCandidates: tc.prefixCandidates, prefixTotal: tc.prefixTotal,
+			}
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+			objRef, tableDef, err := builder.compCtx.Resolve("tpch", "index_hint_t", nil, nil)
+			require.NoError(t, err)
+			tag := builder.genNewBindTag()
+			typ := planpb.Type{Id: int32(types.T_int32)}
+			column := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 1, Name: tableDef.Cols[1].Name}}}
+			literal := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: tc.value}}}}
+			args := []*planpb.Expr{column, literal}
+			if tc.reverse {
+				args[0], args[1] = args[1], args[0]
+			}
+			eq := &planpb.Expr{Selectivity: 0.5, Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: args}}}
+			node := &planpb.Node{
+				NodeType: planpb.Node_TABLE_SCAN, ObjRef: objRef, TableDef: tableDef,
+				BindingTags: []int32{tag}, FilterList: []*planpb.Expr{eq},
+				Stats: &planpb.Stats{TableCnt: 100000, Outcnt: 25050, Selectivity: 0.2505},
+			}
+			require.InDelta(t, tc.want, builder.tightenIndexedEquality(node, eq, 100000), 1e-12)
+			require.Equal(t, tc.wantPrefixCalls, ctx.prefixCalls)
+			require.Equal(t, tc.wantMetadataCall, ctx.calls)
+		})
+	}
+}
+
 func addIndexHintChoiceTableForTest(mock *MockOptimizer) {
 	idType := planpb.Type{Id: int32(types.T_int32), NotNullable: true}
 	intType := planpb.Type{Id: int32(types.T_int32)}

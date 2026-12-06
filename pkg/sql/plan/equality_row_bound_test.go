@@ -20,22 +20,43 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 type equalityBoundContext struct {
 	CompilerContext
-	rows  uint64
-	total uint64
-	calls int
-	value string
+	rows             uint64
+	total            uint64
+	calls            int
+	value            string
+	observed         *statsinfo.StatsInfo
+	prefixCandidates uint64
+	prefixTotal      uint64
+	prefixCalls      int
 }
 
 func (c *equalityBoundContext) BoundEqualityRows(_ *plan.TableDef, _ *plan.ColDef, value []byte, _ types.Type) (uint64, uint64) {
 	c.calls++
 	c.value = string(value)
 	return c.rows, c.total
+}
+
+func (c *equalityBoundContext) Stats(*plan.ObjectRef, *plan.Snapshot) (*statsinfo.StatsInfo, error) {
+	return c.observed, nil
+}
+
+func (c *equalityBoundContext) ObserveIndexPrefixRows(_ *plan.ObjectRef, _ *plan.IndexDef, _ []byte, _ types.Type, _ *plan.Snapshot, _ *statsinfo.StatsInfo, _ *int) (uint64, uint64, bool) {
+	c.prefixCalls++
+	if c.prefixTotal == 0 {
+		return 0, 0, false
+	}
+	return c.prefixCandidates, c.prefixTotal, true
+}
+
+func newEqualityObservation(rows uint64, blocks int64) *statsinfo.StatsInfo {
+	return &statsinfo.StatsInfo{TableCnt: float64(rows), BlockNumber: blocks}
 }
 
 func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
