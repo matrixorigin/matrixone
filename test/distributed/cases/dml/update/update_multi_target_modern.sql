@@ -800,6 +800,7 @@ INSERT INTO join_storage_year (id,v,d) VALUES (1,'2020','0069-01-01'),(2,NULL,NU
 INSERT INTO join_storage_geometry VALUES (1,ST_GeomFromText('POINT(3 4)'));
 
 -- #33394: compare and write the normalized assignment value.
+-- mo-tester negotiates CLIENT_FOUND_ROWS, so ROW_COUNT() counts matched rows.
 UPDATE join_storage_enum t JOIN join_storage_source s ON t.id=s.id SET t.v='a';
 SELECT ROW_COUNT();
 SELECT id,v,v+0 AS ordinal FROM join_storage_enum;
