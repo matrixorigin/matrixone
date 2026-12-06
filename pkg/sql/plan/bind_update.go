@@ -1480,7 +1480,13 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 
 		for j, idxDef := range tableDef.Indexes {
 			for _, colName := range idxDef.Parts {
-				if _, ok := assignedColsByTarget[i][catalog.ResolveAlias(colName)]; ok {
+				part := catalog.ResolveAlias(colName)
+				_, updated := assignedColsByTarget[i][part]
+				if len(dmlCtx.tableDefs) == 1 {
+					// The final single-target image can gain columns from a self-referencing FK action.
+					_, updated = newColName2Idx[alias+"."+part]
+				}
+				if updated {
 					idxNeedUpdate[i][j] = true
 					updatePkOrUk = true
 					break

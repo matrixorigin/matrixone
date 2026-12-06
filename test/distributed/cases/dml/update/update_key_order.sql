@@ -51,6 +51,18 @@ select * from self_cascade_t order by id;
 update self_cascade_t set id=id+1,payload=payload+1 order by id desc;
 select * from self_cascade_t order by id;
 
+create table self_cascade_uk_t(id int primary key, parent_id int, slot int, unique key parent_slot(parent_id,slot), foreign key(parent_id) references self_cascade_uk_t(id) on update cascade);
+insert into self_cascade_uk_t values (10,null,7),(20,null,7);
+insert into self_cascade_uk_t values (1,10,7),(2,20,7);
+update self_cascade_uk_t set id=case when id>=10 then id+10 else id end order by case id when 20 then 1 when 10 then 2 else id+2 end;
+select * from self_cascade_uk_t order by id;
+update self_cascade_uk_t set id=case when id>=10 then id+10 else id end order by id desc;
+select * from self_cascade_uk_t order by id;
+insert into self_cascade_uk_t values (3,30,7);
+insert into self_cascade_uk_t values (10,null,7);
+insert into self_cascade_uk_t values (3,10,7);
+select * from self_cascade_uk_t order by id;
+
 create table composite_t(a int,b int,v int,primary key(a,b));
 insert into composite_t values (1,1,10),(1,2,20);
 update composite_t set b=b+1,v=v+1 order by b;
