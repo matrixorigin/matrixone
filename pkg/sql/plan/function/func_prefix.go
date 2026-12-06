@@ -121,21 +121,24 @@ func (op *implPrefixIn) init(rvec *vector.Vector) {
 // prefixInVarbinary evaluates the scalar overload row by row. Its RHS is a
 // per-row candidate, not a batch-wide set, and must not be cached across evaluations.
 func prefixInVarbinary(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
-	lvec, rvec := parameters[0], parameters[1]
+	lvals := vector.GenerateFunctionStrParameter(parameters[0])
+	rvals := vector.GenerateFunctionStrParameter(parameters[1])
 	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
 	resultNulls := result.GetResultVector().GetNulls()
 	for i := 0; i < length; i++ {
 		row := uint64(i)
-		if lvec.IsNull(row) {
+		lval, lnull := lvals.GetStrValue(row)
+		if lnull {
 			res[i] = false
 			resultNulls.Add(row)
 			continue
 		}
-		if rvec.IsNull(row) {
+		rval, rnull := rvals.GetStrValue(row)
+		if rnull {
 			res[i] = false
 			continue
 		}
-		res[i] = bytes.HasPrefix(lvec.GetBytesAt(i), rvec.GetBytesAt(i))
+		res[i] = bytes.HasPrefix(lval, rval)
 	}
 	return nil
 }

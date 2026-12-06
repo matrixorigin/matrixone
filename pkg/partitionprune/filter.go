@@ -721,6 +721,22 @@ func listFilterExprNormalized(
 			if !matchesPartitionColumn(left.Col, colPosition, metadata.Partitions[0].Expr) {
 				return nil, false, nil
 			}
+			// The metadata batch contains only the partition column. Any other
+			// column reference requires row data and must disable pruning.
+			for _, arg := range exprImpl.F.Args[1:] {
+				hasRowInput := false
+				if err := plan.VisitExprTree(arg, func(e *plan.Expr) error {
+					if e.GetCol() != nil {
+						hasRowInput = true
+					}
+					return nil
+				}); err != nil {
+					return nil, false, err
+				}
+				if hasRowInput {
+					return nil, false, nil
+				}
+			}
 			left.Col.ColPos = 0
 
 			bat := batch.NewWithSize(1)
@@ -743,6 +759,8 @@ func listFilterExprNormalized(
 				}
 				bat.SetRowCount(bat.Vecs[0].Length())
 				vec, err := exec.Eval(proc, []*batch.Batch{bat}, nil)
+				bat.Vecs[0].Free(proc.Mp())
+				bat.Vecs[0] = nil
 				if err != nil {
 					return nil, false, err
 				}
