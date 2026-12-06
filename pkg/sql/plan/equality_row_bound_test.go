@@ -34,6 +34,7 @@ type equalityBoundContext struct {
 	observed         *statsinfo.StatsInfo
 	statsCache       *StatsCache
 	statsCalls       int
+	resolveCalls     int
 	prefixCandidates uint64
 	prefixTotal      uint64
 	prefixCalls      int
@@ -61,6 +62,7 @@ func (c *equalityBoundContext) Stats(obj *plan.ObjectRef, _ *plan.Snapshot) (*st
 }
 
 func (c *equalityBoundContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName string, snapshot *plan.Snapshot, output *TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	c.resolveCalls++
 	obj, def, err := c.CompilerContext.ResolveIndexTableByRef(ref, tblName, snapshot, output)
 	if output != nil && output.Borrow == nil {
 		output.Borrow = &BorrowedTable{}

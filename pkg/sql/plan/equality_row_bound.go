@@ -25,6 +25,18 @@ import (
 
 const equalityRowBoundAttempts = 4
 
+// indexedEqualityObservationEligible rejects relation and snapshot shapes that
+// ordinary borrowing cannot use. It must run before any optional table resolver.
+func indexedEqualityObservationEligible(node *plan.Node, scanSnapshot *plan.Snapshot) bool {
+	return node != nil && node.TableDef != nil && len(node.TableDef.Indexes) != 0 &&
+		node.ObjRef != nil && node.ObjRef.PubInfo == nil && node.ObjRef.SubscriptionName == "" &&
+		node.ObjRef.Obj > 0 && uint64(node.ObjRef.Obj) == node.TableDef.TblId && node.TableDef.TableType == catalog.SystemOrdinaryRel &&
+		scanSnapshot.GetTS() == nil && node.ScanSnapshot.GetTS() == nil && node.ObjRef.Snapshot.GetTS() == nil &&
+		!node.TableDef.IsTemporary && !node.TableDef.IsDynamic && node.TableDef.Partition == nil &&
+		node.TableDef.FeatureFlag&(features.Partitioned|features.Partition) == 0 &&
+		!catalog.IsSystemTable(node.TableDef.TblId) && len(node.BindingTags) == 1
+}
+
 // tightenIndexedEquality uses a snapshot observation for costing. It leaves the
 // actual row predicate and runtime filter budgets authoritative.
 func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.Expr, tableRows float64) float64 {
@@ -32,15 +44,8 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	if bounded, found := builder.equalityRowBounds[expr]; found {
 		return min(selection, bounded)
 	}
-	if tableRows < 50000 || selection < 0.1 ||
-		len(builder.equalityRowBounds) >= equalityRowBoundAttempts ||
-		node.TableDef == nil || len(node.TableDef.Indexes) == 0 ||
-		node.ObjRef == nil || node.ObjRef.PubInfo != nil || node.ObjRef.SubscriptionName != "" ||
-		node.ObjRef.Obj <= 0 || uint64(node.ObjRef.Obj) != node.TableDef.TblId || node.TableDef.TableType != catalog.SystemOrdinaryRel ||
-		node.ScanSnapshot.GetTS() != nil || node.ObjRef.Snapshot.GetTS() != nil ||
-		node.TableDef.IsTemporary || node.TableDef.IsDynamic || node.TableDef.Partition != nil ||
-		node.TableDef.FeatureFlag&(features.Partitioned|features.Partition) != 0 ||
-		catalog.IsSystemTable(node.TableDef.TblId) || len(node.BindingTags) != 1 {
+	if tableRows < 50000 || selection < 0.1 || len(builder.equalityRowBounds) >= equalityRowBoundAttempts ||
+		!indexedEqualityObservationEligible(node, node.ScanSnapshot) {
 		return selection
 	}
 	provider, ok := builder.compCtx.(interface {
@@ -109,7 +114,8 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 // on the planning CN. A cache miss or unavailable snapshot declines without
 // deriving stats, subscribing a partition, or publishing into the caller's plan.
 func (builder *QueryBuilder) deferredIndexedEqualityRows(node *plan.Node, idxDef *plan.IndexDef, filterIdx []int32, scanSnapshot *plan.Snapshot) (uint64, uint64, bool) {
-	if node == nil || idxDef == nil || len(filterIdx) == 0 || builder.qry == nil || builder.isReusablePlan() {
+	if !indexedEqualityObservationEligible(node, scanSnapshot) || idxDef == nil || len(filterIdx) == 0 ||
+		builder.qry == nil || builder.isReusablePlan() {
 		return 0, 0, false
 	}
 	provider, ok := builder.compCtx.(interface {

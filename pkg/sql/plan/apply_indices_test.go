@@ -3331,20 +3331,25 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		reverse          bool
 		residual         bool
 		cacheStats       bool
+		partitioned      bool
+		historical       bool
 		prefixCandidates uint64
 		prefixTotal      uint64
 		wantCandidates   uint64
 		wantTotal        uint64
 		wantOK           bool
 		wantPrefixCalls  int
+		wantResolveCalls int
 		wantCheaper      bool
 	}{
-		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
-		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1},
-		{name: "stats cache miss does not fetch", value: 500, wantOK: false, wantPrefixCalls: 0},
+		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
+		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
+		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
+		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: false},
+		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1, wantResolveCalls: 1},
+		{name: "stats cache miss does not fetch", value: 500, wantOK: false, wantPrefixCalls: 0, wantResolveCalls: 1},
+		{name: "partitioned relation declines before resolver", value: 500, partitioned: true, wantOK: false},
+		{name: "historical snapshot declines before resolver", value: 500, historical: true, wantOK: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true, testutil.NewProcess(t))
@@ -3369,6 +3374,14 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 				NodeType: planpb.Node_TABLE_SCAN, ObjRef: objRef, TableDef: tableDef,
 				BindingTags: []int32{tag}, FilterList: []*planpb.Expr{eq},
 				Stats: &planpb.Stats{TableCnt: 100000, Outcnt: 50000, Selectivity: 0.5, Cost: 100000},
+			}
+			scanSnapshot := (*planpb.Snapshot)(nil)
+			if tc.partitioned {
+				node.TableDef.Partition = &planpb.Partition{}
+			}
+			if tc.historical {
+				scanSnapshot = &planpb.Snapshot{TS: &timestamp.Timestamp{PhysicalTime: 1}}
+				node.ScanSnapshot = scanSnapshot
 			}
 			if tc.residual {
 				residualColumn := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 2, Name: tableDef.Cols[2].Name}}}
@@ -3408,11 +3421,13 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 			beforeStats := *node.Stats
 			beforeFilters := DeepCopyExprList(node.FilterList)
 			beforeTag := builder.nextBindTag
-			candidates, total, ok := builder.deferredIndexedEqualityRows(node, idxDef, []int32{0}, nil)
+			ctx.resolveCalls = 0
+			candidates, total, ok := builder.deferredIndexedEqualityRows(node, idxDef, []int32{0}, scanSnapshot)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantCandidates, candidates)
 			require.Equal(t, tc.wantTotal, total)
 			require.Equal(t, tc.wantPrefixCalls, ctx.prefixCalls)
+			require.Equal(t, tc.wantResolveCalls, ctx.resolveCalls)
 			require.Equal(t, beforeNodes, len(builder.qry.Nodes), "candidate evaluation must not publish into the original plan")
 			require.Equal(t, beforeStats, *node.Stats)
 			require.Equal(t, beforeFilters, node.FilterList)
