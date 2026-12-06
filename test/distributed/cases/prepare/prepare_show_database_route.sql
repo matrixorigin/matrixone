@@ -1,4 +1,8 @@
 -- #33368: both original handles must follow the replacement database.
+-- Reset fixtures from interrupted runs. Dropping the subscriber also removes its databases.
+drop publication if exists show_route_pub;
+drop account if exists show_route_sub;
+drop database if exists show_route_source;
 create database show_route_source;
 create table show_route_source.pub_t (id int primary key);
 create account show_route_sub admin_name 'root' identified by '111';
