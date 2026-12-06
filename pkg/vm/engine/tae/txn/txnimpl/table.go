@@ -773,8 +773,22 @@ func (tbl *txnTable) GetObject(id *types.Objectid, isTombstone bool) (obj handle
 }
 
 func (tbl *txnTable) SoftDeleteObject(id *types.Objectid, isTombstone bool) (err error) {
-	txnEntry, err := tbl.entry.DropObjectEntry(
-		id, tbl.store.txn, isTombstone)
+	return tbl.softDeleteObject(id, isTombstone, false)
+}
+
+func (tbl *txnTable) SoftDeleteObjectByCN(id *types.Objectid, isTombstone bool) (err error) {
+	return tbl.softDeleteObject(id, isTombstone, true)
+}
+
+func (tbl *txnTable) softDeleteObject(id *types.Objectid, isTombstone, byCN bool) (err error) {
+	var txnEntry *catalog.ObjectEntry
+	if byCN {
+		txnEntry, err = tbl.entry.DropObjectEntryByCN(
+			id, tbl.store.txn, isTombstone)
+	} else {
+		txnEntry, err = tbl.entry.DropObjectEntry(
+			id, tbl.store.txn, isTombstone)
+	}
 	if err != nil {
 		return
 	}
@@ -1500,6 +1514,17 @@ func (tbl *txnTable) BatchDedupLocal(bat *containers.Batch) (err error) {
 }
 
 func (tbl *txnTable) PrepareRollback() (err error) {
+	// Source and output catalog entries precede their merge/flush entry.
+	// Remove transfer state before restoring those entries so a retry cannot
+	// inherit or have its new mappings removed by the old transaction.
+	for idx, txnEntry := range tbl.txnEntries.entries {
+		if tbl.txnEntries.IsDeleted(idx) {
+			continue
+		}
+		if transfer, ok := txnEntry.(interface{ RollbackTransferState() }); ok {
+			transfer.RollbackTransferState()
+		}
+	}
 	for idx, txnEntry := range tbl.txnEntries.entries {
 		if tbl.txnEntries.IsDeleted(idx) {
 			continue

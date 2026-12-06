@@ -17,7 +17,6 @@ package txnentries
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -42,7 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/mergesort"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 )
 
 type mergeObjectsEntry struct {
@@ -55,12 +53,14 @@ type mergeObjectsEntry struct {
 	transferTable *mergesort.TransferTable
 	skipTransfer  bool
 
-	rt                   *dbutils.Runtime
-	pageIds              []*common.ID
-	isTombstone          bool
-	delTbls              map[objectio.ObjectId]map[uint16]struct{}
-	collectTs            types.TS
-	transCntBeforeCommit int
+	rt                     *dbutils.Runtime
+	pageIds                []*common.ID
+	isTombstone            bool
+	delTbls                map[objectio.ObjectId]map[uint16]struct{}
+	transferredDels        transferredDeleteSet
+	collectTs              types.TS
+	transCntBeforeCommit   int
+	retainOutputOnRollback bool
 }
 
 func NewMergeObjectsEntry(
@@ -72,28 +72,31 @@ func NewMergeObjectsEntry(
 	transferTable *mergesort.TransferTable,
 	isTombstone bool,
 	rt *dbutils.Runtime,
+	retainOutputOnRollback bool,
 ) (_ *mergeObjectsEntry, err error) {
+	entry := &mergeObjectsEntry{
+		txn:                    txn,
+		relation:               relation,
+		createdObjs:            createdObjs,
+		droppedObjs:            droppedObjs,
+		transferTable:          transferTable,
+		skipTransfer:           transferTable == nil,
+		rt:                     rt,
+		isTombstone:            isTombstone,
+		taskName:               taskName,
+		retainOutputOnRollback: retainOutputOnRollback,
+	}
+	prepared := false
+	defer func() {
+		if !prepared {
+			entry.RollbackTransferState()
+		}
+	}()
 	totalCreatedBlkCnt := 0
 	for i, obj := range createdObjs {
 		createdObjs[i] = obj.GetLatestNode()
 		totalCreatedBlkCnt += createdObjs[i].BlockCnt()
 	}
-	entry := &mergeObjectsEntry{
-		txn:           txn,
-		relation:      relation,
-		createdObjs:   createdObjs,
-		droppedObjs:   droppedObjs,
-		transferTable: transferTable,
-		skipTransfer:  transferTable == nil,
-		rt:            rt,
-		isTombstone:   isTombstone,
-		taskName:      taskName,
-	}
-	defer func() {
-		if err != nil {
-			entry.RollbackTransferState()
-		}
-	}()
 
 	startTS := entry.txn.GetStartTS()
 	if entry.rt.BigDeleteHinter.HasBigDelAfter(entry.relation.ID(), &startTS) {
@@ -102,7 +105,19 @@ func NewMergeObjectsEntry(
 
 	if !entry.skipTransfer && totalCreatedBlkCnt > 0 {
 		entry.delTbls = make(map[types.Objectid]map[uint16]struct{})
+		entry.transferredDels = make(transferredDeleteSet)
 		entry.collectTs = rt.Now()
+		if fault.Status() {
+			// Fault barriers must not outlive task cancellation or fault disable.
+			// Keep the normal merge path free of an extra timer.
+			waitCtx, cancelWait := context.WithTimeout(ctx, time.Minute)
+			objectio.WaitInjectedCtx(waitCtx, objectio.FJ_DataMergeAfterCollectTS)
+			waitErr := waitCtx.Err()
+			cancelWait()
+			if waitErr != nil {
+				return nil, waitErr
+			}
+		}
 		if _, _, injected := fault.TriggerFault(objectio.FJ_TransferSlow); injected {
 			time.Sleep(time.Second)
 		}
@@ -115,6 +130,7 @@ func NewMergeObjectsEntry(
 			return nil, err
 		}
 	}
+	prepared = true
 	return entry, nil
 }
 
@@ -160,7 +176,6 @@ func (entry *mergeObjectsEntry) prepareTransferPage(ctx context.Context) error {
 			}
 			duration += time.Since(start)
 
-			entry.pageIds = append(entry.pageIds, id)
 			pages = append(pages, page)
 		}
 
@@ -200,7 +215,9 @@ func (entry *mergeObjectsEntry) prepareTransferPage(ctx context.Context) error {
 			// window instead of being evicted after the short ttl (5s).
 			status.page.SetBornTS(now.Add(model.GetDiskTTL() - model.GetTTL()))
 		}
-		entry.rt.TransferTable.AddPage(status.page)
+		if !entry.rt.TransferTable.AddPage(status.page) {
+			entry.pageIds = append(entry.pageIds, status.page.ID())
+		}
 	}
 
 	if k != entry.transferTable.Len() {
@@ -228,6 +245,7 @@ func (entry *mergeObjectsEntry) RollbackTransferState() {
 	}
 	entry.pageIds = nil
 	entry.delTbls = nil
+	entry.transferredDels = nil
 }
 
 func (entry *mergeObjectsEntry) PrepareRollback() error {
@@ -236,30 +254,13 @@ func (entry *mergeObjectsEntry) PrepareRollback() error {
 	for _, obj := range entry.createdObjs {
 		names = append(names, obj.ObjectName().String())
 	}
-	return scheduleMergeOutputCleanup(entry.rt, names)
-}
-
-func scheduleMergeOutputCleanup(rt *dbutils.Runtime, names []string) error {
-	if len(names) == 0 {
+	if entry.retainOutputOnRollback {
+		for _, name := range names {
+			logutil.Warnf("CN merge rollback retains output with uncertain ownership: %s", name)
+		}
 		return nil
 	}
-	cleanup := func() error {
-		ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
-		defer cancel()
-		var result error
-		for _, name := range names {
-			if err := rt.Fs.Delete(ctx, name); err != nil && !moerr.IsMoErrCode(err, moerr.ErrFileNotFound) {
-				logutil.Warnf("[MergeObjects] delete rollback output %s: %v", name, err)
-				result = errors.Join(result, err)
-			}
-		}
-		return result
-	}
-	if _, err := rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); err != nil {
-		// A rejected task has no owner left to delete these uncommitted files.
-		logutil.Warnf("[MergeObjects] schedule rollback output cleanup: %v", err)
-		return cleanup()
-	}
+	entry.txn.GetStore().AddRollbackFiles(names...)
 	return nil
 }
 
@@ -325,7 +326,7 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 	deletesPK := bat.GetVectorByName(objectio.TombstoneAttr_PK_Attr)
 
 	count := len(rowid)
-	transCnt += count
+	pendingDels := make(transferredDeleteSet)
 	var rowIDVec, pkVec containers.Vector
 	defer func() {
 		if rowIDVec != nil {
@@ -336,6 +337,9 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 		}
 	}()
 	for i := 0; i < count; i++ {
+		if entry.transferredDels.contains(rowid[i]) || pendingDels.contains(rowid[i]) {
+			continue
+		}
 		row := rowid[i].GetRowOffset()
 		blkOffsetInObj := int(rowid[i].GetBlockOffset())
 		blkOffset := blkOffsetBase + blkOffsetInObj
@@ -345,10 +349,15 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 			// Note: it is possible that the block is empty, but not the object
 			continue
 		}
-		if uint32(len(mapping)) <= row || mapping[row].ObjIdx == api.NoTransfer {
+		if uint32(len(mapping)) <= row {
 			err = moerr.NewInternalErrorNoCtxf("%s-%d find no transfer mapping for row %d (mapping len %d)",
 				dropped.ID().String(), blkOffsetInObj, row, len(mapping))
 			return
+		}
+		if mapping[row].ObjIdx == api.NoTransfer {
+			// The snapshot merge already omitted this pre-deleted row. A CN
+			// rewrite may repeat that delete, but there is no output row to update.
+			continue
 		}
 		destpos := mapping[row]
 		if entry.delTbls[*entry.createdObjs[destpos.ObjIdx].ID()] == nil {
@@ -373,10 +382,13 @@ func (entry *mergeObjectsEntry) transferObjectDeletes(
 		rowID := types.NewRowIDWithObjectIDBlkNumAndRowID(*targetObj.GetID(), destpos.BlkIdx, destpos.RowIdx)
 		rowIDVec.Append(rowID, false)
 		pkVec.Append(deletesPK.Get(i), false)
+		pendingDels.add(rowid[i])
+		transCnt++
 	}
 	if rowIDVec != nil {
 		err = entry.relation.DeleteByPhyAddrKeys(rowIDVec, pkVec, handle.DT_MergeCompact)
 		if err == nil {
+			entry.transferredDels.merge(pendingDels)
 			if _, sarg, injected := fault.TriggerFault(objectio.FJ_TransferErrorAfterTransfer); injected {
 				err = moerr.NewInternalErrorNoCtx(sarg)
 			}

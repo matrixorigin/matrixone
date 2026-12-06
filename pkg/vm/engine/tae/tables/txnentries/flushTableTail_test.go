@@ -17,106 +17,14 @@ package txnentries
 import (
 	"bytes"
 	"context"
-	"path"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
-	iops "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks/ops/base"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
-
-const (
-	ModuleName = "TAETXN"
-)
-
-var _ tasks.TaskScheduler = new(testScheduler)
-
-type testScheduler struct {
-}
-
-func (tSched *testScheduler) ScheduleTxnTask(ctx *tasks.Context, taskType tasks.TaskType, factory tasks.TxnTaskFactory) (tasks.Task, error) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) ScheduleMultiScopedTxnTask(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory) (tasks.Task, error) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) ScheduleMultiScopedTxnTaskWithObserver(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, factory tasks.TxnTaskFactory, observers ...iops.Observer) (tasks.Task, error) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) ScheduleMultiScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scopes []common.ID, fn tasks.FuncT) (tasks.Task, error) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) ScheduleFn(ctx *tasks.Context, taskType tasks.TaskType, fn func() error) (tasks.Task, error) {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) ScheduleScopedFn(ctx *tasks.Context, taskType tasks.TaskType, scope *common.ID, fn func() error) (tasks.Task, error) {
-	return nil, fn()
-}
-
-func (tSched *testScheduler) CheckAsyncScopes(scopes []common.ID) error {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) GetCheckpointedLSN() uint64 {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) GetPenddingLSNCnt() uint64 {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) Start() {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) Stop() {
-	//TODO implement me
-	panic("implement me")
-}
-
-func (tSched *testScheduler) Schedule(task tasks.Task) error {
-	//TODO implement me
-	panic("implement me")
-}
-
-func Test_PrepareRollback(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*0)
-	defer cancel()
-	dir := testutils.InitTestEnv(ModuleName, t)
-	fs := objectio.TmpNewFileservice(ctx, path.Join(dir, "data"))
-	rt := dbutils.NewRuntime(
-		dbutils.WithRuntimeObjectFS(fs),
-		dbutils.WithRuntimeScheduler(&testScheduler{}),
-	)
-
-	ent := flushTableTailEntry{
-		rt: rt,
-	}
-	err := ent.PrepareRollback()
-	assert.NoError(t, err)
-}
 
 // errorFlushTableTailCmd is a flushTableTailCmd that returns error on MarshalBinaryWithBuffer
 type errorFlushTableTailCmd struct {
