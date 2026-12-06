@@ -336,15 +336,30 @@ func (r *KafkaReader) Open(param *ExternalParam, proc *process.Process) (fileEmp
 	if err != nil {
 		return false, moerr.NewInternalErrorf(proc.Ctx, "kafka: cannot create client for %s: %v", ks.Brokers, err)
 	}
+	defer func() {
+		if err != nil {
+			stopKafkaFetch(cl, ks)
+			cl.Close()
+		}
+	}()
 
 	// With autocommit=false the read position is committed BEFORE reading
 	// (issue #27518): committing the same start twice is idempotent, so a
 	// retried read with the same __mo_read_start_id returns the same data.
 	if !ks.Autocommit {
 		if err := kafkaCommit(proc.Ctx, cl, ks, readFrom); err != nil {
-			cl.Close()
 			return false, err
 		}
+	}
+
+	if param.Extern.Format != tree.JSONLINE {
+		msgReader := strings.NewReader("")
+		parser, err := newCSVParserFromReader(param.Extern, msgReader)
+		if err != nil {
+			return false, err
+		}
+		r.msgReader = msgReader
+		r.msgParser = parser
 	}
 
 	loc := time.Local
@@ -373,15 +388,6 @@ func (r *KafkaReader) Open(param *ExternalParam, proc *process.Process) (fileEmp
 	r.ks = ks
 	r.proc = proc
 	r.csv.param = param
-	if param.Extern.Format != tree.JSONLINE {
-		r.msgReader = strings.NewReader("")
-		parser, perr := newCSVParserFromReader(param.Extern, r.msgReader)
-		if perr != nil {
-			cl.Close()
-			return false, perr
-		}
-		r.msgParser = parser
-	}
 	return false, nil
 }
 
@@ -486,6 +492,7 @@ func (r *KafkaReader) Close() error {
 	if r.cl == nil {
 		return nil
 	}
+	stopKafkaFetch(r.cl, r.ks)
 	// A clean, complete read HANDS OFF its progress side effects (autocommit
 	// offset + LAST_KAFKA_MESSAGE_ID) as pending state: Close runs when the
 	// SOURCE drains, but the final batch has not yet survived downstream
@@ -514,6 +521,13 @@ func (r *KafkaReader) Close() error {
 	r.csv.plh = nil
 	r.csv.reader = nil
 	return nil
+}
+
+func stopKafkaFetch(cl *kgo.Client, ks *plan.KafkaScan) {
+	// Removing the direct assignment cancels and joins fetch workers.
+	// It also prevents a pending metadata update from assigning the partition
+	// again while franz-go closes its fetch sessions.
+	cl.RemoveConsumePartitions(map[string][]int32{ks.Topic: {ks.Partition}})
 }
 
 // KafkaPendingProgress is the deferred side-effect state of a drained Kafka

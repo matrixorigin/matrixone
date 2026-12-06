@@ -255,17 +255,46 @@ func TestKafkaReaderStartAfter(t *testing.T) {
 	require.Equal(t, int64(3), proc.GetSession().(*fakeKafkaSession).lastID)
 }
 
-// TestKafkaReaderSizeCap stops after __mo_read_size messages.
+// TestKafkaReaderSizeCap caps rows and stops fetching before the progress handoff.
 func TestKafkaReaderSizeCap(t *testing.T) {
-	addr := startKafka(t, "t_cap", [][2]string{
-		{"", "1,a"}, {"", "2,b"}, {"", "3,c"},
-	})
-	ks := kafkaScan(addr, "t_cap", sqlkafka.FormatCSV)
+	const topic = "t_cap"
+	addr := startKafka(t, topic, [][2]string{{"", "1,a"}, {"", "2,b"}, {"", "3,c"}})
+	ks := kafkaScan(addr, topic, sqlkafka.FormatCSV)
 	ks.Size = 2
 	param, proc, bat := newKafkaTestParam(t, ks)
-	readAllKafka(t, param, proc, bat)
+
+	r := NewKafkaReader(param)
+	_, err := r.Open(param, proc)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, r.Close())
+		param.KafkaPending.Finalize(proc, false)
+	})
+	finished, err := r.ReadBatch(proc.Ctx, bat, proc, nil)
+	require.NoError(t, err)
+	require.True(t, finished)
 	require.Equal(t, 2, bat.RowCount())
+
+	// Publish after the final batch so a record is available for the
+	// background fetcher even if its last response included all seeded rows.
+	ctx, cancel := context.WithTimeout(proc.Ctx, 5*time.Second)
+	defer cancel()
+	record := &kgo.Record{Topic: topic, Value: []byte("4,d")}
+	require.NoError(t, r.cl.ProduceSync(ctx, record).FirstErr())
+	require.Eventually(t, func() bool {
+		return r.cl.BufferedFetchRecords() > 0
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, r.Close())
+	pending := param.KafkaPending
+	require.NotNil(t, pending)
+	require.Zero(t, pending.cl.BufferedFetchRecords())
+	pending.Finalize(proc, true)
+
 	require.Equal(t, int64(1), proc.GetSession().(*fakeKafkaSession).lastID)
+	offset, ok := fetchCommitted(t, addr, ks.Group, topic)
+	require.True(t, ok)
+	require.Equal(t, int64(2), offset)
 }
 
 // TestKafkaReaderJSONL parses each message value as one JSON object and still
@@ -519,26 +548,47 @@ func TestExternalKafkaPreservesPipelineStopDuringPoll(t *testing.T) {
 	}
 }
 
-// TestKafkaReaderCancelAtBatchBoundary: a KILL landing exactly between
-// batches (ctx already cancelled when makeBatchRows starts) must abort the
-// scan, not complete it.
+// Cancellation at a batch boundary aborts the scan without publishing progress.
 func TestKafkaReaderCancelAtBatchBoundary(t *testing.T) {
-	addr := startKafka(t, "t_kill", [][2]string{{"", "1,a"}, {"", "2,b"}})
-	ks := kafkaScan(addr, "t_kill", sqlkafka.FormatCSV)
-	param, proc, bat := newKafkaTestParam(t, ks)
-	ctx, cancel := context.WithCancel(proc.Ctx)
-	proc.Ctx = ctx
+	for _, tc := range []struct {
+		name           string
+		readFirstBatch bool
+	}{
+		{name: "before-first-batch"},
+		{name: "between-batches", readFirstBatch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const topic = "t_kill"
+			addr := startKafka(t, topic, [][2]string{{"", "1,a"}, {"", "2,b"}})
+			ks := kafkaScan(addr, topic, sqlkafka.FormatCSV)
+			param, proc, bat := newKafkaTestParam(t, ks)
+			param.maxBatchSize = 1 // one message per batch
+			ctx, cancel := context.WithCancel(proc.Ctx)
+			defer cancel()
+			proc.Ctx = ctx
 
-	r := NewKafkaReader(param)
-	_, err := r.Open(param, proc)
-	require.NoError(t, err)
-	cancel() // the KILL lands before the next batch starts
-	_, err = r.ReadBatch(proc.Ctx, bat, proc, nil)
-	require.ErrorIs(t, err, context.Canceled)
-	require.NoError(t, r.Close())
-	require.False(t, proc.GetSession().(*fakeKafkaSession).lastSet)
-	_, ok := fetchCommitted(t, addr, "g_test", "t_kill")
-	require.False(t, ok, "killed autocommit scan must not commit")
+			r := NewKafkaReader(param)
+			_, err := r.Open(param, proc)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, r.Close()) })
+			if tc.readFirstBatch {
+				finished, err := r.ReadBatch(ctx, bat, proc, nil)
+				require.NoError(t, err)
+				require.False(t, finished)
+				require.Equal(t, 1, bat.RowCount())
+			}
+
+			cancel()
+			finished, err := r.ReadBatch(ctx, bat, proc, nil)
+			require.ErrorIs(t, err, context.Canceled)
+			require.False(t, finished)
+			require.NoError(t, r.Close())
+			require.Nil(t, param.KafkaPending)
+			require.False(t, proc.GetSession().(*fakeKafkaSession).lastSet)
+			_, ok := fetchCommitted(t, addr, ks.Group, topic)
+			require.False(t, ok, "killed autocommit scan must not commit")
+		})
+	}
 }
 
 // TestKafkaReaderTruncatedJSONL: a message that is not a complete JSON
