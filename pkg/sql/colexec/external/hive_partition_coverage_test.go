@@ -650,7 +650,7 @@ func TestFillConstantVector_Enum(t *testing.T) {
 	mp := proc.Mp()
 	vec := vector.NewVec(types.T_enum.ToType(), mp)
 	col := &plan.ColDef{Name: "e",
-		Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue"}}
+		Typ: freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue"})}
 	require.NoError(t, fillConstantVector(vec, "green", col, 1, proc, "/t"))
 	vec.Free(mp)
 

@@ -2099,6 +2099,9 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 		}
 		return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
 	}
+	if err := c.validateCreateEnumDomains(qry); err != nil {
+		return err
+	}
 
 	// MySQL semantics: CHECK constraint names are unique per schema. The
 	// information_schema tables join constraints on

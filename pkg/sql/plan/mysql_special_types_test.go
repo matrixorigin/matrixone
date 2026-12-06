@@ -117,6 +117,33 @@ func TestPreparedUpdateEnumSetMarkers(t *testing.T) {
 	}
 }
 
+func TestUpdateSpecialExpressionBindsRowScope(t *testing.T) {
+	for _, target := range []struct {
+		name string
+		oid  types.T
+	}{
+		{"enum", types.T_enum},
+		{"set", types.T_uint64},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			mock := NewMockOptimizer(false, newPlanTestProcess(t))
+			for _, col := range mock.ctxt.tables["emp"].Cols {
+				if col.Name == "sal" {
+					col.Typ.Id = int32(target.oid)
+					col.Typ.Enumvalues = "low,high"
+				}
+			}
+			for _, sql := range []string{
+				"update constraint_test.emp set sal=if(sal=1,2,1) where empno=1",
+				"update constraint_test.emp set sal=if(sal=1,2,1), deptno=1 where empno=1",
+			} {
+				_, err := runOneStmt(mock, t, sql)
+				require.NoError(t, err, sql)
+			}
+		})
+	}
+}
+
 func TestPreparedInsertSetMarker(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	for _, col := range mock.ctxt.tables["emp"].Cols {
@@ -162,7 +189,7 @@ func TestPreparedSetAssignmentUsesSourceDomain(t *testing.T) {
 func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 	enum := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,c"}
 	emptyLabelEnum := &plan.Type{Id: int32(types.T_enum), Enumvalues: ",a"}
-	duplicateEnum := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,A"}
+	duplicateEnum := &plan.Type{Id: int32(types.T_enum), Enumvalues: "a,a"}
 	set := &plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,y"}
 	ambiguousSet := &plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,"}
 	emptyFirstSet := &plan.Type{Id: int32(types.T_uint64), Enumvalues: ",x"}
@@ -170,7 +197,7 @@ func TestMySQLSpecialOrderTypeReversibility(t *testing.T) {
 
 	require.True(t, mysqlSpecialOrderTypeReversible(enum))
 	require.True(t, mysqlSpecialNumericTypeReversible(enum))
-	require.True(t, mysqlSpecialOrderTypeReversible(emptyLabelEnum))
+	require.False(t, mysqlSpecialOrderTypeReversible(emptyLabelEnum))
 	require.False(t, mysqlSpecialNumericTypeReversible(emptyLabelEnum))
 	require.False(t, mysqlSpecialOrderTypeReversible(duplicateEnum))
 	require.False(t, mysqlSpecialNumericTypeReversible(duplicateEnum))

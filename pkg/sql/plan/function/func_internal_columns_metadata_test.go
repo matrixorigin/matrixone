@@ -175,6 +175,33 @@ func TestInternalCharSizeDeclaredEnumSetLabels(t *testing.T) {
 	})
 }
 
+func TestInternalCharMetadataFramedEnum(t *testing.T) {
+	typ := types.T_enum.ToType()
+	require.NoError(t, typ.SetEnumEncoding(types.EnumEncodingFramed))
+	cases := []struct {
+		name    string
+		members []string
+		want    int64
+	}{
+		{"comma in one member", []string{"a,b"}, 3},
+		{"separate members", []string{"a", "b"}, 1},
+		{"empty member", []string{""}, 0},
+		{"multibyte members", []string{"中", "长长"}, 2},
+	}
+	lengths := make([]internalMetadataRow, 0, len(cases))
+	sizes := make([]internalMetadataRow, 0, len(cases))
+	for _, tc := range cases {
+		payload, _, err := types.EncodeEnumMembers(tc.members)
+		require.NoError(t, err)
+		lengths = append(lengths, internalMetadataRow{name: tc.name, column: typ, labels: payload, want: tc.want})
+		sizes = append(sizes, internalMetadataRow{name: tc.name, column: typ, labels: payload, want: tc.want * 4})
+	}
+	runInternalMetadataOverload(t, INTERNAL_CHAR_LENGTH, lengths)
+	runInternalMetadataOverload(t, INTERNAL_CHAR_SIZE, sizes)
+	_, _, err := internalDeclaredLabelCharLength(typ, "1#9:x")
+	require.Error(t, err, "invalid framing must not produce fabricated metadata")
+}
+
 func TestInternalNumericMetadataDeclaredEnumSetLabels(t *testing.T) {
 	enumColumn := types.T_enum.ToType()
 	setColumn := types.T_uint64.ToType()

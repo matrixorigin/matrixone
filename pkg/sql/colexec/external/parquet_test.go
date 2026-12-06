@@ -1296,7 +1296,7 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 			parquet.Int32Value(3),
 		})
 		require.Equal(t, false, pageEnum.Dictionary() != nil, "fixture encoding changed")
-		vecEnum := mapScalar(t, fEnum.Root().Column("c"), pageEnum, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}, types.T_enum.ToType())
+		vecEnum := mapScalar(t, fEnum.Root().Column("c"), pageEnum, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 2, 3}, vector.MustFixedColWithTypeCheck[types.Enum](vecEnum))
 		require.True(t, vecEnum.GetNulls().IsEmpty())
 	})
@@ -1638,7 +1638,7 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 
 	t.Run("single empty domains", func(t *testing.T) {
 		f, page := writeDictAndGetPage(t, parquet.String(), []parquet.Value{parquet.ByteArrayValue([]byte("")), parquet.ByteArrayValue([]byte("1"))})
-		enumVec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum)}, types.T_enum.ToType())
+		enumVec := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum)}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 1}, vector.MustFixedColWithTypeCheck[types.Enum](enumVec))
 		setVec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_uint64), Enumvalues: ","}, types.T_uint64.ToType())
 		require.Equal(t, []uint64{0, 1}, vector.MustFixedColWithTypeCheck[uint64](setVec))
@@ -1682,9 +1682,9 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 		require.Equal(t, true, page.Dictionary() != nil, "fixture encoding changed")
 
 		require.NotNil(t, page.Dictionary())
-		vec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}, types.T_enum.ToType())
+		vec := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 2, 1}, vector.MustFixedColWithTypeCheck[types.Enum](vec))
-		alternate := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum), Enumvalues: "blue,red,green", NotNullable: true}, types.T_enum.ToType())
+		alternate := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "blue,red,green", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{2, 3, 2}, vector.MustFixedColWithTypeCheck[types.Enum](alternate))
 	})
 	t.Run("int64 to int32 and varchar", func(t *testing.T) {

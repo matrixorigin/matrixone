@@ -2923,6 +2923,14 @@ func (ses *Session) AppendWarningDiagnostic(code uint16, msg string) {
 	ses.appendWarningDiagnostic(code, msg)
 }
 
+func (ses *Session) AppendNoteDiagnostic(code uint16, msg string) {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	if ses.errInfo != nil {
+		ses.errInfo.pushWithLevel(code, msg, "Note")
+	}
+}
+
 // AppendWarningCount adds warnings whose diagnostic records were omitted by
 // the bounded transport. Callers pass only the count not represented by
 // subsequent AppendWarningDiagnostic calls.

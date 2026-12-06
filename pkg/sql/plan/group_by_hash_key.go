@@ -37,29 +37,60 @@ func CompactPhysicalGroupKeys(visible, physical []*pbplan.Expr) ([]*pbplan.Expr,
 			return nil, nil, moerr.NewInternalErrorNoCtx("physical equality key contains a nil expression")
 		}
 	}
-	groups := slices.Clone(visible)
-	hashKeys := make([]int32, len(visible))
-	for i, key := range physical {
-		hashKeys[i] = int32(i)
-		comparisonKey := key
-		if visibleCol, physicalCol := visible[i].GetCol(), key.GetCol(); visibleCol != nil && physicalCol != nil {
+	sameKey := func(visible, physical *pbplan.Expr) bool {
+		comparisonKey := physical
+		if visibleCol, physicalCol := visible.GetCol(), physical.GetCol(); visibleCol != nil && physicalCol != nil {
 			// DISTINCT binding can enrich diagnostic names on the visible
 			// column. Identity and every type/provenance field stay exact.
-			exprCopy, colCopy := *key, *physicalCol
+			exprCopy, colCopy := *physical, *physicalCol
 			colCopy.Name, colCopy.TblName, colCopy.DbName = visibleCol.Name, visibleCol.TblName, visibleCol.DbName
 			exprCopy.Expr = &pbplan.Expr_Col{Col: &colCopy}
 			comparisonKey = &exprCopy
 		}
-		if !proto.Equal(visible[i], comparisonKey) {
-			hashKeys[i] = int32(len(groups))
-			groups = append(groups, DeepCopyExpr(key))
+		return proto.Equal(visible, comparisonKey)
+	}
+	positional := true
+	for i, key := range physical {
+		if !sameKey(visible[i], key) {
+			positional = false
+			break
 		}
 	}
-	if len(groups) == len(visible) {
+	if positional {
+		return visible, nil, nil
+	}
+	groups := slices.Clone(visible)
+	hashKeys := make([]int32, 0, len(physical))
+	for ordinal, key := range physical {
+		pos := -1
+		if sameKey(groups[ordinal], key) {
+			pos = ordinal
+		} else {
+			for i, group := range groups {
+				if sameKey(group, key) {
+					pos = i
+					break
+				}
+			}
+		}
+		if pos < 0 {
+			pos = len(groups)
+			groups = append(groups, DeepCopyExpr(key))
+		}
+		hashKeys = append(hashKeys, int32(pos))
+	}
+	slices.Sort(hashKeys)
+	hashKeys = slices.Compact(hashKeys)
+	allVisible := len(groups) == len(visible) && len(hashKeys) == len(visible)
+	if allVisible {
+		for i, key := range hashKeys {
+			allVisible = allVisible && key == int32(i)
+		}
+	}
+	if allVisible {
 		return visible, nil, nil
 	}
 	// Executors and spill reload require an ascending subset of retained slots.
-	slices.Sort(hashKeys)
 	return groups, hashKeys, nil
 }
 
