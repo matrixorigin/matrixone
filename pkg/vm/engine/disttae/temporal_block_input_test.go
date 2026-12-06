@@ -212,6 +212,55 @@ func TestIndexBlockInputUsesRealCachedBlocks(t *testing.T) {
 	f.full.Cols[1].Typ.Scale = 6
 	f.full.Cols[0].Typ.Scale = -1
 	f.stats.TableCnt, f.stats.BlockNumber = 4, 2
+	t.Run("hidden index prefix overflow requires cached blocks", func(t *testing.T) {
+		hidden := f.hidden
+		def := f.hiddenFull
+		keyType := types.NewWithCharset(types.T_varchar, types.MaxVarcharLen, 0, types.CharsetBinary)
+		def.Cols[0].Typ = keyType.PlanType()
+		def.Pkey.Names = []string{def.Cols[0].Name}
+
+		keys := batch.NewWithSize(2)
+		keys.Vecs[0] = vector.NewVec(keyType, mp)
+		keys.Vecs[1] = vector.NewVec(types.T_uint64.ToType(), mp)
+		defer keys.Clean(mp)
+		prefixes := vector.NewVec(keyType, mp)
+		defer prefixes.Free(mp)
+		p := types.NewPacker()
+		defer p.Close()
+		p.EncodeInt32(7)
+		require.NoError(t, vector.AppendBytes(prefixes, p.GetBuf(), false, mp))
+		for _, pk := range []uint64{1, 2} {
+			p.Reset()
+			p.EncodeInt32(7)
+			p.EncodeUint64(pk)
+			require.NoError(t, vector.AppendBytes(keys.Vecs[0], p.GetBuf(), false, mp))
+			require.NoError(t, vector.AppendFixed(keys.Vecs[1], pk, false, mp))
+		}
+		keys.SetRowCount(2)
+		w := ioutil.ConstructWriter(0, []uint16{0, 1}, 0, true, false, fs)
+		_, err := w.WriteBatch(keys)
+		require.NoError(t, err)
+		_, _, err = w.Sync(f.ctx)
+		require.NoError(t, err)
+		obj := w.GetObjectStats(objectio.WithSorted())
+		dbID := hidden.origin.db.databaseId
+		e.pClient.subscribed.m[def.TblId] = &subEntry{dbID: dbID, state: Subscribed}
+		partition := e.GetOrCreateLatestPart(f.ctx, uint64(hidden.origin.accountId), dbID, def.TblId)
+		func() {
+			ps, publish := partition.MutateState()
+			defer publish()
+			ps.UpdateDuration(types.TS{}, types.MaxTs())
+			require.NoError(t, ps.HandleObjectEntry(f.ctx, nil, objectio.ObjectEntry{ObjectStats: obj, CreateTime: types.BuildTS(1, 0)}, false))
+		}()
+
+		// Both rows match, but a cold observation must not load block metadata to prove it.
+		require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1))
+		loc := obj.ObjectLocation()
+		_, err = objectio.FastLoadObjectMeta(f.ctx, &loc, false, fs)
+		require.NoError(t, err)
+		require.True(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 1))
+		require.False(t, hidden.CachedIndexPrefixExceeds(f.ctx, prefixes, 2), "matching the limit is not overflow")
+	})
 	t.Run("equality includes uncached rows", func(t *testing.T) {
 		value := uint64(1)
 		column := f.full.Cols[0]
