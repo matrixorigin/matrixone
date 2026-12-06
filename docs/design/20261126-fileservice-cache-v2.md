@@ -432,9 +432,8 @@ on its own streams: it has at most one.
   The index-file cache of a directory is shared by the file services configured with it.
   A delete by any of them makes every lookup of the object's entry miss, through any of
   them or the direct APIs and under any spelling of the entry's name, until the delete
-  completes; the cache stays open until then. The other caches of a file service, its
-  fills and its read counts are its own: they see only its own deletes, as file services
-  in different processes do.
+  completes; the cache stays open until then. See "A shared index-file cache" for what
+  the services sharing it do not share.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
 
@@ -609,6 +608,16 @@ on its own streams: it has at most one.
   the earlier bytes until they evict them; the remote cache's deletes do nothing. After a
   delete here completes, another process's remote cache may still return the earlier
   bytes, which this process may cache again. Main has the same limit.
+- **A shared index-file cache** (recorded 2026-12-06). File services of one process
+  configured with the same index-file directory share its cache, and its object entries
+  are named by the object's path only, not by bucket or key prefix: the services sharing
+  a directory must address the same objects, as the services of one cluster do. Main has
+  the same limit. Beyond the shared cache's misses during a delete, each service's own
+  memory cache, disk cache, fills and read counts see only its own deletes, as for
+  "Deletes by another process are not seen". A `LocalFS` delete does not touch the shared
+  cache: `LocalFS` neither writes nor reads object entries. A cache whose last service
+  closed it with a canceled context, before its removals finished, and that the process
+  opens again, is restarted: "Deletes are not tracked across a restart" applies.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
