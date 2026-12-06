@@ -110,9 +110,19 @@ func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) 
 		return exec.bulkFillDistinctArgs(groupIndex, vectors)
 	}
 	// Every row goes to one group, so the count is the rows that are not NULL.
+	// SetLength shortens a vector and leaves the NULLs of the rows it drops in
+	// the bitmap, so only the NULLs of the rows the vector still has count.
+	vec := vectors[0]
+	rows := vec.Length()
+	switch {
+	case vec.IsConstNull():
+		rows = 0
+	case !vec.IsConst():
+		rows -= vec.GetNulls().CountRange(0, uint64(rows))
+	}
 	x, y := exec.getXY(uint64(groupIndex))
 	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
-	vals[y] += int64(vectors[0].Length() - vectors[0].NullCount())
+	vals[y] += int64(rows)
 	return nil
 }
 

@@ -207,3 +207,58 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 	require.Zero(t, mp.CurrNB())
 	mpool.DeleteMPool(mp)
 }
+
+// TestCountBulkFillShortenedVector checks that BulkFill of COUNT(col) counts
+// only the rows a vector still has. SetLength shortens a vector and leaves
+// the NULLs of the rows it drops in the bitmap, as LIMIT does. BatchFill of
+// the same rows into one group is the control, and so is the vector before
+// it is shortened.
+func TestCountBulkFillShortenedVector(t *testing.T) {
+	const rows = 200
+	for _, every := range []int{0, 1, 2, 3, 97} {
+		// The lengths cross the 64 rows of a bitmap word.
+		for _, length := range []int{rows, rows - 1, 129, 128, 65, 64, 63, 2, 1, 0} {
+			mp := mpool.MustNewZero()
+			typ := types.T_int64.ToType()
+			vec := vector.NewVec(typ, mp)
+			require.NoError(t, vector.AppendFixedList(vec, make([]int64, rows), nil, mp))
+			// Row 0 is never NULL, so a shortened vector keeps a row to count.
+			for row := 1; every > 0 && row < rows; row += every {
+				vec.GetNulls().Add(uint64(row))
+			}
+			vec.SetLength(length)
+			var want int64
+			for row := range length {
+				if !vec.IsNull(uint64(row)) {
+					want++
+				}
+			}
+			groups := make([]uint64, length)
+			for i := range groups {
+				groups[i] = 1
+			}
+			got := make([]int64, 0, 2)
+			for _, bulk := range []bool{true, false} {
+				exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
+				require.NoError(t, exec.GroupGrow(1))
+				if bulk {
+					require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+				} else {
+					require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
+				}
+				results, err := exec.Flush()
+				require.NoError(t, err)
+				for _, result := range results {
+					got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
+					result.Free(result.MPool())
+				}
+				exec.Free()
+			}
+			require.Equal(t, []int64{want, want}, got,
+				"BulkFill and BatchFill, a NULL every %d rows, %d of %d rows", every, length, rows)
+			vec.Free(mp)
+			require.Zero(t, mp.CurrNB())
+			mpool.DeleteMPool(mp)
+		}
+	}
+}
