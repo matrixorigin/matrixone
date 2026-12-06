@@ -3096,7 +3096,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newImplPrefixIn().doPrefixIn
+					return newImplPrefixIn().doPrefixInScalar
 				},
 			},
 			{

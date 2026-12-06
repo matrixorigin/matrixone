@@ -132,6 +132,53 @@ func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
 	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
 }
 
+func (op *implPrefixIn) doPrefixInScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if length == 0 {
+		return nil
+	}
+	resultNulls := result.GetResultVector().GetNulls()
+	lvec, rvec := parameters[0], parameters[1]
+	if lvec.IsConstNull() || rvec.AllNull() {
+		resultNulls.AddRange(0, uint64(length))
+		return nil
+	}
+	if rvec.IsConst() {
+		// A scalar constant may be rebound to a different value between
+		// correlated invocations. Tuple candidates keep their cached set.
+		op.ready = false
+		return op.doPrefixIn(parameters, result, proc, length, selectList)
+	}
+
+	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
+	rcol, rarea := vector.MustVarlenaRawData(rvec)
+	if lvec.IsConst() {
+		lval := lvec.GetBytesAt(0)
+		for i := range length {
+			if rvec.IsNull(uint64(i)) {
+				res[i] = false
+				resultNulls.Add(uint64(i))
+				continue
+			}
+			res[i] = bytes.HasPrefix(lval, rcol[i].GetByteSlice(rarea))
+		}
+		return nil
+	}
+
+	lcol, larea := vector.MustVarlenaRawData(lvec)
+	for i := range length {
+		if lvec.IsNull(uint64(i)) || rvec.IsNull(uint64(i)) {
+			res[i] = false
+			resultNulls.Add(uint64(i))
+			continue
+		}
+		res[i] = bytes.HasPrefix(
+			lcol[i].GetByteSlice(larea),
+			rcol[i].GetByteSlice(rarea),
+		)
+	}
+	return nil
+}
+
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
 	if length == 0 {
 		return nil

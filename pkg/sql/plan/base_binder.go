@@ -3783,6 +3783,15 @@ func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
 	if len(args) != 2 {
 		return nil
 	}
+	if args[1].GetVec() != nil {
+		// Serialized vectors are materialized candidate sets, not row-dependent
+		// scalar expressions. Select the tuple overload without mutating the
+		// expression shared with the original plan.
+		copied := *args[1]
+		copied.Typ = Type{Id: int32(types.T_tuple)}
+		args[1] = &copied
+		return nil
+	}
 	list := args[1].GetList()
 	if list == nil {
 		return nil

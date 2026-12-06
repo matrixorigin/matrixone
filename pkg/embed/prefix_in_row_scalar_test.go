@@ -1,0 +1,98 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"testing"
+	"time"
+
+	_ "github.com/go-sql-driver/mysql"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPrefixInRowDependentScalarSQL(t *testing.T) {
+	RunBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
+		defer cancel()
+		for _, statement := range []string{
+			"create database prefix_row_scalar",
+			"create table prefix_row_scalar.t(id int primary key, k varchar(64), p varchar(64))",
+			"insert into prefix_row_scalar.t values (1,'abc','a'),(2,'abc',NULL),(3,'az','z'),(4,'zz','z')",
+		} {
+			_, err := db.ExecContext(ctx, statement)
+			require.NoError(t, err, statement)
+		}
+		rows, err := db.QueryContext(ctx, "select id,prefix_in(k,p),k like concat(p,'%') from prefix_row_scalar.t order by id")
+		require.NoError(t, err)
+		defer rows.Close()
+		got := make(map[int]sql.NullBool)
+		like := make(map[int]sql.NullBool)
+		for rows.Next() {
+			var id int
+			var value, reference sql.NullBool
+			require.NoError(t, rows.Scan(&id, &value, &reference))
+			got[id] = value
+			like[id] = reference
+		}
+		require.NoError(t, rows.Err())
+		want := map[int]sql.NullBool{
+			1: {Bool: true, Valid: true},
+			2: {},
+			3: {Bool: false, Valid: true},
+			4: {Bool: true, Valid: true},
+		}
+		t.Logf("prefix_in(k,p): %#v", got)
+		t.Logf("k LIKE concat(p,'%%'): %#v", like)
+		require.Equal(t, want, like, "independent per-row LIKE oracle")
+		require.Equal(t, want, got, "prefix_in must use the current row's scalar RHS")
+
+		queryIDs := func(query string) []int {
+			t.Helper()
+			rows, err := db.QueryContext(ctx, query)
+			require.NoError(t, err, query)
+			defer rows.Close()
+			ids := make([]int, 0)
+			for rows.Next() {
+				var id int
+				require.NoError(t, rows.Scan(&id))
+				ids = append(ids, id)
+			}
+			require.NoError(t, rows.Err())
+			return ids
+		}
+		for _, tc := range []struct {
+			name  string
+			query string
+			want  []int
+		}{
+			{name: "where", query: "select id from prefix_row_scalar.t where prefix_in(k,p) order by id", want: []int{1, 4}},
+			{name: "where_not", query: "select id from prefix_row_scalar.t where not prefix_in(k,p) order by id", want: []int{3}},
+			{name: "is_null", query: "select id from prefix_row_scalar.t where prefix_in(k,p) is null order by id", want: []int{2}},
+			{name: "correlated_rebind", query: "select a.id from prefix_row_scalar.t a where exists (select 1 from prefix_row_scalar.t b where b.id=a.id and prefix_in(a.k,b.p)) order by a.id", want: []int{1, 4}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				require.Equal(t, tc.want, queryIDs(tc.query))
+			})
+		}
+	})
+}
