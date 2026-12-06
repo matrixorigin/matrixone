@@ -86,6 +86,30 @@ INSERT INTO i VALUES (10,1,5),(11,1,NULL),(12,2,8),(13,2,10),(14,4,NULL);
 		require.Equal(t, firstRows, queryIssue28296(ctx, conn, t, "EXECUTE ps_limit USING @lim"))
 		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_limit")
 
+		// The only outer reference is in the scalar projection; pagination
+		// still belongs to the complete per-outer-row relation.
+		execIssue28296(t, ctx, conn, `PREPARE ps_projection FROM
+ 'SELECT o.id,(SELECT o.val FROM i ORDER BY i.id LIMIT ?) FROM o ORDER BY o.id'`)
+		execIssue28296(t, ctx, conn, "SET @lim=1")
+		require.Equal(t, []string{"1:5", "2:NULL", "3:10", "4:7"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=0")
+		require.Equal(t, allNullRows, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=2")
+		require.Error(t, queryIssue28296Error(ctx, conn, "EXECUTE ps_projection USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=1")
+		require.Equal(t, []string{"1:5", "2:NULL", "3:10", "4:7"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection USING @lim"))
+		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_projection")
+
+		execIssue28296(t, ctx, conn, `PREPARE ps_projection_offset FROM
+ 'SELECT o.id,(SELECT o.val FROM i ORDER BY i.id LIMIT 1 OFFSET ?) FROM o ORDER BY o.id'`)
+		execIssue28296(t, ctx, conn, "SET @off=0")
+		require.Equal(t, []string{"1:5", "2:NULL", "3:10", "4:7"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection_offset USING @off"))
+		execIssue28296(t, ctx, conn, "SET @off=5")
+		require.Equal(t, allNullRows, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection_offset USING @off"))
+		execIssue28296(t, ctx, conn, "SET @off=-1")
+		require.Error(t, queryIssue28296Error(ctx, conn, "EXECUTE ps_projection_offset USING @off"))
+		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_projection_offset")
+
 		execIssue28296(t, ctx, conn, `PREPARE ps_offset FROM
  'SELECT o.id,(SELECT i.val FROM i WHERE i.grp=o.grp ORDER BY i.id LIMIT 1 OFFSET ?) FROM o ORDER BY o.id'`)
 		execIssue28296(t, ctx, conn, "SET @off=1")

@@ -15,6 +15,8 @@
 package plan
 
 import (
+	"errors"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -28,43 +30,11 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 	if sub.Typ != plan.SubqueryRef_SCALAR {
 		return false
 	}
-	type shape struct{ correlated, predicate, aggregate, pagination, dependentPagination bool }
-	hasOuterRef := func(expr *plan.Expr, inputIDs []int32) bool {
-		var visit func(*plan.Expr, []int32, map[[2]int32]bool) bool
-		visit = func(root *plan.Expr, inputs []int32, resolving map[[2]int32]bool) bool {
-			found := false
-			_ = plan.VisitExprTree(root, func(expr *plan.Expr) error {
-				if expr.GetCorr() != nil {
-					found = true
-					return nil
-				}
-				col := expr.GetCol()
-				if col == nil {
-					return nil
-				}
-				for _, binding := range ctx.bindings {
-					if col.RelPos == binding.tag {
-						found = true
-						return nil
-					}
-				}
-				key := [2]int32{col.RelPos, col.ColPos}
-				if resolving[key] {
-					return nil
-				}
-				projected, children, ok := builder.findProjectedExpr(inputs, col)
-				if !ok {
-					return nil
-				}
-				resolving[key] = true
-				found = visit(projected, children, resolving) || found
-				delete(resolving, key)
-				return nil
-			})
-			return found
-		}
-		return visit(expr, inputIDs, make(map[[2]int32]bool))
-	}
+	type shape struct{ predicate, aggregate, pagination bool }
+	// Most scalar subqueries do not need pagination provenance. Collect the
+	// relevant nodes in the existing walk and resolve references only afterwards.
+	var orderedPagination []*plan.Node
+	hasDynamicPagination := false
 	seen := make(map[int32]shape)
 	var visit func(int32) shape
 	visit = func(id int32) shape {
@@ -78,11 +48,9 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		n := builder.qry.Nodes[id]
 		var s shape
 		merge := func(child shape) {
-			s.correlated = s.correlated || child.correlated
 			s.predicate = s.predicate || child.predicate
 			s.aggregate = s.aggregate || child.aggregate
 			s.pagination = s.pagination || child.pagination
-			s.dependentPagination = s.dependentPagination || child.dependentPagination
 		}
 		for _, child := range n.Children {
 			merge(visit(child))
@@ -100,48 +68,104 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		for _, predicates := range [][]*plan.Expr{n.FilterList, n.OnList} {
 			_, equality := correlatedPaginationPartitionKeys(predicates)
 			s.predicate = s.predicate || !equality
-			for _, pred := range predicates {
-				if hasOuterRef(pred, n.Children) {
-					s.correlated = true
-					break
-				}
-			}
 		}
 		hasPagination := n.Limit != nil || n.Offset != nil
-		dynamicPagination := false
-		if n.Limit != nil {
-			_, literal := getLiteralUint64(n.Limit)
-			dynamicPagination = !literal
-		}
-		if n.Offset != nil {
-			_, literal := getLiteralUint64(n.Offset)
-			dynamicPagination = dynamicPagination || !literal
-		}
-		correlatedOrder := false
-		if hasPagination && n.RankOption == nil {
-			for _, orderBy := range n.OrderBy {
-				if orderBy != nil && hasOuterRef(orderBy.Expr, []int32{sub.NodeId}) {
-					correlatedOrder = true
-					break
-				}
-			}
-		}
-		// The literal row-number rewrite cannot represent dynamic bounds or
-		// outer-dependent ordering. Preserve the complete correlated relation too.
-		unsupportedPagination := hasPagination && n.RankOption == nil &&
-			(s.correlated && dynamicPagination || correlatedOrder)
-		if unsupportedPagination {
-			s.dependentPagination = true
-		}
-		if s.predicate && (hasPagination || n.RankOption != nil) || unsupportedPagination {
+		if s.predicate && (hasPagination || n.RankOption != nil) {
 			s.pagination = true
+		}
+		if hasPagination && n.RankOption == nil {
+			if n.Limit != nil {
+				_, literal := getLiteralUint64(n.Limit)
+				hasDynamicPagination = hasDynamicPagination || !literal
+			}
+			if n.Offset != nil {
+				_, literal := getLiteralUint64(n.Offset)
+				hasDynamicPagination = hasDynamicPagination || !literal
+			}
+			if len(n.OrderBy) != 0 {
+				orderedPagination = append(orderedPagination, n)
+			}
 		}
 		seen[id] = s
 		return s
 	}
 	s := visit(sub.NodeId)
-	if s.dependentPagination {
-		return true
+	if hasDynamicPagination || len(orderedPagination) != 0 {
+		// Binding tags are unique within a query. Cache resolved projections,
+		// but not misses: a tag absent from one input may exist in another.
+		resolved := make(map[[2]int32]bool)
+		resolving := make(map[[2]int32]bool)
+		cycles := 0
+		foundOuter := errors.New("outer reference found")
+		var hasOuterRef func(*plan.Expr, []int32) bool
+		hasOuterRef = func(root *plan.Expr, inputs []int32) bool {
+			return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+				if expr.GetCorr() != nil {
+					return foundOuter
+				}
+				col := expr.GetCol()
+				if col == nil {
+					return nil
+				}
+				for _, binding := range ctx.bindings {
+					if col.RelPos == binding.tag {
+						return foundOuter
+					}
+				}
+				key := [2]int32{col.RelPos, col.ColPos}
+				if outer, ok := resolved[key]; ok {
+					if outer {
+						return foundOuter
+					}
+					return nil
+				}
+				if resolving[key] {
+					cycles++
+					return nil
+				}
+				projected, children, ok := builder.findProjectedExpr(inputs, col)
+				if !ok {
+					return nil
+				}
+				before := cycles
+				resolving[key] = true
+				outer := hasOuterRef(projected, children)
+				delete(resolving, key)
+				// A negative result through a cycle is not a complete proof.
+				if outer || cycles == before {
+					resolved[key] = outer
+				}
+				if outer {
+					return foundOuter
+				}
+				return nil
+			}) == foundOuter
+		}
+		if hasDynamicPagination {
+			for id := range seen {
+				n := builder.qry.Nodes[id]
+				if plan.VisitExpressionsInOwner(n, func(expr *plan.Expr) error {
+					if hasOuterRef(expr, n.Children) {
+						return foundOuter
+					}
+					return nil
+				}) == foundOuter {
+					return true
+				}
+			}
+			for _, expr := range builder.ctxByNode[sub.NodeId].projects {
+				if hasOuterRef(expr, []int32{sub.NodeId}) {
+					return true
+				}
+			}
+		}
+		for _, n := range orderedPagination {
+			for _, order := range n.OrderBy {
+				if order != nil && hasOuterRef(order.Expr, []int32{sub.NodeId}) {
+					return true
+				}
+			}
+		}
 	}
 	if s.pagination && !s.aggregate {
 		// Projection-owned correlation has its own normalization, including

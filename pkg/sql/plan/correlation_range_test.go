@@ -187,3 +187,61 @@ func TestRangeScalarAdmissionIsReadOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestRangeScalarDynamicPaginationWithProjectionCorrelation(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int64)}
+	outer := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 1}}}
+	param := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	for _, tc := range []struct {
+		name                   string
+		project, limit, offset *planpb.Expr
+		dependent              bool
+	}{
+		{"projection limit parameter", outer, param, nil, true},
+		{"outer column limit parameter", GetColExpr(integer, 10, 0), param, nil, true},
+		{"projection offset parameter", outer, makePlan2Uint64ConstExprWithType(1), param, true},
+		{"projection literal limit", outer, makePlan2Uint64ConstExprWithType(1), nil, false},
+		{"independent parameter", GetColExpr(integer, 20, 0), param, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b.qry.Nodes = []*planpb.Node{
+				{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{10}},
+				{NodeId: 1, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
+				{NodeId: 2, NodeType: planpb.Node_PROJECT, Children: []int32{1}, BindingTags: []int32{30}, ProjectList: []*planpb.Expr{tc.project}, Limit: tc.limit, Offset: tc.offset},
+			}
+			b.ctxByNode = []*BindContext{nil, nil, {projects: []*planpb.Expr{tc.project}}}
+			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
+			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 2, RowSize: 1}
+			require.Equal(t, tc.dependent, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
+
+func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int64)}
+	for _, correlated := range []bool{false, true} {
+		t.Run(fmt.Sprint(correlated), func(t *testing.T) {
+			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			b.qry.Nodes = []*planpb.Node{{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}}}
+			var expr *planpb.Expr = GetColExpr(integer, 20, 0)
+			if correlated {
+				expr = &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, Depth: 1}}}
+			}
+			for i := int32(1); i <= 24; i++ {
+				b.qry.Nodes = append(b.qry.Nodes, &planpb.Node{NodeId: i, NodeType: planpb.Node_PROJECT,
+					Children: []int32{i - 1}, BindingTags: []int32{20 + i}, ProjectList: []*planpb.Expr{expr}})
+				ref := GetColExpr(integer, 20+i, 0)
+				expr = &planpb.Expr{Typ: integer, Expr: &planpb.Expr_F{F: &planpb.Function{Args: []*planpb.Expr{ref, ref}}}}
+			}
+			root := b.qry.Nodes[24]
+			root.Limit = makePlan2Uint64ConstExprWithType(1)
+			root.OrderBy = []*planpb.OrderBySpec{{Expr: GetColExpr(integer, 44, 0)}}
+			b.ctxByNode = make([]*BindContext, len(b.qry.Nodes))
+			b.ctxByNode[24] = &BindContext{}
+			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
+			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 24, RowSize: 1}
+			require.Equal(t, correlated, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
