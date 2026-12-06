@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -255,6 +257,66 @@ func TestRangeScalarDynamicPaginationBoundary(t *testing.T) {
 			require.Equal(t, tc.dependent, b.rangeScalarNeedsDependent(0, sub, ctx, false))
 		})
 	}
+}
+
+func TestRangeScalarDynamicPaginationProjectionAboveSource(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int64)}
+	outer := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 1}}}
+	param := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	for _, tc := range []struct {
+		name               string
+		correlatedBoundary bool
+		dependent          bool
+	}{
+		{"independent source", false, false},
+		{"correlated boundary", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			inner := GetColExpr(integer, 20, 0)
+			pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*planpb.Expr{inner, outer})
+			require.NoError(t, err)
+			projection, err := BindFuncExprImplByPlanExpr(b.GetContext(), "+", []*planpb.Expr{inner, outer})
+			require.NoError(t, err)
+			dynamic := &planpb.Node{
+				NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0},
+				BindingTags: []int32{30}, ProjectList: []*planpb.Expr{inner}, Limit: param,
+			}
+			if tc.correlatedBoundary {
+				dynamic.FilterList = []*planpb.Expr{pred}
+			}
+			b.qry.Nodes = []*planpb.Node{
+				{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
+				dynamic,
+				{NodeId: 2, NodeType: planpb.Node_PROJECT, Children: []int32{1}, ProjectList: []*planpb.Expr{projection}},
+			}
+			b.ctxByNode = []*BindContext{nil, nil, {projects: []*planpb.Expr{projection}}}
+			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
+			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 2, RowSize: 1}
+			require.Equal(t, tc.dependent, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
+
+func TestRangeScalarPaginationDoesNotReportOuterReference(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int64)}
+	outer := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 1}}}
+	b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	b.qry.Nodes = []*planpb.Node{
+		{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
+		{NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0}, BindingTags: []int32{30},
+			ProjectList: []*planpb.Expr{outer}, Limit: makePlan2Uint64ConstExprWithType(1),
+			OrderBy: []*planpb.OrderBySpec{{Expr: outer}}},
+	}
+	b.ctxByNode = []*BindContext{nil, {projects: []*planpb.Expr{outer}}}
+	ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
+	sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 1, RowSize: 1}
+	previousReporter := errutil.GetReportErrorFunc()
+	reports := 0
+	errutil.SetErrorReporter(func(context.Context, error, int) { reports++ })
+	t.Cleanup(func() { errutil.SetErrorReporter(previousReporter) })
+	require.True(t, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+	require.Zero(t, reports)
 }
 
 func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {

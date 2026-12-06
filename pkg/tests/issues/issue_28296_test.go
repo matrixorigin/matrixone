@@ -114,6 +114,18 @@ INSERT INTO i VALUES (10,1,5),(11,1,NULL),(12,2,8),(13,2,10),(14,4,NULL);
 		require.Equal(t, []string{"1:10", "2:11", "3:12", "4:13"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_independent USING @lim"))
 		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_independent")
 
+		execIssue28296(t, ctx, conn, `PREPARE ps_projection_independent FROM
+ 'SELECT o.id,(SELECT d.id+o.id FROM (SELECT id FROM i ORDER BY id LIMIT ?) d) FROM o ORDER BY o.id'`)
+		execIssue28296(t, ctx, conn, "SET @lim=1")
+		require.Equal(t, []string{"1:11", "2:12", "3:13", "4:14"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=0")
+		require.Equal(t, allNullRows, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=2")
+		require.Error(t, queryIssue28296Error(ctx, conn, "EXECUTE ps_projection_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=1")
+		require.Equal(t, []string{"1:11", "2:12", "3:13", "4:14"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_projection_independent")
+
 		execIssue28296(t, ctx, conn, `PREPARE ps_projection_offset FROM
  'SELECT o.id,(SELECT o.val FROM i ORDER BY i.id LIMIT 1 OFFSET ?) FROM o ORDER BY o.id'`)
 		execIssue28296(t, ctx, conn, "SET @off=0")

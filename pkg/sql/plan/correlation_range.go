@@ -97,12 +97,13 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		resolved := make(map[[2]int32]bool)
 		resolving := make(map[[2]int32]bool)
 		cycles := 0
-		foundOuter := moerr.NewInternalErrorNoCtx("outer reference found")
 		var hasOuterRef func(*plan.Expr, []int32) bool
 		hasOuterRef = func(root *plan.Expr, inputs []int32) bool {
-			return plan.VisitExprTree(root, func(expr *plan.Expr) error {
+			found := false
+			_ = plan.VisitExprTree(root, func(expr *plan.Expr) error {
 				if expr.GetCorr() != nil {
-					return foundOuter
+					found = true
+					return nil
 				}
 				col := expr.GetCol()
 				if col == nil {
@@ -110,14 +111,13 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 				}
 				for _, binding := range ctx.bindings {
 					if col.RelPos == binding.tag {
-						return foundOuter
+						found = true
+						return nil
 					}
 				}
 				key := [2]int32{col.RelPos, col.ColPos}
 				if outer, ok := resolved[key]; ok {
-					if outer {
-						return foundOuter
-					}
+					found = found || outer
 					return nil
 				}
 				if resolving[key] {
@@ -136,11 +136,10 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 				if outer || cycles == before {
 					resolved[key] = outer
 				}
-				if outer {
-					return foundOuter
-				}
+				found = found || outer
 				return nil
-			}) == foundOuter
+			})
+			return found
 		}
 		for _, pagination := range dynamicPagination {
 			boundarySeen := make(map[int32]bool)
@@ -151,12 +150,14 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 				}
 				boundarySeen[id] = true
 				n := builder.qry.Nodes[id]
-				if plan.VisitExpressionsInOwner(n, func(expr *plan.Expr) error {
+				hasOuter := false
+				_ = plan.VisitExpressionsInOwner(n, func(expr *plan.Expr) error {
 					if hasOuterRef(expr, n.Children) {
-						return foundOuter
+						hasOuter = true
 					}
 					return nil
-				}) == foundOuter {
+				})
+				if hasOuter {
 					return true
 				}
 				for _, child := range n.Children {
@@ -174,16 +175,6 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 			}
 			if boundaryHasOuterRef(pagination.NodeId) {
 				return true
-			}
-		}
-		if len(dynamicPagination) != 0 {
-			// Projection-only correlation still needs the complete per-outer-row
-			// relation, but an outer predicate above an independent dynamic source
-			// must not force that source to be re-executed for every outer row.
-			for _, expr := range builder.ctxByNode[sub.NodeId].projects {
-				if hasOuterRef(expr, []int32{sub.NodeId}) {
-					return true
-				}
 			}
 		}
 		for _, n := range orderedPagination {
