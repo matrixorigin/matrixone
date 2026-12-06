@@ -822,10 +822,11 @@ func dataBranchDeleteDatabase(
 		return
 	}
 
-	if err = lockDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, dbName.String()); err != nil {
-		return
+	ctx, err := lockDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, accId, dbName.String())
+	if err != nil {
+		return err
 	}
-	if tableIDs, err = validateDataBranchDeleteDatabaseTarget(execCtx.reqCtx, ses, bh, dbName.String()); err != nil {
+	if tableIDs, err = validateDataBranchDeleteDatabaseTarget(ctx, ses, bh, dbName.String()); err != nil {
 		return
 	}
 
@@ -836,7 +837,7 @@ func dataBranchDeleteDatabase(
 		}()
 
 		dropSQL := fmt.Sprintf("drop database %s", quoteIdentifierForSQL(dbName.String()))
-		if dropRet, err = runSql(execCtx.reqCtx, ses, bh, dropSQL, nil, nil); err != nil {
+		if dropRet, err = runSql(ctx, ses, bh, dropSQL, nil, nil); err != nil {
 			return
 		}
 	}

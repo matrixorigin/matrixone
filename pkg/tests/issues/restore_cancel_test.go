@@ -32,6 +32,10 @@ type cancelRestoreExec struct {
 	after func(context.Context, string) error
 }
 
+func (b *cancelRestoreExec) UnwrapBackgroundExec() frontend.BackgroundExec {
+	return b.BackgroundExec
+}
+
 func (b *cancelRestoreExec) Exec(ctx context.Context, q string) error {
 	if err := b.BackgroundExec.Exec(ctx, q); err != nil {
 		return err

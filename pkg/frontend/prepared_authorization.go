@@ -35,6 +35,7 @@ type preparedAuthorization struct {
 }
 
 type planAuthorization struct {
+	invalid                        error
 	privilege                      privilege
 	writeTargets                   []string
 	required, moCtrl, sysWhitelist bool
@@ -43,7 +44,7 @@ type planAuthorization struct {
 }
 
 func derivePlanAuthorization(ses FeSession, stmt tree.Statement, p *plan.Plan, admission *privilege) planAuthorization {
-	result := planAuthorization{privilege: *admission, moCtrl: hasMoCtrl(p), sysWhitelist: isTargetSysWhiteList(p)}
+	result := planAuthorization{invalid: validateQueryPublicationPlan(p), privilege: *admission, moCtrl: hasMoCtrl(p), sysWhitelist: isTargetSysWhiteList(p)}
 	if ddl := p.GetDdl(); ddl.GetCreateIndex() != nil || ddl.GetDropIndex() != nil {
 		result.indexDDL = ddl
 	}
@@ -98,6 +99,9 @@ func derivePlanAuthorization(ses FeSession, stmt tree.Statement, p *plan.Plan, a
 func evaluatePlanAuthorization(ctx context.Context, ses *Session, requirement *planAuthorization) (bool, statistic.StatsArray, error) {
 	var stats statistic.StatsArray
 	stats.Reset()
+	if requirement.invalid != nil {
+		return false, stats, requirement.invalid
+	}
 	if requirement.moCtrl && !verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
 		return false, stats, moerr.NewInternalError(ctx, "do not have privilege to execute the statement")
 	}

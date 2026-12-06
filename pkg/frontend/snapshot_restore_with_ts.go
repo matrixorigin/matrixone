@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	pbplan "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
 func fkTablesTopoSortWithTS(
@@ -561,7 +560,7 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
-	return
+	return recordQueryPublicationRestoreTable(ctx, bh, restoreAccount, toAccountId, tblInfo, nil)
 }
 
 func restoreSystemDatabaseFromTS(
@@ -646,64 +645,14 @@ func restoreViewsFromTS(
 	viewMap map[string]*tableInfo,
 	restoreAccountName string) error {
 	getLogger(ses.GetService()).Info("start to restore views")
-	var (
-		err         error
-		snapshot    *plan.Snapshot
-		sortedViews []string
-		oldSnapshot *plan.Snapshot
-	)
-	snapshot = &pbplan.Snapshot{
+	snapshot := &pbplan.Snapshot{
 		TS: &timestamp.Timestamp{PhysicalTime: snapshotTs},
 		Tenant: &pbplan.SnapshotTenant{
 			TenantName: restoreAccountName,
 			TenantID:   restoreAccount,
 		},
 	}
-
-	compCtx := ses.GetTxnCompileCtx()
-	oldSnapshot = compCtx.GetSnapshot()
-	compCtx.SetSnapshot(snapshot)
-	defer func() {
-		compCtx.SetSnapshot(oldSnapshot)
-	}()
-
-	g := toposort{next: make(map[string][]string)}
-	for key, viewEntry := range viewMap {
-		getLogger(ses.GetService()).Info(fmt.Sprintf("[%d:%d] start to restore view: %v", restoreAccount, snapshotTs, viewEntry.tblName))
-		stmts, err := parseViewCreateSQLForRestore(ctx, viewEntry, 1)
-		if err != nil {
-			return err
-		}
-
-		compCtx.SetDatabase(viewEntry.dbName)
-		// build create sql to find dependent views
-		_, err = plan.BuildPlan(compCtx, stmts[0], false)
-		freeStatements(stmts)
-		if err != nil {
-			getLogger(ses.GetService()).Info(fmt.Sprintf("try to build view %v failed, try to build it again", viewEntry.tblName))
-			stmts, err = parseViewCreateSQLForRestore(ctx, viewEntry, 0)
-			if err != nil {
-				return err
-			}
-			_, err = plan.BuildPlan(compCtx, stmts[0], false)
-			freeStatements(stmts)
-			if err != nil {
-				return err
-			}
-		}
-
-		g.addVertex(key)
-		for _, depView := range compCtx.GetViews() {
-			depView, err = normalizeViewDependencyKey(depView)
-			if err != nil {
-				return err
-			}
-			g.addEdge(depView, key)
-		}
-	}
-
-	// toposort
-	sortedViews, err = g.sort()
+	sortedViews, err := sortRestoreViewDependencies(ctx, ses, snapshot, viewMap)
 	if err != nil {
 		return err
 	}

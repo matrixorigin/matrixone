@@ -406,6 +406,9 @@ func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias
 		// expr must be bool type, if not, try to do type convert
 		// but just ignore the subQuery. It will be solved at optimizer.
 		if expr.GetSub() == nil && needCast {
+			if ctx.queryPublication && !queryPublicationTruthType(expr.Typ) {
+				return nil, moerr.NewNotSupported(ctx.binder.GetContext(), "session-dependent predicate in a query publication")
+			}
 			expr, err = makePlan2CastExpr(ctx.binder.GetContext(), expr, plan.Type{Id: int32(types.T_bool)})
 			if err != nil {
 				return nil, err
@@ -2727,7 +2730,7 @@ func detectedExprWhetherTimeRelated(expr *plan.Expr) bool {
 }
 
 func ResetPreparePlan(ctx CompilerContext, preparePlan *Plan) ([]*plan.ObjectRef, []int32, error) {
-	return resetPreparePlan(ctx, preparePlan, nil)
+	return resetPreparePlan(ctx, preparePlan, nil, nil)
 }
 
 // NormalizePrepareParamRefs converts the parser's one-based parameter ordinals
@@ -2749,6 +2752,7 @@ func resetPreparePlan(
 	ctx CompilerContext,
 	preparePlan *Plan,
 	transientQuery *Query,
+	paramSlots *map[int]int,
 ) ([]*plan.ObjectRef, []int32, error) {
 	// dcl tcl is not support
 	var schemas []*plan.ObjectRef
@@ -2778,6 +2782,9 @@ func resetPreparePlan(
 
 		getParamRule.SetParamOrder()
 		args := getParamRule.params
+		if paramSlots != nil {
+			*paramSlots = args
+		}
 		querySchemas, err := resolveIndexDependencies(getParamRule)
 		if err != nil {
 			return nil, nil, err

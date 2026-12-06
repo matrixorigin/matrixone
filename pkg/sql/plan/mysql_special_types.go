@@ -496,6 +496,7 @@ func (builder *QueryBuilder) projectedEmptyEnumOrdinal(binding *Binding, pos int
 	if !found || err != nil {
 		return nil, err
 	}
+	builder.recordQueryPublicationEnumOrdinal(col, ordinal)
 	return ordinal, nil
 }
 

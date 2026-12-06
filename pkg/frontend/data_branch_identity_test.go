@@ -19,8 +19,12 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -91,4 +95,20 @@ func TestInstallDataBranchCloneContextRestoresRequestContext(t *testing.T) {
 	require.Empty(t, execCtx.reqCtx.Value(defines.DatTypKey{}))
 	restore()
 	require.Equal(t, original, execCtx.reqCtx)
+}
+
+func TestDataBranchDeleteDatabaseRejectsOptimisticBeforePublisherLock(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
+	txnOp.EXPECT().Txn().Return(txn.TxnMeta{Mode: txn.TxnMode_Optimistic})
+	back := &backExec{backSes: &backSession{
+		feSessionImpl:      feSessionImpl{txnHandler: &TxnHandler{txnOp: txnOp}},
+		forcePessimisticRC: true,
+	}}
+
+	// A backend with only transaction mode configured cannot run a catalog write.
+	ctx := defines.AttachAccountId(t.Context(), 4)
+	checked, err := lockDataBranchDeleteDatabaseTarget(ctx, nil, back, 4, "branch")
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	require.False(t, defines.QueryPublicationPublisherLocked(checked, 4))
 }

@@ -1059,7 +1059,9 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 			},
 		})
 
+		exactCatalogRows := builder.requiresExactCatalogRows(dmlCtx.objRefs[i].GetSchemaName(), dmlCtx.objRefs[i].GetObjName())
 		lockTargets = append(lockTargets, &plan.LockTarget{
+			RequireExactRows:   exactCatalogRows,
 			TableId:            tableDef.TblId,
 			ObjRef:             dmlCtx.objRefs[i],
 			PrimaryColIdxInBat: int32(newPkPos),
@@ -1068,6 +1070,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext)
 		})
 		if newPkPos != oldPkPos {
 			lockTargets = append(lockTargets, &plan.LockTarget{
+				RequireExactRows:   exactCatalogRows,
 				TableId:            tableDef.TblId,
 				ObjRef:             dmlCtx.objRefs[i],
 				PrimaryColIdxInBat: int32(oldPkPos),

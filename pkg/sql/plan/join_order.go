@@ -217,6 +217,9 @@ func HasColExpr(expr *plan.Expr, pos int32) int32 {
 
 func (builder *QueryBuilder) determineJoinOrder(nodeID int32) int32 {
 	originalNodeID := nodeID
+	if builder.hasPartialQueryPublication(nodeID) {
+		return nodeID
+	}
 	if builder.optimizerHints != nil && builder.optimizerHints.joinOrdering != 0 {
 		return nodeID
 	}

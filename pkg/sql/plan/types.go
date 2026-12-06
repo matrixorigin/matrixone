@@ -276,8 +276,14 @@ type ViewData struct {
 }
 
 type QueryBuilder struct {
-	qry     *plan.Query
-	compCtx CompilerContext
+	viewDependencySnapshot           *Snapshot
+	queryPublication                 *queryPublicationBinding
+	queryPublicationOutputs          map[int32][]*plan.QueryPublicationResultColumn
+	queryPublicationEnumOrdinals     map[[2]int32]*plan.QueryPublicationResultColumn
+	queryPublicationBoundaries       map[int32]queryPublicationBoundary
+	queryPublicationJoinRewritesDone bool
+	qry                              *plan.Query
+	compCtx                          CompilerContext
 	// A duplicate-update clause with no possible conflict is bound only for
 	// validation. Its parameters still belong to the prepared statement.
 	odkuValidationParams map[int32]*plan.Expr
@@ -478,7 +484,8 @@ type aliasItem struct {
 }
 
 type BindContext struct {
-	binder Binder
+	queryPublication bool
+	binder           Binder
 	// repeatedUpdateRole is set only while binding one repeated-target UPDATE
 	// role. Correlated binders reach it through the ordinary parent binder.
 	repeatedUpdateRole *repeatedUpdateRole

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -55,6 +56,62 @@ func (f *dedupReadFailureFS) Read(ctx context.Context, v *fileservice.IOVector) 
 		return err
 	}
 	return f.FileService.Read(ctx, v)
+}
+
+func TestLogicalIDIndexDedupChecksCommittedAndPersistedRows(t *testing.T) {
+	ctx := t.Context()
+	for _, test := range []struct {
+		name     string
+		database uint64
+		table    uint64
+		policy   txnif.DedupPolicy
+		want     txnif.DedupPolicy
+	}{
+		{"default catalog index", pkgcatalog.MO_CATALOG_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID, txnif.DedupPolicy_CheckIncremental, txnif.DedupPolicy_SkipWorkspace},
+		{"catalog requests full check", pkgcatalog.MO_CATALOG_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID, txnif.DedupPolicy_CheckAll, txnif.DedupPolicy_CheckAll},
+		{"catalog requests full check without workspace", pkgcatalog.MO_CATALOG_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID, txnif.DedupPolicy_SkipWorkspace, txnif.DedupPolicy_SkipWorkspace},
+		{"catalog explicit skip", pkgcatalog.MO_CATALOG_ID, pkgcatalog.MO_TABLES_LOGICAL_ID_INDEX_ID, txnif.DedupPolicy_SkipAll | txnif.DedupPolicy_SkipSourcePersisted, txnif.DedupPolicy_SkipAll | txnif.DedupPolicy_SkipSourcePersisted},
+		{"ordinary table default", 100, 110, txnif.DedupPolicy_CheckIncremental, txnif.DedupPolicy_CheckIncremental},
+		{"different system relation", pkgcatalog.MO_CATALOG_ID, pkgcatalog.MO_TABLES_ID, txnif.DedupPolicy_CheckIncremental, txnif.DedupPolicy_CheckIncremental},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			entry := catalog.MockTableEntryWithDB(catalog.MockDBEntryWithAccInfo(0, test.database), test.table)
+			schema := entry.GetLastestSchema(false)
+			require.NoError(t, schema.AppendPKCol("pk", types.T_uint64.ToType(), 0))
+			require.NoError(t, schema.Finalize(false))
+			txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(10, 0))
+			txn.SetDedupType(test.policy)
+			fs, err := fileservice.NewMemoryFS(t.Name(), fileservice.CacheConfig{}, nil)
+			require.NoError(t, err)
+			defer fs.Close(ctx)
+			readError := moerr.NewInternalErrorNoCtx("persisted logical-ID tombstone must be checked")
+			failingFS := &dedupReadFailureFS{FileService: fs, beforeRead: func(context.Context) error { return readError }}
+			rt := dbutils.NewRuntime(dbutils.WithRuntimeObjectFS(failingFS))
+			table := &txnTable{entry: entry, store: &txnStore{ctx: ctx, txn: txn, rt: rt}}
+			table.tombstoneTable = newBaseTable(catalog.GetTombstoneSchema(schema), true, table)
+			table.tombstoneTable.tableSpace = &tableSpace{table: table}
+			require.Equal(t, test.want, table.writeDedupPolicy())
+
+			objectID := objectio.NewObjectid()
+			deleted := catalog.NewCNTombstoneBatchByPKType(types.T_uint64.ToType(), common.WorkspaceAllocator)
+			defer deleted.Close()
+			deleted.Vecs[0].Append(types.NewRowIDWithObjectIDBlkNumAndRowID(objectID, 0, 0), false)
+			deleted.Vecs[1].Append(uint64(1), false)
+			writer := ioutil.ConstructTombstoneWriter(objectio.HiddenColumnSelection_None, fs)
+			_, err = writer.WriteBatch(containers.ToCNBatch(deleted))
+			require.NoError(t, err)
+			_, _, err = writer.Sync(ctx)
+			require.NoError(t, err)
+			attached := table.tombstoneTable.addObjsWithMetaLoc(ctx, writer.GetObjectStats())
+			if test.want.SkipSourcePersisted() {
+				require.NoError(t, attached)
+				require.Len(t, table.tombstoneTable.tableSpace.stats, 1)
+			} else {
+				require.ErrorIs(t, attached, readError)
+				require.Empty(t, table.tombstoneTable.tableSpace.stats)
+			}
+		})
+	}
 }
 
 func TestPrePrepareDedupRetainsFrontiersOnWorkspaceReadFailure(t *testing.T) {

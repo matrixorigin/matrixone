@@ -15,8 +15,10 @@
 package disttae
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,9 +32,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -208,8 +212,13 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 	defer putter.Put()
 
 	// 1. Get id and columns infortmation to prepate delete batch
+	expectedRestoreID := defines.QueryPublicationRestoreDropID(ctx, db.databaseName, name)
 	rel, err := db.Relation(ctx, name, nil)
 	if err != nil {
+		if expectedRestoreID != 0 && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) &&
+			err.Error() == moerr.NewNoSuchTableNoCtx(db.databaseName, name).Error() {
+			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+		}
 		return nil, err
 	}
 
@@ -225,10 +234,18 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 
 	defs = toDelTbl.defs
 	id = toDelTbl.tableId
+	if expectedRestoreID != 0 && id != expectedRestoreID {
+		return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+	}
 	colPKs = getColPks(accountId, db.databaseName, name, toDelTbl.tableDef.Cols, packer)
 
 	// 1.1 table rowid
 	sql := fmt.Sprintf(catalog.MoTablesRowidQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name))
+	if expectedRestoreID != 0 {
+		// An optimistic writer on another CN does not take the name lock.
+		// The delete tuple must still refer to the proved physical row.
+		sql += fmt.Sprintf(" and %s = %d", catalog.SystemRelAttr_ID, expectedRestoreID)
+	}
 
 	rmFault := func() {}
 
@@ -246,6 +263,10 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		return nil, err
 	}
 	if len(res.Batches) != 1 || res.Batches[0].Vecs[0].Length() != 1 {
+		if expectedRestoreID != 0 {
+			res.Close()
+			return nil, defines.NewQueryPublicationRestoreGenerationError(ctx)
+		}
 		logutil.Error(
 			"FIND_TABLE deleteTableError",
 			zap.String("bat", stringifySlice(res.Batches, func(a any) string {
@@ -260,6 +281,7 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic("delete table failed: query failed")
 	}
 	rowid = vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+	res.Close()
 
 	// 1.2 table column rowids
 	res, err = execReadSql(ctx, db.op, fmt.Sprintf(catalog.MoColumnsRowidsQueryFormat, accountId, sqlquote.String(db.databaseName), sqlquote.String(name), id), true)
@@ -286,12 +308,30 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 		panic(fmt.Sprintf("delete table %v-%v failed %v, %v", rel.GetTableID(ctx), rel.GetTableName(), len(rowids), len(colPKs)))
 	}
 
+	var logicalIndexRowID types.Rowid
 	{ // 2. delete the row from mo_tables
 
 		bat, err := catalog.GenDropTableTuple(rowid, accountId, id, db.databaseId,
 			name, db.databaseName, txn.proc.Mp(), packer)
 		if err != nil {
 			return nil, err
+		}
+		if !forAlter && toDelTbl.logicalId != 0 {
+			// Prove ownership before staging any catalog deletes. A historical
+			// mapping can have the same logical ID but name another table.
+			count, indexRowID, matches, err := db.readLogicalIdIndexEntry(
+				ctx, db.op.SnapshotTS(), toDelTbl.logicalId, bat.Vecs[1].GetBytesAt(0))
+			if err != nil {
+				bat.Clean(txn.proc.Mp())
+				return nil, err
+			}
+			if count > 1 || (count == 1 && indexRowID == (types.Rowid{})) {
+				bat.Clean(txn.proc.Mp())
+				return nil, moerr.NewInternalErrorf(ctx, "invalid logical ID index mapping for logical ID %d", toDelTbl.logicalId)
+			}
+			if matches {
+				logicalIndexRowID = indexRowID
+			}
 		}
 		if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_ID); bat.RowCount() > 0 {
 			// the deleted table is not created by this txn
@@ -340,8 +380,8 @@ func (db *txnDatabase) deleteTable(ctx context.Context, name string, forAlter bo
 
 	{ // 4. sync logical_id index table after mo_columns delete (only for non-alter operations)
 		// This must be after mo_columns to maintain entry ordering for TN's ParseEntryList
-		if !forAlter {
-			if err := db.syncLogicalIdIndexDelete(ctx, toDelTbl.logicalId); err != nil {
+		if logicalIndexRowID != (types.Rowid{}) {
+			if err := db.deleteLogicalIdIndexEntry(logicalIndexRowID, toDelTbl.logicalId); err != nil {
 				return nil, err
 			}
 		}
@@ -373,6 +413,32 @@ func (db *txnDatabase) Create(ctx context.Context, name string, defs []engine.Ta
 	}
 	txn.tableOps.addCreatedInTxn(tableId, txn.statementID)
 	return db.createWithID(ctx, name, tableId, getDDLOwnerRoleId(ctx), defs, false, nil)
+}
+
+// physicalCopyColumnOrigins records sequences after the destination's catalog
+// columns have been allocated. Only proven, visible inherited columns qualify.
+func physicalCopyColumnOrigins(tableID uint64, columns []catalog.Column, origins map[string]api.CopyColumnIdentity, birthAfter int64) *api.CopyColumnOrigins {
+	if origins == nil {
+		return nil
+	}
+	result := &api.CopyColumnOrigins{PhysicalId: tableID, BirthAfter: birthAfter}
+	for _, column := range columns {
+		origin, inherited := origins[sqlcompat.ToLower(column.Name)]
+		if inherited && column.IsHidden == 0 {
+			result.Columns = append(result.Columns, &api.CopyColumnOrigin{
+				Sequence: uint32(column.Seqnum), OriginalPhysicalId: origin.PhysicalID, OriginalSequence: origin.Sequence,
+				UnknownAncestor:             origin.UnknownAncestor,
+				TruncateOriginTableId:       origin.TruncateOrigin.PhysicalID,
+				TruncateOriginSchemaVersion: origin.TruncateOrigin.SchemaVersion,
+				TruncateOriginColumn:        origin.TruncateOrigin.Name,
+				OriginalBirthAfter:          origin.BirthAfter,
+			})
+		}
+	}
+	slices.SortFunc(result.Columns, func(a, b *api.CopyColumnOrigin) int {
+		return int(a.Sequence) - int(b.Sequence)
+	})
+	return result
 }
 
 func (db *txnDatabase) createWithID(
@@ -474,6 +540,13 @@ func (db *txnDatabase) createWithID(
 			}
 		}
 		tbl.extraInfo.NextColSeqnum = uint32(len(cols) - 1 /*rowid doesn't occupy seqnum*/)
+		if extra == nil {
+			origins, birthAfter := api.CopyColumnOriginsForTable(ctx, db.databaseName, name, logicalId)
+			tbl.extraInfo.CopyColumnOrigins = physicalCopyColumnOrigins(tableId, cols, origins, birthAfter)
+		} else if extra.GetCopyColumnOrigins().GetPhysicalId() != tableId {
+			// Only a same-generation metadata rewrite may retain explicit proof.
+			tbl.extraInfo.CopyColumnOrigins = nil
+		}
 		if tbl.extraInfo.BlockMaxRows == 0 {
 			tbl.extraInfo.BlockMaxRows = options.DefaultBlockMaxRows
 		}
@@ -694,15 +767,18 @@ func (db *txnDatabase) syncLogicalIdIndexInsert(
 	compositePk []byte,
 	isUpdate bool,
 ) error {
-	txn := db.getTxn()
-	m := txn.proc.Mp()
-
 	// For UPDATE operations (ALTER/TRUNCATE), we need to delete the old record first
 	if isUpdate {
 		if err := db.syncLogicalIdIndexDelete(ctx, logicalId); err != nil {
 			return err
 		}
 	}
+	return db.insertLogicalIdIndexEntry(logicalId, compositePk)
+}
+
+func (db *txnDatabase) insertLogicalIdIndexEntry(logicalId uint64, compositePk []byte) error {
+	txn := db.getTxn()
+	m := txn.proc.Mp()
 
 	// Generate and execute INSERT batch for index table
 	bat, err := catalog.GenLogicalIdIndexInsertBatch(logicalId, compositePk, m)
@@ -727,9 +803,6 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	ctx context.Context,
 	logicalId uint64,
 ) error {
-	txn := db.getTxn()
-	m := txn.proc.Mp()
-
 	// Query the rowid from index table
 	sql := fmt.Sprintf(catalog.LogicalIdIndexRowidQueryFormat,
 		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
@@ -747,7 +820,12 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	}
 
 	rowid := vector.GetFixedAtNoTypeCheck[types.Rowid](res.Batches[0].Vecs[0], 0)
+	return db.deleteLogicalIdIndexEntry(rowid, logicalId)
+}
 
+func (db *txnDatabase) deleteLogicalIdIndexEntry(rowid types.Rowid, logicalId uint64) error {
+	txn := db.getTxn()
+	m := txn.proc.Mp()
 	// Generate DELETE batch for index table
 	bat, err := catalog.GenLogicalIdIndexDeleteBatch(rowid, logicalId, m)
 	if err != nil {
@@ -755,13 +833,172 @@ func (db *txnDatabase) syncLogicalIdIndexDelete(
 	}
 
 	// Use deleteBatch to filter out rows that were created in this txn (same pattern as deleteTable)
-	if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID); bat.RowCount() > 0 {
-		note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
-		if _, err = txn.WriteBatch(
-			DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
-			catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0]); err != nil {
-			bat.Clean(m)
+	if bat = txn.deleteBatch(bat, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID); bat.RowCount() == 0 {
+		bat.Clean(m)
+		return nil
+	}
+	note := fmt.Sprintf("sync logical_id index delete %d", logicalId)
+	_, err = txn.WriteBatch(DELETE, note, catalog.System_Account, catalog.MO_CATALOG_ID, catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+		catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME, bat, txn.tnStores[0])
+	if err != nil {
+		bat.Clean(m)
+	}
+	return err
+}
+
+// CanRewriteQueryPublicationSourceIndex reports whether replacement DDL uses the
+// same durable logical-ID index key as publication registration.
+func CanRewriteQueryPublicationSourceIndex(database engine.Database, logicalID uint64) bool {
+	_, ok := database.(*txnDatabase)
+	return ok && logicalID != 0
+}
+
+// QueryPublicationSourceFence checks whether the logical-ID index has one valid
+// row owned by this source. A DDL probe falls back to the publisher guard if
+// the row is missing, ambiguous, or owned by another source.
+// Registration rewrites a matching row or backfills the key for older source metadata,
+// so replacement DDL conflicts with its write without modifying schema.
+// The caller supplies the relation and holds its snapshot fixed during the check.
+func QueryPublicationSourceFence(ctx context.Context, database engine.Database, table string, logicalID uint64, write bool) (bool, error) {
+	db, ok := database.(*txnDatabase)
+	if !ok || logicalID == 0 {
+		return false, nil
+	}
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return false, err
+	}
+	snapshot := db.op.SnapshotTS()
+	var packer *types.Packer
+	put := db.getEng().packerPool.Get(&packer)
+	defer put.Put()
+	packer.Reset()
+	packer.EncodeUint32(account)
+	packer.EncodeStringType([]byte(db.databaseName))
+	packer.EncodeStringType([]byte(table))
+	count, rowID, matches, err := db.readLogicalIdIndexEntry(ctx, snapshot, logicalID, packer.Bytes())
+	if err != nil {
+		return false, err
+	}
+	hasFence := count == 1 && rowID != (types.Rowid{}) && matches
+	if !write {
+		return hasFence, nil
+	}
+	if count != 0 && !hasFence {
+		return false, moerr.NewTxnNeedRetryWithDefChanged(ctx)
+	}
+	if hasFence {
+		if err := db.deleteLogicalIdIndexEntry(rowID, logicalID); err != nil {
+			return false, err
+		}
+	}
+	if err := db.insertLogicalIdIndexEntry(logicalID, packer.Bytes()); err != nil {
+		return false, err
+	}
+	txn := db.getTxn()
+	txn.Lock()
+	txn.queryPublicationSnapshot = snapshot
+	txn.Unlock()
+	return true, nil
+}
+
+func (db *txnDatabase) readLogicalIdIndexEntry(
+	ctx context.Context, snapshot timestamp.Timestamp, logicalID uint64, primaryKey []byte,
+) (count int, rowID types.Rowid, matches bool, err error) {
+	// A point lookup can stop after its first match. An inclusive single-key
+	// range still prunes unrelated blocks and allows detection of duplicates.
+	sql := fmt.Sprintf("select %s, %s from %s.%s where %s between %d and %d limit 2",
+		catalog.Row_ID, catalog.IndexTablePrimaryColName, catalog.MO_CATALOG, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+		catalog.IndexTableIndexColName, logicalID, logicalID)
+	result, err := execReadSql(defines.AttachAccountId(ctx, catalog.System_Account), db.op, sql, true)
+	if err != nil {
+		return 0, types.Rowid{}, false, err
+	}
+	defer result.Close()
+	if !db.op.SnapshotTS().Equal(snapshot) {
+		return 0, types.Rowid{}, false, moerr.NewTxnNeedRetry(ctx)
+	}
+	result.ReadRows(func(n int, cols []*vector.Vector) bool {
+		count += n
+		if count > 1 {
+			return false
+		}
+		if n == 1 && !cols[0].IsNull(0) && !cols[1].IsNull(0) {
+			key := cols[1].GetBytesAt(0)
+			if len(key) != 0 {
+				rowID = vector.GetFixedAtNoTypeCheck[types.Rowid](cols[0], 0)
+				matches = bytes.Equal(key, primaryKey)
+			}
+		}
+		return true
+	})
+	return count, rowID, matches, nil
+}
+
+type queryPublicationPublisherWrite struct {
+	account   uint32
+	snapshot  timestamp.Timestamp
+	statement int
+}
+
+// GuardQueryPublicationPublisher saves the first optimistic RC write to this publisher.
+func (txn *Transaction) GuardQueryPublicationPublisher(account uint32, snapshot timestamp.Timestamp) {
+	txn.Lock()
+	defer txn.Unlock()
+	for _, write := range txn.queryPublicationPublisherWrites {
+		if write.account == account {
+			return // Keep the first write's snapshot, including across statements.
+		}
+	}
+	txn.queryPublicationPublisherWrites = append(txn.queryPublicationPublisherWrites, queryPublicationPublisherWrite{
+		account: account, snapshot: snapshot, statement: txn.statementID,
+	})
+}
+
+// CN's RC tombstone transfer follows primary keys after a flush. For a
+// publisher coordination write, that can retarget a stale delete to a row
+// committed by registration. Validate the original write snapshots after the
+// final RC transfer. TN still checks writes committed beyond the final snapshot.
+func (txn *Transaction) validateQueryPublicationPublisherWrites(ctx context.Context) error {
+	if len(txn.queryPublicationPublisherWrites) == 0 {
+		return nil
+	}
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	end := txn.op.SnapshotTS()
+	var accountTable engine.Relation
+	key := batch.NewWithSize(1)
+	mp := txn.proc.Mp()
+	key.Vecs[0] = vector.NewVec(types.T_int32.ToType())
+	defer key.Clean(mp)
+	if err := vector.AppendFixed(key.Vecs[0], int32(0), false, mp); err != nil {
+		return err
+	}
+	key.SetRowCount(1)
+	for _, write := range txn.queryPublicationPublisherWrites {
+		if write.snapshot.Equal(end) {
+			continue
+		}
+		if write.snapshot.IsEmpty() || !write.snapshot.Less(end) {
+			return moerr.NewTxnNeedRetry(ctx)
+		}
+		if accountTable == nil {
+			var err error
+			accountTable, err = txn.getTable(ctx, catalog.System_Account, catalog.MO_CATALOG, catalog.MOAccountTable)
+			if err != nil {
+				return err
+			}
+		}
+		if err := vector.SetFixedAtNoTypeCheck(key.Vecs[0], 0, int32(write.account)); err != nil {
 			return err
+		}
+		// Persisted rows are checked with an exclusive lower bound. Starting
+		// at its successor would miss a commit at the next valid HLC timestamp.
+		changed, err := accountTable.PrimaryKeysMayBeModified(ctx, types.TimestampToTS(write.snapshot), types.TimestampToTS(end), key, 0, -1)
+		if err != nil {
+			return err
+		}
+		if changed {
+			return moerr.NewTxnWWConflict(ctx, accountTable.GetTableID(ctx), "query publication publisher changed after the original write snapshot")
 		}
 	}
 	return nil

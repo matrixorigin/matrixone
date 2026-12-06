@@ -426,6 +426,7 @@ select * from test02.employees_view;
 select * from test02.employees_view{snapshot = 'sp10'};
 select * from test02.employees_by_salary_view;
 select * from test02.employees_by_salary_view{snapshot = 'sp10'};
+use test02;
 drop view if exists employees_view;
 drop view if exists it_employees_view;
 drop view if exists employees_by_department_view;

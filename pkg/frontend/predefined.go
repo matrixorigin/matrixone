@@ -174,6 +174,8 @@ var (
     		owner int unsigned,
     		creator int unsigned,
     		comment text,
+			scope_kind tinyint unsigned not null default 0,
+			query_definition text default null,
 			primary key (account_id, pub_name)
 	)`
 

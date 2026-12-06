@@ -516,12 +516,12 @@ name    salary
 Lucy    20000.00
 Job    10000.00
 Mary    10000.00
-drop view if exists employees_view;
-drop view if exists it_employees_view;
-drop view if exists employees_by_department_view;
-drop view if exists employees_by_salary_view;
-drop view if exists avg_salary_per_department_view;
-drop table employees;
+drop view if exists test02.employees_view;
+drop view if exists test02.it_employees_view;
+drop view if exists test02.employees_by_department_view;
+drop view if exists test02.employees_by_salary_view;
+drop view if exists test02.avg_salary_per_department_view;
+drop table test02.employees;
 no such table test02.employees
 drop database test02;
 Can't drop database 'test02'; database doesn't exist
