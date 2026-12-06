@@ -125,6 +125,11 @@ func (op *implPrefixIn) init(rvec *vector.Vector, mp *mpool.MPool) error {
 }
 
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if parameters[1].AllNull() {
+		result.GetResultVector().GetNulls().AddRange(0, uint64(length))
+		return nil
+	}
+
 	if !op.ready {
 		err := op.init(parameters[1], proc.Mp())
 		if err != nil {
