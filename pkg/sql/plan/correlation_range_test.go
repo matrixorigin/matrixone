@@ -218,6 +218,45 @@ func TestRangeScalarDynamicPaginationWithProjectionCorrelation(t *testing.T) {
 	}
 }
 
+func TestRangeScalarDynamicPaginationBoundary(t *testing.T) {
+	integer := planpb.Type{Id: int32(types.T_int64)}
+	outer := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_Corr{Corr: &planpb.CorrColRef{RelPos: 10, ColPos: 0, Depth: 1}}}
+	param := &planpb.Expr{Typ: integer, Expr: &planpb.Expr_P{P: &planpb.ParamRef{Pos: 0}}}
+	for _, tc := range []struct {
+		name               string
+		correlatedBoundary bool
+		dependent          bool
+	}{
+		{"independent source", false, false},
+		{"correlated boundary", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewQueryBuilder(planpb.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+			inner := GetColExpr(integer, 20, 0)
+			pred, err := BindFuncExprImplByPlanExpr(b.GetContext(), "=", []*planpb.Expr{inner, outer})
+			require.NoError(t, err)
+			dynamic := &planpb.Node{
+				NodeId: 1, NodeType: planpb.Node_PROJECT, Children: []int32{0},
+				BindingTags: []int32{30}, ProjectList: []*planpb.Expr{inner}, Limit: param,
+			}
+			if tc.correlatedBoundary {
+				dynamic.FilterList = []*planpb.Expr{pred}
+			}
+			b.qry.Nodes = []*planpb.Node{
+				{NodeId: 0, NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{20}},
+				dynamic,
+				// This predicate is above the independent dynamic source. It must
+				// not make that source dependent on each outer row.
+				{NodeId: 2, NodeType: planpb.Node_FILTER, Children: []int32{1}, FilterList: []*planpb.Expr{pred}},
+			}
+			b.ctxByNode = []*BindContext{nil, nil, {projects: []*planpb.Expr{inner}}}
+			ctx := &BindContext{bindings: []*Binding{{tag: 10}}}
+			sub := &planpb.SubqueryRef{Typ: planpb.SubqueryRef_SCALAR, NodeId: 2, RowSize: 1}
+			require.Equal(t, tc.dependent, b.rangeScalarNeedsDependent(0, sub, ctx, false))
+		})
+	}
+}
+
 func TestRangeScalarPaginationProjectionLineageDiamond(t *testing.T) {
 	integer := planpb.Type{Id: int32(types.T_int64)}
 	for _, correlated := range []bool{false, true} {

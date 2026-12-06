@@ -100,6 +100,20 @@ INSERT INTO i VALUES (10,1,5),(11,1,NULL),(12,2,8),(13,2,10),(14,4,NULL);
 		require.Equal(t, []string{"1:5", "2:NULL", "3:10", "4:7"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_projection USING @lim"))
 		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_projection")
 
+		// The derived LIMIT is independent of o; only the predicate above it is
+		// correlated. The source must retain the ordinary scalar join route.
+		execIssue28296(t, ctx, conn, `PREPARE ps_independent FROM
+ 'SELECT o.id,(SELECT d.id FROM (SELECT id FROM i ORDER BY id LIMIT ?) d WHERE d.id=o.id+9) FROM o ORDER BY o.id'`)
+		execIssue28296(t, ctx, conn, "SET @lim=1")
+		require.Equal(t, []string{"1:10", "2:NULL", "3:NULL", "4:NULL"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=2")
+		require.Equal(t, []string{"1:10", "2:11", "3:NULL", "4:NULL"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=0")
+		require.Equal(t, allNullRows, queryIssue28296(ctx, conn, t, "EXECUTE ps_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "SET @lim=14")
+		require.Equal(t, []string{"1:10", "2:11", "3:12", "4:13"}, queryIssue28296(ctx, conn, t, "EXECUTE ps_independent USING @lim"))
+		execIssue28296(t, ctx, conn, "DEALLOCATE PREPARE ps_independent")
+
 		execIssue28296(t, ctx, conn, `PREPARE ps_projection_offset FROM
  'SELECT o.id,(SELECT o.val FROM i ORDER BY i.id LIMIT 1 OFFSET ?) FROM o ORDER BY o.id'`)
 		execIssue28296(t, ctx, conn, "SET @off=0")

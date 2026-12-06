@@ -15,8 +15,6 @@
 package plan
 
 import (
-	"errors"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -33,8 +31,7 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 	type shape struct{ predicate, aggregate, pagination bool }
 	// Most scalar subqueries do not need pagination provenance. Collect the
 	// relevant nodes in the existing walk and resolve references only afterwards.
-	var orderedPagination []*plan.Node
-	hasDynamicPagination := false
+	var orderedPagination, dynamicPagination []*plan.Node
 	seen := make(map[int32]shape)
 	var visit func(int32) shape
 	visit = func(id int32) shape {
@@ -74,13 +71,17 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 			s.pagination = true
 		}
 		if hasPagination && n.RankOption == nil {
+			dynamic := false
 			if n.Limit != nil {
 				_, literal := getLiteralUint64(n.Limit)
-				hasDynamicPagination = hasDynamicPagination || !literal
+				dynamic = !literal
 			}
 			if n.Offset != nil {
 				_, literal := getLiteralUint64(n.Offset)
-				hasDynamicPagination = hasDynamicPagination || !literal
+				dynamic = dynamic || !literal
+			}
+			if dynamic {
+				dynamicPagination = append(dynamicPagination, n)
 			}
 			if len(n.OrderBy) != 0 {
 				orderedPagination = append(orderedPagination, n)
@@ -90,13 +91,13 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		return s
 	}
 	s := visit(sub.NodeId)
-	if hasDynamicPagination || len(orderedPagination) != 0 {
+	if len(dynamicPagination) != 0 || len(orderedPagination) != 0 {
 		// Binding tags are unique within a query. Cache resolved projections,
 		// but not misses: a tag absent from one input may exist in another.
 		resolved := make(map[[2]int32]bool)
 		resolving := make(map[[2]int32]bool)
 		cycles := 0
-		foundOuter := errors.New("outer reference found")
+		foundOuter := moerr.NewInternalErrorNoCtx("outer reference found")
 		var hasOuterRef func(*plan.Expr, []int32) bool
 		hasOuterRef = func(root *plan.Expr, inputs []int32) bool {
 			return plan.VisitExprTree(root, func(expr *plan.Expr) error {
@@ -141,8 +142,14 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 				return nil
 			}) == foundOuter
 		}
-		if hasDynamicPagination {
-			for id := range seen {
+		for _, pagination := range dynamicPagination {
+			boundarySeen := make(map[int32]bool)
+			var boundaryHasOuterRef func(int32) bool
+			boundaryHasOuterRef = func(id int32) bool {
+				if boundarySeen[id] {
+					return false
+				}
+				boundarySeen[id] = true
 				n := builder.qry.Nodes[id]
 				if plan.VisitExpressionsInOwner(n, func(expr *plan.Expr) error {
 					if hasOuterRef(expr, n.Children) {
@@ -152,7 +159,27 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 				}) == foundOuter {
 					return true
 				}
+				for _, child := range n.Children {
+					if boundaryHasOuterRef(child) {
+						return true
+					}
+				}
+				for _, step := range n.SourceStep {
+					if step >= 0 && int(step) < len(builder.qry.Steps) &&
+						boundaryHasOuterRef(builder.qry.Steps[step]) {
+						return true
+					}
+				}
+				return false
 			}
+			if boundaryHasOuterRef(pagination.NodeId) {
+				return true
+			}
+		}
+		if len(dynamicPagination) != 0 {
+			// Projection-only correlation still needs the complete per-outer-row
+			// relation, but an outer predicate above an independent dynamic source
+			// must not force that source to be re-executed for every outer row.
 			for _, expr := range builder.ctxByNode[sub.NodeId].projects {
 				if hasOuterRef(expr, []int32{sub.NodeId}) {
 					return true
