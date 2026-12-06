@@ -83,8 +83,9 @@ func PrefixInRange(parameters []*vector.Vector, result vector.FunctionResultWrap
 }
 
 type implPrefixIn struct {
-	ready bool
-	vals  [][]byte
+	ready   bool
+	vals    [][]byte
+	hasNull bool
 }
 
 func newImplPrefixIn() *implPrefixIn {
@@ -93,15 +94,13 @@ func newImplPrefixIn() *implPrefixIn {
 
 func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.ready = true
+	op.hasNull = rvec.HasNull()
 	op.vals = make([][]byte, 0, rvec.Length())
 	for i := 0; i < rvec.Length(); i++ {
-		// prefix_in is an internal access predicate. A NULL IN-list item can
-		// never make a WHERE predicate true, so exclude it from the candidate
-		// prefixes instead of treating its empty payload as a universal prefix.
 		if rvec.IsNull(uint64(i)) {
 			continue
 		}
-		op.vals = append(op.vals, bytes.Clone(rvec.GetBytesAt(i)))
+		op.vals = append(op.vals, rvec.CloneBytesAt(i))
 	}
 	if !rvec.GetSorted() {
 		sort.Slice(op.vals, func(i, j int) bool {
@@ -118,7 +117,23 @@ func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.vals = op.vals[:vlen]
 }
 
+func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
+	rpos, _ := sort.Find(len(op.vals), func(j int) int {
+		return types.PrefixCompare(lval, op.vals[j])
+	})
+	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
+}
+
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if length == 0 {
+		return nil
+	}
+	rNulls := result.GetResultVector().GetNulls()
+	if parameters[0].IsConstNull() || parameters[1].AllNull() {
+		rNulls.AddRange(0, uint64(length))
+		return nil
+	}
+
 	if !op.ready {
 		op.init(parameters[1])
 	}
@@ -128,6 +143,40 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	if len(op.vals) == 0 {
 		for i := range length {
 			res[i] = false
+			if lvec.IsNull(uint64(i)) {
+				rNulls.Add(uint64(i))
+			}
+		}
+		return nil
+	}
+
+	if lvec.IsConst() {
+		matched := op.matchesPrefix(lvec.GetBytesAt(0))
+		if !matched && op.hasNull {
+			for i := range length {
+				res[i] = false
+			}
+			rNulls.AddRange(0, uint64(length))
+			return nil
+		}
+		for i := range length {
+			res[i] = matched
+		}
+		return nil
+	}
+
+	if op.hasNull {
+		for i := range length {
+			if lvec.IsNull(uint64(i)) {
+				res[i] = false
+				rNulls.Add(uint64(i))
+				continue
+			}
+			matched := op.matchesPrefix(lvec.GetBytesAt(i))
+			res[i] = matched
+			if !matched {
+				rNulls.Add(uint64(i))
+			}
 		}
 		return nil
 	}
@@ -159,7 +208,6 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	} else {
 		if lvecHasNull {
 			lNulls := lvec.GetNulls()
-			rNulls := result.GetResultVector().GetNulls()
 			for i := uint64(0); i < uint64(length); i++ {
 				if lNulls.Contains(i) {
 					res[i] = false
