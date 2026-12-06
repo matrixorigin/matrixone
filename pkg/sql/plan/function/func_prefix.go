@@ -113,10 +113,8 @@ func (op *implPrefixIn) init(rvec *vector.Vector, mp *mpool.MPool) error {
 		}
 	}()
 
-	rcol, rarea := vector.MustVarlenaRawData(rvec)
 	for i := 0; i < rvec.Length(); i++ {
-		var rval []byte
-		rval = append(rval, rcol[i].GetByteSlice(rarea)...)
+		rval := bytes.Clone(rvec.GetBytesAt(i))
 		if vlen == 0 || !bytes.HasPrefix(rval, op.vals[vlen-1]) {
 			op.vals[vlen] = rval
 			vlen++
