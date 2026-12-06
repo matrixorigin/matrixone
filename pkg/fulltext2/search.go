@@ -325,7 +325,8 @@ func sortedIndexInt64(a []int64, v int64) int {
 }
 
 // phraseCursor walks exact postings in document order. Loaded terms keep one
-// directory entry, one decoded doc-ID block and one decoded position list.
+// directory entry and one decoded doc-ID block. A caller can cache a decoded
+// position list on the cursor or lend it a buffer for a single verification.
 type phraseCursor struct {
 	tp          *termPostings
 	loaded      *loadedPhraseCursor
@@ -339,6 +340,7 @@ type phraseCursor struct {
 	nextPosSlot int
 	posBlock    []byte // start of the opened block, for a defensive same-block rewind
 	posData     []byte // unread bytes starting at nextPosSlot
+	posBuf      *phrasePositionBuf
 	curPosIdx   int
 	curPos      []int32
 }
@@ -449,12 +451,18 @@ func (c *phraseCursor) doc() int64 {
 // positions returns a read-only list valid until this cursor decodes another
 // document or releases its buffer.
 func (c *phraseCursor) positions() []int32 {
-	if c.idx == c.curPosIdx {
-		return c.curPos
+	if c.idx != c.curPosIdx {
+		c.curPos = c.positionsInto(&c.posBuf)
+		c.curPosIdx = c.idx
 	}
+	return c.curPos
+}
+
+// positionsInto decodes the current document into caller-owned storage. It
+// keeps the encoded position stream forward across documents on this cursor.
+func (c *phraseCursor) positionsInto(buf **phrasePositionBuf) []int32 {
 	if c.loaded == nil && c.tp.positions != nil {
-		c.curPosIdx, c.curPos = c.idx, c.tp.positions[c.idx]
-		return c.curPos
+		return c.tp.positions[c.idx]
 	}
 	if c.loaded == nil && c.tp.posRaw == nil {
 		return nil
@@ -475,10 +483,12 @@ func (c *phraseCursor) positions() []int32 {
 		c.posData = skipDocPositions(c.posData)
 		c.nextPosSlot++
 	}
-	c.buf.pos, c.posData = decodeDocPositions(c.posData, c.buf.pos)
+	if *buf == nil {
+		*buf = phrasePositionPool.Get().(*phrasePositionBuf)
+	}
+	(*buf).pos, c.posData = decodeDocPositions(c.posData, (*buf).pos)
 	c.nextPosSlot = slot + 1
-	c.curPosIdx, c.curPos = c.idx, c.buf.pos
-	return c.curPos
+	return (*buf).pos
 }
 
 // skipTo advances to the first document at or after target. Only a block
@@ -622,6 +632,7 @@ nextDoc:
 type phrasePositionProbe struct {
 	positions []int32
 	cursor    *phraseCursor
+	scratch   **phrasePositionBuf
 	off       int32
 	next      int
 	prev      int32
@@ -629,7 +640,11 @@ type phrasePositionProbe struct {
 
 func (p *phrasePositionProbe) load() []int32 {
 	if p.cursor != nil {
-		p.positions = p.cursor.positions()
+		if p.scratch == nil {
+			p.positions = p.cursor.positions()
+		} else {
+			p.positions = p.cursor.positionsInto(p.scratch)
+		}
 		p.cursor = nil
 	}
 	return p.positions

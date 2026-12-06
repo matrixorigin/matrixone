@@ -572,7 +572,11 @@ func mergeObjs(ctx context.Context, mergeHost MergeTaskHost, sortKeyPos int) err
 			}
 			merger = newMerger(mergeHost, sort.BlockidLess, sortKeyPos, df)
 		default:
-			return moerr.NewErrUnsupportedDataType(ctx, typ)
+			df, ok := newRawFixedDataFetcher(typ, size)
+			if !ok {
+				return moerr.NewErrUnsupportedDataType(ctx, typ)
+			}
+			merger = newMerger(mergeHost, df.less(), sortKeyPos, df)
 		}
 	}
 	return merger.merge(ctx)

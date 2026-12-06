@@ -1574,7 +1574,7 @@ func iffFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, pro
 // row domain. A nil mask keeps standalone and compacted kernel calls exact.
 func IffWithTruth(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, rows *bitmap.Bitmap) error {
 	rett := result.GetResultVector().GetType()
-	// typeswitch:partial IF's registered result overloads determine this dispatch.
+	// typeswitch:partial Covers SQL IF result types and storage-typed UPDATE guards.
 	switch rett.Oid {
 	case types.T_bit:
 		return generalIffFn[uint64](parameters, result, proc, length, rows)
@@ -1626,6 +1626,8 @@ func IffWithTruth(parameters []*vector.Vector, result vector.FunctionResultWrapp
 		return generalIffFn[types.Timestamp](parameters, result, proc, length, rows)
 	case types.T_enum:
 		return generalIffFn[types.Enum](parameters, result, proc, length, rows)
+	case types.T_year:
+		return generalIffFn[types.MoYear](parameters, result, proc, length, rows)
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_blob, types.T_text, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_geometry32,

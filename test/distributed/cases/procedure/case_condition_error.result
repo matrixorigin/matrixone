@@ -30,8 +30,6 @@ BEGIN
 INSERT INTO effects VALUES(1,''before'');
 CASE 1 WHEN (SELECT id FROM choices) THEN
 INSERT INTO effects VALUES(2,''then'');
-ELSE
-INSERT INTO effects VALUES(3,''else'');
 END CASE;
 INSERT INTO effects VALUES(4,''after'');
 END';
@@ -128,18 +126,27 @@ select count(*) from effects;
 drop procedure p_case_null_then_error;
 delete from choices where id = 2;
 delete from effects;
-create procedure p_case_noelse() '
-BEGIN
-INSERT INTO effects VALUES(1,''before'');
-CASE 1 WHEN 9 THEN
-INSERT INTO effects VALUES(2,''then'');
-END CASE;
-INSERT INTO effects VALUES(4,''after'');
-END';
+create procedure p_case_noelse() 'BEGIN INSERT INTO effects VALUES(1,''before''); CASE 2 WHEN 1 THEN INSERT INTO effects VALUES(2,''wrong_then''); END CASE; INSERT INTO effects VALUES(3,''after''); END';
 call p_case_noelse();
+Case not found for CASE statement
+select * from effects order by id;
+➤ id[4,32,0]  ¦  stage[12,20,0]  𝄀
+1  ¦  before
+delete from effects;
+create procedure p_case_nested() 'BEGIN INSERT INTO effects VALUES(10,''outer_before''); CALL p_case_noelse(); INSERT INTO effects VALUES(11,''outer_after''); END';
+call p_case_nested();
+Case not found for CASE statement
 select * from effects order by id;
 ➤ id[4,32,0]  ¦  stage[12,20,0]  𝄀
 1  ¦  before  𝄀
-4  ¦  after
+10  ¦  outer_before
+delete from effects;
+begin;
+call p_case_nested();
+Case not found for CASE statement
+select * from effects order by id;
+➤ id[4,32,0]  ¦  stage[12,20,0]
+rollback;
+drop procedure p_case_nested;
 drop procedure p_case_noelse;
 drop database if exists case_cond_error;

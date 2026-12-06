@@ -236,6 +236,9 @@ func otherCompareOperatorSupports(typ1, typ2 types.Type) bool {
 	if isDatetimeTimestampComparison(typ1, typ2) {
 		return true
 	}
+	if typ1.Oid.IsRune() {
+		return typ1.Oid == typ2.Oid
+	}
 	if typ1.Oid != typ2.Oid {
 		return false
 	}
@@ -278,6 +281,9 @@ func jsonOrderingWithStringNotSupported(inputs []types.Type) bool {
 func equalAndNotEqualOperatorSupports(typ1, typ2 types.Type) bool {
 	if isDatetimeTimestampComparison(typ1, typ2) {
 		return true
+	}
+	if typ1.Oid.IsRune() {
+		return typ1.Oid == typ2.Oid
 	}
 	if typ1.Oid != typ2.Oid {
 		return false
@@ -715,6 +721,9 @@ func nullSafeEqualFn(parameters []*vector.Vector, result vector.FunctionResultWr
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, true, func(a, b float32) bool { return a == b }); done {
 		return err
 	}
+	if done, err := runeCompare(parameters, rs, proc, length, true, runeEq); done {
+		return err
+	}
 	if isJSONBooleanComparison(*paramType, *parameters[1].GetType()) {
 		return compareJSONBoolean(parameters, rs, proc, length, true, func(c int) bool { return c == 0 })
 	}
@@ -887,6 +896,9 @@ func equalFn(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 		return err
 	}
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a == b }); done {
+		return err
+	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeEq); done {
 		return err
 	}
 	if isJSONBooleanComparison(*paramType, *parameters[1].GetType()) {
@@ -1270,6 +1282,9 @@ func greatThanFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a > b }); done {
 		return err
 	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeGt); done {
+		return err
+	}
 	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
 		return compareDatetimeAndTimestamp(parameters, rs, proc, length, func(left, right types.Timestamp) bool {
 			return left > right
@@ -1411,6 +1426,9 @@ func greatEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapp
 		return err
 	}
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a >= b }); done {
+		return err
+	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeGe); done {
 		return err
 	}
 	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
@@ -1556,6 +1574,9 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a != b }); done {
 		return err
 	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeNe); done {
+		return err
+	}
 	if isJSONBooleanComparison(*paramType, *parameters[1].GetType()) {
 		return compareJSONBoolean(parameters, rs, proc, length, false, func(c int) bool { return c != 0 })
 	}
@@ -1687,6 +1708,10 @@ func notEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		return opBinaryFixedFixedToFixed[types.Rowid, types.Rowid, bool](parameters, rs, proc, length, func(a, b types.Rowid) bool {
 			return !a.EQ(&b)
 		})
+	case types.T_enum:
+		return opBinaryFixedFixedToFixed[types.Enum, types.Enum, bool](parameters, rs, proc, length, func(a, b types.Enum) bool {
+			return a != b
+		})
 	case types.T_year:
 		return notEqualFixed[types.MoYear](parameters, rs, proc, length)
 	}
@@ -1703,6 +1728,9 @@ func lessThanFn(parameters []*vector.Vector, result vector.FunctionResultWrapper
 		return err
 	}
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a < b }); done {
+		return err
+	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeLt); done {
 		return err
 	}
 	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
@@ -1846,6 +1874,9 @@ func lessEqualFn(parameters []*vector.Vector, result vector.FunctionResultWrappe
 		return err
 	}
 	if done, err := lowPrecisionCompare(parameters, rs, proc, length, false, func(a, b float32) bool { return a <= b }); done {
+		return err
+	}
+	if done, err := runeCompare(parameters, rs, proc, length, false, runeLe); done {
 		return err
 	}
 	if isDatetimeTimestampComparison(*paramType, *parameters[1].GetType()) {
