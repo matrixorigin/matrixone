@@ -17,6 +17,8 @@ package plan
 import (
 	"testing"
 
+	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/objectkey"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -34,6 +36,42 @@ func TestBuildViewColumnsRejectsDirectUse(t *testing.T) {
 	defer stmt.Free()
 	_, err = BuildPlan(ctx, stmt, false, nil)
 	require.ErrorContains(t, err, "private to information_schema metadata views")
+}
+
+func TestResolveSubscriptionViewCandidate(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		alias       string
+		publisherID uint32
+		relationID  uint64
+		kind        string
+		wantMatch   bool
+	}{
+		{"matching View", "subscriber_db", 12, 34, catalog.SystemViewRel, true},
+		{"different alias", "other_alias", 12, 34, catalog.SystemViewRel, false},
+		{"different publisher", "subscriber_db", 56, 34, catalog.SystemViewRel, false},
+		{"different relation", "subscriber_db", 12, 56, catalog.SystemViewRel, false},
+		{"ordinary relation", "subscriber_db", 12, 34, catalog.SystemOrdinaryRel, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := NewMockCompilerContext2(gomock.NewController(t))
+			snapshot := &Snapshot{}
+			obj := &ObjectRef{SchemaName: "publisher_db", ObjName: "v", SubscriptionName: tc.alias, Obj: int64(tc.relationID), PubInfo: &planpb.PubInfo{TenantId: int32(tc.publisherID)}}
+			def := &TableDef{TableType: tc.kind, ViewSql: &planpb.ViewDef{View: "definition"}}
+			ctx.EXPECT().GetSnapshot().Return(snapshot)
+			ctx.EXPECT().Resolve("subscriber_db", "v", snapshot, nil).Return(obj, def, nil)
+			resolved, resolvedDef, err := ResolveSubscriptionViewCandidate(ctx, "subscriber_db", "v", 12, 34)
+			if !tc.wantMatch {
+				require.ErrorIs(t, err, ErrViewSchemaChanged)
+				require.Nil(t, resolved)
+				require.Nil(t, resolvedDef)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, obj, resolved)
+			require.Same(t, def, resolvedDef)
+		})
+	}
 }
 
 func TestBuildDerivedViewColumnsPreservesNamesAndDisablesCache(t *testing.T) {

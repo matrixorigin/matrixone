@@ -17,6 +17,7 @@ package logservice
 import (
 	"context"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -166,6 +167,44 @@ func TestHandleStartReplica(t *testing.T) {
 		assert.True(t, has)
 	}
 	runServiceTest(t, false, false, fn)
+}
+
+func TestHandleStartReplicaRecoversInterruptedExport(t *testing.T) {
+	runServiceTest(t, false, false, func(t *testing.T, s *Service) {
+		const shardID, replicaID = uint64(1), uint64(1)
+		mgr := s.store.snapshotMgr
+		fs := mgr.cfg.FS
+		nid := nodeID{shardID: shardID, replicaID: replicaID}
+		testPrepareSnapshot(t, mgr, nid, 100)
+		testPrepareSnapshot(t, mgr, nid, 200)
+		testPrepareSnapshot(t, mgr, nid, 300)
+		complete := mgr.snapshotPath(nid, 100)
+		tombstone := mgr.snapshotPath(nid, 200) + "-1.removing"
+		require.NoError(t, fs.Rename(mgr.snapshotPath(nid, 200), tombstone))
+		batch := fs.PathJoin(mgr.exportPath(shardID, replicaID), generatingCleanupBatch)
+		require.NoError(t, fs.MkdirAll(batch, defaultExportedDirMode))
+		abandoned := mgr.snapshotPath(nid, 300)
+		require.NoError(t, fs.Rename(abandoned, fs.PathJoin(batch, fs.PathBase(abandoned)+"-1.generating")))
+		require.False(t, mgr.NeedsFailedExportCleanup(shardID, replicaID))
+
+		s.handleCommands([]pb.ScheduleCommand{{
+			UUID: s.ID(),
+			ConfigChange: &pb.ConfigChange{
+				ChangeType:     pb.StartReplica,
+				Replica:        pb.Replica{UUID: s.ID(), ShardID: shardID, ReplicaID: replicaID},
+				InitialMembers: map[uint64]string{replicaID: s.ID()},
+			},
+		}})
+
+		mustHaveReplica(t, s.store, shardID, replicaID)
+		_, err := fs.Stat(batch)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = fs.Stat(tombstone)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		_, err = fs.Stat(complete)
+		require.NoError(t, err)
+		require.Equal(t, uint64(100), mgr.NewestIndex(shardID, replicaID))
+	})
 }
 
 func TestHandleAddNonVotingReplica(t *testing.T) {

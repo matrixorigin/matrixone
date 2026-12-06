@@ -21,6 +21,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,6 +38,10 @@ import (
 // mocked databases have no mo_subs/mo_pubs SQL catalog. Source lookup remains
 // the real frontend adapter. The native fixture separately proves entry routing.
 type viewSchemaPublishedRootFixture struct{ *viewSchemaCompilerContext }
+
+func (c *viewSchemaPublishedRootFixture) BindPublishedView(_ *pb.ObjectRef, _ *pb.TableDef, _ *plan.Snapshot, _ int64, _ *pb.SubscriptionMeta) (*pb.SubscriptionMeta, plan.PublishedViewSource, error) {
+	return &pb.SubscriptionMeta{AccountId: 23, SubName: "sub", DbName: "pub", Tables: "*"}, nil, nil
+}
 
 func (c *viewSchemaPublishedRootFixture) ResolveViewSchemaRoot(database, name string, snapshot *plan.Snapshot) (*pb.ObjectRef, *pb.TableDef, error) {
 	if database != "sub" || c.GetQueryingSubscription() != nil {
@@ -54,6 +60,99 @@ type viewSchemaEntryFixtureProvider func(context.Context) (*plan.ViewSchemaBindi
 
 func (p viewSchemaEntryFixtureProvider) OpenViewSchemaBinding(ctx context.Context) (*plan.ViewSchemaBinding, error) {
 	return p(ctx)
+}
+
+func TestPublishedViewPrivateSource(t *testing.T) {
+	f := newViewSchemaOwnedFixture(t)
+	ctrl := gomock.NewController(t)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	f.session.txnHandler.storage = storage
+	f.session.respr = &NullResp{database: "binding_db"}
+	publisher := &pb.SubscriptionMeta{AccountId: 23, SubName: "sub", DbName: "pub", Tables: "v"}
+	obj := &pb.ObjectRef{SchemaName: "pub", ObjName: "v", SubscriptionName: "sub", PubInfo: &pb.PubInfo{TenantId: 23}}
+	view := func(sql string, deps []plan.ViewDependency) *pb.TableDef {
+		encoded, err := json.Marshal(plan.ViewData{Stmt: "create view v as " + sql, DefaultDatabase: "pub", Dependencies: deps})
+		require.NoError(t, err)
+		return &pb.TableDef{Name: "v", TableType: catalog.SystemViewRel, ViewSql: &pb.ViewDef{View: string(encoded)}}
+	}
+	pubDB := mock_frontend.NewMockDatabase(ctrl)
+	base := mock_frontend.NewMockRelation(ctrl)
+	storage.EXPECT().Database(gomock.Any(), "pub", f.op).DoAndReturn(func(ctx context.Context, _ string, _ TxnOperator) (engine.Database, error) {
+		account, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint32(23), account)
+		return pubDB, nil
+	}).Times(3)
+	pubDB.EXPECT().Relation(gomock.Any(), "base", gomock.Any()).Return(base, nil).Times(3)
+	base.EXPECT().GetTableID(gomock.Any()).Return(uint64(70)).Times(3)
+	base.EXPECT().GetTableDef(gomock.Any()).Return(&pb.TableDef{Name: "base", DbName: "pub", TblId: 70, TableType: catalog.SystemOrdinaryRel})
+	base.EXPECT().GetTableDef(gomock.Any()).Return(&pb.TableDef{Name: "base", DbName: "pub", TblId: 70, TableType: catalog.SystemExternalRel})
+	base.EXPECT().GetTableDef(gomock.Any()).Return(&pb.TableDef{Name: "base", DbName: "pub", TblId: 70, TableType: catalog.SystemIndexRel})
+	def := view("select id from base", nil)
+	sub, resolve, err := f.parent.BindPublishedView(obj, def, nil, 1, publisher)
+	require.NoError(t, err)
+	require.Same(t, publisher, sub)
+	require.Equal(t, "v", sub.Tables)
+	ref, table, physicalAccount, err := resolve("pub", "base", nil)
+	require.NoError(t, err)
+	require.Equal(t, uint32(23), physicalAccount)
+	require.Equal(t, uint64(70), table.TblId)
+	require.Equal(t, int32(23), ref.GetPubInfo().GetTenantId())
+	require.Equal(t, "sub", ref.SubscriptionName)
+	_, _, _, err = resolve("pub", "base", nil)
+	require.Error(t, err, "private physical relation is no longer ordinary")
+	_, _, _, err = resolve("pub", "other", nil)
+	require.Error(t, err, "non-dependency is not opened")
+	_, _, _, err = resolve("elsewhere", "base", nil)
+	require.Error(t, err, "same relation name does not authorize another database")
+	require.Nil(t, f.parent.GetQueryingSubscription())
+	_, _, err = f.parent.BindPublishedView(obj, view("select id from pub.base", nil), nil, 1, publisher)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%v", err)
+	_, _, err = f.parent.BindPublishedView(obj, view("select id from elsewhere.base", nil), nil, 1, publisher)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%v", err)
+	_, _, err = f.parent.BindPublishedView(obj, view("select id from base", []plan.ViewDependency{{AccountID: 99, DatabaseName: "pub", RelationName: "base"}}), nil, 1, publisher)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "%v", err)
+	badSub := &pb.SubscriptionMeta{AccountId: 24, SubName: "sub", DbName: "pub", Tables: "v"}
+	_, _, err = f.parent.BindPublishedView(obj, def, nil, 1, badSub)
+	require.Error(t, err)
+	publisher.Tables = "base,v"
+	_, resolve, err = f.parent.BindPublishedView(obj, def, nil, 1, publisher)
+	require.NoError(t, err)
+	_, _, _, err = resolve("pub", "base", nil)
+	require.Error(t, err, "explicitly listed objects still need index admission")
+	publisher.Tables = "*"
+	_, resolve, err = f.parent.BindPublishedView(obj, def, nil, 1, publisher)
+	require.NoError(t, err)
+	require.Nil(t, resolve, "database-level publications retain their existing resolution")
+}
+
+func TestPublishedViewRelationReadSnapshot(t *testing.T) {
+	f := newViewSchemaOwnedFixture(t)
+	current := timestamp.Timestamp{PhysicalTime: 100}
+	prior := timestamp.Timestamp{PhysicalTime: 90}
+	f.op.SetSnapshotTS(current)
+	other := &pb.SnapshotTenant{TenantID: 19}
+	for _, tc := range []struct {
+		name       string
+		snapshot   *pb.Snapshot
+		wantTS     timestamp.Timestamp
+		wantTenant uint32
+	}{
+		{"current", nil, current, 7},
+		{"same time", &pb.Snapshot{TS: &current, Tenant: other}, current, 7},
+		{"historical caller", &pb.Snapshot{TS: &prior}, prior, 7},
+		{"historical target", &pb.Snapshot{TS: &prior, Tenant: other}, prior, 19},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, txn, historical := relationReadSnapshot(f.ctx, f.op, tc.snapshot)
+			require.Equal(t, tc.wantTS, txn.Txn().SnapshotTS)
+			require.Equal(t, tc.wantTS.Less(current), historical)
+			account, err := defines.GetAccountId(ctx)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantTenant, account)
+			require.Equal(t, current, f.op.Txn().SnapshotTS)
+		})
+	}
 }
 
 func TestViewSchemaSubscriptionCrossDatabaseDescribe(t *testing.T) {

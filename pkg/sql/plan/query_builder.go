@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -13457,6 +13458,7 @@ func (builder *QueryBuilder) bindView(
 	// outer query's row-rewrite policy so base-table access rules still apply
 	// when the table is reached through an ordinary view.
 	viewCtx.remapOption = ctx.remapOption
+	viewCtx.publishedViewInPublisherCatalog = ctx.publishedViewInPublisherCatalog
 	viewCtx.restoreViewMySQLSpecialTypes = true
 	viewCtx.snapshot = snapshot
 
@@ -13569,10 +13571,16 @@ func (builder *QueryBuilder) bindView(
 
 	defaultDatabase := viewData.DefaultDatabase
 	if obj.PubInfo != nil {
-		subscription := builder.compCtx.GetQueryingSubscription()
-		subscription, defaultDatabase, err = viewSchemaSubscriptionContext(builder.GetContext(), obj, subscription, defaultDatabase)
+		var subscription *SubscriptionMeta
+		subscription, viewCtx.publishedViewSource, err = BindPublishedView(builder.compCtx, obj, tableDef, snapshot, viewLowerCaseTableNames, ctx.publishedViewSubscription)
 		if err != nil {
 			return 0, err
+		}
+		viewCtx.publishedViewSubscription = subscription
+		if viewCtx.publishedViewSource != nil {
+			if defaultDatabase == "" {
+				defaultDatabase = subscription.DbName
+			}
 		}
 		previousSubscription := builder.compCtx.GetQueryingSubscription()
 		builder.compCtx.SetQueryingSubscription(subscription)
@@ -14179,6 +14187,33 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			lower := builder.compCtx.GetLowerCaseTableNames()
 			key := rewriteTableKey(schema, table, lower)
 			if chain := ctx.remapOption.Rewrites[key]; len(chain) > 0 {
+				source, sub := ctx.publishedViewSource, ctx.publishedViewSubscription
+				if source != nil && (sub == nil || schema != sub.DbName || !pubsub.InSubMetaTables(sub, table)) {
+					// Only a source admitted and opened in the subscriber's
+					// own catalog can use an ordinary subscriber rewrite here.
+					ref, def, _, resolveErr := source(schema, table, ctx.snapshot)
+					if resolveErr != nil {
+						return 0, "", resolveErr
+					}
+					if ref == nil || def == nil || ref.SubscriptionName != "" {
+						return 0, "", moerr.NewNotSupported(builder.GetContext(), "table rewrite inside a table-level published view")
+					}
+					previousSubscription := builder.compCtx.GetQueryingSubscription()
+					previousDatabase := ctx.defaultDatabase
+					builder.compCtx.SetQueryingSubscription(nil)
+					ctx.defaultDatabase = builder.compCtx.DefaultDatabase()
+					defer func() {
+						ctx.defaultDatabase = previousDatabase
+						builder.compCtx.SetQueryingSubscription(previousSubscription)
+					}()
+				}
+				if sub != nil {
+					// Rewrite SQL is not part of the persisted definition. Keep
+					// ordinary subscription routing and ViewPath, but require
+					// each referenced View to enter through its own subscription.
+					ctx.publishedViewSource, ctx.publishedViewSubscription = nil, nil
+					defer func() { ctx.publishedViewSource, ctx.publishedViewSubscription = source, sub }()
+				}
 				builder.qry.HasTableRewrite = true
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
@@ -14267,7 +14302,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// database probe; resolving a publisher spelling in the subscriber's
 		// catalog would incorrectly require a same-named local database.
 		catalogDatabase := schema
-		if len(ctx.viewPath) > 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
+		if len(ctx.viewPath) > 0 && !ctx.publishedViewInPublisherCatalog && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
 			view := ctx.viewPath[len(ctx.viewPath)-1]
 			if view.SubscriptionName != "" {
 				if sub := builder.compCtx.GetQueryingSubscription(); sub != nil &&
@@ -14277,9 +14312,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				}
 			}
 		}
-		catalogDatabase, err = databaseIsValid(catalogDatabase, builder.compCtx, snapshot)
-		if err != nil {
-			return 0, "", err
+		if ctx.publishedViewSource == nil {
+			catalogDatabase, err = databaseIsValid(catalogDatabase, builder.compCtx, snapshot)
+			if err != nil {
+				return 0, "", err
+			}
 		}
 
 		if schema == "" {
@@ -14291,15 +14328,28 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			sqlDatabase = catalogDatabase
 		}
 
-		// Preserve the existing probe; full resolution below owns error handling.
-		_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		// A persisted table-level View resolves through its admitted source,
+		// not through a same-named subscriber database.
+		if ctx.publishedViewSource == nil {
+			_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
 		parent := showIndexGeneratedSource(builder.GetContext(), tbl)
 		var obj *ObjectRef
 		var tableDef *TableDef
 		var borrow *BorrowedTable
-		if parent != nil {
+		if ctx.publishedViewSource != nil {
+			if tbl.AtTsExpr != nil {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "time travel in a table-level published View")
+			}
+			// The source admits external tables only as explicit members.
+			// Let the normal Iceberg binder validate and apply FOR ICEBERG.
+			obj, tableDef, _, err = ctx.publishedViewSource(schema, table, snapshot)
+			if err == nil && tbl.IcebergRef != nil && tableDef != nil && tableDef.TableType != catalog.SystemExternalRel {
+				return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
+			}
+		} else if parent != nil {
 			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
 		} else if resolver := builder.borrowingCompiler(); resolver != nil {
 			var resolved TableResolution
@@ -14588,6 +14638,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				}
 			}
 
+			if ctx.publishedViewSource != nil && obj.SubscriptionName == "" {
+				// This system View was opened for the subscriber. Its ordinary
+				// body binder must not inherit the publisher's catalog routing.
+				previousSubscription := builder.compCtx.GetQueryingSubscription()
+				builder.compCtx.SetQueryingSubscription(nil)
+				defer builder.compCtx.SetQueryingSubscription(previousSubscription)
+			}
 			if strings.EqualFold(schema, INFORMATION_SCHEMA) &&
 				strings.EqualFold(table, informationSchemaStatistics) {
 				nodeID, err = builder.bindSubscriptionStatisticsView(
@@ -14732,14 +14789,20 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err != nil {
 				return 0, "", err
 			}
+			// Scoped sources without a subscription alias were opened in the
+			// subscriber catalog. Account and publication filters must not mix
+			// predicates from different catalogs.
+			subscriberSystemSource := ctx.publishedViewSource != nil && midNode.ObjRef.SubscriptionName == ""
 			if sub := builder.compCtx.GetQueryingSubscription(); sub != nil {
-				currentAccountID = uint32(sub.AccountId)
-				builder.qry.Nodes[nodeID].NotCacheable = true
-				if dbName == catalog.MO_CATALOG && midNode.ObjRef != nil {
-					objRef := *midNode.ObjRef
-					midNode.ObjRef = &objRef
-					midNode.ObjRef.PubInfo = &plan.PubInfo{TenantId: sub.AccountId}
-					midNode.ObjRef.SubscriptionName = sub.SubName
+				midNode.NotCacheable = true
+				if !subscriberSystemSource {
+					currentAccountID = uint32(sub.AccountId)
+					if dbName == catalog.MO_CATALOG {
+						objRef := *midNode.ObjRef
+						midNode.ObjRef = &objRef
+						midNode.ObjRef.PubInfo = &plan.PubInfo{TenantId: sub.AccountId}
+						midNode.ObjRef.SubscriptionName = sub.SubName
+					}
 				}
 			}
 			accountFilter := util.BuildTableScanAccountFilter(
@@ -14758,15 +14821,17 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						}
 					}
 				}
-				subFilter, filterErr := builder.currentSubscriptionMoTablesFilter()
-				if filterErr != nil {
-					return 0, "", filterErr
-				}
-				if subFilter != nil {
-					if accountFilter == nil {
-						accountFilter = subFilter
-					} else {
-						accountFilter = tree.NewAndExpr(accountFilter, subFilter)
+				if !subscriberSystemSource {
+					subFilter, filterErr := builder.currentSubscriptionMoTablesFilter()
+					if filterErr != nil {
+						return 0, "", filterErr
+					}
+					if subFilter != nil {
+						if accountFilter == nil {
+							accountFilter = subFilter
+						} else {
+							accountFilter = tree.NewAndExpr(accountFilter, subFilter)
+						}
 					}
 				}
 			}
@@ -16135,6 +16200,11 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	if node.NodeType == plan.Node_TABLE_SCAN {
+		if nodeCtx != nil && nodeCtx.publishedViewSubscription != nil && node.ObjRef.GetPubInfo() != nil &&
+			node.ObjRef.SchemaName == nodeCtx.publishedViewSubscription.DbName &&
+			!pubsub.InSubMetaTables(nodeCtx.publishedViewSubscription, node.ObjRef.ObjName) {
+			return nil, moerr.NewNotSupported(builder.GetContext(), "locking a private published View dependency")
+		}
 		tableDef := node.GetTableDef()
 		if tableDef != nil && tableDef.Pkey != nil {
 			pkPos, pkTyp := getPkPos(tableDef, false)
