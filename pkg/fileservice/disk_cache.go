@@ -2336,9 +2336,15 @@ type openFilePool struct {
 }
 
 // setShared sets whether another disk cache of the process uses the directory, and, when
-// it does, drops the files kept and the paths noted missing.
+// it does, drops the files kept and the paths noted missing. A change counts as a change
+// of every path, so no file opened before it is kept, nor its path noted missing.
 func (o *openFilePool) setShared(shared bool) {
 	o.mu.Lock()
+	if o.shared != shared {
+		for i := range o.changes {
+			o.changes[i]++
+		}
+	}
 	o.shared = shared
 	var files []*os.File
 	if shared {

@@ -4136,6 +4136,79 @@ func TestSharedDiskCacheDirectory(t *testing.T) {
 	})
 }
 
+// openGateContext stops openFilePool.open after its os.Open, before it keeps the file or
+// notes the path missing, at its second event-logger lookup.
+type openGateContext struct {
+	context.Context
+	lookups atomic.Int32
+	opened  chan struct{}
+	resume  chan struct{}
+}
+
+func (c *openGateContext) Value(key any) any {
+	if key == EventLoggerKey && c.lookups.Add(1) == 2 {
+		close(c.opened)
+		<-c.resume
+	}
+	return c.Context.Value(key)
+}
+
+// An open of a disk cache's file that spans a whole period of another disk cache of the
+// process using the directory keeps no file and notes no path missing: the other one may
+// have changed the file meanwhile. Control: the other one still uses the directory.
+func TestOpenSpanningSharedDirectoryPeriod(t *testing.T) {
+	ctx := context.Background()
+	newCache := func(t *testing.T, dir string) *DiskCache {
+		d, err := newDiskCache(ctx, dir, fscache.ConstCapacity(16<<20), nil, false, nil, "", "", diskCacheOptions{openFilesMax: 8})
+		require.NoError(t, err)
+		t.Cleanup(func() { d.Close(ctx) })
+		return d
+	}
+	put := func(t *testing.T, d *DiskCache, data string) {
+		require.NoError(t, d.Update(ctx, &IOVector{FilePath: "object",
+			Entries: []IOEntry{{Size: int64(len(data)), Data: []byte(data)}}}, false))
+		d.pub.flush(ctx)
+	}
+	for _, found := range []bool{true, false} {
+		for _, peerLeaves := range []bool{false, true} {
+			t.Run(fmt.Sprintf("file_found_%v/peer_leaves_%v", found, peerLeaves), func(t *testing.T) {
+				dir := t.TempDir()
+				a := newCache(t, dir)
+				put(t, a, "old")
+				if !found {
+					remover := newCache(t, dir)
+					require.NoError(t, remover.DeletePaths(ctx, []string{"object"}))
+					remover.pub.flush(ctx)
+					remover.Close(ctx)
+				}
+				path := a.pathForIOEntry("object", IOEntry{Size: 3})
+				gate := &openGateContext{Context: ctx, opened: make(chan struct{}), resume: make(chan struct{})}
+				resume := sync.OnceFunc(func() { close(gate.resume) })
+				t.Cleanup(resume)
+				done := make(chan openedDiskCacheFile, 1)
+				go func() { f, _ := a.files.open(gate, path); done <- f }()
+				waitClosed(t, gate.opened, "open after os.Open")
+				peer := newCache(t, dir)
+				if found {
+					require.NoError(t, peer.DeletePaths(ctx, []string{"object"}))
+					peer.pub.flush(ctx)
+				}
+				put(t, peer, "new")
+				if peerLeaves {
+					peer.Close(ctx)
+				}
+				resume()
+				if f := <-done; f.file != nil {
+					a.files.close(f)
+				}
+				got, ok := readTestEntry(t, ctx, a, "object", 3)
+				require.True(t, ok, "a read after the open finds the file the peer wrote")
+				require.Equal(t, "new", string(got))
+			})
+		}
+	}
+}
+
 func TestDeleteByPeerKeepsItsFillsOutOfSharedIndexCache(t *testing.T) {
 	ctx := context.Background()
 	newService := func(t *testing.T, indexPath, bucket string) *S3FS {

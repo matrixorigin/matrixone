@@ -430,7 +430,7 @@ on its own streams: it has at most one.
   object's entry is fenced as above, and their `Open` and `HoldCached` miss the entry of an
   object being deleted.
   The index-file cache of a directory is shared by the file services configured with it.
-  A delete by any of them makes every lookup of the object's entry miss, through any of
+  An `S3FS` delete by any of them makes every lookup of the object's entry miss, through any of
   them or the direct APIs and under any spelling of the entry's name, until the delete
   completes; the cache stays open until then. See "Shared cache directories" for what
   the services sharing it do not share.
@@ -609,37 +609,52 @@ on its own streams: it has at most one.
   delete here completes, another process's remote cache may still return the earlier
   bytes, which this process may cache again. Main has the same limit.
 - **Shared cache directories** (recorded 2026-12-06). A cache directory belongs to one
-  process: processes never share one. In one process, the file services with the same
-  disk path share the disk cache's directory and the index-file directory (the disk path
-  plus `-index-file` unless set), as the TN and CNs that one `mo-service` launches in the
-  local launch configurations do. Cache files and index-file entries are named by the
-  object's path only (a range file adds its offset and size), not by bucket, key prefix or
-  service, so a name always holds the same bytes of the same object; the services sharing
-  a directory must address the same objects, as the services of one cluster do. Main has
-  the same limits.
+  process: processes never share one. In one process, each cache is shared by its own
+  directory, named by its cleaned absolute path; a second spelling of a directory through a
+  symbolic link counts as another directory, so it is not configured. The disk caches of
+  the `S3FS` services with the same disk path share that directory; the index-file caches
+  with the same index-file directory (the disk path plus `-index-file` unless set; `mo-service`
+  gives one only to a CN's `SHARED` file service) are one cache; a set index-file path makes the two
+  groups differ. `LocalFS` (`DISK`, `DISK-V2`) has no disk cache. In the local launch
+  configurations, the CN, TN and log service of `etc/launch-minio-local` and
+  `etc/launch-hdfs` share a disk cache's directory, and the CNs of a configuration with
+  more than one CN share an index-file cache. The directories of one process do not
+  overlap: a disk path is neither another service's index-file directory nor inside it,
+  whose files its loader would remove as unknown. Disk range files and index-file object
+  entries are named by the object's path only (a range file adds its offset and size), not
+  by bucket, key prefix or service; the other index-file entries, such as vector-index
+  models, are named by their own keys. The services sharing a directory address the same
+  objects, as the services of one cluster do. Main has the same limits.
   - The index-file cache of a directory is one shared cache. Beyond its misses during a
     delete, each service's own memory cache, disk cache, fills and read counts see only its
-    own deletes, as for "Deletes by another process are not seen". A delete trips the
-    shared cache's fence of the object's entry, so another service's fill begun before the
-    delete publishes nothing into the shared cache; that service's reads that take its
-    bytes, including reads begun after the delete that join it, return the earlier bytes to
-    their callers only. A `LocalFS` delete does not touch the shared cache: `LocalFS`
-    neither writes nor reads object entries. A cache whose last service closed it with a
-    canceled context, before its removals finished, and that the process opens again, is
-    restarted: "Deletes are not tracked across a restart" applies.
+    own deletes, as for "Deletes by another process are not seen". An `S3FS` delete of an
+    object makes every lookup of its entry miss, through any service and under any
+    spelling, until it completes, keeps the shared cache open meanwhile, and trips the
+    shared cache's fence of the entry, so another service's fill begun before the delete
+    publishes nothing into the shared cache; that service's reads that take its bytes,
+    including reads begun after the delete that join it, return the earlier bytes to their
+    callers only. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
+    writes nor reads object entries.
   - The disk cache's directory is shared on disk only: each service has its own disk cache
     over it, with its own index, capacity, eviction, publications and fences. While more
     than one disk cache of the process uses a directory, none of them keeps cache files
-    open across reads, so each read opens the file the path names now, as on main; a disk
-    cache alone in its directory keeps up to `disk-open-files-max` open. A delete
-    removes the files its own disk cache indexes; a file only another service indexes
-    stays, and that service serves it, earlier bytes included after the path is written
-    again, until it evicts it or a service caches that name again, which replaces the file,
-    as for "Deletes by another process are not seen". A file
-    another service evicted or deleted is a miss, read and cached again. The files of the
-    directory may take up to the sum of the services' capacities. A disk cache that starts
-    removes the empty directories it walks, so a cache file another service creates in one
-    at that moment may fail to be written, with a warning; its read is not affected.
+    open across reads, and a file opened across a change in that number is neither kept nor
+    noted missing, so each read opens the file the path names now, as on main; a disk cache
+    alone in its directory keeps up to `disk-open-files-max` open. A delete removes the
+    files its own disk cache indexes; a file only another service indexes stays, and that
+    service serves it, earlier bytes included after the path is written again, until it
+    evicts it or a service caches that name again, which replaces the file, as for "Deletes
+    by another process are not seen". A file another service evicted or deleted is a miss,
+    read and cached again. Each disk cache keeps the files it indexes within its capacity;
+    the directory holds about the sum of the capacities, and more while evictions, deletes
+    or writes are pending. A disk cache that starts removes the empty directories it walks,
+    so a cache file another service creates in one at that moment may fail to be written,
+    with a warning; its read is not affected.
+  - A cache closed with a canceled context leaves its directory work running after `Close`
+    returns. Until that work ends, a disk cache still using the directory may keep files
+    open as if alone while the work removes or replaces them, and an index-file cache the
+    process opens again on the directory may lose entries the work removes. Both count as
+    a restart: "Deletes are not tracked across a restart" applies.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
