@@ -16,7 +16,6 @@ package parsers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -27,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/postgresql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 var (
@@ -773,6 +773,55 @@ func TestAddRewriteHints_ShowMetadata(t *testing.T) {
 			}
 			require.NotNil(t, option)
 			chain := option.Rewrites["db1.t1"]
+			require.Len(t, chain, 1)
+			require.IsType(t, &tree.Select{}, chain[0].Stmt)
+		})
+	}
+}
+
+func TestAddRewriteHints_AttachesToExplainedQuery(t *testing.T) {
+	tests := []struct {
+		sql    string
+		source func(tree.Statement) *tree.Select
+	}{
+		{
+			sql: "explain select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainStmt).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "explain analyze select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainAnalyze).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "explain phyplan select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				return stmt.(*tree.ExplainPhyPlan).Statement.(*tree.Select)
+			},
+		},
+		{
+			sql: "prepare p from explain analyze insert into db1.dst select 1",
+			source: func(stmt tree.Statement) *tree.Select {
+				explain := stmt.(*tree.PrepareStmt).Stmt.(*tree.ExplainAnalyze)
+				return explain.Statement.(*tree.Insert).Rows
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.sql, func(t *testing.T) {
+			stmts, err := parseAndApply(t, `/*+ {"rewrites": {"db1.t1": "select 7"}} */ `+test.sql)
+			for _, stmt := range stmts {
+				t.Cleanup(stmt.Free)
+			}
+			require.NoError(t, err)
+			require.Len(t, stmts, 1)
+			source := test.source(stmts[0])
+			require.NotNil(t, source)
+			require.NotNil(t, source.RewriteOption)
+			chain := source.RewriteOption.Rewrites["db1.t1"]
 			require.Len(t, chain, 1)
 			require.IsType(t, &tree.Select{}, chain[0].Stmt)
 		})

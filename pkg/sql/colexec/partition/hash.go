@@ -21,9 +21,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
+	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
@@ -99,7 +100,7 @@ func (partition *Partition) prepareHash(proc *process.Process) (err error) {
 	}
 	return ctr.hash.BuildHashTable(
 		proc.Ctx, proc.Mp(), false, ctr.isStrHash, ctr.keyNullable,
-		1024, nil, nil,
+		1024, false, nil, nil,
 	)
 }
 
@@ -243,52 +244,39 @@ func (ctr *hashContainer) finalize(proc *process.Process, analyzer process.Analy
 	if groupCount == 0 || len(ctr.groupIDs) != ctr.retained.RowCount() {
 		return moerr.NewInternalErrorNoCtx("invalid hash window partition cardinality")
 	}
-	positions, err := mpool.MakeSlice[int64](groupCount, proc.Mp(), true)
-	if err != nil {
+	// Group ids are 1-based, so the counting sort splits into groupCount+1
+	// buckets. It rejects an id above groupCount, and bucket 0 must stay
+	// empty: together that validates every group id in the same pass.
+	if err := checkCanceled(proc, 0); err != nil {
 		return err
 	}
-	defer mpool.FreeSlice(proc.Mp(), positions)
-	positionsMemory := int64(cap(positions)) * int64(unsafe.Sizeof(int64(0)))
-	ctr.scratchMemory += positionsMemory
-	defer func() { ctr.scratchMemory -= positionsMemory }()
-	for i, groupID := range ctr.groupIDs {
-		if err := checkCanceled(proc, i); err != nil {
-			return err
-		}
-		if groupID == 0 || groupID > uint64(groupCount) {
-			return moerr.NewInternalErrorNoCtx("invalid hash window partition group")
-		}
-		positions[groupID-1]++
+	var rows remaplist.List
+	if err := rows.Init(proc.Mp(), len(ctr.groupIDs)); err != nil {
+		return err
 	}
+	defer rows.Free()
+	rowsMemory := int64(len(ctr.groupIDs)+groupCount+2) * int64(unsafe.Sizeof(int64(0)))
+	ctr.scratchMemory += rowsMemory
+	defer func() { ctr.scratchMemory -= rowsMemory }()
+	ctr.accountMemory(analyzer)
+	if err := rows.BuildBuckets(ctr.groupIDs, groupCount+1); err != nil {
+		return err
+	}
+	if len(rows.Bucket(0)) != 0 {
+		return moerr.NewInternalErrorNoCtx("invalid hash window partition group")
+	}
+	var err error
 	ctr.groupBoundaries, err = mpool.MakeSlice[int64](groupCount, proc.Mp(), true)
 	if err != nil {
 		return err
 	}
 	ctr.accountMemory(analyzer)
 	total := int64(0)
-	for i, count := range positions {
-		positions[i] = total
-		total += count
-		ctr.groupBoundaries[i] = total
+	for group := range ctr.groupBoundaries {
+		total += int64(len(rows.Bucket(group + 1)))
+		ctr.groupBoundaries[group] = total
 	}
-	selections, err := mpool.MakeSlice[int64](len(ctr.groupIDs), proc.Mp(), true)
-	if err != nil {
-		return err
-	}
-	defer mpool.FreeSlice(proc.Mp(), selections)
-	selectionsMemory := int64(cap(selections)) * int64(unsafe.Sizeof(int64(0)))
-	ctr.scratchMemory += selectionsMemory
-	defer func() { ctr.scratchMemory -= selectionsMemory }()
-	ctr.accountMemory(analyzer)
-	for row, groupID := range ctr.groupIDs {
-		if err := checkCanceled(proc, row); err != nil {
-			return err
-		}
-		group := int(groupID - 1)
-		selections[int(positions[group])] = int64(row)
-		positions[group]++
-	}
-	if err := ctr.shuffleRetained(proc, analyzer, selections); err != nil {
+	if err := ctr.shuffleRetained(proc, analyzer, rows.Rows()); err != nil {
 		return err
 	}
 	ctr.freeGroupIDs(proc.Mp())
@@ -305,23 +293,11 @@ func (ctr *hashContainer) finalizeSortFallback(proc *process.Process, analyzer p
 		}
 		ctr.partitionEval.Vec[i] = vec
 	}
-	compares := make([]compare.Compare, len(specs))
-	for i, spec := range specs {
-		desc := spec.Flag&plan.OrderBySpec_DESC != 0
-		nullsLast := desc
-		if spec.Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if spec.Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		}
-		typ := types.MustTypeFromPlan(spec.Expr.Typ)
-		compares[i] = compare.New(typ, desc, nullsLast)
-		if compares[i] == nil {
-			return moerr.NewInternalErrorNoCtx("unsupported sort fallback partition key")
-		}
-		compares[i].Set(0, ctr.partitionEval.Vec[i])
-		compares[i].Set(1, ctr.partitionEval.Vec[i])
+	compares, err := colexec.NewSQLIdentityCompares(specs)
+	if err != nil {
+		return err
 	}
+	keys := vector.AppendSQLColumns(nil, ctr.partitionEval.Vec...)
 	selections, err := mpool.MakeSlice[int64](ctr.retained.RowCount(), proc.Mp(), true)
 	if err != nil {
 		return err
@@ -334,7 +310,7 @@ func (ctr *hashContainer) finalizeSortFallback(proc *process.Process, analyzer p
 	for i := range selections {
 		selections[i] = int64(i)
 	}
-	if err := stableSortPartitionSelections(proc, analyzer, selections, compares); err != nil {
+	if err := stableSortPartitionSelections(proc, analyzer, selections, compares, keys); err != nil {
 		return err
 	}
 	groupCount := 1
@@ -342,14 +318,7 @@ func (ctr *hashContainer) finalizeSortFallback(proc *process.Process, analyzer p
 		if err := checkCanceled(proc, i); err != nil {
 			return err
 		}
-		same := true
-		for _, cmp := range compares {
-			if cmp.Compare(0, 1, selections[i-1], selections[i]) != 0 {
-				same = false
-				break
-			}
-		}
-		if !same {
+		if compares.Compare(keys, selections[i-1], keys, selections[i]) != 0 {
 			groupCount++
 		}
 	}
@@ -363,12 +332,9 @@ func (ctr *hashContainer) finalizeSortFallback(proc *process.Process, analyzer p
 		if err := checkCanceled(proc, i); err != nil {
 			return err
 		}
-		for _, cmp := range compares {
-			if cmp.Compare(0, 1, selections[i-1], selections[i]) != 0 {
-				ctr.groupBoundaries[boundary] = int64(i)
-				boundary++
-				break
-			}
+		if compares.Compare(keys, selections[i-1], keys, selections[i]) != 0 {
+			ctr.groupBoundaries[boundary] = int64(i)
+			boundary++
 		}
 	}
 	ctr.groupBoundaries[boundary] = int64(len(selections))
@@ -413,7 +379,7 @@ func (ctr *hashContainer) shuffleRetained(proc *process.Process, analyzer proces
 // while polling cancellation between bounded merge runs. A global fallback sort
 // can be large precisely when estimates were wrong, so cancellation must not
 // wait for the entire O(N log N) comparison phase to finish.
-func stableSortPartitionSelections(proc *process.Process, analyzer process.Analyzer, selections []int64, compares []compare.Compare) error {
+func stableSortPartitionSelections(proc *process.Process, analyzer process.Analyzer, selections []int64, compares vector.SQLCompares, keys []vector.SQLColumn) error {
 	if err, canceled := vm.CancelCheck(proc); canceled {
 		return err
 	}
@@ -450,7 +416,7 @@ func stableSortPartitionSelections(proc *process.Process, analyzer process.Analy
 				if err := checkCanceled(proc, out); err != nil {
 					return err
 				}
-				if partitionSelectionLess(compares, src[j], src[i]) {
+				if compares.Compare(keys, src[j], keys, src[i]) < 0 {
 					dst[out] = src[j]
 					j++
 				} else {
@@ -500,16 +466,6 @@ func copyPartitionSelections(proc *process.Process, dst, src []int64, iteration 
 		copied = next
 	}
 	return copied, nil
-}
-
-func partitionSelectionLess(compares []compare.Compare, left, right int64) bool {
-	for _, cmp := range compares {
-		result := cmp.Compare(0, 1, left, right)
-		if result != 0 {
-			return result < 0
-		}
-	}
-	return false
 }
 
 func (ctr *hashContainer) accountMemory(analyzer process.Analyzer) {

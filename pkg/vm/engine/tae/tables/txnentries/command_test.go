@@ -21,7 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
 )
@@ -29,12 +29,12 @@ import (
 func TestMergeBlocksCmd(t *testing.T) {
 	droppedSid := objectio.NewSegmentid()
 	createdSid := objectio.NewSegmentid()
-	id1 := common.ID{TableID: 1}
+	id1 := model.ID{TableID: 1}
 	id1.SetSegmentID(droppedSid)
-	id2 := common.ID{TableID: 1}
+	id2 := model.ID{TableID: 1}
 	id2.SetSegmentID(createdSid)
-	droppedObjs := []*common.ID{&id1, &id1}
-	createdObjs := []*common.ID{&id2}
+	droppedObjs := []*model.ID{&id1, &id1}
+	createdObjs := []*model.ID{&id2}
 	cmd := newMergeBlocksCmd(
 		0,
 		droppedObjs,
@@ -86,12 +86,12 @@ func TestMergeObjectsCmd_MarshalBinary_LargeBuffer(t *testing.T) {
 
 	droppedSid := objectio.NewSegmentid()
 	createdSid := objectio.NewSegmentid()
-	id1 := common.ID{TableID: 1}
+	id1 := model.ID{TableID: 1}
 	id1.SetSegmentID(droppedSid)
-	id2 := common.ID{TableID: 1}
+	id2 := model.ID{TableID: 1}
 	id2.SetSegmentID(createdSid)
-	droppedObjs := []*common.ID{&id1}
-	createdObjs := []*common.ID{&id2}
+	droppedObjs := []*model.ID{&id1}
+	createdObjs := []*model.ID{&id2}
 	cmd := newMergeBlocksCmd(0, droppedObjs, createdObjs, nil, 0)
 
 	// Get buffer and grow it beyond MaxPooledBufSize

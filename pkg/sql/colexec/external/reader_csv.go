@@ -17,7 +17,6 @@ package external
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -48,6 +48,7 @@ type CsvReader struct {
 	plh        *ParseLineHandler
 	reader     io.ReadCloser
 	pending    jsonLinePending
+	parallel   *localCSVParallel
 	ignoreLine int
 	ignoreTag  int
 }
@@ -90,16 +91,17 @@ func (r *CsvReader) Open(param *ExternalParam, proc *process.Process) (fileEmpty
 		return true, nil
 	}
 
-	cfg := CSVConfigForLoad(param.Extern)
-	cfg.AllowUnterminatedEnclosureAtEOF = param.Extern.ExternType == int32(pbplan.ExternType_LOAD) &&
-		!param.Extern.Parallel && param.Extern.Format == tree.CSV
-	csvParser, err := csvparser.NewCSVParser(cfg, bufio.NewReader(r.reader), csvparser.ReadBlockSize, false)
+	csvParser, err := newCSVLoadParser(param.Extern, r.reader)
 	if err != nil {
 		r.reader.Close()
 		r.reader = nil
 		return false, err
 	}
 	r.plh = &ParseLineHandler{csvReader: csvParser}
+	if workers := localCSVWorkers(param, proc); workers >= 2 && csvParser.SupportsBoundaryScan() {
+		r.parallel = &localCSVParallel{workers: workers, param: param, source: r.reader,
+			ingress: proc.GetLoadLocalReader()}
+	}
 	return false, nil
 }
 
@@ -110,10 +112,25 @@ func (r *CsvReader) ReadBatch(
 	_, span := trace.Start(ctx, "CsvReader.ReadBatch")
 	defer span.End()
 
+	if r.parallel != nil {
+		finished, admitted, err := r.parallel.readBatch(ctx, buf, proc)
+		if admitted || err != nil {
+			return finished, err
+		}
+		// Reservation failed before reading any source bytes.
+		r.parallel = nil
+	}
 	return r.makeBatchRows(proc, buf)
 }
 
 func (r *CsvReader) Close() error {
+	if r.parallel != nil {
+		err := r.parallel.close()
+		r.parallel = nil
+		r.reader = nil
+		r.plh = nil
+		return err
+	}
 	r.pending = jsonLinePending{}
 	r.plh = nil
 	if r.reader != nil {
@@ -600,4 +617,11 @@ func isExternalErrorAttr(attr plan.ExternAttr, cols []*plan.ColDef) bool {
 		colId = cols[idx].ColId
 	}
 	return catalog.IsExternalErrorCol(attr.ColName, colId)
+}
+
+func newCSVLoadParser(extern *tree.ExternParam, reader io.Reader) (*csvparser.CSVParser, error) {
+	cfg := CSVConfigForLoad(extern)
+	cfg.AllowUnterminatedEnclosureAtEOF = extern.ExternType == int32(pbplan.ExternType_LOAD) &&
+		!extern.Parallel && extern.Format == tree.CSV
+	return csvparser.NewCSVParser(cfg, bufio.NewReader(reader), csvparser.ReadBlockSize, false)
 }

@@ -30,6 +30,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIndexTableIDRejectsStalePartition(t *testing.T) {
+	parent := &plan.TableDef{Name: "t", Indexes: []*plan.IndexDef{{IndexName: "ix", Parts: []string{"a"}}}}
+	child := &plan.TableDef{Name: "p1"}
+	// A partition created from the original CREATE can have no index at this
+	// slot, or an obsolete index with the same name on a different column.
+	_, err := IndexTableID(t.Context(), parent, child, nil, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes = []*plan.IndexDef{{IndexName: "ix", Parts: []string{"b"}}}
+	_, err = IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes[0].Parts = []string{"a"}
+	parent.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:5"}`
+	child.Indexes[0].IndexAlgoParams = `{"prefix_lengths":"a:2"}`
+	_, err = IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.ErrorContains(t, err, "p1")
+	child.Indexes[0].IndexAlgoParams = parent.Indexes[0].IndexAlgoParams
+	id, err := IndexTableID(t.Context(), parent, child, []uint64{71}, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint64(71), id)
+}
+
 type memStorage struct {
 	sync.RWMutex
 	id          uint64
@@ -228,9 +249,8 @@ func (s *memStorage) Rename(
 
 func (s *memStorage) Redefine(
 	ctx context.Context,
-	def *plan.TableDef,
+	tableID uint64,
 	options *tree.PartitionOption,
-	metadata partition.PartitionMetadata,
 	txnOp client.TxnOperator,
 ) error {
 	return nil
@@ -254,32 +274,4 @@ func TestGetPartitionTableCreateSQL(t *testing.T) {
 		},
 	)
 	require.Equal(t, "create table `test_p1` (`a` int)", str)
-}
-
-func TestRowIDPartitionMetadataShiftsEveryColumn(t *testing.T) {
-	col := func(pos int32) *plan.Expr { return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}} }
-	for _, reverse := range []bool{false, true} {
-		direct := col(0)
-		nested := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(2)}}}}
-		args := []*plan.Expr{direct, nested}
-		if reverse {
-			args[0], args[1] = args[1], args[0]
-		}
-		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: args}}}
-		data, err := expr.Marshal()
-		require.NoError(t, err)
-		shifted := getExprWithRowID(data)
-		require.Equal(t, int32(0), direct.GetCol().ColPos, "source metadata must remain immutable")
-		actualDirect, actualNested := shifted.GetF().Args[0], shifted.GetF().Args[1]
-		if reverse {
-			actualDirect, actualNested = actualNested, actualDirect
-		}
-		require.Equal(t, int32(1), actualDirect.GetCol().ColPos)
-		require.Equal(t, int32(1), actualNested.GetF().Args[0].GetCol().ColPos)
-		require.Equal(t, int32(3), actualNested.GetF().Args[1].GetCol().ColPos)
-	}
-	root := col(2)
-	data, err := root.Marshal()
-	require.NoError(t, err)
-	require.Equal(t, int32(3), getExprWithRowID(data).GetCol().ColPos)
 }

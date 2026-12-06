@@ -29,8 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -42,9 +41,14 @@ type MergeNotifierOnCatalog interface {
 	// OnCreateTableCommit is called when a table is created and committed.
 	// The table is not visible to users until it is committed.
 	OnCreateTableCommit(table MergeTable)
-	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required
-	// CreateNonAppendObject is just used for trigger merge task, it is not a big deal if the object is rollbacked
+	// OnCreateNonAppendObject is called when a non-appendable object is created, committed is not required.
+	// Implementations must not block on scheduler capacity: calls may hold catalog
+	// locks. Object operations may be coalesced by table, but their count must be
+	// preserved. CreateNonAppendObject only triggers merge work; rollback is fine.
 	OnCreateNonAppendObject(table MergeTable)
+	// OnCreateTableRollback reports terminal rollback of an uncommitted table
+	// creation. Implementations must not block on scheduler capacity.
+	OnCreateTableRollback(table MergeTable)
 }
 
 type CatalogEventSource interface {
@@ -78,6 +82,9 @@ type MergeTable interface {
 	GetBlockMaxRows() uint32
 	ID() uint64
 	HasDropCommitted() bool
+	// IsCreateRolledBack reports terminal rollback of an uncommitted creation.
+	// Unlike HasDropCommitted, it needs no committed delete node.
+	IsCreateRolledBack() bool
 
 	IsSpecialBigTable() bool // upgrade: old objects in big table is not merged by default
 	IsFromPublication() bool // check if table is created by publication, should skip merge
@@ -117,12 +124,12 @@ func (catalog *Catalog) InitSource() iter.Seq[MergeTable] {
 }
 
 func (t TNTombstoneItem) MakeBufferBatch() (any, func()) {
-	bat := containers.BuildBatchWithPool(
-		[]string{objectio.TombstoneAttr_Rowid_Attr},
-		[]types.Type{types.T_Rowid.ToType()},
-		8192,
-		t.GetObjectData().GetRuntime().VectorPool.Transient,
+	bat, err := batch.NewBatchWithDeletesFromPool(
+		[]types.Type{types.T_Rowid.ToType()}, 8192, t.GetObjectData().GetRuntime().VectorPool.Transient,
 	)
+	if err != nil {
+		panic(err)
+	}
 	return bat, bat.Close
 }
 
@@ -131,7 +138,7 @@ func (t TNTombstoneItem) ForeachRowid(
 	reuseBatch any,
 	each func(rowid types.Rowid, isNull bool, rowIdx int) error,
 ) error {
-	bufferBatch := reuseBatch.(*containers.Batch)
+	bufferBatch := reuseBatch.(*batch.BatchWithDeletes)
 
 	obj := t.GetObjectData()
 	for blk := range t.BlockCnt() {
@@ -142,11 +149,11 @@ func (t TNTombstoneItem) ForeachRowid(
 			t.GetSchema(),
 			uint16(blk),
 			[]int{0}, // only the rowid column
-			common.MergeAllocator,
+			engine.MergeAllocator,
 		); err != nil {
 			return err
 		}
-		err := containers.ForeachVector(bufferBatch.Vecs[0], each, nil)
+		err := vector.ForeachFixed(bufferBatch.Vecs[0], nil, each)
 		if err != nil {
 			return err
 		}
@@ -166,6 +173,10 @@ type TNMergeTable struct {
 
 func (t TNMergeTable) ID() uint64 {
 	return t.TableEntry.ID
+}
+
+func (t TNMergeTable) IsCreateRolledBack() bool {
+	return t.TableEntry.createRolledBack.Load()
 }
 
 // GetBlockMaxRows returns the configured data and tombstone block capacity.

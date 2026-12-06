@@ -18,7 +18,6 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	art "github.com/plar/go-adaptive-radix-tree"
 )
 
@@ -65,7 +64,7 @@ func (art *simpleARTMap) BatchInsert(
 		startRow++
 		return nil
 	}
-	err = containers.ForeachWindowBytes(keys, offset, length, op, nil)
+	err = vector.ForeachRaw(keys, offset, length, op)
 	return
 }
 

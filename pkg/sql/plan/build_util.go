@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -36,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -132,6 +132,23 @@ func estimateFullTableUpdateRows(builder *QueryBuilder) float64 {
 func GetFunctionArgTypeStrFromAst(arg tree.FunctionArg) (string, error) {
 	argDecl := arg.(*tree.FunctionArgDecl)
 	return GetFunctionTypeStrFromAst(argDecl.Type)
+}
+
+// GetFunctionTypeFromAst retains the full type attributes needed by external
+// routine ABIs. GetFunctionTypeStrFromAst intentionally returns only the
+// logical catalog name for legacy UDF overload identity.
+func GetFunctionTypeFromAst(typRef tree.ResolvableTypeReference) (types.Type, error) {
+	typ, err := getTypeFromAst(moerr.Context(), typRef)
+	if err != nil {
+		return types.Type{}, err
+	}
+	// The external routine descriptor has no numeric-attribute channel. Reject
+	// attributed DECIMAL declarations before narrowing to types.Type, whose
+	// native layout deliberately does not carry these plan-side flags.
+	if typ.NumericAttributes != 0 {
+		return types.Type{}, moerr.NewNotSupportedNoCtx("Python UDF does not support attributed DECIMAL declarations")
+	}
+	return types.NewWithCharset(types.T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset)), nil
 }
 
 func GetFunctionTypeStrFromAst(typRef tree.ResolvableTypeReference) (string, error) {
@@ -1496,9 +1513,37 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 	}
 
 	binder := NewGeneratedColBinder(bindCtx, colNames, colTypes)
+	if !tableDumpEnumSetOrdinalBinding(bindCtx) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	planExpr, err := binder.bindPersistedExpr(genAttr.Expr, 0, false)
 	if err != nil {
 		return nil, err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		planExpr, walkErr = restoreRawStorageUnderBooleanCast(bindCtx, planExpr)
+		if walkErr != nil {
+			return nil, walkErr
+		}
+	}
+	// A bare ENUM/SET reference feeding a storage-coercion target keeps the
+	// raw stored reference: INT/numeric targets consume the ordinal or
+	// bitmap, and BOOL keeps the mode-gated storage-truth contract,
+	// preserving the established DDL admission and target coercion. An
+	// ENUM/SET target with exactly the source's declaration keeps the raw
+	// stored reference too, so the bitmap passes through unmodified; string
+	// targets and differing ENUM/SET declarations keep the displayed label
+	// semantics of this repair.
+	if !types.T(typ.Id).IsMySQLString() && !isEnumOrSetPlanType(&typ) ||
+		bareEnumSetSourceSharesDeclaration(genAttr.Expr, typ, colNames, colTypes) {
+		if raw, unwrapped := bareColumnDisplayRootToStorageRef(genAttr.Expr, planExpr, colNames, colTypes); unwrapped {
+			planExpr = raw
+		}
 	}
 	if err = preservePersistedFormatCompatibility(bindCtx, planExpr); err != nil {
 		return nil, err
@@ -1507,8 +1552,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 		return nil, err
 	}
 
-	// Validate: generated column expression cannot contain non-deterministic functions
-	if err := checkExprForVolatileFunc(bindCtx, planExpr); err != nil {
+	if err := checkSchemaExprForVolatileFunc(bindCtx, planExpr, true); err != nil {
 		return nil, err
 	}
 	if err := checkGeneratedExprReferences(bindCtx, planExpr, colNameOrigin, existingCols, make(map[int32]bool)); err != nil {
@@ -1558,7 +1602,7 @@ func isNewDDLLiteralDefaultConversionError(
 	if purpose != defaultExprForDDL || expressionDefault {
 		return false
 	}
-	num, ok := bareLiteralDefaultSource(semanticExpr)
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
 	if !ok {
 		return false
 	}
@@ -1571,12 +1615,9 @@ func isNewDDLLiteralDefaultConversionError(
 		moerr.IsMoErrCode(err, moerr.ErrOutOfRange)
 }
 
-// bareLiteralDefaultSource returns the literal behind a bare DEFAULT source:
-// a plain NumVal, or a NumVal in a single leading unary minus or unary plus,
-// which the parser emits for unparenthesized signed literals. The sign
-// belongs to the literal's constant value; parenthesized expression defaults
-// are never unwrapped.
-func bareLiteralDefaultSource(semanticExpr tree.Expr) (*tree.NumVal, bool) {
+// bareLiteralWithOptionalSign recognizes a literal and a single leading SQL
+// sign. Callers choose whether parentheses are meaningful in their context.
+func bareLiteralWithOptionalSign(semanticExpr tree.Expr) (*tree.NumVal, bool) {
 	switch expr := semanticExpr.(type) {
 	case *tree.NumVal:
 		return expr, true
@@ -1642,7 +1683,7 @@ func newDDLNumericLiteralDefaultExceedsCharWidth(
 	if expressionDefault || proc == nil {
 		return false
 	}
-	num, ok := bareLiteralDefaultSource(semanticExpr)
+	num, ok := bareLiteralWithOptionalSign(semanticExpr)
 	if !ok {
 		return false
 	}
@@ -1802,24 +1843,36 @@ func checkGeneratedExprReferences(ctx context.Context, expr *plan.Expr, currentC
 // if any function call is volatile or real-time related, which is not allowed
 // in generated column expressions.
 func checkExprForVolatileFunc(ctx context.Context, expr *plan.Expr) error {
+	return checkSchemaExprForVolatileFunc(ctx, expr, false)
+}
+
+// Generated and CHECK expressions permit the ENUM/SET display conversions
+// synthesized by their binders. Persisted replay also permits the historical
+// RANDOM_BYTES declarations in those two expression kinds.
+func checkSchemaExprForVolatileFunc(ctx context.Context, expr *plan.Expr, generatedOrCheck bool) error {
 	if expr == nil {
 		return nil
 	}
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
-		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
-			return moerr.NewInvalidInputf(ctx,
-				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+		if _, injected := binderInjectedMySQLSpecialTypeDisplayRef(expr); !(generatedOrCheck && injected) {
+			ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
+			if exists && (ov.IsVolatile() || ov.IsRealTimeRelated()) {
+				id, _ := function.DecodeOverloadID(e.F.Func.Obj)
+				if !generatedOrCheck || id != function.RANDOM_BYTES || ctx.Value(legacyTableExpressionReplayKey{}) == nil {
+					return moerr.NewInvalidInputf(ctx,
+						"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
+				}
+			}
 		}
 		for _, arg := range e.F.Args {
-			if err := checkExprForVolatileFunc(ctx, arg); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, arg, generatedOrCheck); err != nil {
 				return err
 			}
 		}
 	case *plan.Expr_List:
 		for _, item := range e.List.List {
-			if err := checkExprForVolatileFunc(ctx, item); err != nil {
+			if err := checkSchemaExprForVolatileFunc(ctx, item, generatedOrCheck); err != nil {
 				return err
 			}
 		}
@@ -3539,10 +3592,46 @@ func genPreCheckSqlsForReplaceFKSelfRefer(
 	return ret, nil
 }
 
-func cleanHint(originSql string) string {
-	re := regexp.MustCompile(`/\*[^!].*?\*/`)
-	cleanSQL := re.ReplaceAllString(originSql, "")
-	return cleanSQL
+func cleanHint(sql, sqlMode string) string {
+	if !strings.Contains(sql, "/*") {
+		return sql
+	}
+	scanner := mysql.NewScannerWithSQLMode(dialect.MYSQL, sql, mysql.ParseSQLModeFlags(sqlMode))
+	defer mysql.PutScanner(scanner)
+
+	var cleaned strings.Builder
+	var copied, previous int
+	for scanner.Pos < len(sql) {
+		scan := scanner.ScanWithComments
+		if previous == '.' {
+			scan = scanner.ScanWithCommentsAfterDot
+		}
+		token, comment := scan()
+		if token == mysql.LEX_ERROR {
+			return sql
+		}
+		if token != mysql.COMMENT {
+			previous = token
+			continue
+		}
+		// The scanner distinguishes block comments from quoted literals and
+		// retains executable comments, whose contents can affect the view.
+		if scanner.CommentFlag || !strings.HasPrefix(comment, "/*") || strings.HasPrefix(comment, "/*!") {
+			continue
+		}
+		end := scanner.Pos
+		start := end - len(comment)
+		cleaned.WriteString(sql[copied:start])
+		if start > 0 && end < len(sql) && sql[start-1] > ' ' && sql[end] > ' ' {
+			cleaned.WriteByte(' ')
+		}
+		copied = end
+	}
+	if copied == 0 {
+		return sql
+	}
+	cleaned.WriteString(sql[copied:])
+	return cleaned.String()
 }
 
 // RewriteCountNotNullColToStarcount rewrites count(not_null_col) to starcount (ObjName + Obj) on node.AggList

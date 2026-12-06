@@ -183,6 +183,7 @@ const (
 	ErrIndexAllRowsBad        uint16 = 20350
 	ErrIndexInvalidJSON       uint16 = 20351
 	ErrIndexDatalink          uint16 = 20352
+	ErrBadNullError           uint16 = 20353
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -393,8 +394,8 @@ const (
 	ErrCannotCommitOrphan uint16 = 20705
 	// ErrLockConflict lock operation conflict
 	ErrLockConflict uint16 = 20706
-	// ErrLockNeedUpgrade row level lock is too large that need upgrade to table level lock
-	ErrLockNeedUpgrade uint16 = 20707
+	// ErrLockCapacityExceeded the lock-key bookkeeping pool is full
+	ErrLockCapacityExceeded uint16 = 20707
 	// ErrCannotCommitOnInvalidCN cannot commit transaction on invalid CN
 	ErrCannotCommitOnInvalidCN uint16 = 20708
 	// ErrRemoteLockWaitTimeout remote lock owner-side wait timeout
@@ -555,6 +556,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrSyntaxError:                  {ER_SYNTAX_ERROR, []string{"42000"}, "SQL syntax error: %s"},
 	ErrParseError:                   {ER_PARSE_ERROR, []string{"42000"}, "SQL parser error: %s"},
 	ErrConstraintViolation:          {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
+	ErrBadNullError:                 {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
 	ErrDuplicateCheckConstraintName: {ER_CHECK_CONSTRAINT_DUP_NAME, []string{MySQLDefaultSqlState}, "Duplicate check constraint name '%-.192s'"},
 	ErrIndexVectorDimension:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector dimension does not match the index: %s"},
 	ErrIndexVectorNonFinite:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector has a NaN or infinite element"},
@@ -768,7 +770,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrDeadlockCheckBusy:       {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "deadlock check is busy"},
 	ErrCannotCommitOrphan:      {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction"},
 	ErrLockConflict:            {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock options conflict, wait policy is fast fail"},
-	ErrLockNeedUpgrade:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "row level lock is too large that need upgrade to table level lock"},
+	ErrLockCapacityExceeded:    {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "lock bookkeeping capacity exceeded (max-fixed-slice-size)"},
 	ErrCannotCommitOnInvalidCN: {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "cannot commit a orphan transaction on invalid cn"},
 	ErrRemoteLockWaitTimeout:   {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "remote lock wait timeout"},
 	ErrLockWaitTimeout:         {ER_LOCK_WAIT_TIMEOUT, []string{MySQLDefaultSqlState}, "Lock wait timeout exceeded; try restarting transaction"},
@@ -1422,6 +1424,10 @@ func NewConstraintViolationf(ctx context.Context, format string, args ...any) *E
 
 func NewConstraintViolation(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrConstraintViolation, msg)
+}
+
+func NewBadNullError(ctx context.Context, column string) *Error {
+	return newError(ctx, ErrBadNullError, column)
 }
 
 // NewDuplicateCheckConstraintName reports MySQL's ER_CHECK_CONSTRAINT_DUP_NAME

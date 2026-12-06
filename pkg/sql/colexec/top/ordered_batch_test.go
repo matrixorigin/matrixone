@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -73,7 +72,10 @@ func TestTopVerifiedBatchSuffix(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], v, false, mp))
 			}
 			bat.SetRowCount(len(tt.values))
-			ctr := container{limit: tt.k, poses: []int32{0}, cmps: []compare.Compare{compare.NewOrder(types.T_int64.ToType(), tt.desc, false)}}
+			compare, err := vector.NewSQLCompare(types.T_int64.ToType(), tt.desc, false)
+			require.NoError(t, err)
+			ctr := container{limit: tt.k, poses: []int32{0}, cmps: vector.SQLCompares{compare}}
+			ctr.setInputKeys(bat)
 			got, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Equal(t, tt.want, got)
@@ -81,8 +83,8 @@ func TestTopVerifiedBatchSuffix(t *testing.T) {
 	}
 }
 
-func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
-	for _, kind := range []string{"constant", "array", "json"} {
+func TestTopBatchPruningUnsupportedKeysDoNotCompare(t *testing.T) {
+	for _, kind := range []string{"array", "json"} {
 		t.Run(kind, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer mpool.DeleteMPool(mp)
@@ -95,10 +97,6 @@ func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
 				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, mp))
 			}
 			switch kind {
-			case "constant":
-				var err error
-				bat.Vecs[1], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), 5, mp)
-				require.NoError(t, err)
 			case "array":
 				bat.Vecs[1] = vector.NewVec(types.T_array_float64.ToType(), mp)
 				for row := range 5 {
@@ -114,13 +112,40 @@ func TestTopBatchPruningUnsupportedKeysDoNotBind(t *testing.T) {
 			}
 			bat.SetRowCount(5)
 			// Nil comparators prove that even the earlier eligible key is not
-			// bound before an unsupported key causes fallback.
-			ctr := container{limit: 1, poses: []int32{0, 1}, cmps: make([]compare.Compare, 2)}
+			// compared before an unsupported key causes fallback.
+			ctr := container{limit: 1, poses: []int32{0, 1}, cmps: make(vector.SQLCompares, 2)}
+			ctr.setInputKeys(bat)
 			start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
 			require.NoError(t, err)
 			require.Zero(t, start)
 		})
 	}
+}
+
+// A constant key orders nothing, and the verification reads it without
+// expanding it.
+func TestTopBatchPruningConstantKey(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	tc := newTestCase(t, mp, nil, 1, nil)
+	defer tc.proc.Free()
+	bat := batch.NewWithSize(2)
+	defer bat.Clean(mp)
+	var err error
+	bat.Vecs[0], err = vector.NewConstFixed(types.T_int64.ToType(), int64(7), 5, mp)
+	require.NoError(t, err)
+	bat.Vecs[1] = vector.NewVec(types.T_int64.ToType(), mp)
+	for row := range 5 {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int64(-row), false, mp))
+	}
+	bat.SetRowCount(5)
+	compare, err := vector.NewSQLCompare(types.T_int64.ToType(), false, false)
+	require.NoError(t, err)
+	ctr := container{limit: 1, poses: []int32{0, 1}, cmps: vector.SQLCompares{compare, compare}}
+	ctr.setInputKeys(bat)
+	start, err := ctr.verifiedBatchSuffix(bat, tc.proc)
+	require.NoError(t, err)
+	require.Equal(t, 4, start)
 }
 
 func TestTopBatchPruningJSONNumericFallback(t *testing.T) {
@@ -415,8 +440,8 @@ func TestTopBatchPruningResidentToSpill(t *testing.T) {
 }
 
 func TestTopBatchPruningComputedAndRemappedKeys(t *testing.T) {
-	for _, name := range []string{"fixed", "resident to spill", "constant key"} {
-		migrate := name == "resident to spill"
+	for _, name := range []string{"fixed", "resident to spill", "constant key", "constant key resident to spill"} {
+		migrate := name == "resident to spill" || name == "constant key resident to spill"
 		t.Run(name, func(t *testing.T) {
 			mp := mpool.MustNewZero()
 			defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
@@ -434,7 +459,7 @@ func TestTopBatchPruningComputedAndRemappedKeys(t *testing.T) {
 				{Expr: newTypedInt64Expression(0)},
 				{Expr: newTypedInt64Expression(0)},
 			}
-			if name == "constant key" {
+			if name == "constant key" || name == "constant key resident to spill" {
 				tc.arg.Fs = append([]*plan.OrderBySpec{{Expr: plan2.MakePlan2Int64ConstExprWithType(7)}}, tc.arg.Fs...)
 			}
 			if migrate {
@@ -533,33 +558,50 @@ func TestTopBatchPruningFallbackKeepsLateWinners(t *testing.T) {
 }
 
 func TestTopBatchPruningKeepsConstantPayloads(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
-	typesIn := []types.Type{types.T_int64.ToType(), types.T_int64.ToType(), types.T_int64.ToType()}
-	tc := newTestCase(t, mp, typesIn, 2,
-		[]*plan.OrderBySpec{{Expr: newTypedInt64Expression(0), Flag: plan.OrderBySpec_DESC}})
-	defer tc.proc.Free()
-	defer tc.arg.Free(tc.proc, false, nil)
-	child := colexec.NewMockOperator()
-	defer child.Free(tc.proc, false, nil)
-	tc.arg.AppendChild(child)
-	bat := batch.NewWithSize(3)
-	child.WithBatchs([]*batch.Batch{bat})
-	bat.Vecs[0] = vector.NewVec(typesIn[0], mp)
-	for row := range 6 {
-		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, mp))
+	for _, spill := range []bool{false, true} {
+		t.Run(map[bool]string{false: "resident", true: "spill"}[spill], func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			defer func() { require.Zero(t, mp.CurrNB()); mpool.DeleteMPool(mp) }()
+			typesIn := []types.Type{
+				types.T_int64.ToType(), types.T_int64.ToType(), types.T_int64.ToType(),
+				types.T_varchar.ToType(), types.T_varchar.ToType(),
+			}
+			tc := newTestCase(t, mp, typesIn, 2,
+				[]*plan.OrderBySpec{{Expr: newTypedInt64Expression(0), Flag: plan.OrderBySpec_DESC}})
+			defer tc.proc.Free()
+			defer tc.arg.Free(tc.proc, false, nil)
+			child := colexec.NewMockOperator()
+			defer child.Free(tc.proc, false, nil)
+			tc.arg.AppendChild(child)
+			bat := batch.NewWithSize(len(typesIn))
+			child.WithBatchs([]*batch.Batch{bat})
+			bat.Vecs[0] = vector.NewVec(typesIn[0], mp)
+			for row := range 6 {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int64(row), false, mp))
+			}
+			var err error
+			bat.Vecs[1], err = vector.NewConstFixed(typesIn[1], int64(42), 6, mp)
+			require.NoError(t, err)
+			bat.Vecs[2] = vector.NewConstNull(typesIn[2], 6, mp)
+			const payload = "constant payload longer than the inline limit"
+			bat.Vecs[3], err = vector.NewConstBytes(typesIn[3], []byte(payload), 6, mp)
+			require.NoError(t, err)
+			bat.Vecs[4] = vector.NewConstNull(typesIn[4], 6, mp)
+			bat.SetRowCount(6)
+			require.NoError(t, tc.arg.Prepare(tc.proc))
+			if spill {
+				tc.arg.ctr.spilling = true
+			}
+			result, err := vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			require.NotNil(t, result.Batch)
+			require.Equal(t, []int64{5, 4}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
+			require.Equal(t, []int64{42, 42}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[1]))
+			for row := range 2 {
+				require.True(t, result.Batch.Vecs[2].IsNull(uint64(row)))
+				require.Equal(t, payload, string(result.Batch.Vecs[3].GetBytesAt(row)))
+				require.True(t, result.Batch.Vecs[4].IsNull(uint64(row)))
+			}
+		})
 	}
-	var err error
-	bat.Vecs[1], err = vector.NewConstFixed(typesIn[1], int64(42), 6, mp)
-	require.NoError(t, err)
-	bat.Vecs[2] = vector.NewConstNull(typesIn[2], 6, mp)
-	bat.SetRowCount(6)
-	require.NoError(t, tc.arg.Prepare(tc.proc))
-	result, err := vm.Exec(tc.arg, tc.proc)
-	require.NoError(t, err)
-	require.NotNil(t, result.Batch)
-	require.Equal(t, []int64{5, 4}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[0]))
-	require.Equal(t, []int64{42, 42}, vector.MustFixedColWithTypeCheck[int64](result.Batch.Vecs[1]))
-	require.True(t, result.Batch.Vecs[2].IsNull(0))
-	require.True(t, result.Batch.Vecs[2].IsNull(1))
 }

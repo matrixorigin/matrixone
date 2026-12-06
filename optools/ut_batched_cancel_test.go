@@ -22,11 +22,14 @@ import (
 	"time"
 )
 
-const batchedOwnerSetup = `source ./run_ut.sh UT
+const batchedOwnerSetup = `fixture_loader_path=${LD_LIBRARY_PATH-}
+source ./run_ut.sh UT
 function logger() { :; }
 function checkpoint_ut_event() { :; }
 UT_TIMEOUT=1
-LD_LIBRARY_PATH=''; CGO_CFLAGS=''; CGO_LDFLAGS=''
+# Fixtures don't use the native libraries added by run_ut.sh, but the
+# host Python used to archive their diagnostics may need its runtime library.
+LD_LIBRARY_PATH="$fixture_loader_path"; CGO_CFLAGS=''; CGO_LDFLAGS=''
 UT_REPORT="$CASE_DIR/authoritative.out"
 UT_STDERR="$CASE_DIR/stderr.log"
 PREBUILT_RACE_REPORT="$CASE_DIR/issues-report"
@@ -630,6 +633,179 @@ grep -q 'batched UT owner selected status 7' "$UT_STDERR" || exit 91
 	}
 }
 
+func TestBatchedFailureRetainsCompleteRawReport(t *testing.T) {
+	t.Parallel()
+	script := batchedOwnerSetup + `
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+race_packages=(example/package)
+race_dirs=("$CASE_DIR")
+race_binaries=("$CASE_DIR/fake.test")
+race_patterns=('TestFails')
+race_deadlines=(0)
+status=0
+run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10 || status=$?
+[[ "$status" == 1 ]] || { cat "$CASE_DIR/messages"; exit 90; }
+retained="$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/batch-00.jsonl"
+[[ -f "$retained" ]] || { cat "$CASE_DIR/messages"; exit 91; }
+grep -q 'first failure line' "$retained" || exit 92
+grep -q 'last failure line' "$retained" || exit 93
+[[ "$retained" -ef "$PREBUILT_RACE_REPORT.00" ]] || exit 94
+grep -q 'full failed batch report retained' "$CASE_DIR/messages" || exit 95
+`
+	mock := `#!/bin/bash
+if [[ "$1 $2" == "tool test2json" ]]; then
+ printf '%s\n' '{"Action":"run","Package":"example/package","Test":"TestFails"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestFails","Output":"first failure line\n"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestFails","Output":"last failure line\n"}'
+ printf '%s\n' '{"Action":"fail","Package":"example/package","Test":"TestFails"}'
+ exit 1
+fi
+case "$1" in
+ version|env|list|test) exit 0 ;;
+ *) exit 81 ;;
+esac
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("failed batch did not retain its complete raw report: %v\n%s", err, out)
+	}
+}
+
+func TestBatchedCancelledDrainRetainsRawReport(t *testing.T) {
+	t.Parallel()
+	script := batchedOwnerSetup + `
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+export UT_TEST_PARENT_PID=$$
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+race_packages=(example/package)
+race_dirs=("$CASE_DIR")
+race_binaries=("$CASE_DIR/fake.test")
+race_patterns=('TestCancelled')
+race_deadlines=(0)
+status=0
+(
+ export UT_TEST_PARENT_PID=$(bash -c 'echo $PPID')
+ run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10
+) || status=$?
+[[ "$status" == 125 ]] || { cat "$CASE_DIR/messages"; exit 90; }
+retained="$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/batch-00.jsonl"
+[[ -f "$retained" ]] || { cat "$CASE_DIR/messages"; exit 91; }
+grep -q 'first failure line' "$retained" || exit 92
+grep -q 'last failure line' "$retained" || exit 93
+[[ "$retained" -ef "$PREBUILT_RACE_REPORT.00" ]] || exit 94
+`
+	mock := `#!/bin/bash
+if [[ "$1 $2" == "tool test2json" ]]; then
+ printf '%s\n' '{"Action":"run","Package":"example/package","Test":"TestCancelled"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestCancelled","Output":"first failure line\n"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestCancelled","Output":"last failure line\n"}'
+ : > "$CASE_DIR/issues-report-expired.0.drain"
+ kill -TERM "$UT_TEST_PARENT_PID"
+ exec sleep 30
+fi
+case "$1" in
+ version|env|list|test) exit 0 ;;
+ *) exit 81 ;;
+esac
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("cancelled batch did not retain its complete raw report: %v\n%s", err, out)
+	}
+}
+
+func TestBatchedDrainFinalizesCopiedReportAfterShutdownWrites(t *testing.T) {
+	t.Parallel()
+	script := batchedOwnerSetup + `
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+export UT_HELPER_COMPLETION="$CASE_DIR/helper-completion"
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+function ln() { return 1; }
+race_packages=(example/package)
+race_dirs=("$CASE_DIR")
+race_binaries=("$CASE_DIR/fake.test")
+race_patterns=('TestCancelled')
+race_deadlines=(0)
+status=0
+(
+ run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10
+) || status=$?
+[[ "$status" == 143 ]] || { cat "$CASE_DIR/messages"; exit 90; }
+live="$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/batch-00.jsonl"
+[[ -f "$live" ]] || { cat "$CASE_DIR/messages"; exit 91; }
+! grep -q 'shutdown line' "$live" || exit 92
+final=("$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"/issues-report-batch-00.jsonl.*)
+[[ ${#final[@]} == 1 && -f "${final[0]}" ]] || { ls -la "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"; exit 93; }
+grep -q 'before line' "${final[0]}" || exit 94
+grep -q 'shutdown line' "${final[0]}" || exit 95
+grep -q 'state=live-potentially-partial' "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/origin.txt" || exit 96
+grep -q 'state=complete' "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/origin.txt" || exit 97
+`
+	mock := `#!/bin/bash
+if [[ "$1 $2" == "tool test2json" ]]; then
+ trap 'printf "%s\n" "{\"Action\":\"output\",\"Package\":\"example/package\",\"Test\":\"TestCancelled\",\"Output\":\"shutdown line\\n\"}"; exit 0' TERM
+ printf '%s\n' '{"Action":"run","Package":"example/package","Test":"TestCancelled"}'
+ printf '%s\n' '{"Action":"output","Package":"example/package","Test":"TestCancelled","Output":"before line\n"}'
+ : > "${UT_HELPER_COMPLETION}.cancel"
+ while :; do sleep 1; done
+fi
+case "$1" in
+ version|env|list|test) exit 0 ;;
+ *) exit 81 ;;
+esac
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("drain did not finalize the copied report after shutdown writes: %v\n%s", err, out)
+	}
+}
+
+func TestBatchedFailureRetentionDoesNotOverwriteAcrossInvocations(t *testing.T) {
+	t.Parallel()
+	script := batchedOwnerSetup + `
+UT_DIAGNOSTIC_DIR="$CASE_DIR/diagnostics"
+function logger() { printf '%s %s\n' "$1" "$2" >> "$CASE_DIR/messages"; }
+race_packages=(example/package)
+race_dirs=("$CASE_DIR")
+race_binaries=("$CASE_DIR/fake.test")
+race_patterns=('TestFails')
+race_deadlines=(0)
+status=0
+PREBUILT_RACE_REPORT="$CASE_DIR/first-report"
+export CASE_MARKER=first
+( run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10 ) || status=$?
+[[ "$status" == 1 ]] || exit 90
+PREBUILT_RACE_REPORT="$CASE_DIR/second-report"
+export CASE_MARKER=second
+( run_prebuilt_race_commands serial "$PREBUILT_RACE_REPORT" 1 10 ) || status=$?
+[[ "$status" == 1 ]] || exit 91
+first="$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS/batch-00.jsonl"
+second=("$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"/second-report-batch-00.jsonl.*)
+[[ -f "$first" ]] || exit 92
+[[ ${#second[@]} == 1 && -f "${second[0]}" ]] || { ls -la "$UT_DIAGNOSTIC_DIR/failed-prebuilt-$G_TS"; exit 93; }
+grep -q 'first failure line' "$first" || exit 94
+! grep -q 'second failure line' "$first" || exit 95
+grep -q 'second failure line' "${second[0]}" || exit 96
+`
+	mock := `#!/bin/bash
+if [[ "$1 $2" == "tool test2json" ]]; then
+ printf '%s\n' '{"Action":"run","Package":"example/package","Test":"TestFails"}'
+ printf '{"Action":"output","Package":"example/package","Test":"TestFails","Output":"%s failure line\n"}\n' "$CASE_MARKER"
+ printf '%s\n' '{"Action":"fail","Package":"example/package","Test":"TestFails"}'
+ exit 1
+fi
+case "$1" in
+ version|env|list|test) exit 0 ;;
+ *) exit 81 ;;
+esac
+`
+	out, err := scheduleHarnessWithMock(t, script, mock)
+	if err != nil {
+		t.Fatalf("failed batch retention overwrote or skipped an invocation: %v\n%s", err, out)
+	}
+}
+
 // An unacknowledged owner keeps its reports. Expose hard links for the bounded
 // artifact collector, but never merge live or partial bytes into UT_REPORT.
 func TestBatchedUnjoinedDiagnosticsStaySeparate(t *testing.T) {
@@ -734,13 +910,14 @@ exit 81
 	for _, fallbackStatus := range []string{"0", "7"} {
 		t.Run("exit_"+fallbackStatus, func(t *testing.T) {
 			script := batchedOwnerSetup + `
+configure_race_test_flags || exit $?
 status=0
 run_ut_command embedded batched run_race_test_batches example/package "$PREBUILT_RACE_TEST_BINARY" 4 4 2 independent || status=$?
 [[ "$status" == "$FALLBACK_STATUS" && "$CURRENT_UT_DRAIN_FAILED" == 0 ]] || exit 90
 [[ "$(<"$CASE_DIR/fallback-runs")" == run ]] || exit 91
 args=$(<"$CASE_DIR/fallback-args")
-[[ "$args" == 'test -mod=readonly -vet=off -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
-[[ "$args" == *'s -race example/package' ]] || exit 93
+[[ "$args" == 'test -mod=readonly -vet=off -race -gcflags=all=-dwarf=false -short -v -json -tags matrixone_test -p 1 -timeout '* ]] || exit 92
+[[ "$args" == *'s example/package' ]] || exit 93
 [[ "$(grep -c 'fallback event' "$UT_REPORT")" == 1 ]] || exit 94
 grep -q 'fallback diagnostic' "$UT_STDERR" || exit 95
 consume_race_report PREBUILT_RACE_REPORT PREBUILT_RACE_TEST_BINARY || exit 96

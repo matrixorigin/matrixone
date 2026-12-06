@@ -19,6 +19,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -35,7 +36,7 @@ func (s *arithmeticWarningSink) GetWarningRetentionLimit() int { return s.limit 
 func TestDivisionWarningModeSourcesAndScope(t *testing.T) {
 	for _, tc := range []struct {
 		name, statement, query, snapshot, local string
-		resolver, failed                        bool
+		resolver, failed, ignore, wantError     bool
 		want                                    uint64
 	}{
 		{name: "remote snapshot", statement: "Select", query: "DQL", snapshot: "TRADITIONAL", want: 1},
@@ -43,7 +44,11 @@ func TestDivisionWarningModeSourcesAndScope(t *testing.T) {
 		{name: "local empty overrides snapshot", statement: "Select", query: "DQL", snapshot: "TRADITIONAL", resolver: true},
 		{name: "resolver failure preserves NULL", statement: "Select", query: "DQL", snapshot: "TRADITIONAL", resolver: true, failed: true},
 		{name: "strict only", statement: "Select", query: "DQL", snapshot: "STRICT_ALL_TABLES"},
-		{name: "DML", statement: "Insert", query: "DML", snapshot: "TRADITIONAL"},
+		{name: "strict remote DML", query: "DML", snapshot: "TRADITIONAL", wantError: true},
+		{name: "remote DML IGNORE", query: "DML", snapshot: "TRADITIONAL", ignore: true, want: 1},
+		{name: "IGNORE without division mode", statement: "Delete", query: "DML", local: "STRICT_TRANS_TABLES", resolver: true, ignore: true},
+		{name: "non-strict DML", statement: "Delete", query: "DML", local: "ERROR_FOR_DIVISION_BY_ZERO", resolver: true, want: 1},
+		{name: "unclassified remote IGNORE", snapshot: "TRADITIONAL", ignore: true},
 		{name: "CTAS", statement: "Create Table", query: "DDL", snapshot: "TRADITIONAL"},
 		{name: "explain", statement: "Explain", query: "DQL", snapshot: "TRADITIONAL"},
 		{name: "unknown", snapshot: "TRADITIONAL"},
@@ -52,7 +57,7 @@ func TestDivisionWarningModeSourcesAndScope(t *testing.T) {
 			proc := testutil.NewProcess(t)
 			defer proc.Free()
 			proc.SetStmtProfile(&process.StmtProfile{})
-			proc.GetStmtProfile().SetStatementRuntimeProfile(tc.statement, tc.query, false)
+			proc.GetStmtProfile().SetStatementRuntimeProfile(tc.statement, tc.query, tc.ignore)
 			proc.GetSessionInfo().SqlMode = tc.snapshot
 			if tc.resolver {
 				proc.SetResolveVariableFunc(func(string, bool, bool) (any, error) {
@@ -72,7 +77,13 @@ func TestDivisionWarningModeSourcesAndScope(t *testing.T) {
 			defer test.Free()
 			require.Equal(t, tc.want > 0, ScalarDivisionNeedsRowEvaluation(test.parameters, proc))
 			require.NoError(t, test.result.PreExtendAndReset(1))
-			require.NoError(t, test.fn(test.parameters, test.result, proc, 1, nil))
+			err := test.fn(test.parameters, test.result, proc, 1)
+			if tc.wantError {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrDivByZero))
+				require.Zero(t, sink.total)
+				return
+			}
+			require.NoError(t, err)
 			require.True(t, test.GetResultVectorDirectly().IsNull(0))
 			require.Equal(t, tc.want, sink.total)
 		})
@@ -92,24 +103,20 @@ func TestDivisionWarningBoundariesAndRetention(t *testing.T) {
 			typ := types.T_float64.ToType()
 			test := NewFunctionTestCase(proc, []FunctionTestInput{
 				NewFunctionTestInput(typ, []float64{0, 1, 1, 1, 4}, nil),
-				NewFunctionTestInput(typ, []float64{0, math.Copysign(0, -1), 0, 0, 2}, []bool{false, false, true, false, false}),
+				NewFunctionTestInput(typ, []float64{0, math.Copysign(0, -1), 0, 0, 2}, []bool{false, false, true, true, false}),
 			}, NewFunctionTestResult(typ, false, nil, nil), divFn)
 			defer test.Free()
 			require.NoError(t, test.result.PreExtendAndReset(5))
-			// Row 3 is masked, row 2 has a NULL divisor, row 4 is a control.
-			selection := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, true, true, false, true, false}}
-			require.NoError(t, test.fn(test.parameters, test.result, proc, 5, selection))
+			// Rows 2 and 3 have a NULL divisor, row 4 is a control.
+			require.NoError(t, test.fn(test.parameters, test.result, proc, 5))
 			require.Equal(t, uint64(2), sink.total)
 			require.Len(t, sink.records, min(limit, 2))
 			require.True(t, test.GetResultVectorDirectly().IsNull(0))
 			require.True(t, test.GetResultVectorDirectly().IsNull(1))
 			require.False(t, test.GetResultVectorDirectly().IsNull(4))
-			// Reuse the invocation with no rows and an all-masked batch.
+			// Reuse the invocation with no rows.
 			require.NoError(t, test.result.PreExtendAndReset(0))
-			require.NoError(t, test.fn(test.parameters, test.result, proc, 0, nil))
-			require.NoError(t, test.result.PreExtendAndReset(5))
-			require.NoError(t, test.fn(test.parameters, test.result, proc, 5, &FunctionSelectList{AnyNull: true, AllNull: true}))
-			require.Equal(t, uint64(2), sink.total)
+			require.NoError(t, test.fn(test.parameters, test.result, proc, 0))
 		})
 	}
 }
@@ -137,7 +144,7 @@ func TestDivisionWarningsMixedIntegerDomains(t *testing.T) {
 			defer test.Free()
 			require.True(t, ScalarDivisionNeedsRowEvaluation(test.parameters, proc))
 			require.NoError(t, test.result.PreExtendAndReset(1))
-			require.NoError(t, test.fn(test.parameters, test.result, proc, 1, nil))
+			require.NoError(t, test.fn(test.parameters, test.result, proc, 1))
 			require.Equal(t, uint64(1), sink.total)
 			require.True(t, test.GetResultVectorDirectly().IsNull(0))
 		}()

@@ -26,7 +26,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 )
 
 func newAttributeDef(name string, typ types.Type, isPrimary, isHidden bool) engine.TableDef {
@@ -69,7 +68,7 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 				return nil, nil, err
 			}
 			if bat.RowCount() != 1 {
-				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", common.MoBatchToString(bat, 10))
+				return nil, nil, moerr.NewInternalErrorNoCtxf("bad alter table batch size %s", batch.MoBatchToString(bat, 10))
 			}
 			colBat, err := getColumnBatch(es[1])
 
@@ -108,7 +107,7 @@ func ParseEntryList(es []*api.Entry) (any, []*api.Entry, error) {
 		bat, _ := batch.ViewBinary(e.Bat.Bytes())
 		batstr := ""
 		if bat != nil {
-			batstr = common.MoBatchToString(bat, 5)
+			batstr = batch.MoBatchToString(bat, 5)
 		}
 		return nil, nil, moerr.NewInternalErrorNoCtxf("bad write format %q, %v, batch %s", e.EntryType, len(es), batstr)
 	}
@@ -228,7 +227,7 @@ func getColumnBatch(e *api.Entry) (*batch.Batch, error) {
 		return nil, err
 	}
 	if e.DatabaseId != MO_CATALOG_ID || e.TableId != MO_COLUMNS_ID {
-		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, common.MoBatchToString(bat, 10))
+		return nil, moerr.NewInternalErrorNoCtxf("mismatched column batch %v,%v, %s", e.DatabaseId, e.TableId, batch.MoBatchToString(bat, 10))
 	}
 	return bat, nil
 }
@@ -415,136 +414,11 @@ func GenRows(bat *batch.Batch) [][]any {
 	}
 	for i := 0; i < bat.VectorCount(); i++ {
 		vec := bat.GetVector(int32(i))
-		switch vec.GetType().Oid {
-		case types.T_bool:
-			col := vector.MustFixedColNoTypeCheck[bool](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_bit:
-			col := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int8:
-			col := vector.MustFixedColNoTypeCheck[int8](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int16:
-			col := vector.MustFixedColNoTypeCheck[int16](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int32:
-			col := vector.MustFixedColNoTypeCheck[int32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_int64:
-			col := vector.MustFixedColNoTypeCheck[int64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint8:
-			col := vector.MustFixedColNoTypeCheck[uint8](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint16:
-			col := vector.MustFixedColNoTypeCheck[uint16](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint32:
-			col := vector.MustFixedColNoTypeCheck[uint32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uint64:
-			col := vector.MustFixedColNoTypeCheck[uint64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_float32:
-			col := vector.MustFixedColNoTypeCheck[float32](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_float64:
-			col := vector.MustFixedColNoTypeCheck[float64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_date:
-			col := vector.MustFixedColNoTypeCheck[types.Date](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_time:
-			col := vector.MustFixedColNoTypeCheck[types.Time](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_datetime:
-			col := vector.MustFixedColNoTypeCheck[types.Datetime](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_timestamp:
-			col := vector.MustFixedColNoTypeCheck[types.Timestamp](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_enum:
-			col := vector.MustFixedColNoTypeCheck[types.Enum](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_decimal64:
-			col := vector.MustFixedColNoTypeCheck[types.Decimal64](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_decimal128:
-			col := vector.MustFixedColNoTypeCheck[types.Decimal128](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_uuid:
-			col := vector.MustFixedColNoTypeCheck[types.Uuid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_TS:
-			col := vector.MustFixedColNoTypeCheck[types.TS](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_Rowid:
-			col := vector.MustFixedColNoTypeCheck[types.Rowid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_Blockid:
-			col := vector.MustFixedColNoTypeCheck[types.Blockid](vec)
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = col[j]
-			}
-		case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary, types.T_blob, types.T_json, types.T_text, types.T_datalink, types.T_geometry:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vec.GetBytesAt(j)
-			}
-		case types.T_array_float32:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vector.GetArrayAt[float32](vec, j)
-			}
-		case types.T_array_float64:
-			for j := 0; j < vec.Length(); j++ {
-				rows[j][i] = vector.GetArrayAt[float64](vec, j)
-			}
-		default:
+		if !vector.SupportsAny(vec.GetType().Oid) {
 			panic(fmt.Sprintf("unspported type: %v", vec.GetType()))
+		}
+		for j := 0; j < vec.Length(); j++ {
+			rows[j][i] = vector.GetAny(vec, j, false)
 		}
 	}
 	return rows

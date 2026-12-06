@@ -34,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -165,7 +164,7 @@ func TestCountSealedBlocksMatchesOrdinaryBlockRead(t *testing.T) {
 		bat.CleanOnlyData()
 		require.NoError(t, blockio.BlockDataRead(ctx, &blk, source,
 			[]uint16{0}, []types.Type{typ}, -1, op.SnapshotTS(), nil, nil,
-			objectio.BlockReadFilter{}, nil, 0, "count_test", bat, containers.NewVectors(3), mp, countFS))
+			objectio.BlockReadFilter{}, nil, 0, "count_test", bat, batch.NewWithVectors(3), mp, countFS))
 		ordinaryCount += int64(bat.RowCount())
 	}
 	require.Equal(t, ordinaryCount, count)

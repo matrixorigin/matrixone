@@ -21,7 +21,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -47,7 +46,9 @@ type topNContainer struct {
 	retainedKeys *batch.Batch
 	retainedDead []int
 	keyDead      []int
-	compares     []compare.Compare
+	compares     vector.SQLCompares
+	inputCols    []vector.SQLColumn // the ORDER BY keys of the batch being consumed
+	retainedCols []vector.SQLColumn // of retainedKeys
 	groups       []*partitionHeap
 	output       *batch.Batch
 	outputGroup  int
@@ -154,30 +155,14 @@ func (partition *Partition) prepareTopN(proc *process.Process) (err error) {
 	ctr.isStrHash = keyWidth > 8 || group.HasVariableLengthKey(partitionExprs)
 	if err = ctr.hash.BuildHashTable(
 		proc.Ctx, proc.Mp(), false, ctr.isStrHash, ctr.keyNullable,
-		1024, nil, nil,
+		1024, false, nil, nil,
 	); err != nil {
 		return err
 	}
 
-	ctr.compares = make([]compare.Compare, len(orderSpecs))
-	for i, spec := range orderSpecs {
-		desc := spec.Flag&plan.OrderBySpec_DESC != 0
-		nullsLast := desc
-		if spec.Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-			nullsLast = false
-		} else if spec.Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-			nullsLast = true
-		}
-		typ := types.MustTypeFromPlan(spec.Expr.Typ)
-		// Top-N order keys must use the same total order as the window sorter.
-		// In particular, native float comparison is not a strict weak order for
-		// NaNs and can make the heap discard rows from the SQL-order prefix.
-		ctr.compares[i] = compare.NewOrder(typ, desc, nullsLast)
-		if ctr.compares[i] == nil {
-			return moerr.NewNotSupported(proc.Ctx, "unsupported partition Top-N order type "+typ.Oid.String())
-		}
-	}
-	return nil
+	// Top-N order keys must use the same total order as the window sorter.
+	ctr.compares, err = colexec.NewSQLCompares(orderSpecs)
+	return err
 }
 
 func (partition *Partition) callTopN(proc *process.Process) (vm.CallResult, error) {
@@ -258,6 +243,7 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 		}
 		ctr.orderEval.Vec[i] = vec
 	}
+	ctr.inputCols = vector.AppendSQLColumns(ctr.inputCols[:0], ctr.orderEval.Vec...)
 	// Keep expression-error behavior identical to the generic path even when
 	// the proven upper bound is zero, but do not retain or hash any row.
 	if ctr.limit == 0 {
@@ -271,11 +257,8 @@ func (ctr *topNContainer) consume(proc *process.Process, input *batch.Batch) err
 		ctr.retainedKeys = batch.NewWithSize(len(ctr.orderEval.Vec))
 		for i, vec := range ctr.orderEval.Vec {
 			ctr.retainedKeys.Vecs[i] = vector.NewVec(*vec.GetType(), proc.Mp())
-			ctr.compares[i].Set(0, ctr.retainedKeys.Vecs[i])
 		}
-	}
-	for i, cmp := range ctr.compares {
-		cmp.Set(1, ctr.orderEval.Vec[i])
+		ctr.retainedCols = vector.AppendSQLColumns(ctr.retainedCols[:0], ctr.retainedKeys.Vecs...)
 	}
 	partitionKeys := ctr.partitionEval.Vec
 
@@ -437,9 +420,6 @@ func (ctr *topNContainer) appendRow(proc *process.Process, input *batch.Batch, r
 		if err := ctr.retainedKeys.Vecs[i].UnionOne(ctr.orderEval.Vec[i], row, proc.Mp()); err != nil {
 			return 0, err
 		}
-		// Compare caches the fixed-column slice header. UnionOne may reallocate
-		// the vector, so refresh the retained side before heap comparisons.
-		ctr.compares[i].Set(0, ctr.retainedKeys.Vecs[i])
 	}
 	ctr.retained.AddRowCount(1)
 	ctr.retainedKeys.AddRowCount(1)
@@ -468,7 +448,8 @@ func (ctr *topNContainer) replaceRow(proc *process.Process, input *batch.Batch, 
 		if err := compactTopNVector(proc, ctr.retainedKeys, i, ctr.keyDead); err != nil {
 			return err
 		}
-		ctr.compares[i].Set(0, ctr.retainedKeys.Vecs[i])
+		// Compaction replaces the vector.
+		ctr.retainedCols[i] = vector.NewSQLColumn(ctr.retainedKeys.Vecs[i])
 	}
 	return nil
 }
@@ -507,30 +488,15 @@ func compactTopNVector(proc *process.Process, bat *batch.Batch, index int, deadB
 }
 
 func (ctr *topNContainer) compareInput(inputRow, retainedRow int64) int {
-	for _, cmp := range ctr.compares {
-		if result := cmp.Compare(1, 0, inputRow, retainedRow); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(ctr.inputCols, inputRow, ctr.retainedCols, retainedRow)
 }
 
 func (ctr *topNContainer) compareInputRows(left, right int64) int {
-	for _, cmp := range ctr.compares {
-		if result := cmp.Compare(1, 1, left, right); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(ctr.inputCols, left, ctr.inputCols, right)
 }
 
 func (ctr *topNContainer) compareRetained(left, right int64) int {
-	for _, cmp := range ctr.compares {
-		if result := cmp.Compare(0, 0, left, right); result != 0 {
-			return result
-		}
-	}
-	return 0
+	return ctr.compares.Compare(ctr.retainedCols, left, ctr.retainedCols, right)
 }
 
 func (ctr *topNContainer) emitGroup(proc *process.Process, result *vm.CallResult) error {
@@ -636,6 +602,8 @@ func (ctr *topNContainer) reset(proc *process.Process) {
 	ctr.hash.Free0()
 	ctr.groups = nil
 	ctr.compares = nil
+	ctr.inputCols = nil
+	ctr.retainedCols = nil
 	ctr.retainedDead = nil
 	ctr.keyDead = nil
 	if cap(ctr.tieNext) != 0 {

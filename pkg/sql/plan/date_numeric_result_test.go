@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -30,6 +29,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,7 +83,7 @@ func TestDateNumericSerializedExecution(t *testing.T) {
 				require.NoError(t, err)
 				defer executor.Free()
 				for _, mask := range [][]bool{nil, {false, true, true}, nil} {
-					result, err := executor.Eval(proc, []*batch.Batch{input}, mask)
+					result, err := executor.Eval(proc, []*batch.Batch{input}, boolSelection(mask))
 					require.NoError(t, err)
 					require.Equal(t, resultType, result.GetType().Oid)
 					var got int64

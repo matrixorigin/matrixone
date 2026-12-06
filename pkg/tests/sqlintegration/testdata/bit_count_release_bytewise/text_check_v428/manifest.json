@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "text_check",
+  "create_sql": "CREATE TABLE text_check (id INT PRIMARY KEY, d DOUBLE, payload VARCHAR(24),\n    b BIGINT AS (BIT_COUNT(CAST(d AS DOUBLE))) STORED, CONSTRAINT txt_ok CHECK (payload \u003c\u003e 'forbidden'))",
+  "schema_hash": "babd0e7de190f81b6d686b7a4cfa9bad6e8a1a53dbf8c0c6f719afba26e8f394",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "text_check",
+      "schema_hash": "babd0e7de190f81b6d686b7a4cfa9bad6e8a1a53dbf8c0c6f719afba26e8f394",
+      "objects": [
+        {
+          "name": "01a23847-3724-78f3-b2c3-75eb9669a460_00000",
+          "stats": "AaI4RzckePOyw3XrlmmkYAAAMDFhMjM4NDctMzcyNC03OGYzLWIyYzMtNzVlYjk2NjlhNDYwXzAwMDAwAcICAADJAQAAJwcAAAYAAAABAAAAAQAAAAAAAAAVAAAAAAAAAAAAAAAAAAAAAAAAAAAABAYAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FssEAADFCwAAAg==",
+          "tombstone": false,
+          "size": 1227,
+          "sha256": "3a560561d44ccc06d37341b9346d46fc297dd8d206c245bec0858ac2e4af6551",
+          "fixture_path": "objects/01a23847-3724-78f3-b2c3-75eb9669a460_00000"
+        }
+      ]
+    }
+  ]
+}

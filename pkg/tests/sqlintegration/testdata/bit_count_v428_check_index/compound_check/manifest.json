@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "compound_source",
+  "source_table": "compound",
+  "create_sql": "CREATE TABLE compound (id INT PRIMARY KEY, d DOUBLE,\nCONSTRAINT compound_and CHECK (BIT_COUNT(CAST(d AS DOUBLE)) \u003c 2 AND BIT_COUNT(CAST(d AS DOUBLE)) \u003e= 0),\nCONSTRAINT compound_or_not CHECK (NOT (BIT_COUNT(CAST(d AS DOUBLE)) \u003e= 2 OR BIT_COUNT(CAST(d AS DOUBLE)) \u003e 64 OR FALSE)),\nCONSTRAINT compound_xor CHECK (BIT_COUNT(CAST(d AS DOUBLE)) \u003e= 2 XOR BIT_COUNT(CAST(d AS DOUBLE)) \u003c= 64))",
+  "schema_hash": "614a87ebf72b45b00c3ffe0b8c86fdd6c7f1e7a06646460318217cdaad69fee3",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "compound",
+      "schema_hash": "614a87ebf72b45b00c3ffe0b8c86fdd6c7f1e7a06646460318217cdaad69fee3",
+      "objects": [
+        {
+          "name": "01a2356c-508a-7410-b84f-6f57b229a886_00000",
+          "stats": "AaI1bFCKdBC4T29XsimohgAAMDFhMjM1NmMtNTA4YS03NDEwLWI4NGYtNmY1N2IyMjlhODg2XzAwMDAwAc0BAABnAQAANwUAAAQAAAABAAAAAQAAAAAAAAAKAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FnQDAADZBwAAAg==",
+          "tombstone": false,
+          "size": 884,
+          "sha256": "9ef0f5cc5805053fcaae5ab4aa5fa1ff984263cb754308c465255fe741d58aa9",
+          "fixture_path": "objects/01a2356c-508a-7410-b84f-6f57b229a886_00000"
+        }
+      ]
+    }
+  ]
+}

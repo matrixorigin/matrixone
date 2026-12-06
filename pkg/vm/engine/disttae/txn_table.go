@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"math"
 	"slices"
 	"strings"
@@ -26,8 +25,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/util/resource"
+
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -54,9 +56,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/blockio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"go.uber.org/zap"
@@ -696,55 +697,48 @@ func (tbl *txnTable) MaxAndMinValuesUsePlannerColumns() bool {
 }
 
 func (tbl *txnTable) MaxAndMinValues(ctx context.Context) ([][2]any, []uint8, error) {
-	var (
-		err  error
-		part *logtailreplay.PartitionState
-	)
-	if part, err = tbl.getPartitionState(ctx); err != nil {
+	part, err := tbl.getPartitionState(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
 
 	var inited bool
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	cols := tableDef.GetCols()
 	dataLength := len(cols) - 1
 
 	tableVal := make([][2]any, dataLength)
 	tableTypes := make([]uint8, dataLength)
 	zms := make([]objectio.ZoneMap, dataLength)
 
-	var meta objectio.ObjectDataMeta
-	var objMeta objectio.ObjectMeta
 	fs, err := fileservice.Get[fileservice.FileService](
 		tbl.getTxn().proc.Base.FileService,
 		defines.SharedFileServiceName)
 	if err != nil {
 		return nil, nil, err
 	}
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
-		var err error
 		location := obj.Location()
-		if objMeta, err = objectio.FastLoadObjectMeta(objCtx, &location, false, fs); err != nil {
+		objMeta, err := objectio.FastLoadObjectMeta(objCtx, &location, false, fs)
+		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
-		meta = objMeta.MustDataMeta()
-		if inited {
-			for idx := range zms {
-				zm := meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap()
-				if !zm.IsInited() {
-					continue
-				}
+		meta := objMeta.MustDataMeta()
+		for idx := range zms {
+			col, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(cols[idx].Seqnum))
+			if err != nil {
+				return err
+			}
+			zm := col.ZoneMap()
+			if !inited || (zm.IsInited() && !zms[idx].IsInited()) {
+				zms[idx] = zm.Clone()
+				tableTypes[idx] = uint8(cols[idx].Typ.Id)
+			} else {
 				index.MergeZM(zms[idx], zm)
 			}
-		} else {
-			for idx := range zms {
-				zms[idx] = meta.MustGetColumn(uint16(cols[idx].Seqnum)).ZoneMap().Clone()
-				tableTypes[idx] = uint8(cols[idx].Typ.Id)
-			}
-			inited = true
 		}
+		inited = true
 
 		return nil
 	}
@@ -777,7 +771,12 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 
-	cols := tbl.GetTableDef(ctx).GetCols()
+	tableDef := tbl.GetTableDef(ctx)
+	cols := tableDef.GetCols()
+	var readSpec *objectio.ColumnReadSpec
+	if !visitTombstone {
+		readSpec = objectio.NewColumnReadSpecFromTableDef(tableDef)
+	}
 	found := false
 	n := 0
 	for _, c := range cols {
@@ -806,7 +805,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		return nil, err
 	}
 	infoList := make([]*plan.MetadataScanInfo, 0, state.ApproxDataObjectsNum())
-	var updateMu sync.Mutex
 	onObjFn := func(objCtx context.Context, obj objectio.ObjectEntry) error {
 		createTs, err := obj.CreateTime.Marshal()
 		if err != nil {
@@ -819,7 +817,7 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 
 		location := obj.Location()
 		objName := location.Name().String()
-		if name == AllColumns && obj.StatsValid() {
+		if name == AllColumns && readSpec == nil && obj.StatsValid() {
 			// no need to load object meta
 			for _, col := range needCols {
 				infoList = append(infoList, &plan.MetadataScanInfo{
@@ -843,13 +841,14 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		if err != nil {
 			return err
 		}
-		updateMu.Lock()
-		defer updateMu.Unlock()
 		meta := objMeta.MustDataMeta()
 		rowCnt := int64(meta.BlockHeader().Rows())
 
 		for _, col := range needCols {
-			colMeta := meta.MustGetColumn(uint16(col.Seqnum))
+			colMeta, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(col.Seqnum))
+			if err != nil {
+				return err
+			}
 			infoList = append(infoList, &plan.MetadataScanInfo{
 				ColName:      col.Name,
 				IsHidden:     col.Hidden,
@@ -877,14 +876,6 @@ func (tbl *txnTable) GetColumMetadataScanInfo(ctx context.Context, name string, 
 		visitTombstone,
 	); err != nil {
 		return nil, err
-	}
-
-	var logStr string
-	for i, col := range needCols {
-		if i > 0 {
-			logStr += ", "
-		}
-		logStr += col.GetName()
 	}
 
 	return infoList, nil
@@ -1229,7 +1220,8 @@ func (tbl *txnTable) countSingleTombstoneObject(
 
 	// Read only rowid column, no need for commit timestamp
 	attrs := objectio.GetTombstoneAttrs(objectio.HiddenColumnSelection_None)
-	persistedDeletes := containers.NewVectors(len(attrs))
+	var persistedDeletes batch.Batch
+	persistedDeletes.InitVectors(len(attrs))
 
 	var readErr error
 
@@ -1238,13 +1230,13 @@ func (tbl *txnTable) countSingleTombstoneObject(
 			var release func()
 			// cnCreated=true because uncommitted tombstones are always CN-created
 			if _, release, readErr = ioutil.ReadDeletes(
-				ctx, blk.MetaLoc[:], fs, true, persistedDeletes, nil,
+				ctx, blk.MetaLoc[:], fs, true, &persistedDeletes, nil,
 			); readErr != nil {
 				return false
 			}
 			defer release()
 
-			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](&persistedDeletes[0])
+			rowIds := vector.MustFixedColNoTypeCheck[types.Rowid](persistedDeletes.Vecs[0])
 
 			// Cache visibility check result for consecutive rowids from same object
 			var lastObjId types.Objectid
@@ -1315,7 +1307,7 @@ func (tbl *txnTable) getObjList(ctx context.Context, rangesParam engine.RangesPa
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			//if need to shuffle objects
-			if plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			objRelData.AppendObj(&obj.ObjectStats)
@@ -1378,8 +1370,8 @@ func (tbl *txnTable) doRanges(ctx context.Context, rangesParam engine.RangesPara
 			logutil.Info(
 				"txn.table.ranges.log",
 				zap.String("name", tbl.tableDef.Name),
-				zap.String("exprs", plan2.FormatExprs(
-					rangesParam.BlockFilters, plan2.FormatOption{
+				zap.String("exprs", util.FormatExprs(
+					rangesParam.BlockFilters, util.FormatOption{
 						ExpandVec: false,
 						MaxDepth:  5,
 					},
@@ -1471,7 +1463,7 @@ func (tbl *txnTable) rangesOnePart(
 	if done, err = readutil.TryFastFilterBlocksWithZone(
 		ctx,
 		tbl.db.op.SnapshotTS(),
-		tbl.tableDef,
+		tableDef,
 		rangesParam,
 		state,
 		nil,
@@ -1491,9 +1483,9 @@ func (tbl *txnTable) rangesOnePart(
 		logutil.Info(
 			"SLOW-RANGES:",
 			zap.String("table", tbl.tableDef.Name),
-			zap.String("exprs", plan2.FormatExprs(
+			zap.String("exprs", util.FormatExprs(
 				rangesParam.BlockFilters,
-				plan2.FormatOption{
+				util.FormatOption{
 					ExpandVec:       true,
 					ExpandVecMaxLen: 2,
 					MaxDepth:        5,
@@ -1545,12 +1537,31 @@ func (tbl *txnTable) rangesOnePart(
 	}
 
 	errCtx := errutil.ContextWithNoReport(ctx, true)
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tableDef)
+	matches := func(meta objectio.BlockHeaderMeta) (bool, error) {
+		var source objectio.ColumnMetaFetcher = meta
+		var fetcher *objectio.EvolvedColumnMetaFetcher
+		if readSpec != nil {
+			fetcher = readSpec.WrapColumnMetaFetcher(meta)
+			source = fetcher
+		}
+		for _, expr := range rangesParam.BlockFilters {
+			ok := colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, source, columnMap, zms, vecs)
+			if fetcher != nil && fetcher.Err() != nil {
+				return false, fetcher.Err()
+			}
+			if !ok {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 
 	if err = ForeachSnapshotObjects(
 		tbl.db.op.SnapshotTS(),
 		func(obj objectio.ObjectEntry, isCommitted bool) (err2 error) {
 			// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-			if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, &obj.ObjectStats) {
+			if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, &obj.ObjectStats) {
 				return
 			}
 			var meta objectio.ObjectDataMeta
@@ -1570,14 +1581,9 @@ func (tbl *txnTable) rangesOnePart(
 
 				// here we only eval expr on the object meta if it has more than one blocks
 				if meta.BlockCount() > 2 {
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(
-							errCtx, proc, expr, meta, columnMap, zms, vecs,
-						) {
-							skipObj = true
-							break
-						}
-					}
+					var ok bool
+					ok, err2 = matches(meta)
+					skipObj = !ok
 				}
 			}
 			if skipObj {
@@ -1599,13 +1605,11 @@ func (tbl *txnTable) rangesOnePart(
 				skipBlk := false
 
 				if auxIdCnt > 0 {
-					// eval filter expr on the block
-					for _, expr := range rangesParam.BlockFilters {
-						if !colexec.EvaluateFilterByZoneMap(errCtx, proc, expr, blkMeta, columnMap, zms, vecs) {
-							skipBlk = true
-							break
-						}
+					var ok bool
+					if ok, err2 = matches(blkMeta); err2 != nil {
+						return false
 					}
+					skipBlk = !ok
 
 					// if the block is not needed, skip it
 					if skipBlk {
@@ -1982,9 +1986,113 @@ func (tbl *txnTable) UpdateConstraint(ctx context.Context, c *engine.ConstraintD
 	if err != nil {
 		return err
 	}
+	if updated, err := tbl.updateCreatingConstraint(ctx, c, ct); updated || err != nil {
+		return err
+	}
 	req := api.NewUpdateConstraintReq(tbl.db.databaseId, tbl.tableId, string(ct))
-
 	return tbl.AlterTable(ctx, c, []*api.AlterTableReq{req})
+}
+
+// A CREATE and its initial FK updates belong to one statement. Before that
+// statement ends, its private mo_tables INSERT can carry the final constraint
+// without deleting and regenerating every column and logical-ID index row.
+// Earlier-statement creates keep the ALTER path and its rollback history.
+func (tbl *txnTable) updateCreatingConstraint(ctx context.Context, constraint *engine.ConstraintDef, encoded []byte) (bool, error) {
+	if tbl.source.Valid() || tbl.fake || tbl.remoteWorkspace || catalog.IsSystemTable(tbl.tableId) {
+		return false, nil
+	}
+	previous := new(engine.ConstraintDef)
+	if err := previous.UnmarshalBinary(tbl.constraint); err != nil {
+		return false, err
+	}
+	withoutReferences := func(def *engine.ConstraintDef) ([]byte, error) {
+		stable := new(engine.ConstraintDef)
+		for _, entry := range def.Cts {
+			switch entry.(type) {
+			case *engine.ForeignKeyDef, *engine.RefChildTableDef:
+			default:
+				stable.Cts = append(stable.Cts, entry)
+			}
+		}
+		return stable.MarshalBinary()
+	}
+	oldStable, err := withoutReferences(previous)
+	if err != nil {
+		return false, err
+	}
+	newStable, err := withoutReferences(constraint)
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(oldStable, newStable) {
+		return false, nil
+	}
+	txn := tbl.getTxn()
+	txn.beginCatalogMutation()
+	defer txn.endCatalogMutation()
+	txn.Lock()
+	defer txn.Unlock()
+	key := genTableKey(tbl.accountId, tbl.tableName, tbl.db.databaseId, tbl.db.databaseName)
+	txn.tableOps.RLock()
+	ops := txn.tableOps.names[key]
+	current := len(ops) != 0 && ops[len(ops)-1].kind == INSERT &&
+		ops[len(ops)-1].statementId == txn.statementID &&
+		ops[len(ops)-1].payload == tbl
+	created, exists := txn.tableOps.creatdInTxn[tbl.tableId]
+	txn.tableOps.RUnlock()
+	if !current || !exists || created != txn.statementID {
+		return false, nil
+	}
+	start := 0
+	if txn.statementID > 0 {
+		start = txn.offsets[txn.statementID-1]
+	}
+	for i := len(txn.writes) - 1; i >= start; i-- {
+		entry := &txn.writes[i]
+		if entry.typ != INSERT || entry.databaseId != catalog.MO_CATALOG_ID ||
+			entry.tableId != catalog.MO_TABLES_ID || entry.bat == nil || entry.fileName != "" {
+			continue
+		}
+		bat := entry.bat
+		ids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[catalog.MO_TABLES_REL_ID_IDX+1])
+		for row, id := range ids {
+			if id != tbl.tableId {
+				continue
+			}
+			// A pending deletion means this catalog generation is already
+			// being replaced. Its owning mutation must retain the normal path.
+			if len(txn.batchSelectList[bat]) != 0 {
+				return false, nil
+			}
+			slot := catalog.MO_TABLES_CONSTRAINT_IDX + 1
+			value, err := bat.Vecs[slot].CloneToFlatCompact(txn.workspaceMP())
+			if err != nil {
+				return true, err
+			}
+			if err = vector.SetBytesAt(value, row, encoded, txn.workspaceMP()); err != nil {
+				value.Free(txn.workspaceMP())
+				return true, err
+			}
+			// The primary key and row layout are unchanged. Preserve their
+			// probe index while replacing only the owned constraint vector.
+			txn.unaccountWorkspaceEntryLocked(entry)
+			bat.Vecs[slot].Free(txn.workspaceMP())
+			bat.Vecs[slot] = value
+			txn.accountWorkspaceEntryLocked(entry)
+			defs := make([]engine.TableDef, 0, len(tbl.defs)+1)
+			for _, def := range tbl.defs {
+				if _, isConstraint := def.(*engine.ConstraintDef); !isConstraint {
+					defs = append(defs, def)
+				}
+			}
+			defs = append(defs, constraint)
+			tbl.defs = defs
+			tbl.constraint = encoded
+			tbl.refreshTableDef(ctx)
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (tbl *txnTable) isCreatedInTxn(_ context.Context) (bool, error) {
@@ -2026,6 +2134,23 @@ func validateReplaceDefVersion(current uint32, replaceDef *api.AlterTableReplace
 }
 
 func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq) error {
+	return tbl.alterTable(ctx, c, reqs, tbl.owner)
+}
+
+// RenameAsReplacement publishes a private replica using the original relation from the DDL transaction.
+func (tbl *txnTable) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
+	original := unwrapTxnTable(source)
+	if original == nil {
+		return moerr.NewInternalErrorf(ctx, "ALTER COPY requires a disttae source relation, got %T", source)
+	}
+	if original.accountId != tbl.accountId || original.db.databaseId != tbl.db.databaseId || original.getTxn() != tbl.getTxn() {
+		return moerr.NewInternalError(ctx, "ALTER COPY source and replacement must belong to the same database and transaction")
+	}
+	req := api.NewRenameTableReq(tbl.db.databaseId, tbl.tableId, tbl.tableName, original.tableName)
+	return tbl.alterTable(ctx, nil, []*api.AlterTableReq{req}, original.owner)
+}
+
+func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, reqs []*api.AlterTableReq, owner uint32) error {
 	tbl.getTxn().beginCatalogMutation()
 	defer tbl.getTxn().endCatalogMutation()
 	// AlterTale Inplace do not touch columns, we don't use NextSeqNum at the moment.
@@ -2061,6 +2186,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	var err error
 	var checkCstr []byte
 	oldTableName := tbl.tableName
+	oldOwner := tbl.owner
 	oldCreateSQL := tbl.createSql
 	olddefs := tbl.defs
 	oldVersion := tbl.version
@@ -2080,6 +2206,7 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	txn := tbl.getTxn()
 	restore := func() {
+		tbl.owner = oldOwner
 		for _, req := range reqs {
 			switch req.GetKind() {
 			case api.AlterKind_AddPartition:
@@ -2141,11 +2268,17 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 			appendDef = append(appendDef, c)
 		case api.AlterKind_RenameTable:
 			rename := req.GetRenameTable()
-			structuredChecks := false
-			for _, check := range tbl.extraInfo.Checks {
-				structuredChecks = structuredChecks || check != nil
-			}
-			if !structuredChecks && (tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel) {
+			if slices.ContainsFunc(tbl.extraInfo.Checks, func(c *plan.CheckDef) bool { return c != nil }) {
+				// The original CREATE can prove a released anonymous CHECK only
+				// while it still names this table. Persist that proof with the rename.
+				source := &plan.TableDef{
+					Name: tbl.tableName, DbName: tbl.db.databaseName,
+					Createsql: tbl.createSql, Checks: tbl.extraInfo.Checks,
+				}
+				source = plan2.RecoverGeneratedCheckOrdinals(ctx, source)
+				tbl.extraInfo.Checks = plan2.RenameTableCheckConstraintNames(ctx, source, rename.OldName, rename.NewName)
+				rename.Checks = api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
+			} else if tbl.relKind == "" || tbl.relKind == catalog.SystemOrdinaryRel {
 				createSQL, err := plan2.RenameLegacyCheckConstraintNames(ctx, tbl.createSql, rename.OldName, rename.NewName)
 				if err != nil {
 					return err
@@ -2160,13 +2293,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 				}
 			}
 			tbl.tableName = rename.NewName
-			// Generated CHECK names (<table>_chk_<n>) follow the table they were
-			// generated for. Without this the renamed table keeps owning the old
-			// table's generated names, and recreating a table under the old name
-			// trips ER_CHECK_CONSTRAINT_DUP_NAME (3822).
-			tbl.extraInfo.Checks = plan2.RenameGeneratedCheckConstraintNames(
-				tbl.extraInfo.Checks, rename.OldName, rename.NewName,
-			)
 		case api.AlterKind_ReplaceDef:
 			hasReplaceDef = true
 			replaceDefReq = req
@@ -2267,9 +2393,9 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 
 	//------------------------------------------------------------------------------------------------------------------
 	// 2. insert new table metadata
-	var preservedOwnership *tableCatalogOwnership
+	ownership := tableCatalogOwnership{creator: defines.GetUserId(ctx), owner: owner}
 	if replaceDefReq != nil && replaceDefReq.GetReplaceDef().GetPreserveOwnership() {
-		preservedOwnership = &tableCatalogOwnership{
+		ownership = tableCatalogOwnership{
 			creator:     replaceDefReq.GetReplaceDef().GetPreservedCreator(),
 			owner:       replaceDefReq.GetReplaceDef().GetPreservedOwner(),
 			createdTime: types.Timestamp(replaceDefReq.GetReplaceDef().GetPreservedCreatedTime()),
@@ -2280,10 +2406,11 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	// the hidden-table name would leave the old row and insert a duplicate.
 	if err := tbl.db.createWithID(
 		ctx, tbl.tableName, tbl.tableId, tbl.logicalId, true,
-		tbl.defs, !createdInTxn, tbl.extraInfo, preservedOwnership,
+		tbl.defs, !createdInTxn, tbl.extraInfo, ownership,
 	); err != nil {
 		return err
 	}
+	tbl.owner = ownership.owner
 	if createdInTxn {
 		// 3. adjust writes for the table
 		txn.Lock()
@@ -2292,17 +2419,6 @@ func (tbl *txnTable) AlterTable(ctx context.Context, c *engine.ConstraintDef, re
 	}
 
 	return nil
-}
-
-func (tbl *txnTable) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
-	if tbl.db.op.IsSnapOp() {
-		return moerr.NewInternalErrorNoCtx("cannot rename table in snapshot operation")
-	}
-	req := &api.AlterTableReq{}
-	if err := req.Unmarshal(constraint[0]); err != nil {
-		return err
-	}
-	return tbl.AlterTable(ctx, nil, []*api.AlterTableReq{req})
 }
 
 func (tbl *txnTable) TableColumns(ctx context.Context) ([]*engine.Attribute, error) {
@@ -2484,7 +2600,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var tombstones []objectio.ObjectStats
 	var snapshot types.TS
 	var offsetsScratch []int64
-	if txn.isCloneTxn {
+	if txn.isCloneTxn.Load() {
 		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
 		if len(tombstones) != 0 {
 			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
@@ -2513,6 +2629,12 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var stats []objectio.ObjectStats
 	var infoBat *batch.Batch
 	var rowsBat *batch.Batch
+	// One delete mask for every block of the object, reinitialized per block.
+	var deleteMask bitmap.Bitmap
+	deleteMask.Init(tbl.getTxn().proc.GetMPool())
+	defer deleteMask.Free()
+	readSpec := objectio.NewColumnReadSpecFromTableDef(tbl.GetTableDef(ctx))
+	readCtx := objectio.WithColumnReadSpec(tbl.getTxn().proc.Ctx, readSpec)
 
 	defer func() {
 		// The rows batch is the rewrite's scratch — its surviving rows
@@ -2532,6 +2654,8 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 		true,
 		nil,
 		func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
+			// The mask only needs to reach the last deleted row: rows past
+			// it are kept. (blkMeta is not loaded here.)
 			deletes := blockDeletes[blk.BlockID]
 			if len(tombstones) != 0 {
 				deletes, err = mergeTombstoneOffsets(ctx, fs, &snapshot, &blk.BlockID, tombstones, deletes, &offsetsScratch)
@@ -2539,16 +2663,22 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 					return false
 				}
 			}
-			slices.Sort(deletes)
+			var maskLen int64
+			for _, row := range deletes {
+				maskLen = max(maskLen, row+1)
+			}
+			if err = deleteMask.InitWithRows(maskLen, deletes, tbl.getTxn().proc.GetMPool()); err != nil {
+				return false
+			}
 			if rowsBat == nil {
 				rowsBat = batch.NewWithSize(len(tbl.seqnums))
 			}
 			rowsBat.CleanOnlyData()
 
 			if err = blockio.CopyBlockData(
-				tbl.getTxn().proc.Ctx,
+				readCtx,
 				blk.MetaLoc[:],
-				deletes,
+				&deleteMask,
 				tbl.seqnums,
 				tbl.typs,
 				rowsBat,
@@ -2604,6 +2734,46 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	bat, err = infoBat.Dup(tbl.getTxn().proc.Mp())
 
 	return bat, fileName, persisted, err
+}
+
+// writeClonedTombstoneRows imports deletes of objects already registered by the
+// clone. Ordinary Delete would compact these objects as uncommitted CN writes,
+// although clone borrows the committed source objects without rewriting them.
+func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Batch) error {
+	txn := tbl.getTxn()
+	if !txn.isCloneTxn.Load() {
+		return moerr.NewInternalErrorNoCtx("clone row deletion requires a clone transaction")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	copy, err := txn.copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
+	if err != nil {
+		return err
+	}
+	release := func() {
+		txn.takeWorkspaceCopy(copy)
+		copy.Clean(txn.workspaceMP())
+	}
+	rows := vector.MustFixedColWithTypeCheck[types.Rowid](copy.Vecs[0])
+	selected := make([]int64, 0, len(rows))
+	txn.Lock()
+	objects := txn.cnObjsSummary[tbl.tableId]
+	for i := range rows {
+		if _, exists := objects[*rows[i].BorrowObjectID()]; exists {
+			selected = append(selected, int64(i))
+		}
+	}
+	txn.Unlock()
+	if len(selected) == 0 {
+		release()
+		return nil
+	}
+	if err = copy.Permute(selected, txn.workspaceMP()); err != nil {
+		release()
+		return err
+	}
+	return tbl.writeTnPartitionCopy(ctx, copy, colexec.DeleteRowsAttrs)
 }
 
 func (tbl *txnTable) Delete(
@@ -2664,7 +2834,7 @@ func (tbl *txnTable) Delete(
 
 	default:
 		panic(moerr.NewInternalErrorNoCtxf(
-			"Unsupport type for table delete %s", common.MoBatchToString(bat, 100)))
+			"Unsupport type for table delete %s", batch.MoBatchToString(bat, 100)))
 	}
 }
 
@@ -2752,6 +2922,14 @@ func (tbl *txnTable) DelTableDef(ctx context.Context, def engine.TableDef) error
 
 func (tbl *txnTable) GetTableID(ctx context.Context) uint64 {
 	return tbl.tableId
+}
+
+func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
+	logicalID := tbl.logicalId
+	if logicalID == 0 {
+		logicalID = tbl.tableId
+	}
+	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
 }
 
 // GetTableName implements the engine.Relation interface.
@@ -3133,10 +3311,33 @@ func (tbl *txnTable) getPartitionState(ctx context.Context) (ps *logtailreplay.P
 // pkCommitTSMatchedInRange narrows PK hits with row-level commit-ts. The second
 // return value is false when the commit-ts vector is unavailable or unusable;
 // callers should keep the original conservative behavior in that case.
+// searchAndCheckCommitTS runs search over the PK column cacheVectors[0] and
+// reports whether a matching row's commit timestamp (cacheVectors[1], aborts
+// in cacheVectors[2]) lies in (from, to]. usable is false when the commit
+// timestamps cannot answer.
+func searchAndCheckCommitTS(
+	cacheVectors []*vector.Vector,
+	search objectio.ReadFilterSearchFuncType,
+	from, to types.TS,
+	mp *mpool.MPool,
+) (matched, usable bool, err error) {
+	var sels bitmap.Bitmap
+	defer sels.Free()
+	if err = sels.InitWithSize(int64(cacheVectors[0].Length()), mp.Base()); err != nil {
+		return
+	}
+	search(cacheVectors, &sels)
+	if sels.IsEmpty() {
+		return false, true, nil
+	}
+	matched, usable = pkCommitTSMatchedInRange(cacheVectors[1], cacheVectors[2], &sels, from, to)
+	return
+}
+
 func pkCommitTSMatchedInRange(
 	commitTSVec *vector.Vector,
 	abortVec *vector.Vector,
-	sels []int64,
+	sels *bitmap.Bitmap,
 	from, to types.TS,
 ) (bool, bool) {
 	if commitTSVec == nil {
@@ -3151,16 +3352,18 @@ func pkCommitTSMatchedInRange(
 	if err != nil {
 		return false, false
 	}
-	for _, sel := range sels {
-		if sel < 0 || int(sel) >= rowCount {
-			return false, false
-		}
+	if last := sels.Len(); last > int64(rowCount) && sels.CountRange(uint64(rowCount), uint64(last)) > 0 {
+		return false, false
+	}
+	itr := sels.IteratorValue()
+	for itr.HasNext() {
+		sel := int(itr.Next())
 		if abortColumn.IsPresent() {
-			if abortColumn.IsAborted(int(sel)) {
+			if abortColumn.IsAborted(sel) {
 				continue
 			}
 		}
-		ts := timestamps.At(int(sel))
+		ts := timestamps.At(sel)
 		if ts.GT(&from) && ts.LE(&to) {
 			return true, true
 		}
@@ -3234,6 +3437,13 @@ func (tbl *txnTable) PKPersistedBetween(
 	keys *vector.Vector,
 	checkTombstone bool,
 ) (changed bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if tbl.primarySeqnum < 0 {
+		// Without the physical key column, metadata cannot prove absence.
+		return true, nil
+	}
 	// A generated component of a composite primary key is not the stored
 	// primary-key vector. Keep the existing conservative policy until that
 	// caller can identify the component across the sharding boundary.
@@ -3294,7 +3504,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		return false, err
 	}
 	fs := tbl.getTxn().engine.fs
-	primaryIdx := tbl.primaryIdx
+	primarySeqnum := uint16(tbl.primarySeqnum)
 	// AnyIn/SubVecIn binary-search NULL-free vectors. Establish ordering
 	// before even the snapshot-only pruning, not just before row filtering.
 	if err := keys.InplaceSort(tbl.proc.Load().GetMPool()); err != nil {
@@ -3340,7 +3550,7 @@ func (tbl *txnTable) PKPersistedBetween(
 		// reset bloom filter to nil for each object
 		meta = objMeta.MustDataMeta()
 
-		zm := meta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+		zm := meta.MustGetColumn(primarySeqnum).ZoneMap()
 		if pkCheckZoneMapUsable(zm, keys.GetType()) && !zm.AnyIn(keys) {
 			return
 		}
@@ -3359,7 +3569,7 @@ func (tbl *txnTable) PKPersistedBetween(
 			func(blk objectio.BlockInfo, blkMeta objectio.BlockObject) bool {
 				var blockZM objectio.ZoneMap
 				if !blkMeta.IsEmpty() {
-					blockZM = blkMeta.MustGetColumn(uint16(primaryIdx)).ZoneMap()
+					blockZM = blkMeta.MustGetColumn(primarySeqnum).ZoneMap()
 				}
 				usableZM := pkCheckZoneMapUsable(blockZM, keys.GetType())
 				if usableZM && !blockZM.AnyIn(keys) {
@@ -3427,7 +3637,7 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	bytes, _ := keys.MarshalBinary()
 	colExpr := readutil.NewColumnExpr(0, plan2.MakePlan2Type(keys.GetType()), tbl.tableDef.Pkey.PkeyColName)
-	inExpr := plan2.MakeInExpr(
+	inExpr := util.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(keys.Length()),
@@ -3453,15 +3663,16 @@ func (tbl *txnTable) PKPersistedBetween(
 
 	buildUnsortedFilter := func() objectio.ReadFilterSearchFuncType {
 		inner := LinearSearchOffsetByValFactory(keys)
-		return func(cacheVectors containers.Vectors) []int64 {
+		return func(cacheVectors []*vector.Vector, out *bitmap.Bitmap) {
 			if len(cacheVectors) == 0 || cacheVectors[0].Length() == 0 {
-				return nil
+				return
 			}
-			return inner(&cacheVectors[0])
+			inner(cacheVectors[0], out)
 		}
 	}
 
-	cacheVectors := containers.NewVectors(3)
+	var cacheBat batch.Batch
+	cacheBat.InitVectors(3)
 	pkDef := tbl.tableDef.Cols[tbl.primaryIdx]
 	pkSeq := pkDef.Seqnum
 	pkType := plan2.ExprType2Type(&pkDef.Typ)
@@ -3509,17 +3720,14 @@ func (tbl *txnTable) PKPersistedBetween(
 				[]types.Type{pkType, objectio.TSType, types.T_bool.ToType()},
 				fs,
 				blk.MetaLocation(),
-				cacheVectors,
+				&cacheBat,
 				tbl.proc.Load().GetMPool(),
 				fileservice.Policy(0),
 			)
 			if err == nil {
-				sels := searchFunc(cacheVectors)
-				if len(sels) == 0 {
-					matched, usable = false, true
-				} else {
-					matched, usable = pkCommitTSMatchedInRange(&cacheVectors[1], &cacheVectors[2], sels, from, to)
-				}
+				matched, usable, err = searchAndCheckCommitTS(
+					cacheBat.Vecs, searchFunc, from, to, tbl.proc.Load().GetMPool(),
+				)
 				release()
 			}
 		}
@@ -3621,7 +3829,8 @@ func tombstonePKExistsInRange(
 				// column. Always use the unsorted-source search even when object
 				// metadata carries a sorted flag.
 				if isCNCreated {
-					hits, _, err := ioutil.LoadColumnDataBySearch(
+					var hits bitmap.Bitmap
+					_, err := ioutil.LoadColumnDataBySearch(
 						ctx,
 						objectio.TombstoneAttr_PK_SeqNum,
 						pkType,
@@ -3630,13 +3839,16 @@ func tombstonePKExistsInRange(
 						cachedSearch,
 						false,
 						nil,
+						&hits,
 						mp,
 						fileservice.Policy(0),
 					)
+					hit := err == nil && !hits.IsEmpty()
+					hits.Free()
 					if err != nil {
 						return readFailure()
 					}
-					if len(hits) > 0 {
+					if hit {
 						return true, "tombstone_cn_hit", nil
 					}
 					continue
@@ -3672,19 +3884,27 @@ func tombstonePKExistsInRange(
 			if isCNCreated {
 				vecCount = 2
 			}
-			tombVectors := containers.NewVectors(vecCount)
-			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, tombVectors, &pkType)
+			var tombBat batch.Batch
+			tombBat.InitVectors(vecCount)
+			_, release, err := ioutil.ReadDeletes(ctx, loc, fs, isCNCreated, &tombBat, &pkType)
 			if err != nil {
 				return readFailure()
 			}
-			pkVec := tombVectors[1]
-			hits := searchKeys(&pkVec)
-			if len(hits) > 0 {
+			pkVec := tombBat.Vecs[1]
+			var hits bitmap.Bitmap
+			if err = hits.InitWithSize(int64(pkVec.Length()), mp.Base()); err != nil {
+				release()
+				return false, "", err
+			}
+			searchKeys(pkVec, &hits)
+			if !hits.IsEmpty() {
 				if isCNCreated {
+					hits.Free()
 					release()
 					return true, "tombstone_cn_hit", nil
 				}
-				changed, ok := pkCommitTSMatchedInRange(&tombVectors[2], &tombVectors[3], hits, from, to)
+				changed, ok := pkCommitTSMatchedInRange(tombBat.Vecs[2], tombBat.Vecs[3], &hits, from, to)
+				hits.Free()
 				release()
 				if !ok || changed {
 					if ok {
@@ -3694,6 +3914,7 @@ func tombstonePKExistsInRange(
 				}
 				continue
 			}
+			hits.Free()
 			release()
 		}
 	}

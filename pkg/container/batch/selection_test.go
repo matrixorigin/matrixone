@@ -37,7 +37,7 @@ func TestBatchSelection(t *testing.T) {
 	}
 	bat.SetRowCount(6)
 	require.False(t, bat.HasSelection())
-	require.Nil(t, bat.SelectionMask(nil))
+	require.Nil(t, bat.Selection())
 
 	var selection bitmap.Bitmap
 
@@ -48,7 +48,7 @@ func TestBatchSelection(t *testing.T) {
 	require.True(t, bat.HasSelection())
 	require.Equal(t, 3, bat.RowCount())
 	require.Equal(t, 6, bat.PhysicalRowCount())
-	require.Equal(t, []bool{false, true, false, false, true, true}, bat.SelectionMask(nil))
+	require.Equal(t, []bool{false, true, false, false, true, true}, bat.Selection().ExpandBools(nil, 6))
 
 	var view Batch
 	bat.PhysicalView(&view)
@@ -64,11 +64,10 @@ func TestBatchSelection(t *testing.T) {
 	compact := NewWithSize(2)
 	compact.Vecs[0] = vector.NewVec(types.T_int64.ToType(), mp)
 	compact.Vecs[1] = vector.NewVec(types.T_varchar.ToType(), mp)
-	// Compacting without and with a row scratch gives the same rows; the
-	// scratch holds the selected rows and is reused by the next call.
-	var rows []int64
-	for _, scratch := range []*[]int64{nil, &rows, &rows} {
-		require.NoError(t, bat.CompactInto(compact, mp, scratch))
+	// Compacting twice gives the same rows: the destination is reset and
+	// refilled, and no row list is built.
+	for range 2 {
+		require.NoError(t, bat.CompactInto(compact, mp))
 		require.False(t, compact.HasSelection())
 		require.Equal(t, 3, compact.RowCount())
 		require.Equal(t, []int64{10, 40, 50}, vector.MustFixedColNoTypeCheck[int64](compact.Vecs[0]))
@@ -76,10 +75,6 @@ func TestBatchSelection(t *testing.T) {
 		require.True(t, compact.Vecs[1].IsNull(1))
 		require.Equal(t, "f", compact.Vecs[1].GetStringAt(2))
 	}
-	require.Equal(t, bat.SelectionRows(nil), rows)
-	reused := &rows[0]
-	require.NoError(t, bat.CompactInto(compact, mp, &rows))
-	require.Same(t, reused, &rows[0], "the row scratch is reused")
 
 	// Any explicit row count replaces the selection.
 	bat.ClearSelection()
@@ -213,15 +208,17 @@ func TestBatchReleasesFreeOwnSelection(t *testing.T) {
 func TestBatchRowOpsRejectSelectedBatch(t *testing.T) {
 	ctx := context.Background()
 	ops := map[string]func(dst, src *Batch, mask *bitmap.Bitmap, mp *mpool.MPool) error{
-		"Shrink": func(dst, _ *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Shrink([]int64{0}, false, mp) },
 		"ShrinkByMask": func(dst, _ *Batch, mask *bitmap.Bitmap, mp *mpool.MPool) error {
 			return dst.ShrinkByMask(mask, false, 0, mp)
 		},
-		"Shuffle":     func(dst, _ *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Shuffle([]int64{1, 0}, mp) },
+		"Permute":     func(dst, _ *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Permute([]int64{1, 0}, mp) },
 		"Union":       func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.Union(src, []int64{0}, mp) },
 		"UnionWindow": func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.UnionWindow(src, 0, 2, mp) },
 		"UnionOne":    func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return dst.UnionOne(src, 0, mp) },
-		"CloneTo":     func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return src.CloneTo(dst, mp) },
+		"UnionByMask": func(dst, src *Batch, mask *bitmap.Bitmap, mp *mpool.MPool) error {
+			return dst.UnionByMask(src, mask, mp)
+		},
+		"CloneTo": func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error { return src.CloneTo(dst, mp) },
 		"CloneSelectedColumnsTo": func(dst, src *Batch, _ *bitmap.Bitmap, mp *mpool.MPool) error {
 			return src.CloneSelectedColumnsTo([]int{0}, dst, mp)
 		},
@@ -234,7 +231,7 @@ func TestBatchRowOpsRejectSelectedBatch(t *testing.T) {
 			return err
 		},
 	}
-	oneBatch := map[string]bool{"Shrink": true, "ShrinkByMask": true, "Shuffle": true}
+	oneBatch := map[string]bool{"ShrinkByMask": true, "Permute": true}
 	for name, op := range ops {
 		for _, side := range []string{"dst", "src"} {
 			t.Run(name+"/"+side, func(t *testing.T) {

@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,7 +92,7 @@ func makeTestPages(n int) ([]*TransferHashPage, fileservice.IOVector, []*bytes.B
 	var marshalBufs []*bytes.Buffer
 
 	for j := 0; j < n; j++ {
-		id := &common.ID{BlockID: *objectio.NewBlockid(sid, uint16(j), 0)}
+		id := &ID{BlockID: *objectio.NewBlockid(sid, uint16(j), 0)}
 		page := &TransferHashPage{
 			id:      id,
 			ttl:     ttl,
@@ -314,7 +313,7 @@ func TestTransferPagePathPublicationBeforeCleanup(t *testing.T) {
 func TestTransferPage_TransferWithNoPath(t *testing.T) {
 	sid := objectio.NewSegmentid()
 	createdObjs := []*objectio.ObjectId{objectio.NewObjectidWithSegmentIDAndNum(sid, 2)}
-	id := &common.ID{BlockID: *objectio.NewBlockid(sid, 0, 0)}
+	id := &ID{BlockID: *objectio.NewBlockid(sid, 0, 0)}
 	page := &TransferHashPage{
 		id:      id,
 		ttl:     ttl,

@@ -24,11 +24,11 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"sync/atomic"
 	"unsafe"
 
 	_ "github.com/matrixorigin/matrixone/cgo"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -36,7 +36,7 @@ import (
 // CBloomFilter is a wrapper around the C implementation of a bloom filter.
 type CBloomFilter struct {
 	ptr    *C.bloomfilter_t
-	refcnt int32
+	refcnt refs.Count
 }
 
 // MAX_K_SEED is the maximum number of hash functions allowed by the C implementation.
@@ -134,6 +134,12 @@ func NewCBloomFilterWithProbability(rowcnt int64, probability float64) *CBloomFi
 	return NewCBloomFilter(uint64(nbit), uint32(k))
 }
 
+func newCBloomFilter(ptr *C.bloomfilter_t) *CBloomFilter {
+	bf := &CBloomFilter{ptr: ptr}
+	bf.refcnt.Store(1)
+	return bf
+}
+
 // NewCBloomFilter creates a new CBloomFilter with a specific number of bits (nbits)
 // and number of hash functions (k).
 func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
@@ -141,7 +147,7 @@ func NewCBloomFilter(nbits uint64, k uint32) *CBloomFilter {
 	if ptr == nil {
 		panic("C.bloomfilter_init: Failed to allocate C.bloomfilter_t")
 	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}
+	return newCBloomFilter(ptr)
 }
 
 // NewCBloomFilterWithSeed creates a new CBloomFilter with a specific number of bits (nbits),
@@ -151,30 +157,7 @@ func NewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) *CBloomFilter 
 	if ptr == nil {
 		panic("C.bloomfilter_init_with_seed: Failed to allocate C.bloomfilter_t")
 	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}
-}
-
-// TryNewCBloomFilterWithSeed is the admitted, optional-allocation variant.
-// Existing required-filter callers retain the original constructor contract.
-func TryNewCBloomFilterWithSeed(nbits uint64, k uint32, seed uint64) (*CBloomFilter, bool) {
-	if nbits == 0 || k == 0 || k > MAX_K_SEED {
-		return nil, false
-	}
-	ptr := C.bloomfilter_init_with_seed(C.uint64_t(nbits), C.uint32_t(k), C.uint64_t(seed))
-	if ptr == nil {
-		return nil, false
-	}
-	return &CBloomFilter{ptr: ptr, refcnt: 1}, true
-}
-
-// TestFixedVectorInto avoids allocating a result per probe batch. The caller
-// owns scratch; the filter must be immutable while it is tested concurrently.
-func (bf *CBloomFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bool {
-	if !bf.Valid() || v == nil || !v.GetType().IsFixedLen() || len(result) < v.Length() {
-		return false
-	}
-	bf.testFixedVector(v, nil, result)
-	return true
+	return newCBloomFilter(ptr)
 }
 
 func (bf *CBloomFilter) Ptr() *C.bloomfilter_t {
@@ -184,7 +167,7 @@ func (bf *CBloomFilter) Ptr() *C.bloomfilter_t {
 // Free releases the C memory allocated for the bloom filter.
 func (bf *CBloomFilter) Free() {
 	if bf != nil && bf.ptr != nil {
-		if atomic.AddInt32(&bf.refcnt, -1) == 0 {
+		if bf.refcnt.TryRelease() {
 			C.bloomfilter_free(bf.ptr)
 			bf.ptr = nil
 		}
@@ -193,7 +176,7 @@ func (bf *CBloomFilter) Free() {
 
 // Share the CBloomfilter and increment the reference counter
 func (bf *CBloomFilter) SharePointer() *CBloomFilter {
-	atomic.AddInt32(&bf.refcnt, 1)
+	bf.refcnt.Add(1)
 	return bf
 }
 
@@ -296,7 +279,7 @@ func (bf *CBloomFilter) Unmarshal(data []byte) error {
 		return moerr.NewInternalErrorNoCtx("Failed to unmarshal bloomfilter")
 	}
 	bf.ptr = ptr
-	atomic.StoreInt32(&bf.refcnt, 1)
+	bf.refcnt.Store(1)
 	return nil
 }
 
@@ -498,12 +481,8 @@ func (bf *CBloomFilter) testAndAddVarlenaVector(v *vector.Vector, callBack func(
 	runtime.KeepAlive(nullptr)
 }
 
-func (bf *CBloomFilter) testFixedVector(v *vector.Vector, callBack func(bool, bool, int), scratch ...[]uint8) []uint8 {
+func (bf *CBloomFilter) testFixedVector(v *vector.Vector, callBack func(bool, bool, int)) []uint8 {
 	if v.IsConstNull() {
-		if len(scratch) > 0 {
-			clear(scratch[0][:v.Length()])
-			return scratch[0][:v.Length()]
-		}
 		return emitConstNull(v, callBack)
 	}
 	nitem, isConst := vecPhysCount(v)
@@ -525,23 +504,11 @@ func (bf *CBloomFilter) testFixedVector(v *vector.Vector, callBack func(bool, bo
 		}
 	}
 
-	var physResults []uint8
-	if len(scratch) > 0 {
-		physResults = scratch[0][:nitem]
-	} else {
-		physResults = make([]uint8, nitem)
-	}
+	physResults := make([]uint8, nitem)
 	C.bloomfilter_test_fixed(bf.ptr, unsafe.Pointer(&fixedData[0]), C.size_t(len(fixedData)), C.size_t(typeSize), C.size_t(nitem), nullptr, nulllen, unsafe.Pointer(&physResults[0]))
 	runtime.KeepAlive(fixedData)
 	runtime.KeepAlive(nullptr)
 
-	if isConst && len(scratch) > 0 {
-		value := physResults[0]
-		for i := range v.Length() {
-			scratch[0][i] = value
-		}
-		return scratch[0][:v.Length()]
-	}
 	return broadcastResults(v, physResults, isConst, callBack)
 }
 

@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +38,7 @@ import (
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
@@ -292,7 +292,7 @@ func TestStringAssignmentWarningAttemptDiscard(t *testing.T) {
 	require.NoError(t, result.PreExtendAndReset(1))
 
 	require.NoError(t, planfunction.NewAssignIgnoreCast(
-		[]*vector.Vector{source, destination}, result, proc, 1, nil))
+		[]*vector.Vector{source, destination}, result, proc, 1))
 	total, warnings := attempt.collector.SnapshotWarnings()
 	require.Equal(t, uint64(1), total)
 	require.Len(t, warnings, 1)

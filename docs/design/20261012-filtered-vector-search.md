@@ -82,7 +82,7 @@ resumable cursor (`IvfSearchCursor`), so its widening continues.
 | `iterative` | `pre` whose search widens while the page is short, up to `max_itopk` / `max_nprobe` |
 | `include` | alias of `iterative` on every index (ivfflat's earlier name for it, #24168) |
 | `auto` | `ADAPTIVE_TOP [post, pre, force]`: the next branch runs when the previous one is short |
-| `force` | exact search without the vector index |
+| `force` | exact search over the rows whose vector is not NULL, without the vector index |
 
 How each index runs the filter inside its search:
 
@@ -95,6 +95,24 @@ How each index runs the filter inside its search:
 `mode=include` is accepted as an alias of `iterative` for compatibility. Every vector index supports `pre`,
 `iterative` and `auto`; the capability check is by interface (below), so an index that supports
 neither membership nor an index filter rejects them.
+
+### NULL vectors
+
+A NULL vector is never a nearest-neighbor candidate: no index holds an entry for it that a
+search returns. "The vector" of a query is each column argument of the distance function of
+its first `ORDER BY` key, or of the select-list expression that key names.
+
+| query | rows whose vector is NULL |
+|---|---|
+| `BY RANK`, any mode, either direction, with or without an index; joins, `UNION`, `GROUP BY` and window functions included (a window function is computed over the rows whose vector is not NULL) | never returned |
+| no `BY RANK`; the first key is an ascending distance function, the query has `LIMIT`, and the column has a vector index whose metric serves the function | never returned, whichever plan runs: the index search, an `auto` branch, the exact sort |
+| no `BY RANK`, otherwise (`DESC`, another metric, no index on the column, no `LIMIT`, not a distance function) | returned in SQL order |
+
+`force` is the exact result over the rows whose vector is not NULL; `auto`'s qualifying rows
+are those rows. `LIMIT` and `OFFSET` count only those rows: pages of one query in any mode
+concatenate to the larger page, and `auto` returns `min(LIMIT, max(m - OFFSET, 0))` rows for
+`m` qualifying rows. A NULL query vector makes every distance NULL; comparing it with `force` is
+the oracle.
 
 ### Knobs
 
@@ -270,10 +288,13 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 - `pre`, `post` and the default mode search one round of `nprobe` lists. `post` with a filter on
   an INCLUDE column builds `ADAPTIVE_TOP [post, force]` where a non-empty `post` page wins, so an
   empty page runs the exact sort.
-- `auto`: the `post` branch probes `ceil(nprobe × sqrt(1 / selectivity))` lists, at least `nprobe`
-  and at most `n_lists`, from the scan's estimated filter selectivity. `nprobe` is the `nprobe`
-  option when set, else `probe_limit`: `'mode=auto', 'nprobe=4'` at selectivity 0.25 probes 8
-  lists. Without a selectivity estimate or the list count, the branch probes `nprobe` lists.
+- `auto`: the `post` and `pre` index branches each use one round with the same probe budget.
+  The budget is `ceil(nprobe × sqrt(1 / selectivity))`, clamped to `[nprobe, n_lists]`, using
+  the scan's estimated filter selectivity. The base is the `nprobe` option when set, or
+  `probe_limit` otherwise. At selectivity 0.25, `'mode=auto', 'nprobe=4'` gives both branches
+  a budget of 8 lists if the index has at least 8 lists. Without a selectivity estimate or
+  list count, both use the base budget. The all-list exception above still applies to
+  membership sets of at most 100 keys.
 - `iterative`: `ivfflat.IterativeSearch` (`pkg/vectorindex/ivfflat/iterative.go`) runs in the
   reader (`plan_reader.go`). Each further round continues the cursor with twice the previous
   round's lists (at most 4096 per round) until the reader holds the candidate budget (at most
@@ -308,7 +329,7 @@ indexed rows (hnsw) or `n_lists` lists (ivfflat).
 | ivfflat | as ivfpq; with a filter on an INCLUDE column, never empty in a bare top-k | the `nprobe` lists hold too few qualifying rows, also when only a few rows pass a filter on INCLUDE columns and the primary key (it runs in the search; no exact membership set); never for 100 keys or fewer through membership | `max_nprobe < n_lists` reached, or the search split across readers; never for 100 keys or fewer | as hnsw | never |
 
 `auto` runs `force` after a short `pre` (or a short `post` when it has no pre branch), and
-`force` is never short.
+`force` is never short. Qualifying rows exclude rows whose vector is NULL (NULL vectors, above).
 
 ## Architecture
 
@@ -487,6 +508,7 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 | 20 | On cagra and ivfpq a filter outside the INCLUDE columns in `pre` and `iterative` builds the PRE shape, whose producer scan also applies the INCLUDE filter, and the default mode does not; `iterative` fills the page with qualifying rows (the `force` rows, up to PQ ranking on ivfpq) and an `id IN (subquery)` membership join returns the `force` rows; the GPU mask ANDs a cbitmap, CRoaring or sorted64 membership with the predicates and deletes, also on a shard slice, and rejects other kinds and an index without `host_ids`. | `gpu_cases/vector/vector_filtered_search_gpu.sql`; `cgo/cuvs/test/filter_test.cu` `EvalFilterMembershipTest`, `cagra_test.cu` / `ivf_pq_test.cu` `FilteredSearchAppliesMembership`; `pkg/common/docfilter/cmembership_test.go` `TestNewForCPicksByEstimate`, `TestNewForCAdmissionDenied` |
 | 21 | `pre` and `iterative` with a `nextval` filter return the `force` rows and advance the sequence once per row, on all four indexes. | `cases/vector/vector_filtered_search_hnsw.sql`, `cases/vector/vector_filtered_search_ivfflat.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/sql/plan/vector_pre_replay_test.go` `TestVectorPreVolatileFilterRunsOnce` |
 | 22 | `itopk` at the largest unsigned 64-bit value returns `LIMIT` rows on hnsw, ivfflat (INCLUDE columns) and ivfpq, in the default mode and `pre`; on cagra it is an error (above 1024). | `cases/vector/vector_filtered_search_knobs.sql`, `gpu_cases/vector/vector_filtered_search_gpu.sql`; `pkg/vectorindex/ivfflat` `TestIvfSearchIncludeModeOversizedRoundLimit`, `TestSortAndLimitExactResultsOversizedLimit`, `TestScanEntriesOversizedLimitKeepsStorageTopK` |
+| 23 | Rows whose vector is NULL: a `BY RANK` query returns none in `auto`, `post`, `pre` and `force`, under `DESC`, through an alias, an argument alias, a join, `UNION ALL`, `GROUP BY` and a window function in the select list (whose values match the `v IS NOT NULL` query), and `LIMIT`/`OFFSET` pages count only rows with a vector; without `BY RANK` an ivfflat-indexed column returns none in the default mode, `pre`, implicit `auto`, with a tie-break key and over a join; `DESC`, another metric, an unindexed column and no `LIMIT` keep them. | `cases/vector/vector_null_vector_rank.sql`, `cases/vector/vector_ivf_equi_join.sql`; `pkg/sql/plan/apply_indices_vector_null_test.go` (hnsw, ivfflat plans) |
 
 ## Decision log
 
@@ -520,6 +542,12 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
 - With `gpu_mode` on, cagra and ivfpq never fall back to a CPU search.
 - A session knob is written only into a scan of an algorithm that uses it, so a fulltext search
   does not require `vectorscan.SearchKnobsProtocolVersion`.
+- 2026-12-03 (#33766, #33769): rows whose vector is NULL follow "NULL vectors" above. One rule
+  for every mode and plan replaces per-path behavior, under which `auto` returned NULL-vector
+  rows only when it fell back to the exact sort and `force` returned them while index modes did
+  not. The NULL-candidate scan of #33597 is reverted (#33768). Without `BY RANK` the rule keys on
+  the index existing for the column and metric, not on the plan the optimizer picks, so the
+  rows do not depend on statistics. A query that no index can serve keeps SQL semantics.
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped

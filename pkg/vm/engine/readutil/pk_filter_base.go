@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -617,26 +618,41 @@ func constructBaseSortKeyFilter(
 	return
 }
 
-// unmarshalPKInVector establishes the ordering invariant required by block
-// read filters, zonemap IN evaluation and ordered IN set merging.  SQL NULL can
-// never make an IN predicate TRUE for a non-null primary key, so dropping NULL
-// entries is both conservative and avoids preserving an otherwise unsorted
-// nullable constant vector.  UnmarshalBinary is zero-copy; only mutate an
-// a private copy so the shared serialized plan expression remains immutable.
-func unmarshalPKInVector(data []byte) (ret *vector.Vector, err error) {
+// decodePKInVector validates and decodes the shared payload without removing
+// NULLs, sorting or serializing. Metadata-only callers therefore do not pay the
+// normalization cost. The returned vector is a read-only reference with a nil
+// pool and must be released with Free(nil).
+func decodePKInVector(data []byte) (*vector.Vector, error) {
 	if err := validatePKInVectorEncoding(data); err != nil {
 		return nil, err
 	}
 	vec := vector.NewVec(types.T_any.ToType(), nil)
 	if err := vec.UnmarshalBinary(data); err != nil {
+		vec.Free(nil)
 		return nil, err
 	}
 	if err := validatePKInVectorShape(vec); err != nil {
+		vec.Free(nil)
+		return nil, err
+	}
+	return vec, nil
+}
+
+// unmarshalPKInVector establishes the ordering invariant required by block
+// read filters, zonemap IN evaluation and ordered IN set merging.  SQL NULL can
+// never make an IN predicate TRUE for a non-null primary key, so dropping NULL
+// entries is both conservative and avoids preserving an otherwise unsorted
+// nullable constant vector.  UnmarshalBinary is zero-copy; only mutate an
+// mutate only a private copy so the shared serialized plan expression remains immutable.
+func unmarshalPKInVector(data []byte) (*vector.Vector, error) {
+	vec, err := decodePKInVector(data)
+	if err != nil {
 		return nil, err
 	}
 	if !vec.IsConst() && vec.GetSorted() && !vec.GetNulls().Any() {
 		return vec, nil
 	}
+	vec.Free(nil)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	return normalizePKInVectorPayload(data, mp)
@@ -816,13 +832,15 @@ func normalizePKInVector(vec *vector.Vector, mp *mpool.MPool) error {
 		return nil
 	}
 	if vec.GetNulls().Any() {
-		sels := make([]int64, 0, vec.Length()-vec.GetNulls().Count())
-		for row := 0; row < vec.Length(); row++ {
-			if !vec.IsNull(uint64(row)) {
-				sels = append(sels, int64(row))
-			}
+		// Drop the NULL rows. The mask is a copy: shrinking rewrites the
+		// vector's own null bitmap.
+		var nullRows bitmap.Bitmap
+		nullRows.Init(mp)
+		defer nullRows.Free()
+		if err := nullRows.InitWith(vec.GetNulls().GetBitmap(), mp); err != nil {
+			return err
 		}
-		if err := vec.Shrink(sels, false, mp); err != nil {
+		if err := vec.ShrinkByMask(&nullRows, true, 0, mp); err != nil {
 			return err
 		}
 	}

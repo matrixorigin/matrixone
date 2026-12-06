@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/log"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -71,7 +72,7 @@ func newWaiter() *waiter {
 		conflictKey:   &atomic.Pointer[[]byte]{},
 		lt:            &atomic.Pointer[localLockTable]{},
 		status:        &atomic.Int32{},
-		refCount:      &atomic.Int32{},
+		refCount:      &refs.Count{},
 		c:             make(chan notifyValue, 1),
 		enableChecker: enableChecker,
 	}
@@ -96,7 +97,7 @@ type waiter struct {
 	conflictKey   *atomic.Pointer[[]byte]
 	lt            *atomic.Pointer[localLockTable]
 	status        *atomic.Int32
-	refCount      *atomic.Int32
+	refCount      *refs.Count
 	c             chan notifyValue
 	event         event
 	waitAt        atomic.Value
@@ -165,11 +166,7 @@ func (w *waiter) close(
 	if w.enableChecker {
 		logCloseWaiter(logger, info, w.txn.TxnID, w)
 	}
-	n := w.refCount.Add(-1)
-	if n < 0 {
-		panic("BUG: invalid ref count, " + w.String())
-	}
-	if n == 0 {
+	if w.refCount.Release() {
 		reuse.Free(w, nil)
 	}
 }
@@ -314,10 +311,8 @@ func (w *waiter) notify(
 	return w.notifyWithEvent(value, logger, true)
 }
 
-// notifyWithoutEvent is used by waiterEvents.check, which already runs on the
-// event-consumer goroutine. Sending back into its own bounded eventC can
-// self-deadlock when the channel is full; the checker instead resumes the lock
-// context directly after releasing waiterEvents.mu.
+// notifyWithoutEvent transfers the timeout result to the waiter.
+// The checker resumes the lock context directly after releasing waiterEvents.mu.
 func (w *waiter) notifyWithoutEvent(
 	value notifyValue,
 	logger *log.MOLogger,

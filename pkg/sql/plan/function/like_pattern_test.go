@@ -15,11 +15,14 @@
 package function
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -105,27 +108,6 @@ func TestLikeRowVaryingPatterns(t *testing.T) {
 	require.True(t, ok, info)
 }
 
-func TestLikePatternSelection(t *testing.T) {
-	proc := newLikeTestProcess(t)
-	for _, pattern := range []string{"a%b%c", "%a_b%c", "a%"} {
-		for _, allNull := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/allNull=%v", pattern, allNull), func(t *testing.T) {
-				tcc := NewFunctionTestCase(proc, []FunctionTestInput{
-					NewFunctionTestInput(types.T_varchar.ToType(), []string{"aXbYc", "aXbYc"}, nil),
-					NewFunctionTestConstInput(types.T_varchar.ToType(), []string{pattern}, nil),
-				}, NewFunctionTestResult(types.T_bool.ToType(), false, []bool{false, true}, []bool{true, allNull}),
-					func(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, _ *FunctionSelectList) error {
-						selection := &FunctionSelectList{AnyNull: true, AllNull: allNull, SelectList: []bool{false, true}}
-						return newOpBuiltInRegexp().likeFn(parameters, result, proc, length, selection)
-					})
-				defer tcc.Free()
-				ok, info := tcc.Run()
-				require.True(t, ok, info)
-			})
-		}
-	}
-}
-
 // Cancel a real context synchronously at an observable evaluation boundary.
 // No goroutine, deadline or production test hook is needed to cancel mid-batch.
 type likeCancelAfterChecksContext struct {
@@ -198,7 +180,7 @@ func TestLikeRegexpBatchHonorsCancellation(t *testing.T) {
 				if tc.insensitive {
 					fn = op.iLikeFn
 				}
-				err := fn(parameters, result, proc, rows, nil)
+				err := fn(parameters, result, proc, rows)
 				require.ErrorIs(t, err, context.Canceled)
 				require.Same(t, ctx.Err(), err, "return the original context error")
 				matches := vector.MustFixedColNoTypeCheck[bool](result.GetResultVector())
@@ -249,7 +231,7 @@ func TestLikeFastPathBatchHonorsCancellation(t *testing.T) {
 				if insensitive {
 					fn = op.iLikeFn
 				}
-				err = fn([]*vector.Vector{values, patterns}, result, proc, rows, nil)
+				err = fn([]*vector.Vector{values, patterns}, result, proc, rows)
 				require.ErrorIs(t, err, context.Canceled)
 				require.Same(t, ctx.Err(), err)
 				matches := vector.MustFixedColNoTypeCheck[bool](result.GetResultVector())
@@ -263,7 +245,7 @@ func TestLikeFastPathBatchHonorsCancellation(t *testing.T) {
 func TestLikeCancellationPreservesUnevaluatedRows(t *testing.T) {
 	for _, insensitive := range []bool{false, true} {
 		for _, explicit := range []bool{false, true} {
-			for _, mode := range []string{"NULL values", "NULL pattern", "all skipped", "partial selection"} {
+			for _, mode := range []string{"NULL values", "NULL pattern"} {
 				t.Run(fmt.Sprintf("%s/insensitive=%v/escape=%v", mode, insensitive, explicit), func(t *testing.T) {
 					proc := newLikeTestProcess(t)
 					pattern := NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"a_%b"}, nil)
@@ -273,16 +255,8 @@ func TestLikeCancellationPreservesUnevaluatedRows(t *testing.T) {
 					valueNulls := []bool{false, false, false}
 					wantNulls := []bool{true, true, true}
 					want := []bool{false, false, false}
-					var selection *FunctionSelectList
-					switch mode {
-					case "NULL values":
+					if mode == "NULL values" {
 						valueNulls = []bool{true, true, true}
-					case "all skipped":
-						selection = &FunctionSelectList{AnyNull: true, AllNull: true}
-					case "partial selection":
-						selection = &FunctionSelectList{AnyNull: true, SelectList: []bool{false, true, false}}
-						wantNulls = []bool{true, false, true}
-						want[1] = true
 					}
 					inputs := []FunctionTestInput{
 						NewFunctionTestInput(types.T_varchar.ToType(), []string{"aXXb", "aXXb", "aXXb"}, valueNulls), pattern,
@@ -298,14 +272,12 @@ func TestLikeCancellationPreservesUnevaluatedRows(t *testing.T) {
 						fn = op.iLikeFn
 					}
 					tcc := NewFunctionTestCase(proc, inputs,
-						NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), fn).WithSelectList(selection)
+						NewFunctionTestResult(types.T_bool.ToType(), false, want, wantNulls), fn)
 					defer tcc.Free()
 					ok, info := tcc.Run()
 					require.True(t, ok, info)
-					require.NoError(t, ctx.Err(), "NULL and skipped rows must not invoke a regexp matcher")
-					if mode != "partial selection" {
-						require.Empty(t, op.regMap.mp, "unevaluated patterns must remain unprepared")
-					}
+					require.NoError(t, ctx.Err(), "NULL rows must not invoke a regexp matcher")
+					require.Empty(t, op.regMap.mp, "unevaluated patterns must remain unprepared")
 				})
 			}
 		}
@@ -344,4 +316,100 @@ func TestLikeAnchoredSegmentsAgainstRegexp(t *testing.T) {
 		}
 	}
 	visit("", 5)
+}
+
+// The single-pass folds must produce the collation's definition: the
+// general_ci weight stream of collation.AppendGeneralCIFold and ILIKE's
+// rune-wise ilikeFoldRune, appended after whatever dst already holds. The
+// values cross the eight-byte word boundary with a non-ASCII or invalid
+// byte at every position.
+func TestLikeCaseFoldsMatchDefinitions(t *testing.T) {
+	ilikeDefinition := func(value []byte) []byte {
+		var folded []byte
+		for len(value) > 0 {
+			r, size := utf8.DecodeRune(value)
+			if r == utf8.RuneError && size == 1 {
+				folded = append(folded, value[0])
+			} else {
+				folded = utf8.AppendRune(folded, ilikeFoldRune(r))
+			}
+			value = value[size:]
+		}
+		return folded
+	}
+	var values [][]byte
+	for b := 0; b < 256; b++ {
+		values = append(values, []byte{byte(b)})
+	}
+	ascii := "@AZ[`az{\x7f0 Mixed Case Words!"
+	for _, inserted := range []string{"", "é", "ß", "K", "\xff", "中", "🙂"} {
+		for n := 0; n <= 19; n++ {
+			base := strings.Repeat(ascii, 2)[:n]
+			for at := 0; at <= n; at++ {
+				values = append(values, []byte(base[:at]+inserted+base[at:]))
+				if inserted == "" {
+					break
+				}
+			}
+		}
+	}
+	for _, value := range values {
+		general := appendGeneralCILikeFold(nil, value)
+		require.Equal(t, string(collation.AppendGeneralCIFold(nil, value)), string(general), "general_ci %q", value)
+		ilike := appendILikeFold(nil, value)
+		require.Equal(t, string(ilikeDefinition(value)), string(ilike), "ILIKE %q", value)
+		if !bytes.ContainsFunc(value, func(r rune) bool { return r >= utf8.RuneSelf }) {
+			require.Equal(t, string(bytes.ToUpper(value)), string(general), "ASCII general_ci %q", value)
+			require.Equal(t, string(bytes.ToLower(value)), string(ilike), "ASCII ILIKE %q", value)
+		}
+		dst := make([]byte, 2, 64)
+		copy(dst, "#$")
+		require.Equal(t, "#$"+string(general), string(appendGeneralCILikeFold(dst, value)))
+		require.Equal(t, "#$"+string(ilike), string(appendILikeFold(dst[:2:2], value)))
+	}
+}
+
+// Every constant-pattern fast path folds a batch's rows into one reused
+// buffer. A batch mixing long and short rows, cases and non-ASCII weights
+// must answer exactly as the per-row regexp matcher, for every rule. The
+// short first row would overwrite a folded pattern sharing that buffer.
+func TestLikeFoldedFastPathsAgainstRegexp(t *testing.T) {
+	proc := newLikeTestProcess(t)
+	op := newOpBuiltInRegexp()
+	values := []string{
+		"xy", "carefully final deposits detect SPECIAL slyly Requests", "", "s", "S",
+		"special", "SPECIAL requests", "Spécial requêsts", "requests special",
+		"xspecial", "specialx", "Special_Requests", "ſpecial", "\xffspecial",
+		strings.Repeat("Special Requests ", 8), "special requests",
+	}
+	generalCI := types.NewWithCharset(types.T_varchar, 256, 0, types.CharsetUTF8)
+	for _, pattern := range []string{
+		"", "%", "_", "s", "special", "_pecial", "%requests", "special_",
+		"special%", "%special%", "%special_", "_pecial%", "%special%requests%",
+		"special%requests", "%SPÉCIAL%",
+	} {
+		for _, tc := range []struct {
+			name string
+			fold likeFoldMode
+			fn   func([]*vector.Vector, vector.FunctionResultWrapper, *process.Process, int) error
+		}{
+			{"LIKE general_ci", likeFoldGeneralCI, op.likeFn},
+			{"ILIKE", likeFoldILike, op.iLikeFn},
+		} {
+			want := make([]bool, len(values))
+			for row, value := range values {
+				var err error
+				want[row], err = op.regMap.regularMatchForLikeOpWithEscape(
+					[]byte(pattern), []byte(value), DefaultEscapeChar, true, tc.fold)
+				require.NoError(t, err)
+			}
+			tcc := NewFunctionTestCase(proc, []FunctionTestInput{
+				NewFunctionTestInput(generalCI, values, nil),
+				NewFunctionTestConstInput(generalCI, []string{pattern}, nil),
+			}, NewFunctionTestResult(types.T_bool.ToType(), false, want, nil), tc.fn)
+			ok, info := tcc.Run()
+			tcc.Free()
+			require.True(t, ok, "%s %q: %s", tc.name, pattern, info)
+		}
+	}
 }

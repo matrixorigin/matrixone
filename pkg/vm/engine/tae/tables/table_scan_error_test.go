@@ -20,11 +20,12 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
@@ -36,14 +37,14 @@ import (
 type hybridScanObject struct {
 	data.Object
 	scans   int
-	partial *containers.Batch
+	partial *batch.BatchWithDeletes
 	scanErr error
 	fillErr error
 }
 
 func (o *hybridScanObject) Scan(
 	_ context.Context,
-	bat **containers.Batch,
+	bat **batch.BatchWithDeletes,
 	_ txnif.TxnReader,
 	_ any,
 	_ uint16,
@@ -91,11 +92,11 @@ func addHybridScanObject(
 	return id
 }
 
-func partialScanBatch(mp *mpool.MPool) *containers.Batch {
-	bat := containers.NewBatch()
-	values := containers.MakeVector(types.T_int64.ToType(), mp)
+func partialScanBatch(mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(0)
+	values := vector.NewVec(types.T_int64.ToType(), mp)
 	values.MustAppendValue(int64(1), false)
-	bat.AddVector("value", values)
+	bat.AddVector(values)
 	return bat
 }
 
@@ -110,7 +111,7 @@ func TestHybridScanByBlockClosesBatchWhenScanFails(t *testing.T) {
 	id := addHybridScanObject(t, table, obj, false)
 	blkID := objectio.NewBlockidWithObjectID(&id, 0)
 
-	var bat *containers.Batch
+	var bat *batch.BatchWithDeletes
 	err := HybridScanByBlock(context.Background(), table, nil, &bat, table.GetLastestSchema(false), []int{0}, &blkID, mp)
 	require.EqualError(t, err, "injected scan failure")
 	require.Nil(t, bat)
@@ -129,7 +130,7 @@ func TestHybridScanByBlockClosesBatchWhenTombstonesFail(t *testing.T) {
 	addHybridScanObject(t, table, &hybridScanObject{fillErr: errors.New("injected tombstone failure")}, true)
 	blkID := objectio.NewBlockidWithObjectID(&id, 0)
 
-	var bat *containers.Batch
+	var bat *batch.BatchWithDeletes
 	err := HybridScanByBlock(
 		context.Background(), table, txnbase.MockTxnReaderWithNow(), &bat,
 		table.GetLastestSchema(false), []int{0}, &blkID, mp,

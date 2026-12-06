@@ -25,36 +25,39 @@ import (
 )
 
 func TestMigrationPrincipalGuard(t *testing.T) {
+	role := &TenantInfo{TenantID: 7, UserID: 8, DefaultRoleID: 9, DefaultRole: "reader"}
 	for _, tc := range []struct {
 		name      string
 		tenant    *TenantInfo
 		principal *query.MigrateSessionPrincipal
 		ok        bool
 	}{
-		{"same", &TenantInfo{TenantID: 7, UserID: 8}, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8}, true},
-		{"zero", &TenantInfo{}, &query.MigrateSessionPrincipal{}, true},
+		{"same", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, true},
+		{"zero-ids", &TenantInfo{DefaultRole: moAdminRoleName}, &query.MigrateSessionPrincipal{PrimaryRoleName: moAdminRoleName}, true},
+		{"missing-role-name", &TenantInfo{}, &query.MigrateSessionPrincipal{}, false},
+		{"role-id", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 10, PrimaryRoleName: "reader"}, false},
+		{"role-name", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "other"}, false},
 		{"missing-proof", &TenantInfo{}, nil, false},
-		{"missing-auth", nil, &query.MigrateSessionPrincipal{}, false},
-		{"account", &TenantInfo{TenantID: 7, UserID: 8}, &query.MigrateSessionPrincipal{AccountID: 9, UserID: 8}, false},
-		{"reused-name", &TenantInfo{TenantID: 7, UserID: 9, User: "a"}, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 8}, false},
+		{"missing-auth", nil, &query.MigrateSessionPrincipal{PrimaryRoleName: "reader"}, false},
+		{"account", role, &query.MigrateSessionPrincipal{AccountID: 10, UserID: 8, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, false},
+		{"reused-name", role, &query.MigrateSessionPrincipal{AccountID: 7, UserID: 10, PrimaryRoleID: 9, PrimaryRoleName: "reader"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ses := newTestSession(t, gomock.NewController(t))
 			ses.SetTenantInfo(tc.tenant)
-			req := &query.MigrateConnToRequest{Principal: tc.principal, VerifyPrincipalOnly: true, LastInsertID: 99, FoundRows: 99, DB: "must_not_import"}
+			req := &query.MigrateConnToRequest{Principal: tc.principal, VerifyPrincipalOnly: true, LastInsertIDExported: true, LastInsertID: 99, FoundRows: 99, DB: "must_not_import"}
 			err := Migrate(context.Background(), ses, req)
 			if tc.ok {
 				require.NoError(t, err)
 			} else {
 				require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
+				req.VerifyPrincipalOnly = false
+				err = Migrate(context.Background(), ses, req)
+				require.True(t, moerr.IsMoErrCode(err, moerr.OkExpectedNotSafeToStartTransfer))
 			}
 			require.Empty(t, ses.GetDatabaseName())
 			require.Zero(t, ses.GetLastInsertID())
 			require.Zero(t, ses.GetLastFoundRows())
-			if !tc.ok {
-				req.VerifyPrincipalOnly = false
-				require.Error(t, Migrate(context.Background(), ses, req))
-			}
 		})
 	}
 }
@@ -63,9 +66,11 @@ func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
-	tenant := ses.GetTenantInfo()
-	principal := &query.MigrateSessionPrincipal{AccountID: tenant.GetTenantID(), UserID: tenant.GetUserID()}
-	req := &query.MigrateConnToRequest{Principal: principal, VerifyPrincipalOnly: true}
+	principal := &query.MigrateSessionPrincipal{
+		AccountID: sysAccountID, UserID: rootID, PrimaryRoleID: moAdminRoleID,
+		PrimaryRoleName: moAdminRoleName,
+	}
+	req := &query.MigrateConnToRequest{Principal: principal, VerifyPrincipalOnly: true, LastInsertIDExported: true}
 	for i := 0; i < 2; i++ {
 		require.NoError(t, rt.migrateConnectionTo(context.Background(), req))
 	}
@@ -74,7 +79,7 @@ func TestMigrationPrincipalPreflightPreservesOnce(t *testing.T) {
 	rt.mc.migrateOnce.Do(func() { ran = true })
 	require.True(t, ran, "preflight cannot consume final import")
 	bad := *principal
-	bad.UserID++
+	bad.PrimaryRoleID++
 	req.Principal = &bad
 	req.VerifyPrincipalOnly = false
 	require.Error(t, rt.migrateConnectionTo(context.Background(), req), "consumed once cannot bypass identity guard")
@@ -97,8 +102,8 @@ func TestMigrationPrincipalLeaseCancellation(t *testing.T) {
 	ses := newTestSession(t, gomock.NewController(t))
 	rt := &Routine{mc: newMigrateController()}
 	rt.setSession(ses)
-	tenant := ses.GetTenantInfo()
-	req := &query.MigrateConnToRequest{Principal: &query.MigrateSessionPrincipal{AccountID: tenant.GetTenantID(), UserID: tenant.GetUserID()}, VerifyPrincipalOnly: true}
+	principal := ses.GetTenantInfo().migrationPrincipal()
+	req := &query.MigrateConnToRequest{Principal: &principal, VerifyPrincipalOnly: true}
 	waited := make(chan struct{})
 	rt.mc.operationWaitHook = func() { close(waited) }
 	require.True(t, rt.mc.beginOperation())

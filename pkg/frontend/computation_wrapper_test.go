@@ -17,7 +17,6 @@ package frontend
 import (
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -49,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	util2 "github.com/matrixorigin/matrixone/pkg/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -5241,7 +5241,7 @@ func TestValidateCapturedPrepareSchemasSkipsPlansRebuiltEveryExecute(t *testing.
 		return nil, nil, assert.AnError
 	}
 	changed, validated, err := validateCapturedPrepareSchemas(
-		7, schemas, resolve, nil, timestamp.Timestamp{}, true, rebuildEveryExecute)
+		7, schemas, resolve, nil, nil, timestamp.Timestamp{}, true, rebuildEveryExecute)
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.False(t, validated)
@@ -5249,7 +5249,7 @@ func TestValidateCapturedPrepareSchemasSkipsPlansRebuiltEveryExecute(t *testing.
 		"a guaranteed rebuild must not resolve stale subscription ObjectRefs")
 
 	changed, validated, err = validateCapturedPrepareSchemas(
-		7, schemas, resolve, nil, timestamp.Timestamp{}, true, false)
+		7, schemas, resolve, nil, nil, timestamp.Timestamp{}, true, false)
 	require.ErrorIs(t, err, assert.AnError)
 	require.False(t, changed)
 	require.True(t, validated)
@@ -5403,7 +5403,7 @@ func TestValidateHistoricalSubscriptionUsesCapturedAlias(t *testing.T) {
 					}
 					require.Same(t, snapshot, got)
 					return tc.ref, tc.def, tc.err
-				}, nil, timestamp.Timestamp{}, true, false)
+				}, nil, nil, timestamp.Timestamp{}, true, false)
 			if tc.err != nil {
 				require.ErrorIs(t, err, tc.err, "captured T must not bypass the corresponding publication's current authorization")
 			} else {
@@ -7605,4 +7605,15 @@ func TestExecuteUserParamsForgetsFinishedProcesses(t *testing.T) {
 	require.Nil(t, live.GetPrepareParams())
 	require.Nil(t, other.GetPrepareParams())
 	require.Zero(t, mp.CurrNB())
+}
+
+func TestDatabaseDefaultDependencyDispatchIsMarkerBased(t *testing.T) {
+	// Dispatch must key on the disjoint identity marker, never on the
+	// mo_database_defaults spelling that a permitted user relation can carry
+	// (review 6099442104 collision follow-up).
+	require.False(t, plan2.IsDatabaseDefaultDependency(
+		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: 27, Server: 3}))
+	require.False(t, plan2.IsDatabaseDefaultDependency(&plan.ObjectRef{ObjName: "mo_database_defaults"}))
+	require.True(t, plan2.IsDatabaseDefaultDependency(
+		&plan.ObjectRef{ObjName: "mo_database_defaults", Obj: plan2.DatabaseDefaultDependencyObjID}))
 }

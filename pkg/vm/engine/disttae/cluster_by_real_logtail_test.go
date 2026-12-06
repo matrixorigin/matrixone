@@ -24,7 +24,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -42,8 +41,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
 	taeCatalog "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	taeCommon "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	taeContainers "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	taeDBTestutil "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	taeLogtail "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	taeConfig "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
@@ -113,12 +110,12 @@ func TestClusterByRealLogtailIntegration(t *testing.T) {
 	// shuffled order. Nothing is flushed: every row is
 	// committed-but-unflushed, exactly the reported pre-flush scenario.
 	// ------------------------------------------------------------------
-	allocatorBaseline := taeCommon.DefaultAllocator.CurrNB()
+	allocatorBaseline := engine.DefaultAllocator.CurrNB()
 	// Registered first so it runs last, after the engine-close defer and
 	// every batch cleanup: the pooled fixture allocations must return the
 	// allocator to its pre-fixture baseline.
 	t.Cleanup(func() {
-		end := taeCommon.DefaultAllocator.CurrNB()
+		end := engine.DefaultAllocator.CurrNB()
 		t.Logf("TAE DefaultAllocator bytes: baseline=%d end=%d", allocatorBaseline, end)
 		require.LessOrEqual(t, end, allocatorBaseline,
 			"every fixture batch must be closed back to the pool: a leak of the 10x10000-row batches alone would be tens of MB")
@@ -355,7 +352,7 @@ func clusterTaeIssueRow(i int) clusterByTaeRow {
 
 // clusterByIssueTaeBatches retains the reported predicate boundaries in a 64-row dataset
 // into append batches (10 x 10,000 rows) in the reported shuffled order.
-func clusterByIssueTaeBatches(t *testing.T, total int) []*taeContainers.Batch {
+func clusterByIssueTaeBatches(t *testing.T, total int) []*batch.BatchWithDeletes {
 	t.Helper()
 
 	order := make([]int, total)
@@ -372,7 +369,7 @@ func clusterByIssueTaeBatches(t *testing.T, total int) []*taeContainers.Batch {
 
 	packer := types.NewPacker()
 	defer packer.Close()
-	batches := make([]*taeContainers.Batch, 0, (total+9999)/10000)
+	batches := make([]*batch.BatchWithDeletes, 0, (total+9999)/10000)
 	for start := 0; start < total; start += 10000 {
 		end := start + 10000
 		if end > total {
@@ -438,14 +435,14 @@ func clusterBySpecTaeBatch(
 	packer *types.Packer,
 	rows []clusterByTaeRow,
 	fakePkBase uint64,
-) *taeContainers.Batch {
+) *batch.BatchWithDeletes {
 	t.Helper()
 
 	cbType := types.T_varchar.ToType()
 	cbType.Width = 65535
-	bat := taeContainers.NewBatch()
-	newVec := func(typ types.Type) taeContainers.Vector {
-		return taeContainers.MakeVector(typ, taeCommon.DefaultAllocator)
+	bat := batch.NewBatchWithDeletes(0)
+	newVec := func(typ types.Type) *vector.Vector {
+		return vector.NewVec(typ, engine.DefaultAllocator)
 	}
 	tenantVec := newVec(types.T_int32.ToType())
 	deviceVec := newVec(types.T_int32.ToType())
@@ -478,25 +475,19 @@ func clusterBySpecTaeBatch(
 	}
 
 	// Schema-position order: visible 0..5, fake primary key 6, compound 7.
-	bat.AddVector("tenant_id", tenantVec)
-	bat.AddVector("device_id", deviceVec)
-	bat.AddVector("metric_id", metricVec)
-	bat.AddVector("event_ts", eventVec)
-	bat.AddVector("value", valueVec)
-	bat.AddVector("quality", qualityVec)
-	bat.AddVector(taeFakePkColName(), fakePkVec)
-	bat.AddVector(clusterReplayCompoundName, clusterVec)
+	bat.AddVector(tenantVec)
+	bat.AddVector(deviceVec)
+	bat.AddVector(metricVec)
+	bat.AddVector(eventVec)
+	bat.AddVector(valueVec)
+	bat.AddVector(qualityVec)
+	bat.AddVector(fakePkVec)
+	bat.AddVector(clusterVec)
 	// Close on failure paths too; the vector wrappers' Close is idempotent
 	// (compare-and-swap guard), so the post-append close in the test body
 	// can run first and this cleanup is a backstop.
 	t.Cleanup(bat.Close)
 	return bat
-}
-
-// taeFakePkColName pins the hidden fake primary key column name the TAE
-// schema and the CN table definition share.
-func taeFakePkColName() string {
-	return catalog.FakePrimaryKeyColName
 }
 
 // shuffleClusterOrder applies the reported dataset's fixed shuffle so rows
@@ -510,15 +501,15 @@ func shuffleClusterOrder(order []int) {
 // churnTaeBatch builds one small single-column batch for a second table
 // whose writes and flush recycle TAE's pooled buffers while the first
 // table's replay state is held in memory.
-func churnTaeBatch(t *testing.T, rows int) *taeContainers.Batch {
+func churnTaeBatch(t *testing.T, rows int) *batch.BatchWithDeletes {
 	t.Helper()
 
-	bat := taeContainers.NewBatch()
-	vec := taeContainers.MakeVector(types.T_int32.ToType(), taeCommon.DefaultAllocator)
+	bat := batch.NewBatchWithDeletes(0)
+	vec := vector.NewVec(types.T_int32.ToType(), engine.DefaultAllocator)
 	for i := 0; i < rows; i++ {
 		vec.MustAppendValue(int32(i), false)
 	}
-	bat.AddVector("v", vec)
+	bat.AddVector(vec)
 	t.Cleanup(bat.Close)
 	return bat
 }
@@ -773,6 +764,7 @@ func readClusterTaeRange(
 	}
 
 	ls := &LocalDisttaeDataSource{
+		mp:              mp,
 		ctx:             qryCtx,
 		table:           tbl,
 		pState:          pState,

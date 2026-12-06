@@ -336,6 +336,16 @@ func (s *S3FS) Name() string {
 	return s.name
 }
 
+func (s *S3FS) SupportsReadCancellation() bool {
+	switch s.rawStorage.(type) {
+	case *AwsSDKv2, *MinioSDK, *AliyunSDK, *QCloudSDK:
+		return true
+	default:
+		// In particular, HDFS Open and FileReader.Read do not take a context.
+		return false
+	}
+}
+
 func (s *S3FS) pathToKey(filePath string) string {
 	return pathpkg.Join(s.keyPrefix, filePath)
 }
@@ -709,6 +719,20 @@ func (s *S3FS) write(ctx context.Context, vector IOVector) (bytesWritten int, er
 	return bytesWritten, nil
 }
 
+func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
+	if s.memCache == nil || s.diskCache == nil || len(v.Entries) != 1 || v.Policy != 0 {
+		return false
+	}
+	// HDFS rejects a seek past EOF before the full-file path can classify the short read.
+	if _, isHDFS := s.rawStorage.(*HDFS); isHDFS {
+		return false
+	}
+	e := &v.Entries[0]
+	return e.ToCacheData != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
+		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
+		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
+}
+
 func (s *S3FS) Read(ctx context.Context, vector *IOVector) (err error) {
 	if vector.Policy.Any(NarrowRead) && !vector.Policy.Any(SkipFullFilePreloads) &&
 		s.WholeObjectPreloadSkipped(vector.FilePath, GetPreloadGroup(ctx)) {
@@ -921,6 +945,12 @@ read_disk_cache:
 		}
 	}
 
+	// Keep all cache hits above. On an eligible locking miss, neither start
+	// nor join a whole-object fill. Do not enable raw range-cache writes.
+	coldLockRange := s.preferMinimalReadOnMiss(ctx, vector)
+	if coldLockRange {
+		forceMinimalRangeRead = true
+	}
 	if vector.downloadDeclined && !forcePerEntryRangeRead && !forceMinimalRangeRead {
 		if _, _, expensive := vector.expensiveMinimalRangeRead(); expensive {
 			forcePerEntryRangeRead = true
@@ -1056,7 +1086,7 @@ read_s3:
 	if forcePerEntryRangeRead {
 		err = s.readEntriesIndividually(ctx, vector)
 	} else {
-		err = s.read(ctx, vector, forceMinimalRangeRead, false)
+		err = s.read(ctx, vector, forceMinimalRangeRead, coldLockRange)
 	}
 	if err != nil {
 		return err
@@ -1142,7 +1172,7 @@ func (s *S3FS) ReadCache(ctx context.Context, vector *IOVector) (err error) {
 	return nil
 }
 
-func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead, laterSparseRange bool) (err error) {
+func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead, range416IsShortRead bool) (err error) {
 	if vector.allDone() {
 		// all cache hit
 		return nil
@@ -1195,9 +1225,9 @@ func (s *S3FS) read(ctx context.Context, vector *IOVector, forceMinimalRangeRead
 		r, err := s.storage.Read(ctx, key, min, max)
 		wait.Stop(start)
 		if err != nil {
-			// The earliest range has already succeeded, so a later 416 is a
-			// short object, just as it is for the original envelope read.
-			if status, ok := objectStorageStatusCode(err); laterSparseRange && ok && status == 416 {
+			// A cold locking range replaces a whole-file read; a later sparse
+			// range replaces an envelope read. Both used to see a short object.
+			if status, ok := objectStorageStatusCode(err); range416IsShortRead && ok && status == 416 {
 				return nil, moerr.NewUnexpectedEOFNoCtx(path.File)
 			}
 			return nil, err

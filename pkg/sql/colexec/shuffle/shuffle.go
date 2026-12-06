@@ -25,13 +25,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	moerr "github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -117,11 +118,11 @@ func (shuffle *Shuffle) Prepare(proc *process.Process) error {
 				return err
 			}
 			shuffle.ctr.selectionMetadata = reservation
-			shuffle.ctr.selectionOffsets = make([]int, int(shuffle.BucketNum)*2)
+			shuffle.ctr.selectionOffsets = make([]int64, int(shuffle.BucketNum)+1)
 		}
 	}
 	if shuffle.ctr.sels == nil {
-		shuffle.ctr.sels = make([][]int32, shuffle.BucketNum)
+		shuffle.ctr.sels = make([][]int64, shuffle.BucketNum)
 	}
 
 	if shuffle.ShuffleExpr != nil && shuffle.ctr.exprExec == nil {
@@ -492,7 +493,7 @@ func (shuffle *Shuffle) enqueueBySels(bat *batch.Batch, proc *process.Process) e
 // bucketSelections defers identity indices until a row differs from the first
 // bucket. The source rows are visited in order and are never re-evaluated.
 type bucketSelections struct {
-	sels  [][]int32
+	sels  [][]int64
 	first uint64
 	mixed bool
 }
@@ -501,7 +502,7 @@ func (s *bucketSelections) startMixed(row int) {
 	prefix := slices.Grow(s.sels[s.first], row)
 	prefix = prefix[:row]
 	for i := range prefix {
-		prefix[i] = int32(i)
+		prefix[i] = int64(i)
 	}
 	s.sels[s.first] = prefix
 	s.mixed = true
@@ -578,14 +579,14 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 			if row < routingRows {
 				partition.startMixed(row)
 				sels := partition.sels
-				sels[routedBucket] = append(sels[routedBucket], int32(row))
+				sels[routedBucket] = append(sels[routedBucket], int64(row))
 				for row++; row < routingRows; row++ {
 					hash := hashes[row]
 
 					idx := hash % uint64(shuffle.BucketNum)
 					routedBucket = idx
 
-					sels[routedBucket] = append(sels[routedBucket], int32(row))
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
 				}
 			}
 		}
@@ -596,26 +597,31 @@ func (shuffle *Shuffle) shuffleCompleteKey(bat *batch.Batch, proc *process.Proce
 	return nil, shuffle.enqueueBySels(bat, proc)
 }
 
-// enqueueOwnedKey builds bucket views in a single charged row-index buffer.
+// enqueueOwnedKey builds bucket views in a single charged row-index buffer
+// with the shared counting sort. It overwrites hashes with bucket numbers.
 // The input and these views remain live until flushPending finishes.
 func (shuffle *Shuffle) enqueueOwnedKey(bat *batch.Batch, hashes []uint64, proc *process.Process) error {
 	rows := bat.RowCount()
 	if rows > math.MaxInt32 {
 		return moerr.NewInternalError(proc.Ctx, "complete-key shuffle batch exceeds index range")
 	}
-	buckets := int(shuffle.BucketNum)
-	counts, positions := shuffle.ctr.selectionOffsets[:buckets], shuffle.ctr.selectionOffsets[buckets:]
-	clear(counts)
-	for _, hash := range hashes {
-		counts[hash%uint64(buckets)]++
-	}
-	for bucket, count := range counts {
-		if count == rows && rows > 0 {
-			return shuffle.enqueueWholeBucket(bat, int32(bucket), proc)
+	buckets := uint64(shuffle.BucketNum)
+	if rows > 0 {
+		// Replace each hash with its bucket, noting whether any row leaves the
+		// first row's bucket.
+		first := hashes[0] % buckets
+		var diff uint64
+		for i, hash := range hashes {
+			bucket := hash % buckets
+			hashes[i] = bucket
+			diff |= bucket ^ first
+		}
+		if diff == 0 {
+			return shuffle.enqueueWholeBucket(bat, int32(first), proc)
 		}
 	}
 	if cap(shuffle.ctr.selectionBacking) < rows {
-		next, err := mpool.MakeSliceAccounted[int32](rows, proc.Mp(), shuffle.allocationAccount, mpool.AllocationOwnerSet, 13)
+		next, err := mpool.MakeSliceAccounted[int64](rows, proc.Mp(), shuffle.allocationAccount, mpool.AllocationOwnerSet, 13)
 		if err != nil {
 			return err
 		}
@@ -625,17 +631,13 @@ func (shuffle *Shuffle) enqueueOwnedKey(bat *batch.Batch, hashes []uint64, proc 
 		shuffle.ctr.selectionBacking = next
 	}
 	backing := shuffle.ctr.selectionBacking[:rows]
-	start := 0
-	for i, count := range counts {
-		end := start + count
-		shuffle.ctr.sels[i] = backing[start:end:end]
-		positions[i] = start
-		start = end
+	offs := shuffle.ctr.selectionOffsets
+	if err := remaplist.SplitBuckets(hashes, backing, offs); err != nil {
+		return err
 	}
-	for row, hash := range hashes {
-		i := hash % uint64(buckets)
-		backing[positions[i]] = int32(row)
-		positions[i]++
+	for i := range shuffle.ctr.sels {
+		start, end := offs[i], offs[i+1]
+		shuffle.ctr.sels[i] = backing[start:end:end]
 	}
 	// Even a single bucket is copied, so the borrowed input is never relabelled
 	// or retained as an accounted output.
@@ -659,7 +661,7 @@ func (shuffle *Shuffle) evalAndShuffle(bat *batch.Batch, proc *process.Process) 
 		if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
 			shuffleIdx = rangeShuffleConstVec(shuffle, vec)
 		} else {
-			shuffleIdx = shuffleConstVecByHash(shuffle, vec)
+			shuffleIdx = shuffleConstVectorByHash(shuffle, vec)
 		}
 		return shuffle.routeSingleBucket(bat, int32(shuffleIdx), proc)
 	}
@@ -668,11 +670,10 @@ func (shuffle *Shuffle) evalAndShuffle(bat *batch.Batch, proc *process.Process) 
 	if shuffle.ShuffleType == int32(plan.ShuffleType_Range) {
 		rangeShuffleVec(shuffle, &partition, vec)
 	} else {
-		lenRegs := uint64(shuffle.BucketNum)
 		if vec.HasNull() {
-			hashShuffleVecWithNull(shuffle, &partition, vec, lenRegs)
+			getShuffledSelsByHashWithNull(shuffle, vec, &partition)
 		} else {
-			hashShuffleVecWithoutNull(shuffle, &partition, vec, lenRegs)
+			getShuffledSelsByHashWithoutNull(shuffle, vec, &partition)
 		}
 	}
 
@@ -730,7 +731,7 @@ func (shuffle *Shuffle) handleRuntimeFilter(proc *process.Process) error {
 	return nil
 }
 
-func (shuffle *Shuffle) clearSels() [][]int32 {
+func (shuffle *Shuffle) clearSels() [][]int64 {
 	for i := range shuffle.ctr.sels {
 		if len(shuffle.ctr.sels[i]) > 0 {
 			shuffle.ctr.sels[i] = shuffle.ctr.sels[i][:0]
@@ -739,43 +740,54 @@ func (shuffle *Shuffle) clearSels() [][]int32 {
 	return shuffle.ctr.sels
 }
 
-func shuffleConstVectorByHash(ap *Shuffle, bat *batch.Batch) uint64 {
+// shuffleConstVectorByHash returns the bucket of a constant key vector.
+func shuffleConstVectorByHash(ap *Shuffle, groupByVec *vector.Vector) uint64 {
 	lenRegs := uint64(ap.BucketNum)
-	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	// typeswitch:partial decimal256 has no numeric hash; it takes the raw-byte default in every vector shape
 	switch groupByVec.GetType().Oid {
 	case types.T_int64:
 		groupByCol := vector.MustFixedColNoTypeCheck[int64](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
 	case types.T_int32:
 		groupByCol := vector.MustFixedColNoTypeCheck[int32](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
 	case types.T_int16:
 		groupByCol := vector.MustFixedColNoTypeCheck[int16](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
 	case types.T_uint64:
 		groupByCol := vector.MustFixedColNoTypeCheck[uint64](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
 	case types.T_uint32:
 		groupByCol := vector.MustFixedColNoTypeCheck[uint32](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
 	case types.T_uint16:
 		groupByCol := vector.MustFixedColNoTypeCheck[uint16](groupByVec)
-		return plan2.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+	case types.T_decimal64:
+		groupByCol := vector.MustFixedColNoTypeCheck[types.Decimal64](groupByVec)
+		return routing.SimpleInt64HashToRange(uint64(groupByCol[0]), lenRegs)
+	case types.T_decimal128:
+		groupByCol := vector.MustFixedColNoTypeCheck[types.Decimal128](groupByVec)
+		return routing.SimpleInt64HashToRange(decimal128Hash(groupByCol[0]), lenRegs)
 	case types.T_char, types.T_varchar, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_datalink:
 		groupByCol, area := vector.MustVarlenaRawData(groupByVec)
 		return stringHashToRangeForType(ap, *groupByVec.GetType(), groupByCol[0].GetByteSlice(area), lenRegs)
 	case types.T_uuid:
 		groupByCol := vector.MustFixedColNoTypeCheck[types.Uuid](groupByVec)
-		return plan2.SimpleInt64HashToRange(uuidHash(groupByCol[0]), lenRegs)
+		return routing.SimpleInt64HashToRange(uuidHash(groupByCol[0]), lenRegs)
 	default:
-		panic("unsupported shuffle type, wrong plan!") //something got wrong here!
+		if !vector.SupportsAny(groupByVec.GetType().Oid) {
+			panic("unsupported shuffle type, wrong plan!") //something got wrong here!
+		}
+		return stringHashToRange(ap, groupByVec.GetRawBytesAt(0), lenRegs)
 	}
 }
 
-func getShuffledSelsByHashWithNull(ap *Shuffle, bat *batch.Batch, partition *bucketSelections) {
+// getShuffledSelsByHashWithNull routes the rows of a key vector with NULLs.
+func getShuffledSelsByHashWithNull(ap *Shuffle, groupByVec *vector.Vector, partition *bucketSelections) {
 	lenRegs := uint64(ap.BucketNum)
-	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	// typeswitch:partial decimal256 has no numeric hash; it takes the raw-byte default in every vector shape
 	switch groupByVec.GetType().Oid {
 	case types.T_int64:
 		groupByCol := vector.MustFixedColNoTypeCheck[int64](groupByVec)
@@ -799,8 +811,11 @@ func getShuffledSelsByHashWithNull(ap *Shuffle, bat *batch.Batch, partition *buc
 		types.T_binary, types.T_varbinary, types.T_blob, types.T_datalink:
 		groupByCol, area := vector.MustVarlenaRawData(groupByVec)
 		appendStringHashBuckets(ap, partition, groupByVec, groupByCol, area, lenRegs, true)
-	case types.T_uuid:
-		groupByCol := vector.MustFixedColNoTypeCheck[types.Uuid](groupByVec)
+	case types.T_decimal64:
+		groupByCol := vector.MustFixedColNoTypeCheck[types.Decimal64](groupByVec)
+		partitionNullableIntegerHash(groupByCol, lenRegs, groupByVec, partition)
+	case types.T_decimal128:
+		groupByCol := vector.MustFixedColNoTypeCheck[types.Decimal128](groupByVec)
 		{
 			routingRows := len(groupByCol)
 			if routingRows > 0 {
@@ -811,7 +826,7 @@ func getShuffledSelsByHashWithNull(ap *Shuffle, bat *batch.Batch, partition *buc
 
 					var regIndex uint64 = 0
 					if !groupByVec.IsNull(uint64(row)) {
-						regIndex = plan2.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+						regIndex = routing.SimpleInt64HashToRange(decimal128Hash(v), lenRegs)
 					}
 					routedBucket = regIndex
 
@@ -824,7 +839,7 @@ func getShuffledSelsByHashWithNull(ap *Shuffle, bat *batch.Batch, partition *buc
 
 					var regIndex uint64 = 0
 					if !groupByVec.IsNull(uint64(row)) {
-						regIndex = plan2.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+						regIndex = routing.SimpleInt64HashToRange(decimal128Hash(v), lenRegs)
 					}
 					routedBucket = regIndex
 
@@ -835,29 +850,81 @@ func getShuffledSelsByHashWithNull(ap *Shuffle, bat *batch.Batch, partition *buc
 				if row < routingRows {
 					partition.startMixed(row)
 					sels := partition.sels
-					sels[routedBucket] = append(sels[routedBucket], int32(row))
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
 					for row++; row < routingRows; row++ {
 						v := groupByCol[row]
 
 						var regIndex uint64 = 0
 						if !groupByVec.IsNull(uint64(row)) {
-							regIndex = plan2.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+							regIndex = routing.SimpleInt64HashToRange(decimal128Hash(v), lenRegs)
 						}
 						routedBucket = regIndex
 
-						sels[routedBucket] = append(sels[routedBucket], int32(row))
+						sels[routedBucket] = append(sels[routedBucket], int64(row))
+					}
+				}
+			}
+		}
+	case types.T_uuid:
+		groupByCol := vector.MustFixedColNoTypeCheck[types.Uuid](groupByVec)
+		{
+			routingRows := len(groupByCol)
+			if routingRows > 0 {
+				var routedBucket uint64
+				{
+					row := 0
+					v := groupByCol[row]
+
+					var regIndex uint64 = 0
+					if !groupByVec.IsNull(uint64(row)) {
+						regIndex = routing.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+					}
+					routedBucket = regIndex
+
+				}
+				firstBucket := routedBucket
+				partition.first = firstBucket
+				row := 1
+				for ; row < routingRows; row++ {
+					v := groupByCol[row]
+
+					var regIndex uint64 = 0
+					if !groupByVec.IsNull(uint64(row)) {
+						regIndex = routing.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+					}
+					routedBucket = regIndex
+
+					if routedBucket != firstBucket {
+						break
+					}
+				}
+				if row < routingRows {
+					partition.startMixed(row)
+					sels := partition.sels
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
+					for row++; row < routingRows; row++ {
+						v := groupByCol[row]
+
+						var regIndex uint64 = 0
+						if !groupByVec.IsNull(uint64(row)) {
+							regIndex = routing.SimpleInt64HashToRange(uuidHash(v), lenRegs)
+						}
+						routedBucket = regIndex
+
+						sels[routedBucket] = append(sels[routedBucket], int64(row))
 					}
 				}
 			}
 		}
 	default:
-		panic("unsupported shuffle type, wrong plan!") //something got wrong here!
+		appendRawHashBuckets(ap, partition, groupByVec, lenRegs, true)
 	}
 }
 
-func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *bucketSelections) {
+// getShuffledSelsByHashWithoutNull routes the rows of a key vector without NULLs.
+func getShuffledSelsByHashWithoutNull(ap *Shuffle, groupByVec *vector.Vector, partition *bucketSelections) {
 	bucketNum := uint64(ap.BucketNum)
-	groupByVec := bat.Vecs[ap.ShuffleColIdx]
+	// typeswitch:partial decimal256 has no numeric hash; it takes the raw-byte default in every vector shape
 	switch groupByVec.GetType().Oid {
 	case types.T_int64:
 		partitionIntegerHash(vector.MustFixedColNoTypeCheck[int64](groupByVec), bucketNum, partition)
@@ -889,7 +956,7 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 					row := 0
 					v := groupByCol[row]
 
-					regIndex := plan2.SimpleInt64HashToRange(uint64(v.B0_63^v.B64_127), bucketNum)
+					regIndex := routing.SimpleInt64HashToRange(decimal128Hash(v), bucketNum)
 					routedBucket = regIndex
 
 				}
@@ -899,7 +966,7 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 				for ; row < routingRows; row++ {
 					v := groupByCol[row]
 
-					regIndex := plan2.SimpleInt64HashToRange(uint64(v.B0_63^v.B64_127), bucketNum)
+					regIndex := routing.SimpleInt64HashToRange(decimal128Hash(v), bucketNum)
 					routedBucket = regIndex
 
 					if routedBucket != firstBucket {
@@ -909,14 +976,14 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 				if row < routingRows {
 					partition.startMixed(row)
 					sels := partition.sels
-					sels[routedBucket] = append(sels[routedBucket], int32(row))
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
 					for row++; row < routingRows; row++ {
 						v := groupByCol[row]
 
-						regIndex := plan2.SimpleInt64HashToRange(uint64(v.B0_63^v.B64_127), bucketNum)
+						regIndex := routing.SimpleInt64HashToRange(decimal128Hash(v), bucketNum)
 						routedBucket = regIndex
 
-						sels[routedBucket] = append(sels[routedBucket], int32(row))
+						sels[routedBucket] = append(sels[routedBucket], int64(row))
 					}
 				}
 			}
@@ -935,7 +1002,7 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 					row := 0
 					v := groupByCol[row]
 
-					regIndex := plan2.SimpleInt64HashToRange(uuidHash(v), bucketNum)
+					regIndex := routing.SimpleInt64HashToRange(uuidHash(v), bucketNum)
 					routedBucket = regIndex
 
 				}
@@ -945,7 +1012,7 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 				for ; row < routingRows; row++ {
 					v := groupByCol[row]
 
-					regIndex := plan2.SimpleInt64HashToRange(uuidHash(v), bucketNum)
+					regIndex := routing.SimpleInt64HashToRange(uuidHash(v), bucketNum)
 					routedBucket = regIndex
 
 					if routedBucket != firstBucket {
@@ -955,20 +1022,55 @@ func getShuffledSelsByHashWithoutNull(ap *Shuffle, bat *batch.Batch, partition *
 				if row < routingRows {
 					partition.startMixed(row)
 					sels := partition.sels
-					sels[routedBucket] = append(sels[routedBucket], int32(row))
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
 					for row++; row < routingRows; row++ {
 						v := groupByCol[row]
 
-						regIndex := plan2.SimpleInt64HashToRange(uuidHash(v), bucketNum)
+						regIndex := routing.SimpleInt64HashToRange(uuidHash(v), bucketNum)
 						routedBucket = regIndex
 
-						sels[routedBucket] = append(sels[routedBucket], int32(row))
+						sels[routedBucket] = append(sels[routedBucket], int64(row))
 					}
 				}
 			}
 		}
 	default:
-		panic(fmt.Sprintf("unsupported shuffle type %v, wrong plan!", groupByVec.GetType())) //something got wrong here!
+		appendRawHashBuckets(ap, partition, groupByVec, bucketNum, false)
+	}
+}
+
+// appendRawHashBuckets routes the rows of a key type without its own loop
+// above by the hash of the value's raw bytes; a NULL row goes to bucket 0
+// when withNull is set.
+func appendRawHashBuckets(ap *Shuffle, partition *bucketSelections, vec *vector.Vector, bucketNum uint64, withNull bool) {
+	if !vector.SupportsAny(vec.GetType().Oid) {
+		panic(fmt.Sprintf("unsupported shuffle type %v, wrong plan!", vec.GetType())) //something got wrong here!
+	}
+	bucketOf := func(row int) uint64 {
+		if withNull && vec.IsNull(uint64(row)) {
+			return 0
+		}
+		return stringHashToRange(ap, vec.GetRawBytesAt(row), bucketNum)
+	}
+	routingRows := vec.Length()
+	if routingRows == 0 {
+		return
+	}
+	firstBucket := bucketOf(0)
+	partition.first = firstBucket
+	row := 1
+	for ; row < routingRows; row++ {
+		if bucketOf(row) != firstBucket {
+			break
+		}
+	}
+	if row < routingRows {
+		partition.startMixed(row)
+		sels := partition.sels
+		for ; row < routingRows; row++ {
+			b := bucketOf(row)
+			sels[b] = append(sels[b], int64(row))
+		}
 	}
 }
 
@@ -978,12 +1080,12 @@ func partitionIntegerHash[T shuffleInteger](values []T, buckets uint64, partitio
 	if len(values) == 0 {
 		return
 	}
-	first := plan2.SimpleInt64HashToRange(uint64(values[0]), buckets)
+	first := routing.SimpleInt64HashToRange(uint64(values[0]), buckets)
 	partition.first = first
 	var bucket uint64
 	row := 1
 	for ; row < len(values); row++ {
-		bucket = plan2.SimpleInt64HashToRange(uint64(values[row]), buckets)
+		bucket = routing.SimpleInt64HashToRange(uint64(values[row]), buckets)
 		if bucket != first {
 			break
 		}
@@ -993,10 +1095,10 @@ func partitionIntegerHash[T shuffleInteger](values []T, buckets uint64, partitio
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
-		bucket = plan2.SimpleInt64HashToRange(uint64(values[row]), buckets)
-		sels[bucket] = append(sels[bucket], int32(row))
+		bucket = routing.SimpleInt64HashToRange(uint64(values[row]), buckets)
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -1006,14 +1108,14 @@ func hashShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.B
 		return ap.routeSingleBucket(bat, 0, proc)
 	}
 	if groupByVec.IsConst() {
-		return ap.routeSingleBucket(bat, int32(shuffleConstVectorByHash(ap, bat)), proc)
+		return ap.routeSingleBucket(bat, int32(shuffleConstVectorByHash(ap, groupByVec)), proc)
 	}
 
 	partition := bucketSelections{sels: ap.clearSels()}
 	if groupByVec.HasNull() {
-		getShuffledSelsByHashWithNull(ap, bat, &partition)
+		getShuffledSelsByHashWithNull(ap, groupByVec, &partition)
 	} else {
-		getShuffledSelsByHashWithoutNull(ap, bat, &partition)
+		getShuffledSelsByHashWithoutNull(ap, groupByVec, &partition)
 	}
 	if !partition.mixed && bat.RowCount() > 0 {
 		return ap.routeSingleBucket(bat, int32(partition.first), proc)
@@ -1090,11 +1192,11 @@ func allBatchInOneRange(ap *Shuffle, bat *batch.Batch) (bool, uint64) {
 		}
 	case types.T_char, types.T_varchar, types.T_text:
 		groupByCol, area := vector.MustVarlenaRawData(groupByVec)
-		firstValueUnsigned = plan2.VarlenaToUint64(&groupByCol[0], area)
+		firstValueUnsigned = groupByCol[0].PrefixUint64(area)
 		if groupByVec.IsConst() {
 			lastValueUnsigned = firstValueUnsigned
 		} else {
-			lastValueUnsigned = plan2.VarlenaToUint64(&groupByCol[groupByVec.Length()-1], area)
+			lastValueUnsigned = groupByCol[groupByVec.Length()-1].PrefixUint64(area)
 		}
 	default:
 		panic("unsupported shuffle type, wrong plan!") //something got wrong here!
@@ -1102,17 +1204,17 @@ func allBatchInOneRange(ap *Shuffle, bat *batch.Batch) (bool, uint64) {
 
 	var regIndexFirst, regIndexLast uint64
 	if len(ap.ShuffleRangeInt64) > 0 {
-		regIndexFirst = plan2.GetRangeShuffleIndexSignedSlice(ap.ShuffleRangeInt64, firstValueSigned)
-		regIndexLast = plan2.GetRangeShuffleIndexSignedSlice(ap.ShuffleRangeInt64, lastValueSigned)
+		regIndexFirst = routing.BucketForBoundaries(ap.ShuffleRangeInt64, firstValueSigned)
+		regIndexLast = routing.BucketForBoundaries(ap.ShuffleRangeInt64, lastValueSigned)
 	} else if len(ap.ShuffleRangeUint64) > 0 {
-		regIndexFirst = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, firstValueUnsigned)
-		regIndexLast = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, lastValueUnsigned)
+		regIndexFirst = routing.BucketForBoundaries(ap.ShuffleRangeUint64, firstValueUnsigned)
+		regIndexLast = routing.BucketForBoundaries(ap.ShuffleRangeUint64, lastValueUnsigned)
 	} else if signed {
-		regIndexFirst = plan2.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, firstValueSigned, bucketNum)
-		regIndexLast = plan2.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, lastValueSigned, bucketNum)
+		regIndexFirst = routing.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, firstValueSigned, bucketNum)
+		regIndexLast = routing.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, lastValueSigned, bucketNum)
 	} else {
-		regIndexFirst = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), firstValueUnsigned, bucketNum)
-		regIndexLast = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), lastValueUnsigned, bucketNum)
+		regIndexFirst = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), firstValueUnsigned, bucketNum)
+		regIndexLast = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), lastValueUnsigned, bucketNum)
 	}
 
 	if regIndexFirst == regIndexLast {
@@ -1179,8 +1281,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						{
 							row := 0
 
-							v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-							regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+							v := groupByCol[row].InlinePrefixUint64()
+							regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							routedBucket = regIndex
 
 						}
@@ -1189,8 +1291,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						row := 1
 						for ; row < routingRows; row++ {
 
-							v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-							regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+							v := groupByCol[row].InlinePrefixUint64()
+							regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							routedBucket = regIndex
 
 							if routedBucket != firstBucket {
@@ -1200,14 +1302,14 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1220,8 +1322,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						{
 							row := 0
 
-							v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-							regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+							v := groupByCol[row].InlinePrefixUint64()
+							regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							routedBucket = regIndex
 
 						}
@@ -1230,8 +1332,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						row := 1
 						for ; row < routingRows; row++ {
 
-							v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-							regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+							v := groupByCol[row].InlinePrefixUint64()
+							regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							routedBucket = regIndex
 
 							if routedBucket != firstBucket {
@@ -1241,14 +1343,14 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1263,8 +1365,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						{
 							row := 0
 
-							v := plan2.VarlenaToUint64(&groupByCol[row], area)
-							regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+							v := groupByCol[row].PrefixUint64(area)
+							regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							routedBucket = regIndex
 
 						}
@@ -1273,8 +1375,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						row := 1
 						for ; row < routingRows; row++ {
 
-							v := plan2.VarlenaToUint64(&groupByCol[row], area)
-							regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+							v := groupByCol[row].PrefixUint64(area)
+							regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							routedBucket = regIndex
 
 							if routedBucket != firstBucket {
@@ -1284,14 +1386,14 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1304,8 +1406,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						{
 							row := 0
 
-							v := plan2.VarlenaToUint64(&groupByCol[row], area)
-							regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+							v := groupByCol[row].PrefixUint64(area)
+							regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							routedBucket = regIndex
 
 						}
@@ -1314,8 +1416,8 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						row := 1
 						for ; row < routingRows; row++ {
 
-							v := plan2.VarlenaToUint64(&groupByCol[row], area)
-							regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+							v := groupByCol[row].PrefixUint64(area)
+							regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							routedBucket = regIndex
 
 							if routedBucket != firstBucket {
@@ -1325,14 +1427,14 @@ func getShuffledSelsByRangeWithoutNull(ap *Shuffle, bat *batch.Batch, partition 
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1403,8 +1505,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							}
 							routedBucket = regIndex
 
@@ -1416,8 +1518,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							}
 							routedBucket = regIndex
 
@@ -1428,17 +1530,17 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								var regIndex uint64 = 0
 								if !groupByVec.IsNull(uint64(row)) {
-									v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-									regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+									v := groupByCol[row].InlinePrefixUint64()
+									regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								}
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1453,8 +1555,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							}
 							routedBucket = regIndex
 
@@ -1466,8 +1568,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].InlinePrefixUint64()
+								regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							}
 							routedBucket = regIndex
 
@@ -1478,17 +1580,17 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								var regIndex uint64 = 0
 								if !groupByVec.IsNull(uint64(row)) {
-									v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-									regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+									v := groupByCol[row].InlinePrefixUint64()
+									regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								}
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1505,8 +1607,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							}
 							routedBucket = regIndex
 
@@ -1518,8 +1620,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 							}
 							routedBucket = regIndex
 
@@ -1530,17 +1632,17 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								var regIndex uint64 = 0
 								if !groupByVec.IsNull(uint64(row)) {
-									v := plan2.VarlenaToUint64(&groupByCol[row], area)
-									regIndex = plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+									v := groupByCol[row].PrefixUint64(area)
+									regIndex = routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								}
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1555,8 +1657,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							}
 							routedBucket = regIndex
 
@@ -1568,8 +1670,8 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 
 							var regIndex uint64 = 0
 							if !groupByVec.IsNull(uint64(row)) {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].PrefixUint64(area)
+								regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 							}
 							routedBucket = regIndex
 
@@ -1580,17 +1682,17 @@ func getShuffledSelsByRangeWithNull(ap *Shuffle, bat *batch.Batch, partition *bu
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								var regIndex uint64 = 0
 								if !groupByVec.IsNull(uint64(row)) {
-									v := plan2.VarlenaToUint64(&groupByCol[row], area)
-									regIndex = plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+									v := groupByCol[row].PrefixUint64(area)
+									regIndex = routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								}
 								routedBucket = regIndex
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1623,30 +1725,6 @@ func rangeShuffle(ap *Shuffle, bat *batch.Batch, proc *process.Process) (*batch.
 	return nil, err
 }
 
-// shuffleConstVecByHash computes the bucket index for a constant vector.
-func shuffleConstVecByHash(ap *Shuffle, vec *vector.Vector) uint64 {
-	lenRegs := uint64(ap.BucketNum)
-	switch vec.GetType().Oid {
-	case types.T_int64:
-		return plan2.SimpleInt64HashToRange(uint64(vector.MustFixedColNoTypeCheck[int64](vec)[0]), lenRegs)
-	case types.T_int32:
-		return plan2.SimpleInt64HashToRange(uint64(vector.MustFixedColNoTypeCheck[int32](vec)[0]), lenRegs)
-	case types.T_int16:
-		return plan2.SimpleInt64HashToRange(uint64(vector.MustFixedColNoTypeCheck[int16](vec)[0]), lenRegs)
-	case types.T_uint64:
-		return plan2.SimpleInt64HashToRange(vector.MustFixedColNoTypeCheck[uint64](vec)[0], lenRegs)
-	case types.T_uint32:
-		return plan2.SimpleInt64HashToRange(uint64(vector.MustFixedColNoTypeCheck[uint32](vec)[0]), lenRegs)
-	case types.T_uint16:
-		return plan2.SimpleInt64HashToRange(uint64(vector.MustFixedColNoTypeCheck[uint16](vec)[0]), lenRegs)
-	case types.T_char, types.T_varchar, types.T_text:
-		groupByCol, area := vector.MustVarlenaRawData(vec)
-		return stringHashToRangeForType(ap, *vec.GetType(), groupByCol[0].GetByteSlice(area), lenRegs)
-	default:
-		panic("unsupported shuffle type, wrong plan!")
-	}
-}
-
 // rangeShuffleConstVec computes the range bucket index for a constant vector.
 func rangeShuffleConstVec(ap *Shuffle, vec *vector.Vector) uint64 {
 	bucketNum := uint64(ap.BucketNum)
@@ -1654,46 +1732,46 @@ func rangeShuffleConstVec(ap *Shuffle, vec *vector.Vector) uint64 {
 	case types.T_int64:
 		v := vector.MustFixedColNoTypeCheck[int64](vec)[0]
 		if len(ap.ShuffleRangeInt64) > 0 {
-			return plan2.GetRangeShuffleIndexSignedSlice(ap.ShuffleRangeInt64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeInt64, v)
 		}
-		return plan2.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
+		return routing.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
 	case types.T_int32:
 		v := int64(vector.MustFixedColNoTypeCheck[int32](vec)[0])
 		if len(ap.ShuffleRangeInt64) > 0 {
-			return plan2.GetRangeShuffleIndexSignedSlice(ap.ShuffleRangeInt64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeInt64, v)
 		}
-		return plan2.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
+		return routing.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
 	case types.T_int16:
 		v := int64(vector.MustFixedColNoTypeCheck[int16](vec)[0])
 		if len(ap.ShuffleRangeInt64) > 0 {
-			return plan2.GetRangeShuffleIndexSignedSlice(ap.ShuffleRangeInt64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeInt64, v)
 		}
-		return plan2.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
+		return routing.GetRangeShuffleIndexSignedMinMax(ap.ShuffleColMin, ap.ShuffleColMax, v, bucketNum)
 	case types.T_uint64:
 		v := vector.MustFixedColNoTypeCheck[uint64](vec)[0]
 		if len(ap.ShuffleRangeUint64) > 0 {
-			return plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 		}
-		return plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+		return routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 	case types.T_uint32:
 		v := uint64(vector.MustFixedColNoTypeCheck[uint32](vec)[0])
 		if len(ap.ShuffleRangeUint64) > 0 {
-			return plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 		}
-		return plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+		return routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 	case types.T_uint16:
 		v := uint64(vector.MustFixedColNoTypeCheck[uint16](vec)[0])
 		if len(ap.ShuffleRangeUint64) > 0 {
-			return plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 		}
-		return plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+		return routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 	case types.T_char, types.T_varchar, types.T_text:
 		groupByCol, area := vector.MustVarlenaRawData(vec)
-		v := plan2.VarlenaToUint64(&groupByCol[0], area)
+		v := groupByCol[0].PrefixUint64(area)
 		if len(ap.ShuffleRangeUint64) > 0 {
-			return plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+			return routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 		}
-		return plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+		return routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 	default:
 		panic("unsupported shuffle type, wrong plan!")
 	}
@@ -1759,8 +1837,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].InlinePrefixUint64()
+								idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = idx
 							}
 
@@ -1773,8 +1851,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].InlinePrefixUint64()
+								idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = idx
 							}
 
@@ -1785,18 +1863,18 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								if vec.IsNull(uint64(row)) {
 									routedBucket = 0
 								} else {
-									v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-									idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+									v := groupByCol[row].InlinePrefixUint64()
+									idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 									routedBucket = idx
 								}
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1812,8 +1890,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].InlinePrefixUint64()
+								idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = idx
 							}
 
@@ -1826,8 +1904,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-								idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].InlinePrefixUint64()
+								idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = idx
 							}
 
@@ -1838,18 +1916,18 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								if vec.IsNull(uint64(row)) {
 									routedBucket = 0
 								} else {
-									v := plan2.VarlenaToUint64Inline(&groupByCol[row])
-									idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+									v := groupByCol[row].InlinePrefixUint64()
+									idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 									routedBucket = idx
 								}
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1867,8 +1945,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].PrefixUint64(area)
+								idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = idx
 							}
 
@@ -1881,8 +1959,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+								v := groupByCol[row].PrefixUint64(area)
+								idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 								routedBucket = idx
 							}
 
@@ -1893,18 +1971,18 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								if vec.IsNull(uint64(row)) {
 									routedBucket = 0
 								} else {
-									v := plan2.VarlenaToUint64(&groupByCol[row], area)
-									idx := plan2.GetRangeShuffleIndexUnsignedSlice(ap.ShuffleRangeUint64, v)
+									v := groupByCol[row].PrefixUint64(area)
+									idx := routing.BucketForBoundaries(ap.ShuffleRangeUint64, v)
 									routedBucket = idx
 								}
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1920,8 +1998,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].PrefixUint64(area)
+								idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = idx
 							}
 
@@ -1934,8 +2012,8 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 							if vec.IsNull(uint64(row)) {
 								routedBucket = 0
 							} else {
-								v := plan2.VarlenaToUint64(&groupByCol[row], area)
-								idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+								v := groupByCol[row].PrefixUint64(area)
+								idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 								routedBucket = idx
 							}
 
@@ -1946,18 +2024,18 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 						if row < routingRows {
 							partition.startMixed(row)
 							sels := partition.sels
-							sels[routedBucket] = append(sels[routedBucket], int32(row))
+							sels[routedBucket] = append(sels[routedBucket], int64(row))
 							for row++; row < routingRows; row++ {
 
 								if vec.IsNull(uint64(row)) {
 									routedBucket = 0
 								} else {
-									v := plan2.VarlenaToUint64(&groupByCol[row], area)
-									idx := plan2.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
+									v := groupByCol[row].PrefixUint64(area)
+									idx := routing.GetRangeShuffleIndexUnsignedMinMax(uint64(ap.ShuffleColMin), uint64(ap.ShuffleColMax), v, bucketNum)
 									routedBucket = idx
 								}
 
-								sels[routedBucket] = append(sels[routedBucket], int32(row))
+								sels[routedBucket] = append(sels[routedBucket], int64(row))
 							}
 						}
 					}
@@ -1969,65 +2047,15 @@ func rangeShuffleVec(ap *Shuffle, partition *bucketSelections, vec *vector.Vecto
 	}
 }
 
-func hashShuffleVecWithNull(ap *Shuffle, partition *bucketSelections, vec *vector.Vector, lenRegs uint64) {
-	switch vec.GetType().Oid {
-	case types.T_int64:
-		col := vector.MustFixedColNoTypeCheck[int64](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_int32:
-		col := vector.MustFixedColNoTypeCheck[int32](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_int16:
-		col := vector.MustFixedColNoTypeCheck[int16](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_uint64:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_uint32:
-		col := vector.MustFixedColNoTypeCheck[uint32](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_uint16:
-		col := vector.MustFixedColNoTypeCheck[uint16](vec)
-		partitionNullableIntegerHash(col, lenRegs, vec, partition)
-	case types.T_char, types.T_varchar, types.T_text:
-		col, area := vector.MustVarlenaRawData(vec)
-		appendStringHashBuckets(ap, partition, vec, col, area, lenRegs, true)
-	default:
-		panic(fmt.Sprintf("unsupported shuffle type %v, wrong plan!", vec.GetType()))
-	}
-}
-
-// hashShuffleVecWithoutNull hashes a vector without null values into shuffle bucket selections.
-func hashShuffleVecWithoutNull(ap *Shuffle, partition *bucketSelections, vec *vector.Vector, lenRegs uint64) {
-	switch vec.GetType().Oid {
-	case types.T_int64:
-		col := vector.MustFixedColNoTypeCheck[int64](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_int32:
-		col := vector.MustFixedColNoTypeCheck[int32](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_int16:
-		col := vector.MustFixedColNoTypeCheck[int16](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_uint64:
-		col := vector.MustFixedColNoTypeCheck[uint64](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_uint32:
-		col := vector.MustFixedColNoTypeCheck[uint32](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_uint16:
-		col := vector.MustFixedColNoTypeCheck[uint16](vec)
-		partitionIntegerHash(col, lenRegs, partition)
-	case types.T_char, types.T_varchar, types.T_text:
-		col, area := vector.MustVarlenaRawData(vec)
-		appendStringHashBuckets(ap, partition, vec, col, area, lenRegs, false)
-	default:
-		panic(fmt.Sprintf("unsupported shuffle type %v, wrong plan!", vec.GetType()))
-	}
-}
-
 // uuidHash reduces a UUID to one uint64 for bucket selection, the same
 // fold used for DECIMAL128 above. Bucketing only partitions rows.
+// decimal128Hash folds a DECIMAL128 to one uint64 for bucket selection. Every
+// vector shape (plain, nullable, constant) must route a value through it, or
+// equal keys land in different buckets.
+func decimal128Hash(v types.Decimal128) uint64 {
+	return v.B0_63 ^ v.B64_127
+}
+
 func uuidHash(v types.Uuid) uint64 {
 	return binary.LittleEndian.Uint64(v[0:8]) ^ binary.LittleEndian.Uint64(v[8:16])
 }
@@ -2073,7 +2101,7 @@ func appendStringHashBuckets(
 			if row < routingRows {
 				partition.startMixed(row)
 				sels := partition.sels
-				sels[routedBucket] = append(sels[routedBucket], int32(row))
+				sels[routedBucket] = append(sels[routedBucket], int64(row))
 				for row++; row < routingRows; row++ {
 
 					regIndex := uint64(0)
@@ -2082,7 +2110,7 @@ func appendStringHashBuckets(
 					}
 					routedBucket = regIndex
 
-					sels[routedBucket] = append(sels[routedBucket], int32(row))
+					sels[routedBucket] = append(sels[routedBucket], int64(row))
 				}
 			}
 		}
@@ -2098,7 +2126,7 @@ func stringHashToRangeForType(ap *Shuffle, typ types.Type, value []byte, bucketN
 
 func stringHashToRange(ap *Shuffle, value []byte, bucketNum uint64) uint64 {
 	if ap.ctr.stableStringHash {
-		return plan2.StableCharHashToRange(value, bucketNum)
+		return routing.StableCharHashToRange(value, bucketNum)
 	}
-	return plan2.SimpleCharHashToRange(value, bucketNum)
+	return routing.SimpleCharHashToRange(value, bucketNum)
 }

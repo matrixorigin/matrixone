@@ -27,6 +27,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/remaplist"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/hashtable"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -55,7 +56,7 @@ func validateDecodedAggregateGroupCount(
 func appendSpillGroupByRows(
 	writer io.Writer,
 	gbBatch *batch.Batch,
-	rows []int32,
+	rows []int64,
 ) error {
 	if writer == nil || gbBatch == nil {
 		return io.ErrClosedPipe
@@ -107,13 +108,13 @@ func (w *spillRecordWriter) Write(value []byte) (int, error) {
 func (w *spillRecordWriter) WriteSelectedFixedRows(
 	data []byte,
 	width int,
-	rows []int32,
+	rows []int64,
 ) (int, error) {
 	if w == nil || w.target == nil {
 		return 0, io.ErrClosedPipe
 	}
 	fastWriter, ok := w.target.(interface {
-		WriteSelectedFixedRows([]byte, int, []int32) (int, error)
+		WriteSelectedFixedRows([]byte, int, []int64) (int, error)
 	})
 	if !ok {
 		if width < 0 || (width != 0 && len(data)%width != 0) {
@@ -151,13 +152,13 @@ func (w *spillRecordWriter) WriteSelectedFixedRows(
 func (w *spillRecordWriter) WriteSelectedVarlenaRows(
 	values []types.Varlena,
 	area []byte,
-	rows []int32,
+	rows []int64,
 ) (int, error) {
 	if w == nil || w.target == nil {
 		return 0, io.ErrClosedPipe
 	}
 	if fast, ok := w.target.(interface {
-		WriteSelectedVarlenaRows([]types.Varlena, []byte, []int32) (int, error)
+		WriteSelectedVarlenaRows([]types.Varlena, []byte, []int64) (int, error)
 	}); ok {
 		n, err := fast.WriteSelectedVarlenaRows(values, area, rows)
 		w.written += int64(n)
@@ -350,6 +351,7 @@ func (hr *ResHashRelated) BuildHashTable(
 	ctx context.Context, mp *mpool.MPool,
 	rebuild bool,
 	isStrHash bool, keyNullable bool, preAllocated uint64,
+	directIndex bool,
 	hashAllocation *hashtable.AllocationAccountSelection,
 	iteratorAllocation *hashmap.IteratorAllocation,
 ) error {
@@ -408,6 +410,12 @@ func (hr *ResHashRelated) BuildHashTable(
 		}
 		if err != nil {
 			return err
+		}
+		if directIndex {
+			if err = h.EnableDirectIndex(); err != nil {
+				h.Free()
+				return err
+			}
 		}
 		hr.Hash = h
 		if !reuseIterator {
@@ -599,7 +607,7 @@ func (ctr *container) writeSpillRecord(
 	gb *batch.Batch,
 	nthBatch int,
 	bucket int,
-	rows []int32,
+	rows []int64,
 	bktFlags []uint8,
 ) (int64, int64, error) {
 	if len(rows) == 0 {
@@ -865,24 +873,14 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 			clear(bktFlags)
 		}
 
-		// Partition the batch in two linear passes. Only the counts/cursors are
+		// batchHC already holds each row's bucket (computeBucketIndex), so the
+		// shared counting sort splits the rows directly. Only the offsets are
 		// fixed-size; row ids occupy exactly O(rc) accounted recovery scratch.
-		var bucketCounts [spillMaxNumBuckets]int
-		var bucketOffsets [spillMaxNumBuckets + 1]int
-		var bucketCursors [spillMaxNumBuckets]int
-		for _, hash := range batchHC {
-			bucketCounts[int(hash&uint64(bucketCount-1))]++
+		var bucketOffsets [spillMaxNumBuckets + 1]int64
+		if err := remaplist.SplitBuckets(batchHC, ctr.spillBucketRows, bucketOffsets[:bucketCount+1]); err != nil {
+			return 0, 0, err
 		}
-		for bucket, count := range bucketCounts[:bucketCount] {
-			bucketOffsets[bucket+1] = bucketOffsets[bucket] + count
-			bucketCursors[bucket] = bucketOffsets[bucket]
-		}
-		for row, hash := range batchHC {
-			bucket := int(hash & uint64(bucketCount-1))
-			ctr.spillBucketRows[bucketCursors[bucket]] = int32(row)
-			bucketCursors[bucket]++
-		}
-		writeRows := func(bucket int, rows []int32) error {
+		writeRows := func(bucket int, rows []int64) error {
 			if err, canceled := vm.CancelCheck(proc); canceled {
 				return err
 			}
@@ -900,14 +898,12 @@ func (ctr *container) spillDataToDiskWithInput(proc *process.Process, opAnalyzer
 			}
 			return nil
 		}
-		for bucket, selected := range bucketCounts[:bucketCount] {
-			if selected > 0 {
-				end := bucketOffsets[bucket+1]
-				for start := bucketOffsets[bucket]; start < end; start += hashmap.UnitLimit {
-					rows := ctr.spillBucketRows[start:min(start+hashmap.UnitLimit, end)]
-					if err := writeRows(bucket, rows); err != nil {
-						return 0, 0, err
-					}
+		for bucket := range bucketCount {
+			end := bucketOffsets[bucket+1]
+			for start := bucketOffsets[bucket]; start < end; start += hashmap.UnitLimit {
+				rows := ctr.spillBucketRows[start:min(start+hashmap.UnitLimit, end)]
+				if err := writeRows(bucket, rows); err != nil {
+					return 0, 0, err
 				}
 			}
 		}
@@ -1545,6 +1541,26 @@ func (ctr *container) needAdaptiveSpill(
 	return ctr.needAdaptiveSpillForGrowth(opAnalyzer, 0)
 }
 
+// needAdaptiveSpillForChunk is the check made for every input chunk which adds
+// groups. A chunk well below the last advisory limit keeps it: the limit is
+// advisory, the allocation ledger stays the hard boundary, and the per-batch
+// check refreshes the limit. Asking the CN budget for every chunk made all
+// group workers of a statement queue on its locks.
+func (ctr *container) needAdaptiveSpillForChunk(
+	opAnalyzer process.Analyzer,
+	projectedGrowth uint64,
+) (bool, error) {
+	if limit := ctr.adaptiveLimit; limit != 0 {
+		if used := ctr.memUsed(); used >= 0 {
+			margin := limit - limit/8
+			if uint64(used) < margin && projectedGrowth < margin-uint64(used) {
+				return false, nil
+			}
+		}
+	}
+	return ctr.needAdaptiveSpillForGrowth(opAnalyzer, projectedGrowth)
+}
+
 func (ctr *container) needAdaptiveSpillForGrowth(
 	opAnalyzer process.Analyzer,
 	projectedGrowth uint64,
@@ -1560,8 +1576,10 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	}
 	limit, err := ctr.memoryGrowthParticipant.RetainedLimit(uint64(used))
 	if err != nil {
+		ctr.adaptiveLimit = 0
 		return false, err
 	}
+	ctr.adaptiveLimit = limit
 	if opAnalyzer != nil {
 		stats := opAnalyzer.GetOpStats()
 		stats.AddExtraStat("GroupAdaptiveSpillChecks", 1)
@@ -1576,8 +1594,12 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 		projected += projectedGrowth
 	}
 	spill := projected >= limit
-	if spill && opAnalyzer != nil {
-		opAnalyzer.GetOpStats().AddExtraStat("GroupAdaptiveSpillTriggers", 1)
+	if spill {
+		// Spilling changes the retained bytes; ask again afterwards.
+		ctr.adaptiveLimit = 0
+		if opAnalyzer != nil {
+			opAnalyzer.GetOpStats().AddExtraStat("GroupAdaptiveSpillTriggers", 1)
+		}
 	}
 	return spill, nil
 }

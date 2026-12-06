@@ -16,7 +16,6 @@ package rpc
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -31,14 +30,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/jobs"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils/config"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
@@ -103,7 +103,7 @@ func TestGenerateManifest_WithData(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(false)
@@ -159,7 +159,7 @@ func TestGenerateManifest_EngineClockAheadOfWall(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat := catalog.MockBatch(schema, 20)
+	bat := testutils.MockSchemaBatch(schema, 20)
 	defer bat.Close()
 	tae.CreateRelAndAppend(bat, true)
 	tae.CompactBlocks(false)
@@ -456,12 +456,12 @@ func TestGenerateManifest_DuringUncommittedMerge(t *testing.T) {
 	// Two 2-row generations: each generation lands in its own appendable
 	// object and each CompactBlocks call flushes one committed data
 	// object, giving two committed objects with 4 rows in total.
-	bat1 := catalog.MockBatch(schema, 2)
+	bat1 := testutils.MockSchemaBatch(schema, 2)
 	defer bat1.Close()
 	tae.CreateRelAndAppend(bat1, true)
 	tae.CompactBlocks(true)
 
-	bat2 := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 2, 2)
+	bat2 := testutils.MockBatchWithOffset(schema.Types(), 2, 2)
 	defer bat2.Close()
 	tae.DoAppend(bat2)
 	tae.CompactBlocks(true)
@@ -586,12 +586,12 @@ func TestGenerateManifest_DuringCommittingMerge(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 2
 	tae.BindSchema(schema)
 
-	bat1 := catalog.MockBatch(schema, 2)
+	bat1 := testutils.MockSchemaBatch(schema, 2)
 	defer bat1.Close()
 	tae.CreateRelAndAppend(bat1, true)
 	tae.CompactBlocks(true)
 
-	bat2 := containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 2, 2)
+	bat2 := testutils.MockBatchWithOffset(schema.Types(), 2, 2)
 	defer bat2.Close()
 	tae.DoAppend(bat2)
 	tae.CompactBlocks(true)

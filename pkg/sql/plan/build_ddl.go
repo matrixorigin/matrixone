@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"iter"
 	"path"
@@ -30,6 +29,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -44,6 +44,7 @@ import (
 	indexplugin "github.com/matrixorigin/matrixone/pkg/indexplugin"
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
+	"github.com/matrixorigin/matrixone/pkg/partitionservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/externalwrite"
@@ -225,11 +226,19 @@ func inferViewColumns(
 	viewName string,
 	forAuthoring bool,
 ) (*viewColumnInference, error) {
-	if !forAuthoring {
-		// Description and regeneration rebind a stored definition, not the
-		// caller's SQL namespace. Authoring must still reject temporary sources.
+	stored, hasStoredDefinition := ctx.(*viewRegenerationContext)
+	if hasStoredDefinition || !forAuthoring {
 		previous := ctx.GetContext()
-		ctx.SetContext(defines.WithPersistentViewBinding(previous))
+		binding := previous
+		if hasStoredDefinition {
+			binding = function.WithPersistedPowerBinding(binding, !stored.powerNullOnNonFinite)
+		}
+		if !forAuthoring {
+			// Description and regeneration resolve names in the stored view.
+			// Authoring, including restore-owned CREATE, checks temporary sources.
+			binding = defines.WithPersistentViewBinding(binding)
+		}
+		ctx.SetContext(binding)
 		defer ctx.SetContext(previous)
 	}
 	dependencyCapture := newViewDependencyCaptureContext(ctx)
@@ -241,9 +250,6 @@ func inferViewColumns(
 	var preOptimizeViewRequiredProtocol int64
 	validate := func(query *Query) error {
 		for _, node := range query.Nodes {
-			if node != nil && node.NodeType == plan.Node_FUNCTION_SCAN && node.TableDef.GetTblFunc().GetName() == "json_table" {
-				return moerr.NewNotSupported(ctx.GetContext(), "JSON_TABLE views require the view compatibility gate")
-			}
 			if node == nil || node.NodeType != plan.Node_TABLE_SCAN || node.TableDef == nil {
 				continue
 			}
@@ -409,9 +415,8 @@ func genViewTableDef(
 
 	// Check alter and change the viewsql.
 	rootSQL := ctx.GetRootSql()
-	viewSql := rootSQL
-	// remove sql hint
-	viewSql = cleanHint(viewSql)
+	parserSQLMode := viewDefinitionSQLMode(ctx)
+	viewSql := cleanHint(rootSQL, parserSQLMode)
 	if len(viewSql) != 0 {
 		if viewSql[0] == 'A' {
 			viewSql = strings.Replace(viewSql, "ALTER", "CREATE", 1)
@@ -422,7 +427,7 @@ func genViewTableDef(
 	}
 	persistedCreateSQL := rootSQL
 	definitionStmt := cloneTreeSelect(stmt)
-	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists); stableSelect != nil {
+	if stableViewSQL, stableSelect, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, inferred.expandedSelectLists, parserSQLMode); stableSelect != nil {
 		// Keep the bound, expanded SELECT for the parser-derived definition even
 		// when rootSQL contains additional statements and cannot be rewritten as a
 		// single CREATE VIEW statement. The legacy Stmt field still retains the
@@ -453,13 +458,14 @@ func genViewTableDef(
 		// Definition must be generated from the same star-expanded SELECT that is
 		// persisted in Stmt. Formatting the original AST would let metadata replay
 		// a later schema's columns even though the View itself remains frozen.
-		Definition:              tree.StringWithOpts(definitionStmt, dialect.MYSQL, tree.WithViewDefinition()),
+		Definition:              formatViewSQL(definitionStmt, parserSQLMode, tree.WithViewDefinition()),
 		CheckOption:             strings.ToUpper(checkOption),
 		DefaultDatabase:         ctx.DefaultDatabase(),
-		SQLMode:                 parserSQLModeFromContext(ctx),
+		SQLMode:                 &parserSQLMode,
 		SecurityType:            getViewSecurityTypeFromContext(ctx),
 		LowerCaseTableNames:     &lowerCaseTableNames,
 		Dependencies:            inferred.dependencies,
+		PowerNullOnNonFinite:    true,
 		RequiredProtocolVersion: persistedRequiredProtocol,
 	})
 	if err != nil {
@@ -489,13 +495,21 @@ func genViewTableDef(
 	return &tableDef, nil
 }
 
+func viewDefinitionSQLMode(ctx CompilerContext) string {
+	// Reformat replayed SQL with the same mode used to parse it.
+	if replay, ok := ctx.(*viewRegenerationContext); ok {
+		return replay.parserSQLMode
+	}
+	return *parserSQLModeFromContext(ctx)
+}
+
 func stableViewSQLWithExpandedStars(
 	ctx CompilerContext,
 	stmt *tree.Select,
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
 ) (string, bool) {
-	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists)
+	stableSQL, _, rewritten := stableViewSQLWithExpandedStarsAndSelect(ctx, stmt, viewSql, expandedSelectLists, viewDefinitionSQLMode(ctx))
 	return stableSQL, rewritten
 }
 
@@ -504,6 +518,7 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	stmt *tree.Select,
 	viewSql string,
 	expandedSelectLists map[*tree.SelectClause]tree.SelectExprs,
+	parserSQLMode string,
 ) (string, *tree.Select, bool) {
 	// SAMPLE(*) expands to a sampling operator during binding. The rewriter
 	// leaves that query block intact while still stabilizing ordinary stars in
@@ -517,10 +532,6 @@ func stableViewSQLWithExpandedStarsAndSelect(
 		return viewSql, nil, false
 	}
 
-	parserSQLMode := ""
-	if sqlMode := parserSQLModeFromContext(ctx); sqlMode != nil {
-		parserSQLMode = *sqlMode
-	}
 	stmts, err := mysql.ParseWithSQLMode(ctx.GetContext(), viewSql, ctx.GetLowerCaseTableNames(), parserSQLMode)
 	if err != nil {
 		return viewSql, stableSelect, false
@@ -538,27 +549,34 @@ func stableViewSQLWithExpandedStarsAndSelect(
 	case *tree.CreateView:
 		stableStmt := *viewStmt
 		stableStmt.AsSource = stableSelect
-		return formatStableViewSQL(&stableStmt), stableSelect, true
+		return formatStableViewSQL(&stableStmt, parserSQLMode), stableSelect, true
 	case *tree.AlterView:
 		stableStmt := &tree.CreateView{
 			Name:     viewStmt.Name,
 			ColNames: viewStmt.ColNames,
 			AsSource: stableSelect,
 		}
-		return formatStableViewSQL(stableStmt), stableSelect, true
+		return formatStableViewSQL(stableStmt, parserSQLMode), stableSelect, true
 	default:
 		return viewSql, nil, false
 	}
 }
 
-func formatStableViewSQL(stmt *tree.CreateView) string {
-	return tree.StringWithOpts(
-		stmt,
-		dialect.MYSQL,
+func formatStableViewSQL(stmt *tree.CreateView, parserSQLMode string) string {
+	return formatViewSQL(stmt, parserSQLMode,
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
-		tree.WithModeIndependentStringLiterals(),
+		tree.WithModeIndependentHexTextLiterals(),
 	)
+}
+
+func formatViewSQL(stmt tree.NodeFormatter, parserSQLMode string, opts ...tree.FmtCtxOption) string {
+	// Stored SQL is parsed in the view's creation mode. The exported SELECT
+	// can additionally use mode-independent spelling for text literals.
+	if mysql.HasSQLMode(parserSQLMode, "NO_BACKSLASH_ESCAPES") {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
+	return tree.StringWithOpts(stmt, dialect.MYSQL, opts...)
 }
 
 func viewSelectHasStar(stmt *tree.Select) bool {
@@ -2682,6 +2700,34 @@ func preserveIndexSessionVars(p *Plan, src *plan.TableDef) error {
 	return nil
 }
 
+// CREATE groups indexes by kind, while ALTER appends them in statement order.
+// Partition routing pairs hidden relations by position in SchemaExtra.IndexTables.
+func alignPartitionIndexTables(ctx context.Context, child *plan.CreateTable, parentIndexes []*plan.IndexDef) error {
+	indexes := child.TableDef.Indexes
+	if len(indexes) != len(parentIndexes) || len(indexes) != len(child.IndexTables) {
+		return moerr.NewInternalError(ctx, "partition and parent have different numbers of index tables")
+	}
+	type indexPart struct{ name, role string }
+	type physicalIndex struct {
+		index *plan.IndexDef
+		table *TableDef
+	}
+	parts := make(map[indexPart]physicalIndex, len(indexes))
+	for i, index := range indexes {
+		parts[indexPart{index.IndexName, index.IndexAlgoTableType}] = physicalIndex{index, child.IndexTables[i]}
+	}
+	for i, index := range parentIndexes {
+		key := indexPart{index.IndexName, index.IndexAlgoTableType}
+		part, ok := parts[key]
+		if !ok {
+			return moerr.NewInternalErrorf(ctx, "partition is missing parent index %q component %q", key.name, key.role)
+		}
+		indexes[i], child.IndexTables[i] = part.index, part.table
+		delete(parts, key)
+	}
+	return nil
+}
+
 // preserveChecksForCreateLike installs deep copies of the source table's
 // structured CHECK metadata after the LIKE table skeleton has been rebuilt.
 // OriginSql is formatted for the source table's creation SQL mode, so it must
@@ -2696,14 +2742,7 @@ func preserveChecksForCreateLike(p *Plan, src *plan.TableDef) {
 	}
 	dstChecks := make([]*plan.CheckDef, len(src.Checks))
 	for i, srcCheck := range src.Checks {
-		if srcCheck == nil {
-			continue
-		}
-		dstChecks[i] = &plan.CheckDef{
-			Name:      srcCheck.Name,
-			Check:     DeepCopyExpr(srcCheck.Check),
-			OriginSql: srcCheck.OriginSql,
-		}
+		dstChecks[i] = deepCopyCheckDef(srcCheck)
 	}
 	ct.GetTableDef().Checks = dstChecks
 }
@@ -2750,7 +2789,7 @@ func bindLegacyChecks(
 					"NOT ENFORCED CHECK constraints",
 				)
 			}
-			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1); err != nil {
+			if err := appendCheckDef(ctx, scratch, typedDef.ConstraintSymbol, typedDef.Expr, -1, 0); err != nil {
 				return nil, true, err
 			}
 		case *tree.ColumnTableDef:
@@ -2782,7 +2821,7 @@ func bindLegacyChecks(
 						"NOT ENFORCED CHECK constraints",
 					)
 				}
-				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos); err != nil {
+				if err := appendCheckDef(ctx, scratch, check.Name, check.Expr, columnPos, 0); err != nil {
 					return nil, true, err
 				}
 			}
@@ -3000,11 +3039,15 @@ func buildCreateTable(
 		}
 		tableDef.IsTemporary = stmt.Temporary
 
-		// MySQL regenerates CHECK constraint names for CREATE TABLE LIKE; copied
-		// names would collide in (CONSTRAINT_SCHEMA, CONSTRAINT_NAME) and let
-		// metadata joins attribute the source table's expression to the target.
-		//
-		if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+		parentID, partitionLike := ctx.GetContext().Value(partitionservice.LikeParentIDKey{}).(uint64)
+		if partitionLike {
+			if tableDef.TblId != parentID || !features.IsPartitioned(tableDef.FeatureFlag) {
+				return nil, moerr.NewInternalErrorf(ctx.GetContext(), "partition LIKE source %s.%s does not match parent %d", dbName, tblName, parentID)
+			}
+			// A physical child shares its parent's CHECK names and has no partitions of its own.
+			tableDef.Partition = nil
+		} else if !preserveCheckNamesForRestore(ctx, cloneStmt) {
+			// Public LIKE regenerates CHECK names to avoid schema-wide name collisions.
 			renameCheckConstraintsForClone(tableDef)
 		}
 
@@ -3023,7 +3066,7 @@ func buildCreateTable(
 			cloneStmt,
 			recoveredLegacyChecks,
 			sub,
-			false, *parserSQLModeFromContext(ctx), nil,
+			false, *parserSQLModeFromContext(ctx), nil, nil, nil,
 		)
 		if err != nil {
 			return nil, err
@@ -3061,6 +3104,11 @@ func buildCreateTable(
 			// Reattaching the pre-rewrite tableDef here would undo that choice
 			// for data-branch clones and recreate schema-wide name collisions.
 			preserveChecksForCreateLike(p, likeSkeletonDef)
+			if partitionLike {
+				if err := alignPartitionIndexTables(ctx.GetContext(), p.GetDdl().GetCreateTable(), tableDef.Indexes); err != nil {
+					return nil, err
+				}
+			}
 			return p, nil
 		}
 
@@ -3982,7 +4030,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 			if len(pks) > 0 {
 				if len(primaryKeys) > 0 {
-					return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+					return moerr.NewErrMultiplePriKey(ctx.GetContext())
 				}
 				primaryKeys = pks
 			}
@@ -4001,6 +4049,10 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 				if preserved != nil && preserved.generated != nil {
 					generatedCol = proto.Clone(preserved.generated).(*plan.GeneratedCol)
 				} else {
+					if replay != nil && replay.target != nil &&
+						retainedGeneratedPower(FindColumn(replay.target.Cols, colName)) {
+						return retainedGeneratedPowerReplayError(ctx.GetContext(), colNameOrigin)
+					}
 					generatedCol, err = buildGeneratedExpr(ddlExpressionContext(ctx, ctx.GetProcess().Ctx), def, colType, allColDefs, ctx.GetProcess(), crc32CopyColumn(replay, colName))
 				}
 				if err != nil {
@@ -4148,7 +4200,7 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			genColIdx++
 		case *tree.PrimaryKeyIndex:
 			if len(primaryKeys) > 0 {
-				return moerr.NewInvalidInput(ctx.GetContext(), "more than one primary key defined")
+				return moerr.NewErrMultiplePriKey(ctx.GetContext())
 			}
 			pksMap := map[string]bool{}
 			for _, key := range def.KeyParts {
@@ -4446,7 +4498,20 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 		createTable.CreateAsSelectSql = insertSqlBuilder.String()
 	}
 
-	for _, check := range pendingChecks {
+	ordinals, replayChecks := TableDumpSchemaReplay(ctx.GetContext())
+	checkTableName := createTable.TableDef.Name
+	var checkNames *tableDumpCheckNameAllocator
+	if replayChecks && len(pendingChecks) != 0 {
+		checkNames = newTableDumpCheckNameAllocator(checkTableName, nil)
+		for i, check := range pendingChecks {
+			if check.name == "" || ordinals.IsLegacyGenerated(i, check.name) {
+				checkNames.reserve("", ordinals.ForCheck(i))
+			} else {
+				checkNames.reserve(check.name, 0)
+			}
+		}
+	}
+	for position, check := range pendingChecks {
 		if !check.enforced {
 			return moerr.NewNotSupported(
 				ctx.GetContext(),
@@ -4468,14 +4533,20 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			}
 		}
 		checkName := check.name
-		if checkName == "" {
+		var generatedOrdinal uint32
+		if checkName == "" || ordinals.IsLegacyGenerated(position, checkName) {
 			// Unnamed CHECKs are named <table>_chk_<n>, unique to the owning
 			// table.  Prefixing with the table name keeps names unique within
 			// the schema, so information_schema metadata joins cannot associate
 			// one table's expression with another table.
-			checkName = nextUnnamedCheckConstraintName(createTable.TableDef)
+			generatedOrdinal = ordinals.ForCheck(position)
+			if checkNames == nil {
+				checkName = AutoCheckConstraintName(checkTableName, int(generatedOrdinal))
+			} else {
+				checkName, generatedOrdinal = checkNames.allocate(generatedOrdinal)
+			}
 		}
-		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos); err != nil {
+		if err := appendCheckDef(ctx, createTable.TableDef, checkName, check.expr, columnPos, generatedOrdinal); err != nil {
 			return err
 		}
 	}
@@ -4753,9 +4824,19 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 			return err
 		}
 		if existingTableDef == nil {
-			fks, _, err := getFkReferredToWithCatalogLayout(ctx, createTable.Database, createTable.TableDef.Name)
-			if err != nil {
-				return err
+			var fks map[FkReferKey]map[string][]*FkReferDef
+			admission := cloneTargetAdmissionForPlanning(ctx, createTable.Database, createTable.TableDef.Name)
+			// A CREATE in this set can make an incoming reference visible
+			// to the next table. Stop reusing the empty inventory before
+			// executing any statement that could publish foreign keys.
+			if admission != nil && len(createTable.UpdateFkSqls) != 0 {
+				admission.noReferences = false
+			}
+			if admission == nil || !admission.noReferences {
+				fks, _, err = getFkReferredToWithCatalogLayout(ctx, createTable.Database, createTable.TableDef.Name)
+				if err != nil {
+					return err
+				}
 			}
 			// for fk forward reference. the column id of the tableDef is not ready.
 			// setup fake column id to distinguish the columns
@@ -4867,10 +4948,14 @@ func ctasNeedsExplicitSourceProjection(cols, sourceCols []*ColDef) bool {
 	return false
 }
 
-// nextUnnamedCheckConstraintName names an unnamed CHECK the way MySQL does:
-// <table>_chk_<ordinal> counting this table's CHECK definitions from one.
-func nextUnnamedCheckConstraintName(tableDef *TableDef) string {
-	return fmt.Sprintf("%s_chk_%d", tableDef.Name, len(tableDef.Checks)+1)
+// LegacyGeneratedCheckName is the spelling stored by released catalogs.
+func LegacyGeneratedCheckName(ordinal uint32) string {
+	return fmt.Sprintf("__mo_chk_%d", ordinal)
+}
+
+// AutoCheckConstraintName names an unnamed CHECK by its one-based position.
+func AutoCheckConstraintName(tableName string, ordinal int) string {
+	return fmt.Sprintf("%s_chk_%d", tableName, ordinal)
 }
 
 // Ordinary data-branch clones also run through ExecRestore, which sets both
@@ -4910,7 +4995,8 @@ func renameCheckConstraintsForClone(tableDef *plan.TableDef) {
 		if check == nil {
 			continue
 		}
-		check.Name = fmt.Sprintf("%s_chk_%d", tableDef.Name, i+1)
+		check.Name = AutoCheckConstraintName(tableDef.Name, i+1)
+		check.GeneratedNameOrdinal = uint32(i + 1)
 	}
 }
 
@@ -4920,13 +5006,14 @@ func appendCheckDef(
 	name string,
 	astExpr tree.Expr,
 	columnPos int,
+	generatedOrdinal uint32,
 ) error {
 	if err := requireCheckConstraintProtocol(ctx.GetContext(), ctx.GetProcess()); err != nil {
 		return err
 	}
 	checkName := name
 	if checkName == "" {
-		checkName = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		checkName = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil {
 		if preserved := replay.checks[strings.ToLower(checkName)]; preserved != nil {
@@ -4941,7 +5028,7 @@ func appendCheckDef(
 				}
 			}
 			copy := proto.Clone(preserved).(*plan.CheckDef)
-			if err := validateCheckExpr(ctx.GetContext(), tableDef, copy.Check, columnPos); err != nil {
+			if err := validateCheckExpr(WithLegacyTableExpressionReplay(ctx.GetContext()), tableDef, copy.Check, columnPos); err != nil {
 				return err
 			}
 			tableDef.Checks = append(tableDef.Checks, copy)
@@ -4950,11 +5037,13 @@ func appendCheckDef(
 	}
 	if replay := ddlReplayForTable(ctx.GetContext(), tableDef.Name); replay != nil && replay.target != nil {
 		for _, check := range replay.target.Checks {
-			if strings.EqualFold(check.Name, checkName) && containsLegacyCRC32(check.Check) {
+			if strings.EqualFold(check.Name, checkName) {
+				generatedOrdinal = check.GeneratedNameOrdinal
 				// Raw catalog coordinates belong to the old schema. Only replay
 				// can preserve them after a reorder and verify input compatibility.
-				// Neither copying them nor rebinding display SQL is a safe fallback.
-				return moerr.NewNotSupported(ctx.GetContext(), "changing a legacy CRC32 JSON check constraint requires an explicit table rebuild")
+				if err := retainedCheckReplayError(ctx.GetContext(), check); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -4990,9 +5079,31 @@ func appendCheckDef(
 
 	binder := NewGeneratedColBinder(ddlExpressionContext(ctx, ctx.GetContext()), colNames, colTypes)
 	binder.enableCanonicalNameConstValueCast()
+	if !tableDumpEnumSetOrdinalBinding(ctx.GetContext()) {
+		binder.enableDisplayMySQLSpecialTypes()
+	}
 	checkExpr, err := binder.bindPersistedExpr(canonicalClause.Exprs[0].Expr, 0, true)
 	if err != nil {
 		return err
+	}
+	// Explicit Boolean casts evaluate ENUM/SET storage truth in both session
+	// modes, never the displayed label text; only the opt-in path synthesizes
+	// the wrappers this recovery recognizes, so a raw-era table-dump binding and
+	// every no-opt-in binder pass through unchanged.
+	if binder.displayMySQLSpecialTypes {
+		var walkErr error
+		checkExpr, walkErr = restoreRawStorageUnderBooleanCast(ctx.GetContext(), checkExpr)
+		if walkErr != nil {
+			return walkErr
+		}
+	}
+	// A bare ENUM/SET column as the CHECK root keeps its raw storage reference:
+	// CHECK(e)/CHECK(s) evaluates the same MySQL numeric truth on the stored
+	// ordinal/bitmap the raw reference always carried, and the persisted
+	// expression for that root stays identical to the markerless form,
+	// including a SET member list.
+	if raw, unwrapped := bareColumnDisplayRootToStorageRef(canonicalClause.Exprs[0].Expr, checkExpr, colNames, colTypes); unwrapped {
+		checkExpr = raw
 	}
 	if err = preservePersistedFormatCompatibility(ctx.GetContext(), checkExpr); err != nil {
 		return err
@@ -5014,7 +5125,7 @@ func appendCheckDef(
 		}
 	}
 	if name == "" {
-		name = fmt.Sprintf("__mo_chk_%d", len(tableDef.Checks)+1)
+		name = LegacyGeneratedCheckName(uint32(len(tableDef.Checks) + 1))
 	}
 	if err := validateIdentifier(ctx.GetContext(), name); err != nil {
 		return err
@@ -5025,11 +5136,98 @@ func appendCheckDef(
 		}
 	}
 	tableDef.Checks = append(tableDef.Checks, &plan.CheckDef{
-		Name:      name,
-		Check:     checkExpr,
-		OriginSql: originSQL,
+		Name:                 name,
+		Check:                checkExpr,
+		OriginSql:            originSQL,
+		GeneratedNameOrdinal: generatedOrdinal,
 	})
 	return nil
+}
+
+// bareColumnDisplayRootToStorageRef reverses the display wrapper binding adds
+// to a CHECK root that is exactly one bare ENUM/SET column reference. It
+// fires only when the canonical expression is that column (optionally
+// parenthesized), when the bound root is that column's own display wrapper,
+// and when the wrapper carries the column's exact declaration; the returned
+// reference keeps the full stored type, so the persisted markerless shape
+// (including a SET member list) is unchanged. Every other root, including an
+// explicitly authored conversion, is returned untouched.
+func bareColumnDisplayRootToStorageRef(astRoot tree.Expr, bound *plan.Expr, colNames []string, colTypes []plan.Type) (*plan.Expr, bool) {
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return bound, false
+	}
+	index := -1
+	for i, c := range colNames {
+		if c == col.ColName() {
+			index = i
+			break
+		}
+	}
+	if index < 0 || index >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[index]) {
+		return bound, false
+	}
+	fn := bound.GetF()
+	if fn == nil || fn.Func == nil {
+		return bound, false
+	}
+	if fn.Func.ObjName != moEnumCastIndexToValueFun && fn.Func.ObjName != moSetCastIndexToValueFun {
+		return bound, false
+	}
+	if len(fn.Args) != 2 || fn.Args[0] == nil || fn.Args[1] == nil {
+		return bound, false
+	}
+	if fn.Args[0].GetLit() == nil || fn.Args[0].GetLit().GetSval() != colTypes[index].Enumvalues {
+		return bound, false
+	}
+	colRef := fn.Args[1].GetCol()
+	if colRef == nil || colRef.RelPos != 0 || int(colRef.ColPos) != index {
+		return bound, false
+	}
+	return DeepCopyExpr(fn.Args[1]), true
+}
+
+// bareEnumSetSourceSharesDeclaration reports whether the bare generated
+// expression root references the owning column with exactly the generated
+// target's ENUM/SET declaration. The raw stored reference then carries the
+// target's semantics directly, preserving bitmaps 0 and 1 unchanged; a
+// differing declaration keeps the displayed label so member mapping stays
+// explicit.
+func bareEnumSetSourceSharesDeclaration(astRoot tree.Expr, target plan.Type, colNames []string, colTypes []plan.Type) bool {
+	if !isEnumOrSetPlanType(&target) {
+		return false
+	}
+	name := astRoot
+	for {
+		paren, isParen := name.(*tree.ParenExpr)
+		if !isParen {
+			break
+		}
+		name = paren.Expr
+	}
+	col, ok := name.(*tree.UnresolvedName)
+	if !ok || col.NumParts > 1 {
+		return false
+	}
+	colMatch := col.ColName()
+	for i, c := range colNames {
+		if c != colMatch {
+			continue
+		}
+		if i >= len(colTypes) || !isEnumOrSetPlanType(&colTypes[i]) {
+			return false
+		}
+		return colTypes[i].Id == target.Id && colTypes[i].Enumvalues == target.Enumvalues
+	}
+	return false
 }
 
 func formatCheckConstraintExpr(expr tree.Expr) string {
@@ -5095,7 +5293,7 @@ func validateCheckExpr(ctx context.Context, tableDef *TableDef, expr *plan.Expr,
 				e.F.Func.ObjName,
 			)
 		}
-		if err := checkExprForVolatileFunc(ctx, expr); err != nil {
+		if err := checkSchemaExprForVolatileFunc(ctx, expr, true); err != nil {
 			return moerr.NewInvalidInputf(
 				ctx,
 				"check constraint cannot contain a non-deterministic function",
@@ -7526,19 +7724,11 @@ func formatTreeNode(opt tree.NodeFormatter) string {
 	return ft.String()
 }
 
-func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) {
+func buildAlterTableInplace(stmt *tree.AlterTable, ctx CompilerContext, tableDef *TableDef) (*Plan, error) {
 	tableName := string(stmt.Table.ObjectName)
 	databaseName := string(stmt.Table.SchemaName)
 	if databaseName == "" {
 		databaseName = ctx.DefaultDatabase()
-	}
-
-	_, tableDef, err := ctx.Resolve(databaseName, tableName, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	if tableDef == nil {
-		return nil, moerr.NewNoSuchTable(ctx.GetContext(), databaseName, tableName)
 	}
 
 	if tableDef.IsTemporary {

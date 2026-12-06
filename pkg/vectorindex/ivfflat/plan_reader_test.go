@@ -26,6 +26,7 @@ import (
 
 	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -981,7 +982,7 @@ func TestFilterRelationBatchAppliesResidualBeforeTop(t *testing.T) {
 	executor, err := colexec.NewExpressionExecutor(proc, filter)
 	require.NoError(t, err)
 	defer executor.Free()
-	require.NoError(t, filterRelationBatch(proc, executor, bat))
+	require.NoError(t, filterRelationBatch(proc, executor, bat, relationKeep(t, proc)))
 	defer bat.Clean(mp)
 	require.Equal(t, 1, bat.RowCount())
 	require.Equal(t, "version", bat.Vecs[0].GetStringAt(0))
@@ -1008,11 +1009,11 @@ func TestRelationFilterAndTopHelpersCoverEmptyAndDescendingCases(t *testing.T) {
 		return bat
 	}
 	all := makeBatch("keep", "keep")
-	require.NoError(t, filterRelationBatch(proc, executor, all))
+	require.NoError(t, filterRelationBatch(proc, executor, all, relationKeep(t, proc)))
 	require.Equal(t, 2, all.RowCount())
 	all.Clean(mp)
 	none := makeBatch("drop")
-	require.NoError(t, filterRelationBatch(proc, executor, none))
+	require.NoError(t, filterRelationBatch(proc, executor, none, relationKeep(t, proc)))
 	require.Zero(t, none.RowCount())
 	none.Clean(mp)
 
@@ -1433,7 +1434,7 @@ func (r *lateFilterRelationReader) ReadWithFilter(
 	if err != nil {
 		return false, err
 	}
-	selected := filtered.Sels
+	selected := filtered.RowList(nil)
 	if filtered.All {
 		selected = []int64{0, 1, 2}
 	}
@@ -1499,7 +1500,7 @@ func (r *filteredTopKRelationReader) ReadWithFilterAndTopK(
 	if err != nil {
 		return false, false, err
 	}
-	if !slices.Equal(filtered.Sels, []int64{1}) {
+	if !slices.Equal(filtered.RowList(nil), []int64{1}) {
 		return false, false, errors.New("exact filter did not run before Top-K")
 	}
 	if err = vector.AppendFixed(out.Vecs[0], int64(2), false, mp); err != nil {
@@ -1631,7 +1632,6 @@ func TestRelationScannerUsesSnapshotCloneAndPublisherAccount(t *testing.T) {
 	require.NoError(t, err)
 	_, err = reader.(*planReader).scanner.ScanRelation(sqlexec.RelationScanRequest{Schema: "db", Table: "entries"})
 	require.ErrorContains(t, err, "snapshot relation unavailable")
-	require.Nil(t, proc.GetCloneTxnOperator(), "历史读取点不能发布到共享 Process")
 	require.Same(t, original, proc.GetTxnOperator())
 }
 
@@ -1696,7 +1696,6 @@ func TestRelationScannerKeepsCurrentTxnForEqualAndAheadSnapshots(t *testing.T) {
 			_, err = reader.(*planReader).scanner.ScanRelation(
 				sqlexec.RelationScanRequest{Schema: "db", Table: "entries"})
 			require.ErrorContains(t, err, "current relation unavailable")
-			require.Nil(t, proc.GetCloneTxnOperator())
 		})
 	}
 }
@@ -2272,47 +2271,66 @@ func TestSearchPlanReaderUsesBoundedMembershipStorageTopK(t *testing.T) {
 	for _, cachedFunction := range []string{metric.DistFn_L2Distance, metric.DistFn_L2sqDistance} {
 		cache.Cache.Remove(cacheKey)
 		tblcfg.OrigFuncName = cachedFunction
-		for _, requestFunction := range []string{cachedFunction, metric.DistFn_L2Distance, metric.DistFn_L2sqDistance, cachedFunction} {
-			currentFunction = requestFunction
-			r := &planReader{
-				opts: ivfflatplan.ScanOptions{InitialProbeCount: 1},
-				spec: &plan.IndexSearchScan{
-					DistanceFunction: requestFunction,
-					IncludedColumns:  []string{"payload"},
-					SourceTable:      &plan.ObjectRef{PubInfo: &plan.PubInfo{TenantId: 42}},
-				},
-				req: searchplugin.Request{
-					ResultLimit:         2,
-					CandidateBudget:     12,
-					MembershipFilter:    testutil.RuntimeKeyPayload(t, membership),
-					HasMembershipFilter: true,
-					DistanceRange: &plan.DistRange{
-						LowerBoundType: plan.BoundType_UNBOUNDED,
-						UpperBoundType: plan.BoundType_INCLUSIVE,
-						UpperBound:     ivfFloat64Expr(3),
+		for _, diagnosticsEnabled := range []bool{false, true} {
+			for _, requestFunction := range []string{cachedFunction, metric.DistFn_L2Distance, metric.DistFn_L2sqDistance, cachedFunction} {
+				currentFunction = requestFunction
+				r := &planReader{
+					recordExplainDiagnostics: diagnosticsEnabled,
+					opts:                     ivfflatplan.ScanOptions{InitialProbeCount: 1},
+					spec: &plan.IndexSearchScan{
+						DistanceFunction: requestFunction,
+						IncludedColumns:  []string{"payload"},
+						SourceTable:      &plan.ObjectRef{PubInfo: &plan.PubInfo{TenantId: 42}},
 					},
-					Identity: searchplugin.ScanIdentity{
-						PartitionCount: 2,
-						PartitionIndex: 1,
+					req: searchplugin.Request{
+						ResultLimit:         2,
+						CandidateBudget:     12,
+						MembershipFilter:    testutil.RuntimeKeyPayload(t, membership),
+						HasMembershipFilter: true,
+						DistanceRange: &plan.DistRange{
+							LowerBoundType: plan.BoundType_UNBOUNDED,
+							UpperBoundType: plan.BoundType_INCLUSIVE,
+							UpperBound:     ivfFloat64Expr(3),
+						},
+						Identity: searchplugin.ScanIdentity{
+							PartitionCount: 2,
+							PartitionIndex: 1,
+						},
 					},
-				},
-			}
+				}
 
-			require.NoError(t, searchPlanReader(r, sqlproc, idxcfg, tblcfg, []float32{0, 0}, false))
+				require.NoError(t, searchPlanReader(r, sqlproc, idxcfg, tblcfg, []float32{0, 0}, false))
 
-			if requestFunction == metric.DistFn_L2Distance {
-				require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, r.keys)
-				require.Equal(t, []float64{0, 1, 2, 3}, r.distances)
-				require.Equal(t, []any{int32(10), int32(20), int32(30), int32(40)}, r.includeData["payload"])
-			} else {
-				require.Equal(t, []any{int64(1), int64(2)}, r.keys)
-				require.Equal(t, []float64{0, 1}, r.distances)
-				require.Equal(t, []any{int32(10), int32(20)}, r.includeData["payload"])
+				diagnostics := r.TakeExplainDiagnostics()
+				if diagnosticsEnabled {
+					require.Len(t, diagnostics, 1)
+					round, ok := vectorindex.DecodeIvfSearchRoundDiagnostic(diagnostics[0])
+					require.True(t, ok)
+					require.Equal(t, vectorindex.IvfSearchRoundDiagnostic{
+						Round:       1,
+						BucketCount: 1,
+						RowLimit:    12,
+						OutputRows:  uint64(len(r.keys)),
+						Partitioned: true,
+					}, round)
+				} else {
+					require.Empty(t, diagnostics)
+				}
+
+				if requestFunction == metric.DistFn_L2Distance {
+					require.Equal(t, []any{int64(1), int64(2), int64(3), int64(4)}, r.keys)
+					require.Equal(t, []float64{0, 1, 2, 3}, r.distances)
+					require.Equal(t, []any{int32(10), int32(20), int32(30), int32(40)}, r.includeData["payload"])
+				} else {
+					require.Equal(t, []any{int64(1), int64(2)}, r.keys)
+					require.Equal(t, []float64{0, 1}, r.distances)
+					require.Equal(t, []any{int32(10), int32(20)}, r.includeData["payload"])
+				}
+				require.Equal(t, cachedFunction, tblcfg.OrigFuncName)
 			}
-			require.Equal(t, cachedFunction, tblcfg.OrigFuncName)
 		}
 	}
-	require.Len(t, scanner.requests, 10) // One centroid load and four searches per generation.
+	require.Len(t, scanner.requests, 18) // One centroid load and eight searches per generation.
 }
 
 func TestPlanReaderInitializesThroughTypedEngineRelations(t *testing.T) {
@@ -2892,4 +2910,12 @@ func TestIvfInInt64ExprPublishesSortedMembershipSet(t *testing.T) {
 
 	col := vector.MustFixedColWithTypeCheck[int64](published)
 	require.Equal(t, []int64{7, 42, 900}, col)
+}
+
+// relationKeep returns a selection bitmap freed when the test ends.
+func relationKeep(t *testing.T, proc *process.Process) *bitmap.Bitmap {
+	keep := new(bitmap.Bitmap)
+	keep.Init(proc.Mp())
+	t.Cleanup(keep.Free)
+	return keep
 }

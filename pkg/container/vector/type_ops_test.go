@@ -57,10 +57,10 @@ func TestTypeOpsRows(t *testing.T) {
 		require.NotNil(t, ops.getAny, name)
 		require.NotNil(t, ops.appendAny, name)
 		require.NotNil(t, ops.setAny, name)
+		require.NotNil(t, ops.appendRaw, name)
 		require.NotNil(t, ops.shrink, name)
 		require.NotNil(t, ops.shrinkByMask, name)
-		require.NotNil(t, ops.shuffle, name)
-		require.NotNil(t, ops.shuffleWithBuf, name)
+		require.NotNil(t, ops.anyInRange, name)
 		require.NotNil(t, ops.unionAll, name)
 		require.NotNil(t, ops.appendBytes, name)
 		require.NotNil(t, ops.newResult, name)
@@ -173,14 +173,10 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 				name        string
 				legacy, new func(v *Vector) error
 			}{
-				{"Shrink", func(v *Vector) error { return legacyShrink(v, []int64{0}, false, mp) },
-					func(v *Vector) error { return v.Shrink([]int64{0}, false, mp) }},
+				{"ShrinkByRows", func(v *Vector) error { return legacyShrink(v, []int64{0}, mp) },
+					func(v *Vector) error { return v.ShrinkByRows([]int64{0}, mp) }},
 				{"ShrinkByMask", func(v *Vector) error { return legacyShrinkByMask(v, oneRow, false, 0, mp) },
 					func(v *Vector) error { return v.ShrinkByMask(oneRow, false, 0, mp) }},
-				{"Shuffle", func(v *Vector) error { return legacyShuffle(v, []int64{0}, mp) },
-					func(v *Vector) error { return v.Shuffle([]int64{0}, mp) }},
-				{"shuffleWithBufData", func(v *Vector) error { var buf []byte; return legacyShuffleWithBufData(v, nil, &buf) },
-					func(v *Vector) error { var buf []byte; return v.shuffleWithBufData(nil, &buf) }},
 			} {
 				want := outcomeOf(func() error { return op.legacy(empty()) })
 				require.Contains(t, want, "panic(unexpect type", "%s: %s", name, op.name)
@@ -235,31 +231,16 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 			func(v *Vector) error { return AppendAny(v, struct{}{}, false, mp) })
 
 		sels := randomSels(rng, n)
+		check("ShrinkByRows",
+			func(v *Vector) error { return legacyShrink(v, sels, mp) },
+			func(v *Vector) error { return v.ShrinkByRows(sels, mp) })
 		for _, negate := range []bool{false, true} {
-			check(fmt.Sprintf("Shrink negate=%v", negate),
-				func(v *Vector) error { return legacyShrink(v, sels, negate, mp) },
-				func(v *Vector) error { return v.Shrink(sels, negate, mp) })
 			mask := bitmapOf(t, mp, n, sels...)
 			check(fmt.Sprintf("ShrinkByMask negate=%v", negate),
 				func(v *Vector) error { return legacyShrinkByMask(v, mask, negate, 0, mp) },
 				func(v *Vector) error { return v.ShrinkByMask(mask, negate, 0, mp) })
 			mask.Free()
 		}
-		perm := make([]int64, n)
-		for j := range perm {
-			perm[j] = int64(rng.Intn(n))
-		}
-		check("Shuffle", func(v *Vector) error { return legacyShuffle(v, perm, mp) },
-			func(v *Vector) error { return v.Shuffle(perm, mp) })
-		check("Shuffle shorter", func(v *Vector) error { return legacyShuffle(v, perm[:n/2], mp) },
-			func(v *Vector) error { return v.Shuffle(perm[:n/2], mp) })
-		check("shuffleWithBufData", func(v *Vector) error {
-			var buf []byte
-			return legacyShuffleWithBufData(v, perm, &buf)
-		}, func(v *Vector) error {
-			var buf []byte
-			return v.shuffleWithBufData(perm, &buf)
-		})
 		src.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB(), "vectors leaked")
@@ -393,6 +374,37 @@ func TestSetAny(t *testing.T) {
 	require.Zero(t, mp.CurrNB())
 }
 
+// TestAppendRaw appends every row's raw bytes, and NULLs, for every supported
+// type, and checks unsupported types are refused.
+func TestAppendRaw(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rng := rand.New(rand.NewSource(8))
+	for i := 0; i < 256; i++ {
+		oid := types.T(i)
+		if !SupportsAny(oid) {
+			typ, ok := oid.TryToType()
+			if !ok {
+				typ = types.Type{Oid: oid}
+			}
+			require.Error(t, AppendRaw(NewVec(typ, mp), nil, false, mp), oid.OidString())
+			continue
+		}
+		src := randomVector(t, rng, oid.ToType(), 9, mp)
+		dst := NewVec(oid.ToType(), mp)
+		for row := 0; row < src.Length(); row++ {
+			require.NoError(t, AppendRaw(dst, src.GetRawBytesAt(row), src.IsNull(uint64(row)), mp), oid.OidString())
+		}
+		requireSameVector(t, src, dst, oid.OidString()+": AppendRaw")
+		// a NULL with no payload
+		require.NoError(t, AppendRaw(dst, nil, true, mp), oid.OidString())
+		require.Equal(t, src.Length()+1, dst.Length(), oid.OidString())
+		require.True(t, dst.IsNull(uint64(src.Length())), oid.OidString())
+		src.Free(mp)
+		dst.Free(mp)
+	}
+	require.Zero(t, mp.CurrNB())
+}
+
 // TestConstSetCoversTypeOps ties getConstSetFunction, which stays a switch
 // (its hand-written closures run per row in SetJoinBatchValues, and a generic
 // version measured about 1 ns slower per call), to the table: it must return
@@ -466,17 +478,17 @@ func BenchmarkTypeOpsDispatch(b *testing.B) {
 			}
 		})
 		sels := []int64{1, 5, 9}
-		b.Run(oid.OidString()+"/Shrink/table", func(b *testing.B) {
+		b.Run(oid.OidString()+"/ShrinkByRows/table", func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w, _ := v.Dup(mp)
-				_ = w.Shrink(sels, false, mp)
+				_ = w.ShrinkByRows(sels, mp)
 				w.Free(mp)
 			}
 		})
 		b.Run(oid.OidString()+"/Shrink/switch", func(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				w, _ := v.Dup(mp)
-				_ = legacyShrink(w, sels, false, mp)
+				_ = legacyShrink(w, sels, mp)
 				w.Free(mp)
 			}
 		})

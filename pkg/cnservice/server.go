@@ -65,11 +65,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/txn/clock"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/udf"
-	"github.com/matrixorigin/matrixone/pkg/udf/pythonservice"
 	"github.com/matrixorigin/matrixone/pkg/util/address"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
@@ -162,7 +162,7 @@ func NewService(
 		lockService lockservice.LockService,
 		queryClient qclient.QueryClient,
 		hakeeper logservice.CNHAKeeperClient,
-		udfService udf.Service,
+		udfService udf.Runtime,
 		cli client.TxnClient,
 		aicm *defines.AutoIncrCacheManager,
 		messageAcquirer func() morpc.Message) error {
@@ -221,18 +221,12 @@ func NewService(
 		MaxSize:        pu.SV.AutoIncrCacheSize,
 	}
 
-	// init UdfService
-	var udfServices []udf.Service
-	// add python client to handle python udf
-	if srv.cfg.PythonUdfClient.ServerAddress != "" {
-		var pc *pythonservice.Client
-		pc, err = pythonservice.NewClient(srv.cfg.PythonUdfClient)
-		if err != nil {
-			return nil, err
-		}
-		udfServices = append(udfServices, pc)
-	}
-	srv.udfService, err = udf.NewService(udfServices...)
+	// init UdfService. Python is an opt-in feature and its transport or
+	// artifact dependencies must not turn an otherwise usable CN into a
+	// process-wide crash loop. buildCNRuntime keeps the language gate visible
+	// to CREATE/EXECUTE while ordinary SQL continues with the runtime in an
+	// explicit UNAVAILABLE state.
+	srv.udfService, err = buildCNRuntime(srv.cfg.PythonUdfClient, srv.fileService, srv.logger)
 	if err != nil {
 		return nil, err
 	}
@@ -865,6 +859,9 @@ func (s *service) stopRPCs() error {
 	if s.queryClient != nil {
 		err = errors.Join(err, s.queryClient.Close())
 	}
+	if closer, ok := s.udfService.(udf.RuntimeCloser); ok {
+		err = errors.Join(err, closer.Close())
+	}
 	if s.timestampWaiter != nil {
 		s.timestampWaiter.Close()
 	}
@@ -1181,6 +1178,7 @@ func (s *service) initLockService() {
 	cfg := s.getLockServiceConfig()
 	s.lockService = lockservice.NewLockService(
 		cfg,
+		lockservice.WithCatalogNameTables(catalog.MO_DATABASE_ID, catalog.MO_TABLES_ID),
 		lockservice.WithWait(func(ctx context.Context) error {
 			select {
 			case <-s.hakeeperConnected:
@@ -1239,9 +1237,9 @@ func (s *service) initShardService() {
 
 func (s *service) initPartitionService() {
 	store := partitionservice.NewStorage(
-		s.cfg.UUID,
 		s.sqlExecutor,
 		s.storeEngine,
+		plan.DecodePartitionExpressions,
 	)
 	s.partitionService = partitionservice.NewService(
 		s.getPartitionServiceConfig(),

@@ -35,7 +35,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -73,7 +72,7 @@ func (w *CNS3Writer) String() string {
 		w.isTombstone,
 		flushOnSync,
 		len(flushOnSyncBatches),
-		common.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
+		batch.MoBatchToString(w.blockInfoBat, w.blockInfoBat.RowCount())),
 	)
 
 	return buf.String()
@@ -256,7 +255,6 @@ func newCNS3DataWriter(
 
 	sinkerOpts = append(sinkerOpts, ioutil.WithMemorySizeThreshold(memoryThreshold))
 	sinkerOpts = append(sinkerOpts, ioutil.WithTailSizeCap(0))
-	sinkerOpts = append(sinkerOpts, ioutil.WithOffHeap())
 	if !flushOnSync {
 		sinkerOpts = append(sinkerOpts, ioutil.WithBoundedRuns())
 	}
@@ -295,6 +293,17 @@ func chunkedColumnPolicyForService(serviceID string) objectio.ChunkedColumnPolic
 
 func (w *CNS3Writer) Write(ctx context.Context, bat *batch.Batch) error {
 	return w.sinker.Write(ctx, bat)
+}
+
+// TakeStagedBatches transfers the not-yet-persisted tail to the caller. The
+// batches keep the writer's pool; the caller must release them with that pool.
+// If the tail exceeds maxBytes, it stays with the writer for normal Sync.
+// Objects already spilled remain owned by this writer and are returned by Sync.
+func (w *CNS3Writer) TakeStagedBatches(maxBytes int) []*batch.Batch {
+	if w.sinker.StagedSize() > maxBytes {
+		return nil
+	}
+	return w.sinker.TakeStagedBatches()
 }
 
 func (w *CNS3Writer) MemorySizeThreshold() int {
@@ -716,7 +725,7 @@ func SortByKey(
 		}
 	}
 	if needSort {
-		return bat.Shuffle(sels, m)
+		return bat.Permute(sels, m)
 	}
 	return nil
 }

@@ -16,12 +16,12 @@ package geo
 
 import (
 	"bytes"
-	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // WriteGeoJSON renders g as an RFC 7946 GeoJSON geometry object. When maxDec is

@@ -203,6 +203,26 @@ utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE
 show collation where Charset='utf8mb4'and Collation ='utf8mb4_general_ci';
 ➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
 utf8mb4_general_ci  ¦  utf8mb4  ¦  45  ¦  YES  ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation where null;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation where 0;
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]
+show collation where 1 and Collation = 'utf8mb4_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation where 2.5 and Collation = 'utf8mb4_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show collation where null or Collation = 'utf8mb4_bin';
+➤ Collation[12,0,0]  ¦  Charset[12,0,0]  ¦  Id[-5,0,0]  ¦  Default[12,0,0]  ¦  Compiled[12,0,0]  ¦  Sortlen[4,0,0]  ¦  Pad_attribute[12,0,0]  𝄀
+utf8mb4_bin  ¦  utf8mb4  ¦  46  ¦    ¦  Yes  ¦  1  ¦  PAD SPACE
+show variables where null;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+show variables where 0.0;
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]
+show variables where 1 and value = 'MatrixOne';
+➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
+version_comment  ¦  MatrixOne
 show variables like 'sql_safe_updates';
 ➤ Variable_name[12,0,0]  ¦  Value[12,0,0]  𝄀
 sql_safe_updates  ¦  0
@@ -273,6 +293,7 @@ mo_database_defaults  𝄀
 mo_feature_limit  𝄀
 mo_feature_registry  𝄀
 mo_foreign_keys  𝄀
+mo_function_revisions  𝄀
 mo_iceberg_catalogs  𝄀
 mo_iceberg_maintenance_jobs  𝄀
 mo_iceberg_orphan_files  𝄀
@@ -319,7 +340,7 @@ mo_view_dependencies  𝄀
 mo_view_refresh
 show table_number from mo_catalog;
 ➤ Number of tables in mo_catalog[-5,64,0]  𝄀
-61
+62
 show column_number from mo_database;
 ➤ Number of columns in mo_database[-5,64,0]  𝄀
 9

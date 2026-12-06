@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -47,6 +46,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 
 	planplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/plan"
@@ -90,6 +90,9 @@ func resolveDivPrecisionIncrement(ctx CompilerContext) int32 {
 // expressions with the same statement setting as ordinary SELECT expressions.
 func ddlExpressionContext(ctx CompilerContext, base context.Context) context.Context {
 	bound := function.WithDivPrecisionIncrement(base, resolveDivPrecisionIncrement(ctx))
+	if ctx.GetContext().Value(legacyTableExpressionReplayKey{}) != nil {
+		bound = WithLegacyTableExpressionReplay(bound)
+	}
 	if function.LegacyFloatStringBounds(ctx.GetContext()) {
 		bound = function.WithLegacyFloatStringBounds(bound)
 	}
@@ -223,7 +226,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                make(map[int32]*TableDef),
 		tag2NodeID:               make(map[int32]int32),
 		isPrepareStatement:       isPrepareStatement,
-		deleteNode:               make(map[uint64]int32),
+		deleteSteps:              make(map[deleteSourceKey]int32),
 		skipStats:                skipStats,
 		optimizationHistory:      make([]string, 0),
 		// -1 means "no old-row delete maintenance" (set only on ODKU into an
@@ -316,12 +319,12 @@ func (builder *QueryBuilder) buildRemapErrorMessage(
 			}
 			if expr != nil {
 				// Format the expression using FormatExpr for better readability
-				option := FormatOption{
+				option := util.FormatOption{
 					ExpandVec:       false,
 					ExpandVecMaxLen: 0,
 					MaxDepth:        7, // Limit depth to avoid overly long output
 				}
-				exprStr = FormatExpr(expr, option)
+				exprStr = util.FormatExpr(expr, option)
 			}
 		}
 		if exprStr != "" {
@@ -3751,6 +3754,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			increaseRefCnt(expr, 1, colRefCnt)
 		}
 
+		for _, pred := range node.OnList {
+			increaseRefCnt(pred, 1, colRefCnt)
+		}
 		leftID := node.Children[0]
 		leftRemapping, err := builder.remapAllColRefs(leftID, step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
@@ -3761,6 +3767,16 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			internalMap[k] = v
 		}
 
+		for i := range right.TableDef.Cols {
+			internalMap[[2]int32{rightTag, int32(i)}] = [2]int32{1, int32(i)}
+		}
+		for i, pred := range node.OnList {
+			increaseRefCnt(pred, -1, colRefCnt)
+			remapInfo.srcExprIdx = i
+			if err := builder.remapColRefForExpr(pred, internalMap, &remapInfo); err != nil {
+				return nil, err
+			}
+		}
 		childProjList := builder.qry.Nodes[leftID].ProjectList
 		for i, globalRef := range leftRemapping.localToGlobal {
 			if colRefCnt[globalRef] == 0 {
@@ -4240,6 +4256,19 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			colRefCnt[autoIncrementRef]++
 			colRefCnt[autoIncrementGeneratedRef]++
 		}
+		var admissionCols []*plan.ColRef
+		if ref := node.PreInsertUkCtx.InsertAdmitted; ref != nil {
+			admissionCols = append(admissionCols, ref)
+		}
+		for _, fk := range node.PreInsertUkCtx.InsertForeignKeys {
+			for i := range fk.OfferedCols {
+				admissionCols = append(admissionCols, &fk.OfferedCols[i])
+			}
+		}
+		for _, ref := range admissionCols {
+			colRefCnt[[2]int32{ref.RelPos, ref.ColPos}]++
+		}
+
 		var pkRef [2]int32
 		if node.PreInsertUkCtx.OdkuTargetArbitration {
 			pkRef = [2]int32{childTag, node.PreInsertUkCtx.PkColumn}
@@ -4262,6 +4291,13 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 		childRemapping, err := builder.remapAllColRefs(node.Children[0], step, colRefCnt, colRefBool, sinkColRef)
 		if err != nil {
 			return nil, err
+		}
+
+		for _, admission := range admissionCols {
+			colRefCnt[[2]int32{admission.RelPos, admission.ColPos}]--
+			if err := builder.remapSingleColRef(admission, childRemapping.globalToLocal, &remapInfo); err != nil {
+				return nil, err
+			}
 		}
 
 		for _, exprs := range node.PreInsertUkCtx.KeyDiagnosticExprs {
@@ -4591,6 +4627,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		rootID, _ = builder.fuseScalarAggregates(rootID)
+		builder.splitAvgAggregates(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
 		// Removing a proof-eliminated aggregate can expose a direct Project ->
@@ -4692,7 +4729,7 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.countColRefs(rootID, colRefCnt)
 		builder.prepareSpecialIndexGuards(rootID)
 		idxColMap := make(map[[2]int32]*plan.Expr)
-		rootID, err = builder.applyForceIndexHints(rootID, nil, colRefCnt, idxColMap)
+		rootID, err = builder.applyScanOrderingAndHints(rootID, colRefCnt, idxColMap)
 		if err == nil {
 			builder.qry.Steps[i] = rootID
 			rootID, err = builder.applyIndices(rootID, colRefCnt, idxColMap)
@@ -4721,6 +4758,8 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
+		rootID = builder.shareSplitAvgAggregates(rootID)
+		builder.qry.Steps[i] = rootID
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)
@@ -5659,6 +5698,15 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if distinct {
 		ctx.projects = ctx.projects[:resultLen]
 	}
+	if astRankOption != nil {
+		notNull, err := builder.vectorNotNullFilters(ctx, orderBys, true, false)
+		if err != nil {
+			return 0, err
+		}
+		if len(notNull) > 0 {
+			lastNodeID = builder.appendWhereNode(ctx, lastNodeID, notNull, false)
+		}
+	}
 	projectList := ctx.projects
 	lastNodeID = builder.appendNode(&plan.Node{
 		NodeType:    plan.Node_PROJECT,
@@ -6349,15 +6397,15 @@ func (builder *QueryBuilder) bindCte(
 	var left *tree.SelectStatement
 	var stmts []tree.SelectStatement
 	var distinct bool
-	left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
-	if err != nil {
-		return 0, err
+	if cteRef.declaredRecursive {
+		left, distinct, err = builder.splitRecursiveMember(&s.Select, table, &stmts)
+		if err != nil {
+			return 0, err
+		}
 	}
 	isR := len(stmts) > 0
 
-	if isR && !cteRef.isRecursive {
-		return 0, moerr.NewParseErrorf(builder.GetContext(), "not declare RECURSIVE: '%v'", tree.String(stmt, dialect.MYSQL))
-	} else if !isR {
+	if !isR {
 		nodeID, err = builder.bindNoRecursiveCte(ctx, s, cteRef, table)
 		if err != nil {
 			return 0, err
@@ -6407,19 +6455,19 @@ func (builder *QueryBuilder) bindCte(
 // normal binding and optional numeric probes. The parser owns case normalization.
 func cteReferences(with *tree.With) (map[string]*CTERef, string) {
 	refs := make(map[string]*CTERef, len(with.CTEs))
-	later := make([]string, 0, len(with.CTEs))
 	for i := len(with.CTEs) - 1; i >= 0; i-- {
 		cte := with.CTEs[i]
 		name := string(cte.Name.Alias)
 		if refs[name] != nil {
 			return nil, name
 		}
-		masked := make(map[string]bool, len(later))
-		for _, name := range later {
-			masked[name] = true
+		refs[name] = &CTERef{
+			declaredRecursive: with.IsRecursive,
+			isRecursive:       with.IsRecursive,
+			ast:               cte,
+			blockByName:       refs,
+			position:          i,
 		}
-		refs[name] = &CTERef{ast: cte, isRecursive: with.IsRecursive, maskedCTEs: masked}
-		later = append(later, name)
 	}
 	return refs, ""
 }
@@ -6894,6 +6942,16 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		if boundOrderBys, err = builder.bindOrderBy(ctx, astOrderBy, projectionBinder, selectList); err != nil {
 			return
 		}
+		if len(ctx.times) == 0 {
+			var notNull []*plan.Expr
+			if notNull, err = builder.vectorNotNullFilters(ctx, boundOrderBys, astRankOption != nil,
+				astLimit != nil && astLimit.Count != nil); err != nil {
+				return
+			}
+			if len(notNull) > 0 {
+				nodeID = builder.appendWhereNode(ctx, nodeID, notNull, false)
+			}
+		}
 	}
 	if astTimeWindow != nil && astTimeWindow.Fill != nil {
 		fillMode := astTimeWindow.Fill.Mode
@@ -6957,6 +7015,10 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		lockNode.Children[0] = nodeID
 		nodeID = builder.appendNode(lockNode, ctx)
 		lockNode = nil
+	}
+
+	if err = builder.finalizeGroupedBitCountRow(ctx, boundHavingList, boundOrderBys, fillVals, fillCols, boundTimeWindowOrderBy); err != nil {
+		return
 	}
 
 	var preWindowHavingList []*plan.Expr
@@ -12301,7 +12363,13 @@ func (builder *QueryBuilder) appendProjectionNode(
 	notCacheable bool,
 ) (newNodeID int32, err error) {
 	for i, proj := range ctx.projects {
-		if nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx); err != nil {
+		if ctx.bitCountScalarForward && len(ctx.projects) == 1 {
+			nodeID, proj, _, err = builder.flattenSubqueriesWithConsumerAndChange(
+				nodeID, proj, ctx, false, existentialIneligible, ctx.outerPaginationPending, true)
+		} else {
+			nodeID, proj, err = builder.flattenSubqueries(nodeID, proj, ctx)
+		}
+		if err != nil {
 			return
 		}
 		ctx.projects[i] = proj
@@ -13436,8 +13504,9 @@ func (builder *QueryBuilder) bindView(
 		builder.isForUpdate = savedIsForUpdate
 	}()
 	previousWarningContext := builder.compCtx.GetContext()
+	storedViewContext := function.WithPersistedPowerBinding(previousWarningContext, !viewData.PowerNullOnNonFinite)
 	builder.compCtx.SetContext(WithJSONMergeWarningOrigin(
-		defines.WithPersistentViewBinding(previousWarningContext), JSONMergeWarningStoredView))
+		defines.WithPersistentViewBinding(storedViewContext), JSONMergeWarningStoredView))
 	defer builder.compCtx.SetContext(previousWarningContext)
 
 	if capture, ok := builder.compCtx.(viewDependencyScope); ok {
@@ -13918,9 +13987,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			break
 		}
 
-		if len(schema) == 0 && ctx.bindingNonRecurCte() && table == ctx.cteName {
-			return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
-		} else if len(schema) == 0 {
+		if len(schema) == 0 {
 			cteRef := ctx.findCTE(table)
 			if cteRef != nil {
 				// The reference resolved to the very declaration that is being
@@ -13933,10 +14000,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", moerr.NewParseErrorf(builder.GetContext(),
 						"In the initial statement of Recursive Common Table Expression %s, the recursive table must not be referenced", table)
 				}
-				if ctx.cteInBinding(table) {
-					if ctx.bindingNonRecurCte() {
-						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
+				if cteRef.declaredRecursive && ctx.bindingNonRecurCte() && ctx.cteInBinding(table, cteRef) {
+					if ctx.cteState.cte == cteRef {
+						return 0, "", moerr.NewParseErrorf(builder.GetContext(), "In recursive query block of Recursive Common Table Expression %s, the recursive table must be referenced only once, and not in any subquery", table)
 					}
+					return 0, "", moerr.NewParseErrorf(builder.GetContext(), "cte %s reference itself", table)
 				}
 				// An outer recursive CTE can remain active while a nested recursive
 				// CTE replaces the current state. Find the state that owns this
@@ -13985,6 +14053,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			lower := builder.compCtx.GetLowerCaseTableNames()
 			key := rewriteTableKey(schema, table, lower)
 			if chain := ctx.remapOption.Rewrites[key]; len(chain) > 0 {
+				builder.qry.HasTableRewrite = true
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
 				// layer's body resolves to the next inner layer (the chain minus
@@ -14471,7 +14540,15 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			return 0, "", moerr.NewDerivedMustHaveAlias(builder.GetContext())
 		}
 		targets := ctx.numericTableProjectionTypes[numericProjectionTableKey(ctx, string(tbl.As.Alias))]
-		if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
+		writePolicy := builder.dmlRewriteTarget(tbl.Expr)
+		if writePolicy != nil {
+			// Resolve the physical write target once. Its policy is applied to
+			// that scan below, after ordinary source admission and binding.
+			rewrite := ctx.remapOption
+			ctx.remapOption = nil
+			nodeID, sqlDatabase, err = builder.buildTable(tbl.Expr, ctx, tableInput)
+			ctx.remapOption = rewrite
+		} else if tf, ok := tbl.Expr.(*tree.TableFunction); ok && tf.Id() == moChangedTablesName {
 			// Build the scan directly so only the explicit alias is bound.
 			nodeID, err = builder.buildTableFunction(tf, ctx, tableInput)
 		} else if derivedSelect != nil && len(targets) > 0 {
@@ -14582,6 +14659,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 					return 0, "", err
 				}
 			}
+		}
+		if writePolicy != nil {
+			nodeID, err = builder.applyDMLTargetRewrite(nodeID, midNode, ctx, writePolicy)
 		}
 		return
 	case *tree.StatementSource:
@@ -14980,16 +15060,24 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 
 	if builder.qry.Nodes[rightChildID].NodeType == plan.Node_FUNCTION_SCAN {
 		right := builder.qry.Nodes[rightChildID]
-		if right.TableDef.TblFunc.Name == "json_table" && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
-			if joinType != plan.Node_INNER {
+		isJSONTable := right.TableDef.TblFunc.Name == "json_table"
+		if isJSONTable && builder.tableFunctionDependsOnInput(right.TblFuncExprList, leftChildID) {
+			if joinType != plan.Node_INNER && joinType != plan.Node_LEFT {
 				return 0, moerr.NewNotSupported(builder.GetContext(), "correlated JSON_TABLE requires INNER or CROSS JOIN")
 			}
 			right.Children = nil
 			if err = ctx.mergeContexts(builder.GetContext(), leftCtx, rightCtx); err != nil {
 				return 0, err
 			}
-			nodeID := builder.appendNode(&plan.Node{NodeType: plan.Node_APPLY, Children: []int32{leftChildID, rightChildID}, ApplyType: plan.Node_CROSSAPPLY}, ctx)
 			ctx.binder = NewJoinOnBinder(builder, ctx)
+			applyType := plan.Node_CROSSAPPLY
+			if joinType == plan.Node_LEFT {
+				for _, binding := range rightCtx.bindings {
+					ctx.nullExtendedTags[binding.tag] = true
+				}
+				applyType = plan.Node_OUTERAPPLY
+			}
+			nodeID := builder.appendNode(&plan.Node{NodeType: plan.Node_APPLY, Children: []int32{leftChildID, rightChildID}, ApplyType: applyType}, ctx)
 			var filters []*plan.Expr
 			switch cond := tbl.Cond.(type) {
 			case *tree.OnJoinCond:
@@ -14999,6 +15087,9 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 				}
 				for i, filter := range filters {
 					if hasSubquery(filter) {
+						if applyType == plan.Node_OUTERAPPLY {
+							return 0, moerr.NewNotSupported(builder.GetContext(), "subquery in correlated JSON_TABLE LEFT JOIN condition")
+						}
 						nodeID, filters[i], err = builder.flattenFilterSubqueries(nodeID, filter, ctx)
 						if err != nil {
 							return 0, err
@@ -15014,7 +15105,7 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					filters = append(filters, filter)
 				}
 			default:
-				if tbl.JoinType == tree.JOIN_TYPE_NATURAL {
+				if tbl.JoinType == tree.JOIN_TYPE_NATURAL || tbl.JoinType == tree.JOIN_TYPE_NATURAL_LEFT {
 					usingCols, err := builder.naturalJoinUsingColumns(leftCtx, rightCtx, joinType)
 					if err != nil {
 						return 0, err
@@ -15028,12 +15119,16 @@ func (builder *QueryBuilder) buildJoinTable(tbl *tree.JoinTableExpr, ctx *BindCo
 					}
 				}
 			}
+			if applyType == plan.Node_OUTERAPPLY {
+				builder.qry.Nodes[nodeID].OnList = filters
+				return nodeID, nil
+			}
 			if len(filters) > 0 {
 				nodeID = builder.appendNode(&plan.Node{NodeType: plan.Node_FILTER, Children: []int32{nodeID}, FilterList: filters}, ctx)
 			}
 			return nodeID, nil
 		}
-		if joinType != plan.Node_INNER {
+		if joinType != plan.Node_INNER && !(isJSONTable && joinType == plan.Node_LEFT) {
 			return 0, moerr.NewSyntaxError(builder.GetContext(), "table function can only be used in a inner join")
 		}
 	}

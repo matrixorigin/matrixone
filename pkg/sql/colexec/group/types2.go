@@ -335,14 +335,17 @@ type container struct {
 	spillMem                int64
 	autoSpill               bool
 	memoryGrowthParticipant *process.ExecutionMemoryGrowthParticipant
-	spillAggList            []aggexec.GroupAggFuncExec
-	spillBkts               []*spillBucket
-	currentSpillBkt         []*spillBucket
+	// adaptiveLimit is the participant's last advisory retained limit, zero
+	// when unknown. Chunk checks well below it do not ask the shared budget.
+	adaptiveLimit   uint64
+	spillAggList    []aggexec.GroupAggFuncExec
+	spillBkts       []*spillBucket
+	currentSpillBkt []*spillBucket
 
 	// reusable buffers for spill to avoid per-call allocations
 	spillFlagFlat   []uint8           // scratch 0/1 flags for one batch's rows during spill
 	spillHashCodes  []uint64          // reused buffer for AllGroupHash output
-	spillBucketRows []int32           // counting-partitioned row ids, total capacity O(batch rows)
+	spillBucketRows []int64           // counting-partitioned row ids, total capacity O(batch rows)
 	spillReader     *groupSpillReader // reused across loadSpilledData calls
 	spillGbBatch    *batch.Batch      // reused staging batch across spillDataToDisk calls
 
@@ -724,6 +727,7 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
+	ctr.adaptiveLimit = 0
 	return nil
 }
 
@@ -733,6 +737,7 @@ func (ctr *container) releaseMemoryGrowthParticipant() {
 	}
 	ctr.memoryGrowthParticipant.Release()
 	ctr.memoryGrowthParticipant = nil
+	ctr.adaptiveLimit = 0
 }
 
 func (ctr *container) freeAggList() {

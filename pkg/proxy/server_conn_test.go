@@ -1504,7 +1504,8 @@ func TestCachedServerConnRebindsManagerAcrossReuseGenerations(t *testing.T) {
 	contains := func(cn *CNServer, tun *tunnel) bool {
 		manager.Lock()
 		defer manager.Unlock()
-		return manager.cnTunnels[cn.uuid].exists(tun)
+		_, registered := manager.cnTunnels[cn.uuid][tun]
+		return registered
 	}
 
 	origin1 := newTestTunnel()

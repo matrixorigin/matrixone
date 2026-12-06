@@ -21,28 +21,33 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/go-units"
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/tidwall/btree"
+	"go.uber.org/zap"
 )
 
 type TableDataFactory = func(meta *TableEntry) data.Table
 
-func tableVisibilityFn[T *TableEntry](n *common.GenericDLNode[*TableEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
+func tableVisibilityFn[T *TableEntry](n *linkedlist.GenericDLNode[*TableEntry], txn txnif.TxnReader) (visible, dropped bool, name string) {
 	table := n.GetPayload()
 	visible, dropped, name = table.GetVisibilityAndName(txn)
 	return
@@ -51,11 +56,14 @@ func tableVisibilityFn[T *TableEntry](n *common.GenericDLNode[*TableEntry], txn 
 type TableEntry struct {
 	*BaseEntryImpl[*TableMVCCNode]
 	*TableNode
-	Stats     common.TableCompactStat
+	Stats     TableCompactStat
 	ID        uint64
 	db        *DBEntry
 	tableData data.Table
 	rows      atomic.Uint64
+	// createRolledBack is terminal for an uncommitted table creation. It lets
+	// merge-notification consumers distinguish rollback from pending registration.
+	createRolledBack atomic.Bool
 
 	// latestKnownDMLPrepare is the greatest visibility timestamp of accepted
 	// epoch-aware DML. An AUTO_INCREMENT reset uses it to reject a snapshot
@@ -181,7 +189,7 @@ func NewReplayTableEntry() *TableEntry {
 		dataObjects:      NewObjectList(false),
 		tombstoneObjects: NewObjectList(true),
 		TableNode:        &TableNode{},
-		Stats:            common.NewTableCompactStatWithRandomMergeTime(),
+		Stats:            NewTableCompactStatWithRandomMergeTime(),
 	}
 	return e
 }
@@ -434,39 +442,112 @@ func (entry *TableEntry) GetLastestSchema(isTombstone bool) *Schema {
 	return entry.GetLastestSchemaLocked(isTombstone)
 }
 
-// GetVisibleSchema returns committed schema visible at the given txn
-func (entry *TableEntry) GetVisibleSchema(txn txnif.TxnReader, isTombstone bool) (schema *Schema) {
+// GetVisibleSchema returns the schema visible to the transaction, including its own DDL.
+func (entry *TableEntry) GetVisibleSchema(txn txnif.TxnReader, isTombstone bool) *Schema {
+	schema, _, _ := entry.getVisibleSchemas(txn, isTombstone, false)
+	return schema
+}
+
+// GetAppendSchemaAtPrepare returns the authoritative data schema for a WAL
+// append at the writer's prepare timestamp, including its own catalog change.
+func (entry *TableEntry) GetAppendSchemaAtPrepare(txn txnif.TxnReader) *Schema {
+	prepare := txn.GetPrepareTS()
+	for {
+		var schema *Schema
+		var pending txnif.TxnReader
+		entry.RLock()
+		entry.LoopChainLocked(func(node *MVCCNode[*TableMVCCNode]) bool {
+			if node.IsSameTxn(txn) {
+				schema = node.BaseNode.Schema
+				return false
+			}
+			if node.IsAborted() {
+				return true
+			}
+			if !node.IsCommitted() {
+				if !txn.IsReplay() {
+					_, pending = node.NeedWaitCommitting(prepare)
+				}
+				return pending == nil
+			}
+			if ts := node.GetPrepare(); ts.GT(&prepare) {
+				return true
+			}
+			if !node.HasDropCommitted() {
+				schema = node.BaseNode.Schema
+			}
+			return false
+		})
+		entry.RUnlock()
+		if pending == nil {
+			return schema
+		}
+		// Earlier prepares can finish in the WAL/apply workers. Release the
+		// table lock before waiting so catalog commit or rollback can take it.
+		pending.GetTxnState(true)
+	}
+}
+
+// GetReplayAppendSchemas also returns the writer's committed snapshot schema
+// when the replayed transaction has installed its own column change.
+func (entry *TableEntry) GetReplayAppendSchemas(txn txnif.TxnReader, isTombstone bool) (current, previous *Schema, fromCheckpoint bool) {
+	return entry.getVisibleSchemas(txn, isTombstone, true)
+}
+
+func (entry *TableEntry) getVisibleSchemas(txn txnif.TxnReader, isTombstone, replayAppend bool) (current, previous *Schema, fromCheckpoint bool) {
 	entry.RLock()
 	defer entry.RUnlock()
 	node := entry.GetVisibleNodeLocked(txn)
 	if node == nil {
-		node = entry.sessionTemporarySchemaLocked(txn)
+		node = entry.sessionTemporarySchemaLocked(txn, txn.IsReplay())
 	}
-	if node != nil {
-		if isTombstone {
-			return node.BaseNode.GetTombstoneSchema()
+	if node == nil {
+		return nil, nil, false
+	}
+	if isTombstone {
+		return node.BaseNode.GetTombstoneSchema(), nil, false
+	}
+	current = node.BaseNode.Schema
+	fromCheckpoint = replayAppend && node.GetEnd() == checkpointCatalogTS
+	if !replayAppend || !node.IsSameTxn(txn) || current.Version == 0 || !current.Extra.ColumnChanged {
+		return current, nil, fromCheckpoint
+	}
+	entry.LoopChainLocked(func(node *MVCCNode[*TableMVCCNode]) bool {
+		if !node.IsCommitted() || !node.IsVisible(txn) {
+			return true
 		}
-		return node.BaseNode.Schema
-	}
-	return nil
+		if !node.HasDropCommitted() && node.BaseNode.Schema.Version == current.Version-1 {
+			previous = node.BaseNode.Schema
+		}
+		return false
+	})
+	return current, previous, fromCheckpoint
 }
 
 // sessionTemporarySchemaLocked allows an independently committed empty schema
-// in an older user data transaction. It never changes data visibility and never
-// substitutes another tenant, an uncommitted schema, or a dropped generation.
+// in an older user data transaction. It never changes data visibility or
+// substitutes an uncommitted schema or a dropped generation.
 // Callers hold entry.RLock.
-func (entry *TableEntry) sessionTemporarySchemaLocked(txn txnif.TxnReader) *MVCCNode[*TableMVCCNode] {
+func (entry *TableEntry) sessionTemporarySchemaLocked(txn txnif.TxnReader, replay bool) *MVCCNode[*TableMVCCNode] {
 	node := entry.GetLatestCommittedNodeLocked()
 	if node == nil || node.HasDropCommitted() {
 		return nil
 	}
 	schema := node.BaseNode.Schema
-	owner, ok := txn.(interface{ GetTenantID() uint32 })
-	if !ok || schema.Relkind != pkgcatalog.SystemTemporaryTable ||
-		!defines.IsTempTableName(schema.Name) || schema.AcInfo.TenantID != owner.GetTenantID() {
+	if schema.Relkind != pkgcatalog.SystemTemporaryTable || !defines.IsTempTableName(schema.Name) {
 		return nil
 	}
-	return node
+	if replay {
+		// WAL addresses the already authorized temporary generation by its
+		// database and table IDs and does not serialize the writer's tenant.
+		prepare := txn.GetPrepareTS()
+		if end := node.GetEnd(); !node.IsAborted() && end.LE(&prepare) {
+			return node
+		}
+	} else if owner, ok := txn.(interface{ GetTenantID() uint32 }); ok && schema.AcInfo.TenantID == owner.GetTenantID() {
+		return node
+	}
+	return nil
 }
 
 func (entry *TableEntry) GetVersionSchema(ver uint32) *Schema {
@@ -504,10 +585,10 @@ func (entry *TableEntry) GetDB() *DBEntry {
 	return entry.db
 }
 
-func (entry *TableEntry) PPString(level common.PPLevel, depth int, prefix string) string {
+func (entry *TableEntry) PPString(level model.PPLevel, depth int, prefix string) string {
 	var w bytes.Buffer
-	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", common.RepeatStr("\t", depth), prefix, entry.StringWithLevel(level)))
-	if level == common.PPL0 {
+	_, _ = w.WriteString(fmt.Sprintf("%s%s%s", strings.Repeat("\t", depth+1), prefix, entry.StringWithLevel(level)))
+	if level == model.PPL0 {
 		return w.String()
 	}
 	it := entry.MakeDataObjectIt()
@@ -517,7 +598,7 @@ func (entry *TableEntry) PPString(level common.PPLevel, depth int, prefix string
 		_ = w.WriteByte('\n')
 		_, _ = w.WriteString(objectEntry.PPString(level, depth+1, prefix))
 	}
-	if level > common.PPL2 {
+	if level > model.PPL2 {
 		it := entry.MakeTombstoneObjectIt()
 		defer it.Release()
 		for it.Next() {
@@ -551,7 +632,7 @@ func (entry *TableEntry) ObjectCnt(isTombstone bool) int {
 	return entry.dataObjects.loadTree().Len()
 }
 
-func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTombstone bool) (stat TableStat, w bytes.Buffer) {
+func (entry *TableEntry) ObjectStats(level model.PPLevel, start, end int, isTombstone bool) (stat TableStat, w bytes.Buffer) {
 	var it *VisibleCommittedObjectIt
 	readTxn := txnbase.MockTxnReaderWithNow()
 	if isTombstone {
@@ -563,13 +644,13 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 	}
 
 	defer it.Release()
-	zonemapKind := common.ZonemapPrintKindNormal
+	zonemapKind := ZonemapPrintKindNormal
 	if schema := entry.GetLastestSchemaLocked(isTombstone); schema.HasSortKey() && schema.GetSingleSortKey().Name == "__mo_cpkey_col" {
-		zonemapKind = common.ZonemapPrintKindCompose
+		zonemapKind = ZonemapPrintKindCompose
 	}
 
-	if level == common.PPL3 { // some magic, do not ask why
-		zonemapKind = common.ZonemapPrintKindHex
+	if level == model.PPL3 { // some magic, do not ask why
+		zonemapKind = ZonemapPrintKindHex
 	}
 
 	scanCount := 0
@@ -616,14 +697,14 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 		return zmA.CompareMax(zmB)
 	})
 
-	if level > common.PPL0 && level < common.PPL4 {
+	if level > model.PPL0 && level < model.PPL4 {
 		for _, objEntry := range objEntries {
 			_ = w.WriteByte('\n')
 			_, _ = w.WriteString(objEntry.ID().String())
 			_, _ = w.WriteString("\n    ")
 			_, _ = w.WriteString(objEntry.StatsString(zonemapKind))
 
-			if w.Len() > 8*common.Const1MBytes {
+			if w.Len() > 8*mpool.MB {
 				w.WriteString("\n...(truncated for too long, more than 8 MB)")
 				break
 			}
@@ -633,11 +714,11 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 		}
 	}
 
-	if level == common.PPL4 {
+	if level == model.PPL4 {
 		for _, objEntry := range objEntries {
 			_ = w.WriteByte('\n')
 			_, _ = w.WriteString(objEntry.ID().ShortStringEx() + " " + base64.StdEncoding.EncodeToString(objEntry.ObjectStats[:]))
-			if w.Len() > 64*common.Const1MBytes {
+			if w.Len() > 64*mpool.MB {
 				w.WriteString("\n...(truncated for too long, more than 64 MB)")
 				break
 			}
@@ -650,7 +731,7 @@ func (entry *TableEntry) ObjectStats(level common.PPLevel, start, end int, isTom
 	return
 }
 
-func (entry *TableEntry) ObjectStatsString(level common.PPLevel, start, end int, isTombstone bool) string {
+func (entry *TableEntry) ObjectStatsString(level model.PPLevel, start, end int, isTombstone bool) string {
 	stat, detail := entry.ObjectStats(level, start, end, isTombstone)
 
 	var avgCsize, avgRow, avgOsize int
@@ -663,8 +744,8 @@ func (entry *TableEntry) ObjectStatsString(level common.PPLevel, start, end int,
 	summary := fmt.Sprintf(
 		"summary: %d objs, %d unloaded, total orignal size:%s, average orignal size:%s, average rows:%d, average compressed size:%s",
 		stat.ObjectCnt, stat.ObjectCnt-stat.Loaded,
-		common.HumanReadableBytes(stat.OSize), common.HumanReadableBytes(avgOsize),
-		avgRow, common.HumanReadableBytes(avgCsize),
+		units.BytesSize(float64(stat.OSize)), units.BytesSize(float64(avgOsize)),
+		avgRow, units.BytesSize(float64(avgCsize)),
 	)
 	detail.WriteString(summary)
 	return detail.String()
@@ -676,14 +757,14 @@ func (entry *TableEntry) String() string {
 	return entry.StringLocked()
 }
 
-func (entry *TableEntry) StringWithLevel(level common.PPLevel) string {
+func (entry *TableEntry) StringWithLevel(level model.PPLevel) string {
 	entry.RLock()
 	defer entry.RUnlock()
 	return entry.StringLockedWithLevel(level)
 }
-func (entry *TableEntry) StringLockedWithLevel(level common.PPLevel) string {
+func (entry *TableEntry) StringLockedWithLevel(level model.PPLevel) string {
 	name := entry.GetLastestSchemaLocked(false).Name
-	if level <= common.PPL1 {
+	if level <= model.PPL1 {
 		return fmt.Sprintf("TBL[%d][name=%s][C@%s,D@%s]",
 			entry.ID, name, entry.GetCreatedAtLocked().ToString(), entry.GetDeleteAtLocked().ToString())
 	}
@@ -691,7 +772,7 @@ func (entry *TableEntry) StringLockedWithLevel(level common.PPLevel) string {
 }
 
 func (entry *TableEntry) StringLocked() string {
-	return entry.StringLockedWithLevel(common.PPL1)
+	return entry.StringLockedWithLevel(model.PPL1)
 }
 
 func (entry *TableEntry) GetCatalog() *Catalog { return entry.db.catalog }
@@ -723,8 +804,8 @@ func (entry *TableEntry) TryFindLastAppendableObject(isTombstone bool) (obj *Obj
 	return obj
 }
 
-func (entry *TableEntry) AsCommonID() *common.ID {
-	return &common.ID{
+func (entry *TableEntry) AsCommonID() *model.ID {
+	return &model.ID{
 		DbID:    entry.GetDB().ID,
 		TableID: entry.ID,
 	}
@@ -822,8 +903,8 @@ func (entry *TableEntry) getObjectList(isTombstone bool) *ObjectList {
 	return entry.dataObjects
 }
 func (entry *TableEntry) RemoveEntry(objectEntry *ObjectEntry) (err error) {
-	logutil.Debug("[Catalog]", common.OperationField("remove"),
-		common.OperandField(objectEntry.String()))
+	logutil.Debug("[Catalog]", zap.String("operation", "remove"),
+		zap.Any("operand", objectEntry.String()))
 	// objectEntry.Close()
 	entry.Lock()
 	defer entry.Unlock()
@@ -863,6 +944,10 @@ func (entry *TableEntry) PrepareRollback() (err error) {
 		err = entry.GetDB().RemoveEntry(entry)
 		if err != nil {
 			return
+		}
+		entry.createRolledBack.Store(true)
+		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
+			notifier.OnCreateTableRollback(ToMergeTable(entry))
 		}
 	}
 	return
@@ -982,29 +1067,11 @@ func (entry *TableEntry) AlterTable(ctx context.Context, txn txnif.TxnReader, re
 
 	newSchema = node.BaseNode.Schema
 	if isNewNode {
-		checks := apipb.CloneExtra(newSchema.Extra).Checks
-		// Extra info(except seqnnum etc.) is meaningful to the previous version schema
-		// reset in new Schema
-		var hints []apipb.MergeHint
-		copy(hints, newSchema.Extra.Hints)
-		newSchema.Extra = &apipb.SchemaExtra{
-			NextColSeqnum:     newSchema.Extra.NextColSeqnum,
-			MinOsizeQuailifed: newSchema.Extra.MinOsizeQuailifed,
-			MaxObjOnerun:      newSchema.Extra.MaxObjOnerun,
-			MaxOsizeMergedObj: newSchema.Extra.MaxOsizeMergedObj,
-			MinCnMergeSize:    newSchema.Extra.MinCnMergeSize,
-			BlockMaxRows:      newSchema.Extra.BlockMaxRows,
-			ObjectMaxBlocks:   newSchema.Extra.ObjectMaxBlocks,
-			Hints:             hints,
-			AutoIncrOffset:    newSchema.Extra.AutoIncrOffset,
-			AutoIncrEpoch:     newSchema.Extra.AutoIncrEpoch,
-			AutoIdCache:       newSchema.Extra.AutoIdCache,
-			DefaultCharset:    newSchema.Extra.DefaultCharset,
-			CollationVersion:  newSchema.Extra.CollationVersion,
-			KeyFormat:         newSchema.Extra.KeyFormat,
-			Checks:            checks,
-		}
-
+		extra := apipb.CloneExtra(newSchema.Extra)
+		extra.ColumnChanged = false
+		extra.DroppedAttrs = nil
+		extra.OldName = ""
+		newSchema.Extra = extra
 	}
 	if err = newSchema.ApplyAlterTable(req); err != nil {
 		return

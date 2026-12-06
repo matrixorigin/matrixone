@@ -16,7 +16,6 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -35,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const testPublicationScopeDatabase = "view_pub_db"
@@ -909,6 +909,16 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 			name: "an unmasked outer CTE stays reachable from a derived table's member",
 			stmt: "CREATE VIEW v AS WITH ob AS (SELECT 1 AS id) SELECT * FROM (WITH a AS (SELECT id FROM ob) SELECT id FROM a) AS d",
 			want: []publicationRelationRef{},
+		},
+		{
+			name: "a plain member's own name finds the enclosing declaration",
+			stmt: "CREATE VIEW v AS WITH x AS (SELECT id FROM base) SELECT * FROM (WITH x AS (SELECT id FROM x) SELECT id FROM x) AS d",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "base"}},
+		},
+		{
+			name: "a later sibling still masks a nested WITH main query",
+			stmt: "CREATE VIEW v AS WITH picked AS (WITH x AS (SELECT id FROM unused) SELECT id FROM x), x AS (SELECT 9 AS id) SELECT id FROM picked",
+			want: []publicationRelationRef{{database: testPublicationScopeDatabase, relation: "x"}},
 		},
 		{
 			name: "an inner predecessor resolves before the masked outer CTE",

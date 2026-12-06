@@ -25,7 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// After a selection (UnionInt32) or row copy (UnionOne), the marshal plan takes
+// After a selection (Union) or row copy (UnionOne), the marshal plan takes
 // the bulk path when every varlena payload has its own area range, and the
 // canonical path when payloads are shared (const broadcasts); either way the
 // wire decodes to the selected rows.
@@ -50,9 +50,9 @@ func TestUnionSelectionPreservesOwnedDisjointVarlenaLayout(t *testing.T) {
 
 	selected := NewVec(types.T_varchar.ToType(), mp)
 	defer selected.Free(mp)
-	sels := []int32{3, 0, 1, 3, 2}
+	sels := []int64{3, 0, 1, 3, 2}
 	require.NoError(t, selected.PreExtend(len(sels), mp))
-	require.NoError(t, selected.UnionInt32(source, sels, mp))
+	require.NoError(t, selected.Union(source, sels, mp))
 	require.True(t, selected.VarlenaAreaIsDisjoint())
 	plan, err := selected.PrepareMarshalBinary()
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestUnionOneConstVarlenaCopiesIndependentPayloads(t *testing.T) {
 	// Existing const broadcasts share an offset. A later deep copy cannot
 	// make those earlier descriptors independent.
 	destination.ResetWithSameType()
-	require.NoError(t, destination.UnionInt32(source, []int32{0, 0}, mp))
+	require.NoError(t, destination.Union(source, []int64{0, 0}, mp))
 	require.NoError(t, destination.UnionOne(source, 1, mp))
 	require.False(t, destination.VarlenaAreaIsDisjoint())
 	plan, err := destination.PrepareMarshalBinary()
@@ -266,13 +266,46 @@ func TestOwnedVarlenaMarshalKeepsBulkLayout(t *testing.T) {
 	// A window is a read-only reference to the whole area; it marshals only its rows.
 	window, err := vec.Window(2, 3)
 	require.NoError(t, err)
-	defer window.Free(window.MPool())
+	defer window.Free(nil)
 	windowEncoded, err := window.MarshalBinary()
 	require.NoError(t, err)
 	windowDecoded := new(Vector)
 	defer windowDecoded.Free(nil)
 	require.NoError(t, windowDecoded.UnmarshalBinary(windowEncoded))
 	require.Equal(t, values[2], windowDecoded.GetBytesAt(0))
+	require.Equal(t, values[2], windowDecoded.GetArea(), "a window must not encode unrelated area bytes")
+
+	empty, err := vec.Window(1, 1)
+	require.NoError(t, err)
+	defer empty.Free(nil)
+	emptyEncoded, err := empty.MarshalBinary()
+	require.NoError(t, err)
+	emptyDecoded := new(Vector)
+	defer emptyDecoded.Free(nil)
+	require.NoError(t, emptyDecoded.UnmarshalBinary(emptyEncoded))
+	require.Empty(t, emptyDecoded.GetArea())
+
+	full, err := vec.Window(0, vec.Length())
+	require.NoError(t, err)
+	defer full.Free(nil)
+	fullPlan, err := full.PrepareMarshalBinary()
+	require.NoError(t, err)
+	require.False(t, fullPlan.canonicalVarlen, "a full window can retain bulk serialization")
+
+	nullConst, err := NewConstBytes(types.T_varchar.ToType(), values[1], 4, mp)
+	require.NoError(t, err)
+	defer nullConst.Free(mp)
+	nullConst.SetNull(0)
+	nullWindow, err := nullConst.Window(1, 3)
+	require.NoError(t, err)
+	defer nullWindow.Free(nil)
+	nullEncoded, err := nullWindow.MarshalBinary()
+	require.NoError(t, err)
+	nullDecoded := new(Vector)
+	defer nullDecoded.Free(nil)
+	require.NoError(t, nullDecoded.UnmarshalBinary(nullEncoded))
+	require.True(t, nullDecoded.IsNull(0))
+	require.Empty(t, nullDecoded.GetArea())
 }
 
 func TestNullableFixedWidthMarshalDoesNotCastAsVarlena(t *testing.T) {
@@ -294,6 +327,33 @@ func TestNullableFixedWidthMarshalDoesNotCastAsVarlena(t *testing.T) {
 	require.NoError(t, decoded.UnmarshalBinary(encoded))
 	require.Equal(t, []int64{11, 0, 33}, MustFixedColNoTypeCheck[int64](decoded))
 	require.True(t, decoded.IsNull(1))
+}
+
+func TestVarlenaWindowMarshalKeepsReorderedRows(t *testing.T) {
+	mp := mpool.MustNewZero()
+	vec := NewVec(types.T_varchar.ToType(), mp)
+	t.Cleanup(func() {
+		vec.Free(mp)
+		require.Zero(t, mp.CurrNB())
+	})
+	values := [][]byte{
+		bytes.Repeat([]byte("a"), 32),
+		bytes.Repeat([]byte("b"), 32),
+		bytes.Repeat([]byte("c"), 32),
+	}
+	require.NoError(t, AppendBytesList(vec, values, nil, mp))
+	require.NoError(t, vec.Permute([]int64{2, 0, 1}, mp))
+	window, err := vec.Window(0, 2)
+	require.NoError(t, err)
+	t.Cleanup(func() { window.Free(nil) })
+	encoded, err := window.MarshalBinary()
+	require.NoError(t, err)
+	decoded := new(Vector)
+	t.Cleanup(func() { decoded.Free(nil) })
+	require.NoError(t, decoded.UnmarshalBinary(encoded))
+	require.Equal(t, values[2], decoded.GetBytesAt(0))
+	require.Equal(t, values[0], decoded.GetBytesAt(1))
+	require.Equal(t, append(bytes.Clone(values[2]), values[0]...), decoded.GetArea())
 }
 
 func TestMarshalAndUnMarshal(t *testing.T) {
@@ -344,6 +404,11 @@ func TestMarshalBinarySizeRejectsInvalidVector(t *testing.T) {
 	shortData := NewVec(types.T_int64.ToType(), invalidType.mp)
 	shortData.SetLength(1)
 	_, err = shortData.MarshalBinarySize()
+	require.Error(t, err)
+
+	shortVarlena := NewVecWithData(types.T_varchar.ToType(), 1, []byte{1}, nil, nil)
+	defer shortVarlena.Free(nil)
+	_, err = shortVarlena.MarshalBinarySize()
 	require.Error(t, err)
 }
 
@@ -727,16 +792,16 @@ func BenchmarkMarshalBinaryOwnedVarlena(b *testing.B) {
 }
 
 // BenchmarkMarshalBinarySelectedVarlena covers shuffle and hash-build spill
-// batches, which materialize bucket selections through UnionInt32 before
+// batches, which materialize bucket selections through Union before
 // serialization.
 func BenchmarkMarshalBinarySelectedVarlena(b *testing.B) {
 	const rows = 8192
 	mp := mpool.MustNewZero()
 	source := NewVec(types.T_varchar.ToType(), mp)
 	value := bytes.Repeat([]byte{'x'}, 49)
-	sels := make([]int32, rows)
+	sels := make([]int64, rows)
 	for row := 0; row < rows; row++ {
-		sels[row] = int32(row)
+		sels[row] = int64(row)
 		if err := AppendBytes(source, value, false, mp); err != nil {
 			b.Fatal(err)
 		}
@@ -747,7 +812,7 @@ func BenchmarkMarshalBinarySelectedVarlena(b *testing.B) {
 	if err := selected.PreExtend(rows, mp); err != nil {
 		b.Fatal(err)
 	}
-	if err := selected.UnionInt32(source, sels, mp); err != nil {
+	if err := selected.Union(source, sels, mp); err != nil {
 		b.Fatal(err)
 	}
 	defer selected.Free(mp)

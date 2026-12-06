@@ -16,10 +16,11 @@ package readutil
 
 import (
 	"context"
+	"sync"
 	"time"
 
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -32,7 +33,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/util"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 var ErrNoMore = moerr.NewInternalErrorNoCtx("no more")
@@ -45,11 +45,13 @@ func StreamBatchProcess(
 	processor func(context.Context, *batch.Batch, *mpool.MPool) error,
 	// sinker always copy the input batch
 	sinker func(context.Context, *batch.Batch) error,
-	buffer containers.IBatchBuffer,
+	// typs are the input batch's, which comes from buffer
+	typs []types.Type,
+	buffer *batch.FreeList,
 	mp *mpool.MPool,
 ) error {
-	bat := buffer.Fetch(mp)
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(typs, mp)
+	defer buffer.Put(bat, mp)
 	for {
 		bat.CleanOnlyData()
 		done, err := sourcer(ctx, bat, mp)
@@ -138,9 +140,119 @@ func FilterObjects(
 			threshold = time.Second * 10
 		}
 	}
+	// Loading each candidate object's metadata before moving to the next one
+	// serializes cache misses. Keep the I/O batch small, then apply the shared
+	// zonemap evaluators and append blocks in object order.
+	const metadataBatchSize = 16
+	type pendingObject struct {
+		stats objectio.ObjectStats
+		meta  objectio.ObjectMeta
+		bf    objectio.BloomFilter
+	}
+	pending := make([]pendingObject, 0, metadataBatchSize)
+	consume := func(item *pendingObject) (err error) {
+		objStats := &item.stats
+		meta, bf := item.meta, item.bf
+		var ok bool
+		if objectFilterOp != nil {
+			objectFilterTotal++
+			if ok, err = objectFilterOp(meta, bf); err != nil || !ok {
+				objectFilterHit++
+				return
+			}
+		}
+
+		var dataMeta objectio.ObjectDataMeta
+		if meta != nil {
+			dataMeta = meta.MustDataMeta()
+		}
+		var blockCnt int
+		if dataMeta != nil {
+			blockCnt = int(dataMeta.BlockCount())
+		} else {
+			blockCnt = int(objStats.BlkCnt())
+		}
+
+		var pos int
+		if seekOp != nil {
+			if pos, err = seekOp(dataMeta); err != nil {
+				return
+			}
+		}
+
+		if objStats.Rows() == 0 {
+			logutil.Errorf("object stats has zero rows: %s", objStats.ObjectName().String())
+			util.EnableCoreDump()
+			util.CoreDump()
+		}
+
+		for ; pos < blockCnt; pos++ {
+			var blkMeta objectio.BlockObject
+			if dataMeta != nil && blockFilterOp != nil {
+				blockFilterTotal++
+				var quickBreak, ok2 bool
+				blkMeta = dataMeta.GetBlockMeta(uint32(pos))
+				if quickBreak, ok2, err = blockFilterOp(pos, blkMeta, bf); err != nil {
+					return
+				}
+				if quickBreak {
+					blockFilterHit++
+					break
+				}
+				if !ok2 {
+					blockFilterHit++
+					continue
+				}
+			}
+			var blk objectio.BlockInfo
+			objStats.ConstructBlockInfoTo(uint16(pos), &blk)
+			outBlocks.AppendBlockInfo(&blk)
+		}
+		return nil
+	}
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if loadOp != nil {
+			loadHit += len(pending)
+			batchCtx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			var firstErr error
+			var errOnce sync.Once
+			for i := range pending {
+				item := &pending[i]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var loadErr error
+					item.meta, item.bf, loadErr = loadOp(batchCtx, &item.stats, nil, nil)
+					if loadErr != nil {
+						errOnce.Do(func() {
+							firstErr = loadErr
+							cancel()
+						})
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+			if firstErr != nil {
+				return firstErr
+			}
+		}
+		for i := range pending {
+			if err := consume(&pending[i]); err != nil {
+				return err
+			}
+			pending[i] = pendingObject{}
+		}
+		pending = pending[:0]
+		return nil
+	}
 	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
 		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-		if isCommitted && plan2.ShouldSkipObjByShuffle(rangesParam.Rsp, objStats) {
+		if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, objStats) {
 			return
 		}
 		var ok bool
@@ -160,78 +272,15 @@ func FilterObjects(
 			}
 		}
 
-		var (
-			meta objectio.ObjectMeta
-			bf   objectio.BloomFilter
-		)
-		if loadOp != nil {
-			loadHit++
-			if meta, bf, err = loadOp(
-				ctx, objStats, meta, bf,
-			); err != nil {
-				return
-			}
+		if loadOp == nil {
+			item := pendingObject{stats: *objStats}
+			return consume(&item)
 		}
-		if objectFilterOp != nil {
-			objectFilterTotal++
-			if ok, err = objectFilterOp(
-				meta, bf,
-			); err != nil || !ok {
-				objectFilterHit++
-				return
-			}
+		pending = append(pending, pendingObject{stats: *objStats})
+		if len(pending) == metadataBatchSize {
+			return flush()
 		}
-
-		var dataMeta objectio.ObjectDataMeta
-		if meta != nil {
-			dataMeta = meta.MustDataMeta()
-		}
-		var blockCnt int
-		if dataMeta != nil {
-			blockCnt = int(dataMeta.BlockCount())
-		} else {
-			blockCnt = int(objStats.BlkCnt())
-		}
-
-		var pos int
-		if seekOp != nil {
-			pos = seekOp(dataMeta)
-		}
-
-		if objStats.Rows() == 0 {
-			logutil.Errorf("object stats has zero rows: %s", objStats.ObjectName().String())
-			util.EnableCoreDump()
-			util.CoreDump()
-		}
-
-		for ; pos < blockCnt; pos++ {
-			var blkMeta objectio.BlockObject
-			if dataMeta != nil && blockFilterOp != nil {
-				blockFilterTotal++
-				var (
-					quickBreak, ok2 bool
-				)
-				blkMeta = dataMeta.GetBlockMeta(uint32(pos))
-				if quickBreak, ok2, err = blockFilterOp(pos, blkMeta, bf); err != nil {
-					return
-				}
-				// skip the following block checks
-				if quickBreak {
-					blockFilterHit++
-					break
-				}
-				// skip this block
-				if !ok2 {
-					blockFilterHit++
-					continue
-				}
-			}
-			var blk objectio.BlockInfo
-			objStats.ConstructBlockInfoTo(uint16(pos), &blk)
-			outBlocks.AppendBlockInfo(&blk)
-		}
-
-		return
+		return nil
 	}
 	err = ForeachObjectsExecute(
 		onObject,
@@ -239,6 +288,9 @@ func FilterObjects(
 		uncommittedObjects,
 		extraCommittedObjects,
 	)
+	if err == nil {
+		err = flush()
+	}
 	return
 }
 

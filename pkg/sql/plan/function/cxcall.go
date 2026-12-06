@@ -104,7 +104,7 @@ func newXCallFunction(xfId int64) *XCallFunction {
 }
 
 // So far XCall only support strict, not generating null, and fixed length result.
-func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	if xcall.clHost == "" {
 		// initilize runtime info
 		val, err := proc.GetResolveVariableFunc()("cl_host", true, false)
@@ -141,23 +141,6 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 	rsNull := resultVec.GetNulls()
 
 	nullsInited := false
-	if selectList != nil {
-		if selectList.IgnoreAllRow() {
-			rsNull.AddRange(0, uint64(length))
-			return nil
-		}
-		if !selectList.ShouldEvalAllRow() {
-			if err := rsNull.InitWithSize(length, resultVec.MPool()); err != nil {
-				return err
-			}
-			nullsInited = true
-			for i := 0; i < length; i++ {
-				if selectList.Contains(uint64(i)) {
-					rsNull.Add(uint64(i))
-				}
-			}
-		}
-	}
 
 	for _, v := range ivecs {
 		if v.IsConst() {
@@ -191,7 +174,7 @@ func (xcall *XCallFunction) XCall(ivecs []*vector.Vector, result vector.Function
 // holds to.
 //
 // That domain is not the same for all four overloads. l2_distance is a float32-domain value for
-// every base type, including vecf64, so moarray.L2Distance rounds through float32 before checking:
+// every base type, including vecf64, so arrayL2Distance rounds through float32 before checking:
 // a float64 1e40 is finite but float32(1e40) is +Inf, and the scalar errors on it. The same is true
 // of l2_distance_sq on a float32 base, whose square is accumulated in float32. l2_distance_sq on
 // vecf64 is the one exception -- it returns the raw float64 square by design, as IVF's squared

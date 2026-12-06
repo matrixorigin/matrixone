@@ -298,6 +298,29 @@ func makeBatchForTest(
 	return bat
 }
 
+func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
+	tbl := &txnTable{tableId: 42, owner: 7}
+	id := tbl.GetTableIdentity()
+	require.Equal(t, uint64(42), id.LogicalID)
+	require.Equal(t, uint32(7), id.OwnerRoleID)
+}
+
+func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
+	eng := &Engine{}
+	op, txn := newResetTxnForTest(t, eng)
+	other, _ := newResetTxnForTest(t, eng)
+	replacement := &txnTable{accountId: 5, db: &txnDatabase{op: op, databaseId: 8}}
+	for _, source := range []*txnTable{
+		{accountId: 7, db: replacement.db},
+		{accountId: 5, db: &txnDatabase{op: op, databaseId: 9}},
+		{accountId: 5, db: &txnDatabase{op: other, databaseId: 8}},
+	} {
+		err := replacement.RenameAsReplacement(t.Context(), source)
+		require.ErrorContains(t, err, "same database and transaction")
+	}
+	require.Empty(t, txn.writes)
+}
+
 func newResetTxnForTest(t *testing.T, eng *Engine) (client.TxnOperator, *Transaction) {
 	t.Helper()
 
@@ -1340,6 +1363,40 @@ func TestReplaceDefPublishesAndRollsBackChecks(t *testing.T) {
 			require.True(t, proto.Equal(original, table.GetTableDef(context.Background()).Checks[0]))
 		})
 	}
+}
+
+func TestRenameTablePreservesReleasedCheckOrdinals(t *testing.T) {
+	workspace := newTransactionWithActivePKTableForTest(t, "v")
+	op := workspace.op.(*mock_frontend.MockTxnOperator)
+	op.EXPECT().IsSnapOp().Return(false).AnyTimes()
+	table := workspace.tableOps.existAndActive(genTableKey(1, "tbl", 7, "db"))
+	workspace.tableOps.addCreatedInTxn(table.tableId, 0)
+	table.createSql = "create table db.tbl(v int check(v > 0), constraint __mo_chk_2 check(v < 10))"
+	table.extraInfo = &api.SchemaExtra{Checks: []*planpb.CheckDef{
+		{Name: "__mo_chk_1", OriginSql: "v > 0"},
+		{Name: "__mo_chk_2", OriginSql: "v < 10"},
+	}}
+	first := api.NewRenameTableReq(7, table.tableId, "tbl", "mid")
+	second := api.NewRenameTableReq(7, table.tableId, "mid", "renamed")
+
+	// Stop at the catalog I/O boundary after both ordered requests are built.
+	_, missingAccount := defines.GetAccountId(t.Context())
+	require.EqualError(t, table.AlterTable(t.Context(), nil, []*api.AlterTableReq{first, second}), missingAccount.Error())
+	require.Equal(t, "renamed", table.tableName)
+	for _, checks := range [][]*planpb.CheckDef{table.extraInfo.Checks, first.GetRenameTable().Checks, second.GetRenameTable().Checks} {
+		require.Len(t, checks, 2)
+		require.Equal(t, uint32(1), checks[0].GeneratedNameOrdinal)
+		require.Equal(t, "__mo_chk_1", checks[0].Name)
+		require.Zero(t, checks[1].GeneratedNameOrdinal)
+		require.Equal(t, "__mo_chk_2", checks[1].Name)
+	}
+	first.GetRenameTable().Checks[0].Name = "modified"
+	require.Equal(t, "__mo_chk_1", table.extraInfo.Checks[0].Name)
+	require.Equal(t, "__mo_chk_1", second.GetRenameTable().Checks[0].Name)
+	require.Len(t, workspace.restoreTxnTableFunc, 1)
+	workspace.restoreTxnTableFunc[0]()
+	require.Equal(t, "tbl", table.tableName)
+	require.Zero(t, table.extraInfo.Checks[0].GeneratedNameOrdinal)
 }
 
 func TestRefreshTableDefExpressionIsolation(t *testing.T) {

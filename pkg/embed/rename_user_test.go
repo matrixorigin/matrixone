@@ -26,14 +26,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 // TestRenameUserIdentity exercises public SQL against the task-owned cluster.
 // Engine race/multi-CN/restart validation is separate from this single-CN BVT.
 func TestRenameUserIdentity(t *testing.T) {
-	defer func() { require.NoError(t, CloseBaseClusterTests()) }()
-	RunBaseClusterTests(t, func(cluster Cluster) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		cn, err := cluster.GetCNService(0)
 		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -47,8 +47,10 @@ func TestRenameUserIdentity(t *testing.T) {
 		defer func() {
 			cleanup, c := context.WithTimeout(context.Background(), time.Minute)
 			defer c()
-			_, _ = conn.ExecContext(cleanup, "drop user if exists rename_src, rename_dst, rename_end, rename_taken")
-			_, _ = conn.ExecContext(cleanup, "drop role if exists rename_role")
+			_, err := conn.ExecContext(cleanup, "drop user if exists rename_src, rename_dst, rename_end, rename_taken")
+			assert.NoError(t, err)
+			_, err = conn.ExecContext(cleanup, "drop role if exists rename_role")
+			assert.NoError(t, err)
 		}()
 		exec := func(query string) { t.Helper(); _, err := conn.ExecContext(ctx, query); require.NoError(t, err, query) }
 		count := func(query string, want int) {
@@ -95,7 +97,6 @@ func TestRenameUserIdentity(t *testing.T) {
 }
 
 func TestRenameUserSerializesRoleNameClaim(t *testing.T) {
-	defer func() { require.NoError(t, CloseSingleCNBaseClusterTests()) }()
 	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
@@ -107,6 +108,14 @@ func TestRenameUserSerializesRoleNameClaim(t *testing.T) {
 
 		_, err = db.ExecContext(ctx, "create user ns_claim_source identified by 'RenameTestPassword1'")
 		require.NoError(t, err)
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cleanupCancel()
+			_, err := db.ExecContext(cleanupCtx, "drop user if exists ns_claim_source, ns_claim_destination")
+			assert.NoError(t, err)
+			_, err = db.ExecContext(cleanupCtx, "drop role if exists ns_claim_destination")
+			assert.NoError(t, err)
+		}()
 		var userID int32
 		require.NoError(t, db.QueryRowContext(ctx, "select user_id from mo_catalog.mo_user where user_name='ns_claim_source'").Scan(&userID))
 

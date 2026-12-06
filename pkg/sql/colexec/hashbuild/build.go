@@ -72,15 +72,21 @@ func (hashBuild *HashBuild) Prepare(proc *process.Process) (err error) {
 	} else {
 		hashBuild.OpAnalyzer.Reset()
 	}
+	if err = hashBuild.beginLocalDomain(proc); err != nil {
+		return err
+	}
 
 	hashBuild.ctr.setSpillThreshold(hashBuild.SpillThreshold)
 	hashBuild.ctr.autoSpillTriggered = false
 	hashBuild.ctr.autoSpillLimitAtTrigger = 0
 	hashBuild.ctr.spillUUID = fmt.Sprintf("hb_%d", hashBuildSpillSequence.Add(1))
 
-	budget, err := proc.GetExecutionResourceBudget()
-	if err != nil {
-		return TerminalBudgetError(proc.Ctx, err)
+	var budget *process.ExecutionResourceGeneration
+	if hashBuild.IsShuffle && hashBuild.NeedHashMap {
+		budget, err = proc.GetExecutionResourceBudget()
+		if err != nil {
+			return TerminalBudgetError(proc.Ctx, err)
+		}
 	}
 	hashBuild.ctr.hashmapBuilder.setBudget(budget)
 	// Key-only consumers also stage input batches while building the hash map.
@@ -189,6 +195,7 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			return false, nil
 		}
 		if input.Batch == nil {
+			hashBuild.completeLocalDomain(false)
 			if !hashBuild.NeedHashMap {
 				return true, nil
 			}
@@ -202,6 +209,9 @@ func (hashBuild *HashBuild) buildDirectBatches(proc *process.Process, analyzer p
 			continue
 		}
 		if err = checkHashBuildCanceled(proc); err != nil {
+			return false, err
+		}
+		if err = hashBuild.addLocalDomainKeys(proc, input.Batch); err != nil {
 			return false, err
 		}
 		if err = hashBuild.ctr.hashmapBuilder.copyBuildBatch(input.Batch, proc); err != nil {
@@ -305,6 +315,8 @@ func (hashBuild *HashBuild) sendJoinMap(proc *process.Process) error {
 func (hashBuild *HashBuild) finalizeBuildFailure(proc *process.Process, err error) error {
 	hashBuild.ctr.terminalMu.Lock()
 	defer hashBuild.ctr.terminalMu.Unlock()
+	// A probe scan may be waiting for this build's keys.
+	hashBuild.completeLocalDomain(true)
 	queryCtx, _ := process.GetQueryCtxFromProc(proc)
 	if queryCtx == nil {
 		queryCtx = proc.GetTopContext()
@@ -361,7 +373,7 @@ func (hashBuild *HashBuild) build(
 	}
 
 	defer func() {
-		observeExecutionResourceBudget(analyzer, ctr.hashmapBuilder.budget)
+		observeExecutionResourceBudget(analyzer, proc.ExecutionResourceSnapshot())
 		for _, f := range spillFiles {
 			if f != nil {
 				f.Close()
@@ -488,6 +500,9 @@ func (hashBuild *HashBuild) build(
 		if result.Batch.IsEmpty() {
 			continue
 		}
+		if err := hashBuild.addLocalDomainKeys(proc, result.Batch); err != nil {
+			return err
+		}
 
 		inputBatchSize := int64(result.Batch.Size())
 		analyzer.Alloc(inputBatchSize)
@@ -559,6 +574,10 @@ func (hashBuild *HashBuild) build(
 			}
 		}
 	}
+
+	// Every input key is in the domain: release its probe scans before the map
+	// is built.
+	hashBuild.completeLocalDomain(false)
 
 	// If we never entered spill mode, build the hashmap
 	if !spillMode && hashBuild.NeedHashMap {
@@ -689,11 +708,10 @@ func (hashBuild *HashBuild) build(
 	return nil
 }
 
-func observeExecutionResourceBudget(analyzer process.Analyzer, budget *process.ExecutionResourceGeneration) {
-	if analyzer == nil || budget == nil {
+func observeExecutionResourceBudget(analyzer process.Analyzer, snapshot process.ExecutionResourceGenerationSnapshot) {
+	if analyzer == nil {
 		return
 	}
-	snapshot := budget.Snapshot()
 	stats := analyzer.GetOpStats()
 	// These are query-CN generation snapshots, not operator-local sums. Keep
 	// maxima so repeated sampling by one operator cannot double count them.

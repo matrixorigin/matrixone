@@ -30,7 +30,7 @@ import (
 // lane-cancellation NaN that is SIMD-specific is covered in the _simd_test).
 //
 // Finiteness is NOT turned into an error here: an overflow is reported as an error
-// only at the consumer score boundary (moarray / the SQL array-distance builtins /
+// only at the consumer score boundary (the SQL array-distance builtins /
 // index Search's CheckFiniteDists). The kernels return the well-ordered value so
 // search ranking stays correct (#29496).
 func TestMetricNeverReturnsNaN29496(t *testing.T) {

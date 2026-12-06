@@ -18,7 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -26,10 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
-	"math"
-	"strings"
-	"testing"
-	"time"
 )
 
 func renameRows(data ...[]interface{}) *MysqlResultSet {
@@ -196,12 +198,13 @@ func TestCloneRoutineTransactionModesBeforeTargetCreation(t *testing.T) {
 			raw := &backgroundExecTest{}
 			raw.init()
 			seedAccountUser(raw, 0, "root")
+			raw.sql2err[functionRevisionCatalogSchemaCheck] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
 			op := mock_frontend.NewMockTxnOperator(ctrl)
 			op.EXPECT().Txn().Return(txn.TxnMeta{Mode: tc.mode, Isolation: tc.isolation}).AnyTimes()
 			bh := &renameTxnExec{raw, op}
 			source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, userDefinedFuncs: []userDefinedFunctionDefinition{{name: "f", args: "{}", retType: "int", body: "select 42", lang: "sql", dbName: "source"}}}
 			stmt := &tree.CloneDatabase{DstDatabase: tree.Identifier("destination"), SrcDatabase: tree.Identifier("source"), AtTsExpr: &tree.AtTimeStamp{}}
-			_, err := handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source)
+			_, err := handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
 			if tc.ok {
 				require.NoError(t, err)
 				require.Contains(t, raw.executedSQLs, "create database `destination`")
@@ -356,10 +359,12 @@ func TestRoutineDefinerLiteralCreateAndReplace(t *testing.T) {
 				ctx := defines.AttachAccountId(context.Background(), 17)
 				tenant := &TenantInfo{TenantID: 17, UserID: 8, User: "stale"}
 				if kind == "function" {
+					bh.sql2err[functionRevisionCatalogSchemaCheck] = moerr.NewNoSuchTableNoCtx("mo_catalog", "mo_function_revisions")
 					var id *int64
 					if replace {
 						x := int64(3)
 						id = &x
+						bh.sql2result["select language from mo_catalog.mo_user_defined_function where function_id = 3;"] = singleStringResult("language", "sql")
 					}
 					require.NoError(t, persistUserDefinedFunction(ctx, bh, tenant, 1, userDefinedFunctionDefinition{name: "f", args: "{}", retType: "int", body: "select 1", lang: "sql", dbName: "db"}, id))
 				} else {
@@ -413,7 +418,7 @@ func TestCloneProcedureRejectsBeforeSessionMutation(t *testing.T) {
 	require.NoError(t, err)
 	source := &cloneDatabaseSource{srcResolveDBName: "source", opAccountId: sysAccountID, toAccountId: sysAccountID, hasFkCycle: true, storedProcedures: []storedProcedureDefinition{{name: "p", args: "[]", lang: "sql", body: "begin select 1; end", dbName: "source"}}}
 	stmt := &tree.CloneDatabase{DstDatabase: "destination", SrcDatabase: "source", AtTsExpr: &tree.AtTimeStamp{}}
-	_, err = handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source)
+	_, err = handleCloneDatabaseWithSource(newTestExecCtx(defines.AttachAccountId(context.Background(), sysAccountID), ctrl), ses, bh, stmt, source, nil)
 	require.ErrorContains(t, err, "requires pessimistic RC")
 	require.Empty(t, raw.executedSQLs)
 	after, err := ses.GetSessionSysVar("foreign_key_checks")

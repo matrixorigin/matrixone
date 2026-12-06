@@ -15,7 +15,6 @@
 package frontend
 
 import (
-	"encoding/json"
 	"os"
 	"testing"
 	"time"
@@ -25,6 +24,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

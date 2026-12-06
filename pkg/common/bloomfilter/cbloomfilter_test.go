@@ -32,42 +32,6 @@ const (
 	cVecCount  = 10
 )
 
-func TestOptionalBloomSuppliedScratch(t *testing.T) {
-	for _, args := range []struct {
-		bits   uint64
-		hashes uint32
-	}{{0, 1}, {64, 0}, {64, MAX_K_SEED + 1}} {
-		filter, ok := TryNewCBloomFilterWithSeed(args.bits, args.hashes, 1)
-		require.False(t, ok)
-		require.Nil(t, filter)
-	}
-	mp := mpool.MustNewZero()
-	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
-	typ := types.T_int64.ToType()
-	vec, err := vector.NewConstFixed[int64](typ, 42, 3, mp)
-	require.NoError(t, err)
-	t.Cleanup(func() { vec.Free(mp) })
-	filter, ok := TryNewCBloomFilterWithSeed(1024, 3, 1)
-	require.True(t, ok)
-	t.Cleanup(func() {
-		if filter.Valid() {
-			filter.Free()
-		}
-	})
-	filter.AddVector(vec)
-	require.False(t, filter.TestFixedVectorInto(nil, make([]uint8, 3)))
-	require.False(t, filter.TestFixedVectorInto(vec, make([]uint8, 2)))
-	scratch := []uint8{9, 9, 9}
-	require.True(t, filter.TestFixedVectorInto(vec, scratch))
-	require.Equal(t, []uint8{1, 1, 1}, scratch)
-	nulls := vector.NewConstNull(typ, 3, mp)
-	t.Cleanup(func() { nulls.Free(mp) })
-	require.True(t, filter.TestFixedVectorInto(nulls, scratch))
-	require.Equal(t, []uint8{0, 0, 0}, scratch)
-	filter.Free()
-	require.False(t, filter.TestFixedVectorInto(vec, scratch))
-}
-
 func TestCBloomFilter(t *testing.T) {
 	bf := NewCBloomFilter(1000, 3)
 	assert.NotNil(t, bf)
@@ -654,30 +618,30 @@ func TestCBloomFilter_SharePointer(t *testing.T) {
 	require.NotNil(t, bf)
 
 	// Initial refcnt should be 1
-	assert.Equal(t, int32(1), bf.refcnt)
+	assert.Equal(t, int32(1), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr)
 
 	// SharePointer should increment refcnt
 	sharedBf1 := bf.SharePointer()
-	assert.Equal(t, int32(2), bf.refcnt)
+	assert.Equal(t, int32(2), bf.refcnt.Load())
 	assert.Equal(t, bf.ptr, sharedBf1.ptr)
 
 	sharedBf2 := bf.SharePointer()
-	assert.Equal(t, int32(3), bf.refcnt)
+	assert.Equal(t, int32(3), bf.refcnt.Load())
 	assert.Equal(t, bf.ptr, sharedBf2.ptr)
 
 	// Free should decrement refcnt, but not free C memory until 0
 	sharedBf1.Free()
-	assert.Equal(t, int32(2), bf.refcnt)
+	assert.Equal(t, int32(2), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr) // C memory still allocated
 
 	sharedBf2.Free()
-	assert.Equal(t, int32(1), bf.refcnt)
+	assert.Equal(t, int32(1), bf.refcnt.Load())
 	assert.NotNil(t, bf.ptr) // C memory still allocated
 
 	// Last Free should free C memory
 	bf.Free()
-	assert.Equal(t, int32(0), bf.refcnt)
+	assert.Equal(t, int32(0), bf.refcnt.Load())
 	assert.Nil(t, bf.ptr) // C memory should be freed
 }
 

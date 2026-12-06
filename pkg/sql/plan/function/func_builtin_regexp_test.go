@@ -1067,109 +1067,6 @@ func TestRegexpBinaryBytesToText(t *testing.T) {
 	require.False(t, textConverter.constantTextConverted)
 }
 
-func Test_BuiltIn_RegexpHonorsSelectList(t *testing.T) {
-	proc := testutil.NewProcess(t)
-	maskedSecond := &FunctionSelectList{AnyNull: true, SelectList: []bool{true, false}}
-	for _, tc := range []struct {
-		name     string
-		inputs   []FunctionTestInput
-		expected FunctionTestResult
-		fn       executeLogicOfOverload
-	}{
-		{
-			name: "instr",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "["}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
-		},
-		{
-			name: "substr",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "["}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"a", ""}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
-		},
-		{
-			name: "replace",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "["}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"X", "X"}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"X", ""}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
-		},
-		{
-			name: "regexp_operator",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "["}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegMatch,
-		},
-		{
-			name: "regexp_like_match_type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"a", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"c", "invalid"}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_bool.ToType(), false, []bool{true, false}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpLike,
-		},
-		{
-			name: "regexp_instr_match_type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "["}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1}, nil),
-				NewFunctionTestInput(types.T_int8.ToType(), []int8{0, 0}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"i", "invalid"}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 0}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpInstr,
-		},
-		{
-			name: "regexp_substr_match_type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "["}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"i", "invalid"}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"Abc", ""}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpSubstr,
-		},
-		{
-			name: "regexp_replace_match_type",
-			inputs: []FunctionTestInput{
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"Abc abc", "a"}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"abc", "["}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"X", "X"}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{1, 1}, nil),
-				NewFunctionTestInput(types.T_int64.ToType(), []int64{0, 0}, nil),
-				NewFunctionTestInput(types.T_varchar.ToType(), []string{"i", "invalid"}, nil),
-			},
-			expected: NewFunctionTestResult(types.T_varchar.ToType(), false, []string{"X X", ""}, []bool{false, true}),
-			fn:       newOpBuiltInRegexp().builtInRegexpReplace,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ft := NewFunctionTestCase(proc, tc.inputs, tc.expected, tc.fn).WithSelectList(maskedSecond)
-			ok, info := ft.RunAndFree()
-			require.True(t, ok, info)
-		})
-	}
-}
-
 func TestRegexpFunctionsPreserveBinaryOverloadDomain(t *testing.T) {
 	for _, oid := range []types.T{types.T_binary, types.T_varbinary, types.T_blob} {
 		subject := types.New(oid, 32, 0)
@@ -3302,18 +3199,20 @@ func Test_BuiltIn_UnicodeLikeResourceLimit(t *testing.T) {
 // Test_BuiltIn_LikeAllocationMeasurement records the representative
 // per-row allocations of the ci LIKE paths on constant patterns (the
 // independent r4 design review's P3 action): constant-pattern preparation
-// is cached per batch, and each row allocates O(subject length) storage —
-// the general_ci path's folded subject buffer and the unicode_ci path's
-// per-character subject weight slices. Informational: the figures back the
-// hot-path-cost contract in the design and carry no fixed byte bound.
+// is cached per batch. The general_ci path folds every row of a batch into
+// one buffer, so a row allocates nothing once the buffer has grown; the
+// unicode_ci path allocates per-character subject weight slices, an
+// informational figure with no fixed byte bound.
 func Test_BuiltIn_LikeAllocationMeasurement(t *testing.T) {
-	subject := []byte("Die Strassenfestlichkeit")
-	asciiAllocs := testing.AllocsPerRun(200, func() {
-		if got := generalCILikeFold(subject); len(got) != len(subject) {
-			t.Fatalf("ASCII general_ci fold length drifted: %d", len(got))
+	subject := []byte("Die Straßenfestlichkeit")
+	foldRow := likeRowFolder(likeFoldGeneralCI)
+	foldRow(subject)
+	foldAllocs := testing.AllocsPerRun(200, func() {
+		if got := foldRow(subject); string(got) != "DIE STRASENFESTLICHKEIT" {
+			t.Fatalf("general_ci fold drifted: %q", got)
 		}
 	})
-	t.Logf("general_ci LIKE subject fold: %.1f allocations/row for a %d-byte subject", asciiAllocs, len(subject))
+	require.Zero(t, foldAllocs, "a general_ci LIKE row fold must reuse the batch buffer")
 	unicodeSubject := []byte("Die Straßenfeste")
 	matchFn := unicodeLikeMatchFn(context.Background(), true, '\\', true)
 	if _, err := matchFn(unicodeSubject, []byte("%straßen%fest_")); err != nil {

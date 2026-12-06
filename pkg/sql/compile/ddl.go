@@ -17,10 +17,10 @@ package compile
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
+	gotrace "runtime/trace"
 	"slices"
 	"sort"
 	"strconv"
@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/iscp"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/taskservice"
@@ -57,6 +58,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/shardservice"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqliceberg "github.com/matrixorigin/matrixone/pkg/sql/iceberg"
 	sqlmongodb "github.com/matrixorigin/matrixone/pkg/sql/mongodb"
@@ -148,7 +150,7 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 }
 
 func (s *Scope) DropDatabase(c *Compile) error {
-	if c.scalarDropLifecycle() {
+	if c.scopedDropLifecycle() {
 		return moerr.NewInternalError(c.proc.Ctx, "scalar lifecycle cannot authorize DROP DATABASE")
 	}
 
@@ -671,63 +673,6 @@ func (s *Scope) removeFkeysRelationships(c *Compile, dbName string) error {
 	return nil
 }
 
-// checkConstraintNamesAvailable reports ER_CHECK_CONSTRAINT_DUP_NAME (3822)
-// when any CHECK of the new table reuses a name already declared by another
-// table in the same database.
-func checkConstraintNamesAvailable(ctx context.Context, dbSource engine.Database, newTable string, checks []*plan.CheckDef) error {
-	if len(checks) == 0 {
-		return nil
-	}
-	wanted := make(map[string]struct{}, len(checks))
-	for _, check := range checks {
-		if check != nil {
-			wanted[strings.ToLower(check.GetName())] = struct{}{}
-		}
-	}
-	if len(wanted) == 0 {
-		return nil
-	}
-	relNames, err := dbSource.Relations(ctx)
-	if err != nil {
-		return err
-	}
-	for _, relName := range relNames {
-		if relName == newTable {
-			continue
-		}
-		rel, err := dbSource.Relation(ctx, relName, nil)
-		if err != nil {
-			// A sibling may vanish between Relations and Relation when an
-			// internal recreate (e.g. TRUNCATE) drops it in the same
-			// transaction, or when a concurrent DROP commits. Nothing remains
-			// to collide with.
-			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-				continue
-			}
-			return err
-		}
-		def := rel.GetTableDef(ctx)
-		// Physical partitions and index tables borrow their logical owner's
-		// identities. Only logical tables participate in the schema namespace.
-		if def == nil || features.IsPartition(def.FeatureFlag) || features.IsIndexTable(def.FeatureFlag) {
-			continue
-		}
-		checks, err := checkConstraintIdentities(ctx, def)
-		if err != nil {
-			return err
-		}
-		for _, check := range checks {
-			if check == nil {
-				continue
-			}
-			if _, dup := wanted[strings.ToLower(check.GetName())]; dup {
-				return moerr.NewDuplicateCheckConstraintName(ctx, check.GetName())
-			}
-		}
-	}
-	return nil
-}
-
 // validateRenamedCheckConstraintNames rejects a table rename whose CHECK
 // names would collide once generated <table>_chk_<n> names move with the
 // table. An intra-table duplicate (a rewritten generated name landing on an
@@ -750,7 +695,7 @@ func (c *Compile) validateRenamedCheckConstraintNames(database, oldName, newName
 // names in one set: the rename-column request overwrites the catalog checks,
 // so carrying the pre-rename names would leave the renamed table owning
 // <t>_chk_<n> and block recreating `t`.
-func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
+func composeCheckNamesAcrossAlterActions(ctx context.Context, qry *plan.AlterTable, checks []*plan.CheckDef) []*plan.CheckDef {
 	if len(checks) == 0 {
 		return checks
 	}
@@ -760,7 +705,13 @@ func composeCheckNamesAcrossAlterActions(qry *plan.AlterTable, checks []*plan.Ch
 			continue
 		}
 		if act, ok := action.Action.(*plan.AlterTable_Action_AlterName); ok {
-			composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			if original := qry.GetTableDef(); original != nil {
+				source := *original
+				source.Checks = composed
+				composed = plan2.RenameTableCheckConstraintNames(ctx, &source, act.AlterName.OldName, act.AlterName.NewName)
+			} else {
+				composed = plan2.RenameGeneratedCheckConstraintNames(composed, act.AlterName.OldName, act.AlterName.NewName)
+			}
 		}
 	}
 	return composed
@@ -985,6 +936,55 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	cleanup := newAlterAutoIncrementResetCleanup(c)
 	defer cleanup.finish(&err)
 	return s.alterTableInplace(c, cleanup)
+}
+
+// renamePendingInitSQL applies the table and column renames of reqs to the InitSQL vars
+// of each job of the table that has not run its InitSQL yet.
+func (s *Scope) renamePendingInitSQL(
+	c *Compile,
+	reqs []*api.AlterTableReq,
+	dbName, tblName string,
+	tableID uint64,
+) error {
+	r, renamed := initSQLRenameOf(reqs, dbName, tblName)
+	if !renamed {
+		return nil
+	}
+	return iscp.RenamePendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID, r)
+}
+
+// initSQLRenameOf returns the table and column renames of reqs, applied in order to
+// table dbName.tblName, and whether reqs rename anything.
+func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compileplugin.InitSQLRename, bool) {
+	r := compileplugin.InitSQLRename{DbName: dbName, OldTable: tblName, NewTable: tblName}
+	renamed := false
+	current := make(map[string]string)
+	for _, req := range reqs {
+		switch op := req.Operation.(type) {
+		case *api.AlterTableReq_RenameTable:
+			r.NewTable, renamed = op.RenameTable.NewName, true
+		case *api.AlterTableReq_RenameCol:
+			renamed = true
+			found := false
+			for orig, cur := range current {
+				if strings.EqualFold(cur, op.RenameCol.OldName) {
+					current[orig], found = op.RenameCol.NewName, true
+				}
+			}
+			if !found {
+				current[op.RenameCol.OldName] = op.RenameCol.NewName
+			}
+		}
+	}
+	for orig, cur := range current {
+		if orig != cur {
+			if r.Columns == nil {
+				r.Columns = make(map[string]string)
+			}
+			r.Columns[orig] = cur
+		}
+	}
+	return r, renamed
 }
 
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
@@ -1705,7 +1705,14 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 				if err != nil {
 					return err
 				}
-				if err := c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks); err != nil {
+				if slices.ContainsFunc(currentDef.Checks, func(check *plan.CheckDef) bool { return check != nil }) {
+					source := plan2.RecoverGeneratedCheckOrdinals(c.proc.Ctx, currentDef)
+					renamed := plan2.RenameTableCheckConstraintNames(c.proc.Ctx, source, oldName, newName)
+					err = c.validateIntroducedCheckConstraintNames(dbName, oldName, catalogChecks, renamed)
+				} else {
+					err = c.validateRenamedCheckConstraintNames(dbName, oldName, newName, catalogChecks)
+				}
+				if err != nil {
 					return err
 				}
 			}
@@ -1722,7 +1729,7 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 			// already carry the final CHECK names; it overwrites the catalog
 			// checks below, so the separate rename-table rewrite must not be
 			// lost.
-			checks = composeCheckNamesAcrossAlterActions(qry, checks)
+			checks = composeCheckNamesAcrossAlterActions(c.proc.Ctx, qry, checks)
 			reqs = append(reqs, api.NewRenameColumnReqWithChecks(
 				did, tid,
 				act.AlterRenameColumn.OldName, // origin name
@@ -1843,6 +1850,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	if err = s.renamePendingInitSQL(c, reqs, dbName, tblName, tblId); err != nil {
+		return err
+	}
+
 	finalForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
 	// Update parent ref-child metadata from the initial and final schemas, not
 	// from intermediate ADD/DROP actions. Replacements that end at the same
@@ -1908,13 +1919,13 @@ func persistedIPFunctionAlterTarget(qry *plan.AlterTable) *plan.TableDef {
 }
 
 func (s *Scope) CreateTable(c *Compile) error {
-	return s.createTable(c, nil)
+	return s.createTable(c, nil, nil)
 }
 
 // createTable invokes tableCreated immediately after it creates the main table.
 // This lets callers that have follow-up work distinguish IF NOT EXISTS's no-op
 // success from a physical table creation without repeating the existence check.
-func (s *Scope) createTable(c *Compile, tableCreated func()) error {
+func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.TableCloneCtx) error {
 	if s.ScopeAnalyzer == nil {
 		s.ScopeAnalyzer = NewScopeAnalyzer()
 	}
@@ -2103,7 +2114,16 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 	// unrelated sibling.
 	trustedChecks, _ := c.proc.Ctx.Value(defines.TrustedCheckConstraintNames{}).(bool)
 	if !qry.GetTemporary() && !trustedChecks {
-		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, qry.GetTableDef().GetChecks()); err != nil {
+		checks := qry.GetTableDef().GetChecks()
+		if _, replay := plan2.TableDumpSchemaReplay(c.proc.Ctx); replay {
+			checks, err = allocateTableDumpCheckNames(c.proc.Ctx, dbSource, tblName, checks)
+			if err != nil {
+				return err
+			}
+			// Publish the CHECK identities selected for this catalog snapshot.
+			extra.Checks = checks
+		}
+		if err := c.validateIntroducedCheckConstraintNames(dbName, tblName, nil, checks); err != nil {
 			return err
 		}
 	}
@@ -2139,11 +2159,32 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 		}
 	}
 
-	if err = dbSource.Create(
-		context.WithValue(c.proc.Ctx,
-			defines.SqlKey{}, c.sql), tblName,
-		append(exeCols, exeDefs...),
-	); err != nil {
+	var cloneOffsets []incrservice.AutoColumn
+	if c.keepAutoIncrement == 0 && clone != nil &&
+		(clone.SrcAutoIncrMaxValues != nil || clone.SrcAutoIncrOffsets != nil) {
+		if !engine.TxnSupportsAutoIncrEpochFence(c.proc.GetTxnOperator()) {
+			return moerr.NewNotSupported(c.proc.Ctx, "AUTO_INCREMENT allocator reset requires epoch fencing on every TN service")
+		}
+		cloneOffsets = clone.MainAutoIncrementState().MainColumns(qry.TableDef, clone.RequestedAutoIncrOffset)
+		for _, col := range cloneOffsets {
+			typ := plan2.ExprType2Type(&qry.TableDef.Cols[col.ColIndex].Typ)
+			if err := incrservice.ValidateAutoColumnOffset(c.proc.Ctx, typ, col.Offset); err != nil {
+				return err
+			}
+			if !qry.TableDef.Cols[col.ColIndex].Hidden {
+				extra.AutoIncrOffset = col.Offset
+			}
+		}
+	}
+
+	createCtx := context.WithValue(c.proc.Ctx, defines.SqlKey{}, c.sql)
+	// Only the table being replaced inherits its identity. Its new partition
+	// and index tables are created independently below.
+	if id := c.replacementTable; id.LogicalID != 0 {
+		createCtx = context.WithValue(createCtx, defines.LogicalIdKey{}, id.LogicalID)
+		createCtx = defines.AttachDDLOwnerRoleId(createCtx, id.OwnerRoleID)
+	}
+	if err = dbSource.Create(createCtx, tblName, append(exeCols, exeDefs...)); err != nil {
 		c.proc.Error(c.proc.Ctx, "createTable",
 			zap.String("databaseName", c.db),
 			zap.String("tableName", qry.GetTableDef().GetName()),
@@ -2510,18 +2551,17 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 			return err
 		}
 
-		insertSQL, err := makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
-		if err != nil {
-			c.proc.Error(c.proc.Ctx, "createTable",
-				zap.String("databaseName", c.db),
-				zap.String("tableName", qry.GetTableDef().GetName()),
-				zap.Error(err),
-			)
-			return err
+		staged := false
+		if clone != nil {
+			staged, err = c.stageCloneIndexCatalogInsert(qry, dbSource, newRelation)
 		}
-		err = c.runSqlWithOptions(
-			insertSQL, executor.StatementOption{}.WithDisableLog(),
-		)
+		var insertSQL string
+		if err == nil && !staged {
+			insertSQL, err = makeInsertMultiIndexSQL(c.e, c.proc.Ctx, c.proc, dbSource, newRelation)
+			if err == nil {
+				err = c.runSqlWithOptions(insertSQL, executor.StatementOption{}.WithDisableLog())
+			}
+		}
 		if err != nil {
 			c.proc.Error(c.proc.Ctx, "createTable",
 				zap.String("insertSQL", insertSQL),
@@ -2558,7 +2598,10 @@ func (s *Scope) createTable(c *Compile, tableCreated func()) error {
 
 	}
 
-	if c.keepAutoIncrement == 0 {
+	if len(cloneOffsets) != 0 {
+		err = createAutoIncrement(c.proc.Ctx, c.proc.GetService(), dbSource, qry.GetTableDef(), c.proc.GetTxnOperator(), nil, cloneOffsets)
+		clone.MainAutoIncrementSeeded = err == nil
+	} else if c.keepAutoIncrement == 0 {
 		err = maybeCreateAutoIncrement(
 			c.proc.Ctx,
 			c.proc.GetService(),
@@ -4294,12 +4337,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
 			return err
 		}
-		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, db, table, "TRUNCATE"); err != nil {
+		logicalID := rel.GetTableIdentity().LogicalID
+		databaseID := rel.GetTableDef(c.proc.Ctx).GetDbId()
+		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "TRUNCATE"); err != nil {
 			return err
 		}
 		if !lineagePlan.enabled {
 			var hasLatestHistory bool
-			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, db, table); err != nil {
+			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID); err != nil {
 				return err
 			}
 			if hasLatestHistory {
@@ -4326,14 +4371,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	}
 
 	// delete from tables => truncate, need keep increment value
-	// Get logicalId from tableDef and pass it when creating the new table
 	tableDef := rel.GetTableDef(c.proc.Ctx)
-	oldLogicalId := tableDef.GetLogicalId()
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
-	if oldLogicalId != 0 {
-		createOpts = createOpts.WithKeepLogicalId(oldLogicalId)
-	}
+	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	// Same reason as the ALTER ... COPY replica: the recreate goes through regenerated
 	// DDL, which cannot express relkind. It also keeps the table's CHECK constraint
 	// names, so skip the 3822 sibling scan for this internal recreate, and it
@@ -4403,6 +4444,10 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err := c.runSqlWithAccountIdAndOptions(dropSQL, int32(accountID), dropOpts); err != nil {
 			return err
 		}
+		// TRUNCATE replaces the physical table, so replay its bound expressions.
+		originalCtx := c.proc.Ctx
+		c.proc.Ctx = plan2.WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
+		defer func() { c.proc.Ctx = originalCtx }()
 		return c.runSqlWithAccountIdAndOptions(createSQL, int32(accountID), createOpts)
 	}
 	if !isTemp {
@@ -4548,6 +4593,11 @@ func (c *Compile) deleteRolePrivilegesForDroppedDatabase(accountID uint32, datab
 }
 
 func (c *Compile) deleteRolePrivilegesForDroppedRelation(objectID uint64) error {
+	// Partition redefinition drops the old physical table while its grants
+	// continue to name the same logical object.
+	if objectID != 0 && objectID == c.replacementTable.LogicalID {
+		return nil
+	}
 	ignoreForeignKey, _ := c.proc.Ctx.Value(defines.IgnoreForeignKey{}).(bool)
 	// Database recursion and ALTER/TRUNCATE replacement set this flag. The
 	// former is cleaned once by DropDatabase; the latter preserves logical ID.
@@ -4984,7 +5034,7 @@ func (s *Scope) dropTableSingleResolved(
 	if !c.disableLock &&
 		!isTemp &&
 		c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		if !c.scalarDropLifecycle() {
+		if !c.scopedDropLifecycle() {
 			if err = lockDroppedRelation(c, dbName, tblName, rel, !isView && !isSource); err != nil {
 				return err
 			}
@@ -5458,9 +5508,20 @@ func (s *Scope) TableClone(c *Compile) error {
 		created bool
 	)
 
+	if b, ok := c.proc.Ctx.Value(cloneIndexCatalogBatchKey{}).(*CloneIndexCatalogBatch); ok {
+		if b.staged != nil {
+			b.staged.CleanOnlyData()
+		}
+	}
+
 	clonePlan := s.Plan.GetDdl().GetCloneTable()
 
 	if clonePlan.CreateTable != nil {
+		var clone *table_clone.TableCloneCtx
+		if !clonePlan.CreateTable.GetDdl().GetCreateTable().GetTemporary() {
+			clone = s.RootOp.(*table_clone.TableClone).Ctx
+			clone.MainAutoIncrementSeeded = false
+		}
 		s.Plan = clonePlan.CreateTable
 		originalCtx := c.proc.Ctx
 		marked := c.proc.GetSessionInfo() != nil && c.proc.GetSessionInfo().IsRestore
@@ -5469,7 +5530,8 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 		err = func() error {
 			defer func() { c.proc.Ctx = originalCtx }()
-			return s.createTable(c, func() { created = true })
+			defer gotrace.StartRegion(c.proc.Ctx, "clone create table").End()
+			return s.createTable(c, func() { created = true }, clone)
 		}()
 		if err != nil {
 			return err
@@ -5479,6 +5541,7 @@ func (s *Scope) TableClone(c *Compile) error {
 		}
 	}
 
+	defer gotrace.StartRegion(c.proc.Ctx, "clone restore data").End()
 	return s.RestoreTable(c, clonePlan)
 }
 
@@ -5532,7 +5595,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 		tableDef = dstRelation.GetTableDef(c.proc.Ctx)
 		tblName = physicalName
 	}
-	logutil.Infof("[RestoreTable] BEGIN %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] BEGIN %s.%s", dbName, tblName)
 
 	// 1. drop the CDC tasks CreateTable registered, before cloning data.
 	if err := DropAllIndexCdcTasks(c, tableDef, dbName, tblName); err != nil {
@@ -5557,7 +5620,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 	}
 
 	// 3. clone main table + index hidden tables (append onto empty).
-	logutil.Infof("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] clone (s.Run): %s.%s", dbName, tblName)
 	if err := s.Run(c); err != nil {
 		return err
 	}
@@ -5614,7 +5677,7 @@ func (s *Scope) RestoreTable(c *Compile, clonePlan *plan.CloneTable) error {
 			return err
 		}
 	}
-	logutil.Infof("[RestoreTable] DONE %s.%s", dbName, tblName)
+	logutil.Debugf("[RestoreTable] DONE %s.%s", dbName, tblName)
 	return nil
 }
 
@@ -6499,6 +6562,18 @@ var maybeCreateAutoIncrement = func(
 	def *plan.TableDef,
 	txnOp client.TxnOperator,
 	nameResolver func() string) error {
+	return createAutoIncrement(ctx, sid, db, def, txnOp, nameResolver, nil)
+}
+
+func createAutoIncrement(
+	ctx context.Context,
+	sid string,
+	db engine.Database,
+	def *plan.TableDef,
+	txnOp client.TxnOperator,
+	nameResolver func() string,
+	offsets []incrservice.AutoColumn,
+) error {
 	name := def.Name
 	if nameResolver != nil {
 		name = nameResolver()
@@ -6512,6 +6587,17 @@ var maybeCreateAutoIncrement = func(
 	cols := incrservice.GetAutoColumnFromDef(def)
 	if len(cols) == 0 {
 		return nil
+	}
+
+	// A newly cloned table starts at its final offsets in the creating
+	// transaction. The default offsets for other columns stay intact.
+	for _, initial := range offsets {
+		for i := range cols {
+			if cols[i].ColIndex == initial.ColIndex {
+				cols[i].Offset = initial.Offset
+				break
+			}
+		}
 	}
 
 	return incrservice.GetAutoIncrementService(sid).Create(

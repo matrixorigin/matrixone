@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "source_database": "release_witness",
+  "source_table": "folded_arithmetic",
+  "create_sql": "CREATE TABLE folded_arithmetic(id INT PRIMARY KEY,b BIGINT DEFAULT (64 - BIT_COUNT(CAST(3.9e0 AS DOUBLE))))",
+  "schema_hash": "898582f3708d2688999ce9c9cf69f83a9607ff83f87272289aad1fdbe92f3aab",
+  "metadata_only": false,
+  "relations": [
+    {
+      "role": "main",
+      "source_table": "folded_arithmetic",
+      "schema_hash": "898582f3708d2688999ce9c9cf69f83a9607ff83f87272289aad1fdbe92f3aab",
+      "objects": [
+        {
+          "name": "01a2373e-ed17-7cfd-822c-05c6ba8e8054_00000",
+          "stats": "AaI3Pu0XfP2CLAXGuo6AVAAAMDFhMjM3M2UtZWQxNy03Y2ZkLTgyMmMtMDVjNmJhOGU4MDU0XzAwMDAwAckBAABoAQAANwUAAAMAAAABAAAAAQAAAAAAAAAGAAAAAAAAAAAAAAAAAAAAAAAAAAAABAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAS/FnEDAADBBwAAAg==",
+          "tombstone": false,
+          "size": 881,
+          "sha256": "31006a8b36838f377ba18b4cee19ca7bf73f004e820aae801bb04d836a2c07ae",
+          "fixture_path": "objects/01a2373e-ed17-7cfd-822c-05c6ba8e8054_00000"
+        }
+      ]
+    }
+  ]
+}

@@ -23,14 +23,16 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
@@ -74,7 +76,7 @@ func (h *materializationHandle) GetAppender() (data.ObjectAppender, error) {
 	}
 	return &materializationAppender{ObjectAppender: a, factory: h.factory, tombstone: h.tombstone}, nil
 }
-func (h *materializationHandle) SetAppender(id *common.ID) data.ObjectAppender {
+func (h *materializationHandle) SetAppender(id *model.ID) data.ObjectAppender {
 	return &materializationAppender{ObjectAppender: h.TableHandle.SetAppender(id), factory: h.factory, tombstone: h.tombstone}
 }
 
@@ -133,9 +135,9 @@ func TestFreezeMaterializationDoesNotHoldAllocatorLocks(t *testing.T) {
 	require.NoError(t, err)
 	seedRel, err := db.CreateRelation(schema)
 	require.NoError(t, err)
-	input := catalog.MockBatch(schema, 3)
+	input := testutils.MockSchemaBatch(schema, 3)
 	defer input.Close()
-	seed := input.CloneWindow(0, 1)
+	seed := input.CloneWindow(0, 1, engine.DefaultAllocator)
 	err = seedRel.Append(ctx, seed)
 	seed.Close()
 	require.NoError(t, err)
@@ -150,7 +152,7 @@ func TestFreezeMaterializationDoesNotHoldAllocatorLocks(t *testing.T) {
 		require.NoError(t, err)
 		rel, err := db.GetRelationByName(schema.Name)
 		require.NoError(t, err)
-		bat := input.CloneWindow(i+1, 1)
+		bat := input.CloneWindow(i+1, 1, engine.DefaultAllocator)
 		err = rel.Append(ctx, bat)
 		bat.Close()
 		require.NoError(t, err)
@@ -212,10 +214,10 @@ func allocatorRelation(t *testing.T, txn txnif.AsyncTxn, schema *catalog.Schema)
 	return rel
 }
 
-func appendAllocatorRow(t *testing.T, ctx context.Context, txn txnif.AsyncTxn, schema *catalog.Schema, input *containers.Batch, row int) {
+func appendAllocatorRow(t *testing.T, ctx context.Context, txn txnif.AsyncTxn, schema *catalog.Schema, input *batch.BatchWithDeletes, row int) {
 	t.Helper()
 	rel := allocatorRelation(t, txn, schema)
-	batch := input.CloneWindow(row, 1)
+	batch := input.CloneWindow(row, 1, engine.DefaultAllocator)
 	defer batch.Close()
 	require.NoError(t, rel.Append(ctx, batch))
 }
@@ -242,7 +244,7 @@ func TestFreezeReservationDoesNotBlockOtherObjectKind(t *testing.T) {
 			defer mgr.Stop()
 			defer unblock()
 			schema := catalog.MockSchema(2, 0)
-			input := catalog.MockBatch(schema, 3)
+			input := testutils.MockSchemaBatch(schema, 3)
 			defer input.Close()
 			setup, err := mgr.StartTxn(nil)
 			require.NoError(t, err)
@@ -251,7 +253,7 @@ func TestFreezeReservationDoesNotBlockOtherObjectKind(t *testing.T) {
 			require.NoError(t, err)
 			rel, err := db.CreateRelation(schema)
 			require.NoError(t, err)
-			seed := input.CloneWindow(0, 2)
+			seed := input.CloneWindow(0, 2, engine.DefaultAllocator)
 			err = rel.Append(ctx, seed)
 			seed.Close()
 			require.NoError(t, err)
@@ -353,7 +355,7 @@ func TestFreezeSelectedOwnersRollOverWithoutExtraCarriers(t *testing.T) {
 	defer unblock()
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 2
-	input := catalog.MockBatch(schema, owners+2)
+	input := testutils.MockSchemaBatch(schema, owners+2)
 	defer input.Close()
 	setup, err := mgr.StartTxn(nil)
 	require.NoError(t, err)
@@ -363,7 +365,7 @@ func TestFreezeSelectedOwnersRollOverWithoutExtraCarriers(t *testing.T) {
 	rel, err := db.CreateRelation(schema)
 	require.NoError(t, err)
 	entry := rel.GetMeta().(*catalog.TableEntry)
-	seed := input.CloneWindow(0, 1)
+	seed := input.CloneWindow(0, 1, engine.DefaultAllocator)
 	err = rel.Append(ctx, seed)
 	seed.Close()
 	require.NoError(t, err)
@@ -459,7 +461,7 @@ func TestFreezeCancelledCreatorLeavesSharedCarrierUsable(t *testing.T) {
 	defer unblock()
 	schema := catalog.MockSchema(2, 0)
 	schema.Extra.BlockMaxRows = 4
-	input := catalog.MockBatch(schema, 3)
+	input := testutils.MockSchemaBatch(schema, 3)
 	defer input.Close()
 	setup, err := mgr.StartTxn(nil)
 	require.NoError(t, err)

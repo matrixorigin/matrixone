@@ -48,6 +48,27 @@ func runSQLIntegration(t *testing.T, fn func(embed.Cluster)) {
 	})
 }
 
+// Check all requested objects from one catalog snapshot. Other objects in the
+// schema are ignored, but a missing requested object still fails the test.
+func requireSQLColumnTypes(t *testing.T, ctx context.Context, conn *sql.Conn, schema string, want map[string][]string) {
+	t.Helper()
+	rows, err := conn.QueryContext(ctx, "select table_name, column_type from information_schema.columns where table_schema=? order by table_name, ordinal_position", schema)
+	require.NoError(t, err)
+	defer rows.Close()
+	got := make(map[string][]string, len(want))
+	for rows.Next() {
+		var name, columnType string
+		require.NoError(t, rows.Scan(&name, &columnType))
+		if _, ok := want[name]; ok {
+			got[name] = append(got[name], columnType)
+		}
+	}
+	require.NoError(t, rows.Err())
+	for name, types := range want {
+		require.Equal(t, types, got[name], name)
+	}
+}
+
 // The UT runner may split roots into fresh processes: this TestMain only
 // closes the canonical fixture and propagates cleanup failure. It must not
 // accumulate cross-root assertions or depend on another root having executed.

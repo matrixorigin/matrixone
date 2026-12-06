@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -39,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -269,10 +269,11 @@ func (c *compilerContext) ResolveViewUdf(name string, args []*plan.Expr, databas
 	result.ReadRows(func(n int, cols []*vector.Vector) bool {
 		for i := 0; i < n; i++ {
 			udf := &function.Udf{
-				Body: cols[1].GetStringAt(i), Language: cols[2].GetStringAt(i),
-				RetType: cols[3].GetStringAt(i), Db: cols[4].GetStringAt(i),
+				Language: cols[2].GetStringAt(i),
+				RetType:  cols[3].GetStringAt(i), Db: cols[4].GetStringAt(i),
 				ModifiedTime: strings.NewReplacer(" ", "_", ":", "-").Replace(cols[5].GetStringAt(i)),
 			}
+			udf.Body, udf.LegacyPower = function.DecodeUdfCatalogBody(udf.Language, cols[1].GetStringAt(i))
 			mode := cols[6].GetStringAt(i)
 			udf.SQLMode = &mode
 			if decodeErr = json.Unmarshal([]byte(types.DecodeJson(cols[0].GetBytesAt(i)).String()), &udf.Args); decodeErr != nil {

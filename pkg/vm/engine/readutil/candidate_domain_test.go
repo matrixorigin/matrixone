@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -185,7 +184,7 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 					require.True(t, match, "reader must retain matching block %d", row)
 				}
 				if seek != nil {
-					require.LessOrEqual(t, seek(meta), int(tc.want[0]))
+					require.LessOrEqual(t, mustSeekBlock(t, seek, meta), int(tc.want[0]))
 				}
 				base, err := ConstructBasePKFilter(expr, table, proc.Mp())
 				require.NoError(t, err)
@@ -194,7 +193,7 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 				persisted, err := ConstructBlockPKFilter(false, base, nil)
 				require.NoError(t, err)
 				require.True(t, persisted.Valid)
-				require.Equal(t, tc.want, persisted.SortedSearchFunc(containers.Vectors{*input}))
+				require.Equal(t, tc.want, readSearchRows(persisted.SortedSearchFunc, []*vector.Vector{input}))
 				if persisted.Cleanup != nil {
 					defer persisted.Cleanup()
 				}
@@ -218,24 +217,28 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 	}
 }
 
-func TestByteEqualityPrunesAmbiguousObjectBeforeLoad(t *testing.T) {
+func TestVarbinaryScalarPrunesObjectBeforeLoad(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_varbinary), Width: 64}
 	table := decimalTableDef(typ, true)
 	table.Pkey = &plan.PrimaryKeyDef{PkeyColName: "amount", Names: []string{"amount"}}
 	ff := bytes.Repeat([]byte{0xff}, 30)
+	prefix := bytes.Repeat([]byte{'a'}, 30)
+	longBound := append(bytes.Clone(prefix), 1)
 	for _, tc := range []struct {
-		name  string
-		value []byte
+		name, op     string
+		value, bound []byte
 	}{
-		{"flagged", append(bytes.Clone(ff), 2)},
-		{"exact", ff},
-		{"rounded", append(append(bytes.Clone(ff[:29]), 0xfe), 1)},
+		{"equality/flagged", "=", append(bytes.Clone(ff), 2), []byte("a")},
+		{"equality/exact", "=", ff, []byte("a")},
+		{"equality/rounded", "=", append(bytes.Clone(ff[:29]), 0xfe, 1), []byte("a")},
+		{"range/exact-prefix", ">=", prefix, longBound},
+		{"range/next-prefix", "<=", append(bytes.Clone(prefix[:29]), 'b'), longBound},
 	} {
 		for _, marked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/marked=%t", tc.name, marked), func(t *testing.T) {
 				col := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{Name: "amount"}}}
-				bound := &plan.Expr{Typ: typ, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: []byte("a")}}}
-				expr := foldedFunction("=", []*plan.Expr{col, bound})
+				bound := &plan.Expr{Typ: typ, Expr: &plan.Expr_Fold{Fold: &plan.FoldVal{IsConst: true, Data: tc.bound}}}
+				expr := foldedFunction(tc.op, []*plan.Expr{col, bound})
 				expr.CandidateFilter = marked
 				fast, _, _, _, _, compiled, _ := CompileFilterExprs([]*plan.Expr{expr}, table, nil)
 				require.True(t, compiled)

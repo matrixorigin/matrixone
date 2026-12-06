@@ -112,14 +112,21 @@ update ignore update_ignore_generated set x = 2 where id = 1;
 select id, x, g from update_ignore_generated order by id;
 id    x    g
 1    1    2
-insert into update_check values (1, -5)
-on duplicate key update v = values(v);
+insert into update_check values (1, 5)
+on duplicate key update v = -5;
 constraint violation: Check constraint 'positive_update_v' is violated
 select * from update_check order by id;
 id    v
 1    12
 2    20
 insert into update_check values (1, -5)
+on duplicate key update v = 30;
+constraint violation: Check constraint 'positive_update_v' is violated
+select * from update_check order by id;
+id    v
+1    12
+2    20
+insert into update_check values (1, 5)
 on duplicate key update v = 30;
 select * from update_check order by id;
 id    v

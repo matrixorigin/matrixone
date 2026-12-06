@@ -17,21 +17,22 @@ package wal
 import (
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	driverEntry "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/driver/entry"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/entry"
 	"go.uber.org/zap"
 )
 
 func BuildFilesEntry(files []string) (entry.Entry, error) {
-	vec := vector.NewVec(types.T_char.ToType(), common.DefaultAllocator)
-	defer vec.Free(common.DefaultAllocator)
+	vec := vector.NewVec(types.T_char.ToType(), engine.DefaultAllocator)
+	defer vec.Free(engine.DefaultAllocator)
 	for _, file := range files {
-		if err := vector.AppendBytes(vec, []byte(file), false, common.DefaultAllocator); err != nil {
+		if err := vector.AppendBytes(vec, []byte(file), false, engine.DefaultAllocator); err != nil {
 			return nil, err
 		}
 	}
@@ -107,7 +108,7 @@ func (w *StoreImpl) makeRangeCheckpointEntry(
 		Group: entry.GTCKp,
 		Checkpoints: []*entry.CkpRanges{{
 			Group:  gid,
-			Ranges: common.NewClosedIntervalsByInterval(&common.ClosedInterval{Start: start, End: end}),
+			Ranges: intervals.NewClosedIntervalsByInterval(&intervals.ClosedInterval{Start: start, End: end}),
 		}},
 	}
 	ckpEntry = entry.GetBase()

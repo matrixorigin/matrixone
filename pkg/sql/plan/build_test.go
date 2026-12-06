@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -49,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -449,6 +449,94 @@ func TestPreparePublicationRejectsUnsupportedPattern(t *testing.T) {
 			defer stmt.Free()
 			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
 			require.ErrorContains(t, err, "requires a string literal or parameter marker LIKE pattern")
+		})
+	}
+}
+
+func TestPrepareShowVariablesWhereParameter(t *testing.T) {
+	for _, binaryPrepare := range []bool{false, true} {
+		for _, tc := range []struct {
+			sql        string
+			ddlType    plan.DataDefinition_DdlType
+			paramTypes []int32
+		}{
+			{
+				"show variables where Variable_name = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = ? or Value = ?",
+				plan.DataDefinition_SHOW_VARIABLES,
+				[]int32{int32(types.T_varchar), int32(types.T_varchar)},
+			},
+			{
+				"show variables where Variable_name = 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show variables like 'autocommit'",
+				plan.DataDefinition_SHOW_VARIABLES,
+				nil,
+			},
+			{
+				"show collation like 'utf8mb4_general_ci'",
+				plan.DataDefinition_SHOW_COLLATION,
+				nil,
+			},
+		} {
+			t.Run(fmt.Sprintf("binary=%t/%s", binaryPrepare, tc.sql), func(t *testing.T) {
+				ctx := NewMockCompilerContext(true, newPlanTestProcess(t))
+				var stmt tree.Prepare
+				if binaryPrepare {
+					parsed, err := mysql.Parse(ctx.GetContext(), tc.sql, 1)
+					require.NoError(t, err)
+					stmt = tree.NewPrepareStmt("stmt", parsed[0])
+				} else {
+					stmt = tree.NewPrepareString("stmt", tc.sql)
+				}
+				defer stmt.Free()
+				p, err := buildPrepare(stmt, ctx, nil)
+				require.NoError(t, err)
+				prepared := p.GetDcl().GetPrepare()
+				require.True(t, prepared.Plan.IsPrepare)
+				require.Equal(t, tc.ddlType, prepared.Plan.GetDdl().GetDdlType())
+				require.Nil(t, prepared.Plan.GetDdl().Query)
+				if tc.paramTypes == nil {
+					require.Empty(t, prepared.ParamTypes)
+				} else {
+					require.Equal(t, tc.paramTypes, prepared.ParamTypes)
+				}
+			})
+		}
+	}
+}
+
+func TestPrepareShowVariablesRejectsLikeMarker(t *testing.T) {
+	for _, sql := range []string{
+		"show variables like ?",
+		"show variables like concat('auto', ?)",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW VARIABLES parameter markers are supported only in the WHERE clause")
+		})
+	}
+}
+
+func TestPrepareShowCollationRejectsMarkers(t *testing.T) {
+	for _, sql := range []string{
+		"show collation like ?",
+		"show collation where Id = ?",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			stmt := tree.NewPrepareString("stmt", sql)
+			defer stmt.Free()
+			_, err := buildPrepare(stmt, NewMockCompilerContext(true, newPlanTestProcess(t)), nil)
+			require.ErrorContains(t, err, "SHOW COLLATION filters do not support parameter markers")
 		})
 	}
 }
@@ -4862,11 +4950,8 @@ func TestUpdatePgStyleFromDedupFKTablePicksWholeSourceRow(t *testing.T) {
 	}
 }
 
-// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 guards the new
-// bindUpdate path against the GEOMETRY32 partition-key crash: T_geometry32 has
-// no comparator in pkg/compare, so a row_number window partitioned on a
-// GEOMETRY32 target column would build a nil comparator and crash at runtime.
-// The dedup key must be row_id, never the geometry column.
+// TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32 checks that
+// the dedup key of UPDATE ... FROM is row_id, never the geometry column.
 func TestUpdatePgStyleFromDedupPartitionsByRowIDNotGeometry32(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	geoTyp := plan.Type{Id: int32(types.T_geometry32)}
@@ -5279,37 +5364,29 @@ func TestPreparedForeignKeyActionsMarkQueryUncacheable(t *testing.T) {
 	})
 }
 
-func TestDeleteSetNullMaintainsCompositeSecondaryIndexEntry(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
+func TestDeleteSetNullMaintainsSerializedSecondaryIndexEntry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		parts []string
+	}{
+		{name: "one declared column", parts: []string{"deptno", catalog.CreateAlias("empno")}},
+		{name: "two declared columns", parts: []string{"deptno", "ename", catalog.CreateAlias("empno")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, newPlanTestProcess(t))
+			setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
+			emp := mock.ctxt.tables["emp"]
+			require.Len(t, emp.Indexes, 2)
+			emp.Indexes = emp.Indexes[1:]
+			require.False(t, emp.Indexes[0].Unique)
+			emp.Indexes[0].Parts = tc.parts
 
-	emp := mock.ctxt.tables["emp"]
-	require.Len(t, emp.Indexes, 2)
-	emp.Indexes = emp.Indexes[1:]
-	require.False(t, emp.Indexes[0].Unique)
-	emp.Indexes[0].Parts = []string{"deptno", "ename", catalog.AliasPrefix + "empno"}
-
-	logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-	require.NoError(t, err)
-	query := logicPlan.GetQuery()
-	require.Equal(t, 1, countUpdateFkPlanNodes(query, plan.Node_PRE_INSERT_SK),
-		"a composite secondary index retains a row whose key has a NULL component")
-}
-
-func TestDeleteSetNullDropsSingleColumnSecondaryIndexEntry(t *testing.T) {
-	mock := NewMockOptimizer(true, newPlanTestProcess(t))
-	setMockEmpDeptForeignKeyAction(t, mock, plan.ForeignKeyDef_SET_NULL, plan.ForeignKeyDef_RESTRICT)
-
-	emp := mock.ctxt.tables["emp"]
-	require.Len(t, emp.Indexes, 2)
-	emp.Indexes = emp.Indexes[1:]
-	require.False(t, emp.Indexes[0].Unique)
-	emp.Indexes[0].Parts = []string{"deptno", catalog.AliasPrefix + "empno"}
-
-	logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
-	require.NoError(t, err)
-	require.Zero(t, countUpdateFkPlanNodes(logicPlan.GetQuery(), plan.Node_PRE_INSERT_SK),
-		"a single-column secondary index compacts the NULL replacement key")
+			logicPlan, err := runOneStmt(mock, t, "delete from dept where deptno = 10")
+			require.NoError(t, err)
+			require.Equal(t, 1, countUpdateFkPlanNodes(logicPlan.GetQuery(), plan.Node_PRE_INSERT_SK),
+				"a serialized secondary key retains NULL parts")
+		})
+	}
 }
 
 func TestPreparedInsertForeignKeyPlansRemainSensitiveAcrossChecks(t *testing.T) {
@@ -7033,22 +7110,22 @@ func TestCheckConstraintWithChildForeignKey(t *testing.T) {
 			}
 			return false
 		}
-		require.Len(t, query.Nodes[assertNodeID].Children, 1)
-		require.Equal(t, plan.Node_JOIN, query.Nodes[query.Nodes[assertNodeID].Children[0]].NodeType,
-			"ODKU CHECK must consume the per-action DEDUP UPDATE stream")
-		hasDedupUpdateBelowAssert := false
-		for nodeID, node := range query.Nodes {
+		foundDedupUpdate := false
+		for _, node := range query.Nodes {
 			if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_DEDUP &&
-				node.OnDuplicateAction == plan.Node_UPDATE &&
-				containsNode(query.Nodes[assertNodeID].Children[0], int32(nodeID)) {
+				node.OnDuplicateAction == plan.Node_UPDATE {
+				require.Len(t, node.Children, 2)
+				require.True(t, containsNode(node.Children[1], assertNodeID),
+					"the offered CHECK must run before DEDUP consumes the input")
 				require.NotNil(t, node.DedupJoinCtx)
-				require.True(t, node.DedupJoinCtx.EmitActionRows)
-				hasDedupUpdateBelowAssert = true
+				require.Len(t, node.DedupJoinCtx.UpdateRowChecks, 1)
+				require.True(t, exprContainsFunction(node.DedupJoinCtx.UpdateRowChecks[0], "_check_constraint_assert"))
+				require.True(t, node.DedupJoinCtx.EmitActionRows, "the changed FK still requires action rows")
+				foundDedupUpdate = true
 				break
 			}
 		}
-		require.True(t, hasDedupUpdateBelowAssert,
-			"CHECK assertion must remain above every ordered DEDUP UPDATE action")
+		require.True(t, foundDedupUpdate)
 	})
 }
 
@@ -10174,6 +10251,20 @@ func TestDdl(t *testing.T) {
 		"alter table nation add FOREIGN KEY fk_t1(n_nationkey) REFERENCES nation2(col_not_exist)",
 	}
 	runTestShouldError(mock, t, sqls)
+}
+
+func TestCreateTableMultiplePrimaryKeyError(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	for _, sql := range []string{
+		"create table t1 (a int primary key, b int primary key)",
+		"create table t2 (a int primary key, primary key (a))",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			_, err := runOneStmt(mock, t, sql)
+			require.Error(t, err)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrMultiplePriKey), "actual error: %v", err)
+		})
+	}
 }
 
 func TestShow(t *testing.T) {

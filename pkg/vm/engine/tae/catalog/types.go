@@ -16,9 +16,10 @@ package catalog
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type EntryState int8
@@ -77,33 +78,33 @@ func GetTombstoneSchema(objectSchema *Schema) *Schema {
 
 // rowid, pk
 // used in range delete
-func NewTombstoneBatchWithPKVector(pkVec, rowIDVec containers.Vector, mp *mpool.MPool) *containers.Batch {
-	bat := containers.NewBatchWithCapacity(2)
-	bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
-	bat.AddVector(objectio.TombstoneAttr_PK_Attr, pkVec)
+func NewTombstoneBatchWithPKVector(pkVec, rowIDVec *vector.Vector, mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(2)
+	bat.AddVector(rowIDVec)
+	bat.AddVector(pkVec)
 	return bat
 }
 
 // rowid, pk, commitTS
 // used in Collect Delete in Range
-func NewTombstoneBatchByPKType(pkType types.Type, mp *mpool.MPool) *containers.Batch {
-	bat := containers.NewBatchWithCapacity(3)
-	rowIDVec := containers.MakeVector(objectio.RowidType, mp)
-	pkVec := containers.MakeVector(pkType, mp)
-	commitTSVec := containers.MakeVector(objectio.TSType, mp)
-	bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
-	bat.AddVector(objectio.TombstoneAttr_PK_Attr, pkVec)
-	bat.AddVector(objectio.TombstoneAttr_CommitTs_Attr, commitTSVec)
+func NewTombstoneBatchByPKType(pkType types.Type, mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(3)
+	rowIDVec := vector.NewVec(objectio.RowidType, mp)
+	pkVec := vector.NewVec(pkType, mp)
+	commitTSVec := vector.NewVec(objectio.TSType, mp)
+	bat.AddVector(rowIDVec)
+	bat.AddVector(pkVec)
+	bat.AddVector(commitTSVec)
 	return bat
 }
 
 // rowid, pk, commitTS
 // used in Collect Delete in Range
-func NewCNTombstoneBatchByPKType(pkType types.Type, mp *mpool.MPool) *containers.Batch {
-	bat := containers.NewBatchWithCapacity(2)
-	rowIDVec := containers.MakeVector(objectio.RowidType, mp)
-	pkVec := containers.MakeVector(pkType, mp)
-	bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
-	bat.AddVector(objectio.TombstoneAttr_PK_Attr, pkVec)
+func NewCNTombstoneBatchByPKType(pkType types.Type, mp *mpool.MPool) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(2)
+	rowIDVec := vector.NewVec(objectio.RowidType, mp)
+	pkVec := vector.NewVec(pkType, mp)
+	bat.AddVector(rowIDVec)
+	bat.AddVector(pkVec)
 	return bat
 }

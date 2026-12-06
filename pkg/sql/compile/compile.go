@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -105,6 +104,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -258,7 +258,6 @@ func (c *Compile) Release() {
 	c.SetSchedulingTraceRecorder(nil)
 	if c.proc != nil {
 		c.proc.ResetQueryContext()
-		c.proc.ResetCloneTxnOperator()
 		// Compile owns the immutable binding. Process only carries it while this
 		// execution is active; leaving it behind can contaminate a later lock
 		// caller that has no compiled plan.
@@ -361,7 +360,6 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	}
 	// clean up the process for a new query.
 	proc.ResetQueryContext()
-	proc.ResetCloneTxnOperator()
 	c.proc = proc
 	c.sequenceState = captureSequenceStatementState(proc)
 	// Per-statement tier-2 retry state (see NewCompile): a pooled Compile
@@ -386,10 +384,8 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
 	// Prepare can fail or stop before visiting every reused operator. Clear
 	// their previous calls before admitting this execution generation.
-	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
-		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			analyzer.Reset()
-		}
+	forEachLocalAnalyzer(c.scopes, c.addr, func(analyzer process.Analyzer) {
+		analyzer.Reset()
 	})
 
 	if c.lockMeta != nil {
@@ -648,6 +644,7 @@ func (c *Compile) clear() {
 	c.disableDropAutoIncrement = false
 	c.skipDataBranchReclaim = false
 	c.keepAutoIncrement = 0
+	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
 	c.skipIndexTaskRegistration = false
@@ -1670,6 +1667,9 @@ func (c *Compile) isMaterializedCTEStep(qry *plan.Query, step int32) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
+		// A sink is the root of its own step: no parent node marks its
+		// operator as last, so its output rows would never be counted.
+		updateScopesLastFlag(ss)
 		return ss, nil
 	}
 
@@ -6826,7 +6826,7 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
 		return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
 	}
-	if containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
+	if hasODKUParentLookup(node) || containsStatementInvariantDiagnosticInList(c.proc, node.OnList) ||
 		c.joinNeedsLocalWindow(node, probeScopes, buildScopes) {
 		// Keep WINDOW local: it has no remote encoding. The same local
 		// stage also gives statement-invariant ON diagnostics a single owner.
@@ -7022,12 +7022,15 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
 
+	// The join and the build each consume one input stream after the shuffle,
+	// so both count their rows as the node's input; the shuffles do not.
+	firstFlag := c.anal.isFirst
 	constructShuffleJoinOPWithBuildLeft(
 		c, probeScopes, node, left, right, true, asofBuildLeft)
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
 
@@ -7093,6 +7096,7 @@ func constructShuffleJoinOPWithBuildLeft(
 			}
 			for i := range shuffleJoins {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.ShuffleIdx = int32(i)
 				if sharedPool {
 					op.ShuffleIdx = -1
@@ -7127,15 +7131,15 @@ func (c *Compile) compileDistributedShuffleJoin(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
 	//construct shuffle build
-	currentFirstFlag := c.anal.isFirst
 	for i := range shuffleJoins {
 		buildScope := shuffleJoins[i].PreScopes[0]
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(mergeOp)
 
+		// The build shuffle at the source already counted these rows.
 		buildOp := constructShuffleHashBuild(node, shuffleJoins[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(buildOp)
 	}
 	c.anal.isFirst = false
@@ -7373,6 +7377,7 @@ func (c *Compile) compileProbeSideForBroadcastJoin(node, left, right *plan.Node,
 			currentFirstFlag := c.anal.isFirst
 			for i := range rs {
 				op := constructDedupJoin(node, leftTypes, rightTypes, c.proc)
+				op.Parents = c.compileODKUParents(node.GetDedupJoinCtx().GetForeignKeyChecks())
 				op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 				rs[i].setRootOperator(op)
 			}
@@ -8665,9 +8670,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
+	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
-	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	inputSS[0].setRootOperator(groupOp)
+	c.anal.isFirst = false
 
 	return inputSS
 }
@@ -9093,7 +9100,8 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	currentFirstFlag := c.anal.isFirst
 	if (node.PreInsertUkCtx.GetInsertIgnoreMultiDedup() ||
 		node.PreInsertUkCtx.GetOdkuTargetArbitration()) &&
-		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1) {
+		(len(ss) > 1 || ss[0].NodeInfo.Mcpu > 1 ||
+			(len(node.PreInsertUkCtx.InsertForeignKeys) > 0 && !c.scopesRunOnCoordinator(ss))) {
 		// Ordered multi-key arbitration is row-global: partitioning by one key
 		// cannot observe conflicts on the other keys. Merge candidate streams before
 		// the stateful arbiter; ordinary index PRE_INSERT_UK stays parallel.
@@ -9101,6 +9109,7 @@ func (c *Compile) compilePreInsertUk(node *plan.Node, ss []*Scope) []*Scope {
 	}
 	for i := range ss {
 		preInsertUkArg := constructPreInsertUk(node)
+		preInsertUkArg.Parents = c.compileODKUParents(node.PreInsertUkCtx.InsertForeignKeys)
 		preInsertUkArg.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 		ss[i].setRootOperator(preInsertUkArg)
 	}
@@ -9353,6 +9362,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9363,9 +9374,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
@@ -10189,7 +10199,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 		attachShuffleDispatchSource(shuffleBuilds, buildScopes[i], attachRemoteSources)
 	}
-	c.anal.isFirst = false
+	// Each shuffle at a source counts its stream as the node's input. A reused
+	// probe partition has no such shuffle, so its consumer, the join, counts it.
+	c.anal.isFirst = reuse && currentFirstFlag
 	c.hasMergeOp = true
 	if !reuse {
 		for i := range shuffleProbes {
@@ -10450,7 +10462,7 @@ func checkAggOptimize(node *plan.Node) ([]any, []types.T, map[int]int) {
 	return partialResults, partialResultTypes, columnMap
 }
 
-func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int) error {
+func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, partialResults []any, partialResultTypes []types.T, columnMap map[int]int, readSpec *objectio.ColumnReadSpec) error {
 	if len(node.AggList) == 1 && node.AggList[0].Expr.(*plan.Expr_F).F.Func.ObjName == "starcount" {
 		partialResults[0] = partialResults[0].(int64) + int64(blk.MetaLocation().Rows())
 		return nil
@@ -10468,273 +10480,78 @@ func (c *Compile) evalAggOptimize(node *plan.Node, blk *objectio.BlockInfo, part
 	for i := range node.AggList {
 		agg := node.AggList[i].Expr.(*plan.Expr_F)
 		name := agg.F.Func.ObjName
+		var colMeta objectio.ColumnMeta
+		var zm objectio.ZoneMap
+		if name != "starcount" {
+			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
+			colMeta, err = objectio.ResolveColumnMeta(readSpec, blkMeta, uint16(columnMap[int(col.Col.ColPos)]))
+			if err != nil {
+				return err
+			}
+			if name != "count" {
+				zm = colMeta.ZoneMap()
+				if !zm.IsInited() && colMeta.NullCnt() == blkMeta.GetRows() {
+					continue
+				}
+				if !zm.IsInited() || name == "max" && !colMeta.HasExactZoneMapMax() {
+					return moerr.NewInternalErrorNoCtx("aggregate requires exact zone map bounds")
+				}
+			}
+		}
 		switch name {
 		case "starcount":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
 		case "count":
 			partialResults[i] = partialResults[i].(int64) + int64(blkMeta.GetRows())
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			nullCnt := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).NullCnt()
+			nullCnt := colMeta.NullCnt()
 			partialResults[i] = partialResults[i].(int64) - int64(nullCnt)
-		case "min":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMin()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) && types.DecodeFixed[bool](zm.GetMinBuf())
-					case types.T_bit:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_int8:
-						min := types.DecodeFixed[int8](zm.GetMinBuf())
-						if min < partialResults[i].(int8) {
-							partialResults[i] = min
-						}
-					case types.T_int16:
-						min := types.DecodeFixed[int16](zm.GetMinBuf())
-						if min < partialResults[i].(int16) {
-							partialResults[i] = min
-						}
-					case types.T_int32:
-						min := types.DecodeFixed[int32](zm.GetMinBuf())
-						if min < partialResults[i].(int32) {
-							partialResults[i] = min
-						}
-					case types.T_int64:
-						min := types.DecodeFixed[int64](zm.GetMinBuf())
-						if min < partialResults[i].(int64) {
-							partialResults[i] = min
-						}
-					case types.T_uint8:
-						min := types.DecodeFixed[uint8](zm.GetMinBuf())
-						if min < partialResults[i].(uint8) {
-							partialResults[i] = min
-						}
-					case types.T_uint16:
-						min := types.DecodeFixed[uint16](zm.GetMinBuf())
-						if min < partialResults[i].(uint16) {
-							partialResults[i] = min
-						}
-					case types.T_uint32:
-						min := types.DecodeFixed[uint32](zm.GetMinBuf())
-						if min < partialResults[i].(uint32) {
-							partialResults[i] = min
-						}
-					case types.T_uint64:
-						min := types.DecodeFixed[uint64](zm.GetMinBuf())
-						if min < partialResults[i].(uint64) {
-							partialResults[i] = min
-						}
-					case types.T_float32:
-						min := types.DecodeFixed[float32](zm.GetMinBuf())
-						if min < partialResults[i].(float32) {
-							partialResults[i] = min
-						}
-					case types.T_float64:
-						min := types.DecodeFixed[float64](zm.GetMinBuf())
-						if min < partialResults[i].(float64) {
-							partialResults[i] = min
-						}
-					case types.T_date:
-						min := types.DecodeFixed[types.Date](zm.GetMinBuf())
-						if min < partialResults[i].(types.Date) {
-							partialResults[i] = min
-						}
-					case types.T_time:
-						min := types.DecodeFixed[types.Time](zm.GetMinBuf())
-						if min < partialResults[i].(types.Time) {
-							partialResults[i] = min
-						}
-					case types.T_datetime:
-						min := types.DecodeFixed[types.Datetime](zm.GetMinBuf())
-						if min < partialResults[i].(types.Datetime) {
-							partialResults[i] = min
-						}
-					case types.T_timestamp:
-						min := types.DecodeFixed[types.Timestamp](zm.GetMinBuf())
-						if min < partialResults[i].(types.Timestamp) {
-							partialResults[i] = min
-						}
-					case types.T_enum:
-						min := types.DecodeFixed[types.Enum](zm.GetMinBuf())
-						if min < partialResults[i].(types.Enum) {
-							partialResults[i] = min
-						}
-					case types.T_decimal64:
-						min := types.DecodeFixed[types.Decimal64](zm.GetMinBuf())
-						if min < partialResults[i].(types.Decimal64) {
-							partialResults[i] = min
-						}
-					case types.T_decimal128:
-						min := types.DecodeFixed[types.Decimal128](zm.GetMinBuf())
-						if min.Compare(partialResults[i].(types.Decimal128)) < 0 {
-							partialResults[i] = min
-						}
-					case types.T_uuid:
-						min := types.DecodeFixed[types.Uuid](zm.GetMinBuf())
-						if min.Lt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = min
-						}
-					case types.T_TS:
-						min := types.DecodeFixed[types.TS](zm.GetMinBuf())
-						ts := partialResults[i].(types.TS)
-						if min.LT(&ts) {
-							partialResults[i] = min
-						}
-					case types.T_Rowid:
-						min := types.DecodeFixed[types.Rowid](zm.GetMinBuf())
-						v := partialResults[i].(types.Rowid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					case types.T_Blockid:
-						min := types.DecodeFixed[types.Blockid](zm.GetMinBuf())
-						v := partialResults[i].(types.Blockid)
-						if min.LT(&v) {
-							partialResults[i] = min
-						}
-					}
-				}
-			}
-		case "max":
-			col := agg.F.Args[0].Expr.(*plan.Expr_Col)
-			zm := blkMeta.ColumnMeta(uint16(columnMap[int(col.Col.ColPos)])).ZoneMap()
-			if zm.GetType().FixedLength() < 0 {
-				return &moerr.Error{}
-			} else {
-				if partialResults[i] == nil {
-					partialResults[i] = zm.GetMax()
-					partialResultTypes[i] = zm.GetType()
-				} else {
-					switch zm.GetType() {
-					case types.T_bool:
-						partialResults[i] = partialResults[i].(bool) || types.DecodeFixed[bool](zm.GetMaxBuf())
-					case types.T_bit:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_int8:
-						max := types.DecodeFixed[int8](zm.GetMaxBuf())
-						if max > partialResults[i].(int8) {
-							partialResults[i] = max
-						}
-					case types.T_int16:
-						max := types.DecodeFixed[int16](zm.GetMaxBuf())
-						if max > partialResults[i].(int16) {
-							partialResults[i] = max
-						}
-					case types.T_int32:
-						max := types.DecodeFixed[int32](zm.GetMaxBuf())
-						if max > partialResults[i].(int32) {
-							partialResults[i] = max
-						}
-					case types.T_int64:
-						max := types.DecodeFixed[int64](zm.GetMaxBuf())
-						if max > partialResults[i].(int64) {
-							partialResults[i] = max
-						}
-					case types.T_uint8:
-						max := types.DecodeFixed[uint8](zm.GetMaxBuf())
-						if max > partialResults[i].(uint8) {
-							partialResults[i] = max
-						}
-					case types.T_uint16:
-						max := types.DecodeFixed[uint16](zm.GetMaxBuf())
-						if max > partialResults[i].(uint16) {
-							partialResults[i] = max
-						}
-					case types.T_uint32:
-						max := types.DecodeFixed[uint32](zm.GetMaxBuf())
-						if max > partialResults[i].(uint32) {
-							partialResults[i] = max
-						}
-					case types.T_uint64:
-						max := types.DecodeFixed[uint64](zm.GetMaxBuf())
-						if max > partialResults[i].(uint64) {
-							partialResults[i] = max
-						}
-					case types.T_float32:
-						max := types.DecodeFixed[float32](zm.GetMaxBuf())
-						if max > partialResults[i].(float32) {
-							partialResults[i] = max
-						}
-					case types.T_float64:
-						max := types.DecodeFixed[float64](zm.GetMaxBuf())
-						if max > partialResults[i].(float64) {
-							partialResults[i] = max
-						}
-					case types.T_date:
-						max := types.DecodeFixed[types.Date](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Date) {
-							partialResults[i] = max
-						}
-					case types.T_time:
-						max := types.DecodeFixed[types.Time](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Time) {
-							partialResults[i] = max
-						}
-					case types.T_datetime:
-						max := types.DecodeFixed[types.Datetime](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Datetime) {
-							partialResults[i] = max
-						}
-					case types.T_timestamp:
-						max := types.DecodeFixed[types.Timestamp](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Timestamp) {
-							partialResults[i] = max
-						}
-					case types.T_enum:
-						max := types.DecodeFixed[types.Enum](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Enum) {
-							partialResults[i] = max
-						}
-					case types.T_decimal64:
-						max := types.DecodeFixed[types.Decimal64](zm.GetMaxBuf())
-						if max > partialResults[i].(types.Decimal64) {
-							partialResults[i] = max
-						}
-					case types.T_decimal128:
-						max := types.DecodeFixed[types.Decimal128](zm.GetMaxBuf())
-						if max.Compare(partialResults[i].(types.Decimal128)) > 0 {
-							partialResults[i] = max
-						}
-					case types.T_uuid:
-						max := types.DecodeFixed[types.Uuid](zm.GetMaxBuf())
-						if max.Gt(partialResults[i].(types.Uuid)) {
-							partialResults[i] = max
-						}
-					case types.T_TS:
-						max := types.DecodeFixed[types.TS](zm.GetMaxBuf())
-						ts := partialResults[i].(types.TS)
-						if max.GT(&ts) {
-							partialResults[i] = max
-						}
-					case types.T_Rowid:
-						max := types.DecodeFixed[types.Rowid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Rowid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					case types.T_Blockid:
-						max := types.DecodeFixed[types.Blockid](zm.GetMaxBuf())
-						v := partialResults[i].(types.Blockid)
-						if max.GT(&v) {
-							partialResults[i] = max
-						}
-					}
-				}
+		case "min", "max":
+			if err := mergeZoneMapPartial(name == "min", zm, blkMeta.GetRows(), colMeta.NullCnt(), &partialResults[i], &partialResultTypes[i]); err != nil {
+				return err
 			}
 		}
+	}
+	return nil
+}
+
+// mergeZoneMapPartial folds one block's zone map into a metadata-only MIN or
+// MAX partial result, through the shared per-type comparison, so every
+// fixed-size type the zone map records is handled with no case here. A block
+// with no bound contributes nothing when all its rows are NULL; otherwise
+// (values but no zone map, as for decimal256) its values are unknown and the
+// metadata path is declined, so the caller reads the column.
+func mergeZoneMapPartial(isMin bool, zm objectio.ZoneMap, rows, nullCnt uint32, partial *any, partialType *types.T) error {
+	t := zm.GetType()
+	if t.FixedLength() < 0 {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: unsupported zone map type %s", t.String())
+	}
+	var bound any
+	if zm.IsInited() {
+		if isMin {
+			bound = zm.GetMin()
+		} else {
+			bound = zm.GetMax()
+		}
+	}
+	if bound == nil {
+		if nullCnt >= rows {
+			return nil
+		}
+		return moerr.NewInternalErrorNoCtx("aggregate metadata optimization: zone map has no bound")
+	}
+	if *partial == nil {
+		*partial, *partialType = bound, t
+		return nil
+	}
+	if *partialType != t {
+		return moerr.NewInternalErrorNoCtxf("aggregate metadata optimization: zone map type %s, partial result type %s", t.String(), partialType.String())
+	}
+	want := 1
+	if isMin {
+		want = -1
+	}
+	if types.CompareValue(bound, *partial) == want {
+		*partial = bound
 	}
 	return nil
 }

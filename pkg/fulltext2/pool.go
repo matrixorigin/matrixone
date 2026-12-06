@@ -64,20 +64,13 @@ func releaseWandIters(iters []*wandIter) {
 	}
 }
 
-// phraseBuf is a phraseCursor's decoded-block buffers: docIDs + per-doc positions.
+// phraseBuf holds one block of doc IDs and one document's position list.
 type phraseBuf struct {
-	docs []int64
-	pos  [][]int32
+	docs [BlockSize]int64
+	pos  []int32
 }
 
-var phraseBufPool = sync.Pool{
-	New: func() any {
-		return &phraseBuf{
-			docs: make([]int64, BlockSize),
-			pos:  make([][]int32, BlockSize),
-		}
-	},
-}
+var phraseBufPool = sync.Pool{New: func() any { return &phraseBuf{} }}
 
 func getPhraseBuf() *phraseBuf { return phraseBufPool.Get().(*phraseBuf) }
 
@@ -91,8 +84,6 @@ func releasePhraseCursors(cursors []*phraseCursor) {
 		}
 		phraseBufPool.Put(c.buf)
 		c.buf = nil
-		c.bDocs = nil
-		c.bPos = nil
 	}
 }
 

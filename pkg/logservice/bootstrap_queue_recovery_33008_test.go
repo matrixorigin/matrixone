@@ -42,6 +42,9 @@ func TestDynamicBootstrapRecoversLostRepliesWithTwoRaftVoters(t *testing.T) {
 	seeds := make([]string, 0, len(configs))
 	for i := range configs {
 		configs[i] = getServiceTestConfig()
+		// Disk-backed Raft needs room for race-runner scheduling delays
+		// when both surviving voters are required for quorum.
+		configs[i].RTTMillisecond = 100
 		configs[i].DataDir = t.TempDir()
 		configs[i].SnapshotExportDir = filepath.Join(configs[i].DataDir, "export")
 		configs[i].FS = vfs.Default
@@ -201,7 +204,7 @@ func TestLateBootstrapCannotRecreateGenesisInNewerRaftConfiguration(t *testing.T
 	const shard = 77
 	require.NoError(t, a.store.startReplica(shard, 1, map[uint64]string{1: a.ID()}, false))
 	var membership *dragonboat.Membership
-	waitForRecovery(t, ctx, "initial Raft membership", 6*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "initial Raft membership", 6*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		var err error
 		membership, err = a.store.nh.SyncGetShardMembership(attempt, shard)
 		return err == nil

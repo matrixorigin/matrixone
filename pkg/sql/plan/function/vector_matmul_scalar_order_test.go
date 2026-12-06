@@ -15,7 +15,6 @@
 package function
 
 import (
-	"encoding/json"
 	"math/rand"
 	"sort"
 	"strconv"
@@ -25,6 +24,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,7 +82,7 @@ func TestVectorMatmulCPUMatchesScalarOrder(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(typ, mp)
 			t.Cleanup(result.Free)
 			require.NoError(t, result.PreExtendAndReset(len(vs)))
-			require.NoError(t, NewCast([]*vector.Vector{from, target}, result, proc, len(vs), nil))
+			require.NoError(t, NewCast([]*vector.Vector{from, target}, result, proc, len(vs)))
 			return result.GetResultVector()
 		}
 		for _, mc := range []struct{ metric, fn string }{

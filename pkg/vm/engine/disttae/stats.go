@@ -2221,52 +2221,7 @@ func getMinMaxValueByFloat64(typ types.Type, buf []byte) float64 {
 }
 
 func tryGetMinMaxValueByFloat64(typ types.Type, buf []byte) (float64, bool) {
-	switch typ.Oid {
-	case types.T_bit:
-		return float64(types.DecodeUint64(buf)), true
-	case types.T_int8:
-		return float64(types.DecodeInt8(buf)), true
-	case types.T_int16:
-		return float64(types.DecodeInt16(buf)), true
-	case types.T_int32:
-		return float64(types.DecodeInt32(buf)), true
-	case types.T_int64:
-		return float64(types.DecodeInt64(buf)), true
-	case types.T_uint8:
-		return float64(types.DecodeUint8(buf)), true
-	case types.T_uint16:
-		return float64(types.DecodeUint16(buf)), true
-	case types.T_uint32:
-		return float64(types.DecodeUint32(buf)), true
-	case types.T_uint64:
-		return float64(types.DecodeUint64(buf)), true
-	case types.T_float32:
-		return float64(types.DecodeFloat32(buf)), true
-	case types.T_float64:
-		return types.DecodeFloat64(buf), true
-	case types.T_date:
-		return float64(types.DecodeDate(buf)), true
-	case types.T_time:
-		return float64(types.DecodeTime(buf)), true
-	case types.T_timestamp:
-		return float64(types.DecodeTimestamp(buf)), true
-	case types.T_datetime:
-		return float64(types.DecodeDatetime(buf)), true
-	case types.T_year:
-		return float64(types.DecodeMoYear(buf)), true
-	case types.T_char, types.T_varchar, types.T_text, types.T_datalink:
-		return float64(plan2.ByteSliceToUint64(buf)), true
-	case types.T_decimal64:
-		// Fix: Use Decimal64ToFloat64 to handle negative values correctly
-		dec := types.DecodeDecimal64(buf)
-		return types.Decimal64ToFloat64(dec, typ.Scale), true
-	case types.T_decimal128:
-		// Fix: Use Decimal128ToFloat64 to handle negative values correctly
-		dec := types.DecodeDecimal128(buf)
-		return types.Decimal128ToFloat64(dec, typ.Scale), true
-	default:
-		return 0, false
-	}
+	return types.RawToFloat64(typ, buf)
 }
 
 // shouldSampleObject determines if an object should be sampled.
@@ -2322,6 +2277,7 @@ func collectTableStats(
 		v2.TxnStatementUpdateInfoFromZonemapHistogram.Observe(time.Since(start).Seconds())
 	}()
 	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
+	readSpec := objectio.NewColumnReadSpecFromTableDef(req.tableDef)
 	fs, fsErr := fileservice.Get[fileservice.FileService](req.fs, defines.SharedFileServiceName)
 	if fsErr != nil {
 		return 0, fsErr
@@ -2403,7 +2359,10 @@ func collectTableStats(
 			info.MaxObjectRowCount = objectRowCount
 			info.MinObjectRowCount = objectRowCount
 			for idx, col := range req.tableDef.Cols[:lenCols] {
-				columnMeta := meta.MustGetColumn(uint16(col.Seqnum))
+				columnMeta, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(col.Seqnum))
+				if err != nil {
+					return err
+				}
 				info.NullCnts[idx] = int64(columnMeta.NullCnt())
 				info.ColumnZMs[idx] = columnMeta.ZoneMap().Clone()
 				info.DataTypes[idx] = plan2.ExprType2Type(&col.Typ)
@@ -2444,7 +2403,10 @@ func collectTableStats(
 			}
 
 			for idx, col := range req.tableDef.Cols[:lenCols] {
-				columnMeta := meta.MustGetColumn(uint16(col.Seqnum))
+				columnMeta, err := objectio.ResolveColumnMeta(readSpec, meta, uint16(col.Seqnum))
+				if err != nil {
+					return err
+				}
 				info.NullCnts[idx] += int64(columnMeta.NullCnt())
 				// CRITICAL FIX: Always accumulate ColumnSize, even if ZoneMap is not initialized
 				// ZoneMap initialization status should not affect size calculation

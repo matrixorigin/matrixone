@@ -15,10 +15,11 @@
 package resource
 
 import (
-	"encoding/json"
 	"math"
 	"reflect"
 	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func TestExclusiveActive(t *testing.T) {

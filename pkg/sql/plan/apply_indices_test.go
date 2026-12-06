@@ -27,6 +27,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -34,7 +36,9 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+
 	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
@@ -123,6 +127,61 @@ func TestCheckIndexFilterRejectsSignedZeroFloatColumns(t *testing.T) {
 	filterType, col := checkIndexFilter(intFilter.GetF())
 	require.Equal(t, EqualIndexCondition, filterType)
 	require.NotNil(t, col)
+}
+
+func TestUniqueIndexOrOfNarrowIntegerRanges(t *testing.T) {
+	mock := NewMockOptimizer(true, newPlanTestProcess(t))
+	table := mock.ctxt.tables["single_idx_t"]
+	index := table.Indexes[0]
+	index.Unique = true
+	index.IndexName = "uk_val"
+
+	bounds := [...]int{15_000_000, 25_000_000, 35_000_000, 45_000_000, 55_000_000,
+		65_000_000, 75_000_000, 85_000_000, 95_000_000, 5_000_000}
+	arms := make([]string, 0, len(bounds))
+	for _, upper := range bounds {
+		arms = append(arms, fmt.Sprintf("(val < %d and val > %d)", upper, upper-10))
+	}
+	sql := "select id, val from single_idx_t force index(uk_val) where " + strings.Join(arms, " or ")
+	queryPlan, err := runOneStmt(mock, t, sql)
+	require.NoError(t, err)
+	indexScan := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, indexScan, "the ten narrow ranges must drive the unique index")
+	require.Equal(t, "uk_val", indexScan.IndexScanInfo.IndexName)
+	require.Len(t, indexScan.FilterList, 1)
+	require.Equal(t, "or", indexScan.FilterList[0].GetF().Func.ObjName)
+	var countRanges func(*planpb.Expr) int
+	countRanges = func(expr *planpb.Expr) int {
+		fn := expr.GetF()
+		require.NotNil(t, fn)
+		if fn.Func.ObjName == "in_range" {
+			return 1
+		}
+		require.Equal(t, "or", fn.Func.ObjName)
+		count := 0
+		for _, arm := range fn.Args {
+			count += countRanges(arm)
+		}
+		return count
+	}
+	require.Equal(t, 10, countRanges(indexScan.FilterList[0]))
+	var originalResidual bool
+	for _, node := range queryPlan.GetQuery().Nodes {
+		if node.NodeType != planpb.Node_TABLE_SCAN || node.IndexScanInfo.IsIndexScan || node.TableDef == nil || node.TableDef.Name != "single_idx_t" {
+			continue
+		}
+		require.Len(t, node.FilterList, 1, "index candidates must not become executable base filters")
+		fn := node.FilterList[0].GetF()
+		originalResidual = fn != nil && fn.Func.ObjName == "or" && len(fn.Args) > 0 &&
+			fn.Args[0].GetF() != nil && fn.Args[0].GetF().Func.ObjName == "and"
+	}
+	require.True(t, originalResidual, "the original SQL comparisons must remain exact residuals")
+
+	mixedPlan, err := runOneStmt(mock, t,
+		"select id from single_idx_t where (val > 9 and val < 20) or (id > 20 and id < 30)")
+	require.NoError(t, err)
+	require.Empty(t, findFirstIndexScanName(mixedPlan),
+		"an OR arm on a different column cannot be served by the val index")
 }
 
 func TestIndexHintNonExecutingConsumers(t *testing.T) {
@@ -1210,9 +1269,12 @@ func TestIndexHintOrderScopeFindsScanBelowJoin(t *testing.T) {
 	mock := NewMockOptimizer(true, newPlanTestProcess(t))
 	addIndexHintChoiceTableForTest(mock)
 
-	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a")
+	queryPlan, err := runOneStmt(mock, t, "select t1.a from index_hint_t t1 force index for order by(idx_a) join index_hint_t t2 on t1.id = t2.id order by t1.a limit 3")
 	require.NoError(t, err)
-	require.Equal(t, "idx_a", findFirstIndexScanName(queryPlan))
+	index := findFirstIndexScanNode(queryPlan)
+	require.NotNil(t, index)
+	require.Equal(t, "idx_a", index.IndexScanInfo.IndexName)
+	require.Nil(t, index.IndexReaderParam, "qualifying join partners may occur beyond the first three index rows")
 }
 
 func TestIndexHintPrimaryOrderAndGroupScopes(t *testing.T) {
@@ -1540,7 +1602,7 @@ func TestHintedIndexAccessReturnsMetadataErrors(t *testing.T) {
 				ObjRef: &planpb.ObjectRef{ObjName: "t"}, BindingTags: []int32{tag},
 			}
 			idxColMap := make(map[[2]int32]*planpb.Expr)
-			_, _, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
+			_, _, err := builder.tryHintedIndexAccess(idxDef, scanNode, map[[2]int32]int{{tag, 1}: 1}, idxColMap)
 			require.Error(t, err)
 			require.Empty(t, builder.qry.Nodes)
 			require.Empty(t, idxColMap)
@@ -2594,7 +2656,7 @@ func TestIndexJoinGeneratedSerializedRuntimeFilterExecutesEndToEnd(t *testing.T)
 	fullBatch := batch.NewWithSize(1)
 	fullBatch.Vecs[0] = fullKeys
 	fullBatch.SetRowCount(fullKeys.Length())
-	inExpr := MakeInExpr(
+	inExpr := sqlutil.MakeInExpr(
 		proc.Ctx,
 		GetColExpr(
 			planpb.Type{Id: int32(types.T_varchar)}, 0, 0),
@@ -3162,7 +3224,7 @@ func TestForceIndexPrepassStopsAtQueryBlockBoundary(t *testing.T) {
 		OrderBy: []*planpb.OrderBySpec{{Expr: GetColExpr(typ, projectTag, 0)}},
 	}, outerCtx)
 
-	newID, err := builder.applyForceIndexHints(sortID, nil, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
+	newID, err := builder.applyScanOrderingAndHints(sortID, map[[2]int32]int{}, map[[2]int32]*planpb.Expr{})
 	require.NoError(t, err)
 	require.Equal(t, sortID, newID)
 	require.Equal(t, aggID, builder.qry.Nodes[projectID].Children[0])
@@ -3894,7 +3956,7 @@ func TestRegularIndexSelectorEncodedCostControls(t *testing.T) {
 		{
 			name:  "selective encoded projection wins",
 			parts: wideParts, leadingSel: 0.001, outcnt: 800, cost: 800_000,
-			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true, wantBackfill: true,
+			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true,
 		},
 		{
 			name:  "broad encoded projection loses",
@@ -3914,7 +3976,7 @@ func TestRegularIndexSelectorEncodedCostControls(t *testing.T) {
 		{
 			name:  "one extraction consumer stays below crossover",
 			parts: wideParts, leadingSel: 0.05, outcnt: 40_000, cost: 800_000,
-			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true, wantBackfill: true,
+			colRefs: map[int32]int{1: 1, 2: 1}, wantIndex: true,
 		},
 		{
 			name:  "repeated extraction consumers cross",
@@ -4876,21 +4938,56 @@ func TestEncodedIndexCostChoosesNarrowCoveringSiblingIndependentOfDDLOrder(t *te
 }
 
 func TestEncodedIndexCostChoosesAcrossCoveringAndBackfill(t *testing.T) {
-	ctx := newEncodedExistsPlanTestContext(t, 50)
-	ctx.tables["cost_activity"].Indexes = nil
-	addCostActivityRegularIndex(t, ctx, "idx_state_wide_covering", []string{
-		"state", "tenant_id", "created_at", "activity_id", "amount",
-		catalog.CreateAlias(catalog.CPrimaryKeyColName),
-	}, false)
-	addCostActivityRegularIndex(t, ctx, "idx_state_narrow_backfill", []string{
-		"state", catalog.CreateAlias(catalog.CPrimaryKeyColName),
-	}, false)
+	const covering = "idx_state_covering"
+	const backfill = "idx_state_backfill"
+	for _, test := range []struct {
+		name          string
+		backfillFirst bool
+		wideKey       bool
+		wantIndex     string
+	}{
+		{name: "covering first", wantIndex: covering},
+		{name: "backfill first", backfillFirst: true, wantIndex: covering},
+		{name: "wide encoded key favors backfill", wideKey: true, wantIndex: backfill},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := newEncodedExistsPlanTestContext(t, 50)
+			// Hold reader count fixed while comparing candidate costs.
+			base := *ctx.MockCompilerContext
+			ctx.ResolveVariableFunc = func(name string, system, global bool) (any, error) {
+				if name == "max_dop" {
+					return int64(1), nil
+				}
+				return base.ResolveVariable(name, system, global)
+			}
+			activity := ctx.tables["cost_activity"]
+			activity.Indexes = nil
+			parts := []string{"state", "tenant_id", "created_at", "activity_id"}
+			if test.wideKey {
+				const name = "details"
+				colPos := len(activity.Cols)
+				activity.Cols = append(activity.Cols, &planpb.ColDef{
+					ColId: uint64(colPos), Name: name, OriginName: name,
+					Typ:     planpb.Type{Id: int32(types.T_varchar), Width: 512, NotNullable: true},
+					Default: &planpb.Default{},
+				})
+				activity.Name2ColIndex[name] = int32(colPos)
+				stats := ctx.statsByID[activity.TblId]
+				stats.SizeMap[name] = uint64(stats.TableCnt) * 256
+				parts = append(parts, name)
+			}
+			pk := catalog.CreateAlias(catalog.CPrimaryKeyColName)
+			addCostActivityRegularIndex(t, ctx, covering, append(parts, "amount", pk), false)
+			addCostActivityRegularIndex(t, ctx, backfill, []string{"state", pk}, test.backfillFirst)
 
-	queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
-		"select amount from cost_activity where state = 'READY'")
-	require.NoError(t, err)
-	require.Equal(t, "idx_state_narrow_backfill", findFirstIndexScanName(queryPlan))
-	require.True(t, planHasIndexJoin(queryPlan))
+			queryPlan, err := runOneStmt(&encodedIndexPlanTestOptimizer{ctx: ctx}, t,
+				"select amount from cost_activity where state = 'READY'")
+			require.NoError(t, err)
+			require.Equal(t, int64(1), queryPlan.GetQuery().MaxDop)
+			require.Equal(t, test.wantIndex, findFirstIndexScanName(queryPlan))
+			require.Equal(t, test.wantIndex == backfill, planHasIndexJoin(queryPlan))
+		})
+	}
 }
 
 func TestEncodedIndexCostChoosesAcrossPointAndRange(t *testing.T) {

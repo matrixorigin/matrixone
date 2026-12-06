@@ -30,11 +30,11 @@ import "C"
 import (
 	"context"
 	"math"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -88,7 +88,7 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 			}
 			return nil, moerr.NewInternalErrorNoCtx("cbitmap: allocation failed")
 		}
-		filter := &CbitmapFilter{ptr: ptr, refcnt: 1, memoryRelease: release}
+		filter := newCbitmapFilter(ptr, release)
 		err = keys.Visit(ctx, func(v *vector.Vector) error {
 			data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
 			status := C.mo_cbitmap_add_fixed(ptr, data, length, width, rows, nulls, nullLen)
@@ -120,7 +120,7 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 			}
 			return nil, moerr.NewInternalErrorNoCtx("croaring: allocation failed")
 		}
-		filter := &CRoaringFilter{ptr: ptr, refcnt: 1, memoryRelease: release}
+		filter := newCRoaringFilter(ptr, release)
 		err = keys.Visit(ctx, func(v *vector.Vector) error {
 			data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
 			if !bool(C.mo_croaring_add_fixed(ptr, data, length, width, rows, nulls, nullLen)) {
@@ -146,7 +146,7 @@ func NewForCKeys(ctx context.Context, keys *keycodec.KeyPayload, admission Memor
 		}
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: allocation failed")
 	}
-	filter := &CSorted64Filter{ptr: ptr, refcnt: 1, memoryRelease: release}
+	filter := newCSorted64Filter(ptr, release)
 	err = keys.Visit(ctx, func(v *vector.Vector) error {
 		data, length, width, rows, nulls, nullLen := vecFixedArgs(v)
 		if !bool(C.mo_sorted64_add_fixed(ptr, C.size_t(keys.Rows()), data, length, width, rows, nulls, nullLen)) {
@@ -206,7 +206,7 @@ func NewForC(v *vector.Vector, admission MemoryAdmission) (MembershipFilter, err
 			}
 			return nil, moerr.NewInternalErrorNoCtxf("cbitmap: build failed with status %d", int(status))
 		}
-		return &CbitmapFilter{ptr: f, refcnt: 1, memoryRelease: release}, nil
+		return newCbitmapFilter(f, release), nil
 	}
 
 	roaringBytes, roaringOK := croaringBuildUpperBound(rng)
@@ -230,7 +230,7 @@ func NewForC(v *vector.Vector, admission MemoryAdmission) (MembershipFilter, err
 			return nil, moerr.NewInternalErrorNoCtx("croaring: build failed")
 		}
 		C.mo_croaring_run_optimize(r)
-		return &CRoaringFilter{ptr: r, refcnt: 1, memoryRelease: release}, nil
+		return newCRoaringFilter(r, release), nil
 	}
 	release, err := acquireMemory(admission, sortedBytes)
 	if err != nil {
@@ -243,7 +243,7 @@ func NewForC(v *vector.Vector, admission MemoryAdmission) (MembershipFilter, err
 		}
 		return nil, moerr.NewInternalErrorNoCtx("sorted64: build failed")
 	}
-	return &CSorted64Filter{ptr: p, refcnt: 1, memoryRelease: release}, nil
+	return newCSorted64Filter(p, release), nil
 }
 
 // croaringBuildUpperBound bounds the C memory of a roaring64 over rng: containers
@@ -275,8 +275,14 @@ var _ CFilter = (*CSorted64Filter)(nil)
 // like CbitmapFilter; the payload and its admission are released by the last Free.
 type CSorted64Filter struct {
 	ptr           *C.uint64_t
-	refcnt        int32
+	refcnt        refs.Count
 	memoryRelease func()
+}
+
+func newCSorted64Filter(ptr *C.uint64_t, release func()) *CSorted64Filter {
+	f := &CSorted64Filter{ptr: ptr, memoryRelease: release}
+	f.refcnt.Store(1)
+	return f
 }
 
 // Test reports whether the raw fixed bytes of a single key are present.
@@ -310,14 +316,14 @@ func (f *CSorted64Filter) Valid() bool { return f != nil && f.ptr != nil }
 
 // Share implements MembershipFilter (refcounted; returns the same C payload).
 func (f *CSorted64Filter) Share() MembershipFilter {
-	atomic.AddInt32(&f.refcnt, 1)
+	f.refcnt.Add(1)
 	return f
 }
 
 // Free drops one reference; the C payload is released when the last is freed.
 func (f *CSorted64Filter) Free() {
 	if f != nil && f.ptr != nil {
-		if atomic.AddInt32(&f.refcnt, -1) == 0 {
+		if f.refcnt.TryRelease() {
 			C.mo_sorted64_free(f.ptr)
 			f.ptr = nil
 			if f.memoryRelease != nil {

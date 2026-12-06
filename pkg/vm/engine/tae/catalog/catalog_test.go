@@ -24,11 +24,11 @@ import (
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/stretchr/testify/assert"
@@ -56,7 +56,7 @@ func TestCreateDB1(t *testing.T) {
 
 	assert.Equal(t, 2, len(catalog.entries))
 	cnt := 0
-	catalog.link.Loop(func(n *common.GenericDLNode[*DBEntry]) bool {
+	catalog.link.Loop(func(n *linkedlist.GenericDLNode[*DBEntry]) bool {
 		t.Log(n.GetPayload().ID)
 		cnt++
 		return true
@@ -95,7 +95,7 @@ func TestCreateDB1(t *testing.T) {
 	assert.Nil(t, err)
 
 	cnt = 0
-	catalog.link.Loop(func(n *common.GenericDLNode[*DBEntry]) bool {
+	catalog.link.Loop(func(n *linkedlist.GenericDLNode[*DBEntry]) bool {
 		// t.Log(n.payload.(*DBEntry).String())
 		cnt++
 		return true
@@ -485,6 +485,25 @@ func TestAlterSchema(t *testing.T) {
 	require.Equal(t, "CHECK (`renamed_0` > 0)", schema.Extra.Checks[0].OriginSql)
 }
 
+func TestRenameTableAppliesCheckMetadataFromWire(t *testing.T) {
+	schema := MockSchema(2, 0)
+	schema.Extra.Checks = []*planpb.CheckDef{{Name: "__mo_chk_1"}}
+	req := api.NewRenameTableReq(0, 0, schema.Name, "renamed")
+	req.GetRenameTable().Checks = []*planpb.CheckDef{{Name: "__mo_chk_1", GeneratedNameOrdinal: 1}}
+	data, err := req.Marshal()
+	require.NoError(t, err)
+	var decoded api.AlterTableReq
+	require.NoError(t, decoded.Unmarshal(data))
+	require.NoError(t, schema.ApplyAlterTable(&decoded))
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+	decoded.GetRenameTable().Checks[0].GeneratedNameOrdinal = 0
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+
+	// Requests written by earlier versions omit CHECKs.
+	require.NoError(t, schema.ApplyAlterTable(api.NewRenameTableReq(0, 0, "renamed", "again")))
+	require.Equal(t, uint32(1), schema.Extra.Checks[0].GeneratedNameOrdinal)
+}
+
 func randomTxnID(t *testing.T) []byte {
 	bytes := make([]byte, 8)
 	_, err := rand.Read(bytes)
@@ -559,6 +578,17 @@ func TestSessionTemporarySchemaVisibility(t *testing.T) {
 				require.Error(t, err)
 				require.Nil(t, entry.GetVisibleSchema(old, false))
 			}
+			walCtx := txnbase.NewEmptyTxnCtx()
+			walCtx.StartTS, walCtx.PrepareTS = oldTS, oldTS
+			replayed := txnbase.NewPersistedTxn(mgr, walCtx, nil, 0, nil, nil, nil, nil)
+			replayed.BindAccessInfo(1, 0, 0)
+			require.Nil(t, entry.GetVisibleSchema(replayed, false), "the temporary generation did not exist at prepare")
+			walCtx.PrepareTS = mgr.Now()
+			if tc.visible {
+				require.Same(t, schema, entry.GetVisibleSchema(replayed, false))
+			} else {
+				require.Nil(t, entry.GetVisibleSchema(replayed, false))
+			}
 			require.Equal(t, oldTS, old.GetStartTS())
 			drop, err := mgr.StartTxn(nil)
 			require.NoError(t, err)
@@ -570,6 +600,7 @@ func TestSessionTemporarySchemaVisibility(t *testing.T) {
 			_, err = entryDB.TxnGetTableEntryByID(relation.(*mockTableHandle).entry.ID, old)
 			require.Error(t, err)
 			require.Nil(t, entry.GetVisibleSchema(old, false))
+			require.Nil(t, entry.GetVisibleSchema(replayed, false))
 		})
 	}
 }

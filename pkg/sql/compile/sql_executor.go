@@ -61,7 +61,7 @@ type sqlExecutor struct {
 	ls          lockservice.LockService
 	qc          qclient.QueryClient
 	hakeeper    logservice.CNHAKeeperClient
-	us          udf.Service
+	us          udf.Runtime
 	taskservice taskservice.TaskService
 }
 
@@ -121,7 +121,7 @@ func NewSQLExecutor(
 	fs fileservice.FileService,
 	qc qclient.QueryClient,
 	hakeeper logservice.CNHAKeeperClient,
-	us udf.Service,
+	us udf.Runtime,
 	taskService taskservice.TaskService,
 ) executor.SQLExecutor {
 	v, ok := runtime.ServiceRuntime(qc.ServiceID()).GetGlobalVariables(runtime.LockService)
@@ -729,6 +729,7 @@ func (exec *txnExecutor) exec(
 	c.disableDropAutoIncrement = statementOption.DisableDropIncrStatement()
 	c.skipDataBranchReclaim = statementOption.SkipDataBranchReclaim()
 	c.keepAutoIncrement = statementOption.KeepAutoIncrement()
+	c.replacementTable = statementOption.ReplacementTable()
 	c.ignorePublish = statementOption.IgnorePublish()
 	c.ignoreCheckExperimental = statementOption.IgnoreCheckExperimental()
 	c.skipIndexTaskRegistration = statementOption.SkipIndexTaskRegistration()

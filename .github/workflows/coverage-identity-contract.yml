@@ -94,7 +94,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
         with:
           repository: matrixorigin/CI
-          ref: f64bda11be08c41efc47705acaa41dfe2795d5f5
+          ref: 33a6a3d62e18d65f7b1f881e828ed873733bb13f
           path: .coverage-companion
           persist-credentials: false
           sparse-checkout: |
@@ -107,5 +107,5 @@ jobs:
         run: |
           set -euo pipefail
           git -C "$COVERAGE_COMPANION_DIR" log -1 --format='Companion checked out at %H'
-          (cd "$COVERAGE_COMPANION_DIR" && python3 -m unittest scripts.test_coverage_pr_entry scripts.test_coverage_standby scripts.test_coverage_cs_build_tools)
+          (cd "$COVERAGE_COMPANION_DIR" && python3 -m unittest scripts.test_coverage_pr_entry scripts.test_coverage_standby scripts.test_coverage_cs_build_tools scripts.test_coverage_cs_capacity)
           node --test .github/ci/coverage-standby-pinned.contract.cjs

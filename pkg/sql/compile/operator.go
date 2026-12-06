@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -75,6 +74,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/postdml"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
@@ -105,8 +105,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -203,6 +205,8 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
+		op.LocalDomain, op.LocalDomainID, op.LocalDomainSources = t.LocalDomain, t.LocalDomainID, t.LocalDomainSources
+		op.SetInfo(&info)
 		return op
 
 	case vm.Group:
@@ -650,12 +654,20 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.LocalDomainBuilds = t.LocalDomainBuilds
 		op.LocalDomainProbes = t.LocalDomainProbes
 		op.ReadPolicy = t.ReadPolicy
+		op.PreferSmallExtentReads = t.PreferSmallExtentReads
 		op.SetInfo(&info)
 		return op
 	case vm.ValueScan:
 		t := sourceOp.(*value_scan.ValueScan)
 		op := value_scan.NewArgument()
 		op.ProjectList = t.ProjectList
+		op.SetInfo(&info)
+		return op
+	case vm.Output:
+		// Every copy calls the same Func, so only a parallel pipeline whose
+		// Func is safe for concurrent use may place Output below duplication.
+		t := sourceOp.(*output.Output)
+		op := output.NewArgument().WithData(t.Data).WithFunc(t.Func).WithBlock(t.Blocking())
 		op.SetInfo(&info)
 		return op
 	case vm.UnionAll:
@@ -670,6 +682,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*apply.Apply)
 		op := apply.NewArgument()
 		op.ApplyType = t.ApplyType
+		op.Conditions = t.Conditions
 		op.Result = t.Result
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
@@ -729,6 +742,9 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupColTypes = t.DedupColTypes
 		op.DedupKeyExprs = t.DedupKeyExprs
 		op.AuxiliaryRowIdColIdx = t.AuxiliaryRowIdColIdx
+		op.UpdateRowChecks = t.UpdateRowChecks
+		op.Parents = t.Parents
+		op.CheckInsertFK = t.CheckInsertFK
 		op.UpdateColIdxList = t.UpdateColIdxList
 		op.UpdateColExprList = t.UpdateColExprList
 		op.HasODKUAffectedRows = t.HasODKUAffectedRows
@@ -756,6 +772,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillThreshold = t.SpillThreshold
 		op.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		op.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
+		op.SetInfo(&info)
 		return op
 	case vm.RightDedupJoin:
 		t := sourceOp.(*rightdedupjoin.RightDedupJoin)
@@ -806,7 +823,9 @@ func isAssertExpressionList(exprs []*plan.Expr) bool {
 	}
 	for _, expr := range exprs {
 		function := expr.GetF()
-		if function == nil || function.GetFunc().GetObjName() != "_check_constraint_assert" {
+		switch function.GetFunc().GetObjName() {
+		case "_check_constraint_assert", "_not_null_assert":
+		default:
 			return false
 		}
 	}
@@ -940,7 +959,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.IsNewUpdate = preCtx.IsNewUpdate
 	op.EstimatedRowCount = 0
 	if preCtx.HasAutoCol && nodes[node.Children[0]].Stats != nil {
-		op.EstimatedRowCount = plan2.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
+		op.EstimatedRowCount = plan.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
 	}
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
@@ -1681,6 +1700,8 @@ func constructDedupJoin(node *plan.Node, leftTypes, rightTypes []types.Type, pro
 	arg.ODKUGeneratedAutoIncrementCol = -1
 	if node.DedupJoinCtx != nil {
 		arg.DedupBuildKeepLast = node.DedupJoinCtx.DedupBuildKeepLast
+		arg.UpdateRowChecks = node.DedupJoinCtx.UpdateRowChecks
+		arg.CheckInsertFK = node.DedupJoinCtx.CheckInsertFk
 		arg.UpdateColIdxList = node.DedupJoinCtx.UpdateColIdxList
 		arg.UpdateColExprList = node.DedupJoinCtx.UpdateColExprList
 		if node.DedupJoinCtx.AuxiliaryRowIdCol != nil {
@@ -2994,12 +3015,7 @@ func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	if left && len(node.RuntimeFilterProbeList) > 0 {
 		arg.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 	}
@@ -3020,12 +3036,7 @@ func constructShuffleArgForGroup(bucketNum int32, node *plan.Node) *shuffle.Shuf
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	return arg
 }
 
@@ -3468,6 +3479,7 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 	}
 	arg := apply.NewArgument()
 	arg.ApplyType = applyType
+	arg.Conditions = n.OnList
 	arg.Result = result
 	arg.Typs = rightTyps
 	if right.NodeType == plan.Node_INDEX_SEARCH_SCAN {
@@ -3713,7 +3725,16 @@ func constructTableClone(
 	}
 	defer func() { c.proc.Ctx = originalCtx }()
 
-	if mainHasAutoIncr {
+	// A fresh visible column never consumes the source reservation watermark.
+	// Only existing allocators and mapped hidden columns need a catalog read.
+	readSourceOffsets := false
+	for colIdx := range dstAutoIncrNames {
+		if sameColumnIDSpace || clonePlan.SrcTableDef.Cols[colIdx].Hidden {
+			readSourceOffsets = true
+			break
+		}
+	}
+	if readSourceOffsets {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -3756,9 +3777,12 @@ func constructTableClone(
 			})
 		}()
 
+	}
+	if mainHasAutoIncr {
 		colMaxValue = make(map[string]uint64)
 		for colIdx, colDef := range clonePlan.SrcTableDef.Cols {
-			if !colDef.Typ.AutoIncr || colDef.Hidden {
+			dstName, mapped := dstAutoIncrNames[int32(colIdx)]
+			if !mapped || colDef.Hidden {
 				continue
 			}
 			if err := c.proc.Ctx.Err(); err != nil {
@@ -3790,9 +3814,7 @@ func constructTableClone(
 				defer ret.Close()
 				ret.ReadRows(func(rows int, cols []*vector.Vector) bool {
 					if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-						if dstName, ok := dstAutoIncrNames[int32(colIdx)]; ok {
-							colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
-						}
+						colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
 					}
 					return false
 				})
@@ -3880,63 +3902,13 @@ func getPercentileConfigValue(vec *vector.Vector, functionName string, allowSing
 			"percentile argument of %s cannot be NULL", functionName)
 	}
 
-	var p float64
-	var config string
-	switch vec.GetType().Oid {
-	case types.T_bit:
-		v := vector.MustFixedColWithTypeCheck[uint64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(v, 10)
-	case types.T_int8:
-		v := vector.MustFixedColWithTypeCheck[int8](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_int16:
-		v := vector.MustFixedColWithTypeCheck[int16](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_float64:
-		p = vector.MustFixedColWithTypeCheck[float64](vec)[0]
-		config = strconv.FormatFloat(p, 'f', -1, 64)
-	case types.T_float32:
-		p = float64(vector.MustFixedColWithTypeCheck[float32](vec)[0])
-		config = strconv.FormatFloat(p, 'f', -1, 32)
-	case types.T_int64:
-		v := vector.MustFixedColWithTypeCheck[int64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(v, 10)
-	case types.T_int32:
-		v := vector.MustFixedColWithTypeCheck[int32](vec)[0]
-		p = float64(v)
-		config = strconv.FormatInt(int64(v), 10)
-	case types.T_uint8:
-		v := vector.MustFixedColWithTypeCheck[uint8](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint16:
-		v := vector.MustFixedColWithTypeCheck[uint16](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint32:
-		v := vector.MustFixedColWithTypeCheck[uint32](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(uint64(v), 10)
-	case types.T_uint64:
-		v := vector.MustFixedColWithTypeCheck[uint64](vec)[0]
-		p = float64(v)
-		config = strconv.FormatUint(v, 10)
-	case types.T_decimal64:
-		d := vector.MustFixedColWithTypeCheck[types.Decimal64](vec)[0]
-		p = types.Decimal64ToFloat64(d, vec.GetType().Scale)
-		config = d.Format(vec.GetType().Scale)
-	case types.T_decimal128:
-		d := vector.MustFixedColWithTypeCheck[types.Decimal128](vec)[0]
-		p = types.Decimal128ToFloat64(d, vec.GetType().Scale)
-		config = d.Format(vec.GetType().Scale)
-	default:
+	typ := *vec.GetType()
+	if !(typ.Oid == types.T_bit || typ.Oid.IsInteger() || typ.Oid.IsFloat() || typ.Oid.IsDecimal()) {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"unsupported percentile type %s for %s", vec.GetType().String(), functionName)
 	}
+	p, _ := types.RawToFloat64(typ, vec.GetRawBytesAt(0))
+	config := types.ValueText(typ, vector.GetAny(vec, 0, false))
 	if math.IsNaN(p) || math.IsInf(p, 0) || p < 0 || p > 1 {
 		return nil, moerr.NewInvalidInputNoCtxf(
 			"percentile argument of %s must be finite and in [0,1], got %v", functionName, p)

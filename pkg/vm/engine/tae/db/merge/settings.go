@@ -16,7 +16,6 @@ package merge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -29,8 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"go.uber.org/zap"
@@ -213,7 +212,7 @@ func (c *TNCatalogEventSource) GetMergeSettingsBatchFn() func() (*batch.Batch, f
 		if bat == nil {
 			return nil, nil
 		}
-		cnBat := containers.ToCNBatch(bat)
+		cnBat := bat.AsBatch()
 		return cnBat, func() {
 			bat.Close()
 		}
@@ -250,7 +249,7 @@ func (c *TNCatalogEventSource) ReadPromotionSettings(
 		return map[uint64]*MMsgTaskTrigger{}, nil
 	}
 	defer bat.Close()
-	cnBat := containers.ToCNBatch(bat)
+	cnBat := bat.AsBatch()
 	tids := vector.MustFixedColNoTypeCheck[uint64](cnBat.Vecs[1])
 	versions := vector.MustFixedColNoTypeCheck[uint32](cnBat.Vecs[2])
 	settings = make(map[uint64]*MMsgTaskTrigger, len(tids))

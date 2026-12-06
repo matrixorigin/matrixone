@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bloomfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
@@ -29,7 +30,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
 type GCJob = CheckpointBasedGCJob
@@ -44,7 +44,9 @@ func BuildBloomfilter(
 	probability float64,
 	columnIdx int,
 	sourcer SourerFn,
-	buffer *containers.OneSchemaBatchBuffer,
+	attrs []string,
+	typs []types.Type,
+	buffer *batch.FreeList,
 	mp *mpool.MPool,
 	dataProcess ...func(*bloomfilter.BloomFilter, *vector.Vector, *mpool.MPool) error,
 ) (bf *bloomfilter.BloomFilter, err error) {
@@ -69,8 +71,8 @@ func BuildBloomfilter(
 			bf = nil
 		}
 	}()
-	bat := buffer.Fetch(mp)
-	defer buffer.Putback(bat, mp)
+	bat := buffer.Get(typs, mp)
+	defer buffer.Put(bat, mp)
 	var done bool
 	for {
 		bat.CleanOnlyData()
@@ -79,7 +81,7 @@ func BuildBloomfilter(
 			return nil, context.Cause(ctx)
 		default:
 		}
-		if done, err = sourcer(ctx, buffer.Attrs(), nil, mp, bat); err != nil {
+		if done, err = sourcer(ctx, attrs, nil, mp, bat); err != nil {
 			return
 		}
 		if done {
@@ -99,7 +101,7 @@ func BuildBloomfilter(
 }
 
 func NewGCExecutor(
-	buffer *containers.OneSchemaBatchBuffer,
+	buffer *batch.FreeList,
 	isBufferOwner bool,
 	cacheSize int,
 	mp *mpool.MPool,
@@ -119,16 +121,15 @@ func NewGCExecutor(
 type GCExecutor struct {
 	buffer struct {
 		isOwner bool
-		impl    *containers.OneSchemaBatchBuffer
+		impl    *batch.FreeList
 	}
 
 	config struct {
 		canGCCacheSize int
 	}
-	mp   *mpool.MPool
-	fs   fileservice.FileService
-	bm   bitmap.Bitmap
-	sels []int64
+	mp *mpool.MPool
+	fs fileservice.FileService
+	bm bitmap.Bitmap
 }
 
 func (exec *GCExecutor) doFilter(
@@ -151,7 +152,7 @@ func (exec *GCExecutor) doFilter(
 		default:
 		}
 		// 1. get next batch from sourcer
-		done, err := sourcer(ctx, exec.buffer.impl.Attrs(), nil, exec.mp, bat)
+		done, err := sourcer(ctx, ObjectTableAttrs, nil, exec.mp, bat)
 		if err != nil {
 			return err
 		}
@@ -175,12 +176,10 @@ func (exec *GCExecutor) doFilter(
 			return err
 		}
 		// 3. sink the batch to the corresponding sinker
-		exec.sels = exec.sels[:0]
-		bitmap.ToArray(&exec.bm, &exec.sels)
-		if err := canGCBat.Union(bat, exec.sels, exec.mp); err != nil {
+		if err := canGCBat.UnionByMask(bat, &exec.bm, exec.mp); err != nil {
 			return err
 		}
-		if err := bat.Shrink(exec.sels, true, exec.mp); err != nil {
+		if err := bat.ShrinkByMask(&exec.bm, true, 0, exec.mp); err != nil {
 			return err
 		}
 		if err := cannotGCSinker(ctx, bat); err != nil {
@@ -271,10 +270,10 @@ func (exec *GCExecutor) Run(
 }
 
 func (exec *GCExecutor) getBuffer() *batch.Batch {
-	return exec.buffer.impl.Fetch(exec.mp)
+	return exec.buffer.impl.Get(ObjectTableTypes, exec.mp)
 }
 func (exec *GCExecutor) putBuffer(bat *batch.Batch) {
-	exec.buffer.impl.Putback(bat, exec.mp)
+	exec.buffer.impl.Put(bat, exec.mp)
 }
 
 func (exec *GCExecutor) getSinker(
@@ -299,6 +298,5 @@ func (exec *GCExecutor) Close() error {
 	exec.bm.Free()
 	exec.bm = bitmap.Bitmap{}
 	exec.mp = nil
-	exec.sels = nil
 	return nil
 }

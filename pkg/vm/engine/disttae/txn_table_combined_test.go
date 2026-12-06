@@ -21,11 +21,13 @@ import (
 	"math"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
@@ -831,17 +833,6 @@ func TestCombinedTxnTable_UpdateConstraint(t *testing.T) {
 		table.UpdateConstraint(
 			context.Background(),
 			&engine.ConstraintDef{},
-		)
-	})
-}
-
-func TestCombinedTxnTable_TableRenameInTxn(t *testing.T) {
-	table := newMockCombinedTxnTable()
-
-	assert.PanicsWithValue(t, "not implemented", func() {
-		table.TableRenameInTxn(
-			context.Background(),
-			[][]byte{},
 		)
 	})
 }
@@ -2143,12 +2134,11 @@ func (m *mockTombstoner) UnmarshalBinary(buf []byte) error {
 func (m *mockTombstoner) PrefetchTombstones(ctx context.Context, srvId string, fs fileservice.FileService, bid []objectio.Blockid) {
 }
 
-func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rowsOffset []int64, deleted *objectio.Bitmap) (left []int64) {
-	return rowsOffset
+func (m *mockTombstoner) ApplyInMemTombstones(bid *types.Blockid, rows *bitmap.Bitmap, deleted *objectio.Bitmap) {
 }
 
-func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rowsOffset []int64, deletedMask *objectio.Bitmap) (left []int64, err error) {
-	return rowsOffset, nil
+func (m *mockTombstoner) ApplyPersistedTombstones(ctx context.Context, fs fileservice.FileService, snapshot *types.TS, bid *types.Blockid, rows *bitmap.Bitmap, deletedMask *objectio.Bitmap) error {
+	return nil
 }
 
 func (m *mockTombstoner) Merge(other engine.Tombstoner) error {
@@ -2296,7 +2286,7 @@ func (m *mockRelation) AlterTable(ctx context.Context, c *engine.ConstraintDef, 
 	return nil
 }
 
-func (m *mockRelation) TableRenameInTxn(ctx context.Context, constraint [][]byte) error {
+func (m *mockRelation) RenameAsReplacement(ctx context.Context, source engine.Relation) error {
 	return nil
 }
 
@@ -2330,6 +2320,10 @@ func (m *mockRelation) DelTableDef(ctx context.Context, def engine.TableDef) err
 
 func (m *mockRelation) GetTableID(ctx context.Context) uint64 {
 	return 0
+}
+
+func (m *mockRelation) GetTableIdentity() defines.TableIdentity {
+	return defines.TableIdentity{}
 }
 
 func (m *mockRelation) GetTableName() string {

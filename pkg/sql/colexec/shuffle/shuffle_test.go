@@ -23,15 +23,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/limit"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -671,7 +672,7 @@ func TestShuffleDrainsBufferedRowsAfterChildExecStop(t *testing.T) {
 
 	valueForBucket := func(target uint64) int64 {
 		for value := int64(0); ; value++ {
-			if plan2.SimpleInt64HashToRange(uint64(value), 2) == target {
+			if routing.SimpleInt64HashToRange(uint64(value), 2) == target {
 				return value
 			}
 		}
@@ -875,20 +876,20 @@ func TestBucketSelectionsDefersAndBackfills(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		buckets []uint64
-		want    [][]int32
+		want    [][]int64
 		mixed   bool
 	}{
-		{"single", []uint64{1, 1, 1, 1}, [][]int32{nil, nil}, false},
-		{"early", []uint64{1, 0, 1, 0}, [][]int32{{1, 3}, {0, 2}}, true},
-		{"middle", []uint64{1, 1, 0, 1}, [][]int32{{2}, {0, 1, 3}}, true},
-		{"last", []uint64{1, 1, 1, 0}, [][]int32{{3}, {0, 1, 2}}, true},
+		{"single", []uint64{1, 1, 1, 1}, [][]int64{nil, nil}, false},
+		{"early", []uint64{1, 0, 1, 0}, [][]int64{{1, 3}, {0, 2}}, true},
+		{"middle", []uint64{1, 1, 0, 1}, [][]int64{{2}, {0, 1, 3}}, true},
+		{"last", []uint64{1, 1, 1, 0}, [][]int64{{3}, {0, 1, 2}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			part := bucketSelections{sels: make([][]int32, 2)}
+			part := bucketSelections{sels: make([][]int64, 2)}
 			var valuesForBucket [2]int64
 			for bucket := range valuesForBucket {
 				for value := int64(0); ; value++ {
-					if plan2.SimpleInt64HashToRange(uint64(value), 2) == uint64(bucket) {
+					if routing.SimpleInt64HashToRange(uint64(value), 2) == uint64(bucket) {
 						valuesForBucket[bucket] = value
 						break
 					}
@@ -908,7 +909,7 @@ func TestBucketSelectionsDefersAndBackfills(t *testing.T) {
 
 func TestEvalAndShuffleSingleBucketExpressionRoutesForeignBucketThroughPool(t *testing.T) {
 	const value = int64(42)
-	targetBucket := int32(plan2.SimpleInt64HashToRange(uint64(value), 2))
+	targetBucket := int32(routing.SimpleInt64HashToRange(uint64(value), 2))
 	mp := mpool.MustNewZero()
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	defer proc.Free()
@@ -1031,8 +1032,8 @@ func TestEqualStringKeysKeepOneOwnerAcrossCoordinatorAndRemoteProcesses(t *testi
 	var key []byte
 	for i := 0; i < 1024; i++ {
 		candidate := []byte(fmt.Sprintf("shared-prefix/%08d/shared-suffix", i))
-		if plan2.StableCharHashToRange(candidate, 16) !=
-			plan2.SimpleCharHashToRange(candidate, 16) {
+		if routing.StableCharHashToRange(candidate, 16) !=
+			routing.SimpleCharHashToRange(candidate, 16) {
 			key = candidate
 			break
 		}
@@ -1046,8 +1047,8 @@ func TestEqualStringKeysKeepOneOwnerAcrossCoordinatorAndRemoteProcesses(t *testi
 	coordinatorOwner := stringHashToRange(coordinatorShuffle, key, 16)
 	remoteOwner := stringHashToRange(remoteShuffle, key, 16)
 	require.Equal(t, coordinatorOwner, remoteOwner)
-	require.Equal(t, plan2.StableCharHashToRange(key, 16), coordinatorOwner)
-	require.NotEqual(t, plan2.SimpleCharHashToRange(key, 16), coordinatorOwner)
+	require.Equal(t, routing.StableCharHashToRange(key, 16), coordinatorOwner)
+	require.NotEqual(t, routing.SimpleCharHashToRange(key, 16), coordinatorOwner)
 }
 
 func TestAppendStringHashSelsCompleteKeysAndNulls(t *testing.T) {
@@ -1073,16 +1074,16 @@ func TestAppendStringHashSelsCompleteKeysAndNulls(t *testing.T) {
 	const bucketNum = uint64(8)
 	arg := &Shuffle{}
 	arg.ctr.stableStringHash = true
-	sels := make([][]int32, bucketNum)
+	sels := make([][]int64, bucketNum)
 	col, area := vector.MustVarlenaRawData(vec)
 	appendStringHashSels(arg, sels, vec, col, area, bucketNum, true)
 
 	for row, value := range values {
 		expectedBucket := uint64(0)
 		if row != 2 {
-			expectedBucket = plan2.StableCharHashToRange(value, bucketNum)
+			expectedBucket = routing.StableCharHashToRange(value, bucketNum)
 		}
-		require.Contains(t, sels[expectedBucket], int32(row))
+		require.Contains(t, sels[expectedBucket], int64(row))
 	}
 }
 
@@ -1101,7 +1102,7 @@ func TestAppendStringHashSelsUsesUnicodeComparisonDomain(t *testing.T) {
 		t.Run(fmt.Sprintf("stable=%t", stable), func(t *testing.T) {
 			arg := &Shuffle{}
 			arg.ctr.stableStringHash = stable
-			sels := make([][]int32, 8)
+			sels := make([][]int64, 8)
 			appendStringHashSels(arg, sels, vec, col, area, uint64(len(sels)), false)
 			seenBucket := -1
 			for bucket, rows := range sels {
@@ -1113,7 +1114,7 @@ func TestAppendStringHashSelsUsesUnicodeComparisonDomain(t *testing.T) {
 				}
 				seenBucket = bucket
 				require.Len(t, rows, 2)
-				require.Equal(t, []int32{0, 1}, rows)
+				require.Equal(t, []int64{0, 1}, rows)
 			}
 			require.GreaterOrEqual(t, seenBucket, 0)
 		})
@@ -1145,7 +1146,7 @@ func BenchmarkAppendStringHashSelsByKeyLength(b *testing.B) {
 		} {
 			arg := &Shuffle{}
 			arg.ctr.stableStringHash = mode.stable
-			sels := make([][]int32, 16)
+			sels := make([][]int64, 16)
 			appendStringHashSels(arg, sels, vec, col, area, uint64(len(sels)), false)
 
 			b.Run(fmt.Sprintf("%s/%dB/%drows", mode.name, keyLength, rows), func(b *testing.B) {
@@ -1203,7 +1204,7 @@ func TestShuffleSharedPoolFixedBucketWorkersPreserveRows(t *testing.T) {
 		candidate := int64(i * rowsPerWorker * 4)
 		for row := range values {
 			target := uint64(row % int(bucketNum))
-			for plan2.SimpleInt64HashToRange(uint64(candidate), uint64(bucketNum)) != target {
+			for routing.SimpleInt64HashToRange(uint64(candidate), uint64(bucketNum)) != target {
 				candidate++
 			}
 			values[row] = candidate
@@ -1296,7 +1297,7 @@ func TestNestedFixedBucketShufflesMakeProgressUnderBackpressure(t *testing.T) {
 
 	valueForBucket := func(target uint64) int64 {
 		for value := int64(0); ; value++ {
-			if plan2.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) == target {
+			if routing.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) == target {
 				return value
 			}
 		}
@@ -1403,7 +1404,7 @@ func TestFixedBucketShuffleDirectHandoffPreservesBatchOwnership(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
 	input := batch.NewWithSize(1)
 	value := int64(0)
-	for plan2.SimpleInt64HashToRange(uint64(value), 2) != 0 {
+	for routing.SimpleInt64HashToRange(uint64(value), 2) != 0 {
 		value++
 	}
 	var err error
@@ -1453,7 +1454,7 @@ func TestFixedBucketShuffleEarlyConsumerCloseDoesNotBlockOtherBuckets(t *testing
 	args := make([]*Shuffle, bucketNum)
 	sources := make([]*colexec.MockOperator, bucketNum)
 	value := int64(0)
-	for plan2.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) != 1 {
+	for routing.SimpleInt64HashToRange(uint64(value), uint64(bucketNum)) != 1 {
 		value++
 	}
 	for i := range args {
@@ -1523,7 +1524,7 @@ func TestFixedBucketShuffleStopsProducersWhenEveryConsumerCloses(t *testing.T) {
 	children := make([]*handoffThenBlockingShuffleChild, 2)
 	for i := range args {
 		value := int64(0)
-		for plan2.SimpleInt64HashToRange(uint64(value), 2) != uint64(i) {
+		for routing.SimpleInt64HashToRange(uint64(value), 2) != uint64(i) {
 			value++
 		}
 		input := batch.NewWithSize(1)
@@ -1813,15 +1814,10 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 	newArg := func() *Shuffle {
 		ap := &Shuffle{ShuffleColIdx: 0, BucketNum: 8}
-		ap.ctr.sels = make([][]int32, ap.BucketNum)
+		ap.ctr.sels = make([][]int64, ap.BucketNum)
 		return ap
 	}
-	batchOf := func(vec *vector.Vector) *batch.Batch {
-		bat := batch.NewWithSize(1)
-		bat.Vecs[0] = vec
-		return bat
-	}
-	bucketOf := func(sels [][]int32, row int32) int {
+	bucketOf := func(sels [][]int64, row int64) int {
 		for b, sel := range sels {
 			for _, r := range sel {
 				if r == row {
@@ -1841,7 +1837,7 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 		ap := newArg()
 		partition := bucketSelections{sels: ap.clearSels()}
-		getShuffledSelsByHashWithoutNull(ap, batchOf(vec), &partition)
+		getShuffledSelsByHashWithoutNull(ap, vec, &partition)
 		if !partition.mixed && vec.Length() > 0 {
 			partition.startMixed(vec.Length())
 		}
@@ -1859,7 +1855,7 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 		ap := newArg()
 		partition := bucketSelections{sels: ap.clearSels()}
-		getShuffledSelsByHashWithNull(ap, batchOf(vec), &partition)
+		getShuffledSelsByHashWithNull(ap, vec, &partition)
 		if !partition.mixed && vec.Length() > 0 {
 			partition.startMixed(vec.Length())
 		}
@@ -1876,7 +1872,7 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 			ap := newArg()
 			partition := bucketSelections{sels: ap.clearSels()}
-			getShuffledSelsByHashWithoutNull(ap, batchOf(vec), &partition)
+			getShuffledSelsByHashWithoutNull(ap, vec, &partition)
 			if !partition.mixed && vec.Length() > 0 {
 				partition.startMixed(vec.Length())
 			}
@@ -1902,7 +1898,7 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 		ap := newArg()
 		partition := bucketSelections{sels: ap.clearSels()}
-		getShuffledSelsByHashWithoutNull(ap, batchOf(vec), &partition)
+		getShuffledSelsByHashWithoutNull(ap, vec, &partition)
 		if !partition.mixed && vec.Length() > 0 {
 			partition.startMixed(vec.Length())
 		}
@@ -1924,7 +1920,7 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 
 		ap := newArg()
 		partition := bucketSelections{sels: ap.clearSels()}
-		getShuffledSelsByHashWithNull(ap, batchOf(vec), &partition)
+		getShuffledSelsByHashWithNull(ap, vec, &partition)
 		if !partition.mixed && vec.Length() > 0 {
 			partition.startMixed(vec.Length())
 		}
@@ -1942,20 +1938,98 @@ func TestHashShuffleSupportsVarbinaryFamilyAndUuid(t *testing.T) {
 		defer vec.Free(proc.Mp())
 
 		ap := newArg()
-		require.Less(t, shuffleConstVectorByHash(ap, batchOf(vec)), uint64(ap.BucketNum))
+		require.Less(t, shuffleConstVectorByHash(ap, vec), uint64(ap.BucketNum))
 
 		vb, err := vector.NewConstBytes(types.T_varbinary.ToType(), []byte("AB"), 4, proc.Mp())
 		require.NoError(t, err)
 		defer vb.Free(proc.Mp())
-		require.Less(t, shuffleConstVectorByHash(ap, batchOf(vb)), uint64(ap.BucketNum))
+		require.Less(t, shuffleConstVectorByHash(ap, vb), uint64(ap.BucketNum))
 	})
 }
 
 // Materialize the routing decision only for legacy selector-based test oracles.
-func appendStringHashSels(ap *Shuffle, sels [][]int32, vec *vector.Vector, col []types.Varlena, area []byte, buckets uint64, withNull bool) {
+func appendStringHashSels(ap *Shuffle, sels [][]int64, vec *vector.Vector, col []types.Varlena, area []byte, buckets uint64, withNull bool) {
 	partition := bucketSelections{sels: sels}
 	appendStringHashBuckets(ap, &partition, vec, col, area, buckets, withNull)
 	if !partition.mixed && len(col) > 0 {
 		partition.startMixed(len(col))
+	}
+}
+
+// TestHashShuffleAgreesAcrossVectorShapes routes the same values through a
+// plain vector, a vector that also holds a NULL, and one constant vector per
+// value. An equal key must reach the same bucket whatever the vector's shape,
+// or a DEDUP join sees its build and probe copies in different partitions.
+func TestHashShuffleAgreesAcrossVectorShapes(t *testing.T) {
+	mp := mpool.MustNewZero()
+	const rows, bucketNum = 64, 16
+	cases := []struct {
+		typ   types.Type
+		value func(i int) any
+	}{
+		{types.T_int8.ToType(), func(i int) any { return int8(i) }},
+		{types.T_int64.ToType(), func(i int) any { return int64(i) * 7919 }},
+		{types.T_uint16.ToType(), func(i int) any { return uint16(i) }},
+		{types.New(types.T_decimal64, 18, 2), func(i int) any { return types.Decimal64(i * 100) }},
+		{types.New(types.T_decimal128, 38, 2), func(i int) any {
+			return types.Decimal128{B0_63: uint64(i) * 100, B64_127: uint64(i % 3)}
+		}},
+		{types.T_date.ToType(), func(i int) any { return types.Date(i) }},
+		{types.T_uuid.ToType(), func(i int) any {
+			var u types.Uuid
+			binary.LittleEndian.PutUint64(u[:8], uint64(i))
+			return u
+		}},
+		{types.T_varchar.ToType(), func(i int) any { return []byte(fmt.Sprintf("k%d", i)) }},
+	}
+	bucketsOf := func(t *testing.T, vec *vector.Vector) []uint64 {
+		arg := NewArgument()
+		arg.BucketNum = bucketNum
+		part := bucketSelections{sels: make([][]int64, bucketNum)}
+		if vec.HasNull() {
+			getShuffledSelsByHashWithNull(arg, vec, &part)
+		} else {
+			getShuffledSelsByHashWithoutNull(arg, vec, &part)
+		}
+		got := make([]uint64, vec.Length())
+		if !part.mixed {
+			for i := range got {
+				got[i] = part.first
+			}
+			return got
+		}
+		for b, sel := range part.sels {
+			for _, row := range sel {
+				got[row] = uint64(b)
+			}
+		}
+		return got
+	}
+	for _, tc := range cases {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			plain := vector.NewVec(tc.typ, mp)
+			nullable := vector.NewVec(tc.typ, mp)
+			defer plain.Free(mp)
+			defer nullable.Free(mp)
+			for i := 0; i < rows; i++ {
+				require.NoError(t, vector.AppendAny(plain, tc.value(i), false, mp))
+				require.NoError(t, vector.AppendAny(nullable, tc.value(i), false, mp))
+			}
+			require.NoError(t, vector.AppendAny(nullable, tc.value(0), true, mp))
+
+			want := bucketsOf(t, plain)
+			got := bucketsOf(t, nullable)
+			require.Equal(t, want, got[:rows], "nullable vector")
+			require.Equal(t, uint64(0), got[rows], "NULL row")
+
+			arg := NewArgument()
+			arg.BucketNum = bucketNum
+			for i := 0; i < rows; i++ {
+				c := vector.NewVec(tc.typ, mp)
+				require.NoError(t, vector.SetConstValue(c, vector.GetAny(plain, i, false), 1, mp))
+				require.Equal(t, want[i], shuffleConstVectorByHash(arg, c), "const vector row %d", i)
+				c.Free(mp)
+			}
+		})
 	}
 }

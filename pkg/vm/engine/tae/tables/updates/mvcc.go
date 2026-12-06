@@ -28,10 +28,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 )
 
@@ -42,7 +40,7 @@ func init() {
 
 func mockTxn() *txnbase.Txn {
 	txn := new(txnbase.Txn)
-	txn.TxnCtx = txnbase.NewTxnCtx(common.NewTxnIDAllocator().Alloc(), types.NextGlobalTsForTest(), types.TS{})
+	txn.TxnCtx = txnbase.NewTxnCtx(txnbase.NewTxnID(), types.NextGlobalTsForTest(), types.TS{})
 	return txn
 }
 
@@ -245,13 +243,13 @@ func (n *AppendMVCCHandle) GetAppendNodeByRowLocked(row uint32) (an *AppendNode)
 	return nil
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionByTSLocked(ts types.TS) index.RowSelection {
+func (n *AppendMVCCHandle) GetRowSelectionByTSLocked(ts types.TS) RowSelection {
 	selection := n.GetRowSelectionInRangeLocked(types.TS{}, ts)
 	selection.MakePrefix()
 	return selection
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (selection RowSelection) {
 	for _, node := range n.rows {
 		if in, _ := node.PreparedIn(start, end); in {
 			selection.AddRange(node.startRow, node.maxRow)
@@ -260,7 +258,7 @@ func (n *AppendMVCCHandle) GetRowSelectionInRangeLocked(start, end types.TS) (se
 	return
 }
 
-func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection RowSelection) {
 	n.RLock()
 	defer n.RUnlock()
 	return n.GetRowSelectionAfterLocked(start, end)
@@ -269,7 +267,7 @@ func (n *AppendMVCCHandle) GetRowSelectionAfter(start, end types.TS) (selection 
 // GetRowSelectionAfterLocked selects prepared nodes in (start, end]. The
 // caller must hold the object's MVCC read lock; PrepareCommit and row-range
 // extensions mutate these nodes under its write lock.
-func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (selection index.RowSelection) {
+func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (selection RowSelection) {
 	if end.LE(&start) {
 		return
 	}
@@ -285,7 +283,7 @@ func (n *AppendMVCCHandle) GetRowSelectionAfterLocked(start, end types.TS) (sele
 // holds the MVCC read lock, which is temporarily released for transaction waits.
 func (n *AppendMVCCHandle) CollectAppendLocked(
 	start, end types.TS, mp *mpool.MPool,
-) (selection index.RowSelection, commitTSVec, abortVec containers.Vector, err error) {
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
 	return n.collectAppendLocked(start, end, false, mp)
 }
 
@@ -293,13 +291,13 @@ func (n *AppendMVCCHandle) CollectAppendLocked(
 // without a selected append node must stay invisible in the persisted prefix.
 func (n *AppendMVCCHandle) CollectAppendSnapshotLocked(
 	end types.TS, mp *mpool.MPool,
-) (selection index.RowSelection, commitTSVec, abortVec containers.Vector, err error) {
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
 	return n.collectAppendLocked(types.TS{}, end, true, mp)
 }
 
 func (n *AppendMVCCHandle) collectAppendLocked(
 	start, end types.TS, preserveOffsets bool, mp *mpool.MPool,
-) (selection index.RowSelection, commitTSVec, abortVec containers.Vector, err error) {
+) (selection RowSelection, commitTSVec, abortVec *vector.Vector, err error) {
 	if end.LT(&start) {
 		return
 	}
@@ -365,8 +363,8 @@ func (n *AppendMVCCHandle) collectAppendLocked(
 			return
 		}
 		if commitTSVec == nil {
-			commitTSVec = containers.MakeVector(types.T_TS.ToType(), mp)
-			abortVec = containers.MakeVector(types.T_bool.ToType(), mp)
+			commitTSVec = vector.NewVec(types.T_TS.ToType(), mp)
+			abortVec = vector.NewVec(types.T_bool.ToType(), mp)
 		}
 		if preserveOffsets && selection.MaxRow < node.startRow {
 			if err = appendRows(txnif.UncommitTS, true, int(node.startRow-selection.MaxRow)); err != nil {
@@ -404,15 +402,15 @@ func (n *AppendMVCCHandle) collectAppendLocked(
 	}
 	if err != nil {
 		selection.Release()
-		selection = index.RowSelection{}
-		containers.ReleaseVector(commitTSVec)
-		containers.ReleaseVector(abortVec)
+		selection = RowSelection{}
+		vector.ReleaseVector(commitTSVec)
+		vector.ReleaseVector(abortVec)
 		commitTSVec, abortVec = nil, nil
 	}
 	return
 }
 
-func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec containers.Vector, maxrow uint32, mp *mpool.MPool) error {
+func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec *vector.Vector, maxrow uint32, mp *mpool.MPool) error {
 	appendTS := func(ts types.TS, from, to uint32) error {
 		if from >= to {
 			return nil
@@ -449,7 +447,7 @@ func (n *AppendMVCCHandle) FillInCommitTSVecLocked(commitTSVec containers.Vector
 func (n *AppendMVCCHandle) GetVisibleRowLocked(
 	ctx context.Context,
 	txn txnif.TxnReader,
-) (selection index.RowSelection, visible bool, err error) {
+) (selection RowSelection, visible bool, err error) {
 	txnToWait := make([]txnif.TxnReader, 0)
 	for _, an := range n.rows {
 		if !an.IsSameTxn(txn) {
@@ -650,6 +648,6 @@ func (n *AppendMVCCHandle) GetTotalRow() uint32 {
 	return n.rows[len(n.rows)-1].maxRow
 }
 
-func (n *AppendMVCCHandle) GetID() *common.ID {
+func (n *AppendMVCCHandle) GetID() *model.ID {
 	return n.meta.AsCommonID()
 }

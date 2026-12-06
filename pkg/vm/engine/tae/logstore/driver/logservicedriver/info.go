@@ -22,8 +22,8 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/intervals"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"go.uber.org/zap"
 )
 
@@ -41,7 +41,7 @@ type sequenceNumberState struct {
 	sequence struct {
 		mu sync.RWMutex
 		// key: PSN, value: DSNs
-		psn2DSNMap map[uint64]common.ClosedInterval
+		psn2DSNMap map[uint64]intervals.ClosedInterval
 		psns       roaring64.Bitmap
 	}
 
@@ -62,7 +62,7 @@ type sequenceNumberState struct {
 
 func newSequenceNumberState() *sequenceNumberState {
 	d := new(sequenceNumberState)
-	d.sequence.psn2DSNMap = make(map[uint64]common.ClosedInterval)
+	d.sequence.psn2DSNMap = make(map[uint64]intervals.ClosedInterval)
 	return d
 }
 
@@ -78,7 +78,7 @@ func (sns *sequenceNumberState) initState(stats *DSNStats) {
 // psn: physical sequence number
 // dsns: dsns in the log entry of the psn
 func (sns *sequenceNumberState) recordSequenceNumbers(
-	psn uint64, dsns common.ClosedInterval,
+	psn uint64, dsns intervals.ClosedInterval,
 ) {
 	sns.sequence.mu.Lock()
 	defer sns.sequence.mu.Unlock()

@@ -330,7 +330,7 @@ func (c *distinctSpillController) writeRecordWithRepresentative(
 	if err := types.WriteInt32(c.record, int32(aggregate)); err != nil {
 		return 0, err
 	}
-	if err := appendSpillGroupByRows(c.record, groups, []int32{row}); err != nil {
+	if err := appendSpillGroupByRows(c.record, groups, []int64{int64(row)}); err != nil {
 		return 0, err
 	}
 	if err := types.WriteSizeBytes(payload, c.record); err != nil {
@@ -572,7 +572,7 @@ func (c *distinctSpillController) writeContribution(
 	if err := types.WriteInt32(c.record, int32(aggregate)); err != nil {
 		return err
 	}
-	if err := appendSpillGroupByRows(c.record, groups, []int32{row}); err != nil {
+	if err := appendSpillGroupByRows(c.record, groups, []int64{int64(row)}); err != nil {
 		return err
 	}
 	if err := types.WriteUint64(c.record, count); err != nil {
@@ -1991,6 +1991,7 @@ func (ctr *container) finalizeGroupedDistinctLeaf(
 		true,
 		true,
 		0,
+		false,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
@@ -2240,6 +2241,7 @@ func (ctr *container) writeCompactedDistinctContributions(
 		true,
 		true,
 		0,
+		false,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
@@ -2353,7 +2355,7 @@ func (ctr *container) finalizeSingleGroupDistinctPartition(
 	var groupSet ResHashRelated
 	defer groupSet.Free0()
 	if err := groupSet.BuildHashTable(
-		proc.Ctx, ctr.mp, false, true, true, 0,
+		proc.Ctx, ctr.mp, false, true, true, 0, false,
 		ctr.hashAllocation, ctr.hashIterator); err != nil {
 		return false, err
 	}

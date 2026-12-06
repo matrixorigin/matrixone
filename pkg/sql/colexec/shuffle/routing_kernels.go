@@ -16,7 +16,7 @@ package shuffle
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 )
 
 type shuffleInteger interface {
@@ -33,7 +33,7 @@ func partitionNullableIntegerHash[T shuffleInteger](values []T, buckets uint64, 
 	row := 0
 	bucket = 0
 	if !nullVec.IsNull(uint64(row)) {
-		bucket = plan2.SimpleInt64HashToRange(uint64(values[row]), buckets)
+		bucket = routing.SimpleInt64HashToRange(uint64(values[row]), buckets)
 	}
 	first := bucket
 	partition.first = first
@@ -41,7 +41,7 @@ func partitionNullableIntegerHash[T shuffleInteger](values []T, buckets uint64, 
 	for ; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.SimpleInt64HashToRange(uint64(values[row]), buckets)
+			bucket = routing.SimpleInt64HashToRange(uint64(values[row]), buckets)
 		}
 		if bucket != first {
 			break
@@ -52,13 +52,13 @@ func partitionNullableIntegerHash[T shuffleInteger](values []T, buckets uint64, 
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.SimpleInt64HashToRange(uint64(values[row]), buckets)
+			bucket = routing.SimpleInt64HashToRange(uint64(values[row]), buckets)
 		}
-		sels[bucket] = append(sels[bucket], int32(row))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -70,12 +70,12 @@ func partitionSignedRangeMinMax[T shuffleInteger](values []T, minimum, maximum i
 	}
 	var bucket uint64
 	row := 0
-	bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+	bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
 	first := bucket
 	partition.first = first
 	row = 1
 	for ; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+		bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
 		if bucket != first {
 			break
 		}
@@ -85,10 +85,10 @@ func partitionSignedRangeMinMax[T shuffleInteger](values []T, minimum, maximum i
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
-		sels[bucket] = append(sels[bucket], int32(row))
+		bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -102,7 +102,7 @@ func partitionSignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum, m
 	row := 0
 	bucket = 0
 	if !nullVec.IsNull(uint64(row)) {
-		bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+		bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
 	}
 	first := bucket
 	partition.first = first
@@ -110,7 +110,7 @@ func partitionSignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum, m
 	for ; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+			bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
 		}
 		if bucket != first {
 			break
@@ -121,13 +121,13 @@ func partitionSignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum, m
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
+			bucket = routing.GetRangeShuffleIndexSignedMinMax(minimum, maximum, int64(values[row]), buckets)
 		}
-		sels[bucket] = append(sels[bucket], int32(row))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -139,12 +139,12 @@ func partitionSignedRangeSlice[T shuffleInteger](values []T, boundaries []int64,
 	}
 	var bucket uint64
 	row := 0
-	bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
+	bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
 	first := bucket
 	partition.first = first
 	row = 1
 	for ; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
+		bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
 		if bucket != first {
 			break
 		}
@@ -154,10 +154,10 @@ func partitionSignedRangeSlice[T shuffleInteger](values []T, boundaries []int64,
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
-		sels[bucket] = append(sels[bucket], int32(row))
+		bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -171,7 +171,7 @@ func partitionSignedRangeSliceNullable[T shuffleInteger](values []T, boundaries 
 	row := 0
 	bucket = 0
 	if !nullVec.IsNull(uint64(row)) {
-		bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
+		bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
 	}
 	first := bucket
 	partition.first = first
@@ -179,7 +179,7 @@ func partitionSignedRangeSliceNullable[T shuffleInteger](values []T, boundaries 
 	for ; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
+			bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
 		}
 		if bucket != first {
 			break
@@ -190,13 +190,13 @@ func partitionSignedRangeSliceNullable[T shuffleInteger](values []T, boundaries 
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexSignedSlice(boundaries, int64(values[row]))
+			bucket = routing.BucketForBoundaries(boundaries, int64(values[row]))
 		}
-		sels[bucket] = append(sels[bucket], int32(row))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -208,12 +208,12 @@ func partitionUnsignedRangeMinMax[T shuffleInteger](values []T, minimum, maximum
 	}
 	var bucket uint64
 	row := 0
-	bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+	bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
 	first := bucket
 	partition.first = first
 	row = 1
 	for ; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+		bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
 		if bucket != first {
 			break
 		}
@@ -223,10 +223,10 @@ func partitionUnsignedRangeMinMax[T shuffleInteger](values []T, minimum, maximum
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
-		sels[bucket] = append(sels[bucket], int32(row))
+		bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -240,7 +240,7 @@ func partitionUnsignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum,
 	row := 0
 	bucket = 0
 	if !nullVec.IsNull(uint64(row)) {
-		bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+		bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
 	}
 	first := bucket
 	partition.first = first
@@ -248,7 +248,7 @@ func partitionUnsignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum,
 	for ; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+			bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
 		}
 		if bucket != first {
 			break
@@ -259,13 +259,13 @@ func partitionUnsignedRangeMinMaxNullable[T shuffleInteger](values []T, minimum,
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
+			bucket = routing.GetRangeShuffleIndexUnsignedMinMax(minimum, maximum, uint64(values[row]), buckets)
 		}
-		sels[bucket] = append(sels[bucket], int32(row))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -277,12 +277,12 @@ func partitionUnsignedRangeSlice[T shuffleInteger](values []T, boundaries []uint
 	}
 	var bucket uint64
 	row := 0
-	bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
+	bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
 	first := bucket
 	partition.first = first
 	row = 1
 	for ; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
+		bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
 		if bucket != first {
 			break
 		}
@@ -292,10 +292,10 @@ func partitionUnsignedRangeSlice[T shuffleInteger](values []T, boundaries []uint
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
-		bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
-		sels[bucket] = append(sels[bucket], int32(row))
+		bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }
 
@@ -309,7 +309,7 @@ func partitionUnsignedRangeSliceNullable[T shuffleInteger](values []T, boundarie
 	row := 0
 	bucket = 0
 	if !nullVec.IsNull(uint64(row)) {
-		bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
+		bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
 	}
 	first := bucket
 	partition.first = first
@@ -317,7 +317,7 @@ func partitionUnsignedRangeSliceNullable[T shuffleInteger](values []T, boundarie
 	for ; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
+			bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
 		}
 		if bucket != first {
 			break
@@ -328,12 +328,12 @@ func partitionUnsignedRangeSliceNullable[T shuffleInteger](values []T, boundarie
 	}
 	partition.startMixed(row)
 	sels := partition.sels
-	sels[bucket] = append(sels[bucket], int32(row))
+	sels[bucket] = append(sels[bucket], int64(row))
 	for row++; row < len(values); row++ {
 		bucket = 0
 		if !nullVec.IsNull(uint64(row)) {
-			bucket = plan2.GetRangeShuffleIndexUnsignedSlice(boundaries, uint64(values[row]))
+			bucket = routing.BucketForBoundaries(boundaries, uint64(values[row]))
 		}
-		sels[bucket] = append(sels[bucket], int32(row))
+		sels[bucket] = append(sels[bucket], int64(row))
 	}
 }

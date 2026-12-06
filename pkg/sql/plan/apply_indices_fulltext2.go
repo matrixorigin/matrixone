@@ -21,7 +21,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -32,6 +31,7 @@ import (
 	ft2plan "github.com/matrixorigin/matrixone/pkg/fulltext2/plugin/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func fulltext2ConjunctiveCandidateLimitEligible(match *plan.Expr, idxdef *plan.IndexDef) bool {

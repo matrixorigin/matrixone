@@ -57,6 +57,7 @@ type lockContext struct {
 	rangeLastWaitKey   []byte
 	lockWaitDeadline   time.Time
 	lockWaitTimeoutErr error
+	nextReady          *lockContext
 }
 
 func (l *localLockTable) newLockContext(
@@ -139,28 +140,40 @@ func getLockWaitDeadline(createAt time.Time, opts LockOptions) (time.Time, error
 }
 
 type event struct {
-	c      *lockContext
-	eventC chan *lockContext
+	c     *lockContext
+	queue *waiterEvents
 }
 
 func (e event) notified() {
-	if e.eventC != nil {
-		e.eventC <- e.c
+	if e.queue == nil {
+		return
+	}
+	select {
+	case e.queue.eventC <- e.c:
+	default:
+		// The notifier may hold a mutex needed by a worker.
+		e.queue.pushReady(e.c)
 	}
 }
 
 // waiterEvents is used to handle all notified waiters. And use a pool to retry the lock op,
 // to avoid too many goroutine blocked.
 type waiterEvents struct {
-	logger            *log.MOLogger
-	workers           int
-	detector          *detector
-	eventC            chan *lockContext
+	logger   *log.MOLogger
+	workers  int
+	detector *detector
+	eventC   chan *lockContext
+	readyC   chan struct{}
+	ready    struct {
+		sync.Mutex
+		head, tail *lockContext
+	}
 	checkOrphanC      chan checkOrphan
 	txnHolder         activeTxnHolder
 	remoteLockTimeout time.Duration
 	unlock            func(ctx context.Context, txnID []byte, commitTS timestamp.Timestamp, mutations ...pb.ExtraMutation) error
 	stopper           *stopper.Stopper
+	orphanStopper     *stopper.Stopper
 
 	// checkC wakes the handle loop to run check() at a waiter's
 	// lockWaitTimeout boundary. checkPending coalesces concurrent timer
@@ -191,23 +204,33 @@ func newWaiterEvents(
 		remoteLockTimeout: remoteLockTimeout,
 		unlock:            unlock,
 		eventC:            make(chan *lockContext, 10000),
+		readyC:            make(chan struct{}, 1),
 		checkOrphanC:      make(chan checkOrphan, 64),
 		checkC:            make(chan struct{}, 1),
 		stopper:           stopper.NewStopper("waiter-events", stopper.WithLogger(logger.RawLogger())),
+		orphanStopper:     stopper.NewStopper("waiter-orphans", stopper.WithLogger(logger.RawLogger())),
 	}
 }
 
 func (mw *waiterEvents) start() {
+	// Keep the former concurrency limit for orphan probes without letting a
+	// slow probe or cleanup consume a worker that completes Lock callbacks.
 	for i := 0; i < mw.workers; i++ {
 		if err := mw.stopper.RunTask(mw.handle); err != nil {
+			panic(err)
+		}
+		if err := mw.orphanStopper.RunTask(mw.handleOrphans); err != nil {
 			panic(err)
 		}
 	}
 }
 
 func (mw *waiterEvents) close() {
+	// Orphan cleanup may wait for an accepted Lock callback. Join cleanup
+	// while both notification queues and their workers are still available.
+	mw.orphanStopper.Stop()
 	// Seal event admission before stopping workers. Every notification accepted
-	// before this close remains readable from the buffered channel; workers
+	// before this close remains in the channel or on the ready list. Workers
 	// drain those contexts to their normal terminal callback instead of leaving
 	// pooled lock contexts and response ownership stranded.
 	close(mw.eventC)
@@ -216,6 +239,10 @@ func (mw *waiterEvents) close() {
 	// worker select after admission is sealed. The Close owner is the final
 	// drain owner for either case.
 	mw.drainEvents()
+	// The notification workers have stopped producing advisory snapshots.
+	for len(mw.checkOrphanC) > 0 {
+		<-mw.checkOrphanC
+	}
 	mw.mu.Lock()
 	for _, w := range mw.mu.blockedWaiters {
 		w.close("waiterEvents close", mw.logger)
@@ -228,8 +255,8 @@ func (mw *waiterEvents) close() {
 func (mw *waiterEvents) add(c *lockContext) {
 	if c.opts.async {
 		c.w.event = event{
-			eventC: mw.eventC,
-			c:      c,
+			queue: mw,
+			c:     c,
 		}
 	}
 	// The sync path enforces LockWaitTimeout via context.WithTimeoutCause in
@@ -294,6 +321,47 @@ func (mw *waiterEvents) wakeCheck() {
 	}
 }
 
+// Keep the admitted context until a worker takes it. The waiter status
+// transition admits a context once per wait.
+func (mw *waiterEvents) pushReady(c *lockContext) {
+	mw.ready.Lock()
+	if mw.ready.tail == nil {
+		mw.ready.head = c
+	} else {
+		mw.ready.tail.nextReady = c
+	}
+	mw.ready.tail = c
+	mw.ready.Unlock()
+	mw.wakeReady()
+}
+
+func (mw *waiterEvents) wakeReady() {
+	select {
+	case mw.readyC <- struct{}{}:
+	default:
+	}
+}
+
+func (mw *waiterEvents) popReady() *lockContext {
+	mw.ready.Lock()
+	c := mw.ready.head
+	if c == nil {
+		mw.ready.Unlock()
+		return nil
+	}
+	mw.ready.head = c.nextReady
+	c.nextReady = nil
+	more := mw.ready.head != nil
+	if !more {
+		mw.ready.tail = nil
+	}
+	mw.ready.Unlock()
+	if more {
+		mw.wakeReady()
+	}
+	return c
+}
+
 func (mw *waiterEvents) handle(ctx context.Context) {
 	timeout := defaultLazyCheckDuration.Load().(time.Duration)
 	timer := time.NewTimer(timeout)
@@ -305,7 +373,7 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 			// close seals eventC before canceling the worker context, so this
 			// finite drain terminates. Keeping the normal loop fair is
 			// important: a continuously non-empty event queue must not starve
-			// timeout, orphan, or deadlock checks.
+			// timeout or deadlock checks.
 			mw.drainEvents()
 			return
 		case c, ok := <-mw.eventC:
@@ -313,8 +381,10 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 				return
 			}
 			mw.handleEvent(c)
-		case v := <-mw.checkOrphanC:
-			mw.checkOrphan(v)
+		case <-mw.readyC:
+			if c := mw.popReady(); c != nil {
+				mw.handleEvent(c)
+			}
 		case <-mw.checkC:
 			mw.checkPending.Store(false)
 			// Precise timer fired for at least one waiter's lockWaitTimeout.
@@ -328,6 +398,18 @@ func (mw *waiterEvents) handle(ctx context.Context) {
 	}
 }
 
+// Keep orphan maintenance independent of the workers that complete Lock calls.
+func (mw *waiterEvents) handleOrphans(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case v := <-mw.checkOrphanC:
+			mw.checkOrphan(v)
+		}
+	}
+}
+
 func (mw *waiterEvents) handleEvent(c *lockContext) {
 	txn := c.txn
 	txn.Lock()
@@ -337,6 +419,9 @@ func (mw *waiterEvents) handleEvent(c *lockContext) {
 
 func (mw *waiterEvents) drainEvents() {
 	for c := range mw.eventC {
+		mw.handleEvent(c)
+	}
+	for c := mw.popReady(); c != nil; c = mw.popReady() {
 		mw.handleEvent(c)
 	}
 }

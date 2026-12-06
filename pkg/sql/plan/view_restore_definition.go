@@ -16,9 +16,9 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type restoredViewDefinitionKey struct{}
@@ -95,8 +95,18 @@ func restoredViewCreationContext(ctx CompilerContext, database, name string) (Co
 	if value, present := fields["DefaultDatabase"]; present && string(value) != "null" {
 		db = data.DefaultDatabase
 	}
-	return &viewRegenerationContext{CompilerContext: ctx, defaultDatabase: db,
-		rootSQL: ctx.GetRootSql(), lowerCaseTableNames: lower}, nil
+	parserSQLMode := legacyViewParserSQLMode
+	if data.SQLMode != nil {
+		parserSQLMode = *data.SQLMode
+	}
+	return &viewRegenerationContext{
+		CompilerContext:      ctx,
+		defaultDatabase:      db,
+		rootSQL:              ctx.GetRootSql(),
+		parserSQLMode:        parserSQLMode,
+		lowerCaseTableNames:  lower,
+		powerNullOnNonFinite: data.PowerNullOnNonFinite,
+	}, nil
 }
 
 func preserveRestoredViewDefinition(ctx context.Context, database, name, generated string) (string, error) {

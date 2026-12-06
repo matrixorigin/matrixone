@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	icebergapi "github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -163,6 +164,16 @@ type Source struct {
 
 	RecvMsgList           []plan.MsgHeader
 	MembershipFilterBytes []byte
+}
+
+// A scalar reader cap on a filtered scan is valid only after qualification.
+func (s *Source) readerIndexParam() *plan.IndexReaderParam {
+	p := s.IndexReaderParam
+	if p != nil && len(p.OrderBy) > 0 && p.OrderBy[0].GetExpr().GetCol() != nil &&
+		(len(s.RuntimeFilterSpecs) != 0 || len(s.node.GetFilterList()) != 0 && s.FilterExpr == nil) {
+		return nil
+	}
+	return p
 }
 
 // Col is the information of attribute
@@ -484,6 +495,7 @@ type Compile struct {
 	disableDropAutoIncrement bool
 	skipDataBranchReclaim    bool
 	keepAutoIncrement        uint64
+	replacementTable         defines.TableIdentity
 	// lastInsertIDBaseline is the session-visible LAST_INSERT_ID when this
 	// statement started; a retry restores it.
 	lastInsertIDBaseline      uint64

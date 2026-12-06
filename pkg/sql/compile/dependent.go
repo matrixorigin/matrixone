@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"errors"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -100,6 +99,10 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 			return op, nil
 		}), nil
 	}
+	return c.compileTableSource(node)(nil), nil
+}
+
+func (c *Compile) compileTableSource(node *plan.Node) func(*plan.Expr) dependent.SourceFactory {
 	if node.ObjRef != nil {
 		c.appendMetaTables(node.ObjRef)
 	}
@@ -108,7 +111,7 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 	for i, col := range node.TableDef.Cols {
 		attrs[i], typs[i] = col.GetOriginCaseName(), col.Typ
 	}
-	return dependentSourceFactory(uint64(unsafe.Sizeof(table_scan.TableScan{})), func(proc *process.Process, sourceAllocation *mpool.MPool) (vm.Operator, error) {
+	open := func(proc *process.Process, sourceAllocation *mpool.MPool, filter *plan.Expr) (vm.Operator, error) {
 		ctx, txn := proc.Ctx, proc.GetTxnOperator()
 		if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil && !node.ScanSnapshot.TS.IsEmpty() && node.ScanSnapshot.TS.Less(txn.Txn().SnapshotTS) {
 			txn = txn.CloneSnapshotOp(*node.ScanSnapshot.TS)
@@ -130,11 +133,15 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 		if err != nil {
 			return nil, err
 		}
-		data, err := relation.Ranges(ctx, engine.RangesParam{PreAllocBlocks: 2, TxnOffset: c.TxnOffset, Policy: engine.Policy_CollectAllData})
+		ranges := engine.RangesParam{PreAllocBlocks: 2, TxnOffset: c.TxnOffset, Policy: engine.Policy_CollectAllData}
+		if filter != nil {
+			ranges.BlockFilters = []*plan.Expr{filter}
+		}
+		data, err := relation.Ranges(ctx, ranges)
 		if err != nil {
 			return nil, err
 		}
-		readers, err := relation.BuildReaders(ctx, proc, nil, data, 1, c.TxnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
+		readers, err := relation.BuildReaders(ctx, proc, filter, data, 1, c.TxnOffset, false, engine.Policy_CheckAll, engine.FilterHint{})
 		if err != nil || len(readers) != 1 {
 			for _, reader := range readers {
 				if reader != nil {
@@ -148,10 +155,16 @@ func (c *Compile) compileDependentSource(node *plan.Node) (dependent.SourceFacto
 		}
 		op := table_scan.NewArgument().WithTypes(typs)
 		op.OutputAllocation = sourceAllocation
+		op.FilterExprs = ranges.BlockFilters
 		op.Reader, op.Attrs, op.TableID = readers[0], attrs, node.TableDef.TblId
 		op.SetAnalyzeControl(int(node.NodeId), true)
 		return op, nil
-	}), nil
+	}
+	return func(filter *plan.Expr) dependent.SourceFactory {
+		return dependentSourceFactory(uint64(unsafe.Sizeof(table_scan.TableScan{})), func(proc *process.Process, mp *mpool.MPool) (vm.Operator, error) {
+			return open(proc, mp, filter)
+		})
+	}
 }
 
 // Admission precedes operator construction and source I/O. The factory hands
@@ -185,7 +198,7 @@ func dependentSourceFactory(metadata uint64, open func(*process.Process, *mpool.
 			err = vm.Prepare(s.op, proc)
 		}
 		if err != nil {
-			return nil, errors.Join(err, s.CloseWithCause(err))
+			return nil, joinAllocationLifecycleErrors(err, s.CloseWithCause(err))
 		}
 		return s, nil
 	}
@@ -199,6 +212,11 @@ type dependentNativeSource struct {
 	charged  uint64
 	closeErr error
 }
+
+var _ dependent.NativeSource = (*dependentNativeSource)(nil)
+
+// NativeOperator returns the operator Read runs.
+func (s *dependentNativeSource) NativeOperator() vm.Operator { return s.op }
 
 func (s *dependentNativeSource) Read(ctx context.Context) (*batch.Batch, error) {
 	if err := context.Cause(ctx); err != nil {
@@ -226,15 +244,15 @@ func (s *dependentNativeSource) CloseWithCause(cause error) error {
 		scan.Reader = nil
 	}
 	if closer, ok := s.op.(interface{ CloseReader() error }); ok {
-		err = errors.Join(err, closer.CloseReader())
+		err = joinAllocationLifecycleErrors(err, closer.CloseReader())
 	}
-	terminal := errors.Join(cause, err)
+	terminal := joinAllocationLifecycleErrors(cause, err)
 	vm.Reset(s.op, s.proc, terminal != nil, terminal)
 	vm.Free(s.op, s.proc, terminal != nil, terminal)
 	if owner, ok := s.op.(interface {
 		ClearAllocationAccount(*mpool.AllocationAccount) error
 	}); ok && s.account != nil {
-		err = errors.Join(err, owner.ClearAllocationAccount(s.account))
+		err = joinAllocationLifecycleErrors(err, owner.ClearAllocationAccount(s.account))
 	}
 	s.op.Release()
 	s.op = nil

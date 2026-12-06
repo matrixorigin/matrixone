@@ -20,6 +20,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -32,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/spillio"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -131,9 +133,8 @@ type container struct {
 	// input batch.  spillBucketOffsets identifies each bucket's sub-slice;
 	// keeping one array avoids the 32 independent append/growth paths used by
 	// the old scatter implementation.
-	spillBucketRowIds      []int32
-	spillBucketCounts      [spillNumBuckets]int32
-	spillBucketOffsets     [spillNumBuckets + 1]int32
+	spillBucketRowIds      []int64
+	spillBucketOffsets     [spillNumBuckets + 1]int64
 	spillBucketWriteRows   [spillNumBuckets]int64
 	spillKeyVecs           []*vector.Vector
 	spillBatchAllocation   *mpool.AccountBinding
@@ -149,6 +150,11 @@ type container struct {
 	// cached expression executors for spill (reused across batches)
 	spillExprExecs  []colexec.ExpressionExecutor
 	spillConditions []*plan.Expr
+
+	// domainSource is live from Prepare until this build completes it.
+	domainSource  *runtimefilter.LocalDomainSource
+	domainRows    int64
+	domainElapsed time.Duration
 }
 
 // spillFileBundle is deliberately owned by hashbuild. A bucket retains its
@@ -501,6 +507,14 @@ type HashBuild struct {
 	// retained key count. Zero keeps ordinary runtime-filter collection unchanged.
 	OptionalRuntimeFilterMaxKeyBytes int
 	SpillThreshold                   int64
+	// LocalDomain, bound by compile for one execution, receives the join key
+	// (Conditions[0]) of every input batch: this build is source LocalDomainID
+	// of the domain's LocalDomainSources, one per build of the join. Zero
+	// sources means this is the join's only build, copied per worker of its
+	// scope: each copy is source ParallelID of its MaxParallel.
+	LocalDomain        *runtimefilter.LocalDomain
+	LocalDomainID      int
+	LocalDomainSources int
 
 	IsDedup                   bool
 	DedupBuildKeepLast        bool
@@ -824,6 +838,9 @@ func (hashBuild *HashBuild) Reset(proc *process.Process, pipelineFailed bool, er
 		}
 		hashBuild.ctr.runtimeFilterDone = hashBuild.RuntimeFilterSpec != nil
 	}
+	// The domain belongs to this execution; compile binds a new one per run.
+	hashBuild.completeLocalDomain(true)
+	hashBuild.LocalDomain = nil
 	// Keep the terminal gate closed for this execution generation. Prepare is
 	// the only boundary that opens it for the next generation, which makes
 	// repeated Reset calls idempotent.
@@ -842,6 +859,8 @@ func (hashBuild *HashBuild) Free(proc *process.Process, pipelineFailed bool, err
 		}
 		hashBuild.publishBuildError(proc, err)
 	}
+	hashBuild.completeLocalDomain(true)
+	hashBuild.LocalDomain = nil
 	hashBuild.cleanupSpillFiles(proc)
 	hashBuild.ctr.spillFS = nil
 	hashBuild.ctr.hashmapBuilder.Free(proc)
