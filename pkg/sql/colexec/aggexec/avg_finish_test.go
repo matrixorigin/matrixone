@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"reflect"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -312,32 +311,6 @@ func TestAvgFromSumRoundsAtAvgScale(t *testing.T) {
 			}
 		}
 	}
-}
-
-// TestSumSharesAvgAccumulator checks the predicate against the executors:
-// SUM shares AVG's accumulator exactly when the first state vectors of their
-// executors have the same type.
-func TestSumSharesAvgAccumulator(t *testing.T) {
-	mp := mpool.MustNewZero()
-	defer mpool.DeleteMPool(mp)
-	// stateTypes is unexported, in the aggInfo every executor embeds.
-	firstState := func(exec AggFuncExec) types.T {
-		return types.T(reflect.ValueOf(exec).Elem().FieldByName("stateTypes").Index(0).FieldByName("Oid").Uint())
-	}
-	outcomes := map[bool]int{}
-	for _, arg := range avgFromSumArgs() {
-		sumExec := makeSumAvgExec(mp, true, AggIdOfSum, false, arg.typ)
-		avgExec := makeSumAvgExec(mp, false, AggIdOfAvg, false, arg.typ)
-		want := firstState(sumExec) == firstState(avgExec)
-		require.Equal(t, want, SumSharesAvgAccumulator(arg.typ), arg.typ.String())
-		outcomes[want]++
-		sumExec.Free()
-		avgExec.Free()
-	}
-	// SUM widens for INT32, Decimal64 of 17-18 digits and Decimal128 of
-	// 17-28 digits: six of the arguments.
-	require.Equal(t, 6, outcomes[false])
-	require.Equal(t, 22, outcomes[true])
 }
 
 // TestAvgFromSumIsNullWithoutValues: the count decides, whatever the sum

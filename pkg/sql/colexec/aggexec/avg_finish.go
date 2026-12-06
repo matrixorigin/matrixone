@@ -104,30 +104,6 @@ func AvgFromSumSupported(arg types.Type) bool {
 	return avgFinalFor(arg) != avgFinalNone
 }
 
-// SumSharesAvgAccumulator reports whether SUM over arg accumulates in the
-// type AVG's executor keeps its sum in, so that SUM does no more work per row
-// than the AVG it replaces. It is false where SUM widens: INT32 sums in
-// Decimal128 against AVG's int64, and Decimal64/Decimal128 of more than 16
-// digits sum in Decimal256 against AVG's Decimal128.
-func SumSharesAvgAccumulator(arg types.Type) bool {
-	var accumulator types.T
-	switch avgFinalFor(arg) {
-	case avgFinalFloat:
-		accumulator = types.T_float64
-	case avgFinalNativeInt:
-		accumulator = types.T_int64
-	case avgFinalNativeUint:
-		accumulator = types.T_uint64
-	case avgFinalDecimal128:
-		accumulator = types.T_decimal128
-	case avgFinalNarrow256, avgFinalDecimal256:
-		accumulator = types.T_decimal256
-	default:
-		return false
-	}
-	return SumReturnType([]types.Type{arg}).Oid == accumulator
-}
-
 // AvgFromSum returns, for each row of sums, AVG over arg given SUM over arg in
 // sums and the number of non-NULL arguments in counts: NULL when the count is
 // zero, otherwise the value AVG's executor computes from the same sum. The

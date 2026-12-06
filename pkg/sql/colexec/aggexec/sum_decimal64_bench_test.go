@@ -147,29 +147,34 @@ func BenchmarkSumDecimal64Fill(b *testing.B) {
 	}
 }
 
-// BenchmarkAvgDecimal64Fill measures what a group operator runs per input
-// row for AVG over a DECIMAL(15,2) column:
+// BenchmarkAvgFill measures what a group operator runs per input row for
+// AVG over DECIMAL(15,2), SMALLINT, INT, BIGINT and DOUBLE columns:
 //   - "avg": the AVG executor, which keeps a sum and a count;
 //   - "sum+count": SUM and COUNT, which the operator runs once each for any
 //     of SUM(x), COUNT(x) and AVG(x), finishing AVG from the two;
 //   - "sum,avg": the executor with a sum and a count twice, as SUM(x) beside
 //     AVG(x) ran before.
 //
-// The shapes are those of BenchmarkSumDecimal64Fill.
-func BenchmarkAvgDecimal64Fill(b *testing.B) {
-	const rows = 8192
-	type shape struct {
-		name   string
-		groups int
-		order  string
-	}
-	shapes := []shape{
-		{"scalar", 0, "bulk"},
+// The shapes are those of BenchmarkSumDecimal64Fill: fills of
+// hashmap.UnitLimit rows, a scalar AVG too ("groups=1"), and one group in
+// bulk as only the ordered ROLLUP path fills ("bulk").
+func BenchmarkAvgFill(b *testing.B) {
+	shapes := []avgBenchShape{
+		{"bulk", 0, "bulk"},
 		{"groups=1", 1, "random"}, {"groups=4", 4, "random"}, {"groups=32", 32, "random"},
 		{"groups=256", 256, "random"}, {"groups=8192", 8192, "random"}, {"groups=1048576", 1 << 20, "random"},
 		{"groups=4/runs", 4, "runs"}, {"groups=256/sorted", 256, "sorted"}, {"groups=8192/runs", 8192, "runs"},
 	}
-	typ := types.New(types.T_decimal64, 15, 2)
+	for _, typ := range []types.Type{
+		types.New(types.T_decimal64, 15, 2),
+		types.T_int16.ToType(), types.T_int32.ToType(), types.T_int64.ToType(), types.T_float64.ToType(),
+	} {
+		benchmarkAvgFill(b, typ, shapes)
+	}
+}
+
+func benchmarkAvgFill(b *testing.B, typ types.Type, shapes []avgBenchShape) {
+	const rows = 8192
 	group := func(id int64) func(mp *mpool.MPool) (AggFuncExec, error) {
 		return func(mp *mpool.MPool) (AggFuncExec, error) { return MakeGroupAgg(mp, id, false, nil, nil, typ) }
 	}
@@ -187,13 +192,13 @@ func BenchmarkAvgDecimal64Fill(b *testing.B) {
 	for _, mode := range []string{"plain", "nullable"} {
 		for _, tc := range shapes {
 			for _, kind := range kinds {
-				b.Run(mode+"/"+tc.name+"/"+kind.name, func(b *testing.B) {
+				b.Run(typ.String()+"/"+mode+"/"+tc.name+"/"+kind.name, func(b *testing.B) {
 					mp := mpool.MustNewZero()
 					defer mpool.DeleteMPool(mp)
 					vec := vector.NewVec(typ, mp)
 					defer vec.Free(mp)
 					for row := range rows {
-						if err := vector.AppendFixed(vec, types.Decimal64(row%1000), mode == "nullable" && row%17 == 0, mp); err != nil {
+						if err := vector.AppendAny(vec, avgBenchValue(typ, row%1000), mode == "nullable" && row%17 == 0, mp); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -256,4 +261,26 @@ func BenchmarkAvgDecimal64Fill(b *testing.B) {
 			}
 		}
 	}
+}
+
+type avgBenchShape struct {
+	name   string
+	groups int
+	order  string
+}
+
+// avgBenchValue is v as a value of typ.
+func avgBenchValue(typ types.Type, v int) any {
+	// typeswitch:partial the types BenchmarkAvgFill runs
+	switch typ.Oid {
+	case types.T_int16:
+		return int16(v)
+	case types.T_int32:
+		return int32(v)
+	case types.T_int64:
+		return int64(v)
+	case types.T_float64:
+		return float64(v) / 4
+	}
+	return types.Decimal64(v)
 }

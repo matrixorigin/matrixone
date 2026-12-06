@@ -52,8 +52,8 @@ type groupOutput struct {
 //
 // An AVG is finished from a SUM where AvgFromSum can do that, and where the
 // SUM and the COUNT together cost no more per row than the AVG executor did:
-// the query has the SUM anyway, or the SUM accumulates in the type that
-// executor keeps its sum in and has no count of its own (groupSumDecimal64).
+// the query has the SUM anyway, or the SUM runs on an executor with no count
+// and no per-row table of its own (groupSum128, groupSum64).
 // A list with a DISTINCT aggregate runs as it is.
 func PlanGroupAggregates(aggs []AggFuncExecExpression) GroupAggregates {
 	asIs := GroupAggregates{Run: aggs}
@@ -110,7 +110,7 @@ func avgFromSumOf(aggs []AggFuncExecExpression, i int) bool {
 	if !AvgFromSumSupported(arg) {
 		return false
 	}
-	if SumSharesAvgAccumulator(arg) && groupSumDecimal64(AggIdOfSum, false, []types.Type{arg}) {
+	if sum := []types.Type{arg}; groupSum128(AggIdOfSum, false, sum) || groupSum64(AggIdOfSum, false, sum) {
 		return true
 	}
 	for j := range aggs {
