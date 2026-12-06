@@ -51,10 +51,12 @@ select id,u,v,payload from cow_fake force index(ux) where u in (101,102) order b
 select id,u,v,payload from cow_fake force index(ix) where v in (201,202) order by id;
 select id,u,v,payload from cow_fake ignore index(ux,ix) order by id;
 -- A same-statement ADD INDEX must use the renamed single-column primary key.
-create table changed_pk_index(id int primary key, v int);
-insert into changed_pk_index values (1,10),(2,20);
+create table changed_pk_index(id int primary key, v int, payload int, key ix_existing(payload));
+insert into changed_pk_index values (1,10,100),(2,20,200);
 alter table changed_pk_index algorithm=copy, change column id id2 int, add index ix_v(v);
-insert into changed_pk_index values (1,30);
+show create table changed_pk_index;
+insert into changed_pk_index values (1,30,300);
+select id2,payload from changed_pk_index force index(ix_existing) where payload=200;
 select id2,v from changed_pk_index force index(ix_v) where v=10;
 select id2,v from changed_pk_index order by id2;
 

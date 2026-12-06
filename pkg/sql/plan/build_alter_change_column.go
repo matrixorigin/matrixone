@@ -358,12 +358,14 @@ func buildColumnAndConstraint(
 		}
 		for _, indexInfo := range targetTableDef.Indexes {
 			for j, partCol := range indexInfo.Parts {
-				partCol = catalog.ResolveAlias(partCol)
-				if partCol == oldCol.Name {
+				if catalog.ResolveAlias(partCol) == oldCol.Name {
 					if _, err := renameIndexPrefixLengthMetadata(indexInfo, oldCol.Name, newColName); err != nil {
 						return nil, err
 					}
 					indexInfo.Parts[j] = newColName
+					if catalog.IsAlias(partCol) {
+						indexInfo.Parts[j] = catalog.CreateAlias(newColName)
+					}
 				}
 			}
 		}
