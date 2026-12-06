@@ -724,18 +724,23 @@ func (itr *intHashMapIterator) Find(start, count int, vecs []*vector.Vector) ([]
 	hasNonMatching := markNonMatchingNaNs(
 		vecs, start, count, itr.zValues[:count], itr.nonMatching,
 	)
-	if itr.mp.direct != nil {
-		itr.mp.direct.FindBatch(itr.keys[:count], itr.values[:count])
-	} else {
-		copy(itr.hashes[:count], zeroUint64[:count])
-		itr.mp.hashMap.FindBatch(count, itr.hashes[:count], unsafe.Pointer(&itr.keys[0]), itr.values[:count])
-	}
+	itr.findEncodedKeys(count)
 	if hasNonMatching {
 		finishNonMatchingKeys(
 			vecs, start, itr.values[:count], itr.zValues[:count], itr.nonMatching,
 		)
 	}
 	return itr.values[:count], itr.zValues[:count], nil
+}
+
+// findEncodedKeys probes the nonempty prefix prepared by the caller.
+func (itr *intHashMapIterator) findEncodedKeys(count int) {
+	if itr.mp.direct != nil {
+		itr.mp.direct.FindBatch(itr.keys[:count], itr.values[:count])
+		return
+	}
+	clear(itr.hashes[:count])
+	itr.mp.hashMap.FindBatch(count, itr.hashes[:count], unsafe.Pointer(&itr.keys[0]), itr.values[:count])
 }
 
 func (itr *transactionalIntIterator) Find(
