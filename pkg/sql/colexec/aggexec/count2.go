@@ -138,9 +138,24 @@ func (exec *countColumnExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) e
 	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
-// countPackedGroups is the largest state that countPacked counts: one byte
-// of a register for each group.
-const countPackedGroups = 8
+const (
+	// countTableSlots is the size of a local count table. Slot 0 takes the
+	// rows that do not count; slot g takes group id g.
+	countTableSlots = 32
+	countTableMask  = countTableSlots - 1
+	// countTableGroups is the largest state that counts through local
+	// tables.
+	countTableGroups = countTableSlots - 1
+	// countTableRows keeps the uint16 counters of the four tables, which
+	// take the rows in turn, from wrapping.
+	countTableRows = 1 << 16
+	// countMinRows is the batch size from which the loops that count four
+	// rows at a time pay for their setup.
+	countMinRows = 16
+)
+
+// countTables are four local count tables that take the rows in turn.
+type countTables [4][countTableSlots]uint16
 
 // countRows adds one to the count of each group in groups that is matched.
 // It is the COUNT of a batch without NULLs: COUNT(*), and COUNT(col) when the
@@ -148,16 +163,17 @@ const countPackedGroups = 8
 //
 // Adding one to a group's count in the state waits for the add before it to
 // the same count, so rows of one group in a row count several times slower
-// than rows of different groups. A state in one chunk therefore keeps the
-// counts that repeat in registers: countPacked for a few groups, which repeat
-// whatever their order, and countRuns otherwise.
+// than rows of different groups. A state in one chunk therefore counts four
+// rows at a time and keeps what repeats out of the state: a run of one group
+// in a register, and the rows of a state of few groups, which repeat within
+// a few rows whatever their order, in local tables.
 func (ae *aggExec) countRows(groups []uint64) {
-	if len(ae.state) == 1 {
+	if len(ae.state) == 1 && len(groups) >= countMinRows {
 		vals := chunkArr[int64](ae.state[0].vecs[0])[:ae.state[0].length]
-		if len(vals) <= countPackedGroups {
-			countPacked(vals, groups)
+		if len(vals) <= countTableGroups {
+			countFewGroups(vals, groups)
 		} else {
-			countRuns(vals, groups)
+			countManyGroups(vals, groups)
 		}
 		return
 	}
@@ -177,50 +193,68 @@ func (ae *aggExec) countRows(groups []uint64) {
 	}
 }
 
-// countPacked counts the rows of at most countPackedGroups groups in the
-// bytes of two registers, which take the rows in turn, and adds the bytes to
-// vals before one can pass 255. An unmatched row shifts its one out of the
-// register.
-func countPacked(vals []int64, groups []uint64) {
+// countFewGroups counts into vals, the state of at most countTableGroups
+// groups. Four rows of one group lengthen a run; other rows go to the local
+// tables.
+func countFewGroups(vals []int64, groups []uint64) {
+	// The run is kept in two variables so that it stays in registers.
+	var runGroup uint64
+	var runRows int64
 	for len(groups) > 0 {
-		part := groups[:min(len(groups), 2*math.MaxUint8)]
+		part := groups[:min(len(groups), countTableRows)]
 		groups = groups[len(part):]
-		var even, odd uint64
+		var local countTables
 		i := 0
-		for ; i+2 <= len(part); i += 2 {
-			even += 1 << ((part[i] - 1) << 3)
-			odd += 1 << ((part[i+1] - 1) << 3)
+		for ; i+4 <= len(part); i += 4 {
+			a, b, c, d := part[i], part[i+1], part[i+2], part[i+3]
+			if (a^b)|(a^c)|(a^d) == 0 {
+				if a != runGroup {
+					if runGroup != GroupNotMatched {
+						vals[runGroup-1] += runRows
+					}
+					runGroup, runRows = a, 0
+				}
+				runRows += 4
+				continue
+			}
+			local[0][a&countTableMask]++
+			local[1][b&countTableMask]++
+			local[2][c&countTableMask]++
+			local[3][d&countTableMask]++
 		}
-		if i < len(part) {
-			even += 1 << ((part[i] - 1) << 3)
+		for _, group := range part[i:] {
+			local[0][group&countTableMask]++
 		}
-		for g := range vals {
-			vals[g] += int64(even>>(uint(g)<<3)&math.MaxUint8) + int64(odd>>(uint(g)<<3)&math.MaxUint8)
-		}
+		local.addTo(vals)
+	}
+	if runGroup != GroupNotMatched {
+		vals[runGroup-1] += runRows
 	}
 }
 
-// countRuns counts into vals, one state chunk, four rows at a time. Four
-// rows of the group before them, or of one group, only lengthen a run that a
-// register counts; any other four rows each add one to their group.
-func countRuns(vals []int64, groups []uint64) {
-	var prev uint64 // the group of the last run
-	var run int64   // its rows not yet in vals
+// addTo adds the tables to vals.
+func (local *countTables) addTo(vals []int64) {
+	for g := range vals {
+		vals[g] += int64(local[0][g+1]) + int64(local[1][g+1]) + int64(local[2][g+1]) + int64(local[3][g+1])
+	}
+}
+
+// countManyGroups counts into vals, one state chunk. Four rows of one group
+// lengthen a run; other rows each add one to their group.
+func countManyGroups(vals []int64, groups []uint64) {
+	var runGroup uint64
+	var runRows int64
 	i := 0
 	for ; i+4 <= len(groups); i += 4 {
 		a, b, c, d := groups[i], groups[i+1], groups[i+2], groups[i+3]
-		if (a^prev)|(b^prev)|(c^prev)|(d^prev) == 0 {
-			run += 4
-			continue
-		}
-		if run != 0 {
-			if prev != GroupNotMatched {
-				vals[prev-1] += run
-			}
-			run = 0
-		}
 		if (a^b)|(a^c)|(a^d) == 0 {
-			prev, run = a, 4
+			if a != runGroup {
+				if runGroup != GroupNotMatched {
+					vals[runGroup-1] += runRows
+				}
+				runGroup, runRows = a, 0
+			}
+			runRows += 4
 			continue
 		}
 		if a != GroupNotMatched {
@@ -236,8 +270,8 @@ func countRuns(vals []int64, groups []uint64) {
 			vals[d-1]++
 		}
 	}
-	if run != 0 && prev != GroupNotMatched {
-		vals[prev-1] += run
+	if runGroup != GroupNotMatched {
+		vals[runGroup-1] += runRows
 	}
 	for _, group := range groups[i:] {
 		if group != GroupNotMatched {
@@ -248,40 +282,22 @@ func countRuns(vals []int64, groups []uint64) {
 
 // countNonNullRows adds one to the count of each group in groups that is
 // matched and whose row, offset+i, is not in nulls. It is the COUNT(col) of
-// a batch that has NULLs. It takes the rows of one bitmap word at a time: a
-// word without NULLs counts as a batch without NULLs does.
+// a batch that has NULLs. A state in one chunk takes the rows of one bitmap
+// word at a time: a word without NULLs counts as a batch without NULLs does.
 func (ae *aggExec) countNonNullRows(groups []uint64, offset int, nulls *bitmap.Bitmap) {
-	for len(groups) > 0 {
-		bit := uint(offset) & 63
-		part := groups[:min(len(groups), 64-int(bit))]
-		// Bit i of word is row i of part.
-		word := nulls.Word(offset>>6) >> bit
-		if word == 0 {
-			ae.countRows(part)
+	if len(ae.state) == 1 && len(groups) >= countMinRows {
+		vals := chunkArr[int64](ae.state[0].vecs[0])[:ae.state[0].length]
+		if len(vals) <= countTableGroups {
+			countFewGroupsNonNull(vals, groups, offset, nulls)
 		} else {
-			ae.countRowsExcept(part, word)
-		}
-		groups = groups[len(part):]
-		offset += len(part)
-	}
-}
-
-// countRowsExcept adds one to the count of each group in groups, at most 64
-// rows, that is matched and whose bit in nulls is clear.
-func (ae *aggExec) countRowsExcept(groups []uint64, nulls uint64) {
-	if len(ae.state) == 1 {
-		vals := chunkArr[int64](ae.state[0].vecs[0])
-		for i, group := range groups {
-			if group != GroupNotMatched {
-				vals[group-1] += int64(^nulls >> uint(i) & 1)
-			}
+			countManyGroupsNonNull(vals, groups, offset, nulls)
 		}
 		return
 	}
 	lastX := -1
 	var vals []int64
 	for i, group := range groups {
-		if group == GroupNotMatched {
+		if group == GroupNotMatched || nulls.Contains(uint64(offset+i)) {
 			continue
 		}
 		g := group - 1
@@ -290,7 +306,67 @@ func (ae *aggExec) countRowsExcept(groups []uint64, nulls uint64) {
 			lastX = x
 			vals = chunkArr[int64](ae.state[x].vecs[0])
 		}
-		vals[g&aggBatchSizeMask] += int64(^nulls >> uint(i) & 1)
+		vals[g&aggBatchSizeMask]++
+	}
+}
+
+// countWord returns the rows of groups that share the bitmap word of the
+// row offset, and that word with the row at bit 0.
+func countWord(groups []uint64, offset int, nulls *bitmap.Bitmap) ([]uint64, uint64) {
+	bit := uint(offset) & 63
+	return groups[:min(len(groups), 64-int(bit))], nulls.Word(offset>>6) >> bit
+}
+
+// countFewGroupsNonNull counts into vals, the state of at most
+// countTableGroups groups, through the local tables. A NULL row goes to
+// slot 0.
+func countFewGroupsNonNull(vals []int64, groups []uint64, offset int, nulls *bitmap.Bitmap) {
+	for len(groups) > 0 {
+		rows := groups[:min(len(groups), countTableRows)]
+		groups = groups[len(rows):]
+		var local countTables
+		for len(rows) > 0 {
+			part, word := countWord(rows, offset, nulls)
+			if word == 0 {
+				i := 0
+				for ; i+4 <= len(part); i += 4 {
+					local[0][part[i]&countTableMask]++
+					local[1][part[i+1]&countTableMask]++
+					local[2][part[i+2]&countTableMask]++
+					local[3][part[i+3]&countTableMask]++
+				}
+				for _, group := range part[i:] {
+					local[0][group&countTableMask]++
+				}
+			} else {
+				for i, group := range part {
+					// All ones for a row that is not NULL.
+					keep := -(^word >> uint(i) & 1)
+					local[i&3][group&countTableMask&keep]++
+				}
+			}
+			rows = rows[len(part):]
+			offset += len(part)
+		}
+		local.addTo(vals)
+	}
+}
+
+// countManyGroupsNonNull counts into vals, one state chunk.
+func countManyGroupsNonNull(vals []int64, groups []uint64, offset int, nulls *bitmap.Bitmap) {
+	for len(groups) > 0 {
+		part, word := countWord(groups, offset, nulls)
+		if word == 0 {
+			countManyGroups(vals, part)
+		} else {
+			for i, group := range part {
+				if group != GroupNotMatched {
+					vals[group-1] += int64(^word >> uint(i) & 1)
+				}
+			}
+		}
+		groups = groups[len(part):]
+		offset += len(part)
 	}
 }
 
