@@ -83,8 +83,13 @@ func validateIvfflatIncludeColumns(ctx planplugin.CompilerContext, indexInfo *tr
 		}
 		seen[name] = struct{}{}
 
-		if !catalogplugin.SupportsIncludeColumnType(ivfflatCatalogHooks, types.T(colMap[name].Typ.Id)) {
-			return moerr.NewNotSupportedf(ctx.GetContext(), "INCLUDE column '%s' has unsupported type %s", origin, types.T(colMap[name].Typ.Id).String())
+		// a RuneX column is checked as the CHAR / VARCHAR it stands for
+		declared := types.T(colMap[name].Typ.Id)
+		if declared.IsRune() {
+			declared = types.New(declared, colMap[name].Typ.Width, colMap[name].Typ.Scale).DeclaredType().Oid
+		}
+		if !catalogplugin.SupportsIncludeColumnType(ivfflatCatalogHooks, declared) {
+			return moerr.NewNotSupportedf(ctx.GetContext(), "INCLUDE column '%s' has unsupported type %s", origin, declared.String())
 		}
 	}
 	return nil

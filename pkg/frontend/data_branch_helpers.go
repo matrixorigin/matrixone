@@ -546,6 +546,13 @@ func formatValIntoStringWithFloatCast(
 		buf.WriteString("NULL")
 		return nil
 	}
+	if t.Oid.IsRune() {
+		// a RuneX is written as the CHAR / VARCHAR text it stands for
+		if text, ok := types.AppendRuneValueUTF8(nil, val); ok {
+			val = text
+		}
+		t = t.RuneStringType()
+	}
 
 	var scratch [64]byte
 
@@ -944,6 +951,10 @@ func compareTupleValueWithVector(val any, vec *vector.Vector, rowIdx int) (int, 
 }
 
 func compareValueFromVector(vec *vector.Vector, rowIdx int) (any, error) {
+	if vec.GetType().Oid.IsRune() {
+		// the text of the CHAR(N) / VARCHAR(N) it stands for
+		return types.AppendRawRuneUTF8([]byte{}, vec.GetRawBytesAt(rowIdx)), nil
+	}
 	switch vec.GetType().Oid {
 	case types.T_json:
 		return types.DecodeJson(vec.GetBytesAt(rowIdx)), nil
@@ -1023,6 +1034,18 @@ func compareValueFromVector(vec *vector.Vector, rowIdx int) (any, error) {
 }
 
 func normalizeCompareValue(typ types.Type, val any) (any, error) {
+	if typ.Oid.IsRune() {
+		// compareValueFromVector reads a RuneX as its UTF-8 text
+		switch v := val.(type) {
+		case []byte:
+			return v, nil
+		case string:
+			return []byte(v), nil
+		}
+		if text, ok := types.AppendRuneValueUTF8([]byte{}, val); ok {
+			return text, nil
+		}
+	}
 	if typ.Oid.IsLowPrecisionFloat() {
 		// compareValueFromVector widens these to float32
 		if v, ok := val.(interface{ ToFloat32() float32 }); ok {

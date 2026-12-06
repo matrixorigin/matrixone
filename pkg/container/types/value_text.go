@@ -98,6 +98,14 @@ func AppendValueText(buf []byte, t Type, v any, loc *time.Location) []byte {
 		return append(buf, v.(Enum).String()...)
 	case T_uuid:
 		return append(buf, v.(Uuid).String()...)
+	case T_rune1:
+		return RuneToBytes(buf, v.(Rune1))
+	case T_rune2:
+		return RuneToBytes(buf, v.(Rune2))
+	case T_rune3:
+		return RuneToBytes(buf, v.(Rune3))
+	case T_rune4:
+		return RuneToBytes(buf, v.(Rune4))
 	case T_TS:
 		return append(buf, v.(TS).ToString()...)
 	case T_Rowid:

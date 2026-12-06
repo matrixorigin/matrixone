@@ -517,7 +517,8 @@ func (f *fuzzyCheck) format(toCheck *vector.Vector) ([]string, error) {
 	// for table that like CREATE TABLE t1( b CHAR(10), PRIMARY KEY);
 	// with : insert into t1 values('ab'), ('ab');
 	// background SQL condition should be b='ab' instead of b=ab, as well as time types
-	switch typ.Oid {
+	// (a RuneX key is quoted as the CHAR / VARCHAR it stands for)
+	switch typ.DeclaredType().Oid {
 	// date and time
 	case types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year:
 		for i, str := range ss {

@@ -2624,7 +2624,8 @@ func sqlEqualStringLiteral(typ plan.Type, lit *plan.Literal) (*plan.Literal, boo
 	var canonical []byte
 	if types.IsUnicodeCollation(charset) {
 		canonical = types.CollationKeyOrOriginal(charset, []byte(value.Sval))
-	} else if types.T(typ.Id) == types.T_char {
+	} else if makeTypeByPlan2Type(typ).DeclaredType().Oid == types.T_char {
+		// a RuneX CHAR stores its value trimmed, like CHAR
 		canonical = []byte(strings.TrimRight(value.Sval, " "))
 	} else {
 		return lit, false
