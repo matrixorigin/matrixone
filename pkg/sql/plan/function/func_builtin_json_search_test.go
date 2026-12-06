@@ -501,3 +501,30 @@ func TestJSONSearchReservesTemporaryPathsInResultAccount(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONSearchBinaryMatcherUsesResultAccount(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	pattern := strings.Repeat("x", 8192)
+	fc := NewFunctionTestCase(proc, []FunctionTestInput{
+		NewFunctionTestInput(types.T_varchar.ToType(), []string{`["x"]`}, nil),
+		NewFunctionTestConstInput(types.T_varchar.ToType(), []string{"one"}, nil),
+		NewFunctionTestConstInput(types.T_varbinary.ToType(), []string{pattern}, nil),
+	}, NewFunctionTestResult(types.T_json.ToType(), false, nil, nil), JSONSearch)
+	defer fc.Free()
+
+	registry, err := mpool.NewAllocationAccountRegistry(1, 32)
+	require.NoError(t, err)
+	account, err := registry.Open(8 << 10)
+	require.NoError(t, err)
+	pool, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+	require.NoError(t, err)
+	out := vector.NewFunctionResultWrapper(types.T_json.ToType(), pool)
+	defer func() {
+		out.Free()
+		require.Zero(t, account.Snapshot().Used)
+	}()
+	require.NoError(t, out.PreExtendAndReset(1))
+	used := account.Snapshot().Used
+	require.ErrorIs(t, JSONSearch(fc.parameters, out, proc, 1), mpool.ErrAllocationAccountCapacity)
+	require.Equal(t, used, account.Snapshot().Used)
+}

@@ -27,6 +27,12 @@ null
 SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), 'z%界tail')), 'one', CONCAT('%', REPEAT('e', 1024), 'z!%%_tail') COLLATE utf8mb4_unicode_ci, '!') AS unicode_interior_match;
 ➤ unicode_interior_match[-1,2147483647,0]  𝄀
 "$[0]"
+SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), '界')), 'one', CONCAT('%', REPEAT('e', 1024), '_z!_%') COLLATE utf8mb4_unicode_ci, '!') AS unicode_mixed_nonmatch;
+➤ unicode_mixed_nonmatch[-1,2147483647,0]  𝄀
+null
+SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), '界z_')), 'one', CONCAT('%', REPEAT('e', 1024), '_z!_%') COLLATE utf8mb4_unicode_ci, '!') AS unicode_mixed_match;
+➤ unicode_mixed_match[-1,2147483647,0]  𝄀
+"$[0]"
 SELECT JSON_SEARCH('["ABC"]', 'one', _utf8mb4'abc' COLLATE utf8mb4_bin) AS binary_mismatch;
 ➤ binary_mismatch[-1,2147483647,0]  𝄀
 null

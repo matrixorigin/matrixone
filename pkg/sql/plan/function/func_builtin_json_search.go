@@ -441,7 +441,8 @@ func JSONSearch(
 	var reserve func(uint64) (func(), error)
 	// An expression can attach its account to the result while the process
 	// still holds the base pool.
-	if mp := rs.MPool(); mp.IsView() {
+	mp := rs.MPool()
+	if mp.IsView() {
 		reserve = func(size uint64) (func(), error) {
 			lease, err := mp.ReservePinnedCapacity(size)
 			if err != nil {
@@ -453,7 +454,7 @@ func JSONSearch(
 	var prepareMatcher func([]byte) (func([]byte) (bool, error), error)
 	switch {
 	case binaryPattern:
-		compiled := compiledByteLikePattern{mp: proc.Mp(), ctx: proc.Ctx}
+		compiled := compiledByteLikePattern{mp: mp, ctx: proc.Ctx}
 		defer compiled.free()
 		prepareMatcher = func(term []byte) (func([]byte) (bool, error), error) {
 			if err := compiled.reset(term, escapeBytes, escapeEnabled); err != nil {

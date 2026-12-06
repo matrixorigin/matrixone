@@ -782,7 +782,11 @@ func TestMatchRuneLikeUsesConstantScratch(t *testing.T) {
 	literal := []byte(strings.Repeat("a", 1<<20))
 	value := []byte("prefix" + string(literal) + "é")
 	pattern := []byte("%" + string(literal) + "_")
-	for _, pair := range [][2][]byte{{literal, literal}, {value, pattern}} {
+	wildcards := [2][]byte{
+		[]byte(strings.Repeat("é", 16384)),
+		[]byte("%" + strings.Repeat("_", 16384) + "%"),
+	}
+	for _, pair := range [][2][]byte{{literal, literal}, {value, pattern}, wildcards} {
 		allocs := testing.AllocsPerRun(3, func() {
 			got, err := MatchRuneLike(t.Context(), pair[0], pair[1], '!', true, nil, nil)
 			if err != nil || !got {
@@ -806,7 +810,7 @@ func TestMatchRuneLikeUsesConstantScratch(t *testing.T) {
 }
 
 func TestMatchUCA400LikeAgainstWeightedMatcher(t *testing.T) {
-	patterns := []string{"", "e", "ss", "ß", "a!%", "%_%_ß", "a%é%_", "a!", "!!", "_", "🧪", "\uffff", "\u0301", "\ufffd", "\xff"}
+	patterns := []string{"", "e", "ss", "ß", "a!%", "%_%_ß", "%%%_é%%_", "%_e%ß", "%e_!%%", "a%é%_", "a!", "!!", "_", "🧪", "\uffff", "\u0301", "\ufffd", "\xff"}
 	values := []string{"", "É", "SS", "ß", "a%", "aaÉß", "aÉx!", "a!", "!", "🧪", "🔬", "\uffff", "\ufffd", "\u0300", "\u0301", "\xff", "\xfe"}
 	for _, pattern := range patterns {
 		for _, escapeEnabled := range []bool{false, true} {
@@ -866,6 +870,25 @@ func TestMatchUCA400LikeInteriorLiteral(t *testing.T) {
 		}
 		if strings.HasPrefix(tc.pattern, "%"+prefix) && (peak == 0 || peak > uint64(len(tc.pattern))*12) {
 			t.Fatalf("reserved %d bytes of scratch for %d pattern bytes", peak, len(tc.pattern))
+		}
+	}
+}
+
+func TestMatchUCA400LikeInteriorMixedSegment(t *testing.T) {
+	subject := strings.Repeat("É", 4096)
+	pattern := []byte("%" + strings.Repeat("e", 1024) + "_z!_%")
+	for _, tc := range []likeWeightCase{
+		{value: subject + "界"},
+		{value: subject + "界z_", want: true},
+	} {
+		var active uint64
+		reserve := func(capacity uint64) (func(), error) {
+			active += capacity
+			return func() { active -= capacity }, nil
+		}
+		got, err := MatchUCA400Like(t.Context(), []byte(tc.value), pattern, '!', true, reserve)
+		if err != nil || got != tc.want || active != 0 {
+			t.Fatalf("mixed segment matched %t, error %v, retained %d bytes; want %t", got, err, active, tc.want)
 		}
 	}
 }

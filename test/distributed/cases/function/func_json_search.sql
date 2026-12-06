@@ -11,6 +11,8 @@ SELECT JSON_SEARCH('["ABC"]', 'one', _utf8mb4'abc' COLLATE utf8mb4_general_ci) A
 SELECT JSON_SEARCH('["É"]', 'one', _utf8mb4'e' COLLATE utf8mb4_unicode_ci) AS unicode_ci_match;
 SELECT JSON_SEARCH(JSON_ARRAY(REPEAT(_utf8mb4'É', 4096)), 'one', CONCAT('%', REPEAT('e', 1024), 'z%') COLLATE utf8mb4_unicode_ci) AS unicode_interior_nonmatch;
 SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), 'z%界tail')), 'one', CONCAT('%', REPEAT('e', 1024), 'z!%%_tail') COLLATE utf8mb4_unicode_ci, '!') AS unicode_interior_match;
+SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), '界')), 'one', CONCAT('%', REPEAT('e', 1024), '_z!_%') COLLATE utf8mb4_unicode_ci, '!') AS unicode_mixed_nonmatch;
+SELECT JSON_SEARCH(JSON_ARRAY(CONCAT(REPEAT(_utf8mb4'É', 4096), '界z_')), 'one', CONCAT('%', REPEAT('e', 1024), '_z!_%') COLLATE utf8mb4_unicode_ci, '!') AS unicode_mixed_match;
 SELECT JSON_SEARCH('["ABC"]', 'one', _utf8mb4'abc' COLLATE utf8mb4_bin) AS binary_mismatch;
 SELECT JSON_SEARCH('["ABC"]', 'one', _utf8mb4'abc') AS coercible_mismatch;
 SELECT JSON_SEARCH('["ABC"]', 'one', _utf8mb4'abc', _utf8mb4'!' COLLATE utf8mb4_general_ci) AS escape_general_ci;
