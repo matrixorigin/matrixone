@@ -83,6 +83,26 @@ func (c *Compile) Compile(
 	execTopContext context.Context,
 	queryPlan *plan.Plan,
 	resultWriteBack func(batch *batch.Batch, crs *perfcounter.CounterSet) error) (err error) {
+	var requirements []plan2.PublishedViewBindingRequirement
+	if g := c.publishedView; g != nil {
+		if g.compiled || g.plan != queryPlan {
+			return moerr.NewInternalError(execTopContext, "published view execution cannot compile another plan")
+		}
+		// A failed admission still consumes this handoff. Restoring the
+		// snapshot must not make an earlier authorization reusable.
+		g.compiled = true
+		if err = g.checkTxn(execTopContext, c.proc.GetTxnOperator()); err != nil {
+			return err
+		}
+		requirements = g.requirements
+	}
+	streams, err := plan2.ValidatePublishedViewStreams(execTopContext, queryPlan.GetQuery(), requirements)
+	if err != nil {
+		return err
+	}
+	if c.publishedView != nil {
+		c.publishedView.streams = streams
+	}
 	c.beginSchedulingTraceAttempt()
 
 	// clear the last query context to avoid process reuse.
@@ -165,7 +185,11 @@ func (c *Compile) Compile(
 		}
 	}
 
-	return c.proc.GetQueryContextError()
+	err = c.proc.GetQueryContextError()
+	if err == nil && c.publishedView != nil {
+		c.publishedView.ready = true
+	}
+	return err
 }
 
 const indexDDLPlanCompiledFault = "index-ddl-plan-compiled"
@@ -193,6 +217,15 @@ func triggerStatementPlanCompiledFault(ctx context.Context, queryPlan *plan.Plan
 // Run executes the pipeline and returns the result.
 func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var txnOperator = c.proc.GetTxnOperator()
+	if g := c.publishedView; g != nil {
+		if !g.ready || g.started {
+			return nil, moerr.NewInternalError(c.proc.Ctx, "published view execution is single use")
+		}
+		g.started = true
+		if err = g.checkTxn(c.proc.Ctx, txnOperator); err != nil {
+			return nil, err
+		}
+	}
 
 	// init context for pipeline.
 	c.proc.ResetQueryContext()
@@ -438,7 +471,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 			}
 		}
 		var smaller *importDOPRetryError
-		if errors.As(err, &smaller) {
+		if c.publishedView == nil && errors.As(err, &smaller) {
 			if finishErr := finishAllocationAttempt(); finishErr != nil {
 				return nil, errors.Join(err, finishErr)
 			}

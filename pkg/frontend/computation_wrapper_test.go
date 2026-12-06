@@ -1007,6 +1007,9 @@ func TestInitExecuteStmtParamRebuildsWhenProtocolVersionChanges(t *testing.T) {
 			defer prepareStmt.Close()
 			require.Equal(t, test.from, prepareStmt.protocolVersion)
 			oldPlan := prepareStmt.PreparePlan
+			execCtx.cw = cw
+			cw.protocolVersion = test.from
+			cw.indexStats = []indexPrefixDependency{{}}
 
 			rt.SetGlobalVariables(moruntime.MOProtocolVersion, test.to)
 			retComp, retPlan, retStmt, _, _, err := initExecuteStmtParam(
@@ -1017,6 +1020,8 @@ func TestInitExecuteStmtParamRebuildsWhenProtocolVersionChanges(t *testing.T) {
 			require.NotNil(t, retStmt)
 			require.NotSame(t, oldPlan, prepareStmt.PreparePlan)
 			require.Equal(t, test.to, prepareStmt.protocolVersion)
+			require.Equal(t, test.to, cw.protocolVersion)
+			require.Empty(t, cw.indexStats)
 		})
 	}
 }

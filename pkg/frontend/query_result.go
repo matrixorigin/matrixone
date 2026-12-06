@@ -387,6 +387,9 @@ func saveQueryResult(ctx context.Context, ses *Session,
 
 // saveQueryResult2 saves the data from the engine.
 func saveQueryResult2(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat *batch.Batch) error {
+	if wrapper, ok := execCtx.cw.(*TxnComputationWrapper); ok && wrapper.publishedView != nil {
+		return nil
+	}
 	ses := execCtx.ses.(*Session)
 	if canSaveQueryResult(execCtx.reqCtx, ses) {
 		newCtx := perfcounter.AttachS3RequestKey(execCtx.reqCtx, crs)

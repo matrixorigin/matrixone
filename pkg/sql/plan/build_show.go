@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -328,15 +330,13 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	}
 
 	subName := dbName
-	sub, err := ctx.GetSubscriptionMeta(dbName, snapshot)
+	sub, sourceID, _, err := subscriptionShowMetadata(ctx, dbName, snapshot, false)
 	if err != nil {
 		return nil, err
 	}
 	if sub != nil {
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
-		ctx.SetQueryingSubscription(sub)
-		defer func() { ctx.SetQueryingSubscription(nil) }()
 	}
 
 	mustShowTable := "tbl.relname = 'mo_database' or tbl.relname = 'mo_tables' or tbl.relname = 'mo_columns'"
@@ -353,13 +353,7 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	sql := visibility + fmt.Sprintf("SELECT tbl.relname as %s %s FROM %s WHERE tbl.reldatabase = %s and tbl.relname != '%s' and tbl.relname not like '%s' and %s and tbl.relname != '%s' and tbl.relkind != '%s' and (%s)",
 		sqlquote.Ident("Tables_in_"+subName), tableType, from, sqlquote.String(dbName), catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.NonTemporaryTableSQLPredicate("tbl"), catalog.MO_ACCOUNT_LOCK, catalog.SystemPartitionRel, accountClause)
 
-	// Do not show views in sub-db
-	if sub != nil {
-		sql += fmt.Sprintf(" and tbl.relkind != '%s'", catalog.SystemViewRel)
-		if sub.Tables != pubsub.TableAll {
-			sql += fmt.Sprintf(" and tbl.relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
-		}
-	}
+	sql += showSubscriptionObjects(sub, sourceID, "tbl.")
 
 	// Do not show sequences.
 	sql += fmt.Sprintf(" and tbl.relkind != '%s'", catalog.SystemSequenceRel)
@@ -367,20 +361,56 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 	// Order by relname
 	sql += fmt.Sprintf(" ORDER BY tbl.%s", catalog.SystemRelAttr_Name)
 
-	ddlType := plan.DataDefinition_SHOW_TABLES
+	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Tables_in_"+subName, true)
+}
 
-	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+// subscriptionShowMetadata keeps the source database ID out of the wire
+// metadata. Contexts that cannot prove the source retain legacy visibility.
+func subscriptionShowMetadata(ctx CompilerContext, db string, snapshot *Snapshot, withOwners bool) (*SubscriptionMeta, uint64, map[uint32]string, error) {
+	if c, ok := ctx.(interface {
+		GetSubscriptionShowMetadata(string, *Snapshot, bool) (*SubscriptionMeta, uint64, map[uint32]string, error)
+	}); ok {
+		return c.GetSubscriptionShowMetadata(db, snapshot, withOwners)
 	}
+	sub, err := ctx.GetSubscriptionMeta(db, snapshot)
+	return sub, 0, nil, err
+}
 
-	if stmt.Like != nil {
-		// append filter [AND relname like stmt.Like] to WHERE clause
-		likeExpr := stmt.Like
-		likeExpr.Left = tree.NewUnresolvedColName("relname")
-		return returnByLikeAndSQL(ctx, sql, likeExpr, ddlType)
+// Named publications expose their own listed views, not their definitions or
+// dependencies. Wildcard subscriptions retain their legacy visibility.
+func showSubscriptionObjects(sub *SubscriptionMeta, sourceID uint64, prefix string) string {
+	if sub == nil {
+		return ""
 	}
+	if sub.Tables == pubsub.TableAll {
+		return fmt.Sprintf(" and %srelkind != '%s'", prefix, catalog.SystemViewRel)
+	}
+	return fmt.Sprintf(" and %srelname in (%s) and (%srelkind != '%s' or (%s))",
+		prefix, publicationShowNames(sub), prefix, catalog.SystemViewRel, publishedViewSourcePredicate(sub, sourceID, prefix))
+}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+func publicationShowNames(sub *SubscriptionMeta) string {
+	names := strings.Split(sub.Tables, pubsub.Sep)
+	for i, name := range names {
+		names[i] = quoteSQLStringLiteral(name)
+	}
+	return strings.Join(names, ",")
+}
+
+func publishedViewSourcePredicate(sub *SubscriptionMeta, sourceID uint64, prefix string) string {
+	if sourceID == 0 {
+		return "false"
+	}
+	return fmt.Sprintf("%saccount_id = %d and %sreldatabase_id = %d", prefix, sub.AccountId, prefix, sourceID)
+}
+
+// PublishedViewOwnersSQL runs only in the publisher's metadata context. Keep
+// the role catalog out of the SELECT that contains the user's WHERE.
+func PublishedViewOwnersSQL(sub *SubscriptionMeta, sourceID uint64) string {
+	return fmt.Sprintf(`select distinct tbl.owner, r.role_name
+		from mo_catalog.mo_tables tbl join mo_catalog.mo_role r on tbl.owner = r.role_id
+		where tbl.relkind = '%s' and tbl.reldatabase = %s and %s and tbl.relname in (%s)`,
+		catalog.SystemViewRel, quoteSQLStringLiteral(sub.DbName), publishedViewSourcePredicate(sub, sourceID, "tbl."), publicationShowNames(sub))
 }
 
 func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Plan, error) {
@@ -397,7 +427,7 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 	}
 
 	subName := dbName
-	sub, err := ctx.GetSubscriptionMeta(dbName, snapshot)
+	sub, sourceID, _, err := subscriptionShowMetadata(ctx, dbName, snapshot, false)
 	if err != nil {
 		return nil, err
 	}
@@ -416,13 +446,7 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 	sql := fmt.Sprintf("SELECT count(relname) `Number of tables in %s` FROM %s.mo_tables WHERE reldatabase = '%s' and relname != '%s' and relname not like '%s' and %s and relname != '%s' and (%s)",
 		subName, MO_CATALOG_DB_NAME, dbName, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.NonTemporaryTableSQLPredicate(""), catalog.MO_ACCOUNT_LOCK, accountClause)
 
-	// Do not show views in sub-db
-	if sub != nil {
-		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemViewRel)
-		if sub.Tables != pubsub.TableAll {
-			sql += fmt.Sprintf(" and relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
-		}
-	}
+	sql += showSubscriptionObjects(sub, sourceID, "")
 
 	ddlType := plan.DataDefinition_SHOW_TABLES
 	return returnByRewriteSQL(ctx, sql, ddlType)
@@ -685,23 +709,18 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 
 	stmt.DbName = dbName
 
-	ddlType := plan.DataDefinition_SHOW_TABLE_STATUS
 	accountId, err := ctx.GetAccountId()
 	if err != nil {
 		return nil, err
 	}
 
-	sub, err := ctx.GetSubscriptionMeta(dbName, nil)
+	sub, sourceID, owners, err := subscriptionShowMetadata(ctx, dbName, nil, true)
 	if err != nil {
 		return nil, err
 	}
 	if sub != nil {
 		accountId = uint32(sub.AccountId)
 		dbName = sub.DbName
-		ctx.SetQueryingSubscription(sub)
-		defer func() {
-			ctx.SetQueryingSubscription(nil)
-		}()
 	}
 
 	mustShowTable := "relname = 'mo_database' or relname = 'mo_tables' or relname = 'mo_columns'"
@@ -711,57 +730,129 @@ func buildShowTableStatus(stmt *tree.ShowTableStatus, ctx CompilerContext) (*Pla
 	if sub != nil {
 		autoIncrExpr = "0"
 	}
-	sql := `select
-				relname as 'Name',
-				'Tae' as 'Engine',
-				'Dynamic' as 'Row_format',
-				0 as 'Rows',
-				0 as 'Avg_row_length',
-				0 as 'Data_length',
-				0 as 'Max_data_length',
-				0 as 'Index_length',
-				'NULL' as 'Data_free',
-				%s as 'Auto_increment',
-				created_time as 'Create_time',
-				'NULL' as 'Update_time',
-				'NULL' as 'Check_time',
-				'utf8mb4_bin' as 'Collation',
-				'NULL' as 'Checksum',
-				'' as 'Create_options',
-				rel_comment as 'Comment',
-				owner as 'Role_id',
-				'-' as 'Role_name'
-			from
-				%s.mo_tables
-			where
-				reldatabase = '%s'
-				and relkind != '%s'
-				and relname != '%s'
-				and relname not like '%s'
-				and relname != '%s'
-				and (%s)`
-	sql = fmt.Sprintf(sql, autoIncrExpr, MO_CATALOG_DB_NAME, dbName, catalog.SystemPartitionRel, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.MO_ACCOUNT_LOCK, accountClause)
+	projection := showTableStatusProjection(autoIncrExpr, sub != nil && sub.Tables != pubsub.TableAll && sourceID != 0, owners)
+	sql := fmt.Sprintf(`select %s from %s.mo_tables
+		where reldatabase = %s and relkind != '%s' and relname != '%s'
+		and relname not like '%s' and relname != '%s' and (%s)`,
+		projection, MO_CATALOG_DB_NAME, sqlquote.String(dbName), catalog.SystemPartitionRel, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix+"%", catalog.MO_ACCOUNT_LOCK, accountClause)
 
-	// Do not show views in sub-db
-	if sub != nil {
-		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemViewRel)
-		if sub.Tables != pubsub.TableAll {
-			sql += fmt.Sprintf(" and relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
+	sql += showSubscriptionObjects(sub, sourceID, "")
+	return buildShowMetadataQuery(ctx, sql, sub, stmt.Where, stmt.Like, "Name", false)
+}
+
+// showMetadataRewrite identifies the generated base by AST identity. User
+// expressions are attached only to the outer SELECT, never to this base.
+type showMetadataRewrite struct {
+	base   *tree.Select
+	source *tree.AliasedTableExpr
+	sub    *SubscriptionMeta
+}
+
+const showMetadataScanOption = "show-metadata-scan"
+
+// IsShowMetadataScan identifies catalog scans generated by the SHOW rewriter.
+func IsShowMetadataScan(n *Node) bool {
+	return n.GetNodeType() == plan.Node_TABLE_SCAN && n.GetExtraOptions() == showMetadataScanOption
+}
+
+func buildShowMetadataQuery(ctx CompilerContext, sql string, sub *SubscriptionMeta, where *tree.Where, like *tree.ComparisonExpr, name string, ordered bool) (*Plan, error) {
+	filtered := where != nil || like != nil
+	if filtered {
+		sql = fmt.Sprintf("SELECT * FROM (%s) tbl", sql)
+		if ordered {
+			sql += " ORDER BY " + sqlquote.Ident(name)
 		}
 	}
-
-	if stmt.Where != nil {
-		return returnByWhereAndBaseSQL(ctx, sql, stmt.Where, ddlType)
+	rewrite, err := getRewriteSQLStmt(ctx, sql)
+	if err != nil {
+		return nil, err
 	}
-
-	if stmt.Like != nil {
-		// append filter [AND ma.relname like stmt.Like] to WHERE clause
-		likeExpr := stmt.Like
-		likeExpr.Left = tree.NewUnresolvedColName("relname")
-		return returnByLikeAndSQL(ctx, sql, likeExpr, ddlType)
+	defer rewrite.Free()
+	stmt := rewrite.(*tree.Select)
+	base := stmt
+	if filtered {
+		outer := stmt.Select.(*tree.SelectClause)
+		base = nil
+		if relation := showMetadataSingleTable(outer.From); relation != nil {
+			base = numericProjectionTableSelect(relation.Expr)
+		}
+		if base == nil {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW metadata rewrite missing derived SELECT")
+		}
+		if like != nil {
+			predicate := *like
+			predicate.Left = tree.NewUnresolvedColName(name)
+			where = &tree.Where{Type: "where", Expr: &predicate}
+		}
+		outer.Where = where
+		defer func() { outer.Where = nil }() // The original SHOW owns its predicate.
 	}
+	scope := &showMetadataRewrite{base: base, sub: sub}
+	if sub != nil {
+		// Subscription rewrites have exactly one direct catalog relation.
+		scope.source = showMetadataSingleTable(base.Select.(*tree.SelectClause).From)
+		if scope.source == nil {
+			return nil, moerr.NewInternalError(ctx.GetContext(), "SHOW metadata rewrite missing source scan")
+		}
+	}
+	return buildSelectWithMetadata(plan.Query_SELECT, ctx, stmt, false, false, true, nil, nil, scope)
+}
 
-	return returnByRewriteSQL(ctx, sql, ddlType)
+// The parser wraps a sole FROM relation in a join with no right child.
+func showMetadataSingleTable(from *tree.From) *tree.AliasedTableExpr {
+	if from == nil || len(from.Tables) != 1 {
+		return nil
+	}
+	relation := from.Tables[0]
+	if join, ok := relation.(*tree.JoinTableExpr); ok && join.Right == nil {
+		relation = join.Left
+	}
+	table, _ := relation.(*tree.AliasedTableExpr)
+	return table
+}
+
+// The SHOW predicate binds against this projection. For published views the
+// values must already match the values sent to the client, including NULLs.
+func showTableStatusProjection(autoIncr string, publishedViews bool, owners map[uint32]string) string {
+	fields := [...]struct{ name, expr string }{
+		{"Name", "relname"}, {"Engine", "'Tae'"}, {"Row_format", "'Dynamic'"},
+		{"Rows", "0"}, {"Avg_row_length", "0"}, {"Data_length", "0"},
+		{"Max_data_length", "0"}, {"Index_length", "0"}, {"Data_free", "'NULL'"},
+		{"Auto_increment", autoIncr}, {"Create_time", "created_time"},
+		{"Update_time", "'NULL'"}, {"Check_time", "'NULL'"}, {"Collation", "'utf8mb4_bin'"},
+		{"Checksum", "'NULL'"}, {"Create_options", "''"}, {"Comment", "rel_comment"},
+		{"Role_id", "owner"}, {"Role_name", "'-'"},
+	}
+	view := "relkind = '" + catalog.SystemViewRel + "'"
+	var sql strings.Builder
+	for i, f := range fields {
+		if i != 0 {
+			sql.WriteString(", ")
+		}
+		if publishedViews {
+			switch f.name {
+			case "Name", "Create_time", "Role_id":
+			case "Comment":
+				f.expr = fmt.Sprintf("if(%s, 'VIEW', %s)", view, f.expr)
+			case "Role_name":
+				name := "NULL"
+				if len(owners) != 0 {
+					var cases strings.Builder
+					cases.WriteString("case owner")
+					for _, id := range slices.Sorted(maps.Keys(owners)) {
+						fmt.Fprintf(&cases, " when %d then %s", id, quoteSQLStringLiteral(owners[id]))
+					}
+					cases.WriteString(" end")
+					name = cases.String()
+				}
+				f.expr = fmt.Sprintf("if(%s, %s, %s)", view, name, f.expr)
+			default:
+				f.expr = fmt.Sprintf("if(%s, NULL, %s)", view, f.expr)
+			}
+		}
+		fmt.Fprintf(&sql, "%s as %s", f.expr, sqlquote.Ident(f.name))
+	}
+	return sql.String()
 }
 
 // TODO: Implement show target

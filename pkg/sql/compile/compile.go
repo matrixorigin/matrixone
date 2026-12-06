@@ -225,6 +225,9 @@ func (c *Compile) GetPlan() *plan.Plan {
 }
 
 func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*batch.Batch, *perfcounter.CounterSet) error, sql string) error {
+	if c.publishedView != nil {
+		return moerr.NewInternalError(proc.Ctx, "published view execution cannot be reset")
+	}
 	c.closeCurrentRolesExecutionCache()
 	c.finishWarnings(false)
 	// clean up the process for a new query.
@@ -317,6 +320,8 @@ func (c *Compile) clear() {
 	c.fuzzys = c.fuzzys[:0]
 	c.scopes = c.scopes[:0]
 	c.pn = nil
+	c.publishedView = nil
+	c.disableRetry = false
 	c.fill = nil
 	c.resultSink = nil
 	c.executionGeneration = 0
@@ -661,6 +666,9 @@ func (c *Compile) prePipelineInitializer() (err error) {
 		return err
 	}
 
+	if err = c.publishedView.checkTxn(c.proc.Ctx, c.proc.GetTxnOperator()); err != nil {
+		return err
+	}
 	if err = c.bindODKUPriorData(owner); err != nil {
 		return err
 	}
@@ -842,7 +850,7 @@ func (c *Compile) runOnce() (err error) {
 
 			// if any error already return is retryable, we should throw this one
 			// to make sure query will retry.
-			if e != nil && c.isRetryErr(e) {
+			if c.publishedView == nil && e != nil && c.isRetryErr(e) {
 				resultToThrowOut = result
 			}
 		}
@@ -1127,6 +1135,10 @@ func (c *Compile) shouldPrePipelineLockTable(target *plan.LockTarget) bool {
 func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	var err error
 	c.compiledRightSingleNodes = nil
+	var streams plan2.PublishedViewStreams
+	if c.publishedView != nil {
+		streams = c.publishedView.streams
+	}
 	defer func() {
 		c.compiledRightSingleNodes = nil
 	}()
@@ -1136,6 +1148,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		v2.TxnStatementCompileQueryHistogram.Observe(time.Since(start).Seconds())
 	}()
 
+	if err := c.sizePublishedViewScans(qry); err != nil {
+		return nil, err
+	}
 	c.execType = vectorQueryExecType(plan2.GetExecType(c.pn.GetQuery(), c.getHaveDDL(), c.isPrepare), qry)
 
 	c.cnList, err = c.scheduleQueryWorkers()
@@ -1157,6 +1172,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 	c.initAnalyzeModule(qry)
 	// deal with sink scan first.
 	for i := len(qry.Steps) - 1; i >= 0; i-- {
+		if _, protected := streams.Producers[int32(i)]; protected {
+			continue
+		}
 		err := c.compileSinkScan(qry, qry.Steps[i])
 		if err != nil {
 			return nil, err
@@ -1170,6 +1188,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 		}
 	}()
 	for i := len(qry.Steps) - 1; i >= 0; i-- {
+		if _, protected := streams.Producers[int32(i)]; protected {
+			continue
+		}
 		var scopes []*Scope
 		scopes, err = c.compilePlanScope(int32(i), qry.Steps[i], qry.Nodes)
 		if err != nil {
@@ -1191,6 +1212,9 @@ func (c *Compile) compileQuery(qry *plan.Query) ([]*Scope, error) {
 
 func (c *Compile) compileSinkScan(qry *plan.Query, nodeId int32) error {
 	n := qry.Nodes[nodeId]
+	if n.ExtraOptions == plan2.PublishedViewStreamOption {
+		return nil
+	}
 	for _, childId := range n.Children {
 		err := c.compileSinkScan(qry, childId)
 		if err != nil {
@@ -1305,17 +1329,10 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 	}()
 	node := nodes[curNodeIdx]
 
-	if node.Limit != nil {
-		if cExpr, ok := node.Limit.Expr.(*plan.Expr_Lit); ok {
-			if cval, ok := cExpr.Lit.Value.(*plan.Literal_U64Val); ok {
-				if cval.U64Val == 0 {
-					// optimize for limit 0
-					rs := c.newEmptyMergeScope()
-					rs.Proc = c.proc.NewNoContextChildProc(0)
-					return c.compileLimit(node, []*Scope{rs}), nil
-				}
-			}
-		}
+	if plan2.HasLiteralZeroLimit(node) {
+		rs := c.newEmptyMergeScope()
+		rs.Proc = c.proc.NewNoContextChildProc(0)
+		return c.compileLimit(node, []*Scope{rs}), nil
 	}
 
 	if node.NodeType == plan.Node_JOIN && node.JoinType == plan.Node_SINGLE && node.IsRightJoin {
@@ -1668,6 +1685,13 @@ func (c *Compile) compilePlanScope(step int32, curNodeIdx int32, nodes []*plan.N
 		return ss, nil
 	case plan.Node_SINK_SCAN:
 		c.setAnalyzeCurrent(nil, int(curNodeIdx))
+		if node.ExtraOptions == plan2.PublishedViewStreamOption {
+			ss, err = c.compilePublishedViewConsumer(curNodeIdx, nodes)
+			if err != nil {
+				return nil, err
+			}
+			return c.compileSort(node, c.compileProjection(node, c.compileRestrict(node, ss))), nil
+		}
 		ss, err = c.compileSinkScanNode(node, curNodeIdx)
 		if err != nil {
 			return nil, err
@@ -4018,6 +4042,9 @@ func (c *Compile) getCompileTableScanDataSourceTxn(s *Scope) (client.TxnOperator
 
 	node := s.DataSource.node
 	ctx := c.proc.GetTopContext()
+	if checkedPublishedScan(node) {
+		return c.publishedScanTxn(ctx, node)
+	}
 	txnOp = c.proc.GetTxnOperator()
 	err = disttae.CheckTxnIsValid(txnOp)
 	if err != nil {
@@ -4081,7 +4108,12 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 		ts = txnOp.Txn().SnapshotTS
 	}
 
-	if s.DataSource.Rel == nil {
+	if checkedPublishedScan(node) {
+		s.DataSource.Rel, _, tblDef, err = c.openCheckedPublishedSource(ctx, txnOp, node)
+		if err != nil {
+			return err
+		}
+	} else if s.DataSource.Rel == nil {
 		var rel engine.Relation
 		db, err = c.e.Database(ctx, node.ObjRef.SchemaName, txnOp)
 		if err != nil {
@@ -4095,7 +4127,9 @@ func (c *Compile) compileTableScanDataSource(s *Scope) error {
 	} else if err = s.DataSource.Rel.Reset(txnOp); err != nil {
 		return err
 	}
-	tblDef = s.DataSource.Rel.GetTableDef(ctx)
+	if tblDef == nil {
+		tblDef = s.DataSource.Rel.GetTableDef(ctx)
+	}
 
 	if len(node.FilterList) != len(s.DataSource.FilterList) {
 		s.DataSource.FilterList = plan2.DeepCopyExprList(node.FilterList)
@@ -7012,8 +7046,14 @@ func collectTombstones(
 	c *Compile,
 	node *plan.Node,
 	rel engine.Relation,
+	relationCtx context.Context,
 	policy engine.TombstoneCollectPolicy,
 ) (engine.Tombstoner, error) {
+	if checkedPublishedScan(node) {
+		// The checked handle already owns the effective snapshot. Reuse its
+		// context rather than initializing the shared historical clone slot.
+		return rel.CollectTombstones(relationCtx, c.TxnOffset, policy)
+	}
 	var err error
 	//var relData engine.RelData
 	var tombstone engine.Tombstoner
@@ -7152,6 +7192,14 @@ func (c *Compile) handleDbRelContext(node *plan.Node, onRemoteCN bool) (engine.R
 
 	//------------------------------------------------------------------------------------------------------------------
 	ctx := c.proc.GetTopContext()
+	if checkedPublishedScan(node) {
+		txnOp, ctx, err = c.publishedScanTxn(ctx, node)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		rel, db, _, err = c.openCheckedPublishedSource(ctx, txnOp, node)
+		return rel, db, ctx, err
+	}
 	txnOp = c.proc.GetTxnOperator()
 	if node.ScanSnapshot != nil && node.ScanSnapshot.TS != nil {
 		if !node.ScanSnapshot.TS.Equal(timestamp.Timestamp{LogicalTime: 0, PhysicalTime: 0}) &&
