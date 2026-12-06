@@ -31,7 +31,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
-	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -481,7 +481,6 @@ func TestGetBackExecutorClosesWhenBeginFails(t *testing.T) {
 	t.Cleanup(ses.Close)
 
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{})
 	ses.proc.Base.TxnOperator = txnOp
 
 	beginErr := errors.New("begin failed")
@@ -494,6 +493,34 @@ func TestGetBackExecutorClosesWhenBeginFails(t *testing.T) {
 	require.Nil(t, returned)
 	require.Nil(t, cleanup)
 	require.Equal(t, 1, backExec.closeCalls)
+}
+
+func TestGetBackExecutorUsesSessionTransactionMode(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		bits uint32
+	}{{"begin", OPTION_BEGIN}, {"autocommit_disabled", OPTION_NOT_AUTOCOMMIT}} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ses := newTestSession(t, ctrl)
+			t.Cleanup(ses.Close)
+			staleTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			sharedTxn := mock_frontend.NewMockTxnOperator(ctrl)
+			sharedTxn.EXPECT().SetFootPrints(gomock.Any(), gomock.Any()).AnyTimes()
+			ses.proc.Base.TxnOperator = staleTxn
+			ses.GetTxnHandler().txnOp = sharedTxn
+			ses.GetTxnHandler().SetOptionBits(mode.bits)
+
+			bh, cleanup, err := getBackExecutor(context.Background(), ses)
+			require.NoError(t, err)
+			require.NotNil(t, cleanup)
+			back := bh.(*backExec)
+			require.Same(t, sharedTxn, back.backSes.GetTxnHandler().GetTxn())
+			require.True(t, back.backSes.GetTxnHandler().IsShareTxn())
+			require.Same(t, staleTxn, ses.proc.GetTxnOperator())
+			require.NoError(t, cleanup(nil))
+		})
+	}
 }
 
 func Test_prepareCloneSourceSnapshot(t *testing.T) {
@@ -691,27 +718,37 @@ func Test_rewriteCloneCreateSQL_PreservesCaseSensitiveIdentifiers(t *testing.T) 
 }
 
 func TestTryToIncreaseTxnPhysicalTSUsesWorkspace(t *testing.T) {
-	for _, tenant := range []bool{false, true} {
-		t.Run(map[bool]string{false: "without tenant", true: "with tenant"}[tenant], func(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		tenant    bool
+		isolation pbtxn.TxnIsolation
+		want      int64
+	}{
+		{name: "without tenant", isolation: pbtxn.TxnIsolation_RC, want: 1000},
+		{name: "RC crosses physical boundary", tenant: true, isolation: pbtxn.TxnIsolation_RC, want: 2000},
+		{name: "SI retains original read point", tenant: true, isolation: pbtxn.TxnIsolation_SI, want: 1000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			op := mock_frontend.NewMockTxnOperator(ctrl)
 			ctx := context.Background()
-			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000})
-			want := int64(1000)
-			if tenant {
-				ctx = context.WithValue(ctx, defines.TenantIDKey{}, uint32(0))
-				ws := mock_frontend.NewMockWorkspace(ctrl)
-				gomock.InOrder(
-					op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000}),
-					op.EXPECT().GetWorkspace().Return(ws),
-					ws.EXPECT().AdvanceSnapshot(ctx, timestamp.Timestamp{PhysicalTime: 2000}).Return(nil),
-					op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 2001}),
-				)
-				want = 2000
+			op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000, LogicalTime: 100})
+			if test.tenant {
+				ctx = defines.AttachAccountId(ctx, 0)
+				op.EXPECT().Txn().Return(pbtxn.TxnMeta{Isolation: test.isolation})
+				if test.isolation == pbtxn.TxnIsolation_RC {
+					ws := mock_frontend.NewMockWorkspace(ctrl)
+					gomock.InOrder(
+						op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 1000}),
+						op.EXPECT().GetWorkspace().Return(ws),
+						ws.EXPECT().AdvanceSnapshot(ctx, timestamp.Timestamp{PhysicalTime: 2000}).Return(nil),
+						op.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 2001}),
+					)
+				}
 			}
 			physical, err := tryToIncreaseTxnPhysicalTS(ctx, op)
 			require.NoError(t, err)
-			require.Equal(t, want, physical)
+			require.Equal(t, test.want, physical)
 		})
 	}
 }

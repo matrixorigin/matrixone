@@ -32,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -467,7 +468,9 @@ func getBackExecutor(
 		deferred func(error) error
 	)
 
-	if ses.proc.GetTxnOperator().TxnOptions().ByBegin {
+	// The session owns transaction mode. The process operator can be stale
+	// immediately after BEGIN, and ByBegin does not cover autocommit=0.
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
 		bh = ses.GetShareTxnBackgroundExec(ctx, false)
 		bh.ClearExecResultSet()
 		return bh, func(err error) error {
@@ -773,7 +776,7 @@ func handleCloneTable(
 		}
 	}
 	restoreSnapshotTS := snapshotTS
-	if ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN) {
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
 		// A timestamp hint resolves through a cloned snapshot transaction and
 		// cannot see tables created earlier in the current transaction. Keep
 		// snapshotTS for branch bookkeeping, but let the shared transaction
@@ -888,7 +891,7 @@ func handleCloneDatabaseWithSource(
 		}()
 	}
 
-	privateWorkspace := borrowedPrivateWorkspace || (deferred != nil && !ses.proc.GetTxnOperator().TxnOptions().ByBegin)
+	privateWorkspace := borrowedPrivateWorkspace || (deferred != nil && !ses.GetTxnHandler().InMultiStmtTransactionMode())
 	if resolvedSource != nil {
 		source = *resolvedSource
 	} else {
@@ -1049,8 +1052,14 @@ func handleCloneDatabaseWithSource(
 	}
 
 	var fixedTableSnapshot *plan2.Snapshot
-	if stmt.AtTsExpr == nil && snapshotTS != 0 {
-		fixedTableSnapshot, err = resolveSnapshot(ses, newMoTimestampHint(snapshotTS))
+	// Keep the generated boundary for lineage bookkeeping, but do not move
+	// source reads out of a caller-owned workspace into a snapshot operator.
+	restoreSnapshotTS := snapshotTS
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
+		restoreSnapshotTS = 0
+	}
+	if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
+		fixedTableSnapshot, err = resolveSnapshot(ses, newMoTimestampHint(restoreSnapshotTS))
 		if err != nil {
 			return
 		}
@@ -1058,8 +1067,8 @@ func handleCloneDatabaseWithSource(
 	cloneTable := func(cloneCtx context.Context, executor BackgroundExec, dstDb, dstTbl, srcDb, srcTbl string, borrowWorkspace bool) (cloneReceipt, error) {
 		bh := executor
 		srcTable := newQualifiedCloneTableName(srcDb, srcTbl, stmt.AtTsExpr)
-		if stmt.AtTsExpr == nil && snapshotTS != 0 {
-			srcTable.AtTsExpr = newMoTimestampHint(snapshotTS)
+		if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
+			srcTable.AtTsExpr = newMoTimestampHint(restoreSnapshotTS)
 		}
 		dstTable := newQualifiedCloneTableName(dstDb, dstTbl, nil)
 		cloneStmt := &tree.CloneTable{
@@ -1299,7 +1308,10 @@ func tryToIncreaseTxnPhysicalTS(
 
 	curTxnPhysicalTS := txnOp.SnapshotTS().PhysicalTime
 
-	if ctx.Value(defines.TenantIDKey{}) == nil {
+	// A clone reads the caller's SI view, including its own pending writes.
+	// Advancing it would admit later commits that the source SELECT cannot see.
+	// RC still needs the existing physical boundary and tombstone transfer.
+	if ctx.Value(defines.TenantIDKey{}) == nil || txnOp.Txn().Isolation == pbtxn.TxnIsolation_SI {
 		return curTxnPhysicalTS, nil
 	}
 
