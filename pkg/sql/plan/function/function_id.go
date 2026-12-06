@@ -840,8 +840,10 @@ const (
 	IVF_F32_L2_SCORE = 641
 
 	INDEX_PREFIX_FREQUENCIES = 642
-	PREFIX_IN_ROW            = 643
-	FUNCTION_END_NUMBER      = 644
+	// 643–654 are already assigned or reserved on main. Keep this ID shared
+	// across branches so persisted expressions remain unambiguous on upgrade.
+	PREFIX_IN_ROW       = 655
+	FUNCTION_END_NUMBER = 656
 )
 
 // functionIdRegister is what function we have registered already.
