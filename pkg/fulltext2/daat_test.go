@@ -232,32 +232,81 @@ func (it *countingDAATPostingIter) doc() int64 {
 	return it.daatPostingIter.doc()
 }
 
-func TestDAATMergeWideORVisitsOnlyMatchingSubtree(t *testing.T) {
+func TestDAATWideUnionWork(t *testing.T) {
 	const width, hitsPerClause = 512, 16
-	states := make([]*daatClauseState, width)
-	docCalls := 0
-	for i := range states {
-		docs := make([]int64, hitsPerClause)
-		for j := range docs {
-			docs[j] = int64(j*width + i)
-		}
-		states[i] = &daatClauseState{it: &countingDAATPostingIter{
-			daatPostingIter: daatPostingIter{flat: &termPostings{docIDs: docs}, ord: -1},
-			docCalls:        &docCalls,
-		}}
-	}
+	const candidates = width * hitsPerClause
+	for _, role := range []string{"should_union", "must_should", "must_not_disjoint", "must_not_dense"} {
+		t.Run(role, func(t *testing.T) {
+			var union daatUnion
+			docCalls := 0
+			for i := range width {
+				docs := make([]int64, hitsPerClause)
+				for j := range docs {
+					docs[j] = int64(2 * (j*width + i))
+					switch role {
+					case "must_not_disjoint":
+						docs[j]++
+					case "must_not_dense":
+						docs[j] = int64(2 * j)
+					}
+				}
+				union.add(&daatClauseState{it: &countingDAATPostingIter{
+					daatPostingIter: daatPostingIter{flat: &termPostings{docIDs: docs}, ord: -1},
+					docCalls:        &docCalls,
+				}})
+			}
 
-	var nextDoc int64
-	mergeDAAT(states, func(d int64, hits []*daatClauseState) {
-		require.Equal(t, nextDoc, d)
-		require.Len(t, hits, 1)
-		require.Equal(t, d, hits[0].it.doc(), "the scoring cursor must still point at the hit")
-		nextDoc++
-	})
-	require.EqualValues(t, width*hitsPerClause, nextDoc)
-	// Leave room for heap maintenance, which takes logarithmic work per hit.
-	// Scanning even half the cursors per candidate would exceed this bound.
-	require.Less(t, docCalls, width*hitsPerClause*64)
+			var matches []*daatClauseState
+			d := int64(0)
+			for i := range candidates {
+				switch role {
+				case "should_union":
+					d = union.seek(d)
+					require.EqualValues(t, 2*i, d)
+				case "must_should":
+					d = int64(2 * i)
+					require.Equal(t, d, union.seek(d))
+				case "must_not_disjoint":
+					require.False(t, union.contains(int64(2*i)))
+					continue
+				case "must_not_dense":
+					if i < hitsPerClause {
+						require.True(t, union.contains(int64(2*i)))
+					}
+					continue
+				}
+				matches = union.collectMatches(d, matches[:0])
+				require.Len(t, matches, 1)
+				require.Equal(t, d, matches[0].it.doc(), "the scoring cursor must point at the hit")
+				d++
+			}
+			if role == "must_not_dense" {
+				// Even with every clause matching every candidate, one veto is enough.
+				require.Less(t, docCalls, width)
+			} else {
+				require.Less(t, docCalls, candidates*32)
+			}
+		})
+	}
+}
+
+func TestDAATUnionSharedCursor(t *testing.T) {
+	var union daatUnion
+	for range daatUnionLinearLimit + 1 {
+		union.add(&daatClauseState{it: &daatPostingIter{
+			flat: &termPostings{docIDs: []int64{0, 2}}, ord: -1,
+		}})
+	}
+	require.EqualValues(t, 0, union.seek(0))
+	// A different role moves the root and a child while their cached keys
+	// still point to zero. The child's descendants may still match zero.
+	union.entries[0].state.it.advance()
+	union.entries[1].state.it.advance()
+	require.EqualValues(t, 0, union.seek(0))
+	require.Len(t, union.collectMatches(0, nil), daatUnionLinearLimit-1)
+	require.EqualValues(t, 2, union.seek(1))
+	require.Len(t, union.collectMatches(2, nil), daatUnionLinearLimit+1)
+	require.EqualValues(t, daatEOF, union.seek(3))
 }
 
 func denseDAATIndexResults(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) []Result {
@@ -548,30 +597,76 @@ func BenchmarkDAATBoolean(b *testing.B) {
 	}
 }
 
-func BenchmarkDAATWideOR(b *testing.B) {
-	const width, hitsPerClause = 4096, 16
+func wideDAATFixture(t testing.TB, width, hitsPerClause int) (*Segment, map[string]string) {
+	t.Helper()
 	clauses := make([]string, width)
+	exclusions := make([]string, width)
 	for i := range clauses {
 		clauses[i] = fmt.Sprintf("word%d", i)
+		exclusions[i] = fmt.Sprintf("-veto%d", i)
 	}
 	clauses[0] = `"rare pair"`
+	exclusions[0] = `-"rare pair"` // shared with the scoring union and one real veto
 	docs := make([]daatTestDoc, width*hitsPerClause)
 	for i := range docs {
-		content := clauses[i%width]
-		if i%width == 0 {
+		word := i % width
+		content := clauses[word]
+		if word == 0 {
 			content = "rare pair"
 		}
-		docs[i] = daatTestDoc{int64(i), content, nil}
-	}
-	seg := loadDAATTestSegment(b, buildDAATTestSegment(b, ParserDefault, docs))
-	idx := NewIndex([]*Segment{seg}, nil)
-	q := parseDAATTestQuery(b, strings.Join(clauses, " "), ParserDefault, true)
-	require.Len(b, q.should, width)
-	b.ReportAllocs()
-	for b.Loop() {
-		hits, err := idx.SearchBoolean(q, BM25, 10, nil)
-		if err != nil || len(hits) != 10 {
-			b.Fatalf("want 10 results, got %d (%v)", len(hits), err)
+		if i/width%2 == 0 {
+			content = "gate " + content
+		} else {
+			content += fmt.Sprintf(" veto%d", word)
 		}
+		docs[i] = daatTestDoc{int64(i), content, int64(i)}
+	}
+	should, mustNot := strings.Join(clauses, " "), strings.Join(exclusions, " ")
+	return buildDAATTestSegment(t, ParserDefault, docs), map[string]string{
+		"should":          should,
+		"must_should":     "+gate " + should,
+		"must_not":        "+gate " + mustNot,
+		"should_not":      should + " " + mustNot,
+		"must_should_not": "+gate " + should + ` "word1" >word1 gate ` + mustNot,
+	}
+}
+
+func TestDAATWideSearchQuery(t *testing.T) {
+	const width, hitsPerClause = 128, 8
+	built, patterns := wideDAATFixture(t, width, hitsPerClause)
+	for name, source := range map[string]*Segment{"build": built, "loaded": loadDAATTestSegment(t, built)} {
+		idx := NewIndex([]*Segment{source}, nil)
+		for shape, pattern := range patterns {
+			t.Run(name+"/"+shape, func(t *testing.T) {
+				q := parseDAATTestQuery(t, pattern, ParserDefault, true)
+				for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+					for _, k := range []int{10, math.MaxInt32} {
+						want := denseDAATIndexResults(t, idx, q, algo, k, nil)
+						require.NotEmpty(t, want)
+						got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, k, nil)
+						require.NoError(t, err)
+						assertDAATResults(t, want, got)
+					}
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkDAATWide(b *testing.B) {
+	built, patterns := wideDAATFixture(b, 4096, 16)
+	seg := loadDAATTestSegment(b, built)
+	idx := NewIndex([]*Segment{seg}, nil)
+	for _, shape := range []string{"should", "must_should", "must_not", "should_not", "must_should_not"} {
+		pattern := []byte(patterns[shape])
+		b.Run(shape, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				hits, err := idx.SearchQuery(pattern, true, ParserDefault, BM25, 10, nil)
+				if err != nil || len(hits) != 10 {
+					b.Fatalf("want 10 results, got %d (%v)", len(hits), err)
+				}
+			}
+		})
 	}
 }
