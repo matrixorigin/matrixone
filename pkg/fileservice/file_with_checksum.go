@@ -428,7 +428,7 @@ func (f *FileWithChecksum[T]) dontNeedContentRange(contentOffset int64, contentS
 
 	blockOffset, _ := f.contentOffsetToBlockOffset(contentOffset)
 	if contentSize < 0 {
-		fadviseDontNeed(file, blockOffset, 0)
+		readPageCacheDropper(file, blockOffset, 0)
 		return
 	}
 	if contentSize == 0 {
@@ -442,5 +442,5 @@ func (f *FileWithChecksum[T]) dontNeedContentRange(contentOffset int64, contentS
 	if endBlockOffset <= blockOffset {
 		return
 	}
-	fadviseDontNeed(file, blockOffset, endBlockOffset-blockOffset)
+	readPageCacheDropper(file, blockOffset, endBlockOffset-blockOffset)
 }

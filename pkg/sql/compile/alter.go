@@ -2474,7 +2474,8 @@ func (s *Scope) alterTableCopy(c *Compile, cleanup *alterAutoIncrementResetClean
 							// SKIPS the clone for a SkipWholeIndex async index and the CDC is registered from
 							// ts=0. Ask the plugin how to seed it: an algo whose consumer rebuilds the whole
 							// index from the ts=0 replay returns (false, "") — hnsw via RunHnsw, ivfflat
-							// entries, classic row-based fulltext. An algo whose consumer only appends an event
+							// entries when it cloned centroids, classic row-based fulltext. An algo whose
+							// consumer only appends an event
 							// tail returns a REINDEX FORCE_SYNC InitSQL, run post-commit by the CDC's first
 							// iteration: fulltext2 (#28837), and cagra/ivfpq (#29011), whose RunCuvs sync writes
 							// tag=1 chunks only and never a tag=0 sub-index. Mirrors RestoreTable's

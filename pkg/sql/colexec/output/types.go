@@ -94,6 +94,11 @@ func (output *Output) WithBlock(block bool) *Output {
 	return output
 }
 
+// Blocking reports whether Output collects its input before sending it.
+func (output *Output) Blocking() bool {
+	return output.ctr.block
+}
+
 func (output *Output) Release() {
 	if output != nil {
 		reuse.Free[Output](output, nil)

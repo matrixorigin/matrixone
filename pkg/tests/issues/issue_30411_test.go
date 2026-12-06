@@ -85,12 +85,25 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			return fmt.Sprintf("load data infile '%s' into table %s fields terminated by ','", path, table)
 		}
 		// Keep one physical session while giving each scenario an independent
-		// execution budget. Nested procedure cases inherit their scenario budget.
+		// execution budget. Long procedure scenarios give each leaf case its own
+		// budget as well, and restore the parent context when the case returns.
 		runScenario := func(name string, fn func(*testing.T)) bool {
 			return t.Run(name, func(t *testing.T) {
 				scenarioCtx, scenarioCancel := context.WithTimeout(t.Context(), 2*time.Minute)
 				defer scenarioCancel()
 				ctx = scenarioCtx
+				fn(t)
+			})
+		}
+		runStep := func(name string, fn func(*testing.T)) bool {
+			return t.Run(name, func(t *testing.T) {
+				previousCtx := ctx
+				stepCtx, stepCancel := context.WithTimeout(t.Context(), 2*time.Minute)
+				ctx = stepCtx
+				defer func() {
+					stepCancel()
+					ctx = previousCtx
+				}()
 				fn(t)
 			})
 		}
@@ -152,22 +165,37 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 		}) {
 			return
 		}
-		if !runScenario("procedure session policy and rollback", func(t *testing.T) {
-			exec(t, "create table procedure_load(id bigint primary key,name varchar(20))")
+		if !t.Run("procedure session policy and rollback", func(t *testing.T) {
+			// The parent only coordinates setup. Each leaf below owns its budget,
+			// so a slow case cannot expire the context used by the next setup.
+			ctx = t.Context()
+			// Setup statements are bounded independently of the leaf cases. A
+			// stuck setup cannot consume the whole shard budget.
+			execSetup := func(query string) {
+				previousCtx := ctx
+				setupCtx, setupCancel := context.WithTimeout(t.Context(), 2*time.Minute)
+				ctx = setupCtx
+				defer func() {
+					setupCancel()
+					ctx = previousCtx
+				}()
+				exec(t, query)
+			}
+			execSetup("create table procedure_load(id bigint primary key,name varchar(20))")
 			// Reuse fixed procedure definitions across SETs. Only the owning
 			// connection's current policy may determine LOAD validation.
 			procedure := func(name, data, declarations string) []string {
 				query := fmt.Sprintf("load data inline format='csv', data='%s' into table procedure_load fields terminated by ','", data)
-				exec(t, "create procedure "+name+"() 'begin "+declarations+strings.ReplaceAll(query, "'", "''")+"; end'")
-				exec(t, "create procedure outer_"+name+"() 'begin call "+name+"(); end'")
+				execSetup("create procedure " + name + "() 'begin " + declarations + strings.ReplaceAll(query, "'", "''") + "; end'")
+				execSetup("create procedure outer_" + name + "() 'begin call " + name + "(); end'")
 				return []string{query, "call " + name + "()", "call outer_" + name + "()"}
 			}
 			duplicate := procedure("load_input_duplicates", "1,a\n1,b\n", "")
 			modes := []string{"direct", "call", "nested call"}
 			for round, on := range []bool{true, false, true} {
-				exec(t, fmt.Sprintf("set session mo_pk_check_by_cn=%t", on))
+				execSetup(fmt.Sprintf("set session mo_pk_check_by_cn=%t", on))
 				for i, query := range duplicate {
-					if !t.Run(fmt.Sprintf("round=%d/on=%t/%s", round, on, modes[i]), func(t *testing.T) {
+					if !runStep(fmt.Sprintf("round=%d/on=%t/%s", round, on, modes[i]), func(t *testing.T) {
 						exec(t, "truncate table procedure_load")
 						if on {
 							requireDuplicate(t, query)
@@ -184,7 +212,7 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			conflicts := procedure("load_target_conflict", "2,new\n1,conflict\n", "")
 			valid := procedure("load_valid", "2,new\n3,new\n", "")
 			for i, query := range conflicts {
-				if !t.Run("target conflict and recovery/"+modes[i], func(t *testing.T) {
+				if !runStep("target conflict and recovery/"+modes[i], func(t *testing.T) {
 					exec(t, "truncate table procedure_load")
 					exec(t, "insert into procedure_load values(1,'old')")
 					requireDuplicate(t, query)
@@ -205,9 +233,9 @@ func TestLoadRejectsDuplicatePrimaryKeys(t *testing.T) {
 			} {
 				queries := procedure(fmt.Sprintf("load_local_collision_%d", i), "1,a\n1,b\n", declaration)
 				for _, on := range []bool{true, false} {
-					exec(t, fmt.Sprintf("set session mo_pk_check_by_cn=%t", on))
+					execSetup(fmt.Sprintf("set session mo_pk_check_by_cn=%t", on))
 					for depth, query := range queries[1:] {
-						if !t.Run(fmt.Sprintf("local collision=%d/on=%t/%s", i, on, modes[depth+1]), func(t *testing.T) {
+						if !runStep(fmt.Sprintf("local collision=%d/on=%t/%s", i, on, modes[depth+1]), func(t *testing.T) {
 							exec(t, "truncate table procedure_load")
 							if on {
 								requireDuplicate(t, query)

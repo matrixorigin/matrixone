@@ -384,10 +384,8 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
 	// Prepare can fail or stop before visiting every reused operator. Clear
 	// their previous calls before admitting this execution generation.
-	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
-		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			analyzer.Reset()
-		}
+	forEachLocalAnalyzer(c.scopes, c.addr, func(analyzer process.Analyzer) {
+		analyzer.Reset()
 	})
 
 	if c.lockMeta != nil {
