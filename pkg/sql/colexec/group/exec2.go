@@ -262,13 +262,19 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				group.ctr.aggArgEvaluate[i].ResetForNextQuery()
 			}
 		}
+		if !needMakeAggArg {
+			group.ctr.aggArgShared.ResetForNextQuery()
+		}
 	}
 
 	if needMakeAggArg {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
 		}
+		group.ctr.aggArgShared = nil
 		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.Aggs))
+		var roots []*plan.Expr
+		var slots []*colexec.ExpressionExecutor
 		for _, ag := range group.Aggs {
 			e, err := colexec.MakeEvalVectorWithAllocation(
 				proc,
@@ -278,13 +284,20 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 			if err != nil {
 				return err
 			}
-			for i, arg := range ag.GetArgExpressions() {
-				// Most aggregate arguments need no specialization discovery.
-				if f := arg.GetF(); f != nil && f.Func != nil && (f.Func.ObjName == "+" || f.Func.ObjName == "-" || f.Func.ObjName == "*") && types.T(arg.Typ.Id).IsDecimal() {
-					e.Executor[i] = colexec.FuseDecimalAggregateArgument(arg, e.Executor[i])
-				}
-			}
 			group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, e)
+			roots = append(roots, ag.GetArgExpressions()...)
+		}
+		for i := range group.ctr.aggArgEvaluate {
+			for j := range group.ctr.aggArgEvaluate[i].Executor {
+				slots = append(slots, &group.ctr.aggArgEvaluate[i].Executor[j])
+			}
+		}
+		// Every argument is evaluated on every input batch, without a
+		// selection: what they have in common is evaluated once per batch.
+		group.ctr.aggArgShared = colexec.ShareCommonSubexpressions(roots, slots)
+		group.ctr.aggArgShared.Specialize(colexec.FuseDecimalAggregateArgument)
+		for i, root := range roots {
+			*slots[i] = colexec.FuseDecimalAggregateArgument(root, *slots[i])
 		}
 	}
 
@@ -606,10 +619,10 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 						return false, retryErr
 					}
 				}
+				counts := group.rowCounts(groups, 1)
 				for i, agg := range group.ctr.aggList {
 					aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-					if err = agg.BatchFill(
-						offset, groups, group.ctr.aggArgEvaluate[i].Vec); err != nil {
+					if err = group.batchFillAgg(i, offset, groups, counts); err != nil {
 						return false, err
 					}
 				}
@@ -764,10 +777,10 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 								return false, err
 							}
 						}
+						counts := group.rowCounts(aggregateGroups, int(group.ctr.hr.Hash.GroupCount()))
 						for j, agg := range group.ctr.aggList {
 							aggexec.SetGroupConcatInputRowBase(agg, inputRowBase)
-							if err = agg.BatchFill(
-								i, aggregateGroups, group.ctr.aggArgEvaluate[j].Vec); err != nil {
+							if err = group.batchFillAgg(j, i, aggregateGroups, counts); err != nil {
 								return false, err
 							}
 						}
@@ -911,11 +924,13 @@ func dynamicGroupingAggregateGroups(
 	return scratch[:len(groups)], nil
 }
 
+// evaluateBuildInput evaluates bat for buildOneBatch, which fills
+// aggregates with batchFillAgg.
 func (group *Group) evaluateBuildInput(
 	proc *process.Process,
 	bat *batch.Batch,
 ) error {
-	return group.evaluateGroupByAndAggArgs(proc, bat)
+	return group.evaluateGroupByAndAggArgs(proc, bat, true)
 }
 
 func (group *Group) retryBuildBatchAfterCapacity(

@@ -139,7 +139,8 @@ func (e *decimalTypedExecutor) Eval(p *process.Process, b []*batch.Batch, s *bit
 func (e *decimalTypedExecutor) EvalWithoutResultReusing(p *process.Process, b []*batch.Batch, s *bitmap.Bitmap) (*vector.Vector, error) {
 	return e.root.EvalWithoutResultReusing(p, b, s)
 }
-func (e *decimalTypedExecutor) ResetForNextQuery() { e.root.ResetForNextQuery() }
-func (e *decimalTypedExecutor) Free()              { e.root.Free() }
-func (e *decimalTypedExecutor) IsColumnExpr() bool { return false }
-func (e *decimalTypedExecutor) TypeName() string   { return "typed decimal arithmetic" }
+func (e *decimalTypedExecutor) ResetForNextQuery()                       { e.root.ResetForNextQuery() }
+func (e *decimalTypedExecutor) Free()                                    { e.root.Free() }
+func (e *decimalTypedExecutor) IsColumnExpr() bool                       { return false }
+func (e *decimalTypedExecutor) genericRoot() *FunctionExpressionExecutor { return e.root }
+func (e *decimalTypedExecutor) TypeName() string                         { return "typed decimal arithmetic" }

@@ -43,9 +43,31 @@ func (exec *countStarExec) BulkFill(groupIndex int, vectors []*vector.Vector) er
 	return nil
 }
 
+// BatchFillCounted adds counts to a few groups' counts directly.
+func (exec *countStarExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
+	if !narrowDenseApplies(exec.state, false) {
+		return exec.BatchFill(offset, groups, vectors)
+	}
+	vals := chunkArr[int64](exec.state[0].vecs[0])
+	for g := 1; g <= int(exec.state[0].length); g++ {
+		vals[g-1] += counts[g]
+	}
+	return nil
+}
+
 func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	n := len(groups)
 	if n == 0 {
+		return nil
+	}
+	// A few groups index a two-lane local count directly (narrowDense).
+	if narrowDenseApplies(exec.state, false) {
+		var d narrowDense
+		d.countRows(groups)
+		vals := chunkArr[int64](exec.state[0].vecs[0])
+		for g := 1; g <= int(exec.state[0].length); g++ {
+			vals[g-1] += d.cnt[0][g] + d.cnt[1][g]
+		}
 		return nil
 	}
 
