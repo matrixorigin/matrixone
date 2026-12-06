@@ -82,6 +82,30 @@ func (c *Compile) projectSelectiveInBackfill(node, left, right *plan.Node, scope
 	// can get compacted rows in the reader without an intermediate gather.
 	scan.ProjectList = scanProject
 	scope.RootOp = scan
+	// With no join-side sort or pagination, the scan emits the final join
+	// output. Keep its physical stats on the scan, but expose that logical
+	// output boundary to EXPLAIN as well.
+	if len(node.OrderBy) == 0 && node.Offset == nil && node.Limit == nil {
+		c.anal.fusedBackfillOutputs = append(c.anal.fusedBackfillOutputs, fusedBackfillOutput{join: join.GetIdx(), scan: scan.GetIdx()})
+	}
 	join.SetChildren(nil)
 	join.Release()
+}
+
+type fusedBackfillOutput struct{ join, scan int }
+
+func (a *AnalyzeModule) applyFusedBackfillOutputs(nodes []*plan.Node) {
+	for _, f := range a.fusedBackfillOutputs {
+		from := nodes[f.scan].AnalyzeInfo
+		if from == nil { // the scan was not observed in a partial execution
+			continue
+		}
+		join := nodes[f.join]
+		if join.AnalyzeInfo == nil {
+			join.AnalyzeInfo = &plan.AnalyzeInfo{}
+		}
+		to := join.AnalyzeInfo
+		to.OutputRows, to.OutputSize = from.OutputRows, from.OutputSize
+		to.OutrowsMin, to.OutrowsMax = from.OutrowsMin, from.OutrowsMax
+	}
 }

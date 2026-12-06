@@ -38,7 +38,7 @@ import (
 
 func TestSelectiveInBackfillProbeProjection(t *testing.T) {
 	for _, name := range []string{
-		"standalone", "parent_projection", "group", "empty_group", "shuffle",
+		"standalone", "join_limit", "parent_projection", "group", "empty_group", "shuffle",
 		"remote", "unmarked", "required", "computed_scan_projection", "zero_columns", "partial_results", "scan_aggregates",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -70,6 +70,8 @@ func TestSelectiveInBackfillProbeProjection(t *testing.T) {
 
 			addr := c.addr
 			switch name {
+			case "join_limit":
+				node.Limit = plan2.MakePlan2Uint64ConstExprWithType(1)
 			case "remote":
 				addr = "cn2:6001"
 			case "unmarked":
@@ -100,9 +102,10 @@ func TestSelectiveInBackfillProbeProjection(t *testing.T) {
 			require.Same(t, hiddenScan, build.RootOp.GetOperatorBase().GetChildren(0))
 			require.Same(t, residual, scan.FilterExprs[0])
 			switch name {
-			case "standalone", "parent_projection", "group", "empty_group", "shuffle":
+			case "standalone", "join_limit", "parent_projection", "group", "empty_group", "shuffle":
 			default:
 				require.Equal(t, vm.IndexJoin, probe.RootOp.OpType())
+				require.Empty(t, c.anal.fusedBackfillOutputs)
 				require.Equal(t, 7, probe.RootOp.GetOperatorBase().GetIdx())
 				require.Same(t, scan, probe.RootOp.GetOperatorBase().GetChildren(0))
 				require.Equal(t, original, scan.ProjectList)
@@ -110,6 +113,11 @@ func TestSelectiveInBackfillProbeProjection(t *testing.T) {
 			}
 
 			require.Same(t, scan, probe.RootOp)
+			if name == "join_limit" {
+				require.Empty(t, c.anal.fusedBackfillOutputs, "LIMIT owns the join's output")
+			} else {
+				require.Equal(t, []fusedBackfillOutput{{join: 7, scan: 3}}, c.anal.fusedBackfillOutputs)
+			}
 			require.Equal(t, 3, scan.GetIdx())
 			require.True(t, scan.IsFirst)
 			require.True(t, scan.IsLast)
@@ -192,6 +200,20 @@ func TestSelectiveInBackfillProbeProjection(t *testing.T) {
 			require.Equal(t, map[int32]string{2: strings.Repeat("x", 2048), 4: "last"}, values)
 		})
 	}
+}
+
+func TestFusedBackfillAnalyzeOutput(t *testing.T) {
+	a := &AnalyzeModule{fusedBackfillOutputs: []fusedBackfillOutput{{join: 1, scan: 0}}}
+	nodes := []*plan.Node{{}, {}}
+	a.applyFusedBackfillOutputs(nodes)
+	require.Nil(t, nodes[1].AnalyzeInfo, "an unobserved partial scan supplies no counters")
+
+	nodes[0].AnalyzeInfo = &plan.AnalyzeInfo{OutputRows: 3, OutputSize: 522, OutrowsMin: 1, OutrowsMax: 2, ScanBytes: 8192}
+	a.applyFusedBackfillOutputs(nodes)
+	nodes[1].AnalyzeInfo.InputRows = 7 // independent IndexBuild counters
+	a.applyFusedBackfillOutputs(nodes)
+	require.Equal(t, &plan.AnalyzeInfo{InputRows: 7, OutputRows: 3, OutputSize: 522, OutrowsMin: 1, OutrowsMax: 2}, nodes[1].AnalyzeInfo)
+	require.EqualValues(t, 8192, nodes[0].AnalyzeInfo.ScanBytes)
 }
 
 // Exercise reader projection policy and both downstream output shapes while
