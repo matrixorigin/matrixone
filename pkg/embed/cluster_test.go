@@ -31,6 +31,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -79,6 +80,51 @@ func TestOperatorOwnsConstructedServiceBeforeStart(t *testing.T) {
 	require.NoError(t, op.Close())
 	require.Equal(t, int32(1), svc.closeCount.Load())
 	require.False(t, op.needsCleanup())
+}
+
+func TestOperatorStartRequiresCleanup(t *testing.T) {
+	for _, testingMode := range []bool{false, true} {
+		for _, resource := range []string{"service", "stopper", "file-service", "failed-start"} {
+			t.Run(fmt.Sprintf("testing=%t/%s", testingMode, resource), func(t *testing.T) {
+				op := &operator{cfg: newServiceConfig(), testing: testingMode}
+				// Reaching init after cleanup is observable without starting a service.
+				op.cfg.Clock.Backend = "invalid-backend"
+				svc := &closeTrackingService{}
+				fs := &closeTrackingFileService{}
+				var failedStartStopper *stopper.Stopper
+				t.Cleanup(func() { require.NoError(t, op.Close()) })
+				switch resource {
+				case "service":
+					op.reset.svc = svc
+				case "stopper":
+					op.reset.stopper = stopper.NewStopper("retained-operator")
+				case "file-service":
+					op.reset.fs = fs
+				case "failed-start":
+					require.ErrorContains(t, op.Start(), "invalid-backend")
+					failedStartStopper = op.reset.stopper
+					require.NotNil(t, failedStartStopper)
+				}
+				err := op.Start()
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+				require.ErrorContains(t, err, "cleanup is incomplete")
+				if resource == "failed-start" {
+					require.Same(t, failedStartStopper, op.reset.stopper)
+				}
+				require.NoError(t, op.Close())
+				if resource == "service" {
+					require.Equal(t, int32(1), svc.closeCount.Load())
+				}
+				if resource == "file-service" {
+					require.Equal(t, int32(1), fs.closeCount.Load())
+				}
+
+				err = op.Start()
+				require.ErrorContains(t, err, "invalid-backend")
+				require.NoError(t, op.Close())
+			})
+		}
+	}
 }
 
 func TestUnixSocketPath(t *testing.T) {
