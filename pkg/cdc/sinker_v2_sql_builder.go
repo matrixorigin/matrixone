@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -66,6 +67,14 @@ type CDCStatementBuilder struct {
 	insertStem   []byte
 	insertSuffix []byte
 	deleteStem   []byte
+
+	// Only the MatrixOne upsert path needs a physical float correction.
+	// These positions refer to the projected INSERT row, never the source layout.
+	exactFloatSlots []int
+	exactPKSlots    []int
+	exactColumns    []string
+	exactTable      string
+	exactKeyColumns string
 
 	// SQL size limit
 	maxSQLSize uint64
@@ -258,6 +267,29 @@ func NewCDCStatementBuilder(
 	} else {
 		b.insertStem = []byte("INSERT INTO " + qualifiedTable + columnList)
 		b.insertSuffix = buildUpsertSuffix(insertColNames)
+		if isMO {
+			for i, typ := range b.insertColTypes {
+				if b.insertAllowNonFinite[i] && (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) {
+					b.exactFloatSlots = append(b.exactFloatSlots, i)
+				}
+			}
+			if len(b.exactFloatSlots) != 0 {
+				b.exactTable = qualifiedTable
+				b.exactColumns = quotedColumns
+				b.exactKeyColumns = buildPKColumnList(pkColNames)
+				for _, name := range pkColNames {
+					for i, insertName := range insertColNames {
+						if insertName == name {
+							b.exactPKSlots = append(b.exactPKSlots, i)
+							break
+						}
+					}
+				}
+				if len(b.exactPKSlots) != len(pkColNames) {
+					return nil, moerr.NewInternalErrorNoCtx("CDC upsert lacks a projected primary key")
+				}
+			}
+		}
 	}
 	b.deleteStem = []byte("DELETE FROM " + qualifiedTable + " WHERE " + buildPKColumnList(pkColNames) + " IN (")
 
@@ -471,6 +503,10 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 		if err != nil {
 			return nil, err
 		}
+		exactUpdate, err := b.formatExactFloatUpdate(ctx, row)
+		if err != nil {
+			return nil, err
+		}
 		if zero {
 			// MySQL strict mode rejects a literal zero. A typed temporary
 			// donor keeps the stored error member without relaxing the target
@@ -494,16 +530,102 @@ func (b *CDCStatementBuilder) buildInsertSQL(
 			if err = donorAssembler.appendRow(statement); err != nil {
 				return nil, err
 			}
-			continue
+		} else {
+			finishDonor()
+			if err = assembler.appendRow(rowSQL); err != nil {
+				return nil, err
+			}
 		}
-
-		finishDonor()
-		if err = assembler.appendRow(rowSQL); err != nil {
-			return nil, err
+		if len(exactUpdate) != 0 {
+			// Finish the owning upsert before the correction. Keep both in the
+			// same transaction and preserve row order, even across SQL limits.
+			finishDonor()
+			assembler.flush()
+			correction := newStatementAssembler(ctx, nil, nil, b.maxSQLSize)
+			if err = correction.appendRow(exactUpdate); err != nil {
+				return nil, err
+			}
+			assembler.completed = append(assembler.completed, correction.finish()...)
 		}
 	}
 	finishDonor()
 	return assembler.finish(), nil
+}
+
+// exactFloatLiteral returns a typed representation only where SQL equality
+// can conflate physically distinct stored values. Ordinary ODKU semantics are
+// deliberately unchanged (signed zeros/NaNs and scaled FLOAT compare equal).
+func exactFloatLiteral(value any, typ *types.Type) string {
+	switch v := value.(type) {
+	case float32:
+		if v == 0 || math.IsNaN(float64(v)) || typ.Scale > 0 {
+			return fmt.Sprintf("bit_cast(unhex('%x') AS FLOAT)", types.EncodeFloat32(&v))
+		}
+	case float64:
+		if v == 0 || math.IsNaN(v) {
+			return fmt.Sprintf("bit_cast(unhex('%x') AS DOUBLE)", types.EncodeFloat64(&v))
+		}
+	}
+	return ""
+}
+
+// formatExactFloatUpdate repairs a physical no-op left by successful ODKU.
+// Ordinary UPDATE writes the exact source bits. Use the same primary-key
+// predicate domain as CDC DELETE, and a null-safe binary SERIAL comparison,
+// so an already exact row remains a no-op. Explicitly retain all other copied
+// columns (including any target ON UPDATE timestamp). Never name omitted
+// generated columns, or delete/reinsert a row that may own FK children.
+func (b *CDCStatementBuilder) formatExactFloatUpdate(ctx context.Context, row []any) ([]byte, error) {
+	if len(b.exactFloatSlots) == 0 {
+		return nil, nil
+	}
+	literals := make(map[int]string)
+	for _, slot := range b.exactFloatSlots {
+		if literal := exactFloatLiteral(row[slot], b.insertColTypes[slot]); literal != "" {
+			literals[slot] = literal
+		}
+	}
+	if len(literals) == 0 {
+		return nil, nil
+	}
+	var sql strings.Builder
+	sql.WriteString("UPDATE " + b.exactTable + " SET ")
+	for i, name := range b.exactColumns {
+		if i != 0 {
+			sql.WriteByte(',')
+		}
+		value := literals[i]
+		if value == "" {
+			value = name
+		}
+		sql.WriteString(name + "=" + value)
+	}
+	sql.WriteString(" WHERE " + b.exactKeyColumns + " IN ((")
+	for i, slot := range b.exactPKSlots {
+		if i != 0 {
+			sql.WriteByte(',')
+		}
+		key, err := convertColIntoSql(ctx, row[slot], b.insertColTypes[slot], nil, false)
+		if err != nil {
+			return nil, err
+		}
+		sql.Write(key)
+	}
+	sql.WriteString(")) AND (")
+	first := true
+	for _, slot := range b.exactFloatSlots {
+		literal := literals[slot]
+		if literal == "" {
+			continue
+		}
+		if !first {
+			sql.WriteString(" OR ")
+		}
+		first = false
+		sql.WriteString("NOT (SERIAL(" + b.exactColumns[slot] + ") <=> SERIAL(" + literal + "))")
+	}
+	sql.WriteString(");")
+	return []byte(sql.String()), nil
 }
 
 // batchRowIterator walks a snapshot batch through the builder's column

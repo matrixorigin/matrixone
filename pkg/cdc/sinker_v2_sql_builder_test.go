@@ -712,3 +712,78 @@ func TestCDCGeneratedFloatStatementDomain(t *testing.T) {
 		require.ErrorContains(t, err, "cannot preserve non-finite")
 	}
 }
+
+// SQL-equal representations need an additional guarded physical UPDATE only
+// on the MatrixOne ODKU route. Preserve column projection, ordering, and
+// packet bounds even when the input contains ordinary or NULL float rows.
+func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
+	mp := newBuilderTestMPool(t)
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "tenant", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "skip", Typ: plan.Type{Id: int32(types.T_int32)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}},
+			{Name: "f", Typ: plan.Type{Id: int32(types.T_float32)}},
+			{Name: "d", Typ: plan.Type{Id: int32(types.T_float64)}},
+			{Name: "stamp", Typ: plan.Type{Id: int32(types.T_int64)}},
+		},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"tenant", "id"}},
+		Name2ColIndex: map[string]int32{"id": 0, "tenant": 1, "skip": 2, "f": 3, "d": 4, "stamp": 5},
+	}
+	contract := &CDCTargetGenerationContract{Copy: []bool{true, true, false, true, true, true}}
+	b, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(6)
+	t.Cleanup(func() { bat.Clean(mp) })
+	for i, col := range def.Cols {
+		bat.Vecs[i] = vector.NewVec(types.T(col.Typ.Id).ToType(), mp)
+	}
+	for i := 0; i < 4; i++ {
+		f := float32(1.5)
+		d := float64(2.5)
+		isNull := i == 3
+		if i == 1 {
+			f = math.Float32frombits(0x80000000)
+			d = math.Float64frombits(0x7ff8000000000002)
+		}
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i+1), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], int32(42), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[2], int32(7), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[3], f, isNull, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[4], d, isNull, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[5], int64(123), false, mp))
+	}
+	bat.SetRowCount(4)
+	sqls, err := b.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 3)
+	require.Contains(t, unpaddedSQL(sqls[0]), "(1,42,1.5,2.5,123),(2,42,-0e0,bit_cast")
+	f, d := "bit_cast(unhex('00000080') AS FLOAT)", "bit_cast(unhex('020000000000f87f') AS DOUBLE)"
+	require.Equal(t, "UPDATE `db`.`t` SET `id`=`id`,`tenant`=`tenant`,`f`="+f+",`d`="+d+",`stamp`=`stamp` WHERE (`tenant`,`id`) IN ((42,2)) AND (NOT (SERIAL(`f`) <=> SERIAL("+f+")) OR NOT (SERIAL(`d`) <=> SERIAL("+d+")));", unpaddedSQL(sqls[1]))
+	require.Contains(t, unpaddedSQL(sqls[2]), "(3,42,1.5,2.5,123),(4,42,NULL,NULL,123)")
+	for _, statement := range sqls {
+		require.LessOrEqual(t, len(statement), 4096)
+	}
+	// A correction that cannot fit is a build error, not a partial dispatch.
+	limited, err := NewCDCStatementBuilder("db", "t", def, uint64(len(sqls[1])-1), true, contract)
+	require.NoError(t, err)
+	partial, err := limited.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.Error(t, err)
+	require.Nil(t, partial)
+
+	// Destination-specific strategy: portable and REPLACE paths do not
+	// introduce extra UPDATEs. The portable path still refuses NaNs.
+	row := []any{int32(2), int32(42), float32(0), float64(0), int64(123)}
+	portable, err := NewCDCStatementBuilder("db", "t", def, 4096, false, contract)
+	require.NoError(t, err)
+	update, err := portable.formatExactFloatUpdate(t.Context(), row)
+	require.NoError(t, err)
+	require.Empty(t, update)
+	def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"stamp"}}}
+	replace, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.NoError(t, err)
+	sqls, err = replace.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	require.Contains(t, unpaddedSQL(sqls[0]), "REPLACE INTO")
+}

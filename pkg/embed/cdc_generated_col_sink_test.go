@@ -1737,6 +1737,12 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 		}{
 			{"signedzero", "a FLOAT, g FLOAT GENERATED ALWAYS AS (a) STORED", "a FLOAT, g FLOAT",
 				"(1,bit_cast(unhex('00000080') AS FLOAT)),(2,0),(3,1.25)", "HEX(SERIAL(g))", true},
+			{"samekey_float", "a FLOAT, g FLOAT GENERATED ALWAYS AS (a) STORED", "a FLOAT,g FLOAT",
+				"(1,0),(2,bit_cast(unhex('00000080') AS FLOAT)),(3,bit_cast(unhex('0100c07f') AS FLOAT)),(4,1.25),(5,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
+			{"samekey_double", "a DOUBLE, g DOUBLE GENERATED ALWAYS AS (a) STORED", "a DOUBLE,g DOUBLE",
+				"(1,0),(2,bit_cast(unhex('0000000000000080') AS DOUBLE)),(3,bit_cast(unhex('010000000000f87f') AS DOUBLE)),(4,1.25),(5,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
+			{"samekey_float_enum", "a FLOAT, g FLOAT GENERATED ALWAYS AS (a) STORED, e ENUM('red','blue') DEFAULT 'red'", "a FLOAT,g FLOAT,e ENUM('red','blue') DEFAULT 'red'",
+				"(1,0),(2,bit_cast(unhex('00000080') AS FLOAT)),(3,bit_cast(unhex('0100c07f') AS FLOAT)),(4,1.25),(5,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
 			{"float_special", "a VARBINARY(4), g FLOAT GENERATED ALWAYS AS (BIT_CAST(a AS FLOAT)) STORED", "a VARBINARY(4),g FLOAT",
 				"(1,x'0000807f'),(2,x'000080ff'),(3,x'0100c07f'),(4,x'0200c07f'),(5,x'00000080'),(6,x'0000a03f'),(7,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
 			{"double_special", "a VARBINARY(8), g DOUBLE GENERATED ALWAYS AS (BIT_CAST(a AS DOUBLE)) STORED", "a VARBINARY(8),g DOUBLE",
@@ -1760,8 +1766,14 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				if tc.name == "enumzerokey" {
 					columnPrefix, insertCols, order = "", "(a)", "CAST(g AS UNSIGNED)"
 				}
-				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+src+" ("+columnPrefix+tc.src+")"))
-				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+sink+" ("+columnPrefix+tc.sink+")"))
+				srcCols, sinkCols := tc.src, tc.sink
+				sameKey := strings.HasPrefix(tc.name, "samekey_")
+				if sameKey {
+					srcCols += ", stamp TIMESTAMP DEFAULT '2000-01-01 00:00:00'"
+					sinkCols += ", stamp TIMESTAMP DEFAULT '2000-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP"
+				}
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+src+" ("+columnPrefix+srcCols+")"))
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+sink+" ("+columnPrefix+sinkCols+")"))
 				if tc.name == "enumzero" || tc.name == "enumzeroplain" {
 					var sqlMode string
 					require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.sql_mode").Scan(&sqlMode))
@@ -1851,6 +1863,48 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 					}, 90*time.Second, 300*time.Millisecond, "durable watermark must cover %s", fence.ToString())
 				}
 				awaitFence(fence)
+				if sameKey {
+					child := sink + "_child"
+					require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+child+" (id INT PRIMARY KEY, pid INT, FOREIGN KEY(pid) REFERENCES "+sink+"(id) ON DELETE CASCADE)"))
+					defer cleanup(t, "DROP TABLE "+child)()
+					require.NoError(t, execSQL(ctx, db, "INSERT INTO "+child+" VALUES (1,1),(2,2),(3,3)"))
+					if tc.name == "samekey_float_enum" {
+						// Force the strict ENUM-zero donor route for the next
+						// same-key physical update, without relaxing SQL mode.
+						// The corrective UPDATE must retain the typed zero.
+						awaitFence(writeFence("UPDATE IGNORE " + src + " SET e=0 WHERE id=1"))
+						var ordinal int
+						require.NoError(t, db.QueryRowContext(ctx, "SELECT CAST(e AS UNSIGNED) FROM "+sink+" WHERE id=1").Scan(&ordinal))
+						require.Zero(t, ordinal)
+					}
+					zero, nan, typ := "00000080", "0200c07f", "FLOAT"
+					if tc.name == "samekey_double" {
+						zero, nan, typ = "0000000000000080", "020000000000f87f", "DOUBLE"
+					}
+					writeFence("UPDATE " + src + " SET a=bit_cast(unhex('" + zero + "') AS " + typ + ") WHERE id=1")
+					writeFence("UPDATE " + src + " SET a=0 WHERE id=2")
+					updateFence := writeFence("UPDATE " + src + " SET a=bit_cast(unhex('" + nan + "') AS " + typ + ") WHERE id=3")
+					after, err := read(src)
+					require.NoError(t, err)
+					require.Equal(t, want[1], after[0], "source +0 must change to -0")
+					require.Equal(t, want[0], after[1], "source -0 must change to +0")
+					require.NotEqual(t, want[2], after[2], "source NaN payload must change")
+					require.Equal(t, want[3:], after[3:], "finite and NULL controls remain unchanged")
+					awaitFence(updateFence)
+					got, err := read(sink)
+					require.NoError(t, err)
+					require.Equal(t, after, got, "acknowledged same-key writes must preserve exact source bits")
+					var exact, children int
+					require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+sink+" WHERE SERIAL(a) <=> SERIAL(g) AND stamp='2000-01-01 00:00:00'").Scan(&exact))
+					require.Equal(t, len(after), exact, "base and copied generated values must agree without refreshing destination ON UPDATE")
+					require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+child).Scan(&children))
+					require.Equal(t, 3, children, "a physical correction must not delete/reinsert the parent")
+					if tc.name == "samekey_float_enum" {
+						var ordinal int
+						require.NoError(t, db.QueryRowContext(ctx, "SELECT CAST(e AS UNSIGNED) FROM "+sink+" WHERE id=1").Scan(&ordinal))
+						require.Zero(t, ordinal, "typed ENUM zero survives corrective UPDATE while strict mode remains enabled")
+					}
+				}
 				if tc.name == "enumzerokey" {
 					// The numeric zero predicate must delete just the error
 					// ordinal on the sink, never the declared label '0'.
