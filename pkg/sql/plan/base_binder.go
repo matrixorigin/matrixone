@@ -3779,8 +3779,47 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 	return BindFuncExprImplByPlanExpr(ctx, operator, []*Expr{left, right})
 }
 
+func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
+	if len(args) != 2 {
+		return nil
+	}
+	list := args[1].GetList()
+	if list == nil {
+		return nil
+	}
+	targetType := Type{Id: int32(types.T_varchar)}
+	for i, item := range list.List {
+		lit := item.GetLit()
+		if lit == nil {
+			continue
+		}
+		if lit.GetIsnull() {
+			if item.Typ.Id != int32(types.T_varchar) {
+				copied := *item
+				copied.Typ = targetType
+				list.List[i] = &copied
+			}
+			continue
+		}
+		if item.Typ.Id == int32(types.T_varchar) {
+			continue
+		}
+		casted, err := appendCastBeforeExpr(ctx, item, targetType)
+		if err != nil {
+			return err
+		}
+		list.List[i] = casted
+	}
+	return nil
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	var err error
+	if name == "prefix_in" {
+		if err = normalizePrefixInCandidateTypes(ctx, args); err != nil {
+			return nil, err
+		}
+	}
 	if name == NameApproxPercentile {
 		if err = validateApproxPercentileArgs(ctx, args); err != nil {
 			return nil, err
