@@ -1450,7 +1450,7 @@ func (ag *aggState) writeAllStatesToBuf(
 
 	if !info.saveArg {
 		for _, vec := range ag.vecs {
-			if err := vec.MarshalBinaryTo(writer); err != nil {
+			if err := marshalStateRows(vec, writer); err != nil {
 				return err
 			}
 		}
@@ -1495,6 +1495,20 @@ func (ag *aggState) writeAllStatesToBuf(
 		}
 	}
 	return nil
+}
+
+// marshalStateRows writes the rows of a state vector. A state whose groups
+// start NULL also marks the rows it has not grown into yet, up to the chunk's
+// capacity; those marks stay behind, so the bytes sent cover the rows only.
+func marshalStateRows(vec *vector.Vector, writer io.Writer) error {
+	if vec.GetNulls().Len() <= int64(vec.Length()) {
+		return vec.MarshalBinaryTo(writer)
+	}
+	var rows vector.Vector
+	if err := vec.WindowInto(&rows, 0, vec.Length()); err != nil {
+		return err
+	}
+	return rows.MarshalBinaryTo(writer)
 }
 
 func writeStableEmptyOpaqueState(info *aggInfo, writer io.Writer) error {
