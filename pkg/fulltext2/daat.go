@@ -275,15 +275,17 @@ func daatClauseKey(c clause) daatKey {
 }
 
 type daatClauseState struct {
-	it     daatIter
-	roles  uint8
-	idf    [2]float64 // separate term and phrase statistics for a shared posting
-	hasIDF [2]bool
+	it          daatIter
+	roles       uint8
+	idf         [2]float64 // separate term and phrase statistics for a shared posting
+	hasIDF      [2]bool
+	firstScorer int // one-based head of this cursor's score contributions
 }
 
 type daatScoreClause struct {
 	clause
 	state *daatClauseState
+	next  int // one-based index of the next contribution for the same cursor
 }
 
 func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlgo, d int64, avg float64) float32 {
@@ -323,6 +325,7 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 		optional
 		excluded
 	)
+	hasRequired := len(q.must) != 0
 	n := len(q.must) + len(q.should) + len(q.mustNot)
 	states := make(map[daatKey]*daatClauseState, n)
 	defer func() {
@@ -334,6 +337,7 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	}()
 
 	var probes [3][]daatIter
+	var mergeProbes []*daatClauseState
 	// Keep a scorer per contribution, in MUST then SHOULD query order.
 	scorers := make([]daatScoreClause, 0, len(q.must)+len(q.should))
 	for role, clauses := range [...][]clause{q.must, q.should, q.mustNot} {
@@ -359,11 +363,20 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 			}
 			mask := uint8(1 << role)
 			if state.roles&mask == 0 {
-				probes[role] = append(probes[role], state.it)
+				if !hasRequired && role == optional {
+					mergeProbes = append(mergeProbes, state)
+				} else {
+					probes[role] = append(probes[role], state.it)
+				}
 				state.roles |= mask
 			}
 			if role != excluded {
-				scorers = append(scorers, daatScoreClause{clause: c, state: state})
+				scorer := daatScoreClause{clause: c, state: state}
+				if !hasRequired {
+					scorer.next = state.firstScorer
+					state.firstScorer = len(scorers) + 1
+				}
+				scorers = append(scorers, scorer)
 			}
 		}
 		if role == required {
@@ -378,8 +391,9 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	}
 
 	var top daatTopK
+	var matchingScorers []int
 	avg := gs.avgdl(s)
-	emit := func(d int64) {
+	emit := func(d int64, matches []*daatClauseState) {
 		if !allowed(allow, d) {
 			return
 		}
@@ -389,24 +403,37 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 				return
 			}
 		}
-		if len(probes[required]) != 0 {
+		var score float32
+		if hasRequired {
 			for _, it := range probes[optional] {
 				it.skipTo(d)
 			}
-		}
-		var score float32
-		for _, c := range scorers {
-			if c.state.it.doc() == d {
-				score += c.contribution(s, gs, algo, d, avg)
+			for _, c := range scorers {
+				if c.state.it.doc() == d {
+					score += c.contribution(s, gs, algo, d, avg)
+				}
+			}
+		} else {
+			matchingScorers = matchingScorers[:0]
+			for _, state := range matches {
+				for i := state.firstScorer; i != 0; i = scorers[i-1].next {
+					matchingScorers = append(matchingScorers, i-1)
+				}
+			}
+			// Heap order is independent of query order. Duplicates still add
+			// separately, possibly with a different weight or TF on one cursor.
+			slices.Sort(matchingScorers)
+			for _, i := range matchingScorers {
+				score += scorers[i].contribution(s, gs, algo, d, avg)
 			}
 		}
 		top.add(k, daatHit{ord: d, score: score})
 	}
 
-	if len(probes[required]) != 0 {
-		intersectDAAT(probes[required], emit)
+	if hasRequired {
+		intersectDAAT(probes[required], func(d int64) { emit(d, nil) })
 	} else {
-		mergeDAAT(probes[optional], emit)
+		mergeDAAT(mergeProbes, emit)
 	}
 	return top.results(s)
 }
@@ -430,56 +457,75 @@ nextDoc:
 	}
 }
 
-func mergeDAAT(iters []daatIter, emit func(int64)) {
-	active := iters[:0]
+// mergeDAAT presents every cursor at d before advancing any of them, so the
+// caller can check exclusions and read term frequencies from the same document.
+func mergeDAAT(states []*daatClauseState, emit func(int64, []*daatClauseState)) {
+	active := states[:0]
 	d := int64(daatEOF)
-	for _, it := range iters {
-		it.skipTo(0)
-		if pd := it.doc(); pd != daatEOF {
-			active = append(active, it)
+	for _, state := range states {
+		state.it.skipTo(0)
+		if pd := state.it.doc(); pd != daatEOF {
+			active = append(active, state)
 			d = min(d, pd)
 		}
 	}
-	iters = active
-	if len(iters) > 8 {
-		h := daatMergeHeap(iters)
+	var matches []*daatClauseState
+	if len(active) > 8 {
+		h := daatMergeHeap(active)
 		heap.Init(&h)
-		for d := h[0].doc(); d != daatEOF; d = h[0].doc() {
-			emit(d)
-			for h[0].doc() == d {
-				h[0].advance()
+		for d := h[0].it.doc(); d != daatEOF; d = h[0].it.doc() {
+			matches = h.collectMatches(0, d, matches[:0])
+			emit(d, matches)
+			for range matches {
+				h[0].it.advance()
 				heap.Fix(&h, 0)
 			}
 		}
 		return
 	}
 	for d != daatEOF {
-		emit(d)
 		next := int64(daatEOF)
-		for _, it := range iters {
-			pd := it.doc()
+		matches = matches[:0]
+		for _, state := range active {
+			pd := state.it.doc()
 			if pd == d {
-				it.advance()
-				pd = it.doc()
+				matches = append(matches, state)
+			} else {
+				next = min(next, pd)
 			}
-			next = min(next, pd)
+		}
+		emit(d, matches)
+		for _, state := range matches {
+			state.it.advance()
+			next = min(next, state.it.doc())
 		}
 		d = next
 	}
 }
 
-type daatMergeHeap []daatIter
+type daatMergeHeap []*daatClauseState
 
 func (h daatMergeHeap) Len() int           { return len(h) }
-func (h daatMergeHeap) Less(i, j int) bool { return h[i].doc() < h[j].doc() }
+func (h daatMergeHeap) Less(i, j int) bool { return h[i].it.doc() < h[j].it.doc() }
 func (h daatMergeHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *daatMergeHeap) Push(x any)        { *h = append(*h, x.(daatIter)) }
+func (h *daatMergeHeap) Push(x any)        { *h = append(*h, x.(*daatClauseState)) }
 func (h *daatMergeHeap) Pop() any {
 	i := len(*h) - 1
 	it := (*h)[i]
 	(*h)[i] = nil
 	*h = (*h)[:i]
 	return it
+}
+
+// A child can match the minimum document only if its parent also matches.
+// Visit the equal-document subtree and its boundary, even for a wide query.
+func (h daatMergeHeap) collectMatches(i int, doc int64, matches []*daatClauseState) []*daatClauseState {
+	if i >= len(h) || h[i].it.doc() != doc {
+		return matches
+	}
+	matches = append(matches, h[i])
+	matches = h.collectMatches(2*i+1, doc, matches)
+	return h.collectMatches(2*i+2, doc, matches)
 }
 
 type daatHit struct {

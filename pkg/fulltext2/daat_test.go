@@ -135,8 +135,9 @@ func TestDAATSegmentParity(t *testing.T) {
 		{pattern: `+foo -missing`},
 		{pattern: `+"a b" -missing`},
 		{pattern: `+"a b" +"c missing"`},
-		{pattern: `+"a b" +"b a d"`},               // all slots present, phrase absent
-		{pattern: `"a b" "c d" e f g h i j k l m`}, // heap merge
+		{pattern: `+"a b" +"b a d"`},                      // all slots present, phrase absent
+		{pattern: `"a b" "c d" e f g h i j k l m`},        // heap merge
+		{pattern: `>a "c d" <"a" b e f g h i j k l m -e`}, // shared term/phrase and optional/excluded cursors
 		{pattern: `+中文简 +"中文简体字"`},
 		{pattern: `+中文简体字 "中文简体字典集"`},
 		{pattern: `"中文简" "中文简体字典集" -"中文简体字"`},
@@ -189,6 +190,7 @@ func TestDAATScoreOrder(t *testing.T) {
 	docs[0].text = "a b c d"
 	docs[1].text, docs[2].text = "a b", "a b"
 	docs[3].text, docs[4].text = "a", "a"
+	docs[5].text = "e f g h i j k l m"
 	seg := buildDAATTestSegment(t, ParserDefault, docs)
 	q := parseDAATTestQuery(t, `+a +b +"c d"`, ParserDefault, true)
 	a, b, c := float32(idfSquared(16, 5)), float32(idfSquared(16, 3)), float32(idfSquared(16, 1))
@@ -202,6 +204,60 @@ func TestDAATScoreOrder(t *testing.T) {
 	got, err := seg.SearchBoolean(q, TfIdf, 1, nil, nil)
 	require.NoError(t, err)
 	assertDAATResults(t, want, got)
+
+	// Both occurrences of a share a cursor. Grouping its contributions in
+	// heap traversal order would move the second occurrence ahead of b.
+	q = parseDAATTestQuery(t, `a b a "c d" e f g h i j k l m`, ParserDefault, true)
+	queryOrder = math.Float32bits(((a + b) + a) + c)
+	require.NotEqual(t, queryOrder, math.Float32bits(((a+a)+b)+c))
+	for _, source := range []*Segment{seg, loadDAATTestSegment(t, seg)} {
+		want, err = source.searchBooleanFull(q, TfIdf, 1, ordSet{0: {}}, nil)
+		require.NoError(t, err)
+		require.Len(t, want, 1)
+		require.Equal(t, int64(0), want[0].Pk)
+		require.Equal(t, queryOrder, math.Float32bits(want[0].Score))
+		got, err = source.SearchBoolean(q, TfIdf, 1, ordSet{0: {}}, nil)
+		require.NoError(t, err)
+		assertDAATResults(t, want, got)
+	}
+}
+
+type countingDAATPostingIter struct {
+	daatPostingIter
+	docCalls *int
+}
+
+func (it *countingDAATPostingIter) doc() int64 {
+	(*it.docCalls)++
+	return it.daatPostingIter.doc()
+}
+
+func TestDAATMergeWideORVisitsOnlyMatchingSubtree(t *testing.T) {
+	const width, hitsPerClause = 512, 16
+	states := make([]*daatClauseState, width)
+	docCalls := 0
+	for i := range states {
+		docs := make([]int64, hitsPerClause)
+		for j := range docs {
+			docs[j] = int64(j*width + i)
+		}
+		states[i] = &daatClauseState{it: &countingDAATPostingIter{
+			daatPostingIter: daatPostingIter{flat: &termPostings{docIDs: docs}, ord: -1},
+			docCalls:        &docCalls,
+		}}
+	}
+
+	var nextDoc int64
+	mergeDAAT(states, func(d int64, hits []*daatClauseState) {
+		require.Equal(t, nextDoc, d)
+		require.Len(t, hits, 1)
+		require.Equal(t, d, hits[0].it.doc(), "the scoring cursor must still point at the hit")
+		nextDoc++
+	})
+	require.EqualValues(t, width*hitsPerClause, nextDoc)
+	// Leave room for heap maintenance, which takes logarithmic work per hit.
+	// Scanning even half the cursors per candidate would exceed this bound.
+	require.Less(t, docCalls, width*hitsPerClause*64)
 }
 
 func denseDAATIndexResults(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) []Result {
@@ -488,6 +544,34 @@ func BenchmarkDAATBoolean(b *testing.B) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func BenchmarkDAATWideOR(b *testing.B) {
+	const width, hitsPerClause = 4096, 16
+	clauses := make([]string, width)
+	for i := range clauses {
+		clauses[i] = fmt.Sprintf("word%d", i)
+	}
+	clauses[0] = `"rare pair"`
+	docs := make([]daatTestDoc, width*hitsPerClause)
+	for i := range docs {
+		content := clauses[i%width]
+		if i%width == 0 {
+			content = "rare pair"
+		}
+		docs[i] = daatTestDoc{int64(i), content, nil}
+	}
+	seg := loadDAATTestSegment(b, buildDAATTestSegment(b, ParserDefault, docs))
+	idx := NewIndex([]*Segment{seg}, nil)
+	q := parseDAATTestQuery(b, strings.Join(clauses, " "), ParserDefault, true)
+	require.Len(b, q.should, width)
+	b.ReportAllocs()
+	for b.Loop() {
+		hits, err := idx.SearchBoolean(q, BM25, 10, nil)
+		if err != nil || len(hits) != 10 {
+			b.Fatalf("want 10 results, got %d (%v)", len(hits), err)
 		}
 	}
 }
