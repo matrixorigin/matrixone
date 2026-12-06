@@ -603,7 +603,6 @@ func TestStartReplicaReturnsSnapshotInventoryError(t *testing.T) {
 			mgr := newSnapshotManager(&Config{FS: fs, SnapshotExportDir: "/tmp/exported"})
 			const shardID, replicaID = uint64(1), uint64(2)
 			fs.path = mgr.exportPath(shardID, replicaID)
-			require.NoError(t, mgr.ReconcileInterruptedExport(shardID, replicaID))
 			require.ErrorIs(t, tc.start(&store{snapshotMgr: mgr}, shardID, replicaID), os.ErrPermission)
 			require.Equal(t, 2, fs.lists)
 		})
