@@ -3324,29 +3324,31 @@ func makeJoinHintTestTableDef() *planpb.TableDef {
 	}
 }
 
-func TestIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
+func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		value            int32
 		reverse          bool
+		residual         bool
 		prefixCandidates uint64
 		prefixTotal      uint64
-		metadataRows     uint64
-		metadataTotal    uint64
-		want             float64
+		wantCandidates   uint64
+		wantTotal        uint64
+		wantOK           bool
 		wantPrefixCalls  int
-		wantMetadataCall int
+		wantCheaper      bool
 	}{
-		{name: "rare literal", value: 500, prefixCandidates: 240, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.0024, wantPrefixCalls: 1},
-		{name: "reversed rare literal", value: 500, reverse: true, prefixCandidates: 240, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.0024, wantPrefixCalls: 1},
-		{name: "hot literal keeps broad estimate", value: 1, prefixCandidates: 99760, prefixTotal: 100000, metadataRows: 100000, metadataTotal: 100000, want: 0.5, wantPrefixCalls: 1, wantMetadataCall: 1},
-		{name: "missing observation falls back", value: 500, metadataRows: 8000, metadataTotal: 100000, want: 0.08, wantPrefixCalls: 1, wantMetadataCall: 1},
+		{name: "rare literal", value: 500, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "reversed rare literal", value: 500, reverse: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "residual predicate", value: 500, residual: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "hot literal stays on base scan", value: 1, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
+		{name: "missing observation falls back", value: 500, wantOK: false, wantPrefixCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true, testutil.NewProcess(t))
 			addIndexHintChoiceTableForTest(mock)
 			ctx := &equalityBoundContext{
-				CompilerContext: mock.CurrentContext(), rows: tc.metadataRows, total: tc.metadataTotal,
+				CompilerContext: mock.CurrentContext(), rows: 100000, total: 100000,
 				observed: newEqualityObservation(100000, 13), prefixCandidates: tc.prefixCandidates, prefixTotal: tc.prefixTotal,
 			}
 			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
@@ -3364,11 +3366,55 @@ func TestIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 			node := &planpb.Node{
 				NodeType: planpb.Node_TABLE_SCAN, ObjRef: objRef, TableDef: tableDef,
 				BindingTags: []int32{tag}, FilterList: []*planpb.Expr{eq},
-				Stats: &planpb.Stats{TableCnt: 100000, Outcnt: 25050, Selectivity: 0.2505},
+				Stats: &planpb.Stats{TableCnt: 100000, Outcnt: 50000, Selectivity: 0.5, Cost: 100000},
 			}
-			require.InDelta(t, tc.want, builder.tightenIndexedEquality(node, eq, 100000), 1e-12)
+			if tc.residual {
+				residualColumn := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: 2, Name: tableDef.Cols[2].Name}}}
+				residualLiteral := &planpb.Expr{Typ: typ, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: 1}}}}
+				residualExpr := &planpb.Expr{Selectivity: 0.1, Expr: &planpb.Expr_F{F: &planpb.Function{Func: &planpb.ObjectRef{ObjName: "="}, Args: []*planpb.Expr{residualColumn, residualLiteral}}}}
+				node.FilterList = append(node.FilterList, residualExpr)
+				node.Stats.Selectivity = 0.05
+				node.Stats.Outcnt = 5000
+			}
+			var idxDef *planpb.IndexDef
+			for _, idx := range tableDef.Indexes {
+				if len(idx.Parts) > 0 && idx.Parts[0] == tableDef.Cols[1].Name {
+					idxDef = idx
+					break
+				}
+			}
+			require.NotNil(t, idxDef)
+			colRefCnt := map[[2]int32]int{[2]int32{tag, 1}: 1}
+			if tc.residual {
+				colRefCnt[[2]int32{tag, 2}] = 1
+			}
+			costCtx := builder.newEncodedRegularIndexCostContext(node, colRefCnt)
+			require.NotNil(t, costCtx)
+			require.True(t, costCtx.valid)
+			require.Nil(t, costCtx.matchPointBackfill(idxDef, false), "the legacy wide-estimate gate must remain unchanged")
+			require.Equal(t, []int32{0}, costCtx.matchDeferredPrefixBackfill(idxDef), "the deferred matcher must retain the rejected leading equality")
+			candidate := regularIndexAccessCandidate{shape: encodedRegularIndexCostBackfill, filterType: EqualIndexCondition, filterIdx: []int32{0}}
+			beforeNodes := len(builder.qry.Nodes)
+			beforeStats := *node.Stats
+			beforeFilters := DeepCopyExprList(node.FilterList)
+			candidates, total, ok := builder.deferredIndexedEqualityRows(node, idxDef, []int32{0}, nil)
+			require.Equal(t, tc.wantOK, ok)
+			require.Equal(t, tc.wantCandidates, candidates)
+			require.Equal(t, tc.wantTotal, total)
 			require.Equal(t, tc.wantPrefixCalls, ctx.prefixCalls)
-			require.Equal(t, tc.wantMetadataCall, ctx.calls)
+			require.Equal(t, beforeNodes, len(builder.qry.Nodes), "candidate evaluation must not publish into the original plan")
+			require.Equal(t, beforeStats, *node.Stats)
+			require.Equal(t, beforeFilters, node.FilterList)
+			if !ok {
+				return
+			}
+			work, cheaper := deferredPrefixCandidateWork(node, costCtx, candidate, idxDef, candidates, total)
+			require.Equal(t, tc.wantCheaper, cheaper)
+			if cheaper {
+				require.Less(t, work, costCtx.baseWork)
+			}
+			require.Equal(t, beforeStats, *node.Stats)
+			require.Equal(t, beforeFilters, node.FilterList)
 		})
 	}
 }
