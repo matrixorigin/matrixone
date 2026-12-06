@@ -6129,9 +6129,11 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		}
 	}
 
-	preLastSeq := result[0]
-	preLastSeqNum := getInterfaceValue[T](preLastSeq)
+	preLastSeqNum, positionRange, positionErr := getStoredSequencePosition[T](ctx, result[0])
 	preIsCalled, _ := result[6].(bool)
+	if positionErr != nil && stmt.StartWith == nil {
+		return 0, 0, 0, 0, 0, false, false, positionErr
+	}
 	if stmt.StartWith != nil {
 		// START WITH follows a direction-aware restart rule (#30679): the
 		// effective increment (possibly replaced by this statement) fixes the
@@ -6144,8 +6146,17 @@ func makeAlterSequenceParam[T constraints.Integer](ctx context.Context, stmt *tr
 		if startValErr != nil {
 			return 0, 0, 0, 0, 0, false, false, startValErr
 		}
+		if positionErr != nil {
+			// A valid start is ahead of a position below the target range
+			// when ascending, or above the target range when descending.
+			// An unissued position outside the range can always restart.
+			ahead := (incrNum > 0 && positionRange < 0) || (incrNum < 0 && positionRange > 0)
+			if positionRange == 0 || (preIsCalled && !ahead) {
+				return 0, 0, 0, 0, 0, false, false, positionErr
+			}
+		}
 		startNum = startVal
-		if (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
+		if positionErr != nil || (incrNum > 0 && startNum > preLastSeqNum) || (incrNum < 0 && startNum < preLastSeqNum) {
 			lastNum = startNum
 			isCalled = false
 		} else {
@@ -6278,14 +6289,43 @@ func getInterfaceValue[T constraints.Integer](val interface{}) T {
 	return 0
 }
 
-// getSequenceValue converts one explicitly supplied CREATE/ALTER sequence
-// parameter to the sequence's declared integer type, rejecting any literal
-// whose magnitude or sign does not fit that domain instead of narrowing it
-// silently (#31908: smallint START WITH 70000 came back from nextval as
-// 4464, smallint unsigned START WITH -1 as 65535). The error reports the
-// value the user wrote, never a wrapped replica of it. INCREMENT stays
-// outside this contract: it is persisted as int64 with its own well-formed
-// input check and keeps accepting any representable int64 literal.
+// getStoredSequencePosition also reports whether a position that cannot be
+// converted lies below (-1) or above (+1) the target type's range.
+func getStoredSequencePosition[T constraints.Integer](ctx context.Context, val any) (T, int, error) {
+	if pos, ok := val.(T); ok {
+		return pos, 0, nil
+	}
+	var num any
+	switch v := val.(type) {
+	case int16:
+		num = int64(v)
+	case int32:
+		num = int64(v)
+	case int64:
+		num = v
+	case uint16:
+		num = uint64(v)
+	case uint32:
+		num = uint64(v)
+	case uint64:
+		num = v
+	default:
+		return 0, 0, moerr.NewInternalErrorf(ctx, "unexpected sequence position type %T", val)
+	}
+	pos, err := getSequenceValue[T](ctx, "LASTVALUE", false, num)
+	if err == nil {
+		return pos, 0, nil
+	}
+	if n, ok := num.(int64); ok && n < 0 {
+		return 0, -1, err
+	}
+	return 0, 1, err
+}
+
+// getSequenceValue converts a sequence parameter or stored position to the
+// declared integer type. If the magnitude or sign does not fit, the error
+// reports the original value instead of a wrapped value (#31908, #33482).
+// INCREMENT is persisted as int64 and has its own validation.
 func getSequenceValue[T constraints.Integer](ctx context.Context, clause string, minus bool, num any) (T, error) {
 	// The grammar splits a leading minus into its own token, so Num is the
 	// literal's magnitude (int64 up to MaxInt64, uint64 beyond); keep a

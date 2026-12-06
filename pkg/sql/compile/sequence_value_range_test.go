@@ -16,6 +16,7 @@ package compile
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -308,6 +309,72 @@ func TestSequenceAlterBatchRejectsOutOfDomainValues(t *testing.T) {
 			require.Nil(t, bat)
 			require.Equal(t, baseline, proc.Mp().CurrNB(), "rejected input must not retain a partial batch")
 			require.Equal(t, sequenceRow[int16](10, 1, 100, 10, 1, false, true), row)
+		})
+	}
+}
+
+func TestSequenceAlterBatchRejectsOutOfDomainStoredPosition(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, curval, wantError string
+		target                       types.T
+		row                          []interface{}
+	}{
+		{"issued", "ALTER SEQUENCE s AS SMALLINT", "", "LASTVALUE (70000) is out of range for sequence data type SMALLINT",
+			types.T_int16, sequenceRow[int64](70000, 1, math.MaxInt64, 1, 1, false, true)},
+		{"same session", "ALTER SEQUENCE s AS SMALLINT", "70000", "LASTVALUE (70000) is out of range for sequence data type SMALLINT",
+			types.T_int16, sequenceRow[int64](70000, 1, math.MaxInt64, 70000, 1, false, true)},
+		{"pending", "ALTER SEQUENCE s AS SMALLINT", "", "LASTVALUE (70000) is out of range for sequence data type SMALLINT",
+			types.T_int16, sequenceRow[int64](70000, 1, math.MaxInt64, 70000, 1, false, false)},
+		{"negative to unsigned", "ALTER SEQUENCE s AS SMALLINT UNSIGNED", "", "LASTVALUE (-1) is out of range for sequence data type SMALLINT UNSIGNED",
+			types.T_uint16, sequenceRow[int64](-1, -10, 10, -1, 1, false, true)},
+		{"large unsigned to signed", "ALTER SEQUENCE s AS BIGINT", "", "LASTVALUE (18446744073709551615) is out of range for sequence data type BIGINT",
+			types.T_int64, sequenceRow[uint64](math.MaxUint64, 1, math.MaxUint64, 1, 1, false, true)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			baseline := proc.Mp().CurrNB()
+			originalRow := append([]interface{}(nil), tc.row...)
+			table := &plan.TableDef{Cols: []*plan.ColDef{{Typ: plan.Type{Id: int32(tc.target)}}}}
+			bat, _, err := makeSequenceAlterBatch(proc.Ctx, parseAlterSequence(t, tc.sql), table, proc, tc.row, tc.curval)
+			if bat != nil {
+				defer bat.Clean(proc.Mp())
+			}
+			require.ErrorContains(t, err, tc.wantError)
+			require.Nil(t, bat)
+			require.Equal(t, baseline, proc.Mp().CurrNB())
+			require.Equal(t, originalRow, tc.row)
+		})
+	}
+}
+
+func TestMakeAlterSequenceParamNarrowingWithStart(t *testing.T) {
+	ctx := testutil.NewProc(t).Ctx
+	for _, tc := range []struct {
+		name   string
+		last   int64
+		incr   int64
+		called bool
+		ok     bool
+	}{
+		{"ascending issued and behind", 70000, 1, true, false},
+		{"ascending issued and ahead", -70000, 1, true, true},
+		{"descending issued and behind", -70000, -1, true, false},
+		{"descending issued and ahead", 70000, -1, true, true},
+		{"pending outside final bounds", 70000, 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := sequenceRow[int64](tc.last, math.MinInt64, math.MaxInt64, tc.last, tc.incr, false, tc.called)
+			stmt := parseAlterSequence(t, "ALTER SEQUENCE s AS SMALLINT MINVALUE 1 START WITH 100")
+			last, _, _, _, start, _, called, err := makeAlterSequenceParam[int16](ctx, stmt, row, "")
+			if !tc.ok {
+				require.ErrorContains(t, err, "is out of range for sequence data type SMALLINT")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int16(100), last)
+			require.Equal(t, int16(100), start)
+			require.False(t, called)
 		})
 	}
 }
