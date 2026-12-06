@@ -924,80 +924,134 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 	// OLD copies and change the working maps.
 	changedRowsOldColName2Idx := maps.Clone(oldColName2Idx)
 	changedRowsNewColName2Idx := maps.Clone(newColName2Idx)
-	changedPredicates := make(map[string]*plan.Expr)
-	needsAutomaticConsumer := false
-	for i, alias := range dmlCtx.aliases {
-		if len(dmlCtx.updateCol2Expr[i]) == 0 {
-			continue
-		}
-		for _, col := range dmlCtx.tableDefs[i].Cols {
-			_, assigned := newColName2Idx[alias+"."+col.Name]
-			if assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+	targetCounts := physicalTargetUpdateCounts(dmlCtx)
+	// A single generated target's automatic predicate must see the selected
+	// row after UPDATE FROM/source dedup, not a discarded joined candidate.
+	// Tables without generated columns retain their existing projection path.
+	deferSingleGeneratedAutomatic := false
+	if !isMultiTargetUpdate {
+		for i, alias := range dmlCtx.aliases {
+			if len(dmlCtx.updateCol2Expr[i]) == 0 {
 				continue
 			}
-			needsAutomaticConsumer = true
-			predicate, predicateErr := builder.makeUpdateChangedRowsPredicate(
-				alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx, true)
-			if predicateErr != nil {
-				return 0, predicateErr
-			}
-			changedPredicates[alias] = predicate
-			break
-		}
-	}
-	if needsAutomaticConsumer {
-		projectList := make([]*plan.Expr, len(selectNode.ProjectList))
-		for pos, expr := range selectNode.ProjectList {
-			projectList[pos] = &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
-				RelPos: selectNodeTag, ColPos: int32(pos),
-			}}}
-		}
-		selectNodeTag = builder.genNewBindTag()
-		lastNodeID = builder.appendNode(&plan.Node{
-			NodeType: plan.Node_PROJECT, Children: []int32{lastNodeID},
-			ProjectList: projectList, BindingTags: []int32{selectNodeTag},
-		}, bindCtx)
-		selectNode = builder.qry.Nodes[lastNodeID]
-	}
-
-	automaticAssignments := make(map[string]int32)
-	for i, alias := range dmlCtx.aliases {
-		if len(dmlCtx.updateCol2Expr[i]) == 0 {
-			continue
-		}
-		for _, col := range dmlCtx.tableDefs[i].Cols {
-			qualifiedName := alias + "." + col.Name
-			if _, assigned := newColName2Idx[qualifiedName]; assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
-				continue
-			}
-			newDefExpr, bindErr := builder.bindUpdateAutomaticValue(col, stmt.Ignore)
-			if bindErr != nil {
-				return 0, bindErr
-			}
-			oldPos := oldColName2Idx[qualifiedName]
-			newPos := oldPos
-			if sequentialAssignments {
-				newPos = dmlCtx.tableDefs[i].Name2ColIndex[col.Name]
-			}
-			if changed := changedPredicates[alias]; changed != nil {
-				newDefExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
-					DeepCopyExpr(changed), newDefExpr, DeepCopyExpr(selectNode.ProjectList[oldPos]),
-				})
-				if err != nil {
-					return 0, err
+			tableDef := dmlCtx.tableDefs[i]
+			hasGenerated := slices.ContainsFunc(tableDef.Cols, func(col *plan.ColDef) bool { return col.GeneratedCol != nil })
+			if hasGenerated {
+				for _, col := range tableDef.Cols {
+					if _, assigned := newColName2Idx[alias+"."+col.Name]; !assigned && col.OnUpdate != nil && col.OnUpdate.Expr != nil {
+						deferSingleGeneratedAutomatic = true
+						break
+					}
 				}
 			}
-			newColName2Idx[qualifiedName] = newPos
-			automaticAssignments[qualifiedName] = newPos
-			if !sequentialAssignments {
-				oldColName2Idx[qualifiedName] = int32(len(selectNode.ProjectList))
-				selectNode.ProjectList = append(selectNode.ProjectList, DeepCopyExpr(selectNode.ProjectList[oldPos]))
-			}
-			selectNode.ProjectList[newPos] = newDefExpr
 		}
 	}
-	if err = guardAssignments(automaticAssignments, false); err != nil {
-		return 0, err
+	appendAutomaticAssignments := func(guard bool) error {
+		changedPredicates := make(map[string]*plan.Expr)
+		needsAutomaticConsumer := false
+		for i, alias := range dmlCtx.aliases {
+			if len(dmlCtx.updateCol2Expr[i]) == 0 {
+				continue
+			}
+			for _, col := range dmlCtx.tableDefs[i].Cols {
+				_, assigned := newColName2Idx[alias+"."+col.Name]
+				if assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+					continue
+				}
+				needsAutomaticConsumer = true
+				predicate, predicateErr := builder.makeUpdateChangedRowsPredicate(
+					alias, selectNode, selectNodeTag, changedRowsOldColName2Idx, changedRowsNewColName2Idx, true)
+				if predicateErr != nil {
+					return predicateErr
+				}
+				// A repeated physical target is normalized by its candidate/final
+				// merge. Every other target uses the same generated-row decision
+				// directly on its selected explicit image.
+				tableDef := dmlCtx.tableDefs[i]
+				if targetCounts[tableDef.TblId] == 1 && slices.ContainsFunc(tableDef.Cols, func(col *plan.ColDef) bool { return col.GeneratedCol != nil }) {
+					colRef := func(pos int32) *plan.Expr {
+						return &plan.Expr{Typ: selectNode.ProjectList[pos].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: selectNodeTag, ColPos: pos}}}
+					}
+					userValues := make(map[string]*plan.Expr)
+					for _, inputCol := range tableDef.Cols {
+						if pos, ok := newColName2Idx[alias+"."+inputCol.Name]; ok {
+							userValues[inputCol.Name] = colRef(pos)
+						}
+					}
+					predicate, predicateErr = builder.addMergedGeneratedImageChanges(tableDef, func(name string) *plan.Expr {
+						return colRef(oldColName2Idx[alias+"."+name])
+					}, userValues, predicate, stmt.Ignore)
+					if predicateErr != nil {
+						return predicateErr
+					}
+				}
+				changedPredicates[alias] = predicate
+				break
+			}
+		}
+		if needsAutomaticConsumer {
+			projectList := make([]*plan.Expr, len(selectNode.ProjectList))
+			for pos, expr := range selectNode.ProjectList {
+				projectList[pos] = &plan.Expr{Typ: expr.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{
+					RelPos: selectNodeTag, ColPos: int32(pos),
+				}}}
+			}
+			selectNodeTag = builder.genNewBindTag()
+			lastNodeID = builder.appendNode(&plan.Node{
+				NodeType: plan.Node_PROJECT, Children: []int32{lastNodeID},
+				ProjectList: projectList, BindingTags: []int32{selectNodeTag},
+			}, bindCtx)
+			selectNode = builder.qry.Nodes[lastNodeID]
+		}
+
+		automaticAssignments := make(map[string]int32)
+		for i, alias := range dmlCtx.aliases {
+			if len(dmlCtx.updateCol2Expr[i]) == 0 {
+				continue
+			}
+			for _, col := range dmlCtx.tableDefs[i].Cols {
+				qualifiedName := alias + "." + col.Name
+				if _, assigned := newColName2Idx[qualifiedName]; assigned || col.OnUpdate == nil || col.OnUpdate.Expr == nil {
+					continue
+				}
+				newDefExpr, bindErr := builder.bindUpdateAutomaticValue(col, stmt.Ignore)
+				if bindErr != nil {
+					return bindErr
+				}
+				oldPos := oldColName2Idx[qualifiedName]
+				newPos := oldPos
+				if sequentialAssignments {
+					newPos = dmlCtx.tableDefs[i].Name2ColIndex[col.Name]
+				}
+				if changed := changedPredicates[alias]; changed != nil {
+					newDefExpr, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "if", []*plan.Expr{
+						DeepCopyExpr(changed), newDefExpr, DeepCopyExpr(selectNode.ProjectList[oldPos]),
+					})
+					if err != nil {
+						return err
+					}
+				}
+				newColName2Idx[qualifiedName] = newPos
+				automaticAssignments[qualifiedName] = newPos
+				if !sequentialAssignments {
+					oldColName2Idx[qualifiedName] = int32(len(selectNode.ProjectList))
+					selectNode.ProjectList = append(selectNode.ProjectList, DeepCopyExpr(selectNode.ProjectList[oldPos]))
+				}
+				selectNode.ProjectList[newPos] = newDefExpr
+			}
+		}
+		if guard {
+			if guardErr := guardAssignments(automaticAssignments, false); guardErr != nil {
+				return guardErr
+			}
+		}
+		return nil
+
+	}
+	if !deferSingleGeneratedAutomatic {
+		if err = appendAutomaticAssignments(true); err != nil {
+			return 0, err
+		}
 	}
 
 	if !isMultiTargetUpdate && hasReadOnlyUpdateSource {
@@ -1196,6 +1250,12 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		if err != nil {
 			return 0, err
 		}
+	}
+	if deferSingleGeneratedAutomatic {
+		if err = appendAutomaticAssignments(false); err != nil {
+			return 0, err
+		}
+		assignedColsByTarget = collectPhysicalTargetAssignedCols(dmlCtx, newColName2Idx)
 	}
 
 	for i, alias := range dmlCtx.aliases {

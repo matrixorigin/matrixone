@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,24 +108,51 @@ func TestRepeatedTargetGeneratedTimezoneOnUpdate(t *testing.T) {
 		database := testutils.GetDatabaseName(t)
 		exec(t, "CREATE DATABASE "+database)
 		defer cleanupSQLIntegration(t, cn, "DROP DATABASE "+database)
-		for _, tc := range []struct{ name, mode, constraint string }{
-			{"plain", "", ""},
-			{"ignore", "IGNORE ", ""},
-			{"ignore_check", "IGNORE ", ", CHECK (g = '2000-01-01 00:00:00' OR auto_ts > '2001-01-01 00:00:00')"},
+		for _, tc := range []struct {
+			name, mode, constraint string
+			single                 bool
+		}{
+			{"plain", "", "", false},
+			{"ignore", "IGNORE ", "", false},
+			{"ignore_check", "IGNORE ", ", CHECK (g = '2000-01-01 00:00:00' OR auto_ts > '2001-01-01 00:00:00')", false},
+			{"single", "", "", true},
+			{"single_ignore", "IGNORE ", "", true},
+			{"single_ignore_check", "IGNORE ", ", CHECK (g = '2000-01-01 00:00:00' OR auto_ts > '2001-01-01 00:00:00')", true},
+			{"read_only_join", "", "", false},
+			{"read_only_join_ignore", "IGNORE ", "", false},
+			{"distinct_targets", "", "", false},
+			{"distinct_targets_ignore", "IGNORE ", "", false},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				table := database + ".t_" + tc.name
 				exec(t, "SET SESSION time_zone='+00:00'")
-				exec(t, "CREATE TABLE "+table+" (id INT PRIMARY KEY, t TIMESTAMP, g DATETIME GENERATED ALWAYS AS (CAST(t AS DATETIME)) STORED, auto_ts TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), g_child DATETIME GENERATED ALWAYS AS (g) STORED, g_auto DATETIME(6) GENERATED ALWAYS AS (CAST(auto_ts AS DATETIME(6))) STORED"+tc.constraint+")")
-				exec(t, "INSERT INTO "+table+" (id,t,auto_ts) VALUES (1,'2000-01-01 00:00:00','2000-01-01 00:00:00')")
+				create := func(name string) {
+					exec(t, "CREATE TABLE "+name+" (id INT PRIMARY KEY, t TIMESTAMP, g DATETIME GENERATED ALWAYS AS (CAST(t AS DATETIME)) STORED, auto_ts TIMESTAMP(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6), g_child DATETIME GENERATED ALWAYS AS (g) STORED, g_auto DATETIME(6) GENERATED ALWAYS AS (CAST(auto_ts AS DATETIME(6))) STORED"+tc.constraint+")")
+					exec(t, "INSERT INTO "+name+" (id,t,auto_ts) VALUES (1,'2000-01-01 00:00:00','2000-01-01 00:00:00')")
+				}
+				create(table)
+				tables := []string{table}
+				if strings.HasPrefix(tc.name, "distinct_targets") {
+					create(table + "_other")
+					tables = append(tables, table+"_other")
+				}
 				update := "UPDATE " + tc.mode + table + " a JOIN " + table + " b ON a.id=b.id SET a.t=a.t,b.t=b.t"
+				if tc.single {
+					update = "UPDATE " + tc.mode + table + " SET t=t"
+				} else if strings.HasPrefix(tc.name, "read_only_join") {
+					update = "UPDATE " + tc.mode + table + " a JOIN " + table + " b ON a.id=b.id SET a.t=a.t"
+				} else if len(tables) == 2 {
+					update = "UPDATE " + tc.mode + table + " a JOIN " + tables[1] + " b ON a.id=b.id SET a.t=a.t,b.t=b.t"
+				}
 				read := func(wantG string, wantOld int) {
 					t.Helper()
-					var got string
-					var old, child, derived int
-					require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST(g AS CHAR), UNIX_TIMESTAMP(auto_ts) = 946684800, g_child = g, g_auto = CAST(auto_ts AS DATETIME(6)) FROM "+table).Scan(&got, &old, &child, &derived))
-					require.Equal(t, wantG, got)
-					require.Equal(t, []int{wantOld, 1, 1}, []int{old, child, derived})
+					for _, name := range tables {
+						var got string
+						var old, child, derived int
+						require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST(g AS CHAR), UNIX_TIMESTAMP(auto_ts) = 946684800, g_child = g, g_auto = CAST(auto_ts AS DATETIME(6)) FROM "+name).Scan(&got, &old, &child, &derived))
+						require.Equal(t, wantG, got, name)
+						require.Equal(t, []int{wantOld, 1, 1}, []int{old, child, derived}, name)
+					}
 				}
 				read("2000-01-01 00:00:00", 1)
 				exec(t, update)
@@ -139,6 +167,13 @@ func TestRepeatedTargetGeneratedTimezoneOnUpdate(t *testing.T) {
 				exec(t, update)
 				require.NoError(t, conn.QueryRowContext(ctx, "SELECT CAST(auto_ts AS CHAR) FROM "+table).Scan(&after))
 				require.Equal(t, before, after)
+				if tc.single {
+					exec(t, "UPDATE "+tc.mode+table+" SET t=t,auto_ts='2010-01-01 05:00:00'")
+					read("2000-01-01 05:00:00", 0)
+					var explicit int
+					require.NoError(t, conn.QueryRowContext(ctx, "SELECT auto_ts = '2010-01-01 05:00:00' FROM "+table).Scan(&explicit))
+					require.Equal(t, 1, explicit)
+				}
 			})
 		}
 	})
