@@ -1,0 +1,40 @@
+drop database if exists issue33482;
+create database issue33482;
+use issue33482;
+create sequence too_wide as bigint increment by 1 start with 70000 no cycle;
+select nextval('too_wide');
+➤ nextval(too_wide)[12,65535,0]  𝄀
+70000
+select last_seq_num,min_value,max_value,start_value,is_called from too_wide;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+70000  ¦  1  ¦  9223372036854775807  ¦  70000  ¦  1
+create sequence fits as bigint increment by 1 start with 100 no cycle;
+select nextval('fits');
+➤ nextval(fits)[12,65535,0]  𝄀
+100
+create sequence widens as smallint increment by 1 start with 100 no cycle;
+select nextval('widens');
+➤ nextval(widens)[12,65535,0]  𝄀
+100
+use issue33482;
+alter sequence too_wide as smallint;
+invalid input: LASTVALUE (70000) is out of range for sequence data type SMALLINT
+alter sequence fits as smallint;
+alter sequence widens as bigint;
+use issue33482;
+select last_seq_num,min_value,max_value,start_value,is_called from too_wide;
+➤ last_seq_num[-5,64,0]  ¦  min_value[-5,64,0]  ¦  max_value[-5,64,0]  ¦  start_value[-5,64,0]  ¦  is_called[-7,1,0]  𝄀
+70000  ¦  1  ¦  9223372036854775807  ¦  70000  ¦  1
+select nextval('too_wide');
+➤ nextval(too_wide)[12,65535,0]  𝄀
+70001
+select last_seq_num,min_value,max_value,start_value,is_called from fits;
+➤ last_seq_num[5,16,0]  ¦  min_value[5,16,0]  ¦  max_value[5,16,0]  ¦  start_value[5,16,0]  ¦  is_called[-7,1,0]  𝄀
+100  ¦  1  ¦  32767  ¦  100  ¦  1
+select nextval('fits');
+➤ nextval(fits)[12,65535,0]  𝄀
+101
+select nextval('widens');
+➤ nextval(widens)[12,65535,0]  𝄀
+101
+drop database issue33482;
