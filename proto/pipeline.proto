@@ -140,6 +140,8 @@ message Group {
   repeated uint32 PartialResultTypes = 9;
   repeated bool grouping_flag = 10;
   int64 spill_mem = 11;
+  // Positions in exprs used for physical hash/equality. Empty means all exprs.
+  repeated int32 group_by_hash_key = 12;
 }
 
 message Insert {
@@ -670,6 +672,9 @@ message ProcessInfo {
   // The coordinator installed max_execution_time for this read-only statement.
   // The RPC context separately carries the effective timeout.
   bool max_execution_time_active = 14;
+  // Attempt-owned diagnostics requested by the initiating statement.
+  bool collect_warning_diagnostics = 20;
+  uint32 warning_retention_limit = 21;
 }
 
 message QuerySchedulingIntent {

@@ -57,6 +57,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/projection"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
@@ -141,6 +142,123 @@ func TestCompileRunPreservesBinaryPrepareParamAcrossRetries(t *testing.T) {
 	c.Release()
 	proc.Free()
 	proc.GetSessionInfo().Buf.Free()
+}
+
+func TestCompileRunPublishesOnlyFinalAttemptWarnings(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().Buf = buffer.New()
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "", nil })
+	compilerCtx := plan2.NewEmptyCompilerContext()
+	compilerCtx.SetContext(ctx)
+	stmts, err := mysql.Parse(ctx, "select 1", 1)
+	require.NoError(t, err)
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+	require.NoError(t, err)
+	pn := &plan.Plan{Plan: &plan.Plan_Query{Query: query}}
+
+	ctrl := gomock.NewController(t)
+	proc.Base.TxnClient, proc.Base.TxnOperator = newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(parent)
+	evaluations := 0
+	fill := func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat == nil {
+			return nil
+		}
+		evaluations++
+		warnings := proc.GetWarningDiagnosticBatch()
+		require.NotNil(t, warnings)
+		warnings.AddWarning(1265, func() string { return fmt.Sprintf("attempt %d", evaluations) })
+		if evaluations < 3 {
+			return moerr.NewTxnNeedRetryNoCtx()
+		}
+		return nil
+	}
+	// Use a simple row-producing plan with write-statement diagnostics so the
+	// callback can force two deterministic retry boundaries after warnings.
+	c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, &tree.Insert{}, false, nil, time.Now())
+	require.NoError(t, c.Compile(ctx, pn, fill))
+	_, err = c.Run(0)
+	require.NoError(t, err)
+	require.Equal(t, 3, evaluations)
+	require.Equal(t, 2, c.retryTimes)
+	total, records, owner, charge, _ := parent.Take()
+	require.EqualValues(t, 1, total)
+	require.Len(t, records, 1)
+	require.Equal(t, "attempt 3", records[0].Message)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+	c.Release()
+	proc.Free()
+	proc.GetSessionInfo().Buf.Free()
+}
+
+// cancelTrackingTxn represents another statement sharing the transaction. A
+// transaction-wide cancellation cancels that statement as well.
+type cancelTrackingTxn struct {
+	client.TxnOperator
+	cancelOther context.CancelFunc
+}
+
+func (t *cancelTrackingTxn) TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error) {
+	return client.TryEnterRunSqlWithTokenAndSQL(t.TxnOperator, cancel, sql)
+}
+
+func (t *cancelTrackingTxn) CancelAndWaitRunningSQLWithSQL(context.Context, uint64, string) error {
+	t.cancelOther()
+	return nil
+}
+
+func TestCompileWarningErrorDoesNotCancelOtherSQL(t *testing.T) {
+	ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+	proc := testutil.NewProcess(t)
+	proc.GetSessionInfo().Buf = buffer.New()
+	proc.SetResolveVariableFunc(func(string, bool, bool) (interface{}, error) { return "", nil })
+	compilerCtx := plan2.NewEmptyCompilerContext()
+	compilerCtx.SetContext(ctx)
+	stmts, err := mysql.Parse(ctx, "select 1", 1)
+	require.NoError(t, err)
+	query, err := plan2.NewPrepareOptimizer(compilerCtx).Optimize(stmts[0], false)
+	require.NoError(t, err)
+
+	ctrl := gomock.NewController(t)
+	txnClient, txnOp := newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC)
+	otherCtx, cancelOther := context.WithCancel(context.Background())
+	defer cancelOther()
+	proc.Base.TxnClient = txnClient
+	proc.Base.TxnOperator = &cancelTrackingTxn{TxnOperator: txnOp, cancelOther: cancelOther}
+	proc.Ctx = ctx
+	proc.ReplaceTopCtx(ctx)
+	budget := process.NewWarningDiagnosticBudget(4096)
+	parent := process.NewWarningDiagnosticBatch(10, true, budget)
+	proc.SetWarningDiagnosticBatch(parent)
+	finishErr := moerr.NewInternalErrorNoCtx("test statement failure")
+	fill := func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
+		if bat == nil {
+			return nil
+		}
+		proc.GetWarningDiagnosticBatch().AddWarning(1265, func() string { return "invalid" })
+		return finishErr
+	}
+	c := NewCompile("test", "test", "select 1", "", "", newStubEngine(), proc, &tree.Insert{}, false, nil, time.Now())
+	defer func() {
+		c.Release()
+		proc.Free()
+		proc.GetSessionInfo().Buf.Free()
+	}()
+	require.NoError(t, c.Compile(ctx, &plan.Plan{Plan: &plan.Plan_Query{Query: query}}, fill))
+	_, err = c.Run(0)
+	require.ErrorIs(t, err, finishErr)
+	require.NoError(t, otherCtx.Err(), "a non-retry failure must not cancel another SQL")
+	total, records, owner, charge, _ := parent.Take()
+	require.EqualValues(t, 1, total)
+	require.Equal(t, []process.WarningDiagnostic{{Level: "Warning", Code: 1265, Message: "invalid"}}, records)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
 }
 
 type retryRecordingResultSink struct {

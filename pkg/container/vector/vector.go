@@ -43,8 +43,9 @@ const (
 	DIST            // dictionary vector
 )
 
-// PrepareParamKind preserves the source conversion category of a transient
-// text vector produced by MySQL prepared-statement execution.
+// PrepareParamKind preserves the source semantics of a transient text vector
+// produced from a prepared parameter or user variable. BinaryString denotes
+// a bytewise string, not a hexadecimal literal with numeric binary semantics.
 type PrepareParamKind uint8
 
 // Values are bit-packed into bool sections for remote Process transport. Keep
@@ -56,7 +57,12 @@ const (
 	PrepareParamDecimal
 	PrepareParamBoolean
 	PrepareParamFloat32
+	PrepareParamBinaryString
 )
+
+func (kind PrepareParamKind) IsString() bool {
+	return kind == PrepareParamNone || kind == PrepareParamBinaryString
+}
 
 // Vector represent a column
 type Vector struct {

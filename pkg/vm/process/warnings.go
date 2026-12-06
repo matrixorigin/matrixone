@@ -28,9 +28,9 @@ const (
 
 // WarningDiagnostic is one retained condition in statement order.
 type WarningDiagnostic struct {
-	Level   string
-	Code    uint16
-	Message string
+	Level   string `json:"level"`
+	Code    uint16 `json:"code"`
+	Message string `json:"message"`
 }
 
 // WarningDiagnosticBudget accounts for retained Go-heap diagnostic payloads.
@@ -115,9 +115,17 @@ func NewWarningDiagnosticBatch(maxCount int, notes bool, budget *WarningDiagnost
 
 // AddNote avoids formatting messages once the retention limit is reached.
 func (b *WarningDiagnosticBatch) AddNote(code uint16, message func() string) {
+	b.add("Note", code, message)
+}
+
+func (b *WarningDiagnosticBatch) AddWarning(code uint16, message func() string) {
+	b.add("Warning", code, message)
+}
+
+func (b *WarningDiagnosticBatch) add(level string, code uint16, message func() string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed || !b.notes {
+	if b.closed || (level == "Note" && !b.notes) {
 		return
 	}
 	if b.total != ^uint64(0) {
@@ -133,7 +141,102 @@ func (b *WarningDiagnosticBatch) AddNote(code uint16, message func() string) {
 		return
 	}
 	b.charge += charge
-	b.records = append(b.records, WarningDiagnostic{Level: "Note", Code: code, Message: msg})
+	b.records = append(b.records, WarningDiagnostic{Level: level, Code: code, Message: msg})
+}
+
+// AppendBatch retains a bounded prefix while counting all remote conditions.
+// The caller must verify that records is a prefix of total conditions.
+func (b *WarningDiagnosticBatch) AppendBatch(total uint64, records []WarningDiagnostic) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if ^uint64(0)-b.total < total {
+		b.total = ^uint64(0)
+	} else {
+		b.total += total
+	}
+	for _, record := range records {
+		if b.sealed || len(b.records) >= b.maxCount {
+			break
+		}
+		if record.Level == "Note" && !b.notes {
+			continue
+		}
+		msg := BoundWarningMessage(record.Message)
+		charge := WarningDiagnosticRecordBytes(msg)
+		if !b.budget.Reserve(charge) {
+			b.sealed = true
+			break
+		}
+		b.charge += charge
+		b.records = append(b.records, WarningDiagnostic{Level: record.Level, Code: record.Code, Message: msg})
+	}
+}
+
+// RetentionLimit is the statement's maximum number of retained conditions;
+// the condition count remains independent of this limit.
+func (b *WarningDiagnosticBatch) RetentionLimit() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.maxCount
+}
+
+// NewWarningDiagnosticBatch gives a nested statement its own generation on
+// the same memory budget. Its result is published back to this batch.
+func (b *WarningDiagnosticBatch) NewWarningDiagnosticBatch() *WarningDiagnosticBatch {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	return NewWarningDiagnosticBatch(b.maxCount, b.notes, b.budget)
+}
+
+// PublishWarningDiagnosticBatch transfers a completed child generation into
+// its parent. Messages already charged to the same budget are moved without
+// reserving them a second time.
+func (b *WarningDiagnosticBatch) PublishWarningDiagnosticBatch(child *WarningDiagnosticBatch) {
+	if child == nil || child == b {
+		return
+	}
+	total, records, source, charge, sealed := child.Take()
+	if source != b.budget {
+		if charge != 0 {
+			source.Release(charge)
+		}
+		b.AppendBatch(total, records)
+		return
+	}
+	b.mu.Lock()
+	if !b.closed {
+		if ^uint64(0)-b.total < total {
+			b.total = ^uint64(0)
+		} else {
+			b.total += total
+		}
+		for _, record := range records {
+			if b.sealed || len(b.records) >= b.maxCount {
+				break
+			}
+			if record.Level == "Note" && !b.notes {
+				continue
+			}
+			used := WarningDiagnosticRecordBytes(record.Message)
+			if used > charge {
+				break
+			}
+			charge -= used
+			b.charge += used
+			b.records = append(b.records, record)
+		}
+		b.sealed = b.sealed || sealed
+	}
+	b.mu.Unlock()
+	if charge != 0 {
+		source.Release(charge)
+	}
 }
 
 // Take transfers retained records and their budget charge to the caller.
@@ -144,6 +247,14 @@ func (b *WarningDiagnosticBatch) Take() (uint64, []WarningDiagnostic, *WarningDi
 	b.total, b.records, b.charge = 0, nil, 0
 	b.closed = true
 	return total, records, budget, charge, sealed
+}
+
+// CloseForWrites prevents late producers from joining a finished attempt;
+// Take still transfers the conditions accumulated before this boundary.
+func (b *WarningDiagnosticBatch) CloseForWrites() {
+	b.mu.Lock()
+	b.closed = true
+	b.mu.Unlock()
 }
 
 func (b *WarningDiagnosticBatch) Discard() {

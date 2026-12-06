@@ -307,6 +307,11 @@ func ProtoTypeToType(typ plan.Type) types.Type {
 	t := types.New(types.T(typ.Id), typ.Width, typ.Scale)
 	t.SetEnumEncoding(typ.EnumEncoding)
 	t.SetEnumCollation(typ.EnumCollation)
+	// Field 8 also carries the main-branch text charset for transient ENUM
+	// LIKE operands. Its wire value is shared with main.
+	if t.Oid == types.T_varchar && (typ.EnumEncoding == uint32(types.CharsetBinary) || typ.EnumEncoding == types.EnumCollationGeneralCI) {
+		t.Charset = uint8(typ.EnumEncoding)
+	}
 	return t
 }
 

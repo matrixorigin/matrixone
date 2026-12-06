@@ -31,8 +31,9 @@ select id,hex(e),e+0 from domain_copy order by id;
 3  ¦    ¦  2  𝄀
 4  ¦  612C62  ¦  3  𝄀
 5  ¦    ¦  0
+set sql_mode='STRICT_TRANS_TABLES';
 alter table domain_copy modify e enum('c','');
-internal error: convert to MySQL enum failed: item a,b is not in enum [c ]
+Data truncated for ENUM value "a,b"
 select id,hex(e),e+0 from domain_copy order by id;
 ➤ id[4,32,0]  ¦  hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
 1  ¦  612C62  ¦  3  𝄀
@@ -40,6 +41,7 @@ select id,hex(e),e+0 from domain_copy order by id;
 3  ¦    ¦  2  𝄀
 4  ¦  612C62  ¦  3  𝄀
 5  ¦    ¦  0
+set sql_mode='';
 create table backfill(id int primary key);
 insert into backfill values(1),(2);
 alter table backfill add e enum('a,b','q''r') not null;
@@ -180,11 +182,13 @@ select count(*) from setop_dst;
 insert into setop_dst select distinct e from setop_src;
 select e+0 from setop_dst order by e+0;
 ➤ e + 0[-5,64,0]  𝄀
+0  𝄀
 1
 truncate table setop_dst;
 insert into setop_dst select e from (select distinct e from setop_src) q;
 select e+0 from setop_dst order by e+0;
 ➤ e + 0[-5,64,0]  𝄀
+0  𝄀
 1
 truncate table setop_dst;
 insert into setop_dst select e from (select e from setop_src union select e from setop_src) q;
@@ -197,6 +201,7 @@ select e+0 from setop_dst order by e+0;
 ➤ e + 0[-5,64,0]  𝄀
 0  𝄀
 1  𝄀
+1  𝄀
 1
 truncate table setop_dst;
 insert into setop_src values(null);
@@ -204,6 +209,7 @@ insert into setop_dst select distinct e from setop_src;
 select e+0 from setop_dst order by e+0;
 ➤ e + 0[-5,64,0]  𝄀
 null  𝄀
+0  𝄀
 1
 create table distinct_src(e enum('a,b','a','A',''));
 create table distinct_dst like distinct_src;
@@ -212,12 +218,14 @@ select hex(e) from (select distinct e from distinct_src) q order by hex(e);
 ➤ hex(e)[12,-1,0]  𝄀
 null  𝄀
   𝄀
+  𝄀
 41  𝄀
 612C62
 insert into distinct_dst select distinct e from distinct_src;
 select hex(e),e+0 from distinct_dst order by e+0;
 ➤ hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
 null  ¦  null  𝄀
+  ¦  0  𝄀
 612C62  ¦  1  𝄀
 41  ¦  3  𝄀
   ¦  4
@@ -226,6 +234,7 @@ insert into distinct_dst with q as (select distinct e from distinct_src) select 
 select hex(e),e+0 from distinct_dst order by e+0;
 ➤ hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
 null  ¦  null  𝄀
+  ¦  0  𝄀
 612C62  ¦  1  𝄀
 41  ¦  3  𝄀
   ¦  4
@@ -233,6 +242,7 @@ create table distinct_remap(e enum('','a,b','c'));
 insert into distinct_remap select distinct e from domain_src;
 select hex(e),e+0 from distinct_remap order by e+0;
 ➤ hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+  ¦  0  𝄀
   ¦  1  𝄀
 612C62  ¦  2  𝄀
 63  ¦  3
@@ -249,19 +259,21 @@ create table distinct_mixed_dst(e enum('a,b',''),s bigint);
 insert ignore into distinct_mixed_src values(1,'',0),(1,'',1),(2,'invalid',0),(2,'',0);
 select count(*) from (select distinct e,s from distinct_mixed_src) q;
 ➤ count(*)[-5,64,0]  𝄀
-1
+2
 select cast(s as unsigned) from (select distinct s from distinct_mixed_src) q;
 ➤ cast(s as unsigned)[-5,64,0]  𝄀
 0
 insert into distinct_mixed_dst select distinct e,s from distinct_mixed_src;
-select e+0,s from distinct_mixed_dst;
+select e+0,s from distinct_mixed_dst order by e+0,s;
 ➤ e + 0[-5,64,0]  ¦  s[-5,64,0]  𝄀
+0  ¦  0  𝄀
 2  ¦  0
 truncate table distinct_mixed_dst;
 insert into distinct_mixed_dst select e,s from (select distinct e,s from distinct_mixed_src union all select e,s from distinct_mixed_src) q;
 select e+0,s from distinct_mixed_dst order by e+0,s;
 ➤ e + 0[-5,64,0]  ¦  s[-5,64,0]  𝄀
 0  ¦  0  𝄀
+2  ¦  0  𝄀
 2  ¦  0  𝄀
 2  ¦  0  𝄀
 2  ¦  0  𝄀
@@ -283,8 +295,9 @@ data branch diff domain_branch against domain_src output as domain_diff;
 select id,hex(e),e+0 from domain_diff order by id;
 ➤ id[4,32,0]  ¦  hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
 10  ¦    ¦  0
+set sql_mode='STRICT_TRANS_TABLES';
 insert into domain_src values(11,0);
-internal error: convert to MySQL enum failed: number 0 overflow enum boundary [1, 3]
+Data truncated for ENUM value "0"
 select count(*) as strict_zero_not_inserted from domain_src where id=11;
 ➤ strict_zero_not_inserted[-5,64,0]  𝄀
 0

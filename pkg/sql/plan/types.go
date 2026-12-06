@@ -537,6 +537,9 @@ type BindContext struct {
 	// Positions of bare ENUM group keys whose labels are rendered on read.
 	enumOrdinalGroups map[int32]bool
 
+	// Visible DISTINCT columns and their representative ENUM storage slots.
+	mysqlSpecialRawProjectPositions map[int32]int32
+
 	groupByAst      map[string]int32
 	groupByParamAst map[string]int32
 	aggregateByAst  map[string]int32
@@ -652,14 +655,6 @@ type Binder interface {
 	GetContext() context.Context
 }
 
-type mysqlSpecialRawMode uint8
-
-const (
-	mysqlSpecialDisplay mysqlSpecialRawMode = iota
-	mysqlSpecialRawAll
-	mysqlSpecialRawSet
-)
-
 type baseBinder struct {
 	sysCtx                           context.Context
 	builder                          *QueryBuilder
@@ -670,7 +665,7 @@ type baseBinder struct {
 	numericSubqueryTarget            *Type
 	numericFunctionTarget            bool
 	allowCanonicalNameConstValueCast bool
-	bindRawMySQLSpecialType          mysqlSpecialRawMode
+	bindRawMySQLSpecialType          bool
 }
 
 type DefaultBinder struct {
@@ -736,8 +731,9 @@ type ProjectionBinder struct {
 
 type OrderBinder struct {
 	*ProjectionBinder
-	selectList     tree.SelectExprs
-	distinctBinder *distinctOrderBinder
+	selectList      tree.SelectExprs
+	distinctBinder  *distinctOrderBinder
+	visibleProjects int
 }
 
 type LimitBinder struct {

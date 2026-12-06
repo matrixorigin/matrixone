@@ -2251,7 +2251,7 @@ func appendCheckDef(
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
-	checkExpr, err = bindEnumTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
+	checkExpr, err = bindMySQLSpecialTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
 	if err != nil {
 		return err
 	}

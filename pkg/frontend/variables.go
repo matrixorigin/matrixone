@@ -4329,6 +4329,8 @@ func prepareParamKindFromType(oid types.T) vector.PrepareParamKind {
 		return vector.PrepareParamDecimal
 	case types.T_bool:
 		return vector.PrepareParamBoolean
+	case types.T_binary, types.T_varbinary, types.T_blob:
+		return vector.PrepareParamBinaryString
 	default:
 		return vector.PrepareParamNone
 	}

@@ -1,0 +1,74 @@
+drop database if exists enum_set_persisted_expr;
+create database enum_set_persisted_expr;
+use enum_set_persisted_expr;
+create table checked(id int primary key, s set('a','b'), check(s='a'));
+insert into checked values(1,'a');
+insert into checked values(2,'b');
+constraint violation: Check constraint '__mo_chk_1' is violated
+update checked set s='b' where id=1;
+constraint violation: Check constraint '__mo_chk_1' is violated
+insert into checked values(1,'b') on duplicate key update s=values(s);
+constraint violation: Check constraint '__mo_chk_1' is violated
+select id,s,s+0 from checked order by id;
+➤ id[4,32,0]  ¦  s[12,-1,0]  ¦  s + 0[3,38,0]  𝄀
+1  ¦  a  ¦  1
+create table rejected(id int primary key, s set('a','b'), check(s='2'));
+insert into rejected values(1,'b');
+constraint violation: Check constraint '__mo_chk_1' is violated
+select count(*) from rejected;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table numeric_check(id int primary key, s set('a','b'), check(s=1));
+insert into numeric_check values(1,'a');
+insert into numeric_check values(2,'b');
+constraint violation: Check constraint '__mo_chk_1' is violated
+select id,s,s+0 from numeric_check order by id;
+➤ id[4,32,0]  ¦  s[12,-1,0]  ¦  s + 0[3,38,0]  𝄀
+1  ¦  a  ¦  1
+create table pair_check(id int primary key, s1 set('a','b'), s2 set('b','a'), check(s1=s2));
+insert into pair_check values(1,'a','a');
+insert into pair_check values(2,'a','b');
+constraint violation: Check constraint '__mo_chk_1' is violated
+select id,s1,s2 from pair_check order by id;
+➤ id[4,32,0]  ¦  s1[12,-1,0]  ¦  s2[12,-1,0]  𝄀
+1  ¦  a  ¦  a
+create table generated_values(id int primary key, e enum('a','b'), s set('a','b','c'), e_label varchar(20) as (cast(e as char)) stored, s_label varchar(20) as (cast(s as char)) virtual, s_suffix varchar(20) as (concat(s,'!')) stored, s_bits bigint as (s+0) stored, key(s_suffix));
+insert into generated_values(id,e,s) values(1,'b','b,c'),(2,'a',''),(3,null,null);
+select id,e,e_label,s,s_label,s_suffix,s_bits from generated_values order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e_label[12,-1,0]  ¦  s[12,-1,0]  ¦  s_label[12,-1,0]  ¦  s_suffix[12,-1,0]  ¦  s_bits[-5,64,0]  𝄀
+1  ¦  b  ¦  b  ¦  b,c  ¦  b,c  ¦  b,c!  ¦  6  𝄀
+2  ¦  a  ¦  a  ¦    ¦    ¦  !  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+update generated_values set s='a,c' where id=1;
+select id,s,s_label,s_suffix,s_bits from generated_values order by id;
+➤ id[4,32,0]  ¦  s[12,-1,0]  ¦  s_label[12,-1,0]  ¦  s_suffix[12,-1,0]  ¦  s_bits[-5,64,0]  𝄀
+1  ¦  a,c  ¦  a,c  ¦  a,c!  ¦  5  𝄀
+2  ¦    ¦    ¦  !  ¦  0  𝄀
+3  ¦  null  ¦  null  ¦  null  ¦  null
+select id from generated_values force index(s_suffix) where s_suffix='a,c!' order by id;
+➤ id[4,32,0]  𝄀
+1
+create table nested_values(id int primary key, s set('a','b'), label varchar(20) as (concat(cast(s as char),'!')) stored, bits bigint as (cast(s as unsigned)+1) stored);
+insert into nested_values(id,s) values(1,'b'),(2,null);
+select id,s,label,bits from nested_values order by id;
+➤ id[4,32,0]  ¦  s[12,-1,0]  ¦  label[12,-1,0]  ¦  bits[-5,64,0]  𝄀
+1  ¦  b  ¦  b!  ¦  3  𝄀
+2  ¦  null  ¦  null  ¦  null
+create table string_control(id int primary key, e enum('11','22'), s set('11','22'));
+insert into string_control values(1,'11','11');
+select cast(cast(s as char) as unsigned),length(s)+0,cast(concat(s,'0') as unsigned),cast(concat(e,s,'0') as unsigned),s+length(s) from string_control;
+➤ cast(cast(s as varchar) as unsigned)[-5,64,0]  ¦  length(s) + 0[-5,64,0]  ¦  cast(concat(s, 0) as unsigned)[-5,64,0]  ¦  cast(concat(e, s, 0) as unsigned)[-5,64,0]  ¦  s + length(s)[3,38,0]  𝄀
+11  ¦  2  ¦  110  ¦  11110  ¦  3
+create table copy_source(id int primary key, e enum('a','b'), s set('a','b'));
+insert into copy_source values(1,'a','a'),(2,'b','b');
+alter table copy_source algorithm=copy, add column ge varchar(10) as (cast(e as char)) stored, add column gs varchar(10) as (cast(s as char)) stored;
+select id,e,ge,s,gs from copy_source order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  ge[12,-1,0]  ¦  s[12,-1,0]  ¦  gs[12,-1,0]  𝄀
+1  ¦  a  ¦  a  ¦  a  ¦  a  𝄀
+2  ¦  b  ¦  b  ¦  b  ¦  b
+update copy_source set e='a',s='a,b' where id=2;
+select id,e,ge,s,gs from copy_source order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  ge[12,-1,0]  ¦  s[12,-1,0]  ¦  gs[12,-1,0]  𝄀
+1  ¦  a  ¦  a  ¦  a  ¦  a  𝄀
+2  ¦  a  ¦  a  ¦  a,b  ¦  a,b
+drop database enum_set_persisted_expr;

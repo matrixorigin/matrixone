@@ -16,8 +16,10 @@ insert into domain_copy select id,e from domain_src order by id;
 select id,hex(e),e+0 from domain_copy order by id;
 alter table domain_copy modify e enum('c','','a,b');
 select id,hex(e),e+0 from domain_copy order by id;
+set sql_mode='STRICT_TRANS_TABLES';
 alter table domain_copy modify e enum('c','');
 select id,hex(e),e+0 from domain_copy order by id;
+set sql_mode='';
 create table backfill(id int primary key);
 insert into backfill values(1),(2);
 alter table backfill add e enum('a,b','q''r') not null;
@@ -128,7 +130,7 @@ insert ignore into distinct_mixed_src values(1,'',0),(1,'',1),(2,'invalid',0),(2
 select count(*) from (select distinct e,s from distinct_mixed_src) q;
 select cast(s as unsigned) from (select distinct s from distinct_mixed_src) q;
 insert into distinct_mixed_dst select distinct e,s from distinct_mixed_src;
-select e+0,s from distinct_mixed_dst;
+select e+0,s from distinct_mixed_dst order by e+0,s;
 truncate table distinct_mixed_dst;
 insert into distinct_mixed_dst select e,s from (select distinct e,s from distinct_mixed_src union all select e,s from distinct_mixed_src) q;
 select e+0,s from distinct_mixed_dst order by e+0,s;
@@ -147,6 +149,7 @@ data branch create table domain_branch from domain_src;
 insert ignore into domain_branch values(10,'invalid');
 data branch diff domain_branch against domain_src output as domain_diff;
 select id,hex(e),e+0 from domain_diff order by id;
+set sql_mode='STRICT_TRANS_TABLES';
 insert into domain_src values(11,0);
 select count(*) as strict_zero_not_inserted from domain_src where id=11;
 

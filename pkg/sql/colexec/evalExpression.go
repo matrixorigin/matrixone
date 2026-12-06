@@ -136,7 +136,7 @@ func NewExpressionExecutorWithAllocation(
 		return NewFixedVectorExpressionExecutor(proc.Mp(), false, vec), nil
 
 	case *plan.Expr_T:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		vec, err := newExpressionConstNull(typ, 1, selection)
 		if err != nil {
 			return nil, err
@@ -225,7 +225,7 @@ func NewExpressionExecutorWithAllocation(
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 
 		if err = executor.init(proc, len(t.F.Args), typ, selection); err != nil {
 			executor.Free()
@@ -244,6 +244,13 @@ func NewExpressionExecutorWithAllocation(
 	}
 
 	return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("unsupported expression executor for %v now", planExpr))
+}
+
+func expressionRuntimeType(typ plan.Type) types.Type {
+	if types.T(typ.Id) == types.T_varchar && (typ.EnumEncoding == uint32(types.CharsetBinary) || typ.EnumEncoding == types.EnumCollationGeneralCI) {
+		return vector.ProtoTypeToType(typ)
+	}
+	return types.New(types.T(typ.Id), typ.Width, typ.Scale)
 }
 
 func newExpressionOffHeapVector(
@@ -1293,6 +1300,9 @@ func generateConstExpressionExecutor(
 	con *plan.Literal,
 	selection *vector.AllocationAccountSelection,
 ) (vec *vector.Vector, err error) {
+	if con.RuntimeParameterKind > uint32(vector.PrepareParamBinaryString) {
+		return nil, moerr.NewInvalidInputNoCtx("invalid runtime parameter kind")
+	}
 	if con.GetIsnull() {
 		vec, err = newExpressionConstNull(typ, 1, selection)
 	} else {
@@ -1402,7 +1412,10 @@ func generateConstExpressionExecutor(
 			}
 			return nil, err
 		}
+	}
+	if err == nil {
 		vec.SetIsBin(con.IsBin)
+		vec.SetPrepareParamKind(vector.PrepareParamKind(con.RuntimeParameterKind))
 	}
 	return vec, err
 }

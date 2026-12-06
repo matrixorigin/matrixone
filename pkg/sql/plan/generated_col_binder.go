@@ -65,8 +65,16 @@ func (b *GeneratedColBinder) BindColRef(astExpr *tree.UnresolvedName, _ int32, _
 					},
 				},
 			}
-			if isEnumPlanType(&b.colTypes[i]) && b.bindRawMySQLSpecialType != mysqlSpecialRawAll {
-				return makeEnumOrSetDisplayValue(b.GetContext(), ref)
+			if isEnumOrSetPlanType(&b.colTypes[i]) {
+				if !b.bindRawMySQLSpecialType {
+					return makeEnumOrSetDisplayValue(b.GetContext(), ref)
+				}
+				if isSetPlanType(&b.colTypes[i]) {
+					// Numeric consumers see the physical bitmap, not a SET value.
+					ref.Typ.Enumvalues = ""
+					ref.Typ.EnumEncoding = 0
+					ref.Typ.EnumCollation = 0
+				}
 			}
 			return ref, nil
 		}

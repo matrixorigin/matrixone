@@ -18,12 +18,13 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
-	"github.com/matrixorigin/matrixone/pkg/vm"
 	"math"
 	gotrace "runtime/trace"
 	"strings"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_function"
+	"github.com/matrixorigin/matrixone/pkg/vm"
 
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -274,7 +275,11 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}()
 	defer func() {
 		if runC != nil {
+			// runOnce joins its local scopes and their remote senders before it
+			// returns. Do not cancel unrelated SQL in the same transaction just
+			// to publish this attempt's diagnostics.
 			runC.finishWarnings(true)
+			runC.restoreWarningBindings()
 		}
 	}()
 
@@ -398,11 +403,12 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			hadWarnings := runC != nil && runC.warningBatch.Load() != nil
 			if runC != nil {
 				runC.finishWarnings(false)
 			}
 			var panicErr error = moerr.NewInternalError(execTopContext, "panic while executing DML RETURNING")
-			if c.resultSink != nil {
+			if c.resultSink != nil || hadWarnings {
 				panicErr = errors.Join(panicErr, c.cancelAndWaitRunningSQL(&attemptRemoteWait))
 			}
 			panicErr = joinAllocationLifecycleErrors(panicErr, finishAllocationAttempt())
@@ -414,6 +420,9 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 	var carriedPreRunWall time.Duration
 	resetStatsInfoPreRun(stats, isInExecutor)
 	for {
+		if runC.needsWriteWarnings() {
+			runC.bindWarningBatch(runC.ensureWarningBatch())
+		}
 		coordinatorPhaseStart = time.Time{}
 		coordinatorPhaseBase = 0
 		// Record the time from the beginning of Run to just before runOnce().
@@ -476,6 +485,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 				return nil, errors.Join(err, finishErr)
 			}
 			runC.finishWarnings(false)
+			runC.restoreWarningBindings()
 			if runC != c {
 				runC.Release()
 			}
@@ -568,6 +578,7 @@ func (c *Compile) Run(_ uint64) (queryResult *util2.RunResult, err error) {
 		coordinatorPhaseStart = retryTransitionStart
 		coordinatorPhaseBase = preRunWall
 		transitionErr := c.prepareRetryTransition(&attemptRemoteWait)
+		runC.restoreWarningBindings()
 		transitionWall := time.Since(retryTransitionStart)
 		coordinatorPhaseStart = time.Time{}
 		coordinatorPhaseBase = 0

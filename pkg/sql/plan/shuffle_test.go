@@ -2598,6 +2598,25 @@ func TestDetermineShuffleForGroupByAccountsForCountDistinctState(t *testing.T) {
 	require.Equal(t, int32(1), activeGroupingKey.Stats.HashmapStats.ShuffleColIdx,
 		"inactive high-NDV keys must not become the distribution key")
 
+	physicalKey := newAggregate(1_000_000)
+	physicalKey.GroupBy[0].Ndv = 1_000_000 // representative, not an equality key
+	physicalKey.GroupBy = append(physicalKey.GroupBy,
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Ndv: 100,
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 1}}},
+		&plan.Expr{Typ: plan.Type{Id: int32(types.T_int64)}, Ndv: 10_000_000,
+			Expr: &plan.Expr_F{F: &plan.Function{Func: &plan.ObjectRef{ObjName: "computed"}}}},
+	)
+	physicalKey.GroupByHashKey = []int32{1, 2}
+	determineShuffleForGroupBy(physicalKey, builder)
+	require.True(t, physicalKey.Stats.HashmapStats.Shuffle)
+	require.Equal(t, int32(1), physicalKey.Stats.HashmapStats.ShuffleColIdx,
+		"shuffle on the supported physical key, not the representative or an unsupported expression")
+
+	physicalKey.GroupingFlag = []bool{true, false, true}
+	determineShuffleForGroupBy(physicalKey, builder)
+	require.False(t, physicalKey.Stats.HashmapStats.Shuffle,
+		"an inactive physical key cannot distribute a grouping-set branch")
+
 	// A NULL-extended grouping key cannot inherit the preserved join side's
 	// partition: unmatched rows from several partitions form one NULL group.
 	child.NodeType = plan.Node_JOIN

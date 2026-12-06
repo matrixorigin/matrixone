@@ -147,6 +147,9 @@ const (
 	RowidSize     = 24
 )
 
+// CharsetBinary identifies opaque binary strings in the native type.
+const CharsetBinary uint8 = 1
+
 type Type struct {
 	Oid T
 
@@ -521,7 +524,7 @@ func CharsetType(oid T) uint8 {
 	switch oid {
 	case T_blob, T_varbinary, T_binary, T_geometry, T_geometry32:
 		// binary charset
-		return 1
+		return CharsetBinary
 	default:
 		// utf8 charset
 		return 0

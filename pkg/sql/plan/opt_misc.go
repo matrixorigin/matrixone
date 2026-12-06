@@ -973,30 +973,74 @@ func checkExprInTags(expr *plan.Expr, tags []int32) bool {
 	return false
 }
 
-func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) {
+func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for _, child := range node.Children {
-			builder.rewriteDistinctToAGG(child)
+			if err := builder.rewriteDistinctToAGG(child); err != nil {
+				return err
+			}
 		}
 	}
 	if node.NodeType != plan.Node_DISTINCT {
-		return
+		return nil
 	}
 	project := builder.qry.Nodes[node.Children[0]]
 	if project.NodeType != plan.Node_PROJECT {
-		return
+		return nil
 	}
 	if builder.qry.Nodes[project.Children[0]].NodeType == plan.Node_VALUE_SCAN {
-		return
+		return nil
 	}
 
+	var physical []*plan.Expr
+	for i, expr := range project.ProjectList {
+		key, ok, err := enumEqualityKey(builder.GetContext(), expr)
+		if err != nil {
+			return err
+		}
+		if ok && key != expr {
+			if physical == nil {
+				physical = slices.Clone(project.ProjectList)
+			}
+			physical[i] = key
+		}
+	}
+	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
+		if ctx := builder.ctxByNode[project.NodeId]; ctx != nil {
+			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
+				if visible >= 0 && raw >= 0 && int(visible) < len(project.ProjectList) && int(raw) < len(project.ProjectList) {
+					if physical == nil {
+						physical = slices.Clone(project.ProjectList)
+					}
+					physical[raw] = physical[visible]
+				}
+			}
+		}
+	}
+	groups := project.ProjectList
+	var hashKeys []int32
+	if physical != nil {
+		var err error
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		if err != nil {
+			return err
+		}
+	}
 	node.NodeType = plan.Node_AGG
-	node.GroupBy = project.ProjectList
+	node.GroupBy = groups
+	node.GroupByHashKey = hashKeys
+	if len(hashKeys) > 0 {
+		node.ProjectList = make([]*plan.Expr, len(project.ProjectList))
+		for i, expr := range project.ProjectList {
+			node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
+		}
+	}
 	node.BindingTags = project.BindingTags
 	node.BindingTags = append(node.BindingTags, builder.genNewBindTag())
 	node.Children[0] = project.Children[0]
 	node.SpillMem = builder.aggSpillMem
+	return nil
 }
 
 // reuse removeSimpleProjections to delete this plan node
@@ -1010,7 +1054,7 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(nodeID int32) {
 	if node.NodeType != plan.Node_AGG {
 		return
 	}
-	if node.AggList != nil || node.ProjectList != nil || node.FilterList != nil {
+	if node.AggList != nil || node.ProjectList != nil || node.FilterList != nil || len(node.GroupByHashKey) != 0 {
 		return
 	}
 	scan := builder.qry.Nodes[node.Children[0]]

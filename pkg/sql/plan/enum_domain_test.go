@@ -113,7 +113,7 @@ func TestEnumDisplayWrapperEncoding(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestInsertDistinctEnumKeepsVisibleGroupKey(t *testing.T) {
+func TestInsertDistinctEnumKeepsRepresentativeOrdinal(t *testing.T) {
 	mock := NewMockOptimizer(true)
 	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b0:", EnumEncoding: 1}
 	mock.ctxt.tables["nation"].Cols[1].Typ = typ
@@ -125,12 +125,15 @@ func TestInsertDistinctEnumKeepsVisibleGroupKey(t *testing.T) {
 	require.NoError(t, err)
 	var found bool
 	for _, node := range query.GetQuery().Nodes {
-		if node.NodeType == plan.Node_AGG && len(node.GroupBy) == 1 &&
-			node.GroupBy[0].Typ.Id == int32(types.T_varchar) {
-			found = true
+		if node.NodeType == plan.Node_AGG && len(node.GroupByHashKey) > 0 {
+			for _, pos := range node.GroupByHashKey {
+				if node.GroupBy[pos].Typ.Id == int32(types.T_enum) {
+					found = true
+				}
+			}
 		}
 	}
-	require.True(t, found, "DISTINCT must group the one visible value, without a hidden ordinal key")
+	require.True(t, found, "DISTINCT must preserve zero and the empty member as separate ordinals")
 }
 
 func TestMalformedEnumMetadataCannotRenderDDL(t *testing.T) {
