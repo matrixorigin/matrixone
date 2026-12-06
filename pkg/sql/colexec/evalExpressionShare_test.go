@@ -220,7 +220,7 @@ func TestShareCommonSubexpressionsDecimalChain(t *testing.T) {
 		want := shareTestStrings(t, proc, reference, input)
 		// Read as int64 first, as SUM does, then as vectors.
 		shared.NewBatch()
-		var narrow [][]int64
+		narrow := make([][]int64, 0, len(executors))
 		for _, ex := range executors {
 			vals, ok, err := ex.(NarrowDecimalEvaluator).EvalNarrow(proc, []*batch.Batch{input})
 			require.NoError(t, err)

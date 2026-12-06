@@ -2786,7 +2786,7 @@ func TestBlockDataReadWithFilterPublishesSelection(t *testing.T) {
 			if deleted == nil && dense {
 				require.True(t, output.HasSelection())
 				require.Equal(t, rows, output.PhysicalRowCount())
-				var wantRows []int64
+				wantRows := make([]int64, 0, len(want))
 				for _, v := range want {
 					wantRows = append(wantRows, int64(v))
 				}
