@@ -31,6 +31,28 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
 
+const slowTenantUpgradeCheck = time.Second
+
+// logTenantUpgradeVersion records slow or failed version transitions without
+// logging every fast check for every tenant login.
+func logTenantUpgradeVersion(txn executor.TxnExecutor, tenantID int32, version string, start time.Time, err error) {
+	duration := time.Since(start)
+	if err == nil && duration < slowTenantUpgradeCheck {
+		return
+	}
+	logger := versions.StrictServiceLogger(txn.Txn().TxnOptions().CN)
+	fields := []zap.Field{
+		zap.String("version", version),
+		zap.Int32("tenantId", tenantID),
+		zap.Duration("duration", duration),
+	}
+	if err != nil {
+		logger.Error("tenant upgrade version check failed", append(fields, zap.Error(err))...)
+		return
+	}
+	logger.Info("slow tenant upgrade version check", fields...)
+}
+
 // MaybeUpgradeTenant used to check the tenant need upgrade or not. If need upgrade, it will
 // upgrade the tenant immediately in current txn. The callback's version is only
 // a hint: mo_account.create_version is authoritative, including for accounts an
@@ -137,6 +159,7 @@ func (s *service) MaybeUpgradeTenant(
 								pendingV407 = true
 								break // Release the planning transaction/account lock before paging.
 							}
+							start := time.Now()
 							_, err := v4_0_7.Handler.UpgradeTenant(ctx, tenantID, s.upgrade.catalogObjectLimit,
 								func(operation string, limit uint64, adjustable bool, work func(executor.TxnExecutor) error) (bool, error) {
 									err := work(txn)
@@ -145,11 +168,17 @@ func (s *service) MaybeUpgradeTenant(
 									}
 									return true, err
 								})
+							logTenantUpgradeVersion(txn, tenantID, v.Metadata().Version, start, err)
 							if err != nil {
 								return err
 							}
-						} else if err := v.HandleTenantUpgrade(ctx, tenantID, txn); err != nil {
-							return err
+						} else {
+							start := time.Now()
+							err := v.HandleTenantUpgrade(ctx, tenantID, txn)
+							logTenantUpgradeVersion(txn, tenantID, v.Metadata().Version, start, err)
+							if err != nil {
+								return err
+							}
 						}
 						if err := versions.UpgradeTenantVersion(tenantID, v.Metadata().Version, txn); err != nil {
 							return err

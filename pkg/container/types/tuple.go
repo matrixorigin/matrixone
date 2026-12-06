@@ -334,11 +334,10 @@ func decodeInt(code byte, b []byte) (interface{}, int) {
 		neg = true
 	}
 
-	bp := make([]byte, 8)
+	var bp [8]byte
 	copy(bp[8-n:], b[1:n+1])
 
-	var ret int64
-	binary.Read(bytes.NewBuffer(bp), binary.BigEndian, &ret)
+	ret := int64(binary.BigEndian.Uint64(bp[:]))
 
 	if neg {
 		switch code {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -83,7 +84,7 @@ func (c *Compile) compileEmbeddedSiriusRead(ctx context.Context, queryPlan *plan
 			parent: c.proc, e: c.e, addr: c.addr, db: c.db, sql: c.sql,
 			tenant: c.tenant, uid: c.uid, txnOffset: c.TxnOffset,
 			ncpu: max(1, c.ncpu), node: plan2.DeepCopyNode(query.Nodes[read.NodeID]),
-			columns: columns,
+			columns: columns, stringOffsets: capabilities&siriusStringOffsetsCapability != 0,
 		}
 		descriptors[i] = SiriusReadDescriptor{BindingID: binding, Database: read.Database, Table: read.Table, Schema: read.Schema, Columns: columns, Producer: spec.run}
 	}
@@ -131,6 +132,7 @@ type siriusReaderSpec struct {
 	txnOffset, ncpu            int
 	node                       *planpb.Node
 	columns                    []SiriusReadColumn
+	stringOffsets              bool
 }
 
 func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error) {
@@ -138,6 +140,15 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 		return context.Cause(ctx)
 	}
 	proc := s.parent.NewViewBindingProcess(ctx)
+	// The reader is part of the parent statement: charge the parent's budget
+	// generation instead of opening one this isolated process could not close.
+	generation, err := s.parent.GetExecutionResourceBudget()
+	if err != nil {
+		return err
+	}
+	if err = proc.BorrowViewSchemaResources(s.parent, generation); err != nil {
+		return err
+	}
 	c := allocateNewCompile(proc)
 	defer c.Release()
 	defer c.FreeOperator()
@@ -182,18 +193,56 @@ func (s siriusReaderSpec) run(ctx context.Context, input SiriusInput) (err error
 	if node.Limit != nil {
 		scopes = c.compileLimit(node, scopes)
 	}
+	// Each scan worker publishes its own batches when the read has one scope
+	// and no OFFSET or LIMIT, which are global: ParallelRun duplicates Output
+	// with the rest of the scan pipeline. A relational read has no row order,
+	// and publishing is safe for concurrent use. Only a Sirius that advertises
+	// string offsets keeps coalescing concurrent publications into large GPU
+	// units, and the coalescer below fills its pinned blocks; against an older
+	// Sirius every concurrent publication becomes its own unit, so keep one
+	// publisher above the merge of the parallel scan workers.
 	root := scopes[0]
-	if !c.IsSingleScope(scopes) {
-		// One scope may still have several scan workers. Output is a single
-		// publisher and must remain above the parallel operator duplication.
+	perWorker := s.stringOffsets && len(scopes) == 1 && node.Offset == nil && node.Limit == nil
+	if !perWorker && !c.IsSingleScope(scopes) {
 		root = c.newMergeScope(scopes)
 	}
+	// Publishers wait for native credit under the pipeline context: a failed
+	// scan worker cancels it, which must release a sibling blocked in Acquire
+	// before the parallel scope can join its workers.
+	pipelineCtx := proc.Ctx
+	publish := func(bat *batch.Batch) error {
+		return publishSiriusBatch(pipelineCtx, input, bat, s.columns, s.stringOffsets)
+	}
+	var coalescer *siriusCoalescer
+	if s.stringOffsets {
+		coalescer = newSiriusCoalescer(proc.Mp(), dop, s.columns)
+		publish = func(bat *batch.Batch) error { return coalescer.add(pipelineCtx, input, bat) }
+	}
 	root.setRootOperator(output.NewArgument().WithBlock(false).WithFunc(func(bat *batch.Batch, _ *perfcounter.CounterSet) error {
-		return publishSiriusBatch(ctx, input, bat, s.columns)
+		return publish(bat)
 	}))
 	c.scopes = []*Scope{root}
 	setContextForParallelScope(root, proc.Ctx, proc.Cancel)
-	return c.run(root)
+	// Filtering scans own allocation accounts, and parallel scan workers attach
+	// to the attempt when they are cloned. Open it as Compile.Run does, and seal
+	// it after the pipeline quiesces but before FreeOperator recycles owners.
+	if err = c.ensureAllocationAccountLifecycle(func(mpool.AllocationAccountTerminalSnapshot) {}); err != nil {
+		return err
+	}
+	if _, err = c.beginAllocationAccountAttempt(); err != nil {
+		return err
+	}
+	defer func() {
+		err = joinAllocationLifecycleErrors(err, c.finishAllocationAccountAttempt())
+	}()
+	if coalescer != nil {
+		defer coalescer.free() // before the attempt above is sealed
+	}
+	if err = c.run(root); err != nil || coalescer == nil {
+		return err
+	}
+	// Every scan worker has stopped: publish the rows they left buffered.
+	return coalescer.flush(ctx, input)
 }
 
 func validateSiriusReaderSchema(node *planpb.Node, actual *planpb.TableDef) error {

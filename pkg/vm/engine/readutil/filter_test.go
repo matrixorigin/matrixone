@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -4606,9 +4607,9 @@ func TestCompositeLeadingRangeExcludesObjectsBeforeMetadataLoad(t *testing.T) {
 	packer.Close()
 	require.NoError(t, objectio.SetObjectStatsSortKeyZoneMap(&nullFirst, nullZM))
 	objects = append(objects, nullFirst)
-	loads := 0
+	var loads atomic.Int32
 	countLoad := func(_ context.Context, _ *objectio.ObjectStats, meta objectio.ObjectMeta, bf objectio.BloomFilter) (objectio.ObjectMeta, objectio.BloomFilter, error) {
-		loads++
+		loads.Add(1)
 		return meta, bf, nil
 	}
 	var blocks objectio.BlockInfoSlice
@@ -4620,7 +4621,7 @@ func TestCompositeLeadingRangeExcludesObjectsBeforeMetadataLoad(t *testing.T) {
 	require.Equal(t, len(objects), fastTotal)
 	require.Equal(t, 4, fastHit)
 	require.Equal(t, 2, loadHit)
-	require.Equal(t, loadHit, loads)
+	require.Equal(t, int32(loadHit), loads.Load())
 	for _, tc := range []struct {
 		name     string
 		lower    *plan.Expr

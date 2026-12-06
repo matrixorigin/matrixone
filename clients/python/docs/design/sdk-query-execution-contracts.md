@@ -1,5 +1,8 @@
 # Query execution and target identity
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 Revision 1, approved 2026-10-26 by `gpt-6.1-sol` / `xhigh` before implementation.
 This extends the existing SDK quality contracts for legacy execution, async
 export, database routing, recursive CTEs and query composition.

@@ -2512,9 +2512,135 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndex(nodeID int32, no
 
 func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAtPhase(nodeID int32, node *plan.Node, colRefCnt map[[2]int32]int, idxColMap map[[2]int32]*plan.Expr, lateBaseStatsFinalized bool) (int32, error) {
 	builder.addFunctionalIndexFilters(node)
+	originalFilters := node.FilterList
+	builder.addUniqueIndexOrRangeFilters(node)
+	if len(node.FilterList) != len(originalFilters) {
+		// The synthesized ranges are only for index matching. Keep them out of
+		// the executable base scan, regardless of which access path wins.
+		defer func() { node.FilterList = originalFilters }()
+	}
 	budget := newIndexKeySetWorkBudget(builder.GetContext())
 	budget.proc = builder.compCtx.GetProcess()
 	return builder.applyIndicesForFiltersRegularIndexAttempt(nodeID, node, colRefCnt, idxColMap, lateBaseStatsFinalized, budget, nil)
+}
+
+// addUniqueIndexOrRangeFilters exposes a union of bounded ranges to the
+// regular-index matcher. Keep the SQL predicate as an exact residual: in_range
+// is only a candidate-producing predicate, and the original comparisons own
+// SQL evaluation (including NULL and conversion behavior).
+func (builder *QueryBuilder) addUniqueIndexOrRangeFilters(node *plan.Node) {
+	if node == nil || node.TableDef == nil || len(node.TableDef.Indexes) == 0 {
+		return
+	}
+	initial := len(node.FilterList)
+	for i := 0; i < initial; i++ {
+		filter := node.FilterList[i]
+		if filter == nil || filter.GetF() == nil || filter.GetF().Func.ObjName != "or" {
+			continue
+		}
+		candidate, col, ok := builder.indexOrRangeCandidate(filter)
+		if !ok || col == nil || len(node.BindingTags) == 0 || col.RelPos != node.BindingTags[0] ||
+			col.ColPos < 0 || int(col.ColPos) >= len(node.TableDef.Cols) {
+			continue
+		}
+		eligible := false
+		for _, idx := range node.TableDef.Indexes {
+			if idx != nil && idx.Unique && idx.TableExist && len(idx.Parts) == 1 &&
+				catalog.ResolveAlias(idx.Parts[0]) == node.TableDef.Cols[col.ColPos].Name {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			continue
+		}
+		duplicate := false
+		for _, existing := range node.FilterList {
+			if exprStructuralEqual(existing, candidate) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			candidate.Selectivity = filter.Selectivity
+			node.FilterList = append(node.FilterList, candidate)
+		}
+	}
+}
+
+// indexOrRangeCandidate accepts only OR arms consisting of two opposing
+// comparisons on the same integer column. Exact domain normalization prevents
+// a comparison's implicit conversion from changing the candidate set.
+func (builder *QueryBuilder) indexOrRangeCandidate(expr *plan.Expr) (*plan.Expr, *plan.ColRef, bool) {
+	if expr == nil || expr.GetF() == nil || expr.GetF().Func == nil {
+		return nil, nil, false
+	}
+	fn := expr.GetF()
+	if fn.Func.ObjName == "or" {
+		if len(fn.Args) < 2 {
+			return nil, nil, false
+		}
+		args := make([]*plan.Expr, len(fn.Args))
+		var column *plan.ColRef
+		for i, arm := range fn.Args {
+			candidate, col, ok := builder.indexOrRangeCandidate(arm)
+			if !ok || column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+				return nil, nil, false
+			}
+			args[i] = candidate
+			column = col
+		}
+		candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "or", args)
+		return candidate, column, err == nil
+	}
+	if fn.Func.ObjName != "and" || len(fn.Args) != 2 {
+		return nil, nil, false
+	}
+	var lowerFn, upperFn *plan.Function
+	var column *plan.ColRef
+	for _, bound := range fn.Args {
+		boundFn := bound.GetF()
+		col, lower := classifyRangeBound(boundFn)
+		if col == nil || !types.T(indexComparisonColumn(boundFn).Typ.Id).IsInteger() ||
+			column != nil && (col.RelPos != column.RelPos || col.ColPos != column.ColPos) {
+			return nil, nil, false
+		}
+		column = col
+		if lower {
+			if lowerFn != nil {
+				return nil, nil, false
+			}
+			lowerFn = boundFn
+		} else {
+			if upperFn != nil {
+				return nil, nil, false
+			}
+			upperFn = boundFn
+		}
+	}
+	if lowerFn == nil || upperFn == nil {
+		return nil, nil, false
+	}
+	colExpr := indexComparisonColumn(lowerFn)
+	lower, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(lowerFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	upper, err := normalizeIndexComparisonBound(builder.GetContext(), DeepCopyExpr(rangeFilterConstValue(upperFn)), colExpr.Typ)
+	if err != nil {
+		return nil, nil, false
+	}
+	var flag uint8
+	if canonicalRangeOp(lowerFn) == ">" {
+		flag |= 1
+	}
+	if canonicalRangeOp(upperFn) == "<" {
+		flag |= 2
+	}
+	candidate, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "in_range", []*plan.Expr{
+		DeepCopyExpr(colExpr), lower, upper, MakePlan2Uint8ConstExprWithType(flag),
+	})
+	return candidate, column, err == nil
 }
 
 // A declined optional key set consumes its reservation and is retried without
@@ -4467,6 +4593,35 @@ func regularIndexBackfillInputRows(scanRows, selectedRows float64) float64 {
 	return min(scanRows, max(selectedRows, math.Ceil(selectedRows)*float64(objectio.BlockMaxRows)))
 }
 
+// backfillReadRows estimates PK probes and reads of the other required columns.
+// The reader only fetches those other columns after finding a matching PK.
+func (ctx *encodedRegularIndexCostContext) backfillReadRows(keys float64, sortedPK, prefixAccess bool) (probeRows, lookupRows float64) {
+	if keys <= 0 {
+		return 0, 0
+	}
+	blockPruning := ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2
+	if prefixAccess {
+		lookupRows = max(keys, regularIndexBackfillInputRows(ctx.baseRows, keys))
+		if sortedPK && blockPruning {
+			return lookupRows, lookupRows
+		}
+		return ctx.baseRows, lookupRows
+	}
+
+	if sortedPK && blockPruning {
+		// Cardinality alone gives no block footprint for an ordered lookup.
+		return keys, keys
+	}
+	probeRows = ctx.node.Stats.TableCnt
+	lookupBudget := probeRows
+	if blockPruning {
+		// The base scan still applies the original block filters before
+		// materializing columns for successful probes.
+		lookupBudget = ctx.baseRows
+	}
+	return probeRows, max(keys, regularIndexBackfillInputRows(lookupBudget, keys))
+}
+
 // localScanReaders estimates local reader count using the same DOP policy as
 // scan planning, capped by the query limit and estimated physical blocks.
 func (ctx *encodedRegularIndexCostContext) localScanReaders() float64 {
@@ -4974,20 +5129,8 @@ func (ctx *encodedRegularIndexCostContext) scoreWithPointSample(
 				// Unknown range bounds retain the optimistic per-key estimate.
 				admissionBackfillWork = baseInput + hiddenRows*regularIndexPredicateRowWork
 			} else {
-				lookupRows := hiddenRows
-				probeRows := hiddenRows
-				if hiddenRows > 0 && (!sortedPK || ctx.builder.optimizerHints != nil && ctx.builder.optimizerHints.blockFilter == 2) {
-					probeRows = ctx.baseRows
-				}
+				probeRows, lookupRows := ctx.backfillReadRows(hiddenRows, sortedPK, prefixAccess)
 				probeInput := max(baseInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				if prefixAccess {
-					// Retain the established conservative prefix admission guard.
-					lookupRows = regularIndexBackfillInputRows(ctx.baseRows, hiddenRows)
-					if sortedPK && (ctx.builder.optimizerHints == nil || ctx.builder.optimizerHints.blockFilter != 2) {
-						probeRows = lookupRows
-					}
-					probeInput = max(probeInput, lookupRows*lookupOtherWidth+probeRows*pkWidth)
-				}
 				admissionBackfillWork = probeInput + regularIndexBackfillPrepareWork(hiddenRows, packedPKWidth, ctx.localScanReaders())
 				if !sortedPK {
 					admissionBackfillWork += probeRows * regularIndexInSearchComparisons(hiddenRows) * regularIndexPredicateRowWork

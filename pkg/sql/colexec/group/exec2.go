@@ -85,6 +85,7 @@ func (group *Group) ProducesGroupingSets() bool {
 }
 
 func (group *Group) Prepare(proc *process.Process) (err error) {
+	group.releaseMembership()
 	group.diagnosticsLogged = false
 	group.ctr.state = vm.Build
 	if group.ctr.mp != nil {
@@ -93,6 +94,7 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	group.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
 	group.ctr.aggExprs = group.Aggs
+	group.prepareMembership()
 	group.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	group.ctr.warningRetentionSet = true
 	group.ctr.groupConcatWarnings.SetWarningBudget(
@@ -422,7 +424,14 @@ func (group *Group) Call(
 
 			// build one batch.
 			var needSpill bool
-			needSpill, err = group.buildOneBatch(proc, r.Batch)
+			input := r.Batch
+			if group.membership != nil {
+				input = group.filterMembership(input)
+				if input == nil {
+					continue
+				}
+			}
+			needSpill, err = group.buildOneBatch(proc, input)
 			if err != nil {
 				return vm.CancelResult, err
 			}
@@ -625,7 +634,7 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 		// hashmap.UnitLimit -- which limits per iteration insert mini batch size.
 		count := bat.RowCount()
 		var hashBytesBefore int64
-		var compactHitRows int64
+		var compactHitRows, directIndexRows int64
 		compactEligible := !group.ProducesGroupingSets() &&
 			compactGroupExpressions(group.GroupBy)
 		if !group.ctr.hr.IsEmpty() {
@@ -762,10 +771,19 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 								return false, err
 							}
 						}
+						if group.membership != nil {
+							group.observeMembership(i, aggregateGroups)
+						}
 						if preview.existingOnly {
 							compactHitRows += int64(n)
 						} else {
 							group.ctr.hr.publishCompactGroups(vals[:n])
+						}
+						// Count a chunk once, when it commits. It used the direct
+						// index if its keys are still there: a commit that outgrows
+						// the index moves them to the hash table and publishes there.
+						if h, ok := group.ctr.hr.Hash.(*hashmap.IntHashMap); ok && h.DirectIndexed() {
+							directIndexRows += int64(n)
 						}
 						break
 					}
@@ -780,6 +798,9 @@ func (group *Group) buildOneBatch(proc *process.Process, bat *batch.Batch) (bool
 
 		if compactHitRows > 0 {
 			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupCompactLookupRows", compactHitRows)
+		}
+		if directIndexRows > 0 {
+			group.OpAnalyzer.GetOpStats().AddExtraStat("GroupDirectIndexRows", directIndexRows)
 		}
 		observeHashGrowth(group.OpAnalyzer.GetOpStats(), "GroupHashBuild", hashBytesBefore, group.ctr.hr.Hash.Size())
 		// Prefer subdividing eligible exact DISTINCT keys before generic Group
@@ -943,6 +964,10 @@ func observeHashGrowth(stats *process.OperatorStats, prefix string, before, afte
 }
 
 func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) error {
+	// NOT NULL integer keys are indexed directly while they stay clustered. A
+	// presized table (spill reload) already knows its size and gets
+	// hash-partitioned keys, so it starts as a hash table.
+	directIndex := ctr.mtyp == H8 && !ctr.keyNullable && preAllocated == 0
 	if preAllocated < aggHtPreAllocSize {
 		preAllocated = aggHtPreAllocSize
 	}
@@ -953,6 +978,7 @@ func (ctr *container) buildHashTable(ctx context.Context, preAllocated uint64) e
 		ctr.mtyp == HStr,
 		ctr.keyNullable,
 		preAllocated,
+		directIndex,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
