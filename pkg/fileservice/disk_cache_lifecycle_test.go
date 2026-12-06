@@ -4034,6 +4034,108 @@ func TestDeleteSharedIndexCacheMissesForEachService(t *testing.T) {
 	}
 }
 
+// Two services of one process with the same disk path share the disk cache's directory,
+// each through its own disk cache: a file one deletes or evicts is a miss for the other,
+// read and cached again; a file only one indexes outlives the other's delete until a
+// service caches that name again.
+func TestSharedDiskCacheDirectory(t *testing.T) {
+	ctx := context.Background()
+	const size = 64 << 10
+	newPair := func(t *testing.T, capacity int64) (*S3FS, *S3FS) {
+		diskPath, bucket := filepath.Join(t.TempDir(), "disk-cache"), t.TempDir()
+		newService := func() *S3FS {
+			c, zero := toml.ByteSize(capacity), toml.ByteSize(0)
+			fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: bucket},
+				CacheConfig{DiskPath: &diskPath, DiskCapacity: &c, MemoryCapacity: &zero}, nil, false, false)
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(ctx) })
+			waitClosed(t, fs.diskCache.load.done, "disk cache load")
+			return fs
+		}
+		return newService(), newService()
+	}
+	read := func(t *testing.T, fs *S3FS, name string) string {
+		v := &IOVector{FilePath: name, Policy: SkipMemoryCache, Entries: []IOEntry{{Size: size}}}
+		require.NoError(t, fs.Read(ctx, v))
+		defer v.Release()
+		return string(v.Entries[0].Data[:1])
+	}
+	settle := func(fss ...*S3FS) {
+		for _, fs := range fss {
+			waitFillsIdle(t, fs.diskCache)
+			fs.diskCache.pub.flush(ctx)
+		}
+	}
+	t.Run("delete_by_either", func(t *testing.T) {
+		for _, byFirst := range []bool{true, false} {
+			a, b := newPair(t, 64<<20)
+			putObject(t, a, "obj", bytes.Repeat([]byte("1"), size))
+			require.Equal(t, "1", read(t, a, "obj"))
+			require.Equal(t, "1", read(t, b, "obj"))
+			settle(a, b)
+			deleter := a
+			if !byFirst {
+				deleter = b
+			}
+			require.NoError(t, deleter.Delete(ctx, "obj"))
+			settle(a, b)
+			putObject(t, a, "obj", bytes.Repeat([]byte("2"), size))
+			require.Equal(t, "2", read(t, a, "obj"), "deleted by the first: %v", byFirst)
+			require.Equal(t, "2", read(t, b, "obj"), "deleted by the first: %v", byFirst)
+		}
+	})
+	t.Run("evict_by_other", func(t *testing.T) {
+		a, b := newPair(t, 4*size)
+		for i := range 12 {
+			putObject(t, a, fmt.Sprintf("o%d", i), bytes.Repeat([]byte{byte('a' + i)}, size))
+		}
+		for i := range 3 {
+			require.Equal(t, string(rune('a'+i)), read(t, b, fmt.Sprintf("o%d", i)))
+		}
+		settle(b)
+		for i := 3; i < 12; i++ {
+			require.Equal(t, string(rune('a'+i)), read(t, a, fmt.Sprintf("o%d", i)))
+		}
+		settle(a)
+		for i := range 3 {
+			require.Equal(t, string(rune('a'+i)), read(t, b, fmt.Sprintf("o%d", i)))
+		}
+	})
+	t.Run("file_only_the_other_indexes", func(t *testing.T) {
+		a, b := newPair(t, 64<<20)
+		putObject(t, a, "obj", bytes.Repeat([]byte("1"), size))
+		require.Equal(t, "1", read(t, a, "obj"))
+		settle(a)
+		require.NoError(t, b.Delete(ctx, "obj"))
+		settle(b)
+		putObject(t, a, "obj", bytes.Repeat([]byte("2"), size))
+		require.Equal(t, "1", read(t, a, "obj"), "recorded limit: the other service serves its file")
+		require.Equal(t, "2", read(t, b, "obj"), "the deleter reads the new bytes")
+		settle(b)
+		require.Equal(t, "2", read(t, a, "obj"), "the deleter's fill replaces the file of that name")
+	})
+	t.Run("files_kept_open_only_when_alone", func(t *testing.T) {
+		a, b := newPair(t, 64<<20)
+		putObject(t, a, "obj", bytes.Repeat([]byte("1"), size))
+		kept := func() int {
+			a.diskCache.files.mu.Lock()
+			defer a.diskCache.files.mu.Unlock()
+			return len(a.diskCache.files.m)
+		}
+		require.Equal(t, "1", read(t, a, "obj"))
+		settle(a)
+		for range 3 {
+			require.Equal(t, "1", read(t, a, "obj"))
+		}
+		require.Zero(t, kept(), "no file is kept open while another disk cache uses the directory")
+		b.Close(ctx)
+		for range 3 {
+			require.Equal(t, "1", read(t, a, "obj"))
+		}
+		require.Equal(t, 1, kept(), "control: alone again, the file is kept open")
+	})
+}
+
 func TestDeleteByPeerKeepsItsFillsOutOfSharedIndexCache(t *testing.T) {
 	ctx := context.Background()
 	newService := func(t *testing.T, indexPath, bucket string) *S3FS {

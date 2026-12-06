@@ -60,7 +60,8 @@ type CacheConfig struct {
 	// Default DefaultDiskPrefetchMemoryMax, at least minDiskPrefetchMemoryMax.
 	DiskPrefetchMemoryMax *toml.ByteSize `toml:"disk-prefetch-memory-max"`
 	// DiskOpenFilesMax is the most cache files the disk cache, and apart the index-file
-	// cache, keep open for later reads; 0 keeps none. Default DefaultDiskOpenFilesMax.
+	// cache, keep open for later reads; 0 keeps none. Default DefaultDiskOpenFilesMax. A
+	// disk cache keeps none while another disk cache of the process uses its directory.
 	DiskOpenFilesMax   *int         `toml:"disk-open-files-max"`
 	RemoteCacheEnabled bool         `toml:"remote-cache-enabled"`
 	RPC                morpc.Config `toml:"rpc"`

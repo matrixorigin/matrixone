@@ -50,6 +50,8 @@ type DiskCache struct {
 	perfCounterSets    []*perfcounter.CounterSet
 
 	files openFilePool
+	// dirKey is the key of the directory of the cache in diskCacheDirs, set by joinDir.
+	dirKey string
 
 	cache        *lrucache.Cache[string, struct{}]
 	capacityFunc fscache.CapacityFunc
@@ -267,6 +269,7 @@ func newDiskCache(
 		ret.loadCache(loadCtx)
 	}
 
+	ret.joinDir()
 	if asyncLoad {
 		go runLoad()
 	} else {
@@ -1712,11 +1715,62 @@ func (d *DiskCache) Close(ctx context.Context) {
 	d.closePrefetches(ctx)
 	d.pub.close(ctx)
 	d.files.closeAll()
+	d.leaveDir()
 	select {
 	case <-d.load.done:
 	case <-ctx.Done():
 	}
 	allDiskCaches.Delete(d)
+}
+
+// diskCacheDirs holds the open disk caches of the process by directory.
+var diskCacheDirs struct {
+	mu sync.Mutex
+	m  map[string][]*DiskCache
+}
+
+// joinDir adds d to the disk caches of its directory; while the directory has more than
+// one, none of them keeps files open.
+func (d *DiskCache) joinDir() {
+	if d.path == "" {
+		return
+	}
+	key, err := filepath.Abs(d.path)
+	if err != nil {
+		key = filepath.Clean(d.path)
+	}
+	d.dirKey = key
+	diskCacheDirs.mu.Lock()
+	defer diskCacheDirs.mu.Unlock()
+	if diskCacheDirs.m == nil {
+		diskCacheDirs.m = make(map[string][]*DiskCache)
+	}
+	caches := append(diskCacheDirs.m[key], d)
+	diskCacheDirs.m[key] = caches
+	if len(caches) > 1 {
+		for _, c := range caches {
+			c.files.setShared(true)
+		}
+	}
+}
+
+// leaveDir removes d from the disk caches of its directory.
+func (d *DiskCache) leaveDir() {
+	key := d.dirKey
+	if key == "" {
+		return
+	}
+	diskCacheDirs.mu.Lock()
+	defer diskCacheDirs.mu.Unlock()
+	caches := slices.DeleteFunc(slices.Clone(diskCacheDirs.m[key]), func(c *DiskCache) bool { return c == d })
+	switch len(caches) {
+	case 0:
+		delete(diskCacheDirs.m, key)
+		return
+	case 1:
+		caches[0].files.setShared(false)
+	}
+	diskCacheDirs.m[key] = caches
 }
 
 // cachedRange is a range of an object cached in a file of its own.
@@ -2276,6 +2330,29 @@ type openFilePool struct {
 	// changes counts the changes of the paths of each stripe: a file opened before a change
 	// of its stripe is not kept, nor is its path noted missing.
 	changes [openFileStripes]uint64
+	// shared is set while another disk cache of the process uses the directory: it keeps
+	// no file and notes no path missing.
+	shared bool
+}
+
+// setShared sets whether another disk cache of the process uses the directory, and, when
+// it does, drops the files kept and the paths noted missing.
+func (o *openFilePool) setShared(shared bool) {
+	o.mu.Lock()
+	o.shared = shared
+	var files []*os.File
+	if shared {
+		o.missing = nil
+		for p := range o.m {
+			if f := o.dropLocked(p); f != nil {
+				files = append(files, f)
+			}
+		}
+	}
+	o.mu.Unlock()
+	for _, f := range files {
+		_ = f.Close()
+	}
 }
 
 type openedDiskCacheFile struct {
@@ -2325,7 +2402,7 @@ func (o *openFilePool) keep(path string, seq uint64, file *os.File) *openCacheFi
 	}()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.limit < 0 || o.m[path] != nil || *o.stripe(path) != seq {
+	if o.limit < 0 || o.shared || o.m[path] != nil || *o.stripe(path) != seq {
 		return nil
 	}
 	if len(o.m) >= cmp.Or(o.limit, DefaultDiskOpenFilesMax) {
@@ -2428,7 +2505,7 @@ func (o *openFilePool) open(ctx context.Context, path string) (openedDiskCacheFi
 	if err != nil {
 		if os.IsNotExist(err) {
 			o.mu.Lock()
-			if o.limit >= 0 && *o.stripe(path) == seq {
+			if o.limit >= 0 && !o.shared && *o.stripe(path) == seq {
 				if o.missing == nil || len(o.missing) >= diskCacheMissingPathsMax {
 					o.missing = make(map[string]struct{})
 				}
