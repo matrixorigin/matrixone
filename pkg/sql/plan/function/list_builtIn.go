@@ -4183,6 +4183,16 @@ var supportedStringBuiltIns = []FuncNew{
 					return newImplPrefixIn().doPrefixIn
 				},
 			},
+			{
+				overloadId: 2,
+				args:       []types.T{types.T_varchar, types.T_varbinary},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return prefixInVarbinary
+				},
+			},
 		},
 	},
 
