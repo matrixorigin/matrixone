@@ -348,6 +348,30 @@ func (interpreter *Interpreter) EvalCaseWhenCond(cond string) (int, bool, error)
 	return 0, false, nil
 }
 
+// sqlProcedureTxnKey marks the body of a SQL procedure that owns its background transaction.
+type sqlProcedureTxnKey struct{}
+
+func keepProcedureWritesOnCaseMiss(ctx context.Context, caller *Session, err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrSPCaseNotFound) && ctx.Err() == nil &&
+		caller != nil && caller.getRoutine() != nil &&
+		!caller.GetTxnHandler().InMultiStmtTransactionMode() && !sessionRollsBackTxnOnError(caller, err)
+}
+
+func keepNestedProcedureWritesOnCaseMiss(ses FeSession, execCtx *ExecCtx, err error) bool {
+	if !moerr.IsMoErrCode(err, moerr.ErrSPCaseNotFound) {
+		return false
+	}
+	if _, ok := ses.(*backSession); !ok {
+		return false
+	}
+	if _, ok := execCtx.stmt.(*tree.CallStmt); !ok {
+		return false
+	}
+	return execCtx.reqCtx.Value(sqlProcedureTxnKey{}) == true &&
+		ses.GetTxnHandler().InMultiStmtTransactionMode() &&
+		keepProcedureWritesOnCaseMiss(execCtx.reqCtx, upstreamUserSession(ses), err)
+}
+
 func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg bool) (err error) {
 	curScope := make(map[string]interface{})
 	curTypeScope := make(map[string]plan.Type)
@@ -366,11 +390,21 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	if !bg {
 		err = interpreter.bh.Exec(interpreter.ctx, "begin;")
 		defer func() {
+			// A CASE miss stops the routine but keeps completed writes for a
+			// standalone, autocommitting client CALL.
+			caller, _ := interpreter.ses.(*Session)
+			if keepProcedureWritesOnCaseMiss(interpreter.ctx, caller, err) {
+				if commitErr := finishTxn(interpreter.ctx, interpreter.bh, nil); commitErr != nil {
+					err = commitErr
+				}
+				return
+			}
 			err = finishTxn(interpreter.ctx, interpreter.bh, err)
 		}()
 		if err != nil {
 			return err
 		}
+		interpreter.ctx = context.WithValue(interpreter.ctx, sqlProcedureTxnKey{}, true)
 	}
 
 	// save parameters as local variables
@@ -642,7 +676,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 		}
 
-		// none of the WHEN branch hit, we execute ELSE
+		if st.Else == nil {
+			return SpNotOk, moerr.NewSPCaseNotFound(interpreter.ctx)
+		}
 		for _, stmt := range st.Else {
 			_, err := interpreter.interpret(stmt)
 			if err != nil {

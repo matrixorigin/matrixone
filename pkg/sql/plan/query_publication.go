@@ -381,7 +381,7 @@ func queryPublicationCastIsStable(cast *Expr) bool {
 		return true
 	}
 	if isEnumOrSetPlanType(&from) || isEnumOrSetPlanType(&to) {
-		return fromID == toID && from.Enumvalues == to.Enumvalues
+		return mysqlSpecialOrderTypesCompatible(&from, &to)
 	}
 	if fromID.IsRune() || toID.IsRune() {
 		return queryPublicationRuneCastIsStable(cast, source)

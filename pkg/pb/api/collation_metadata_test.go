@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,4 +34,52 @@ func TestSchemaExtraCollationRoundTrip(t *testing.T) {
 		var restored SchemaExtra
 		require.Error(t, restored.Unmarshal(wire))
 	}
+}
+
+func TestEnumTableDefaultRoundTrip(t *testing.T) {
+	original := &SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
+	wire, err := original.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, append([]byte{0xba, 0x01, 0x08, 0x0a, 0x06}, []byte("latin1")...), wire)
+	var decoded SchemaExtra
+	require.NoError(t, decoded.Unmarshal(wire))
+	require.True(t, proto.Equal(original, &decoded))
+	copy := CloneExtra(&decoded)
+	copy.EnumUnsupportedDefault.Charset = "changed"
+	require.Equal(t, "latin1", decoded.EnumUnsupportedDefault.Charset)
+	for _, bad := range []*SchemaExtra{
+		{DefaultCharset: 3, EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}},
+		{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{}},
+	} {
+		require.Error(t, bad.ValidateCollation())
+	}
+}
+
+func TestSchemaExtraEnumDefaultAndCopyColumnOrigins(t *testing.T) {
+	enumOnly := &SchemaExtra{EnumUnsupportedDefault: &plan.EnumUnsupportedDefault{Charset: "latin1"}}
+	copyOnly := &SchemaExtra{CopyColumnOrigins: &CopyColumnOrigins{
+		PhysicalId: 55,
+		Columns:    []*CopyColumnOrigin{{Sequence: 3, OriginalPhysicalId: 27, OriginalSequence: 2}},
+	}}
+	enumWire, err := enumOnly.Marshal()
+	require.NoError(t, err)
+	copyWire, err := copyOnly.Marshal()
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(copyWire), 2)
+	require.Equal(t, []byte{0xc2, 0x01}, copyWire[:2])
+
+	wire := append(enumWire, copyWire...)
+	var decoded SchemaExtra
+	require.NoError(t, decoded.Unmarshal(wire))
+	require.True(t, proto.Equal(enumOnly.EnumUnsupportedDefault, decoded.EnumUnsupportedDefault))
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 27, Sequence: 2}, ResolveCopyColumnIdentity(&decoded, 55, 3))
+
+	clone := CloneExtra(&decoded)
+	clonedWire, err := clone.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, wire, clonedWire)
+	clone.EnumUnsupportedDefault.Charset = "changed"
+	clone.CopyColumnOrigins.Columns[0].OriginalPhysicalId = 1
+	require.Equal(t, "latin1", decoded.EnumUnsupportedDefault.Charset)
+	require.Equal(t, CopyColumnIdentity{PhysicalID: 27, Sequence: 2}, ResolveCopyColumnIdentity(&decoded, 55, 3))
 }

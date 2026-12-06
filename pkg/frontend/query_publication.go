@@ -175,7 +175,7 @@ func (tcc *TxnCompilerContext) resolveQueryPublicationSource(
 func queryPublicationSubscriptionAtStatement(
 	ctx context.Context, ses FeSession, sub *pubsub.SubInfo, data, authority BackgroundExec,
 ) (*plan2.SubscriptionMeta, error) {
-	meta, err := checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
+	meta, err := checkBoundSubscription(ctx, ses, sub, authority)
 	if err != nil || meta == nil {
 		return meta, err
 	}
@@ -217,7 +217,8 @@ func queryPublicationSubscriptionAtStatement(
 				return nil, unavailable()
 			}
 		}
-		current, lookupErr := getSubInfosFromSub(ctx, authority, sub.SubName)
+		subscriber := uint32(sub.SubAccountId)
+		current, lookupErr := getSubInfosFromSub(defines.AttachAccountId(ctx, subscriber), authority, sub.SubName)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -225,10 +226,6 @@ func queryPublicationSubscriptionAtStatement(
 			current[0].PubName != sub.PubName || current[0].PubAccountName != sub.PubAccountName ||
 			current[0].PubAccountId != meta.AccountId || current[0].PubTables != "" {
 			return nil, unavailable()
-		}
-		subscriber, lookupErr := defines.GetAccountId(ctx)
-		if lookupErr != nil {
-			return nil, lookupErr
 		}
 		dataID, _, dataErr := getDbIdAndTypeForAccount(ctx, data, sub.SubName, subscriber)
 		authorityID, authorityType, authorityErr := getDbIdAndTypeForAccount(ctx, authority, sub.SubName, subscriber)

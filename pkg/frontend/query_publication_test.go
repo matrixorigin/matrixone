@@ -267,7 +267,7 @@ func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
 		PubName: "export", DbId: 21, DbName: "shared_db", SubAccountsStr: "reader",
 	}
 	historical := &pubsub.PubInfo{}
-	sub := &pubsub.SubInfo{SubName: "alias", PubName: "export", PubAccountName: "sys", PubAccountId: 0}
+	sub := &pubsub.SubInfo{SubAccountId: 7, SubName: "alias", PubName: "export", PubAccountName: "sys", PubAccountId: 0}
 
 	original := getPubInfo
 	t.Cleanup(func() { getPubInfo = original })
@@ -296,4 +296,54 @@ func TestEmptyTablePublicationReadsHistoricalPublisherIdentity(t *testing.T) {
 	require.ErrorContains(t, err, "query publication result export is unavailable")
 	require.Nil(t, meta)
 	require.Equal(t, 2, historicalReads)
+}
+
+func TestQueryPublicationStatementUsesBoundSubscriber(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	ses := newSes(nil, gomock.NewController(t))
+	ses.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
+	data, authority := &backgroundExecTest{}, &backgroundExecTest{}
+	data.init()
+	authority.init()
+	authority.sql2result["select account_name from mo_catalog.mo_account where account_id = 7"] =
+		newMrsForPublicationColumns([]string{"account_name"}, [][]interface{}{{"reader"}})
+	authority.sql2result[fmt.Sprintf(getAccountIdAndStatusFormat, "sys")] =
+		newMrsForPublicationColumns([]string{"account_id", "status"}, [][]interface{}{{int64(0), "open"}})
+	const subColumnProbe = "select 1 from mo_catalog.mo_columns where account_id = 0 and att_database = 'mo_catalog' and att_relname = 'mo_subs' and attname = 'sub_account_name'"
+	authority.sql2result[subColumnProbe] = newMrsForPublicationColumns([]string{"found"}, [][]interface{}{{int64(1)}})
+	const aliasSQL = getSubsSql + " and sub_account_id = 7 and sub_name = 'alias'"
+	authority.sql2result[aliasSQL] = newMrsForPublicationColumns(make([]string, 12), [][]interface{}{
+		{int64(7), "reader", "alias", nil, int64(0), "sys", "export", "sales", "", "", "", int64(pubsub.SubStatusNormal)},
+	})
+	aliasDBSQL, err := getSqlForGetDbIdAndType(ctx, "alias", true, 7)
+	require.NoError(t, err)
+	databaseRow := func(id uint64) *MysqlResultSet {
+		return newMrsForPublicationColumns([]string{"dat_id", "dat_type"}, [][]interface{}{{id, catalog.SystemDBTypeSubscription}})
+	}
+	data.sql2result[aliasDBSQL] = databaseRow(32)
+	authority.sql2result[aliasDBSQL] = databaseRow(32)
+
+	publication := pubsub.PubInfo{
+		PubName: "export", DbId: 21, DbName: "sales", SubAccountsStr: "reader",
+		ScopeKind: pubsub.PublicationScopeQuery, QueryDefinition: "same frozen definition",
+	}
+	sub := &pubsub.SubInfo{SubAccountId: 7, SubAccountName: "old_reader_name", SubName: "alias", PubName: "export", PubAccountName: "sys"}
+	original := getPubInfo
+	t.Cleanup(func() { getPubInfo = original })
+	getPubInfo = func(context.Context, BackgroundExec, string) (*pubsub.PubInfo, error) {
+		return &publication, nil
+	}
+
+	meta, err := queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
+	require.NoError(t, err)
+	require.Equal(t, publication.QueryDefinition, meta.QueryDefinition)
+	require.Contains(t, authority.executedSQLs, aliasSQL)
+
+	authority.sql2result[aliasDBSQL] = databaseRow(33)
+	_, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
+	require.ErrorContains(t, err, "query publication result export is unavailable")
+
+	publication.SubAccountsStr = "other"
+	_, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority)
+	require.ErrorContains(t, err, "the account reader is not allowed")
 }

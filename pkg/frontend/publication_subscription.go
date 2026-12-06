@@ -3311,13 +3311,20 @@ func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, p
 }
 
 func checkSubscriptionPublication(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
+	var subscriber string
+	if tenant := ses.GetTenantInfo(); tenant != nil {
+		subscriber = tenant.GetTenant()
+	}
+	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, replayUnavailableQuery)
+}
+
+func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
 	}()
 
-	tenantInfo := ses.GetTenantInfo()
-	if tenantInfo != nil && pubAccountName == tenantInfo.GetTenant() {
+	if subscriber != "" && pubAccountName == subscriber {
 		err = moerr.NewInternalError(ctx, "can not subscribe to self")
 		return
 	}
@@ -3340,7 +3347,7 @@ func checkSubscriptionPublication(ctx context.Context, ses FeSession, subName, p
 		return
 	}
 
-	if tenantInfo != nil && !pubInfo.InSubAccounts(tenantInfo.GetTenant()) {
+	if subscriber != "" && !pubInfo.InSubAccounts(subscriber) {
 		ses.Error(ctx,
 			"checkSubscriptionValidCommon",
 			zap.String("subName", subName),
@@ -3348,8 +3355,8 @@ func checkSubscriptionPublication(ctx context.Context, ses FeSession, subName, p
 			zap.String("pubName", pubName),
 			zap.String("databaseName", pubInfo.DbName),
 			zap.String("accountList", pubInfo.SubAccountsStr),
-			zap.String("tenant", tenantInfo.GetTenant()))
-		err = moerr.NewInternalErrorf(newCtx, "the account %s is not allowed to subscribe the publication %s", tenantInfo.GetTenant(), pubName)
+			zap.String("tenant", subscriber))
+		err = moerr.NewInternalErrorf(newCtx, "the account %s is not allowed to subscribe the publication %s", subscriber, pubName)
 		return
 	}
 
@@ -3588,7 +3595,7 @@ func resolveSubscriptionSourceAccounts(
 	return authorized, nil
 }
 
-func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec) (meta *plan.SubscriptionMeta, err error) {
+func readSubscriptionAlias(ctx context.Context, bh BackgroundExec, dbName string) (*pubsub.SubInfo, error) {
 	subInfos, err := getSubInfosFromSub(ctx, bh, dbName)
 	if err != nil {
 		return nil, err
@@ -3596,27 +3603,50 @@ func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, b
 		return nil, moerr.NewInternalErrorf(ctx, "there is no subscription for database %s", dbName)
 	}
 
-	subInfo := subInfos[0]
-	data := bh
+	return subInfos[0], nil
+}
+
+func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, data BackgroundExec) (meta *plan.SubscriptionMeta, err error) {
+	subInfo, err := readSubscriptionAlias(ctx, data, dbName)
+	if err != nil {
+		return nil, err
+	}
 	// The alias was read at data T. Its publication is a current access
 	// boundary, not data: an older SI transaction must not revive membership,
 	// table scope or a withdrawn publication. Reuse the statement's admitted
 	// authorization snapshot and the canonical publication resolver.
+	authority := data
 	if owner := upstreamUserSession(ses); owner != nil && authorizationEpochFor(ctx, owner) != nil {
 		authorityCtx := defines.AttachAccountId(ctx, owner.GetTenantInfo().GetTenantID())
-		opts, err := authorizationReadOption(authorityCtx, owner, &BackgroundExecOption{})
-		if err != nil {
-			return nil, err
+		opts, optionErr := authorizationReadOption(authorityCtx, owner, &BackgroundExecOption{})
+		if optionErr != nil {
+			return nil, optionErr
 		}
-		authority := owner.GetBackgroundExec(authorityCtx, opts)
+		authority = owner.GetBackgroundExec(authorityCtx, opts)
 		defer authority.Close()
 		if err = authority.Exec(authorityCtx, "begin;"); err != nil {
 			return nil, err
 		}
 		defer func() { err = finishTxn(authorityCtx, authority, err) }()
-		bh = authority
 	}
-	return queryPublicationSubscriptionAtStatement(ctx, ses, subInfo, data, bh)
+	return queryPublicationSubscriptionAtStatement(ctx, ses, subInfo, data, authority)
+}
+
+// The data namespace supplies the alias and subscriber identity; the caller
+// still controls whether a cross-account snapshot can be accessed.
+func checkBoundSubscription(ctx context.Context, ses FeSession, sub *pubsub.SubInfo, authority BackgroundExec) (*plan.SubscriptionMeta, error) {
+	subscriberID := uint32(sub.SubAccountId)
+	if tenant := ses.GetTenantInfo(); tenant != nil && subscriberID != tenant.GetTenantID() {
+		if !tenant.IsSysTenant() || !tenant.IsAdminRole() {
+			return nil, moerr.NewInternalError(ctx, "cross-account subscription metadata requires system administrator")
+		}
+		subscriber, err := resolveAccountNameByID(ctx, authority, subscriberID)
+		if err != nil {
+			return nil, err
+		}
+		return checkPublicationForSubscriber(ctx, ses, subscriber, sub.SubName, sub.PubAccountName, sub.PubName, authority, false)
+	}
+	return checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
 }
 
 func isDbPublishing(ctx context.Context, dbName string, ses FeSession) (ok bool, err error) {

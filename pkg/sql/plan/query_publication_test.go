@@ -154,6 +154,11 @@ func TestQueryPublicationContractUsesLogicalAndColumnIdentity(t *testing.T) {
 func TestQueryPublicationConversionsAreStable(t *testing.T) {
 	pType := func(id types.T, width int32) Type { return Type{Id: int32(id), Width: width} }
 	set := Type{Id: int32(types.T_uint64), Width: 64, Enumvalues: "no,yes"}
+	enum := Type{Id: int32(types.T_enum), Enumvalues: "no,yes", EnumCollation: types.EnumCollationUTF8Bin}
+	enumWithOtherEncoding := enum
+	enumWithOtherEncoding.Charset = types.EnumEncodingFramed
+	enumWithOtherCollation := enum
+	enumWithOtherCollation.EnumCollation = types.EnumCollationGeneralCI
 	require.False(t, queryPublicationTruthType(set))
 	require.True(t, queryPublicationTruthType(pType(types.T_uint64, 64)))
 	require.True(t, queryPublicationConversionsAreStable([]*planpb.Node{{ProjectList: []*Expr{GetColExpr(set, 0, 0)}}}))
@@ -166,6 +171,9 @@ func TestQueryPublicationConversionsAreStable(t *testing.T) {
 		{set, pType(types.T_bool, 0), false},
 		{set, pType(types.T_uint64, 64), false},
 		{set, set, true},
+		{enum, enum, true},
+		{enum, enumWithOtherEncoding, false},
+		{enum, enumWithOtherCollation, false},
 		{pType(types.T_json, 0), pType(types.T_bool, 0), false},
 		{pType(types.T_varchar, 8), pType(types.T_int32, 32), false},
 		{pType(types.T_varchar, 25), pType(types.T_timestamp, 0), false},
@@ -320,7 +328,8 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 				return fallback.ResolveVariable(name, isSystem, isGlobal)
 			}
 			ddl, err := mysql.ParseOne(t.Context(), `create table short_src (
-				id int primary key, c1 char(1), c3 char(3), v1 varchar(1), v2 varchar(2), s varchar(10))`, 1)
+				id int primary key, c1 char(1), c3 char(3), c5 char(5), v1 varchar(1), v2 varchar(2), s varchar(10),
+				e enum('a','b'), e_ci enum('a','b') collate utf8mb4_general_ci)`, 1)
 			require.NoError(t, err)
 			defer ddl.Free()
 			built, err := BuildPlan(mock, ddl, false, nil)
@@ -329,7 +338,9 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 			table.TblId, table.DbId, table.TableType = 222, 123, catalog.SystemOrdinaryRel
 			mock.tables[table.Name] = table
 			mock.objects[table.Name] = &ObjectRef{Obj: int64(table.TblId), ObjName: table.Name, SchemaName: "sales"}
+			require.Equal(t, storage.mode != 0, types.T(FindColumn(table.Cols, "c1").Typ.Id).IsRune())
 			require.Equal(t, storage.mode != 0, types.T(FindColumn(table.Cols, "v1").Typ.Id).IsRune())
+			require.Equal(t, int32(types.T_char), FindColumn(table.Cols, "c5").Typ.Id)
 			meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: table.DbId}
 			ctx := queryPublicationTestContext{MockCompilerContext: mock, subscription: meta}
 			for _, tc := range []struct {
@@ -346,6 +357,12 @@ func TestQueryPublicationShortStringComparisons(t *testing.T) {
 				{"c1 = 'R  '", true},
 				{"v1 = 'ab'", true},
 				{"v1 = 1", false},
+				{"e = c1", true},
+				{"e = v1", true},
+				{"e = c5", true},
+				{"e_ci = c1", true},
+				{"e_ci = v1", true},
+				{"e_ci = c5", true},
 			} {
 				t.Run(tc.predicate, func(t *testing.T) {
 					query, err := mysql.ParseOne(t.Context(), "select id from short_src where "+tc.predicate, 1)
@@ -509,7 +526,18 @@ func TestQueryPublicationResultMetadataWithEnumAndSetNumericConsumers(t *testing
 	table := ctx.tables["enum_order_t"]
 	table.DbId = ctx.subscription.QueryDatabaseId
 	table.TableType = catalog.SystemOrdinaryRel
-	ctx.install(t, "select id, e as public_enum, s as public_set from enum_order_t")
+	members := types.EnumMembers{"low,mid", "", "high"}
+	payload, encoding, err := types.EncodeEnumMembers(members)
+	require.NoError(t, err)
+	require.Equal(t, uint32(types.EnumEncodingFramed), encoding)
+	enumColumn := FindColumn(table.Cols, "e")
+	require.NotNil(t, enumColumn)
+	enum := &enumColumn.Typ
+	enum.Enumvalues = payload
+	enum.Charset = encoding
+	enum.EnumCollation = types.EnumCollationUTF8Bin
+	def := ctx.install(t, "select id, e as public_enum, s as public_set from enum_order_t")
+	require.Equal(t, *enum, def.Columns[1].MetadataType())
 	query := ctx.optimize(t, "select public_set, public_enum + 0 as numeric_enum, public_enum, public_set + 0 as numeric_set from subscriber.export")
 	cols := GetResultColumnsFromPlan(&Plan{Plan: &planpb.Plan_Query{Query: query}})
 	require.Len(t, cols, 4)
@@ -518,7 +546,10 @@ func TestQueryPublicationResultMetadataWithEnumAndSetNumericConsumers(t *testing
 	require.Equal(t, "red,green,blue", cols[0].EnumSetResultType.Enumvalues)
 	require.Equal(t, "public_enum", cols[2].OriginName)
 	require.NotNil(t, cols[2].EnumSetResultType)
-	require.Equal(t, "low,mid,high", cols[2].EnumSetResultType.Enumvalues)
+	require.Equal(t, types.EnumCollationUTF8Bin, cols[2].EnumSetResultType.EnumCollation)
+	decoded, err := types.DecodeEnumMembers(cols[2].EnumSetResultType.Enumvalues, cols[2].EnumSetResultType.GetEnumEncoding())
+	require.NoError(t, err)
+	require.Equal(t, members, decoded)
 	for _, i := range []int{1, 3} {
 		require.Empty(t, cols[i].OriginName)
 		require.Nil(t, cols[i].EnumSetResultType)

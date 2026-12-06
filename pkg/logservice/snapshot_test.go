@@ -194,6 +194,94 @@ func TestReconcileInterruptedExport(t *testing.T) {
 	require.Equal(t, 2, mgr.Count(shardID, replicaID))
 }
 
+// Install a new generation immediately before the first recursive removal.
+type replaceGeneratingExportFS struct {
+	vfs.FS
+	generating string
+	batch      string
+	injected   bool
+	failures   int
+}
+
+func (fs *replaceGeneratingExportFS) RemoveAll(path string) error {
+	if !fs.injected && (path == fs.generating || path == fs.batch) {
+		fs.injected = true
+		if path == fs.generating {
+			if err := fs.FS.Rename(path, path+".old"); err != nil {
+				return err
+			}
+		}
+		if err := fs.FS.MkdirAll(fs.generating, defaultExportedDirMode); err != nil {
+			return err
+		}
+		f, err := fs.FS.Create(fs.PathJoin(fs.generating, "generation.txt"))
+		if err != nil {
+			return err
+		}
+		_, err = f.Write([]byte("new-generation"))
+		closeErr := f.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if fs.failures > 0 && (path == fs.generating || path == fs.batch) {
+		fs.failures--
+		return os.ErrPermission
+	}
+	return fs.FS.RemoveAll(path)
+}
+
+func TestReconcileInterruptedExportPreservesNewGeneration(t *testing.T) {
+	for _, failures := range []int{0, 2} {
+		t.Run(fmt.Sprintf("failures=%d", failures), func(t *testing.T) {
+			const shardID, replicaID = uint64(1), uint64(2)
+			fs := &replaceGeneratingExportFS{FS: vfs.Default, failures: failures}
+			mgr := newSnapshotManager(&Config{FS: fs, SnapshotExportDir: t.TempDir()})
+			nid := nodeID{shardID: shardID, replicaID: replicaID}
+			fs.generating = mgr.snapshotPath(nid, 300) + "-2.generating"
+			fs.batch = fs.PathJoin(mgr.exportPath(shardID, replicaID), ".generating-cleanup-removing")
+			otherAbandoned := mgr.snapshotPath(nid, 301) + "-2.generating"
+			for _, path := range []string{fs.generating, otherAbandoned} {
+				require.NoError(t, fs.MkdirAll(path, defaultExportedDirMode))
+			}
+			require.NoError(t, os.WriteFile(fs.PathJoin(fs.generating, "abandoned"), nil, 0600))
+
+			err := mgr.ReconcileInterruptedExport(shardID, replicaID)
+			require.True(t, fs.injected, "the replacement must happen during production cleanup")
+			sentinel := fs.PathJoin(fs.generating, "generation.txt")
+			for range failures {
+				require.ErrorIs(t, err, os.ErrPermission)
+				contents, readErr := os.ReadFile(sentinel)
+				require.NoError(t, readErr)
+				require.Equal(t, "new-generation", string(contents))
+				// Restart with no in-memory state before retrying the old removal.
+				mgr = newSnapshotManager(mgr.cfg)
+				err = mgr.ReconcileInterruptedExport(shardID, replicaID)
+			}
+			require.NoError(t, err)
+			contents, err := os.ReadFile(sentinel)
+			require.NoError(t, err, "cleanup removed the new generation")
+			require.Equal(t, "new-generation", string(contents))
+			for _, path := range []string{fs.batch, otherAbandoned, fs.PathJoin(fs.generating, "abandoned")} {
+				_, err = fs.Stat(path)
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
+
+			// An admitted writer owns the canonical path. A stale cleanup
+			// call must leave it alone even after the old tombstone is gone.
+			require.True(t, mgr.BeginExport(shardID, replicaID))
+			defer mgr.FinishExport(shardID, replicaID, false)
+			require.ErrorIs(t, mgr.ReconcileInterruptedExport(shardID, replicaID), errSnapshotExportPending)
+			contents, err = os.ReadFile(sentinel)
+			require.NoError(t, err)
+			require.Equal(t, "new-generation", string(contents))
+		})
+	}
+}
+
 type removeErrorFS struct{ vfs.FS }
 
 func (fs removeErrorFS) RemoveAll(string) error { return os.ErrPermission }
@@ -316,6 +404,31 @@ func (fs *selectiveRenameErrorFS) Rename(oldname, newname string) error {
 		return os.ErrPermission
 	}
 	return fs.FS.Rename(oldname, newname)
+}
+
+func TestReconcileInterruptedExportRetriesUnsealedBatch(t *testing.T) {
+	const shardID, replicaID = uint64(1), uint64(2)
+	fs := &selectiveRenameErrorFS{FS: vfs.Default}
+	cfg := &Config{FS: fs, SnapshotExportDir: t.TempDir()}
+	mgr := newSnapshotManager(cfg)
+	path := mgr.exportPath(shardID, replicaID)
+	generating := mgr.snapshotPath(nodeID{shardID: shardID, replicaID: replicaID}, 300) + "-2.generating"
+	require.NoError(t, fs.MkdirAll(generating, defaultExportedDirMode))
+
+	// All candidates were staged, but the batch had not been sealed.
+	staging := fs.PathJoin(path, generatingCleanupStage)
+	fs.blockedPath = staging
+	require.ErrorIs(t, mgr.ReconcileInterruptedExport(shardID, replicaID), os.ErrPermission)
+	_, err := fs.Stat(fs.PathJoin(staging, fs.PathBase(generating)))
+	require.NoError(t, err)
+
+	fs.blockedPath = ""
+	restarted := newSnapshotManager(cfg)
+	require.NoError(t, restarted.ReconcileInterruptedExport(shardID, replicaID))
+	for _, removed := range []string{generating, staging, fs.PathJoin(path, generatingCleanupBatch)} {
+		_, err := fs.Stat(removed)
+		require.ErrorIs(t, err, os.ErrNotExist)
+	}
 }
 
 func TestDropInvalidRetainsCandidateUntilRemovalSucceeds(t *testing.T) {
@@ -490,7 +603,6 @@ func TestStartReplicaReturnsSnapshotInventoryError(t *testing.T) {
 			mgr := newSnapshotManager(&Config{FS: fs, SnapshotExportDir: "/tmp/exported"})
 			const shardID, replicaID = uint64(1), uint64(2)
 			fs.path = mgr.exportPath(shardID, replicaID)
-			require.NoError(t, mgr.ReconcileInterruptedExport(shardID, replicaID))
 			require.ErrorIs(t, tc.start(&store{snapshotMgr: mgr}, shardID, replicaID), os.ErrPermission)
 			require.Equal(t, 2, fs.lists)
 		})
@@ -552,9 +664,18 @@ func TestReconcileInterruptedExportPreservesFailedRemoval(t *testing.T) {
 			remaining := dir
 			if tc.name == "final" {
 				remaining += "-2.removing"
+			} else {
+				remaining = fs.PathJoin(mgr.exportPath(nid.shardID, nid.replicaID), ".generating-cleanup-removing", tc.dir)
 			}
+			_, err = fs.Stat(dir)
+			require.ErrorIs(t, err, os.ErrNotExist)
 			_, err = fs.Stat(remaining)
-			require.NoError(t, err, "a failed cleanup must leave the directory visible")
+			require.NoError(t, err, "a failed cleanup must leave the tombstone visible")
+
+			mgr.cfg.FS = fs
+			require.NoError(t, mgr.ReconcileInterruptedExport(nid.shardID, nid.replicaID))
+			_, err = fs.Stat(remaining)
+			require.ErrorIs(t, err, os.ErrNotExist)
 		})
 	}
 }
