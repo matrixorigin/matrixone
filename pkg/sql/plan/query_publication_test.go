@@ -196,6 +196,46 @@ func TestQueryPublicationConversionsAreStable(t *testing.T) {
 	}
 }
 
+func TestQueryPublicationRuneCastBoundaries(t *testing.T) {
+	runeType := func(width int32, varchar bool) Type {
+		typ, ok := types.NewRuneType(width, varchar, types.CharsetLegacy)
+		require.True(t, ok)
+		return typ.PlanType()
+	}
+	char1, char2 := runeType(1, false), runeType(2, false)
+	varchar1, varchar2 := runeType(1, true), runeType(2, true)
+	text1 := types.New(types.T_varchar, 1, 0).PlanType()
+	for _, tc := range []struct {
+		name       string
+		source     *Expr
+		target     Type
+		comparison bool
+		stable     bool
+	}{
+		{"same width", GetColExpr(varchar1, 0, 0), varchar1, false, true},
+		{"widening", GetColExpr(char1, 0, 0), char2, false, true},
+		{"narrowing", GetColExpr(varchar2, 0, 0), varchar1, false, false},
+		{"same oid different kind", GetColExpr(varchar1, 0, 0), char1, false, false},
+		{"overlong literal packing", makePlan2StringConstExprWithType("ab"), varchar1, false, false},
+		{"invalid UTF-8 packing", makePlan2StringConstExprWithType("\xff"), varchar1, false, false},
+		{"unproven column packing", GetColExpr(text1, 0, 0), varchar1, false, false},
+		{"CHAR padding depends on mode", GetColExpr(char1, 0, 0), text1, false, false},
+		{"CHAR comparison ignores padding", GetColExpr(char1, 0, 0), text1, true, true},
+		{"VARCHAR comparison can discard spaces", GetColExpr(varchar1, 0, 0), text1, true, false},
+		{"narrow variable-length target", GetColExpr(varchar2, 0, 0), text1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			overload := int32(0)
+			if tc.comparison {
+				overload = 2
+			}
+			cast, err := appendCastBeforeExprWithOverload(t.Context(), tc.source, tc.target, overload)
+			require.NoError(t, err)
+			require.Equal(t, tc.stable, queryPublicationConversionsAreStable([]*planpb.Node{{FilterList: []*Expr{cast}}}))
+		})
+	}
+}
+
 type queryPublicationTestContext struct {
 	*MockCompilerContext
 	subscription *SubscriptionMeta
@@ -261,6 +301,69 @@ func (ctx queryPublicationTestContext) optimize(t *testing.T, sql string) *Query
 	return query
 }
 
+func TestQueryPublicationShortStringComparisons(t *testing.T) {
+	for _, storage := range []struct {
+		name string
+		mode int64
+	}{
+		{"varchar and char", 0},
+		{"rune", 1},
+	} {
+		t.Run(storage.name, func(t *testing.T) {
+			proc := newPlanTestProcess(t)
+			mock := NewMockCompilerContext(false, proc)
+			fallback := NewMockCompilerContext(false, proc)
+			mock.ResolveVariableFunc = func(name string, isSystem, isGlobal bool) (any, error) {
+				if name == MapShortCharTypeVariable {
+					return storage.mode, nil
+				}
+				return fallback.ResolveVariable(name, isSystem, isGlobal)
+			}
+			ddl, err := mysql.ParseOne(t.Context(), `create table short_src (
+				id int primary key, c1 char(1), c3 char(3), v1 varchar(1), v2 varchar(2), s varchar(10))`, 1)
+			require.NoError(t, err)
+			defer ddl.Free()
+			built, err := BuildPlan(mock, ddl, false, nil)
+			require.NoError(t, err)
+			table := built.GetDdl().GetCreateTable().GetTableDef()
+			table.TblId, table.DbId, table.TableType = 222, 123, catalog.SystemOrdinaryRel
+			mock.tables[table.Name] = table
+			mock.objects[table.Name] = &ObjectRef{Obj: int64(table.TblId), ObjName: table.Name, SchemaName: "sales"}
+			require.Equal(t, storage.mode != 0, types.T(FindColumn(table.Cols, "v1").Typ.Id).IsRune())
+			meta := &SubscriptionMeta{DbName: "sales", Name: "export", QueryDatabaseId: table.DbId}
+			ctx := queryPublicationTestContext{MockCompilerContext: mock, subscription: meta}
+			for _, tc := range []struct {
+				predicate string
+				stable    bool
+			}{
+				{"c1 = c1", true},
+				{"c1 = c3", true},
+				{"v1 = v2", true},
+				{"v1 = s", true},
+				{"c1 = s", true},
+				{"c1 = v1", true},
+				{"v1 = 'é'", true},
+				{"c1 = 'R  '", true},
+				{"v1 = 'ab'", true},
+				{"v1 = 1", false},
+			} {
+				t.Run(tc.predicate, func(t *testing.T) {
+					query, err := mysql.ParseOne(t.Context(), "select id from short_src where "+tc.predicate, 1)
+					require.NoError(t, err)
+					defer query.Free()
+					def, err := BuildQueryPublicationDefinition(ctx, query.(*tree.Select), meta, 1, "", 4)
+					if tc.stable {
+						require.NoError(t, err)
+						require.Len(t, def.Columns, 1)
+					} else {
+						require.ErrorContains(t, err, "session-dependent implicit conversion")
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestQueryPublicationRejectsSessionDependentSetTruth(t *testing.T) {
 	for _, mode := range []string{"", "MATRIXONE_NATIVE"} {
 		mock, proc := mysqlModeOptimizer(t)
@@ -311,8 +414,10 @@ func TestQueryPublicationEmptyEnumLabelDisplay(t *testing.T) {
 	require.True(t, queryPublicationConversionsAreStable([]*planpb.Node{{ProjectList: []*Expr{display}}}))
 
 	// A zero-width string column is not proof that a cast cannot truncate it.
-	require.False(t, queryPublicationCastIsStable(
-		GetColExpr(Type{Id: int32(types.T_char)}, 1, 0), Type{Id: int32(types.T_varchar), Width: 1}))
+	cast, err := appendCastBeforeExpr(t.Context(), GetColExpr(Type{Id: int32(types.T_char)}, 1, 0),
+		Type{Id: int32(types.T_varchar), Width: 1})
+	require.NoError(t, err)
+	require.False(t, queryPublicationCastIsStable(cast))
 }
 
 func TestQueryPublicationResultMetadata(t *testing.T) {

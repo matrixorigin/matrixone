@@ -373,7 +373,8 @@ func queryPublicationTruthType(typ Type) bool {
 	return t.IsBoolean() || t.IsNumeric() || t.Oid == types.T_any
 }
 
-func queryPublicationCastIsStable(source *Expr, to Type) bool {
+func queryPublicationCastIsStable(cast *Expr) bool {
+	source, to := cast.GetF().Args[0], cast.Typ
 	from := source.Typ
 	fromID, toID := types.T(from.Id), types.T(to.Id)
 	if fromID == types.T_any {
@@ -381,6 +382,9 @@ func queryPublicationCastIsStable(source *Expr, to Type) bool {
 	}
 	if isEnumOrSetPlanType(&from) || isEnumOrSetPlanType(&to) {
 		return fromID == toID && from.Enumvalues == to.Enumvalues
+	}
+	if fromID.IsRune() || toID.IsRune() {
+		return queryPublicationRuneCastIsStable(cast, source)
 	}
 	if fromID.IsMySQLString() && toID.IsMySQLString() {
 		if to.Width <= 0 || from.Width > 0 && from.Width <= to.Width {
@@ -395,6 +399,35 @@ func queryPublicationCastIsStable(source *Expr, to Type) bool {
 		return true
 	}
 	return queryPublicationTruthType(from) && queryPublicationTruthType(to)
+}
+
+func queryPublicationRuneCastIsStable(cast, source *Expr) bool {
+	from, to := makeTypeByPlan2Expr(source), makeTypeByPlan2Expr(cast)
+	if to.Oid.IsRune() {
+		if !isCastOverload(cast, 0) {
+			return false
+		}
+		if !from.Oid.IsRune() {
+			// Use the binder's packing proof, including CHAR's trailing-space rule.
+			return from.Oid.IsMySQLString() && runeLiteralFits(to, source)
+		}
+		// Compare within one declared kind. Packing back into CHAR discards
+		// any padding so the widened value is independent of sql_mode.
+		return from.DeclaredType().Oid == to.DeclaredType().Oid && from.Width <= to.Width &&
+			from.Oid.RuneLen() <= to.Oid.RuneLen()
+	}
+	if from.IsRuneVarchar() {
+		// Only the ordinary cast preserves trailing spaces in a VARCHAR.
+		if !isCastOverload(cast, 0) {
+			return false
+		}
+	} else if !isCastOverload(cast, 2) {
+		// Only the comparison cast suppresses PAD_CHAR_TO_FULL_LENGTH when
+		// unpacking a RuneX CHAR into a variable-length representation.
+		return false
+	}
+	return (to.Oid == types.T_char || to.Oid == types.T_varchar || to.Oid == types.T_text) &&
+		(to.Width >= from.Width || to.Oid == types.T_text && to.Width <= 0)
 }
 
 func queryPublicationConversionsAreStable(nodes []*pb.Node) bool {
@@ -412,7 +445,7 @@ func queryPublicationConversionsAreStable(nodes []*pb.Node) bool {
 					}
 					switch strings.ToLower(f.GetFunc().GetObjName()) {
 					case "cast":
-						stable = len(f.Args) > 0 && queryPublicationCastIsStable(f.Args[0], e.Typ)
+						stable = len(f.Args) > 0 && queryPublicationCastIsStable(e)
 					case "and", "or", "xor", "not", "unary_mark":
 						for _, arg := range f.Args {
 							stable = stable && queryPublicationTruthType(arg.Typ)
