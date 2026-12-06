@@ -28,7 +28,43 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 	if sub.Typ != plan.SubqueryRef_SCALAR {
 		return false
 	}
-	type shape struct{ predicate, aggregate, pagination bool }
+	type shape struct{ correlated, predicate, aggregate, pagination, dependentPagination bool }
+	hasOuterRef := func(expr *plan.Expr, inputIDs []int32) bool {
+		var visit func(*plan.Expr, []int32, map[[2]int32]bool) bool
+		visit = func(root *plan.Expr, inputs []int32, resolving map[[2]int32]bool) bool {
+			found := false
+			_ = plan.VisitExprTree(root, func(expr *plan.Expr) error {
+				if expr.GetCorr() != nil {
+					found = true
+					return nil
+				}
+				col := expr.GetCol()
+				if col == nil {
+					return nil
+				}
+				for _, binding := range ctx.bindings {
+					if col.RelPos == binding.tag {
+						found = true
+						return nil
+					}
+				}
+				key := [2]int32{col.RelPos, col.ColPos}
+				if resolving[key] {
+					return nil
+				}
+				projected, children, ok := builder.findProjectedExpr(inputs, col)
+				if !ok {
+					return nil
+				}
+				resolving[key] = true
+				found = visit(projected, children, resolving) || found
+				delete(resolving, key)
+				return nil
+			})
+			return found
+		}
+		return visit(expr, inputIDs, make(map[[2]int32]bool))
+	}
 	seen := make(map[int32]shape)
 	var visit func(int32) shape
 	visit = func(id int32) shape {
@@ -42,9 +78,11 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		n := builder.qry.Nodes[id]
 		var s shape
 		merge := func(child shape) {
+			s.correlated = s.correlated || child.correlated
 			s.predicate = s.predicate || child.predicate
 			s.aggregate = s.aggregate || child.aggregate
 			s.pagination = s.pagination || child.pagination
+			s.dependentPagination = s.dependentPagination || child.dependentPagination
 		}
 		for _, child := range n.Children {
 			merge(visit(child))
@@ -62,14 +100,49 @@ func (builder *QueryBuilder) rangeScalarNeedsDependent(outerID int32, sub *plan.
 		for _, predicates := range [][]*plan.Expr{n.FilterList, n.OnList} {
 			_, equality := correlatedPaginationPartitionKeys(predicates)
 			s.predicate = s.predicate || !equality
+			for _, pred := range predicates {
+				if hasOuterRef(pred, n.Children) {
+					s.correlated = true
+					break
+				}
+			}
 		}
-		if s.predicate && (n.Limit != nil || n.Offset != nil || n.RankOption != nil) {
+		hasPagination := n.Limit != nil || n.Offset != nil
+		dynamicPagination := false
+		if n.Limit != nil {
+			_, literal := getLiteralUint64(n.Limit)
+			dynamicPagination = !literal
+		}
+		if n.Offset != nil {
+			_, literal := getLiteralUint64(n.Offset)
+			dynamicPagination = dynamicPagination || !literal
+		}
+		correlatedOrder := false
+		if hasPagination && n.RankOption == nil {
+			for _, orderBy := range n.OrderBy {
+				if orderBy != nil && hasOuterRef(orderBy.Expr, []int32{sub.NodeId}) {
+					correlatedOrder = true
+					break
+				}
+			}
+		}
+		// The literal row-number rewrite cannot represent dynamic bounds or
+		// outer-dependent ordering. Preserve the complete correlated relation too.
+		unsupportedPagination := hasPagination && n.RankOption == nil &&
+			(s.correlated && dynamicPagination || correlatedOrder)
+		if unsupportedPagination {
+			s.dependentPagination = true
+		}
+		if s.predicate && (hasPagination || n.RankOption != nil) || unsupportedPagination {
 			s.pagination = true
 		}
 		seen[id] = s
 		return s
 	}
 	s := visit(sub.NodeId)
+	if s.dependentPagination {
+		return true
+	}
 	if s.pagination && !s.aggregate {
 		// Projection-owned correlation has its own normalization, including
 		// MARK joins and bounded per-outer-row pagination. Preserve that
