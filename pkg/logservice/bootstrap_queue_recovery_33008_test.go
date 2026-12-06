@@ -204,7 +204,7 @@ func TestLateBootstrapCannotRecreateGenesisInNewerRaftConfiguration(t *testing.T
 	const shard = 77
 	require.NoError(t, a.store.startReplica(shard, 1, map[uint64]string{1: a.ID()}, false))
 	var membership *dragonboat.Membership
-	waitForRecovery(t, ctx, "initial Raft membership", 6*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "initial Raft membership", 6*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		var err error
 		membership, err = a.store.nh.SyncGetShardMembership(attempt, shard)
 		return err == nil

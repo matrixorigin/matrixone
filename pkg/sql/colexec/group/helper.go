@@ -351,6 +351,7 @@ func (hr *ResHashRelated) BuildHashTable(
 	ctx context.Context, mp *mpool.MPool,
 	rebuild bool,
 	isStrHash bool, keyNullable bool, preAllocated uint64,
+	directIndex bool,
 	hashAllocation *hashtable.AllocationAccountSelection,
 	iteratorAllocation *hashmap.IteratorAllocation,
 ) error {
@@ -409,6 +410,12 @@ func (hr *ResHashRelated) BuildHashTable(
 		}
 		if err != nil {
 			return err
+		}
+		if directIndex {
+			if err = h.EnableDirectIndex(); err != nil {
+				h.Free()
+				return err
+			}
 		}
 		hr.Hash = h
 		if !reuseIterator {

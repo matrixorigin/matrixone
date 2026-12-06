@@ -618,26 +618,41 @@ func constructBaseSortKeyFilter(
 	return
 }
 
-// unmarshalPKInVector establishes the ordering invariant required by block
-// read filters, zonemap IN evaluation and ordered IN set merging.  SQL NULL can
-// never make an IN predicate TRUE for a non-null primary key, so dropping NULL
-// entries is both conservative and avoids preserving an otherwise unsorted
-// nullable constant vector.  UnmarshalBinary is zero-copy; only mutate an
-// a private copy so the shared serialized plan expression remains immutable.
-func unmarshalPKInVector(data []byte) (ret *vector.Vector, err error) {
+// decodePKInVector validates and decodes the shared payload without removing
+// NULLs, sorting or serializing. Metadata-only callers therefore do not pay the
+// normalization cost. The returned vector is a read-only reference with a nil
+// pool and must be released with Free(nil).
+func decodePKInVector(data []byte) (*vector.Vector, error) {
 	if err := validatePKInVectorEncoding(data); err != nil {
 		return nil, err
 	}
 	vec := vector.NewVec(types.T_any.ToType(), nil)
 	if err := vec.UnmarshalBinary(data); err != nil {
+		vec.Free(nil)
 		return nil, err
 	}
 	if err := validatePKInVectorShape(vec); err != nil {
+		vec.Free(nil)
+		return nil, err
+	}
+	return vec, nil
+}
+
+// unmarshalPKInVector establishes the ordering invariant required by block
+// read filters, zonemap IN evaluation and ordered IN set merging.  SQL NULL can
+// never make an IN predicate TRUE for a non-null primary key, so dropping NULL
+// entries is both conservative and avoids preserving an otherwise unsorted
+// nullable constant vector.  UnmarshalBinary is zero-copy; only mutate an
+// mutate only a private copy so the shared serialized plan expression remains immutable.
+func unmarshalPKInVector(data []byte) (*vector.Vector, error) {
+	vec, err := decodePKInVector(data)
+	if err != nil {
 		return nil, err
 	}
 	if !vec.IsConst() && vec.GetSorted() && !vec.GetNulls().Any() {
 		return vec, nil
 	}
+	vec.Free(nil)
 	mp := mpool.MustNewZero()
 	defer mpool.DeleteMPool(mp)
 	return normalizePKInVectorPayload(data, mp)

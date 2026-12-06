@@ -94,6 +94,10 @@ type Group struct {
 	ctr      container
 	NeedEval bool
 	SpillMem int64
+	// Optional, planner-proved key-only membership for a raw final group.
+	MembershipThreshold int64
+	MembershipKeyIndex  int
+	membership          *membershipWitness
 
 	// group-by column.
 	GroupBy      []*plan.Expr
@@ -1048,6 +1052,7 @@ func (group *Group) ExecProjection(proc *process.Process, input *batch.Batch) (*
 }
 
 func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())
@@ -1058,6 +1063,7 @@ func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) 
 }
 
 func (group *Group) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())

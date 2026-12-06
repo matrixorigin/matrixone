@@ -150,7 +150,8 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			ptr := unsafe.Pointer(unsafe.SliceData(old))
 			hdr, ok := mp.getPtrMetadata(ptr, &lease)
 			require.True(t, ok)
-			before := GlobalStats().NumCurrBytes.Load()
+			checkStats := checkUnchangedOffHeapStats(t, mp)
+			poolUsed, globalUsed := mp.offHeapUsed.Load(), globalOffHeapUsed.Load()
 			profileBefore := ProfileTrackedCount()
 			// Stay below MPoolStats' 1 GiB high-watermark logging boundary: the
 			// RLIMIT_AS budget remains below the requested mapping, while
@@ -171,7 +172,9 @@ func TestReallocPhysicalFailureRestoresOwnership(t *testing.T) {
 			require.Equal(t, lease, restoredLease)
 			require.Equal(t, byte(0x5a), old[0])
 			require.Equal(t, byte(0x7f), old[size-1])
-			require.Equal(t, before, GlobalStats().NumCurrBytes.Load())
+			checkStats()
+			require.Equal(t, poolUsed, mp.offHeapUsed.Load())
+			require.Equal(t, globalUsed, globalOffHeapUsed.Load())
 			require.Equal(t, profileBefore, ProfileTrackedCount())
 			require.Equal(t, int64(size), mp.CurrNB())
 			mp.Free(old)

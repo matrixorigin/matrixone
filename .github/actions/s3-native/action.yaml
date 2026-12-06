@@ -1,0 +1,108 @@
+name: Prepare native S3 test dependencies
+description: Cache exact Linux CPU build inputs for the post-commit S3 check.
+inputs:
+  source-directory:
+    description: Checkout containing the exact MatrixOne source under test.
+    default: .
+  cache-namespace:
+    description: Isolate production caches from controlled canaries.
+    default: production
+  expect-cache-hit:
+    description: Fail rather than rebuilding when measuring a warm canary.
+    default: 'false'
+outputs:
+  fingerprint:
+    description: Native input and toolchain fingerprint for the Go compilation cache.
+    value: ${{ steps.key.outputs.fingerprint }}
+runs:
+  using: composite
+  steps:
+    - name: Fingerprint exact native inputs and toolchain
+      id: key
+      shell: bash
+      working-directory: ${{ inputs.source-directory }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        fingerprint=$(
+          {
+            git rev-parse HEAD:Makefile HEAD:cgo HEAD:thirdparties
+            uname -sm
+            sha256sum /etc/os-release
+            getconf GNU_LIBC_VERSION
+            cc -dumpmachine
+            cc -dumpfullversion -dumpversion
+            c++ -dumpmachine
+            c++ -dumpfullversion -dumpversion
+            for tool in ld ar cmake make; do
+              "$tool" --version | sed -n '1p'
+            done
+          } | sha256sum | cut -d' ' -f1
+        )
+        echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+    - name: Restore exact native build cache
+      id: cache
+      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      continue-on-error: true
+      with:
+        path: |
+          ${{ inputs.source-directory }}/thirdparties/install
+          ${{ inputs.source-directory }}/cgo/libmo.a
+          ${{ inputs.source-directory }}/cgo/libmo.so
+          ${{ inputs.source-directory }}/.s3-native.sha256
+        key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-
+    - name: Verify native cache or build from source
+      id: native
+      shell: bash
+      working-directory: ${{ inputs.source-directory }}
+      env:
+        EXPECT_CACHE_HIT: ${{ inputs.expect-cache-hit }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        manifest=.s3-native.sha256
+        valid_files() {
+          test -s cgo/libmo.so && test -s cgo/libmo.a &&
+            test -s thirdparties/install/include/usearch.h &&
+            test -s thirdparties/install/lib/libusearch_c.so &&
+            test -s thirdparties/install/lib/libroaring.a
+        }
+        checksums() {
+          find cgo/libmo.a cgo/libmo.so thirdparties/install -type f -print0 |
+            sort -z | xargs -0 -r sha256sum
+        }
+        if valid_files &&
+          test -s "$manifest" && cmp -s "$manifest" <(checksums); then
+          echo "Native S3 cache: verified exact hit"
+          echo 'built=false' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ "$EXPECT_CACHE_HIT" == true ]]; then
+          echo '::error::Warm canary did not restore a verified exact native cache'
+          exit 1
+        fi
+        # Never build against a partial restore. Only move the exact generated paths.
+        quarantine=$(mktemp -d "$RUNNER_TEMP/s3-native-rejected.XXXXXX")
+        for path in cgo/libmo.a cgo/libmo.so thirdparties/install "$manifest"; do
+          if [[ -e "$path" || -L "$path" ]]; then
+            mv -- "$path" "$quarantine/"
+          fi
+        done
+        echo "Native S3 cache: miss or invalid; building from source"
+        make -j2 cgo CC=cc CXX=c++ MO_CL_CUDA=0 MO_SIRIUS=0
+        valid_files
+        checksums > "$manifest"
+        echo 'built=true' >> "$GITHUB_OUTPUT"
+    - name: Save checked native outputs
+      if: steps.native.outputs.built == 'true'
+      uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      continue-on-error: true
+      with:
+        path: |
+          ${{ inputs.source-directory }}/thirdparties/install
+          ${{ inputs.source-directory }}/cgo/libmo.a
+          ${{ inputs.source-directory }}/cgo/libmo.so
+          ${{ inputs.source-directory }}/.s3-native.sha256
+        key: matrixone-s3-native-v2-${{ inputs.cache-namespace }}-${{ steps.key.outputs.fingerprint }}-${{ github.run_id }}-${{ github.run_attempt }}

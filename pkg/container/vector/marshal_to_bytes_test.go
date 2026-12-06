@@ -131,7 +131,8 @@ func TestMarshalToBytesWritesEveryLayout(t *testing.T) {
 
 			// The trusted bytes match the checked encoding whenever the
 			// checked codec keeps the area as is.
-			if !vec.requiresCanonicalVarlenMarshal(uint64(plan.dataLength)) {
+			canonical, _, _ := vec.varlenaMarshalState(uint64(plan.dataLength))
+			if !canonical {
 				want, err := vec.MarshalBinary()
 				require.NoError(t, err)
 				require.Equal(t, want, dst[:n], "same bytes as MarshalBinary")

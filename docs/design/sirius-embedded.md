@@ -98,6 +98,20 @@ once. Release is idempotent, and a surviving handle after native release failure
 transfers exactly once to query cleanup. Query cancellation uses an independent
 native control path and interrupts blocked acquisition before joining producers.
 
+When the engine advertises string offsets, each scan worker publishes its own
+batches, and a coalescer first gathers small reader batches into 4 MiB leases.
+Its staging buffers are the one exception to acquiring before copying: holding
+a lease per partially filled buffer could exhaust the window with leases that
+wait for rows no blocked producer can supply. The buffers are instead
+allocated from the producer's mpool, so the statement's memory accounting
+admits them before any row is copied, and a failed allocation leaves the
+buffered rows intact. There is one buffer per scan worker, each under twice
+the target; they keep their capacity between publications and return it on
+every exit. Native credit is still acquired before the copy into native
+memory. Publishers wait for credit under the producer's pipeline context, which
+a failed scan worker cancels, so a sibling blocked in acquisition returns
+before the parallel scope joins its workers.
+
 1. MO acquires native capacity before allocation/copy.
 2. Bounded coalescing creates a GPU source unit on downstream demand.
 3. Filling, queueing and H2D ownership consume the same credit budget.
