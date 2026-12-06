@@ -111,7 +111,8 @@ func TestCountBatchDenseState(t *testing.T) {
 //     tables, one chunk, and two chunks;
 //   - the batch size: around four rows, around the smallest batch that counts
 //     four rows at a time, around the 64 rows of a bitmap word, and past the
-//     rows one set of tables can hold;
+//     rows one set of tables can hold, which only a state that counts
+//     through the tables is given;
 //   - the column's NULLs: none, every third row, one row in 97, a constant,
 //     and a constant NULL;
 //   - the order of the groups: mixed, in runs of six rows, which the four
@@ -125,6 +126,12 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 				0, 1, 3, 4, 5, countMinRows - 1, countMinRows, countMinRows + 1, 63, 64, 65, 257,
 				5*countTableRows + 3,
 			} {
+				// Only the local tables split a batch at countTableRows
+				// rows: a batch past it runs where they count, a state of
+				// few groups and a column that is not a constant NULL.
+				if rows > countTableRows && (groupCount > countTableGroups || mode == "null") {
+					continue
+				}
 				for _, order := range []string{"mixed", "runs", "long runs"} {
 					for _, unmatched := range []bool{false, true} {
 						for _, offset := range []int{5, 64} {
