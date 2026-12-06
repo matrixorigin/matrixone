@@ -271,3 +271,129 @@ func TestSumDecimal64MarksLateGroups(t *testing.T) {
 		}
 	}
 }
+
+// sumDecimal64Of returns an executor with one group per value; a zero value
+// leaves its group without a row, so NULL.
+func sumDecimal64Of(t *testing.T, mp *mpool.MPool, values ...int64) *sumDecimal64Exec {
+	typ := types.New(types.T_decimal64, 15, 2)
+	exec := newSumDecimal64Exec(mp, AggIdOfSum, typ)
+	require.NoError(t, exec.GroupGrow(len(values)))
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	groups := make([]uint64, len(values))
+	for i, v := range values {
+		require.NoError(t, vector.AppendFixed(vec, types.Decimal64(v), false, mp))
+		if v != 0 {
+			groups[i] = uint64(i + 1)
+		}
+	}
+	require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
+	return exec
+}
+
+// requireSumDecimal64Result: the result holds exactly these groups, a zero
+// for a NULL group, and has NULL marks for no other row.
+func requireSumDecimal64Result(t *testing.T, mp *mpool.MPool, exec *sumDecimal64Exec, want ...int64) {
+	results, err := exec.Flush()
+	require.NoError(t, err)
+	group := 0
+	for _, result := range results {
+		sums := vector.MustFixedColNoTypeCheck[types.Decimal128](result)
+		nullGroups := 0
+		for i, sum := range sums {
+			require.Equal(t, want[group] == 0, result.IsNull(uint64(i)), "group %d", group)
+			if want[group] == 0 {
+				nullGroups++
+			} else {
+				require.Equal(t, types.Decimal128{B0_63: uint64(want[group])}, sum, "group %d", group)
+			}
+			group++
+		}
+		require.Equal(t, nullGroups, result.NullCount())
+		require.Equal(t, nullGroups > 0, result.HasNull())
+		require.Equal(t, nullGroups, result.GetNulls().Count())
+		result.Free(mp)
+	}
+	require.Equal(t, len(want), group)
+}
+
+// TestSumDecimal64PublishesItsRowsOnly: a state chunk marks every row of its
+// capacity NULL, for the groups still to come. The result carries none of
+// those marks: it has a NULL for each group without a value and no other.
+func TestSumDecimal64PublishesItsRowsOnly(t *testing.T) {
+	mp := mpool.MustNewZero()
+	for _, values := range [][]int64{
+		{5, 7},
+		{5, 0, 7},
+		{0},
+		{0, 0, 0},
+	} {
+		exec := sumDecimal64Of(t, mp, values...)
+		requireSumDecimal64Result(t, mp, exec, values...)
+		exec.Free()
+	}
+
+	// Two chunks, the second one short and with a NULL group.
+	values := make([]int64, AggBatchSize+5)
+	for i := range values {
+		values[i] = int64(i + 1)
+	}
+	values[AggBatchSize+2] = 0
+	exec := sumDecimal64Of(t, mp, values...)
+	requireSumDecimal64Result(t, mp, exec, values...)
+	exec.Free()
+
+	require.Zero(t, mp.CurrNB())
+	mpool.DeleteMPool(mp)
+}
+
+// TestSumDecimal64PartialCarriesItsRowsOnly: the partial result of a chunk
+// holds the chunk's groups and their NULLs, not the marks of the rows the
+// chunk has not grown into; the chunk keeps those, so a group that comes
+// later still starts NULL. The partial merges as the state it was taken from.
+func TestSumDecimal64PartialCarriesItsRowsOnly(t *testing.T) {
+	mp := mpool.MustNewZero()
+
+	partialOf := func(values ...int64) []byte {
+		exec := sumDecimal64Of(t, mp, values...)
+		defer exec.Free()
+		var partial bytes.Buffer
+		require.NoError(t, exec.SaveIntermediateResultOfChunk(0, &partial))
+		return partial.Bytes()
+	}
+	// Without a NULL group the partial has no NULLs at all, and with one it
+	// grows by the few bytes that mark three rows, not by a chunk's worth.
+	populated := partialOf(5, 6, 7)
+	withNull := partialOf(5, 0, 7)
+	require.Less(t, len(populated), 160)
+	require.Greater(t, len(withNull), len(populated))
+	require.Less(t, len(withNull), len(populated)+64)
+
+	source := sumDecimal64Of(t, mp, 5, 0, 7)
+	var partial bytes.Buffer
+	require.NoError(t, source.SaveIntermediateResultOfChunk(0, &partial))
+	// The source is unchanged by the save: its next groups start NULL.
+	require.NoError(t, source.GroupGrow(2))
+	requireSumDecimal64Result(t, mp, source, 5, 0, 7, 0, 0)
+	source.Free()
+
+	typ := types.New(types.T_decimal64, 15, 2)
+	restored := newSumDecimal64Exec(mp, AggIdOfSum, typ)
+	require.NoError(t, restored.UnmarshalFromReader(bytes.NewReader(partial.Bytes()), mp))
+	require.Equal(t, 3, restored.GetNumGroups())
+
+	// A value onto a value, a NULL onto a NULL, a value onto a NULL, and a
+	// NULL onto a value; the last group gets nothing.
+	target := sumDecimal64Of(t, mp, 100, 0, 0, 200, 0)
+	require.NoError(t, target.BatchMerge(restored, 0, []uint64{1, 2, 3}))
+	require.NoError(t, target.BatchMerge(restored, 1, []uint64{4}))
+	requireSumDecimal64Result(t, mp, target, 105, 0, 7, 200, 0)
+	target.Free()
+
+	// The restored state is a result of its own, too.
+	requireSumDecimal64Result(t, mp, restored, 5, 0, 7)
+	restored.Free()
+
+	require.Zero(t, mp.CurrNB())
+	mpool.DeleteMPool(mp)
+}
