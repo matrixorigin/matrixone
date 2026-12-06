@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -338,7 +339,7 @@ func createPublication(ctx context.Context, bh BackgroundExec, cp *tree.CreatePu
 			err = moerr.NewInternalErrorf(ctx, "account level publication (DATABASE *) cannot specify tables")
 			return
 		}
-		if tablesStr, err = genPubTablesStr(ctx, bh, dbName, cp.Table); err != nil {
+		if tablesStr, err = genPubTablesStr(ctx, bh, dbName, dbId, cp.Table); err != nil {
 			return
 		}
 	}
@@ -568,7 +569,7 @@ func doAlterPublication(ctx context.Context, ses *Session, ap *tree.AlterPublica
 	// alter tables
 	tablesStr := pub.TablesStr
 	if len(ap.Table) > 0 {
-		if tablesStr, err = genPubTablesStr(databaseCtx, bh, dbName, ap.Table); err != nil {
+		if tablesStr, err = genPubTablesStr(databaseCtx, bh, dbName, dbId, ap.Table); err != nil {
 			return
 		}
 	}
@@ -1182,7 +1183,11 @@ func extractPubInfosFromExecResult(ctx context.Context, erArray []ExecResult) (p
 	return
 }
 
-func getPubInfo(ctx context.Context, bh BackgroundExec, pubName string) (pubInfo *pubsub.PubInfo, err error) {
+func getPubInfo(ctx context.Context, bh BackgroundExec, pubName string) (*pubsub.PubInfo, error) {
+	return readPubInfo(ctx, bh, pubName, false)
+}
+
+func readPubInfo(ctx context.Context, bh BackgroundExec, pubName string, unique bool) (pubInfo *pubsub.PubInfo, err error) {
 	accountId, err := defines.GetAccountId(ctx)
 	if err != nil {
 		return
@@ -1219,6 +1224,9 @@ func getPubInfo(ctx context.Context, bh BackgroundExec, pubName string) (pubInfo
 		if pubInfos, err = extractPubInfosFromExecResultOld(ctx, erArray); err != nil {
 			return
 		}
+	}
+	if unique && len(pubInfos) > 1 {
+		return nil, moerr.NewInternalError(ctx, "ambiguous publication identity")
 	}
 	if len(pubInfos) > 0 {
 		pubInfo = pubInfos[0]
@@ -1570,7 +1578,7 @@ func getSubInfosFromSub(ctx context.Context, bh BackgroundExec, subName string) 
 	}
 	sql += fmt.Sprintf(" and sub_account_id = %d", subAccountId)
 	if len(subName) > 0 {
-		sql += fmt.Sprintf(" and sub_name = '%s'", subName)
+		sql += " and sub_name = " + sqlquote.String(subName)
 	}
 
 	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
@@ -2273,29 +2281,68 @@ func showTablesFromDb(ctx context.Context, bh BackgroundExec, dbName string) (ta
 	return
 }
 
-func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, table tree.TableNames) (pubTablesStr string, err error) {
-	if len(table) == 1 && string(table[0].ObjectName) == pubsub.TableAll {
-		return pubsub.TableAll, nil
+func genPubTablesStr(ctx context.Context, bh BackgroundExec, dbName string, dbID uint64, table tree.TableNames) (pubTablesStr string, err error) {
+	wildcard := len(table) == 1 && string(table[0].ObjectName) == pubsub.TableAll && !table[0].ExplicitSchema
+	tablesNames := make([]string, 0, len(table))
+	for _, tableName := range table {
+		name := string(tableName.ObjectName)
+		if tableName.ExplicitCatalog || (tableName.ExplicitSchema && string(tableName.SchemaName) != dbName) ||
+			tableName.AtTsExpr != nil || tableName.IcebergRef != nil {
+			return "", moerr.NewInvalidInputf(ctx, "table %q in a publication must refer to a current object in database %q", name, dbName)
+		}
+		if wildcard {
+			// The grammar uses a quoted identifier for this legacy wildcard.
+			// A real object with that name cannot be represented in the list.
+			exists, err := publicationWildcardConflicts(ctx, bh, dbID)
+			if err != nil {
+				return "", err
+			}
+			if exists {
+				return "", moerr.NewInvalidInput(ctx, "table name '*' cannot be represented in an explicit publication table list")
+			}
+			return pubsub.TableAll, nil
+		}
+		// The catalog uses an unescaped separator. A wildcard cannot be a
+		// member either: dropping the other members would turn it into TABLE *.
+		if name == "" || name == pubsub.TableAll || strings.Contains(name, pubsub.Sep) {
+			return "", moerr.NewInvalidInputf(ctx, "table name %q cannot be represented in an explicit publication table list", name)
+		}
+		tablesNames = append(tablesNames, name)
 	}
 
 	tablesInDb, err := showTablesFromDb(ctx, bh, dbName)
 	if err != nil {
 		return
 	}
-
-	tablesNames := make([]string, 0, len(table))
-	for _, tableName := range table {
-		tblName := string(tableName.ObjectName)
-		if !tablesInDb[tblName] {
-			err = moerr.NewInternalErrorf(ctx, "table '%s' not exists", tblName)
-			return
+	for _, name := range tablesNames {
+		if !tablesInDb[name] {
+			return "", moerr.NewInternalErrorf(ctx, "table '%s' not exists", name)
 		}
-		tablesNames = append(tablesNames, tblName)
 	}
 	slices.Sort(tablesNames)
 
 	pubTablesStr = strings.Join(tablesNames, pubsub.Sep)
 	return
+}
+
+// publicationWildcardConflicts checks the resolved source even when the catalog
+// is queried by sys, which can see other accounts' tables.
+func publicationWildcardConflicts(ctx context.Context, bh BackgroundExec, dbID uint64) (bool, error) {
+	accountID, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return false, err
+	}
+	sql := fmt.Sprintf("SELECT 1 FROM mo_catalog.mo_tables WHERE account_id = %d AND reldatabase_id = %d AND relname = %s LIMIT 1",
+		accountID, dbID, sqlquote.String(pubsub.TableAll))
+	bh.ClearExecResultSet()
+	if err := bh.Exec(ctx, sql); err != nil {
+		return false, err
+	}
+	results, err := getResultSet(ctx, bh)
+	if err != nil {
+		return false, err
+	}
+	return execResultArrayHasData(results), nil
 }
 
 func getSetAccounts(
@@ -2500,6 +2547,10 @@ func batchDeleteMoSubs(
 }
 
 func getSubscriptionMeta(ctx context.Context, dbName string, ses FeSession, txn TxnOperator, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+	return getSubscriptionMetaWithSource(ctx, dbName, ses, txn, bh, nil)
+}
+
+func getSubscriptionMetaWithSource(ctx context.Context, dbName string, ses FeSession, txn TxnOperator, bh BackgroundExec, source *uint64) (*plan.SubscriptionMeta, error) {
 	dbMeta, err := getPu(ses.GetService()).StorageEngine.Database(ctx, dbName, txn)
 	if err != nil {
 		ses.Errorf(ctx, "Get Subscription database %s meta error: %s", dbName, err.Error())
@@ -2514,12 +2565,21 @@ func getSubscriptionMeta(ctx context.Context, dbName string, ses FeSession, txn 
 	}
 
 	if dbMeta.IsSubscription(ctx) {
-		return checkSubscriptionValid(ctx, ses, dbName, bh)
+		return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, source)
 	}
 	return nil, nil
 }
 
-func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (subMeta *plan.SubscriptionMeta, err error) {
+func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+	return readSubscriptionWithSource(ctx, ses, subName, pubAccountName, pubName, bh, nil, false)
+}
+
+// Strict mode is for executing a published view, not for listing objects.
+func checkSubscriptionWithSource(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec, source *uint64) (*plan.SubscriptionMeta, error) {
+	return readSubscriptionWithSource(ctx, ses, subName, pubAccountName, pubName, bh, source, true)
+}
+
+func readSubscriptionWithSource(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec, source *uint64, strict bool) (subMeta *plan.SubscriptionMeta, err error) {
 	start := time.Now()
 	defer func() {
 		v2.CheckSubValidDurationHistogram.Observe(time.Since(start).Seconds())
@@ -2568,9 +2628,14 @@ func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, p
 		return
 	}
 
+	if strict && (len(erArray) != 1 || erArray[0].GetRowCount() != 1 || accId < 0 || accId > math.MaxInt32 ||
+		(accStatus != tree.AccountStatusOpen.String() && accStatus != tree.AccountStatusRestricted.String())) {
+		return nil, moerr.NewInternalError(ctx, "invalid publication account identity")
+	}
+
 	//check the publication is already exist or not
 	newCtx = defines.AttachAccountId(ctx, uint32(accId))
-	pubInfo, err := getPubInfo(newCtx, bh, pubName)
+	pubInfo, err := readPubInfo(newCtx, bh, pubName, strict)
 	if err != nil {
 		return
 	}
@@ -2600,10 +2665,20 @@ func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, p
 		SubName:     subName,
 		Tables:      pubInfo.TablesStr,
 	}
+	if strict && (pubInfo.PubName != pubName || pubInfo.PubAccountId != uint32(accId) || pubInfo.DbId == 0) {
+		return nil, moerr.NewInternalError(ctx, "invalid publication identity")
+	}
+	if source != nil {
+		*source = pubInfo.DbId
+	}
 	return
 }
 
 func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
+	return checkSubscriptionValidWithSource(ctx, ses, dbName, bh, nil)
+}
+
+func checkSubscriptionValidWithSource(ctx context.Context, ses FeSession, dbName string, bh BackgroundExec, source *uint64) (*plan.SubscriptionMeta, error) {
 	subInfos, err := getSubInfosFromSub(ctx, bh, dbName)
 	if err != nil {
 		return nil, err
@@ -2612,7 +2687,7 @@ func checkSubscriptionValid(ctx context.Context, ses FeSession, dbName string, b
 	}
 
 	subInfo := subInfos[0]
-	return checkSubscriptionValidCommon(ctx, ses, subInfo.SubName, subInfo.PubAccountName, subInfo.PubName, bh)
+	return readSubscriptionWithSource(ctx, ses, subInfo.SubName, subInfo.PubAccountName, subInfo.PubName, bh, source, false)
 }
 
 func isDbPublishing(ctx context.Context, dbName string, ses FeSession) (ok bool, err error) {
@@ -3342,9 +3417,8 @@ func checkDatabaseExists(ctx context.Context, bh BackgroundExec, dbName string) 
 // checkTableExists checks if a table exists locally
 func checkTableExists(ctx context.Context, bh BackgroundExec, dbName, tableName string) (bool, error) {
 	sql := fmt.Sprintf(
-		"SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = '%s' AND relname = '%s' LIMIT 1",
-		strings.ReplaceAll(dbName, "'", "''"),
-		strings.ReplaceAll(tableName, "'", "''"),
+		"SELECT 1 FROM mo_catalog.mo_tables WHERE reldatabase = %s AND relname = %s LIMIT 1",
+		sqlquote.String(dbName), sqlquote.String(tableName),
 	)
 	bh.ClearExecResultSet()
 	if err := bh.Exec(ctx, sql); err != nil {

@@ -66,6 +66,14 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 		}
 	}()
 	s.ScopeAnalyzer.Stop()
+	if g := c.publishedView; g != nil {
+		if err = g.checkTxn(s.Proc.Ctx, s.Proc.GetTxnOperator()); err != nil {
+			return nil, err
+		}
+		if err = s.checkPublishedFragment(s.Proc.Ctx, g.snapshot); err != nil {
+			return nil, err
+		}
+	}
 
 	// encode structures which need to send.
 	var scopeEncodeData, processEncodeData []byte
@@ -76,6 +84,7 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 		c.proc,
 		c.remoteFragmentCounts,
 		c.remoteExecutionID,
+		c.publishedView,
 	)
 	if err != nil {
 		return nil, err
@@ -223,6 +232,7 @@ func prepareRemoteRunSendingData(
 	proc *process.Process,
 	remoteFragmentCounts map[string]uint32,
 	remoteExecutionID uuid.UUID,
+	generation *publishedViewExecution,
 ) (scopeData []byte, withoutOutput bool, processData []byte, folded bool, err error) {
 	encodedScope, withoutOutput := getScopeForRemoteRunEncoding(s)
 	encodedScope = copyBlockFiltersForRemoteRun(encodedScope)
@@ -242,6 +252,7 @@ func prepareRemoteRunSendingData(
 		sqlStr,
 		remoteFragmentCounts,
 		remoteExecutionID,
+		generation,
 	); err != nil {
 		return nil, false, nil, false, err
 	}

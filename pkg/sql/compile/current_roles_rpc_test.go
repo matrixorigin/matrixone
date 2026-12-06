@@ -219,7 +219,7 @@ func currentRoleSnapshotPipelineRPC(t *testing.T, stopSending, retryError bool) 
 			require.NoError(t, err)
 			expectedTxnID = append(expectedTxnID[:0], original.Txn().ID...)
 			proc.Base.TxnOperator = original
-			data, err := encodeProcessInfo(proc, "", nil, [16]byte{})
+			data, err := encodeProcessInfo(proc, "", nil, [16]byte{}, nil)
 			require.NoError(t, err)
 			scopeData := []byte{0xff}
 			wantError := "unexpected EOF"

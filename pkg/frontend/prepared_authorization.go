@@ -40,14 +40,36 @@ type planAuthorization struct {
 	required, moCtrl, sysWhitelist bool
 	dynamic                        bool
 	indexDDL                       *plan.DataDefinition
+	publishedViews                 bool
+}
+
+func hasShowMetadataPredicate(stmt tree.Statement) bool {
+	switch s := stmt.(type) {
+	case *tree.ShowTables:
+		return s.Where != nil || s.Like != nil
+	case *tree.ShowTableStatus:
+		return s.Where != nil || s.Like != nil
+	default:
+		return false
+	}
 }
 
 func derivePlanAuthorization(ses FeSession, stmt tree.Statement, p *plan.Plan, admission *privilege) planAuthorization {
-	result := planAuthorization{privilege: *admission, moCtrl: hasMoCtrl(p), sysWhitelist: isTargetSysWhiteList(p)}
+	return derivePlanAuthorizationWithPublishedViews(ses, stmt, p, admission, nil)
+}
+
+func derivePlanAuthorizationWithPublishedViews(ses FeSession, stmt tree.Statement, p *plan.Plan, admission *privilege, occurrences []plan2.PublishedViewBindingRequirement) planAuthorization {
+	result := planAuthorization{privilege: *admission, moCtrl: hasMoCtrl(p), sysWhitelist: isTargetSysWhiteList(p), publishedViews: len(occurrences) != 0}
 	if ddl := p.GetDdl(); ddl.GetCreateIndex() != nil || ddl.GetDropIndex() != nil {
 		result.indexDDL = ddl
 	}
-	arr, insertTarget := extractPrivilegeTipsAndInsertTarget(p)
+	showPredicate := hasShowMetadataPredicate(stmt)
+	if showPredicate {
+		// SHOW admission covers the generated catalog scans only. User relations
+		// in the predicate carry the same requirements as an ordinary SELECT.
+		result.privilege = *determinePrivilegeSetOfStatement(&tree.Select{})
+	}
+	arr, insertTarget := extractPrivilegeTips(p, occurrences, showPredicate)
 	if _, ok := stmt.(*tree.Replace); ok {
 		arr = addReplaceDeletePrivilegeTips(arr, p)
 	}
@@ -101,7 +123,7 @@ func evaluatePlanAuthorization(ctx context.Context, ses *Session, requirement *p
 	if requirement.moCtrl && !verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
 		return false, stats, moerr.NewInternalError(ctx, "do not have privilege to execute the statement")
 	}
-	if requirement.sysWhitelist && verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
+	if !requirement.publishedViews && requirement.sysWhitelist && verifyAccountCanExecMoCtrl(ses.GetTenantInfo()) {
 		ok, stats, _, err := determineUserHasPrivilegeSet(ctx, ses, nil)
 		return ok, stats, err
 	}
@@ -122,6 +144,17 @@ func evaluatePlanAuthorization(ctx context.Context, ses *Session, requirement *p
 			local.transactionTableOwner = owner
 			priv = &local
 		}
+	}
+	if requirement.publishedViews {
+		snapshot, err := readStatementAuthorizationSnapshot(ctx, ses, true)
+		if err != nil {
+			return false, stats, err
+		}
+		if snapshot.IsEmpty() {
+			return false, stats, publishedViewDenied(ctx)
+		}
+		ok, stats, _, err := determineUserHasPrivilegeSetAtSnapshot(ctx, ses, priv, snapshot, false)
+		return ok, stats, err
 	}
 	ok, stats, _, err := determineUserHasPrivilegeSet(ctx, ses, priv)
 	return ok, stats, err
