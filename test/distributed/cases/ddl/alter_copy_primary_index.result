@@ -167,4 +167,27 @@ select id2,v from changed_pk_unique order by id2;
 ➤ id2[4,32,0]  ¦  v[4,32,0]  𝄀
 1  ¦  10  𝄀
 2  ¦  20
+create table changed_pk_fold(sort_id int primary key, v int, payload int, key ix_existing(payload));
+insert into changed_pk_fold values (1,10,100),(2,20,200);
+alter table changed_pk_fold algorithm=copy, change column `ſort_id` id2 int, add index ix_v(v);
+show create table changed_pk_fold;
+➤ Table[12,15,0]  ¦  Create Table[12,185,0]  𝄀
+changed_pk_fold  ¦  CREATE TABLE `changed_pk_fold` (
+  `id2` int NOT NULL,
+  `v` int DEFAULT NULL,
+  `payload` int DEFAULT NULL,
+  PRIMARY KEY (`id2`),
+  KEY `ix_existing` (`payload`),
+  KEY `ix_v` (`v`)
+)
+select id2,payload from changed_pk_fold force index(ix_existing) where payload=200;
+➤ id2[4,32,0]  ¦  payload[4,32,0]  𝄀
+2  ¦  200
+select id2,v from changed_pk_fold force index(ix_v) where v=10;
+➤ id2[4,32,0]  ¦  v[4,32,0]  𝄀
+1  ¦  10
+select id2,v,payload from changed_pk_fold order by id2;
+➤ id2[4,32,0]  ¦  v[4,32,0]  ¦  payload[4,32,0]  𝄀
+1  ¦  10  ¦  100  𝄀
+2  ¦  20  ¦  200
 drop database alter_copy_primary_index;

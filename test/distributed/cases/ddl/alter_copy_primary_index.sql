@@ -67,4 +67,13 @@ insert into changed_pk_unique values (1,30);
 insert into changed_pk_unique values (3,20);
 select id2,v from changed_pk_unique force index(uk_v) where v=20;
 select id2,v from changed_pk_unique order by id2;
+
+-- CHANGE must use the resolved old name when COPY reads the original rows.
+create table changed_pk_fold(sort_id int primary key, v int, payload int, key ix_existing(payload));
+insert into changed_pk_fold values (1,10,100),(2,20,200);
+alter table changed_pk_fold algorithm=copy, change column `ſort_id` id2 int, add index ix_v(v);
+show create table changed_pk_fold;
+select id2,payload from changed_pk_fold force index(ix_existing) where payload=200;
+select id2,v from changed_pk_fold force index(ix_v) where v=10;
+select id2,v,payload from changed_pk_fold order by id2;
 drop database alter_copy_primary_index;

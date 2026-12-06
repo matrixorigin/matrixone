@@ -39,24 +39,25 @@ func ChangeColumn(
 	tableDef := alterPlan.CopyTableDef
 
 	ctx := cctx.GetContext()
-	// get the original column name
-	oldColName := spec.OldColumnName.ColName()
-	oldColNameOrigin := spec.OldColumnName.ColNameOrigin()
-
 	specNewColumn := spec.NewColumn
 	// get the new column name
 	newColName := specNewColumn.Name.ColName()
 	newColNameOrigin := specNewColumn.Name.ColNameOrigin()
 
 	// Check whether original column has existed.
-	oCol := FindColumn(tableDef.Cols, oldColName)
+	oCol := FindColumn(tableDef.Cols, spec.OldColumnName.ColName())
 	if oCol == nil || oCol.Hidden {
 		return false, moerr.NewBadFieldError(
 			ctx,
-			oldColNameOrigin,
+			spec.OldColumnName.ColNameOrigin(),
 			alterPlan.TableDef.Name,
 		)
 	}
+
+	// Lookup can match a case-fold equivalent spelling. Use the resolved
+	// names for metadata changes and the COPY source mapping.
+	oldColName := oCol.Name
+	oldColNameOrigin := oCol.GetOriginCaseName()
 
 	// If you want to rename the original column name to new name,
 	// you need to first check if the new name already exists.
