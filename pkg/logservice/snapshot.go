@@ -335,8 +335,10 @@ func (sm *snapshotManager) prepareDir(path string) error {
 }
 
 // ReconcileInterruptedExport removes exports abandoned by a stopped worker.
-// Hold the admission lock from selection through removal so a new export
-// cannot claim a selected path before we detach it from the export directory.
+// The log service places its export directory under the data directory owned
+// by its NodeHost. Within that owner, store.beginExport must admit each
+// Dragonboat request before it can write here. Keep that admission closed
+// from enumeration through detachment of the abandoned directories.
 func (sm *snapshotManager) ReconcileInterruptedExport(shardID, replicaID uint64) error {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
