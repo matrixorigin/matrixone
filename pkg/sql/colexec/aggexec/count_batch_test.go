@@ -262,3 +262,64 @@ func TestCountBulkFillShortenedVector(t *testing.T) {
 		}
 	}
 }
+
+// TestCountConstantVectorWithStaleNulls checks that COUNT(col) reads a
+// constant vector's nullness from the vector, not from its bitmap. A vector
+// shortened to one row, made constant and lengthened again keeps the NULLs of
+// the rows it dropped in the bitmap, while each of its rows has the one value
+// that is not NULL. A constant built clean and a constant NULL are the
+// controls. The row counts cross the smallest batch that counts four rows at
+// a time and the 64 rows of a bitmap word.
+func TestCountConstantVectorWithStaleNulls(t *testing.T) {
+	typ := types.T_int64.ToType()
+	for _, kind := range []string{"stale", "clean", "null"} {
+		for _, rows := range []int{1, 3, countMinRows, 65, 200} {
+			mp := mpool.MustNewZero()
+			var vec *vector.Vector
+			want := int64(rows)
+			switch kind {
+			case "stale":
+				vec = vector.NewVec(typ, mp)
+				require.NoError(t, vector.AppendFixedList(vec, make([]int64, 200), nil, mp))
+				vec.GetNulls().AddRange(1, 200)
+				vec.SetLength(1)
+				vec.ToConst()
+				vec.SetLength(rows)
+				require.False(t, vec.IsConstNull())
+				require.True(t, vec.HasNull())
+			case "clean":
+				var err error
+				vec, err = vector.NewConstFixed(typ, int64(7), rows, mp)
+				require.NoError(t, err)
+			default:
+				vec = vector.NewConstNull(typ, rows, mp)
+				want = 0
+			}
+			groups := make([]uint64, rows)
+			for i := range groups {
+				groups[i] = 1
+			}
+			got := make([]int64, 0, 2)
+			for _, bulk := range []bool{true, false} {
+				exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
+				require.NoError(t, exec.GroupGrow(1))
+				if bulk {
+					require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+				} else {
+					require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
+				}
+				results, err := exec.Flush()
+				require.NoError(t, err)
+				for _, result := range results {
+					got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
+					result.Free(result.MPool())
+				}
+				exec.Free()
+			}
+			require.Equal(t, []int64{want, want}, got, "BulkFill and BatchFill, %s constant, %d rows", kind, rows)
+			vec.Free(mp)
+			require.Zero(t, mp.CurrNB())
+			mpool.DeleteMPool(mp)
+		}
+	}
+}

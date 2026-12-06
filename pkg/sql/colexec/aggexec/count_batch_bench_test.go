@@ -132,3 +132,43 @@ func BenchmarkCountFill(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkCountBulkFillWindow measures BulkFill of COUNT(col) on a read-only
+// window of 8192 rows, as the sorted ROLLUP path fills it, per input row. The
+// column has no NULLs or one every 17th row.
+func BenchmarkCountBulkFillWindow(b *testing.B) {
+	const rows = 8192
+	for _, mode := range []string{"column", "nullable"} {
+		b.Run(mode, func(b *testing.B) {
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			typ := types.T_int64.ToType()
+			vec := vector.NewVec(typ, mp)
+			defer vec.Free(mp)
+			for row := range rows + 2 {
+				if err := vector.AppendFixed(vec, int64(row), mode == "nullable" && row%17 == 0, mp); err != nil {
+					b.Fatal(err)
+				}
+			}
+			window, err := vec.WindowByLogicalRows(1, rows+1)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer window.Free(nil)
+			exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
+			defer exec.Free()
+			if err := exec.GroupGrow(1); err != nil {
+				b.Fatal(err)
+			}
+			args := []*vector.Vector{window}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				if err := exec.BulkFill(0, args); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/rows, "ns/row")
+		})
+	}
+}

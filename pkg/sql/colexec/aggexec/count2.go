@@ -110,14 +110,17 @@ func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) 
 		return exec.bulkFillDistinctArgs(groupIndex, vectors)
 	}
 	// Every row goes to one group, so the count is the rows that are not NULL.
+	// A constant's rows are all NULL or all not; its bitmap says nothing.
 	// SetLength shortens a vector and leaves the NULLs of the rows it drops in
 	// the bitmap, so only the NULLs of the rows the vector still has count.
+	// A bitmap without NULLs is not read.
 	vec := vectors[0]
 	rows := vec.Length()
 	switch {
 	case vec.IsConstNull():
 		rows = 0
-	case !vec.IsConst():
+	case vec.IsConst():
+	case vec.HasNull():
 		rows -= vec.GetNulls().CountRange(0, uint64(rows))
 	}
 	x, y := exec.getXY(uint64(groupIndex))
@@ -132,11 +135,12 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	}
 
 	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
-	// runs only for a batch that has one.
+	// runs only for a batch that has one. A constant that is not NULL has
+	// none, whatever its bitmap holds.
 	vec := vectors[0]
 	switch {
 	case vec.IsConstNull():
-	case !vec.HasNull():
+	case vec.IsConst() || !vec.HasNull():
 		exec.countRows(groups)
 	default:
 		exec.countNonNullRows(groups, offset, vec.GetNulls().GetBitmap())
