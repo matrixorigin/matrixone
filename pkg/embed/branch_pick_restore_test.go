@@ -20,10 +20,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/stretchr/testify/require"
 )
 
@@ -119,19 +123,47 @@ func TestBoundedPickRestoreDeepLineage(t *testing.T) {
 		exec, query := branchClearSQL(t, db)
 
 		exec("create database pick_deep_chain")
-		exec("create table pick_deep_chain.t0(k int primary key,v int)")
-		exec("insert into pick_deep_chain.t0 values(1,10),(2,20)")
-		// Only the two leaves are restored, but the historical graph
-		// includes their entire ancestry.
-		const forks = 1024
-		for i := 1; i <= forks; i++ {
-			exec(fmt.Sprintf("data branch create table pick_deep_chain.t%d from pick_deep_chain.t%d", i, i-1))
-		}
-		parent := fmt.Sprintf("pick_deep_chain.t%d", forks)
+		exec("create table pick_deep_chain.root(k int primary key,v int)")
+		exec("insert into pick_deep_chain.root values(1,10),(2,20)")
 		exec("create database pick_deep_restore")
-		exec("data branch create table pick_deep_restore.src from " + parent)
-		exec("data branch create table pick_deep_restore.dst from " + parent)
+		exec("data branch create table pick_deep_restore.src from pick_deep_chain.root")
+		exec("data branch create table pick_deep_restore.dst from pick_deep_chain.root")
 		exec("delete from pick_deep_restore.dst where k=2")
+
+		// Seed retired ancestors above the real root so only the two
+		// surviving branches need to be created and restored through SQL.
+		var rootID uint64
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_deep_chain' and relname='root'").Scan(&rootID))
+		const firstRetiredID, retiredCount = uint64(1 << 60), 1024
+		catalogExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		execCatalog := func(ctx context.Context, stmt string) error {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			res, err := catalogExec.Exec(ctx, stmt, executor.Options{}.
+				WithAccountID(catalog.System_Account).WithWaitCommittedLogApplied())
+			res.Close()
+			return err
+		}
+		metadataTable := "mo_catalog." + catalog.MO_BRANCH_METADATA
+		removeAncestry := fmt.Sprintf("delete from %s where table_id=%d or table_id between %d and %d",
+			metadataTable, rootID, firstRetiredID, firstRetiredID+retiredCount-1)
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+			defer cancel()
+			require.NoError(t, execCatalog(ctx, removeAncestry))
+			_, err := db.ExecContext(ctx, "drop database pick_deep_chain")
+			require.NoError(t, err)
+		}()
+		var values []string
+		child, cloneTS := rootID, time.Now().UnixNano()
+		for parent := firstRetiredID; parent < firstRetiredID+retiredCount; parent++ {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,0,'table',%t)", child, cloneTS, parent, child != rootID))
+			child = parent
+			cloneTS--
+		}
+		require.NoError(t, execCatalog(t.Context(), "insert into "+metadataTable+
+			" (table_id,clone_ts,p_table_id,creator,level,table_deleted) values "+strings.Join(values, ",")))
 		exec("create snapshot pick_deep_state for database pick_deep_restore")
 		exec("drop database pick_deep_restore")
 		exec("restore database pick_deep_restore {snapshot=pick_deep_state}")
@@ -155,7 +187,6 @@ func TestBoundedPickRestoreDeepLineage(t *testing.T) {
 		exec("drop snapshot pick_deep_lo")
 		exec("drop snapshot pick_deep_state")
 		exec("drop database pick_deep_restore")
-		exec("drop database pick_deep_chain")
 	})
 }
 
