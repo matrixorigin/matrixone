@@ -31,6 +31,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
@@ -79,6 +80,51 @@ func TestOperatorOwnsConstructedServiceBeforeStart(t *testing.T) {
 	require.NoError(t, op.Close())
 	require.Equal(t, int32(1), svc.closeCount.Load())
 	require.False(t, op.needsCleanup())
+}
+
+func TestOperatorStartRequiresCleanup(t *testing.T) {
+	for _, testingMode := range []bool{false, true} {
+		for _, resource := range []string{"service", "stopper", "file-service", "failed-start"} {
+			t.Run(fmt.Sprintf("testing=%t/%s", testingMode, resource), func(t *testing.T) {
+				op := &operator{cfg: newServiceConfig(), testing: testingMode}
+				// Reaching init after cleanup is observable without starting a service.
+				op.cfg.Clock.Backend = "invalid-backend"
+				svc := &closeTrackingService{}
+				fs := &closeTrackingFileService{}
+				var failedStartStopper *stopper.Stopper
+				t.Cleanup(func() { require.NoError(t, op.Close()) })
+				switch resource {
+				case "service":
+					op.reset.svc = svc
+				case "stopper":
+					op.reset.stopper = stopper.NewStopper("retained-operator")
+				case "file-service":
+					op.reset.fs = fs
+				case "failed-start":
+					require.ErrorContains(t, op.Start(), "invalid-backend")
+					failedStartStopper = op.reset.stopper
+					require.NotNil(t, failedStartStopper)
+				}
+				err := op.Start()
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "%v", err)
+				require.ErrorContains(t, err, "cleanup is incomplete")
+				if resource == "failed-start" {
+					require.Same(t, failedStartStopper, op.reset.stopper)
+				}
+				require.NoError(t, op.Close())
+				if resource == "service" {
+					require.Equal(t, int32(1), svc.closeCount.Load())
+				}
+				if resource == "file-service" {
+					require.Equal(t, int32(1), fs.closeCount.Load())
+				}
+
+				err = op.Start()
+				require.ErrorContains(t, err, "invalid-backend")
+				require.NoError(t, op.Close())
+			})
+		}
+	}
 }
 
 func TestUnixSocketPath(t *testing.T) {
@@ -322,7 +368,7 @@ func TestWithDataPath(t *testing.T) {
 			path := t.TempDir()
 			marker := filepath.Join(path, "caller-owned")
 			require.NoError(t, os.WriteFile(marker, []byte("keep"), 0600))
-			opts := []Option{WithDataPath(path)}
+			opts := []Option{WithDataPath(path), WithTesting()}
 			if failInit {
 				opts = append(opts, WithConfigs([]string{filepath.Join(path, "missing.toml")}))
 			}
@@ -337,7 +383,17 @@ func TestWithDataPath(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, path, c.(*cluster).options.dataPath)
 				require.FileExists(t, filepath.Join(path, "cn-0.toml"))
+				indices := make([]int, len(c.(*cluster).services))
+				for i, op := range c.(*cluster).services {
+					indices[i] = op.Index()
+				}
 				require.NoError(t, c.Close())
+				recreated, err := NewCluster(opts...)
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, recreated.Close()) })
+				for i, op := range recreated.(*cluster).services {
+					require.Equal(t, indices[i], op.Index())
+				}
 			}
 			require.FileExists(t, marker, "cluster must not remove caller-owned data")
 		})
@@ -384,7 +440,32 @@ func TestClusterCanStartNewCNServices(t *testing.T) {
 	validCNCanWork(t, c, 2)
 
 	require.NoError(t, c.StartNewCNService(1))
+	operators := c.(*cluster).services
+	require.Equal(t, len(operators)-1, operators[len(operators)-1].Index())
 	validCNCanWork(t, c, 3)
+}
+
+func TestAddedOperatorIndexRespectsTestingMode(t *testing.T) {
+	for _, testingMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("testing=%t", testingMode), func(t *testing.T) {
+			opts := []Option{WithDataPath(t.TempDir())}
+			if testingMode {
+				opts = append(opts, WithTesting())
+			}
+			value, err := NewCluster(opts...)
+			require.NoError(t, err)
+			c := value.(*cluster)
+			t.Cleanup(func() { require.NoError(t, c.Close()) })
+			from := len(c.files)
+			c.files = append(c.files, c.files[from-1])
+			require.NoError(t, c.createServiceOperators(from))
+			want := 0
+			if testingMode {
+				want = from
+			}
+			require.Equal(t, want, c.services[len(c.services)-1].Index())
+		})
+	}
 }
 
 func TestMultiClusterCanWork(t *testing.T) {
@@ -626,7 +707,7 @@ func TestClusterPortLeasesAreExclusive(t *testing.T) {
 
 	second, err := acquireClusterPortLease()
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, second.lock.Close()) })
+	t.Cleanup(func() { require.NoError(t, second.release()) })
 
 	require.NotEqual(t, first.base, second.base)
 	if first.base < second.base {
@@ -643,9 +724,12 @@ func TestClusterPortLeasesAreExclusive(t *testing.T) {
 	require.NoError(t, firstCluster.releasePortLeaseLocked())
 	contender, locked, err := tryAcquireClusterPortLease(first.base)
 	require.NoError(t, err)
+	if contender != nil {
+		t.Cleanup(func() { require.NoError(t, contender.release()) })
+	}
 	require.True(t, locked)
 	require.Error(t, firstCluster.ensurePortLeaseLocked())
-	require.NoError(t, contender.lock.Close())
+	require.NoError(t, contender.release())
 	require.NoError(t, firstCluster.ensurePortLeaseLocked())
 	nextPort, err := firstCluster.nextBasePort()
 	require.NoError(t, err)
@@ -1007,14 +1091,24 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	first := &closeTrackingService{}
 	secondErr := errors.New("close second")
 	second := &closeTrackingService{closeErr: secondErr}
+	secondFS := &closeTrackingFileService{}
 	firstOp := &operator{state: started}
 	firstOp.reset.svc = first
-	secondOp := &operator{state: started}
+	secondOp := &operator{state: started, testing: true}
 	secondOp.reset.svc = second
+	secondOp.reset.fs = secondFS
 	c := &cluster{
 		state:    started,
 		services: []*operator{firstOp, secondOp},
 	}
+	lease, err := acquireClusterPortLease()
+	require.NoError(t, err)
+	c.portLease = lease
+	base := lease.base
+	t.Cleanup(func() {
+		second.closeErr = nil
+		require.NoError(t, c.Close())
+	})
 	admission, err := clusteradmission.Acquire(context.Background())
 	require.NoError(t, err)
 	c.testAdmission = admission
@@ -1023,14 +1117,40 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	require.ErrorIs(t, err, secondErr)
 	require.Equal(t, int32(1), first.closeCount.Load())
 	require.Equal(t, int32(1), second.closeCount.Load())
+	require.Zero(t, secondFS.closeCount.Load(), "failed service may still use its file service")
 	require.Equal(t, stopped, c.state)
 	require.NotNil(t, c.testAdmission)
+	blocked, locked, err := tryAcquireClusterPortLease(base)
+	require.NoError(t, err)
+	if blocked != nil {
+		t.Cleanup(func() { require.NoError(t, blocked.release()) })
+	}
+	require.False(t, locked, "failed Close must retain the port range")
 
 	second.closeErr = nil
 	require.NoError(t, c.Close())
 	require.Equal(t, int32(1), first.closeCount.Load())
 	require.Equal(t, int32(2), second.closeCount.Load())
+	require.Equal(t, int32(1), secondFS.closeCount.Load())
 	require.Nil(t, c.testAdmission)
+	contender, locked, err := tryAcquireClusterPortLease(base)
+	require.NoError(t, err)
+	if contender != nil {
+		t.Cleanup(func() { require.NoError(t, contender.release()) })
+	}
+	require.True(t, locked, "successful retry must release the port range")
+	require.NoError(t, contender.release())
+}
+
+func TestNonTestingOperatorClosesFSOnServiceError(t *testing.T) {
+	closeErr := errors.New("service close failed")
+	fs := &closeTrackingFileService{}
+	op := &operator{state: started}
+	op.reset.svc = &closeTrackingService{closeErr: closeErr}
+	op.reset.fs = fs
+	require.ErrorIs(t, op.Close(), closeErr)
+	require.Equal(t, int32(1), fs.closeCount.Load())
+	require.Nil(t, op.reset.fs)
 }
 
 func TestRollbackNewServicesKeepsRunningCluster(t *testing.T) {

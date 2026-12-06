@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/rpc"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
@@ -120,7 +121,8 @@ type DB struct {
 
 	TxnServer rpc.TxnServer
 
-	Opts *options.Options
+	Opts       *options.Options
+	ownedTmpFS *fileservice.TmpFileService
 
 	usageMemo *logtail.TNUsageMemo
 	Catalog   *catalog.Catalog
@@ -447,7 +449,9 @@ func (db *DB) Close() error {
 		err = errors.Join(err, db.Wal.Close())
 		db.Runtime.TransferTable.Close()
 		db.usageMemo.Clear()
-		db.Runtime.TmpFS.Close(context.Background())
+		if db.ownedTmpFS != nil {
+			db.ownedTmpFS.Close(context.Background())
+		}
 		db.Runtime.VectorPool.Small.Close()
 		db.Runtime.VectorPool.Transient.Close()
 		err = errors.Join(err, closeDBLock(db.DBLocker, db.Wal))

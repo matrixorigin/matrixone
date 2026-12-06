@@ -16,6 +16,8 @@ package embed
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
@@ -104,9 +106,69 @@ func TestFileServiceFactory(t *testing.T) {
 		Backend: "DISK-TMP",
 	})
 
-	fs, err := c.createFileService(ctx, metadata.ServiceType_CN, "")
+	fs, err := c.createFileService(ctx, metadata.ServiceType_CN, "", false, 0)
 	assert.NoError(t, err)
 	assert.NotNil(t, fs)
+	if fs != nil {
+		t.Cleanup(func() { fs.Close(ctx) })
+	}
+}
+
+func TestTestingFileServiceFactoryIsolatesTmpOwners(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit-parent=%t", explicit), func(t *testing.T) {
+			parent := filepath.Join(root, t.Name())
+			cfg := &ServiceConfig{DataDir: parent}
+			tmpParent := ""
+			if explicit {
+				tmpParent = filepath.Join(parent, "configured")
+			}
+			cfg.FileServices = []fileservice.Config{
+				{Name: defines.LocalFileServiceName, Backend: "MEM"},
+				{Name: defines.SharedFileServiceName, Backend: "MEM"},
+				{Name: defines.ETLFileServiceName, Backend: "DISK-ETL"},
+				{Name: defines.TmpFileServiceName, Backend: "DISK-TMP", DataDir: tmpParent},
+			}
+			first, err := cfg.createFileService(ctx, metadata.ServiceType_CN, "first", true, 0)
+			require.NoError(t, err)
+			firstClosed := false
+			t.Cleanup(func() {
+				if !firstClosed {
+					first.Close(ctx)
+				}
+			})
+			second, err := cfg.createFileService(ctx, metadata.ServiceType_CN, "second", true, 1)
+			require.NoError(t, err)
+			t.Cleanup(func() { second.Close(ctx) })
+			firstTmp, err := fileservice.Get[*fileservice.TmpFileService](first, defines.TmpFileServiceName)
+			require.NoError(t, err)
+			secondTmp, err := fileservice.Get[*fileservice.TmpFileService](second, defines.TmpFileServiceName)
+			require.NoError(t, err)
+			write := func(fs fileservice.FileService, name string) {
+				t.Helper()
+				require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+					FilePath: name, Entries: []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("x")}},
+				}))
+			}
+			write(firstTmp, "first-only")
+			_, err = secondTmp.StatFile(ctx, "first-only")
+			require.Error(t, err)
+			first.Close(ctx)
+			firstClosed = true
+			write(secondTmp, "still-running")
+
+			// The same logical position reuses its root on operator restart.
+			restarted, err := cfg.createFileService(ctx, metadata.ServiceType_CN, "new-uuid", true, 0)
+			require.NoError(t, err)
+			t.Cleanup(func() { restarted.Close(ctx) })
+			restartedTmp, err := fileservice.Get[*fileservice.TmpFileService](restarted, defines.TmpFileServiceName)
+			require.NoError(t, err)
+			_, err = restartedTmp.StatFile(ctx, "first-only")
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestResolveGossipSeedAddresses(t *testing.T) {
