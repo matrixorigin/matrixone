@@ -20,6 +20,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSchemaExtraRestoreSourceLogicalIDWire(t *testing.T) {
+	extra := &SchemaExtra{RestoreSourceLogicalId: 9}
+	wire := MustMarshalTblExtra(extra)
+	require.Equal(t, []byte{0xd8, 0x0c, 9}, wire)
+	decoded := CloneExtra(MustUnmarshalTblExtra(wire))
+	require.Equal(t, uint64(9), decoded.GetRestoreSourceLogicalId())
+	id, version := decoded.TableTruncateOrigin(30, 40, 2)
+	require.Equal(t, uint64(40), id)
+	require.Equal(t, uint32(2), version)
+}
+
 func TestSchemaExtraTruncateOriginWire(t *testing.T) {
 	// Tags 19–22 carry unrelated table properties. Tag 19 is also
 	// DefaultCharset on 4.2; none of these tags establishes a truncate origin.
@@ -30,6 +41,7 @@ func TestSchemaExtraTruncateOriginWire(t *testing.T) {
 	require.Equal(t, uint64(102), id)
 	require.Zero(t, version)
 	require.Equal(t, mainProperties, MustMarshalTblExtra(legacy))
+	require.Zero(t, legacy.GetRestoreSourceLogicalId())
 
 	extra := &SchemaExtra{TruncateOriginTableId: 17, TruncateOriginSchemaVersion: 3, TruncateOriginLogicalId: 9}
 	wire := MustMarshalTblExtra(extra)

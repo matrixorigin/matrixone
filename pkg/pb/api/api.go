@@ -102,6 +102,7 @@ func CloneExtra(info *SchemaExtra) *SchemaExtra {
 		TruncateOriginTableId:       info.TruncateOriginTableId,
 		TruncateOriginSchemaVersion: info.TruncateOriginSchemaVersion,
 		TruncateOriginLogicalId:     info.TruncateOriginLogicalId,
+		RestoreSourceLogicalId:      info.RestoreSourceLogicalId,
 	}
 }
 

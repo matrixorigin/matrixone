@@ -13,6 +13,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"slices"
 	"testing"
@@ -233,18 +234,172 @@ func TestTableQueryPublicationRestoreCatalogPropagatesStorageFailures(t *testing
 	txn.EXPECT().CloneSnapshotOp(ts).Return(historicalTxn).Times(2)
 	pub := &pubsub.PubInfo{PubAccountId: 4, DbName: "src", DbId: 51}
 	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historicalTxn).Return(nil, io.ErrUnexpectedEOF)
-	historical, err := readTableQueryPublicationAtRestoreTime(t.Context(), back, pub, ts.PhysicalTime)
+	definition := tableQueryPublicationRestoreFixture()
+	previous := definition.Sources[1]
+	previous.LogicalID++
+	previous.PhysicalID--
+	proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, ts.PhysicalTime)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	require.Nil(t, historical)
+	require.False(t, proven)
 
 	database := mock_frontend.NewMockDatabase(ctrl)
 	relation := mock_frontend.NewMockRelation(ctrl)
 	storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historicalTxn).Return(database, nil)
 	database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(relation, nil)
 	relation.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: []*plan.ColDef{{Name: "comment"}}})
-	historical, err = readTableQueryPublicationAtRestoreTime(t.Context(), back, pub, ts.PhysicalTime)
+	proven, err = proveTableQueryPublicationRestoreHistory(t.Context(), back, pub, definition, 1, previous, tableQueryPublicationSourceIdentity{}, ts.PhysicalTime)
 	require.NoError(t, err)
-	require.Nil(t, historical)
+	require.False(t, proven)
+}
+
+type tableQueryPublicationHistoryTestExec struct {
+	*queryPublicationMetadataTestExec
+	native *backExec
+}
+
+func (e *tableQueryPublicationHistoryTestExec) UnwrapBackgroundExec() BackgroundExec {
+	return e.native
+}
+
+func TestTableQueryPublicationRestoreProofDistinguishesLegacyCatalog(t *testing.T) {
+	const index = 1
+	current := tableQueryPublicationRestoreFixture()
+	source := current.Sources[index]
+	older := source
+	older.PhysicalID--
+	unrelated := older
+	unrelated.LogicalID++
+	replacedColumn := source
+	replacedColumn.Columns = slices.Clone(source.Columns)
+	replacedColumn.Columns[0].Sequence++
+
+	// The later verified restore assigned a fresh logical ID. COMMENT can
+	// invalidate its physical schema proof while retaining the old logical ID.
+	afterRestore := tableQueryPublicationRestoreFixture()
+	afterRestore.Sources[index].PhysicalID = 33
+	afterRestore.Sources[index].LogicalID = 33
+	restoredIdentity := tableQueryPublicationSourceIdentity{
+		version:                tableQueryPublicationVersion{PhysicalID: 33},
+		origin:                 tableQueryPublicationVersion{PhysicalID: source.PhysicalID},
+		restoreSourceLogicalID: source.LogicalID,
+	}
+	afterComment := restoredIdentity
+	afterComment.version.SchemaVersion = 1
+	afterComment.origin = afterComment.version
+
+	// A same-name replacement with its own verified restore has an
+	// unrelated logical ID even if the recorded schema root is another table.
+	afterUnrelatedRestore := tableQueryPublicationRestoreFixture()
+	afterUnrelatedRestore.Sources[index].PhysicalID = 44
+	afterUnrelatedRestore.Sources[index].LogicalID = 44
+	unrelatedIdentity := tableQueryPublicationSourceIdentity{
+		version:                tableQueryPublicationVersion{PhysicalID: 44},
+		origin:                 tableQueryPublicationVersion{PhysicalID: 33},
+		restoreSourceLogicalID: unrelated.LogicalID,
+	}
+
+	earlier := tableQueryPublicationRestoreFixture()
+	earlier.Sources[index] = older
+	provenDefinition, err := json.Marshal(earlier)
+	require.NoError(t, err)
+	earlier.ID = "26e15e7e-5ec3-4353-aa87-6e5ea52cef40"
+	retiredDefinition, err := json.Marshal(earlier)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name          string
+		previous      pubsub.QueryPublicationSource
+		current       *pubsub.QueryPublicationDefinition
+		identity      tableQueryPublicationSourceIdentity
+		sameTable     bool
+		queryCatalog  bool
+		partial       bool
+		rows          [][]any
+		queryErr      error
+		wantProof     bool
+		wantLegacyErr bool
+	}{
+		{name: "legacy different physical table with the same logical ID", previous: older, wantLegacyErr: true},
+		{name: "legacy unrelated table with the same name", previous: unrelated},
+		{name: "legacy after a verified restore of a later snapshot", previous: older, current: afterRestore, identity: restoredIdentity, wantLegacyErr: true},
+		{name: "legacy after a verified restore and comment change", previous: older, current: afterRestore, identity: afterComment, wantLegacyErr: true},
+		{name: "legacy after a verified restore of an unrelated replacement", previous: older, current: afterUnrelatedRestore, identity: unrelatedIdentity},
+		{name: "unchanged physical and column identities", previous: source, sameTable: true, wantProof: true},
+		{name: "same physical table with a replacement column", previous: replacedColumn, sameTable: true},
+		{name: "modern catalog without historical publication", previous: older, queryCatalog: true},
+		{name: "modern unproved restore after a verified restore", previous: older, current: afterRestore, identity: restoredIdentity, queryCatalog: true},
+		{name: "modern missing definition", previous: older, queryCatalog: true, rows: [][]any{{nil}}},
+		{name: "modern malformed definition", previous: older, queryCatalog: true, rows: [][]any{{"{"}}},
+		{name: "modern same publication UUID and source", previous: older, queryCatalog: true, rows: [][]any{{string(provenDefinition)}}, wantProof: true},
+		{name: "modern replaced publication with same name", previous: older, queryCatalog: true, rows: [][]any{{string(retiredDefinition)}}},
+		{name: "modern query failure", previous: older, queryCatalog: true, queryErr: io.ErrUnexpectedEOF},
+		{name: "incomplete catalog", previous: older, partial: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			ts := timestamp.Timestamp{PhysicalTime: 10}
+			if !tt.sameTable {
+				historicalTxn := mock_frontend.NewMockTxnOperator(ctrl)
+				database := mock_frontend.NewMockDatabase(ctrl)
+				relation := mock_frontend.NewMockRelation(ctrl)
+				txn.EXPECT().SnapshotTS().Return(timestamp.Timestamp{PhysicalTime: 15})
+				txn.EXPECT().CloneSnapshotOp(ts).Return(historicalTxn)
+				storage.EXPECT().Database(gomock.Any(), catalog.MO_CATALOG, historicalTxn).Return(database, nil)
+				database.EXPECT().Relation(gomock.Any(), catalog.MO_PUBS, nil).Return(relation, nil)
+				columns := []*plan.ColDef{{Name: "comment"}}
+				if tt.queryCatalog || tt.partial {
+					columns = append(columns, &plan.ColDef{Name: "scope_kind"})
+				}
+				if tt.queryCatalog {
+					columns = append(columns, &plan.ColDef{Name: "query_definition"})
+				}
+				relation.EXPECT().GetTableDef(gomock.Any()).Return(&plan.TableDef{Cols: columns})
+			}
+			back := &backExec{backSes: &backSession{feSessionImpl: feSessionImpl{
+				txnHandler: &TxnHandler{storage: storage, txnOp: txn},
+			}}}
+			pub := &pubsub.PubInfo{PubAccountId: 4, PubName: "orders_pub", DbName: "src", DbId: 51}
+			calls := 0
+			exec := &queryPublicationMetadataTestExec{t: t, read: func(ctx context.Context, sql string) (ExecResult, error) {
+				calls++
+				require.True(t, tt.queryCatalog)
+				require.Contains(t, sql, "from mo_catalog.mo_pubs {MO_TS = 10}")
+				require.Contains(t, sql, "account_id = 4 and database_id = 51")
+				require.Contains(t, sql, "pub_name = 'orders_pub'")
+				account, err := defines.GetAccountId(ctx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(catalog.System_Account), account)
+				return &MysqlResultSet{Columns: make([]Column, 1), Data: tt.rows}, tt.queryErr
+			}}
+			exec.init()
+			bh := &tableQueryPublicationHistoryTestExec{queryPublicationMetadataTestExec: exec, native: back}
+			definition := tt.current
+			if definition == nil {
+				definition = current
+			}
+			proven, err := proveTableQueryPublicationRestoreHistory(t.Context(), bh, pub, definition, index, tt.previous, tt.identity, ts.PhysicalTime)
+			require.Equal(t, tt.wantProof, proven)
+			switch {
+			case tt.wantLegacyErr:
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "%v", err)
+				require.ErrorContains(t, err, `"src"."orders" for query publication "orders_pub"`)
+				require.ErrorContains(t, err, "Choose a restore point with verifiable source identity or explicitly drop the publication")
+			case tt.queryErr != nil:
+				require.ErrorIs(t, err, tt.queryErr)
+			case tt.partial:
+				require.ErrorContains(t, err, "query publication catalog is incomplete")
+			default:
+				require.NoError(t, err)
+			}
+			if tt.queryCatalog {
+				require.Equal(t, 1, calls)
+			} else {
+				require.Zero(t, calls)
+			}
+		})
+	}
 }
 
 func TestTableQueryPublicationRestoreRecordsCloneOrPropagatesFailure(t *testing.T) {
@@ -297,7 +452,7 @@ func TestTableQueryPublicationRestoreConsumesOnlyConfirmedDrop(t *testing.T) {
 	definition := tableQueryPublicationRestoreFixture()
 	proof := defines.QueryPublicationRestoreClone{
 		Account: 4, Database: "db", Table: "orders", SourceTableID: 10,
-		Snapshot: 11, OriginTableID: 10,
+		Snapshot: 11, OriginTableID: 10, RestoreSourceLogicalID: 5,
 	}
 	state.table = &tableQueryPublicationRestore{
 		target:     queryPublicationRestoreTarget{source: 4, target: 4, db: "db", table: "orders"},
@@ -348,6 +503,13 @@ func TestTableQueryPublicationRestoreConsumesOnlyConfirmedDrop(t *testing.T) {
 	require.False(t, ok)
 	_, ok = defines.QueryPublicationRestoreCloneProof(defines.AttachAccountId(cloneCtx, 5), "db", "orders")
 	require.False(t, ok)
+	// Catalog UUID history can authorize reconstruction even when the
+	// physical schema origin differs. The logical guard must still travel.
+	state.table.cloneProof.OriginTableID = 0
+	cloneCtx = tableQueryPublicationRestoreCloneContext(ctx, "db", "orders")
+	gotProof, ok = defines.QueryPublicationRestoreCloneProof(cloneCtx, "db", "orders")
+	require.True(t, ok)
+	require.Equal(t, state.table.cloneProof, gotProof)
 	require.NoError(t, dropQueryPublicationRestoreTable(ctx, bh, "db", "orders", sql))
 	require.Equal(t, 3, calls)
 }

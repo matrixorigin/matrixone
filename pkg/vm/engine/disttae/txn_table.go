@@ -2352,7 +2352,10 @@ func (tbl *txnTable) GetTableIdentity() defines.TableIdentity {
 	if logicalID == 0 {
 		logicalID = tbl.tableId
 	}
-	return defines.TableIdentity{LogicalID: logicalID, OwnerRoleID: tbl.owner}
+	return defines.TableIdentity{
+		LogicalID: logicalID, OwnerRoleID: tbl.owner,
+		RestoreSourceLogicalID: tbl.extraInfo.GetRestoreSourceLogicalId(),
+	}
 }
 
 // GetTableName implements the engine.Relation interface.

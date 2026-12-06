@@ -20,20 +20,108 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/table_clone"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	mysqlparser "github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
+
+func TestTableRestoreSourceLogicalID(t *testing.T) {
+	const account = 3
+	ts := timestamp.Timestamp{PhysicalTime: 10, LogicalTime: 5}
+	for _, tt := range []struct {
+		name          string
+		level         tree.CloneLevelType
+		adjust        func(*table_clone.TableCloneCtx)
+		identity      defines.TableIdentity
+		destinationDB string
+		lookup        bool
+		wrongPhysical bool
+		wantID        uint64
+	}{
+		{name: "first table restore", level: tree.RestoreCloneLevelTable, lookup: true, identity: defines.TableIdentity{LogicalID: 40000}, wantID: 40000},
+		{name: "preserve the historical table's retained ID", level: tree.RestoreCloneLevelTable, lookup: true,
+			identity: defines.TableIdentity{LogicalID: 40003, RestoreSourceLogicalID: 40002}, wantID: 40002},
+		{name: "revalidate the physical table selected in the plan", level: tree.RestoreCloneLevelTable, lookup: true, wrongPhysical: true},
+		{name: "new destination database incarnation", level: tree.RestoreCloneLevelTable, destinationDB: "51"},
+		{name: "ordinary table clone", level: tree.NormalCloneLevelTable},
+		{name: "database restore", level: tree.RestoreCloneLevelDatabase},
+		{name: "account restore", level: tree.RestoreCloneLevelAccount},
+		{name: "cluster restore", level: tree.RestoreCloneLevelCluster},
+		{name: "different account", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.ScanSnapshot.Tenant.TenantID++
+		}},
+		{name: "different database", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.DstDatabaseName = "other_db"
+		}},
+		{name: "different table name", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.DstTblName = "other_table"
+		}},
+		{name: "no historical snapshot", level: tree.RestoreCloneLevelTable, adjust: func(clone *table_clone.TableCloneCtx) {
+			clone.ScanSnapshot = nil
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ctx := context.WithValue(defines.AttachAccountId(t.Context(), account), tree.CloneLevelCtxKey{}, tt.level)
+			txn := mock_frontend.NewMockTxnOperator(ctrl)
+			storage := mock_frontend.NewMockEngine(ctrl)
+			target := mock_frontend.NewMockDatabase(ctrl)
+			c := &Compile{e: storage, proc: &process.Process{Ctx: ctx, Base: &process.BaseProcess{TxnOperator: txn}}}
+			clone := &table_clone.TableCloneCtx{
+				SrcTblDef:       &plan.TableDef{Name: "t", DbName: "db", TblId: 40001, DbId: 50, TableType: catalog.SystemOrdinaryRel},
+				ScanSnapshot:    &plan.Snapshot{TS: &ts, Tenant: &plan.SnapshotTenant{TenantID: account}},
+				DstTblName:      "t",
+				DstDatabaseName: "db",
+			}
+			if tt.adjust != nil {
+				tt.adjust(clone)
+			}
+			if tt.destinationDB != "" {
+				target.EXPECT().GetDatabaseId(ctx).Return(tt.destinationDB)
+			}
+			if tt.lookup {
+				historicalTxn := mock_frontend.NewMockTxnOperator(ctrl)
+				database := mock_frontend.NewMockDatabase(ctrl)
+				relation := mock_frontend.NewMockRelation(ctrl)
+				target.EXPECT().GetDatabaseId(ctx).Return("50")
+				txn.EXPECT().CloneSnapshotOp(ts).Return(historicalTxn)
+				storage.EXPECT().Database(ctx, "db", historicalTxn).Return(database, nil)
+				database.EXPECT().Relation(ctx, "t", nil).Return(relation, nil)
+				database.EXPECT().GetDatabaseId(ctx).Return("50")
+				physical := clone.SrcTblDef.TblId
+				if tt.wrongPhysical {
+					physical++
+				} else {
+					relation.EXPECT().GetTableIdentity().Return(tt.identity)
+				}
+				relation.EXPECT().GetTableID(ctx).Return(physical)
+			}
+			got, err := c.tableRestoreSourceLogicalID(clone, target)
+			if tt.wrongPhysical {
+				require.ErrorContains(t, err, "historical source table")
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tt.wantID, got)
+		})
+	}
+}
 
 type tableCloneRecordingExecutor struct {
 	result executor.Result

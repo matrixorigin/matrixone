@@ -104,13 +104,14 @@ type queryPublicationRestoreCloneKey struct{}
 // QueryPublicationRestoreClone binds a table origin to one verified internal
 // historical clone after the current source was dropped.
 type QueryPublicationRestoreClone struct {
-	Account         uint32
-	Database, Table string
-	SourceTableID   uint64
-	SourceVersion   uint32
-	Snapshot        int64
-	OriginTableID   uint64
-	OriginVersion   uint32
+	Account                uint32
+	Database, Table        string
+	SourceTableID          uint64
+	SourceVersion          uint32
+	Snapshot               int64
+	OriginTableID          uint64
+	OriginVersion          uint32
+	RestoreSourceLogicalID uint64
 }
 
 func WithQueryPublicationRestoreClone(ctx context.Context, proof QueryPublicationRestoreClone) context.Context {

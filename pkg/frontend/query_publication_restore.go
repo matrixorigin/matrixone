@@ -295,8 +295,9 @@ type tableQueryPublicationVersion struct {
 }
 
 type tableQueryPublicationSourceIdentity struct {
-	version tableQueryPublicationVersion
-	origin  tableQueryPublicationVersion
+	version                tableQueryPublicationVersion
+	origin                 tableQueryPublicationVersion
+	restoreSourceLogicalID uint64
 }
 
 type tableQueryPublicationSourceResolver func(*plan.SubscriptionMeta, string, *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error)
@@ -405,29 +406,33 @@ func prepareTableQueryPublicationRestore(
 		}
 		currentSource, previousSource := definition.Sources[index], previous.Sources[index]
 		sameOrigin := tableQueryPublicationOriginMatches(currentSource, previousSource, currentIdentity, historicalIdentity)
-		var earlier *pubsub.QueryPublicationDefinition
-		if !sameOrigin && (currentSource.LogicalID != previousSource.LogicalID || currentSource.PhysicalID != previousSource.PhysicalID) {
-			earlier, err = readTableQueryPublicationAtRestoreTime(owner, bh, pub, ts)
+		if !sameOrigin {
+			proven, err := proveTableQueryPublicationRestoreHistory(owner, bh, pub, definition, index, previousSource, currentIdentity, ts)
 			if err != nil {
 				return ctx, err
 			}
+			if !proven {
+				continue
+			}
 		}
-		if !sameOrigin && !tableQueryPublicationHistoryMatches(definition, index, previousSource, earlier) {
-			continue
+		version := currentIdentity.version.SchemaVersion
+		pending.sourceVersion = &version
+		restoreSourceLogicalID := currentIdentity.restoreSourceLogicalID
+		if restoreSourceLogicalID == 0 {
+			restoreSourceLogicalID = historicalIdentity.restoreSourceLogicalID
+		}
+		if restoreSourceLogicalID == 0 {
+			restoreSourceLogicalID = currentSource.LogicalID
+		}
+		pending.cloneProof = defines.QueryPublicationRestoreClone{
+			Account: account, Database: dbName, Table: tableName, Snapshot: ts,
+			SourceTableID:          historicalIdentity.version.PhysicalID,
+			SourceVersion:          historicalIdentity.version.SchemaVersion,
+			RestoreSourceLogicalID: restoreSourceLogicalID,
 		}
 		if sameOrigin || currentSource.PhysicalID == previousSource.PhysicalID {
-			version := currentIdentity.version.SchemaVersion
-			pending.sourceVersion = &version
-			pending.cloneProof = defines.QueryPublicationRestoreClone{
-				Account:       account,
-				Database:      dbName,
-				Table:         tableName,
-				SourceTableID: historicalIdentity.version.PhysicalID,
-				SourceVersion: historicalIdentity.version.SchemaVersion,
-				Snapshot:      ts,
-				OriginTableID: historicalIdentity.origin.PhysicalID,
-				OriginVersion: historicalIdentity.origin.SchemaVersion,
-			}
+			pending.cloneProof.OriginTableID = historicalIdentity.origin.PhysicalID
+			pending.cloneProof.OriginVersion = historicalIdentity.origin.SchemaVersion
 		}
 		pending.publications = append(pending.publications, tableQueryPublicationRestoreCandidate{pub, definition, index})
 	}
@@ -469,7 +474,7 @@ func tableQueryPublicationRestoreCloneContext(ctx context.Context, database, tab
 		return ctx
 	}
 	proof := state.table.cloneProof
-	if proof.OriginTableID == 0 || proof.Database != database || proof.Table != table {
+	if proof.SourceTableID == 0 || proof.Database != database || proof.Table != table {
 		return ctx
 	}
 	return defines.WithQueryPublicationRestoreClone(ctx, proof)
@@ -544,10 +549,6 @@ func readCurrentTableQueryPublications(ctx context.Context, bh BackgroundExec, a
 func readTableQueryPublicationAtRestoreTime(
 	ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, ts int64,
 ) (*pubsub.QueryPublicationDefinition, error) {
-	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, ts)
-	if err != nil || !hasCatalog {
-		return nil, err
-	}
 	sql := fmt.Sprintf("select query_definition from mo_catalog.mo_pubs {MO_TS = %d} where account_id = %d and database_id = %d and scope_kind = %d and pub_name = %s",
 		ts, pub.PubAccountId, pub.DbId, pubsub.PublicationScopeQuery, sqlquote.String(pub.PubName))
 	system := defines.AttachAccountId(ctx, catalog.System_Account)
@@ -575,6 +576,38 @@ func readTableQueryPublicationAtRestoreTime(
 		return nil, nil
 	}
 	return historical, nil
+}
+
+// The caller has checked the current binding and both column contracts.
+func proveTableQueryPublicationRestoreHistory(
+	ctx context.Context, bh BackgroundExec, pub *pubsub.PubInfo, current *pubsub.QueryPublicationDefinition,
+	index int, previous pubsub.QueryPublicationSource, identity tableQueryPublicationSourceIdentity, ts int64,
+) (bool, error) {
+	source := current.Sources[index]
+	if source.LogicalID == previous.LogicalID && source.PhysicalID == previous.PhysicalID {
+		return tableQueryPublicationHistoryMatches(current, index, previous, nil), nil
+	}
+	hasCatalog, err := hasTableQueryPublicationCatalog(ctx, bh, ts)
+	if err != nil {
+		return false, err
+	}
+	if hasCatalog {
+		earlier, err := readTableQueryPublicationAtRestoreTime(ctx, bh, pub, ts)
+		if err != nil {
+			return false, err
+		}
+		return tableQueryPublicationHistoryMatches(current, index, previous, earlier), nil
+	}
+	// An old TRUNCATE kept the logical ID without recording its physical
+	// origin. A verified restore can later change that logical ID, so also
+	// check the initial logical ID retained by the current table.
+	if previous.LogicalID != 0 && (previous.LogicalID == source.LogicalID ||
+		identity.version.PhysicalID == source.PhysicalID && previous.LogicalID == identity.restoreSourceLogicalID) {
+		return false, moerr.NewInvalidInputf(ctx,
+			"cannot verify the source identity of %q.%q for query publication %q at this restore point. Choose a restore point with verifiable source identity or explicitly drop the publication before restoring",
+			pub.DbName, source.Name, pub.PubName)
+	}
+	return false, nil
 }
 
 func tableQueryPublicationHistoryMatches(
@@ -641,7 +674,7 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 		proof := pending.cloneProof
 		var restoredIdentity tableQueryPublicationSourceIdentity
 		resolver := func(meta *plan.SubscriptionMeta, name string, snapshot *plan.Snapshot) (*plan.ObjectRef, *plan.TableDef, error) {
-			if proof.OriginTableID != 0 && name == pending.target.table {
+			if name == pending.target.table {
 				return tcc.resolveQueryPublicationSource(meta, name, snapshot, &restoredIdentity)
 			}
 			return tcc.ResolveQueryPublicationSource(meta, name, snapshot)
@@ -651,7 +684,7 @@ func rebindTableQueryPublicationsAfterRestore(ctx context.Context, bh Background
 			return err
 		}
 		definition := remapRestoredTableQueryPublication(candidate.definition, bound, candidate.sourceIndex, recreated)
-		if definition == nil || (proof.OriginTableID != 0 &&
+		if definition == nil || restoredIdentity.restoreSourceLogicalID != proof.RestoreSourceLogicalID || (proof.OriginTableID != 0 &&
 			(restoredIdentity.origin.PhysicalID != proof.OriginTableID || restoredIdentity.origin.SchemaVersion != proof.OriginVersion)) {
 			return defines.NewQueryPublicationRestoreGenerationError(ctx)
 		}

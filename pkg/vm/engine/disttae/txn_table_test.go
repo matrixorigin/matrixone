@@ -117,6 +117,15 @@ func TestTableIdentityForLegacyCatalogRow(t *testing.T) {
 	id := tbl.GetTableIdentity()
 	require.Equal(t, uint64(42), id.LogicalID)
 	require.Equal(t, uint32(7), id.OwnerRoleID)
+	require.Zero(t, id.RestoreSourceLogicalID)
+
+	// ALTER COPY and TRUNCATE inherit this identity into the new physical
+	// table. The retained original ID differs from the allocated logical ID.
+	tbl.logicalId = 35
+	tbl.extraInfo = &api.SchemaExtra{RestoreSourceLogicalId: 18}
+	id = tbl.GetTableIdentity()
+	require.Equal(t, uint64(35), id.LogicalID)
+	require.Equal(t, uint64(18), id.RestoreSourceLogicalID)
 }
 
 func TestRenameAsReplacementRejectsUnrelatedSource(t *testing.T) {
