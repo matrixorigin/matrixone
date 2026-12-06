@@ -20,7 +20,6 @@ import (
 	"runtime/trace"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -746,21 +745,6 @@ func resolveSnapshot(
 
 var resolveSnapshotForClone = resolveSnapshot
 
-// A generated SI read fence must retain both HLC components. Numeric hints
-// remain valid for physical-only RC fences; MO_TS already accepts the full HLC
-// debug string when a logical component is present.
-func newMoTimestampHint(snapshotTS timestamp.Timestamp) *tree.AtTimeStamp {
-	if snapshotTS.LogicalTime != 0 {
-		value := snapshotTS.DebugString()
-		return &tree.AtTimeStamp{Type: tree.ATMOTIMESTAMP, Expr: tree.NewNumVal(value, value, false, tree.P_char)}
-	}
-	origin := strconv.FormatInt(snapshotTS.PhysicalTime, 10)
-	return &tree.AtTimeStamp{
-		Type: tree.ATMOTIMESTAMP,
-		Expr: tree.NewNumVal[int64](snapshotTS.PhysicalTime, origin, false, tree.P_int64),
-	}
-}
-
 func cloneTableRestoreSQL(stmt *tree.CloneTable, snapshotTS timestamp.Timestamp) string {
 	restoreStmt := *stmt
 	restoreStmt.ToAccountOpt = nil
@@ -809,7 +793,7 @@ func readCloneSourceSnapshot(ctx context.Context, ses *Session, bh BackgroundExe
 }
 
 func cloneTargetTableExists(ctx context.Context, bh BackgroundExec, dbName, tableName string, accountID uint32) (bool, error) {
-	sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, accountID, 0)
+	sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, accountID, timestamp.Timestamp{})
 	if err != nil {
 		return false, err
 	}
@@ -1150,9 +1134,9 @@ func handleCloneTable(
 	}
 
 	if stmt.CopyGrants && !dstTableExistedBeforeRestore {
-		copyGrantsSnapshotTS := restoreSnapshotTS.PhysicalTime
+		copyGrantsSnapshotTS := restoreSnapshotTS
 		if snapshot != nil && snapshot.TS != nil {
-			copyGrantsSnapshotTS = snapshot.TS.PhysicalTime
+			copyGrantsSnapshotTS = *snapshot.TS
 		}
 		if err = copyTablePrivileges(ctx, ses, bh,
 			stmt.SrcTable.SchemaName.String(), stmt.SrcTable.ObjectName.String(),
@@ -1506,9 +1490,9 @@ func handleCloneDatabaseWithSource(
 		}
 	}
 
-	sequenceSnapshotTS := restoreSnapshotTS.PhysicalTime
+	sequenceSnapshotTS := restoreSnapshotTS
 	if source.snapshot != nil && source.snapshot.TS != nil {
-		sequenceSnapshotTS = source.snapshot.TS.PhysicalTime
+		sequenceSnapshotTS = *source.snapshot.TS
 	}
 
 	cloneSequence := func(srcTbl *tableInfo) error {
