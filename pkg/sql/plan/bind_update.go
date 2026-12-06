@@ -1168,10 +1168,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			if col.GeneratedCol == nil {
 				continue
 			}
-			genExpr, err := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				stmt.Ignore,
-			)
+			genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, stmt.Ignore)
 			if err != nil {
 				return 0, err
 			}
@@ -2128,10 +2125,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 				if col.GeneratedCol == nil {
 					continue
 				}
-				genExpr, err := builder.applyGeneratedColumnAssignmentCast(
-					DeepCopyExpr(col.GeneratedCol.Expr),
-					stmt.Ignore,
-				)
+				genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, stmt.Ignore)
 				if err != nil {
 					return 0, err
 				}
@@ -4095,10 +4089,7 @@ func (builder *QueryBuilder) recomputeMergedPhysicalTargetGeneratedColumns(
 				ownerAlias,
 			)
 		}
-		genExpr, err := builder.applyGeneratedColumnAssignmentCast(
-			DeepCopyExpr(col.GeneratedCol.Expr),
-			true,
-		)
+		genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, true)
 		if err != nil {
 			return err
 		}

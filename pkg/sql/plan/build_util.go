@@ -2979,6 +2979,36 @@ func remapGeneratedColExprPositions(expr *plan.Expr, positions map[int32]int32) 
 	}
 }
 
+func (builder *QueryBuilder) buildGeneratedColumnAssignmentExpr(column *plan.GeneratedCol, isIgnore bool) (*plan.Expr, error) {
+	expr := DeepCopyExpr(column.Expr)
+	fn := expr.GetF()
+	if expr != nil && expr.Typ.Id == int32(types.T_int64) && isCastOverload(expr, 0) &&
+		!fn.GetSyntaxExplicitCast() && len(fn.Args) == 2 && fn.Args[0] != nil && fn.Args[1].GetT() != nil {
+		source := fn.Args[0]
+		if (source.Typ.Id == int32(types.T_datetime) || source.Typ.Id == int32(types.T_time)) &&
+			isGeneratedTemporalBigIntAssignment(builder.GetContext(), column.OriginString) {
+			return builder.forceAssignmentCastExpr(source, expr.Typ, isIgnore)
+		}
+	}
+	return builder.applyGeneratedColumnAssignmentCast(expr, isIgnore)
+}
+
+// Older catalogs could also encode a user-written CAST with overload 0.
+// Recover the assignment wrapper only when the stored SQL disambiguates it.
+func isGeneratedTemporalBigIntAssignment(ctx context.Context, origin string) bool {
+	stmt, ast, _, err := parseTableDumpExpression(ctx, origin, "")
+	if err != nil {
+		return false
+	}
+	defer stmt.Free()
+	explicit, ok := unwrapParenExpr(ast).(*tree.CastExpr)
+	if !ok {
+		return true
+	}
+	typ, err := getTypeFromAst(ctx, explicit.Type)
+	return err == nil && typ.Id != int32(types.T_int64)
+}
+
 // applyGeneratedColumnAssignmentCast upgrades persisted legacy cast_strict
 // wrappers to cast_assign and uses cast_ignore for INSERT/UPDATE IGNORE. This
 // keeps generated-column assignment semantics compatible across catalog

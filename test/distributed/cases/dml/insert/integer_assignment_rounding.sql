@@ -42,4 +42,18 @@ SELECT COUNT(*) FROM tiny_unsigned_dst;
 CREATE TABLE no_key_dst(v BIGINT);
 INSERT INTO no_key_dst VALUES ((2.5)),((-2.5)) ON DUPLICATE KEY UPDATE v=VALUES(v);
 SELECT v FROM no_key_dst ORDER BY v;
+-- Temporal values round in the calendar/clock domain before packing (issue #33593).
+CREATE TABLE temporal_dst(id INT PRIMARY KEY, a BIGINT);
+INSERT INTO temporal_dst VALUES (1,CAST('2024-01-02 03:04:05.400' AS DATETIME(3))),(2,CAST('2024-01-02 03:04:05.500' AS DATETIME(3))),(3,CAST('12:34:56.500' AS TIME(3))),(4,CAST('2024-01-02 03:04:05.000' AS DATETIME(3)));
+SELECT id,a FROM temporal_dst ORDER BY id;
+CREATE TABLE temporal_generated(id INT PRIMARY KEY, x DATETIME(3), g BIGINT GENERATED ALWAYS AS(x) STORED);
+INSERT INTO temporal_generated(id,x) VALUES (1,'2024-01-02 03:04:05.400'),(2,'2024-01-02 03:04:05.500');
+SELECT id,x,g FROM temporal_generated ORDER BY id;
+SELECT CAST(CAST('2024-01-02 03:04:05.500' AS DATETIME(3)) AS SIGNED) AS dt,CAST(CAST('12:34:56.500' AS TIME(3)) AS SIGNED) AS tm;
+INSERT INTO temporal_dst SELECT id+4,x FROM temporal_generated;
+UPDATE temporal_dst SET a=CAST('-12:34:59.500' AS TIME(3)) WHERE id=5;
+UPDATE temporal_generated SET x='2024-01-02 03:04:59.500' WHERE id=1;
+INSERT IGNORE INTO temporal_dst VALUES (7,CAST('12:34:59.500' AS TIME(3))),(8,CAST(NULL AS TIME(3)));
+SELECT id,a FROM temporal_dst WHERE id>=5 ORDER BY id;
+SELECT id,g FROM temporal_generated ORDER BY id;
 DROP DATABASE integer_assignment_rounding;
