@@ -186,6 +186,15 @@ type tableInfo struct {
 	pk        string
 }
 
+var (
+	branchOriginCatalogKey   = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
+	branchMetadataCatalogKey = types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_METADATA}.ErrString(nil)
+)
+
+func (table *tableInfo) isBranchHistoryCatalog() bool {
+	return table.pk == branchOriginCatalogKey || table.pk == branchMetadataCatalogKey
+}
+
 // SnapshotInfo represents snapshot information at different levels
 // Shared structure for both PITR and Snapshot functionality
 type SnapshotInfo struct {
@@ -2096,10 +2105,6 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	tablePitrs[catalog2.MO_TABLES_ID] = &sysPitr
 	tablePitrs[catalog2.MO_COLUMNS_ID] = &sysPitr
 
-	// Historical branch creation can read origins from any account or table
-	// snapshot. Retain the sidecar catalog at the same frontier as mo_tables.
-	originKey := types.Tuple{uint32(catalog2.System_Account), catalog2.MO_CATALOG, catalog2.MO_BRANCH_ORIGIN}.ErrString(nil)
-
 	// First, collect all table snapshots that should be applied to all tables in the same database
 	dbTableSnapshots := make(map[uint64][]types.TS) // dbID -> []types.TS
 	for tableID, tableTSList := range snapshots.tables {
@@ -2120,7 +2125,9 @@ func (sm *SnapshotMeta) AccountToTableSnapshots(
 	}
 
 	for tid, info := range sm.tableIDIndex {
-		if info.pk == originKey {
+		// Restores and historical branch creation read these system-owned
+		// catalogs at tenant snapshot timestamps, just like mo_tables.
+		if info.isBranchHistoryCatalog() {
 			tableSnapshots[tid] = flattenSnapshots
 			tablePitrs[tid] = &sysPitr
 			continue
@@ -2223,8 +2230,14 @@ func (sm *SnapshotMeta) MergeTableInfo(
 		dbTableSnapshots[dbID] = sortAndDedupTS(tsList)
 	}
 
+	var branchSnapshots []types.TS
+	var branchPITR types.TS
+	branchHistoryLoaded := false
 	for accID, tables := range sm.tables {
 		for _, table := range tables {
+			if table.deleteAt.IsEmpty() {
+				continue
+			}
 			// Get a list of snapshots available for the table
 			// (including snapshots from other tables in the same database)
 			var applicableSnapshots []types.TS
@@ -2258,22 +2271,18 @@ func (sm *SnapshotMeta) MergeTableInfo(
 				applicableSnapshots = sortAndDedupTS(applicableSnapshots)
 			}
 
-			// If there is no snapshot and PITR is empty, delete the deleted table
-			if len(applicableSnapshots) == 0 && pitr.IsEmpty() {
-				if !table.deleteAt.IsEmpty() {
-					delete(sm.tables[accID], table.tid)
-					delete(sm.tableIDIndex, table.tid)
-					if sm.objects[table.tid] != nil {
-						delete(sm.objects, table.tid)
-					}
-				}
-				continue
-			}
-
-			// Check if the table is referenced by the snapshot
 			ts := sm.GetPitrByTable(pitr, table.dbID, table.tid)
-			if !table.deleteAt.IsEmpty() &&
-				!isSnapshotRefers(table, applicableSnapshots, ts) {
+			if table.isBranchHistoryCatalog() {
+				// A replaced catalog generation can still be read by a
+				// tenant snapshot. Retain its index until that reference ends.
+				if !branchHistoryLoaded {
+					branchSnapshots = sortAndDedupTS(snapshots.ToTsList())
+					branchPITR = pitr.MinTS()
+					branchHistoryLoaded = true
+				}
+				applicableSnapshots, ts = branchSnapshots, &branchPITR
+			}
+			if !isSnapshotRefers(table, applicableSnapshots, ts) {
 				delete(sm.tables[accID], table.tid)
 				delete(sm.tableIDIndex, table.tid)
 				if sm.objects[table.tid] != nil {

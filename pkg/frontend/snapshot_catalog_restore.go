@@ -1016,67 +1016,30 @@ func loadCatalogRestoreIdentityMap(restoreCtx *systemCatalogRestoreContext) (*ca
 		return nil, err
 	}
 
-	sourceObjectSQL := catalogRestoreObjectsSQL(restoreCtx.sourceAccount,
-		fmt.Sprintf(" {MO_TS = %d}", restoreCtx.snapshotTS), "", "")
+	sourceObjectSQL := fmt.Sprintf(
+		"select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind "+
+			"from mo_catalog.mo_tables {MO_TS = %d} where account_id = %d order by rel_id",
+		restoreCtx.snapshotTS, restoreCtx.sourceAccount,
+	)
 	sourceObjects, err := getStringColsListFromTS(
 		sourceCtx, restoreCtx.bh, sourceObjectSQL, restoreCtx.sourceAccount, restoreCtx.targetAccount, 0, 1, 2, 3,
 	)
 	if err != nil {
 		return nil, err
 	}
-	targetObjects, err := getStringColsList(targetCtx, restoreCtx.bh,
-		catalogRestoreObjectsSQL(restoreCtx.targetAccount, "", "", ""), 0, 1, 2, 3)
+	targetObjects, err := getStringColsList(
+		targetCtx, restoreCtx.bh,
+		fmt.Sprintf(
+			"select cast(coalesce(rel_logical_id, rel_id) as char), reldatabase, relname, relkind "+
+				"from mo_catalog.mo_tables where account_id = %d order by rel_id",
+			restoreCtx.targetAccount,
+		), 0, 1, 2, 3,
+	)
 	if err != nil {
 		return nil, err
 	}
 
 	return buildCatalogRestoreIdentityMap(sourceDatabases, targetDatabases, sourceObjects, targetObjects)
-}
-
-// catalogRestoreObjectsSQL reads the same logical identity for grant replay
-// and restore provenance. Restrict the latter to the clone that just ran.
-func catalogRestoreObjectsSQL(account uint32, snapshot, tablePredicate, extraColumn string) string {
-	return fmt.Sprintf("select cast(coalesce(nullif(rel_logical_id,0), rel_id) as char), reldatabase, relname, relkind%s "+
-		"from mo_catalog.mo_tables%s where account_id = %d%s order by rel_id", extraColumn, snapshot, account, tablePredicate)
-}
-
-func loadRestoredTableIdentity(ctx context.Context, bh BackgroundExec, snapshotTS int64,
-	sourceAccount, targetAccount uint32, database, table string,
-) (restoreTableIdentity, uint64, error) {
-	var source restoreTableIdentity
-	defer bh.ClearExecResultSet()
-	filter := fmt.Sprintf(" and reldatabase = %s and relname = %s",
-		quoteSQLStringLiteral(database), quoteSQLStringLiteral(table))
-	snapshot := fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	sourceRows, err := getStringColsListFromTS(defines.AttachAccountId(ctx, sourceAccount), bh,
-		catalogRestoreObjectsSQL(sourceAccount, snapshot, filter, ", cast(rel_id as char)"),
-		sourceAccount, targetAccount, 0, 1, 2, 3, 4)
-	if err != nil {
-		return source, 0, err
-	}
-	targetRows, err := getStringColsList(defines.AttachAccountId(ctx, targetAccount), bh,
-		catalogRestoreObjectsSQL(targetAccount, "", filter, ""), 0, 1, 2, 3)
-	if err != nil {
-		return source, 0, err
-	}
-	if len(sourceRows) != 1 || len(targetRows) != 1 {
-		return source, 0, moerr.NewInternalError(ctx, "restore branch history: missing or duplicate catalog identity")
-	}
-	source.physical, err = strconv.ParseUint(sourceRows[0][4], 10, 64)
-	if err != nil {
-		return source, 0, err
-	}
-	sourceRows[0] = sourceRows[0][:4]
-	identity, err := parseCatalogObjectIdentity(sourceRows[0])
-	if err != nil {
-		return source, 0, err
-	}
-	source.logical = identity.id
-	mapping, err := buildCatalogRestoreIdentityMap(nil, nil, sourceRows, targetRows)
-	if err != nil {
-		return source, 0, err
-	}
-	return source, mapping.objectIDs[source.logical], nil
 }
 
 func loadCatalogRestorePrincipalIdentityMap(

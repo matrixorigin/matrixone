@@ -671,6 +671,7 @@ func recreateTableFromTS(
 		return
 	}
 
+	ctx = withRestoreCloneSource(ctx, tblInfo.dbName)
 	insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
 	beginTime := time.Now()
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to insert select table: %v, insert sql: %s", restoreAccount, snapshotTs, tblInfo.tblName, insertIntoSql))
@@ -678,7 +679,7 @@ func recreateTableFromTS(
 		return
 	}
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] insert select table: %v, cost: %v", restoreAccount, snapshotTs, tblInfo.tblName, time.Since(beginTime)))
-	if err = recordRestoredBranchOrigin(ctx, bh, snapshotTs, restoreAccount, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+	if err = recordRestoredBranchOrigin(ctx, bh, snapshotTs, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
 		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)

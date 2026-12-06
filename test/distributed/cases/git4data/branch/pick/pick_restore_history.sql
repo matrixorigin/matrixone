@@ -24,11 +24,11 @@ create table ordinary_clone clone src;
 alter table src modify column v int, algorithm=copy;
 create table fresh_fail(k int primary key,v int);
 create table fresh_skip(k int primary key,v int);
--- Replacing the root before its first commit leaves no original catalog row.
+-- A COPY before the first commit preserves the independent logical root.
 begin;
-create table no_committed_root(k int primary key,v int);
-insert into no_committed_root values(9,90);
-alter table no_committed_root modify column v int, algorithm=copy;
+create table independent_rebuilt(k int primary key,v int);
+insert into independent_rebuilt values(9,90);
+alter table independent_rebuilt modify column v int, algorithm=copy;
 commit;
 begin;
 create table other_root(k int primary key,v int);
@@ -66,9 +66,8 @@ data branch pick src into fresh_fail between snapshot pick_restore_lo and pick_r
 select k,v from fresh_fail order by k;
 data branch pick src into fresh_skip between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
 select k,v from fresh_skip order by k;
--- @regex("branch history unavailable after restore", true)
-data branch pick src into no_committed_root between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
-select k,v from no_committed_root order by k;
+data branch pick src into independent_rebuilt between snapshot pick_restore_lo and pick_restore_hi when conflict skip;
+select k,v from independent_rebuilt order by k;
 -- The current physical generation still proves that the fork's root is live.
 data branch pick plain into other_live between snapshot pick_restore_lo and pick_restore_hi;
 select k,v from other_live order by k;

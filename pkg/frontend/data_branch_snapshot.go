@@ -28,7 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 // branchSnapshotName is a thin alias over the databranchutils helper so that
@@ -371,64 +370,6 @@ func compactHistoricalAlterLineageWithBH(
 		}
 	}
 	return nil
-}
-
-type pickRestoreSide struct {
-	owner branchIdentity
-	rel   engine.Relation
-	path  []uint64
-	times []types.TS
-}
-
-func pickRestoreLineageRoot(
-	ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
-	side pickRestoreSide, snapshot types.TS,
-) (engine.Relation, branchIdentity, types.TS, error) {
-	for i := 1; i < len(side.path); i++ {
-		if dag.IsLineageOnly(side.path[i]) {
-			continue
-		}
-		// At the first logical fork, the parent belongs to the root
-		// lineage, even if it had already been physically rebuilt.
-		return openPickForkRoot(ctx, ses, bh, side.path[i-1], side.path[i], snapshot, side.times[i])
-	}
-	return side.rel, side.owner, snapshot, nil
-}
-
-// openPickForkRoot resolves the root-side generation by physical ID. The
-// global catalog can identify the owner even for a fork through a publisher.
-func openPickForkRoot(
-	ctx context.Context, ses *Session, bh BackgroundExec, tableID, childID uint64, snapshot, forkSnapshot types.TS,
-) (engine.Relation, branchIdentity, types.TS, error) {
-	sysCtx := defines.AttachAccountId(ctx, catalog.System_Account)
-	defer bh.ClearExecResultSet()
-	openAt := func(at types.TS) (engine.Relation, branchIdentity, error) {
-		query := fmt.Sprintf("select account_id from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), tableID)
-		results, err := historicalLineageQuery(sysCtx, bh, query)
-		if err != nil {
-			return nil, branchIdentity{}, err
-		}
-		for _, result := range results {
-			if result.GetRowCount() == 0 {
-				continue
-			}
-			account, err := result.GetUint64(sysCtx, 0, 0)
-			if err != nil {
-				return nil, branchIdentity{}, err
-			}
-			owner := localOperandIdentity(ctx, uint32(account))
-			return reopenDataBranchNodeByID(ctx, ses, bh, []branchIdentity{owner}, tableID, at)
-		}
-		return nil, branchIdentity{}, nil
-	}
-	var rel engine.Relation
-	var owner branchIdentity
-	at, err := lookupPickForkParent(sysCtx, ses, childID, snapshot, forkSnapshot, func(at types.TS) (bool, error) {
-		var err error
-		rel, owner, err = openAt(at)
-		return rel != nil, err
-	})
-	return rel, owner, at, err
 }
 
 // lookupPickForkParent tries the catalog views in which a logical fork's

@@ -15,8 +15,14 @@
 package embed
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +67,11 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 			"alter table pick_restored.src modify column v int, algorithm=copy",
 			"create table pick_restored.fresh_fail(k int primary key,v int)",
 			"create table pick_restored.fresh_skip(k int primary key,v int)",
+			"begin",
+			"create table pick_restored.rebuilt(k int primary key,v int)",
+			"insert into pick_restored.rebuilt values(9,90)",
+			"alter table pick_restored.rebuilt modify column v int, algorithm=copy",
+			"commit",
 			"alter table pick_restored.src modify column v int, algorithm=copy",
 			"create snapshot pick_restore_lo for account sys",
 			"update pick_restored.src set v=52 where k=2",
@@ -89,11 +100,111 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 		run(pick+"fresh_fail"+window, pick+"fresh_skip"+window+" when conflict skip")
 		checkRows("pick_restored.fresh_fail", "2:52,3:80")
 		checkRows("pick_restored.fresh_skip", "2:52,3:80")
+		run(pick + "rebuilt" + window + " when conflict skip")
+		checkRows("pick_restored.rebuilt", "2:52,3:80,9:90")
 		run(pick + "dst" + window + " when conflict accept")
 		checkRows("pick_restored.dst", "1:10,2:52,3:80")
 		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
 			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
 	})
+}
+
+func TestBoundedPickTenantSnapshotAfterGC(t *testing.T) {
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
+	c, err := NewCluster(WithTesting(), WithCNCount(1), WithPreStart(func(svc ServiceOperator) {
+		adjustBasicClusterService(svc)
+		if svc.ServiceType() == metadata.ServiceType_TN {
+			svc.Adjust(func(cfg *ServiceConfig) {
+				tn := cfg.TN_please_use_getTNServiceConfig
+				if tn == nil {
+					tn = cfg.TNCompatible
+				}
+				tn.GCCfg.CatalogGCInterval.Duration = time.Second
+				tn.GCCfg.ScanGCInterval.Duration = 2 * time.Second
+				tn.GCCfg.GCTTL.Duration = time.Millisecond
+				tn.GCCfg.GCInMemoryTTL.Duration = time.Millisecond
+				tn.Ckp.IncrementalInterval.Duration = 2 * time.Second
+			})
+		}
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, c.Close())
+		require.NoError(t, os.RemoveAll(c.(*cluster).options.dataPath))
+	})
+	require.NoError(t, c.Start())
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	admin := recoverySQLClient(t, cn)
+	defer admin.Close()
+	sysExec, sysQuery := branchClearSQL(t, admin)
+	sysExec("create account pick_tenant admin_name 'admin' identified by '111'")
+	sysExec("create database pick_gc")
+	tenant := recoverySQLClientWithUser(t, cn, "pick_tenant#admin")
+	defer tenant.Close()
+	exec, query := branchClearSQL(t, tenant)
+	exec("create database pick_gc_data")
+	exec("create table pick_gc_data.root(k int primary key,v int)")
+	exec("insert into pick_gc_data.root values(1,10),(2,20)")
+	exec("data branch create table pick_gc_data.src from pick_gc_data.root")
+	exec("data branch create table pick_gc_data.dst from pick_gc_data.root")
+	exec("delete from pick_gc_data.dst where k=2")
+	const flush = "select mo_ctl('dn','flush','mo_catalog.mo_branch_metadata')"
+	const branchObjects = "select object_name from metadata_scan('mo_catalog.mo_branch_metadata','table_id') m"
+	sysExec(flush)
+	snapshotObjects := sysQuery(branchObjects, 1)
+	require.NotEmpty(t, snapshotObjects)
+	sysExec("create snapshot pick_tenant_state for account pick_tenant")
+	exec("drop database pick_gc_data")
+	// Add a second data object so the merge can retire the object visible in
+	// the tenant snapshot even when the dropped forks leave only tombstones.
+	sysExec("create table pick_gc.root(k int primary key)")
+	sysExec("data branch create table pick_gc.branch from pick_gc.root")
+	sysExec(flush)
+	sysExec("select mo_ctl('dn','inspect','merge trigger -t mo_catalog.mo_branch_metadata --kind l0 --l0-oneshot')")
+	for deadline := time.Now().Add(45 * time.Second); ; {
+		currentObjects := sysQuery(branchObjects, 1)
+		stillVisible := slices.ContainsFunc(snapshotObjects, func(old []string) bool {
+			return slices.ContainsFunc(currentObjects, func(current []string) bool {
+				return current[0] == old[0]
+			})
+		})
+		if !stillVisible {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the branch metadata merge did not retire the snapshot objects")
+		time.Sleep(200 * time.Millisecond)
+	}
+	gcCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	assertDiskGCReclaimsProbe(t, gcCtx, admin, c, branchRestartScenario{
+		database: "pick_gc", reclaimProbeTable: "probe",
+	})
+	for _, object := range snapshotObjects {
+		require.FileExists(t, filepath.Join(c.(*cluster).options.dataPath, "s3", object[0]))
+	}
+
+	sysExec("restore account pick_tenant {snapshot='pick_tenant_state'}")
+	const target = "select k,v from pick_gc_data.dst order by k"
+	require.Equal(t, [][]string{{"1", "10"}}, query(target, 2))
+	exec("create table pick_gc_data.independent(k int primary key,v int)")
+	exec("insert into pick_gc_data.independent values(9,90)")
+	exec("create snapshot pick_tenant_lo for account")
+	exec("update pick_gc_data.src set v=52 where k=2")
+	exec("insert into pick_gc_data.src values(3,80)")
+	exec("create snapshot pick_tenant_hi for account")
+	const pick = "data branch pick pick_gc_data.src into pick_gc_data.dst between snapshot pick_tenant_lo and pick_tenant_hi"
+	for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+		_, err := tenant.ExecContext(t.Context(), pick+mode)
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		require.Equal(t, [][]string{{"1", "10"}}, query(target, 2))
+	}
+	exec("data branch pick pick_gc_data.src into pick_gc_data.independent between snapshot pick_tenant_lo and pick_tenant_hi when conflict fail")
+	require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
+		query("select k,v from pick_gc_data.independent order by k", 2))
+	exec(pick + " when conflict accept")
+	require.Equal(t, [][]string{{"1", "10"}, {"2", "52"}, {"3", "80"}}, query(target, 2))
 }
 
 func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {

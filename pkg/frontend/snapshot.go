@@ -2306,6 +2306,7 @@ func recreateTable(
 		return
 	}
 
+	ctx = withRestoreCloneSource(ctx, tblInfo.dbName)
 	if curAccountId == toAccountId {
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
@@ -2328,7 +2329,7 @@ func recreateTable(
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
 	}
-	if err = recordRestoredBranchOrigin(ctx, bh, snapshotTs, curAccountId, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+	if err = recordRestoredBranchOrigin(ctx, bh, snapshotTs, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
 		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)

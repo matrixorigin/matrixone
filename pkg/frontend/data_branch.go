@@ -3887,29 +3887,6 @@ func readTableCatalogCommitTS(
 	)
 }
 
-// readOriginalTableCatalogCommitTS proves the creation of a physical table.
-func readOriginalTableCatalogCommitTS(
-	ctx context.Context, ses *Session, ident branchIdentity, rel engine.Relation, tableID uint64, snapshot types.TS,
-) (types.TS, error) {
-	key := packMoTablesCPKey(ident.account, rel.GetTableDef(ctx).GetDbName(), rel.GetTableName())
-	created, original, err := readTableCatalogCommitTS(ctx, ses, tableID, snapshot, key)
-	if err == nil && original && !created.IsEmpty() {
-		return created, nil
-	}
-
-	lower, err := getDatabaseCreatedTimeLowerBound(ctx, ses, ident, rel, snapshot, nil)
-	if err != nil {
-		return types.TS{}, err
-	}
-	created, err = getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, rel, tableID, snapshot, lower, false, true)
-	if !created.IsEmpty() || ctx.Err() != nil {
-		return created, err
-	}
-	// A table rename changes the compound catalog key. If the original row
-	// did not match the current name, look for it by physical ID alone.
-	return getTableCreationCommitTSByCollectChanges(ctx, ses, ident.account, nil, tableID, snapshot, lower, false, true)
-}
-
 // getTableCreationCommitTSByCollectChanges uses CollectChanges on mo_tables
 // to find the creation commit_ts.  The caller supplies a lower bound derived
 // from the owning database's created_time to avoid scanning the whole catalog

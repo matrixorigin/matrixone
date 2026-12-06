@@ -26,6 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 type restoreBranchHistoryKey struct{}
@@ -136,16 +138,30 @@ func writeBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, values []
 		catalog.MO_BRANCH_ORIGIN, strings.Join(values, ",")))
 }
 
-// recordRestoredBranchOrigin runs only after the restore clone has created the
-// target. Match catalog rows while the restore transaction owns both identities.
-func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshotTS int64,
-	sourceAccount, targetAccount uint32, database, table string,
-) error {
-	state, enabled := ctx.Value(restoreBranchHistoryKey{}).(restoreBranchHistory)
+type restoreCloneSourceKey struct{}
+
+func withRestoreCloneSource(ctx context.Context, database string) context.Context {
+	_, enabled := ctx.Value(restoreBranchHistoryKey{}).(restoreBranchHistory)
 	if !enabled || slices.Contains(catalog.SystemDatabases, database) {
+		return ctx
+	}
+	return context.WithValue(ctx, restoreCloneSourceKey{}, new(restoreTableIdentity))
+}
+
+// The restore clone binds the original physical generation before replacing
+// the name. Record that source and resolve the new target in the same txn.
+func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshotTS int64,
+	targetAccount uint32, database, table string,
+) error {
+	source, enabled := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
+	if !enabled {
 		return nil
 	}
-	source, target, err := loadRestoredTableIdentity(ctx, bh, snapshotTS, sourceAccount, targetAccount, database, table)
+	if source.logical == 0 || source.physical == 0 {
+		return moerr.NewInternalError(ctx, "restore branch history: missing clone source identity")
+	}
+	state := ctx.Value(restoreBranchHistoryKey{}).(restoreBranchHistory)
+	target, err := readRestoredTargetLogicalID(ctx, bh, targetAccount, database, table)
 	if err != nil {
 		return err
 	}
@@ -159,7 +175,7 @@ func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshot
 	if previous[0].present {
 		root = previous[0].root
 	} else {
-		root, err = restoredBranchRoot(ctx, bh, state, snapshot, source)
+		root, err = restoredBranchRoot(ctx, bh, state, snapshot, *source)
 		if err != nil {
 			return err
 		}
@@ -175,6 +191,21 @@ type restoreTableIdentity struct {
 	logical  uint64
 }
 
+func readRestoredTargetLogicalID(ctx context.Context, bh BackgroundExec, account uint32, database, table string) (uint64, error) {
+	defer bh.ClearExecResultSet()
+	ctx = defines.AttachAccountId(ctx, account)
+	query := fmt.Sprintf("select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id = %d and reldatabase = %s and relname = %s",
+		account, quoteSQLStringLiteral(database), quoteSQLStringLiteral(table))
+	rows, err := getStringColsList(ctx, bh, query, 0)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 {
+		return 0, moerr.NewInternalErrorf(ctx, "restore branch history: expected one target identity for %s.%s, found %d", database, table, len(rows))
+	}
+	return parseCatalogID(rows[0], 1)
+}
+
 func restoredBranchRoot(ctx context.Context, bh BackgroundExec, state restoreBranchHistory, snapshot types.TS,
 	source restoreTableIdentity,
 ) (uint64, error) {
@@ -185,22 +216,12 @@ func restoredBranchRoot(ctx context.Context, bh BackgroundExec, state restoreBra
 			return source.logical, nil
 		}
 	}
-	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
 	for i := 1; i < len(path); i++ {
 		if state.dag.IsLineageOnly(path[i]) {
 			continue
 		}
-		var logical uint64
-		at, err := lookupPickForkParent(ctx, state.session, path[i], snapshot, types.BuildTS(times[i], 0),
-			func(at types.TS) (bool, error) {
-				query := fmt.Sprintf("select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), path[i-1])
-				rows, err := getStringColsList(ctx, bh, query, 0)
-				if err != nil || len(rows) == 0 {
-					return false, err
-				}
-				logical, err = parseCatalogID(rows[0], 1)
-				return logical != 0, err
-			})
+		logical, at, err := readBranchForkParentLogicalID(
+			ctx, state.session, bh, path[i-1], path[i], snapshot, types.BuildTS(times[i], 0))
 		if err != nil || logical == 0 {
 			return 0, err
 		}
@@ -216,15 +237,41 @@ func restoredBranchRoot(ctx context.Context, bh BackgroundExec, state restoreBra
 	return source.logical, nil
 }
 
+func readBranchForkParentLogicalID(ctx context.Context, ses FeSession, bh BackgroundExec,
+	parentID, childID uint64, snapshot, forkSnapshot types.TS,
+) (uint64, types.TS, error) {
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	defer bh.ClearExecResultSet()
+	var logical uint64
+	at, err := lookupPickForkParent(ctx, ses, childID, snapshot, forkSnapshot,
+		func(at types.TS) (bool, error) {
+			query := fmt.Sprintf("select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id = %d", at.ToString(), parentID)
+			rows, err := getStringColsList(ctx, bh, query, 0)
+			if err != nil || len(rows) == 0 {
+				return false, err
+			}
+			logical, err = parseCatalogID(rows[0], 1)
+			return logical != 0, err
+		})
+	return logical, at, err
+}
+
+type pickRestoreSide struct {
+	owner branchIdentity
+	rel   engine.Relation
+	path  []uint64
+	times []types.TS
+}
+
 func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG,
 	source, target pickRestoreSide, sourceOrigin, targetOrigin pickRestoreOrigin,
 ) error {
 	srcID, dstID := sourceOrigin.root, targetOrigin.root
 	if !sourceOrigin.present {
-		srcID = committedPickRoot(ctx, ses, bh, dag, source)
+		srcID = pickLogicalRoot(ctx, ses, bh, dag, source)
 	}
 	if !targetOrigin.present {
-		dstID = committedPickRoot(ctx, ses, bh, dag, target)
+		dstID = pickLogicalRoot(ctx, ses, bh, dag, target)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -235,20 +282,20 @@ func checkRestoredPickHistory(ctx context.Context, ses *Session, bh BackgroundEx
 	return nil
 }
 
-func committedPickRoot(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG, side pickRestoreSide) uint64 {
-	snapshot := types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
-	root, owner, at, err := pickRestoreLineageRoot(ctx, ses, bh, dag, side, snapshot)
-	if err != nil || root == nil {
-		return 0
+func pickLogicalRoot(ctx context.Context, ses *Session, bh BackgroundExec, dag *databranchutils.DataBranchDAG, side pickRestoreSide) uint64 {
+	for i := 1; i < len(side.path); i++ {
+		if dag.IsLineageOnly(side.path[i]) {
+			continue
+		}
+		snapshot := types.TimestampToTS(ses.GetTxnHandler().GetTxn().SnapshotTS())
+		logical, _, err := readBranchForkParentLogicalID(
+			ctx, ses, bh, side.path[i-1], side.path[i], snapshot, side.times[i])
+		if err != nil {
+			return 0
+		}
+		return logical
 	}
-	rootCtx := identityCtx(ctx, owner)
-	id := root.GetTableDef(rootCtx).GetLogicalId()
-	if id == 0 {
-		return 0
-	}
-	created, err := readOriginalTableCatalogCommitTS(rootCtx, ses, owner, root, id, at)
-	if err != nil || created.IsEmpty() {
-		return 0
-	}
-	return id
+	// COPY ALTER can replace the first physical generation before it commits.
+	// The live table definition still carries the independent logical root.
+	return plan.SnapshotTableID(side.rel.GetTableDef(identityCtx(ctx, side.owner)))
 }
