@@ -1737,6 +1737,10 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 		}{
 			{"signedzero", "a FLOAT, g FLOAT GENERATED ALWAYS AS (a) STORED", "a FLOAT, g FLOAT",
 				"(1,bit_cast(unhex('00000080') AS FLOAT)),(2,0),(3,1.25)", "HEX(SERIAL(g))", true},
+			{"float_special", "a VARBINARY(4), g FLOAT GENERATED ALWAYS AS (BIT_CAST(a AS FLOAT)) STORED", "a VARBINARY(4),g FLOAT",
+				"(1,x'0000807f'),(2,x'000080ff'),(3,x'0100c07f'),(4,x'0200c07f'),(5,x'00000080'),(6,x'0000a03f'),(7,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
+			{"double_special", "a VARBINARY(8), g DOUBLE GENERATED ALWAYS AS (BIT_CAST(a AS DOUBLE)) STORED", "a VARBINARY(8),g DOUBLE",
+				"(1,x'000000000000f07f'),(2,x'000000000000f0ff'),(3,x'010000000000f87f'),(4,x'020000000000f87f'),(5,x'0000000000000080'),(6,x'000000000000f43f'),(7,NULL)", "COALESCE(HEX(SERIAL(g)),'NULL')", true},
 			{"enumcopy", "a ENUM('red','blue'), g ENUM('red','blue') GENERATED ALWAYS AS (a) STORED", "a ENUM('red','blue'),g ENUM('red','blue')",
 				"(1,'red'),(2,'blue')", "CAST(g AS CHAR)", true},
 			{"enumzero", "a VARCHAR(16),g ENUM('red','0') GENERATED ALWAYS AS (a) STORED",
@@ -1812,6 +1816,11 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				}
 				if tc.name == "enumcopy" {
 					require.Equal(t, []string{"red", "blue"}, want)
+				}
+				if tc.name == "float_special" || tc.name == "double_special" {
+					require.Len(t, want, 7)
+					require.NotEqual(t, want[2], want[3], "the source must preserve distinct NaN payloads")
+					require.Equal(t, "NULL", want[6])
 				}
 				if tc.name == "enumzero" {
 					require.Equal(t, []string{"0", "NULL", "1", "2"}, want)

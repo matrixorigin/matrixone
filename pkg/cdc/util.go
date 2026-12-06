@@ -153,17 +153,37 @@ func convertColIntoSql(
 	ctx context.Context,
 	data any,
 	typ *types.Type,
-	sqlBuff []byte) ([]byte, error) {
-	// A timestamp is written in UTC. Preserve the floating-point domain
-	// for negative zero: the bare spelling "-0" binds as integer zero
-	// and discards the sign before the target can store it.
+	sqlBuff []byte,
+	allowNonFinite bool,
+) ([]byte, error) {
+	// A timestamp is written in UTC. For MatrixOne's ordinary FLOAT and
+	// DOUBLE columns, reuse the shared exact BIT_CAST representation for
+	// NaN and infinity. Narrow scalar floats remain finite-only.
 	start := len(sqlBuff)
-	out, err := types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	var out []byte
+	var err error
+	if allowNonFinite && typ.Oid.IsFloat() && !typ.Oid.IsLowPrecisionFloat() {
+		out, err = types.AppendMOSQLLiteral(sqlBuff, *typ, data)
+	} else {
+		out, err = types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	}
 	if err != nil {
 		return out, err
 	}
-	if typ.Oid.IsFloat() && len(out)-start == 2 && out[start] == '-' && out[start+1] == '0' {
-		out = append(out, 'e', '0')
+	if typ.Oid.IsFloat() {
+		// The portable renderer uses strconv.AppendFloat, whose three
+		// non-finite tokens are not SQL literals. No other supported
+		// floating-point value renders as one of these tokens. Reject
+		// them before dispatch for portable destinations, narrow floats,
+		// and keys whose SQL match predicates cannot prove exact identity.
+		switch string(out[start:]) {
+		case "NaN", "+Inf", "-Inf":
+			return out[:start], moerr.NewNotSupportedf(ctx, "CDC cannot preserve non-finite %s for this sink column or key", typ.Oid)
+		case "-0":
+			// The bare spelling -0 binds as integer zero and discards
+			// the sign before the destination can store it.
+			out = append(out, 'e', '0')
+		}
 	}
 	return out, nil
 }

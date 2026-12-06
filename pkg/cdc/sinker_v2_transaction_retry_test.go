@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -31,7 +32,9 @@ import (
 	gomysql "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	mysql "github.com/matrixorigin/mysql"
@@ -971,4 +974,83 @@ func TestTransientRevalidationErrorReplaysSameInterval(t *testing.T) {
 	t.Run("mysql layout row transient", func(t *testing.T) {
 		run(t, "mysql", nil, &gomysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"}, true)
 	})
+}
+
+// Drive the actual sink transaction manager through a copied generated
+// column. The portable writer must stop before DML and never publish a
+// watermark for an interval containing an unrepresentable float.
+func TestCDCNonFinitePortableIntervalNeverAcks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		value  float64
+		reject bool
+	}{
+		{"finite", 1.25, false}, {"nonfinite", math.NaN(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &transientGuardTarget{identity: 42, layout: [][]driver.Value{{"id", ""}, {"g", ""}}}
+			db := sql.OpenDB(transientGuardConnector{state})
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			executor := &Executor{conn: db, retryTimes: 1, retryDuration: time.Minute}
+			executor.initRetryPolicy()
+			executor.retryPolicy.Backoff = nil
+			def := &plan.TableDef{Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}, {Name: "g", Typ: plan.Type{Id: int32(types.T_float64)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "g": 1}}
+			contract := &CDCTargetGenerationContract{Copy: []bool{true, true}, TargetClass: []byte{CDCColumnOrdinary, CDCColumnOrdinary}, TargetNames: []string{"id", "g"}, TargetDigest: []uint64{0, 0}, ProjectionSensitive: true}
+			builder, err := NewCDCStatementBuilder("sink", "t", def, 1024, false, contract)
+			require.NoError(t, err)
+			ar := NewCdcActiveRoutine()
+			info := &DbTableInfo{SourceDbName: "src", SourceTblName: "t", SinkDbName: "sink", SinkTblName: "t", TargetSinkType: CDCSinkType_MySQL, TargetIdentity: "mysql:uuid:42", GenerationContract: contract}
+			sinker := NewMysqlSinker2(executor, 1, "task", info, nil, builder, ar)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			t.Cleanup(cancel)
+			mp := newBuilderTestMPool(t)
+			done := make(chan struct{})
+			go func() { defer close(done); sinker.Run(ctx, ar) }()
+			t.Cleanup(func() { sinker.Close(); cancel(); <-done })
+			updater := newMockWatermarkUpdater()
+			tm := NewTransactionManager(sinker, updater, 1, "task", "src", "t")
+			from, to := types.BuildTS(10, 0), types.BuildTS(20, 0)
+			updater.watermarks[updater.keyString(tm.watermarkKey)] = from
+			require.NoError(t, tm.BeginTransaction(ctx, from, to))
+			bat := batch.NewWithSize(2)
+			owned := true
+			t.Cleanup(func() {
+				if owned {
+					bat.Clean(mp)
+				}
+			})
+			bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+			bat.Vecs[1] = vector.NewVec(types.T_float64.ToType(), mp)
+			for i, v := range []float64{2.5, tc.value} {
+				require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i+1), false, mp))
+				require.NoError(t, vector.AppendFixed(bat.Vecs[1], v, false, mp))
+			}
+			bat.SetRowCount(2)
+			owned = false // The queued command now owns the batch.
+			sinker.sendCommand(NewInsertBatchCommand(bat, mp, from, to))
+			sinker.SendDummy()
+			if tc.reject {
+				require.ErrorContains(t, sinker.Error(), "cannot preserve non-finite")
+				require.ErrorContains(t, tm.CommitTransaction(ctx), "cannot preserve non-finite")
+				require.NoError(t, tm.EnsureCleanup(ctx))
+				require.False(t, updater.updateCalled)
+				require.Equal(t, from, updater.watermarks[updater.keyString(tm.watermarkKey)])
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				require.Empty(t, state.dmlSQL)
+				require.Zero(t, state.commits)
+				require.GreaterOrEqual(t, state.rollbacks, 1)
+			} else {
+				require.NoError(t, sinker.Error())
+				require.NoError(t, tm.CommitTransaction(ctx))
+				require.True(t, updater.updateCalled)
+				require.Equal(t, to, updater.watermarks[updater.keyString(tm.watermarkKey)])
+				state.mu.Lock()
+				defer state.mu.Unlock()
+				require.Len(t, state.dmlSQL, 1)
+				require.Equal(t, 1, state.commits)
+			}
+		})
+	}
 }

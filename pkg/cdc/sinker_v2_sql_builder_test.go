@@ -17,6 +17,7 @@ package cdc
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -646,4 +647,68 @@ func TestCDCStatementBuilder_BitInsertAndDelete(t *testing.T) {
 		`/* [100-0, 200-0) */ DELETE FROM `+"`db`.`comp_t`"+` WHERE (`+"`bpk`,`spk`"+`) IN ((x'005c','back\\slash'),(x'5c6e','a\'b'));`,
 		unpaddedSQL(compDelSQLs[0]),
 	)
+}
+
+// Non-finite copied generated values are SQL data only where the destination
+// can preserve the original representation. The existing key SQL must not
+// treat a non-reflexive NaN (or another unproved non-finite key) as a match.
+func TestCDCGeneratedFloatStatementDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		oid      types.T
+		values   []any
+		literals []string
+	}{
+		{"float", types.T_float32, []any{float32(math.Inf(1)), float32(math.Inf(-1)), math.Float32frombits(0x7fc00001)}, []string{"bit_cast(unhex('0000807f') AS FLOAT)", "bit_cast(unhex('000080ff') AS FLOAT)", "bit_cast(unhex('0100c07f') AS FLOAT)"}},
+		{"double", types.T_float64, []any{math.Inf(1), math.Inf(-1), math.Float64frombits(0x7ff8000000000001)}, []string{"bit_cast(unhex('000000000000f07f') AS DOUBLE)", "bit_cast(unhex('000000000000f0ff') AS DOUBLE)", "bit_cast(unhex('010000000000f87f') AS DOUBLE)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := &plan.TableDef{
+				Cols: []*plan.ColDef{{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}}, {Name: "g", Typ: plan.Type{Id: int32(tc.oid)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}}},
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "g": 1},
+			}
+			contract := &CDCTargetGenerationContract{Copy: []bool{true, true}}
+			mo, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			portable, err := NewCDCStatementBuilder("sink", "t", def, 4096, false, contract)
+			require.NoError(t, err)
+			for i, v := range tc.values {
+				statement, err := mo.formatInsertRow(t.Context(), []any{int32(1), v}, false)
+				require.NoError(t, err)
+				require.Equal(t, "(1,"+tc.literals[i]+")", string(statement))
+				statement, err = portable.formatInsertRow(t.Context(), []any{int32(1), v}, false)
+				require.ErrorContains(t, err, "cannot preserve non-finite")
+				require.Nil(t, statement)
+			}
+			// The admission policy includes the current unique and primary
+			// key layout. It refuses a value outside that proven domain.
+			def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"g"}}}
+			unique, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			_, err = unique.formatInsertRow(t.Context(), []any{int32(1), tc.values[0]}, false)
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+			def.Indexes = nil
+			def.Pkey = &plan.PrimaryKeyDef{Names: []string{"g"}}
+			key, err := NewCDCStatementBuilder("sink", "t", def, 4096, true, contract)
+			require.NoError(t, err)
+			_, err = key.formatInsertRow(t.Context(), []any{int32(1), tc.values[2]}, false)
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+			_, err = key.formatDeleteRow(t.Context(), tc.values[2])
+			require.ErrorContains(t, err, "cannot preserve non-finite")
+		})
+	}
+	// Narrow floats are finite-only SQL values, even on MatrixOne. A raw
+	// non-finite storage witness must not leak into a numeric token.
+	for _, tc := range []struct {
+		oid types.T
+		v   any
+	}{
+		{types.T_bf16, types.BF16(0x7f80)},
+		{types.T_float16, types.Float16(0x7c00)},
+		{types.T_float8, types.Float8(0x7f)},
+	} {
+		typ := tc.oid.ToType()
+		_, err := convertColIntoSql(t.Context(), tc.v, &typ, nil, true)
+		require.ErrorContains(t, err, "cannot preserve non-finite")
+	}
 }

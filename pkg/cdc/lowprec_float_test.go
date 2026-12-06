@@ -57,7 +57,7 @@ func TestLowPrecisionFloatColumnSQL(t *testing.T) {
 			row := make([]any, 1)
 			require.NoError(t, extractRowFromVector(ctx, vec, 0, row, r))
 			require.Equal(t, []any{vector.GetAny(vec, r, false)}, row, oid.String())
-			sql, err := convertColIntoSql(ctx, row[0], vec.GetType(), nil)
+			sql, err := convertColIntoSql(ctx, row[0], vec.GetType(), nil, false)
 			require.NoError(t, err)
 			require.Equal(t, want, string(sql), oid.String())
 		}
