@@ -265,3 +265,44 @@ func TestBlockedFilterSizing(t *testing.T) {
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 }
+
+// TestBlockedFilterReusesRunAnswers: the kernel answers a key equal to the
+// previous row's from that row. Runs of members and non-members alternate,
+// some cross a NULL row, and every row must still match its key tested alone
+// (NULL rows test absent).
+func TestBlockedFilterReusesRunAnswers(t *testing.T) {
+	mp := mpool.MustNewZero()
+	r := rand.New(rand.NewPCG(7, 21))
+	f := newTestBlockedFilter(t, 1<<10)
+	members := make([]int64, 200)
+	for i := range members {
+		members[i] = int64(i * 2)
+	}
+	require.True(t, f.AddVector(blockedFilterVector(t, mp, types.T_int64, members, nil)))
+
+	var probe []int64
+	for len(probe) < 8192 {
+		key := int64(r.IntN(400)) // members are even, about half the keys
+		for range 1 + r.IntN(6) {
+			probe = append(probe, key)
+		}
+	}
+	probe = probe[:8192]
+	null := func(i int) bool { return i%11 == 5 }
+	result := make([]uint8, len(probe))
+	require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, types.T_int64, probe, null), result))
+	alone := blockedFilterMembers(t, mp, f, types.T_int64, probe)
+	single := make([]uint8, 1)
+	for i, key := range probe {
+		if null(i) {
+			require.Zero(t, result[i], "NULL row %d", i)
+			continue
+		}
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, types.T_int64, []int64{key}, nil), single))
+		require.Equal(t, single[0], result[i], "row %d key %d", i, key)
+		require.Equal(t, alone[i], result[i], "row %d key %d", i, key)
+		if key%2 == 0 {
+			require.EqualValues(t, 1, result[i], "member %d", key)
+		}
+	}
+}
