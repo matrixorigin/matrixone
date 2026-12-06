@@ -132,6 +132,27 @@ pixi run --frozen env MO_CL_CUDA=1 \
 
 Rule: "`go build` passes" does not mean "`go test` will pass." Test binaries link more CGo.
 
+### Benchmark and profile runs on mixed-core machines
+
+When the machine has cores of different speeds (big.LITTLE / P- and E-cores,
+for example an Arm host with Cortex-X and Cortex-A cores), run every benchmark
+and profile on the fastest set of cores only, and give every engine you compare
+the same set. The same loop can run twice as slowly or more on a slow core, so
+a run that mixes them reports the core mix, not the code.
+
+1. Find the fast set: `lscpu -e=CPU,MAXMHZ` (group by MAXMHZ; take the highest).
+2. Pin the server or benchmark binary to it, e.g.
+   `taskset -c 5-9,15-19 ./mo-service ...` or
+   `taskset -c <fast> go test -cpu 1 -bench ...` for a single-threaded kernel.
+   Go sets GOMAXPROCS from the affinity mask; confirm it in the log.
+3. Engines that size their thread pools from the total core count rather than
+   from the affinity mask (DuckDB, for one) must have the thread count set to
+   the fast set's size explicitly.
+4. Put load generators and clients (`mysql`, run scripts, `curl` for pprof) on
+   the slow cores, so they do not take time from the engine being measured.
+5. Report which cores were used. Never compare numbers taken on different core
+   sets.
+
 ### End-to-end (BVT) runs
 
 Two preconditions, both learned by wasting a run without them:
