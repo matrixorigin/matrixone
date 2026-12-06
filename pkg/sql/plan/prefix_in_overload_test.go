@@ -126,3 +126,19 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.Equal(t, tuple.GetEncodedOverloadID(), expr.GetF().Func.Obj)
 	})
 }
+
+func TestPrefixInRowStringOperands(t *testing.T) {
+	ctx := context.Background()
+	for _, inputs := range [][]types.Type{
+		{types.T_varchar.ToType(), types.T_text.ToType()},
+		{types.T_text.ToType(), types.T_char.ToType(), types.T_varbinary.ToType()},
+		{types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_any.ToType()},
+	} {
+		_, err := function.GetFunctionByName(ctx, "prefix_in_row", inputs)
+		require.NoError(t, err, "%v", inputs)
+	}
+	_, err := function.GetFunctionByName(ctx, "prefix_in_row", []types.Type{
+		types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_int64.ToType(),
+	})
+	require.Error(t, err)
+}

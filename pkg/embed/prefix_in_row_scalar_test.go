@@ -49,6 +49,8 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			"create table prefix_row_scalar.persisted(id int primary key, k varchar(64), p varchar(64))",
 			"insert into prefix_row_scalar.persisted values (1,'a0','c'),(2,'bingo','b'),(3,'z0','x')",
 			"select mo_ctl('dn','flush','prefix_row_scalar.persisted')",
+			"create table prefix_row_scalar.mixed(id int primary key, k varchar(64), p text, b varbinary(64))",
+			"insert into prefix_row_scalar.mixed values (1,'abc','z','a'),(2,'abc',NULL,'z'),(3,'abc','z','z')",
 		} {
 			_, err := db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
@@ -93,6 +95,35 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 		require.Equal(t, want, gotForward, "row-dependent list must not reuse the first row")
 		require.Equal(t, want, gotReversed, "list order must not change row-dependent semantics")
 
+		// Prepared parameters are TEXT-typed at bind time. Exercise rebinding,
+		// including NULL, alongside a row-dependent candidate.
+		for _, expr := range []string{"prefix_in(k,(p,?))", "prefix_in(k,(?,p))"} {
+			stmt, err := db.PrepareContext(ctx, "select id,"+expr+" from prefix_row_scalar.t order by id")
+			require.NoError(t, err, expr)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				param any
+				want  map[int]sql.NullBool
+			}{
+				{param: "never", want: want},
+				{param: nil, want: map[int]sql.NullBool{1: {Bool: true, Valid: true}, 2: {}, 3: {}, 4: {Bool: true, Valid: true}}},
+				{param: "a", want: map[int]sql.NullBool{1: {Bool: true, Valid: true}, 2: {Bool: true, Valid: true}, 3: {Bool: true, Valid: true}, 4: {Bool: true, Valid: true}}},
+			} {
+				rows, err := stmt.QueryContext(ctx, tc.param)
+				require.NoError(t, err, expr)
+				defer rows.Close()
+				got := make(map[int]sql.NullBool)
+				for rows.Next() {
+					var id int
+					var value sql.NullBool
+					require.NoError(t, rows.Scan(&id, &value))
+					got[id] = value
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, tc.want, got, "expression %s, parameter %v", expr, tc.param)
+			}
+		}
+
 		queryIDs := func(query string) []int {
 			t.Helper()
 			rows, err := db.QueryContext(ctx, query)
@@ -113,6 +144,7 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			want  []int
 		}{
 			// Both pairs of column extrema do not match, but the middle row does.
+			{name: "mixed_string_types", query: "select id from prefix_row_scalar.mixed where prefix_in(k,(p,b)) order by id", want: []int{1}},
 			{name: "persisted_scalar", query: "select id from prefix_row_scalar.persisted where prefix_in(k,p) order by id", want: []int{2}},
 			{name: "persisted_list", query: "select id from prefix_row_scalar.persisted where prefix_in(k,(p,'never')) order by id", want: []int{2}},
 			{name: "persisted_like_oracle", query: "select id from prefix_row_scalar.persisted where k like concat(p,'%') order by id", want: []int{2}},

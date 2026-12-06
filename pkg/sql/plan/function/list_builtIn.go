@@ -3118,15 +3118,14 @@ var supportedStringBuiltIns = []FuncNew{
 		// Paired column extrema do not bound row-wise prefix matches.
 		class:  plan.Function_STRICT,
 		layout: STANDARD_FUNCTION,
-		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 2 {
-				return fixedDirectlyTypeMatch(overloads, inputs)
-			}
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
 			if len(inputs) < 2 {
 				return newCheckResultWithFailure(failedFunctionParametersWrong)
 			}
+			// String vectors share the same varlena representation, including
+			// TEXT-typed prepared parameters. T_any represents a NULL literal.
 			for _, input := range inputs {
-				if input.Oid != types.T_varchar {
+				if input.Oid != types.T_any && !input.Oid.IsMySQLString() {
 					return newCheckResultWithFailure(failedFunctionParametersWrong)
 				}
 			}
