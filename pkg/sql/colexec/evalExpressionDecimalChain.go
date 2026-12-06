@@ -15,8 +15,6 @@
 package colexec
 
 import (
-	"unsafe"
-
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -295,8 +293,8 @@ func (e *decimalChainExecutor) narrowOperand(ref, start, count int) ([]int64, in
 	}
 	switch v.typ.Oid {
 	case types.T_decimal64:
-		vals := vector.MustFixedColNoTypeCheck[types.Decimal64](v.value)[start : start+count]
-		return unsafe.Slice((*int64)(unsafe.Pointer(unsafe.SliceData(vals))), count), -1, true
+		// A Decimal64 is its int64 coefficient.
+		return vector.MustFixedColNoTypeCheck[int64](v.value)[start : start+count], -1, true
 	case types.T_decimal128:
 		buf := v.narrowBuf[:count]
 		ok := function.NarrowDecimal128Chunk(vector.MustFixedColNoTypeCheck[types.Decimal128](v.value)[start:start+count], buf)

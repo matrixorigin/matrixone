@@ -15,9 +15,8 @@
 package aggexec
 
 import (
-	"unsafe"
-
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -51,7 +50,7 @@ var (
 )
 
 func int64AsDecimal64(vals []int64) []types.Decimal64 {
-	return unsafe.Slice((*types.Decimal64)(unsafe.Pointer(unsafe.SliceData(vals))), len(vals))
+	return util.UnsafeSliceCast[types.Decimal64](vals)
 }
 
 func errInt64InputDistinct() error {
