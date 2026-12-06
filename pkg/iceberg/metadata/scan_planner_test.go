@@ -1128,6 +1128,69 @@ func TestLocalScanPlannerPrunesDataFileByPartitionTuple(t *testing.T) {
 	}
 }
 
+func TestLocalScanPlannerPrunesIdentityDatePartitionTupleWithoutColumnBounds(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name       string
+		predicates []api.PrunePredicate
+	}{
+		{
+			name: "equality",
+			predicates: []api.PrunePredicate{{
+				FieldID: 4,
+				Op:      api.PruneOpEQ,
+				Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20605},
+			}},
+		},
+		{
+			name: "half_open_range",
+			predicates: []api.PrunePredicate{
+				{FieldID: 4, Op: api.PruneOpGTE, Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20605}},
+				{FieldID: 4, Op: api.PruneOpLT, Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20606}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newPlannerFixtureWithMetadata(t, 2, datePartitionMetadataJSON("identity"))
+			firstManifest := fixture.facade.manifests[0].Path
+			secondManifest := fixture.facade.manifests[1].Path
+			// Exclude manifest summaries, column bounds and null statistics so only
+			// the identity partition tuple can select the 2026-06-01 file.
+			fixture.facade.manifests[0].Partitions = nil
+			fixture.facade.manifests[1].Partitions = nil
+			first := &fixture.facade.entries[firstManifest][0].DataFile
+			first.Partition = map[string]any{"created_day": int32(20605)}
+			first.LowerBounds = nil
+			first.UpperBounds = nil
+			first.ValueCounts = nil
+			first.NullValueCounts = nil
+			second := &fixture.facade.entries[secondManifest][0].DataFile
+			second.Partition = map[string]any{"created_day": int32(20606)}
+			second.LowerBounds = nil
+			second.UpperBounds = nil
+			second.ValueCounts = nil
+			second.NullValueCounts = nil
+
+			plan, err := fixture.planner().PlanScan(ctx, api.ScanPlanRequest{
+				CatalogRequest:  cacheLoadTableRequest().CatalogRequest,
+				Namespace:       api.Namespace{"sales"},
+				Table:           "orders",
+				Ref:             "main",
+				PrunePredicates: tc.predicates,
+			})
+			if err != nil {
+				t.Fatalf("plan with identity DATE partition tuple pruning: %v", err)
+			}
+			if len(plan.DataTasks) != 1 || !strings.Contains(plan.DataTasks[0].DataFile.FilePath, "file-0.parquet") {
+				t.Fatalf("expected only identity partition 2026-06-01 to remain, tasks=%+v", plan.DataTasks)
+			}
+			if plan.Profile.DataFilesSelected != 1 || plan.Profile.DataFilesPruned != 2 {
+				t.Fatalf("unexpected identity DATE tuple pruning profile: %+v", plan.Profile)
+			}
+		})
+	}
+}
+
 func TestLocalScanPlannerPrunesZeroRecordDataFile(t *testing.T) {
 	ctx := context.Background()
 	fixture := newPlannerFixture(t, 2)
