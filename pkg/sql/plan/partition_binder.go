@@ -84,6 +84,10 @@ func (p *PartitionBinder) BindTimeWindowFunc(funcName string, astExpr *tree.Func
 	return nil, moerr.NewInvalidInputf(p.GetContext(), "cannot bind time window functions '%s'", funcName)
 }
 
+func (p *PartitionBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	return nil, moerr.NewInvalidInput(p.GetContext(), "partition expression cannot contain DEFAULT function")
+}
+
 func (p *PartitionBinder) buildPartitionDefs(ctx context.Context, option *tree.PartitionOption) (*plan.Partition, error) {
 	var defs []*plan.PartitionDef
 	switch method := option.PartBy.PType.(type) {

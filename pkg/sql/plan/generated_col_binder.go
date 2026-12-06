@@ -132,3 +132,7 @@ func (b *GeneratedColBinder) BindSubquery(astExpr *tree.Subquery, isRoot bool) (
 func (b *GeneratedColBinder) BindTimeWindowFunc(funcName string, astExpr *tree.FuncExpr, depth int32, isRoot bool) (*plan.Expr, error) {
 	return nil, moerr.NewInvalidInputf(b.GetContext(), "expression of generated column cannot contain time window function '%s'", funcName)
 }
+
+func (b *GeneratedColBinder) BindDefaultFunc(_ *tree.UnresolvedName, _ int32) (*plan.Expr, error) {
+	return nil, moerr.NewInvalidInput(b.GetContext(), "expression of generated column cannot contain DEFAULT function")
+}

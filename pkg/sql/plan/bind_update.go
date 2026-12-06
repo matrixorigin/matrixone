@@ -190,11 +190,31 @@ func (builder *QueryBuilder) makeUpdateChangedRowsPredicate(
 	return BindFuncExprImplByPlanExpr(builder.GetContext(), "not", []*plan.Expr{allEqual})
 }
 
+func exprHasNonBareDefaultVal(expr tree.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	found := false
+	walkGroupingSetOrderByExpr(expr, func(candidate tree.Expr) bool {
+		if d, ok := candidate.(*tree.DefaultVal); ok && d.Expr != nil {
+			found = true
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
 // Parameterized compound ENUM/SET values must bind in the UPDATE row scope;
 // normalization can then select the converter from the bound result type.
 func (builder *QueryBuilder) deferSpecialUpdateConversion(typ plan.Type, expr tree.Expr) bool {
-	if !isEnumOrSetPlanType(&typ) ||
-		(!builder.isReusablePlan() && preparedSourceBindings(builder.GetContext()) == nil) {
+	if !isEnumOrSetPlanType(&typ) {
+		return false
+	}
+	if exprHasNonBareDefaultVal(expr) {
+		return true
+	}
+	if !builder.isReusablePlan() && preparedSourceBindings(builder.GetContext()) == nil {
 		return false
 	}
 	if _, bare := unwrapParenExpr(expr).(*tree.ParamExpr); bare {
@@ -3028,8 +3048,7 @@ func generatedColumnDefaultAssignment(col *plan.ColDef, expr tree.Expr) bool {
 	if col.GeneratedCol == nil {
 		return false
 	}
-	_, isDefault := expr.(*tree.DefaultVal)
-	return isDefault
+	return tree.IsBareDefaultVal(expr)
 }
 
 func validateRepeatedPhysicalTargetPrimaryKeyUpdate(ctx context.Context, dmlCtx *DMLContext) error {
