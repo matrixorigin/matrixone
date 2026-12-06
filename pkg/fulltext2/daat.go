@@ -60,13 +60,15 @@ type daatIter interface {
 // A term and a one-slot phrase over it share one document cursor. The term
 // reads the stored capped TF while the phrase reads the uncapped position count.
 type daatPostingIter struct {
-	flat   *termPostings
-	loaded *phraseCursor
-	idx    int
-	ord    int64
+	flat     *termPostings
+	loaded   *phraseCursor
+	scratch  *daatPositionScratch
+	idx      int
+	ord      int64
+	phraseTF int // -1 until scoring needs this document's position count
 }
 
-func (s *Segment) newDAATPostingIter(term string) *daatPostingIter {
+func (s *Segment) newDAATPostingIter(term string, scratch *daatPositionScratch) *daatPostingIter {
 	if s.dict == nil {
 		p := s.terms[term]
 		if p == nil || p.df() == 0 {
@@ -79,7 +81,7 @@ func (s *Segment) newDAATPostingIter(term string) *daatPostingIter {
 	if c == nil {
 		return nil
 	}
-	return &daatPostingIter{loaded: c, ord: -1}
+	return &daatPostingIter{loaded: c, scratch: scratch, ord: -1, phraseTF: -1}
 }
 
 func (it *daatPostingIter) doc() int64 { return it.ord }
@@ -121,6 +123,7 @@ func (it *daatPostingIter) refresh() {
 		}
 		return
 	}
+	it.phraseTF = -1
 	for !it.loaded.atEnd() {
 		if d := it.loaded.doc(); d != daatEOF {
 			it.ord = d
@@ -132,7 +135,11 @@ func (it *daatPostingIter) refresh() {
 
 func (it *daatPostingIter) tf() int {
 	if it.flat == nil {
-		return len(it.loaded.positions())
+		if it.phraseTF < 0 {
+			it.scratch.grow(1)
+			it.phraseTF = len(it.loaded.positionsInto(&it.scratch.slots[0]))
+		}
+		return it.phraseTF
 	}
 	if it.flat.positions == nil {
 		return 0
@@ -156,17 +163,62 @@ func (it *daatPostingIter) termTF() int {
 
 func (it *daatPostingIter) close() { releasePhraseCursors([]*phraseCursor{it.loaded}) }
 
+// A segment evaluates one phrase at a time. A distinct buffer per slot keeps
+// lists valid throughout that comparison. Reusing the slots across cursors
+// bounds decoded position storage by the widest phrase, even in a wide union.
+type daatPositionScratch struct {
+	slots  []*phrasePositionBuf
+	probes []phrasePositionProbe
+}
+
+func (s *daatPositionScratch) grow(n int) {
+	if len(s.slots) < n {
+		s.slots = append(s.slots, make([]*phrasePositionBuf, n-len(s.slots))...)
+	}
+}
+
+func (s *daatPositionScratch) count(cursors []*phraseCursor) int {
+	s.grow(len(cursors))
+	anchor := cursors[0]
+	positions := anchor.positionsInto(&s.slots[0])
+	if len(positions) == 0 {
+		return 0
+	}
+	if len(cursors) == 2 {
+		probe := cursors[1]
+		return countPhrasePair(positions, anchor.off, probe.positionsInto(&s.slots[1]), probe.off)
+	}
+
+	n := len(cursors) - 1
+	if len(s.probes) < n {
+		s.probes = make([]phrasePositionProbe, n)
+	}
+	probes := s.probes[:n]
+	for i, c := range cursors[1:] {
+		probes[i] = phrasePositionProbe{cursor: c, scratch: &s.slots[i+1], off: c.off}
+	}
+	count := countPhrasePositions(positions, anchor.off, probes)
+	clear(probes)
+	return count
+}
+
+func (s *daatPositionScratch) close() {
+	for _, b := range s.slots {
+		releasePhrasePositionBuf(b)
+	}
+}
+
 // daatPhraseIter intersects the slots of a multi-slot phrase before decoding
 // positions. It latches only the current hit and its uncapped phrase frequency.
 type daatPhraseIter struct {
 	cursors []*phraseCursor
-	probes  []phrasePositionProbe
+	scratch *daatPositionScratch
 	ord     int64
 	count   int
 }
 
-func (s *Segment) newDAATPhraseIter(slots []phraseSlot) *daatPhraseIter {
-	it := &daatPhraseIter{cursors: make([]*phraseCursor, len(slots)), ord: -1}
+func (s *Segment) newDAATPhraseIter(slots []phraseSlot, scratch *daatPositionScratch) *daatPhraseIter {
+	it := &daatPhraseIter{cursors: make([]*phraseCursor, len(slots)), scratch: scratch, ord: -1}
 	ready := false
 	defer func() {
 		if !ready {
@@ -184,7 +236,6 @@ func (s *Segment) newDAATPhraseIter(slots []phraseSlot) *daatPhraseIter {
 	// The dense reference preserves slot order on df ties. In particular,
 	// the chosen anchor determines how duplicate positions contribute to TF.
 	slices.SortStableFunc(it.cursors, func(a, b *phraseCursor) int { return a.df - b.df })
-	it.probes = make([]phrasePositionProbe, len(slots)-1)
 	ready = true
 	return it
 }
@@ -215,7 +266,7 @@ nextDoc:
 			anchor.idx++
 			continue
 		}
-		for i, c := range it.cursors[1:] {
+		for _, c := range it.cursors[1:] {
 			pd := seekDAATSlot(c, d)
 			if c.atEnd() {
 				return
@@ -228,9 +279,8 @@ nextDoc:
 				}
 				continue nextDoc
 			}
-			it.probes[i] = phrasePositionProbe{cursor: c, off: c.off}
 		}
-		if count := countPhrasePositions(anchor.positions(), anchor.off, it.probes); count > 0 {
+		if count := it.scratch.count(it.cursors); count > 0 {
 			it.ord, it.count = d, count
 			return
 		}
@@ -328,7 +378,9 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 	hasRequired := len(q.must) != 0
 	n := len(q.must) + len(q.should) + len(q.mustNot)
 	states := make(map[daatKey]*daatClauseState, n)
+	var positions daatPositionScratch
 	defer func() {
+		positions.close()
 		for _, state := range states {
 			if state.it != nil {
 				state.it.close()
@@ -349,10 +401,10 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 				state = &daatClauseState{}
 				states[key] = state
 				if key.posting {
-					if it := s.newDAATPostingIter(key.text); it != nil {
+					if it := s.newDAATPostingIter(key.text, &positions); it != nil {
 						state.it = it
 					}
-				} else if it := s.newDAATPhraseIter(c.phrase); it != nil {
+				} else if it := s.newDAATPhraseIter(c.phrase, &positions); it != nil {
 					state.it = it
 				}
 			}

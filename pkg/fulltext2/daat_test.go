@@ -653,6 +653,64 @@ func TestDAATWideSearchQuery(t *testing.T) {
 	}
 }
 
+type daatHeapProbeFilter struct {
+	docfilter.MembershipFilter
+	probe func()
+}
+
+func (f daatHeapProbeFilter) Test([]byte) bool {
+	f.probe()
+	return true
+}
+
+func TestDAATSharedPhrasePositions(t *testing.T) {
+	const width, repetitions = 64, 1 << 16
+	var document, query strings.Builder
+	document.WriteString("gate ")
+	document.WriteString(strings.Repeat("hot ", repetitions))
+	query.WriteString(`+gate "hot"`)
+	for i := range width {
+		fmt.Fprintf(&document, "hot token%d ", i)
+		fmt.Fprintf(&query, ` "hot token%d"`, i)
+	}
+	query.WriteString(` "hot hot token0"`)
+	seg := loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+		{1, document.String(), int64(10)},
+		{2, "gate hot", int64(20)},
+		{3, "unrelated", nil},
+	}))
+	idx := NewIndex([]*Segment{seg}, nil)
+	pattern := []byte(query.String())
+	q := parseDAATTestQuery(t, string(pattern), ParserDefault, true)
+	const k = 10
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		var during, before runtime.MemStats
+		probes := 0
+		filter := &prefilter{docFilter: daatHeapProbeFilter{probe: func() {
+			probes++
+			if probes == 2 {
+				// The first PK has matched every optional phrase. The second
+				// membership check runs before any phrase cursors advance.
+				runtime.GC()
+				runtime.ReadMemStats(&during)
+			}
+		}}}
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		got, err := idx.SearchQuery(pattern, true, ParserDefault, algo, k, filter)
+		require.NoError(t, err)
+		require.Equal(t, 2, probes)
+		require.Equal(t, []any{int64(1), int64(2)}, pkslice(got))
+		want := denseDAATIndexResults(t, idx, q, algo, k, nil)
+		assertDAATResults(t, want, got)
+		retained := int64(during.HeapAlloc) - int64(before.HeapAlloc)
+		t.Logf("algo=%v: live heap growth during search = %d bytes", algo, retained)
+		// One 256 KiB positions array per optional phrase would hold 16 MiB.
+		// Allow headroom for cursor metadata, shared scratch, and the runtime.
+		require.Less(t, retained, int64(4<<20))
+	}
+}
+
 func BenchmarkDAATWide(b *testing.B) {
 	built, patterns := wideDAATFixture(b, 4096, 16)
 	seg := loadDAATTestSegment(b, built)
