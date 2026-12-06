@@ -166,6 +166,74 @@ func TestAlterCopyAffectedForeignKeyColumnsUsesFinalSourceTypes(t *testing.T) {
 		"a converted source must include the direct endpoint candidate and full transitive stored-generated closure, but exclude unrelated and virtual generated columns")
 }
 
+func TestAlterCopyPreservesLegacyTemporalGeneratedAssignment(t *testing.T) {
+	for _, tc := range []struct {
+		name, clause, column, operand string
+		scale                         int32
+		rounds, affected, rebind      bool
+	}{
+		{name: "comment", clause: "modify g bigint as (x) stored comment 'doc'", column: "g", operand: "x", scale: 3},
+		{name: "rename and reorder", clause: "change g renamed bigint as (x) stored after id", column: "renamed", operand: "x", scale: 3},
+		{name: "operand type change", clause: "modify x datetime(4)", column: "g", operand: "x", scale: 4, affected: true, rebind: true},
+		{name: "new expression", clause: "modify g bigint as (y) stored", column: "g", operand: "y", scale: 3, rounds: true, affected: true, rebind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newCheckAlterOptimizer(t, "create table check_t(id int primary key, x datetime(3), y datetime(3), g bigint as (x) stored, unique key (g))")
+			source := mock.ctxt.tables["check_t"]
+			source.Name2ColIndex = make(map[string]int32, len(source.Cols))
+			for i, col := range source.Cols {
+				col.ColId = uint64(i + 1)
+				source.Name2ColIndex[col.Name] = int32(i)
+			}
+			old := FindColumn(source.Cols, "g")
+			strict := old.GeneratedCol.Expr
+			legacy, err := makePlan2CastExpr(t.Context(), strict.GetF().Args[0], strict.Typ)
+			require.NoError(t, err)
+			old.GeneratedCol.Expr = legacy
+
+			p, err := runOneStmt(mock, t, "alter table check_t algorithm=copy, "+tc.clause)
+			require.NoError(t, err)
+			alter := p.GetDdl().GetAlterTable()
+			require.Equal(t, planpb.AlterTable_COPY, alter.AlgorithmType)
+			target := alter.CopyTableDef
+			affected, err := AlterCopyAffectedForeignKeyColumns(t.Context(), alter.TableDef, target, alter.ChangeTblColIdMap)
+			require.NoError(t, err)
+			_, keyAffected := affected[old.ColId]
+			require.Equal(t, tc.affected, keyAffected)
+			if !tc.rebind {
+				require.True(t, isCastOverload(FindColumn(target.Cols, tc.column).GeneratedCol.Expr, 0))
+			}
+
+			parent, err := WithAlterTableDDLReplay(t.Context(), mock.ctxt.DefaultDatabase(), alter.TableDef, target)
+			require.NoError(t, err)
+			if tc.rebind {
+				entry := ddlReplayForTable(parent, target.Name).columns[tc.column]
+				require.Nil(t, entry.generated, "this case must exercise the internal CREATE's fallback binder")
+			}
+			mock.ctxt.SetContext(parent)
+			rebuilt, err := runOneStmt(mock, t, alter.CreateTmpTableSql)
+			require.NoError(t, err)
+			cols := rebuilt.GetDdl().GetCreateTable().TableDef.Cols
+			expr := FindColumn(cols, tc.column).GeneratedCol.Expr
+			if tc.rounds {
+				require.True(t, isTemporalBigIntAssignmentWrapper(expr))
+			} else {
+				require.True(t, isCastOverload(expr, 0))
+			}
+			input := expr.GetF().Args[0]
+			require.Equal(t, tc.scale, input.Typ.Scale)
+			require.Equal(t, tc.operand, cols[input.GetCol().ColPos].Name)
+			require.Same(t, legacy, old.GeneratedCol.Expr)
+
+			// Even identical SQL cannot establish value preservation when the
+			// catalog and planned definitions differ in their cast boundary.
+			newBinding := *old.GeneratedCol
+			newBinding.Expr = strict
+			require.True(t, alterCopyGeneratedDefinitionMayChangeValues(old.GeneratedCol, &newBinding))
+		})
+	}
+}
+
 func TestAlterCopyAffectedForeignKeyColumnsIncludesChangedExpressions(t *testing.T) {
 	original := generatedDependencyTestTable()
 	changeColDefMap := make(map[uint64]*planpb.ColDef, len(original.Cols))
