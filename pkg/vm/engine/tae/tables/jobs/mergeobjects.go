@@ -62,6 +62,9 @@ type mergeObjectsTask struct {
 	did, tid          uint64
 	isTombstone       bool
 
+	createdOutputNames       []string
+	createdOutputsRegistered bool
+
 	level int8
 	note  string
 
@@ -195,9 +198,6 @@ func newMergeObjectsTask(
 	task.attrs = append(task.attrs, objectio.TombstoneAttr_CommitTs_Attr)
 	task.BaseTask = tasks.NewBaseTask(task, tasks.DataCompactionTask, ctx)
 
-	if task.targetObjSize > 0 {
-		task.arena = objectio.GetArena(objectio.ArenaLarge)
-	}
 	return
 }
 
@@ -436,6 +436,13 @@ func (task *mergeObjectsTask) PrepareNewWriter() *ioutil.BlockWriter {
 		task.rt.Fs,
 		task.arena,
 	)
+	// Register the name before any write can publish the output. Until the
+	// transaction entry is logged, cleanup remains owned by this task. Object
+	// stats are not fully populated until Sync, so derive the name from the same
+	// segment and sequence used to construct the writer.
+	outputID := objectio.NewObjectidWithSegmentIDAndNum(task.segmentID, task.num)
+	outputName := objectio.BuildObjectNameWithObjectID(outputID).String()
+	task.createdOutputNames = append(task.createdOutputNames, outputName)
 	if !task.isTombstone && task.schema.HasFakePK() {
 		writer.SetFakePK(uint16(task.schema.GetPrimaryKey().Idx))
 	}
@@ -480,28 +487,14 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 				zap.String("phase", phaseDesc),
 				zap.Error(err),
 			)
-			if task.commitEntry == nil || len(task.commitEntry.CreatedObjs) == 0 {
-				return
-			}
-			fs := task.rt.Fs
-			cleanup := func() error {
-				ctx, cancel := context.WithTimeoutCause(context.Background(), 2*time.Minute, moerr.CausePrepareRollback2)
-				defer cancel()
-				for _, obj := range task.commitEntry.CreatedObjs {
-					stat := objectio.ObjectStats(obj)
-					name := stat.ObjectName().String()
-					if deleteErr := fs.Delete(ctx, name); deleteErr != nil && !moerr.IsMoErrCode(deleteErr, moerr.ErrFileNotFound) {
-						logutil.Warnf("[MergeObjects] delete failed task output %s: %v", name, deleteErr)
-					}
-				}
-				return nil
-			}
-			// For IO tasks, dispatch by round robin; scope can be nil.
-			if _, scheduleErr := task.rt.Scheduler.ScheduleScopedFn(&tasks.Context{}, tasks.IOTask, nil, cleanup); scheduleErr != nil {
-				logutil.Warnf("[MergeObjects] schedule failed task output cleanup: %v", scheduleErr)
-				_ = cleanup()
-			}
 		}
+		// A panic unwinds with the named error still nil. Until the transaction
+		// entry is logged, this task owns every registered output on both error
+		// and panic paths.
+		if task.createdOutputsRegistered || len(task.createdOutputNames) == 0 {
+			return
+		}
+		dbutils.DeleteFiles(task.rt.Fs, task.createdOutputNames...)
 	}()
 	begin := time.Now()
 
@@ -520,6 +513,9 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 	if task.HasBigDelEvent() {
 		return moerr.NewInternalErrorNoCtxf("LockMerge give up in exec %v", task.Name())
 	}
+	if task.targetObjSize > 0 {
+		task.arena = objectio.GetArena(objectio.ArenaLarge)
+	}
 	phaseDesc = "1-DoMergeAndWrite"
 	if err = mergesort.DoMergeAndWrite(ctx, task.txn.String(), sortkeyPos, task); err != nil {
 		return err
@@ -534,9 +530,11 @@ func (task *mergeObjectsTask) Execute(ctx context.Context) (err error) {
 		task.transferTable,
 		task.rt,
 		task.isTombstone,
+		false,
 	); err != nil {
 		return err
 	}
+	task.createdOutputsRegistered = true
 
 	if task.isTombstone {
 		v2.TaskTombstoneMergeDurationHistogram.Observe(time.Since(begin).Seconds())
@@ -555,13 +553,25 @@ func HandleMergeEntryInTxn(
 	transferTable *mergesort.TransferTable,
 	rt *dbutils.Runtime,
 	isTombstone bool,
+	fromCN bool,
 ) (createdObjs []*catalog.ObjectEntry, err error) {
 	transferTableOwned := true
+	mutated, mutationPending, completed := false, false, false
 	defer func() {
-		if err != nil && transferTableOwned && transferTable != nil {
+		if transferTableOwned && transferTable != nil {
 			transferTable.Release()
 		}
+		if fromCN && !completed && (mutated || mutationPending) {
+			failure := err
+			if failure == nil {
+				failure = moerr.NewInternalErrorNoCtx("CN merge interrupted after catalog mutation")
+			}
+			txn.GetStore().SetRollbackOnly(failure)
+		}
 	}()
+	if len(entry.MergedObjs) == 0 {
+		return nil, moerr.NewInternalErrorNoCtx("merge has no source objects")
+	}
 
 	database, err := txn.GetDatabaseByID(entry.DbId)
 	if err != nil {
@@ -574,7 +584,6 @@ func HandleMergeEntryInTxn(
 
 	mergedObjs := make([]*catalog.ObjectEntry, 0, len(entry.MergedObjs))
 	createdObjs = make([]*catalog.ObjectEntry, 0, len(entry.CreatedObjs))
-	ids := make([]*common.ID, 0, len(entry.MergedObjs)*2)
 
 	// drop merged blocks and objects
 	for _, item := range entry.MergedObjs {
@@ -588,9 +597,13 @@ func HandleMergeEntryInTxn(
 			return nil, err
 		}
 		mergedObjs = append(mergedObjs, obj.GetMeta().(*catalog.ObjectEntry))
-		if err = rel.SoftDeleteObject(objID, isTombstone); err != nil {
+		mutationPending = true
+		err = rel.SoftDeleteObject(objID, isTombstone)
+		mutationPending = false
+		if err != nil {
 			return nil, err
 		}
+		mutated = true
 	}
 
 	sorted := false
@@ -626,6 +639,8 @@ func HandleMergeEntryInTxn(
 		createdObjs = append(createdObjs, obj.GetMeta().(*catalog.ObjectEntry))
 	}
 
+	// The constructor owns the transfer table, including on error or panic.
+	transferTableOwned = false
 	txnEntry, err := txnentries.NewMergeObjectsEntry(
 		ctx,
 		txn,
@@ -636,29 +651,23 @@ func HandleMergeEntryInTxn(
 		transferTable,
 		isTombstone,
 		rt,
+		fromCN,
 	)
-	// NewMergeObjectsEntry owns transferTable even when its preparation fails:
-	// its error path rolls the transfer state back before returning.
-	transferTableOwned = false
 	if err != nil {
 		return nil, err
 	}
 
-	if isTombstone {
-		if err = txn.LogTxnEntry(
-			entry.DbId, entry.TblId, txnEntry, nil, ids,
-		); err != nil {
+	entryRegistered := false
+	defer func() {
+		if !entryRegistered {
 			txnEntry.RollbackTransferState()
-			return nil, err
 		}
-	} else {
-		if err = txn.LogTxnEntry(
-			entry.DbId, entry.TblId, txnEntry, ids, nil,
-		); err != nil {
-			txnEntry.RollbackTransferState()
-			return nil, err
-		}
+	}()
+	if err = txn.LogTxnEntry(entry.DbId, entry.TblId, txnEntry, nil, nil); err != nil {
+		return nil, err
 	}
+	entryRegistered = true
+	completed = true
 
 	return createdObjs, nil
 }

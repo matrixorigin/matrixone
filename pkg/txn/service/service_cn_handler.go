@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/lockservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/util"
@@ -128,13 +129,25 @@ func (s *service) Write(ctx context.Context, request *txn.TxnRequest, response *
 	txnID := request.Txn.ID
 	txnCtx, _ := s.maybeAddTxn(request.Txn)
 
-	// only commit and rollback can held write Lock
-	if !txnCtx.mu.TryRLock() {
+	// Merge changes several catalog entries as one operation. Serialize it
+	// with other writes for this transaction as well as with commit/rollback.
+	exclusive := request.CNRequest.OpCode == uint32(api.OpCode_OpCommitMerge)
+	locked := false
+	if exclusive {
+		locked = txnCtx.mu.TryLock()
+	} else {
+		locked = txnCtx.mu.TryRLock()
+	}
+	if !locked {
 		util.LogTxnNotFoundOn(s.logger, request.Txn, s.shard)
 		response.TxnError = txn.WrapError(moerr.NewTNShardNotFound(ctx, "", request.GetTargetTN().ShardID), 0)
 		return nil
 	}
-	defer txnCtx.mu.RUnlock()
+	if exclusive {
+		defer txnCtx.mu.Unlock()
+	} else {
+		defer txnCtx.mu.RUnlock()
+	}
 
 	newTxn := txnCtx.getTxnLocked()
 	if !bytes.Equal(newTxn.ID, txnID) {

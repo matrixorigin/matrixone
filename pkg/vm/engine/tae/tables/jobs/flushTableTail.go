@@ -299,6 +299,21 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	)
 
 	phaseDesc := ""
+	mergedFilesRegistered := false
+	var snapshotSubtasks, tombstoneSnapshotSubtasks []*flushObjTask
+	defer func() {
+		if mergedFilesRegistered {
+			return
+		}
+		// Snapshot names can be reused. Roll back their catalog changes before
+		// deleting them, while the scheduled task still owns the input scopes.
+		if names := snapshotFileNames(snapshotSubtasks, tombstoneSnapshotSubtasks); len(names) > 0 {
+			task.txn.GetStore().AddRollbackFiles(names...)
+		}
+		if task.createdMergedObjectName != "" || task.createdMergedTombstoneName != "" {
+			dbutils.DeleteFiles(task.rt.Fs, task.createdMergedObjectName, task.createdMergedTombstoneName)
+		}
+	}()
 	defer func() {
 		if err != nil {
 			logutil.Error("[FLUSH-ERR]",
@@ -317,7 +332,6 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 
 	phaseDesc = "1-flushing appendable objects for snapshot"
 	inst := time.Now()
-	var snapshotSubtasks, tombstoneSnapshotSubtasks []*flushObjTask
 	snapshotsDone := false
 	defer func() {
 		// A panic can unwind Execute before it assigns err.
@@ -424,10 +438,16 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 		task.createdTombstoneHandles,
 		task.createdMergedTombstoneName,
 		task.rt,
+		snapshotFileNames(snapshotSubtasks, tombstoneSnapshotSubtasks),
 	)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if !mergedFilesRegistered {
+			txnEntry.RollbackTransferState()
+		}
+	}()
 	if err = task.txn.LogTxnEntry(
 		task.dbid,
 		task.rel.ID(),
@@ -437,6 +457,7 @@ func (task *flushTableTailTask) Execute(ctx context.Context) (err error) {
 	); err != nil {
 		return
 	}
+	mergedFilesRegistered = true
 	statNewFlushEntry := time.Since(inst)
 	/////////////////////
 
@@ -734,6 +755,13 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	if !isTombstone && schema.HasFakePK() {
 		writer.SetFakePK(uint16(schema.GetPrimaryKey().Idx))
 	}
+	// Register cleanup ownership before any write can publish the file. Sync
+	// may return an error after publication (for example, directory sync).
+	if isTombstone {
+		task.createdMergedTombstoneName = name.String()
+	} else {
+		task.createdMergedObjectName = name.String()
+	}
 	for _, bat := range writtenBatches {
 		_, err = writer.WriteBatch(bat)
 		if err != nil {
@@ -743,11 +771,6 @@ func (task *flushTableTailTask) mergeAObjs(ctx context.Context, isTombstone bool
 	_, _, err = writer.Sync(ctx)
 	if err != nil {
 		return err
-	}
-	if isTombstone {
-		task.createdMergedTombstoneName = name.String()
-	} else {
-		task.createdMergedObjectName = name.String()
 	}
 
 	sorted := false
@@ -913,6 +936,18 @@ func abortSnapshotWrites(groups ...[]*flushObjTask) {
 			}
 		}
 	}
+}
+
+func snapshotFileNames(groups ...[]*flushObjTask) []string {
+	var names []string
+	for _, group := range groups {
+		for _, subtask := range group {
+			if subtask != nil && subtask.attempted {
+				names = append(names, subtask.name.String())
+			}
+		}
+	}
+	return names
 }
 
 // For unit test

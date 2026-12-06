@@ -42,6 +42,7 @@ type flushObjTask struct {
 	schemaVer uint32
 	seqnums   []uint16
 	stat      objectio.ObjectStats
+	attempted bool
 
 	createAt    time.Time
 	partentTask string
@@ -167,6 +168,7 @@ func (task *flushObjTask) Execute(ctx context.Context) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	task.attempted = true
 	task.blocks, _, err = writer.Sync(ctx)
 	if err != nil {
 		return err

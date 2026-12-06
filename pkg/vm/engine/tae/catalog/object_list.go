@@ -197,6 +197,13 @@ func (l *ObjectList) GetObjectByID(objectID *objectio.ObjectId) (obj *ObjectEntr
 	return
 }
 
+func (l *ObjectList) containsObject(id *objectio.ObjectId) bool {
+	l.RLock()
+	defer l.RUnlock()
+	_, ok := l.objectID_index[*id]
+	return ok
+}
+
 /// write part
 
 func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntry {
@@ -258,6 +265,10 @@ func (l *ObjectList) UpdateReplayTs(entry *ObjectEntry, ts types.TS) *ObjectEntr
 func (l *ObjectList) modify(del, ins, updated *ObjectEntry) (deleted, replaced1, replaced2 bool) {
 	l.Lock()
 	defer l.Unlock()
+	return l.modifyLocked(del, ins, updated)
+}
+
+func (l *ObjectList) modifyLocked(del, ins, updated *ObjectEntry) (deleted, replaced1, replaced2 bool) {
 	oldIndex, existed := l.objectID_index[*ins.ID()]
 	l.objectID_index[*ins.ID()] = objectListIndex{
 		ts:    ins.ObjectListCommitTS(),
@@ -333,6 +344,14 @@ func (l *ObjectList) Set(object *ObjectEntry) {
 func (l *ObjectList) DropObjectByID(
 	objectID *objectio.ObjectId,
 	txn txnif.TxnReader,
+) (*ObjectEntry, bool, error) {
+	return l.dropObjectByID(objectID, txn, false)
+}
+
+func (l *ObjectList) dropObjectByID(
+	objectID *objectio.ObjectId,
+	txn txnif.TxnReader,
+	deleteByCN bool,
 ) (
 	droppedObj *ObjectEntry,
 	isNew bool,
@@ -356,14 +375,36 @@ func (l *ObjectList) DropObjectByID(
 	if err := obj.CreateNode.CheckConflict(txn); err != nil {
 		return nil, false, err
 	}
-	droppedObj, updatedCEntry, isNew := obj.GetDropEntry(txn)
-	if !isNew && obj.IsCreating() {
-		tableDesc := fmt.Sprintf("%v-%s", obj.table.ID, obj.table.GetLastestSchema(false).Name)
-		logutil.Error("DropObjectByID IsCreating", zap.String("obj", objectID.ShortStringEx()), zap.String("table", tableDesc))
+	return l.dropObjectIfCurrent(obj, txn, deleteByCN)
+}
+
+func (l *ObjectList) dropObjectIfCurrent(
+	obj *ObjectEntry,
+	txn txnif.TxnReader,
+	deleteByCN bool,
+) (droppedObj *ObjectEntry, isNew bool, err error) {
+	// Conflict checks can wait, and another transaction may have dropped the
+	// object in the meantime. Publish only if the checked version is current.
+	l.Lock()
+	defer l.Unlock()
+	objectID := obj.ID()
+	index, ok := l.objectID_index[*objectID]
+	if !ok {
+		return nil, false, moerr.GetOkExpectedEOB()
+	}
+	current := l.getNodesSnap(l.loadTree(), index, objectID, true)
+	if len(current) == 0 || current[0] != obj {
+		return nil, false, txnif.ErrTxnWWConflict
+	}
+	if obj.IsCreating() && obj.CreateNode.Txn != nil && txn.GetID() == obj.CreateNode.Txn.GetID() {
+		// Do not publish object metadata or acquire the table lock while holding
+		// the object-list lock for an unsupported same-transaction drop.
+		logutil.Error("DropObjectByID IsCreating", zap.String("obj", objectID.ShortStringEx()), zap.Uint64("tableID", obj.table.ID))
 		return nil, false, moerr.NewNYINoCtx("DropObjectByID creating obj.")
 	}
+	droppedObj, updatedCEntry, isNew := obj.GetDropEntry(txn, deleteByCN)
 	// insert the D Entry and update the C Entry
-	l.modify(nil, droppedObj, updatedCEntry)
+	l.modifyLocked(nil, droppedObj, updatedCEntry)
 	return
 }
 
