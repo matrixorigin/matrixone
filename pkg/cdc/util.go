@@ -101,6 +101,37 @@ func extractRowFromEveryVector(
 	return nil
 }
 
+// extractProjectedRowFromEveryVector gets the rowIndex row from the vectors
+// selected by srcIdx: row slot j is decoded from vector srcIdx[j]. The sql
+// sink drops generated columns from its statements and must not decode their
+// vectors either, because some admissible generated payloads (geometry) have
+// no extractor case and would fail rows that otherwise replicate fine.
+func extractProjectedRowFromEveryVector(
+	ctx context.Context,
+	dataSet *batch.Batch,
+	rowIndex int,
+	row []any,
+	srcIdx []int,
+) error {
+	for j := 0; j < len(row); j++ {
+		vec := dataSet.Vecs[srcIdx[j]]
+		rowIndexBackup := rowIndex
+		if vec.IsConstNull() {
+			row[j] = nil
+			continue
+		}
+		if vec.IsConst() {
+			rowIndex = 0
+		}
+
+		if err := extractRowFromVector(ctx, vec, j, row, rowIndex); err != nil {
+			return err
+		}
+		rowIndex = rowIndexBackup
+	}
+	return nil
+}
+
 // extractRowFromVector gets the rowIndex row from the i vector
 func extractRowFromVector(ctx context.Context, vec *vector.Vector, i int, row []any, rowIndex int) error {
 	if !vector.SupportsAny(vec.GetType().Oid) {
@@ -122,9 +153,39 @@ func convertColIntoSql(
 	ctx context.Context,
 	data any,
 	typ *types.Type,
-	sqlBuff []byte) ([]byte, error) {
-	// a timestamp is written in UTC
-	return types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	sqlBuff []byte,
+	allowNonFinite bool,
+) ([]byte, error) {
+	// A timestamp is written in UTC. For MatrixOne's ordinary FLOAT and
+	// DOUBLE columns, reuse the shared exact BIT_CAST representation for
+	// NaN and infinity. Narrow scalar floats remain finite-only.
+	start := len(sqlBuff)
+	var out []byte
+	var err error
+	if allowNonFinite && typ.Oid.IsFloat() && !typ.Oid.IsLowPrecisionFloat() {
+		out, err = types.AppendMOSQLLiteral(sqlBuff, *typ, data)
+	} else {
+		out, err = types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	}
+	if err != nil {
+		return out, err
+	}
+	if typ.Oid.IsFloat() {
+		// The portable renderer uses strconv.AppendFloat, whose three
+		// non-finite tokens are not SQL literals. No other supported
+		// floating-point value renders as one of these tokens. Reject
+		// them before dispatch for portable destinations, narrow floats,
+		// and keys whose SQL match predicates cannot prove exact identity.
+		switch string(out[start:]) {
+		case "NaN", "+Inf", "-Inf":
+			return out[:start], moerr.NewNotSupportedf(ctx, "CDC cannot preserve non-finite %s for this sink column or key", typ.Oid)
+		case "-0":
+			// The bare spelling -0 binds as integer zero and discards
+			// the sign before the destination can store it.
+			out = append(out, 'e', '0')
+		}
+	}
+	return out, nil
 }
 
 func appendByte(buf []byte, d byte) []byte {
@@ -228,8 +289,15 @@ func makeMysqlConfig(user, password string, ip string, port int, timeout string)
 	// The driver applies Params on every physical connection after the
 	// handshake (and therefore after the server-side init_connect), so each
 	// pooled or reconnected sink session uses the lexical dialect assumed by
-	// convertColIntoSql.
-	cfg.Params = map[string]string{"sql_mode": sinkSessionSQLModeExpr}
+	// convertColIntoSql, and the UTC zone that extractRowFromEveryVector
+	// renders timestamps in: a zone-free UTC literal must be parsed as the
+	// same instant by the target, whatever the server or account default
+	// time zone is (the embedded default is the host's non-UTC zone, and
+	// MySQL targets parse per session).
+	cfg.Params = map[string]string{
+		"sql_mode":  sinkSessionSQLModeExpr,
+		"time_zone": "'+00:00'",
+	}
 	return cfg, nil
 }
 
