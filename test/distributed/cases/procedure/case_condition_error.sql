@@ -130,6 +130,18 @@ delete from effects;
 create procedure p_case_noelse() 'BEGIN INSERT INTO effects VALUES(1,''before''); CASE 2 WHEN 1 THEN INSERT INTO effects VALUES(2,''wrong_then''); END CASE; INSERT INTO effects VALUES(3,''after''); END';
 call p_case_noelse();
 select * from effects order by id;
+-- The inner CASE miss stops both procedures and preserves both completed
+-- writes. In an explicit transaction the failed CALL still rolls back.
+delete from effects;
+create procedure p_case_nested() 'BEGIN INSERT INTO effects VALUES(10,''outer_before''); CALL p_case_noelse(); INSERT INTO effects VALUES(11,''outer_after''); END';
+call p_case_nested();
+select * from effects order by id;
+delete from effects;
+begin;
+call p_case_nested();
+select * from effects order by id;
+rollback;
+drop procedure p_case_nested;
 drop procedure p_case_noelse;
 
 drop database if exists case_cond_error;

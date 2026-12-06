@@ -132,5 +132,21 @@ Case not found for CASE statement
 select * from effects order by id;
 ➤ id[4,32,0]  ¦  stage[12,20,0]  𝄀
 1  ¦  before
+delete from effects;
+create procedure p_case_nested() 'BEGIN INSERT INTO effects VALUES(10,''outer_before''); CALL p_case_noelse(); INSERT INTO effects VALUES(11,''outer_after''); END';
+call p_case_nested();
+Case not found for CASE statement
+select * from effects order by id;
+➤ id[4,32,0]  ¦  stage[12,20,0]  𝄀
+1  ¦  before  𝄀
+10  ¦  outer_before
+delete from effects;
+begin;
+call p_case_nested();
+Case not found for CASE statement
+select * from effects order by id;
+➤ id[4,32,0]  ¦  stage[12,20,0]
+rollback;
+drop procedure p_case_nested;
 drop procedure p_case_noelse;
 drop database if exists case_cond_error;
