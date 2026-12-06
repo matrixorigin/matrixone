@@ -17,22 +17,37 @@ package plan
 import (
 	"testing"
 
+	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
 
 type equalityBoundContext struct {
 	CompilerContext
-	rows  uint64
-	total uint64
-	calls int
+	rows        uint64
+	total       uint64
+	calls       int
+	frequencies engine.IndexPrefixFrequencies
 }
 
 func (c *equalityBoundContext) BoundEqualityRows(*plan.TableDef, *plan.ColDef, *plan.Expr) (uint64, uint64) {
 	c.calls++
 	return c.rows, c.total
+}
+
+func (c *equalityBoundContext) IndexPrefixStats(*plan.TableDef) engine.IndexPrefixFrequencies {
+	return c.frequencies
+}
+
+func indexPrefixHashForTest(t *testing.T, builder *QueryBuilder, lit *plan.Expr) uint64 {
+	t.Helper()
+	key, err := bindFuncExprAndConstFold(builder.GetContext(), builder.compCtx.GetProcess(), "serial_full", []*plan.Expr{lit})
+	require.NoError(t, err)
+	require.NotNil(t, key.GetLit())
+	return xxhash.Sum64String(key.GetLit().GetSval())
 }
 
 func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
@@ -92,4 +107,77 @@ func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
 		require.Equal(t, 0.5, builder.tightenIndexedEquality(node, eq(0), 100000))
 	}
 	require.Equal(t, equalityRowBoundAttempts, ctx.calls)
+}
+
+func TestIndexedEqualityPrefixFrequencyBounds(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_varchar)}
+	node := &plan.Node{
+		ObjRef:      &plan.ObjectRef{Obj: 100001},
+		BindingTags: []int32{1},
+		TableDef: &plan.TableDef{
+			TblId: 100001, TableType: catalog.SystemOrdinaryRel,
+			Cols:          []*plan.ColDef{{Name: "group_id", Typ: typ}, {Name: "other", Typ: typ}},
+			Indexes:       []*plan.IndexDef{{TableExist: true, Parts: []string{"group_id", "other"}}},
+			Name2ColIndex: map[string]int32{"group_id": 0, "other": 1},
+		},
+	}
+	newExpr := func(value string, reverse bool) *plan.Expr {
+		constant := makePlan2StringConstExprWithType(value)
+		constant.Typ = typ
+		column := GetColExpr(typ, 1, 0)
+		column.GetCol().Name = "group_id"
+		args := []*plan.Expr{column, constant}
+		if reverse {
+			args[0], args[1] = args[1], args[0]
+		}
+		return &plan.Expr{Selectivity: 0.5, Expr: &plan.Expr_F{F: &plan.Function{
+			Func: &plan.ObjectRef{ObjName: "="}, Args: args,
+		}}}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		literal       string
+		tableRows     float64
+		frequent      map[string]uint64
+		maxError      uint64
+		metadataRows  uint64
+		metadataTotal uint64
+		want          float64
+		wantCalls     int
+		reverse       bool
+	}{
+		{name: "exact rare bound", literal: "rare", tableRows: 100000, frequent: map[string]uint64{"rare": 8000, "hot": 92000}, want: 0.08},
+		{name: "untracked key uses error upper bound", literal: "rare", tableRows: 100000, frequent: map[string]uint64{"hot": 90000}, maxError: 50, want: 0.0005},
+		{name: "invalid summary falls back", literal: "rare", tableRows: 100000, frequent: map[string]uint64{"rare": 8000, "hot": 92000}, maxError: 1000, metadataRows: 8000, metadataTotal: 100000, want: 0.08, wantCalls: 1},
+		{name: "hot key does not tighten", literal: "hot", tableRows: 100000, frequent: map[string]uint64{"rare": 10000, "hot": 90000}, want: 0.5, wantCalls: 1},
+		{name: "smaller stale table size bounds ratio", literal: "rare", tableRows: 50000, frequent: map[string]uint64{"rare": 8000, "hot": 92000}, want: 0.16},
+		{name: "reversed literal uses same bound", literal: "rare", tableRows: 100000, frequent: map[string]uint64{"rare": 8000, "hot": 92000}, want: 0.08, reverse: true},
+		{name: "missing summary falls back", literal: "rare", tableRows: 100000, metadataRows: 8000, metadataTotal: 100000, want: 0.08, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			ctx := &equalityBoundContext{CompilerContext: mock.CurrentContext(), rows: tc.metadataRows, total: tc.metadataTotal}
+			builder := &QueryBuilder{compCtx: ctx}
+			rareHash := indexPrefixHashForTest(t, builder, newExpr("rare", false).GetF().Args[1])
+			hotHash := indexPrefixHashForTest(t, builder, newExpr("hot", false).GetF().Args[1])
+			if tc.frequent != nil {
+				frequent := make(map[uint64]uint64, len(tc.frequent))
+				for key, count := range tc.frequent {
+					hash := rareHash
+					if key == "hot" {
+						hash = hotHash
+					}
+					frequent[hash] = count
+				}
+				ctx.frequencies = engine.IndexPrefixFrequencies{
+					"group_id": {Rows: 100000, Frequent: frequent, MaxError: tc.maxError},
+				}
+			}
+			expr := newExpr(tc.literal, tc.reverse)
+			require.InDelta(t, tc.want, builder.tightenIndexedEquality(node, expr, tc.tableRows), 1e-12)
+			require.InDelta(t, tc.want, builder.tightenIndexedEquality(node, expr, tc.tableRows), 1e-12)
+			require.Equal(t, tc.wantCalls, ctx.calls)
+		})
+	}
 }

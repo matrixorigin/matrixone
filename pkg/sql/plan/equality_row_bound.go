@@ -15,10 +15,12 @@
 package plan
 
 import (
+	"github.com/cespare/xxhash/v2"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 )
 
 const equalityRowBoundAttempts = 4
@@ -77,6 +79,13 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	if builder.equalityRowBounds == nil {
 		builder.equalityRowBounds = make(map[*plan.Expr]float64)
 	}
+	if bound, snapshotRows, observed := builder.observedIndexedEqualityRows(node, def, expr); observed && bound < snapshotRows {
+		tightened := min(selection, float64(max(bound, 1))/min(tableRows, float64(snapshotRows)))
+		if tightened < selection {
+			builder.equalityRowBounds[expr] = tightened
+			return tightened
+		}
+	}
 	bound, snapshotRows := provider.BoundEqualityRows(node.TableDef, def, expr)
 	if bound < snapshotRows {
 		// Cached global statistics can lag this snapshot. A difference in
@@ -85,6 +94,42 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	}
 	builder.equalityRowBounds[expr] = selection
 	return selection
+}
+
+// observedIndexedEqualityRows reads the same immutable ANALYZE prefix summary
+// used by point-index ranking. Bounds remain conservative for untracked keys.
+func (builder *QueryBuilder) observedIndexedEqualityRows(node *plan.Node, def *plan.ColDef, expr *plan.Expr) (uint64, uint64, bool) {
+	reader, ok := builder.compCtx.(interface {
+		IndexPrefixStats(table *plan.TableDef) engine.IndexPrefixFrequencies
+	})
+	if !ok {
+		return 0, 0, false
+	}
+	dist := reader.IndexPrefixStats(node.TableDef)[def.Name]
+	if dist == nil || dist.Rows == 0 || !dist.ValidFrequencies() {
+		return 0, 0, false
+	}
+	fn := expr.GetF()
+	if fn == nil || len(fn.Args) != 2 {
+		return 0, 0, false
+	}
+	literal := fn.Args[1]
+	if literal.GetCol() != nil {
+		literal = fn.Args[0]
+	}
+	if literal.GetLit() == nil || literal.GetLit().Isnull {
+		return 0, 0, false
+	}
+	key, err := bindFuncExprAndConstFold(builder.GetContext(), builder.compCtx.GetProcess(), "serial_full", []*plan.Expr{literal})
+	if err != nil || key.GetLit() == nil || key.GetLit().Isnull {
+		return 0, 0, false
+	}
+	packed, ok := key.GetLit().Value.(*plan.Literal_Sval)
+	if !ok {
+		return 0, 0, false
+	}
+	_, upper := dist.Bounds(xxhash.Sum64String(packed.Sval))
+	return upper, dist.Rows, true
 }
 
 func leadingRegularIndexEquality(indexes []*plan.IndexDef, table *plan.TableDef, name string, fn *plan.Function) bool {
