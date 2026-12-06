@@ -26,8 +26,10 @@ import (
 
 // BenchmarkCountFill measures COUNT(*) and COUNT(col) per input row. A grouped
 // aggregate fills in chunks of hashmap.UnitLimit rows; a scalar aggregate
-// fills one group in bulk. The groups come permuted, or in runs of 32 rows
-// of one group. The small batches are the ones a filter leaves behind.
+// fills one group in bulk. The groups come permuted, in runs of 32 rows of
+// one group, or sorted. The small batches are the ones a filter leaves
+// behind. The column has no NULLs, one every 17th row, one every 1000th row,
+// or is a constant or a constant NULL.
 func BenchmarkCountFill(b *testing.B) {
 	const rows = 8192
 	type shape struct {
@@ -36,11 +38,13 @@ func BenchmarkCountFill(b *testing.B) {
 		order         string
 	}
 	shapes := []shape{{"scalar", 0, rows, "bulk"}}
-	for _, groups := range []int{1, 4, 31, 32, 256, 8192, 1 << 20} {
+	for _, groups := range []int{1, 4, 8, 9, 32, 256, 8192, 1 << 20} {
 		shapes = append(shapes, shape{fmt.Sprintf("groups=%d", groups), groups, hashmap.UnitLimit, "permuted"})
 	}
 	shapes = append(shapes,
+		shape{"groups=4/runs", 4, hashmap.UnitLimit, "runs"},
 		shape{"groups=256/runs", 256, hashmap.UnitLimit, "runs"},
+		shape{"groups=256/sorted", 256, hashmap.UnitLimit, "sorted"},
 		shape{"groups=8192/runs", 8192, hashmap.UnitLimit, "runs"},
 		shape{"groups=4/batch=1", 4, 1, "permuted"},
 		shape{"groups=4/batch=8", 4, 8, "permuted"},
@@ -48,7 +52,7 @@ func BenchmarkCountFill(b *testing.B) {
 		shape{"groups=8192/batch=8", 8192, 8, "permuted"},
 		shape{"groups=4/batch=8192", 4, rows, "permuted"},
 	)
-	for _, mode := range []string{"star", "column", "nullable", "constant", "null"} {
+	for _, mode := range []string{"star", "column", "nullable", "sparse", "constant", "null"} {
 		for _, tc := range shapes {
 			b.Run(mode+"/"+tc.name, func(b *testing.B) {
 				mp := mpool.MustNewZero()
@@ -66,7 +70,8 @@ func BenchmarkCountFill(b *testing.B) {
 				default:
 					vec = vector.NewVec(typ, mp)
 					for row := range rows {
-						if err := vector.AppendFixed(vec, types.Decimal64(row), mode == "nullable" && row%17 == 0, mp); err != nil {
+						isNull := mode == "nullable" && row%17 == 0 || mode == "sparse" && row%1000 == 0
+						if err := vector.AppendFixed(vec, types.Decimal64(row), isNull, mp); err != nil {
 							b.Fatal(err)
 						}
 					}
@@ -91,8 +96,11 @@ func BenchmarkCountFill(b *testing.B) {
 					batches[bi] = make([]uint64, rows)
 					for i := range batches[bi] {
 						group := (bi*rows + (1999*i)%rows) % n
-						if tc.order == "runs" {
+						switch tc.order {
+						case "runs":
 							group = (i / 32) % n
+						case "sorted":
+							group = i * n / rows
 						}
 						batches[bi][i] = uint64(group) + 1
 					}

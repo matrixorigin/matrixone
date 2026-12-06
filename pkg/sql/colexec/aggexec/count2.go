@@ -138,125 +138,159 @@ func (exec *countColumnExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) e
 	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
-const (
-	// countLocalSlots is the size of a local table. Slot 0 takes the rows
-	// that do not count; slot g takes group id g.
-	countLocalSlots = 32
-	countLocalMask  = countLocalSlots - 1
-	// countLocalGroups is the largest state that BatchFill counts through
-	// local tables. With so few groups a group often repeats in adjacent
-	// rows, and each increment of a count in the state would wait for the
-	// store of the one before.
-	countLocalGroups = countLocalSlots - 1
-	// countLocalMinRows is the batch size from which the tables pay for
-	// their setup and merge.
-	countLocalMinRows = 16
-	// countLocalMaxRows keeps the uint16 counters of the four tables, which
-	// take the rows in turn, from wrapping.
-	countLocalMaxRows = 1 << 16
-)
-
-// countLocal reports whether BatchFill counts a batch of this many rows
-// through local tables.
-func (ae *aggExec) countLocal(rows int) bool {
-	return rows >= countLocalMinRows && len(ae.state) == 1 && ae.state[0].length <= countLocalGroups
-}
-
-// addLocalCounts adds the four local tables to the state.
-func (ae *aggExec) addLocalCounts(local *[4][countLocalSlots]uint16) {
-	vals := chunkArr[int64](ae.state[0].vecs[0])
-	for g := range vals[:ae.state[0].length] {
-		vals[g] += int64(local[0][g+1]) + int64(local[1][g+1]) + int64(local[2][g+1]) + int64(local[3][g+1])
-	}
-}
+// countPackedGroups is the largest state that countPacked counts: one byte
+// of a register for each group.
+const countPackedGroups = 8
 
 // countRows adds one to the count of each group in groups that is matched.
 // It is the COUNT of a batch without NULLs: COUNT(*), and COUNT(col) when the
 // batch of col has none.
+//
+// Adding one to a group's count in the state waits for the add before it to
+// the same count, so rows of one group in a row count several times slower
+// than rows of different groups. A state in one chunk therefore keeps the
+// counts that repeat in registers: countPacked for a few groups, which repeat
+// whatever their order, and countRuns otherwise.
 func (ae *aggExec) countRows(groups []uint64) {
-	if !ae.countLocal(len(groups)) {
-		lastX := -1
-		var vals []int64
-		for _, group := range groups {
-			if group == GroupNotMatched {
-				continue
-			}
-			g := group - 1
-			x := int(g >> aggBatchSizeShift)
-			if x != lastX {
-				lastX = x
-				vals = chunkArr[int64](ae.state[x].vecs[0])
-			}
-			vals[g&aggBatchSizeMask]++
+	if len(ae.state) == 1 {
+		vals := chunkArr[int64](ae.state[0].vecs[0])[:ae.state[0].length]
+		if len(vals) <= countPackedGroups {
+			countPacked(vals, groups)
+		} else {
+			countRuns(vals, groups)
 		}
 		return
 	}
-	for len(groups) > 0 {
-		part := groups[:min(len(groups), countLocalMaxRows)]
-		groups = groups[len(part):]
-		var local [4][countLocalSlots]uint16
-		i := 0
-		for ; i+4 <= len(part); i += 4 {
-			local[0][part[i]&countLocalMask]++
-			local[1][part[i+1]&countLocalMask]++
-			local[2][part[i+2]&countLocalMask]++
-			local[3][part[i+3]&countLocalMask]++
+	lastX := -1
+	var vals []int64
+	for _, group := range groups {
+		if group == GroupNotMatched {
+			continue
 		}
-		for ; i < len(part); i++ {
-			local[0][part[i]&countLocalMask]++
+		g := group - 1
+		x := int(g >> aggBatchSizeShift)
+		if x != lastX {
+			lastX = x
+			vals = chunkArr[int64](ae.state[x].vecs[0])
 		}
-		ae.addLocalCounts(&local)
+		vals[g&aggBatchSizeMask]++
 	}
 }
 
-// countLocalKey is the local table slot of a row: its group, or slot 0 when
-// the row is NULL.
-func countLocalKey(nulls *bitmap.Bitmap, row uint64, group uint64) uint64 {
-	if nulls.Contains(row) {
-		return 0
+// countPacked counts the rows of at most countPackedGroups groups in the
+// bytes of two registers, which take the rows in turn, and adds the bytes to
+// vals before one can pass 255. An unmatched row shifts its one out of the
+// register.
+func countPacked(vals []int64, groups []uint64) {
+	for len(groups) > 0 {
+		part := groups[:min(len(groups), 2*math.MaxUint8)]
+		groups = groups[len(part):]
+		var even, odd uint64
+		i := 0
+		for ; i+2 <= len(part); i += 2 {
+			even += 1 << ((part[i] - 1) << 3)
+			odd += 1 << ((part[i+1] - 1) << 3)
+		}
+		if i < len(part) {
+			even += 1 << ((part[i] - 1) << 3)
+		}
+		for g := range vals {
+			vals[g] += int64(even>>(uint(g)<<3)&math.MaxUint8) + int64(odd>>(uint(g)<<3)&math.MaxUint8)
+		}
 	}
-	return group & countLocalMask
+}
+
+// countRuns counts into vals, one state chunk, four rows at a time. Four
+// rows of the group before them, or of one group, only lengthen a run that a
+// register counts; any other four rows each add one to their group.
+func countRuns(vals []int64, groups []uint64) {
+	var prev uint64 // the group of the last run
+	var run int64   // its rows not yet in vals
+	i := 0
+	for ; i+4 <= len(groups); i += 4 {
+		a, b, c, d := groups[i], groups[i+1], groups[i+2], groups[i+3]
+		if (a^prev)|(b^prev)|(c^prev)|(d^prev) == 0 {
+			run += 4
+			continue
+		}
+		if run != 0 {
+			if prev != GroupNotMatched {
+				vals[prev-1] += run
+			}
+			run = 0
+		}
+		if (a^b)|(a^c)|(a^d) == 0 {
+			prev, run = a, 4
+			continue
+		}
+		if a != GroupNotMatched {
+			vals[a-1]++
+		}
+		if b != GroupNotMatched {
+			vals[b-1]++
+		}
+		if c != GroupNotMatched {
+			vals[c-1]++
+		}
+		if d != GroupNotMatched {
+			vals[d-1]++
+		}
+	}
+	if run != 0 && prev != GroupNotMatched {
+		vals[prev-1] += run
+	}
+	for _, group := range groups[i:] {
+		if group != GroupNotMatched {
+			vals[group-1]++
+		}
+	}
 }
 
 // countNonNullRows adds one to the count of each group in groups that is
 // matched and whose row, offset+i, is not in nulls. It is the COUNT(col) of
-// a batch that has NULLs.
+// a batch that has NULLs. It takes the rows of one bitmap word at a time: a
+// word without NULLs counts as a batch without NULLs does.
 func (ae *aggExec) countNonNullRows(groups []uint64, offset int, nulls *bitmap.Bitmap) {
-	if !ae.countLocal(len(groups)) {
-		lastX := -1
-		var vals []int64
+	for len(groups) > 0 {
+		bit := uint(offset) & 63
+		part := groups[:min(len(groups), 64-int(bit))]
+		// Bit i of word is row i of part.
+		word := nulls.Word(offset>>6) >> bit
+		if word == 0 {
+			ae.countRows(part)
+		} else {
+			ae.countRowsExcept(part, word)
+		}
+		groups = groups[len(part):]
+		offset += len(part)
+	}
+}
+
+// countRowsExcept adds one to the count of each group in groups, at most 64
+// rows, that is matched and whose bit in nulls is clear.
+func (ae *aggExec) countRowsExcept(groups []uint64, nulls uint64) {
+	if len(ae.state) == 1 {
+		vals := chunkArr[int64](ae.state[0].vecs[0])
 		for i, group := range groups {
-			if group == GroupNotMatched || nulls.Contains(uint64(offset+i)) {
-				continue
+			if group != GroupNotMatched {
+				vals[group-1] += int64(^nulls >> uint(i) & 1)
 			}
-			g := group - 1
-			x := int(g >> aggBatchSizeShift)
-			if x != lastX {
-				lastX = x
-				vals = chunkArr[int64](ae.state[x].vecs[0])
-			}
-			vals[g&aggBatchSizeMask]++
 		}
 		return
 	}
-	row := uint64(offset)
-	for len(groups) > 0 {
-		part := groups[:min(len(groups), countLocalMaxRows)]
-		groups = groups[len(part):]
-		var local [4][countLocalSlots]uint16
-		i := 0
-		for ; i+4 <= len(part); i += 4 {
-			local[0][countLocalKey(nulls, row, part[i])]++
-			local[1][countLocalKey(nulls, row+1, part[i+1])]++
-			local[2][countLocalKey(nulls, row+2, part[i+2])]++
-			local[3][countLocalKey(nulls, row+3, part[i+3])]++
-			row += 4
+	lastX := -1
+	var vals []int64
+	for i, group := range groups {
+		if group == GroupNotMatched {
+			continue
 		}
-		for ; i < len(part); i++ {
-			local[0][countLocalKey(nulls, row, part[i])]++
-			row++
+		g := group - 1
+		x := int(g >> aggBatchSizeShift)
+		if x != lastX {
+			lastX = x
+			vals = chunkArr[int64](ae.state[x].vecs[0])
 		}
-		ae.addLocalCounts(&local)
+		vals[g&aggBatchSizeMask] += int64(^nulls >> uint(i) & 1)
 	}
 }
 
