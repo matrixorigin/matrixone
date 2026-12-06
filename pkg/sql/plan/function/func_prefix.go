@@ -114,7 +114,7 @@ func (op *implPrefixIn) init(rvec *vector.Vector, mp *mpool.MPool) error {
 	}()
 
 	for i := 0; i < rvec.Length(); i++ {
-		rval := bytes.Clone(rvec.GetBytesAt(i))
+		rval := rvec.CloneBytesAt(i)
 		if vlen == 0 || !bytes.HasPrefix(rval, op.vals[vlen-1]) {
 			op.vals[vlen] = rval
 			vlen++
