@@ -778,9 +778,6 @@ func (l *store) startReplicas(ctx context.Context) error {
 				}
 			}
 		} else {
-			if err := l.snapshotMgr.ReconcileInterruptedExport(rec.ShardID, rec.ReplicaID); err != nil {
-				return err
-			}
 			if !rec.NonVoting {
 				if err := l.startReplica(rec.ShardID, rec.ReplicaID, nil, false); err != nil {
 					return err
@@ -886,6 +883,14 @@ func (l *store) openDataReplicaLocked(shardID, replicaID uint64,
 	for _, rec := range l.mu.metadata.Shards {
 		if rec.ShardID == shardID && rec.ReplicaID == replicaID && rec.Retiring {
 			return dragonboat.ErrShardNotFound
+		}
+	}
+	// store.mu keeps new exports out while we recover abandoned files.
+	// An unresolved export may still belong to the previous worker. Let
+	// Dragonboat confirm that worker has stopped before scheduling its cleanup.
+	if !l.snapshotMgr.HasUnresolvedExport(shardID, replicaID) {
+		if err := l.snapshotMgr.ReconcileInterruptedExport(shardID, replicaID); err != nil {
+			return err
 		}
 	}
 	cfg := getRaftConfig(shardID, replicaID)
