@@ -981,12 +981,8 @@ const (
 	// Slot 650 stays unassigned after the IVF runtime revert.
 	NOT_NULL_ASSERT = 651
 
-	// Internal: the binder splits AVG into SUM and a row count and finishes
-	// it with this function (aggexec.AvgFromSum).
-	AVG_FROM_SUM = 652
-
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 653
+	FUNCTION_END_NUMBER = 652
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1205,7 +1201,6 @@ var functionIdRegister = map[string]int32{
 	"assert":                         ASSERT,
 	"_check_constraint_assert":       CHECK_CONSTRAINT_ASSERT,
 	"_not_null_assert":               NOT_NULL_ASSERT,
-	"_avg_from_sum":                  AVG_FROM_SUM,
 	"_load_fk_ignore_check":          LOAD_FK_IGNORE_CHECK,
 	"_fk_ignore_check":               FK_IGNORE_CHECK,
 	"bit_length":                     BIT_LENGTH,
