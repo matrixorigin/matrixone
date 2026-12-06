@@ -278,6 +278,30 @@ func TestBuildCreateUniqueIndexDuplicateCheckSQL(t *testing.T) {
 		require.Equal(t, "SELECT `order`,`id` FROM `test`.`orders` WHERE `order` IS NOT NULL AND `id` IS NOT NULL GROUP BY `order`,`id` HAVING count(*) > 1 LIMIT 1", sql)
 	})
 
+	t.Run("enum keys use physical ordinal", func(t *testing.T) {
+		tableDef := &planpb.TableDef{Name: "orders", Cols: []*planpb.ColDef{
+			{Name: "state", Typ: planpb.Type{Id: int32(types.T_enum)}},
+			{Name: "id", Typ: planpb.Type{Id: int32(types.T_int64)}},
+		}}
+		for _, format := range []uint32{collation.KeyFormatLegacy, collation.KeyFormatV1} {
+			single, err := buildCreateUniqueIndexDuplicateCheckSQL("test", tableDef, &planpb.IndexDef{
+				Parts: []string{"state"}, Unique: true, KeyFormat: format,
+			})
+			require.NoError(t, err)
+			require.Contains(t, single, "GROUP BY cast(`state` as unsigned)")
+
+			composite, err := buildCreateUniqueIndexDuplicateCheckSQL("test", tableDef, &planpb.IndexDef{
+				Parts: []string{"state", "id"}, Unique: true, KeyFormat: format,
+			})
+			require.NoError(t, err)
+			key := "serial(`state`,`id`)"
+			if format == collation.KeyFormatV1 {
+				key = "physical_serial(`state`,`id`)"
+			}
+			require.Contains(t, composite, "GROUP BY "+key)
+		}
+	})
+
 	t.Run("prefix column", func(t *testing.T) {
 		indexDef := &planpb.IndexDef{
 			IndexName:       "u_order",
