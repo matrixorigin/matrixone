@@ -148,6 +148,7 @@ func main() {
 		runner.appendReadAndTimeTravelCase,
 		runner.partitionFilterCase,
 		runner.yearPartitionDateCase,
+		runner.identityPartitionDateCase,
 		runner.mergeOnReadDeleteCase,
 	}
 	failed := false
@@ -206,6 +207,11 @@ func (r *caseRunner) setup(ctx context.Context) error {
 ) ENGINE = ICEBERG WITH ('catalog'=%s,'namespace'=%s,'table'='year_partition_tiny','ref'='main','read_mode'='append_only','write_mode'='append_only')`,
 			ident(r.cfg.Database), ident("year_partition_tiny"), sqlString(r.cfg.Catalog), sqlString(r.cfg.Namespace)),
 		fmt.Sprintf(`CREATE EXTERNAL TABLE %s.%s (
+  id BIGINT,
+  capture_day DATE
+) ENGINE = ICEBERG WITH ('catalog'=%s,'namespace'=%s,'table'='identity_partition_tiny','ref'='main','read_mode'='append_only','write_mode'='append_only')`,
+			ident(r.cfg.Database), ident("identity_partition_tiny"), sqlString(r.cfg.Catalog), sqlString(r.cfg.Namespace)),
+		fmt.Sprintf(`CREATE EXTERNAL TABLE %s.%s (
   account_id BIGINT,
   balance BIGINT,
   region TEXT
@@ -247,7 +253,7 @@ func (r *caseRunner) catalogAndMappingCase(ctx context.Context) caseResult {
 	if err != nil {
 		return failedCase("ICE-CI-E2E-010", "catalog-ddl-and-discovery", sqls, nil, tables, err.Error())
 	}
-	for _, table := range []string{"append_orders", "partition_orders", "year_partition_tiny", "mor_accounts"} {
+	for _, table := range []string{"append_orders", "partition_orders", "year_partition_tiny", "identity_partition_tiny", "mor_accounts"} {
 		if !linesContain(tables, table) {
 			return failedCase("ICE-CI-E2E-010", "catalog-ddl-and-discovery", sqls, []string{table}, tables, "seed table not listed")
 		}
@@ -440,6 +446,43 @@ func (r *caseRunner) yearPartitionDateCase(ctx context.Context) caseResult {
 	})
 }
 
+func (r *caseRunner) identityPartitionDateCase(ctx context.Context) caseResult {
+	table := fmt.Sprintf("%s.%s", ident(r.cfg.Database), ident("identity_partition_tiny"))
+	rangeSQL := fmt.Sprintf("SELECT id FROM %s WHERE capture_day >= DATE '2026-06-01' AND capture_day < DATE '2026-06-02' ORDER BY id", table)
+	sqls := []string{
+		fmt.Sprintf("INSERT INTO %s VALUES (1,DATE '2026-06-01'),(2,DATE '2026-06-01'),(3,DATE '2026-06-02')", table),
+		fmt.Sprintf("SELECT id FROM %s ORDER BY id", table),
+		fmt.Sprintf("SELECT id FROM %s WHERE capture_day = DATE '2026-06-01' ORDER BY id", table),
+		rangeSQL,
+		"EXPLAIN ANALYZE " + rangeSQL,
+	}
+	if _, err := r.db.ExecContext(ctx, sqls[0]); err != nil {
+		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, nil, nil, err.Error())
+	}
+	expected := []string{"1", "2", "3", "1", "2", "1", "2"}
+	actual := make([]string, 0, len(expected))
+	for _, stmt := range sqls[1:4] {
+		lines, err := queryLines(ctx, r.db, stmt)
+		actual = append(actual, lines...)
+		if err != nil {
+			return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, err.Error())
+		}
+	}
+	if !sameLines(expected, actual) {
+		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, "identity partition date filter result mismatch")
+	}
+	explain, err := queryLines(ctx, r.db, sqls[4])
+	if err != nil {
+		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, err.Error())
+	}
+	if !linesContain(explain, "IcebergDataFilesPruned:") {
+		return failedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, "EXPLAIN ANALYZE omitted identity DATE pruning evidence")
+	}
+	return passedCase("ICE-CI-E2E-036", "identity-partition-date-filter", sqls, expected, actual, map[string]string{
+		"explain": strings.Join(explain, "\n"),
+	})
+}
+
 func (r *caseRunner) mergeOnReadDeleteCase(ctx context.Context) caseResult {
 	table := fmt.Sprintf("%s.%s", ident(r.cfg.Database), ident("mor_accounts"))
 	sqls := []string{
@@ -543,10 +586,18 @@ func e2eTableSpecs(namespace string) []e2eTableSpec {
 	yearPartitioned := api.PartitionSpec{SpecID: 0, Fields: []api.PartitionField{
 		{SourceID: 2, FieldID: 1000, Name: "obs_year", Transform: "year"},
 	}}
+	identityPartitionSchema := api.Schema{SchemaID: 0, Fields: []api.SchemaField{
+		{ID: 1, Name: "id", Required: true, Type: api.IcebergType{Kind: api.TypeLong}},
+		{ID: 2, Name: "capture_day", Required: false, Type: api.IcebergType{Kind: api.TypeDate}},
+	}}
+	identityPartitioned := api.PartitionSpec{SpecID: 0, Fields: []api.PartitionField{
+		{SourceID: 2, FieldID: 1000, Name: "capture_day", Transform: "identity"},
+	}}
 	return []e2eTableSpec{
 		{name: "append_orders", schema: orderSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 		{name: "partition_orders", schema: orderSchema, partitionSpec: partitioned},
 		{name: "year_partition_tiny", schema: yearPartitionSchema, partitionSpec: yearPartitioned},
+		{name: "identity_partition_tiny", schema: identityPartitionSchema, partitionSpec: identityPartitioned},
 		{name: "mor_accounts", schema: accountSchema, partitionSpec: api.PartitionSpec{SpecID: 0}},
 	}
 }
