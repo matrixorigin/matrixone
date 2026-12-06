@@ -95,6 +95,14 @@ func newImplPrefixIn() *implPrefixIn {
 func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.ready = true
 	op.hasNull = rvec.HasNull()
+	if rvec.IsConst() {
+		if rvec.IsNull(0) {
+			op.vals = nil
+			return
+		}
+		op.vals = [][]byte{rvec.CloneBytesAt(0)}
+		return
+	}
 	op.vals = make([][]byte, 0, rvec.Length())
 	for i := 0; i < rvec.Length(); i++ {
 		if rvec.IsNull(uint64(i)) {
