@@ -422,6 +422,14 @@ func typeCompatible[T any](typ types.Type) bool {
 		return typ.Oid == types.T_decimal256
 	case types.Uuid:
 		return typ.Oid == types.T_uuid
+	case types.Rune1:
+		return typ.Oid == types.T_rune1
+	case types.Rune2:
+		return typ.Oid == types.T_rune2
+	case types.Rune3:
+		return typ.Oid == types.T_rune3
+	case types.Rune4:
+		return typ.Oid == types.T_rune4
 	case types.Date:
 		return typ.Oid == types.T_date
 	case types.Time:

@@ -238,7 +238,11 @@ func MergeAObj(
 			}
 			merger = newAObjMerger(vpool, batches, sort.BlockidLess, sortKeyPos, df, toLayout)
 		default:
-			return nil, nil, nil, moerr.NewErrUnsupportedDataType(ctx, typ)
+			df, ok := newRawFixedDataFetcher(*typ, size)
+			if !ok {
+				return nil, nil, nil, moerr.NewErrUnsupportedDataType(ctx, typ)
+			}
+			merger = newAObjMerger(vpool, batches, df.less(), sortKeyPos, df, toLayout)
 		}
 	}
 	return merger.Merge(ctx)

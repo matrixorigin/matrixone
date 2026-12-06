@@ -890,6 +890,13 @@ func (b *HavingBinder) bindGroupConcatOrderBy(
 		if err != nil {
 			return err
 		}
+		// A RuneX key sorts as the CHAR / VARCHAR it stands for, under that
+		// type's collation, as ORDER BY sorts it.
+		if types.T(orderKey.Typ.Id).IsRune() {
+			if orderKey, err = runeAsString(b.GetContext(), orderKey); err != nil {
+				return err
+			}
+		}
 		if orderKey != boundExpr {
 			// ENUM/SET display arguments cannot be reused because their ORDER
 			// BY semantics use the internal index/bitmap value.

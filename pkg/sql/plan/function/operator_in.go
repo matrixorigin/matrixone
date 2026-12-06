@@ -27,7 +27,8 @@ import (
 
 type TGenericOfIn interface {
 	constraints.Integer | constraints.Float | bool | types.Uuid |
-		types.Time | types.Timestamp | types.Date | types.Datetime | types.Decimal64 | types.Decimal128 | types.Decimal256 | types.MoYear
+		types.Time | types.Timestamp | types.Date | types.Datetime | types.Decimal64 | types.Decimal128 | types.Decimal256 | types.MoYear |
+		types.RuneT
 }
 
 type opOperatorFixedIn[T TGenericOfIn] struct {

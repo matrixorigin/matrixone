@@ -102,6 +102,16 @@ var traitRows = []traitRow{
 		typeLen: sz(VarlenaSize), fixedLen: sz(-VarlenaSize), deflt: def(VarlenaSize, 0)}},
 	{T_uuid, typeTraits{name: "UUID", oidName: "T_uuid",
 		typeLen: sz(16), fixedLen: sz(16), deflt: def(16, 0)}},
+	// RuneX: X code points as [X]uint32. Width is the declared N, so the
+	// default width is X.
+	{T_rune1, typeTraits{name: "RUNE1", oidName: "T_rune1", flags: flagRune,
+		typeLen: sz(4), fixedLen: sz(4), deflt: def(4, 1)}},
+	{T_rune2, typeTraits{name: "RUNE2", oidName: "T_rune2", flags: flagRune,
+		typeLen: sz(8), fixedLen: sz(8), deflt: def(8, 2)}},
+	{T_rune3, typeTraits{name: "RUNE3", oidName: "T_rune3", flags: flagRune,
+		typeLen: sz(12), fixedLen: sz(12), deflt: def(12, 3)}},
+	{T_rune4, typeTraits{name: "RUNE4", oidName: "T_rune4", flags: flagRune,
+		typeLen: sz(16), fixedLen: sz(16), deflt: def(16, 4)}},
 	{T_binary, typeTraits{name: "BINARY", oidName: "T_binary", flags: flagMySQLString,
 		typeLen: sz(VarlenaSize), fixedLen: sz(-VarlenaSize), deflt: def(VarlenaSize, MaxBinaryLen)}},
 	{T_varbinary, typeTraits{name: "VARBINARY", oidName: "T_varbinary", flags: flagMySQLString,
