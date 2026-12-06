@@ -1023,3 +1023,22 @@ func TestConcurrentFirstlyCheck(t *testing.T) {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
+
+// TestFuzzyFormatQuotesRune: a RuneX key renders as a quoted CHAR / VARCHAR
+// literal in the background duplicate check.
+func TestFuzzyFormatQuotesRune(t *testing.T) {
+	mp := mpool.MustNewZero()
+	rt, ok := types.NewRuneType(2, false, types.CharsetUTF8)
+	require.True(t, ok)
+	vec := vector.NewVec(rt, mp)
+	defer vec.Free(mp)
+	for _, s := range []string{"ab", "1"} {
+		val, err := types.ParseValue(rt, s, nil)
+		require.NoError(t, err)
+		require.NoError(t, vector.AppendAny(vec, val, false, mp))
+	}
+	f := &fuzzyCheck{}
+	got, err := f.format(vec)
+	require.NoError(t, err)
+	require.Equal(t, []string{"'ab'", "'1'"}, got)
+}

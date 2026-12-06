@@ -32,7 +32,8 @@ func SupportsTotalLockTableRange(t types.Type) bool {
 		types.T_enum:
 		return true
 	default:
-		// Other types have no lock-row fetcher.
-		return false
+		// RuneX keys lock by their text, the CHAR / VARCHAR range; other
+		// types have no lock-row fetcher.
+		return t.Oid.IsRune()
 	}
 }

@@ -5,6 +5,10 @@
 -- NOT the pad-space model where it would sort below the padding space. VARCHAR stays byte-exact.
 -- Every FULLTEXT2 result below must equal the base-table result. Also covered: a CHAR primary key.
 set experimental_fulltext2_index = 1;
+-- FULLTEXT2 INCLUDE columns are stored by their stored type, and a CHAR(N) /
+-- VARCHAR(N), N <= 4, column stored as RuneX is not supported yet: these
+-- tables keep the CHAR / VARCHAR storage (docs/design/20261204-rune-types.md).
+set map_short_char_type = off;
 drop database if exists ft2_char_padding;
 create database ft2_char_padding;
 use ft2_char_padding;
@@ -72,5 +76,11 @@ select id from t where match(body) against('+alpha' in boolean mode) and ch = 'a
 -- @separator:table
 -- @regex("Fulltext Index Scan on", true)
 explain select id from t where match(body) against('+alpha' in boolean mode) and ch = 'a' order by id;
+
+-- a short CHAR stored as RuneX is refused as an INCLUDE column, by name
+set map_short_char_type = on;
+create table r(id bigint primary key, body text, ch char(4));
+create fulltext2 index ft on r(body) include(ch);
+set map_short_char_type = @@global.map_short_char_type;
 
 drop database ft2_char_padding;

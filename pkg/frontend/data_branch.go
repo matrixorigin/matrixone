@@ -1793,6 +1793,7 @@ func dataBranchColumnTypeAttributesEqual(left, right plan.Type) bool {
 		left.Scale == right.Scale &&
 		left.NumericAttributes == right.NumericAttributes &&
 		left.Enumvalues == right.Enumvalues &&
+		(left.Id != int32(types.T_enum) || left.GetEnumEncoding() == right.GetEnumEncoding() && left.EnumCollation == right.EnumCollation) &&
 		left.AutoIncr == right.AutoIncr &&
 		left.NotNullable == right.NotNullable
 }

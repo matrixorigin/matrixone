@@ -103,6 +103,10 @@ func hashExprInto(h writeByter, expr *plan.Expr) {
 	writeUint32(h, uint32(expr.Typ.Scale))
 	writeUint32(h, expr.Typ.Charset)
 	writeUint32(h, expr.Typ.CollationVersion)
+	if expr.Typ.Enumvalues != "" || expr.Typ.EnumCollation != 0 {
+		writeUint32(h, expr.Typ.EnumCollation)
+		writeString(h, expr.Typ.Enumvalues)
+	}
 	writeUint32(h, expr.Typ.CollationCoercibility)
 	if expr.Typ.CollationCoercibilitySet {
 		writeByte(h, 1)
@@ -330,7 +334,7 @@ func exprStructuralEqual(a, b *plan.Expr) bool {
 		return false
 	}
 	if a.Typ.Id != b.Typ.Id || a.Typ.Width != b.Typ.Width ||
-		a.Typ.Scale != b.Typ.Scale || !a.Typ.SameCollation(b.Typ) {
+		a.Typ.Scale != b.Typ.Scale || a.Typ.Enumvalues != b.Typ.Enumvalues || !a.Typ.SameCollation(b.Typ) {
 		return false
 	}
 	switch av := a.Expr.(type) {

@@ -933,8 +933,9 @@ var predefinedFunids = map[int]int{
 	PERCENTILE_DISC:          648,
 	FK_IGNORE_CHECK:          649,
 	NOT_NULL_ASSERT:          651,
-	AVG_FROM_SUM:             652,
-	FUNCTION_END_NUMBER:      653,
+	ENUM_GENERAL_CI_KEY:      653,
+	ENUM_GENERAL_CI_COMPARE:  654,
+	FUNCTION_END_NUMBER:      655,
 }
 
 func Test_funids(t *testing.T) {
@@ -956,7 +957,7 @@ func Test_funids(t *testing.T) {
 }
 
 func TestReleased42FunctionOverloads(t *testing.T) {
-	// v4.2.9 stored these numeric identities in bound expressions. Verify
+	// 4.2 stores these numeric identities in bound expressions. Verify
 	// both paths that consume them: lookup by ID and rebinding by SQL name.
 	tests := []struct {
 		name     string
@@ -967,6 +968,8 @@ func TestReleased42FunctionOverloads(t *testing.T) {
 	}{
 		{"cast_index_to_value", 305, 1, []types.T{types.T_varchar, types.T_enum, types.T_int64}, types.T_varchar},
 		{"cast_value_to_index", 306, 1, []types.T{types.T_varchar, types.T_varchar, types.T_int64}, types.T_enum},
+		// A same-domain tuple extraction is validated without changing its ordinal.
+		{"cast_value_to_index", 306, 4, []types.T{types.T_varchar, types.T_enum, types.T_int64}, types.T_enum},
 		{"cast_index_value_to_index", 307, 1, []types.T{types.T_varchar, types.T_uint16, types.T_int64}, types.T_enum},
 		// Main's wide integer overloads follow the released slots.
 		{"cast_index_value_to_index", 307, 2, []types.T{types.T_varchar, types.T_int64}, types.T_enum},

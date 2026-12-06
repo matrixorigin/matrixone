@@ -2720,7 +2720,7 @@ func preparedJSONConcreteTypeAllowed(
 	case types.T_char, types.T_varchar, types.T_text:
 		return false
 	default:
-		return true
+		return !concreteType.IsRune() // a RuneX is a CHAR(N) / VARCHAR(N)
 	}
 }
 
@@ -3009,7 +3009,14 @@ func normalizeMemberOfUserParam(arg *plan.Expr, param any) (any, error) {
 	if !ok {
 		return param, nil
 	}
-	return types.ParseEnumIndex(arg.Typ.Enumvalues, index)
+	if index == 0 {
+		return "", nil
+	}
+	members, err := types.DecodeEnumMembers(arg.Typ.Enumvalues, arg.Typ.GetEnumEncoding())
+	if err != nil {
+		return nil, err
+	}
+	return members.Value(index)
 }
 
 func isInetNtoaTemporalOrJSONSourceType(typ types.Type) bool {
