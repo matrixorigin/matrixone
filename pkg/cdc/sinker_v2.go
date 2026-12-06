@@ -707,7 +707,18 @@ func cdcTargetColumnTypeMatches(source plan.Type, target, sinkType string, numer
 }
 
 func expectedCDCTargetCollation(typ plan.Type) string {
-	// a RuneX column is the CHAR(N) / VARCHAR(N) it stands for
+	if types.T(typ.Id) == types.T_enum {
+		switch typ.EnumCollation {
+		case types.EnumCollationUTF8Bin:
+			return "utf8mb4_bin"
+		case types.EnumCollationGeneralCI:
+			return "utf8mb4_general_ci"
+		case types.EnumCollationUTF8MB4UnicodeCI:
+			return "utf8mb4_unicode_ci"
+		}
+		return "unsupported source collation"
+	}
+	// RuneX columns represent CHAR(N) or VARCHAR(N).
 	if id := types.T(typ.Id); id != types.T_char && id != types.T_varchar && id != types.T_text && !id.IsRune() {
 		return ""
 	}
@@ -1049,6 +1060,12 @@ func (s *mysqlSinker2) recordSQLFailure(sqlType string, duration time.Duration) 
 func (s *mysqlSinker2) handleInsertBatch(ctx context.Context, cmd *Command) error {
 	// Ensure snapshot batch is cleaned up after processing
 	defer cmd.Close()
+	var borrowed *sql.Conn
+	defer func() {
+		if borrowed != nil {
+			_ = borrowed.Close()
+		}
+	}()
 
 	// start := time.Now()
 	rows := 0
@@ -1057,7 +1074,9 @@ func (s *mysqlSinker2) handleInsertBatch(ctx context.Context, cmd *Command) erro
 	}
 
 	// Build INSERT SQL statements
-	sqls, err := s.builder.BuildInsertSQL(ctx, cmd.InsertBatch, cmd.Meta.FromTs, cmd.Meta.ToTs)
+	sqls, err := s.builder.BuildInsertSQL(ctx, cmd.InsertBatch, cmd.Meta.FromTs, cmd.Meta.ToTs, func(ctx context.Context) (bool, error) {
+		return s.executor.enumZeroNeedsDonor(ctx, &borrowed)
+	})
 	if err != nil {
 		logutil.Error("cdc.mysql_sinker2.build_insert_sql_failed",
 			zap.String("table", s.dbTblInfo.String()),
@@ -1077,7 +1096,7 @@ func (s *mysqlSinker2) handleInsertBatch(ctx context.Context, cmd *Command) erro
 	// Execute each SQL statement
 	for i, sql := range sqls {
 		sqlStart := time.Now()
-		err := s.executor.ExecSQL(ctx, s.ar, sql, true)
+		err := s.executor.execSQL(ctx, s.ar, sql, true, borrowed)
 		duration := time.Since(sqlStart)
 		if err != nil {
 			s.recordSQLFailure("insert", duration)
@@ -1210,6 +1229,12 @@ func (s *mysqlSinker2) handleInsertDeleteBatch(ctx context.Context, cmd *Command
 	// Build and execute INSERT SQL after deletes. A successful insert is the
 	// final state for updates and partition moves that share a commit timestamp.
 	if cmd.InsertAtmBatch != nil && cmd.InsertAtmBatch.RowCount() > 0 {
+		var borrowed *sql.Conn
+		defer func() {
+			if borrowed != nil {
+				_ = borrowed.Close()
+			}
+		}()
 		// Record metrics for insert operation
 		insertRows := cmd.InsertAtmBatch.RowCount()
 		insertBytes := uint64(insertRows * 100) // Rough estimate: 100 bytes per row
@@ -1219,7 +1244,9 @@ func (s *mysqlSinker2) handleInsertDeleteBatch(ctx context.Context, cmd *Command
 			v2.CdcBytesProcessedCounter.WithLabelValues("insert", tableLabel).Add(float64(insertBytes))
 		}
 
-		sqls, err := s.builder.buildAtomicInsertSQL(ctx, cmd.InsertAtmBatch, cmd.Meta.FromTs, cmd.Meta.ToTs)
+		sqls, err := s.builder.buildAtomicInsertSQL(ctx, cmd.InsertAtmBatch, cmd.Meta.FromTs, cmd.Meta.ToTs, func(ctx context.Context) (bool, error) {
+			return s.executor.enumZeroNeedsDonor(ctx, &borrowed)
+		})
 		if err != nil {
 			logutil.Error("cdc.mysql_sinker2.build_insert_sql_failed",
 				zap.String("table", s.dbTblInfo.String()),
@@ -1230,7 +1257,7 @@ func (s *mysqlSinker2) handleInsertDeleteBatch(ctx context.Context, cmd *Command
 
 		for i, sql := range sqls {
 			sqlStart := time.Now()
-			err := s.executor.ExecSQL(ctx, s.ar, sql, true)
+			err := s.executor.execSQL(ctx, s.ar, sql, true, borrowed)
 			duration := time.Since(sqlStart)
 			if err != nil {
 				s.recordSQLFailure("insert", duration)

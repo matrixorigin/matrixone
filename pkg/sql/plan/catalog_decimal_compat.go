@@ -201,7 +201,7 @@ func normalizeCatalogExpr(ctx context.Context, expr *plan.Expr) (*plan.Expr, boo
 	if ownedArgs != nil {
 		args = ownedArgs
 	}
-	id, args := catalogFunctionIdentity(ctx, fn, args)
+	id := currentCatalogCallID(ctx, fn)
 	operator := catalogDecimalOperator(fn.Func.ObjName, len(args))
 	needsDomainRepair := false
 	if operator {

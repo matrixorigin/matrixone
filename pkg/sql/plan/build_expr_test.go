@@ -650,7 +650,7 @@ func TestEnumAndSetKeepStoredValuesInExpressionContexts(t *testing.T) {
 		{
 			name:        "enum string comparison",
 			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
-			sql:         "select n_name = 'a' from nation",
+			sql:         "select concat(n_name, '') = 'a' from nation",
 			wantDisplay: true,
 		},
 		{
@@ -719,7 +719,7 @@ func TestEnumAndSetNumericContractsUseStoredValues(t *testing.T) {
 		{
 			name:        "enum string comparison control",
 			typ:         plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"},
-			sql:         "select n_name = 'a' from nation",
+			sql:         "select concat(n_name, '') = 'a' from nation",
 			wantDisplay: true,
 		},
 		{
@@ -775,21 +775,8 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 			logicPlan, err := runOneStmt(mock, t, tc.sql)
 			require.NoError(t, err)
 
-			conversion := findPlanFunctionExpr(logicPlan, tc.functionName)
-			require.NotNil(t, conversion, "expected guarded conversion in bound plan")
-			require.Len(t, conversion.GetF().Args, 2)
-			require.Equal(t, tc.definition, conversion.GetF().Args[0].GetLit().GetSval())
-			_, overloadID := planfunction.DecodeOverloadID(conversion.GetF().Func.Obj)
-			require.Zero(t, overloadID, "grouped expressions must stay on the legacy worker overload")
-			if tc.functionName == moEnumCastValueToIndexFun {
-				require.Equal(t, int32(types.T_enum), conversion.Typ.Id)
-				safeDisplay := conversion.GetF().Args[1].GetF()
-				require.NotNil(t, safeDisplay)
-				require.Equal(t, "if", safeDisplay.Func.GetObjName())
-			} else {
-				require.Equal(t, int32(types.T_uint64), conversion.Typ.Id)
-				require.Empty(t, conversion.Typ.Enumvalues)
-			}
+			require.Nil(t, findPlanFunctionExpr(logicPlan, tc.functionName),
+				"grouped %s should use retained storage, not reconstruct it from a label", tc.definition)
 		})
 	}
 
@@ -797,8 +784,8 @@ func TestGroupedMySQLSpecialNumericContextsRecoverStoredValues(t *testing.T) {
 		logicPlan, err := runOneStmt(newMySQLSpecialOrderMock(t), t,
 			"select (e, 1) in (select 1, e from enum_order_t group by e) from enum_order_t group by e")
 		require.NoError(t, err)
-		require.GreaterOrEqual(t, countPlanFunctionCalls(logicPlan, moEnumCastValueToIndexFun), 2,
-			"position 0 must recover the grouped left ENUM and position 1 the grouped subquery ENUM")
+		require.Nil(t, findPlanFunctionExpr(logicPlan, moEnumCastValueToIndexFun),
+			"both grouped ENUM inputs retain their storage values")
 	})
 
 	t.Run("row-level conversion remains raw", func(t *testing.T) {
@@ -882,8 +869,7 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			expr, err := makeMySQLSpecialNumericValue(context.Background(), tc.display, storageType)
 			require.NoError(t, err)
-			// IF selects the common numeric representation for ENUM branches.
-			require.Equal(t, int32(types.T_uint16), expr.Typ.Id)
+			require.Equal(t, int32(types.T_enum), expr.Typ.Id)
 			require.Equal(t, storageType.Enumvalues, expr.Typ.Enumvalues)
 			require.Equal(t, !tc.wantNull, expr.Typ.NotNullable)
 
@@ -892,39 +878,33 @@ func TestGroupedEnumRecoveryExecutesAfterPlanRoundTrip(t *testing.T) {
 			var restored plan.Expr
 			require.NoError(t, proto.Unmarshal(payload, &restored))
 			require.True(t, proto.Equal(expr, &restored))
-			requireBaseSupportedEnumRecoveryFunctions(t, &restored)
+			requireRegisteredEnumRecoveryFunctions(t, &restored)
 
 			executor, err := colexec.NewExpressionExecutor(proc, &restored)
 			require.NoError(t, err)
 			defer executor.Free()
 			result, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
 			require.NoError(t, err)
-			require.Equal(t, types.T_uint16, result.GetType().Oid)
+			require.Equal(t, types.T_enum, result.GetType().Oid)
 			if tc.wantNull {
 				require.True(t, result.GetNulls().Contains(0))
 				return
 			}
 			require.False(t, result.GetNulls().Contains(0))
-			require.Equal(t, uint16(tc.want), vector.MustFixedColWithTypeCheck[uint16](result)[0])
+			require.Equal(t, tc.want, vector.MustFixedColWithTypeCheck[types.Enum](result)[0])
 		})
 	}
 }
 
-func requireBaseSupportedEnumRecoveryFunctions(t *testing.T, expr *plan.Expr) {
+func requireRegisteredEnumRecoveryFunctions(t *testing.T, expr *plan.Expr) {
 	t.Helper()
 	if functionExpr := expr.GetF(); functionExpr != nil {
 		name := functionExpr.Func.GetObjName()
 		_, err := planfunction.GetFunctionById(context.Background(), functionExpr.Func.Obj)
-		require.NoError(t, err, "serialized function ID %d (%s) must exist in the base registry",
+		require.NoError(t, err, "serialized function ID %d (%s) must exist in the registry",
 			functionExpr.Func.Obj, name)
-
-		if name == moEnumCastValueToIndexFun {
-			_, overloadID := planfunction.DecodeOverloadID(functionExpr.Func.Obj)
-			require.Zero(t, overloadID, "recovery must use the legacy two-argument ENUM overload")
-			require.Len(t, functionExpr.Args, 2)
-		}
 		for _, arg := range functionExpr.Args {
-			requireBaseSupportedEnumRecoveryFunctions(t, arg)
+			requireRegisteredEnumRecoveryFunctions(t, arg)
 		}
 	}
 }

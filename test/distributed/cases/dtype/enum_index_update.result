@@ -183,3 +183,83 @@ id
 2
 drop table enum_delete_multi_uk01;
 drop table enum_delete_multi_src01;
+set @enum_update_saved_mode = @@sql_mode;
+set sql_mode = 'STRICT_TRANS_TABLES';
+drop table if exists enum_expr_update;
+create table enum_expr_update(id int primary key, e enum('a','b','1','') collate utf8mb4_bin, f enum('b','a','1','') collate utf8mb4_bin, seen int, key ie(e));
+insert into enum_expr_update values (1,1,2,0),(2,2,2,0),(3,3,3,0),(4,4,4,0);
+update enum_expr_update set e=if(e=1,2,1) where id=1;
+update enum_expr_update set e=if(id=2,f,e) where id=2;
+update enum_expr_update set e=concat(e,'') where id=3;
+update enum_expr_update set e=if(e=1,2,1), seen=e+0 where id=2;
+prepare enum_expr_p from 'update enum_expr_update set e=if(?=1,?,?) where id=?';
+set @a=1, @b=1, @c=2, @d=1;
+execute enum_expr_p using @a,@b,@c,@d;
+set @b='1', @d=4;
+execute enum_expr_p using @a,@b,@c,@d;
+deallocate prepare enum_expr_p;
+select id,concat('[',e,']') as label,e+0,f+0,seen from enum_expr_update order by id;
+id    label    e + 0    f + 0    seen
+1    [a]    1    2    0
+2    [b]    2    2    2
+3    [1]    3    3    0
+4    [1]    3    4    0
+update enum_expr_update set e=concat(e,'bad') where id=1;
+-- @regex("Data truncated", true)
+Data truncated for ENUM value: 'abad'
+select concat('[',e,']') as label,e+0 from enum_expr_update where id=1;
+label    e + 0
+[a]    1
+update ignore enum_expr_update set e=concat(e,'bad') where id=1;
+show warnings;
+Level    Code    Message
+Warning    1265    Data truncated for ENUM value: 'abad'
+select concat('[',e,']') as label,e+0 from enum_expr_update where id=1;
+label    e + 0
+[]    0
+drop table enum_expr_update;
+drop table if exists set_expr_update;
+create table set_expr_update(id int primary key,s set('a','b'),f set('b','a'),seen int,key iset(s));
+insert into set_expr_update values (1,1,2,0),(2,2,2,0);
+update set_expr_update set s=if(s+0=1,2,1) where id=1;
+update set_expr_update set s=if(id=2,f,s) where id=2;
+update set_expr_update set s=if(s+0=1,2,1),seen=s+0 where id=2;
+select id,s,s+0,f+0,seen from set_expr_update order by id;
+id    s    s + 0    f + 0    seen
+1    b    2    2    0
+2    b    2    2    2
+prepare set_expr_p from 'update set_expr_update set s=if(?=1,?,?) where id=?';
+set @a=1,@b=1,@c=2,@d=1;
+execute set_expr_p using @a,@b,@c,@d;
+deallocate prepare set_expr_p;
+prepare set_expr_p from 'update set_expr_update set s=if(?=1,?,\'b\') where id=?';
+set @b='a',@d=2;
+execute set_expr_p using @a,@b,@d;
+deallocate prepare set_expr_p;
+select id,s,s+0,seen from set_expr_update order by id;
+id    s    s + 0    seen
+1    a    1    0
+2    a    1    2
+update set_expr_update set s=concat(s,',bad') where id=1;
+-- @regex("Data truncated", true)
+Data truncated for SET value: 'a,bad'
+update ignore set_expr_update set s=concat(s,',bad') where id=1;
+show warnings;
+Level    Code    Message
+Warning    1265    Data truncated for SET value: 'a,bad'
+select id,s,s+0 from set_expr_update order by id;
+id    s    s + 0
+1    a    1
+2    a    1
+drop table set_expr_update;
+drop table if exists set_empty_expr;
+create table set_empty_expr(id int primary key,s set('','a'));
+insert into set_empty_expr values (1,1),(2,0),(3,2);
+update set_empty_expr set s=if(id=1,s,s) where id=1;
+select id,s+0 from set_empty_expr order by id;
+id    s + 0
+1    0
+2    0
+3    2
+drop table set_empty_expr;
+set sql_mode = @enum_update_saved_mode;

@@ -10,10 +10,16 @@
 
 package api
 
-import "github.com/matrixorigin/matrixone/pkg/common/collation"
+import (
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
 
 func (s *SchemaExtra) ValidateCollation() error {
 	if err := collation.ValidateMetadata(s.DefaultCharset, s.CollationVersion); err != nil {
+		return err
+	}
+	if err := plan.ValidateEnumUnsupportedDefault(s.DefaultCharset, s.EnumUnsupportedDefault); err != nil {
 		return err
 	}
 	return collation.ValidateKeyFormat(s.KeyFormat)
