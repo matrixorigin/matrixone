@@ -731,6 +731,13 @@ func (idx *IvfflatSearchIndex[T]) searchExact(
 // readSearchRows releases each SQL result before starting the next key batch.
 func (idx *IvfflatSearchIndex[T]) readSearchRows(res executor.Result, sql string, idxcfg vectorindex.IndexConfig,
 	rt vectorindex.RuntimeConfig, includeCols []string, ids []any, distances []float64) ([]any, []float64) {
+	return idx.readSearchRowsPrefix(res, sql, idxcfg, rt, includeCols, ids, distances, -1)
+}
+
+// A negative remaining count reads all rows. A certified prefix counts physical
+// rows across batches. The decoder owns the entire result in both cases.
+func (idx *IvfflatSearchIndex[T]) readSearchRowsPrefix(res executor.Result, sql string, idxcfg vectorindex.IndexConfig,
+	rt vectorindex.RuntimeConfig, includeCols []string, ids []any, distances []float64, remaining int) ([]any, []float64) {
 	defer res.Close()
 	if len(rt.BackgroundQueries) > 0 && res.LogicalPlan != nil {
 		if steps := res.LogicalPlan.Steps; len(steps) > 0 && steps[0] >= 0 && int(steps[0]) < len(res.LogicalPlan.Nodes) {
@@ -744,9 +751,17 @@ func (idx *IvfflatSearchIndex[T]) readSearchRows(res executor.Result, sql string
 		rt.BackgroundQueries[0] = res.LogicalPlan
 	}
 	for _, bat := range res.Batches {
-		ids = slices.Grow(ids, bat.RowCount())
-		distances = slices.Grow(distances, bat.RowCount())
-		for i := 0; i < bat.RowCount(); i++ {
+		if remaining == 0 {
+			break
+		}
+		rows := bat.RowCount()
+		if remaining > 0 {
+			rows = min(rows, remaining)
+			remaining -= rows
+		}
+		ids = slices.Grow(ids, rows)
+		distances = slices.Grow(distances, rows)
+		for i := 0; i < rows; i++ {
 			if bat.Vecs[1].IsNull(uint64(i)) {
 				continue
 			}
