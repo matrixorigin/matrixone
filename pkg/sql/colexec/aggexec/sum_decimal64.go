@@ -17,7 +17,6 @@ package aggexec
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -288,14 +287,9 @@ func (exec *sumDecimal64Exec) SetExtraInformation(any, int) error {
 }
 
 func (exec *sumDecimal64Exec) Flush() ([]*vector.Vector, error) {
-	// The state is the result, without the NULL marks of the rows the chunk
-	// never grew into: a result whose groups all have a value has no NULLs.
 	vecs := make([]*vector.Vector, len(exec.state))
 	for i := range vecs {
-		vecs[i] = exec.state[i].vecs[0]
-		if empty := vecs[i].GetNulls(); empty.Len() > int64(exec.state[i].length) {
-			nulls.RemoveRange(empty, uint64(exec.state[i].length), uint64(empty.Len()))
-		}
+		vecs[i] = resultRows(exec.state[i].vecs[0])
 		exec.state[i].vecs[0] = nil
 		exec.state[i].length = 0
 		exec.state[i].capacity = 0

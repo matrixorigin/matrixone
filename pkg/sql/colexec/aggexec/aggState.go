@@ -26,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -1495,6 +1496,20 @@ func (ag *aggState) writeAllStatesToBuf(
 		}
 	}
 	return nil
+}
+
+// resultRows readies a state vector that an aggregate hands out as its result.
+// A state whose groups start NULL also marks the rows it has not grown into, up
+// to the chunk's capacity; those marks are cleared, so the result reports NULLs
+// on its own rows only.
+func resultRows(vec *vector.Vector) *vector.Vector {
+	if vec == nil {
+		return nil
+	}
+	if empty := vec.GetNulls(); empty.Len() > int64(vec.Length()) {
+		nulls.RemoveRange(empty, uint64(vec.Length()), uint64(empty.Len()))
+	}
+	return vec
 }
 
 // marshalStateRows writes the rows of a state vector. A state whose groups
