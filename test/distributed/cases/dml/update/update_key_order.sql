@@ -28,6 +28,14 @@ select * from uk_t order by id;
 update uk_t set u=case id when 1 then 30 when 2 then 10 else null end,v=v+1 order by id;
 select * from uk_t order by id;
 
+create table uk_default_t(id int primary key,u int unique default 7);
+insert into uk_default_t values (1,20);
+update uk_default_t set u=default where id=1;
+select * from uk_default_t;
+update uk_default_t set u=20 where id=1;
+update uk_default_t set u=default where id=1 limit 1;
+select * from uk_default_t;
+
 create table generated_t(id int primary key,v int,g int generated always as (v+1) stored,unique key (g));
 insert into generated_t(id,v) values (1,10),(2,20);
 update generated_t set v=case id when 1 then 20 else 30 end order by id limit 2;
