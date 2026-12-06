@@ -61,6 +61,30 @@ func castRune(
 				return err
 			}
 		}
+		// A cast to the represented string type cannot change width
+		// or collation. Write directly to the result instead of materializing a
+		// temporary string vector and copying it through the string cast.
+		if mode == castModeNormal && !result.ArgumentIsBin(0) && from.GetType().RuneStringType().Eq(*to.GetType()) {
+			out := vector.MustFunctionResult[types.Varlena](result)
+			var scratch [4 * types.MaxRuneLen]byte
+			padTo := 0
+			if padChar {
+				padTo = int(from.GetType().Width)
+			}
+			for row := range length {
+				if from.IsNull(uint64(row)) {
+					if err := out.AppendBytes(nil, true); err != nil {
+						return err
+					}
+					continue
+				}
+				value := vector.AppendRuneText(scratch[:0], from.GetRawBytesAt(row), padTo)
+				if err := out.AppendBytes(value, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		// The text keeps the source's constness, so a constant source keeps
 		// the string cast's constant-value diagnostics.
 		str, err := vector.RuneTextVector(from, padChar, proc.Mp())

@@ -51,7 +51,7 @@ type ignoredRows struct {
 	// serial reports that the key is the serial of a composite key.
 	serial bool
 	// pkEnum are the members of an ENUM key.
-	pkEnum string
+	pkEnum types.EnumMembers
 	limit  int64
 	// count is the number of changes that record a row, and kept the number of rows a rebuild
 	// stores.
@@ -90,7 +90,7 @@ func (g *ignoredRows) pkString(pk any) string {
 		}
 	}
 	if e, ok := pk.(types.Enum); ok {
-		if label, err := types.ParseEnumIndex(g.pkEnum, e); err == nil {
+		if label, err := g.pkEnum.Value(e); err == nil {
 			return label
 		}
 	}
@@ -100,7 +100,7 @@ func (g *ignoredRows) pkString(pk any) string {
 // pkLiteral returns the SQL literal of the primary key pk.
 func (g *ignoredRows) pkLiteral(ctx context.Context, pk any) (string, error) {
 	if e, ok := pk.(types.Enum); ok {
-		return vectorindex.EnumPkLiteral(e, g.pkEnum), nil
+		return vectorindex.EnumPkLiteral(e, g.pkEnum)
 	}
 	lit, err := convertColIntoSql(ctx, pk, g.pkType, nil)
 	return string(lit), err
@@ -131,13 +131,20 @@ func newIgnoredRows(dbName string, tableDef *plan.TableDef, indexdefs []*plan.In
 			// the serial of a composite key is written in hex, as the index writers do
 			pkType.Oid = types.T_varbinary
 		}
+		var members types.EnumMembers
+		if pkType.Oid == types.T_enum {
+			members, err = types.DecodeEnumMembers(pk.Enumvalues, pk.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
+		}
 		return &ignoredRows{
 			db:      dbName,
 			tbl:     idx.IndexTableName,
 			table:   sqlquote.QualifiedIdent(dbName, idx.IndexTableName),
 			pkType:  pkType,
 			serial:  tableDef.Pkey.PkeyColName == catalog.CPrimaryKeyColName,
-			pkEnum:  pk.Enumvalues,
+			pkEnum:  members,
 			limit:   limit,
 			changes: make(map[any]ignoredChange),
 		}, nil

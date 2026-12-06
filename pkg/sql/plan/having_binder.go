@@ -957,7 +957,7 @@ func (b *HavingBinder) bindGroupConcatOrderBy(
 func (b *HavingBinder) groupConcatOrderKey(expr *plan.Expr) (*plan.Expr, error) {
 	if isEnumOrSetDisplayValueExpr(expr) {
 		fn := expr.GetF()
-		if len(fn.Args) > 1 {
+		if validMySQLSpecialDisplayCall(fn) {
 			return fn.Args[1], nil
 		}
 	}

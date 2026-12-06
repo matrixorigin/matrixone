@@ -981,13 +981,19 @@ const (
 	// Slot 650 stays unassigned after the IVF runtime revert.
 	NOT_NULL_ASSERT = 651
 
+	// Slot 652 stays unassigned after the AVG runtime revert.
+	ENUM_GENERAL_CI_KEY     = 653
+	ENUM_GENERAL_CI_COMPARE = 654
+
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 652
+	FUNCTION_END_NUMBER = 655
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
 	"_enum_display_to_index":        ENUM_DISPLAY_TO_INDEX,
+	"_enum_general_ci_key":          ENUM_GENERAL_CI_KEY,
+	"_enum_general_ci_compare":      ENUM_GENERAL_CI_COMPARE,
 	"mo_assert_snapshot_after":      MO_ASSERT_SNAPSHOT_AFTER,
 	"__mo_temporal_datetime_bound":  TEMPORAL_DATETIME_BOUND,
 	"__mo_temporal_timestamp_bound": TEMPORAL_TIMESTAMP_BOUND,

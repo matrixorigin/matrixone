@@ -184,6 +184,7 @@ const (
 	ErrIndexInvalidJSON       uint16 = 20351
 	ErrIndexDatalink          uint16 = 20352
 	ErrBadNullError           uint16 = 20353
+	ErrDupValueInType         uint16 = 20354
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -557,6 +558,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrParseError:                   {ER_PARSE_ERROR, []string{"42000"}, "SQL parser error: %s"},
 	ErrConstraintViolation:          {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
 	ErrBadNullError:                 {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
+	ErrDupValueInType:               {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
 	ErrDuplicateCheckConstraintName: {ER_CHECK_CONSTRAINT_DUP_NAME, []string{MySQLDefaultSqlState}, "Duplicate check constraint name '%-.192s'"},
 	ErrIndexVectorDimension:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector dimension does not match the index: %s"},
 	ErrIndexVectorNonFinite:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector has a NaN or infinite element"},
@@ -1308,6 +1310,14 @@ func NewBadConfig(ctx context.Context, msg string) *Error {
 func NewInvalidInputf(ctx context.Context, format string, args ...any) *Error {
 	msg := fmt.Sprintf(format, args...)
 	return newError(ctx, ErrInvalidInput, msg)
+}
+
+func NewDuplicatedValueInType(ctx context.Context, column, value, typeName string) *Error {
+	return newError(ctx, ErrDupValueInType, column, value, typeName)
+}
+
+func FormatDuplicatedValueInType(column, value, typeName string) string {
+	return fmt.Sprintf(errorMsgRefer[ErrDupValueInType].errorMsgOrFormat, column, value, typeName)
 }
 
 func NewInvalidInput(ctx context.Context, msg string) *Error {

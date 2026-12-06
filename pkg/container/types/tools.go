@@ -37,8 +37,12 @@ func TypeFromPlan(typ plan.Type) (Type, error) {
 	if err := typ.ValidateCollation(); err != nil {
 		return Type{}, err
 	}
-	result := NewWithCharset(T(typ.Id), typ.Width, typ.Scale, uint8(typ.Charset))
-	result.CollationVersion = uint8(typ.CollationVersion)
+	charset, revision := typ.Charset, typ.CollationVersion
+	if T(typ.Id) == T_enum {
+		charset, revision = typ.EnumCollation, typ.GetEnumEncoding()
+	}
+	result := NewWithCharset(T(typ.Id), typ.Width, typ.Scale, uint8(charset))
+	result.CollationVersion = uint8(revision)
 	return result, nil
 }
 
@@ -55,6 +59,10 @@ func MustTypeFromPlan(typ plan.Type) Type {
 // PlanType carries runtime identity/revision; expression provenance remains
 // owned by the source plan and must be copied with that plan, not invented here.
 func (t Type) PlanType() plan.Type {
+	if t.Oid == T_enum {
+		return plan.Type{Id: int32(t.Oid), Width: t.Width, Scale: t.Scale,
+			Charset: t.GetEnumEncoding(), EnumCollation: uint32(t.Charset)}
+	}
 	return plan.Type{Id: int32(t.Oid), Width: t.Width, Scale: t.Scale,
 		Charset: uint32(t.Charset), CollationVersion: uint32(t.CollationVersion)}
 }

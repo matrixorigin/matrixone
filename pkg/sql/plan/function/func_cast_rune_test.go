@@ -74,7 +74,7 @@ func strp(s string) *string { return &s }
 // TestRuneCastRoundTrip casts strings to every RuneX type and back.
 func TestRuneCastRoundTrip(t *testing.T) {
 	proc := testutil.NewProcess(t)
-	values := []string{"", "a", "ab ", "中é", "a😀b", " x", "abcd"}
+	values := []string{"", "a", "ab ", "中é", "a😀b", " x", "abcd", "a\x00", "\x00b\x00"}
 	for x := int32(1); x <= types.MaxRuneLen; x++ {
 		for _, varchar := range []bool{false, true} {
 			rt, ok := types.NewRuneType(x, varchar, types.CharsetUTF8)
@@ -101,6 +101,9 @@ func TestRuneCastRoundTrip(t *testing.T) {
 			back, err := runCast(t, proc, runes, types.T_varchar.ToType(), NewCast)
 			require.NoError(t, err)
 			require.Equal(t, want, vectorStrings(back), "%s varchar=%v", rt.Oid, varchar)
+			exact, err := runCast(t, proc, runes, rt.RuneStringType(), NewCast)
+			require.NoError(t, err)
+			require.Equal(t, want, vectorStrings(exact), "%s declared string", rt.Oid)
 
 			// to every other RuneX that holds the values, and back
 			wide, _ := types.NewRuneType(types.MaxRuneLen, varchar, types.CharsetUTF8)
@@ -110,10 +113,37 @@ func TestRuneCastRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, vectorStrings(back2))
 
-			for _, v := range []*vector.Vector{src, runes, back, wider, back2} {
+			for _, v := range []*vector.Vector{src, runes, back, exact, wider, back2} {
 				v.Free(proc.Mp())
 			}
 		}
+	}
+	require.Zero(t, proc.Mp().CurrNB())
+}
+
+// The direct RuneX-to-declared-string cast must preserve CHAR padding and
+// broadcast constants and NULLs exactly like the general cast path.
+func TestRuneCastDeclaredStringConstantPadding(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	proc.SetResolveVariableFunc(func(name string, _, _ bool) (interface{}, error) {
+		require.Equal(t, "sql_mode", name)
+		return "PAD_CHAR_TO_FULL_LENGTH", nil
+	})
+	rt, ok := types.NewRuneType(4, false, types.CharsetUTF8)
+	require.True(t, ok)
+	value, err := types.ParseRune[types.Rune4]([]byte("é"), false)
+	require.NoError(t, err)
+	constant, err := vector.NewConstFixed(rt, value, 3, proc.Mp())
+	require.NoError(t, err)
+	null := vector.NewConstNull(rt, 3, proc.Mp())
+	actual, err := runCast(t, proc, constant, rt.RuneStringType(), NewCast)
+	require.NoError(t, err)
+	require.Equal(t, []*string{strp("é   "), strp("é   "), strp("é   ")}, vectorStrings(actual))
+	nulls, err := runCast(t, proc, null, rt.RuneStringType(), NewCast)
+	require.NoError(t, err)
+	require.Equal(t, []*string{nil, nil, nil}, vectorStrings(nulls))
+	for _, v := range []*vector.Vector{constant, null, actual, nulls} {
+		v.Free(proc.Mp())
 	}
 	require.Zero(t, proc.Mp().CurrNB())
 }
