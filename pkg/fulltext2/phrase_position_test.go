@@ -211,9 +211,9 @@ func TestPhrasePositionLazyRarestFirst(t *testing.T) {
 					require.Equal(t, i+1, cursors[i].df, "document and position probe order")
 					require.Equal(t, 0, cursors[i].curDocBlk)
 					if match || i < 2 {
-						require.Equal(t, 0, cursors[i].curPosBlk)
+						require.Equal(t, 0, cursors[i].curPosIdx)
 					} else {
-						require.Equal(t, -1, cursors[i].curPosBlk, "common slot decoded after the rarer pair failed")
+						require.Equal(t, -1, cursors[i].curPosIdx, "common slot read after the rarer pair failed")
 					}
 				}
 				require.Equal(t, referencePhraseHits(t, seg, slots), hits)
