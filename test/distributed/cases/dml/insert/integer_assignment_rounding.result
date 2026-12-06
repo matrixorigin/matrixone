@@ -69,4 +69,35 @@ SELECT v FROM no_key_dst ORDER BY v;
 ➤ v[-5,64,0]  𝄀
 -3  𝄀
 3
+CREATE TABLE temporal_dst(id INT PRIMARY KEY, a BIGINT);
+INSERT INTO temporal_dst VALUES (1,CAST('2024-01-02 03:04:05.400' AS DATETIME(3))),(2,CAST('2024-01-02 03:04:05.500' AS DATETIME(3))),(3,CAST('12:34:56.500' AS TIME(3))),(4,CAST('2024-01-02 03:04:05.000' AS DATETIME(3)));
+SELECT id,a FROM temporal_dst ORDER BY id;
+➤ id[4,32,0]  ¦  a[-5,64,0]  𝄀
+1  ¦  20240102030405  𝄀
+2  ¦  20240102030406  𝄀
+3  ¦  123457  𝄀
+4  ¦  20240102030405
+CREATE TABLE temporal_generated(id INT PRIMARY KEY, x DATETIME(3), g BIGINT GENERATED ALWAYS AS(x) STORED);
+INSERT INTO temporal_generated(id,x) VALUES (1,'2024-01-02 03:04:05.400'),(2,'2024-01-02 03:04:05.500');
+SELECT id,x,g FROM temporal_generated ORDER BY id;
+➤ id[4,32,0]  ¦  x[93,23,0]  ¦  g[-5,64,0]  𝄀
+1  ¦  2024-01-02 03:04:05.400000000  ¦  20240102030405  𝄀
+2  ¦  2024-01-02 03:04:05.500000000  ¦  20240102030406
+SELECT CAST(CAST('2024-01-02 03:04:05.500' AS DATETIME(3)) AS SIGNED) AS dt,CAST(CAST('12:34:56.500' AS TIME(3)) AS SIGNED) AS tm;
+➤ dt[-5,64,0]  ¦  tm[-5,64,0]  𝄀
+20240102030406  ¦  123457
+INSERT INTO temporal_dst SELECT id+4,x FROM temporal_generated;
+UPDATE temporal_dst SET a=CAST('-12:34:59.500' AS TIME(3)) WHERE id=5;
+UPDATE temporal_generated SET x='2024-01-02 03:04:59.500' WHERE id=1;
+INSERT IGNORE INTO temporal_dst VALUES (7,CAST('12:34:59.500' AS TIME(3))),(8,CAST(NULL AS TIME(3)));
+SELECT id,a FROM temporal_dst WHERE id>=5 ORDER BY id;
+➤ id[4,32,0]  ¦  a[-5,64,0]  𝄀
+5  ¦  -123500  𝄀
+6  ¦  20240102030406  𝄀
+7  ¦  123500  𝄀
+8  ¦  null
+SELECT id,g FROM temporal_generated ORDER BY id;
+➤ id[4,32,0]  ¦  g[-5,64,0]  𝄀
+1  ¦  20240102030500  𝄀
+2  ¦  20240102030406
 DROP DATABASE integer_assignment_rounding;

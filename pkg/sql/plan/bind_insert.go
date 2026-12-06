@@ -3534,10 +3534,7 @@ func (builder *QueryBuilder) appendDedupAndMultiUpdateNodesForBindInsert(
 			if col.GeneratedCol == nil {
 				continue
 			}
-			genExpr, err := builder.applyGeneratedColumnAssignmentCast(
-				DeepCopyExpr(col.GeneratedCol.Expr),
-				builder.isInsertIgnore,
-			)
+			genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, builder.isInsertIgnore)
 			if err != nil {
 				return 0, err
 			}
@@ -6357,10 +6354,7 @@ func (builder *QueryBuilder) appendNodesForInsertStmt(
 
 	for _, i := range generatedColIdxs {
 		col := tableDef.Cols[i]
-		genExpr, err := builder.applyGeneratedColumnAssignmentCast(
-			DeepCopyExpr(col.GeneratedCol.Expr),
-			assignmentIgnore,
-		)
+		genExpr, err := builder.buildGeneratedColumnAssignmentExpr(col.GeneratedCol, assignmentIgnore)
 		if err != nil {
 			return 0, nil, nil, -1, err
 		}

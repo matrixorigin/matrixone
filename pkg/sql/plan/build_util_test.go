@@ -1779,6 +1779,44 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 	require.Equal(t, "cast", ignore.GetF().GetFunc().GetObjName())
 }
 
+func TestGeneratedTemporalBigIntAssignmentRebind(t *testing.T) {
+	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
+	ctx := builder.GetContext()
+	source := &Expr{
+		Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 3},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
+	}
+	target := plan.Type{Id: int32(types.T_int64)}
+	stored, err := makePlan2AssignmentCastExpr(ctx, source, target)
+	require.NoError(t, err)
+	require.True(t, isCastOverload(stored, 0))
+	for _, tc := range []struct {
+		name, origin, want string
+		ignore             bool
+	}{
+		{"implicit", "x", "cast_assign", false},
+		{"explicit temporal input", "cast(x as datetime(3))", "cast_assign", false},
+		{"ignore", "x", "cast_ignore", true},
+		{"legacy explicit result", "(cast(x as signed))", "cast", false},
+		{"unknown origin", "", "cast", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expr, err := builder.buildGeneratedColumnAssignmentExpr(
+				&plan.GeneratedCol{Expr: stored, OriginString: tc.origin, IsStored: true}, tc.ignore)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, expr.GetF().GetFunc().GetObjName())
+			require.True(t, isCastOverload(stored, 0), "catalog expression stays reusable")
+		})
+	}
+
+	explicit, err := appendExplicitCastBeforeExpr(ctx, source, target)
+	require.NoError(t, err)
+	expr, err := builder.buildGeneratedColumnAssignmentExpr(
+		&plan.GeneratedCol{Expr: explicit, OriginString: "cast(x as signed)", IsStored: true}, false)
+	require.NoError(t, err)
+	require.Equal(t, explicit.GetF().GetFunc().GetObj(), expr.GetF().GetFunc().GetObj())
+}
+
 func TestAssignmentCastProtocolGate(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	rt := moruntime.ServiceRuntime(proc.GetService())
