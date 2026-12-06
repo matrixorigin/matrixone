@@ -231,6 +231,7 @@ type asofBuildLeftGroup struct {
 }
 
 type HashJoin struct {
+	siblingLookup lookupProbeState
 	// ExistenceOnly emits a Boolean marker for a proven EXISTS consumer.
 	// Ordinary MARK retains its three-valued comparison contract.
 	ExistenceOnly bool
@@ -369,6 +370,20 @@ func (hashJoin *HashJoin) GetOperatorBase() *vm.OperatorBase {
 	return &hashJoin.OperatorBase
 }
 
+// ProbesBuildKeyOnly reports whether a hash hit alone decides a probe row's
+// output. Duplicate build rows do not need to carry row selections in this case.
+func (hashJoin *HashJoin) ProbesBuildKeyOnly() bool {
+	if (!hashJoin.IsLeftSemi() && !hashJoin.IsLeftAnti()) || hashJoin.NonEqCond != nil {
+		return false
+	}
+	for _, col := range hashJoin.ResultCols {
+		if col.Rel != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (hashJoin *HashJoin) NeedBuildBatches() bool {
 	if hashJoin.IsAsof() {
 		return true
@@ -412,6 +427,7 @@ func (hashJoin *HashJoin) Release() {
 }
 
 func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	hashJoin.siblingLookup = lookupProbeState{}
 	if hashJoin.JoinDiagnostic != nil {
 		hashJoin.JoinDiagnostic.Reset()
 	}
@@ -453,6 +469,7 @@ func (hashJoin *HashJoin) Reset(proc *process.Process, pipelineFailed bool, err 
 }
 
 func (hashJoin *HashJoin) Free(proc *process.Process, pipelineFailed bool, err error) {
+	hashJoin.siblingLookup = lookupProbeState{}
 	if hashJoin.JoinDiagnostic != nil {
 		hashJoin.JoinDiagnostic.Reset()
 	}
