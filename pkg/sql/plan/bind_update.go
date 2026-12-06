@@ -5153,7 +5153,8 @@ func (builder *QueryBuilder) guardTargetLocalExpr(
 		newType.Id == oldType.Id && newType.Enumvalues == oldType.Enumvalues
 	sameGeometry := isGeometryPlanType(&newType) && isGeometryPlanType(&oldType) &&
 		makeTypeByPlan2Type(newType).Eq(makeTypeByPlan2Type(oldType))
-	if sameLabels || sameGeometry {
+	sameYear := newType.Id == int32(types.T_year) && oldType.Id == newType.Id
+	if sameLabels || sameGeometry || sameYear {
 		// Both arms are already normalized to the destination storage
 		// type. Select the exact value without ordinary SQL IF coercion.
 		newType.NotNullable = newType.NotNullable && oldType.NotNullable
