@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/stretchr/testify/require"
 )
@@ -89,7 +90,7 @@ func TestMarkedDatabaseRestorePreservesIdentity(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {snapshot = '%s'} where datname = '%s' and account_id = 0",
 				snapshotName, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			run: func(bh BackgroundExec) error {
 				return restoreToDatabaseOrTable(
 					ctx, "", bh, snapshotName, dbName, "", uint32(sysAccountID),
@@ -104,7 +105,7 @@ func TestMarkedDatabaseRestorePreservesIdentity(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d } where datname = '%s' and account_id = 0",
 				ts, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			run: func(bh BackgroundExec) error {
 				return restoreDatabaseFromTS(
 					ctx, "", bh, dbName, ts, uint32(sysAccountID), uint32(sysAccountID),
@@ -118,7 +119,7 @@ func TestMarkedDatabaseRestorePreservesIdentity(t *testing.T) {
 				"select datname, dat_createsql, dat_type from mo_catalog.mo_database {MO_TS = %d} where datname = '%s' and account_id = 0",
 				ts, dbName,
 			),
-			tablesSQL: buildTableInfoListSQL(dbName, "", ts, uint32(sysAccountID)),
+			tablesSQL: buildTableInfoListSQL(dbName, "", timestamp.Timestamp{PhysicalTime: ts}, uint32(sysAccountID)),
 			prepare: func(bh *backgroundExecTest) {
 				bh.sql2result[getPubInfoWithPitr(ts, uint32(sysAccountID), dbName)] =
 					newMrsForRestoreStringRows([]string{"account_id"}, nil)

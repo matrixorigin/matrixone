@@ -16,10 +16,15 @@ package frontend
 
 import (
 	"context"
+	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
@@ -93,6 +98,94 @@ func TestCloneSourceSnapshotRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, test.want, *resolved.TS)
 			require.Equal(t, uint32(17), resolved.Tenant.TenantID)
+		})
+	}
+}
+
+type cloneSnapshotReadExecForTest struct {
+	*backgroundExecTest
+	beforeExec func(string)
+}
+
+func (bh *cloneSnapshotReadExecForTest) Exec(ctx context.Context, sql string) error {
+	if bh.beforeExec != nil {
+		bh.beforeExec(sql)
+	}
+	return bh.backgroundExecTest.Exec(ctx, sql)
+}
+func (bh *cloneSnapshotReadExecForTest) ExecRestore(ctx context.Context, sql string, from, to uint32) error {
+	if bh.beforeExec != nil {
+		bh.beforeExec(sql)
+	}
+	return bh.backgroundExecTest.ExecRestore(ctx, sql, from, to)
+}
+
+var catalogSnapshotHintForTest = regexp.MustCompile(`(?i)\{MO_TS\s*=\s*[^}]+\}`)
+
+// Resolve the emitted SQL through the real parser/resolver: a numeric physical
+// hint is a different read boundary from an HLC string with a logical component.
+func requireCatalogSnapshotSQL(t *testing.T, sql string, want timestamp.Timestamp) {
+	t.Helper()
+	hints := catalogSnapshotHintForTest.FindAllString(sql, -1)
+	if want.IsEmpty() {
+		require.Empty(t, hints, sql)
+		return
+	}
+	require.NotEmpty(t, hints, sql)
+	for _, hint := range hints {
+		statement, err := parsers.ParseOne(t.Context(), dialect.MYSQL, "create table target.copy_t clone source.src "+hint, 1)
+		require.NoError(t, err, sql)
+		func() {
+			defer statement.Free()
+			compiler := &cloneHintCompilerContext{
+				MockCompilerContext: sqlplan.NewMockCompilerContext(false),
+			}
+			resolved, err := sqlplan.NewQueryBuilder(plan.Query_INSERT, compiler, false, true).ResolveTsHint(statement.(*tree.CloneTable).SrcTable.AtTsExpr)
+			require.NoError(t, err, sql)
+			require.Equal(t, want, *resolved.TS, sql)
+		}()
+	}
+}
+
+func TestCloneCatalogSnapshotReadBoundary(t *testing.T) {
+	physical := time.Now().Add(-time.Minute).UnixNano()
+	for _, readTS := range []timestamp.Timestamp{{}, {PhysicalTime: physical}, {PhysicalTime: physical, LogicalTime: 7}} {
+		t.Run(readTS.DebugString(), func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 7)
+			snapshot := &plan.Snapshot{Tenant: &plan.SnapshotTenant{TenantID: 17}}
+			if !readTS.IsEmpty() {
+				snapshot.TS = &readTS
+			}
+			bh := &cloneSnapshotReadExecForTest{backgroundExecTest: &backgroundExecTest{}}
+			bh.init()
+			bh.beforeExec = func(sql string) {
+				requireCatalogSnapshotSQL(t, sql, readTS)
+				switch {
+				case strings.HasPrefix(sql, "select relname,"):
+					bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"name", "type", "kind", "view"}, [][]interface{}{{"src", "BASE TABLE", catalog.SystemOrdinaryRel, ""}})
+				case strings.HasPrefix(sql, "select viewdef, owner"):
+					bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"viewdef", "owner"}, [][]interface{}{{"", int64(42)}})
+				case strings.HasPrefix(sql, "show create table"):
+					bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"name", "ddl"}, [][]interface{}{{"src", "create table source.src(id int primary key)"}})
+				case strings.HasPrefix(sql, "select db_name,"):
+					bh.sql2result[sql] = newMrsForRestoreStringRows([]string{"db", "table", "ref_db", "ref_table"}, [][]interface{}{{"source", "src", "source", "parent"}})
+				default:
+					t.Fatalf("unexpected catalog query: %s", sql)
+				}
+			}
+			tables, err := getTableInfos(ctx, "", bh, snapshot, "source", "")
+			require.NoError(t, err)
+			require.Equal(t, "create table source.src(id int primary key)", tables[0].createSql)
+			deps, err := getFkDeps(ctx, bh, snapshot, "source", "")
+			require.NoError(t, err)
+			require.Equal(t, map[string][]string{genKey("source", "src"): {genKey("source", "parent")}}, deps)
+			info, found, err := getViewSecurityInfoWithSnapshot(ctx, bh, "source", "view_src", snapshot)
+			require.NoError(t, err)
+			require.True(t, found)
+			require.Equal(t, int64(42), info.definerRoleId)
+			for _, account := range bh.executionAccountIDs {
+				require.Equal(t, uint32(17), account, fmt.Sprint(bh.executedSQLs))
+			}
 		})
 	}
 }
