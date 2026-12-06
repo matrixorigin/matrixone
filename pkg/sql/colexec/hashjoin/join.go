@@ -793,6 +793,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
 	batchMembership := hashJoin.ProbesBuildKeyOnly()
+	markPairs := hashJoin.marksBuildByResidualPairs()
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -852,6 +853,14 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 				if ctr.vsIdx == len(ctr.vs) {
 					ctr.probeState = psNextBatch
 				}
+				continue
+			}
+
+			if markPairs {
+				if err = ctr.markBuildMatchesByPairs(proc); err != nil {
+					return err
+				}
+				ctr.probeState = psNextBatch
 				continue
 			}
 

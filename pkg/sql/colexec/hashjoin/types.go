@@ -168,6 +168,13 @@ type container struct {
 	cfs1     []func(*vector.Vector, *vector.Vector, int64, int) error
 	cfs2     []func(*vector.Vector, *vector.Vector, int64, int) error
 
+	// pairBats, pairProbeRows and pairBuildRows hold the candidate pairs of a
+	// RIGHT SEMI / RIGHT ANTI residual (see markBuildMatchesByPairs). The
+	// batches are owned here and freed by cleanBatch.
+	pairBats      [2]*batch.Batch
+	pairProbeRows []int64
+	pairBuildRows []int32
+
 	eqCondExecs []colexec.ExpressionExecutor
 	eqCondVecs  []*vector.Vector
 
@@ -561,6 +568,7 @@ func (ctr *container) cleanBatch(proc *process.Process) {
 	}
 	ctr.cfs1 = nil
 	ctr.cfs2 = nil
+	ctr.cleanResidualPairs(proc)
 	ctr.freeRightRowsMatched(proc)
 }
 
