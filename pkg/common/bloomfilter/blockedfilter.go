@@ -14,12 +14,11 @@
 
 package bloomfilter
 
-/*
-#include "../../../cgo/blockbloom.h"
-*/
-import "C"
-
 import (
+	"math/bits"
+	"unsafe"
+
+	"github.com/matrixorigin/matrixone/pkg/common/malloc"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
@@ -31,19 +30,40 @@ const blockedFilterBitsPerKey = 10
 // maxBlockedFilterKeys bounds the sizing arithmetic well below overflow.
 const maxBlockedFilterKeys = 1 << 40
 
-// BlockedFilter is a split-block bloom filter over integer keys
-// (cgo/blockbloom.h): a probe reads one cache line, and the filter can shrink
-// to the keys it actually holds once they are all added. It exists in one
-// process only, with no serialized form. Build and probe vectors must have
-// the same type.
+// blockedFilterBlockBytes is the size of a block: eight 32-bit words.
+const blockedFilterBlockBytes = 32
+
+// blockedFilterAlign is the alignment of the blocks, which keeps every block
+// in one cache line. The allocation carries that much slack.
+const blockedFilterAlign = 64
+
+// blockedFilterSalt holds odd multipliers that pick a bit in each word of a
+// block (as in Parquet's split-block filter).
+var blockedFilterSalt = [8]uint32{
+	0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d,
+	0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31,
+}
+
+// BlockedFilter is a split-block bloom filter over integer keys. The bitmap
+// is an array of 256-bit blocks of eight 32-bit words. A key selects one block
+// by its hash and sets one bit in each word, so a probe reads a single block,
+// in one cache line, and on arm64 and amd64 checks it with SIMD.
+//
+// Keys are hashed by value after widening to 64 bits (sign-extending 1, 2 and
+// 4 byte keys), so build and probe vectors must have the same type. The block
+// count is a power of two and a key's block is the low bits of its hash, so
+// the filter can shrink to the keys it actually holds once they are all added
+// (Shrink). It exists in one process only, with no serialized form, and its
+// blocks live outside the Go heap until Free.
 //
 // Adding is not safe for concurrent use. Testing is, once adding has stopped.
 type BlockedFilter struct {
-	ptr *C.blockbloom_t
+	blocks  [][8]uint32
+	dealloc malloc.Deallocator
 }
 
 func blockedFilterBlocks(keys int64) uint64 {
-	const blockBits = C.BLOCKBLOOM_BLOCK_BYTES * 8
+	const blockBits = blockedFilterBlockBytes * 8
 	keys = max(keys, 1)
 	return nextPow2((uint64(keys)*blockedFilterBitsPerKey + blockBits - 1) / blockBits)
 }
@@ -54,43 +74,64 @@ func BlockedFilterBytes(keys int64) (bytes uint64, ok bool) {
 	if keys > maxBlockedFilterKeys {
 		return 0, false
 	}
-	bytes = C.BLOCKBLOOM_HEADER_BYTES + blockedFilterBlocks(keys)*C.BLOCKBLOOM_BLOCK_BYTES
-	return (bytes + 63) &^ 63, true
+	return blockedFilterBlocks(keys)*blockedFilterBlockBytes + blockedFilterAlign, true
 }
 
 // NewBlockedFilter allocates an empty filter sized for keys expected keys. It
 // returns false when keys is too large or the allocation fails.
 func NewBlockedFilter(keys int64) (*BlockedFilter, bool) {
-	if keys > maxBlockedFilterKeys {
+	size, ok := BlockedFilterBytes(keys)
+	if !ok {
 		return nil, false
 	}
-	ptr := C.blockbloom_init(C.uint64_t(blockedFilterBlocks(keys)))
-	if ptr == nil {
+	buf, dealloc, err := malloc.GetDefault(nil).Allocate(size, malloc.NoHints)
+	if err != nil || uint64(len(buf)) < size {
+		if dealloc != nil {
+			dealloc.Deallocate()
+		}
 		return nil, false
 	}
-	return &BlockedFilter{ptr: ptr}, true
+	off := -uintptr(unsafe.Pointer(unsafe.SliceData(buf))) & (blockedFilterAlign - 1)
+	n := blockedFilterBlocks(keys)
+	return &BlockedFilter{
+		blocks:  unsafe.Slice((*[8]uint32)(unsafe.Pointer(&buf[off])), n),
+		dealloc: dealloc,
+	}, true
 }
 
 // Free releases the filter, which must no longer be in use.
 func (f *BlockedFilter) Free() {
-	if f != nil && f.ptr != nil {
-		C.blockbloom_free(f.ptr)
-		f.ptr = nil
+	if f != nil && f.dealloc != nil {
+		f.blocks = nil
+		f.dealloc.Deallocate()
+		f.dealloc = nil
 	}
 }
 
 // Bytes returns the size of the blocks in use, which Shrink reduces.
 func (f *BlockedFilter) Bytes() uint64 {
-	return uint64(f.ptr.nblocks) * C.BLOCKBLOOM_BLOCK_BYTES
+	return uint64(len(f.blocks)) * blockedFilterBlockBytes
 }
 
 // Shrink folds the filter to the size NewBlockedFilter(keys) would have
-// allocated, if that is smaller. The result equals the filter that adding the
-// same keys at that size would have built. The allocation is kept.
+// allocated, if that is smaller: block i + j*n is OR-ed into block i. The
+// result equals the filter that adding the same keys at that size would have
+// built. The allocation is kept.
 func (f *BlockedFilter) Shrink(keys int64) {
-	if blocks := blockedFilterBlocks(keys); blocks < uint64(f.ptr.nblocks) {
-		C.blockbloom_fold(f.ptr, C.uint64_t(blocks))
+	n := blockedFilterBlocks(keys)
+	if n >= uint64(len(f.blocks)) {
+		return
 	}
+	dst := f.blocks[:n]
+	for from := n; from < uint64(len(f.blocks)); from += n {
+		src := f.blocks[from : from+n]
+		for i := range dst {
+			for j := range dst[i] {
+				dst[i][j] |= src[i][j]
+			}
+		}
+	}
+	f.blocks = dst
 }
 
 // AddVector adds the non-NULL values of an integer vector. It returns false,
@@ -101,7 +142,18 @@ func (f *BlockedFilter) AddVector(v *vector.Vector) bool {
 		return false
 	}
 	if n > 0 {
-		C.blockbloom_add_fixed(f.ptr, (*C.uint8_t)(&keys[0]), C.size_t(v.GetType().TypeSize()), C.size_t(n), nullWords(nulls), C.size_t(len(nulls)))
+		switch v.GetType().TypeSize() {
+		case 1:
+			blockedFilterAdd(f.blocks, blockedFilterKeys[int8](keys, n), nulls)
+		case 2:
+			blockedFilterAdd(f.blocks, blockedFilterKeys[int16](keys, n), nulls)
+		case 4:
+			blockedFilterAdd(f.blocks, blockedFilterKeys[int32](keys, n), nulls)
+		case 8:
+			blockedFilterAdd(f.blocks, blockedFilterKeys[int64](keys, n), nulls)
+		default:
+			return false
+		}
 	}
 	return true
 }
@@ -119,7 +171,26 @@ func (f *BlockedFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bo
 	case v.IsConstNull():
 		clear(result)
 	case n > 0:
-		C.blockbloom_test_fixed(f.ptr, (*C.uint8_t)(&keys[0]), C.size_t(v.GetType().TypeSize()), C.size_t(n), nullWords(nulls), C.size_t(len(nulls)), (*C.uint8_t)(&result[0]))
+		out := result[:n]
+		switch v.GetType().TypeSize() {
+		case 1:
+			blockedFilterTest(f.blocks, blockedFilterKeys[int8](keys, n), out)
+		case 2:
+			blockedFilterTest(f.blocks, blockedFilterKeys[int16](keys, n), out)
+		case 4:
+			blockedFilterTest(f.blocks, blockedFilterKeys[int32](keys, n), out)
+		case 8:
+			blockedFilterTest(f.blocks, blockedFilterKeys[int64](keys, n), out)
+		default:
+			return false
+		}
+		for w, word := range nulls {
+			for ; word != 0; word &= word - 1 {
+				if i := w*64 + bits.TrailingZeros64(word); i < n {
+					out[i] = 0
+				}
+			}
+		}
 		if v.IsConst() {
 			for i := range result {
 				result[i] = result[0]
@@ -127,6 +198,76 @@ func (f *BlockedFilter) TestFixedVectorInto(v *vector.Vector, result []uint8) bo
 		}
 	}
 	return true
+}
+
+// blockedFilterInt is a key as hashed: integers of each width, signed so
+// that they widen by sign extension.
+type blockedFilterInt interface {
+	~int8 | ~int16 | ~int32 | ~int64
+}
+
+func blockedFilterKeys[T blockedFilterInt](data []byte, n int) []T {
+	return unsafe.Slice((*T)(unsafe.Pointer(unsafe.SliceData(data))), n)
+}
+
+// blockedFilterHash is murmur3's 64-bit finalizer: a bijection that spreads
+// dense integer keys. The high half picks the block, the low half the bits.
+func blockedFilterHash(x uint64) uint64 {
+	x ^= x >> 33
+	x *= 0xff51afd7ed558ccd
+	x ^= x >> 33
+	x *= 0xc4ceb9fe1a85ec53
+	x ^= x >> 33
+	return x
+}
+
+// blockedFilterNull reports whether row i is NULL in a bitmap of nulls.
+func blockedFilterNull(nulls []uint64, i int) bool {
+	return i/64 < len(nulls) && nulls[i/64]>>(i%64)&1 != 0
+}
+
+// blockedFilterAddScalar is the portable add loop.
+func blockedFilterAddScalar[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []uint64) {
+	mask := uint64(len(blocks) - 1)
+	for i, k := range keys {
+		if blockedFilterNull(nulls, i) {
+			continue
+		}
+		h := blockedFilterHash(uint64(int64(k)))
+		b := &blocks[(h>>32)&mask]
+		h32 := uint32(h)
+		for j := range b {
+			b[j] |= 1 << ((h32 * blockedFilterSalt[j]) >> 27)
+		}
+	}
+}
+
+// blockedFilterTestScalar is the portable probe loop. A key that repeats the
+// previous row's (as sorted scans often do) reuses its answer.
+func blockedFilterTestScalar[T blockedFilterInt](blocks [][8]uint32, keys []T, result []uint8) {
+	if len(keys) == 0 {
+		return
+	}
+	result = result[:len(keys)]
+	mask := uint64(len(blocks) - 1)
+	prev, r := ^keys[0], uint8(0)
+	for i, k := range keys {
+		if k != prev {
+			h := blockedFilterHash(uint64(int64(k)))
+			b := &blocks[(h>>32)&mask]
+			h32 := uint32(h)
+			var missing uint32
+			for j := range b {
+				missing |= ^b[j] & (1 << ((h32 * blockedFilterSalt[j]) >> 27))
+			}
+			r = 0
+			if missing == 0 {
+				r = 1
+			}
+			prev = k
+		}
+		result[i] = r
+	}
 }
 
 // blockedFilterInput returns the physical keys of v (one for a constant), the
@@ -147,11 +288,4 @@ func blockedFilterInput(v *vector.Vector) (keys []byte, nulls []uint64, n int, o
 		nulls = v.GetNulls().GetBitmap().WordsCovering(n)
 	}
 	return data, nulls, n, true
-}
-
-func nullWords(words []uint64) *C.uint64_t {
-	if len(words) == 0 {
-		return nil
-	}
-	return (*C.uint64_t)(&words[0])
 }

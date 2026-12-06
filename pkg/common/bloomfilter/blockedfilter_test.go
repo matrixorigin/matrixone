@@ -15,6 +15,7 @@
 package bloomfilter
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -259,9 +260,125 @@ func TestBlockedFilterSizing(t *testing.T) {
 
 	bytes, ok = BlockedFilterBytes(0)
 	require.True(t, ok)
-	require.EqualValues(t, 128, bytes, "one block plus the header, aligned to 64 bytes")
+	require.EqualValues(t, 96, bytes, "one block plus the alignment slack")
 	_, ok = BlockedFilterBytes(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
+}
+
+// The add and probe kernels in use (SIMD where the build has it) agree with
+// the scalar loops for every key width, on sorted runs of repeated keys and on
+// random keys, including the absent ones that pass by chance.
+func TestBlockedFilterProbeMatchesScalar(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 7))
+	for _, size := range []int64{1, 100, 50_000} {
+		f := newTestBlockedFilter(t, size)
+		added := make([]int64, size)
+		for i := range added {
+			added[i] = rng.Int64N(4 * size)
+		}
+		nulls := []uint64{0x8000_0000_0000_0002} // rows 1 and 63
+		blockedFilterAdd(f.blocks, added, nulls)
+		scalar := make([][8]uint32, len(f.blocks))
+		blockedFilterAddScalar(scalar, added, nulls)
+		require.Equal(t, scalar, f.blocks, "the add kernel in use builds the scalar loop's blocks")
+		probe := make([]int64, 4096)
+		for i := range probe {
+			probe[i] = rng.Int64N(8 * size)
+		}
+		sorted := slices.Clone(probe)
+		slices.Sort(sorted)
+		for _, keys := range [][]int64{probe, sorted} {
+			checkProbeMatchesScalar(t, f.blocks, keys)
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int32](keys))
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int16](keys))
+			checkProbeMatchesScalar(t, f.blocks, convertKeys[int8](keys))
+		}
+	}
+}
+
+func convertKeys[T blockedFilterInt](keys []int64) []T {
+	out := make([]T, len(keys))
+	for i, k := range keys {
+		out[i] = T(k)
+	}
+	return out
+}
+
+func checkProbeMatchesScalar[T blockedFilterInt](t *testing.T, blocks [][8]uint32, keys []T) {
+	t.Helper()
+	want, got := make([]uint8, len(keys)), make([]uint8, len(keys))
+	blockedFilterTestScalar(blocks, keys, want)
+	blockedFilterTest(blocks, keys, got)
+	require.Equal(t, want, got)
+	hits := 0
+	for _, r := range want {
+		hits += int(r)
+	}
+	require.Positive(t, hits)
+	require.Less(t, hits, len(keys))
+}
+
+// BenchmarkBlockedFilterTest probes filters of the sizes TPC-H Q21 builds
+// (40K, 664K and 15.2M keys) with random keys and with sorted keys repeated
+// 1-7 times, as a lineitem scan presents order keys.
+func BenchmarkBlockedFilterTest(b *testing.B) {
+	mp := mpool.MustNewZero()
+	const span = 600_000_000
+	for _, n := range []int64{40_000, 664_000, 15_200_000} {
+		for _, sorted := range []bool{false, true} {
+			rng := rand.New(rand.NewPCG(1, 1))
+			f, ok := NewBlockedFilter(n)
+			if !ok {
+				b.Fatal("alloc")
+			}
+			build := make([]int64, n)
+			for i := range build {
+				build[i] = 1 + rng.Int64N(span)
+			}
+			blockedFilterAdd(f.blocks, build, nil)
+			var probes []*vector.Vector
+			for range 32 {
+				keys := make([]int64, 0, 8192)
+				k := 1 + rng.Int64N(span)
+				for len(keys) < cap(keys) {
+					if !sorted {
+						keys = append(keys, 1+rng.Int64N(span))
+						continue
+					}
+					for r := 1 + rng.IntN(7); r > 0 && len(keys) < cap(keys); r-- {
+						keys = append(keys, k)
+					}
+					k += 1 + rng.Int64N(7)
+				}
+				v := vector.NewVec(types.T_int64.ToType(), mp)
+				if err := vector.AppendFixedList(v, keys, nil, mp); err != nil {
+					b.Fatal(err)
+				}
+				probes = append(probes, v)
+			}
+			order := map[bool]string{false: "random", true: "sorted"}[sorted]
+			result := make([]uint8, 8192)
+			name := func(kernel string) string {
+				return fmt.Sprintf("keys=%d/%dKiB/%s/%s", n, f.Bytes()>>10, order, kernel)
+			}
+			b.Run(name("filter"), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					f.TestFixedVectorInto(probes[i%len(probes)], result)
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*8192), "ns/key")
+			})
+			b.Run(name("scalar"), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					blockedFilterTestScalar(f.blocks, vector.MustFixedColNoTypeCheck[int64](probes[i%len(probes)]), result)
+				}
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*8192), "ns/key")
+			})
+			for _, v := range probes {
+				v.Free(mp)
+			}
+			f.Free()
+		}
+	}
 }
