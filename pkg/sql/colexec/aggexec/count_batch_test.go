@@ -194,7 +194,7 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 	}
 	results, err := exec.Flush()
 	require.NoError(t, err)
-	var got []int64
+	got := make([]int64, 0, groupCount)
 	for _, result := range results {
 		got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
 		require.False(t, result.HasNull())

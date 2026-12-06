@@ -37,7 +37,8 @@ func BenchmarkCountFill(b *testing.B) {
 		groups, chunk int
 		order         string
 	}
-	shapes := []shape{{"scalar", 0, rows, "bulk"}}
+	shapes := make([]shape, 0, 18)
+	shapes = append(shapes, shape{"scalar", 0, rows, "bulk"})
 	for _, groups := range []int{1, 4, 8, 9, 32, 256, 8192, 1 << 20} {
 		shapes = append(shapes, shape{fmt.Sprintf("groups=%d", groups), groups, hashmap.UnitLimit, "random"})
 	}
