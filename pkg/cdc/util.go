@@ -154,8 +154,18 @@ func convertColIntoSql(
 	data any,
 	typ *types.Type,
 	sqlBuff []byte) ([]byte, error) {
-	// a timestamp is written in UTC
-	return types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	// A timestamp is written in UTC. Preserve the floating-point domain
+	// for negative zero: the bare spelling "-0" binds as integer zero
+	// and discards the sign before the target can store it.
+	start := len(sqlBuff)
+	out, err := types.AppendSQLLiteral(sqlBuff, *typ, data, time.UTC)
+	if err != nil {
+		return out, err
+	}
+	if typ.Oid.IsFloat() && len(out)-start == 2 && out[start] == '-' && out[start+1] == '0' {
+		out = append(out, 'e', '0')
+	}
+	return out, nil
 }
 
 func appendByte(buf []byte, d byte) []byte {

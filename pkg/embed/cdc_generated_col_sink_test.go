@@ -1700,3 +1700,117 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		awaitTaskGone("cdc_rp_task_fr", frTaskID)
 	})
 }
+
+// TestCDCGeneratedValueDomainReview exercises the actual guarded NoFull CDC
+// mapping, including the stored floating-point sign bit, enum ordinal domain
+// and a fixed, warning-free TIME recomputation. The sink watermark must cover
+// the exact source transaction, not merely an arbitrary later read.
+func TestCDCGeneratedValueDomainReview(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(cluster Cluster) {
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		port := int(cn.GetServiceConfig().CN.Frontend.Port)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		require.NoError(t, err)
+		defer db.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+		defer cancel()
+		cleanup := func(t *testing.T, query string) func() {
+			return func() {
+				cctx, ccancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer ccancel()
+				_, err := db.ExecContext(cctx, query)
+				require.NoError(t, err)
+			}
+		}
+		require.NoError(t, execSQL(ctx, db, "CREATE DATABASE cdc_domain_src"))
+		defer cleanup(t, "DROP DATABASE IF EXISTS cdc_domain_src")()
+		require.NoError(t, execSQL(ctx, db, "CREATE DATABASE cdc_domain_sink"))
+		defer cleanup(t, "DROP DATABASE IF EXISTS cdc_domain_sink")()
+		require.NoError(t, execSQL(ctx, db, "CREATE PITR cdc_domain_pitr FOR DATABASE cdc_domain_src RANGE 2 'h'"))
+		defer cleanup(t, "DROP PITR IF EXISTS cdc_domain_pitr")()
+		uri := fmt.Sprintf("mysql://dump:111@127.0.0.1:%d", port)
+		exec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		for _, tc := range []struct {
+			name, src, sink, values, readExpr string
+			wantDifferent                     bool
+		}{
+			{"signedzero", "a FLOAT, g FLOAT GENERATED ALWAYS AS (a) STORED", "a FLOAT, g FLOAT",
+				"(1,bit_cast(unhex('00000080') AS FLOAT)),(2,0),(3,1.25)", "HEX(SERIAL(g))", true},
+			{"enumcopy", "a ENUM('red','blue'), g ENUM('red','blue') GENERATED ALWAYS AS (a) STORED", "a ENUM('red','blue'),g ENUM('red','blue')",
+				"(1,'red'),(2,'blue')", "CAST(g AS CHAR)", true},
+			{"fixedtime", "a INT,g TIME GENERATED ALWAYS AS (CAST('12:34:56' AS TIME)) STORED",
+				"a INT,g TIME GENERATED ALWAYS AS (CAST('12:34:56' AS TIME)) STORED", "(1,1),(2,2)", "CAST(g AS CHAR)", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				src := "cdc_domain_src." + tc.name
+				sink := "cdc_domain_sink." + tc.name
+				task := "cdc_domain_" + tc.name
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+src+" (id INT PRIMARY KEY,"+tc.src+")"))
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+sink+" (id INT PRIMARY KEY,"+tc.sink+")"))
+				require.NoError(t, execSQL(ctx, db, fmt.Sprintf("CREATE CDC %s '%s' 'matrixone' '%s' '%s:%s' {'Level'='table','NoFull'='true'}", task, uri, uri, src, sink)))
+				defer cleanup(t, "DROP CDC TASK "+task)()
+				watermark := func() string {
+					var v string
+					_ = db.QueryRowContext(ctx, "SELECT w.watermark FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=? AND w.db_name='cdc_domain_src' AND w.table_name=?", task, tc.name).Scan(&v)
+					return v
+				}
+				require.Eventually(t, func() bool { return watermark() != "" }, 45*time.Second, 300*time.Millisecond)
+				var txnOp client.TxnOperator
+				require.NoError(t, exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+					txnOp = txn.Txn()
+					result, err := txn.Exec("INSERT INTO "+src+" (id,a) VALUES "+tc.values, executor.StatementOption{})
+					if err == nil {
+						result.Close()
+					}
+					return err
+				}, executor.Options{}.WithAccountID(uint32(0))))
+				commit := txnOp.Txn().CommitTS
+				require.False(t, commit.IsEmpty())
+				fence := types.BuildTS(commit.PhysicalTime, uint32(commit.LogicalTime))
+				read := func(table string) ([]string, error) {
+					rows, err := db.QueryContext(ctx, "SELECT "+tc.readExpr+" FROM "+table+" ORDER BY id")
+					if err != nil {
+						return nil, err
+					}
+					defer rows.Close()
+					var out []string
+					for rows.Next() {
+						var v string
+						if err = rows.Scan(&v); err != nil {
+							return nil, err
+						}
+						out = append(out, v)
+					}
+					return out, rows.Err()
+				}
+				want, err := read(src)
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, len(want), 2)
+				if tc.wantDifferent {
+					require.NotEqual(t, want[0], want[1], "source controls must actually distinguish the value domains")
+				}
+				if tc.name == "enumcopy" {
+					require.Equal(t, []string{"red", "blue"}, want)
+				}
+				if tc.name == "fixedtime" {
+					require.Equal(t, []string{"12:34:56", "12:34:56"}, want)
+				}
+				require.Eventually(t, func() bool { got, err := read(sink); return err == nil && reflect.DeepEqual(want, got) }, 90*time.Second, 300*time.Millisecond, "target must preserve the source stored values %v", want)
+				require.Eventually(t, func() bool {
+					p, l, ok := strings.Cut(watermark(), "-")
+					if !ok {
+						return false
+					}
+					physical, e1 := strconv.ParseInt(p, 10, 64)
+					logical, e2 := strconv.ParseUint(l, 10, 32)
+					if e1 != nil || e2 != nil {
+						return false
+					}
+					ts := types.BuildTS(physical, uint32(logical))
+					return !ts.IsEmpty() && !ts.LT(&fence)
+				}, 90*time.Second, 300*time.Millisecond, "durable watermark must cover %s", fence.ToString())
+			})
+		}
+	})
+}
