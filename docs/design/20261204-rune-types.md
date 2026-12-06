@@ -73,19 +73,29 @@ string with the same prefix sorts first. So comparing `RuneX` values as integer
 tuples gives the same `=` and `<` results as the bytewise comparison used today,
 provided the CHAR padding rule is handled (decision D1).
 
-## Decisions needed before coding
+## Decisions
 
-Each decision lists the recommended option first.
+Each decision lists the chosen option first; D1, D2, D3 and D5 record when it
+was decided, and D4 and D6 are the recommended options, as implemented.
 
-**D1. CHAR trailing spaces.**
-- *Recommended:* strip trailing spaces when storing into a `CHAR(N)` column backed
-  by `RuneN`. Then a raw comparison of the stored values is exactly the current
-  pad-insensitive CHAR comparison, with no per-row trimming. This also matches
-  MySQL. Visible change: `length(c)` and `concat` stop returning the padding that
-  MO returns today, as shown in the table above.
-- *Alternative:* store the spaces and trim at comparison and hash time. That keeps
-  today's output but puts a trim back on every compare and hash, which is the cost
-  this work removes.
+**D1. CHAR trailing spaces.** *Decided 2026-12-06:* a `CHAR(N)` column backed by
+`RuneN` drops trailing spaces when a value is stored. This is an intended SQL
+contract change for such columns, to MySQL's: MySQL also returns a `CHAR` value
+without its trailing spaces (`PAD_CHAR_TO_FULL_LENGTH` off).
+- A raw comparison of the stored values is then exactly the pad-insensitive
+  CHAR comparison, with no per-row trimming.
+- Visible change, for RuneX `CHAR` columns only: `length(c)`, `hex(c)`,
+  `concat(c, …)` and copies of the value (`INSERT … SELECT`, `CAST`) no longer
+  carry the padding MO returns today (the table above). `'s '` in `CHAR(4)`
+  reads back as `'s'` (`hex` `73`, was `7320`). Comparisons, `=` / `<`, GROUP
+  BY, DISTINCT, keys and joins do not change: CHAR comparison already ignored
+  trailing spaces. `PAD_CHAR_TO_FULL_LENGTH` pads the value to N, as MySQL
+  does.
+- Columns a table already has (created before RuneX or with
+  `map_short_char_type = OFF`) keep today's behavior (D5).
+- *Rejected:* store the spaces and trim at comparison and hash time. That keeps
+  today's output but puts a trim back on every compare and hash, which is the
+  cost this work removes.
 
 `VARCHAR(N)` keeps its trailing spaces and stays NO PAD, as today.
 
