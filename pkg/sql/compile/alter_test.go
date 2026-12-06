@@ -4690,6 +4690,8 @@ func TestScopeAlterTableCopyInsertTmpDataPipelineFlush(t *testing.T) {
 			liveTableDef := plan.DeepCopyTableDef(tableDef, true)
 			if tc.stale {
 				liveTableDef.Version++
+			} else {
+				originRel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).Times(1)
 			}
 			originRel.EXPECT().CopyTableDef(gomock.Any()).Return(liveTableDef).Times(1)
 
@@ -4962,10 +4964,11 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 		Return(timestamp.Timestamp{}).AnyTimes()
 
 	tableDef := &plan.TableDef{
-		TblId: 1,
-		Name:  "dept",
+		TblId:     1,
+		Name:      "dept",
+		TableType: catalog.SystemOrdinaryRel,
 		Cols: []*plan.ColDef{
-			{ColId: 1, Name: "col4", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{ColId: 1, Seqnum: 3, Name: "col4", Typ: plan.Type{Id: int32(types.T_int32)}},
 		},
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: catalog.FakePrimaryKeyColName},
 	}
@@ -5007,6 +5010,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 	originRel.EXPECT().GetTableID(gomock.Any()).Return(uint64(1)).AnyTimes()
 	originRel.EXPECT().GetTableIdentity().Return(defines.TableIdentity{LogicalID: 1}).AnyTimes()
 	originRel.EXPECT().GetTableDef(gomock.Any()).Return(tableDef).AnyTimes()
+	originRel.EXPECT().GetExtraInfo().Return(&api.SchemaExtra{}).Times(1)
 	originRel.EXPECT().TableDefs(gomock.Any()).Return(nil, nil).AnyTimes()
 	originRel.EXPECT().CopyTableDef(gomock.Any()).
 		Return(plan.DeepCopyTableDef(tableDef, true)).Times(1)
@@ -5023,6 +5027,7 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	insertErr := errors.New("stop after insert-copy")
 	spyExec := &alterCopyInsertSpyExecutor{
+		createSQL: alterTable.CreateTmpTableSql,
 		insertSQL: alterTable.InsertTmpDataSql,
 		insertErr: insertErr,
 	}
@@ -5036,8 +5041,12 @@ func TestScopeAlterTableCopyPrecheckPrimaryKeyThenSkipDedup(t *testing.T) {
 
 	err := s.AlterTableCopy(c)
 	require.ErrorIs(t, err, insertErr)
+	require.NotNil(t, spyExec.createCtx)
+	assert.Equal(t, map[string]api.CopyColumnIdentity{"col4": {PhysicalID: 1, Sequence: 3}},
+		api.CopyColumnOriginsForTable(spyExec.createCtx, "test", "dept_copy", 2, 1))
 	assert.False(t, alterTable.Options.SkipPkDedup)
 	require.NotNil(t, spyExec.insertCtx)
+	assert.Empty(t, api.CopyColumnOriginsForTable(spyExec.insertCtx, "test", "dept_copy", 2, 1))
 	assert.Equal(t, true, spyExec.insertCtx.Value(ioutil.PipelineFlushKey) == true)
 	require.NotSame(t, alterTable.Options, spyExec.insertOption.AlterCopyDedupOpt())
 	require.True(t, spyExec.insertOption.AlterCopyDedupOpt().SkipPkDedup)
