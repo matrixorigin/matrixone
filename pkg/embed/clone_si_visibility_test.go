@@ -18,10 +18,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/stretchr/testify/assert"
@@ -55,6 +57,9 @@ func TestCloneKeepsCallerSISnapshotAcrossCNs(t *testing.T) {
 		defer dbs[i].Close()
 	}
 	for _, surface := range []string{"table", "database"} {
+		t.Run("autocommit/"+surface, func(t *testing.T) {
+			testCloneAutocommitSISnapshot(t, services, dbs, surface)
+		})
 		for _, mode := range []string{"begin", "autocommit_disabled"} {
 			for _, rollback := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/rollback=%t", surface, mode, rollback), func(t *testing.T) {
@@ -165,4 +170,102 @@ func TestCloneKeepsCallerSISnapshotAcrossCNs(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Freeze the source view before the private clone transaction opens, then
+// commit a competing row. This uses the real SQL autocommit path and the same
+// two-CN SI fixture as the caller-owned transaction controls above.
+func testCloneAutocommitSISnapshot(t *testing.T, services [2]cnservice.Service, dbs [2]*sql.DB, surface string) {
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	const sourceDB, targetDB = "clone_si_auto_source", "clone_si_auto_target"
+	exec := func(db *sql.DB, statement string) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, statement)
+		require.NoError(t, err, statement)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		defer stop()
+		for _, database := range []string{targetDB, sourceDB} {
+			_, err := dbs[0].ExecContext(cleanup, "drop database if exists "+database)
+			assert.NoError(t, err)
+		}
+	}()
+	exec(dbs[0], "create database "+sourceDB)
+	exec(dbs[0], "create table "+sourceDB+".src(id int primary key)")
+	exec(dbs[0], "insert into "+sourceDB+".src values(1)")
+	statement := "create database " + targetDB + " clone " + sourceDB
+	target := targetDB + ".src"
+	if surface == "table" {
+		exec(dbs[0], "create database "+targetDB)
+		statement = "create table " + targetDB + ".copy_t clone " + sourceDB + ".src"
+		target = targetDB + ".copy_t"
+	}
+	entered, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release()
+	var owned bool
+	var isolation txn.TxnIsolation
+	restore := frontend.SetCloneSourceSnapshotHookForTest(func(ses *frontend.Session) {
+		op := ses.GetTxnHandler().GetTxn()
+		owned = ses.GetTxnHandler().InMultiStmtTransactionMode()
+		isolation = op.Txn().Isolation
+		op.SetSnapshotTS(op.SnapshotTS().Next())
+		close(entered)
+		select {
+		case <-resume:
+		case <-ctx.Done():
+		}
+	})
+	defer restore()
+	done := make(chan error, 1)
+	joined := false
+	go func() {
+		_, err := dbs[0].ExecContext(ctx, statement)
+		done <- err
+	}()
+	defer func() {
+		release()
+		if joined {
+			return
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("autocommit clone did not reach source selection")
+	}
+	require.False(t, owned)
+	require.Equal(t, txn.TxnIsolation_SI, isolation)
+	if surface == "database" {
+		exec(dbs[1], "create table "+sourceDB+".late(id int primary key)")
+	}
+	exec(dbs[1], "insert into "+sourceDB+".src values(2)")
+	later := services[1].GetTxnClient().GetLatestCommitTS()
+	_, err := services[0].GetTxnClient().WaitLogTailAppliedAt(ctx, later)
+	require.NoError(t, err)
+	release()
+	select {
+	case err = <-done:
+		joined = true
+		require.NoError(t, err, statement)
+	case <-ctx.Done():
+		t.Fatal("autocommit clone did not finish")
+	}
+	restore()
+	if surface == "database" {
+		var lateTables int
+		require.NoError(t, dbs[0].QueryRowContext(ctx, "select count(*) from mo_catalog.mo_tables where reldatabase='"+targetDB+"' and relname='late'").Scan(&lateTables))
+		require.Zero(t, lateTables, "clone inventory must exclude schema published beyond the caller's SI view")
+	}
+	var ids string
+	require.NoError(t, dbs[0].QueryRowContext(ctx, "select group_concat(id order by id) from "+target).Scan(&ids))
+	require.Equal(t, "1", ids, "clone must exclude commits beyond the caller's SI view")
+	require.NoError(t, dbs[0].QueryRowContext(ctx, "select group_concat(id order by id) from "+sourceDB+".src").Scan(&ids))
+	require.Equal(t, "1,2", ids, "the competing commit must remain visible outside the frozen clone")
 }

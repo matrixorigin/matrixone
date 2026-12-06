@@ -46,7 +46,7 @@ func TestCloneViewPlanningRestoresSessionOnError(t *testing.T) {
 			"publisher.v": {dbName: "publisher", tblName: "v", typ: view, createSql: "invalid view SQL"},
 		},
 	}
-	_, err := source.sortViews(ctx, ses, &backgroundExecTest{}, 42)
+	_, err := source.sortViews(ctx, ses, &backgroundExecTest{}, timestamp.Timestamp{PhysicalTime: 42})
 	require.Error(t, err)
 	require.Same(t, ctx, compCtx.GetContext())
 	require.Equal(t, "caller_database", compCtx.GetDatabase())

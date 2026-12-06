@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
@@ -36,7 +37,7 @@ type cloneDatabaseSource struct {
 	fkTableMap         map[string]*tableInfo
 	hasFkCycle         bool
 	snapshot           *plan.Snapshot
-	readTS             int64
+	readTS             timestamp.Timestamp
 	opAccountId        uint32
 	toAccountId        uint32
 }
@@ -54,7 +55,7 @@ func SetCloneDatabaseSourceReadHookForTest(hook func(string)) func() {
 	return func() { cloneDatabaseSourceReadHook.Store(previous) }
 }
 
-func (source *cloneDatabaseSource) sortViews(ctx context.Context, ses *Session, bh BackgroundExec, snapshotTS int64) ([]string, error) {
+func (source *cloneDatabaseSource) sortViews(ctx context.Context, ses *Session, bh BackgroundExec, snapshotTS timestamp.Timestamp) ([]string, error) {
 	snapshot := prepareCloneSourceSnapshot(source.snapshot, snapshotTS)
 	account := source.opAccountId
 	if snapshot != nil && snapshot.Tenant != nil {
@@ -127,7 +128,7 @@ func collectCloneDatabaseSource(
 	// boundary. Target-name admission may later advance the write transaction,
 	// but must not change which source schema this inventory describes.
 	if privateWorkspace && stmt.AtTsExpr == nil {
-		if source.readTS, err = tryToIncreaseTxnPhysicalTS(ctx, cloneSnapshotTxnOperator(ses, bh)); err != nil {
+		if source.readTS, err = readCloneSourceSnapshot(ctx, ses, bh); err != nil {
 			return source, err
 		}
 	}
@@ -136,7 +137,16 @@ func collectCloneDatabaseSource(
 	source.snapshot = snapshot
 	source.opAccountId = opAccountId
 	source.toAccountId = toAccountId
-	err = source.collectTables(ctx, ses.GetService(), bh, prepareCloneSourceSnapshot(snapshot, source.readTS))
+	inventorySnapshot := prepareCloneSourceSnapshot(snapshot, source.readTS)
+	if privateWorkspace && stmt.AtTsExpr == nil && cloneUsesCallerSISnapshot(ctx, ses) {
+		// Target writes may use a private RC owner. Metadata discovery must still
+		// use the caller's complete SI view, without numeric timestamp hints.
+		reader := ses.GetShareTxnBackgroundExec(ctx, false)
+		defer reader.Close()
+		bh = reader
+		inventorySnapshot = snapshot
+	}
+	err = source.collectTables(ctx, ses.GetService(), bh, inventorySnapshot)
 	if err == nil {
 		if hook := cloneDatabaseSourceReadHook.Load(); hook != nil {
 			(*hook)(source.srcResolveDBName)

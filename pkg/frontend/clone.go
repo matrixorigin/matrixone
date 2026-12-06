@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -456,6 +457,19 @@ func cloneSnapshotTxnOperator(ses *Session, bh BackgroundExec) TxnOperator {
 	return ses.proc.GetTxnOperator()
 }
 
+var cloneSourceSnapshotHook atomic.Pointer[func(*Session)]
+
+// SetCloneSourceSnapshotHookForTest coordinates source reads before a clone
+// opens its private executor. Production leaves this process-local hook unset.
+func SetCloneSourceSnapshotHookForTest(hook func(*Session)) func() {
+	var next *func(*Session)
+	if hook != nil {
+		next = &hook
+	}
+	previous := cloneSourceSnapshotHook.Swap(next)
+	return func() { cloneSourceSnapshotHook.Store(previous) }
+}
+
 func getBackExecutor(
 	ctx context.Context,
 	ses *Session,
@@ -514,19 +528,26 @@ func resolveSnapshot(
 	return snapshot, nil
 }
 
-func newMoTimestampHint(snapshotTS int64) *tree.AtTimeStamp {
-	origin := strconv.FormatInt(snapshotTS, 10)
+// A generated SI read fence must retain both HLC components. Numeric hints
+// remain valid for physical-only RC fences; MO_TS already accepts the full HLC
+// debug string when a logical component is present.
+func newMoTimestampHint(snapshotTS timestamp.Timestamp) *tree.AtTimeStamp {
+	if snapshotTS.LogicalTime != 0 {
+		value := snapshotTS.DebugString()
+		return &tree.AtTimeStamp{Type: tree.ATMOTIMESTAMP, Expr: tree.NewNumVal(value, value, false, tree.P_char)}
+	}
+	origin := strconv.FormatInt(snapshotTS.PhysicalTime, 10)
 	return &tree.AtTimeStamp{
 		Type: tree.ATMOTIMESTAMP,
-		Expr: tree.NewNumVal[int64](snapshotTS, origin, false, tree.P_int64),
+		Expr: tree.NewNumVal[int64](snapshotTS.PhysicalTime, origin, false, tree.P_int64),
 	}
 }
 
-func cloneTableRestoreSQL(stmt *tree.CloneTable, snapshotTS int64) string {
+func cloneTableRestoreSQL(stmt *tree.CloneTable, snapshotTS timestamp.Timestamp) string {
 	restoreStmt := *stmt
 	restoreStmt.ToAccountOpt = nil
 	restoreStmt.CopyGrants = false
-	if snapshotTS != 0 {
+	if !snapshotTS.IsEmpty() {
 		restoreStmt.SrcTable.AtTsExpr = newMoTimestampHint(snapshotTS)
 	}
 	return tree.StringWithOpts(
@@ -535,6 +556,38 @@ func cloneTableRestoreSQL(stmt *tree.CloneTable, snapshotTS int64) string {
 		tree.WithQuoteIdentifier(),
 		tree.WithSingleQuoteString(),
 	)
+}
+
+// Caller-owned transactions must read their own workspace rather than open a
+// separate historical reader; autocommit carries the complete source fence.
+func generatedCloneRestoreSnapshotTS(ses *Session, readTS timestamp.Timestamp) timestamp.Timestamp {
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
+		return timestamp.Timestamp{}
+	}
+	return readTS
+}
+
+// Read selection is independent of the private RC transaction that owns target
+// writes and lineage admission. DATA BRANCH retains its existing RC owner.
+func cloneUsesCallerSISnapshot(ctx context.Context, ses *Session) bool {
+	dataBranch, _ := ctx.Value(dataBranchCloneLockCtxKey{}).(bool)
+	caller := ses.proc.GetTxnOperator()
+	return !dataBranch && caller != nil && caller.Txn().Isolation == pbtxn.TxnIsolation_SI
+}
+
+func readCloneSourceSnapshot(ctx context.Context, ses *Session, bh BackgroundExec) (timestamp.Timestamp, error) {
+	op := cloneSnapshotTxnOperator(ses, bh)
+	if cloneUsesCallerSISnapshot(ctx, ses) {
+		op = ses.proc.GetTxnOperator()
+	}
+	physical, err := tryToIncreaseTxnPhysicalTS(ctx, op)
+	if err != nil {
+		return timestamp.Timestamp{}, err
+	}
+	if op.Txn().Isolation == pbtxn.TxnIsolation_SI {
+		return op.SnapshotTS(), nil
+	}
+	return timestamp.Timestamp{PhysicalTime: physical}, nil
 }
 
 func cloneTargetTableExists(ctx context.Context, bh BackgroundExec, dbName, tableName string, accountID uint32) (bool, error) {
@@ -630,6 +683,9 @@ func handleCloneTable(
 	if bh == nil {
 		// do not open another transaction,
 		// if the clone already executed within a transaction.
+		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
+			(*hook)(ses)
+		}
 		if bh, deferred, err = getBackExecutor(reqCtx, ses); err != nil {
 			return
 		}
@@ -768,21 +824,14 @@ func handleCloneTable(
 	var sql string
 	var dstTableExistedBeforeRestore bool
 
+	var readSnapshot timestamp.Timestamp
 	if snapshot == nil {
-		if snapshotTS, err = tryToIncreaseTxnPhysicalTS(
-			reqCtx, cloneSnapshotTxnOperator(ses, bh),
-		); err != nil {
+		if readSnapshot, err = readCloneSourceSnapshot(reqCtx, ses, bh); err != nil {
 			return
 		}
+		snapshotTS = readSnapshot.PhysicalTime
 	}
-	restoreSnapshotTS := snapshotTS
-	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
-		// A timestamp hint resolves through a cloned snapshot transaction and
-		// cannot see tables created earlier in the current transaction. Keep
-		// snapshotTS for branch bookkeeping, but let the shared transaction
-		// resolve and scan its own uncommitted source table.
-		restoreSnapshotTS = 0
-	}
+	restoreSnapshotTS := generatedCloneRestoreSnapshotTS(ses, readSnapshot)
 	sql = cloneTableRestoreSQL(stmt, restoreSnapshotTS)
 
 	if stmt.CopyGrants && stmt.CreateTable.IfNotExists {
@@ -802,7 +851,7 @@ func handleCloneTable(
 	}
 
 	if stmt.CopyGrants && !dstTableExistedBeforeRestore {
-		copyGrantsSnapshotTS := restoreSnapshotTS
+		copyGrantsSnapshotTS := restoreSnapshotTS.PhysicalTime
 		if snapshot != nil && snapshot.TS != nil {
 			copyGrantsSnapshotTS = snapshot.TS.PhysicalTime
 		}
@@ -863,8 +912,9 @@ func handleCloneDatabaseWithSource(
 
 		sortedViews []string
 
-		snapshotTS int64
-		source     cloneDatabaseSource
+		snapshotTS   int64
+		readSnapshot timestamp.Timestamp
+		source       cloneDatabaseSource
 	)
 
 	oldDefault := ses.GetTxnCompileCtx().DefaultDatabase()
@@ -877,6 +927,9 @@ func handleCloneDatabaseWithSource(
 	}
 
 	if bh == nil {
+		if hook := cloneSourceSnapshotHook.Load(); hook != nil {
+			(*hook)(ses)
+		}
 		if bh, deferred, err = getBackExecutor(reqCtx, ses, &BackgroundExecOption{forcePessimisticRC: true}); err != nil {
 			return
 		}
@@ -912,7 +965,8 @@ func handleCloneDatabaseWithSource(
 			return
 		}
 	}
-	snapshotTS = source.readTS
+	readSnapshot = source.readTS
+	snapshotTS = readSnapshot.PhysicalTime
 	fromAccountID := source.opAccountId
 	if source.snapshot != nil && source.snapshot.Tenant != nil {
 		fromAccountID = source.snapshot.Tenant.TenantID
@@ -952,24 +1006,11 @@ func handleCloneDatabaseWithSource(
 		return
 	}
 
-	if stmt.AtTsExpr == nil && snapshotTS == 0 {
-		// consider the following example:
-		// (within a session)
-		//   ...
-		// insert into t1 values (1) ---> commit ts (P2-L3)
-		// insert into t1 values (2) ---> commit ts (P2-L3)
-		// create table t2 clone t1 ---> the read snapshot ts is P2.
-		//
-		// limited by the format for the snapshot read TS, the logic TS is truncated,
-		// so in this example, the clone cannot read the newly inserted data.
-		//
-		// so we try to increase the txn physical ts here to make sure the snapshot TS
-		// the clone will get is greater than P2.
-		if snapshotTS, err = tryToIncreaseTxnPhysicalTS(
-			reqCtx, cloneSnapshotTxnOperator(ses, bh),
-		); err != nil {
+	if stmt.AtTsExpr == nil && readSnapshot.IsEmpty() {
+		if readSnapshot, err = readCloneSourceSnapshot(reqCtx, ses, bh); err != nil {
 			return
 		}
+		snapshotTS = readSnapshot.PhysicalTime
 	}
 
 	var indexBatch *compile.CloneIndexCatalogBatch
@@ -1029,7 +1070,7 @@ func handleCloneDatabaseWithSource(
 				if len(names) > 1 {
 					readCtx, cancel := context.WithCancel(defines.AttachAccountId(reqCtx, fromAccountID))
 					loaded := make(chan error, 1)
-					snapshot := proc.GetTxnOperator().CloneSnapshotOp(timestamp.Timestamp{PhysicalTime: snapshotTS})
+					snapshot := proc.GetTxnOperator().CloneSnapshotOp(readSnapshot)
 					go func() {
 						readErr, _ := ExecuteFuncWithRecover(func() error {
 							return storage.LoadDatabaseCloneSources(readCtx, snapshot, source.srcResolveDBName, names)
@@ -1052,13 +1093,8 @@ func handleCloneDatabaseWithSource(
 	}
 
 	var fixedTableSnapshot *plan2.Snapshot
-	// Keep the generated boundary for lineage bookkeeping, but do not move
-	// source reads out of a caller-owned workspace into a snapshot operator.
-	restoreSnapshotTS := snapshotTS
-	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
-		restoreSnapshotTS = 0
-	}
-	if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
+	restoreSnapshotTS := generatedCloneRestoreSnapshotTS(ses, readSnapshot)
+	if stmt.AtTsExpr == nil && !restoreSnapshotTS.IsEmpty() {
 		fixedTableSnapshot, err = resolveSnapshot(ses, newMoTimestampHint(restoreSnapshotTS))
 		if err != nil {
 			return
@@ -1067,7 +1103,7 @@ func handleCloneDatabaseWithSource(
 	cloneTable := func(cloneCtx context.Context, executor BackgroundExec, dstDb, dstTbl, srcDb, srcTbl string, borrowWorkspace bool) (cloneReceipt, error) {
 		bh := executor
 		srcTable := newQualifiedCloneTableName(srcDb, srcTbl, stmt.AtTsExpr)
-		if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
+		if stmt.AtTsExpr == nil && !restoreSnapshotTS.IsEmpty() {
 			srcTable.AtTsExpr = newMoTimestampHint(restoreSnapshotTS)
 		}
 		dstTable := newQualifiedCloneTableName(dstDb, dstTbl, nil)
@@ -1188,7 +1224,7 @@ func handleCloneDatabaseWithSource(
 
 	// clone view table
 	if len(source.viewMap) != 0 {
-		if sortedViews, err = source.sortViews(reqCtx, ses, bh, snapshotTS); err != nil {
+		if sortedViews, err = source.sortViews(reqCtx, ses, bh, readSnapshot); err != nil {
 			return
 		}
 
@@ -1213,18 +1249,18 @@ func handleCloneDatabaseWithSource(
 	return
 }
 
-func prepareCloneSourceSnapshot(snapshot *plan.Snapshot, snapshotTS int64) *plan.Snapshot {
-	if plan.IsSnapshotValid(snapshot) || snapshotTS == 0 {
+func prepareCloneSourceSnapshot(snapshot *plan.Snapshot, snapshotTS timestamp.Timestamp) *plan.Snapshot {
+	if plan.IsSnapshotValid(snapshot) || snapshotTS.IsEmpty() {
 		return snapshot
 	}
 	if snapshot == nil {
 		return &plan.Snapshot{
-			TS: &timestamp.Timestamp{PhysicalTime: snapshotTS},
+			TS: &snapshotTS,
 		}
 	}
 
 	cloned := *snapshot
-	cloned.TS = &timestamp.Timestamp{PhysicalTime: snapshotTS}
+	cloned.TS = &snapshotTS
 	return &cloned
 }
 
