@@ -146,3 +146,114 @@ func BenchmarkSumDecimal64Fill(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkAvgDecimal64Fill measures what a group operator runs per input
+// row for AVG over a DECIMAL(15,2) column:
+//   - "avg": the AVG executor, which keeps a sum and a count;
+//   - "sum+count": SUM and COUNT, which the operator runs once each for any
+//     of SUM(x), COUNT(x) and AVG(x), finishing AVG from the two;
+//   - "sum,avg": the executor with a sum and a count twice, as SUM(x) beside
+//     AVG(x) ran before.
+//
+// The shapes are those of BenchmarkSumDecimal64Fill.
+func BenchmarkAvgDecimal64Fill(b *testing.B) {
+	const rows = 8192
+	type shape struct {
+		name   string
+		groups int
+		order  string
+	}
+	shapes := []shape{
+		{"scalar", 0, "bulk"},
+		{"groups=1", 1, "random"}, {"groups=4", 4, "random"}, {"groups=32", 32, "random"},
+		{"groups=256", 256, "random"}, {"groups=8192", 8192, "random"}, {"groups=1048576", 1 << 20, "random"},
+		{"groups=4/runs", 4, "runs"}, {"groups=256/sorted", 256, "sorted"}, {"groups=8192/runs", 8192, "runs"},
+	}
+	typ := types.New(types.T_decimal64, 15, 2)
+	group := func(id int64) func(mp *mpool.MPool) (AggFuncExec, error) {
+		return func(mp *mpool.MPool) (AggFuncExec, error) { return MakeGroupAgg(mp, id, false, nil, nil, typ) }
+	}
+	withCount := func(id int64) func(mp *mpool.MPool) (AggFuncExec, error) {
+		return func(mp *mpool.MPool) (AggFuncExec, error) { return MakeAgg(mp, id, false, typ) }
+	}
+	kinds := []struct {
+		name string
+		make []func(mp *mpool.MPool) (AggFuncExec, error)
+	}{
+		{"avg", []func(mp *mpool.MPool) (AggFuncExec, error){group(AggIdOfAvg)}},
+		{"sum+count", []func(mp *mpool.MPool) (AggFuncExec, error){group(AggIdOfSum), group(AggIdOfCountColumn)}},
+		{"sum,avg", []func(mp *mpool.MPool) (AggFuncExec, error){withCount(AggIdOfSum), group(AggIdOfAvg)}},
+	}
+	for _, mode := range []string{"plain", "nullable"} {
+		for _, tc := range shapes {
+			for _, kind := range kinds {
+				b.Run(mode+"/"+tc.name+"/"+kind.name, func(b *testing.B) {
+					mp := mpool.MustNewZero()
+					defer mpool.DeleteMPool(mp)
+					vec := vector.NewVec(typ, mp)
+					defer vec.Free(mp)
+					for row := range rows {
+						if err := vector.AppendFixed(vec, types.Decimal64(row%1000), mode == "nullable" && row%17 == 0, mp); err != nil {
+							b.Fatal(err)
+						}
+					}
+					n := max(tc.groups, 1)
+					execs := make([]AggFuncExec, len(kind.make))
+					for i, makeExec := range kind.make {
+						exec, err := makeExec(mp)
+						if err != nil {
+							b.Fatal(err)
+						}
+						defer exec.Free()
+						if err := exec.GroupGrow(n); err != nil {
+							b.Fatal(err)
+						}
+						execs[i] = exec
+					}
+					batches := make([][]uint64, max(1, n/rows))
+					if n == rows {
+						batches = make([][]uint64, 32)
+					}
+					seed := uint64(1)
+					for bi := range batches {
+						batches[bi] = make([]uint64, rows)
+						for i := range batches[bi] {
+							seed = seed*6364136223846793005 + 1442695040888963407
+							id := int((seed >> 33) % uint64(n))
+							switch tc.order {
+							case "runs":
+								id = (bi*rows/32 + i/32) % n
+							case "sorted":
+								id = i * n / rows
+							}
+							batches[bi][i] = uint64(id) + 1
+						}
+					}
+					vectors := []*vector.Vector{vec}
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := range b.N {
+						if tc.order == "bulk" {
+							for _, exec := range execs {
+								if err := exec.BulkFill(0, vectors); err != nil {
+									b.Fatal(err)
+								}
+							}
+							continue
+						}
+						groups := batches[i%len(batches)]
+						for offset := 0; offset < rows; offset += hashmap.UnitLimit {
+							part := groups[offset:min(offset+hashmap.UnitLimit, rows)]
+							for _, exec := range execs {
+								if err := exec.BatchFill(offset, part, vectors); err != nil {
+									b.Fatal(err)
+								}
+							}
+						}
+					}
+					b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/rows, "ns/row")
+				})
+			}
+		}
+	}
+}

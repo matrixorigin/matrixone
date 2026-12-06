@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -34,7 +35,8 @@ func (mergeGroup *MergeGroup) Prepare(proc *process.Process) error {
 	}
 	mergeGroup.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
-	mergeGroup.ctr.aggExprs = mergeGroup.Aggs
+	mergeGroup.ctr.aggPlan = aggexec.PlanGroupAggregates(mergeGroup.Aggs)
+	mergeGroup.ctr.aggExprs = mergeGroup.ctr.aggPlan.Run
 	mergeGroup.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	mergeGroup.ctr.warningRetentionSet = true
 	mergeGroup.ctr.groupConcatWarnings.SetWarningBudget(
@@ -157,13 +159,19 @@ func (mergeGroup *MergeGroup) Call(proc *process.Process) (vm.CallResult, error)
 		}
 
 		// has partial results, merge them.
-		if mergeGroup.PartialResults != nil {
-			for i, ag := range mergeGroup.ctr.aggList {
-				if len(mergeGroup.PartialResults) > i && mergeGroup.PartialResults[i] != nil {
-					if err := ag.SetExtraInformation(mergeGroup.PartialResults[i], 0); err != nil {
-						return vm.CancelResult, err
-					}
-				}
+		// A partial result belongs to an aggregate of the query, which
+		// computes it by itself: an AVG has none.
+		for i, partial := range mergeGroup.PartialResults {
+			if partial == nil || i >= len(mergeGroup.Aggs) {
+				continue
+			}
+			run, direct := mergeGroup.ctr.aggPlan.RunIndex(i)
+			if !direct || run >= len(mergeGroup.ctr.aggList) {
+				return vm.CancelResult, moerr.NewInternalErrorNoCtxf(
+					"partial result for aggregate %d, which the operator does not run by itself", i)
+			}
+			if err := mergeGroup.ctr.aggList[run].SetExtraInformation(partial, 0); err != nil {
+				return vm.CancelResult, err
 			}
 		}
 
@@ -185,7 +193,7 @@ func (mergeGroup *MergeGroup) Call(proc *process.Process) (vm.CallResult, error)
 					return vm.CancelResult, err
 				}
 			}
-			if _, err := mergeGroup.ctr.loadSpilledData(proc, mergeGroup.OpAnalyzer, mergeGroup.Aggs); err != nil {
+			if _, err := mergeGroup.ctr.loadSpilledData(proc, mergeGroup.OpAnalyzer, mergeGroup.ctr.aggExprs); err != nil {
 				return vm.CancelResult, err
 			}
 		}
@@ -197,10 +205,10 @@ func (mergeGroup *MergeGroup) Call(proc *process.Process) (vm.CallResult, error)
 		}
 
 		// output the final result.
-		return mergeGroup.ctr.outputOneBatchFinal(proc, mergeGroup.OpAnalyzer, mergeGroup.Aggs)
+		return mergeGroup.ctr.outputOneBatchFinal(proc, mergeGroup.OpAnalyzer, mergeGroup.ctr.aggExprs)
 
 	case vm.Eval:
-		return mergeGroup.ctr.outputOneBatchFinal(proc, mergeGroup.OpAnalyzer, mergeGroup.Aggs)
+		return mergeGroup.ctr.outputOneBatchFinal(proc, mergeGroup.OpAnalyzer, mergeGroup.ctr.aggExprs)
 	case vm.End:
 		return vm.CancelResult, nil
 	}
@@ -235,7 +243,7 @@ func (mergeGroup *MergeGroup) ensureRuntimeEmptyGroupingSets() error {
 
 	ctr.mtyp = HStr
 	ctr.keyNullable = true
-	aggs, err := ctr.makeAggList(mergeGroup.Aggs)
+	aggs, err := ctr.makeAggList(mergeGroup.ctr.aggExprs)
 	if err != nil {
 		ctr.cleanGroupBatch(output)
 		return err
@@ -518,13 +526,13 @@ func (mergeGroup *MergeGroup) prepareBuildBatch(
 		return moerr.NewInvalidInputNoCtx("negative merge-group aggregate count")
 	}
 	ctr.spillAggList, err = ctr.makeSpillAggListForMode(
-		mergeGroup.Aggs, incomingType == H0)
+		mergeGroup.ctr.aggExprs, incomingType == H0)
 	if err != nil {
 		return err
 	}
-	if len(ctr.aggList) != len(mergeGroup.Aggs) {
+	if len(ctr.aggList) != len(mergeGroup.ctr.aggExprs) {
 		ctr.aggList, err = ctr.makeAggListForMode(
-			mergeGroup.Aggs, ctr.aggregateAllocation, incomingType == H0)
+			mergeGroup.ctr.aggExprs, ctr.aggregateAllocation, incomingType == H0)
 		if err != nil {
 			return err
 		}

@@ -1,0 +1,232 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+)
+
+// GroupAggregates is what a group operator runs for the aggregates of a
+// query. AVG(x) is SUM(x) divided by the number of non-NULL x, so the operator
+// runs those two, each once however many of SUM(x), COUNT(x) and AVG(x) the
+// query has, and finishes AVG from their results when it outputs its groups.
+//
+// Every operator of a query derives its GroupAggregates from the same list,
+// so a partial state means the same on both sides of a merge, a spill or a
+// remote pipeline.
+type GroupAggregates struct {
+	// Run is the aggregates the operator accumulates, merges and spills.
+	Run []AggFuncExecExpression
+	// outputs has, for each aggregate of the query, where its result comes
+	// from. It is nil when Run is the query's list itself.
+	outputs []groupOutput
+}
+
+type groupOutput struct {
+	// run is the aggregate of Run whose result this is, or for an AVG the
+	// SUM over its argument.
+	run int
+	// count is, for an AVG, the COUNT over its argument, and -1 otherwise.
+	count int
+	// arg is an AVG's argument type.
+	arg types.Type
+}
+
+// PlanGroupAggregates returns what to run for aggs, the aggregates of a
+// query in their output order.
+//
+// An AVG is finished from a SUM where AvgFromSum can do that, and where the
+// SUM and the COUNT together cost no more per row than the AVG executor did:
+// the query has the SUM anyway, or the SUM accumulates in the type that
+// executor keeps its sum in and has no count of its own (groupSumDecimal64).
+// A list with a DISTINCT aggregate runs as it is.
+func PlanGroupAggregates(aggs []AggFuncExecExpression) GroupAggregates {
+	asIs := GroupAggregates{Run: aggs}
+	derives := false
+	for i := range aggs {
+		if aggs[i].isDistinct {
+			return asIs
+		}
+		derives = derives || avgFromSumOf(aggs, i)
+	}
+	if !derives {
+		return asIs
+	}
+	derived := GroupAggregates{
+		Run:     make([]AggFuncExecExpression, 0, len(aggs)+1),
+		outputs: make([]groupOutput, len(aggs)),
+	}
+	// run returns the SUM or COUNT over args, which is run once.
+	run := func(aggID int64, args []*plan.Expr) int {
+		for i := range derived.Run {
+			if derived.Run[i].aggID == aggID && derived.Run[i].extraConfig == nil && sameArguments(derived.Run[i].argExpressions, args) {
+				return i
+			}
+		}
+		derived.Run = append(derived.Run, MakeAggFunctionExpression(aggID, false, args, nil))
+		return len(derived.Run) - 1
+	}
+	for i := range aggs {
+		agg := &aggs[i]
+		switch {
+		case avgFromSumOf(aggs, i):
+			derived.outputs[i] = groupOutput{
+				run:   run(AggIdOfSum, agg.argExpressions),
+				count: run(AggIdOfCountColumn, agg.argExpressions),
+				arg:   types.MustTypeFromPlan(agg.argExpressions[0].Typ),
+			}
+		case agg.extraConfig == nil && (agg.aggID == AggIdOfSum || agg.aggID == AggIdOfCountColumn):
+			derived.outputs[i] = groupOutput{run: run(agg.aggID, agg.argExpressions), count: -1}
+		default:
+			derived.Run = append(derived.Run, *agg)
+			derived.outputs[i] = groupOutput{run: len(derived.Run) - 1, count: -1}
+		}
+	}
+	return derived
+}
+
+// avgFromSumOf reports whether aggs[i] is an AVG that is finished from a SUM.
+func avgFromSumOf(aggs []AggFuncExecExpression, i int) bool {
+	agg := &aggs[i]
+	if agg.aggID != AggIdOfAvg || agg.isDistinct || agg.extraConfig != nil || len(agg.argExpressions) != 1 {
+		return false
+	}
+	arg := types.MustTypeFromPlan(agg.argExpressions[0].Typ)
+	if !AvgFromSumSupported(arg) {
+		return false
+	}
+	if SumSharesAvgAccumulator(arg) && groupSumDecimal64(AggIdOfSum, false, []types.Type{arg}) {
+		return true
+	}
+	for j := range aggs {
+		if aggs[j].aggID == AggIdOfSum && !aggs[j].isDistinct && aggs[j].extraConfig == nil &&
+			sameArguments(aggs[j].argExpressions, agg.argExpressions) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameArguments reports whether two argument lists are the same expressions.
+func sameArguments(a, b []*plan.Expr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] && a[i].String() != b[i].String() {
+			return false
+		}
+	}
+	return true
+}
+
+// Derived reports whether Run differs from the query's aggregates.
+func (p GroupAggregates) Derived() bool {
+	return p.outputs != nil
+}
+
+// RunIndex returns the aggregate of Run that computes the query's aggregate
+// i by itself, and false for an AVG that is finished from a SUM.
+func (p GroupAggregates) RunIndex(i int) (int, bool) {
+	if p.outputs == nil {
+		return i, true
+	}
+	return p.outputs[i].run, p.outputs[i].count < 0
+}
+
+// SameArguments reports whether aggregates i and j of Run have the same
+// arguments, which the operator then evaluates once.
+func (p GroupAggregates) SameArguments(i, j int) bool {
+	return sameArguments(p.Run[i].argExpressions, p.Run[j].argExpressions)
+}
+
+// Outputs turns the final results of Run, one list of vectors for each of its
+// aggregates as Flush returns them, into the results of the query's
+// aggregates. It takes the vectors over: the caller owns what it returns, and
+// nothing after an error. A new vector comes from the pool of the vectors it
+// is computed from, or from mp when they have none.
+func (p GroupAggregates) Outputs(mp *mpool.MPool, results [][]*vector.Vector) (_ [][]*vector.Vector, err error) {
+	if p.outputs == nil {
+		return results, nil
+	}
+	pool := func(vec *vector.Vector) *mpool.MPool {
+		if own := vec.MPool(); own != nil {
+			return own
+		}
+		return mp
+	}
+	outputs := make([][]*vector.Vector, len(p.outputs))
+	defer func() {
+		if err != nil {
+			for _, vecs := range outputs {
+				freeGroupResults(vecs, pool)
+			}
+		}
+		// What no output took: after an error everything, otherwise the
+		// counts that only AVGs read.
+		for _, vecs := range results {
+			freeGroupResults(vecs, pool)
+		}
+	}()
+	// uses counts the outputs that still need each result of Run for their
+	// own values; the last of them takes the vectors themselves.
+	uses := make([]int, len(results))
+	for _, output := range p.outputs {
+		uses[output.run]++
+	}
+	// The AVGs go first: they read the counts, which a COUNT of the query
+	// takes afterwards.
+	for _, avgs := range []bool{true, false} {
+		for i, output := range p.outputs {
+			if avgs != (output.count >= 0) {
+				continue
+			}
+			source := results[output.run]
+			uses[output.run]--
+			last := uses[output.run] == 0
+			outputs[i] = make([]*vector.Vector, len(source))
+			for chunk, vec := range source {
+				switch {
+				case avgs:
+					counts := vector.MustFixedColNoTypeCheck[int64](results[output.count][chunk])
+					outputs[i][chunk], err = AvgFromSum(pool(vec), output.arg, vec, counts, last)
+				case last:
+					outputs[i][chunk] = vec
+				default:
+					outputs[i][chunk], err = vec.Dup(pool(vec))
+				}
+				if err != nil {
+					return nil, err
+				}
+				if last {
+					source[chunk] = nil
+				}
+			}
+		}
+	}
+	return outputs, nil
+}
+
+func freeGroupResults(vecs []*vector.Vector, pool func(*vector.Vector) *mpool.MPool) {
+	for i, vec := range vecs {
+		if vec != nil {
+			vec.Free(pool(vec))
+			vecs[i] = nil
+		}
+	}
+}

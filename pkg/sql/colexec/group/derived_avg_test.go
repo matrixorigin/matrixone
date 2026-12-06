@@ -1,0 +1,161 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package group
+
+import (
+	"fmt"
+	"sort"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+	"github.com/stretchr/testify/require"
+)
+
+var derivedAvgDecimal = types.New(types.T_decimal64, 15, 2)
+
+// derivedAvgInput is a batch with an INT key in column 0, a DECIMAL(15,2)
+// in column 1, and in column 2 a DECIMAL(15,2) that is NULL in every third
+// row and in every row of key 6. first is the number of its first row.
+func derivedAvgInput(t *testing.T, proc *process.Process, first, rows int) *batch.Batch {
+	t.Helper()
+	bat := batch.NewWithSize(3)
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), proc.Mp())
+	bat.Vecs[1] = vector.NewVec(derivedAvgDecimal, proc.Mp())
+	bat.Vecs[2] = vector.NewVec(derivedAvgDecimal, proc.Mp())
+	for i := first; i < first+rows; i++ {
+		key := int32(i % 7)
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], key, false, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], types.Decimal64(i*7919%100003-50000), false, proc.Mp()))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[2], types.Decimal64(i*31%9973), i%3 == 0 || key == 6, proc.Mp()))
+	}
+	bat.SetRowCount(rows)
+	return bat
+}
+
+func derivedAvgAgg(id int64, pos int32) aggexec.AggFuncExecExpression {
+	return aggexec.MakeAggFunctionExpression(id, false, []*plan.Expr{colExprWithType(pos, derivedAvgDecimal)}, nil)
+}
+
+// derivedAvgRows renders the output rows, sorted, as text: one string per
+// row with every column's type and value.
+func derivedAvgRows(t *testing.T, batches []*batch.Batch, columns int) []string {
+	t.Helper()
+	var rows []string
+	for _, bat := range batches {
+		require.GreaterOrEqual(t, len(bat.Vecs), columns)
+		for row := 0; row < bat.RowCount(); row++ {
+			text := ""
+			for _, vec := range bat.Vecs[:columns] {
+				value := "NULL"
+				if !vec.IsNull(uint64(row)) {
+					value = fmt.Sprint(vec.GetRawBytesAt(row))
+				}
+				typ := vec.GetType()
+				text += fmt.Sprintf("%s(%d,%d)=%s ", typ.String(), typ.Width, typ.Scale, value)
+			}
+			rows = append(rows, text)
+		}
+	}
+	sort.Strings(rows)
+	return rows
+}
+
+// TestGroupDerivesAvgFromSumAndCount: the operator runs SUM and COUNT once
+// for a column and finishes AVG from them. Its output must be the output of
+// running the query's aggregates as they are, which a DISTINCT aggregate in
+// the list makes it do: with and without GROUP BY, in one stage and through
+// partial states into a merge.
+func TestGroupDerivesAvgFromSumAndCount(t *testing.T) {
+	query := []aggexec.AggFuncExecExpression{
+		derivedAvgAgg(aggexec.AggIdOfAvg, 2),
+		derivedAvgAgg(aggexec.AggIdOfSum, 1),
+		derivedAvgAgg(aggexec.AggIdOfMin, 2),
+		derivedAvgAgg(aggexec.AggIdOfAvg, 1),
+		derivedAvgAgg(aggexec.AggIdOfCountColumn, 2),
+		derivedAvgAgg(aggexec.AggIdOfAvg, 1),
+	}
+	asIs := append(append([]aggexec.AggFuncExecExpression{}, query...), countDistinctAgg(0))
+	require.True(t, aggexec.PlanGroupAggregates(query).Derived())
+	require.Len(t, aggexec.PlanGroupAggregates(query).Run, 5)
+	require.False(t, aggexec.PlanGroupAggregates(asIs).Derived())
+
+	for _, grouped := range []bool{true, false} {
+		for _, stages := range []int{1, 2} {
+			for _, rows := range []int{0, 1, 5000} {
+				t.Run(fmt.Sprintf("grouped=%v/stages=%d/rows=%d", grouped, stages, rows), func(t *testing.T) {
+					proc := testutil.NewProcess(t)
+					var groupBy []*plan.Expr
+					keys := 0
+					if grouped {
+						groupBy, keys = []*plan.Expr{colExpr(0, types.T_int32)}, 1
+					}
+					run := func(aggs []aggexec.AggFuncExecExpression) []string {
+						// Two inputs: one operator sees both, or each a partial of its own.
+						inputs := []*batch.Batch{derivedAvgInput(t, proc, 0, rows), derivedAvgInput(t, proc, rows, rows/2)}
+						var final []*batch.Batch
+						if stages == 1 {
+							op := newGroupOp(proc, groupBy, aggs)
+							child := colexec.NewMockOperator().WithBatchs(inputs)
+							op.AppendChild(child)
+							require.NoError(t, op.Prepare(proc))
+							final = collectBatches(t, op, proc)
+							defer op.Free(proc, false, nil)
+							defer child.Free(proc, false, nil)
+						} else {
+							var partials []*batch.Batch
+							for _, input := range inputs {
+								partial := newGroupOp(proc, groupBy, aggs)
+								partial.NeedEval = false
+								child := colexec.NewMockOperator().WithBatchs([]*batch.Batch{input})
+								partial.AppendChild(child)
+								require.NoError(t, partial.Prepare(proc))
+								for _, bat := range collectBatches(t, partial, proc) {
+									partials = append(partials, cloneBatch(t, proc, bat))
+								}
+								partial.Free(proc, false, nil)
+								child.Free(proc, false, nil)
+							}
+							merge := newMergeGroupOp(aggs)
+							child := colexec.NewMockOperator().WithBatchs(partials)
+							merge.AppendChild(child)
+							require.NoError(t, merge.Prepare(proc))
+							final = collectBatches(t, merge, proc)
+							defer merge.Free(proc, false, nil)
+							defer child.Free(proc, false, nil)
+						}
+						return derivedAvgRows(t, final, keys+len(query))
+					}
+					got := run(query)
+					want := run(asIs)
+					require.Equal(t, want, got)
+					if grouped && rows > 0 {
+						require.Len(t, got, min(rows+rows/2, 7))
+					} else if !grouped {
+						require.Len(t, got, 1)
+					}
+					proc.Free()
+					require.Zero(t, proc.Mp().CurrNB())
+				})
+			}
+		}
+	}
+}

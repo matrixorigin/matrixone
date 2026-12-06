@@ -294,6 +294,10 @@ type container struct {
 	groupByEvaluate colexec.ExprEvalVector
 	// m, n of `select agg1(m, n), agg2(m, n)`.
 	aggArgEvaluate []colexec.ExprEvalVector
+	// aggArgSource[i] is the aggregate whose arguments aggregate i shares:
+	// i itself, or an earlier aggregate with the same arguments, which are
+	// then evaluated once.
+	aggArgSource []int
 
 	// group by columns
 	groupByTypes   []types.Type
@@ -318,8 +322,11 @@ type container struct {
 	groupConcatSourceRowsUntrusted bool
 
 	// aggs, which holds the intermediate state of agg functions.
-	aggList               []aggexec.GroupAggFuncExec
+	aggList []aggexec.GroupAggFuncExec
+	// aggExprs is the aggregates the operator runs, aggPlan.Run: the query's
+	// aggregates, or what they are computed from (aggexec.GroupAggregates).
 	aggExprs              []aggexec.AggFuncExecExpression
+	aggPlan               aggexec.GroupAggregates
 	warningRetentionLimit int
 	warningRetentionSet   bool
 	groupConcatWarnings   aggexec.GroupConcatWarningAccumulator
@@ -873,6 +880,8 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.freeAggList()
 	ctr.groupConcatWarnings.Reset()
 	ctr.aggExprs = nil
+	ctr.aggPlan = aggexec.GroupAggregates{}
+	ctr.aggArgSource = nil
 	ctr.freeSpillReloadStaging()
 	ctr.freeSpillBkts()
 	if ctr.distinctSpill != nil {
@@ -1008,6 +1017,10 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 
 	// agg args.
 	for i := range group.ctr.aggArgEvaluate {
+		if source := group.ctr.aggArgSource[i]; source != i {
+			copy(group.ctr.aggArgEvaluate[i].Vec, group.ctr.aggArgEvaluate[source].Vec)
+			continue
+		}
 		for j := range group.ctr.aggArgEvaluate[i].Vec {
 			if group.ctr.aggArgEvaluate[i].Vec[j], err =
 				group.ctr.aggArgEvaluate[i].Executor[j].Eval(proc, input, nil); err != nil {

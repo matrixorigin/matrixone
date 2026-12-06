@@ -93,7 +93,14 @@ func (group *Group) Prepare(proc *process.Process) (err error) {
 	}
 	group.ctr.groupConcatSourceRowsUntrusted = proc != nil &&
 		!proc.GroupConcatSourceRowProvenanceTrusted()
-	group.ctr.aggExprs = group.Aggs
+	// The ordered ROLLUP executor writes each aggregate's result into its
+	// output column itself, so it runs the query's aggregates as they are. It
+	// has no merge stage that would need the same list.
+	group.ctr.aggPlan = aggexec.GroupAggregates{Run: group.Aggs}
+	if !group.SortRollup {
+		group.ctr.aggPlan = aggexec.PlanGroupAggregates(group.Aggs)
+	}
+	group.ctr.aggExprs = group.ctr.aggPlan.Run
 	group.prepareMembership()
 	group.ctr.warningRetentionLimit = process.WarningDiagnosticRetentionLimitForProcess(proc)
 	group.ctr.warningRetentionSet = true
@@ -252,10 +259,10 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	}
 
 	needMakeAggArg := true
-	if len(group.ctr.aggArgEvaluate) == len(group.Aggs) {
+	if len(group.ctr.aggArgEvaluate) == len(group.ctr.aggExprs) {
 		needMakeAggArg = false
 		for i := range group.ctr.aggArgEvaluate {
-			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.Aggs[i].GetArgExpressions()) {
+			if len(group.ctr.aggArgEvaluate[i].Vec) != len(group.ctr.aggExprs[i].GetArgExpressions()) {
 				needMakeAggArg = true
 				break
 			} else {
@@ -264,12 +271,32 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 		}
 	}
 
+	// What a derived list adds, a SUM and a COUNT for an AVG, has the
+	// arguments of another aggregate; they are evaluated once.
+	group.ctr.aggArgSource = make([]int, len(group.ctr.aggExprs))
+	for i := range group.ctr.aggArgSource {
+		group.ctr.aggArgSource[i] = i
+		for j := 0; j < i && group.ctr.aggPlan.Derived(); j++ {
+			if group.ctr.aggArgSource[j] == j && group.ctr.aggPlan.SameArguments(i, j) {
+				group.ctr.aggArgSource[i] = j
+				break
+			}
+		}
+	}
+
 	if needMakeAggArg {
 		for i := range group.ctr.aggArgEvaluate {
 			group.ctr.aggArgEvaluate[i].Free()
 		}
-		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.Aggs))
-		for _, ag := range group.Aggs {
+		group.ctr.aggArgEvaluate = make([]colexec.ExprEvalVector, 0, len(group.ctr.aggExprs))
+		for i, ag := range group.ctr.aggExprs {
+			if group.ctr.aggArgSource[i] != i {
+				// Only the vectors, which the evaluation copies from the source.
+				group.ctr.aggArgEvaluate = append(group.ctr.aggArgEvaluate, colexec.ExprEvalVector{
+					Vec: make([]*vector.Vector, len(ag.GetArgExpressions())),
+				})
+				continue
+			}
 			e, err := colexec.MakeEvalVectorWithAllocation(
 				proc,
 				ag.GetArgExpressions(),
@@ -289,8 +316,8 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 	}
 
 	// have not generated aggList agg exec yet, lets do it.
-	if len(group.Aggs) > 0 {
-		if len(group.ctr.aggList) == len(group.Aggs) {
+	if len(group.ctr.aggExprs) > 0 {
+		if len(group.ctr.aggList) == len(group.ctr.aggExprs) {
 			for _, ag := range group.ctr.aggList {
 				ag.Free()
 				if group.ctr.mtyp == H0 {
@@ -300,7 +327,7 @@ func (group *Group) prepareGroupAndAggArg(proc *process.Process) (err error) {
 				}
 			}
 		} else {
-			group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+			group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 			if err != nil {
 				return err
 			}
@@ -415,8 +442,8 @@ func (group *Group) Call(
 				continue
 			}
 
-			if len(group.ctr.aggList) != len(group.Aggs) {
-				group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+			if len(group.ctr.aggList) != len(group.ctr.aggExprs) {
+				group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 				if err != nil {
 					return vm.CancelResult, err
 				}
@@ -482,7 +509,7 @@ func (group *Group) Call(
 					return vm.CancelResult, err
 				}
 			}
-			if _, err = group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.Aggs); err != nil {
+			if _, err = group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.ctr.aggExprs); err != nil {
 				return vm.CancelResult, err
 			}
 		}
@@ -534,8 +561,8 @@ func (group *Group) ensureRuntimeEmptyGroupingSet() error {
 	if err != nil {
 		return err
 	}
-	if len(group.ctr.aggList) != len(group.Aggs) {
-		group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+	if len(group.ctr.aggList) != len(group.ctr.aggExprs) {
+		group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 		if err != nil {
 			group.ctr.cleanGroupBatch(output)
 			return err
@@ -947,7 +974,7 @@ func (group *Group) retryBuildBatchAfterCapacity(
 	}
 	group.OpAnalyzer.Spill(bytes)
 	group.OpAnalyzer.SpillRows(rows)
-	group.ctr.aggList, err = group.ctr.makeAggList(group.Aggs)
+	group.ctr.aggList, err = group.ctr.makeAggList(group.ctr.aggExprs)
 	if err != nil {
 		return false, err
 	}
@@ -1290,14 +1317,14 @@ func (group *Group) outputOneBatch(proc *process.Process) (vm.CallResult, error)
 	}
 
 	if group.NeedEval {
-		return group.ctr.outputOneBatchFinal(proc, group.OpAnalyzer, group.Aggs)
+		return group.ctr.outputOneBatchFinal(proc, group.OpAnalyzer, group.ctr.aggExprs)
 	} else {
 		// Retire the previous batch only after it has returned to the caller.
 		// Generic reload can drain more exact keys, so finish its queue before
 		// consuming exact-key leaves. Those leaves remain deferred until EOF.
 		if group.ctr.currBatchIdx >= len(group.ctr.groupByBatches) {
 			if len(group.ctr.spillBkts) != 0 {
-				if _, err := group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.Aggs); err != nil {
+				if _, err := group.ctr.loadSpilledData(proc, group.OpAnalyzer, group.ctr.aggExprs); err != nil {
 					return vm.CancelResult, err
 				}
 			} else if group.ctr.inputDone && group.ctr.distinctSpill != nil {

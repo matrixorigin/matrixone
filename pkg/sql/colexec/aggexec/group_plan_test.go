@@ -1,0 +1,185 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package aggexec
+
+import (
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/stretchr/testify/require"
+)
+
+// groupPlanColumn is an aggregate argument: column pos of the test input.
+func groupPlanColumn(pos int, typ types.Type) []*plan.Expr {
+	return []*plan.Expr{{
+		Typ:  plan.Type{Id: int32(typ.Oid), Width: typ.Width, Scale: typ.Scale},
+		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: int32(pos)}},
+	}}
+}
+
+// groupPlanNames renders a list as "sum(0) count(0)" for comparison.
+func groupPlanNames(aggs []AggFuncExecExpression) string {
+	names := map[int64]string{
+		AggIdOfSum: "sum", AggIdOfAvg: "avg", AggIdOfCountColumn: "count",
+		AggIdOfCountStar: "starcount", AggIdOfMin: "min", AggIdOfMax: "max",
+	}
+	parts := make([]string, len(aggs))
+	for i, agg := range aggs {
+		parts[i] = fmt.Sprintf("%s(%d)", names[agg.aggID], agg.argExpressions[0].GetCol().ColPos)
+		if agg.isDistinct {
+			parts[i] = "distinct " + parts[i]
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// TestPlanGroupAggregates: what the operator runs for a list, and that the
+// results of the run, turned into outputs, are what running the list itself
+// returns, vector for vector. The columns are 0: DECIMAL(15,2) with NULLs,
+// 1: DECIMAL(15,2), 2: INT with NULLs, 3: DOUBLE, 4: DECIMAL(18,2).
+func TestPlanGroupAggregates(t *testing.T) {
+	columns := []avgFromSumArg{
+		avgFromSumDecimalArg(types.T_decimal64, 15, 2),
+		avgFromSumDecimalArg(types.T_decimal64, 15, 2),
+		{typ: types.T_int32.ToType(), value: func(rng *rand.Rand) any { return int64(rng.Intn(2001) - 1000) }},
+		{typ: types.T_float64.ToType(), value: func(rng *rand.Rand) any { return float64(rng.Intn(1<<20)) / 4 }},
+		avgFromSumDecimalArg(types.T_decimal64, 18, 2),
+	}
+	agg := func(id int64, column int) AggFuncExecExpression {
+		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, columns[column].typ), nil)
+	}
+	distinct := MakeAggFunctionExpression(AggIdOfCountColumn, true, groupPlanColumn(1, columns[1].typ), nil)
+	for _, tc := range []struct {
+		name string
+		aggs []AggFuncExecExpression
+		run  string
+	}{
+		{"avg alone", []AggFuncExecExpression{agg(AggIdOfAvg, 0)}, "sum(0) count(0)"},
+		{"sum, avg and count of one column", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountColumn, 0)}, "sum(0) count(0)"},
+		{"avg before its sum", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfAvg, 0), agg(AggIdOfSum, 0)}, "count(0) sum(0)"},
+		{"the same avg twice", []AggFuncExecExpression{agg(AggIdOfAvg, 1), agg(AggIdOfAvg, 1)}, "sum(1) count(1)"},
+		{"the same sum twice beside its avg", []AggFuncExecExpression{agg(AggIdOfSum, 1), agg(AggIdOfSum, 1), agg(AggIdOfAvg, 1)}, "sum(1) count(1)"},
+		{"two columns and other aggregates", []AggFuncExecExpression{
+			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
+		}, "min(0) sum(0) count(0) starcount(1) sum(1) count(1) max(3) avg(3)"},
+		// SUM over DOUBLE still keeps the loop AVG's executor has, so an AVG
+		// alone would only add a COUNT.
+		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
+		// SUM over INT accumulates in Decimal128 where AVG keeps an int64,
+		// and over DECIMAL(18,2) in Decimal256 where AVG keeps a Decimal128.
+		{"avg alone where sum is wider", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "avg(2) avg(4)"},
+		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
+		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
+		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			run := PlanGroupAggregates(tc.aggs)
+			require.Equal(t, strings.Join(strings.Fields(tc.run), " "), groupPlanNames(run.Run))
+			require.Equal(t, groupPlanNames(run.Run) != groupPlanNames(tc.aggs), run.Derived())
+			for i := range tc.aggs {
+				index, direct := run.RunIndex(i)
+				require.Equal(t, !run.Derived() || !avgFromSumOf(tc.aggs, i), direct)
+				if direct {
+					require.Equal(t, groupPlanNames(tc.aggs[i:i+1]), groupPlanNames(run.Run[index:index+1]))
+				}
+			}
+
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			rng := rand.New(rand.NewSource(int64(len(tc.name))))
+			// Two state chunks; the last group gets no rows, and every row of
+			// column 0 in group 3 is NULL.
+			const rows, groups = 30000, AggBatchSize + 40
+			ids := make([]uint64, rows)
+			for i := range ids {
+				if i%13 != 0 {
+					ids[i] = uint64(rng.Intn(groups-1)) + 1
+				}
+			}
+			inputs := make([]*vector.Vector, len(columns))
+			for c, column := range columns {
+				inputs[c] = vector.NewVec(column.typ, mp)
+				for i := 0; i < rows; i++ {
+					isNull := c == 0 && (ids[i] == 3 || rng.Intn(5) == 0) || c == 2 && rng.Intn(7) == 0
+					appendAvgFromSumValue(t, inputs[c], column.typ, column.value(rng), isNull, mp)
+				}
+			}
+			results := func(aggs []AggFuncExecExpression) [][]*vector.Vector {
+				flushed := make([][]*vector.Vector, len(aggs))
+				for i, expr := range aggs {
+					input := inputs[expr.argExpressions[0].GetCol().ColPos]
+					exec, err := MakeGroupAgg(mp, expr.aggID, expr.isDistinct, nil, nil, *input.GetType())
+					require.NoError(t, err)
+					require.NoError(t, exec.GroupGrow(groups))
+					for offset := 0; offset < rows; offset += 256 {
+						require.NoError(t, exec.BatchFill(offset, ids[offset:min(offset+256, rows)], []*vector.Vector{input}))
+					}
+					flushed[i], err = exec.Flush()
+					require.NoError(t, err)
+					exec.Free()
+				}
+				return flushed
+			}
+			want := results(tc.aggs)
+			got, err := run.Outputs(mp, results(run.Run))
+			require.NoError(t, err)
+			require.Len(t, got, len(want))
+			for i := range want {
+				require.Len(t, got[i], len(want[i]), "aggregate %d", i)
+				for chunk := range want[i] {
+					requireSameAvgVector(t, want[i][chunk], got[i][chunk])
+					want[i][chunk].Free(mp)
+					got[i][chunk].Free(mp)
+				}
+			}
+			for _, input := range inputs {
+				input.Free(mp)
+			}
+			// Nothing of the run is left behind: not the counts only an AVG read.
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// TestGroupOutputsFreesEverythingOnError: an AVG whose finish fails leaves no
+// vector of the run or of the outputs built before it.
+func TestGroupOutputsFreesEverythingOnError(t *testing.T) {
+	mp := mpool.MustNewZero()
+	defer mpool.DeleteMPool(mp)
+	typ := types.New(types.T_decimal256, 40, 2)
+	arg := groupPlanColumn(0, typ)
+	aggs := []AggFuncExecExpression{
+		MakeAggFunctionExpression(AggIdOfSum, false, arg, nil),
+		MakeAggFunctionExpression(AggIdOfSum, false, arg, nil),
+		MakeAggFunctionExpression(AggIdOfAvg, false, arg, nil),
+	}
+	run := PlanGroupAggregates(aggs)
+	require.Equal(t, "sum(0) count(0)", groupPlanNames(run.Run))
+	// A sum that does not fit AVG's result type.
+	sums := vector.NewVec(SumReturnType([]types.Type{typ}), mp)
+	huge := types.Decimal256{B0_63: ^uint64(0), B64_127: ^uint64(0), B128_191: ^uint64(0), B192_255: ^uint64(0) >> 1}
+	require.NoError(t, vector.AppendFixed(sums, huge, false, mp))
+	counts := vector.NewVec(types.T_int64.ToType(), mp)
+	require.NoError(t, vector.AppendFixed(counts, int64(1), false, mp))
+	_, err := run.Outputs(mp, [][]*vector.Vector{{sums}, {counts}})
+	require.Error(t, err)
+	require.Zero(t, mp.CurrNB())
+}
