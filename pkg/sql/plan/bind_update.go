@@ -712,8 +712,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 		}
 		if keyChanged {
 			oldPK := oldColName2Idx[dmlCtx.aliases[0]+"."+tableDef.Pkey.PkeyColName]
-			orderPos = int32(len(selectNode.ProjectList))
-			lastNodeID, selectNode, selectNodeTag, err = builder.appendUpdateKeyOrder(bindCtx, lastNodeID, oldPK)
+			orderPos, err = builder.appendUpdateKeyOrder(bindCtx, selectNode, oldPK)
 			if err != nil {
 				return 0, err
 			}

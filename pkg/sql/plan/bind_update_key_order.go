@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/internal/materialized"
@@ -54,30 +55,38 @@ func singleTableUpdateMayChangeUniqueKey(ctx context.Context, table *plan.TableD
 	return false, nil
 }
 
-// Number the selected OLD rows, before assignments can replace any ORDER BY
-// column. Reuse the bound sort keys (including hidden expressions) so ORDER
-// BY and LIMIT select the same rows they did before the uniqueness check.
-func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, inputID, oldPK int32) (int32, *plan.Node, int32, error) {
-	input := builder.qry.Nodes[inputID]
-	windowInputID := inputID
+// Number the selected OLD rows below the assignment projection. Keeping the
+// original projection expressions lets assignment binding resolve DEFAULT and
+// apply conversions in their original scope.
+func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, assignment *plan.Node, oldPK int32) (int32, error) {
+	if assignment.NodeType != plan.Node_PROJECT || len(assignment.Children) != 1 {
+		return 0, moerr.NewInternalError(builder.GetContext(), "single-table UPDATE assignment input must be a single-child project")
+	}
+	windowInputID := assignment.Children[0]
 	var order []*plan.OrderBySpec
-	project := getProjectionByLastNodeWithTag(builder, inputID, input.BindingTags[0])
-	if len(input.Children) == 1 {
-		childID := input.Children[0]
-		if child := builder.qry.Nodes[childID]; child.NodeType == plan.Node_SORT {
-			windowInputID = childID
-			project = DeepCopyExprList(input.ProjectList)
-			order = DeepCopyOrderBySpecList(child.OrderBy)
-		}
+	if child := builder.qry.Nodes[windowInputID]; child.NodeType == plan.Node_SORT {
+		// The bound sort keys may include hidden ORDER BY expressions.
+		order = DeepCopyOrderBySpecList(child.OrderBy)
 	}
 	if len(order) == 0 {
 		// With no ORDER BY, visit the selected rows in original PK order.
-		order = []*plan.OrderBySpec{{Expr: DeepCopyExpr(project[oldPK]), Flag: plan.OrderBySpec_INTERNAL}}
+		order = []*plan.OrderBySpec{{Expr: DeepCopyExpr(assignment.ProjectList[oldPK]), Flag: plan.OrderBySpec_INTERNAL}}
 	}
 
 	rowNumber, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "row_number", nil)
 	if err != nil {
-		return 0, nil, 0, err
+		return 0, err
+	}
+	if assignment.Limit != nil || assignment.Offset != nil {
+		// Without ORDER BY the SELECT binder attaches LIMIT to the project.
+		// Keep row selection below the window so numbering cannot change it.
+		windowInputID = builder.appendNode(&plan.Node{
+			NodeType: plan.Node_SORT,
+			Children: []int32{windowInputID},
+			Limit:    assignment.Limit,
+			Offset:   assignment.Offset,
+		}, bindCtx)
+		assignment.Limit, assignment.Offset = nil, nil
 	}
 	windowTag := builder.genNewBindTag()
 	windowID := builder.appendNode(&plan.Node{
@@ -99,14 +108,10 @@ func (builder *QueryBuilder) appendUpdateKeyOrder(bindCtx *BindContext, inputID,
 			}},
 		}},
 	}, bindCtx)
-	tag := builder.genNewBindTag()
-	output := &plan.Node{
-		NodeType:    plan.Node_PROJECT,
-		Children:    []int32{windowID},
-		BindingTags: []int32{tag},
-		ProjectList: append(project, GetColExpr(rowNumber.Typ, windowTag, 0)),
-	}
-	return builder.appendNode(output, bindCtx), output, tag, nil
+	assignment.Children[0] = windowID
+	orderPos := int32(len(assignment.ProjectList))
+	assignment.ProjectList = append(assignment.ProjectList, GetColExpr(rowNumber.Typ, windowTag, 0))
+	return orderPos, nil
 }
 
 // A strict UPDATE fails if a key is claimed before its snapshot owner moves.
