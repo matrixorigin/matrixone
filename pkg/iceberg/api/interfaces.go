@@ -16,12 +16,12 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"maps"
 	"strings"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // FirstNonEmptyTrimmed returns the first value that is not whitespace, trimmed.

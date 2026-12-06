@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -33,6 +32,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
@@ -8394,7 +8394,7 @@ func findInSetResult[Tr types.FixedSizeTExceptStrType](
 				needleKey = types.CollationKeyOrOriginal(listType.Charset,
 					appendFindInSetSentinel(strBytes))
 			} else {
-				foldedNeedle = generalCILikeFold(strBytes)
+				foldedNeedle = appendGeneralCILikeFold(nil, strBytes)
 			}
 		}
 		position := uint64(0)
@@ -8456,7 +8456,7 @@ func findInSetMemberEqual(fold likeFoldMode, listType types.Type, member, needle
 		return bytes.Equal(types.CollationKeyOrOriginal(listType.Charset,
 			appendFindInSetSentinel(member)), needleKey)
 	}
-	return bytes.Equal(generalCILikeFold(member), foldedNeedle)
+	return bytes.Equal(appendGeneralCILikeFold(nil, member), foldedNeedle)
 }
 
 // appendFindInSetSentinel appends the weighted non-space character that
@@ -15142,22 +15142,12 @@ func CosineDistanceArray[T types.RealNumbers](ivecs []*vector.Vector, result vec
 func arrayDistanceNarrow[T types.ArrayElement](
 	ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int,
 	m metric.MetricType, sqrtResult bool) error {
-	score, err := narrowSQLDistance[T](m, sqrtResult)
+	kernel, err := metric.ResolveDistanceFn[T, float64](m)
 	if err != nil {
 		return err
 	}
 	return opBinaryBytesBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(v1, v2 []byte) (float64, error) {
-		return score(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
-	})
-}
-
-func narrowSQLDistance[T types.ArrayElement](m metric.MetricType, sqrtResult bool) (func([]T, []T) (float64, error), error) {
-	kernel, err := metric.ResolveDistanceFn[T, float64](m)
-	if err != nil {
-		return nil, err
-	}
-	return func(v1, v2 []T) (float64, error) {
-		d, e := kernel(v1, v2)
+		d, e := kernel(types.BytesToArray[T](v1), types.BytesToArray[T](v2))
 		if e != nil {
 			return 0, e
 		}
@@ -15169,7 +15159,7 @@ func narrowSQLDistance[T types.ArrayElement](m metric.MetricType, sqrtResult boo
 		// metric/metric_nonfinite_contract_test.go). This per-row consumer boundary is
 		// where that is rejected, matching the f32/f64 scalar path (#29496).
 		return metric.CheckFiniteDist(d, metric.MetricWhat(m))
-	}, nil
+	})
 }
 
 // arrayDistanceViaF32 is retained only for cosine_similarity, whose float32

@@ -16,8 +16,9 @@ package frontend
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"runtime/trace"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,14 +35,17 @@ import (
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
+	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -56,7 +60,7 @@ const (
 )
 
 const (
-	insertIntoBranchMetadataSql = `insert into %s.%s values(%d, %d, %d, %d, '%s', false)`
+	insertIntoBranchMetadataSql = `insert into %s.%s values`
 	scanBranchMetadataSql       = `select * from %s.%s`
 )
 
@@ -509,6 +513,86 @@ func cloneCatalogLockBatch(
 	bat := batch.NewWithSize(1)
 	bat.SetVector(0, encoded)
 	return bat, nil
+}
+
+// cloneTableNameLockBatch encodes the composite mo_tables keys used for
+// both source and destination admission. Names arrive in admission order.
+func cloneTableNameLockBatch(proc *process.Process, account uint32, database string, names []string) (*batch.Batch, error) {
+	mp := proc.Mp()
+	accounts, err := vector.NewConstFixed(types.T_uint32.ToType(), account, len(names), mp)
+	if err != nil {
+		return nil, err
+	}
+	defer accounts.Free(mp)
+	databases, err := vector.NewConstBytes(types.T_varchar.ToType(), []byte(database), len(names), mp)
+	if err != nil {
+		return nil, err
+	}
+	defer databases.Free(mp)
+	tablesVec := vector.NewVec(types.T_varchar.ToType(), mp)
+	defer tablesVec.Free(mp)
+	for _, name := range names {
+		if err := vector.AppendBytes(tablesVec, []byte(name), false, mp); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := function.RunFunctionDirectly(proc, function.SerialFunctionEncodeID,
+		[]*vector.Vector{accounts, databases, tablesVec}, len(names))
+	if err != nil {
+		return nil, err
+	}
+	keys := batch.NewWithSize(1)
+	keys.SetVector(0, encoded)
+	return keys, nil
+}
+
+// admitCloneTargetTables captures incoming FK state after pinning the new
+// database's ordinary table names. A concurrent CREATE or ALTER that introduces
+// a forward reference must acquire the parent name lock as well.
+func (a *lifecycleRCAdmission) admitCloneTargetTables(
+	ctx context.Context, ses *Session, bh BackgroundExec, target branchCloneDatabase,
+	source cloneDatabaseSource,
+) (context.Context, error) {
+	tables := make(map[string]struct{})
+	for _, table := range source.srcTblInfos {
+		if !isCloneableCloneDatabaseTable(table) || table.typ == view || isSequence(table) {
+			continue
+		}
+		if _, depends := source.fkTableMap[genKey(table.dbName, table.tblName)]; !depends {
+			tables[table.tblName] = struct{}{}
+		}
+	}
+	if len(tables) == 0 {
+		return ctx, nil
+	}
+	names := make([]string, 0, len(tables))
+	for name := range tables {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	keys, err := cloneTableNameLockBatch(a.proc, target.account, target.name, names)
+	if err != nil {
+		return nil, err
+	}
+	targetCtx := defines.AttachAccountId(ctx, target.account)
+	if err := a.lockKey(catalog.MO_TABLES, targetCtx, keys, lock.LockMode_Exclusive, target.account, lock.WaitPolicy_FastFail); err != nil {
+		return nil, err
+	}
+	if err := a.finish(ctx, ses, bh); err != nil {
+		return nil, err
+	}
+
+	bh.ClearExecResultSet()
+	defer bh.ClearExecResultSet()
+	if err := bh.Exec(targetCtx, "select 1 from mo_catalog.mo_foreign_keys where refer_db_name = "+quoteSQLStringLiteral(target.name)+" limit 1"); err != nil {
+		return nil, err
+	}
+	references, err := getResultSet(targetCtx, bh)
+	if err != nil {
+		return nil, err
+	}
+	return plan.WithCloneTargetAdmission(ctx, a.proc.GetTxnOperator(), target.account, target.name, tables,
+		!execResultArrayHasData(references)), nil
 }
 
 func lockDataBranchCloneDatabaseSources(
@@ -1097,7 +1181,7 @@ func handleCloneDatabase(
 	bh BackgroundExec,
 	stmt *tree.CloneDatabase,
 ) (receipts []cloneReceipt, err error) {
-	return handleCloneDatabaseWithSource(execCtx, ses, bh, stmt, nil)
+	return handleCloneDatabaseWithSource(execCtx, ses, bh, stmt, nil, nil)
 }
 
 func handleCloneDatabaseWithSource(
@@ -1106,13 +1190,16 @@ func handleCloneDatabaseWithSource(
 	bh BackgroundExec,
 	stmt *tree.CloneDatabase,
 	resolvedSource *cloneDatabaseSource,
+	// DATA BRANCH borrows its already-admitted outer transaction. Its caller
+	// retains cleanup and source validation; CLONE acquires its own below.
+	admitted *lifecycleRCAdmission,
 ) (receipts []cloneReceipt, err error) {
 
 	var (
 		reqCtx = execCtx.reqCtx
 
 		deferred  func(error) error
-		admission *lifecycleRCAdmission
+		admission = admitted
 
 		ctx1 context.Context
 
@@ -1125,6 +1212,10 @@ func handleCloneDatabaseWithSource(
 		sourceErr  error
 		accounts   cloneDatabaseAccountResolution
 	)
+
+	reqCtx, traceTask := trace.NewTask(reqCtx, "database clone")
+	defer traceTask.End()
+	trace.Log(reqCtx, "clone phase", "prepare accounts")
 
 	oldDefault := ses.GetTxnCompileCtx().DefaultDatabase()
 	defer func() {
@@ -1146,11 +1237,10 @@ func handleCloneDatabaseWithSource(
 			return
 		}
 
-		if admission != nil {
-			defer finishDataBranchComponent(reqCtx, deferred, &err)
-		} else {
-			defer func() { err = deferred(err) }()
-		}
+		defer finishDataBranchComponent(reqCtx, func(err error) error {
+			defer trace.StartRegion(reqCtx, "clone finish transaction").End()
+			return deferred(err)
+		}, &err)
 	}
 	if resolvedSource != nil {
 		accounts = cloneDatabaseAccountResolution{
@@ -1177,6 +1267,7 @@ func handleCloneDatabaseWithSource(
 		}
 	}
 
+	trace.Log(reqCtx, "clone phase", "read source catalog")
 	if resolvedSource != nil {
 		source = *resolvedSource
 	} else {
@@ -1189,7 +1280,7 @@ func handleCloneDatabaseWithSource(
 	if sourceErr == nil {
 		sourceErr = validateCloneUserDefinedFunctions(source.userDefinedFuncs)
 	}
-	if admission != nil {
+	if admission != nil && resolvedSource == nil {
 		if sourceErr != nil && !stmt.IfNotExists {
 			err = sourceErr
 			return
@@ -1220,11 +1311,13 @@ func handleCloneDatabaseWithSource(
 			}
 		}
 		var dag databranchutils.BranchReclaimDag
+		trace.Log(reqCtx, "clone phase", "admit source tables")
 		dag, err = admission.admitBranchCloneRC(reqCtx, ses, bh, requests,
 			branchCloneDatabase{accounts.toAccountId, stmt.DstDatabase.String()}, "", true, afterDomains)
 		if err != nil || noOp {
 			return
 		}
+		trace.Log(reqCtx, "clone phase", "recheck source catalog")
 		current, readErr := collectCloneDatabaseSource(reqCtx, ses, bh, stmt, &accounts)
 		if readErr != nil {
 			err = readErr
@@ -1239,6 +1332,7 @@ func handleCloneDatabaseWithSource(
 		err = sourceErr
 		return
 	}
+	trace.Log(reqCtx, "clone phase", "authorize and fence source")
 	if resolvedSource == nil {
 		if _, systemDB := sysDatabases[strings.ToLower(source.srcResolveDBName)]; systemDB && source.opAccountId != sysAccountID {
 			err = moerr.NewInternalErrorNoCtxf("non-sys account cannot clone data from system database")
@@ -1322,6 +1416,7 @@ func handleCloneDatabaseWithSource(
 		}()
 	}
 
+	trace.Log(reqCtx, "clone phase", "create target database")
 	ctx1 = cloneTargetContext(reqCtx, ses.GetTenantInfo().GetTenantID(), source.toAccountId)
 	if err = bh.Exec(ctx1,
 		appendDatabaseDefaultsSQL(fmt.Sprintf("create database %s", quoteIdentifierForSQL(stmt.DstDatabase.String())), source.defaults),
@@ -1329,6 +1424,20 @@ func handleCloneDatabaseWithSource(
 		return
 	}
 
+	trace.Log(reqCtx, "clone phase", "admit target tables")
+	tableCloneCtx := plan.WithCloneIndexVisibility(reqCtx)
+	// Only the normal table pass uses the pre-admitted names. The dependency
+	// pass retains individual admission for its additional FK endpoints.
+	ordinaryTableCloneCtx := tableCloneCtx
+	if admission != nil {
+		ordinaryTableCloneCtx, err = admission.admitCloneTargetTables(
+			tableCloneCtx, ses, bh, branchCloneDatabase{source.toAccountId, stmt.DstDatabase.String()}, source)
+		if err != nil {
+			return
+		}
+	}
+
+	trace.Log(reqCtx, "clone phase", "advance snapshot")
 	if stmt.AtTsExpr == nil {
 		// consider the following example:
 		// (within a session)
@@ -1349,6 +1458,45 @@ func handleCloneDatabaseWithSource(
 		}
 	}
 	restoreSnapshotTS := generatedCloneRestoreSnapshotTS(ses, snapshotTS)
+	sourceTables := source.cloneableTableInfos()
+	if admission != nil && restoreSnapshotTS != 0 && source.snapshot == nil && fromAccountID == source.toAccountId {
+		if storage, distributed := admission.proc.GetSessionInfo().StorageEngine.(*disttae.Engine); distributed {
+			sourceTxn := admission.proc.GetTxnOperator().CloneSnapshotOp(timestamp.Timestamp{PhysicalTime: restoreSnapshotTS})
+			pending := make([]string, 0, len(sourceTables))
+			for _, info := range sourceTables {
+				if info.typ != view && !isSequence(info) {
+					pending = append(pending, info.tblName)
+				}
+			}
+			if len(pending) > 1 {
+				loadCtx, cancelLoad := context.WithCancel(defines.AttachAccountId(reqCtx, fromAccountID))
+				loaded := make(chan error, 1)
+				go func() {
+					readErr, _ := ExecuteFuncWithRecover(func() error {
+						defer trace.StartRegion(loadCtx, "clone source logtail").End()
+						fireCloneDatabaseSourceLoad(loadCtx, source.srcResolveDBName, true)
+						return storage.LoadDatabaseCloneSources(loadCtx, sourceTxn, source.srcResolveDBName, pending)
+					})
+					loaded <- readErr
+				}()
+				// Finish the read-only workers before the owning clone commits
+				// or rolls back. The table reader remains the snapshot fence.
+				defer finishDataBranchComponent(reqCtx, func(cloneErr error) error {
+					if cloneErr != nil {
+						cancelLoad()
+					}
+					readErr := <-loaded
+					cancelLoad()
+					if cloneErr != nil {
+						return cloneErr
+					}
+					return readErr
+				}, &err)
+				fireCloneDatabaseSourceLoad(loadCtx, source.srcResolveDBName, false)
+			}
+		}
+	}
+
 	sequenceSnapshotTS := restoreSnapshotTS
 	if source.snapshot != nil && source.snapshot.TS != nil {
 		sequenceSnapshotTS = source.snapshot.TS.PhysicalTime
@@ -1378,7 +1526,16 @@ func handleCloneDatabaseWithSource(
 		)
 	}
 
-	cloneTable := func(dstDb, dstTbl, srcDb, srcTbl string) error {
+	var fixedTableSnapshot *plan.Snapshot
+	if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
+		fixedTableSnapshot, err = resolveSnapshot(ses, newMoTimestampHint(restoreSnapshotTS))
+		if err != nil {
+			return
+		}
+	}
+	cloneTable := func(cloneCtx context.Context, executor BackgroundExec, dstDb, dstTbl, srcDb, srcTbl string, borrowWorkspace bool) (cloneReceipt, error) {
+		bh := executor
+		defer trace.StartRegion(cloneCtx, "clone execute table").End()
 		srcTable := newQualifiedCloneTableName(srcDb, srcTbl, stmt.AtTsExpr)
 		if stmt.AtTsExpr == nil && restoreSnapshotTS != 0 {
 			srcTable.AtTsExpr = newMoTimestampHint(restoreSnapshotTS)
@@ -1399,29 +1556,43 @@ func handleCloneDatabaseWithSource(
 			tempExecCtx = &ExecCtx{
 				// Database clone already holds every source-row lock in sorted
 				// order, so nested table clones must not acquire them again.
-				reqCtx: context.WithValue(reqCtx, dataBranchCloneLockCtxKey{}, false),
+				reqCtx: context.WithValue(cloneCtx, dataBranchCloneLockCtxKey{}, false),
 			}
 		)
-		tableSnapshot, resolveErr := resolveSnapshot(ses, cloneStmt.SrcTable.AtTsExpr)
-		if resolveErr != nil {
-			return resolveErr
+		tableSnapshot := fixedTableSnapshot
+		if tableSnapshot == nil {
+			var resolveErr error
+			tableSnapshot, resolveErr = resolveSnapshot(ses, cloneStmt.SrcTable.AtTsExpr)
+			if resolveErr != nil {
+				return receipt, resolveErr
+			}
 		}
 
-		if receipt, err = handleCloneTable(
+		if borrowWorkspace {
+			// The private database clone rolls back on any child failure.
+			// Native table clones share its workspace. FK admission and
+			// validation still run for each dependency in order.
+			back := bh.(*backExec).backSes
+			previous := back.ReplaceDerivedStmt(true)
+			defer back.ReplaceDerivedStmt(previous)
+		}
+
+		var cloneErr error
+		if receipt, cloneErr = handleCloneTable(
 			tempExecCtx, ses, cloneStmt, bh, &cloneAccountResolution{
 				opAccountId: source.opAccountId,
 				toAccountId: source.toAccountId,
 				snapshot:    tableSnapshot,
 			},
-		); err != nil {
-			return err
+		); cloneErr != nil {
+			return receipt, cloneErr
 		}
 
-		receipts = append(receipts, receipt)
-		return nil
+		return receipt, nil
 	}
 
-	for _, srcTbl := range source.cloneableTableInfos() {
+	trace.Log(reqCtx, "clone phase", "clone sequences")
+	for _, srcTbl := range sourceTables {
 		if isSequence(srcTbl) {
 			if err = cloneSequence(srcTbl); err != nil {
 				return
@@ -1429,7 +1600,52 @@ func handleCloneDatabaseWithSource(
 		}
 	}
 
-	for _, srcTbl := range source.cloneableTableInfos() {
+	ownsWorkspace := admission != nil && restoreSnapshotTS != 0 && source.snapshot == nil &&
+		!ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN)
+
+	trace.Log(reqCtx, "clone phase", "clone ordinary tables")
+	var indexBatch *compile.CloneIndexCatalogBatch
+	if admission != nil {
+		indexBatch = compile.NewCloneIndexCatalogBatch(ctx1, admission.proc)
+		defer indexBatch.Close()
+	}
+
+	parallelDone := make(map[string]bool)
+	if ownsWorkspace && source.opAccountId == source.toAccountId {
+		var independent []*tableInfo
+		for _, table := range sourceTables {
+			if table.typ == view || isSequence(table) || !table.parallelClone {
+				continue
+			}
+			if _, depends := source.fkTableMap[genKey(table.dbName, table.tblName)]; depends {
+				continue
+			}
+			if plan.IndependentCloneTarget(ordinaryTableCloneCtx, admission.proc.GetTxnOperator(), source.toAccountId,
+				stmt.DstDatabase.String(), table.tblName) {
+				independent = append(independent, table)
+			}
+		}
+		if len(independent) > 1 {
+			cloned, cloneErr := cloneIndependentDatabaseTables(ordinaryTableCloneCtx, bh.(*backExec), admission.proc, independent,
+				func(ctx context.Context, worker BackgroundExec, table *tableInfo) (cloneReceipt, error) {
+					return cloneTable(ctx, worker, stmt.DstDatabase.String(), table.tblName,
+						stmt.SrcDatabase.String(), table.tblName, true)
+				})
+			if cloneErr != nil {
+				err = cloneErr
+				return
+			}
+			receipts = append(receipts, cloned...)
+			for _, table := range independent {
+				parallelDone[table.tblName] = true
+			}
+		}
+	}
+
+	for _, srcTbl := range sourceTables {
+		if parallelDone[srcTbl.tblName] {
+			continue
+		}
 
 		key := genKey(srcTbl.dbName, srcTbl.tblName)
 		if _, ok := source.fkTableMap[key]; ok {
@@ -1440,29 +1656,49 @@ func handleCloneDatabaseWithSource(
 			continue
 		}
 
-		if err = cloneTable(
-			stmt.DstDatabase.String(), srcTbl.tblName,
-			stmt.SrcDatabase.String(), srcTbl.tblName,
-		); err != nil {
+		cloneCtx := ordinaryTableCloneCtx
+		if admission != nil && srcTbl.batchCloneIndexCatalog {
+			cloneCtx = indexBatch.TableContext(cloneCtx)
+		} else if err = indexBatch.Flush(); err != nil {
+			return
+		}
+		receipt, cloneErr := cloneTable(
+			cloneCtx, bh, stmt.DstDatabase.String(), srcTbl.tblName,
+			stmt.SrcDatabase.String(), srcTbl.tblName, ownsWorkspace && srcTbl.batchCloneIndexCatalog,
+		)
+		if cloneErr != nil {
+			err = cloneErr
+			return
+		}
+		receipts = append(receipts, receipt)
+		if err = indexBatch.FinishTable(); err != nil {
 			return
 		}
 	}
+	if err = indexBatch.Flush(); err != nil {
+		return
+	}
 
+	trace.Log(reqCtx, "clone phase", "clone foreign key tables")
 	// clone foreign key related table
 	for _, key := range source.sortedFkTbls {
 		if tblInfo := source.fkTableMap[key]; tblInfo != nil {
 			if !isCloneableCloneDatabaseTable(tblInfo) {
 				continue
 			}
-			if err = cloneTable(
-				stmt.DstDatabase.String(), tblInfo.tblName,
-				stmt.SrcDatabase.String(), tblInfo.tblName,
-			); err != nil {
+			receipt, cloneErr := cloneTable(
+				tableCloneCtx, bh, stmt.DstDatabase.String(), tblInfo.tblName,
+				stmt.SrcDatabase.String(), tblInfo.tblName, ownsWorkspace && tblInfo.batchCloneIndexCatalog,
+			)
+			if cloneErr != nil {
+				err = cloneErr
 				return
 			}
+			receipts = append(receipts, receipt)
 		}
 	}
 
+	trace.Log(reqCtx, "clone phase", "clone views and routines")
 	lowerCaseTableNames := parserLowerCaseTableNames(ses)
 	// Build one omission closure before sorting views. Views and routines can
 	// depend on each other, so filtering routines after view planning would
@@ -1674,6 +1910,9 @@ func rewriteCloneCreateSQLWithMode(sql, srcDBName, dstDBName string, lowerCaseTa
 	}
 
 	opts := []tree.FmtCtxOption{tree.WithSingleQuoteString(), tree.WithQuoteIdentifier()}
+	if mysql.ParseSQLModeFlags(sqlMode).Has(mysql.SQLModeNoBackslashEscapes) {
+		opts = append(opts, tree.WithNoBackslashEscape())
+	}
 	original := tree.StringWithOpts(createView, dialect.MYSQL, opts...)
 
 	// Subscription metadata functions are private to the canonical
@@ -1761,22 +2000,47 @@ func tryToIncreaseTxnPhysicalTS(
 	return databranchutils.AdvanceLineageSnapshot(ctx, txnOp)
 }
 
+// execBranchCloneCatalogBatches keeps catalog writes in the clone owner's
+// transaction while bounding each VALUES list. The row builder may resolve
+// receipt identities, but must not publish them through another transaction.
+func execBranchCloneCatalogBatches(
+	ctx context.Context, bh BackgroundExec, prefix string, receipts []*cloneReceipt,
+	valuesFor func(*cloneReceipt) (string, error),
+) error {
+	values := make([]string, 0, min(len(receipts), dataBranchMetadataIDBatchSize))
+	flush := func() error {
+		if len(values) == 0 {
+			return nil
+		}
+		bh.ClearExecResultSet()
+		if err := bh.Exec(defines.AttachAccountId(ctx, sysAccountID), prefix+strings.Join(values, ",")); err != nil {
+			return err
+		}
+		values = values[:0]
+		return nil
+	}
+	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		row, err := valuesFor(receipt)
+		if err != nil {
+			return err
+		}
+		values = append(values, row)
+		if len(values) == dataBranchMetadataIDBatchSize {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+	}
+	return flush()
+}
+
 func updateBranchMetaTable(
-	ctx context.Context,
-	ses *Session,
-	bh BackgroundExec,
-	receipt *cloneReceipt,
-) (err error) {
-
-	var (
-		srcTblDef  *plan.TableDef
-		dstTblDef  *plan.TableDef
-		dstDB      engine.Database
-		dstRel     engine.Relation
-		cloneTxnOp TxnOperator
-		level      string
-	)
-
+	ctx context.Context, ses *Session, bh BackgroundExec, receipts ...*cloneReceipt,
+) error {
+	var level string
 	switch ctx.Value(tree.CloneLevelCtxKey{}).(tree.CloneLevelType) {
 	case tree.NormalCloneLevelTable:
 		level = dataBranchLevel_Table
@@ -1785,63 +2049,36 @@ func updateBranchMetaTable(
 	case tree.NormalCloneLevelAccount:
 		level = dataBranchLevel_Account
 	default:
-		// we do not record the branch metadata for restore
+		// Restore does not publish branch metadata.
 		return nil
 	}
-
-	resolved, err := resolveBranchCloneSource(ctx, ses, bh, branchCloneSource{receipt.srcAccount, receipt.srcDb, receipt.srcTbl, receipt.snapshot})
-	if err != nil {
-		return err
-	}
-	srcTblDef = resolved.def
-	receipt.srcAccount, receipt.srcDb, receipt.srcTbl = resolved.source.account, resolved.source.database, resolved.source.table
-
-	dstCtx := defines.AttachAccountId(ctx, receipt.toAccount)
-
-	// the back session did the clone operation,
-	// we need it's txnOp to read the uncommit table info.
-	cloneTxnOp = bh.(*backExec).backSes.GetTxnHandler().GetTxn()
-	if dstDB, err = ses.proc.GetSessionInfo().StorageEngine.Database(
-		dstCtx, receipt.dstDb, cloneTxnOp,
-	); err != nil {
-		return err
-	}
-
-	if dstRel, err = dstDB.Relation(dstCtx, receipt.dstTbl, nil); err != nil {
-		return err
-	}
-	dstTblDef = dstRel.GetTableDef(dstCtx)
-
-	if receipt.snapshot != nil {
-		receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
-	}
-
-	// Persist the resolved ids so the branch-protect snapshot insert (and any
-	// other downstream bookkeeping) can avoid re-resolving them.
-	receipt.srcTableID = srcTblDef.TblId
-	receipt.dstTableID = dstTblDef.TblId
-
-	// write branch info into branch_metadata table
-	updateMetadataSql := fmt.Sprintf(
-		insertIntoBranchMetadataSql,
-		catalog.MO_CATALOG,
-		catalog.MO_BRANCH_METADATA,
-		dstTblDef.TblId,
-		receipt.snapshotTS,
-		srcTblDef.TblId,
-		receipt.toAccount,
-		level,
-	)
-
-	tempCtx := ctx
-	if receipt.opAccount != sysAccountID {
-		tempCtx = defines.AttachAccountId(tempCtx, sysAccountID)
-	}
-	if err = bh.Exec(tempCtx, updateMetadataSql); err != nil {
-		return err
-	}
-
-	return nil
+	prefix := fmt.Sprintf(insertIntoBranchMetadataSql, catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA)
+	return execBranchCloneCatalogBatches(ctx, bh, prefix, receipts, func(receipt *cloneReceipt) (string, error) {
+		resolved, err := resolveBranchCloneSource(ctx, ses, bh,
+			branchCloneSource{receipt.srcAccount, receipt.srcDb, receipt.srcTbl, receipt.snapshot})
+		if err != nil {
+			return "", err
+		}
+		receipt.srcAccount, receipt.srcDb, receipt.srcTbl = resolved.source.account, resolved.source.database, resolved.source.table
+		dstCtx := defines.AttachAccountId(ctx, receipt.toAccount)
+		// The background owner can resolve the uncommitted target definition.
+		cloneTxnOp := bh.(*backExec).backSes.GetTxnHandler().GetTxn()
+		dstDB, err := ses.proc.GetSessionInfo().StorageEngine.Database(dstCtx, receipt.dstDb, cloneTxnOp)
+		if err != nil {
+			return "", err
+		}
+		dstRel, err := dstDB.Relation(dstCtx, receipt.dstTbl, nil)
+		if err != nil {
+			return "", err
+		}
+		if receipt.snapshot != nil {
+			receipt.snapshotTS = receipt.snapshot.TS.PhysicalTime
+		}
+		receipt.srcTableID = resolved.def.TblId
+		receipt.dstTableID = dstRel.GetTableDef(dstCtx).TblId
+		return fmt.Sprintf("(%d, %d, %d, %d, '%s', false)", receipt.dstTableID,
+			receipt.snapshotTS, receipt.srcTableID, receipt.toAccount, level), nil
+	})
 }
 
 // Routine publication must share RENAME USER's pessimistic-RC creator exclusion.

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -30,6 +31,8 @@ import (
 const (
 	defaultExportedDirMode = 0755
 	snapshotPathPattern    = "snapshot-%016X"
+	generatingCleanupStage = ".generating-cleanup-staging"
+	generatingCleanupBatch = ".generating-cleanup-removing"
 )
 
 // snapshotIndex is type indicates the index of snapshot.
@@ -206,11 +209,7 @@ func (ss *snapshotRecord) removeAt(i int) error {
 	if !renamed {
 		return nil
 	}
-	if err := syncExportDir(ss.fs, parent); err != nil {
-		ss.failedExportCleanup = true
-		return err
-	}
-	if err := ss.fs.RemoveAll(removing); err != nil {
+	if err := removeExportTombstone(ss.fs, parent, removing); err != nil {
 		ss.failedExportCleanup = true
 		return err
 	}
@@ -336,38 +335,34 @@ func (sm *snapshotManager) prepareDir(path string) error {
 }
 
 // ReconcileInterruptedExport removes exports abandoned by a stopped worker.
-// A final directory is renamed before deletion so partial deletion remains
-// discoverable on the next retry or after a process restart.
+// The log service places its export directory under the data directory owned
+// by its NodeHost. Within that owner, store.beginExport must admit each
+// Dragonboat request before it can write here. Keep that admission closed
+// from enumeration through detachment of the abandoned directories.
 func (sm *snapshotManager) ReconcileInterruptedExport(shardID, replicaID uint64) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if ss := sm.snapshots[nodeID{shardID: shardID, replicaID: replicaID}]; ss != nil && ss.hasUnresolvedExport() {
+		return errSnapshotExportPending
+	}
+
+	fs := sm.cfg.FS
 	path := sm.exportPath(shardID, replicaID)
 	if err := sm.prepareDir(path); err != nil {
 		return err
 	}
-	names, err := sm.cfg.FS.List(path)
+	names, err := fs.List(path)
 	if err != nil {
 		return err
 	}
-	// Finish removals from earlier attempts before renaming new candidates.
+
+	// Finish earlier final-export removals before renaming new candidates.
 	for _, name := range names {
-		var index uint64
-		var from uint64
+		var index, from uint64
 		count, err := fmt.Sscanf(name, snapshotPathPattern+"-%d.removing", &index, &from)
 		if err == nil && count == 2 && from == replicaID &&
 			name == fmt.Sprintf(snapshotPathPattern+"-%d.removing", index, replicaID) {
-			// A previous parent sync may have failed. Make the tombstone durable
-			// before a retry can remove the flag and metadata beneath it.
-			if err := syncExportDir(sm.cfg.FS, path); err != nil {
-				return err
-			}
-			if err := sm.cfg.FS.RemoveAll(sm.cfg.FS.PathJoin(path, name)); err != nil {
-				return err
-			}
-			continue
-		}
-		count, err = fmt.Sscanf(name, snapshotPathPattern+"-%d.generating", &index, &from)
-		if err == nil && count == 2 && from == replicaID &&
-			name == fmt.Sprintf(snapshotPathPattern+"-%d.generating", index, replicaID) {
-			if err := sm.cfg.FS.RemoveAll(sm.cfg.FS.PathJoin(path, name)); err != nil {
+			if err := removeExportTombstone(fs, path, fs.PathJoin(path, name)); err != nil {
 				return err
 			}
 		}
@@ -378,29 +373,71 @@ func (sm *snapshotManager) ReconcileInterruptedExport(shardID, replicaID uint64)
 		if err != nil || count != 1 || name != fmt.Sprintf(snapshotPathPattern, index) {
 			continue
 		}
-		dir := sm.cfg.FS.PathJoin(path, name)
-		_, err = sm.cfg.FS.Stat(sm.cfg.FS.PathJoin(dir, "dragonboat.snapshot.message"))
+		dir := fs.PathJoin(path, name)
+		_, err = fs.Stat(fs.PathJoin(dir, "dragonboat.snapshot.message"))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		removing := sm.cfg.FS.PathJoin(path,
-			fmt.Sprintf(snapshotPathPattern+"-%d.removing", index, replicaID))
-		if err := sm.cfg.FS.Rename(dir, removing); err != nil {
+		removing := fs.PathJoin(path, fmt.Sprintf(snapshotPathPattern+"-%d.removing", index, replicaID))
+		if err := fs.Rename(dir, removing); err != nil {
 			return err
 		}
-		// Make the recovery name durable before RemoveAll can erase the flag
-		// and metadata that identified the original directory.
-		if err := syncExportDir(sm.cfg.FS, path); err != nil {
-			return err
-		}
-		if err := sm.cfg.FS.RemoveAll(removing); err != nil {
+		if err := removeExportTombstone(fs, path, removing); err != nil {
 			return err
 		}
 	}
-	return nil
+	return reconcileGeneratingExports(fs, path, names, replicaID)
+}
+
+// Stage every abandoned generating export before deleting any contents. Once
+// the batch is sealed, retries own only that batch, even if Dragonboat has
+// reused one of the original paths.
+func reconcileGeneratingExports(fs vfs.FS, path string, names []string, replicaID uint64) error {
+	removing := fs.PathJoin(path, generatingCleanupBatch)
+	if slices.Contains(names, generatingCleanupBatch) {
+		return removeExportTombstone(fs, path, removing)
+	}
+	staging := fs.PathJoin(path, generatingCleanupStage)
+	staged := slices.Contains(names, generatingCleanupStage)
+	for _, name := range names {
+		var index, from uint64
+		count, err := fmt.Sscanf(name, snapshotPathPattern+"-%d.generating", &index, &from)
+		if err != nil || count != 2 || from != replicaID ||
+			name != fmt.Sprintf(snapshotPathPattern+"-%d.generating", index, replicaID) {
+			continue
+		}
+		if !staged {
+			if err := fs.MkdirAll(staging, defaultExportedDirMode); err != nil {
+				return err
+			}
+			staged = true
+		}
+		if err := fs.Rename(fs.PathJoin(path, name), fs.PathJoin(staging, name)); err != nil {
+			return err
+		}
+	}
+	if !staged {
+		return nil
+	}
+	if err := syncExportDir(fs, staging); err != nil {
+		return err
+	}
+	if err := fs.Rename(staging, removing); err != nil {
+		return err
+	}
+	return removeExportTombstone(fs, path, removing)
+}
+
+func removeExportTombstone(fs vfs.FS, parent, dir string) error {
+	// Persist the tombstone name before deleting the contents, even when
+	// retrying after a failed sync or a partial removal.
+	if err := syncExportDir(fs, parent); err != nil {
+		return err
+	}
+	return fs.RemoveAll(dir)
 }
 
 func syncExportDir(fs vfs.FS, path string) error {
@@ -525,7 +562,11 @@ func (sm *snapshotManager) HasUnresolvedExport(shardID, replicaID uint64) bool {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	ss := sm.snapshots[nodeID{shardID: shardID, replicaID: replicaID}]
-	return ss != nil && (ss.activeExports > 0 || ss.pendingExport != nil || ss.lateExportPossible)
+	return ss != nil && ss.hasUnresolvedExport()
+}
+
+func (ss *snapshotRecord) hasUnresolvedExport() bool {
+	return ss.activeExports > 0 || ss.pendingExport != nil || ss.lateExportPossible
 }
 
 // MarkPreviousReplicaStopped is called only after Dragonboat accepts a new
@@ -574,6 +615,12 @@ func (sm *snapshotManager) PollPendingExport(shardID, replicaID uint64) (dragonb
 		if result.Completed() || result.Rejected() || result.Aborted() || result.Error() != nil {
 			ss.lateExportPossible = false
 		}
+		// Keep export admission closed while the failed worker's files are
+		// reconciled, even though its result is no longer pending.
+		var exportErr *dragonboat.SnapshotExportError
+		if errors.As(result.Error(), &exportErr) {
+			ss.failedExportCleanup = true
+		}
 		return result, true, ss.lateExportPossible
 	default:
 		return dragonboat.RequestResult{}, false, true
@@ -618,7 +665,7 @@ func (sm *snapshotManager) BeginExport(shardID, replicaID uint64) bool {
 		ss = newNodeSnapshot(sm.cfg.FS, nid)
 		sm.snapshots[nid] = ss
 	}
-	if ss.activeExports > 0 || ss.pendingExport != nil || ss.lateExportPossible || ss.failedExportCleanup {
+	if ss.hasUnresolvedExport() || ss.failedExportCleanup {
 		return false
 	}
 	ss.activeExports++

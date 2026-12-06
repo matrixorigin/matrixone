@@ -28,7 +28,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func enumSetLoadParam(typ plan.Type, mode string) *ExternalParam {
+func freshEnumTestType(t testing.TB, typ plan.Type) plan.Type {
+	t.Helper()
+	if typ.Id == int32(types.T_enum) {
+		payload, encoding, err := types.EncodeEnumMembers(strings.Split(typ.Enumvalues, ","))
+		require.NoError(t, err)
+		typ.Enumvalues, typ.Charset, typ.EnumCollation = payload, encoding, types.EnumCollationGeneralCI
+	}
+	return typ
+}
+
+func enumSetLoadParam(t testing.TB, typ plan.Type, mode string) *ExternalParam {
+	t.Helper()
+	typ = freshEnumTestType(t, typ)
 	param := decimal256ExternalParam(tree.CSV, "", typ)
 	param.Extern.ExternType = int32(plan.ExternType_LOAD)
 	switch mode {
@@ -44,11 +56,11 @@ func enumSetLoadParam(typ plan.Type, mode string) *ExternalParam {
 // An empty ENUM member and an empty SET are valid values that must not be
 // loaded as NULL (issue #29840); explicit NULL markers still load as NULL.
 // SET is stored as uint64 but must not be zero-filled or numeric-prefixed, and
-// a declared whitespace ENUM member must not be trimmed into another member.
+// a declared leading-space ENUM member must not be trimmed into another member.
 func TestGetColDataKeepsEmptyEnumAndSetDistinctFromNull(t *testing.T) {
 	proc := testutil.NewProcess(t)
 
-	enumTyp := plan.Type{Id: int32(types.T_enum), Enumvalues: " ,red,"}
+	enumTyp := plan.Type{Id: int32(types.T_enum), Enumvalues: " lead,red,"}
 	setTyp := plan.Type{Id: int32(types.T_uint64), Enumvalues: "0,a"}
 	for _, mode := range []string{"strict", "parallel", "local-nonstrict"} {
 		for _, tc := range []struct {
@@ -56,7 +68,7 @@ func TestGetColDataKeepsEmptyEnumAndSetDistinctFromNull(t *testing.T) {
 			val  string
 			want any // Enum / uint64, or the raw text under parallel load
 		}{
-			{enumTyp, " ", types.Enum(1)},
+			{enumTyp, " lead", types.Enum(1)},
 			{enumTyp, "", types.Enum(3)},
 			{enumTyp, " red ", types.Enum(2)},
 			{setTyp, "", uint64(0)},
@@ -64,7 +76,7 @@ func TestGetColDataKeepsEmptyEnumAndSetDistinctFromNull(t *testing.T) {
 			{setTyp, "a", uint64(2)},
 			{setTyp, "0", uint64(1)},
 		} {
-			param := enumSetLoadParam(tc.typ, mode)
+			param := enumSetLoadParam(t, tc.typ, mode)
 			vecTyp := types.T(tc.typ.Id).ToType()
 			if mode == "parallel" {
 				vecTyp = types.T_varchar.ToType()
@@ -142,7 +154,7 @@ func TestGetColDataKeepsEmptyEnumAndSetDistinctFromNull(t *testing.T) {
 				native, err := types.ParseSet(padTyp.Enumvalues, tc.text)
 				require.NoError(t, err)
 				require.Equal(t, tc.want, native, tc.val)
-				param := enumSetLoadParam(padTyp, mode)
+				param := enumSetLoadParam(t, padTyp, mode)
 				vecTyp := types.T_uint64.ToType()
 				if mode == "parallel" {
 					vecTyp = types.T_varchar.ToType()
@@ -163,7 +175,7 @@ func TestGetColDataKeepsEmptyEnumAndSetDistinctFromNull(t *testing.T) {
 	}
 
 	// ENUM without a declared '' member keeps the previous behavior (NULL).
-	param := enumSetLoadParam(plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}, "strict")
+	param := enumSetLoadParam(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue"}, "strict")
 	bat := batch.NewWithSize(1)
 	bat.Vecs[0] = vector.NewVec(types.T_enum.ToType(), proc.Mp())
 	defer bat.Clean(proc.Mp())
@@ -188,19 +200,4 @@ func TestIsPaddedSetInput(t *testing.T) {
 	for _, tc := range [][2]string{{"a,b", "a,b"}, {"a,b", " a "}, {" a,a", " a"}, {"\u00a0a,a", "\u00a0a"}} {
 		require.Zero(t, testing.AllocsPerRun(100, func() { isPaddedSetInput(tc[0], tc[1]) }), "%q in %q", tc[1], tc[0])
 	}
-}
-
-func TestIsEnumMember(t *testing.T) {
-	for _, tc := range []struct {
-		def, name string
-		want      bool
-	}{
-		{" ,red,", " ", true}, {" ,red,", "", true}, {" ,red,", "RED", true},
-		{"red,blue", "", false}, {"red,blue", "blue", true}, {"red,blue", " red", false},
-		{"", "", true}, {"", "red", false}, {",", "", true},
-	} {
-		require.Equal(t, tc.want, isEnumMember(tc.def, tc.name), "%q in %q", tc.name, tc.def)
-	}
-	// the empty-to-NULL decision runs per row and must not allocate
-	require.Zero(t, testing.AllocsPerRun(100, func() { isEnumMember("red,green,blue", "") }))
 }

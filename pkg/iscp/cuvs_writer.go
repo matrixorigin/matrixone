@@ -19,13 +19,13 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	cuvscdc "github.com/matrixorigin/matrixone/pkg/vectorindex/cuvs"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
@@ -179,7 +179,7 @@ func stringFromAlgoParams(indexAlgoParams, key string) string {
 	if indexAlgoParams == "" {
 		return ""
 	}
-	val, err := sonic.Get([]byte(indexAlgoParams), key)
+	val, err := json.Get([]byte(indexAlgoParams), key)
 	if err != nil {
 		return ""
 	}

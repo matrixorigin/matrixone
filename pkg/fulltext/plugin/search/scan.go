@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
@@ -103,7 +103,7 @@ func (u *Scan) SetParam(params []byte) error {
 	if len(params) == 0 {
 		return nil
 	}
-	return sonic.Unmarshal(params, &u.param)
+	return json.Unmarshal(params, &u.param)
 }
 
 // SetScanSnapshot sets the named-snapshot read TS of the scan.

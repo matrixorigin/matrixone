@@ -738,20 +738,24 @@ func dataBranchCreateDatabase(
 		return
 	}
 
-	if receipts, err = handleCloneDatabaseWithSource(execCtx, ses, bh, &stmt.CloneDatabase, &source); err != nil {
+	if receipts, err = handleCloneDatabaseWithSource(execCtx, ses, bh, &stmt.CloneDatabase, &source, admission); err != nil {
 		return
 	}
 
+	metadata := make([]*cloneReceipt, len(receipts))
 	for i := range receipts {
-		if err = updateBranchMetaTable(execCtx.reqCtx, ses, bh, &receipts[i]); err != nil {
-			return
-		}
+		metadata[i] = &receipts[i]
+	}
+	if err = updateBranchMetaTable(execCtx.reqCtx, ses, bh, metadata...); err != nil {
+		return
+	}
+	for i := range receipts {
 		if err = admission.lockBranchSnapshotName(execCtx.reqCtx, receipts[i].dstTableID); err != nil {
 			return
 		}
-		if err = createBranchProtectSnapshot(execCtx.reqCtx, ses, bh, &receipts[i]); err != nil {
-			return
-		}
+	}
+	if err = createBranchProtectSnapshot(execCtx.reqCtx, ses, bh, metadata...); err != nil {
+		return
 	}
 
 	return
@@ -1788,6 +1792,7 @@ func dataBranchColumnTypeAttributesEqual(left, right plan.Type) bool {
 		left.Scale == right.Scale &&
 		left.NumericAttributes == right.NumericAttributes &&
 		left.Enumvalues == right.Enumvalues &&
+		(left.Id != int32(types.T_enum) || left.GetEnumEncoding() == right.GetEnumEncoding() && left.EnumCollation == right.EnumCollation) &&
 		left.AutoIncr == right.AutoIncr &&
 		left.NotNullable == right.NotNullable
 }

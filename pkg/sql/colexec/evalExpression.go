@@ -1585,7 +1585,14 @@ func (expr *FunctionExpressionExecutor) EvalCase(proc *process.Process, batches 
 						selectedBranch.Add(uint64(j))
 					}
 				}
-			} else {
+			} else if !remaining.IsEmpty() {
+				// An exhausted remaining mask can no longer select a row, and
+				// Bitmap.IsEmpty reads the maintained popCount in O(1), so a
+				// later ordinary-BOOL branch skips the physical-row member scan
+				// instead of walking every row to find none remaining. The
+				// condition above stays evaluated and the arm selector stays
+				// initialized empty, so parameter filling, the selected rows,
+				// and every observable error are unchanged.
 				bs := vector.GenerateFunctionFixedTypeParameter[bool](expr.parameterResults[i])
 
 				for j := 0; j < rowCount; j++ {
@@ -1921,8 +1928,13 @@ func (expr *FunctionExpressionExecutor) Eval(proc *process.Process, batches []*b
 	// evalSelectedRows above.
 	parameters := expr.parameterResults
 	expr.publishArgumentIsBin(expr.resultVector)
-	if err = expr.evalFn(
-		expr.semanticParameterVectors(parameters), expr.resultVector, proc, rowCount); err != nil {
+	parameters = expr.semanticParameterVectors(parameters)
+	if expr.fid == function.IFF && parameters[0] == expr.parameterResults[0] {
+		err = function.IffWithTruth(parameters, expr.resultVector, proc, rowCount, &expr.branchRows)
+	} else {
+		err = expr.evalFn(parameters, expr.resultVector, proc, rowCount)
+	}
+	if err != nil {
 		return nil, err
 	}
 	// Partial selections returned through evalSelectedRows above.
@@ -2751,6 +2763,10 @@ func foldedScalarBytes(expr *plan.Expr) ([]byte, bool) {
 		return nil, false
 	}
 	oid := types.T(expr.Typ.Id)
+	if oid.IsRune() {
+		// a RuneX constant folds to its fixed-width code points
+		return fold.Data, len(fold.Data) == oid.TypeLen()
+	}
 	switch oid {
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_text, types.T_blob, types.T_datalink:

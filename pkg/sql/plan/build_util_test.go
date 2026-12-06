@@ -16,8 +16,10 @@ package plan
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -25,13 +27,19 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -71,6 +79,155 @@ func Test_replaceFuncId(t *testing.T) {
 	case1Expr, err := getDefaultExpr(context.Background(), case1ColDef, "")
 	assert.NoError(t, err)
 	assert.NotNil(t, case1Expr)
+}
+
+// Source bytes are a main catalog generated-column expression using the
+// previous UUID function identity.
+func generatedFunctionFixtures(t *testing.T) map[string][]byte {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/generated_function_calls.json")
+	require.NoError(t, err)
+	var fixtures map[string][]byte
+	require.NoError(t, json.Unmarshal(raw, &fixtures))
+	return fixtures
+}
+
+func TestStoredGeneratedFunctionIdentities(t *testing.T) {
+	fixtures := generatedFunctionFixtures(t)
+	proc := testutil.NewProcess(t)
+	input := batch.NewWithSize(5)
+	defer input.Clean(proc.Mp())
+	var err error
+	input.Vecs[0], err = vector.NewConstFixed(types.T_int32.ToType(), int32(1), 1, proc.Mp())
+	require.NoError(t, err)
+	input.Vecs[1], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte("010"), 1, proc.Mp())
+	require.NoError(t, err)
+	input.Vecs[2], err = vector.NewConstFixed(types.T_int64.ToType(), int64(2), 1, proc.Mp())
+	require.NoError(t, err)
+	input.Vecs[3], err = vector.NewConstFixed(types.T_uint64.ToType(), uint64(3), 1, proc.Mp())
+	require.NoError(t, err)
+	uuid, err := types.ParseUuid("550e8400-e29b-41d4-a716-446655440000")
+	require.NoError(t, err)
+	input.Vecs[4], err = vector.NewConstFixed(types.T_uuid.ToType(), uuid, 1, proc.Mp())
+	require.NoError(t, err)
+	input.SetRowCount(1)
+	for _, tc := range []struct {
+		name string
+		want uint16
+	}{
+		{"main UUID version", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stored plan.GeneratedCol
+			require.NotEmpty(t, fixtures[tc.name])
+			require.NoError(t, stored.Unmarshal(fixtures[tc.name]))
+			source := &plan.TableDef{Cols: []*plan.ColDef{{GeneratedCol: &stored}}}
+			table := CloneTableDefForPlan(source, true)
+			require.NoError(t, MigrateLegacyCatalogTableDef(proc.Ctx, proc, table))
+			expr := table.Cols[0].GeneratedCol.Expr
+			result, free, err := colexec.GetReadonlyResultFromExpression(proc, expr, []*batch.Batch{input})
+			require.NoError(t, err)
+			defer free()
+			require.False(t, result.IsNull(0))
+			if tc.name == "main UUID version" {
+				require.Equal(t, int16(tc.want), vector.GetFixedAtWithTypeCheck[int16](result, 0))
+			} else {
+				require.Equal(t, types.Enum(tc.want), vector.GetFixedAtWithTypeCheck[types.Enum](result, 0))
+			}
+			after, err := stored.Marshal()
+			require.NoError(t, err)
+			require.Equal(t, fixtures[tc.name], after, "shared catalog bytes must stay immutable")
+			require.NoError(t, MigrateLegacyCatalogTableDef(proc.Ctx, proc, table))
+			require.Same(t, expr, table.Cols[0].GeneratedCol.Expr, "already normalized calls are reused")
+		})
+	}
+}
+
+// DUMP verifies a source table against itself. LOAD verifies the received
+// declarations against a newly bound target. Historical IDs must pass both
+// comparisons without changing either definition.
+func TestArchiveWithPreviousMainFunctionIDs(t *testing.T) {
+	compiler := NewMockCompilerContext(false, newPlanTestProcess(t))
+	stmt, err := parsers.ParseOne(t.Context(), dialect.MYSQL, `create table g (
+		id int primary key, t varchar(20), n bigint, u bigint unsigned, f uuid,
+		ver smallint generated always as (uuid_extract_version(f)) stored)`, 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	bound, err := BuildPlan(compiler, stmt, false, nil)
+	require.NoError(t, err)
+	target := bound.GetDdl().GetCreateTable().GetTableDef()
+	source := DeepCopyTableDef(target, true)
+	fixtures := generatedFunctionFixtures(t)
+	for name, fixture := range map[string]string{"ver": "main UUID version"} {
+		var generated plan.GeneratedCol
+		require.NoError(t, generated.Unmarshal(fixtures[fixture]))
+		FindColumn(source.Cols, name).GeneratedCol = &generated
+	}
+	before, err := source.Marshal()
+	require.NoError(t, err)
+	_, err = AnalyzeTableDumpBindings(compiler, source, source)
+	require.NoError(t, err)
+	_, err = AnalyzeTableDumpBindings(compiler, target, source)
+	require.NoError(t, err)
+	after, err := source.Marshal()
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
+// Computed domains and operands need not carry any writer metadata. Exercise
+// the current conversions after the binder and catalog round trip.
+func TestStoredEnumConversionsWithUnannotatedOperands(t *testing.T) {
+	for _, tc := range []struct {
+		name, domain string
+		operand      types.T
+		want         types.Enum
+	}{
+		{"cast_value_to_index", "a,b,c,d,e,f,g,h,i,j", types.T_varchar, 8},
+		{"cast_index_value_to_index", "a,b", types.T_uint16, 2},
+		{"cast_index_to_value", "a,b", types.T_enum, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			proc.Base.SessionInfo.SqlMode = process.EmptySqlModeSentinel
+			col := func(pos int32, typ types.T) *Expr {
+				return &Expr{Typ: plan.Type{Id: int32(typ)}, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}}
+			}
+			expr, err := BindFuncExprImplByPlanExpr(proc.Ctx, tc.name, []*Expr{col(0, types.T_varchar), col(1, tc.operand)})
+			require.NoError(t, err)
+			raw, err := (&plan.Default{Expr: expr}).Marshal()
+			require.NoError(t, err)
+			var saved plan.Default
+			require.NoError(t, saved.Unmarshal(raw))
+			table := &plan.TableDef{Cols: []*plan.ColDef{{Default: &saved}}}
+			require.NoError(t, MigrateLegacyCatalogTableDef(proc.Ctx, proc, table))
+			restored, err := getDefaultExpr(proc.Ctx, table.Cols[0], "db")
+			require.NoError(t, err)
+
+			input := batch.NewWithSize(2)
+			defer input.Clean(proc.Mp())
+			input.Vecs[0], err = vector.NewConstBytes(types.T_varchar.ToType(), []byte(tc.domain), 1, proc.Mp())
+			require.NoError(t, err)
+			switch tc.operand {
+			case types.T_varchar:
+				input.Vecs[1], err = vector.NewConstBytes(tc.operand.ToType(), []byte("010"), 1, proc.Mp())
+			case types.T_uint16:
+				input.Vecs[1], err = vector.NewConstFixed(tc.operand.ToType(), uint16(2), 1, proc.Mp())
+			case types.T_enum:
+				input.Vecs[1], err = vector.NewConstFixed(tc.operand.ToType(), types.Enum(1), 1, proc.Mp())
+			}
+			require.NoError(t, err)
+			input.SetRowCount(1)
+			result, free, err := colexec.GetReadonlyResultFromExpression(proc, restored, []*batch.Batch{input})
+			require.NoError(t, err)
+			defer free()
+			require.False(t, result.IsNull(0))
+			if tc.operand == types.T_enum {
+				require.Equal(t, "a", result.GetStringAt(0))
+			} else {
+				require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Enum](result, 0))
+			}
+		})
+	}
 }
 
 func makeSequenceFuncExpr(t *testing.T, name string, fid, overloadIdx int32, args ...*Expr) *Expr {
@@ -1856,7 +2013,13 @@ func TestEmptyDomainTypeReplay(t *testing.T) {
 			typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
 			require.NoError(t, err)
 			require.Equal(t, int32(tc.oid), typ.Id)
-			require.Equal(t, tc.domain, typ.Enumvalues)
+			if tc.oid == types.T_enum {
+				members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+				require.NoError(t, err)
+				require.Equal(t, tc.domain, strings.Join(members, ","))
+			} else {
+				require.Equal(t, tc.domain, typ.Enumvalues)
+			}
 			require.Equal(t, tc.formatted, FormatColType(typ))
 			encoded, err := typ.Marshal()
 			require.NoError(t, err)
@@ -1873,62 +2036,28 @@ func TestEmptyDomainTypeReplay(t *testing.T) {
 	}
 }
 
-func TestEnumDDLRejectsMembersEqualAfterTrim(t *testing.T) {
-	for _, ddl := range []string{
-		"enum(' ','red','')", "enum('a','a ')", "enum('a','A')", "enum('x  ','X')",
+func TestEnumDDLNormalizesMembersBeforeDuplicateValidation(t *testing.T) {
+	for _, tc := range []struct {
+		ddl  string
+		want []string
+	}{
+		{"enum(' ','red','')", []string{"", "red", ""}},
+		{"enum('a','a ')", []string{"a", "a"}},
+		{"enum('a','A')", []string{"a", "A"}},
+		{"enum('x  ','X')", []string{"x", "X"}},
+		{"enum(' a','a')", []string{" a", "a"}},
 	} {
-		t.Run(ddl, func(t *testing.T) {
-			stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+ddl+")", 1)
+		t.Run(tc.ddl, func(t *testing.T) {
+			stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+tc.ddl+")", 1)
 			require.NoError(t, err)
 			defer stmt.Free()
-			_, err = getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
-			require.ErrorContains(t, err, "duplicate enum member")
+			typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
+			require.NoError(t, err)
+			members, err := types.DecodeEnumMembers(typ.Enumvalues, typ.GetEnumEncoding())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, []string(members))
 		})
 	}
-	// Leading spaces are significant, so these are distinct members.
-	stmt, err := mysql.ParseOne(context.Background(), "create table t(v enum(' a','a'))", 1)
-	require.NoError(t, err)
-	defer stmt.Free()
-	typ, err := getTypeFromAst(context.Background(), stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef).Type)
-	require.NoError(t, err)
-	require.Equal(t, " a,a", typ.Enumvalues)
-}
-
-// Catalogs written before CREATE-time trimming may store ENUM domains that new
-// DDL rejects. LIKE/CLONE/COPY replay of such an unchanged column must keep the
-// stored labels and ordinals; a changed or new declaration is still normalized.
-func TestEnumReplayPreservesLegacyDomain(t *testing.T) {
-	legacy := &plan.TableDef{
-		Name: "t",
-		Cols: []*plan.ColDef{{ColId: 1, Name: "v", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: " ,red,"}}},
-	}
-	replayCtx := WithPersistedDDLReplay(context.Background(), legacy, legacy)
-	replay := ddlReplayForTable(replayCtx, "t")
-	require.NotNil(t, replay)
-
-	column := func(ddl string) (*tree.ColumnTableDef, func()) {
-		stmt, err := mysql.ParseOne(context.Background(), "create table t(v "+ddl+")", 1)
-		require.NoError(t, err)
-		return stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef), func() { stmt.Free() }
-	}
-
-	col, free := column("enum(' ','red','')")
-	defer free()
-	typ, err := getColumnTypeFromAst(replayCtx, col, uint32(types.CharsetUTF8), replay)
-	require.NoError(t, err)
-	require.Equal(t, int32(types.T_enum), typ.Id)
-	require.Equal(t, " ,red,", typ.Enumvalues)
-
-	// The same declaration outside replay is a new domain.
-	_, err = getColumnTypeFromAst(context.Background(), col, uint32(types.CharsetUTF8), nil)
-	require.ErrorContains(t, err, "duplicate enum member")
-
-	// A changed declaration during replay is normalized as new metadata.
-	changed, freeChanged := column("enum('red  ','blue')")
-	defer freeChanged()
-	typ, err = getColumnTypeFromAst(replayCtx, changed, uint32(types.CharsetUTF8), replay)
-	require.NoError(t, err)
-	require.Equal(t, "red,blue", typ.Enumvalues)
 }
 
 func TestExternalRoutineTypeRejectsUnrepresentableDecimalAttributes(t *testing.T) {

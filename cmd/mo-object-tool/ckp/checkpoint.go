@@ -17,7 +17,6 @@ package ckp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool/interactive"
 	"github.com/matrixorigin/matrixone/pkg/tools/toolfs"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/spf13/cobra"
 )
 

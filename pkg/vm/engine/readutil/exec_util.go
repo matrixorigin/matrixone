@@ -16,6 +16,7 @@ package readutil
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -139,45 +140,23 @@ func FilterObjects(
 			threshold = time.Second * 10
 		}
 	}
-	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
-		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
-		if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, objStats) {
-			return
-		}
+	// Loading each candidate object's metadata before moving to the next one
+	// serializes cache misses. Keep the I/O batch small, then apply the shared
+	// zonemap evaluators and append blocks in object order.
+	const metadataBatchSize = 16
+	type pendingObject struct {
+		stats objectio.ObjectStats
+		meta  objectio.ObjectMeta
+		bf    objectio.BloomFilter
+	}
+	pending := make([]pendingObject, 0, metadataBatchSize)
+	consume := func(item *pendingObject) (err error) {
+		objStats := &item.stats
+		meta, bf := item.meta, item.bf
 		var ok bool
-		totalBlocks += int(objStats.BlkCnt())
-		if fastFilterOp != nil {
-			fastFilterTotal++
-			if ok, err = fastFilterOp(objStats); err != nil || !ok {
-				fastFilterHit++
-				return
-			}
-		}
-
-		if metaPrefetcher != nil && time.Since(start) > threshold {
-			// stop sending new request to prefetch if it was received
-			if received := metaPrefetcher(ctx); received {
-				metaPrefetcher = nil
-			}
-		}
-
-		var (
-			meta objectio.ObjectMeta
-			bf   objectio.BloomFilter
-		)
-		if loadOp != nil {
-			loadHit++
-			if meta, bf, err = loadOp(
-				ctx, objStats, meta, bf,
-			); err != nil {
-				return
-			}
-		}
 		if objectFilterOp != nil {
 			objectFilterTotal++
-			if ok, err = objectFilterOp(
-				meta, bf,
-			); err != nil || !ok {
+			if ok, err = objectFilterOp(meta, bf); err != nil || !ok {
 				objectFilterHit++
 				return
 			}
@@ -211,19 +190,15 @@ func FilterObjects(
 			var blkMeta objectio.BlockObject
 			if dataMeta != nil && blockFilterOp != nil {
 				blockFilterTotal++
-				var (
-					quickBreak, ok2 bool
-				)
+				var quickBreak, ok2 bool
 				blkMeta = dataMeta.GetBlockMeta(uint32(pos))
 				if quickBreak, ok2, err = blockFilterOp(pos, blkMeta, bf); err != nil {
 					return
 				}
-				// skip the following block checks
 				if quickBreak {
 					blockFilterHit++
 					break
 				}
-				// skip this block
 				if !ok2 {
 					blockFilterHit++
 					continue
@@ -233,8 +208,79 @@ func FilterObjects(
 			objStats.ConstructBlockInfoTo(uint16(pos), &blk)
 			outBlocks.AppendBlockInfo(&blk)
 		}
+		return nil
+	}
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		if loadOp != nil {
+			loadHit += len(pending)
+			batchCtx, cancel := context.WithCancel(ctx)
+			var wg sync.WaitGroup
+			var firstErr error
+			var errOnce sync.Once
+			for i := range pending {
+				item := &pending[i]
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					var loadErr error
+					item.meta, item.bf, loadErr = loadOp(batchCtx, &item.stats, nil, nil)
+					if loadErr != nil {
+						errOnce.Do(func() {
+							firstErr = loadErr
+							cancel()
+						})
+					}
+				}()
+			}
+			wg.Wait()
+			cancel()
+			if firstErr != nil {
+				return firstErr
+			}
+		}
+		for i := range pending {
+			if err := consume(&pending[i]); err != nil {
+				return err
+			}
+			pending[i] = pendingObject{}
+		}
+		pending = pending[:0]
+		return nil
+	}
+	onObject := func(objStats *objectio.ObjectStats, isCommitted bool) (err error) {
+		// Only the local workspace enumerates uncommitted objects; remote CNs cannot take ownership.
+		if isCommitted && shuffle.ShouldSkipObject(rangesParam.Rsp, objStats) {
+			return
+		}
+		var ok bool
+		totalBlocks += int(objStats.BlkCnt())
+		if fastFilterOp != nil {
+			fastFilterTotal++
+			if ok, err = fastFilterOp(objStats); err != nil || !ok {
+				fastFilterHit++
+				return
+			}
+		}
 
-		return
+		if metaPrefetcher != nil && time.Since(start) > threshold {
+			// stop sending new request to prefetch if it was received
+			if received := metaPrefetcher(ctx); received {
+				metaPrefetcher = nil
+			}
+		}
+
+		if loadOp == nil {
+			item := pendingObject{stats: *objStats}
+			return consume(&item)
+		}
+		pending = append(pending, pendingObject{stats: *objStats})
+		if len(pending) == metadataBatchSize {
+			return flush()
+		}
+		return nil
 	}
 	err = ForeachObjectsExecute(
 		onObject,
@@ -242,6 +288,9 @@ func FilterObjects(
 		uncommittedObjects,
 		extraCommittedObjects,
 	)
+	if err == nil {
+		err = flush()
+	}
 	return
 }
 

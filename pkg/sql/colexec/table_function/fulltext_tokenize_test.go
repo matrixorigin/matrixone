@@ -483,3 +483,41 @@ func makeBatchJSONFTT(proc *process.Process) *batch.Batch {
 	bat.SetRowCount(1)
 	return bat
 }
+
+// TestFullTextTokenizeRuneContent: a RuneX content column is tokenized as the
+// CHAR / VARCHAR text it holds, by every parser that reads the content, and a
+// RuneX doc id is passed through as it is.
+func TestFullTextTokenizeRuneContent(t *testing.T) {
+	runeTyp, ok := types.NewRuneType(4, false, types.CharsetUTF8)
+	require.True(t, ok)
+	for _, tc := range []struct {
+		param, text, word string
+	}{
+		{"", "abcd", "abcd"},
+		{`{"parser":"ngram"}`, "abcd", "abcd"},
+		{`{"parser":"json"}`, "[12]", "12"},
+	} {
+		ut := newFTTTestCase(t, mpool.MustNewZero(), fttdefaultAttrs, tc.param)
+		docID := *ut.arg.Rets[0] // the default column defs are shared
+		docID.Typ = runeTyp.PlanType()
+		ut.arg.Rets = append([]*plan.ColDef{&docID}, ut.arg.Rets[1:]...)
+		ut.arg.Args = []*plan.Expr{{Typ: runeTyp.PlanType()}, {Typ: runeTyp.PlanType()}}
+		appendText, err := vector.TextAppender(runeTyp, types.TextParseOptions{})
+		require.NoError(t, err)
+		idVec := vector.NewVec(runeTyp, ut.proc.Mp())
+		require.NoError(t, appendText(idVec, "中", ut.proc.Mp()))
+		textVec := vector.NewVec(runeTyp, ut.proc.Mp())
+		require.NoError(t, appendText(textVec, tc.text, ut.proc.Mp()))
+		ut.arg.ctr.argVecs = []*vector.Vector{idVec, textVec}
+
+		state := &tokenizeState{}
+		require.NoError(t, state.start(ut.arg, ut.proc, 0, nil), tc.param)
+		require.Equal(t, tc.word, state.doc.Words[0].Word, tc.param)
+		id, ok := state.doc.Words[0].DocId.(types.Rune4)
+		require.True(t, ok, tc.param)
+		require.Equal(t, "中", string(types.RuneToBytes(nil, id)))
+		state.free(ut.arg, ut.proc, false, nil)
+		idVec.Free(ut.proc.Mp())
+		textVec.Free(ut.proc.Mp())
+	}
+}

@@ -15,13 +15,13 @@
 package compile
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/stretchr/testify/require"
 )
@@ -85,12 +85,15 @@ func TestProductL2Ignored(t *testing.T) {
 	require.True(t, ig.Serial)
 	require.Empty(t, ig.Table, "an index without an ignored table fails on such a row")
 
-	cfg.PKey, cfg.PKeyType, cfg.PKeyEnum = "e", int32(types.T_enum), "a,b"
+	cfg.PKey, cfg.PKeyType, cfg.PKeyEnum = "e", int32(types.T_enum), []string{"a", "b"}
 	ig, err = c.productL2Ignored(l2Node(t, cfg, `{}`, "src.e"))
 	require.NoError(t, err)
 	require.Equal(t, int32(0), ig.Pk, "an ENUM key is recorded")
 	require.True(t, ig.Enum)
-	require.Equal(t, "a,b", ig.EnumValues)
+	require.Equal(t, []string{"a", "b"}, ig.EnumValues)
+	cfg.IgnoredTable, cfg.PKeyEnum = "ign", nil
+	_, err = c.productL2Ignored(l2Node(t, cfg, `{}`, "src.e"))
+	require.ErrorContains(t, err, "requires a valid member domain")
 
 	_, err = c.productL2Ignored(&plan.Node{ExtraOptions: "{"})
 	require.Error(t, err)

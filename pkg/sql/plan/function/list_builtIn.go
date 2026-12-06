@@ -7806,14 +7806,6 @@ var supportedArrayOperations = []FuncNew{
 		}, vecBlockBinaryOverloads(6, L1DistanceVecBlock)...),
 	},
 
-	{
-		functionId: MO_IVF_EXACT_RANKABLE,
-		class:      plan.Function_INTERNAL,
-		layout:     STANDARD_FUNCTION,
-		checkFn:    fixedTypeMatch,
-		Overloads:  ivfExactRankableOverloads(),
-	},
-
 	// function `l2_distance`
 	{
 		functionId: L2_DISTANCE,
@@ -8753,7 +8745,16 @@ var supportedMathBuiltIns = []FuncNew{
 			case types.T_char, types.T_varchar, types.T_text:
 				return newCheckResultWithSuccess(13)
 			}
-			return fixedTypeMatch(overloads, inputs)
+			// Type-only lookup uses expression conversion. The binder
+			// explicitly selects rounding for native floating fields.
+			match := fixedTypeMatch(overloads[:bitCountTruncatedFloat32Overload], inputs)
+			switch match.idx {
+			case BitCountRoundedFloat32Overload:
+				match.idx = bitCountTruncatedFloat32Overload
+			case BitCountRoundedFloat64Overload:
+				match.idx = bitCountTruncatedFloat64Overload
+			}
+			return match
 		},
 
 		Overloads: []overload{
@@ -8838,23 +8839,23 @@ var supportedMathBuiltIns = []FuncNew{
 				},
 			},
 			{
-				overloadId: 8,
+				overloadId: BitCountRoundedFloat32Overload,
 				args:       []types.T{types.T_float32},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return BitCountFloat[float32]
+					return bitCountRoundedFloat[float32]
 				},
 			},
 			{
-				overloadId: 9,
+				overloadId: BitCountRoundedFloat64Overload,
 				args:       []types.T{types.T_float64},
 				retType: func(parameters []types.Type) types.Type {
 					return types.T_uint64.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return BitCountFloat[float64]
+					return bitCountRoundedFloat[float64]
 				},
 			},
 			{
@@ -8908,6 +8909,69 @@ var supportedMathBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return BitCountBinaryString
+				},
+			},
+			{
+				overloadId: bitCountTruncatedFloat32Overload,
+				args:       []types.T{types.T_float32},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float32] },
+			},
+			{
+				overloadId: bitCountTruncatedFloat64Overload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountTruncatedFloat[float64] },
+			},
+			{
+				// Match the reference x86 FLOAT field conversion on signed overflow.
+				overloadId: BitCountFloat32FieldOverload,
+				args:       []types.T{types.T_float32},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:      func() executeLogicOfOverload { return bitCountFloatField[float32](0x1p63, math.MinInt64, false) },
+			},
+			{
+				// DOUBLE field conversion emits one truncation warning per selected row
+				// when MySQL's signed integer conversion clamps either boundary.
+				overloadId:           BitCountFloat64FieldOverload,
+				rowScopedDiagnostics: true,
+				args:                 []types.T{types.T_float64},
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1.fffffffffffffp62, math.MaxInt64, true)
+				},
+			},
+			{
+				overloadId:           BitCountFloat32ExpressionOverload,
+				args:                 []types.T{types.T_float32},
+				rowScopedDiagnostics: true,
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float32] },
+			},
+			{
+				overloadId:           BitCountFloat64ExpressionOverload,
+				args:                 []types.T{types.T_float64},
+				rowScopedDiagnostics: true,
+				retType:              func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp:                func() executeLogicOfOverload { return bitCountFloatExpression[float64] },
+			},
+			{
+				// Real literals clamp at 2^63 without a field warning.
+				overloadId: BitCountFloat64LiteralOverload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1p63, math.MaxInt64, false)
+				},
+			},
+			{
+				// MySQL rounds a REAL parameter, then converts to longlong.
+				// Match the signed overflow result of that reference path.
+				overloadId: BitCountFloat64ParamOverload,
+				args:       []types.T{types.T_float64},
+				retType:    func([]types.Type) types.Type { return types.T_uint64.ToType() },
+				newOp: func() executeLogicOfOverload {
+					return bitCountFloatField[float64](0x1p63, math.MinInt64, false)
 				},
 			},
 		},
@@ -16022,6 +16086,31 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: ENUM_GENERAL_CI_KEY,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCIKey },
+		}},
+	},
+	{
+		functionId: ENUM_GENERAL_CI_COMPARE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}},
+	},
+
 	// function `cast_index_to_value`
 	{
 		functionId: CAST_INDEX_TO_VALUE,
@@ -16042,6 +16131,15 @@ var supportedOthersBuiltIns = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return CastIndexToValue
 				},
+			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_varchar.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexToValue },
 			},
 		},
 	},
@@ -16067,7 +16165,61 @@ var supportedOthersBuiltIns = []FuncNew{
 					return CastValueToIndex
 				},
 			},
+			{
+				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumValueToIndex },
+			},
+			{
+				overloadId:      2,
+				args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castCollatedEnumValueToIndex },
+			},
+			{
+				overloadId: 3,
+				args: []types.T{types.T_varchar, types.T_enum, types.T_int64, types.T_int64,
+					types.T_varchar, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castEnumToEnum },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_enum, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return validateEnumOrdinal },
+			},
 		},
+	},
+
+	// A released 4.2 expression can carry this exact overload.
+	{
+		functionId: ENUM_DISPLAY_TO_INDEX,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId:      0,
+			args:            []types.T{types.T_varchar, types.T_varchar, types.T_int64},
+			volatile:        true,
+			executionStable: true,
+			realTimeRelated: true,
+			retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
+			newOp:           func() executeLogicOfOverload { return EnumDisplayToIndex },
+		}},
 	},
 
 	// function `cast_index_value_to_index`
@@ -16093,6 +16245,15 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 			{
 				overloadId:      1,
+				args:            []types.T{types.T_varchar, types.T_uint16, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedEnumIndexValueToIndex },
+			},
+			{
+				overloadId:      2,
 				args:            []types.T{types.T_varchar, types.T_int64},
 				volatile:        true,
 				executionStable: true,
@@ -16102,13 +16263,31 @@ var supportedOthersBuiltIns = []FuncNew{
 			},
 
 			{
-				overloadId:      2,
+				overloadId:      3,
 				args:            []types.T{types.T_varchar, types.T_uint64},
 				volatile:        true,
 				executionStable: true,
 				realTimeRelated: true,
 				retType:         func(parameters []types.Type) types.Type { return types.T_enum.ToType() },
 				newOp:           func() executeLogicOfOverload { return castIntegerToEnum[uint64] },
+			},
+			{
+				overloadId:      4,
+				args:            []types.T{types.T_varchar, types.T_int64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[int64] },
+			},
+			{
+				overloadId:      5,
+				args:            []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile:        true,
+				executionStable: true,
+				realTimeRelated: true,
+				retType:         func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:           func() executeLogicOfOverload { return castTaggedIntegerToEnum[uint64] },
 			},
 		},
 	},

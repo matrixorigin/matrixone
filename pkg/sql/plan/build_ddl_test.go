@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -49,6 +48,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -4237,7 +4237,7 @@ func TestTransparentOutputSourceExprRejectsSemanticExpressions(t *testing.T) {
 		Expr: &plan.Expr_F{F: &plan.Function{
 			Func: &plan.ObjectRef{ObjName: moEnumCastIndexToValueFun},
 			Args: []*plan.Expr{
-				{Typ: plan.Type{Id: int32(types.T_varchar)}},
+				makePlan2StringConstExprWithType(enumType.Enumvalues),
 				{Typ: enumType, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1, ColPos: 2}}},
 			},
 		}},
@@ -6997,7 +6997,7 @@ func Test_buildTableDefs(t *testing.T) {
 		},
 	}
 
-	err := buildTableDefs(stmt, ctx, createTable, nil)
+	err := buildTableDefs(stmt, ctx, createTable, nil, false)
 	assert.Error(t, err)
 }
 

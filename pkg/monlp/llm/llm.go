@@ -16,9 +16,9 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 const (

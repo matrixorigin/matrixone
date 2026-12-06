@@ -1820,21 +1820,10 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 				name := strings.ToLower(attr.Attr.Name)
 				name2index[name] = i
 				cols = append(cols, &plan.ColDef{
-					ColId:      attr.Attr.ID,
-					Name:       name,
-					OriginName: attr.Attr.Name,
-					Typ: plan.Type{
-						Id:                int32(attr.Attr.Type.Oid),
-						Width:             attr.Attr.Type.Width,
-						Scale:             attr.Attr.Type.Scale,
-						AutoIncr:          attr.Attr.AutoIncrement,
-						Table:             tbl.tableName,
-						NotNullable:       attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-						Enumvalues:        attr.Attr.EnumVlaues,
-						Charset:           uint32(attr.Attr.Type.Charset),
-						CollationVersion:  uint32(attr.Attr.Type.CollationVersion),
-						NumericAttributes: uint32(attr.Attr.NumericAttributes),
-					},
+					ColId:        attr.Attr.ID,
+					Name:         name,
+					OriginName:   attr.Attr.Name,
+					Typ:          attr.Attr.PlanType(tbl.tableName),
 					Primary:      attr.Attr.Primary,
 					Default:      privateAttr.Default,
 					OnUpdate:     privateAttr.OnUpdate,
@@ -1966,6 +1955,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.AutoIdCache = tbl.extraInfo.AutoIdCache
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
+			tbl.tableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 			tbl.tableDef.CollationVersion = tbl.extraInfo.CollationVersion
 			tbl.tableDef.KeyFormat = tbl.extraInfo.KeyFormat
 		}
@@ -1986,9 +1976,113 @@ func (tbl *txnTable) UpdateConstraint(ctx context.Context, c *engine.ConstraintD
 	if err != nil {
 		return err
 	}
+	if updated, err := tbl.updateCreatingConstraint(ctx, c, ct); updated || err != nil {
+		return err
+	}
 	req := api.NewUpdateConstraintReq(tbl.db.databaseId, tbl.tableId, string(ct))
-
 	return tbl.AlterTable(ctx, c, []*api.AlterTableReq{req})
+}
+
+// A CREATE and its initial FK updates belong to one statement. Before that
+// statement ends, its private mo_tables INSERT can carry the final constraint
+// without deleting and regenerating every column and logical-ID index row.
+// Earlier-statement creates keep the ALTER path and its rollback history.
+func (tbl *txnTable) updateCreatingConstraint(ctx context.Context, constraint *engine.ConstraintDef, encoded []byte) (bool, error) {
+	if tbl.source.Valid() || tbl.fake || tbl.remoteWorkspace || catalog.IsSystemTable(tbl.tableId) {
+		return false, nil
+	}
+	previous := new(engine.ConstraintDef)
+	if err := previous.UnmarshalBinary(tbl.constraint); err != nil {
+		return false, err
+	}
+	withoutReferences := func(def *engine.ConstraintDef) ([]byte, error) {
+		stable := new(engine.ConstraintDef)
+		for _, entry := range def.Cts {
+			switch entry.(type) {
+			case *engine.ForeignKeyDef, *engine.RefChildTableDef:
+			default:
+				stable.Cts = append(stable.Cts, entry)
+			}
+		}
+		return stable.MarshalBinary()
+	}
+	oldStable, err := withoutReferences(previous)
+	if err != nil {
+		return false, err
+	}
+	newStable, err := withoutReferences(constraint)
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(oldStable, newStable) {
+		return false, nil
+	}
+	txn := tbl.getTxn()
+	txn.beginCatalogMutation()
+	defer txn.endCatalogMutation()
+	txn.Lock()
+	defer txn.Unlock()
+	key := genTableKey(tbl.accountId, tbl.tableName, tbl.db.databaseId, tbl.db.databaseName)
+	txn.tableOps.RLock()
+	ops := txn.tableOps.names[key]
+	current := len(ops) != 0 && ops[len(ops)-1].kind == INSERT &&
+		ops[len(ops)-1].statementId == txn.statementID &&
+		ops[len(ops)-1].payload == tbl
+	created, exists := txn.tableOps.creatdInTxn[tbl.tableId]
+	txn.tableOps.RUnlock()
+	if !current || !exists || created != txn.statementID {
+		return false, nil
+	}
+	start := 0
+	if txn.statementID > 0 {
+		start = txn.offsets[txn.statementID-1]
+	}
+	for i := len(txn.writes) - 1; i >= start; i-- {
+		entry := &txn.writes[i]
+		if entry.typ != INSERT || entry.databaseId != catalog.MO_CATALOG_ID ||
+			entry.tableId != catalog.MO_TABLES_ID || entry.bat == nil || entry.fileName != "" {
+			continue
+		}
+		bat := entry.bat
+		ids := vector.MustFixedColWithTypeCheck[uint64](bat.Vecs[catalog.MO_TABLES_REL_ID_IDX+1])
+		for row, id := range ids {
+			if id != tbl.tableId {
+				continue
+			}
+			// A pending deletion means this catalog generation is already
+			// being replaced. Its owning mutation must retain the normal path.
+			if len(txn.batchSelectList[bat]) != 0 {
+				return false, nil
+			}
+			slot := catalog.MO_TABLES_CONSTRAINT_IDX + 1
+			value, err := bat.Vecs[slot].CloneToFlatCompact(txn.workspaceMP())
+			if err != nil {
+				return true, err
+			}
+			if err = vector.SetBytesAt(value, row, encoded, txn.workspaceMP()); err != nil {
+				value.Free(txn.workspaceMP())
+				return true, err
+			}
+			// The primary key and row layout are unchanged. Preserve their
+			// probe index while replacing only the owned constraint vector.
+			txn.unaccountWorkspaceEntryLocked(entry)
+			bat.Vecs[slot].Free(txn.workspaceMP())
+			bat.Vecs[slot] = value
+			txn.accountWorkspaceEntryLocked(entry)
+			defs := make([]engine.TableDef, 0, len(tbl.defs)+1)
+			for _, def := range tbl.defs {
+				if _, isConstraint := def.(*engine.ConstraintDef); !isConstraint {
+					defs = append(defs, def)
+				}
+			}
+			defs = append(defs, constraint)
+			tbl.defs = defs
+			tbl.constraint = encoded
+			tbl.refreshTableDef(ctx)
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (tbl *txnTable) isCreatedInTxn(_ context.Context) (bool, error) {
@@ -2094,6 +2188,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
 	oldChecks := api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
 	oldDefaultCharset := tbl.extraInfo.DefaultCharset
+	oldEnumUnsupportedDefault := plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 	oldCollationVersion := tbl.extraInfo.CollationVersion
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
@@ -2117,6 +2212,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			case api.AlterKind_ReplaceDef:
 				tbl.extraInfo.Checks = oldChecks
 				tbl.extraInfo.DefaultCharset = oldDefaultCharset
+				tbl.extraInfo.EnumUnsupportedDefault = oldEnumUnsupportedDefault
 				tbl.extraInfo.CollationVersion = oldCollationVersion
 			case api.AlterKind_RenameColumn:
 				// RenameColumn takes effect in form of ReplaceDef
@@ -2235,6 +2331,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// factory in baseDefs. CHECKs already follow the ordered requests above;
 		// publishing the replacement again would discard composed renames.
 		tbl.extraInfo.DefaultCharset = replacementExtra.DefaultCharset
+		tbl.extraInfo.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(replacementExtra.EnumUnsupportedDefault)
 		tbl.extraInfo.CollationVersion = replacementExtra.CollationVersion
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
@@ -2496,7 +2593,7 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	var tombstones []objectio.ObjectStats
 	var snapshot types.TS
 	var offsetsScratch []int64
-	if txn.isCloneTxn {
+	if txn.isCloneTxn.Load() {
 		tombstones = txn.flushedTombstones.objectTombstones(tbl.tableId, obj.ObjectName().ObjectId())
 		if len(tombstones) != 0 {
 			snapshot = types.TimestampToTS(txn.op.SnapshotTS())
@@ -2630,6 +2727,46 @@ func (tbl *txnTable) rewriteObjectByDeletion(
 	bat, err = infoBat.Dup(tbl.getTxn().proc.Mp())
 
 	return bat, fileName, persisted, err
+}
+
+// writeClonedTombstoneRows imports deletes of objects already registered by the
+// clone. Ordinary Delete would compact these objects as uncommitted CN writes,
+// although clone borrows the committed source objects without rewriting them.
+func (tbl *txnTable) writeClonedTombstoneRows(ctx context.Context, bat *batch.Batch) error {
+	txn := tbl.getTxn()
+	if !txn.isCloneTxn.Load() {
+		return moerr.NewInternalErrorNoCtx("clone row deletion requires a clone transaction")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	copy, err := txn.copyWorkspaceBatchForTable(bat, tbl.db.databaseName)
+	if err != nil {
+		return err
+	}
+	release := func() {
+		txn.takeWorkspaceCopy(copy)
+		copy.Clean(txn.workspaceMP())
+	}
+	rows := vector.MustFixedColWithTypeCheck[types.Rowid](copy.Vecs[0])
+	selected := make([]int64, 0, len(rows))
+	txn.Lock()
+	objects := txn.cnObjsSummary[tbl.tableId]
+	for i := range rows {
+		if _, exists := objects[*rows[i].BorrowObjectID()]; exists {
+			selected = append(selected, int64(i))
+		}
+	}
+	txn.Unlock()
+	if len(selected) == 0 {
+		release()
+		return nil
+	}
+	if err = copy.Permute(selected, txn.workspaceMP()); err != nil {
+		release()
+		return err
+	}
+	return tbl.writeTnPartitionCopy(ctx, copy, colexec.DeleteRowsAttrs)
 }
 
 func (tbl *txnTable) Delete(
