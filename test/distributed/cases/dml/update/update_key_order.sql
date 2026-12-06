@@ -43,6 +43,14 @@ select * from generated_t order by id;
 update generated_t set v=case id when 1 then 20 else 30 end order by id desc;
 select * from generated_t order by id;
 
+create table self_cascade_t(id int primary key, parent_id int, payload int, foreign key(parent_id) references self_cascade_t(id) on update cascade);
+insert into self_cascade_t values (1,null,100);
+insert into self_cascade_t values (2,1,200);
+update self_cascade_t set id=id+1,payload=payload+1 order by id asc;
+select * from self_cascade_t order by id;
+update self_cascade_t set id=id+1,payload=payload+1 order by id desc;
+select * from self_cascade_t order by id;
+
 create table composite_t(a int,b int,v int,primary key(a,b));
 insert into composite_t values (1,1,10),(1,2,20);
 update composite_t set b=b+1,v=v+1 order by b;
