@@ -611,13 +611,15 @@ on its own streams: it has at most one.
 - **A shared index-file cache** (recorded 2026-12-06). File services of one process with
   the same index-file directory share its cache. The directory is the disk path plus
   `-index-file` unless set, so the services that one `mo-service` launches with the same
-  disk path share it, as the TN and CNs of the local launch configurations do; services
-  in separate processes never share it. Its object entries are named
+  disk path share it, as the TN and CNs of the local launch configurations do. A cache
+  directory belongs to one process: processes never share one. Its object entries are named
   by the object's path only, not by bucket or key prefix: the services sharing a directory
   must address the same objects, as the services of one cluster do. Main has the same
   limit. Beyond the shared cache's misses during a delete, each service's own memory
   cache, disk cache, fills and read counts see only its own deletes, as for "Deletes by
-  another process are not seen". A delete trips the shared cache's fence of the object's
+  another process are not seen". Services with the same disk path also share the disk
+  cache's directory, each through its own disk cache, which does not see the others'
+  deletes or fills; main does the same. A delete trips the shared cache's fence of the object's
   entry, so another service's fill begun before the delete publishes nothing into the
   shared cache; that service's reads that take its bytes, including reads begun after the
   delete that join it, return the earlier bytes to their callers only. A `LocalFS` delete
