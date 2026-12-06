@@ -464,9 +464,11 @@ func createMysqlSinker2(
 }
 
 // CopyDecodeSupported pins the typed conversions the row extractor and SQL
-// renderer provably complete for a replicated source value written into an
-// ordinary writable target column. Generated slots outside this set are
-// fenced at admission with their own error instead of failing mid-stream.
+// renderer supports for a replicated source value written into an ordinary
+// writable target column. Generated slots outside this type set are fenced
+// at admission. Value-dependent domains are checked by the SQL writer:
+// non-finite FLOAT/DOUBLE are copied only to MatrixOne non-key columns;
+// portable targets, key values and narrow-float values must remain finite.
 func CopyDecodeSupported(t types.T) bool {
 	// typeswitch:partial T_decimal256 and T_year stay fenced at admission.
 	// The admitted conversions are covered by CDC copy-decode oracles.
@@ -488,8 +490,8 @@ func CopyDecodeSupported(t types.T) bool {
 		return true
 	// The whole float family is named explicitly. The low-precision members
 	// complete the same proven pipeline the ordinary floats use: the row
-	// extractor decodes them through vector.GetLowPrecisionFloatAt and the
-	// SQL renderer emits their exact float text, both witnessed by
+	// extractor exports their physical scalar types, and the SQL renderer
+	// emits their exact finite float text, both witnessed by
 	// TestLowPrecisionFloatColumnSQL. Given the last member its own case
 	// keeps a later float type from being read as another entry here.
 	case types.T_float32, types.T_float64,

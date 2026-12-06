@@ -45,8 +45,11 @@ type CDCStatementBuilder struct {
 	// (excluding internal columns like __mo_rowid and generated columns,
 	// which the target computes from the replicated base columns).
 	insertColTypes []*types.Type
-	enumColumns    []cdcEnumColumn
-	enumZeroDonor  string
+	// Non-finite FLOAT/DOUBLE are admitted only for MatrixOne non-key
+	// inserts. These slots share the projected statement column order.
+	insertAllowNonFinite []bool
+	enumColumns          []cdcEnumColumn
+	enumZeroDonor        string
 
 	// insertColSrcIdx maps each replicated column slot to its vector position
 	// within the user-defined prefix of a source batch. Rows are extracted
@@ -225,16 +228,28 @@ func NewCDCStatementBuilder(
 	}
 
 	useReplace := visiblePKOmitted
+	keyColumns := make(map[string]struct{}, len(pkColNames))
+	for _, name := range pkColNames {
+		keyColumns[name] = struct{}{}
+	}
 	for i, indexDef := range tableDef.Indexes {
 		if indexDef == nil {
 			return nil, moerr.NewInternalErrorNoCtx(fmt.Sprintf("index %d is nil", i))
 		}
 		useReplace = useReplace || indexDef.Unique
+		if indexDef.Unique {
+			for _, name := range indexDef.Parts {
+				keyColumns[catalog.ResolveAlias(name)] = struct{}{}
+			}
+		}
 	}
 
 	quotedColumns := make([]string, len(insertColNames))
+	b.insertAllowNonFinite = make([]bool, len(insertColNames))
 	for i, name := range insertColNames {
 		quotedColumns[i] = quoteSQLIdentifier(name)
+		_, isKey := keyColumns[name]
+		b.insertAllowNonFinite[i] = isMO && !isKey
 	}
 	columnList := " (" + strings.Join(quotedColumns, ",") + ") VALUES "
 	if useReplace {
@@ -589,7 +604,7 @@ func (b *CDCStatementBuilder) formatInsertRow(ctx context.Context, row []any, ze
 			continue
 		}
 		var err error
-		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf)
+		buf, err = convertColIntoSql(ctx, val, b.insertColTypes[i], buf, b.insertAllowNonFinite[i])
 		if err != nil {
 			return nil, err
 		}
@@ -612,7 +627,7 @@ func (b *CDCStatementBuilder) formatDeleteRow(ctx context.Context, pkValue any) 
 		// Single PK: (value)
 		buf = append(buf, '(')
 		var err error
-		buf, err = convertColIntoSql(ctx, pkValue, b.pkColTypes[0], buf)
+		buf, err = convertColIntoSql(ctx, pkValue, b.pkColTypes[0], buf, false)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +656,7 @@ func (b *CDCStatementBuilder) formatDeleteRow(ctx context.Context, pkValue any) 
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf, err = convertColIntoSql(ctx, val, b.pkColTypes[i], buf)
+		buf, err = convertColIntoSql(ctx, val, b.pkColTypes[i], buf, false)
 		if err != nil {
 			return nil, err
 		}
