@@ -227,12 +227,17 @@ func readRestoredTargetLogicalID(ctx context.Context, bh BackgroundExec, account
 func restoredBranchRoot(ctx context.Context, bh BackgroundExec, state restoreBranchHistory, snapshot types.TS,
 	source restoreTableIdentity,
 ) (uint64, error) {
-	path, times, ok := state.dag.PathFromRoot(source.physical)
-	if !ok {
-		path, times, ok = state.dag.PathFromRoot(source.logical)
-		if !ok {
+	lineageID := source.physical
+	if !state.dag.Exists(lineageID) {
+		lineageID = source.logical
+		if !state.dag.Exists(lineageID) {
 			return source.logical, nil
 		}
+	}
+	path, times, ok := state.dag.PathFromRoot(lineageID)
+	if !ok {
+		// The source has lineage, but we cannot prove its root.
+		return 0, nil
 	}
 	for i := 1; i < len(path); i++ {
 		if state.dag.IsLineageOnly(path[i]) {

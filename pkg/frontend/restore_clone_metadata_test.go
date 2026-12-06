@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,6 +84,35 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 			require.ErrorIs(t, err, tc.writeErr)
 			require.Equal(t, []string{graphSQL, targetSQL, originSQL, recordSQL}, bh.executedSQLs)
 			require.Equal(t, []uint32{0, 42, 0, 0}, bh.executionAccountIDs)
+		})
+	}
+}
+
+func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {
+	// Model physical replacements so a complete path needs no fork lookup.
+	const maxPathNodes = 1024
+	rows := make([]databranchutils.DataBranchMetadata, 0, maxPathNodes+1)
+	for id := uint64(2); id <= maxPathNodes+1; id++ {
+		rows = append(rows, databranchutils.DataBranchMetadata{
+			TableID: id, PTableID: id - 1, LineageOnly: true,
+		})
+	}
+	state := restoreBranchHistory{dag: databranchutils.NewDAG(rows)}
+	for _, tc := range []struct {
+		name   string
+		source restoreTableIdentity
+		root   uint64
+	}{
+		{"both identities absent", restoreTableIdentity{physical: 3000, logical: 2000}, 2000},
+		{"complete physical path at limit", restoreTableIdentity{physical: maxPathNodes, logical: 1}, 1},
+		{"incomplete physical path with known logical ID", restoreTableIdentity{physical: maxPathNodes + 1, logical: 1}, 0},
+		{"complete logical fallback", restoreTableIdentity{physical: 3000, logical: maxPathNodes}, maxPathNodes},
+		{"incomplete logical fallback", restoreTableIdentity{physical: 3000, logical: maxPathNodes + 1}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := restoredBranchRoot(t.Context(), nil, state, types.TS{}, tc.source)
+			require.NoError(t, err)
+			require.Equal(t, tc.root, root)
 		})
 	}
 }

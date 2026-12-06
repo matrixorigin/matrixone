@@ -16,6 +16,7 @@ package embed
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -106,6 +107,55 @@ func TestBoundedPickRestoreProtection(t *testing.T) {
 		checkRows("pick_restored.dst", "1:10,2:52,3:80")
 		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
 			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
+	})
+}
+
+func TestBoundedPickRestoreDeepLineage(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		exec, query := branchClearSQL(t, db)
+
+		exec("create database pick_deep_chain")
+		exec("create table pick_deep_chain.t0(k int primary key,v int)")
+		exec("insert into pick_deep_chain.t0 values(1,10),(2,20)")
+		// Only the two leaves are restored, but the historical graph
+		// includes their entire ancestry.
+		const forks = 1024
+		for i := 1; i <= forks; i++ {
+			exec(fmt.Sprintf("data branch create table pick_deep_chain.t%d from pick_deep_chain.t%d", i, i-1))
+		}
+		parent := fmt.Sprintf("pick_deep_chain.t%d", forks)
+		exec("create database pick_deep_restore")
+		exec("data branch create table pick_deep_restore.src from " + parent)
+		exec("data branch create table pick_deep_restore.dst from " + parent)
+		exec("delete from pick_deep_restore.dst where k=2")
+		exec("create snapshot pick_deep_state for database pick_deep_restore")
+		exec("drop database pick_deep_restore")
+		exec("restore database pick_deep_restore {snapshot=pick_deep_state}")
+
+		const target = "select k,v from pick_deep_restore.dst order by k"
+		want := [][]string{{"1", "10"}}
+		require.Equal(t, want, query(target, 2))
+		exec("create snapshot pick_deep_lo for account sys")
+		exec("update pick_deep_restore.src set v=52 where k=2")
+		exec("create snapshot pick_deep_hi for account sys")
+		const pick = "data branch pick pick_deep_restore.src into pick_deep_restore.dst between snapshot pick_deep_lo and pick_deep_hi"
+		for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+			_, err := db.ExecContext(t.Context(), pick+mode)
+			require.Equal(t, want, query(target, 2), "PICK mode %q changed the destination", mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+		}
+		exec(pick + " when conflict accept")
+		require.Equal(t, [][]string{{"1", "10"}, {"2", "52"}}, query(target, 2))
+
+		exec("drop snapshot pick_deep_hi")
+		exec("drop snapshot pick_deep_lo")
+		exec("drop snapshot pick_deep_state")
+		exec("drop database pick_deep_restore")
+		exec("drop database pick_deep_chain")
 	})
 }
 
