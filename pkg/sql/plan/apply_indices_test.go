@@ -38,11 +38,107 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDeleteSelectiveBackfillKeepsIndexJoinAtScale(t *testing.T) {
+	for _, tc := range []struct {
+		tableCnt  float64
+		value     int32
+		wantIndex bool
+	}{
+		{tableCnt: 10_000, value: 500, wantIndex: true},
+		{tableCnt: 100_000, value: 500, wantIndex: true},
+		{tableCnt: 999_999, value: 500, wantIndex: true},
+		{tableCnt: 100_000, value: 1, wantIndex: false},
+	} {
+		t.Run(fmt.Sprintf("rows_%g_value_%d", tc.tableCnt, tc.value), func(t *testing.T) {
+			mock := NewMockOptimizer(true)
+			addIndexHintChoiceTableForTest(mock)
+			boundCtx := &equalityBoundContext{CompilerContext: mock.CurrentContext()}
+			builder := NewQueryBuilder(planpb.Query_SELECT, boundCtx, false, true)
+			bindCtx := NewBindContext(builder, nil)
+			objRef, tableDef, err := builder.compCtx.Resolve("tpch", "index_hint_t", nil)
+			require.NoError(t, err)
+
+			tag := builder.genNewBindTag()
+			intType := planpb.Type{Id: int32(types.T_int32)}
+			newFilter := func(colPos int32, op string, value int32) *planpb.Expr {
+				return &planpb.Expr{
+					Typ: planpb.Type{Id: int32(types.T_bool)},
+					Expr: &planpb.Expr_F{F: &planpb.Function{
+						Func: &planpb.ObjectRef{ObjName: op},
+						Args: []*planpb.Expr{
+							{Typ: intType, Expr: &planpb.Expr_Col{Col: &planpb.ColRef{RelPos: tag, ColPos: colPos, Name: tableDef.Cols[colPos].Name}}},
+							{Typ: intType, Expr: &planpb.Expr_Lit{Lit: &planpb.Literal{Value: &planpb.Literal_I32Val{I32Val: value}}}},
+						},
+					}},
+				}
+			}
+			rareHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 500).GetF().Args[1])
+			hotHash := indexPrefixHashForTest(t, builder, newFilter(1, "=", 1).GetF().Args[1])
+			boundCtx.frequencies = engine.IndexPrefixFrequencies{
+				"a": {Rows: uint64(tc.tableCnt), Frequent: map[uint64]uint64{
+					rareHash: 240, hotHash: uint64(tc.tableCnt) - 240,
+				}},
+			}
+
+			eq := newFilter(1, "=", tc.value)
+			eq.Selectivity = 0.5
+			residual := newFilter(2, "<", 500)
+			residual.Selectivity = 0.501
+			filters := []*planpb.Expr{eq, residual}
+			scanSelectivity := 0.2505
+			if !tc.wantIndex {
+				// Isolate the broad equality decision from the range-index fallback.
+				filters = []*planpb.Expr{eq}
+				scanSelectivity = 0.9976
+			}
+			stats := &planpb.Stats{
+				TableCnt: tc.tableCnt, Cost: tc.tableCnt,
+				Outcnt: scanSelectivity * tc.tableCnt, Selectivity: scanSelectivity,
+				BlockNum: int32(tc.tableCnt/8192 + 1),
+			}
+			node := &planpb.Node{
+				NodeType:    planpb.Node_TABLE_SCAN,
+				ObjRef:      objRef,
+				TableDef:    tableDef,
+				BindingTags: []int32{tag},
+				FilterList:  filters,
+				Stats:       stats,
+			}
+			eq.Selectivity = builder.tightenIndexedEquality(node, eq, tc.tableCnt)
+			wantSelectivity := 0.5
+			if tc.value == 500 && tc.tableCnt >= 50_000 {
+				wantSelectivity = 240 / tc.tableCnt
+			}
+			require.InDelta(t, wantSelectivity, eq.Selectivity, 1e-12)
+
+			scanID := builder.appendNode(node, bindCtx)
+			// appendNode derives stats; restore the controlled estimate under test.
+			node.Stats = stats
+			colRefCnt := map[[2]int32]int{{tag, 0}: 1, {tag, 1}: 1, {tag, 2}: 1, {tag, 3}: 1}
+			rootID := builder.applyIndicesForFiltersRegularIndexCandidates(scanID, node, colRefCnt, nil, nil, true)
+			hasIndexJoin := false
+			for _, planNode := range builder.qry.Nodes {
+				if planNode.NodeType == planpb.Node_JOIN && planNode.JoinType == planpb.Node_INDEX {
+					hasIndexJoin = true
+					break
+				}
+			}
+			require.Equal(t, tc.wantIndex, hasIndexJoin)
+			if tc.wantIndex {
+				require.NotEqual(t, scanID, rootID)
+			} else {
+				require.Equal(t, scanID, rootID)
+			}
+		})
+	}
+}
 
 func TestIndexOnlyScanGuard_RandomRangesScenario(t *testing.T) {
 	// Simulates sysbench random_ranges on a 10M-row table with secondary index on k.
