@@ -156,8 +156,8 @@ func (idx *IvfflatSearchIndex[T]) searchCoveredL2(
 				return nil, nil, err
 			}
 		} else {
-			ids, distances := idx.readSearchRows(res, sql, idxcfg, rt, nil, nil, nil)
-			return ids[:count], distances[:count], nil
+			ids, distances := idx.readSearchRowsPrefix(res, sql, idxcfg, rt, nil, nil, nil, count)
+			return ids, distances, nil
 		}
 	}
 	return readStrict()
