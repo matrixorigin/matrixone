@@ -438,6 +438,18 @@ func JSONSearch(
 			escape, _ = utf8.DecodeRune(escapeBytes)
 		}
 	}
+	var reserve func(uint64) (func(), error)
+	// An expression can attach its account to the result while the process
+	// still holds the base pool.
+	if mp := rs.MPool(); mp.IsView() {
+		reserve = func(size uint64) (func(), error) {
+			lease, err := mp.ReservePinnedCapacity(size)
+			if err != nil {
+				return nil, err
+			}
+			return lease.Release, nil
+		}
+	}
 	var prepareMatcher func([]byte) (func([]byte) (bool, error), error)
 	switch {
 	case binaryPattern:
@@ -455,7 +467,7 @@ func JSONSearch(
 				return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
 			}
 			return func(value []byte) (bool, error) {
-				return collation.MatchUCA400Like(proc.Ctx, value, term, escape, escapeEnabled)
+				return collation.MatchUCA400Like(proc.Ctx, value, term, escape, escapeEnabled, reserve)
 			}, nil
 		}
 	default:
@@ -468,7 +480,7 @@ func JSONSearch(
 				return nil, moerr.NewInvalidArg(proc.Ctx, "json_search", "invalid search string")
 			}
 			return func(value []byte) (bool, error) {
-				return collation.MatchRuneLike(proc.Ctx, value, term, escape, escapeEnabled, foldRune)
+				return collation.MatchRuneLike(proc.Ctx, value, term, escape, escapeEnabled, foldRune, reserve)
 			}, nil
 		}
 	}
@@ -484,18 +496,6 @@ func JSONSearch(
 				}
 			}
 			return cached, nil
-		}
-	}
-	var reserve func(uint64) (func(), error)
-	// An expression can attach its account to the result while the process
-	// still holds the base pool.
-	if mp := rs.MPool(); mp.IsView() {
-		reserve = func(size uint64) (func(), error) {
-			lease, err := mp.ReservePinnedCapacity(size)
-			if err != nil {
-				return nil, err
-			}
-			return lease.Release, nil
 		}
 	}
 	for row := 0; row < length; row++ {
