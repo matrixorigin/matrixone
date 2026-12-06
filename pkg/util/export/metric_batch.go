@@ -56,6 +56,8 @@ var (
 const metricFileHeaderSize = len(uuid.Nil) + 8
 
 const (
+	maxMetricUploadsInFlight  = 4
+	maxMetricNewUploads       = maxMetricUploadsInFlight - 1
 	maxMetricPendingFiles     = 16
 	maxMetricPendingBytes     = 4 << 20
 	metricUploadRetryInterval = 250 * time.Millisecond
@@ -66,19 +68,23 @@ type metricPublisher struct {
 	id     uuid.UUID
 	origin *etl.MetricOrigin
 
-	slot chan struct{}
-	next int64
-
-	// Pending uploads own their buffers, including the one in storage.
-	// No caller holds pendingMu while doing file I/O.
-	pendingMu    sync.Mutex
-	pending      []metricPublication
-	pendingBytes int
-	retry        *metricPublicationRetry
+	// The lock covers admission, sequence allocation and queue transitions.
+	// Storage calls never hold it. Canceled callers leave the key and the
+	// in-flight capacity with the storage call until it actually returns.
+	mu            sync.Mutex
+	next          int64
+	inFlight      map[string]*metricUpload
+	newUploads    int
+	changed       chan struct{}
+	pending       []metricPublication
+	pendingBytes  int
+	opportunistic bool
 }
 
 func newMetricPublisher(enableSQL bool) *metricPublisher {
-	publisher := &metricPublisher{id: uuid.New(), slot: make(chan struct{}, 1)}
+	publisher := &metricPublisher{
+		id: uuid.New(), inFlight: make(map[string]*metricUpload), changed: make(chan struct{}),
+	}
 	if enableSQL {
 		publisher.origin = etl.NewMetricOrigin(publisher.id)
 	}
@@ -86,9 +92,10 @@ func newMetricPublisher(enableSQL bool) *metricPublisher {
 }
 
 type metricPublication struct {
-	path     string
-	payload  string
-	sequence int64
+	path       string
+	payload    string
+	sequence   int64
+	retryAfter time.Time
 }
 
 type metricFileWriter struct {
@@ -98,155 +105,212 @@ type metricFileWriter struct {
 	publisher *metricPublisher
 }
 
-func (w *metricFileWriter) WriteString(payload string) (int, error) {
-	publisher := w.publisher
-	select {
-	case publisher.slot <- struct{}{}:
-	case <-w.ctx.Done():
-		return 0, w.ctx.Err()
-	}
-
-	if err := w.ctx.Err(); err != nil {
-		<-publisher.slot
-		return 0, err
-	}
-
-	// A pending key already has a sequence and its own buffer. Waiting for
-	// that publication must not occupy the slot needed by new keys.
-	if retry := w.startRetry(w.ctx, w.path, false); retry != nil {
-		<-publisher.slot
-		for retry != nil {
-			err := retry.wait(w.ctx)
-			if retry.path == w.path {
-				if err != nil {
-					return 0, err
-				}
-				break
-			}
-			if err := w.ctx.Err(); err != nil {
-				return 0, err
-			}
-			retry = w.startRetry(w.ctx, w.path, false)
-		}
-		return len(payload), nil
-	}
-	defer func() { <-publisher.slot }()
-
-	w.startRetry(w.ctx, "", true)
-	publisher.next++
-	publication := metricPublication{path: w.path, payload: payload, sequence: publisher.next}
-	for {
-		err := w.publish(w.ctx, publication)
-		if err == nil || moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
-			return len(payload), nil
-		}
-		if publisher.retain(publication) {
-			return 0, err
-		}
-
-		// The caller still owns its buffer. At capacity keep just one
-		// active request and give its own key another chance after a pause.
-		select {
-		case <-w.ctx.Done():
-			return 0, w.ctx.Err()
-		case <-time.After(metricUploadRetryInterval):
-		}
-		if err := w.ctx.Err(); err != nil {
-			return 0, err
-		}
-		w.startRetry(w.ctx, "", true)
-	}
-}
-
-func (p *metricPublisher) retain(publication metricPublication) bool {
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
-
-	size := len(publication.payload)
-	// One oversized batch can occupy an otherwise empty queue.
-	if len(p.pending) > 0 && (len(p.pending) >= maxMetricPendingFiles || size > maxMetricPendingBytes-p.pendingBytes) {
-		return false
-	}
-	// FlushAndClose releases its pooled buffer when the writer returns.
-	publication.payload = strings.Clone(publication.payload)
-	p.pending = append(p.pending, publication)
-	p.pendingBytes += size
-	return true
-}
-
-type metricPublicationRetry struct {
-	path string
+type metricUpload struct {
 	done chan struct{}
 	err  error // published by closing done
 }
 
-func (r *metricPublicationRetry) wait(ctx context.Context) error {
+func (u *metricUpload) wait(ctx context.Context) error {
 	select {
+	case <-u.done:
+		return u.err
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-r.done:
-		return r.err
 	}
 }
 
-// startRetry selects the requested key, or the oldest entry when path is
-// empty. At most one retry owns a storage call, even if it ignores cancellation.
-// The entry continues to count against the queue limit until the call returns.
-func (w *metricFileWriter) startRetry(ctx context.Context, path string, opportunistic bool) *metricPublicationRetry {
+func (w *metricFileWriter) WriteString(payload string) (int, error) {
+	if err := w.upload(w.ctx, payload, false); err != nil {
+		return 0, err
+	}
+	return len(payload), nil
+}
+
+// Sequence zero with no CSV data is reserved for cleanup of acknowledged
+// SQL commits. It uses the same path the writer would use for fallback.
+func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
+	return w.upload(ctx, "", true)
+}
+
+func (w *metricFileWriter) upload(ctx context.Context, payload string, confirmation bool) error {
 	p := w.publisher
-	p.pendingMu.Lock()
-	defer p.pendingMu.Unlock()
+	for {
+		p.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+		if upload := p.inFlight[w.path]; upload != nil {
+			p.mu.Unlock()
+			return upload.wait(ctx)
+		}
+		index := p.pendingIndex(w.path)
+		// Preserve capacity for a queued key even if every new upload
+		// is waiting for a full pending queue to make progress.
+		if len(p.inFlight) < maxMetricUploadsInFlight && (index >= 0 || p.newUploads < maxMetricNewUploads) {
+			var upload *metricUpload
+			if index >= 0 {
+				upload = w.startUploadLocked(ctx, p.pending[index], true, false)
+			} else {
+				publication := metricPublication{path: w.path}
+				if !confirmation {
+					p.next++
+					publication.sequence = p.next
+					// The caller can return its CSV buffer to the pool as soon as
+					// its context expires, even if storage still reads the bytes.
+					publication.payload = strings.Clone(payload)
+				}
+				upload = w.startUploadLocked(ctx, publication, false, false)
+				if !p.opportunistic && len(p.inFlight) < maxMetricUploadsInFlight {
+					w.startPendingLocked(ctx, true)
+				}
+			}
+			p.mu.Unlock()
+			return upload.wait(ctx)
+		}
+		changed := p.changed
+		p.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
 
-	index := 0
-	if path != "" {
-		index = slices.IndexFunc(p.pending, func(pending metricPublication) bool {
-			return pending.path == path
-		})
-	}
-	if index < 0 || index >= len(p.pending) {
-		return nil
-	}
-	if p.retry != nil {
-		return p.retry
-	}
+func (p *metricPublisher) pendingIndex(path string) int {
+	return slices.IndexFunc(p.pending, func(publication metricPublication) bool {
+		return publication.path == path
+	})
+}
 
-	publication := p.pending[index]
-	retry := &metricPublicationRetry{path: publication.path, done: make(chan struct{})}
-	p.retry = retry
+// The caller holds mu and has verified there is capacity. In-flight pending
+// uploads keep counting towards the queue limit until storage confirms them.
+func (w *metricFileWriter) startUploadLocked(
+	ctx context.Context, publication metricPublication, pending, opportunistic bool,
+) *metricUpload {
+	p := w.publisher
+	upload := &metricUpload{done: make(chan struct{})}
+	p.inFlight[publication.path] = upload
+	if !pending {
+		p.newUploads++
+	}
+	if opportunistic {
+		p.opportunistic = true
+	}
 	go func() {
 		if opportunistic {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeoutCause(ctx, metricUploadRetryTimeout, causeMetricUploadRetry)
 			defer cancel()
 		}
+		w.runUpload(ctx, publication, upload, pending, opportunistic)
+	}()
+	return upload
+}
+
+func (w *metricFileWriter) startPendingLocked(ctx context.Context, opportunistic bool) bool {
+	p := w.publisher
+	now := time.Now()
+	for _, publication := range p.pending {
+		if p.inFlight[publication.path] == nil && !now.Before(publication.retryAfter) {
+			w.startUploadLocked(ctx, publication, true, opportunistic)
+			return true
+		}
+	}
+	return false
+}
+
+func (w *metricFileWriter) runUpload(
+	ctx context.Context, publication metricPublication, upload *metricUpload, pending, opportunistic bool,
+) {
+	p := w.publisher
+	for {
 		err := ctx.Err()
 		if err == nil {
 			err = w.publish(ctx, publication)
 		}
-		p.pendingMu.Lock()
-		defer p.pendingMu.Unlock()
-		// The foreground writer can only append while this retry owns the queue entry.
-		p.pending = slices.Delete(p.pending, index, index+1)
-		if err == nil || moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
-			p.pendingBytes -= len(publication.payload)
-		} else {
-			p.pending = append(p.pending, publication)
-			retry.err = err
+		if moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
+			err = nil
 		}
-		p.retry = nil
-		close(retry.done)
-	}()
-	return retry
+
+		p.mu.Lock()
+		switch {
+		case pending:
+			index := p.pendingIndex(publication.path)
+			p.pending = slices.Delete(p.pending, index, index+1)
+			if err == nil {
+				p.pendingBytes -= len(publication.payload)
+			} else {
+				publication.retryAfter = time.Now().Add(metricUploadRetryInterval)
+				p.pending = append(p.pending, publication)
+			}
+		case err != nil && publication.sequence != 0:
+			size := len(publication.payload)
+			// An oversized batch can occupy an otherwise empty queue.
+			if len(p.pending) == 0 ||
+				(len(p.pending) < maxMetricPendingFiles && size <= maxMetricPendingBytes-p.pendingBytes) {
+				p.pending = append(p.pending, publication)
+				p.pendingBytes += size
+			} else if ctx.Err() == nil {
+				// Keep this key and sequence while waiting for storage. Other
+				// keys can use the remaining capacity.
+				if !p.opportunistic && len(p.inFlight) < maxMetricUploadsInFlight {
+					w.startPendingLocked(ctx, true)
+				}
+				p.mu.Unlock()
+				timer := time.NewTimer(metricUploadRetryInterval)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
+				continue
+			} else {
+				err = ctx.Err()
+			}
+		}
+		delete(p.inFlight, publication.path)
+		if !pending {
+			p.newUploads--
+		}
+		if opportunistic {
+			p.opportunistic = false
+		}
+		upload.err = err
+		close(upload.done)
+		close(p.changed)
+		p.changed = make(chan struct{})
+		p.mu.Unlock()
+		return
+	}
 }
 
-// Sequence zero with no CSV data is reserved for cleanup of acknowledged
-// SQL commits. It uses the same path the writer would use for fallback.
-func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
-	err := w.publish(ctx, metricPublication{path: w.path})
-	if moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists) {
-		return nil
+func (w *metricFileWriter) drain(ctx context.Context) error {
+	p := w.publisher
+	for {
+		p.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			p.mu.Unlock()
+			return err
+		}
+		if len(p.pending) == 0 && len(p.inFlight) == 0 {
+			p.mu.Unlock()
+			return nil
+		}
+		for len(p.inFlight) < maxMetricUploadsInFlight && w.startPendingLocked(ctx, false) {
+		}
+		changed := p.changed
+		p.mu.Unlock()
+
+		timer := time.NewTimer(metricUploadRetryInterval)
+		select {
+		case <-ctx.Done():
+		case <-changed:
+		case <-timer.C:
+		}
+		timer.Stop()
 	}
-	return err
 }
 
 func (w *metricFileWriter) publish(ctx context.Context, publication metricPublication) error {

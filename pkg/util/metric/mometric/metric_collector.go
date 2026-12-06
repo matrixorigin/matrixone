@@ -332,7 +332,8 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 	}
 	newPipe := func(tbl *table.Table) *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest] {
 		return bp.NewBaseBatchPipe[*pb.MetricFamily, *table.RowRequest](c,
-			bp.PipeWithBatchWorkerNum(c.opts.sqlWorkerNum),
+			// An unrelated key needs a worker even on small deployments.
+			bp.PipeWithBatchWorkerNum(max(2, c.opts.sqlWorkerNum)),
 			// A full upload retry queue can block until storage recovers.
 			bp.PipeWithGracefulStopTimeout(metricDrainTimeout),
 			bp.PipeWithBoundedQueues{Items: metricItemQueueCapacity, Batches: metricBatchQueueCapacity},

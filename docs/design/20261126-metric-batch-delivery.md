@@ -19,36 +19,38 @@ object key and leaves room for the disk-cache suffix. Each new file starts
 with a 16-byte publisher UUID and an 8-byte big-endian sequence, followed
 by the original CSV. The producer assigns a positive sequence when it starts
 a file write, including in file-only mode. A new request can start one
-pending upload without waiting for it before trying its own key. The retry
-uses the original key, header and payload. An existing object at that key
-also acknowledges the upload. Each account and table has at most one retry
-in storage, counted in the queue until the storage call returns. A retry
-that returns an error goes to the end of the queue. If storage ignores
-the one-second deadline on opportunistic retries, later batches can still
-attempt their own keys. A request for the same key joins the retry and can
-stop waiting at its own deadline without starting a duplicate upload.
+pending upload without waiting before trying its own key. A publisher
+admits up to four in-flight uploads per account and table, including first
+writes, confirmations, and retries. One slot is reserved for retries so
+new writes cannot prevent the queue from draining. Concurrent callers for the same key
+join the existing upload. A caller can stop waiting when its context ends.
+The storage call keeps ownership of the key, capacity, and payload until
+it returns, even when the backend ignores cancellation. A retry reuses
+the original key, sequence, and bytes. An existing object at that key
+also acknowledges the upload.
 
 The retry queue holds up to 16 files and 4 MiB of payload per account and
-table, with an exception for one oversized batch. A new request still tries
-its key at capacity. If that upload also fails, the active writer retains
-its existing buffer, key and sequence until it can publish, transfer the
-upload to the retry queue, or is canceled. This leaves at most one active
-request in addition to the retry queue per stream. The collector gives
-each table an independent queue for 256 metric families and two
-constructed batches. Each batch holds
+table, with an exception for one oversized batch. An in-flight retry
+continues to count toward this limit. Each stream can start one
+opportunistic retry during normal publication, with a one-second
+deadline. If a new upload fails while the queue is full, it retains its
+key, sequence, and buffer while retrying or until cancellation. Other keys
+can use the remaining in-flight capacity.
+
+The collector gives each table at least two workers, an independent queue
+for 256 metric families, and two constructed batches. Each batch holds
 up to 64 families, with the existing row-based flush thresholds still applied.
 A full family queue rejects new families for that table and counts the drops.
 The other table continues accepting families.
 
 On graceful shutdown, each table has ten seconds to drain collector work
 before the pipe cancels its workers. The collector then gives its publisher
-up to ten seconds to retry pending uploads at their existing keys, even if
-no more CSV writes arrive. It logs a drain timeout if uploads are still
-pending. A retry that outlives the drain deadline retains ownership until
-storage returns. The drain does not start a second retry for that entry. Each writer factory uses a separate publisher identity per account
-and table. A restart uses a new identity, and a missing upload can leave
-one gap per pending or active file in the retired publisher's delivered
-ranges.
+up to ten seconds to finish active uploads and retry queued keys using the
+available capacity. It logs a drain timeout if any uploads remain. A call
+that outlives the drain deadline retains ownership until storage returns.
+Each writer factory uses a separate publisher identity per account and
+table. A restart uses a new identity, and a missing upload can leave
+a gap in the retired publisher's delivered ranges.
 
 Both write paths insert the UUID into the primary key of
 system_metrics.metric_batch_receipt and load the rows in the same transaction.

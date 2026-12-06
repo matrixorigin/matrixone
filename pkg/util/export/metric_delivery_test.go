@@ -761,13 +761,11 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 
 			// Cancellation releases a writer waiting for its stream without
 			// consuming a sequence number or taking ownership of the pending file.
-			publisher.slot <- struct{}{}
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
 			waiting := &metricFileWriter{ctx: canceled, fs: fs, path: "canceled.csv", publisher: publisher}
 			_, err = waiting.WriteString("canceled")
 			require.ErrorIs(t, err, context.Canceled)
-			<-publisher.slot
 
 			handle := func(name string) error {
 				file := &metricFileWriter{ctx: ctx, fs: fs, path: name + ".csv", publisher: publisher}
@@ -923,12 +921,117 @@ func TestMetricPublicationStalledRetryAllowsLaterKey(t *testing.T) {
 	}
 }
 
+type blockedInitialMetricUploads struct {
+	fileservice.FileService
+	started chan string
+	release chan struct{}
+}
+
+func (fs *blockedInitialMetricUploads) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if strings.HasPrefix(vec.FilePath, "blocked-") {
+		fs.started <- vec.FilePath
+		<-fs.release
+	}
+	return fs.FileService.Write(context.WithoutCancel(ctx), vec)
+}
+
+func TestMetricPublicationStalledInitialUploadKeepsItsKeyAndCapacity(t *testing.T) {
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	defer base.Close(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	fs := &blockedInitialMetricUploads{
+		FileService: base, started: make(chan string, maxMetricNewUploads+1), release: make(chan struct{}),
+	}
+	publisher := newMetricPublisher(false)
+	factory := &metricWriterFactory{fs: fs}
+	factory.publishers.Store([2]string{"sys", "metric"}, publisher)
+	release := sync.OnceFunc(func() { close(fs.release) })
+	defer func() {
+		release()
+		drainCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = factory.DrainMetricUploads(drainCtx, "sys", "metric")
+	}()
+	startBlocked := func(index int) {
+		key := fmt.Sprintf("blocked-%d.csv", index)
+		writeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		done := make(chan error, 1)
+		payload := []byte("original bytes")
+		go func() {
+			writer := metricFileWriter{ctx: writeCtx, fs: fs, path: key, publisher: publisher}
+			_, err := writer.WriteString(util.UnsafeBytesToString(payload))
+			done <- err
+		}()
+		select {
+		case got := <-fs.started:
+			require.Equal(t, key, got)
+		case <-ctx.Done():
+			t.Fatal("initial upload did not reach storage")
+		}
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-ctx.Done():
+			t.Fatal("caller stayed blocked after canceling the initial upload")
+		}
+		clear(payload)
+	}
+
+	startBlocked(0)
+	later := metricFileWriter{ctx: ctx, fs: fs, path: "later.csv", publisher: publisher}
+	_, err = later.WriteString("later sample")
+	require.NoError(t, err)
+	_, err = base.StatFile(ctx, later.path)
+	require.NoError(t, err)
+
+	for i := 1; i < maxMetricNewUploads; i++ {
+		startBlocked(i)
+	}
+	shortCtx, cancelShort := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelShort()
+	duplicate := metricFileWriter{ctx: shortCtx, fs: fs, path: "blocked-0.csv", publisher: publisher}
+	_, err = duplicate.WriteString("different payload")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, fs.started)
+
+	shortCtx, cancelAdmission := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelAdmission()
+	full := metricFileWriter{ctx: shortCtx, fs: fs, path: "blocked-overflow.csv", publisher: publisher}
+	_, err = full.WriteString("must stay unadmitted")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, fs.started)
+
+	drainCtx, cancelDrain := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelDrain()
+	require.ErrorIs(t, factory.DrainMetricUploads(drainCtx, "sys", "metric"), context.DeadlineExceeded)
+
+	release()
+	require.NoError(t, factory.DrainMetricUploads(ctx, "sys", "metric"))
+	for i := range maxMetricNewUploads {
+		vec := fileservice.IOVector{FilePath: fmt.Sprintf("blocked-%d.csv", i), Entries: []fileservice.IOEntry{{Size: -1}}}
+		require.NoError(t, base.Read(ctx, &vec))
+		wire := vec.Entries[0].Data
+		seq := i + 2
+		if i == 0 {
+			seq = 1
+		}
+		require.EqualValues(t, seq, binary.BigEndian.Uint64(wire[16:24]))
+		require.Equal(t, "original bytes", string(wire[metricFileHeaderSize:]))
+		vec.Release()
+	}
+	require.EqualValues(t, maxMetricNewUploads+1, publisher.next)
+}
+
 type saturatedMetricFileService struct {
 	fileservice.FileService
 	pendingBlocked bool
 	activeFailures int
-	activeAttempts int
-	activeSequence uint64
+	activeAttempts atomic.Int32
+	activeSequence atomic.Uint64
 	cancelActive   context.CancelFunc
 }
 
@@ -939,11 +1042,11 @@ func (fs *saturatedMetricFileService) Write(ctx context.Context, vec fileservice
 		}
 		return fs.FileService.Write(ctx, vec)
 	}
-	fs.activeAttempts++
+	attempt := fs.activeAttempts.Add(1)
 	sequence := binary.BigEndian.Uint64(vec.Entries[0].Data[16:24])
-	if fs.activeAttempts == 1 {
-		fs.activeSequence = sequence
-	} else if sequence != fs.activeSequence {
+	if attempt == 1 {
+		fs.activeSequence.Store(sequence)
+	} else if sequence != fs.activeSequence.Load() {
 		return errors.New("active metric upload changed sequence")
 	}
 	if fs.cancelActive != nil {
@@ -1007,15 +1110,15 @@ func TestMetricPublicationRetryBufferFull(t *testing.T) {
 				if scenario == "recovered_key" {
 					wantAttempts = 2
 				}
-				require.Equal(t, wantAttempts, fs.activeAttempts)
-				require.EqualValues(t, capacity.files+1, fs.activeSequence)
-				require.EqualValues(t, capacity.files+1, publisher.next)
-				publisher.pendingMu.Lock()
+				require.EqualValues(t, wantAttempts, fs.activeAttempts.Load())
+				require.EqualValues(t, capacity.files+1, fs.activeSequence.Load())
+				publisher.mu.Lock()
+				next := publisher.next
 				pendingCount, pendingBytes := len(publisher.pending), publisher.pendingBytes
-				publisher.pendingMu.Unlock()
+				publisher.mu.Unlock()
+				require.EqualValues(t, capacity.files+1, next)
 				require.Equal(t, capacity.files, pendingCount)
 				require.Equal(t, capacity.files*len(capacity.payload), pendingBytes)
-				require.Empty(t, publisher.slot)
 			})
 		}
 	}
