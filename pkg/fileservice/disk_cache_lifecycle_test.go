@@ -3834,3 +3834,119 @@ func TestDeleteTrippedPrefetchChangesNoFill(t *testing.T) {
 		})
 	}
 }
+
+// A range fill that learns the object's size records it while it is registered, so a
+// delete after the fill leaves the registry finds no size recorded later. The control lets
+// the fill end before the delete.
+func TestDeleteRangeFillLeavingRegistryRecordsNoSize(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		name := "control_fill_finishes_before_delete"
+		if delayed {
+			name = "delete_before_fill_records_size"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, _ := newPrefetchRangeFS(t, 4096, 10000)
+			d := fs.diskCache
+			d.memoryPrefetchMax = 4096
+			gate := &eofGateStorage{ObjectStorage: fs.server.raw, from: 4096, atEOF: make(chan struct{}), release: make(chan struct{})}
+			fs.server.raw = gate
+			releaseEOF := sync.OnceFunc(func() { close(gate.release) })
+			t.Cleanup(releaseEOF)
+			require.NoError(t, fs.PrefetchObject(ctx, ObjectPrefetch{FilePath: "object", Size: 10000,
+				Ranges: []PrefetchRange{{Offset: 4096, Size: 8192}}}))
+			waitClosed(t, gate.atEOF, "range fill at EOF")
+			f := &d.prefetchObjects
+			key := d.objectKey("object")
+			f.mu.Lock()
+			fills := append([]*cacheFill(nil), f.m[key]...)
+			f.mu.Unlock()
+			require.Len(t, fills, 1)
+			p := fills[0]
+			p.mu.Lock()
+			unlock := sync.OnceFunc(p.mu.Unlock)
+			t.Cleanup(unlock)
+			releaseEOF()
+			require.Eventually(t, func() bool {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return len(f.m[key]) == 0
+			}, 10*time.Second, time.Millisecond, "fill must unregister before the delete")
+			if !delayed {
+				unlock()
+				waitClosed(t, p.endedCh, "fill end")
+				size, ok := d.prefetched.size(key)
+				require.True(t, ok)
+				require.Equal(t, int64(10000), size)
+			}
+			require.NoError(t, fs.Delete(ctx, "object"))
+			_, ok := d.prefetched.size(key)
+			require.False(t, ok, "delete should forget the size")
+			fresh := bytes.Repeat([]byte("n"), 20000)
+			putObject(t, fs, "object", fresh)
+			if delayed {
+				unlock()
+				waitClosed(t, p.endedCh, "fill end after delete")
+			}
+			// A newly cached prefix must not make the longer object look whole.
+			v := &IOVector{FilePath: "object", Policy: ExactRead | SkipFullFilePreloads | SkipMemoryCache | SkipDiskCacheReads,
+				Entries: []IOEntry{{Size: 10000}}}
+			defer v.Release()
+			require.NoError(t, fs.Read(ctx, v))
+			require.Equal(t, fresh[:10000], v.Entries[0].Data)
+			flushPublishers(fs)
+			size, known := d.prefetched.size(key)
+			t.Logf("size after old fill: %d, known: %v", size, known)
+			require.False(t, known, "pre-delete fill restored the deleted object's size")
+			require.False(t, IsWholeObjectCached(fs, "object"), "a prefix of the new object appears whole")
+		})
+	}
+}
+
+// The index-file cache's direct Open and HoldCached miss the entry of an object being
+// deleted. The control opens after the delete returns.
+func TestDeleteDirectIndexAccessMissesWhileDeleting(t *testing.T) {
+	for _, overlap := range []bool{false, true} {
+		name := "control_delete_completes_before_open"
+		if overlap {
+			name = "open_while_marked"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			fs, _, old := newIndexObjectFS(t, true)
+			cache := fs.indexFileCache
+			name := IndexObjectEntry("object")
+			written, err := cache.Put(ctx, name, indexCacheEntry(old))
+			require.NoError(t, err)
+			require.True(t, written)
+			gate := &gatedStorageDelete{ObjectStorage: fs.server.raw, entered: make(chan struct{}), release: make(chan struct{})}
+			fs.server.raw = gate
+			unblock := sync.OnceFunc(func() { close(gate.release) })
+			done, finished := make(chan error, 1), make(chan struct{})
+			go func() { defer close(finished); done <- fs.Delete(ctx, "object") }()
+			t.Cleanup(func() { unblock(); <-finished })
+			waitClosed(t, gate.entered, "storage delete")
+			require.True(t, fs.ghosts.exist("object"))
+			if !overlap {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			hold := cache.HoldCached(name)
+			files, openErr := cache.Open(ctx, name, IndexObjectFile)
+			closeFiles(files)
+			if hold != nil {
+				hold.Release()
+			}
+			if overlap {
+				unblock()
+				require.NoError(t, <-done)
+			}
+			if openErr == nil {
+				t.Error("direct index open must miss while its object is marked")
+			}
+			if hold != nil {
+				t.Error("direct index hold must miss while its object is marked")
+			}
+		})
+	}
+}

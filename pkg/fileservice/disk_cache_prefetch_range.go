@@ -1450,30 +1450,32 @@ func (d *DiskCache) downloadFile(p *cacheFill) {
 	defer func() { p.finish(err) }()
 	start, end := p.start, p.end
 	diskPath := d.pathForIOEntry(p.filePath, IOEntry{Offset: start, Size: end - start})
-	// objectEnd is where a source ended before its range did: the object's size.
-	var objectEnd atomic.Int64
-	src := p.src
-	src.start, src.end, src.objectEnd = start, end, &objectEnd
-	openReader := func(context.Context) (io.ReadCloser, error) { return &src, nil }
-	layout := func(context.Context) (int64, int64, error) { return end - start, 0, nil }
 	key := d.objectKey(p.filePath)
-	_, err = d.writeFileTo(p.ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, key, nil)
-	if err != nil {
-		if size := objectEnd.Load(); size > start {
-			// A later run of the object ends at its size.
+	src := p.src
+	src.start, src.end = start, end
+	// A source that ends before its range does ends at the object's size, which a later run
+	// of the object ends at.
+	src.ended = func(size int64) {
+		if size > start {
 			d.storeFillSize(p, key, size)
 		}
+	}
+	openReader := func(context.Context) (io.ReadCloser, error) { return &src, nil }
+	layout := func(context.Context) (int64, int64, error) { return end - start, 0, nil }
+	_, err = d.writeFileTo(p.ctx, diskPath, openReader, false, rangeFill, layout, diskFillTarget{d: d, diskPath: diskPath}, key, nil)
+	if err != nil {
 		err = d.observeWriteResult(diskPath, err)
 	}
 }
 
-// storeFillSize records size as the size of the object with key, learned by p, unless a
-// delete stopped p: the delete forgets sizes after it stops fills.
+// storeFillSize records size as the size of the object with key, learned by p, while p is
+// registered and no delete stopped it: a delete stops the registered fills, then forgets
+// sizes.
 func (d *DiskCache) storeFillSize(p *cacheFill, key string, size int64) {
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !p.dropped.Load() {
+	if !p.dropped.Load() && slices.Contains(f.m[p.diskPath], p) {
 		d.prefetched.store(key, size)
 	}
 }

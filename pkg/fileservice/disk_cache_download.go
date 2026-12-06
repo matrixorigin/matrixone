@@ -701,12 +701,12 @@ func (c objectSplitConfig) bounds(size, splitAt int64) []int64 {
 
 // objectSource is the object key that fills read through the server g: its bytes from
 // start to end, or to the end of the object when end is negative. When a read of it ends
-// short, objectEnd, when set, holds where the object ended.
+// short, ended, when set, is called with where the object ended.
 type objectSource struct {
 	g          *objectStorageServer
 	key        string
 	start, end int64
-	objectEnd  *atomic.Int64
+	ended      func(size int64)
 }
 
 var errObjectSourceRead = moerr.NewInternalErrorNoCtx("fileservice: an object source is read by its fill")
@@ -1048,8 +1048,8 @@ func copyPart(ctx context.Context, f *os.File, download *objectDownload, src *ob
 		return n, err
 	}
 	if end >= 0 && n != end-start {
-		if src.objectEnd != nil {
-			src.objectEnd.Store(src.start + start + n)
+		if src.ended != nil {
+			src.ended(src.start + start + n)
 		}
 		return n, &diskCacheSourceError{err: errSourceShort}
 	}

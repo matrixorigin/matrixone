@@ -427,8 +427,8 @@ on its own streams: it has at most one.
   until their own publications begin, cover disk and index-file publications. These are the file service's entries for
   reading and prefetching object data. The index-file cache also has direct APIs
   (`GetIndexFileCache`) that vector indexes use for their own entries; a `Put` of an
-  object's entry is fenced as above, and a new direct access to object entries must check
-  the mark too.
+  object's entry is fenced as above, and their `Open` and `HoldCached` miss the entry of an
+  object being deleted.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
 

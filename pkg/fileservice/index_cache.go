@@ -106,6 +106,18 @@ type IndexFileCache struct {
 	idleTTL        time.Duration
 	stopGC         context.CancelFunc
 	gcDone         chan struct{}
+	// objectDeleting, when set, reports whether the object at a file is being deleted by
+	// the file service whose cache this is.
+	objectDeleting func(file string) bool
+}
+
+// objectEntryDeleting reports whether name is the entry of an object being deleted.
+func (c *IndexFileCache) objectEntryDeleting(name string) bool {
+	if c.objectDeleting == nil {
+		return false
+	}
+	file, ok := strings.CutPrefix(name, indexObjectPrefix+"/")
+	return ok && c.objectDeleting(file)
 }
 
 // IndexCacheFile is one file of an entry written by IndexFileCache.Put. Its content
@@ -517,13 +529,16 @@ func (c *IndexFileCache) Put(ctx context.Context, name string, files []IndexCach
 	return c.disk.putDir(ctx, diskPath, files)
 }
 
-// Open opens files of entry name. A missing entry or file returns a file-not-found
-// error. The returned files stay readable after the entry is evicted; the caller closes
+// Open opens files of entry name. A missing entry or file, or the entry of an object being
+// deleted, returns a file-not-found error. The returned files stay readable after the entry is evicted; the caller closes
 // them.
 func (c *IndexFileCache) Open(ctx context.Context, name string, files ...string) ([]*os.File, error) {
 	diskPath, err := c.disk.pathForDir(name)
 	if err != nil {
 		return nil, err
+	}
+	if c.objectEntryDeleting(name) {
+		return nil, moerr.NewFileNotFoundNoCtx(name)
 	}
 	for _, f := range files {
 		if err := checkCacheDirFileName(f); err != nil {
@@ -650,13 +665,13 @@ func (c *IndexFileCache) Hold(name string) (*IndexFileHold, error) {
 }
 
 // HoldCached holds entry name, as Hold does, when the cache holds the entry, and returns
-// nil when it does not.
+// nil when it does not, or when it is the entry of an object being deleted.
 func (c *IndexFileCache) HoldCached(name string) *IndexFileHold {
 	hold, err := c.Hold(name)
 	if err != nil {
 		return nil
 	}
-	if diskPath, err := c.disk.pathForDir(name); err != nil || !c.disk.dirCached(diskPath) {
+	if diskPath, err := c.disk.pathForDir(name); err != nil || c.objectEntryDeleting(name) || !c.disk.dirCached(diskPath) {
 		hold.ReleaseSuperseded()
 		return nil
 	}
