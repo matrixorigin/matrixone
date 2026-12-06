@@ -49,6 +49,18 @@ func uca400Weights(dst, value []byte) []byte {
 	}
 }
 
+// AppendEnumMemberWeights appends non-padding UCA4 weights. ENUM removes
+// trailing ASCII spaces at the declaration and input boundaries instead.
+func AppendEnumMemberWeights(dst []byte, d Domain, value []byte) ([]byte, error) {
+	if d != UTF8MB4UnicodeCI && d != UTF8MB3UnicodeCI {
+		return nil, ErrDomain
+	}
+	if err := d.ValidateValue(value); err != nil {
+		return nil, err
+	}
+	return uca400Weights(dst, value), nil
+}
+
 func (d Domain) uca400Key(scratch, value []byte) ([]byte, error) {
 	if err := d.ValidateValue(value); err != nil {
 		return nil, err

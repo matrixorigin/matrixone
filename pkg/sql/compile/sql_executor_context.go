@@ -193,6 +193,14 @@ func (c *compilerContext) CheckTimeStampValid(ts int64) (bool, error) {
 	return delegate.CheckTimeStampValid(ts)
 }
 
+func (c *compilerContext) BindPublishedView(obj *plan.ObjectRef, def *plan.TableDef, snapshot *plan.Snapshot, lower int64, inherited *plan.SubscriptionMeta) (*plan.SubscriptionMeta, plan.PublishedViewSource, error) {
+	delegate, err := c.sessionCompilerContext()
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan.BindPublishedView(delegate, obj, def, snapshot, lower, inherited)
+}
+
 func (c *compilerContext) SetQueryingSubscription(meta *plan.SubscriptionMeta) {
 	if c.viewChild {
 		c.viewSubscription = meta
