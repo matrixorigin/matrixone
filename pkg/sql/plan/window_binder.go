@@ -1034,7 +1034,7 @@ func bindWindowSpec(
 			// column crossing a query boundary uses its planner provenance.
 			if isEnumOrSetDisplayValueExpr(expr) {
 				fn := expr.GetF()
-				if len(fn.Args) == 2 && isEnumOrSetPlanType(&fn.Args[1].Typ) {
+				if validMySQLSpecialDisplayCall(fn) {
 					expr = fn.Args[1]
 				}
 			} else if storageType := ctx.mysqlSpecialOrderTypeForExpr(expr); storageType != nil {

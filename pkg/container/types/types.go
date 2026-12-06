@@ -200,8 +200,8 @@ type Type struct {
 
 	// Keep this four-byte header and Size's offset unchanged: object, vector and
 	// catalog codecs also persist Type's native 16-byte layout. Charset is the
-	// compact collation identity, not a MySQL protocol ID. Revision zero keeps
-	// the historical semantics of identities 0..3.
+	// compact collation identity, not a MySQL protocol ID. For ENUM only, the
+	// last header byte is the member encoding; for text it is the collation revision.
 	Charset          uint8
 	notNull          uint8
 	CollationVersion uint8
@@ -331,9 +331,15 @@ func (t *Type) MarshalToSizedBuffer(data []byte) (int, error) {
 		return 0, err
 	}
 	binary.BigEndian.PutUint16(data[0:], uint16(t.Oid))
-	binary.BigEndian.PutUint16(data[2:], uint16(t.CollationVersion)<<8|uint16(t.Charset))
+	revision := t.CollationVersion
+	var enumEncoding uint16
+	if t.Oid == T_enum {
+		enumEncoding = uint16(revision)
+		revision = 0
+	}
+	binary.BigEndian.PutUint16(data[2:], uint16(revision)<<8|uint16(t.Charset))
 	binary.BigEndian.PutUint16(data[4:], uint16(t.notNull))
-	binary.BigEndian.PutUint16(data[6:], 0)
+	binary.BigEndian.PutUint16(data[6:], enumEncoding)
 	binary.BigEndian.PutUint32(data[8:], Int32ToUint32(t.Size))
 	binary.BigEndian.PutUint32(data[12:], Int32ToUint32(t.Width))
 	binary.BigEndian.PutUint32(data[16:], Int32ToUint32(t.Scale))
@@ -361,7 +367,7 @@ func (t *Type) Unmarshal(data []byte) error {
 		return moerr.NewInvalidInputNoCtx("short type encoding")
 	}
 	oid := binary.BigEndian.Uint16(data[0:])
-	if oid > 255 || binary.BigEndian.Uint16(data[4:]) > 1 || binary.BigEndian.Uint16(data[6:]) != 0 {
+	if oid > 255 || binary.BigEndian.Uint16(data[4:]) > 1 {
 		return moerr.NewInvalidInputNoCtx("invalid type encoding header")
 	}
 	decoded := Type{
@@ -369,6 +375,17 @@ func (t *Type) Unmarshal(data []byte) error {
 		Size:  Uint32ToInt32(binary.BigEndian.Uint32(data[8:])),
 		Width: Uint32ToInt32(binary.BigEndian.Uint32(data[12:])),
 		Scale: Uint32ToInt32(binary.BigEndian.Uint32(data[16:])),
+	}
+	encoding := uint32(binary.BigEndian.Uint16(data[6:]))
+	if decoded.Oid == T_enum {
+		if decoded.CollationVersion != 0 {
+			return moerr.NewInvalidInputNoCtx("invalid ENUM type encoding header")
+		}
+		if err := decoded.SetEnumEncoding(encoding); err != nil {
+			return err
+		}
+	} else if encoding != 0 {
+		return moerr.NewInvalidInputNoCtx("invalid type encoding header")
 	}
 	if err := decoded.ValidateCollation(); err != nil {
 		return err
@@ -380,6 +397,12 @@ func (t *Type) Unmarshal(data []byte) error {
 // ValidateCollation validates a type without admitting new SQL semantics.
 // Numeric CAST's private Charset=255 marker is not a string identity.
 func (t Type) ValidateCollation() error {
+	if t.Oid == T_enum {
+		if err := ValidateEnumEncoding(t.GetEnumEncoding()); err != nil {
+			return err
+		}
+		return collation.ValidateEnumIdentity(uint32(t.Charset))
+	}
 	if t.Oid.IsMySQLString() || t.Oid.IsRune() {
 		return collation.ValidateMetadata(uint32(t.Charset), uint32(t.CollationVersion))
 	}
@@ -881,7 +904,8 @@ func (t Type) GetArrayElementSize() int {
 }
 
 func (t Type) Eq(b Type) bool {
-	if t.CollationVersion != b.CollationVersion {
+	// ENUM's header byte describes its domain, not its physical uint16 layout.
+	if t.Oid != T_enum && t.CollationVersion != b.CollationVersion {
 		return false
 	}
 	switch t.Oid {

@@ -667,6 +667,22 @@ func TestAlterTableAddColumnOverridesBinaryTableCharsetBeforeTypeConversion(t *t
 	}
 }
 
+func TestAlterEnumCollationRequiresCopy(t *testing.T) {
+	stmt, err := mysql.ParseOne(t.Context(), "create table t (e enum('a','b'))", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+	column := stmt.(*tree.CreateTable).Defs[0].(*tree.ColumnTableDef)
+	typ, err := getColumnTypeFromAst(t.Context(), column, uint32(types.CharsetUTF8MB4Bin), nil)
+	require.NoError(t, err)
+	old := &ColDef{Typ: typ}
+	unchanged, err := storageAgnosticType(t.Context(), column, old, uint32(types.CharsetUTF8MB4Bin))
+	require.NoError(t, err)
+	require.True(t, unchanged)
+	unchanged, err = storageAgnosticType(t.Context(), column, old, uint32(types.CharsetUTF8))
+	require.NoError(t, err)
+	require.False(t, unchanged)
+}
+
 func TestAlterTableModifyColumnInheritsTableDefaultCharset(t *testing.T) {
 	mock := NewMockOptimizer(false, newPlanTestProcess(t))
 	mock.ctxt.tables["t1"].DefaultCharset = uint32(types.CharsetUTF8MB4Bin)

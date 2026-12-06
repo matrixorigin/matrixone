@@ -2096,6 +2096,7 @@ func storageAgnosticType(
 	if oTy.Id != nTy.Id ||
 		oTy.Scale != nTy.Scale ||
 		oTy.Enumvalues != nTy.Enumvalues ||
+		oTy.EnumCollation != nTy.EnumCollation ||
 		oTy.AutoIncr != nTy.AutoIncr ||
 		oTy.Charset != nTy.Charset ||
 		oTy.CollationVersion != nTy.CollationVersion ||
@@ -2206,8 +2207,8 @@ func buildNotNullColumnVal(col *ColDef) string {
 		//defaultValue = "null"
 		defaultValue = "'{}'"
 	} else if isEnumPlanType(&col.Typ) {
-		enumvalues := strings.Split(col.Typ.Enumvalues, ",")
-		defaultValue = "'" + formatStrInSingleQuotes(enumvalues[0]) + "'"
+		// The implicit ENUM value is the first member, regardless of its bytes.
+		defaultValue = "1"
 	} else if types.T(col.Typ.Id).IsArray() {
 		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
 		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to

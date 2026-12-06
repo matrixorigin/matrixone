@@ -99,6 +99,75 @@ func atomicStringBatch(t *testing.T, mp *mpool.MPool, values []string) *AtomicBa
 
 func unpaddedSQL(sql []byte) string { return string(sql[v2SQLBufReserved:]) }
 
+func TestCDCStatementBuilderEnumOrdinals(t *testing.T) {
+	mp := newBuilderTestMPool(t)
+	enumType := func(members ...string) plan.Type {
+		payload, encoding, err := types.EncodeEnumMembers(members)
+		require.NoError(t, err)
+		return plan.Type{Id: int32(types.T_enum), Enumvalues: payload, Charset: encoding, EnumCollation: types.EnumCollationUTF8Bin}
+	}
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "e", Typ: enumType("2", "", "A")},
+			{Name: "other", Typ: enumType("q", "")},
+		},
+		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
+	}
+	builder, err := NewCDCStatementBuilder("dst", "__mo_cdc_enum_zero", def, 4096, false)
+	require.NoError(t, err)
+	bat := batch.NewWithSize(3)
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_enum.ToType(), mp)
+	bat.Vecs[2] = vector.NewVec(types.T_enum.ToType(), mp)
+	t.Cleanup(func() { bat.Clean(mp) })
+	for _, row := range []struct {
+		id          int32
+		first, last types.Enum
+		null        bool
+	}{{1, 1, 2, false}, {2, 0, 1, false}, {3, 2, 0, true}} {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], row.id, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], row.first, false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[2], row.last, row.null, mp))
+	}
+	bat.SetRowCount(3)
+	modeChecks := 0
+	strict := func(context.Context) (bool, error) { modeChecks++; return true, nil }
+	sqls, err := builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{}, strict)
+	require.NoError(t, err)
+	require.Equal(t, 1, modeChecks)
+	require.Len(t, sqls, 3)
+	require.Contains(t, unpaddedSQL(sqls[0]), "VALUES (1,1,2)")
+	require.Contains(t, unpaddedSQL(sqls[1]), "SELECT 2,v,1 FROM `dst`.`__mo_cdc_enum_zero_1`")
+	require.Contains(t, unpaddedSQL(sqls[1]), "ON DUPLICATE KEY UPDATE")
+	require.NotContains(t, unpaddedSQL(sqls[1]), "IGNORE INTO `dst`.`__mo_cdc_enum_zero`")
+	require.Contains(t, unpaddedSQL(sqls[2]), "VALUES (3,2,NULL)")
+
+	nonStrict := func(context.Context) (bool, error) { return false, nil }
+	sqls, err = builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{}, nonStrict)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	require.Contains(t, unpaddedSQL(sqls[0]), "VALUES (1,1,2),(2,0,1),(3,2,NULL)")
+	require.NotContains(t, unpaddedSQL(sqls[0]), "TEMPORARY")
+
+	// Consecutive zero rows share a donor, while preserving row order and the
+	// statement size limit. MySQL cannot reopen one temporary table in a UNION.
+	ordinals := vector.MustFixedColWithTypeCheck[types.Enum](bat.Vecs[1])
+	ordinals[0] = 0
+	modeChecks = 0
+	sqls, err = builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{}, strict)
+	require.NoError(t, err)
+	require.Equal(t, 1, modeChecks)
+	require.Len(t, sqls, 2)
+	require.Equal(t, 1, strings.Count(unpaddedSQL(sqls[0]), "CREATE TEMPORARY TABLE"))
+	require.Equal(t, 2, strings.Count(unpaddedSQL(sqls[0]), " FROM `dst`.`__mo_cdc_enum_zero_1`"))
+	require.Contains(t, unpaddedSQL(sqls[1]), "VALUES (3,2,NULL)")
+
+	ordinals[0] = 4
+	_, err = builder.BuildInsertSQL(t.Context(), bat, types.TS{}, types.TS{}, nil)
+	require.ErrorContains(t, err, "invalid stored ENUM ordinal")
+}
+
 func TestNewCDCStatementBuilder_ValidationAndStrategy(t *testing.T) {
 	t.Run("pk only uses upsert and quotes once", func(t *testing.T) {
 		def := &plan.TableDef{
@@ -200,7 +269,7 @@ func TestCDCStatementBuilder_InsertExactSQLAndOwnership(t *testing.T) {
 	builder, err := NewCDCStatementBuilder("test_db", "users", def, ^uint64(0), false)
 	require.NoError(t, err)
 	bat := directInsertBatch(t, mp, []int32{1, 2}, []string{"Alice", ""})
-	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 	require.Equal(t, "/* [100-0, 200-0) */ INSERT INTO `test_db`.`users` (`id`,`name`) VALUES (1,'Alice'),(2,'') ON DUPLICATE KEY UPDATE `id`=VALUES(`id`),`name`=VALUES(`name`);", unpaddedSQL(sqls[0]))
@@ -208,7 +277,7 @@ func TestCDCStatementBuilder_InsertExactSQLAndOwnership(t *testing.T) {
 
 	before := append([]byte(nil), sqls[0]...)
 	other := directInsertBatch(t, mp, []int32{3}, []string{"other"})
-	second, err := builder.BuildInsertSQL(context.Background(), other, builderFromTS, builderToTS)
+	second, err := builder.BuildInsertSQL(context.Background(), other, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	second[0][v2SQLBufReserved] = 'X'
 	require.Equal(t, before, sqls[0], "results from separate builds must not share mutable storage")
@@ -239,7 +308,7 @@ func TestCDCStatementBuilder_InsertNullTypesAndEscaping(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(bat.Vecs[2], false, true, mp))
 	require.NoError(t, vector.AppendFixed(bat.Vecs[3], 0.0, true, mp))
 	bat.SetRowCount(2)
-	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 	require.Contains(t, unpaddedSQL(sqls[0]), "(18446744073709551615,'path\\\\\\'测试',true,3.14),(1,NULL,NULL,NULL)")
@@ -265,7 +334,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false)
 	require.NoError(t, err)
 	one := directInsertBatch(t, mp, []int32{1}, []string{"small"})
-	oneSQL, err := probe.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS)
+	oneSQL, err := probe.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	exact := uint64(len(oneSQL[0]))
 	for _, tc := range []struct {
@@ -279,7 +348,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 		t.Run(tc.name, func(t *testing.T) {
 			builder, buildErr := NewCDCStatementBuilder("db", "t", def, tc.limit, false)
 			require.NoError(t, buildErr)
-			sqls, buildErr := builder.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS)
+			sqls, buildErr := builder.BuildInsertSQL(context.Background(), one, builderFromTS, builderToTS, nil)
 			if tc.wantErr {
 				require.Error(t, buildErr)
 				require.Nil(t, sqls)
@@ -292,7 +361,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 	}
 
 	largeOnly := directInsertBatch(t, mp, []int32{2}, []string{strings.Repeat("L", 120)})
-	largeSQL, err := probe.BuildInsertSQL(context.Background(), largeOnly, builderFromTS, builderToTS)
+	largeSQL, err := probe.BuildInsertSQL(context.Background(), largeOnly, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	splitLimit := uint64(len(largeSQL[0]))
 	builder, err := NewCDCStatementBuilder("db", "t", def, splitLimit, false)
@@ -309,7 +378,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bat := directInsertBatch(t, mp, tc.ids, tc.names)
-			sqls, buildErr := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+			sqls, buildErr := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 			require.NoError(t, buildErr)
 			require.Len(t, sqls, len(tc.ids))
 			for i, sql := range sqls {
@@ -326,7 +395,7 @@ func testInsertBoundsAndPostFlush(t *testing.T, useReplace bool) {
 		})
 	}
 	oversized := directInsertBatch(t, mp, []int32{1, 2}, []string{"s", strings.Repeat("X", 500)})
-	sqls, err := builder.BuildInsertSQL(context.Background(), oversized, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), oversized, builderFromTS, builderToTS, nil)
 	require.Error(t, err)
 	require.Nil(t, sqls, "a size error after a valid flushed row must discard completed statements")
 }
@@ -351,13 +420,13 @@ func TestCDCStatementBuilder_IteratorErrorAfterFlushIsAtomic(t *testing.T) {
 	def := standardBuilderTableDef()
 	probe, err := NewCDCStatementBuilder("db", "t", def, ^uint64(0), false)
 	require.NoError(t, err)
-	row, err := probe.formatInsertRow(context.Background(), []any{int32(1), []byte(strings.Repeat("x", 80))})
+	row, err := probe.formatInsertRow(context.Background(), []any{int32(1), []byte(strings.Repeat("x", 80))}, false)
 	require.NoError(t, err)
 	limit := uint64(v2SQLBufReserved + len(probe.buildInsertPrefix(builderFromTS, builderToTS)) + len(row) + len(probe.insertSuffix))
 	builder, err := NewCDCStatementBuilder("db", "t", def, limit, false)
 	require.NoError(t, err)
 	iter := &failingBuilderIterator{offset: -1, rows: [][]any{{int32(1), []byte(strings.Repeat("x", 80))}, {int32(2), []byte(strings.Repeat("y", 80))}}}
-	sqls, err := builder.buildInsertSQL(context.Background(), iter, builderFromTS, builderToTS)
+	sqls, err := builder.buildInsertSQL(context.Background(), iter, builderFromTS, builderToTS, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, sqls)
 	require.True(t, iter.closed)
@@ -455,7 +524,7 @@ func TestCDCStatementBuilder_AtomicInsertOrderAndDedup(t *testing.T) {
 	appendTestBatchToAtomic(t, atomic, packer, mp, types.BuildTS(3, 0), []int32{3})
 	appendTestBatchToAtomic(t, atomic, packer, mp, types.BuildTS(2, 0), []int32{1, 2})
 	appendTestBatchToAtomic(t, atomic, packer, mp, types.BuildTS(2, 0), []int32{1})
-	sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, types.BuildTS(1, 0), types.BuildTS(4, 0))
+	sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, types.BuildTS(1, 0), types.BuildTS(4, 0), nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 	require.Equal(t, 1, atomic.DuplicateRows())
@@ -466,19 +535,19 @@ func TestCDCStatementBuilder_EmptyInputs(t *testing.T) {
 	mp := newBuilderTestMPool(t)
 	builder, err := NewCDCStatementBuilder("db", "t", standardBuilderTableDef(), 0, false)
 	require.NoError(t, err)
-	sqls, err := builder.BuildInsertSQL(context.Background(), nil, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), nil, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Nil(t, sqls)
 	sqls, err = builder.BuildDeleteSQL(context.Background(), nil, builderFromTS, builderToTS)
 	require.NoError(t, err)
 	require.Nil(t, sqls)
 	empty := directInsertBatch(t, mp, nil, nil)
-	sqls, err = builder.BuildInsertSQL(context.Background(), empty, builderFromTS, builderToTS)
+	sqls, err = builder.BuildInsertSQL(context.Background(), empty, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Nil(t, sqls)
 	atomic := NewAtomicBatch(mp)
 	t.Cleanup(atomic.Close)
-	sqls, err = builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS)
+	sqls, err = builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Nil(t, sqls)
 	sqls, err = builder.BuildDeleteSQL(context.Background(), atomic, builderFromTS, builderToTS)
@@ -511,7 +580,7 @@ func TestCDCStatementBuilder_BitInsertAndDelete(t *testing.T) {
 	require.NoError(t, vector.AppendFixed(insertBat.Vecs[1], uint64(0x27), false, mp))
 	insertBat.SetRowCount(2)
 
-	insertSQLs, err := singleBuilder.BuildInsertSQL(context.Background(), insertBat, builderFromTS, builderToTS)
+	insertSQLs, err := singleBuilder.BuildInsertSQL(context.Background(), insertBat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, insertSQLs, 1)
 	require.Equal(t,
