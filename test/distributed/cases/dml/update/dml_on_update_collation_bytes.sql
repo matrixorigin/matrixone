@@ -591,6 +591,53 @@ select id, n,
        (n = 0 or d > 0) as check_predicate
 from onupdate_bytes_prefixdec where id = 1;
 
+-- Resolve unsigned DECIMAL from the merged row in both ordinary UPDATE
+-- and CHECK-gated UPDATE IGNORE. An accepted explicit value takes precedence.
+drop table if exists onupdate_bytes_decjoin;
+create table onupdate_bytes_decjoin(
+  id int primary key,
+  v varchar(8) collate utf8mb4_unicode_ci,
+  n int,
+  d decimal(20,0) unsigned default 0 on update current_timestamp
+);
+insert into onupdate_bytes_decjoin(id, v, n, d) values (1, 'a', 0, 0), (2, 'a', 0, 0);
+update onupdate_bytes_decjoin a
+join onupdate_bytes_decjoin b on a.id = b.id
+set a.v = 'A', a.n = 1, b.n = 0
+where a.id = 1;
+select id, n, hex(v) = '41' as byte_changed, d > 0 as d_refreshed
+from onupdate_bytes_decjoin where id = 1;
+update onupdate_bytes_decjoin a
+join onupdate_bytes_decjoin b on a.id = b.id
+set a.v = 'A', a.n = 1, b.n = 0, a.d = 5
+where a.id = 2;
+select id, n, hex(v) = '41' as byte_changed, d = 5 as d_kept_explicit
+from onupdate_bytes_decjoin where id = 2;
+drop table onupdate_bytes_decjoin;
+
+drop table if exists onupdate_bytes_decjoin_ck;
+create table onupdate_bytes_decjoin_ck(
+  id int primary key,
+  v varchar(8) collate utf8mb4_unicode_ci,
+  n int,
+  d decimal(20,0) unsigned default 0 on update current_timestamp,
+  constraint ck_decjoin check (hex(v) = '61' or d > 0)
+);
+insert into onupdate_bytes_decjoin_ck(id, v, n, d) values (1, 'a', 0, 0), (2, 'a', 0, 0);
+update ignore onupdate_bytes_decjoin_ck a
+join onupdate_bytes_decjoin_ck b on a.id = b.id
+set a.v = 'A', a.n = 1, b.n = 0
+where a.id = 1;
+select id, n, hex(v) = '41' as byte_changed, d > 0 as d_refreshed
+from onupdate_bytes_decjoin_ck where id = 1;
+update ignore onupdate_bytes_decjoin_ck a
+join onupdate_bytes_decjoin_ck b on a.id = b.id
+set a.v = 'A', a.n = 1, b.n = 0, a.d = 5
+where a.id = 2;
+select id, n, hex(v) = '41' as byte_changed, d = 5 as d_kept_explicit
+from onupdate_bytes_decjoin_ck where id = 2;
+drop table onupdate_bytes_decjoin_ck;
+
 drop table if exists onupdate_bytes_varchar;
 drop table if exists onupdate_bytes_char;
 drop table if exists onupdate_bytes_text;
