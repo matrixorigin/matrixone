@@ -197,19 +197,31 @@ func TestEnumTextRuneOperands(t *testing.T) {
 
 	// Binary comparison keeps the native RuneX operator; unicode_ci requires
 	// conversion so its existing string comparison receives the actual text.
-	binaryColumn := runeColExpr(types.T_rune1, types.RuneKindVarchar)
-	binaryColumn.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
-	binaryArgs := []*Expr{display, binaryColumn}
-	converted, err = applyEnumTextPredicate(t.Context(), "=", binaryArgs)
-	require.NoError(t, err)
-	require.Same(t, binaryColumn, converted[1])
-
 	unicodeDisplay := DeepCopyExpr(display)
 	unicodeDisplay.Typ.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
 	unicodeDisplay.Typ.CollationCoercibilitySet = true
 	unicodeDisplay.Typ.CollationCoercibility = 0
-	converted, err = applyEnumTextPredicate(t.Context(), "=", []*Expr{unicodeDisplay, runeColumn})
-	require.NoError(t, err)
-	require.Equal(t, int32(types.T_varchar), converted[1].Typ.Id)
-	require.Equal(t, int32(types.T_rune1), runeColumn.Typ.Id)
+	for _, tc := range []struct {
+		kind     int32
+		target   types.T
+		overload int32
+	}{
+		{types.RuneKindChar, types.T_char, 2},
+		{types.RuneKindVarchar, types.T_varchar, 0},
+	} {
+		binaryColumn := runeColExpr(types.T_rune1, tc.kind)
+		binaryColumn.Typ.Charset = uint32(types.CharsetUTF8MB4Bin)
+		converted, err = applyEnumTextPredicate(t.Context(), "=", []*Expr{display, binaryColumn})
+		require.NoError(t, err)
+		require.Same(t, binaryColumn, converted[1])
+
+		column := runeColExpr(types.T_rune1, tc.kind)
+		column.Typ.Charset = uint32(types.CharsetUTF8)
+		converted, err = applyEnumTextPredicate(t.Context(), "=", []*Expr{unicodeDisplay, column})
+		require.NoError(t, err)
+		require.Equal(t, int32(tc.target), converted[1].Typ.Id)
+		require.True(t, isCastOverload(converted[1], tc.overload))
+		require.Equal(t, column.Typ.Charset, converted[1].Typ.Charset)
+		require.Same(t, column, converted[1].GetF().Args[0])
+	}
 }

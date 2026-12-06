@@ -62,6 +62,24 @@ type PubInfo struct {
 	Owner          uint32
 	Creator        uint32
 	Comment        string
+	ScopeKind      uint8
+	// ScopePersisted is false for catalog schemas that precede scope_kind.
+	ScopePersisted   bool
+	QueryDefinition  string
+	QueryUnavailable bool
+	// Invalid scope remains addressable for revoke and DROP.
+	InvalidScope bool
+}
+
+func (pubInfo *PubInfo) IsQuery() bool {
+	return pubInfo.ScopeKind == PublicationScopeQuery
+}
+
+func (pubInfo *PubInfo) DisplayTables() string {
+	if pubInfo.IsQuery() && !pubInfo.InvalidScope && !pubInfo.QueryUnavailable {
+		return pubInfo.PubName
+	}
+	return pubInfo.TablesStr
 }
 
 func (pubInfo *PubInfo) GetSubAccountNames() (names []string) {
@@ -89,10 +107,19 @@ func PublicationSourceOwnerAuthorized(publisherID, ownerID uint32, targetsOwnerO
 }
 
 func (pubInfo *PubInfo) GetCreateSql() string {
+	if pubInfo.InvalidScope {
+		return ""
+	}
 	sql := "CREATE PUBLICATION " + sqlquote.Ident(pubInfo.PubName) + " DATABASE " + sqlquote.Ident(pubInfo.DbName)
 	// Catalog lists contain names, not SQL: quote each member separately,
 	// while retaining the all-tables and all-accounts sentinel semantics.
-	if pubInfo.TablesStr != TableAll {
+	if pubInfo.IsQuery() {
+		definition, err := DecodeQueryPublication(pubInfo.QueryDefinition)
+		if err != nil {
+			return ""
+		}
+		sql += " QUERY (" + definition.SQL + ")"
+	} else if pubInfo.TablesStr != TableAll {
 		tables := strings.Split(pubInfo.TablesStr, Sep)
 		for i := range tables {
 			tables[i] = sqlquote.Ident(tables[i])
@@ -101,6 +128,8 @@ func (pubInfo *PubInfo) GetCreateSql() string {
 	}
 	if strings.EqualFold(pubInfo.SubAccountsStr, AccountAll) {
 		sql += " ACCOUNT " + AccountAll
+	} else if pubInfo.IsQuery() && pubInfo.SubAccountsStr == "" {
+		sql += " ACCOUNT ()"
 	} else {
 		accounts := pubInfo.GetSubAccountNames()
 		for i := range accounts {

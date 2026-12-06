@@ -1,0 +1,133 @@
+drop snapshot if exists qp_table_restore_before;
+drop snapshot if exists qp_table_restore_between;
+drop publication if exists qp_table_restore_join;
+drop publication if exists qp_table_restore_after_copy;
+drop publication if exists qp_table_restore_rows;
+drop publication if exists qp_table_restore_live_stale;
+drop publication if exists qp_table_restore_history_stale;
+drop publication if exists qp_table_restore_replacement;
+drop database if exists qp_table_restore;
+drop account if exists qp_table_restore_reader;
+create account qp_table_restore_reader admin_name 'admin' identified by '111';
+create database qp_table_restore;
+create table qp_table_restore.orders(id int primary key, customer_id int, flag int);
+create table qp_table_restore.customers(id int primary key, label varchar(12));
+insert into qp_table_restore.orders values (1, 10, 7);
+insert into qp_table_restore.customers values (10, 'old peer');
+create snapshot qp_table_restore_before for table qp_table_restore orders;
+create publication qp_table_restore_join database qp_table_restore query
+(select o.id as order_id, c.label from orders o join customers c on o.customer_id = c.id)
+account qp_table_restore_reader comment 'keep publication';
+alter table qp_table_restore.orders add column extra int default 8 first, algorithm=copy;
+create publication qp_table_restore_live_stale database qp_table_restore query
+(select flag from orders) account qp_table_restore_reader;
+create publication qp_table_restore_history_stale database qp_table_restore query
+(select extra from orders) account qp_table_restore_reader;
+create database qp_table_restore_sub from sys publication qp_table_restore_join;
+create database qp_table_restore_live_sub from sys publication qp_table_restore_live_stale;
+create database qp_table_restore_history_sub from sys publication qp_table_restore_history_stale;
+select * from qp_table_restore_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,12,0]  𝄀
+1  ¦  old peer
+select * from qp_table_restore_live_sub.qp_table_restore_live_stale;
+➤ flag[4,32,0]  𝄀
+7
+select * from qp_table_restore_history_sub.qp_table_restore_history_stale;
+➤ extra[4,32,0]  𝄀
+8
+update qp_table_restore.orders set id = 3;
+create snapshot qp_table_restore_between for table qp_table_restore orders;
+alter table qp_table_restore.orders add column second_extra int, algorithm=copy;
+alter table qp_table_restore.orders rename column flag to renamed_flag, algorithm=inplace;
+create publication qp_table_restore_after_copy database qp_table_restore query
+(select id, customer_id from orders) account qp_table_restore_reader;
+create publication qp_table_restore_rows database qp_table_restore query
+(select 1 as marker from orders) account qp_table_restore_reader;
+update qp_table_restore.orders set id = 2;
+insert into qp_table_restore.orders(id, customer_id, renamed_flag) values (6, 10, 7);
+update qp_table_restore.customers set label = 'live peer';
+create database qp_table_restore_after_copy_sub from sys publication qp_table_restore_after_copy;
+create database qp_table_restore_rows_sub from sys publication qp_table_restore_rows;
+select * from qp_table_restore_after_copy_sub.qp_table_restore_after_copy order by id;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+2  ¦  10  𝄀
+6  ¦  10
+select count(*) from qp_table_restore_rows_sub.qp_table_restore_rows;
+➤ count(*)[-5,64,0]  𝄀
+2
+restore table qp_table_restore.orders{snapshot='qp_table_restore_before'};
+select * from qp_table_restore_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,12,0]  𝄀
+1  ¦  live peer
+select * from qp_table_restore_after_copy_sub.qp_table_restore_after_copy;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+1  ¦  10
+select count(*) from qp_table_restore_rows_sub.qp_table_restore_rows;
+➤ count(*)[-5,64,0]  𝄀
+1
+select * from qp_table_restore_live_sub.qp_table_restore_live_stale;
+invalid input: query publication result qp_table_restore_live_stale is unavailable
+select * from qp_table_restore_history_sub.qp_table_restore_history_stale;
+invalid input: query publication result qp_table_restore_history_stale is unavailable
+drop database qp_table_restore_live_sub;
+drop database qp_table_restore_history_sub;
+drop publication qp_table_restore_live_stale;
+drop publication qp_table_restore_history_stale;
+update qp_table_restore.orders set id = 5;
+restore table qp_table_restore.orders{snapshot='qp_table_restore_before'};
+select * from qp_table_restore_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,12,0]  𝄀
+1  ¦  live peer
+select * from qp_table_restore_after_copy_sub.qp_table_restore_after_copy;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+1  ¦  10
+restore table qp_table_restore.orders{snapshot='qp_table_restore_between'};
+select * from qp_table_restore_sub.qp_table_restore_join;
+➤ order_id[4,32,0]  ¦  label[12,12,0]  𝄀
+3  ¦  live peer
+select * from qp_table_restore_after_copy_sub.qp_table_restore_after_copy;
+➤ id[4,32,0]  ¦  customer_id[4,32,0]  𝄀
+3  ¦  10
+drop database qp_table_restore_after_copy_sub;
+drop database qp_table_restore_rows_sub;
+drop publication qp_table_restore_after_copy;
+drop publication qp_table_restore_rows;
+select pub_name, account_list, comment from mo_catalog.mo_pubs
+where account_id = 0 and database_name = 'qp_table_restore' order by pub_name;
+➤ pub_name[12,64,0]  ¦  account_list[-1,16383,0]  ¦  comment[-1,16383,0]  𝄀
+qp_table_restore_join  ¦  qp_table_restore_reader  ¦  keep publication
+drop table qp_table_restore.orders;
+create table qp_table_restore.orders(id int primary key, customer_id int);
+insert into qp_table_restore.orders values (4, 10);
+create publication qp_table_restore_replacement database qp_table_restore query
+(select id from orders) account qp_table_restore_reader;
+create publication qp_table_restore_rows database qp_table_restore query
+(select 1 as marker from orders) account qp_table_restore_reader;
+create database qp_table_restore_new_sub from sys publication qp_table_restore_replacement;
+create database qp_table_restore_rows_sub from sys publication qp_table_restore_rows;
+select * from qp_table_restore_new_sub.qp_table_restore_replacement;
+➤ id[4,32,0]  𝄀
+4
+select count(*) from qp_table_restore_rows_sub.qp_table_restore_rows;
+➤ count(*)[-5,64,0]  𝄀
+1
+restore table qp_table_restore.orders{snapshot='qp_table_restore_before'};
+select id from qp_table_restore.orders;
+➤ id[4,32,0]  𝄀
+1
+select * from qp_table_restore_new_sub.qp_table_restore_replacement;
+invalid input: query publication result qp_table_restore_replacement is unavailable
+select count(*) from qp_table_restore_rows_sub.qp_table_restore_rows;
+invalid input: query publication result qp_table_restore_rows is unavailable
+select * from qp_table_restore_sub.qp_table_restore_join;
+invalid input: query publication result qp_table_restore_join is unavailable
+drop database qp_table_restore_new_sub;
+drop database qp_table_restore_rows_sub;
+drop database qp_table_restore_sub;
+drop snapshot qp_table_restore_before;
+drop snapshot qp_table_restore_between;
+drop publication qp_table_restore_join;
+drop publication qp_table_restore_replacement;
+drop publication qp_table_restore_rows;
+drop database qp_table_restore;
+drop account qp_table_restore_reader;
