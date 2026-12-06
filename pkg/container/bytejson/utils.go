@@ -121,10 +121,21 @@ func isIdentifier(s string) bool {
 }
 
 func ParseJsonPath(path string) (p Path, err error) {
+	p, _, err = parseJSONPath(path, false)
+	return
+}
+
+// ParseJSONValuePath checks MySQL member names and reports the byte position
+// on failure. Other JSON functions retain their existing path grammar.
+func ParseJSONValuePath(path string) (Path, int, error) {
+	return parseJSONPath(path, true)
+}
+
+func parseJSONPath(path string, jsonValue bool) (p Path, position int, err error) {
 	pg := newPathGenerator(path)
 	pg.trimSpace()
 	if !pg.hasNext() || pg.next() != '$' {
-		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
+		return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
 	pg.trimSpace()
 	subPaths := make([]subPath, 0, 8)
@@ -132,7 +143,7 @@ func ParseJsonPath(path string) (p Path, err error) {
 	for pg.hasNext() {
 		switch pg.front() {
 		case '.':
-			subPaths, ok = pg.generateKey(subPaths)
+			subPaths, ok = pg.generateKey(subPaths, jsonValue)
 		case '[':
 			subPaths, ok = pg.generateIndex(subPaths)
 		case '*':
@@ -141,15 +152,13 @@ func ParseJsonPath(path string) (p Path, err error) {
 			ok = false
 		}
 		if !ok {
-			err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
-			return
+			return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 		}
 		pg.trimSpace()
 	}
 
 	if len(subPaths) > 0 && subPaths[len(subPaths)-1].tp == subPathDoubleStar {
-		err = moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
-		return
+		return p, pg.pos, moerr.NewInvalidInputNoCtxf("invalid json path '%s'", path)
 	}
 	p.init(subPaths)
 	return
