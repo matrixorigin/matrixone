@@ -48,4 +48,22 @@ blocks. This does not change row cardinalities, executable filters, or the
 full-table charge for probing an unordered PK. Keep the original estimate for
 independent filters, ordered columns, and missing or unusable layout data.
 
+High object overlap does not imply that each bound value is rare. If an
+optional PK filter exceeds its capacity, the original IN on the base table
+still determines all results. For the local, nonunique backfill admitted
+above, the probe need not copy every surviving payload merely to project
+left-hand columns. Preserve the scan predicate and filter producer; compose
+only direct column references, retaining the original plan for forced access
+and computed projections.
+
+For a direct, single-worker optional build, use this execution's encoded IN
+values to check immutable index blocks already in the metadata cache. Count
+only whole visible blocks whose two untruncated key bounds share a requested
+prefix, without double-counting overlapping needles. If that lower bound
+exceeds the existing PK filter limit, skip the index read and publish PASS
+(never DROP). Missing metadata, deletes, or exhausting the inspection budget
+cannot establish overflow; run the ordinary build. This is a performance
+decision, not a source of rows. No I/O or per-key cache is added; prepared
+executions make a fresh decision from their own values.
+
 Validation compares ordinary backfill with a pruned base scan in the planner and exercises AUTO, FORCE and IGNORE on flushed narrow and wide tables. It checks the result independently of elapsed time and uses the ordered clustered case as a positive control.

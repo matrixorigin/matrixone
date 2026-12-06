@@ -2449,6 +2449,10 @@ func (builder *QueryBuilder) boundedUniqueKeySetWithinScanLimits(node *plan.Node
 		rows < float64(GetInFilterCardLimitOnPK(builder.compCtx.GetProcess().GetService(), node.Stats.TableCnt))
 }
 
+// SelectiveInBackfillOption marks an optional hidden-index scan costed using
+// base-table overlap. It carries no value-specific decision across executions.
+const SelectiveInBackfillOption = "matrixone:selective_in_backfill"
+
 type regularIndexAccessCandidate struct {
 	indexPos           int
 	shape              encodedRegularIndexCostShape
@@ -3110,7 +3114,13 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 			retID, idxTableNodeID = builder.applyIndexJoin(idxDef, node, best.filterType, best.filterIdx, scanSnapshot, reservation)
 		}
 		if idxTableNodeID != -1 {
-			builder.applyExtraFiltersOnIndex(idxDef, node, builder.qry.Nodes[idxTableNodeID], best.filterIdx)
+			hidden := builder.qry.Nodes[idxTableNodeID]
+			builder.applyExtraFiltersOnIndex(idxDef, node, hidden, best.filterIdx)
+			if builder.qry.StmtType == plan.Query_SELECT && !forceIndex && !idxDef.Unique && costCtx.valid && costCtx.pointBackfillRows > costCtx.baseRows &&
+				hidden.ExtraOptions == "" && len(hidden.FilterList) == 1 &&
+				hidden.FilterList[0].GetF().GetFunc().GetObjName() == "prefix_in" {
+				hidden.ExtraOptions = SelectiveInBackfillOption
+			}
 			return retID, nil
 		}
 		if best.filterType == KeySetIndexCondition {

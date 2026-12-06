@@ -331,6 +331,15 @@ func TestHiddenPKInBackfillCost(t *testing.T) {
 			_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 			require.True(t, valid)
 			require.Equal(t, tc.wantScan, skip)
+			if !tc.wantScan {
+				node.TableDef.Indexes = []*planpb.IndexDef{index}
+				result, err := builder.applyIndicesForFiltersRegularIndex(scan, node, refs, map[[2]int32]*planpb.Expr{})
+				require.NoError(t, err)
+				join := builder.qry.Nodes[result]
+				require.Equal(t, planpb.Node_INDEX, join.JoinType)
+				require.Equal(t, SelectiveInBackfillOption, builder.qry.Nodes[join.Children[1]].ExtraOptions)
+				require.Same(t, filter, node.FilterList[0], "the base predicate remains authoritative on PASS")
+			}
 			// A wide but deferred output does not make scan misses expensive.
 			node.TableDef.Cols[2].Typ.Id = int32(types.T_text)
 			_, skip, valid = builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
