@@ -220,12 +220,14 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 			).Scan(&modeProbeCount))
 			require.Zero(t, modeProbeCount)
 			require.NoError(t, execConn(conn2, "insert into branch_quota_race.mode_probe values (1)"))
-			require.NoError(t, execConn(conn1,
-				"data branch create table branch_quota_race.implicit_branch from branch_quota_race.src"))
+			implicitErr := execConn(conn1,
+				"data branch create table branch_quota_race.implicit_branch from branch_quota_race.src")
+			require.ErrorContains(t, implicitErr,
+				"finite branch quota requires a pessimistic read committed transaction; retry outside the active transaction")
 			require.NoError(t, conn1.QueryRowContext(execCtx,
 				"select count(*) from branch_quota_race.mode_probe",
 			).Scan(&modeProbeCount))
-			require.Zero(t, modeProbeCount, "DATA BRANCH must not downgrade the outer SI transaction to RC")
+			require.Zero(t, modeProbeCount, "rejected DATA BRANCH must not advance the outer SI snapshot")
 			require.NoError(t, execConn(conn1, "rollback"))
 			require.NoError(t, execConn(conn1, "set autocommit = 1"))
 
@@ -234,6 +236,15 @@ func TestIssue26087ConcurrentDataBranchQuota(t *testing.T) {
 				"select count(*) from mo_catalog.mo_tables where reldatabase = 'branch_quota_race' and relname = 'explicit_branch'",
 			).Scan(&explicitBranchCount))
 			require.Zero(t, explicitBranchCount)
+			var implicitBranchCount int
+			require.NoError(t, conn1.QueryRowContext(execCtx,
+				"select count(*) from mo_catalog.mo_tables where reldatabase = 'branch_quota_race' and relname = 'implicit_branch'",
+			).Scan(&implicitBranchCount))
+			require.Zero(t, implicitBranchCount, "rejected branch creation must leave no catalog entry")
+			// Outside the caller-owned SI transaction, branch creation gets its
+			// own quota-safe RC transaction and must still succeed.
+			require.NoError(t, execConn(conn1,
+				"data branch create table branch_quota_race.implicit_branch from branch_quota_race.src"))
 			require.NoError(t, execConn(conn1, "data branch delete table branch_quota_race.implicit_branch"))
 
 			optimisticDB, err := sql.Open("mysql", fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", accountName, port))

@@ -2344,7 +2344,7 @@ func (txn *Transaction) retireCloneRowDeletesLocked(objects map[cnObjectKey]stru
 		sels  []int64
 		copy  *batch.Batch
 	}
-	var retirements []retirement
+	retirements := make([]retirement, 0, len(objects))
 	defer func() {
 		for _, pending := range retirements {
 			if pending.copy != nil {
