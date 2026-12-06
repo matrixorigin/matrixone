@@ -97,9 +97,9 @@ type pickRestoreOrigin struct {
 // restore whose original root could not be identified from retained history.
 func readBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, at types.TS, ids ...uint64) ([]pickRestoreOrigin, error) {
 	origins := make([]pickRestoreOrigin, len(ids))
-	var idsSQL []string
-	for _, id := range ids {
-		idsSQL = append(idsSQL, strconv.FormatUint(id, 10))
+	idsSQL := make([]string, len(ids))
+	for i, id := range ids {
+		idsSQL[i] = strconv.FormatUint(id, 10)
 	}
 	var snapshot string
 	if !at.IsEmpty() {
