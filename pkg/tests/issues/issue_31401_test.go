@@ -887,12 +887,19 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 			}
 		}
 		await(creating)
+		// The branch is cut between the seed rows and the INSERT. The TN orders
+		// every commit, so the latest commit seen before the writer commits
+		// precedes the INSERT; one nanosecond later covers the seed rows whatever
+		// their logical time. The latest commit the writer's CN reports after
+		// the commit is not the INSERT's when a background transaction commits
+		// on that CN meanwhile, and a cut just before it then holds the INSERT.
+		branchTS := alterClient.GetLatestCommitTS().PhysicalTime + 1
 		require.NoError(t, writer.Commit())
 		commitTS := writerCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 		committed <- commitTS
 		await(prepared)
 		execSQLRequire(t, ctx, dml,
-			fmt.Sprintf("data branch create table %s from %s {MO_TS = %d}", branch, source, commitTS.PhysicalTime-1))
+			fmt.Sprintf("data branch create table %s from %s {MO_TS = %d}", branch, source, branchTS))
 		close(publish)
 		<-done
 		require.NoError(t, alterErr)
