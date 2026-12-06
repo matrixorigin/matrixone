@@ -804,6 +804,34 @@ func TestIssue32120AlterCopyWaitsForInsert(t *testing.T) {
 	})
 }
 
+// waitIssue32120TNClockPast returns once the clock of every TN has read a
+// physical time after ts. A TN stamps its commits from its clock, which never
+// goes back, so every commit it stamps afterwards is after ts in physical time
+// alone.
+func waitIssue32120TNClockPast(t *testing.T, ctx context.Context, cluster embed.Cluster, ts int64) {
+	t.Helper()
+	tns := 0
+	cluster.ForeachServices(func(op embed.ServiceOperator) bool {
+		if op.ServiceType() != metadata.ServiceType_TN {
+			return true
+		}
+		tns++
+		clock := moruntime.ServiceRuntime(op.ServiceID()).Clock()
+		for {
+			now, _ := clock.Now()
+			if now.PhysicalTime > ts {
+				return true
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(time.Microsecond):
+			}
+		}
+	})
+	require.NotZero(t, tns)
+}
+
 func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
@@ -894,6 +922,10 @@ func TestIssue32120AlterCopyPreservesLateBranchDiff(t *testing.T) {
 		// the commit is not the INSERT's when a background transaction commits
 		// on that CN meanwhile, and a cut just before it then holds the INSERT.
 		branchTS := alterClient.GetLatestCommitTS().PhysicalTime + 1
+		// MO_TS is a physical time: it falls before the INSERT only if the
+		// INSERT commits at a later physical time, which an HLC that advances
+		// only its logical part does not give.
+		waitIssue32120TNClockPast(t, ctx, cluster, branchTS)
 		require.NoError(t, writer.Commit())
 		commitTS := writerCN.RawService().(cnservice.Service).GetTxnClient().GetLatestCommitTS()
 		committed <- commitTS
