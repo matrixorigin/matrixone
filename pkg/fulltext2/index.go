@@ -465,9 +465,15 @@ func (gs *globalStats) df(term string) int {
 		// avoid allocating the block-directory metadata that LookupLoaded builds.
 		// Missing or malformed headers stay a miss. Segment search still performs
 		// its independent full lookup before any posting can produce a hit.
-		if seg.dict != nil && gs.idx.liveOrd[si] == nil {
-			if df, ok := seg.lookupLoadedDF(term); ok {
-				d += df
+		if seg.dict != nil {
+			if gs.idx.liveOrd[si] == nil {
+				if df, ok := seg.lookupLoadedDF(term); ok {
+					d += df
+				}
+			} else {
+				// A term and a one-slot exact phrase have the same document
+				// membership. Stream the dirty segment's encoded directory.
+				d += gs.idx.liveSinglePhraseDF(si, seg, term)
 			}
 			continue
 		}
@@ -709,7 +715,8 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
 	}
-	if c, ok := singleExactPhrase(q); ok && c.canDeferPhraseIDF() {
+	c, singlePhrase := singleExactPhrase(q)
+	if singlePhrase && c.canDeferPhraseIDF() {
 		top := idx.collectExactPhraseTopK(c.phrase, algo, k, filter)
 		return top.booleanResults(idx.segments, idx.globalN, c.weight), nil
 	}
@@ -738,16 +745,12 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	if workers > nseg {
 		workers = nseg
 	}
-	// Keep the DENSE full-boolean evaluator serial. The bounded per-segment searches —
-	// WAND (O(k) heap) and conjunctive (O(unique terms · BlockSize + k)) — parallelize
-	// safely, but searchBooleanFull allocates O(segment doc count) score/hit scratch per
-	// segment, so fanning it out would hold workers × O(N) live at once (not the
-	// documented O(segments × k)). Only the bag-of-words/ranked path, the one this feature
-	// targets, needs the parallelism; the dense path runs one segment at a time.
-	if _, conj := conjunctiveTerms(q); !conj {
-		if _, disj := disjunctiveTerms(q); !disj {
-			workers = 1
-		}
+	// Keep the dense evaluator and the non-deferred single-phrase path serial.
+	// DAAT keeps per-worker buffers bounded even for an oversized LIMIT.
+	_, conjunctive := conjunctiveTerms(q)
+	_, disjunctive := disjunctiveTerms(q)
+	if singlePhrase || (!conjunctive && !disjunctive && !isDAATBoolean(q)) {
+		workers = 1
 	}
 	// order is the segment visit order; ceil[si] (when non-nil) is seg si's query-score
 	// ceiling. With the WAND pre-pass on a disjunctive (bag-of-words) query, segments are
