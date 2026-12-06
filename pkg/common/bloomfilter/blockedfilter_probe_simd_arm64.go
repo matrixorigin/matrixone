@@ -27,6 +27,7 @@ func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []
 	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
 	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
 	one := archsimd.BroadcastUint32x4(1)
+	down := blockedFilterDown()
 	for i, k := range keys {
 		if blockedFilterNull(nulls, i) {
 			continue
@@ -34,8 +35,8 @@ func blockedFilterAdd[T blockedFilterInt](blocks [][8]uint32, keys []T, nulls []
 		h := blockedFilterHash(uint64(int64(k)))
 		b := &blocks[(h>>32)&mask]
 		hv := archsimd.BroadcastUint32x4(uint32(h))
-		bitLo := one.Shift(hv.Mul(saltLo).ShiftAllRight(27).BitsToInt32())
-		bitHi := one.Shift(hv.Mul(saltHi).ShiftAllRight(27).BitsToInt32())
+		bitLo := one.Shift(hv.Mul(saltLo).Shift(down).BitsToInt32())
+		bitHi := one.Shift(hv.Mul(saltHi).Shift(down).BitsToInt32())
 		archsimd.LoadUint32x4(b[0:4]).Or(bitLo).Store(b[0:4])
 		archsimd.LoadUint32x4(b[4:8]).Or(bitHi).Store(b[4:8])
 	}
@@ -49,8 +50,9 @@ func blockedFilterTestHashes(blocks [][8]uint32, hashes []uint64, found []uint8)
 	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
 	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
 	one := archsimd.BroadcastUint32x4(1)
+	down := blockedFilterDown()
 	for i, h := range hashes {
-		found[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one)
+		found[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one, down)
 	}
 }
 
@@ -61,19 +63,27 @@ func blockedFilterTestKeys[T blockedFilterInt](blocks [][8]uint32, keys []T, res
 	saltLo := archsimd.LoadUint32x4(blockedFilterSalt[0:4])
 	saltHi := archsimd.LoadUint32x4(blockedFilterSalt[4:8])
 	one := archsimd.BroadcastUint32x4(1)
+	down := blockedFilterDown()
 	for i, k := range keys {
 		h := blockedFilterHash(uint64(int64(k)))
-		result[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one)
+		result[i] = blockedFilterTestBlock(&blocks[(h>>32)&mask], uint32(h), saltLo, saltHi, one, down)
 	}
 }
 
-func blockedFilterTestBlock(b *[8]uint32, h32 uint32, saltLo, saltHi, one archsimd.Uint32x4) uint8 {
+func blockedFilterTestBlock(b *[8]uint32, h32 uint32, saltLo, saltHi, one archsimd.Uint32x4, down archsimd.Int32x4) uint8 {
 	hv := archsimd.BroadcastUint32x4(h32)
-	bitLo := one.Shift(hv.Mul(saltLo).ShiftAllRight(27).BitsToInt32())
-	bitHi := one.Shift(hv.Mul(saltHi).ShiftAllRight(27).BitsToInt32())
+	bitLo := one.Shift(hv.Mul(saltLo).Shift(down).BitsToInt32())
+	bitHi := one.Shift(hv.Mul(saltHi).Shift(down).BitsToInt32())
 	missing := bitLo.AndNot(archsimd.LoadUint32x4(b[0:4])).Or(bitHi.AndNot(archsimd.LoadUint32x4(b[4:8])))
 	if missing.ReduceMax() == 0 {
 		return 1
 	}
 	return 0
+}
+
+// blockedFilterDown is the shift count that takes the top five bits of each
+// lane: USHL shifts right by a negative count. Kept in a register by the
+// caller; ShiftAllRight(27) rebuilds its count vector for every key.
+func blockedFilterDown() archsimd.Int32x4 {
+	return archsimd.BroadcastInt32x4(-27)
 }
