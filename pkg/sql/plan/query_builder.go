@@ -4627,7 +4627,6 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 		rootID, _ = builder.fuseScalarAggregates(rootID)
-		builder.splitAvgAggregates(rootID)
 		rootID, _ = builder.fuseConditionalScalarCounts(rootID)
 		clear(colRefCnt)
 		builder.countColRefs(rootID, colRefCnt)
@@ -4762,8 +4761,6 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 		builder.generateRuntimeFilters(rootID)
 		builder.pushdownVectorIndexTopToTableScan(rootID)
 		builder.removeSimpleProjections(rootID, plan.Node_UNKNOWN, false, colRefCnt)
-		rootID = builder.shareSplitAvgAggregates(rootID)
-		builder.qry.Steps[i] = rootID
 		reCalcNodeStatsAfterSwap(rootID, builder, true, false, false)
 		builder.determineWindowPartitionAlgorithms(rootID)
 		builder.deduplicateBlockFilters(rootID)
