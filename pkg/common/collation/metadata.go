@@ -18,12 +18,42 @@ import (
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 )
+
+// FormatTableDefault renders the names stored for a table's default domain.
+// The names may be unsupported on this binary, so callers must not resolve
+// them through the current collation registry before presenting the metadata.
+func FormatTableDefault(charset, name string) string {
+	clause := ""
+	if charset != "" {
+		clause = " DEFAULT CHARACTER SET " + sqlquote.Ident(charset)
+	}
+	if name != "" {
+		if clause == "" {
+			clause = " DEFAULT"
+		}
+		clause += " COLLATE " + sqlquote.Ident(name)
+	}
+	return clause
+}
 
 // Identity is the compact schema identity, NOT a MySQL protocol collation ID.
 // Values 0..3 are persisted by released binaries; 4..5 retain the PR2 allocation.
 // 255 is reserved for an existing numeric CAST marker outside string types.
 type Identity uint8
+
+// ValidateEnumIdentity checks identities with implemented ENUM member lookup.
+// Zero is also used by physical ENUM types which have no column definition.
+func ValidateEnumIdentity(id uint32) error {
+	switch Identity(id) {
+	case LegacyIdentity, UTF8MB4BinIdentity, UTF8MB4GeneralCIIdentity, UTF8MB4UnicodeCIIdentity:
+		if id <= 255 {
+			return nil
+		}
+	}
+	return moerr.NewInvalidInputNoCtxf("unsupported ENUM collation %d", id)
+}
 
 const (
 	LegacyIdentity Identity = iota

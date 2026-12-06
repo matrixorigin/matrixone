@@ -1142,13 +1142,21 @@ func (sender *messageSenderOnClient) dealRemoteTerminalWithResult(data []byte, p
 		sender.dealRemoteAnalysis(envelope.PhyPlan)
 	}
 	if sender.warningSink != nil && envelope.WarningCount > 0 {
-		codes := make([]uint16, 0, len(envelope.WarningDiagnostics))
-		messages := make([]string, 0, len(envelope.WarningDiagnostics))
+		hasNote := false
 		for _, warning := range envelope.WarningDiagnostics {
-			codes = append(codes, warning.Code)
-			messages = append(messages, warning.Message)
+			hasNote = hasNote || warning.Level == "Note"
 		}
-		appendWarningBatchToSink(sender.warningSink, envelope.WarningCount, codes, messages)
+		if hasNote {
+			forwardDiagnosticBatch(sender.warningSink, envelope.WarningCount, envelope.WarningDiagnostics)
+		} else {
+			codes := make([]uint16, 0, len(envelope.WarningDiagnostics))
+			messages := make([]string, 0, len(envelope.WarningDiagnostics))
+			for _, warning := range envelope.WarningDiagnostics {
+				codes = append(codes, warning.Code)
+				messages = append(messages, warning.Message)
+			}
+			appendWarningBatchToSink(sender.warningSink, envelope.WarningCount, codes, messages)
+		}
 	}
 	if envelope.GroupConcatCut {
 		if marker, ok := sender.warningSink.(groupConcatCutMarker); ok {
