@@ -1564,14 +1564,15 @@ var blockScaledWideningFunctions = map[int]bool{
 
 // runeNativeFunctions are the functions that take a RuneX argument as
 // itself: the comparisons, IN, BETWEEN, MIN / MAX / ANY_VALUE, COUNT, the
-// NULL tests and the serial key builders. Every other function takes it as
+// NULL tests, the serial key builders and GROUPING (whose arguments must stay
+// the group key columns). Every other function takes it as
 // the CHAR / VARCHAR it stands for (see TakesRuneAs).
 var runeNativeFunctions = map[int32]RuneUse{
 	EQUAL: RuneCompared, NOT_EQUAL: RuneCompared, GREAT_THAN: RuneCompared, GREAT_EQUAL: RuneCompared,
 	LESS_THAN: RuneCompared, LESS_EQUAL: RuneCompared, NULL_SAFE_EQUAL: RuneCompared,
 	IN: RuneCompared, NOT_IN: RuneCompared, BETWEEN: RuneCompared, IN_RANGE: RuneCompared,
 	MIN: RuneNative, MAX: RuneNative, ANY_VALUE: RuneNative, COUNT: RuneNative, STARCOUNT: RuneNative,
-	ISNULL: RuneNative, ISNOTNULL: RuneNative,
+	ISNULL: RuneNative, ISNOTNULL: RuneNative, GROUPING: RuneNative,
 	SERIAL: RuneNative, SERIAL_FULL: RuneNative, SERIAL_EXTRACT: RuneNative,
 }
 

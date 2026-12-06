@@ -17,7 +17,6 @@ package types
 import (
 	"encoding/binary"
 	"unicode/utf8"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 )
@@ -133,11 +132,6 @@ func (t Type) RuneStorageType() (Type, bool) {
 	}
 	typ.CollationVersion = t.CollationVersion
 	return typ, true
-}
-
-// runeSlots views the slots of a RuneX value.
-func runeSlots[R RuneT](v *R) []uint32 {
-	return unsafe.Slice((*uint32)(unsafe.Pointer(v)), unsafe.Sizeof(*v)/4)
 }
 
 // PackRunes stores the UTF-8 text s into dst, a value's slots. For a CHAR

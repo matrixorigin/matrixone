@@ -20,9 +20,9 @@ import (
 	"math"
 	"strconv"
 	"time"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/util"
 )
 
 // TextParseOptions are the choices a text parse leaves to its caller.
@@ -475,6 +475,6 @@ func parseUintWithFloatFallback(s string, bitSize int) (uint64, error) {
 func runeTextParser[R RuneT](t Type) func(string) (R, error) {
 	keep := t.IsRuneVarchar()
 	return func(s string) (R, error) {
-		return ParseRune[R](unsafe.Slice(unsafe.StringData(s), len(s)), keep)
+		return ParseRune[R](util.UnsafeStringToBytes(s), keep)
 	}
 }

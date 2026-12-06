@@ -966,3 +966,8 @@ func ReadSizeBytesMp(r io.Reader, bs []byte, mp *mpool.MPool, offHeap bool) (int
 	}
 	return sz, bs, nil
 }
+
+// runeSlots views the slots of a RuneX value.
+func runeSlots[R RuneT](v *R) []uint32 {
+	return unsafe.Slice((*uint32)(unsafe.Pointer(v)), unsafe.Sizeof(*v)/4)
+}

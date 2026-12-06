@@ -282,6 +282,8 @@ select c + u, u & 1, left('abcdef', u), repeat('x', u) from au where id = 3;
 select timestamp('2020-01-01', v) from au where id = 1;
 select date_add(dd, interval u day) from au where id = 3;
 select bit_and(u), approx_count_distinct(c) from au;
+-- GROUPING keeps its arguments as the group key columns
+select c, u, count(*), grouping(c), grouping(c, u) from au group by rollup(c, u) order by grouping(c, u), c, u;
 select json_arrayagg(c), json_objectagg(c, u) from au;
 select count(*) from au cross apply unnest(au.v, '$') x where au.id = 3;
 select x.a from au, json_table(au.v, '$[*]' columns (a int path '$')) x where au.id = 3;

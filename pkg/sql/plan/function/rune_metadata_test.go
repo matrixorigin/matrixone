@@ -199,7 +199,7 @@ func TestRuneSerial(t *testing.T) {
 func TestTakesRuneAs(t *testing.T) {
 	for name, want := range map[string]RuneUse{
 		"=": RuneCompared, "<=>": RuneCompared, "in": RuneCompared, "between": RuneCompared, "in_range": RuneCompared,
-		"max": RuneNative, "any_value": RuneNative, "count": RuneNative, "serial": RuneNative, "isnull": RuneNative,
+		"max": RuneNative, "any_value": RuneNative, "count": RuneNative, "serial": RuneNative, "isnull": RuneNative, "grouping": RuneNative,
 		"concat": RuneAsString, "left": RuneAsString, "approx_count_distinct": RuneAsString, "no_such_function": RuneAsString,
 	} {
 		require.Equal(t, want, TakesRuneAs(name), name)
