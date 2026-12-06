@@ -32,15 +32,13 @@ select * from effects order by id;
 select count(*) from effects;
 drop procedure p_case_error;
 
--- one-row match control: the WHEN branch runs and execution continues
+-- one-row match control: the WHEN branch runs without ELSE and execution continues
 delete from choices where id = 2;
 create procedure p_case_match() '
 BEGIN
   INSERT INTO effects VALUES(1,''before'');
   CASE 1 WHEN (SELECT id FROM choices) THEN
     INSERT INTO effects VALUES(2,''then'');
-  ELSE
-    INSERT INTO effects VALUES(3,''else'');
   END CASE;
   INSERT INTO effects VALUES(4,''after'');
 END';
@@ -126,17 +124,10 @@ select count(*) from effects;
 drop procedure p_case_null_then_error;
 delete from choices where id = 2;
 
--- nearest control: no WHEN matches and there is no ELSE, so the CASE falls
--- through and the procedure continues.
+-- issue #33484: a missing CASE branch stops the CALL and keeps the preceding
+-- write in autocommit mode. The WHEN body and the following write do not run.
 delete from effects;
-create procedure p_case_noelse() '
-BEGIN
-  INSERT INTO effects VALUES(1,''before'');
-  CASE 1 WHEN 9 THEN
-    INSERT INTO effects VALUES(2,''then'');
-  END CASE;
-  INSERT INTO effects VALUES(4,''after'');
-END';
+create procedure p_case_noelse() 'BEGIN INSERT INTO effects VALUES(1,''before''); CASE 2 WHEN 1 THEN INSERT INTO effects VALUES(2,''wrong_then''); END CASE; INSERT INTO effects VALUES(3,''after''); END';
 call p_case_noelse();
 select * from effects order by id;
 drop procedure p_case_noelse;

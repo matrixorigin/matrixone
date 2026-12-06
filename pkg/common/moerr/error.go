@@ -281,6 +281,7 @@ const (
 	// SET NULL action over a NOT NULL child column (MySQL error 1830,
 	// ER_FK_COLUMN_NOT_NULL). The action could never write NULL at runtime.
 	ErrFkColumnNotNull uint16 = 20484
+	ErrSPCaseNotFound  uint16 = 20485
 
 	// Group 5: rpc errors
 	//
@@ -640,6 +641,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrFunctionAlreadyExists:                    {ER_UDF_ALREADY_EXISTS, []string{MySQLDefaultSqlState}, "function %s already exists"},
 	ErrProcedureAlreadyExists:                   {ER_UDF_ALREADY_EXISTS, []string{MySQLDefaultSqlState}, "procedure %s already exists"},
 	ErrSPRecursionLimit:                         {ER_SP_RECURSION_LIMIT, []string{MySQLDefaultSqlState}, "Recursive limit %d (as set by the max_sp_recursion_depth variable) was exceeded for routine %.192s"},
+	ErrSPCaseNotFound:                           {ER_SP_CASE_NOT_FOUND, []string{"20000"}, "Case not found for CASE statement"},
 	ErrDropNonExistsFunction:                    {ER_CANT_FIND_UDF, []string{MySQLDefaultSqlState}, "function %s doesn't exist"},
 	ErrNoService:                                {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "service %s not found"},
 	ErrDupServiceName:                           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "duplicate service name %s"},
@@ -1903,6 +1905,10 @@ func NewCheckRecursiveLevel(ctx context.Context) *Error {
 
 func NewSPRecursionLimit(ctx context.Context, limit int64, routine string) *Error {
 	return newError(ctx, ErrSPRecursionLimit, limit, routine)
+}
+
+func NewSPCaseNotFound(ctx context.Context) *Error {
+	return newError(ctx, ErrSPCaseNotFound)
 }
 
 func NewCteMemoryQuotaExceeded(ctx context.Context, projected, limit uint64) *Error {

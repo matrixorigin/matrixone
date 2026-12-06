@@ -366,6 +366,17 @@ func (interpreter *Interpreter) ExecuteSp(stmt tree.Statement, dbName string, bg
 	if !bg {
 		err = interpreter.bh.Exec(interpreter.ctx, "begin;")
 		defer func() {
+			// A CASE miss stops the routine but keeps completed writes for a
+			// standalone, autocommitting client CALL.
+			if moerr.IsMoErrCode(err, moerr.ErrSPCaseNotFound) && interpreter.ctx.Err() == nil {
+				if ses, ok := interpreter.ses.(*Session); ok && ses.getRoutine() != nil &&
+					!ses.GetTxnHandler().InMultiStmtTransactionMode() && !sessionRollsBackTxnOnError(ses, err) {
+					if commitErr := finishTxn(interpreter.ctx, interpreter.bh, nil); commitErr != nil {
+						err = commitErr
+					}
+					return
+				}
+			}
 			err = finishTxn(interpreter.ctx, interpreter.bh, err)
 		}()
 		if err != nil {
@@ -642,7 +653,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 			}
 		}
 
-		// none of the WHEN branch hit, we execute ELSE
+		if st.Else == nil {
+			return SpNotOk, moerr.NewSPCaseNotFound(interpreter.ctx)
+		}
 		for _, stmt := range st.Else {
 			_, err := interpreter.interpret(stmt)
 			if err != nil {
