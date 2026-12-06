@@ -1418,6 +1418,7 @@ func (builder *QueryBuilder) bindUpdate(stmt *tree.Update, bindCtx *BindContext,
 			targetBranchActivePos,
 			physicalTargetActivePos,
 			deferRepeatedPhysicalTargetMerge,
+			orderPos,
 		)
 		return checkErr
 	}
