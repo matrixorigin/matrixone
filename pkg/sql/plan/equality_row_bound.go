@@ -119,14 +119,14 @@ func (builder *QueryBuilder) deferredIndexedEqualityRows(node *plan.Node, idxDef
 		return 0, 0, false
 	}
 	provider, ok := builder.compCtx.(interface {
+		BorrowCachedIndexTable(*plan.TableDef, string) (*plan.TableDef, *BorrowedTable, bool)
 		ObserveIndexPrefixRows(*BorrowedTable, []byte, types.Type, *statsinfo.StatsInfo, *int) (uint64, uint64, bool)
 	})
 	if !ok {
 		return 0, 0, false
 	}
-	var resolution TableResolution
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, &resolution)
-	if err != nil || idxObjRef == nil || idxTableDef == nil || resolution.Borrow == nil {
+	idxTableDef, borrow, ok := provider.BorrowCachedIndexTable(node.TableDef, idxDef.IndexTableName)
+	if !ok || idxTableDef == nil || borrow == nil {
 		return 0, 0, false
 	}
 	stats := builder.getStatsInfoByTableID(idxTableDef.TblId)
@@ -150,7 +150,7 @@ func (builder *QueryBuilder) deferredIndexedEqualityRows(node *plan.Node, idxDef
 	if !ok || scalar.null {
 		return 0, 0, false
 	}
-	return provider.ObserveIndexPrefixRows(resolution.Borrow, scalar.value, scalar.typ, stats.GetStats(), &budget)
+	return provider.ObserveIndexPrefixRows(borrow, scalar.value, scalar.typ, stats.GetStats(), &budget)
 }
 
 // deferredPrefixCandidateWork replaces only the observed leading-prefix
@@ -161,21 +161,26 @@ func deferredPrefixCandidateWork(node *plan.Node, costCtx *encodedRegularIndexCo
 		candidates >= total || total == 0 || candidates > 1<<53 || total > 1<<53 || node.Stats.TableCnt <= 0 {
 		return 0, false
 	}
-	scoringNode := DeepCopyNode(node)
+	// The scorer reads the plan but changes only selectivities on its private
+	// view. Avoid copying the table definition and unrelated expression trees.
+	scoringNode := *node
+	scoringNode.FilterList = append([]*plan.Expr(nil), node.FilterList...)
 	stats := *node.Stats
 	scoringNode.Stats = &stats
 	seen := make(map[int32]struct{}, len(candidate.filterIdx))
 	originalLeading := 1.0
 	for _, pos := range candidate.filterIdx {
-		if pos < 0 || int(pos) >= len(scoringNode.FilterList) {
+		if pos < 0 || int(pos) >= len(scoringNode.FilterList) || node.FilterList[pos] == nil {
 			return 0, false
 		}
 		if _, ok := seen[pos]; ok {
 			return 0, false
 		}
 		seen[pos] = struct{}{}
-		originalLeading = andSelectivity(originalLeading, node.FilterList[pos].Selectivity)
-		scoringNode.FilterList[pos].Selectivity = 1
+		filter := *node.FilterList[pos]
+		originalLeading = andSelectivity(originalLeading, filter.Selectivity)
+		filter.Selectivity = 1
+		scoringNode.FilterList[pos] = &filter
 	}
 	if originalLeading <= 0 || originalLeading > 1 {
 		return 0, false
@@ -198,7 +203,7 @@ func deferredPrefixCandidateWork(node *plan.Node, costCtx *encodedRegularIndexCo
 	scoringNode.Stats.Selectivity = outputSelectivity
 	scoringNode.Stats.Outcnt = outputRows
 	scoring := *costCtx
-	scoring.node = scoringNode
+	scoring.node = &scoringNode
 	scoring.outputRows = outputRows
 	work, skip, valid := scoring.scoreWithEstimateAndKeySet(idxDef, candidate.filterIdx, candidate.residualLeadingPos, candidate.shape, nil, candidate.keySetSize)
 	return work, valid && !skip && work < costCtx.baseWork

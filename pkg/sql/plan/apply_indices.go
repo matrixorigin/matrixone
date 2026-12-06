@@ -2744,9 +2744,16 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		len(indexes) >= 2 && len(indexes) <= len(sampleGroup)
 	prefixEvaluationChecked, prefixEvaluationSafe := false, false
 	deferPrefixCandidate := func(candidate regularIndexAccessCandidate) {
-		if deferred != nil || !allowOrdinaryBackfill || ignoreStats || preferSortedScan || !costCtx.valid ||
+		if deferred != nil || ignoreStats || preferSortedScan || !costCtx.valid ||
 			candidate.shape != encodedRegularIndexCostBackfill || candidate.filterType != EqualIndexCondition ||
 			len(candidate.filterIdx) == 0 || len(node.OrderBy) != 0 || node.Limit != nil || node.Offset != nil || builder.isReusablePlan() {
+			return
+		}
+		if !prefixEvaluationChecked {
+			prefixEvaluationSafe = regularIndexFiltersHaveStableEvaluation(node)
+			prefixEvaluationChecked = true
+		}
+		if !prefixEvaluationSafe {
 			return
 		}
 		candidateCopy := candidate
@@ -2779,6 +2786,7 @@ func (builder *QueryBuilder) applyIndicesForFiltersRegularIndexAttempt(
 		if candidate.shape == encodedRegularIndexCostBackfill && !prefixCandidate && !allowOrdinaryBackfill &&
 			(candidate.filterType != KeySetIndexCondition ||
 				!builder.boundedUniqueKeySetWithinScanLimits(node, candidate.keySetSize)) {
+			deferPrefixCandidate(candidate)
 			return true, nil
 		}
 		idxDef := indexes[candidate.indexPos]

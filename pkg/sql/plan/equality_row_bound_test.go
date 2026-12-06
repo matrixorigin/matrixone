@@ -35,9 +35,17 @@ type equalityBoundContext struct {
 	statsCache       *StatsCache
 	statsCalls       int
 	resolveCalls     int
+	cachedIndex      *plan.TableDef
 	prefixCandidates uint64
 	prefixTotal      uint64
 	prefixCalls      int
+}
+
+func (c *equalityBoundContext) BorrowCachedIndexTable(_ *plan.TableDef, _ string) (*plan.TableDef, *BorrowedTable, bool) {
+	if c.cachedIndex == nil {
+		return nil, nil, false
+	}
+	return c.cachedIndex, &BorrowedTable{}, true
 }
 
 func (c *equalityBoundContext) BoundEqualityRows(_ *plan.TableDef, _ *plan.ColDef, value []byte, _ types.Type) (uint64, uint64) {

@@ -28,6 +28,34 @@ import (
 
 var _ engine.IndexPlanningRelation = (*txnTableDelegate)(nil)
 
+// CachedIndexTable returns only a relation that this transaction already
+// opened. It never resolves a missing catalog entry or subscribes a table.
+func (txn *Transaction) CachedIndexTable(ctx context.Context, base *plan.TableDef, name string) (engine.Relation, *plan.TableDef, bool) {
+	if ctx == nil || txn == nil || txn.engine == nil || txn.engine.GetLatestCatalogCache() == nil ||
+		txn.tableCache == nil || txn.op == nil || base == nil || base.DbId == 0 ||
+		base.TblId == 0 || base.DbName == "" || name == "" || context.Cause(ctx) != nil {
+		return nil, nil, false
+	}
+	account, err := defines.GetAccountId(ctx)
+	if err != nil {
+		return nil, nil, false
+	}
+	read, ok := client.TryCatalogReadStamp(txn.op)
+	if !ok || read.Workspace != txn {
+		return nil, nil, false
+	}
+	rel := txn.getCachedTable(ctx, genTableKey(account, name, base.DbId, base.DbName))
+	if rel == nil {
+		return nil, nil, false
+	}
+	t, _, ok := rel.planningRead(ctx, read)
+	if !ok || t.relKind != catalog.SystemIndexRel || t.tableName != name || t.db.databaseName != base.DbName ||
+		t.db.databaseId != base.DbId || t.extraInfo == nil || t.extraInfo.GetParentTableID() != base.TblId {
+		return nil, nil, false
+	}
+	return rel, t.tableDef, true
+}
+
 // This view borrows the canonical ordinary relation only for a synchronous
 // root statement. It never reads a catalog/partition or creates an owner.
 func (tbl *txnTableDelegate) planningRead(ctx context.Context, read client.CatalogReadStamp) (*txnTable, *Transaction, bool) {

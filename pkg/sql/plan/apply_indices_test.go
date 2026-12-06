@@ -3331,6 +3331,7 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		reverse          bool
 		residual         bool
 		cacheStats       bool
+		missingRelation  bool
 		partitioned      bool
 		historical       bool
 		prefixCandidates uint64
@@ -3342,12 +3343,13 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		wantResolveCalls int
 		wantCheaper      bool
 	}{
-		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
-		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
-		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: true},
-		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantResolveCalls: 1, wantCheaper: false},
-		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1, wantResolveCalls: 1},
-		{name: "stats cache miss does not fetch", value: 500, wantOK: false, wantPrefixCalls: 0, wantResolveCalls: 1},
+		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
+		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1},
+		{name: "stats cache miss does not fetch", value: 500},
+		{name: "relation cache miss does not resolve", value: 500, missingRelation: true},
 		{name: "partitioned relation declines before resolver", value: 500, partitioned: true, wantOK: false},
 		{name: "historical snapshot declines before resolver", value: 500, historical: true, wantOK: false},
 	} {
@@ -3399,6 +3401,11 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 				}
 			}
 			require.NotNil(t, idxDef)
+			_, ctx.cachedIndex, err = builder.compCtx.ResolveIndexTableByRef(objRef, idxDef.IndexTableName, nil, nil)
+			require.NoError(t, err)
+			if tc.missingRelation {
+				ctx.cachedIndex = nil
+			}
 			if tc.cacheStats {
 				for _, idx := range tableDef.Indexes {
 					_, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(objRef, idx.IndexTableName, nil, nil)
