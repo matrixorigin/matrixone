@@ -398,6 +398,14 @@ func DecodeValue(val []byte, t T) any {
 		return DecodeFixed[Decimal256](val)
 	case T_uuid:
 		return DecodeFixed[Uuid](val)
+	case T_rune1:
+		return DecodeFixed[Rune1](val)
+	case T_rune2:
+		return DecodeFixed[Rune2](val)
+	case T_rune3:
+		return DecodeFixed[Rune3](val)
+	case T_rune4:
+		return DecodeFixed[Rune4](val)
 	case T_TS:
 		return DecodeFixed[TS](val)
 	case T_Rowid:
@@ -594,6 +602,14 @@ func EncodeValue(val any, t T) []byte {
 		return EncodeFixed(val.(MoYear))
 	case T_uuid:
 		return EncodeFixed(val.(Uuid))
+	case T_rune1:
+		return EncodeFixed(val.(Rune1))
+	case T_rune2:
+		return EncodeFixed(val.(Rune2))
+	case T_rune3:
+		return EncodeFixed(val.(Rune3))
+	case T_rune4:
+		return EncodeFixed(val.(Rune4))
 	case T_TS:
 		return EncodeFixed(val.(TS))
 	case T_Rowid:
@@ -949,4 +965,9 @@ func ReadSizeBytesMp(r io.Reader, bs []byte, mp *mpool.MPool, offHeap bool) (int
 		}
 	}
 	return sz, bs, nil
+}
+
+// runeSlots views the slots of a RuneX value.
+func runeSlots[R RuneT](v *R) []rune {
+	return unsafe.Slice((*rune)(unsafe.Pointer(v)), unsafe.Sizeof(*v)/4)
 }

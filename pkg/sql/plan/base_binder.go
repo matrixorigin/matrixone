@@ -4623,7 +4623,23 @@ func (b *baseBinder) bindFullTextMatchExpr(astExpr *tree.FullTextMatchExpr, dept
 		args[i+2] = c
 	}
 
-	return BindFuncExprImplByPlanExpr(b.GetContext(), "fulltext_match", args)
+	// binding replaces args in place
+	keyParts := append([]*Expr(nil), args[2:]...)
+	expr, err := BindFuncExprImplByPlanExpr(b.GetContext(), "fulltext_match", args)
+	if err != nil {
+		return nil, err
+	}
+	// fulltext_match only names the indexed columns for the index planner,
+	// which matches them as bare columns, and is never evaluated: a RuneX key
+	// part stays the column instead of its CHAR / VARCHAR cast.
+	if fn := expr.GetF(); fn != nil && len(fn.Args) == len(keyParts)+2 {
+		for i, col := range keyParts {
+			if types.T(col.Typ.Id).IsRune() {
+				fn.Args[i+2] = col
+			}
+		}
+	}
+	return expr, nil
 }
 
 func isStoredProcedureFullTextPattern(ctx context.Context, name *tree.UnresolvedName, pattern *plan.Expr) bool {
@@ -8747,6 +8763,15 @@ func bindFuncExprImplByPlanExpr(
 			}
 		}
 	}
+	if args, err = promoteRuneArguments(ctx, name, args); err != nil {
+		return nil, err
+	}
+	if newName, newArgs, folded, ok := rewriteRuneOverlongComparison(name, args); ok {
+		if folded != nil {
+			return folded, nil
+		}
+		return bindFuncExprImplByPlanExpr(ctx, proc, newName, newArgs, descendFunctions, nil, nil, allowInternalFunctionArgs)
+	}
 	if strings.EqualFold(name, "crc32") && len(args) == 1 && args[0] != nil &&
 		types.T(args[0].Typ.Id) == types.T_json {
 		// New JSON bindings hash the visible JSON document. Keep CRC32's
@@ -9794,8 +9819,10 @@ func bindFuncExprImplByPlanExpr(
 	// Optimization: avoid casting columns in comparisons to preserve index usage
 	switch name {
 	case "=", "<", "<=", ">", ">=", "<>", "!=", "<=>":
-		// != and <=> take this rounding only for bf16/float16/float8/float4 operands
-		if (name == "!=" || name == "<=>") && !anyLowPrecisionFloat(argsType) {
+		// != and <=> take this path only for bf16/float16/float8/float4 operands
+		// (rounding the literal) and RuneX operands (packing it)
+		if (name == "!=" || name == "<=>") && !anyLowPrecisionFloat(argsType) &&
+			!argsType[0].Oid.IsRune() && (len(argsType) < 2 || !argsType[1].Oid.IsRune()) {
 			break
 		}
 		if len(args) == 2 && len(argsType) == 2 {
@@ -9809,6 +9836,11 @@ func bindFuncExprImplByPlanExpr(
 				// Check if we can use column type to avoid casting it
 				canUse := func(colType, otherType types.Type, colExpr, otherExpr *plan.Expr) bool {
 					colOid, otherOid := colType.Oid, otherType.Oid
+
+					// a RuneX column compares natively with a text literal it holds
+					if colOid.IsRune() {
+						return otherExpr != nil && checkNoNeedCast(ctx, otherType, colType, otherExpr)
+					}
 
 					// bf16/float16/float8/float4: a numeric literal inside the type's finite
 					// range compares in the column's precision, rounded as a stored value is,
@@ -10465,7 +10497,7 @@ func bindFuncExprImplByPlanExpr(
 					typ.CollationMergeConflict = args[idx].Typ.CollationMergeConflict
 				}
 				if isPadSpaceComparisonFunction(name) &&
-					argsType[idx].Oid == types.T_char && castType.Oid == types.T_varchar {
+					argsType[idx].DeclaredType().Oid == types.T_char && castType.Oid == types.T_varchar {
 					args[idx], err = appendComparisonCastBeforeExpr(ctx, args[idx], typ)
 				} else if (isDecimalComparisonOperator(name) || name == "between") &&
 					argsType[idx].Oid.IsMySQLString() && castType.Oid == types.T_time {
@@ -11993,7 +12025,8 @@ func adjustControlFlowVarcharMetadata(args []*Expr, argTypes []types.Type, value
 		if controlFlowNullExpr(args[idx]) {
 			continue
 		}
-		typ := argTypes[idx]
+		// a RuneX displays as the CHAR / VARCHAR it stands for
+		typ := argTypes[idx].DeclaredType()
 		var (
 			candidate int32
 			known     bool
@@ -12046,7 +12079,7 @@ func adjustControlFlowBinaryMetadata(args []*Expr, argTypes []types.Type, valueI
 		if idx >= len(argTypes) || controlFlowNullExpr(args[idx]) {
 			continue
 		}
-		typ := argTypes[idx]
+		typ := argTypes[idx].DeclaredType()
 		switch typ.Oid {
 		case types.T_binary, types.T_varbinary:
 			hasBinary = true
@@ -13719,7 +13752,7 @@ func hasPadSpaceStringProvenance(expr *Expr) bool {
 		return false
 	}
 	if fn.Func.ObjName == "cast" && len(fn.Args) > 0 {
-		fromType := makeTypeByPlan2Expr(fn.Args[0])
+		fromType := makeTypeByPlan2Expr(fn.Args[0]).DeclaredType()
 		toType := makeTypeByPlan2Expr(expr)
 		if fromType.Oid == types.T_char &&
 			(toType.Oid == types.T_varchar || toType.Oid == types.T_text) {
@@ -13786,7 +13819,7 @@ func appendPadSpaceWindowKeyCastIfNeeded(ctx context.Context, expr *Expr) (*Expr
 	if isCastOverload(expr, 2) {
 		return expr, nil
 	}
-	argType := makeTypeByPlan2Expr(expr)
+	argType := makeTypeByPlan2Expr(expr).DeclaredType()
 	if argType.Oid == types.T_char {
 		targetType := argType
 		targetType.Oid = types.T_varchar

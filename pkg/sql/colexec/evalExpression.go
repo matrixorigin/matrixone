@@ -2894,6 +2894,10 @@ func foldedScalarBytes(expr *plan.Expr) ([]byte, bool) {
 		return nil, false
 	}
 	oid := types.T(expr.Typ.Id)
+	if oid.IsRune() {
+		// a RuneX constant folds to its fixed-width code points
+		return fold.Data, len(fold.Data) == oid.TypeLen()
+	}
 	switch oid {
 	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary,
 		types.T_text, types.T_blob, types.T_datalink:

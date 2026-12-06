@@ -211,9 +211,26 @@ func replayedEnumDomainUnchanged(column *tree.ColumnTableDef, astType *tree.T, r
 	return preserved.columnType.Enumvalues == strings.Join(astType.InternalType.EnumValues, ",")
 }
 
-// getColumnTypeFromAst resolves a DDL declaration before applying its charset's
-// byte budget. Expression and CAST types deliberately keep their wider domain.
+// getColumnTypeFromAst resolves the type that stores a DDL column
+// declaration: the declared type, or the RuneX type columnStorageType picks
+// for it.
 func getColumnTypeFromAst(
+	ctx context.Context,
+	column *tree.ColumnTableDef,
+	tableCharset uint32,
+	replay *persistedDDLReplay,
+) (plan.Type, error) {
+	typ, err := getDeclaredColumnTypeFromAst(ctx, column, tableCharset, replay)
+	if err != nil {
+		return plan.Type{}, err
+	}
+	return columnStorageType(ctx, column, typ, replay), nil
+}
+
+// getDeclaredColumnTypeFromAst resolves a DDL declaration before applying its
+// charset's byte budget. Expression and CAST types deliberately keep their
+// wider domain.
+func getDeclaredColumnTypeFromAst(
 	ctx context.Context,
 	column *tree.ColumnTableDef,
 	tableCharset uint32,
@@ -1132,6 +1149,9 @@ func buildDefaultExprWithColumnsForceDomain(
 	observe func(source, assigned *plan.Expr),
 	signedDecimalLiteralDomain bool,
 ) (*plan.Default, error) {
+	if types.T(typ.Id).IsRune() {
+		return buildRuneDefaultExpr(bindCtx, col, typ, proc, columns, purpose, observe, signedDecimalLiteralDomain)
+	}
 	nullAbility := true
 	var expr tree.Expr = nil
 	for _, attr := range col.Attributes {

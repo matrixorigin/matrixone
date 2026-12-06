@@ -38,6 +38,7 @@ const (
 	flagArrayRelate                              // IsArrayRelate: fixed-element vector types
 	flagBlockScaledArray                         // IsBlockScaledArray: vecf8, vecf4
 	flagOrdered                                  // IsOrdered
+	flagRune                                     // IsRune: rune1..rune4, fixed-width CHAR/VARCHAR(N <= 4)
 )
 
 // size is a size in bytes that a type may not have. The zero value is "no

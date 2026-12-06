@@ -23,7 +23,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	fj "github.com/matrixorigin/matrixone/pkg/sql/plan/function/fault"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
@@ -17458,34 +17457,6 @@ var supportedOthersBuiltIns = []FuncNew{
 						res.AppendMustValue(true)
 					}
 					return nil
-				}
-			},
-		}},
-	},
-
-	// function `_avg_from_sum`: AVG(x) finished from SUM(x) and the count
-	// of non-NULL x. The third argument is a NULL of x's type, which fixes
-	// AVG's result type and the finalization AvgFromSum applies.
-	{
-		functionId: AVG_FROM_SUM,
-		class:      plan.Function_INTERNAL,
-		layout:     STANDARD_FUNCTION,
-		checkFn: func(_ []overload, inputs []types.Type) checkResult {
-			if len(inputs) == 3 && inputs[1].Oid == types.T_int64 &&
-				aggexec.AvgFromSumSupported(inputs[2]) &&
-				inputs[0].Oid == aggexec.SumReturnType(inputs[2:]).Oid {
-				return newCheckResultWithSuccess(0)
-			}
-			return newCheckResultWithFailure(failedFunctionParametersWrong)
-		},
-		Overloads: []overload{{
-			overloadId: 0,
-			retType: func(parameters []types.Type) types.Type {
-				return aggexec.AvgReturnType(parameters[2:])
-			},
-			newOp: func() executeLogicOfOverload {
-				return func(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
-					return aggexec.AvgFromSum(*parameters[2].GetType(), parameters[0], parameters[1], result, length)
 				}
 			},
 		}},
