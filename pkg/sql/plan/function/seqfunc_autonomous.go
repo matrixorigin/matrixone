@@ -786,6 +786,12 @@ func emitFromRow(ctx context.Context, r seqRowData, tblname string) (seqEmission
 		}
 		return emitAdvance(ctx, lsn, minv, maxv, makePosIncr[int16](r.incr), r.cycle, minus, tblname)
 	case SeqDomainInt32:
+		if r.incr > math.MaxInt32 || r.incr < math.MinInt32 {
+			if !r.cycle {
+				return seqEmission{}, moerr.NewInternalErrorf(ctx, "Reached maximum value of sequence %s", tblname)
+			}
+			return emitEdge(int32(r.minv), int32(r.maxv), minus), nil
+		}
 		return emitAdvance(ctx, int32(r.last), int32(r.minv), int32(r.maxv), makePosIncr[int32](r.incr), r.cycle, minus, tblname)
 	case SeqDomainInt64:
 		return emitAdvance(ctx, int64(r.last), int64(r.minv), int64(r.maxv), makePosIncr[int64](r.incr), r.cycle, minus, tblname)

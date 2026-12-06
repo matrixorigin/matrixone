@@ -399,3 +399,35 @@ func TestSequenceIncrementKeepsInt64Width(t *testing.T) {
 	require.Equal(t, int64(65537), incr2)
 	require.Equal(t, int16(10), row[0], "an ACCEPTED alter never mutates its input row; persistence happens via the batch")
 }
+
+func TestMakeAlterSequenceParamConvertsStoredBounds(t *testing.T) {
+	ctx := testutil.NewProc(t).Ctx
+	for _, tc := range []struct {
+		name, sql        string
+		min, max, last   int64
+		wantMin, wantMax int16
+		wantError        string
+	}{
+		{"source defaults", "ALTER SEQUENCE s AS SMALLINT", math.MinInt64, math.MaxInt64, 100, math.MinInt16, math.MaxInt16, ""},
+		{"in-range negative maximum", "ALTER SEQUENCE s AS SMALLINT", -100, -1, -10, -100, -1, ""},
+		{"stored maximum would wrap", "ALTER SEQUENCE s AS SMALLINT", 1, 65545, 1, 0, 0, "MAXVALUE (65545)"},
+		{"stored minimum would wrap", "ALTER SEQUENCE s AS SMALLINT", -65545, 100, 1, 0, 0, "MINVALUE (-65545)"},
+		{"replacement bounds", "ALTER SEQUENCE s AS SMALLINT MINVALUE -10 MAXVALUE 200", -65545, 65545, 1, -10, 200, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt := parseAlterSequence(t, tc.sql)
+			row := sequenceRow[int64](tc.last, tc.min, tc.max, tc.last, 1, false, true)
+			last, _, minV, maxV, start, _, called, err := makeAlterSequenceParam[int16](ctx, stmt, row, "cached")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError+" is out of range for sequence data type SMALLINT")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMin, minV)
+			require.Equal(t, tc.wantMax, maxV)
+			require.Equal(t, int16(tc.last), last)
+			require.Equal(t, last, start)
+			require.True(t, called)
+		})
+	}
+}

@@ -9,6 +9,17 @@ select nextval('too_wide');
 select last_seq_num,min_value,max_value,start_value,is_called from too_wide;
 create sequence fits as bigint increment by 1 start with 100 no cycle;
 select nextval('fits');
+create sequence large_step as bigint start with 100 increment by 65536 no cycle;
+select nextval('large_step');
+alter sequence large_step as smallint;
+select last_seq_num,increment_value,is_called from large_step;
+select nextval('large_step');
+create sequence int_step as bigint start with 100 increment by 4294967296 cycle;
+select nextval('int_step');
+alter sequence int_step as int;
+select nextval('int_step');
+create sequence custom_bound as bigint minvalue 1 maxvalue 65545 start with 1 no cycle;
+select nextval('custom_bound');
 create sequence widens as smallint increment by 1 start with 100 no cycle;
 select nextval('widens');
 
@@ -17,6 +28,7 @@ use issue33482;
 alter sequence too_wide as smallint;
 alter sequence fits as smallint;
 alter sequence widens as bigint;
+alter sequence custom_bound as smallint;
 -- @session
 
 -- @session:id=2
@@ -26,6 +38,8 @@ select nextval('too_wide');
 select last_seq_num,min_value,max_value,start_value,is_called from fits;
 select nextval('fits');
 select nextval('widens');
+select last_seq_num,min_value,max_value,start_value,is_called from custom_bound;
+select nextval('custom_bound');
 -- @session
 
 drop database issue33482;
