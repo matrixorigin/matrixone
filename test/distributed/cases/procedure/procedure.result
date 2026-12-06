@@ -65,6 +65,26 @@ call test_loop();
 ➤ p1[4,32,0]  𝄀
 10
 drop procedure test_loop;
+create procedure test_loop_leave() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave();
+➤ iterations[4,32,0]  𝄀
+1
+drop procedure test_loop_leave;
+create procedure test_loop_leave_if() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop; select i as iterations; end';
+call test_loop_leave_if();
+➤ iterations[4,32,0]  𝄀
+1
+drop procedure test_loop_leave_if;
+create procedure test_loop_leave_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_leave_labeled();
+➤ iterations[4,32,0]  𝄀
+1
+drop procedure test_loop_leave_labeled;
+create procedure test_loop_leave_if_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop outer_label; select i as iterations; end';
+call test_loop_leave_if_labeled();
+➤ iterations[4,32,0]  𝄀
+1
+drop procedure test_loop_leave_if_labeled;
 drop procedure if exists test_var_access;
 create procedure test_var_access() 'begin declare v1 int default 10; begin declare v1 int default 5; select v1; end; select v1; end';
 call test_var_access();

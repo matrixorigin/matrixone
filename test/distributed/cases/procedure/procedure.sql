@@ -74,6 +74,22 @@ call test_loop();
 drop procedure test_loop;
 
 -- @case
+-- @desc:LEAVE with an optional END LOOP label
+-- @label:bvt
+create procedure test_loop_leave() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave();
+drop procedure test_loop_leave;
+create procedure test_loop_leave_if() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop; select i as iterations; end';
+call test_loop_leave_if();
+drop procedure test_loop_leave_if;
+create procedure test_loop_leave_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_leave_labeled();
+drop procedure test_loop_leave_labeled;
+create procedure test_loop_leave_if_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop outer_label; select i as iterations; end';
+call test_loop_leave_if_labeled();
+drop procedure test_loop_leave_if_labeled;
+
+-- @case
 -- @desc:test inner scope variable access
 -- @label:bvt
 drop procedure if exists test_var_access;
