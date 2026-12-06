@@ -110,9 +110,10 @@ func TestCountBatchDenseState(t *testing.T) {
 //   - the number of groups: around the size that counts through local
 //     tables, one chunk, and two chunks;
 //   - the batch size: around four rows, around the smallest batch that counts
-//     four rows at a time, around the 64 rows of a bitmap word, and past the
-//     rows one set of tables can hold, which only a state that counts
-//     through the tables is given;
+//     four rows at a time, around the 64 rows of a bitmap word, and just past
+//     the rows one set of tables can hold, which only a state that counts
+//     through the tables is given (TestCountFillTablesRestartBeforeWrapping
+//     has the batches long enough to wrap a counter);
 //   - the column's NULLs: none, every third row, one row in 97, a constant,
 //     and a constant NULL;
 //   - the order of the groups: mixed, in runs of six rows, which the four
@@ -124,7 +125,7 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 		for _, groupCount := range []int{1, 2, countTableGroups, countTableGroups + 1, 300, AggBatchSize + 9} {
 			for _, rows := range []int{
 				0, 1, 3, 4, 5, countMinRows - 1, countMinRows, countMinRows + 1, 63, 64, 65, 257,
-				5*countTableRows + 3,
+				countTableRows + 3,
 			} {
 				// Only the local tables split a batch at countTableRows
 				// rows: a batch past it runs where they count, a state of
@@ -144,8 +145,25 @@ func TestCountFillMatchesRowCount(t *testing.T) {
 	}
 }
 
+// TestCountFillTablesRestartBeforeWrapping fills batches long enough to wrap
+// a uint16 counter of the local tables if they did not restart every
+// countTableRows rows. Each takes a different way into the tables: COUNT(*)
+// and COUNT(col) without NULLs over two groups in mixed order, whose rows
+// reach them four at a time, and COUNT(col) with a NULL in 97 rows, whose
+// words without NULLs reach them whatever the groups, over one group and over
+// the most groups they take.
+func TestCountFillTablesRestartBeforeWrapping(t *testing.T) {
+	for _, tc := range []struct {
+		mode   string
+		groups int
+	}{{"star", 2}, {"column", 2}, {"sparse", 1}, {"sparse", countTableGroups}} {
+		checkCountFill(t, tc.mode, tc.groups, 5*countTableRows+3, "mixed", false, 5)
+	}
+}
+
 func checkCountFill(t *testing.T, mode string, groupCount, rows int, order string, unmatched bool, offset int) {
-	mp := mpool.MustNewZero()
+	mp, deletePool := newCountTestPool(t)
+	defer deletePool()
 	typ := types.T_int64.ToType()
 	var exec AggFuncExec
 	if mode == "star" {
@@ -153,8 +171,10 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 	} else {
 		exec = newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
 	}
+	defer exec.Free()
 	require.NoError(t, exec.GroupGrow(groupCount))
 	var vec *vector.Vector
+	defer freeCountVector(mp, &vec)
 	switch mode {
 	case "null":
 		vec = vector.NewConstNull(typ, rows+offset, mp)
@@ -200,19 +220,44 @@ func checkCountFill(t *testing.T, mode string, groupCount, rows int, order strin
 		}
 	}
 	results, err := exec.Flush()
+	defer freeCountResults(results)
 	require.NoError(t, err)
 	got := make([]int64, 0, groupCount)
 	for _, result := range results {
 		got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
 		require.False(t, result.HasNull())
-		result.Free(result.MPool())
 	}
 	require.Equal(t, want, got, "%s, %d groups, %d rows, %s, unmatched %v, offset %d",
 		mode, groupCount, rows, order, unmatched, offset)
-	vec.Free(mp)
-	exec.Free()
-	require.Zero(t, mp.CurrNB())
-	mpool.DeleteMPool(mp)
+}
+
+// newCountTestPool returns a pool and the function that deletes it, for the
+// caller to defer at once: a failing require leaves through the deferred
+// calls too. The frees of what the caller allocates from the pool are
+// deferred after it, so they run first; unless the test failed, the pool
+// must then be empty.
+func newCountTestPool(t *testing.T) (*mpool.MPool, func()) {
+	mp := mpool.MustNewZero()
+	return mp, func() {
+		if n := mp.CurrNB(); n != 0 && !t.Failed() {
+			t.Errorf("%d bytes left in the pool", n)
+		}
+		mpool.DeleteMPool(mp)
+	}
+}
+
+// freeCountVector frees *vec when it was made: it is deferred before the
+// vector is, so that a failing require while it is built frees it too.
+func freeCountVector(mp *mpool.MPool, vec **vector.Vector) {
+	if *vec != nil {
+		(*vec).Free(mp)
+	}
+}
+
+func freeCountResults(results []*vector.Vector) {
+	for _, result := range results {
+		result.Free(result.MPool())
+	}
 }
 
 // TestCountBulkFillShortenedVector checks that BulkFill of COUNT(col) counts
@@ -225,49 +270,54 @@ func TestCountBulkFillShortenedVector(t *testing.T) {
 	for _, every := range []int{0, 1, 2, 3, 97} {
 		// The lengths cross the 64 rows of a bitmap word.
 		for _, length := range []int{rows, rows - 1, 129, 128, 65, 64, 63, 2, 1, 0} {
-			mp := mpool.MustNewZero()
-			typ := types.T_int64.ToType()
-			vec := vector.NewVec(typ, mp)
-			require.NoError(t, vector.AppendFixedList(vec, make([]int64, rows), nil, mp))
-			// Row 0 is never NULL, so a shortened vector keeps a row to count.
-			for row := 1; every > 0 && row < rows; row += every {
-				vec.GetNulls().Add(uint64(row))
-			}
-			vec.SetLength(length)
-			var want int64
-			for row := range length {
-				if !vec.IsNull(uint64(row)) {
-					want++
-				}
-			}
-			groups := make([]uint64, length)
-			for i := range groups {
-				groups[i] = 1
-			}
-			got := make([]int64, 0, 2)
-			for _, bulk := range []bool{true, false} {
-				exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
-				require.NoError(t, exec.GroupGrow(1))
-				if bulk {
-					require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-				} else {
-					require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
-				}
-				results, err := exec.Flush()
-				require.NoError(t, err)
-				for _, result := range results {
-					got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
-					result.Free(result.MPool())
-				}
-				exec.Free()
-			}
-			require.Equal(t, []int64{want, want}, got,
-				"BulkFill and BatchFill, a NULL every %d rows, %d of %d rows", every, length, rows)
-			vec.Free(mp)
-			require.Zero(t, mp.CurrNB())
-			mpool.DeleteMPool(mp)
+			checkCountShortenedVector(t, rows, every, length)
 		}
 	}
+}
+
+func checkCountShortenedVector(t *testing.T, rows, every, length int) {
+	mp, deletePool := newCountTestPool(t)
+	defer deletePool()
+	typ := types.T_int64.ToType()
+	vec := vector.NewVec(typ, mp)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendFixedList(vec, make([]int64, rows), nil, mp))
+	// Row 0 is never NULL, so a shortened vector keeps a row to count.
+	for row := 1; every > 0 && row < rows; row += every {
+		vec.GetNulls().Add(uint64(row))
+	}
+	vec.SetLength(length)
+	var want int64
+	for row := range length {
+		if !vec.IsNull(uint64(row)) {
+			want++
+		}
+	}
+	groups := make([]uint64, length)
+	for i := range groups {
+		groups[i] = 1
+	}
+	got := []int64{countColumnOneGroup(t, mp, vec, groups, true), countColumnOneGroup(t, mp, vec, groups, false)}
+	require.Equal(t, []int64{want, want}, got,
+		"BulkFill and BatchFill, a NULL every %d rows, %d of %d rows", every, length, rows)
+}
+
+// countColumnOneGroup returns COUNT(col) of vec into one group, filled in
+// bulk or by batch with groups.
+func countColumnOneGroup(t *testing.T, mp *mpool.MPool, vec *vector.Vector, groups []uint64, bulk bool) int64 {
+	exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{*vec.GetType()})
+	defer exec.Free()
+	require.NoError(t, exec.GroupGrow(1))
+	if bulk {
+		require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
+	} else {
+		require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
+	}
+	results, err := exec.Flush()
+	defer freeCountResults(results)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	return vector.MustFixedColNoTypeCheck[int64](results[0])[0]
 }
 
 // TestCountConstantVectorWithStaleNulls checks that COUNT(col) reads a
@@ -278,55 +328,42 @@ func TestCountBulkFillShortenedVector(t *testing.T) {
 // controls. The row counts cross the smallest batch that counts four rows at
 // a time and the 64 rows of a bitmap word.
 func TestCountConstantVectorWithStaleNulls(t *testing.T) {
-	typ := types.T_int64.ToType()
 	for _, kind := range []string{"stale", "clean", "null"} {
 		for _, rows := range []int{1, 3, countMinRows, 65, 200} {
-			mp := mpool.MustNewZero()
-			var vec *vector.Vector
-			want := int64(rows)
-			switch kind {
-			case "stale":
-				vec = vector.NewVec(typ, mp)
-				require.NoError(t, vector.AppendFixedList(vec, make([]int64, 200), nil, mp))
-				vec.GetNulls().AddRange(1, 200)
-				vec.SetLength(1)
-				vec.ToConst()
-				vec.SetLength(rows)
-				require.False(t, vec.IsConstNull())
-				require.True(t, vec.HasNull())
-			case "clean":
-				var err error
-				vec, err = vector.NewConstFixed(typ, int64(7), rows, mp)
-				require.NoError(t, err)
-			default:
-				vec = vector.NewConstNull(typ, rows, mp)
-				want = 0
-			}
-			groups := make([]uint64, rows)
-			for i := range groups {
-				groups[i] = 1
-			}
-			got := make([]int64, 0, 2)
-			for _, bulk := range []bool{true, false} {
-				exec := newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
-				require.NoError(t, exec.GroupGrow(1))
-				if bulk {
-					require.NoError(t, exec.BulkFill(0, []*vector.Vector{vec}))
-				} else {
-					require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{vec}))
-				}
-				results, err := exec.Flush()
-				require.NoError(t, err)
-				for _, result := range results {
-					got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
-					result.Free(result.MPool())
-				}
-				exec.Free()
-			}
-			require.Equal(t, []int64{want, want}, got, "BulkFill and BatchFill, %s constant, %d rows", kind, rows)
-			vec.Free(mp)
-			require.Zero(t, mp.CurrNB())
-			mpool.DeleteMPool(mp)
+			checkCountConstant(t, kind, rows)
 		}
 	}
+}
+
+func checkCountConstant(t *testing.T, kind string, rows int) {
+	typ := types.T_int64.ToType()
+	mp, deletePool := newCountTestPool(t)
+	defer deletePool()
+	var vec *vector.Vector
+	defer freeCountVector(mp, &vec)
+	want := int64(rows)
+	switch kind {
+	case "stale":
+		vec = vector.NewVec(typ, mp)
+		require.NoError(t, vector.AppendFixedList(vec, make([]int64, 200), nil, mp))
+		vec.GetNulls().AddRange(1, 200)
+		vec.SetLength(1)
+		vec.ToConst()
+		vec.SetLength(rows)
+		require.False(t, vec.IsConstNull())
+		require.True(t, vec.HasNull())
+	case "clean":
+		var err error
+		vec, err = vector.NewConstFixed(typ, int64(7), rows, mp)
+		require.NoError(t, err)
+	default:
+		vec = vector.NewConstNull(typ, rows, mp)
+		want = 0
+	}
+	groups := make([]uint64, rows)
+	for i := range groups {
+		groups[i] = 1
+	}
+	got := []int64{countColumnOneGroup(t, mp, vec, groups, true), countColumnOneGroup(t, mp, vec, groups, false)}
+	require.Equal(t, []int64{want, want}, got, "BulkFill and BatchFill, %s constant, %d rows", kind, rows)
 }
