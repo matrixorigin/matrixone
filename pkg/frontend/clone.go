@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	plan2 "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	pbtxn "github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/lockop"
 	"github.com/matrixorigin/matrixone/pkg/sql/compile"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
@@ -677,41 +678,15 @@ func getBackExecutor(
 	ses *Session,
 	opts ...*BackgroundExecOption,
 ) (BackgroundExec, func(error) error, error) {
-	return getBackExecutorInternal(ctx, ses, false, opts...)
-}
-
-// getBackExecutorWithTxnHandler is used by database clone, which can run
-// immediately after BEGIN before the process transaction operator is refreshed.
-func getBackExecutorWithTxnHandler(
-	ctx context.Context,
-	ses *Session,
-	opts ...*BackgroundExecOption,
-) (BackgroundExec, func(error) error, error) {
-	return getBackExecutorInternal(ctx, ses, true, opts...)
-}
-
-func getBackExecutorInternal(
-	ctx context.Context,
-	ses *Session,
-	useTxnHandler bool,
-	opts ...*BackgroundExecOption,
-) (BackgroundExec, func(error) error, error) {
-
 	var (
 		err      error
 		bh       BackgroundExec
 		deferred func(error) error
 	)
 
-	var explicitTxn bool
-	if useTxnHandler {
-		// TxnHandler is authoritative for an explicit transaction. The process
-		// operator is not refreshed by the BEGIN statement itself.
-		explicitTxn = ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN)
-	} else {
-		explicitTxn = ses.proc.GetTxnOperator().TxnOptions().ByBegin
-	}
-	if explicitTxn {
+	// The session owns transaction mode. The process operator can be stale
+	// immediately after BEGIN, and ByBegin does not cover autocommit=0.
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
 		bh = ses.GetShareTxnBackgroundExec(ctx, false)
 		bh.ClearExecResultSet()
 		return bh, func(err error) error {
@@ -785,7 +760,7 @@ func cloneTableRestoreSQL(stmt *tree.CloneTable, snapshotTS int64) string {
 // so it can read its own uncommitted source data and metadata. The caller still
 // keeps the generated timestamp for data-branch bookkeeping.
 func generatedCloneRestoreSnapshotTS(ses *Session, snapshotTS int64) int64 {
-	if ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN) {
+	if ses.GetTxnHandler().InMultiStmtTransactionMode() {
 		return 0
 	}
 	return snapshotTS
@@ -933,10 +908,10 @@ func handleCloneTable(
 
 	if bh == nil {
 		if op := ses.proc.GetTxnOperator(); op != nil && op.Txn().IsRCIsolation() {
-			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses, false)
+			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses)
 		} else {
 			bh, deferred, err = getCloneMutationExecutor(
-				reqCtx, ses, false, &BackgroundExecOption{forcePessimisticRC: true},
+				reqCtx, ses, &BackgroundExecOption{forcePessimisticRC: true},
 			)
 		}
 		if err != nil {
@@ -1228,9 +1203,9 @@ func handleCloneDatabaseWithSource(
 
 	if bh == nil {
 		if op := ses.GetTxnHandler().GetTxn(); op != nil && op.Txn().IsRCIsolation() {
-			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses, true)
+			bh, admission, deferred, err = getDataBranchComponentExecutor(reqCtx, ses)
 		} else {
-			bh, deferred, err = getCloneMutationExecutor(reqCtx, ses, true,
+			bh, deferred, err = getCloneMutationExecutor(reqCtx, ses,
 				&BackgroundExecOption{forcePessimisticRC: true, cloneSnapshotUsesBackgroundTxn: stmt.IfNotExists})
 		}
 		if err != nil {
@@ -1993,7 +1968,10 @@ func tryToIncreaseTxnPhysicalTS(
 
 	curTxnPhysicalTS := txnOp.SnapshotTS().PhysicalTime
 
-	if ctx.Value(defines.TenantIDKey{}) == nil {
+	// A clone reads the caller's SI view, including its own pending writes.
+	// Advancing it would admit later commits that the source SELECT cannot see.
+	// RC still needs the existing physical boundary and tombstone transfer.
+	if ctx.Value(defines.TenantIDKey{}) == nil || txnOp.Txn().Isolation == pbtxn.TxnIsolation_SI {
 		return curTxnPhysicalTS, nil
 	}
 

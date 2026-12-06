@@ -59,7 +59,7 @@ func TestDataBranchDeletePrivateOwnerForcesPessimisticRC(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(4)
+	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
 	beginErr := errors.New("begin failed")
@@ -99,8 +99,9 @@ func TestExplicitCloneInstallsLifecycleValidationOnlyAfterSuccess(t *testing.T) 
 	handler := ses.GetTxnHandler()
 	handler.txnOp = txnOp
 	handler.txnCtx = context.Background()
+	handler.SetOptionBits(OPTION_BEGIN)
 
-	bh, cleanup, err := getCloneMutationExecutor(context.Background(), ses, false)
+	bh, cleanup, err := getCloneMutationExecutor(context.Background(), ses)
 	require.NoError(t, err)
 	require.NotNil(t, bh)
 	require.NoError(t, cleanup(nil))
@@ -110,7 +111,7 @@ func TestExplicitCloneInstallsLifecycleValidationOnlyAfterSuccess(t *testing.T) 
 	handler.lineageOwnerLifecycleValidation = false
 	handler.mu.Unlock()
 
-	bh, cleanup, err = getCloneMutationExecutor(context.Background(), ses, false)
+	bh, cleanup, err = getCloneMutationExecutor(context.Background(), ses)
 	require.NoError(t, err)
 	require.NotNil(t, bh)
 	cloneErr := errors.New("clone failed")
