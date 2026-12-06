@@ -120,7 +120,7 @@ func TestBuildInsertSQLOmitsGeneratedColumnsMiddleAlignment(t *testing.T) {
 		[]int32{1000, 2000},
 		[]int32{10, 20})
 
-	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 
@@ -194,7 +194,7 @@ func TestBuildAtomicInsertSQLOmitsGeneratedColumnsMiddleAlignment(t *testing.T) 
 		[]int32{3000, 4000},
 		[]int32{30, 40})
 
-	sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS)
+	sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 
@@ -248,7 +248,7 @@ func TestBuildInsertSQLGeneratedFreeTableUnchanged(t *testing.T) {
 	require.NoError(t, err)
 
 	bat := directInsertBatch(t, mp, []int32{1, 2}, []string{"alice", "bob"})
-	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+	sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 
@@ -329,7 +329,7 @@ func TestBuildInsertSQLSkipsDecodingDroppedGeneratedSlots(t *testing.T) {
 		builder, err := NewCDCStatementBuilder("gen_db", "geo_gen_t", generatedGeometryTableDef(), 1024*1024, false, omitGeneratedContractFor(generatedGeometryTableDef()))
 		require.NoError(t, err)
 		bat, _ := geometryGeneratedSourceBatch(t, mp, []int32{5, 6}, []int32{50, 60})
-		sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS)
+		sqls, err := builder.BuildInsertSQL(context.Background(), bat, builderFromTS, builderToTS, nil)
 		require.NoError(t, err)
 		require.Len(t, sqls, 1)
 		require.Equal(t, want("(5,50),(6,60)"), unpaddedSQL(sqls[0]))
@@ -356,7 +356,7 @@ func TestBuildInsertSQLSkipsDecodingDroppedGeneratedSlots(t *testing.T) {
 		release()
 		packerOpen = false
 		packer.Close()
-		sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS)
+		sqls, err := builder.buildAtomicInsertSQL(context.Background(), atomic, builderFromTS, builderToTS, nil)
 		require.NoError(t, err)
 		require.Len(t, sqls, 1)
 		require.Equal(t, want("(7,70),(8,80)"), unpaddedSQL(sqls[0]))

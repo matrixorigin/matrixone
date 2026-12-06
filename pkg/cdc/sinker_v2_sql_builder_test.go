@@ -114,7 +114,7 @@ func TestCDCStatementBuilderEnumOrdinals(t *testing.T) {
 		},
 		Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0},
 	}
-	builder, err := NewCDCStatementBuilder("dst", "__mo_cdc_enum_zero", def, 4096, false)
+	builder, err := NewCDCStatementBuilder("dst", "__mo_cdc_enum_zero", def, 4096, false, omitGeneratedContractFor(def))
 	require.NoError(t, err)
 	bat := batch.NewWithSize(3)
 	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)

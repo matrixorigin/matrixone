@@ -1149,3 +1149,64 @@ func TestCDCGeneratedTimeBoundLiteralDigest(t *testing.T) {
 		require.False(t, CDCGeneratedExprSafe(&plan.GeneratedCol{Expr: e, IsStored: true}, genSigOrdinaryAll(), types.T_time))
 	}
 }
+
+func TestCDCGeneratedEnumZeroAdmission(t *testing.T) {
+	const exhausted = "0,00,000,0000,00000,+0,-0,+00,-00,+000,-000,+0000,-0000"
+	for _, tc := range []struct {
+		name, members, sink string
+		want                bool
+	}{
+		{"plain", "red,blue", CDCSinkType_MO, true},
+		{"zero_label", "red,0", CDCSinkType_MO, true},
+		{"multiple_numeric_labels", "0,00,000,red", CDCSinkType_MO, true},
+		{"all_numeric_spellings_are_labels", exhausted, CDCSinkType_MO, true},
+		{"other_backend", "red,blue", CDCSinkType_MySQL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := genSigGeneratedStored("g", genSigStrLit("red", int32(types.T_varchar)), int32(types.T_enum))
+			payload, encoding, err := types.EncodeEnumMembers(strings.Split(tc.members, ","))
+			require.NoError(t, err)
+			source.Typ.Enumvalues = payload
+			source.Typ.Charset = encoding
+			source.Typ.EnumCollation = types.EnumCollationUTF8Bin
+			id := genSigOrdinary("id", int32(types.T_int32))
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			if tc.sink == CDCSinkType_MO {
+				rows := sqlmock.NewRows([]string{"ordinal", "name", "class", "not_null", "digest"}).
+					AddRow(0, "id", "O", 1, 0).AddRow(1, "g", "O", 0, 0)
+				mock.ExpectQuery("CALL mo_cdc_target_generation_signature").WillReturnRows(rows)
+			} else {
+				rows := sqlmock.NewRows([]string{"column_name", "extra"}).AddRow("id", "").AddRow("g", "")
+				mock.ExpectQuery("SELECT column_name, extra FROM information_schema.columns").WillReturnRows(rows)
+			}
+			contract, err := classifyCDCTargetGeneration(t.Context(), db, &DbTableInfo{SinkDbName: "s", SinkTblName: "t"}, tc.sink, genSigVisible(id, source))
+			require.NoError(t, mock.ExpectationsWereMet())
+			if !tc.want {
+				require.ErrorContains(t, err, "preservation of generated ENUM ordinal zero")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []bool{true, true}, contract.Copy)
+			def := &plan.TableDef{Name: "t", Cols: []*plan.ColDef{id, source}, Pkey: &plan.PrimaryKeyDef{Names: []string{"id"}}, Name2ColIndex: map[string]int32{"id": 0, "g": 1}}
+			builder, err := NewCDCStatementBuilder("s", "t", def, 1024, true, contract)
+			require.NoError(t, err)
+			for _, x := range []struct {
+				value any
+				want  string
+			}{
+				{types.Enum(0), "(1,0)"},
+				{nil, "(1,NULL)"},
+				{types.Enum(1), "(1,1)"},
+			} {
+				sql, err := builder.formatInsertRow(t.Context(), []any{int32(1), x.value}, false)
+				require.NoError(t, err)
+				require.Equal(t, x.want, string(sql))
+			}
+			sql, err := builder.formatInsertRow(t.Context(), []any{int32(1), types.Enum(0)}, true)
+			require.NoError(t, err)
+			require.Equal(t, "1,v", string(sql))
+		})
+	}
+}

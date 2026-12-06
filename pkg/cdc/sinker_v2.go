@@ -706,6 +706,24 @@ func classifyCDCTargetGeneration(
 					"CDC target %s.%s column %s is writable, but its generated payload type cannot be decoded for replication; pre-create an ordinary column of a supported type",
 					info.SinkDbName, info.SinkTblName, col.GetOriginCaseName())
 			}
+			// A generated ENUM can store the non-NULL error ordinal even
+			// under a strict source session. Do not admit this copy unless
+			// the target is a verified MatrixOne domain. The upstream
+			// typed donor handles strict-mode ordinal zero without
+			// changing the target session or guessing a label.
+			if types.T(col.Typ.Id) == types.T_enum {
+				if sinkType != CDCSinkType_MO {
+					return nil, moerr.NewNotSupportedf(ctx,
+						"CDC target %s.%s column %s is writable, but preservation of generated ENUM ordinal zero is not supported for this mapping",
+						info.SinkDbName, info.SinkTblName, col.GetOriginCaseName())
+				}
+				if err := col.Typ.ValidateCollation(); err != nil {
+					return nil, err
+				}
+				if _, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.GetEnumEncoding()); err != nil {
+					return nil, err
+				}
+			}
 			contract.Copy[i] = true
 			continue
 		}

@@ -1739,6 +1739,12 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				"(1,bit_cast(unhex('00000080') AS FLOAT)),(2,0),(3,1.25)", "HEX(SERIAL(g))", true},
 			{"enumcopy", "a ENUM('red','blue'), g ENUM('red','blue') GENERATED ALWAYS AS (a) STORED", "a ENUM('red','blue'),g ENUM('red','blue')",
 				"(1,'red'),(2,'blue')", "CAST(g AS CHAR)", true},
+			{"enumzero", "a VARCHAR(16),g ENUM('red','0') GENERATED ALWAYS AS (a) STORED",
+				"a VARCHAR(16),g ENUM('red','0')", "(1,'00'),(2,NULL),(3,'red'),(4,'0')", "COALESCE(CAST(CAST(g AS UNSIGNED) AS CHAR),'NULL')", true},
+			{"enumzeroplain", "a VARCHAR(16),g ENUM('red','blue') GENERATED ALWAYS AS (a) STORED",
+				"a VARCHAR(16),g ENUM('red','blue')", "(1,'0'),(2,NULL),(3,'blue')", "COALESCE(CAST(CAST(g AS UNSIGNED) AS CHAR),'NULL')", true},
+			{"enumzerokey", "a VARCHAR(16),g ENUM('red','0') GENERATED ALWAYS AS (a) STORED,PRIMARY KEY(g)",
+				"a VARCHAR(16),g ENUM('red','0') PRIMARY KEY", "('00'),('red'),('0')", "CAST(CAST(g AS UNSIGNED) AS CHAR)", true},
 			{"fixedtime", "a INT,g TIME GENERATED ALWAYS AS (CAST('12:34:56' AS TIME)) STORED",
 				"a INT,g TIME GENERATED ALWAYS AS (CAST('12:34:56' AS TIME)) STORED", "(1,1),(2,2)", "CAST(g AS CHAR)", false},
 		} {
@@ -1746,8 +1752,18 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				src := "cdc_domain_src." + tc.name
 				sink := "cdc_domain_sink." + tc.name
 				task := "cdc_domain_" + tc.name
-				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+src+" (id INT PRIMARY KEY,"+tc.src+")"))
-				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+sink+" (id INT PRIMARY KEY,"+tc.sink+")"))
+				columnPrefix, insertCols, order := "id INT PRIMARY KEY,", "(id,a)", "id"
+				if tc.name == "enumzerokey" {
+					columnPrefix, insertCols, order = "", "(a)", "CAST(g AS UNSIGNED)"
+				}
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+src+" ("+columnPrefix+tc.src+")"))
+				require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+sink+" ("+columnPrefix+tc.sink+")"))
+				if tc.name == "enumzero" || tc.name == "enumzeroplain" {
+					var sqlMode string
+					require.NoError(t, db.QueryRowContext(ctx, "SELECT @@GLOBAL.sql_mode").Scan(&sqlMode))
+					require.True(t, strings.Contains(sqlMode, "STRICT_TRANS_TABLES") || strings.Contains(sqlMode, "STRICT_ALL_TABLES"), "the sink must inherit strict mode: %s", sqlMode)
+					require.Error(t, execSQL(ctx, db, "INSERT INTO "+sink+" (id,a,g) VALUES (99,'0',0)"), "a bare integer zero must not pass strict ENUM assignment")
+				}
 				require.NoError(t, execSQL(ctx, db, fmt.Sprintf("CREATE CDC %s '%s' 'matrixone' '%s' '%s:%s' {'Level'='table','NoFull'='true'}", task, uri, uri, src, sink)))
 				defer cleanup(t, "DROP CDC TASK "+task)()
 				watermark := func() string {
@@ -1756,20 +1772,24 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 					return v
 				}
 				require.Eventually(t, func() bool { return watermark() != "" }, 45*time.Second, 300*time.Millisecond)
-				var txnOp client.TxnOperator
-				require.NoError(t, exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
-					txnOp = txn.Txn()
-					result, err := txn.Exec("INSERT INTO "+src+" (id,a) VALUES "+tc.values, executor.StatementOption{})
-					if err == nil {
-						result.Close()
-					}
-					return err
-				}, executor.Options{}.WithAccountID(uint32(0))))
-				commit := txnOp.Txn().CommitTS
-				require.False(t, commit.IsEmpty())
-				fence := types.BuildTS(commit.PhysicalTime, uint32(commit.LogicalTime))
+				writeFence := func(statement string) types.TS {
+					var txnOp client.TxnOperator
+					require.NoError(t, exec.ExecTxn(ctx, func(txn executor.TxnExecutor) error {
+						txnOp = txn.Txn()
+						result, err := txn.Exec(statement, executor.StatementOption{})
+						if err == nil {
+							result.Close()
+						}
+						return err
+					}, executor.Options{}.WithAccountID(uint32(0))))
+					require.NotNil(t, txnOp)
+					commit := txnOp.Txn().CommitTS
+					require.False(t, commit.IsEmpty())
+					return types.BuildTS(commit.PhysicalTime, uint32(commit.LogicalTime))
+				}
+				fence := writeFence("INSERT INTO " + src + " " + insertCols + " VALUES " + tc.values)
 				read := func(table string) ([]string, error) {
-					rows, err := db.QueryContext(ctx, "SELECT "+tc.readExpr+" FROM "+table+" ORDER BY id")
+					rows, err := db.QueryContext(ctx, "SELECT "+tc.readExpr+" FROM "+table+" ORDER BY "+order)
 					if err != nil {
 						return nil, err
 					}
@@ -1793,23 +1813,42 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 				if tc.name == "enumcopy" {
 					require.Equal(t, []string{"red", "blue"}, want)
 				}
+				if tc.name == "enumzero" {
+					require.Equal(t, []string{"0", "NULL", "1", "2"}, want)
+				}
+				if tc.name == "enumzeroplain" {
+					require.Equal(t, []string{"0", "NULL", "2"}, want)
+				}
+				if tc.name == "enumzerokey" {
+					require.Equal(t, []string{"0", "1", "2"}, want)
+				}
 				if tc.name == "fixedtime" {
 					require.Equal(t, []string{"12:34:56", "12:34:56"}, want)
 				}
 				require.Eventually(t, func() bool { got, err := read(sink); return err == nil && reflect.DeepEqual(want, got) }, 90*time.Second, 300*time.Millisecond, "target must preserve the source stored values %v", want)
-				require.Eventually(t, func() bool {
-					p, l, ok := strings.Cut(watermark(), "-")
-					if !ok {
-						return false
-					}
-					physical, e1 := strconv.ParseInt(p, 10, 64)
-					logical, e2 := strconv.ParseUint(l, 10, 32)
-					if e1 != nil || e2 != nil {
-						return false
-					}
-					ts := types.BuildTS(physical, uint32(logical))
-					return !ts.IsEmpty() && !ts.LT(&fence)
-				}, 90*time.Second, 300*time.Millisecond, "durable watermark must cover %s", fence.ToString())
+				awaitFence := func(fence types.TS) {
+					require.Eventually(t, func() bool {
+						p, l, ok := strings.Cut(watermark(), "-")
+						if !ok {
+							return false
+						}
+						physical, e1 := strconv.ParseInt(p, 10, 64)
+						logical, e2 := strconv.ParseUint(l, 10, 32)
+						if e1 != nil || e2 != nil {
+							return false
+						}
+						ts := types.BuildTS(physical, uint32(logical))
+						return !ts.IsEmpty() && !ts.LT(&fence)
+					}, 90*time.Second, 300*time.Millisecond, "durable watermark must cover %s", fence.ToString())
+				}
+				awaitFence(fence)
+				if tc.name == "enumzerokey" {
+					// The numeric zero predicate must delete just the error
+					// ordinal on the sink, never the declared label '0'.
+					deleteFence := writeFence("DELETE FROM " + src + " WHERE CAST(g AS UNSIGNED)=0")
+					require.Eventually(t, func() bool { got, err := read(sink); return err == nil && reflect.DeepEqual([]string{"1", "2"}, got) }, 90*time.Second, 300*time.Millisecond)
+					awaitFence(deleteFence)
+				}
 			})
 		}
 	})

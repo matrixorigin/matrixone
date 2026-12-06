@@ -78,7 +78,7 @@ func NewCDCStatementBuilder(
 	dbName, tableName string,
 	tableDef *plan.TableDef,
 	maxSQLSize uint64,
-	_ bool,
+	isMO bool,
 	contract *CDCTargetGenerationContract,
 ) (*CDCStatementBuilder, error) {
 	if tableDef == nil {
