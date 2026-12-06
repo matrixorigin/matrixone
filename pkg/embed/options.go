@@ -27,6 +27,8 @@ const (
 	testHAKeeperStoreTimeout       = 60 * time.Second
 )
 
+// WithConfigs uses caller-provided service configurations. Their data-dir values
+// must also be distinct when multiple test clusters run concurrently.
 func WithConfigs(
 	configs []string,
 ) Option {
@@ -60,6 +62,10 @@ func WithDataPath(path string) Option {
 	}
 }
 
+// WithTesting enables test-specific timing and temporary storage. A configured
+// DISK-TMP data-dir is a parent for per-operator directories. Concurrent test
+// clusters must use distinct cluster data directories and distinct effective
+// TMP parents; custom configs may otherwise share the default ./mo-data.
 func WithTesting() Option {
 	return func(c *cluster) {
 		c.options.testing = true

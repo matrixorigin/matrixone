@@ -363,7 +363,9 @@ func (c *testCluster) acquireAdmissionLocked() error {
 	if c.mu.admission != nil {
 		return moerr.NewInvalidStateNoCtx("test cluster cleanup is incomplete")
 	}
-	admission, err := clusteradmission.Acquire(context.Background())
+	// These fixtures probe and release ports, so they cannot safely overlap
+	// with embedded fixtures that lease port ranges.
+	admission, err := clusteradmission.AcquireExclusive(context.Background())
 	if err != nil {
 		return err
 	}

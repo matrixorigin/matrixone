@@ -291,6 +291,8 @@ func (c *ServiceConfig) createFileService(
 	ctx context.Context,
 	serviceType metadata.ServiceType,
 	nodeUUID string,
+	testing bool,
+	index int,
 ) (*fileservice.FileServices, error) {
 
 	// set distributed cache callbacks
@@ -314,13 +316,18 @@ func (c *ServiceConfig) createFileService(
 	}()
 	for _, config := range c.FileServices {
 		counterSet := new(perfcounter.CounterSet)
-		service, err := fileservice.NewFileService(
-			ctx,
-			config,
-			[]*perfcounter.CounterSet{
-				counterSet,
-			},
-		)
+		var service fileservice.FileService
+		var err error
+		if testing && strings.EqualFold(config.Backend, "DISK-TMP") {
+			parent := config.DataDir
+			if parent == "" {
+				parent = c.defaultFileServiceDataDir(config.Name)
+			}
+			root := filepath.Join(parent, fmt.Sprintf("operator-%d", index))
+			service, err = fileservice.NewTestTmpFileService(config.Name, root, fileservice.TmpFileGCInterval)
+		} else {
+			service, err = fileservice.NewFileService(ctx, config, []*perfcounter.CounterSet{counterSet})
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -17,15 +17,18 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/lni/goutils/leaktest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/stopper"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	logpb "github.com/matrixorigin/matrixone/pkg/pb/logservice"
+	"github.com/matrixorigin/matrixone/pkg/testutil/clusteradmission"
 )
 
 const (
@@ -41,6 +44,10 @@ func TestClusterAdmissionCoversServiceClusterLifecycle(t *testing.T) {
 
 	require.NoError(t, c.acquireAdmissionLocked())
 	require.NotNil(t, c.mu.admission)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := clusteradmission.Acquire(ctx)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidState), "unexpected admission error: %v", err)
 	c.mu.running = true
 	require.NoError(t, c.Close())
 	require.Nil(t, c.mu.admission)
