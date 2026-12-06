@@ -1172,6 +1172,9 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	// Cast Parameter1 as Type Parameter2
 	fromType := parameters[0].GetType()
 	toType := parameters[1].GetType()
+	if fromType.Oid.IsRune() || toType.Oid.IsRune() {
+		return castRune(parameters, result, proc, length, mode, allowTrailingSpaceTrim)
+	}
 	if mode == castModeExplicit && toType.Oid == types.T_date {
 		switch fromType.Oid {
 		case types.T_date:

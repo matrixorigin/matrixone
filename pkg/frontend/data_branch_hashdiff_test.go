@@ -4929,3 +4929,16 @@ func TestHashDiffOnlineApplyOrdersLCAChunks(t *testing.T) {
 		})
 	}
 }
+
+// TestNormalizeCompareValueRune: a RuneX value compares as the UTF-8 text the
+// vector side reads, whether it arrives decoded or as text.
+func TestNormalizeCompareValueRune(t *testing.T) {
+	typ, _ := types.NewRuneType(2, false, types.CharsetUTF8)
+	r, err := types.ParseRune[types.Rune2]([]byte("中a"), false)
+	require.NoError(t, err)
+	for _, val := range []any{r, []byte("中a"), "中a"} {
+		got, err := normalizeCompareValue(typ, val)
+		require.NoError(t, err)
+		require.Equal(t, []byte("中a"), got)
+	}
+}

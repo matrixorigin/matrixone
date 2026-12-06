@@ -1594,7 +1594,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &effectiveTableDef)
+	algorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef)
 	if err != nil {
 		return nil, err
 	}
@@ -2188,6 +2188,7 @@ func buildNotNullColumnVal(col *ColDef) string {
 		defaultValue = "0"
 	} else if col.Typ.Id == int32(types.T_varchar) ||
 		col.Typ.Id == int32(types.T_char) ||
+		types.T(col.Typ.Id).IsRune() ||
 		col.Typ.Id == int32(types.T_text) ||
 		col.Typ.Id == int32(types.T_datalink) ||
 		col.Typ.Id == int32(types.T_binary) ||

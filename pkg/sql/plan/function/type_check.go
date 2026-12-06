@@ -3500,6 +3500,19 @@ func initFixed3() {
 			addFixedImplicitTypeCastRule(r.from, to.toType, to.preferLevel)
 		}
 	}
+	// A RuneX (docs/design/20261204-rune-types.md) has no function overloads
+	// of its own beyond comparison: it is promoted to VARCHAR first, else to
+	// where CHAR goes. CHAR drops its trailing spaces when stored, so the
+	// VARCHAR has the same text.
+	for _, from := range []types.T{types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4} {
+		for to, rule := range fixedCanImplicitCastRule[types.T_char].toList {
+			if rule.canCast {
+				addFixedImplicitTypeCastRule(from, types.T(to), max(rule.preferLevel, 2))
+			}
+		}
+		addFixedImplicitTypeCastRule(from, types.T_varchar, 1)
+		addFixedImplicitTypeCastRule(from, types.T_char, 2)
+	}
 	// bf16, float16, float8 and float4 have no function overloads of their own: they widen
 	// to float32 (exact), then float64, then follow float32's integer and string targets.
 	for _, from := range []types.T{types.T_bf16, types.T_float16, types.T_float8, types.T_float4} {

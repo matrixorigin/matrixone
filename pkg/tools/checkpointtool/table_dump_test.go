@@ -3340,3 +3340,11 @@ func TestRenderCreateTableDDLFromSchema_ZerofillRequiresUnsigned(t *testing.T) {
 	assert.NotContains(t, ddl, "ZEROFILL")
 	assert.NotContains(t, ddl, "UNSIGNED")
 }
+
+// TestShouldQuoteRuneLoadType: a RuneX value is quoted as the CHAR / VARCHAR
+// it stands for.
+func TestShouldQuoteRuneLoadType(t *testing.T) {
+	rt, ok := types.NewRuneType(1, true, types.CharsetUTF8)
+	require.True(t, ok)
+	require.True(t, shouldQuoteSQLLoadType(rt))
+}
