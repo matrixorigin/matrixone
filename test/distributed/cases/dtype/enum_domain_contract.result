@@ -1,0 +1,338 @@
+drop database if exists enum_domain_contract;
+create database enum_domain_contract;
+use enum_domain_contract;
+set @enum_saved_mode = @@session.sql_mode;
+set sql_mode = '';
+create table defaults (a enum('T','E') default 1, b enum('T','E') default 2);
+insert into defaults values (default, default);
+select a, a+0, b, b+0 from defaults;
+➤ a[1,1,0]  ¦  a + 0[-5,64,0]  ¦  b[1,1,0]  ¦  b + 0[-5,64,0]  𝄀
+T  ¦  1  ¦  E  ¦  2
+create table bad_default (e enum('T','E') default '1');
+-- @regex("Invalid default value", true)
+Invalid default value for 'e'
+create table comparisons (id int primary key, e enum('Red','green','') collate utf8mb4_general_ci);
+create table enum_metadata (b enum('x') collate utf8mb4_bin, c enum('x') collate utf8mb4_general_ci, u enum('x') collate utf8mb4_unicode_ci, n int);
+select column_name,character_set_name,collation_name from information_schema.columns where table_schema='enum_domain_contract' and table_name='enum_metadata' order by ordinal_position;
+➤ column_name[12,256,0]  ¦  character_set_name[12,7,0]  ¦  collation_name[12,18,0]  𝄀
+b  ¦  utf8mb4  ¦  utf8mb4_bin  𝄀
+c  ¦  utf8mb4  ¦  utf8mb4_general_ci  𝄀
+u  ¦  utf8mb4  ¦  utf8mb4_unicode_ci  𝄀
+n  ¦  null  ¦  null
+insert into comparisons values (1,'red'),(2,'GREEN'),(3,''),(4,'bad'),(5,null);
+select id,e,e+0,e='RED',e in ('GREEN',1),e in (1,null),e not in (1,null) from comparisons order by id;
+➤ id[4,32,0]  ¦  e[1,5,0]  ¦  e + 0[-5,64,0]  ¦  e = RED[-6,8,0]  ¦  e in (GREEN, 1)[-6,8,0]  ¦  e in (1, null)[-6,8,0]  ¦  e not in (1, null)[-6,8,0]  𝄀
+1  ¦  Red  ¦  1  ¦  1  ¦  1  ¦  1  ¦  0  𝄀
+2  ¦  green  ¦  2  ¦  0  ¦  1  ¦  null  ¦  null  𝄀
+3  ¦    ¦  3  ¦  0  ¦  0  ¦  null  ¦  null  𝄀
+4  ¦    ¦  0  ¦  0  ¦  0  ¦  null  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id,e in ('GREEN',1) from (select id,e from comparisons) d order by id;
+➤ id[4,32,0]  ¦  e in (GREEN, 1)[-6,8,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  1  𝄀
+3  ¦  0  𝄀
+4  ¦  0  𝄀
+5  ¦  null
+select id,e+0,e in ('missing',1) from (select id,e from comparisons group by id,e) d order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  e in (missing, 1)[-6,8,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  0  𝄀
+3  ¦  3  ¦  0  𝄀
+4  ¦  0  ¦  0  𝄀
+5  ¦  null  ¦  null
+select (select e from comparisons where id=1)='RED';
+➤ (select e from comparisons where id = 1) = RED[-6,8,0]  𝄀
+1
+select 'RED' in (select e from comparisons);
+➤ RED in (select e from comparisons)[-6,8,0]  𝄀
+1
+select count(*) from comparisons where e collate utf8mb4_general_ci='RED';
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from (select e collate utf8mb4_general_ci as e from comparisons) d where e='RED';
+➤ count(*)[-5,64,0]  𝄀
+1
+select count(*) from (select e collate utf8mb4_general_ci as e from comparisons union all select null) d where e='RED';
+➤ count(*)[-5,64,0]  𝄀
+1
+with d as (select e collate utf8mb4_general_ci as e, rand() as r from comparisons where id=1) select count(*) from d where e='RED';
+➤ count(*)[-5,64,0]  𝄀
+1
+select d.id from (select id,e from comparisons) d where exists (select 1 where d.e='RED') order by d.id;
+➤ id[4,32,0]  𝄀
+1
+prepare enum_mixed from 'select id from comparisons where e in (?,?) order by id';
+set @enum_arg1=1,@enum_arg2='GREEN';
+execute enum_mixed using @enum_arg1,@enum_arg2;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+set @enum_arg1='RED',@enum_arg2=2;
+execute enum_mixed using @enum_arg1,@enum_arg2;
+➤ id[4,32,0]  𝄀
+1  𝄀
+2
+deallocate prepare enum_mixed;
+create table source_values (id int primary key, e enum('a','A') collate utf8mb4_general_ci);
+insert into source_values values (1,1),(2,2);
+create table target_values like source_values;
+insert into target_values select id, serial_extract(serial(e),0 as enum('a','A')) from source_values;
+insert into target_values values (3,serial_extract(x'503d14',0 as enum('a','A')));
+select id,e,e+0 from target_values order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  A  ¦  2  𝄀
+3  ¦    ¦  0
+insert into target_values values (4,serial_extract(x'503d1503',0 as enum('a','A')));
+-- @regex("ENUM ordinal 3 outside", true)
+invalid input: ENUM ordinal 3 outside [0, 2]
+select count(*) from target_values;
+➤ count(*)[-5,64,0]  𝄀
+3
+create table grouped_values (id int primary key, e enum('a','A','') collate utf8mb4_general_ci, b enum('a','A','') collate utf8mb4_bin);
+insert into grouped_values values (1,1,1),(2,2,2),(3,3,3),(4,'bad','bad'),(5,null,null);
+select min(id),max(id),count(*) from grouped_values group by e order by min(id);
+➤ min(id)[4,32,0]  ¦  max(id)[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  2  ¦  2  𝄀
+3  ¦  3  ¦  1  𝄀
+4  ¦  4  ¦  1  𝄀
+5  ¦  5  ¦  1
+select min(id),max(id),count(*) from grouped_values group by b order by min(id);
+➤ min(id)[4,32,0]  ¦  max(id)[4,32,0]  ¦  count(*)[-5,64,0]  𝄀
+1  ¦  1  ¦  1  𝄀
+2  ¦  2  ¦  1  𝄀
+3  ¦  3  ¦  1  𝄀
+4  ¦  4  ¦  1  𝄀
+5  ¦  5  ¦  1
+select count(distinct e),count(distinct b),count(*) from grouped_values;
+➤ count(distinct e)[-5,64,0]  ¦  count(distinct b)[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+3  ¦  4  ¦  5
+select count(*) from (select distinct e from grouped_values) d;
+➤ count(*)[-5,64,0]  𝄀
+4
+select count(*) from (select distinct b from grouped_values) d;
+➤ count(*)[-5,64,0]  𝄀
+5
+select lo,hi,n from (select min(id) lo,max(id) hi,count(*) n from grouped_values group by e with rollup) d order by n,lo,hi;
+➤ lo[4,32,0]  ¦  hi[4,32,0]  ¦  n[-5,64,0]  𝄀
+3  ¦  3  ¦  1  𝄀
+4  ¦  4  ¦  1  𝄀
+5  ¦  5  ¦  1  𝄀
+1  ¦  2  ¦  2  𝄀
+1  ¦  5  ¦  5
+create table empty_values (id int primary key, e enum(''));
+insert into empty_values values (1,1),(2,'bad'),(3,null);
+select e+0 from (select distinct e from empty_values) d order by e+0;
+➤ e + 0[-5,64,0]  𝄀
+null  𝄀
+0  𝄀
+1
+select e+0 from (select distinct e from empty_values order by e desc limit 2) d order by e+0;
+➤ e + 0[-5,64,0]  𝄀
+0  𝄀
+1
+create table empty_copy (id int primary key, e enum(''));
+insert into empty_copy select 20+(e+0),e from (select distinct e from empty_values where id in (1,2)) d;
+select id,e+0 from empty_copy order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+20  ¦  0  𝄀
+21  ¦  1
+insert into empty_copy select 30,e from (select distinct e from empty_values where id in (1,2)) d;
+-- @regex("Duplicate entry", true)
+Duplicate entry '30' for key 'id'
+select count(*) from empty_copy;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table union_copy (id int primary key,e enum(''));
+insert into union_copy select id,e from (select id,e from empty_values where id=1 union all select id,e from empty_values where id in (2,3)) d;
+select id,e+0 from union_copy order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  0  𝄀
+3  ¦  null
+delete from union_copy;
+insert into union_copy select id,e from (select id,e from empty_values where id=1 union all select id,e from empty_values where id in (2,3) order by id limit 2 offset 1) d;
+select id,e+0 from union_copy order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+2  ¦  0  𝄀
+3  ¦  null
+select concat('[',e,']') from (select distinct e from empty_values union all select 'ordinary') d order by 1;
+➤ concat([, e, ])[-1,16383,0]  𝄀
+null  𝄀
+[ordinary]  𝄀
+[]  𝄀
+[]
+create table duplicate_values (id int primary key, e enum('a','a','b'));
+insert into duplicate_values values (1,1),(2,2),(3,3),(4,null);
+select e+0 from (select e from duplicate_values order by id limit 3) d order by e+0;
+➤ e + 0[-5,64,0]  𝄀
+1  𝄀
+2  𝄀
+3
+select e,count(*) from duplicate_values group by e order by e;
+➤ e[1,1,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  1  𝄀
+a  ¦  2  𝄀
+b  ¦  1
+select group_concat(e order by e) from (select e from duplicate_values) d;
+➤ group_concat(e order by e separator ,)[-1,16383,0]  𝄀
+a,a,b
+create table generated_values (id int primary key,n enum('x','y'),g enum('y','x') generated always as (n) stored);
+insert into generated_values (id,n) values (1,'x'),(2,'y');
+select id,n,n+0,g,g+0 from generated_values order by id;
+➤ id[4,32,0]  ¦  n[1,1,0]  ¦  n + 0[-5,64,0]  ¦  g[1,1,0]  ¦  g + 0[-5,64,0]  𝄀
+1  ¦  x  ¦  1  ¦  x  ¦  2  𝄀
+2  ¦  y  ¦  2  ¦  y  ¦  1
+create table checked_values (id int primary key,e enum('a','b'),constraint ck check (e='a'));
+insert into checked_values values (1,'a');
+insert into checked_values values (2,'b');
+-- @regex("constraint violation", true)
+constraint violation: Check constraint 'ck' is violated
+select id,e,e+0 from checked_values order by id;
+➤ id[4,32,0]  ¦  e[1,1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1
+create table indexed (e enum('a,b','','blue') primary key, v int, s varchar(20));
+insert into indexed values ('a,b',10,'first'),('',20,'empty');
+create index idx_v on indexed(v);
+update indexed set v=11,s='changed' where e='a,b';
+insert into indexed values ('blue',30,'new');
+select e,e+0,v,s from indexed order by e+0;
+➤ e[1,4,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  ¦  s[12,20,0]  𝄀
+a,b  ¦  1  ¦  11  ¦  changed  𝄀
+  ¦  2  ¦  20  ¦  empty  𝄀
+blue  ¦  3  ¦  30  ¦  new
+delete from indexed where e='';
+select e,e+0,v,s from indexed order by e+0;
+➤ e[1,4,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  ¦  s[12,20,0]  𝄀
+a,b  ¦  1  ¦  11  ¦  changed  𝄀
+blue  ¦  3  ¦  30  ¦  new
+create table unique_enum (id int primary key,e enum('a','A','z') collate utf8mb4_bin);
+insert into unique_enum values (1,1),(2,2);
+create unique index uk_enum on unique_enum(e);
+select id,e+0 from unique_enum force index (uk_enum) where e='A' order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+2  ¦  2
+insert into unique_enum values (3,2);
+-- @regex("Duplicate entry", true)
+Duplicate entry '2' for key 'e'
+update unique_enum set e=3 where id=2;
+insert into unique_enum values (3,2);
+select id,e+0 from unique_enum order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  3  𝄀
+3  ¦  2
+create table unique_enum_ci (id int primary key,e enum('a','A','z') collate utf8mb4_general_ci);
+insert into unique_enum_ci values (1,1),(2,2);
+create unique index uk_enum_ci on unique_enum_ci(e);
+select id,e+0 from unique_enum_ci force index (uk_enum_ci) where e='A' order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  1  𝄀
+2  ¦  2
+insert into unique_enum_ci values (3,2);
+-- @regex("Duplicate entry", true)
+Duplicate entry '2' for key 'e'
+create table unique_enum_composite (id int primary key,e enum('','a','A') collate utf8mb4_general_ci,v int);
+insert into unique_enum_composite values (1,1,7),(2,2,7),(3,3,7);
+insert ignore into unique_enum_composite values (4,'bad',7);
+create unique index uk_enum_composite on unique_enum_composite(e,v);
+select id,e+0,v from unique_enum_composite order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  7  𝄀
+2  ¦  2  ¦  7  𝄀
+3  ¦  3  ¦  7  𝄀
+4  ¦  0  ¦  7
+insert into unique_enum_composite values (5,3,7);
+-- @regex("Duplicate entry", true)
+Duplicate entry '(3,7)' for key '(e,v)'
+insert into unique_enum_composite values (5,3,8);
+select id,e+0,v from unique_enum_composite order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  7  𝄀
+2  ¦  2  ¦  7  𝄀
+3  ¦  3  ¦  7  𝄀
+4  ¦  0  ¦  7  𝄀
+5  ¦  3  ¦  8
+create table unique_enum_duplicates (id int primary key,e enum('a','A') collate utf8mb4_general_ci,v int);
+insert into unique_enum_duplicates values (1,1,7),(2,1,7),(3,1,null),(4,1,null);
+create unique index uk_dup on unique_enum_duplicates(e,v);
+-- @regex("Duplicate entry", true)
+Duplicate entry '(a,7)' for key '__mo_index_idx_col'
+select count(*) from unique_enum_duplicates;
+➤ count(*)[-5,64,0]  𝄀
+4
+delete from unique_enum_duplicates where id=2;
+create unique index uk_dup on unique_enum_duplicates(e,v);
+select id,e+0,v from unique_enum_duplicates order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  1  ¦  7  𝄀
+3  ¦  1  ¦  null  𝄀
+4  ¦  1  ¦  null
+create table branch_root (e enum('','a','A') collate utf8mb4_general_ci primary key, v int, data enum('','a'));
+insert into branch_root values (1,10,1),(2,20,2),(3,40,1);
+insert ignore into branch_root values ('bad',30,'bad');
+data branch create table branch_src from branch_root;
+data branch create table branch_dst from branch_root;
+update branch_src set v=31 where e+0=0;
+update branch_src set v=41 where e+0=3;
+set sql_mode = 'STRICT_TRANS_TABLES';
+data branch pick branch_src into branch_dst keys(0) when conflict accept;
+data branch pick branch_src into branch_dst keys(3) when conflict accept;
+select e+0,v,data+0 from branch_dst order by e+0;
+➤ e + 0[-5,64,0]  ¦  v[4,32,0]  ¦  data + 0[-5,64,0]  𝄀
+0  ¦  31  ¦  0  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  2  𝄀
+3  ¦  41  ¦  1
+delete from branch_src where e+0=0;
+data branch pick branch_src into branch_dst keys(0) when conflict accept;
+select e+0,v,data+0 from branch_dst order by e+0;
+➤ e + 0[-5,64,0]  ¦  v[4,32,0]  ¦  data + 0[-5,64,0]  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  2  𝄀
+3  ¦  41  ¦  1
+insert ignore into branch_src values ('bad',32,'bad');
+data branch pick branch_src into branch_dst keys(0) when conflict accept;
+select e+0,v,data+0 from branch_dst order by e+0;
+➤ e + 0[-5,64,0]  ¦  v[4,32,0]  ¦  data + 0[-5,64,0]  𝄀
+0  ¦  32  ¦  0  𝄀
+1  ¦  10  ¦  1  𝄀
+2  ¦  20  ¦  2  𝄀
+3  ¦  41  ¦  1
+set sql_mode = '';
+create table diff_root (id int primary key,e enum('a','A','') collate utf8mb4_bin,v int);
+insert ignore into diff_root values (1,'bad',1);
+data branch create table diff_src from diff_root;
+update diff_src set v=2 where id=1;
+set sql_mode = 'STRICT_TRANS_TABLES';
+data branch diff diff_src against diff_root output as diff_result;
+➤ TABLE CREATED[12,0,0]  𝄀
+`enum_domain_contract`.`diff_result`
+select collation_name from information_schema.columns where table_schema='enum_domain_contract' and table_name='diff_result' and column_name='e';
+➤ collation_name[12,18,0]  𝄀
+utf8mb4_bin
+select id,e+0,v from diff_result order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦  0  ¦  2
+set sql_mode = 'NO_BACKSLASH_ESCAPES';
+create table diff_mode_root (id int primary key,e enum('a\b','', 'O''Reilly') collate utf8mb4_bin,v int);
+insert into diff_mode_root values (2,1,1),(3,3,1);
+insert ignore into diff_mode_root values (1,'bad',1);
+data branch create table diff_mode_src from diff_mode_root;
+update diff_mode_src set v=2;
+set sql_mode = 'STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES';
+data branch diff diff_mode_src against diff_mode_root output as diff_mode_result;
+➤ TABLE CREATED[12,0,0]  𝄀
+`enum_domain_contract`.`diff_mode_result`
+select table_name,hex(column_type),collation_name from information_schema.columns where table_schema='enum_domain_contract' and table_name in ('diff_mode_root','diff_mode_result') and column_name='e' order by table_name;
+➤ table_name[12,256,0]  ¦  hex(column_type)[-1,16383,0]  ¦  collation_name[12,18,0]  𝄀
+diff_mode_result  ¦  656E756D2827615C5C62272C27272C274F27275265696C6C792729  ¦  utf8mb4_bin  𝄀
+diff_mode_root  ¦  656E756D2827615C5C62272C27272C274F27275265696C6C792729  ¦  utf8mb4_bin
+select id,hex(cast(e as char)),e+0,v from diff_mode_result order by id;
+➤ id[4,32,0]  ¦  hex(cast(e as varchar))[-1,16383,0]  ¦  e + 0[-5,64,0]  ¦  v[4,32,0]  𝄀
+1  ¦    ¦  0  ¦  2  𝄀
+2  ¦  615C62  ¦  1  ¦  2  𝄀
+3  ¦  4F275265696C6C79  ¦  3  ¦  2
+set sql_mode = @enum_saved_mode;
+drop database enum_domain_contract;

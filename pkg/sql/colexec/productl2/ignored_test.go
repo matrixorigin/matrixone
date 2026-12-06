@@ -210,7 +210,7 @@ func TestPkLiteral(t *testing.T) {
 	require.Equal(t, "7", (&Ignored{}).pkString(serial, 0, "7"))
 
 	// an ENUM key is its stored number, whether the probe carries the value or its serial
-	ig = &Ignored{Enum: true, EnumValues: "a,b,c"}
+	ig = &Ignored{Enum: true, EnumValues: []string{"a", "b", "c"}}
 	enum := vector.NewVec(types.T_enum.ToType(), mp)
 	require.NoError(t, vector.AppendFixed(enum, types.Enum(2), false, mp))
 	require.NoError(t, vector.AppendFixed(enum, types.Enum(0), false, mp))

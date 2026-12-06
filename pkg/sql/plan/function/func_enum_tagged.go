@@ -27,20 +27,66 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
-// A constant domain covers the entire batch. A varying domain covers one row.
-// A nil domain is SQL NULL. A valid, empty legacy domain has zero members.
+// A resolver decodes a constant definition once per batch and otherwise per
+// row. Both assignment and display use it, including cross-domain assignment.
+type enumDomainResolver struct {
+	payload  vector.FunctionParameterWrapper[types.Varlena]
+	tag      vector.FunctionParameterWrapper[int64]
+	constant bool
+	ready    bool
+	members  types.EnumMembers
+}
+
+func newEnumDomainResolver(payload, tag *vector.Vector) enumDomainResolver {
+	domain := enumDomainResolver{
+		payload:  vector.GenerateFunctionStrParameter(payload),
+		constant: payload.IsConst(),
+	}
+	if tag != nil {
+		domain.tag = vector.GenerateFunctionFixedTypeParameter[int64](tag)
+		domain.constant = domain.constant && tag.IsConst()
+	}
+	return domain
+}
+
+func (domain *enumDomainResolver) at(row uint64) (types.EnumMembers, error) {
+	if domain.constant && domain.ready {
+		return domain.members, nil
+	}
+	raw, payloadNull := domain.payload.GetStrValue(row)
+	var tag int64
+	var tagNull bool
+	if domain.tag != nil {
+		tag, tagNull = domain.tag.GetValue(row)
+	}
+	var members types.EnumMembers
+	if !payloadNull && !tagNull {
+		var err error
+		members, err = decodeTaggedEnumDomain(raw, tag)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if domain.constant {
+		domain.members, domain.ready = members, true
+	}
+	return members, nil
+}
+
+// A nil domain is SQL NULL; an empty non-nil domain is a legacy value.
 type enumDomainRange func(start, end int, members types.EnumMembers) error
 
-func evalTaggedEnumDomains(args []*vector.Vector, result vector.FunctionResultWrapper, rows int, eval, indexed enumDomainRange) error {
+func evalTaggedEnumDomains(args []*vector.Vector, rows int, eval, indexed enumDomainRange) error {
 	if rows == 0 {
 		return nil
 	}
-	payload, tag := args[0], args[2]
-	if rows == 1 || (payload.IsConst() && tag.IsConst()) {
-		if payload.IsNull(0) || tag.IsNull(0) {
-			return eval(0, rows, nil)
-		}
-		members, err := decodeTaggedEnumDomain(payload.GetBytesAt(0), vector.GetFixedAtNoTypeCheck[int64](tag, 0))
+	var tag *vector.Vector
+	if len(args) > 2 {
+		tag = args[2]
+	}
+	domain := newEnumDomainResolver(args[0], tag)
+	if rows == 1 || domain.constant {
+		members, err := domain.at(0)
 		if err != nil {
 			return err
 		}
@@ -49,22 +95,12 @@ func evalTaggedEnumDomains(args []*vector.Vector, result vector.FunctionResultWr
 		}
 		return eval(0, rows, members)
 	}
-
-	result.UseOptFunctionParamFrame(len(args))
-	payloads := vector.OptGetBytesParamFromWrapper(result, 0, payload)
-	tags := vector.OptGetParamFromWrapper[int64](result, 2, tag)
 	for i := range rows {
-		raw, payloadNull := payloads.GetStrValue(uint64(i))
-		encoding, tagNull := tags.GetValue(uint64(i))
-		var members types.EnumMembers
-		if !payloadNull && !tagNull {
-			var err error
-			members, err = decodeTaggedEnumDomain(raw, encoding)
-			if err != nil {
-				return err
-			}
+		members, err := domain.at(uint64(i))
+		if err != nil {
+			return err
 		}
-		if err := eval(i, i+1, members); err != nil {
+		if err = eval(i, i+1, members); err != nil {
 			return err
 		}
 	}
@@ -84,7 +120,7 @@ func decodeTaggedEnumDomain(raw []byte, tag int64) (types.EnumMembers, error) {
 func castTaggedEnumIndexToValue(args []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, rows int) error {
 	values := vector.GenerateFunctionFixedTypeParameter[types.Enum](args[1])
 	out := vector.MustFunctionResult[types.Varlena](result)
-	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+	return evalTaggedEnumDomains(args, rows, func(start, end int, members types.EnumMembers) error {
 		if members == nil {
 			return out.AppendMultiBytes(nil, true, end-start)
 		}
@@ -115,22 +151,24 @@ func castTaggedEnumIndexValueToIndex(args []*vector.Vector, result vector.Functi
 	values := vector.GenerateFunctionFixedTypeParameter[uint16](args[1])
 	out := vector.MustFunctionResult[types.Enum](result)
 	ignore := statementIgnore(proc)
-	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+	return evalTaggedEnumDomains(args, rows, func(start, end int, members types.EnumMembers) error {
 		if members == nil {
 			appendNullEnumOrdinals(out, end-start)
 			return nil
 		}
 		for i := start; i < end; i++ {
 			value, null := values.GetValue(uint64(i))
-			if null {
-				out.AppendMustNull()
-				continue
+			var ordinal types.Enum
+			if !null {
+				var err error
+				ordinal, err = releasedEnumOrdinal(types.Enum(value), len(members), ignore)
+				if err != nil {
+					return err
+				}
 			}
-			ordinal, err := releasedEnumOrdinal(types.Enum(value), len(members), ignore)
-			if err != nil {
+			if err := out.Append(ordinal, null); err != nil {
 				return err
 			}
-			out.AppendMustValue(ordinal)
 		}
 		return nil
 	}, nil)
@@ -182,7 +220,7 @@ func castTaggedEnumValueToIndex(args []*vector.Vector, result vector.FunctionRes
 	missing := func(name string, members types.EnumMembers) (types.Enum, error) {
 		return releasedEnumNumericText(name, members, ignore)
 	}
-	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+	return evalTaggedEnumDomains(args, rows, func(start, end int, members types.EnumMembers) error {
 		return r.append(start, end, members, func(name string) types.Enum {
 			return types.Enum(slices.IndexFunc(members, func(member string) bool { return strings.EqualFold(member, name) }) + 1)
 		}, missing)
@@ -204,7 +242,7 @@ func EnumDisplayToIndex(args []*vector.Vector, result vector.FunctionResultWrapp
 		}
 		return 0, nil
 	}
-	return evalTaggedEnumDomains(args, result, rows, func(start, end int, members types.EnumMembers) error {
+	return evalTaggedEnumDomains(args, rows, func(start, end int, members types.EnumMembers) error {
 		return r.append(start, end, members, func(name string) types.Enum { return types.Enum(slices.Index(members, name) + 1) }, missing)
 	}, func(start, end int, members types.EnumMembers) error {
 		exact := make(map[string]types.Enum, len(members))
@@ -217,8 +255,8 @@ func EnumDisplayToIndex(args []*vector.Vector, result vector.FunctionResultWrapp
 	})
 }
 
-// v4.2.9 tried a base-zero integer after label matching and narrowed to
-// uint16 before checking the domain. Saved defaults depend on that order.
+// The public two- and three-argument overloads use a base-zero integer after
+// label matching. Four-argument column assignment uses the declared domain.
 func releasedEnumNumericText(name string, members types.EnumMembers, ignore bool) (types.Enum, error) {
 	n, err := strconv.ParseUint(name, 0, 64)
 	if err == nil {
