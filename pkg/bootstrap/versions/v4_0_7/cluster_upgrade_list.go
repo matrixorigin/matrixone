@@ -40,6 +40,7 @@ var clusterUpgEntries = []versions.UpgradeEntry{
 	addSQLTaskRunClaim,
 	addSQLTaskScheduleGeneration,
 	addSQLTaskRunningIndex,
+	newCatalogTable(catalog.MO_BRANCH_ORIGIN, frontend.MoCatalogBranchRestoreOriginDDL),
 }
 
 // EnsureViewMetadataCatalogs prepares the metadata required by CN admission.

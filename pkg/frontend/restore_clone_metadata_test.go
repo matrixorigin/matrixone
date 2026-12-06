@@ -21,9 +21,101 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
+	const graphSQL = "select table_id,p_table_id,level,clone_ts from mo_catalog.mo_branch_metadata {MO_TS = 123}"
+	const targetSQL = "select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables where account_id = 42 and reldatabase = 'app' and relname = 't'"
+	originSQL := fmt.Sprintf("select logical_id,root_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (200)",
+		catalog.MO_BRANCH_ORIGIN, types.BuildTS(123, 0).ToString())
+	missing := moerr.NewFileNotFound(t.Context(), "historical branch catalog object")
+	failure := moerr.NewInternalErrorNoCtx("unexpected catalog error")
+	for _, tc := range []struct {
+		name      string
+		graphErr  error
+		originErr error
+		prior     [][]interface{}
+		wantRoot  uint64
+		writeErr  error
+	}{
+		{name: "lost branch graph", graphErr: missing},
+		{name: "lost origin history", originErr: missing},
+		{name: "known prior origin", graphErr: missing, prior: [][]interface{}{{uint64(200), uint64(100)}}, wantRoot: 100},
+		{name: "unknown prior origin", prior: [][]interface{}{{uint64(200), uint64(0)}}},
+		{name: "independent table", originErr: moerr.NewNoSuchTableNoCtx(catalog.MO_CATALOG, catalog.MO_BRANCH_ORIGIN), wantRoot: 200},
+		{name: "unexpected graph error", graphErr: failure},
+		{name: "unexpected origin error", originErr: failure},
+		{name: "current origin write error", graphErr: missing, writeErr: missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(t.Context(), 42)
+			bh := &backgroundExecTest{}
+			bh.init()
+			bh.sql2err[graphSQL] = tc.graphErr
+			bh.sql2err[originSQL] = tc.originErr
+			bh.sql2result[graphSQL] = newMrsForRestoreStringRows([]string{"table_id", "p_table_id", "level", "clone_ts"}, nil)
+			bh.sql2result[targetSQL] = newMrsForRestoreStringRows([]string{"logical_id"}, [][]interface{}{{"300"}})
+			bh.sql2result[originSQL] = newMrsForRestoreStringRows([]string{"logical_id", "root_logical_id"}, tc.prior)
+			recordSQL := fmt.Sprintf("insert into mo_catalog.%s (logical_id,root_logical_id) values (300,%d)",
+				catalog.MO_BRANCH_ORIGIN, tc.wantRoot)
+			bh.sql2err[recordSQL] = tc.writeErr
+
+			ctx, err := withRestoreBranchHistory(ctx, bh, 123)
+			if tc.graphErr == failure {
+				require.ErrorIs(t, err, failure)
+				require.Equal(t, []string{graphSQL}, bh.executedSQLs)
+				return
+			}
+			require.NoError(t, err)
+			ctx = withRestoreCloneSource(ctx, "app")
+			source := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
+			*source = restoreTableIdentity{physical: 201, logical: 200}
+
+			err = recordRestoredBranchOrigin(ctx, bh, 123, 42, "app", "t")
+			if tc.originErr == failure {
+				require.ErrorIs(t, err, failure)
+				require.Equal(t, []string{graphSQL, targetSQL, originSQL}, bh.executedSQLs)
+				return
+			}
+			require.ErrorIs(t, err, tc.writeErr)
+			require.Equal(t, []string{graphSQL, targetSQL, originSQL, recordSQL}, bh.executedSQLs)
+			require.Equal(t, []uint32{0, 42, 0, 0}, bh.executionAccountIDs)
+		})
+	}
+}
+
+func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {
+	// Model physical replacements so a complete path needs no fork lookup.
+	const maxPathNodes = 1024
+	rows := make([]databranchutils.DataBranchMetadata, 0, maxPathNodes+1)
+	for id := uint64(2); id <= maxPathNodes+1; id++ {
+		rows = append(rows, databranchutils.DataBranchMetadata{
+			TableID: id, PTableID: id - 1, LineageOnly: true,
+		})
+	}
+	state := restoreBranchHistory{dag: databranchutils.NewDAG(rows)}
+	for _, tc := range []struct {
+		name   string
+		source restoreTableIdentity
+		root   uint64
+	}{
+		{"both identities absent", restoreTableIdentity{physical: 3000, logical: 2000}, 2000},
+		{"complete physical path at limit", restoreTableIdentity{physical: maxPathNodes, logical: 1}, 1},
+		{"incomplete physical path with known logical ID", restoreTableIdentity{physical: maxPathNodes + 1, logical: 1}, 0},
+		{"complete logical fallback", restoreTableIdentity{physical: 3000, logical: maxPathNodes}, maxPathNodes},
+		{"incomplete logical fallback", restoreTableIdentity{physical: 3000, logical: maxPathNodes + 1}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := restoredBranchRoot(t.Context(), nil, state, types.TS{}, tc.source)
+			require.NoError(t, err)
+			require.Equal(t, tc.root, root)
+		})
+	}
+}
 
 func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 	for _, family := range []struct {
@@ -37,7 +129,7 @@ func TestCatalogRestoreMetadataOwnership(t *testing.T) {
 			return restoreSystemDatabaseWithPitr(ctx, "", bh, "p", 123, 42)
 		}},
 		{"cross-account timestamp", func(ctx context.Context, bh BackgroundExec) error {
-			return restoreSystemDatabaseFromTS(ctx, "", bh, 123, 42, 43)
+			return restoreSystemDatabaseFromTS(ctx, "", bh, 123, 42, 43, false)
 		}},
 	} {
 		t.Run(family.name, func(t *testing.T) {

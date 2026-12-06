@@ -144,7 +144,8 @@ var (
 		catalog.MO_MERGE_SETTINGS:       systemCatalogRestoreCopy,
 		catalog.MO_ISCP_LOG:             systemCatalogRestoreSkip,
 		catalog.MO_INDEX_UPDATE:         systemCatalogRestoreCopy,
-		catalog.MO_BRANCH_METADATA:      systemCatalogRestoreCopy,
+		catalog.MO_BRANCH_ORIGIN:        systemCatalogRestoreSkip,
+		catalog.MO_BRANCH_METADATA:      systemCatalogRestoreSkip, // Shared lineage is preserved during account restore.
 		catalog.MO_FEATURE_LIMIT:        systemCatalogRestoreCopy,
 		catalog.MO_FEATURE_REGISTRY:     systemCatalogRestoreCopy,
 		catalog.MO_CCPR_LOG:             systemCatalogRestoreSkip,
@@ -979,6 +980,14 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 	if err != nil {
 		return stats, err
 	}
+	if stmt.Level == tree.RESTORELEVELTABLE {
+		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
+			return stats, err
+		}
+	}
+	if ctx, err = withRestoreBranchHistory(ctx, bh, snapshot.ts); err != nil {
+		return stats, err
+	}
 	if stmt.Level == tree.RESTORELEVELACCOUNT {
 		if err = invalidateAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
 			return stats, err
@@ -1006,12 +1015,6 @@ func doRestoreSnapshot(ctx context.Context, ses *Session, stmt *tree.RestoreSnap
 		}
 		markMongoDBAccountForRetirement(&retiredMongoDBAccountIDs, toAccountId)
 		return
-	}
-
-	if stmt.Level == tree.RESTORELEVELTABLE {
-		if err = validateRestoreTableTarget(ctx, ses.GetService(), bh, snapshotName, dbName, tblName, toAccountId); err != nil {
-			return stats, err
-		}
 	}
 
 	tempSnap := &plan.Snapshot{
@@ -2303,6 +2306,7 @@ func recreateTable(
 		return
 	}
 
+	ctx = withRestoreCloneSource(ctx, tblInfo.dbName)
 	if curAccountId == toAccountId {
 		// insert data
 		insertIntoSql := restoreTableDataByTsSQL(tblInfo.dbName, tblInfo.tblName, snapshotTs)
@@ -2310,7 +2314,7 @@ func recreateTable(
 		getLogger(sid).Debug(fmt.Sprintf("[%s] start to insert select table: %v, insert sql: %s", snapshotName, tblInfo.tblName, insertIntoSql))
 		if err = bh.Exec(ctx, insertIntoSql); err != nil {
 			if tblInfo.dbName != moCatalog && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) && !strings.Contains(err.Error(), tblInfo.tblName) {
-				err = nil
+				return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 			} else {
 				return err
 			}
@@ -2324,6 +2328,9 @@ func recreateTable(
 			return
 		}
 		getLogger(sid).Debug(fmt.Sprintf("[%s] insert select table: %v, cost: %v", snapshotName, tblInfo.tblName, time.Since(beginTime)))
+	}
+	if err = recordRestoredBranchOrigin(ctx, bh, snapshotTs, toAccountId, tblInfo.dbName, tblInfo.tblName); err != nil {
+		return err
 	}
 	return ensureRestoredIcebergAllocator(ctx, bh, tblInfo)
 }

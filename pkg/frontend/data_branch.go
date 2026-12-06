@@ -1069,6 +1069,7 @@ func diffMergeAgency(
 
 	if dagInfo, err = decideLCABranchTSFromBranchDAG(
 		ctx, ses, bh, tblStuff, pickStmt != nil && pickStmt.BetweenFrom != "",
+		pickStmt != nil && (pickStmt.ConflictOpt == nil || pickStmt.ConflictOpt.Opt != tree.CONFLICT_ACCEPT),
 	); err != nil {
 		return
 	}
@@ -3598,7 +3599,7 @@ func getTablesCreationCommitTS(
 
 		collectStart := time.Now()
 		replayed, collectErr := getTableCreationCommitTSByCollectChanges(
-			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil,
+			rctx, ses, ident.account, targetRel, tableID, snap, lowerBound, history != nil, false,
 		)
 		collectCost = time.Since(collectStart)
 		if collectErr == nil {
@@ -3893,17 +3894,18 @@ func readTableCatalogCommitTS(
 // history from BuildTS(0,1).
 func getTableCreationCommitTSByCollectChanges(
 	ctx context.Context,
-	ses *Session,
+	ses FeSession,
 	accountID uint32,
 	targetRel engine.Relation,
 	tableID uint64,
 	snapshotTS types.TS,
 	lowerBound types.TS,
 	prefetchObjectMeta bool,
+	requireOriginal bool,
 ) (types.TS, error) {
 	storage := ses.GetTxnHandler().GetStorage()
 	txnOp := ses.GetTxnHandler().GetTxn()
-	mp := ses.proc.Mp()
+	mp := ses.GetMemPool()
 	start := time.Now()
 	var (
 		found             bool
@@ -3987,10 +3989,22 @@ func getTableCreationCommitTSByCollectChanges(
 			continue
 		}
 
+		var versionVec *vector.Vector
+		if requireOriginal {
+			if catalog.MO_TABLES_VERSION_IDX >= commitTSIdx {
+				data.Clean(mp)
+				continue
+			}
+			versionVec = data.Vecs[catalog.MO_TABLES_VERSION_IDX]
+		}
 		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
 		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
 		for i, id := range ids {
 			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
+				continue
+			}
+			if requireOriginal &&
+				(versionVec == nil || versionVec.IsNull(uint64(i)) || vector.GetFixedAtWithTypeCheck[uint32](versionVec, i) != 0 || cts[i].IsEmpty()) {
 				continue
 			}
 			if !found || cts[i].LT(&result) {
@@ -4001,7 +4015,7 @@ func getTableCreationCommitTSByCollectChanges(
 		data.Clean(mp)
 	}
 
-	if found {
+	if found || requireOriginal {
 		return result, nil
 	}
 	return types.TS{}, moerr.NewInternalErrorNoCtxf(
@@ -4123,7 +4137,7 @@ func decideLCABranchTSFromBranchDAG(
 	ses *Session,
 	bh BackgroundExec,
 	tblStuff tableStuff,
-	boundedPick bool,
+	boundedPick, protectConflictMode bool,
 ) (
 	branchInfo branchMetaInfo,
 	err error,
@@ -4183,9 +4197,24 @@ func decideLCABranchTSFromBranchDAG(
 		return
 	}
 
+	var sourceOrigin, targetOrigin pickRestoreOrigin
+	if boundedPick && protectConflictMode && tarTableID != baseTableID {
+		origins, readErr := readBranchRestoreOrigins(ctx, bh, types.TS{},
+			plan2.SnapshotTableID(tblStuff.tarRel.GetTableDef(ctx)),
+			plan2.SnapshotTableID(tblStuff.baseRel.GetTableDef(ctx)))
+		if readErr != nil {
+			return branchInfo, readErr
+		}
+		sourceOrigin, targetOrigin = origins[0], origins[1]
+	}
+	protectRestoredPick := sourceOrigin.present || targetOrigin.present
 	wholePath := func(lineageID, endpointID uint64) ([]uint64, []types.TS, []bool, []bool, error) {
 		ids, cloneTSs, ok := dag.PathFromRoot(lineageID)
 		if !ok {
+			if protectRestoredPick && dag.Exists(lineageID) {
+				return nil, nil, nil, nil, moerr.NewInternalErrorNoCtxf(
+					"data branch: incomplete lineage path for table %d", endpointID)
+			}
 			return []uint64{endpointID}, []types.TS{{}}, []bool{false}, nil, nil
 		}
 		if len(ids) == 0 || ids[len(ids)-1] != endpointID {
@@ -4225,6 +4254,12 @@ func decideLCABranchTSFromBranchDAG(
 		branchInfo.pathFromLCAToBase = []uint64{baseTableID}
 		branchInfo.pathFromLCAToBaseTS = []types.TS{{}}
 		branchInfo.pathFromLCAToBaseLineageOnly = []bool{false}
+	}
+	if protectRestoredPick {
+		source, target := tblStuff.endpointIdentities(ctx, ses)
+		src := pickRestoreSide{source, tblStuff.tarRel, branchInfo.pathFromLCAToTar, branchInfo.pathFromLCAToTarTS}
+		dst := pickRestoreSide{target, tblStuff.baseRel, branchInfo.pathFromLCAToBase, branchInfo.pathFromLCAToBaseTS}
+		err = checkRestoredPickHistory(ctx, ses, bh, dag, src, dst, sourceOrigin, targetOrigin)
 	}
 	return
 }

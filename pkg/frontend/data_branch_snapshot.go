@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -369,6 +370,40 @@ func compactHistoricalAlterLineageWithBH(
 		}
 	}
 	return nil
+}
+
+// lookupPickForkParent tries the catalog views in which a logical fork's
+// parent can still be visible. A parent created in the same transaction as
+// its child first appears at the child's catalog commit.
+func lookupPickForkParent(ctx context.Context, ses FeSession, childID uint64, snapshot, forkSnapshot types.TS,
+	lookup func(types.TS) (bool, error),
+) (types.TS, error) {
+	for _, at := range []types.TS{snapshot, forkSnapshot} {
+		if at.IsEmpty() {
+			continue
+		}
+		if ok, err := lookup(at); ok || err != nil {
+			return at, err
+		}
+	}
+	if ses != nil && !forkSnapshot.IsEmpty() && forkSnapshot.LT(&snapshot) {
+		created, err := getTableCreationCommitTSByCollectChanges(
+			ctx, ses, catalog.System_Account, nil, childID, snapshot, forkSnapshot.Next(), false, true,
+		)
+		if err != nil {
+			// Collected catalog history can expire. Let protected PICK
+			// fail closed if the original root cannot be established.
+			if moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) || moerr.IsMoErrCode(err, moerr.ErrStaleRead) {
+				return types.TS{}, nil
+			}
+			return types.TS{}, err
+		}
+		if !created.IsEmpty() {
+			_, err = lookup(created)
+			return created, err
+		}
+	}
+	return types.TS{}, nil
 }
 
 // loadBranchDAGWithBH reads mo_branch_metadata under the sys account and

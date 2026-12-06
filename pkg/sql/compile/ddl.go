@@ -5170,6 +5170,14 @@ func (s *Scope) dropTableSingleResolved(
 	if err := dbSource.Delete(c.proc.Ctx, tblName); err != nil {
 		return err
 	}
+	// Internal COPY/TRUNCATE replaces the physical table under the same
+	// logical ID. Only an actual drop retires its provenance row.
+	if !isTemp && !needSkipDbs[dbName] && (!c.ignorePublish || databaseOwnsIndexCatalogCleanup) {
+		if err = c.runSqlWithSystemTenant(fmt.Sprintf("delete from mo_catalog.%s where logical_id=%d",
+			catalog.MO_BRANCH_ORIGIN, droppedObjectID)); err != nil && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return err
+		}
+	}
 	if !isTemp && !needSkipDbs[dbName] {
 		if err = c.deleteRolePrivilegesForDroppedRelation(droppedObjectID); err != nil {
 			return err

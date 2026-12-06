@@ -165,7 +165,8 @@ func TestSQLTaskOwnershipUpgradeFromReleasedCatalog(t *testing.T) {
 			return err
 		}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).WithWaitCommittedLogApplied())
 	}
-	ownershipStart := v4_0_7.Handler.ClusterUpgradeEntryCount() - 3
+	// The SQL task ownership entries start at index 14 in the append-only upgrade list.
+	const ownershipStart = 14
 	_, err = taskDB.ExecContext(ctx, "alter table mo_task.sql_task add column schedule_generation bigint not null default 2")
 	require.NoError(t, err)
 	require.ErrorContains(t, applyEntry(ownershipStart+1), "incompatible definition")

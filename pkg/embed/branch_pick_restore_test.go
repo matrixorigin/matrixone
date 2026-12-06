@@ -1,0 +1,436 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package embed
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cnservice"
+	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBoundedPickRestoreProtection(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		ctx := t.Context()
+		run := func(statements ...string) {
+			t.Helper()
+			for _, statement := range statements {
+				_, err := db.ExecContext(ctx, statement)
+				require.NoError(t, err, statement)
+			}
+		}
+		checkRows := func(table, want string) {
+			t.Helper()
+			var rows string
+			require.NoError(t, db.QueryRowContext(ctx,
+				"select coalesce(group_concat(concat_ws(':',k,v) order by k),'') from "+table).Scan(&rows))
+			require.Equal(t, want, rows)
+		}
+		run("create database pick_independent",
+			"create table pick_independent.old_fail(k int primary key,v int)",
+			"create table pick_independent.old_skip(k int primary key,v int)",
+			"create database pick_restored",
+			"begin",
+			"create table pick_restored.root(k int primary key,v int)",
+			"insert into pick_restored.root values(1,10),(2,20)",
+			"data branch create table pick_restored.src from pick_restored.root",
+			"data branch create table pick_restored.dst from pick_restored.root",
+			"delete from pick_restored.dst where k=2",
+			"commit",
+			"data branch create table pick_independent.linked from pick_restored.root",
+			"delete from pick_independent.linked where k=2",
+			"create snapshot pick_restore_state for database pick_restored",
+			"drop database pick_restored",
+			"restore database pick_restored {snapshot=pick_restore_state}",
+			"create table pick_restored.ordinary_clone clone pick_restored.src",
+			"alter table pick_restored.src modify column v int, algorithm=copy",
+			"create table pick_restored.fresh_fail(k int primary key,v int)",
+			"create table pick_restored.fresh_skip(k int primary key,v int)",
+			"begin",
+			"create table pick_restored.rebuilt(k int primary key,v int)",
+			"insert into pick_restored.rebuilt values(9,90)",
+			"alter table pick_restored.rebuilt modify column v int, algorithm=copy",
+			"commit",
+			"alter table pick_restored.src modify column v int, algorithm=copy",
+			"create snapshot pick_restore_lo for account sys",
+			"update pick_restored.src set v=52 where k=2",
+			"insert into pick_restored.src values(3,80)",
+			"create snapshot pick_restore_hi for account sys")
+		const pick = "data branch pick pick_restored.src into pick_restored."
+		const window = " between snapshot pick_restore_lo and pick_restore_hi"
+		for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+			_, err := db.ExecContext(ctx, pick+"dst"+window+mode)
+			checkRows("pick_restored.dst", "1:10")
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+		}
+		for _, tc := range []struct{ table, mode string }{
+			{"old_fail", ""},
+			{"old_skip", " when conflict skip"},
+		} {
+			table := "pick_independent." + tc.table
+			run("data branch pick pick_restored.src into " + table + window + tc.mode)
+			checkRows(table, "2:52,3:80")
+		}
+		_, err = db.ExecContext(ctx, "data branch pick pick_restored.src into pick_independent.linked"+window+" when conflict skip")
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		checkRows("pick_independent.linked", "1:10")
+		run(pick + "ordinary_clone" + window + " when conflict skip")
+		checkRows("pick_restored.ordinary_clone", "1:10,2:20,3:80")
+		run(pick+"fresh_fail"+window, pick+"fresh_skip"+window+" when conflict skip")
+		checkRows("pick_restored.fresh_fail", "2:52,3:80")
+		checkRows("pick_restored.fresh_skip", "2:52,3:80")
+		run(pick + "rebuilt" + window + " when conflict skip")
+		checkRows("pick_restored.rebuilt", "2:52,3:80,9:90")
+		run(pick + "dst" + window + " when conflict accept")
+		checkRows("pick_restored.dst", "1:10,2:52,3:80")
+		run("drop snapshot pick_restore_hi", "drop snapshot pick_restore_lo",
+			"drop snapshot pick_restore_state", "drop database pick_restored", "drop database pick_independent")
+	})
+}
+
+func TestBoundedPickRestoreDeepLineage(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		exec, query := branchClearSQL(t, db)
+
+		exec("create database pick_deep_chain")
+		exec("create table pick_deep_chain.root(k int primary key,v int)")
+		exec("insert into pick_deep_chain.root values(1,10),(2,20)")
+		exec("create database pick_deep_restore")
+		exec("data branch create table pick_deep_restore.src from pick_deep_chain.root")
+		exec("data branch create table pick_deep_restore.dst from pick_deep_chain.root")
+		exec("delete from pick_deep_restore.dst where k=2")
+
+		// Seed retired ancestors above the real root so only the two
+		// surviving branches need to be created and restored through SQL.
+		var rootID uint64
+		require.NoError(t, db.QueryRowContext(t.Context(),
+			"select rel_id from mo_catalog.mo_tables where account_id=0 and reldatabase='pick_deep_chain' and relname='root'").Scan(&rootID))
+		const firstRetiredID, retiredCount = uint64(1 << 60), 1024
+		catalogExec := cn.RawService().(cnservice.Service).GetSQLExecutor()
+		execCatalog := func(ctx context.Context, stmt string) error {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			res, err := catalogExec.Exec(ctx, stmt, executor.Options{}.
+				WithAccountID(catalog.System_Account).WithWaitCommittedLogApplied())
+			res.Close()
+			return err
+		}
+		metadataTable := "mo_catalog." + catalog.MO_BRANCH_METADATA
+		removeAncestry := fmt.Sprintf("delete from %s where table_id=%d or table_id between %d and %d",
+			metadataTable, rootID, firstRetiredID, firstRetiredID+retiredCount-1)
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+			defer cancel()
+			require.NoError(t, execCatalog(ctx, removeAncestry))
+			_, err := db.ExecContext(ctx, "drop database pick_deep_chain")
+			require.NoError(t, err)
+		}()
+		var values []string
+		child, cloneTS := rootID, time.Now().UnixNano()
+		for parent := firstRetiredID; parent < firstRetiredID+retiredCount; parent++ {
+			values = append(values, fmt.Sprintf("(%d,%d,%d,0,'table',%t)", child, cloneTS, parent, child != rootID))
+			child = parent
+			cloneTS--
+		}
+		require.NoError(t, execCatalog(t.Context(), "insert into "+metadataTable+
+			" (table_id,clone_ts,p_table_id,creator,level,table_deleted) values "+strings.Join(values, ",")))
+		exec("create snapshot pick_deep_state for database pick_deep_restore")
+		exec("drop database pick_deep_restore")
+		exec("restore database pick_deep_restore {snapshot=pick_deep_state}")
+
+		const target = "select k,v from pick_deep_restore.dst order by k"
+		want := [][]string{{"1", "10"}}
+		require.Equal(t, want, query(target, 2))
+		exec("create snapshot pick_deep_lo for account sys")
+		exec("update pick_deep_restore.src set v=52 where k=2")
+		exec("create snapshot pick_deep_hi for account sys")
+		const pick = "data branch pick pick_deep_restore.src into pick_deep_restore.dst between snapshot pick_deep_lo and pick_deep_hi"
+		for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+			_, err := db.ExecContext(t.Context(), pick+mode)
+			require.Equal(t, want, query(target, 2), "PICK mode %q changed the destination", mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+		}
+		exec(pick + " when conflict accept")
+		require.Equal(t, [][]string{{"1", "10"}, {"2", "52"}}, query(target, 2))
+
+		exec("drop snapshot pick_deep_hi")
+		exec("drop snapshot pick_deep_lo")
+		exec("drop snapshot pick_deep_state")
+		exec("drop database pick_deep_restore")
+	})
+}
+
+func TestBoundedPickTenantSnapshotAfterGC(t *testing.T) {
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
+	c, err := NewCluster(WithTesting(), WithCNCount(1), WithPreStart(func(svc ServiceOperator) {
+		adjustBasicClusterService(svc)
+		if svc.ServiceType() == metadata.ServiceType_TN {
+			svc.Adjust(func(cfg *ServiceConfig) {
+				tn := cfg.TN_please_use_getTNServiceConfig
+				if tn == nil {
+					tn = cfg.TNCompatible
+				}
+				tn.GCCfg.CatalogGCInterval.Duration = time.Second
+				tn.GCCfg.ScanGCInterval.Duration = 2 * time.Second
+				tn.GCCfg.GCTTL.Duration = time.Millisecond
+				tn.GCCfg.GCInMemoryTTL.Duration = time.Millisecond
+				tn.Ckp.IncrementalInterval.Duration = 2 * time.Second
+			})
+		}
+	}))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		require.NoError(t, c.Close())
+		require.NoError(t, os.RemoveAll(c.(*cluster).options.dataPath))
+	})
+	require.NoError(t, c.Start())
+	cn, err := c.GetCNService(0)
+	require.NoError(t, err)
+	admin := recoverySQLClient(t, cn)
+	defer admin.Close()
+	sysExec, sysQuery := branchClearSQL(t, admin)
+	sysExec("create account pick_tenant admin_name 'admin' identified by '111'")
+	sysExec("create database pick_gc")
+	tenant := recoverySQLClientWithUser(t, cn, "pick_tenant#admin")
+	defer tenant.Close()
+	exec, query := branchClearSQL(t, tenant)
+	exec("create database pick_gc_data")
+	exec("create table pick_gc_data.root(k int primary key,v int)")
+	exec("insert into pick_gc_data.root values(1,10),(2,20)")
+	exec("data branch create table pick_gc_data.src from pick_gc_data.root")
+	exec("data branch create table pick_gc_data.dst from pick_gc_data.root")
+	exec("delete from pick_gc_data.dst where k=2")
+	const flush = "select mo_ctl('dn','flush','mo_catalog.mo_branch_metadata')"
+	const branchObjects = "select object_name from metadata_scan('mo_catalog.mo_branch_metadata','table_id') m"
+	sysExec(flush)
+	snapshotObjects := sysQuery(branchObjects, 1)
+	require.NotEmpty(t, snapshotObjects)
+	sysExec("create snapshot pick_tenant_state for account pick_tenant")
+	exec("drop database pick_gc_data")
+	// Add a second data object so the merge can retire the object visible in
+	// the tenant snapshot even when the dropped forks leave only tombstones.
+	sysExec("create table pick_gc.root(k int primary key)")
+	sysExec("data branch create table pick_gc.branch from pick_gc.root")
+	sysExec(flush)
+	sysExec("select mo_ctl('dn','inspect','merge trigger -t mo_catalog.mo_branch_metadata --kind l0 --l0-oneshot')")
+	for deadline := time.Now().Add(45 * time.Second); ; {
+		currentObjects := sysQuery(branchObjects, 1)
+		stillVisible := slices.ContainsFunc(snapshotObjects, func(old []string) bool {
+			return slices.ContainsFunc(currentObjects, func(current []string) bool {
+				return current[0] == old[0]
+			})
+		})
+		if !stillVisible {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "the branch metadata merge did not retire the snapshot objects")
+		time.Sleep(200 * time.Millisecond)
+	}
+	gcCtx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	assertDiskGCReclaimsProbe(t, gcCtx, admin, c, branchRestartScenario{
+		database: "pick_gc", reclaimProbeTable: "probe",
+	})
+	for _, object := range snapshotObjects {
+		require.FileExists(t, filepath.Join(c.(*cluster).options.dataPath, "s3", object[0]))
+	}
+
+	sysExec("restore account pick_tenant {snapshot='pick_tenant_state'}")
+	const target = "select k,v from pick_gc_data.dst order by k"
+	require.Equal(t, [][]string{{"1", "10"}}, query(target, 2))
+	exec("create table pick_gc_data.independent(k int primary key,v int)")
+	exec("insert into pick_gc_data.independent values(9,90)")
+	exec("create snapshot pick_tenant_lo for account")
+	exec("update pick_gc_data.src set v=52 where k=2")
+	exec("insert into pick_gc_data.src values(3,80)")
+	exec("create snapshot pick_tenant_hi for account")
+	const pick = "data branch pick pick_gc_data.src into pick_gc_data.dst between snapshot pick_tenant_lo and pick_tenant_hi"
+	for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+		_, err := tenant.ExecContext(t.Context(), pick+mode)
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		require.Equal(t, [][]string{{"1", "10"}}, query(target, 2))
+	}
+	exec("data branch pick pick_gc_data.src into pick_gc_data.independent between snapshot pick_tenant_lo and pick_tenant_hi when conflict fail")
+	require.Equal(t, [][]string{{"2", "52"}, {"3", "80"}, {"9", "90"}},
+		query("select k,v from pick_gc_data.independent order by k", 2))
+	exec(pick + " when conflict accept")
+	require.Equal(t, [][]string{{"1", "10"}, {"2", "52"}, {"3", "80"}}, query(target, 2))
+}
+
+func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+		conn, err := db.Conn(t.Context())
+		require.NoError(t, err)
+		defer conn.Close()
+		run := func(statements ...string) {
+			t.Helper()
+			for _, statement := range statements {
+				_, err := conn.ExecContext(t.Context(), statement)
+				require.NoError(t, err, statement)
+			}
+		}
+		rows := func(table, want string) {
+			t.Helper()
+			var got string
+			require.NoError(t, conn.QueryRowContext(t.Context(),
+				"select coalesce(group_concat(concat_ws(':',k,v) order by k),'') from "+table).Scan(&got))
+			require.Equal(t, want, got, table)
+		}
+		run("create database pick_lost_root", "use pick_lost_root",
+			"begin",
+			"create table root(k int primary key,v int)",
+			"insert into root values(1,10),(2,20)",
+			"data branch create table src from root",
+			"data branch create table dst from root",
+			"delete from dst where k=2",
+			"commit",
+			"drop table root",
+			"create snapshot pick_lost_state for database pick_lost_root",
+			"drop database pick_lost_root",
+			"restore database pick_lost_root {snapshot=pick_lost_state}",
+			"drop snapshot pick_lost_state",
+			"use pick_lost_root")
+		rows("dst", "1:10")
+		run("alter table src drop column v, add column v int default 17, algorithm=copy",
+			"alter table src modify column v int, algorithm=copy")
+		rows("src", "1:17,2:17")
+		var retained uint64
+		require.NoError(t, conn.QueryRowContext(t.Context(), "select count(*) from mo_catalog.mo_snapshots "+
+			"where kind='branch' and database_name='pick_lost_root' and table_name='src'").Scan(&retained))
+		require.Zero(t, retained)
+
+		run("data branch create table child from src",
+			"create table independent_fail(k int primary key,v int)",
+			"create table independent_skip(k int primary key,v int)",
+			"create snapshot pick_lost_lo for account sys",
+			"update src set v=52 where k=2",
+			"insert into src values(3,80)",
+			"update child set v=62 where k=2",
+			"create snapshot pick_lost_hi for account sys")
+		const window = " between snapshot pick_lost_lo and pick_lost_hi"
+		for _, tc := range []struct{ source, mode string }{
+			{"src", ""},
+			{"src", " when conflict fail"},
+			{"src", " when conflict skip"},
+			{"child", " when conflict skip"},
+		} {
+			_, err := conn.ExecContext(t.Context(), "data branch pick "+tc.source+" into dst"+window+tc.mode)
+			require.ErrorContains(t, err, "branch history unavailable after restore")
+			rows("dst", "1:10")
+		}
+		run("data branch pick src into independent_fail"+window,
+			"data branch pick src into independent_skip"+window+" when conflict skip")
+		rows("independent_fail", "2:52,3:80")
+		rows("independent_skip", "2:52,3:80")
+		run("truncate table dst")
+		_, err = conn.ExecContext(t.Context(), "data branch pick src into dst"+window+" when conflict skip")
+		require.ErrorContains(t, err, "branch history unavailable after restore")
+		rows("dst", "")
+		run("data branch pick src into dst" + window + " when conflict accept")
+		rows("dst", "2:52,3:80")
+		run("drop snapshot pick_lost_hi", "drop snapshot pick_lost_lo", "drop database pick_lost_root")
+	})
+}
+
+func TestBoundedPickBranchCreatedAfterRestore(t *testing.T) {
+	RunSingleCNBaseClusterTests(t, func(c Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		db := recoverySQLClient(t, cn)
+		defer db.Close()
+
+		for _, restored := range []bool{true, false} {
+			schema := "pick_late_restored"
+			if !restored {
+				schema = "pick_late_independent"
+			}
+			t.Run(schema, func(t *testing.T) {
+				ctx := t.Context()
+				conn, err := db.Conn(ctx)
+				require.NoError(t, err)
+				defer conn.Close()
+				run := func(statements ...string) {
+					t.Helper()
+					for _, statement := range statements {
+						_, err := conn.ExecContext(ctx, statement)
+						require.NoError(t, err, statement)
+					}
+				}
+				checkRows := func(want string) {
+					t.Helper()
+					var rows string
+					require.NoError(t, conn.QueryRowContext(ctx,
+						"select group_concat(concat_ws(':',k,v) order by k) from root").Scan(&rows))
+					require.Equal(t, want, rows)
+				}
+				a, b, lo, hi := schema+"_a", schema+"_b", schema+"_lo", schema+"_hi"
+				const createRoot = "create table root(k int primary key,v int)"
+				run("create database "+schema, "use "+schema, createRoot,
+					"insert into root values(1,10),(2,20)",
+					"create snapshot "+a+" for database "+schema,
+					"delete from root where k=2", "create snapshot "+b+" for database "+schema,
+					"drop database "+schema)
+				if restored {
+					run("restore database "+schema+" {snapshot="+b+"}", "use "+schema)
+				} else {
+					run("create database "+schema, "use "+schema, createRoot, "insert into root values(1,10)")
+				}
+				run("alter table root modify column v int, algorithm=copy",
+					"data branch create table src from root{snapshot='"+a+"'}",
+					"create snapshot "+lo+" for account sys",
+					"update src set v=52 where k=2", "insert into src values(3,80)",
+					"create snapshot "+hi+" for account sys")
+				checkRows("1:10")
+				pick := "data branch pick src into root between snapshot " + lo + " and " + hi
+				if restored {
+					for _, mode := range []string{"", " when conflict fail", " when conflict skip"} {
+						_, err := conn.ExecContext(ctx, pick+mode)
+						require.ErrorContains(t, err, "branch history unavailable after restore")
+						checkRows("1:10")
+					}
+					run(pick + " when conflict accept")
+				} else {
+					run(pick)
+				}
+				checkRows("1:10,2:52,3:80")
+				run("drop snapshot "+hi, "drop snapshot "+lo,
+					"drop snapshot "+b, "drop snapshot "+a, "drop database "+schema)
+			})
+		}
+	})
+}
