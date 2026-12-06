@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"sort"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -116,6 +117,13 @@ func (op *implPrefixIn) init(rvec *vector.Vector) {
 		}
 	}
 	op.vals = op.vals[:vlen]
+}
+
+func (op *implPrefixIn) doPrefixInConstVarbinary(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if !parameters[1].IsConst() {
+		return moerr.NewInvalidInput(proc.Ctx, "prefix_in requires a constant VARBINARY candidate")
+	}
+	return op.doPrefixIn(parameters, result, proc, length)
 }
 
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {

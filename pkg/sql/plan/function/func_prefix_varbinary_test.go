@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -31,13 +32,46 @@ func TestPrefixInVarbinaryCandidate(t *testing.T) {
 
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	fc := NewFunctionTestCase(proc, []FunctionTestInput{
-		NewFunctionTestInput(types.T_varchar.ToType(),
-			[]string{"\x00xy", "abc"}, []bool{false, false}),
-		NewFunctionTestInput(types.T_varbinary.ToType(),
-			[]string{"\x00"}, []bool{false}),
-	}, NewFunctionTestResult(types.T_bool.ToType(), false,
-		[]bool{true, false}, []bool{false, false}), newImplPrefixIn().doPrefixIn)
-	success, info := fc.RunAndFree()
-	require.True(t, success, info)
+	lhs := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	defer lhs.Free(proc.Mp())
+	for _, value := range []string{"\x00xy", "abc"} {
+		require.NoError(t, vector.AppendBytes(lhs, []byte(value), false, proc.Mp()))
+	}
+	rhs, err := vector.NewConstBytes(types.T_varbinary.ToType(), []byte{0}, lhs.Length(), proc.Mp())
+	require.NoError(t, err)
+	defer rhs.Free(proc.Mp())
+	require.True(t, rhs.IsConst())
+
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(lhs.Length()))
+	require.NoError(t, newImplPrefixIn().doPrefixInConstVarbinary(
+		[]*vector.Vector{lhs, rhs}, result, proc, lhs.Length(),
+	))
+	require.Equal(t, []bool{true, false},
+		vector.MustFixedColWithTypeCheck[bool](result.GetResultVector()))
+}
+
+func TestPrefixInRejectsNonConstantVarbinaryCandidate(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+
+	lhs := vector.NewVec(types.T_varchar.ToType(), proc.Mp())
+	defer lhs.Free(proc.Mp())
+	for _, value := range []string{"aa", "bb"} {
+		require.NoError(t, vector.AppendBytes(lhs, []byte(value), false, proc.Mp()))
+	}
+	rhs := vector.NewVec(types.T_varbinary.ToType(), proc.Mp())
+	defer rhs.Free(proc.Mp())
+	for _, value := range []string{"zz", "a"} {
+		require.NoError(t, vector.AppendBytes(rhs, []byte(value), false, proc.Mp()))
+	}
+
+	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
+	defer result.Free()
+	require.NoError(t, result.PreExtendAndReset(lhs.Length()))
+	err := newImplPrefixIn().doPrefixInConstVarbinary(
+		[]*vector.Vector{lhs, rhs}, result, proc, lhs.Length(),
+	)
+	require.ErrorContains(t, err, "constant")
 }
