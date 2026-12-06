@@ -105,10 +105,9 @@ func (builder *QueryBuilder) tightenIndexedEquality(node *plan.Node, expr *plan.
 	return selection
 }
 
-// deferredIndexedEqualityRows evaluates one already-admitted prefix candidate
-// in an isolated builder. Ordinary candidate construction owns stats and
-// snapshot establishment; this observation only reuses those products and
-// never publishes into the caller's plan.
+// deferredIndexedEqualityRows observes only stats and metadata already present
+// on the planning CN. A cache miss or unavailable snapshot declines without
+// deriving stats, subscribing a partition, or publishing into the caller's plan.
 func (builder *QueryBuilder) deferredIndexedEqualityRows(node *plan.Node, idxDef *plan.IndexDef, filterIdx []int32, scanSnapshot *plan.Snapshot) (uint64, uint64, bool) {
 	if node == nil || idxDef == nil || len(filterIdx) == 0 || builder.qry == nil || builder.isReusablePlan() {
 		return 0, 0, false
@@ -119,31 +118,21 @@ func (builder *QueryBuilder) deferredIndexedEqualityRows(node *plan.Node, idxDef
 	if !ok {
 		return 0, 0, false
 	}
-	trial := NewQueryBuilder(builder.qry.StmtType, builder.compCtx, builder.isPrepareStatement, false)
-	trial.qry.ExecutionDependentAccess = builder.qry.ExecutionDependentAccess
-	trial.planningInput = builder.planningInput
-	trial.optimizerHints = builder.optimizerHints
-	trial.nextBindTag = builder.nextBindTag
-	base := DeepCopyNode(node)
-	base.NodeId = 0
-	base.Children = nil
-	base.Stats = nil
-	trial.appendNode(base, NewBindContext(trial, nil))
 	var resolution TableResolution
-	_, idxNodeID := trial.applyIndexJoinWithResolution(idxDef, base, EqualIndexCondition, filterIdx, scanSnapshot, true, &resolution, true)
-	if idxNodeID < 0 || resolution.Borrow == nil {
+	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, &resolution)
+	if err != nil || idxObjRef == nil || idxTableDef == nil || resolution.Borrow == nil {
 		return 0, 0, false
 	}
-	idxNode := trial.qry.Nodes[idxNodeID]
-	if idxNode == nil || idxNode.TableDef == nil || len(idxNode.FilterList) != 1 {
-		return 0, 0, false
-	}
-	fn := idxNode.FilterList[0].GetF()
-	if fn == nil || fn.Func == nil || fn.Func.ObjName != "prefix_eq" || len(fn.Args) != 2 {
-		return 0, 0, false
-	}
-	stats := trial.getStatsInfoByTableID(idxNode.TableDef.TblId)
+	stats := builder.getStatsInfoByTableID(idxTableDef.TblId)
 	if stats == nil || stats.GetStats() == nil {
+		return 0, 0, false
+	}
+	idxFilter, err := builder.replaceEqualCondition(idxDef, node.FilterList, filterIdx, builder.nextBindTag+1, idxTableDef)
+	if err != nil {
+		return 0, 0, false
+	}
+	fn := idxFilter.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "prefix_eq" || len(fn.Args) != 2 {
 		return 0, 0, false
 	}
 	proc := builder.compCtx.GetProcess()
@@ -217,8 +206,8 @@ func (builder *QueryBuilder) applyDeferredPrefixIndexJoin(nodeID int32, node *pl
 	if _, ok := deferredPrefixCandidateWork(node, costCtx, candidate, idxDef, candidates, total); !ok {
 		return nodeID, -1, false
 	}
-	// A resolver failure after the trial must still decline to the base scan.
-	retID, idxNodeID := builder.applyIndexJoinWithResolution(idxDef, node, candidate.filterType, candidate.filterIdx, scanSnapshot, true, nil, true)
+	// Optional publication must still decline if the relation cannot be resolved.
+	retID, idxNodeID := builder.applyIndexJoinWithFallback(idxDef, node, candidate.filterType, candidate.filterIdx, scanSnapshot, true)
 	if idxNodeID == -1 {
 		return nodeID, -1, false
 	}

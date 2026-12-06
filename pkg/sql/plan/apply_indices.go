@@ -6399,12 +6399,6 @@ func (builder *QueryBuilder) applyIndexJoin(idxDef *IndexDef, node *plan.Node, f
 }
 
 func (builder *QueryBuilder) applyIndexJoinWithFallback(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot, sampled bool, keySetReservations ...*indexKeySetReservation) (int32, int32) {
-	return builder.applyIndexJoinWithResolution(idxDef, node, filterType, filterIdx, scanSnapshot, sampled, nil, false, keySetReservations...)
-}
-
-// applyIndexJoinWithResolution optionally exposes the ordinary relation borrow
-// to candidate-local observations. Existing callers keep the original path.
-func (builder *QueryBuilder) applyIndexJoinWithResolution(idxDef *IndexDef, node *plan.Node, filterType int, filterIdx []int32, scanSnapshot *Snapshot, sampled bool, resolution *TableResolution, optional bool, keySetReservations ...*indexKeySetReservation) (int32, int32) {
 	if node == nil {
 		return -1, -1
 	}
@@ -6412,14 +6406,14 @@ func (builder *QueryBuilder) applyIndexJoinWithResolution(idxDef *IndexDef, node
 		return node.NodeId, -1
 	}
 	idxTag := builder.genNewBindTag()
-	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, resolution)
+	idxObjRef, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(node.ObjRef, idxDef.IndexTableName, scanSnapshot, nil)
 	if err != nil {
-		if optional || (sampled || filterType == KeySetIndexCondition) && keySetPlanningControlError(builder.GetContext(), err) == nil {
+		if (sampled || filterType == KeySetIndexCondition) && keySetPlanningControlError(builder.GetContext(), err) == nil {
 			return node.NodeId, -1
 		}
 		panic(err)
 	}
-	if (sampled || optional) && (idxObjRef == nil || idxTableDef == nil) {
+	if sampled && (idxObjRef == nil || idxTableDef == nil) {
 		return node.NodeId, -1
 	}
 	if filterType == KeySetIndexCondition {

@@ -3330,6 +3330,7 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		value            int32
 		reverse          bool
 		residual         bool
+		cacheStats       bool
 		prefixCandidates uint64
 		prefixTotal      uint64
 		wantCandidates   uint64
@@ -3338,11 +3339,12 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 		wantPrefixCalls  int
 		wantCheaper      bool
 	}{
-		{name: "rare literal", value: 500, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "reversed rare literal", value: 500, reverse: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "residual predicate", value: 500, residual: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
-		{name: "hot literal stays on base scan", value: 1, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
-		{name: "missing observation falls back", value: 500, wantOK: false, wantPrefixCalls: 1},
+		{name: "rare literal", value: 500, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "reversed rare literal", value: 500, reverse: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "residual predicate", value: 500, residual: true, cacheStats: true, prefixCandidates: 240, prefixTotal: 100000, wantCandidates: 240, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: true},
+		{name: "hot literal stays on base scan", value: 1, cacheStats: true, prefixCandidates: 99760, prefixTotal: 100000, wantCandidates: 99760, wantTotal: 100000, wantOK: true, wantPrefixCalls: 1, wantCheaper: false},
+		{name: "missing observation falls back", value: 500, cacheStats: true, wantOK: false, wantPrefixCalls: 1},
+		{name: "stats cache miss does not fetch", value: 500, wantOK: false, wantPrefixCalls: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := NewMockOptimizer(true, testutil.NewProcess(t))
@@ -3384,6 +3386,14 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 				}
 			}
 			require.NotNil(t, idxDef)
+			if tc.cacheStats {
+				for _, idx := range tableDef.Indexes {
+					_, idxTableDef, err := builder.compCtx.ResolveIndexTableByRef(objRef, idx.IndexTableName, nil, nil)
+					require.NoError(t, err)
+					require.NotNil(t, idxTableDef)
+					ctx.GetStatsCache().Set(idxTableDef.TblId, newEqualityObservation(100000, 13))
+				}
+			}
 			colRefCnt := map[[2]int32]int{[2]int32{tag, 1}: 1}
 			if tc.residual {
 				colRefCnt[[2]int32{tag, 2}] = 1
@@ -3397,6 +3407,7 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 			beforeNodes := len(builder.qry.Nodes)
 			beforeStats := *node.Stats
 			beforeFilters := DeepCopyExprList(node.FilterList)
+			beforeTag := builder.nextBindTag
 			candidates, total, ok := builder.deferredIndexedEqualityRows(node, idxDef, []int32{0}, nil)
 			require.Equal(t, tc.wantOK, ok)
 			require.Equal(t, tc.wantCandidates, candidates)
@@ -3405,6 +3416,8 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 			require.Equal(t, beforeNodes, len(builder.qry.Nodes), "candidate evaluation must not publish into the original plan")
 			require.Equal(t, beforeStats, *node.Stats)
 			require.Equal(t, beforeFilters, node.FilterList)
+			require.Equal(t, beforeTag, builder.nextBindTag)
+			require.Zero(t, ctx.statsCalls, "cache-only observation must not fetch stats")
 			if !ok {
 				return
 			}
@@ -3415,6 +3428,45 @@ func TestDeferredIndexedEqualityUsesIndexPrefixObservation(t *testing.T) {
 			}
 			require.Equal(t, beforeStats, *node.Stats)
 			require.Equal(t, beforeFilters, node.FilterList)
+		})
+	}
+}
+
+type sampledJoinResolverErrorContext struct {
+	CompilerContext
+	err error
+}
+
+func (c *sampledJoinResolverErrorContext) ResolveIndexTableByRef(*planpb.ObjectRef, string, *planpb.Snapshot, *TableResolution) (*planpb.ObjectRef, *planpb.TableDef, error) {
+	return nil, nil, c.err
+}
+
+func TestSampledIndexJoinResolutionErrorsPreserveControl(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantPanic bool
+	}{
+		{name: "ordinary error falls back", err: fmt.Errorf("ordinary resolver failure")},
+		{name: "cancellation remains fatal", err: context.Canceled, wantPanic: true},
+		{name: "deadline remains fatal", err: context.DeadlineExceeded, wantPanic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := NewMockOptimizer(true, testutil.NewProcess(t))
+			ctx := &sampledJoinResolverErrorContext{CompilerContext: mock.CurrentContext(), err: tc.err}
+			builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, true)
+			node := &planpb.Node{NodeId: 7, ObjRef: &planpb.ObjectRef{}, TableDef: &planpb.TableDef{Pkey: &planpb.PrimaryKeyDef{PkeyColName: "id"}}}
+			idxDef := &planpb.IndexDef{IndexTableName: "idx", Parts: []string{"a"}}
+			call := func() (int32, int32) {
+				return builder.applyIndexJoinWithFallback(idxDef, node, EqualIndexCondition, []int32{0}, nil, true)
+			}
+			if tc.wantPanic {
+				require.PanicsWithValue(t, tc.err, func() { call() })
+				return
+			}
+			retID, idxNodeID := call()
+			require.Equal(t, node.NodeId, retID)
+			require.Equal(t, int32(-1), idxNodeID)
 		})
 	}
 }
