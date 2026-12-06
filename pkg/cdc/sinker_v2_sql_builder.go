@@ -269,7 +269,7 @@ func NewCDCStatementBuilder(
 		b.insertSuffix = buildUpsertSuffix(insertColNames)
 		if isMO {
 			for i, typ := range b.insertColTypes {
-				if b.insertAllowNonFinite[i] && (typ.Oid == types.T_float32 || typ.Oid == types.T_float64) {
+				if b.insertAllowNonFinite[i] && typ.Oid.IsFloat() && !typ.Oid.IsLowPrecisionFloat() {
 					b.exactFloatSlots = append(b.exactFloatSlots, i)
 				}
 			}
