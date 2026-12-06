@@ -48,6 +48,16 @@ func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vec
 	if n == 0 {
 		return nil
 	}
+	// A few groups index a two-lane local count directly (narrowDense).
+	if narrowDenseApplies(exec.state, false) {
+		var d narrowDense
+		d.countRows(groups)
+		vals := chunkArr[int64](exec.state[0].vecs[0])
+		for g := 1; g <= int(exec.state[0].length); g++ {
+			vals[g-1] += d.cnt[0][g] + d.cnt[1][g]
+		}
+		return nil
+	}
 
 	const slotEmpty = 0xFF
 	const maxSlots = 255

@@ -224,6 +224,78 @@ func TestDecimalChainExactScaleAlignment(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "2.46", vector.GetFixedAtNoTypeCheck[types.Decimal128](out, 0).Format(2))
 	require.Equal(t, types.T_decimal64, chain.nodes[0].typ.Oid)
+	// A leaf that must be rescaled keeps the declared-type kernels only.
+	require.Nil(t, chain.narrow)
+}
+
+// TestDecimalChainNarrowChunks checks the int64 path against the generic
+// executor over a batch whose second chunk has a row with an intermediate
+// product outside int64, and that only that chunk leaves the int64 path.
+func TestDecimalChainNarrowChunks(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	t.Cleanup(proc.Free)
+	ex, err := newTestDecimalAggregateExecutor(proc, decimalChargeTestPlan(t, proc))
+	require.NoError(t, err)
+	t.Cleanup(ex.Free)
+	chain, ok := ex.(*decimalChainExecutor)
+	require.True(t, ok)
+	require.NotNil(t, chain.narrow)
+
+	const rows = 3*decimalChainRows + 7
+	const wideRow = decimalChainRows + 41
+	input := batch.NewWithSize(3)
+	t.Cleanup(func() { input.Clean(proc.Mp()) })
+	max15 := int64(999_999_999_999_999)
+	for col := range 3 {
+		input.Vecs[col] = vector.NewVec(types.New(types.T_decimal64, 15, 2), proc.Mp())
+		for row := 0; row < rows; row++ {
+			// Mixed signs, including the extremes of DECIMAL(15,2).
+			v := int64((row*7919+col*104729)%200001) - 100000
+			switch {
+			case row == wideRow && col == 0:
+				v = max15
+			case row == wideRow && col == 1:
+				v = -max15 // 1 - l_discount is then about 1e15
+			case row%97 == 3:
+				v = -max15 * int64(col%2*2-1)
+			}
+			require.NoError(t, vector.AppendFixed(input.Vecs[col], types.Decimal64(v), false, proc.Mp()))
+		}
+	}
+	input.SetRowCount(rows)
+	out, err := ex.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	got := append([]types.Decimal256(nil), vector.MustFixedColNoTypeCheck[types.Decimal256](out)...)
+	generic, err := chain.root.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.Equal(t, vector.MustFixedColNoTypeCheck[types.Decimal256](generic), got)
+
+	// Which chunks the int64 path accepts: rows with |x| near 1e15 overflow
+	// it too, so use a batch whose only wide row is wideRow.
+	for col := range 3 {
+		vals := vector.MustFixedColNoTypeCheck[types.Decimal64](input.Vecs[col])
+		for row := range vals {
+			if row != wideRow {
+				vals[row] = types.Decimal64(int64(row%2001) - 1000)
+			}
+		}
+	}
+	for i := range chain.inputs {
+		if leaf := &chain.inputs[i]; !leaf.constant {
+			leaf.value = input.Vecs[leaf.leaf.(*ColumnExpressionExecutor).colIndex]
+		}
+	}
+	last := make([]int64, decimalChainRows)
+	for start := 0; start < rows; start += decimalChainRows {
+		count := min(decimalChainRows, rows-start)
+		wide := start <= wideRow && wideRow < start+count
+		require.Equal(t, !wide, chain.narrowChunk(start, count, last[:count]), "chunk at %d", start)
+	}
+	for i := range chain.inputs {
+		if !chain.inputs[i].constant {
+			chain.inputs[i].value = nil
+		}
+	}
 }
 
 func TestDecimalChainPreparationBounds(t *testing.T) {
