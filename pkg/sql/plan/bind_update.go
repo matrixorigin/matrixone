@@ -3948,6 +3948,12 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 					continue
 				}
 				updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+				// Generated contributions can still describe an earlier alias.
+				// Only the merged user inputs drive automatic ON UPDATE;
+				// generated expressions are recomputed after this decision.
+				if updatedCol.GeneratedCol != nil {
+					continue
+				}
 				oldPosD, hasOldD := candidateOldColName2Idx[ownerAlias+"."+updatedColName]
 				if !hasOldD {
 					continue
@@ -4488,6 +4494,12 @@ func (builder *QueryBuilder) mergeRepeatedPhysicalTargetAssignmentsWithUniqueFal
 				continue
 			}
 			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+			// Generated contributions can still describe an earlier alias.
+			// Only the merged user inputs drive automatic ON UPDATE;
+			// generated expressions are recomputed after this decision.
+			if updatedCol.GeneratedCol != nil {
+				continue
+			}
 			oldExpr := oldFinalColExpr(updatedColName)
 			newExpr := finalByCol[updatedColName]
 			if updatedCol.OnUpdate != nil && updatedCol.OnUpdate.Expr != nil {
@@ -5568,6 +5580,12 @@ func (builder *QueryBuilder) mergeSamePhysicalTargetAssignmentsAcrossTuples(
 				continue
 			}
 			updatedCol := tableDef.Cols[tableDef.Name2ColIndex[updatedColName]]
+			// Generated contributions can still describe an earlier alias.
+			// Only the merged user inputs drive automatic ON UPDATE;
+			// generated expressions are recomputed after this decision.
+			if updatedCol.GeneratedCol != nil {
+				continue
+			}
 			oldExpr := canonicalResultExpr(int32(tableDef.Name2ColIndex[updatedColName]))
 			newExpr := finalUpdatedExprs[updatedColName]
 			if updatedCol.OnUpdate != nil && updatedCol.OnUpdate.Expr != nil {
