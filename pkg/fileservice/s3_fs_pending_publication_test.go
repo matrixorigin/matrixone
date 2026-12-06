@@ -201,6 +201,7 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				MemoryCapacity: ptrTo[toml.ByteSize](0),
 			}, nil, false, false)
 			require.NoError(t, err)
+			fs.diskCache.prefetchRange = prefetchRangeConfig{}
 			unblock := func() {}
 			t.Cleanup(func() { unblock(); fs.Close(context.Background()) })
 			// Only these scenarios need the two ranges to cross the expensive
@@ -225,8 +226,8 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 					return err
 				}))
 			}
-			storage := &publicationReadStorage{ObjectStorage: fs.storage}
-			fs.storage = storage
+			storage := &publicationReadStorage{ObjectStorage: fs.server.raw}
+			fs.server.raw = storage
 			if mode == "partial-hit" {
 				warm := &IOVector{FilePath: object, Entries: []IOEntry{{Offset: 2048, Size: 3}}, Policy: SkipFullFilePreloads}
 				defer warm.Release()
@@ -243,12 +244,12 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 			release := make(chan struct{})
 			unblock = sync.OnceFunc(func() { close(release) })
 			var once sync.Once
-			var syncCalls int
+			// Cache files of prefetch objects and of the object may sync at once.
+			var syncCalls atomic.Int64
 			fs.diskCache.fileSync = func(*os.File) error {
 				once.Do(func() { close(started) })
 				<-release
-				syncCalls++
-				if mode == "publication-failure" && syncCalls == 1 {
+				if mode == "publication-failure" && syncCalls.Add(1) == 1 {
 					return errors.New("injected publication sync failure")
 				}
 				return nil
@@ -262,8 +263,7 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 			require.Equal(t, data[1024:1028], leader.Entries[0].Data)
 			require.Equal(t, int64(len(data)), storage.bytes.Load()-leaderBytes)
 			require.False(t, fs.ioMerger.IsMerging(fs.readMergeKey(leader)))
-			diskPath := fs.diskCache.pathForFile(object)
-			require.True(t, fs.diskCache.isUpdating(diskPath))
+			diskPath := fs.diskCache.wholePath(object, int64(len(data)))
 			require.NoFileExists(t, diskPath)
 			require.False(t, fs.diskCache.cache.Contains(diskPath))
 
@@ -291,8 +291,11 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 			before := storage.bytes.Load()
 			opensBefore := storage.opens.Load()
 			if mode == "cancel-between-entries" || mode == "error-between-entries" {
-				// A follower whose bytes no download covers reads them as bounded ranges.
-				fs.diskCache.finishDownload(diskPath, fs.diskCache.download(diskPath))
+				// A follower whose bytes no download covers, preloading no whole object,
+				// reads them as bounded ranges.
+				key := fs.diskCache.objectKey(object)
+				fs.diskCache.finishDownload(fs.diskCache.download(key), fs.diskCache.wholeFill(key, false))
+				follower.Policy |= SkipFullFilePreloads
 				readCtx, stop := context.WithCancel(context.Background())
 				defer stop()
 				secondRead := make(chan struct{})
@@ -305,8 +308,9 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 						if mode == "error-between-entries" {
 							return injected
 						}
-						<-ctx.Done()
-						return ctx.Err()
+						// The read is a prefetch object's, which outlives the cancelled read.
+						<-readCtx.Done()
+						return readCtx.Err()
 					}
 					return nil
 				}
@@ -317,7 +321,10 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 					unblock()
 					<-done
 				})
-				stop()
+				// The read fails with the second range's error, or is cancelled.
+				if mode == "cancel-between-entries" {
+					stop()
+				}
 				err := waitPendingPublicationResult(t, "cancelled follower read", done, stop, unblock)
 				if mode == "error-between-entries" {
 					require.ErrorIs(t, err, injected)
@@ -342,6 +349,7 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				if mode == "read-to-end" {
 					wantBytes = 4096
 					wantOpens = 1
+					require.Equal(t, int64(len(data))-secondOffset, follower.Entries[0].Size)
 				}
 				t.Logf("consumed_bytes=%d object_reads=%d", storage.bytes.Load()-before, storage.opens.Load()-opensBefore)
 				require.Equal(t, wantBytes, storage.bytes.Load()-before, "pending publication must not trigger another full-object read")
@@ -363,7 +371,6 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 				fs.FlushCache(ctx)
 				return ctx.Err()
 			}))
-			require.False(t, fs.diskCache.isUpdating(diskPath))
 			if mode == "publication-failure" {
 				require.NoFileExists(t, diskPath)
 				require.False(t, fs.diskCache.cache.Contains(diskPath))
@@ -377,7 +384,6 @@ func TestS3FSDefaultPolicyReadWhileFullObjectPublicationPending(t *testing.T) {
 					fs.FlushCache(ctx)
 					return ctx.Err()
 				}))
-				require.False(t, fs.diskCache.isUpdating(diskPath))
 			}
 			require.FileExists(t, diskPath)
 			cached, err := os.ReadFile(diskPath)

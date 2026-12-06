@@ -99,7 +99,7 @@ func (r *RemoteCache) Read(ctx context.Context, vector *IOVector) error {
 		}
 
 		cacheKey := fscache.CacheKey{
-			Path:   path.File,
+			Path:   cleanObjectPath(path.File),
 			Offset: entry.Offset,
 			Sz:     entry.Size,
 		}

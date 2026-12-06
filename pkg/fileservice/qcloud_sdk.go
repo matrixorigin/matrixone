@@ -15,8 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -27,7 +25,6 @@ import (
 	"net/url"
 	"os"
 	gotrace "runtime/trace"
-	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -48,6 +45,10 @@ type QCloudSDK struct {
 	copyCredentialDomain objectStorageCopyCredentialDomain
 	perfCounterSets      []*perfcounter.CounterSet
 	listMaxKeys          int
+	// baseURL is the base URL of the client.
+	baseURL *cos.BaseURL
+	// auth is the transport of the client, which signs its requests.
+	auth *cos.AuthorizationTransport
 }
 
 const (
@@ -102,25 +103,8 @@ func NewQCloudSDK(
 		)
 	}
 
-	// http client
-	httpClient := newHTTPClient(args)
-	httpClient.Transport = &cos.AuthorizationTransport{
-		SecretID:     keyID,
-		SecretKey:    keySecret,
-		SessionToken: sessionToken,
-		Transport:    httpClient.Transport,
-	}
-
-	// client
-	client := cos.NewClient(
-		&cos.BaseURL{BucketURL: baseURL},
-		httpClient,
-	)
-
-	// Disable COS SDK built-in retry — MatrixOne wraps all operations in
-	// its own DoWithRetry, and SDK retry would double the request count
-	// and stretch failure latency.
-	client.Conf.RetryOpt.Count = 0
+	cosBaseURL := &cos.BaseURL{BucketURL: baseURL}
+	client, auth := newQCloudClient(args, cosBaseURL, keyID, keySecret, sessionToken)
 
 	logutil.Info("new object storage",
 		zap.Any("sdk", "qcloud"),
@@ -145,6 +129,44 @@ func NewQCloudSDK(
 			keyID, keySecret, sessionToken,
 		),
 		perfCounterSets: perfCounterSets,
+		baseURL:         cosBaseURL,
+		auth:            auth,
+	}, nil
+}
+
+// newQCloudClient returns the client of baseURL and its transport, which signs the
+// requests with the credentials and sends them through an HTTP transport made from args.
+func newQCloudClient(args ObjectStorageArguments, baseURL *cos.BaseURL, secretID, secretKey, sessionToken string) (*cos.Client, *cos.AuthorizationTransport) {
+	httpClient := newHTTPClient(args)
+	auth := &cos.AuthorizationTransport{
+		SecretID:     secretID,
+		SecretKey:    secretKey,
+		SessionToken: sessionToken,
+		Transport:    httpClient.Transport,
+	}
+	httpClient.Transport = auth
+	client := cos.NewClient(baseURL, httpClient)
+	// Disable COS SDK built-in retry — MatrixOne wraps all operations in
+	// its own DoWithRetry, and SDK retry would double the request count
+	// and stretch failure latency.
+	client.Conf.RetryOpt.Count = 0
+	return client, auth
+}
+
+var _ objectStorageWithStreams = new(QCloudSDK)
+
+func (a *QCloudSDK) streamStorage(args ObjectStorageArguments) (ObjectStorage, error) {
+	secretID, secretKey, sessionToken := a.auth.GetCredential()
+	client, auth := newQCloudClient(args, a.baseURL, secretID, secretKey, sessionToken)
+	return &QCloudSDK{
+		name:                 a.name,
+		copySourceHost:       a.copySourceHost,
+		client:               client,
+		copyCredentialDomain: a.copyCredentialDomain,
+		perfCounterSets:      a.perfCounterSets,
+		listMaxKeys:          a.listMaxKeys,
+		baseURL:              a.baseURL,
+		auth:                 auth,
 	}, nil
 }
 
@@ -166,7 +188,6 @@ func (a *QCloudSDK) CopyObject(
 }
 
 var _ ObjectStorage = new(QCloudSDK)
-var _ ParallelMultipartWriter = new(QCloudSDK)
 
 func (a *QCloudSDK) List(
 	ctx context.Context,
@@ -330,16 +351,24 @@ func (a *QCloudSDK) Write(
 ) {
 	defer wrapSizeMismatchErr(&err)
 
-	if sizeHint != nil && *sizeHint < smallObjectThreshold {
-		data, err := io.ReadAll(r)
+	seeker, seekable := r.(io.Seeker)
+	if !seekable || sizeHint == nil || *sizeHint < smallObjectThreshold {
+		body, size, err := bodyOf(r)
 		if err != nil {
 			return err
+		}
+		// A reader that cannot be read again is sent only when it holds sizeHint bytes.
+		if !seekable && sizeHint != nil && size != *sizeHint {
+			return moerr.NewSizeNotMatchNoCtx(key)
+		}
+		if sizeHint == nil {
+			sizeHint = &size
 		}
 		_, err = DoWithRetryContext(ctx, "write", func() (int, error) {
 			return 0, a.putObject(
 				ctx,
 				key,
-				bytes.NewReader(data),
+				io.NewSectionReader(body, 0, size),
 				sizeHint,
 				expire,
 			)
@@ -349,18 +378,6 @@ func (a *QCloudSDK) Write(
 		}
 
 	} else {
-		seeker, ok := r.(io.Seeker)
-		if !ok {
-			err := a.WriteMultipartParallel(ctx, key, r, sizeHint, &ParallelMultipartOption{
-				PartSize:    defaultParallelMultipartPartSize,
-				Concurrency: 1,
-				Expire:      expire,
-			})
-			if err != nil {
-				return err
-			}
-			return nil
-		}
 		offset, err := seeker.Seek(0, io.SeekCurrent)
 		if err != nil {
 			return err
@@ -404,6 +421,7 @@ func isRetryableQCloudPutError(err error) bool {
 	return errors.As(err, &httpErr) && httpErr.Op == "Put" && errors.Is(httpErr.Err, io.EOF)
 }
 
+// SupportsParallelMultipart reports that COS takes writes in parts.
 func (a *QCloudSDK) SupportsParallelMultipart() bool {
 	return true
 }
@@ -416,14 +434,7 @@ func waitQCloudMultipartInitRetry(ctx context.Context, attempt int) error {
 	if delay > maxRetryInterval {
 		delay = maxRetryInterval
 	}
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return waitRetry(ctx, delay)
 }
 
 func (a *QCloudSDK) initiateMultipartUpload(
@@ -500,122 +511,52 @@ func (a *QCloudSDK) initiateMultipartUpload(
 	return nil, lastErr
 }
 
-func (a *QCloudSDK) WriteMultipartParallel(
-	ctx context.Context,
-	key string,
-	r io.Reader,
-	sizeHint *int64,
-	opt *ParallelMultipartOption,
-) (err error) {
-	defer wrapSizeMismatchErr(&err)
+var _ multipartStorage = new(QCloudSDK)
 
-	options := normalizeParallelOption(opt)
-	if sizeHint != nil {
-		r = &exactSizeReader{
-			R:        r,
-			Expected: *sizeHint,
-			Key:      key,
-		}
-		if *sizeHint < minMultipartPartSize {
-			return a.Write(ctx, key, r, sizeHint, options.Expire)
-		}
-		expectedParts := (*sizeHint + options.PartSize - 1) / options.PartSize
-		if expectedParts > maxMultipartParts {
-			return moerr.NewInternalErrorNoCtxf("too many parts for multipart upload: %d", expectedParts)
-		}
-	}
-
-	parentCtx := ctx
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	firstPart, err := readParallelUploadPart(ctx, r, options.PartSize)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
-	}
-	if firstPart == nil && errors.Is(err, io.EOF) {
-		size := int64(0)
-		return a.Write(ctx, key, bytes.NewReader(nil), &size, options.Expire)
-	}
-	if errors.Is(err, io.EOF) && int64(firstPart.n) < minMultipartPartSize {
-		data := make([]byte, firstPart.n)
-		copy(data, firstPart.buf[:firstPart.n])
-		size := int64(firstPart.n)
-		releaseParallelUploadPart(firstPart)
-		return a.Write(ctx, key, bytes.NewReader(data), &size, options.Expire)
-	}
-
+func (a *QCloudSDK) createMultipart(ctx context.Context, key string, expire *time.Time) (string, error) {
 	var expiresHeader string
-	if options.Expire != nil {
-		expiresHeader = options.Expire.UTC().Format(http.TimeFormat)
+	if expire != nil {
+		expiresHeader = expire.UTC().Format(http.TimeFormat)
 	}
-
-	initOpt := &cos.InitiateMultipartUploadOptions{
-		ObjectPutHeaderOptions: &cos.ObjectPutHeaderOptions{
-			Expires: expiresHeader,
-		},
-	}
-	output, createErr := a.initiateMultipartUpload(ctx, key, initOpt)
-	if createErr != nil {
-		releaseParallelUploadPart(firstPart)
-		return createErr
-	}
-
-	defer func() {
-		if err != nil {
-			// The upload context is normally canceled on the first part
-			// failure, but abort still needs a live context to remove the
-			// server-side multipart upload. Bound that detached cleanup so a
-			// broken COS endpoint cannot delay the original Write forever.
-			abortCtx, abortCancel := context.WithTimeoutCause(
-				context.WithoutCancel(parentCtx),
-				qcloudMultipartAbortTimeout,
-				context.DeadlineExceeded,
-			)
-			defer abortCancel()
-			if abortErr := a.abortMultipartUpload(abortCtx, key, output.UploadID); abortErr != nil {
-				logutil.Warn("failed to abort cos multipart upload",
-					zap.Error(abortErr))
-			}
-		}
-	}()
-
-	parts, err := uploadParallelParts(ctx, cancel, r, options, firstPart, func(ctx context.Context, num int32, part *parallelUploadPart) (cos.Object, error) {
-		uploadOpt := &cos.ObjectUploadPartOptions{ContentLength: int64(part.n)}
-		resp, uploadErr := DoWithRetryContext(ctx, "cos upload part", func() (*cos.Response, error) {
-			recordS3PutRequest(ctx, a.perfCounterSets...)
-			return a.client.Object.UploadPart(ctx, key, output.UploadID, int(num), bytes.NewReader(part.buf[:part.n]), uploadOpt)
-		}, maxRetryAttemps, IsRetryableError)
-		if uploadErr != nil {
-			return cos.Object{}, uploadErr
-		}
-		recordS3AcceptedBytes(ctx, int64(part.n), a.perfCounterSets...)
-		etag := ""
-		if resp != nil && resp.Header != nil {
-			etag = resp.Header.Get("ETag")
-		}
-		return cos.Object{PartNumber: int(num), ETag: etag}, nil
+	output, err := a.initiateMultipartUpload(ctx, key, &cos.InitiateMultipartUploadOptions{
+		ObjectPutHeaderOptions: &cos.ObjectPutHeaderOptions{Expires: expiresHeader},
 	})
 	if err != nil {
-		return err
+		return "", err
 	}
+	return output.UploadID, nil
+}
 
-	slices.SortFunc(parts, func(a, b cos.Object) int {
-		return cmp.Compare(a.PartNumber, b.PartNumber)
-	})
-
-	completeOpt := &cos.CompleteMultipartUploadOptions{
-		Parts: parts,
-	}
-	_, err = DoWithRetryContext(ctx, "cos complete multipart upload", func() (*cos.CompleteMultipartUploadResult, error) {
-		res, _, e := a.client.Object.CompleteMultipartUpload(ctx, key, output.UploadID, completeOpt)
-		return res, e
+func (a *QCloudSDK) uploadPart(ctx context.Context, key, uploadID string, num int32, body io.ReaderAt, size int64) (string, error) {
+	uploadOpt := &cos.ObjectUploadPartOptions{ContentLength: size}
+	resp, err := DoWithRetryContext(ctx, "cos upload part", func() (*cos.Response, error) {
+		recordS3PutRequest(ctx, a.perfCounterSets...)
+		return a.client.Object.UploadPart(ctx, key, uploadID, int(num), io.NewSectionReader(body, 0, size), uploadOpt)
 	}, maxRetryAttemps, IsRetryableError)
 	if err != nil {
-		return err
+		return "", err
 	}
+	recordS3AcceptedBytes(ctx, size, a.perfCounterSets...)
+	if resp != nil && resp.Header != nil {
+		return resp.Header.Get("ETag"), nil
+	}
+	return "", nil
+}
 
-	return nil
+func (a *QCloudSDK) completeMultipart(ctx context.Context, key, uploadID string, parts []multipartPart) error {
+	opt := &cos.CompleteMultipartUploadOptions{Parts: make([]cos.Object, len(parts))}
+	for i, p := range parts {
+		opt.Parts[i] = cos.Object{PartNumber: int(p.num), ETag: p.etag}
+	}
+	_, err := DoWithRetryContext(ctx, "cos complete multipart upload", func() (*cos.CompleteMultipartUploadResult, error) {
+		res, _, e := a.client.Object.CompleteMultipartUpload(ctx, key, uploadID, opt)
+		return res, e
+	}, maxRetryAttemps, IsRetryableError)
+	return err
+}
+
+func (a *QCloudSDK) abortMultipart(ctx context.Context, key, uploadID string) error {
+	return a.abortMultipartUpload(ctx, key, uploadID)
 }
 
 func (a *QCloudSDK) abortMultipartUpload(
@@ -788,8 +729,13 @@ func (a *QCloudSDK) getObjectWithIdentity(
 		min = ptrTo[int64](0)
 	}
 
+	retry := &bodyRetry{ctx: ctx}
 	return newRetryableReader(
 		func(offset int64) (io.ReadCloser, error) {
+			etag, err := retry.next()
+			if err != nil {
+				return nil, err
+			}
 			var rang string
 			if max != nil {
 				rang = fmt.Sprintf("bytes=%d-%d", offset, *max-1)
@@ -800,8 +746,11 @@ func (a *QCloudSDK) getObjectWithIdentity(
 				Range: rang,
 			}
 			if expected != nil && expected.VersionID == "" {
+				etag = expected.ETag
+			}
+			if etag != "" && (expected == nil || expected.VersionID == "") {
 				headers := make(http.Header)
-				headers.Set("If-Match", expected.ETag)
+				headers.Set("If-Match", etag)
 				opts.XOptionHeader = &headers
 			}
 
@@ -820,8 +769,13 @@ func (a *QCloudSDK) getObjectWithIdentity(
 						resp, err = a.client.Object.Get(ctx, key, opts)
 					}
 					if err != nil {
+						if etag != "" && expected == nil {
+							return nil, mapQCloudConditionalReadError(err)
+						}
 						return nil, err
 					}
+					retry.read(resp.Header.Get("ETag"))
+					noteObjectSize(ctx, responseObjectSize(resp.Header.Get("Content-Range"), resp.ContentLength, offset, max == nil))
 					return &readCloser{
 						r: resp.Body,
 						// A caller may stop after a boundary probe. Let the transport
