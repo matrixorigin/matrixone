@@ -118,30 +118,8 @@ func (f *metricWriterFactory) DrainMetricUploads(ctx context.Context, account, t
 	if !ok {
 		return nil
 	}
-	publisher := value.(*metricPublisher)
-	select {
-	case publisher.slot <- struct{}{}:
-		defer func() { <-publisher.slot }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	writer := metricFileWriter{fs: f.fs, publisher: publisher}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		retry := writer.startRetry(ctx, "", false)
-		if retry == nil {
-			return nil
-		}
-		if err := retry.wait(ctx); err != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(metricUploadRetryInterval):
-			}
-		}
-	}
+	writer := metricFileWriter{fs: f.fs, publisher: value.(*metricPublisher)}
+	return writer.drain(ctx)
 }
 
 func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, enableSqlWriter bool) table.WriterFactory {
