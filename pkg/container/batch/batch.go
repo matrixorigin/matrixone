@@ -877,6 +877,10 @@ func (bat *Batch) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, 
 // rows[i] (see Vector.Permute). A vector that appears in several columns is
 // permuted once.
 func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
+	return bat.PermuteWithPoolScratch(rows, m, nil)
+}
+
+func (bat *Batch) PermuteWithPoolScratch(rows []int64, m *mpool.MPool, scratch *vector.PermutationScratch) error {
 	if err := requireCompacted("Permute", bat); err != nil {
 		return err
 	}
@@ -898,7 +902,7 @@ func (bat *Batch) Permute(rows []int64, m *mpool.MPool) error {
 		} else if slices.Contains(bat.Vecs[:i], vec) {
 			continue
 		}
-		if err := vec.Permute(rows, m); err != nil {
+		if err := scratch.Permute(vec, rows, m); err != nil {
 			return err
 		}
 	}
