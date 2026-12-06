@@ -104,3 +104,86 @@ func TestCountBatchDenseState(t *testing.T) {
 		})
 	}
 }
+
+// TestCountFillMatchesRowCount checks BatchFill and BulkFill of COUNT(*) and
+// COUNT(col) against a count made row by row. It crosses the number of
+// groups, around the size that counts through local tables, with the batch
+// size, around the smallest batch that uses them and past the rows one set
+// of tables can hold, and with the column's NULLs: none, some, a constant,
+// and a constant NULL. Some rows are unmatched, and the batch starts at an
+// offset into the column.
+func TestCountFillMatchesRowCount(t *testing.T) {
+	const offset = 5
+	for _, mode := range []string{"star", "column", "nullable", "constant", "null"} {
+		for _, groupCount := range []int{1, 2, countLocalGroups - 1, countLocalGroups, countLocalGroups + 1, 300} {
+			for _, rows := range []int{
+				0, 1, countLocalMinRows - 1, countLocalMinRows, countLocalMinRows + 3,
+				255, 256, 257, 5*countLocalMaxRows + 5,
+			} {
+				mp := mpool.MustNewZero()
+				typ := types.T_int64.ToType()
+				var exec AggFuncExec
+				if mode == "star" {
+					exec = newCountStarExec(mp, AggIdOfCountStar, false, []types.Type{typ})
+				} else {
+					exec = newCountColumnExec(mp, AggIdOfCountColumn, false, []types.Type{typ})
+				}
+				require.NoError(t, exec.GroupGrow(groupCount))
+				var vec *vector.Vector
+				switch mode {
+				case "null":
+					vec = vector.NewConstNull(typ, rows+offset, mp)
+				case "constant":
+					var err error
+					vec, err = vector.NewConstFixed(typ, int64(7), rows+offset, mp)
+					require.NoError(t, err)
+				default:
+					vec = vector.NewVec(typ, mp)
+					require.NoError(t, vector.AppendFixedList(vec, make([]int64, rows+offset), nil, mp))
+					if mode == "nullable" {
+						for row := 0; row < rows+offset; row += 3 {
+							vec.GetNulls().Add(uint64(row))
+						}
+					}
+				}
+				groups := make([]uint64, rows)
+				want := make([]int64, groupCount)
+				for i := range groups {
+					// One group in a long run, then the others in turn.
+					group := uint64(1)
+					if i%7 != 0 {
+						group = uint64((i*31)%groupCount) + 1
+					}
+					if i%11 == 5 {
+						group = GroupNotMatched
+					}
+					groups[i] = group
+					if group != GroupNotMatched && (mode == "star" || !vec.IsNull(uint64(i+offset))) {
+						want[group-1]++
+					}
+				}
+				require.NoError(t, exec.BatchFill(offset, groups, []*vector.Vector{vec}))
+				// BulkFill counts the whole column into the last group.
+				require.NoError(t, exec.BulkFill(groupCount-1, []*vector.Vector{vec}))
+				for row := range rows + offset {
+					if mode == "star" || !vec.IsNull(uint64(row)) {
+						want[groupCount-1]++
+					}
+				}
+				results, err := exec.Flush()
+				require.NoError(t, err)
+				var got []int64
+				for _, result := range results {
+					got = append(got, vector.MustFixedColNoTypeCheck[int64](result)...)
+					require.False(t, result.HasNull())
+					result.Free(result.MPool())
+				}
+				require.Equal(t, want, got, "%s, %d groups, %d rows", mode, groupCount, rows)
+				vec.Free(mp)
+				exec.Free()
+				require.Zero(t, mp.CurrNB())
+				mpool.DeleteMPool(mp)
+			}
+		}
+	}
+}

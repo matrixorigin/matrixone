@@ -16,8 +16,8 @@ package aggexec
 
 import (
 	"math"
-	"slices"
 
+	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -44,67 +44,7 @@ func (exec *countStarExec) BulkFill(groupIndex int, vectors []*vector.Vector) er
 }
 
 func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	n := len(groups)
-	if n == 0 {
-		return nil
-	}
-
-	const slotEmpty = 0xFF
-	const maxSlots = 255
-	var slotOf [256]uint8
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
-	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
-
-rows:
-	for i := 0; i < n; i++ {
-		grp := groups[i]
-		if grp == GroupNotMatched {
-			continue
-		}
-		g := grp - 1
-		h := uint8(g) ^ uint8(g>>8)
-		for {
-			s := slotOf[h]
-			if s == slotEmpty {
-				if nSlots >= maxSlots {
-					// After a confirmed miss in the full local cache, avoid
-					// repeating a nearly full-table probe for each remaining row.
-					// COUNT additions compose with the pending local scatter.
-					exec.countGroupsDirect(groups[i:], 0, nil)
-					break rows
-				}
-				s = uint8(nSlots)
-				slotOf[h] = s
-				localGrps[nSlots] = g
-				localCnts[nSlots] = 1
-				nSlots++
-				break
-			}
-			if localGrps[s] == g {
-				localCnts[s]++
-				break
-			}
-			h++
-		}
-	}
-
-	lastX := -1
-	var vals []int64
-	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
-		x := int(g >> aggBatchSizeShift)
-		if x != lastX {
-			lastX = x
-			vals = chunkArr[int64](exec.state[x].vecs[0])
-		}
-		y := g & aggBatchSizeMask
-		vals[y] += localCnts[s]
-	}
+	exec.countRows(groups)
 	return nil
 }
 
@@ -166,13 +106,14 @@ func (exec *countColumnExec) Fill(groupIndex int, row int, vectors []*vector.Vec
 }
 
 func (exec *countColumnExec) BulkFill(groupIndex int, vectors []*vector.Vector) error {
-	if !exec.IsDistinct() {
-		return exec.BatchFill(
-			0,
-			slices.Repeat([]uint64{uint64(groupIndex + 1)}, vectors[0].Length()),
-			vectors)
+	if exec.IsDistinct() {
+		return exec.bulkFillDistinctArgs(groupIndex, vectors)
 	}
-	return exec.bulkFillDistinctArgs(groupIndex, vectors)
+	// Every row goes to one group, so the count is the rows that are not NULL.
+	x, y := exec.getXY(uint64(groupIndex))
+	vals := vector.MustFixedColNoTypeCheck[int64](exec.state[x].vecs[0])
+	vals[y] += int64(vectors[0].Length() - vectors[0].NullCount())
+	return nil
 }
 
 func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
@@ -180,73 +121,15 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 		return exec.batchFillArgs(offset, groups, vectors, true)
 	}
 
+	// A column without NULLs counts as COUNT(*) does. The NULL-aware loop
+	// runs only for a batch that has one.
 	vec := vectors[0]
-	n := len(groups)
-	if n == 0 {
-		return nil
-	}
-
-	const slotEmpty = 0xFF
-	const maxSlots = 255
-	var slotOf [256]uint8
-	var localCnts [maxSlots]int64
-	var localGrps [maxSlots]uint64
-	nSlots := 0
-
-	for i := range slotOf {
-		slotOf[i] = slotEmpty
-	}
-
-	hasNull := vec.HasNull()
-rows:
-	for i := 0; i < n; i++ {
-		grp := groups[i]
-		if grp == GroupNotMatched {
-			continue
-		}
-		if hasNull && vec.IsNull(uint64(i)+uint64(offset)) {
-			continue
-		}
-
-		g := grp - 1
-		h := uint8(g) ^ uint8(g>>8)
-		for {
-			s := slotOf[h]
-			if s == slotEmpty {
-				if nSlots >= maxSlots {
-					var nullable *vector.Vector
-					if hasNull {
-						nullable = vec
-					}
-					exec.countGroupsDirect(groups[i:], offset+i, nullable)
-					break rows
-				}
-				s = uint8(nSlots)
-				slotOf[h] = s
-				localGrps[nSlots] = g
-				localCnts[nSlots] = 1
-				nSlots++
-				break
-			}
-			if localGrps[s] == g {
-				localCnts[s]++
-				break
-			}
-			h++
-		}
-	}
-
-	lastX := -1
-	var vals []int64
-	for s := 0; s < nSlots; s++ {
-		g := localGrps[s]
-		x := int(g >> aggBatchSizeShift)
-		if x != lastX {
-			lastX = x
-			vals = chunkArr[int64](exec.state[x].vecs[0])
-		}
-		y := g & aggBatchSizeMask
-		vals[y] += localCnts[s]
+	switch {
+	case vec.IsConstNull():
+	case !vec.HasNull():
+		exec.countRows(groups)
+	default:
+		exec.countNonNullRows(groups, offset, vec.GetNulls().GetBitmap())
 	}
 	return nil
 }
@@ -255,14 +138,45 @@ func (exec *countColumnExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) e
 	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
 
-// countGroupsDirect is the full-local-cache fallback for non-DISTINCT COUNT.
-// A nil input means every matched row counts; otherwise retain SQL NULL checks.
-// Integer addition has the same result before or after the pending local counts
-// are scattered, so this does not alter COUNT's existing arithmetic semantics.
-func (ae *aggExec) countGroupsDirect(groups []uint64, offset int, input *vector.Vector) {
-	lastX := -1
-	var vals []int64
-	if input == nil {
+const (
+	// countLocalSlots is the size of a local table. Slot 0 takes the rows
+	// that do not count; slot g takes group id g.
+	countLocalSlots = 32
+	countLocalMask  = countLocalSlots - 1
+	// countLocalGroups is the largest state that BatchFill counts through
+	// local tables. With so few groups a group often repeats in adjacent
+	// rows, and each increment of a count in the state would wait for the
+	// store of the one before.
+	countLocalGroups = countLocalSlots - 1
+	// countLocalMinRows is the batch size from which the tables pay for
+	// their setup and merge.
+	countLocalMinRows = 16
+	// countLocalMaxRows keeps the uint16 counters of the four tables, which
+	// take the rows in turn, from wrapping.
+	countLocalMaxRows = 1 << 16
+)
+
+// countLocal reports whether BatchFill counts a batch of this many rows
+// through local tables.
+func (ae *aggExec) countLocal(rows int) bool {
+	return rows >= countLocalMinRows && len(ae.state) == 1 && ae.state[0].length <= countLocalGroups
+}
+
+// addLocalCounts adds the four local tables to the state.
+func (ae *aggExec) addLocalCounts(local *[4][countLocalSlots]uint16) {
+	vals := chunkArr[int64](ae.state[0].vecs[0])
+	for g := range vals[:ae.state[0].length] {
+		vals[g] += int64(local[0][g+1]) + int64(local[1][g+1]) + int64(local[2][g+1]) + int64(local[3][g+1])
+	}
+}
+
+// countRows adds one to the count of each group in groups that is matched.
+// It is the COUNT of a batch without NULLs: COUNT(*), and COUNT(col) when the
+// batch of col has none.
+func (ae *aggExec) countRows(groups []uint64) {
+	if !ae.countLocal(len(groups)) {
+		lastX := -1
+		var vals []int64
 		for _, group := range groups {
 			if group == GroupNotMatched {
 				continue
@@ -277,17 +191,72 @@ func (ae *aggExec) countGroupsDirect(groups []uint64, offset int, input *vector.
 		}
 		return
 	}
-	for row, group := range groups {
-		if group == GroupNotMatched || input.IsNull(uint64(offset+row)) {
-			continue
+	for len(groups) > 0 {
+		part := groups[:min(len(groups), countLocalMaxRows)]
+		groups = groups[len(part):]
+		var local [4][countLocalSlots]uint16
+		i := 0
+		for ; i+4 <= len(part); i += 4 {
+			local[0][part[i]&countLocalMask]++
+			local[1][part[i+1]&countLocalMask]++
+			local[2][part[i+2]&countLocalMask]++
+			local[3][part[i+3]&countLocalMask]++
 		}
-		g := group - 1
-		x := int(g >> aggBatchSizeShift)
-		if x != lastX {
-			lastX = x
-			vals = chunkArr[int64](ae.state[x].vecs[0])
+		for ; i < len(part); i++ {
+			local[0][part[i]&countLocalMask]++
 		}
-		vals[g&aggBatchSizeMask]++
+		ae.addLocalCounts(&local)
+	}
+}
+
+// countLocalKey is the local table slot of a row: its group, or slot 0 when
+// the row is NULL.
+func countLocalKey(nulls *bitmap.Bitmap, row uint64, group uint64) uint64 {
+	if nulls.Contains(row) {
+		return 0
+	}
+	return group & countLocalMask
+}
+
+// countNonNullRows adds one to the count of each group in groups that is
+// matched and whose row, offset+i, is not in nulls. It is the COUNT(col) of
+// a batch that has NULLs.
+func (ae *aggExec) countNonNullRows(groups []uint64, offset int, nulls *bitmap.Bitmap) {
+	if !ae.countLocal(len(groups)) {
+		lastX := -1
+		var vals []int64
+		for i, group := range groups {
+			if group == GroupNotMatched || nulls.Contains(uint64(offset+i)) {
+				continue
+			}
+			g := group - 1
+			x := int(g >> aggBatchSizeShift)
+			if x != lastX {
+				lastX = x
+				vals = chunkArr[int64](ae.state[x].vecs[0])
+			}
+			vals[g&aggBatchSizeMask]++
+		}
+		return
+	}
+	row := uint64(offset)
+	for len(groups) > 0 {
+		part := groups[:min(len(groups), countLocalMaxRows)]
+		groups = groups[len(part):]
+		var local [4][countLocalSlots]uint16
+		i := 0
+		for ; i+4 <= len(part); i += 4 {
+			local[0][countLocalKey(nulls, row, part[i])]++
+			local[1][countLocalKey(nulls, row+1, part[i+1])]++
+			local[2][countLocalKey(nulls, row+2, part[i+2])]++
+			local[3][countLocalKey(nulls, row+3, part[i+3])]++
+			row += 4
+		}
+		for ; i < len(part); i++ {
+			local[0][countLocalKey(nulls, row, part[i])]++
+			row++
+		}
+		ae.addLocalCounts(&local)
 	}
 }
 
