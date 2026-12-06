@@ -3046,7 +3046,8 @@ var supportedOperators = []FuncNew{
 			// cast_strict is internal assignment conversion. String targets
 			// reject over-width values; temporal targets preserve zero sentinels
 			// so the write boundary can apply the statement's SQL-mode policy.
-			if len(inputs) == 2 && isStrictAssignmentCastTarget(inputs[1].Oid) {
+			if len(inputs) == 2 && (isStrictAssignmentCastTarget(inputs[1].Oid) ||
+				inputs[1].Oid == types.T_int64 && (inputs[0].Oid == types.T_datetime || inputs[0].Oid == types.T_time)) {
 				if IfTypeCastSupported(inputs[0].Oid, inputs[1].Oid) {
 					return newCheckResultWithSuccess(0)
 				}

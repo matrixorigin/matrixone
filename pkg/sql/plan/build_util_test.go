@@ -1779,42 +1779,42 @@ func TestApplyGeneratedColumnAssignmentCastCompatibility(t *testing.T) {
 	require.Equal(t, "cast", ignore.GetF().GetFunc().GetObjName())
 }
 
-func TestGeneratedTemporalBigIntAssignmentRebind(t *testing.T) {
-	builder := NewQueryBuilder(plan.Query_SELECT, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
-	ctx := builder.GetContext()
-	source := &Expr{
-		Typ:  plan.Type{Id: int32(types.T_datetime), Scale: 3},
-		Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 1}},
-	}
+func TestGeneratedTemporalBigIntAssignmentBinding(t *testing.T) {
+	proc := newPlanTestProcess(t)
+	compiler := NewMockCompilerContext(true, proc)
+	ctx := compiler.GetContext()
 	target := plan.Type{Id: int32(types.T_int64)}
-	stored, err := makePlan2AssignmentCastExpr(ctx, source, target)
-	require.NoError(t, err)
-	require.True(t, isCastOverload(stored, 0))
-	for _, tc := range []struct {
-		name, origin, want string
-		ignore             bool
-	}{
-		{"implicit", "x", "cast_assign", false},
-		{"explicit temporal input", "cast(x as datetime(3))", "cast_assign", false},
-		{"ignore", "x", "cast_ignore", true},
-		{"legacy explicit result", "(cast(x as signed))", "cast", false},
-		{"unknown origin", "", "cast", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			expr, err := builder.buildGeneratedColumnAssignmentExpr(
-				&plan.GeneratedCol{Expr: stored, OriginString: tc.origin, IsStored: true}, tc.ignore)
+	for _, source := range []types.T{types.T_datetime, types.T_time} {
+		t.Run(source.String(), func(t *testing.T) {
+			base := &ColDef{Name: "x", Typ: plan.Type{Id: int32(source), Scale: 3}}
+			name := tree.NewUnresolvedColName("x")
+			def := &tree.ColumnTableDef{
+				Name:       tree.NewUnresolvedColName("g"),
+				Attributes: []tree.ColumnAttribute{&tree.AttributeGeneratedAlways{Expr: name}},
+			}
+			generated, err := buildGeneratedExpr(ctx, def, target, []*ColDef{base}, proc)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, expr.GetF().GetFunc().GetObjName())
-			require.True(t, isCastOverload(stored, 0), "catalog expression stays reusable")
+			root := generated.Expr.GetF()
+			require.Equal(t, "cast_strict", root.GetFunc().GetObjName())
+			legacy, err := makePlan2CastExpr(ctx, DeepCopyExpr(root.Args[0]), target)
+			require.NoError(t, err)
+			col := &ColDef{Name: "g", Typ: target, GeneratedCol: generated}
+			table := &plan.TableDef{Cols: []*ColDef{base, col}}
+
+			sensitive, err := AnalyzeTableDumpBindings(compiler, table, table)
+			require.NoError(t, err)
+			require.True(t, sensitive, "new archives must carry the rounding wrapper")
+
+			recovered, _, err := RecoverTableDumpV1Bindings(compiler, table)
+			require.NoError(t, err)
+			require.NotNil(t, recovered)
+			require.True(t, sameTableDumpBoundExpression(legacy, recovered.Cols[1].GeneratedCol.Expr))
+			sensitive, err = AnalyzeTableDumpBindings(compiler, table, recovered)
+			require.NoError(t, err)
+			require.False(t, sensitive, "a supplied legacy tree can be proved against the same SQL")
+			require.Equal(t, "cast_strict", col.GeneratedCol.Expr.GetF().GetFunc().GetObjName())
 		})
 	}
-
-	explicit, err := appendExplicitCastBeforeExpr(ctx, source, target)
-	require.NoError(t, err)
-	expr, err := builder.buildGeneratedColumnAssignmentExpr(
-		&plan.GeneratedCol{Expr: explicit, OriginString: "cast(x as signed)", IsStored: true}, false)
-	require.NoError(t, err)
-	require.Equal(t, explicit.GetF().GetFunc().GetObj(), expr.GetF().GetFunc().GetObj())
 }
 
 func TestAssignmentCastProtocolGate(t *testing.T) {

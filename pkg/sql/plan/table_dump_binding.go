@@ -727,6 +727,12 @@ func bindTableDumpExpression(ctx CompilerContext, def *planpb.TableDef, item tab
 		if exprReferencesColumn(bound.Expr, item.name, cols) {
 			return nil, moerr.NewInvalidInputf(ctx.GetContext(), "generated column '%s' cannot refer to itself", item.name)
 		}
+		// Rebind the legacy generated assignment using its original cast
+		// boundary. The caller still verifies the entire reconstructed tree
+		// against the catalog expression.
+		if isTemporalBigIntAssignmentWrapper(bound.Expr) && isCastOverload(item.expr, 0) {
+			return makePlan2CastExpr(bindCtx, bound.Expr.GetF().Args[0], bound.Expr.Typ)
+		}
 		return bound.Expr, nil
 	case "check":
 		wrapper := tableDumpBindContext{CompilerContext: ctx, ctx: bindCtx, increment: increment}
@@ -772,6 +778,12 @@ func tableDumpBoundExpressionNeedsNormalization(expr *planpb.Expr) bool {
 		return tableDumpBoundExpressionNeedsNormalization(lit.Src)
 	}
 	return false
+}
+
+func isTemporalBigIntAssignmentWrapper(expr *planpb.Expr) bool {
+	f := expr.GetF()
+	return f != nil && f.GetFunc().GetObjName() == "cast_strict" &&
+		len(f.Args) == 2 && f.Args[0] != nil && isTemporalBigIntAssignment(f.Args[0].Typ, expr.Typ)
 }
 
 func sameTableDumpBoundExpression(a, b *planpb.Expr) bool {
@@ -1613,6 +1625,7 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 						scope, declaration = target, item
 					}
 				}
+				declaration.expr = want
 				result, err := bindTableDumpExpression(ctx, scope, declaration, ast, increment, bindingMode, &dependency)
 				if fatal = ctx.GetContext().Err(); fatal != nil {
 					return nil, fatal
@@ -2000,6 +2013,25 @@ func analyzeTableDumpBindings(ctx CompilerContext, target, supplied *planpb.Tabl
 		}
 		if !parsed || !matched {
 			return false, moerr.NewInvalidInputNoCtxf("table dump cannot verify bound %s expression %s", item.kind, item.name)
+		}
+		if item.kind == "generated" && isTemporalBigIntAssignmentWrapper(want) {
+			if recovery == nil {
+				// New dumps carry the bound wrapper so SQL-only archives
+				// remain unambiguously in the truncating catalog era.
+				sensitive = true
+			} else {
+				candidate := recovery.expressions[i]
+				if candidate == nil {
+					candidate = want
+				}
+				if isTemporalBigIntAssignmentWrapper(candidate) {
+					legacy, err := makePlan2CastExpr(ctx.GetContext(), candidate.GetF().Args[0], candidate.Typ)
+					if err != nil {
+						return false, err
+					}
+					recovery.expressions[i] = legacy
+				}
+			}
 		}
 	}
 	return sensitive, nil

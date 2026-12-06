@@ -100,4 +100,16 @@ SELECT id,g FROM temporal_generated ORDER BY id;
 ➤ id[4,32,0]  ¦  g[-5,64,0]  𝄀
 1  ¦  20240102030500  𝄀
 2  ¦  20240102030406
+SET @saved_time_zone = @@time_zone;
+SET time_zone = '+00:00';
+CREATE TABLE temporal_timestamp_generated(id INT PRIMARY KEY, ts TIMESTAMP(3), v BIGINT AS (CAST(ts AS DATETIME(3))) VIRTUAL, s BIGINT AS (CAST(ts AS DATETIME(3))) STORED);
+INSERT INTO temporal_timestamp_generated(id,ts) VALUES (1,'2024-01-02 03:04:05.500');
+SELECT id,v,s,CAST(CAST(ts AS DATETIME(3)) AS SIGNED) AS explicit_cast FROM temporal_timestamp_generated ORDER BY id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  ¦  s[-5,64,0]  ¦  explicit_cast[-5,64,0]  𝄀
+1  ¦  20240102030406  ¦  20240102030406  ¦  20240102030406
+SET time_zone = '+01:00';
+SELECT id,v,s,CAST(CAST(ts AS DATETIME(3)) AS SIGNED) AS explicit_cast FROM temporal_timestamp_generated ORDER BY id;
+➤ id[4,32,0]  ¦  v[-5,64,0]  ¦  s[-5,64,0]  ¦  explicit_cast[-5,64,0]  𝄀
+1  ¦  20240102040406  ¦  20240102030406  ¦  20240102040406
+SET time_zone = @saved_time_zone;
 DROP DATABASE integer_assignment_rounding;
