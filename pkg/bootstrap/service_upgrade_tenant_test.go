@@ -179,7 +179,7 @@ func Test_asyncUpgradeTenantTask_SkipsTenantAtTargetVersion(t *testing.T) {
 			var taskReady atomic.Bool
 			var finalized atomic.Bool
 			var tenantVersionUpdated atomic.Bool
-			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*50)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 
 			sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
@@ -367,7 +367,7 @@ func Test_asyncUpgradeTenantTask_AutoCompletesDeletedTenantTasks(t *testing.T) {
 		func(rt runtime.Runtime) {
 			var finalized atomic.Bool
 			var deletedTasksReconciled atomic.Bool
-			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*20)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 
 			sqlExecutor := executor.NewMemExecutor(func(sql string) (executor.Result, error) {
@@ -426,6 +426,7 @@ func Test_asyncUpgradeTenantTask_AutoCompletesDeletedTenantTasks(t *testing.T) {
 			}, txnOperator)
 
 			s.asyncUpgradeTenantTask(ctx)
+			require.True(t, deletedTasksReconciled.Load())
 			require.True(t, finalized.Load())
 			require.Zero(t, h.callHandleTenantUpgrade.Load())
 		},

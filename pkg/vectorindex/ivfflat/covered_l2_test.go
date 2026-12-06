@@ -16,6 +16,7 @@ package ivfflat
 
 import (
 	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -127,6 +128,65 @@ func TestCoveredL2SearchCrossover(t *testing.T) {
 				require.Equal(t, int64(1), out.([]any)[0])
 				require.Equal(t, 1.25, dist[0])
 			}
+		})
+	}
+}
+
+func TestCoveredL2ReadsOnlyCertifiedPrefix(t *testing.T) {
+	native := runIvfCandidateSearch
+	t.Cleanup(func() { runIvfCandidateSearch = native })
+
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithMPool(t, "", mp)
+	defer proc.Free()
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	domain := make([]int64, 101)
+	for i := range domain {
+		domain[i] = int64(i + 1)
+	}
+	rt := vectorindex.RuntimeConfig{OrigFuncName: metric.DistFn_L2Distance, Limit: 4, Probe: 1,
+		RuntimeFilterData: integerSearchKeys(t, mp, domain...), BackgroundQueries: make([]*plan.Query, 1)}
+	cfg := vectorindex.IndexConfig{}
+	cfg.Ivfflat.Lists = 1
+	cfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	tbl := vectorindex.IndexTableConfig{DbName: "db", SrcTable: "src", EntriesTable: "entries",
+		PKey: "id", PKeyType: int32(types.T_int64), UpperBoundType: int8(plan.BoundType_INCLUSIVE),
+		CoveredScalar: &vectorindex.CoveredScalar{Column: "g", Type: int32(types.T_int64), Value: "1"}}
+	idx := &IvfflatSearchIndex[float32]{Version: 1}
+	for _, keep := range []int{0, 1, 2, 3, 4} {
+		t.Run(strconv.Itoa(keep), func(t *testing.T) {
+			innerPlan := &plan.Query{Steps: []int32{0}, Nodes: []*plan.Node{{}}}
+			runIvfCandidateSearch = func(_ *sqlexec.SqlProcess, _ string, _ []byte) (executor.Result, error) {
+				res := executor.Result{Mp: mp, LogicalPlan: innerPlan}
+				for _, first := range []int64{1, 3} {
+					second := first + 1
+					bat := batch.NewWithSize(5)
+					bat.Vecs[0] = testutil.MakeInt64Vector([]int64{first, second}, nil, mp)
+					bat.Vecs[1] = testutil.MakeFloat64Vector([]float64{float64(first * first), float64(second * second)}, nil, mp)
+					bat.Vecs[2] = testutil.MakeInt64Vector([]int64{1, 1}, nil, mp)
+					bat.Vecs[3] = testutil.MakeInt64Vector([]int64{1, 1}, nil, mp)
+					bat.Vecs[4] = testutil.MakeVarcharVector([]string{"a", "b"}, nil, mp)
+					bat.SetRowCount(2)
+					res.Batches = append(res.Batches, bat)
+				}
+				return res, nil
+			}
+			tbl.UpperBound = float64(keep)
+			ids, distances, err := idx.searchCoveredL2(sqlproc, cfg, tbl, []float32{0, 0}, rt, true)
+			require.NoError(t, err)
+			require.Len(t, ids, keep)
+			require.Len(t, distances, keep)
+			for i := range keep {
+				require.Equal(t, int64(i+1), ids[i])
+				require.Equal(t, float64(i+1), distances[i])
+			}
+			if keep == 0 {
+				// No Go result buffers should be allocated for the rejected rows.
+				require.Zero(t, cap(ids))
+				require.Zero(t, cap(distances))
+			}
+			require.Same(t, innerPlan, rt.BackgroundQueries[0])
+			require.Zero(t, mp.CurrNB())
 		})
 	}
 }
