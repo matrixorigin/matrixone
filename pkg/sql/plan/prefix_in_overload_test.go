@@ -81,6 +81,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Len(t, expr.GetF().Args, 3)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
 	})
 
 	t.Run("single_element_uses_row_function", func(t *testing.T) {
@@ -93,6 +94,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Len(t, expr.GetF().Args, 2)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
 	})
 
 	t.Run("scalar_uses_row_function", func(t *testing.T) {
@@ -100,6 +102,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
 		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+		require.False(t, ExprIsZonemappable(ctx, expr), "row-dependent prefix predicates cannot be evaluated from column extrema")
 	})
 
 	t.Run("constant_scalar_keeps_prefix_in", func(t *testing.T) {
@@ -107,6 +110,7 @@ func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "prefix_in", expr.GetF().Func.ObjName)
 		require.Equal(t, scalar.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+		require.True(t, ExprIsZonemappable(ctx, expr))
 	})
 
 	t.Run("fixed_literals_keep_shared_set", func(t *testing.T) {

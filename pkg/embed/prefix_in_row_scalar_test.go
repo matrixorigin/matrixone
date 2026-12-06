@@ -34,10 +34,21 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 		defer db.Close()
 		ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 		defer cancel()
+		defer func() {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cleanupCancel()
+			_, err := db.ExecContext(cleanupCtx, "drop database if exists prefix_row_scalar")
+			if err != nil {
+				t.Errorf("drop prefix_row_scalar: %v", err)
+			}
+		}()
 		for _, statement := range []string{
 			"create database prefix_row_scalar",
 			"create table prefix_row_scalar.t(id int primary key, k varchar(64), p varchar(64))",
 			"insert into prefix_row_scalar.t values (1,'abc','a'),(2,'abc',NULL),(3,'az','z'),(4,'zz','z')",
+			"create table prefix_row_scalar.persisted(id int primary key, k varchar(64), p varchar(64))",
+			"insert into prefix_row_scalar.persisted values (1,'a0','c'),(2,'bingo','b'),(3,'z0','x')",
+			"select mo_ctl('dn','flush','prefix_row_scalar.persisted')",
 		} {
 			_, err := db.ExecContext(ctx, statement)
 			require.NoError(t, err, statement)
@@ -101,6 +112,10 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			query string
 			want  []int
 		}{
+			// Both pairs of column extrema do not match, but the middle row does.
+			{name: "persisted_scalar", query: "select id from prefix_row_scalar.persisted where prefix_in(k,p) order by id", want: []int{2}},
+			{name: "persisted_list", query: "select id from prefix_row_scalar.persisted where prefix_in(k,(p,'never')) order by id", want: []int{2}},
+			{name: "persisted_like_oracle", query: "select id from prefix_row_scalar.persisted where k like concat(p,'%') order by id", want: []int{2}},
 			{name: "where", query: "select id from prefix_row_scalar.t where prefix_in(k,p) order by id", want: []int{1, 4}},
 			{name: "where_not", query: "select id from prefix_row_scalar.t where not prefix_in(k,p) order by id", want: []int{3}},
 			{name: "is_null", query: "select id from prefix_row_scalar.t where prefix_in(k,p) is null order by id", want: []int{2}},

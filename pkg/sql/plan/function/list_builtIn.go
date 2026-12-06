@@ -3115,8 +3115,9 @@ var supportedStringBuiltIns = []FuncNew{
 	// function `prefix_in_row`
 	{
 		functionId: PREFIX_IN_ROW,
-		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
-		layout:     STANDARD_FUNCTION,
+		// Paired column extrema do not bound row-wise prefix matches.
+		class:  plan.Function_STRICT,
+		layout: STANDARD_FUNCTION,
 		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
 			if len(inputs) == 2 {
 				return fixedDirectlyTypeMatch(overloads, inputs)
