@@ -42,6 +42,11 @@ LOG="$G_TS-$TEST_TYPE.log"
 UT_TIMEOUT=${UT_TIMEOUT:-"15"}
 UT_PARALLEL=${UT_PARALLEL:-"1"}
 HEAVY_RACE_PARALLEL=${HEAVY_RACE_PARALLEL:-"3"}
+# Light packages use dynamic ports or explicit port leases, so two independent
+# test binaries may own a cluster on an 8C16G runner. Keep heavy and exclusive
+# groups conservative unless their own resource budget is validated separately.
+LIGHT_CLUSTER_SLOTS=${LIGHT_CLUSTER_SLOTS:-"2"}
+HEAVY_CLUSTER_SLOTS=${HEAVY_CLUSTER_SLOTS:-"1"}
 PLAN_RACE_SHARDS=${PLAN_RACE_SHARDS:-"8"}
 SCA_REPORT="$G_WKSP/$G_TS-SCA-Report.out"
 UT_REPORT="$G_WKSP/$G_TS-UT-Report.out"
@@ -122,7 +127,7 @@ function run_plan_race_shards(){
 
     # Listing does not run tests, so the process exits before race-detector
     # state can accumulate. Use -race here so race-tagged tests are included.
-    LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+    MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
         CGO_CFLAGS="${CGO_CFLAGS}" \
         CGO_LDFLAGS="${CGO_LDFLAGS}" \
         go test ${GO_MODULE_MODE} -short -race -tags "${TAGS}" \
@@ -165,7 +170,7 @@ function run_plan_race_shards(){
         fi
         shard_patterns[shard]+=')$'
         logger "INF" "Run ${plan_package} race shard $(( shard + 1 ))/${PLAN_RACE_SHARDS} (${shard_counts[shard]} tests)"
-        LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
+        MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" \
             CGO_CFLAGS="${CGO_CFLAGS}" \
             CGO_LDFLAGS="${CGO_LDFLAGS}" \
             go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" \
@@ -229,7 +234,7 @@ function run_tests(){
 
     if [[ $SKIP_TESTS == 'race' ]]; then
         logger "INF" "Run UT packages with parallelism ${UT_PARALLEL} and process-lifecycle cluster admission"
-        LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" $test_scope > $UT_REPORT
+        MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" $test_scope > $UT_REPORT
         UT_TEST_STATUS=$?
     else
         logger "INF" "Run UT with race check"
@@ -241,6 +246,7 @@ function run_tests(){
         local serial_status=0
         local heavy_status=0
         local plan_status=0
+        local name value
 
         if ! [[ "${HEAVY_RACE_PARALLEL}" =~ ^[1-9][0-9]*$ ]] ||
             (( HEAVY_RACE_PARALLEL > 64 )); then
@@ -248,6 +254,14 @@ function run_tests(){
             UT_TEST_STATUS=1
             return 0
         fi
+        for name in LIGHT_CLUSTER_SLOTS HEAVY_CLUSTER_SLOTS; do
+            value="${!name}"
+            if ! [[ "${value}" =~ ^[1-4]$ ]]; then
+                logger "ERR" "${name} must be an integer from 1 through 4, got '${value}'"
+                UT_TEST_STATUS=1
+                return 0
+            fi
+        done
 
         if ! plan_package=$(go list ${GO_MODULE_MODE} ./pkg/sql/plan); then
             logger "ERR" "Failed to resolve ./pkg/sql/plan"
@@ -287,19 +301,19 @@ function run_tests(){
             ${heavy_test_scope})
 
         if [[ -n "${light_test_scope}" ]]; then
-            logger "INF" "Run light race-test packages with parallelism ${UT_PARALLEL}"
-            LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" -race $light_test_scope > $UT_REPORT
+            logger "INF" "Run light race-test packages with parallelism ${UT_PARALLEL} and ${LIGHT_CLUSTER_SLOTS} cluster admission slots"
+            MO_TEST_CLUSTER_ADMISSION_SLOTS=${LIGHT_CLUSTER_SLOTS} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${UT_PARALLEL} -timeout "${UT_TIMEOUT}m" -race $light_test_scope > $UT_REPORT
             light_status=$?
         else
             : > "${UT_REPORT}"
         fi
 
         logger "INF" "Run exclusive race-test packages serially"
-        LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" -race $serial_test_scope >> $UT_REPORT
+        MO_TEST_CLUSTER_ADMISSION_SLOTS=1 LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p 1 -timeout "${UT_TIMEOUT}m" -race $serial_test_scope >> $UT_REPORT
         serial_status=$?
 
-        logger "INF" "Run heavy race-test packages with parallelism ${HEAVY_RACE_PARALLEL}"
-        LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${HEAVY_RACE_PARALLEL} -timeout "${UT_TIMEOUT}m" -race $heavy_test_scope >> $UT_REPORT
+        logger "INF" "Run heavy race-test packages with parallelism ${HEAVY_RACE_PARALLEL} and ${HEAVY_CLUSTER_SLOTS} cluster admission slots"
+        MO_TEST_CLUSTER_ADMISSION_SLOTS=${HEAVY_CLUSTER_SLOTS} LD_LIBRARY_PATH="${LD_LIBRARY_PATH}" CGO_CFLAGS="${CGO_CFLAGS}" CGO_LDFLAGS="${CGO_LDFLAGS}" go test ${GO_MODULE_MODE} -short -v -json -tags "${TAGS}" -p ${HEAVY_RACE_PARALLEL} -timeout "${UT_TIMEOUT}m" -race $heavy_test_scope >> $UT_REPORT
         heavy_status=$?
 
         run_plan_race_shards "${plan_package}"

@@ -41,6 +41,7 @@ type testHAKClient struct {
 	closeErr   error
 	clusterErr error
 	closed     int
+	heartbeat  pb.CNStoreHeartbeat
 }
 
 func (client *testHAKClient) Close() error {
@@ -87,6 +88,7 @@ func (client *testHAKClient) GetBackupData(ctx context.Context) ([]byte, error) 
 }
 
 func (client *testHAKClient) SendCNHeartbeat(ctx context.Context, hb pb.CNStoreHeartbeat) (pb.CommandBatch, error) {
+	client.heartbeat = hb
 	return pb.CommandBatch{}, moerr.NewInternalErrorNoCtx("return_err")
 }
 

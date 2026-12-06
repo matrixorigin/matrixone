@@ -18,7 +18,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,9 +26,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/matrixorigin/matrixone/pkg/cnservice"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	"github.com/stretchr/testify/require"
@@ -37,12 +34,6 @@ import (
 
 func TestStarCountCombinesSealedBlocksAndReader(t *testing.T) {
 	dataDir := t.TempDir()
-	// TN flush 会写 transfer page。为此隔离包的本次测试创建新的临时文件服务。
-	tmpFS, err := fileservice.NewTestTmpFileService(defines.TmpFileServiceName,
-		filepath.Join(dataDir, "tmp-fs"), fileservice.TmpFileGCInterval)
-	require.NoError(t, err)
-	t.Cleanup(func() { tmpFS.Close(context.Background()) })
-
 	cluster, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithDataPath(dataDir))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })

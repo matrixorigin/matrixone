@@ -130,10 +130,7 @@ func (op *operator) Close() error {
 	op.Lock()
 	defer op.Unlock()
 
-	if op.state == stopped &&
-		op.reset.svc == nil &&
-		op.reset.stopper == nil &&
-		op.reset.fs == nil {
+	if op.state == stopped && !op.needsCleanupLocked() {
 		return nil
 	}
 
@@ -148,7 +145,7 @@ func (op *operator) Close() error {
 		op.reset.stopper.Stop()
 		op.reset.stopper = nil
 	}
-	if op.reset.fs != nil {
+	if (err == nil || !op.testing) && op.reset.fs != nil {
 		op.reset.fs.Close(context.Background())
 		op.reset.fs = nil
 	}
@@ -161,6 +158,10 @@ func (op *operator) Close() error {
 func (op *operator) needsCleanup() bool {
 	op.RLock()
 	defer op.RUnlock()
+	return op.needsCleanupLocked()
+}
+
+func (op *operator) needsCleanupLocked() bool {
 	return op.reset.svc != nil ||
 		op.reset.stopper != nil ||
 		op.reset.fs != nil
@@ -173,6 +174,9 @@ func (op *operator) Start() error {
 	if op.state == started {
 		return moerr.NewInvalidStateNoCtx("service already started")
 	}
+	if op.needsCleanupLocked() {
+		return moerr.NewInvalidStateNoCtx("service cleanup is incomplete")
+	}
 
 	if err := op.init(); err != nil {
 		return err
@@ -182,6 +186,8 @@ func (op *operator) Start() error {
 		context.Background(),
 		op.serviceType,
 		op.sid,
+		op.testing,
+		op.index,
 	)
 	if err != nil {
 		return err

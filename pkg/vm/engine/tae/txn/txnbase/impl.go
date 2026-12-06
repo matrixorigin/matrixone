@@ -43,6 +43,7 @@ func (txn *Txn) rollback1PC(ctx context.Context) (err error) {
 		txn.DoneWithErr(err, true)
 	}
 	txn.Wait()
+	defer txn.GetStore().CleanupRollbackFiles()
 	if err = txn.Mgr.DeleteTxn(txn.GetID()); err != nil {
 		return
 	}
@@ -76,6 +77,7 @@ func (txn *Txn) commit1PC(ctx context.Context) (err error) {
 		txn.DoneWithErr(err, true)
 	}
 	txn.Wait()
+	defer txn.GetStore().CleanupRollbackFiles()
 	if err = txn.Mgr.DeleteTxn(txn.GetID()); err != nil {
 		return
 	}

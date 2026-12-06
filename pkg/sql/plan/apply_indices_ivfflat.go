@@ -1614,6 +1614,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	// The explicit PRE producer below copies remainingFilters before ranking.
 	// If it enforces the complete source range, the reader must not round it again.
 	requireCoveredL2 := false
+	var postL2Predicate *plan.Expr
 	if builder.ivfPreSourceOwnsL2Range(ivfCtx, remainingFilters, distRange, asyncIndex) {
 		// PRE matches floating keys by numeric equality and reads current IVF
 		// entries. Keep the source sort when either can change row identity.
@@ -1629,6 +1630,19 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 		// A quantized or asynchronously maintained entry can straddle that bound.
 		quantization, _ := sonic.Get([]byte(ivfCtx.params), catalog.Quantization)
 		requireCoveredL2 = asyncIndex || quantization.Exists()
+		// Ordinary filtered searches already using IVF can keep the entries
+		// reader's Top-K when their only distance predicate is an upper bound.
+		// Keep the original plan choice for ordinary queries on explicit encodings.
+		ordinaryPost := ordinaryOrder && !ivfCtx.pushdownEnabled && !ivfCtx.isAutoMode &&
+			!requireCoveredL2 && len(remainingFilters) > 0
+		explicitPost := vecCtx.rankOption.GetMode() == "post" && requireCoveredL2
+		if len(includeColumns) == 0 && (ordinaryPost || explicitPost) && smallIvfPostL2Budget(ivfCtx, remainingFilters) {
+			postL2Predicate = ivfPostL2UpperPredicate(ivfCtx, filtersWithoutRange, distRange, asyncIndex)
+			if postL2Predicate != nil {
+				distRange = nil
+				requireCoveredL2 = false
+			}
+		}
 	}
 	// An explicit PRE with matching source-precision entries can apply the
 	// bound in the selected lists and project the SQL F32 distance. Decline
@@ -2202,23 +2216,30 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	projNode.Children[0] = sortByID
 
 	projectedScore := orderByScore[0].Expr
-	if projectsIvfOrderScore(projNode, childNode, orderExpr) {
-		f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
-		if f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex)) {
-			// Convert only the rows exposed by the final projection. POST
-			// filters and OFFSET may discard an overflowing candidate.
-			ref := &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), ObjName: "_ivf_f32_l2_score"}
-			args := []*plan.Expr{projectedScore}
-			if f64 {
-				ref.Obj = function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 1)
-				ref.ObjName = "_ivf_f64_sql_score"
-				args = append(args, makePlan2StringConstExprWithType(ivfCtx.origFuncName))
-			}
-			projectedScore = &plan.Expr{
-				Typ:  makeSimplePlan2Type(types.T_float64),
-				Expr: &plan.Expr_F{F: &plan.Function{Func: ref, Args: args}},
-			}
+	f64 := types.T(ivfCtx.partType.Id) == types.T_array_float64
+	needsSQLScore := postL2Predicate != nil
+	if !needsSQLScore && projectsIvfOrderScore(projNode, childNode, orderExpr) {
+		needsSQLScore = f64 || ((ordinaryOrder || tblCfg.CoveredScalar != nil) && ivfUsesSourceF32L2(ivfCtx, asyncIndex))
+	}
+	if needsSQLScore {
+		// The F64 conversion stays in the final projection: POST filters
+		// and OFFSET may discard an overflowing candidate.
+		ref := &plan.ObjectRef{Obj: function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 0), ObjName: "_ivf_f32_l2_score"}
+		args := []*plan.Expr{projectedScore}
+		if f64 {
+			ref.Obj = function.EncodeOverloadID(function.IVF_F32_L2_SCORE, 1)
+			ref.ObjName = "_ivf_f64_sql_score"
+			args = append(args, makePlan2StringConstExprWithType(ivfCtx.origFuncName))
 		}
+		projectedScore = &plan.Expr{
+			Typ:  makeSimplePlan2Type(types.T_float64),
+			Expr: &plan.Expr_F{F: &plan.Function{Func: ref, Args: args}},
+		}
+	}
+
+	if postL2Predicate != nil {
+		postL2Predicate.GetF().Args[0] = DeepCopyExpr(projectedScore)
+		tableFuncNode.FilterList = append(tableFuncNode.FilterList, postL2Predicate)
 	}
 
 	if canIndexOnly {
@@ -2252,6 +2273,53 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflat(nodeID int32, vecCt
 	}
 
 	return nodeID, nil
+}
+
+// Removing the entries range makes the reader materialize candidate keys and
+// distances before ivf_search checks the SQL bound. Keep that rewrite within
+// the validated small-page budget, including OFFSET and filtered POST over-fetch.
+func smallIvfPostL2Budget(ivf *ivfIndexContext, residual []*plan.Expr) bool {
+	const maxCandidates = 150
+	ctx := ivf.vecCtx
+	window, ok := getLiteralUint64(ctx.limit)
+	if !ok || window == 0 || window > maxCandidates ||
+		vectorProbeHasRuntimeLiteral(ctx.resultLimit) || vectorProbeHasRuntimeLiteral(ctx.resultOffset) {
+		return false
+	}
+	// Synchronous POST drops this implied predicate before sizing the reader.
+	residual, _ = removeIvfCandidateImpliedNotNullFilter(residual, ctx.scanNode.BindingTags[0], ivf.partPos)
+	if len(residual) == 0 {
+		return true
+	}
+	return calculateOverFetchLimit(window, calculateFilteredPostModeOverFetchFactor(window)) <= maxCandidates
+}
+
+// A single upper bound on the ascending L2 score can only remove a suffix
+// from the selected POST candidates. Compare the SQL F32 score before outer
+// pagination, without reading base vectors or rounding a storage-level bound.
+func ivfPostL2UpperPredicate(ivf *ivfIndexContext, remaining []*plan.Expr, bounds *plan.DistRange, async bool) *plan.Expr {
+	ctx := ivf.vecCtx
+	scan := ctx.scanNode
+	if ctx.hasMembership || ctx.vecArgExpr != nil ||
+		IsSnapshotValid(scan.ScanSnapshot) || types.T(ivf.pkType.Id).IsFloat() ||
+		bounds.LowerBoundType != plan.BoundType_UNBOUNDED || len(scan.FilterList) != len(remaining)+1 ||
+		!ivfUsesSourceF32L2(ivf, async) || slices.ContainsFunc(ctx.distFnExpr.Args, vectorProbeHasRuntimeLiteral) {
+		return nil
+	}
+	// Extraction retains the order of the other predicates.
+	for i, pred := range scan.FilterList {
+		if i < len(remaining) && pred == remaining[i] {
+			continue
+		}
+		// Range extraction already matched the distance function, column position
+		// and literal vector. Its inputs must refer to this scan and stay fixed.
+		dist := pred.GetF().Args[0].GetF()
+		if exprIsCol(dist.Args[0], scan.BindingTags[0], ivf.partPos) && !vectorProbeHasRuntimeLiteral(pred) {
+			return DeepCopyExpr(pred)
+		}
+		break
+	}
+	return nil
 }
 
 func ivfUsesSourceF32L2(ivf *ivfIndexContext, async bool) bool {

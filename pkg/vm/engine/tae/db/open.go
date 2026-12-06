@@ -18,11 +18,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
@@ -67,6 +69,22 @@ func Open(
 	opts = opts.FillDefaults(dirname)
 	fillRuntimeOptions(opts)
 
+	tmpFS := opts.TmpFs
+	var ownedTmpFS *fileservice.TmpFileService
+	opened := false
+	if tmpFS == nil {
+		ownedTmpFS, err = fileservice.NewTestTmpFileService("TMP", path.Join(dirname, "data"), fileservice.TmpFileGCInterval)
+		if err != nil {
+			return nil, err
+		}
+		tmpFS = ownedTmpFS
+		defer func() {
+			if !opened {
+				ownedTmpFS.Close(context.Background())
+			}
+		}()
+	}
+
 	var (
 		dbLocker      io.Closer
 		startTime     = time.Now()
@@ -98,10 +116,11 @@ func Open(
 	}()
 
 	db = &DB{
-		Dir:       dirname,
-		Opts:      opts,
-		Closed:    new(atomic.Value),
-		usageMemo: logtail.NewTNUsageMemo(nil),
+		Dir:        dirname,
+		Opts:       opts,
+		ownedTmpFS: ownedTmpFS,
+		Closed:     new(atomic.Value),
+		usageMemo:  logtail.NewTNUsageMemo(nil),
 	}
 	for _, opt := range dbOpts {
 		opt(db)
@@ -147,7 +166,7 @@ func Open(
 		dbutils.WithRuntimeTransferTable(transferTable),
 		dbutils.WithRuntimeObjectFS(opts.Fs),
 		dbutils.WithRuntimeLocalFS(opts.LocalFs),
-		dbutils.WithRuntimeTmpFS(opts.TmpFs),
+		dbutils.WithRuntimeTmpFS(tmpFS),
 		dbutils.WithRuntimeSmallPool(dbutils.MakeDefaultSmallPool("small-vector-pool")),
 		dbutils.WithRuntimeTransientPool(dbutils.MakeDefaultTransientPool("trasient-vector-pool")),
 		dbutils.WithRuntimeScheduler(scheduler),
@@ -174,6 +193,7 @@ func Open(
 		return
 	}
 	db.Controller.Start()
+	opened = true
 
 	return
 }

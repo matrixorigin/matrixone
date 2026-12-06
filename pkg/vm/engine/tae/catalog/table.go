@@ -334,6 +334,11 @@ func (entry *TableEntry) CreateObject(
 ) (created *ObjectEntry, err error) {
 	entry.Lock()
 	defer entry.Unlock()
+	// A live object ID is a single catalog claim. Replacing it would let one
+	// transaction roll back another transaction's object of the same name.
+	if entry.getObjectList(opts.IsTombstone).containsObject(opts.Stats.ObjectName().ObjectId()) {
+		return nil, moerr.GetOkExpectedDup()
+	}
 	created = NewObjectEntry(entry, txn, *opts.Stats, dataFactory, opts.IsTombstone)
 	if !opts.Stats.GetAppendable() {
 		if notifier := entry.GetCatalog().getMergeNotifier(); notifier != nil {
@@ -734,12 +739,35 @@ func (entry *TableEntry) RecurLoop(processor Processor) (err error) {
 	return
 }
 
-func (entry *TableEntry) DropObjectEntry(id *types.Objectid, txn txnif.AsyncTxn, isTombstone bool) (deleted *ObjectEntry, err error) {
+func (entry *TableEntry) DropObjectEntry(
+	id *types.Objectid,
+	txn txnif.AsyncTxn,
+	isTombstone bool,
+) (deleted *ObjectEntry, err error) {
+	return entry.dropObjectEntry(id, txn, isTombstone, false)
+}
+
+func (entry *TableEntry) DropObjectEntryByCN(
+	id *types.Objectid,
+	txn txnif.AsyncTxn,
+	isTombstone bool,
+) (deleted *ObjectEntry, err error) {
+	// Mark provenance before publishing the D entry into the object list. A
+	// concurrent scanner must never observe a committed CN drop without it.
+	return entry.dropObjectEntry(id, txn, isTombstone, true)
+}
+
+func (entry *TableEntry) dropObjectEntry(
+	id *types.Objectid,
+	txn txnif.AsyncTxn,
+	isTombstone bool,
+	deleteByCN bool,
+) (deleted *ObjectEntry, err error) {
 	objects := entry.dataObjects
 	if isTombstone {
 		objects = entry.tombstoneObjects
 	}
-	obj, isNewNode, err := objects.DropObjectByID(id, txn)
+	obj, isNewNode, err := objects.dropObjectByID(id, txn, deleteByCN)
 	if err == nil && isNewNode {
 		deleted = obj
 	}

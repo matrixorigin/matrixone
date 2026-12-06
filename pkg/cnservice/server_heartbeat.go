@@ -66,6 +66,10 @@ func (s *service) heartbeatTask(ctx context.Context) {
 }
 
 func (s *service) heartbeat(ctx context.Context) {
+	// Initialize the advertised SQL address before the first heartbeat. Task
+	// storage resolves this address from HAKeeper; an empty address falls back
+	// to the MySQL default port 3306 instead of the configured frontend port.
+	s.adjustSQLAddress()
 	start := time.Now()
 	defer func() {
 		v2.CNHeartbeatHistogram.Observe(time.Since(start).Seconds())

@@ -421,16 +421,18 @@ func (p *IoPipeline) onFetch(jobs ...any) {
 }
 
 func (p *IoPipeline) schedulerPrefetch(job *tasks.Job) {
-	if err := p.prefetch.scheduler.Schedule(job); err != nil {
+	// Register the completion waiter before the worker can start. Once Schedule
+	// succeeds, onWait exclusively waits for Run and recycles the job.
+	if _, err := p.waitQ.Enqueue(job); err != nil {
 		job.DoneWithErr(err)
 		logutil.Debugf("err is %v", err.Error())
 		putJob(job)
-	} else {
-		if _, err := p.waitQ.Enqueue(job); err != nil {
-			job.DoneWithErr(err)
-			logutil.Debugf("err is %v", err.Error())
-			putJob(job)
-		}
+		return
+	}
+	if err := p.prefetch.scheduler.Schedule(job); err != nil {
+		// onWait owns recycling after the registered completion is signaled.
+		job.DoneWithErr(err)
+		logutil.Debugf("err is %v", err.Error())
 	}
 }
 

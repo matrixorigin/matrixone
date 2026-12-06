@@ -20,10 +20,44 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/txn/storage/mem"
 	"github.com/stretchr/testify/require"
 )
+
+func TestMergeWriteUsesExclusiveTransactionAdmission(t *testing.T) {
+	sender := NewTestSender()
+	txnService := NewTestTxnService(t, 1, sender, NewTestClock(0))
+	require.NoError(t, txnService.Start())
+	t.Cleanup(func() {
+		require.NoError(t, txnService.Close(false))
+		require.NoError(t, sender.Close())
+	})
+	sender.AddTxnService(txnService)
+	svc := txnService.(*service)
+	meta := NewTestTxn(1, 1, 1)
+	txnCtx, _ := svc.maybeAddTxn(meta)
+	ordinary := NewTestWriteRequest(1, meta, 1)
+	merge := NewTestWriteRequest(2, meta, 1)
+	merge.CNRequest.OpCode = uint32(api.OpCode_OpCommitMerge)
+
+	txnCtx.mu.RLock()
+	ordinaryResp := new(txn.TxnResponse)
+	ordinaryErr := svc.Write(context.Background(), &ordinary, ordinaryResp)
+	mergeResp := new(txn.TxnResponse)
+	mergeErr := svc.Write(context.Background(), &merge, mergeResp)
+	txnCtx.mu.RUnlock()
+	require.NoError(t, ordinaryErr)
+	require.Nil(t, ordinaryResp.TxnError, "ordinary writes may still share the lock")
+	require.NoError(t, mergeErr)
+	require.NotNil(t, mergeResp.TxnError)
+	require.True(t, moerr.IsMoErrCode(mergeResp.TxnError.UnwrapError(), moerr.ErrTNShardNotFound))
+
+	mergeResp = new(txn.TxnResponse)
+	require.NoError(t, svc.Write(context.Background(), &merge, mergeResp))
+	require.Nil(t, mergeResp.TxnError, "merge can proceed after the other write leaves")
+}
 
 func TestSingleTNWriteCommit(t *testing.T) {
 	sender := NewTestSender()
