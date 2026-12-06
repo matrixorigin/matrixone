@@ -3791,3 +3791,46 @@ func TestDeleteStoppedWholeFillDoesNotCountAsCaching(t *testing.T) {
 		})
 	}
 }
+
+// A prefetch whose fence a delete tripped changes no fill: it does not merge into the
+// running fill of the object. The control, with no fence, merges into it.
+func TestDeleteTrippedPrefetchChangesNoFill(t *testing.T) {
+	for _, tripped := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control_no_fence", true: "fence_tripped"}[tripped], func(t *testing.T) {
+			ctx := context.Background()
+			fs := newWriteCacheFS(t, 1<<20)
+			d := fs.diskCache
+			putObject(t, fs, "object", bytes.Repeat([]byte("o"), 4096))
+			started, release := make(chan *cacheFill, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			t.Cleanup(unblock)
+			f := &d.prefetchObjects
+			f.mu.Lock()
+			run := f.runWhole
+			f.runWhole = func(ctx context.Context, q *cacheFill) {
+				started <- q
+				<-release
+				run(ctx, q)
+			}
+			f.mu.Unlock()
+			req := ObjectPrefetch{FilePath: "object", Size: 4096}
+			require.NoError(t, fs.PrefetchObject(ctx, req))
+			var fill *cacheFill
+			select {
+			case fill = <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prefetch did not start")
+			}
+			var fc *fence
+			if tripped {
+				fc = new(fence)
+				fc.tripped.Store(true)
+			}
+			d.addFills(req, false, fs.source("object"), fc)
+			f.mu.Lock()
+			kept := fill.kept
+			f.mu.Unlock()
+			require.Equal(t, !tripped, kept)
+		})
+	}
+}

@@ -369,8 +369,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   check of the mark), writes and index-file `Put`. A delete trips the fences of its object before it stops its fills,
   forgets its size and makes its cached bytes unreadable. A publication whose fence is
   tripped registers no fill for reads to join, records no object size, and is not
-  published. A fill registered before the delete is stopped by it: it is not joined, does
-  not count as caching the object, and records no size. So a fill the delete does not stop
+  published. A fill registered before the delete is stopped by it before it returns: from
+  then on it is not joined, does not count as caching the object, and records no size. So a fill the delete does not stop
   is one registered after it, and a fill a read makes, which has no fence of its own, is
   registered while the read is counted. A range file is stale from before its rename until its publication indexes
   it, which it does only while its fence is not tripped; an index-file entry is made

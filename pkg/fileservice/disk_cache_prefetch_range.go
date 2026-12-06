@@ -1136,9 +1136,10 @@ type prefetchObjects struct {
 
 // registerLocked registers p, unless fc, the fence the work that made p took before it
 // checked for a delete of the object, is tripped, and reports whether it did. A delete trips
-// fc before it stops, under f.mu, the fills registered; so a fill a delete does not stop
-// is one registered after the delete, and records nothing of the object from before it. A
-// fill a read makes has no fence: the read is counted before it checks for a delete.
+// fc before, under f.mu and before it returns, it stops the fills registered; so a fill a
+// delete does not stop is one registered after the delete stopped fills, which downloads
+// only after it registers. A fill a read makes has no fence: the read is counted before
+// it checks for a delete.
 func (f *prefetchObjects) registerLocked(p *cacheFill, fc *fence) bool {
 	if fc.isTripped() {
 		return false
@@ -1396,8 +1397,8 @@ func (p *cacheFill) endAt(size int64) {
 // admitWhole registers p, a whole-object download, unless a prefetch registered it. It
 // reports false when the download is skipped, as for bytes another fill of its cache
 // holds, or with why it stopped; a delete of the object or the closing of the cache stops
-// it as a cancel does, and so does fc, the fence of its publication, tripped before it
-// registers.
+// it as a cancel does. It is skipped, promoting no other fill, when fc, the fence of its
+// publication, is tripped before it registers.
 func (p *cacheFill) admitWhole(fc *fence) (bool, error) {
 	d := p.d
 	f := &d.prefetchObjects
@@ -1409,6 +1410,9 @@ func (p *cacheFill) admitWhole(fc *fence) (bool, error) {
 	closing, ok := f.openLocked()
 	if !ok {
 		return false, context.Canceled
+	}
+	if !p.running && fc.isTripped() {
+		return false, nil
 	}
 	if j := f.holdingLocked(p); j != nil {
 		if requestClassOf(p.ctx) != backgroundRequest {

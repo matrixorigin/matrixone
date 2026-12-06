@@ -19,7 +19,6 @@ import (
 	"container/heap"
 	"context"
 	"errors"
-	"math"
 	"slices"
 	"sync/atomic"
 
@@ -202,11 +201,8 @@ const rangeFillPolicy = SkipMemoryCacheWrites | SkipFullFilePreloads | ColumnPre
 // addFills makes waiting background fills of the bytes req asks for, have reporting
 // whether they are cached. Bytes a waiting fill of the same cache holds merge into it,
 // bytes a running fill holds need nothing more, and the other bytes get fills of their
-// own. It registers none once fc, the fence of the prefetch, is tripped.
+// own. It changes no fill once fc, the fence of the prefetch, is tripped.
 func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc *fence) {
-	if !req.Scan.live() {
-		return
-	}
 	if have {
 		d.countCached()
 		return
@@ -231,7 +227,7 @@ func (d *DiskCache) addFills(req ObjectPrefetch, have bool, src objectSource, fc
 	f := &d.prefetchObjects
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.closed {
+	if f.closed || fc.isTripped() {
 		return
 	}
 	defer d.startFillsLocked()
@@ -285,11 +281,7 @@ func (d *DiskCache) countCached() {
 // is a fill of its own.
 func (d *DiskCache) addWholeLocked(req ObjectPrefetch, key fillKey, src objectSource, fc *fence) {
 	f := &d.prefetchObjects
-	end := req.Size
-	if end <= 0 {
-		end = math.MaxInt64
-	}
-	whole := d.newFill(req.FilePath, 0, end, src)
+	whole := d.newFill(req.FilePath, 0, req.Size, src)
 	whole.req, whole.index, whole.whole = req, key.index, true
 	for _, o := range f.m[key.diskPath] {
 		if o.index == key.index && o.live() && o.start <= whole.start && whole.end <= o.end {
