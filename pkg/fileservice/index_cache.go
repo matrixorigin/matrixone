@@ -106,18 +106,45 @@ type IndexFileCache struct {
 	idleTTL        time.Duration
 	stopGC         context.CancelFunc
 	gcDone         chan struct{}
-	// objectDeleting, when set, reports whether the object at a file is being deleted by
-	// the file service whose cache this is.
-	objectDeleting func(file string) bool
+	// deletes holds the delete marks of the file services using the cache.
+	deletes struct {
+		sync.RWMutex
+		ghosts []*deleteGhosts
+	}
 }
 
-// objectEntryDeleting reports whether name is the entry of an object being deleted.
+// watchDeletes adds the delete marks of a file service using the cache.
+func (c *IndexFileCache) watchDeletes(g *deleteGhosts) {
+	c.deletes.Lock()
+	defer c.deletes.Unlock()
+	c.deletes.ghosts = append(c.deletes.ghosts, g)
+}
+
+// unwatchDeletes removes the delete marks added by watchDeletes.
+func (c *IndexFileCache) unwatchDeletes(g *deleteGhosts) {
+	c.deletes.Lock()
+	defer c.deletes.Unlock()
+	if i := slices.Index(c.deletes.ghosts, g); i >= 0 {
+		c.deletes.ghosts = slices.Delete(c.deletes.ghosts, i, i+1)
+	}
+}
+
+// objectEntryDeleting reports whether name is the entry of an object that a file service
+// using the cache is deleting.
 func (c *IndexFileCache) objectEntryDeleting(name string) bool {
-	if c.objectDeleting == nil {
+	file, ok := strings.CutPrefix(name, indexObjectPrefix+"/")
+	if !ok {
 		return false
 	}
-	file, ok := strings.CutPrefix(name, indexObjectPrefix+"/")
-	return ok && c.objectDeleting(file)
+	key := cleanObjectPath(file)
+	c.deletes.RLock()
+	defer c.deletes.RUnlock()
+	for _, g := range c.deletes.ghosts {
+		if g.exist(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // IndexCacheFile is one file of an entry written by IndexFileCache.Put. Its content

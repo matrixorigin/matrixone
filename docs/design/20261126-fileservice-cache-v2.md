@@ -428,7 +428,7 @@ on its own streams: it has at most one.
   reading and prefetching object data. The index-file cache also has direct APIs
   (`GetIndexFileCache`) that vector indexes use for their own entries; a `Put` of an
   object's entry is fenced as above, and their `Open` and `HoldCached` miss the entry of an
-  object being deleted.
+  object that any file service sharing the cache is deleting.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
 

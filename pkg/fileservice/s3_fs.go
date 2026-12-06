@@ -354,7 +354,7 @@ func (s *S3FS) initCaches(ctx context.Context, config CacheConfig) error {
 	s.diskCache = caches.disk
 	s.indexFileCache = caches.index
 	if s.indexFileCache != nil {
-		s.indexFileCache.objectDeleting = func(file string) bool { return s.ghosts.exist(cleanObjectPath(file)) }
+		s.indexFileCache.watchDeletes(&s.ghosts)
 	}
 	if s.memCache != nil {
 		s.decodedReads = newDecodedReadRegistry(min(int64(*config.MemoryCapacity), s.memCache.cache.Capacity()))
@@ -2581,6 +2581,9 @@ func (s *S3FS) Close(ctx context.Context) {
 	s.transports.closeIdleConnections()
 	if s.diskCache != nil {
 		s.diskCache.closePrefetches(ctx)
+	}
+	if s.indexFileCache != nil {
+		s.indexFileCache.unwatchDeletes(&s.ghosts)
 	}
 	caches := fileServiceCaches{memory: s.memCache, disk: s.diskCache, index: s.indexFileCache}
 	if s.decodedReads != nil {

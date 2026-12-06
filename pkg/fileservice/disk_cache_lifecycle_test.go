@@ -35,6 +35,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/fscache"
 	"github.com/matrixorigin/matrixone/pkg/fileservice/lrucache"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -3949,4 +3950,54 @@ func TestDeleteDirectIndexAccessMissesWhileDeleting(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeleteSharedIndexCacheMissesForEachService(t *testing.T) {
+	ctx := context.Background()
+	first, _, old := newIndexObjectFS(t, true)
+	cache := first.indexFileCache
+	config := indexCacheConfig(t, 64<<20, 64<<20)
+	config.MemoryCapacity = ptrTo[toml.ByteSize](0)
+	indexPath := cache.Path()
+	config.IndexFileDiskPath = &indexPath
+	second, err := NewS3FS(ctx, ObjectStorageArguments{Name: defines.SharedFileServiceName, Endpoint: "disk", Bucket: t.TempDir()}, config, nil, false, false)
+	require.NoError(t, err)
+	secondOpen := true
+	t.Cleanup(func() {
+		if secondOpen {
+			second.Close(ctx)
+		}
+	})
+	require.Same(t, cache, second.indexFileCache)
+	name := IndexObjectEntry("object")
+	written, err := cache.Put(ctx, name, indexCacheEntry(old))
+	require.NoError(t, err)
+	require.True(t, written)
+	misses := func() bool {
+		hold := cache.HoldCached(name)
+		if hold != nil {
+			hold.Release()
+		}
+		files, openErr := cache.Open(ctx, name, IndexObjectFile)
+		closeFiles(files)
+		return hold == nil && openErr != nil
+	}
+	require.False(t, misses(), "control: an entry no service deletes is served")
+	for i, fs := range []*S3FS{first, second} {
+		fs.ghosts.add("object")
+		if !misses() {
+			t.Errorf("the entry of an object service %d deletes must miss", i)
+		}
+		fs.ghosts.remove("object")
+		require.False(t, misses())
+	}
+	second.ghosts.add("object")
+	second.Close(ctx)
+	secondOpen = false
+	require.False(t, misses(), "a closed service's marks no longer count")
+	first.ghosts.add("object")
+	if !misses() {
+		t.Error("the entry of an object the remaining service deletes must miss")
+	}
+	first.ghosts.remove("object")
 }
