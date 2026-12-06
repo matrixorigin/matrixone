@@ -50,4 +50,19 @@ alter table cow_fake modify column payload varchar(20), algorithm=copy;
 select id,u,v,payload from cow_fake force index(ux) where u in (101,102) order by id;
 select id,u,v,payload from cow_fake force index(ix) where v in (201,202) order by id;
 select id,u,v,payload from cow_fake ignore index(ux,ix) order by id;
+-- A same-statement ADD INDEX must use the renamed single-column primary key.
+create table changed_pk_index(id int primary key, v int);
+insert into changed_pk_index values (1,10),(2,20);
+alter table changed_pk_index algorithm=copy, change column id id2 int, add index ix_v(v);
+insert into changed_pk_index values (1,30);
+select id2,v from changed_pk_index force index(ix_v) where v=10;
+select id2,v from changed_pk_index order by id2;
+
+create table changed_pk_unique(id int primary key, v int);
+insert into changed_pk_unique values (1,10),(2,20);
+alter table changed_pk_unique algorithm=copy, change column id id2 int, add unique key uk_v(v);
+insert into changed_pk_unique values (1,30);
+insert into changed_pk_unique values (3,20);
+select id2,v from changed_pk_unique force index(uk_v) where v=20;
+select id2,v from changed_pk_unique order by id2;
 drop database alter_copy_primary_index;

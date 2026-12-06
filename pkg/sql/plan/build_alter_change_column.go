@@ -372,6 +372,9 @@ func buildColumnAndConstraint(
 		for j, partCol := range primaryKeyDef.Names {
 			if partCol == oldCol.Name {
 				primaryKeyDef.Names[j] = newColName
+				if primaryKeyDef.PkeyColName == oldCol.Name {
+					primaryKeyDef.PkeyColName = newColName
+				}
 				break
 			}
 		}
