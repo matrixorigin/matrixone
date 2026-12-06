@@ -168,6 +168,9 @@ func resolveCloneTableSource(builder *QueryBuilder, stmt *tree.CloneTable) (*Obj
 		return nil, nil, nil, moerr.NewParseErrorf(builder.GetContext(),
 			"table %v-%v does not exist", stmt.SrcTable.Schema(), stmt.SrcTable.Name())
 	}
+	if IsPropertyGraph(def) {
+		return nil, nil, nil, propertyGraphNotTable(builder.GetContext(), obj.SchemaName, obj.ObjName)
+	}
 	return obj, def, snapshot, nil
 }
 

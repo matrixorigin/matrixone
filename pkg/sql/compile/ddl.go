@@ -537,7 +537,8 @@ func (c *Compile) dropDatabaseRelations(
 	for _, table := range tables {
 		if table == nil || table.Table == "" || table.TableDef == nil ||
 			table.IsView || table.TableDef.ViewSql != nil ||
-			table.TableDef.TableType == catalog.SystemSequenceRel {
+			table.TableDef.TableType == catalog.SystemSequenceRel ||
+			table.TableDef.TableType == catalog.SystemGraphRel {
 			continue
 		}
 		relation := resolvedRelations[table.Table]
@@ -3292,6 +3293,10 @@ func (s *Scope) CreateView(c *Compile) error {
 			zap.Error(err),
 		)
 		return err
+	}
+	// A property graph is created through this path and has no view metadata.
+	if qry.GetTableDef().GetViewSql() == nil {
+		return nil
 	}
 	if err = c.persistViewDependencies(dbSource, dbName, qry.GetTableDef()); err != nil {
 		return err

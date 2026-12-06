@@ -1,0 +1,86 @@
+drop database if exists pgq_privs;
+drop user if exists pgq_privs_user;
+drop role if exists pgq_privs_role;
+create database pgq_privs;
+use pgq_privs;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+create property graph org_graph vertex tables (employee as people key (id) label person properties (name));
+create role pgq_privs_role;
+create user pgq_privs_user identified by '123456' default role pgq_privs_role;
+grant connect on account * to pgq_privs_role;
+grant select on property graph pgq_privs.employee to pgq_privs_role;
+invalid input: unknown property graph pgq_privs.employee
+grant select on property graph nosuch to pgq_privs_role;
+invalid input: unknown property graph pgq_privs.nosuch
+grant insert on property graph org_graph to pgq_privs_role;
+invalid input: only SELECT can be granted on a property graph
+grant select on property graph pgq_privs.* to pgq_privs_role;
+invalid input: expected a named property graph
+select count(*) from mo_catalog.mo_role_privs where role_name = 'pgq_privs_role' and obj_type = 'table';
+➤ count(*)[-5,64,0]  𝄀
+0
+select property_graph_name from information_schema.property_graphs where property_graph_schema = 'pgq_privs';
+➤ property_graph_name[12,64,0]
+show property graphs from pgq_privs;
+internal error: do not have privilege to execute the statement
+show create property graph pgq_privs.org_graph;
+internal error: do not have privilege to execute the statement
+create property graph pgq_privs.mine vertex tables (employee as v key (id) label person no properties);
+internal error: do not have privilege to execute the statement
+drop property graph pgq_privs.org_graph;
+internal error: do not have privilege to execute the statement
+grant select on property graph org_graph to pgq_privs_role with grant option;
+select privilege_name, obj_type, privilege_level, with_grant_option from mo_catalog.mo_role_privs where role_name = 'pgq_privs_role' and obj_type = 'table';
+➤ privilege_name[12,100,0]  ¦  obj_type[12,16,0]  ¦  privilege_level[12,100,0]  ¦  with_grant_option[-7,1,0]  𝄀
+select  ¦  table  ¦  t  ¦  1
+show grants for role pgq_privs_role;
+➤ Grants for pgq_privs_role[12,20149,0]  𝄀
+GRANT connect ON account  `pgq_privs_role`  𝄀
+GRANT select ON table `pgq_privs`.`org_graph` `pgq_privs_role`
+select grantor, grantee, property_graph_schema, property_graph_name, privilege_type, is_grantable
+from information_schema.pg_property_graph_privileges where property_graph_schema = 'pgq_privs';
+➤ grantor[12,292,0]  ¦  grantee[12,292,0]  ¦  property_graph_schema[12,64,0]  ¦  property_graph_name[12,64,0]  ¦  privilege_type[12,64,0]  ¦  is_grantable[12,3,0]  𝄀
+dump  ¦  pgq_privs_role  ¦  pgq_privs  ¦  org_graph  ¦  SELECT  ¦  YES
+select property_graph_name, status from information_schema.property_graphs where property_graph_schema = 'pgq_privs';
+➤ property_graph_name[12,64,0]  ¦  status[12,7,0]  𝄀
+org_graph  ¦  VALID
+select element_table_alias, table_name from information_schema.pg_element_tables where property_graph_schema = 'pgq_privs';
+➤ element_table_alias[12,64,0]  ¦  table_name[12,64,0]  𝄀
+people  ¦  employee
+select property_name, data_type from information_schema.pg_property_data_types where property_graph_schema = 'pgq_privs';
+➤ property_name[12,64,0]  ¦  data_type[12,65535,0]  𝄀
+name  ¦  null
+select grantee, property_graph_name, privilege_type, is_grantable from information_schema.pg_property_graph_privileges where property_graph_schema = 'pgq_privs';
+➤ grantee[12,292,0]  ¦  property_graph_name[12,64,0]  ¦  privilege_type[12,64,0]  ¦  is_grantable[12,3,0]  𝄀
+pgq_privs_role  ¦  org_graph  ¦  SELECT  ¦  YES
+select * from mo_property_graph_metadata('pgq_privs', 'create property graph g vertex tables (employee as m key (id) label l no properties)') m;
+not supported: mo_property_graph_metadata is private to information_schema metadata views
+revoke select on property graph pgq_privs.org_graph from pgq_privs_role;
+select count(*) from mo_catalog.mo_role_privs where role_name = 'pgq_privs_role' and obj_type = 'table';
+➤ count(*)[-5,64,0]  𝄀
+0
+grant select on table pgq_privs.org_graph to pgq_privs_role;
+select grantee, property_graph_name, privilege_type, is_grantable from information_schema.pg_property_graph_privileges where property_graph_schema = 'pgq_privs';
+➤ grantee[12,292,0]  ¦  property_graph_name[12,64,0]  ¦  privilege_type[12,64,0]  ¦  is_grantable[12,3,0]  𝄀
+pgq_privs_role  ¦  org_graph  ¦  SELECT  ¦  NO
+drop property graph org_graph;
+create property graph org_graph vertex tables (employee as people key (id) label person properties (name));
+select count(*) from mo_catalog.mo_role_privs where role_name = 'pgq_privs_role' and obj_type = 'table';
+➤ count(*)[-5,64,0]  𝄀
+0
+grant create view, drop view, show tables on database pgq_privs to pgq_privs_role;
+create property graph pgq_privs.mine vertex tables (employee as v key (id) label person no properties);
+show property graphs from pgq_privs;
+➤ Property_graphs_in_pgq_privs[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+mine  ¦  VALID  𝄀
+org_graph  ¦  VALID
+show create property graph pgq_privs.mine;
+➤ Property Graph[12,4,0]  ¦  Create Property Graph[12,102,0]  𝄀
+mine  ¦  create property graph `mine` vertex tables (`employee` as `v` key (`id`) label `person` no properties)
+drop property graph pgq_privs.mine;
+show property graphs from pgq_privs;
+➤ Property_graphs_in_pgq_privs[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+org_graph  ¦  VALID
+drop user pgq_privs_user;
+drop role pgq_privs_role;
+drop database pgq_privs;

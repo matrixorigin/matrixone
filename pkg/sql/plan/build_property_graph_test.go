@@ -1,0 +1,236 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+)
+
+// newGraphTestCompiler returns a mock compiler whose default database "tpch"
+// holds the given ordinary base tables.
+func newGraphTestCompiler(t *testing.T, ddls ...string) *MockCompilerContext {
+	t.Helper()
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, ddl := range ddls {
+		p, err := runOneStmt(mock, t, ddl)
+		require.NoError(t, err, ddl)
+		def := p.GetDdl().GetCreateTable().GetTableDef()
+		def.TableType = catalog.SystemOrdinaryRel // the engine reports the relkind on resolution
+		mock.ctxt.tables[def.Name] = def
+		mock.ctxt.objects[def.Name] = &ObjectRef{SchemaName: "tpch", ObjName: def.Name}
+	}
+	return &mock.ctxt
+}
+
+func buildGraphStatement(t *testing.T, compiler CompilerContext, sql string) (*Plan, error) {
+	t.Helper()
+	stmt, err := mysql.ParseOne(compiler.GetContext(), sql, 1)
+	require.NoError(t, err, sql)
+	defer stmt.Free()
+	return BuildPlan(compiler, stmt, false, nil)
+}
+
+func graphProperty(def *TableDef, key string) string {
+	for _, d := range def.Defs {
+		for _, p := range d.GetProperties().GetProperties() {
+			if p.Key == key {
+				return p.Value
+			}
+		}
+	}
+	return ""
+}
+
+const (
+	graphEmployeeDDL = "create table pgq_employee (id bigint primary key, name varchar(32), manager_id bigint)"
+	graphOrgDecl     = `create property graph if not exists tpch.Org_Graph
+		vertex tables (pgq_employee as people key (id) label person properties (name))
+		edge tables (pgq_employee as reports key (id)
+			source key (id) references people (id)
+			destination key (manager_id) references people (id)
+			label reports_to no properties)`
+	graphOrgStored = "create property graph `org_graph` vertex tables (`pgq_employee` as `people` key (`id`) label `person` properties (`name`))" +
+		" edge tables (`pgq_employee` as `reports` key (`id`) source key (`id`) references `people` (`id`)" +
+		" destination key (`manager_id`) references `people` (`id`) label `reports_to` no properties)"
+)
+
+// A graph is planned as the creation of a relation with relkind 'g', no
+// columns, and the quoted declaration without its database as rel_createsql.
+func TestBuildCreatePropertyGraph(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	p, err := buildGraphStatement(t, compiler, graphOrgDecl)
+	require.NoError(t, err)
+	require.Equal(t, pb.DataDefinition_CREATE_VIEW, p.GetDdl().GetDdlType())
+	create := p.GetDdl().GetCreateView()
+	require.True(t, create.GetIfNotExists())
+	require.False(t, create.GetReplace())
+	require.Equal(t, "tpch", create.GetDatabase())
+	def := create.GetTableDef()
+	require.Equal(t, "org_graph", def.Name)
+	require.True(t, IsPropertyGraph(def))
+	require.Empty(t, def.Cols)
+	require.Nil(t, def.ViewSql)
+	require.Equal(t, catalog.SystemGraphRel, graphProperty(def, catalog.SystemRelAttr_Kind))
+	require.Equal(t, graphOrgStored, graphProperty(def, catalog.SystemRelAttr_CreateSQL))
+
+	// The stored text replays to itself.
+	decl, err := ParseGraphDeclaration(context.Background(), graphOrgStored)
+	require.NoError(t, err)
+	defer decl.Free()
+	require.Equal(t, graphOrgStored, GraphDeclarationSQL(decl))
+	_, err = ParseGraphDeclaration(context.Background(), "select 1")
+	require.ErrorContains(t, err, "expected CREATE PROPERTY GRAPH")
+}
+
+// The declaration is checked against the base tables when the graph is
+// created. The cases follow PostgreSQL's create_property_graph.sql.
+func TestBuildCreatePropertyGraphChecksDeclaration(t *testing.T) {
+	compiler := newGraphTestCompiler(t,
+		"create table t1 (a int primary key, b varchar(10))",
+		"create table t2 (i int primary key, j int, k int)",
+		"create table e1 (a int, i int, t varchar(10), primary key (a, i))",
+		"create table tm1 (a int primary key, p1 varchar(10))",
+		"create table tm2 (i int primary key, p1 int)",
+		"create table tw1 (a int primary key, p1 varchar(10))",
+		"create table tw2 (i int primary key, p1 varchar(15))",
+		"create table tw3 (i int primary key, p1 varchar(10))",
+		"create table tl2 (i int primary key, a int, b int, k int)",
+		"create table nokey (a int, b int)",
+		"create table fkey (a double primary key)",
+		"create table gv1 (a int primary key, b varchar(10))",
+		"create table ge (id int primary key, k1 varchar(10), k2 int, c varchar(10))",
+		"create table ge_ok (id int primary key, k1 bigint, k2 int, c varchar(10))",
+		"create table gv2 (m int primary key, n varchar(10))")
+	for _, tc := range []struct{ name, decl, err string }{
+		{"unknown table", "vertex tables (xx as xx key (a) label xx no properties)", "xx"},
+		{"duplicate alias", "vertex tables (t1 as t1 key (a) label t1 no properties, t2 as t2 key (i) label t2 no properties, t1 as t1 key (a) label t1x no properties)", "duplicate graph element alias t1"},
+		{"missing alias", "vertex tables (t1 key (a) label t1 no properties)", "explicit alias and KEY"},
+		{"missing label", "vertex tables (t1 as t1 key (a))", "explicit LABEL"},
+		{"renamed property", "vertex tables (t1 as t1 key (a) label t1 properties (b as c))", "renamed graph property"},
+		{"no primary key", "vertex tables (nokey as v key (a) label v no properties)", "primary key"},
+		{"partial key", "vertex tables (e1 as v key (a) label v no properties)", "primary key"},
+		{"reordered key", "vertex tables (e1 as v key (i, a) label v no properties)", "in order"},
+		{"key equality", "vertex tables (fkey as v key (a) label v no properties)", "does not distinguish stored keys"},
+		{"unknown source vertex", `vertex tables (t1 as tt key (a) label tt no properties, t2 as t2 key (i) label t2 no properties)
+			edge tables (e1 as e1 key (a, i) source key (a) references t1 (a) destination key (i) references t2 (i) label e1 no properties)`, "unknown vertex element t1"},
+		{"unknown destination vertex", `vertex tables (t1 as t1 key (a) label t1 no properties, t2 as t2 key (i) label t2 no properties)
+			edge tables (e1 as e1 key (a, i) source key (a) references t1 (a) destination key (i) references tx (i) label e1 no properties)`, "unknown vertex element tx"},
+		{"property type", "vertex tables (tm1 as tm1 key (a) label tm1 properties (p1), tm2 as tm2 key (i) label tm2 properties (p1))", "inconsistent declared types"},
+		{"property width", "vertex tables (tw1 as tw1 key (a) label tw1 properties (p1), tw2 as tw2 key (i) label tw2 properties (p1))", "inconsistent declared types"},
+		{"same property type", "vertex tables (tw1 as tw1 key (a) label tw1 properties (p1), tw3 as tw3 key (i) label tw3 properties (p1))", ""},
+		{"duplicate property", "vertex tables (t1 as t1 key (a) label l1 properties (a, a))", "duplicate graph property a"},
+		{"unknown property", "vertex tables (t1 as t1 key (a) label l1 properties (z))", "unknown graph property column"},
+		{"duplicate label", "vertex tables (t1 as t1 key (a) label l1 no properties label l1 no properties)", "duplicate graph label l1"},
+		{"label property sets", "vertex tables (t1 as t1 key (a) label l1 properties (a, b), tl2 as tl2 key (i) label l1 properties (a, b, k))", "different properties"},
+		{"endpoint type", `vertex tables (gv1 as gv1 key (a) label gv1 no properties, gv2 as gv2 key (m) label gv2 no properties)
+			edge tables (ge as e key (id) source key (k1) references gv1 (a) destination key (k2) references gv2 (m) label e no properties)`, "incomparable graph endpoint"},
+		{"endpoint width", `vertex tables (gv1 as gv1 key (a) label gv1 no properties, gv2 as gv2 key (m) label gv2 no properties)
+			edge tables (ge_ok as e key (id) source key (k1) references gv1 (a) destination key (k2) references gv2 (m) label e no properties)`, ""},
+		{"endpoint arity", `vertex tables (e1 as v key (a, i) label v no properties)
+			edge tables (ge_ok as e key (id) source key (k2) references v (a) destination key (k2, k2) references v (a, i) label e no properties)`, "complete key"},
+		{"unknown endpoint column", `vertex tables (gv1 as v key (a) label v no properties)
+			edge tables (ge_ok as e key (id) source key (zz) references v (a) destination key (k2) references v (a) label e no properties)`, "unknown graph endpoint column"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := buildGraphStatement(t, compiler, "create property graph gx "+tc.decl)
+			if tc.err == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.err)
+		})
+	}
+}
+
+// DROP and SHOW address a graph and nothing else, and the statements for
+// tables refuse a graph.
+func TestPropertyGraphIsNotATable(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	p, err := buildGraphStatement(t, compiler, graphOrgDecl)
+	require.NoError(t, err)
+	def := p.GetDdl().GetCreateView().GetTableDef()
+	def.DbName = "tpch"
+	def.Createsql = graphOrgStored
+	compiler.tables[def.Name] = def
+	compiler.objects[def.Name] = &ObjectRef{SchemaName: "tpch", ObjName: def.Name}
+
+	p, err = buildGraphStatement(t, compiler, "drop property graph org_graph")
+	require.NoError(t, err)
+	drop := p.GetDdl().GetDropTable()
+	require.Equal(t, "org_graph", drop.GetTable())
+	require.True(t, drop.GetIsView(), "a graph is dropped like a view: one catalog row and no storage")
+
+	for sql, want := range map[string]string{
+		"drop property graph pgq_employee":        "unknown property graph",
+		"drop property graph nosuch":              "unknown property graph",
+		"show create property graph pgq_employee": "unknown property graph",
+		"drop table org_graph":                    "is a property graph",
+		"truncate table org_graph":                "is a property graph",
+		"select * from org_graph":                 "is a property graph",
+		"insert into org_graph values (1)":        "is a property graph",
+		"delete from org_graph":                   "is a property graph",
+		"alter table org_graph add column a int":  "is a property graph",
+		"create index i on org_graph (a)":         "is a property graph",
+		"create property graph org_graph vertex tables (org_graph as v key (id) label l no properties)": "ordinary base table",
+	} {
+		_, err := buildGraphStatement(t, compiler, sql)
+		require.ErrorContains(t, err, want, sql)
+	}
+	// IF EXISTS never falls through to a table, a view or a graph of another kind.
+	for _, sql := range []string{"drop property graph if exists pgq_employee", "drop property graph if exists nosuch", "drop table if exists org_graph"} {
+		p, err = buildGraphStatement(t, compiler, sql)
+		require.NoError(t, err, sql)
+		require.Empty(t, p.GetDdl().GetDropTable().GetTable(), sql)
+	}
+}
+
+// The metadata rows come from the declaration alone, so they describe an
+// invalid graph as well; only the status depends on the base tables.
+func TestDescribePropertyGraph(t *testing.T) {
+	compiler := newGraphTestCompiler(t, graphEmployeeDDL)
+	kinds := func(rows []PropertyGraphMetadataRow) map[string]int {
+		counts := map[string]int{}
+		for _, row := range rows {
+			counts[row.Kind]++
+		}
+		return counts
+	}
+	rows := DescribePropertyGraph(compiler, "tpch", graphOrgStored)
+	require.Equal(t, PropertyGraphMetadataRow{Kind: PropertyGraphRowGraph, Status: "VALID"}, rows[0])
+	require.Equal(t, map[string]int{"GRAPH": 1, "ELEMENT": 2, "KEY": 2, "LABEL": 2, "PROPERTY": 1, "EDGE_END": 2}, kinds(rows))
+	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "reports", ElementKind: "EDGE", TableName: "pgq_employee"})
+	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowKey, ElementAlias: "people", ColumnName: "id", OrdinalPosition: 1})
+	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowProperty, ElementAlias: "people", TableName: "pgq_employee",
+		LabelName: "person", PropertyName: "name", ColumnName: "name"})
+	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowEdgeEnd, ElementAlias: "reports", EdgeEnd: "DESTINATION",
+		ColumnName: "manager_id", VertexAlias: "people", VertexColumnName: "id", OrdinalPosition: 1})
+
+	// Without its base table the graph is invalid and described the same.
+	delete(compiler.tables, "pgq_employee")
+	delete(compiler.objects, "pgq_employee")
+	invalid := DescribePropertyGraph(compiler, "tpch", graphOrgStored)
+	require.Equal(t, "INVALID", invalid[0].Status)
+	require.Equal(t, rows[1:], invalid[1:])
+
+	require.Equal(t, []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: "INVALID"}},
+		DescribePropertyGraph(compiler, "tpch", "select 1"))
+}

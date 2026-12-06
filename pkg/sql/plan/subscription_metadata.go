@@ -698,7 +698,17 @@ func requireSubscriptionMetadataView(
 		return nil
 	}
 	return moerr.NewNotSupportedf(ctx,
-		"%s is private to information_schema metadata views", functionName)
+		"%s"+privateMetadataFunctionMessage, functionName)
+}
+
+const privateMetadataFunctionMessage = " is private to information_schema metadata views"
+
+// IsPrivateMetadataFunctionError reports whether err is the refusal to call a
+// metadata table function from outside the information schema views that own
+// it, as happens when such a view is recreated in another database.
+func IsPrivateMetadataFunctionError(err error) bool {
+	return err != nil && moerr.IsMoErrCode(err, moerr.ErrNotSupported) &&
+		strings.Contains(err.Error(), privateMetadataFunctionMessage)
 }
 
 func subscriptionMetadataOwnerAllowed(ownerKey string, functionName string) bool {
@@ -711,6 +721,8 @@ func subscriptionMetadataOwnerAllowed(ownerKey string, functionName string) bool
 		return strings.EqualFold(view, "tables") || strings.EqualFold(view, "columns")
 	case subscriptionColumnsFunctionName, ViewColumnsFunctionName, SubscriptionViewColumnsFunctionName:
 		return strings.EqualFold(view, "columns")
+	case PropertyGraphMetadataFunctionName:
+		return isPropertyGraphMetadataView(view)
 	default:
 		return false
 	}

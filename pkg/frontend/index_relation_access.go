@@ -424,6 +424,10 @@ func checkFrontendIndexTargetWithResolver(execCtx *ExecCtx, stmt tree.Statement,
 		return checkTable(st.TableName)
 	case *tree.CreateView:
 		return checkTable(st.Name)
+	case *tree.CreatePropertyGraph:
+		return checkTable(st.Name)
+	case *tree.DropPropertyGraph:
+		return checkTable(st.Name)
 	case *tree.AlterView:
 		return checkTable(st.Name)
 	case *tree.DropView:

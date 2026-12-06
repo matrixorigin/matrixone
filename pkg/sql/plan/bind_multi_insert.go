@@ -490,6 +490,8 @@ func validateMultiInsertTarget(ctx context.Context, tableDef *plan.TableDef) err
 			"multi-table INSERT into table '%s' with foreign key constraints", tableDef.Name)
 	}
 	switch tableDef.TableType {
+	case catalog.SystemGraphRel:
+		return propertyGraphNotTable(ctx, tableDef.DbName, tableDef.Name)
 	case catalog.SystemExternalRel:
 		return moerr.NewNotSupportedf(ctx,
 			"multi-table INSERT into external table '%s'", tableDef.Name)

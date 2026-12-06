@@ -221,6 +221,8 @@ func (node *ObjectType) String() string {
 		return "procedure"
 	case OBJECT_TYPE_VIEW:
 		return "view"
+	case OBJECT_TYPE_PROPERTY_GRAPH:
+		return "property graph"
 	case OBJECT_TYPE_ACCOUNT:
 		return "account"
 	case OBJECT_TYPE_DATABASE:
@@ -238,6 +240,7 @@ const (
 	OBJECT_TYPE_PROCEDURE
 	OBJECT_TYPE_VIEW
 	OBJECT_TYPE_ACCOUNT
+	OBJECT_TYPE_PROPERTY_GRAPH
 )
 
 type PrivilegeType int

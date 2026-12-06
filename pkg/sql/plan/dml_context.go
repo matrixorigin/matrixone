@@ -476,6 +476,9 @@ func (dmlCtx *DMLContext) resolveSingleTable(
 	if err := validateTableIndexDefinitions(tableDef); err != nil {
 		return err
 	}
+	if IsPropertyGraph(tableDef) {
+		return propertyGraphNotTable(ctx.GetContext(), tableDef.DbName, tableDef.Name)
+	}
 
 	// External tables are not handled by the modern DML binder. Writable ones
 	// (WRITE_FILE_PATTERN) emit a classified sentinel: INSERT/LOAD can select

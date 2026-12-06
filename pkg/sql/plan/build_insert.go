@@ -69,6 +69,9 @@ func buildInsert(stmt *tree.Insert, ctx CompilerContext, isReplace bool, isPrepa
 	if t.TableType == catalog.SystemSourceRel {
 		return nil, moerr.NewNYIf(ctx.GetContext(), "insert stream %s", tblName)
 	}
+	if IsPropertyGraph(t) {
+		return nil, propertyGraphNotTable(ctx.GetContext(), t.DbName, tblName)
+	}
 
 	tblInfo, err := getDmlTableInfo(ctx, tree.TableExprs{stmt.Table}, nil, nil, "insert")
 	if err != nil {

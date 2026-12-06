@@ -1260,6 +1260,12 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 		}
 	}
 
+	if restoreLevel == tree.RESTORELEVELACCOUNT || restoreLevel == tree.RESTORELEVELDATABASE {
+		if err = restorePropertyGraphs(ctx, bh, ts, tenantInfo.TenantID, tenantInfo.TenantID, dbName); err != nil {
+			return
+		}
+	}
+
 	if len(viewMap) > 0 {
 		if source != nil {
 			err = restoreViews(ctx, ses, bh, pitrName, viewMap, tenantInfo.TenantID, source.sortedViews, false)

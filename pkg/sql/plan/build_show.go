@@ -163,6 +163,11 @@ func buildShowCreateTable(stmt *tree.ShowCreateTable, ctx CompilerContext) (*Pla
 		snapshot == nil && sub == nil && obj.GetPubInfo() == nil); err != nil {
 		return nil, err
 	}
+	if IsPropertyGraph(tableDef) {
+		// Like a view, a graph answers SHOW CREATE TABLE with its own statement.
+		name := tree.NewTableName(tree.Identifier(tblName), tree.ObjectNamePrefix{SchemaName: tree.Identifier(dbName), ExplicitSchema: true}, nil)
+		return buildShowCreatePropertyGraph(&tree.ShowCreatePropertyGraph{Name: name}, snapshot, ctx)
+	}
 	if tableDef.TableType == catalog.SystemViewRel {
 		var newStmt *tree.ShowCreateView
 		if stmt.Name.NumParts == 1 {

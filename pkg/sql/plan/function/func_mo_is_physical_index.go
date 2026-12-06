@@ -25,6 +25,11 @@ import (
 // isPhysicalIndex is used only for listing catalog rows. Invalid nonempty
 // metadata is ambiguous, so it is hidden rather than aborting the listing.
 func isPhysicalIndex(name, kind string, extraInfo []byte) bool {
+	// The table listings also leave out property graphs, which have neither
+	// columns nor rows and are listed by SHOW PROPERTY GRAPHS.
+	if kind == catalog.SystemGraphRel {
+		return true
+	}
 	if catalog.RequiresPrivilegedRelationAccess(name, kind, 0) {
 		return true
 	}

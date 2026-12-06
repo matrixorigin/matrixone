@@ -52,7 +52,17 @@ var tenantUpgEntries = append([]versions.UpgradeEntry{
 	upgradeInformationSchemaMetadataVisibilityView("SCHEMATA", sysview.InformationSchemaSchemataDDL),
 	upgradeDatabaseDefaultsColumns(),
 	versions.InformationSchemaTablesUpgradeEntry(),
-}, routineUpgEntries...)
+}, append(propertyGraphViewEntries(), routineUpgEntries...)...)
+
+// propertyGraphViewEntries creates the SQL/PGQ information schema views. They
+// read COLUMNS, whose final definition the entries above install.
+func propertyGraphViewEntries() []versions.UpgradeEntry {
+	entries := make([]versions.UpgradeEntry, 0, len(sysview.PropertyGraphViews))
+	for _, view := range sysview.PropertyGraphViews {
+		entries = append(entries, versions.InformationSchemaViewUpgradeEntry(view.Name, view.DDL, defines.MORPCVersion41))
+	}
+	return entries
+}
 
 func upgradeDatabaseDefaultsColumns() versions.UpgradeEntry {
 	entry := versions.InformationSchemaColumnsUpgradeEntry()

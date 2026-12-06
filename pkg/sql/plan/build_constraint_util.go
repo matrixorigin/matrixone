@@ -307,6 +307,9 @@ func getProjectionByLastNodeIfAvailable(builder *QueryBuilder, lastNodeID int32)
 }
 
 func checkTableType(ctx context.Context, tableDef *TableDef, op string) error {
+	if IsPropertyGraph(tableDef) {
+		return propertyGraphNotTable(ctx, tableDef.DbName, tableDef.Name)
+	}
 	if tableDef.TableType == catalog.SystemSourceRel {
 		return moerr.NewInvalidInput(ctx, "cannot insert/update/delete from source")
 	} else if tableDef.TableType == catalog.SystemExternalRel {
