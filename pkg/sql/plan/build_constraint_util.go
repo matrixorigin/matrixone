@@ -1070,13 +1070,15 @@ func useAssignmentStrictCast(targetType Type) bool {
 	case int32(types.T_blob), int32(types.T_text):
 		return true
 	default:
-		return false
+		// a RuneX stands for a CHAR / VARCHAR
+		return types.T(targetType.Id).IsRune()
 	}
 }
 
 func useSqlModeStringAssignmentCast(targetType Type) bool {
 	return targetType.Id == int32(types.T_char) ||
 		targetType.Id == int32(types.T_varchar) ||
+		types.T(targetType.Id).IsRune() ||
 		targetType.Id == int32(types.T_binary) ||
 		targetType.Id == int32(types.T_varbinary) ||
 		targetType.Id == int32(types.T_blob) ||
@@ -1194,6 +1196,12 @@ func forceUnsignedDecimalAdmissionExpr(
 	admissionFuncName string,
 	columnName string,
 ) (*Expr, error) {
+	// the admission parses a RuneX source as the CHAR / VARCHAR it stands for
+	promoted, err := promoteRuneArguments(ctx, admissionFuncName, []*Expr{expr})
+	if err != nil {
+		return nil, err
+	}
+	expr = promoted[0]
 	t1 := makeTypeByPlan2Expr(expr)
 	t2 := makeTypeByPlan2Type(targetType)
 	nameType := types.T_varchar.ToType()
@@ -2313,6 +2321,17 @@ func makeInsertValueConstExprWithMode(proc *process.Process, numVal *tree.NumVal
 	if colType.Oid.IsInteger() && (colType.IsMediumInt() ||
 		numVal.ValType == tree.P_decimal || numVal.ValType == tree.P_float64) {
 		return bindIntegerAssignmentLiteral(proc, numVal, colType, isIgnore)
+	}
+	if colType.Oid.IsRune() {
+		// The literal is written as the CHAR / VARCHAR the RuneX stands for,
+		// then packed by the assignment cast.
+		str := colType.RuneStringType()
+		canInsert, num, err := util.SetInsertValueString(proc, numVal, &str)
+		if err != nil || !canInsert {
+			return nil, err
+		}
+		expr := MakePlan2StringConstExprWithType(string(num))
+		return forceAssignmentCastExprWithProcess(proc.Ctx, expr, makePlan2Type(colType), isIgnore, proc)
 	}
 	// typeswitch:partial only float32/64 and vecf32/vecf64 have this literal
 	// fast path; low-precision floats and other vectors use generic binding.
