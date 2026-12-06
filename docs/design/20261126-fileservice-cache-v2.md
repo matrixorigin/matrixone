@@ -617,8 +617,9 @@ on its own streams: it has at most one.
   gives one only to a CN's `SHARED` file service) are one cache; a set index-file path makes the two
   groups differ. `LocalFS` (`DISK`, `DISK-V2`) has no disk cache. In the local launch
   configurations, the CN, TN and log service of `etc/launch-minio-local` and
-  `etc/launch-hdfs` share a disk cache's directory, and the CNs of a configuration with
-  more than one CN share an index-file cache. The directories of one process do not
+  `etc/launch-hdfs` share a disk cache's directory, and the CNs of `etc/launch-multi-cn` and
+  `etc/launch-with-proxy` share an index-file cache; the dynamic-CN launches start each CN
+  as a process of its own, with a disk path of its own. The directories of one process do not
   overlap: a disk path is neither another service's index-file directory nor inside it,
   whose files its loader would remove as unknown. Disk range files and index-file object
   entries are named by the object's path only (a range file adds its offset and size), not
@@ -632,14 +633,16 @@ on its own streams: it has at most one.
     spelling, until it completes, keeps the shared cache open meanwhile, and trips the
     shared cache's fence of the entry, so another service's fill begun before the delete
     publishes nothing into the shared cache; that service's reads that take its bytes,
-    including reads begun after the delete that join it, return the earlier bytes to their
-    callers only. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
+    including reads begun after the delete that join it, return the earlier bytes, and
+    that service's own caches keep them as the per-service limit above says; the fill
+    publishes no index-file entry. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
     writes nor reads object entries.
   - The disk cache's directory is shared on disk only: each service has its own disk cache
     over it, with its own index, capacity, eviction, publications and fences. While more
     than one disk cache of the process uses a directory, none of them keeps cache files
     open across reads, and a file opened across a change in that number is neither kept nor
-    noted missing, so each read opens the file the path names now, as on main; a disk cache
+    noted missing, so a later read opens the file the path names now, as on main (a read
+    holding a file finishes from it); a disk cache
     alone in its directory keeps up to `disk-open-files-max` open. A delete removes the
     files its own disk cache indexes; a file only another service indexes stays, and that
     service serves it, earlier bytes included after the path is written again, until it
@@ -649,7 +652,7 @@ on its own streams: it has at most one.
     the directory holds about the sum of the capacities, and more while evictions, deletes
     or writes are pending. A disk cache that starts removes the empty directories it walks,
     so a cache file another service creates in one at that moment may fail to be written,
-    with a warning; its read is not affected.
+    which logs a cache-write warning (rate-limited); its read is not affected.
   - A cache closed with a canceled context leaves its directory work running after `Close`
     returns. Until that work ends, a disk cache still using the directory may keep files
     open as if alone while the work removes or replaces them, and an index-file cache the

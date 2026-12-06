@@ -4136,6 +4136,75 @@ func TestSharedDiskCacheDirectory(t *testing.T) {
 	})
 }
 
+// A cache closed while it loads leaves no file its loader evicted: the loader's removals
+// are queued before its publisher is sealed. Control: the cache closes after its load.
+func TestCloseDuringLoadRemovesEvictedFiles(t *testing.T) {
+	ctx := context.Background()
+	const size = 16 << 10
+	shard := diskCacheShard("seed")
+	var names []string
+	for i := 0; len(names) < 4; i++ {
+		if name := fmt.Sprintf("object-%d", i); diskCacheShard(name) == shard {
+			names = append(names, name)
+		}
+	}
+	put := func(t *testing.T, d *DiskCache, name string, c byte) {
+		require.NoError(t, d.Update(ctx, &IOVector{FilePath: name,
+			Entries: []IOEntry{{Size: size, Data: bytes.Repeat([]byte{c}, size)}}}, false))
+		d.pub.flush(ctx)
+	}
+	onDisk := func(t *testing.T, dir string) (n int64) {
+		require.NoError(t, filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
+			if err == nil && !e.IsDir() && strings.HasSuffix(e.Name(), cacheFileSuffix) {
+				info, err := e.Info()
+				require.NoError(t, err)
+				n += info.Size()
+			}
+			return err
+		}))
+		return n
+	}
+	for _, duringLoad := range []bool{false, true} {
+		t.Run(fmt.Sprintf("during_load_%v", duringLoad), func(t *testing.T) {
+			dir := t.TempDir()
+			a, err := newDiskCache(ctx, dir, fscache.ConstCapacity(size), nil, false, nil, "", "", diskCacheOptions{})
+			require.NoError(t, err)
+			t.Cleanup(func() { a.Close(ctx) })
+			put(t, a, names[0], 'a')
+			for round := 1; round < len(names); round++ {
+				var started, gated atomic.Bool
+				entered, resume := make(chan struct{}, 64), make(chan struct{})
+				release := sync.OnceFunc(func() { close(resume) })
+				capacity := func() int64 {
+					if started.Swap(true) && duringLoad && !gated.Load() {
+						entered <- struct{}{}
+						<-resume
+					}
+					return size
+				}
+				b, err := newDiskCache(ctx, dir, capacity, nil, true, nil, "", "", diskCacheOptions{})
+				require.NoError(t, err)
+				t.Cleanup(func() { release(); b.Close(ctx) })
+				if duringLoad {
+					waitClosed(t, entered, "loader at the capacity gate")
+					gated.Store(true)
+				} else {
+					waitClosed(t, b.load.done, "cache load")
+				}
+				put(t, b, names[round], 'b')
+				closed := make(chan struct{})
+				go func() { b.Close(ctx); close(closed) }()
+				if duringLoad {
+					time.Sleep(20 * time.Millisecond)
+					release()
+				}
+				waitClosed(t, closed, "cache close")
+			}
+			require.LessOrEqual(t, onDisk(t, dir), int64(size), "one live cache and no work pending: its capacity bounds the directory")
+		})
+	}
+}
+
 // openGateContext stops openFilePool.open after its os.Open, before it keeps the file or
 // notes the path missing, at its second event-logger lookup.
 type openGateContext struct {

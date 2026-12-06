@@ -1711,15 +1711,16 @@ func (d *DiskCache) Close(ctx context.Context) {
 	// reuse the cache directory for a new DiskCache generation until a later
 	// Close returns with a live context.
 	d.load.cancel()
+	// The loader may still evict; its removals are queued before the publisher is sealed.
+	select {
+	case <-d.load.done:
+	case <-ctx.Done():
+	}
 	d.pub.seal()
 	d.closePrefetches(ctx)
 	d.pub.close(ctx)
 	d.files.closeAll()
 	d.leaveDir()
-	select {
-	case <-d.load.done:
-	case <-ctx.Done():
-	}
 	allDiskCaches.Delete(d)
 }
 
