@@ -32,6 +32,10 @@ import (
 // value and cannot change the actual engine isolation. Never mutate defaults
 // underneath the shared RC fixture or its background task connections.
 func TestCloneKeepsCallerSISnapshotAcrossCNs(t *testing.T) {
+	// The SI configuration needs a private cluster. Release idle canonical
+	// fixtures through their owners before acquiring complete-cluster admission.
+	require.NoError(t, CloseBaseClusterTests())
+	require.NoError(t, CloseSingleCNBaseClusterTests())
 	cluster, err := StartTestCluster(WithCNCount(2), WithPreStart(func(service ServiceOperator) {
 		if service.ServiceType() == metadata.ServiceType_CN {
 			service.Adjust(func(config *ServiceConfig) {
