@@ -138,10 +138,13 @@ func TestRuneCastNumbersAndErrors(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int64{0, 7, -12, 999}, vector.MustFixedColNoTypeCheck[int64](ints))
 
-	// a NUL cannot be stored
-	nul := stringVector(t, proc, types.T_varchar.ToType(), []*string{strp("a\x00")})
-	_, err = runCast(t, proc, nul, rt, NewCast)
-	require.ErrorContains(t, err, "NUL")
+	// a NUL is stored like any other character, and casts back unchanged
+	nul := stringVector(t, proc, types.T_varchar.ToType(), []*string{strp("a\x00"), strp("\x00"), strp("\x00b\x00")})
+	nulRunes, err := runCast(t, proc, nul, rt, NewCast)
+	require.NoError(t, err)
+	back, err := runCast(t, proc, nulRunes, types.T_varchar.ToType(), NewCast)
+	require.NoError(t, err)
+	require.Equal(t, []*string{strp("a\x00"), strp("\x00"), strp("\x00b\x00")}, vectorStrings(back))
 
 	// over-length assignment fails in strict mode, as CHAR(3) does
 	long := stringVector(t, proc, types.T_varchar.ToType(), []*string{strp("abcdef")})
@@ -151,7 +154,7 @@ func TestRuneCastNumbersAndErrors(t *testing.T) {
 	require.Error(t, wantErr)
 	require.Equal(t, wantErr.Error(), err.Error())
 
-	for _, v := range []*vector.Vector{nums, runes, strs, ints, nul, long} {
+	for _, v := range []*vector.Vector{nums, runes, strs, ints, nul, nulRunes, back, long} {
 		v.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB())

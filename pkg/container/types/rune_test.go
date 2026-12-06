@@ -99,34 +99,56 @@ func TestRuneTypeRendering(t *testing.T) {
 	require.Equal(t, CharsetUTF8, NewWithCharset(T_rune1, 1, 0, CharsetUTF8).Charset)
 }
 
+// slots returns the n slots of a value holding the code points cps: each
+// code point as is, then RuneFill.
+func slots(n int, cps ...rune) []rune {
+	r := make([]rune, n)
+	for i := range r {
+		r[i] = RuneFill
+	}
+	for i, c := range cps {
+		r[i] = c
+	}
+	return r
+}
+
 func TestPackRunes(t *testing.T) {
 	cases := []struct {
 		in   string
 		keep bool
 		n    int
-		want []uint32
+		want []rune
 		err  string
 	}{
-		{in: "", n: 1, want: []uint32{0}},
-		{in: "a", n: 1, want: []uint32{'a'}},
-		{in: "ab", n: 4, want: []uint32{'a', 'b', 0, 0}},
-		{in: "a中😀", n: 3, want: []uint32{'a', 0x4e2d, 0x1f600}},
+		{in: "", n: 1, want: []rune{RuneFill}},
+		{in: "a", n: 1, want: []rune{0x61}},
+		{in: "ab", n: 4, want: []rune{0x61, 0x62, RuneFill, RuneFill}},
+		{in: "a中😀", n: 3, want: []rune{0x61, 0x4e2d, 0x1f600}},
+		{in: "\U0010ffff", n: 1, want: []rune{0x10ffff}},
 		// CHAR drops trailing spaces, VARCHAR keeps them
-		{in: "a  ", n: 1, want: []uint32{'a'}},
-		{in: "a  ", n: 3, keep: true, want: []uint32{'a', ' ', ' '}},
-		{in: "   ", n: 2, want: []uint32{0, 0}},
-		{in: " a", n: 2, want: []uint32{' ', 'a'}},
+		{in: "a  ", n: 1, want: slots(1, 'a')},
+		{in: "a  ", n: 3, keep: true, want: slots(3, 'a', ' ', ' ')},
+		{in: "   ", n: 2, want: []rune{RuneFill, RuneFill}},
+		{in: " a", n: 2, want: slots(2, ' ', 'a')},
 		{in: "a ", n: 1, keep: true, err: "Src length 2 is larger than Dest length 1"},
 		{in: "abcde", n: 4, err: "Src length 5 is larger than Dest length 4"},
-		{in: "x\x00", n: 2, err: "NUL"},
-		{in: "\x00", n: 4, keep: true, err: "NUL"},
+		// NUL is a character like any other: alone, leading, inside,
+		// trailing (a CHAR drops trailing spaces, not NULs), and repeated
+		{in: "\x00", n: 1, want: []rune{0}},
+		{in: "\x00", n: 4, keep: true, want: slots(4, 0)},
+		{in: "\x00a", n: 2, want: slots(2, 0, 'a')},
+		{in: "a\x00b", n: 3, keep: true, want: slots(3, 'a', 0, 'b')},
+		{in: "x\x00", n: 2, want: slots(2, 'x', 0)},
+		{in: "x\x00 ", n: 2, want: slots(2, 'x', 0)},
+		{in: "\x00\x00\x00\x00", n: 4, keep: true, want: slots(4, 0, 0, 0, 0)},
+		{in: "\x00\x00", n: 1, err: "Src length 2 is larger than Dest length 1"},
 		{in: "\xff", n: 1, err: "invalid utf8"},
 		{in: "a\xc3", n: 4, err: "invalid utf8"},
 	}
 	for _, c := range cases {
-		dst := make([]uint32, c.n)
+		dst := make([]rune, c.n)
 		for i := range dst {
-			dst[i] = 0xdead // PackRunes clears unused slots
+			dst[i] = 0xdead // PackRunes fills unused slots with RuneFill
 		}
 		err := PackRunes(dst, []byte(c.in), c.keep)
 		if c.err != "" {
@@ -148,7 +170,7 @@ func TestPackRunes(t *testing.T) {
 // that includes spaces and multi-byte code points, so equal prefixes are
 // common.
 func randomRuneString(rng *rand.Rand, n int) string {
-	alphabet := []rune{' ', 'a', 'b', 'é', '中', 0x10ffff, 0x7f, 0x80}
+	alphabet := []rune{' ', 'a', 'b', 'é', '中', 0x10ffff, 0x7f, 0x80, 0, 1}
 	k := rng.Intn(n + 1)
 	rs := make([]rune, k)
 	for i := range rs {
@@ -265,6 +287,14 @@ func TestRuneValueText(t *testing.T) {
 	v, err := parse("ab")
 	require.NoError(t, err)
 	require.Equal(t, Rune2{'a', 'b'}, v)
+	empty, err := parse("")
+	require.NoError(t, err)
+	require.Equal(t, Rune2{RuneFill, RuneFill}, empty)
+	require.Equal(t, []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, AppendEmptyRune(nil, 8))
+	require.Equal(t, AppendEmptyRune(nil, 8), EncodeFixed(empty), "RuneFill (-1) is stored as 0xFF bytes")
+	require.Equal(t, []byte{0x61, 0, 0, 0, 0, 0, 0, 0}, EncodeFixed(Rune2{'a', 0}), "'a' NUL")
+	// the all-zero value is two NULs, not the empty string
+	require.Equal(t, "\x00\x00", string(RuneToBytes(nil, Rune2{})))
 	require.True(t, slices.Contains(AllOids(), T_rune2))
 }
 

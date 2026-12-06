@@ -74,6 +74,28 @@ func WithShortCharStorage(ctx context.Context, runes bool) context.Context {
 	return context.WithValue(ctx, shortCharStorageKey{}, runes)
 }
 
+// WithShortCharColumnStorage returns ctx, in which DDL stores as RuneX
+// exactly the CHAR(N) / VARCHAR(N), N <= 4, columns named in runeColumns, and
+// every other column as declared, whatever MapShortCharTypeVariable says
+// (defines.WithShortCharColumns). A restore uses it to recreate a table whose
+// columns were declared under different settings, so that some are RuneX and
+// some are not.
+func WithShortCharColumnStorage(ctx context.Context, runeColumns []string) context.Context {
+	return defines.WithShortCharColumns(ctx, runeColumns)
+}
+
+// RuneColumnNames returns the names of the columns def stores as RuneX, nil
+// when there are none: the layout WithShortCharColumnStorage recreates.
+func RuneColumnNames(def *plan.TableDef) []string {
+	var names []string
+	for _, col := range def.GetCols() {
+		if types.T(col.Typ.Id).IsRune() {
+			names = append(names, col.Name)
+		}
+	}
+	return names
+}
+
 // tableRuneRemap is withRuneRemap for a DDL statement that changes the
 // existing table tableDef.
 func tableRuneRemap(ctx CompilerContext, tableDef *TableDef) context.Context {
@@ -97,13 +119,24 @@ func runeTypesEnabled(ctx CompilerContext) bool {
 
 // columnStorageType returns the type that stores a column declared as typ.
 //
-// A DDL that rebuilds an existing table (COPY ALTER, TRUNCATE, LIKE) keeps
-// the RuneX type its planned schema gives the column, whoever runs it; a
-// CLONE (exactStorage) keeps every column's planned storage type. Other
-// declarations become RuneX only in a statement withRuneRemap marked, and
-// never in trusted internal DDL, which creates system schemas.
+// A DDL that rebuilds an existing table (COPY ALTER, TRUNCATE) keeps the
+// RuneX type its planned schema gives the column, whoever runs it; a CLONE or
+// a partition (exactStorage) keeps every column's planned storage type. A
+// CREATE TABLE ... LIKE (declaresAnew) declares a new table, so its columns
+// are stored as any other declaration is. Other declarations become RuneX
+// only in a statement withRuneRemap marked, and never in trusted internal
+// DDL, which creates system schemas.
 func columnStorageType(ctx context.Context, column *tree.ColumnTableDef, typ plan.Type, replay *persistedDDLReplay) plan.Type {
-	if replay != nil && replay.target != nil {
+	if runeColumns, ok := defines.ShortCharColumns(ctx); ok {
+		if _, isRune := runeColumns[strings.ToLower(column.Name.ColName())]; !isRune {
+			return typ
+		}
+		if runeTyp, ok := makeTypeByPlan2Type(typ).RuneStorageType(); ok {
+			return withRuneStorage(typ, runeTyp.PlanType())
+		}
+		return typ
+	}
+	if replay != nil && replay.target != nil && (replay.exactStorage || !replay.declaresAnew) {
 		planned := FindColumn(replay.target.Cols, column.Name.ColName())
 		if planned != nil && declaresRuneType(typ, planned.Typ) {
 			return withRuneStorage(typ, planned.Typ)
@@ -165,8 +198,8 @@ func withRuneStorage(typ, runeTyp plan.Type) plan.Type {
 // buildRuneDefaultExpr builds the DEFAULT of a column stored as the RuneX
 // type typ. The default is admitted exactly as for the CHAR / VARCHAR the
 // column declares (width, sql_mode, literal domain), then packed into typ. A
-// constant default is packed once here, so a value the RuneX cannot hold
-// (NUL) is rejected by the DDL instead of by every later INSERT.
+// constant default is packed once here, so a value the RuneX cannot hold is
+// rejected by the DDL instead of by every later INSERT.
 func buildRuneDefaultExpr(
 	bindCtx context.Context,
 	col *tree.ColumnTableDef,
@@ -329,10 +362,7 @@ func promoteRuneArguments(ctx context.Context, name string, args []*Expr) ([]*Ex
 		if promoted == nil {
 			promoted = append([]*Expr(nil), args...)
 		}
-		str := makeTypeByPlan2Type(arg.Typ).RuneStringType()
-		target := makePlan2Type(&str)
-		target.NotNullable = arg.Typ.NotNullable
-		cast, err := appendCastBeforeExpr(ctx, arg, target)
+		cast, err := runeAsString(ctx, arg)
 		if err != nil {
 			return nil, err
 		}
@@ -342,6 +372,15 @@ func promoteRuneArguments(ctx context.Context, name string, args []*Expr) ([]*Ex
 		return args, nil
 	}
 	return promoted, nil
+}
+
+// runeAsString returns the RuneX expression e cast to the CHAR(N) /
+// VARCHAR(N) it stands for.
+func runeAsString(ctx context.Context, e *Expr) (*Expr, error) {
+	str := makeTypeByPlan2Type(e.Typ).RuneStringType()
+	target := makePlan2Type(&str)
+	target.NotNullable = e.Typ.NotNullable
+	return appendCastBeforeExpr(ctx, e, target)
 }
 
 // notRuneComparable reports an operand beside which a RuneX operand binds as

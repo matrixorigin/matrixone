@@ -89,8 +89,6 @@ insert into r1 (id, c4) values (6, 'abcde');
 Data truncation: Can't cast 'abcde' to CHAR type. Src length 5 is larger than Dest length 4
 insert into r1 (id, v2) values (6, 'abc');
 Data truncation: Can't cast 'abc' to VARCHAR type. Src length 3 is larger than Dest length 2
-insert into r1 (id, c4) values (6, concat('a', char(0), 'b'));
-invalid input: a NUL character cannot be stored in a CHAR or VARCHAR of 4 or fewer characters
 insert into r1 (id, c1) values (6, 'a   ');
 select id, c1, length(c1) from r1 where id = 6;
 ➤ id[4,32,0]  ¦  c1[1,1,0]  ¦  length(c1)[-5,64,0]  𝄀
@@ -712,5 +710,594 @@ select count(*) from load_on where c = 'ab';
 remove files from stage if exists 'stage://rune_dump_stage/on/*';
 remove files from stage if exists 'stage://rune_dump_stage/off/*';
 drop stage rune_dump_stage;
+set map_short_char_type = off;
+create table mx_old (id int primary key, a char(2), b varchar(4), g char(1) generated always as (left(b, 1)) stored, unique key uk_b (b), check (a <> 'zz'));
+insert into mx_old (id, a, b) values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+create table mx_mix (id int primary key, a char(2), b varchar(8));
+insert into mx_mix values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+set map_short_char_type = on;
+create table mx_new (id int primary key, a char(2), b varchar(4), g char(1) generated always as (left(b, 1)) stored, unique key uk_b (b), check (a <> 'zz'));
+insert into mx_new (id, a, b) values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+alter table mx_mix add column c char(3) default 'q';
+alter table mx_mix modify column b varchar(4);
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('mx_old', 'mx_new', 'mx_mix') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+mx_mix  ¦  id  ¦  16  𝄀
+mx_mix  ¦  a  ¦  3C  𝄀
+mx_mix  ¦  b  ¦  50  𝄀
+mx_mix  ¦  c  ¦  4F  𝄀
+mx_new  ¦  id  ¦  16  𝄀
+mx_new  ¦  a  ¦  4E  𝄀
+mx_new  ¦  b  ¦  50  𝄀
+mx_new  ¦  g  ¦  4D  𝄀
+mx_old  ¦  id  ¦  16  𝄀
+mx_old  ¦  a  ¦  3C  𝄀
+mx_old  ¦  b  ¦  3D  𝄀
+mx_old  ¦  g  ¦  3C
+select id, concat('[', a, ']'), concat('[', b, ']'), c from mx_mix order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+create table l_old_on like mx_old;
+create table l_new_on like mx_new;
+create table l_mix_on like mx_mix;
+set map_short_char_type = off;
+create table l_old_off like mx_old;
+create table l_new_off like mx_new;
+create table l_mix_off like mx_mix;
+set map_short_char_type = on;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('l_old_on', 'l_new_on', 'l_mix_on', 'l_old_off', 'l_new_off', 'l_mix_off') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+l_mix_off  ¦  id  ¦  16  𝄀
+l_mix_off  ¦  a  ¦  3C  𝄀
+l_mix_off  ¦  b  ¦  3D  𝄀
+l_mix_off  ¦  c  ¦  3C  𝄀
+l_mix_on  ¦  id  ¦  16  𝄀
+l_mix_on  ¦  a  ¦  4E  𝄀
+l_mix_on  ¦  b  ¦  50  𝄀
+l_mix_on  ¦  c  ¦  4F  𝄀
+l_new_off  ¦  id  ¦  16  𝄀
+l_new_off  ¦  a  ¦  3C  𝄀
+l_new_off  ¦  b  ¦  3D  𝄀
+l_new_off  ¦  g  ¦  3C  𝄀
+l_new_on  ¦  id  ¦  16  𝄀
+l_new_on  ¦  a  ¦  4E  𝄀
+l_new_on  ¦  b  ¦  50  𝄀
+l_new_on  ¦  g  ¦  4D  𝄀
+l_old_off  ¦  id  ¦  16  𝄀
+l_old_off  ¦  a  ¦  3C  𝄀
+l_old_off  ¦  b  ¦  3D  𝄀
+l_old_off  ¦  g  ¦  3C  𝄀
+l_old_on  ¦  id  ¦  16  𝄀
+l_old_on  ¦  a  ¦  4E  𝄀
+l_old_on  ¦  b  ¦  50  𝄀
+l_old_on  ¦  g  ¦  4D
+insert into l_new_off (id, a, b) values (1, 'x', 'wxyz');
+insert into l_new_off (id, a, b) values (2, 'y', 'wxyz');
+Duplicate entry 'wxyz' for key 'b'
+insert into l_new_off (id, a, b) values (3, 'zz', 'v');
+constraint violation: Check constraint 'l_new_off_chk_1' is violated
+insert into l_old_on (id, a, b) values (1, 'x', 'wxyz');
+insert into l_old_on (id, a, b) values (2, 'y', 'wxyz');
+Duplicate entry 'wxyz' for key 'b'
+insert into l_old_on (id, a, b) values (3, 'zz', 'v');
+constraint violation: Check constraint 'l_old_on_chk_1' is violated
+select id, a, b, g from l_new_off order by id;
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,4,0]  ¦  g[1,1,0]  𝄀
+1  ¦  x  ¦  wxyz  ¦  w
+select id, a, b, g from l_old_on order by id;
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,4,0]  ¦  g[1,1,0]  𝄀
+1  ¦  x  ¦  wxyz  ¦  w
+delete from l_new_off;
+delete from l_old_on;
+insert into l_old_on (id, a, b) select id, a, b from mx_old;
+insert into l_new_off (id, a, b) select id, a, b from mx_new;
+insert into l_mix_off select * from mx_mix;
+insert into l_mix_on select * from l_mix_off;
+select id, concat('[', a, ']'), concat('[', b, ']'), g from l_old_on order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  g[1,1,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  a  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  中  𝄀
+3  ¦  null  ¦  []  ¦  
+select id, concat('[', a, ']'), concat('[', b, ']'), g from l_new_off order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  g[1,1,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  a  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  中  𝄀
+3  ¦  null  ¦  []  ¦  
+select id, concat('[', a, ']'), concat('[', b, ']'), c from l_mix_on order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+select count(*) from l_old_on o join mx_old n on o.id = n.id and o.a = n.a and o.b = n.b;
+➤ count(*)[-5,64,0]  𝄀
+2
+select count(*) from l_new_off o join mx_new n on o.id = n.id and o.a = n.a and o.b = n.b;
+➤ count(*)[-5,64,0]  𝄀
+2
+insert into l_new_off (id, a, b) values (9, concat('x', char(0)), 'nul');
+insert into l_old_on (id, a, b) select id, a, b from l_new_off where id = 9;
+select count(*) from l_old_on where id = 9;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table c_old_on clone mx_old;
+create table c_new_on clone mx_new;
+create table c_mix_on clone mx_mix;
+set map_short_char_type = off;
+create table c_old_off clone mx_old;
+create table c_new_off clone mx_new;
+create table c_mix_off clone mx_mix;
+create snapshot mx_sp for table rune_types mx_mix;
+create table s_mix_off clone mx_mix {snapshot = 'mx_sp'};
+set map_short_char_type = on;
+create table s_mix_on clone mx_mix {snapshot = 'mx_sp'};
+drop snapshot mx_sp;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('c_old_on', 'c_new_on', 'c_mix_on', 'c_old_off', 'c_new_off', 'c_mix_off', 's_mix_off', 's_mix_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+c_mix_off  ¦  id  ¦  16  𝄀
+c_mix_off  ¦  a  ¦  3C  𝄀
+c_mix_off  ¦  b  ¦  50  𝄀
+c_mix_off  ¦  c  ¦  4F  𝄀
+c_mix_on  ¦  id  ¦  16  𝄀
+c_mix_on  ¦  a  ¦  3C  𝄀
+c_mix_on  ¦  b  ¦  50  𝄀
+c_mix_on  ¦  c  ¦  4F  𝄀
+c_new_off  ¦  id  ¦  16  𝄀
+c_new_off  ¦  a  ¦  4E  𝄀
+c_new_off  ¦  b  ¦  50  𝄀
+c_new_off  ¦  g  ¦  4D  𝄀
+c_new_on  ¦  id  ¦  16  𝄀
+c_new_on  ¦  a  ¦  4E  𝄀
+c_new_on  ¦  b  ¦  50  𝄀
+c_new_on  ¦  g  ¦  4D  𝄀
+c_old_off  ¦  id  ¦  16  𝄀
+c_old_off  ¦  a  ¦  3C  𝄀
+c_old_off  ¦  b  ¦  3D  𝄀
+c_old_off  ¦  g  ¦  3C  𝄀
+c_old_on  ¦  id  ¦  16  𝄀
+c_old_on  ¦  a  ¦  3C  𝄀
+c_old_on  ¦  b  ¦  3D  𝄀
+c_old_on  ¦  g  ¦  3C  𝄀
+s_mix_off  ¦  id  ¦  16  𝄀
+s_mix_off  ¦  a  ¦  3C  𝄀
+s_mix_off  ¦  b  ¦  50  𝄀
+s_mix_off  ¦  c  ¦  4F  𝄀
+s_mix_on  ¦  id  ¦  16  𝄀
+s_mix_on  ¦  a  ¦  3C  𝄀
+s_mix_on  ¦  b  ¦  50  𝄀
+s_mix_on  ¦  c  ¦  4F
+select id, concat('[', a, ']'), concat('[', b, ']'), c from c_mix_off order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+select id, concat('[', a, ']'), concat('[', b, ']'), c from s_mix_on order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+set map_short_char_type = off;
+truncate table c_mix_off;
+alter table c_mix_on modify column id bigint;
+alter table c_new_off modify column a char(3);
+set map_short_char_type = on;
+truncate table c_mix_on;
+alter table c_mix_off modify column id bigint;
+alter table c_old_on modify column a char(3);
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('c_mix_off', 'c_mix_on', 'c_new_off', 'c_old_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+c_mix_off  ¦  id  ¦  17  𝄀
+c_mix_off  ¦  a  ¦  3C  𝄀
+c_mix_off  ¦  b  ¦  50  𝄀
+c_mix_off  ¦  c  ¦  4F  𝄀
+c_mix_on  ¦  id  ¦  17  𝄀
+c_mix_on  ¦  a  ¦  3C  𝄀
+c_mix_on  ¦  b  ¦  50  𝄀
+c_mix_on  ¦  c  ¦  4F  𝄀
+c_new_off  ¦  id  ¦  16  𝄀
+c_new_off  ¦  a  ¦  3C  𝄀
+c_new_off  ¦  b  ¦  50  𝄀
+c_new_off  ¦  g  ¦  4D  𝄀
+c_old_on  ¦  id  ¦  16  𝄀
+c_old_on  ¦  a  ¦  4F  𝄀
+c_old_on  ¦  b  ¦  3D  𝄀
+c_old_on  ¦  g  ¦  3C
+select id, concat('[', a, ']'), b from c_new_off order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,5,0]  ¦  b[12,4,0]  𝄀
+1  ¦  [a]  ¦  abcd  𝄀
+2  ¦  [中]  ¦  中文   𝄀
+3  ¦  null  ¦  
+select id, concat('[', a, ']'), b from c_old_on order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,5,0]  ¦  b[12,4,0]  𝄀
+1  ¦  [a]  ¦  abcd  𝄀
+2  ¦  [中]  ¦  中文   𝄀
+3  ¦  null  ¦  
+create table p_on (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+set map_short_char_type = off;
+create table p_off (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+create table p_mix (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+alter table p_on add partition (partition p1 values less than (20));
+set map_short_char_type = on;
+alter table p_off add partition (partition p1 values less than (20));
+alter table p_mix add column c char(3) default 'q';
+alter table p_mix add partition (partition p1 values less than (20));
+insert into p_on values (1, 'a', 'one'), (11, '中', '十一');
+insert into p_off values (1, 'a', 'one'), (11, '中', '十一');
+insert into p_mix (id, a, b) values (1, 'a', 'one'), (11, '中', '十一');
+select regexp_replace(att_relname, '_copy_[0-9a-f-]+$', '_copy') as rel, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and (att_relname in ('p_on', 'p_off', 'p_mix') or att_relname like '\%!\%%\%!\%p\_%') and attname in ('id', 'a', 'b', 'c')
+order by rel, attnum;
+➤ rel[12,1541,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+%!%p0%!%p_mix_copy  ¦  id  ¦  16  𝄀
+%!%p0%!%p_mix_copy  ¦  a  ¦  3C  𝄀
+%!%p0%!%p_mix_copy  ¦  b  ¦  3D  𝄀
+%!%p0%!%p_mix_copy  ¦  c  ¦  4F  𝄀
+%!%p0%!%p_off  ¦  id  ¦  16  𝄀
+%!%p0%!%p_off  ¦  a  ¦  3C  𝄀
+%!%p0%!%p_off  ¦  b  ¦  3D  𝄀
+%!%p0%!%p_on  ¦  id  ¦  16  𝄀
+%!%p0%!%p_on  ¦  a  ¦  4E  𝄀
+%!%p0%!%p_on  ¦  b  ¦  3D  𝄀
+%!%p1%!%p_mix  ¦  id  ¦  16  𝄀
+%!%p1%!%p_mix  ¦  a  ¦  3C  𝄀
+%!%p1%!%p_mix  ¦  b  ¦  3D  𝄀
+%!%p1%!%p_mix  ¦  c  ¦  4F  𝄀
+%!%p1%!%p_off  ¦  id  ¦  16  𝄀
+%!%p1%!%p_off  ¦  a  ¦  3C  𝄀
+%!%p1%!%p_off  ¦  b  ¦  3D  𝄀
+%!%p1%!%p_on  ¦  id  ¦  16  𝄀
+%!%p1%!%p_on  ¦  a  ¦  4E  𝄀
+%!%p1%!%p_on  ¦  b  ¦  3D  𝄀
+p_mix  ¦  id  ¦  16  𝄀
+p_mix  ¦  a  ¦  3C  𝄀
+p_mix  ¦  b  ¦  3D  𝄀
+p_mix  ¦  c  ¦  4F  𝄀
+p_off  ¦  id  ¦  16  𝄀
+p_off  ¦  a  ¦  3C  𝄀
+p_off  ¦  b  ¦  3D  𝄀
+p_on  ¦  id  ¦  16  𝄀
+p_on  ¦  a  ¦  4E  𝄀
+p_on  ¦  b  ¦  3D
+select id, a, b from p_on where a = '中';
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,8,0]  𝄀
+11  ¦  中  ¦  十一
+select id, a, b from p_off where a = '中';
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,8,0]  𝄀
+11  ¦  中  ¦  十一
+select id, a, b, c from p_mix order by id;
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,8,0]  ¦  c[1,3,0]  𝄀
+1  ¦  a  ¦  one  ¦  q  𝄀
+11  ¦  中  ¦  十一  ¦  q
+alter table p_on modify column b varchar(4);
+set map_short_char_type = off;
+alter table p_on partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+alter table p_mix modify column id bigint;
+alter table p_off modify column b varchar(4);
+set map_short_char_type = on;
+alter table p_off partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+alter table p_mix partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+select regexp_replace(att_relname, '_copy_[0-9a-f-]+$', '_copy') as rel, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and (att_relname in ('p_on', 'p_off', 'p_mix') or att_relname like '\%!\%%\%!\%p\_%') and attname in ('id', 'a', 'b', 'c')
+order by rel, attnum;
+➤ rel[12,1541,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+%!%q0%!%p_mix  ¦  id  ¦  17  𝄀
+%!%q0%!%p_mix  ¦  a  ¦  3C  𝄀
+%!%q0%!%p_mix  ¦  b  ¦  3D  𝄀
+%!%q0%!%p_mix  ¦  c  ¦  4F  𝄀
+%!%q0%!%p_off  ¦  id  ¦  16  𝄀
+%!%q0%!%p_off  ¦  a  ¦  3C  𝄀
+%!%q0%!%p_off  ¦  b  ¦  3D  𝄀
+%!%q0%!%p_on  ¦  id  ¦  16  𝄀
+%!%q0%!%p_on  ¦  a  ¦  4E  𝄀
+%!%q0%!%p_on  ¦  b  ¦  50  𝄀
+%!%q1%!%p_mix  ¦  id  ¦  17  𝄀
+%!%q1%!%p_mix  ¦  a  ¦  3C  𝄀
+%!%q1%!%p_mix  ¦  b  ¦  3D  𝄀
+%!%q1%!%p_mix  ¦  c  ¦  4F  𝄀
+%!%q1%!%p_off  ¦  id  ¦  16  𝄀
+%!%q1%!%p_off  ¦  a  ¦  3C  𝄀
+%!%q1%!%p_off  ¦  b  ¦  3D  𝄀
+%!%q1%!%p_on  ¦  id  ¦  16  𝄀
+%!%q1%!%p_on  ¦  a  ¦  4E  𝄀
+%!%q1%!%p_on  ¦  b  ¦  50  𝄀
+p_mix  ¦  id  ¦  17  𝄀
+p_mix  ¦  a  ¦  3C  𝄀
+p_mix  ¦  b  ¦  3D  𝄀
+p_mix  ¦  c  ¦  4F  𝄀
+p_off  ¦  id  ¦  16  𝄀
+p_off  ¦  a  ¦  3C  𝄀
+p_off  ¦  b  ¦  3D  𝄀
+p_on  ¦  id  ¦  16  𝄀
+p_on  ¦  a  ¦  4E  𝄀
+p_on  ¦  b  ¦  50
+select id, a, b from p_on order by id;
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,4,0]  𝄀
+1  ¦  a  ¦  one  𝄀
+11  ¦  中  ¦  十一
+select id, a, b from p_off where a = '中';
+➤ id[4,32,0]  ¦  a[1,2,0]  ¦  b[12,4,0]  𝄀
+11  ¦  中  ¦  十一
+select id, a, b, c from p_mix where c = 'q' order by id;
+➤ id[-5,64,0]  ¦  a[1,2,0]  ¦  b[12,8,0]  ¦  c[1,3,0]  𝄀
+1  ¦  a  ¦  one  ¦  q  𝄀
+11  ¦  中  ¦  十一  ¦  q
+drop stage if exists rune_mix_stage;
+create stage rune_mix_stage url = 'file:///tmp/mo-rune-types-dump/';
+remove files from stage if exists 'stage://rune_mix_stage/mix/*';
+select mo_ctl('dn', 'flush', 'rune_types.mx_mix');
+➤ mo_ctl(dn, flush, rune_types.mx_mix)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+dump table mx_mix to 'stage://rune_mix_stage/mix';
+load table lm_on from 'stage://rune_mix_stage/mix';
+set map_short_char_type = off;
+load table lm_off from 'stage://rune_mix_stage/mix';
+create table lm_exist clone mx_mix;
+truncate table lm_exist;
+load table lm_exist from 'stage://rune_mix_stage/mix';
+set map_short_char_type = on;
+create table lm_bad like mx_mix;
+load table lm_bad from 'stage://rune_mix_stage/mix';
+invalid input: target table schema does not match table dump
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('lm_on', 'lm_off', 'lm_exist', 'lm_bad') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+lm_bad  ¦  id  ¦  16  𝄀
+lm_bad  ¦  a  ¦  4E  𝄀
+lm_bad  ¦  b  ¦  50  𝄀
+lm_bad  ¦  c  ¦  4F  𝄀
+lm_exist  ¦  id  ¦  16  𝄀
+lm_exist  ¦  a  ¦  3C  𝄀
+lm_exist  ¦  b  ¦  50  𝄀
+lm_exist  ¦  c  ¦  4F  𝄀
+lm_off  ¦  id  ¦  16  𝄀
+lm_off  ¦  a  ¦  3C  𝄀
+lm_off  ¦  b  ¦  50  𝄀
+lm_off  ¦  c  ¦  4F  𝄀
+lm_on  ¦  id  ¦  16  𝄀
+lm_on  ¦  a  ¦  3C  𝄀
+lm_on  ¦  b  ¦  50  𝄀
+lm_on  ¦  c  ¦  4F
+select id, concat('[', a, ']'), concat('[', b, ']'), c from lm_off order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+select id, concat('[', a, ']'), concat('[', b, ']'), c from lm_exist order by id;
+➤ id[4,32,0]  ¦  concat([, a, ])[12,4,0]  ¦  concat([, b, ])[12,6,0]  ¦  c[1,3,0]  𝄀
+1  ¦  [a]  ¦  [abcd]  ¦  q  𝄀
+2  ¦  [中]  ¦  [中文 ]  ¦  q  𝄀
+3  ¦  null  ¦  []  ¦  q
+select count(*) from lm_on where a = '中' and b = '中文 ';
+➤ count(*)[-5,64,0]  𝄀
+1
+remove files from stage if exists 'stage://rune_mix_stage/mix/*';
+drop stage rune_mix_stage;
+set map_short_char_type = off;
+create table nul_old (id int primary key, c char(4), v varchar(4));
+set map_short_char_type = on;
+create table nul_new (id int primary key, c char(4), v varchar(4));
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('nul_old', 'nul_new') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+➤ att_relname[12,256,0]  ¦  attname[12,256,0]  ¦  oid[12,8,0]  𝄀
+nul_new  ¦  id  ¦  16  𝄀
+nul_new  ¦  c  ¦  50  𝄀
+nul_new  ¦  v  ¦  50  𝄀
+nul_old  ¦  id  ¦  16  𝄀
+nul_old  ¦  c  ¦  3C  𝄀
+nul_old  ¦  v  ¦  3D
+insert into nul_old values
+(1, char(0), char(0)),
+(2, concat(char(0), 'a'), concat(char(0), 'a')),
+(3, concat('a', char(0), 'b'), concat('a', char(0), 'b')),
+(4, concat('a', char(0)), concat('a', char(0))),
+(5, concat(char(0), char(0), char(0), char(0)), concat(char(0), char(0), char(0), char(0))),
+(6, concat('a', char(0), ' '), concat('a', char(0), ' ')),
+(7, '', ''),
+(8, 'a', 'a'),
+(9, null, null),
+(10, concat(char(0), '中'), concat('中', char(0))),
+(11, concat(char(1), 'a'), concat('a', char(1)));
+insert into nul_new select * from nul_old;
+select id, hex(c), hex(v), length(c), char_length(c), length(v), char_length(v) from nul_new order by id;
+➤ id[4,32,0]  ¦  hex(c)[12,32,0]  ¦  hex(v)[12,32,0]  ¦  length(c)[-5,64,0]  ¦  char_length(c)[-5,64,0]  ¦  length(v)[-5,64,0]  ¦  char_length(v)[-5,64,0]  𝄀
+1  ¦  00  ¦  00  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+2  ¦  0061  ¦  0061  ¦  2  ¦  2  ¦  2  ¦  2  𝄀
+3  ¦  610062  ¦  610062  ¦  3  ¦  3  ¦  3  ¦  3  𝄀
+4  ¦  6100  ¦  6100  ¦  2  ¦  2  ¦  2  ¦  2  𝄀
+5  ¦  00000000  ¦  00000000  ¦  4  ¦  4  ¦  4  ¦  4  𝄀
+6  ¦  6100  ¦  610020  ¦  2  ¦  2  ¦  3  ¦  3  𝄀
+7  ¦    ¦    ¦  0  ¦  0  ¦  0  ¦  0  𝄀
+8  ¦  61  ¦  61  ¦  1  ¦  1  ¦  1  ¦  1  𝄀
+9  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  𝄀
+10  ¦  00E4B8AD  ¦  E4B8AD00  ¦  4  ¦  2  ¦  4  ¦  2  𝄀
+11  ¦  0161  ¦  6101  ¦  2  ¦  2  ¦  2  ¦  2
+select count(*) from nul_old o join nul_new n on o.id = n.id
+where hex(o.c) <=> hex(n.c) and hex(o.v) <=> hex(n.v) and o.c <=> n.c and o.v <=> n.v;
+➤ count(*)[-5,64,0]  𝄀
+10
+select group_concat(id order by c, id) from nul_old;
+➤ group_concat(id order by c, id separator ,)[-1,16383,0]  𝄀
+9,5,1,2,10,11,7,4,6,3,8
+select group_concat(id order by c, id) from nul_new;
+➤ group_concat(id order by c, id separator ,)[-1,16383,0]  𝄀
+9,5,1,2,10,11,7,4,6,3,8
+select group_concat(id order by v, id) from nul_old;
+➤ group_concat(id order by v, id separator ,)[-1,16383,0]  𝄀
+9,5,1,2,7,4,6,3,11,8,10
+select group_concat(id order by v, id) from nul_new;
+➤ group_concat(id order by v, id separator ,)[-1,16383,0]  𝄀
+9,5,1,2,7,4,6,3,11,8,10
+select group_concat(id order by v desc, id) from nul_new;
+➤ group_concat(id order by v desc, id separator ,)[-1,16383,0]  𝄀
+10,8,11,3,4,6,7,2,1,5,9
+select group_concat(id order by id) from nul_old where c = concat('a', char(0));
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4,6
+select group_concat(id order by id) from nul_new where c = concat('a', char(0));
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+4,6
+select group_concat(id order by id) from nul_new where c = 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+8
+select group_concat(id order by id) from nul_new where v = char(0);
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1
+select group_concat(id order by id) from nul_old where v < 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,5,7
+select group_concat(id order by id) from nul_new where v < 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,5,7
+select group_concat(id order by id) from nul_new where v > 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,4,6,10,11
+select group_concat(id order by id) from nul_new where v <= concat('a', char(0), 'b', 'c', 'd');
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,4,5,6,7,8
+select group_concat(id order by id) from nul_new where c in (char(0), concat('a', char(0)), 'zz');
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,4,6
+select group_concat(id order by id) from nul_new where c not in (char(0), concat('a', char(0)));
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+2,3,5,7,8,10,11
+select group_concat(id order by id) from nul_new where v between char(0) and 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,5,8
+select group_concat(id order by id) from nul_new where v like concat('a', char(0), '%');
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+3,4,6
+select group_concat(id order by id) from nul_old where c = v;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,4,5,7,8
+select group_concat(id order by id) from nul_new where c = v;
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2,3,4,5,7,8
+select hex(c), count(*) from nul_old group by c order by hex(c);
+➤ hex(c)[12,32,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  1  𝄀
+  ¦  1  𝄀
+00  ¦  1  𝄀
+00000000  ¦  1  𝄀
+0061  ¦  1  𝄀
+00E4B8AD  ¦  1  𝄀
+0161  ¦  1  𝄀
+61  ¦  1  𝄀
+6100  ¦  2  𝄀
+610062  ¦  1
+select hex(c), count(*) from nul_new group by c order by hex(c);
+➤ hex(c)[12,32,0]  ¦  count(*)[-5,64,0]  𝄀
+null  ¦  1  𝄀
+  ¦  1  𝄀
+00  ¦  1  𝄀
+00000000  ¦  1  𝄀
+0061  ¦  1  𝄀
+00E4B8AD  ¦  1  𝄀
+0161  ¦  1  𝄀
+61  ¦  1  𝄀
+6100  ¦  2  𝄀
+610062  ¦  1
+select count(distinct c), count(distinct v) from nul_old;
+➤ count(distinct c)[-5,64,0]  ¦  count(distinct v)[-5,64,0]  𝄀
+9  ¦  10
+select count(distinct c), count(distinct v) from nul_new;
+➤ count(distinct c)[-5,64,0]  ¦  count(distinct v)[-5,64,0]  𝄀
+9  ¦  10
+select hex(min(c)), hex(max(c)), hex(min(v)), hex(max(v)) from nul_old;
+➤ hex(min(c))[12,32,0]  ¦  hex(max(c))[12,32,0]  ¦  hex(min(v))[12,32,0]  ¦  hex(max(v))[12,32,0]  𝄀
+00000000  ¦  61  ¦  00000000  ¦  E4B8AD00
+select hex(min(c)), hex(max(c)), hex(min(v)), hex(max(v)) from nul_new;
+➤ hex(min(c))[12,32,0]  ¦  hex(max(c))[12,32,0]  ¦  hex(min(v))[12,32,0]  ¦  hex(max(v))[12,32,0]  𝄀
+00000000  ¦  61  ¦  00000000  ¦  E4B8AD00
+select count(*) from nul_old o join nul_new n on o.c = n.c;
+➤ count(*)[-5,64,0]  𝄀
+12
+select count(*) from nul_new a join nul_new b on a.v = b.v;
+➤ count(*)[-5,64,0]  𝄀
+10
+set map_short_char_type = off;
+create table nul_pk_old (k varchar(2) primary key, u char(2), unique key uk_u (u));
+set map_short_char_type = on;
+create table nul_pk (k varchar(2) primary key, u char(2), unique key uk_u (u));
+insert into nul_pk values ('a', 'a'), (concat('a', char(0)), concat('a', char(0))), (char(0), char(0)), ('', '');
+insert into nul_pk_old select * from nul_pk;
+insert ignore into nul_pk values (concat('a', char(0)), 'x'), ('x', char(0)), (char(0), 'y'), ('z', concat('a', char(0)));
+select count(*) from nul_pk;
+➤ count(*)[-5,64,0]  𝄀
+4
+select hex(k), hex(u) from nul_pk_old order by k;
+➤ hex(k)[12,16,0]  ¦  hex(u)[12,16,0]  𝄀
+00  ¦  00  𝄀
+  ¦    𝄀
+6100  ¦  6100  𝄀
+61  ¦  61
+select hex(k), hex(u) from nul_pk order by k;
+➤ hex(k)[12,16,0]  ¦  hex(u)[12,16,0]  𝄀
+00  ¦  00  𝄀
+  ¦    𝄀
+6100  ¦  6100  𝄀
+61  ¦  61
+select hex(k) from nul_pk where k = concat('a', char(0));
+➤ hex(k)[12,16,0]  𝄀
+6100
+create table nul_def (id int primary key, c char(2) default 'a\0', v varchar(2) default '\0');
+insert into nul_def (id) values (1);
+select id, hex(c), hex(v) from nul_def;
+➤ id[4,32,0]  ¦  hex(c)[12,16,0]  ¦  hex(v)[12,16,0]  𝄀
+1  ¦  6100  ¦  00
+update nul_new set c = concat(char(0), 'z') where id = 8;
+select id, hex(c) from nul_new where c = concat(char(0), 'z');
+➤ id[4,32,0]  ¦  hex(c)[12,32,0]  𝄀
+8  ¦  007A
+delete from nul_new where v = concat(char(0), char(0), char(0), char(0));
+select count(*) from nul_new;
+➤ count(*)[-5,64,0]  𝄀
+10
+select mo_ctl('dn', 'flush', 'rune_types.nul_new');
+➤ mo_ctl(dn, flush, rune_types.nul_new)[12,65535,0]  𝄀
+{
+  "method": "Flush",
+  "result": [
+    {
+      "returnStr": "OK"
+    }
+  ]
+}
+
+select group_concat(id order by id) from nul_new where c = char(0);
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1
+select group_concat(id order by id) from nul_new where v >= char(0) and v < 'a';
+➤ group_concat(id order by id separator ,)[-1,16383,0]  𝄀
+1,2
+select hex(min(c)), hex(max(v)) from nul_new;
+➤ hex(min(c))[12,32,0]  ¦  hex(max(v))[12,32,0]  𝄀
+  ¦  E4B8AD00
 set map_short_char_type = @@global.map_short_char_type;
 drop database rune_types;

@@ -3105,12 +3105,17 @@ func buildCreateTable(
 			// text must not be rebound under the cloning session's settings.
 			originalCtx := ctx.GetContext()
 			replayCtx := WithPersistedDDLReplay(originalCtx, tableDef, tableDef)
-			if cloneStmt != nil {
-				// A clone copies the source's data objects, so each column
-				// keeps the source's exact storage type; plain LIKE declares
-				// its columns anew.
-				if replay := ddlReplayForTable(replayCtx, tableDef.Name); replay != nil {
+			if replay := ddlReplayForTable(replayCtx, tableDef.Name); replay != nil {
+				if cloneStmt != nil || partitionLike {
+					// A clone copies the source's data objects, and a
+					// partition stores its rows as its parent does, so each
+					// column keeps the source's exact storage type.
 					replay.exactStorage = true
+				} else {
+					// Plain LIKE declares a new table: its short CHAR /
+					// VARCHAR columns follow this session's
+					// map_short_char_type, in either direction.
+					replay.declaresAnew = true
 				}
 			}
 			ctx.SetContext(replayCtx)

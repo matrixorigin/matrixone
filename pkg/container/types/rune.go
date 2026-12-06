@@ -22,23 +22,30 @@ import (
 )
 
 // RuneX types (T_rune1 .. T_rune4) are fixed-width strings of at most X
-// Unicode code points, stored as [X]uint32. A code point of 0 ends the
-// string: every slot after the first 0 is 0, and the all-zero value is the
-// empty string. They back CHAR(N) / VARCHAR(N) columns with N <= 4; see
-// docs/design/20261204-rune-types.md.
+// Unicode code points, stored as [X]rune (int32). A slot holds its code
+// point as is ('a' is 0x61, NUL is 0). RuneFill (-1), no code point, fills the
+// slots after the last one: every slot after the first RuneFill is
+// RuneFill, and the all-RuneFill value is the empty string. So a RuneX holds
+// any text of at most X code points, NUL included. They back CHAR(N) /
+// VARCHAR(N) columns with N <= 4; see docs/design/20261204-rune-types.md.
 //
-// Code point order is UTF-8 byte order and 0 sorts first, so comparing the
-// slots as unsigned integers, left to right, orders RuneX values exactly as
-// the bytewise comparison of their UTF-8 text.
+// RuneFill is -1 and every code point (at most 0x10FFFF) is nonnegative, so
+// the end of a string sorts before every code point, NUL included. Code
+// point order is UTF-8 byte order, so comparing the slots, left to right,
+// orders RuneX values exactly as the bytewise comparison of their UTF-8 text ("" < "\x00" < "a" < "a\x00" < "ab").
+//
+// The all-zero value is not the empty string but X NULs: whatever makes a
+// RuneX value from memory it did not pack must write RuneFill (see
+// AppendEmptyRune).
 //
 // Type.Width is the declared N. Type.Scale records the declared kind
 // (RuneKindChar or RuneKindVarchar), which decides how the column is shown
 // and whether trailing spaces are kept.
 
-type Rune1 [1]uint32
-type Rune2 [2]uint32
-type Rune3 [3]uint32
-type Rune4 [4]uint32
+type Rune1 [1]rune
+type Rune2 [2]rune
+type Rune3 [3]rune
+type Rune4 [4]rune
 
 // RuneT is the set of RuneX Go types.
 type RuneT interface {
@@ -136,9 +143,9 @@ func (t Type) RuneStorageType() (Type, bool) {
 
 // PackRunes stores the UTF-8 text s into dst, a value's slots. For a CHAR
 // value (keepTrailingSpaces false) trailing spaces are dropped first. It
-// fails when s is not valid UTF-8, holds a NUL (which would end the string)
-// or has more code points than dst holds; dst is undefined then.
-func PackRunes(dst []uint32, s []byte, keepTrailingSpaces bool) error {
+// fails when s is not valid UTF-8 or has more code points than dst holds;
+// dst is undefined then.
+func PackRunes(dst []rune, s []byte, keepTrailingSpaces bool) error {
 	if !keepTrailingSpaces {
 		end := len(s)
 		for end > 0 && s[end-1] == ' ' {
@@ -152,25 +159,41 @@ func PackRunes(dst []uint32, s []byte, keepTrailingSpaces bool) error {
 		if r == utf8.RuneError && size <= 1 {
 			return moerr.NewInvalidInputNoCtxf("invalid utf8 string %q", s)
 		}
-		if r == 0 {
-			return moerr.NewInvalidInputNoCtx("a NUL character cannot be stored in a CHAR or VARCHAR of 4 or fewer characters")
-		}
 		if n == len(dst) {
 			return moerr.NewInvalidInputNoCtxf("Src length %v is larger than Dest length %v",
 				n+utf8.RuneCount(s), len(dst))
 		}
-		dst[n] = uint32(r)
+		dst[n] = r
 		n++
 		s = s[size:]
 	}
-	clear(dst[n:])
+	fillRunes(dst[n:])
 	return nil
 }
 
+// RuneFill fills the slots of a RuneX value after its last code point. It is
+// no code point and sorts before every one. Its raw bytes are 0xFF.
+const RuneFill rune = -1
+
+func fillRunes(r []rune) {
+	for i := range r {
+		r[i] = RuneFill
+	}
+}
+
+// AppendEmptyRune appends n bytes, the raw value of the empty string in a
+// RuneX of n/4 slots, to buf.
+func AppendEmptyRune(buf []byte, n int) []byte {
+	for i := 0; i < n; i++ {
+		buf = append(buf, 0xFF)
+	}
+	return buf
+}
+
 // RunesLen returns the number of code points in a value's slots.
-func RunesLen(r []uint32) int {
+func RunesLen(r []rune) int {
 	for i, c := range r {
-		if c == 0 {
+		if c == RuneFill {
 			return i
 		}
 	}
@@ -178,22 +201,22 @@ func RunesLen(r []uint32) int {
 }
 
 // AppendRunesUTF8 appends the UTF-8 text of a value's slots to buf.
-func AppendRunesUTF8(buf []byte, r []uint32) []byte {
+func AppendRunesUTF8(buf []byte, r []rune) []byte {
 	for _, c := range r {
-		if c == 0 {
+		if c == RuneFill {
 			break
 		}
-		buf = utf8.AppendRune(buf, rune(c))
+		buf = utf8.AppendRune(buf, c)
 	}
 	return buf
 }
 
 // CompareRunes compares two values' slots, which may have different lengths:
-// missing slots of the shorter one read as 0.
-func CompareRunes(a, b []uint32) int {
+// missing slots of the shorter one read as RuneFill.
+func CompareRunes(a, b []rune) int {
 	n := max(len(a), len(b))
 	for i := 0; i < n; i++ {
-		var x, y uint32
+		x, y := RuneFill, RuneFill
 		if i < len(a) {
 			x = a[i]
 		}
@@ -206,7 +229,7 @@ func CompareRunes(a, b []uint32) int {
 			}
 			return 1
 		}
-		if x == 0 {
+		if x == RuneFill {
 			return 0
 		}
 	}
@@ -235,7 +258,7 @@ func RuneCompare[R RuneT](a, b R) int {
 			}
 			return 1
 		}
-		if x[i] == 0 {
+		if x[i] == RuneFill {
 			return 0
 		}
 	}
@@ -252,14 +275,14 @@ func (r Rune3) String() string { return string(RuneToBytes(nil, r)) }
 func (r Rune4) String() string { return string(RuneToBytes(nil, r)) }
 
 // runeOrderKey is an order-preserving float64 of a value's slots, for
-// statistics: the first two code points (21 bits each) are exact, the rest
-// is dropped.
-func runeOrderKey(r []uint32) float64 {
+// statistics: the first two slots are exact, the rest is dropped. Each slot
+// becomes 21 bits, RuneFill 0 and a code point c (at most 0x10FFFF) c + 1.
+func runeOrderKey(r []rune) float64 {
 	var k uint64
 	for i := 0; i < 2; i++ {
 		k <<= 21
 		if i < len(r) {
-			k |= uint64(r[i] & (1<<21 - 1))
+			k |= uint64(r[i]+1) & (1<<21 - 1)
 		}
 	}
 	return float64(k)
@@ -270,12 +293,12 @@ func runeOrderKey(r []uint32) float64 {
 func rawCompareRunes(a, b []byte, _, _ int32) int {
 	n := max(len(a), len(b))
 	for i := 0; i+4 <= n; i += 4 {
-		var x, y uint32
+		x, y := RuneFill, RuneFill
 		if i+4 <= len(a) {
-			x = binary.LittleEndian.Uint32(a[i:])
+			x = rune(binary.LittleEndian.Uint32(a[i:]))
 		}
 		if i+4 <= len(b) {
-			y = binary.LittleEndian.Uint32(b[i:])
+			y = rune(binary.LittleEndian.Uint32(b[i:]))
 		}
 		if x != y {
 			if x < y {
@@ -283,7 +306,7 @@ func rawCompareRunes(a, b []byte, _, _ int32) int {
 			}
 			return 1
 		}
-		if x == 0 {
+		if x == RuneFill {
 			return 0
 		}
 	}
@@ -294,11 +317,11 @@ func rawCompareRunes(a, b []byte, _, _ int32) int {
 // as its raw bytes (X code-point slots in native byte order), to buf.
 func AppendRawRuneUTF8(buf, raw []byte) []byte {
 	for i := 0; i+4 <= len(raw); i += 4 {
-		c := binary.NativeEndian.Uint32(raw[i:])
-		if c == 0 {
+		c := rune(binary.NativeEndian.Uint32(raw[i:]))
+		if c == RuneFill {
 			break
 		}
-		buf = utf8.AppendRune(buf, rune(c))
+		buf = utf8.AppendRune(buf, c)
 	}
 	return buf
 }

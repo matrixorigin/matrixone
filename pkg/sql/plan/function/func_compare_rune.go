@@ -23,8 +23,8 @@ import (
 
 // runeComparisonTypes is comparisonTypeCastRule when an operand is a RuneX
 // (docs/design/20261204-rune-types.md, D6):
-//   - two RuneX of one kind compare natively, the narrower widened to the
-//     wider type (zero-extension, lossless);
+//   - two RuneX of one kind compare natively, the narrower cast to the
+//     wider type (lossless: its slots, then RuneFill);
 //   - otherwise a RuneX compares as the CHAR(N) / VARCHAR(N) it stands for.
 func runeComparisonTypes(left, right types.Type) (hasCast bool, castLeft, castRight types.Type) {
 	if left.Oid.IsRune() && right.Oid.IsRune() && left.IsRuneVarchar() == right.IsRuneVarchar() {

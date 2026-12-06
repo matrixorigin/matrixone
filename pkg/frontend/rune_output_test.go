@@ -16,7 +16,9 @@ package frontend
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -195,7 +197,9 @@ func TestRuneFrontendValues(t *testing.T) {
 	mp := mpool.MustNewZero()
 	typ, _ := types.NewRuneType(2, false, types.CharsetUTF8)
 
-	con, err := vector.NewConstFixed(typ, types.Rune2{'中', 'x'}, 3, mp)
+	val, err := types.ParseRune[types.Rune2]([]byte("中x"), false)
+	require.NoError(t, err)
+	con, err := vector.NewConstFixed(typ, val, 3, mp)
 	require.NoError(t, err)
 	v, err := getValueFromVector(ctx, con, nil, nil)
 	require.NoError(t, err)
@@ -275,4 +279,38 @@ func TestRuneStorageFingerprint(t *testing.T) {
 	got := withRuneStorageFingerprint("h", runes)
 	require.NotEqual(t, "h", got)
 	require.Equal(t, got, withRuneStorageFingerprint("h", runes))
+}
+
+// TestRuneDumpManifestColumns: a dump's manifest names exactly the columns
+// stored as RuneX, so LOAD can recreate a table that mixes RuneX and legacy
+// columns; the names survive the manifest's encoding and bounded decoding,
+// and a manifest without them (pre-RuneX archives) decodes to none.
+func TestRuneDumpManifestColumns(t *testing.T) {
+	mixed := &plan.TableDef{Cols: []*plan.ColDef{
+		{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+		{Name: "c", Typ: plan.Type{Id: int32(types.T_char), Width: 2}},
+		{Name: "extra", Typ: plan.Type{Id: int32(types.T_rune2), Width: 2}},
+		{Name: "v", Typ: plan.Type{Id: int32(types.T_varchar), Width: 4}},
+		{Name: "w", Typ: plan.Type{Id: int32(types.T_rune4), Width: 4}},
+	}}
+	require.Equal(t, []string{"extra", "w"}, plan2.RuneColumnNames(mixed))
+	require.Nil(t, plan2.RuneColumnNames(&plan.TableDef{Cols: mixed.Cols[:2]}))
+
+	data, err := json.Marshal(&tableDumpManifest{Version: tableDumpFormatVersion, RuneColumns: plan2.RuneColumnNames(mixed)})
+	require.NoError(t, err)
+	manifest, err := decodeTableDumpManifest(data)
+	require.NoError(t, err)
+	require.Equal(t, []string{"extra", "w"}, manifest.RuneColumns)
+
+	data, err = json.Marshal(&tableDumpManifest{Version: tableDumpFormatVersion})
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "rune_columns")
+	manifest, err = decodeTableDumpManifest(data)
+	require.NoError(t, err)
+	require.Nil(t, manifest.RuneColumns)
+
+	_, err = decodeTableDumpManifest([]byte(`{"rune_columns":"c"}`))
+	require.Error(t, err)
+	_, err = decodeTableDumpManifest([]byte(`{"rune_columns":[` + strings.Repeat(`"c",`, tableDumpMaxRuneColumns) + `"c"]}`))
+	require.ErrorContains(t, err, "rune_columns")
 }

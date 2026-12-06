@@ -82,9 +82,6 @@ func rewriteRuneOverlongComparison(name string, args []*Expr) (newName string, n
 		}
 		x--
 	}
-	if strings.IndexByte(prefix, 0) >= 0 {
-		return "", nil, nil, false // a NUL, which no RuneX holds
-	}
 	literal := func(v string) *Expr {
 		e := makePlan2StringConstExprWithType(v)
 		e.Typ.Charset = lit.Typ.Charset

@@ -72,6 +72,8 @@ func TestRuneComparisonBindsNatively(t *testing.T) {
 		{"v1 = 'R'", types.T_rune1, "="},
 		{"c3 = 'ab'", types.T_rune3, "="},
 		{"c3 = '中文字'", types.T_rune3, "="},
+		{"c3 = 'a\\0'", types.T_rune3, "="}, // a NUL is a character like any other
+		{"c3 < '\\0'", types.T_rune3, "<"},
 		{"c1 in ('A', 'R', 'N')", types.T_rune1, "in"},
 		{"c1 not in ('A', 'R')", types.T_rune1, "not_in"},
 	} {
@@ -103,7 +105,6 @@ func TestRuneComparisonPromotes(t *testing.T) {
 	for _, where := range []string{
 		"c1 = s",
 		"c1 = v1",
-		"c3 = 'a\\0'",  // a NUL, which no RuneX holds
 		"c3 < 'ab cd'", // a CHAR prefix that ends with a space
 	} {
 		p, err := runOneStmt(mock, t, "select r_id from runes where "+where)
@@ -296,5 +297,20 @@ func TestRuneInListWithOverlongItem(t *testing.T) {
 		for _, f := range scanFilters(t, p, "runes") {
 			require.False(t, castsRuneColumn(f), "%s: %s", where, f)
 		}
+	}
+}
+
+// TestRuneGroupConcatOrderKey: GROUP_CONCAT ordered by a RuneX column, alone
+// or as the concatenated value, binds, sorting the CHAR / VARCHAR the column
+// stands for.
+func TestRuneGroupConcatOrderKey(t *testing.T) {
+	mock := NewMockOptimizer(false, newPlanTestProcess(t))
+	for _, sql := range []string{
+		"select group_concat(r_id order by c3) from runes",
+		"select group_concat(c1 order by c1 desc, r_id) from runes",
+		"select group_concat(c3 order by 1) from runes",
+	} {
+		_, err := runOneStmt(mock, t, sql)
+		require.NoError(t, err, sql)
 	}
 }

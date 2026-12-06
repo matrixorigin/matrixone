@@ -478,8 +478,8 @@ func setImplicitNotNullDefault(vec *vector.Vector, slot int, mp *mpool.MPool) (b
 	default:
 		if typ := vec.GetType(); typ.Oid.IsRune() {
 			// A RuneX stores the implicit default of the CHAR / VARCHAR it
-			// declares, '': the all-zero value.
-			return true, vec.SetRawBytesAt(slot, make([]byte, typ.TypeSize()), mp)
+			// declares, '': all RuneFill, not zero bytes (X NULs).
+			return true, vec.SetRawBytesAt(slot, types.AppendEmptyRune(nil, typ.TypeSize()), mp)
 		}
 		return false, nil
 	}

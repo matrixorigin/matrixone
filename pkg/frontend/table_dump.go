@@ -69,6 +69,8 @@ const (
 	tableDumpMaxBlocks                = 1_000_000
 	tableDumpMaxAutoIncr              = tableDumpMaxRelations * 16
 	tableDumpMaxChecks                = 16_384
+	// MySQL's column limit bounds the RuneX columns a table can declare.
+	tableDumpMaxRuneColumns = 4_096
 
 	// Keep LOAD object installation separate from real catalog table locks.
 	// The high synthetic table ID follows the existing user-level-lock
@@ -88,6 +90,13 @@ type tableDumpManifest struct {
 	IndexVisibilityRecorded bool                           `json:"index_visibility_recorded,omitempty"`
 	MetadataOnly            bool                           `json:"metadata_only"`
 	Relations               []tableDumpRelation            `json:"relations"`
+
+	// RuneColumns names the columns the source stores as RuneX, so LOAD can
+	// recreate a table that mixes RuneX and legacy CHAR / VARCHAR columns
+	// (one created with map_short_char_type off, then altered with it on).
+	// Absent from archives written before RuneX and from tables without
+	// RuneX columns.
+	RuneColumns []string `json:"rune_columns,omitempty"`
 }
 
 type tableDumpRelation struct {
@@ -988,6 +997,9 @@ func decodeTableDumpManifest(data []byte) (*tableDumpManifest, error) {
 			err = decoder.Decode(&manifest.ExpressionHash)
 		case "index_visibility_recorded":
 			err = decoder.Decode(&manifest.IndexVisibilityRecorded)
+		case "rune_columns":
+			var count int
+			manifest.RuneColumns, err = decodeTableDumpArray[string](decoder, "rune_columns", &count, tableDumpMaxRuneColumns)
 		case "metadata_only":
 			err = decoder.Decode(&manifest.MetadataOnly)
 		case "relations":
@@ -1382,6 +1394,7 @@ func handleDumpTable(ctx context.Context, ses *Session, stmt *tree.DumpTable) er
 		Version: tableDumpFormatVersion, SourceDatabase: dbName, SourceTable: tableName,
 		CreateSQL: manifestCreateSQL, CheckOrdinals: ordinals, SchemaHash: refs[0].SchemaHash, MetadataOnly: stmt.MetadataOnly,
 		IndexVisibilityRecorded: len(def.Indexes) != 0,
+		RuneColumns:             sqlplan.RuneColumnNames(def),
 		Relations:               make([]tableDumpRelation, 0, len(refs)),
 	}
 	if tableDumpHasBoundExpressions(def) {
@@ -2993,8 +3006,20 @@ func createTableDumpTarget(
 	// The archive's objects are copied as they are, so the target stores
 	// every column as the source did. The CREATE TABLE text declares short
 	// CHAR / VARCHAR columns but not whether the source stored them as RuneX
-	// (the session's map_short_char_type when it was created): recreate the
-	// one the schema fingerprint proves.
+	// (the session's map_short_char_type when each was declared, so one table
+	// can mix both). The manifest names the RuneX columns; the schema
+	// fingerprint, which covers them, proves the recreated layout.
+	if len(manifest.RuneColumns) != 0 {
+		mode, ok, err := createTableDumpTargetWithStorage(
+			sqlplan.WithShortCharColumnStorage(ctx, manifest.RuneColumns), ses, manifest, dbName, tableName, verifiedRelease)
+		if err != nil || ok {
+			return mode, err
+		}
+		return "", moerr.NewInvalidInput(ctx, "table dump CREATE TABLE definition does not match its schema fingerprint")
+	}
+	// No RuneX column is recorded: an archive written before RuneX, or a
+	// table without RuneX columns. Every eligible column is then legacy; the
+	// all-RuneX attempt is kept for archives written before RuneColumns.
 	for _, runes := range [2]bool{true, false} {
 		mode, ok, err := createTableDumpTargetWithStorage(
 			sqlplan.WithShortCharStorage(ctx, runes), ses, manifest, dbName, tableName, verifiedRelease)

@@ -173,11 +173,12 @@ func (lookup *compactGroupLookup) previewFlatTuple(vecs []*vector.Vector, start,
 // when a row has no compact code.
 func compactColumnCodes(vec *vector.Vector, start int, codes []uint32, first bool) bool {
 	if vec.GetType().Oid == types.T_rune1 {
-		// A Rune1 holds one code point, 0 for the empty string; below 256 it
-		// is its own code.
+		// A Rune1 holds one slot: its code point, or RuneFill (-1) for the
+		// empty string. Adding one codes them as compactInlineCharCode
+		// codes a CHAR(1): '' 0, code point c c + 1.
 		vals := vector.MustFixedColNoTypeCheck[types.Rune1](vec)[start : start+len(codes)]
 		for i := range vals {
-			code := vals[i][0]
+			code := uint32(vals[i][0] + 1)
 			if code >= compactCharDomain-1 {
 				return false
 			}

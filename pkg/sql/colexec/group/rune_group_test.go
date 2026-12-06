@@ -94,7 +94,7 @@ func TestRuneGroupBy(t *testing.T) {
 			for row := 0; row < rows; row++ {
 				var key []string
 				for i, k := range tc.keys {
-					alphabet := []rune{'a', 'A', ' ', 'b', 'é'}
+					alphabet := []rune{'a', 'A', ' ', 'b', 'é', 0, 0xfe}
 					if !k.ascii {
 						alphabet = append(alphabet, '中', 0x10ffff)
 					}

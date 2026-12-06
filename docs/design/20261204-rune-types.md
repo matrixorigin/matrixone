@@ -3,7 +3,7 @@
 ## Goal
 
 Add four fixed-width string types, `T_rune1` … `T_rune4`. `RuneX` holds at most
-X Unicode code points, stored as `[X]uint32`:
+X Unicode code points, stored as `[X]rune` (Go's `rune` is `int32`):
 
 | Type | Bytes | Holds |
 |---|---|---|
@@ -12,8 +12,10 @@ X Unicode code points, stored as `[X]uint32`:
 | `Rune3` | 12 | 0–3 |
 | `Rune4` | 16 | 0–4 |
 
-A code point of 0 ends the string: every slot after the first 0 is 0, and an
-all-zero value is the empty string.
+A slot holds its code point as is (`'a'` is `0x61`, NUL is `0`). `RuneFill`, -1,
+which is no code point, fills the slots after the last one: every slot after the
+first `RuneFill` is `RuneFill`, and the all-`RuneFill` value (raw bytes `0xFF`) is
+the empty string (D2).
 
 When a user declares `CHAR(N)` or `VARCHAR(N)` with 1 ≤ N ≤ 4, the column is stored
 as `RuneN`. The user does not see this: `SHOW CREATE TABLE`, `information_schema`,
@@ -87,11 +89,29 @@ Each decision lists the recommended option first.
 
 `VARCHAR(N)` keeps its trailing spaces and stays NO PAD, as today.
 
-**D2. NUL (U+0000).** A 0-terminated encoding cannot hold an embedded or trailing
-NUL.
-- *Recommended:* reject it with an error naming the column, like the existing
-  length error 1406.
-- *Alternative:* store such a value through a side path. That puts a branch in
+**D2. NUL (U+0000).** *Decided 2026-12-05:* a slot holds its raw code point,
+NUL as `0`, and the slots after the last code point hold `RuneFill` (-1, no
+code point; raw bytes `0xFF`). A `RuneX` holds NUL anywhere (alone, leading,
+inside, trailing, repeated), exactly as `CHAR` / `VARCHAR` do.
+- Order: a slot is a Go `rune` (`int32`). `RuneFill` is -1 and every code point
+  (at most `0x10FFFF`) is nonnegative, so the end of a string sorts before every
+  code point, NUL included, and plain slot order is the UTF-8 byte order
+  (`''` < `'\0'` < `'a'` < `'a\0'` < `'ab'`). Hashing and equality are on the
+  raw slots, as before.
+- The empty string is all `RuneFill`, not all zero (the all-zero value is X
+  NULs). Code that makes a value it did not pack writes `RuneFill`
+  (`types.AppendEmptyRune`): the implicit `''` of INSERT / UPDATE IGNORE of
+  NULL into a NOT NULL column. NULL rows keep whatever bytes they have.
+- A `CHAR` drops trailing spaces, not trailing NULs, as `CHAR` does.
+- The statistics key maps `RuneFill` to 0 and a code point c to c + 1 (21
+  bits each), which keeps its order.
+- *Rejected:* refusing NUL with an error. It was an observable difference from
+  `CHAR` / `VARCHAR`, and it broke a `CREATE TABLE … LIKE` of a `RuneX` table
+  with the setting off whenever a copied CHECK compared a column holding a NUL.
+- *Rejected:* storing each code point plus one with 0 as the filler. It keeps
+  unsigned order, but a slot is then not its code point (`'a'` would be
+  `0x62`).
+- *Rejected:* storing such a value through a side path, which puts a branch in
   every kernel.
 
 **D3. Collations.** *Decided 2026-12-04:* remap columns of the legacy,
@@ -154,12 +174,13 @@ read a table that uses them.
 **D6. Comparing CHAR with VARCHAR, or different widths.**
 - *Recommended:*
   - Same kind, different X (for example `Rune1` vs `Rune3`): widen the narrower
-    side by zero-extension, which is lossless, and compare natively.
+    side by a cast (its slots, then `RuneFill`), which is lossless, and compare
+    natively.
   - CHAR vs VARCHAR: promote both sides to `VARCHAR`, so today's semantics apply
     unchanged.
   - Rune vs a constant string: fold the literal into the column's `RuneX` at bind
-    time. If the literal cannot fit (too long after the D1 strip, or contains
-    NUL), fold `=` / `IN` to false and `<>` to true. Order comparisons fall back
+    time. If the literal cannot fit (too long after the D1 strip), fold `=` /
+    `IN` to false and `<>` to true. Order comparisons fall back
     to promotion.
 
 ## Design
@@ -173,12 +194,12 @@ read a table that uses them.
   `IsMySQLString()` callers that assume varlena storage.
   - Add a `rune` family to `TestTypeSwitchFamilies`. Any switch that names one rune
     type must then name all four, or be tagged.
-- **Go types** `Rune1 … Rune4` (`[X]uint32`), added to `FixedSizeT`. They are kept
+- **Go types** `Rune1 … Rune4` (`[X]rune`), added to `FixedSizeT`. They are kept
   out of `FixedSizeTExceptStrType` only if a generic kernel needs that; they are
   plain fixed values.
 - **One row per general operation** in `types`:
   - `AppendValueText` and `appendSQLLiteral`
-  - `textParserOf` (UTF-8 → runes, with the D1 strip and the D2 / length errors)
+  - `textParserOf` (UTF-8 → runes, with the D1 strip and the length error)
   - `DecodeValue` / `EncodeValue`
   - `rawCompare`
   - `FormatSQLColumnType` (renders `char(N)` / `varchar(N)` from D4)
@@ -348,8 +369,8 @@ read a table that uses them.
     shows the declared `char(N)` / `varchar(N)`. `isCharacterColumnType` replaces
     the char/varchar/text switches of SHOW CREATE and ALTER … CHARSET.
   - DEFAULT is admitted as for the declared type and then cast to the RuneX
-    (`buildRuneDefaultExpr`); a constant default is packed at DDL time, so a NUL
-    default fails the DDL. A NULL default stays a NULL literal of the RuneX
+    (`buildRuneDefaultExpr`); a constant default is packed at DDL time, so one
+    the column cannot hold fails the DDL. A NULL default stays a NULL literal of the RuneX
     type, as for CHAR, so a scalar COPY ALTER sees the CREATE it replays as
     unchanged. Assignments use `cast_strict` / `cast_assign` like CHAR /
     VARCHAR.
@@ -394,7 +415,7 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
      - empty strings
      - boundary code points (U+007F, U+0080, U+FFFF, U+10000, U+10FFFF)
      - the D1 strip
-     - the D2 and length errors
+     - D2: NUL in every position, stored and read back; the length error
    - The typeswitch baseline must only shrink.
 2. **Casts and promotion.**
    - Work: `RuneX` ↔ string casts and the implicit `RuneX` → `varchar` rules.
@@ -500,7 +521,7 @@ by unit tests and by an internal test hook that creates `RuneX` columns directly
       rule above;
     - `in_range` panicked on a unique `RuneX` key: overload arms;
     - INSERT / UPDATE IGNORE of NULL into a NOT NULL `RuneX` column: the
-      all-zero value '' (runtime and plan mirror);
+      empty value '', all `RuneFill` (runtime and plan mirror);
     - user variables stored a `RuneX` type: normalized to `DeclaredType()`;
     - CTAS copied `RuneX` regardless of the variable: CTAS columns are stored as
       declared columns are;

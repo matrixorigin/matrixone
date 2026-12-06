@@ -79,8 +79,13 @@ type persistedDDLReplay struct {
 	rawPositions map[int32]int32
 	err          error
 	// exactStorage: every column keeps target's storage type (a CLONE, whose
-	// data objects are copied as they are), so no CHAR / VARCHAR becomes RuneX.
+	// data objects are copied as they are, or a partition, which stores its
+	// rows as its parent does), so no CHAR / VARCHAR becomes RuneX.
 	exactStorage bool
+	// declaresAnew: the replay is a CREATE TABLE ... LIKE, a new table whose
+	// short CHAR / VARCHAR columns are stored as the current session's
+	// map_short_char_type says, whatever stores the source's.
+	declaresAnew bool
 }
 
 type replayedColumnExpressions struct {

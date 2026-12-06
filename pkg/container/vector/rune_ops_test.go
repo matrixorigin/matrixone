@@ -205,7 +205,7 @@ func TestRuneCollatedSQLOrder(t *testing.T) {
 }
 
 // TestRuneTextAppenderRejects checks that a RuneX column refuses what it
-// cannot hold, and that a CHAR drops trailing spaces while a VARCHAR keeps
+// cannot hold (too long, invalid UTF-8) but holds a NUL, and that a CHAR drops trailing spaces while a VARCHAR keeps
 // them.
 func TestRuneTextAppenderRejects(t *testing.T) {
 	mp := mpool.MustNewZero()
@@ -215,7 +215,6 @@ func TestRuneTextAppenderRejects(t *testing.T) {
 		require.NoError(t, err)
 		vec := NewVec(typ, mp)
 		require.Error(t, appendText(vec, "abc", mp))
-		require.Error(t, appendText(vec, "a\x00", mp))
 		require.Error(t, appendText(vec, "\xff", mp))
 		require.Equal(t, 0, vec.Length())
 		if varchar {
@@ -225,6 +224,10 @@ func TestRuneTextAppenderRejects(t *testing.T) {
 			require.NoError(t, appendText(vec, "a    ", mp))
 			require.Equal(t, []string{"a"}, vectorTexts(vec))
 		}
+		// a NUL is a character like any other, and a CHAR keeps it
+		require.NoError(t, appendText(vec, "a\x00", mp))
+		require.NoError(t, appendText(vec, "\x00", mp))
+		require.Equal(t, []string{"a\x00", "\x00"}, vectorTexts(vec)[1:])
 		vec.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB())

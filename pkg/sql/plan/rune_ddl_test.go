@@ -192,23 +192,80 @@ func TestRuneShowCreateCollation(t *testing.T) {
 	require.False(t, isCharacterColumnType(types.T_int32.ToType().PlanType()))
 }
 
-// TestRuneCloneExactStorage: a CLONE replay keeps every column's planned
-// storage type, CHAR or RuneX, while a LIKE replay remaps a CHAR in a marked
-// statement.
+// TestRuneCloneExactStorage: which storage each kind of replay gives a short
+// CHAR column, for a source that stores it as CHAR (old) and one that stores
+// it as RuneX (new), with map_short_char_type on (marked) and off.
+//
+//   - CLONE and partition (exactStorage) keep the source's storage.
+//   - LIKE (declaresAnew) declares a new table: the session decides.
+//   - COPY ALTER and TRUNCATE rebuild the same table with internal SQL,
+//     which never remaps: each column keeps its storage, so a mixed table
+//     stays mixed. (A column the ALTER itself declares or modifies is typed
+//     before, by tableRuneRemap.)
 func TestRuneCloneExactStorage(t *testing.T) {
 	column := &tree.ColumnTableDef{Name: tree.NewUnresolvedColName("c")}
 	declared := planpb.Type{Id: int32(types.T_char), Width: 2, Charset: uint32(types.CharsetUTF8)}
-	marked := context.WithValue(context.Background(), runeRemapKey{}, true)
-	old := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "c", Typ: declared}}}
-
-	like := &persistedDDLReplay{target: old}
-	require.Equal(t, int32(types.T_rune2), columnStorageType(marked, column, declared, like).Id)
-	clone := &persistedDDLReplay{target: old, exactStorage: true}
-	require.Equal(t, declared, columnStorageType(marked, column, declared, clone))
-
 	runeTyp, _ := types.NewRuneType(2, false, types.CharsetUTF8)
-	runeClone := &persistedDDLReplay{target: &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "c", Typ: runeTyp.PlanType()}}}, exactStorage: true}
-	require.Equal(t, int32(types.T_rune2), columnStorageType(context.Background(), column, declared, runeClone).Id)
+	on := context.WithValue(context.Background(), runeRemapKey{}, true)
+	off := context.Background()
+	internalOn := defines.AttachInternalExecutor(on)
+	internalOff := defines.AttachInternalExecutor(off)
+	old := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "c", Typ: declared}}}
+	runes := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "c", Typ: runeTyp.PlanType()}}}
+
+	const char, rune2 = int32(types.T_char), int32(types.T_rune2)
+	for _, tc := range []struct {
+		name         string
+		source       *planpb.TableDef
+		exactStorage bool
+		declaresAnew bool
+		ctx          context.Context
+		want         int32
+	}{
+		{"clone old, on", old, true, false, on, char},
+		{"clone old, off", old, true, false, off, char},
+		{"clone new, on", runes, true, false, on, rune2},
+		{"clone new, off", runes, true, false, off, rune2},
+		{"like old, on", old, false, true, on, rune2},
+		{"like old, off", old, false, true, off, char},
+		{"like new, on", runes, false, true, on, rune2},
+		{"like new, off", runes, false, true, off, char},
+		{"rebuild old, on", old, false, false, internalOn, char},
+		{"rebuild old, off", old, false, false, internalOff, char},
+		{"rebuild new, on", runes, false, false, internalOn, rune2},
+		{"rebuild new, off", runes, false, false, internalOff, rune2},
+		{"partition old, on", old, true, false, internalOn, char},
+		{"partition new, off", runes, true, false, internalOff, rune2},
+	} {
+		replay := &persistedDDLReplay{target: tc.source, exactStorage: tc.exactStorage, declaresAnew: tc.declaresAnew}
+		got := columnStorageType(tc.ctx, column, declared, replay)
+		require.Equal(t, tc.want, got.Id, tc.name)
+		if tc.want == char {
+			require.Equal(t, declared, got, tc.name)
+		}
+	}
+	// No replay: an ordinary declaration follows the session.
+	require.Equal(t, rune2, columnStorageType(on, column, declared, nil).Id)
+	require.Equal(t, declared, columnStorageType(off, column, declared, nil))
+	// Trusted internal DDL (system schemas) never remaps.
+	require.Equal(t, declared, columnStorageType(internalOn, column, declared, nil))
+
+	// A mixed source: CLONE and rebuilds keep each column's storage exactly;
+	// LIKE stores every short column as the session says.
+	mixed := &planpb.TableDef{Cols: []*planpb.ColDef{{Name: "a", Typ: declared}, {Name: "b", Typ: runeTyp.PlanType()}}}
+	colA := &tree.ColumnTableDef{Name: tree.NewUnresolvedColName("a")}
+	colB := &tree.ColumnTableDef{Name: tree.NewUnresolvedColName("b")}
+	layout := func(ctx context.Context, replay *persistedDDLReplay) [2]int32 {
+		return [2]int32{columnStorageType(ctx, colA, declared, replay).Id, columnStorageType(ctx, colB, declared, replay).Id}
+	}
+	for _, ctx := range []context.Context{on, off} {
+		require.Equal(t, [2]int32{char, rune2}, layout(ctx, &persistedDDLReplay{target: mixed, exactStorage: true}))
+	}
+	for _, ctx := range []context.Context{internalOn, internalOff} {
+		require.Equal(t, [2]int32{char, rune2}, layout(ctx, &persistedDDLReplay{target: mixed}))
+	}
+	require.Equal(t, [2]int32{rune2, rune2}, layout(on, &persistedDDLReplay{target: mixed, declaresAnew: true}))
+	require.Equal(t, [2]int32{char, char}, layout(off, &persistedDDLReplay{target: mixed, declaresAnew: true}))
 }
 
 // TestRuneAdaptReplayedExpr: an expression LIKE copies from its source reads
@@ -247,4 +304,24 @@ func TestRuneAdaptReplayedExpr(t *testing.T) {
 	same, err := adaptReplayedExpr(ctx, DeepCopyExpr(expr), nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, expr.String(), same.String())
+}
+
+// TestRuneColumnStorage: a restore's per-column layout stores exactly the
+// named short columns as RuneX, ignoring the session and any replay, and
+// leaves a named column that has no RuneX type as declared.
+func TestRuneColumnStorage(t *testing.T) {
+	declared := planpb.Type{Id: int32(types.T_char), Width: 2, Charset: uint32(types.CharsetUTF8)}
+	long := planpb.Type{Id: int32(types.T_char), Width: 10, Charset: uint32(types.CharsetUTF8)}
+	col := func(name string) *tree.ColumnTableDef {
+		return &tree.ColumnTableDef{Name: tree.NewUnresolvedColName(name)}
+	}
+	on := context.WithValue(context.Background(), runeRemapKey{}, true)
+	for _, base := range []context.Context{context.Background(), on} {
+		ctx := WithShortCharColumnStorage(base, []string{"Extra", "wide"})
+		require.Equal(t, int32(types.T_rune2), columnStorageType(ctx, col("extra"), declared, nil).Id)
+		require.Equal(t, declared, columnStorageType(ctx, col("c"), declared, nil))
+		require.Equal(t, long, columnStorageType(ctx, col("wide"), long, nil))
+	}
+	none := WithShortCharColumnStorage(on, nil)
+	require.Equal(t, declared, columnStorageType(none, col("c"), declared, nil))
 }

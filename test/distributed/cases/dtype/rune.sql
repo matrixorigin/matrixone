@@ -34,7 +34,7 @@ where table_schema = 'rune_types' and table_name = 'r1'
 order by ordinal_position;
 
 -- @case
--- @desc: values, D1 (CHAR drops trailing spaces), D2 (NUL is rejected), widths
+-- @desc: values, D1 (CHAR drops trailing spaces), widths (D2, NUL, has its own case)
 -- @label:bvt
 insert into r1 (id, c1, c4, v2, v4) values (1, 'a', 'abcd', 'xy', 'wxyz');
 insert into r1 (id, c1, c4, v2, v4) values (2, '中', '中文 ', 'é ', '😀 b ');
@@ -45,7 +45,6 @@ select id, c1, c4, v2, v4, length(c4), char_length(c4), length(v4), concat('[', 
 insert into r1 (id, c1) values (6, 'ab');
 insert into r1 (id, c4) values (6, 'abcde');
 insert into r1 (id, v2) values (6, 'abc');
-insert into r1 (id, c4) values (6, concat('a', char(0), 'b'));
 insert into r1 (id, c1) values (6, 'a   ');
 select id, c1, length(c1) from r1 where id = 6;
 delete from r1 where id = 6;
@@ -341,6 +340,274 @@ select count(*) from load_on where c = 'ab';
 remove files from stage if exists 'stage://rune_dump_stage/on/*';
 remove files from stage if exists 'stage://rune_dump_stage/off/*';
 drop stage rune_dump_stage;
+
+-- @case
+-- @desc: every way to make a table from another, from an old-style (CHAR /
+-- VARCHAR), a new-style (RuneX) and a mixed source, with map_short_char_type
+-- on and off. LIKE is a CREATE TABLE: the session decides every short column.
+-- CLONE, snapshot CLONE, TRUNCATE, COPY ALTER, partitions and DUMP / LOAD keep
+-- each column's storage, so a mixed table stays mixed in exactly the same way.
+-- INSERT ... SELECT copies values between the layouts.
+-- @label:bvt
+set map_short_char_type = off;
+create table mx_old (id int primary key, a char(2), b varchar(4), g char(1) generated always as (left(b, 1)) stored, unique key uk_b (b), check (a <> 'zz'));
+insert into mx_old (id, a, b) values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+-- a mixed table comes from ALTER: declared with the setting off, then a
+-- column added and one modified with it on
+create table mx_mix (id int primary key, a char(2), b varchar(8));
+insert into mx_mix values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+set map_short_char_type = on;
+create table mx_new (id int primary key, a char(2), b varchar(4), g char(1) generated always as (left(b, 1)) stored, unique key uk_b (b), check (a <> 'zz'));
+insert into mx_new (id, a, b) values (1, 'a', 'abcd'), (2, '中', '中文 '), (3, null, '');
+alter table mx_mix add column c char(3) default 'q';
+alter table mx_mix modify column b varchar(4);
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('mx_old', 'mx_new', 'mx_mix') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from mx_mix order by id;
+
+-- LIKE follows the session, in both directions and from a mixed source
+create table l_old_on like mx_old;
+create table l_new_on like mx_new;
+create table l_mix_on like mx_mix;
+set map_short_char_type = off;
+create table l_old_off like mx_old;
+create table l_new_off like mx_new;
+create table l_mix_off like mx_mix;
+set map_short_char_type = on;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('l_old_on', 'l_new_on', 'l_mix_on', 'l_old_off', 'l_new_off', 'l_mix_off') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+-- the copied generated column, unique key and CHECK work on either layout
+insert into l_new_off (id, a, b) values (1, 'x', 'wxyz');
+insert into l_new_off (id, a, b) values (2, 'y', 'wxyz');
+insert into l_new_off (id, a, b) values (3, 'zz', 'v');
+insert into l_old_on (id, a, b) values (1, 'x', 'wxyz');
+insert into l_old_on (id, a, b) values (2, 'y', 'wxyz');
+insert into l_old_on (id, a, b) values (3, 'zz', 'v');
+select id, a, b, g from l_new_off order by id;
+select id, a, b, g from l_old_on order by id;
+delete from l_new_off;
+delete from l_old_on;
+
+-- INSERT ... SELECT copies values old to new, new to old, and through mixed
+insert into l_old_on (id, a, b) select id, a, b from mx_old;
+insert into l_new_off (id, a, b) select id, a, b from mx_new;
+insert into l_mix_off select * from mx_mix;
+insert into l_mix_on select * from l_mix_off;
+select id, concat('[', a, ']'), concat('[', b, ']'), g from l_old_on order by id;
+select id, concat('[', a, ']'), concat('[', b, ']'), g from l_new_off order by id;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from l_mix_on order by id;
+select count(*) from l_old_on o join mx_old n on o.id = n.id and o.a = n.a and o.b = n.b;
+select count(*) from l_new_off o join mx_new n on o.id = n.id and o.a = n.a and o.b = n.b;
+-- a NUL copies like any other character, also through a CHECK the LIKE
+-- copied from a RuneX table
+insert into l_new_off (id, a, b) values (9, concat('x', char(0)), 'nul');
+insert into l_old_on (id, a, b) select id, a, b from l_new_off where id = 9;
+select count(*) from l_old_on where id = 9;
+
+-- CLONE keeps each column's storage, whatever the session says
+create table c_old_on clone mx_old;
+create table c_new_on clone mx_new;
+create table c_mix_on clone mx_mix;
+set map_short_char_type = off;
+create table c_old_off clone mx_old;
+create table c_new_off clone mx_new;
+create table c_mix_off clone mx_mix;
+-- @ignore:1
+create snapshot mx_sp for table rune_types mx_mix;
+create table s_mix_off clone mx_mix {snapshot = 'mx_sp'};
+set map_short_char_type = on;
+create table s_mix_on clone mx_mix {snapshot = 'mx_sp'};
+drop snapshot mx_sp;
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('c_old_on', 'c_new_on', 'c_mix_on', 'c_old_off', 'c_new_off', 'c_mix_off', 's_mix_off', 's_mix_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from c_mix_off order by id;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from s_mix_on order by id;
+
+-- TRUNCATE and COPY ALTER rebuild the table and keep each column's storage;
+-- only a column the ALTER declares anew follows the session
+set map_short_char_type = off;
+truncate table c_mix_off;
+alter table c_mix_on modify column id bigint;
+alter table c_new_off modify column a char(3);
+set map_short_char_type = on;
+truncate table c_mix_on;
+alter table c_mix_off modify column id bigint;
+alter table c_old_on modify column a char(3);
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('c_mix_off', 'c_mix_on', 'c_new_off', 'c_old_on') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+select id, concat('[', a, ']'), b from c_new_off order by id;
+select id, concat('[', a, ']'), b from c_old_on order by id;
+
+-- a partition is stored as its parent, whatever the session says when the
+-- table is created, partitioned anew or altered, or the partition added
+create table p_on (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+set map_short_char_type = off;
+create table p_off (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+create table p_mix (id int primary key, a char(2), b varchar(8)) partition by range columns(id) (partition p0 values less than (10));
+alter table p_on add partition (partition p1 values less than (20));
+set map_short_char_type = on;
+alter table p_off add partition (partition p1 values less than (20));
+alter table p_mix add column c char(3) default 'q';
+alter table p_mix add partition (partition p1 values less than (20));
+insert into p_on values (1, 'a', 'one'), (11, '中', '十一');
+insert into p_off values (1, 'a', 'one'), (11, '中', '十一');
+insert into p_mix (id, a, b) values (1, 'a', 'one'), (11, '中', '十一');
+-- (a partition a COPY ALTER rebuilt keeps a generated suffix until the next
+-- PARTITION BY renames it)
+select regexp_replace(att_relname, '_copy_[0-9a-f-]+$', '_copy') as rel, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and (att_relname in ('p_on', 'p_off', 'p_mix') or att_relname like '\%!\%%\%!\%p\_%') and attname in ('id', 'a', 'b', 'c')
+order by rel, attnum;
+select id, a, b from p_on where a = '中';
+select id, a, b from p_off where a = '中';
+select id, a, b, c from p_mix order by id;
+-- partitioning anew and COPY ALTER rebuild every partition with the
+-- parent's storage; a column the ALTER declares follows the session
+alter table p_on modify column b varchar(4);
+set map_short_char_type = off;
+alter table p_on partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+alter table p_mix modify column id bigint;
+alter table p_off modify column b varchar(4);
+set map_short_char_type = on;
+alter table p_off partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+alter table p_mix partition by range columns(id) (partition q0 values less than (5), partition q1 values less than (100));
+-- (a partition a COPY ALTER rebuilt keeps a generated suffix until the next
+-- PARTITION BY renames it)
+select regexp_replace(att_relname, '_copy_[0-9a-f-]+$', '_copy') as rel, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and (att_relname in ('p_on', 'p_off', 'p_mix') or att_relname like '\%!\%%\%!\%p\_%') and attname in ('id', 'a', 'b', 'c')
+order by rel, attnum;
+select id, a, b from p_on order by id;
+select id, a, b from p_off where a = '中';
+select id, a, b, c from p_mix where c = 'q' order by id;
+
+-- DUMP / LOAD of a mixed table recreates the same mix, with the setting on
+-- or off, and loads into an existing target with the same mix; a target
+-- stored otherwise does not match the dump
+drop stage if exists rune_mix_stage;
+create stage rune_mix_stage url = 'file:///tmp/mo-rune-types-dump/';
+remove files from stage if exists 'stage://rune_mix_stage/mix/*';
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'rune_types.mx_mix');
+dump table mx_mix to 'stage://rune_mix_stage/mix';
+load table lm_on from 'stage://rune_mix_stage/mix';
+set map_short_char_type = off;
+load table lm_off from 'stage://rune_mix_stage/mix';
+create table lm_exist clone mx_mix;
+truncate table lm_exist;
+load table lm_exist from 'stage://rune_mix_stage/mix';
+set map_short_char_type = on;
+create table lm_bad like mx_mix;
+load table lm_bad from 'stage://rune_mix_stage/mix';
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('lm_on', 'lm_off', 'lm_exist', 'lm_bad') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from lm_off order by id;
+select id, concat('[', a, ']'), concat('[', b, ']'), c from lm_exist order by id;
+select count(*) from lm_on where a = '中' and b = '中文 ';
+remove files from stage if exists 'stage://rune_mix_stage/mix/*';
+drop stage rune_mix_stage;
+
+-- @case
+-- @desc: D2, NUL (U+0000) is a character like any other: alone, leading,
+-- inside, trailing and repeated, in a CHAR and a VARCHAR. Each statement runs
+-- on an old-style table (nul_old, CHAR / VARCHAR) and a RuneX one (nul_new),
+-- and both answer alike: stored values, length, order, =, <, IN, LIKE, GROUP
+-- BY, DISTINCT, MIN / MAX, joins, keys, DEFAULT, UPDATE and a zonemap read.
+-- @label:bvt
+set map_short_char_type = off;
+create table nul_old (id int primary key, c char(4), v varchar(4));
+set map_short_char_type = on;
+create table nul_new (id int primary key, c char(4), v varchar(4));
+select att_relname, attname, hex(substring(atttyp, 2, 1)) as oid
+from mo_catalog.mo_columns
+where att_database = 'rune_types' and att_relname in ('nul_old', 'nul_new') and attnum > 0 and attname not like '\_\_mo%'
+order by att_relname, attnum;
+insert into nul_old values
+  (1, char(0), char(0)),
+  (2, concat(char(0), 'a'), concat(char(0), 'a')),
+  (3, concat('a', char(0), 'b'), concat('a', char(0), 'b')),
+  (4, concat('a', char(0)), concat('a', char(0))),
+  (5, concat(char(0), char(0), char(0), char(0)), concat(char(0), char(0), char(0), char(0))),
+  (6, concat('a', char(0), ' '), concat('a', char(0), ' ')),
+  (7, '', ''),
+  (8, 'a', 'a'),
+  (9, null, null),
+  (10, concat(char(0), '中'), concat('中', char(0))),
+  (11, concat(char(1), 'a'), concat('a', char(1)));
+insert into nul_new select * from nul_old;
+select id, hex(c), hex(v), length(c), char_length(c), length(v), char_length(v) from nul_new order by id;
+select count(*) from nul_old o join nul_new n on o.id = n.id
+where hex(o.c) <=> hex(n.c) and hex(o.v) <=> hex(n.v) and o.c <=> n.c and o.v <=> n.v;
+-- order: the end of a string sorts before NUL, and NUL before every other
+-- character
+select group_concat(id order by c, id) from nul_old;
+select group_concat(id order by c, id) from nul_new;
+select group_concat(id order by v, id) from nul_old;
+select group_concat(id order by v, id) from nul_new;
+select group_concat(id order by v desc, id) from nul_new;
+-- comparisons with constants and between columns
+select group_concat(id order by id) from nul_old where c = concat('a', char(0));
+select group_concat(id order by id) from nul_new where c = concat('a', char(0));
+select group_concat(id order by id) from nul_new where c = 'a';
+select group_concat(id order by id) from nul_new where v = char(0);
+select group_concat(id order by id) from nul_old where v < 'a';
+select group_concat(id order by id) from nul_new where v < 'a';
+select group_concat(id order by id) from nul_new where v > 'a';
+select group_concat(id order by id) from nul_new where v <= concat('a', char(0), 'b', 'c', 'd');
+select group_concat(id order by id) from nul_new where c in (char(0), concat('a', char(0)), 'zz');
+select group_concat(id order by id) from nul_new where c not in (char(0), concat('a', char(0)));
+select group_concat(id order by id) from nul_new where v between char(0) and 'a';
+select group_concat(id order by id) from nul_new where v like concat('a', char(0), '%');
+select group_concat(id order by id) from nul_old where c = v;
+select group_concat(id order by id) from nul_new where c = v;
+-- grouping, distinct, min / max, joins
+select hex(c), count(*) from nul_old group by c order by hex(c);
+select hex(c), count(*) from nul_new group by c order by hex(c);
+select count(distinct c), count(distinct v) from nul_old;
+select count(distinct c), count(distinct v) from nul_new;
+select hex(min(c)), hex(max(c)), hex(min(v)), hex(max(v)) from nul_old;
+select hex(min(c)), hex(max(c)), hex(min(v)), hex(max(v)) from nul_new;
+select count(*) from nul_old o join nul_new n on o.c = n.c;
+select count(*) from nul_new a join nul_new b on a.v = b.v;
+-- keys tell 'a', 'a' NUL, NUL and '' apart, and refuse a second of each
+-- (INSERT IGNORE, as a duplicate-key error would print the NUL)
+set map_short_char_type = off;
+create table nul_pk_old (k varchar(2) primary key, u char(2), unique key uk_u (u));
+set map_short_char_type = on;
+create table nul_pk (k varchar(2) primary key, u char(2), unique key uk_u (u));
+insert into nul_pk values ('a', 'a'), (concat('a', char(0)), concat('a', char(0))), (char(0), char(0)), ('', '');
+insert into nul_pk_old select * from nul_pk;
+insert ignore into nul_pk values (concat('a', char(0)), 'x'), ('x', char(0)), (char(0), 'y'), ('z', concat('a', char(0)));
+select count(*) from nul_pk;
+-- ORDER BY sorts under the column's PAD SPACE collation, in which NUL sorts
+-- before the padding: the same order for both layouts
+select hex(k), hex(u) from nul_pk_old order by k;
+select hex(k), hex(u) from nul_pk order by k;
+select hex(k) from nul_pk where k = concat('a', char(0));
+-- a NUL DEFAULT, UPDATE and DELETE
+create table nul_def (id int primary key, c char(2) default 'a\0', v varchar(2) default '\0');
+insert into nul_def (id) values (1);
+select id, hex(c), hex(v) from nul_def;
+update nul_new set c = concat(char(0), 'z') where id = 8;
+select id, hex(c) from nul_new where c = concat(char(0), 'z');
+delete from nul_new where v = concat(char(0), char(0), char(0), char(0));
+select count(*) from nul_new;
+-- the values read back from a flushed object, through its zonemap
+-- @ignore:0
+select mo_ctl('dn', 'flush', 'rune_types.nul_new');
+select group_concat(id order by id) from nul_new where c = char(0);
+select group_concat(id order by id) from nul_new where v >= char(0) and v < 'a';
+select hex(min(c)), hex(max(v)) from nul_new;
 
 set map_short_char_type = @@global.map_short_char_type;
 drop database rune_types;

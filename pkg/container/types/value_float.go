@@ -65,9 +65,9 @@ func RawToFloat64(t Type, raw []byte) (value float64, ok bool) {
 	case T_char, T_varchar, T_text, T_datalink:
 		return float64(prefixToUint64(raw)), true
 	case T_rune1, T_rune2, T_rune3, T_rune4:
-		var slots [MaxRuneLen]uint32
+		slots := [MaxRuneLen]rune{RuneFill, RuneFill, RuneFill, RuneFill}
 		for i := 0; i < len(slots) && 4*i+4 <= len(raw); i++ {
-			slots[i] = binary.LittleEndian.Uint32(raw[4*i:])
+			slots[i] = rune(binary.LittleEndian.Uint32(raw[4*i:]))
 		}
 		return runeOrderKey(slots[:]), true
 	case T_decimal64:
