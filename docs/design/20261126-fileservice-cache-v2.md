@@ -608,19 +608,22 @@ on its own streams: it has at most one.
   the earlier bytes until they evict them; the remote cache's deletes do nothing. After a
   delete here completes, another process's remote cache may still return the earlier
   bytes, which this process may cache again. Main has the same limit.
-- **A shared index-file cache** (recorded 2026-12-06). File services of one process
-  configured with the same index-file directory share its cache, and its object entries
-  are named by the object's path only, not by bucket or key prefix: the services sharing
-  a directory must address the same objects, as the services of one cluster do. Main has
-  the same limit. Beyond the shared cache's misses during a delete, each service's own
-  memory cache, disk cache, fills and read counts see only its own deletes, as for
-  "Deletes by another process are not seen". A delete trips the shared cache's fence of
-  the object's entry, so another service's fill begun before the delete publishes nothing
-  into the shared cache; that service's reads that take its bytes, including reads begun
-  after the delete that join it, return the earlier bytes to their callers only. A `LocalFS` delete does not touch the shared
-  cache: `LocalFS` neither writes nor reads object entries. A cache whose last service
-  closed it with a canceled context, before its removals finished, and that the process
-  opens again, is restarted: "Deletes are not tracked across a restart" applies.
+- **A shared index-file cache** (recorded 2026-12-06). No two file services share an
+  index-file directory by default: each service's is its own disk path plus
+  `-index-file`. Services of one process share a cache only when configured with the
+  same index-file directory, and then the following applies. Its object entries are named
+  by the object's path only, not by bucket or key prefix: the services sharing a directory
+  must address the same objects, as the services of one cluster do. Main has the same
+  limit. Beyond the shared cache's misses during a delete, each service's own memory
+  cache, disk cache, fills and read counts see only its own deletes, as for "Deletes by
+  another process are not seen". A delete trips the shared cache's fence of the object's
+  entry, so another service's fill begun before the delete publishes nothing into the
+  shared cache; that service's reads that take its bytes, including reads begun after the
+  delete that join it, return the earlier bytes to their callers only. A `LocalFS` delete
+  does not touch the shared cache: `LocalFS` neither writes nor reads object entries. A
+  cache whose last service closed it with a canceled context, before its removals
+  finished, and that the process opens again, is restarted: "Deletes are not tracked
+  across a restart" applies.
 - **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
   object splits into parts read at once into one file.
 - **The bucket validation runs before the server exists.** It is the one request made at
