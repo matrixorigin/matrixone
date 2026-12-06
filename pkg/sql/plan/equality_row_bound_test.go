@@ -32,6 +32,8 @@ type equalityBoundContext struct {
 	calls            int
 	value            string
 	observed         *statsinfo.StatsInfo
+	statsCache       *StatsCache
+	statsCalls       int
 	prefixCandidates uint64
 	prefixTotal      uint64
 	prefixCalls      int
@@ -43,11 +45,30 @@ func (c *equalityBoundContext) BoundEqualityRows(_ *plan.TableDef, _ *plan.ColDe
 	return c.rows, c.total
 }
 
-func (c *equalityBoundContext) Stats(*plan.ObjectRef, *plan.Snapshot) (*statsinfo.StatsInfo, error) {
+func (c *equalityBoundContext) GetStatsCache() *StatsCache {
+	if c.statsCache == nil {
+		c.statsCache = NewStatsCache()
+	}
+	return c.statsCache
+}
+
+func (c *equalityBoundContext) Stats(obj *plan.ObjectRef, _ *plan.Snapshot) (*statsinfo.StatsInfo, error) {
+	c.statsCalls++
+	if obj != nil && obj.Obj > 0 {
+		c.GetStatsCache().Set(uint64(obj.Obj), c.observed)
+	}
 	return c.observed, nil
 }
 
-func (c *equalityBoundContext) ObserveIndexPrefixRows(_ *plan.ObjectRef, _ *plan.IndexDef, _ []byte, _ types.Type, _ *plan.Snapshot, _ *statsinfo.StatsInfo, _ *int) (uint64, uint64, bool) {
+func (c *equalityBoundContext) ResolveIndexTableByRef(ref *plan.ObjectRef, tblName string, snapshot *plan.Snapshot, output *TableResolution) (*plan.ObjectRef, *plan.TableDef, error) {
+	obj, def, err := c.CompilerContext.ResolveIndexTableByRef(ref, tblName, snapshot, output)
+	if output != nil && output.Borrow == nil {
+		output.Borrow = &BorrowedTable{}
+	}
+	return obj, def, err
+}
+
+func (c *equalityBoundContext) ObserveIndexPrefixRows(_ *BorrowedTable, _ []byte, _ types.Type, _ *statsinfo.StatsInfo, _ *int) (uint64, uint64, bool) {
 	c.prefixCalls++
 	if c.prefixTotal == 0 {
 		return 0, 0, false
@@ -120,4 +141,5 @@ func TestIndexedEqualityUsesOnlyCheapObservedBounds(t *testing.T) {
 		require.Equal(t, 0.5, builder.tightenIndexedEquality(node, eq(0), 100000))
 	}
 	require.Equal(t, equalityRowBoundAttempts, ctx.calls)
+	require.Zero(t, ctx.statsCalls, "cheap equality bounds must not fetch stats")
 }
