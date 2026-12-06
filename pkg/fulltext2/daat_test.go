@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -322,7 +323,7 @@ func denseDAATIndexResults(t testing.TB, idx *Index, q BoolQuery, algo ScoreAlgo
 	return topKResults(all, k)
 }
 
-func TestDAATParallelSearchQuery(t *testing.T) {
+func TestDAATConcurrentSearchQuery(t *testing.T) {
 	segments := make([]*Segment, 8)
 	for i := range segments {
 		base := int64(i * 10)
@@ -655,11 +656,11 @@ func TestDAATWideSearchQuery(t *testing.T) {
 
 type daatHeapProbeFilter struct {
 	docfilter.MembershipFilter
-	probe func()
+	probe func([]byte)
 }
 
-func (f daatHeapProbeFilter) Test([]byte) bool {
-	f.probe()
+func (f daatHeapProbeFilter) Test(pk []byte) bool {
+	f.probe(pk)
 	return true
 }
 
@@ -686,7 +687,7 @@ func TestDAATSharedPhrasePositions(t *testing.T) {
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
 		var during, before runtime.MemStats
 		probes := 0
-		filter := &prefilter{docFilter: daatHeapProbeFilter{probe: func() {
+		filter := &prefilter{docFilter: daatHeapProbeFilter{probe: func([]byte) {
 			probes++
 			if probes == 2 {
 				// The first PK has matched every optional phrase. The second
@@ -709,6 +710,96 @@ func TestDAATSharedPhrasePositions(t *testing.T) {
 		// Allow headroom for cursor metadata, shared scratch, and the runtime.
 		require.Less(t, retained, int64(4<<20))
 	}
+}
+
+func TestDAATMultiSegmentPhraseScratch(t *testing.T) {
+	const segments, width, repetitions = 8, 16, 1 << 15
+	loaded := make([]*Segment, segments)
+	for si := range loaded {
+		pk := int64(2 * si)
+		loaded[si] = loadDAATTestSegment(t, buildDAATTestSegment(t, ParserDefault, []daatTestDoc{
+			{pk, "gate " + strings.Repeat("hot ", repetitions+si), pk},
+			{pk + 1, "gate", nil},
+		}))
+	}
+	idx := NewIndex(loaded, nil)
+	idx.threadsSearch = segments
+	pattern := "+gate \"" + strings.Repeat("hot ", width-1) + "hot\""
+	q := parseDAATTestQuery(t, pattern, ParserDefault, true)
+	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+		// Park each segment on its second candidate, after the first candidate
+		// has decoded the wide phrase. Wait observes one blocked serial scan or
+		// all blocked parallel workers without relying on timers.
+		synctest.Test(t, func(t *testing.T) {
+			resume := make(chan struct{})
+			parked := make(chan struct{}, segments)
+			filter := &prefilter{docFilter: daatHeapProbeFilter{probe: func(pk []byte) {
+				if types.DecodeInt64(pk)%2 == 1 {
+					parked <- struct{}{}
+					<-resume
+				}
+			}}}
+			var before, during runtime.MemStats
+			runtime.GC()
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			var got []Result
+			var err error
+			const k = 1
+			go func() {
+				got, err = idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, k, filter)
+			}()
+			synctest.Wait()
+			active := len(parked)
+			runtime.GC()
+			runtime.GC()
+			runtime.ReadMemStats(&during)
+			close(resume)
+			synctest.Wait()
+
+			retained := int64(during.HeapAlloc) - int64(before.HeapAlloc)
+			t.Logf("active segments = %d, live heap growth = %d bytes", active, retained)
+			// Each active segment can hold at least 2 MiB in positions.
+			require.Less(t, retained, int64(6<<20))
+			require.Equal(t, 1, active)
+			require.Len(t, parked, segments)
+			require.NoError(t, err)
+			all := denseDAATIndexResults(t, idx, q, algo, math.MaxInt32, nil)
+			require.Len(t, all, segments*2)
+			requireExactPhraseTopK(t, got, all, k)
+		})
+	}
+}
+
+func TestDAATQueryWideTopK(t *testing.T) {
+	const segments, docsPerSegment, k = 8, 4096, 2048
+	idx := loadedBooleanPhraseCorpus(t, segments, docsPerSegment)
+	const pattern = `+alpha "alpha beta"`
+	q := parseDAATTestQuery(t, pattern, ParserDefault, true)
+	var before, during runtime.MemStats
+	sampled := false
+	filter := &prefilter{docFilter: daatHeapProbeFilter{probe: func(pk []byte) {
+		if types.DecodeInt64(pk) == (segments-1)*docsPerSegment {
+			// The first seven segments have each visited more than k hits.
+			runtime.GC()
+			runtime.GC()
+			runtime.ReadMemStats(&during)
+			sampled = true
+		}
+	}}}
+	runtime.GC()
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, BM25, k, filter)
+	require.NoError(t, err)
+	require.True(t, sampled)
+	retained := int64(during.HeapAlloc) - int64(before.HeapAlloc)
+	t.Logf("live heap growth at the last segment = %d bytes", retained)
+	// Keep one k-sized heap, without retaining earlier segments' decoded results.
+	require.Less(t, retained, int64(384<<10))
+	all := denseDAATIndexResults(t, idx, q, BM25, math.MaxInt32, nil)
+	require.Greater(t, len(all), segments*k)
+	requireExactPhraseTopK(t, got, all, k)
 }
 
 func BenchmarkDAATWide(b *testing.B) {

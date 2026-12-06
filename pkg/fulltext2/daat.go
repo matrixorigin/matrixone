@@ -366,10 +366,18 @@ func (c daatScoreClause) contribution(s *Segment, gs *globalStats, algo ScoreAlg
 	return c.weight * s.scoreTerm(algo, float64(tf), state.idf[kind], d, avg)
 }
 
-// searchBooleanDAAT owns each distinct iterator for the duration of the search.
+func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+	var top daatTopK
+	s.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+		top.add(k, daatHit{ord: ord, score: score})
+	})
+	return top.results([]*Segment{s})
+}
+
+// scanBooleanDAAT owns the iterators and position buffers for one segment.
 // Probe order is independent of score order. Only admitted hits request scoring
 // statistics, so an exclusion-only clause never triggers a global DF scan.
-func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
+func (s *Segment) scanBooleanDAAT(q BoolQuery, algo ScoreAlgo, allow Membership, gs *globalStats, offer func(int64, float32)) {
 	const (
 		required = iota
 		optional
@@ -410,7 +418,7 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 			}
 			if state.it == nil {
 				if role == required {
-					return nil
+					return
 				}
 				continue
 			}
@@ -441,13 +449,12 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 			for _, it := range must {
 				it.skipTo(0)
 				if it.doc() == daatEOF {
-					return nil
+					return
 				}
 			}
 		}
 	}
 
-	var top daatTopK
 	var matches []*daatClauseState
 	var matchingScorers []int
 	avg := gs.avgdl(s)
@@ -474,7 +481,7 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 				score += scorers[i].contribution(s, gs, algo, d, avg)
 			}
 		}
-		top.add(k, daatHit{ord: d, score: score})
+		offer(d, score)
 	}
 
 	if hasRequired {
@@ -484,7 +491,6 @@ func (s *Segment) searchBooleanDAAT(q BoolQuery, algo ScoreAlgo, k int, allow Me
 			emit(d)
 		}
 	}
-	return top.results(s)
 }
 
 func intersectDAAT(iters []daatIter, emit func(int64)) {
@@ -637,6 +643,7 @@ func (h daatUnionHeap) collectMatches(i int, doc int64, matches []*daatClauseSta
 }
 
 type daatHit struct {
+	si    int
 	ord   int64
 	score float32
 }
@@ -655,7 +662,7 @@ func (h *daatTopK) Pop() any {
 }
 
 // Grow only on admitted matches, even when LIMIT is larger than the segment.
-// Strict score comparisons and ordinal-order admission match searchBooleanFull.
+// Scores tied at the cutoff need no PK tie-break, as in topKResults.
 func (h *daatTopK) add(k int, hit daatHit) {
 	if len(*h) < k {
 		*h = append(*h, hit)
@@ -666,10 +673,14 @@ func (h *daatTopK) add(k int, hit daatHit) {
 	}
 }
 
-func (h *daatTopK) results(s *Segment) []Result {
+func (h *daatTopK) results(segments []*Segment) []Result {
+	if len(*h) == 0 {
+		return nil
+	}
 	results := make([]Result, len(*h))
 	for i := len(results) - 1; i >= 0; i-- {
 		hit := heap.Pop(h).(daatHit)
+		s := segments[hit.si]
 		results[i] = Result{Pk: s.pk(hit.ord), Score: hit.score, Include: s.decodeInclude(hit.ord)}
 	}
 	return results

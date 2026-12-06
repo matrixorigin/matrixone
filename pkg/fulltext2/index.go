@@ -668,13 +668,6 @@ func (idx *Index) wandPrepass(q BoolQuery, algo ScoreAlgo, gs *globalStats, work
 	return order, ceil
 }
 
-// SearchBoolean runs a parsed boolean-mode query across the index and returns the
-// global top-k (score desc; equal scores are order-unspecified). Each segment is scored on the
-// GLOBAL corpus stats (globalStats), and its walk admits only the LIVE copy of a pk
-// (liveness ANDed into the WHERE prefilter), so a segment's top-k is k live docs on
-// the global scale — the merge below is then the exact global top-k even across a
-// base + CDC tail. All clause types (term, prefix, phrase, and the disjunctive WAND
-// path) score on global stats — a phrase clause uses the cross-segment phrase df.
 // highDFKept returns clauses with ranked high-df terms removed: a single-term clause whose
 // global df/N reaches cutoff is dropped. It returns the input UNCHANGED when the cutoff is
 // off (<=0 or >1), when there is at most one clause, when nothing crosses the cutoff, or
@@ -711,6 +704,13 @@ func (idx *Index) highDFKept(clauses []clause, gs *globalStats, cutoff float64) 
 	return kept
 }
 
+// SearchBoolean runs a parsed boolean-mode query across the index and returns the
+// global top-k (score desc; equal scores are order-unspecified). Each segment is scored on the
+// GLOBAL corpus stats (globalStats), and its walk admits only the LIVE copy of a pk
+// (liveness ANDed into the WHERE prefilter). The query-wide DAAT heap and the
+// merged per-segment collectors therefore rank only live documents, even across
+// a base + CDC tail. All clause types (term, prefix, phrase, and the disjunctive WAND
+// path) score on global stats — a phrase clause uses the cross-segment phrase df.
 func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *prefilter) ([]Result, error) {
 	if k <= 0 || idx.globalN == 0 {
 		return nil, nil
@@ -724,8 +724,22 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 	// Ranked bag-of-words high-df cutoff (fulltext2_search_df_cutoff, carried on the query):
 	// drop pure-disjunction SHOULD terms whose global df reaches the cutoff before the WAND
 	// search. No-op (q.dfCutoff==0) for every non-bag-of-words shape.
-	if clauses, ok := disjunctiveTerms(q); ok {
+	clauses, disjunctive := disjunctiveTerms(q)
+	if disjunctive {
 		q.should = idx.highDFKept(clauses, gs, q.dfCutoff)
+	}
+	_, conjunctive := conjunctiveTerms(q)
+	if !singlePhrase && !conjunctive && !disjunctive && isDAATBoolean(q) {
+		// Retain only the current segment's position scratch and k candidates
+		// across the query. Liveness already selects one copy of each PK.
+		var top daatTopK
+		for si, seg := range idx.segments {
+			allow := andAllow(mkAllow(seg, filter), &livenessMembership{idx: idx, si: si})
+			seg.scanBooleanDAAT(q, algo, allow, gs, func(ord int64, score float32) {
+				top.add(k, daatHit{si: si, ord: ord, score: score})
+			})
+		}
+		return top.results(idx.segments), nil
 	}
 	nseg := len(idx.segments)
 	// Each segment is a fully independent top-k search (own dense ord space, own WAND
@@ -746,10 +760,7 @@ func (idx *Index) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, filter *pref
 		workers = nseg
 	}
 	// Keep the dense evaluator and the non-deferred single-phrase path serial.
-	// DAAT keeps per-worker buffers bounded even for an oversized LIMIT.
-	_, conjunctive := conjunctiveTerms(q)
-	_, disjunctive := disjunctiveTerms(q)
-	if singlePhrase || (!conjunctive && !disjunctive && !isDAATBoolean(q)) {
+	if !conjunctive && !disjunctive {
 		workers = 1
 	}
 	// order is the segment visit order; ceil[si] (when non-nil) is seg si's query-score
