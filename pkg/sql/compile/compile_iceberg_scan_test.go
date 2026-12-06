@@ -725,6 +725,32 @@ func TestIcebergDateLiteralNormalizationUsesUnixEpochDays(t *testing.T) {
 	}
 }
 
+func TestIcebergIdentityDateEqualityAndHalfOpenRangePredicates(t *testing.T) {
+	dateExpr := func(value string) *plan.Expr {
+		date, err := types.ParseDateCast(value)
+		require.NoError(t, err)
+		return &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{
+			Value: &plan.Literal_Dateval{Dateval: int32(date)},
+		}}}
+	}
+
+	// Identity partitions consume these normalized epoch-day values directly.
+	require.Equal(t, []api.PrunePredicate{
+		{FieldID: 7, Op: api.PruneOpEQ, Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20605}},
+	}, icebergPrunePredicatesFromExpr(
+		icebergTestCmp("=", icebergTestCol(0), dateExpr("2026-06-01")), []int{7},
+	))
+	require.Equal(t, []api.PrunePredicate{
+		{FieldID: 7, Op: api.PruneOpGTE, Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20605}},
+		{FieldID: 7, Op: api.PruneOpLT, Literal: api.PruneLiteral{Kind: api.TypeDate, Int64: 20606}},
+	}, icebergPrunePredicatesFromExpr(
+		icebergTestCmp("and",
+			icebergTestCmp(">=", icebergTestCol(0), dateExpr("2026-06-01")),
+			icebergTestCmp("<", icebergTestCol(0), dateExpr("2026-06-02")),
+		), []int{7},
+	))
+}
+
 func TestCompileIcebergScanWiresDeleteTasksToExternalRuntime(t *testing.T) {
 	testCompile := NewMockCompile(t)
 	testCompile.cnList = engine.Nodes{{Addr: "cn1:6001", Mcpu: 1}}
