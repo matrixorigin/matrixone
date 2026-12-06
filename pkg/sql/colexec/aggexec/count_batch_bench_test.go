@@ -25,15 +25,18 @@ import (
 )
 
 // BenchmarkCountFill measures COUNT(*) and COUNT(col) per input row. The
-// grouped shapes call BatchFill in chunks of hashmap.UnitLimit rows. The
-// "scalar" shape calls BulkFill with the whole batch. Without GROUP BY, the
-// group operator does that for a COUNT(*) that is its only aggregate; it fills
-// a COUNT(col) with BatchFill, every row in group 1, which is the "groups=1"
-// shape. COUNT(col) reaches BulkFill only on the sorted ROLLUP path, when an
-// aggregate of the list cannot reuse a single group. The groups come in a
-// random order, in runs of 32 rows of one group, or sorted. The small batches
-// are the ones a filter leaves behind. The column has no NULLs, one every 17th
-// row, one every 1000th row, or is a constant or a constant NULL.
+// grouped shapes call BatchFill with hashmap.UnitLimit rows per call by
+// default, as the group operator does, unless the shape specifies a batch
+// size. A batch of 1, 8 or 64 rows is one a filter leaves behind; the batch of
+// 8192 rows is a stress case, larger than any BatchFill call the group
+// operator makes. The "scalar" shape calls BulkFill with the whole batch.
+// Without GROUP BY, the group operator does that for a COUNT(*) that is its
+// only aggregate; it fills a COUNT(col) with BatchFill, every row in group 1,
+// which is the "groups=1" shape. COUNT(col) reaches BulkFill only on the
+// sorted ROLLUP path, when an aggregate of the list cannot reuse a single
+// group. The groups come in a random order, in runs of 32 rows of one group,
+// or sorted. The column has no NULLs, one every 17th row, one every 1000th
+// row, or is a constant or a constant NULL.
 func BenchmarkCountFill(b *testing.B) {
 	const rows = 8192
 	type shape struct {
