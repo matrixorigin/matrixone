@@ -1647,6 +1647,7 @@ func buildGeneratedExpr(bindCtx context.Context, col *tree.ColumnTableDef, typ p
 
 func isTemporalBigIntAssignment(source, target plan.Type) bool {
 	return target.Id == int32(types.T_int64) &&
+		// typeswitch:partial only DATETIME and TIME assignments to BIGINT use fractional-second rounding.
 		(source.Id == int32(types.T_datetime) || source.Id == int32(types.T_time))
 }
 
