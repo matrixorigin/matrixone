@@ -64,7 +64,14 @@ func (builder *QueryBuilder) singleConsumerCheck(rootID int32) func(int32) bool 
 
 func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]int) {
 	node := builder.qry.Nodes[nodeID]
+	countNodeColRefs(node, colRefCnt)
+	for _, childID := range node.Children {
+		builder.countColRefs(childID, colRefCnt)
+	}
+}
 
+// countNodeColRefs counts the column references in node's own expressions.
+func countNodeColRefs(node *plan.Node, colRefCnt map[[2]int32]int) {
 	increaseRefCntForExprList(node.ProjectList, 1, colRefCnt)
 	increaseRefCntForExprList(node.OnList, 1, colRefCnt)
 	increaseRefCntForExprList(node.DedupKeyExprs, 1, colRefCnt)
@@ -116,10 +123,6 @@ func (builder *QueryBuilder) countColRefs(nodeID int32, colRefCnt map[[2]int32]i
 		for _, lockTarget := range node.LockTargets {
 			colRefCnt[[2]int32{lockTarget.PrimaryColRelPos, lockTarget.PrimaryColIdxInBat}] += 1
 		}
-	}
-
-	for _, childID := range node.Children {
-		builder.countColRefs(childID, colRefCnt)
 	}
 }
 

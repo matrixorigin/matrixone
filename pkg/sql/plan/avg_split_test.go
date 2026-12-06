@@ -15,6 +15,7 @@
 package plan
 
 import (
+	"fmt"
 	"sort"
 	"testing"
 
@@ -24,22 +25,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// finalizerCalls returns the number of _avg_from_sum calls in expr.
+func finalizerCalls(expr *planpb.Expr) int {
+	n := 0
+	if f := expr.GetF(); f != nil {
+		if f.Func.ObjName == "_avg_from_sum" {
+			n++
+		}
+		for _, arg := range f.Args {
+			n += finalizerCalls(arg)
+		}
+	}
+	if w := expr.GetW(); w != nil {
+		n += finalizerCalls(w.WindowFunc)
+		for _, key := range w.PartitionBy {
+			n += finalizerCalls(key)
+		}
+		for _, order := range w.OrderBy {
+			n += finalizerCalls(order.Expr)
+		}
+	}
+	return n
+}
+
 // planAggregatesAndFinalizers returns the aggregate names of every AGG node,
 // sorted, and the number of _avg_from_sum calls anywhere in the plan.
 func planAggregatesAndFinalizers(query *planpb.Query) ([]string, int) {
 	var aggs []string
 	finalizers := 0
-	var count func(*planpb.Expr)
-	count = func(expr *planpb.Expr) {
-		if f := expr.GetF(); f != nil {
-			if f.Func.ObjName == "_avg_from_sum" {
-				finalizers++
-			}
-			for _, arg := range f.Args {
-				count(arg)
-			}
-		}
-	}
+	count := func(expr *planpb.Expr) { finalizers += finalizerCalls(expr) }
 	for nodeID := range cteReachablePlanNodes(query) {
 		node := query.Nodes[nodeID]
 		if node.NodeType == planpb.Node_AGG {
@@ -47,7 +61,9 @@ func planAggregatesAndFinalizers(query *planpb.Query) ([]string, int) {
 				aggs = append(aggs, agg.GetF().Func.ObjName)
 			}
 		}
-		for _, list := range [][]*planpb.Expr{node.ProjectList, node.FilterList} {
+		for _, list := range [][]*planpb.Expr{
+			node.ProjectList, node.FilterList, node.OnList, node.GroupBy, node.AggList, node.WinSpecList,
+		} {
 			for _, expr := range list {
 				count(expr)
 			}
@@ -58,6 +74,43 @@ func planAggregatesAndFinalizers(query *planpb.Query) ([]string, int) {
 	}
 	sort.Strings(aggs)
 	return aggs, finalizers
+}
+
+// requireFinalizersOncePerGroup checks that every _avg_from_sum call runs once
+// for each row of an aggregate: it is in an aggregate's HAVING, or only
+// PROJECTs, FILTERs, SORTs and WINDOWs separate its node from an aggregate
+// below. A join in between would repeat the aggregate's rows.
+func requireFinalizersOncePerGroup(t *testing.T, query *planpb.Query) {
+	t.Helper()
+	for nodeID := range cteReachablePlanNodes(query) {
+		node := query.Nodes[nodeID]
+		n := 0
+		lists := [][]*planpb.Expr{node.ProjectList, node.OnList, node.GroupBy, node.AggList, node.WinSpecList}
+		if node.NodeType != planpb.Node_AGG {
+			lists = append(lists, node.FilterList)
+		}
+		for _, list := range lists {
+			for _, expr := range list {
+				n += finalizerCalls(expr)
+			}
+		}
+		for _, order := range node.OrderBy {
+			n += finalizerCalls(order.Expr)
+		}
+		if n == 0 {
+			continue
+		}
+		for below := node; ; {
+			require.Len(t, below.Children, 1, "%v holds a call above a %v", node.NodeType, below.NodeType)
+			below = query.Nodes[below.Children[0]]
+			if below.NodeType == planpb.Node_AGG {
+				break
+			}
+			require.Contains(t, []planpb.Node_NodeType{
+				planpb.Node_PROJECT, planpb.Node_FILTER, planpb.Node_SORT, planpb.Node_WINDOW,
+			}, below.NodeType, "%v holds a call above a %v", node.NodeType, below.NodeType)
+		}
+	}
 }
 
 func TestSplitAvgAggregatesPlan(t *testing.T) {
@@ -115,6 +168,50 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 		// Adding a count would turn one executor into two.
 		{"missing count", `select sum(l_quantity), avg(l_quantity) from lineitem`,
 			[]string{"avg", "sum"}, 0},
+		// So would keeping a count that nothing reads: remap prunes it.
+		{"unread count", `select a from (select avg(l_quantity) a, count(*) c from lineitem) s`,
+			[]string{"avg"}, 0},
+		{"unread sum and count", `select a from (select avg(l_quantity) a, sum(l_quantity) b, count(*) c from lineitem) s`,
+			[]string{"avg"}, 0},
+		// The derived table's PROJECT stays, with its count column unread.
+		{"unread count in a kept projection", `select a + 1, a + 2 from (
+			select avg(l_quantity) + 0 a, count(*) c from lineitem) s`,
+			[]string{"avg"}, 0},
+		{"unread count under an outer join", `select o_orderkey, s.a from orders left join (
+			select l_orderkey k, avg(l_quantity) + 1 a, count(*) c from lineitem group by l_orderkey) s
+			on o_orderkey = s.k`,
+			[]string{"avg"}, 0},
+		// UNION ALL drops a column that nothing reads; UNION keeps them all.
+		{"unread count under union all", `select a from (
+			select avg(l_quantity) a, count(*) c from lineitem
+			union all select avg(l_discount), count(*) from lineitem) u`,
+			[]string{"avg", "avg"}, 0},
+		{"count read through union all", `select avg(l_quantity) a, count(*) c from lineitem
+			union all select avg(l_discount), count(*) from lineitem`,
+			[]string{"starcount", "starcount", "sum", "sum"}, 2},
+		{"count read by union", `select a from (
+			select avg(l_quantity) a, count(*) c from lineitem
+			union select avg(l_discount), count(*) from lineitem) u`,
+			[]string{"starcount", "starcount", "sum", "sum"}, 2},
+		// One reference of the CTE reads the AVG, the other the count.
+		{"count read by another copy", `with w as (select avg(l_quantity) a, count(*) c from lineitem)
+			select x.a, y.c from w x, w y`,
+			[]string{"avg", "starcount"}, 0},
+		{"count read only by having", `select a from (
+			select avg(l_quantity) a from lineitem group by l_returnflag having count(*) > 1) s`,
+			[]string{"starcount", "sum"}, 1},
+		{"count read only by order by", `select l_returnflag, avg(l_quantity) from lineitem
+			group by l_returnflag order by count(*)`,
+			[]string{"starcount", "sum"}, 1},
+		{"count read through a derived table", `select a, c from (
+			select avg(l_quantity) a, sum(l_quantity) b, count(*) c from lineitem) s`,
+			[]string{"starcount", "sum"}, 1},
+		{"count read by an insert", `insert into nation (n_nationkey, n_name, n_regionkey, n_comment)
+			select l_orderkey, 'x', count(*), cast(avg(l_quantity) as varchar) from lineitem group by l_orderkey`,
+			[]string{"starcount", "sum"}, 1},
+		{"beside a window", `select l_returnflag, avg(l_quantity), count(*), rank() over (order by l_returnflag)
+			from lineitem group by l_returnflag`,
+			[]string{"starcount", "sum"}, 1},
 		{"standalone avg", `select l_returnflag, avg(l_quantity) from lineitem group by l_returnflag`,
 			[]string{"avg"}, 0},
 		// count(*) also counts the rows where a nullable column is NULL.
@@ -136,6 +233,7 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 			aggs, finalizers := planAggregatesAndFinalizers(p.GetQuery())
 			require.Equal(t, tc.aggs, aggs)
 			require.Equal(t, tc.finalizers, finalizers)
+			requireFinalizersOncePerGroup(t, p.GetQuery())
 		})
 	}
 }
@@ -144,22 +242,22 @@ func TestSplitAvgAggregatesPlan(t *testing.T) {
 // finalized once, in a PROJECT directly above its aggregate, and every reader
 // takes that column. A HAVING that reads it becomes a FILTER above the
 // PROJECT, since the aggregate filters before it projects; any other HAVING
-// stays in the aggregate.
+// stays in the aggregate. The PROJECT also takes the call of an AVG beside it
+// that has one reader.
 func TestSharedAvgFinalizerPlan(t *testing.T) {
 	for _, tc := range []struct {
-		name, sql    string
-		havingMoves  bool
-		havingStays  bool
-		inlineBeside int
+		name, sql   string
+		havingMoves bool
+		havingStays bool
+		shared      int
 	}{
 		{"having and order by", `select l_returnflag, sum(l_quantity), count(*) from lineitem
-			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`, true, false, 0},
+			group by l_returnflag having avg(l_quantity) > 1 order by avg(l_quantity)`, true, false, 1},
 		{"select and order by", `select l_returnflag, avg(l_quantity), count(*) from lineitem
-			group by l_returnflag order by avg(l_quantity)`, false, false, 0},
-		{"twice in select", `select avg(l_quantity), avg(l_quantity) + 1, count(*) from lineitem`, false, false, 0},
-		// avg(l_discount) has one reader, which takes its call.
+			group by l_returnflag order by avg(l_quantity)`, false, false, 1},
+		{"twice in select", `select avg(l_quantity), avg(l_quantity) + 1, count(*) from lineitem`, false, false, 1},
 		{"beside a single reader and another having", `select l_returnflag, avg(l_quantity), avg(l_quantity) * 2,
-			avg(l_discount), count(*) from lineitem group by l_returnflag having sum(l_tax) > 1`, false, true, 1},
+			avg(l_discount), count(*) from lineitem group by l_returnflag having sum(l_tax) > 1`, false, true, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
@@ -188,9 +286,10 @@ func TestSharedAvgFinalizerPlan(t *testing.T) {
 					require.NotNil(t, expr.GetCol(), "the PROJECT passes the other outputs on")
 				}
 			}
-			require.Equal(t, 1, shared)
+			require.Equal(t, tc.shared, shared)
 			_, finalizers := planAggregatesAndFinalizers(query)
-			require.Equal(t, 1+tc.inlineBeside, finalizers)
+			require.Equal(t, tc.shared, finalizers)
+			requireFinalizersOncePerGroup(t, query)
 
 			above := parent[project.NodeId]
 			require.NotNil(t, above)
@@ -205,7 +304,8 @@ func TestSharedAvgFinalizerPlan(t *testing.T) {
 // gets a PROJECT of its own. Building the plan resolves every column, so a
 // reader left on the inner aggregate's columns fails it.
 func TestNestedSharedAvgFinalizerPlan(t *testing.T) {
-	// The inner AVG has its HAVING and the outer MAX as readers.
+	// The inner AVG has its HAVING and the outer MAX as readers. The outer
+	// query reads the inner count in every case but the last.
 	const inner = `(select l_returnflag k, l_quantity q, avg(l_discount) a, count(*) c
 		from lineitem group by l_returnflag, l_quantity having avg(l_discount) > 0.01) v`
 	for _, tc := range []struct {
@@ -215,23 +315,28 @@ func TestNestedSharedAvgFinalizerPlan(t *testing.T) {
 		shared, finalizers int
 		aggs               []string
 	}{
-		{"both levels", `select k, avg(q), count(q), max(a) from ` + inner + `
+		{"both levels", `select k, avg(q), count(q), max(a), sum(c) from ` + inner + `
 			group by k having avg(q) > 1`,
-			2, 2, []string{"count", "max", "starcount", "sum", "sum"}},
-		{"both levels, outer having stays", `select k, avg(q), avg(q) + 1, count(q), max(a) from ` + inner + `
+			2, 2, []string{"count", "max", "starcount", "sum", "sum", "sum"}},
+		{"both levels, outer having stays", `select k, avg(q), avg(q) + 1, count(q), max(a), sum(c) from ` + inner + `
 			group by k having max(a) > 0.02`,
-			2, 2, []string{"count", "max", "starcount", "sum", "sum"}},
+			2, 2, []string{"count", "max", "starcount", "sum", "sum", "sum"}},
 		// The outer AVG has one reader, which takes its call.
-		{"inner level only", `select k, avg(q) + 1, count(q), max(a) from ` + inner + ` group by k`,
-			1, 2, []string{"count", "max", "starcount", "sum", "sum"}},
-		{"inner level only, outer avg whole", `select k, avg(q), max(a) from ` + inner + ` group by k`,
-			1, 1, []string{"avg", "max", "starcount", "sum"}},
+		{"inner level only", `select k, avg(q) + 1, count(q), max(a), sum(c) from ` + inner + ` group by k`,
+			1, 2, []string{"count", "max", "starcount", "sum", "sum", "sum"}},
+		{"inner level only, outer avg whole", `select k, avg(q), max(a), sum(c) from ` + inner + ` group by k`,
+			1, 1, []string{"avg", "max", "starcount", "sum", "sum"}},
 		// The middle AVG has its HAVING and the top MAX as readers, and the
-		// top reads the inner AVG through the middle MAX.
-		{"three levels", `select avg(x), avg(x) + 1, count(x), max(y), max(m) from (
-			select k, max(q) x, avg(q) y, count(q), max(a) m from ` + inner + `
+		// top reads the inner AVG and count through the middle aggregate.
+		{"three levels", `select avg(x), avg(x) + 1, count(x), max(y), max(m), sum(n), sum(d) from (
+			select k, max(q) x, avg(q) y, count(q) n, max(a) m, sum(c) d from ` + inner + `
 			group by k having avg(q) > 1) w`,
-			3, 3, []string{"count", "count", "max", "max", "max", "max", "starcount", "sum", "sum", "sum"}},
+			3, 3, []string{"count", "count", "max", "max", "max", "max", "starcount",
+				"sum", "sum", "sum", "sum", "sum", "sum"}},
+		// Nothing reads the inner count, so the inner AVG stays whole.
+		{"outer level only", `select k, avg(q), count(q), max(a) from ` + inner + `
+			group by k having avg(q) > 1`,
+			1, 1, []string{"avg", "count", "max", "sum"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, tc.sql)
@@ -240,6 +345,7 @@ func TestNestedSharedAvgFinalizerPlan(t *testing.T) {
 			aggs, finalizers := planAggregatesAndFinalizers(query)
 			require.Equal(t, tc.aggs, aggs)
 			require.Equal(t, tc.finalizers, finalizers)
+			requireFinalizersOncePerGroup(t, query)
 
 			shared := 0
 			for nodeID := range cteReachablePlanNodes(query) {
@@ -261,6 +367,91 @@ func TestNestedSharedAvgFinalizerPlan(t *testing.T) {
 				}
 			}
 			require.Equal(t, tc.shared, shared)
+		})
+	}
+}
+
+// TestAvgFinalizerBelowJoin: a join above the aggregate can repeat its rows,
+// so a reader above the join does not take the call, even when it is the
+// only reader. A PROJECT between the aggregate and the join holds it.
+func TestAvgFinalizerBelowJoin(t *testing.T) {
+	for name, sql := range map[string]string{
+		"scalar aggregate, cross join": `select s.a, s.c, o_orderkey from orders cross join (
+			select avg(l_quantity) a, count(*) c from lineitem) s`,
+		"grouped aggregate, inner join": `select n_name, t.a, t.c from nation, (
+			select l_suppkey k, avg(l_quantity) a, count(*) c from lineitem group by l_suppkey) t
+			where n_nationkey = t.k`,
+		"join condition reads it": `select o_orderkey, s.c from orders join (
+			select avg(l_quantity) a, count(*) c from lineitem) s on o_totalprice > s.a`,
+		"filter above the join reads it": `select o_orderkey, s.c from orders cross join (
+			select avg(l_quantity) a, count(*) c from lineitem) s where o_totalprice > s.a`,
+		"outer join": `select o_orderkey, s.a, s.c from orders left join (
+			select l_orderkey k, avg(l_quantity) a, count(*) c from lineitem group by l_orderkey) s
+			on o_orderkey = s.k`,
+		"expression of the avg": `select s.a, s.c, o_orderkey from orders cross join (
+			select avg(l_quantity) + 1 a, count(*) c from lineitem) s`,
+		"scalar subquery": `select o_orderkey, (select avg(l_quantity) from lineitem having count(*) > 0)
+			from orders`,
+		"limit on the derived table": `select s.a, s.c, o_orderkey from orders cross join (
+			select avg(l_quantity) a, count(*) c from lineitem group by l_returnflag limit 2) s`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+			require.NoError(t, err)
+			query := p.GetQuery()
+			aggs, finalizers := planAggregatesAndFinalizers(query)
+			require.Equal(t, []string{"starcount", "sum"}, aggs)
+			require.Equal(t, 1, finalizers)
+			requireFinalizersOncePerGroup(t, query)
+			joins := 0
+			for nodeID := range cteReachablePlanNodes(query) {
+				if query.Nodes[nodeID].NodeType == planpb.Node_JOIN {
+					joins++
+				}
+			}
+			require.Equal(t, 1, joins, "the plan keeps its join")
+		})
+	}
+}
+
+// TestInlineAvgFinalizerAddsNoOperator: where one expression reads the AVG
+// and runs once for each of the aggregate's rows, it takes the call, and the
+// plan has the operators of the same query over MAX, which is never split.
+func TestInlineAvgFinalizerAddsNoOperator(t *testing.T) {
+	shape := func(sql string) (string, int) {
+		p, err := runOneStmt(NewMockOptimizer(false, newPlanTestProcess(t)), t, sql)
+		require.NoError(t, err)
+		query := p.GetQuery()
+		var walk func(int32) string
+		walk = func(id int32) string {
+			node := query.Nodes[id]
+			out := node.NodeType.String() + "("
+			for _, child := range node.Children {
+				out += walk(child)
+			}
+			return out + ")"
+		}
+		_, finalizers := planAggregatesAndFinalizers(query)
+		requireFinalizersOncePerGroup(t, query)
+		return walk(query.Steps[len(query.Steps)-1]), finalizers
+	}
+	for name, sql := range map[string]string{
+		"select list":      `select l_returnflag, %s(l_quantity), count(*) from lineitem group by l_returnflag`,
+		"expression":       `select l_returnflag, %s(l_quantity) + 1, count(*) from lineitem group by l_returnflag`,
+		"having":           `select l_returnflag, count(*) from lineitem group by l_returnflag having %s(l_quantity) > 1`,
+		"order by":         `select l_returnflag, count(*) from lineitem group by l_returnflag order by %s(l_quantity)`,
+		"above a sort":     `select l_returnflag, %s(l_quantity), count(*) from lineitem group by l_returnflag order by count(*) limit 3`,
+		"above a filter":   `select l_returnflag, %s(l_quantity), count(*) from lineitem group by l_returnflag having sum(l_tax) > 1`,
+		"above a window":   `select l_returnflag, %s(l_quantity), count(*), rank() over (order by l_returnflag) from lineitem group by l_returnflag`,
+		"window argument":  `select l_returnflag, count(*), max(%s(l_quantity)) over () from lineitem group by l_returnflag`,
+		"outer aggregate":  `select max(a), sum(c) from (select %s(l_quantity) a, count(*) c from lineitem group by l_returnflag) s`,
+		"scalar aggregate": `select %s(l_quantity), count(*) from lineitem`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			split, finalizers := shape(fmt.Sprintf(sql, "avg"))
+			require.Equal(t, 1, finalizers)
+			whole, _ := shape(fmt.Sprintf(sql, "max"))
+			require.Equal(t, whole, split)
 		})
 	}
 }

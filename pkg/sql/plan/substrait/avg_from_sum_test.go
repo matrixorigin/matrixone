@@ -214,7 +214,7 @@ type splitAvgCase struct {
 // splitAvgCases are queries whose AVG over a DECIMAL column the planner
 // finishes from SUM and COUNT(*), each with the same query without
 // COUNT(*), which it leaves unsplit. The split query's COUNT(*) is its last
-// output column, except in the join.
+// output column.
 func splitAvgCases(t *testing.T) []splitAvgCase {
 	sqlBytes, err := os.ReadFile(filepath.Join("..", "tpch", "q1.sql"))
 	require.NoError(t, err)
@@ -230,10 +230,13 @@ func splitAvgCases(t *testing.T) []splitAvgCase {
 		"twice":        "select avg(l_quantity) as a, avg(l_quantity) + 1 as b%s from lineitem",
 		"nested":       "select l_returnflag, avg(l_quantity) + 1 as a%s from lineitem group by l_returnflag",
 		"scalar":       "select avg(l_quantity) as a%s from lineitem",
-		"join":         "select n_name, t.a from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k",
 	}
-	cases := make([]splitAvgCase, 0, len(shapes)+1)
-	cases = append(cases, splitAvgCase{"q1", q1, unsplitQ1})
+	// The join reads the count, which a derived table would otherwise lose.
+	// Its call is in a PROJECT below the join.
+	const join = "select n_name, t.a%s from nation, (select l_suppkey as k, avg(l_quantity) as a%s from lineitem group by l_suppkey) t where n_nationkey = t.k"
+	cases := make([]splitAvgCase, 0, len(shapes)+2)
+	cases = append(cases, splitAvgCase{"q1", q1, unsplitQ1},
+		splitAvgCase{"join", fmt.Sprintf(join, ", t.c", ", count(*) as c"), fmt.Sprintf(join, "", "")})
 	for name, sql := range shapes {
 		cases = append(cases, splitAvgCase{name, fmt.Sprintf(sql, ", count(*) as c"), fmt.Sprintf(sql, "")})
 	}
@@ -283,10 +286,7 @@ func TestExportLowersSplitAvgToTheExactDivision(t *testing.T) {
 				require.True(t, typed, "the division is typed %v, not as an AVG", divide.OutputType)
 			}
 			wantTypes, gotTypes := unsplitCandidate.OutputTypes(), splitCandidate.OutputTypes()
-			if c.name != "join" {
-				gotTypes = gotTypes[:len(gotTypes)-1]
-			}
-			require.Equal(t, wantTypes, gotTypes)
+			require.Equal(t, wantTypes, gotTypes[:len(gotTypes)-1])
 		})
 	}
 }
@@ -301,7 +301,8 @@ func TestExportNestedSharedAvg(t *testing.T) {
 		select l_returnflag k, l_quantity q, avg(l_discount) a%s
 		from lineitem group by l_returnflag, l_quantity having avg(l_discount) > 0.01) v
 		group by k having avg(q) > 1`
-	split := exactSQLQuery(t, mock, fmt.Sprintf(sql, ", count(q) as c", ", count(*) as c"))
+	// The outer query reads both counts.
+	split := exactSQLQuery(t, mock, fmt.Sprintf(sql, ", sum(c) as d, count(q) as n", ", count(*) as c"))
 	require.Len(t, splitAvgCalls(split), 2)
 	splitCandidate, splitPlan := exportExact(t, split)
 	require.Empty(t, avgMeasures(aggregateMeasures(splitPlan, rootInput(splitPlan))))
@@ -312,7 +313,7 @@ func TestExportNestedSharedAvg(t *testing.T) {
 	wholeCandidate, wholePlan := exportExact(t, whole)
 	require.Len(t, avgMeasures(aggregateMeasures(wholePlan, rootInput(wholePlan))), 2)
 	gotTypes := splitCandidate.OutputTypes()
-	require.Equal(t, wholeCandidate.OutputTypes(), gotTypes[:len(gotTypes)-1])
+	require.Equal(t, wholeCandidate.OutputTypes(), gotTypes[:len(gotTypes)-2])
 }
 
 // TestEveryAvgSplitExportsAsDivision: for every column type DECIMAL(p,s) can
