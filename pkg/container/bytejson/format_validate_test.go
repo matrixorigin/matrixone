@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package bytejsonvalidate
+package bytejson
 
 import (
 	"bytes"
@@ -24,14 +24,14 @@ import (
 )
 
 func TestContainerNumericEncoding(t *testing.T) {
-	nested := testScalarArray([]byte{typeInt64, typeUint64, typeFloat64}, [][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8)})
-	data := testScalarArray([]byte{typeLiteral, typeInt64, typeArray, typeString}, [][]byte{{1}, make([]byte, 8), nested, {1, 'x'}})
+	nested := testScalarArray([]byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64}, [][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8)})
+	data := testScalarArray([]byte{TpCodeLiteral, TpCodeInt64, TpCodeArray, TpCodeString}, [][]byte{{1}, make([]byte, 8), nested, {1, 'x'}})
 	for i := range data {
-		for _, value := range []byte{0, 1, 2, typeInt64, typeUint64, typeFloat64, 0xfd, 0xff} {
+		for _, value := range []byte{0, 1, 2, TpCodeInt64, TpCodeUint64, TpCodeFloat64, 0xfd, 0xff} {
 			d := append([]byte(nil), data...)
 			d[i] = value
-			want := Container(typeArray, d, benchmarkScalar)
-			if got := ContainerWithNumericEncoding(typeArray, d, benchmarkScalar); got != want {
+			want := ValidContainer(TpCodeArray, d, benchmarkScalar)
+			if got := validContainerWithNumericEncoding(TpCodeArray, d, benchmarkScalar); got != want {
 				t.Fatalf("byte%d=%x got%v want%v", i, value, got, want)
 			}
 		}
@@ -39,52 +39,52 @@ func TestContainerNumericEncoding(t *testing.T) {
 	for _, floating := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, -math.SmallestNonzeroFloat64, math.MaxFloat64, -math.MaxFloat64, math.Inf(1), math.Inf(-1), math.NaN()} {
 		payload := make([]byte, 8)
 		binary.LittleEndian.PutUint64(payload, math.Float64bits(floating))
-		d := testScalarArray([]byte{typeFloat64}, [][]byte{payload})
+		d := testScalarArray([]byte{TpCodeFloat64}, [][]byte{payload})
 		want := !math.IsInf(floating, 0) && !math.IsNaN(floating)
-		if got := ContainerWithNumericEncoding(typeArray, d, benchmarkScalar); got != want {
+		if got := validContainerWithNumericEncoding(TpCodeArray, d, benchmarkScalar); got != want {
 			t.Fatalf("float%v got%v want%v", floating, got, want)
 		}
 	}
 	// The original generic API still calls and honors the integer predicate.
-	integer := testScalarArray([]byte{typeInt64}, [][]byte{make([]byte, 8)})
+	integer := testScalarArray([]byte{TpCodeInt64}, [][]byte{make([]byte, 8)})
 	visits := 0
-	if Container(typeArray, integer, func(byte, []byte) bool { visits++; return false }) || visits != 1 {
+	if ValidContainer(TpCodeArray, integer, func(byte, []byte) bool { visits++; return false }) || visits != 1 {
 		t.Fatal("generic integer callback changed")
 	}
-	if !ContainerWithNumericEncoding(typeArray, integer, func(byte, []byte) bool { t.Fatal("integer callback"); return false }) {
+	if !validContainerWithNumericEncoding(TpCodeArray, integer, func(byte, []byte) bool { t.Fatal("integer callback"); return false }) {
 		t.Fatal("valid integer rejected")
 	}
 	// A nonnumeric callback can corrupt a later descriptor. No prefetch or copy.
-	d := testScalarArray([]byte{typeString, typeInt64}, [][]byte{{1, 'x'}, make([]byte, 8)})
+	d := testScalarArray([]byte{TpCodeString, TpCodeInt64}, [][]byte{{1, 'x'}, make([]byte, 8)})
 	visits = 0
-	if ContainerWithNumericEncoding(typeArray, d, func(tp byte, p []byte) bool { visits++; d[13] = 0xfd; return benchmarkScalar(tp, p) }) || visits != 1 {
+	if validContainerWithNumericEncoding(TpCodeArray, d, func(tp byte, p []byte) bool { visits++; d[13] = 0xfd; return benchmarkScalar(tp, p) }) || visits != 1 {
 		t.Fatal("later descriptor corruption bypassed")
 	}
 	// The specialized path retains the serialized-byte and nesting bounds.
-	if ContainerWithNumericEncoding(typeArray, testWrapArray(integer, 512, true), benchmarkScalar) {
+	if validContainerWithNumericEncoding(TpCodeArray, testWrapArray(integer, 512, true), benchmarkScalar) {
 		t.Fatal("alias expansion accepted")
 	}
 	deep := integer
-	for i := 0; i < maxContainerDepth; i++ {
+	for i := 0; i < JSONDocumentMaxNestingDepth; i++ {
 		deep = testWrapArray(deep, 1, false)
 	}
-	if ContainerWithNumericEncoding(typeArray, deep, benchmarkScalar) {
+	if validContainerWithNumericEncoding(TpCodeArray, deep, benchmarkScalar) {
 		t.Fatal("depth bound bypassed")
 	}
 	t.Run("numeric prefix stops at callback", func(t *testing.T) {
 		for _, repair := range []bool{false, true} {
-			d := testScalarArray([]byte{typeInt64, typeUint64, typeString, typeInt64}, [][]byte{make([]byte, 8), make([]byte, 8), {1, 'x'}, make([]byte, 8)})
+			d := testScalarArray([]byte{TpCodeInt64, TpCodeUint64, TpCodeString, TpCodeInt64}, [][]byte{make([]byte, 8), make([]byte, 8), {1, 'x'}, make([]byte, 8)})
 			if repair {
 				d[headerSize+3*valEntrySize] = 0xfd
 			}
 			visits := 0
-			got := ContainerWithNumericEncoding(typeArray, d, func(tp byte, scalar []byte) bool {
+			got := validContainerWithNumericEncoding(TpCodeArray, d, func(tp byte, scalar []byte) bool {
 				visits++
-				if tp != typeString {
+				if tp != TpCodeString {
 					t.Fatalf("unexpected callback type %x", tp)
 				}
 				if repair {
-					d[headerSize+3*valEntrySize] = typeInt64
+					d[headerSize+3*valEntrySize] = TpCodeInt64
 				} else {
 					d[headerSize+3*valEntrySize] = 0xfd
 				}
@@ -102,13 +102,13 @@ func TestContainerNumericEncoding(t *testing.T) {
 		binary.LittleEndian.PutUint32(d, count)
 		binary.LittleEndian.PutUint32(d[docSizeOff:], uint32(len(d)))
 		for i := 0; i < count-1; i++ {
-			d[headerSize+i*valEntrySize] = typeInt64
+			d[headerSize+i*valEntrySize] = TpCodeInt64
 			binary.LittleEndian.PutUint32(d[headerSize+i*valEntrySize+valTypeSize:], uint32(payload))
 		}
-		d[headerSize+(count-1)*valEntrySize] = typeString
+		d[headerSize+(count-1)*valEntrySize] = TpCodeString
 		binary.LittleEndian.PutUint32(d[headerSize+(count-1)*valEntrySize+valTypeSize:], uint32(payload+8))
 		d[payload+8], d[payload+9] = 1, 'x'
-		if ContainerWithNumericEncoding(typeArray, d, func(byte, []byte) bool {
+		if validContainerWithNumericEncoding(TpCodeArray, d, func(byte, []byte) bool {
 			t.Fatal("byte budget must reject before the nonnumeric callback")
 			return true
 		}) {
@@ -123,13 +123,13 @@ func TestChildValueVariableLengthFraming(t *testing.T) {
 		prefix := make([]byte, binary.MaxVarintLen64)
 		n := binary.PutUvarint(prefix, uint64(size))
 		encoded := append(prefix[:n:n], make([]byte, size)...)
-		for _, tp := range []byte{typeString, typeDecimal, typeDate, typeTime, typeDatetime, typeBlob, typeOpaque, typeBit} {
+		for _, tp := range []byte{TpCodeString, TpCodeDecimal, TpCodeDate, TpCodeTime, TpCodeDatetime, TpCodeBlob, TpCodeOpaque, TpCodeBit} {
 			withTail := append(append([]byte(nil), encoded...), 0xff)
-			value, valid := childValue(tp, withTail)
+			value, valid := validationChild(tp, withTail)
 			if !valid || !bytes.Equal(value, encoded) {
 				t.Fatalf("type=%x size=%d valid=%v length=%d", tp, size, valid, len(value))
 			}
-			if _, valid := childValue(tp, encoded[:len(encoded)-1]); valid {
+			if _, valid := validationChild(tp, encoded[:len(encoded)-1]); valid {
 				t.Fatalf("truncated type=%x size=%d accepted", tp, size)
 			}
 			// Preserve the encoded number with an extra zero group. The
@@ -138,7 +138,7 @@ func TestChildValueVariableLengthFraming(t *testing.T) {
 			overlong[n-1] |= 0x80
 			overlong = append(overlong, 0)
 			overlong = append(overlong, encoded[n:]...)
-			if _, valid := childValue(tp, overlong); valid {
+			if _, valid := validationChild(tp, overlong); valid {
 				t.Fatalf("nonshortest type=%x size=%d accepted", tp, size)
 			}
 		}
@@ -169,7 +169,7 @@ func TestUvarintPayloadFraming(t *testing.T) {
 		{"huge missing payload", append(bytes.Repeat([]byte{0xff}, 9), 1), nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			payload, ok := UvarintPayload(tc.data)
+			payload, ok := ValidUvarintPayload(tc.data)
 			if ok != tc.valid || !bytes.Equal(payload, tc.payload) || !ok && payload != nil {
 				t.Fatalf("got payload=%x valid=%v; want payload=%x valid=%v", payload, ok, tc.payload, tc.valid)
 			}
@@ -180,7 +180,7 @@ func TestUvarintPayloadFraming(t *testing.T) {
 	}
 	for width := 2; width <= binary.MaxVarintLen64; width++ {
 		overlong := append(bytes.Repeat([]byte{0x80}, width-1), 0)
-		if _, ok := UvarintPayload(overlong); ok {
+		if _, ok := ValidUvarintPayload(overlong); ok {
 			t.Fatalf("accepted overlong zero with prefix width%d", width)
 		}
 	}
@@ -200,7 +200,7 @@ func TestDecimalJSONPayloadFraming(t *testing.T) {
 		{[]byte{0x81, 0, '1'}, false},
 		{[]byte{2, '1'}, false},
 	} {
-		if got := DecimalJSONPayload(tc.data); got != tc.valid {
+		if got := ValidDecimalPayload(tc.data); got != tc.valid {
 			t.Fatalf("data=%x valid=%v; want%v", tc.data, got, tc.valid)
 		}
 	}
@@ -210,15 +210,15 @@ func testLiteralArray() []byte {
 	data := make([]byte, 18)
 	binary.LittleEndian.PutUint32(data, 2)
 	binary.LittleEndian.PutUint32(data[4:], uint32(len(data)))
-	data[8], data[13] = typeLiteral, typeLiteral
+	data[8], data[13] = TpCodeLiteral, TpCodeLiteral
 	return data
 }
 
-// Each payload is separately encoded; offsets are relative to this container.
+// Each payload is separately encoded; offsets are relative to this validContainerAt.
 func testScalarArray(types []byte, payloads [][]byte) []byte {
 	size := headerSize + len(types)*valEntrySize
 	for i, tp := range types {
-		if tp != typeLiteral {
+		if tp != TpCodeLiteral {
 			size += len(payloads[i])
 		}
 	}
@@ -229,7 +229,7 @@ func testScalarArray(types []byte, payloads [][]byte) []byte {
 	for i, tp := range types {
 		entry := headerSize + i*valEntrySize
 		data[entry] = tp
-		if tp == typeLiteral {
+		if tp == TpCodeLiteral {
 			data[entry+1] = payloads[i][0]
 		} else {
 			binary.LittleEndian.PutUint32(data[entry+1:], uint32(offset))
@@ -243,9 +243,9 @@ func testScalarArray(types []byte, payloads [][]byte) []byte {
 func TestContainerScalarCallbacks(t *testing.T) {
 	for _, stored := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stored=%v", stored), func(t *testing.T) {
-			child := testScalarArray([]byte{typeUint64, typeFloat64}, [][]byte{{2, 0, 0, 0, 0, 0, 0, 0}, {3, 0, 0, 0, 0, 0, 0, 0}})
-			data := testScalarArray([]byte{typeLiteral, typeInt64, typeArray, typeString}, [][]byte{{4}, {1, 0, 0, 0, 0, 0, 0, 0}, child, {1, 'x'}})
-			wantTypes := []byte{typeLiteral, typeInt64, typeUint64, typeFloat64, typeString}
+			child := testScalarArray([]byte{TpCodeUint64, TpCodeFloat64}, [][]byte{{2, 0, 0, 0, 0, 0, 0, 0}, {3, 0, 0, 0, 0, 0, 0, 0}})
+			data := testScalarArray([]byte{TpCodeLiteral, TpCodeInt64, TpCodeArray, TpCodeString}, [][]byte{{4}, {1, 0, 0, 0, 0, 0, 0, 0}, child, {1, 'x'}})
+			wantTypes := []byte{TpCodeLiteral, TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeString}
 			wantData := [][]byte{{4}, {1, 0, 0, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 0, 0}, {3, 0, 0, 0, 0, 0, 0, 0}, {1, 'x'}}
 			// Rejection at each callback must stop before the next callback.
 			for reject := -1; reject < len(wantTypes); reject++ {
@@ -259,9 +259,9 @@ func TestContainerScalarCallbacks(t *testing.T) {
 				}
 				valid := false
 				if stored {
-					valid, _ = StoredContainer(typeArray, data, predicate, 13)
+					valid, _ = validStoredContainer(TpCodeArray, data, predicate, 13)
 				} else {
-					valid = Container(typeArray, data, predicate)
+					valid = ValidContainer(TpCodeArray, data, predicate)
 				}
 				wantVisits := len(wantTypes)
 				if reject >= 0 {
@@ -290,7 +290,7 @@ func TestContainerMutableValueTable(t *testing.T) {
 						want = 2
 					}
 					wantCap := cap(data) - headerSize - visits*valEntrySize - valTypeSize
-					if tp != typeLiteral || len(scalar) != 1 || cap(scalar) != wantCap || scalar[0] != want {
+					if tp != TpCodeLiteral || len(scalar) != 1 || cap(scalar) != wantCap || scalar[0] != want {
 						t.Fatalf("callback %d: type=%x len=%d cap=%d data=%x", visits, tp, len(scalar), cap(scalar), scalar)
 					}
 					if visits == 0 {
@@ -311,9 +311,9 @@ func TestContainerMutableValueTable(t *testing.T) {
 				}
 				valid, depthExceeded := false, false
 				if stored {
-					valid, depthExceeded = StoredContainer(typeArray, data, predicate, 3)
+					valid, depthExceeded = validStoredContainer(TpCodeArray, data, predicate, 3)
 				} else {
-					valid = Container(typeArray, data, predicate)
+					valid = ValidContainer(TpCodeArray, data, predicate)
 				}
 				wantValid, wantVisits := change != "next-type", 2
 				if !wantValid {
@@ -324,7 +324,7 @@ func TestContainerMutableValueTable(t *testing.T) {
 				}
 			})
 		}
-		for _, tp := range []byte{typeInt64, typeUint64, typeFloat64} {
+		for _, tp := range []byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64} {
 			for _, rejectLast := range []bool{false, true} {
 				t.Run(fmt.Sprintf("stored=%v/numeric-borrow/type=%x/reject=%v", stored, tp, rejectLast), func(t *testing.T) {
 					data := testScalarArray([]byte{tp, tp}, [][]byte{{1, 0, 0, 0, 0, 0, 0, 0}, {2, 0, 0, 0, 0, 0, 0, 0}})
@@ -351,9 +351,9 @@ func TestContainerMutableValueTable(t *testing.T) {
 					}
 					valid, depthExceeded := false, false
 					if stored {
-						valid, depthExceeded = StoredContainer(typeArray, data, predicate, 5)
+						valid, depthExceeded = validStoredContainer(TpCodeArray, data, predicate, 5)
 					} else {
-						valid = Container(typeArray, data, predicate)
+						valid = ValidContainer(TpCodeArray, data, predicate)
 					}
 					if valid == rejectLast || depthExceeded || visits != 2 {
 						t.Fatalf("numeric borrowed callback: valid=%v depth=%v visits=%d", valid, depthExceeded, visits)
@@ -368,7 +368,7 @@ func TestContainerNumericMutableDescriptors(t *testing.T) {
 	for _, stored := range []bool{false, true} {
 		for _, change := range []string{"type", "unknown", "truncated", "overlap", "nonfinite", "header"} {
 			t.Run(fmt.Sprintf("stored=%v/%s", stored, change), func(t *testing.T) {
-				data := testScalarArray([]byte{typeInt64, typeInt64}, [][]byte{make([]byte, numberSize), make([]byte, numberSize)})
+				data := testScalarArray([]byte{TpCodeInt64, TpCodeInt64}, [][]byte{make([]byte, numberSize), make([]byte, numberSize)})
 				second := headerSize + valEntrySize
 				payload := headerSize + 2*valEntrySize
 				visits := 0
@@ -377,7 +377,7 @@ func TestContainerNumericMutableDescriptors(t *testing.T) {
 					if visits == 1 {
 						switch change {
 						case "type":
-							data[second] = typeUint64
+							data[second] = TpCodeUint64
 						case "unknown":
 							data[second] = 0xfd
 						case "truncated":
@@ -385,7 +385,7 @@ func TestContainerNumericMutableDescriptors(t *testing.T) {
 						case "overlap":
 							binary.LittleEndian.PutUint32(data[second+1:], uint32(payload))
 						case "nonfinite":
-							data[second] = typeFloat64
+							data[second] = TpCodeFloat64
 							binary.LittleEndian.PutUint64(data[payload+numberSize:], math.Float64bits(math.Inf(1)))
 						case "header":
 							binary.LittleEndian.PutUint32(data, 0)
@@ -393,16 +393,16 @@ func TestContainerNumericMutableDescriptors(t *testing.T) {
 						}
 					} else if visits != 2 {
 						t.Fatal("extra callback")
-					} else if change == "type" && tp != typeUint64 || change == "nonfinite" && tp != typeFloat64 {
+					} else if change == "type" && tp != TpCodeUint64 || change == "nonfinite" && tp != TpCodeFloat64 {
 						t.Fatalf("stale descriptor: type=%x", tp)
 					}
 					return benchmarkScalar(tp, scalar)
 				}
 				valid, depthExceeded := false, false
 				if stored {
-					valid, depthExceeded = StoredContainer(typeArray, data, predicate, 5)
+					valid, depthExceeded = validStoredContainer(TpCodeArray, data, predicate, 5)
 				} else {
-					valid = Container(typeArray, data, predicate)
+					valid = ValidContainer(TpCodeArray, data, predicate)
 				}
 				wantValid := change == "type" || change == "header" || change == "overlap" && !stored
 				wantVisits := 2
@@ -421,16 +421,16 @@ func TestContainerNumericReentrantMutation(t *testing.T) {
 	for _, stored := range []bool{false, true} {
 		for _, reject := range []bool{false, true} {
 			t.Run(fmt.Sprintf("stored=%v/reject=%v", stored, reject), func(t *testing.T) {
-				data := testScalarArray([]byte{typeInt64, typeInt64}, [][]byte{make([]byte, numberSize), make([]byte, numberSize)})
+				data := testScalarArray([]byte{TpCodeInt64, TpCodeInt64}, [][]byte{make([]byte, numberSize), make([]byte, numberSize)})
 				validate := func(predicate func(byte, []byte) bool) bool {
 					if stored {
-						valid, depth := StoredContainer(typeArray, data, predicate, 5)
+						valid, depth := validStoredContainer(TpCodeArray, data, predicate, 5)
 						if depth {
 							t.Fatal("unexpected depth result")
 						}
 						return valid
 					}
-					return Container(typeArray, data, predicate)
+					return ValidContainer(TpCodeArray, data, predicate)
 				}
 				outer, inner := 0, 0
 				valid := validate(func(tp byte, scalar []byte) bool {
@@ -439,11 +439,11 @@ func TestContainerNumericReentrantMutation(t *testing.T) {
 						nested := validate(func(tp byte, scalar []byte) bool {
 							inner++
 							if inner == 1 {
-								data[headerSize+valEntrySize] = typeUint64
+								data[headerSize+valEntrySize] = TpCodeUint64
 								if reject {
 									data[headerSize+valEntrySize] = 0xfd
 								}
-							} else if tp != typeUint64 {
+							} else if tp != TpCodeUint64 {
 								t.Fatalf("stale inner descriptor: %x", tp)
 							}
 							return benchmarkScalar(tp, scalar)
@@ -451,7 +451,7 @@ func TestContainerNumericReentrantMutation(t *testing.T) {
 						if nested == reject {
 							t.Fatalf("nested valid=%v reject=%v", nested, reject)
 						}
-					} else if tp != typeUint64 {
+					} else if tp != TpCodeUint64 {
 						t.Fatalf("stale outer descriptor: %x", tp)
 					}
 					return benchmarkScalar(tp, scalar)
@@ -469,13 +469,13 @@ func TestContainerNumericReentrantMutation(t *testing.T) {
 }
 
 func TestContainerScalarBounds(t *testing.T) {
-	for _, tp := range []byte{typeInt64, typeUint64, typeFloat64, typeString, typeDecimal, typeDate, typeTime, typeDatetime, typeBlob, typeOpaque, typeBit, typeArray, typeObject, 0xfd} {
+	for _, tp := range []byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeString, TpCodeDecimal, TpCodeDate, TpCodeTime, TpCodeDatetime, TpCodeBlob, TpCodeOpaque, TpCodeBit, TpCodeArray, TpCodeObject, 0xfd} {
 		t.Run(fmt.Sprintf("type=%x", tp), func(t *testing.T) {
 			payload := []byte{1, 'x'}
 			validType := tp != 0xfd
-			if tp == typeInt64 || tp == typeUint64 || tp == typeFloat64 {
+			if tp == TpCodeInt64 || tp == TpCodeUint64 || tp == TpCodeFloat64 {
 				payload = make([]byte, numberSize)
-			} else if tp == typeArray || tp == typeObject {
+			} else if tp == TpCodeArray || tp == TpCodeObject {
 				payload = make([]byte, headerSize)
 				binary.LittleEndian.PutUint32(payload[docSizeOff:], headerSize)
 			}
@@ -483,7 +483,7 @@ func TestContainerScalarBounds(t *testing.T) {
 				for _, bad := range []string{"valid", "table", "end", "wide", "truncated"} {
 					t.Run(fmt.Sprintf("position=%d/%s", position, bad), func(t *testing.T) {
 						// Replace the chosen scalar while retaining valid neighbors.
-						types := []byte{typeInt64, typeInt64, typeInt64}
+						types := []byte{TpCodeInt64, TpCodeInt64, TpCodeInt64}
 						payloads := [][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8)}
 						types[position], payloads[position] = tp, payload
 						data := testScalarArray(types, payloads)
@@ -496,7 +496,7 @@ func TestContainerScalarBounds(t *testing.T) {
 						case "wide":
 							binary.LittleEndian.PutUint32(data[entry+1:], math.MaxUint32)
 						case "truncated":
-							// Leave less than the required scalar/container framing.
+							// Leave less than the required scalar/validContainerAt framing.
 							offset := len(data) - len(payload) + 1
 							copy(data[offset:], payload[:len(payload)-1])
 							binary.LittleEndian.PutUint32(data[entry+1:], uint32(offset))
@@ -506,15 +506,15 @@ func TestContainerScalarBounds(t *testing.T) {
 							accept := func(byte, []byte) bool { visits++; return true }
 							valid := false
 							if stored {
-								valid, _ = StoredContainer(typeArray, data, accept, 10)
+								valid, _ = validStoredContainer(TpCodeArray, data, accept, 10)
 							} else {
-								valid = Container(typeArray, data, accept)
+								valid = ValidContainer(TpCodeArray, data, accept)
 							}
 							wantValid := bad == "valid" && validType
 							wantVisits := position
 							if wantValid {
 								wantVisits = 3
-								if tp == typeArray || tp == typeObject {
+								if tp == TpCodeArray || tp == TpCodeObject {
 									wantVisits--
 								}
 							}
@@ -530,7 +530,7 @@ func TestContainerScalarBounds(t *testing.T) {
 }
 
 func TestContainerNumericPredicatesAndBudgets(t *testing.T) {
-	for _, tp := range []byte{typeInt64, typeUint64, typeFloat64} {
+	for _, tp := range []byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64} {
 		data := testScalarArray([]byte{tp, tp}, [][]byte{make([]byte, 8), make([]byte, 8)})
 		for _, stored := range []bool{false, true} {
 			for _, short := range []bool{false, true} {
@@ -543,7 +543,7 @@ func TestContainerNumericPredicatesAndBudgets(t *testing.T) {
 					storedWork = &work
 				}
 				visits := 0
-				valid := container(typeArray, data, func(byte, []byte) bool { visits++; return true }, 1, &remaining, storedWork, nil, false, false)
+				valid := validContainerAt(TpCodeArray, data, func(byte, []byte) bool { visits++; return true }, 1, &remaining, storedWork, nil, false, false)
 				wantVisits := 2
 				wantRemaining := uint64(0)
 				if short {
@@ -556,7 +556,7 @@ func TestContainerNumericPredicatesAndBudgets(t *testing.T) {
 			}
 		}
 		visits := 0
-		valid, _ := StoredContainer(typeArray, data, func(byte, []byte) bool { visits++; return true }, 4)
+		valid, _ := validStoredContainer(TpCodeArray, data, func(byte, []byte) bool { visits++; return true }, 4)
 		if valid || visits != 1 {
 			t.Fatalf("type=%x node budget valid=%v visits=%d", tp, valid, visits)
 		}
@@ -564,14 +564,14 @@ func TestContainerNumericPredicatesAndBudgets(t *testing.T) {
 	for _, value := range []float64{1, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		payload := make([]byte, 8)
 		binary.LittleEndian.PutUint64(payload, math.Float64bits(value))
-		data := testScalarArray([]byte{typeFloat64}, [][]byte{payload})
+		data := testScalarArray([]byte{TpCodeFloat64}, [][]byte{payload})
 		finite := !math.IsNaN(value) && !math.IsInf(value, 0)
 		predicate := func(tp byte, data []byte) bool {
 			got := math.Float64frombits(binary.LittleEndian.Uint64(data))
-			return tp == typeFloat64 && len(data) == 8 && !math.IsNaN(got) && !math.IsInf(got, 0)
+			return tp == TpCodeFloat64 && len(data) == 8 && !math.IsNaN(got) && !math.IsInf(got, 0)
 		}
-		valid, _ := StoredContainer(typeArray, data, predicate, 3)
-		if Container(typeArray, data, predicate) != finite || valid != finite {
+		valid, _ := validStoredContainer(TpCodeArray, data, predicate, 3)
+		if ValidContainer(TpCodeArray, data, predicate) != finite || valid != finite {
 			t.Fatalf("finite predicate bypassed: %v", value)
 		}
 	}
@@ -588,7 +588,7 @@ func TestObjectKeyBudgetRejectsAliasAmplification(t *testing.T) {
 		binary.LittleEndian.PutUint32(data[entry:], uint32(payloadStart))
 		binary.LittleEndian.PutUint16(data[entry+keyOriginOff:], keyLength)
 		value := headerSize + count*keyEntrySize + i*valEntrySize
-		data[value], data[value+valTypeSize] = typeLiteral, 1
+		data[value], data[value+valTypeSize] = TpCodeLiteral, 1
 	}
 	for i := payloadStart; i < len(data); i++ {
 		data[i] = 'a'
@@ -598,9 +598,9 @@ func TestObjectKeyBudgetRejectsAliasAmplification(t *testing.T) {
 		predicate := func(byte, []byte) bool { visits++; return true }
 		valid := false
 		if stored {
-			valid, _ = StoredContainer(typeObject, data, predicate, uint64(len(data))*4)
+			valid, _ = validStoredContainer(TpCodeObject, data, predicate, uint64(len(data))*4)
 		} else {
-			valid = Container(typeObject, data, predicate)
+			valid = ValidContainer(TpCodeObject, data, predicate)
 		}
 		if valid || visits != 0 {
 			t.Fatalf("stored=%v valid=%v scalar callbacks=%d", stored, valid, visits)
@@ -626,7 +626,7 @@ func testObjectWithTwoKeys(first, gap, second []byte) []byte {
 		copy(data[offset:], key)
 		offset += len(key)
 		value := headerSize + count*keyEntrySize + i*valEntrySize
-		data[value], data[value+valTypeSize] = typeLiteral, 1
+		data[value], data[value+valTypeSize] = TpCodeLiteral, 1
 	}
 	return data
 }
@@ -650,11 +650,11 @@ func TestCanonicalObjectUTF8KeyBoundaries(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			data := testObjectWithTwoKeys(tc.first, tc.gap, tc.second)
 			for _, validate := range []func(byte, []byte, func(byte, []byte) bool, uint64) (bool, bool){
-				StoredContainerWithNumericEncoding, StoredContainerWithCanonicalStrings,
+				validStoredContainerWithNumericEncoding, validStoredContainerWithCanonicalStrings,
 			} {
 				visits := 0
 				predicate := func(tp byte, value []byte) bool { visits++; return benchmarkScalar(tp, value) }
-				valid, depth := validate(typeObject, data, predicate, uint64(len(data))*4)
+				valid, depth := validate(TpCodeObject, data, predicate, uint64(len(data))*4)
 				if valid != tc.valid || depth || !valid && visits != 0 {
 					t.Fatalf("got valid=%v depth=%v callbacks=%d want valid=%v", valid, depth, visits, tc.valid)
 				}
@@ -670,7 +670,7 @@ func TestCanonicalObjectUTF8KeyBoundaries(t *testing.T) {
 			for _, gap := range [][]byte{nil, {0xff}} {
 				data := testObjectWithTwoKeys(first, gap, second)
 				want := utf8.Valid(first) && utf8.Valid(second) && bytes.Compare(first, second) < 0
-				got, depth := StoredContainerWithCanonicalStrings(typeObject, data, benchmarkScalar, uint64(len(data))*4)
+				got, depth := validStoredContainerWithCanonicalStrings(TpCodeObject, data, benchmarkScalar, uint64(len(data))*4)
 				if got != want || depth {
 					t.Fatalf("first=%x gap=%x second=%x got=%v/%v want=%v", first, gap, second, got, depth, want)
 				}
@@ -680,7 +680,7 @@ func TestCanonicalObjectUTF8KeyBoundaries(t *testing.T) {
 }
 
 func FuzzCanonicalUTF8Runs(f *testing.F) {
-	seed := testScalarArray([]byte{typeString, typeString}, [][]byte{{1, 'a'}, {1, 'b'}})
+	seed := testScalarArray([]byte{TpCodeString, TpCodeString}, [][]byte{{1, 'a'}, {1, 'b'}})
 	f.Add([]byte("a"), []byte{0xff}, []byte("b"), seed)
 	f.Add([]byte{'a', 0xc3}, []byte{}, []byte{0xa9}, seed)
 	f.Add([]byte("é"), []byte{}, []byte("猫"), []byte{})
@@ -689,20 +689,20 @@ func FuzzCanonicalUTF8Runs(f *testing.F) {
 			return
 		}
 		predicate := func(tp byte, data []byte) bool {
-			if tp == typeString {
-				payload, ok := UvarintPayload(data)
+			if tp == TpCodeString {
+				payload, ok := ValidUvarintPayload(data)
 				return ok && utf8.Valid(payload)
 			}
 			return benchmarkScalar(tp, data)
 		}
 		object := testObjectWithTwoKeys(first, gap, second)
 		wantObject := utf8.Valid(first) && utf8.Valid(second) && bytes.Compare(first, second) < 0
-		gotObject, depth := StoredContainerWithCanonicalStrings(typeObject, object, predicate, uint64(len(object))*4)
+		gotObject, depth := validStoredContainerWithCanonicalStrings(TpCodeObject, object, predicate, uint64(len(object))*4)
 		if gotObject != wantObject || depth {
 			t.Fatalf("key oracle got=%v/%v want=%v", gotObject, depth, wantObject)
 		}
 		encode := func(value []byte) []byte { return append(binary.AppendUvarint(nil, uint64(len(value))), value...) }
-		array := testScalarArray([]byte{typeString, typeString}, [][]byte{encode(first), encode(second)})
+		array := testScalarArray([]byte{TpCodeString, TpCodeString}, [][]byte{encode(first), encode(second)})
 		secondEntry := headerSize + valEntrySize
 		secondOffset := int(binary.LittleEndian.Uint32(array[secondEntry+valTypeSize:]))
 		withGap := make([]byte, len(array)+len(gap))
@@ -712,12 +712,12 @@ func FuzzCanonicalUTF8Runs(f *testing.F) {
 		binary.LittleEndian.PutUint32(withGap[docSizeOff:], uint32(len(withGap)))
 		binary.LittleEndian.PutUint32(withGap[secondEntry+valTypeSize:], uint32(secondOffset+len(gap)))
 		wantArray := utf8.Valid(first) && utf8.Valid(second)
-		gotArray, depth := StoredContainerWithCanonicalStrings(typeArray, withGap, predicate, uint64(len(withGap))*4)
+		gotArray, depth := validStoredContainerWithCanonicalStrings(TpCodeArray, withGap, predicate, uint64(len(withGap))*4)
 		if gotArray != wantArray || depth {
 			t.Fatalf("string oracle got=%v/%v want=%v", gotArray, depth, wantArray)
 		}
-		want, wantDepth := StoredContainerWithNumericEncoding(typeArray, arbitrary, predicate, uint64(len(arbitrary))*4)
-		got, gotDepth := StoredContainerWithCanonicalStrings(typeArray, arbitrary, predicate, uint64(len(arbitrary))*4)
+		want, wantDepth := validStoredContainerWithNumericEncoding(TpCodeArray, arbitrary, predicate, uint64(len(arbitrary))*4)
+		got, gotDepth := validStoredContainerWithCanonicalStrings(TpCodeArray, arbitrary, predicate, uint64(len(arbitrary))*4)
 		if got != want || gotDepth != wantDepth {
 			t.Fatalf("arbitrary framing got=%v/%v want=%v/%v", got, gotDepth, want, wantDepth)
 		}
@@ -734,7 +734,7 @@ func TestContainerOrdinaryAndCanonicalGuards(t *testing.T) {
 	binary.LittleEndian.PutUint16(object[12:], 1)
 	binary.LittleEndian.PutUint32(object[14:], 31)
 	binary.LittleEndian.PutUint16(object[18:], 1)
-	object[20], object[25] = typeInt64, typeUint64
+	object[20], object[25] = TpCodeInt64, TpCodeUint64
 	binary.LittleEndian.PutUint32(object[21:], 32)
 	binary.LittleEndian.PutUint32(object[26:], 40)
 	object[30], object[31] = 'a', 'b'
@@ -753,18 +753,18 @@ func TestContainerOrdinaryAndCanonicalGuards(t *testing.T) {
 			case "overlapping-values":
 				binary.LittleEndian.PutUint32(data[26:], 32)
 			}
-			valid, depth := StoredContainer(typeObject, data, accept, 5)
-			if !Container(typeObject, data, accept) || valid != (change == "valid") || depth {
+			valid, depth := validStoredContainer(TpCodeObject, data, accept, 5)
+			if !ValidContainer(TpCodeObject, data, accept) || valid != (change == "valid") || depth {
 				t.Fatalf("ordinary/canonical distinction lost: stored=%v depth=%v", valid, depth)
 			}
 		})
 	}
 	for _, payload := range [][]byte{{0}, {1, 'x'}, {0x80, 0}, {0x81, 0, 'x'}, {0x80}, {2, 'x'}} {
-		data := testScalarArray([]byte{typeString}, [][]byte{payload})
+		data := testScalarArray([]byte{TpCodeString}, [][]byte{payload})
 		want := bytes.Equal(payload, []byte{0}) || bytes.Equal(payload, []byte{1, 'x'})
 		visits := 0
 		predicate := func(byte, []byte) bool { visits++; return true }
-		valid := Container(typeArray, data, predicate)
+		valid := ValidContainer(TpCodeArray, data, predicate)
 		wantVisits := 0
 		if want {
 			wantVisits = 1
@@ -774,7 +774,7 @@ func TestContainerOrdinaryAndCanonicalGuards(t *testing.T) {
 		}
 	}
 	for _, data := range [][]byte{nil, make([]byte, 7), {0xff, 0xff, 0xff, 0xff, 8, 0, 0, 0}, {0, 0, 0, 0, 9, 0, 0, 0}} {
-		if Container(typeArray, data, func(byte, []byte) bool { t.Fatal("malformed header callback"); return true }) {
+		if ValidContainer(TpCodeArray, data, func(byte, []byte) bool { t.Fatal("malformed header callback"); return true }) {
 			t.Fatalf("malformed header accepted: %x", data)
 		}
 	}
@@ -783,15 +783,15 @@ func TestContainerOrdinaryAndCanonicalGuards(t *testing.T) {
 // The callback deliberately retains common scalar checks in both benchmark arms.
 func benchmarkScalar(tp byte, data []byte) bool {
 	switch tp {
-	case typeInt64, typeUint64:
+	case TpCodeInt64, TpCodeUint64:
 		return len(data) == numberSize
-	case typeFloat64:
+	case TpCodeFloat64:
 		value := math.Float64frombits(binary.LittleEndian.Uint64(data))
 		return len(data) == numberSize && !math.IsNaN(value) && !math.IsInf(value, 0)
-	case typeLiteral:
+	case TpCodeLiteral:
 		return len(data) == 1 && data[0] <= 2
-	case typeString:
-		_, valid := UvarintPayload(data)
+	case TpCodeString:
+		_, valid := ValidUvarintPayload(data)
 		return valid
 	}
 	return false
@@ -802,15 +802,15 @@ func BenchmarkContainerTraversal(b *testing.B) {
 		for _, shape := range []string{"int64", "uint64", "float64", "literal", "string", "mixed"} {
 			types, payloads := make([]byte, count), make([][]byte, count)
 			for i := range types {
-				tp := map[string]byte{"int64": typeInt64, "uint64": typeUint64, "float64": typeFloat64, "literal": typeLiteral, "string": typeString}[shape]
+				tp := map[string]byte{"int64": TpCodeInt64, "uint64": TpCodeUint64, "float64": TpCodeFloat64, "literal": TpCodeLiteral, "string": TpCodeString}[shape]
 				if shape == "mixed" {
-					tp = []byte{typeInt64, typeUint64, typeFloat64, typeLiteral, typeString}[i%5]
+					tp = []byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeLiteral, TpCodeString}[i%5]
 				}
 				types[i] = tp
 				switch tp {
-				case typeLiteral:
+				case TpCodeLiteral:
 					payloads[i] = []byte{1}
-				case typeString:
+				case TpCodeString:
 					payloads[i] = []byte{1, 'x'}
 				default:
 					payloads[i] = make([]byte, 8)
@@ -820,10 +820,10 @@ func BenchmarkContainerTraversal(b *testing.B) {
 			data := testScalarArray(types, payloads)
 			for _, stored := range []bool{false, true} {
 				b.Run(fmt.Sprintf("elements=%d/%s/stored=%v", count, shape, stored), func(b *testing.B) {
-					if !Container(typeArray, data, benchmarkScalar) {
+					if !ValidContainer(TpCodeArray, data, benchmarkScalar) {
 						b.Fatal("invalid ordinary fixture")
 					}
-					valid, depthExceeded := StoredContainer(typeArray, data, benchmarkScalar, uint64(len(data))*4)
+					valid, depthExceeded := validStoredContainer(TpCodeArray, data, benchmarkScalar, uint64(len(data))*4)
 					if !valid || depthExceeded {
 						b.Fatal("invalid canonical fixture")
 					}
@@ -831,9 +831,9 @@ func BenchmarkContainerTraversal(b *testing.B) {
 					b.ResetTimer()
 					for i := 0; i < b.N; i++ {
 						if stored {
-							valid, _ = StoredContainer(typeArray, data, benchmarkScalar, uint64(len(data))*4)
+							valid, _ = validStoredContainer(TpCodeArray, data, benchmarkScalar, uint64(len(data))*4)
 						} else {
-							valid = Container(typeArray, data, benchmarkScalar)
+							valid = ValidContainer(TpCodeArray, data, benchmarkScalar)
 						}
 						if !valid {
 							b.Fatal("fixture rejected")
@@ -860,7 +860,7 @@ func testWrapArray(child []byte, copies int, alias bool) []byte {
 			offset += i * len(child)
 		}
 		entry := headerSize + i*valEntrySize
-		data[entry] = typeArray
+		data[entry] = TpCodeArray
 		binary.LittleEndian.PutUint32(data[entry+1:], uint32(offset))
 		copy(data[offset:], child)
 	}
@@ -873,7 +873,7 @@ func TestContainerBoundsAliasedDescendantWork(t *testing.T) {
 		data = testWrapArray(data, 2, true)
 	}
 	visits := 0
-	valid := Container(typeArray, data, func(byte, []byte) bool { visits++; return true })
+	valid := ValidContainer(TpCodeArray, data, func(byte, []byte) bool { visits++; return true })
 	if valid || visits > len(data) {
 		t.Fatalf("aliased descendants accepted=%v scalar visits=%d encoded bytes=%d", valid, visits, len(data))
 	}
@@ -883,7 +883,7 @@ func TestContainerBoundsAliasedDescendantWork(t *testing.T) {
 		data = testWrapArray(data, 2, false)
 	}
 	visits = 0
-	if !Container(typeArray, data, func(byte, []byte) bool { visits++; return true }) || visits != 512 {
+	if !ValidContainer(TpCodeArray, data, func(byte, []byte) bool { visits++; return true }) || visits != 512 {
 		t.Fatalf("canonical tree: scalar visits=%d", visits)
 	}
 }
@@ -894,12 +894,12 @@ func TestContainerBoundsNesting(t *testing.T) {
 		data = testWrapArray(data, 1, false)
 	}
 	accept := func(byte, []byte) bool { return true }
-	if !Container(typeArray, data, accept) {
-		t.Fatal("100 container levels must remain valid")
+	if !ValidContainer(TpCodeArray, data, accept) {
+		t.Fatal("100 validContainerAt levels must remain valid")
 	}
 	data = testWrapArray(data, 1, false)
 	visits := 0
-	if Container(typeArray, data, func(byte, []byte) bool { visits++; return true }) || visits != 0 {
+	if ValidContainer(TpCodeArray, data, func(byte, []byte) bool { visits++; return true }) || visits != 0 {
 		t.Fatalf("over-depth chain was traversed: visits=%d", visits)
 	}
 }
@@ -907,40 +907,40 @@ func TestContainerBoundsNesting(t *testing.T) {
 func TestStoredContainerSharesBoundsAndWork(t *testing.T) {
 	accept := func(byte, []byte) bool { return true }
 	data := testLiteralArray()
-	valid, depthExceeded := StoredContainer(typeArray, data, accept, 3)
+	valid, depthExceeded := validStoredContainer(TpCodeArray, data, accept, 3)
 	if !valid || depthExceeded {
 		t.Fatal("root plus two inline entries must fit the exact work limit")
 	}
-	valid, depthExceeded = StoredContainer(typeArray, data, accept, 2)
+	valid, depthExceeded = validStoredContainer(TpCodeArray, data, accept, 2)
 	if valid || depthExceeded {
 		t.Fatal("stored entry budget must reject before exceeding its limit")
 	}
 	data = testWrapArray(data, 1, false)
-	valid, _ = StoredContainer(typeArray, data, accept, 4)
+	valid, _ = validStoredContainer(TpCodeArray, data, accept, 4)
 	if valid {
 		t.Fatal("descendants must share, not reset, the stored work budget")
 	}
-	valid, _ = StoredContainer(typeArray, data, accept, 5)
+	valid, _ = validStoredContainer(TpCodeArray, data, accept, 5)
 	if !valid {
 		t.Fatal("canonical distinct child fits the exact shared budget")
 	}
 	integer := make([]byte, headerSize+valEntrySize+numberSize)
 	binary.LittleEndian.PutUint32(integer, 1)
 	binary.LittleEndian.PutUint32(integer[docSizeOff:], uint32(len(integer)))
-	integer[headerSize] = typeInt64
+	integer[headerSize] = TpCodeInt64
 	binary.LittleEndian.PutUint32(integer[headerSize+valTypeSize:], headerSize+valEntrySize)
-	valid, _ = StoredContainer(typeArray, integer, accept, 2)
+	valid, _ = validStoredContainer(TpCodeArray, integer, accept, 2)
 	if valid {
-		t.Fatal("non-inline scalar must charge its own stored work unit")
+		t.Fatal("non-inline scalar must chargeValidation its own stored work unit")
 	}
-	valid, _ = StoredContainer(typeArray, integer, accept, 3)
+	valid, _ = validStoredContainer(TpCodeArray, integer, accept, 3)
 	if !valid {
 		t.Fatal("non-inline scalar fits the exact stored work budget")
 	}
 	for i := 1; i < 100; i++ {
 		data = testWrapArray(data, 1, false)
 	}
-	valid, depthExceeded = StoredContainer(typeArray, data, accept, ^uint64(0))
+	valid, depthExceeded = validStoredContainer(TpCodeArray, data, accept, ^uint64(0))
 	if valid || !depthExceeded {
 		t.Fatal("stored traversal must retain the distinct over-depth result")
 	}
@@ -949,25 +949,25 @@ func TestStoredContainerSharesBoundsAndWork(t *testing.T) {
 		data = testWrapArray(data, 2, true)
 	}
 	visits := 0
-	valid, _ = StoredContainer(typeArray, data, func(byte, []byte) bool { visits++; return true }, ^uint64(0))
+	valid, _ = validStoredContainer(TpCodeArray, data, func(byte, []byte) bool { visits++; return true }, ^uint64(0))
 	if valid || visits > len(data) {
 		t.Fatalf("stored alias accepted=%v scalar visits=%d bytes=%d", valid, visits, len(data))
 	}
 }
 
 func TestStoredContainerNumericEncodingEquivalent(t *testing.T) {
-	nested := testScalarArray([]byte{typeInt64, typeUint64, typeFloat64, typeString}, [][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8), {1, 'x'}})
-	data := testScalarArray([]byte{typeLiteral, typeArray, typeString}, [][]byte{{1}, nested, {1, 'y'}})
+	nested := testScalarArray([]byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeString}, [][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8), {1, 'x'}})
+	data := testScalarArray([]byte{TpCodeLiteral, TpCodeArray, TpCodeString}, [][]byte{{1}, nested, {1, 'y'}})
 	check := func(d []byte, limit uint64) {
 		t.Helper()
-		want, wantDepth := StoredContainer(typeArray, d, benchmarkScalar, limit)
-		got, gotDepth := StoredContainerWithNumericEncoding(typeArray, d, benchmarkScalar, limit)
+		want, wantDepth := validStoredContainer(TpCodeArray, d, benchmarkScalar, limit)
+		got, gotDepth := validStoredContainerWithNumericEncoding(TpCodeArray, d, benchmarkScalar, limit)
 		if got != want || gotDepth != wantDepth {
 			t.Fatalf("limit=%d data=%x got=%v/%v want=%v/%v", limit, d, got, gotDepth, want, wantDepth)
 		}
 	}
 	for i := range data {
-		for _, value := range []byte{0, 1, 2, typeInt64, typeUint64, typeFloat64, 0xfd, 0xff} {
+		for _, value := range []byte{0, 1, 2, TpCodeInt64, TpCodeUint64, TpCodeFloat64, 0xfd, 0xff} {
 			d := append([]byte(nil), data...)
 			d[i] = value
 			for _, limit := range []uint64{0, 1, 20, 4096} {
@@ -978,25 +978,25 @@ func TestStoredContainerNumericEncodingEquivalent(t *testing.T) {
 	for _, value := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, math.Inf(1), math.Inf(-1), math.NaN()} {
 		payload := make([]byte, 8)
 		binary.LittleEndian.PutUint64(payload, math.Float64bits(value))
-		check(testScalarArray([]byte{typeFloat64}, [][]byte{payload}), 4096)
+		check(testScalarArray([]byte{TpCodeFloat64}, [][]byte{payload}), 4096)
 	}
 	check(testWrapArray(nested, 2, true), 4096)
 	deep := nested
-	for i := 0; i < maxContainerDepth; i++ {
+	for i := 0; i < JSONDocumentMaxNestingDepth; i++ {
 		deep = testWrapArray(deep, 1, false)
 	}
 	check(deep, 1<<20)
 
-	ints := testScalarArray([]byte{typeInt64}, [][]byte{make([]byte, 8)})
-	if ok, _ := StoredContainer(typeArray, ints, func(byte, []byte) bool { return false }, 4096); ok {
+	ints := testScalarArray([]byte{TpCodeInt64}, [][]byte{make([]byte, 8)})
+	if ok, _ := validStoredContainer(TpCodeArray, ints, func(byte, []byte) bool { return false }, 4096); ok {
 		t.Fatal("generic stored callback was bypassed")
 	}
-	if ok, _ := StoredContainerWithNumericEncoding(typeArray, ints, func(byte, []byte) bool { t.Fatal("numeric callback"); return false }, 4096); !ok {
+	if ok, _ := validStoredContainerWithNumericEncoding(TpCodeArray, ints, func(byte, []byte) bool { t.Fatal("numeric callback"); return false }, 4096); !ok {
 		t.Fatal("valid integer rejected")
 	}
-	mutated := testScalarArray([]byte{typeString, typeInt64}, [][]byte{{1, 'x'}, make([]byte, 8)})
+	mutated := testScalarArray([]byte{TpCodeString, TpCodeInt64}, [][]byte{{1, 'x'}, make([]byte, 8)})
 	visits := 0
-	ok, _ := StoredContainerWithNumericEncoding(typeArray, mutated, func(tp byte, data []byte) bool {
+	ok, _ := validStoredContainerWithNumericEncoding(TpCodeArray, mutated, func(tp byte, data []byte) bool {
 		visits++
 		mutated[headerSize+valEntrySize] = 0xfd
 		return benchmarkScalar(tp, data)
@@ -1012,9 +1012,9 @@ func TestCanonicalStringRunsMatchBudgetedWalk(t *testing.T) {
 	}
 	short, unicode := encode([]byte("x")), encode([]byte("é"))
 	long := encode(bytes.Repeat([]byte("z"), 130))
-	nested := testScalarArray([]byte{typeString, typeString}, [][]byte{unicode, short})
+	nested := testScalarArray([]byte{TpCodeString, TpCodeString}, [][]byte{unicode, short})
 	array := testScalarArray(
-		[]byte{typeLiteral, typeString, typeString, typeString, typeInt64, typeArray, typeString},
+		[]byte{TpCodeLiteral, TpCodeString, TpCodeString, TpCodeString, TpCodeInt64, TpCodeArray, TpCodeString},
 		[][]byte{{1}, short, long, unicode, make([]byte, 8), nested, short},
 	)
 	const keys = 3
@@ -1029,14 +1029,14 @@ func TestCanonicalStringRunsMatchBudgetedWalk(t *testing.T) {
 		binary.LittleEndian.PutUint16(object[key+keyOriginOff:], 1)
 		object[valueStart-keys+i] = byte('a' + i)
 		entry := headerSize + keys*keyEntrySize + i*valEntrySize
-		object[entry] = typeString
+		object[entry] = TpCodeString
 		binary.LittleEndian.PutUint32(object[entry+valTypeSize:], uint32(valueOffset))
 		copy(object[valueOffset:], value)
 		valueOffset += len(value)
 	}
 	predicate := func(tp byte, data []byte) bool {
-		if tp == typeString {
-			payload, ok := UvarintPayload(data)
+		if tp == TpCodeString {
+			payload, ok := ValidUvarintPayload(data)
 			return ok && utf8.Valid(payload)
 		}
 		return benchmarkScalar(tp, data)
@@ -1045,17 +1045,17 @@ func TestCanonicalStringRunsMatchBudgetedWalk(t *testing.T) {
 		name string
 		tp   byte
 		data []byte
-	}{{"array", typeArray, array}, {"object", typeObject, object}} {
+	}{{"array", TpCodeArray, array}, {"object", TpCodeObject, object}} {
 		t.Run(fixture.name, func(t *testing.T) {
 			check := func(data []byte, limit uint64) {
 				t.Helper()
-				want, wantDepth := StoredContainerWithNumericEncoding(fixture.tp, data, predicate, limit)
-				got, gotDepth := StoredContainerWithCanonicalStrings(fixture.tp, data, predicate, limit)
+				want, wantDepth := validStoredContainerWithNumericEncoding(fixture.tp, data, predicate, limit)
+				got, gotDepth := validStoredContainerWithCanonicalStrings(fixture.tp, data, predicate, limit)
 				if got != want || gotDepth != wantDepth {
 					t.Fatalf("limit=%d got=%v/%v want=%v/%v", limit, got, gotDepth, want, wantDepth)
 				}
 			}
-			valid, depth := StoredContainerWithCanonicalStrings(fixture.tp, fixture.data, predicate, uint64(len(fixture.data))*4)
+			valid, depth := validStoredContainerWithCanonicalStrings(fixture.tp, fixture.data, predicate, uint64(len(fixture.data))*4)
 			if !valid || depth {
 				t.Fatal("valid fixture rejected")
 			}
@@ -1074,22 +1074,22 @@ func TestCanonicalStringRunsMatchBudgetedWalk(t *testing.T) {
 		})
 	}
 	deep := array
-	for i := 0; i < maxContainerDepth; i++ {
+	for i := 0; i < JSONDocumentMaxNestingDepth; i++ {
 		deep = testWrapArray(deep, 1, false)
 	}
-	want, wantDepth := StoredContainerWithNumericEncoding(typeArray, deep, predicate, uint64(len(deep))*4)
-	got, gotDepth := StoredContainerWithCanonicalStrings(typeArray, deep, predicate, uint64(len(deep))*4)
+	want, wantDepth := validStoredContainerWithNumericEncoding(TpCodeArray, deep, predicate, uint64(len(deep))*4)
+	got, gotDepth := validStoredContainerWithCanonicalStrings(TpCodeArray, deep, predicate, uint64(len(deep))*4)
 	if got != want || gotDepth != wantDepth || !gotDepth {
 		t.Fatalf("depth got=%v/%v want=%v/%v", got, gotDepth, want, wantDepth)
 	}
 	for _, invalid := range [][]byte{{0xff}, {0xc0, 0xaf}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80}, {0xc2}} {
 		for _, run := range []bool{false, true} {
-			types, values := []byte{typeString}, [][]byte{encode(invalid)}
+			types, values := []byte{TpCodeString}, [][]byte{encode(invalid)}
 			if run {
-				types, values = append(types, typeString), append(values, short)
+				types, values = append(types, TpCodeString), append(values, short)
 			}
 			data := testScalarArray(types, values)
-			valid, _ := StoredContainerWithCanonicalStrings(typeArray, data, predicate, uint64(len(data))*4)
+			valid, _ := validStoredContainerWithCanonicalStrings(TpCodeArray, data, predicate, uint64(len(data))*4)
 			if valid {
 				t.Fatalf("invalid UTF-8 accepted in run=%v: %x", run, invalid)
 			}
@@ -1101,21 +1101,21 @@ func TestCanonicalStringRunsFlushBeforeOtherCallbacks(t *testing.T) {
 	for _, repair := range []bool{false, true} {
 		for limit := uint64(0); limit <= 12; limit++ {
 			run := func(specialized bool) (bool, bool, int) {
-				data := testScalarArray([]byte{typeString, typeString, typeLiteral, typeInt64}, [][]byte{{1, 'a'}, {1, 'b'}, {1}, make([]byte, 8)})
+				data := testScalarArray([]byte{TpCodeString, TpCodeString, TpCodeLiteral, TpCodeInt64}, [][]byte{{1, 'a'}, {1, 'b'}, {1}, make([]byte, 8)})
 				later := headerSize + 3*valEntrySize
 				if repair {
 					data[later] = 0xfd
 				}
 				visits := 0
 				predicate := func(tp byte, value []byte) bool {
-					if tp == typeString {
-						payload, ok := UvarintPayload(value)
+					if tp == TpCodeString {
+						payload, ok := ValidUvarintPayload(value)
 						return ok && utf8.Valid(payload)
 					}
-					if tp == typeLiteral {
+					if tp == TpCodeLiteral {
 						visits++
 						if repair {
-							data[later] = typeInt64
+							data[later] = TpCodeInt64
 						} else {
 							data[later] = 0xfd
 						}
@@ -1124,9 +1124,9 @@ func TestCanonicalStringRunsFlushBeforeOtherCallbacks(t *testing.T) {
 				}
 				var valid, depth bool
 				if specialized {
-					valid, depth = StoredContainerWithCanonicalStrings(typeArray, data, predicate, limit)
+					valid, depth = validStoredContainerWithCanonicalStrings(TpCodeArray, data, predicate, limit)
 				} else {
-					valid, depth = StoredContainerWithNumericEncoding(typeArray, data, predicate, limit)
+					valid, depth = validStoredContainerWithNumericEncoding(TpCodeArray, data, predicate, limit)
 				}
 				return valid, depth, visits
 			}
@@ -1140,21 +1140,21 @@ func TestCanonicalStringRunsFlushBeforeOtherCallbacks(t *testing.T) {
 }
 
 func TestCanonicalStringRunsRespectByteBudget(t *testing.T) {
-	data := testScalarArray([]byte{typeString, typeString, typeLiteral, typeInt64}, [][]byte{{1, 'a'}, {1, 'b'}, {1}, make([]byte, 8)})
+	data := testScalarArray([]byte{TpCodeString, TpCodeString, TpCodeLiteral, TpCodeInt64}, [][]byte{{1, 'a'}, {1, 'b'}, {1}, make([]byte, 8)})
 	for _, budget := range []uint64{uint64(headerSize + 4*valEntrySize + 3), uint64(len(data))} {
 		run := func(specialized bool) (bool, bool, int, uint64, uint64) {
 			remaining, work := budget, uint64(len(data))*4
 			visits := 0
 			predicate := func(tp byte, value []byte) bool {
-				if tp == typeString {
-					payload, ok := UvarintPayload(value)
+				if tp == TpCodeString {
+					payload, ok := ValidUvarintPayload(value)
 					return ok && utf8.Valid(payload)
 				}
 				visits++
 				return benchmarkScalar(tp, value)
 			}
 			var depth bool
-			valid := container(typeArray, data, predicate, 1, &remaining, &work, &depth, true, specialized)
+			valid := validContainerAt(TpCodeArray, data, predicate, 1, &remaining, &work, &depth, true, specialized)
 			return valid, depth, visits, remaining, work
 		}
 		want, wantDepth, wantVisits, wantBytes, wantWork := run(false)
@@ -1167,15 +1167,15 @@ func TestCanonicalStringRunsRespectByteBudget(t *testing.T) {
 
 func TestCanonicalStringRunsRespectPayloadBoundaries(t *testing.T) {
 	predicate := func(tp byte, value []byte) bool {
-		if tp == typeString {
-			payload, ok := UvarintPayload(value)
+		if tp == TpCodeString {
+			payload, ok := ValidUvarintPayload(value)
 			return ok && utf8.Valid(payload)
 		}
 		return benchmarkScalar(tp, value)
 	}
 	// A non-UTF-8 byte between valid, nonoverlapping payloads is padding and
 	// must not be interpreted as part of either string.
-	contiguous := testScalarArray([]byte{typeString, typeString}, [][]byte{{1, 'a'}, {1, 'b'}})
+	contiguous := testScalarArray([]byte{TpCodeString, TpCodeString}, [][]byte{{1, 'a'}, {1, 'b'}})
 	secondEntry := headerSize + valEntrySize
 	secondOffset := int(binary.LittleEndian.Uint32(contiguous[secondEntry+valTypeSize:]))
 	withGap := make([]byte, len(contiguous)+1)
@@ -1184,21 +1184,21 @@ func TestCanonicalStringRunsRespectPayloadBoundaries(t *testing.T) {
 	copy(withGap[secondOffset+1:], contiguous[secondOffset:])
 	binary.LittleEndian.PutUint32(withGap[docSizeOff:], uint32(len(withGap)))
 	binary.LittleEndian.PutUint32(withGap[secondEntry+valTypeSize:], uint32(secondOffset+1))
-	valid, _ := StoredContainerWithCanonicalStrings(typeArray, withGap, predicate, uint64(len(withGap))*4)
+	valid, _ := validStoredContainerWithCanonicalStrings(TpCodeArray, withGap, predicate, uint64(len(withGap))*4)
 	if !valid {
 		t.Fatal("valid string payloads separated by invalid padding rejected")
 	}
 	// The two payloads would form one valid rune if joined. Their ASCII length
 	// prefixes separate them, so each invalid payload must still be rejected.
-	split := testScalarArray([]byte{typeString, typeString, typeLiteral}, [][]byte{{1, 0xc3}, {1, 0xa9}, {1}})
+	split := testScalarArray([]byte{TpCodeString, TpCodeString, TpCodeLiteral}, [][]byte{{1, 0xc3}, {1, 0xa9}, {1}})
 	visits := 0
 	observing := func(tp byte, value []byte) bool {
-		if tp == typeLiteral {
+		if tp == TpCodeLiteral {
 			visits++
 		}
 		return predicate(tp, value)
 	}
-	valid, _ = StoredContainerWithCanonicalStrings(typeArray, split, observing, uint64(len(split))*4)
+	valid, _ = validStoredContainerWithCanonicalStrings(TpCodeArray, split, observing, uint64(len(split))*4)
 	if valid || visits != 0 {
 		t.Fatalf("split invalid payloads valid=%v later callbacks=%d", valid, visits)
 	}
@@ -1206,10 +1206,10 @@ func TestCanonicalStringRunsRespectPayloadBoundaries(t *testing.T) {
 
 func TestStoredNumericRunsPreserveBudgetsAndCallbacks(t *testing.T) {
 	// Three numeric entries precede the callback and two follow it. The
-	// complete walk costs 13 work units: one container, six entries and six
+	// complete walk costs 13 work units: one validContainerAt, six entries and six
 	// non-inline scalars.
 	fixture := testScalarArray(
-		[]byte{typeInt64, typeUint64, typeFloat64, typeString, typeInt64, typeUint64},
+		[]byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeString, TpCodeInt64, TpCodeUint64},
 		[][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8), {1, 'x'}, make([]byte, 8), make([]byte, 8)},
 	)
 	type observation struct {
@@ -1224,22 +1224,22 @@ func TestStoredNumericRunsPreserveBudgetsAndCallbacks(t *testing.T) {
 		}
 		visits := 0
 		predicate := func(tp byte, value []byte) bool {
-			if tp == typeString {
+			if tp == TpCodeString {
 				visits++
 				switch change {
 				case "corrupt":
 					data[later] = 0xfd
 				case "repair":
-					data[later] = typeInt64
+					data[later] = TpCodeInt64
 				}
 			}
 			return benchmarkScalar(tp, value)
 		}
 		var valid, depth bool
 		if specialized {
-			valid, depth = StoredContainerWithNumericEncoding(typeArray, data, predicate, limit)
+			valid, depth = validStoredContainerWithNumericEncoding(TpCodeArray, data, predicate, limit)
 		} else {
-			valid, depth = StoredContainer(typeArray, data, predicate, limit)
+			valid, depth = validStoredContainer(TpCodeArray, data, predicate, limit)
 		}
 		return observation{valid, depth, visits}
 	}
@@ -1274,7 +1274,7 @@ func TestStoredNumericRunsRejectMalformedEntries(t *testing.T) {
 	for _, change := range []string{"valid", "nonfinite", "overlap", "truncated", "unknown"} {
 		t.Run(change, func(t *testing.T) {
 			data := testScalarArray(
-				[]byte{typeInt64, typeUint64, typeFloat64, typeInt64, typeUint64},
+				[]byte{TpCodeInt64, TpCodeUint64, TpCodeFloat64, TpCodeInt64, TpCodeUint64},
 				[][]byte{make([]byte, 8), make([]byte, 8), make([]byte, 8), make([]byte, 8), make([]byte, 8)},
 			)
 			entry := func(i int) []byte { return data[headerSize+i*valEntrySize:] }
@@ -1289,8 +1289,8 @@ func TestStoredNumericRunsRejectMalformedEntries(t *testing.T) {
 			case "unknown":
 				entry(3)[0] = 0xfd
 			}
-			want, wantDepth := StoredContainer(typeArray, data, benchmarkScalar, 100)
-			got, gotDepth := StoredContainerWithNumericEncoding(typeArray, data, benchmarkScalar, 100)
+			want, wantDepth := validStoredContainer(TpCodeArray, data, benchmarkScalar, 100)
+			got, gotDepth := validStoredContainerWithNumericEncoding(TpCodeArray, data, benchmarkScalar, 100)
 			if want != (change == "valid") || got != want || gotDepth != wantDepth {
 				t.Fatalf("got=%v/%v want=%v/%v", got, gotDepth, want, wantDepth)
 			}

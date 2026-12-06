@@ -33,6 +33,7 @@ import (
 // runtime drops pool puts on purpose, so a run's count varies by several.
 // TestVectorMatmulVecblockJSONRejectedBeforeCollecting covers the errors.
 func TestVectorMatmulVecblockJSONAllocationsIndependentOfLength(t *testing.T) {
+	skipWithAllocatingTokenizer(t)
 	const tolerance = 1
 	typ := types.New(types.T_array_float8, 4, 0)
 	allocs := func(text string) float64 {

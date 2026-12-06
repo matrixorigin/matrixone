@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -26,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/indexstats"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // IsSourceResolvingTableFunction reports scans that require SELECT on their

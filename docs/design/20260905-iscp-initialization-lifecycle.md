@@ -123,6 +123,20 @@ that a later retry is safe even when the original Commit call returned an
 ambiguous error. Registration itself does not set this marker because the CN
 creating the row need not be the active executor.
 
+### 4.1.1 InitSQL payload and renames
+
+A plugin index stores its InitSQL as a template plus the names it renders: the
+database, table and index, and the source columns it reads (primary key, key
+part, INCLUDE columns). The statements are built from them each time the
+InitSQL runs; the database, table and index names come from the job itself,
+which RENAME TABLE already keeps current. The rendered statements are logged.
+
+An in-place RENAME TABLE or RENAME COLUMN of a job that has not run its InitSQL
+changes only these names. It never changes the statements, so a pending build
+stays that build, a restore stays a restore, and a rebuild stays a rebuild.
+An InitSQL stored as plain statements (no names to render, or written before
+templates) is run as stored and is not changed by a rename.
+
 ### 4.2 Ordinary and maintenance progress
 
 An ordinary iteration first changes the durable status to `Running` while
@@ -338,3 +352,6 @@ path regression.
   capability.
 - Catalog rows and bounded startup logging provide diagnosis without adding
   high-cardinality metrics or another long-lived state owner.
+- 2026-12-04: a rename changes only the names a pending InitSQL renders, never
+  its statements; the job's database, table and index names are authoritative
+  at render time (#33278).

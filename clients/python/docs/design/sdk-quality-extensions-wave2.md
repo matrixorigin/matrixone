@@ -1,5 +1,8 @@
 # SDK quality contracts: second extension set
 
+> Current support policy: [4.2.9-and-later release baseline](release-quality.md).
+> Older release matrices below describe historical evidence, not current targets.
+
 Revision: 1, 2026-10-26. Status: accepted for implementation after the separate
 `gpt-6.1-sol` / `xhigh` design gate records this exact revision's hash.
 Parent designs: [core contracts](sdk-quality-contracts.md) and

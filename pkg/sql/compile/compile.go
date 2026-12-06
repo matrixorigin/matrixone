@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -105,6 +104,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -384,10 +384,8 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
 	// Prepare can fail or stop before visiting every reused operator. Clear
 	// their previous calls before admitting this execution generation.
-	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
-		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			analyzer.Reset()
-		}
+	forEachLocalAnalyzer(c.scopes, c.addr, func(analyzer process.Analyzer) {
+		analyzer.Reset()
 	})
 
 	if c.lockMeta != nil {
@@ -1669,6 +1667,9 @@ func (c *Compile) isMaterializedCTEStep(qry *plan.Query, step int32) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
+		// A sink is the root of its own step: no parent node marks its
+		// operator as last, so its output rows would never be counted.
+		updateScopesLastFlag(ss)
 		return ss, nil
 	}
 
@@ -7021,12 +7022,15 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
 
+	// The join and the build each consume one input stream after the shuffle,
+	// so both count their rows as the node's input; the shuffles do not.
+	firstFlag := c.anal.isFirst
 	constructShuffleJoinOPWithBuildLeft(
 		c, probeScopes, node, left, right, true, asofBuildLeft)
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
 
@@ -7127,15 +7131,15 @@ func (c *Compile) compileDistributedShuffleJoin(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
 	//construct shuffle build
-	currentFirstFlag := c.anal.isFirst
 	for i := range shuffleJoins {
 		buildScope := shuffleJoins[i].PreScopes[0]
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(mergeOp)
 
+		// The build shuffle at the source already counted these rows.
 		buildOp := constructShuffleHashBuild(node, shuffleJoins[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(buildOp)
 	}
 	c.anal.isFirst = false
@@ -8666,9 +8670,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
+	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
-	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	inputSS[0].setRootOperator(groupOp)
+	c.anal.isFirst = false
 
 	return inputSS
 }
@@ -9356,6 +9362,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9366,9 +9374,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
@@ -10192,7 +10199,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 		attachShuffleDispatchSource(shuffleBuilds, buildScopes[i], attachRemoteSources)
 	}
-	c.anal.isFirst = false
+	// Each shuffle at a source counts its stream as the node's input. A reused
+	// probe partition has no such shuffle, so its consumer, the join, counts it.
+	c.anal.isFirst = reuse && currentFirstFlag
 	c.hasMergeOp = true
 	if !reuse {
 		for i := range shuffleProbes {

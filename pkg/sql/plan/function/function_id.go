@@ -22,8 +22,8 @@ const (
 // All function IDs
 // Before allocating an ID, check the registries on main and 4.2-dev.
 // Released expressions can retain their numeric function and overload IDs.
-// CI compares the changed registry with the latest 4.2 release and the active peer.
-// To run it locally: bash optools/check-function-registry/ci.sh main origin/main HEAD.
+// Compare the changed registry with the latest 4.2 release and the active peer:
+// bash optools/check-function-registry/ci.sh main origin/main HEAD.
 const (
 	EQUAL              = 0 // =
 	NOT_EQUAL          = 1 // <>
@@ -981,8 +981,12 @@ const (
 	// Slot 650 stays unassigned after the IVF runtime revert.
 	NOT_NULL_ASSERT = 651
 
+	// Internal: the binder splits AVG into SUM and a row count and finishes
+	// it with this function (aggexec.AvgFromSum).
+	AVG_FROM_SUM = 652
+
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 652
+	FUNCTION_END_NUMBER = 653
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1201,6 +1205,7 @@ var functionIdRegister = map[string]int32{
 	"assert":                         ASSERT,
 	"_check_constraint_assert":       CHECK_CONSTRAINT_ASSERT,
 	"_not_null_assert":               NOT_NULL_ASSERT,
+	"_avg_from_sum":                  AVG_FROM_SUM,
 	"_load_fk_ignore_check":          LOAD_FK_IGNORE_CHECK,
 	"_fk_ignore_check":               FK_IGNORE_CHECK,
 	"bit_length":                     BIT_LENGTH,

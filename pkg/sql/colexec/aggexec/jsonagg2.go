@@ -102,49 +102,41 @@ func (exec *jsonArrayAggExec) BulkFill(groupIndex int, vectors []*vector.Vector)
 }
 
 func (exec *jsonArrayAggExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.allocation != nil {
-		return exec.batchFillAccounted(offset, groups, vectors)
+	if len(groups) == 0 && exec.allocation == nil {
+		return nil
 	}
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
-		}
-		var (
-			val bytejson.ByteJson
-			err error
-		)
-		if vectors[0].IsNull(uint64(row)) {
-			val = bytejson.Null
-		} else {
-			if exec.distinct {
-				need, err := exec.distinctHash.fill(int(grp-1), vectors, row)
-				if err != nil {
-					return err
-				}
-				if !need {
-					continue
-				}
-			}
-			val, err = buildJSONArrayValueByteJson(vectors[0], uint64(row), exec.timeZone)
+	fill, err := exec.bindRowFill(vectors)
+	if err != nil {
+		return err
+	}
+	return batchFillJSONRows(fill, offset, groups)
+}
+
+func (exec *jsonArrayAggExec) bindRowFill(vectors []*vector.Vector) (func(group, row int) error, error) {
+	if exec.allocation != nil {
+		return exec.bindAccountedFill(vectors)
+	}
+	marshalValue := jsonAggregateValueMarshaler(vectors[0], exec.timeZone)
+	stride := jsonAggregateRowStride(vectors[0])
+	return func(group, row int) error {
+		row *= stride
+		if exec.distinct && !vectors[0].IsNull(uint64(row)) {
+			need, err := exec.distinctHash.fill(group, vectors, row)
 			if err != nil {
 				return err
 			}
+			if !need {
+				return nil
+			}
 		}
-		bs, err := val.Marshal()
+		bs, err := marshalValue(row)
 		if err != nil {
 			return err
 		}
 		payload := appendPayloadField(nil, bs, false)
-		x, y := exec.getXY(grp - 1)
-		if err := exec.state[x].fillArg(exec.mp, y, payload, false); err != nil {
-			return err
-		}
-	}
-	return nil
+		x, y := exec.getXY(uint64(group))
+		return exec.state[x].fillArg(exec.mp, y, payload, false)
+	}, nil
 }
 
 func (exec *jsonArrayAggExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
@@ -308,57 +300,50 @@ func (exec *jsonObjectAggExec) BulkFill(groupIndex int, vectors []*vector.Vector
 }
 
 func (exec *jsonObjectAggExec) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
-	if exec.allocation != nil {
-		return exec.batchFillAccounted(offset, groups, vectors)
+	if len(groups) == 0 && exec.allocation == nil {
+		return nil
 	}
-	for i, grp := range groups {
-		if grp == GroupNotMatched {
-			continue
-		}
-		row := offset + i
-		keyRow := row
-		valRow := row
-		if vectors[0].IsConst() {
-			keyRow = 0
-		}
-		if vectors[1].IsConst() {
-			valRow = 0
-		}
+	fill, err := exec.bindRowFill(vectors)
+	if err != nil {
+		return err
+	}
+	return batchFillJSONRows(fill, offset, groups)
+}
+
+func (exec *jsonObjectAggExec) bindRowFill(vectors []*vector.Vector) (func(group, row int) error, error) {
+	if exec.allocation != nil {
+		return exec.bindAccountedFill(vectors)
+	}
+	marshalValue := jsonAggregateValueMarshaler(vectors[1], exec.timeZone)
+	keyStride := jsonAggregateRowStride(vectors[0])
+	valueStride := jsonAggregateRowStride(vectors[1])
+	return func(group, row int) error {
+		keyRow, valRow := row*keyStride, row*valueStride
 		if vectors[0].IsNull(uint64(keyRow)) {
 			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
 		}
 		if exec.distinct {
-			need, err := exec.distinctHash.fill(int(grp-1), vectors, row)
+			need, err := exec.distinctHash.fill(group, vectors, row)
 			if err != nil {
 				return err
 			}
 			if !need {
-				continue
+				return nil
 			}
 		}
 		key, err := getStringKey(vectors[0], uint64(keyRow))
 		if err != nil {
 			return err
 		}
-		val := bytejson.Null
-		if !vectors[1].IsNull(uint64(valRow)) {
-			val, err = buildValueByteJsonWithLocation(vectors[1], uint64(valRow), exec.timeZone)
-			if err != nil {
-				return err
-			}
-		}
-		valBytes, err := val.Marshal()
+		valBytes, err := marshalValue(valRow)
 		if err != nil {
 			return err
 		}
 		payload := appendPayloadField(nil, []byte(key), false)
 		payload = appendPayloadField(payload, valBytes, false)
-		x, y := exec.getXY(grp - 1)
-		if err := exec.state[x].fillArg(exec.mp, y, payload, false); err != nil {
-			return err
-		}
-	}
-	return nil
+		x, y := exec.getXY(uint64(group))
+		return exec.state[x].fillArg(exec.mp, y, payload, false)
+	}, nil
 }
 
 func (exec *jsonObjectAggExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
@@ -508,9 +493,6 @@ func jsonAggregateValueSize(vec *vector.Vector, row uint64, locations ...*time.L
 	case types.T_char, types.T_varchar, types.T_text:
 		length := len(vec.GetBytesAt(int(row)))
 		return 1 + jsonUvarintSize(uint64(length)) + length, nil
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		return 0, moerr.NewInvalidInputNoCtxf(
-			"binary data not supported json aggregate: %v", typ.String())
 	case types.T_uuid:
 		return 1 + jsonUvarintSize(36) + 36, nil
 	case types.T_json:
@@ -679,9 +661,6 @@ func appendJSONAggregateValue(
 	case types.T_char, types.T_varchar, types.T_text:
 		dst = append(dst, bytejson.TpCodeString)
 		return appendJSONBinaryString(dst, vec.GetBytesAt(int(row))), nil
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		return nil, moerr.NewInvalidInputNoCtxf(
-			"binary data not supported json aggregate: %v", typ.String())
 	case types.T_uuid:
 		value := vector.MustFixedColNoTypeCheck[types.Uuid](vec)[row].String()
 		dst = append(dst, bytejson.TpCodeString)
@@ -758,27 +737,81 @@ func appendJSONArray[T types.ArrayElement](
 	return dst, nil
 }
 
-func (exec *jsonArrayAggExec) batchFillAccounted(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
-	if len(vectors) != 1 {
-		return mpool.ErrAllocationAccountInvalid
+func jsonAggregateValueEncoder(vec *vector.Vector, loc *time.Location, array bool) jsonvalue.OpaqueValueEncoder {
+	if encoder, ok := jsonvalue.NewOpaqueValueEncoder(context.Background(), vec); ok {
+		return encoder
 	}
+	if array {
+		return jsonvalue.OpaqueValueEncoder{
+			Size: func(row int) (int, error) {
+				return jsonArrayAggregateValueSize(vec, uint64(row), loc)
+			},
+			Append: func(dst []byte, row int) ([]byte, error) {
+				return appendJSONArrayAggregateValue(dst, vec, uint64(row), loc)
+			},
+		}
+	}
+	return jsonvalue.OpaqueValueEncoder{
+		Size: func(row int) (int, error) {
+			return jsonAggregateValueSize(vec, uint64(row), loc)
+		},
+		Append: func(dst []byte, row int) ([]byte, error) {
+			return appendJSONAggregateValue(dst, vec, uint64(row), loc)
+		},
+	}
+}
+
+func jsonAggregateValueMarshaler(vec *vector.Vector, loc *time.Location) func(int) ([]byte, error) {
+	if encoder, ok := jsonvalue.NewOpaqueValueEncoder(context.Background(), vec); ok {
+		return func(row int) ([]byte, error) {
+			return encoder.Append(nil, row)
+		}
+	}
+	return func(row int) ([]byte, error) {
+		if vec.IsNull(uint64(row)) {
+			return bytejson.Null.Marshal()
+		}
+		val, err := buildValueByteJsonWithLocation(vec, uint64(row), loc)
+		if err != nil {
+			return nil, err
+		}
+		return val.Marshal()
+	}
+}
+
+// jsonAggregateRowStride maps a constant vector's logical rows to row zero.
+func jsonAggregateRowStride(vec *vector.Vector) int {
+	if vec.IsConst() {
+		return 0
+	}
+	return 1
+}
+
+func batchFillJSONRows(fill func(group, row int) error, offset int, groups []uint64) error {
 	for i, group := range groups {
 		if group == GroupNotMatched {
 			continue
 		}
-		row := offset + i
-		if vectors[0].IsConst() {
-			row = 0
+		if err := fill(int(group-1), offset+i); err != nil {
+			return err
 		}
-		valueSize, err := jsonArrayAggregateValueSize(vectors[0], uint64(row), exec.timeZone)
+	}
+	return nil
+}
+
+func (exec *jsonArrayAggExec) bindAccountedFill(vectors []*vector.Vector) (func(group, row int) error, error) {
+	if len(vectors) != 1 {
+		return nil, mpool.ErrAllocationAccountInvalid
+	}
+	encoder := jsonAggregateValueEncoder(vectors[0], exec.timeZone, true)
+	stride := jsonAggregateRowStride(vectors[0])
+	return func(group, row int) error {
+		row *= stride
+		valueSize, err := encoder.Size(row)
 		if err != nil {
 			return err
 		}
-		x, y := exec.getXY(group - 1)
+		x, y := exec.getXY(uint64(group))
 		state := &exec.state[x]
 		header := kAggArgPrefixSz + kAggArgOrdinalSz
 		key, err := state.resizeArgScratch(exec.mp, header+5+valueSize)
@@ -790,37 +823,23 @@ func (exec *jsonArrayAggExec) batchFillAccounted(
 		payload := key[header : header+5]
 		payload[0] = 1
 		binary.NativeEndian.PutUint32(payload[1:], uint32(valueSize))
-		payload, err = appendJSONArrayAggregateValue(payload, vectors[0], uint64(row), exec.timeZone)
+		payload, err = encoder.Append(payload, row)
 		if err != nil {
 			return err
 		}
-		if err := state.insertPreparedArg(exec.mp, y, key[:header+len(payload)], false); err != nil {
-			return err
-		}
-	}
-	return nil
+		return state.insertPreparedArg(exec.mp, y, key[:header+len(payload)], false)
+	}, nil
 }
 
-func (exec *jsonObjectAggExec) batchFillAccounted(
-	offset int,
-	groups []uint64,
-	vectors []*vector.Vector,
-) error {
+func (exec *jsonObjectAggExec) bindAccountedFill(vectors []*vector.Vector) (func(group, row int) error, error) {
 	if len(vectors) != 2 {
-		return mpool.ErrAllocationAccountInvalid
+		return nil, mpool.ErrAllocationAccountInvalid
 	}
-	for i, group := range groups {
-		if group == GroupNotMatched {
-			continue
-		}
-		logicalRow := offset + i
-		keyRow, valueRow := logicalRow, logicalRow
-		if vectors[0].IsConst() {
-			keyRow = 0
-		}
-		if vectors[1].IsConst() {
-			valueRow = 0
-		}
+	encoder := jsonAggregateValueEncoder(vectors[1], exec.timeZone, false)
+	keyStride := jsonAggregateRowStride(vectors[0])
+	valueStride := jsonAggregateRowStride(vectors[1])
+	return func(group, row int) error {
+		keyRow, valueRow := row*keyStride, row*valueStride
 		if vectors[0].IsNull(uint64(keyRow)) {
 			return moerr.NewInvalidInputNoCtx("json_objectagg key cannot be NULL")
 		}
@@ -828,11 +847,11 @@ func (exec *jsonObjectAggExec) batchFillAccounted(
 		if err != nil {
 			return err
 		}
-		valueSize, err := jsonAggregateValueSize(vectors[1], uint64(valueRow), exec.timeZone)
+		valueSize, err := encoder.Size(valueRow)
 		if err != nil {
 			return err
 		}
-		x, y := exec.getXY(group - 1)
+		x, y := exec.getXY(uint64(group))
 		state := &exec.state[x]
 		header := kAggArgPrefixSz + kAggArgOrdinalSz
 		total := header + 10 + len(key) + valueSize
@@ -847,15 +866,12 @@ func (exec *jsonObjectAggExec) batchFillAccounted(
 		payload = payload[:valueHeader+5]
 		payload[valueHeader] = 1
 		binary.NativeEndian.PutUint32(payload[valueHeader+1:], uint32(valueSize))
-		payload, err = appendJSONAggregateValue(payload, vectors[1], uint64(valueRow), exec.timeZone)
+		payload, err = encoder.Append(payload, valueRow)
 		if err != nil {
 			return err
 		}
-		if err := state.insertPreparedArg(exec.mp, y, scratch[:header+len(payload)], false); err != nil {
-			return err
-		}
-	}
-	return nil
+		return state.insertPreparedArg(exec.mp, y, scratch[:header+len(payload)], false)
+	}, nil
 }
 
 type jsonAggregateEntry struct {
@@ -1119,6 +1135,7 @@ func (exec *jsonArrayAggExec) flushAccounted() (_ []*vector.Vector, retErr error
 
 func (exec *jsonObjectAggExec) flushAccounted() (_ []*vector.Vector, retErr error) {
 	vecs := make([]*vector.Vector, len(exec.state))
+	deduplicateOpaquePairs := exec.distinct && jsonvalue.IsOpaqueAggregateType(exec.argTypes[1].Oid)
 	defer func() {
 		if retErr != nil {
 			for _, vec := range vecs {
@@ -1159,6 +1176,29 @@ func (exec *jsonObjectAggExec) flushAccounted() (_ []*vector.Vector, retErr erro
 				}
 				return err
 			})
+			if err == nil && deduplicateOpaquePairs {
+				// DISTINCT keeps the first occurrence of each raw (key, value)
+				// pair. Do this before key normalization and last-value selection.
+				slices.SortFunc(entries[:count], func(left, right jsonAggregateEntry) int {
+					if cmp := bytes.Compare(left.key, right.key); cmp != 0 {
+						return cmp
+					}
+					if cmp := bytes.Compare(left.value, right.value); cmp != 0 {
+						return cmp
+					}
+					return int(left.ordinal) - int(right.ordinal)
+				})
+				out := 0
+				for _, entry := range entries[:count] {
+					if out > 0 && bytes.Equal(entries[out-1].key, entry.key) &&
+						bytes.Equal(entries[out-1].value, entry.value) {
+						continue
+					}
+					entries[out] = entry
+					out++
+				}
+				count = out
+			}
 			var normalized []byte
 			if err == nil {
 				normalized, err = normalizeJSONAggregateEntries(entries[:count], true, jsonAggregateTextType(exec.argTypes[1].Oid), exec.allocation, exec.mp)
@@ -1250,8 +1290,6 @@ func buildValueByteJsonWithLocation(vec *vector.Vector, row uint64, loc *time.Lo
 		val := vector.GenerateFunctionStrParameter(vec)
 		data, _ := val.GetStrValue(row)
 		return bytejson.CreateByteJSONWithCheck(string(data))
-	case types.T_binary, types.T_varbinary, types.T_blob:
-		return bytejson.ByteJson{}, moerr.NewInvalidInputNoCtxf("binary data not supported json aggregate: %v", typ.String())
 	case types.T_array_float32:
 		val := vector.GenerateFunctionStrParameter(vec)
 		data, _ := val.GetStrValue(row)

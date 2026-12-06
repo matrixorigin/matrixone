@@ -17,12 +17,12 @@ package embed
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/maintenance"
 	icebergmetadata "github.com/matrixorigin/matrixone/pkg/iceberg/metadata"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 	"strings"
 	"testing"

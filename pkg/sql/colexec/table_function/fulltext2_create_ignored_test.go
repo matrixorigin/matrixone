@@ -18,7 +18,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
@@ -27,13 +26,14 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/stretchr/testify/require"
 )
 
 func ft2IgnoredCfg(t *testing.T, ignored string, limit int64, pkey string) string {
-	b, err := sonic.Marshal(fulltext2.TableConfig{ThreadsBuild: 1, DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
+	b, err := json.Marshal(fulltext2.TableConfig{ThreadsBuild: 1, DbName: "db", IndexTable: "__idx", MetadataTable: "__meta",
 		Parser: "json", IgnoredTable: ignored, MaxBadRecords: limit, PKey: pkey})
 	require.NoError(t, err)
 	return string(b)

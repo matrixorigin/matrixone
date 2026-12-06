@@ -17,9 +17,9 @@ package embed
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"os"
 	"path/filepath"
 	"testing"

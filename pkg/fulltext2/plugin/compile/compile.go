@@ -16,7 +16,6 @@
 package compile
 
 import (
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ import (
 	compileplugin "github.com/matrixorigin/matrixone/pkg/indexplugin/compile"
 	"github.com/matrixorigin/matrixone/pkg/indexplugin/maintenance"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 )
 
@@ -465,9 +465,8 @@ func (Hooks) AlterCopyInitSQL(ctx compileplugin.CompileContext, indexDefs map[st
 	if idxName == "" {
 		return false, "", moerr.NewInternalErrorNoCtx("fulltext2 AlterCopyInitSQL: no index def")
 	}
-	return true, fmt.Sprintf("ALTER TABLE %s ALTER REINDEX %s FULLTEXT2 FORCE_SYNC",
-		sqlquote.QualifiedIdent(ctx.QryDatabase(), ctx.OriginalTableDef().Name),
-		sqlquote.Ident(idxName)), nil
+	initSQL, err := compileplugin.ReindexInitSQL(ctx.QryDatabase(), ctx.OriginalTableDef().Name, idxName, "FULLTEXT2")
+	return err == nil, initSQL, err
 }
 
 // ValidateReindexParams — fulltext2 honors position_free on a rebuild (its only

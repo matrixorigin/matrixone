@@ -17,13 +17,13 @@ package resource
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"math"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

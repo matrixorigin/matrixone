@@ -600,11 +600,20 @@ func countOperators(op vm.Operator) int {
 	if op == nil {
 		return 0
 	}
-	n := 1
+	n := 1 + len(privateNodes(op))
 	for _, child := range op.GetOperatorBase().Children {
 		n += countOperators(child)
 	}
 	return n
+}
+
+// privateNodes returns the plan nodes op executes outside its Children. They
+// are published as op's children, after the real ones.
+func privateNodes(op vm.Operator) []vm.AnalyzedNode {
+	if p, ok := op.(vm.PrivateAnalysis); ok {
+		return p.AnalyzedNodes()
+	}
+	return nil
 }
 
 func convertOperatorToPhyOperator(op vm.Operator, rmp map[*process.WaitRegister]int, arena *phyOpArena) *models.PhyOperator {
@@ -634,14 +643,32 @@ func convertOperatorToPhyOperator(op vm.Operator, rmp map[*process.WaitRegister]
 	}
 
 	children := base.Children
-	if len(children) > 0 {
+	private := privateNodes(op)
+	if total := len(children) + len(private); total > 0 {
 		start := len(arena.childBuf)
-		for range children {
+		for range total {
 			arena.childBuf = append(arena.childBuf, nil)
 		}
-		phyOp.Children = arena.childBuf[start : start+len(children)]
+		phyOp.Children = arena.childBuf[start : start+total]
 		for i, child := range children {
 			phyOp.Children[i] = convertOperatorToPhyOperator(child, rmp, arena)
+		}
+		for i, node := range private {
+			arena.nodes = append(arena.nodes, models.PhyOperator{
+				OpName:  op.OpType().String(),
+				NodeIdx: node.Idx,
+				IsFirst: node.IsFirst,
+				IsLast:  node.IsLast,
+				OpStats: node.Analyzer.GetOpStats(),
+			})
+			nodeOp := &arena.nodes[len(arena.nodes)-1]
+			if node.IsFirst {
+				nodeOp.Status |= 1 << 0
+			}
+			if node.IsLast {
+				nodeOp.Status |= 1 << 1
+			}
+			phyOp.Children[len(children)+i] = nodeOp
 		}
 	}
 	return phyOp
@@ -660,7 +687,8 @@ func UpdatePreparePhyOperator(op vm.Operator, phyOp *models.PhyOperator) bool {
 	}
 
 	children := op.GetOperatorBase().Children
-	if len(children) != len(phyOp.Children) {
+	private := privateNodes(op)
+	if len(children)+len(private) != len(phyOp.Children) {
 		return false
 	}
 	for i, child := range children {
@@ -668,6 +696,13 @@ func UpdatePreparePhyOperator(op vm.Operator, phyOp *models.PhyOperator) bool {
 		if !res {
 			return res
 		}
+	}
+	for i, node := range private {
+		nodeOp := phyOp.Children[len(children)+i]
+		if nodeOp == nil || nodeOp.NodeIdx != node.Idx {
+			return false
+		}
+		nodeOp.OpStats = node.Analyzer.GetOpStats()
 	}
 	return true
 }

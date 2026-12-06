@@ -38,7 +38,7 @@ type localDomainSourceState struct {
 
 type localDomainProbeState struct {
 	domain   *runtimefilter.LocalDomain
-	bloom    *bloomfilter.CBloomFilter
+	bloom    *bloomfilter.BlockedFilter
 	column   int
 	mask     []uint8
 	tested   int64
@@ -203,8 +203,8 @@ func (tableScan *TableScan) selectLocalDomains(proc *process.Process, bat *batch
 			}
 		}
 		p.tested += int64(len(mask))
-		// The unchanged Bloom API already clears NULLs (including const NULL)
-		// and broadcasts a constant over its declared logical vector length.
+		// The filter already clears NULLs (including const NULL) and
+		// broadcasts a constant over its declared logical vector length.
 		if combined == nil {
 			combined, first = mask, p
 		} else {

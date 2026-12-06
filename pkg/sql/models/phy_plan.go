@@ -15,8 +15,7 @@
 package models
 
 import (
-	"encoding/json"
-
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
