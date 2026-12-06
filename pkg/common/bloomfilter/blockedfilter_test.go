@@ -29,7 +29,7 @@ type blockedFilterKey interface {
 	~int8 | ~int16 | ~int32 | ~int64 | ~uint8 | ~uint16 | ~uint32 | ~uint64
 }
 
-func newTestBlockedFilter(t *testing.T, keys int64) *BlockedFilter {
+func newTestBlockedFilter(t testing.TB, keys int64) *BlockedFilter {
 	t.Helper()
 	f, ok := NewBlockedFilter(keys)
 	require.True(t, ok)
@@ -249,7 +249,7 @@ func TestBlockedFilterSizing(t *testing.T) {
 	// 10 bits per key, rounded up to a power of two blocks of 256 bits.
 	bytes, ok := BlockedFilterBytes(1_000_000)
 	require.True(t, ok)
-	require.EqualValues(t, 64+2<<20, bytes)
+	require.EqualValues(t, 2<<20, bytes)
 	f := newTestBlockedFilter(t, 1_000_000)
 	require.EqualValues(t, 2<<20, f.Bytes())
 	f.Shrink(100_000)
@@ -259,26 +259,25 @@ func TestBlockedFilterSizing(t *testing.T) {
 
 	bytes, ok = BlockedFilterBytes(0)
 	require.True(t, ok)
-	require.EqualValues(t, 128, bytes, "one block plus the header, aligned to 64 bytes")
+	require.EqualValues(t, 32, bytes, "one block")
 	_, ok = BlockedFilterBytes(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 	_, ok = NewBlockedFilter(maxBlockedFilterKeys + 1)
 	require.False(t, ok)
 }
 
-// TestBlockedFilterReusesRunAnswers: the kernel answers a key equal to the
-// previous row's from that row. Runs of members and non-members alternate,
-// some cross a NULL row, and every row must still match its key tested alone
-// (NULL rows test absent).
+// TestBlockedFilterReusesRunAnswers: with reuse, a kernel answers a key equal
+// to the previous row's from that row. Runs of members and non-members
+// alternate, and every row must match its key tested alone, for both kernels
+// with and without reuse.
 func TestBlockedFilterReusesRunAnswers(t *testing.T) {
-	mp := mpool.MustNewZero()
 	r := rand.New(rand.NewPCG(7, 21))
 	f := newTestBlockedFilter(t, 1<<10)
 	members := make([]int64, 200)
 	for i := range members {
 		members[i] = int64(i * 2)
 	}
-	require.True(t, f.AddVector(blockedFilterVector(t, mp, types.T_int64, members, nil)))
+	addKeysScalar(f.words, f.mask, members, nil)
 
 	var probe []int64
 	for len(probe) < 8192 {
@@ -288,21 +287,73 @@ func TestBlockedFilterReusesRunAnswers(t *testing.T) {
 		}
 	}
 	probe = probe[:8192]
-	null := func(i int) bool { return i%11 == 5 }
-	result := make([]uint8, len(probe))
-	require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, types.T_int64, probe, null), result))
-	alone := blockedFilterMembers(t, mp, f, types.T_int64, probe)
-	single := make([]uint8, 1)
-	for i, key := range probe {
-		if null(i) {
-			require.Zero(t, result[i], "NULL row %d", i)
-			continue
+	for _, simd := range []bool{false, true} {
+		for _, reuse := range []bool{false, true} {
+			result := make([]uint8, len(probe))
+			if simd {
+				testKeysSIMD(f.words, f.mask, probe, result, reuse)
+			} else {
+				testKeysScalar(f.words, f.mask, probe, result, reuse)
+			}
+			for i, key := range probe {
+				require.Equal(t, containsScalar(f.words, f.mask, uint64(key)), result[i], "simd=%v reuse=%v row %d key %d", simd, reuse, i, key)
+				if key%2 == 0 {
+					require.EqualValues(t, 1, result[i], "member %d", key)
+				}
+			}
 		}
-		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, types.T_int64, []int64{key}, nil), single))
-		require.Equal(t, single[0], result[i], "row %d key %d", i, key)
-		require.Equal(t, alone[i], result[i], "row %d key %d", i, key)
-		if key%2 == 0 {
-			require.EqualValues(t, 1, result[i], "member %d", key)
+	}
+}
+
+// TestBlockedFilterReusesAboveThreshold: the SIMD kernels reuse answers only
+// for a filter larger than blockReuseBytes; either way TestFixedVectorInto
+// answers every row, NULL rows included, as testing its key alone does.
+func TestBlockedFilterReusesAboveThreshold(t *testing.T) {
+	mp := mpool.MustNewZero()
+	small := newTestBlockedFilter(t, 1000)
+	large := newTestBlockedFilter(t, 4<<20)
+	require.LessOrEqual(t, small.Bytes(), uint64(blockReuseBytes))
+	require.Greater(t, large.Bytes(), uint64(blockReuseBytes))
+	keys := make([]int64, 3000)
+	for i := range keys {
+		keys[i] = int64(i / 3)
+	}
+	for _, f := range []*BlockedFilter{small, large} {
+		require.True(t, f.AddVector(blockedFilterVector(t, mp, types.T_int64, keys[:1500], nil)))
+		result := make([]uint8, len(keys))
+		require.True(t, f.TestFixedVectorInto(blockedFilterVector(t, mp, types.T_int64, keys, func(i int) bool { return i%7 == 1 }), result))
+		for i, k := range keys {
+			want := containsScalar(f.words, f.mask, uint64(k))
+			if i%7 == 1 {
+				want = 0
+			}
+			require.Equal(t, want, result[i], "row %d", i)
+			if i < 1500 && i%7 != 1 {
+				require.EqualValues(t, 1, result[i])
+			}
+		}
+	}
+}
+
+// TestBlockedFilterSaltBits: one key sets exactly bit (h * blockSalt[j]) >> 27
+// in each word j of its block and nothing else, in both kernels, so the
+// scalar kernels' constants and the SIMD kernels' salt vector agree.
+func TestBlockedFilterSaltBits(t *testing.T) {
+	for _, simd := range []bool{false, true} {
+		for _, key := range []int64{0, 1, -1, 1 << 40, -12345} {
+			f := newTestBlockedFilter(t, 1000)
+			if simd {
+				addKeysSIMD(f.words, f.mask, []int64{key}, nil)
+			} else {
+				addKeysScalar(f.words, f.mask, []int64{key}, nil)
+			}
+			h := blockHash(uint64(key))
+			want := make([]uint32, len(f.words))
+			block := ((h >> 32) & f.mask) * 8
+			for j, salt := range blockSalt {
+				want[block+uint64(j)] = 1 << ((uint32(h) * salt) >> 27)
+			}
+			require.Equal(t, want, f.words, "simd=%v key=%d", simd, key)
 		}
 	}
 }
