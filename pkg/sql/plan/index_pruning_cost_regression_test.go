@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	statspb "github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,6 +291,53 @@ func TestRegularIndexBackfillUnsortedPKWithPrunedBaseScan(t *testing.T) {
 	_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
 	require.True(t, valid)
 	require.True(t, skip, "unsorted PK probing and block materialization can cost more than the pruned scan")
+}
+
+func TestHiddenPKInBackfillCost(t *testing.T) {
+	const rows = 1_000_000
+	for _, tc := range []struct {
+		name     string
+		matches  float64
+		overlap  float64
+		sample   float64
+		wantScan bool
+	}{
+		{"few matches across overlapping objects", 5, 0.9, 1, false},
+		{"sampled overlapping objects", 5, 0.8, 0.5, false},
+		{"do not extrapolate two overlapping objects", 50, 0.5, 0.2, true},
+		{"many matches for the same list", 1000, 0.9, 1, true},
+		{"disjoint objects", 5, 0, 1, true},
+		{"partial overlap retains scan estimate", 5, 0.3, 1, true},
+		{"only one observed object", 5, 0.9, 0.1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filter := makeIntInFilterExpr(0, 0, 2, 17, 119)
+			filter.Selectivity = tc.matches / rows
+			pk := catalog.FakePrimaryKeyColName
+			builder, scan, index, refs := newEncodedIndexCostTestCase(t,
+				[]string{"tenant_id", catalog.CreateAlias(pk)}, []*planpb.Expr{filter},
+				&planpb.Stats{TableCnt: rows, Outcnt: tc.matches, Cost: 4000, BlockNum: 1},
+				map[int32]int{0: 1, 2: 1}, false)
+			node := builder.qry.Nodes[scan]
+			filter.GetF().Args[0].GetCol().RelPos = node.BindingTags[0]
+			delete(node.TableDef.Name2ColIndex, node.TableDef.Cols[4].Name)
+			node.TableDef.Cols[4] = &planpb.ColDef{Name: pk, Typ: planpb.Type{Id: int32(types.T_uint64)}, Hidden: true}
+			node.TableDef.Name2ColIndex[pk] = 4
+			node.TableDef.Pkey = &planpb.PrimaryKeyDef{PkeyColName: pk, Names: []string{pk}}
+			stats := builder.getStatsInfoByTableID(node.TableDef.TblId).GetStats()
+			stats.TableCnt, stats.AccurateObjectNumber, stats.BlockNumber = rows, 10, 123
+			stats.SizeMap["category"] = rows * 120
+			stats.ShuffleRangeMap["tenant_id"] = &statspb.ShuffleRange{Sz: int64(rows * tc.sample), SampleRatio: tc.sample, Overlap: tc.overlap}
+			_, skip, valid := builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
+			require.True(t, valid)
+			require.Equal(t, tc.wantScan, skip)
+			// A wide but deferred output does not make scan misses expensive.
+			node.TableDef.Cols[2].Typ.Id = int32(types.T_text)
+			_, skip, valid = builder.newEncodedRegularIndexCostContext(node, refs).score(index, []int32{0}, nil, encodedRegularIndexCostBackfill)
+			require.True(t, valid)
+			require.True(t, skip)
+		})
+	}
 }
 
 func TestRegularIndexBackfillPackedKeyWidth(t *testing.T) {

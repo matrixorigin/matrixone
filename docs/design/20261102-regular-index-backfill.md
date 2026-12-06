@@ -37,4 +37,15 @@ An ordinary backfill without ordered PK block pruning must price PK probing inde
 
 Ordered PKs with pruning retain the per-key estimate. Available statistics describe marginal selectivity and object ranges, so they cannot distinguish a set of adjacent base PKs from a scattered set of the same size. A one-block-per-key estimate can reject a measured clustered lookup even when it reads a single block. Changing that ordered decision requires evidence about the secondary-to-primary key layout. The prefix model, unknown-range comparison, candidate ranking and FORCE behavior retain their own existing estimates.
 
+For hidden-PK backfill with a single IN on an unordered column, few output rows
+do not imply that the ordinary scan can prune most blocks. If statistics
+show nearly complete overlap across sampled objects, use the estimated
+coverage of the observed rows (without extrapolating to the whole table) to
+estimate the competing scan and the block budget for materializing lookup
+payloads. Charge extra scan blocks only for eager columns and the predicate;
+late output columns need not be read on misses. Object overlap is an estimate, not a guarantee about individual
+blocks. This does not change row cardinalities, executable filters, or the
+full-table charge for probing an unordered PK. Keep the original estimate for
+independent filters, ordered columns, and missing or unusable layout data.
+
 Validation compares ordinary backfill with a pruned base scan in the planner and exercises AUTO, FORCE and IGNORE on flushed narrow and wide tables. It checks the result independently of elapsed time and uses the ordered clustered case as a positive control.
