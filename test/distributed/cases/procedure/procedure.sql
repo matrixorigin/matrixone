@@ -88,6 +88,15 @@ drop procedure test_loop_leave_labeled;
 create procedure test_loop_leave_if_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; if 1 then leave outer_label; end if; end loop outer_label; select i as iterations; end';
 call test_loop_leave_if_labeled();
 drop procedure test_loop_leave_if_labeled;
+create procedure test_loop_leave_block() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin leave outer_label; end; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_leave_block();
+drop procedure test_loop_leave_block;
+create procedure test_loop_leave_block_labeled() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin leave outer_label; end; set i = i + 10; leave outer_label; end loop outer_label; select i as iterations; end';
+call test_loop_leave_block_labeled();
+drop procedure test_loop_leave_block_labeled;
+create procedure test_loop_iterate_block() 'begin declare i int default 0; outer_label: loop set i = i + 1; begin if i < 2 then iterate outer_label; end if; end; set i = i + 10; leave outer_label; end loop; select i as iterations; end';
+call test_loop_iterate_block();
+drop procedure test_loop_iterate_block;
 
 -- @case
 -- @desc:test inner scope variable access
