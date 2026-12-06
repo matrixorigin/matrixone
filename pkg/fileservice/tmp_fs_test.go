@@ -23,6 +23,7 @@ import (
 	"iter"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,6 +104,33 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 	root := t.TempDir()
 	fs, err := NewTmpFileService("TMP", root, time.Millisecond)
 	require.NoError(t, err)
+	proceed, finish, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var proceedOnce, finishOnce, startClose sync.Once
+	startCloser := func() {
+		startClose.Do(func() {
+			go func() {
+				fs.Close(ctx)
+				close(done)
+			}()
+		})
+	}
+	t.Cleanup(func() {
+		startCloser()
+		assert.Eventually(t, fs.closed.Load, 5*time.Second, time.Millisecond)
+		proceedOnce.Do(func() { close(proceed) })
+		finishOnce.Do(func() { close(finish) })
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("temporary file service cleanup did not finish")
+			return
+		}
+		tmpServiceMu.Lock()
+		if tmpService == fs {
+			tmpService = nil
+		}
+		tmpServiceMu.Unlock()
+	})
 	instances := make(chan *TmpFileService, 8)
 	errs := make(chan error, 8)
 	for i := 0; i < cap(instances); i++ {
@@ -118,32 +146,26 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 	}
 
 	entered := make(chan struct{})
-	proceed := make(chan struct{})
 	type constructorResult struct {
 		fs  *TmpFileService
 		err error
 	}
 	result := make(chan constructorResult, 1)
-	var enteredOnce, proceedOnce sync.Once
-	t.Cleanup(func() {
-		proceedOnce.Do(func() { close(proceed) })
-		fs.Close(ctx)
-		tmpServiceMu.Lock()
-		if tmpService == fs {
-			tmpService = nil
-		}
-		tmpServiceMu.Unlock()
-	})
+	var enteredOnce sync.Once
 	app, err := fs.GetOrCreateApp(&AppConfig{
 		Name: "constructor-during-gc",
 		GCFn: func(string, FileService) (bool, error) {
 			enteredOnce.Do(func() { close(entered) })
 			<-proceed
 			instance, err := NewTmpFileService("TMP", root, time.Millisecond)
+			if err == nil {
+				instance.Close(ctx)
+			}
 			select {
 			case result <- constructorResult{fs: instance, err: err}:
 			default:
 			}
+			<-finish
 			return false, nil
 		},
 	})
@@ -156,11 +178,7 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("temporary file GC did not start")
 	}
-	done := make(chan struct{})
-	go func() {
-		fs.Close(ctx)
-		close(done)
-	}()
+	startCloser()
 	require.Eventually(t, fs.closed.Load, 5*time.Second, time.Millisecond)
 	proceedOnce.Do(func() { close(proceed) })
 	select {
@@ -168,8 +186,14 @@ func TestTmpSingletonCloseDoesNotWaitForGCConstructor(t *testing.T) {
 		require.NoError(t, result.err)
 		require.Same(t, fs, result.fs, "a closing singleton must not be replaced while another holder may still reference it")
 	case <-time.After(5 * time.Second):
-		t.Fatal("constructor waited for the GC callback that called it")
+		t.Fatal("GC callback could not return from construction and repeated Close")
 	}
+	select {
+	case <-done:
+		t.Fatal("first Close returned while the GC callback was still active")
+	default:
+	}
+	finishOnce.Do(func() { close(finish) })
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):

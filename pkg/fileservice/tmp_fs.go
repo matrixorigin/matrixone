@@ -41,8 +41,7 @@ func RegisterAppConfig(appConfig *AppConfig) {
 }
 
 type TmpFileService struct {
-	closed    atomic.Bool
-	closeOnce sync.Once
+	closed atomic.Bool
 	FileService
 	apps   map[string]*AppFS
 	appsMu sync.RWMutex
@@ -192,14 +191,17 @@ func (fs *TmpFileService) tmpFileServiceGCTicker(ctx context.Context) {
 	}
 }
 
+// Close waits for GC if it starts the shutdown. A concurrent or repeated call
+// returns immediately, even if the first call is still waiting. A GC callback
+// must not be the first caller because it would wait for itself to finish.
 func (fs *TmpFileService) Close(ctx context.Context) {
-	fs.closeOnce.Do(func() {
-		fs.closed.Store(true)
-		fs.cancel()
-		fs.wg.Wait()
-		fs.FileService.Close(ctx)
-		logutil.Info("fs.tmp.close")
-	})
+	if !fs.closed.CompareAndSwap(false, true) {
+		return
+	}
+	fs.cancel()
+	fs.wg.Wait()
+	fs.FileService.Close(ctx)
+	logutil.Info("fs.tmp.close")
 }
 
 func (fs *TmpFileService) init() {

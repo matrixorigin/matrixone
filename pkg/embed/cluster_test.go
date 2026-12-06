@@ -707,7 +707,7 @@ func TestClusterPortLeasesAreExclusive(t *testing.T) {
 
 	second, err := acquireClusterPortLease()
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, second.lock.Close()) })
+	t.Cleanup(func() { require.NoError(t, second.release()) })
 
 	require.NotEqual(t, first.base, second.base)
 	if first.base < second.base {
@@ -724,9 +724,12 @@ func TestClusterPortLeasesAreExclusive(t *testing.T) {
 	require.NoError(t, firstCluster.releasePortLeaseLocked())
 	contender, locked, err := tryAcquireClusterPortLease(first.base)
 	require.NoError(t, err)
+	if contender != nil {
+		t.Cleanup(func() { require.NoError(t, contender.release()) })
+	}
 	require.True(t, locked)
 	require.Error(t, firstCluster.ensurePortLeaseLocked())
-	require.NoError(t, contender.lock.Close())
+	require.NoError(t, contender.release())
 	require.NoError(t, firstCluster.ensurePortLeaseLocked())
 	nextPort, err := firstCluster.nextBasePort()
 	require.NoError(t, err)
@@ -1098,6 +1101,14 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 		state:    started,
 		services: []*operator{firstOp, secondOp},
 	}
+	lease, err := acquireClusterPortLease()
+	require.NoError(t, err)
+	c.portLease = lease
+	base := lease.base
+	t.Cleanup(func() {
+		second.closeErr = nil
+		require.NoError(t, c.Close())
+	})
 	admission, err := clusteradmission.Acquire(context.Background())
 	require.NoError(t, err)
 	c.testAdmission = admission
@@ -1109,6 +1120,12 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	require.Zero(t, secondFS.closeCount.Load(), "failed service may still use its file service")
 	require.Equal(t, stopped, c.state)
 	require.NotNil(t, c.testAdmission)
+	blocked, locked, err := tryAcquireClusterPortLease(base)
+	require.NoError(t, err)
+	if blocked != nil {
+		t.Cleanup(func() { require.NoError(t, blocked.release()) })
+	}
+	require.False(t, locked, "failed Close must retain the port range")
 
 	second.closeErr = nil
 	require.NoError(t, c.Close())
@@ -1116,6 +1133,13 @@ func TestClusterCloseContinuesAfterServiceError(t *testing.T) {
 	require.Equal(t, int32(2), second.closeCount.Load())
 	require.Equal(t, int32(1), secondFS.closeCount.Load())
 	require.Nil(t, c.testAdmission)
+	contender, locked, err := tryAcquireClusterPortLease(base)
+	require.NoError(t, err)
+	if contender != nil {
+		t.Cleanup(func() { require.NoError(t, contender.release()) })
+	}
+	require.True(t, locked, "successful retry must release the port range")
+	require.NoError(t, contender.release())
 }
 
 func TestNonTestingOperatorClosesFSOnServiceError(t *testing.T) {

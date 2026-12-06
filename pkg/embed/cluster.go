@@ -48,6 +48,10 @@ var (
 	portLeaseSpan = uint64(1000)
 
 	clusterID = getInitValue("mo-test.cluster")
+
+	// Keep acquired file locks alive until explicit release, even if a caller
+	// drops a cluster whose services could not be stopped.
+	activePortLeases sync.Map // map[*clusterPortLease]struct{}
 )
 
 const (
@@ -60,6 +64,14 @@ type clusterPortLease struct {
 	base uint64
 	next atomic.Uint64
 	lock *flock.Flock
+}
+
+func (l *clusterPortLease) release() error {
+	if err := l.lock.Close(); err != nil {
+		return err
+	}
+	activePortLeases.Delete(l)
+	return nil
 }
 
 type cluster struct {
@@ -95,6 +107,8 @@ type cluster struct {
 	}
 }
 
+// NewCluster reserves a port range. The caller must Close the returned cluster,
+// including when it is never started or is returned alongside an error.
 func NewCluster(
 	opts ...Option,
 ) (Cluster, error) {
@@ -610,6 +624,7 @@ func tryAcquireClusterPortLease(base uint64) (*clusterPortLease, bool, error) {
 	}
 	lease := &clusterPortLease{base: base, lock: fl}
 	lease.next.Store(base)
+	activePortLeases.Store(lease, struct{}{})
 	return lease, true, nil
 }
 
@@ -736,7 +751,7 @@ func (c *cluster) releasePortLeaseLocked() error {
 		return nil
 	}
 	c.portLeaseNext = c.portLease.next.Load()
-	err := c.portLease.lock.Close()
+	err := c.portLease.release()
 	if err == nil {
 		c.portLease = nil
 	}
