@@ -51,3 +51,74 @@ func TestPrefixInSerializedCandidatesUseTupleOverload(t *testing.T) {
 		require.Equal(t, int32(types.T_tuple), expr.GetF().Args[1].Typ.Id)
 	})
 }
+
+func TestPrefixInRowDependentListUsesRowFunction(t *testing.T) {
+	ctx := context.Background()
+	rowFunction, err := function.GetFunctionByName(ctx, "prefix_in_row", []types.Type{
+		types.T_varchar.ToType(), types.T_varchar.ToType(), types.T_varchar.ToType(),
+	})
+	require.NoError(t, err)
+	scalar, err := function.GetFunctionByName(ctx, "prefix_in", []types.Type{
+		types.T_varchar.ToType(), types.T_varchar.ToType(),
+	})
+	require.NoError(t, err)
+	tuple, err := function.GetFunctionByName(ctx, "prefix_in", []types.Type{
+		types.T_varchar.ToType(), {Oid: types.T_tuple},
+	})
+	require.NoError(t, err)
+	left := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 0)
+	candidate := GetColExpr(planpb.Type{Id: int32(types.T_varchar)}, 0, 1)
+
+	t.Run("two_elements_use_row_function", func(t *testing.T) {
+		rhs := &planpb.Expr{
+			Typ: left.Typ,
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
+				candidate, MakePlan2StringConstExprWithType("never"),
+			}}},
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
+		require.Len(t, expr.GetF().Args, 3)
+		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+	})
+
+	t.Run("single_element_uses_row_function", func(t *testing.T) {
+		rhs := &planpb.Expr{
+			Typ:  left.Typ,
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{candidate}}},
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
+		require.Len(t, expr.GetF().Args, 2)
+		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+	})
+
+	t.Run("scalar_uses_row_function", func(t *testing.T) {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, candidate})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in_row", expr.GetF().Func.ObjName)
+		require.Equal(t, rowFunction.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+	})
+
+	t.Run("constant_scalar_keeps_prefix_in", func(t *testing.T) {
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, MakePlan2StringConstExprWithType("a")})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in", expr.GetF().Func.ObjName)
+		require.Equal(t, scalar.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+	})
+
+	t.Run("fixed_literals_keep_shared_set", func(t *testing.T) {
+		rhs := &planpb.Expr{
+			Typ: planpb.Type{Id: int32(types.T_tuple)},
+			Expr: &planpb.Expr_List{List: &planpb.ExprList{List: []*planpb.Expr{
+				MakePlan2StringConstExprWithType("a"), MakePlan2StringConstExprWithType("z"),
+			}}},
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in", []*Expr{left, rhs})
+		require.NoError(t, err)
+		require.Equal(t, "prefix_in", expr.GetF().Func.ObjName)
+		require.Equal(t, tuple.GetEncodedOverloadID(), expr.GetF().Func.Obj)
+	})
+}

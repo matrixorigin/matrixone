@@ -66,6 +66,22 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 		require.Equal(t, want, like, "independent per-row LIKE oracle")
 		require.Equal(t, want, got, "prefix_in must use the current row's scalar RHS")
 
+		listRows, err := db.QueryContext(ctx, "select id,prefix_in(k,(p,'never')),prefix_in(k,('never',p)) from prefix_row_scalar.t order by id")
+		require.NoError(t, err)
+		defer listRows.Close()
+		gotForward := make(map[int]sql.NullBool)
+		gotReversed := make(map[int]sql.NullBool)
+		for listRows.Next() {
+			var id int
+			var forward, reversed sql.NullBool
+			require.NoError(t, listRows.Scan(&id, &forward, &reversed))
+			gotForward[id] = forward
+			gotReversed[id] = reversed
+		}
+		require.NoError(t, listRows.Err())
+		require.Equal(t, want, gotForward, "row-dependent list must not reuse the first row")
+		require.Equal(t, want, gotReversed, "list order must not change row-dependent semantics")
+
 		queryIDs := func(query string) []int {
 			t.Helper()
 			rows, err := db.QueryContext(ctx, query)
@@ -89,6 +105,10 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 			{name: "where_not", query: "select id from prefix_row_scalar.t where not prefix_in(k,p) order by id", want: []int{3}},
 			{name: "is_null", query: "select id from prefix_row_scalar.t where prefix_in(k,p) is null order by id", want: []int{2}},
 			{name: "correlated_rebind", query: "select a.id from prefix_row_scalar.t a where exists (select 1 from prefix_row_scalar.t b where b.id=a.id and prefix_in(a.k,b.p)) order by a.id", want: []int{1, 4}},
+			{name: "row_list_where", query: "select id from prefix_row_scalar.t where prefix_in(k,(p,'never')) order by id", want: []int{1, 4}},
+			{name: "row_list_where_not", query: "select id from prefix_row_scalar.t where not prefix_in(k,(p,'never')) order by id", want: []int{3}},
+			{name: "row_list_is_null", query: "select id from prefix_row_scalar.t where prefix_in(k,(p,'never')) is null order by id", want: []int{2}},
+			{name: "row_list_correlated_rebind", query: "select a.id from prefix_row_scalar.t a where exists (select 1 from prefix_row_scalar.t b where b.id=a.id and prefix_in(a.k,(b.p,'never'))) order by a.id", want: []int{1, 4}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				require.Equal(t, tc.want, queryIDs(tc.query))

@@ -121,7 +121,7 @@ func TestPrefixInScalarRowSemantics(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(len(tc.lhsValues)))
-			require.NoError(t, newImplPrefixIn().doPrefixInScalar(
+			require.NoError(t, prefixInRowList(
 				[]*vector.Vector{lhs, rhs}, result, proc, len(tc.lhsValues), nil,
 			))
 			actual := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
@@ -136,7 +136,7 @@ func TestPrefixInScalarRowSemantics(t *testing.T) {
 func TestPrefixInScalarConstantRHSRebind(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	defer proc.Free()
-	op := newImplPrefixIn()
+
 	for _, tc := range []struct {
 		name     string
 		lhs      string
@@ -166,7 +166,7 @@ func TestPrefixInScalarConstantRHSRebind(t *testing.T) {
 			result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 			defer result.Free()
 			require.NoError(t, result.PreExtendAndReset(3))
-			require.NoError(t, op.doPrefixInScalar(
+			require.NoError(t, prefixInRowList(
 				[]*vector.Vector{lhs, rhs}, result, proc, 3, nil,
 			))
 			actual := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
@@ -188,7 +188,7 @@ func TestPrefixInScalarEmptyInput(t *testing.T) {
 	result := vector.NewFunctionResultWrapper(types.T_bool.ToType(), proc.Mp())
 	defer result.Free()
 	require.NoError(t, result.PreExtendAndReset(0))
-	require.NoError(t, newImplPrefixIn().doPrefixInScalar(
+	require.NoError(t, prefixInRowList(
 		[]*vector.Vector{lhs, rhs}, result, proc, 0, nil,
 	))
 }

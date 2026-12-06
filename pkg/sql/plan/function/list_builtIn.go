@@ -3096,7 +3096,7 @@ var supportedStringBuiltIns = []FuncNew{
 					return types.T_bool.ToType()
 				},
 				newOp: func() executeLogicOfOverload {
-					return newImplPrefixIn().doPrefixInScalar
+					return newImplPrefixIn().doPrefixIn
 				},
 			},
 			{
@@ -3107,6 +3107,40 @@ var supportedStringBuiltIns = []FuncNew{
 				},
 				newOp: func() executeLogicOfOverload {
 					return newImplPrefixIn().doPrefixIn
+				},
+			},
+		},
+	},
+
+	// function `prefix_in_row`
+	{
+		functionId: PREFIX_IN_ROW,
+		class:      plan.Function_STRICT | plan.Function_ZONEMAPPABLE,
+		layout:     STANDARD_FUNCTION,
+		checkFn: func(overloads []overload, inputs []types.Type) checkResult {
+			if len(inputs) == 2 {
+				return fixedDirectlyTypeMatch(overloads, inputs)
+			}
+			if len(inputs) < 2 {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			for _, input := range inputs {
+				if input.Oid != types.T_varchar {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
+			}
+			return newCheckResultWithSuccess(0)
+		},
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return prefixInRowList
 				},
 			},
 		},

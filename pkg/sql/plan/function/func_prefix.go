@@ -132,49 +132,46 @@ func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
 	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
 }
 
-func (op *implPrefixIn) doPrefixInScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+func prefixInRowList(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
 	if length == 0 {
 		return nil
 	}
-	resultNulls := result.GetResultVector().GetNulls()
-	lvec, rvec := parameters[0], parameters[1]
-	if lvec.IsConstNull() || rvec.AllNull() {
-		resultNulls.AddRange(0, uint64(length))
-		return nil
-	}
-	if rvec.IsConst() {
-		// A scalar constant may be rebound to a different value between
-		// correlated invocations. Tuple candidates keep their cached set.
-		op.ready = false
-		return op.doPrefixIn(parameters, result, proc, length, selectList)
-	}
-
 	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
-	rcol, rarea := vector.MustVarlenaRawData(rvec)
-	if lvec.IsConst() {
-		lval := lvec.GetBytesAt(0)
-		for i := range length {
-			if rvec.IsNull(uint64(i)) {
-				res[i] = false
-				resultNulls.Add(uint64(i))
-				continue
-			}
-			res[i] = bytes.HasPrefix(lval, rcol[i].GetByteSlice(rarea))
-		}
-		return nil
+	resultNulls := result.GetResultVector().GetNulls()
+	lhs := vector.GenerateFunctionStrParameter(parameters[0])
+	lhsValue := lhs.GetStrValue
+	candidates := make([]func(uint64) ([]byte, bool), len(parameters)-1)
+	for i, parameter := range parameters[1:] {
+		candidate := vector.GenerateFunctionStrParameter(parameter)
+		candidates[i] = candidate.GetStrValue
 	}
 
-	lcol, larea := vector.MustVarlenaRawData(lvec)
-	for i := range length {
-		if lvec.IsNull(uint64(i)) || rvec.IsNull(uint64(i)) {
+	for i := 0; i < length; i++ {
+		row := uint64(i)
+		lval, lnull := lhsValue(row)
+		if lnull {
 			res[i] = false
-			resultNulls.Add(uint64(i))
+			resultNulls.Add(row)
 			continue
 		}
-		res[i] = bytes.HasPrefix(
-			lcol[i].GetByteSlice(larea),
-			rcol[i].GetByteSlice(rarea),
-		)
+
+		hasNull := false
+		matched := false
+		for _, candidate := range candidates {
+			rval, rnull := candidate(row)
+			if rnull {
+				hasNull = true
+				continue
+			}
+			if bytes.HasPrefix(lval, rval) {
+				matched = true
+				break
+			}
+		}
+		res[i] = matched
+		if !matched && hasNull {
+			resultNulls.Add(row)
+		}
 	}
 	return nil
 }

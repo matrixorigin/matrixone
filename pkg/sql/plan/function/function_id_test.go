@@ -747,7 +747,8 @@ var predefinedFunids = map[int]int{
 	UNCOMPRESS_V2:               640,
 	IVF_F32_L2_SCORE:            641,
 	INDEX_PREFIX_FREQUENCIES:    642,
-	FUNCTION_END_NUMBER:         643,
+	PREFIX_IN_ROW:               643,
+	FUNCTION_END_NUMBER:         644,
 }
 
 func Test_funids(t *testing.T) {
