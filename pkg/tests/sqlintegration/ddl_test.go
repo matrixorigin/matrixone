@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
@@ -40,6 +41,35 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/tests/testutils"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 )
+
+func TestCreateTableMultiplePrimaryKeyWireError(t *testing.T) {
+	runSQLIntegration(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		cn, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		require.NoError(t, err)
+		defer db.Close()
+
+		const schema = "multiple_pk_wire"
+		execSQLRequire(t, ctx, db, "create database "+schema)
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+schema)
+		for _, tc := range []struct{ name, columns string }{
+			{"column_column", "a int primary key, b int primary key"},
+			{"column_constraint", "a int primary key, b int, primary key (b)"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := db.ExecContext(ctx, "create table "+schema+"."+tc.name+" ("+tc.columns+")")
+				var serverErr *mysql.MySQLError
+				require.ErrorAs(t, err, &serverErr)
+				require.Equal(t, uint16(1068), serverErr.Number)
+				require.Equal(t, "42000", string(serverErr.SQLState[:]))
+			})
+		}
+		execSQLRequire(t, ctx, db, "create table "+schema+".composite (a int, b int, primary key (a,b))")
+	})
+}
 
 func TestCreateAndDropPitr(t *testing.T) {
 	runSQLIntegration(t,

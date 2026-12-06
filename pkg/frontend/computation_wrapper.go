@@ -2721,7 +2721,7 @@ func preparedJSONConcreteTypeAllowed(
 	case types.T_char, types.T_varchar, types.T_text:
 		return false
 	default:
-		return true
+		return !concreteType.IsRune() // a RuneX is a CHAR(N) / VARCHAR(N)
 	}
 }
 

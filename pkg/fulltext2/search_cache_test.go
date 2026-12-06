@@ -16,6 +16,7 @@ package fulltext2
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
@@ -47,7 +48,16 @@ func TestConcurrentSearchQuery(t *testing.T) {
 	tail := loadedSeg(t, tb)
 	tail.Recency = 1
 
-	idx := NewIndex([]*Segment{base, tail}, nil)
+	segments := []*Segment{base, tail}
+	for i := int64(5); len(segments) < 8; i++ {
+		b := NewBuilder(fmt.Sprintf("tail-%d", i), int32(types.T_int64))
+		feed(t, b, i, "quick", "brown", "fox")
+		segments = append(segments, loadedSeg(t, b))
+	}
+	serial := NewIndex(segments, nil)
+	serial.threadsSearch = 1
+	parallel := *serial
+	parallel.threadsSearch = 8
 
 	type query struct {
 		pattern string
@@ -64,14 +74,13 @@ func TestConcurrentSearchQuery(t *testing.T) {
 		{"lazy", false},            // term hitting both segments
 	}
 
-	// Single-threaded baseline: the canonical (pk-set) answer for each query.
-	baseline := make([]map[any]struct{}, len(queries))
+	baseline := make([]map[any]uint32, len(queries))
 	for i, q := range queries {
-		res, err := idx.SearchQuery([]byte(q.pattern), q.boolean, ParserDefault, BM25, 100, nil)
+		res, err := serial.SearchQuery([]byte(q.pattern), q.boolean, ParserDefault, BM25, 100, nil)
 		require.NoError(t, err, "baseline %q", q.pattern)
-		m := make(map[any]struct{}, len(res))
+		m := make(map[any]uint32, len(res))
 		for _, r := range res {
-			m[r.Pk] = struct{}{}
+			m[r.Pk] = math.Float32bits(r.Score)
 		}
 		baseline[i] = m
 	}
@@ -85,7 +94,7 @@ func TestConcurrentSearchQuery(t *testing.T) {
 			defer wg.Done()
 			for it := 0; it < iters; it++ {
 				q := queries[it%len(queries)]
-				res, err := idx.SearchQuery([]byte(q.pattern), q.boolean, ParserDefault, BM25, 100, nil)
+				res, err := parallel.SearchQuery([]byte(q.pattern), q.boolean, ParserDefault, BM25, 100, nil)
 				if err != nil {
 					errCh <- fmt.Errorf("query %q: %w", q.pattern, err)
 					return
@@ -96,8 +105,8 @@ func TestConcurrentSearchQuery(t *testing.T) {
 					return
 				}
 				for _, r := range res {
-					if _, ok := want[r.Pk]; !ok {
-						errCh <- fmt.Errorf("query %q: unexpected pk %v", q.pattern, r.Pk)
+					if bits, ok := want[r.Pk]; !ok || bits != math.Float32bits(r.Score) {
+						errCh <- fmt.Errorf("query %q: unexpected pk or score %v %g", q.pattern, r.Pk, r.Score)
 						return
 					}
 				}

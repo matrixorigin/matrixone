@@ -23,11 +23,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 )
 
-// pushDownGroupedSums delays dimension payload construction until after a
+// pushDownGroupedMeasures delays dimension payload construction until after a
 // narrow partial aggregation. The final grouping is retained: distinct primary
 // keys may still have identical dimension attributes. Estimates decide only
 // profitability; total exact arguments and the join domain prove legality.
-func (builder *QueryBuilder) pushDownGroupedSums(rootID int32) int32 {
+func (builder *QueryBuilder) pushDownGroupedMeasures(rootID int32) int32 {
 	if builder.optimizerHints != nil && builder.optimizerHints.aggPushDown != 0 {
 		return rootID
 	}
@@ -74,7 +74,7 @@ func (builder *QueryBuilder) pushDownGroupedSums(rootID int32) int32 {
 			return id
 		}
 		for side := range join.Children {
-			if result, ok := builder.pushGroupedSumSide(n, join, side, outputs); ok {
+			if result, ok := builder.pushGroupedMeasureSide(n, join, side, outputs); ok {
 				return result
 			}
 		}
@@ -87,7 +87,7 @@ func (builder *QueryBuilder) pushDownGroupedSums(rootID int32) int32 {
 	return rootID
 }
 
-func (builder *QueryBuilder) pushGroupedSumSide(
+func (builder *QueryBuilder) pushGroupedMeasureSide(
 	agg, join *plan.Node, side int, outputs map[[2]int32]*plan.Expr,
 ) (int32, bool) {
 	fact := builder.qry.Nodes[join.Children[side]]
@@ -148,6 +148,11 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 	if !containsAllSQLEqualityCompatiblePKs(dimKeys, dim.TableDef) {
 		return 0, false
 	}
+	if len(pk) == 1 && len(keys) == 1 {
+		if id, ok := builder.pushKeyedLookupAfterCount(agg, join, fact, dim, side, keys[0], dimKeys[0], factTags, outputs); ok {
+			return id, true
+		}
+	}
 	joinKeyCount := len(keys)
 	for _, group := range agg.GroupBy {
 		col := group.GetCol()
@@ -155,21 +160,15 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 			return 0, false
 		}
 	}
-	for _, sum := range agg.AggList {
-		fn := sum.GetF()
-		if fn == nil || fn.Func == nil || fn.Func.ObjName != "sum" || len(fn.Args) != 1 ||
-			uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
-			fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE ||
-			!canonicalBoundFunction(builder.GetContext(), sum, "sum") {
-			return 0, false
-		}
-		arg := fn.Args[0]
-		if !types.T(arg.Typ.Id).IsDecimal() || arg.Typ.Width > 38 ||
-			sum.Typ.Width < arg.Typ.Width+20 {
-			return 0, false
-		}
-		if _, total := builder.groupedSumIntegerDigits(arg, factTags); !total {
-			return 0, false
+	partials := agg.AggList
+	var guards []dimSumGuard
+	for _, measure := range agg.AggList {
+		if !builder.canPreaggregateMeasure(measure, factTags) {
+			partials, guards = builder.factorDimGuardedSums(agg, dim, fact, factTags)
+			if guards == nil {
+				return 0, false
+			}
+			break
 		}
 	}
 	// The dimension's unique domain bounds the complete fact join-key tuple,
@@ -188,6 +187,31 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 	var wideTypes, keyTypes []plan.Type
 	for _, group := range agg.GroupBy {
 		wideTypes = append(wideTypes, group.Typ)
+	}
+	if guards != nil {
+		// Orphans also enter a group before the lookup; the dimension's size
+		// cannot stand in for distinct fact keys here.
+		groups = 1
+		for _, key := range keys {
+			ndv := getExprNdv(key, builder)
+			if !(ndv >= 1) || math.IsInf(ndv, 0) {
+				return 0, false
+			}
+			groups = min(fact.Stats.Outcnt, groups*(ndv+1))
+		}
+		seen := make(map[[2]int32]bool)
+		for _, group := range agg.GroupBy {
+			c := group.GetCol()
+			seen[[2]int32{c.RelPos, c.ColPos}] = true
+		}
+		for _, guard := range guards {
+			c := guard.column.GetCol()
+			k := [2]int32{c.RelPos, c.ColPos}
+			if !seen[k] {
+				seen[k] = true
+				wideTypes = append(wideTypes, guard.column.Typ)
+			}
+		}
 	}
 	for _, key := range keys {
 		keyTypes = append(keyTypes, key.Typ)
@@ -214,15 +238,28 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 		project = append(project, GetColExpr(group.Typ, finalTags[0], int32(i)))
 		localRefs[[2]int32{agg.BindingTags[0], int32(i)}] = project[i]
 	}
-	for i, sum := range agg.AggList {
+	for i, measure := range agg.AggList {
 		var err error
-		merged[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "sum",
-			[]*plan.Expr{GetColExpr(sum.Typ, partialTags[1], int32(i))})
+		pos := i
+		if guards != nil {
+			pos = guards[i].partial
+		}
+		arg := GetColExpr(partials[pos].Typ, partialTags[1], int32(pos))
+		if guards != nil {
+			arg, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "case", []*plan.Expr{
+				DeepCopyExpr(guards[i].predicate), arg, makePlan2NullConstExprWithType(),
+			})
+			if err != nil || !samePlanType(arg.Typ, partials[pos].Typ) {
+				return 0, false
+			}
+		}
+		merged[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), measure.GetF().Func.ObjName,
+			[]*plan.Expr{arg})
 		if err != nil {
 			return 0, false
 		}
 		restored, err := appendCastBeforeExpr(builder.GetContext(),
-			GetColExpr(merged[i].Typ, finalTags[1], int32(i)), sum.Typ)
+			GetColExpr(merged[i].Typ, finalTags[1], int32(i)), measure.Typ)
 		if err != nil {
 			return 0, false
 		}
@@ -232,7 +269,7 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 	ctx := builder.ctxByNode[agg.NodeId]
 	partialID := builder.appendNode(&plan.Node{
 		NodeType: plan.Node_AGG, Children: []int32{fact.NodeId}, BindingTags: partialTags,
-		GroupBy: keys, AggList: DeepCopyExprList(agg.AggList), SpillMem: builder.aggSpillMem,
+		GroupBy: keys, AggList: DeepCopyExprList(partials), SpillMem: builder.aggSpillMem,
 	}, ctx)
 	join.Children[side] = partialID
 	replaceColumnsForExprList(join.OnList, keyRefs)
@@ -256,6 +293,36 @@ func (builder *QueryBuilder) pushGroupedSumSide(
 		BindingTags: []int32{projectTag}, ProjectList: project,
 	}, ctx)
 	return projectID, true
+}
+
+func (builder *QueryBuilder) canPreaggregateMeasure(measure *plan.Expr, factTags map[int32]bool) bool {
+	fn := measure.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 1 || fn.Args[0] == nil ||
+		uint64(fn.Func.Obj)&function.Distinct != 0 || len(fn.AggConfig) != 0 ||
+		fn.AggConfigType != plan.AggregateConfigType_AGG_CONFIG_NONE {
+		return false
+	}
+	arg := fn.Args[0]
+	switch fn.Func.ObjName {
+	case "sum":
+		if !types.T(arg.Typ.Id).IsDecimal() || arg.Typ.Width > 38 || measure.Typ.Width < arg.Typ.Width+20 {
+			return false
+		}
+		if _, total := builder.groupedSumIntegerDigits(arg, factTags); !total {
+			return false
+		}
+	case "min", "max":
+		// Extrema of exact values combine without widening or reordering errors.
+		// A direct column cannot introduce a new error on an unmatched fact row.
+		col := arg.GetCol()
+		if col == nil || !factTags[col.RelPos] || arg.PreparedNumeric != nil || arg.AuxId < 0 ||
+			!(types.T(arg.Typ.Id).IsInteger() || validDecimalPlanType(arg.Typ)) {
+			return false
+		}
+	default:
+		return false
+	}
+	return canonicalBoundFunction(builder.GetContext(), measure, fn.Func.ObjName)
 }
 
 func (builder *QueryBuilder) groupedSumKeyIsConstant(id int32, key *plan.Expr) bool {

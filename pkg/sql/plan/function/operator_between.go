@@ -30,6 +30,9 @@ func betweenImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	if isMixedDatetimeTimestampTypes(parameters) {
 		return opBetweenDatetimeTimestamp(parameters, rs, proc, length)
 	}
+	if paramType.Oid.IsRune() {
+		return runeBetween(parameters, rs, proc, length)
+	}
 	switch paramType.Oid {
 	case types.T_bool:
 		return opBetweenBool(parameters, rs, proc, length)
@@ -646,6 +649,15 @@ func inRangeImpl(parameters []*vector.Vector, result vector.FunctionResultWrappe
 	switch paramType.Oid {
 	case types.T_bool:
 		return inRangeBool(parameters, rs, proc, length)
+
+	case types.T_rune1:
+		return inRangeFixedWithFunc(parameters, rs, proc, length, types.RuneCompare[types.Rune1])
+	case types.T_rune2:
+		return inRangeFixedWithFunc(parameters, rs, proc, length, types.RuneCompare[types.Rune2])
+	case types.T_rune3:
+		return inRangeFixedWithFunc(parameters, rs, proc, length, types.RuneCompare[types.Rune3])
+	case types.T_rune4:
+		return inRangeFixedWithFunc(parameters, rs, proc, length, types.RuneCompare[types.Rune4])
 
 	case types.T_bit:
 		return inRangeFixed[uint64](parameters, rs, proc, length)

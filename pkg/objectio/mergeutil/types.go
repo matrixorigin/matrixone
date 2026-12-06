@@ -130,7 +130,11 @@ func MergeSortBatches(
 		ds := &fixedDataSlice[types.Rowid]{getFixedCols[types.Rowid](batches, sortKeyIdx)}
 		merge = newMerge(sort.RowidLess, ds, nulls)
 	default:
-		panic(fmt.Sprintf("invalid type: %s", batches[0].Vecs[sortKeyIdx].GetType()))
+		ds, ok := newRawFixedDataSlice(batches, sortKeyIdx)
+		if !ok {
+			panic(fmt.Sprintf("invalid type: %s", batches[0].Vecs[sortKeyIdx].GetType()))
+		}
+		merge = newMerge(ds.less(), ds, nulls)
 	}
 	// NaN does not define a total order, so keep floating-point inputs on the
 	// existing comparison path. For all totally ordered key types, disjoint

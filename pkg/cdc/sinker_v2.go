@@ -707,19 +707,19 @@ func cdcTargetColumnTypeMatches(source plan.Type, target, sinkType string, numer
 }
 
 func expectedCDCTargetCollation(typ plan.Type) string {
-	switch types.T(typ.Id) {
-	case types.T_char, types.T_varchar, types.T_text:
-		switch typ.Charset {
-		case uint32(types.CharsetLegacy), uint32(types.CharsetUTF8MB4Bin):
-			return "utf8mb4_bin"
-		case uint32(types.CharsetUTF8):
-			return "utf8mb4_general_ci"
-		case uint32(types.CharsetBinary):
-			return "binary"
-		}
-		return "unsupported source collation"
+	// a RuneX column is the CHAR(N) / VARCHAR(N) it stands for
+	if id := types.T(typ.Id); id != types.T_char && id != types.T_varchar && id != types.T_text && !id.IsRune() {
+		return ""
 	}
-	return ""
+	switch typ.Charset {
+	case uint32(types.CharsetLegacy), uint32(types.CharsetUTF8MB4Bin):
+		return "utf8mb4_bin"
+	case uint32(types.CharsetUTF8):
+		return "utf8mb4_general_ci"
+	case uint32(types.CharsetBinary):
+		return "binary"
+	}
+	return "unsupported source collation"
 }
 
 // NewMysqlSinker2 creates a new improved MySQL sinker

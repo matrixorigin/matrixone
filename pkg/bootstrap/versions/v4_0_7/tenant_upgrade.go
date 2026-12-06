@@ -17,10 +17,12 @@ package v4_0_7
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_6"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"go.uber.org/zap"
 )
 
 // TenantUpgradeRunner owns the transaction. false means another worker already
@@ -31,6 +33,39 @@ type TenantUpgradeRunner func(operation string, limit uint64, adjustable bool, w
 // upgrades. Supplied transactions retain atomicity; service-owned transactions
 // commit each operation. No durable progress exists beyond the account version.
 func (v *versionHandle) UpgradeTenant(ctx context.Context, accountID int32, objectLimit uint64, run TenantUpgradeRunner) (bool, error) {
+	// The legacy entries already log their durations. Time the paged runner at
+	// its transaction boundary too, but emit only slow or failed operations so
+	// ordinary tenant logins do not produce one log line per page.
+	timedRun := run
+	run = func(operation string, limit uint64, adjustable bool, work func(executor.TxnExecutor) error) (bool, error) {
+		cn := ""
+		start := time.Now()
+		active, err := timedRun(operation, limit, adjustable, func(tx executor.TxnExecutor) error {
+			cn = tx.Txn().TxnOptions().CN
+			return work(tx)
+		})
+		duration := time.Since(start)
+		if err == nil && duration < time.Second {
+			return active, nil
+		}
+		fields := []zap.Field{
+			zap.String("version", v.Metadata().Version),
+			zap.Int32("tenantId", accountID),
+			zap.String("operation", operation),
+			zap.Uint64("objectLimit", limit),
+			zap.Bool("adjustable", adjustable),
+			zap.Bool("active", active),
+			zap.Duration("duration", duration),
+		}
+		logger := versions.StrictServiceLogger(cn)
+		if err != nil {
+			logger.Error("tenant upgrade operation failed", append(fields, zap.Error(err))...)
+			return active, err
+		}
+		logger.Info("slow tenant upgrade operation", fields...)
+		return active, nil
+	}
+
 	for index := 0; index < v.TenantUpgradeEntryCount(); index++ {
 		var cursor TenantPageCursor
 		for {
