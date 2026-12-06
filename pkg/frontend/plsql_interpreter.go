@@ -498,9 +498,12 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (SpStatus, error)
 		interpreter.ses.Info(interpreter.ctx, "current scope level: "+strconv.Itoa(len(*interpreter.varScope)))
 		// recursively execute
 		for _, innerSt := range st.Stmts {
-			_, err := interpreter.interpret(innerSt)
+			status, err := interpreter.interpret(innerSt)
 			if err != nil {
 				return SpNotOk, err
+			}
+			if status == SpLeaveLoop || status == SpIterLoop {
+				return status, nil
 			}
 		}
 		return SpOk, nil
