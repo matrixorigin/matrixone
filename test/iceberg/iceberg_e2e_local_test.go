@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"io"
@@ -384,6 +385,8 @@ func TestLocalE2ESetupExecutesExpectedStatements(t *testing.T) {
 		"CREATE EXTERNAL TABLE",
 		"CREATE EXTERNAL TABLE",
 		"CREATE EXTERNAL TABLE",
+		"CREATE EXTERNAL TABLE",
+		"CREATE EXTERNAL TABLE",
 	} {
 		mock.ExpectExec(pattern).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
@@ -418,6 +421,8 @@ func TestLocalE2ECatalogAndMappingCase(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"table"}).
 			AddRow("append_orders").
 			AddRow("partition_orders").
+			AddRow("year_partition_tiny").
+			AddRow("identity_partition_tiny").
 			AddRow("mor_accounts"))
 	mock.ExpectQuery("SHOW CREATE TABLE").
 		WillReturnRows(sqlmock.NewRows([]string{"table", "create"}).AddRow("append_orders", "CREATE EXTERNAL TABLE ..."))
@@ -534,6 +539,8 @@ func TestLocalE2ECatalogAndMappingCaseFailureBranches(t *testing.T) {
 					WillReturnRows(sqlmock.NewRows([]string{"table"}).
 						AddRow("append_orders").
 						AddRow("partition_orders").
+						AddRow("year_partition_tiny").
+						AddRow("identity_partition_tiny").
 						AddRow("mor_accounts"))
 				mock.ExpectQuery("SHOW CREATE TABLE").WillReturnError(errors.New("show create failed"))
 			},
@@ -1067,6 +1074,190 @@ func TestLocalE2EPartitionFilterCase(t *testing.T) {
 	}
 }
 
+func TestLocalE2EYearPartitionDateCase(t *testing.T) {
+	db, mock := newLocalE2ESQLMock(t)
+	defer db.Close()
+
+	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 6))
+	expectYearPartitionDateQueries(mock, yearPartitionDateRows())
+	mock.ExpectQuery("EXPLAIN SELECT").
+		WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("Iceberg: residual_filter=true"))
+
+	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).yearPartitionDateCase(context.Background())
+	if result.Status != "passed" {
+		t.Fatalf("year partition date case failed: %+v", result)
+	}
+	if result.Details["range_repetitions"] != "3" {
+		t.Fatalf("range repetition detail missing: %+v", result.Details)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestLocalE2EYearPartitionDateCaseFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		setup      func(sqlmock.Sqlmock)
+		wantErrSub string
+	}{
+		{
+			name: "query failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT COUNT").WillReturnError(errors.New("date query failed"))
+			},
+			wantErrSub: "date query failed",
+		},
+		{
+			name: "result mismatch",
+			setup: func(mock sqlmock.Sqlmock) {
+				rows := yearPartitionDateRows()
+				rows[0] = []driver.Value{int64(5), int64(155)}
+				expectYearPartitionDateQueries(mock, rows)
+			},
+			wantErrSub: "year partition date filter result mismatch",
+		},
+		{
+			name: "explain query failure",
+			setup: func(mock sqlmock.Sqlmock) {
+				expectYearPartitionDateQueries(mock, yearPartitionDateRows())
+				mock.ExpectQuery("EXPLAIN SELECT").WillReturnError(errors.New("explain query failed"))
+			},
+			wantErrSub: "explain query failed",
+		},
+		{
+			name: "explain semantic marker missing",
+			setup: func(mock sqlmock.Sqlmock) {
+				expectYearPartitionDateQueries(mock, yearPartitionDateRows())
+				mock.ExpectQuery("EXPLAIN SELECT").
+					WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow("Iceberg: residual filter unavailable"))
+			},
+			wantErrSub: "EXPLAIN omitted Iceberg residual filter",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newLocalE2ESQLMock(t)
+			defer db.Close()
+			mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 6))
+			tt.setup(mock)
+
+			result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).yearPartitionDateCase(context.Background())
+			if result.Status != "failed" || !strings.Contains(result.Error, tt.wantErrSub) {
+				t.Fatalf("expected failure containing %q, got %+v", tt.wantErrSub, result)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet expectations: %v", err)
+			}
+		})
+	}
+}
+
+func yearPartitionDateRows() [][]driver.Value {
+	return [][]driver.Value{
+		{int64(6), int64(155)},
+		{int64(1), int64(20)},
+		{int64(2), int64(50)},
+		{int64(2), int64(50)},
+		{int64(2), int64(50)},
+		{int64(2), int64(50)},
+		{int64(1), int64(5)},
+		{int64(1), int64(50)},
+		{int64(0), nil},
+	}
+}
+
+func expectYearPartitionDateQueries(mock sqlmock.Sqlmock, rows [][]driver.Value) {
+	for _, row := range rows {
+		mock.ExpectQuery("SELECT COUNT").
+			WillReturnRows(sqlmock.NewRows([]string{"count", "sum"}).AddRow(row...))
+	}
+}
+
+func TestLocalE2EIdentityPartitionDateCase(t *testing.T) {
+	db, mock := newLocalE2ESQLMock(t)
+	defer db.Close()
+
+	mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
+	expectIdentityPartitionDateQueries(mock)
+	const stats = "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:1"
+	expectIdentityPartitionDateExplains(mock, stats, stats)
+
+	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
+	if result.Status != "passed" {
+		t.Fatalf("identity partition date case failed: %+v", result)
+	}
+	if result.Details["equality_data_files_pruned"] != "1" || result.Details["range_data_files_pruned"] != "1" {
+		t.Fatalf("identity pruning details missing: %+v", result.Details)
+	}
+	if !strings.Contains(result.Details["equality_explain"], "IcebergDataFilesPruned:1") || !strings.Contains(result.Details["range_explain"], "IcebergDataFilesPruned:1") {
+		t.Fatalf("identity explain details missing: %+v", result.Details)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestLocalE2EIdentityPartitionDateCaseRequiresPruningEvidence(t *testing.T) {
+	const pruned = "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:1"
+	tests := []struct {
+		name          string
+		equalityStats string
+		rangeStats    string
+	}{
+		{
+			name:          "equality did not prune",
+			equalityStats: "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:0",
+			rangeStats:    pruned,
+		},
+		{
+			name:          "range did not prune",
+			equalityStats: pruned,
+			rangeStats:    "External IcebergDataFilesSelected:1 IcebergDataFilesPruned:0",
+		},
+		{
+			name:          "runtime statistics missing",
+			equalityStats: "External Scan",
+			rangeStats:    "External Scan",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newLocalE2ESQLMock(t)
+			defer db.Close()
+
+			mock.ExpectExec("INSERT INTO").WillReturnResult(sqlmock.NewResult(0, 3))
+			expectIdentityPartitionDateQueries(mock)
+			expectIdentityPartitionDateExplains(mock, tt.equalityStats, tt.rangeStats)
+
+			result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).identityPartitionDateCase(context.Background())
+			if result.Status != "failed" || !strings.Contains(result.Error, "physical EXPLAIN ANALYZE omitted positive Iceberg selected/pruned counts") {
+				t.Fatalf("expected missing pruning evidence failure, got %+v", result)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet expectations: %v", err)
+			}
+		})
+	}
+}
+
+func expectIdentityPartitionDateExplains(mock sqlmock.Sqlmock, stats ...string) {
+	for _, stat := range stats {
+		mock.ExpectQuery("EXPLAIN PHYPLAN ANALYZE SELECT id FROM").
+			WillReturnRows(sqlmock.NewRows([]string{"plan"}).AddRow(stat))
+	}
+}
+
+func expectIdentityPartitionDateQueries(mock sqlmock.Sqlmock) {
+	for _, ids := range [][]int64{{1, 2, 3}, {1, 2}, {1, 2}} {
+		rows := sqlmock.NewRows([]string{"id"})
+		for _, id := range ids {
+			rows.AddRow(id)
+		}
+		mock.ExpectQuery("SELECT id FROM").WillReturnRows(rows)
+	}
+}
+
 func TestLocalE2EMergeOnReadDeleteCase(t *testing.T) {
 	db, mock := newLocalE2ESQLMock(t)
 	defer db.Close()
@@ -1173,14 +1364,20 @@ func TestLocalE2ECaseFailurePaths(t *testing.T) {
 
 func TestLocalE2ETableSpecs(t *testing.T) {
 	specs := e2eTableSpecs("ns")
-	if len(specs) != 3 {
-		t.Fatalf("expected 3 specs, got %d", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("expected 5 specs, got %d", len(specs))
 	}
 	if specs[1].partitionSpec.Fields[0].Name != "region" {
 		t.Fatalf("partition spec did not preserve region identity: %+v", specs[1].partitionSpec.Fields)
 	}
-	if specs[2].schema.Fields[0].Name != "account_id" {
-		t.Fatalf("account schema mismatch: %+v", specs[2].schema.Fields)
+	if specs[2].partitionSpec.Fields[0].Transform != "year" || specs[2].partitionSpec.Fields[0].SourceID != 2 {
+		t.Fatalf("year partition spec mismatch: %+v", specs[2].partitionSpec.Fields)
+	}
+	if specs[3].partitionSpec.Fields[0].Transform != "identity" || specs[3].partitionSpec.Fields[0].SourceID != 2 {
+		t.Fatalf("identity date partition spec mismatch: %+v", specs[3].partitionSpec.Fields)
+	}
+	if specs[4].schema.Fields[0].Name != "account_id" {
+		t.Fatalf("account schema mismatch: %+v", specs[4].schema.Fields)
 	}
 }
 
@@ -1217,7 +1414,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/v1/main/namespaces/ci_ns/tables"):
 			data, _ := io.ReadAll(r.Body)
 			body := string(data)
-			for _, name := range []string{"append_orders", "partition_orders", "mor_accounts"} {
+			for _, name := range []string{"append_orders", "partition_orders", "year_partition_tiny", "identity_partition_tiny", "mor_accounts"} {
 				if strings.Contains(body, `"name":"`+name+`"`) {
 					created = append(created, name)
 				}
@@ -1237,7 +1434,7 @@ func TestLocalE2ESeedRESTTables(t *testing.T) {
 	if err := seedRESTTables(context.Background(), cfg); err != nil {
 		t.Fatalf("seedRESTTables failed: %v", err)
 	}
-	if !sameLines(created, []string{"append_orders", "partition_orders", "mor_accounts"}) {
+	if !sameLines(created, []string{"append_orders", "partition_orders", "year_partition_tiny", "identity_partition_tiny", "mor_accounts"}) {
 		t.Fatalf("unexpected created tables: %v", created)
 	}
 }
