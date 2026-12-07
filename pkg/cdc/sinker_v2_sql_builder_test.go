@@ -756,16 +756,25 @@ func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
 	bat.SetRowCount(4)
 	sqls, err := b.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
 	require.NoError(t, err)
-	require.Len(t, sqls, 3)
+	require.Len(t, sqls, 2)
 	require.Contains(t, unpaddedSQL(sqls[0]), "(1,42,1.5,2.5,123),(2,42,-0e0,bit_cast")
+	require.Contains(t, unpaddedSQL(sqls[0]), "(3,42,1.5,2.5,123),(4,42,NULL,NULL,123)")
 	f, d := "bit_cast(unhex('00000080') AS FLOAT)", "bit_cast(unhex('020000000000f87f') AS DOUBLE)"
-	require.Equal(t, "UPDATE `db`.`t` SET `id`=`id`,`tenant`=`tenant`,`f`="+f+",`d`="+d+",`stamp`=`stamp` WHERE (`tenant`,`id`) IN ((42,2)) AND (NOT (SERIAL(`f`) <=> SERIAL("+f+")) OR NOT (SERIAL(`d`) <=> SERIAL("+d+")));", unpaddedSQL(sqls[1]))
-	require.Contains(t, unpaddedSQL(sqls[2]), "(3,42,1.5,2.5,123),(4,42,NULL,NULL,123)")
+	correction := unpaddedSQL(sqls[1])
+	require.Contains(t, correction, "UPDATE `db`.`t` SET `id`=`id`,`tenant`=`tenant`,`f`=CASE")
+	require.Contains(t, correction, "WHEN (`tenant`,`id`) IN ((42,2)) THEN "+f)
+	require.Contains(t, correction, "WHEN (`tenant`,`id`) IN ((42,2)) THEN "+d)
+	require.Contains(t, correction, "`stamp`=`stamp` WHERE (`tenant`,`id`) IN ((42,2)) AND CASE WHEN (`tenant`,`id`) IN ((42,4)) THEN FALSE WHEN (`tenant`,`id`) IN ((42,3)) THEN FALSE")
+	require.Contains(t, correction, "NOT (SERIAL(`f`) <=> SERIAL("+f+")) OR NOT (SERIAL(`d`) <=> SERIAL("+d+"))")
+	require.NotContains(t, correction, "`skip`")
 	for _, statement := range sqls {
 		require.LessOrEqual(t, len(statement), 4096)
 	}
-	// A correction that cannot fit is a build error, not a partial dispatch.
-	limited, err := NewCDCStatementBuilder("db", "t", def, uint64(len(sqls[1])-1), true, contract)
+	// A single correction that cannot fit is a build error, not partial dispatch.
+	repair, err := b.makeExactFloatRepairRow(t.Context(), []any{int32(2), int32(42), math.Float32frombits(0x80000000), math.Float64frombits(0x7ff8000000000002), int64(123)}, false)
+	require.NoError(t, err)
+	require.NotNil(t, repair)
+	limited, err := NewCDCStatementBuilder("db", "t", def, uint64(len(b.renderExactFloatRepair([]cdcFloatRepairRow{*repair}))+v2SQLBufReserved-1), true, contract)
 	require.NoError(t, err)
 	partial, err := limited.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
 	require.Error(t, err)
@@ -776,9 +785,9 @@ func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
 	row := []any{int32(2), int32(42), float32(0), float64(0), int64(123)}
 	portable, err := NewCDCStatementBuilder("db", "t", def, 4096, false, contract)
 	require.NoError(t, err)
-	update, err := portable.formatExactFloatUpdate(t.Context(), row)
+	update, err := portable.makeExactFloatRepairRow(t.Context(), row, false)
 	require.NoError(t, err)
-	require.Empty(t, update)
+	require.Nil(t, update)
 	def.Indexes = []*plan.IndexDef{{Unique: true, Parts: []string{"stamp"}}}
 	replace, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
 	require.NoError(t, err)
@@ -786,4 +795,64 @@ func TestCDCStatementBuilderExactFloatReplay(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, sqls, 1)
 	require.Contains(t, unpaddedSQL(sqls[0]), "REPLACE INTO")
+}
+
+// A 256-row generated mapping uses a bounded correction, not a round trip
+// per row. Ordinary mappings need no extra statements at all.
+func TestCDCFloatRepairBatchWorkCountAndLastWrite(t *testing.T) {
+	mp := newBuilderTestMPool(t)
+	def := &plan.TableDef{
+		Cols: []*plan.ColDef{
+			{Name: "id", Typ: plan.Type{Id: int32(types.T_int32)}},
+			{Name: "f", Typ: plan.Type{Id: int32(types.T_float32)}},
+		},
+		Pkey:          &plan.PrimaryKeyDef{Names: []string{"id"}},
+		Name2ColIndex: map[string]int32{"id": 0, "f": 1},
+	}
+	bat := batch.NewWithSize(2)
+	t.Cleanup(func() { bat.Clean(mp) })
+	bat.Vecs[0] = vector.NewVec(types.T_int32.ToType(), mp)
+	bat.Vecs[1] = vector.NewVec(types.T_float32.ToType(), mp)
+	for i := 0; i < 256; i++ {
+		require.NoError(t, vector.AppendFixed(bat.Vecs[0], int32(i+1), false, mp))
+		require.NoError(t, vector.AppendFixed(bat.Vecs[1], math.Float32frombits(0x80000000), false, mp))
+	}
+	bat.SetRowCount(256)
+	ordinary, err := NewCDCStatementBuilder("db", "t", def, 1<<20, true, &CDCTargetGenerationContract{Copy: []bool{true, true}})
+	require.NoError(t, err)
+	sqls, err := ordinary.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 1)
+	_, err = ordinary.formatInsertRow(t.Context(), []any{int32(1), float32(math.NaN())}, false)
+	require.Error(t, err)
+
+	def.Cols = append(def.Cols, &plan.ColDef{Name: "g", Typ: plan.Type{Id: int32(types.T_float32)}, GeneratedCol: &plan.GeneratedCol{IsStored: true}})
+	def.Name2ColIndex["g"] = 2
+	contract := &CDCTargetGenerationContract{Copy: []bool{true, true, false}}
+	generated, err := NewCDCStatementBuilder("db", "t", def, 1<<20, true, contract)
+	require.NoError(t, err)
+	sqls, err = generated.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Len(t, sqls, 2)
+	require.Equal(t, 256, strings.Count(unpaddedSQL(sqls[1]), "THEN (NOT (SERIAL("))
+	limited, err := NewCDCStatementBuilder("db", "t", def, 4096, true, contract)
+	require.NoError(t, err)
+	sqls, err = limited.BuildInsertSQL(t.Context(), bat, builderFromTS, builderToTS, nil)
+	require.NoError(t, err)
+	require.Greater(t, len(sqls), 2)
+	require.Less(t, len(sqls), 512)
+	for _, sql := range sqls {
+		require.LessOrEqual(t, len(sql), 4096)
+	}
+
+	old, err := generated.makeExactFloatRepairRow(t.Context(), []any{int32(1), math.Float32frombits(0x80000000)}, false)
+	require.NoError(t, err)
+	latest, err := generated.makeExactFloatRepairRow(t.Context(), []any{int32(1), float32(1.5)}, true)
+	require.NoError(t, err)
+	require.NotNil(t, old)
+	require.NotNil(t, latest)
+	require.False(t, latest.sensitive)
+	sql := string(generated.renderExactFloatRepair([]cdcFloatRepairRow{*old, *latest}))
+	require.Contains(t, sql, "CASE WHEN `id` IN ((1)) THEN `f` WHEN `id` IN ((1)) THEN bit_cast")
+	require.Contains(t, sql, "AND CASE WHEN `id` IN ((1)) THEN FALSE WHEN `id` IN ((1)) THEN (NOT")
 }

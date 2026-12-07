@@ -367,9 +367,10 @@ func TestBuildInsertSQLSkipsDecodingDroppedGeneratedSlots(t *testing.T) {
 // the statement builder chooses ODKU vs REPLACE by the ADMITTED TARGET
 // contract at the key's visible ordinal, never by the source layout. A
 // stored source-generated primary key that is COPIED into an ordinary
-// writable target keeps the ordinary ODKU shape; only a matching generated
-// target (whose key slot is omitted and recomputed) routes to the existing
-// REPLACE policy; and a unique index keeps forcing REPLACE regardless.
+// writable target keeps the ordinary ODKU shape; a matching generated
+// target (whose key is omitted/recomputed) is rejected rather than deleting
+// target-only FK children via REPLACE. The existing unique-index strategy
+// for copied keys remains unchanged.
 func TestCDCStatementBuilderPKShapeByTargetContract(t *testing.T) {
 	int32ID := int32(types.T_int32)
 	mkDef := func() *plan.TableDef {
@@ -394,11 +395,14 @@ func TestCDCStatementBuilderPKShapeByTargetContract(t *testing.T) {
 	require.Containsf(t, string(b.insertSuffix), "ON DUPLICATE KEY UPDATE",
 		"a copied source-generated key must keep the ordinary ODKU suffix")
 
-	b2, err := NewCDCStatementBuilder("sink", "t", mkDef(), 1024, false, generatedTarget)
-	require.NoError(t, err)
-	require.Truef(t, bytes.HasPrefix(b2.insertStem, []byte("REPLACE INTO")),
-		"an omitted (target-recomputed) key must take the existing REPLACE stem: %q", b2.insertStem)
-	require.Equalf(t, []byte(";"), b2.insertSuffix, "the REPLACE shape carries no ODKU suffix")
+	b2, err := NewCDCStatementBuilder("sink", "t", mkDef(), 1024, true, generatedTarget)
+	require.ErrorContains(t, err, "cannot safely replay generated target primary key")
+	require.Nil(t, b2)
+	composite := mkDef()
+	composite.Pkey.Names = []string{"a", "g"}
+	b2, err = NewCDCStatementBuilder("sink", "t", composite, 1024, true, generatedTarget)
+	require.ErrorContains(t, err, "cannot safely replay generated target primary key")
+	require.Nil(t, b2)
 
 	// The pre-existing unique-index REPLACE logic is unchanged.
 	def := mkDef()

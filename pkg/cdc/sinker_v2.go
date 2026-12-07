@@ -1023,6 +1023,17 @@ func verifyCDCTargetTableWithQuery(
 	if err != nil {
 		return err
 	}
+	// The prospective DML builder cannot safely upsert a key which the
+	// target recomputes. REPLACE would delete an existing parent and can
+	// cascade to target-only children. Reject at guarded admission, before
+	// any row DML or acknowledgement, including task-created full targets.
+	for _, key := range tableDef.Pkey.Names {
+		for ordinal, col := range visible {
+			if col.Name == key && !contract.Copy[ordinal] {
+				return moerr.NewNotSupportedf(ctx, "CDC cannot safely replay generated target primary key %q; pre-create an ordinary writable primary key", key)
+			}
+		}
+	}
 	info.GenerationContract = contract
 
 	indexRows, err := queryer.QueryContext(ctx,

@@ -1572,108 +1572,73 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		cleanupExec("drop pkw cdc task", "DROP CDC TASK cdc_rp_task_pkw")()
 		awaitTaskGone("cdc_rp_task_pkw", pkwTaskID)
 
-		// ---------- (3b) the matching generated target with a FULL task: initial snapshot, then key-changing update and delete ------
+		// ---------- (3b) a recomputed target primary key cannot use the
+		// non-destructive ODKU contract. Reject before data or acknowledgement.
+		awaitRejectedKey := func(task string, fence types.TS) {
+			t.Helper()
+			var wm, reason string
+			require.Eventually(t, func() bool {
+				err := db.QueryRowContext(ctx,
+					"SELECT IFNULL(w.watermark,''), IFNULL(w.err_msg,'') FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=?", task).Scan(&wm, &reason)
+				return err == nil && strings.Contains(reason, "cannot safely replay generated target primary key")
+			}, 90*time.Second, 300*time.Millisecond, "generated-key mapping must fail at guarded admission")
+			if wm != "" && wm != "0-0" {
+				ts, ok := parseFenceTS(wm)
+				require.True(t, ok)
+				require.True(t, ts.LT(&fence), "rejected mapping must not acknowledge a source write; watermark=%s commit=%s", wm, fence.ToString())
+			}
+			t.Logf("generated-key admission rejected: task=%s watermark=%q commit=%s error=%q", task, wm, fence.ToString(), reason)
+		}
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_src.pkg (a INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
-		// The matching generated target is TASK-CREATED: the upstream first
-		// admission refuses a pre-created target for a fresh full-snapshot
-		// task, and the reviewer scenario is exactly "CDC creates a
-		// matching target".
-		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_src.pkg (a) VALUES (1)"))
+		pkgFence := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkg (a) VALUES (1)")
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_pkg '%s' 'matrixone' '%s' 'cdc_rp_src.pkg:cdc_rp_sink.pkg' {'Level'='table'}",
 			uri, uri)))
 		defer bestEffortDrop("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
 		pkgTaskID := awaitTaskReady("cdc_rp_task_pkg")
-		var sA, sG int
-		require.Eventually(t, func() bool {
-			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkg").Scan(&sA, &sG)
-			return qErr == nil
-		}, 60*time.Second, 300*time.Millisecond, "the actual initial snapshot of the pre-created source row must land")
-		require.Equalf(t, 1, sA, "the initial snapshot row content")
-		require.Equalf(t, 2, sG, "the generated target recomputes its stored key at the snapshot")
-		pkgUpd := boundWrite("cdc_rp_src", "UPDATE cdc_rp_src.pkg SET a = 2 WHERE a = 1")
-		var uA, uG int
-		require.Eventually(t, func() bool {
-			qErr := db.QueryRowContext(ctx, "SELECT a, g FROM cdc_rp_sink.pkg").Scan(&uA, &uG)
-			return qErr == nil && uA == 2 && uG == 4
-		}, 60*time.Second, 300*time.Millisecond, "the genuine key-changing update must arrive recomputed")
-		var rowsAfterUpdate int
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rowsAfterUpdate))
-		require.Equalf(t, 1, rowsAfterUpdate, "the key-changing update must leave exactly one row: no stale key row")
-		checkpointAtLeast("cdc_rp_task_pkg", "pkg-update", pkgUpd)
-		pkgDel := boundWrite("cdc_rp_src", "DELETE FROM cdc_rp_src.pkg WHERE a = 2")
-		require.Eventually(t, func() bool {
-			var rows int
-			if qErr := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rows); qErr != nil {
-				return false
-			}
-			return rows == 0
-		}, 60*time.Second, 300*time.Millisecond, "the delete must remove the row through the actual sink")
-		checkpointAtLeast("cdc_rp_task_pkg", "pkg-delete", pkgDel)
+		awaitRejectedKey("cdc_rp_task_pkg", pkgFence)
+		var rows int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rows))
+		require.Zero(t, rows, "task-created target must not receive snapshot rows")
 		cleanupExec("drop pkg cdc task", "DROP CDC TASK cdc_rp_task_pkg")()
 		awaitTaskGone("cdc_rp_task_pkg", pkgTaskID)
-		// Only a SUCCESSFUL zero query counts: re-check the exact row state
-		// after the commit-bound acknowledgement, with the read error
-		// checked instead of discarded.
-		var rowsAfterDelete int
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkg").Scan(&rowsAfterDelete))
-		require.Equalf(t, 0, rowsAfterDelete,
-			"the checked row state after the commit-bound acknowledgement must be exactly zero rows")
 
-		// ---------- (3c) a real duplicate application of the same generated-PK INSERT path ------
-		// The pre-seeded target row (the first application) is physically
-		// present and observed BEFORE the NoFull task starts; the task then
-		// applies the same generated-key INSERT for the same key through the
-		// real sink transaction - the second application - and the observed
-		// intermediate and final rows show the idempotent REPLACE outcome.
-		// The (a, v, g) layout adds a DISTINGUISHABLE non-key column so the
-		// duplicate application is OBSERVABLE evidence, not a no-op: the
-		// seed target row carries v=777 and the CDC-delivered row carries
-		// v=888; only a real duplicate-key application (the REPLACE shape)
-		// can flip the single physical row to the new payload.
+		// ---------- (3c) NoFull attaches to a pre-existing generated-key
+		// parent. Rejection must leave the seed and both FK children intact.
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_src.pkd (a INT, v INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
 		require.NoError(t, execSQL(ctx, db,
 			"CREATE TABLE cdc_rp_sink.pkd (a INT, v INT, g INT GENERATED ALWAYS AS (a*2) STORED, PRIMARY KEY (g))"))
 		require.NoError(t, execSQL(ctx, db, "INSERT INTO cdc_rp_sink.pkd (a, v) VALUES (1, 777)"))
+		for _, child := range []struct{ name, action string }{
+			{"pkd_child", "CASCADE"},
+			{"pkd_restrict", "RESTRICT"},
+		} {
+			name := "cdc_rp_sink." + child.name
+			require.NoError(t, execSQL(ctx, db, "CREATE TABLE "+name+" (id INT PRIMARY KEY, parent_g INT, FOREIGN KEY(parent_g) REFERENCES cdc_rp_sink.pkd(g) ON DELETE "+child.action+")"))
+			require.NoError(t, execSQL(ctx, db, "INSERT INTO "+name+" VALUES (1,2)"))
+			defer bestEffortDrop("drop generated-key child", "DROP TABLE "+name)()
+		}
 		require.NoError(t, execSQL(ctx, db, fmt.Sprintf(
 			"CREATE CDC cdc_rp_task_pkd '%s' 'matrixone' '%s' 'cdc_rp_src.pkd:cdc_rp_sink.pkd' {'Level'='table', 'NoFull'='true'}",
 			uri, uri)))
 		defer bestEffortDrop("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
 		pkdTaskID := awaitTaskReady("cdc_rp_task_pkd")
-		var seededA, seededV, seededG int
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT a, v, g FROM cdc_rp_sink.pkd").Scan(&seededA, &seededV, &seededG))
-		require.Equal(t, 1, seededA, "the observed intermediate seed row (first application): physical key")
-		require.Equal(t, 777, seededV, "the observed intermediate seed row (first application): distinguishable payload")
-		require.Equal(t, 2, seededG, "the observed intermediate seed row (first application): recomputed physical key")
-		pkdCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkd (a, v) VALUES (1, 888)")
-		require.Eventually(t, func() bool {
-			var rows, a, v, g int
-			if err := db.QueryRowContext(ctx,
-				"SELECT COUNT(*), MAX(a), MAX(v), MAX(g) FROM cdc_rp_sink.pkd").Scan(&rows, &a, &v, &g); err != nil {
-				return false
-			}
-			return rows == 1 && a == 1 && v == 888 && g == 2
-		}, 60*time.Second, 300*time.Millisecond,
-			"the duplicate generated-key INSERT must actually APPLY through the real sink: exactly one row carrying the new payload")
-		checkpointAtLeast("cdc_rp_task_pkd", "pkd-duplicate", pkdCommit)
+		pkdFence := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.pkd (a, v) VALUES (1, 888)")
+		awaitRejectedKey("cdc_rp_task_pkd", pkdFence)
+		var seedA, seedV, seedG int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT a,v,g FROM cdc_rp_sink.pkd").Scan(&seedA, &seedV, &seedG))
+		require.Equal(t, []int{1, 777, 2}, []int{seedA, seedV, seedG}, "the rejected duplicate must not mutate the parent")
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkd").Scan(&rows))
+		require.Equal(t, 1, rows)
+		for _, name := range []string{"pkd_child", "pkd_restrict"} {
+			var children int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink."+name+" WHERE parent_g=2").Scan(&children))
+			require.Equal(t, 1, children, "target-only child must survive the rejected mapping")
+		}
 		cleanupExec("drop pkd cdc task", "DROP CDC TASK cdc_rp_task_pkd")()
 		awaitTaskGone("cdc_rp_task_pkd", pkdTaskID)
-		// Post-ack exactness: after the commit-bound acknowledgement the
-		// single physical row must hold the distinguished duplicate payload,
-		// with no stale seed row and no unobserved substitution.
-		var postRows int
-		var postA, postV, postG int
-		require.NoError(t, db.QueryRowContext(ctx,
-			"SELECT a, v, g FROM cdc_rp_sink.pkd").Scan(&postA, &postV, &postG))
-		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.pkd").Scan(&postRows))
-		require.Equalf(t, 1, postRows, "post-ack: exactly one physical row")
-		require.Equalf(t, 1, postA, "post-ack: the same key row survives")
-		require.Equalf(t, 888, postV, "post-ack: the duplicate's distinguishable payload replaced the seed payload")
-		require.Equalf(t, 2, postG, "post-ack: the physical key stays the recomputed key")
-		t.Logf("generated-key duplicate witness: seed=(a=1,v=777,g=2) -> post-ack=(rows=%d, a=%d, v=%d, g=%d)",
-			postRows, postA, postV, postG)
 
 		// ---------- (4) a forward reference to a later ordinary column admits ------
 		require.NoError(t, execSQL(ctx, db,
@@ -1919,6 +1884,28 @@ func TestCDCGeneratedValueDomainReview(t *testing.T) {
 						require.Zero(t, ordinal, "typed ENUM zero survives corrective UPDATE while strict mode remains enabled")
 						want = after
 					}
+					// A real generated-copy batch at the review's work-count
+					// boundary: one insert/replay range of 256 rows. Exercise
+					// the bounded batched CASE update, not just SQL shape.
+					insertFence := writeFence("INSERT INTO " + src + " (id,af,ad) SELECT result,0,0 FROM generate_series(100,355) g")
+					awaitFence(insertFence)
+					updateFence := writeFence("UPDATE " + src + " SET af=bit_cast(unhex('00000080') AS FLOAT), ad=bit_cast(unhex('0000000000000080') AS DOUBLE) WHERE id BETWEEN 100 AND 355")
+					awaitFence(updateFence)
+					for _, table := range []string{src, sink} {
+						var exact int
+						require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE id BETWEEN 100 AND 355 AND SERIAL(gf) <=> SERIAL(bit_cast(unhex('00000080') AS FLOAT)) AND SERIAL(gd) <=> SERIAL(bit_cast(unhex('0000000000000080') AS DOUBLE)) AND SERIAL(af) <=> SERIAL(gf) AND SERIAL(ad) <=> SERIAL(gd) AND stamp='2000-01-01 00:00:00'").Scan(&exact))
+						require.Equal(t, 256, exact, "every acknowledged batched row preserves both exact float images")
+					}
+					// A later ordinary value must not be overwritten by an
+					// earlier sensitive correction for the same primary key.
+					writeFence("UPDATE " + src + " SET af=0 WHERE id=1")
+					lastFence := writeFence("UPDATE " + src + " SET af=1.5 WHERE id=1")
+					awaitFence(lastFence)
+					after, err := read(src)
+					require.NoError(t, err)
+					got, err := read(sink)
+					require.NoError(t, err)
+					require.Equal(t, after, got, "later same-key ordinary value wins over any earlier float correction")
 				}
 				if tc.name == "enumzerokey" {
 					// The numeric zero predicate must delete just the error
