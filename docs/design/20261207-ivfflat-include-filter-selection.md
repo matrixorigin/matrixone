@@ -111,6 +111,37 @@ func SearchSelection(ctx, sel *SelectionResult, centroidIDs []int64, query, metr
 The filter is not evaluated again, the centroid column is not read again, and no SQL or relation
 scan runs.
 
+## Resolved points
+
+- **Where list rows are contiguous.** A block is sorted by `__mo_cpkey_col` when its object's
+  sorted flag is set (`BlockInfo.IsSorted()`). The flag is set on TN-merged objects, on
+  non-appendable objects from TN flushes, and on CN-written objects of a table with a sort key.
+  In a sorted block the rows of one (version, centroid) share a key prefix, so they are
+  contiguous and `ListRange` applies. Appendable blocks are in append order, so their
+  `BlockSelection` keeps one bitmap per centroid instead of ranges. Stage 2's
+  `Rows AND (OR of the probed centroids)` works on either form.
+- **Scan ownership.** Today the IVF-Flat relation scanner computes its ranges, holds the entries
+  objects and builds one reader within a single call. Stage 1 gets its own entry point that keeps
+  the `RelData` and the object holds until stage 2 ends, and builds several readers over the
+  same `RelData`. Their blocks are disjoint, so their results are concatenated. Only one reader
+  owns the in-memory part.
+- **Top-N.** `objectio.TopNVector` supports float32, float64, bf16, f16, int8 and uint8 entries,
+  and the L2 (ranked by its square), L2-squared, inner-product (negative), cosine and L1 metrics.
+  It is ascending only, and it applies the distance range before the heap. Each stage 2 task uses
+  its own top-N operator, and the tasks' results are merged. A descending order, or a distance
+  range that `storageDistanceRange` does not support (a lower bound, or an upper bound under
+  affine quantization), keeps the current path.
+- **The statement's own writes.** Both stages use the scan's `TxnOffset`, the statement boundary.
+  Writes made by the current statement are invisible to both stages, so no "written since
+  stage 1" check is needed. In-memory and workspace rows are taken from stage 1 and are never
+  read again.
+- **Visibility between the stages.** The `RelData`'s partition state is copy-on-write, so the
+  captured state does not change. Flushed blocks are immutable, and stage 2's selected-row read
+  does not re-check visibility. Stage 1 already applied it.
+- **Objects removed in between.** A merge or flush that retires an object does not delete its
+  file until a later checkpoint plus the GC TTL (1 hour by default). A statement that runs shorter
+  than that can always read stage 1's blocks in stage 2.
+
 ## Invariants
 
 - The filter is evaluated once per statement.
@@ -142,6 +173,7 @@ scan runs.
 | An early-column filter read (`LateMaterializationReader.ReadWithFilter`) | exists |
 | The current block's `BlockInfo` passed with each filter result | missing |
 | A late column marked `ReaderColumnUnused` left unloaded for flushed blocks (today `ColumnUses` applies only to early columns) | missing |
+| A stage 1 scan entry point that keeps the `RelData` and object holds, with several readers | missing |
 | `SearchSelection`: block reads of selected rows with top-N, over stage 1's `RelData` | missing |
 | The index search consuming the selection instead of the filter | missing |
 
