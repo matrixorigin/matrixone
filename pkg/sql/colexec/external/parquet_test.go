@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -6794,4 +6795,42 @@ func TestParquetLoadFanoutSkipsUnusedIndexSections(t *testing.T) {
 		require.False(t, reader.readsOffset(chunk.OffsetIndexOffset))
 		require.False(t, reader.readsOffset(chunk.MetaData.BloomFilterOffset))
 	}
+}
+
+// TestParquetHandlerReadsLocalEmptyFile opens an empty parquet file from a local path
+// through the ETL file service the handler creates for it: a matching column count gives no
+// handler, and a mismatch fails.
+func TestParquetHandlerReadsLocalEmptyFile(t *testing.T) {
+	var buf bytes.Buffer
+	schema := parquet.NewSchema("x", parquet.Group{
+		"id":   parquet.Leaf(parquet.Int64Type),
+		"name": parquet.Leaf(parquet.ByteArrayType),
+	})
+	w := parquet.NewWriter(&buf, schema)
+	require.NoError(t, w.Close())
+	path := t.TempDir() + "/empty.parquet"
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	newParam := func(cols int) *ExternalParam {
+		param := &ExternalParam{
+			ExParamConst: ExParamConst{
+				Ctx:      ctx,
+				Extern:   &tree.ExternParam{ExParamConst: tree.ExParamConst{ScanType: tree.INFILE, Filepath: path}, ExParam: tree.ExParam{Ctx: ctx}},
+				FileSize: []int64{int64(buf.Len())},
+			},
+			ExParam: ExParam{Fileparam: &ExFileparam{FileIndex: 1, FileCnt: 1, Filepath: path}},
+		}
+		for i := 0; i < cols; i++ {
+			param.Attrs = append(param.Attrs, plan.ExternAttr{ColName: fmt.Sprintf("c%d", i), ColIndex: int32(i)})
+			param.Cols = append(param.Cols, &plan.ColDef{Typ: plan.Type{Id: int32(types.T_int64)}})
+		}
+		return param
+	}
+	h, err := newParquetHandler(newParam(2))
+	require.NoError(t, err)
+	require.Nil(t, h)
+
+	h, err = newParquetHandler(newParam(3))
+	require.ErrorContains(t, err, "column count mismatch")
+	require.Nil(t, h)
 }

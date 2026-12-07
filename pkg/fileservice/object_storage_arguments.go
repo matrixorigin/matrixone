@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
@@ -25,20 +26,32 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 )
 
 type ObjectStorageArguments struct {
-	// Set only by the SQL acquisition owner, never parsed from provider options.
+	// Set only by the SQL acquisition owner, never parsed from provider options. It also
+	// makes max-conns-per-host and concurrency cap the requests of this file service, up
+	// to the configured max-conns-per-host.
 	callerCredentialsOnly bool
+	// transports collects the transports of the HTTP clients made with these arguments.
+	transports *httpTransports
+	// streamConns, when set, is the connections to each host of the HTTP clients made with
+	// these arguments, in place of MaxConnsPerHost.
+	streamConns int
 	// misc
-	Name                 string       `toml:"name"`
-	KeyPrefix            string       `toml:"key-prefix"`
-	SharedConfigProfile  string       `toml:"shared-config-profile"`
-	NoDefaultCredentials bool         `toml:"no-default-credentials"`
-	NoBucketValidation   bool         `toml:"no-bucket-validation"`
-	Concurrency          int64        `toml:"concurrency"`
-	MaxConnsPerHost      int          `toml:"max-conns-per-host"`
-	ParallelMode         ParallelMode `toml:"parallel-mode"`
+	Name                 string `toml:"name"`
+	KeyPrefix            string `toml:"key-prefix"`
+	SharedConfigProfile  string `toml:"shared-config-profile"`
+	NoDefaultCredentials bool   `toml:"no-default-credentials"`
+	NoBucketValidation   bool   `toml:"no-bucket-validation"`
+	Concurrency          int64  `toml:"concurrency"`
+	MaxConnsPerHost      int    `toml:"max-conns-per-host"`
+	// ObjectStorageMemory is the memory budget of the object storage server of the file
+	// service, 0 or at least 128 MiB; 0 for 5% of the memory available on the node,
+	// measured about every second, or 256 MiB when it cannot be measured, at least 128 MiB.
+	ObjectStorageMemory toml.ByteSize `json:",string" toml:"object-storage-memory"`
+	ParallelMode        ParallelMode  `toml:"parallel-mode"`
 
 	// s3
 	Bucket    string   `toml:"bucket"`
@@ -115,6 +128,12 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 				return moerr.NewInvalidInputNoCtxf("invalid S3 option: %s", key)
 			}
 			o.MaxConnsPerHost = n
+		case "object-storage-memory":
+			var n toml.ByteSize
+			if err := n.UnmarshalText([]byte(value)); err != nil {
+				return moerr.NewInvalidInputNoCtxf("invalid S3 option: %s", key)
+			}
+			o.ObjectStorageMemory = n
 		case "parallel-mode", "parallel":
 			mode, ok := parseParallelMode(value)
 			if !ok {
@@ -184,6 +203,49 @@ func (o *ObjectStorageArguments) SetFromString(arguments []string) error {
 	return nil
 }
 
+// connsPerHost returns the connections to each host of the HTTP clients made with o.
+func (o ObjectStorageArguments) connsPerHost() int {
+	return cmp.Or(o.streamConns, o.MaxConnsPerHost, maxConnsPerHost)
+}
+
+// checkRequestRoom returns an error when max-conns-per-host or concurrency is negative,
+// set below minRequestRoom, or, for arguments supplied by SQL, above the configured
+// max-conns-per-host.
+func (o *ObjectStorageArguments) checkRequestRoom() error {
+	if o.MaxConnsPerHost < 0 {
+		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must not be negative, got %d", o.MaxConnsPerHost)
+	}
+	if o.Concurrency < 0 {
+		return moerr.NewInvalidInputNoCtxf("concurrency must not be negative, got %d", o.Concurrency)
+	}
+	if o.callerCredentialsOnly {
+		limit := configuredMaxConnsPerHost()
+		if o.MaxConnsPerHost > limit {
+			return moerr.NewInvalidInputNoCtxf("max-conns-per-host must be at most the configured max-conns-per-host %d, got %d", limit, o.MaxConnsPerHost)
+		}
+		if o.Concurrency > int64(limit) {
+			return moerr.NewInvalidInputNoCtxf("concurrency must be at most the configured max-conns-per-host %d, got %d", limit, o.Concurrency)
+		}
+		return nil
+	}
+	if o.MaxConnsPerHost > 0 && o.MaxConnsPerHost < minRequestRoom {
+		return moerr.NewInvalidInputNoCtxf("max-conns-per-host must be 0 (default) or at least %d, got %d", minRequestRoom, o.MaxConnsPerHost)
+	}
+	if o.Concurrency > 0 && o.Concurrency < minRequestRoom {
+		return moerr.NewInvalidInputNoCtxf("concurrency must be 0 (default) or at least %d, got %d", minRequestRoom, o.Concurrency)
+	}
+	return nil
+}
+
+// checkObjectStorageMemory returns an error when object-storage-memory is set below
+// serverMemoryFloor.
+func (o *ObjectStorageArguments) checkObjectStorageMemory() error {
+	if o.ObjectStorageMemory > 0 && o.ObjectStorageMemory < serverMemoryFloor {
+		return moerr.NewInvalidInputNoCtxf("object-storage-memory must be 0 (default) or at least %d, got %d", serverMemoryFloor, o.ObjectStorageMemory)
+	}
+	return nil
+}
+
 var qcloudEndpointPattern = regexp.MustCompile(`cos\.([^.]+)\.myqcloud\.com`)
 
 func (o *ObjectStorageArguments) validate() error {
@@ -193,6 +255,13 @@ func (o *ObjectStorageArguments) validate() error {
 func (o *ObjectStorageArguments) validateWithRegionProbe(
 	probe func(context.Context, string) (string, error),
 ) error {
+
+	if err := o.checkRequestRoom(); err != nil {
+		return err
+	}
+	if err := o.checkObjectStorageMemory(); err != nil {
+		return err
+	}
 
 	// validate endpoint
 	var endpointURL *url.URL
