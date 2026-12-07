@@ -73,7 +73,10 @@ func (s *propertyGraphMetadataState) start(tf *TableFunction, proc *process.Proc
 	if tf.ScanSnapshot != nil {
 		compiler.SetSnapshot(tf.ScanSnapshot)
 	}
-	rows := plan.DescribePropertyGraph(compiler, database, declaration, tf.ScanSnapshot)
+	rows, err := plan.DescribePropertyGraph(compiler, database, declaration, tf.ScanSnapshot)
+	if err != nil {
+		return err
+	}
 	text := func(v *vector.Vector, value string) error {
 		return vector.AppendBytes(v, []byte(value), value == "", proc.Mp())
 	}

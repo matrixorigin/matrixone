@@ -60,6 +60,15 @@ type graphEndpoint struct {
 // bindPropertyGraph validates a declaration against the visible base tables
 // and returns a bound graph. Nothing is cached: each statement binds anew.
 func bindPropertyGraph(compiler CompilerContext, database string, decl *tree.CreatePropertyGraph, snapshot *Snapshot) (*PropertyGraph, error) {
+	return bindPropertyGraphLookup(compiler, database, decl, snapshot, nil)
+}
+
+// bindPropertyGraphLookup binds a declaration and tells apart the two ways it
+// can fail. An error with *lookupFailure unset is the binder's verdict that
+// the declaration does not fit its tables. When the catalog lookup of a base
+// table itself fails, the same error is also stored in *lookupFailure: the
+// binder then knows nothing about the declaration.
+func bindPropertyGraphLookup(compiler CompilerContext, database string, decl *tree.CreatePropertyGraph, snapshot *Snapshot, lookupFailure *error) (*PropertyGraph, error) {
 	ctx := compiler.GetContext()
 	if database == "" {
 		return nil, moerr.NewNoDB(ctx)
@@ -85,7 +94,7 @@ func bindPropertyGraph(compiler CompilerContext, database string, decl *tree.Cre
 			return nil, moerr.NewInvalidInputf(ctx, "duplicate graph element alias %s", alias)
 		}
 		aliases[alias] = true
-		t, err := bindGraphElementTable(compiler, database, d, snapshot)
+		t, err := bindGraphElementTable(compiler, database, d, snapshot, lookupFailure)
 		if err != nil {
 			return nil, err
 		}
@@ -156,11 +165,14 @@ func sameKeys(a, b map[string]string) bool {
 	return true
 }
 
-func bindGraphElementTable(compiler CompilerContext, database string, d *tree.GraphTableDeclaration, snapshot *Snapshot) (*GraphElementTable, error) {
+func bindGraphElementTable(compiler CompilerContext, database string, d *tree.GraphTableDeclaration, snapshot *Snapshot, lookupFailure *error) (*GraphElementTable, error) {
 	ctx := compiler.GetContext()
 	table := string(d.Table)
 	obj, def, err := resolvePersistentRelation(compiler, database, table, snapshot)
 	if err != nil {
+		if lookupFailure != nil {
+			*lookupFailure = err
+		}
 		return nil, err
 	}
 	if def == nil || obj == nil {

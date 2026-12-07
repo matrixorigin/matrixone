@@ -77,19 +77,36 @@ var propertyGraphMetadataColumns = []struct {
 	{"edge_end", types.T_varchar}, {"vertex_alias", types.T_varchar}, {"vertex_column_name", types.T_varchar},
 }
 
+// graphRelationMissing reports whether a catalog lookup failed only because
+// the database or the table is not there, which a lookup usually reports by
+// finding nothing.
+func graphRelationMissing(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrBadDB) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
+		moerr.IsMoErrCode(err, moerr.OkExpectedEOB)
+}
+
 // DescribePropertyGraph returns the metadata rows of a stored declaration in
 // database. A declaration that cannot be read at all yields the graph row
 // alone, marked INVALID. The status is the declaration's fit to its base
 // tables as they are at snapshot, the one the declaration was read at: a
 // graph seen through a snapshot is checked against that snapshot's tables.
-func DescribePropertyGraph(compiler CompilerContext, database, declaration string, snapshot *Snapshot) []PropertyGraphMetadataRow {
+//
+// INVALID is a statement about the declaration: a table or column it names is
+// missing, or no longer fits. When the catalog could not be read, because the
+// statement was canceled or a lookup failed, nothing is known about the graph
+// and the failure is returned instead.
+func DescribePropertyGraph(compiler CompilerContext, database, declaration string, snapshot *Snapshot) ([]PropertyGraphMetadataRow, error) {
 	decl, err := ParseGraphDeclaration(compiler.GetContext(), declaration)
 	if err != nil {
-		return []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: propertyGraphInvalid}}
+		return []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: propertyGraphInvalid}}, nil
 	}
 	defer decl.Free()
 	status := propertyGraphValid
-	if _, err = bindPropertyGraph(compiler, database, decl, snapshot); err != nil {
+	var lookupFailure error
+	if _, err = bindPropertyGraphLookup(compiler, database, decl, snapshot, &lookupFailure); err != nil {
+		if lookupFailure != nil && !graphRelationMissing(lookupFailure) {
+			return nil, lookupFailure
+		}
 		status = propertyGraphInvalid
 	}
 	rows := []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: status}}
@@ -130,7 +147,7 @@ func DescribePropertyGraph(compiler CompilerContext, database, declaration strin
 		end(string(edge.Alias), edge.Source, "SOURCE")
 		end(string(edge.Alias), edge.Destination, "DESTINATION")
 	}
-	return rows
+	return rows, nil
 }
 
 // propertyGraphMetadataViews are the information schema views that may call

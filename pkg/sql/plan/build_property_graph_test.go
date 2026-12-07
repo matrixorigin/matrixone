@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -216,7 +217,7 @@ func TestDescribePropertyGraph(t *testing.T) {
 		}
 		return counts
 	}
-	rows := DescribePropertyGraph(compiler, "tpch", graphOrgStored, nil)
+	rows := describeGraph(t, compiler, graphOrgStored)
 	require.Equal(t, PropertyGraphMetadataRow{Kind: PropertyGraphRowGraph, Status: "VALID"}, rows[0])
 	require.Equal(t, map[string]int{"GRAPH": 1, "ELEMENT": 2, "KEY": 2, "LABEL": 2, "PROPERTY": 1, "EDGE_END": 2}, kinds(rows))
 	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "reports", ElementKind: "EDGE", TableName: "pgq_employee"})
@@ -229,12 +230,12 @@ func TestDescribePropertyGraph(t *testing.T) {
 	// Without its base table the graph is invalid and described the same.
 	delete(compiler.tables, "pgq_employee")
 	delete(compiler.objects, "pgq_employee")
-	invalid := DescribePropertyGraph(compiler, "tpch", graphOrgStored, nil)
+	invalid := describeGraph(t, compiler, graphOrgStored)
 	require.Equal(t, "INVALID", invalid[0].Status)
 	require.Equal(t, rows[1:], invalid[1:])
 
 	require.Equal(t, []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: "INVALID"}},
-		DescribePropertyGraph(compiler, "tpch", "select 1", nil))
+		describeGraph(t, compiler, "select 1"))
 }
 
 // A declaration that does not fit the base tables is refused, except where it
@@ -321,11 +322,71 @@ func TestStoredGraphDeclarationKeepsIdentifierCase(t *testing.T) {
 	withName, other := base.tables["acct_cols"], base.tables["acct_other"]
 	// "Acct" fits the declaration; "acct" has no column "name".
 	compiler := &caseSensitiveGraphCompiler{MockCompilerContext: base, defs: map[string]*TableDef{"Acct": withName, "acct": other}}
-	rows := DescribePropertyGraph(compiler, "tpch", stored, nil)
+	rows := describeGraph(t, compiler, stored)
 	require.Equal(t, "VALID", rows[0].Status)
 	// Element aliases are case-insensitive and stored in lower case.
 	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "holder", ElementKind: "VERTEX", TableName: "Acct"})
 	// Without "Acct" the graph is invalid, whatever "acct" holds.
 	compiler.defs = map[string]*TableDef{"acct": withName}
-	require.Equal(t, "INVALID", DescribePropertyGraph(compiler, "tpch", stored, nil)[0].Status)
+	require.Equal(t, "INVALID", describeGraph(t, compiler, stored)[0].Status)
+}
+
+// describeGraph describes a stored declaration of database tpch at the
+// current state, and requires that the catalog could be read.
+func describeGraph(t *testing.T, compiler CompilerContext, declaration string) []PropertyGraphMetadataRow {
+	t.Helper()
+	rows, err := DescribePropertyGraph(compiler, "tpch", declaration, nil)
+	require.NoError(t, err)
+	return rows
+}
+
+// failingGraphCompiler fails every lookup of a base table with err.
+type failingGraphCompiler struct {
+	*MockCompilerContext
+	err error
+}
+
+func (c *failingGraphCompiler) Resolve(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error) {
+	return nil, nil, c.err
+}
+
+func (c *failingGraphCompiler) ResolveWithoutTemporaryAlias(string, string, *Snapshot, *TableResolution) (*ObjectRef, *TableDef, error) {
+	return nil, nil, c.err
+}
+
+// INVALID says that a declaration does not fit its tables. A lookup that
+// fails for another reason says nothing about the graph, so the failure is
+// returned and a valid graph is never reported INVALID because of it.
+func TestDescribePropertyGraphReturnsLookupFailures(t *testing.T) {
+	base := newGraphTestCompiler(t, graphEmployeeDDL)
+	require.Equal(t, "VALID", describeGraph(t, base, graphOrgStored)[0].Status)
+
+	for name, lookupErr := range map[string]error{
+		"canceled":      context.Canceled,
+		"internal":      moerr.NewInternalErrorNoCtx("catalog read failed"),
+		"txn":           moerr.NewTxnNotActiveNoCtx("aborted"),
+		"rpc timeout":   moerr.NewRpcErrorNoCtx("timeout"),
+		"backend close": moerr.NewBackendClosedNoCtx(),
+	} {
+		rows, err := DescribePropertyGraph(&failingGraphCompiler{MockCompilerContext: base, err: lookupErr}, "tpch", graphOrgStored, nil)
+		require.ErrorIs(t, err, lookupErr, name)
+		require.Nil(t, rows, name)
+	}
+
+	// A lookup that reports a missing database or table as an error is still
+	// a verdict on the declaration.
+	for name, missing := range map[string]error{
+		"no table":    moerr.NewNoSuchTableNoCtx("tpch", "pgq_employee"),
+		"no database": moerr.NewBadDBNoCtx("tpch"),
+	} {
+		rows, err := DescribePropertyGraph(&failingGraphCompiler{MockCompilerContext: base, err: missing}, "tpch", graphOrgStored, nil)
+		require.NoError(t, err, name)
+		require.Equal(t, "INVALID", rows[0].Status, name)
+		require.Greater(t, len(rows), 1, name)
+	}
+
+	// The binder's own verdict is not a lookup failure.
+	delete(base.tables, "pgq_employee")
+	delete(base.objects, "pgq_employee")
+	require.Equal(t, "INVALID", describeGraph(t, base, graphOrgStored)[0].Status)
 }
