@@ -45,10 +45,8 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
 
 ### Stage 1: the selection (complete, with a barrier)
 
-The entries table's current index version is scanned in parallel over blocks. The scan reads only
-the INCLUDE and key columns, and evaluates the filter.
-
-It reads the INCLUDE, key and centroid-id columns. It also requests the vector column, marked
+The entries table's current index version is scanned in parallel over blocks, and the filter is
+evaluated. The scan reads the INCLUDE, key and centroid-id columns. It also requests the vector column, marked
 unused, so that:
 - **flushed blocks** do not load the vector column;
 - **in-memory batches**, which are read with every requested column before the filter runs,
@@ -78,7 +76,7 @@ type ListRange struct {
 
 | Data | Output of stage 1 |
 |---|---|
-| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. Entries are ordered by (version, centroid, key), so the rows of one centroid are contiguous in a block, and `Lists` records their offset ranges. A block with no passing row produces nothing. |
+| Flushed block (committed object, or an object the transaction has already written to storage) | A `BlockSelection`. In a sorted block the rows of one centroid are contiguous, and `Lists` records their offset ranges. An appendable (unsorted) block keeps one bitmap per centroid instead. A block with no passing row produces nothing. |
 | Unflushed rows (in-memory TN rows, the transaction's own unwritten rows) | The passing rows' keys, centroid ids and vectors, kept in `InMemory`. These rows arrive in mixed batches with no `BlockInfo` and cannot be read again by position. |
 
 The **exact count** is the number of set bits plus the unflushed passing rows. The count of one
@@ -158,9 +156,9 @@ scan runs.
   fresh read of the ranges can show a different physical layout for the same snapshot, for
   example rows flushed in between.
 - **Same CN:** stage 2 runs on the CN that ran stage 1. Unflushed data stays on the local CN.
-- **Writes to the entries table:** a statement that writes the entries table it searches keeps the
-  current path, because a selection taken in stage 1 would not see writes made between the
-  stages.
+- **Statement length:** stage 2 relies on stage 1's objects not being deleted. A retired object's
+  file is deleted only after a later checkpoint plus the GC TTL, so a statement must finish within
+  the GC TTL, which is already required of any long scan.
 - **Row positions:** they are valid only within the statement and the snapshot. They are never
   stored.
 
@@ -195,4 +193,5 @@ scan runs.
 - A filter's evaluation counter proves it runs once per statement.
 - Memory stays at one bit per flushed row across selectivities from 0.1% to 100%.
 - Unflushed rows (an uncommitted insert, a recent TN append) are counted and returned.
-- A statement that writes the entries table keeps the current path.
+- Rows written earlier in the same transaction are counted and returned; rows written by the
+  statement itself are not seen by either stage.
