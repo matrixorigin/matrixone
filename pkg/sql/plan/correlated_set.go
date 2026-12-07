@@ -365,8 +365,8 @@ func (builder *QueryBuilder) unionMembershipArms(root int32) ([]int32, bool) {
 
 // Quantified comparisons distribute over UNION in three-valued logic when
 // duplicate elimination cannot change a comparison's result.
-// Each arm keeps its already-coerced output and is evaluated by the existing
-// MARK join, avoiding replication of an independent arm for every outer row.
+// Each arm keeps its own correlation predicate and already-coerced output;
+// MARK joins preserve SQL three-valued membership semantics.
 func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	outerID, subID int32, subquery *plan.SubqueryRef, subCtx, ctx *BindContext,
 ) (int32, *Expr, bool, error) {
@@ -375,7 +375,7 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	default:
 		return outerID, nil, false, nil
 	}
-	inputs, _, commonKeys := builder.correlatedUnionExistenceInputs(subID, plan.SubqueryRef_EXISTS)
+	inputs, preferMark, commonKeys := builder.correlatedUnionExistenceInputs(subID, plan.SubqueryRef_EXISTS)
 	if len(inputs) == 0 || commonKeys || subquery.Child == nil ||
 		hasCorrCol(subquery.Child) || !repeatableUnionExpr(subquery.Child) ||
 		!paginationExpressionSafeWithLiteralCasts(subquery.Child, true) {
@@ -388,15 +388,17 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	if !containsOnlyTags(subquery.Child, outerTags) {
 		return outerID, nil, false, nil
 	}
-	independent := false
+	hasUncorrelatedArm := false
 	for _, input := range inputs {
 		correlated := false
 		for _, filter := range builder.qry.Nodes[input].FilterList {
 			correlated = correlated || hasCorrCol(filter)
 		}
-		independent = independent || !correlated
+		hasUncorrelatedArm = hasUncorrelatedArm || !correlated
 	}
-	if !independent {
+	// Keep all-correlated arms on the keyed path. Splitting an unkeyed predicate
+	// into MARK joins could require comparing every outer row with every input row.
+	if !hasUncorrelatedArm && preferMark {
 		return outerID, nil, false, nil
 	}
 	arms, ok := builder.unionMembershipArms(subID)

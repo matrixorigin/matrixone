@@ -161,4 +161,12 @@ insert into join_i values (2,7);
 -- A right-side null-rejecting filter makes this LEFT JOIN equivalent to INNER JOIN.
 select o.k,exists(select 1 from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where d.v is not null) as hit from join_o o order by o.k;
 select (select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v union all select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where a.v<0) from join_o o;
+-- Correlated IN and NOT IN preserve each UNION arm's key and UNKNOWN result.
+create table membership_o(id int, alt int, probe int);
+insert into membership_o values (1,2,10),(3,4,99),(5,6,99);
+create table membership_i(k int, v int);
+insert into membership_i values (1,10),(2,10),(3,null),(4,5);
+select id,probe in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id union select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
 drop database correlated_union_semantics;
