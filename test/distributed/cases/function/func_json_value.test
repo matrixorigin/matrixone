@@ -325,6 +325,7 @@ select json_value('{"a" 3}', '$' returning signed error on error) as missing_col
 -- Exact SQL DEFAULT tokens, source-specific real conversion and compact temporal values.
 select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_decimal_default;
 select json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_decimal_error;
+select json_value('{}', '$.x' returning decimal(16,16) default '000.0000000000000001' on empty) as tiny_decimal_empty, json_value('[]', '$' returning decimal(16,16) default '-000.0000000000000001' on error) as tiny_decimal_error;
 select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty) as surplus_scale;
 select json_value('{}', '$.x' returning signed default 1.0 on empty) as decimal_to_signed;
 select json_value('"1 "', '$' returning double default 17 on error) as extracted_trailing, json_value('" 1"', '$' returning float default 17 on error) as extracted_leading, json_value('{}', '$.x' returning double default '1 ' on empty) as default_trailing;
@@ -348,6 +349,14 @@ select json_value('{}', '$.x' returning datetime default '9999-12-31 23:30:00-01
 select json_value('{}', '$.x' returning datetime default timestamp '9999-12-31 23:30:00-01:00' on empty) as typed_overflow_datetime;
 select json_value('{}', '$.x' returning datetime(6) default '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_datetime;
 select json_value('{}', '$.x' returning datetime(6) default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as typed_underflow_datetime;
+select json_value('{}', '$.x' returning date default '2020-01-02 00:30:00+01:00' on empty) as date_empty, json_value('[]', '$' returning date default '2020-01-02 23:30:00.125-01:00' on error) as date_error;
+select json_value('{}', '$.x' returning date default '9999-12-31 23:30:00-01:00' on empty) as string_overflow_date;
+set @json_value_date_saved_mode = @@sql_mode;
+set sql_mode = '';
+select json_value('{}', '$.x' returning date default '2020-01-02 22:59:59.9999999-01:00' on empty) as date_fraction;
+set sql_mode = 'TIME_TRUNCATE_FRACTIONAL';
+select json_value('{}', '$.x' returning date default '2020-01-02 22:59:59.9999999-01:00' on empty) as date_fraction;
+set sql_mode = @json_value_date_saved_mode;
 select json_value('{}', '$.x' returning date default timestamp '9999-12-31 23:30:00-01:00' on empty) as overflow_date;
 select json_value('{}', '$.x' returning date default timestamp '0001-01-01 00:59:59.999999+01:00' on empty) as underflow_date;
 select json_value('{}', '$.x' returning date default timestamp '0001-01-01 01:00:00+01:00' on empty) as min_date, json_value('{}', '$.x' returning date default timestamp '9999-12-31 22:59:59.999999-01:00' on empty) as max_date;

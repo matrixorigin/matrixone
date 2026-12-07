@@ -299,24 +299,52 @@ func TestJSONValueOffsetDefaultBoundaries(t *testing.T) {
 	}
 }
 
-func TestJSONValueTimestampDefaultDateBoundaries(t *testing.T) {
+func TestJSONValueDateDefaultOffsets(t *testing.T) {
 	target := types.T_date.ToType()
-	for _, tc := range []struct{ text, want string }{
-		{"9999-12-31 23:30:00-01:00", ""},
-		{"0001-01-01 00:59:59.999999+01:00", ""},
-		{"9999-12-31 22:59:59.999999-01:00", "9999-12-31"},
-		{"0001-01-01 01:00:00+01:00", "0001-01-01"},
+	for _, kind := range []string{"", "timestamp"} {
+		for _, tc := range []struct{ text, want string }{
+			{"2020-01-02 00:30:00+01:00", "2020-01-01"},
+			{"2020-01-02 23:30:00.125-01:00", "2020-01-03"},
+			{"9999-12-31 23:30:00-01:00", ""},
+			{"0001-01-01 00:59:59.999999+01:00", ""},
+			{"9999-12-31 22:59:59.999999-01:00", "9999-12-31"},
+			{"0001-01-01 01:00:00+01:00", "0001-01-01"},
+		} {
+			t.Run(kind+"/"+tc.text, func(t *testing.T) {
+				value, err := ConvertJSONValueDefault(t.Context(), tc.text, kind, target, nil)
+				if tc.want == "" {
+					var diagnostic *moerr.Error
+					require.ErrorAs(t, err, &diagnostic)
+					require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, tc.want, value.(types.Date).String())
+			})
+		}
+	}
+}
+
+func TestJSONValueDecimalDefaultLeadingZeros(t *testing.T) {
+	for _, tc := range []struct {
+		oid   types.T
+		width int32
+	}{
+		{types.T_decimal64, 16},
+		{types.T_decimal128, 38},
+		{types.T_decimal256, 65},
 	} {
-		t.Run(tc.text, func(t *testing.T) {
-			value, err := ConvertJSONValueDefault(t.Context(), tc.text, "timestamp", target, nil)
-			if tc.want == "" {
-				var diagnostic *moerr.Error
-				require.ErrorAs(t, err, &diagnostic)
-				require.EqualValues(t, moerr.ER_TRUNCATED_WRONG_VALUE, diagnostic.MySQLCode())
-				return
-			}
+		t.Run(tc.oid.String(), func(t *testing.T) {
+			target := types.New(tc.oid, tc.width, 16)
+			text := "-" + strings.Repeat("0", 80) + ".0000000000000001"
+			value, err := ConvertJSONValueDefault(t.Context(), text, "", target, nil)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, value.(types.Date).String())
+			decimal := value.(interface{ Format(int32) string })
+			require.Equal(t, "-0.0000000000000001", decimal.Format(target.Scale))
+			_, err = ConvertJSONValueDefault(t.Context(), text+"1", "", target, nil)
+			var diagnostic *moerr.Error
+			require.ErrorAs(t, err, &diagnostic)
+			require.EqualValues(t, moerr.ER_DATA_OUT_OF_RANGE, diagnostic.MySQLCode())
 		})
 	}
 }

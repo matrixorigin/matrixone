@@ -1072,25 +1072,45 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 		return float32(value), nil
 	case types.T_float64:
 		return parseJSONValueRealDefault(ctx, text)
-	case types.T_decimal64:
-		return convertJSONValueDecimal(text, target, true, types.ParseDecimal64)
-	case types.T_decimal128:
-		return convertJSONValueDecimal(text, target, true, types.ParseDecimal128)
-	case types.T_decimal256:
-		return convertJSONValueDecimal(text, target, true, types.ParseDecimal256)
-	case types.T_date:
-		return parseJSONValueDate(e, target)
-	case types.T_time, types.T_datetime:
+	// Parse defaults with the same exact decimal parser used for extraction.
+	// The default precision check bounds the coefficient before narrowing.
+	case types.T_decimal64, types.T_decimal128, types.T_decimal256:
+		value, err := convertJSONValueDecimal(text, target, true, types.ParseDecimal256)
+		if err != nil {
+			return nil, err
+		}
+		switch target.Oid {
+		case types.T_decimal64:
+			return types.Decimal64(value.B0_63), nil
+		case types.T_decimal128:
+			return types.Decimal128{B0_63: value.B0_63, B64_127: value.B64_127}, nil
+		default:
+			return value, nil
+		}
+	case types.T_date, types.T_time, types.T_datetime:
 		if wall, offset, ok := jsonValueDatetimeOffset(strings.TrimSpace(text)); ok {
-			if !jsonValueTemporalDefaultScaleFits(wall, target.Scale) {
+			scale := target.Scale
+			roundFraction := false
+			if target.Oid == types.T_date {
+				// Rounding to microseconds can change the normalized date.
+				scale = 6
+				truncate, err := process.ResolveTimeTruncateFractional(proc)
+				if err != nil {
+					return nil, err
+				}
+				roundFraction = !truncate
+			} else if !jsonValueTemporalDefaultScaleFits(wall, scale) {
 				return nil, moerr.NewPreparedParamOutOfRange(ctx, "TIME DEFAULT", "json_value")
 			}
-			value, err := jsonValueDatetime(wall, target.Scale, false, false)
+			value, err := jsonValueDatetime(wall, scale, false, roundFraction)
 			if err != nil {
 				return nil, err
 			}
 			value = normalizeJSONValueDefaultOffset(value, offset, jsonValueDefaultTimeZone(proc))
 			return jsonValueCalendarDefault(ctx, value, text, target)
+		}
+		if target.Oid == types.T_date {
+			return parseJSONValueDate(e, target)
 		}
 		if !jsonValueTemporalDefaultScaleFits(text, target.Scale) {
 			return nil, moerr.NewPreparedParamOutOfRange(ctx, jsonValueTargetName(target.Oid)+" DEFAULT", "json_value")
