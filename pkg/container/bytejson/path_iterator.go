@@ -28,8 +28,9 @@ import (
 // grows with the active path/container depth; a wildcard's children are
 // visited one at a time.
 type PathIterator struct {
-	stack   []pathMatchFrame
-	initErr error
+	stack           []pathMatchFrame
+	initErr         error
+	recursiveVisits map[recursivePathVisit]struct{}
 }
 
 // PathMatchIterator is retained as a descriptive alias for callers that used
@@ -98,6 +99,7 @@ func (it *PathIterator) Reset(root ByteJson, path *Path) {
 	clear(it.stack)
 	it.stack = it.stack[:0]
 	it.initErr = nil
+	it.recursiveVisits = nil
 	if path == nil {
 		it.initErr = moerr.NewInvalidInputNoCtx("JSON path iterator requires a path")
 		return
@@ -120,24 +122,23 @@ func (bj ByteJson) QuerySingleDistinctValue(ctx context.Context, path Path) (val
 	// With multiple recursive legs, different descent routes can reach the
 	// same node at the same recursive leg. Track those states for this query
 	// so each such subtree is explored only once per leg.
-	var seen map[recursivePathVisit]struct{}
 	recursive := false
 	for _, sub := range path.paths {
 		if sub.tp == subPathDoubleStar {
 			if recursive {
-				seen = make(map[recursivePathVisit]struct{})
+				it.recursiveVisits = make(map[recursivePathVisit]struct{})
 				break
 			}
 			recursive = true
 		}
 	}
 
-	first, found, err := it.nextContext(ctx, seen)
+	first, found, err := it.NextContext(ctx)
 	if err != nil || !found {
 		return Null, false, false, err
 	}
 	for {
-		next, found, err := it.nextContext(ctx, seen)
+		next, found, err := it.NextContext(ctx)
 		if err != nil {
 			return Null, false, false, err
 		}
@@ -160,6 +161,7 @@ func (it *PathIterator) Close() {
 	clear(it.stack)
 	it.stack = nil
 	it.initErr = nil
+	it.recursiveVisits = nil
 }
 
 // Next returns the next path match. A JSON null value is returned with ok=true;
@@ -174,18 +176,13 @@ func (it *PathIterator) Next() (value ByteJson, ok bool, err error) {
 // place, so a caller may retry with a live context; no goroutine or unbounded
 // wait is introduced by the iterator.
 func (it *PathIterator) NextContext(ctx context.Context) (value ByteJson, ok bool, err error) {
-	return it.nextContext(ctx, nil)
-}
-
-func (it *PathIterator) nextContext(ctx context.Context, seen map[recursivePathVisit]struct{}) (value ByteJson, ok bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			// A manually assembled or corrupted ByteJson must fail closed. The
 			// iterator is borrowed-view based, so retaining a partially walked
 			// stack after a malformed offset would make a later retry unsafe.
 			if it != nil {
-				clear(it.stack)
-				it.stack = nil
+				it.Close()
 			}
 			value, ok = ByteJson{}, false
 			err = moerr.NewInvalidInputNoCtxf("invalid JSON document: %v", recovered)
@@ -222,13 +219,13 @@ func (it *PathIterator) nextContext(ctx context.Context, seen map[recursivePathV
 
 			switch sub.tp {
 			case subPathDoubleStar:
-				if seen != nil {
+				if it.recursiveVisits != nil {
 					visit := recursivePathVisit{node: &top.value.Data[0], remaining: len(top.path.paths)}
-					if _, visited := seen[visit]; visited {
+					if _, visited := it.recursiveVisits[visit]; visited {
 						it.popFrame()
 						continue
 					}
-					seen[visit] = struct{}{}
+					it.recursiveVisits[visit] = struct{}{}
 				}
 				// A double-star first yields the suffix at the current value,
 				// matching ByteJson.query's recursive-descent order.
