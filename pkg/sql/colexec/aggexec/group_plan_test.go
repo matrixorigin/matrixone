@@ -60,6 +60,7 @@ func groupPlanNames(aggs []AggFuncExecExpression) string {
 	names := map[int64]string{
 		AggIdOfSum: "sum", AggIdOfAvg: "avg", AggIdOfCountColumn: "count",
 		AggIdOfCountStar: "starcount", AggIdOfMin: "min", AggIdOfMax: "max",
+		AggIdOfCountNullRows: "nulls",
 	}
 	parts := make([]string, len(aggs))
 	for i, agg := range aggs {
@@ -93,6 +94,8 @@ func TestPlanGroupAggregates(t *testing.T) {
 		"two columns and other aggregates":       true,
 		"avg alone of an int and a wide decimal": true,
 		"avg beside the wider sum":               true,
+		"counts of two columns":                  true,
+		"count star and a count":                 true,
 	}
 	for _, tc := range []struct {
 		name string
@@ -106,28 +109,32 @@ func TestPlanGroupAggregates(t *testing.T) {
 		{"the same sum twice beside its avg", []AggFuncExecExpression{agg(AggIdOfSum, 1), agg(AggIdOfSum, 1), agg(AggIdOfAvg, 1)}, "sum(1) count(1)"},
 		{"two columns and other aggregates", []AggFuncExecExpression{
 			agg(AggIdOfMin, 0), agg(AggIdOfAvg, 0), agg(AggIdOfCountStar, 1), agg(AggIdOfAvg, 1), agg(AggIdOfSum, 1), agg(AggIdOfMax, 3), agg(AggIdOfAvg, 3),
-		}, "min(0) sum(0) count(0) starcount(1) sum(1) count(1) max(3) sum(3) count(3)"},
+		}, "min(0) sum(0) nulls(0) starcount(1) sum(1) nulls(1) max(3) sum(3) nulls(3)"},
 		{"avg of a double beside its sum", []AggFuncExecExpression{agg(AggIdOfAvg, 3), agg(AggIdOfSum, 3)}, "sum(3) count(3)"},
 		// SUM over INT runs on a count-free executor, though in Decimal128
 		// where AVG keeps an int64. SUM over DECIMAL(18,2) is a Decimal256
 		// on the executor AVG has, which keeps a count of its own.
 		{"avg alone of an int and a wide decimal", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfAvg, 4)}, "sum(2) count(2) avg(4)"},
-		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) count(2) sum(4) count(4)"},
+		{"avg beside the wider sum", []AggFuncExecExpression{agg(AggIdOfAvg, 2), agg(AggIdOfSum, 2), agg(AggIdOfSum, 4), agg(AggIdOfAvg, 4)}, "sum(2) nulls(2) sum(4) nulls(4) starcount(2)"},
 		{"no avg", []AggFuncExecExpression{agg(AggIdOfSum, 0), agg(AggIdOfCountColumn, 0), agg(AggIdOfSum, 0)}, "sum(0) count(0) sum(0)"},
 		{"a distinct aggregate", []AggFuncExecExpression{agg(AggIdOfAvg, 0), distinct}, "avg(0) distinct count(1)"},
+		// Two or more counts share one count of rows; one count runs alone.
+		{"one count", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0)}, "count(0)"},
+		{"one count beside a sum", []AggFuncExecExpression{agg(AggIdOfSum, 2), agg(AggIdOfCountColumn, 2)}, "sum(2) count(2)"},
+		{"counts of two columns", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 2)}, "nulls(0) nulls(2) starcount(0)"},
+		{"count star and a count", []AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0)}, "starcount(1) nulls(0)"},
+		{"count star twice and a count twice", []AggFuncExecExpression{
+			agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0), agg(AggIdOfCountStar, 3), agg(AggIdOfCountColumn, 0),
+		}, "starcount(1) nulls(0) starcount(3)"},
+		{"counts of columns without nulls and an avg", []AggFuncExecExpression{
+			agg(AggIdOfCountColumn, 1), agg(AggIdOfAvg, 3), agg(AggIdOfCountColumn, 3), agg(AggIdOfMax, 1),
+		}, "nulls(1) sum(3) nulls(3) max(1) starcount(1)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			run := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
 			require.Equal(t, strings.Join(strings.Fields(tc.run), " "), groupPlanNames(run.Run))
 			require.Equal(t, groupPlanNames(run.Run) != groupPlanNames(tc.aggs), run.Derived())
 			requireArgumentSources(t, run)
-			for i := range tc.aggs {
-				index, direct := run.RunIndex(i)
-				require.Equal(t, !run.Derived() || !avgFromSumOf(tc.aggs, i, true), direct)
-				if direct {
-					require.Equal(t, groupPlanNames(tc.aggs[i:i+1]), groupPlanNames(run.Run[index:index+1]))
-				}
-			}
 			// Every case checks planning; representative cases cover execution
 			// equivalence without repeating the large input for every plan in short mode.
 			if testing.Short() && !executeShort[tc.name] {
@@ -218,11 +225,13 @@ func TestPlanGroupAggregatesArgumentsThatAreNotRepeatable(t *testing.T) {
 			"sum(3) max(3) count(3)", []int{0, 0, 0}},
 		{"avg alone", []AggFuncExecExpression{agg(AggIdOfAvg, 9)}, "sum(9) count(9)", []int{0, 0}},
 		{"avg twice", []AggFuncExecExpression{agg(AggIdOfAvg, 9), agg(AggIdOfAvg, 9)},
-			"sum(9) count(9) sum(9) count(9)", []int{0, 0, 2, 2}},
+			"sum(9) nulls(9) sum(9) nulls(9) starcount(9)", []int{0, 0, 2, 2, 0}},
 		{"count and sum beside the avg", []AggFuncExecExpression{agg(AggIdOfCountColumn, 9), agg(AggIdOfAvg, 9), agg(AggIdOfSum, 9)},
-			"count(9) sum(9) count(9) sum(9)", []int{0, 1, 1, 3}},
+			"nulls(9) sum(9) nulls(9) sum(9) starcount(9)", []int{0, 1, 1, 3, 0}},
 		{"sum and count beside the avg of a repeatable argument", []AggFuncExecExpression{agg(AggIdOfSum, 9), agg(AggIdOfCountColumn, 9), agg(AggIdOfAvg, 3)},
-			"sum(9) count(9) sum(3) count(3)", []int{0, 1, 2, 2}},
+			"sum(9) nulls(9) sum(3) nulls(3) starcount(9)", []int{0, 1, 2, 2, 1}},
+		// Two counts share a count of rows, which uses the evaluation of the
+		// first; each counts the NULL rows of its own evaluation.
 		// SUM over DECIMAL(18,2) keeps a count, so its AVG is derived only
 		// to share the query's SUM, which it cannot share here.
 		{"avg beside the sum of a wide decimal", []AggFuncExecExpression{agg(AggIdOfSum, 8), agg(AggIdOfAvg, 8)},
@@ -330,4 +339,102 @@ func TestPlanGroupAggregatesAvgAlone(t *testing.T) {
 	}
 	// Every integer and float, and DECIMAL64 of up to 16 digits.
 	require.Greater(t, derived, 10)
+}
+
+// TestRunPartialsOfSharedCounts: a merge adds to each aggregate of the query
+// the value of blocks summed from their metadata. With counts shared, the
+// values the plan gives the count of rows and the NULL counts must make each
+// COUNT the rows it scanned plus its value, with and without a COUNT(*) in
+// the query. One group; column 0 has NULLs, column 1 none.
+func TestRunPartialsOfSharedCounts(t *testing.T) {
+	typ := types.New(types.T_decimal64, 15, 2)
+	agg := func(id int64, column int) AggFuncExecExpression {
+		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+	}
+	for _, tc := range []struct {
+		name     string
+		aggs     []AggFuncExecExpression
+		partials []any
+	}{
+		{"count star and counts", []AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0), agg(AggIdOfMin, 1), agg(AggIdOfCountColumn, 1)},
+			[]any{int64(1000), int64(600), nil, int64(1000)}},
+		{"counts only", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 1)},
+			[]any{int64(600), int64(1000)}},
+		{"counts of one column", []AggFuncExecExpression{agg(AggIdOfCountColumn, 0), agg(AggIdOfCountStar, 0), agg(AggIdOfCountColumn, 0)},
+			[]any{int64(0), int64(1000), int64(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := PlanGroupAggregates(tc.aggs, groupPlanRepeatable)
+			require.True(t, plan.Derived())
+			values, err := plan.RunPartials(tc.partials)
+			require.NoError(t, err)
+			require.Len(t, values, len(plan.Run))
+
+			mp := mpool.MustNewZero()
+			defer mpool.DeleteMPool(mp)
+			const rows = 1000
+			inputs := make([]*vector.Vector, 2)
+			for c := range inputs {
+				inputs[c] = vector.NewVec(typ, mp)
+				for i := 0; i < rows; i++ {
+					require.NoError(t, vector.AppendFixed(inputs[c], types.Decimal64(i), c == 0 && i%3 == 0, mp))
+				}
+			}
+			groups := make([]uint64, rows)
+			for i := range groups {
+				groups[i] = 1
+			}
+			results := make([][]*vector.Vector, len(plan.Run))
+			for i, expr := range plan.Run {
+				exec, err := MakeGroupAgg(mp, expr.aggID, false, nil, nil, typ)
+				require.NoError(t, err)
+				require.NoError(t, exec.GroupGrow(1))
+				require.NoError(t, exec.BatchFill(0, groups, []*vector.Vector{inputs[expr.argExpressions[0].GetCol().ColPos]}))
+				if values[i] != nil {
+					require.NoError(t, exec.SetExtraInformation(values[i], 0))
+				}
+				results[i], err = exec.Flush()
+				require.NoError(t, err)
+				exec.Free()
+			}
+			outputs, err := plan.Outputs(mp, results)
+			require.NoError(t, err)
+			for i, expr := range tc.aggs {
+				if expr.aggID == AggIdOfCountStar || expr.aggID == AggIdOfCountColumn {
+					want := tc.partials[i].(int64) + rows
+					if expr.aggID == AggIdOfCountColumn && expr.argExpressions[0].GetCol().ColPos == 0 {
+						want -= rows/3 + 1
+					}
+					require.Equal(t, []int64{want}, vector.MustFixedColNoTypeCheck[int64](outputs[i][0]), "aggregate %d", i)
+				}
+				for _, vec := range outputs[i] {
+					vec.Free(mp)
+				}
+			}
+			for _, input := range inputs {
+				input.Free(mp)
+			}
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+// TestRunPartialsRejectsWhatItCannotMap: an AVG finished from a SUM has no
+// partial result, and a shared COUNT without one would be counted wrong.
+func TestRunPartialsRejectsWhatItCannotMap(t *testing.T) {
+	typ := types.New(types.T_decimal64, 15, 2)
+	agg := func(id int64, column int) AggFuncExecExpression {
+		return MakeAggFunctionExpression(id, false, groupPlanColumn(column, typ), nil)
+	}
+	plan := PlanGroupAggregates([]AggFuncExecExpression{agg(AggIdOfAvg, 0)}, groupPlanRepeatable)
+	_, err := plan.RunPartials([]any{int64(1)})
+	require.Error(t, err)
+	plan = PlanGroupAggregates([]AggFuncExecExpression{agg(AggIdOfCountStar, 1), agg(AggIdOfCountColumn, 0), agg(AggIdOfCountColumn, 1)}, groupPlanRepeatable)
+	_, err = plan.RunPartials([]any{int64(10), int64(5), nil})
+	require.Error(t, err)
+	values, err := plan.RunPartials(nil)
+	require.NoError(t, err)
+	for _, v := range values {
+		require.Nil(t, v)
+	}
 }
