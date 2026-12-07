@@ -61,13 +61,13 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 		ID     int64 `parquet:"id,id(1)"`
 		Amount int64 `parquet:"amount,id(2)"`
 	}
-	rows := []row{{1, 2}, {101, 202}}
+	rows := []row{{1, 2}, {101, 202}, {201, 2}}
 	var data bytes.Buffer
 	require.NoError(t, parquet.Write(&data, rows, parquet.MaxRowsPerRowGroup(1)))
 	size := int64(data.Len())
 	file, err := parquet.OpenFile(bytes.NewReader(data.Bytes()), size)
 	require.NoError(t, err)
-	require.Len(t, file.RowGroups(), 2)
+	require.Len(t, file.RowGroups(), 3)
 
 	table, err := metadata.ParseTableMetadata([]byte(tableMetadata), tablePath+"metadata/v1.json")
 	require.NoError(t, err)
@@ -115,6 +115,7 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
 		op            api.PruneOp
+		predicateCol  int
 		value         int64
 		pruned        int
 		projectAmount bool
@@ -122,10 +123,11 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 	}{
 		{name: "full_scan", projectAmount: true, want: rows},
 		{name: "predicate_keeps_all_groups", op: api.PruneOpGT, projectAmount: true, want: rows},
-		{name: "predicate_selects_first_group", op: api.PruneOpEQ, value: 1, pruned: 1, projectAmount: true, want: rows[:1]},
-		{name: "predicate_selects_later_group", op: api.PruneOpEQ, value: 101, pruned: 1, projectAmount: true, want: rows[1:]},
-		{name: "predicate_projects_id", op: api.PruneOpEQ, value: 1, pruned: 1, want: []row{{ID: 1}}},
-		{name: "predicate_prunes_all_groups", op: api.PruneOpEQ, value: 2, pruned: 2},
+		{name: "predicate_selects_first_group", op: api.PruneOpEQ, value: 1, pruned: 2, projectAmount: true, want: rows[:1]},
+		{name: "predicate_selects_later_group", op: api.PruneOpEQ, value: 101, pruned: 2, projectAmount: true, want: rows[1:2]},
+		{name: "predicate_projects_id", op: api.PruneOpEQ, value: 1, pruned: 2, want: []row{{ID: 1}}},
+		{name: "predicate_selects_nonadjacent_groups", op: api.PruneOpEQ, predicateCol: 2, value: 2, pruned: 1, projectAmount: true, want: []row{rows[0], rows[2]}},
+		{name: "predicate_prunes_all_groups", op: api.PruneOpEQ, value: 2, pruned: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			req := api.ScanPlanRequest{
@@ -141,18 +143,25 @@ func TestIcebergParquetRowGroupScan(t *testing.T) {
 				})
 			}
 			if tt.op != "" {
+				fieldID := tt.predicateCol
+				if fieldID == 0 {
+					fieldID = 1
+				}
 				req.EnableRowGroupPlanning = true
 				req.PrunePredicates = []api.PrunePredicate{{
-					FieldID: 1, Op: tt.op, Literal: api.PruneLiteral{Kind: api.TypeLong, Int64: tt.value},
+					FieldID: fieldID, Op: tt.op, Literal: api.PruneLiteral{Kind: api.TypeLong, Int64: tt.value},
 				}}
 			}
 			scan, err := planner.PlanScan(ctx, req)
 			require.NoError(t, err)
 			require.Equal(t, tt.pruned, scan.Profile.RowGroupsPruned)
-			if tt.pruned == 1 {
-				require.Len(t, scan.DataTasks, 1)
-				require.Len(t, scan.DataTasks[0].RowGroups, 1)
-				t.Logf("physical file size %d, estimated row-group bytes %d", size, scan.DataTasks[0].RowGroups[0].Bytes)
+			if tt.pruned > 0 {
+				require.Len(t, scan.DataTasks, len(rows)-tt.pruned)
+				for _, task := range scan.DataTasks {
+					require.Equal(t, dataPath, task.DataFile.FilePath)
+					require.Len(t, task.RowGroups, 1)
+					t.Logf("physical file size %d, row-group %d estimated bytes %d", size, task.RowGroups[0].Ordinal, task.RowGroups[0].Bytes)
+				}
 			}
 
 			ref, err := icebergio.RegisterObjectIOProvider(ctx, reader.Provider, reader.ScopeForLocation, time.Minute)
