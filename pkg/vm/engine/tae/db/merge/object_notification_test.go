@@ -33,6 +33,8 @@ type fixedMergeClock struct{ Clock }
 
 func (fixedMergeClock) Now() time.Time { return time.Unix(0, 0) }
 
+func (c fixedMergeClock) Until(t time.Time) time.Duration { return t.Sub(c.Now()) }
+
 func newObjectOpsTestScheduler(tables ...catalog.MergeTable) *MergeScheduler {
 	return NewMergeScheduler(
 		time.Minute,
@@ -78,7 +80,12 @@ func TestObjectOpsCoalescingMatchesLegacy(t *testing.T) {
 func TestQueryDrainsPendingObjectOps(t *testing.T) {
 	table := newObjectOpsTestTable(1, 1001)
 	sched := newObjectOpsTestScheduler(table)
-	for i := 0; i < 6; i++ {
+	supp := sched.supps[table.ID()]
+	require.NotNil(t, supp)
+	initialDue := 2 * time.Minute
+	sched.pq.Update(supp.todo, sched.clock.Now().Add(initialDue))
+
+	for i := 0; i < objectOpsTriggerThreshold+1; i++ {
 		sched.OnCreateNonAppendObject(table)
 	}
 	require.NotEmpty(t, sched.pendingObjectOps)
@@ -92,9 +99,11 @@ func TestQueryDrainsPendingObjectOps(t *testing.T) {
 		},
 	})
 
-	// The old dispatch path answered before applying pending operations.
+	// The old dispatch path answered with initialDue before applying pending operations.
 	require.Empty(t, sched.pendingObjectOps)
-	require.NotNil(t, <-answer)
+	got := <-answer
+	require.NotNil(t, got)
+	require.Equal(t, time.Minute, got.NextCheckDue)
 }
 
 func TestObjectOpsCoalescingMultipleAndUnknownTables(t *testing.T) {
