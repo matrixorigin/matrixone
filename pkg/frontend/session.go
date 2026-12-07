@@ -2515,6 +2515,20 @@ func (ses *Session) invalidateForeignKeyDeletePlans() {
 	}
 }
 
+// A parameter-specialized TP pipeline is compiled for its first EXECUTE
+// before the frontend promotes it to a reusable Compile. Its output limit is
+// therefore static. Expire only that cache key; the next EXECUTE replaces the
+// pipeline through its normal owner, without closing the prepared handle.
+func (ses *Session) invalidateStaticSelectLimitSpecializations() {
+	ses.mu.Lock()
+	defer ses.mu.Unlock()
+	for _, stmt := range ses.prepareStmts {
+		if stmt.runtimeCompile != nil && stmt.runtimePlan.GetQuery().GetApplySqlSelectLimit() {
+			stmt.runtimeSpecializationKey = ""
+		}
+	}
+}
+
 // markPreparedPlansForRollupAlgorithmChange marks prepared plan generations
 // stale without closing their handles. The session variable is read while
 // building the physical rollup plan, so EXECUTE must rebuild the plan after
