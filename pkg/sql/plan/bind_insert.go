@@ -3549,7 +3549,7 @@ func (builder *QueryBuilder) initInsertReplaceStmtWithCTEReuse(bindCtx *BindCont
 					return true
 				}
 			}
-			if builder.isProjectedDisplayValueExpr(projExpr, compatibleSource, true, acceptNode, nil) && sourceDomain != nil {
+			if builder.projectedExprMatches(projExpr, compatibleSource, true, acceptNode, nil) && sourceDomain != nil {
 				var boundary *distinctSpecialStorage
 				if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
 					boundary = &distinctSpecialStorage{inputs: distinctInputs, enumType: sourceDomain}

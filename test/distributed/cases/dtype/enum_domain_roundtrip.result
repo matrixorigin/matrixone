@@ -107,6 +107,12 @@ select id,hex(e),e+0 from domain_ctas order by id;
 1  ¦  622C63  ¦  3  𝄀
 2  ¦  7A2C62  ¦  1  𝄀
 3  ¦  61  ¦  2
+create table ctas_replayed_default(id int primary key,e enum('3','a','b') default (cast_value_to_index('3,a,b',concat('b','')))) as select 1 as id;
+insert into ctas_replayed_default(id) values(2);
+select id,hex(e),e+0 from ctas_replayed_default order by id;
+➤ id[4,32,0]  ¦  hex(e)[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  62  ¦  3  𝄀
+2  ¦  62  ¦  3
 create table enum_parent(id int primary key,e enum('a,b','c','d,e') unique);
 create table enum_child(id int primary key,e enum('a,b','c','d,e'),foreign key(e) references enum_parent(e) on update cascade);
 insert into enum_parent values(1,'a,b');

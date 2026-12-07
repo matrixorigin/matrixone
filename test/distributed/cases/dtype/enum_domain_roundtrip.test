@@ -46,6 +46,11 @@ select id,e from domain_view order by e;
 with q as (select id,e from definition_order) select id,e from q order by e;
 create table domain_ctas as select id,e from definition_order;
 select id,hex(e),e+0 from domain_ctas order by id;
+-- A released default reconstructed by SHOW CREATE keeps its member domain
+-- when CTAS materializes it and when later INSERT uses the stored default.
+create table ctas_replayed_default(id int primary key,e enum('3','a','b') default (cast_value_to_index('3,a,b',concat('b','')))) as select 1 as id;
+insert into ctas_replayed_default(id) values(2);
+select id,hex(e),e+0 from ctas_replayed_default order by id;
 create table enum_parent(id int primary key,e enum('a,b','c','d,e') unique);
 create table enum_child(id int primary key,e enum('a,b','c','d,e'),foreign key(e) references enum_parent(e) on update cascade);
 insert into enum_parent values(1,'a,b');

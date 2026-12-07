@@ -134,6 +134,73 @@ func TestEnumConversionResultRequiresStableDomain(t *testing.T) {
 	}
 }
 
+func TestProjectedEnumConversionDomain(t *testing.T) {
+	ctx := t.Context()
+	conversion := func(domain string, encoding ...int64) *plan.Expr {
+		args := []*plan.Expr{makePlan2StringConstExprWithType(domain), makePlan2StringConstExprWithType("b")}
+		if len(encoding) != 0 {
+			args = append(args, makePlan2Int64ConstExprWithType(encoding[0]))
+		}
+		expr, err := BindFuncExprImplByPlanExpr(ctx, moEnumCastValueToIndexFun, args)
+		require.NoError(t, err)
+		return expr
+	}
+	first := conversion("3,a,b")
+	same := conversion("3#1:31:a1:b", int64(types.EnumEncodingFramed))
+	different := conversion("b,a,3")
+	text, err := appendCastBeforeExpr(ctx, DeepCopyExpr(first), plan.Type{Id: int32(types.T_varchar), Width: 65535})
+	require.NoError(t, err)
+	dynamic := DeepCopyExpr(first)
+	dynamic.GetF().Args[0].GetLit().Src = &plan.Expr{Expr: &plan.Expr_P{P: &plan.ParamRef{Pos: 0}}}
+	column := func(tag int32) *plan.Expr {
+		return &plan.Expr{Typ: first.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag}}}
+	}
+	project := func(expr *plan.Expr) *plan.Node {
+		return &plan.Node{NodeType: plan.Node_PROJECT, ProjectList: []*plan.Expr{expr}}
+	}
+	set := func(children ...int32) *plan.Node {
+		return &plan.Node{NodeType: plan.Node_UNION_ALL, ProjectList: []*plan.Expr{column(0)}, Children: children}
+	}
+	builder := &QueryBuilder{
+		qry: &plan.Query{Nodes: []*plan.Node{
+			project(first), project(same), project(different), project(makePlan2NullConstExprWithType()),
+			set(0, 1, 3), set(0, 2), set(3), project(text), project(dynamic), project(column(10)),
+		}},
+		tag2NodeID: map[int32]int32{10: 0, 14: 4, 15: 5, 16: 6, 17: 7, 18: 8, 19: 9},
+	}
+	for _, tc := range []struct {
+		name string
+		expr *plan.Expr
+		want bool
+	}{
+		{"direct conversion", first, true},
+		{"nested projection", column(19), true},
+		{"same domain and null", column(14), true},
+		{"different domains", column(15), false},
+		{"null only", column(16), false},
+		{"explicit text cast", column(17), false},
+		{"dynamic domain", column(18), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			typ, ok := builder.projectedEnumConversionType(tc.expr)
+			require.Equal(t, tc.want, ok)
+			if ok {
+				require.Equal(t, "3,a,b", typ.Enumvalues)
+				require.Equal(t, uint32(types.EnumEncodingLegacy), typ.EnumEncoding)
+			}
+		})
+	}
+	mock := NewMockOptimizer(false)
+	builder.compCtx = &mock.ctxt
+	projection := column(19)
+	target := plan.Type{Id: int32(types.T_enum), Enumvalues: "3,a,b"}
+	assigned, err := builder.forceProjectedAssignmentCastExpr(projection, projection, target, false)
+	require.NoError(t, err)
+	require.Same(t, projection.GetCol(), assigned.GetCol(), "matching domains must reuse the projected value")
+	require.Empty(t, projection.Typ.Enumvalues, "the source projection must not be modified")
+	require.Equal(t, target, assigned.Typ)
+}
+
 func TestImplicitNullDefaultRetainsEnumDomain(t *testing.T) {
 	typ := plan.Type{Id: int32(types.T_enum), Enumvalues: "2#3:a,b1:c", EnumEncoding: 1, EnumCollation: types.EnumCollationUTF8Bin, NotNullable: true}
 	col := &plan.ColDef{Name: "e", Typ: typ, Default: &plan.Default{NullAbility: true}}

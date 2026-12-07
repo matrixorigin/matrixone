@@ -1036,6 +1036,15 @@ func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if isEnumPlanType(&targetType) && expr.Typ.Id == int32(types.T_enum) && !isEnumPlanType(&expr.Typ) {
+		if sourceType, ok := builder.projectedEnumConversionType(sourceExpr); ok {
+			projected := *expr
+			projected.Typ.Enumvalues = sourceType.Enumvalues
+			projected.Typ.EnumEncoding = sourceType.EnumEncoding
+			projected.Typ.EnumCollation = sourceType.EnumCollation
+			expr = &projected
+		}
+	}
 	if isSetPlanType(&targetType) {
 		return funcCastForSetType(builder.GetContext(), expr, targetType)
 	}
@@ -1056,7 +1065,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 		return expr, false, nil
 	}
 	if types.T(targetType.Id).IsInteger() && !isSetPlanType(&targetType) &&
-		builder.isProjectedDisplayValueExpr(expr, isSetDisplayValueExpr, true, nil, nil) {
+		builder.projectedExprMatches(expr, isSetDisplayValueExpr, true, nil, nil) {
 		var boundary *distinctSpecialStorage
 		if col := expr.GetCol(); col != nil {
 			if rootID, ok := builder.tag2NodeID[col.RelPos]; ok {
@@ -1090,7 +1099,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 						}
 						return true
 					}
-					if builder.isProjectedDisplayValueExpr(expr, isSetSource, true, acceptNode, nil) && crossesDistinct && ambiguous {
+					if builder.projectedExprMatches(expr, isSetSource, true, acceptNode, nil) && crossesDistinct && ambiguous {
 						if !compatible {
 							return expr, false, nil
 						}
@@ -1119,17 +1128,17 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 }
 
 func (builder *QueryBuilder) isProjectedEnumOrSetDisplayValueExpr(expr *Expr, visited map[[2]int32]struct{}) bool {
-	return builder.isProjectedDisplayValueExpr(expr, isEnumOrSetDisplayValueExpr, false, nil, visited)
+	return builder.projectedExprMatches(expr, isEnumOrSetDisplayValueExpr, false, nil, visited)
 }
 
-func (builder *QueryBuilder) isProjectedDisplayValueExpr(
+func (builder *QueryBuilder) projectedExprMatches(
 	expr *Expr,
-	isDisplayValue func(*Expr) bool,
+	matches func(*Expr) bool,
 	requireAllSetInputs bool,
 	acceptNode func(*plan.Node, int32) bool,
 	visited map[[2]int32]struct{},
 ) bool {
-	if isDisplayValue(expr) {
+	if matches(expr) {
 		return true
 	}
 	col := expr.GetCol()
@@ -1140,12 +1149,12 @@ func (builder *QueryBuilder) isProjectedDisplayValueExpr(
 	if !ok {
 		return false
 	}
-	return builder.isProjectedDisplayValueAtNode(nodeID, col.ColPos, isDisplayValue, requireAllSetInputs, acceptNode, visited)
+	return builder.projectedExprAtNodeMatches(nodeID, col.ColPos, matches, requireAllSetInputs, acceptNode, visited)
 }
 
-func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
+func (builder *QueryBuilder) projectedExprAtNodeMatches(
 	nodeID, colPos int32,
-	isDisplayValue func(*Expr) bool,
+	matches func(*Expr) bool,
 	requireAllSetInputs bool,
 	acceptNode func(*plan.Node, int32) bool,
 	visited map[[2]int32]struct{},
@@ -1178,20 +1187,20 @@ func (builder *QueryBuilder) isProjectedDisplayValueAtNode(
 			if len(node.Children) == 0 || node.Children[0] < 0 || int(node.Children[0]) >= len(builder.qry.Nodes) {
 				return false
 			}
-			return builder.isProjectedDisplayValueAtNode(node.Children[0], colPos, isDisplayValue, requireAllSetInputs, acceptNode, visited)
+			return builder.projectedExprAtNodeMatches(node.Children[0], colPos, matches, requireAllSetInputs, acceptNode, visited)
 		}
 		if len(node.Children) == 0 {
 			return false
 		}
 		for _, childID := range node.Children {
-			if !builder.isProjectedDisplayValueAtNode(childID, colPos, isDisplayValue, requireAllSetInputs, acceptNode, visited) {
+			if !builder.projectedExprAtNodeMatches(childID, colPos, matches, requireAllSetInputs, acceptNode, visited) {
 				return false
 			}
 		}
 		return true
 	}
 
-	return builder.isProjectedDisplayValueExpr(node.ProjectList[colPos], isDisplayValue, requireAllSetInputs, acceptNode, visited)
+	return builder.projectedExprMatches(node.ProjectList[colPos], matches, requireAllSetInputs, acceptNode, visited)
 }
 
 // distinctInputNodes identifies projections whose complete output becomes a
@@ -1245,7 +1254,7 @@ func (builder *QueryBuilder) projectedSetTypeAtNode(nodeID, colPos int32) (*plan
 		}
 		return sameTypeMemberDomain(setType, typ)
 	}
-	ok := builder.isProjectedDisplayValueAtNode(nodeID, colPos, isCompatibleSet, true, nil, nil)
+	ok := builder.projectedExprAtNodeMatches(nodeID, colPos, isCompatibleSet, true, nil, nil)
 	return setType, ok && setType != nil
 }
 

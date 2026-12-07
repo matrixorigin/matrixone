@@ -160,7 +160,7 @@ func isDirectEnumTruthProjection(builder *QueryBuilder, bindCtx *BindContext, ex
 		}
 		expr = bindCtx.groups[col.ColPos]
 	}
-	return builder.isProjectedDisplayValueExpr(expr,
+	return builder.projectedExprMatches(expr,
 		func(e *plan.Expr) bool { return enumDisplayColumn(e) != nil }, true,
 		func(n *plan.Node, _ int32) bool { return n.NodeType == plan.Node_PROJECT }, nil)
 }
@@ -236,6 +236,31 @@ func enumConversionResultType(expr *plan.Expr) (plan.Type, bool) {
 	typ := expr.Typ
 	typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = payload.Sval, uint32(encoding), uint32(collation)
 	return typ, true
+}
+
+// projectedEnumConversionType recovers the domain only when every non-NULL
+// source of a projection is a conversion in the same domain.
+func (builder *QueryBuilder) projectedEnumConversionType(expr *Expr) (plan.Type, bool) {
+	var domain plan.Type
+	found := false
+	matches := func(source *Expr) bool {
+		if isNullLiteralExpr(source) {
+			return true
+		}
+		typ, ok := enumConversionResultType(source)
+		if !ok {
+			return false
+		}
+		if !found {
+			domain, found = typ, true
+			return true
+		}
+		return sameTypeMemberDomain(&domain, &typ)
+	}
+	if !builder.projectedExprMatches(expr, matches, true, nil, nil) {
+		return plan.Type{}, false
+	}
+	return domain, found
 }
 
 // Slot 1 remains the value for both persisted overload shapes.
@@ -620,7 +645,7 @@ func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type)
 		raw := enumDisplayColumn(e)
 		return raw.GetCol() != nil && sameTypeMemberDomain(&raw.Typ, domain)
 	}
-	return builder.isProjectedDisplayValueExpr(col, isOrdinalColumn, true, transparent, nil)
+	return builder.projectedExprMatches(col, isOrdinalColumn, true, transparent, nil)
 }
 
 func (builder *QueryBuilder) projectedEnumOrdinal(col *Expr, domain *plan.Type) (*Expr, bool, error) {
