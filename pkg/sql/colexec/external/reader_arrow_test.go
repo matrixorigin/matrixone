@@ -1376,3 +1376,40 @@ func makeExternalArrowDate32IPC(t *testing.T, records, rowsPerRecord int) []byte
 	require.NoError(t, writer.Close())
 	return append([]byte(nil), output.Bytes()...)
 }
+
+// TestExternalArrowLoadLocalFile loads an Arrow file from a local path through the ETL file
+// service the reader opens for it, and frees it when the load ends.
+func TestExternalArrowLoadLocalFile(t *testing.T) {
+	fileBytes := makeExternalArrowIPC(t, tree.ARROW_CONTAINER_FILE)
+	path := t.TempDir() + "/load.arrow"
+	require.NoError(t, os.WriteFile(path, fileBytes, 0o644))
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	param := externalArrowParam(nil, path, int64(len(fileBytes)), tree.ARROW_CONTAINER_FILE)
+	param.Ctx = ctx
+	param.Extern.Ctx = ctx
+
+	registry, err := mpool.NewAllocationAccountRegistry(1, 128)
+	require.NoError(t, err)
+	account, err := registry.Open(64 << 20)
+	require.NoError(t, err)
+	proc := newArrowLoadTestProc(t)
+	arg := NewArgument().WithEs(param)
+	require.NoError(t, arg.SetAllocationAccount(account))
+	require.NoError(t, arg.Prepare(proc))
+	var ids []int64
+	for {
+		result, err := arg.Call(proc)
+		require.NoError(t, err)
+		if result.Status == vm.ExecStop {
+			break
+		}
+		ids = append(ids, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])...)
+	}
+	require.Equal(t, []int64{1, 2, 3, 4}, ids)
+	arg.Free(proc, false, nil)
+	require.NoError(t, arg.ClearAllocationAccount(account))
+	arg.Release()
+	account.Seal()
+	_, err = registry.Finalize(account)
+	require.NoError(t, err)
+}

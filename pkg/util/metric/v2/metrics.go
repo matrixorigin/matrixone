@@ -144,16 +144,22 @@ func initFileServiceMetrics() {
 	registry.MustRegister(fsReadWriteDuration)
 	registry.MustRegister(fsMultipartInitCounter)
 	registry.MustRegister(FSObjectStorageOperations)
+	registry.MustRegister(FSObjectStorageRequestsGauge)
+	registry.MustRegister(FSObjectStorageMemoryGauge)
+	registry.MustRegister(FSObjectStorageRoom)
 
 	registry.MustRegister(FSHTTPTraceCounter)
 	registry.MustRegister(S3ConnActiveGauge)
 
 	registry.MustRegister(FSDiskCacheEvictCounter)
 	registry.MustRegister(FSDiskCacheErrorCounter)
-	registry.MustRegister(FSDiskCacheAsyncUpdateDroppedCounter)
+	registry.MustRegister(FSDiskCachePublisherGauge)
+	registry.MustRegister(FSDiskCachePublisherWaitDuration)
 	registry.MustRegister(FSDiskCacheDownloadReadCounter)
-	registry.MustRegister(FSDiskCacheDownloadDeclinedBytesCounter)
-	registry.MustRegister(FSDiskCacheAsyncCallbackPanicCounter)
+	registry.MustRegister(FSPrefetchObjectCounter)
+	registry.MustRegister(FSPrefetchObjectWaitingGauge)
+	registry.MustRegister(FSPrefetchObjectWaitDuration)
+	registry.MustRegister(FSPrefetchReadCounter)
 }
 
 func initLogtailMetrics() {

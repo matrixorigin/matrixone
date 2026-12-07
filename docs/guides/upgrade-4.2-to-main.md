@@ -223,6 +223,34 @@ restored 4.2 backup to run the complete preflight, or assemble and republish
 the complete ordered decision file from the diagnostics while all CNs remain
 stopped. Preserve earlier decisions when retrying after partial progress.
 
+## File-service configuration
+
+Check every file-service configuration of the 4.2 deployment while it is stopped,
+before starting the new version:
+
+- `concurrency` and `max-conns-per-host` set from 1 to 7: change them to 0 (the
+  default) or to 8 or more. The new version rejects 1 to 7 and the file service does
+  not start. Other values start as before.
+- `concurrency` and `max-conns-per-host` no longer cap the connections of streams
+  (LOAD and external tables, backup, dump, export and other entries read as a stream),
+  in the configuration or in a SQL file path's options. Streams use a connection pool
+  of their own: a process has at most the room of each file service plus
+  max(256, `GOMAXPROCS` × 16) stream connections to an endpoint in use at once. If the
+  endpoint or a proxy in front of it limits connections per client, raise that limit
+  by the stream bound before starting the new version.
+- `fix-missing`: the setting is removed. A `fix-missing` key is ignored, and the
+  `-fs-fix-missing` flag and `MO_FS_FIX_MISSING` no longer exist. Lost objects are
+  recovered from the backup.
+- Disk cache: the new version removes at startup every cache file not named as a range
+  file, including the whole-object files 4.2 wrote, and the cache refills on use. Copy
+  the cache directory before starting the new version if those files are needed.
+- Index-file cache: new in this version. On each CN, the SHARED file service with a disk
+  cache also keeps index files (HNSW, IVF, CAGRA, fulltext) in an index-file cache of its
+  own, apart from `disk-capacity`: by default up to 8 GiB in `<disk-path>-index-file`.
+  Make sure the CN's volume has room for both, or set `index-file-disk-capacity` (`"1B"`
+  disables the cache) and `index-file-disk-path` (a directory that does not overlap
+  `disk-path`) in that file service's cache configuration, or lower `disk-capacity`.
+
 ## Retry and resource limits
 
 A successful migration preserves the logical identities and exact-object grants

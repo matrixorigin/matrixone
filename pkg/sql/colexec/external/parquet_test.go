@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -1295,7 +1296,7 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 			parquet.Int32Value(3),
 		})
 		require.Equal(t, false, pageEnum.Dictionary() != nil, "fixture encoding changed")
-		vecEnum := mapScalar(t, fEnum.Root().Column("c"), pageEnum, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}, types.T_enum.ToType())
+		vecEnum := mapScalar(t, fEnum.Root().Column("c"), pageEnum, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 2, 3}, vector.MustFixedColWithTypeCheck[types.Enum](vecEnum))
 		require.True(t, vecEnum.GetNulls().IsEmpty())
 	})
@@ -1637,7 +1638,7 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 
 	t.Run("single empty domains", func(t *testing.T) {
 		f, page := writeDictAndGetPage(t, parquet.String(), []parquet.Value{parquet.ByteArrayValue([]byte("")), parquet.ByteArrayValue([]byte("1"))})
-		enumVec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum)}, types.T_enum.ToType())
+		enumVec := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum)}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 1}, vector.MustFixedColWithTypeCheck[types.Enum](enumVec))
 		setVec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_uint64), Enumvalues: ","}, types.T_uint64.ToType())
 		require.Equal(t, []uint64{0, 1}, vector.MustFixedColWithTypeCheck[uint64](setVec))
@@ -1681,9 +1682,9 @@ func TestParquetCrossTypeMappings(t *testing.T) {
 		require.Equal(t, true, page.Dictionary() != nil, "fixture encoding changed")
 
 		require.NotNil(t, page.Dictionary())
-		vec := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}, types.T_enum.ToType())
+		vec := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "red,green,blue", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{1, 2, 1}, vector.MustFixedColWithTypeCheck[types.Enum](vec))
-		alternate := mapScalar(t, f.Root().Column("c"), page, plan.Type{Id: int32(types.T_enum), Enumvalues: "blue,red,green", NotNullable: true}, types.T_enum.ToType())
+		alternate := mapScalar(t, f.Root().Column("c"), page, freshEnumTestType(t, plan.Type{Id: int32(types.T_enum), Enumvalues: "blue,red,green", NotNullable: true}), types.T_enum.ToType())
 		require.Equal(t, []types.Enum{2, 3, 2}, vector.MustFixedColWithTypeCheck[types.Enum](alternate))
 	})
 	t.Run("int64 to int32 and varchar", func(t *testing.T) {
@@ -5005,6 +5006,57 @@ func TestParquet_RowGroupSelection_InvalidShard(t *testing.T) {
 	}
 }
 
+func TestParquet_RowGroupSelection_IcebergWholeFile(t *testing.T) {
+	data := writeInt32ParquetWithRowGroups(t, []int32{0, 1, 2, 3}, 2)
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Len(t, file.RowGroups(), 2)
+
+	const path = "current.parquet"
+	whole := &pipeline.IcebergDataFileTask{FilePath: path}
+	other := &pipeline.IcebergDataFileTask{FilePath: "other.parquet", RowGroupEnd: 1}
+	for _, tt := range []struct {
+		name       string
+		externType plan.ExternType
+		tasks      []*pipeline.IcebergDataFileTask
+		shard      *pipeline.ParquetRowGroupShard
+		rows       int64
+		ordinal    int64
+	}{
+		{name: "whole_file", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole}, rows: 4},
+		{name: "other_slot", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{whole}},
+		{name: "other_path", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{whole, {FilePath: "wrong.parquet"}}},
+		{name: "nonzero_range", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, {FilePath: path, RowGroupEnd: 1}}},
+		{name: "empty_nonzero_range", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, {FilePath: path, RowGroupStart: 1, RowGroupEnd: 1}}},
+		{name: "load", externType: plan.ExternType_LOAD, tasks: []*pipeline.IcebergDataFileTask{other, whole}},
+		{name: "external", externType: plan.ExternType_EXTERNAL_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole}},
+		{
+			name: "matching_shard", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole},
+			shard: &pipeline.ParquetRowGroupShard{FileIndex: 1, RowGroupStart: 1, RowGroupEnd: 2}, rows: 2, ordinal: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			param := &ExternalParam{
+				ExParamConst: ExParamConst{
+					Ctx:                   t.Context(),
+					Extern:                &tree.ExternParam{ExParam: tree.ExParam{ExternType: int32(tt.externType)}},
+					IcebergDataTasks:      tt.tasks,
+					ParquetRowGroupShards: []*pipeline.ParquetRowGroupShard{{FileIndex: 0, RowGroupEnd: 1}},
+					NeedRowOrdinal:        true,
+				},
+				ExParam: ExParam{Fileparam: &ExFileparam{FileIndex: 2, Filepath: path}},
+			}
+			if tt.shard != nil {
+				param.ParquetRowGroupShards = append(param.ParquetRowGroupShards, tt.shard)
+			}
+			h := ParquetHandler{file: file}
+			require.NoError(t, h.initRowGroupSelection(param))
+			require.Equal(t, tt.rows, h.rowGroupRows)
+			require.Equal(t, tt.ordinal, h.rowOrdinalBase)
+		})
+	}
+}
+
 func TestParquet_RowGroupSelection_NestedRowMode(t *testing.T) {
 	save := maxParquetBatchCnt
 	maxParquetBatchCnt = 4
@@ -6743,4 +6795,42 @@ func TestParquetLoadFanoutSkipsUnusedIndexSections(t *testing.T) {
 		require.False(t, reader.readsOffset(chunk.OffsetIndexOffset))
 		require.False(t, reader.readsOffset(chunk.MetaData.BloomFilterOffset))
 	}
+}
+
+// TestParquetHandlerReadsLocalEmptyFile opens an empty parquet file from a local path
+// through the ETL file service the handler creates for it: a matching column count gives no
+// handler, and a mismatch fails.
+func TestParquetHandlerReadsLocalEmptyFile(t *testing.T) {
+	var buf bytes.Buffer
+	schema := parquet.NewSchema("x", parquet.Group{
+		"id":   parquet.Leaf(parquet.Int64Type),
+		"name": parquet.Leaf(parquet.ByteArrayType),
+	})
+	w := parquet.NewWriter(&buf, schema)
+	require.NoError(t, w.Close())
+	path := t.TempDir() + "/empty.parquet"
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o644))
+	ctx := fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	newParam := func(cols int) *ExternalParam {
+		param := &ExternalParam{
+			ExParamConst: ExParamConst{
+				Ctx:      ctx,
+				Extern:   &tree.ExternParam{ExParamConst: tree.ExParamConst{ScanType: tree.INFILE, Filepath: path}, ExParam: tree.ExParam{Ctx: ctx}},
+				FileSize: []int64{int64(buf.Len())},
+			},
+			ExParam: ExParam{Fileparam: &ExFileparam{FileIndex: 1, FileCnt: 1, Filepath: path}},
+		}
+		for i := 0; i < cols; i++ {
+			param.Attrs = append(param.Attrs, plan.ExternAttr{ColName: fmt.Sprintf("c%d", i), ColIndex: int32(i)})
+			param.Cols = append(param.Cols, &plan.ColDef{Typ: plan.Type{Id: int32(types.T_int64)}})
+		}
+		return param
+	}
+	h, err := newParquetHandler(newParam(2))
+	require.NoError(t, err)
+	require.Nil(t, h)
+
+	h, err = newParquetHandler(newParam(3))
+	require.ErrorContains(t, err, "column count mismatch")
+	require.Nil(t, h)
 }

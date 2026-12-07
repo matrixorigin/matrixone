@@ -37,12 +37,10 @@ insert into ces0010 values(default);
 select * from ces0010;
 
 DROP TABLE IF EXISTS ces0010;
+-- @regex("Invalid default value", true)
 CREATE TABLE ces0010 (
   `CPBPVTYP` enum('T','E') NOT NULL DEFAULT '1'
 );
-desc ces0010;
-insert into ces0010 values(default);
-select * from ces0010;
 
 DROP TABLE IF EXISTS ces0010;
 CREATE TABLE ces0010 (

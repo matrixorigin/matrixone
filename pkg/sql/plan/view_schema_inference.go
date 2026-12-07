@@ -21,7 +21,6 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -29,24 +28,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
-
-// viewSchemaSubscriptionContext keeps publisher identity separate from the
-// View's creation environment. Resolve supplies the publisher schema; a saved
-// no-USE (or different) default database cannot identify that publication.
-func viewSchemaSubscriptionContext(ctx context.Context, obj *ObjectRef, previous *SubscriptionMeta, defaultDatabase string) (*SubscriptionMeta, string, error) {
-	if obj.SchemaName == "" || obj.SubscriptionName == "" {
-		return nil, "", moerr.NewInvalidInput(ctx, "subscription View has no resolved publisher database or subscription name")
-	}
-	subscription := previous
-	if subscription == nil || subscription.AccountId != obj.PubInfo.TenantId ||
-		subscription.DbName != obj.SchemaName || subscription.SubName != obj.SubscriptionName {
-		subscription = &SubscriptionMeta{
-			AccountId: obj.PubInfo.TenantId, DbName: obj.SchemaName,
-			SubName: obj.SubscriptionName, Tables: pubsub.TableAll,
-		}
-	}
-	return subscription, defaultDatabase, nil
-}
 
 type viewSchemaContextKey struct{}
 type viewSchemaDerivation struct {
@@ -205,6 +186,10 @@ func (c *viewSchemaCompiler) ResolveById(id uint64, snapshot *Snapshot) (*Object
 	return c.record(obj, def, snapshot, obj.SchemaName, obj.ObjName)
 }
 func (c *viewSchemaCompiler) record(obj *ObjectRef, def *TableDef, snapshot *Snapshot, database, name string) (*ObjectRef, *TableDef, error) {
+	return c.recordResolved(obj, def, snapshot, database, name, nil)
+}
+
+func (c *viewSchemaCompiler) recordResolved(obj *ObjectRef, def *TableDef, snapshot *Snapshot, database, name string, physicalAccount *uint32) (*ObjectRef, *TableDef, error) {
 	if err := c.state.request.check(); err != nil {
 		return nil, nil, err
 	}
@@ -253,7 +238,9 @@ func (c *viewSchemaCompiler) record(obj *ObjectRef, def *TableDef, snapshot *Sna
 	obj = DeepCopyObjectRef(obj)
 	single := newViewDependencyCaptureContext(c)
 	single.snapshotNames = c.state.capture.snapshotNames
-	if err := single.record(obj, def, snapshot, database, name); err != nil {
+	if physicalAccount != nil {
+		single.recordWithAccount(obj, def, snapshot, database, name, *physicalAccount)
+	} else if err := single.record(obj, def, snapshot, database, name); err != nil {
 		return nil, nil, err
 	}
 	for _, dep := range single.deps {
@@ -379,12 +366,14 @@ func (s *viewSchemaDerivation) describe(database, name string, snapshot *Snapsho
 		s.observeProtocol(*parsed.data.RequiredProtocolVersion)
 	}
 	if obj.PubInfo != nil {
-		subscription, defaultDatabase, err := viewSchemaSubscriptionContext(s.compiler.ctx, obj, previousSub, parsed.data.DefaultDatabase)
-		if err != nil {
+		if err := parsed.bindPublishedRoot(obj, def, snapshot); err != nil {
+			// This operation also checks root admission. Only its explicit
+			// invalid-definition error proves a candidate may be skipped.
+			if moerr.IsMoErrCode(err, moerr.ErrBadView) {
+				return nil, &viewSchemaDefinitionError{err}
+			}
 			return nil, err
 		}
-		s.compiler.SetQueryingSubscription(subscription)
-		parsed.ctx.defaultDatabase = defaultDatabase
 	}
 	s.lower = parsed.ctx.lowerCaseTableNames
 	s.memoEligible = transparentViewProjection(parsed.selectStmt) && obj.PubInfo == nil && s.compiler.GetQueryingSubscription() == nil

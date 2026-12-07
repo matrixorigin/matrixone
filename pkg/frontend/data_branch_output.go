@@ -304,9 +304,9 @@ func (batchInfo *applyBatchInfo) validateDeleteKeyLayout() error {
 	return nil
 }
 
-func (batchInfo *applyBatchInfo) deleteNeedsExactFloatKeyMatch() bool {
+func (batchInfo *applyBatchInfo) deleteNeedsExactKeyMatch() bool {
 	for _, typ := range batchInfo.deleteKeyTypes {
-		if isDataBranchFloatType(typ) {
+		if isDataBranchFloatType(typ) || typ.Oid == types.T_enum {
 			return true
 		}
 	}
@@ -318,7 +318,7 @@ func (batchInfo *applyBatchInfo) stagedDeleteSQL(baseTable, deleteTable string) 
 		return "", err
 	}
 	deleteStageNames := batchInfo.deleteStageNames
-	if !batchInfo.deleteNeedsExactFloatKeyMatch() {
+	if !batchInfo.deleteNeedsExactKeyMatch() {
 		pkExpr := quoteIdentifierForSQL(batchInfo.deleteKeyNames[0])
 		if len(batchInfo.deleteKeyNames) > 1 {
 			pkExpr = fmt.Sprintf("(%s)", joinQuotedColumnNames(batchInfo.deleteKeyNames))
@@ -682,6 +682,9 @@ func (output *diffOutputTable) createSQL(ctx context.Context, tblStuff tableStuf
 		}
 
 		columnDef := fmt.Sprintf("%s %s", quoteIdentifierForSQL(name), plan2.FormatColType(colDef.Typ))
+		if colDef.Typ.Id == int32(types.T_enum) {
+			columnDef += plan2.ExplicitColumnCollation(colDef.Typ)
+		}
 		// Base-side rows project missing target-only values as NULL.
 		if colDef.Typ.NotNullable && !targetOnly {
 			columnDef += " not null"
@@ -924,7 +927,7 @@ func materializeDiffOutputAsTable(
 					rowValues.WriteByte('\'')
 					rowValues.WriteString(value.(types.Timestamp).String2(activeLoc, colType.Scale))
 					rowValues.WriteByte('\'')
-				} else if formatErr := formatValIntoString(ses, value, colType, rowValues); formatErr != nil {
+				} else if formatErr := formatDataBranchStoredValue(ses, tblStuff, colIdx, value, rowValues); formatErr != nil {
 					firstErr = formatErr
 					break
 				}
@@ -2139,7 +2142,7 @@ func dataBranchStagesUpdate(
 	directUpdate, requiresNativeUpdate, restoreMissing bool,
 ) bool {
 	return directUpdate && !requiresNativeUpdate && !restoreMissing && appender.batchInfo != nil &&
-		!appender.batchInfo.disableInsertStage && !appender.batchInfo.deleteNeedsExactFloatKeyMatch()
+		!appender.batchInfo.disableInsertStage && !slices.ContainsFunc(appender.batchInfo.deleteKeyTypes, isDataBranchFloatType)
 }
 
 // dataBranchStagedUpdateColumnNames partitions writable non-key columns by
@@ -2317,7 +2320,7 @@ func dataBranchDirectUpdateSQL(
 		}
 		buf.WriteString(quoteIdentifierForSQL(tblStuff.def.baseColNames[idx]))
 		buf.WriteString(" = ")
-		if err := formatValIntoString(ses, row[idx], tblStuff.def.colTypes[idx], buf); err != nil {
+		if err := formatDataBranchStoredValue(ses, tblStuff, idx, row[idx], buf); err != nil {
 			return nil, err
 		}
 		written++
@@ -2625,7 +2628,7 @@ func removeFileIgnoreError(ctx context.Context, service, filePath string) {
 		if etlFS, targetPath, err = fileservice.GetForETL(ctx, nil, filePath); err != nil {
 			return
 		}
-		defer etlFS.Close(ctx)
+		defer fileservice.CloseOwnedETL(ctx, filePath, etlFS)
 		targetFS = etlFS
 	}
 
@@ -2786,13 +2789,47 @@ func writeRowValueList(
 	idxes []int,
 ) error {
 	for i, idx := range idxes {
-		if err := formatValIntoString(ses, row[idx], tblStuff.def.colTypes[idx], buf); err != nil {
+		if err := formatDataBranchStoredValue(ses, tblStuff, idx, row[idx], buf); err != nil {
 			return err
 		}
 		if i != len(idxes)-1 {
 			buf.WriteString(",")
 		}
 	}
+	return nil
+}
+
+// Replaying a stored ENUM zero as a numeric literal fails in strict mode.
+// Extract the ordinal from its physical tuple representation using the target
+// domain, so assignment retains the stored value rather than reinterpreting
+// its empty display string as a declared member.
+func formatDataBranchStoredValue(ses *Session, tblStuff tableStuff, idx int, value any, buf *bytes.Buffer) error {
+	typ := tblStuff.def.colTypes[idx]
+	if typ.Oid != types.T_enum || value == nil || value.(types.Enum) != 0 {
+		return formatValIntoString(ses, value, typ, buf)
+	}
+	if ses == nil || ses.proc == nil {
+		return moerr.NewInternalErrorNoCtx("Data Branch ENUM replay requires the target column definition")
+	}
+	var col *plan2.ColDef
+	if tblStuff.baseRel != nil && idx < len(tblStuff.def.baseColNames) {
+		col = dataBranchColumnDefByName(tblStuff.baseRel.GetTableDef(ses.proc.Ctx), tblStuff.def.baseColNames[idx])
+	}
+	if col == nil && tblStuff.tarRel != nil && idx < len(tblStuff.def.colNames) {
+		col = dataBranchColumnDefByName(tblStuff.tarRel.GetTableDef(ses.proc.Ctx), tblStuff.def.colNames[idx])
+	}
+	if col == nil || col.Typ.Id != int32(types.T_enum) {
+		return moerr.NewInternalErrorNoCtx("Data Branch ENUM replay cannot find the target column")
+	}
+	if _, err := types.DecodeEnumMembers(col.Typ.Enumvalues, col.Typ.GetEnumEncoding()); err != nil {
+		return err
+	}
+	var storage [8]byte
+	packer := types.NewPackerWithFixedBuffer(storage[:])
+	packer.EncodeEnum(0)
+	// Internal Data Branch SQL is parsed in the default mode, independently of
+	// the user's session mode. Use the corresponding default-mode type spelling.
+	fmt.Fprintf(buf, "serial_extract(x'%x',0 as %s)", packer.Bytes(), plan2.FormatColType(col.Typ))
 	return nil
 }
 
@@ -2831,7 +2868,13 @@ func writeDeleteRowValuesWithColIdxes(
 		buf.WriteString("(")
 	}
 	for i, colIdx := range colIdxes {
-		if err := formatValIntoString(ses, row[colIdx], tblStuff.def.colTypes[colIdx], buf); err != nil {
+		var err error
+		if alwaysTuple {
+			err = formatDataBranchStoredValue(ses, tblStuff, colIdx, row[colIdx], buf)
+		} else {
+			err = formatValIntoString(ses, row[colIdx], tblStuff.def.colTypes[colIdx], buf)
+		}
+		if err != nil {
 			return err
 		}
 		if i != len(colIdxes)-1 {
@@ -3305,7 +3348,7 @@ func validateOutputDirPath(ctx context.Context, ses *Session, dirPath string) (e
 			return
 		}
 		targetFS = etlFS
-		defer targetFS.Close(ctx)
+		defer fileservice.CloseOwnedETL(ctx, dirPath, targetFS)
 	}
 
 	if len(strings.Trim(targetPath, "/")) == 0 {

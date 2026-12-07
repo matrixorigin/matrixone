@@ -569,23 +569,70 @@ end`
 		require.Empty(t, executedWithMarker(back, "after"))
 	})
 
-	t.Run("no match without else falls through", func(t *testing.T) {
-		back := &backgroundExecTest{}
-		back.init()
-		respondTo(back, map[string]ExecResult{
-			"select 1 = 9": &evalCondResult{value: 0},
-		})
+	t.Run("no match without else stops procedure", func(t *testing.T) {
+		for _, test := range []struct {
+			name   string
+			result ExecResult
+		}{
+			{name: "false", result: &evalCondResult{value: 0}},
+			{name: "null", result: &nullCondResult{}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				back := &backgroundExecTest{}
+				back.init()
+				respondTo(back, map[string]ExecResult{"select 1 = 9": test.result})
 
-		interpreter, stmt := statementsWith(back, noElseBody)
-		status, err := interpreter.interpret(stmt)
+				interpreter, stmt := statementsWith(back, noElseBody)
+				status, err := interpreter.interpret(stmt)
 
-		// No WHEN matches and there is no ELSE: the CASE itself succeeds
-		// and the procedure continues with the statement after it.
-		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
-		require.NotEmpty(t, executedWithMarker(back, "before"))
-		require.Empty(t, executedWithMarker(back, "then"))
-		require.NotEmpty(t, executedWithMarker(back, "after"))
+				var caseErr *moerr.Error
+				require.ErrorAs(t, err, &caseErr)
+				require.Equal(t, uint16(1339), caseErr.MySQLCode())
+				require.Equal(t, "20000", caseErr.SqlState())
+				require.Equal(t, "Case not found for CASE statement", caseErr.Error())
+				require.Equal(t, SpNotOk, status)
+				require.NotEmpty(t, executedWithMarker(back, "before"))
+				require.Empty(t, executedWithMarker(back, "then"))
+				require.Empty(t, executedWithMarker(back, "after"))
+			})
+		}
+	})
+
+	t.Run("procedure transaction completion on missing case", func(t *testing.T) {
+		commitErr := moerr.NewInternalError(ctx, "commit failed")
+		for _, test := range []struct {
+			name       string
+			client     bool
+			commitErr  error
+			wantFinish []string
+		}{
+			{name: "autocommit client", client: true, wantFinish: []string{"commit;"}},
+			{name: "internal caller", wantFinish: []string{"rollback;"}},
+			{name: "commit failure", client: true, commitErr: commitErr, wantFinish: []string{"commit;", "rollback;"}},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				if test.client {
+					ses.setRoutine(&Routine{})
+					t.Cleanup(func() { ses.setRoutine(nil) })
+				}
+				back := &backgroundExecTest{}
+				back.init()
+				respondTo(back, map[string]ExecResult{"select 1 = 9": &evalCondResult{value: 0}})
+				if test.commitErr != nil {
+					back.sql2err["commit;"] = test.commitErr
+				}
+				interpreter, stmt := statementsWith(back, noElseBody)
+
+				err := interpreter.ExecuteSp(stmt, "case_test", false)
+
+				if test.commitErr != nil {
+					require.ErrorIs(t, err, test.commitErr)
+				} else {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrSPCaseNotFound))
+				}
+				require.Equal(t, test.wantFinish, back.executedSQLs[len(back.executedSQLs)-len(test.wantFinish):])
+			})
+		}
 	})
 }
 

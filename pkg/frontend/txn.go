@@ -221,13 +221,16 @@ func finishTxnFunc(ses FeSession, execErr error, execCtx *ExecCtx) (err error) {
 		// Increment user rollback counter when rollback is successful
 		v2.TxnUserRollbackCounter.Inc()
 	} else {
-		if execErr == nil {
+		// A nested SQL CALL borrows the enclosing procedure's transaction.
+		// Keep its completed writes on a CASE miss and propagate the error
+		// so the owning procedure can stop and finish the transaction.
+		if execErr == nil || keepNestedProcedureWritesOnCaseMiss(ses, execCtx, execErr) {
 			if requestErr := requestContextErr(execCtx); requestErr != nil {
 				execErr = requestErr
 			} else {
 				err = commitTxnFunc(ses, execCtx)
 				if err == nil {
-					return err
+					return execErr
 				}
 				// if commitTxnFunc failed, we will roll back the transaction.
 				// if commit panic, rollback below executed at the second time.

@@ -1820,21 +1820,10 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 				name := strings.ToLower(attr.Attr.Name)
 				name2index[name] = i
 				cols = append(cols, &plan.ColDef{
-					ColId:      attr.Attr.ID,
-					Name:       name,
-					OriginName: attr.Attr.Name,
-					Typ: plan.Type{
-						Id:                int32(attr.Attr.Type.Oid),
-						Width:             attr.Attr.Type.Width,
-						Scale:             attr.Attr.Type.Scale,
-						AutoIncr:          attr.Attr.AutoIncrement,
-						Table:             tbl.tableName,
-						NotNullable:       attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-						Enumvalues:        attr.Attr.EnumVlaues,
-						Charset:           uint32(attr.Attr.Type.Charset),
-						CollationVersion:  uint32(attr.Attr.Type.CollationVersion),
-						NumericAttributes: uint32(attr.Attr.NumericAttributes),
-					},
+					ColId:        attr.Attr.ID,
+					Name:         name,
+					OriginName:   attr.Attr.Name,
+					Typ:          attr.Attr.PlanType(tbl.tableName),
 					Primary:      attr.Attr.Primary,
 					Default:      privateAttr.Default,
 					OnUpdate:     privateAttr.OnUpdate,
@@ -1966,6 +1955,7 @@ func (tbl *txnTable) GetTableDef(ctx context.Context) *plan.TableDef {
 			tbl.tableDef.AutoIdCache = tbl.extraInfo.AutoIdCache
 			tbl.tableDef.Checks = tbl.extraInfo.Checks
 			tbl.tableDef.DefaultCharset = tbl.extraInfo.DefaultCharset
+			tbl.tableDef.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 			tbl.tableDef.CollationVersion = tbl.extraInfo.CollationVersion
 			tbl.tableDef.KeyFormat = tbl.extraInfo.KeyFormat
 		}
@@ -2198,6 +2188,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 	oldAutoIncrEpoch := tbl.extraInfo.AutoIncrEpoch
 	oldChecks := api.CloneExtra(&api.SchemaExtra{Checks: tbl.extraInfo.Checks}).Checks
 	oldDefaultCharset := tbl.extraInfo.DefaultCharset
+	oldEnumUnsupportedDefault := plan.CloneEnumUnsupportedDefault(tbl.extraInfo.EnumUnsupportedDefault)
 	oldCollationVersion := tbl.extraInfo.CollationVersion
 	// The fact that the tableDef brought by alter requests can appended to the tail of original defs presupposes:
 	// 1. late arriving tableDef will overwrite the existing tableDef
@@ -2221,6 +2212,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 			case api.AlterKind_ReplaceDef:
 				tbl.extraInfo.Checks = oldChecks
 				tbl.extraInfo.DefaultCharset = oldDefaultCharset
+				tbl.extraInfo.EnumUnsupportedDefault = oldEnumUnsupportedDefault
 				tbl.extraInfo.CollationVersion = oldCollationVersion
 			case api.AlterKind_RenameColumn:
 				// RenameColumn takes effect in form of ReplaceDef
@@ -2339,6 +2331,7 @@ func (tbl *txnTable) alterTable(ctx context.Context, c *engine.ConstraintDef, re
 		// factory in baseDefs. CHECKs already follow the ordered requests above;
 		// publishing the replacement again would discard composed renames.
 		tbl.extraInfo.DefaultCharset = replacementExtra.DefaultCharset
+		tbl.extraInfo.EnumUnsupportedDefault = plan.CloneEnumUnsupportedDefault(replacementExtra.EnumUnsupportedDefault)
 		tbl.extraInfo.CollationVersion = replacementExtra.CollationVersion
 		baseDefs = append(baseDefs, engine.PlanColsToExeCols(replaceDef.Def.Cols)...)
 	} else {
@@ -3733,7 +3726,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				from,
 				to,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 		} else {
 			var release func()
@@ -3745,7 +3738,7 @@ func (tbl *txnTable) PKPersistedBetween(
 				blk.MetaLocation(),
 				&cacheBat,
 				tbl.proc.Load().GetMPool(),
-				fileservice.Policy(0),
+				fileservice.ExactColumnsRead,
 			)
 			if err == nil {
 				matched, usable, err = searchAndCheckCommitTS(

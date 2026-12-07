@@ -166,6 +166,8 @@ func addPublicationSystemRelation(bh *backgroundExecTest, database, relation, re
 }
 
 func TestValidatePublicationTableScope(t *testing.T) {
+	icebergViewDef := publicationLegacyViewDef(t,
+		"CREATE VIEW v_only AS SELECT id FROM base FOR ICEBERG REF 'audit'")
 	viewOnlyDef := publicationViewDefWithDependencies(t,
 		"CREATE VIEW v_only AS SELECT id, v FROM base WHERE v >= 10",
 		[]plan.ViewDependency{
@@ -226,43 +228,61 @@ func TestValidatePublicationTableScope(t *testing.T) {
 			wantAccepted: true,
 		},
 		{
-			name: "view without its base table is rejected",
+			name: "view alone admits its existing base dependency",
 			relations: [][]interface{}{
 				{"base", catalog.SystemOrdinaryRel, ""},
 				{"v_only", catalog.SystemViewRel, viewOnlyDef},
+			},
+			tableNames:   []string{"v_only"},
+			wantAccepted: true,
+		},
+		{
+			name: "Iceberg ref dependency must be explicit",
+			relations: [][]interface{}{
+				{"base", catalog.SystemExternalRel, ""},
+				{"v_only", catalog.SystemViewRel, icebergViewDef},
 			},
 			tableNames: []string{"v_only"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'",
+			wantError:  "cannot use private relation",
 		},
 		{
-			name: "missing transitive base table through a nested view is rejected",
+			name: "explicit Iceberg ref dependency retains existing publication behavior",
+			relations: [][]interface{}{
+				{"base", catalog.SystemExternalRel, ""},
+				{"v_only", catalog.SystemViewRel, icebergViewDef},
+			},
+			tableNames:   []string{"v_only", "base"},
+			wantAccepted: true,
+		},
+		{
+			name: "published intermediate View can have private dependencies",
 			relations: [][]interface{}{
 				{"base", catalog.SystemOrdinaryRel, ""},
 				{"v_only", catalog.SystemViewRel, viewOnlyDef},
 				{"v_nested", catalog.SystemViewRel, nestedViewDef},
 			},
-			tableNames: []string{"v_nested", "v_only"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'",
+			tableNames:   []string{"v_nested", "v_only"},
+			wantAccepted: true,
 		},
 		{
-			name: "missing intermediate view is rejected even with the base table",
+			name: "only the outer view needs explicit membership",
 			relations: [][]interface{}{
 				{"base", catalog.SystemOrdinaryRel, ""},
 				{"v_only", catalog.SystemViewRel, viewOnlyDef},
 				{"v_nested", catalog.SystemViewRel, nestedViewDef},
 			},
-			tableNames: []string{"base", "v_nested"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 'v_only' required by view 'v_nested'",
+			tableNames:   []string{"v_nested"},
+			wantAccepted: true,
 		},
 		{
-			name: "view joining two base tables needs both",
+			name: "join can mix published and private dependencies",
 			relations: [][]interface{}{
 				{"t1", catalog.SystemOrdinaryRel, ""},
 				{"t2", catalog.SystemOrdinaryRel, ""},
 				{"v_join", catalog.SystemViewRel, joinViewDef},
 			},
-			tableNames: []string{"t1", "v_join"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 't2' required by view 'v_join'",
+			tableNames:   []string{"t1", "v_join"},
+			wantAccepted: true,
 		},
 		{
 			name: "view joining two base tables is accepted with both",
@@ -289,8 +309,8 @@ func TestValidatePublicationTableScope(t *testing.T) {
 				{"v_legacy", catalog.SystemViewRel, publicationLegacyViewDef(t,
 					"CREATE VIEW v_legacy AS SELECT id FROM base WHERE id > 1")},
 			},
-			tableNames: []string{"v_legacy"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_legacy'",
+			tableNames:   []string{"v_legacy"},
+			wantAccepted: true,
 		},
 		{
 			name: "legacy view with complete dependency is accepted",
@@ -488,7 +508,7 @@ func TestValidatePublicationTableScope(t *testing.T) {
 			wantError:  "table-level publication for database 'view_pub_db' cannot publish view 'v_qref_dep': view references relation 'view_pub_db.base' with a qualified name, which its subscriber accounts cannot resolve",
 		},
 		{
-			name:            "legacy case-distinct view over the wrong-case member is rejected on a mode-0 session",
+			name:            "legacy case-distinct view with a private dependency is accepted on a mode-0 session",
 			sessionCaseMode: func(v int64) *int64 { return &v }(0),
 			relations: [][]interface{}{
 				{"Base", catalog.SystemOrdinaryRel, ""},
@@ -496,8 +516,8 @@ func TestValidatePublicationTableScope(t *testing.T) {
 				{"v_case_legacy", catalog.SystemViewRel, publicationLegacyViewDefWithoutCaseMode(t,
 					"CREATE VIEW v_case_legacy AS SELECT id FROM Base")},
 			},
-			tableNames: []string{"base", "v_case_legacy"},
-			wantError:  "table-level publication for database 'view_pub_db' must include table 'Base' required by view 'v_case_legacy'",
+			tableNames:   []string{"base", "v_case_legacy"},
+			wantAccepted: true,
 		},
 		{
 			name:            "legacy case-distinct view over the matching-case member is accepted on a mode-0 session",
@@ -752,16 +772,15 @@ func TestValidatePublicationTableScopeBindsStoredDefinitions(t *testing.T) {
 		require.False(t, moerr.IsMoErrCode(err, moerr.ErrInternal))
 	})
 
-	t.Run("membership errors keep precedence over binding failures", func(t *testing.T) {
+	t.Run("private dependencies still require binding", func(t *testing.T) {
 		bh := newScopeBh(t)
-		// The probe would fail as well; the missing membership must be reported.
 		bh.sql2err[publicationViewBindingSQL(testPublicationScopeDatabase, "v_only")] =
 			errors.New("invalid input: column id does not exist")
 		err := validatePublicationTableScope(ctx, bh, testPublicationScopeDatabase,
 			[]string{"v_only"}, generalSubscriberAccounts, int64(1))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'")
+			"its stored definition no longer binds the published relations: invalid input: column id does not exist")
 	})
 
 	t.Run("plain tables without views bind nothing", func(t *testing.T) {
@@ -939,7 +958,7 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			refs, err := parsePublicationViewRelationRefs(
 				ctx, &plan.ViewData{Stmt: testCase.stmt, DefaultDatabase: testPublicationScopeDatabase},
-				testPublicationScopeDatabase, "v", int64(1))
+				testPublicationScopeDatabase, "v", 1, "")
 			require.NoError(t, err)
 			require.Equal(t, testCase.want, refs)
 		})
@@ -948,21 +967,21 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 	t.Run("parse error propagates", func(t *testing.T) {
 		_, err := parsePublicationViewRelationRefs(
 			ctx, &plan.ViewData{Stmt: "CREATE VIEW", DefaultDatabase: testPublicationScopeDatabase},
-			testPublicationScopeDatabase, "v", int64(1))
+			testPublicationScopeDatabase, "v", 1, "")
 		require.Error(t, err)
 	})
 
 	t.Run("multiple statements are rejected", func(t *testing.T) {
 		_, err := parsePublicationViewRelationRefs(
 			ctx, &plan.ViewData{Stmt: "CREATE VIEW v AS SELECT 1; CREATE VIEW w AS SELECT 2", DefaultDatabase: testPublicationScopeDatabase},
-			testPublicationScopeDatabase, "v", int64(1))
+			testPublicationScopeDatabase, "v", 1, "")
 		require.Error(t, err)
 	})
 
 	t.Run("non view statements are rejected", func(t *testing.T) {
 		_, err := parsePublicationViewRelationRefs(
 			ctx, &plan.ViewData{Stmt: "CREATE TABLE t (a int)", DefaultDatabase: testPublicationScopeDatabase},
-			testPublicationScopeDatabase, "v", int64(1))
+			testPublicationScopeDatabase, "v", 1, "")
 		require.Error(t, err)
 	})
 
@@ -976,7 +995,7 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 	t.Run("legacy definition without persisted case mode follows the mode-0 session context", func(t *testing.T) {
 		refs, err := parsePublicationViewRelationRefs(
 			ctx, &plan.ViewData{Stmt: "CREATE VIEW v AS SELECT id FROM Base", DefaultDatabase: testPublicationScopeDatabase},
-			testPublicationScopeDatabase, "v", int64(0))
+			testPublicationScopeDatabase, "v", 0, "")
 		require.NoError(t, err)
 		require.Equal(t, []publicationRelationRef{
 			{database: testPublicationScopeDatabase, relation: "Base"},
@@ -986,7 +1005,7 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 	t.Run("legacy definition without persisted case mode follows the mode-1 session context", func(t *testing.T) {
 		refs, err := parsePublicationViewRelationRefs(
 			ctx, &plan.ViewData{Stmt: "CREATE VIEW v AS SELECT id FROM Base", DefaultDatabase: testPublicationScopeDatabase},
-			testPublicationScopeDatabase, "v", int64(1))
+			testPublicationScopeDatabase, "v", 1, "")
 		require.NoError(t, err)
 		require.Equal(t, []publicationRelationRef{
 			{database: testPublicationScopeDatabase, relation: "base"},
@@ -1000,7 +1019,7 @@ func TestParsePublicationViewRelationRefs(t *testing.T) {
 				DefaultDatabase:     testPublicationScopeDatabase,
 				LowerCaseTableNames: func(v int64) *int64 { return &v }(1),
 			},
-			testPublicationScopeDatabase, "v", int64(0))
+			testPublicationScopeDatabase, "v", 0, "")
 		require.NoError(t, err)
 		require.Equal(t, []publicationRelationRef{
 			{database: testPublicationScopeDatabase, relation: "base"},
@@ -1084,14 +1103,11 @@ func TestCreatePublicationValidatesViewScope(t *testing.T) {
 	require.NoError(t, err)
 	defer freeStatements(stmts)
 
+	bh.sql2result[getSubsSql+" and pub_account_name = 'sys' and pub_name = 'p_view'"] = newMrsForPublicationColumns(nil, nil)
 	err = createPublication(ctx, bh, stmts[0].(*tree.CreatePublication), int64(1))
-	require.Error(t, err)
-	require.ErrorContains(t, err,
-		"table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'")
-	for _, executed := range bh.executedSQLs {
-		require.NotContains(t, executed, "insert into mo_catalog.mo_pubs")
-		require.NotContains(t, executed, "insert into mo_catalog.mo_subs")
-	}
+	require.NoError(t, err)
+	require.Contains(t, joinStrings(bh.executedSQLs), "insert into mo_catalog.mo_pubs")
+	require.NotContains(t, joinStrings(bh.executedSQLs), "base,v_only")
 }
 
 // TestCreatePublicationAcceptsCompleteViewScope proves a view whose dependency
@@ -1164,7 +1180,7 @@ func TestPublicationViewRelationRefsSharedSystemRelations(t *testing.T) {
 		viewDef := publicationViewDefWithDependencies(t,
 			fmt.Sprintf("CREATE VIEW v AS SELECT 1 FROM %s.%s", shared.DatabaseName, shared.RelationName),
 			[]plan.ViewDependency{shared})
-		refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1))
+		refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), nil)
 		require.NoError(t, err)
 		require.Len(t, refs, 1)
 		require.False(t, refs[0].foreign,
@@ -1178,7 +1194,7 @@ func TestPublicationViewRelationRefsSharedSystemRelations(t *testing.T) {
 				dependency.AccountID = sysAccountID + 7
 			}),
 		})
-	refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1))
+	refs, err := publicationViewRelationRefs(context.Background(), viewDef, testPublicationScopeDatabase, generalPublisher, "v", int64(1), nil)
 	require.NoError(t, err)
 	require.Len(t, refs, 1)
 	require.True(t, refs[0].foreign, "a user relation of another account must stay foreign")
@@ -1355,14 +1371,13 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		return bh
 	}
 
-	t.Run("broken explicit list is rejected at subscription creation", func(t *testing.T) {
+	t.Run("view-only membership is preserved at subscription creation", func(t *testing.T) {
 		bh := newAdmissionBh(t)
 		bh.sql2result[publicationRelationsSQL(testPublicationScopeDatabase, 0)] = publisherRelations
 
-		_, err := checkSubscriptionValidForCreate(subscriberCtx, ses, "s_view", "sys", "pub1", bh)
-		require.Error(t, err)
-		require.ErrorContains(t, err,
-			"table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'")
+		sub, err := checkSubscriptionValidForCreate(subscriberCtx, ses, "s_view", "sys", "pub1", bh)
+		require.NoError(t, err)
+		require.Equal(t, "v_only", sub.Tables)
 	})
 
 	t.Run("complete explicit list is admitted", func(t *testing.T) {
@@ -1391,6 +1406,28 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "v_only", subMeta.Tables)
 		require.NotContains(t, joinStrings(bh.executedSQLs), "from mo_catalog.mo_tables where reldatabase")
+	})
+
+	t.Run("historical alias uses the target subscriber instead of the system caller", func(t *testing.T) {
+		binding := &pubsub.SubInfo{SubAccountId: 1, SubAccountName: "historical_name", SubName: "s_view", PubAccountName: "sys", PubName: "pub1"}
+		bh := newAdmissionBh(t)
+		_, err := checkBoundSubscription(subscriberCtx, ses, &pubsub.SubInfo{SubAccountId: 2}, bh)
+		require.ErrorContains(t, err, "requires system administrator")
+		require.Empty(t, bh.executedSQLs)
+
+		sys := newSes(nil, ctrl)
+		sys.tenant = &TenantInfo{Tenant: sysAccountName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID}
+		bh.sql2result["select account_name from mo_catalog.mo_account where account_id = 1"] = newMrsForPublicationColumns(
+			[]string{"account_name"}, [][]interface{}{{"acc1"}})
+		meta, err := checkBoundSubscription(subscriberCtx, sys, binding, bh)
+		require.NoError(t, err)
+		require.Equal(t, "s_view", meta.SubName)
+		require.Equal(t, "v_only", meta.Tables)
+
+		publisher.SubAccountsStr = "acc2"
+		defer func() { publisher.SubAccountsStr = "acc1" }()
+		_, err = checkBoundSubscription(subscriberCtx, sys, binding, bh)
+		require.ErrorContains(t, err, "the account acc1 is not allowed")
 	})
 
 	t.Run("database-wide publication skips admission validation", func(t *testing.T) {
@@ -1463,10 +1500,10 @@ func TestCheckSubscriptionValidForCreateAdmitsExplicitScope(t *testing.T) {
 			newMrsForPublicationColumns(
 				[]string{"account_id", "dat_type"}, [][]interface{}{{uint64(2), ""}})
 
+		bh.sql2err[publicationViewBindingSQL(testPublicationScopeDatabase, "v_only")] = errors.New("incompatible column")
 		_, err := checkSubscriptionValidForCreate(subscriberCtx, ses, "s_view", "sys", "pub1", bh)
 		require.Error(t, err, "the physical source is broken even though the publisher's copy is healthy")
-		require.ErrorContains(t, err,
-			"table-level publication for database 'view_pub_db' must include table 'base' required by view 'v_only'")
+		require.ErrorContains(t, err, "its stored definition no longer binds the published relations")
 	})
 
 	t.Run("a stored definition that no longer binds is rejected at subscription creation", func(t *testing.T) {
@@ -1510,7 +1547,7 @@ func TestCurrentFormatViewDefinitionWithoutDependenciesRoundTrip(t *testing.T) {
 		"an empty dependency set must not survive serialization")
 
 	refs, err := publicationViewRelationRefs(
-		context.Background(), string(encoded), testPublicationScopeDatabase, sysAccountID, "v", int64(1))
+		context.Background(), string(encoded), testPublicationScopeDatabase, sysAccountID, "v", int64(1), nil)
 	require.NoError(t, err)
 	require.Empty(t, refs)
 }
@@ -1581,8 +1618,9 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		return ses, bh
 	}
 
-	t.Run("account add rejects an inherited incomplete view scope", func(t *testing.T) {
+	t.Run("account add rejects an inherited broken view definition", func(t *testing.T) {
 		ses, bh := newAlterSession(t)
+		bh.sql2err[publicationViewBindingSQL("db1", "v_only")] = errors.New("incompatible column")
 		stmts, err := mysql.Parse(ctx, "alter publication pub1 account add acc2", 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
@@ -1590,7 +1628,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'db1' must include table 'base' required by view 'v_only'")
+			"its stored definition no longer binds the published relations")
 		require.NotContains(t, joinStrings(bh.executedSQLs), "update mo_catalog.mo_pubs")
 	})
 
@@ -1640,7 +1678,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		require.Contains(t, joinStrings(bh.executedSQLs), "update mo_catalog.mo_pubs")
 	})
 
-	t.Run("account all with the explicit list covering every account still validates", func(t *testing.T) {
+	t.Run("account all with an invalid definition still validates", func(t *testing.T) {
 		// The explicit subscription list already names every existing account,
 		// so the account maps compare equal; switching to ACCOUNT ALL still
 		// extends subscription rights to accounts created after the change, so
@@ -1648,6 +1686,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		publisher.SubAccountsStr = "acc1,acc2"
 		defer func() { publisher.SubAccountsStr = "acc1" }()
 		ses, bh := newAlterSession(t)
+		bh.sql2err[publicationViewBindingSQL("db1", "v_only")] = errors.New("incompatible column")
 		stmts, err := mysql.Parse(ctx, "alter publication pub1 account all", 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
@@ -1655,7 +1694,7 @@ func TestDoAlterPublicationAccountChangeValidatesInheritedScope(t *testing.T) {
 		err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'db1' must include table 'base' required by view 'v_only'")
+			"its stored definition no longer binds the published relations")
 		require.NotContains(t, joinStrings(bh.executedSQLs), "update mo_catalog.mo_pubs")
 	})
 
@@ -1875,7 +1914,6 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 	})
 	relationsWithOther := newMrsForPublicationRelations([][]interface{}{
 		{"base", catalog.SystemOrdinaryRel, ""},
-		{"other", catalog.SystemOrdinaryRel, ""},
 		{"v_only", catalog.SystemViewRel, redefinedDef},
 	})
 
@@ -1913,7 +1951,7 @@ func TestValidatePublicationTableScopeDefinitionStability(t *testing.T) {
 		err := validatePublicationTableScope(ctx, bh, db, []string{"base", "v_only"}, generalSubscriberAccounts, int64(1))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'view_pub_db' must include table 'other' required by view 'v_only'")
+			"view 'v_only' depends on table 'other' which does not exist")
 	})
 
 	t.Run("a relation dropped between the reads is revalidated against the newer catalog", func(t *testing.T) {
@@ -2348,7 +2386,8 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		// The owner-only target set grants no account visibility the owner
 		// lacks, so the inherited source stays legal and the ALTER reaches
 		// the scope validation every ALTER must pass.
-		ses, _, ctx := newForeignAlterSession(t, 1, 2)
+		ses, bh, ctx := newForeignAlterSession(t, 1, 2)
+		bh.sql2err[publicationViewBindingSQL("db1", "v_only")] = errors.New("incompatible column")
 		stmts, err := mysql.Parse(ctx, "alter publication pub1 account add acc2", 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
@@ -2356,11 +2395,12 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'db1' must include table 'base' required by view 'v_only'")
+			"its stored definition no longer binds the published relations")
 	})
 
 	t.Run("alter by sys of a foreign-owned source database proceeds into scope validation", func(t *testing.T) {
-		ses, _, ctx := newForeignAlterSession(t, sysAccountID, 2)
+		ses, bh, ctx := newForeignAlterSession(t, sysAccountID, 2)
+		bh.sql2err[publicationViewBindingSQL("db1", "v_only")] = errors.New("incompatible column")
 		stmts, err := mysql.Parse(ctx, "alter publication pub1 account add acc2", 1)
 		require.NoError(t, err)
 		defer freeStatements(stmts)
@@ -2368,7 +2408,7 @@ func TestDoAlterPublicationForeignSourceAuthorization(t *testing.T) {
 		err = doAlterPublication(ctx, ses, stmts[0].(*tree.AlterPublication))
 		require.Error(t, err)
 		require.ErrorContains(t, err,
-			"table-level publication for database 'db1' must include table 'base' required by view 'v_only'")
+			"its stored definition no longer binds the published relations")
 	})
 }
 
@@ -2737,6 +2777,78 @@ func TestValidatePublicationTableScopeRejectsTableFunctionViews(t *testing.T) {
 		})
 		err := validatePublicationTableScope(ctx, bh, db, []string{"v_gs"}, generalSubscriberAccounts, int64(1))
 		require.NoError(t, err)
+	})
+}
+
+func TestPublicationViewRelationRefsQualifiedMembership(t *testing.T) {
+	ctx := context.Background()
+	const db = testPublicationScopeDatabase
+	const stmt = "CREATE VIEW v AS SELECT a FROM view_pub_db.base"
+	for _, tc := range []struct {
+		name      string
+		def       string
+		qualified bool
+		foreign   bool
+	}{
+		{"legacy parse", publicationLegacyViewDefWithoutCaseMode(t, stmt), true, false},
+		{"dependency snapshot", publicationViewDefWithDependencies(t, stmt, []plan.ViewDependency{
+			publicationDependency(db, "base", nil),
+		}), false, false},
+		{"foreign dependency snapshot", publicationViewDefWithDependencies(t, stmt, []plan.ViewDependency{
+			publicationDependency(db, "base", func(dep *plan.ViewDependency) { dep.AccountID = sysAccountID + 1 }),
+		}), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := &plan.SubscriptionMeta{SubName: "sub_db", DbName: db, Tables: "v,base"}
+			refs, err := publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, sub)
+			require.NoError(t, err)
+			require.Equal(t, []publicationRelationRef{{database: db, relation: "base", qualified: tc.qualified, foreign: tc.foreign}}, refs)
+
+			_, err = publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, nil)
+			require.ErrorContains(t, err, "with a qualified name")
+
+			sub.Tables = "v"
+			_, err = publicationViewRelationRefs(ctx, tc.def, db, sysAccountID, "v", 1, sub)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrBadView), "got %v", err)
+		})
+	}
+}
+
+func TestPublishedViewFunctionScope(t *testing.T) {
+	ctx := context.Background()
+	const db, view = testPublicationScopeDatabase, "v"
+	const generalPublisher uint32 = 10
+	sub := &plan.SubscriptionMeta{SubName: "sub_db"}
+	for _, tc := range []struct {
+		name, query, diagnostic string
+	}{
+		{"sequence", "SELECT nextval('seq')", "it calls sequence function 'nextval'"},
+		{"table function", "SELECT * FROM metadata_scan('view_pub_db.base', '*') AS m", "it reads table function 'metadata_scan'"},
+		{"scalar function", "SELECT mo_table_rows('view_pub_db','base')", "it calls function 'mo_table_rows'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := publicationViewDefWithDependencies(t, "CREATE VIEW v AS "+tc.query, nil)
+			_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, nil)
+			require.True(t, moerr.IsMoErrCode(ddlErr, moerr.ErrInternal))
+			require.ErrorContains(t, ddlErr, tc.diagnostic)
+			_, readErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, sub)
+			require.True(t, moerr.IsMoErrCode(readErr, moerr.ErrBadView), "got %v", readErr)
+		})
+	}
+
+	t.Run("ordinary functions remain supported", func(t *testing.T) {
+		def := publicationViewDefWithDependencies(t, "CREATE VIEW v AS SELECT abs(g.result) FROM generate_series(1, 3) AS g", nil)
+		_, err := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, sub)
+		require.NoError(t, err)
+	})
+
+	t.Run("parser errors are not reclassified", func(t *testing.T) {
+		def := publicationLegacyViewDef(t, "CREATE VIEW")
+		_, ddlErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, nil)
+		_, readErr := publicationViewRelationRefs(ctx, def, db, generalPublisher, view, 1, sub)
+		require.Error(t, ddlErr)
+		require.False(t, moerr.IsMoErrCode(readErr, moerr.ErrBadView))
+		require.EqualError(t, readErr, ddlErr.Error())
 	})
 }
 

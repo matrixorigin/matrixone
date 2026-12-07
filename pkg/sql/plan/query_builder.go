@@ -29,6 +29,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -1891,6 +1892,9 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 		}
 
+		if node.NodeType == plan.Node_TABLE_SCAN && readsSubsetOfColumns(originalCols, newTableDef.Cols) {
+			readColumnRanges(node)
+		}
 		node.TableDef = newTableDef
 
 		colMap := maps.Clone(internalRemapping.globalToLocal)
@@ -2325,6 +2329,10 @@ func (builder *QueryBuilder) remapAllColRefsForConsumer(
 			}
 			return remapping, nil
 		}
+		// DISTINCT lowering may provide a provisional positional projection to
+		// earlier optimizer passes. Rebuild it from the demanded group and
+		// aggregate slots below, as we do for other tagged operators.
+		node.ProjectList = nil
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
 		groupSize := int32(len(node.GroupBy))
@@ -4941,9 +4949,13 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	var projectTypList [][]types.Type
 	selectStmtLength := len(selectStmts)
 	setProjectionTypes := builder.numericSetProjectionTypes(ctx, selectStmts)
-	for i := range setProjectionTypes {
-		if isEnumPlanType(&setProjectionTypes[i]) {
-			setProjectionTypes[i] = Type{}
+	allUnionAll := !slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool { return op != plan.Node_UNION_ALL })
+	if !allUnionAll {
+		setProjectionTypes = slices.Clone(setProjectionTypes)
+		for i := range setProjectionTypes {
+			if isEnumPlanType(&setProjectionTypes[i]) {
+				setProjectionTypes[i] = Type{}
+			}
 		}
 	}
 	nodes := make([]int32, selectStmtLength)
@@ -5025,6 +5037,50 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	// reset all select's return Projection(type cast up)
 	// we use coalesce function's type check&type cast rule
 	for columnIdx, argsType := range projectTypList {
+		// An INSERT target can carry a same-domain ENUM through UNION ALL
+		// without turning its ordinal into an ordinary integer. Coalescing
+		// those ordinals as SMALLINT would lose both the domain and ordinal 0
+		// before the final assignment. Mixed domains and other set operations
+		// keep the ordinary common-type rules.
+		if columnIdx < len(setProjectionTypes) && isEnumPlanType(&setProjectionTypes[columnIdx]) && allUnionAll {
+			target := &setProjectionTypes[columnIdx]
+			matching, hasValue := true, false
+			for i, nodeID := range nodes {
+				if setBranchPureNull[i][columnIdx] {
+					continue
+				}
+				hasValue = true
+				if !mysqlSpecialOrderTypesCompatible(&builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ, target) {
+					matching = false
+					break
+				}
+			}
+			if matching && hasValue {
+				for i, nodeID := range nodes {
+					if setBranchPureNull[i][columnIdx] {
+						typ := *DeepCopyType(target)
+						typ.NotNullable = false
+						builder.qry.Nodes[nodeID].ProjectList[columnIdx].Typ = typ
+					}
+				}
+				continue
+			}
+			// A mixed-domain set operation is a text value. Undo the target
+			// hint on ENUM arms before selecting the common type.
+			for i, nodeID := range nodes {
+				node := builder.qry.Nodes[nodeID]
+				source := node.ProjectList[columnIdx]
+				if !isEnumPlanType(&source.Typ) || setBranchPureNull[i][columnIdx] {
+					continue
+				}
+				display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), source)
+				if displayErr != nil {
+					return 0, displayErr
+				}
+				node.ProjectList[columnIdx] = display
+				argsType[i] = makeTypeByPlan2Expr(display)
+			}
+		}
 		// we don't cast null as any type in function
 		// but we will cast null as some target type in union/intersect/minus
 		var tmpArgsType []types.Type
@@ -5256,6 +5312,14 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				}
 				if needsCast {
 					source := node.ProjectList[columnIdx]
+					if isEnumPlanType(&source.Typ) && targetArgType.Oid.IsMySQLString() {
+						// A set operation with a string arm exposes labels, not the
+						// physical ENUM ordinals retained by a nested query.
+						node.ProjectList[columnIdx], err = makeEnumOrSetDisplayValue(builder.GetContext(), source)
+						if err != nil {
+							return 0, err
+						}
+					}
 					if argsType[idx].Oid == types.T_any || setBranchPureNull[idx][columnIdx] {
 						node.ProjectList[columnIdx].Typ = targetType
 					} else if targetArgType.Oid == types.T_char {
@@ -5318,7 +5382,7 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		return projectList
 	}
 	getSetOperationKeyList := func(projectList []*plan.Expr) ([]*plan.Expr, error) {
-		return builder.buildPadSpacePhysicalKeyList(projectList, setOperationKeyRequired)
+		return builder.buildPhysicalEqualityKeyList(projectList, setOperationKeyRequired)
 	}
 	appendSetOperationNode := func(
 		nodeType plan.Node_NodeType,
@@ -7186,6 +7250,27 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if len(ctx.windows) > 0 {
 		if nodeID, err = builder.appendWindowNode(ctx, nodeID, boundHavingList); err != nil {
 			return
+		}
+	}
+
+	// A DISTINCT query keeps one representative row per equality key. Carry
+	// the ENUM storage value of that row to an enclosing query, since its
+	// displayed label cannot distinguish ordinal zero from an empty member.
+	if ctx.isDistinct && !isRoot && len(ctx.groups) == 0 && len(ctx.aggregates) == 0 && !ctx.normalizeGroupingSetDistinct {
+		for i := 0; i < resultLen; i++ {
+			raw, ok := storedMySQLSpecialTypeExpr(ctx.projects[i])
+			if !ok || !isEnumPlanType(&raw.Typ) {
+				continue
+			}
+			var pos int32
+			pos, err = appendOrderByProjectExpr(ctx, DeepCopyExpr(raw))
+			if err != nil {
+				return
+			}
+			if ctx.mysqlSpecialRawProjectPositions == nil {
+				ctx.mysqlSpecialRawProjectPositions = make(map[int32]int32)
+			}
+			ctx.mysqlSpecialRawProjectPositions[int32(i)] = pos
 		}
 	}
 
@@ -11625,13 +11710,20 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	var orderKeyExpr *plan.Expr
 	if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
-		if len(fn.Args) != 2 || !isEnumOrSetPlanType(&fn.Args[1].Typ) {
+		if !validMySQLSpecialDisplayCall(fn) {
 			return expr, nil
 		}
-		if ctx.isDistinct && !mysqlSpecialOrderTypeReversible(&fn.Args[1].Typ) {
+		if ctx.isDistinct && isEnumPlanType(&fn.Args[1].Typ) {
+			var err error
+			orderKeyExpr, _, err = enumEqualityKey(builder.GetContext(), projectExpr)
+			if err != nil {
+				return nil, err
+			}
+		} else if ctx.isDistinct && !mysqlSpecialOrderTypeReversible(&fn.Args[1].Typ) {
 			return nil, newNonReversibleMySQLSpecialOrderError(builder.GetContext())
+		} else {
+			orderKeyExpr = DeepCopyExpr(fn.Args[1])
 		}
-		orderKeyExpr = DeepCopyExpr(fn.Args[1])
 	} else if storageType := ctx.mysqlSpecialOrderTypeForProject(col.ColPos); storageType != nil {
 		var err error
 		orderKeyExpr, err = builder.mysqlSpecialOrderKey(ctx, projectExpr, storageType)
@@ -12028,10 +12120,20 @@ func (builder *QueryBuilder) appendAggNode(
 		for i, expr := range groupBy {
 			required[i] = hasPadSpaceStringProvenance(expr)
 		}
+		for displayPos, storagePos := range ctx.mysqlSpecialGroupStorageSlots {
+			if isEnumPlanType(&groupBy[storagePos].Typ) {
+				required[displayPos] = true
+			}
+		}
 		var physicalKeys []*plan.Expr
-		physicalKeys, err = builder.buildPadSpacePhysicalKeyList(groupBy, required)
+		physicalKeys, err = builder.buildPhysicalEqualityKeyList(groupBy, required)
 		if err != nil {
 			return
+		}
+		for displayPos, storagePos := range ctx.mysqlSpecialGroupStorageSlots {
+			if isEnumPlanType(&groupBy[storagePos].Typ) {
+				physicalKeys[storagePos] = DeepCopyExpr(physicalKeys[displayPos])
+			}
 		}
 		groupBy, groupByHashKey, err = CompactPhysicalGroupKeys(groupBy, physicalKeys)
 		if err != nil {
@@ -12443,7 +12545,7 @@ func (builder *QueryBuilder) appendGroupingSetDistinctProjectionNode(
 	return
 }
 
-func (builder *QueryBuilder) buildPadSpacePhysicalKeyList(
+func (builder *QueryBuilder) buildPhysicalEqualityKeyList(
 	exprs []*plan.Expr,
 	required []bool,
 ) ([]*plan.Expr, error) {
@@ -12463,8 +12565,16 @@ func (builder *QueryBuilder) buildPadSpacePhysicalKeyList(
 		keyList[i] = DeepCopyExpr(expr)
 		if required[i] {
 			var err error
+			var enumKey bool
+			keyList[i], enumKey, err = enumEqualityKey(builder.GetContext(), expr)
+			if err != nil {
+				return nil, err
+			}
+			if enumKey {
+				continue
+			}
 			keyList[i], err = appendSetOperationCastBeforeExpr(
-				builder.GetContext(), keyList[i], keyList[i].Typ,
+				builder.GetContext(), DeepCopyExpr(expr), expr.Typ,
 			)
 			if err != nil {
 				return nil, err
@@ -12478,12 +12588,19 @@ func (builder *QueryBuilder) appendDistinctNode(ctx *BindContext, nodeID int32) 
 	projects := builder.qry.Nodes[nodeID].ProjectList
 	required := make([]bool, len(projects))
 	for i, project := range projects {
-		required[i] = hasPadSpaceStringProvenance(project)
+		required[i] = hasPadSpaceStringProvenance(project) || storedEnumDisplayType(project) != nil
 	}
 
-	physicalKeys, err := builder.buildPadSpacePhysicalKeyList(projects, required)
+	physicalKeys, err := builder.buildPhysicalEqualityKeyList(projects, required)
 	if err != nil {
 		return 0, err
+	}
+	for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
+		// The raw slot is payload, not another equality key. Use the visible
+		// ENUM's key so collated duplicate labels still form one group.
+		if len(physicalKeys) > 0 && visible >= 0 && raw >= 0 && int(visible) < len(physicalKeys) && int(raw) < len(physicalKeys) {
+			physicalKeys[raw] = DeepCopyExpr(physicalKeys[visible])
+		}
 	}
 
 	return builder.appendNode(&plan.Node{
@@ -12570,7 +12687,11 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 
 func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32) int32 {
 	for i := 0; i < resultLen; i++ {
-		ctx.results = append(ctx.results, GetColExpr(ctx.projects[i].Typ, sourceTag, int32(i)))
+		pos := int32(i)
+		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && ctx.isDistinct {
+			pos = raw
+		}
+		ctx.results = append(ctx.results, GetColExpr(ctx.projects[pos].Typ, sourceTag, pos))
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
@@ -13337,6 +13458,7 @@ func (builder *QueryBuilder) bindView(
 	// outer query's row-rewrite policy so base-table access rules still apply
 	// when the table is reached through an ordinary view.
 	viewCtx.remapOption = ctx.remapOption
+	viewCtx.publishedViewInPublisherCatalog = ctx.publishedViewInPublisherCatalog
 	viewCtx.restoreViewMySQLSpecialTypes = true
 	viewCtx.snapshot = snapshot
 
@@ -13449,10 +13571,16 @@ func (builder *QueryBuilder) bindView(
 
 	defaultDatabase := viewData.DefaultDatabase
 	if obj.PubInfo != nil {
-		subscription := builder.compCtx.GetQueryingSubscription()
-		subscription, defaultDatabase, err = viewSchemaSubscriptionContext(builder.GetContext(), obj, subscription, defaultDatabase)
+		var subscription *SubscriptionMeta
+		subscription, viewCtx.publishedViewSource, err = BindPublishedView(builder.compCtx, obj, tableDef, snapshot, viewLowerCaseTableNames, ctx.publishedViewSubscription)
 		if err != nil {
 			return 0, err
+		}
+		viewCtx.publishedViewSubscription = subscription
+		if viewCtx.publishedViewSource != nil {
+			if defaultDatabase == "" {
+				defaultDatabase = subscription.DbName
+			}
 		}
 		previousSubscription := builder.compCtx.GetQueryingSubscription()
 		builder.compCtx.SetQueryingSubscription(subscription)
@@ -14059,6 +14187,33 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			lower := builder.compCtx.GetLowerCaseTableNames()
 			key := rewriteTableKey(schema, table, lower)
 			if chain := ctx.remapOption.Rewrites[key]; len(chain) > 0 {
+				source, sub := ctx.publishedViewSource, ctx.publishedViewSubscription
+				if source != nil && (sub == nil || schema != sub.DbName || !pubsub.InSubMetaTables(sub, table)) {
+					// Only a source admitted and opened in the subscriber's
+					// own catalog can use an ordinary subscriber rewrite here.
+					ref, def, _, resolveErr := source(schema, table, ctx.snapshot)
+					if resolveErr != nil {
+						return 0, "", resolveErr
+					}
+					if ref == nil || def == nil || ref.SubscriptionName != "" {
+						return 0, "", moerr.NewNotSupported(builder.GetContext(), "table rewrite inside a table-level published view")
+					}
+					previousSubscription := builder.compCtx.GetQueryingSubscription()
+					previousDatabase := ctx.defaultDatabase
+					builder.compCtx.SetQueryingSubscription(nil)
+					ctx.defaultDatabase = builder.compCtx.DefaultDatabase()
+					defer func() {
+						ctx.defaultDatabase = previousDatabase
+						builder.compCtx.SetQueryingSubscription(previousSubscription)
+					}()
+				}
+				if sub != nil {
+					// Rewrite SQL is not part of the persisted definition. Keep
+					// ordinary subscription routing and ViewPath, but require
+					// each referenced View to enter through its own subscription.
+					ctx.publishedViewSource, ctx.publishedViewSubscription = nil, nil
+					defer func() { ctx.publishedViewSource, ctx.publishedViewSubscription = source, sub }()
+				}
 				builder.qry.HasTableRewrite = true
 				// Apply the rewrite chain as stacked views: build the outermost
 				// (last) layer now. A reference to this same table inside that
@@ -14147,7 +14302,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		// database probe; resolving a publisher spelling in the subscriber's
 		// catalog would incorrectly require a same-named local database.
 		catalogDatabase := schema
-		if len(ctx.viewPath) > 0 && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
+		if len(ctx.viewPath) > 0 && !ctx.publishedViewInPublisherCatalog && builder.GetContext().Value(viewSchemaContextKey{}) == nil {
 			view := ctx.viewPath[len(ctx.viewPath)-1]
 			if view.SubscriptionName != "" {
 				if sub := builder.compCtx.GetQueryingSubscription(); sub != nil &&
@@ -14157,9 +14312,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				}
 			}
 		}
-		catalogDatabase, err = databaseIsValid(catalogDatabase, builder.compCtx, snapshot)
-		if err != nil {
-			return 0, "", err
+		if ctx.publishedViewSource == nil {
+			catalogDatabase, err = databaseIsValid(catalogDatabase, builder.compCtx, snapshot)
+			if err != nil {
+				return 0, "", err
+			}
 		}
 
 		if schema == "" {
@@ -14171,15 +14328,28 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			sqlDatabase = catalogDatabase
 		}
 
-		// Preserve the existing probe; full resolution below owns error handling.
-		_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		// A persisted table-level View resolves through its admitted source,
+		// not through a same-named subscriber database.
+		if ctx.publishedViewSource == nil {
+			_, _ = builder.compCtx.GetSubscriptionMeta(catalogDatabase, snapshot)
+		}
 
 		// SHOW sources retain their exact AST-bound authorization route.
 		parent := showIndexGeneratedSource(builder.GetContext(), tbl)
 		var obj *ObjectRef
 		var tableDef *TableDef
 		var borrow *BorrowedTable
-		if parent != nil {
+		if ctx.publishedViewSource != nil {
+			if tbl.AtTsExpr != nil {
+				return 0, "", moerr.NewNotSupported(builder.GetContext(), "time travel in a table-level published View")
+			}
+			// The source admits external tables only as explicit members.
+			// Let the normal Iceberg binder validate and apply FOR ICEBERG.
+			obj, tableDef, _, err = ctx.publishedViewSource(schema, table, snapshot)
+			if err == nil && tbl.IcebergRef != nil && tableDef != nil && tableDef.TableType != catalog.SystemExternalRel {
+				return 0, "", moerr.NewInvalidInput(builder.GetContext(), "FOR ICEBERG requires an Iceberg external table")
+			}
+		} else if parent != nil {
 			obj, tableDef, err = builder.compCtx.ResolveIndexTableByRef(parent, table, snapshot, nil)
 		} else if resolver := builder.borrowingCompiler(); resolver != nil {
 			var resolved TableResolution
@@ -14468,6 +14638,13 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 				}
 			}
 
+			if ctx.publishedViewSource != nil && obj.SubscriptionName == "" {
+				// This system View was opened for the subscriber. Its ordinary
+				// body binder must not inherit the publisher's catalog routing.
+				previousSubscription := builder.compCtx.GetQueryingSubscription()
+				builder.compCtx.SetQueryingSubscription(nil)
+				defer builder.compCtx.SetQueryingSubscription(previousSubscription)
+			}
 			if strings.EqualFold(schema, INFORMATION_SCHEMA) &&
 				strings.EqualFold(table, informationSchemaStatistics) {
 				nodeID, err = builder.bindSubscriptionStatisticsView(
@@ -14612,14 +14789,20 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			if err != nil {
 				return 0, "", err
 			}
+			// Scoped sources without a subscription alias were opened in the
+			// subscriber catalog. Account and publication filters must not mix
+			// predicates from different catalogs.
+			subscriberSystemSource := ctx.publishedViewSource != nil && midNode.ObjRef.SubscriptionName == ""
 			if sub := builder.compCtx.GetQueryingSubscription(); sub != nil {
-				currentAccountID = uint32(sub.AccountId)
-				builder.qry.Nodes[nodeID].NotCacheable = true
-				if dbName == catalog.MO_CATALOG && midNode.ObjRef != nil {
-					objRef := *midNode.ObjRef
-					midNode.ObjRef = &objRef
-					midNode.ObjRef.PubInfo = &plan.PubInfo{TenantId: sub.AccountId}
-					midNode.ObjRef.SubscriptionName = sub.SubName
+				midNode.NotCacheable = true
+				if !subscriberSystemSource {
+					currentAccountID = uint32(sub.AccountId)
+					if dbName == catalog.MO_CATALOG {
+						objRef := *midNode.ObjRef
+						midNode.ObjRef = &objRef
+						midNode.ObjRef.PubInfo = &plan.PubInfo{TenantId: sub.AccountId}
+						midNode.ObjRef.SubscriptionName = sub.SubName
+					}
 				}
 			}
 			accountFilter := util.BuildTableScanAccountFilter(
@@ -14638,15 +14821,17 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 						}
 					}
 				}
-				subFilter, filterErr := builder.currentSubscriptionMoTablesFilter()
-				if filterErr != nil {
-					return 0, "", filterErr
-				}
-				if subFilter != nil {
-					if accountFilter == nil {
-						accountFilter = subFilter
-					} else {
-						accountFilter = tree.NewAndExpr(accountFilter, subFilter)
+				if !subscriberSystemSource {
+					subFilter, filterErr := builder.currentSubscriptionMoTablesFilter()
+					if filterErr != nil {
+						return 0, "", filterErr
+					}
+					if subFilter != nil {
+						if accountFilter == nil {
+							accountFilter = subFilter
+						} else {
+							accountFilter = tree.NewAndExpr(accountFilter, subFilter)
+						}
 					}
 				}
 			}
@@ -14854,8 +15039,8 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
-		if subCtx.restoreViewMySQLSpecialTypes &&
-			(len(subCtx.mysqlSpecialRawProjectPositions) > 0 || len(subCtx.mysqlSpecialCanonicalTypes) > 0) &&
+		if (subCtx.isDistinct && len(subCtx.mysqlSpecialRawProjectPositions) > 0 ||
+			subCtx.restoreViewMySQLSpecialTypes && (len(subCtx.mysqlSpecialRawProjectPositions) > 0 || len(subCtx.mysqlSpecialCanonicalTypes) > 0)) &&
 			len(subCtx.results) >= len(headings) {
 			projects = subCtx.results
 		}
@@ -16015,6 +16200,11 @@ func (builder *QueryBuilder) collectLockTargets(nodeID int32, callerCtx *BindCon
 	}
 
 	if node.NodeType == plan.Node_TABLE_SCAN {
+		if nodeCtx != nil && nodeCtx.publishedViewSubscription != nil && node.ObjRef.GetPubInfo() != nil &&
+			node.ObjRef.SchemaName == nodeCtx.publishedViewSubscription.DbName &&
+			!pubsub.InSubMetaTables(nodeCtx.publishedViewSubscription, node.ObjRef.ObjName) {
+			return nil, moerr.NewNotSupported(builder.GetContext(), "locking a private published View dependency")
+		}
 		tableDef := node.GetTableDef()
 		if tableDef != nil && tableDef.Pkey != nil {
 			pkPos, pkTyp := getPkPos(tableDef, false)

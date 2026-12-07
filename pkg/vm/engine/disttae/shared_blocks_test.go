@@ -60,7 +60,7 @@ func TestSharedBlocksClaimEachBlockOnce(t *testing.T) {
 		for r, ls := range sources {
 			wg.Go(func() {
 				for {
-					blk, ok := ls.claimSharedBlock(context.Background())
+					blk, ok := ls.claimSharedBlock(context.Background(), nil)
 					if !ok {
 						return
 					}
@@ -97,7 +97,7 @@ func TestSharedBlocksStealFromTheBack(t *testing.T) {
 	}
 	var got []uint16
 	for {
-		blk, ok := sources[0].claimSharedBlock(context.Background())
+		blk, ok := sources[0].claimSharedBlock(context.Background(), nil)
 		if !ok {
 			break
 		}
@@ -108,7 +108,7 @@ func TestSharedBlocksStealFromTheBack(t *testing.T) {
 	}
 	// its own two, then the first of the back half (9..12) of reader 2's eight
 	require.Equal(t, []uint16{0, 1, 9}, got)
-	blk, ok := sources[2].claimSharedBlock(context.Background())
+	blk, ok := sources[2].claimSharedBlock(context.Background(), nil)
 	require.True(t, ok)
 	require.Equal(t, uint16(5), blk.BlockID.Sequence(), "the owner keeps its front")
 }
@@ -120,4 +120,40 @@ func TestNewScanSharedBlocksEligibility(t *testing.T) {
 	require.NotNil(t, tbl.newScanSharedBlocks(rel, 4, false))
 	require.Nil(t, tbl.newScanSharedBlocks(rel, 1, false), "one reader")
 	require.Nil(t, tbl.newScanSharedBlocks(rel, 4, true), "ordered scan")
+}
+
+// A queue's prefetch windows, as for a scan of one source, open only when the
+// prefetches are less than half a window ahead of the reads, start where the
+// last one ended, and together cover the queue once, stolen blocks included.
+func TestSharedBlocksPrefetchWindows(t *testing.T) {
+	id := types.NewObjectid()
+	const n = 3*readutil.BatchPrefetchSize + 5
+	q := blockQueue{blocks: sharedBlocksTestShard(&id, 0, n), tail: n}
+	covered := 0
+	for {
+		head := q.head
+		_, ok, w := q.take(true)
+		if !ok {
+			break
+		}
+		if w.end == w.begin {
+			// Nothing left to prefetch, or far enough ahead.
+			require.True(t, q.prefetched == n || q.prefetched-head >= readutil.BatchPrefetchSize/2)
+			continue
+		}
+		require.Equal(t, covered, w.begin)
+		require.Equal(t, head, w.cursor)
+		require.Equal(t, min(head+readutil.BatchPrefetchSize, n), w.end)
+		require.Less(t, max(covered, head)-head, readutil.BatchPrefetchSize/2)
+		covered = w.end
+	}
+	require.Equal(t, n, covered)
+
+	// A steal resets the window to the stolen blocks.
+	shared := newSharedBlocks(2)
+	shared.queues[1] = blockQueue{blocks: sharedBlocksTestShard(&id, 0, 40), tail: 40}
+	require.True(t, shared.steal(0))
+	_, ok, w := shared.queues[0].take(true)
+	require.True(t, ok)
+	require.Equal(t, prefetchWindow{blocks: shared.queues[0].blocks, n: 20, cursor: 0, begin: 0, end: min(20, readutil.BatchPrefetchSize)}, w)
 }

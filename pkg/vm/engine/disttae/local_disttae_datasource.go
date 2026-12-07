@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -69,7 +70,7 @@ func NewLocalDataSource(
 		}
 
 		source.rangeSlice = rangesSlice
-		source.rc.prefetchDisabled = rangesSlice.Len() < 4
+		source.rc.fewBlocks = rangesSlice.Len() < 4
 	} else {
 		source.rc.prefetchDisabled = true
 	}
@@ -124,8 +125,11 @@ type LocalDisttaeDataSource struct {
 
 	// runtime config
 	rc struct {
-		prefetchDisabled    bool
+		prefetchDisabled bool
+		// fewBlocks disables the whole-object prefetch of a scan of fewer than 4 blocks.
+		fewBlocks           bool
 		batchPrefetchCursor int
+		prefetch            readutil.ScanPrefetch
 		WorkspaceLocked     bool
 		//SkipPStateDeletes   bool
 	}
@@ -137,8 +141,10 @@ type LocalDisttaeDataSource struct {
 	rangesCursor int
 	// shared, when set, replaces rangesCursor: the scan's readers take
 	// blocks from their queue sharedIdx and steal from each other's.
-	shared       *sharedBlocks
-	sharedIdx    int
+	shared    *sharedBlocks
+	sharedIdx int
+	// sharedTaken counts the blocks this reader took, which paces its prefetches.
+	sharedTaken  int
 	snapshotTS   types.TS
 	iteratePhase engine.DataState
 
@@ -205,7 +211,8 @@ func (ls *LocalDisttaeDataSource) SetOrderBy(orderby []*plan.OrderBySpec) {
 	ls.nullsLead = len(orderby) > 0 && orderby[0] != nil && readutil.OrderHeadNullsLead(orderby[0].Flag)
 	// Ordered scans prune blocks after reading their zone maps. Prefetching the
 	// original block order can read whole objects that the scan will skip.
-	ls.rc.prefetchDisabled = ls.rangeSlice.Len() < 4 || (len(orderby) > 0 && ls.Limit == 0)
+	ls.rc.fewBlocks = ls.rangeSlice.Len() < 4
+	ls.rc.prefetchDisabled = len(orderby) > 0 && ls.Limit == 0
 }
 
 func (ls *LocalDisttaeDataSource) GetOrderBy() []*plan.OrderBySpec {
@@ -468,6 +475,7 @@ func (ls *LocalDisttaeDataSource) sortBlockList() {
 }
 
 func (ls *LocalDisttaeDataSource) Close() {
+	ls.rc.prefetch.End()
 	ls.cachedBat = nil
 	ls.cachedSels.Free()
 	if ls.pStateRows.insIter != nil {
@@ -576,7 +584,7 @@ func (ls *LocalDisttaeDataSource) Next(
 
 			if ls.shared != nil {
 				var ok bool
-				if info, ok = ls.claimSharedBlock(ctx); !ok {
+				if info, ok = ls.claimSharedBlock(ctx, seqNums); !ok {
 					state = engine.End
 					return
 				}
@@ -600,6 +608,9 @@ func (ls *LocalDisttaeDataSource) Next(
 			}
 
 			info = ls.rangeSlice.Get(ls.rangesCursor)
+			if !ls.rc.prefetchDisabled && len(ls.OrderBy) == 0 && fileservice.GetFileServicePolicy(ctx).Any(fileservice.ColumnPrefetch) {
+				ls.rc.prefetch.Reach(ctx, ls.fs, info, seqNums)
+			}
 			ls.rangesCursor++
 			state = engine.Persisted
 			return
@@ -1833,46 +1844,96 @@ func (i *reusableObjectStatsIter) next() (*objectio.ObjectStats, error) {
 }
 
 func (ls *LocalDisttaeDataSource) batchPrefetch(ctx context.Context, seqNums []uint16) {
-	if ls.rc.prefetchDisabled {
+	if ls.shared != nil {
+		return // claimSharedBlock prefetches the reader's queue
+	}
+	policy, ok := ls.prefetchPolicy(ctx)
+	if !ok {
 		return
 	}
-	if ls.rc.batchPrefetchCursor >= ls.rangeSlice.Len() ||
-		ls.rangesCursor < ls.rc.batchPrefetchCursor {
+	n := ls.rangeSlice.Len()
+	// The prefetches stay at least half a window ahead of the scan.
+	if ls.rc.batchPrefetchCursor >= n ||
+		ls.rc.batchPrefetchCursor-ls.rangesCursor >= readutil.BatchPrefetchSize/2 {
 		return
 	}
 
-	batchSize := min(readutil.BatchPrefetchSize, ls.rangeSlice.Len()-ls.rangesCursor)
-
-	begin := ls.rangesCursor
-	end := ls.rangesCursor + batchSize
-	ls.prefetchBlocks(ctx, ls.rangeSlice, begin, end)
-	ls.rc.batchPrefetchCursor = end
+	begin := max(ls.rc.batchPrefetchCursor, ls.rangesCursor)
+	end := min(ls.rangesCursor+readutil.BatchPrefetchSize, n)
+	ls.rc.batchPrefetchCursor = ls.prefetchBlocks(
+		ctx, policy, seqNums, ls.rangeSlice, n, ls.rangesCursor, ls.rangesCursor, begin, end)
 }
 
-// prefetchBlocks prefetches the objects of blocks [begin, end) of slice.
-func (ls *LocalDisttaeDataSource) prefetchBlocks(ctx context.Context, slice objectio.BlockInfoSlice, begin, end int) {
+// prefetchPolicy returns the scan's file service policy, and false when the
+// scan prefetches nothing.
+func (ls *LocalDisttaeDataSource) prefetchPolicy(ctx context.Context) (fileservice.Policy, bool) {
 	policy := fileservice.GetFileServicePolicy(ctx)
-	var preObj types.Objectid
-	for idx := begin; idx < end; idx++ {
-		blk := slice.Get(idx)
-		if blk.BlockID.Object().EQ(&preObj) {
-			continue
-		}
+	columns := policy.Any(fileservice.ColumnPrefetch)
+	// An ordered scan prefetches no columns.
+	if ls.rc.prefetchDisabled || columns && len(ls.OrderBy) > 0 || ls.rc.fewBlocks && !columns {
+		return policy, false
+	}
+	return policy, true
+}
 
-		preObj = *blk.BlockID.Object()
-		if ioutil.PrefetchSkipped(ctx, ls.fs, policy, blk) {
+// prefetchBlocks prefetches the objects of blocks [begin, end) of the first n
+// blocks of slice, which the scan reads next from cursor, and returns the end
+// of the blocks prefetched: end, or past it to the end of its last object.
+// paceCursor counts the blocks the scan has read, for its pace.
+func (ls *LocalDisttaeDataSource) prefetchBlocks(
+	ctx context.Context,
+	policy fileservice.Policy,
+	seqNums []uint16,
+	slice objectio.BlockInfoSlice,
+	n, cursor, paceCursor, begin, end int,
+) int {
+	now := time.Now()
+	pace := ls.rc.prefetch.Pace(now, paceCursor)
+
+	for idx := begin; idx < end; {
+		due := now.Add(time.Duration(float64(idx-cursor) / pace * float64(time.Second))).UnixNano()
+		blk := slice.Get(idx)
+		obj := *blk.BlockID.Object()
+		first := idx
+		// The object's blocks past the window are its too: the next window does not
+		// prefetch it again.
+		idx++
+		for idx < n && slice.Get(idx).BlockID.Object().EQ(&obj) {
+			idx++
+		}
+		end = max(end, idx)
+		var size int64
+		var blocks int
+		if ls.pState != nil {
+			if entry, ok := ls.pState.GetObject(*blk.MetaLocation().Name().Short()); ok {
+				size, blocks = int64(entry.ObjectStats.Size()), int(entry.ObjectStats.BlkCnt())
+			}
+		}
+		prefetcher, isPrefetcher := ls.fs.(fileservice.ObjectPrefetcher)
+		if policy.Any(fileservice.ColumnPrefetch) {
+			ls.rc.prefetch.PrefetchColumnsAhead(ctx, ls.fs, blk, seqNums, due)
+			continue
+		} else if ioutil.PrefetchSkipped(ctx, ls.fs, policy, blk) {
 			continue
 		}
 
 		// prefetch blk data
-		err := ioutil.Prefetch(
-			ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation())
+		var err error
+		if isPrefetcher && size > 0 {
+			err = prefetcher.PrefetchObject(ctx, fileservice.ObjectPrefetch{
+				FilePath: blk.MetaLocation().Name().String(),
+				Size:     size, Due: due, Reads: idx - first, Blocks: blocks, Scan: ls.rc.prefetch.Scan(),
+			})
+		} else {
+			err = ioutil.PrefetchWithPolicy(ls.table.proc.Load().GetService(), ls.fs, blk.MetaLocation(), policy&fileservice.IndexFileObject)
+		}
 		if err != nil {
 			logutil.Errorf("pefetch block data: %s, blk:%s",
 				err.Error(),
 				blk.String())
 		}
 	}
+	return max(end, begin)
 }
 
 // sharedBlocks lets the readers of one unordered scan take each other's
@@ -1894,7 +1955,14 @@ type blockQueue struct {
 	blocks     objectio.BlockInfoSlice
 	head, tail int
 	// prefetched is the end of the blocks of this queue prefetched so far.
+	// Only the owner reads and writes it.
 	prefetched int
+}
+
+// prefetchWindow is the blocks of a queue to prefetch before reading the next.
+type prefetchWindow struct {
+	blocks                objectio.BlockInfoSlice
+	n, cursor, begin, end int
 }
 
 func newSharedBlocks(readers int) *sharedBlocks {
@@ -1907,23 +1975,27 @@ func (s *sharedBlocks) attach(i int, source *LocalDisttaeDataSource) {
 	q := &s.queues[i]
 	q.blocks, q.head, q.tail = source.rangeSlice, 0, source.rangeSlice.Len()
 	source.shared, source.sharedIdx = s, i
-	source.rc.prefetchDisabled = true // the queues prefetch
 }
 
-// take returns the next block of queue i and the range to prefetch, if any.
-func (q *blockQueue) take(prefetch bool) (blk *objectio.BlockInfo, ok bool, pfBlocks objectio.BlockInfoSlice, pfBegin, pfEnd int) {
+// take returns the next block of queue i and, with prefetch, the window to
+// prefetch: as for a scan of one source, the prefetches stay at least half a
+// window ahead of the reads.
+func (q *blockQueue) take(prefetch bool) (blk *objectio.BlockInfo, ok bool, w prefetchWindow) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.head >= q.tail {
-		return nil, false, nil, 0, 0
+		return nil, false, w
 	}
-	if prefetch && q.head >= q.prefetched && q.tail-q.head >= 4 {
-		pfBlocks, pfBegin, pfEnd = q.blocks, q.head, min(q.head+readutil.BatchPrefetchSize, q.tail)
-		q.prefetched = pfEnd
+	if prefetch && q.prefetched < q.tail && q.prefetched-q.head < readutil.BatchPrefetchSize/2 {
+		w = prefetchWindow{
+			blocks: q.blocks, n: q.tail, cursor: q.head,
+			begin: max(q.prefetched, q.head), end: min(q.head+readutil.BatchPrefetchSize, q.tail),
+		}
+		q.prefetched = w.end
 	}
 	blk = q.blocks.Get(q.head)
 	q.head++
-	return blk, true, pfBlocks, pfBegin, pfEnd
+	return blk, true, w
 }
 
 // steal moves the back half of the fullest other queue into queue i, and
@@ -1967,14 +2039,24 @@ func (s *sharedBlocks) steal(i int) bool {
 
 // claimSharedBlock returns the next block for this reader, from its own
 // queue or, once that is empty, stolen; false when every block is taken.
-func (ls *LocalDisttaeDataSource) claimSharedBlock(ctx context.Context) (*objectio.BlockInfo, bool) {
+func (ls *LocalDisttaeDataSource) claimSharedBlock(ctx context.Context, seqNums []uint16) (*objectio.BlockInfo, bool) {
 	q := &ls.shared.queues[ls.sharedIdx]
+	policy, prefetch := ls.prefetchPolicy(ctx)
+	prefetch = prefetch && !ls.shared.prefetchDisabled
 	for {
-		blk, ok, pf, begin, end := q.take(!ls.shared.prefetchDisabled)
+		blk, ok, w := q.take(prefetch)
 		if ok {
-			if end > begin {
-				ls.prefetchBlocks(ctx, pf, begin, end)
+			if w.end > w.begin {
+				end := ls.prefetchBlocks(ctx, policy, seqNums, w.blocks, w.n, w.cursor, ls.sharedTaken, w.begin, w.end)
+				// Only this reader moves its own prefetched mark.
+				q.mu.Lock()
+				q.prefetched = max(q.prefetched, end)
+				q.mu.Unlock()
 			}
+			if prefetch && policy.Any(fileservice.ColumnPrefetch) {
+				ls.rc.prefetch.Reach(ctx, ls.fs, blk, seqNums)
+			}
+			ls.sharedTaken++
 			return blk, true
 		}
 		if !ls.shared.steal(ls.sharedIdx) {

@@ -156,7 +156,7 @@ func openTableDumpFS(
 		if err != nil {
 			return nil, nil, err
 		}
-		return fileservice.SubPath(etlFS, root), func() { etlFS.Close(ctx) }, nil
+		return fileservice.SubPath(etlFS, root), func() { fileservice.CloseOwnedETL(ctx, decoded, etlFS) }, nil
 	}
 	// This branch always opens a local directory. Filename spelling must not
 	// reclassify its provider through the generic ETL service-path parser.
@@ -2167,10 +2167,10 @@ func tableDumpReleasedV1Emission(def *plan.TableDef) (string, bool) {
 }
 
 // tableDumpReleasedV1TypeText renders the proven column type strings of the
-// released v1 emission: int32 integers, sized varchar members, ENUM
-// declarations carrying their member lists, and SET declarations (stored as
-// unsigned-64 bitmap containers with the full member list). Types outside
-// the proven family refuse rather than guessing the released transcription.
+// released v1 emission: int32 integers, sized varchar members, and SET
+// declarations (stored as unsigned-64 bitmap containers with the full member
+// list). Types outside the proven family refuse rather than guessing the
+// released transcription.
 func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 	switch types.T(typ.Id) {
 	case types.T_int32:
@@ -2188,8 +2188,6 @@ func tableDumpReleasedV1TypeText(typ *plan.Type) (string, bool) {
 			return "", false
 		}
 		return fmt.Sprintf("varchar(%d)", typ.Width), true
-	case types.T_enum:
-		return tableDumpReleasedV1MemberListType("enum", typ)
 	case types.T_uint64:
 		return tableDumpReleasedV1MemberListType("set", typ)
 	default:
