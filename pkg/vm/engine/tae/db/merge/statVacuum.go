@@ -23,10 +23,12 @@ import (
 	"slices"
 	"time"
 
+	"github.com/docker/go-units"
+	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/options"
 )
 
 var (
@@ -44,9 +46,9 @@ var (
 
 	DefaultTombstoneOpts = &TombstoneOpts{
 		OneShot: false,
-		L1Size:  8 * common.Const1MBytes,
+		L1Size:  8 * mpool.MB,
 		L1Count: 4,
-		L2Size:  common.DefaultMaxOsizeObjBytes,
+		L2Size:  options.DefaultMaxOsizeObjBytes,
 		L2Count: 2,
 	}
 )
@@ -64,9 +66,9 @@ type TombstoneOpts struct {
 func (o *TombstoneOpts) String() string {
 	return fmt.Sprintf("TombstoneOpts{OneShot: %t, L1S: %s, L1C: %d, L2S: %s, L2C: %d}",
 		o.OneShot,
-		common.HumanReadableBytes(o.L1Size),
+		units.BytesSize(float64(o.L1Size)),
 		o.L1Count,
-		common.HumanReadableBytes(o.L2Size),
+		units.BytesSize(float64(o.L2Size)),
 		o.L2Count,
 	)
 }
@@ -255,7 +257,7 @@ type VacuumStats struct {
 func (s *VacuumStats) String() string {
 	ret := fmt.Sprintf(
 		"TotalSize: %s, TotalRows: %d, HistoSize: %v, HistoCreateAt: %v",
-		common.HumanReadableBytes(int(s.TotalSize)),
+		units.BytesSize(float64(s.TotalSize)),
 		s.TotalRows,
 		s.HistoSize,
 		s.HistoCreateAt,
@@ -269,7 +271,7 @@ func (s *VacuumStats) String() string {
 		item := heap.Pop(&s.TopHollow).(mItem)
 		ret += fmt.Sprintf("\n\t TopHollow[%d]: %s, %s, lv%v, %d", i,
 			item.obj.ObjectShortName().ShortString(),
-			common.HumanReadableBytes(int(item.obj.OriginSize())),
+			units.BytesSize(float64(item.obj.OriginSize())),
 			item.obj.GetLevel(),
 			item.vacuumScore,
 		)
@@ -342,7 +344,7 @@ func CalculateVacuumStats(ctx context.Context,
 	for item := range tbl.IterTombstoneItem() {
 		stat := item.GetObjectStats()
 		oSize := stat.OriginSize()
-		if opts.CheckBigOnly && oSize < common.DefaultMaxOsizeObjBytes {
+		if opts.CheckBigOnly && oSize < options.DefaultMaxOsizeObjBytes {
 			continue
 		}
 
@@ -413,7 +415,7 @@ func CalculateVacuumStats(ctx context.Context,
 // region: utils
 
 func objectVacuumScore(stat *objectio.ObjectStats, delPercent int) int {
-	sizeRatio := float64(stat.OriginSize()) / float64(common.DefaultMaxOsizeObjBytes)
+	sizeRatio := float64(stat.OriginSize()) / float64(options.DefaultMaxOsizeObjBytes)
 	lvRatio := float64(stat.GetLevel()+1) / float64(8)
 	final := (sizeRatio + lvRatio) / 2.0 // each 50% weight
 	score := float64(delPercent) * final

@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -130,7 +129,7 @@ func legacyCheckConstraintRow(
 	ordinal int,
 ) LegacyCheckConstraint {
 	if name == "" {
-		name = fmt.Sprintf("__mo_chk_%d", ordinal)
+		name = LegacyGeneratedCheckName(uint32(ordinal))
 	}
 	state := "NO"
 	if enforced {

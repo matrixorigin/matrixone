@@ -38,7 +38,7 @@ The online job runs only when an operator invokes `workflow_dispatch` with
 
 | Environment | Target identity |
 | --- | --- |
-| `matrixone-sdk-4.2.5` | Released server; `MO_SDK_EXPECT_VERSION=4.2.5` |
+| `matrixone-sdk-4.2.9` | Released server; `MO_SDK_EXPECT_VERSION=4.2.9` |
 | `matrixone-sdk-current-source` | Source build; set its expected version and exact build revision |
 
 Configure each environment independently:

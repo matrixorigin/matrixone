@@ -41,13 +41,10 @@ func TestInteger(t *testing.T) {
 func testInteger[T IntegerT](t *testing.T, lowest, highest T) {
 	t.Run(fmt.Sprintf("%T", lowest), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
-		check := func(col []T) {
-			t.Helper()
-			wantLo, wantHi := col[0], col[0]
-			for _, v := range col {
-				wantLo, wantHi = min(wantLo, v), max(wantHi, v)
-			}
+		check := func(col []T, wantLo, wantHi T) {
 			if lo, hi := Integer(col); lo != wantLo || hi != wantHi {
+				// The helper runs for every lane; register it only when reporting a failure.
+				t.Helper()
 				t.Fatalf("n=%d: got %v, %v, want %v, %v in %v", len(col), lo, hi, wantLo, wantHi, col)
 			}
 		}
@@ -62,29 +59,33 @@ func testInteger[T IntegerT](t *testing.T, lowest, highest T) {
 			}
 			buf[0], buf[n+1] = lowest, highest
 			col := buf[1 : n+1 : n+1]
-			check(col)
+			check(col, mid, mid)
 			for i := range col {
-				col[i] = lowest
-				check(col)
-				col[i] = highest
-				check(col)
-				col[i] = mid - 1
-				check(col)
-				col[i] = mid + 1
-				check(col)
+				for _, value := range []T{lowest, highest, mid - 1, mid + 1} {
+					col[i] = value
+					wantLo, wantHi := value, value
+					if n > 1 {
+						wantLo, wantHi = min(mid, value), max(mid, value)
+					}
+					check(col, wantLo, wantHi)
+				}
 				col[i] = mid
 			}
 			for i := range col {
 				col[i] = T(r.Uint64())
 			}
-			check(col)
+			wantLo, wantHi := col[0], col[0]
+			for _, value := range col {
+				wantLo, wantHi = min(wantLo, value), max(wantHi, value)
+			}
+			check(col, wantLo, wantHi)
 		}
 		for _, same := range []T{lowest, highest, 0, mid} {
 			col := make([]T, 100)
 			for i := range col {
 				col[i] = same
 			}
-			check(col)
+			check(col, same, same)
 		}
 	})
 }
@@ -98,20 +99,29 @@ func testFloat[T FloatT](t *testing.T) {
 	inf, nan := T(math.Inf(1)), T(math.NaN())
 	t.Run(fmt.Sprintf("%T", inf), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
-		check := func(col []T, fromLo, fromHi T) {
-			t.Helper()
-			wantLo, wantHi := fromLo, fromHi
+		check := func(col []T) {
+			refLo, refHi := inf, -inf
 			for _, v := range col {
-				if v < wantLo {
-					wantLo = v
+				if v < refLo {
+					refLo = v
 				}
-				if v > wantHi {
-					wantHi = v
+				if v > refHi {
+					refHi = v
 				}
 			}
-			// == equates +0 and -0; a NaN bound fails.
-			if lo, hi := Float(col, fromLo, fromHi); lo != wantLo || hi != wantHi {
-				t.Fatalf("n=%d: got %v, %v, want %v, %v in %v", len(col), lo, hi, wantLo, wantHi, col)
+			for _, from := range []T{inf, -1, -10} {
+				wantLo, wantHi := from, -from
+				if refLo < wantLo {
+					wantLo = refLo
+				}
+				if refHi > wantHi {
+					wantHi = refHi
+				}
+				// == equates +0 and -0; a NaN bound fails.
+				if lo, hi := Float(col, from, -from); lo != wantLo || hi != wantHi {
+					t.Helper()
+					t.Fatalf("n=%d, bounds=%v,%v: got %v, %v, want %v, %v in %v", len(col), from, -from, lo, hi, wantLo, wantHi, col)
+				}
 			}
 		}
 		for n := 0; n <= longest; n++ {
@@ -122,9 +132,7 @@ func testFloat[T FloatT](t *testing.T) {
 				for i := range col {
 					col[i] = f(i)
 				}
-				check(col, inf, -inf)
-				check(col, -1, 1)   // bounds that already cover some values
-				check(col, -10, 10) // and all of them
+				check(col)
 			}
 			fill(func(int) T { return nan })
 			fill(func(int) T { return inf })
@@ -137,23 +145,26 @@ func testFloat[T FloatT](t *testing.T) {
 				}
 				return T(r.NormFloat64())
 			})
-			// One number among NaN, and one NaN, infinity or extreme among
-			// numbers, at each position.
+			// One number among NaNs at each position. Reuse the same buffer
+			// while restoring its original contents between cases.
+			for i := range col {
+				col[i] = nan
+			}
 			for at := range col {
-				fill(func(i int) T {
-					if i == at {
-						return 5
-					}
-					return nan
-				})
+				col[at] = 5
+				check(col)
+				col[at] = nan
+			}
+			// One NaN, infinity or extreme among numbers at each position.
+			for i := range col {
+				col[i] = 0.5
+			}
+			for at := range col {
 				for _, x := range []T{nan, -nan, inf, -inf, 7, -7} {
-					fill(func(i int) T {
-						if i == at {
-							return x
-						}
-						return 0.5
-					})
+					col[at] = x
+					check(col)
 				}
+				col[at] = 0.5
 			}
 		}
 	})
@@ -169,6 +180,8 @@ var masks = map[string]func(r *rand.Rand, row int) bool{
 	"mostly valid": func(r *rand.Rand, _ int) bool { return r.Intn(20) != 0 },
 	"half":         func(r *rand.Rand, _ int) bool { return r.Intn(2) == 0 },
 	"mostly null":  func(r *rand.Rand, _ int) bool { return r.Intn(20) == 0 },
+	// About 13 valid rows a word: both sides of the visit thresholds.
+	"sparse words": func(r *rand.Rand, _ int) bool { return r.Intn(5) == 0 },
 }
 
 func validBits(n int, valid func(row int) bool) []uint64 {
@@ -199,7 +212,6 @@ func testIntegerValid[T IntegerT](t *testing.T, lowest, highest T) {
 	t.Run(fmt.Sprintf("%T", lowest), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T, valid []uint64) {
-			t.Helper()
 			var wantLo, wantHi T
 			wantOK := false
 			for row, v := range col {
@@ -213,6 +225,7 @@ func testIntegerValid[T IntegerT](t *testing.T, lowest, highest T) {
 			}
 			lo, hi, ok := IntegerValid(col, valid)
 			if ok != wantOK || lo != wantLo || hi != wantHi {
+				t.Helper()
 				t.Fatalf("n=%d: got %v, %v, %v, want %v, %v, %v, valid %x in %v",
 					len(col), lo, hi, ok, wantLo, wantHi, wantOK, valid, col)
 			}
@@ -258,21 +271,28 @@ func testFloatValid[T FloatT](t *testing.T) {
 	t.Run(fmt.Sprintf("%T", inf), func(t *testing.T) {
 		r := rand.New(rand.NewSource(1))
 		check := func(col []T, valid []uint64) {
-			t.Helper()
+			refLo, refHi := inf, -inf
+			for row, v := range col {
+				if valid[row/64]>>(row%64)&1 == 0 {
+					continue
+				}
+				if v < refLo {
+					refLo = v
+				}
+				if v > refHi {
+					refHi = v
+				}
+			}
 			for _, from := range []T{inf, -1, -10} {
 				wantLo, wantHi := from, -from
-				for row, v := range col {
-					if valid[row/64]>>(row%64)&1 == 0 {
-						continue
-					}
-					if v < wantLo {
-						wantLo = v
-					}
-					if v > wantHi {
-						wantHi = v
-					}
+				if refLo < wantLo {
+					wantLo = refLo
+				}
+				if refHi > wantHi {
+					wantHi = refHi
 				}
 				if lo, hi := FloatValid(col, valid, from, -from); lo != wantLo || hi != wantHi {
+					t.Helper()
 					t.Fatalf("n=%d: got %v, %v, want %v, %v, valid %x in %v", len(col), lo, hi, wantLo, wantHi, valid, col)
 				}
 			}

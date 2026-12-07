@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/queryservice/client"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
@@ -45,8 +46,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/merge"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
@@ -601,7 +600,7 @@ func (h *Handle) HandleCommit(
 			f()
 		}
 
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			_, _, injected := fault.TriggerFault(objectio.FJ_CommitSlowLog)
 			if time.Since(start) > MAX_ALLOWED_TXN_LATENCY || err != nil || hasDDL || injected {
 				var tnTxnInfo string
@@ -743,7 +742,7 @@ func (h *Handle) HandleCreateDatabase(
 	defer span.End()
 
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.create.database",
 				zap.String("txn", txn.String()),
@@ -777,7 +776,7 @@ func (h *Handle) HandleDropDatabase(
 	req *pkgcatalog.DropDatabaseReq,
 ) (err error) {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.drop.database",
 				zap.String("txn", txn.String()),
@@ -794,9 +793,9 @@ func (h *Handle) HandleDropDatabase(
 	catalog, _ := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	databaseTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_DATABASE_ID)
 	rowIDVec := req.Bat.GetVector(0)
-	defer containers.ReleaseVector(rowIDVec)
+	defer vector.ReleaseVector(rowIDVec)
 	pkVec := req.Bat.GetVector(1)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	err = databaseTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, handle.DT_Normal)
 
 	return
@@ -808,7 +807,7 @@ func (h *Handle) HandleCreateRelation(
 	req *pkgcatalog.CreateTableReq,
 ) error {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.create.relation",
 				zap.String("txn", txn.String()),
@@ -849,7 +848,7 @@ func (h *Handle) HandleDropRelation(
 	req *pkgcatalog.DropTableReq,
 ) error {
 	for i, c := range req.Cmds {
-		common.DoIfInfoEnabled(func() {
+		logutil.DoIfInfoEnabled(func() {
 			logutil.Info(
 				"tn.handle.drop.relation",
 				zap.String("txn", txn.String()),
@@ -874,18 +873,18 @@ func (h *Handle) HandleDropRelation(
 	tablesTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_TABLES_ID)
 	dt := handle.DT_Normal
 	rowIDVec := req.TableBat.GetVector(0)
-	defer containers.ReleaseVector(rowIDVec)
+	defer vector.ReleaseVector(rowIDVec)
 	pkVec := req.TableBat.GetVector(1)
-	defer containers.ReleaseVector(pkVec)
+	defer vector.ReleaseVector(pkVec)
 	if err := tablesTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, dt); err != nil {
 		return err
 	}
 	columnsTbl, _ := catalog.GetRelationByID(pkgcatalog.MO_COLUMNS_ID)
 	for _, bat := range req.ColumnBat {
 		rowIDVec := bat.GetVector(0)
-		defer containers.ReleaseVector(rowIDVec)
+		defer vector.ReleaseVector(rowIDVec)
 		pkVec := bat.GetVector(1)
-		defer containers.ReleaseVector(pkVec)
+		defer vector.ReleaseVector(pkVec)
 		if err := columnsTbl.DeleteByPhyAddrKeys(rowIDVec, pkVec, dt); err != nil {
 			return err
 		}
@@ -929,16 +928,16 @@ func (h *Handle) HandleWrite(
 		// Skip all deduplication: workspace, committed data (old and new), and persisted source
 		txn.SetDedupType(txnif.DedupPolicy_SkipAll | txnif.DedupPolicy_SkipSourcePersisted)
 	}
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debugf("[precommit] handle write typ: %v, %d-%s, %d-%s txn: %s",
 			req.Type, req.TableID,
 			req.TableName, req.DatabaseId, req.DatabaseName,
 			txn.String(),
 		)
-		logutil.Debugf("[precommit] write batch: %s", common.DebugMoBatch(req.Batch))
+		logutil.Debugf("[precommit] write batch: %s", batch.MoBatchToString(req.Batch, 3))
 	})
 	defer func() {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debugf("[precommit] handle write end txn: %s", txn.String())
 		})
 	}()
@@ -1000,7 +999,7 @@ func (h *Handle) HandleWrite(
 		var (
 			ok        bool
 			loc       objectio.Location
-			vectors   []containers.Vector
+			vectors   []*vector.Vector
 			closeFunc func()
 		)
 
@@ -1165,7 +1164,7 @@ func parse_merge_settings_set(
 }
 
 func parse_merge_settings_unset(
-	pkVec containers.Vector,
+	pkVec *vector.Vector,
 	scheduler *merge.MergeScheduler,
 ) (func(types.TS), error) {
 	tids := make([]uint64, 0, 1)

@@ -60,8 +60,7 @@ func TestTypeOpsRows(t *testing.T) {
 		require.NotNil(t, ops.appendRaw, name)
 		require.NotNil(t, ops.shrink, name)
 		require.NotNil(t, ops.shrinkByMask, name)
-		require.NotNil(t, ops.shuffle, name)
-		require.NotNil(t, ops.shuffleWithBuf, name)
+		require.NotNil(t, ops.anyInRange, name)
 		require.NotNil(t, ops.unionAll, name)
 		require.NotNil(t, ops.appendBytes, name)
 		require.NotNil(t, ops.newResult, name)
@@ -155,6 +154,11 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 			// handled before the dispatch, by code this change does not touch
 			continue
 		}
+		if oid.IsRune() {
+			// added after the legacy switches, so there is nothing to
+			// match; TestRuneTypeOps checks them
+			continue
+		}
 		typ, ok := oid.TryToType()
 		if !ok {
 			typ = types.Type{Oid: oid}
@@ -178,10 +182,6 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 					func(v *Vector) error { return v.ShrinkByRows([]int64{0}, mp) }},
 				{"ShrinkByMask", func(v *Vector) error { return legacyShrinkByMask(v, oneRow, false, 0, mp) },
 					func(v *Vector) error { return v.ShrinkByMask(oneRow, false, 0, mp) }},
-				{"Shuffle", func(v *Vector) error { return legacyShuffle(v, []int64{0}, mp) },
-					func(v *Vector) error { return v.Shuffle([]int64{0}, mp) }},
-				{"shuffleWithBufData", func(v *Vector) error { var buf []byte; return legacyShuffleWithBufData(v, nil, &buf) },
-					func(v *Vector) error { var buf []byte; return v.shuffleWithBufData(nil, &buf) }},
 			} {
 				want := outcomeOf(func() error { return op.legacy(empty()) })
 				require.Contains(t, want, "panic(unexpect type", "%s: %s", name, op.name)
@@ -246,21 +246,6 @@ func TestTypeOpsMatchLegacy(t *testing.T) {
 				func(v *Vector) error { return v.ShrinkByMask(mask, negate, 0, mp) })
 			mask.Free()
 		}
-		perm := make([]int64, n)
-		for j := range perm {
-			perm[j] = int64(rng.Intn(n))
-		}
-		check("Shuffle", func(v *Vector) error { return legacyShuffle(v, perm, mp) },
-			func(v *Vector) error { return v.Shuffle(perm, mp) })
-		check("Shuffle shorter", func(v *Vector) error { return legacyShuffle(v, perm[:n/2], mp) },
-			func(v *Vector) error { return v.Shuffle(perm[:n/2], mp) })
-		check("shuffleWithBufData", func(v *Vector) error {
-			var buf []byte
-			return legacyShuffleWithBufData(v, perm, &buf)
-		}, func(v *Vector) error {
-			var buf []byte
-			return v.shuffleWithBufData(perm, &buf)
-		})
 		src.Free(mp)
 	}
 	require.Zero(t, mp.CurrNB(), "vectors leaked")
@@ -277,6 +262,10 @@ func TestTypeOpsConstructorsMatchLegacy(t *testing.T) {
 
 	for i := 0; i < 256; i++ {
 		oid := types.T(i)
+		if oid.IsRune() {
+			// added after the legacy switches; see TestRuneTypeOps
+			continue
+		}
 		typ, ok := oid.TryToType()
 		if !ok {
 			typ = types.Type{Oid: oid}

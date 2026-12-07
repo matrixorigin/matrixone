@@ -32,7 +32,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
 	"github.com/matrixorigin/matrixone/pkg/sort"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"go.uber.org/zap"
 )
 
@@ -322,7 +321,7 @@ func (am *AObjectMap) Range(f func(upstreamID string, mapping *AObjectMapping)) 
 // If found, replace the segment ID in rowid with the downstream object's segment ID
 func rewriteTombstoneRowids(
 	ctx context.Context,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	aobjectMap *AObjectMap,
 	mp *mpool.MPool,
 ) error {
@@ -388,7 +387,7 @@ func rewriteTombstoneRowids(
 
 	// Shuffle all vectors in the batch using the sorted index
 	for i := 0; i < len(bat.Vecs); i++ {
-		if err := bat.Vecs[i].Shuffle(sortedIdx, mp); err != nil {
+		if err := bat.Vecs[i].Permute(sortedIdx, mp); err != nil {
 			return moerr.NewInternalErrorf(ctx, "failed to shuffle tombstone column %d: %v", i, err)
 		}
 	}

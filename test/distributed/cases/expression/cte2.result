@@ -63,4 +63,39 @@ select * from v3;
 a
 1
 2
+with c as (with c as (select 7 as a) select a from c) select a from c;
+a
+7
+with t1 as (select a from t1 union all select a + 10 from t1) select a from t1 order by a;
+a
+1
+2
+11
+12
+with t1 as (select 99 as a) select a from (with t1 as (select a from t1) select a from t1) d;
+a
+99
+create view v_masked_cte as with picked as (
+with t1 as (select 7 as a) select a from t1
+), t1 as (select 9 as a) select a from picked;
+select a from v_masked_cte order by a;
+a
+1
+2
+create table cte_sink(a int);
+insert into cte_sink with t1 as (select a + 20 as a from t1) select a from t1;
+select a from cte_sink order by a;
+a
+21
+22
+prepare scope_sum from 'with t1 as (select a + ? as a from t1) select sum(a) as total from t1';
+set @scope_delta = 4;
+execute scope_sum using @scope_delta;
+total
+11
+set @scope_delta = 1;
+execute scope_sum using @scope_delta;
+total
+5
+deallocate prepare scope_sum;
 drop database if exists cte_test;

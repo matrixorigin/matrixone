@@ -17,7 +17,6 @@ package partition
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -34,9 +33,13 @@ const (
 )
 
 type Partition struct {
-	ctr  container
-	top  *topNContainer
-	hash *hashContainer
+	ctr     container
+	top     *topNContainer
+	hash    *hashContainer
+	partial *batchRankState
+
+	// BatchRank is local-only. Non-nil on branch prefilters only, never on the exact final reducer.
+	BatchRank *BatchRankSpec
 
 	OrderBySpecs []*plan.OrderBySpec
 	Limit        *plan.Expr
@@ -95,6 +98,7 @@ type container struct {
 	// batchList is the data structure to store the all the received batches
 	batchList []*batch.Batch
 	orderCols [][]*vector.Vector
+	orderKeys [][]vector.SQLColumn // of orderCols
 	i         int
 	// indexList[i] = k means the number of rows before k in batchList[i] has been merged and send.
 	indexList []int64
@@ -105,12 +109,17 @@ type container struct {
 
 	// expression executors for order columns.
 	executors []colexec.ExpressionExecutor
-	compares  []compare.Compare
+	compares  vector.SQLCompares
 
 	buf *batch.Batch
 }
 
 func (partition *Partition) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	if partition.partial != nil {
+		partition.partial.release(proc)
+		partition.partial = nil
+		return
+	}
 	if partition.top != nil {
 		partition.top.reset(proc)
 		return
@@ -131,6 +140,11 @@ func (partition *Partition) Reset(proc *process.Process, pipelineFailed bool, er
 }
 
 func (partition *Partition) Free(proc *process.Process, pipelineFailed bool, err error) {
+	if partition.partial != nil {
+		partition.partial.release(proc)
+		partition.partial = nil
+		return
+	}
 	if partition.top != nil {
 		partition.top.free(proc)
 		partition.top = nil
@@ -173,6 +187,7 @@ func (ctr *container) freeVector(mp *mpool.MPool) {
 		}
 	}
 	ctr.orderCols = nil
+	ctr.orderKeys = nil
 }
 
 func (ctr *container) freeExes() {

@@ -15,7 +15,6 @@
 package metadata
 
 import (
-	"encoding/json"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/model"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 func ParseTableMetadata(data []byte, metadataLocation string) (*api.TableMetadata, error) {

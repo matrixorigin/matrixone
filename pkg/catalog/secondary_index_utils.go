@@ -15,15 +15,14 @@
 package catalog
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/metric"
 )
 
@@ -633,7 +632,7 @@ func IndexAlgoParamVersionOf(indexAlgoParams string) int64 {
 	if len(indexAlgoParams) == 0 {
 		return 1
 	}
-	val, err := sonic.Get([]byte(indexAlgoParams), IndexAlgoParamVersion)
+	val, err := json.Get([]byte(indexAlgoParams), IndexAlgoParamVersion)
 	if err != nil {
 		// key not present ⇒ classic engine
 		return 1
@@ -682,7 +681,7 @@ func IndexParamMaxBadRecords(indexAlgoParams string) (int64, error) {
 // "did the user set the async param".
 func IndexParamAsync(indexAlgoParams string) (bool, error) {
 	if len(indexAlgoParams) > 0 {
-		val, err := sonic.Get([]byte(indexAlgoParams), Async)
+		val, err := json.Get([]byte(indexAlgoParams), Async)
 		if err != nil {
 			// key not exist
 			return false, nil

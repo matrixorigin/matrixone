@@ -26,6 +26,22 @@ import (
 // applying it to persisted bounds. Both readers and optional cost observations
 // use this owner; an unknown match never authorizes pruning or a cost credit.
 // The returned bound is the one decimal carrier shared by match, seek and bloom.
+// MakePrefixZoneMapMatcher observes a serialized string-key prefix without
+// claiming a match when the persisted bounds cannot support that comparison.
+func MakePrefixZoneMapMatcher(columnType types.Type, value []byte, valueType types.Type) (func(ZM) ZoneMapMatch, bool) {
+	if len(value) == 0 || columnType.Oid != valueType.Oid ||
+		(columnType.Oid != types.T_varchar && columnType.Oid != types.T_varbinary) ||
+		types.IsUnicodeCollation(columnType.Charset) || types.IsUnicodeCollation(valueType.Charset) {
+		return nil, false
+	}
+	return func(zm ZM) ZoneMapMatch {
+		if !RawZoneMapComparable(zm, columnType.Oid) {
+			return ZoneMapMatch{}
+		}
+		return ZoneMapMatch{Match: zm.PrefixEq(value), Known: true}
+	}, true
+}
+
 func MakeScalarZoneMapMatcher(columnType types.Type, value []byte, valueType types.Type, comparisonScale int32, zone *time.Location, op types.ComparisonOp) (func(ZM) ZoneMapMatch, ZM, bool) {
 	if op > types.ComparisonGreaterEqual {
 		return nil, nil, false

@@ -170,11 +170,15 @@ func TestBuildSecondaryIndexDefs_PreservesEnumMetadata(t *testing.T) {
 	ctx := newStubCompilerContext(t)
 	indexInfo := ivfIndexWithInclude("vec", "status")
 	colMap := vecColMap("id", "vec")
+	payload, encoding, err := types.EncodeEnumMembers([]string{"cold", "hot"})
+	require.NoError(t, err)
 	colMap["status"] = &planpb.ColDef{
 		Name: "status",
 		Typ: planpb.Type{
-			Id:         int32(types.T_enum),
-			Enumvalues: "cold,hot",
+			Id:            int32(types.T_enum),
+			Enumvalues:    payload,
+			Charset:       encoding,
+			EnumCollation: types.EnumCollationUTF8Bin,
 		},
 	}
 	colMap["id"].Typ.AutoIncr = true
@@ -182,7 +186,7 @@ func TestBuildSecondaryIndexDefs_PreservesEnumMetadata(t *testing.T) {
 	_, tableDefs, err := Hooks{}.BuildSecondaryIndexDefs(ctx, indexInfo, colMap, nil, "id")
 	require.NoError(t, err)
 	entries := tableDefs[2]
-	require.Equal(t, "cold,hot", entries.Cols[4].Typ.Enumvalues)
+	require.Equal(t, colMap["status"].Typ, entries.Cols[4].Typ)
 	// Copying the physical type must not carry source-table auto-increment or
 	// constraint state into the hidden entries relation.
 	require.False(t, entries.Cols[2].Typ.AutoIncr)
@@ -193,7 +197,7 @@ func TestBuildSecondaryIndexDefs_PreservesEnumMetadata(t *testing.T) {
 	}
 	_, pkTables, err := Hooks{}.BuildSecondaryIndexDefs(ctx, indexOn("vec"), pkMap, nil, "status")
 	require.NoError(t, err)
-	require.Equal(t, "cold,hot", pkTables[2].Cols[2].Typ.Enumvalues)
+	require.Equal(t, colMap["status"].Typ, pkTables[2].Cols[2].Typ)
 }
 
 // --- schema.go: BuildFullTextIndexDefs ------------------------------------

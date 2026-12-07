@@ -38,14 +38,17 @@ message Type {
   int32 scale = 5;
   string table = 6;
   string enumvalues = 7;
+  // For ENUM this field is the member encoding, as in 4.2; character
+  // types use it for their charset/collation identity.
   uint32 charset = 8;
   // Internal semantic marker for VARCHAR/TEXT values that can carry
   // representation-only CHAR padding through a transparent query boundary.
   bool pad_space = 9;
-  // Expression provenance; explicit COLLATE has coercibility zero.
-  uint32 collation_coercibility = 10;
   bool collation_coercibility_set = 11;
   bool collation_merge_conflict = 12;
+  // Expression provenance; explicit COLLATE has coercibility zero.
+  // Keep the booleans together to avoid padding every embedded plan Type.
+  uint32 collation_coercibility = 10;
   // Zero retains the historical meaning of charset. New semantics stay gated.
   uint32 collation_version = 13;
   // Numeric type attribute bitmask; bit 0 = UNSIGNED, bit 1 = ZEROFILL.
@@ -53,6 +56,8 @@ message Type {
   // Declared ZEROFILL is normalized to 3 at authoring (unsigned is implied),
   // so bit 1 never appears without bit 0 in persisted metadata.
   uint32 numeric_attributes = 14;
+  // Effective member-lookup collation of an ENUM column.
+  uint32 enum_collation = 15;
 }
 
 message msgHeader {
@@ -114,6 +119,9 @@ message Literal {
   // could round or reject the value differently, so persisted owners carrying
   // this bit require the Decimal256 literal protocol fence.
   bool decimal_literal_requires_v82 = 30;
+  // Source category of a folded native floating expression for BIT_COUNT:
+  // 0 = ordinary real literal, 1 = arithmetic, 2 = transparent cast.
+  uint32 float_conversion_source = 31;
 }
 
 // Bounded param for prepared statement.  User fill on execution.
@@ -272,6 +280,7 @@ message Function {
   // overload while optimizers still distinguish it from an implicit cast.
   // Older CNs safely ignore this unknown field and execute the legacy overload.
   bool syntax_explicit_cast = 5;
+  reserved 7;
   // Typed routine metadata. Ordinary builtin Function values leave this nil.
   RoutineCall routine_call = 6;
 }
@@ -598,9 +607,10 @@ message ForeignKeyDef {
 
 message CheckDef {
   string name = 1;
-  // Name for anonymous constraints, __mo_chk_[INDEX_ID]
   Expr check = 2;
   string origin_sql = 3;
+  // Assigned suffix for an anonymous CHECK. Zero denotes an explicit or unrecorded name.
+  uint32 generated_name_ordinal = 4;
 }
 
 message Partition {
@@ -692,6 +702,7 @@ message TableDef {
   uint32 key_format = 41;
   // Semantic revision of default_charset, independent of physical key format.
   uint32 collation_version = 42;
+  EnumUnsupportedDefault enum_unsupported_default = 43;
 }
 
 message TableFunction {
@@ -870,6 +881,10 @@ message DedupJoinCtx {
   // Real candidates carry their preceding accepted key as the old key; the
   // delete marker distinguishes release evidence from reservations.
   ColRef auxiliary_row_id_col = 17;
+  // Evaluate on the proposed target image before accepting an IGNORE update.
+  repeated Expr update_row_checks = 18;
+  // A primary-key group with no stored target admits its first FK-valid input.
+  bool check_insert_fk = 19;
 }
 
 message UpdateCtx {
@@ -1684,6 +1699,10 @@ message PreInsertUkCtx {
   repeated int32 key_type_counts = 18;
   // Parallel to key_columns. Empty lists retain legacy diagnostic rendering.
   repeated ExprList key_diagnostic_exprs = 19;
+  // Optional projected admission result for a proposed INSERT, before its keys are published.
+  ColRef insert_admitted = 20;
+  // Checked by ordered ODKU arbitration only after all candidate keys miss.
+  repeated ODKUForeignKeyCheck insert_foreign_keys = 21 [(gogoproto.nullable) = false];
 }
 
 message PreInsertCtx {
@@ -2199,6 +2218,8 @@ message CreateTable {
   // Execution-only requirement for retained CTAS population SQL.
   // Zero means no additional requirement; this is not a catalog format floor.
   int64 ctas_execution_protocol_version = 19;
+  // Execution-only: reject this default after checking IF NOT EXISTS.
+  string invalid_enum_default_column = 20;
 }
 
 message AlterTableDrop {
@@ -2617,6 +2638,11 @@ message ODKUForeignKeyCheck {
   // Boolean output column set by DEDUP JOIN for each logical action. It is
   // true for a new INSERT action or when this action changed the FK tuple.
   ColRef eligibility_col = 2;
+  // A parent lookup is evaluated only for a fresh or changed non-null FK.
+  Node parent_scan = 3;
+  repeated Expr parent_keys = 4;
+  repeated Expr child_keys = 5;
+  repeated ColRef offered_cols = 6 [(gogoproto.nullable) = false];
 }
 
 // Physical input work is separate from the scan's narrow output cardinality.
@@ -2765,4 +2791,10 @@ message LocalRuntimeFilterDomain {
   string source_column_name = 2;
   int32 key_type = 3;
   repeated LocalRuntimeFilterTarget targets = 4;
+}
+
+// A table default that the 4.2 ENUM implementation could not inherit.
+message EnumUnsupportedDefault {
+  string charset = 1;
+  string collation = 2;
 }

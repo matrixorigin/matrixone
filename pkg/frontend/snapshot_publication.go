@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -190,20 +191,29 @@ func deriveSnapshotPublicationSource(
 // resolveAccountNameByID resolves one account's name through the system
 // catalog (clone_database_source.go precedent).
 func resolveAccountNameByID(ctx context.Context, bh BackgroundExec, accountID uint32) (string, error) {
+	name, found, err := lookupAccountNameByID(ctx, bh, accountID)
+	if err == nil && !found {
+		return "", moerr.NewInternalErrorf(ctx, "account %d does not exist", accountID)
+	}
+	return name, err
+}
+
+func lookupAccountNameByID(ctx context.Context, bh BackgroundExec, accountID uint32) (string, bool, error) {
 	sql := fmt.Sprintf("select account_name from mo_catalog.mo_account where account_id = %d", accountID)
 	systemCtx := defines.AttachAccountId(ctx, catalog.System_Account)
 	bh.ClearExecResultSet()
 	if err := bh.Exec(systemCtx, sql); err != nil {
-		return "", err
+		return "", false, err
 	}
 	results, err := getResultSet(systemCtx, bh)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if !execResultArrayHasData(results) {
-		return "", moerr.NewInternalErrorf(ctx, "account %d does not exist", accountID)
+		return "", false, nil
 	}
-	return results[0].GetString(systemCtx, 0, 0)
+	name, err := results[0].GetString(systemCtx, 0, 0)
+	return name, true, err
 }
 
 // snapshotPublicationBinding carries the §4.4 provisional facts of a
@@ -448,7 +458,7 @@ func bindPublicationSnapshotRecordForDrop(
 		// against the current catalog row behind the published name; COPY
 		// ALTER keeps the logical id, drop/recreate mints a new one.
 		curSQL, err := getSqlForCheckDatabaseTableWithSnapshot(
-			ctx, anchoredDbName, record.tableName, physID, 0)
+			ctx, anchoredDbName, record.tableName, physID, timestamp.Timestamp{})
 		if err != nil {
 			return err
 		}

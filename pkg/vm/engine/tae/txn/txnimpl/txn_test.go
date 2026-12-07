@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	apipb "github.com/matrixorigin/matrixone/pkg/pb/api"
 
@@ -29,15 +30,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/data"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logstore/wal"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tables/updates"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/testutils"
@@ -68,13 +69,13 @@ type dedupConflictObjectData struct {
 
 type containsObjectData struct {
 	data.Object
-	contains func(containers.Vector) error
+	contains func(*vector.Vector) error
 }
 
 func (data *containsObjectData) Contains(
 	_ context.Context,
 	_ txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	_ index.ZM,
 	_ *mpool.MPool,
 ) error {
@@ -82,7 +83,7 @@ func (data *containsObjectData) Contains(
 }
 
 func (data *containsObjectData) WaitAppendCommittingBefore(
-	types.TS, txnif.TxnReader, containers.Vector, index.ZM,
+	types.TS, txnif.TxnReader, *vector.Vector, index.ZM,
 ) bool {
 	return false
 }
@@ -90,11 +91,11 @@ func (data *containsObjectData) WaitAppendCommittingBefore(
 func (data *dedupErrorObjectData) GetDuplicatedRows(
 	context.Context,
 	txnif.TxnReader,
-	containers.Vector,
+	*vector.Vector,
 	index.ZM,
 	types.TS,
 	types.TS,
-	containers.Vector,
+	*vector.Vector,
 	*mpool.MPool,
 ) error {
 	return data.err
@@ -103,14 +104,16 @@ func (data *dedupErrorObjectData) GetDuplicatedRows(
 func (data *dedupConflictObjectData) GetDuplicatedRows(
 	_ context.Context,
 	_ txnif.TxnReader,
-	_ containers.Vector,
+	_ *vector.Vector,
 	_ index.ZM,
 	_ types.TS,
 	_ types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	_ *mpool.MPool,
 ) error {
-	containers.UpdateValue(rowIDs, uint32(0), data.rowID, false, rowIDs.MPool())
+	if err := vector.UpdateFixedAt(rowIDs, 0, data.rowID); err != nil {
+		return err
+	}
 	return moerr.NewTxnWWConflictNoCtx(0, "")
 }
 
@@ -136,7 +139,7 @@ func TestIncrementalGetRowsByPKReleasesResultOnError(t *testing.T) {
 	)
 	entry.AddEntryLocked(object)
 
-	pool := containers.NewVectorPool(t.Name(), 4)
+	pool := vector.NewVectorPool(t.Name(), 4)
 	defer pool.Destory()
 	txn := txnbase.MockTxnReaderWithStartTS(from.Prev())
 	txn.SetDedupType(txnif.DedupPolicy_CheckIncremental)
@@ -149,8 +152,8 @@ func TestIncrementalGetRowsByPKReleasesResultOnError(t *testing.T) {
 			),
 		},
 	})
-	pks := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(pks)
+	pks := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+	defer vector.ReleaseVector(pks)
 	pks.MustAppendValue(int64(1), false)
 
 	rowIDs, err := table.incrementalGetRowsByPK(
@@ -161,7 +164,7 @@ func TestIncrementalGetRowsByPKReleasesResultOnError(t *testing.T) {
 		dedupMetricPrePrepare,
 	)
 	if rowIDs != nil {
-		defer containers.ReleaseVector(rowIDs)
+		defer vector.ReleaseVector(rowIDs)
 	}
 	require.ErrorIs(t, err, dedupErr)
 	require.Nil(t, rowIDs)
@@ -173,7 +176,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(3, 2)
 	entry := catalog.MockStaloneTableEntry(1, schema)
-	pool := containers.NewVectorPool(t.Name(), 8)
+	pool := vector.NewVectorPool(t.Name(), 8)
 	defer pool.Destory()
 	txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(100, 0))
 	tbl := &txnTable{
@@ -193,8 +196,8 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 	defer candidates.Close()
 	// The combined vector can record the delete. Publishing it to the
 	// original candidate requires a separate allocation.
-	containers.ReleaseVector(candidates.appendable)
-	candidates.appendable = containers.MakeVector(objectio.RowidType, candidatePool)
+	vector.ReleaseVector(candidates.appendable)
+	candidates.appendable = vector.NewVec(objectio.RowidType, candidatePool)
 	appendableObjectID := objectio.NewObjectid()
 	appendableID := types.NewRowIDWithObjectIDBlkNumAndRowID(appendableObjectID, 0, 0)
 	nonAppendableObjectID := objectio.NewObjectid()
@@ -210,8 +213,8 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(keys containers.Vector) error {
-					containers.UpdateValue(keys, 0, nil, true, common.WorkspaceAllocator)
+				contains: func(keys *vector.Vector) error {
+					require.NoError(t, vector.UpdateAny(keys, 0, nil, true, engine.WorkspaceAllocator))
 					return nil
 				},
 			}
@@ -226,7 +229,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(containers.Vector) error {
+				contains: func(*vector.Vector) error {
 					return moerr.NewTxnWWConflictNoCtx(0, "")
 				},
 			}
@@ -252,7 +255,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 
 	merged, err := candidates.Merge(pool)
 	require.NoError(t, err)
-	defer containers.ReleaseVector(merged)
+	defer vector.ReleaseVector(merged)
 	require.False(t, merged.IsNull(0))
 	require.Equal(t, nonAppendableID, vector.GetFixedAtNoTypeCheck[types.Rowid](merged, 0))
 }
@@ -260,7 +263,7 @@ func TestFindDeletesForCandidatesRetainsPartialFilteringOnWW(t *testing.T) {
 func TestFindDeletesForCandidatesDoesNotPublishPartialFilteringOnError(t *testing.T) {
 	schema := catalog.MockSchemaAll(3, 2)
 	entry := catalog.MockStaloneTableEntry(1, schema)
-	pool := containers.NewVectorPool(t.Name(), 8)
+	pool := vector.NewVectorPool(t.Name(), 8)
 	defer pool.Destory()
 	txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(100, 0))
 	tbl := &txnTable{
@@ -287,8 +290,8 @@ func TestFindDeletesForCandidatesDoesNotPublishPartialFilteringOnError(t *testin
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(keys containers.Vector) error {
-					return containers.MarkNull(keys, 0)
+				contains: func(keys *vector.Vector) error {
+					return keys.TrySetNull(0)
 				},
 			}
 		},
@@ -301,7 +304,7 @@ func TestFindDeletesForCandidatesDoesNotPublishPartialFilteringOnError(t *testin
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(containers.Vector) error {
+				contains: func(*vector.Vector) error {
 					return moerr.NewMPoolCapacityNoCtxf("test capacity")
 				},
 			}
@@ -325,7 +328,7 @@ func TestFindDeletesForCandidatesReturnsCopyBackCapacityError(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(3, 2)
 	entry := catalog.MockStaloneTableEntry(1, schema)
-	pool := containers.NewVectorPool(t.Name(), 1, containers.WithMPool(mp))
+	pool := vector.NewVectorPool(t.Name(), 1, vector.WithMPool(mp))
 	defer pool.Destory()
 	txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(100, 0))
 	tbl := &txnTable{
@@ -358,8 +361,8 @@ func TestFindDeletesForCandidatesReturnsCopyBackCapacityError(t *testing.T) {
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(keys containers.Vector) error {
-					if err := containers.MarkNull(keys, 0); err != nil {
+				contains: func(keys *vector.Vector) error {
+					if err := keys.TrySetNull(0); err != nil {
 						return err
 					}
 					var err error
@@ -377,7 +380,7 @@ func TestFindDeletesForCandidatesReturnsCopyBackCapacityError(t *testing.T) {
 		true,
 		func(*catalog.ObjectEntry) data.Object {
 			return &containsObjectData{
-				contains: func(containers.Vector) error {
+				contains: func(*vector.Vector) error {
 					return moerr.NewTxnWWConflictNoCtx(0, "")
 				},
 			}
@@ -400,7 +403,7 @@ func TestDedupSnapByPKClosesCandidatesOnWWConflict(t *testing.T) {
 
 	schema := catalog.MockSchemaAll(3, 2)
 	entry := catalog.MockStaloneTableEntry(1, schema)
-	pool := containers.NewVectorPool(t.Name(), 8)
+	pool := vector.NewVectorPool(t.Name(), 8)
 	defer pool.Destory()
 	txn := txnbase.MockTxnReaderWithStartTS(types.BuildTS(100, 0))
 	tbl := &txnTable{
@@ -427,8 +430,8 @@ func TestDedupSnapByPKClosesCandidatesOnWWConflict(t *testing.T) {
 	)
 	entry.AddEntryLocked(object)
 
-	keys := containers.MakeVector(types.T_int64.ToType(), common.DefaultAllocator)
-	defer containers.ReleaseVector(keys)
+	keys := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
+	defer vector.ReleaseVector(keys)
 	keys.MustAppendValue(int64(1), false)
 
 	err := tbl.DedupSnapByPK(context.Background(), keys, false)
@@ -538,7 +541,7 @@ func TestReplayTxnStoreLifecycle(t *testing.T) {
 	ctx := context.WithValue(context.Background(), struct{}{}, "replay")
 	txnCtx := txnbase.NewTxnCtx([]byte("replay-lifecycle"), types.BuildTS(10, 0), types.TS{})
 	cmd := &txnbase.TxnCmd{ComposedCmd: txnbase.NewComposedCmd()}
-	replayTxn := MakeReplayTxn(ctx, mgr, txnCtx, 42, cmd, noopReplayObserver{}, c)
+	replayTxn := MakeReplayTxn(ctx, mgr, txnCtx, 42, cmd, noopReplayObserver{}, c, types.TS{})
 	store := replayTxn.GetStore().(*replayTxnStore)
 
 	assert.Same(t, ctx, store.GetContext())
@@ -722,7 +725,7 @@ func TestTable(t *testing.T) {
 		db, err := txn.CreateDatabase("db", "", "")
 		assert.Nil(t, err)
 		rel, _ := db.CreateRelation(schema)
-		bat := catalog.MockBatch(schema, int(mpool.KB)*100)
+		bat := testutils.MockSchemaBatch(schema, int(mpool.KB)*100)
 		defer bat.Close()
 		bats := bat.Split(100)
 		for _, data := range bats {
@@ -771,7 +774,7 @@ func TestAppend(t *testing.T) {
 	rows := uint64(MaxNodeRows) / 8 * 3
 	brows := rows / 3
 
-	bat := catalog.MockBatch(tbl.GetLocalSchema(false), int(rows))
+	bat := testutils.MockSchemaBatch(tbl.GetLocalSchema(false), int(rows))
 	defer bat.Close()
 	bats := bat.Split(3)
 
@@ -822,7 +825,7 @@ func TestConcurrentFreezeAppendReservations(t *testing.T) {
 
 	const txnCount = 8
 	const rowsPerTxn = 16
-	allRows := catalog.MockBatch(schema, txnCount*rowsPerTxn)
+	allRows := testutils.MockSchemaBatch(schema, txnCount*rowsPerTxn)
 	defer allRows.Close()
 	batches := allRows.Split(txnCount)
 	txns := make([]txnif.AsyncTxn, txnCount)
@@ -893,7 +896,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 
 	const txnCount = 16
 	txns := make([]txnif.AsyncTxn, txnCount)
-	batches := make([]*containers.Batch, txnCount)
+	batches := make([]*batch.BatchWithDeletes, txnCount)
 	for i := range txns {
 		txns[i], err = mgr.StartTxn(nil)
 		require.NoError(t, err)
@@ -902,7 +905,7 @@ func TestConcurrentDedupSamePK(t *testing.T) {
 		txnRel, err := txnDB.GetRelationByName(schema.Name)
 		require.NoError(t, err)
 		// Offset zero makes every batch contain the same primary key.
-		batches[i] = containers.MockBatchWithAttrsAndOffset(schema.Types(), schema.Attrs(), 1, 0)
+		batches[i] = testutils.MockBatchWithOffset(schema.Types(), 1, 0)
 		require.NoError(t, txnRel.Append(ctx, batches[i]))
 	}
 	defer func() {
@@ -983,60 +986,60 @@ func TestIndex(t *testing.T) {
 	assert.NotNil(t, err)
 
 	schema := catalog.MockSchemaAll(14, 1)
-	bat := catalog.MockBatch(schema, 500)
+	bat := testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 
 	idx := NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[0], bat.Vecs[0])
+	err = idx.BatchDedup(schema.Attrs()[0], bat.Vecs[0])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[0], bat.Vecs[0], 0, bat.Vecs[0].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[0], bat.Vecs[0], 0, bat.Vecs[0].Length(), 0, false)
 	assert.NotNil(t, err)
 
-	err = idx.BatchDedup(bat.Attrs[1], bat.Vecs[1])
+	err = idx.BatchDedup(schema.Attrs()[1], bat.Vecs[1])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[1], bat.Vecs[1], 0, bat.Vecs[1].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[1], bat.Vecs[1], 0, bat.Vecs[1].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err := bat.Vecs[1].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[1], window)
+	err = idx.BatchDedup(schema.Attrs()[1], window)
 	assert.NotNil(t, err)
 
 	schema = catalog.MockSchemaAll(14, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[12], bat.Vecs[12])
+	err = idx.BatchDedup(schema.Attrs()[12], bat.Vecs[12])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[12], bat.Vecs[12], 0, bat.Vecs[12].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[12], bat.Vecs[12], 0, bat.Vecs[12].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err = bat.Vecs[12].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[12], window)
+	err = idx.BatchDedup(schema.Attrs()[12], window)
 	assert.Error(t, err)
 
 	// T_array
 	schema = catalog.MockSchemaAll(20, 12)
-	bat = catalog.MockBatch(schema, 500)
+	bat = testutils.MockSchemaBatch(schema, 500)
 	defer bat.Close()
 	idx = NewSimpleTableIndex()
-	err = idx.BatchDedup(bat.Attrs[19], bat.Vecs[19])
+	err = idx.BatchDedup(schema.Attrs()[19], bat.Vecs[19])
 	assert.Nil(t, err)
-	err = idx.BatchInsert(bat.Attrs[19], bat.Vecs[19], 0, bat.Vecs[19].Length(), 0, false)
+	err = idx.BatchInsert(schema.Attrs()[19], bat.Vecs[19], 0, bat.Vecs[19].Length(), 0, false)
 	assert.Nil(t, err)
 
 	window, err = bat.Vecs[19].Window(20, 22)
 	require.NoError(t, err)
 	assert.Equal(t, 2, window.Length())
-	err = idx.BatchDedup(bat.Attrs[19], window)
+	err = idx.BatchDedup(schema.Attrs()[19], window)
 	assert.Error(t, err)
 }
 
-func int64KeyVector(vals ...int64) containers.Vector {
-	vec := containers.MakeVector(types.T_int64.ToType(), nil)
+func int64KeyVector(vals ...int64) *vector.Vector {
+	vec := vector.NewVec(types.T_int64.ToType(), engine.DefaultAllocator)
 	for _, v := range vals {
 		vec.MustAppendValue(v, false)
 	}
@@ -1046,7 +1049,7 @@ func int64KeyVector(vals ...int64) containers.Vector {
 func TestDedupOpDuplicateEntry(t *testing.T) {
 	tree := map[any]uint32{int64(7): 1}
 	col := int64KeyVector(3, 7)
-	defer containers.ReleaseVector(col)
+	defer vector.ReleaseVector(col)
 
 	err := DedupOp("pk", col, tree)
 	assert.Error(t, err)
@@ -1057,7 +1060,7 @@ func TestInsertOpDuplicateEntry(t *testing.T) {
 	t.Run("dedup input", func(t *testing.T) {
 		tree := make(map[any]uint32)
 		col := int64KeyVector(5, 5)
-		defer containers.ReleaseVector(col)
+		defer vector.ReleaseVector(col)
 
 		err := InsertOp("pk", col, 0, 2, 0, true, tree)
 		assert.Error(t, err)
@@ -1068,7 +1071,7 @@ func TestInsertOpDuplicateEntry(t *testing.T) {
 	t.Run("tree conflict", func(t *testing.T) {
 		tree := map[any]uint32{int64(9): 2}
 		col := int64KeyVector(9, 10)
-		defer containers.ReleaseVector(col)
+		defer vector.ReleaseVector(col)
 
 		err := InsertOp("pk", col, 0, 2, 0, false, tree)
 		assert.Error(t, err)
@@ -1080,7 +1083,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 	t.Run("string batch insert dedup input", func(t *testing.T) {
 		idx := NewSimpleTableIndex()
 		vec := makeWorkspaceVector(types.T_varchar.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue([]byte("dup"), false)
 		vec.MustAppendValue([]byte("dup"), false)
 
@@ -1093,7 +1096,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		idx := NewSimpleTableIndex()
 		idx.tree["dup"] = 1
 		vec := makeWorkspaceVector(types.T_varchar.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue([]byte("dup"), false)
 
 		err := idx.BatchInsert("pk", vec, 0, vec.Length(), 0, false)
@@ -1105,7 +1108,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		idx := NewSimpleTableIndex()
 		idx.tree["dup"] = 1
 		vec := makeWorkspaceVector(types.T_varchar.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue([]byte("dup"), false)
 
 		err := idx.BatchDedup("pk", vec)
@@ -1116,7 +1119,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 	t.Run("array32 batch insert dedup input", func(t *testing.T) {
 		idx := NewSimpleTableIndex()
 		vec := makeWorkspaceVector(types.T_array_float32.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		val := types.ArrayToBytes([]float32{1, 2})
 		vec.MustAppendValue(val, false)
 		vec.MustAppendValue(val, false)
@@ -1131,7 +1134,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		key := string(types.ArrayToBytes([]float32{1, 2}))
 		idx.tree[key] = 1
 		vec := makeWorkspaceVector(types.T_array_float32.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue(types.ArrayToBytes([]float32{1, 2}), false)
 
 		err := idx.BatchInsert("pk", vec, 0, vec.Length(), 0, false)
@@ -1144,7 +1147,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		key := string(types.ArrayToBytes([]float32{1, 2}))
 		idx.tree[key] = 1
 		vec := makeWorkspaceVector(types.T_array_float32.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue(types.ArrayToBytes([]float32{1, 2}), false)
 
 		err := idx.BatchDedup("pk", vec)
@@ -1155,7 +1158,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 	t.Run("array64 batch insert dedup input", func(t *testing.T) {
 		idx := NewSimpleTableIndex()
 		vec := makeWorkspaceVector(types.T_array_float64.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		val := types.ArrayToBytes([]float64{1, 2})
 		vec.MustAppendValue(val, false)
 		vec.MustAppendValue(val, false)
@@ -1170,7 +1173,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		key := string(types.ArrayToBytes([]float64{1, 2}))
 		idx.tree[key] = 1
 		vec := makeWorkspaceVector(types.T_array_float64.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue(types.ArrayToBytes([]float64{1, 2}), false)
 
 		err := idx.BatchInsert("pk", vec, 0, vec.Length(), 0, false)
@@ -1183,7 +1186,7 @@ func TestSimpleTableIndexVarlenDuplicatePaths(t *testing.T) {
 		key := string(types.ArrayToBytes([]float64{1, 2}))
 		idx.tree[key] = 1
 		vec := makeWorkspaceVector(types.T_array_float64.ToType())
-		defer containers.ReleaseVector(vec)
+		defer vector.ReleaseVector(vec)
 		vec.MustAppendValue(types.ArrayToBytes([]float64{1, 2}), false)
 
 		err := idx.BatchDedup("pk", vec)
@@ -1204,7 +1207,7 @@ func TestLoad(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 60000)
+	bat := testutils.MockSchemaBatch(schema, 60000)
 	defer bat.Close()
 	bats := bat.Split(5)
 
@@ -1235,7 +1238,7 @@ func TestNodeCommand(t *testing.T) {
 	schema.Extra.BlockMaxRows = 10000
 	schema.Extra.ObjectMaxBlocks = 10
 
-	bat := catalog.MockBatch(schema, 15000)
+	bat := testutils.MockSchemaBatch(schema, 15000)
 	defer bat.Close()
 
 	txn, _ := mgr.StartTxn(nil)
@@ -1362,7 +1365,7 @@ func TestTransaction1(t *testing.T) {
 	assert.Nil(t, err)
 	err = txn1.Commit(context.Background())
 	assert.Nil(t, err)
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 
 	txn2, _ := mgr.StartTxn(nil)
 	db2, err := txn2.DropDatabase(name)
@@ -1386,7 +1389,7 @@ func TestTransaction1(t *testing.T) {
 	t.Log(txn3.String())
 	t.Log(db2.String())
 	t.Log(rel.String())
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestTransaction2(t *testing.T) {
@@ -1577,7 +1580,7 @@ func TestObject2(t *testing.T) {
 	}
 	assert.Equal(t, objCnt, cnt)
 	assert.Nil(t, txn2.Commit(context.Background()))
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 
 func TestIsEmptyDroppedAppendableObject(t *testing.T) {
@@ -1598,7 +1601,7 @@ func TestIsEmptyDroppedAppendableObject(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, txn.Commit(ctx))
 
-	bat := catalog.MockBatch(schema, 1)
+	bat := testutils.MockSchemaBatch(schema, 1)
 	defer bat.Close()
 	txn, err = mgr.StartTxn(nil)
 	require.NoError(t, err)
@@ -1664,7 +1667,7 @@ func TestDedup1(t *testing.T) {
 	schema.Extra.ObjectMaxBlocks = 4
 	cnt := uint64(10)
 	rows := uint64(schema.Extra.BlockMaxRows) / 2 * cnt
-	bat := catalog.MockBatch(schema, int(rows))
+	bat := testutils.MockSchemaBatch(schema, int(rows))
 	defer bat.Close()
 	bats := bat.Split(int(cnt))
 	{
@@ -1731,7 +1734,7 @@ func TestDedup1(t *testing.T) {
 		err = txn.Commit(context.Background())
 		assert.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnWWConflict))
 	}
-	t.Log(c.SimplePPString(common.PPL1))
+	t.Log(c.SimplePPString(model.PPL1))
 }
 func TestCreateAppendableObjectWithOptions(t *testing.T) {
 
@@ -1864,7 +1867,7 @@ type replayAObjectCreateRecorder struct {
 }
 
 type replayAObjectCreateRecord struct {
-	id          common.ID
+	id          model.ID
 	isTombstone bool
 	ts          types.TS
 }
@@ -1872,7 +1875,7 @@ type replayAObjectCreateRecord struct {
 func (*replayAObjectCreateRecorder) OnTimeStamp(types.TS) {}
 
 func (r *replayAObjectCreateRecorder) RecordReplayAObjectCreate(
-	id *common.ID,
+	id *model.ID,
 	isTombstone bool,
 	ts types.TS,
 ) {
@@ -1966,8 +1969,8 @@ type dedupRangeObjectData struct {
 }
 
 func (d *dedupRangeObjectData) GetDuplicatedRows(
-	_ context.Context, _ txnif.TxnReader, _ containers.Vector, _ index.ZM,
-	from, to types.TS, _ containers.Vector, _ *mpool.MPool,
+	_ context.Context, _ txnif.TxnReader, _ *vector.Vector, _ index.ZM,
+	from, to types.TS, _ *vector.Vector, _ *mpool.MPool,
 ) error {
 	return d.visit(from, to)
 }
@@ -1988,7 +1991,7 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 			require.NoError(t, schema.Finalize(false))
 			tombSchema := catalog.GetTombstoneSchema(schema)
 			entry := catalog.MockStaloneTableEntry(1, schema)
-			pool := containers.NewVectorPool(t.Name(), 4)
+			pool := vector.NewVectorPool(t.Name(), 4)
 			defer pool.Destory()
 			txn := txnbase.MockTxnReaderWithStartTS(start)
 			txn.SetDedupType(txnif.DedupPolicy_CheckIncremental)
@@ -2002,22 +2005,22 @@ func TestPrePrepareDedupRangeCoverage(t *testing.T) {
 			conflict := moerr.NewTxnWWConflictNoCtx(0, "")
 			for _, isTombstone := range []bool{false, true} {
 				base := tbl.getBaseTable(isTombstone)
-				bat := containers.BuildBatch(base.schema.Attrs(), base.schema.Types(), containers.Options{Allocator: common.DefaultAllocator})
+				bat := batch.NewBatchWithDeletesTypes(base.schema.Types(), engine.DefaultAllocator)
 				defer bat.Close()
 				for _, vec := range bat.Vecs {
 					vec.MustAppendValue(nil, true)
 				}
 				if isTombstone {
-					containers.UpdateValue(bat.Vecs[0], uint32(0), types.Rowid{}, false, bat.Vecs[0].MPool())
+					require.NoError(t, vector.UpdateAny(bat.Vecs[0], 0, types.Rowid{}, false, bat.Vecs[0].MPool()))
 				} else {
-					containers.UpdateValue(bat.Vecs[0], uint32(0), int64(1), false, bat.Vecs[0].MPool())
+					require.NoError(t, vector.UpdateAny(bat.Vecs[0], 0, int64(1), false, bat.Vecs[0].MPool()))
 				}
 				base.tableSpace = &tableSpace{node: &anode{data: bat, rows: 1}}
 				oid := objectio.NewObjectid()
 				stats := objectio.NewObjectStatsWithObjectID(&oid, false, false, false)
 				obj := catalog.MockObjectEntry(entry, stats, isTombstone, func(*catalog.ObjectEntry) data.Object {
 					return &dedupRangeObjectData{
-						containsObjectData: containsObjectData{contains: func(containers.Vector) error { return nil }},
+						containsObjectData: containsObjectData{contains: func(*vector.Vector) error { return nil }},
 						visit: func(from, to types.TS) error {
 							calls[isTombstone]++
 							require.Equal(t, start.Next(), from)

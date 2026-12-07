@@ -34,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/fulltext2"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
 )
 
@@ -2099,6 +2100,16 @@ var gSysVarsDefs = map[string]SystemVariable{
 		Type:              InitSystemVariableIntType("delayed_queue_size", 1, math.MaxInt64, false),
 		Default:           int64(1000),
 	},
+	plan2.MapShortCharTypeVariable: {
+		// Store CHAR(N) / VARCHAR(N), N <= 4, columns declared by DDL as the
+		// fixed-width RuneX types. Columns already stored keep their type.
+		Name:              plan2.MapShortCharTypeVariable,
+		Scope:             ScopeBoth,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableBoolType(plan2.MapShortCharTypeVariable),
+		Default:           int64(1),
+	},
 	"delete_opt_to_truncate": {
 		Name:              "delete_opt_to_truncate",
 		Scope:             ScopeSession,
@@ -3977,6 +3988,14 @@ var gSysVarsDefs = map[string]SystemVariable{
 		SetVarHintApplies: false,
 		Type:              InitSystemVariableBoolType("experimental_ivf_index"),
 		Default:           int8(0),
+	},
+	"local_csv_workers": {
+		Name:              "local_csv_workers",
+		Scope:             ScopeSession,
+		Dynamic:           true,
+		SetVarHintApplies: false,
+		Type:              InitSystemVariableIntType("local_csv_workers", 0, 16, false),
+		Default:           int64(0),
 	},
 	"experimental_parquet_load_parallel": {
 		Name:              "experimental_parquet_load_parallel",

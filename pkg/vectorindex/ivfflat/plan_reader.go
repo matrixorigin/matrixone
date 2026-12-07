@@ -16,7 +16,6 @@ package ivfflat
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strconv"
@@ -40,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/cache"
 	ivfflatplan "github.com/matrixorigin/matrixone/pkg/vectorindex/ivfflat/plugin/plan"
@@ -553,7 +553,8 @@ func searchPlanReader[T types.RealNumbers](
 	var cursor *vectorindex.IvfSearchCursor
 	if r.generation != nil {
 		cursor = &vectorindex.IvfSearchCursor{RankedCentroidIDs: r.generation.route}
-	} else if widen {
+	} else if widen || r.recordExplainDiagnostics {
+		// Retain the executed bucket window for EXPLAIN ANALYZE, even for one round.
 		cursor = &vectorindex.IvfSearchCursor{}
 	}
 	r.includeData = make(map[string][]any, len(r.spec.IncludedColumns))
@@ -665,6 +666,7 @@ func (r *planReader) recordSearchRoundDiagnostic(
 			RowLimit:     uint64(rowLimit),
 			OutputRows:   rows,
 			Exhausted:    cursor.Exhausted,
+			Partitioned:  r.req.Identity.PartitionCount > 1,
 		}))
 }
 

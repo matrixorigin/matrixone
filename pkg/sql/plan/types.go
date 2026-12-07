@@ -402,8 +402,7 @@ type QueryBuilder struct {
 	// mixedDomainCoalesce is set when the statement binds a binary-typed
 	// COALESCE that can return a text value; see coalesce_text_domain.go.
 	mixedDomainCoalesce bool
-
-	updateTargetScope *updateTargetScope
+	updateTargetScope   *updateTargetScope
 
 	// DELETE owns these generated scan identities. Optimizer consumers must
 	// revalidate the binding and table after join rewrites.
@@ -414,9 +413,11 @@ type QueryBuilder struct {
 	borrowResolutionDisabled bool
 	originalIndexScan        originalIndexScan
 	integerPrecision         *integerPrecisionBuilder
-	correlationRouteNodes    map[int32]bool
-	dependentRelations       map[int32]bool
-	preparedBindingProof     *bool
+	// Tracks the direct scalar operand currently being bound by BIT_COUNT.
+	bitCountScalarTarget  *tree.Subquery
+	correlationRouteNodes map[int32]bool
+	dependentRelations    map[int32]bool
+	preparedBindingProof  *bool
 	// Deep existential regions are owned by a SQL block, never by a partially
 	// constructed node. The registry stays nil on the ordinary flattening path.
 	nextExistentialBlock    uint64
@@ -585,9 +586,10 @@ type QueryBuilder struct {
 	isRestore             bool
 	isRestoreByTs         bool
 	skipStats             bool
-	isInsertIgnore        bool             // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
-	isODKU                bool             // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
-	deleteNode            map[uint64]int32 //delete node in this query. key is tableId, value is the nodeId of sinkScan node in the delete plan
+	isInsertIgnore        bool // INSERT IGNORE: over-length CHAR/VARCHAR writes are truncated instead of rejected
+	isODKU                bool // INSERT ... ON DUPLICATE KEY UPDATE: retain action provenance
+	deleteSteps           map[deleteSourceKey]int32
+	deleteFKActions       *deleteForeignKeyActions
 
 	// Ordinary LOAD validates real primary keys while retaining the bulk-write plan.
 	checkLoadPrimaryKey bool
@@ -686,6 +688,9 @@ type QueryBuilder struct {
 	irregularMaintObjRef                  *plan.ObjectRef
 	irregularMaintSkipInsert              bool
 	irregularUpdateMaints                 []irregularUpdateMaintenance
+	// These exact filters are attached before late DML shuffle/placement passes.
+	// Finalize their delivery after those passes have made the physical decision.
+	irregularDeleteRuntimeFilters []irregularDeleteRuntimeFilter
 	// queryCreated is set once createQuery has run. Irregular-index
 	// maintenance planned before it is queued for finishIrregularIndexMaintenance.
 	queryCreated bool
@@ -796,14 +801,17 @@ type OptimizerHints struct {
 }
 
 type CTERef struct {
-	isRecursive    bool
-	ast            *tree.CTE
-	maskedCTEs     map[string]bool
-	snapshot       *Snapshot
-	declarationCtx *BindContext
-	occurrences    []cteOccurrence
-	hasNestedRef   bool
-	hasNestedUse   bool
+	// The declaration flag survives classification of a nonrecursive member.
+	declaredRecursive bool
+	isRecursive       bool
+	ast               *tree.CTE
+	blockByName       map[string]*CTERef
+	position          int
+	snapshot          *Snapshot
+	declarationCtx    *BindContext
+	occurrences       []cteOccurrence
+	hasNestedRef      bool
+	hasNestedUse      bool
 }
 
 type cteOccurrence struct {
@@ -824,12 +832,13 @@ type CteBindState struct {
 }
 
 func (state CteBindState) masked(name string) bool {
-	if state.cte == nil {
-		return false
-	} else {
-		_, ok := state.cte.maskedCTEs[name]
-		return ok
+	if ref := state.cte; ref != nil {
+		// Only later declarations from the active member's own WITH block
+		// mask this name, even while binding a nested block.
+		peer := ref.blockByName[name]
+		return peer != nil && peer.position > ref.position
 	}
+	return false
 }
 
 const (
@@ -958,8 +967,10 @@ type BindContext struct {
 	integerPrecisionGeneratedSource     *tree.Select
 	integerPrecisionTransparentBoundary bool
 	integerPrecision                    *integerPrecisionBuilder
-	existentialBlock                    uint64
-	subqueryNestingDepth                uint32
+	// The current subquery directly forwards BIT_COUNT's scalar source.
+	bitCountScalarForward bool
+	existentialBlock      uint64
+	subqueryNestingDepth  uint32
 
 	binder Binder
 
@@ -1185,6 +1196,12 @@ type BindContext struct {
 	// contexts created while binding one FROM clause inherit the owner, while a
 	// nested SELECT replaces it when bindSelect starts.
 	queryBlockOwner *BindContext
+	// groupedBitCounts is keyed by the original group slot. A selector's
+	// SELECT, HAVING and ORDER BY consumers share its representative.
+	groupedBitCounts        map[int32]*Expr
+	needsGroupedBitCountRow bool
+	implicitGroupHaving     map[int32]*Expr
+
 	// aggregateInputParent is set on a subquery context when that subquery is
 	// bound as an aggregate argument of its parent query. Correlations back to
 	// this parent are per-row aggregate inputs, not bare aggregate-query output
@@ -1202,7 +1219,11 @@ type BindContext struct {
 	//view in binding or already bound
 	boundViews map[[2]string]*tree.CreateView
 	// viewPath contains immutable per-view binding contexts, in authorization order.
-	viewPath []*plan.ViewStep
+	viewPath                  []*plan.ViewStep
+	publishedViewSource       PublishedViewSource
+	publishedViewSubscription *SubscriptionMeta
+	// Default SHOW may already be binding in the publisher catalog.
+	publishedViewInPublisherCatalog bool
 
 	// lower is sys var lower_case_table_names
 	lower int64

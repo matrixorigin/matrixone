@@ -62,6 +62,11 @@ func extractRowFromVector(ctx context.Context, ses FeSession, vec *vector.Vector
 		row[i] = nil
 		return nil
 	}
+	if vec.GetType().Oid.IsRune() {
+		// a RuneX column is the CHAR(N) / VARCHAR(N) it stands for
+		row[i] = types.AppendRawRuneUTF8([]byte{}, vec.GetRawBytesAt(rowIndex))
+		return nil
+	}
 
 	switch vec.GetType().Oid { //get col
 	case types.T_json:
@@ -244,6 +249,10 @@ func extractRowFromVector2(ctx context.Context, ses FeSession, vec *vector.Vecto
 	if vec.IsConst() {
 		rowIndex = 0
 	}
+	if vec.GetType().Oid.IsRune() {
+		row[i] = types.AppendRawRuneUTF8([]byte{}, vec.GetRawBytesAt(rowIndex))
+		return nil
+	}
 
 	switch vec.GetType().Oid { //get col
 	case types.T_json:
@@ -417,6 +426,9 @@ type ColumnSlices struct {
 	arrTS           [][]types.TS
 	arrEnum         [][]types.Enum
 	safeRefSlice    bool
+	// runeText holds the UTF-8 text of the last RuneX value GetBytesBased
+	// returned under safeRefSlice.
+	runeText []byte
 }
 
 func (slices *ColumnSlices) Close() {
@@ -452,6 +464,7 @@ func (slices *ColumnSlices) Close() {
 	slices.arrTS = nil
 	slices.arrEnum = nil
 	slices.safeRefSlice = false
+	slices.runeText = nil
 }
 
 func (slices *ColumnSlices) GetType(colIdx uint64) *types.Type {
@@ -709,8 +722,17 @@ func (slices *ColumnSlices) GetBytesBased(r uint64, i uint64) ([]byte, error) {
 	if slices.IsConst(i) {
 		r = 0
 	}
-	sliceIdx := slices.GetSliceIdx(i)
 	vec := slices.dataSet.Vecs[i]
+	if vec.GetType().Oid.IsRune() {
+		// a RuneX column is the CHAR(N) / VARCHAR(N) it stands for: its text
+		// is written straight from the code points
+		if slices.safeRefSlice {
+			slices.runeText = types.AppendRawRuneUTF8(slices.runeText[:0], vec.GetRawBytesAt(int(r)))
+			return slices.runeText, nil
+		}
+		return types.AppendRawRuneUTF8([]byte{}, vec.GetRawBytesAt(int(r))), nil
+	}
+	sliceIdx := slices.GetSliceIdx(i)
 	switch vec.GetType().Oid { //get col
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text, types.T_binary, types.T_varbinary, types.T_datalink:
 		if slices.safeRefSlice {
@@ -864,6 +886,9 @@ func widenLowPrecFloatSlice[T types.LowPrecFloat](in []T) []float32 {
 func convertVectorToSlice(ctx context.Context, ses FeSession, vec *vector.Vector, i int, colSlices *ColumnSlices) error {
 	if vec.IsConstNull() || vec.GetType().Oid == types.T_any && vec.AllNull() {
 		return nil
+	}
+	if vec.GetType().Oid.IsRune() {
+		return nil // GetBytesBased reads the code points from the vector
 	}
 
 	switch vec.GetType().Oid { //get col

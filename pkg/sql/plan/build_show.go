@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -33,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 )
 
@@ -447,13 +447,7 @@ func buildShowTables(stmt *tree.ShowTables, ctx CompilerContext) (*Plan, error) 
 		sql += fmt.Sprintf(" and (EXISTS (SELECT 1 FROM __mo_visible_tables visible WHERE visible.account_id = mo_tables.account_id AND visible.rel_id = mo_tables.rel_id) or (account_id = 0 and (%s)))", mustShowTable+clusterTable)
 	}
 
-	// Do not show views in sub-db
-	if sub != nil {
-		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemViewRel)
-		if sub.Tables != pubsub.TableAll {
-			sql += fmt.Sprintf(" and relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
-		}
-	}
+	sql += showSubscriptionTablePredicate(sub)
 
 	// Do not show sequences.
 	sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemSequenceRel)
@@ -510,16 +504,21 @@ func buildShowTableNumber(stmt *tree.ShowTableNumber, ctx CompilerContext) (*Pla
 	sql := fmt.Sprintf("SELECT count(relname) `Number of tables in %s` FROM %s.mo_tables WHERE reldatabase = '%s' and relname != '%s' and not startswith(relname, '%s') and %s and %s and relname != '%s' and (%s)",
 		subName, MO_CATALOG_DB_NAME, dbName, catalog.MOAutoIncrTable, catalog.IndexTableNamePrefix, catalog.NonIndexRelationSQLPredicate(""), catalog.NonTemporaryTableSQLPredicate(""), catalog.MO_ACCOUNT_LOCK, accountClause)
 
-	// Do not show views in sub-db
-	if sub != nil {
-		sql += fmt.Sprintf(" and relkind != '%s'", catalog.SystemViewRel)
-		if sub.Tables != pubsub.TableAll {
-			sql += fmt.Sprintf(" and relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
-		}
-	}
+	sql += showSubscriptionTablePredicate(sub)
 
 	ddlType := plan.DataDefinition_SHOW_TABLES
 	return returnByRewriteSQL(ctx, sql, ddlType)
+}
+
+func showSubscriptionTablePredicate(sub *SubscriptionMeta) string {
+	if sub == nil {
+		return ""
+	}
+	if sub.Tables == pubsub.TableAll {
+		// Keep the database-level presentation unchanged.
+		return fmt.Sprintf(" and relkind != '%s'", catalog.SystemViewRel)
+	}
+	return fmt.Sprintf(" and relname in (%s)", pubsub.AddSingleQuotesJoin(strings.Split(sub.Tables, pubsub.Sep)))
 }
 
 func buildShowColumnNumber(stmt *tree.ShowColumnNumber, ctx CompilerContext) (*Plan, error) {
@@ -1461,6 +1460,18 @@ func buildShowVariables(stmt *tree.ShowVariables, ctx CompilerContext) (*Plan, e
 				Definition: &plan.DataDefinition_ShowVariables{
 					ShowVariables: showVariables,
 				},
+			},
+		},
+	}, nil
+}
+
+// we deal with 'show collation' statement in frontend now.
+// so just return an empty plan in building plan for prepare statment is ok.
+func buildShowCollation(stmt *tree.ShowCollation, ctx CompilerContext) (*Plan, error) {
+	return &Plan{
+		Plan: &plan.Plan_Ddl{
+			Ddl: &plan.DataDefinition{
+				DdlType: plan.DataDefinition_SHOW_COLLATION,
 			},
 		},
 	}, nil

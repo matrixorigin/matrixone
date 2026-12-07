@@ -322,6 +322,9 @@ func (cwft *TxnComputationWrapper) getColumnsWithResultColumns(ctx context.Conte
 
 func (cwft *TxnComputationWrapper) GetColumns(ctx context.Context) ([]interface{}, error) {
 	cols := plan2.GetResultColumnsFromPlan(cwft.plan)
+	if _, ok := cwft.GetAst().(*tree.ShowCollation); ok {
+		return showCollationWireMetadata(ctx)
+	}
 	if _, ok := cwft.GetAst().(*tree.ShowColumns); ok {
 		return showColumnsWireMetadata(ctx, len(cols))
 	}
@@ -568,7 +571,7 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 		case *tree.ShowTableStatus:
 			cwft.ses.SetShowStmtType(ShowTableStatus)
 			cwft.ses.SetData(nil)
-		case *tree.SetVar, *tree.ShowVariables, *tree.ShowErrors, *tree.ShowWarnings,
+		case *tree.SetVar, *tree.ShowVariables, *tree.ShowCollation, *tree.ShowErrors, *tree.ShowWarnings,
 			*tree.CreateAccount, *tree.AlterAccount, *tree.DropAccount, *tree.AnalyzeStmt,
 			*tree.CreatePublication, *tree.AlterPublication, *tree.DropPublication,
 			*tree.ShowPublications, *tree.ShowPublicationCoverage,
@@ -1506,7 +1509,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// The direct-user exception is a binding-time decision. A procedure can
 	// execute its caller's retained handle in a background session, so its
 	// cached logical plan must not cross that execution-scope boundary.
-	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
+	rebuildEveryExecute := !preparedLogicalPlanReusable(prepareStmt.PrepareStmt, executionPlan) ||
 		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
 		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,
@@ -2717,7 +2720,7 @@ func preparedJSONConcreteTypeAllowed(
 	case types.T_char, types.T_varchar, types.T_text:
 		return false
 	default:
-		return true
+		return !concreteType.IsRune() // a RuneX is a CHAR(N) / VARCHAR(N)
 	}
 }
 
@@ -3006,7 +3009,14 @@ func normalizeMemberOfUserParam(arg *plan.Expr, param any) (any, error) {
 	if !ok {
 		return param, nil
 	}
-	return types.ParseEnumIndex(arg.Typ.Enumvalues, index)
+	if index == 0 {
+		return "", nil
+	}
+	members, err := types.DecodeEnumMembers(arg.Typ.Enumvalues, arg.Typ.GetEnumEncoding())
+	if err != nil {
+		return nil, err
+	}
+	return members.Value(index)
 }
 
 func isInetNtoaTemporalOrJSONSourceType(typ types.Type) bool {

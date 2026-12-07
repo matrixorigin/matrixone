@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"encoding/json"
 	"sort"
 	"strings"
 
@@ -29,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -476,6 +476,19 @@ func NewMockCompilerContext(isDml bool, proc *process.Process) *MockCompilerCont
 			{"f_id", types.T_int32, false, 0, 0},
 			{"f", types.T_float64, false, 0, 0},
 			{"g", types.T_float32, false, 0, 0},
+			rowIDColumn,
+		},
+		pks: []int{0},
+	}
+	// RuneX fixture (docs/design/20261204-rune-types.md): columns no DDL
+	// produces yet. Scale is the declared kind, 0 = CHAR, 1 = VARCHAR.
+	tpchSchema["runes"] = &Schema{
+		cols: []col{
+			{"r_id", types.T_int32, false, 0, 0},
+			{"c1", types.T_rune1, true, 1, types.RuneKindChar},
+			{"v1", types.T_rune1, true, 1, types.RuneKindVarchar},
+			{"c3", types.T_rune3, true, 3, types.RuneKindChar},
+			{"s", types.T_varchar, true, 10, 0},
 			rowIDColumn,
 		},
 		pks: []int{0},

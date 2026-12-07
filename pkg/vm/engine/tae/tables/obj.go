@@ -19,11 +19,12 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -64,9 +65,9 @@ func (obj *object) PrepareCompactInfo() (result bool, reason string) {
 
 func (obj *object) FreezeAppend() {}
 
-func (obj *object) Pin() *common.PinnedItem[*object] {
+func (obj *object) Pin() *refs.PinnedItem[*object] {
 	obj.Ref()
-	return &common.PinnedItem[*object]{
+	return &refs.PinnedItem[*object]{
 		Val: obj,
 	}
 }
@@ -79,10 +80,10 @@ func (obj *object) CoarseCheckAllRowsCommittedBefore(ts types.TS) bool {
 func (obj *object) GetDuplicatedRows(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	from, to types.TS,
-	rowIDs containers.Vector,
+	rowIDs *vector.Vector,
 	mp *mpool.MPool,
 ) (err error) {
 	defer func() {
@@ -121,13 +122,13 @@ func (obj *object) GetDuplicatedRows(
 func (obj *object) GetMaxRowByTS(ts types.TS) (uint32, error) {
 	panic("not support")
 }
-func (obj *object) ApplyDebugBatch(bat *containers.Batch, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
+func (obj *object) ApplyDebugBatch(bat *batch.BatchWithDeletes, txn txnif.AsyncTxn) (ans []txnif.TxnEntry, err error) {
 	return
 }
 func (obj *object) Contains(
 	ctx context.Context,
 	txn txnif.TxnReader,
-	keys containers.Vector,
+	keys *vector.Vector,
 	keysZM index.ZM,
 	mp *mpool.MPool) (err error) {
 	defer func() {

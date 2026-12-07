@@ -22,10 +22,8 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/compare"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -219,13 +217,6 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 		}
 
 		if len(ctr.cmps) == 0 {
-			// Comparators share physical slots. The first logical key owns
-			// each slot because a repeated value cannot break its own ties.
-			first := make(map[int32]int, len(ctr.poses))
-			for i := len(ctr.poses) - 1; i >= 0; i-- {
-				first[ctr.poses[i]] = i
-			}
-
 			if ctr.bat == nil {
 				retainedMP, err := ctr.retainedMP(proc)
 				if err != nil {
@@ -238,25 +229,18 @@ func (ctr *container) build(ap *MergeTop, proc *process.Process, analyzer proces
 				}
 			}
 
-			for i := 0; i < len(bat.Vecs); i++ {
-				var desc, nullsLast bool
-				if pos, ok := first[int32(i)]; ok {
-					desc = ap.Fs[pos].Flag&plan.OrderBySpec_DESC != 0
-					if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_FIRST != 0 {
-						nullsLast = false
-					} else if ap.Fs[pos].Flag&plan.OrderBySpec_NULLS_LAST != 0 {
-						nullsLast = true
-					} else {
-						nullsLast = desc
-					}
+			for i, pos := range ctr.poses {
+				desc, nullsLast := colexec.OrderFlags(ap.Fs[i].Flag)
+				cmp, err := vector.NewSQLCompare(*bat.Vecs[pos].GetType(), desc, nullsLast)
+				if err != nil {
+					ctr.cleanOwned(proc, bat)
+					return false, err
 				}
-				ctr.cmps = append(
-					ctr.cmps,
-					compare.NewOrder(*bat.Vecs[i].GetType(), desc, nullsLast),
-				)
+				ctr.cmps = append(ctr.cmps, cmp)
 			}
-
+			ctr.setRetainedKeys()
 		}
+		ctr.setInputKeys(bat)
 
 		if err := ctr.processBatch(ap.ctr.limit, bat, proc); err != nil {
 			ctr.cleanOwned(proc, bat)
@@ -321,7 +305,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 		ctr.bat.AddRowCount(processCount)
 
 		if uint64(len(ctr.sels)) == limit {
-			ctr.sort()
+			heap.Init(ctr)
 		}
 	}
 
@@ -330,14 +314,11 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 	}
 
 	// bat is still have items
-	for i, cmp := range ctr.cmps {
-		cmp.Set(1, bat.Vecs[i])
-	}
 	for i, j := processCount, rowCount; i < j; i++ {
 		rowIdx := int64(i)
-		if ctr.compare(1, 0, rowIdx, ctr.sels[0]) < 0 {
-			for i, cmp := range ctr.cmps {
-				if err := copyCompareRow(cmp, bat.Vecs[i], rowIdx, ctr.sels[0], retainedMP, proc); err != nil {
+		if ctr.cmps.Compare(ctr.inputKeys, rowIdx, ctr.retainedKeys, ctr.sels[0]) < 0 {
+			for i, vec := range ctr.bat.Vecs {
+				if err := vec.Copy(bat.Vecs[i], ctr.sels[0], rowIdx, retainedMP); err != nil {
 					return err
 				}
 			}
@@ -349,10 +330,7 @@ func (ctr *container) processBatch(limit uint64, bat *batch.Batch, proc *process
 
 func (ctr *container) eval(limit uint64, proc *process.Process, analyzer process.Analyzer, result *vm.CallResult) error {
 	if uint64(len(ctr.sels)) < limit {
-		ctr.sort()
-	}
-	for i, cmp := range ctr.cmps {
-		ctr.bat.Vecs[i] = cmp.Vector()
+		heap.Init(ctr)
 	}
 	ordered := ctr.sels[:len(ctr.sels)]
 	for range len(ordered) {
@@ -363,7 +341,7 @@ func (ctr *container) eval(limit uint64, proc *process.Process, analyzer process
 	if err != nil {
 		return err
 	}
-	if err := ctr.bat.Shuffle(ctr.sels, retainedMP); err != nil {
+	if err := ctr.bat.Permute(ctr.sels, retainedMP); err != nil {
 		return err
 	}
 	for i := ctr.n; i < len(ctr.bat.Vecs); i++ {
@@ -391,12 +369,4 @@ func cloneMergeTopBatch(
 		return nil, err
 	}
 	return destination, nil
-}
-
-// do sort work for heap, and result order will be set in container.sels
-func (ctr *container) sort() {
-	for i, cmp := range ctr.cmps {
-		cmp.Set(0, ctr.bat.Vecs[i])
-	}
-	heap.Init(ctr)
 }

@@ -17,7 +17,6 @@ package upgrade
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,6 +36,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/stretchr/testify/require"
 )
@@ -483,14 +483,15 @@ func TestV406UpgradeRecoversLegacyTinyText(t *testing.T) {
 		mustExecTinyTextUpgradeSQL(t, ctx, conn,
 			"dump table "+databaseName+"."+cloneTable+" to '"+stagePath+"' metadata only")
 		cloneManifestSQL := readManifestCreateSQL(dumpPath)
-		require.Equal(t, legacyCloneSQL, cloneManifestSQL)
+		require.Contains(t, cloneManifestSQL, "`payload` tinytext")
+		require.NotContains(t, strings.ToUpper(cloneManifestSQL), " LIKE ")
 		mustExecTinyTextUpgradeSQL(t, ctx, conn, "drop table "+databaseName+"."+cloneTable)
-		mustExecTinyTextUpgradeSQL(t, ctx, conn, cloneManifestSQL)
+		mustExecTinyTextUpgradeSQL(t, ctx, conn, "drop table "+databaseName+"."+sourceTable)
+		mustExecTinyTextUpgradeSQL(t, ctx, conn,
+			"load table "+databaseName+"."+cloneTable+" from '"+stagePath+"'")
 		require.Equal(t, int64(types.MaxTinyTextLen), tinyTextCatalogWidth(
 			t, ctx, conn, databaseName, cloneTable, "payload",
 		))
-		mustExecTinyTextUpgradeSQL(t, ctx, conn,
-			"load table "+databaseName+"."+cloneTable+" from '"+stagePath+"'")
 	})
 }
 

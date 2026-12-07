@@ -53,7 +53,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/logtailreplay"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -740,7 +739,7 @@ type Transaction struct {
 	pkCount              int
 
 	haveDDL             atomic.Bool
-	isCloneTxn          bool
+	isCloneTxn          atomic.Bool
 	loadFiles           map[int]map[string]struct{}
 	loadCleanupTimeout  time.Duration
 	isCCPRTxn           bool
@@ -753,8 +752,12 @@ type Transaction struct {
 }
 
 func (txn *Transaction) SetCloneTxn(snapshot int64) {
-	txn.isCloneTxn = true
+	txn.Lock()
+	defer txn.Unlock()
+	// AddTxn initializes the shared-file trees with a read-then-insert.
+	// Only one table operator may initialize them for this transaction.
 	txn.engine.cloneTxnCache.AddTxn(txn.op.Txn().ID, snapshot)
+	txn.isCloneTxn.Store(true)
 }
 
 // ProtectCloneFiles records pre-existing objects reused by a clone-like write.
@@ -1378,6 +1381,18 @@ func (txn *Transaction) adjustUpdateOrderLocked(writeOffset uint64) error {
 				// a < b
 				return 1
 			}
+			// A clone's row deletes address the imported source objects. Admit
+			// those objects before deletes, while retaining the usual rule that
+			// deletes precede newly inserted rows. Ordinary DML is unchanged.
+			if !aIsCatalog && txn.isCloneTxn.Load() && a.typ <= DELETE && b.typ <= DELETE {
+				aShared, bShared := a.cloneSourceObjects, b.cloneSourceObjects
+				if aShared != bShared {
+					if aShared {
+						return -1
+					}
+					return 1
+				}
+			}
 
 			// (!aIsCatalog && !bIsCatalog) or (aIsCatalog && bIsCatalog)
 			if a.typ == b.typ {
@@ -1427,7 +1442,7 @@ var gcFilesAfterAdmit func()
 func filterGCNamesLocked(
 	e *Engine, txn *Transaction, scope cloneGCScope, names []string,
 ) []string {
-	if !txn.isCloneTxn {
+	if !txn.isCloneTxn.Load() {
 		return names
 	}
 	return slices.DeleteFunc(names, func(name string) bool {
@@ -1458,7 +1473,7 @@ func filterGCNamesLocked(
 // deletes them — exactly the r21/r22 definite-orphan semantics they
 // keep through every retain and handoff path.
 func borrowsCommittedCloneShare(e *Engine, txn *Transaction, name string) bool {
-	if e == nil || !txn.isCloneTxn {
+	if e == nil || !txn.isCloneTxn.Load() {
 		return false
 	}
 	return e.cloneTxnCache.IsSharedFile(txn.op.Txn().ID, name)
@@ -1718,9 +1733,9 @@ func (txn *Transaction) gcObjsByIdxRange(start, end int, scope cloneGCScope) (er
 	return gcFiles(txn, scope, objsName...)
 }
 
-// gcObjsByIdxRangeToOwner selects exactly the same recorded names and
-// applies exactly the same clone/CCPR scoping as gcObjsByIdxRange, but
-// hands them to the engine's lossless unpublished-pending queue instead
+// gcObjsByIdxRangeToOwner selects rollback's object names, applies the same
+// clone/CCPR scoping as gcObjsByIdxRange, and hands them to the engine's
+// lossless unpublished-pending queue instead
 // of submitting them to the GC pool (issue #25590 round-14 review): the
 // statement-rollback and transaction-rollback paths run under the
 // transaction's locks, and with every GC worker parked in stalled
@@ -1731,6 +1746,19 @@ func (txn *Transaction) gcObjsByIdxRange(start, end int, scope cloneGCScope) (er
 // everything until a delete actually succeeds.
 func (txn *Transaction) gcObjsByIdxRangeToOwner(start, end int, scope cloneGCScope) (err error) {
 	objsName := txn.recordedWorkspaceNames(start, end)
+	if start > 0 && len(objsName) > 0 && len(txn.restoreTxnTableFunc) > 0 {
+		// An ALTER can append multiple metadata copies of the same object.
+		// Preserve files referenced by surviving writes and collect each orphan once.
+		seen := make(map[string]struct{})
+		for _, name := range txn.recordedWorkspaceNames(0, start-1) {
+			seen[name] = struct{}{}
+		}
+		objsName = slices.DeleteFunc(objsName, func(name string) bool {
+			_, skip := seen[name]
+			seen[name] = struct{}{}
+			return skip
+		})
+	}
 
 	defer func() {
 		if err != nil {
@@ -1818,7 +1846,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) (err error) {
 		afterEntries  int
 	)
 	defer func() {
-		common.DoIfDebugEnabled(func() {
+		logutil.DoIfDebugEnabled(func() {
 			logutil.Debug(
 				"RollbackLastStatement",
 				zap.String("txn", txn.op.Txn().DebugString()),
@@ -1927,6 +1955,7 @@ func (txn *Transaction) RollbackLastStatement(ctx context.Context) (err error) {
 	for i := len(txn.restoreTxnTableFunc) - 1; i >= 0; i-- {
 		txn.restoreTxnTableFunc[i]()
 	}
+	clear(txn.restoreTxnTableFunc)
 	txn.restoreTxnTableFunc = txn.restoreTxnTableFunc[:0]
 	//rollback the deleted blocks for the current statement.
 	// After an interrupted admission the pending block deletions belong to
@@ -2013,6 +2042,11 @@ type Entry struct {
 
 	// blockName for s3 file
 	fileName string
+	// cloneSourceObjects freezes the source-attachment fact when its file entry
+	// is admitted. Later clones can share more names while another worker sorts
+	// writes; the comparator must not consult that changing cache. This is only
+	// transaction-local ordering metadata, never a wire or persisted field.
+	cloneSourceObjects bool
 	//tuples would be applied to the table which belongs to the tenant(accountId)
 	bat *batch.Batch
 	// attrs names bat's columns, one name per vector. It is the entry's own
@@ -2167,6 +2201,7 @@ type txnTable struct {
 	sync.Mutex
 
 	accountId uint32
+	owner     uint32
 	tableId   uint64
 	version   uint32
 	tableName string

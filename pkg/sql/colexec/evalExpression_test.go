@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/common/refs"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
@@ -192,7 +193,7 @@ func TestMemoExpressionLifecycle(t *testing.T) {
 		require.NoError(t, err)
 		root := executor.(*memoRootExpressionExecutor)
 		require.Len(t, root.states, 1)
-		require.Equal(t, 2, root.states[0].refs)
+		require.Equal(t, refs.LockedCount(2), root.states[0].refs)
 
 		check := func(v *vector.Vector, want int64) {
 			require.Equal(t, types.Type{Oid: types.T_int64, Size: 8}, *v.GetType())
@@ -1369,6 +1370,39 @@ func TestPrivateIntegerArgumentScalarLifecycle(t *testing.T) {
 		}
 	})
 
+}
+
+func TestIffConditionUsesCurrentRowDomain(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	checkExpressionStorageAfterCleanup(t, proc)
+	cond := vector.NewVec(types.T_bool.ToType(), proc.Mp())
+	for i, v := range []bool{false, true, true, false} {
+		require.NoError(t, vector.AppendFixed(cond, v, i == 3, proc.Mp()))
+	}
+	input := testutil.NewBatchWithVectors([]*vector.Vector{cond}, nil)
+	defer input.Clean(proc.Mp())
+	col := &plan.Expr{Typ: types.T_bool.ToType().PlanType(), Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	expr, err := NewExpressionExecutor(proc, bindTestFunction(t, proc, "if", col,
+		makePlan2Int64ConstExprWithType(11), makePlan2Int64ConstExprWithType(22)))
+	require.NoError(t, err)
+	defer expr.Free()
+
+	var partial bitmap.Bitmap
+	require.NoError(t, partial.InitWithSize(4, proc.Mp()))
+	defer partial.Free()
+	partial.Add(1)
+	partial.Add(3)
+	for _, mask := range []*bitmap.Bitmap{nil, &partial, nil} {
+		result, err := expr.Eval(proc, []*batch.Batch{input}, mask)
+		require.NoError(t, err)
+		for i, want := range []int64{22, 11, 11, 22} {
+			inactive := mask != nil && !mask.Contains(uint64(i))
+			require.Equal(t, inactive, result.IsNull(uint64(i)))
+			if !inactive {
+				require.Equal(t, want, vector.GetFixedAtNoTypeCheck[int64](result, i))
+			}
+		}
+	}
 }
 
 func TestFlowControlPreparedParamOnPartialSelection(t *testing.T) {

@@ -13,7 +13,6 @@ package sqlintegration
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -26,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae"
 	"github.com/prometheus/client_golang/prometheus"
@@ -36,7 +36,7 @@ import (
 // Each cell creates and removes its own table and transactions. Stop on the
 // first failure so a failed cell cannot contaminate another cell's fixture.
 func TestInventoryCASBasic(t *testing.T) {
-	withInventoryCASCluster(t, func(c embed.Cluster) {
+	runSQLIntegration(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		db, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
@@ -152,8 +152,13 @@ func inventoryCASOrder(t *testing.T, table string, public bool, isolation pbtxn.
 					tn = cfg.TNCompatible
 				}
 				require.NotNil(t, tn)
-				t.Logf("CAS_CONFIG tn-mode=%s incremental-dedup=%s cn-transfer-threshold=%s", tn.Txn.Mode, tn.Txn.IncrementalDedup, cn.GetServiceConfig().CN.Engine.CNTransferTxnLifespanThreshold)
-				require.Equal(t, "true", tn.Txn.IncrementalDedup)
+				// The embed operator exposes the startup template. TN fills its
+				// defaults on a copy when the service starts.
+				effective := *tn
+				effective.SetDefaultValue()
+				t.Logf("CAS_CONFIG tn-mode=%s incremental-dedup=%s cn-transfer-threshold=%s", effective.Txn.Mode, effective.Txn.IncrementalDedup, cn.GetServiceConfig().CN.Engine.CNTransferTxnLifespanThreshold)
+				require.Equal(t, pbtxn.TxnMode_Pessimistic.String(), effective.Txn.Mode)
+				require.Equal(t, "true", effective.Txn.IncrementalDedup)
 			}
 			return true
 		})
@@ -398,7 +403,8 @@ func withInventoryCASCluster(t *testing.T, fn func(embed.Cluster)) {
 
 func withInventoryCASClusterThreshold(t *testing.T, threshold time.Duration, fn func(embed.Cluster)) {
 	t.Helper()
-	// Custom TN policy and transfer thresholds require a dedicated generation.
+	// Restart, fixture handoff, and nondefault transfer thresholds require a
+	// dedicated generation.
 	// Release the idle canonical fixture first, using its cleanup owner.
 	require.NoError(t, embed.CloseSingleCNBaseClusterTests())
 	c, err := embed.StartTestCluster(embed.WithCNCount(1), embed.WithPreStart(func(s embed.ServiceOperator) {
@@ -429,7 +435,7 @@ func withInventoryCASClusterThreshold(t *testing.T, threshold time.Duration, fn 
 // flight. This control must commit: physical maintenance is not a competing
 // logical epoch update, and transfer must remain enabled.
 func TestInventoryCASRCTransfer(t *testing.T) {
-	withInventoryCASCluster(t, func(c embed.Cluster) {
+	runSQLIntegration(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
@@ -439,6 +445,7 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 		defer db.Close()
 		exec := func(q string) { t.Helper(); _, e := db.ExecContext(ctx, q); require.NoError(t, e) }
 		exec("create database nr_transfer_probe")
+		defer cleanupSQLIntegration(t, cn, "drop database if exists nr_transfer_probe")
 		exec("create table nr_transfer_probe.inventory(id int primary key,epoch int)")
 		exec("insert into nr_transfer_probe.inventory values(1,1)")
 		tc := moruntime.MustGetTestingContext(cn.ServiceID())
@@ -477,11 +484,18 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 		for _, r := range flush.Result {
 			require.Equal(t, "OK", r.ReturnStr)
 		}
+		// A successful TN flush does not mean the CN has applied its logtail.
+		// Wait before COMMIT so the transfer can observe the replaced objects.
+		txnClient := cn.RawService().(cnservice.Service).GetTxnClient()
+		flushFrontier := txnClient.GetLatestCommitTS()
+		require.False(t, flushFrontier.IsEmpty())
+		flushApplied, err := txnClient.WaitLogTailAppliedAt(ctx, flushFrontier)
+		require.NoError(t, err)
+		require.False(t, flushApplied.Less(flushFrontier), "the transfer must see the flushed objects")
 		require.NoError(t, tx.Commit())
 		require.Greater(t, transferCount(), beforeTransfer, "the original delete RowID must actually transfer")
 		// The pooled reader is a different SQL session. The optimistic test
 		// override does not enable CN-wide read-after-commit consistency.
-		txnClient := cn.RawService().(cnservice.Service).GetTxnClient()
 		frontier := txnClient.GetLatestCommitTS()
 		require.False(t, frontier.IsEmpty())
 		applied, err := txnClient.WaitLogTailAppliedAt(ctx, frontier)
@@ -491,13 +505,11 @@ func TestInventoryCASRCTransfer(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "select count(*),max(epoch) from nr_transfer_probe.inventory").Scan(&count, &epoch))
 		require.Equal(t, 1, count)
 		require.Equal(t, 2, epoch)
-		tc.SetTxnModeTestConfig(previous)
-		exec("drop database nr_transfer_probe")
 	})
 }
 
 func TestInventoryCASPessimisticRC(t *testing.T) {
-	withInventoryCASCluster(t, func(c embed.Cluster) {
+	runSQLIntegration(t, func(c embed.Cluster) {
 		cn, err := c.GetCNService(0)
 		require.NoError(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
@@ -507,6 +519,7 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 		defer db.Close()
 		exec := func(q string) { t.Helper(); _, e := db.ExecContext(ctx, q); require.NoError(t, e) }
 		exec("create database nr_pess_probe")
+		defer cleanupSQLIntegration(t, cn, "drop database if exists nr_pess_probe")
 		exec("create table nr_pess_probe.inventory(id int primary key,epoch int)")
 		exec("insert into nr_pess_probe.inventory values(1,1)")
 		// Keep a legitimate SI transaction active across both writer checks.
@@ -570,7 +583,6 @@ func TestInventoryCASPessimisticRC(t *testing.T) {
 		require.NoError(t, db.QueryRowContext(ctx, "select count(*),max(epoch) from nr_pess_probe.inventory").Scan(&count, &epoch))
 		require.Equal(t, 1, count)
 		require.Equal(t, 2, epoch)
-		exec("drop database nr_pess_probe")
 	})
 }
 

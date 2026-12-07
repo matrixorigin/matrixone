@@ -154,12 +154,16 @@ func TestConstructRestrictForCheckConstraintNodes(t *testing.T) {
 	assertExpr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
 		Func: &plan.ObjectRef{ObjName: "_check_constraint_assert"},
 	}}}
+	notNullAssert := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{
+		Func: &plan.ObjectRef{ObjName: "_not_null_assert"},
+	}}}
 	boolExpr := plan2.MakePlan2BoolConstExprWithType(true)
 	for _, testCase := range []struct {
 		node         *plan.Node
 		wantFastPath bool
 	}{
 		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{assertExpr}}, wantFastPath: true},
+		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{notNullAssert}}, wantFastPath: true},
 		{node: &plan.Node{NodeType: plan.Node_ASSERT, FilterList: []*plan.Expr{boolExpr}}},
 		{node: &plan.Node{NodeType: plan.Node_FILTER, FilterList: []*plan.Expr{boolExpr}, FilterIsBarrier: true}},
 	} {
@@ -183,6 +187,41 @@ func TestIdentityProjectionOfChild(t *testing.T) {
 	nonIdentity := plan2.DeepCopyExprList(identity)
 	nonIdentity[1].GetCol().ColPos = 0
 	require.False(t, isIdentityProjectionOfChild(nonIdentity, child))
+}
+
+func TestHashBuildRowSelectionsForMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		kind                               plan.Node_JoinType
+		right, residual, buildOutput, want bool
+	}{
+		{name: "left semi", kind: plan.Node_SEMI},
+		{name: "left anti", kind: plan.Node_ANTI},
+		{name: "right semi tracks matches", kind: plan.Node_SEMI, right: true, want: true},
+		{name: "residual checks build rows", kind: plan.Node_ANTI, residual: true, want: true},
+		{name: "build row projected", kind: plan.Node_SEMI, buildOutput: true, want: true},
+		{name: "inner preserves duplicates", kind: plan.Node_INNER, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := hashjoin.NewArgument()
+			defer j.Release()
+			j.JoinType, j.IsRightJoin = tc.kind, tc.right
+			j.EqConds = [][]*plan.Expr{{makeMarkJoinTestColumn(0, 0, false)}, {makeMarkJoinTestColumn(1, 0, false)}}
+			j.ResultCols = []colexec.ResultPos{colexec.NewResultPos(0, 0)}
+			if tc.buildOutput {
+				j.ResultCols[0] = colexec.NewResultPos(1, 0)
+			}
+			if tc.residual {
+				j.NonEqCond = &plan.Expr{}
+			}
+			b := constructBroadcastHashBuild(j, nil, 1)
+			defer b.Release()
+			sh := constructShuffleHashBuild(&plan.Node{}, j, nil)
+			defer sh.Release()
+			require.Equal(t, tc.want, b.NeedAllocateSels)
+			require.Equal(t, tc.want, sh.NeedAllocateSels)
+		})
+	}
 }
 
 func TestJoinHashBuildTopologyPinsSpillToSingleConsumer(t *testing.T) {

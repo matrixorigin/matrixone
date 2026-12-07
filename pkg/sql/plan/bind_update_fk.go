@@ -56,15 +56,8 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 	targetBranchActivePos []int32,
 	physicalTargetActivePos []int32,
 	deferRepeatedPhysicalTargetMerge bool,
+	orderPos int32,
 ) (int32, int32, *plan.Node, error) {
-	enabled, err := IsForeignKeyChecksEnabled(builder.compCtx)
-	if err != nil {
-		return 0, 0, nil, err
-	}
-	if !enabled {
-		return lastNodeID, selectNodeTag, selectNode, nil
-	}
-
 	targetCountByTableID := make(map[uint64]int)
 	for i, updateCols := range dmlCtx.updateCol2Expr {
 		if len(updateCols) > 0 {
@@ -91,6 +84,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 
 		alias := dmlCtx.aliases[i]
 		var targetSelected *plan.Expr
+		var err error
 		if canonicalRepeatedTarget {
 			var canonicalErr error
 			lastNodeID, selectNodeTag, selectNode, targetSelected, canonicalErr =
@@ -123,6 +117,7 @@ func (builder *QueryBuilder) appendUpdateForeignKeyChecks(
 				targetActivePos:         targetBranchActivePos,
 				targetRowIDPos:          make([]int32, len(dmlCtx.tableDefs)),
 				physicalTargetActivePos: physicalTargetActivePos,
+				explicitOrderPos:        orderPos,
 			}
 			for targetIdx := range selfTargetSelectors.targetRowIDPos {
 				selfTargetSelectors.targetRowIDPos[targetIdx] = -1
@@ -645,6 +640,7 @@ type updateSelfTargetSelectors struct {
 	targetActivePos         []int32
 	targetRowIDPos          []int32
 	physicalTargetActivePos []int32
+	explicitOrderPos        int32
 }
 
 // appendRepeatedPhysicalTargetCanonicalProjection gives FK checks one physical
@@ -842,58 +838,6 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 		}
 	}
 
-	collectAffected := func(
-		parentTableDef *plan.TableDef,
-		changedCols map[uint64]struct{},
-	) ([]updateParentForeignKey, error) {
-		if parentTableDef == nil || len(parentTableDef.RefChildTbls) == 0 || len(changedCols) == 0 {
-			return nil, nil
-		}
-		affected := make([]updateParentForeignKey, 0)
-		visitedChildren := make(map[uint64]struct{}, len(parentTableDef.RefChildTbls))
-		for _, childTableID := range parentTableDef.RefChildTbls {
-			if childTableID == 0 {
-				childTableID = parentTableDef.TblId
-			}
-			if _, visited := visitedChildren[childTableID]; visited {
-				continue
-			}
-			visitedChildren[childTableID] = struct{}{}
-			childObjRef, childTableDef, resolveErr := builder.compCtx.ResolveById(
-				childTableID, bindCtx.snapshot)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			if childTableDef == nil {
-				return nil, moerr.NewInternalErrorf(
-					builder.GetContext(), "foreign-key child table %d not found", childTableID)
-			}
-			for _, fk := range childTableDef.Fkeys {
-				referencesParent := fk.ForeignTbl == parentTableDef.TblId ||
-					(fk.ForeignTbl == 0 && childTableDef.TblId == parentTableDef.TblId)
-				if !referencesParent ||
-					(fk.OnUpdate != plan.ForeignKeyDef_CASCADE && fk.OnUpdate != plan.ForeignKeyDef_SET_NULL) {
-					continue
-				}
-				for _, parentColID := range fk.ForeignCols {
-					if _, changed := changedCols[parentColID]; changed {
-						affected = append(affected, updateParentForeignKey{
-							childObjRef: childObjRef, childTableDef: childTableDef, fk: fk,
-						})
-						break
-					}
-				}
-			}
-		}
-		sort.SliceStable(affected, func(i, j int) bool {
-			if affected[i].childTableDef.TblId != affected[j].childTableDef.TblId {
-				return affected[i].childTableDef.TblId < affected[j].childTableDef.TblId
-			}
-			return affected[i].fk.Name < affected[j].fk.Name
-		})
-		return affected, nil
-	}
-
 	multipleActionsError := func() error {
 		return newRejectedUpdatePlannerRouteError(
 			updateRouteReasonForeignKey,
@@ -908,7 +852,7 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 	) error {
 		handledSelfEdges := make(map[updateForeignKeyActionEdgeKey]struct{})
 		for {
-			affected, collectErr := collectAffected(parentTableDef, changedCols)
+			affected, collectErr := builder.collectUpdateForeignKeyEdges(bindCtx, parentTableDef, changedCols, true)
 			if collectErr != nil {
 				return collectErr
 			}
@@ -938,7 +882,7 @@ func (builder *QueryBuilder) validateDistinctUpdateForeignKeyMutationTargets(
 			}
 		}
 
-		affected, collectErr := collectAffected(parentTableDef, changedCols)
+		affected, collectErr := builder.collectUpdateForeignKeyEdges(bindCtx, parentTableDef, changedCols, true)
 		if collectErr != nil {
 			return collectErr
 		}
@@ -1256,16 +1200,27 @@ func (builder *QueryBuilder) appendUpdateRetagProject(
 }
 
 func (builder *QueryBuilder) collectUpdateParentForeignKeys(
-	bindCtx *BindContext,
-	tableDef *plan.TableDef,
-	alias string,
-	newColName2Idx map[string]int32,
+	bindCtx *BindContext, tableDef *plan.TableDef, alias string, newColName2Idx map[string]int32,
 ) ([]updateParentForeignKey, error) {
-	parentColIDToName := make(map[uint64]string, len(tableDef.Cols))
+	changed := make(map[uint64]struct{})
 	for _, col := range tableDef.Cols {
-		parentColIDToName[col.ColId] = col.Name
+		if _, ok := newColName2Idx[alias+"."+col.Name]; ok {
+			changed[col.ColId] = struct{}{}
+		}
 	}
+	return builder.collectUpdateForeignKeyEdges(bindCtx, tableDef, changed, false)
+}
 
+func mutatesForeignKeyOnUpdate(fk *plan.ForeignKeyDef) bool {
+	return fk.OnUpdate == plan.ForeignKeyDef_CASCADE || fk.OnUpdate == plan.ForeignKeyDef_SET_NULL
+}
+
+func (builder *QueryBuilder) collectUpdateForeignKeyEdges(
+	bindCtx *BindContext, tableDef *plan.TableDef, changed map[uint64]struct{}, mutationsOnly bool,
+) ([]updateParentForeignKey, error) {
+	if tableDef == nil || len(tableDef.RefChildTbls) == 0 || len(changed) == 0 {
+		return nil, nil
+	}
 	affected := make([]updateParentForeignKey, 0)
 	visited := make(map[uint64]struct{}, len(tableDef.RefChildTbls))
 	for _, childTableID := range tableDef.RefChildTbls {
@@ -1295,11 +1250,11 @@ func (builder *QueryBuilder) collectUpdateParentForeignKeys(
 		for _, fk := range childTableDef.Fkeys {
 			referencesCurrentTable := fk.ForeignTbl == tableDef.TblId ||
 				(fk.ForeignTbl == 0 && childTableDef.TblId == tableDef.TblId)
-			if !referencesCurrentTable {
+			if !referencesCurrentTable || mutationsOnly && !mutatesForeignKeyOnUpdate(fk) {
 				continue
 			}
 			for _, parentColID := range fk.ForeignCols {
-				if _, ok := newColName2Idx[alias+"."+parentColIDToName[parentColID]]; ok {
+				if _, ok := changed[parentColID]; ok {
 					affected = append(affected, updateParentForeignKey{
 						childObjRef:   childObjRef,
 						childTableDef: childTableDef,
@@ -1874,6 +1829,7 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		OnList:   joinPreds,
 	}, bindCtx)
 	var selfAffectedRowsExprs []*plan.Expr
+	var explicitOrder *plan.Expr
 	if selfReferencing {
 		// Collapse the child scan and parent transition into one binding before
 		// the explicit-root LEFT join. Keeping the parent value under its old
@@ -2007,6 +1963,11 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		} else {
 			selfAffectedRowsExprs = []*plan.Expr{DeepCopyExpr(matchedRoot)}
 		}
+		if selfTargetSelectors != nil && selfTargetSelectors.explicitOrderPos >= 0 {
+			pos := selfTargetSelectors.explicitOrderPos
+			explicitOrder = GetColExpr(parentNode.ProjectList[pos].Typ, explicitRootTag, pos)
+			explicitOrder.Typ.NotNullable = false
+		}
 		for colPos, col := range childTableDef.Cols {
 			if col.Name == catalog.Row_ID {
 				continue
@@ -2097,6 +2058,11 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 				}},
 			}
 		}
+		if explicitOrder != nil {
+			orderPos := int32(len(mappingProjection))
+			mappingProjection = append(mappingProjection, explicitOrder)
+			explicitOrder = GetColExpr(explicitOrder.Typ, mappingTag, orderPos)
+		}
 		joinNodeID = builder.appendNode(&plan.Node{
 			NodeType:    plan.Node_PROJECT,
 			Children:    []int32{joinNodeID},
@@ -2139,19 +2105,29 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 		}
 	}
 
+	// Retag the explicit ordinal through the same projection as the row
+	// selectors. The LEFT join leaves it NULL on cascade-only rows.
+	selfRowMetadata := selfAffectedRowsExprs
+	if explicitOrder != nil {
+		selfRowMetadata = append(selfRowMetadata, explicitOrder)
+	}
 	var oldChildExprs map[int32]*plan.Expr
-	joinNodeID, childTag, newChildExprs, oldChildExprs, selfAffectedRowsExprs, err =
+	joinNodeID, childTag, newChildExprs, oldChildExprs, selfRowMetadata, err =
 		builder.appendRecursiveUpdateParentMutations(
 			bindCtx,
 			childTableDef,
 			joinNodeID,
 			childTag,
 			newChildExprs,
-			selfAffectedRowsExprs,
+			selfRowMetadata,
 			excludedMutationEdges,
 		)
 	if err != nil {
 		return err
+	}
+	if explicitOrder != nil {
+		explicitOrder = selfRowMetadata[len(selfRowMetadata)-1]
+		selfRowMetadata = selfRowMetadata[:len(selfRowMetadata)-1]
 	}
 	if selfReferencing {
 		if selfRows == nil {
@@ -2186,8 +2162,9 @@ func (builder *QueryBuilder) appendUpdateParentMutation(
 			childTag,
 			newChildExprs,
 			oldChildExprs,
-			selfAffectedRowsExprs,
+			selfRowMetadata,
 			selfTargetSelectors,
+			explicitOrder,
 		)
 		if err == nil {
 			builder.qry.HasForeignKeyAction = true
@@ -2538,6 +2515,7 @@ func (builder *QueryBuilder) appendUpdateSelfMutationRows(
 	oldChildExprs map[int32]*plan.Expr,
 	actionAffectedRowsExprs []*plan.Expr,
 	selfTargetSelectors *updateSelfTargetSelectors,
+	explicitOrder *plan.Expr,
 ) (int32, int32, error) {
 	if len(actionAffectedRowsExprs) == 0 {
 		return 0, 0, moerr.NewInternalError(
@@ -2632,6 +2610,9 @@ func (builder *QueryBuilder) appendUpdateSelfMutationRows(
 	actionProject := make([]*plan.Expr, len(rootProject))
 	for pos, expr := range rootProject {
 		actionProject[pos] = nullUpdateProjectionExpr(expr.Typ)
+	}
+	if explicitOrder != nil {
+		actionProject[selfTargetSelectors.explicitOrderPos] = explicitOrder
 	}
 	for colPos, col := range tableDef.Cols {
 		qualifiedName := alias + "." + col.Name

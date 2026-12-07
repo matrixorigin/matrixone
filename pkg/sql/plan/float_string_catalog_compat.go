@@ -45,7 +45,7 @@ func MigrateLegacyFloatStringTableDef(ctx CompilerContext, def *planpb.TableDef)
 	// This repair may fold stored DEFAULT expressions. A bind-only view probe
 	// needs the relation's column types, not rewritten execution expressions;
 	// the later ordinary compilation performs the repair as usual.
-	if defines.IsIndexMaintenanceViewBinding(ctx.GetContext()) {
+	if defines.IsNoEvaluationViewBinding(ctx.GetContext()) {
 		return nil
 	}
 	var budget *tableDumpBindingBudget
@@ -193,7 +193,7 @@ func rebindLegacyFloatStringExpression(ctx CompilerContext, def *planpb.TableDef
 	ddlScope := tableDumpDDLColumnScope(def)
 	integerDecimal := tableDumpHasIntegerDecimalCoercion(item.expr)
 	decimalPrecision := tableDumpHasLegacyDecimalPrecision(item.expr)
-	for _, parserMode := range tableDumpParserModesForOrigin(item.origin) {
+	for _, parserMode := range TableDumpParserModesForOrigin(item.origin) {
 		if err := ctx.GetContext().Err(); err != nil {
 			return nil, err
 		}

@@ -56,7 +56,8 @@ jobs:
           repository: ${{ github.repository }}
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          sparse-checkout: .github/ci
+          sparse-checkout: |
+            .github/ci
       - uses: actions/github-script@v7
         id: scope
         if: ${{ steps.check_pr_valid.outputs.pull_valid == 'true' && github.base_ref != '3.0-dev' }}
@@ -136,12 +137,12 @@ jobs:
     needs: [preflight]
     if: ${{ needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
     # Only the GitHub-hosted single-group dispatcher uses actions:write.
-    # The pinned reusable workflow narrows every test/collection job to read.
+    # The pinned reusable workflow narrows the test jobs to read.
     permissions:
       contents: read
       actions: write
     # Updating this pin on main rolls out Coverage to eligible main and 4.2-dev PRs together.
-    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@d1dd33c68b25d1c57f0b4d154de98a6f9dbc711d
+    uses: matrixorigin/CI/.github/workflows/coverage-ut.yaml@33a6a3d62e18d65f7b1f881e828ed873733bb13f
     with:
       bvt_generation: ${{ needs.preflight.outputs.generation }}
       enable_4_2_dev: ${{ github.base_ref == '4.2-dev' }}
@@ -204,10 +205,20 @@ jobs:
     name: Matrixone Coverage execution
     needs: [preflight, matrixone-ut-coverage, matrixone-compose-ci, matrixone-standalone-ci]
     if: ${{ !cancelled() && needs.preflight.outputs.pr_valid == 'true' && needs.preflight.outputs.scope == 'full' && github.base_ref != '3.0-dev' }}
-    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@main
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    uses: matrixorigin/CI/.github/workflows/coverage-merge.yaml@33a6a3d62e18d65f7b1f881e828ed873733bb13f
     with:
       prerequisites_ready: ${{ needs.preflight.result == 'success' && needs.matrixone-ut-coverage.result == 'success' && needs.matrixone-ut-coverage.outputs.coverage_ready == 'true' && needs.matrixone-compose-ci.result == 'success' && needs.matrixone-standalone-ci.result == 'success' }}
       expected_bvt_generation: ${{ needs.preflight.outputs.generation }}
+      ut_group_runs: ${{ needs.matrixone-ut-coverage.outputs.ut_group_runs }}
+      coverage_artifact_ids: >-
+        ${{ format('["{0}","{1}","{2}"]',
+            needs.matrixone-compose-ci.outputs.coverage_artifact_id,
+            needs.matrixone-standalone-ci.outputs.coverage_artifact_id,
+            needs.matrixone-ut-coverage.outputs.coverage_artifact_id) }}
     secrets: inherit
 
   # One required check validates the selected suite as an AND gate; failed/cancelled/missing

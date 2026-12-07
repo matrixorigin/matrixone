@@ -86,17 +86,6 @@ func StatsCacheEligible(proc *process.Process, snapshot *plan.Snapshot) bool {
 	return true
 }
 
-// EstimatedRowsInt64 bounds execution hints before converting a float estimate.
-func EstimatedRowsInt64(rows float64) int64 {
-	if math.IsNaN(rows) || rows <= 0 {
-		return 0
-	}
-	if rows >= float64(math.MaxInt64) {
-		return math.MaxInt64
-	}
-	return int64(rows)
-}
-
 func estimatedBlocks(blocks float64) int32 {
 	if blocks >= float64(math.MaxInt32-1) || math.IsInf(blocks, 1) {
 		return math.MaxInt32
@@ -325,7 +314,7 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 				info.ColumnNDVs[i] = info.TableRowCount * rate
 				continue
 			}
-			if GetSortOrder(tableDef, int32(i)) != -1 && overlap < overlapThreshold/2 {
+			if util.GetSortOrder(tableDef, int32(i)) != -1 && overlap < overlapThreshold/2 {
 				info.ColumnNDVs[i] = info.TableRowCount * rate
 				continue
 			}
@@ -354,7 +343,7 @@ func AdjustNDV(info *TableStatsInfo, tableDef *TableDef, s *pb.StatsInfo) {
 			}
 
 			//don't know how to calc ndv, just guess
-			if GetSortOrder(tableDef, int32(i)) > 0 && overlap > overlapThreshold/2 {
+			if util.GetSortOrder(tableDef, int32(i)) > 0 && overlap > overlapThreshold/2 {
 				if info.AccurateObjectNumber > 100 {
 					info.ColumnNDVs[i] /= 80
 				} else {
@@ -1355,15 +1344,155 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
+// Short varlen values are commonly cheaper to fetch with the predicate
+// columns in one I/O. For bounded values, use the logical payload of a full
+// object block instead of a field-width-only cutoff. A 96-byte value in the
+// standard 8192-row block represents 768 KiB, which is large enough to avoid
+// eagerly copying the whole output column for a selective filter. Unbounded
+// payload types are always candidates.
+const lateMaterializationMinVarlenBlockBytes = 768 << 10
+
+// IsLateMaterializationCandidate reports whether a column can benefit from selected-row reads.
+func IsLateMaterializationCandidate(typ plan.Type) bool {
+	switch types.T(typ.Id) {
+	case types.T_text,
+		types.T_blob,
+		types.T_json,
+		types.T_datalink,
+		types.T_geometry,
+		types.T_geometry32,
+		types.T_array_float32,
+		types.T_array_float64,
+		types.T_array_bf16,
+		types.T_array_float16,
+		types.T_array_int8,
+		types.T_array_uint8,
+		types.T_array_float8,
+		types.T_array_float4:
+		return true
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		return typ.Width > 0 &&
+			int64(typ.Width)*int64(objectio.BlockMaxRows) >= lateMaterializationMinVarlenBlockBytes
+	default:
+		return false
+	}
+}
+
+// estimateScanFilterBlockSelectivity returns the scan estimate and the
+// original estimate used to decide whether to retain the pruning predicate.
+// The caller has checked zonemap support for the entire tree.
+func estimateScanFilterBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, builder *QueryBuilder) (scan, pruning float64) {
+	col := extractColRefInFilter(expr)
+	pruning = estimateColumnBlockSelectivity(expr, tableDef, s, col)
+	fn := expr.GetF().GetFunc().GetObjName()
+	if pruning >= 1 || fn != "and" && fn != "or" {
+		return pruning, pruning
+	}
+	colName := tableDef.Cols[col.ColPos].Name
+	// Row selectivity is already a useful proxy for blocks on ordered data.
+	if util.GetSortOrder(tableDef, col.ColPos) >= 0 || getOverlap(s, colName) < overlapThreshold/3 ||
+		!exprOnlyReferencesColumns(expr, col.RelPos, map[int32]struct{}{col.ColPos: {}}) {
+		return pruning, pruning
+	}
+	return max(pruning, estimateScanBranchBlockSelectivity(expr, colName, s, builder)), pruning
+}
+
+// Branches share one column and one zonemap capability check. Compose their
+// estimates without reclassifying the subtrees or recomputing Boolean row estimates.
+func estimateScanBranchBlockSelectivity(expr *plan.Expr, colName string, s *pb.StatsInfo, builder *QueryBuilder) float64 {
+	fn := expr.GetF()
+	op := fn.GetFunc().GetObjName()
+	switch op {
+	case "and":
+		selectivity := 1.0
+		for _, arg := range fn.Args {
+			selectivity = min(selectivity, estimateScanBranchBlockSelectivity(arg, colName, s, builder))
+		}
+		return selectivity
+	case "or":
+		selectivity := 0.0
+		for _, arg := range fn.Args {
+			selectivity += estimateScanBranchBlockSelectivity(arg, colName, s, builder)
+			if selectivity >= 1 {
+				return 1
+			}
+		}
+		return selectivity
+	}
+	if extractColRefInFilter(expr) == nil {
+		return 1
+	}
+	sel := estimateExprSelectivity(expr, builder, s)
+	if op == "between" || op == "in_range" {
+		sel = rangeScanBoundSelectivity(fn, s, colName, sel)
+	}
+	return calcBlockSelectivityUsingShuffleRange(s, colName, expr, sel)
+}
+
+// A block intersects [lo, hi] if blockMax >= lo and blockMin <= hi.
+// Use the more selective bound, just as for the explicit conjunction.
+func rangeScanBoundSelectivity(fn *plan.Function, s *pb.StatsInfo, colName string, fallback float64) float64 {
+	if s == nil || fn.Args[0].GetCol() == nil {
+		return fallback
+	}
+	minValue, hasMin := s.MinValMap[colName]
+	maxValue, hasMax := s.MaxValMap[colName]
+	typ := types.T(fn.Args[0].Typ.Id)
+	lo, hasLo := rangeLiteralAsFloat64(fn.Args[1], typ)
+	hi, hasHi := rangeLiteralAsFloat64(fn.Args[2], typ)
+	if !hasMin || !hasMax || maxValue < minValue || !hasLo || !hasHi || lo > hi {
+		return fallback
+	}
+	var open uint32
+	if lo == hi {
+		if !rangeLiteralsIncreaseOnFloatTie(fn.Args[1], fn.Args[2]) {
+			return fallback
+		}
+		// Both distinct endpoints fall in one statistics bucket. An open
+		// bound cannot exclude that bucket on the strength of its float64 value.
+	} else if len(fn.Args) == 4 {
+		open = fn.Args[3].GetLit().GetU8Val()
+	}
+	lower := estimateIntervalSelectivity(minValue, maxValue, lo, true, open&1 == 0, 0, false, false)
+	upper := estimateIntervalSelectivity(minValue, maxValue, 0, false, false, hi, true, open&2 == 0)
+	return min(lower, upper)
+}
+
+// Both literals have been decoded in the column domain. Only these types can
+// have distinct ordered values with the same float64 representation.
+func rangeLiteralsIncreaseOnFloatTie(lo, hi *plan.Expr) bool {
+	rhs := hi.GetLit()
+	switch lhs := lo.GetLit().Value.(type) {
+	case *plan.Literal_I64Val:
+		return lhs.I64Val < rhs.GetI64Val()
+	case *plan.Literal_U64Val:
+		return lhs.U64Val < rhs.GetU64Val()
+	case *plan.Literal_Timeval:
+		return lhs.Timeval < rhs.GetTimeval()
+	case *plan.Literal_Datetimeval:
+		return lhs.Datetimeval < rhs.GetDatetimeval()
+	case *plan.Literal_Timestampval:
+		return lhs.Timestampval < rhs.GetTimestampval()
+	case *plan.Literal_Decimal64Val, *plan.Literal_Decimal128Val:
+		l, ls, lok := exactDecimalCoefficient(lo)
+		r, rs, rok := exactDecimalCoefficient(hi)
+		return lok && rok && types.CompareDecimal256WithScale(l, r, ls, rs) < 0
+	}
+	return false
+}
+
 // harsh estimate of block selectivity, will improve it in the future
 func estimateFilterBlockSelectivity(ctx context.Context, expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo) float64 {
 	if !ExprIsZonemappable(ctx, expr) {
 		return 1
 	}
-	col := extractColRefInFilter(expr)
+	return estimateColumnBlockSelectivity(expr, tableDef, s, extractColRefInFilter(expr))
+}
+
+func estimateColumnBlockSelectivity(expr *plan.Expr, tableDef *plan.TableDef, s *pb.StatsInfo, col *plan.ColRef) float64 {
 	if col != nil && col.ColPos >= 0 && int(col.ColPos) < len(tableDef.Cols) {
-		sortOrder := GetSortOrder(tableDef, col.ColPos)
-		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr)
+		sortOrder := util.GetSortOrder(tableDef, col.ColPos)
+		blocksel := calcBlockSelectivityUsingShuffleRange(s, tableDef.Cols[col.ColPos].Name, expr, expr.Selectivity)
 		switch sortOrder {
 		case 0:
 			blocksel = math.Min(blocksel, 0.2)
@@ -1624,6 +1753,7 @@ func ReCalcNodeStats(nodeID int32, builder *QueryBuilder, recursive bool, leafNo
 			if outcnt > incnt {
 				outcnt = math.Min(incnt, outcnt*math.Pow(childStats.Selectivity, 0.8))
 			}
+			outcnt = builder.capSingleBindingGroupingSets(node, outcnt)
 			node.Stats.Outcnt = outcnt
 			node.Stats.Cost = incnt + outcnt
 			node.Stats.HashmapStats.HashmapSize = outcnt
@@ -2028,7 +2158,7 @@ func literalUint64ForStats(expr *plan.Expr, builder *QueryBuilder) (uint64, bool
 		return 0, false
 	}
 	value, ok := getLiteralUint64(expr)
-	if !ok && !containsDynamicParam(expr) && !defines.IsIndexMaintenanceViewBinding(builder.GetContext()) {
+	if !ok && !containsDynamicParam(expr) && !defines.IsNoEvaluationViewBinding(builder.GetContext()) {
 		folded, err := ConstantFold(
 			batch.EmptyForConstFoldBatch,
 			DeepCopyExpr(expr),
@@ -2277,21 +2407,24 @@ func calcScanStats(node *plan.Node, builder *QueryBuilder) *plan.Stats {
 	}
 
 	var blockExprList []*plan.Expr
+	ctx := builder.GetContext()
 	for i := range node.FilterList {
 		filter := node.FilterList[i]
-		currentBlockSel := 1.0
+		admitWithoutStats := hint != 2 && (hint == 1 || isSimpleZoneMapFilter(filter) ||
+			strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) || logicalPrefixOnTable(filter.GetF(), node.TableDef))
+		zonemappable := (s != nil || admitWithoutStats) && ExprIsZonemappable(ctx, filter)
+		currentBlockSel, pruningSel := 1.0, 1.0
 		if s != nil {
 			filter.Selectivity = estimateExprSelectivity(filter, builder, s)
-			currentBlockSel = estimateFilterBlockSelectivity(builder.GetContext(), filter, node.TableDef, s)
+			if zonemappable {
+				currentBlockSel, pruningSel = estimateScanFilterBlockSelectivity(filter, node.TableDef, s, builder)
+			}
 			filter.Selectivity = builder.tightenIndexedEquality(node, filter, s.TableCnt)
 		}
-		// overlap/选择率是成本估算，不是普通列缺少可用块统计的证明。
-		// 简单比较仍下推；其余表达式保留既有成本策略及语义安全检查。
-		if hint != 2 && (hint == 1 || isSimpleZoneMapFilter(filter) || currentBlockSel < 1 ||
-			strings.HasPrefix(node.TableDef.Name, catalog.IndexTableNamePrefix) || logicalPrefixOnTable(filter.GetF(), node.TableDef)) &&
-			ExprIsZonemappable(builder.GetContext(), filter) {
+		// A full scan estimate can coexist with useful block-level pruning.
+		if hint != 2 && zonemappable && (admitWithoutStats || pruningSel < 1) {
 			copyOfExpr := DeepCopyExpr(filter)
-			copyOfExpr.Selectivity = currentBlockSel
+			copyOfExpr.Selectivity = pruningSel
 			blockExprList = append(blockExprList, copyOfExpr)
 		}
 		blockSel = andSelectivity(blockSel, currentBlockSel)
@@ -3649,8 +3782,7 @@ func getOverlap(s *pb.StatsInfo, colname string) float64 {
 	return s.ShuffleRangeMap[colname].Overlap
 }
 
-func calcBlockSelectivityUsingShuffleRange(s *pb.StatsInfo, colname string, expr *plan.Expr) float64 {
-	sel := expr.Selectivity
+func calcBlockSelectivityUsingShuffleRange(s *pb.StatsInfo, colname string, expr *plan.Expr, sel float64) float64 {
 	if fn := expr.GetF(); fn != nil {
 		switch fn.Func.ObjName {
 		case "isnull", "is_null", "prefix_eq", "prefix_in", "prefix_between", "prefix_in_range": //special handle

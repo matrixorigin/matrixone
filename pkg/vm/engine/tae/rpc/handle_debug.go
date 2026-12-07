@@ -17,7 +17,6 @@ package rpc
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -39,10 +38,11 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/cmd_util"
 	catalog2 "github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
@@ -279,7 +279,7 @@ func getChangedListFromCheckpoints(
 		readers[i] = logtail.NewCKPReader(
 			ckps[i].GetVersion(),
 			ckps[i].GetLocation(),
-			common.CheckpointAllocator,
+			engine.CheckpointAllocator,
 			h.GetDB().Runtime.Fs,
 		)
 		if err = readers[i].ReadMeta(ctx); err != nil {
@@ -343,7 +343,7 @@ func tryGetChangedListFromTableIDBatch(
 		return
 	}
 
-	reader, err := logtail.NewSyncTableIDReader(tableIDLocations, common.CheckpointAllocator, h.GetDB().Runtime.Fs)
+	reader, err := logtail.NewSyncTableIDReader(tableIDLocations, engine.CheckpointAllocator, h.GetDB().Runtime.Fs)
 	if err != nil {
 		return
 	}
@@ -569,7 +569,7 @@ func (h *Handle) HandleGetChangedTableList(
 	resp.AccIds = append(resp.AccIds, accIds...)
 	resp.DatabaseIds = append(resp.DatabaseIds, dbIds...)
 
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		buf := bytes.Buffer{}
 		for i := range resp.TableIds {
 			buf.WriteString(fmt.Sprintf("%d-%d-%d; ",
@@ -958,7 +958,7 @@ func (h *Handle) HandleInspectTN(
 		}
 	}()
 	args, _ := shlex.Split(req.Operation)
-	common.DoIfDebugEnabled(func() {
+	logutil.DoIfDebugEnabled(func() {
 		logutil.Debug("Inspect", zap.Strings("args", args))
 	})
 	b := &bytes.Buffer{}

@@ -37,7 +37,7 @@ func TestRecoverExistingReplicaWithoutRetiredStore(t *testing.T) {
 	testRecoverExistingReplicaWithoutRetiredStore(t, false)
 }
 
-func TestRecoverConfiguredReplicaAfterTentativeSkipAndTruncation(t *testing.T) {
+func TestRecoverConfiguredReplicaDespiteStaleStartupView(t *testing.T) {
 	testRecoverExistingReplicaWithoutRetiredStore(t, true)
 }
 
@@ -88,7 +88,7 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	readMembership := func(s *Service, shard uint64, expected map[uint64]string) *dragonboat.Membership {
 		t.Helper()
 		var membership *dragonboat.Membership
-		waitForRecovery(t, ctx, "exact Raft membership", 12*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+		waitForRecovery(t, ctx, "exact Raft membership", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 			var err error
 			membership, err = s.store.nh.SyncGetShardMembership(attempt, shard)
 			return err == nil && maps.Equal(membership.Nodes, expected)
@@ -154,13 +154,21 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	open(2)
 	c = services[2]
 	require.True(t, c.store.nh.HasNodeInfo(1, 13))
+	if staleStartupView {
+		// Gossip can omit a newly committed voter. A quorum-backed check
+		// prevents that stale view from permanently skipping its local files.
+		require.False(t, c.store.isSkippedZombie(1, 13))
+		require.True(t, c.store.localReplicaPresent(1, 13))
+		require.NoError(t, c.store.processTruncateLog(ctx))
+		require.True(t, c.store.localReplicaPresent(1, 13))
+		waitForRecovery(t, ctx, "quorum after stale startup view", 12*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
+			_, err := a.store.nh.SyncPropose(attempt, a.store.nh.GetNoOPSession(1), getTestUserEntry())
+			return err == nil
+		})
+		return
+	}
 	_, _, _, err = c.store.nh.GetLeaderID(1)
 	require.ErrorIs(t, err, dragonboat.ErrShardNotFound)
-	if staleStartupView {
-		require.True(t, c.store.isSkippedZombie(1, 13), "the persisted replica must actually be skipped")
-		require.NoError(t, c.store.processTruncateLog(ctx))
-		require.False(t, c.store.localReplicaPresent(1, 13))
-	}
 	attempt, stop := context.WithTimeout(ctx, 500*time.Millisecond)
 	_, err = a.store.nh.SyncPropose(attempt, a.store.nh.GetNoOPSession(1), getTestUserEntry())
 	stop()
@@ -217,12 +225,12 @@ func testRecoverExistingReplicaWithoutRetiredStore(t *testing.T, staleStartupVie
 	}
 	readMembership(c, 1, dataMembers)
 	var next uint64
-	waitForRecovery(t, ctx, "post-recovery write", 10*time.Second, 500*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "post-recovery write", 10*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		result, err := a.store.nh.SyncPropose(attempt, a.store.nh.GetNoOPSession(1), getTestUserEntry())
 		next = result.Value
 		return err == nil && next > old.Value
 	})
-	waitForRecovery(t, ctx, "post-recovery read", 10*time.Second, 300*time.Millisecond, func(attempt context.Context) bool {
+	waitForRecovery(t, ctx, "post-recovery read", 10*time.Second, raftAttemptTimeout, func(attempt context.Context) bool {
 		lsn, err := c.store.getLatestLsn(attempt, 1)
 		return err == nil && lsn >= next
 	})

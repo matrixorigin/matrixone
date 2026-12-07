@@ -803,3 +803,40 @@ func resetChildren(arg *MergeTop, bats []*batch.Batch) {
 	arg.Children = nil
 	arg.AppendChild(op)
 }
+
+// A column that is not a key needs no order: GEOMETRY32 payloads and keys work.
+func TestMergeTopGeometry32(t *testing.T) {
+	typs := []types.Type{types.T_int64.ToType(), types.T_geometry32.ToType()}
+	for _, key := range []int32{0, 1} {
+		expr := newExpression(key)
+		expr.Typ = plan.Type{Id: int32(typs[key].Oid), NotNullable: true}
+		tc := newTestCase(t, typs, 2, []*plan.OrderBySpec{{Expr: expr}})
+		child := colexec.NewMockOperator()
+		tc.arg.Children = nil
+		tc.arg.AppendChild(child)
+		for _, row := range []int64{3, 1, 2} {
+			bat := batch.NewWithSize(2)
+			bat.Vecs[0] = vector.NewVec(typs[0], tc.proc.Mp())
+			bat.Vecs[1] = vector.NewVec(typs[1], tc.proc.Mp())
+			require.NoError(t, vector.AppendFixed(bat.Vecs[0], row, false, tc.proc.Mp()))
+			require.NoError(t, vector.AppendBytes(bat.Vecs[1], bytes.Repeat([]byte{byte(row)}, 40), false, tc.proc.Mp()))
+			bat.SetRowCount(1)
+			child.WithBatchs([]*batch.Batch{bat})
+		}
+		require.NoError(t, tc.arg.Prepare(tc.proc))
+		var got []int64
+		for {
+			result, err := vm.Exec(tc.arg, tc.proc)
+			require.NoError(t, err)
+			if result.Batch == nil {
+				break
+			}
+			got = append(got, vector.MustFixedColNoTypeCheck[int64](result.Batch.Vecs[0])...)
+		}
+		require.Equal(t, []int64{1, 2}, got)
+		tc.arg.Free(tc.proc, false, nil)
+		child.Free(tc.proc, false, nil)
+		tc.proc.Free()
+		require.Zero(t, tc.proc.Mp().CurrNB())
+	}
+}

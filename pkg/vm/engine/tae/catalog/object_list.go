@@ -26,8 +26,8 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/txn/txnbase"
 	"github.com/tidwall/btree"
 	"go.uber.org/zap"
@@ -1263,7 +1263,7 @@ func (l *ObjectList) Show() string {
 	defer it.Release()
 	ret := ""
 	for it.Next() {
-		ret += " " + it.Item().StringWithLevel(common.PPL2) + "\n"
+		ret += " " + it.Item().StringWithLevel(model.PPL2) + "\n"
 	}
 	ret += "objectID_index:\n"
 	for id, index := range l.objectID_index {

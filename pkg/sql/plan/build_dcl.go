@@ -188,11 +188,45 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext, planningInput *Plannin
 			paramTypes = []int32{int32(types.T_varchar)}
 		}
 	}
-	viewSchemas, err := collectPrepareViewSchemas(ctx)
-	if err != nil {
-		return nil, err
+	// SHOW VARIABLES evaluates its WHERE predicate in the frontend from the
+	// stored AST, so its queryless DDL carrier must still advertise the marker
+	// slots recovered from that AST; the frontend substitutes each slot's
+	// bound value at execution time. The LIKE filter formats raw AST text and
+	// cannot consume a marker, so reject that form instead of succeeding with
+	// a silently dropped parameter count.
+	if show, ok := preparedStmt.(*tree.ShowVariables); ok && sourceParameterCount > 0 {
+		if show.Where != nil && show.Like == nil {
+			paramTypes = make([]int32, sourceParameterCount)
+			for i := range paramTypes {
+				paramTypes[i] = int32(types.T_varchar)
+			}
+		} else {
+			return nil, moerr.NewInvalidInput(ctx.GetContext(),
+				"SHOW VARIABLES parameter markers are supported only in the WHERE clause")
+		}
 	}
-	schemas = appendPrepareSchemas(schemas, viewSchemas...)
+	// SHOW COLLATION runs entirely in the frontend from its stored AST and
+	// keeps no query plan here, so its filters cannot bind an EXECUTE
+	// parameter: reject markers instead of succeeding with a silently dropped
+	// parameter count.
+	if _, ok := preparedStmt.(*tree.ShowCollation); ok && sourceParameterCount > 0 {
+		return nil, moerr.NewInvalidInput(ctx.GetContext(),
+			"SHOW COLLATION filters do not support parameter markers")
+	}
+	state, _ := ctx.GetContext().Value(viewSchemaContextKey{}).(*viewSchemaDerivation)
+	ddl := preparePlan.GetDdl()
+	// CREATE/ALTER VIEW collect their bound definition dependencies together
+	// with the DDL target below. The name-only keys cannot resolve private
+	// intermediate Views in the subscriber's catalog.
+	viewDDL := ddl.GetCreateView() != nil || ddl.GetAlterView() != nil
+	if (state != nil && state.planning) ||
+		!viewDDL && !hasPublishedViewReferences(preparePlan.GetQuery()) && !hasPublishedViewReferences(transientQuery) {
+		viewSchemas, err := collectPrepareViewSchemas(ctx)
+		if err != nil {
+			return nil, err
+		}
+		schemas = appendPrepareSchemas(schemas, viewSchemas...)
+	}
 	ddlSchemas, err := collectPrepareDdlSchemas(ctx, preparedStmt, preparePlan)
 	if err != nil {
 		return nil, err
@@ -592,6 +626,20 @@ func collectPrepareDdlSchemas(ctx CompilerContext, stmt tree.Statement, prepareP
 	}
 
 	return schemas, nil
+}
+
+// Published Views already record complete, account-qualified dependencies in
+// the query. Resolving the old name-only View keys again would look for hidden
+// intermediate Views in the subscriber (or open a subscriber's namesake).
+func hasPublishedViewReferences(query *Query) bool {
+	for _, ref := range query.GetViewReferences() {
+		for _, step := range ref.GetViewPath() {
+			if step.GetSubscriptionName() != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func collectPrepareViewSchemas(ctx CompilerContext) ([]*plan.ObjectRef, error) {

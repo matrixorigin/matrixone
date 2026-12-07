@@ -98,6 +98,9 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 		bc.remapOption = parent.remapOption
 		bc.numericCteByName = parent.numericCteByName
 		bc.viewPath = append([]*plan.ViewStep(nil), parent.viewPath...)
+		bc.publishedViewSource = parent.publishedViewSource
+		bc.publishedViewSubscription = parent.publishedViewSubscription
+		bc.publishedViewInPublisherCatalog = parent.publishedViewInPublisherCatalog
 		bc.restoreViewMySQLSpecialTypes = parent.restoreViewMySQLSpecialTypes
 		bc.captureViewStarExpansion = parent.captureViewStarExpansion
 		bc.expandedSelectLists = parent.expandedSelectLists
@@ -213,29 +216,18 @@ func (bc *BindContext) topTag() int32 {
 }
 
 func (bc *BindContext) findCTE(name string) *CTERef {
-	// the cte is masked already, we don't go further
-	if bc.cteState.masked(name) {
-		return nil
-	}
-	if cte, ok := bc.cteByName[name]; ok {
-		if !bc.cteState.masked(name) {
-			return cte
+	for scope := bc; scope != nil; scope = scope.parent {
+		if scope.cteState.masked(name) {
+			return nil
 		}
-	}
-
-	parent := bc.parent
-	for parent != nil {
-		// the cte is masked already, we don't go further
-		if parent.cteState.masked(name) {
-			break
-		}
-		if cte, ok := parent.cteByName[name]; ok {
-			if !parent.cteState.masked(name) {
-				return cte
+		if ref := scope.cteByName[name]; ref != nil {
+			// A plain declaration cannot see itself. Keep looking for a
+			// visible enclosing declaration before falling back to the catalog.
+			if !ref.declaredRecursive && bc.cteInBinding(name, ref) {
+				continue
 			}
+			return ref
 		}
-
-		parent = parent.parent
 	}
 
 	return nil
@@ -246,16 +238,12 @@ func (bc *BindContext) recordCteInBinding(name string, cte CteBindState) {
 	bc.cteState = cte
 }
 
-func (bc *BindContext) cteInBinding(name string) bool {
-	if _, ok := bc.boundCtes[name]; ok {
-		return true
-	}
-	cur := bc.parent
-	for cur != nil {
-		if _, ok := cur.boundCtes[name]; ok {
+func (bc *BindContext) cteInBinding(name string, ref *CTERef) bool {
+	for scope := bc; scope != nil; scope = scope.parent {
+		// Numeric inference sets the active state without recording a binding.
+		if scope.cteState.cte == ref || scope.boundCtes[name] == ref {
 			return true
 		}
-		cur = cur.parent
 	}
 	return false
 }

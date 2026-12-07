@@ -15,11 +15,11 @@
 package schedule
 
 import (
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 

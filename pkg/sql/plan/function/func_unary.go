@@ -67,9 +67,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/functionUtil"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/lengthutf8"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/moarray"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/momath"
 	"github.com/matrixorigin/matrixone/pkg/version"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"golang.org/x/exp/constraints"
@@ -83,13 +80,13 @@ func AbsUInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc
 
 func AbsInt64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[int64, int64](ivecs, result, proc, length, func(v int64) (int64, error) {
-		return momath.AbsSigned[int64](v)
+		return absSigned[int64](v)
 	})
 }
 
 func AbsFloat64(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[float64, float64](ivecs, result, proc, length, func(v float64) (float64, error) {
-		return momath.AbsSigned[float64](v)
+		return absSigned[float64](v)
 	})
 }
 
@@ -213,7 +210,7 @@ func SignDecimal256(ivecs []*vector.Vector, result vector.FunctionResultWrapper,
 func AbsArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToBytesWithErrorCheck(ivecs, result, proc, length, func(in []byte) ([]byte, error) {
 		_in := types.BytesToArray[T](in)
-		_out, err := moarray.Abs(_in)
+		_out, err := arrayAbs(_in)
 		if err != nil {
 			return nil, err
 		}
@@ -273,7 +270,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 			} else {
 				outArrayF32 = outArrayF32[:len(inArrayF32)]
 			}
-			err := moarray.NormalizeL2(inArrayF32, outArrayF32)
+			err := arrayNormalizeL2(inArrayF32, outArrayF32)
 			if err == nil {
 				err = rs.AppendBytes(types.ArrayToBytes[float32](outArrayF32), false)
 			}
@@ -296,7 +293,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 			} else {
 				outArrayF64 = outArrayF64[:len(inArrayF64)]
 			}
-			err := moarray.NormalizeL2(inArrayF64, outArrayF64)
+			err := arrayNormalizeL2(inArrayF64, outArrayF64)
 			if err == nil {
 				err = rs.AppendBytes(types.ArrayToBytes[float64](outArrayF64), false)
 			}
@@ -341,7 +338,7 @@ func NormalizeL2Array[T types.ArrayElement](parameters []*vector.Vector, result 
 func appendNormalizedNarrowArray[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
 	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
 	out := make([]float32, len(in))
-	if err := moarray.NormalizeL2(in, out); err != nil {
+	if err := arrayNormalizeL2(in, out); err != nil {
 		return err
 	}
 	return rs.AppendBytes(types.ArrayToBytes[T](types.FromFloat32Array[T](out)), false)
@@ -356,7 +353,7 @@ func appendNormalizedNarrowArray[T types.ArrayElement](rs *vector.FunctionResult
 func appendNormalizedIntArrayAsFloat32[T types.ArrayElement](rs *vector.FunctionResult[types.Varlena], data []byte) error {
 	in := types.ToFloat32Array[T](types.BytesToArray[T](data))
 	out := make([]float32, len(in))
-	if err := moarray.NormalizeL2(in, out); err != nil {
+	if err := arrayNormalizeL2(in, out); err != nil {
 		return err
 	}
 	return rs.AppendBytes(types.ArrayToBytes[float32](out), false)
@@ -365,14 +362,14 @@ func appendNormalizedIntArrayAsFloat32[T types.ArrayElement](rs *vector.Function
 func L1NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
 		_in := types.BytesToArray[T](in)
-		return moarray.L1Norm(_in)
+		return arrayL1Norm(_in)
 	})
 }
 
 func L2NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (out float64, err error) {
 		_in := types.BytesToArray[T](in)
-		return moarray.L2Norm(_in)
+		return arrayL2Norm(_in)
 	})
 }
 
@@ -380,7 +377,7 @@ func L2NormArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.Func
 // values, which hold every element exactly.
 func L1NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.L1Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arrayL1Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -388,7 +385,7 @@ func L1NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vect
 // values.
 func L2NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.L2Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arrayL2Norm(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -396,7 +393,7 @@ func L2NormNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vect
 // float32 values.
 func SummationNarrowArray[T types.ArrayElement](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (float64, error) {
-		return moarray.Summation(types.ToFloat32Array(types.BytesToArray[T](in)))
+		return arraySummation(types.ToFloat32Array(types.BytesToArray[T](in)))
 	})
 }
 
@@ -411,7 +408,7 @@ func SummationArray[T types.RealNumbers](ivecs []*vector.Vector, result vector.F
 	return opUnaryBytesToFixedWithErrorCheck[float64](ivecs, result, proc, length, func(in []byte) (out float64, err error) {
 		_in := types.BytesToArray[T](in)
 
-		return moarray.Summation[T](_in)
+		return arraySummation[T](_in)
 	})
 }
 
@@ -431,9 +428,9 @@ func SubVectorWith2Args[T types.ArrayElement](ivecs []*vector.Vector, result vec
 		} else {
 			var r []T
 			if s > 0 {
-				r = moarray.SubArrayFromLeft[T](types.BytesToArray[T](v), s-1)
+				r = subArrayFromLeft[T](types.BytesToArray[T](v), s-1)
 			} else if s < 0 {
-				r = moarray.SubArrayFromRight[T](types.BytesToArray[T](v), -s)
+				r = subArrayFromRight[T](types.BytesToArray[T](v), -s)
 			} else {
 				r = []T{}
 			}
@@ -463,9 +460,9 @@ func SubVectorWith3Args[T types.ArrayElement](ivecs []*vector.Vector, result vec
 		} else {
 			var r []T
 			if s > 0 {
-				r = moarray.SubArrayFromLeftWithLength[T](types.BytesToArray[T](in), s-1, l)
+				r = subArrayFromLeftWithLength[T](types.BytesToArray[T](in), s-1, l)
 			} else if s < 0 {
-				r = moarray.SubArrayFromRightWithLength[T](types.BytesToArray[T](in), -s, l)
+				r = subArrayFromRightWithLength[T](types.BytesToArray[T](in), -s, l)
 			} else {
 				r = []T{}
 			}
@@ -924,28 +921,19 @@ func bitCountFromFloat[T constraints.Float](v T, proc *process.Process) (uint64,
 	if val <= float64(math.MinInt64) {
 		return bitCountFromUint64(minInt64BitPattern), nil
 	}
-	//2^63 - 1 = 9223372036854775807
-	//2^64 - 1 = 18446744073709551615
-	// The largest longlong that will fix into a double (LLONG_MAX is not
-	// exactly convertible to double, so for large double x, the test
-	// x <= LLONG_MAX does not guarantee x will fit in a longlong,
-	// and may give a compiler warning). LLONG_MIN is exact.
-
-	// Similar, for ulonglong.
-	const ULLONG_MAX_DOUBLE = 18446744073709549568.0
-
-	if val >= ULLONG_MAX_DOUBLE {
-		return bitCountFromUint64(uint64(math.MaxUint64)), nil
+	// Largest representable double below 2^64. Saturate before converting
+	// to avoid an out-of-range float-to-integer conversion.
+	const maxUint64Double = 18446744073709549568.0
+	if val >= maxUint64Double {
+		return bitCountFromUint64(math.MaxUint64), nil
 	}
-	// MySQL truncates FLOAT/DOUBLE inputs toward zero before counting bits.
-	truncated := math.Trunc(val)
-	// Converting a negative float directly to uint64 is undefined in Go (the
-	// result is implementation-specific: two's-complement on amd64, 0 on arm64),
-	// so route negatives through int64 first and reinterpret the bit pattern.
-	if truncated < 0 {
-		return bitCountFromSignedInt64Pattern(int64(truncated)), nil
+	// Float-to-integer conversion truncates toward zero. Convert negatives
+	// through int64 before reinterpreting their bits; a negative conversion
+	// directly to uint64 is implementation-specific.
+	if val < 0 {
+		return bitCountFromSignedInt64Pattern(int64(val)), nil
 	}
-	return bitCountFromUint64(uint64(truncated)), nil
+	return bitCountFromUint64(uint64(val)), nil
 }
 
 func bitCountFromDecimal64(v types.Decimal64, scale int32) (uint64, error) {
@@ -987,7 +975,66 @@ func BitCountInteger[T constraints.Unsigned | constraints.Signed](ivecs []*vecto
 	})
 }
 
-func BitCountFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+const (
+	// 4.2.8 stored these overload IDs in generated expressions. Their rounding
+	// behavior is part of the persisted definition.
+	BitCountRoundedFloat32Overload = 8
+	BitCountRoundedFloat64Overload = 9
+
+	bitCountTruncatedFloat32Overload  = 15
+	bitCountTruncatedFloat64Overload  = 16
+	BitCountFloat32FieldOverload      = 17
+	BitCountFloat64FieldOverload      = 18
+	BitCountFloat32ExpressionOverload = 19
+	BitCountFloat64ExpressionOverload = 20
+	BitCountFloat64LiteralOverload    = 21
+	BitCountFloat64ParamOverload      = 22
+)
+
+func IsBitCountFloatOverload(overload int32) bool {
+	return overload == BitCountRoundedFloat32Overload || overload == BitCountRoundedFloat64Overload ||
+		overload >= bitCountTruncatedFloat32Overload && overload <= BitCountFloat64ParamOverload
+}
+
+func bitCountFloatField[T constraints.Float](upperBound float64, saturated int64, rowScopedWarning bool) executeLogicOfOverload {
+	return func(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+		warningRows := 1
+		if ivecs[0].IsConst() {
+			// Selection is applied by the expression executor. For a constant
+			// vector the unary loop invokes this callback once for the batch.
+			warningRows = length
+		}
+		return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+			value := float64(v)
+			rounded := math.RoundToEven(value)
+			if rowScopedWarning && (rounded >= upperBound || rounded <= float64(math.MinInt64)) {
+				text := string(util.AppendMySQLFloat(nil, value, 64))
+				for range warningRows {
+					appendIntegerNumericCoercionWarning(proc, text, "", false, true)
+				}
+			}
+			if rounded >= upperBound {
+				return bitCountFromSignedInt64Pattern(saturated), nil
+			}
+			return bitCountFromFloat(rounded, proc)
+		})
+	}
+}
+
+func bitCountFloatExpression[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+		value, err := explicitFloatToInt64(float64(v))
+		return bitCountFromSignedInt64Pattern(value), err
+	})
+}
+
+func bitCountRoundedFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
+		return bitCountFromFloat(math.RoundToEven(float64(v)), proc)
+	})
+}
+
+func bitCountTruncatedFloat[T constraints.Float](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	return opUnaryFixedToFixedWithErrorCheck[T, uint64](ivecs, result, proc, length, func(v T) (uint64, error) {
 		return bitCountFromFloat(v, proc)
 	})
@@ -9749,10 +9796,6 @@ func LengthUTF8(ivecs []*vector.Vector, result vector.FunctionResultWrapper, pro
 		ivecs, result, proc, length, strLengthUTF8Int64, strLengthBinaryInt64)
 }
 
-func strLengthUTF8(xs []byte) uint64 {
-	return lengthutf8.CountUTF8CodePoints(xs)
-}
-
 func strLengthUTF8Int64(xs []byte) int64 {
 	return int64(strLengthUTF8(xs))
 }
@@ -10145,7 +10188,10 @@ func uncompressedLengthResult[Tr types.FixedSizeTExceptStrType](parameters []*ve
 	return nil
 }
 
-const randomBytesMaxLength = 1024
+const (
+	randomBytesMaxLength = 1024
+	randomBytesBatchRows = 256
+)
 
 func randomBytesCheck(_ []overload, inputs []types.Type) checkResult {
 	if len(inputs) != 1 {
@@ -10550,41 +10596,73 @@ func randomBytesWithReader(
 		return err
 	}
 
-	rowCount := uint64(length)
-	for i := uint64(0); i < rowCount; i++ {
-		lenVal, null, err := getLength(i)
-		if err != nil {
-			return err
+	// Read only the bytes needed by a bounded batch, then give each non-NULL
+	// row a disjoint slice. The result vector copies the bytes before reuse.
+	const maxBatchBytes = 32 * 1024
+	var sizes [randomBytesBatchRows]uint16
+	var randomBytes []byte
+	for row := 0; row < length; {
+		count, byteCount := 0, 0
+		var inputErr error
+		limit := min(len(sizes), length-row)
+		for count < limit && byteCount <= maxBatchBytes-randomBytesMaxLength {
+			size, null, err := getLength(uint64(row + count))
+			if err != nil {
+				inputErr = err
+				break
+			}
+			if null {
+				size = 0
+			} else if size < 1 || size > randomBytesMaxLength {
+				inputErr = randomBytesRangeError(proc)
+				break
+			}
+			sizes[count] = uint16(size)
+			byteCount += int(size)
+			count++
 		}
 
-		if null {
-			if err := rs.AppendBytes(nil, true); err != nil {
+		if byteCount > cap(randomBytes) {
+			randomBytes = make([]byte, 0, min(maxBatchBytes, max(byteCount, 2*cap(randomBytes))))
+		}
+		randomBytes = randomBytes[:byteCount]
+		if byteCount > 0 {
+			n, err := read(randomBytes)
+			if err == nil && n != byteCount {
+				err = io.ErrUnexpectedEOF
+			}
+			if err != nil {
+				return moerr.NewInternalErrorf(proc.Ctx, "random_bytes failed to generate %d bytes: %v", byteCount, err)
+			}
+		}
+		if count == 1 {
+			if err := rs.AppendBytes(randomBytes, sizes[0] == 0); err != nil {
 				return err
 			}
-			continue
+		} else if count > 1 {
+			if err := appendRandomBytesBatch(rs, randomBytes, sizes[:count]); err != nil {
+				return err
+			}
 		}
-
-		// MySQL accepts only lengths in the inclusive range [1, 1024]. An
-		// invalid argument is an execution error, not a nullable function
-		// result; otherwise a query can silently return a wrong value or a
-		// partial result for a column containing an invalid length.
-		if lenVal < 1 || lenVal > randomBytesMaxLength {
-			return randomBytesRangeError(proc)
+		// Report an invalid row after processing its valid predecessors.
+		if inputErr != nil {
+			return inputErr
 		}
-
-		// Generate random bytes using crypto/rand
-		randomBytes := make([]byte, lenVal)
-		_, err = read(randomBytes)
-		if err != nil {
-			return moerr.NewInternalErrorf(proc.Ctx, "random_bytes failed to generate %d bytes: %v", lenVal, err)
-		}
-
-		if err := rs.AppendBytes(randomBytes, false); err != nil {
-			return err
-		}
+		row += count
 	}
 
 	return nil
+}
+
+func appendRandomBytesBatch(rs *vector.FunctionResult[types.Varlena], data []byte, sizes []uint16) error {
+	var values [randomBytesBatchRows][]byte
+	var isNull [randomBytesBatchRows]bool
+	for i, size := range sizes {
+		values[i], data = data[:size], data[size:]
+		isNull[i] = size == 0
+	}
+	// RANDOM_BYTES returns a flat BLOB, so no text collation checks are needed.
+	return vector.AppendBytesList(rs.GetResultVector(), values[:len(sizes)], isNull[:len(sizes)], rs.MPool())
 }
 
 // validatePasswordStrength calculates password strength score (0-100)

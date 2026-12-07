@@ -15,15 +15,15 @@
 package mocks
 
 import (
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
 
-var testVectorPool *containers.VectorPool
+var testVectorPool *vector.VectorPool
 
 func init() {
-	testVectorPool = containers.NewVectorPool("for-test", 20)
+	testVectorPool = vector.NewVectorPool("for-test", 20)
 }
 
-func GetTestVectorPool() *containers.VectorPool {
+func GetTestVectorPool() *vector.VectorPool {
 	return testVectorPool
 }

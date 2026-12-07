@@ -17,8 +17,8 @@ package fj
 import (
 	"strings"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 type serviceType string
@@ -32,7 +32,7 @@ const (
 func unmarshalResp(command string, payload []byte, res *PodResponse) {
 	switch command {
 	case fault.ListFault:
-		if err := jsoniter.Unmarshal(payload, &res.ReturnList); err != nil {
+		if err := json.Unmarshal(payload, &res.ReturnList); err != nil {
 			res.ErrorStr = string(payload)
 		}
 	default:

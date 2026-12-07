@@ -15,7 +15,7 @@
 ## 不变量与所有者
 
 1. 对选中的 `N` 个 CN，按 `(ServiceID, PipelineServiceAddress)` 升序生成稳定的执行列表，赋予 `CNIDX=0..N-1`。不修改同一查询供其他扫描使用的原始协调 CN 列表。地址仅在身份缺失或相同时参与排序；选中成员或其身份变化时不承诺归属连续。
-2. 每个持久化对象的分片由现有 `IVFObjectIDHashToRange(full ObjectID, N)` 与 `ShouldSkipObjByShuffle` 决定。完整 ObjectID 而非 SQL 入口或协调 CN 决定分片；排序后的分片编号再映射到 CN。`relationScanner` 在各执行 CN 上把相同的 `CNCNT/CNIDX` 传给隐藏表 `Ranges`，因此每个对象仅归一个 CN；appendable 与 persisted 的同一对象使用同一归属规则。散列不是数据复制或缓存分配协议。
+2. `shuffle.ShouldSkipObject` 对已提交的非 appendable 对象使用 `IVFObjectIDHashToRange(full ObjectID, N)` 选择分片，再按稳定顺序映射到 CN。`relationScanner` 将各执行 CN 的 `CNCNT/CNIDX` 传给隐藏表 `Ranges`，每个对象只由一个 CN 读取。appendable 对象归读取本地 replay 行的 CN，保证各 CN 看到不同 flush 进度时仍只读一次。
 3. 未落盘或事务工作区数据由本地执行路由拥有，与对象分片编号独立。`ScanIdentity.IsRemote` 从真实 `Scope.IsRemote` 产生；本地分片即使编号非零也可收集内存行，远端分片即使编号为零也只收集已提交的持久化数据。单分片、复制读取的元数据/centroid 和需要 membership filter 的路径遵守原有策略；可写工作区、`ForceOneCN` 等保持本地执行。
 4. 执行计划中的分片编号和路由在编译完成后不因探测结果变化而重排。若发送前或接收时发现能力降级，失败并交给上层查询重试机制；不得在已经产生部分结果的同一执行中静默改用另一套对象归属。
 
@@ -46,7 +46,7 @@ MORPC 96 是本变更的部署能力门槛，而非新的持久化编码。执�
 
 ## 验证、验收与尚待决定事项
 
-- 确定性 UT：两/三 CN、不同入口顺序映射出相同 ObjectID owner；每个完整 ObjectID 恰有一个 owner；appendable/persisted 一致；本地非零/远端零的内存行策略；单分片和普通扫描不变。
+- 确定性 UT 覆盖两/三 CN 切换入口时已提交非 appendable 对象的唯一归属、appendable 对象与本地 replay 行的归属，以及本地非零分片、远端零分片、单分片和普通扫描的读取策略。
 - 协议 UT：95 的 coordinator/worker 均回退旧布局，96 双方启用稳定布局；独立探测成功后实际执行 stream 返回 95、未知消息或关闭时不发送 pipeline；同 stream 的 96 响应才放行。未知/失联/取消分别降级或返回取消；嵌套 pipeline、发送前降级、接收端降级、response release 均闭合。
 - 端到端：两个真实嵌入式 CN 的 MySQL 查询，从两入口运行 `Vector Index Scan`，验证 peer 执行、落盘与内存数据、提交和回滚后的完整有序结果。原有 IVF BVT 与 SCA 通过。
 - 规模验收：在实际索引规模和明确 CN 缓存预算下，分别记录固定入口/交替入口的缓存命中、对象存储 I/O、解码、QPS/延迟和每 CN 内存。小样本本地对照不能证明生产规模收益；该项完成前不宣称性能提升倍数。

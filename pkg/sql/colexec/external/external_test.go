@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +42,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/util/csvparser"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/smartystreets/goconvey/convey"
@@ -2692,6 +2692,12 @@ func TestGetColDataEmptyDomains(t *testing.T) {
 		for _, parallel := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/parallel=%v", tc.name, parallel), func(t *testing.T) {
 				col := &plan.ColDef{Name: "v", Typ: plan.Type{Id: int32(tc.oid), Enumvalues: tc.domain}}
+				if tc.oid == types.T_enum {
+					var err error
+					col.Typ.Enumvalues, col.Typ.Charset, err = types.EncodeEnumMembers([]string{""})
+					require.NoError(t, err)
+					col.Typ.EnumCollation = types.EnumCollationGeneralCI
+				}
 				param := &ExternalParam{ExParamConst: ExParamConst{ParallelLoad: parallel, Cols: []*plan.ColDef{col}, Extern: &tree.ExternParam{ExParam: tree.ExParam{ExternType: int32(plan.ExternType_LOAD)}}}, ExParam: ExParam{Fileparam: &ExFileparam{}}}
 				typ := tc.oid.ToType()
 				if parallel {

@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +31,10 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/gc/v3"
+	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
@@ -43,7 +45,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function/ctl"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/ckputil"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/checkpoint"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/logtail"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
@@ -176,10 +177,10 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 			}
 			printMutex.Unlock()
 			fileMutex.Lock()
-			logutil.Info("backup", common.OperationField("copy file"),
-				common.AnyField("copy file size", copySize),
-				common.AnyField("copy file num", copyCount),
-				common.AnyField("total file num", len(files)))
+			logutil.Info("backup", zap.String("operation", "copy file"),
+				zap.Any("copy file size", copySize),
+				zap.Any("copy file num", copyCount),
+				zap.Any("total file num", len(files)))
 			fileMutex.Unlock()
 			time.Sleep(time.Second * 5)
 		}
@@ -286,10 +287,10 @@ func (c backupFileCopier) parallelCopyData(ctx context.Context, srcFs, dstFs fil
 		return nil, firstErr
 	}
 
-	logutil.Info("backup", common.OperationField("copy file"),
-		common.AnyField("copy file size", copySize),
-		common.AnyField("copy file num", copyCount),
-		common.AnyField("total file num", len(files)))
+	logutil.Info("backup", zap.String("operation", "copy file"),
+		zap.Any("copy file size", copySize),
+		zap.Any("copy file num", copyCount),
+		zap.Any("total file num", len(files)))
 	return taeFileList, nil
 }
 
@@ -329,16 +330,16 @@ func execBackup(
 	var loadDuration, copyDuration, reWriteDuration time.Duration
 	var oNames []*objectio.BackupObject
 	parallelNum := getParallelCount(count)
-	logutil.Info("backup", common.OperationField("start backup"),
-		common.AnyField("backup time", backupTime),
-		common.AnyField("checkpoint num", len(names)),
-		common.AnyField("parallel num", parallelNum))
+	logutil.Info("backup", zap.String("operation", "start backup"),
+		zap.Any("backup time", backupTime),
+		zap.Any("checkpoint num", len(names)),
+		zap.Any("parallel num", parallelNum))
 
 	defer func() {
-		logutil.Info("backup", common.OperationField("end backup"),
-			common.AnyField("load checkpoint cost", loadDuration),
-			common.AnyField("copy file cost", copyDuration),
-			common.AnyField("rewrite checkpoint cost", reWriteDuration))
+		logutil.Info("backup", zap.String("operation", "end backup"),
+			zap.Any("load checkpoint cost", loadDuration),
+			zap.Any("copy file cost", copyDuration),
+			zap.Any("rewrite checkpoint cost", reWriteDuration))
 	}()
 	// The special checkpoint is rewritten to its start timestamp. Objects
 	// dropped before that timestamp are absent from the restored snapshot and
@@ -516,7 +517,7 @@ func execBackup(
 		tableIDLocation, _, _, _, err := logtail.SyncTableIDBatchWithHistory(
 			ctx, start, end, time.Duration(end.Physical()), 0,
 			cnLocation, uint32(version), previousTableIDLocation,
-			requiredPreviousEnd, common.CheckpointAllocator, dstFs,
+			requiredPreviousEnd, engine.CheckpointAllocator, dstFs,
 		)
 		if err != nil {
 			return err
@@ -579,7 +580,7 @@ func (c backupFileCopier) copyBackupTableIDHistory(
 	})
 	entries, err := checkpoint.ReadEntriesFromMeta(
 		ctx, sid, ioutil.GetCheckpointDir(), metaFiles[len(metaFiles)-1].GetName(),
-		0, nil, common.CheckpointAllocator, dstFs,
+		0, nil, engine.CheckpointAllocator, dstFs,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -837,7 +838,7 @@ func (c backupFileCopier) copyGCDir(
 	copyFiles := make([]ioutil.TSRangeFile, 0)
 
 	for _, metaFile := range metaFiles {
-		window := gc.NewGCWindow(common.DebugAllocator, srcFs)
+		window := gc.NewGCWindow(engine.DebugAllocator, srcFs)
 		err = window.ReadTable(ctx, metaFile.GetGCFullName(), srcFs)
 		if err != nil {
 			return nil, err
@@ -1247,7 +1248,7 @@ func (mgr *backupProtectionManager) start(protectedTS types.TS) {
 
 	mgr.protectionSet = true
 	logutil.Info("backup: backup protection set",
-		common.AnyField("protected-ts", protectedTS.ToString()))
+		zap.Any("protected-ts", protectedTS.ToString()))
 
 	// Start a ticker to update backup protection periodically
 	mgr.updateTicker = time.NewTicker(backupProtectionUpdateInterval)

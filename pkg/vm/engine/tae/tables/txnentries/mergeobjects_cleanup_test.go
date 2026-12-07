@@ -23,15 +23,15 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db/dbutils"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/model"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/tasks"
 	"github.com/stretchr/testify/require"
 )
 
 type rejectingMergeCleanupScheduler struct{ tasks.TaskScheduler }
 
-func (rejectingMergeCleanupScheduler) ScheduleScopedFn(*tasks.Context, tasks.TaskType, *common.ID, func() error) (tasks.Task, error) {
+func (rejectingMergeCleanupScheduler) ScheduleScopedFn(*tasks.Context, tasks.TaskType, *model.ID, func() error) (tasks.Task, error) {
 	return nil, tasks.ErrSchedule
 }
 

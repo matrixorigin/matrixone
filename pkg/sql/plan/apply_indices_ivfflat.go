@@ -277,6 +277,9 @@ func collectRequiredColumns(
 	}
 
 	for _, expr := range scanNode.FilterList {
+		if isNotNullOnColumn(expr, scanTag, partPos) {
+			continue
+		}
 		collectScanColumnsFromExpr(DeepCopyExpr(expr), scanTag, partPos, origFuncName, vecLitArg, scanNode.TableDef, required)
 	}
 
@@ -301,32 +304,6 @@ func collectProjectedColumns(
 		collectScanColumnsFromExpr(resolved, scanTag, partPos, origFuncName, vecLitArg, scanNode.TableDef, projected)
 	}
 	return projected
-}
-
-// removeIvfCandidateImpliedNotNullFilter removes only a direct IS NOT NULL
-// predicate on the indexed vector column. A synchronous IVF scan never emits
-// a candidate for a NULL vector, so candidate membership already proves this
-// predicate. More complex expressions remain residual filters.
-func removeIvfCandidateImpliedNotNullFilter(
-	filters []*plan.Expr,
-	scanTag, partPos int32,
-) (remaining, removed []*plan.Expr) {
-	remaining = make([]*plan.Expr, 0, len(filters))
-	for _, filter := range filters {
-		if filter == nil {
-			remaining = append(remaining, filter)
-			continue
-		}
-		fn := filter.GetF()
-		if fn != nil && fn.Func != nil && len(fn.Args) == 1 &&
-			(fn.Func.ObjName == "isnotnull" || fn.Func.ObjName == "is_not_null") &&
-			exprIsCol(fn.Args[0], scanTag, partPos) {
-			removed = append(removed, filter)
-			continue
-		}
-		remaining = append(remaining, filter)
-	}
-	return remaining, removed
 }
 
 func collectScanColumnsFromExpr(expr *plan.Expr, scanTag, partPos int32, origFuncName string, vecLitArg *plan.Expr, tableDef *plan.TableDef, out map[string]struct{}) {
@@ -750,9 +727,9 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		return nodeID, err
 	}
 	usePreFilter := ivfCtx.pushdownEnabled
-	if !asyncIndex && !usePreFilter {
+	if !asyncIndex {
 		var removedFilters []*plan.Expr
-		remainingFilters, removedFilters = removeIvfCandidateImpliedNotNullFilter(
+		remainingFilters, removedFilters = splitVectorNotNull(
 			remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 		// colRefCnt was computed before index rewrites. Keep it consistent with
 		// FilterList so the remapper can prune the wide vector column.
@@ -765,8 +742,11 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 			}
 		}
 	}
+	// An async index keeps the vector IS NOT NULL filter on the joined scan, where a
+	// vector set to NULL after the index snapshot is dropped; it decides no plan shape.
+	decisionFilters, _ := splitVectorNotNull(remainingFilters, scanNode.BindingTags[0], ivfCtx.partPos)
 	canIndexOnly := !vecCtx.hasMembership && boundaryProj != nil &&
-		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(remainingFilters) == 0
+		canDoIndexOnlyScan(requiredCols, scanNode.TableDef, includeAwareColumns) && len(decisionFilters) == 0
 	tableFuncIncludeColumns := make([]string, 0, len(includeAwareColumns))
 	if canIndexOnly {
 		for _, col := range includeAwareColumns {
@@ -783,14 +763,14 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	// Both post mode and membership pre mode can discard vector candidates
 	// after the bounded index search. Give either path the same tapered
 	// candidate budget while preserving the semantic outer LIMIT.
-	postFilterOverFetch := len(remainingFilters) > 0
+	postFilterOverFetch := len(decisionFilters) > 0
 
 	// mode=iterative widens in rounds: a search whose filters (if any) all run in the
 	// index search continues its cursor (BucketExpandStep); a membership search widens on
 	// a reader that holds the whole search (ScanOptions.Iterative).
 	iterative := ivfIterativeMode(vectorRankMode(vecCtx))
 	bucketExpandStep := uint64(0)
-	if iterative && !vecCtx.hasMembership && len(remainingFilters) == 0 {
+	if iterative && !vecCtx.hasMembership && len(decisionFilters) == 0 {
 		bucketExpandStep = uint64(max(ivfCtx.nProbe, 1))
 	}
 	typedPreFilters := rebindIvfPreFilters(typedPushdownFilters, scanNode, includeColumns)
@@ -904,7 +884,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 	//   pre-filter:    JOIN(scanNode, SEMI(vectorScan, secondScan))
 	var joinRootID int32
 
-	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(remainingFilters) > 0)
+	pushdownEnabled := vecCtx.hasMembership || (usePreFilter && len(decisionFilters) > 0)
 	scanNode.FilterList = remainingFilters
 
 	if canIndexOnly {
@@ -939,7 +919,7 @@ func (builder *QueryBuilder) applyIndicesForSortUsingIvfflatWithContext(
 		if !asyncIndex {
 			// Only predicates implied by synchronous IVF candidates may be removed.
 			preInput.trimProducerFilters = func(filters []*plan.Expr, tag int32) []*plan.Expr {
-				trimmed, _ := removeIvfCandidateImpliedNotNullFilter(filters, tag, ivfCtx.partPos)
+				trimmed, _ := splitVectorNotNull(filters, tag, ivfCtx.partPos)
 				return trimmed
 			}
 		}
@@ -1097,10 +1077,8 @@ func (builder *QueryBuilder) buildAdaptiveIvfTop(
 		nodeID, vecCtx, multiTableIndex, colRefCnt, idxColMap, autoCtx, false)
 }
 
-// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. The post
-// branch keeps autoCtx, so AUTO's adaptive nprobe and other resolved search
-// parameters survive; re-running prepare after changing RankOption to explicit POST
-// would collapse nprobe back to the session probe_limit.
+// buildAdaptiveIvfTopWithPolicy builds the ivfflat ADAPTIVE_TOP region. Both AUTO
+// index branches keep the resolved probe budget after rewriting their rank modes.
 func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 	nodeID int32,
 	vecCtx *vectorSortContext,
@@ -1116,7 +1094,12 @@ func (builder *QueryBuilder) buildAdaptiveIvfTopWithPolicy(
 				root, postCtx, multiTableIndex, colRefCnt, postMap, autoCtx)
 		},
 		pre: func(root int32, preCtx *vectorSortContext, preMap map[[2]int32]*plan.Expr) (int32, error) {
-			return builder.applyIndicesForSortUsingIvfflat(root, preCtx, multiTableIndex, colRefCnt, preMap)
+			prepared, err := builder.prepareIvfIndexContext(preCtx, multiTableIndex)
+			if err != nil || prepared == nil {
+				return root, err
+			}
+			prepared.nProbe = autoCtx.nProbe
+			return builder.applyIndicesForSortUsingIvfflatWithContext(root, preCtx, multiTableIndex, colRefCnt, preMap, prepared)
 		},
 	}, fallbackOnEmpty)
 }
@@ -1292,6 +1275,14 @@ func replaceColRefTag(expr *plan.Expr, oldTag, newTag int32) {
 	case *plan.Expr_F:
 		for _, arg := range impl.F.Args {
 			replaceColRefTag(arg, oldTag, newTag)
+		}
+	case *plan.Expr_Dependent:
+		// Captures and the outer lhs move with the input row. The comparison
+		// addresses the dependent executor's local lhs/rhs tuple.
+		for _, inputs := range [][]*plan.Expr{impl.Dependent.Inputs, impl.Dependent.Lhs} {
+			for _, input := range inputs {
+				replaceColRefTag(input, oldTag, newTag)
+			}
 		}
 	case *plan.Expr_List:
 		for _, sub := range impl.List.List {

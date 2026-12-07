@@ -16,12 +16,11 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -34,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
@@ -631,7 +631,7 @@ func TestDependentSourceAdmissionBeforeOpen(t *testing.T) {
 	defer generation.Close()
 	require.NoError(t, p.SetExecutionResourceBudgetForTesting(generation))
 	opened := 0
-	failure := errors.New("source open failure")
+	failure := moerr.NewTxnNeedRetry(p.Ctx)
 	factory := dependentSourceFactory(128, func(*process.Process, *mpool.MPool) (vm.Operator, error) {
 		opened++
 		return nil, failure
@@ -653,7 +653,7 @@ func TestDependentSourceAdmissionBeforeOpen(t *testing.T) {
 	require.NoError(t, later.SetExecutionResourceBudgetForTesting(next))
 	for range 2 {
 		source, err = factory(later, nil, nil)
-		require.ErrorIs(t, err, failure)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetry))
 		require.Nil(t, source)
 		require.Zero(t, next.Used())
 	}

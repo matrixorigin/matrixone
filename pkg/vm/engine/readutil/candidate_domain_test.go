@@ -27,7 +27,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
 	"github.com/stretchr/testify/require"
 )
@@ -185,7 +184,7 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 					require.True(t, match, "reader must retain matching block %d", row)
 				}
 				if seek != nil {
-					require.LessOrEqual(t, seek(meta), int(tc.want[0]))
+					require.LessOrEqual(t, mustSeekBlock(t, seek, meta), int(tc.want[0]))
 				}
 				base, err := ConstructBasePKFilter(expr, table, proc.Mp())
 				require.NoError(t, err)
@@ -194,7 +193,7 @@ func TestByteCandidateReaderAndPKResults(t *testing.T) {
 				persisted, err := ConstructBlockPKFilter(false, base, nil)
 				require.NoError(t, err)
 				require.True(t, persisted.Valid)
-				require.Equal(t, tc.want, readSearchRows(persisted.SortedSearchFunc, containers.Vectors{*input}))
+				require.Equal(t, tc.want, readSearchRows(persisted.SortedSearchFunc, []*vector.Vector{input}))
 				if persisted.Cleanup != nil {
 					defer persisted.Cleanup()
 				}

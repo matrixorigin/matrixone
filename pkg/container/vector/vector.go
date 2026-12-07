@@ -24,7 +24,6 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sort"
 	"strings"
 	"unsafe"
 
@@ -35,7 +34,6 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vectorize/shuffle"
 )
 
 const (
@@ -744,6 +742,19 @@ func (v *Vector) SetNull(i uint64) {
 	v.nsp.Add(i)
 }
 
+// TrySetNull is SetNull that returns an error, for a read-only vector or a
+// failure to allocate the null bitmap, instead of panicking.
+func (v *Vector) TrySetNull(i uint64) error {
+	if v.mp == nil {
+		return errVectorReadOnly()
+	}
+	if err := nulls.TryExpand(&v.nsp, int(i)+1); err != nil {
+		return err
+	}
+	v.nsp.Add(i)
+	return nil
+}
+
 func (v *Vector) UnsetNull(i uint64) {
 	v.mustBeWritable()
 	v.nsp.Del(i)
@@ -770,6 +781,24 @@ func SetFixedAtNoTypeCheck[T types.FixedSizeT](v *Vector, idx int, t T) error {
 		return moerr.NewInternalErrorNoCtxf("vector idx out of range: %d > %d", idx, len(vacol))
 	}
 	vacol[idx] = t
+	return nil
+}
+
+// UpdateFixedAt sets row i of v to val and clears its NULL bit. It returns an
+// error for a const or read-only vector, or a row v does not have.
+func UpdateFixedAt[T types.FixedSizeT](v *Vector, i int, val T) error {
+	if v.IsConst() {
+		return moerr.NewInternalErrorNoCtx("update to const vector")
+	}
+	if i < 0 || i >= v.length {
+		return moerr.NewInternalErrorNoCtxf("update of row %d of %d", i, v.length)
+	}
+	if err := SetFixedAtNoTypeCheck(v, i, val); err != nil {
+		return err
+	}
+	if v.nsp.Contains(uint64(i)) {
+		v.UnsetNull(uint64(i))
+	}
 	return nil
 }
 
@@ -901,17 +930,25 @@ func (v *Vector) GetArea() []byte {
 // ranges otherwise. Const vectors never report it, because a broadcast
 // descriptor changes the materialized multiplicity.
 func (v *Vector) VarlenaAreaIsDisjoint() bool {
+	disjoint, _ := v.varlenaAreaUsage()
+	return disjoint
+}
+
+// varlenaAreaUsage returns whether live payloads are disjoint and, if so,
+// their total size. The same scan drives both admission and encoding.
+func (v *Vector) varlenaAreaUsage() (disjoint bool, used uint64) {
 	if v == nil || !v.typ.IsVarlen() || v.IsConst() {
-		return false
+		return false, 0
 	}
-	return varlenaRangesDisjoint(
+	return varlenaRangesUsage(
 		toSliceOfLengthNoTypeCheck[types.Varlena](v, v.length), v.area, &v.nsp)
 }
 
-func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls) bool {
+func varlenaRangesUsage(values []types.Varlena, area []byte, nsp *nulls.Nulls) (bool, uint64) {
 	hasNull := !nsp.IsEmpty()
 	areaLen := uint64(len(area))
 	end := uint64(0)
+	var used uint64
 	var ranges [][2]uint64
 	for i := range values {
 		value := &values[i]
@@ -921,10 +958,14 @@ func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls
 		offset, length := value.OffsetLen()
 		start, stop := uint64(offset), uint64(offset)+uint64(length)
 		if stop > areaLen {
-			return false
+			return false, 0
 		}
 		if length == 0 {
 			continue
+		}
+		used += uint64(length)
+		if used > areaLen {
+			return false, 0
 		}
 		if ranges == nil && start >= end {
 			end = stop
@@ -947,15 +988,15 @@ func varlenaRangesDisjoint(values []types.Varlena, area []byte, nsp *nulls.Nulls
 		ranges = append(ranges, [2]uint64{start, stop})
 	}
 	if ranges == nil {
-		return true
+		return true, used
 	}
 	slices.SortFunc(ranges, func(a, b [2]uint64) int { return cmp.Compare(a[0], b[0]) })
 	for i := 1; i < len(ranges); i++ {
 		if ranges[i][0] < ranges[i-1][1] {
-			return false
+			return false, 0
 		}
 	}
-	return true
+	return true, used
 }
 
 // VarlenaPayloadSize returns the external bytes a selected non-NULL value
@@ -1044,12 +1085,14 @@ func (v *Vector) MarshalBinaryWithBuffer(buf *bytes.Buffer) error {
 // MarshalBinaryPlan is a validated snapshot of one Vector's wire layout. It
 // lets batch writers size once and encode once.
 type MarshalBinaryPlan struct {
-	vector               *Vector
-	size                 int
-	dataLength           uint32
-	areaLength           uint32
-	nullLength           uint32
-	canonicalVarlen      bool
+	vector          *Vector
+	size            int
+	dataLength      uint32
+	areaLength      uint32
+	nullLength      uint32
+	canonicalVarlen bool
+	// Disjoint payloads need no per-row offset or deduplication plan.
+	canonicalDisjoint    bool
 	normalizedVarlenData []byte
 	// zeroNullVarlen asks MarshalToBytes to clear the descriptors of null
 	// rows in place of normalizedVarlenData, which trusted plans skip.
@@ -1103,12 +1146,16 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 	} else if v.IsConstNull() {
 		dataLength = 0
 	}
-	areaLength := uint64(len(v.area))
-	canonicalVarlen := !trusted && v.requiresCanonicalVarlenMarshal(dataLength)
 	if dataLength > uint64(len(v.data)) {
 		return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
 			"vector data is shorter than its marshal length",
 		)
+	}
+	areaLength := uint64(len(v.area))
+	var canonicalVarlen, disjoint bool
+	var used uint64
+	if !trusted {
+		canonicalVarlen, disjoint, used = v.varlenaMarshalState(dataLength)
 	}
 	var canonicalOffset []uint32
 	var canonicalFirst []bool
@@ -1118,42 +1165,42 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 				"varlen vector data is not descriptor aligned",
 			)
 		}
-		areaLength = 0
-		descriptors := MustFixedColNoTypeCheck[types.Varlena](v)
-		if uint64(len(descriptors))*types.VarlenaSize != dataLength {
-			return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-				"varlen vector descriptor count does not match marshal length",
-			)
-		}
-		canonicalOffset = make([]uint32, len(descriptors))
-		canonicalFirst = make([]bool, len(descriptors))
-		type areaSpan struct{ offset, length uint32 }
-		seen := make(map[areaSpan]uint32, len(descriptors))
-		for index := range descriptors {
-			if v.IsNull(uint64(index)) || descriptors[index].IsSmall() {
-				continue
+		if disjoint {
+			// Offsets can be derived while writing; no per-row plan is needed.
+			areaLength = used
+		} else {
+			areaLength = 0
+			descriptors := toSliceOfLengthNoTypeCheck[types.Varlena](v, int(dataLength/types.VarlenaSize))
+			canonicalOffset = make([]uint32, len(descriptors))
+			canonicalFirst = make([]bool, len(descriptors))
+			type areaSpan struct{ offset, length uint32 }
+			seen := make(map[areaSpan]uint32, len(descriptors))
+			for index := range descriptors {
+				if v.IsNull(uint64(index)) || descriptors[index].IsSmall() {
+					continue
+				}
+				offset, length := descriptors[index].OffsetLen()
+				end := uint64(offset) + uint64(length)
+				if end > uint64(len(v.area)) {
+					return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
+						"varlen vector descriptor is outside its area",
+					)
+				}
+				span := areaSpan{offset: offset, length: length}
+				if compactOffset, ok := seen[span]; ok {
+					canonicalOffset[index] = compactOffset
+					continue
+				}
+				if uint64(length) > maxWireBuffer-areaLength {
+					return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
+						"canonical varlen area exceeds marshal format",
+					)
+				}
+				canonicalOffset[index] = uint32(areaLength)
+				canonicalFirst[index] = true
+				seen[span] = uint32(areaLength)
+				areaLength += uint64(length)
 			}
-			offset, length := descriptors[index].OffsetLen()
-			end := uint64(offset) + uint64(length)
-			if end > uint64(len(v.area)) {
-				return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-					"varlen vector descriptor is outside its area",
-				)
-			}
-			span := areaSpan{offset: offset, length: length}
-			if compactOffset, ok := seen[span]; ok {
-				canonicalOffset[index] = compactOffset
-				continue
-			}
-			if uint64(length) > maxWireBuffer-areaLength {
-				return MarshalBinaryPlan{}, moerr.NewInvalidInputNoCtx(
-					"canonical varlen area exceeds marshal format",
-				)
-			}
-			canonicalOffset[index] = uint32(areaLength)
-			canonicalFirst[index] = true
-			seen[span] = uint32(areaLength)
-			areaLength += uint64(length)
 		}
 	}
 	normalizeNullVarlen := false
@@ -1222,6 +1269,7 @@ func (v *Vector) prepareMarshalBinary(trusted bool) (MarshalBinaryPlan, error) {
 		areaLength:           uint32(areaLength),
 		nullLength:           uint32(nullLength),
 		canonicalVarlen:      canonicalVarlen,
+		canonicalDisjoint:    disjoint,
 		normalizedVarlenData: normalizedVarlenData,
 		canonicalOffset:      canonicalOffset,
 		canonicalFirst:       canonicalFirst,
@@ -1233,17 +1281,18 @@ func isVarlenaMarshalType(oid types.T) bool {
 	return vectorTypeOps[oid].varlen
 }
 
-// requiresCanonicalVarlenMarshal keeps the original bulk wire image for an
-// ordinary owned vector whose area layout has already been proven safe. A
-// borrowed/aliased area or a window retaining a larger source area still takes
-// the canonical path so offsets and payload reachability are validated before
-// they are written. Ordinary nullable vectors stay on the bulk path; stale
-// non-small NULL descriptors are normalized by PrepareMarshalBinary.
-func (v *Vector) requiresCanonicalVarlenMarshal(dataLength uint64) bool {
-	if !isVarlenaMarshalType(v.typ.Oid) || dataLength == 0 {
-		return false
+// varlenaMarshalState reports whether canonical encoding is required, whether
+// live payloads are disjoint, and their total size. Borrowed areas with
+// unreferenced bytes and aliased payloads need canonical encoding.
+func (v *Vector) varlenaMarshalState(dataLength uint64) (canonical, disjoint bool, used uint64) {
+	if !isVarlenaMarshalType(v.typ.Oid) {
+		return false, false, 0
 	}
-	return !v.VarlenaAreaIsDisjoint()
+	if dataLength == 0 {
+		return v.IsReadOnly() && len(v.area) != 0, true, 0
+	}
+	disjoint, used = v.varlenaAreaUsage()
+	return !disjoint || v.IsReadOnly() && used != uint64(len(v.area)), disjoint, used
 }
 
 func (v *Vector) MarshalBinarySize() (int, error) {
@@ -1280,16 +1329,23 @@ func (p MarshalBinaryPlan) MarshalTo(w io.Writer) error {
 	}
 	if p.dataLength > 0 {
 		if p.canonicalVarlen {
+			var encoded [types.VarlenaSize]byte
+			var nextOffset uint32
 			for index, descriptor := range MustFixedColNoTypeCheck[types.Varlena](v) {
 				canonical := descriptor
 				if v.IsNull(uint64(index)) {
 					canonical = types.Varlena{}
 				} else if !descriptor.IsSmall() {
 					_, length := descriptor.OffsetLen()
-					canonical.SetOffsetLen(p.canonicalOffset[index], length)
+					if p.canonicalDisjoint {
+						canonical.SetOffsetLen(nextOffset, length)
+						nextOffset += length
+					} else {
+						canonical.SetOffsetLen(p.canonicalOffset[index], length)
+					}
 				}
-				bytes := unsafe.Slice((*byte)(unsafe.Pointer(&canonical)), types.VarlenaSize)
-				if err := types.WriteFull(w, bytes); err != nil {
+				copy(encoded[:], unsafe.Slice((*byte)(unsafe.Pointer(&canonical)), types.VarlenaSize))
+				if err := types.WriteFull(w, encoded[:]); err != nil {
 					return err
 				}
 			}
@@ -1310,7 +1366,7 @@ func (p MarshalBinaryPlan) MarshalTo(w io.Writer) error {
 	if p.areaLength > 0 {
 		if p.canonicalVarlen {
 			for index, descriptor := range MustFixedColNoTypeCheck[types.Varlena](v) {
-				if v.IsNull(uint64(index)) || descriptor.IsSmall() || !p.canonicalFirst[index] {
+				if v.IsNull(uint64(index)) || descriptor.IsSmall() || (!p.canonicalDisjoint && !p.canonicalFirst[index]) {
 					continue
 				}
 				offset, length := descriptor.OffsetLen()
@@ -2363,84 +2419,11 @@ func (v *Vector) ShrinkByMask(sels *bitmap.Bitmap, negate bool, offset uint64, m
 	return nil
 }
 
-// Shuffle use to shrink vectors, sels can be disordered
-func (v *Vector) Shuffle(sels []int64, mp *mpool.MPool) (err error) {
-	if v.IsConst() {
-		if v.typ.Oid == types.T_any {
-			if err := v.checkMP(mp); err != nil {
-				return err
-			}
-			v.length = len(sels)
-		}
-		return nil
-	}
-	// ANY has no value payload; its row metadata still follows the selection.
-	if v.typ.Oid == types.T_any && (v.length == 0 || v.AllNull()) {
-		if err := v.checkMP(mp); err != nil {
-			return err
-		}
-		if err := v.remapShuffleBitmaps(sels, mp); err != nil {
-			return err
-		}
-		v.length = len(sels)
-		return nil
-	}
-	if v.typ.Oid == types.T_any {
-		return moerr.NewNotSupportedNoCtx("non-NULL ANY selection")
-	}
-	ops, ok := opsOf(v)
-	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.Shuffle", v.typ))
-	}
-	err = ops.shuffle(v, sels, mp)
-
-	if err != nil {
-		return err
-	}
-	return err
-}
-
-// ShuffleWithBuf is like Shuffle but reuses a scratch buffer to avoid
-// alloc/free churn when the permutation preserves the element count.
-// buf is grown as needed and retained across calls.
-func (v *Vector) ShuffleWithBuf(sels []int64, mp *mpool.MPool, buf *[]byte) (err error) {
-	if v.IsConst() || v.typ.Oid == types.T_any {
-		return v.Shuffle(sels, mp)
-	}
-	// The reusable buffer is Go-heap storage and therefore has no physical
-	// allocation provenance. Allocation-accounted vectors must use Shuffle,
-	// whose replacement data and bitmap scratch are admitted to their owner.
-	if mp.IsView() {
-		return v.Shuffle(sels, mp)
-	}
-	// Fall back to allocating Shuffle if the selection changes the element
-	// count.
-	if err := v.checkMP(mp); err != nil {
-		return err
-	}
-	if len(sels) != v.length {
-		return v.Shuffle(sels, mp)
-	}
-	return v.shuffleWithBufData(sels, buf)
-}
-
 // trimVectorBitmap drops stale rows left by a previous shortened view.
 func trimVectorBitmap(bitmap *nulls.Nulls, length int) {
 	if uint64(length) < uint64(bitmap.Len()) {
 		nulls.RemoveRange(bitmap, uint64(length), uint64(bitmap.Len()))
 	}
-}
-
-// shuffleWithBufData performs the common payload/bitmap permutation after all
-// fallible metadata preparation, then updates ordering and area properties.
-func (v *Vector) shuffleWithBufData(sels []int64, buf *[]byte) (err error) {
-	ops, ok := opsOf(v)
-	if !ok {
-		panic(fmt.Sprintf("unexpect type %s for function vector.ShuffleWithBuf", v.typ))
-	}
-	err = ops.shuffleWithBuf(v, sels, buf)
-
-	return err
 }
 
 // Copy simply does v[vi] = w[wi]
@@ -2960,6 +2943,14 @@ func getConstSetFunction(typ types.Type, mp *mpool.MPool) func(v, w *Vector, sel
 			}
 			return SetConstFixed(v, ws[sel], length, mp)
 		}
+	case types.T_rune1:
+		return constSetFixedFunc[types.Rune1](mp)
+	case types.T_rune2:
+		return constSetFixedFunc[types.Rune2](mp)
+	case types.T_rune3:
+		return constSetFixedFunc[types.Rune3](mp)
+	case types.T_rune4:
+		return constSetFixedFunc[types.Rune4](mp)
 	case types.T_uuid:
 		return func(v, w *Vector, sel int64, length int) error {
 			if w.IsConstNull() || w.nsp.Contains(uint64(sel)) {
@@ -3088,80 +3079,6 @@ func (v *Vector) UnionNull(mp *mpool.MPool) error {
 		return err
 	}
 	return appendOneFixed(v, 0, true, mp)
-}
-
-// FixedSourceRow identifies an immutable source for a single append call.
-type FixedSourceRow struct {
-	Vec *Vector
-	Row int64
-}
-
-// TryUnionFlatFixedRows copies fixed-size payloads across source vectors without
-// changing their order, including inline CHAR/VARCHAR descriptors. A
-// false result leaves v untouched, allowing the caller to use UnionOne.
-// A true result transfers no source ownership; v owns every copied payload.
-func (v *Vector) TryUnionFlatFixedRows(rows []FixedSourceRow, mp *mpool.MPool) (bool, error) {
-	inlineStrings := v.typ.Oid == types.T_char || v.typ.Oid == types.T_varchar
-	if len(rows) < 2 || mp == nil || v.class != FLAT || v.typ.IsVarlen() && !inlineStrings {
-		return false, nil
-	}
-	size := v.typ.TypeSize()
-	if size <= 0 || rows[0].Vec == nil {
-		return false, nil
-	}
-	hasNulls, hasValues := false, false
-	for _, row := range rows {
-		w := row.Vec
-		if w == nil || w == v || w.class != FLAT || w.typ != v.typ ||
-			row.Row < 0 || row.Row >= int64(w.length) {
-			return false, nil
-		}
-		isNull := !w.nsp.IsEmpty() && w.nsp.Contains(uint64(row.Row))
-		if inlineStrings && !isNull && w.data[int(row.Row)*size] > types.VarlenaInlineSize {
-			return false, nil
-		}
-		hasNulls = hasNulls || isNull
-		hasValues = hasValues || !isNull
-	}
-	oldLen := v.length
-	if err := extendWithBitmaps(v, len(rows), mp, hasNulls && mp.IsView()); err != nil {
-		return true, err
-	}
-	// Keep the nullable path separate: ordinary fixed columns need neither
-	// row-by-row NULL checks nor scalar append/admission work in the gather loop.
-	if hasNulls {
-		for i, row := range rows {
-			if !row.Vec.nsp.IsEmpty() && row.Vec.nsp.Contains(uint64(row.Row)) {
-				v.nsp.Add(uint64(oldLen + i))
-				if inlineStrings {
-					clear(v.data[(oldLen+i)*size : (oldLen+i+1)*size])
-				}
-				continue
-			}
-			dst, src := (oldLen+i)*size, int(row.Row)*size
-			copy(v.data[dst:dst+size], row.Vec.data[src:src+size])
-		}
-	} else {
-		switch size {
-		case 8:
-			for i, row := range rows {
-				*(*uint64)(unsafe.Pointer(&v.data[(oldLen+i)*8])) =
-					*(*uint64)(unsafe.Pointer(&row.Vec.data[row.Row*8]))
-			}
-		case 4:
-			for i, row := range rows {
-				*(*uint32)(unsafe.Pointer(&v.data[(oldLen+i)*4])) =
-					*(*uint32)(unsafe.Pointer(&row.Vec.data[row.Row*4]))
-			}
-		default:
-			for i, row := range rows {
-				dst, src := (oldLen+i)*size, int(row.Row)*size
-				copy(v.data[dst:dst+size], row.Vec.data[src:src+size])
-			}
-		}
-	}
-	v.length = oldLen + len(rows)
-	return true, nil
 }
 
 // It is simply append. the purpose of retention is ease of use
@@ -3304,31 +3221,6 @@ func (v *Vector) Union(w *Vector, sels []int64, mp *mpool.MPool) error {
 	return gatherRows(v, w, sels, mp)
 }
 
-// unionWideFixedSelected handles widths that otherwise require a dynamic copy
-// per row.
-func unionWideFixedSelected(v, w *Vector, oldLen int, sels []int64, width int) {
-	// Bound the byte ranges before constructing typed views. The backing
-	// allocation can contain padding, especially for 12/20/24-byte values.
-	source := w.data[:w.length*width]
-	target := v.data[oldLen*width : (oldLen+len(sels))*width]
-	switch width {
-	case 12:
-		unionFixedSelected[types.TS](target, source, sels)
-	case 16:
-		unionFixedSelected[types.Decimal128](target, source, sels)
-	case 20:
-		unionFixedSelected[types.Blockid](target, source, sels)
-	case 24:
-		unionFixedSelected[types.Rowid](target, source, sels)
-	case 32:
-		unionFixedSelected[types.Decimal256](target, source, sels)
-	default:
-		for i, sel := range sels {
-			copy(target[i*width:(i+1)*width], source[int(sel)*width:(int(sel)+1)*width])
-		}
-	}
-}
-
 // unionFixedSelected copies physical values only. gatherRows owns capacity,
 // logical length and metadata; the representative type has the selected width,
 // but need not be the vector's logical SQL type (e.g. UUID and Decimal128).
@@ -3337,7 +3229,9 @@ func unionFixedSelected[T types.FixedSizeT](target, source []byte, sels []int64)
 	width := int(unsafe.Sizeof(value))
 	src := util.UnsafeSlice[T](unsafe.Pointer(unsafe.SliceData(source)), len(source)/width)
 	dst := util.UnsafeSlice[T](unsafe.Pointer(unsafe.SliceData(target)), len(sels))
-	shuffle.FixedLengthShuffle(src, dst, sels)
+	for i, sel := range sels {
+		dst[i] = src[sel]
+	}
 }
 
 // UnionBatch may partially modify the destination on failure. To preserve it
@@ -3674,6 +3568,14 @@ func (v *Vector) String() string {
 		return vecToString[types.Decimal256](v)
 	case types.T_uuid:
 		return vecToString[types.Uuid](v)
+	case types.T_rune1:
+		return vecToString[types.Rune1](v)
+	case types.T_rune2:
+		return vecToString[types.Rune2](v)
+	case types.T_rune3:
+		return vecToString[types.Rune3](v)
+	case types.T_rune4:
+		return vecToString[types.Rune4](v)
 	case types.T_TS:
 		return vecToString[types.TS](v)
 	case types.T_Rowid:
@@ -4997,93 +4899,6 @@ func removeFixedByMask[T any](vs []T, sels *bitmap.Bitmap, offset uint64) {
 	}
 }
 
-// shuffleWithSortedProof gathers into independent storage while preserving an
-// existing ordering proof only when the selection is nondecreasing.
-func shuffleWithSortedProof[T types.FixedSizeT](src, dst []T, sels []int64, sorted bool) (bool, bool) {
-	if !sorted {
-		shuffle.FixedLengthShuffle(src, dst, sels)
-		return false, false
-	}
-	if len(sels) == 0 {
-		return true, true
-	}
-	start := sels[0]
-	k := 1
-	for k < len(sels) && sels[k] == sels[k-1]+1 {
-		k++
-	}
-	copy(dst[:k], src[start:start+int64(k)])
-	for i := k; i < len(sels); i++ {
-		dst[i] = src[sels[i]]
-		if sels[i] < sels[i-1] {
-			shuffle.FixedLengthShuffle(src, dst[i+1:], sels[i+1:])
-			return false, false
-		}
-	}
-	return true, k == len(sels) && start == 0
-}
-
-// shuffleFixedNoTypeCheck is always used after type check. and we can use ToSliceNoTypeCheck here.
-func shuffleFixedNoTypeCheck[T types.FixedSizeT](v *Vector, sels []int64, mp *mpool.MPool) error {
-	sz := v.typ.TypeSize()
-	olddata := v.data[:v.length*sz]
-	ns := len(sels)
-	var vs []T
-	ToFixedColNoTypeCheck(v, &vs)
-	data, err := v.alloc(mp, ns*v.GetType().TypeSize())
-	if err != nil {
-		return err
-	}
-	ws := util.UnsafeSliceCastToLength[T](data, ns)
-
-	preserved, _ := shuffleWithSortedProof(vs, ws, sels, v.sorted)
-	if err := v.remapShuffleBitmaps(sels, mp); err != nil {
-		mp.Free(data)
-		return err
-	}
-	mp.Free(olddata)
-	v.data = data
-	v.length = ns
-	v.sorted = preserved
-	return nil
-}
-
-// remapShuffleBitmaps preserves Shuffle's arbitrary-selection semantics.
-func (v *Vector) remapShuffleBitmaps(sels []int64, _ *mpool.MPool) error {
-	return nulls.Filter(&v.nsp, sels, false)
-}
-
-// shuffleFixedNoTypeCheckWithBuf permutes elements using a reusable scratch
-// buffer instead of allocating a new data buffer. Only valid when
-// len(sels) == v.length (caller checks).
-func shuffleFixedNoTypeCheckWithBuf[T types.FixedSizeT](v *Vector, sels []int64, buf *[]byte) error {
-	sz := v.typ.TypeSize()
-	ns := len(sels)
-	needed := ns * sz
-
-	if cap(*buf) < needed {
-		*buf = make([]byte, needed)
-	} else {
-		*buf = (*buf)[:needed]
-	}
-
-	var vs []T
-	ToFixedColNoTypeCheck(v, &vs)
-	ws := util.UnsafeSliceCastToLength[T](*buf, ns)
-
-	preserved, identityProven := shuffleWithSortedProof(vs, ws, sels, v.sorted)
-	// Remap the nulls first: it can fail allocating, and v is still intact.
-	if err := nulls.Filter(&v.nsp, sels, false); err != nil {
-		return err
-	}
-	if !identityProven || byteSlicesOverlap(v.data[:needed], *buf) {
-		copy(v.data[:needed], *buf)
-	}
-	v.length = ns
-	v.sorted = preserved
-	return nil
-}
-
 func vecToString[T types.FixedSizeT](v *Vector) string {
 	col := MustFixedColWithTypeCheck[T](v)
 	if len(col) == 1 {
@@ -5666,6 +5481,14 @@ func (v *Vector) GetMinMaxValue() (ok bool, minv, maxv []byte) {
 		minv = types.EncodeFixed(minVal)
 		maxv = types.EncodeFixed(maxVal)
 
+	case types.T_rune1:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune1])
+	case types.T_rune2:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune2])
+	case types.T_rune3:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune3])
+	case types.T_rune4:
+		minv, maxv = minMaxCompared(v, types.RuneCompare[types.Rune4])
 	case types.T_uuid:
 		col := MustFixedColNoTypeCheck[types.Uuid](v)
 		var minVal, maxVal types.Uuid
@@ -5781,888 +5604,95 @@ func (v *Vector) GetMinMaxValue() (ok bool, minv, maxv []byte) {
 	return
 }
 
-func compareOrderedRows[T cmp.Ordered](v *Vector, left, right int) int {
-	return cmp.Compare(GetFixedAtNoTypeCheck[T](v, left), GetFixedAtNoTypeCheck[T](v, right))
-}
-
-// compareFloatRows orders two low-precision float rows (bf16/float16/float8/float4)
-// by widened float VALUE. Raw bits do not order floats (the sign bit inverts), so
-// the values are compared through ToFloat32 with cmp.Compare (NaN-aware ordering).
-func compareFloatRows[T types.LowPrecFloat](v *Vector, left, right int) int {
-	return cmp.Compare(
-		GetFixedAtNoTypeCheck[T](v, left).ToFloat32(),
-		GetFixedAtNoTypeCheck[T](v, right).ToFloat32(),
-	)
-}
-
-func supportsInplaceSort(oid types.T) bool {
-	switch oid {
-	case types.T_bool, types.T_bit,
-		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
-		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
-		types.T_float32, types.T_float64,
-		types.T_bf16, types.T_float16, types.T_float8, types.T_float4,
-		types.T_date, types.T_year, types.T_datetime, types.T_time, types.T_timestamp, types.T_enum,
-		types.T_decimal64, types.T_decimal128, types.T_decimal256,
-		types.T_TS, types.T_uuid, types.T_Rowid,
-		types.T_char, types.T_varchar, types.T_json, types.T_binary, types.T_varbinary,
-		types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32,
-		types.T_array_float32, types.T_array_float64, types.T_array_bf16,
-		types.T_array_float16, types.T_array_int8, types.T_array_uint8:
-		return true
-	default:
-		return false
-	}
-}
-
-func compareVectorRows(v *Vector, left, right int) int {
-	switch v.typ.Oid {
-	case types.T_bool:
-		leftValue, rightValue := GetFixedAtNoTypeCheck[bool](v, left), GetFixedAtNoTypeCheck[bool](v, right)
-		if leftValue == rightValue {
-			return 0
-		}
-		if !leftValue {
-			return -1
-		}
-		return 1
-	case types.T_bit:
-		return compareOrderedRows[uint64](v, left, right)
-	case types.T_int8:
-		return compareOrderedRows[int8](v, left, right)
-	case types.T_int16:
-		return compareOrderedRows[int16](v, left, right)
-	case types.T_int32:
-		return compareOrderedRows[int32](v, left, right)
-	case types.T_int64:
-		return compareOrderedRows[int64](v, left, right)
-	case types.T_uint8:
-		return compareOrderedRows[uint8](v, left, right)
-	case types.T_uint16:
-		return compareOrderedRows[uint16](v, left, right)
-	case types.T_uint32:
-		return compareOrderedRows[uint32](v, left, right)
-	case types.T_uint64:
-		return compareOrderedRows[uint64](v, left, right)
-	case types.T_float32:
-		return compareOrderedRows[float32](v, left, right)
-	case types.T_float64:
-		return compareOrderedRows[float64](v, left, right)
-	case types.T_bf16:
-		return compareFloatRows[types.BF16](v, left, right)
-	case types.T_float16:
-		return compareFloatRows[types.Float16](v, left, right)
-	case types.T_float8:
-		return compareFloatRows[types.Float8](v, left, right)
-	case types.T_float4:
-		return compareFloatRows[types.Float4](v, left, right)
-	case types.T_date:
-		return compareOrderedRows[types.Date](v, left, right)
-	case types.T_year:
-		return compareOrderedRows[types.MoYear](v, left, right)
-	case types.T_datetime:
-		return compareOrderedRows[types.Datetime](v, left, right)
-	case types.T_time:
-		return compareOrderedRows[types.Time](v, left, right)
-	case types.T_timestamp:
-		return compareOrderedRows[types.Timestamp](v, left, right)
-	case types.T_enum:
-		return compareOrderedRows[types.Enum](v, left, right)
-	case types.T_decimal64:
-		return GetFixedAtNoTypeCheck[types.Decimal64](v, left).Compare(
-			GetFixedAtNoTypeCheck[types.Decimal64](v, right))
-	case types.T_decimal128:
-		return GetFixedAtNoTypeCheck[types.Decimal128](v, left).Compare(
-			GetFixedAtNoTypeCheck[types.Decimal128](v, right))
-	case types.T_decimal256:
-		return GetFixedAtNoTypeCheck[types.Decimal256](v, left).Compare(
-			GetFixedAtNoTypeCheck[types.Decimal256](v, right))
-	case types.T_TS:
-		leftValue, rightValue := GetFixedAtNoTypeCheck[types.TS](v, left), GetFixedAtNoTypeCheck[types.TS](v, right)
-		if leftValue.LT(&rightValue) {
-			return -1
-		}
-		if rightValue.LT(&leftValue) {
-			return 1
-		}
-		return 0
-	case types.T_uuid:
-		return GetFixedAtNoTypeCheck[types.Uuid](v, left).Compare(
-			GetFixedAtNoTypeCheck[types.Uuid](v, right))
-	case types.T_Rowid:
-		leftValue, rightValue := GetFixedAtNoTypeCheck[types.Rowid](v, left), GetFixedAtNoTypeCheck[types.Rowid](v, right)
-		if leftValue.LT(&rightValue) {
-			return -1
-		}
-		if rightValue.LT(&leftValue) {
-			return 1
-		}
-		return 0
-	case types.T_array_float32:
-		return types.ArrayCompare[float32](
-			types.BytesToArray[float32](v.GetBytesAt(left)), types.BytesToArray[float32](v.GetBytesAt(right)))
-	case types.T_array_float64:
-		return types.ArrayCompare[float64](
-			types.BytesToArray[float64](v.GetBytesAt(left)), types.BytesToArray[float64](v.GetBytesAt(right)))
-	case types.T_array_bf16:
-		return types.ArrayElementCompare[types.BF16](
-			types.BytesToArray[types.BF16](v.GetBytesAt(left)), types.BytesToArray[types.BF16](v.GetBytesAt(right)))
-	case types.T_array_float16:
-		return types.ArrayElementCompare[types.Float16](
-			types.BytesToArray[types.Float16](v.GetBytesAt(left)), types.BytesToArray[types.Float16](v.GetBytesAt(right)))
-	case types.T_array_int8:
-		return types.ArrayElementCompare[int8](
-			types.BytesToArray[int8](v.GetBytesAt(left)), types.BytesToArray[int8](v.GetBytesAt(right)))
-	case types.T_array_uint8:
-		return types.ArrayElementCompare[uint8](
-			types.BytesToArray[uint8](v.GetBytesAt(left)), types.BytesToArray[uint8](v.GetBytesAt(right)))
-	case types.T_array_float8, types.T_array_float4:
-		return types.CompareBlockScaledFromBytes(v.GetBytesAt(left), v.GetBytesAt(right), false)
-	default:
-		return bytes.Compare(v.GetBytesAt(left), v.GetBytesAt(right))
-	}
-}
-
-type vectorMetadataSorter struct {
-	vector  *Vector
-	varlena []types.Varlena
-}
-
-func (s vectorMetadataSorter) Len() int { return s.vector.length }
-
-func (s vectorMetadataSorter) Less(left, right int) bool {
-	leftNull, rightNull := s.vector.IsNull(uint64(left)), s.vector.IsNull(uint64(right))
-	if leftNull != rightNull {
-		return leftNull
-	}
-	if !leftNull {
-		if order := compareVectorRows(s.vector, left, right); order != 0 {
-			return order < 0
-		}
-	}
-	return false
-}
-
-func setBitmapRow(value *bitmap.Bitmap, row int, enabled bool) {
-	value.Remove(uint64(row))
-	if enabled {
-		value.Add(uint64(row))
-	}
-}
-
-func (s vectorMetadataSorter) Swap(left, right int) {
-	if left == right {
-		return
-	}
-	if s.varlena != nil {
-		s.varlena[left], s.varlena[right] = s.varlena[right], s.varlena[left]
-	} else {
-		leftBytes := s.vector.GetRawBytesAt(left)
-		rightBytes := s.vector.GetRawBytesAt(right)
-		for i := range leftBytes {
-			leftBytes[i], rightBytes[i] = rightBytes[i], leftBytes[i]
-		}
-	}
-	leftNull, rightNull := s.vector.IsNull(uint64(left)), s.vector.IsNull(uint64(right))
-	setBitmapRow(s.vector.nsp.GetBitmap(), left, rightNull)
-	setBitmapRow(s.vector.nsp.GetBitmap(), right, leftNull)
-}
-
-func (v *Vector) sortRowsEquivalent(left, right int) bool {
-	if v.IsNull(uint64(left)) != v.IsNull(uint64(right)) {
-		return false
-	}
-	return v.IsNull(uint64(left)) || compareVectorRows(v, left, right) == 0
-}
-
-func (v *Vector) copySortedRow(destination, source int, varlena []types.Varlena) {
-	if destination == source {
-		return
-	}
-	if varlena != nil {
-		varlena[destination] = varlena[source]
-	} else {
-		copy(v.GetRawBytesAt(destination), v.GetRawBytesAt(source))
-	}
-	setBitmapRow(v.nsp.GetBitmap(), destination, v.IsNull(uint64(source)))
-}
-
-func (v *Vector) inplaceSortRowMetadata(compact bool) bool {
-	if !v.nsp.Any() ||
-		v.IsConst() || !supportsInplaceSort(v.typ.Oid) {
-		return false
-	}
-
-	var varlena []types.Varlena
-	if v.typ.IsVarlen() {
-		varlena = MustFixedColNoTypeCheck[types.Varlena](v)
-	}
-	// Empty external-storage bitmaps need no capacity: swaps only remove false
-	// bits from them. Expanding those bitmaps would panic even though there is no
-	// row metadata to move (runtime-filter vectors commonly use this layout).
-	if !v.nsp.GetBitmap().IsEmpty() {
-		if err := v.nsp.GetBitmap().TryExpandWithSize(v.length); err != nil {
-			panic(err)
-		}
-	}
-	sort.Stable(vectorMetadataSorter{vector: v, varlena: varlena})
-	newLength := v.length
-	if compact && v.length > 1 {
-		write := 1
-		for read := 1; read < v.length; read++ {
-			if v.sortRowsEquivalent(write-1, read) {
-				continue
-			}
-			v.copySortedRow(write, read, varlena)
-			write++
-		}
-		newLength = write
-	}
-	if newLength < v.length {
-		v.nsp.GetBitmap().RemoveRange(uint64(newLength), uint64(v.length))
-		v.length = newLength
-	}
-	v.sorted = true
-	return true
-}
-
-// sortLowPrecFloatCol sorts a low-precision float column (bf16/float16/float8/float4)
-// by widened float value; raw uint bits do not order floats (the sign bit inverts).
-func sortLowPrecFloatCol[T types.LowPrecFloat](v *Vector) {
-	col := MustFixedColNoTypeCheck[T](v)
-	slices.SortFunc(col, func(a, b T) int {
-		return cmp.Compare(a.ToFloat32(), b.ToFloat32())
-	})
-}
-
-// sortAndCompactLowPrecFloatCol sorts by float value then removes value-duplicates
-// in place, returning the compacted length. Equality is by ToFloat32 (so +0/-0
-// collapse and NaN never compacts), matching the native float32
-// slices.Sort+Compact path.
-func sortAndCompactLowPrecFloatCol[T types.LowPrecFloat](v *Vector) int {
-	col := MustFixedColNoTypeCheck[T](v)
-	slices.SortFunc(col, func(a, b T) int {
-		return cmp.Compare(a.ToFloat32(), b.ToFloat32())
-	})
-	return len(slices.CompactFunc(col, func(a, b T) bool {
-		return a.ToFloat32() == b.ToFloat32()
-	}))
-}
-
-// InplaceSortAndCompact prepares writable data and row metadata before sorting.
-// A leased varlen payload can remain readonly: only descriptors are reordered.
-func (v *Vector) InplaceSortAndCompact(mp *mpool.MPool) error {
-	if !supportsInplaceSort(v.typ.Oid) {
-		return nil
-	}
-	if v.IsConst() || v.length <= 1 {
-		v.SetSorted(true)
-		return nil
-	}
-	{
-		if err := v.checkMP(mp); err != nil {
-			return err
-		}
-		if !v.nsp.IsEmpty() {
-			if err := v.ensureNullCapacity(v.length); err != nil {
-				return err
-			}
-		}
-	}
-	if v.inplaceSortRowMetadata(true) {
-		return nil
-	}
-	publishCompactedLength := func(length int) {
-		// Compact already wrote the result into the descriptor prefix. Do not
-		// re-append it: that can require COW/admission, but this API has no pool.
-		v.SetLength(length)
-		v.nsp.Reset()
-		v.sorted = true
-	}
-
-	switch v.GetType().Oid {
-	case types.T_bool:
-		col := MustFixedColNoTypeCheck[bool](v)
-		slices.SortFunc(col, func(a, b bool) int {
-			if a == b {
-				return 0
-			}
-			if !a { // false sorts before true
-				return -1
-			}
-			return 1
-		})
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_bit:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_int8:
-		col := MustFixedColNoTypeCheck[int8](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_int16:
-		col := MustFixedColNoTypeCheck[int16](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_int32:
-		col := MustFixedColNoTypeCheck[int32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_int64:
-		col := MustFixedColNoTypeCheck[int64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_uint8:
-		col := MustFixedColNoTypeCheck[uint8](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_uint16:
-		col := MustFixedColNoTypeCheck[uint16](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_uint32:
-		col := MustFixedColNoTypeCheck[uint32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_uint64:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_float32:
-		col := MustFixedColNoTypeCheck[float32](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_float64:
-		col := MustFixedColNoTypeCheck[float64](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_bf16:
-		if n := sortAndCompactLowPrecFloatCol[types.BF16](v); n != v.length {
-			publishCompactedLength(n)
-		}
-	case types.T_float16:
-		if n := sortAndCompactLowPrecFloatCol[types.Float16](v); n != v.length {
-			publishCompactedLength(n)
-		}
-	case types.T_float8:
-		if n := sortAndCompactLowPrecFloatCol[types.Float8](v); n != v.length {
-			publishCompactedLength(n)
-		}
-	case types.T_float4:
-		if n := sortAndCompactLowPrecFloatCol[types.Float4](v); n != v.length {
-			publishCompactedLength(n)
-		}
-
-	case types.T_date:
-		col := MustFixedColNoTypeCheck[types.Date](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_year:
-		col := MustFixedColNoTypeCheck[types.MoYear](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_datetime:
-		col := MustFixedColNoTypeCheck[types.Datetime](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_time:
-		col := MustFixedColNoTypeCheck[types.Time](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_timestamp:
-		col := MustFixedColNoTypeCheck[types.Timestamp](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_enum:
-		col := MustFixedColNoTypeCheck[types.Enum](v)
-		slices.Sort(col)
-		newCol := slices.Compact(col)
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_decimal64:
-		col := MustFixedColNoTypeCheck[types.Decimal64](v)
-		slices.SortFunc(col, func(a, b types.Decimal64) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal64) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_decimal128:
-		col := MustFixedColNoTypeCheck[types.Decimal128](v)
-		slices.SortFunc(col, func(a, b types.Decimal128) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal128) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_decimal256:
-		col := MustFixedColNoTypeCheck[types.Decimal256](v)
-		slices.SortFunc(col, func(a, b types.Decimal256) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Decimal256) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_TS:
-		col := MustFixedColNoTypeCheck[types.TS](v)
-		slices.SortFunc(col, func(a, b types.TS) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.TS) bool {
-			return a.Equal(&b)
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_uuid:
-		col := MustFixedColNoTypeCheck[types.Uuid](v)
-		slices.SortFunc(col, func(a, b types.Uuid) int {
-			return a.Compare(b)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Uuid) bool {
-			return a.Compare(b) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-	case types.T_Rowid:
-		col := MustFixedColNoTypeCheck[types.Rowid](v)
-		slices.SortFunc(col, func(a, b types.Rowid) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Rowid) bool {
-			return a.EQ(&b)
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_char, types.T_varchar, types.T_json, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return bytes.Compare(a.GetByteSlice(area), b.GetByteSlice(area))
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return bytes.Equal(a.GetByteSlice(area), b.GetByteSlice(area))
-		})
-
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_array_float32:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-
-	case types.T_array_float64:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			)
-		})
-		newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			) == 0
-		})
-		if len(newCol) != len(col) {
-			publishCompactedLength(len(newCol))
-		}
-	case types.T_array_bf16:
-		inplaceSortAndCompactArrayElement[types.BF16](v, publishCompactedLength)
-	case types.T_array_float16:
-		inplaceSortAndCompactArrayElement[types.Float16](v, publishCompactedLength)
-	case types.T_array_int8:
-		inplaceSortAndCompactArrayElement[int8](v, publishCompactedLength)
-	case types.T_array_uint8:
-		inplaceSortAndCompactArrayElement[uint8](v, publishCompactedLength)
-	default:
-		return nil
-	}
-	// Sorting happened even when compaction did not change the vector length.
-	// Keep the metadata invariant aligned with the physical ordering.
-	v.SetSorted(true)
-	return nil
-}
-
-// inplaceSortAndCompactArrayElement sorts+dedups a narrow-typed vector using the
-// float32-bridged comparator (so bf16/f16 order by value, not by raw bits).
-func inplaceSortAndCompactArrayElement[T types.ArrayElement](v *Vector, publishCompactedLength func(int)) {
-	col, area := MustVarlenaRawData(v)
-	sort.Slice(col, func(i, j int) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&col[i], area),
-			types.GetArray[T](&col[j], area),
-		) < 0
-	})
-	newCol := slices.CompactFunc(col, func(a, b types.Varlena) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&a, area),
-			types.GetArray[T](&b, area),
-		) == 0
-	})
-	if len(newCol) != len(col) {
-		publishCompactedLength(len(newCol))
-	}
-}
-
 // InplaceSort orders every supported vector type without compacting duplicate
-// values and marks that order in the vector metadata. Unsupported types remain
-// untouched and unflagged.
+// values and marks that order in the vector metadata. NULL rows come first.
+// Unsupported types remain untouched and unflagged.
 func (v *Vector) InplaceSort(mp *mpool.MPool) error {
-	if !supportsInplaceSort(v.typ.Oid) {
+	return v.inplaceSort(mp, false)
+}
+
+// InplaceSortAndCompact is InplaceSort that also keeps one row per distinct
+// value, and one NULL row.
+func (v *Vector) InplaceSortAndCompact(mp *mpool.MPool) error {
+	return v.inplaceSort(mp, true)
+}
+
+// inplaceSort prepares writable data and row metadata before sorting. A leased
+// varlen payload can remain readonly: only descriptors are reordered.
+func (v *Vector) inplaceSort(mp *mpool.MPool, compact bool) error {
+	ops, ok := opsOf(v)
+	if !ok || ops.sort == nil {
 		return nil
 	}
 	if v.IsConst() || v.length <= 1 {
 		v.SetSorted(true)
 		return nil
 	}
-	{
-		if err := v.checkMP(mp); err != nil {
+	if err := v.checkMP(mp); err != nil {
+		return err
+	}
+	if !v.nsp.IsEmpty() {
+		if err := v.ensureNullCapacity(v.length); err != nil {
 			return err
 		}
-		if !v.nsp.IsEmpty() {
-			if err := v.ensureNullCapacity(v.length); err != nil {
-				return err
-			}
+	}
+	// Compacting already wrote the result into the descriptor prefix. Do not
+	// re-append it: that can require COW/admission.
+	if n := ops.sort(v, compact); n != v.length {
+		v.SetLength(n)
+		if !v.nsp.Any() {
+			v.nsp.Reset()
 		}
-	}
-	if v.inplaceSortRowMetadata(false) {
-		return nil
-	}
-	switch v.GetType().Oid {
-	case types.T_bool:
-		col := MustFixedColNoTypeCheck[bool](v)
-		slices.SortFunc(col, func(a, b bool) int {
-			if a == b {
-				return 0
-			}
-			if !a { // false sorts before true
-				return -1
-			}
-			return 1
-		})
-
-	case types.T_bit:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-
-	case types.T_int8:
-		col := MustFixedColNoTypeCheck[int8](v)
-		slices.Sort(col)
-
-	case types.T_int16:
-		col := MustFixedColNoTypeCheck[int16](v)
-		slices.Sort(col)
-
-	case types.T_int32:
-		col := MustFixedColNoTypeCheck[int32](v)
-		slices.Sort(col)
-
-	case types.T_int64:
-		col := MustFixedColNoTypeCheck[int64](v)
-		slices.Sort(col)
-
-	case types.T_uint8:
-		col := MustFixedColNoTypeCheck[uint8](v)
-		slices.Sort(col)
-
-	case types.T_uint16:
-		col := MustFixedColNoTypeCheck[uint16](v)
-		slices.Sort(col)
-
-	case types.T_uint32:
-		col := MustFixedColNoTypeCheck[uint32](v)
-		slices.Sort(col)
-
-	case types.T_uint64:
-		col := MustFixedColNoTypeCheck[uint64](v)
-		slices.Sort(col)
-
-	case types.T_float32:
-		col := MustFixedColNoTypeCheck[float32](v)
-		slices.Sort(col)
-
-	case types.T_float64:
-		col := MustFixedColNoTypeCheck[float64](v)
-		slices.Sort(col)
-
-	case types.T_bf16:
-		sortLowPrecFloatCol[types.BF16](v)
-	case types.T_float16:
-		sortLowPrecFloatCol[types.Float16](v)
-	case types.T_float8:
-		sortLowPrecFloatCol[types.Float8](v)
-	case types.T_float4:
-		sortLowPrecFloatCol[types.Float4](v)
-
-	case types.T_date:
-		col := MustFixedColNoTypeCheck[types.Date](v)
-		slices.Sort(col)
-
-	case types.T_year:
-		col := MustFixedColNoTypeCheck[types.MoYear](v)
-		slices.Sort(col)
-
-	case types.T_datetime:
-		col := MustFixedColNoTypeCheck[types.Datetime](v)
-		slices.Sort(col)
-
-	case types.T_time:
-		col := MustFixedColNoTypeCheck[types.Time](v)
-		slices.Sort(col)
-
-	case types.T_timestamp:
-		col := MustFixedColNoTypeCheck[types.Timestamp](v)
-		slices.Sort(col)
-
-	case types.T_enum:
-		col := MustFixedColNoTypeCheck[types.Enum](v)
-		slices.Sort(col)
-
-	case types.T_decimal64:
-		col := MustFixedColNoTypeCheck[types.Decimal64](v)
-		slices.SortFunc(col, func(a, b types.Decimal64) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_decimal128:
-		col := MustFixedColNoTypeCheck[types.Decimal128](v)
-		slices.SortFunc(col, func(a, b types.Decimal128) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_decimal256:
-		col := MustFixedColNoTypeCheck[types.Decimal256](v)
-		slices.SortFunc(col, func(a, b types.Decimal256) int {
-			if a.Less(b) {
-				return -1
-			}
-			if b.Less(a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_TS:
-		col := MustFixedColNoTypeCheck[types.TS](v)
-		slices.SortFunc(col, func(a, b types.TS) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_uuid:
-		col := MustFixedColNoTypeCheck[types.Uuid](v)
-		slices.SortFunc(col, func(a, b types.Uuid) int {
-			return a.Compare(b)
-		})
-
-	case types.T_Rowid:
-		col := MustFixedColNoTypeCheck[types.Rowid](v)
-		slices.SortFunc(col, func(a, b types.Rowid) int {
-			if a.LT(&b) {
-				return -1
-			}
-			if b.LT(&a) {
-				return 1
-			}
-			return 0
-		})
-
-	case types.T_char, types.T_varchar, types.T_json, types.T_binary, types.T_varbinary, types.T_blob, types.T_text, types.T_datalink, types.T_geometry, types.T_geometry32:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return bytes.Compare(a.GetByteSlice(area), b.GetByteSlice(area))
-		})
-
-	case types.T_array_float32:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float32](
-				types.GetArray[float32](&a, area),
-				types.GetArray[float32](&b, area),
-			)
-		})
-	case types.T_array_float64:
-		col, area := MustVarlenaRawData(v)
-		slices.SortFunc(col, func(a, b types.Varlena) int {
-			return types.ArrayCompare[float64](
-				types.GetArray[float64](&a, area),
-				types.GetArray[float64](&b, area),
-			)
-		})
-	case types.T_array_bf16:
-		sortArrayElement[types.BF16](v)
-	case types.T_array_float16:
-		sortArrayElement[types.Float16](v)
-	case types.T_array_int8:
-		sortArrayElement[int8](v)
-	case types.T_array_uint8:
-		sortArrayElement[uint8](v)
-	default:
-		return nil
 	}
 	v.SetSorted(true)
 	return nil
 }
 
-// sortArrayElement sorts a narrow-typed vector in place using the
-// float32-bridged comparator.
-func sortArrayElement[T types.ArrayElement](v *Vector) {
-	col, area := MustVarlenaRawData(v)
-	sort.Slice(col, func(i, j int) bool {
-		return types.ArrayElementCompare[T](
-			types.GetArray[T](&col[i], area),
-			types.GetArray[T](&col[j], area),
-		) < 0
+// sortColumn sorts the values of the non-null rows of v, a flat vector of T,
+// and leaves them after its NULL rows. It returns the number of rows. With
+// compact, which removes adjacent equal values as slices.Compact does, it also
+// keeps one NULL row of several. The caller sets the length of v.
+func sortColumn[T any](v *Vector, sort func([]T), compact func([]T) []T) int {
+	col := MustFixedColNoTypeCheck[T](v)
+	if !v.nsp.Any() {
+		sort(col)
+		if compact != nil {
+			col = compact(col)
+		}
+		return len(col)
+	}
+	n := 0
+	for i := range col {
+		if !v.nsp.Contains(uint64(i)) {
+			col[n] = col[i]
+			n++
+		}
+	}
+	vals, nullCnt := col[:n], len(col)-n
+	sort(vals)
+	if compact != nil {
+		vals = compact(vals)
+		nullCnt = min(nullCnt, 1)
+	}
+	copy(col[nullCnt:], vals)
+	clear(col[:nullCnt])
+	// inplaceSort reserved the bitmap's words, so this does not allocate.
+	nsp := v.nsp.GetBitmap()
+	nsp.RemoveRange(0, uint64(nsp.Len()))
+	if nullCnt > 0 {
+		v.nsp.AddRange(0, uint64(nullCnt))
+	}
+	return nullCnt + len(vals)
+}
+
+// sortColumnFunc is sortColumn with values ordered, and equal, by compare.
+func sortColumnFunc[T any](v *Vector, compact bool, compare func(x, y T) int) int {
+	sort := func(col []T) { slices.SortFunc(col, compare) }
+	if !compact {
+		return sortColumn(v, sort, nil)
+	}
+	return sortColumn(v, sort, func(col []T) []T {
+		return slices.CompactFunc(col, func(x, y T) bool { return compare(x, y) == 0 })
 	})
 }
 

@@ -101,6 +101,12 @@ func (b *baseBinder) bindIntegerSourceAst(ast tree.Expr, depth int32, target typ
 	if err != nil {
 		return nil, err
 	}
+	// an integer argument parses a RuneX source as its CHAR / VARCHAR text
+	if promoted, err := promoteRuneArguments(b.GetContext(), name, []*Expr{source}); err != nil {
+		return nil, err
+	} else {
+		source = promoted[0]
+	}
 	if name == "char" && source.GetP() != nil && types.T(source.Typ.Id).IsMySQLString() &&
 		preparedBindingState(b.GetContext()) != nil {
 		if _, direct := unwrapParenExpr(ast).(*tree.ParamExpr); direct {
@@ -416,6 +422,16 @@ func bindIntegerSelector(ctx context.Context, args []*Expr, bitSources bool) (*E
 		}
 	}
 	return BindFuncExprImplByPlanExpr(ctx, "case", args)
+}
+
+func usesReleasedIntegerArguments(ctx context.Context, name string) bool {
+	switch name {
+	case "format", "makedate", "maketime":
+		return function.LegacySpecialConsumers(ctx)
+	case "random_bytes":
+		return function.V42TableDumpBinding(ctx)
+	}
+	return false
 }
 
 func bindIntegerFunctionArguments(ctx context.Context, name string, args []*Expr) ([]*Expr, error) {

@@ -18,14 +18,14 @@ import (
 	"bytes"
 	"sync"
 
+	"github.com/matrixorigin/matrixone/pkg/container/linkedlist"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
 )
 
 type MVCCChain[T txnif.MVCCNode[T]] struct {
 	*sync.RWMutex
-	MVCC      *common.GenericSortedDList[T]
+	MVCC      *linkedlist.GenericSortedDList[T]
 	comparefn func(T, T) int
 	zero      T
 }
@@ -35,7 +35,7 @@ func NewMVCCChain[T txnif.MVCCNode[T]](comparefn func(T, T) int, rwlocker *sync.
 		rwlocker = new(sync.RWMutex)
 	}
 	return MVCCChain[T]{
-		MVCC:      common.NewGenericSortedDList(comparefn),
+		MVCC:      linkedlist.NewGenericSortedDList(comparefn),
 		RWMutex:   rwlocker,
 		comparefn: comparefn,
 	}
@@ -45,7 +45,7 @@ func (be *MVCCChain[T]) DepthLocked() int {
 }
 func (be *MVCCChain[T]) StringLocked() string {
 	var w bytes.Buffer
-	it := common.NewGenericSortedDListIt(nil, be.MVCC, false)
+	it := linkedlist.NewGenericSortedDListIt(nil, be.MVCC, false)
 	for it.Valid() {
 		version := it.Get().GetPayload()
 		_, _ = w.WriteString(" -> ")
@@ -62,7 +62,7 @@ func (be *MVCCChain[T]) GetPrepareTsLocked() types.TS {
 
 func (be *MVCCChain[T]) GetTxnLocked() txnif.TxnReader { return be.GetLatestNodeLocked().GetTxn() }
 
-func (be *MVCCChain[T]) InsertLocked(vun T) (node *common.GenericDLNode[T]) {
+func (be *MVCCChain[T]) InsertLocked(vun T) (node *linkedlist.GenericDLNode[T]) {
 	un := vun
 	node = be.MVCC.Insert(un)
 	return
@@ -87,7 +87,7 @@ func (be *MVCCChain[T]) GetLatestNodeLocked() T {
 // GetLatestCommittedNode gets the latest committed mvcc node.
 // It's useful when check whether the catalog/metadata entry is deleted.
 func (be *MVCCChain[T]) GetLatestCommittedNodeLocked() (node T) {
-	be.MVCC.Loop(func(n *common.GenericDLNode[T]) bool {
+	be.MVCC.Loop(func(n *linkedlist.GenericDLNode[T]) bool {
 		un := n.GetPayload()
 		if !un.IsActive() && !un.IsCommitting() {
 			node = un
@@ -102,7 +102,7 @@ func (be *MVCCChain[T]) GetLatestCommittedNodeLocked() (node T) {
 // It returns the mvcc node in the same txn as the read txn
 // or returns the latest mvcc node with commitTS less than the timestamp.
 func (be *MVCCChain[T]) GetVisibleNodeLocked(txn txnif.TxnReader) (node T) {
-	be.MVCC.Loop(func(n *common.GenericDLNode[T]) (goNext bool) {
+	be.MVCC.Loop(func(n *linkedlist.GenericDLNode[T]) (goNext bool) {
 		un := n.GetPayload()
 		var visible bool
 		if visible = un.IsVisible(txn); visible {
@@ -116,7 +116,7 @@ func (be *MVCCChain[T]) GetVisibleNodeLocked(txn txnif.TxnReader) (node T) {
 
 // It's only used in replay
 func (be *MVCCChain[T]) SearchNodeLocked(o T) (node T) {
-	be.MVCC.Loop(func(n *common.GenericDLNode[T]) bool {
+	be.MVCC.Loop(func(n *linkedlist.GenericDLNode[T]) bool {
 		un := n.GetPayload()
 		compare := be.comparefn(un, o)
 		if compare == 0 {
@@ -130,7 +130,7 @@ func (be *MVCCChain[T]) SearchNodeLocked(o T) (node T) {
 }
 
 func (be *MVCCChain[T]) LoopChainLocked(fn func(T) bool) {
-	be.MVCC.Loop(func(n *common.GenericDLNode[T]) bool {
+	be.MVCC.Loop(func(n *linkedlist.GenericDLNode[T]) bool {
 		un := n.GetPayload()
 		return fn(un)
 	}, false)
@@ -220,7 +220,7 @@ func (be *MVCCChain[T]) ClonePreparedInRangeLocked(start, end types.TS) (ret []T
 		txn.GetTxnState(true)
 		be.RLock()
 	}
-	be.MVCC.Loop(func(n *common.GenericDLNode[T]) bool {
+	be.MVCC.Loop(func(n *linkedlist.GenericDLNode[T]) bool {
 		un := n.GetPayload()
 		in, before := un.PreparedIn(start, end)
 		if in {

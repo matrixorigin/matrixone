@@ -35,15 +35,20 @@ const maxIvfflatIncludeColumns = 10
 
 // copyIvfflatColumnType copies the physical type attributes that an IVF
 // secondary table needs from a source column.  Constraint and auto-increment
-// flags deliberately stay on the source table; Enumvalues is part of the
-// physical type, however, and omitting it creates an unusable ENUM(0) column.
+// flags deliberately stay on the source table. ENUM members, encoding and
+// collation are all needed to preserve the stored ordinal during backfill.
 func copyIvfflatColumnType(src plan.Type) plan.Type {
-	return plan.Type{
+	typ := plan.Type{
 		Id:         src.Id,
 		Width:      src.Width,
 		Scale:      src.Scale,
 		Enumvalues: src.Enumvalues,
 	}
+	if src.Id == int32(types.T_enum) {
+		typ.Charset = src.Charset
+		typ.EnumCollation = src.EnumCollation
+	}
+	return typ
 }
 
 func ivfflatIncludeColumnNames(indexInfo *tree.Index) []string {
@@ -83,8 +88,13 @@ func validateIvfflatIncludeColumns(ctx planplugin.CompilerContext, indexInfo *tr
 		}
 		seen[name] = struct{}{}
 
-		if !catalogplugin.SupportsIncludeColumnType(ivfflatCatalogHooks, types.T(colMap[name].Typ.Id)) {
-			return moerr.NewNotSupportedf(ctx.GetContext(), "INCLUDE column '%s' has unsupported type %s", origin, types.T(colMap[name].Typ.Id).String())
+		// a RuneX column is checked as the CHAR / VARCHAR it stands for
+		declared := types.T(colMap[name].Typ.Id)
+		if declared.IsRune() {
+			declared = types.New(declared, colMap[name].Typ.Width, colMap[name].Typ.Scale).DeclaredType().Oid
+		}
+		if !catalogplugin.SupportsIncludeColumnType(ivfflatCatalogHooks, declared) {
+			return moerr.NewNotSupportedf(ctx.GetContext(), "INCLUDE column '%s' has unsupported type %s", origin, declared.String())
 		}
 	}
 	return nil

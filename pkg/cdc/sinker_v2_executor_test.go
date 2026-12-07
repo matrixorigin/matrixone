@@ -1427,3 +1427,31 @@ func TestExecutor_RecordTxnSQL_Cap(t *testing.T) {
 		assert.Len(t, e.debugTxnRecorder.txnSQL, 1)
 	})
 }
+
+func TestEnumZeroNeedsDonorUsesTargetSessionMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want bool
+	}{
+		{"", false},
+		{"NO_ENGINE_SUBSTITUTION", false},
+		{"STRICT_TRANS_TABLES", true},
+		{"STRICT_ALL_TABLES", true},
+		{"NO_ENGINE_SUBSTITUTION, traditional", true},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			require.NoError(t, err)
+			defer db.Close()
+			mock.ExpectQuery("SELECT @@SESSION.sql_mode").WillReturnRows(sqlmock.NewRows([]string{"sql_mode"}).AddRow(tc.mode))
+			executor := &Executor{conn: db}
+			var borrowed *sql.Conn
+			got, err := executor.enumZeroNeedsDonor(t.Context(), &borrowed)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			require.NotNil(t, borrowed)
+			require.NoError(t, borrowed.Close())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

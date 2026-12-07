@@ -16,7 +16,6 @@ package plan
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -48,9 +47,9 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 	if err := recoverLegacyChecks(ctx, current); err != nil {
 		return nil, err
 	}
-	checks := make(map[string]bool, len(current.Checks))
+	checks := make(map[string]uint32, len(current.Checks))
 	for _, check := range current.Checks {
-		checks[check.Name] = true
+		checks[check.Name] = check.GeneratedNameOrdinal
 	}
 	// MySQL frees the name of a CHECK that follows a dropped column before
 	// admitting new constraints (prepare_check_constraints_for_alter consults
@@ -63,8 +62,12 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 	if err != nil {
 		return nil, err
 	}
+	hasCheck := func(name string) bool {
+		_, ok := checks[name]
+		return ok
+	}
 	checkNameTaken := func(name string) bool {
-		return checks[name] && !releasedChecks[name]
+		return hasCheck(name) && !releasedChecks[name]
 	}
 	// Generic DROP does not yet carry its algorithm intent. CHECK/PRIMARY
 	// require COPY; the other generic drops have the index/FK INPLACE intent.
@@ -73,7 +76,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 		if drop, ok := option.(*tree.AlterOptionDrop); ok && drop.Typ == tree.AlterTableDropConstraint {
 			copy := *drop
 			copy.Typ = tree.AlterTableDropForeignKey
-			if checks[string(drop.Name)] {
+			if hasCheck(string(drop.Name)) {
 				copy.Typ = tree.AlterTableDropCheck
 			} else if current.Pkey != nil && !catalog.IsFakePkName(current.Pkey.PkeyColName) &&
 				indexNameKey(string(drop.Name)) == indexNameKey("PRIMARY") {
@@ -86,7 +89,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 			namingOptions[i] = &copy
 		}
 	}
-	namingAlgorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), namingOptions, source)
+	namingAlgorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, source), namingOptions, source)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +205,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 				name := string(drop.Name)
 				key := indexNameKey(name)
 				if drop.Typ == tree.AlterTableDropIndex || drop.Typ == tree.AlterTableDropKey ||
-					(drop.Typ == tree.AlterTableDropConstraint && unique[key] && !checks[name]) {
+					(drop.Typ == tree.AlterTableDropConstraint && unique[key] && !hasCheck(name)) {
 					if !inlineUniqueNames[key] {
 						delete(indexNames, key)
 					}
@@ -254,9 +257,13 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 				copy := *def
 				if copy.ConstraintSymbol == "" {
 					for ordinal := len(checks) + 1; ; ordinal++ {
-						name := fmt.Sprintf("%s_chk_%d", source.Name, ordinal)
-						if !checkNameTaken(name) {
+						name := AutoCheckConstraintName(source.Name, ordinal)
+						// A surviving released name also needs this suffix when
+						// the table is restored under a new name.
+						legacyName := LegacyGeneratedCheckName(uint32(ordinal))
+						if !checkNameTaken(name) && (checks[legacyName] != uint32(ordinal) || releasedChecks[legacyName]) {
 							copy.ConstraintSymbol = name
+							copy.GeneratedNameOrdinal = uint32(ordinal)
 							break
 						}
 					}
@@ -267,7 +274,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 				// The first replacement consumes the released name; further
 				// adds collide with that replacement as usual.
 				delete(releasedChecks, copy.ConstraintSymbol)
-				checks[copy.ConstraintSymbol] = true
+				checks[copy.ConstraintSymbol] = copy.GeneratedNameOrdinal
 				add := *opt
 				add.Def = &copy
 				resolved[i] = &add
@@ -332,7 +339,7 @@ func resolveAlterConstraintOptions(ctx CompilerContext, source *TableDef, option
 					present bool
 					typ     tree.AlterTableDropType
 				}{
-					{checks[name], tree.AlterTableDropCheck},
+					{hasCheck(name), tree.AlterTableDropCheck},
 					{fkeys[name], tree.AlterTableDropForeignKey},
 					{unique[indexNameKey(name)], tree.AlterTableDropIndex},
 					{len(primaryColumns) > 0 && indexNameKey(name) == indexNameKey("PRIMARY"), tree.AlterTableDropPrimaryKey},

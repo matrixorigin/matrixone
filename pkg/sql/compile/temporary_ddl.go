@@ -141,6 +141,9 @@ func (s *Scope) createSessionTemporaryTable(c *Compile, owner process.TemporaryT
 		}
 		return moerr.NewTableAlreadyExists(c.proc.Ctx, alias)
 	}
+	if err := c.validateCreateEnumDomains(qry); err != nil {
+		return err
+	}
 	if err := owner.CheckTemporaryTableCapacity(c.proc.Ctx); err != nil {
 		return err
 	}
@@ -210,7 +213,7 @@ func (s *Scope) createSessionTemporaryTable(c *Compile, owner process.TemporaryT
 			return err
 		}
 		scope := &Scope{Plan: schemaPlan}
-		return scope.createTable(c, func() { created = true })
+		return scope.createTable(c, func() { created = true }, nil)
 	}, opts)
 	if err != nil {
 		return err

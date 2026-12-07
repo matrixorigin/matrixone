@@ -226,6 +226,12 @@ func DeepCopyPreInsertUkCtx(ctx *plan.PreInsertUkCtx) *plan.PreInsertUkCtx {
 		KeyTypes:                     keyTypes,
 		KeyTypeCounts:                slices.Clone(ctx.KeyTypeCounts),
 		KeyDiagnosticExprs:           slices.Clone(ctx.KeyDiagnosticExprs),
+		InsertForeignKeys:            deepCopyODKUForeignKeys(ctx.InsertForeignKeys),
+	}
+
+	if ctx.InsertAdmitted != nil {
+		col := *ctx.InsertAdmitted
+		newCtx.InsertAdmitted = &col
 	}
 
 	for i, exprs := range ctx.KeyDiagnosticExprs {
@@ -276,6 +282,8 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		OldColList:            slices.Clone(ctx.OldColList),
 		UpdateColIdxList:      slices.Clone(ctx.UpdateColIdxList),
 		UpdateColExprList:     DeepCopyExprList(ctx.UpdateColExprList),
+		UpdateRowChecks:       DeepCopyExprList(ctx.UpdateRowChecks),
+		CheckInsertFk:         ctx.CheckInsertFk,
 		OldColCaptureList:     slices.Clone(ctx.OldColCaptureList),
 		DedupBuildKeepLast:    ctx.DedupBuildKeepLast,
 		UpdateCheckColIdxList: slices.Clone(ctx.UpdateCheckColIdxList),
@@ -314,16 +322,27 @@ func DeepCopyDedupJoinCtx(ctx *plan.DedupJoinCtx) *plan.DedupJoinCtx {
 		col := *ctx.AuxiliaryRowIdCol
 		newCtx.AuxiliaryRowIdCol = &col
 	}
-	newCtx.ForeignKeyChecks = make([]plan.ODKUForeignKeyCheck, len(ctx.ForeignKeyChecks))
-	for i, check := range ctx.ForeignKeyChecks {
-		newCtx.ForeignKeyChecks[i].ColIdxList = slices.Clone(check.ColIdxList)
+	newCtx.ForeignKeyChecks = deepCopyODKUForeignKeys(ctx.ForeignKeyChecks)
+	return newCtx
+}
+
+func deepCopyODKUForeignKeys(checks []plan.ODKUForeignKeyCheck) []plan.ODKUForeignKeyCheck {
+	out := slices.Clone(checks)
+	for i, check := range checks {
+		out[i].ColIdxList = slices.Clone(check.ColIdxList)
+		if check.ParentScan != nil {
+			out[i].ParentScan = DeepCopyNode(check.ParentScan)
+			out[i].ParentKeys = DeepCopyExprList(check.ParentKeys)
+			out[i].ChildKeys = DeepCopyExprList(check.ChildKeys)
+			out[i].OfferedCols = slices.Clone(check.OfferedCols)
+		}
 		if check.EligibilityCol != nil {
 			col := *check.EligibilityCol
-			newCtx.ForeignKeyChecks[i].EligibilityCol = &col
+			out[i].EligibilityCol = &col
 		}
 	}
 
-	return newCtx
+	return out
 }
 
 func DeepCopyRankOption(opt *plan.RankOption) *plan.RankOption {
@@ -733,39 +752,50 @@ func CloneTableDefForPlan(table *plan.TableDef, withCols bool) *plan.TableDef {
 	return &cloned
 }
 
+func deepCopyCheckDef(check *plan.CheckDef) *plan.CheckDef {
+	if check == nil {
+		return nil
+	}
+	copy := *check
+	copy.Check = DeepCopyExpr(check.Check)
+	copy.XXX_unrecognized = slices.Clone(check.XXX_unrecognized)
+	return &copy
+}
+
 func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 	if table == nil {
 		return nil
 	}
 	newTable := &plan.TableDef{
-		TblId:            table.TblId,
-		Name:             table.Name,
-		Hidden:           table.Hidden,
-		TableType:        table.TableType,
-		LogicalId:        table.LogicalId,
-		Createsql:        table.Createsql,
-		Version:          table.Version,
-		Pkey:             DeepCopyPrimaryKeyDef(table.Pkey),
-		Indexes:          make([]*IndexDef, len(table.Indexes)),
-		Fkeys:            make([]*plan.ForeignKeyDef, len(table.Fkeys)),
-		RefChildTbls:     slices.Clone(table.RefChildTbls),
-		Checks:           make([]*plan.CheckDef, len(table.Checks)),
-		Props:            make([]*plan.PropertyDef, len(table.Props)),
-		Defs:             make([]*plan.TableDef_DefType, len(table.Defs)),
-		Name2ColIndex:    maps.Clone(table.Name2ColIndex),
-		IsLocked:         table.IsLocked,
-		TableLockType:    table.TableLockType,
-		IsTemporary:      table.IsTemporary,
-		AutoIncrOffset:   table.AutoIncrOffset,
-		AutoIncrEpoch:    table.AutoIncrEpoch,
-		AutoIdCache:      table.AutoIdCache,
-		DefaultCharset:   table.DefaultCharset,
-		CollationVersion: table.CollationVersion,
-		KeyFormat:        table.KeyFormat,
-		XXX_unrecognized: slices.Clone(table.XXX_unrecognized),
-		DbName:           table.DbName,
-		DbId:             table.DbId,
-		FeatureFlag:      table.FeatureFlag,
+		TblId:                  table.TblId,
+		Name:                   table.Name,
+		Hidden:                 table.Hidden,
+		TableType:              table.TableType,
+		LogicalId:              table.LogicalId,
+		Createsql:              table.Createsql,
+		Version:                table.Version,
+		Pkey:                   DeepCopyPrimaryKeyDef(table.Pkey),
+		Indexes:                make([]*IndexDef, len(table.Indexes)),
+		Fkeys:                  make([]*plan.ForeignKeyDef, len(table.Fkeys)),
+		RefChildTbls:           slices.Clone(table.RefChildTbls),
+		Checks:                 make([]*plan.CheckDef, len(table.Checks)),
+		Props:                  make([]*plan.PropertyDef, len(table.Props)),
+		Defs:                   make([]*plan.TableDef_DefType, len(table.Defs)),
+		Name2ColIndex:          maps.Clone(table.Name2ColIndex),
+		IsLocked:               table.IsLocked,
+		TableLockType:          table.TableLockType,
+		IsTemporary:            table.IsTemporary,
+		AutoIncrOffset:         table.AutoIncrOffset,
+		AutoIncrEpoch:          table.AutoIncrEpoch,
+		AutoIdCache:            table.AutoIdCache,
+		DefaultCharset:         table.DefaultCharset,
+		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(table.EnumUnsupportedDefault),
+		CollationVersion:       table.CollationVersion,
+		KeyFormat:              table.KeyFormat,
+		XXX_unrecognized:       slices.Clone(table.XXX_unrecognized),
+		DbName:                 table.DbName,
+		DbId:                   table.DbId,
+		FeatureFlag:            table.FeatureFlag,
 	}
 
 	if withCols {
@@ -776,12 +806,8 @@ func DeepCopyTableDef(table *plan.TableDef, withCols bool) *plan.TableDef {
 		newTable.Fkeys[idx] = DeepCopyFkey(fkey)
 	}
 
-	for idx, col := range table.Checks {
-		newTable.Checks[idx] = &plan.CheckDef{
-			Name:      col.Name,
-			Check:     DeepCopyExpr(col.Check),
-			OriginSql: col.OriginSql,
-		}
+	for idx, check := range table.Checks {
+		newTable.Checks[idx] = deepCopyCheckDef(check)
 	}
 
 	for idx, prop := range table.Props {
@@ -1287,6 +1313,7 @@ func DeepCopyExpr(expr *Expr) *Expr {
 			LiteralForm:               item.Lit.GetLiteralForm(),
 			StringSource:              item.Lit.GetStringSource(),
 			DecimalLiteralRequiresV82: item.Lit.GetDecimalLiteralRequiresV82(),
+			FloatConversionSource:     item.Lit.GetFloatConversionSource(),
 		}
 
 		switch c := item.Lit.Value.(type) {

@@ -50,7 +50,7 @@ func updateNewColumnInTableDef(
 	ctx := cctx.GetContext()
 	primaryAffected := alterColumnIsPrimary(tableDef, oCol)
 
-	nTy, err := getColumnTypeFromAst(ctx, nColSpec, tableDef.DefaultCharset, nil)
+	nTy, err := getColumnTypeFromAst(tableRuneRemap(cctx, tableDef), nColSpec, tableDef.DefaultCharset, nil)
 	if err != nil {
 		return false, err
 	}
@@ -247,8 +247,10 @@ func checkChangeTypeCompatible(
 		return nil
 	}
 
-	oTy := types.T(origin.GetId())
-	nTy := types.T(to.GetId())
+	// a RuneX column changes type as the CHAR / VARCHAR it stands for: its
+	// cast goes through that string
+	oTy := makeTypeByPlan2Type(*origin).DeclaredType().Oid
+	nTy := makeTypeByPlan2Type(*to).DeclaredType().Oid
 	if nTy == types.T_json && !isSupportedDDLTargetJSONCast(oTy) {
 		return moerr.NewNotSupportedf(ctx,
 			"currently unsupport change from original type %v to %v ",
@@ -281,13 +283,10 @@ func isSupportedDDLTargetJSONCast(source types.T) bool {
 // checkColumnForeignkeyConstraint check for table column foreign key dependencies, including
 // the foreign keys of the table itself and being dependent on foreign keys of other tables
 func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, originalCol, newCol *ColDef) error {
-	if newCol.Typ.GetId() == originalCol.Typ.GetId() &&
-		newCol.Typ.GetWidth() == originalCol.Typ.GetWidth() &&
-		newCol.Typ.GetScale() == originalCol.Typ.GetScale() &&
-		newCol.Typ.GetEnumvalues() == originalCol.Typ.GetEnumvalues() &&
+	keyValuesMayChange := alterCopyForeignKeyColumnMayChangeValues(originalCol.Typ, newCol.Typ)
+	if !keyValuesMayChange && newCol.Typ.Width == originalCol.Typ.Width &&
 		newCol.Typ.SameCollation(originalCol.Typ) &&
-		newCol.Typ.GetPadSpace() == originalCol.Typ.GetPadSpace() &&
-		newCol.Typ.GetAutoIncr() == originalCol.Typ.GetAutoIncr() {
+		newCol.Typ.AutoIncr == originalCol.Typ.AutoIncr {
 		return nil
 	}
 
@@ -301,9 +300,7 @@ func checkColumnForeignkeyConstraint(ctx CompilerContext, tbInfo *TableDef, orig
 		}
 		for i, colId := range fkInfo.Cols {
 			if colId == originalCol.ColId {
-				if alterCopyForeignKeyColumnMayChangeValues(
-					originalCol.Typ, newCol.Typ,
-				) {
+				if keyValuesMayChange {
 					return moerr.NewErrForeignKeyColumnCannotChange(ctx.GetContext(), originalCol.Name, fkInfo.Name)
 				}
 				// A zero foreign-table ID is the durable self-reference marker.

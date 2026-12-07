@@ -27,16 +27,20 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 )
 
+// LoadColumnsData reads columns into the vectors of cacheBat, in order, and
+// sets its row count. The vectors are read-only references to the cache or, for
+// validated varlen data, copies in m. Vectors past the columns stay empty.
+// release frees the columns and ends the batch's validity; the caller may then
+// read into it again.
 func LoadColumnsData(
 	ctx context.Context,
 	columns []uint16,
 	typs []types.Type,
 	fs fileservice.FileService,
 	location objectio.Location,
-	cacheVectors containers.Vectors, // cacheVectors.Allocated() must be 0
+	cacheBat *batch.Batch, // cacheBat.Allocated() must be 0
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (dataMeta objectio.ObjectDataMeta, release func(), fromCache bool, err error) {
@@ -46,14 +50,13 @@ func LoadColumnsData(
 	}
 	dataMeta = meta.MustGetMeta(objectio.SchemaData)
 	release, fromCache, err = LoadColumnsDataFromMeta(
-		ctx, dataMeta, columns, typs, fs, location, cacheVectors, m, policy,
+		ctx, dataMeta, columns, typs, fs, location, cacheBat, m, policy,
 	)
 	return
 }
 
 // LoadColumnsDataFromMeta reads columns using the already loaded data metadata
-// for location. Its release and cache-vector ownership are the same as
-// LoadColumnsData.
+// for location. Its release and ownership are the same as LoadColumnsData.
 func LoadColumnsDataFromMeta(
 	ctx context.Context,
 	dataMeta objectio.ObjectDataMeta,
@@ -61,7 +64,7 @@ func LoadColumnsDataFromMeta(
 	typs []types.Type,
 	fs fileservice.FileService,
 	location objectio.Location,
-	cacheVectors containers.Vectors,
+	cacheBat *batch.Batch,
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (release func(), fromCache bool, err error) {
@@ -88,17 +91,25 @@ func LoadColumnsDataFromMeta(
 			break
 		}
 	}
+	// release captures neither cacheBat, which may be the caller's local
+	// variable, nor vectors: both would move to the heap.
+	entries, vecs := vectors.Entries, cacheBat.Vecs
 	release = func() {
-		objectio.ReleaseIOVector(&vectors)
-		cacheVectors.Free(m)
+		(&fileservice.IOVector{Entries: entries}).Release()
+		for _, vec := range vecs {
+			vec.Free(m)
+		}
 	}
 	for i := range columns {
-		if err = objectio.MustVectorToCachedWithMpool(&cacheVectors[i], vectors.Entries[i].CachedData, m); err != nil {
+		if err = objectio.MustVectorToCachedWithMpool(cacheBat.Vecs[i], vectors.Entries[i].CachedData, m); err != nil {
 			logutil.Errorf("LoadColumnsData %s error: %v", location.String(), err.Error())
 			release()
 			release = nil
 			return
 		}
+	}
+	if len(columns) > 0 {
+		cacheBat.SetRowCount(vecs[0].Length())
 	}
 	return
 }
@@ -672,8 +683,8 @@ func LoadColumnsData2(
 	location objectio.Location,
 	policy fileservice.Policy,
 	needCopy bool,
-	vPool *containers.VectorPool,
-) (vectors []containers.Vector, release func(), err error) {
+	vPool *vector.VectorPool,
+) (vectors []*vector.Vector, release func(), err error) {
 	var meta objectio.ObjectMeta
 	var ioVectors fileservice.IOVector
 	if meta, err = objectio.FastLoadObjectMeta(ctx, &location, false, fs); err != nil {
@@ -684,7 +695,7 @@ func LoadColumnsData2(
 	if ioVectors, err = objectio.ReadOneBlock(ctx, &dataMeta, name.UnsafeString(), location.ID(), cols, typs, nil, fs, policy); err != nil {
 		return
 	}
-	vectors = make([]containers.Vector, len(cols))
+	vectors = make([]*vector.Vector, len(cols))
 	defer func() {
 		if needCopy || err != nil {
 			// needCopy: caller owns copied vectors; IOVector can be freed now.
@@ -705,23 +716,19 @@ func LoadColumnsData2(
 		if err != nil {
 			for _, col := range vectors {
 				if col != nil {
-					containers.ReleaseVector(col)
+					vector.ReleaseVector(col)
 				}
 			}
 			vectors = nil
 			return
 		}
 
-		var vec containers.Vector
+		var vec *vector.Vector
 		if needCopy {
-			if vec, err = containers.CloneVector(
-				obj.(*vector.Vector),
-				vPool.GetMPool(),
-				vPool,
-			); err != nil {
+			if vec, err = vPool.Clone(obj.(*vector.Vector)); err != nil {
 				for _, col := range vectors {
 					if col != nil {
-						containers.ReleaseVector(col)
+						vector.ReleaseVector(col)
 					}
 				}
 				vectors = nil
@@ -741,12 +748,12 @@ func LoadTombstoneColumns(
 	typs []types.Type,
 	fs fileservice.FileService,
 	location objectio.Location,
-	cacheVectors containers.Vectors, // cacheVectors.Allocated() must be 0
+	cacheBat *batch.Batch, // cacheBat.Allocated() must be 0
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (meta objectio.ObjectDataMeta, release func(), err error) {
 	meta, release, _, err = LoadColumnsData(
-		ctx, cols, typs, fs, location, cacheVectors, m, policy,
+		ctx, cols, typs, fs, location, cacheBat, m, policy,
 	)
 	return
 }
@@ -757,12 +764,12 @@ func LoadColumns(
 	typs []types.Type,
 	fs fileservice.FileService,
 	location objectio.Location,
-	cacheVectors containers.Vectors, // Allocated() must be 0
+	cacheBat *batch.Batch, // Allocated() must be 0
 	m *mpool.MPool,
 	policy fileservice.Policy,
 ) (release func(), fromCache bool, err error) {
 	_, release, fromCache, err = LoadColumnsData(
-		ctx, cols, typs, fs, location, cacheVectors, m, policy,
+		ctx, cols, typs, fs, location, cacheBat, m, policy,
 	)
 	return
 }
@@ -777,8 +784,8 @@ func LoadColumns2(
 	location objectio.Location,
 	policy fileservice.Policy,
 	needCopy bool,
-	vPool *containers.VectorPool,
-) (vectors []containers.Vector, release func(), err error) {
+	vPool *vector.VectorPool,
+) (vectors []*vector.Vector, release func(), err error) {
 	return LoadColumnsData2(ctx, cols, typs, fs, location, policy, needCopy, vPool)
 }
 

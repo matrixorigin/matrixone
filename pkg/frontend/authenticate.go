@@ -17,7 +17,6 @@ package frontend
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +31,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/util/errutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 
 	"github.com/tidwall/btree"
 	"golang.org/x/sync/errgroup"
@@ -1098,38 +1098,38 @@ var (
 
 	// drop tables for the tenant
 	dropSqls = []string{
-		`drop table if exists mo_catalog.mo_user;`,
-		`drop table if exists mo_catalog.mo_role;`,
-		`drop table if exists mo_catalog.mo_user_grant;`,
-		`drop table if exists mo_catalog.mo_role_grant;`,
-		`drop table if exists mo_catalog.mo_role_privs;`,
-		`drop table if exists mo_catalog.mo_user_defined_function;`,
-		`drop table if exists mo_catalog.mo_function_revisions;`,
-		`drop table if exists mo_catalog.mo_stored_procedure;`,
-		`drop table if exists mo_catalog.mo_stages;`,
+		dropTenantCatalogTables(
+			"mo_user",
+			"mo_role",
+			"mo_user_grant",
+			"mo_role_grant",
+			"mo_role_privs",
+			"mo_user_defined_function",
+			"mo_function_revisions",
+			"mo_stored_procedure",
+			"mo_stages",
+		),
 		`drop view if exists mo_catalog.mo_sessions;`,
 		`drop view if exists mo_catalog.mo_configurations;`,
 		`drop view if exists mo_catalog.mo_locks;`,
 		`drop view if exists mo_catalog.mo_variables;`,
 		`drop view if exists mo_catalog.mo_transactions;`,
 		`drop view if exists mo_catalog.mo_cache;`,
-		`drop table if exists mo_catalog.mo_snapshots;`,
-		`drop table if exists mo_catalog.mo_role_rule;`,
+		dropTenantCatalogTables("mo_role_rule"),
 	}
-	dropIcebergSqls = []string{
-		`drop table if exists mo_catalog.mo_iceberg_refs;`,
-		`drop table if exists mo_catalog.mo_iceberg_maintenance_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_orphan_files;`,
-		`drop table if exists mo_catalog.mo_iceberg_publish_jobs;`,
-		`drop table if exists mo_catalog.mo_iceberg_tables;`,
-		`drop table if exists mo_catalog.mo_iceberg_residency_policy;`,
-		`drop table if exists mo_catalog.mo_iceberg_principal_map;`,
-		`drop table if exists mo_catalog.mo_iceberg_catalogs;`,
+	dropIntegrationTables = []string{
+		"mo_iceberg_refs",
+		"mo_iceberg_maintenance_jobs",
+		"mo_iceberg_orphan_files",
+		"mo_iceberg_publish_jobs",
+		"mo_iceberg_tables",
+		"mo_iceberg_residency_policy",
+		"mo_iceberg_principal_map",
+		"mo_iceberg_catalogs",
+		"mo_mongodb_tables",
+		"mo_mongodb_connections",
 	}
-	dropMongoDBSqls = []string{
-		`drop table if exists mo_catalog.mo_mongodb_tables;`,
-		`drop table if exists mo_catalog.mo_mongodb_connections;`,
-	}
+	dropIntegrationCatalogSQL       = dropTenantCatalogTables(dropIntegrationTables...)
 	dropMoMysqlCompatibilityModeSql = `drop table if exists mo_catalog.mo_mysql_compatibility_mode;`
 	dropAutoIcrColSql               = fmt.Sprintf("drop table if exists mo_catalog.`%s`;", catalog.MOAutoIncrTable)
 	dropMoIndexes                   = fmt.Sprintf("drop table if exists `%s`.`%s`;", catalog.MO_CATALOG, catalog.MO_INDEXES)
@@ -2230,7 +2230,7 @@ func getSqlForCheckDatabaseTable(
 		return "", moerr.NewInternalErrorNoCtx("no account id found in the ctx")
 	}
 
-	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, 0)
+	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, timestamp.Timestamp{})
 }
 
 func getSqlForCheckDatabaseTableWithSnapshot(
@@ -2238,12 +2238,9 @@ func getSqlForCheckDatabaseTableWithSnapshot(
 	dbName string,
 	tableName string,
 	account uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (string, error) {
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 
 	// The account id disambiguates identical database/table names across tenants.
 	return fmt.Sprintf(
@@ -2323,6 +2320,11 @@ func getSqlForDeleteRole(roleId int64) []string {
 		fmt.Sprintf(deleteRoleFromMoRoleGrantFormat, roleId, roleId),
 		fmt.Sprintf(deleteRoleFromMoRolePrivsFormat, roleId),
 	}
+}
+
+// A multi-table DROP admits the full target set once and retires its members in order.
+func dropTenantCatalogTables(names ...string) string {
+	return "drop table if exists mo_catalog." + strings.Join(names, ", mo_catalog.") + ";"
 }
 
 func getSqlForDropAccount() []string {
@@ -4476,20 +4478,15 @@ func doDropAccount(ctx context.Context, bh BackgroundExec, ses *Session, da *dro
 			}
 		}
 
-		for _, sql = range dropIcebergSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
+		// Dropping user databases can compact ALTER lineage and read their
+		// historical owners. Keep the tenant snapshot catalog through that phase.
+		if rtnErr = bh.Exec(deleteCtx, dropTenantCatalogTables(catalog.MO_SNAPSHOTS)); rtnErr != nil {
+			return rtnErr
 		}
 
-		for _, sql = range dropMongoDBSqls {
-			ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, sql)
-			rtnErr = bh.Exec(deleteCtx, sql)
-			if rtnErr != nil {
-				return rtnErr
-			}
+		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, dropIntegrationCatalogSQL)
+		if rtnErr = bh.Exec(deleteCtx, dropIntegrationCatalogSQL); rtnErr != nil {
+			return rtnErr
 		}
 
 		ses.Infof(ctx, "dropAccount %s sql: %s", da.Name, getSubsSql)
@@ -5606,7 +5603,7 @@ func copyTablePrivileges(
 	bh BackgroundExec,
 	srcDB, srcTable, dstDB, dstTable string,
 	srcAccountID, dstAccountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) error {
 	srcCtx := defines.AttachAccountId(ctx, srcAccountID)
 	dstCtx := defines.AttachAccountId(ctx, dstAccountID)
@@ -5615,15 +5612,12 @@ func copyTablePrivileges(
 	if err != nil {
 		return err
 	}
-	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, 0)
+	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, timestamp.Timestamp{})
 	if err != nil {
 		return err
 	}
 
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 	sql := fmt.Sprintf(
 		`select role_id, role_name, privilege_id, privilege_name, privilege_level, with_grant_option
 		 from mo_catalog.mo_role_privs%s
@@ -5708,7 +5702,7 @@ func getTableIdWithSnapshot(
 	bh BackgroundExec,
 	dbName, tableName string,
 	accountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (int64, error) {
 	sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, accountID, snapshotTS)
 	if err != nil {
@@ -5874,10 +5868,16 @@ func resolveViewChainPrivilegeContext(
 	}
 
 	principal := caller
-	for _, step := range viewPath {
+	for i, step := range viewPath {
 		viewDb, viewName, snapshot := step.DatabaseName, step.ViewName, step.Snapshot
 		grantDb := viewDb
 		if step.SubscriptionName != "" && principal.accountID != snapshot.Tenant.TenantID {
+			if i > 0 {
+				visible, err := publicationInvokerCanSee(ctx, bh, ses, principal.accountID, snapshot.Tenant.TenantID, step.SubscriptionName, viewDb, viewName, subscriptionEntrySnapshot(viewPath[:i+1], step.SubscriptionName))
+				if err != nil || !visible {
+					return principal, false, false, err
+				}
+			}
 			grantDb = step.SubscriptionName
 		}
 
@@ -5937,6 +5937,45 @@ func resolveViewChainPrivilegeContext(
 	}
 
 	return principal, true, false, nil
+}
+
+// A dependency inherits the alias established on entry into the published
+// definition, not the physical tenant recorded for its catalog lookup.
+func subscriptionEntrySnapshot(path []*plan.ViewStep, alias string) *plan.Snapshot {
+	for _, step := range path {
+		if step.SubscriptionName == alias {
+			return step.Snapshot
+		}
+	}
+	return nil
+}
+
+// An INVOKER cannot acquire visibility of a private dependency merely by
+// holding a database-wide grant on the subscription alias. Resolve the alias
+// in the data transaction, but consult only current publication membership.
+func publicationInvokerCanSee(ctx context.Context, authority BackgroundExec, ses *Session, principal, publisher uint32, alias, database, relation string, snapshot *plan.Snapshot) (bool, error) {
+	if principal != ses.GetAccountId() {
+		return false, nil
+	}
+	dataCtx := plan2.ViewSchemaCatalogContext(defines.AttachAccountId(ctx, principal))
+	txn := ses.GetTxnHandler().GetTxn()
+	if plan2.IsSnapshotValid(snapshot) && snapshot.TS.Less(txn.Txn().SnapshotTS) {
+		txn = txn.CloneSnapshotOp(*snapshot.TS)
+	}
+	data := ses.InitBackExec(txn, ses.GetDatabaseName(), fakeDataSetFetcher2)
+	if back, ok := data.(*backExec); ok {
+		back.backSes.ReplaceDerivedStmt(true)
+	}
+	defer data.Close()
+	binding, err := readSubscriptionAlias(dataCtx, data, alias)
+	if err != nil {
+		return false, err
+	}
+	sub, err := checkBoundSubscription(dataCtx, ses, binding, authority)
+	if err != nil {
+		return false, err
+	}
+	return sub != nil && uint32(sub.AccountId) == publisher && sub.DbName == database && pubsub.InSubMetaTables(sub, relation), nil
 }
 
 // convertAstObjectTypeToObjectType gets the object type from the ast
@@ -8856,8 +8895,21 @@ func determineRoleSetHasPrivilegeSet(ctx context.Context, bh BackgroundExec, ses
 								checkCtx = defines.AttachAccountId(ctx, principal.accountID)
 								callerAccount, _ := defines.GetAccountId(ctx) // validated by the resolver
 								useCache = useCache && principal.roleID == roleId && principal.accountID == callerAccount
-								if mi.objectRef != nil && mi.objectRef.GetPubInfo() != nil && principal.accountID == uint32(mi.objectRef.GetPubInfo().TenantId) {
-									tempEntry.databaseName = mi.objectRef.GetSchemaName()
+								if ref := mi.objectRef; viewAllowed && ref.GetPubInfo() != nil {
+									publisher := uint32(ref.GetPubInfo().GetTenantId())
+									if principal.accountID == publisher {
+										tempEntry.databaseName = ref.SchemaName
+									} else if ref.SubscriptionName != "" && !isPublicationSystemDatabase(ref.SchemaName) {
+										// A subscription leaf reached through a local View alone
+										// was already admitted at the leaf's own (possibly historical)
+										// snapshot. Only a published body can bind private sources.
+										if snapshot := subscriptionEntrySnapshot(viewPath, ref.SubscriptionName); snapshot != nil {
+											viewAllowed, err = publicationInvokerCanSee(ctx, bh, ses, principal.accountID, publisher, ref.SubscriptionName, ref.SchemaName, mi.tableName, snapshot)
+											if err != nil {
+												return false, 0, err
+											}
+										}
+									}
 								}
 							}
 

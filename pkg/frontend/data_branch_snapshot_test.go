@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
 	"github.com/prashantv/gostub"
 	"github.com/stretchr/testify/require"
 
@@ -90,6 +91,79 @@ func TestCreateBranchProtectSnapshotQuotesSingleValuesRow(t *testing.T) {
 	requireSQLStringValue(t, values.Rows[0][5], databaseName)
 	requireSQLStringValue(t, values.Rows[0][6], tableName)
 	requireSQLStringValue(t, values.Rows[0][8], branchSnapshotKind)
+}
+
+// Cross one catalog-write chunk and compare every persisted value. SQL grouping
+// is an implementation choice; per-child identity and sys ownership are not.
+func TestCreateBranchProtectSnapshotBatchPreservesRows(t *testing.T) {
+	accountName := "account'\\name"
+	receipts := make([]*cloneReceipt, 0, dataBranchMetadataIDBatchSize+4)
+	want := make([][]string, 0, dataBranchMetadataIDBatchSize+1)
+	for i := range dataBranchMetadataIDBatchSize + 1 {
+		receipt := &cloneReceipt{srcAccount: 42, srcDb: "db'),('name", srcTbl: fmt.Sprintf("table'%d", i),
+			srcTableID: uint64(100 + i), dstTableID: uint64(1000 + i), snapshotTS: int64(2000 + i)}
+		if i == 0 {
+			receipt.srcAccountName = accountName
+		}
+		receipts = append(receipts, receipt)
+		want = append(want, []string{fmt.Sprintf("__mo_branch_%d", receipt.dstTableID),
+			fmt.Sprint(receipt.snapshotTS), "table", accountName, receipt.srcDb, receipt.srcTbl,
+			fmt.Sprint(receipt.srcTableID), "branch"})
+	}
+	// Restore receipts without identities must not become protect snapshots.
+	receipts = append(receipts, nil, &cloneReceipt{}, &cloneReceipt{dstTableID: 99})
+	background := &backgroundExecTest{}
+	background.init()
+	capture := &branchSnapshotSQLCapture{backgroundExecTest: background}
+	require.NoError(t, createBranchProtectSnapshot(defines.AttachAccountId(t.Context(), 42), nil, capture, receipts...))
+	var got [][]string
+	identities := make(map[uuid.UUID]struct{})
+	for index, sql := range capture.executedSQLs {
+		require.Equal(t, uint32(sysAccountID), capture.accountIDs[index])
+		statements, err := mysql.Parse(t.Context(), sql, 1)
+		require.NoError(t, err)
+		for _, statement := range statements {
+			insert, ok := statement.(*tree.Insert)
+			require.True(t, ok, "account identity must be reused from the same source")
+			values := insert.Rows.Select.(*tree.ValuesClause)
+			for _, row := range values.Rows {
+				identity, err := uuid.Parse(row[0].(*tree.NumVal).String())
+				require.NoError(t, err)
+				require.NotContains(t, identities, identity, "each child keeps its own snapshot identity")
+				identities[identity] = struct{}{}
+				var fields []string
+				for _, value := range row[1:] {
+					fields = append(fields, value.(*tree.NumVal).String())
+				}
+				got = append(got, fields)
+			}
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+func TestCreateBranchProtectSnapshotFailure(t *testing.T) {
+	for _, mode := range []string{"insert error", "account lookup error", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			background := &backgroundExecTest{}
+			background.init()
+			receipt := cloneReceipt{srcAccount: 42, srcAccountName: "source", srcDb: "d", srcTbl: "t", srcTableID: 7, dstTableID: 8}
+			ctx, cancel := context.WithCancel(defines.AttachAccountId(t.Context(), 42))
+			defer cancel()
+			want := errors.New("catalog unavailable")
+			switch mode {
+			case "insert error":
+				background.sqlPrefixErr = map[string]error{"insert into mo_catalog.mo_snapshots": want}
+			case "account lookup error":
+				receipt.srcAccountName = ""
+				background.sqlPrefixErr = map[string]error{"select account_name": want}
+			case "canceled":
+				cancel()
+				want = context.Canceled
+			}
+			require.ErrorIs(t, createBranchProtectSnapshot(ctx, nil, background, &receipt), want)
+		})
+	}
 }
 
 func requireSQLStringValue(t *testing.T, expr tree.Expr, expected string) {
@@ -167,6 +241,7 @@ func newHistoricalLineageBackgroundExec(
 	bh.sql2result[historicalAlterLineageEdgeSQL()] = historicalLineageTestResult(edgeRows, 6)
 	bh.sql2result[historicalSnapshotSourceSQL()] = historicalLineageTestResult(snapshotRows, 6)
 	bh.sql2result[historicalPitrSourceSQL()] = historicalLineageTestResult(pitrRows, 7)
+	bh.sql2result[databranchutils.LineageSnapshotAccountsSQL([]string{"acc"})] = historicalLineageTestResult(nil, 1)
 	return bh
 }
 
@@ -187,6 +262,7 @@ func TestCompactHistoricalAlterLineageWithBH(t *testing.T) {
 		historicalAlterLineageEdgeSQL(),
 		historicalSnapshotSourceSQL(),
 		historicalPitrSourceSQL(),
+		databranchutils.LineageSnapshotAccountsSQL([]string{"acc"}),
 		"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
 		"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 	}, bh.executedSQLs)

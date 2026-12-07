@@ -122,6 +122,7 @@ func (hashJoin *HashJoin) Prepare(proc *process.Process) (err error) {
 			return nil
 		})
 	}
+	hashJoin.siblingLookup = lookupProbeState{eligible: strictIntLookup(hashJoin)}
 	if hashJoin.AsofBuildLeft && hashJoin.recursiveProbe {
 		return moerr.NewInternalError(proc.Ctx,
 			"ASOF build-left does not support a recursive probe")
@@ -570,7 +571,7 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 				NeedsProbeForEmptyBuild: needsProbeForEmptyBuild,
 				NeedsBuildForEmptyProbe: needsBuildForEmptyProbe,
 				HashOnPK:                hashJoin.HashOnPK,
-				NeedAllocateSels:        !hashJoin.HashOnPK,
+				NeedAllocateSels:        !hashJoin.HashOnPK && !hashJoin.ProbesBuildKeyOnly(),
 				NeedBatches:             hashJoin.NeedBuildBatches(),
 				Budget:                  budget,
 			}, hashJoin.allocationAccount, mpool.AllocationOwnerHashBuild)
@@ -632,6 +633,11 @@ func (hashJoin *HashJoin) build(analyzer process.Analyzer, proc *process.Process
 
 func (hashJoin *HashJoin) getInputBatch(proc *process.Process, analyzer process.Analyzer) (vm.CallResult, error) {
 	if hashJoin.ctr.spillEngine == nil {
+		if hashJoin.siblingLookup.eligible && hashJoin.siblingLookup.parent == nil && hashJoin.ctr.itr != nil && !hashJoin.ctr.skipProbe {
+			if child, ok := hashJoin.GetChildren(0).(*HashJoin); ok && hashJoin.lendLookup(child) {
+				defer func() { child.siblingLookup.parent = nil }()
+			}
+		}
 		return vm.ChildrenCall(hashJoin.GetChildren(0), proc, analyzer)
 	}
 	return hashJoin.getSpilledInputBatch(proc, analyzer)
@@ -735,19 +741,6 @@ func (hashJoin *HashJoin) getSpilledInputBatch(proc *process.Process, analyzer p
 	}
 }
 
-func (hashJoin *HashJoin) usesMembershipProjection() bool {
-	ctr := &hashJoin.ctr
-	if (!ctr.probeLeftSemi && !ctr.probeLeftAnti) || ctr.probeTrackBuildMatches || hashJoin.NonEqCond != nil {
-		return false
-	}
-	for _, column := range hashJoin.ResultCols {
-		if column.Rel != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *vm.CallResult) error {
 	resMP, err := hashJoin.resultMP(proc)
 	if err != nil {
@@ -799,7 +792,7 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 	}
 	batchUnique := ctr.probeHashOnPK && hashJoin.NonEqCond == nil &&
 		((hashJoin.IsInner() && !ctr.probeTrackBuildMatches) || hashJoin.JoinType == plan.Node_RIGHT)
-	batchMembership := hashJoin.usesMembershipProjection()
+	batchMembership := hashJoin.ProbesBuildKeyOnly()
 	var probeCopy vector.UnionMultiFunc = (*vector.Vector).UnionMulti
 	if hashJoin.NonEqCond == nil && !ctr.probeHashOnPK && !batchMembership && ctr.probeRightSemiAnti {
 		// This invocation retains one probe input through every continuation.
@@ -813,11 +806,13 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 			if ctr.lastIdx < leftRowCnt {
 				hashBatch := min(leftRowCnt-ctr.lastIdx, hashmap.UnitLimit)
 				var err error
-				ctr.vs, ctr.zvs, err = ctr.itr.Find(
-					ctr.lastIdx,
-					hashBatch,
-					ctr.eqCondVecs,
-				)
+				var filtered bool
+				if hashJoin.siblingLookup.parent != nil {
+					ctr.vs, ctr.zvs, filtered = hashJoin.probeLookupChunk(ctr.lastIdx, hashBatch)
+				}
+				if !filtered {
+					ctr.vs, ctr.zvs, err = ctr.itr.Find(ctr.lastIdx, hashBatch, ctr.eqCondVecs)
+				}
 				if err != nil {
 					return err
 				}
@@ -1039,8 +1034,8 @@ func (ctr *container) probe(hashJoin *HashJoin, proc *process.Process, result *v
 							dst := ctr.resBat.Vecs[j]
 							// Tiny matches do not amortize gather setup; leave them on
 							// the scalar path irrespective of estimates or query shape.
-							if len(sels) >= 8 && !dst.GetType().IsVarlen() {
-								if err = ctr.appendFixedBuildColumn(dst, rp.Pos, sels, resMP); err != nil {
+							if len(sels) >= 8 {
+								if err = ctr.appendBuildColumn(dst, rp.Pos, sels, resMP); err != nil {
 									return err
 								}
 								continue
@@ -1729,24 +1724,19 @@ func (ctr *container) appendMarkForEmptyBuildBucket(marker *vector.Vector, proc 
 	return nil
 }
 
-func (ctr *container) appendFixedBuildColumn(dst *vector.Vector, column int32, sels []int32, resMP *mpool.MPool) error {
-	var sources [hashmap.UnitLimit]vector.FixedSourceRow
+// appendBuildColumn appends build column `column` of the build rows sels, in
+// order, with one many-source gather per bounded chunk.
+func (ctr *container) appendBuildColumn(dst *vector.Vector, column int32, sels []int32, resMP *mpool.MPool) error {
+	var srcs [hashmap.UnitLimit]*vector.Vector
+	var rows [hashmap.UnitLimit]int64
 	for len(sels) > 0 {
-		n := min(len(sels), len(sources))
+		n := min(len(sels), len(srcs))
 		for i, sel := range sels[:n] {
 			batchIdx, row := ctr.locateBuildRow(int64(sel))
-			sources[i] = vector.FixedSourceRow{Vec: ctr.rightBats[batchIdx].Vecs[column], Row: row}
+			srcs[i], rows[i] = ctr.rightBats[batchIdx].Vecs[column], row
 		}
-		used, err := dst.TryUnionFlatFixedRows(sources[:n], resMP)
-		if err != nil {
+		if err := dst.UnionRowsFrom(srcs[:n], rows[:n], resMP); err != nil {
 			return err
-		}
-		if !used {
-			for _, row := range sources[:n] {
-				if err = dst.UnionOne(row.Vec, row.Row, resMP); err != nil {
-					return err
-				}
-			}
 		}
 		sels = sels[n:]
 	}
@@ -1981,7 +1971,7 @@ func (ctr *container) appendBuildPayloadRows(hashJoin *HashJoin, proc *process.P
 	firstBatch, _ := ctr.locateBuildRow(rightRows[0])
 	lastBatch, _ := ctr.locateBuildRow(rightRows[matched-1])
 	if matched >= 8 && firstBatch != lastBatch {
-		var sources [hashmap.UnitLimit]vector.FixedSourceRow
+		var srcs [hashmap.UnitLimit]*vector.Vector
 		// Probe outputs are already copied; reuse their selection scratch for
 		// build-local ordinals instead of allocating another per-chunk array.
 		selections := leftRows[:matched]
@@ -1999,32 +1989,10 @@ func (ctr *container) appendBuildPayloadRows(hashJoin *HashJoin, proc *process.P
 				continue
 			}
 			for i := range matched {
-				sources[i] = vector.FixedSourceRow{
-					Vec: ctr.rightBats[rightRows[i]].Vecs[rp.Pos],
-					Row: selections[i],
-				}
+				srcs[i] = ctr.rightBats[rightRows[i]].Vecs[rp.Pos]
 			}
-			dst := ctr.resBat.Vecs[j]
-			used, err := dst.TryUnionFlatFixedRows(sources[:matched], resMP)
-			if err != nil {
+			if err := ctr.resBat.Vecs[j].UnionRowsFrom(srcs[:matched], selections, resMP); err != nil {
 				return 0, err
-			}
-			if !used {
-				for start := 0; start < matched; {
-					end := start + 1
-					for end < matched && sources[end].Vec == sources[start].Vec {
-						end++
-					}
-					if end-start == 1 {
-						err = dst.UnionOne(sources[start].Vec, selections[start], resMP)
-					} else {
-						err = dst.Union(sources[start].Vec, selections[start:end], resMP)
-					}
-					if err != nil {
-						return 0, err
-					}
-					start = end
-				}
 			}
 		}
 		return matched, nil

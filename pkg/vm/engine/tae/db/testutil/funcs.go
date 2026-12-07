@@ -23,14 +23,15 @@ import (
 	"time"
 
 	pkgcatalog "github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/objectio/ioutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/catalog"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/common"
-	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/containers"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/db"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/handle"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/iface/txnif"
@@ -69,7 +70,7 @@ func WithTestAllPKType(t *testing.T, tae *db.DB, test func(*testing.T, *db.DB, *
 	wg.Wait()
 }
 
-func LenOfBats(bats []*containers.Batch) int {
+func LenOfBats(bats []*batch.BatchWithDeletes) int {
 	rows := 0
 	for _, bat := range bats {
 		rows += bat.Length()
@@ -111,15 +112,15 @@ func CreateRelationNoCommit(t *testing.T, e *db.DB, dbName string, schema *catal
 	return
 }
 
-func makeRespBatchFromSchema(schema *catalog.Schema) *containers.Batch {
-	bat := containers.NewBatch()
+func makeRespBatchFromSchema(schema *catalog.Schema) *batch.BatchWithDeletes {
+	bat := batch.NewBatchWithDeletes(0)
 	typs := schema.AllTypes()
 	attrs := schema.AllNames()
 	for i, attr := range attrs {
 		if attr == catalog.PhyAddrColumnName {
 			continue
 		}
-		bat.AddVector(attr, containers.MakeVector(typs[i], common.CheckpointAllocator))
+		bat.AddVector(vector.NewVec(typs[i], engine.CheckpointAllocator))
 	}
 	return bat
 }
@@ -183,6 +184,19 @@ func DropRelation2(ctx context.Context, txn txnif.AsyncTxn, db handle.Database, 
 	if err != nil {
 		return err
 	}
+	return deleteRelationCatalogRows(ctx, txn, db, rel.Schema(false).(*catalog.Schema))
+}
+
+// ReplaceRelationCatalogRows records the catalog DML that accompanies a CN
+// schema change. A checkpoint rebuilds the table from these rows.
+func ReplaceRelationCatalogRows(ctx context.Context, txn txnif.AsyncTxn, db handle.Database, rel handle.Relation, previous *catalog.Schema) error {
+	if err := deleteRelationCatalogRows(ctx, txn, db, previous); err != nil {
+		return err
+	}
+	return appendRelationCatalogRows(ctx, txn, rel, rel.Schema(false).(*catalog.Schema))
+}
+
+func deleteRelationCatalogRows(ctx context.Context, txn txnif.AsyncTxn, db handle.Database, schema *catalog.Schema) error {
 	catalogdb, err := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	if err != nil {
 		return err
@@ -199,16 +213,16 @@ func DropRelation2(ctx context.Context, txn txnif.AsyncTxn, db handle.Database, 
 	defer packer.Close()
 	packer.EncodeUint32(txn.GetTenantID())
 	packer.EncodeStringType([]byte(db.GetName()))
-	packer.EncodeStringType([]byte(tblName))
+	packer.EncodeStringType([]byte(schema.Name))
 	if err := tblHandle.DeleteByFilter(ctx, handle.NewEQFilter(packer.Bytes())); err != nil {
 		return err
 	}
 
-	for _, col := range rel.Schema(false).(*catalog.Schema).ColDefs {
+	for _, col := range schema.ColDefs {
 		packer.Reset()
 		packer.EncodeUint32(txn.GetTenantID())
 		packer.EncodeStringType([]byte(db.GetName()))
-		packer.EncodeStringType([]byte(tblName))
+		packer.EncodeStringType([]byte(schema.Name))
 		packer.EncodeStringType([]byte(col.Name))
 		if err := colHandle.DeleteByFilter(ctx, handle.NewEQFilter(packer.Bytes())); err != nil {
 			return err
@@ -222,18 +236,25 @@ func CreateRelation2(ctx context.Context, txn txnif.AsyncTxn, db handle.Database
 	if err != nil {
 		return nil, err
 	}
+	if err := appendRelationCatalogRows(ctx, txn, rel, schema); err != nil {
+		return nil, err
+	}
+	return rel, nil
+}
+
+func appendRelationCatalogRows(ctx context.Context, txn txnif.AsyncTxn, rel handle.Relation, schema *catalog.Schema) error {
 	relEntry := rel.GetMeta().(*catalog.TableEntry)
 	catalogdb, err := txn.GetDatabaseByID(pkgcatalog.MO_CATALOG_ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tblHandle, err := catalogdb.GetRelationByID(pkgcatalog.MO_TABLES_ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	colHandle, err := catalogdb.GetRelationByID(pkgcatalog.MO_COLUMNS_ID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	bat := makeRespBatchFromSchema(catalog.SystemTableSchema)
@@ -245,7 +266,7 @@ func CreateRelation2(ctx context.Context, txn txnif.AsyncTxn, db handle.Database
 		txnimpl.FillTableRow(relEntry, schema, def.Name, bat.Vecs[def.Idx])
 	}
 	if err := tblHandle.Append(ctx, bat); err != nil {
-		return nil, err
+		return err
 	}
 	colBat := makeRespBatchFromSchema(catalog.SystemColumnSchema)
 	defer colBat.Close()
@@ -256,10 +277,7 @@ func CreateRelation2(ctx context.Context, txn txnif.AsyncTxn, db handle.Database
 		txnimpl.FillColumnRow(relEntry, schema, def.Name, colBat.Vecs[def.Idx])
 	}
 
-	if err := colHandle.Append(ctx, colBat); err != nil {
-		return nil, err
-	}
-	return rel, nil
+	return colHandle.Append(ctx, colBat)
 }
 
 func CreateRelationAndAppend2(
@@ -268,7 +286,7 @@ func CreateRelationAndAppend2(
 	e *db.DB,
 	dbName string,
 	schema *catalog.Schema,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	createDB bool) {
 	ctx := context.Background()
 	txn, err := e.StartTxn(nil)
@@ -402,7 +420,7 @@ func CreateRelationAndAppend(
 	e *db.DB,
 	dbName string,
 	schema *catalog.Schema,
-	bat *containers.Batch,
+	bat *batch.BatchWithDeletes,
 	createDB bool) {
 	txn, err := e.StartTxn(nil)
 	txn.BindAccessInfo(tenantID, 0, 0)
@@ -515,7 +533,7 @@ func CheckAllColRowsByScan(t *testing.T, rel handle.Relation, expectRows int, ap
 
 func GetColumnRowsByScan(t *testing.T, rel handle.Relation, colIdx int, applyDelete bool) int {
 	rows := 0
-	ForEachColumnView(t, rel, colIdx, func(view *containers.Batch) (err error) {
+	ForEachColumnView(t, rel, colIdx, func(view *batch.BatchWithDeletes) (err error) {
 		if applyDelete {
 			view.Compact()
 		}
@@ -526,12 +544,12 @@ func GetColumnRowsByScan(t *testing.T, rel handle.Relation, colIdx int, applyDel
 	return rows
 }
 
-func ForEachColumnView(t *testing.T, rel handle.Relation, colIdx int, fn func(view *containers.Batch) error) {
+func ForEachColumnView(t *testing.T, rel handle.Relation, colIdx int, fn func(view *batch.BatchWithDeletes) error) {
 	ForEachObject(t, rel, func(blk handle.Object) (err error) {
 		blkCnt := blk.GetMeta().(*catalog.ObjectEntry).BlockCnt()
 		for i := 0; i < blkCnt; i++ {
-			var view *containers.Batch
-			err := blk.HybridScan(context.Background(), &view, uint16(i), []int{colIdx}, common.DefaultAllocator)
+			var view *batch.BatchWithDeletes
+			err := blk.HybridScan(context.Background(), &view, uint16(i), []int{colIdx}, engine.DefaultAllocator)
 			if err != nil {
 				t.Errorf("blk %v, %v", blk.String(), err)
 				return err
@@ -570,7 +588,7 @@ func forEachObject(t *testing.T, rel handle.Relation, fn func(obj handle.Object)
 	}
 }
 
-func AppendFailClosure(t *testing.T, data *containers.Batch, name string, e *db.DB, wg *sync.WaitGroup) func() {
+func AppendFailClosure(t *testing.T, data *batch.BatchWithDeletes, name string, e *db.DB, wg *sync.WaitGroup) func() {
 	return func() {
 		if wg != nil {
 			defer wg.Done()
@@ -584,7 +602,7 @@ func AppendFailClosure(t *testing.T, data *containers.Batch, name string, e *db.
 	}
 }
 
-func AppendClosure(t *testing.T, data *containers.Batch, name string, e *db.DB, wg *sync.WaitGroup) func() {
+func AppendClosure(t *testing.T, data *batch.BatchWithDeletes, name string, e *db.DB, wg *sync.WaitGroup) func() {
 	return func() {
 		if wg != nil {
 			defer wg.Done()
@@ -685,21 +703,21 @@ func mergeBlocks(t *testing.T, tenantID uint32, e *db.DB, dbName string, schema 
 	}
 }
 
-func GetSingleSortKeyValue(bat *containers.Batch, schema *catalog.Schema, row int) (v any) {
+func GetSingleSortKeyValue(bat *batch.BatchWithDeletes, schema *catalog.Schema, row int) (v any) {
 	v = bat.Vecs[schema.GetSingleSortKeyIdx()].GetValue(row)
 	return
 }
 
 func MockCNDeleteInS3(
 	fs fileservice.FileService,
-	rowIDVec containers.Vector,
-	pkVec containers.Vector,
+	rowIDVec *vector.Vector,
+	pkVec *vector.Vector,
 	schema *catalog.Schema,
 	txn txnif.AsyncTxn,
 ) (stats objectio.ObjectStats, err error) {
-	bat := containers.NewBatch()
-	bat.AddVector(objectio.TombstoneAttr_Rowid_Attr, rowIDVec)
-	bat.AddVector("pk", pkVec)
+	bat := batch.NewBatchWithDeletes(0)
+	bat.AddVector(rowIDVec)
+	bat.AddVector(pkVec)
 	name := objectio.MockObjectName()
 	writer, err := ioutil.NewBlockWriterNew(fs, name, 0, nil, true)
 	writer.SetPrimaryKeyWithType(uint16(objectio.TombstonePrimaryKeyIdx), index.HBF,
@@ -708,7 +726,7 @@ func MockCNDeleteInS3(
 	if err != nil {
 		return
 	}
-	_, err = writer.WriteBatch(containers.ToCNBatch(bat))
+	_, err = writer.WriteBatch(bat.AsBatch())
 	if err != nil {
 		return
 	}
@@ -789,8 +807,8 @@ func DeleteAllWithCommitTS(t *testing.T, accountID uint32, db *db.DB, dbName, ta
 		defer blk.Close()
 		blkCnt := uint16(blk.BlkCnt())
 		for i := uint16(0); i < blkCnt; i++ {
-			var view *containers.Batch
-			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, common.DefaultAllocator)
+			var view *batch.BatchWithDeletes
+			err := blk.HybridScan(context.Background(), &view, i, []int{rowIDIdx, pkIdx}, engine.DefaultAllocator)
 			require.NoError(t, err)
 			defer view.Close()
 			view.Compact()
@@ -803,11 +821,11 @@ func DeleteAllWithCommitTS(t *testing.T, accountID uint32, db *db.DB, dbName, ta
 	return txn.GetCommitTS()
 }
 
-func Append(t *testing.T, accountID uint32, db *db.DB, dbName, tableName string, bat *containers.Batch) {
+func Append(t *testing.T, accountID uint32, db *db.DB, dbName, tableName string, bat *batch.BatchWithDeletes) {
 	AppendWithCommitTS(t, accountID, db, dbName, tableName, bat)
 }
 
-func AppendWithCommitTS(t *testing.T, accountID uint32, db *db.DB, dbName, tableName string, bat *containers.Batch) types.TS {
+func AppendWithCommitTS(t *testing.T, accountID uint32, db *db.DB, dbName, tableName string, bat *batch.BatchWithDeletes) types.TS {
 	txn, rel := GetRelation(t, accountID, db, dbName, tableName)
 	require.NoError(t, rel.Append(context.Background(), bat))
 	err := txn.Commit(context.Background())
