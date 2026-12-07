@@ -139,7 +139,6 @@ func requireSameSum(t *testing.T, mp *mpool.MPool, got, want AggFuncExec) {
 // halves.
 func TestGroupSumMatchesTheCountingExecutor(t *testing.T) {
 	for _, arg := range sumArgTypes {
-		// 2 to 16 groups (narrowDenseGroups) take sumFewGroups on sum128Exec.
 		for _, groups := range []int{1, 2, 4, 16, 17, 300, AggBatchSize + 808} {
 			for _, order := range []string{"random", "runs", "sorted"} {
 				for _, mode := range []string{"plain", "nulls", "sparse", "all-null", "constant", "const-null"} {

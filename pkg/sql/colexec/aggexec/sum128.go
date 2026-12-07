@@ -17,7 +17,6 @@ package aggexec
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
-	"github.com/matrixorigin/matrixone/pkg/common/util"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 )
@@ -35,9 +34,6 @@ import (
 // executors makeAgg builds.
 type sum128Exec[A int32 | int64 | uint64] struct {
 	aggExec
-	// int64Lanes is set when A is int64: a batch of a few groups without
-	// NULLs is then summed in int64 lanes first (sumFewGroups).
-	int64Lanes bool
 }
 
 // sumDecimal64Exec sums DECIMAL64 and INT64 arguments.
@@ -71,13 +67,11 @@ func newGroupSum128Exec(mp *mpool.MPool, aggID int64, param types.Type) AggFuncE
 	case types.T_uint64:
 		return newSum128Exec[uint64](mp, aggID, param)
 	}
-	return newSumDecimal64Exec(mp, aggID, param)
+	return newSum128Exec[int64](mp, aggID, param)
 }
 
 func newSumDecimal64Exec(mp *mpool.MPool, aggID int64, param types.Type) *sumDecimal64Exec {
-	exec := newSum128Exec[int64](mp, aggID, param)
-	exec.int64Lanes = true
-	return exec
+	return newSum128Exec[int64](mp, aggID, param)
 }
 
 func newSum128Exec[A int32 | int64 | uint64](mp *mpool.MPool, aggID int64, param types.Type) *sum128Exec[A] {
@@ -190,10 +184,9 @@ func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vec
 	}
 	state := exec.state[0].vecs[0]
 	sums := chunkArr[types.Decimal128](state)
-	switch {
-	case vec.IsConst() || vec.HasNull():
+	if vec.IsConst() || vec.HasNull() {
 		sumEach(sums, offset, groups, vals, nulls)
-	case !exec.sumFewGroups(sums, groups, vals[offset:offset+len(groups)]):
+	} else {
 		sumRuns(sums, groups, vals[offset:offset+len(groups)])
 	}
 	// The loops above write nothing but sums. While some group still has no
@@ -259,39 +252,6 @@ func sumRuns[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64,
 			sums[group-1] = sums[group-1].Add128Unchecked(widen128(vals[i]))
 		}
 	}
-}
-
-// sumFewGroupsRows is the fewest rows of a batch that sumFewGroups takes.
-const sumFewGroupsRows = 64
-
-// sumFewGroups adds vals[i] to sums[groups[i]-1] for a state of at most
-// narrowDenseGroups groups and int64 values without NULLs. The rows go to
-// four int64 lanes per group in turn, so neither a run of one group nor rows
-// of few groups taking turns wait on the add before them, and each group's
-// lanes go to its sum once. It returns false, having added nothing, when the
-// state has one group or more than narrowDenseGroups, the batch is small, A
-// is not int64, or a lane overflows int64.
-//
-// The lanes cost the same per row in any order of the groups. sumRuns costs
-// less when rows of one group come in long runs and more when the groups
-// take turns, as they do in a table not ordered by them.
-func (exec *sum128Exec[A]) sumFewGroups(sums []types.Decimal128, groups []uint64, vals []A) bool {
-	live := int(exec.state[0].length)
-	// One group's rows are a single run, which sumRuns keeps in a register;
-	// a batch of fewer than sumFewGroupsRows rows does not pay for zeroing
-	// the lanes.
-	if !exec.int64Lanes || live < 2 || live > narrowDenseGroups || len(groups) < sumFewGroupsRows {
-		return false
-	}
-	var d narrowDense
-	if !d.sumDecimal64(groups, util.UnsafeSliceCast[types.Decimal64](vals), 0, -1) {
-		return false
-	}
-	for g := 1; g <= live; g++ {
-		lo, hi, _ := d.total(g)
-		sums[g-1] = sums[g-1].Add128Unchecked(types.Decimal128{B0_63: lo, B64_127: hi})
-	}
-	return true
 }
 
 // sumEach is sumRuns for a column with NULLs or a constant, whose one value
