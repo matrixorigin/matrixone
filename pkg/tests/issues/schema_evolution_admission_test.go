@@ -524,6 +524,18 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 		return
 	}
 
+	t.Run("account scope rejects database retention", func(t *testing.T) {
+		sourceDB, err := sql.Open("mysql", fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/cdc_admission_src", port))
+		require.NoError(t, err)
+		defer sourceDB.Close()
+		statement := fmt.Sprintf("create cdc cdc_admission_account '%s' 'matrixone' '%s' '*.*' {'Level'='account','NoFull'='true'} internal", uri, uri)
+		_, err = sourceDB.ExecContext(ctx, statement)
+		require.ErrorContains(t, err, "PITR config of *.* insufficient (<2h)")
+		covered, registered := readTasks(t)
+		require.Zero(t, covered)
+		require.Zero(t, registered)
+	})
+
 	holdAdmission := func(t *testing.T) func() {
 		t.Helper()
 		release := make(chan struct{})

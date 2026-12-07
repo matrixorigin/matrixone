@@ -7407,7 +7407,7 @@ func (s *Scope) CreateCDC(c *Compile) error {
 			return 0, err
 		}
 		if err := cdc.ValidateTaskSourceEligibility(
-			ctx, tx, opts.UserInfo.AccountId, c.db, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
 		); err != nil {
 			return 0, err
 		}

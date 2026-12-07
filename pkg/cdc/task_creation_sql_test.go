@@ -104,7 +104,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			return executor.Result{}, nil
 		}, nil)
 
-		err := ValidateTaskSourceEligibility(ctx, tx, 7, "", tablePtsJSON, "", "")
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, tablePtsJSON, "", "")
 		require.ErrorContains(t, err, "PITR config")
 		require.Len(t, pitrQueries, 4)
 		require.Contains(t, pitrQueries[0], "level = 'cluster' AND pitr_status = 1")
@@ -126,7 +126,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			return executor.Result{}, nil
 		}, nil)
 
-		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, "", tablePtsJSON, "", ""))
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, tablePtsJSON, "", ""))
 	})
 
 	t.Run("rejects stale database generation on database wildcard scope", func(t *testing.T) {
@@ -148,13 +148,18 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			return executor.Result{}, nil
 		}, nil)
 
-		err := ValidateTaskSourceEligibility(ctx, tx, 7, "", dbPtsJSON, "", "")
+		err := ValidateTaskSourceEligibility(ctx, tx, 7, dbPtsJSON, "", "")
 		require.ErrorContains(t, err, "PITR config")
 		require.True(t, sawLiveDBLookup)
 		require.True(t, sawNewObjPitr)
 	})
 
 	t.Run("preserves active account and cluster pitr coverage", func(t *testing.T) {
+		accountPts, err := CDCParsePitrGranularity(ctx, CDCPitrGranularity_Account, "")
+		require.NoError(t, err)
+		accountPtsJSON, err := JsonEncode(accountPts)
+		require.NoError(t, err)
+
 		accountTx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 			if strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") {
 				return makeTableResult(201, 401, "src_db", "t1"), nil
@@ -167,7 +172,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			}
 			return executor.Result{}, nil
 		}, nil)
-		require.NoError(t, ValidateTaskSourceEligibility(ctx, accountTx, 7, "", tablePtsJSON, "", ""))
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, accountTx, 7, accountPtsJSON, "", ""))
 
 		clusterTx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
 			if strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") {
@@ -179,7 +184,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			}
 			return executor.Result{}, nil
 		}, nil)
-		require.NoError(t, ValidateTaskSourceEligibility(ctx, clusterTx, 7, "", tablePtsJSON, "", ""))
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, clusterTx, 7, accountPtsJSON, "", ""))
 	})
 
 	t.Run("uses unfiltered database scan for mode-2 malformed utf8 name", func(t *testing.T) {
@@ -212,7 +217,7 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			return executor.Result{}, nil
 		}, nil)
 
-		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, "", malformedPtsJSON, "", ""))
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, malformedPtsJSON, "", ""))
 		require.True(t, sawUnfilteredDBQuery)
 	})
 }

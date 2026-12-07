@@ -138,7 +138,7 @@ func (t *CDCDao) CreateTask(
 			return 0, err
 		}
 		if err := cdc.ValidateTaskSourceEligibility(
-			ctx, tx, opts.UserInfo.AccountId, "", opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
+			ctx, tx, opts.UserInfo.AccountId, opts.PitrTables, opts.ExcludePattern, opts.ExtraOpts,
 		); err != nil {
 			return 0, err
 		}

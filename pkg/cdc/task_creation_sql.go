@@ -60,7 +60,6 @@ func ValidateTaskSourceEligibility(
 	ctx context.Context,
 	tx executor.TxnExecutor,
 	accountID uint32,
-	currentDB string,
 	pitrTablesJSON string,
 	excludePattern string,
 	extraOptsJSON string,
@@ -77,7 +76,7 @@ func ValidateTaskSourceEligibility(
 	if err != nil {
 		return err
 	}
-	return validateTaskSourcePitrRetention(ctx, tx, accountID, currentDB, &pts, resolvedObjects, minPitrLen)
+	return validateTaskSourcePitrRetention(ctx, tx, accountID, &pts, resolvedObjects, minPitrLen)
 }
 
 func validateTaskSourcePrimaryKeys(
@@ -219,7 +218,6 @@ func validateTaskSourcePitrRetention(
 	ctx context.Context,
 	tx executor.TxnExecutor,
 	accountID uint32,
-	currentDB string,
 	pts *PatternTuples,
 	resolvedObjects [][]resolvedCDCSourceObject,
 	minPitrLen int64,
@@ -307,13 +305,7 @@ func validateTaskSourcePitrRetention(
 
 		isAccountPattern := pt.Source.Database == CDCPitrGranularity_All && pt.Source.Table == CDCPitrGranularity_All
 		if isAccountPattern {
-			if currentDB != "" {
-				if ok, err := checkDBByName(currentDB); err != nil {
-					return err
-				} else if ok {
-					continue
-				}
-			}
+			// Only the account or cluster policy can cover all databases.
 			return moerr.NewInternalErrorf(ctx,
 				"PITR config of %s.%s insufficient (<%dh)", pt.Source.Database, pt.Source.Table, minPitrLen)
 		}
