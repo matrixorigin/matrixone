@@ -15,6 +15,7 @@
 package types
 
 import (
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -98,6 +99,54 @@ func ParseSetIndex(setStr string, bits uint64) (string, error) {
 	return descriptor.FormatValue(bits)
 }
 
+// SetMapping maps the selected members of one SET domain to another.
+// It is built per expression batch and does not retain domain pairs globally.
+type SetMapping struct {
+	source  *SetDomain
+	target  *SetDomain
+	bits    [MaxSetMembers]uint64
+	missing uint64
+}
+
+// NewSetMapping builds a member mapping using the existing SET domain rules.
+func NewSetMapping(source, target string) (SetMapping, error) {
+	from, err := getSetDescriptor(source)
+	if err != nil {
+		return SetMapping{}, err
+	}
+	to, err := getSetDescriptor(target)
+	if err != nil {
+		return SetMapping{}, err
+	}
+	mapping := SetMapping{source: from, target: to}
+	for i, member := range from.values {
+		if origin, ok := to.normalizedToOrigin[sqlcompat.ToLower(member)]; ok {
+			mapping.bits[i] = to.valueToBit[origin]
+		} else {
+			mapping.missing |= uint64(1) << uint(i)
+		}
+	}
+	return mapping, nil
+}
+
+// Convert validates the source bitmap, then maps its members. IGNORE drops
+// members absent from the target; it never masks a corrupt source bitmap.
+func (mapping *SetMapping) Convert(value uint64, ignore bool) (uint64, error) {
+	if _, err := mapping.source.ParseValue(value); err != nil {
+		return 0, err
+	}
+	if missing := value & mapping.missing; missing != 0 && !ignore {
+		member := mapping.source.values[bits.TrailingZeros64(missing)]
+		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: item %q is not in set [%s]", member, strings.Join(mapping.target.values, ","))
+	}
+	var result uint64
+	for value != 0 {
+		result |= mapping.bits[bits.TrailingZeros64(value)]
+		value &= value - 1
+	}
+	return result, nil
+}
+
 // SetDomain owns the member lookup and bitmap rules for one SET definition.
 type SetDomain struct {
 	values             []string
@@ -111,6 +160,9 @@ func getSetDescriptor(setStr string) (*SetDomain, error) {
 		return descriptor.(*SetDomain), nil
 	}
 
+	// Callers may supply a string backed by a reusable vector buffer. The
+	// cached key and member slices must own their bytes after that buffer dies.
+	setStr = strings.Clone(setStr)
 	descriptor, err := NewSetDomain(setStr)
 	if err != nil {
 		return nil, err

@@ -1179,6 +1179,9 @@ func CastValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWrappe
 	rs := vector.MustFunctionResult[types.Enum](result)
 	values := vector.GenerateFunctionStrParameter(ivecs[1])
 	paramKind := ivecs[1].GetPrepareParamKind()
+	if len(ivecs) == 5 {
+		paramKind = ivecs[4].GetPrepareParamKind()
+	}
 	warnings, allowAdjustment := enumAssignmentWarnings(proc)
 	for i := uint64(0); i < uint64(length); i++ {
 		if err := target.at(i); err != nil {
@@ -1494,6 +1497,9 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 	typeSets := vector.GenerateFunctionStrParameter(ivecs[0])
 	setValues := vector.GenerateFunctionStrParameter(ivecs[1])
 	paramKind := ivecs[1].GetPrepareParamKind()
+	if len(ivecs) == 3 {
+		paramKind = ivecs[2].GetPrepareParamKind()
+	}
 	ignore := statementIgnore(proc)
 	parseNumeric := setNumericParser(ignore)
 
@@ -1542,6 +1548,46 @@ func CastSetValueToIndex(ivecs []*vector.Vector, result vector.FunctionResultWra
 			}
 		}
 		if err = rs.Append(index, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// castSetToSet maps source members without passing through their potentially
+// ambiguous display string. Constant domains share one mapping per batch.
+func castSetToSet(ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	targets := vector.GenerateFunctionStrParameter(ivecs[0])
+	values := vector.GenerateFunctionFixedTypeParameter[uint64](ivecs[1])
+	sources := vector.GenerateFunctionStrParameter(ivecs[2])
+	rs := vector.MustFunctionResult[uint64](result)
+	constant := ivecs[0].IsConst() && ivecs[2].IsConst()
+	ignore := statementIgnore(proc)
+	var mapping types.SetMapping
+	mappedDomain := false
+	for i := uint64(0); i < uint64(length); i++ {
+		target, targetNull := targets.GetStrValue(i)
+		value, valueNull := values.GetValue(i)
+		source, sourceNull := sources.GetStrValue(i)
+		if targetNull || valueNull || sourceNull || selectList.Contains(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		if !mappedDomain || !constant {
+			var err error
+			mapping, err = types.NewSetMapping(functionUtil.QuickBytesToStr(source), functionUtil.QuickBytesToStr(target))
+			if err != nil {
+				return err
+			}
+			mappedDomain = true
+		}
+		mapped, err := mapping.Convert(value, ignore)
+		if err != nil {
+			return err
+		}
+		if err = rs.Append(mapped, false); err != nil {
 			return err
 		}
 	}
@@ -1624,6 +1670,43 @@ func CastSetIndexValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 			return err
 		}
 		if err = rs.Append(index, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func castNumericToSet[T int64 | float64](ivecs []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	rs := vector.MustFunctionResult[uint64](result)
+	domains := vector.GenerateFunctionStrParameter(ivecs[0])
+	values := vector.GenerateFunctionFixedTypeParameter[T](ivecs[1])
+	ignore := statementIgnore(proc)
+	parseNumeric := setNumericParser(ignore)
+	for i := uint64(0); i < uint64(length); i++ {
+		domain, domainNull := domains.GetStrValue(i)
+		value, valueNull := values.GetValue(i)
+		if domainNull || valueNull || selectList.Contains(i) {
+			if err := rs.Append(0, true); err != nil {
+				return err
+			}
+			continue
+		}
+		var bits uint64
+		switch n := any(value).(type) {
+		case int64:
+			bits = uint64(n)
+		case float64:
+			var ok bool
+			bits, ok = EnumSetFloatToUint64(n)
+			if !ok && !ignore {
+				return moerr.NewOutOfRangeNoCtx("SET", fmt.Sprint(n))
+			}
+		}
+		bits, err := parseNumeric(functionUtil.QuickBytesToStr(domain), bits)
+		if err != nil {
+			return err
+		}
+		if err = rs.Append(bits, false); err != nil {
 			return err
 		}
 	}

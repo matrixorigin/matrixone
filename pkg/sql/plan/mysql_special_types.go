@@ -186,7 +186,7 @@ func enumConversionResultType(expr *plan.Expr) (plan.Type, bool) {
 	id, _ := function.DecodeOverloadID(f.Func.Obj)
 	valueConversion := id == function.CAST_VALUE_TO_INDEX
 	if valueConversion {
-		if len(f.Args) != 2 && len(f.Args) != 3 && len(f.Args) != 4 && len(f.Args) != 6 {
+		if len(f.Args) != 2 && len(f.Args) != 3 && len(f.Args) != 4 && len(f.Args) != 5 && len(f.Args) != 6 {
 			return plan.Type{}, false
 		}
 	} else if id != function.CAST_INDEX_VALUE_TO_INDEX || (len(f.Args) != 2 && len(f.Args) != 3) {
@@ -287,6 +287,16 @@ func isSetPlanType(typ *plan.Type) bool {
 
 func isEnumOrSetPlanType(typ *plan.Type) bool {
 	return isEnumPlanType(typ) || isSetPlanType(typ)
+}
+
+// A direct prepared marker must retain its runtime type until the ENUM/SET
+// assignment converter interprets its value.
+func (builder *QueryBuilder) isPreparedSpecialAssignmentParam(typ Type, expr tree.Expr) bool {
+	if !builder.isPrepareStatement || !isEnumOrSetPlanType(&typ) {
+		return false
+	}
+	_, isParam := unwrapParenExpr(expr).(*tree.ParamExpr)
+	return isParam
 }
 
 // makeInsertIgnoreMySQLSpecialTypeConstExpr implements MySQL's INSERT IGNORE
@@ -592,7 +602,7 @@ func (builder *QueryBuilder) canProjectEnumOrdinal(col *Expr, domain *plan.Type)
 	if !ok {
 		return false
 	}
-	distinctInputs := builder.distinctInputNodes(nodeID)
+	distinctInputs := builder.specialStorageEqualityBoundaries(nodeID, false)
 	transparent := func(node *plan.Node, _ int32) bool {
 		_, distinct := distinctInputs[node.NodeId]
 		if distinct {

@@ -3698,7 +3698,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 					node.ProjectList[columnIdx] = converted[0]
 				}
 				if !argsType[idx].Eq(targetArgType) {
-					if argsType[idx].Oid == types.T_any {
+					// Retype a NULL literal directly; an explicit CAST is still
+					// an expression and can affect the common set-operation type.
+					if argsType[idx].Oid == types.T_any || isNullLiteralExpr(node.ProjectList[columnIdx]) {
 						node.ProjectList[columnIdx].Typ = targetType
 					} else {
 						node.ProjectList[columnIdx], err = appendCastBeforeExpr(builder.GetContext(), node.ProjectList[columnIdx], targetType)
