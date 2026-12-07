@@ -25,6 +25,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
 
@@ -457,7 +458,7 @@ func bindPublicationSnapshotRecordForDrop(
 		// against the current catalog row behind the published name; COPY
 		// ALTER keeps the logical id, drop/recreate mints a new one.
 		curSQL, err := getSqlForCheckDatabaseTableWithSnapshot(
-			ctx, anchoredDbName, record.tableName, physID, 0)
+			ctx, anchoredDbName, record.tableName, physID, timestamp.Timestamp{})
 		if err != nil {
 			return err
 		}

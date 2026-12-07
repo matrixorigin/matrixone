@@ -147,6 +147,13 @@ func (builder *QueryBuilder) appendVirtualTimestampStage(previousID, previousTag
 		}
 		projects[len(table.Cols)+pos] = GetColExpr(col.Typ, previousTag, physicalPos)
 	}
+	if hasOldImage {
+		// Preserve metadata after the two row images, such as the UPDATE row ordinal.
+		previousProjects := builder.qry.Nodes[previousID].ProjectList
+		for pos := len(projects); pos < len(previousProjects); pos++ {
+			projects = append(projects, GetColExpr(previousProjects[pos].Typ, previousTag, int32(pos)))
+		}
+	}
 	expr := DeepCopyExpr(table.Cols[generatedPos].GeneratedCol.Expr)
 	if err := plan.VisitExprTree(expr, func(node *plan.Expr) error {
 		if col := node.GetCol(); col != nil {
