@@ -47,6 +47,11 @@ type pathMatchFrame struct {
 	end       int
 }
 
+type recursivePathVisit struct {
+	node      *byte
+	remaining int
+}
+
 type pathMatchPhase uint8
 
 const (
@@ -112,12 +117,27 @@ func (bj ByteJson) QuerySingleDistinctValue(ctx context.Context, path Path) (val
 	it := PathIterator{stack: frames[:1]}
 	it.stack[0] = pathMatchFrame{value: bj, path: path}
 
-	first, found, err := it.NextContext(ctx)
+	// With multiple recursive legs, different descent routes can reach the
+	// same node at the same recursive leg. Track those states for this query
+	// so each such subtree is explored only once per leg.
+	var seen map[recursivePathVisit]struct{}
+	recursive := false
+	for _, sub := range path.paths {
+		if sub.tp == subPathDoubleStar {
+			if recursive {
+				seen = make(map[recursivePathVisit]struct{})
+				break
+			}
+			recursive = true
+		}
+	}
+
+	first, found, err := it.nextContext(ctx, seen)
 	if err != nil || !found {
 		return Null, false, false, err
 	}
 	for {
-		next, found, err := it.NextContext(ctx)
+		next, found, err := it.nextContext(ctx, seen)
 		if err != nil {
 			return Null, false, false, err
 		}
@@ -154,6 +174,10 @@ func (it *PathIterator) Next() (value ByteJson, ok bool, err error) {
 // place, so a caller may retry with a live context; no goroutine or unbounded
 // wait is introduced by the iterator.
 func (it *PathIterator) NextContext(ctx context.Context) (value ByteJson, ok bool, err error) {
+	return it.nextContext(ctx, nil)
+}
+
+func (it *PathIterator) nextContext(ctx context.Context, seen map[recursivePathVisit]struct{}) (value ByteJson, ok bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			// A manually assembled or corrupted ByteJson must fail closed. The
@@ -198,6 +222,14 @@ func (it *PathIterator) NextContext(ctx context.Context) (value ByteJson, ok boo
 
 			switch sub.tp {
 			case subPathDoubleStar:
+				if seen != nil {
+					visit := recursivePathVisit{node: &top.value.Data[0], remaining: len(top.path.paths)}
+					if _, visited := seen[visit]; visited {
+						it.popFrame()
+						continue
+					}
+					seen[visit] = struct{}{}
+				}
 				// A double-star first yields the suffix at the current value,
 				// matching ByteJson.query's recursive-descent order.
 				it.stack = append(it.stack, pathMatchFrame{value: top.value, path: remaining})

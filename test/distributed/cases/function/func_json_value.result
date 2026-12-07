@@ -588,6 +588,9 @@ single_node	two_nodes
 select json_value('{"a":1,"nested":{"a":2}}', '$**.a' returning signed default 7 on error) as recursive_multiple, json_value('{"a":1}', '$**.missing' returning signed default 9 on empty error on error) as recursive_empty;
 recursive_multiple	recursive_empty
 7	9
+select json_value('{"child":{"child":{"leaf":42}}}', '$**.child**.leaf' returning signed error on error) as repeated_match, json_value('{"child":{"leaf":1,"nested":{"leaf":1}}}', '$**.child**.leaf' returning signed default 7 on error) as distinct_matches, json_value('{"child":{"leaf":1}}', '$**.child**.missing' returning signed default 9 on empty) as no_match;
+repeated_match	distinct_matches	no_match
+42	7	9
 select json_value('{"😀":1}', '$.😀' returning signed) as invalid_unquoted_member;
 Invalid JSON path expression. The error is around character position 6.
 select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted_unicode_member;

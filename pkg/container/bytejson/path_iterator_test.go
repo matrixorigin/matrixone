@@ -407,6 +407,23 @@ func TestQuerySingleDistinctValueStopsAfterTwoMatches(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
+func TestQuerySingleDistinctValueBoundsRecursiveWork(t *testing.T) {
+	root, err := ParseFromString(`{"child":{"child":{"child":{"child":{"leaf":42}}}}}`)
+	require.NoError(t, err)
+	path, err := ParseJsonPath("$**.child**.child**.leaf")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// Check a deterministic traversal budget independent of machine speed.
+	budget := &pathCheckBudget{Context: ctx, cancel: cancel, left: 80}
+	value, exists, multiple, err := root.QuerySingleDistinctValue(budget, path)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.False(t, multiple)
+	require.Equal(t, "42", value.String())
+}
+
 func TestQuerySingleDistinctValuePropagatesCancellation(t *testing.T) {
 	root, err := ParseFromString(`[{"a":1},{"b":2}]`)
 	require.NoError(t, err)
