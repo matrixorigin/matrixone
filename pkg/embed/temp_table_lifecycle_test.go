@@ -34,13 +34,15 @@ import (
 )
 
 func TestIndexedTempTablesFollowSessionOwner(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
-	cluster, err := startBasicCluster(ctx, WithCNCount(1), WithDataPath(t.TempDir()))
+	cluster, err := startBasicCluster(t.Context(), WithCNCount(1), WithDataPath(t.TempDir()))
 	if cluster != nil {
 		t.Cleanup(func() { require.NoError(t, cluster.Close()) })
 	}
 	require.NoError(t, err)
+	// Cluster startup has its own lifetime; give the SQL lifecycle checks a
+	// full deadline even when a loaded runner takes longer to initialize.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
 	cn, err := cluster.GetCNService(0)
 	require.NoError(t, err)
 
