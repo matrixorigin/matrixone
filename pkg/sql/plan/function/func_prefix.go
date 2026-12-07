@@ -83,8 +83,9 @@ func PrefixInRange(parameters []*vector.Vector, result vector.FunctionResultWrap
 }
 
 type implPrefixIn struct {
-	ready bool
-	vals  [][]byte
+	ready   bool
+	vals    [][]byte
+	hasNull bool
 }
 
 func newImplPrefixIn() *implPrefixIn {
@@ -93,15 +94,19 @@ func newImplPrefixIn() *implPrefixIn {
 
 func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.ready = true
+	op.hasNull = rvec.HasNull()
+	if rvec.IsConst() && rvec.Length() > 0 {
+		if !rvec.IsNull(0) {
+			op.vals = [][]byte{rvec.CloneBytesAt(0)}
+		}
+		return
+	}
 	op.vals = make([][]byte, 0, rvec.Length())
 	for i := 0; i < rvec.Length(); i++ {
-		// prefix_in is an internal access predicate. A NULL IN-list item can
-		// never make a WHERE predicate true, so exclude it from the candidate
-		// prefixes instead of treating its empty payload as a universal prefix.
 		if rvec.IsNull(uint64(i)) {
 			continue
 		}
-		op.vals = append(op.vals, bytes.Clone(rvec.GetBytesAt(i)))
+		op.vals = append(op.vals, rvec.CloneBytesAt(i))
 	}
 	if !rvec.GetSorted() {
 		sort.Slice(op.vals, func(i, j int) bool {
@@ -118,7 +123,65 @@ func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.vals = op.vals[:vlen]
 }
 
+func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
+	rpos, _ := sort.Find(len(op.vals), func(j int) int {
+		return types.PrefixCompare(lval, op.vals[j])
+	})
+	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
+}
+
+// prefixInRow compares each row with its own candidates. The shared-set
+// matcher remains responsible for materialized index and runtime-filter sets.
+func prefixInRow(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if len(parameters) == 2 {
+		return prefixInScalar(parameters, result, proc, length)
+	}
+	if length == 0 {
+		return nil
+	}
+	lhsValue := vector.GenerateFunctionStrParameter(parameters[0])
+	candidates := make([]vector.FunctionParameterWrapper[types.Varlena], len(parameters)-1)
+	for i, parameter := range parameters[1:] {
+		candidates[i] = vector.GenerateFunctionStrParameter(parameter)
+	}
+	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
+	nulls := result.GetResultVector().GetNulls()
+	for i := range length {
+		row := uint64(i)
+		lhs, isNull := lhsValue.GetStrValue(row)
+		if isNull {
+			nulls.Add(row)
+			res[i] = false
+			continue
+		}
+		matched, hasNull := false, false
+		for _, candidate := range candidates {
+			rhs, isNull := candidate.GetStrValue(row)
+			if isNull {
+				hasNull = true
+			} else if bytes.HasPrefix(lhs, rhs) {
+				matched = true
+				break
+			}
+		}
+		res[i] = matched
+		if !matched && hasNull {
+			nulls.Add(row)
+		}
+	}
+	return nil
+}
+
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	if length == 0 {
+		return nil
+	}
+	rNulls := result.GetResultVector().GetNulls()
+	if parameters[0].IsConstNull() || parameters[1].AllNull() {
+		rNulls.AddRange(0, uint64(length))
+		return nil
+	}
+
 	if !op.ready {
 		op.init(parameters[1])
 	}
@@ -128,6 +191,42 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	if len(op.vals) == 0 {
 		for i := range length {
 			res[i] = false
+			if lvec.IsNull(uint64(i)) {
+				rNulls.Add(uint64(i))
+			}
+		}
+		return nil
+	}
+
+	if lvec.IsConst() {
+		matched := op.matchesPrefix(lvec.GetBytesAt(0))
+		if !matched && op.hasNull {
+			for i := range length {
+				res[i] = false
+			}
+			rNulls.AddRange(0, uint64(length))
+			return nil
+		}
+		for i := range length {
+			res[i] = matched
+		}
+		return nil
+	}
+
+	if op.hasNull {
+		lcol, larea := vector.MustVarlenaRawData(lvec)
+		lNulls := lvec.GetNulls()
+		for i := range length {
+			if lNulls.Contains(uint64(i)) {
+				res[i] = false
+				rNulls.Add(uint64(i))
+				continue
+			}
+			matched := op.matchesPrefix(lcol[i].GetByteSlice(larea))
+			res[i] = matched
+			if !matched {
+				rNulls.Add(uint64(i))
+			}
 		}
 		return nil
 	}
@@ -159,7 +258,6 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	} else {
 		if lvecHasNull {
 			lNulls := lvec.GetNulls()
-			rNulls := result.GetResultVector().GetNulls()
 			for i := uint64(0); i < uint64(length); i++ {
 				if lNulls.Contains(i) {
 					res[i] = false
@@ -190,7 +288,10 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 
 // prefixInVarbinary evaluates the scalar overload row by row. Its RHS is a
 // per-row candidate, not a batch-wide set, and must not be cached across evaluations.
-func prefixInVarbinary(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+func prefixInScalar(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
+	if length == 0 {
+		return nil
+	}
 	lvals := vector.GenerateFunctionStrParameter(parameters[0])
 	rvals := vector.GenerateFunctionStrParameter(parameters[1])
 	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())

@@ -1344,6 +1344,40 @@ func estimateFilterWeight(expr *plan.Expr, w float64) float64 {
 	return w
 }
 
+// Short varlen values are commonly cheaper to fetch with the predicate
+// columns in one I/O. For bounded values, use the logical payload of a full
+// object block instead of a field-width-only cutoff. A 96-byte value in the
+// standard 8192-row block represents 768 KiB, which is large enough to avoid
+// eagerly copying the whole output column for a selective filter. Unbounded
+// payload types are always candidates.
+const lateMaterializationMinVarlenBlockBytes = 768 << 10
+
+// IsLateMaterializationCandidate reports whether a column can benefit from selected-row reads.
+func IsLateMaterializationCandidate(typ plan.Type) bool {
+	switch types.T(typ.Id) {
+	case types.T_text,
+		types.T_blob,
+		types.T_json,
+		types.T_datalink,
+		types.T_geometry,
+		types.T_geometry32,
+		types.T_array_float32,
+		types.T_array_float64,
+		types.T_array_bf16,
+		types.T_array_float16,
+		types.T_array_int8,
+		types.T_array_uint8,
+		types.T_array_float8,
+		types.T_array_float4:
+		return true
+	case types.T_char, types.T_varchar, types.T_binary, types.T_varbinary:
+		return typ.Width > 0 &&
+			int64(typ.Width)*int64(objectio.BlockMaxRows) >= lateMaterializationMinVarlenBlockBytes
+	default:
+		return false
+	}
+}
+
 // estimateScanFilterBlockSelectivity returns the scan estimate and the
 // original estimate used to decide whether to retain the pruning predicate.
 // The caller has checked zonemap support for the entire tree.

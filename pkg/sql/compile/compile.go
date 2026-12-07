@@ -6908,7 +6908,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
-	return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	c.projectSelectiveInBackfill(node, left, right, rs)
+	return rs
 }
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
