@@ -39,7 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
-	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -376,24 +376,44 @@ func (ses *Session) SetUserDefinedVar(name string, value interface{}, sql string
 }
 
 func (ses *Session) setUserDefinedVar(name string, value interface{}, sql string, isBin bool) error {
-	return ses.setUserDefinedVarWithKind(name, value, sql, isBin, prepareParamKindFromValue(value))
+	var identity uint8
+	if isBin || value == nil {
+		identity = types.CharsetBinary
+	} else if value, err := ses.GetSessionSysVar("collation_connection"); err == nil {
+		if collation, ok := value.(string); ok {
+			identity = types.TextCollationForName(collation)
+		}
+	}
+	kind := prepareParamKindFromValue(value)
+	typ := userVariableValueType(value, kind, isBin, types.Type{})
+	if kind.IsString() && typ.Oid != types.T_any {
+		typ.Charset = identity
+	}
+	return ses.setUserDefinedVarWithType(name, value, sql, typ)
 }
 
-func (ses *Session) setUserDefinedVarWithKind(
+func (ses *Session) setUserDefinedVarWithType(
 	name string,
 	value interface{},
 	sql string,
-	isBin bool,
-	kind vector.PrepareParamKind,
+	typ types.Type,
 ) error {
 	ses.mu.Lock()
 	defer ses.mu.Unlock()
-	ses.userDefinedVars[sqlcompat.ToLower(name)] = &UserDefinedVar{
-		Value:            value,
-		Sql:              sql,
-		IsBin:            isBin,
-		PrepareParamKind: kind,
+	name = sqlcompat.ToLower(name)
+	if typ.Oid == types.T_any {
+		if previous := ses.userDefinedVars[name]; previous != nil {
+			typ = previous.Type
+		} else {
+			typ = types.T_text.ToType()
+		}
 	}
+	if typ.Oid == types.T_varbinary {
+		typ.Charset = types.CharsetBinary
+	}
+	// A later assignment can make the variable NULL without changing its type.
+	typ.SetNotNull(false)
+	ses.userDefinedVars[name] = &UserDefinedVar{Value: value, Sql: sql, Type: typ}
 	return nil
 }
 

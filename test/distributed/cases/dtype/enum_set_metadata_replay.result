@@ -47,8 +47,9 @@ select hex(v),v+0 from enum_comma order by v+0;
 select count(*) as comma_tables from information_schema.TABLES where TABLE_SCHEMA=database() and TABLE_NAME='enum_comma';
 ➤ comma_tables[-5,64,0]  𝄀
 1
+set sql_mode='STRICT_TRANS_TABLES';
 alter table ordinary_replay modify e enum('a,b','c');
-internal error: convert to MySQL enum failed: item O'Brien is not in enum [a,b c]
+Data truncated for ENUM value "O'Brien"
 select count(*) as exact_members from ordinary_replay where (e+0=1 and s+0=1 and hex(e)='4F27427269656E' and hex(s)='4F27427269656E') or (e+0=2 and s+0=2 and hex(e)='4261636B5C736C617368' and hex(s)='4261636B5C736C617368') or (e+0=3 and s+0=4 and hex(e)='4261636B5C2771756F7465' and hex(s)='4261636B5C2771756F7465');
 ➤ exact_members[-5,64,0]  𝄀
 3

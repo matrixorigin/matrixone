@@ -206,6 +206,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillMem = t.SpillMem
 		op.GroupingFlag = t.GroupingFlag
 		op.GroupBy = t.GroupBy
+		op.GroupByHashKey = t.GroupByHashKey
 		op.Aggs = t.Aggs
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
@@ -343,14 +344,17 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		return op
 	case vm.Intersect:
 		op := intersect.NewArgument()
+		op.HashKey = sourceOp.(*intersect.Intersect).HashKey
 		op.SetInfo(&info)
 		return op
 	case vm.Minus: // 2
 		op := minus.NewArgument()
+		op.HashKey = sourceOp.(*minus.Minus).HashKey
 		op.SetInfo(&info)
 		return op
 	case vm.IntersectAll:
 		op := intersectall.NewArgument()
+		op.HashKey = sourceOp.(*intersectall.IntersectAll).HashKey
 		op.SetInfo(&info)
 		return op
 	case vm.Merge:
@@ -1583,7 +1587,7 @@ func constructTimeWindow(_ context.Context, node *plan.Node, proc *process.Proce
 		aggregationExpressions = append(
 			aggregationExpressions,
 			aggexec.MakeAggFunctionExpression(functionID, isDistinct, args, cfg))
-		typs = append(typs, types.New(types.T(e.Typ.Id), e.Typ.Width, e.Typ.Scale))
+		typs = append(typs, vector.ProtoTypeToType(e.Typ))
 	}
 	wStart := layout.WStartSlot != plan2.TimeWindowSlotNone
 	wEnd := layout.WEndSlot != plan2.TimeWindowSlotNone
@@ -1681,7 +1685,7 @@ func constructSample(node *plan.Node, outputRowCount bool) *sample.Sample {
 	panic("only support sample by rows / percent now.")
 }
 
-func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool, shuffleDop int, proc *process.Process) *group.Group {
+func constructGroup(node *plan.Node, needEval bool, proc *process.Process) *group.Group {
 	aggregationExpressions := make([]aggexec.AggFuncExecExpression, len(node.AggList))
 	for i, expr := range node.AggList {
 		if f, ok := expr.Expr.(*plan.Expr_F); ok {
@@ -1696,17 +1700,13 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 		}
 	}
 
-	typs := make([]types.Type, len(childNode.ProjectList))
-	for i, e := range childNode.ProjectList {
-		typs[i] = types.New(types.T(e.Typ.Id), e.Typ.Width, e.Typ.Scale)
-	}
-
 	arg := group.NewArgument()
 	arg.Aggs = aggregationExpressions
 	arg.NeedEval = needEval
 	arg.SpillMem = node.SpillMem
 	arg.GroupingFlag = node.GroupingFlag
 	arg.GroupBy = node.GroupBy
+	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
 }
 
@@ -1964,6 +1964,7 @@ func constructMergeGroup(node *plan.Node, aggs []aggexec.AggFuncExecExpression) 
 	// group node and then merge them
 	arg.SpillMem = node.SpillMem
 	arg.Aggs = aggs
+	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
 }
 

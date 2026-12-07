@@ -175,9 +175,14 @@ func newCompareFor(typ types.Type, desc, nullsLast, sqlOrder bool) Compare {
 		return newCompare(types.GenericAscCompare[types.MoYear], genericCopy[types.MoYear], nullsLast)
 	case types.T_char, types.T_varchar, types.T_blob,
 		types.T_binary, types.T_varbinary, types.T_json, types.T_text, types.T_datalink, types.T_geometry:
+		var charset uint8
+		if sqlOrder && typ.Oid.IsMySQLString() {
+			charset = typ.Charset
+		}
 		return &strCompare{
 			desc:        desc,
 			nullsLast:   nullsLast,
+			charset:     charset,
 			vs:          make([]*vector.Vector, 2),
 			isConstNull: make([]bool, 2),
 		}

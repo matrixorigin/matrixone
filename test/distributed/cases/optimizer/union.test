@@ -17,4 +17,11 @@ explain select c1 from t1 group by c1;
 explain select c1 from t2 group by c1;
 -- @separator:table
 explain select c1,c2 from t2 group by c1,c2;
+insert into t1 values (1,7,2),(2,7,3),(3,8,3);
+insert into t2 values (1,1,7),(1,2,7),(2,1,7);
+select c1,c2 from (select * from t1 union select * from t1) q order by c1;
+select c2 from t1 union select c2 from t1 order by c2;
+select c1%2 as parity from t1 union select c1%2 as parity from t1 order by parity;
+select c1 from t2 union select c1 from t2 order by c1;
+select c1,c2 from t2 union select c1,c2 from t2 order by c1,c2;
 drop database if exists d1;

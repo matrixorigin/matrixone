@@ -395,11 +395,58 @@ func TestRemoteRunOperatorCodecRoundTrip(t *testing.T) {
 		require.Equal(t, original.VectorOpType, restoredProductL2.VectorOpType)
 	})
 
-	t.Run("IntersectAll", func(t *testing.T) {
-		restored := roundTrip(t, &intersectall.IntersectAll{})
+	for _, tc := range []struct {
+		name string
+		new  func() vm.Operator
+	}{
+		{"intersect", func() vm.Operator { op := intersect.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
+		{"intersect all", func() vm.Operator { op := intersectall.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
+		{"minus", func() vm.Operator { op := minus.NewArgument(); op.HashKey = []int32{1, 3}; return op }},
+	} {
+		t.Run(tc.name+" equality key", func(t *testing.T) {
+			original := tc.new()
+			defer original.Release()
+			restored := roundTrip(t, original)
+			defer restored.Release()
+			copied := dupOperator(original, 0, 1)
+			defer copied.Release()
+			hashKey := func(op vm.Operator) []int32 {
+				switch arg := op.(type) {
+				case *intersect.Intersect:
+					return arg.HashKey
+				case *intersectall.IntersectAll:
+					return arg.HashKey
+				case *minus.Minus:
+					return arg.HashKey
+				default:
+					t.Fatalf("unexpected set operator %T", op)
+					return nil
+				}
+			}
+			require.Equal(t, original.OpType(), restored.OpType())
+			require.Equal(t, []int32{1, 3}, hashKey(restored))
+			require.Equal(t, []int32{1, 3}, hashKey(copied))
+		})
+	}
+	for _, op := range []vm.OpType{vm.Intersect, vm.IntersectAll, vm.Minus} {
+		_, err := convertToVmOperator(&pipeline.Instruction{Op: int32(op)}, ctx, nil)
+		require.ErrorContains(t, err, "missing set-operation instruction")
+	}
+
+	t.Run("GroupByHashKey", func(t *testing.T) {
+		original := group.NewArgument()
+		original.GroupByHashKey = []int32{0, 2}
+		restored := roundTrip(t, original)
 		defer restored.Release()
-		require.IsType(t, &intersectall.IntersectAll{}, restored)
-		require.Equal(t, vm.IntersectAll, restored.OpType())
+		require.Equal(t, original.GroupByHashKey, restored.(*group.Group).GroupByHashKey)
+	})
+
+	t.Run("MergeGroupByHashKey", func(t *testing.T) {
+		original := group.NewArgumentMergeGroup()
+		original.GroupByHashKey = []int32{1}
+		restored := roundTrip(t, original)
+		defer restored.Release()
+		require.Equal(t, original.GroupByHashKey, restored.(*group.MergeGroup).GroupByHashKey)
 	})
 
 	t.Run("SharedTableLock", func(t *testing.T) {

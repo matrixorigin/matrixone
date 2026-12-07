@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -90,6 +91,25 @@ func TestTableQueryPublicationRestoreHistoryRequiresColumnProvenance(t *testing.
 			require.Equal(t, tt.want, tableQueryPublicationHistoryMatches(current, 1, oldSource, previous))
 		})
 	}
+}
+
+func TestTableQueryPublicationRestoreHistoryMatchesEquivalentEnumDomains(t *testing.T) {
+	current := tableQueryPublicationRestoreFixture()
+	column := &current.Sources[1].Columns[0]
+	column.Type = plan.Type{Id: int32(types.T_enum), Enumvalues: "red,blue", EnumCollation: types.EnumCollationUTF8Bin}
+	payload, encoding, err := types.EncodeEnumMembers([]string{"red", "blue"})
+	require.NoError(t, err)
+
+	actual := current.Sources[1]
+	actual.Columns = slices.Clone(actual.Columns)
+	actual.Columns[0].Type.Enumvalues, actual.Columns[0].Type.EnumEncoding = payload, encoding
+	require.True(t, tableQueryPublicationHistoryMatches(current, 1, actual, nil))
+
+	actual.Columns[0].Sequence++
+	require.False(t, tableQueryPublicationHistoryMatches(current, 1, actual, nil))
+	actual.Columns[0].Sequence--
+	actual.Columns[0].Type.Enumvalues = "2#4:blue3:red"
+	require.False(t, tableQueryPublicationHistoryMatches(current, 1, actual, nil))
 }
 
 func TestTableQueryPublicationRestoreBeforeRegistrationRequiresOrigin(t *testing.T) {
@@ -178,6 +198,79 @@ func TestTableQueryPublicationRestoreRemapsOnlyRecreatedSource(t *testing.T) {
 			require.Equal(t, tableQueryPublicationRestoreFixture(), current)
 		})
 	}
+}
+
+func TestQueryPublicationRestoreKeepsMaximumSizeLegacyEnumDefinition(t *testing.T) {
+	const oldJSON = `{"Version":1,"ID":"48284f4a-54d3-44a5-bcb8-844b63b8c878",` +
+		`"SQL":"select label as label from t where label = 'padding'","SQLMode":"","DivPrecisionIncrement":4,"LowerCaseTableNames":1,` +
+		`"Sources":[{"Name":"t","LogicalID":20,"PhysicalID":21,"Columns":[{"Name":"label","Sequence":11,` +
+		`"Type":{"id":66,"enumvalues":"red,blue","enum_collation":2}}]}],` +
+		`"Columns":[{"Name":"label","Sequence":0,"Type":{"id":61,"width":65535,"charset":3},` +
+		`"DeclaredType":{"id":66,"enumvalues":"red,blue","enum_collation":2}}]}`
+	const padding = "padding"
+	old := strings.Replace(oldJSON, padding,
+		strings.Repeat("x", pubsub.MaxQueryPublicationDefinitionBytes-len(oldJSON)+len(padding)), 1)
+	require.Len(t, old, pubsub.MaxQueryPublicationDefinitionBytes)
+	frozen, err := pubsub.DecodeQueryPublication(old)
+	require.NoError(t, err)
+	stmt, err := plan2.ParseQueryPublicationSelect(t.Context(), frozen)
+	require.NoError(t, err)
+	stmt.Free()
+
+	// Binding the restored table now sees an explicitly binary display type.
+	bound := *frozen
+	bound.Sources = slices.Clone(frozen.Sources)
+	bound.Sources[0].LogicalID, bound.Sources[0].PhysicalID = 30, 31
+	bound.Sources[0].Columns = slices.Clone(frozen.Sources[0].Columns)
+	bound.Sources[0].Columns[0].Sequence++
+	payload, encoding, err := types.EncodeEnumMembers([]string{"red", "blue"})
+	require.NoError(t, err)
+	bound.Sources[0].Columns[0].Type.Enumvalues, bound.Sources[0].Columns[0].Type.EnumEncoding = payload, encoding
+	bound.Columns = slices.Clone(frozen.Columns)
+	bound.Columns[0].Charset = uint32(types.CharsetUTF8MB4Bin)
+	bound.Columns[0].Type.EnumEncoding = uint32(types.CharsetUTF8MB4Bin)
+	bound.Columns[0].Type.CollationCoercibility = 2
+	bound.Columns[0].Type.CollationCoercibilitySet = true
+	declared := *bound.Columns[0].DeclaredType
+	declared.Enumvalues, declared.EnumEncoding = payload, encoding
+	bound.Columns[0].DeclaredType = &declared
+
+	for _, path := range []struct {
+		name  string
+		remap func() *pubsub.QueryPublicationDefinition
+	}{
+		{name: "table restore", remap: func() *pubsub.QueryPublicationDefinition {
+			return remapRestoredTableQueryPublication(frozen, &bound, 0, 31)
+		}},
+		{name: "database replay", remap: func() *pubsub.QueryPublicationDefinition {
+			return remapReplayedQueryPublication(frozen, &bound, func(name string, id uint64) bool {
+				return name == "t" && id == 31
+			})
+		}},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			restored := path.remap()
+			require.NotNil(t, restored)
+			raw, err := json.Marshal(restored)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(raw), pubsub.MaxQueryPublicationDefinitionBytes)
+			require.NotContains(t, string(raw), "collation_coercibility")
+			reloaded, err := pubsub.DecodeQueryPublication(string(raw))
+			require.NoError(t, err)
+			require.Equal(t, frozen.ID, reloaded.ID)
+			require.Equal(t, frozen.SQL, reloaded.SQL)
+			require.Equal(t, bound.Sources[0].LogicalID, reloaded.Sources[0].LogicalID)
+			require.Equal(t, bound.Sources[0].PhysicalID, reloaded.Sources[0].PhysicalID)
+			require.Equal(t, bound.Sources[0].Columns[0].Sequence, reloaded.Sources[0].Columns[0].Sequence)
+			require.Equal(t, frozen.Sources[0].Columns[0].Type, reloaded.Sources[0].Columns[0].Type)
+			require.Equal(t, frozen.Columns, reloaded.Columns)
+			require.True(t, plan2.QueryPublicationContractMatches(reloaded, &bound, true))
+		})
+	}
+
+	require.Nil(t, remapReplayedQueryPublication(frozen, &bound, func(_ string, _ uint64) bool { return false }))
+	require.Equal(t, uint64(21), frozen.Sources[0].PhysicalID)
+	require.Equal(t, uint32(11), frozen.Sources[0].Columns[0].Sequence)
 }
 
 func TestTableQueryPublicationRestoreBindingPropagatesStorageFailures(t *testing.T) {

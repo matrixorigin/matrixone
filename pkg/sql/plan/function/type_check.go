@@ -20,20 +20,27 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 )
 
+// enumNumericType selects rules using ENUM's ordinal representation. The
+// eventual cast still starts from T_enum, preserving its value and NULLs.
+func enumNumericType(t types.Type) types.Type {
+	if t.Oid == types.T_enum {
+		return types.T_uint16.ToType()
+	}
+	return t
+}
+
 // a fixed type cast rule for
 // 1. Plus Sub Multi
 // 2. Equal NotEqual
 // 3. >= > < <=
 // 4. Mod
 func fixedTypeCastRule1(s1, s2 types.Type) (bool, types.Type, types.Type) {
-	// MySQL evaluates ENUM by its 1-based index in numeric contexts.  Treat it
-	// as uint16 while selecting binary arithmetic and numeric comparison rules;
-	// the later cast still starts from T_enum and preserves NULL handling.
-	if s1.Oid == types.T_enum {
-		s1 = types.T_uint16.ToType()
-	}
-	if s2.Oid == types.T_enum {
-		s2 = types.T_uint16.ToType()
+	enumLeft, enumRight := s1.Oid == types.T_enum, s2.Oid == types.T_enum
+	s1, s2 = enumNumericType(s1), enumNumericType(s2)
+	// The cast table has no uint16 diagonal. A mixed ENUM/uint16 pair still
+	// needs a physical cast; two ENUMs can use their native comparison.
+	if enumLeft != enumRight && s1.Oid == types.T_uint16 && s2.Oid == types.T_uint16 {
+		return true, s1, s2
 	}
 	check := fixedBinaryCastRule1[s1.Oid][s2.Oid]
 	if check.cast {
@@ -110,7 +117,23 @@ func fixedTypeCastRule1(s1, s2 types.Type) (bool, types.Type, types.Type) {
 //  1. Div
 //  2. IntegerDiv
 func fixedTypeCastRule2(s1, s2 types.Type) (bool, types.Type, types.Type) {
+	// Every ENUM ordinal fits in int32. Division's existing signed-integer
+	// rules cover both operand directions, unlike its uint16 rules.
+	hasEnum := s1.Oid == types.T_enum || s2.Oid == types.T_enum
+	if hasEnum {
+		for _, operand := range []*types.Type{&s1, &s2} {
+			switch operand.Oid {
+			case types.T_enum, types.T_bool, types.T_any:
+				*operand = types.T_int32.ToType()
+			case types.T_bit:
+				*operand = types.T_uint64.ToType()
+			}
+		}
+	}
 	check := fixedBinaryCastRule2[s1.Oid][s2.Oid]
+	if hasEnum && !check.cast && s2.Oid == types.T_decimal256 && s1.Oid == types.T_int32 {
+		check = tarTypes{cast: true, left: types.T_decimal256, right: types.T_decimal256}
+	}
 	if check.cast {
 		t1, t2 := check.left.ToType(), check.right.ToType()
 

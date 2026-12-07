@@ -18,8 +18,28 @@ import (
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/stretchr/testify/require"
 )
+
+func TestTextAndEnumTypeWireDomains(t *testing.T) {
+	for _, oid := range []types.T{types.T_char, types.T_varchar, types.T_text} {
+		for _, identity := range []uint32{0, types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI} {
+			wire := plan.Type{Id: int32(oid), EnumEncoding: identity}
+			native := ProtoTypeToType(wire)
+			require.Equal(t, uint8(identity), native.Charset)
+			require.Zero(t, native.GetEnumEncoding())
+			require.Equal(t, identity, TypeToProtoType(native).EnumEncoding)
+		}
+	}
+	wire := plan.Type{Id: int32(types.T_enum), EnumEncoding: types.EnumEncodingFramed, EnumCollation: types.EnumCollationGeneralCI}
+	native := ProtoTypeToType(wire)
+	require.Equal(t, types.EnumEncodingFramed, native.GetEnumEncoding())
+	require.Equal(t, types.EnumCollationGeneralCI, native.GetEnumCollation())
+	got := TypeToProtoType(native)
+	require.Equal(t, wire.EnumEncoding, got.EnumEncoding)
+	require.Equal(t, wire.EnumCollation, got.EnumCollation)
+}
 
 func TestProtoVectorEnumCollationAdmission(t *testing.T) {
 	vector := NewVec(types.T_enum.ToType())

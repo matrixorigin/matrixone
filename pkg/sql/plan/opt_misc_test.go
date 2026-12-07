@@ -24,6 +24,56 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRemoveDistinctOverProjectedPrimaryKey(t *testing.T) {
+	column := func(tag, pos int32) *plan.Expr {
+		return &plan.Expr{
+			Typ:  plan.Type{Id: int32(types.T_int64)},
+			Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: tag, ColPos: pos}},
+		}
+	}
+	makeBuilder := func() *QueryBuilder {
+		return &QueryBuilder{qry: &Query{Nodes: []*Node{
+			{NodeType: plan.Node_TABLE_SCAN, BindingTags: []int32{1}, TableDef: &plan.TableDef{
+				Pkey: &plan.PrimaryKeyDef{Names: []string{"a", "b"}}, Name2ColIndex: map[string]int32{"a": 0, "b": 1},
+			}},
+			{NodeType: plan.Node_PROJECT, Children: []int32{0}, BindingTags: []int32{2}, ProjectList: []*plan.Expr{column(1, 0), column(1, 1)}},
+			{NodeType: plan.Node_AGG, Children: []int32{1}, BindingTags: []int32{3, 4}, GroupBy: []*plan.Expr{column(2, 0), column(2, 1)}},
+		}}}
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*QueryBuilder)
+		want   plan.Node_NodeType
+	}{
+		{"complete key", func(*QueryBuilder) {}, plan.Node_PROJECT},
+		{"multiple projections", func(b *QueryBuilder) {
+			b.qry.Nodes = append(b.qry.Nodes, &Node{
+				NodeType: plan.Node_PROJECT, Children: []int32{1}, BindingTags: []int32{5},
+				ProjectList: []*plan.Expr{column(2, 0), column(2, 1)},
+			})
+			b.qry.Nodes[2].Children[0] = 3
+			b.qry.Nodes[2].GroupBy = []*plan.Expr{column(5, 0), column(5, 1)}
+		}, plan.Node_PROJECT},
+		{"missing key column", func(b *QueryBuilder) { b.qry.Nodes[2].GroupBy = b.qry.Nodes[2].GroupBy[:1] }, plan.Node_AGG},
+		{"no primary key", func(b *QueryBuilder) { b.qry.Nodes[0].TableDef.Pkey = nil }, plan.Node_AGG},
+		{"join input", func(b *QueryBuilder) { b.qry.Nodes[0].NodeType = plan.Node_JOIN }, plan.Node_AGG},
+		{"same column twice", func(b *QueryBuilder) { b.qry.Nodes[1].ProjectList[1] = column(1, 0) }, plan.Node_AGG},
+		{"computed key", func(b *QueryBuilder) { b.qry.Nodes[1].ProjectList[0] = makePlan2Int64ConstExprWithType(1) }, plan.Node_AGG},
+		{"different type", func(b *QueryBuilder) { b.qry.Nodes[1].ProjectList[0].Typ.Id = int32(types.T_int32) }, plan.Node_AGG},
+		{"different binding", func(b *QueryBuilder) { b.qry.Nodes[2].GroupBy[0].GetCol().RelPos = 99 }, plan.Node_AGG},
+		{"different scan binding", func(b *QueryBuilder) { b.qry.Nodes[1].ProjectList[0].GetCol().RelPos = 99 }, plan.Node_AGG},
+		{"physical grouping key", func(b *QueryBuilder) { b.qry.Nodes[2].GroupByHashKey = []int32{0} }, plan.Node_AGG},
+		{"grouping set sentinel", func(b *QueryBuilder) { b.qry.Nodes[2].GroupingFlag = []bool{true, false} }, plan.Node_AGG},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := makeBuilder()
+			tc.change(builder)
+			builder.rewriteEffectlessAggToProject(2)
+			require.Equal(t, tc.want, builder.qry.Nodes[2].NodeType)
+		})
+	}
+}
+
 func TestDetermineHashOnPKRequiresNonNullableJoinKeys(t *testing.T) {
 	tests := []struct {
 		name             string

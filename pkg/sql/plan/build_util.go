@@ -506,8 +506,21 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		return nil, mapDDLAssignmentCastError(proc.Ctx, typ, colNameOrigin, err)
 	}
 
+	originForStorage := originExpr
+	if call, ok := semanticExpr.(*tree.FuncExpr); ok {
+		source := planExpr.GetF()
+		if source != nil && source == defaultExpr.GetF() && source.Func != nil &&
+			(len(source.Args) == 2 || len(source.Args) == 3) && len(call.Exprs) == len(source.Args) {
+			id, _ := function.DecodeOverloadID(source.Func.Obj)
+			if id == function.CAST_VALUE_TO_INDEX {
+				// The stored expression already owns this conversion. Keep its
+				// value expression as the origin so DDL rendering adds it once.
+				originForStorage = call.Exprs[1]
+			}
+		}
+	}
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(originExpr, originExpr, false)
+	fmtCtx.PrintExpr(originForStorage, originForStorage, false)
 	originSQL := fmtCtx.String()
 	if normalizedEnumDefault != "" {
 		originSQL = normalizedEnumDefault
@@ -679,7 +692,8 @@ func buildEnumLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Ty
 	}
 	executor.Free()
 	if err != nil {
-		if moerr.IsMoErrCode(err, moerr.ErrInternal) || moerr.IsMoErrCode(err, moerr.ErrOutOfRange) {
+		if moerr.IsMoErrCode(err, moerr.ErrInternal) || moerr.IsMoErrCode(err, moerr.ErrOutOfRange) ||
+			moerr.IsMoErrCode(err, moerr.ErrEnumSetValueTruncated) {
 			return nil, "", moerr.NewErrInvalidDefault(proc.Ctx, colName)
 		}
 		return nil, "", err
@@ -799,11 +813,11 @@ func buildGeneratedExpr(col *tree.ColumnTableDef, typ plan.Type, existingCols []
 		return nil, err
 	}
 	if _, direct := unwrapParenExpr(genAttr.Expr).(*tree.UnresolvedName); direct {
-		if raw := enumDisplayColumn(planExpr); raw != nil {
+		if raw := mysqlSpecialDisplayColumn(planExpr); raw != nil {
 			if makeTypeByPlan2Type(typ).IsNumeric() {
-				planExpr = raw
+				planExpr, _ = storedMySQLSpecialTypeExpr(planExpr)
 			} else if typ.Id == int32(types.T_bool) {
-				planExpr, err = bindEnumTruthOperand(proc.Ctx, nil, nil, genAttr.Expr, planExpr)
+				planExpr, err = bindMySQLSpecialTruthOperand(proc.Ctx, nil, nil, genAttr.Expr, planExpr)
 				if err != nil {
 					return nil, err
 				}
@@ -884,9 +898,9 @@ func checkSchemaExprFunctions(ctx context.Context, expr *plan.Expr) error {
 	switch e := expr.Expr.(type) {
 	case *plan.Expr_F:
 		ov, exists := function.GetFunctionByIdWithoutError(e.F.Func.Obj)
-		// ENUM display is deterministic for a bound domain and stored ordinal.
+		// ENUM/SET display is deterministic for a bound domain and stored value.
 		// Its volatile classification is used to prevent unrelated folding.
-		if exists && ov.InvalidInSchema() && enumDisplayColumn(expr) == nil {
+		if exists && ov.InvalidInSchema() && mysqlSpecialDisplayColumn(expr) == nil {
 			return moerr.NewInvalidInputf(ctx,
 				"expression of generated column cannot refer to a non-deterministic function '%s'", e.F.Func.ObjName)
 		}

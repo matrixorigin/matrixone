@@ -391,7 +391,7 @@ func splitAndBindCondition(builder *QueryBuilder, astExpr tree.Expr, expandAlias
 		if err != nil {
 			return nil, err
 		}
-		expr, err = bindEnumTruthOperand(ctx.binder.GetContext(), builder, ctx, cond, expr)
+		expr, err = bindMySQLSpecialTruthOperand(ctx.binder.GetContext(), builder, ctx, cond, expr)
 		if err != nil {
 			return nil, err
 		}
@@ -1033,24 +1033,10 @@ func getUnionSelects(ctx context.Context, stmt *tree.UnionClause, selects *[]tre
 	// right is not UNION always
 	switch rightStmt := stmt.Right.(type) {
 	case *tree.SelectClause:
-		if stmt.Type == tree.UNION && !stmt.All {
-			rightStr := tree.String(rightStmt, dialect.MYSQL)
-			if len(*selects) == 1 && tree.String((*selects)[0], dialect.MYSQL) == rightStr {
-				return nil
-			}
-		}
-
 		*selects = append(*selects, rightStmt)
 	case *tree.ValuesClause:
 		*selects = append(*selects, rightStmt)
 	case *tree.ParenSelect:
-		if stmt.Type == tree.UNION && !stmt.All {
-			rightStr := tree.String(rightStmt.Select, dialect.MYSQL)
-			if len(*selects) == 1 && tree.String((*selects)[0], dialect.MYSQL) == rightStr {
-				return nil
-			}
-		}
-
 		*selects = append(*selects, rightStmt.Select)
 	default:
 		return moerr.NewParseErrorf(ctx, "unexpected statement in union2: '%v'", tree.String(rightStmt, dialect.MYSQL))

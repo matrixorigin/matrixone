@@ -1,0 +1,149 @@
+drop database if exists enum_assignment_diagnostics;
+create database enum_assignment_diagnostics;
+use enum_assignment_diagnostics;
+set @enum_diag_saved_mode=@@sql_mode;
+set @enum_diag_saved_limit=@@max_error_count;
+create table t(id int primary key, e enum('a','b','c'));
+set sql_mode='';
+insert into t values (1,1.9),(2,2.5),(3,3.9),(4,0.5),(5,-1),(6,65536),(7,'bad'),(8,'0');
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "0.5"  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "-1"  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "65536"  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select id,e,e+0 from t order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  b  ¦  2  𝄀
+3  ¦  c  ¦  3  𝄀
+4  ¦    ¦  0  𝄀
+5  ¦    ¦  0  𝄀
+6  ¦    ¦  0  𝄀
+7  ¦    ¦  0  𝄀
+8  ¦    ¦  0
+set sql_mode='STRICT_TRANS_TABLES';
+insert into t values (9,'bad');
+Data truncated for ENUM value "bad"
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Error  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select count(*) from t where id=9;
+➤ count(*)[-5,64,0]  𝄀
+0
+insert ignore into t values (10,0),(11,'bad'),(12,'b');
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "0"  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select id,e,e+0 from t where id>=10 order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+10  ¦    ¦  0  𝄀
+11  ¦    ¦  0  𝄀
+12  ¦  b  ¦  2
+set sql_mode='';
+update t set e='bad' where id=12;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select id,e,e+0 from t where id=12;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+12  ¦    ¦  0
+prepare p from 'insert into t values (?,?)';
+set @id=13,@value='bad';
+execute p using @id,@value;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+set @id=14,@value=2;
+execute p using @id,@value;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+deallocate prepare p;
+select id,e,e+0 from t where id>=13 order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+13  ¦    ¦  0  𝄀
+14  ¦  b  ¦  2
+insert into t values (15,'bad'),(1,'a');
+Duplicate entry '1' for key 'id'
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"  𝄀
+Error  ¦  1062  ¦  Duplicate entry '1' for key 'id'
+select count(*) from t where id=15;
+➤ count(*)[-5,64,0]  𝄀
+0
+create table l(e enum('a','b'));
+load data inline format='csv', data='a\nbad\n0\nb\n' into table l;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select e,e+0 from l order by e+0;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+  ¦  0  𝄀
+  ¦  0  𝄀
+a  ¦  1  𝄀
+b  ¦  2
+create table alter_values(id int primary key,e enum('a','b'));
+insert into alter_values values(1,'a'),(2,'b');
+alter table alter_values modify e enum('b');
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "a"
+select id,e,e+0 from alter_values order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦    ¦  0  𝄀
+2  ¦  b  ¦  1
+set sql_mode='STRICT_TRANS_TABLES';
+alter table alter_values modify e enum('a');
+Data truncated for ENUM value "b"
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Error  ¦  1265  ¦  Data truncated for ENUM value "b"
+select id,e,e+0 from alter_values order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦    ¦  0  𝄀
+2  ¦  b  ¦  1
+set sql_mode='';
+create table source(id int, v varchar(20));
+insert into source values(1,'a'),(2,'bad'),(3,'b');
+create table ctas(id int, e enum('a','b')) as select id,v as e from source;
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select id,e,e+0 from ctas order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦    ¦  0  𝄀
+3  ¦  b  ¦  2
+create table source_conflict(id int, v varchar(20));
+insert into source_conflict values(1,'bad'),(1,'a');
+create table ctas_failure(id int primary key, e enum('a','b')) as select id,v as e from source_conflict;
+Duplicate entry '1' for key 'id'
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"  𝄀
+Error  ¦  1062  ¦  Duplicate entry '1' for key 'id'
+select count(*) from information_schema.tables where table_schema='enum_assignment_diagnostics' and table_name='ctas_failure';
+➤ count(*)[-5,64,0]  𝄀
+0
+select count(*) from source_conflict;
+➤ count(*)[-5,64,0]  𝄀
+2
+create table procedure_values(id int, e enum('a','b'));
+create procedure p() 'begin insert into procedure_values values(1,''bad''),(2,''a''); end';
+call p();
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]  𝄀
+Warning  ¦  1265  ¦  Data truncated for ENUM value "bad"
+select id,e,e+0 from procedure_values order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦    ¦  0  𝄀
+2  ¦  a  ¦  1
+set max_error_count=0;
+insert into t values (16,'bad'),(17,'bad');
+show warnings;
+➤ Level[12,0,0]  ¦  Code[5,0,0]  ¦  Message[12,0,0]
+set max_error_count=@enum_diag_saved_limit;
+set sql_mode=@enum_diag_saved_mode;
+drop database enum_assignment_diagnostics;

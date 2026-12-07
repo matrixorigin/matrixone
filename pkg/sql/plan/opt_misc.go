@@ -983,30 +983,77 @@ func checkExprInTags(expr *plan.Expr, tags []int32) bool {
 	return false
 }
 
-func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) {
+func (builder *QueryBuilder) rewriteDistinctToAGG(nodeID int32) error {
 	node := builder.qry.Nodes[nodeID]
 	if len(node.Children) > 0 {
 		for _, child := range node.Children {
-			builder.rewriteDistinctToAGG(child)
+			if err := builder.rewriteDistinctToAGG(child); err != nil {
+				return err
+			}
 		}
 	}
 	if node.NodeType != plan.Node_DISTINCT {
-		return
+		return nil
 	}
 	project := builder.qry.Nodes[node.Children[0]]
 	if project.NodeType != plan.Node_PROJECT {
-		return
+		return nil
 	}
 	if builder.qry.Nodes[project.Children[0]].NodeType == plan.Node_VALUE_SCAN {
-		return
+		return nil
 	}
 
+	var physical []*plan.Expr
+	for i, expr := range project.ProjectList {
+		key, ok, err := PhysicalEqualityKey(builder.GetContext(), expr)
+		if err != nil {
+			return err
+		}
+		if ok && key != expr {
+			if physical == nil {
+				physical = slices.Clone(project.ProjectList)
+			}
+			physical[i] = key
+		}
+	}
+	if project.NodeId >= 0 && int(project.NodeId) < len(builder.ctxByNode) {
+		if ctx := builder.ctxByNode[project.NodeId]; ctx != nil &&
+			len(project.BindingTags) == 1 && project.BindingTags[0] == ctx.projectTag {
+			// Raw positions belong to the original projection, not to later
+			// result projections that may share its binding context.
+			for visible, raw := range ctx.mysqlSpecialRawProjectPositions {
+				if visible >= 0 && raw >= 0 && int(visible) < len(project.ProjectList) && int(raw) < len(project.ProjectList) {
+					if physical == nil {
+						physical = slices.Clone(project.ProjectList)
+					}
+					physical[raw] = physical[visible]
+				}
+			}
+		}
+	}
+	groups := project.ProjectList
+	var hashKeys []int32
+	if physical != nil {
+		var err error
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		if err != nil {
+			return err
+		}
+	}
 	node.NodeType = plan.Node_AGG
-	node.GroupBy = project.ProjectList
+	node.GroupBy = groups
+	node.GroupByHashKey = hashKeys
+	if len(hashKeys) > 0 {
+		node.ProjectList = make([]*plan.Expr, len(project.ProjectList))
+		for i, expr := range project.ProjectList {
+			node.ProjectList[i] = GetColExpr(expr.Typ, -1, int32(i))
+		}
+	}
 	node.BindingTags = project.BindingTags
 	node.BindingTags = append(node.BindingTags, builder.genNewBindTag())
 	node.Children[0] = project.Children[0]
 	node.SpillMem = builder.aggSpillMem
+	return nil
 }
 
 // reuse removeSimpleProjections to delete this plan node
@@ -1020,16 +1067,46 @@ func (builder *QueryBuilder) rewriteEffectlessAggToProject(nodeID int32) {
 	if node.NodeType != plan.Node_AGG {
 		return
 	}
-	if node.AggList != nil || node.ProjectList != nil || node.FilterList != nil {
+	if node.AggList != nil || node.ProjectList != nil || node.FilterList != nil ||
+		len(node.GroupByHashKey) != 0 || slices.Contains(node.GroupingFlag, false) {
 		return
 	}
-	scan := builder.qry.Nodes[node.Children[0]]
-	if scan.NodeType != plan.Node_TABLE_SCAN || scan.TableDef == nil || scan.TableDef.Pkey == nil {
+	// A projection that forwards a primary-key column unchanged preserves its
+	// uniqueness. Follow those columns through projections before checking
+	// the scan; computed expressions and type changes do not prove uniqueness.
+	input := builder.qry.Nodes[node.Children[0]]
+	scan := input
+	for scan.NodeType == plan.Node_PROJECT {
+		if len(scan.BindingTags) != 1 || len(scan.Children) != 1 {
+			return
+		}
+		scan = builder.qry.Nodes[scan.Children[0]]
+	}
+	if scan.NodeType != plan.Node_TABLE_SCAN || len(scan.BindingTags) != 1 || scan.TableDef == nil || scan.TableDef.Pkey == nil {
 		return
 	}
-	groupCol := make([]int32, 0)
-	for _, expr := range node.GroupBy {
-		if col := expr.GetCol(); col != nil {
+	groups := node.GroupBy
+	for input.NodeType == plan.Node_PROJECT {
+		forwarded := make([]*plan.Expr, 0, len(groups))
+		for _, expr := range groups {
+			col := expr.GetCol()
+			if col == nil || col.RelPos != input.BindingTags[0] || col.ColPos < 0 || int(col.ColPos) >= len(input.ProjectList) {
+				continue
+			}
+			projected := input.ProjectList[col.ColPos]
+			if projected != nil && projected.GetCol() != nil && equalPlanType(&expr.Typ, &projected.Typ) {
+				forwarded = append(forwarded, projected)
+			}
+		}
+		if len(forwarded) == 0 {
+			return
+		}
+		groups = forwarded
+		input = builder.qry.Nodes[input.Children[0]]
+	}
+	groupCol := make([]int32, 0, len(groups))
+	for _, expr := range groups {
+		if col := expr.GetCol(); col != nil && col.RelPos == scan.BindingTags[0] {
 			groupCol = append(groupCol, col.ColPos)
 		}
 	}

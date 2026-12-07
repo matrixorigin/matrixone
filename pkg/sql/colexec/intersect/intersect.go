@@ -20,6 +20,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -103,6 +104,10 @@ func (intersect *Intersect) buildHashTable(proc *process.Process, analyzer proce
 			continue
 		}
 
+		hashVecs, err := colexec.SetOpHashVectors(input.Batch.Vecs, intersect.HashKey, &ctr.hashKeyVecs)
+		if err != nil {
+			return err
+		}
 		cnt := input.Batch.RowCount()
 		itr := ctr.hashTable.NewIterator()
 		for i := 0; i < cnt; i += hashmap.UnitLimit {
@@ -113,7 +118,7 @@ func (intersect *Intersect) buildHashTable(proc *process.Process, analyzer proce
 				n = hashmap.UnitLimit
 			}
 
-			vs, zs, err := itr.Insert(i, n, input.Batch.Vecs)
+			vs, zs, err := itr.Insert(i, n, hashVecs)
 			if err != nil {
 				return err
 			}
@@ -161,6 +166,10 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 		ctr.buf.CleanOnlyData()
 		needInsert := make([]uint8, hashmap.UnitLimit)
 		resetsNeedInsert := make([]uint8, hashmap.UnitLimit)
+		hashVecs, err := colexec.SetOpHashVectors(input.Batch.Vecs, intersect.HashKey, &ctr.hashKeyVecs)
+		if err != nil {
+			return false, err
+		}
 		cnt := input.Batch.RowCount()
 		itr := ctr.hashTable.NewIterator()
 		for i := 0; i < cnt; i += hashmap.UnitLimit {
@@ -172,7 +181,7 @@ func (intersect *Intersect) probeHashTable(proc *process.Process, analyzer proce
 			copy(needInsert, resetsNeedInsert)
 			insertcnt := 0
 
-			vs, zs, err := itr.Find(i, n, input.Batch.Vecs)
+			vs, zs, err := itr.Find(i, n, hashVecs)
 			if err != nil {
 				return false, err
 			}

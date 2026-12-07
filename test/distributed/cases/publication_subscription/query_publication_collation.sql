@@ -13,6 +13,7 @@ create table query_collation_source.source_columns (
     general_enum enum('red','blue') collate utf8mb4_general_ci,
     amount int primary key
 );
+insert into query_collation_source.source_columns values ('x','x','x','red','red','red',1);
 
 -- 普通源表为两种元数据查询分别提供对照。
 select column_name, character_set_name, collation_name from information_schema.columns
@@ -28,6 +29,8 @@ create database query_collation_sub from sys publication query_collation_project
 select column_name, character_set_name, collation_name from information_schema.columns
     where table_schema = 'query_collation_sub' and table_name = 'query_collation_projection' order by ordinal_position;
 show full columns from query_collation_sub.query_collation_projection;
+select amount from query_collation_sub.query_collation_projection where binary_enum = 'RED';
+select amount from query_collation_sub.query_collation_projection where general_enum = 'RED';
 drop database query_collation_sub;
 -- @session
 

@@ -946,8 +946,7 @@ func doSetVar(
 ) error {
 	var err error = nil
 	var ok bool
-	var userVarIsBin bool
-	var userVarPrepareParamKind vector.PrepareParamKind
+	var userVarValueType types.Type
 	setVarFunc := func(system, global bool, name string, value interface{}, sql string) error {
 		var oldValueRaw interface{}
 		if system {
@@ -984,8 +983,8 @@ func doSetVar(
 				}
 			}
 		} else {
-			err = ses.setUserDefinedVarWithKind(
-				name, value, sql, userVarIsBin, userVarPrepareParamKind)
+			err = ses.setUserDefinedVarWithType(
+				name, value, sql, userVarValueType)
 			if err != nil {
 				return err
 			}
@@ -996,12 +995,11 @@ func doSetVar(
 	for _, assign := range sv.Assignments {
 		name := assign.Name
 		var value interface{}
-		userVarIsBin = false
-		userVarPrepareParamKind = vector.PrepareParamNone
+		userVarValueType = types.Type{}
 
 		value, err = getExprValueWithPrepareMeta(
 			assign.Value, ses, execCtx, preparedExpression,
-			&userVarPrepareParamKind, &userVarIsBin)
+			&userVarValueType)
 		if err != nil {
 			return err
 		}
@@ -2145,6 +2143,9 @@ func createPrepareStmtInSession(
 		roleRules:            roleRules,
 		optionalRewrites:     optionalRewrites,
 	}
+	if cw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
+		prepareStmt.userVariableTypes = append([]userVariableTypeDependency(nil), cw.userVarTypes...)
+	}
 
 	_, ok := preparePlan.GetDcl().Control.(*plan.DataControl_Prepare)
 	if ok {
@@ -3194,6 +3195,8 @@ func beginStatementPlanBuild(ctx plan2.CompilerContext, ses FeSession) func(erro
 	if tcc, ok := ctx.(*TxnCompilerContext); ok && tcc.execCtx != nil {
 		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
 			cw.indexStats = nil
+			cw.userVarTypes = nil
+			cw.hasConnectionCollation = false
 			cw.protocolVersion = currentProtocolVersion(cw.proc)
 		}
 	}
@@ -3397,6 +3400,9 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 			stmt := &cached.statements[i]
 			tcw := InitTxnComputationWrapper(ses, stmt.stmt, proc)
 			tcw.indexStats = stmt.indexStats
+			tcw.userVarTypes = stmt.userVarTypes
+			tcw.connectionCollation = stmt.connectionCollation
+			tcw.hasConnectionCollation = stmt.hasConnectionCollation
 			tcw.stmtBorrowed = true
 			tcw.plan = stmt.plan
 			tcw.protocolVersion = cached.protocolVersion

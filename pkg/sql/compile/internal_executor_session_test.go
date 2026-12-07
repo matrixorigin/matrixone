@@ -20,6 +20,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +104,16 @@ func TestAttachInternalExecutorPrivilegeCheck(t *testing.T) {
 	if !needInternalExecutorPrivilegeCheck(ctx) {
 		t.Fatalf("expected privilege-check flag on")
 	}
+}
+
+func TestInternalExecutorWarningGeneration(t *testing.T) {
+	budget := process.NewWarningDiagnosticBudget(4096)
+	warnings := process.NewWarningDiagnosticBatch(2, true, budget)
+	ctx := context.Background()
+	require.Equal(t, ctx, attachInternalExecutorWarnings(ctx, nil))
+	require.Nil(t, getInternalExecutorWarnings(nil))
+	require.Nil(t, getInternalExecutorWarnings(ctx))
+	ctx = attachInternalExecutorWarnings(ctx, warnings)
+	require.Same(t, warnings, getInternalExecutorWarnings(ctx))
+	warnings.Discard()
 }

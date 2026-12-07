@@ -136,6 +136,64 @@ func TestQueryPublicationJSONUsesCatalogCharset(t *testing.T) {
 	require.Equal(t, derived, decoded)
 }
 
+func TestQueryPublicationJSONReadsMainAnd42EnumTypes(t *testing.T) {
+	// main uses charset for field 8 on both string and ENUM types. Older
+	// 4.2 definitions use enum_encoding for the latter.
+	const mainDefinition = `{
+		"Version":1,"ID":"f6fc634f-d5c5-4d6c-808f-e99117f04fb3","SQL":"select label from t",
+		"Sources":[{"Name":"t","LogicalID":1,"Columns":[{"Name":"label",
+			"Type":{"id":66,"enumvalues":"2#3:a,b0:","charset":1,"enum_collation":2}}]}],
+		"Columns":[{"Name":"label","Type":{"id":61,"width":65535,"charset":2,
+			"collation_coercibility":2,"collation_coercibility_set":true},
+			"DeclaredType":{"id":66,"enumvalues":"2#3:a,b0:","charset":1,"enum_collation":2}}]}`
+	old42Definition := strings.ReplaceAll(mainDefinition, `"charset":1`, `"enum_encoding":1`)
+	fromMain, err := DecodeQueryPublication(mainDefinition)
+	require.NoError(t, err)
+	fromOld42, err := DecodeQueryPublication(old42Definition)
+	require.NoError(t, err)
+	require.Equal(t, fromMain, fromOld42)
+	// Before the merge, 4.2 used the derived-string default on the
+	// execution type while retaining the explicit binary declaration.
+	historical42 := strings.Replace(old42Definition,
+		`"charset":2,
+			"collation_coercibility":2,"collation_coercibility_set":true`, `"charset":3`, 1)
+	historical, err := DecodeQueryPublication(historical42)
+	require.NoError(t, err)
+	require.True(t, historical.Columns[0].Matches(fromMain.Columns[0]))
+	require.Equal(t, uint32(types.CharsetUTF8), historical.Columns[0].Charset)
+	require.False(t, historical.Columns[0].Type.CollationCoercibilitySet)
+
+	column := fromMain.Columns[0]
+	require.Equal(t, uint32(types.CharsetUTF8MB4Bin), column.Charset)
+	require.Equal(t, types.EnumEncodingFramed, column.DeclaredType.EnumEncoding)
+	members, err := types.DecodeEnumMembers(column.DeclaredType.Enumvalues, column.DeclaredType.EnumEncoding)
+	require.NoError(t, err)
+	require.Equal(t, types.EnumMembers{"a,b", ""}, members)
+
+	bound := column
+	bound.Type.EnumEncoding = uint32(types.CharsetUTF8MB4Bin)
+	require.Equal(t, bound.Charset, QueryPublicationCharset(bound.Type, true))
+	require.True(t, column.Matches(bound))
+	bound.Type.CollationCoercibility = 4
+	require.False(t, column.Matches(bound))
+	bound.Type.CollationCoercibility = 2
+	bound.Charset = uint32(types.CharsetUTF8)
+	require.False(t, column.Matches(bound))
+
+	raw, err := json.Marshal(fromMain)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"charset":1`)
+	require.NotContains(t, string(raw), `"enum_encoding"`)
+	reloaded, err := DecodeQueryPublication(string(raw))
+	require.NoError(t, err)
+	require.Equal(t, fromMain, reloaded)
+
+	_, err = DecodeQueryPublication(strings.Replace(mainDefinition, `"charset":2,`, `"charset":2,"enum_encoding":2,`, 1))
+	require.NoError(t, err)
+	_, err = DecodeQueryPublication(strings.Replace(mainDefinition, `"charset":2,`, `"charset":2,"enum_encoding":4,`, 1))
+	require.Error(t, err)
+}
+
 func TestMatchQueryPublicationReadDefinitions(t *testing.T) {
 	newDefinition := func() *QueryPublicationDefinition {
 		return &QueryPublicationDefinition{

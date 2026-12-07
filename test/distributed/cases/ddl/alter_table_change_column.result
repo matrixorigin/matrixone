@@ -2145,7 +2145,7 @@ A
 B
 C
 alter table t1 modify column name enum('A','B');
-internal error: convert to MySQL enum failed: item C is not in enum [A B]
+Data truncated for ENUM value "C"
 alter table t1 modify column name enum('A','B','C');
 alter table t1 modify column name enum('A','B','C','D'), add column age int;
 select * from t1;

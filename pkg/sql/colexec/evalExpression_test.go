@@ -455,6 +455,8 @@ func TestGeometryLiteralExpressionExecutor(t *testing.T) {
 
 func TestVarExpressionExecutor(t *testing.T) {
 	proc := testutil.NewProcess(t)
+	before := proc.Mp().CurrNB()
+	var value any = int64(12345)
 
 	// Create a variable expression
 	varExpr := &plan.Expr{
@@ -474,40 +476,45 @@ func TestVarExpressionExecutor(t *testing.T) {
 	// Mock the variable resolution function
 	proc.SetResolveVariableFunc(func(name string, system, global bool) (interface{}, error) {
 		if name == "test_var" {
-			return int64(12345), nil
+			return value, nil
 		}
 		return nil, moerr.NewInternalErrorNoCtx("variable not found")
 	})
 
 	varExprExecutor, err := NewExpressionExecutor(proc, varExpr)
 	require.NoError(t, err)
-	tree, err := DebugShowExecutor(varExprExecutor)
+	defer func() {
+		if varExprExecutor != nil {
+			varExprExecutor.Free()
+		}
+	}()
+	input := batch.New(nil)
+	input.SetRowCount(64)
+	vec, err := varExprExecutor.Eval(proc, []*batch.Batch{input}, nil)
 	require.NoError(t, err)
-	t.Log(tree)
+	require.True(t, vec.IsConst())
+	require.Equal(t, 64, vec.Length())
+	require.Equal(t, int64(12345), vector.GetFixedAtNoTypeCheck[int64](vec, 0))
+	allocated := proc.Mp().CurrNB()
 
-	// after vector.SetConstBytes pass go test -v, can comment out below line
-	// vec, err := varExprExecutor.Eval(proc, []*batch.Batch{nil}, nil)
-	// require.NoError(t, err)
-	// curr := proc.Mp().CurrNB()
-	// {
-	// 	require.Equal(t, 1, vec.Length())
-	// 	require.Equal(t, types.T_int64.ToType(), *vec.GetType())
-	// 	val := string(vec.GetBytesAt(0))
-	// 	result, err := strconv.ParseInt(val, 10, 64)
-	// 	require.NoError(t, err)
-	// 	require.Equal(t, int64(12345), result)
-	// 	require.Equal(t, false, vec.GetNulls().Contains(0))
-	// }
+	value = int64(678)
+	reused, err := varExprExecutor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.Same(t, vec, reused)
+	require.Equal(t, int64(678), vector.GetFixedAtNoTypeCheck[int64](reused, 0))
+	require.Equal(t, allocated, proc.Mp().CurrNB())
 
-	// varExprExecutor.ResetForNextQuery()
-	// _, err = varExprExecutor.Eval(proc, []*batch.Batch{nil}, nil)
-	// require.NoError(t, err)
-	// tree, err = DebugShowExecutor(varExprExecutor)
-	// require.NoError(t, err)
-	// t.Log(tree)
-	// require.Equal(t, curr, proc.Mp().CurrNB()) // check memory reuse
-	// varExprExecutor.Free()
-	// require.Equal(t, int64(0), proc.Mp().CurrNB())
+	value = nil
+	result, err := varExprExecutor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.True(t, result.IsConstNull())
+	value = int64(9)
+	result, err = varExprExecutor.Eval(proc, []*batch.Batch{input}, nil)
+	require.NoError(t, err)
+	require.Equal(t, int64(9), vector.GetFixedAtNoTypeCheck[int64](result, 0))
+	varExprExecutor.Free()
+	varExprExecutor = nil
+	require.Equal(t, before, proc.Mp().CurrNB())
 }
 
 func TestVarExpressionExecutorPreservesProtocolMetadataOnReuse(t *testing.T) {

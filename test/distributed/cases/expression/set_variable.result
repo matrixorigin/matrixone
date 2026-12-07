@@ -5,7 +5,7 @@ select @val;
 SET @val = CAST(0 AS bool);
 select @val;
 @val
-false
+0
 SET @val = CAST(0 AS varchar);
 select @val;
 @val

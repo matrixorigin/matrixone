@@ -209,7 +209,7 @@ func getExprValueWithPrepareMeta(
 	ses *Session,
 	execCtx *ExecCtx,
 	preparedExpression bool,
-	prepareParamKind *vector.PrepareParamKind,
+	valueType *types.Type,
 	isBin ...*bool,
 ) (interface{}, error) {
 	/*
@@ -224,8 +224,8 @@ func getExprValueWithPrepareMeta(
 		if len(isBin) > 0 {
 			*isBin[0] = false
 		}
-		if prepareParamKind != nil {
-			*prepareParamKind = vector.PrepareParamNone
+		if valueType != nil {
+			*valueType = types.T_text.ToType()
 		}
 		return v.ColName(), nil
 	}
@@ -269,6 +269,12 @@ func getExprValueWithPrepareMeta(
 		reqCtx: execCtx.reqCtx,
 		ses:    ses,
 	}
+	if preparedExpression && execCtx.prepareStmt != nil {
+		tempExecCtx.boundUserVariableTypes = execCtx.prepareStmt.userVariableTypes
+		if types, changed := preparedVariableTypes(ses, tempExecCtx.boundUserVariableTypes); changed {
+			tempExecCtx.boundUserVariableTypes = types
+		}
+	}
 	tempExecCtx.inheritAuthorizationSnapshot(execCtx)
 	defer func() {
 		tempExecCtx.Close()
@@ -309,12 +315,11 @@ func getExprValueWithPrepareMeta(
 		return nil, moerr.NewInternalErrorf(execCtx.reqCtx, "the expr %s does not generate a value", e.String())
 	}
 
-	// for the decimal type, we need the type of expr
-	//!!!NOTE: the type here may be different from the one in the result vector.
+	// Some NULL results can lose their logical type in the pipeline.
 	var planExpr *plan.Expr
 	oid := resultVec.GetType().Oid
-	if oid == types.T_decimal64 || oid == types.T_decimal128 || oid == types.T_decimal256 {
-		planExpr, err = bindSetVariableResultExpr(
+	if valueType != nil && (resultVec.IsConstNull() || resultVec.GetNulls().Contains(0)) {
+		planExpr, err = plan2.BindSetVariableResultType(
 			e, ses.GetTxnCompileCtx(), preparedExpression)
 		if err != nil {
 			return nil, err
@@ -324,25 +329,28 @@ func getExprValueWithPrepareMeta(
 	if len(isBin) > 0 {
 		*isBin[0] = resultVec.GetIsBin()
 	}
-	if prepareParamKind != nil {
-		*prepareParamKind = resultVec.GetPrepareParamKind()
-		if *prepareParamKind == vector.PrepareParamNone {
-			*prepareParamKind = prepareParamKindFromType(resultVec.GetType().Oid)
+	value, err := getValueFromVector(execCtx.reqCtx, resultVec, ses)
+
+	if err == nil && valueType != nil {
+		kind := resultVec.GetPrepareParamKind()
+		if kind == vector.PrepareParamNone {
+			kind = prepareParamKindFromType(resultVec.GetType().Oid)
+		}
+		*valueType = userVariableValueType(value, kind, resultVec.GetIsBin(), *resultVec.GetType())
+		if value == nil && planExpr != nil {
+			logicalType := vector.ProtoTypeToType(planExpr.Typ)
+			if !preparedExpression || oid == types.T_any || (oid == types.T_text && logicalType.Oid != types.T_text) {
+				*valueType = logicalType
+			}
+		}
+		if kind.IsString() && valueType.Oid != types.T_any {
+			valueType.Charset = resultVec.GetType().Charset
+			if resultVec.GetIsBin() || kind == vector.PrepareParamBinaryString {
+				valueType.Charset = types.CharsetBinary
+			}
 		}
 	}
-	return getValueFromVector(execCtx.reqCtx, resultVec, ses, planExpr)
-}
-
-func bindSetVariableResultExpr(
-	e tree.Expr,
-	compilerContext plan2.CompilerContext,
-	preparedExpression bool,
-) (*plan.Expr, error) {
-	builder := plan2.NewQueryBuilder(
-		plan.Query_SELECT, compilerContext, preparedExpression, false)
-	bindContext := plan2.NewBindContext(builder, nil)
-	binder := plan2.NewSetVarBinder(builder, bindContext)
-	return binder.BindExpr(e, 0, false)
+	return value, err
 }
 
 // only support single value and unary minus
@@ -398,7 +406,7 @@ func getSimpleExprValue(ctx context.Context, e tree.Expr, feSes FeSession, targe
 		return nil, err
 	}
 
-	value, err := getValueFromVector(ctx, vec, feSes, planExpr)
+	value, err := getValueFromVector(ctx, vec, feSes)
 	free()
 	return value, err
 }
@@ -421,7 +429,7 @@ func storedProcedureVariableExists(ctx context.Context, name string) bool {
 	return false
 }
 
-func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession, expr *plan2.Expr) (interface{}, error) {
+func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession) (interface{}, error) {
 	if vec.IsConstNull() || vec.GetNulls().Contains(0) {
 		return nil, nil
 	}
@@ -466,13 +474,13 @@ func getValueFromVector(ctx context.Context, vec *vector.Vector, feSes FeSession
 		return vector.GetArrayAt[uint8](vec, 0), nil
 	case types.T_decimal64:
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal64](vec, 0)
-		return val.Format(expr.Typ.Scale), nil
+		return val.Format(vec.GetType().Scale), nil
 	case types.T_decimal128:
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal128](vec, 0)
-		return val.Format(expr.Typ.Scale), nil
+		return val.Format(vec.GetType().Scale), nil
 	case types.T_decimal256:
 		val := vector.GetFixedAtNoTypeCheck[types.Decimal256](vec, 0)
-		return val.Format(expr.Typ.Scale), nil
+		return val.Format(vec.GetType().Scale), nil
 	case types.T_json:
 		val := vec.GetBytesAt(0)
 		byteJson := types.DecodeJson(val)

@@ -18,6 +18,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap"
 	"github.com/matrixorigin/matrixone/pkg/common/reuse"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -25,6 +26,7 @@ import (
 var _ vm.Operator = new(IntersectAll)
 
 type container struct {
+	hashKeyVecs []*vector.Vector
 
 	// operator state: Build, Probe or End
 	state int
@@ -43,7 +45,8 @@ type container struct {
 
 type IntersectAll struct {
 	// execution container
-	ctr container
+	ctr     container
+	HashKey []int32
 
 	vm.OperatorBase
 }
@@ -81,6 +84,7 @@ func (intersectAll *IntersectAll) Release() {
 
 func (intersectAll *IntersectAll) Reset(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &intersectAll.ctr
+	clear(ctr.hashKeyVecs)
 	ctr.state = Build
 	ctr.cleanHashMap()
 	if ctr.buf != nil {
@@ -91,6 +95,7 @@ func (intersectAll *IntersectAll) Reset(proc *process.Process, pipelineFailed bo
 
 func (intersectAll *IntersectAll) Free(proc *process.Process, pipelineFailed bool, err error) {
 	ctr := &intersectAll.ctr
+	clear(ctr.hashKeyVecs)
 	ctr.cleanHashMap()
 	if ctr.buf != nil {
 		ctr.buf.Clean(proc.Mp())

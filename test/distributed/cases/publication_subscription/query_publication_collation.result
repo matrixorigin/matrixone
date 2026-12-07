@@ -12,6 +12,7 @@ binary_enum enum('red','blue') collate utf8mb4_bin,
 general_enum enum('red','blue') collate utf8mb4_general_ci,
 amount int primary key
 );
+insert into query_collation_source.source_columns values ('x','x','x','red','red','red',1);
 select column_name, character_set_name, collation_name from information_schema.columns
 where table_schema = 'query_collation_source' and table_name = 'source_columns' order by ordinal_position;
 ➤ column_name[12,-1,0]  ¦  character_set_name[12,-1,0]  ¦  collation_name[12,-1,0]  𝄀
@@ -54,6 +55,11 @@ legacy_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  �
 binary_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_bin  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 general_enum  ¦  ENUM('red','blue')  ¦  utf8mb4_general_ci  ¦  YES  ¦    ¦  null  ¦    ¦  select  ¦    𝄀
 amount  ¦  INT(32)  ¦  null  ¦  NO  ¦    ¦  null  ¦    ¦  select  ¦  
+select amount from query_collation_sub.query_collation_projection where binary_enum = 'RED';
+➤ amount[4,32,0]
+select amount from query_collation_sub.query_collation_projection where general_enum = 'RED';
+➤ amount[4,32,0]  𝄀
+1
 drop database query_collation_sub;
 drop publication query_collation_projection;
 drop database query_collation_source;

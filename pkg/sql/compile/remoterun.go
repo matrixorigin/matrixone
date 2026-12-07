@@ -632,11 +632,12 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 			return ctxId, nil, err
 		}
 		in.Agg = &pipeline.Group{
-			NeedEval:     t.NeedEval,
-			SpillMem:     t.SpillMem,
-			GroupingFlag: t.GroupingFlag,
-			Exprs:        t.GroupBy,
-			Aggs:         convertToPipelineAggregates(t.Aggs),
+			NeedEval:       t.NeedEval,
+			SpillMem:       t.SpillMem,
+			GroupingFlag:   t.GroupingFlag,
+			Exprs:          t.GroupBy,
+			Aggs:           convertToPipelineAggregates(t.Aggs),
+			GroupByHashKey: t.GroupByHashKey,
 		}
 		in.ProjectList = t.ProjectList
 	case *sample.Sample:
@@ -711,9 +712,12 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 		in.Limit = t.Limit
 		in.OrderBy = t.Fs
 		in.TopValueTag = t.TopValueTag
-	// we reused ANTI to store the information here because of the lack of related structure.
-	case *intersect.Intersect, *minus.Minus, *intersectall.IntersectAll:
-		in.SetOp = &pipeline.SetOp{}
+	case *intersect.Intersect:
+		in.SetOp = &pipeline.SetOp{HashKey: t.HashKey}
+	case *minus.Minus:
+		in.SetOp = &pipeline.SetOp{HashKey: t.HashKey}
+	case *intersectall.IntersectAll:
+		in.SetOp = &pipeline.SetOp{HashKey: t.HashKey}
 	case *merge.Merge:
 		in.Merge = &pipeline.Merge{
 			SinkScan: t.SinkScan,
@@ -724,8 +728,9 @@ func convertToPipelineInstruction(op vm.Operator, proc *process.Process, ctx *sc
 	case *mergerecursive.MergeRecursive:
 	case *group.MergeGroup:
 		in.Agg = &pipeline.Group{
-			SpillMem: t.SpillMem,
-			Aggs:     convertToPipelineAggregates(t.Aggs),
+			SpillMem:       t.SpillMem,
+			Aggs:           convertToPipelineAggregates(t.Aggs),
+			GroupByHashKey: t.GroupByHashKey,
 		}
 		in.ProjectList = t.ProjectList
 		EncodeMergeGroup(t, in.Agg)
@@ -1125,6 +1130,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg.SpillMem = t.SpillMem
 		arg.GroupingFlag = t.GroupingFlag
 		arg.GroupBy = t.Exprs
+		arg.GroupByHashKey = t.GroupByHashKey
 		arg.Aggs = convertToAggregates(t.Aggs)
 		arg.ProjectList = opr.ProjectList
 		op = arg
@@ -1201,13 +1207,25 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		arg := top.NewArgument().WithLimit(opr.Limit).WithFs(opr.OrderBy)
 		arg.TopValueTag = opr.TopValueTag
 		op = arg
-	// should change next day?
-	case vm.Intersect:
-		op = intersect.NewArgument()
-	case vm.IntersectAll:
-		op = intersectall.NewArgument()
-	case vm.Minus:
-		op = minus.NewArgument()
+	case vm.Intersect, vm.IntersectAll, vm.Minus:
+		setOp := opr.GetSetOp()
+		if setOp == nil {
+			return nil, moerr.NewInternalErrorNoCtx("missing set-operation instruction")
+		}
+		switch vm.OpType(opr.Op) {
+		case vm.Intersect:
+			arg := intersect.NewArgument()
+			arg.HashKey = setOp.HashKey
+			op = arg
+		case vm.IntersectAll:
+			arg := intersectall.NewArgument()
+			arg.HashKey = setOp.HashKey
+			op = arg
+		case vm.Minus:
+			arg := minus.NewArgument()
+			arg.HashKey = setOp.HashKey
+			op = arg
+		}
 	case vm.Connector:
 		t := opr.GetConnect()
 		op = connector.NewArgument().
@@ -1229,6 +1247,7 @@ func convertToVmOperator(opr *pipeline.Instruction, ctx *scopeContext, eng engin
 		t := opr.GetAgg()
 		arg.SpillMem = t.SpillMem
 		arg.Aggs = convertToAggregates(t.Aggs)
+		arg.GroupByHashKey = t.GroupByHashKey
 		arg.ProjectList = opr.ProjectList
 		op = arg
 		DecodeMergeGroup(op.(*group.MergeGroup), opr.Agg)

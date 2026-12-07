@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -147,7 +148,7 @@ func MatchQueryPublicationReadDefinitions(data, authority string) (historical, c
 		historical.SQL != current.SQL || historical.SQLMode != current.SQLMode ||
 		historical.LowerCaseTableNames != current.LowerCaseTableNames ||
 		historical.DivPrecisionIncrement != current.DivPrecisionIncrement ||
-		!reflect.DeepEqual(historical.Columns, current.Columns) || len(historical.Sources) != len(current.Sources) {
+		!slices.EqualFunc(historical.Columns, current.Columns, QueryPublicationColumn.Matches) || len(historical.Sources) != len(current.Sources) {
 		return nil, nil
 	}
 	for i, old := range historical.Sources {
@@ -164,7 +165,7 @@ func MatchQueryPublicationReadDefinitions(data, authority string) (historical, c
 			if old.PhysicalID != next.PhysicalID {
 				before.Sequence, after.Sequence = 0, 0
 			}
-			if !reflect.DeepEqual(before, after) {
+			if !before.Matches(after) {
 				return nil, nil
 			}
 		}
@@ -177,11 +178,62 @@ func (c QueryPublicationColumn) MatchesSourceColumn(col *plan.ColDef) bool {
 	t := col.Typ
 	t.Table = ""
 	return !col.Hidden && (col.GeneratedCol == nil || col.GeneratedCol.IsStored) &&
-		c.Charset == QueryPublicationCharset(t, false) && reflect.DeepEqual(c.Type, t)
+		c.Charset == QueryPublicationCharset(t, false) && queryPublicationTypesMatch(c.Type, t)
+}
+
+// Matches compares the frozen public column shape across catalog encodings.
+func (c QueryPublicationColumn) Matches(other QueryPublicationColumn) bool {
+	c, other = c.withEffectiveEnumDisplayCollation(), other.withEffectiveEnumDisplayCollation()
+	if c.Name != other.Name || c.Sequence != other.Sequence || c.Charset != other.Charset ||
+		!queryPublicationTypesMatch(c.Type, other.Type) {
+		return false
+	}
+	if c.DeclaredType == nil || other.DeclaredType == nil {
+		return c.DeclaredType == other.DeclaredType
+	}
+	return queryPublicationTypesMatch(*c.DeclaredType, *other.DeclaredType)
+}
+
+func (c QueryPublicationColumn) withEffectiveEnumDisplayCollation() QueryPublicationColumn {
+	// Older 4.2 definitions used the derived-string default and omitted
+	// coercibility on ENUM displays. Their declaration kept the explicit
+	// collation. Compare using it without expanding the frozen catalog JSON.
+	typ, declared := c.Type, c.DeclaredType
+	if declared != nil && declared.Id == int32(types.T_enum) && declared.EnumCollation != types.EnumCollationLegacy &&
+		types.T(typ.Id).IsMySQLString() && c.Charset == uint32(types.CharsetUTF8) &&
+		typ.EnumEncoding == 0 && !typ.CollationCoercibilitySet && typ.CollationCoercibility == 0 {
+		c.Charset = declared.EnumCollation
+		c.Type.CollationCoercibility = 2
+		c.Type.CollationCoercibilitySet = true
+	}
+	return c
+}
+
+func queryPublicationTypesMatch(left, right plan.Type) bool {
+	if left.Id != right.Id {
+		return false
+	}
+	oid := types.T(left.Id)
+	switch {
+	case oid == types.T_enum:
+		if !types.EnumMembersEqual(left.Enumvalues, left.EnumEncoding, right.Enumvalues, right.EnumEncoding) {
+			return false
+		}
+		left.Enumvalues, right.Enumvalues = "", ""
+		left.EnumEncoding, right.EnumEncoding = 0, 0
+	case oid.IsMySQLString():
+		// Both wire spellings carry the same catalog charset, checked
+		// separately from the embedded protobuf type.
+		left.EnumEncoding, right.EnumEncoding = 0, 0
+	}
+	return reflect.DeepEqual(left, right)
 }
 
 func (c QueryPublicationColumn) validOutputType() bool {
-	if !validQueryPublicationColumnType(c.Type) || c.Charset > 3 {
+	if !validQueryPublicationColumnType(c.Type) || c.Charset > uint32(types.CharsetUTF8) {
+		return false
+	}
+	if types.T(c.Type.Id).IsMySQLString() && c.Type.EnumEncoding != 0 && c.Type.EnumEncoding != c.Charset {
 		return false
 	}
 	if c.DeclaredType == nil {
@@ -198,8 +250,17 @@ func validQueryPublicationColumnType(t plan.Type) bool {
 		return false
 	}
 	oid := types.T(t.Id)
-	return (oid == types.T_any || oid.OidString() != "unknown_type") &&
-		types.ValidateEnumEncoding(t.EnumEncoding) == nil
+	if oid != types.T_any && oid.OidString() == "unknown_type" {
+		return false
+	}
+	switch {
+	case oid == types.T_enum:
+		return types.ValidateEnumEncoding(t.EnumEncoding) == nil && types.ValidateEnumCollation(t.EnumCollation) == nil
+	case oid.IsMySQLString():
+		return t.EnumEncoding <= uint32(types.CharsetUTF8)
+	default:
+		return t.EnumEncoding == 0
+	}
 }
 
 type queryPublicationWireType struct {
@@ -211,13 +272,44 @@ type queryPublicationWireColumn struct {
 	Name         string
 	Sequence     uint32
 	Type         queryPublicationWireType
-	DeclaredType *plan.Type `json:",omitempty"`
+	DeclaredType *queryPublicationWireType `json:",omitempty"`
+}
+
+// Field 8 of plan.Type is named charset on main and enum_encoding on 4.2.
+// The JSON catalog predates the shared name and must accept either spelling.
+func queryPublicationTypeToWire(typ plan.Type, charset uint32) queryPublicationWireType {
+	if typ.Id == int32(types.T_enum) {
+		charset = typ.EnumEncoding
+	}
+	if charset == typ.EnumEncoding {
+		typ.EnumEncoding = 0
+	}
+	return queryPublicationWireType{Type: typ, Charset: charset}
+}
+
+func (w queryPublicationWireType) planType() (plan.Type, uint32, error) {
+	typ := w.Type
+	if typ.Id == int32(types.T_enum) {
+		switch {
+		case typ.EnumEncoding == types.EnumEncodingLegacy:
+			typ.EnumEncoding = w.Charset
+		case w.Charset != 0 && w.Charset != typ.EnumEncoding:
+			return plan.Type{}, 0, moerr.NewInvalidInputNoCtx("conflicting query publication ENUM encoding")
+		}
+		return typ, 0, nil
+	}
+	return typ, w.Charset, nil
 }
 
 func (c QueryPublicationColumn) MarshalJSON() ([]byte, error) {
-	return json.Marshal(queryPublicationWireColumn{
-		Name: c.Name, Sequence: c.Sequence, Type: queryPublicationWireType{Type: c.Type, Charset: c.Charset}, DeclaredType: c.DeclaredType,
-	})
+	wire := queryPublicationWireColumn{
+		Name: c.Name, Sequence: c.Sequence, Type: queryPublicationTypeToWire(c.Type, c.Charset),
+	}
+	if c.DeclaredType != nil {
+		declared := queryPublicationTypeToWire(*c.DeclaredType, 0)
+		wire.DeclaredType = &declared
+	}
+	return json.Marshal(wire)
 }
 
 func (c *QueryPublicationColumn) UnmarshalJSON(data []byte) error {
@@ -225,7 +317,19 @@ func (c *QueryPublicationColumn) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	*c = QueryPublicationColumn{Name: wire.Name, Sequence: wire.Sequence, Type: wire.Type.Type, Charset: wire.Type.Charset, DeclaredType: wire.DeclaredType}
+	typ, charset, err := wire.Type.planType()
+	if err != nil {
+		return err
+	}
+	column := QueryPublicationColumn{Name: wire.Name, Sequence: wire.Sequence, Type: typ, Charset: charset}
+	if wire.DeclaredType != nil {
+		declared, _, err := wire.DeclaredType.planType()
+		if err != nil {
+			return err
+		}
+		column.DeclaredType = &declared
+	}
+	*c = column
 	return nil
 }
 
@@ -237,8 +341,13 @@ func QueryPublicationCharset(t plan.Type, derived bool) uint32 {
 	if types.CharsetType(oid) == 1 {
 		return 1
 	}
-	if derived && oid.IsMySQLString() {
-		return 3
+	if oid.IsMySQLString() {
+		if t.EnumEncoding != 0 {
+			return t.EnumEncoding
+		}
+		if derived {
+			return uint32(types.CharsetUTF8)
+		}
 	}
 	return 0
 }

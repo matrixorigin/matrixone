@@ -16,6 +16,7 @@ package isolated
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,19 +24,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
-	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -165,6 +170,26 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	mk(t, "seed", src)
 	exec(t, "insert into seed values(1,1),(2,2)")
 	require.Equal(t, seeds, read(t, "seed"), "numeric input seeds both stored ordinals independently of text lookup")
+	t.Run("prepared comparison retains parameter type", func(t *testing.T) {
+		for _, query := range []string{
+			"select count(*) from seed where e=?",
+			"select count(*) from (select e from seed) q where e=?",
+		} {
+			t.Run(query, func(t *testing.T) {
+				stmt, err := conn.PrepareContext(ctx, query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				for _, tc := range []struct {
+					value any
+					want  int
+				}{{int64(1), 1}, {"1", 0}, {"A", 1}, {"a", 1}, {int64(2), 1}, {nil, 0}} {
+					var count int
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&count), query)
+					require.Equal(t, tc.want, count, "%s parameter %#v", query, tc.value)
+				}
+			})
+		}
+	})
 	t.Run("grouped numeric conversion", func(t *testing.T) {
 		rows, err := conn.QueryContext(ctx, "select e+0 from seed group by e order by 1")
 		require.NoError(t, err)
@@ -693,16 +718,42 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "use pv_retry_b")
 		exec(t, "set sql_mode=''")
 
-		if fault.Enable() {
-			defer fault.Disable()
-		}
-		require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNNeedRetryError, "1:1::", "echo", 20, "mo_database", false))
-		defer func() {
-			_, err := fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNNeedRetryError)
-			assert.NoError(t, err)
-		}()
+		var connectionID uint32
+		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
+		provider, ok := c.RawService().(interface {
+			SessionMgr() *queryservice.SessionManager
+		})
+		require.True(t, ok)
+		manager := provider.SessionMgr()
+		require.NotNil(t, manager)
+		testing := moruntime.MustGetTestingContext(c.ServiceID())
+		previous := testing.GetAdjustLockResultFunc()
+		defer testing.SetAdjustLockResultFunc(previous)
+		var injected atomic.Bool
+		testing.SetAdjustLockResultFunc(func(txnID []byte, tableID uint64, result *pblock.Result) {
+			previous(txnID, tableID, result)
+			if tableID != catalog.MO_DATABASE_ID || injected.Load() {
+				return
+			}
+			for _, entry := range manager.GetAllSessions() {
+				ses, ok := entry.(*frontend.Session)
+				if !ok || ses.GetConnectionID() != connectionID {
+					continue
+				}
+				txn := ses.GetTxnHandler().GetTxn()
+				if txn == nil || !bytes.Equal(txn.Txn().ID, txnID) || !injected.CompareAndSwap(false, true) {
+					return
+				}
+				// Force one definition-change retry for this statement's catalog
+				// lock, without affecting concurrent background transactions.
+				result.HasConflict, result.HasPrevCommit, result.TableDefChanged = true, true, true
+				result.Timestamp = txn.SnapshotTS()
+				return
+			}
+		})
 		retriesBefore := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
 		exec(t, "execute pv_retry_stmt")
+		require.True(t, injected.Load(), "the prepared statement must reach the injected catalog lock")
 		require.GreaterOrEqual(t, testutil.ToFloat64(metricv2.TxnStatementRetryCounter), retriesBefore+1)
 
 		var value, dataType, currentDB string
@@ -912,17 +963,17 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into enum_set_control values(1,'11','11')")
 		var nestedCast, length, concat, mixed int
 		require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(s as char) as unsigned),length(s)+0,cast(concat(s,'0') as unsigned),cast(concat(e,s,'0') as unsigned) from enum_set_control where id=1").Scan(&nestedCast, &length, &concat, &mixed))
-		require.Equal(t, []int{1, 1, 10, 1110}, []int{nestedCast, length, concat, mixed})
+		require.Equal(t, []int{11, 2, 110, 11110}, []int{nestedCast, length, concat, mixed})
 		stmt, err := conn.PrepareContext(ctx, "select cast(concat(s,?) as unsigned),s+length(s) from enum_set_control where id=1")
 		require.NoError(t, err)
 		defer stmt.Close()
 		for _, tc := range []struct {
 			suffix string
 			want   int
-		}{{"0", 10}, {"1", 11}} {
+		}{{"0", 110}, {"1", 111}} {
 			var result, sum int
 			require.NoError(t, stmt.QueryRowContext(ctx, tc.suffix).Scan(&result, &sum))
-			require.Equal(t, []int{tc.want, 2}, []int{result, sum})
+			require.Equal(t, []int{tc.want, 3}, []int{result, sum})
 		}
 	})
 	t.Run("persisted enum numeric contexts", func(t *testing.T) {
@@ -1538,14 +1589,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		assert.Equal(t, want, read(t, "bulk_dst"))
 
 		mk(t, "bulk_numeric", "enum('0x2','b','c','d','e','f','g','h','i','j')"+opt)
-		numeric := []witness{{1, "h", "68", 8}, {2, "0x2", "307832", 1}}
+		numeric := []witness{{1, "j", "6A", 10}, {2, "0x2", "307832", 1}}
 		exec(t, "insert into bulk_numeric values(1,'010 '),(2,'0x2 ')")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 		exec(t, "truncate table bulk_numeric")
 		exec(t, "load data inline format='csv', data='1,010 \n2,0x2 \n' into table bulk_numeric fields terminated by ','")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 
-		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,08 \n' into table bulk_numeric fields terminated by ','")
+		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,11 \n' into table bulk_numeric fields terminated by ','")
 		require.Error(t, err)
 		require.Equal(t, numeric, read(t, "bulk_numeric"), "an invalid ordinal rolls back the whole load")
 	})
@@ -1643,6 +1694,141 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 			"cast_value_to_index('2#1:A1:a','a',1)+0, cast_value_to_index('A,a','a',0,2)+0").Scan(&legacy, &framed, &binary)
 		require.NoError(t, err)
 		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
+	})
+	t.Run("boolean user variables retain ordinal semantics", func(t *testing.T) {
+		exec(t, "create table boolean_enum(id int primary key,e enum('1','x'))")
+		exec(t, "set @boolean_true=true,@boolean_false=false")
+		var yes, no int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @boolean_true,@boolean_false").Scan(&yes, &no))
+		require.Equal(t, []int{1, 0}, []int{yes, no})
+		exec(t, "insert ignore into boolean_enum values (1,@boolean_true),(2,@boolean_false)")
+		require.Equal(t, []witness{{1, "1", "31", 1}, {2, "", "", 0}}, read(t, "boolean_enum"))
+	})
+	conversionCases := []struct {
+		name, domain, expr, label string
+		ordinal                   int
+	}{
+		{"same", "enum('3','a','b')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 3},
+		{"reordered", "enum('b','a','3')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 1},
+		{"framed", "enum('2','a,b')", "cast_value_to_index('2#1:23:a,b',concat('a,','b'),1)", "a,b", 2},
+		{"binary", "enum('a','A') collate utf8mb4_bin", "cast_value_to_index('A,a','a',0,2)", "a", 1},
+	}
+	t.Run("conversion result through write projections", func(t *testing.T) {
+		for _, tc := range conversionCases {
+			for _, path := range []string{"ctas", "direct", "derived"} {
+				t.Run(tc.name+"/"+path, func(t *testing.T) {
+					table := "projection_" + tc.name + "_" + path
+					switch path {
+					case "ctas":
+						exec(t, "create table "+table+"(id int primary key,e "+tc.domain+" default ("+tc.expr+")) as select 1 as id")
+						exec(t, "insert into "+table+"(id) values(2)")
+					case "direct":
+						mk(t, table, tc.domain)
+						exec(t, "insert into "+table+" select 1,"+tc.expr)
+					case "derived":
+						mk(t, table, tc.domain)
+						exec(t, "insert into "+table+" select 1,value from (select "+tc.expr+" as value) q")
+					}
+					want := witness{1, tc.label, fmt.Sprintf("%X", tc.label), tc.ordinal}
+					rows := []witness{want}
+					if path == "ctas" {
+						want.id = 2
+						rows = append(rows, want)
+					}
+					require.Equal(t, rows, read(t, table))
+				})
+			}
+		}
+		t.Run("explicit string conversion", func(t *testing.T) {
+			var scalar string
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast_value_to_index('3,a,b',concat('b',''))").Scan(&scalar))
+			require.Equal(t, "3", scalar)
+			mk(t, "projection_as_text", "enum('3','a','b')")
+			exec(t, "insert into projection_as_text select 1,cast(cast_value_to_index('3,a,b',concat('b','')) as char)")
+			require.Equal(t, []witness{{1, "3", "33", 1}}, read(t, "projection_as_text"))
+		})
+		t.Run("replace and update", func(t *testing.T) {
+			mk(t, "projection_replace", "enum('b','a','3')")
+			exec(t, "replace into projection_replace select 1,cast_value_to_index('3,a,b',concat('b',''))")
+			require.Equal(t, []witness{{1, "b", "62", 1}}, read(t, "projection_replace"))
+			exec(t, "update projection_replace set e='3' where id=1")
+			exec(t, "update projection_replace set e=cast_value_to_index('3,a,b',concat('b','')) where id=1")
+			require.Equal(t, []witness{{1, "b", "62", 1}}, read(t, "projection_replace"))
+		})
+		t.Run("source values remain row dependent", func(t *testing.T) {
+			exec(t, "create table projection_source(id int primary key,v varchar(8))")
+			exec(t, "insert into projection_source values (1,'b'),(2,'a'),(3,null)")
+			mk(t, "projection_variable", "enum('3','a','b')")
+			exec(t, "insert into projection_variable select id,cast_value_to_index('3,a,b',v) from projection_source")
+			require.Equal(t, []witness{{1, "b", "62", 3}, {2, "a", "61", 2}}, read(t, "projection_variable where e is not null"))
+			var isNull bool
+			require.NoError(t, conn.QueryRowContext(ctx, "select e is null from projection_variable where id=3").Scan(&isNull))
+			require.True(t, isNull)
+		})
+		t.Run("null and not-null target", func(t *testing.T) {
+			expr := "cast_value_to_index('3,a,b',cast(null as char))"
+			mk(t, "projection_nullable", "enum('3','a','b')")
+			exec(t, "insert into projection_nullable select 1,"+expr)
+			var null bool
+			require.NoError(t, conn.QueryRowContext(ctx, "select e is null from projection_nullable").Scan(&null))
+			require.True(t, null)
+			mk(t, "projection_required", "enum('3','a','b') not null")
+			_, err := conn.ExecContext(ctx, "insert into projection_required select 1,"+expr)
+			require.Error(t, err)
+			var count int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_required").Scan(&count))
+			require.Zero(t, count)
+		})
+		t.Run("outer join preserves null extension", func(t *testing.T) {
+			selectSQL := "select l.id,r.e from (select 1 as id union all select 2 as id) l " +
+				"left join (select 1 as id,cast_value_to_index('3,a,b',concat('b','')) as e) r on l.id=r.id"
+			mk(t, "projection_outer", "enum('3','a','b')")
+			exec(t, "insert into projection_outer "+selectSQL)
+			var matched, nulls int
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer where id=1 and e='b' and e+0=3").Scan(&matched))
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer where id=2 and e is null").Scan(&nulls))
+			require.Equal(t, []int{1, 1}, []int{matched, nulls})
+			mk(t, "projection_outer_required", "enum('3','a','b') not null")
+			_, err := conn.ExecContext(ctx, "insert into projection_outer_required "+selectSQL)
+			require.Error(t, err)
+			require.NoError(t, conn.QueryRowContext(ctx, "select count(*) from projection_outer_required").Scan(&matched))
+			require.Zero(t, matched)
+		})
+		t.Run("invalid source emits one warning", func(t *testing.T) {
+			mk(t, "projection_invalid", "enum('b','a','3')")
+			exec(t, "insert ignore into projection_invalid select 1,cast_value_to_index('3,a,b',concat('invalid',''))")
+			require.Len(t, warnings(t), 1)
+			require.Equal(t, []witness{{1, "", "", 0}}, read(t, "projection_invalid"))
+		})
+	})
+	t.Run("conversion result retains its assignment domain", func(t *testing.T) {
+		for _, tc := range conversionCases {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "create table converted_"+tc.name+"(id int primary key,e "+tc.domain+" default ("+tc.expr+"))")
+				exec(t, "insert into converted_"+tc.name+"(id) values(1)")
+				var label string
+				var ordinal int
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(e as char),e+0 from converted_"+tc.name).Scan(&label, &ordinal))
+				require.Equal(t, tc.label, label)
+				require.Equal(t, tc.ordinal, ordinal)
+			})
+		}
+		for _, tc := range conversionCases {
+			copy := "converted_" + tc.name + "_copy"
+			want := []witness{{1, tc.label, fmt.Sprintf("%X", tc.label), tc.ordinal}}
+			exec(t, "create table "+copy+" like converted_"+tc.name)
+			exec(t, "alter table "+copy+" algorithm=copy, add column extra int")
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, want, read(t, copy))
+			exec(t, "truncate table "+copy)
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, want, read(t, copy))
+		}
+
+		exec(t, "create table converted_invalid(id int primary key,e enum('b','a','3') default (cast_value_to_index('3,a,b',concat('invalid',''))))")
+		exec(t, "insert ignore into converted_invalid(id) values(1)")
+		require.Len(t, warnings(t), 1, "one evaluated invalid conversion produces one warning")
+		require.Equal(t, []witness{{1, "", "", 0}}, read(t, "converted_invalid"))
 	})
 	t.Run("case insensitive lookup unchanged", func(t *testing.T) {
 		mk(t, "ci_dst", "enum('a','Other') character set utf8mb4 collate utf8mb4_general_ci")

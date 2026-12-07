@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -308,6 +307,12 @@ func (builder *QueryBuilder) bindQueryPublicationSelect(stmt *tree.Select, meta 
 				declared.Table = ""
 				declared.AutoIncr = false
 				col.DeclaredType = declared
+				if isEnumPlanType(declared) && declared.EnumCollation == types.EnumCollationLegacy {
+					// Preserve the v1 shape of legacy ENUM labels in the catalog.
+					// The bound expressions keep the runtime coercibility.
+					col.Type.CollationCoercibility = 0
+					col.Type.CollationCoercibilitySet = false
+				}
 				if ref != 0 {
 					ctx.setMySQLSpecialOrderType(int32(i), declared)
 				}
@@ -686,16 +691,16 @@ func (builder *QueryBuilder) recordQueryPublicationEnumOrdinal(display, ordinal 
 func (builder *QueryBuilder) boundQueryPublicationColumn(nodeID int32, expr *Expr) *pb.QueryPublicationResultColumn {
 	for expr != nil {
 		col := expr.GetCol()
-		if col == nil {
-			if len(builder.queryPublicationEnumOrdinals) != 0 {
-				if ordinal := enumDisplayColumn(expr).GetCol(); ordinal != nil {
-					return builder.queryPublicationEnumOrdinals[[2]int32{ordinal.RelPos, ordinal.ColPos}]
-				}
-			}
+		if col == nil && len(builder.queryPublicationEnumOrdinals) != 0 {
+			col = enumDisplayColumn(expr).GetCol()
+		}
+		if col == nil || col.ColPos < 0 {
 			break
 		}
-		if col.ColPos < 0 {
-			break
+		// A transparent projection can forward a hidden ENUM ordinal under
+		// a new binding tag, for example above a DISTINCT subquery.
+		if origin := builder.queryPublicationEnumOrdinals[[2]int32{col.RelPos, col.ColPos}]; origin != nil {
+			return origin
 		}
 		if output := builder.queryPublicationOutputs[col.RelPos]; int(col.ColPos) < len(output) {
 			return output[col.ColPos]
@@ -764,7 +769,7 @@ func queryPublicationCastIsStable(source *Expr, to Type) bool {
 		return true
 	}
 	if isEnumOrSetPlanType(&from) || isEnumOrSetPlanType(&to) {
-		return fromID == toID && from.Enumvalues == to.Enumvalues
+		return mysqlSpecialOrderTypesCompatible(&from, &to)
 	}
 	if fromID.IsMySQLString() && toID.IsMySQLString() {
 		if to.Width <= 0 || from.Width > 0 && from.Width <= to.Width {
@@ -956,12 +961,17 @@ func (builder *QueryBuilder) bindQueryPublication(meta *SubscriptionMeta, outer 
 // QueryPublicationContractMatches compares the bound column contract. Only a
 // restore that has already validated object correspondence may remap identity.
 func QueryPublicationContractMatches(expected, actual *pubsub.QueryPublicationDefinition, sameIdentity bool) bool {
-	return reflect.DeepEqual(expected.Columns, actual.Columns) &&
+	return slices.EqualFunc(expected.Columns, actual.Columns, pubsub.QueryPublicationColumn.Matches) &&
 		slices.EqualFunc(expected.Sources, actual.Sources, func(a, b pubsub.QueryPublicationSource) bool {
 			return a.Name == b.Name && a.LogicalID != pubsub.InvalidQueryPublicationTable && (!sameIdentity || (a.LogicalID == b.LogicalID && a.PhysicalID == b.PhysicalID)) &&
 				slices.EqualFunc(a.Columns, b.Columns, func(left, right pubsub.QueryPublicationColumn) bool {
-					return left.Name == right.Name && (!sameIdentity || left.Sequence == right.Sequence) && left.Sequence != pubsub.InvalidQueryPublicationColumn &&
-						left.Charset == right.Charset && reflect.DeepEqual(left.Type, right.Type)
+					if left.Sequence == pubsub.InvalidQueryPublicationColumn {
+						return false
+					}
+					if !sameIdentity {
+						left.Sequence = right.Sequence
+					}
+					return left.Matches(right)
 				})
 		})
 }

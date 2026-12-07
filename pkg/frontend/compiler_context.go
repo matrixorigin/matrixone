@@ -936,7 +936,88 @@ func (tcc *TxnCompilerContext) ResolveVariableIsBin(varName string, isSystemVar,
 	if err != nil {
 		return false, err
 	}
-	return udVar.IsBin, nil
+	return udVar.Type.Oid == types.T_varbinary, nil
+}
+
+func (tcc *TxnCompilerContext) BindingSetExpression() bool {
+	return tcc.execCtx != nil && tcc.execCtx.input != nil && tcc.execCtx.input.isSetExpression
+}
+
+func (tcc *TxnCompilerContext) ResolveUserVariableType(name string) (vector.PrepareParamKind, uint8, bool, error) {
+	kind, collation, _, tracked, _, err := tcc.resolveUserVariableBinding(name)
+	return kind, collation, tracked, err
+}
+
+func (tcc *TxnCompilerContext) resolveUserVariableBinding(name string) (vector.PrepareParamKind, uint8, types.Type, bool, bool, error) {
+	if value, ok := resolveStoredProcedureVariable(tcc.execCtx.reqCtx, name); ok {
+		kind := prepareParamKindFromValue(value)
+		return kind, 0, userVariableValueType(value, kind, false, types.Type{}), false, false, nil
+	}
+	if tcc.execCtx != nil {
+		for _, binding := range tcc.execCtx.boundUserVariableTypes {
+			if strings.EqualFold(binding.name, name) {
+				if !binding.exists {
+					return vector.PrepareParamNone, 0, types.T_text.ToType(), true, true, nil
+				}
+				return prepareParamKindFromType(binding.valueType.Oid), binding.valueType.Charset, binding.valueType, true, true, nil
+			}
+		}
+	}
+	variable, err := tcc.GetSession().GetUserDefinedVar(name)
+	var kind vector.PrepareParamKind
+	var collation uint8
+	var valueType types.Type
+	if err == nil {
+		valueType = variable.Type
+		kind, collation = prepareParamKindFromType(valueType.Oid), valueType.Charset
+	}
+	tracked := false
+	if _, isClientSession := tcc.GetSession().(*Session); isClientSession && tcc.execCtx != nil {
+		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+			name = sqlcompat.ToLower(name)
+			found := false
+			for _, dep := range cw.userVarTypes {
+				if dep.name == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				cw.userVarTypes = append(cw.userVarTypes, userVariableTypeDependency{
+					name: name, valueType: valueType, exists: err == nil,
+				})
+			}
+			tracked = true
+		}
+	}
+	if err != nil {
+		return vector.PrepareParamNone, 0, types.Type{}, tracked, false, err
+	}
+	return kind, collation, valueType, tracked, false, nil
+}
+
+func (tcc *TxnCompilerContext) ResolveUserVariableValueType(name string) (types.Type, vector.PrepareParamKind, uint8, bool, bool, error) {
+	kind, collation, typ, tracked, frozen, err := tcc.resolveUserVariableBinding(name)
+	return typ, kind, collation, tracked, frozen, err
+}
+
+func (tcc *TxnCompilerContext) ResolveConnectionCollation() (uint8, bool, error) {
+	value, err := tcc.ResolveVariable("collation_connection", true, false)
+	if err != nil {
+		return 0, false, err
+	}
+	name, ok := value.(string)
+	if !ok {
+		return 0, false, moerr.NewInternalErrorNoCtx("invalid connection collation")
+	}
+	identity := types.TextCollationForName(name)
+	if _, client := tcc.GetSession().(*Session); client && tcc.execCtx != nil {
+		if cw, ok := tcc.execCtx.cw.(*TxnComputationWrapper); ok {
+			cw.connectionCollation, cw.hasConnectionCollation = identity, true
+			return identity, true, nil
+		}
+	}
+	return identity, false, nil
 }
 
 func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
@@ -957,7 +1038,7 @@ func (tcc *TxnCompilerContext) ResolveVariablePrepareParamKind(
 	if err != nil {
 		return vector.PrepareParamNone, err
 	}
-	return udVar.PrepareParamKind, nil
+	return prepareParamKindFromType(udVar.Type.Oid), nil
 }
 
 func resolveStoredProcedureVariable(ctx context.Context, varName string) (interface{}, bool) {

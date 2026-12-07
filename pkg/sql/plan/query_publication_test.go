@@ -213,6 +213,8 @@ func TestQueryPublicationRejectsSessionDependentSetTruth(t *testing.T) {
 			sql     string
 			wantErr bool
 		}{
+			{"select id from enum_order_t where s", true},
+			{"select a.id from enum_order_t a join enum_order_t b on (b.s)", true},
 			{"select id from enum_order_t where not (s)", true},
 			{"select id from enum_order_t where !s", true},
 			{"select not s as truth_value from enum_order_t", true},
@@ -250,6 +252,14 @@ func TestQueryPublicationEmptyEnumLabelDisplay(t *testing.T) {
 	require.Equal(t, moEnumCastIndexToValueFun, adapter.GetFunc().GetObjName())
 	require.True(t, queryPublicationConversionsAreStable([]*planpb.Node{{ProjectList: []*Expr{display}}}))
 
+	// A cast can retain the ordinal while changing the member encoding.
+	legacy := declared
+	legacy.Enumvalues, legacy.EnumEncoding = "", types.EnumEncodingLegacy
+	require.True(t, queryPublicationCastIsStable(GetColExpr(legacy, 1, 0), declared))
+	differentCollation := declared
+	differentCollation.EnumCollation = types.EnumCollationGeneralCI
+	require.False(t, queryPublicationCastIsStable(GetColExpr(declared, 1, 0), differentCollation))
+
 	// A zero-width string column is not proof that a cast cannot truncate it.
 	require.False(t, queryPublicationCastIsStable(
 		GetColExpr(Type{Id: int32(types.T_char)}, 1, 0), Type{Id: int32(types.T_varchar), Width: 1}))
@@ -268,6 +278,7 @@ func TestQueryPublicationEmptyEnumLabelKeepsResultMetadata(t *testing.T) {
 	for _, sql := range []string{
 		"select empty_label as label, concat(empty_label, '') as computed from sub.export",
 		"select e as label, concat(e, '') as computed from (select empty_label as e from sub.export) p",
+		"select e as label, concat(e, '') as computed from (select distinct empty_label as e from sub.export) p",
 	} {
 		p := planQueryPublicationForTest(t, ctx, sql)
 		columns := GetResultColumnsFromPlan(p)
@@ -299,19 +310,32 @@ func TestQueryPublicationOutputProtectsMetadataAndLocks(t *testing.T) {
 		TableDef: &TableDef{Name: "private_table", DbName: "private_db",
 			Cols: []*ColDef{{Name: "private_col", Typ: Type{Id: typ.Id, NotNullable: true, AutoIncr: true}, Primary: true}}}}
 	output := &planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{0},
-		ProjectList: []*Expr{GetColExpr(typ, 0, 0)},
+		ProjectList: []*Expr{GetColExpr(typ, 0, 0)}, GroupByHashKey: []int32{1},
 	}
 	outer := &planpb.Node{NodeType: planpb.Node_PROJECT, Children: []int32{1}, ProjectList: []*Expr{GetColExpr(typ, 0, 0)}}
 	q := &Query{StmtType: planpb.Query_SELECT, Steps: []int32{2}, Nodes: []*planpb.Node{base, output, outer}, Headings: []string{"outer_alias"},
-		QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "local", PublicationName: "public"}},
+		HasQueryPublicationMetadata: true,
+		QueryPublicationReferences: []*planpb.QueryPublicationReference{{SubscriptionName: "local", PublicationName: "public",
+			OriginViews: []string{"outer_view"}}},
 		QueryPublicationResultColumns: []*planpb.QueryPublicationResultColumn{{Reference: 1, Name: "exported",
 			Metadata: &planpb.QueryPublicationColumnMetadata{Width: 32}}}}
+	// Field 27 was already assigned to the warning count on 4.2 (varint 3).
+	require.NoError(t, q.Unmarshal([]byte{0xd8, 0x01, 0x03}))
 	copy := DeepCopyQuery(q)
+	require.Equal(t, uint32(3), copy.WarningExpressionCount)
 	require.NotSame(t, q.QueryPublicationResultColumns[0].Metadata, copy.QueryPublicationResultColumns[0].Metadata)
+	copy.Nodes[1].GroupByHashKey[0] = 2
+	copy.QueryPublicationReferences[0].OriginViews[0] = "copied_view"
+	require.Equal(t, []int32{1}, q.Nodes[1].GroupByHashKey)
+	require.Equal(t, []string{"outer_view"}, q.QueryPublicationReferences[0].OriginViews)
 	wire, err := copy.Marshal()
 	require.NoError(t, err)
 	var decoded Query
 	require.NoError(t, decoded.Unmarshal(wire))
+	require.Equal(t, uint32(3), decoded.WarningExpressionCount)
+	require.True(t, decoded.HasQueryPublicationMetadata)
+	require.Equal(t, []int32{2}, decoded.Nodes[1].GroupByHashKey)
+	require.Equal(t, []string{"copied_view"}, decoded.QueryPublicationReferences[0].OriginViews)
 	p := &Plan{Plan: &planpb.Plan_Query{Query: &decoded}}
 	cols := GetResultColumnsFromPlan(p)
 	require.Len(t, cols, 1)

@@ -306,7 +306,12 @@ func genAsSelectCols(ctx CompilerContext, stmt *tree.Select, isPrepareStmt bool)
 				}
 			}
 		}
-
+		// Reuse the logical ENUM type across a transparent projection, such as
+		// an ENUM combined with NULL by a set operation.
+		if domain := bindCtx.mysqlSpecialOrderTypeForProject(int32(i)); isEnumPlanType(domain) &&
+			builder.canProjectEnumOrdinal(expr, domain) {
+			typ = domain
+		}
 		cols[i] = &plan.ColDef{
 			Name: sqlcompat.ToLower(bindCtx.headings[i]),
 			Alg:  plan.CompressType_Lz4,
@@ -2264,7 +2269,7 @@ func appendCheckDef(
 	if err = validateCheckExpr(ctx.GetContext(), tableDef, checkExpr, columnPos); err != nil {
 		return err
 	}
-	checkExpr, err = bindEnumTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
+	checkExpr, err = bindMySQLSpecialTruthOperand(ctx.GetContext(), nil, nil, canonicalClause.Exprs[0].Expr, checkExpr)
 	if err != nil {
 		return err
 	}

@@ -78,8 +78,7 @@ func (timeWin *TimeWin) Prepare(proc *process.Process) (err error) {
 			if err != nil {
 				return err
 			}
-			ctr.partSet[i] = getPartitionSetFunction(
-				types.New(types.T(expr.Typ.Id), expr.Typ.Width, expr.Typ.Scale), proc.Mp())
+			ctr.partSet[i] = getPartitionSetFunction(vector.ProtoTypeToType(expr.Typ), proc.Mp())
 		}
 	}
 
@@ -351,7 +350,7 @@ func makeAggExecutors(timeWin *TimeWin, proc *process.Process, growFirstGroup bo
 	for i, expression := range timeWin.Aggs {
 		params := make([]types.Type, len(expression.GetArgExpressions()))
 		for j, argument := range expression.GetArgExpressions() {
-			params[j] = types.New(types.T(argument.Typ.Id), argument.Typ.Width, argument.Typ.Scale)
+			params[j] = vector.ProtoTypeToType(argument.Typ)
 			if j == 0 && params[j].Oid == types.T_any && i < len(timeWin.Types) {
 				// Older manually-constructed plans/tests keep the physical first
 				// argument type in TimeWin.Types rather than the expression.

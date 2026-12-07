@@ -51,7 +51,7 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 	findConversion := func(expr *plan.Expr) *plan.Expr {
 		var found *plan.Expr
 		walkPlanExpr(expr, func(e *plan.Expr) {
-			if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == moEnumCastValueToIndexFun {
+			if f := e.GetF(); f != nil && f.Func != nil && f.Func.ObjName == moEnumDisplayToIndexFun {
 				found = e
 			}
 		})
@@ -61,11 +61,13 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 		name   string
 		mutate func(*plan.Expr)
 	}{
-		{"overload out of range", func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_VALUE_TO_INDEX, 12345) }},
-		{"overload arity", func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_VALUE_TO_INDEX, 1) }},
+		{"overload out of range", func(e *plan.Expr) {
+			e.GetF().Func.Obj = function.EncodeOverloadID(function.ENUM_DISPLAY_TO_INDEX, 12345)
+		}},
+		{"overload arity", func(e *plan.Expr) { e.GetF().Args = e.GetF().Args[:2] }},
 		{"domain type", func(e *plan.Expr) { e.GetF().Args[0] = makePlan2Int64ConstExprWithType(1) }},
 		{"domain mismatch", func(e *plan.Expr) { e.GetF().Args[0].GetLit().Value = &plan.Literal_Sval{Sval: "b,a"} }},
-		{"collation mismatch", func(e *plan.Expr) { e.Typ.EnumCollation = types.EnumCollationUTF8Bin }},
+		{"encoding mismatch", func(e *plan.Expr) { e.Typ.EnumEncoding = types.EnumEncodingFramed }},
 		{"literal source", func(e *plan.Expr) { e.GetF().Args[0].GetLit().Src = DeepCopyExpr(display) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,6 +94,7 @@ func TestDirectCorrelatedEnumDisplay(t *testing.T) {
 	require.True(t, paginationExpressionSafe(display))
 	require.True(t, emptyCorrelatedScalarResultSafe(display))
 	require.False(t, detectedExprWhetherTimeRelated(display))
+	require.False(t, scalarResultMayChangeWhenRepeated(display))
 
 	for _, mutate := range []func(*plan.Expr){
 		func(e *plan.Expr) { e.GetF().Func.Obj = function.EncodeOverloadID(function.CAST_INDEX_TO_VALUE, 0) },
@@ -104,6 +107,23 @@ func TestDirectCorrelatedEnumDisplay(t *testing.T) {
 		require.Nil(t, directScalarProjectionCorr(bad))
 		require.False(t, paginationExpressionSafe(bad))
 		require.False(t, emptyCorrelatedScalarResultSafe(bad))
+	}
+}
+
+func TestSpecialDisplayRepeatabilityRequiresFixedDomain(t *testing.T) {
+	for _, typ := range []plan.Type{
+		{Id: int32(types.T_enum), Enumvalues: "a,b"},
+		{Id: int32(types.T_uint64), Enumvalues: "a,b"},
+	} {
+		raw := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: 1}}}
+		display, err := makeEnumOrSetDisplayValue(t.Context(), raw)
+		require.NoError(t, err)
+		require.False(t, scalarResultMayChangeWhenRepeated(display))
+
+		// An independently evaluated domain cannot be treated as a fixed one.
+		dynamic := DeepCopyExpr(display)
+		dynamic.GetF().Args[0].GetLit().Src = DeepCopyExpr(raw)
+		require.True(t, scalarResultMayChangeWhenRepeated(dynamic))
 	}
 }
 

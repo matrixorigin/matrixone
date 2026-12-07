@@ -117,6 +117,7 @@ func (proc *Process) NewNoContextChildProc(dataEntryCount int) *Process {
 		// the receiving CN and correctly keeps a nil session.
 		Session: proc.Session,
 	}
+	child.SetWarningDiagnosticBatch(proc.GetWarningDiagnosticBatch())
 
 	if dataEntryCount > 0 {
 		child.Reg.MergeReceivers = make([]*WaitRegister, dataEntryCount)
@@ -134,6 +135,7 @@ func (proc *Process) NewNoContextChildProcWithChannel(dataEntryCount int, channe
 		Base:    proc.Base,
 		Session: proc.Session,
 	}
+	child.SetWarningDiagnosticBatch(proc.GetWarningDiagnosticBatch())
 
 	if dataEntryCount > 0 {
 		child.Reg.MergeReceivers = make([]*WaitRegister, dataEntryCount)

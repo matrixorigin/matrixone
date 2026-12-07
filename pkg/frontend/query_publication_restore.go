@@ -16,7 +16,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -689,7 +688,7 @@ func tableQueryPublicationHistoryMatches(
 ) bool {
 	source := current.Sources[index]
 	if source.LogicalID == previous.LogicalID && source.PhysicalID == previous.PhysicalID {
-		return reflect.DeepEqual(source, previous)
+		return sameQueryPublicationSourceBinding(source, previous)
 	}
 	// ALTER COPY can reuse column sequences and a prior table restore can
 	// replace a logical ID. Within this database incarnation an exact binding
@@ -697,12 +696,17 @@ func tableQueryPublicationHistoryMatches(
 	if earlier == nil || earlier.ID != current.ID || earlier.Version != current.Version ||
 		earlier.SQL != current.SQL || earlier.SQLMode != current.SQLMode ||
 		earlier.LowerCaseTableNames != current.LowerCaseTableNames || earlier.DivPrecisionIncrement != current.DivPrecisionIncrement ||
-		!reflect.DeepEqual(earlier.Columns, current.Columns) {
+		!slices.EqualFunc(earlier.Columns, current.Columns, pubsub.QueryPublicationColumn.Matches) {
 		return false
 	}
 	return slices.ContainsFunc(earlier.Sources, func(candidate pubsub.QueryPublicationSource) bool {
-		return reflect.DeepEqual(candidate, previous)
+		return sameQueryPublicationSourceBinding(candidate, previous)
 	})
+}
+
+func sameQueryPublicationSourceBinding(left, right pubsub.QueryPublicationSource) bool {
+	return left.Name == right.Name && left.LogicalID == right.LogicalID && left.PhysicalID == right.PhysicalID &&
+		slices.EqualFunc(left.Columns, right.Columns, pubsub.QueryPublicationColumn.Matches)
 }
 
 func tableQueryPublicationOriginMatches(
@@ -789,12 +793,23 @@ func remapRestoredTableQueryPublication(
 	}
 	result := *current
 	result.Sources = slices.Clone(current.Sources)
-	result.Sources[index] = bound.Sources[index]
+	result.Sources[index] = remapQueryPublicationSource(current.Sources[index], bound.Sources[index])
 	// A different source of the same SELECT must still have its exact binding.
 	if !plan2.QueryPublicationContractMatches(&result, bound, true) {
 		return nil
 	}
 	return &result
+}
+
+// remapQueryPublicationSource updates the identity of an already matched
+// source. Keep the frozen type encodings and change only the verified binding.
+func remapQueryPublicationSource(source, bound pubsub.QueryPublicationSource) pubsub.QueryPublicationSource {
+	source.LogicalID, source.PhysicalID = bound.LogicalID, bound.PhysicalID
+	source.Columns = slices.Clone(source.Columns)
+	for i := range source.Columns {
+		source.Columns[i].Sequence = bound.Columns[i].Sequence
+	}
+	return source
 }
 
 func recordQueryPublicationRestoreTable(ctx context.Context, bh BackgroundExec, source, target uint32, tbl *tableInfo, receipt *cloneReceipt) error {
@@ -972,22 +987,36 @@ func replayQueryPublication(ctx context.Context, bh BackgroundExec, pub *pubsub.
 		if err != nil {
 			return err
 		}
-		if !plan2.QueryPublicationContractMatches(definition, restored, false) {
+		definition = remapReplayedQueryPublication(definition, restored, func(name string, physicalID uint64) bool {
+			key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: name}
+			return state.recreated[key] == physicalID
+		})
+		if definition == nil {
 			return fail()
 		}
-		for _, relation := range restored.Sources {
-			key := queryPublicationRestoreTarget{source: pub.PubAccountId, target: target, db: pub.DbName, table: relation.Name}
-			if relation.PhysicalID == 0 || state.recreated[key] != relation.PhysicalID {
-				return fail()
-			}
-		}
-		restored.Version, restored.ID = definition.Version, definition.ID
-		// Keep the already frozen SQL. Only the proved physical binding changes.
-		restored.SQL = definition.SQL
-		definition = restored
 	}
 	statement := publicationStatementForReplay(pub)
 	defer statement.Free()
 	statement.Query = selectStmt
 	return createPublicationWithTableSelection(ctx, bh, statement, false, definition)
+}
+
+// remapReplayedQueryPublication preserves the frozen catalog definition while
+// remapping every source verified against the tables recreated by the restore.
+func remapReplayedQueryPublication(
+	definition, restored *pubsub.QueryPublicationDefinition,
+	recreated func(name string, physicalID uint64) bool,
+) *pubsub.QueryPublicationDefinition {
+	if !plan2.QueryPublicationContractMatches(definition, restored, false) {
+		return nil
+	}
+	result := *definition
+	result.Sources = slices.Clone(definition.Sources)
+	for i, relation := range restored.Sources {
+		if relation.PhysicalID == 0 || !recreated(relation.Name, relation.PhysicalID) {
+			return nil
+		}
+		result.Sources[i] = remapQueryPublicationSource(definition.Sources[i], relation)
+	}
+	return &result
 }

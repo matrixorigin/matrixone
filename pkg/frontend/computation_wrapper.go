@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/sql/schedule"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 	util2 "github.com/matrixorigin/matrixone/pkg/util"
@@ -100,8 +101,11 @@ type TxnComputationWrapper struct {
 
 	// protocolVersion is captured when plan is built. The session plan cache
 	// uses it instead of the version observed later when execution completes.
-	protocolVersion int64
-	indexStats      []indexPrefixDependency
+	protocolVersion        int64
+	indexStats             []indexPrefixDependency
+	userVarTypes           []userVariableTypeDependency
+	connectionCollation    uint8
+	hasConnectionCollation bool
 }
 
 func InitTxnComputationWrapper(
@@ -162,6 +166,8 @@ func (cwft *TxnComputationWrapper) Plan() *plan.Plan {
 
 func (cwft *TxnComputationWrapper) ResetPlanAndStmt(stmt tree.Statement) {
 	cwft.indexStats = nil
+	cwft.userVarTypes = nil
+	cwft.hasConnectionCollation = false
 	cwft.plan = nil
 	cwft.publishedView = nil
 	cwft.freeStmt()
@@ -188,6 +194,8 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 
 func (cwft *TxnComputationWrapper) Clear() {
 	cwft.indexStats = nil
+	cwft.userVarTypes = nil
+	cwft.hasConnectionCollation = false
 	cwft.plan = nil
 	cwft.publishedView = nil
 	cwft.proc = nil
@@ -299,7 +307,8 @@ func (cwft *TxnComputationWrapper) bindStatementPlan(execCtx *ExecCtx, foregroun
 		cwft.ses.SetAccountId(accountID)
 	}
 	if cwft.plan != nil {
-		if len(cwft.indexStats) == 0 || !cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats) {
+		if !cwft.sessionPlanDependenciesChanged() &&
+			(len(cwft.indexStats) == 0 || !cwft.ses.GetTxnCompileCtx().indexStatsChanged(cwft.indexStats)) {
 			return nil
 		}
 		cwft.plan, cwft.publishedView = nil, nil
@@ -635,11 +644,41 @@ func preparePlanNeedsRebuild(schemaChanged, modeMismatch, protocolMismatch bool)
 	return schemaChanged || modeMismatch || protocolMismatch
 }
 
+// preparedVariableTypes retains the PREPARE-time value domain while adapting
+// decimal storage to the current value. Most executions do not allocate or
+// rebuild: the returned slice changes only when decimal precision changes.
+func preparedVariableTypes(ses FeSession, bindings []userVariableTypeDependency) ([]userVariableTypeDependency, bool) {
+	var updated []userVariableTypeDependency
+	for i, binding := range bindings {
+		if !binding.exists || prepareParamKindFromType(binding.valueType.Oid) != vector.PrepareParamDecimal {
+			continue
+		}
+		variable, err := ses.GetUserDefinedVar(binding.name)
+		if err != nil || variable.Value == nil || variable.Type == binding.valueType {
+			continue
+		}
+		typ := function.UserVariableDecimalType(variable.Value, prepareParamKindFromType(variable.Type.Oid))
+		if typ == binding.valueType {
+			continue
+		}
+		if updated == nil {
+			updated = append([]userVariableTypeDependency(nil), bindings...)
+		}
+		updated[i].valueType = typ
+	}
+	return updated, updated != nil
+}
+
 func withPreparedPlanningContext(execCtx *ExecCtx, compilerCtx *TxnCompilerContext, prepared *PrepareStmt, fn func() error) error {
 	return execCtx.withRootSQL(prepared.Sql, prepared.schedulingSQLMode, func() error {
 		previousDB := compilerCtx.GetDatabase()
+		previousVariables := execCtx.boundUserVariableTypes
+		execCtx.boundUserVariableTypes = prepared.userVariableTypes
 		compilerCtx.SetDatabase(prepared.defaultDatabase)
-		defer compilerCtx.SetDatabase(previousDB)
+		defer func() {
+			execCtx.boundUserVariableTypes = previousVariables
+			compilerCtx.SetDatabase(previousDB)
+		}()
 		return fn()
 	})
 }
@@ -913,8 +952,9 @@ func initExecuteStmtParamWithResolverInSession(
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
+	variableTypes, variableTypesChanged := preparedVariableTypes(executionSes, prepareStmt.userVariableTypes)
 	needRebuild := mustRebindPublishedView || prepareStmt.needsRebuild || preparePlanNeedsRebuild(change, modeMismatch, protocolMismatch) || fkSensitive ||
-		prepareStmt.optimizerHints != currentOptimizerHints
+		prepareStmt.optimizerHints != currentOptimizerHints || variableTypesChanged
 
 	// QUERY publications already rebind on every execute. Bound arguments
 	// allow the planner to prove a parameter conversion independently of rows.
@@ -930,7 +970,11 @@ func initExecuteStmtParamWithResolverInSession(
 	// resolution, FK-check state, protocol, or compatibility mode changed.
 	if needRebuild {
 		var manifestChanged bool
-		newPlan, err := rebuildPreparePlan(execCtx, executionSes, prepareStmt,
+		planningStmt := *prepareStmt
+		if variableTypesChanged {
+			planningStmt.userVariableTypes = variableTypes
+		}
+		newPlan, err := rebuildPreparePlan(execCtx, executionSes, &planningStmt,
 			func(ctx context.Context, ses FeSession, compiler plan2.CompilerContext, stmt tree.Statement) (*plan.Plan, error) {
 				if bindPublicationParams {
 					previous := compiler.GetContext()
@@ -973,6 +1017,9 @@ func initExecuteStmtParamWithResolverInSession(
 
 		preparePlan = newPreparePlan
 		prepareStmt.PreparePlan = newPlan
+		if variableTypesChanged {
+			prepareStmt.userVariableTypes = variableTypes
+		}
 		prepareStmt.rebindPublishedView = prepareStmt.rebindPublishedView || cwft.publishedView != nil
 		prepareStmt.recheckPublishedView = prepareStmt.recheckPublishedView || manifestChanged
 		prepareStmt.authorization = nil
@@ -1252,6 +1299,11 @@ func buildExecuteUserParams(
 			paramKinds[i], err = resolveKind(exprImpl.V.Name, exprImpl.V.System, exprImpl.V.Global)
 			if err != nil {
 				return
+			}
+			// SQL EXECUTE markers use their resolved string type, even when
+			// the supplying user variable is a binary string.
+			if paramKinds[i] == vector.PrepareParamBinaryString {
+				paramKinds[i] = vector.PrepareParamNone
 			}
 		} else {
 			paramKinds[i] = prepareParamKindFromValue(param)

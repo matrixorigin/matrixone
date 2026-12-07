@@ -295,10 +295,14 @@ type scopeContext struct {
 
 // Compile contains all the information needed for compilation.
 type Compile struct {
-	currentRolesCache *table_function.CurrentRolesExecutionCache
-	scopes            []*Scope
-	warningMu         sync.Mutex
-	warningBatch      atomic.Pointer[process.WarningDiagnosticBatch]
+	currentRolesCache  *table_function.CurrentRolesExecutionCache
+	scopes             []*Scope
+	warningMu          sync.Mutex
+	warningBatch       atomic.Pointer[process.WarningDiagnosticBatch]
+	warningDestination process.WarningDiagnosticSink
+	warningBindings    map[*process.Process]*process.WarningDiagnosticBatch
+	warningGeneration  uint64
+	warningClosed      bool
 
 	pn *plan.Plan
 
