@@ -52,6 +52,21 @@ func (c *observedRetryClock) NewTimer(d time.Duration) clockwork.Timer {
 	return &observedRetryTimer{Timer: c.fakeClock.NewTimer(d), clock: c.fakeClock, resets: c.resets}
 }
 
+type retryHandoffClock struct {
+	*fakeClock
+	samples int
+}
+
+func (c *retryHandoffClock) Now() time.Time {
+	c.samples++
+	if c.samples == 2 {
+		// The first sample was used for readiness. Cross the deadline at
+		// the sample used to set the next timer.
+		c.Advance(2 * time.Second)
+	}
+	return c.fakeClock.Now()
+}
+
 type retryTimerReset struct {
 	at    time.Time
 	delay time.Duration
@@ -1096,6 +1111,44 @@ func TestLateDeadlineCheckGetsOneFinalAdmissionAttempt(t *testing.T) {
 	require.Empty(t, executor.tasks, "the grace period cannot repeat an admitted request")
 }
 
+func TestManualMergeRetryBecomesDueBeforeTimerSetup(t *testing.T) {
+	table := reservationProbeBaseTable(8924)
+	clock := newFakeClock()
+	executor := &delayedCompletionExecutor{tasks: make(chan mergeTask, 1)}
+	sched := NewMergeScheduler(100*time.Second,
+		&dummyCatalogSource{initTables: []catalog.MergeTable{table}}, executor, clock)
+	sched.PatchTestRscController(newSimRscController(common.Const1GBytes))
+	deadline := clock.Now().Add(time.Second)
+	retry := NewMMsgTaskTrigger(table).WithByUser(true)
+	retry.retryUntil = deadline
+	retry.assigns = []mergeTask{{eSize: 40 * common.Const1MBytes, note: "final retry"}}
+	supp := sched.supps[table.ID()]
+	supp.triggers = append(supp.triggers, retry)
+	sched.mayHaveQueuedOneShots = true
+	sched.pq.Update(supp.todo, deadline)
+
+	// Start the loop directly so startup does not rearm the seeded retry.
+	// This clock advances only two seconds, so no heartbeat can wake it.
+	sched.clock = &retryHandoffClock{fakeClock: clock}
+	generation := newMergeSchedulerGeneration()
+	go sched.handleMainLoop(generation)
+	t.Cleanup(func() {
+		close(generation.stopCh)
+		<-sched.stopRecv
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	select {
+	case task := <-executor.tasks:
+		task.doneCB.OnExecDone(nil)
+		require.Equal(t, "final retry", task.note)
+		require.True(t, clock.Now().After(deadline))
+	case <-ctx.Done():
+		t.Fatalf("retry due at %v was not submitted at fake time %v", deadline, clock.Now())
+	}
+}
+
 func TestDelayedVacuumCheckKeepsScheduledTableReference(t *testing.T) {
 	base := reservationProbeBaseTable(8920)
 	item := &blockingMergeTombstoneItem{stats: newTestObjectStats(t, 1, 2,
@@ -1147,6 +1200,7 @@ func TestManualMergeRetryRechecksAfterMemoryPressure(t *testing.T) {
 		select {
 		case reset := <-clock.resets:
 			if reset.delay <= 15*time.Second {
+				require.Positive(t, reset.delay, "memory pressure must defer the retry without spinning")
 				goto retryArmed
 			}
 		case <-ctx.Done():

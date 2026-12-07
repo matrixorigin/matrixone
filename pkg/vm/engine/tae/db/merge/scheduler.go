@@ -963,6 +963,7 @@ func (a *MergeScheduler) handleMainLoop(
 		now := a.clock.Now()
 		nextReadyAt := never
 		memoryBlocked := false
+		waitingForReadyAt := false
 
 		if !a.allPaused {
 			// handle tasks in the priority queue
@@ -989,6 +990,7 @@ func (a *MergeScheduler) handleMainLoop(
 				}
 				todo := a.pq.Peek()
 				if todo.readyAt.After(now) {
+					waitingForReadyAt = true
 					break
 				}
 				// DO NOT pop the task from the priority queue,
@@ -1015,7 +1017,9 @@ func (a *MergeScheduler) handleMainLoop(
 						}
 					}
 				}
-				if next > 0 {
+				// If the queue head became due since the readiness check, a
+				// nonpositive delay wakes the loop immediately.
+				if next > 0 || waitingForReadyAt {
 					nextReadyAtTimer.Reset(next)
 					nextReadyAt = nextReadyAtTimer.Chan()
 				}
