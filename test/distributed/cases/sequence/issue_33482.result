@@ -30,6 +30,29 @@ alter sequence int_step as int;
 select nextval('int_step');
 ➤ nextval(int_step)[12,65535,0]  𝄀
 1
+create sequence int_cross_zero as bigint minvalue -2147483648 maxvalue 2147483647 start with -2147483648 increment by 2147483648 no cycle;
+select nextval('int_cross_zero');
+➤ nextval(int_cross_zero)[12,65535,0]  𝄀
+-2147483648
+alter sequence int_cross_zero as int;
+select nextval('int_cross_zero');
+➤ nextval(int_cross_zero)[12,65535,0]  𝄀
+0
+select nextval('int_cross_zero');
+internal error: Reached maximum value of sequence int_cross_zero
+select last_seq_num,is_called from int_cross_zero;
+➤ last_seq_num[4,32,0]  ¦  is_called[-7,1,0]  𝄀
+0  ¦  1
+create sequence smallint_cross_zero as smallint minvalue -32768 maxvalue 32767 start with 32767 increment by -32769 cycle;
+select nextval('smallint_cross_zero');
+➤ nextval(smallint_cross_zero)[12,65535,0]  𝄀
+32767
+select nextval('smallint_cross_zero');
+➤ nextval(smallint_cross_zero)[12,65535,0]  𝄀
+-2
+select nextval('smallint_cross_zero');
+➤ nextval(smallint_cross_zero)[12,65535,0]  𝄀
+32767
 create sequence custom_bound as bigint minvalue 1 maxvalue 65545 start with 1 no cycle;
 select nextval('custom_bound');
 ➤ nextval(custom_bound)[12,65535,0]  𝄀
