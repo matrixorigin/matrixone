@@ -34,8 +34,8 @@ type viewSchemaModeProbeKey struct{}
 // WithViewSchemaModeProbe attaches a lazy tenant view-metadata mode probe used
 // only when planning actually encounters a View or logical column metadata source.
 func WithViewSchemaModeProbe(ctx context.Context, probe ViewSchemaModeProbe) context.Context {
-	if probe == nil {
-		return ctx
+	if ctx == nil {
+		return nil
 	}
 	return context.WithValue(ctx, viewSchemaModeProbeKey{}, probe)
 }
