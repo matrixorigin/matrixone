@@ -915,12 +915,11 @@ func (group *Group) callSortRollup(proc *process.Process) (vm.CallResult, error)
 		if result.Batch.IsEmpty() {
 			continue
 		}
-		// Rollup levels read the argument vectors themselves.
-		if err := group.evaluateGroupByAndAggArgs(proc, result.Batch, false); err != nil {
+		if err := group.evaluateBuildInput(proc, result.Batch); err != nil {
 			return vm.CancelResult, err
 		}
 		// Check the entire list before closing a previous batch's prefixes:
-		// the evaluation has already observed this batch's metadata.
+		// evaluateBuildInput has already observed this batch's metadata.
 		if s.reuseSingleGroup {
 			for _, level := range s.levelAggs {
 				for i, agg := range level {

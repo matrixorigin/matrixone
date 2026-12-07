@@ -42,19 +42,6 @@ func newTestDecimalAggregateExecutorWithAllocation(p *process.Process, e *plan.E
 	return FuseDecimalAggregateArgument(e, ex), nil
 }
 
-// newTestMulSubExecutor builds the multiply/subtract executor itself when it
-// admits e: FuseDecimalAggregateArgument prefers a chain that runs in int64.
-func newTestMulSubExecutor(p *process.Process, e *plan.Expr) (ExpressionExecutor, error) {
-	return newTestMulSubExecutorWithAllocation(p, e, nil)
-}
-func newTestMulSubExecutorWithAllocation(p *process.Process, e *plan.Expr, selection *mpool.MPool) (ExpressionExecutor, error) {
-	ex, err := NewExpressionExecutorWithAllocation(p, e, selection)
-	if err != nil {
-		return nil, err
-	}
-	return fuseDecimalMulSubArgument(e, ex), nil
-}
-
 func mulSubTestPlan(t testing.TB, p *process.Process, commuted bool) *plan.Expr {
 	t.Helper()
 	narrow := types.New(types.T_decimal64, 15, 2)
@@ -82,7 +69,7 @@ func TestDecimalMulSubExpression(t *testing.T) {
 	for _, commuted := range []bool{false, true} {
 		p := testutil.NewProcess(t)
 		defer p.Free()
-		ex, err := newTestMulSubExecutor(p, mulSubTestPlan(t, p, commuted))
+		ex, err := newTestDecimalAggregateExecutor(p, mulSubTestPlan(t, p, commuted))
 		require.NoError(t, err)
 		defer ex.Free()
 		fused, ok := ex.(*decimalMulSubExecutor)
@@ -159,7 +146,7 @@ func TestDecimalMulSubAdmissionAndAllocationFailure(t *testing.T) {
 	// Explicit casts retain their normal evaluator, even when physically widening.
 	explicit := proto.Clone(expression).(*plan.Expr)
 	explicit.GetF().Args[0].GetF().SyntaxExplicitCast = true
-	rejected, err := newTestMulSubExecutor(p, explicit)
+	rejected, err := newTestDecimalAggregateExecutor(p, explicit)
 	require.NoError(t, err)
 	_, specialized := rejected.(*decimalMulSubExecutor)
 	require.False(t, specialized)
@@ -177,7 +164,7 @@ func TestDecimalMulSubAdmissionAndAllocationFailure(t *testing.T) {
 			bound := proto.Clone(expression).(*plan.Expr)
 			sub := bound.GetF().Args[1].GetF()
 			sub.Args[0] = bindTestCast(t, p, 0, sub.Args[0], tc.target)
-			candidate, err := newTestMulSubExecutor(p, bound)
+			candidate, err := newTestDecimalAggregateExecutor(p, bound)
 			require.NoError(t, err)
 			defer candidate.Free()
 			_, specialized := candidate.(*decimalMulSubExecutor)
@@ -196,7 +183,7 @@ func TestDecimalMulSubAdmissionAndAllocationFailure(t *testing.T) {
 	}()
 	selection, err := p.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
 	require.NoError(t, err)
-	ex, err := newTestMulSubExecutorWithAllocation(p, expression, selection)
+	ex, err := newTestDecimalAggregateExecutorWithAllocation(p, expression, selection)
 	require.NoError(t, err)
 	defer ex.Free()
 	fused := ex.(*decimalMulSubExecutor)
@@ -238,7 +225,7 @@ func BenchmarkDecimalMulSubExpression(b *testing.B) {
 			b.Run(strconv.Itoa(n)+"/"+mode, func(b *testing.B) {
 				p := testutil.NewProcess(b)
 				defer p.Free()
-				ex, err := newTestMulSubExecutor(p, mulSubTestPlan(b, p, false))
+				ex, err := newTestDecimalAggregateExecutor(p, mulSubTestPlan(b, p, false))
 				require.NoError(b, err)
 				defer ex.Free()
 				root := ex.(*decimalMulSubExecutor).root
@@ -305,7 +292,7 @@ func BenchmarkDecimalMulSubExpression(b *testing.B) {
 func TestDecimalMulSubPhysicalWidthFallback(t *testing.T) {
 	p := testutil.NewProcess(t)
 	defer p.Free()
-	ex, err := newTestMulSubExecutor(p, mulSubTestPlan(t, p, false))
+	ex, err := newTestDecimalAggregateExecutor(p, mulSubTestPlan(t, p, false))
 	require.NoError(t, err)
 	defer ex.Free()
 	input := batch.NewWithSize(2)
@@ -324,7 +311,7 @@ func TestDecimalMulSubRepresentations(t *testing.T) {
 		t.Run(shape, func(t *testing.T) {
 			p := testutil.NewProcess(t)
 			defer p.Free()
-			ex, err := newTestMulSubExecutor(p, mulSubTestPlan(t, p, false))
+			ex, err := newTestDecimalAggregateExecutor(p, mulSubTestPlan(t, p, false))
 			require.NoError(t, err)
 			defer ex.Free()
 			root := ex.(*decimalMulSubExecutor).root
@@ -400,7 +387,7 @@ func TestDecimalAggregateAdmissionIsolation(t *testing.T) {
 			case "outer_subtraction":
 				e = bindTestFunction(t, p, "-", e, e)
 			}
-			ex, err := newTestMulSubExecutor(p, e)
+			ex, err := newTestDecimalAggregateExecutor(p, e)
 			require.NoError(t, err)
 			defer ex.Free()
 			_, fused := ex.(*decimalMulSubExecutor)

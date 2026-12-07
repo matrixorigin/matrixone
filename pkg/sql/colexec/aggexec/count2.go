@@ -48,25 +48,6 @@ func (exec *countStarExec) BatchFill(offset int, groups []uint64, vectors []*vec
 	return nil
 }
 
-// BatchFillCounted adds the caller's row counts (CountGroupRows) to a state
-// of a few groups, which then needs no count of its own.
-func (exec *countStarExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
-	if !narrowDenseApplies(exec.state, false) {
-		return exec.BatchFill(offset, groups, vectors)
-	}
-	exec.addCounts(counts)
-	return nil
-}
-
-// addCounts adds counts[g] to the count of group g, for every group of the
-// state's only chunk.
-func (ae *aggExec) addCounts(counts *[RowCountSlots]int64) {
-	vals := chunkArr[int64](ae.state[0].vecs[0])
-	for g := 1; g <= int(ae.state[0].length); g++ {
-		vals[g-1] += counts[g]
-	}
-}
-
 func (exec *countStarExec) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {
 	return exec.BatchMerge(next, groupIdx2, []uint64{uint64(groupIdx1 + 1)})
 }
@@ -164,17 +145,6 @@ func (exec *countColumnExec) BatchFill(offset int, groups []uint64, vectors []*v
 	default:
 		exec.countNonNullRows(groups, offset, vec.GetNulls().GetBitmap())
 	}
-	return nil
-}
-
-// BatchFillCounted is BatchFill given the rows of each group: a batch with
-// no NULLs counts them as COUNT(*) does.
-func (exec *countColumnExec) BatchFillCounted(offset int, groups []uint64, vectors []*vector.Vector, counts *[RowCountSlots]int64) error {
-	vec := vectors[0]
-	if exec.IsDistinct() || vec.IsConstNull() || (!vec.IsConst() && vec.HasNull()) || !narrowDenseApplies(exec.state, false) {
-		return exec.BatchFill(offset, groups, vectors)
-	}
-	exec.addCounts(counts)
 	return nil
 }
 
