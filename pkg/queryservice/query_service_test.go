@@ -650,7 +650,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
-						CacheKey: &pb.CacheKey{Representation: "raw",
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo",
 							Offset: 10,
 							Sz:     2,
@@ -658,7 +658,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 					},
 					{
 						Index: 1,
-						CacheKey: &pb.CacheKey{Representation: "raw",
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo",
 							Offset: 20,
 							Sz:     3,
@@ -680,7 +680,7 @@ func TestQueryService_RemoteCache(t *testing.T) {
 				RequestCacheKey: []*pb.RequestCacheKey{
 					{
 						Index: 0,
-						CacheKey: &pb.CacheKey{Representation: "raw",
+						CacheKey: &pb.CacheKey{Representation: "fileservice/raw",
 							Path:   "foo1",
 							Offset: 40,
 							Sz:     2,

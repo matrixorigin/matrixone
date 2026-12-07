@@ -150,7 +150,7 @@ func (i *IOVector) readMinimalRange() (*int64, *int64) {
 			continue
 		}
 		minOffset = min(minOffset, entry.Offset)
-		if entry.Size < 0 {
+		if entry.Size < 0 || entry.readAtMost && entry.Offset > math.MaxInt64-entry.Size {
 			readToEnd = true
 		}
 		if !readToEnd {
@@ -265,4 +265,15 @@ func (i *IOVector) size() *int64 {
 		ret = max(ret, entry.Offset+entry.Size)
 	}
 	return &ret
+}
+
+func (i *IOVector) restrictAtMostRead() func() {
+	for _, e := range i.Entries {
+		if e.readAtMost {
+			policy := i.Policy
+			i.Policy |= SkipDiskCache | SkipFullFilePreloads
+			return func() { i.Policy = policy }
+		}
+	}
+	return nil
 }

@@ -124,6 +124,8 @@ type IOVector struct {
 
 	// peerCacheKeys carries exact representations for cache-only RPC reads.
 	peerCacheKeys []*query.RequestCacheKey
+	// Active generation for data read from a file source.
+	sourceRead *cacheRead
 
 	// fillStopped is set by the disk cache when a fill the read joined stopped without
 	// bytes of its entries.
@@ -167,6 +169,8 @@ type IOEntry struct {
 	// A read empties the slot when it starts: a stream it held before is neither closed nor
 	// kept. A read that fails leaves it empty.
 	ReadCloserForRead *io.ReadCloser
+	// At-most streams may end cleanly before their requested maximum.
+	readAtMost bool
 
 	// when writing, if Reader is not nil, read data from it instead of reading Data field
 	// number of bytes to be read is specified by Size field
@@ -213,6 +217,12 @@ type IOEntry struct {
 	// inPrefetchRange marks an entry read within a prefetch range the disk cache
 	// stores in its place.
 	inPrefetchRange bool
+}
+
+// ReadAtMostEntry returns a raw stream limited to size bytes (or EOF for -1).
+// Fixed-size file reads remain strict; datalinks can end before the maximum.
+func ReadAtMostEntry(offset, size int64, out *io.ReadCloser) IOEntry {
+	return IOEntry{Offset: offset, Size: size, ReadCloserForRead: out, readAtMost: true}
 }
 
 // WasFromCache reports whether this entry was filled from a cache rather than

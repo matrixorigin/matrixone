@@ -127,14 +127,14 @@ func TestLocalFSEmptyRootAcrossFilesystems(t *testing.T) {
 	require.FileExists(t, filepath.Join(destDir, "stream", "page"))
 }
 
-func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
+func (c *localBlockingDataCache) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
 	c.once.Do(func() { close(c.updateStarted) })
 	select {
 	case <-ctx.Done():
 		return false, ctx.Err()
 	case <-c.releaseUpdate:
 	}
-	return c.memoryCacheBacking.Set(ctx, key, data)
+	return c.memoryCacheBacking.Set(ctx, key, data, versions...)
 }
 
 func TestLocalFSStatFileReturnsNonNotExistError(t *testing.T) {
