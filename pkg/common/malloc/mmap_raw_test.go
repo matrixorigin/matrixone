@@ -15,6 +15,7 @@
 package malloc
 
 import (
+	"os"
 	"sync"
 	"testing"
 
@@ -49,6 +50,26 @@ func TestRawAnonMmapAndMunmapValidation(t *testing.T) {
 	require.NoError(t, rawMunmap(buf))
 }
 
+func TestRawMunmapRequiresCompleteLiveMapping(t *testing.T) {
+	t.Run("capacity-clipped", func(t *testing.T) {
+		page := os.Getpagesize()
+		buf, err := rawAnonMmap(page)
+		require.NoError(t, err)
+		// Matching len and cap alone does not prove this is the full mapping.
+		err = rawMunmap(buf[: page-1 : page-1])
+		if err != nil {
+			require.NoError(t, rawMunmap(buf))
+		}
+		require.ErrorIs(t, err, unix.EINVAL)
+	})
+	t.Run("already-unmapped", func(t *testing.T) {
+		buf, err := rawAnonMmap(os.Getpagesize())
+		require.NoError(t, err)
+		require.NoError(t, rawMunmap(buf))
+		require.ErrorIs(t, rawMunmap(buf), unix.EINVAL)
+	})
+}
+
 func TestRawAnonMmapConcurrent(t *testing.T) {
 	const workers = 16
 	const iters = 64
@@ -75,19 +96,32 @@ func TestRawAnonMmapConcurrent(t *testing.T) {
 
 func BenchmarkRawAnonMmapParallel(b *testing.B) {
 	const size = 256 << 10
-	b.ReportAllocs()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			buf, err := rawAnonMmap(size)
-			if err != nil {
-				b.Error(err)
-				return
-			}
-			buf[0] = 1
-			if err := rawMunmap(buf); err != nil {
-				b.Error(err)
-				return
-			}
-		}
-	})
+	for _, backend := range []struct {
+		name  string
+		mmap  func(int) ([]byte, error)
+		unmap func([]byte) error
+	}{
+		{"malloc", rawAnonMmap, rawMunmap},
+		{"unix", func(size int) ([]byte, error) {
+			return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+		}, unix.Munmap},
+	} {
+		b.Run(backend.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					buf, err := backend.mmap(size)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					buf[0] = 1
+					if err := backend.unmap(buf); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
 }

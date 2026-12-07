@@ -15,46 +15,70 @@
 package malloc
 
 import (
+	"sync"
 	"unsafe"
 
+	"golang.org/x/sys/cpu"
 	"golang.org/x/sys/unix"
 )
 
-// rawAnonMmap invokes SYS_MMAP directly on Linux so anonymous allocations do not
-// serialize behind golang.org/x/sys/unix's process-global mmapper.Mutex.
+// MmapPtr and MunmapPtr use x/sys's architecture-specific syscalls without
+// its global mapping lock. Track full mappings in shards that only lock
+// during registry updates.
+var mmapMappings [256]mmapMappingShard
+
+type mmapMappingShard struct {
+	sync.Mutex
+	sizes map[unsafe.Pointer]int
+	_     cpu.CacheLinePad
+}
+
+func (s *mmapMappingShard) register(addr unsafe.Pointer, size int) {
+	s.Lock()
+	if s.sizes == nil {
+		s.sizes = make(map[unsafe.Pointer]int)
+	}
+	s.sizes[addr] = size
+	s.Unlock()
+}
+
 func rawAnonMmap(size int) ([]byte, error) {
 	if size <= 0 {
 		return nil, unix.EINVAL
 	}
-	addr, _, errno := unix.Syscall6(
-		unix.SYS_MMAP,
-		0,
-		uintptr(size),
+	addr, err := unix.MmapPtr(
+		-1, 0, nil, uintptr(size),
 		unix.PROT_READ|unix.PROT_WRITE,
 		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
-		^uintptr(0),
-		0,
 	)
-	if errno != 0 {
-		return nil, errno
+	if err != nil {
+		return nil, err
 	}
-	return unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&addr))), size), nil
+	mmapMappings[hashPointer(uintptr(addr))].register(addr, size)
+	return unsafe.Slice((*byte)(addr), size), nil
 }
 
-// rawMunmap invokes SYS_MUNMAP directly on Linux, matching rawAnonMmap and
-// avoiding unix.Munmap's global mmapper lock held across the kernel syscall.
 func rawMunmap(data []byte) error {
-	if len(data) == 0 || len(data) != cap(data) {
+	size := len(data)
+	if size == 0 || size != cap(data) {
 		return unix.EINVAL
 	}
-	_, _, errno := unix.Syscall(
-		unix.SYS_MUNMAP,
-		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
-		uintptr(len(data)),
-		0,
-	)
-	if errno != 0 {
-		return errno
+	addr := unsafe.Pointer(unsafe.SliceData(data))
+	shard := &mmapMappings[hashPointer(uintptr(addr))]
+	shard.Lock()
+	if shard.sizes[addr] != size {
+		shard.Unlock()
+		return unix.EINVAL
+	}
+	delete(shard.sizes, addr)
+	shard.Unlock()
+
+	// Claim the mapping before the syscall to reject concurrent frees.
+	// After success the kernel may immediately reuse the address. On
+	// failure the mapping is still live, so restore it before any retry.
+	if err := unix.MunmapPtr(addr, uintptr(size)); err != nil {
+		shard.register(addr, size)
+		return err
 	}
 	return nil
 }
