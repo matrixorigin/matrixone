@@ -115,6 +115,26 @@ func TestEmbeddedSiriusPublicMOReader(t *testing.T) {
 		require.Equal(t, values, gpuValues)
 	}
 	compare("select n,s from t where n>0 order by n limit 1 offset 1")
+	t.Run("filtered parallel scans", func(t *testing.T) {
+		// Enough flushed rows for the scan DOP to exceed one: a filtering
+		// scan's workers are cloned at run time and must join the reader's
+		// allocation-account attempt. The other fixtures stay single-worker.
+		execSQLRequire(t, ctx, db, "create table wide (id bigint not null primary key, k int, v decimal(15,2), d date)")
+		execSQLRequire(t, ctx, db, "insert into wide select result, result % 7, result / 100, date_add('1998-01-01', interval result % 365 day) from generate_series(1,400000) g")
+		execSQLRequire(t, ctx, db, "select mo_ctl('dn','flush','sirius_reader_contract.wide')")
+		for _, statement := range []string{
+			"select count(*) from wide where id > 3",
+			"select k,count(*),sum(v),avg(v) from wide where d <= date '1998-12-01' - interval 112 day group by k order by k",
+			"select id,v from wide where k = 3 and v > 3990 order by id",
+		} {
+			t.Run(statement, func(t *testing.T) {
+				names, values := readSiriusPublicRows(t, ctx, db, statement)
+				gpuNames, gpuValues := readSiriusPublicRows(t, ctx, db, "/*+ SIDECAR GPU */ "+statement)
+				require.Equal(t, names, gpuNames)
+				require.Equal(t, values, gpuValues)
+			})
+		}
+	})
 	execSQLRequire(t, ctx, db, "delete from t where n=1")
 	compare("select n,s from t order by n")
 	// A normal MO reader, unlike the old direct-TAE admission, also carries

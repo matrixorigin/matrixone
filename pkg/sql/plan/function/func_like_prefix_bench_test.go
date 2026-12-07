@@ -33,6 +33,8 @@ func BenchmarkGeneralCIPrefixLike(b *testing.B) {
 		{"Unicode", "forest%", "fórêst sienna antique steel sandy", false, false},
 		{"nullable", "forest%", "forest sienna antique steel sandy", true, false},
 		{"contains-control", "%forest%", "antique forest steel sandy", false, false},
+		// TPC-H Q13's predicate over an o_comment-like value.
+		{"segments-control", "%special%requests%", "carefully final deposits detect slyly agai", false, false},
 		{"dynamic-control", "forest%", "forest sienna antique steel sandy", false, true},
 	} {
 		for _, rows := range []int{1, 256} {

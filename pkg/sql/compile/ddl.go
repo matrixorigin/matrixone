@@ -150,7 +150,7 @@ func (s *Scope) CreateDatabase(c *Compile) error {
 }
 
 func (s *Scope) DropDatabase(c *Compile) error {
-	if c.scalarDropLifecycle() {
+	if c.scopedDropLifecycle() {
 		return moerr.NewInternalError(c.proc.Ctx, "scalar lifecycle cannot authorize DROP DATABASE")
 	}
 
@@ -936,6 +936,55 @@ func (s *Scope) AlterTableInplace(c *Compile) (err error) {
 	cleanup := newAlterAutoIncrementResetCleanup(c)
 	defer cleanup.finish(&err)
 	return s.alterTableInplace(c, cleanup)
+}
+
+// renamePendingInitSQL applies the table and column renames of reqs to the InitSQL vars
+// of each job of the table that has not run its InitSQL yet.
+func (s *Scope) renamePendingInitSQL(
+	c *Compile,
+	reqs []*api.AlterTableReq,
+	dbName, tblName string,
+	tableID uint64,
+) error {
+	r, renamed := initSQLRenameOf(reqs, dbName, tblName)
+	if !renamed {
+		return nil
+	}
+	return iscp.RenamePendingInitSQL(c.proc.Ctx, c.proc.GetService(), c.proc.GetTxnOperator(), tableID, r)
+}
+
+// initSQLRenameOf returns the table and column renames of reqs, applied in order to
+// table dbName.tblName, and whether reqs rename anything.
+func initSQLRenameOf(reqs []*api.AlterTableReq, dbName, tblName string) (compileplugin.InitSQLRename, bool) {
+	r := compileplugin.InitSQLRename{DbName: dbName, OldTable: tblName, NewTable: tblName}
+	renamed := false
+	current := make(map[string]string)
+	for _, req := range reqs {
+		switch op := req.Operation.(type) {
+		case *api.AlterTableReq_RenameTable:
+			r.NewTable, renamed = op.RenameTable.NewName, true
+		case *api.AlterTableReq_RenameCol:
+			renamed = true
+			found := false
+			for orig, cur := range current {
+				if strings.EqualFold(cur, op.RenameCol.OldName) {
+					current[orig], found = op.RenameCol.NewName, true
+				}
+			}
+			if !found {
+				current[op.RenameCol.OldName] = op.RenameCol.NewName
+			}
+		}
+	}
+	for orig, cur := range current {
+		if orig != cur {
+			if r.Columns == nil {
+				r.Columns = make(map[string]string)
+			}
+			r.Columns[orig] = cur
+		}
+	}
+	return r, renamed
 }
 
 func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCleanup) error {
@@ -1801,6 +1850,10 @@ func (s *Scope) alterTableInplace(c *Compile, cleanup *alterAutoIncrementResetCl
 		}
 	}
 
+	if err = s.renamePendingInitSQL(c, reqs, dbName, tblName, tblId); err != nil {
+		return err
+	}
+
 	finalForeignKeyParents := foreignKeyParentIDs(oTableDef.Fkeys)
 	// Update parent ref-child metadata from the initial and final schemas, not
 	// from intermediate ADD/DROP actions. Replacements that end at the same
@@ -2045,6 +2098,9 @@ func (s *Scope) createTable(c *Compile, tableCreated func(), clone *table_clone.
 			return nil
 		}
 		return moerr.NewTableAlreadyExists(c.proc.Ctx, tblName)
+	}
+	if err := c.validateCreateEnumDomains(qry); err != nil {
+		return err
 	}
 
 	// MySQL semantics: CHECK constraint names are unique per schema. The
@@ -4284,12 +4340,14 @@ func (s *Scope) TruncateTable(c *Compile) error {
 		if err = c.lockDataBranchLineageOwnerLifecycle(); err != nil {
 			return err
 		}
-		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, db, table, "TRUNCATE"); err != nil {
+		logicalID := rel.GetTableIdentity().LogicalID
+		databaseID := rel.GetTableDef(c.proc.Ctx).GetDbId()
+		if lineagePlan, err = c.prepareAlterDataBranchLineage(oldID, logicalID, databaseID, "TRUNCATE"); err != nil {
 			return err
 		}
 		if !lineagePlan.enabled {
 			var hasLatestHistory bool
-			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, db, table); err != nil {
+			if hasLatestHistory, err = c.alterTableHasLatestHistoricalBranchSource(oldID, logicalID, databaseID); err != nil {
 				return err
 			}
 			if hasLatestHistory {
@@ -4979,7 +5037,7 @@ func (s *Scope) dropTableSingleResolved(
 	if !c.disableLock &&
 		!isTemp &&
 		c.proc.GetTxnOperator().Txn().IsPessimistic() {
-		if !c.scalarDropLifecycle() {
+		if !c.scopedDropLifecycle() {
 			if err = lockDroppedRelation(c, dbName, tblName, rel, !isView && !isSource); err != nil {
 				return err
 			}

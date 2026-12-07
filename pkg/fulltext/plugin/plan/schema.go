@@ -104,8 +104,9 @@ func (Hooks) BuildFullTextIndexDefs(
 		if !ok {
 			return nil, nil, moerr.NewInvalidInput(ctx.GetContext(), fmt.Sprintf("column '%s' does not exist", nameOrigin))
 		}
+		// a RuneX stands for the CHAR / VARCHAR it was declared as
 		typid := col.Typ.Id
-		if !(typid == int32(types.T_text) || typid == int32(types.T_char) ||
+		if !(typid == int32(types.T_text) || typid == int32(types.T_char) || types.T(typid).IsRune() ||
 			typid == int32(types.T_varchar) || typid == int32(types.T_json) || typid == int32(types.T_datalink)) {
 			return nil, nil, moerr.NewNotSupported(ctx.GetContext(), "fulltext index only support char, varchar, text, datalink and json")
 		}

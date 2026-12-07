@@ -35,12 +35,14 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/tools/objecttool"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -128,6 +130,8 @@ type TableColumn struct {
 	AutoIncrement   bool
 	ClusterBy       bool
 	EnumValues      string
+	EnumEncoding    uint32
+	EnumCollation   uint32
 }
 
 type TableUniqueKey struct {
@@ -157,6 +161,7 @@ type TableSchema struct {
 	AccountID    uint32
 	Columns      []TableColumn // sorted by Position
 	CreateSQL    string        // raw CREATE TABLE from mo_tables.rel_createsql
+	ExtraInfo    string        `json:"-"` // raw mo_tables schema-extra protobuf
 	Comment      string
 	UniqueKeys   []TableUniqueKey
 	PrimaryKey   []string
@@ -477,10 +482,10 @@ func renderCreateTableDDLFull(tableName string, cols []TableColumn, comment stri
 }
 
 func renderCreateTableDDLFullWithForeignKeys(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey) string {
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, comment, partition, primaryKey, uniqueKeys, foreignKeys, nil, "")
 }
 
-func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string) string {
+func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols []TableColumn, comment string, partition string, primaryKey []string, uniqueKeys []TableUniqueKey, foreignKeys []TableForeignKey, clusterBy []string, defaultClause string) string {
 	if tableName == "" || len(cols) == 0 {
 		return ""
 	}
@@ -500,7 +505,11 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 	for i, col := range cols {
 		sb.WriteString("  ")
 		sb.WriteString(quoteDDLIdent(col.Name))
-		if sqlType := renderColumnSQLType(col); sqlType != "" {
+		sqlType := renderColumnSQLType(col)
+		if strings.EqualFold(strings.TrimSpace(col.SQLType), "ENUM") && sqlType == "" {
+			return ""
+		}
+		if sqlType != "" {
 			sb.WriteString(" ")
 			sb.WriteString(sqlType)
 			// SET is stored as an unsigned integer in the catalog. Once the
@@ -596,6 +605,7 @@ func renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName string, cols 
 		}
 	}
 	sb.WriteString(")")
+	sb.WriteString(defaultClause)
 	if comment != "" {
 		sb.WriteString(" COMMENT=")
 		sb.WriteString(quoteDDLString(comment))
@@ -630,7 +640,23 @@ func renderColumnSQLType(col TableColumn) string {
 			return arrayType
 		}
 	case "ENUM":
-		return renderEnumSetSQLType("ENUM", strings.Split(col.EnumValues, ","))
+		members, err := types.DecodeEnumMembers(col.EnumValues, col.EnumEncoding)
+		if err != nil {
+			return ""
+		}
+		result := renderEnumSetSQLType("ENUM", members)
+		switch col.EnumCollation {
+		case 0:
+		case types.EnumCollationUTF8Bin:
+			result += " COLLATE utf8mb4_bin"
+		case types.EnumCollationGeneralCI:
+			result += " COLLATE utf8mb4_general_ci"
+		case types.EnumCollationUTF8MB4UnicodeCI:
+			result += " COLLATE utf8mb4_unicode_ci"
+		default:
+			return ""
+		}
+		return result
 	case "SET", "BIGINT UNSIGNED":
 		if values := types.DecodeSetValues(col.EnumValues); len(values) != 0 {
 			return renderEnumSetSQLType("SET", values)
@@ -916,7 +942,38 @@ func RenderCreateTableDDLFromSchema(schema *TableSchema) string {
 			return ""
 		}
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy)
+	defaultClause, err := tableDefaultClause(schema)
+	if err != nil {
+		return ""
+	}
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(schema.TableName, schema.Columns, schema.Comment, schema.Partition, schema.PrimaryKey, schema.UniqueKeys, schema.ForeignKeys, schema.ClusterBy, defaultClause)
+}
+
+func tableDefaultClause(schema *TableSchema) (string, error) {
+	if schema == nil || schema.ExtraInfo == "" || schema.ExtraInfo == "NULL" {
+		return "", nil
+	}
+	var extra api.SchemaExtra
+	if err := extra.Unmarshal([]byte(schema.ExtraInfo)); err != nil {
+		return "", err
+	}
+	if err := extra.ValidateCollation(); err != nil {
+		return "", err
+	}
+	if unsupported := extra.EnumUnsupportedDefault; unsupported != nil {
+		return collation.FormatTableDefault(unsupported.Charset, unsupported.Collation), nil
+	}
+	if extra.DefaultCharset == 0 {
+		return "", nil
+	}
+	if err := collation.RequireLegacy(extra.DefaultCharset, extra.CollationVersion, extra.KeyFormat); err != nil {
+		return "", err
+	}
+	definition, err := collation.EffectiveDefinition(extra.DefaultCharset, extra.CollationVersion)
+	if err != nil {
+		return "", err
+	}
+	return collation.FormatTableDefault(definition.Charset.Name(), definition.Name), nil
 }
 
 func inferBuiltinCatalogLayout(
@@ -1594,6 +1651,7 @@ func cloneTableSchema(schema *TableSchema) *TableSchema {
 		DatabaseName: strings.Clone(schema.DatabaseName),
 		AccountID:    schema.AccountID,
 		CreateSQL:    strings.Clone(schema.CreateSQL),
+		ExtraInfo:    strings.Clone(schema.ExtraInfo),
 		Comment:      strings.Clone(schema.Comment),
 		Partition:    strings.Clone(schema.Partition),
 	}
@@ -1612,24 +1670,15 @@ func cloneTableSchema(schema *TableSchema) *TableSchema {
 	if len(schema.Columns) > 0 {
 		clone.Columns = make([]TableColumn, len(schema.Columns))
 		for i, col := range schema.Columns {
-			clone.Columns[i] = TableColumn{
-				Name:             strings.Clone(col.Name),
-				SQLType:          strings.Clone(col.SQLType),
-				Position:         col.Position,
-				PhysicalPosition: col.PhysicalPosition,
-				Unsigned:         col.Unsigned,
-				NotNull:          col.NotNull,
-				Default:          strings.Clone(col.Default),
-				HasDefault:       col.HasDefault,
-				OnUpdate:         strings.Clone(col.OnUpdate),
-				Generated:        strings.Clone(col.Generated),
-				GeneratedStored:  col.GeneratedStored,
-				Comment:          strings.Clone(col.Comment),
-				ConstraintType:   strings.Clone(col.ConstraintType),
-				AutoIncrement:    col.AutoIncrement,
-				ClusterBy:        col.ClusterBy,
-				EnumValues:       strings.Clone(col.EnumValues),
-			}
+			col.Name = strings.Clone(col.Name)
+			col.SQLType = strings.Clone(col.SQLType)
+			col.Default = strings.Clone(col.Default)
+			col.OnUpdate = strings.Clone(col.OnUpdate)
+			col.Generated = strings.Clone(col.Generated)
+			col.Comment = strings.Clone(col.Comment)
+			col.ConstraintType = strings.Clone(col.ConstraintType)
+			col.EnumValues = strings.Clone(col.EnumValues)
+			clone.Columns[i] = col
 		}
 	}
 	if len(schema.UniqueKeys) > 0 {
@@ -3081,7 +3130,8 @@ func escapeSQLLoadString(s string, enclosed byte) string {
 }
 
 func shouldQuoteSQLLoadType(typ types.Type) bool {
-	switch typ.Oid {
+	// a RuneX value is the text of the CHAR / VARCHAR it stands for
+	switch typ.DeclaredType().Oid {
 	case types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary, types.T_datalink, types.T_json,
 		types.T_geometry, types.T_array_float32, types.T_array_float64,
@@ -3263,6 +3313,7 @@ func buildSchemaFromMoTablesRow(view *LogicalTableView, fullRow []string) *Table
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Comment),
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Constraint),
 		fallbackCatalogColIndex(view, moTablesID, "account_id"),
+		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_ExtraInfo),
 	)
 }
 
@@ -3275,6 +3326,7 @@ func buildSchemaFromMoTablesRowAt(
 	commentIdx int,
 	constraintIdx int,
 	accountIDIdx int,
+	extraInfoIdx int,
 ) *TableSchema {
 	schema := &TableSchema{}
 	dataRow := fullRow[logicalViewDataOffset(view):]
@@ -3304,12 +3356,15 @@ func buildSchemaFromMoTablesRowAt(
 			schema.AccountID = uint32(accountID)
 		}
 	}
+	if extraInfoIdx >= 0 && extraInfoIdx < len(dataRow) {
+		schema.ExtraInfo = strings.Clone(dataRow[extraInfoIdx])
+	}
 	return schema
 }
 
 func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableSchema {
 	tableIDStr := fmt.Sprintf("%d", tableID)
-	try := func(relIDCol, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol int) *TableSchema {
+	try := func(relIDCol, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol, extraInfoCol int) *TableSchema {
 		if relIDCol < 0 {
 			return nil
 		}
@@ -3318,7 +3373,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 			if relIDCol >= len(row) || row[relIDCol] != tableIDStr {
 				continue
 			}
-			return buildSchemaFromMoTablesRowAt(view, fullRow, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol)
+			return buildSchemaFromMoTablesRowAt(view, fullRow, relNameCol, relDBCol, createSQLCol, commentCol, constraintCol, accountIDCol, extraInfoCol)
 		}
 		return nil
 	}
@@ -3331,6 +3386,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Comment),
 		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_Constraint),
 		fallbackCatalogColIndex(view, moTablesID, "account_id"),
+		fallbackCatalogColIndex(view, moTablesID, catalog.SystemRelAttr_ExtraInfo),
 	); schema != nil {
 		return schema
 	}
@@ -3345,6 +3401,7 @@ func findTableSchemaFromMoTables(view *LogicalTableView, tableID uint64) *TableS
 			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_Comment, match.offset),
 			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_Constraint, match.offset),
 			catalogColIndexForLayout(match.layout, moTablesID, "account_id", match.offset),
+			catalogColIndexForLayout(match.layout, moTablesID, catalog.SystemRelAttr_ExtraInfo, match.offset),
 		); schema != nil {
 			return schema
 		}
@@ -3566,7 +3623,13 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 	foreignKeys := []TableForeignKey(nil)
 	clusterBy := []string(nil)
 	partition := ""
+	defaultClause := ""
 	if moTablesView != nil {
+		var err error
+		defaultClause, err = tableDefaultClause(findTableSchemaFromMoTables(moTablesView, tableID))
+		if err != nil {
+			return ""
+		}
 		tableName = findTableNameFromMoTables(moTablesView, tableID)
 		tableComment = findTableCommentFromMoTables(moTablesView, tableID)
 		uniqueKeys = findUniqueKeysFromMoTables(moTablesView, tableID)
@@ -3585,7 +3648,7 @@ func createTableDDLFromCatalogViews(tableID uint64, moTablesView, moColumnsView 
 		partition = buildPartitionClauseFromMetadata(partitionMetadataView[0], tableID)
 	}
 	if moColumnsView != nil {
-		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsWithOptions(moColumnsView, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause); ddl != "" {
 			return ddl
 		}
 	}
@@ -3857,8 +3920,13 @@ func buildColumnsFromMoColumnsRowsAt(
 			col.Name = row[nameCol]
 		}
 		if typCol >= 0 && typCol < len(row) {
-			if sqlType, ok := decodeMoColumnSQLType(row[typCol]); ok {
+			var physical types.Type
+			if sqlType, ok := decodeMoColumnSQLType(row[typCol], &physical); ok {
 				col.SQLType = sqlType
+				if physical.Oid == types.T_enum {
+					col.EnumEncoding = physical.GetEnumEncoding()
+					col.EnumCollation = uint32(physical.Charset)
+				}
 			} else {
 				typeDecodeFailures++
 				ckpDebugSchemaf(
@@ -5166,7 +5234,7 @@ func buildCreateTableFromMoColumns(view *LogicalTableView, tableID uint64, table
 	if len(tableNames) > 1 && tableNames[1] != "" {
 		tableComment = tableNames[1]
 	}
-	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil)
+	return buildCreateTableFromMoColumnsWithOptions(view, tableID, tableName, tableComment, "", nil, nil, nil, nil, "")
 }
 
 func buildCreateTableFromMoColumnsWithOptions(
@@ -5179,6 +5247,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
+	defaultClause string,
 ) string {
 	if clusterBy == nil {
 		clusterBy = buildClusterByFromMoColumnsRows(view, tableID)
@@ -5190,7 +5259,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 	hiddenCol := fallbackCatalogColIndex(view, moColumnsID, "att_is_hidden")
 
 	if relnameIDCol >= 0 && nameCol >= 0 && typCol >= 0 && numCol >= 0 {
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5202,7 +5271,7 @@ func buildCreateTableFromMoColumnsWithOptions(
 		typCol = catalogColIndexForLayout(match.layout, moColumnsID, "atttyp", match.offset)
 		numCol = catalogColIndexForLayout(match.layout, moColumnsID, "attnum", match.offset)
 		hiddenCol = catalogColIndexForLayout(match.layout, moColumnsID, "att_is_hidden", match.offset)
-		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
+		if ddl := buildCreateTableFromMoColumnsAt(view, tableID, tableName, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause, relnameIDCol, nameCol, typCol, numCol, hiddenCol); ddl != "" {
 			return ddl
 		}
 	}
@@ -5220,6 +5289,7 @@ func buildCreateTableFromMoColumnsAt(
 	uniqueKeys []TableUniqueKey,
 	foreignKeys []TableForeignKey,
 	clusterBy []string,
+	defaultClause string,
 	relnameIDCol int,
 	nameCol int,
 	typCol int,
@@ -5231,7 +5301,7 @@ func buildCreateTableFromMoColumnsAt(
 	if len(cols) == 0 {
 		return ""
 	}
-	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy)
+	return renderCreateTableDDLFullWithForeignKeysAndClusterBy(tableName, cols, tableComment, partition, primaryKey, uniqueKeys, foreignKeys, clusterBy, defaultClause)
 }
 
 func isPrintableSQLType(sqlType string) bool {
@@ -5255,12 +5325,18 @@ func isPrintableSQLType(sqlType string) bool {
 	return hasLetter
 }
 
-func decodeMoColumnSQLType(raw string) (string, bool) {
+func decodeMoColumnSQLType(raw string, physical *types.Type) (string, bool) {
 	if raw == "" {
 		return "", false
 	}
-	if sqlType, ok := decodeMoColumnEncodedSQLType(raw); ok {
-		return sqlType, true
+	if typ, ok := decodeMoColumnPhysicalType(raw); ok {
+		sqlType := sqlTypeFromMOType(typ)
+		if isPrintableSQLType(sqlType) {
+			if physical != nil {
+				*physical = typ
+			}
+			return sqlType, true
+		}
 	}
 	if isPrintableSQLType(raw) {
 		return raw, true
@@ -5310,18 +5386,15 @@ func decodeMoColumnGenerated(raw string) (string, bool) {
 	return "", false
 }
 
-func decodeMoColumnEncodedSQLType(raw string) (string, bool) {
+func decodeMoColumnPhysicalType(raw string) (types.Type, bool) {
 	var typ types.Type
 	if len(raw) < typ.ProtoSize() {
-		return "", false
+		return typ, false
 	}
 	if err := types.Decode([]byte(raw), &typ); err == nil && typ.Oid != types.T_any {
-		sqlType := sqlTypeFromMOType(typ)
-		if isPrintableSQLType(sqlType) {
-			return sqlType, true
-		}
+		return typ, true
 	}
-	return "", false
+	return typ, false
 }
 
 func sqlTypeFromMOType(typ types.Type) string {

@@ -116,14 +116,14 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 		h.rowGroups = all
 	} else {
 		rowGroupStarts := parquetRowGroupStartOrdinals(all)
-		currentFileIndex := int32(0)
+		currentFileIndex := 0
 		if param.Fileparam != nil && param.Fileparam.FileIndex > 0 {
-			currentFileIndex = int32(param.Fileparam.FileIndex - 1)
+			currentFileIndex = param.Fileparam.FileIndex - 1
 		}
 		var lastEnd int
 		matched := 0
 		for _, shard := range param.ParquetRowGroupShards {
-			if shard.FileIndex != currentFileIndex {
+			if int(shard.FileIndex) != currentFileIndex {
 				continue
 			}
 			start := int(shard.RowGroupStart)
@@ -144,6 +144,10 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 			lastEnd = end
 			matched++
 		}
+		// Iceberg can mix whole-file tasks and row-group shards in one scan.
+		if matched == 0 && isIcebergWholeFileTask(param, currentFileIndex) {
+			h.rowGroups = all
+		}
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -153,6 +157,16 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 	h.rowGroup = parquet.MultiRowGroup(h.rowGroups...)
 	h.rowGroupRows = h.rowGroup.NumRows()
 	return nil
+}
+
+func isIcebergWholeFileTask(param *ExternalParam, fileIndex int) bool {
+	if param.Extern == nil || param.Extern.ExternType != int32(plan.ExternType_ICEBERG_TB) ||
+		param.Fileparam == nil || param.Fileparam.FileIndex <= 0 || fileIndex >= len(param.IcebergDataTasks) {
+		return false
+	}
+	task := param.IcebergDataTasks[fileIndex]
+	return task != nil && task.FilePath != "" && task.FilePath == param.Fileparam.Filepath &&
+		task.RowGroupStart == 0 && task.RowGroupEnd == 0
 }
 
 func parquetRowGroupStartOrdinals(rowGroups []parquet.RowGroup) []int64 {
@@ -2598,29 +2612,44 @@ func (h *ParquetHandler) getMapperWithStaging(sc *parquet.Column, dt plan.Type, 
 			)
 		}
 	case types.T_enum:
+		members, domainErr := types.DecodeEnumMembers(dt.Enumvalues, dt.GetEnumEncoding())
+		if domainErr != nil {
+			mp.mapper = func(*columnMapper, parquet.Page, *process.Process, *vector.Vector) error { return domainErr }
+			break
+		}
 		if st.Kind() != parquet.ByteArray && st.Kind() != parquet.FixedLenByteArray {
 			if isParquetIntegerSource(st, false) {
-				enumValues := dt.Enumvalues
 				mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
 					return processParquetValuesToFixed(proc.Ctx, mp, page, proc, vec, types.Enum(0), func(v parquet.Value) (types.Enum, error) {
 						val, err := parquetValueToUint64(proc.Ctx, st, v)
 						if err != nil {
 							return 0, err
 						}
-						if val > math.MaxUint16 {
-							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d overflows enum index", val)
+						if val == 0 || val > uint64(len(members)) {
+							return 0, moerr.NewInvalidInputf(proc.Ctx, "parquet value %d is outside enum ordinal range [1, %d]", val, len(members))
 						}
-						return types.ParseEnumValue(enumValues, uint16(val))
+						return types.Enum(val), nil
 					})
 				}
 			}
 			break
 		}
-		enumValues := dt.Enumvalues
+		lookup, lookupErr := types.NewEnumLookup(members, dt.EnumCollation, len(members) >= 16)
 		mp.mapper = func(mp *columnMapper, page parquet.Page, proc *process.Process, vec *vector.Vector) error {
+			if lookupErr != nil {
+				return lookupErr
+			}
 			return processStringToFixed(proc.Ctx, mp, page, proc, vec,
 				func(data []byte) (types.Enum, error) {
-					return types.ParseEnum(enumValues, util.UnsafeBytesToString(data))
+					value := util.UnsafeBytesToString(data)
+					ordinal, truncated, err := lookup.Assign(value)
+					if err != nil {
+						return 0, err
+					}
+					if truncated {
+						return 0, moerr.NewInvalidInputf(proc.Ctx, "invalid enum value %q", value)
+					}
+					return ordinal, nil
 				},
 				types.Enum(0),
 			)

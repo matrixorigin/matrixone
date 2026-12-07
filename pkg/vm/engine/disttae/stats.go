@@ -20,6 +20,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -2278,6 +2279,19 @@ func collectTableStats(
 	}()
 	lenCols := len(req.tableDef.Cols) - 1 /* row-id */
 	readSpec := objectio.NewColumnReadSpecFromTableDef(req.tableDef)
+	var pointCols []int
+	if catalog.IsFakePkName(req.tableDef.GetPkey().GetPkeyColName()) {
+		for _, idx := range req.tableDef.Indexes {
+			if idx == nil || idx.Unique || !catalog.IsRegularIndexAlgo(idx.IndexAlgo) || len(idx.Parts) == 0 {
+				continue
+			}
+			pos, ok := req.tableDef.Name2ColIndex[idx.Parts[0]]
+			if ok && pos >= 0 && int(pos) < lenCols && types.T(req.tableDef.Cols[pos].Typ.Id).IsInteger() &&
+				!slices.Contains(pointCols, int(pos)) {
+				pointCols = append(pointCols, int(pos))
+			}
+		}
+	}
 	fs, fsErr := fileservice.Get[fileservice.FileService](req.fs, defines.SharedFileServiceName)
 	if fsErr != nil {
 		return 0, fsErr
@@ -2480,6 +2494,11 @@ func collectTableStats(
 				}
 			}
 		}
+		for _, idx := range pointCols {
+			if r := info.ShuffleRanges[idx]; r != nil {
+				r.BlockSpanRatio += float64(objectRowCount) * sampledIndexBlockSpan(meta, uint16(req.tableDef.Cols[idx].Seqnum), info.DataTypes[idx])
+			}
+		}
 		return nil
 	}
 
@@ -2514,6 +2533,9 @@ func collectTableStats(
 	for _, r := range info.ShuffleRanges {
 		if r != nil {
 			r.SampleRatio = actualSamplingRatio
+			if sampledRowCount > 0 {
+				r.BlockSpanRatio /= sampledRowCount
+			}
 		}
 	}
 	// ===== Scale column-level stats if sampling =====
@@ -2530,6 +2552,53 @@ func collectTableStats(
 	}
 
 	return actualSamplingRatio, nil
+}
+
+// Sample already-loaded zone maps at evenly spaced block positions. Weight
+// by rows so a short tail block does not represent a full block. This is a
+// cost estimate, not a row bound, and never requires another object read.
+func sampledIndexBlockSpan(meta objectio.ObjectDataMeta, seq uint16, typ types.Type) float64 {
+	count := meta.BlockCount()
+	h := meta.BlockHeader()
+	if count == 0 || seq > h.MaxSeqnum() || seq >= h.MetaColumnCount() {
+		return 0
+	}
+	span := func(zm index.ZM) float64 {
+		if !zm.IsInited() || !zm.HasType(typ) {
+			return 0
+		}
+		lo, _ := types.RawToFloat64(typ, zm.GetMinBuf())
+		hi, _ := types.RawToFloat64(typ, zm.GetMaxBuf())
+		// Beyond this range adjacent integer bounds can round together.
+		if lo <= -(1<<53) || hi >= 1<<53 {
+			return 0
+		}
+		return hi - lo
+	}
+	outer := span(meta.MustGetColumn(seq).ZoneMap())
+	if outer <= 0 {
+		return 0
+	}
+	var sampledRows, spanRows float64
+	n := min(count, 4)
+	for i := uint32(0); i < n; i++ {
+		// BlockCount is a uint16 in the object header.
+		b := meta.GetBlockMeta(uint32(h.StartID()) + i*(count-1)/max(n-1, 1))
+		if seq > b.GetMaxSeqnum() || seq >= b.GetMetaColumnCount() {
+			return 0
+		}
+		width := span(b.MustGetColumn(seq).ZoneMap())
+		if width < 0 || width > outer {
+			return 0
+		}
+		rows := float64(b.GetRows())
+		sampledRows += rows
+		spanRows += rows * (width / outer)
+	}
+	if sampledRows == 0 {
+		return 0
+	}
+	return spanRows / sampledRows
 }
 
 // CollectAndCalculateStats is the main function to calculate and update the stats for scan node.

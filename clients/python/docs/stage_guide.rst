@@ -206,9 +206,8 @@ name ``part/name``, while ``literal%252F`` means ``literal%2F``. Existing
 form and an empty name remains invalid. Catalog, Stage status and file-access
 checks still apply.
 
-Stage convenience load/export methods construct the URI automatically. The
-server must support the path form: published 4.2.8 does not, so a 4.2 release
-containing the Stage URI backport is required. Credential keys/values cannot
+Stage convenience load/export methods construct the URI automatically and retain
+the originating client or Session execution context. Credential keys/values cannot
 contain commas, keys cannot contain equals signs, and duplicate keys after case
 folding reject before mutation.
 

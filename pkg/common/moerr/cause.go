@@ -182,6 +182,11 @@ var (
 	CauseGetProcByUuid            = NewInternalError(context.Background(), "GetProcByUuid")
 	CauseGenInsertMOIndexesSql    = NewInternalError(context.Background(), "genInsertMOIndexesSql")
 	CauseGenInsertMOIndexesSql2   = NewInternalError(context.Background(), "genInsertMOIndexesSql 2")
+	CauseSiriusExecutionCleanup   = NewInternalError(context.Background(), "substrait: timed out cleaning up Sirius execution")
+	//pkg/sql/compile/siriusbridge
+	CauseSiriusQueryDeadline       = NewInternalError(context.Background(), "Sirius query deadline exceeded")
+	CauseSiriusPreparationDeadline = NewInternalError(context.Background(), "Sirius preparation deadline exceeded")
+	CauseSiriusPreparationCleanup  = NewInternalError(context.Background(), "timed out cleaning up Sirius preparation")
 	//pkg/sql/plan/function/ctl
 	CauseHandleCoreDump                 = NewInternalError(context.Background(), "handleCoreDump")
 	CauseHandleSyncCommit               = NewInternalError(context.Background(), "handleSyncCommit")

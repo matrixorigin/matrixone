@@ -66,15 +66,18 @@ func IgnoredReason(err error) string {
 
 // EnumPkLiteral returns the SQL literal of the ENUM key e whose members are members. It holds the
 // stored number, so it writes a number that names no member, as INSERT IGNORE stores, in strict mode.
-func EnumPkLiteral(e types.Enum, members string) string {
+func EnumPkLiteral(e types.Enum, members []string) (string, error) {
+	if len(members) == 0 || len(members) > types.MaxEnumLen || int(e) > len(members) {
+		return "", moerr.NewInvalidInputNoCtxf("ENUM ordinal %d is outside its member domain", e)
+	}
 	p := types.NewPacker()
 	defer p.Close()
 	p.EncodeEnum(e)
-	quoted := strings.Split(members, ",")
-	for i, m := range quoted {
+	quoted := make([]string, len(members))
+	for i, m := range members {
 		quoted[i] = sqlquote.String(m)
 	}
-	return fmt.Sprintf("SERIAL_EXTRACT(X'%s', 0 AS ENUM(%s))", hex.EncodeToString(p.GetBuf()), strings.Join(quoted, ","))
+	return fmt.Sprintf("SERIAL_EXTRACT(X'%s', 0 AS ENUM(%s))", hex.EncodeToString(p.GetBuf()), strings.Join(quoted, ",")), nil
 }
 
 // SerialPkString returns the composite primary key whose serial is b as the hex literal X'...', in
