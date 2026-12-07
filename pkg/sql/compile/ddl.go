@@ -8158,9 +8158,7 @@ func (c *Compile) checkPitrGranularity(
 	if len(minLength) > 0 {
 		minPitrLen = max(minLength[0]+1, minPitrLen)
 	}
-	sqlCluster := fmt.Sprintf(`SELECT pitr_length,pitr_unit FROM %s.%s WHERE level='cluster' AND account_id = %d`,
-		catalog.MO_CATALOG, catalog.MO_PITR, accountId)
-	if res, err := c.runSqlWithResultAndOptions(sqlCluster, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog()); err == nil {
+	if res, err := c.runSqlWithResultAndOptions(cdc.ClusterPITRRetentionSQL, int32(catalog.System_Account), executor.StatementOption{}.WithDisableLog()); err == nil {
 		if len(res.Batches) > 0 && res.Batches[0].Vecs[0].Length() > 0 {
 			val := int64(vector.MustFixedColNoTypeCheck[uint8](res.Batches[0].Vecs[0])[0])
 			unit := strings.ToLower(res.Batches[0].Vecs[1].GetStringAt(0))

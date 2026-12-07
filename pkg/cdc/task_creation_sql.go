@@ -214,6 +214,10 @@ func requiredTaskPitrHours(extraOptsJSON string) (int64, error) {
 	return minPitrLen, nil
 }
 
+// ClusterPITRRetentionSQL reads active cluster policies, which cover all accounts.
+const ClusterPITRRetentionSQL = "SELECT pitr_length, pitr_unit FROM " +
+	catalog.MO_CATALOG + "." + catalog.MO_PITR + " WHERE level = 'cluster' AND " + catalog.MO_PITR_STATUS + " = 1"
+
 func validateTaskSourcePitrRetention(
 	ctx context.Context,
 	tx executor.TxnExecutor,
@@ -248,12 +252,7 @@ func validateTaskSourcePitrRetention(
 		return satisfied, readErr
 	}
 
-	// Cluster-level PITR rows are created under sys and cover all accounts when active.
-	sqlCluster := fmt.Sprintf(
-		"SELECT pitr_length, pitr_unit FROM %s.%s WHERE level = 'cluster' AND %s = 1",
-		catalog.MO_CATALOG, catalog.MO_PITR, catalog.MO_PITR_STATUS,
-	)
-	if ok, err := checkQuery(sqlCluster); err != nil {
+	if ok, err := checkQuery(ClusterPITRRetentionSQL); err != nil {
 		return err
 	} else if ok {
 		return nil

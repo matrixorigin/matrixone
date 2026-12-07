@@ -25,6 +25,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -189,6 +190,9 @@ func getSqlForUpdateMoPitrAccountObjectId(accountName string, objId uint64, ts i
 }
 
 func getSqlForGetLengthAndUnitFmt(accountId uint32, level, accName, dbName, tblName string) string {
+	if level == cdc.CDCPitrGranularity_Cluster {
+		return cdc.ClusterPITRRetentionSQL
+	}
 	sql := fmt.Sprintf(getLengthAndUnitFmt, accountId, level)
 	if level == "account" {
 		sql += fmt.Sprintf(" and account_name = '%s'", sqlquote.EscapeString(accName))
