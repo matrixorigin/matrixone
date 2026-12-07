@@ -3,7 +3,7 @@
 name: Coverage 525 isolated-service candidate
 on:
   push:
-    branches: [codex/ci525-isolated-20261208]
+    branches: [codex/ci525-candidate-repeat-1208]
 permissions:
   contents: read
   actions: read
@@ -13,14 +13,14 @@ concurrency:
 jobs:
   worker:
     name: Coverage group ${{ matrix.group }}, slots ${{ matrix.slots }}
-    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/codex/ci525-isolated-20261208' && github.actor == 'XuPeng-SH' && github.run_attempt == 1
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/codex/ci525-candidate-repeat-1208' && github.actor == 'XuPeng-SH' && github.run_attempt == 1
     runs-on: cs-node-cache-7c14g
     timeout-minutes: 225
     strategy:
       max-parallel: 2
       fail-fast: false
       matrix:
-        group: [0, 1]
+        group: [1]
         slots: [2]
     steps:
     - name: Load trusted Coverage helpers
