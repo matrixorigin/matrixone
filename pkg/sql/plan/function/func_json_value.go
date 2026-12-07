@@ -1084,8 +1084,10 @@ func ConvertJSONValueDefault(ctx context.Context, text, temporal string, target 
 			return types.Decimal64(value.B0_63), nil
 		case types.T_decimal128:
 			return types.Decimal128{B0_63: value.B0_63, B64_127: value.B64_127}, nil
-		default:
+		case types.T_decimal256:
 			return value, nil
+		default:
+			return nil, moerr.NewInvalidArg(ctx, "json_value RETURNING type", target.String())
 		}
 	case types.T_date, types.T_time, types.T_datetime:
 		if wall, offset, ok := jsonValueDatetimeOffset(strings.TrimSpace(text)); ok {
