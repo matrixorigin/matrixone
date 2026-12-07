@@ -1724,13 +1724,13 @@ message CreateTable {
 
   reserved 14;
   string RawSQL = 15;
-  // A newly authored ENUM literal default rejected by DDL validation.
+  // A newly authored ENUM/SET literal default rejected by DDL validation.
   // For IF NOT EXISTS or prepared CREATE, report it only if creation proceeds.
-  string invalid_enum_default_column = 16;
+  string invalid_default_column = 16;
   // One-based start of the SELECT output columns when an explicitly declared
-  // ENUM column overrides an output with the same name. Zero means that the
+  // ENUM/SET column overrides an output with the same name. Zero means that the
   // CREATE statement has no such override.
-  uint32 enum_select_start = 17;
+  uint32 special_select_start = 17;
 }
 
 message AlterTableDrop {
