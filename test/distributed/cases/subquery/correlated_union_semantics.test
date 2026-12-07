@@ -174,5 +174,5 @@ create table int_o(id int);
 insert into int_o values (2),(2147483647),(null);
 create table int_i(k int);
 insert into int_i values (3),(102),(-2147483648),(null);
-select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where i.k=o.id+100) as hit from int_o o order by o.id;
+select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as hit,not exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where o.id+100=i.k) as miss from int_o o order by o.id;
 drop database correlated_union_semantics;
