@@ -35,6 +35,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/config"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/publication"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
@@ -153,6 +154,115 @@ func Test_doCreatePublication(t *testing.T) {
 		err = createPublication(ctx, bh, stmts[0].(*tree.CreatePublication))
 		convey.So(err, convey.ShouldBeNil)
 	})
+}
+
+func TestPublicationExplicitTableList(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		names []string
+		want  string
+		bad   bool
+	}{
+		{name: "single", names: []string{"v"}, want: "v"},
+		{name: "multiple", names: []string{"v", "name with space", "a'b"}, want: "a'b,name with space,v"},
+		{name: "wildcard", names: []string{pubsub.TableAll}, want: pubsub.TableAll},
+		{name: "separator", names: []string{"a,b"}, bad: true},
+		{name: "mixed wildcard", names: []string{"v", pubsub.TableAll}, bad: true},
+		{name: "empty member", names: []string{""}, bad: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := defines.AttachAccountId(context.Background(), 29)
+			bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
+			var names tree.TableNames
+			for _, name := range tc.names {
+				names = append(names, tree.NewTableName(tree.Identifier(name), tree.ObjectNamePrefix{}, nil))
+			}
+			if tc.want == pubsub.TableAll {
+				bh.EXPECT().ClearExecResultSet()
+				bh.EXPECT().Exec(ctx, "SELECT 1 FROM mo_catalog.mo_tables WHERE account_id = 29 AND reldatabase_id = 17 AND relname = '*' LIMIT 1").Return(nil)
+				bh.EXPECT().GetExecResultSet().Return(nil)
+			} else if !tc.bad {
+				bh.EXPECT().ClearExecResultSet()
+				bh.EXPECT().Exec(gomock.Any(), "show tables from `src`").Return(nil)
+				rows := make([][]interface{}, 0, len(tc.names))
+				for _, name := range tc.names {
+					rows = append(rows, []interface{}{name})
+				}
+				bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"name"}, rows)})
+			}
+			list, err := genPubTablesStr(ctx, bh, "src", 17, names)
+			if tc.bad {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+				require.Empty(t, list)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, list)
+			if tc.want != pubsub.TableAll {
+				meta := &plan.SubscriptionMeta{Tables: list}
+				for _, name := range tc.names {
+					require.True(t, pubsub.InSubMetaTables(meta, name))
+				}
+				require.False(t, pubsub.InSubMetaTables(meta, "name"))
+			}
+		})
+	}
+}
+
+func TestPublicationExplicitTableListQualifiers(t *testing.T) {
+	for _, tc := range []struct {
+		tables string
+		want   string
+	}{
+		{tables: "v", want: "v"},
+		{tables: "src.v", want: "v"},
+		{tables: "src.v, `name with space`", want: "name with space,v"},
+		{tables: "other.v"},
+		{tables: "src.v{snapshot = prior}"},
+		{tables: "src.v for iceberg snapshot 42"},
+		{tables: "src.`*`"},
+		{tables: "`*`{snapshot = prior}"},
+		{tables: "`*`"}, // The source has an object with this literal name.
+	} {
+		for _, ddl := range []string{"create", "alter"} {
+			t.Run(ddl+"/"+tc.tables, func(t *testing.T) {
+				ctx := defines.AttachAccountId(context.Background(), catalog.System_Account)
+				sql := ddl + " publication p database src table " + tc.tables
+				if ddl == "create" {
+					sql += " account all"
+				}
+				stmt, err := mysql.ParseOne(ctx, sql, 1)
+				require.NoError(t, err)
+				defer stmt.Free()
+				var names tree.TableNames
+				switch s := stmt.(type) {
+				case *tree.CreatePublication:
+					names = s.Table
+				case *tree.AlterPublication:
+					names = s.Table
+				default:
+					t.Fatalf("unexpected statement %T", stmt)
+				}
+				bh := mock_frontend.NewMockBackgroundExec(gomock.NewController(t))
+				if tc.tables == "`*`" {
+					bh.EXPECT().ClearExecResultSet()
+					bh.EXPECT().Exec(ctx, "SELECT 1 FROM mo_catalog.mo_tables WHERE account_id = 0 AND reldatabase_id = 17 AND relname = '*' LIMIT 1").Return(nil)
+					bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"name"}, [][]interface{}{{"*"}})})
+				} else if tc.want != "" {
+					bh.EXPECT().ClearExecResultSet()
+					bh.EXPECT().Exec(gomock.Any(), "show tables from `src`").Return(nil)
+					bh.EXPECT().GetExecResultSet().Return([]interface{}{newMrsForRestoreStringRows([]string{"name"}, [][]interface{}{{"v"}, {"name with space"}})})
+				}
+				list, err := genPubTablesStr(ctx, bh, "src", 17, names)
+				require.Equal(t, tc.want, list)
+				if tc.want == "" {
+					require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput), "got %v", err)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
 }
 
 func Test_showTablesFromDbQuotesDatabaseName(t *testing.T) {

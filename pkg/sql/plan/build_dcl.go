@@ -100,18 +100,40 @@ func buildPrepare(stmt tree.Prepare, ctx CompilerContext) (*Plan, error) {
 		preparedStmt = stmts[0]
 	}
 
+	return buildPreparedStatementWithProof(ctx, preparedStmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
+		preparePlan, transientQuery, err := getPreparePlan(ctx, stmt)
+		if err != nil {
+			return nil, err
+		}
+		return finishPreparePlan(ctx, stmtName, stmt, preparePlan, transientQuery, nil, slots)
+	})
+}
+
+// BuildPublishedViewPrepare finalizes the binding paired with this PREPARE
+// attempt. Every parameter-proof retry has to bind the views afresh.
+func BuildPublishedViewPrepare(ctx CompilerContext, name string, stmt *tree.Select, bind func(*tree.Select) (*PublishedViewBindingPlan, error)) (*Plan, error) {
+	return buildPreparedStatementWithProof(ctx, stmt, func(stmt tree.Statement, slots *map[int]int) (*Plan, error) {
+		bound, err := bind(stmt.(*tree.Select))
+		if err != nil {
+			return nil, err
+		}
+		return finishPreparePlan(ctx, name, stmt, bound.Plan, nil, bound.Requirements, slots)
+	})
+}
+
+func buildPreparedStatementWithProof(ctx CompilerContext, preparedStmt tree.Statement, build func(tree.Statement, *map[int]int) (*Plan, error)) (*Plan, error) {
 	params, _ := ctx.GetContext().Value(queryPublicationPrepareParamsKey{}).(*queryPublicationPrepareParams)
 	if params != nil && params.proc != nil {
 		if bound := params.proc.GetPrepareParams(); bound != nil && bound.Length() > 0 {
-			return buildQueryPublicationPreparedStatement(ctx, preparedStmt, stmtName, params, bound.Length())
+			return buildQueryPublicationPreparedStatement(ctx, preparedStmt, params, bound.Length(), build)
 		}
 	}
-	return buildPreparedStatement(ctx, preparedStmt, stmtName, nil)
+	return build(preparedStmt, nil)
 }
 
 func buildQueryPublicationPreparedStatement(
-	ctx CompilerContext, stmt tree.Statement, name string, params *queryPublicationPrepareParams,
-	paramCount int,
+	ctx CompilerContext, stmt tree.Statement, params *queryPublicationPrepareParams,
+	paramCount int, build func(tree.Statement, *map[int]int) (*Plan, error),
 ) (*Plan, error) {
 	baseContext := ctx.GetContext()
 	snapshot := ctx.GetSnapshot()
@@ -126,7 +148,7 @@ func buildQueryPublicationPreparedStatement(
 		planned, err := func() (*Plan, error) {
 			params.proof = proof
 			defer func() { params.proof = nil }()
-			return buildPreparedStatement(ctx, cloneTreeNode(stmt), name, &slots)
+			return build(cloneTreeNode(stmt), &slots)
 		}()
 		if len(proof.used) == 0 {
 			return planned, err
@@ -147,24 +169,30 @@ func buildQueryPublicationPreparedStatement(
 		}
 		allowed = proof.used
 	}
-	return buildPreparedStatement(ctx, cloneTreeNode(stmt), name, nil)
+	return build(cloneTreeNode(stmt), nil)
 }
 
-func buildPreparedStatement(ctx CompilerContext, preparedStmt tree.Statement, stmtName string, paramSlots *map[int]int) (*Plan, error) {
-	preparePlan, transientQuery, err := getPreparePlan(ctx, preparedStmt)
-	if err != nil {
-		return nil, err
-	}
+func finishPreparePlan(ctx CompilerContext, stmtName string, preparedStmt tree.Statement, preparePlan *Plan, transientQuery *Query, requirements []PublishedViewBindingRequirement, paramSlots *map[int]int) (*Plan, error) {
 	preparePlan.IsPrepare = true
 	schemas, paramTypes, err := resetPreparePlan(ctx, preparePlan, transientQuery, paramSlots)
 	if err != nil {
 		return nil, err
 	}
-	viewSchemas, err := collectPrepareViewSchemas(ctx)
-	if err != nil {
-		return nil, err
+	if len(requirements) == 0 {
+		viewSchemas, err := collectPrepareViewSchemas(ctx)
+		if err != nil {
+			return nil, err
+		}
+		schemas = appendPrepareSchemas(schemas, viewSchemas...)
+	} else {
+		for _, r := range requirements {
+			schemas = appendPrepareSchemas(schemas, &plan.ObjectRef{
+				Db: int64(r.DatabaseID), Schema: int64(r.DatabaseID), Obj: int64(r.TableID), Server: int64(r.Version),
+				SchemaName: r.Database, ObjName: r.Name, SubscriptionName: r.Alias,
+				PubInfo: &plan.PubInfo{TenantId: int32(r.Publisher)},
+			})
+		}
 	}
-	schemas = appendPrepareSchemas(schemas, viewSchemas...)
 	ddlSchemas, err := collectPrepareDdlSchemas(ctx, preparedStmt, preparePlan)
 	if err != nil {
 		return nil, err

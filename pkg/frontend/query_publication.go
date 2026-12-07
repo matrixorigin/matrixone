@@ -279,18 +279,33 @@ func queryPublicationSourceMatchesTable(source pubsub.QueryPublicationSource, da
 }
 
 func queryPublicationSubscriptionAtStatement(
-	ctx context.Context, ses FeSession, sub *pubsub.SubInfo, data, authority BackgroundExec,
+	ctx context.Context, ses FeSession, sub *pubsub.SubInfo, data, authority BackgroundExec, source *uint64, viewBinding bool,
 ) (*plan2.SubscriptionMeta, error) {
-	meta, err := checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority)
+	meta, err := readSubscriptionWithSource(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, authority, source, false)
 	if err != nil || meta == nil {
 		return meta, err
 	}
 
-	if meta.QueryDefinition == "" && (data == authority || sub.PubTables != "") {
-		return meta, nil
-	}
 	unavailable := func() error {
 		return moerr.NewInvalidInputf(ctx, "query publication result %s is unavailable", sub.PubName)
+	}
+	tableMapping := func() (*plan2.SubscriptionMeta, error) {
+		if !viewBinding || data == authority || meta.Tables == sub.PubTables {
+			return meta, nil
+		}
+		// Published views capture their TABLE mapping on D and separately
+		// authorize the root and dependencies on A.
+		bound, err := checkSubscriptionValidCommon(ctx, ses, sub.SubName, sub.PubAccountName, sub.PubName, data)
+		if err != nil {
+			return nil, err
+		}
+		if bound.GetQueryDefinition() != "" {
+			return nil, unavailable()
+		}
+		return bound, nil
+	}
+	if meta.QueryDefinition == "" && (data == authority || sub.PubTables != "") {
+		return tableMapping()
 	}
 	if meta.QueryDefinition != "" && (sub.Status != pubsub.SubStatusNormal || sub.PubTables != "" || sub.PubAccountId != meta.AccountId || sub.PubDbName != meta.DbName) {
 		return nil, unavailable()
@@ -307,7 +322,7 @@ func queryPublicationSubscriptionAtStatement(
 			return nil, lookupErr
 		}
 		if meta.QueryDefinition == "" && (historical == nil || !historical.IsQuery() && !historical.InvalidScope) {
-			return meta, nil
+			return tableMapping()
 		}
 		if meta.QueryDefinition == "" || historical == nil || historical.InvalidScope ||
 			!historical.IsQuery() || historical.PubAccountId != publisherID ||
@@ -319,7 +334,8 @@ func queryPublicationSubscriptionAtStatement(
 		if authorityDefinition == nil {
 			return nil, unavailable()
 		}
-		current, lookupErr := getSubInfosFromSub(ctx, authority, sub.SubName)
+		subscriber := uint32(sub.SubAccountId)
+		current, lookupErr := getSubInfosFromSub(defines.AttachAccountId(ctx, subscriber), authority, sub.SubName)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
@@ -327,10 +343,6 @@ func queryPublicationSubscriptionAtStatement(
 			current[0].PubName != sub.PubName || current[0].PubAccountName != sub.PubAccountName ||
 			current[0].PubAccountId != meta.AccountId || current[0].PubTables != "" || current[0].PubDbName != meta.DbName {
 			return nil, unavailable()
-		}
-		subscriber, lookupErr := defines.GetAccountId(ctx)
-		if lookupErr != nil {
-			return nil, lookupErr
 		}
 		dataID, dataType, dataErr := getDbIdAndTypeForAccount(ctx, data, sub.SubName, subscriber)
 		authorityID, authorityType, authorityErr := getDbIdAndTypeForAccount(ctx, authority, sub.SubName, subscriber)

@@ -1,0 +1,652 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package compile
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/golang/mock/gomock"
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	mock "github.com/matrixorigin/matrixone/pkg/frontend/test"
+	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/statsinfo"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/pb/txn"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/connector"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/value_scan"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/txn/client"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/readutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/message"
+	"github.com/stretchr/testify/require"
+)
+
+type checkedSourceCanonical struct {
+	engine.Relation
+	handle engine.Relation
+}
+
+func (c checkedSourceCanonical) NewRelationHandle() engine.Relation { return c.handle }
+
+type rejectingPublishedRanges struct {
+	engine.RelData
+	err error
+}
+
+func (r rejectingPublishedRanges) AttachTombstones(engine.Tombstoner) error { return r.err }
+
+func TestPublishedViewSourceReaderIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		remote     bool
+		cn         int32
+		historical bool
+		failure    string
+	}{
+		{name: "coordinator", cn: 1},
+		{name: "coordinator historical", cn: 1, historical: true},
+		{name: "worker singleton", remote: true, cn: 1},
+		{name: "worker historical", remote: true, cn: 2, historical: true},
+		{name: "worker blocks", remote: true, cn: 2},
+		{name: "worker block tombstone attachment fails", remote: true, cn: 2, failure: "tombstones"},
+		{name: "worker logical ID change", remote: true, cn: 2, failure: "logical"},
+		{name: "worker timestamp drift", remote: true, cn: 2, failure: "ts"},
+		{name: "lock to init version change", cn: 1, failure: "version"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			proc := testutil.NewProcess(t)
+			defer proc.Free()
+			tx := mock.NewMockTxnOperator(ctrl)
+			proc.Base.TxnOperator = tx
+			ts := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 9}
+			tx.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte("D"), SnapshotTS: ts}).AnyTimes()
+			tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+			tx.EXPECT().GetWorkspace().Return(mock.NewMockWorkspace(ctrl)).AnyTimes()
+			proc.ReplaceTopCtx(defines.AttachAccountId(proc.GetTopContext(), 4))
+			eng := mock.NewMockEngine(ctrl)
+			c := &Compile{proc: proc, e: eng, execType: plan2.ExecTypeTP}
+			def := &plan.TableDef{DbId: 8, DbName: "source", TblId: 11, LogicalId: 12, Name: "target", TableType: catalog.SystemOrdinaryRel}
+			n := &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: def, ObjRef: &plan.ObjectRef{Obj: 11, ObjName: "target", SchemaName: "source", SubscriptionName: "sub", PubInfo: &plan.PubInfo{TenantId: 23}}}
+			scanTxn, scanTS := tx, ts
+			if tc.historical {
+				scanTS.LogicalTime--
+				n.ScanSnapshot = &plan.Snapshot{TS: &scanTS}
+				// A different scan already selected a clone. Neither scheduling
+				// nor readers should use it or overwrite it.
+				if tc.remote {
+					// A distributed scan must not create a shared clone while
+					// collecting tombstones for its worker.
+					defer func() { require.Nil(t, proc.GetCloneTxnOperator()) }()
+				} else {
+					unrelated := mock.NewMockTxnOperator(ctrl)
+					proc.SetCloneTxnOperator(unrelated)
+					defer func() { require.Same(t, unrelated, proc.GetCloneTxnOperator()) }()
+				}
+				scanTxn = mock.NewMockTxnOperator(ctrl)
+				scanTxn.EXPECT().Txn().Return(txn.TxnMeta{ID: []byte("D"), SnapshotTS: scanTS}).AnyTimes()
+				scanTxn.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+				scanTxn.EXPECT().GetWorkspace().Return(mock.NewMockWorkspace(ctrl)).AnyTimes()
+				opens := 2 // scheduling and initialization; local ranges reuse the handle
+				if tc.remote {
+					opens++
+				}
+				tx.EXPECT().CloneSnapshotOp(scanTS).Return(scanTxn).Times(opens)
+			}
+			s := newScope(Remote)
+			defer s.release()
+			s.Proc = proc.NewNoContextChildProc(0)
+			s.Proc.BuildPipelineContext(proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext()))
+			s.DataSource = &Source{node: n}
+			s.NodeInfo = engine.Node{CNCNT: tc.cn, Mcpu: 1, Data: readutil.BuildEmptyRelData()}
+			var deletedBlock types.Blockid
+			if tc.remote && !tc.historical {
+				tombstones := readutil.NewEmptyTombstoneData()
+				require.NoError(t, tombstones.AppendInMemory(types.NewRowid(&deletedBlock, 1)))
+				require.NoError(t, s.NodeInfo.Data.AttachTombstones(tombstones))
+			}
+			if tc.remote && tc.cn == 1 {
+				// A worker-local count would ignore the supplied workspace delete.
+				n.AggList = []*plan.Expr{zmAggFuncExpr("starcount", zmAggConstExpr(), 0)}
+				s.setRootOperator(constructTableScan(n))
+				s.setRootOperator(group.NewArgument())
+				s.setRootOperator(group.NewArgumentMergeGroup())
+			}
+			checkTenant := func(ctx context.Context) {
+				account, err := defines.GetAccountId(ctx)
+				require.NoError(t, err)
+				require.Equal(t, uint32(23), account)
+			}
+			opened := func(actual *plan.TableDef) *mock.MockRelation {
+				db, handle := mock.NewMockDatabase(ctrl), mock.NewMockRelation(ctrl)
+				eng.EXPECT().Database(gomock.Any(), "source", scanTxn).DoAndReturn(func(ctx context.Context, _ string, _ client.TxnOperator) (engine.Database, error) {
+					checkTenant(ctx)
+					return db, nil
+				})
+				db.EXPECT().GetDatabaseId(gomock.Any()).Return("8")
+				// The canonical relation has no methods usable for identity or IO.
+				db.EXPECT().Relation(gomock.Any(), "target", proc).Return(checkedSourceCanonical{handle: handle}, nil)
+				handle.EXPECT().GetDBID(gomock.Any()).Return(uint64(8)).AnyTimes()
+				handle.EXPECT().GetTableID(gomock.Any()).Return(uint64(11)).AnyTimes()
+				handle.EXPECT().GetTableDef(gomock.Any()).Return(actual).AnyTimes()
+				return handle
+			}
+			// Scheduling checks a different handle and precedes source initialization.
+			scheduled := opened(def)
+			if tc.remote && tc.historical {
+				c.addr = "local:6001"
+				c.cnList = engine.Nodes{{Addr: c.addr, Mcpu: 1}, {Addr: "worker:6001", Mcpu: 1}}
+				n.Stats = &plan.Stats{BlockNum: int32(plan2.BlockThresholdForOneCN + 1)}
+				tombstones := readutil.NewEmptyTombstoneData()
+				scheduled.EXPECT().CollectTombstones(gomock.Any(), c.TxnOffset, engine.TombstoneCollectPolicy(engine.Policy_CollectAllTombstones)).Do(
+					func(ctx context.Context, _ int, _ engine.TombstoneCollectPolicy) { checkTenant(ctx) },
+				).Return(tombstones, nil)
+				nodes, err := c.generateNodes(n)
+				require.NoError(t, err)
+				require.Len(t, nodes, 2)
+				require.Equal(t, "worker:6001", nodes[1].Addr)
+				require.Same(t, tombstones, nodes[1].Data.GetTombstones())
+				s.NodeInfo = nodes[1]
+			} else {
+				_, _, _, err := c.handleDbRelContext(n, false)
+				require.NoError(t, err)
+			}
+			active := *def
+			if tc.failure == "version" {
+				active.Version++
+			}
+			handle := opened(&active)
+			err := c.compileTableScanDataSource(s)
+			if tc.failure == "version" {
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				return
+			}
+			require.NoError(t, err)
+			run := s
+			if tc.remote {
+				if tc.failure == "ts" {
+					s.DataSource.Timestamp.LogicalTime++
+				}
+				wire, err := encodeScope(s)
+				require.NoError(t, err)
+				run, err = decodeScope(wire, proc, true, eng)
+				require.NoError(t, err)
+				defer run.release()
+				run.Proc.BuildPipelineContext(proc.Base.GetContextBase().BuildQueryCtx(proc.GetTopContext()))
+				require.Equal(t, uint32(23), uint32(run.DataSource.AccountId.TenantId))
+				workerDef := *def
+				if tc.failure == "logical" {
+					workerDef.LogicalId++
+				}
+				if tc.failure != "ts" {
+					handle = opened(&workerDef)
+				}
+			}
+			// The runtime hint is not the checked identity. Both local and
+			// worker readers must use the publisher already used for Ranges.
+			run.DataSource.AccountId = &plan.PubInfo{TenantId: 4}
+			if tc.failure == "logical" || tc.failure == "ts" {
+				_, err = run.buildReaders(c)
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+				return
+			}
+			var ranges engine.RelData = readutil.BuildEmptyRelData()
+			if tc.failure == "tombstones" {
+				ranges = rejectingPublishedRanges{RelData: ranges, err: moerr.NewInternalErrorNoCtx("cannot apply coordinator tombstones")}
+			}
+			handle.EXPECT().Ranges(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, _ engine.RangesParam) (engine.RelData, error) {
+				checkTenant(ctx)
+				return ranges, nil
+			})
+			if rejected, ok := ranges.(rejectingPublishedRanges); ok {
+				shipped := run.NodeInfo.Data
+				_, err = run.buildReaders(c)
+				require.ErrorIs(t, err, rejected.err)
+				require.Same(t, shipped, run.NodeInfo.Data)
+				return
+			}
+			stop := moerr.NewInternalErrorNoCtx("reader fixture reached")
+			if tc.remote && tc.cn > 1 {
+				eng.EXPECT().BuildBlockReaders(gomock.Any(), proc, scanTS, nil, def, ranges, 1, gomock.Any()).Do(func(ctx context.Context, _ any, _ timestamp.Timestamp, _ *plan.Expr, _ *plan.TableDef, data engine.RelData, _ int, _ ...engine.FilterHint) {
+					checkTenant(ctx)
+					if !tc.historical {
+						tombstones := data.GetTombstones()
+						require.NotNil(t, tombstones)
+						require.Equal(t, []int64{0, 2}, tombstones.ApplyInMemTombstones(&deletedBlock, []int64{0, 1, 2}, nil))
+					}
+				}).Return(nil, stop)
+			} else {
+				handle.EXPECT().BuildReaders(gomock.Any(), proc, nil, ranges, 1, 0, false, engine.TombstoneApplyPolicy(engine.Policy_CheckAll), gomock.Any()).Do(func(ctx context.Context, _ any, _ *plan.Expr, data engine.RelData, _, _ int, _ bool, _ engine.TombstoneApplyPolicy, _ engine.FilterHint) {
+					checkTenant(ctx)
+					if tc.remote {
+						tombstones := data.GetTombstones()
+						require.NotNil(t, tombstones)
+						require.Equal(t, []int64{0, 2}, tombstones.ApplyInMemTombstones(&deletedBlock, []int64{0, 1, 2}, nil))
+					}
+				}).Return(nil, stop)
+			}
+			_, err = run.buildReaders(c)
+			require.ErrorIs(t, err, stop)
+			require.False(t, run.StarCountOnly)
+		})
+	}
+}
+
+func TestPublishedViewRemoteFragmentAdmission(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	proc.Ctx = defines.AttachAccountId(proc.Ctx, 4)
+	proc.Base.SessionInfo.TimeZone = time.UTC
+	ctrl := gomock.NewController(t)
+	tx := mock.NewMockTxnOperator(ctrl)
+	proc.Base.TxnOperator = tx
+	current := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 9}
+	meta := txn.TxnMeta{ID: []byte("D"), SnapshotTS: current}
+	tx.EXPECT().Txn().Return(meta).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(mock.NewMockWorkspace(ctrl)).AnyTimes()
+	c := &Compile{proc: proc, publishedView: &publishedViewExecution{txnID: "D", snapshot: current}}
+	def := &plan.TableDef{DbId: 8, DbName: "source", TblId: 11, LogicalId: 12, Name: "target", TableType: catalog.SystemOrdinaryRel}
+	n := &plan.Node{NodeType: plan.Node_TABLE_SCAN, TableDef: def, ObjRef: &plan.ObjectRef{Obj: 11, ObjName: "target", SchemaName: "source", PubInfo: &plan.PubInfo{TenantId: 23}}}
+	older := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 8}
+	historical := *n
+	historical.ScanSnapshot = &plan.Snapshot{TS: &older}
+	live := &Source{node: n, TableDef: def, Timestamp: current}
+	fragment := &Scope{Proc: proc, ScopeAnalyzer: NewScopeAnalyzer(), PreScopes: []*Scope{
+		{Proc: proc, DataSource: &Source{node: &historical, TableDef: def, Timestamp: older}},
+		{Proc: proc, PreScopes: []*Scope{{Proc: proc, DataSource: live}}},
+	}}
+	require.NoError(t, fragment.checkPublishedFragment(proc.Ctx, current))
+	for _, failure := range []string{"timestamp", "definition"} {
+		t.Run(failure, func(t *testing.T) {
+			saved := *live
+			t.Cleanup(func() { *live = saved })
+			if failure == "timestamp" {
+				live.Timestamp = older
+			} else {
+				other := *def
+				other.Version++
+				live.TableDef = &other
+			}
+			// No stream can be opened for invalid initialized child metadata.
+			sender, err := fragment.remoteRun(c)
+			require.Nil(t, sender)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+		})
+	}
+	t.Run("wire snapshot", func(t *testing.T) {
+		tx.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{Txn: meta}, nil)
+		_, _, data, _, err := prepareRemoteRunSendingData("", fragment, proc, nil, uuid.Nil, c.publishedView)
+		require.NoError(t, err)
+		var info pipeline.ProcessInfo
+		require.NoError(t, info.Unmarshal(data))
+		require.Equal(t, meta, info.Snapshot.Txn)
+	})
+	for _, failure := range []string{"wire timestamp", "wire transaction"} {
+		t.Run(failure, func(t *testing.T) {
+			// The live transaction and all scan metadata still match D, but the
+			// actual snapshot supplied by the transaction codec no longer does.
+			wireMeta := meta
+			if failure == "wire timestamp" {
+				wireMeta.SnapshotTS.LogicalTime++
+			} else {
+				wireMeta.ID = []byte("other")
+			}
+			tx.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{Txn: wireMeta}, nil)
+			sender, err := fragment.remoteRun(c)
+			require.Nil(t, sender)
+			require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+
+			// Ordinary statements still ship their own transaction snapshot.
+			tx.EXPECT().Snapshot().Return(txn.CNTxnSnapshot{Txn: wireMeta}, nil)
+			_, _, data, _, err := prepareRemoteRunSendingData("", fragment, proc, nil, uuid.Nil, nil)
+			require.NoError(t, err)
+			var info pipeline.ProcessInfo
+			require.NoError(t, info.Unmarshal(data))
+			require.Equal(t, wireMeta, info.Snapshot.Txn)
+		})
+	}
+}
+
+func TestPublishedViewEffectiveScanSnapshot(t *testing.T) {
+	current := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 9}
+	older := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 8}
+	wrongClone := timestamp.Timestamp{PhysicalTime: 123, LogicalTime: 7}
+	node := &plan.Node{}
+	require.True(t, matchesPublishedScanSnapshot(node, current, current))
+	require.False(t, matchesPublishedScanSnapshot(node, current, older))
+	node.ScanSnapshot = &plan.Snapshot{TS: &older}
+	require.True(t, matchesPublishedScanSnapshot(node, current, older))
+	require.False(t, matchesPublishedScanSnapshot(node, current, wrongClone))
+}
+
+func TestPublishedViewCompileStream(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	typ := plan.Type{Id: int32(types.T_int64)}
+	slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{2, 3}, Nodes: []*plan.Node{
+		{NodeType: plan.Node_VALUE_SCAN},
+		{NodeType: plan.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan.Expr{slot}},
+		{NodeType: plan.Node_SINK, Children: []int32{1}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption},
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ExtraOptions: plan2.PublishedViewStreamOption},
+	}}
+	reqs := []plan2.PublishedViewBindingRequirement{{Parent: -1, Node: -1, Step: 0, Consumer: 3, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}}}
+	_, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, nil)
+	require.ErrorContains(t, err, "missing its statement requirements")
+	streams, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err)
+	c := &Compile{proc: proc, publishedView: &publishedViewExecution{streams: streams}}
+	c.initAnalyzeModule(q)
+	defer c.anal.release()
+	compiled, err := c.compilePlanScope(1, 3, q.Nodes)
+	require.NoError(t, err)
+	defer ReleaseScopes(compiled)
+	require.Len(t, compiled, 1)
+	parent := compiled[0]
+	require.IsType(t, &merge.Merge{}, parent.RootOp)
+	require.Len(t, parent.PreScopes, 1)
+	child := parent.PreScopes[0]
+	send := child.RootOp.(*connector.Connector)
+	scan := send.GetChildren(0).(*value_scan.ValueScan)
+	require.Len(t, scan.ProjectList, 1)
+
+	q.Nodes = append(q.Nodes, &plan.Node{NodeType: plan.Node_JOIN, Children: []int32{3, 3}})
+	q.Steps[1] = 4
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.Error(t, err, "shared producer must fail validation")
+	q.Nodes[4] = &plan.Node{NodeType: plan.Node_VALUE_SCAN}
+	streams, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err)
+	require.Empty(t, streams.LiveConsumers, "dead producer must not start")
+
+	q.Nodes[4].Children = []int32{3}
+	q.Nodes[4].NodeType = plan.Node_PROJECT
+	const tag = 18
+	q.Nodes[0].RuntimeFilterProbeList = []*plan.RuntimeFilterSpec{{Tag: tag}}
+	q.Nodes[1].RuntimeFilterBuildList = []*plan.RuntimeFilterSpec{{Tag: tag}}
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err, "step-local pair must remain legal")
+	q.Nodes[4].SendMsgList = []plan.MsgHeader{{MsgTag: tag, MsgType: int32(message.MsgTopValue)}}
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.Error(t, err, "the message board routes the outer sender by numeric tag, regardless of kind")
+	q.Nodes[4].SendMsgList[0].MsgTag++
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err, "a distinct tag in the outer step must remain legal")
+	q.Nodes[1].RuntimeFilterBuildList = nil
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.Error(t, err, "a live definition probe must not wait on a pruned sender")
+
+	// A sibling with a literal zero limit still appears in the logical DAG,
+	// but compilePlanScope does not build its operators or its children.
+	q.Nodes[1].Children = []int32{5}
+	q.Nodes = append(q.Nodes,
+		&plan.Node{NodeType: plan.Node_JOIN, Children: []int32{0, 6}},
+		&plan.Node{NodeType: plan.Node_VALUE_SCAN, RuntimeFilterBuildList: []*plan.RuntimeFilterSpec{{Tag: tag}}},
+	)
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err)
+	q.Nodes[6].Limit = &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 0}}}}
+	_, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.Error(t, err, "a literal LIMIT 0 cannot provide a live sender")
+	q.Nodes[3].Limit = q.Nodes[6].Limit
+	streams, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, reqs)
+	require.NoError(t, err)
+	require.Empty(t, streams.LiveConsumers, "a literal LIMIT 0 consumer must not start the producer")
+	c.publishedView.streams = streams
+	pruned, err := c.compilePlanScope(1, 3, q.Nodes)
+	require.NoError(t, err)
+	defer ReleaseScopes(pruned)
+	require.Len(t, pruned, 1)
+	require.Empty(t, pruned[0].PreScopes)
+}
+
+func TestPublishedViewScanPlacementEstimates(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ctl := gomock.NewController(t)
+	tx := mock.NewMockTxnOperator(ctl)
+	proc.Base.TxnOperator = tx
+	meta := txn.TxnMeta{ID: []byte("D"), SnapshotTS: timestamp.Timestamp{PhysicalTime: 44}}
+	tx.EXPECT().Txn().DoAndReturn(func() txn.TxnMeta { return meta }).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(mock.NewMockWorkspace(ctl)).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	proc.ReplaceTopCtx(defines.AttachAccountId(proc.GetTopContext(), 4))
+	eng := mock.NewMockEngine(ctl)
+	typ := plan.Type{Id: int32(types.T_int64)}
+	slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+	n := &plan.Node{NodeType: plan.Node_TABLE_SCAN, Stats: plan2.DefaultStats(),
+		ObjRef:   &plan.ObjectRef{Obj: 11, ObjName: "t", SchemaName: "src", SubscriptionName: "sub", PubInfo: &plan.PubInfo{TenantId: 23}},
+		TableDef: &plan.TableDef{DbId: 8, DbName: "src", TblId: 11, LogicalId: 12, Name: "t", TableType: catalog.SystemOrdinaryRel}}
+	q := &plan.Query{StmtType: plan.Query_SELECT, Steps: []int32{2, 3}, Nodes: []*plan.Node{
+		n,
+		{NodeType: plan.Node_PROJECT, Children: []int32{0}, ProjectList: []*plan.Expr{slot}, Stats: plan2.DefaultStats()},
+		{NodeType: plan.Node_SINK, Children: []int32{1}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: plan2.DefaultStats()},
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: plan2.DefaultStats()},
+	}}
+	bound := &plan2.PublishedViewBindingPlan{Plan: &plan.Plan{Plan: &plan.Plan_Query{Query: q}}, Requirements: []plan2.PublishedViewBindingRequirement{
+		{Parent: -1, Node: -1, Step: 0, Consumer: 3, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}},
+		{Parent: 0, Node: 0, Step: -1, Consumer: -1, Kind: catalog.SystemOrdinaryRel, Alias: "sub", Database: "src", Name: "t", Publisher: 23, DatabaseID: 8, TableID: 11, LogicalID: 12},
+	}}
+	c := &Compile{proc: proc, e: eng}
+	require.NoError(t, c.sizePublishedViewScans(q)) // no authorized handoff, no stats lookup
+	require.NoError(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
+	streams, err := plan2.ValidatePublishedViewStreams(proc.Ctx, q, bound.Requirements)
+	require.NoError(t, err)
+	require.Equal(t, []int32{0}, streams.LiveScans)
+	c.publishedView.streams = streams
+	meta.SnapshotTS.LogicalTime++
+	require.True(t, moerr.IsMoErrCode(c.sizePublishedViewScans(q), moerr.ErrTxnNeedRetryWithDefChanged))
+	meta.SnapshotTS.LogicalTime--
+	key := statsinfo.StatsInfoKey{AccId: 23, DatabaseID: 8, TableID: 11, DbName: "src", TableName: "t"}
+	eng.EXPECT().Stats(gomock.Any(), key, false).Return(nil)
+	require.NoError(t, c.sizePublishedViewScans(q))
+	require.Equal(t, plan2.ExecTypeTP, plan2.GetExecType(q, false, false))
+	eng.EXPECT().Stats(gomock.Any(), key, false).DoAndReturn(func(ctx context.Context, _ statsinfo.StatsInfoKey, _ bool) *statsinfo.StatsInfo {
+		account, err := defines.GetAccountId(ctx)
+		require.NoError(t, err)
+		require.EqualValues(t, 23, account)
+		return &statsinfo.StatsInfo{BlockNumber: 600, TableCnt: 2_000_000}
+	})
+	require.NoError(t, c.sizePublishedViewScans(q))
+	require.Equal(t, plan2.ExecTypeAP_MULTICN, plan2.GetExecType(q, false, false))
+	require.Equal(t, plan2.DefaultStats(), q.Nodes[3].Stats, "placement must not resize the visible consumer")
+
+	q.Nodes[3].Limit = &plan.Expr{Expr: &plan.Expr_Lit{Lit: &plan.Literal{Value: &plan.Literal_U64Val{U64Val: 0}}}}
+	c.publishedView.streams, err = plan2.ValidatePublishedViewStreams(proc.Ctx, q, bound.Requirements)
+	require.NoError(t, err)
+	require.Empty(t, c.publishedView.streams.LiveScans)
+	require.NoError(t, c.sizePublishedViewScans(q))
+}
+
+func TestPublishedViewExecutionGeneration(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	defer proc.Free()
+	ctl := gomock.NewController(t)
+	tx := mock.NewMockTxnOperator(ctl)
+	proc.Base.TxnOperator = tx
+	meta := txn.TxnMeta{ID: []byte("binding D"), SnapshotTS: timestamp.Timestamp{PhysicalTime: 44, LogicalTime: 1}}
+	tx.EXPECT().Txn().DoAndReturn(func() txn.TxnMeta { return meta }).AnyTimes()
+	tx.EXPECT().GetWorkspace().Return(mock.NewMockWorkspace(ctl)).AnyTimes()
+	tx.EXPECT().Status().Return(txn.TxnStatus_Active).AnyTimes()
+	p := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{}}}
+	bound := &plan2.PublishedViewBindingPlan{Plan: p, Requirements: []plan2.PublishedViewBindingRequirement{{}}}
+	c := &Compile{proc: proc}
+	require.Error(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, timestamp.Timestamp{PhysicalTime: 44}))
+	require.NoError(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
+	require.False(t, c.canRetry(moerr.NewTxnNeedRetry(proc.Ctx)))
+	require.False(t, c.canRetry(moerr.NewTxnNeedRetryWithDefChanged(proc.Ctx)))
+	require.Error(t, c.Reset(proc, time.Time{}, nil, ""))
+	c.publishedView.ready = true
+	meta.SnapshotTS.LogicalTime++
+	_, err := c.Run(0)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	meta.SnapshotTS.LogicalTime--
+	_, err = c.Run(0)
+	require.ErrorContains(t, err, "single use")
+
+	// A snapshot mismatch before building scopes also retires the handoff.
+	other := &Compile{proc: proc}
+	require.NoError(t, other.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
+	meta.SnapshotTS.LogicalTime++
+	err = other.Compile(proc.Ctx, p, nil)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrTxnNeedRetryWithDefChanged), "%v", err)
+	meta.SnapshotTS.LogicalTime--
+	require.ErrorContains(t, other.Compile(proc.Ctx, p, nil), "cannot compile another plan")
+	_, err = other.Run(0)
+	require.ErrorContains(t, err, "single use")
+}
+
+type publishedRetryWorkspace struct {
+	Ws
+	rollbacks, increments int
+}
+
+func (w *publishedRetryWorkspace) RollbackLastStatement(context.Context) error {
+	w.rollbacks++
+	return nil
+}
+
+func (w *publishedRetryWorkspace) IncrStatementID(context.Context, bool) error {
+	w.increments++
+	return nil
+}
+
+func TestPublishedViewRunDoesNotReplay(t *testing.T) {
+	for _, defChanged := range []bool{false, true} {
+		name := "need retry"
+		if defChanged {
+			name = "definition changed"
+		}
+		t.Run(name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				protected bool
+			}{{"protected", true}, {"ordinary", false}} {
+				t.Run(tc.name, func(t *testing.T) {
+					proc := testutil.NewProcess(t)
+					defer proc.Free()
+					ws := new(publishedRetryWorkspace)
+					ctrl := gomock.NewController(t)
+					meta := txn.TxnMeta{ID: []byte("binding D"), SnapshotTS: timestamp.Timestamp{PhysicalTime: 44, LogicalTime: 1}, Isolation: txn.TxnIsolation_RC}
+					// Use the standard compiler fixture for transaction admission and
+					// add a specific expectation for the captured binding metadata.
+					txnCli, op := newTestTxnClientAndOpWithIsolation(ctrl, txn.TxnIsolation_RC, ws)
+					proc.Base.TxnClient, proc.Base.TxnOperator = txnCli, publishedRetryTxn{op, meta}
+					ctx := proc.GetTopContext()
+					stmts, err := mysql.Parse(ctx, "select 11", 1)
+					require.NoError(t, err)
+					defer stmts[0].Free()
+					cc := plan2.NewEmptyCompilerContext()
+					cc.SetContext(ctx)
+					q, err := plan2.NewPrepareOptimizer(cc).Optimize(stmts[0], false)
+					require.NoError(t, err)
+					p := &plan.Plan{Plan: &plan.Plan_Query{Query: q}}
+					eng := mock.NewMockEngine(ctrl)
+					eng.EXPECT().Nodes(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(engine.Nodes{{Addr: "local", Mcpu: 1}}, nil).AnyTimes()
+					eng.EXPECT().GetMessageCenter().Return(nil).AnyTimes()
+					c := NewCompile("local", "test", "select 11", "", "", eng, proc, stmts[0], false, nil, time.Now())
+					defer c.Release()
+					if tc.protected {
+						root := q.Steps[0]
+						typ := q.Nodes[root].ProjectList[0].Typ
+						slot := &plan.Expr{Typ: typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{}}}
+						proj := int32(len(q.Nodes))
+						q.Nodes = append(q.Nodes,
+							&plan.Node{NodeType: plan.Node_PROJECT, Children: []int32{root}, ProjectList: []*plan.Expr{slot}, Stats: &plan.Stats{Outcnt: 1}},
+							&plan.Node{NodeType: plan.Node_SINK, Children: []int32{proj}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: &plan.Stats{Outcnt: 1}},
+							&plan.Node{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: []*plan.Expr{slot}, ExtraOptions: plan2.PublishedViewStreamOption, Stats: &plan.Stats{Outcnt: 1}},
+						)
+						q.Steps = []int32{proj + 1, proj + 2}
+						bound := &plan2.PublishedViewBindingPlan{Plan: p, Requirements: []plan2.PublishedViewBindingRequirement{{Parent: -1, Node: -1, Step: 0, Consumer: proj + 2, Kind: catalog.SystemViewRel, Output: []plan.Type{typ}}}}
+						require.NoError(t, c.SetAuthorizedPublishedViewExecution(bound, meta.ID, meta.SnapshotTS))
+					}
+					calls, rebuilds := 0, 0
+					c.SetBuildPlanFunc(func(context.Context) (*plan.Plan, error) {
+						rebuilds++
+						return p, nil
+					})
+					wantErr := moerr.NewTxnNeedRetry(ctx)
+					if defChanged {
+						wantErr = moerr.NewTxnNeedRetryWithDefChanged(ctx)
+					}
+					var values []int64
+					require.NoError(t, c.Compile(ctx, p, func(b *batch.Batch, _ *perfcounter.CounterSet) error {
+						if b == nil {
+							return nil
+						}
+						calls++
+						values = append(values, vector.MustFixedColNoTypeCheck[int64](b.Vecs[0])[:b.RowCount()]...)
+						if calls == 1 {
+							return wantErr
+						}
+						return nil
+					}))
+					if tc.protected {
+						require.Len(t, c.scopes, 1, "producer cannot also be a top-level root")
+					}
+					_, err = c.Run(0)
+					if tc.protected {
+						require.True(t, moerr.IsMoErrCode(err, wantErr.ErrorCode()), "%v", err)
+						require.Equal(t, []int64{11}, values)
+						require.Equal(t, 1, calls)
+						require.Zero(t, ws.rollbacks)
+						require.Zero(t, ws.increments)
+						require.Zero(t, rebuilds)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, []int64{11, 11}, values)
+					require.Equal(t, 2, calls)
+					require.Equal(t, 1, ws.rollbacks)
+					require.Equal(t, 1, ws.increments)
+					if defChanged {
+						require.Equal(t, 1, rebuilds)
+					} else {
+						require.Zero(t, rebuilds)
+					}
+				})
+			}
+		})
+	}
+}
+
+type publishedRetryTxn struct {
+	client.TxnOperator
+	meta txn.TxnMeta
+}
+
+func (t publishedRetryTxn) Txn() txn.TxnMeta { return t.meta }
+
+func (t publishedRetryTxn) TryEnterRunSqlWithTokenAndSQL(cancel context.CancelFunc, sql string) (uint64, error) {
+	return t.TxnOperator.(interface {
+		TryEnterRunSqlWithTokenAndSQL(context.CancelFunc, string) (uint64, error)
+	}).TryEnterRunSqlWithTokenAndSQL(cancel, sql)
+}

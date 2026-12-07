@@ -540,8 +540,51 @@ func TestPhysicalQueryPublicationScopesFailClosed(t *testing.T) {
 	}
 }
 
-func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T) {
+func TestPublishedViewSubscriptionUsesDataTableMapping(t *testing.T) {
 	ctx := defines.AttachAccountId(t.Context(), 4)
+	ses := newValidateSession(t)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "reader", TenantID: 4})
+	sub := &pubsub.SubInfo{SubName: "local", SubAccountId: 4, PubAccountId: 5, PubAccountName: "publisher", PubName: "published", PubDbName: "source", PubTables: "view_a,unrelated"}
+	accountSQL, err := getSqlForAccountIdAndStatus(ctx, sub.PubAccountName, true)
+	require.NoError(t, err)
+	reader := func(tables, members string) *queryPublicationMetadataTestExec {
+		exec := &queryPublicationMetadataTestExec{t: t, read: func(_ context.Context, query string) (ExecResult, error) {
+			var row []any
+			switch {
+			case strings.Contains(query, "where account_id = 0 and att_database"):
+				row = []any{1}
+			case query == accountSQL:
+				row = []any{int64(5), "open"}
+			case strings.Contains(query, "from mo_catalog.mo_pubs"):
+				row = []any{int32(5), "publisher", "published", "source", uint64(20), tables, members, "now",
+					nil, uint32(0), uint32(1), "", false, uint8(pubsub.PublicationScopeTables), nil}
+			default:
+				t.Fatalf("unexpected catalog query %s", query)
+			}
+			return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
+		}}
+		exec.init()
+		return exec
+	}
+	data := reader(sub.PubTables, "reader")
+	authority := reader("view_a", "reader")
+	meta, err := queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority, nil, true)
+	require.NoError(t, err)
+	require.Equal(t, "view_a,unrelated", meta.GetTables())
+
+	var source uint64
+	meta, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, authority, &source, false)
+	require.NoError(t, err)
+	require.Equal(t, "view_a", meta.GetTables())
+	require.Equal(t, uint64(20), source)
+
+	meta, err = queryPublicationSubscriptionAtStatement(ctx, ses, sub, data, reader("view_a", "another"), nil, true)
+	require.ErrorContains(t, err, "the account reader is not allowed")
+	require.Nil(t, meta)
+}
+
+func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 0)
 	ses := newValidateSession(t)
 	ses.SetTenantInfo(&TenantInfo{Tenant: "reader", User: "analyst", TenantID: 4, UserID: 8, DefaultRoleID: 5})
 	encode := func(id string, physical uint64, sequence uint32) string {
@@ -562,7 +605,7 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 	replacement := encode("0cb30205-6369-40e9-a847-45ac784c0d5c", 100, 9)
 	invalid := encode(publicationID, 102, pubsub.InvalidQueryPublicationColumn)
 	sub := pubsub.SubInfo{
-		SubName: "local", PubAccountId: 5, PubAccountName: "publisher", PubName: "published",
+		SubAccountId: 4, SubName: "local", PubAccountId: 5, PubAccountName: "publisher", PubName: "published",
 		Status: pubsub.SubStatusNormal, PubDbName: "source",
 	}
 	accountSQL, err := getSqlForAccountIdAndStatus(ctx, sub.PubAccountName, true)
@@ -614,6 +657,7 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 						return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
 					case strings.Contains(query, "from mo_catalog.mo_subs"):
 						require.True(t, isAuthority)
+						require.Contains(t, query, "sub_account_id = 4")
 						row := []any{int32(4), "reader", "local", "then", int32(5), "publisher", "published", "source", "", "then", "", int64(tc.status)}
 						return &MysqlResultSet{Columns: make([]Column, len(row)), Data: [][]any{row}}, nil
 					case query == dbSQL:
@@ -630,7 +674,7 @@ func TestQueryPublicationAuthorizationMatchesDataAndCurrentCatalog(t *testing.T)
 				result.init()
 				return result
 			}
-			got, err := queryPublicationSubscriptionAtStatement(ctx, ses, &sub, fake(false), fake(true))
+			got, err := queryPublicationSubscriptionAtStatement(ctx, ses, &sub, fake(false), fake(true), nil, false)
 			if tc.sourceErr != nil {
 				require.ErrorIs(t, err, tc.sourceErr)
 				require.Nil(t, got)

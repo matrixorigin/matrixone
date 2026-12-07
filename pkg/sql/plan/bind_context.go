@@ -132,11 +132,14 @@ func NewBindContext(builder *QueryBuilder, parent *BindContext) *BindContext {
 
 	if bc.queryPublication {
 		bc.lower = builder.queryPublication.lowerCaseTableNames
+	} else if parent != nil && parent.publishedView != nil {
+		bc.lower = parent.lower
 	} else if builder != nil {
 		bc.lower = builder.compCtx.GetLowerCaseTableNames()
 	}
 
 	if parent != nil {
+		bc.publishedView = parent.publishedView
 		bc.defaultDatabase = parent.defaultDatabase
 		bc.cteName = parent.cteName
 		if parent.bindingCte() {
@@ -169,6 +172,18 @@ func newCTEDeclarationContext(builder *QueryBuilder, ctx *BindContext) *BindCont
 		declarationCtx.boundCtes[name] = cteRef
 	}
 	return declarationCtx
+}
+
+func newNonRecursiveCTEContext(builder *QueryBuilder, cte *CTERef, name string) *BindContext {
+	ctx := NewBindContext(builder, cte.declarationCtx)
+	ctx.cteName = name
+	ctx.snapshot = cte.snapshot
+	ctx.recordCteInBinding(name, CteBindState{cte: cte, cteBindType: CteBindTypeNonRecur, recScanNodeId: -1})
+	return ctx
+}
+
+func (bc *BindContext) nonRecursiveCTESelfReference(name string) bool {
+	return bc.bindingNonRecurCte() && name == bc.cteName
 }
 
 func (bc *BindContext) rootTag() int32 {

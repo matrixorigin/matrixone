@@ -21,6 +21,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
+	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -163,9 +164,9 @@ func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName str
 	sql := fmt.Sprintf(`
 		SELECT pub_name, table_list
 		FROM mo_catalog.mo_pubs
-		WHERE account_id = %d AND database_name = '%s'
+		WHERE account_id = %d AND database_name = %s
 		AND scope_kind = 0 AND query_definition IS NULL AND table_list <> '' AND table_list <> '*'
-	`, accountId, dbName)
+	`, accountId, sqlquote.String(dbName))
 	rs, err := c.runSqlWithResultAndOptions(
 		sql,
 		sysAccountId,
@@ -196,9 +197,9 @@ func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName str
 		// update pub
 		sql = fmt.Sprintf(`
 			UPDATE mo_catalog.mo_pubs
-			SET table_list='%s'
-			WHERE account_id = %d AND pub_name = '%s'
-		`, newTableListStr, accountId, pubName)
+			SET table_list=%s
+			WHERE account_id = %d AND pub_name = %s
+		`, sqlquote.String(newTableListStr), accountId, sqlquote.String(pubName))
 		if err = c.runSqlWithAccountIdAndOptions(
 			sql,
 			sysAccountId,
@@ -210,9 +211,9 @@ func updatePubTableList(ctx context.Context, c *Compile, dbName, dropTblName str
 		// update sub
 		sql = fmt.Sprintf(`
 			UPDATE mo_catalog.mo_subs
-			SET pub_tables='%s'
-			WHERE pub_account_name = '%s' AND pub_name = '%s'
-		`, newTableListStr, accountName, pubName)
+			SET pub_tables=%s
+			WHERE pub_account_name = %s AND pub_name = %s
+		`, sqlquote.String(newTableListStr), sqlquote.String(accountName), sqlquote.String(pubName))
 		if err = c.runSqlWithAccountIdAndOptions(
 			sql,
 			sysAccountId,

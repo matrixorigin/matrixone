@@ -41,12 +41,26 @@ func bindAndOptimizeSelectQueryWithValidator(
 	allowZeroScalarRewrite bool,
 	validate func(*Query, *BindContext) error,
 ) (*Plan, error) {
+	return buildSelectWithMetadata(stmtType, ctx, stmt, isPrepareStmt, skipStats, allowZeroScalarRewrite, validate, nil, nil)
+}
+
+func buildSelectWithMetadata(
+	stmtType plan.Query_StatementType,
+	ctx CompilerContext,
+	stmt *tree.Select,
+	isPrepareStmt, skipStats, allowZeroScalarRewrite bool,
+	validate func(*Query, *BindContext) error,
+	published *publishedViewBuild,
+	show *showMetadataRewrite,
+) (*Plan, error) {
 	start := time.Now()
 	defer func() {
 		v2.TxnStatementBuildSelectHistogram.Observe(time.Since(start).Seconds())
 	}()
 
 	builder := NewQueryBuilder(stmtType, ctx, isPrepareStmt, true)
+	builder.publishedViews = published
+	builder.showMetadata = show
 	bindCtx := NewBindContext(builder, nil)
 	if allowZeroScalarRewrite {
 		builder.zeroScalarRootCtx = bindCtx
@@ -60,10 +74,13 @@ func bindAndOptimizeSelectQueryWithValidator(
 		return nil, err
 	}
 	builder.recordQueryPublicationResultColumns(rootId)
+	protected := published != nil && len(published.requirements) != 0
 	builder.skipStats = skipStats
-	rootId = builder.reuseMultiReferenceCTEs(rootId)
-	ctx.SetViews(bindCtx.views)
-
+	if !protected {
+		builder.publishedViews = nil
+		rootId = builder.reuseMultiReferenceCTEs(rootId)
+		ctx.SetViews(bindCtx.views)
+	}
 	builder.qry.Steps = append(builder.qry.Steps, rootId)
 	if validate != nil {
 		if err = validate(builder.qry, bindCtx); err != nil {
@@ -73,6 +90,9 @@ func bindAndOptimizeSelectQueryWithValidator(
 	query, err := builder.createQuery()
 	if err != nil {
 		return nil, err
+	}
+	if protected {
+		ctx.SetViews(bindCtx.views)
 	}
 	return &Plan{
 		Plan: &plan.Plan_Query{

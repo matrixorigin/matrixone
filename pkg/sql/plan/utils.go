@@ -3106,6 +3106,10 @@ func MakeInExpr(ctx context.Context, left *Expr, length int32, data []byte, matc
 	funcID := function.InFunctionEncodedID
 	funcName := function.InFunctionName
 	if matchPrefix {
+		// The serialized RHS is a materialized candidate set. Mark it as a
+		// tuple so overload resolution preserves set rather than row-scalar
+		// semantics; Expr_Vec execution still unmarshals the stored vector.
+		rightArg.Typ = plan.Type{Id: int32(types.T_tuple)}
 		funcID = function.PrefixInFunctionEncodedID
 		funcName = function.PrefixInFunctionName
 	}

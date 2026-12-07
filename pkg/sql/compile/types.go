@@ -214,6 +214,9 @@ type Scope struct {
 	// is reused; otherwise prepared executions would append and execute every
 	// prior generation again.
 	parallelGenerations []*Scope
+	// remoteWriteBackEdge is owned by this scope's parallel Connector copies;
+	// it has no other producers and is installed only on the executing CN.
+	remoteWriteBackEdge *process.WaitRegister
 	// NodeInfo contains the information about the remote node.
 	NodeInfo engine.Node
 	// TxnOffset represents the transaction's write offset, specifying the starting position for reading data.
@@ -381,11 +384,12 @@ type Compile struct {
 	// queries without right-SINGLE joins.
 	compiledRightSingleNodes []int32
 
-	needLockMeta bool
-	needBlock    bool
-	isPrepare    bool
-	disableRetry bool
-	isInternal   bool
+	needLockMeta  bool
+	needBlock     bool
+	isPrepare     bool
+	disableRetry  bool
+	publishedView *publishedViewExecution
+	isInternal    bool
 	// resourceAttemptOwnerEligible is set only for the top-level statement
 	// Compile. The statement root still arbitrates the single actual owner.
 	resourceAttemptOwnerEligible bool

@@ -2393,7 +2393,13 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 			} else if len(inArgs) > 1 {
 				leftExpr := firstEquiExpr.GetF().Args[0]
 				leftType := makeTypeByPlan2Expr(leftExpr)
-				argsType := []types.Type{leftType, leftType}
+				rightType := leftType
+				rightPlanType := leftExpr.Typ
+				if pkFnName == "prefix_in" {
+					rightType = types.Type{Oid: types.T_tuple}
+					rightPlanType = plan.Type{Id: int32(types.T_tuple)}
+				}
+				argsType := []types.Type{leftType, rightType}
 				fGet, err := function.GetFunctionByName(builder.GetContext(), pkFnName, argsType)
 				if err != nil {
 					newOrArgs = append(newOrArgs, mergeCandidates...)
@@ -2404,7 +2410,7 @@ func (builder *QueryBuilder) doMergeFiltersOnCompositeKey(lowerCompoundKey bool,
 					args := []*plan.Expr{
 						leftExpr,
 						{
-							Typ: leftExpr.Typ,
+							Typ: rightPlanType,
 							Expr: &plan.Expr_List{
 								List: &plan.ExprList{
 									List: inArgs,

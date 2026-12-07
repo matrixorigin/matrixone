@@ -7087,6 +7087,14 @@ func extractPrivilegeTipsFromPlan(p *plan2.Plan) privilegeTipsArray {
 }
 
 func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *plan.ObjectRef) {
+	return extractPrivilegeTipsWithPublishedViews(p, nil)
+}
+
+func extractPrivilegeTipsWithPublishedViews(p *plan2.Plan, requirements []plan2.PublishedViewBindingRequirement) (privilegeTipsArray, *plan.ObjectRef) {
+	return extractPrivilegeTips(p, requirements, false)
+}
+
+func extractPrivilegeTips(p *plan2.Plan, requirements []plan2.PublishedViewBindingRequirement, showPredicate bool) (privilegeTipsArray, *plan.ObjectRef) {
 	// NOTE: the pts may be nil when the plan does operate any table.
 	var pts privilegeTipsArray
 	var insertTarget *plan.ObjectRef
@@ -7141,8 +7149,28 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 				clusterTableOperation: clusterTableSelect,
 			})
 		}
-		for _, node := range q.Nodes {
+		var protected map[int32]plan2.PublishedViewBindingRequirement
+		if len(requirements) != 0 {
+			protected = make(map[int32]plan2.PublishedViewBindingRequirement)
+			for _, r := range requirements {
+				if r.Node < 0 {
+					continue
+				}
+				protected[r.Node] = r
+				if r.Named {
+					appendPt(privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable,
+						databaseName: r.Alias, tableName: r.Name, clusterTableOperation: clusterTableSelect})
+				}
+			}
+		}
+		for i, node := range q.Nodes {
 			if node == nil || node.QueryPublicationRef != 0 {
+				continue
+			}
+			if showPredicate && plan2.IsShowMetadataScan(node) {
+				continue
+			}
+			if r, ok := protected[int32(i)]; ok && r.MatchesScan(node) {
 				continue
 			}
 			if isPrivilegeBearingTableScan(node) {
@@ -9205,7 +9233,7 @@ func authenticateStatementPlanPrivilege(ctx context.Context, ses *Session, stmt 
 		return ok, stats, nil
 	}
 
-	if priv.objectType() != objectTypeTable {
+	if priv.objectType() != objectTypeTable && !hasShowMetadataPredicate(stmt) {
 		return true, stats, nil
 	}
 	requirement := derivePlanAuthorization(ses, stmt, p, priv)

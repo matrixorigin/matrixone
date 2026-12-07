@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"sort"
 
-	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
@@ -84,54 +83,111 @@ func PrefixInRange(parameters []*vector.Vector, result vector.FunctionResultWrap
 }
 
 type implPrefixIn struct {
-	ready bool
-	vals  [][]byte
+	ready   bool
+	vals    [][]byte
+	hasNull bool
 }
 
 func newImplPrefixIn() *implPrefixIn {
 	return &implPrefixIn{ready: false}
 }
 
-func (op *implPrefixIn) init(rvec *vector.Vector, mp *mpool.MPool) error {
+func (op *implPrefixIn) init(rvec *vector.Vector) {
 	op.ready = true
-	op.vals = make([][]byte, rvec.Length())
-	vlen := 0
-
-	var tmpVec *vector.Vector
-	var err error
-	if !rvec.GetSorted() {
-		tmpVec, err = rvec.Dup(mp)
-		if err != nil {
-			return err
+	op.hasNull = rvec.HasNull()
+	if rvec.IsConst() {
+		if rvec.IsNull(0) {
+			op.vals = nil
+			return
 		}
-		tmpVec.InplaceSortAndCompact()
-		rvec = tmpVec
+		op.vals = [][]byte{rvec.CloneBytesAt(0)}
+		return
 	}
-	defer func() {
-		if tmpVec != nil {
-			tmpVec.Free(mp)
-		}
-	}()
-
-	rcol, rarea := vector.MustVarlenaRawData(rvec)
+	op.vals = make([][]byte, 0, rvec.Length())
 	for i := 0; i < rvec.Length(); i++ {
-		var rval []byte
-		rval = append(rval, rcol[i].GetByteSlice(rarea)...)
+		if rvec.IsNull(uint64(i)) {
+			continue
+		}
+		op.vals = append(op.vals, rvec.CloneBytesAt(i))
+	}
+	if !rvec.GetSorted() {
+		sort.Slice(op.vals, func(i, j int) bool {
+			return bytes.Compare(op.vals[i], op.vals[j]) < 0
+		})
+	}
+	vlen := 0
+	for _, rval := range op.vals {
 		if vlen == 0 || !bytes.HasPrefix(rval, op.vals[vlen-1]) {
 			op.vals[vlen] = rval
 			vlen++
 		}
 	}
 	op.vals = op.vals[:vlen]
+}
+
+func (op *implPrefixIn) matchesPrefix(lval []byte) bool {
+	rpos, _ := sort.Find(len(op.vals), func(j int) int {
+		return types.PrefixCompare(lval, op.vals[j])
+	})
+	return rpos < len(op.vals) && bytes.HasPrefix(lval, op.vals[rpos])
+}
+
+func prefixInRowList(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int, _ *FunctionSelectList) error {
+	if length == 0 {
+		return nil
+	}
+	res := vector.MustFixedColWithTypeCheck[bool](result.GetResultVector())
+	resultNulls := result.GetResultVector().GetNulls()
+	lhs := vector.GenerateFunctionStrParameter(parameters[0])
+	lhsValue := lhs.GetStrValue
+	candidates := make([]func(uint64) ([]byte, bool), len(parameters)-1)
+	for i, parameter := range parameters[1:] {
+		candidate := vector.GenerateFunctionStrParameter(parameter)
+		candidates[i] = candidate.GetStrValue
+	}
+
+	for i := 0; i < length; i++ {
+		row := uint64(i)
+		lval, lnull := lhsValue(row)
+		if lnull {
+			res[i] = false
+			resultNulls.Add(row)
+			continue
+		}
+
+		hasNull := false
+		matched := false
+		for _, candidate := range candidates {
+			rval, rnull := candidate(row)
+			if rnull {
+				hasNull = true
+				continue
+			}
+			if bytes.HasPrefix(lval, rval) {
+				matched = true
+				break
+			}
+		}
+		res[i] = matched
+		if !matched && hasNull {
+			resultNulls.Add(row)
+		}
+	}
 	return nil
 }
 
 func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int, selectList *FunctionSelectList) error {
+	if length == 0 {
+		return nil
+	}
+	rNulls := result.GetResultVector().GetNulls()
+	if parameters[0].IsConstNull() || parameters[1].AllNull() {
+		rNulls.AddRange(0, uint64(length))
+		return nil
+	}
+
 	if !op.ready {
-		err := op.init(parameters[1], proc.Mp())
-		if err != nil {
-			return err
-		}
+		op.init(parameters[1])
 	}
 
 	lvec := parameters[0]
@@ -139,6 +195,40 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	if len(op.vals) == 0 {
 		for i := range length {
 			res[i] = false
+			if lvec.IsNull(uint64(i)) {
+				rNulls.Add(uint64(i))
+			}
+		}
+		return nil
+	}
+
+	if lvec.IsConst() {
+		matched := op.matchesPrefix(lvec.GetBytesAt(0))
+		if !matched && op.hasNull {
+			for i := range length {
+				res[i] = false
+			}
+			rNulls.AddRange(0, uint64(length))
+			return nil
+		}
+		for i := range length {
+			res[i] = matched
+		}
+		return nil
+	}
+
+	if op.hasNull {
+		for i := range length {
+			if lvec.IsNull(uint64(i)) {
+				res[i] = false
+				rNulls.Add(uint64(i))
+				continue
+			}
+			matched := op.matchesPrefix(lvec.GetBytesAt(i))
+			res[i] = matched
+			if !matched {
+				rNulls.Add(uint64(i))
+			}
 		}
 		return nil
 	}
@@ -170,7 +260,6 @@ func (op *implPrefixIn) doPrefixIn(parameters []*vector.Vector, result vector.Fu
 	} else {
 		if lvecHasNull {
 			lNulls := lvec.GetNulls()
-			rNulls := result.GetResultVector().GetNulls()
 			for i := uint64(0); i < uint64(length); i++ {
 				if lNulls.Contains(i) {
 					res[i] = false

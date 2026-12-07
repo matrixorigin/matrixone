@@ -18,7 +18,11 @@ import (
 	"testing"
 
 	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -354,6 +358,167 @@ type subscriptionShowContext struct{ *MockCompilerContext }
 
 func (c *subscriptionShowContext) GetSubscriptionMeta(string, *Snapshot) (*SubscriptionMeta, error) {
 	return &SubscriptionMeta{Name: "pub", Tables: "*"}, nil
+}
+
+type publishedShowContext struct {
+	*MockCompilerContext
+	sub      *SubscriptionMeta
+	sourceID uint64
+}
+
+func (c *publishedShowContext) GetSubscriptionShowMetadata(string, *Snapshot, bool) (*SubscriptionMeta, uint64, map[uint32]string, error) {
+	return c.sub, c.sourceID, nil, nil
+}
+
+type callerShowContext struct{ *publishedShowContext }
+
+func (*callerShowContext) GetAccountId() (uint32, error) { return 9, nil }
+
+func TestSubscriptionShowCallerMetadataScope(t *testing.T) {
+	for _, prefix := range []string{"show full tables", "show table status"} {
+		t.Run(prefix, func(t *testing.T) {
+			ctx := &callerShowContext{&publishedShowContext{
+				MockCompilerContext: NewMockCompilerContext(false),
+				sub:                 &SubscriptionMeta{AccountId: 7, DbName: "source", Tables: "listed,base"},
+				sourceID:            42,
+			}}
+			stmt, err := mysql.ParseOne(t.Context(), prefix+" from tpch where exists (select 1 from mo_catalog.mo_database where datname = 'my_db')", 1)
+			require.NoError(t, err)
+			defer stmt.Free()
+			p, err := BuildPlan(ctx, stmt, false)
+			require.NoError(t, err)
+			scans := map[string]*plan.Node{}
+			for _, n := range p.GetQuery().Nodes {
+				if n.GetNodeType() == plan.Node_TABLE_SCAN {
+					scans[n.GetTableDef().GetName()] = n
+				}
+			}
+			require.Len(t, scans, 2)
+			require.Equal(t, []bool{true, false, false, false, true}, publishedShowTestRows(t, ctx.publishedShowContext, scans["mo_tables"]))
+			callerScan := scans["mo_database"]
+			require.NotNil(t, callerScan)
+			proc := ctx.GetProcess()
+			input := batch.NewWithSize(len(callerScan.TableDef.Cols))
+			defer input.Clean(proc.Mp())
+			input.SetRowCount(2)
+			for i, col := range callerScan.TableDef.Cols {
+				vec := vector.NewVec(types.T(col.Typ.Id).ToType())
+				input.Vecs[i] = vec
+				for _, account := range []uint32{9, 7} {
+					switch col.Name {
+					case "account_id":
+						require.NoError(t, vector.AppendFixed(vec, account, false, proc.Mp()))
+					case "datname":
+						require.NoError(t, vector.AppendBytes(vec, []byte("my_db"), false, proc.Mp()))
+					default:
+						require.NoError(t, vector.AppendAny(vec, nil, true, proc.Mp()))
+					}
+				}
+			}
+			require.Equal(t, []bool{true, false}, showScanMatches(t, callerScan, ctx.publishedShowContext, input, 2))
+		})
+	}
+}
+
+func TestPublishedViewShowSourceDatabaseIdentity(t *testing.T) {
+	ctx := &publishedShowContext{
+		MockCompilerContext: NewMockCompilerContext(false),
+		sub:                 &SubscriptionMeta{AccountId: 7, DbName: "source", Tables: "listed,base"},
+	}
+	for _, sql := range []string{
+		"show tables from tpch",
+		"show full tables from tpch",
+		"show table_number from tpch",
+		"show table status from tpch",
+	} {
+		t.Run(sql, func(t *testing.T) {
+			for _, tc := range []struct {
+				name     string
+				sourceID uint64
+				list     string
+				want     []bool
+			}{
+				{"named", 42, "listed,base", []bool{true, false, false, false, true}},
+				{"unproven source", 0, "listed,base", []bool{false, false, false, false, true}},
+				{"wildcard", 42, "*", []bool{false, false, false, false, true}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ctx.sourceID, ctx.sub.Tables = tc.sourceID, tc.list
+					stmt, err := mysql.ParseOne(t.Context(), sql, 1)
+					require.NoError(t, err)
+					defer stmt.Free()
+					built, err := BuildPlan(ctx, stmt, false)
+					require.NoError(t, err)
+					var scan *plan.Node
+					for _, node := range built.GetQuery().Nodes {
+						if node.NodeType == plan.Node_TABLE_SCAN && node.GetTableDef().GetName() == "mo_tables" {
+							scan = node
+						}
+					}
+					require.NotNil(t, scan)
+					require.NotEmpty(t, scan.FilterList)
+					require.Equal(t, tc.want, publishedShowTestRows(t, ctx, scan))
+				})
+			}
+		})
+	}
+}
+
+func publishedShowTestRows(t *testing.T, ctx *publishedShowContext, scan *plan.Node) []bool {
+	t.Helper()
+	// Listed/matching, listed/wrong DB, wrong account, unlisted view, and a
+	// listed ordinary table with a mismatched ID (legacy behavior).
+	names := []string{"listed", "listed", "listed", "unlisted", "base"}
+	proc := ctx.GetProcess()
+	input := batch.NewWithSize(len(scan.TableDef.Cols))
+	defer input.Clean(proc.Mp())
+	input.SetRowCount(len(names))
+	for i, col := range scan.TableDef.Cols {
+		typ := types.T(col.Typ.Id).ToType()
+		vec := vector.NewVec(typ)
+		input.Vecs[i] = vec
+		for row, name := range names {
+			switch col.Name {
+			case "account_id":
+				require.NoError(t, vector.AppendFixed(vec, []uint32{7, 7, 8, 7, 7}[row], false, proc.Mp()))
+			case "reldatabase_id":
+				require.NoError(t, vector.AppendFixed(vec, []uint64{42, 43, 42, 42, 43}[row], false, proc.Mp()))
+			case "relkind":
+				require.NoError(t, vector.AppendBytes(vec, []byte([]string{"v", "v", "v", "v", "r"}[row]), false, proc.Mp()))
+			case "relname":
+				require.NoError(t, vector.AppendBytes(vec, []byte(name), false, proc.Mp()))
+			case "reldatabase":
+				require.NoError(t, vector.AppendBytes(vec, []byte("source"), false, proc.Mp()))
+			case "relpersistence":
+				require.NoError(t, vector.AppendBytes(vec, []byte("p"), false, proc.Mp()))
+			default:
+				require.NoError(t, vector.AppendAny(vec, nil, true, proc.Mp()))
+			}
+		}
+	}
+	return showScanMatches(t, scan, ctx, input, len(names))
+}
+
+func showScanMatches(t *testing.T, scan *plan.Node, ctx *publishedShowContext, input *batch.Batch, rows int) []bool {
+	t.Helper()
+	proc := ctx.GetProcess()
+	matched := make([]bool, rows)
+	for i := range matched {
+		matched[i] = true
+	}
+	for _, filter := range scan.FilterList {
+		func() {
+			exec, err := colexec.NewExpressionExecutor(proc, filter)
+			require.NoError(t, err)
+			defer exec.Free()
+			result, err := exec.Eval(proc, []*batch.Batch{input}, nil)
+			require.NoError(t, err)
+			for i := range matched {
+				matched[i] = matched[i] && !result.IsNull(uint64(i)) && vector.GetFixedAtNoTypeCheck[bool](result, i)
+			}
+		}()
+	}
+	return matched
 }
 
 func TestShowCreateSubscriptionViewDenied(t *testing.T) {

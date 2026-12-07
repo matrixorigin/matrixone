@@ -361,6 +361,7 @@ func TestCompositeKeyOrPreservesExactArms(t *testing.T) {
 			require.Equal(t, original, got[0])
 		} else {
 			require.Equal(t, "prefix_in", got[0].GetF().Func.ObjName)
+			require.Equal(t, int32(types.T_tuple), got[0].GetF().Args[1].Typ.Id)
 		}
 	}
 }
