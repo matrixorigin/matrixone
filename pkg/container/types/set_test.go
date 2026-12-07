@@ -33,6 +33,21 @@ func TestNormalizeSetValues(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestSetDomainDoesNotRetainDefinitions(t *testing.T) {
+	const definition = "ddl_cache_check_alpha,ddl_cache_check_beta"
+	_, exists := setDescriptorCache.Load(definition)
+	require.False(t, exists)
+	domain, err := NewSetDomain(definition)
+	require.NoError(t, err)
+	bits, ok := domain.ParseMembers("ddl_cache_check_beta")
+	require.True(t, ok)
+	require.EqualValues(t, 2, bits)
+	_, err = domain.ParseValue(4)
+	require.Error(t, err)
+	_, exists = setDescriptorCache.Load(definition)
+	require.False(t, exists)
+}
+
 func TestParseSet(t *testing.T) {
 	tests := []struct {
 		name    string

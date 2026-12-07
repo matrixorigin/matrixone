@@ -398,6 +398,85 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.EqualValues(t, 1067, mysqlErr.Number)
 		require.Equal(t, []string{"Error 1067 Invalid default value for 'b'"}, warnings(t))
 	})
+	t.Run("set literal default validation", func(t *testing.T) {
+		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		invalidDefault := func(statement string) {
+			t.Helper()
+			_, err := conn.ExecContext(ctx, statement)
+			var mysqlErr *mysql.MySQLError
+			require.ErrorAs(t, err, &mysqlErr)
+			require.EqualValues(t, 1067, mysqlErr.Number)
+		}
+		for _, mode := range []string{"STRICT_TRANS_TABLES", ""} {
+			exec(t, "set sql_mode='"+mode+"'")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 'missing')")
+			invalidDefault("create table set_invalid_default(s set('a','b') default 1)")
+			invalidDefault("create table set_invalid_default(s set('a','b') default '1')")
+		}
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_defaults(id int primary key, a set('x','1') default 1, b set('x','1') default '1', c set('a','b') default 'b,a', d set('x','1.9') default 1.9, e set('','1') default 1)")
+		exec(t, "insert into set_defaults(id) values(1)")
+		var a, b, c, d, e uint64
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults where id=1").Scan(&a, &b, &c, &d, &e))
+		require.Equal(t, []uint64{1, 2, 3, 1, 1}, []uint64{a, b, c, d, e})
+		exec(t, "create table if not exists set_defaults(s set('a','b') default 'missing')")
+		require.Equal(t, []string{"Note 1050 Table 'set_defaults' already exists"}, warnings(t))
+		invalidDefault("alter table set_defaults alter column c set default 'missing'")
+		invalidDefault("alter table set_defaults add column bad set('a','b') default 'missing'")
+		invalidDefault("alter table set_defaults modify column c set('a','b') default 'missing'")
+		exec(t, "insert into set_defaults(id) values(2)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(c as unsigned) from set_defaults where id=2").Scan(&c))
+		require.EqualValues(t, 3, c)
+		exec(t, "create table set_defaults_copy like set_defaults")
+		exec(t, "alter table set_defaults_copy algorithm=copy, add column note int")
+		exec(t, "insert into set_defaults_copy(id) values(3)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults_copy where id=3").Scan(&a, &b, &d, &e))
+		require.Equal(t, []uint64{1, 2, 1, 1}, []uint64{a, b, d, e})
+		members64 := func(first string) string {
+			members := []string{"'" + first + "'"}
+			for i := 1; i < 64; i++ {
+				members = append(members, fmt.Sprintf("'member%d'", i))
+			}
+			return "set(" + strings.Join(members, ",") + ")"
+		}
+		exec(t, "create table set_default_64(id int primary key, hi "+members64("9223372036854775808")+" default 9223372036854775808, all_bits "+members64("-1")+" default -1, dec_bits "+members64("9223372036854775808.0")+" default 9223372036854775808.0)")
+		exec(t, "insert into set_default_64(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "create table set_default_64_copy like set_default_64")
+		exec(t, "insert into set_default_64_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select cast(hi as unsigned),cast(all_bits as unsigned),cast(dec_bits as unsigned) from set_default_64_copy").Scan(&a, &b, &c))
+		require.Equal(t, []uint64{uint64(1) << 63, ^uint64(0), uint64(1)<<63 - 1}, []uint64{a, b, c})
+		exec(t, "set sql_mode='NO_BACKSLASH_ESCAPES'")
+		exec(t, "create table set_default_quoted(id int primary key, s set('O''Brien','1') default 1)")
+		exec(t, "create table set_default_quoted_copy like set_default_quoted")
+		exec(t, "insert into set_default_quoted_copy(id) values(1)")
+		var label string
+		require.NoError(t, conn.QueryRowContext(ctx, "select s,cast(s as unsigned) from set_default_quoted_copy").Scan(&label, &a))
+		require.Equal(t, "O'Brien", label)
+		require.EqualValues(t, 1, a)
+		exec(t, `create table set_default_backslash(id int primary key, s set('a\b','1') default 1)`)
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_default_backslash_copy like set_default_backslash")
+		exec(t, "insert into set_default_backslash_copy(id) values(1)")
+		require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),cast(s as unsigned) from set_default_backslash_copy").Scan(&label, &a))
+		require.Equal(t, "615C62", label)
+		require.EqualValues(t, 1, a)
+		stmt, err := conn.PrepareContext(ctx, "create table set_prepared_default(s set('a','b') default 'missing')")
+		require.NoError(t, err)
+		defer stmt.Close()
+		_, err = stmt.ExecContext(ctx)
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, err, &mysqlErr)
+		require.EqualValues(t, 1067, mysqlErr.Number)
+		exec(t, "set sql_mode=''")
+		invalidDefault("create table set_default_ctas(a enum('x','x'), b set('a','b') default 'missing') select 'a' as b, 'x' as a")
+		require.Equal(t, []string{"Note 1291 Column 'a' has duplicated value 'x' in ENUM", "Error 1067 Invalid default value for 'b'"}, warnings(t))
+		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
+		exec(t, "create table set_expression_default(s set('a','b') default ('missing'))")
+		_, err = conn.ExecContext(ctx, "insert into set_expression_default values()")
+		require.Error(t, err)
+	})
 	t.Run("duplicate enum numeric default", func(t *testing.T) {
 		defer exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
 		exec(t, "set sql_mode=''")

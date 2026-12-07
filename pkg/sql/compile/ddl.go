@@ -1520,12 +1520,12 @@ func (s *Scope) createTable(c *Compile, clone *table_clone.TableCloneCtx) error 
 	}
 	// Internal reconstruction carries its inherited domains explicitly; it
 	// must not reinterpret those domains under the caller's current SQL mode.
-	if stmt, ok := c.stmt.(*tree.CreateTable); ok && s.Magic == CreateTable && len(stmt.InheritedEnums) == 0 {
-		if err = c.validateCreateEnumDomains(qry, stmt); err != nil {
+	if stmt, ok := c.stmt.(*tree.CreateTable); ok && s.Magic == CreateTable && len(stmt.InheritedEnumSetTypes) == 0 {
+		if err = c.validateCreateSpecialDomains(qry, stmt); err != nil {
 			return err
 		}
 	}
-	if col := qry.GetInvalidEnumDefaultColumn(); col != "" {
+	if col := qry.GetInvalidDefaultColumn(); col != "" {
 		return moerr.NewErrInvalidDefault(c.proc.Ctx, col)
 	}
 
@@ -3479,7 +3479,7 @@ func (s *Scope) TruncateTable(c *Compile) error {
 	tableDef := rel.GetTableDef(c.proc.Ctx)
 	dropOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental()
 	createOpts := executor.StatementOption{}.WithIgnoreForeignKey().WithIgnorePublish().WithIgnoreCheckExperimental().
-		WithInheritedEnums(tree.InheritedEnumTypes(tableDef))
+		WithInheritedEnumSetTypes(tree.InheritedEnumSetTypes(tableDef))
 	createOpts = createOpts.WithReplacementTable(rel.GetTableIdentity())
 	if truncate.IsDelete {
 		rows, err := rel.Rows(c.proc.Ctx)

@@ -251,7 +251,7 @@ func (s *storage) Create(
 		return err
 	}
 
-	if err := inheritPartitionEnums(ctx, stmt, def); err != nil {
+	if err := inheritPartitionEnumSetTypes(ctx, stmt, def); err != nil {
 		return err
 	}
 
@@ -288,7 +288,7 @@ func (s *storage) Create(
 					metadata,
 					p,
 					txn,
-					stmt.InheritedEnums,
+					stmt.InheritedEnumSetTypes,
 				)
 				if err != nil {
 					return err
@@ -355,7 +355,7 @@ func (s *storage) Redefine(
 			txn.Use(def.DbName)
 			rs, err := txn.Exec(
 				sql,
-				replacement.WithInheritedEnums(stmt.InheritedEnums),
+				replacement.WithInheritedEnumSetTypes(stmt.InheritedEnumSetTypes),
 			)
 			if err != nil {
 				return err
@@ -531,7 +531,7 @@ func (s *storage) AddPartitions(
 					metadata,
 					p,
 					txn,
-					stmt.InheritedEnums,
+					stmt.InheritedEnumSetTypes,
 				)
 				if err != nil {
 					return err
@@ -816,7 +816,7 @@ func (s *storage) createPartitionTable(
 	metadata partition.PartitionMetadata,
 	partition partition.Partition,
 	txn executor.TxnExecutor,
-	inheritedEnums map[string]plan.Type,
+	inheritedEnumSetTypes map[string]plan.Type,
 ) error {
 	// create partition table using primary table's schema
 	createPartitionTable := func() error {
@@ -831,7 +831,7 @@ func (s *storage) createPartitionTable(
 				WithDisableLock().
 				WithIgnoreForeignKey().
 				WithIgnorePublish().
-				WithInheritedEnums(inheritedEnums),
+				WithInheritedEnumSetTypes(inheritedEnumSetTypes),
 		)
 		if err != nil {
 			return err
@@ -992,7 +992,7 @@ func (s *storage) updatePartitionCount(
 }
 
 // Rebuilds start from the catalog SQL for constraints and partition options.
-// The typed catalog owns the member boundaries for an existing ENUM.
+// The typed catalog owns the member boundaries for existing ENUM/SET columns.
 func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.CreateTable, error) {
 	parsed, err := parsers.ParseOne(ctx, dialect.MYSQL, def.Createsql, 1)
 	if err != nil {
@@ -1003,16 +1003,16 @@ func parsePartitionCreate(ctx context.Context, def *plan.TableDef) (*tree.Create
 		parsed.Free()
 		return nil, moerr.NewInternalError(ctx, "invalid partition table CREATE metadata")
 	}
-	if err := inheritPartitionEnums(ctx, stmt, def); err != nil {
+	if err := inheritPartitionEnumSetTypes(ctx, stmt, def); err != nil {
 		stmt.Free()
 		return nil, err
 	}
 	return stmt, nil
 }
 
-func inheritPartitionEnums(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
-	stmt.InheritedEnums = tree.InheritedEnumTypes(def)
-	if len(stmt.InheritedEnums) == 0 {
+func inheritPartitionEnumSetTypes(ctx context.Context, stmt *tree.CreateTable, def *plan.TableDef) error {
+	stmt.InheritedEnumSetTypes = tree.InheritedEnumSetTypes(def)
+	if len(stmt.InheritedEnumSetTypes) == 0 {
 		return nil
 	}
 	for _, item := range stmt.Defs {
@@ -1020,8 +1020,11 @@ func inheritPartitionEnums(ctx context.Context, stmt *tree.CreateTable, def *pla
 		if !ok {
 			continue
 		}
-		domain, ok := stmt.InheritedEnums[sqlcompat.ToLower(col.Name.ColName())]
+		domain, ok := stmt.InheritedEnumSetTypes[sqlcompat.ToLower(col.Name.ColName())]
 		if !ok {
+			continue
+		}
+		if domain.Id != int32(types.T_enum) {
 			continue
 		}
 		members, err := types.DecodeEnumMembers(domain.Enumvalues, domain.EnumEncoding)

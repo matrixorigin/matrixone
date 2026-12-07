@@ -2812,7 +2812,7 @@ func TestDataBranchOutputEnumCreateIdentifierCase(t *testing.T) {
 					ddl := stmt.(*tree.CreateTable)
 					require.Equal(t, tc.db, ddl.Table.SchemaName.String())
 					require.Equal(t, tc.tbl, ddl.Table.ObjectName.String())
-					require.Equal(t, map[string]plan2.Type{"e": domain}, ddl.InheritedEnums)
+					require.Equal(t, map[string]plan2.Type{"e": domain}, ddl.InheritedEnumSetTypes)
 					return nil
 				})
 			bh.EXPECT().ClearExecResultSet()

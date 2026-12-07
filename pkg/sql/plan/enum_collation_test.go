@@ -56,7 +56,7 @@ func TestEnumAssignmentDDLIdentity(t *testing.T) {
 			require.NoError(t, err)
 			stmt := parsed.(*tree.CreateTable)
 			if tc.inherited {
-				stmt.InheritedEnums = map[string]Type{
+				stmt.InheritedEnumSetTypes = map[string]Type{
 					"e": {Id: int32(types.T_enum), Enumvalues: "A,a", EnumEncoding: types.EnumEncodingLegacy},
 				}
 			}
@@ -93,9 +93,9 @@ func TestCreateTableEnumSelectBoundarySurvivesPlanCopy(t *testing.T) {
 	require.NotEmpty(t, proto.FileDescriptor("plan.proto"))
 	ddl := &planpb.DataDefinition{
 		Definition: &planpb.DataDefinition_CreateTable{CreateTable: &planpb.CreateTable{
-			TableDef:                 &planpb.TableDef{},
-			EnumSelectStart:          4,
-			InvalidEnumDefaultColumn: "E",
+			TableDef:             &planpb.TableDef{},
+			SpecialSelectStart:   4,
+			InvalidDefaultColumn: "E",
 		}},
 	}
 	copy := DeepCopyDataDefinition(ddl)
@@ -103,8 +103,8 @@ func TestCreateTableEnumSelectBoundarySurvivesPlanCopy(t *testing.T) {
 	require.NoError(t, err)
 	var decoded planpb.DataDefinition
 	require.NoError(t, decoded.Unmarshal(encoded))
-	require.EqualValues(t, 4, decoded.GetCreateTable().GetEnumSelectStart())
-	require.Equal(t, "E", decoded.GetCreateTable().GetInvalidEnumDefaultColumn())
+	require.EqualValues(t, 4, decoded.GetCreateTable().GetSpecialSelectStart())
+	require.Equal(t, "E", decoded.GetCreateTable().GetInvalidDefaultColumn())
 }
 
 func TestEnumTableDefault(t *testing.T) {

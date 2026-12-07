@@ -60,14 +60,14 @@ func ParseSet(setStr string, name string) (uint64, error) {
 		return 0, err
 	}
 
-	setBits, matched := descriptor.parseName(name)
+	setBits, matched := descriptor.ParseMembers(name)
 	if matched {
 		return setBits, nil
 	}
 
 	number, err := strconv.ParseUint(name, 0, 64)
 	if err == nil {
-		return descriptor.parseValue(number)
+		return descriptor.ParseValue(number)
 	}
 
 	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: item %s is not in set [%s]", name, strings.Join(descriptor.values, ","))
@@ -78,7 +78,7 @@ func ParseSetValue(setStr string, bits uint64) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return descriptor.parseValue(bits)
+	return descriptor.ParseValue(bits)
 }
 
 // MaskSetValue removes bits that are outside the declared SET domain.
@@ -95,31 +95,33 @@ func ParseSetIndex(setStr string, bits uint64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return descriptor.bitsToString(bits)
+	return descriptor.FormatValue(bits)
 }
 
-type setDescriptor struct {
+// SetDomain owns the member lookup and bitmap rules for one SET definition.
+type SetDomain struct {
 	values             []string
 	valueToBit         map[string]uint64
 	normalizedToOrigin map[string]string
 	validBitmap        uint64
 }
 
-func getSetDescriptor(setStr string) (*setDescriptor, error) {
+func getSetDescriptor(setStr string) (*SetDomain, error) {
 	if descriptor, ok := setDescriptorCache.Load(setStr); ok {
-		return descriptor.(*setDescriptor), nil
+		return descriptor.(*SetDomain), nil
 	}
 
-	descriptor, err := buildSetDescriptor(setStr)
+	descriptor, err := NewSetDomain(setStr)
 	if err != nil {
 		return nil, err
 	}
 
 	actual, _ := setDescriptorCache.LoadOrStore(setStr, descriptor)
-	return actual.(*setDescriptor), nil
+	return actual.(*SetDomain), nil
 }
 
-func buildSetDescriptor(setStr string) (*setDescriptor, error) {
+// NewSetDomain parses a definition without retaining it in the runtime cache.
+func NewSetDomain(setStr string) (*SetDomain, error) {
 	if len(setStr) == 0 {
 		return nil, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: set define is empty %v", setStr)
 	}
@@ -139,7 +141,7 @@ func buildSetDescriptor(setStr string) (*setDescriptor, error) {
 		validBitmap |= bit
 	}
 
-	return &setDescriptor{
+	return &SetDomain{
 		values:             values,
 		valueToBit:         valueToBit,
 		normalizedToOrigin: normalizedToOrigin,
@@ -147,7 +149,8 @@ func buildSetDescriptor(setStr string) (*setDescriptor, error) {
 	}, nil
 }
 
-func (d *setDescriptor) parseName(name string) (uint64, bool) {
+// ParseMembers matches names without interpreting an unmatched numeric string as a bitmap.
+func (d *SetDomain) ParseMembers(name string) (uint64, bool) {
 	if len(name) == 0 {
 		return 0, true
 	}
@@ -164,15 +167,17 @@ func (d *setDescriptor) parseName(name string) (uint64, bool) {
 	return setBits, true
 }
 
-func (d *setDescriptor) parseValue(bits uint64) (uint64, error) {
+// ParseValue validates a bitmap against the declared members.
+func (d *SetDomain) ParseValue(bits uint64) (uint64, error) {
 	if bits&^d.validBitmap != 0 {
 		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL set failed: value %d overflow set boundary %d", bits, d.validBitmap)
 	}
 	return bits, nil
 }
 
-func (d *setDescriptor) bitsToString(bits uint64) (string, error) {
-	if bits, err := d.parseValue(bits); err != nil {
+// FormatValue renders a validated bitmap as its member labels.
+func (d *SetDomain) FormatValue(bits uint64) (string, error) {
+	if bits, err := d.ParseValue(bits); err != nil {
 		return "", err
 	} else {
 		builder := strings.Builder{}
