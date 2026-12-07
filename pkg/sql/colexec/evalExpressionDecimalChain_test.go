@@ -341,3 +341,88 @@ func TestDecimalSingleNodeSkipsWideningCast(t *testing.T) {
 		require.Zero(t, value.Length())
 	}
 }
+
+// EvalNarrow's int64 result comes from the expression's accounted pool: the
+// account admits or refuses it like any expression result, a chunk that does
+// not fit releases it before the caller evaluates the declared types, and
+// ResetForNextQuery releases it.
+func TestDecimalChainNarrowResultAccounted(t *testing.T) {
+	const rows = 8192
+	for _, tc := range []struct {
+		name  string
+		limit uint64
+	}{{"refused", 16 << 10}, {"admitted", 1 << 20}} {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := testutil.NewProcess(t)
+			t.Cleanup(proc.Free)
+			registry, err := mpool.NewAllocationAccountRegistry(1, 64)
+			require.NoError(t, err)
+			account, err := registry.Open(tc.limit)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				require.Zero(t, account.Snapshot().Used)
+				account.Seal()
+				_, err := registry.Finalize(account)
+				require.NoError(t, err)
+			})
+			selection, err := proc.Mp().WithAccount(account, 1, 1, mpool.AllocationCapacityClassDefault)
+			require.NoError(t, err)
+			ex, err := newTestDecimalAggregateExecutorWithAllocation(proc, decimalChargeTestPlan(t, proc), selection)
+			require.NoError(t, err)
+			t.Cleanup(ex.Free)
+			chain, ok := ex.(*decimalChainExecutor)
+			require.True(t, ok)
+			require.NotNil(t, chain.narrow)
+			input := batch.NewWithSize(3)
+			t.Cleanup(func() { input.Clean(proc.Mp()) })
+			for col, value := range []types.Decimal64{10000, 5, 8} {
+				input.Vecs[col] = vector.NewVec(types.New(types.T_decimal64, 15, 2), proc.Mp())
+				for i := 0; i < rows; i++ {
+					require.NoError(t, vector.AppendFixed(input.Vecs[col], value, false, proc.Mp()))
+				}
+			}
+			input.SetRowCount(rows)
+			before := account.Snapshot().Used
+
+			vals, ok, err := chain.EvalNarrow(proc, []*batch.Batch{input})
+			if tc.limit < rows*8 {
+				require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
+				require.False(t, ok)
+				require.Nil(t, chain.narrowOut)
+				require.Equal(t, before, account.Snapshot().Used)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Len(t, vals, rows)
+			require.Equal(t, int64(102_600_000), vals[0]) // 100.00 * (1 - 0.05) * (1 + 0.08) = 102.600000
+			requireAccountCovers(t, account, chain.narrowOut)
+			// The next batch reuses the buffer.
+			held := account.Snapshot().Used
+			_, ok, err = chain.EvalNarrow(proc, []*batch.Batch{input})
+			require.NoError(t, err)
+			require.True(t, ok)
+			require.Equal(t, held, account.Snapshot().Used)
+
+			// A row outside int64 sends the batch to the declared types, and
+			// the int64 buffer is released first.
+			max15 := types.Decimal64(999_999_999_999_999)
+			vector.MustFixedColNoTypeCheck[types.Decimal64](input.Vecs[0])[rows-1] = max15
+			vector.MustFixedColNoTypeCheck[types.Decimal64](input.Vecs[1])[rows-1] = -max15
+			_, ok, err = chain.EvalNarrow(proc, []*batch.Batch{input})
+			require.NoError(t, err)
+			require.False(t, ok)
+			require.Nil(t, chain.narrowOut)
+			require.Equal(t, before, account.Snapshot().Used)
+
+			vector.MustFixedColNoTypeCheck[types.Decimal64](input.Vecs[0])[rows-1] = 10000
+			vector.MustFixedColNoTypeCheck[types.Decimal64](input.Vecs[1])[rows-1] = 5
+			_, ok, err = chain.EvalNarrow(proc, []*batch.Batch{input})
+			require.NoError(t, err)
+			require.True(t, ok)
+			ex.ResetForNextQuery()
+			require.Nil(t, chain.narrowOut)
+			require.Equal(t, before, account.Snapshot().Used)
+		})
+	}
+}

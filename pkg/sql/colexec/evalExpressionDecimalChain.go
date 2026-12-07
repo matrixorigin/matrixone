@@ -68,8 +68,11 @@ type decimalChainExecutor struct {
 	// narrowConst holds each constant leaf's coefficient for the int64 path.
 	narrowConst []int64
 	// narrowOut holds EvalNarrow's result, for narrowRows rows; narrowRows
-	// is -1 when it does not hold the last evaluation's result.
-	narrowOut  []int64
+	// is -1 when it does not hold the last evaluation's result. Like the
+	// nodes' scratch it comes from root.m, the expression's accounted pool
+	// when it has one, and lives until a fallback, an error, or the next
+	// query.
+	narrowOut  *vector.Vector
 	narrowRows int
 }
 
@@ -408,6 +411,33 @@ func (e *decimalChainExecutor) releaseScratch() {
 			e.inputs[i].value = nil
 		}
 	}
+	e.releaseNarrowOut()
+}
+
+func (e *decimalChainExecutor) releaseNarrowOut() {
+	e.narrowRows = -1
+	if e.narrowOut != nil {
+		e.narrowOut.Free(e.root.m)
+		e.narrowOut = nil
+	}
+}
+
+// narrowResult returns n int64s of narrowOut, from the accounted pool.
+func (e *decimalChainExecutor) narrowResult(n int) ([]int64, error) {
+	if e.narrowOut == nil {
+		v, err := newExpressionOffHeapVector(types.T_int64.ToType(), e.root.m)
+		if err != nil {
+			return nil, err
+		}
+		e.narrowOut = v
+	}
+	// PreExtend reserves rows past the current length.
+	e.narrowOut.SetLength(0)
+	if err := e.narrowOut.PreExtend(n, e.root.m); err != nil {
+		return nil, err
+	}
+	e.narrowOut.SetLength(n)
+	return vector.MustFixedColNoTypeCheck[int64](e.narrowOut), nil
 }
 func (e *decimalChainExecutor) allocateScratch(rows int) (err error) {
 	defer func() {
@@ -541,13 +571,19 @@ func (e *decimalChainExecutor) EvalNarrow(p *process.Process, b []*batch.Batch) 
 	if ok, err := e.loadLeaves(p, b, n, true); err != nil || !ok {
 		return nil, false, err
 	}
-	if cap(e.narrowOut) < n {
-		e.narrowOut = make([]int64, n)
+	// A refusal of the account is returned like any expression result's,
+	// so the operator's capacity handling applies.
+	out, err := e.narrowResult(n)
+	if err != nil {
+		e.releaseNarrowOut()
+		return nil, false, err
 	}
-	out := e.narrowOut[:n]
 	for start := 0; start < n; start += decimalChainRows {
 		end := min(start+decimalChainRows, n)
 		if !e.narrowChunk(start, end-start, out[start:end]) {
+			// The caller evaluates the declared types instead: do not hold
+			// this buffer beside their result.
+			e.releaseNarrowOut()
 			return nil, false, nil
 		}
 	}
@@ -565,7 +601,7 @@ func (e *decimalChainExecutor) widenLastNarrow() (*vector.Vector, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !function.WidenInt64Chunk(e.narrowOut[:n], out, 0) {
+	if !function.WidenInt64Chunk(vector.MustFixedColNoTypeCheck[int64](e.narrowOut)[:n], out, 0) {
 		return nil, moerr.NewInternalErrorNoCtx("decimal chain result is not a decimal")
 	}
 	return out, nil
