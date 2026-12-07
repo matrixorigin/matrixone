@@ -144,7 +144,7 @@ func TestMetricFallbackDelivery(t *testing.T) {
 				id := uuid.New()
 				file := table.MetricBatchPath("etl:sys/logs/metric-delivery.csv", id)
 				tbl := fixture.tbl
-				writer := etl.NewMetricContentWriter(ctx, tbl, etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(file))), id, nil, nil)
+				writer := etl.NewMetricContentWriter(ctx, tbl, etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(file))), id, nil, nil, nil)
 				writer.SetBuffer(bytes.NewBufferString(fixture.csv), nil)
 
 				expectMetricLoad(mock, tbl, id, fixture.csv, false)

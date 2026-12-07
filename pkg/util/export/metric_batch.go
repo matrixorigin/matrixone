@@ -57,13 +57,14 @@ var (
 const metricFileHeaderSize = len(uuid.Nil) + 8
 
 const (
-	maxMetricUploadsInFlight  = 4
-	maxMetricNewUploads       = maxMetricUploadsInFlight - 1
-	maxMetricPendingFiles     = 16
-	maxMetricPendingBytes     = 4 << 20
-	metricUploadRetryInterval = 250 * time.Millisecond
-	metricUploadRetryTimeout  = 10 * time.Second
-	metricDrainIdleTimeout    = 10 * time.Second
+	maxMetricUploadsInFlight     = 4
+	maxMetricNewUploads          = maxMetricUploadsInFlight - 1
+	maxMetricPendingFiles        = 16
+	maxMetricPendingBytes        = 4 << 20
+	metricUploadRetryInterval    = 250 * time.Millisecond
+	metricUploadRetryTimeout     = 10 * time.Second
+	metricDrainIdleTimeout       = 10 * time.Second
+	metricShutdownHandoffTimeout = 10 * time.Second
 )
 
 type metricPublisher struct {
@@ -107,6 +108,7 @@ type metricFileWriter struct {
 	path         string
 	publisher    *metricPublisher
 	collectorCtx context.Context
+	stopping     <-chan struct{}
 }
 
 type metricUpload struct {
@@ -124,7 +126,18 @@ func (u *metricUpload) wait(ctx context.Context) error {
 }
 
 func (w *metricFileWriter) WriteString(payload string) (int, error) {
-	if err := w.upload(w.ctx, payload, false); err != nil {
+	ctx, collectorCtx := w.ctx, w.collectorCtx
+	select {
+	case <-w.stopping:
+		// An in-flight SQL write can return after the drain has canceled the
+		// pipe. Give CSV a fresh deadline and wait for storage within it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), metricShutdownHandoffTimeout)
+		defer cancel()
+		collectorCtx = nil
+	default:
+	}
+	if err := w.upload(ctx, collectorCtx, payload, false); err != nil {
 		return 0, err
 	}
 	return len(payload), nil
@@ -133,17 +146,14 @@ func (w *metricFileWriter) WriteString(payload string) (int, error) {
 // Sequence zero with no CSV data is reserved for cleanup of acknowledged
 // SQL commits. It uses the same path the writer would use for fallback.
 func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
-	return w.upload(ctx, "", true)
+	return w.upload(ctx, nil, "", true)
 }
 
-func (w *metricFileWriter) upload(ctx context.Context, payload string, confirmation bool) error {
+func (w *metricFileWriter) upload(ctx, uploadCtx context.Context, payload string, confirmation bool) error {
 	p := w.publisher
-	uploadCtx := ctx
-	async := w.collectorCtx != nil && !confirmation
-	if async {
-		// Admission can expire while the collector is flushing its pipe.
-		// Accepted CSVs keep the publisher alive through its own drain.
-		uploadCtx = w.collectorCtx
+	async := uploadCtx != nil
+	if !async {
+		uploadCtx = ctx
 	}
 	for {
 		p.mu.Lock()

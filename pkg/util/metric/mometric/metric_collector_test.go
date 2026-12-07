@@ -16,6 +16,7 @@ package mometric
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/csv"
 	"errors"
 	"fmt"
@@ -29,10 +30,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/google/uuid"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	pb "github.com/matrixorigin/matrixone/pkg/pb/metric"
 	"github.com/matrixorigin/matrixone/pkg/util/export"
 	"github.com/matrixorigin/matrixone/pkg/util/export/etl"
+	dbholder "github.com/matrixorigin/matrixone/pkg/util/export/etl/db"
 	"github.com/matrixorigin/matrixone/pkg/util/export/table"
 	ie "github.com/matrixorigin/matrixone/pkg/util/internalExecutor"
 	"github.com/matrixorigin/matrixone/pkg/util/metric"
@@ -723,4 +728,137 @@ func TestFSCollectorStopsWhenUploadsMakeNoProgress(t *testing.T) {
 		synctest.Wait()
 		require.Empty(t, fs.written)
 	})
+}
+
+func TestFSCollectorShutdownWithSQLWriter(t *testing.T) {
+	for _, inFlight := range []bool{true, false} {
+		name := "queued"
+		if inFlight {
+			name = "in_flight"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				dbholder.SetDBConn(nil)
+				dbholder.SetSQLWriterDBUser("metric-shutdown-test", "")
+				defer dbholder.SetSQLWriterDBAddressFunc(dbholder.GetSQLWriterDBAddressFunc())
+				sqlStarted := make(chan struct{}, 2)
+				dbholder.SetSQLWriterDBAddressFunc(func(sqlCtx context.Context, _ bool) (string, error) {
+					sqlStarted <- struct{}{}
+					<-sqlCtx.Done()
+					// Connection setup returns its timeout after shutdown
+					// has canceled the original collector context.
+					time.Sleep(time.Second)
+					return "", sqlCtx.Err()
+				})
+
+				base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+				require.NoError(t, err)
+				fs := &metricCollectorSlowWrites{
+					FileService: base,
+					started:     make(chan string, 1),
+					written:     make(chan string, 1),
+				}
+				threshold := 100
+				if inFlight {
+					threshold = 1
+				}
+				factory := export.GetWriterFactory(fs, "node", "CN", true)
+				collector := newMetricFSCollector(factory, WithSqlWorkerNum(1),
+					WithMetricThreshold(threshold), WithFlushInterval(time.Hour))
+				require.True(t, collector.Start(ctx))
+				ts := time.Now().UnixMicro()
+				require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+					Name: "shutdown_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+					Metric: []*pb.Metric{
+						{Counter: &pb.Counter{Value: 3}, Collecttime: ts},
+						{Counter: &pb.Counter{Value: 7}, Collecttime: ts},
+					},
+				}}))
+				synctest.Wait()
+				if inFlight {
+					require.Len(t, sqlStarted, 1)
+				}
+				done, stopped := collector.Stop(true)
+				require.True(t, stopped)
+				select {
+				case <-done:
+				case <-time.After(25 * time.Second):
+					t.Fatal("collector did not finish its shutdown handoff")
+				}
+				synctest.Wait()
+				require.Len(t, fs.written, 1, "shutdown must keep the original accepted batch")
+				if !inFlight {
+					require.Empty(t, sqlStarted, "shutdown must skip SQL for a queued batch")
+				}
+
+				file := <-fs.written
+				vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+				require.NoError(t, base.Read(ctx, &vec))
+				defer vec.Release()
+				wire := vec.Entries[0].Data
+				const headerSize = 16 + 8
+				require.Greater(t, len(wire), headerSize)
+				wantCSV := fmt.Sprintf("shutdown_metric,%s,3,node,CN,sys,0,\nshutdown_metric,%s,7,node,CN,sys,0,\n",
+					localTimeStr(ts), localTimeStr(ts))
+				require.Equal(t, wantCSV, string(wire[headerSize:]))
+				assertShutdownMetricReplay(t, ctx, base, file, wire)
+			})
+		})
+	}
+}
+
+func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservice.FileService, file string, wire []byte) {
+	t.Helper()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	dbholder.SetDBConn(db)
+	defer func() {
+		dbholder.SetDBConn(nil)
+		_ = db.Close()
+	}()
+	id, ok := table.MetricBatchID(file)
+	require.True(t, ok)
+	publisher, err := uuid.FromBytes(wire[:16])
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), binary.BigEndian.Uint64(wire[16:24]))
+	merge, err := export.NewMerge(ctx, "", export.WithFileService(fs), export.WithTable(SingleMetricTable))
+	require.NoError(t, err)
+	defer merge.Stop()
+	for attempt := range 2 {
+		if attempt > 0 {
+			require.NoError(t, fs.Write(ctx, fileservice.IOVector{
+				FilePath: file, Entries: []fileservice.IOEntry{{Size: int64(len(wire)), Data: wire}},
+			}))
+		}
+		mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^insert into system_metrics.metric_file_progress").WithArgs(publisher.String(), 0).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("^select first_seq, last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), 1).
+			WillReturnRows(sqlmock.NewRows([]string{"first_seq", "last_seq"}).AddRow(0, attempt))
+		if attempt == 0 {
+			mock.ExpectExec("^insert into system_metrics.metric_batch_receipt").WithArgs(id.String(), id.String()).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery("^SELECT @@session.max_allowed_packet, @@session.sql_mode").
+				WillReturnRows(sqlmock.NewRows([]string{"limit", "mode"}).AddRow(1<<20, ""))
+			query := "LOAD DATA INLINE FORMAT='csv', DATA='" + string(wire[24:]) + "' INTO TABLE " + SingleMetricTable.GetIdentify() + " FIELDS TERMINATED BY ','"
+			mock.ExpectExec(regexp.QuoteMeta(query)).WillReturnResult(sqlmock.NewResult(0, 2))
+			mock.ExpectQuery("^select last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), 2).
+				WillReturnRows(sqlmock.NewRows([]string{"last_seq"}))
+			mock.ExpectExec("^update system_metrics.metric_file_progress").WithArgs(1, publisher.String(), 0).
+				WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		mock.ExpectExec("^COMMIT$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("^insert into system_metrics.metric_file_progress").WithArgs(publisher.String(), -1).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("^delete from system_metrics.metric_batch_receipt").WithArgs(id.String()).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("^COMMIT$").WillReturnResult(sqlmock.NewResult(0, 0))
+		require.NoError(t, merge.Main(ctx))
+		_, err = fs.StatFile(ctx, file)
+		require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileNotFound))
+		require.NoError(t, mock.ExpectationsWereMet())
+	}
 }

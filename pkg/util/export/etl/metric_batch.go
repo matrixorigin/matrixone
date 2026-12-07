@@ -86,8 +86,17 @@ func (f *SQLFlusher) flushMetricBatch(parent context.Context, data []byte, id uu
 		select {
 		case origin.slot <- struct{}{}:
 			defer func() { <-origin.slot }()
+		case <-f.metricCollectorStopping:
+			return errBackOff
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		// Stop can win while a writer waits for the slot. Recheck even
+		// when both the slot and the stop signal became ready together.
+		select {
+		case <-f.metricCollectorStopping:
+			return errBackOff
+		default:
 		}
 		publisher = origin.publisher
 	}

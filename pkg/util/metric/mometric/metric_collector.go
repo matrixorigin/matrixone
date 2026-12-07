@@ -261,6 +261,8 @@ type metricFSCollector struct {
 	lifecycleMu   sync.Mutex
 	metricPipe    metricCollectorPipe
 	cuPipe        metricCollectorPipe
+	stopping      <-chan struct{}
+	beginStop     context.CancelFunc
 	writerFactory table.WriterFactory
 	opts          collectorOpts
 }
@@ -272,12 +274,23 @@ func (c *metricFSCollector) Start(ctx context.Context) bool {
 		return false
 	}
 	c.cuPipe.start(ctx)
+	stopping, beginStop := context.WithCancel(context.Background())
+	c.stopping, c.beginStop = stopping.Done(), beginStop
 	return true
 }
 
 func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	if c.beginStop == nil {
+		return nil, false
+	}
+	if graceful {
+		// Close SQL admission before either pipe flushes its queued batches.
+		// In-flight SQL retains its existing connection/transaction deadline.
+		c.beginStop()
+	}
+	c.beginStop = nil
 	metricDone, stopped := c.metricPipe.Stop(graceful)
 	if !stopped {
 		return nil, false
@@ -426,15 +439,16 @@ func (s *mfsetETL) GetBatch(ctx context.Context, _ *bytes.Buffer) *table.RowRequ
 		if writer == nil {
 			factory := s.collector.writerFactory
 			if submitter, ok := factory.(interface {
-				GetMetricCollectorRowWriter(context.Context, context.Context, string, *table.Table, time.Time) table.RowWriter
+				GetMetricCollectorRowWriter(context.Context, context.Context, <-chan struct{}, string, *table.Table, time.Time) table.RowWriter
 			}); ok {
 				s.collector.lifecycleMu.Lock()
 				uploadCtx := s.collector.metricPipe.ctx
 				if s.table == SqlStatementCUTable {
 					uploadCtx = s.collector.cuPipe.ctx
 				}
+				stopping := s.collector.stopping
 				s.collector.lifecycleMu.Unlock()
-				writer = submitter.GetMetricCollectorRowWriter(ctx, uploadCtx, row.GetAccount(), s.table, ts)
+				writer = submitter.GetMetricCollectorRowWriter(ctx, uploadCtx, stopping, row.GetAccount(), s.table, ts)
 			} else {
 				writer = factory.GetRowWriter(ctx, row.GetAccount(), s.table, ts)
 			}

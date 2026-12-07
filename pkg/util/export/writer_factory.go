@@ -131,11 +131,14 @@ func (f *metricWriterFactory) DrainMetricCollector(ctx context.Context, account,
 
 // GetMetricCollectorRowWriter lets the collector hand off fallback CSV
 // ownership after bounded admission. Other callers still wait for storage.
-func (f *metricWriterFactory) GetMetricCollectorRowWriter(ctx, collectorCtx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
+func (f *metricWriterFactory) GetMetricCollectorRowWriter(ctx, collectorCtx context.Context, stopping <-chan struct{}, account string, tbl *table.Table, ts time.Time) table.RowWriter {
 	if !tbl.UsesMetricBatchReceipt() {
 		return f.GetRowWriter(ctx, account, tbl, ts)
 	}
-	return f.metricRowWriter(ctx, collectorCtx, account, tbl, ts)
+	if !f.enableSQL {
+		stopping = nil
+	}
+	return f.metricRowWriter(ctx, collectorCtx, stopping, account, tbl, ts)
 }
 
 func (f *metricWriterFactory) metricPublisher(account, tableName string) *metricPublisher {
@@ -147,20 +150,20 @@ func (f *metricWriterFactory) metricPublisher(account, tableName string) *metric
 	return published.(*metricPublisher)
 }
 
-func (f *metricWriterFactory) metricRowWriter(ctx, collectorCtx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
+func (f *metricWriterFactory) metricRowWriter(ctx, collectorCtx context.Context, stopping <-chan struct{}, account string, tbl *table.Table, ts time.Time) table.RowWriter {
 	// Keep each independently scheduled table/account in its own stream.
 	publisher := f.metricPublisher(account, tbl.Table)
 	batchID := uuid.New()
 	file := &metricFileWriter{
 		ctx: ctx, fs: f.fs,
 		path:      table.SequencedMetricBatchLogPath(account, tbl, ts, batchID),
-		publisher: publisher, collectorCtx: collectorCtx,
+		publisher: publisher, collectorCtx: collectorCtx, stopping: stopping,
 	}
 	cw := etl.NewCSVWriter(ctx, file)
 	if !f.enableSQL {
 		return newWriter(ctx, cw)
 	}
-	writer := newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation))
+	writer := newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation, stopping))
 	if collectorCtx != nil {
 		// A successful SQL write can advance the collector without uploading
 		// anything. The hook also observes successful fallback handoffs.
@@ -174,7 +177,7 @@ func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, ena
 	result := &metricWriterFactory{fs: fs, enableSQL: enableSqlWriter}
 	factory := func(ctx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
 		if tbl.UsesMetricBatchReceipt() {
-			return result.metricRowWriter(ctx, nil, account, tbl, ts)
+			return result.metricRowWriter(ctx, nil, nil, account, tbl, ts)
 		}
 		filePath := cfg.LogsFilePathFactory(account, tbl, ts)
 		cw := etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(filePath)))

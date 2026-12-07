@@ -58,18 +58,19 @@ type ContentWriter struct {
 }
 
 func NewContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher) *ContentWriter {
-	return newContentWriter(ctx, tbl, fileFlusher, uuid.Nil, nil, nil)
+	return newContentWriter(ctx, tbl, fileFlusher, uuid.Nil, nil, nil, nil)
 }
 
-func NewMetricContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error) *ContentWriter {
-	return newContentWriter(ctx, tbl, fileFlusher, id, origin, publishConfirmation)
+func NewMetricContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error, stopping <-chan struct{}) *ContentWriter {
+	return newContentWriter(ctx, tbl, fileFlusher, id, origin, publishConfirmation, stopping)
 }
 
-func newContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error) *ContentWriter {
+func newContentWriter(ctx context.Context, tbl *table.Table, fileFlusher table.Flusher, id uuid.UUID, origin *MetricOrigin, publishConfirmation func(context.Context) error, stopping <-chan struct{}) *ContentWriter {
 	sqlFlusher := NewSQLFlusher(tbl)
 	sqlFlusher.metricBatchID = id
 	sqlFlusher.metricOrigin = origin
 	sqlFlusher.publishConfirmation = publishConfirmation
+	sqlFlusher.metricCollectorStopping = stopping
 	sqlFlusher.ctx = ctx
 	return &ContentWriter{
 		ctx: ctx,
@@ -183,13 +184,14 @@ func (c *ContentWriter) FlushAndClose() (n int, err error) {
 var _ table.Flusher = (*SQLFlusher)(nil)
 
 type SQLFlusher struct {
-	ctx                 context.Context
-	database            string
-	table               string
-	columns             []table.Column
-	metricBatchID       uuid.UUID
-	metricOrigin        *MetricOrigin
-	publishConfirmation func(context.Context) error
+	ctx                     context.Context
+	database                string
+	table                   string
+	columns                 []table.Column
+	metricBatchID           uuid.UUID
+	metricOrigin            *MetricOrigin
+	publishConfirmation     func(context.Context) error
+	metricCollectorStopping <-chan struct{}
 }
 
 func NewSQLFlusher(tbl *table.Table) *SQLFlusher {
