@@ -253,7 +253,6 @@ func TestNormalizeDeleteOldSetValueReusesStoredBitmap(t *testing.T) {
 }
 
 func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
-	ctx := context.Background()
 	enumType := plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b,"}
 	setType := plan.Type{Id: int32(types.T_uint64), Enumvalues: "x,y,z"}
 	yearType := plan.Type{Id: int32(types.T_year)}
@@ -273,12 +272,12 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		{"set label drops invalid member", setType, tree.NewNumVal("x,bad", "x,bad", false, tree.P_char), 0, 1, true},
 		{"set numeric masks unknown bits", setType, tree.NewNumVal(uint64(99), "99", false, tree.P_uint64), 0, 3, true},
 		{"set negative numeric becomes empty", setType, tree.NewNumVal(int64(-1), "-1", false, tree.P_int64), 0, 0, true},
-		{"invalid year becomes zero", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, true},
+		{"invalid year defers to the assignment converter", yearType, tree.NewNumVal("2156", "2156", false, tree.P_char), 0, 0, false},
 		{"valid year uses normal conversion", yearType, tree.NewNumVal("2024", "2024", false, tree.P_char), 0, 0, false},
 		{"null uses normal conversion", enumType, tree.NewNumVal("", "", false, tree.P_null), 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(ctx, tc.value, tc.target)
+			expr, handled, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tc.value, tc.target)
 			require.NoError(t, err)
 			require.Equal(t, tc.handled, handled)
 			if !handled {
@@ -295,9 +294,6 @@ func TestInsertIgnoreMySQLSpecialTypeLiteralHelpers(t *testing.T) {
 		})
 	}
 
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal(int64(2024), "2024", false, tree.P_int64)))
-	require.False(t, mysqlYearLiteralIsValid(tree.NewNumVal(uint64(^uint64(0)), "18446744073709551615", false, tree.P_uint64)))
-	require.True(t, mysqlYearLiteralIsValid(tree.NewNumVal("ignored", "ignored", false, tree.P_hexnum)))
 	require.Equal(t, uint64(7), mysqlSetValidBitmap("x,y,z"))
 	require.Equal(t, ^uint64(0), mysqlSetValidBitmap(strings.Repeat("x,", types.MaxSetMembers-1)+"x"))
 }

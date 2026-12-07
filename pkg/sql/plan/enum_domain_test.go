@@ -109,7 +109,7 @@ func TestEnumDisplayWrapperEncoding(t *testing.T) {
 		}
 	}
 	invalid := plan.Type{Id: int32(types.T_enum), Enumvalues: "x", EnumEncoding: 257}
-	_, _, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(t.Context(), tree.NewNumVal("x", "x", false, tree.P_char), invalid)
+	_, _, err := makeInsertIgnoreMySQLSpecialTypeConstExpr(tree.NewNumVal("x", "x", false, tree.P_char), invalid)
 	require.Error(t, err)
 }
 
