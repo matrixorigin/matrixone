@@ -546,10 +546,10 @@ partitions routes its centroid search on the CPU (`ivfflat/plan_reader.go`).
   not. The NULL-candidate scan of #33597 is reverted (#33768). Without `BY RANK` the rule keys on
   the index existing for the column and metric, not on the plan the optimizer picks, so the
   rows do not depend on statistics. A query that no index can serve keeps SQL semantics.
-- 2026-12-07 (#28988, #31111, #34027, #34029): only `auto` promises a full page; the
-  default stays `post` on every vector index. `post` is one index search on every index,
-  IVF-Flat included: the IVF-Flat empty-page `force` fallback of explicit `post` with a
-  filter on an INCLUDE column (#29204) is removed, so an empty `post` page is returned as is.
+- 2026-12-07 (#34029): `post` is one index search on every index, IVF-Flat included: the
+  IVF-Flat empty-page `force` fallback of explicit `post` with a filter on an INCLUDE column
+  (#29204) is removed, so an empty `post` page is returned as is. The default and `auto` are
+  redesigned to decide from the selectivity first (#34036).
 - Accepted costs: members without an index entry (NULL vectors, rows not yet indexed) make an
   hnsw, cagra or ivfpq `iterative` search widen to its cap; a cagra or ivfpq `iterative`
   search does not see a delete made between its rounds; the first ivfflat round is not capped
