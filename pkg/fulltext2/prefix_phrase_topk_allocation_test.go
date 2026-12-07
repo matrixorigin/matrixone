@@ -78,6 +78,20 @@ func TestPrefixPhraseHighFanoutAllocation(t *testing.T) {
 	}
 }
 
+func TestPrefixPhraseWideParallelAllocation(t *testing.T) {
+	const fanout, segments = 8192, 4
+	idx := loadedPrefixPhraseCorpus(t, segments, fanout, fanout)
+	idx.threadsSearch = segments
+	prefix := phraseSlot{term: "fan", star: true, off: 4}
+	for _, slots := range [][]phraseSlot{{prefix}, {{term: "foo"}, prefix}} {
+		b := measurePrefixPhrase(t, idx, slots, 3, 3)
+		// One 80-byte cursor per expanded term would cost 2.5 MiB across
+		// these segments before accounting for slice growth.
+		require.Less(t, b, int64(1536<<10))
+		t.Logf("wide parallel query %v: %d B/op", slots, b)
+	}
+}
+
 func measurePrefixPhrase(t *testing.T, idx *Index, slots []phraseSlot, k, want int) int64 {
 	t.Helper()
 	result := testing.Benchmark(func(b *testing.B) {

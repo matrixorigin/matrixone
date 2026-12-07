@@ -699,6 +699,18 @@ func (idx *Index) collectPhraseTopK(slots []phraseSlot, algo ScoreAlgo, k int, f
 	top := &phraseTopK{k: int(min(int64(k), idx.globalN)), algo: algo, avg: idx.globalAvgDocLen}
 	nseg := len(idx.segments)
 	workers := min(nseg, int(vectorindex.GetConcurrency(int64(idx.threadsSearch))))
+	prefixSlots := 0
+	for _, slot := range slots {
+		if slot.star {
+			prefixSlots++
+		}
+	}
+	if prefixSlots != 0 {
+		// Bound concurrent prefix scratch across segments. A query with more
+		// prefix slots than the budget still runs, one segment at a time.
+		const concurrentPrefixSlots = 16
+		workers = min(workers, max(1, concurrentPrefixSlots/prefixSlots))
+	}
 	if workers <= 1 {
 		for si := range idx.segments {
 			idx.collectPhraseSegment(top, si, slots, filter, top.offer)

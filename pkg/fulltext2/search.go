@@ -381,6 +381,14 @@ func (s *Segment) visitPhrase(slots []phraseSlot, visit func(int64, int)) {
 	for i, sl := range slots {
 		if sl.star {
 			c := s.newPrefixSlotCursor(sl.term)
+			if c.wide {
+				wide := s.newWidePrefixCursor(sl.term, c.terms)
+				if wide.df == 0 {
+					return
+				}
+				cursors[i] = phraseCursorSlot{wide, sl, wide.df, i}
+				continue
+			}
 			if len(c.subs) == 0 {
 				return
 			}
@@ -495,7 +503,7 @@ func (s *Segment) phrasePositionAnchor(cursors []phraseCursorSlot) int {
 	best, bestDF := 0, math.MaxInt
 	for i, c := range cursors {
 		df := c.df
-		if c.slot.star {
+		if _, narrow := c.phraseDocCursor.(*prefixSlotCursor); narrow {
 			prefix := s.newPrefixSlotCursor(c.slot.term)
 			df = 0
 			for prefix.currentDoc() != math.MaxInt64 {

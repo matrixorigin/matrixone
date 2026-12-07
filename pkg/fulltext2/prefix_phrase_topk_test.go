@@ -240,6 +240,71 @@ func TestPrefixPhraseDuplicatePositionsKeepLegacyTF(t *testing.T) {
 	}
 }
 
+func TestPrefixPhraseWideExpansionParity(t *testing.T) {
+	const docs = prefixPositionWindow + 80
+	idx := loadedPrefixPhraseCorpus(t, 3, docs, docs)
+	prefix := phraseSlot{term: "fan", star: true, off: 4}
+	for _, seg := range idx.segments {
+		c := seg.newPrefixSlotCursor(prefix.term)
+		require.True(t, c.wide)
+		require.Empty(t, c.subs)
+	}
+	// Include one nonmatching document so IDF is nonzero, and filter to a
+	// match beyond the first position window without changing corpus DF.
+	b := NewBuilder("wide-prefix-miss", int32(types.T_int64), WithIncludeTypes([]int32{int32(types.T_varchar)}))
+	b.SetDoc(int64(3*docs), []WordPos{{Word: "other"}}, []any{[]byte("miss")})
+	miss, err := b.Finish()
+	require.NoError(t, err)
+	idx = NewIndex(append(idx.segments, miss), nil)
+	pk, err := encodePk(int32(types.T_int64), int64(3*docs-1))
+	require.NoError(t, err)
+	filter := &prefilter{docFilter: noAllocMembershipFilter{target: pk}}
+	for _, slots := range [][]phraseSlot{
+		{prefix},
+		{{term: "foo"}, prefix},
+		{{term: "fo", star: true}, prefix},
+	} {
+		for _, algo := range []ScoreAlgo{BM25, TfIdf} {
+			for _, pf := range []*prefilter{nil, filter} {
+				want, df := legacyPrefixPhraseTopK(idx, slots, algo, math.MaxInt32, pf)
+				require.Equal(t, 3*docs, df)
+				require.NotEmpty(t, want)
+				require.Positive(t, want[0].Score)
+				if pf != nil {
+					require.Equal(t, []any{int64(3*docs - 1)}, pkslice(want))
+				}
+				for _, threads := range []int{1, 4} {
+					idx.threadsSearch = threads
+					require.Equal(t, df, idx.collectPhraseTopK(slots, algo, 3, pf).df)
+					requireExactPhraseTopK(t, idx.SearchPhrase(slots, algo, 3, pf), want, 3)
+				}
+			}
+		}
+	}
+}
+
+func TestPrefixPhraseWideExpansionDuplicatePositions(t *testing.T) {
+	b := NewBuilder("wide-prefix-dup", int32(types.T_int64))
+	extra := make([]WordPos, 0, maxPrefixPostingCursors+1)
+	for i := range maxPrefixPostingCursors {
+		extra = append(extra, WordPos{Word: fmt.Sprintf("bar%05d", i), Pos: int32(i)})
+	}
+	extra = append(extra, WordPos{Word: "barn", Pos: 5})
+	b.SetDoc(int64(0), []WordPos{{Word: "foo"}, {Word: "barge", Pos: 4}, {Word: "barn", Pos: 4}}, nil)
+	b.SetDoc(int64(1), extra, nil)
+	b.SetDoc(int64(2), []WordPos{{Word: "foo"}}, nil)
+	b.SetDoc(int64(3), []WordPos{{Word: "foo"}}, nil)
+	seg, err := b.Finish()
+	require.NoError(t, err)
+	slots := []phraseSlot{{term: "foo"}, {term: "bar", star: true, off: 4}}
+	for _, s := range []*Segment{seg, roundtrip(t, seg)} {
+		require.True(t, s.newPrefixSlotCursor("bar").wide)
+		want := []docTf{{ord: 0, tf: 2}}
+		require.Equal(t, want, s.matchPhraseFallback(slots))
+		require.Equal(t, want, s.matchPhrase(slots))
+	}
+}
+
 func TestPrefixPhraseSkipsCorruptDirectory(t *testing.T) {
 	build, err := BuildSegmentFromDocsParser("bad-prefix", int32(types.T_int64), []Doc{
 		{int64(1), []byte("foo bark")}, {int64(2), []byte("foo barn")}, {int64(3), []byte("other")},
@@ -426,6 +491,7 @@ func BenchmarkPrefixPhraseTopK(b *testing.B) {
 	const segments, k = 8, 10
 	common := loadedPrefixPhraseCorpus(b, segments, 4096, 0)
 	high := loadedPrefixPhraseCorpus(b, segments, 4096, 1024)
+	wide := loadedPrefixPhraseCorpus(b, segments, 8192, 8192)
 	for _, tc := range []struct {
 		name  string
 		idx   *Index
@@ -435,6 +501,8 @@ func BenchmarkPrefixPhraseTopK(b *testing.B) {
 		{"selective", common, []phraseSlot{{term: "rare"}, {term: "bar", star: true, off: 5}}},
 		{"broad", common, []phraseSlot{{term: "foo"}, {term: "bar", star: true, off: 4}}},
 		{"high_fanout", high, []phraseSlot{{term: "foo"}, {term: "fan", star: true, off: 4}}},
+		{"wide_lone", wide, []phraseSlot{{term: "fan", star: true}}},
+		{"wide_embedded", wide, []phraseSlot{{term: "foo"}, {term: "fan", star: true, off: 4}}},
 	} {
 		for _, threads := range []int{1, segments} {
 			b.Run(fmt.Sprintf("%s/stream/%dT", tc.name, threads), func(b *testing.B) {

@@ -367,10 +367,14 @@ forced to *converge* on the anchor's current doc — the opposite of WAND.
 
 So `AGAINST('brown fox')` matches doc 8 ("brown fox") but **not** a doc containing "fox … brown"
 out of order — the offset check (`phraseSlot.off`) is what makes it a phrase, not a bag. Positions
-are decoded **only** for docs that survive the doc-level intersection. A prefix slot merges
-the ordered postings of its matching terms with a min-heap of compact cursors. A lone prefix
-uses document presence as TF and skips position decoding. Segment workers count live matches
-before applying WHERE and share a single Top-K heap. Final results resolve PK and INCLUDE values.
+are normally decoded only for docs that survive the doc-level intersection. A prefix slot merges
+postings with a min-heap of up to 1,024 compact cursors. Wider expansions use one bit per segment
+document and replay postings when a positional match needs it. Each replay buffers positions for
+up to 4,096 documents and targets at most 64 Ki indexed tokens, admitting one document at minimum.
+A lone prefix uses document presence as TF and skips position decoding. Parallel search admits
+up to 16 active prefix slots across workers and runs serially for phrases with more slots.
+Workers count live matches before applying WHERE and share a single Top-K heap. Final results
+resolve PK and INCLUDE values.
 
 ### Boolean AND / MUST / MUST-NOT — `searchBooleanFull` (`boolean.go`)
 

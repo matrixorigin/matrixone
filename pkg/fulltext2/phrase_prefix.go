@@ -17,6 +17,7 @@ package fulltext2
 import (
 	"encoding/binary"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 
@@ -43,40 +44,35 @@ type prefixSlotCursor struct {
 	df         int
 	posDoc     int64
 	posScratch []int32
+	wide       bool
 }
+
+const maxPrefixPostingCursors = 1024
 
 func (s *Segment) newPrefixSlotCursor(prefix string) *prefixSlotCursor {
 	c := &prefixSlotCursor{seg: s, posDoc: -1}
 	if s.dict == nil {
 		c.terms = s.PrefixRange(prefix)
-		c.subs = make([]prefixPostingCursor, 0, len(c.terms))
-		for i, term := range c.terms {
-			if tp := s.terms[term]; tp != nil {
-				c.add(prefixPostingCursor{curDoc: -1, source: i, df: tp.df()}, tp)
-			}
+		c.subs = make([]prefixPostingCursor, 0, min(len(c.terms), maxPrefixPostingCursors))
+	}
+	ok := s.forEachPrefixCursor(prefix, c.terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+		sub.skipTo(s, tp, 0)
+		if sub.curDoc == math.MaxInt64 {
+			return true
 		}
-	} else {
-		it, ok, err := s.dict.prefixIter(prefix)
-		if err != nil || !ok {
-			return c
+		if len(c.subs) == maxPrefixPostingCursors {
+			c.wide = true
+			return false
 		}
-		defer func() { _ = it.Close() }()
-		for {
-			_, off := it.Current()
-			if r, ok := s.validatedPhraseDirectoryAt(off); ok {
-				c.add(prefixPostingCursor{
-					curDoc: -1, df: r.df, source: len(s.ranking) - len(r.ranking),
-					docEnd: len(s.blocks) - len(r.blocks), posEnd: len(s.positions) - len(r.positions),
-				}, nil)
-			}
-			if err := it.Next(); err == vellum.ErrIteratorDone {
-				break
-			} else if err != nil {
-				// Match forEachPrefixPosting's all-or-nothing iterator error.
-				c.subs, c.df = nil, 0
-				return c
-			}
-		}
+		c.subs = append(c.subs, sub)
+		// Saturate before adding to avoid overflow and cap the estimate at N.
+		maxDF := min(s.N, int64(math.MaxInt))
+		c.df += int(min(int64(sub.df), maxDF-int64(c.df)))
+		return true
+	})
+	if !ok || c.wide {
+		c.subs, c.df = nil, 0
+		return c
 	}
 	for i := len(c.subs)/2 - 1; i >= 0; i-- {
 		c.siftDown(i)
@@ -84,15 +80,34 @@ func (s *Segment) newPrefixSlotCursor(prefix string) *prefixSlotCursor {
 	return c
 }
 
-func (c *prefixSlotCursor) add(sub prefixPostingCursor, tp *termPostings) {
-	sub.skipTo(c.seg, tp, 0)
-	if sub.curDoc == math.MaxInt64 {
-		return
+// forEachPrefixCursor visits fresh, unadvanced postings. False from visit stops
+// enumeration early. A dictionary error invalidates a complete scan.
+func (s *Segment) forEachPrefixCursor(prefix string, terms []string, visit func(prefixPostingCursor, *termPostings) bool) bool {
+	if s.dict == nil {
+		for i, term := range terms {
+			if tp := s.terms[term]; tp != nil && !visit(prefixPostingCursor{curDoc: -1, source: i, df: tp.df()}, tp) {
+				break
+			}
+		}
+		return true
 	}
-	c.subs = append(c.subs, sub)
-	// Saturate before adding to avoid overflow and cap the estimate at N.
-	maxDF := min(c.seg.N, int64(math.MaxInt))
-	c.df += int(min(int64(sub.df), maxDF-int64(c.df)))
+	it, ok, err := s.dict.prefixIter(prefix)
+	if err != nil || !ok {
+		return err == nil
+	}
+	defer func() { _ = it.Close() }()
+	for {
+		_, off := it.Current()
+		if r, ok := s.validatedPhraseDirectoryAt(off); ok && !visit(prefixPostingCursor{
+			curDoc: -1, df: r.df, source: len(s.ranking) - len(r.ranking),
+			docEnd: len(s.blocks) - len(r.blocks), posEnd: len(s.positions) - len(r.positions),
+		}, nil) {
+			return true
+		}
+		if err := it.Next(); err != nil {
+			return err == vellum.ErrIteratorDone
+		}
+	}
 }
 
 func (c *prefixSlotCursor) currentDoc() int64 {
@@ -251,12 +266,14 @@ func (c *prefixSlotCursor) appendMatchingPositions(i int, doc int64) int {
 }
 
 func (c *prefixSlotCursor) appendPositions(sub *prefixPostingCursor) {
-	tp := c.posting(sub)
+	c.posScratch = sub.appendPositions(c.seg, c.posting(sub), c.posScratch)
+}
+
+func (sub *prefixPostingCursor) appendPositions(s *Segment, tp *termPostings, dst []int32) []int32 {
 	if tp != nil && tp.positions != nil {
-		c.posScratch = append(c.posScratch, tp.positions[sub.next-1]...)
-		return
+		return append(dst, tp.positions[sub.next-1]...)
 	}
-	data := c.seg.positions
+	data := s.positions
 	if tp != nil {
 		data = tp.posRaw
 	}
@@ -267,9 +284,105 @@ func (c *prefixSlotCursor) appendPositions(sub *prefixPostingCursor) {
 		sub.nextPosSlot++
 	}
 	count, data := docPositionCount(data)
-	start := len(c.posScratch)
-	c.posScratch = slices.Grow(c.posScratch, count)
-	tail, data := decodeDocPositionGaps(data, c.posScratch[start:start+count])
-	c.posScratch = c.posScratch[:start+len(tail)]
+	start := len(dst)
+	dst = slices.Grow(dst, count)
+	tail, data := decodeDocPositionGaps(data, dst[start:start+count])
 	sub.posOff, sub.nextPosSlot = sub.posEnd-len(data), uint8(slot+1)
+	return dst[:start+len(tail)]
+}
+
+// A wide prefix retains one bit per document. For a positional lookup it
+// replays the dictionary over a small ordinal window, keeping positions only
+// within that window. Lone prefixes never request a position window.
+type widePrefixCursor struct {
+	seg    *Segment
+	prefix string
+	terms  []string
+	docs   docBitset
+	doc    int64
+	first  int64
+	window [][]int32
+	df     int
+}
+
+const (
+	prefixPositionWindow = 4096
+	prefixWindowTokens   = 64 * 1024
+)
+
+func (s *Segment) newWidePrefixCursor(prefix string, terms []string) *widePrefixCursor {
+	c := &widePrefixCursor{seg: s, prefix: prefix, terms: terms, docs: newDocBitset(int(s.N)), doc: -1}
+	ok := s.forEachPrefixCursor(prefix, terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+		for sub.skipTo(s, tp, 0); sub.curDoc != math.MaxInt64; sub.skipTo(s, tp, sub.curDoc+1) {
+			c.docs.set(int(sub.curDoc))
+		}
+		return true
+	})
+	if !ok {
+		c.docs = nil
+	}
+	for _, word := range c.docs {
+		c.df += bits.OnesCount64(word)
+	}
+	c.skipTo(0)
+	return c
+}
+
+func (c *widePrefixCursor) currentDoc() int64 { return c.doc }
+func (c *widePrefixCursor) advance()          { c.skipTo(c.doc + 1) }
+
+func (c *widePrefixCursor) skipTo(target int64) {
+	if target <= c.doc {
+		return
+	}
+	c.doc = math.MaxInt64
+	mask := uint64(math.MaxUint64) << (uint(target) & 63)
+	for i := target >> 6; i < int64(len(c.docs)); i++ {
+		if word := c.docs[i] & mask; word != 0 {
+			c.doc = i*64 + int64(bits.TrailingZeros64(word))
+			return
+		}
+		mask = math.MaxUint64
+	}
+}
+
+func (c *widePrefixCursor) positions() []int32 {
+	if c.doc < c.first || c.doc-c.first >= int64(len(c.window)) {
+		if c.window == nil {
+			c.window = make([][]int32, 0, min(int64(prefixPositionWindow), c.seg.N))
+		}
+		// Reuse small lists, but do not carry a large document's positions
+		// into the next window.
+		for i, pos := range c.window {
+			if cap(pos) > 64 {
+				pos = nil
+			}
+			c.window[i] = pos[:0]
+		}
+		c.first = c.doc
+		limit := c.first + min(int64(cap(c.window)), c.seg.N-c.first)
+		// docLen counts indexed tokens. Always admit the first document,
+		// even if it alone exceeds the window's target.
+		end, tokens := c.first+1, int64(c.seg.docLen[c.first])
+		for end < limit {
+			tokens += int64(c.seg.docLen[end])
+			if tokens > prefixWindowTokens {
+				break
+			}
+			end++
+		}
+		c.window = c.window[:end-c.first]
+		// The complete presence pass has already validated the immutable
+		// dictionary. The same range is safe to replay.
+		c.seg.forEachPrefixCursor(c.prefix, c.terms, func(sub prefixPostingCursor, tp *termPostings) bool {
+			for sub.skipTo(c.seg, tp, c.first); sub.curDoc < end; sub.skipTo(c.seg, tp, sub.curDoc+1) {
+				i := sub.curDoc - c.first
+				c.window[i] = sub.appendPositions(c.seg, tp, c.window[i])
+			}
+			return true
+		})
+	}
+	pos := c.window[c.doc-c.first]
+	slices.Sort(pos)
+	return pos
 }
