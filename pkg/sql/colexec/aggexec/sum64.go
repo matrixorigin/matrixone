@@ -41,10 +41,19 @@ type sum64Value interface {
 // seen no value is NULL in the state, which is also its result.
 //
 // An integer sum that leaves its type is an error, as it is for the
-// executor makeAgg builds; a float sum reaches an infinity instead. The
-// loops below sum the rows of a group that follow each other in a register
-// and check only adds to the state: a batch has fewer than 2^31 rows of at
-// most 32 bits, which no 64-bit register sum leaves.
+// executor makeAgg builds; a float sum reaches an infinity instead. That
+// executor adds what a fill holds for a group to the group's sum in one
+// add, so a fill fails when a sum and the fill's rows of its group leave
+// the type together, whatever their order: +10 and -10 for one group cancel
+// even beside a sum that +10 alone would push out. A batch has fewer than
+// 2^31 rows of at most 32 bits, which no 64-bit sum of them leaves, so only
+// the add to the state can.
+//
+// The loops below add rows to the state as they come, without a table of
+// the fill's groups, and let the adds wrap. A wrapped integer sum is still
+// the right one whenever the true one is in the type, so a fill in which no
+// add wrapped is done. Only one in which some add did is looked at again,
+// by fillLeavesType.
 //
 // Integer adds are exact, so their order does not matter. Float adds are
 // not, and a float SUM adds in the order of the executor makeAgg builds:
@@ -219,14 +228,16 @@ func (exec *sum64Exec[A, T]) BatchFill(offset int, groups []uint64, vectors []*v
 	}
 	state := exec.state[0].vecs[0]
 	sums := chunkArr[T](state)
-	var err error
+	var wrapped bool
 	if vec.IsConst() || vec.HasNull() {
-		err = sum64Each(sums, offset, groups, vals, nulls)
+		wrapped = sum64Each(sums, offset, groups, vals, nulls)
 	} else {
-		err = sum64Runs(sums, groups, vals[offset:offset+len(groups)])
+		wrapped = sum64Runs(sums, groups, vals[offset:offset+len(groups)])
 	}
-	if err != nil {
-		return err
+	if wrapped {
+		if err := fillLeavesType(func(group uint64) T { return sums[group] }, offset, groups, vals, nulls); err != nil {
+			return err
+		}
 	}
 	// As in sum128Exec: the groups of this batch that got a value are marked
 	// while some group still has none.
@@ -340,31 +351,59 @@ func (exec *sum64Exec[A, T]) floatFill(offset int, groups []uint64, vec *vector.
 	}
 }
 
-// addTo adds v to sums[group-1] and reports whether that sum left T. The
-// sum is then wrong and the query fails with outOfRange.
+// addTo adds v to sums[group-1] and reports whether the add wrapped.
 func addTo[T sum64Value](sums []T, group uint64, v T) bool {
 	s, out := addSum(sums[group-1], v)
 	sums[group-1] = s
 	return out
 }
 
-// outOfRange is the error of an add of v to sums[group-1] that left T, from
-// the sum it left: an integer add wraps, so it can be taken back.
-func outOfRange[T sum64Value](sums []T, group uint64, v T) error {
-	return sumOutOfRange(sums[group-1]-v, v)
+// fillLeavesType is called after a fill in which some add to the state
+// wrapped. It returns the error of the first group whose sum before the fill
+// and the fill's rows of it leave T together, and nil when every group's
+// sum is in T, in which case the wrapped adds have left the right sums.
+// sum returns the current sum of a zero-based group.
+//
+// The fill's own sum for a group is exact in T, and so is the sum before
+// the fill, which is the current one less it: integer adds wrap around.
+func fillLeavesType[A sum64Arg, T sum64Value](sum func(group uint64) T, offset int, groups []uint64, vals []A, nulls *bitmap.Bitmap) error {
+	constMask := -min(1, len(vals)-1)
+	fills := make(map[uint64]T)
+	var order []uint64
+	for i, group := range groups {
+		row := offset + i
+		if group == GroupNotMatched || nulls.Contains(uint64(row)) {
+			continue
+		}
+		fill, seen := fills[group]
+		if !seen {
+			order = append(order, group)
+		}
+		fills[group] = fill + T(vals[row&constMask])
+	}
+	for _, group := range order {
+		fill := fills[group]
+		before := sum(group-1) - fill
+		if _, out := addSum(before, fill); out {
+			return sumOutOfRange(before, fill)
+		}
+	}
+	return nil
 }
 
-// sum64Runs is sumRuns of sum128Exec for sum64Exec.
-func sum64Runs[A sum64Arg, T sum64Value](sums []T, groups []uint64, vals []A) error {
+// sum64Runs is sumRuns of sum128Exec for sum64Exec. It reports whether an
+// add to the state wrapped.
+func sum64Runs[A sum64Arg, T sum64Value](sums []T, groups []uint64, vals []A) bool {
 	var runGroup uint64
 	var run T
+	wrapped := false
 	i := 0
 	for ; i+4 <= len(groups); i += 4 {
 		a, b, c, d := groups[i], groups[i+1], groups[i+2], groups[i+3]
 		if (a^b)|(a^c)|(a^d) == 0 {
 			if a != runGroup {
 				if runGroup != GroupNotMatched && addTo(sums, runGroup, run) {
-					return outOfRange(sums, runGroup, run)
+					wrapped = true
 				}
 				runGroup, run = a, 0
 			}
@@ -372,42 +411,44 @@ func sum64Runs[A sum64Arg, T sum64Value](sums []T, groups []uint64, vals []A) er
 			continue
 		}
 		if a != GroupNotMatched && addTo(sums, a, T(vals[i])) {
-			return outOfRange(sums, a, T(vals[i]))
+			wrapped = true
 		}
 		if b != GroupNotMatched && addTo(sums, b, T(vals[i+1])) {
-			return outOfRange(sums, b, T(vals[i+1]))
+			wrapped = true
 		}
 		if c != GroupNotMatched && addTo(sums, c, T(vals[i+2])) {
-			return outOfRange(sums, c, T(vals[i+2]))
+			wrapped = true
 		}
 		if d != GroupNotMatched && addTo(sums, d, T(vals[i+3])) {
-			return outOfRange(sums, d, T(vals[i+3]))
+			wrapped = true
 		}
 	}
 	if runGroup != GroupNotMatched && addTo(sums, runGroup, run) {
-		return outOfRange(sums, runGroup, run)
+		wrapped = true
 	}
 	for ; i < len(groups); i++ {
 		if group := groups[i]; group != GroupNotMatched && addTo(sums, group, T(vals[i])) {
-			return outOfRange(sums, group, T(vals[i]))
+			wrapped = true
 		}
 	}
-	return nil
+	return wrapped
 }
 
-// sum64Each is sumEach of sum128Exec for sum64Exec.
-func sum64Each[A sum64Arg, T sum64Value](sums []T, offset int, groups []uint64, vals []A, nulls *bitmap.Bitmap) error {
+// sum64Each is sumEach of sum128Exec for sum64Exec. It reports whether an
+// add to the state wrapped.
+func sum64Each[A sum64Arg, T sum64Value](sums []T, offset int, groups []uint64, vals []A, nulls *bitmap.Bitmap) bool {
 	constMask := -min(1, len(vals)-1)
 	var runGroup uint64
 	var run T
+	wrapped := false
 	for start := 0; start < len(groups); {
 		row := offset + start
 		bit := row & 63
 		word := nulls.Word(row>>6) >> uint(bit)
 		end := min(len(groups), start+64-bit)
 		if word == 0 && constMask != 0 {
-			if err := sum64Runs(sums, groups[start:end], vals[row:offset+end]); err != nil {
-				return err
+			if sum64Runs(sums, groups[start:end], vals[row:offset+end]) {
+				wrapped = true
 			}
 			start = end
 			continue
@@ -422,16 +463,16 @@ func sum64Each[A sum64Arg, T sum64Value](sums []T, offset int, groups []uint64, 
 				continue
 			}
 			if runGroup != GroupNotMatched && addTo(sums, runGroup, run) {
-				return outOfRange(sums, runGroup, run)
+				wrapped = true
 			}
 			runGroup, run = group, v
 		}
 		start = end
 	}
 	if runGroup != GroupNotMatched && addTo(sums, runGroup, run) {
-		return outOfRange(sums, runGroup, run)
+		wrapped = true
 	}
-	return nil
+	return wrapped
 }
 
 // sumChunks is sum64Each for a state of several chunks.
@@ -439,6 +480,7 @@ func (exec *sum64Exec[A, T]) sumChunks(offset int, groups []uint64, vals []A, nu
 	constMask := -min(1, len(vals)-1)
 	var runGroup uint64
 	var run T
+	wrapped := false
 	for i, group := range groups {
 		row := offset + i
 		if group == GroupNotMatched || nulls.Contains(uint64(row)) {
@@ -449,17 +491,34 @@ func (exec *sum64Exec[A, T]) sumChunks(offset int, groups []uint64, vals []A, nu
 			run += v
 			continue
 		}
-		if runGroup != GroupNotMatched {
-			if err := exec.add(runGroup-1, run); err != nil {
-				return err
-			}
+		if runGroup != GroupNotMatched && exec.addWrapping(runGroup-1, run) {
+			wrapped = true
 		}
 		runGroup, run = group, v
 	}
-	if runGroup != GroupNotMatched {
-		return exec.add(runGroup-1, run)
+	if runGroup != GroupNotMatched && exec.addWrapping(runGroup-1, run) {
+		wrapped = true
 	}
-	return nil
+	if !wrapped {
+		return nil
+	}
+	return fillLeavesType(func(group uint64) T {
+		return chunkArr[T](exec.state[group>>aggBatchSizeShift].vecs[0])[group&aggBatchSizeMask]
+	}, offset, groups, vals, nulls)
+}
+
+// addWrapping is add for the rows of a fill: it lets the add wrap and
+// reports whether it did.
+func (exec *sum64Exec[A, T]) addWrapping(group uint64, v T) bool {
+	state := exec.state[group>>aggBatchSizeShift].vecs[0]
+	row := group & aggBatchSizeMask
+	sums := chunkArr[T](state)
+	s, out := addSum(sums[row], v)
+	sums[row] = s
+	if state.IsNull(row) {
+		state.UnsetNull(row)
+	}
+	return out
 }
 
 func (exec *sum64Exec[A, T]) Merge(next AggFuncExec, groupIdx1, groupIdx2 int) error {

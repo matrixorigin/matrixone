@@ -346,6 +346,111 @@ func TestGroupSumOutOfRange(t *testing.T) {
 	}
 }
 
+// TestGroupSumFillAddsAGroupOnce: a fill fails when a group's sum and the
+// fill's rows of that group leave 64 bits together, as on the executor
+// makeAgg builds, which adds a fill's rows of a group in one add. Rows that
+// cancel within the fill therefore do not fail beside a sum that one of them
+// alone would push out, in whatever order the groups of the fill come, and
+// rows that do not cancel still fail, with the sum before the fill and the
+// fill's own sum for the group in the error.
+func TestGroupSumFillAddsAGroupOnce(t *testing.T) {
+	const high, low = int64(math.MaxInt64 - 5), int64(math.MinInt64 + 5)
+	for _, tc := range []struct {
+		name  string
+		start int64
+		rows  []int16 // of group 1, each followed by a zero for group 2
+		err   string
+	}{
+		{"cancel near the maximum", high, []int16{10, -10}, ""},
+		{"cancel near the minimum", low, []int16{-10, 10}, ""},
+		{"cancel after several rows", high, []int16{3, 3, 3, -9, 5, -5}, ""},
+		{"reach the maximum", high, []int16{10, -5}, ""},
+		{"reach the minimum", low, []int16{-10, 5}, ""},
+		{"pass the maximum", high, []int16{10, -4}, "(9223372036854775802 + 6)"},
+		{"pass the minimum", low, []int16{-10, 4}, "(-9223372036854775803 + -6)"},
+		{"pass the maximum without wrapping back", high, []int16{10, 10}, "(9223372036854775802 + 20)"},
+	} {
+		for _, fill := range []string{"runs", "nulls", "chunks", "chunks with nulls"} {
+			t.Run(tc.name+"/"+fill, func(t *testing.T) {
+				mp := mpool.MustNewZero()
+				typ := types.T_int16.ToType()
+				exec, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, typ)
+				require.NoError(t, err)
+				groups := 2
+				if fill == "chunks" || fill == "chunks with nulls" {
+					groups = AggBatchSize + 1
+				}
+				require.NoError(t, exec.GroupGrow(groups))
+				base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
+				require.True(t, ok)
+				state := base.state[0].vecs[0]
+				vector.MustFixedColNoTypeCheck[int64](state)[0] = tc.start
+				state.UnsetNull(0)
+
+				// Group 1 and group 2 alternate, so no two rows of a group
+				// follow each other. A NULL row of group 1 comes first where
+				// the fill has NULLs.
+				vec := vector.NewVec(typ, mp)
+				var ids []uint64
+				sum := tc.start
+				if fill == "nulls" || fill == "chunks with nulls" {
+					require.NoError(t, vector.AppendAny(vec, int16(0), true, mp))
+					ids = append(ids, 1)
+				}
+				for _, v := range tc.rows {
+					require.NoError(t, vector.AppendAny(vec, v, false, mp))
+					require.NoError(t, vector.AppendAny(vec, int16(0), false, mp))
+					ids = append(ids, 1, 2)
+					sum += int64(v)
+				}
+				err = exec.BatchFill(0, ids, []*vector.Vector{vec})
+				vec.Free(mp)
+				if tc.err != "" {
+					require.ErrorContains(t, err, "out of range")
+					require.ErrorContains(t, err, tc.err)
+				} else {
+					require.NoError(t, err)
+					results, ferr := exec.Flush()
+					require.NoError(t, ferr)
+					sums := vector.MustFixedColNoTypeCheck[int64](results[0])
+					require.Equal(t, sum, sums[0])
+					require.Equal(t, int64(0), sums[1])
+					require.False(t, results[0].IsNull(0))
+					require.False(t, results[0].IsNull(1))
+					for _, r := range results {
+						r.Free(mp)
+					}
+				}
+				exec.Free()
+				require.Zero(t, mp.CurrNB())
+			})
+		}
+	}
+
+	// An unsigned sum only grows, so a fill that wraps it has left 64 bits.
+	t.Run("unsigned", func(t *testing.T) {
+		mp := mpool.MustNewZero()
+		typ := types.T_uint32.ToType()
+		exec, err := MakeGroupAgg(mp, AggIdOfSum, false, nil, nil, typ)
+		require.NoError(t, err)
+		require.NoError(t, exec.GroupGrow(2))
+		base, ok := exec.(interface{ singleGroupReuseState() (*aggExec, bool) }).singleGroupReuseState()
+		require.True(t, ok)
+		state := base.state[0].vecs[0]
+		vector.MustFixedColNoTypeCheck[uint64](state)[0] = math.MaxUint64 - 5
+		state.UnsetNull(0)
+		vec := vector.NewVec(typ, mp)
+		for _, v := range []uint32{4, 0, 4, 0} {
+			require.NoError(t, vector.AppendAny(vec, v, false, mp))
+		}
+		err = exec.BatchFill(0, []uint64{1, 2, 1, 2}, []*vector.Vector{vec})
+		vec.Free(mp)
+		require.ErrorContains(t, err, "(18446744073709551610 + 8)")
+		exec.Free()
+		require.Zero(t, mp.CurrNB())
+	})
+}
+
 // TestGroupSumRangeFill: the fill of a range of rows that rollup reuses a
 // single group with adds those rows and no others.
 func TestGroupSumRangeFill(t *testing.T) {
