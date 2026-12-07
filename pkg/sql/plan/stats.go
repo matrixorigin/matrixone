@@ -2995,6 +2995,7 @@ func fixedTypeRetainedBytes(oid types.T) (float64, bool) {
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
 		types.T_float32, types.T_float64,
 		types.T_decimal64, types.T_decimal128, types.T_decimal256,
+		types.T_rune1, types.T_rune2, types.T_rune3, types.T_rune4,
 		types.T_date, types.T_time, types.T_datetime, types.T_timestamp, types.T_year,
 		types.T_uuid, types.T_enum,
 		types.T_TS, types.T_Rowid, types.T_Blockid:
