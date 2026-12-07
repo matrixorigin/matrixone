@@ -269,13 +269,7 @@ func (bs *Batches) copyIntoBatches(
 					return mpool.ErrAllocationAllocatorLimit
 				}
 			}
-			reserve := bs.tailPrealloc(src, rows, allocationLimit)
-			tmp, err = proc.NewBatchFromSrcWithAllocation(src, reserve, selection)
-			if err != nil && reserve > rows && mpool.IsRetryableAllocationCapacity(err) {
-				// The reservation is optional: an account with room for
-				// these rows but not a whole batch grows the batch instead.
-				tmp, err = proc.NewBatchFromSrcWithAllocation(src, rows, selection)
-			}
+			tmp, err = proc.NewBatchFromSrcWithAllocation(src, rows, selection)
 			if err != nil {
 				return err
 			}
@@ -290,25 +284,6 @@ func (bs *Batches) copyIntoBatches(
 		offset += rows
 	}
 	return nil
-}
-
-// tailPrealloc returns the rows to reserve in a new batch that rows of src
-// start. Once the build has filled a batch it is likely to fill this one too,
-// from inputs often far smaller than a batch (a filtered scan yields a few
-// hundred rows a block); reserving the whole batch at once spares growing
-// every column through each doubling. The first batch reserves only its
-// rows, so a small build stays small. Under an allocation limit, the whole
-// batch is reserved only if every column's fixed part fits.
-func (bs *Batches) tailPrealloc(src *batch.Batch, rows int, allocationLimit int64) int {
-	if len(bs.Buf) == 0 || rows >= DefaultBatchSize {
-		return rows
-	}
-	for _, vec := range src.Vecs {
-		if allocationLimit != 0 && int64(vec.GetType().TypeSize())*DefaultBatchSize > allocationLimit {
-			return rows
-		}
-	}
-	return DefaultBatchSize
 }
 
 // appendableRows projects UnionBatch's physical copies, one column at a time.

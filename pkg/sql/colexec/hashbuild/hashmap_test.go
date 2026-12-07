@@ -17,7 +17,6 @@ package hashbuild
 import (
 	"fmt"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -206,15 +205,7 @@ func TestHashmapBuilderAccountedBatchCopyOneByteShortRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Positive(t, probe.Peak)
 	require.Positive(t, metadataPeak)
-	// The copy reserves a whole tail batch where it has room and gives the
-	// reservation up under pressure, so the peak it reaches with room to spare
-	// is more than it needs. Find the least limit that suffices.
-	need := sort.Search(int(probe.Peak)+1, func(limit int) bool {
-		_, _, err := measure(uint64(limit), 128)
-		return err == nil
-	})
-	require.LessOrEqual(t, need, int(probe.Peak))
-	rejected, _, err := measure(uint64(need)-1, 128)
+	rejected, _, err := measure(probe.Peak-1, 128)
 	require.ErrorIs(t, err, mpool.ErrAllocationAccountCapacity)
 	require.Zero(t, rejected.Used)
 	rejected, _, err = measure(budgetCap, metadataPeak-1)

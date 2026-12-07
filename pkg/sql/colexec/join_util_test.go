@@ -164,43 +164,6 @@ func TestBatches(t *testing.T) {
 	require.Equal(t, int64(0), proc.Mp().CurrNB())
 }
 
-// The first batch holds only the rows it was given, so a small build stays
-// small; a batch begun after it reserves a whole batch, so small inputs fill
-// it without growing its columns.
-func TestBatchesReserveTailAfterFirstBatch(t *testing.T) {
-	var batches Batches
-	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
-	typs := []types.Type{types.T_int32.ToType(), types.T_varchar.ToType()}
-	copyRows := func(rows int) {
-		input := testutil.NewBatch(typs, true, rows, proc.Mp())
-		defer input.Clean(proc.Mp())
-		require.NoError(t, batches.CopyIntoBatches(input, proc))
-	}
-	copyRows(300)
-	require.Len(t, batches.Buf, 1)
-	require.Less(t, batches.Buf[0].Vecs[0].Capacity(), DefaultBatchSize)
-	for range DefaultBatchSize / 300 {
-		copyRows(300)
-	}
-	require.Len(t, batches.Buf, 2)
-	tail := batches.Buf[1]
-	require.Equal(t, 28*300-DefaultBatchSize, tail.RowCount())
-	for _, vec := range tail.Vecs {
-		require.Equal(t, DefaultBatchSize, vec.Capacity())
-	}
-	data := vector.MustFixedColNoTypeCheck[int32](tail.Vecs[0])
-	for range 27 {
-		copyRows(300)
-	}
-	require.Same(t, tail.Vecs[0], batches.Buf[1].Vecs[0])
-	require.Equal(t, DefaultBatchSize, batches.Buf[1].RowCount())
-	require.Same(t, &data[0], &vector.MustFixedColNoTypeCheck[int32](batches.Buf[1].Vecs[0])[0],
-		"the reserved tail filled without moving")
-	require.Equal(t, 55*300, batches.RowCount())
-	batches.Clean(proc.Mp())
-	require.Zero(t, proc.Mp().CurrNB())
-}
-
 func TestBatchesShrinkPreservesAllocationAndRollback(t *testing.T) {
 	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
 	defer proc.Free()
