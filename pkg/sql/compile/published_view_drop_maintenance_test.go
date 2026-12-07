@@ -74,7 +74,9 @@ func TestUpdatePubTableListQuotesCatalogKeys(t *testing.T) {
 	}
 	gomock.InOrder(
 		expect("SELECT account_name FROM mo_catalog.mo_account WHERE account_id = 29", "pub'owner"),
-		expect(`SELECT pub_name, table_list FROM mo_catalog.mo_pubs WHERE account_id = 29 AND database_name = 'source\\db'`, `pv\drop`, "gone,owner's_view"),
+		expect(`SELECT pub_name, table_list FROM mo_catalog.mo_pubs WHERE account_id = 29 AND database_name = 'source\\db' `+
+			`AND scope_kind = 0 AND query_definition IS NULL AND table_list <> '' AND table_list <> '*'`,
+			`pv\drop`, "gone,owner's_view"),
 		expect(`UPDATE mo_catalog.mo_pubs SET table_list='owner''s_view' WHERE account_id = 29 AND pub_name = 'pv\\drop'`),
 		expect(`UPDATE mo_catalog.mo_subs SET pub_tables='owner''s_view' WHERE pub_account_name = 'pub''owner' AND pub_name = 'pv\\drop'`),
 	)
