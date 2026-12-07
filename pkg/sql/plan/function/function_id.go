@@ -984,9 +984,11 @@ const (
 	// Slot 652 stays unassigned after the AVG runtime revert.
 	ENUM_GENERAL_CI_KEY     = 653
 	ENUM_GENERAL_CI_COMPARE = 654
+	// Shared with the corresponding 4.2-dev prefix_in correction.
+	PREFIX_IN_ROW = 655
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 655
+	FUNCTION_END_NUMBER = 656
 )
 
 // functionIdRegister is what function we have registered already.
@@ -1070,6 +1072,7 @@ var functionIdRegister = map[string]int32{
 
 	"prefix_eq":       PREFIX_EQ,
 	"prefix_in":       PREFIX_IN,
+	"prefix_in_row":   PREFIX_IN_ROW,
 	"prefix_between":  PREFIX_BETWEEN,
 	"prefix_in_range": PREFIX_IN_RANGE,
 	// aggregate
