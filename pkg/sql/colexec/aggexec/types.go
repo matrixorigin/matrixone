@@ -179,6 +179,19 @@ type AggFuncExec interface {
 	Free()
 }
 
+// BindWindowFill prepares the row fill before evaluating window frames.
+// Use the returned function only while the executor and its input vectors are unchanged.
+func BindWindowFill(exec AggFuncExec, vectors []*vector.Vector) (func(group, row int) error, error) {
+	if binder, ok := exec.(interface {
+		bindRowFill([]*vector.Vector) (func(group, row int) error, error)
+	}); ok {
+		return binder.bindRowFill(vectors)
+	}
+	return func(group, row int) error {
+		return exec.Fill(group, row, vectors)
+	}, nil
+}
+
 // sourcePreservingMerger is implemented only by aggregate executors whose
 // Merge method leaves the source group unchanged. Merge normally permits
 // ownership transfer because distributed aggregation consumes partial states;
@@ -448,9 +461,16 @@ func makeGroupAgg(
 	extraInformation any,
 	param ...types.Type,
 ) (GroupAggFuncExec, error) {
-	exec, err := makeAgg(
-		mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
-		legacyDecimalSumState, legacyDecimalSumResult, param...)
+	var exec AggFuncExec
+	var err error
+	if !legacyDecimalSumState && !legacyDecimalSumResult && groupSumDecimal64(aggID, isDistinct, param) {
+		// A group operator's SUM keeps no count.
+		exec = newSumDecimal64Exec(mg, aggID, param[0])
+	} else {
+		exec, err = makeAgg(
+			mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
+			legacyDecimalSumState, legacyDecimalSumResult, param...)
+	}
 	if err != nil {
 		return nil, err
 	}

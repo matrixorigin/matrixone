@@ -1447,71 +1447,10 @@ func appendDictionaryFixed[T any](vec *vector.Vector, value T, isNull bool, mp *
 }
 
 func appendDictionaryNull(vec *vector.Vector, target types.Type, mp *mpool.MPool) error {
-	if target.IsVarlen() {
-		return vector.AppendBytes(vec, nil, true, mp)
-	}
-	switch target.Oid {
-	case types.T_bool:
-		return vector.AppendFixed(vec, false, true, mp)
-	case types.T_bit:
-		return vector.AppendFixed(vec, uint64(0), true, mp)
-	case types.T_int8:
-		return vector.AppendFixed(vec, int8(0), true, mp)
-	case types.T_int16:
-		return vector.AppendFixed(vec, int16(0), true, mp)
-	case types.T_int32:
-		return vector.AppendFixed(vec, int32(0), true, mp)
-	case types.T_int64:
-		return vector.AppendFixed(vec, int64(0), true, mp)
-	case types.T_uint8:
-		return vector.AppendFixed(vec, uint8(0), true, mp)
-	case types.T_uint16:
-		return vector.AppendFixed(vec, uint16(0), true, mp)
-	case types.T_uint32:
-		return vector.AppendFixed(vec, uint32(0), true, mp)
-	case types.T_uint64:
-		return vector.AppendFixed(vec, uint64(0), true, mp)
-	case types.T_float32:
-		return vector.AppendFixed(vec, float32(0), true, mp)
-	case types.T_float64:
-		return vector.AppendFixed(vec, float64(0), true, mp)
-	case types.T_bf16:
-		return vector.AppendFixed(vec, types.BF16(0), true, mp)
-	case types.T_float16:
-		return vector.AppendFixed(vec, types.Float16(0), true, mp)
-	case types.T_float8:
-		return vector.AppendFixed(vec, types.Float8(0), true, mp)
-	case types.T_float4:
-		return vector.AppendFixed(vec, types.Float4(0), true, mp)
-	case types.T_year:
-		return vector.AppendFixed(vec, types.MoYear(0), true, mp)
-	case types.T_enum:
-		return vector.AppendFixed(vec, types.Enum(0), true, mp)
-	case types.T_decimal64:
-		return vector.AppendFixed(vec, types.Decimal64(0), true, mp)
-	case types.T_decimal128:
-		return vector.AppendFixed(vec, types.Decimal128{}, true, mp)
-	case types.T_decimal256:
-		return vector.AppendFixed(vec, types.Decimal256{}, true, mp)
-	case types.T_uuid:
-		return vector.AppendFixed(vec, types.Uuid{}, true, mp)
-	case types.T_TS:
-		return vector.AppendFixed(vec, types.TS{}, true, mp)
-	case types.T_Rowid:
-		return vector.AppendFixed(vec, types.Rowid{}, true, mp)
-	case types.T_Blockid:
-		return vector.AppendFixed(vec, types.Blockid{}, true, mp)
-	case types.T_date:
-		return vector.AppendFixed(vec, types.Date(0), true, mp)
-	case types.T_time:
-		return vector.AppendFixed(vec, types.Time(0), true, mp)
-	case types.T_datetime:
-		return vector.AppendFixed(vec, types.Datetime(0), true, mp)
-	case types.T_timestamp:
-		return vector.AppendFixed(vec, types.Timestamp(0), true, mp)
-	default:
+	if !vector.SupportsAny(target.Oid) {
 		return moerr.NewInternalErrorNoCtx("unknown MatrixOne dictionary target type")
 	}
+	return vector.AppendAny(vec, nil, true, mp)
 }
 
 func checkConvertContext(ctx context.Context, row int) error {

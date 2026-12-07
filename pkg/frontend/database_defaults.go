@@ -23,6 +23,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
@@ -68,7 +69,7 @@ func databaseDefaultSystemVariableWithContext(ctx context.Context, ses FeSession
 				ctx = defines.AttachAccountId(ctx, accountID)
 				bh := ses.GetBackgroundExec(ctx)
 				defer bh.Close()
-				defaults, err = readDatabaseDefaultsForRestore(ctx, bh, database, accountID, 0)
+				defaults, err = readDatabaseDefaultsForRestore(ctx, bh, database, accountID, timestamp.Timestamp{})
 			}
 			if err != nil {
 				return nil, true, err
@@ -105,14 +106,13 @@ func databaseDefaultSystemVariableWithContext(ctx context.Context, ses FeSession
 
 // Restore reads identity and defaults at the same source snapshot. A historical
 // table-existence check is the only fallback for a snapshot predating the feature.
-func readDatabaseDefaultsForRestore(ctx context.Context, bh BackgroundExec, dbName string, accountID uint32, ts int64) (*plan.DatabaseDefaults, error) {
+func readDatabaseDefaultsForRestore(ctx context.Context, bh BackgroundExec, dbName string, accountID uint32, ts timestamp.Timestamp) (*plan.DatabaseDefaults, error) {
 	if !plan2.DatabaseDefaultsEnabled(bh.Service()) || plan2.DatabaseDefaultsSystemDatabase(dbName) {
 		return nil, nil
 	}
 	sourceCtx := defines.AttachAccountId(ctx, accountID)
-	snapshot := ""
-	if ts > 0 {
-		snapshot = fmt.Sprintf(" {MO_TS = %d}", ts)
+	snapshot := moTimestampSQL(ts)
+	if !ts.IsEmpty() {
 		rows, err := getStringColsList(sourceCtx, bh, fmt.Sprintf("select relname from mo_catalog.mo_tables%s where account_id = %d and reldatabase = 'mo_catalog' and relname = '%s'", snapshot, accountID, catalog.MODatabaseDefaults), 0)
 		if err != nil {
 			return nil, err

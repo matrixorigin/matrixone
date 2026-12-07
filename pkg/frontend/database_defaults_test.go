@@ -18,11 +18,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/prashantv/gostub"
@@ -36,12 +38,14 @@ func TestDatabaseDefaultsRestoreMetadata(t *testing.T) {
 	injected := errors.New("snapshot read unavailable")
 	for _, tc := range []struct {
 		name              string
+		logical           uint32
 		legacy            bool
 		rows              [][]interface{}
 		checkErr, readErr error
 		wantErr           string
 	}{
 		{name: "bin survives recovery", rows: [][]interface{}{{"2", "0", "1"}}},
+		{name: "logical source snapshot", logical: 7, rows: [][]interface{}{{"2", "0", "1"}}},
 		{name: "legacy snapshot", legacy: true},
 		{name: "legacy database"},
 		{name: "existence query error", checkErr: injected, wantErr: "snapshot read unavailable"},
@@ -52,6 +56,13 @@ func TestDatabaseDefaultsRestoreMetadata(t *testing.T) {
 		{name: "duplicate metadata", rows: [][]interface{}{{"2", "0", "1"}, {"2", "0", "1"}}, wantErr: "invalid database default metadata"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			readTS := timestamp.Timestamp{PhysicalTime: 42, LogicalTime: tc.logical}
+			checkSQL, readSQL := checkSQL, readSQL
+			if tc.logical != 0 {
+				fullHint := "{MO_TS = '42-7'}"
+				checkSQL = strings.ReplaceAll(checkSQL, "{MO_TS = 42}", fullHint)
+				readSQL = strings.ReplaceAll(readSQL, "{MO_TS = 42}", fullHint)
+			}
 			base := &backgroundExecTest{}
 			base.init()
 			bh := &accountRecordingBackgroundExec{backgroundExecTest: base}
@@ -63,7 +74,7 @@ func TestDatabaseDefaultsRestoreMetadata(t *testing.T) {
 			base.sql2result[readSQL] = defaultsRestoreRows(tc.rows)
 			base.sql2err[checkSQL] = tc.checkErr
 			base.sql2err[readSQL] = tc.readErr
-			got, err := readDatabaseDefaultsForRestore(context.Background(), bh, "source", 7, 42)
+			got, err := readDatabaseDefaultsForRestore(context.Background(), bh, "source", 7, readTS)
 			require.Equal(t, uint32(7), bh.accountID)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
@@ -129,7 +140,7 @@ func TestDatabaseDefaultsTSRestore(t *testing.T) {
 			}
 			base.sql2result[fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral("source"), quoteSQLStringLiteral("source"))] = newMrsForSqlForShowDatabases(nil)
 			base.sql2result[fmt.Sprintf(getPubInfoSql, uint32(20))+" and database_name = 'source'"] = newMrsForSqlForShowDatabases(nil)
-			base.sql2result[buildTableInfoListSQL("source", "", 42, 7)] = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, nil)
+			base.sql2result[buildTableInfoListSQL("source", "", timestamp.Timestamp{PhysicalTime: 42}, 7)] = newMrsForRestoreStringRows([]string{"relname", "table_type", "relkind", "viewdef"}, nil)
 			err = restoreDatabaseFromTS(ctx, "", bh, "source", 42, 7, 20, map[string]*tableInfo{}, map[string]*tableInfo{}, true, nil)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)

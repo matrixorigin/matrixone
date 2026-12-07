@@ -1594,7 +1594,7 @@ func buildAlterTable(stmt *tree.AlterTable, ctx CompilerContext) (*Plan, error) 
 	if err := applyAlterTableCharsetDefault(ctx, &effectiveTableDef, stmt.Options); err != nil {
 		return nil, err
 	}
-	algorithm, err := ResolveAlterTableAlgorithm(ctx.GetContext(), stmt.Options, &effectiveTableDef)
+	algorithm, err := ResolveAlterTableAlgorithm(tableRuneRemap(ctx, &effectiveTableDef), stmt.Options, &effectiveTableDef)
 	if err != nil {
 		return nil, err
 	}
@@ -2096,6 +2096,7 @@ func storageAgnosticType(
 	if oTy.Id != nTy.Id ||
 		oTy.Scale != nTy.Scale ||
 		oTy.Enumvalues != nTy.Enumvalues ||
+		oTy.EnumCollation != nTy.EnumCollation ||
 		oTy.AutoIncr != nTy.AutoIncr ||
 		oTy.Charset != nTy.Charset ||
 		oTy.CollationVersion != nTy.CollationVersion ||
@@ -2188,6 +2189,7 @@ func buildNotNullColumnVal(col *ColDef) string {
 		defaultValue = "0"
 	} else if col.Typ.Id == int32(types.T_varchar) ||
 		col.Typ.Id == int32(types.T_char) ||
+		types.T(col.Typ.Id).IsRune() ||
 		col.Typ.Id == int32(types.T_text) ||
 		col.Typ.Id == int32(types.T_datalink) ||
 		col.Typ.Id == int32(types.T_binary) ||
@@ -2205,8 +2207,8 @@ func buildNotNullColumnVal(col *ColDef) string {
 		//defaultValue = "null"
 		defaultValue = "'{}'"
 	} else if isEnumPlanType(&col.Typ) {
-		enumvalues := strings.Split(col.Typ.Enumvalues, ",")
-		defaultValue = "'" + formatStrInSingleQuotes(enumvalues[0]) + "'"
+		// The implicit ENUM value is the first member, regardless of its bytes.
+		defaultValue = "1"
 	} else if types.T(col.Typ.Id).IsArray() {
 		// IsArray covers every vector type, including vecf8/vecf4. Enumerating only f32/f64
 		// here made ALTER TABLE ... ADD v VECF16(n) NOT NULL fall through to

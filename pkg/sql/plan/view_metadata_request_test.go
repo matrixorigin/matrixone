@@ -265,21 +265,41 @@ func TestShowColumnsSplitsPhysicalAndLogicalAuthority(t *testing.T) {
 	}
 }
 
+type viewMetadataFailingPublishedCompiler struct {
+	*viewSchemaTestCompiler
+	err error
+}
+
+func (c *viewMetadataFailingPublishedCompiler) BindPublishedView(*ObjectRef, *TableDef, *Snapshot, int64, *SubscriptionMeta) (*SubscriptionMeta, PublishedViewSource, error) {
+	return nil, nil, c.err
+}
+
 func TestViewMetadataCandidateFailureProvenance(t *testing.T) {
-	for _, stage := range []string{"authorize", "open", "root", "definition"} {
+	for _, stage := range []string{"authorize", "open", "root", "definition", "authorize bad view", "root bad view", "published admission", "published definition", "published internal error"} {
 		t.Run(stage, func(t *testing.T) {
 			f := newViewSchemaTestFixture(t)
 			f.addView(t, "current_v", "select n_nationkey from nation")
-			missing := moerr.NewNoSuchTable(t.Context(), "tpch", "missing")
+			failure := error(moerr.NewNoSuchTable(t.Context(), "tpch", "missing"))
 			switch stage {
-			case "authorize":
-				f.authErr = missing
+			case "authorize bad view", "root bad view", "published definition":
+				failure = moerr.NewBadView(t.Context(), "tpch", "current_v")
+			case "published internal error":
+				failure = moerr.NewInternalError(t.Context(), "catalog unavailable")
+			}
+			switch stage {
+			case "authorize", "authorize bad view":
+				f.authErr = failure
 			case "open":
-				f.provider = func(context.Context) (*ViewSchemaBinding, error) { return nil, missing }
+				f.provider = func(context.Context) (*ViewSchemaBinding, error) { return nil, failure }
+			case "published admission", "published definition", "published internal error":
+				obj := f.compiler.objects["current_v"]
+				obj.PubInfo = &planpb.PubInfo{TenantId: 23}
+				obj.SubscriptionName = "sub"
+				f.binding.Compiler = &viewMetadataFailingPublishedCompiler{viewSchemaTestCompiler: f.compiler, err: failure}
 			default:
 				f.compiler.resolve = func(_ context.Context, _, name string, _ *Snapshot) error {
-					if (stage == "root" && name == "current_v") || (stage == "definition" && name == "nation") {
-						return missing
+					if (stage != "definition" && name == "current_v") || (stage == "definition" && name == "nation") {
+						return failure
 					}
 					return nil
 				}
@@ -288,10 +308,10 @@ func TestViewMetadataCandidateFailureProvenance(t *testing.T) {
 			defer r.Close()
 			result, invalid, err := DescribeViewMetadataCandidate(r.Context(), "tpch", "current_v", nil)
 			require.Nil(t, result)
-			require.ErrorIs(t, err, missing)
-			require.Equal(t, stage == "definition", invalid)
+			require.ErrorIs(t, err, failure)
+			require.Equal(t, stage == "definition" || stage == "published definition", invalid)
 			_, err = r.schema.Describe("tpch", "current_v", nil)
-			require.Same(t, missing, err, "existing S2 callers retain the original error identity/code")
+			require.Same(t, failure, err, "existing S2 callers retain the original error identity/code")
 			r.Close()
 			require.Zero(t, f.generation.Used())
 		})

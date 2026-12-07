@@ -145,8 +145,135 @@ alter table ivf4 alter reindex idx01 ivfflat force_sync;
 
 -- end t4
 
+-- start t5: a COPY ALTER while the ASYNC training is pending (#33280)
+-- The InitSQL is held by the fault point, so the ALTER runs before training: the
+-- replacement clones no centroid and its job is seeded with the REINDEX initializer
+-- (vars without columns). The row written after initialization is read through the index.
+
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf5(id int primary key, v vecf32(2));
+insert into ivf5 values(1, "[1,2]");
+create index idx05 using ivfflat on ivf5(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf5 add column x int default 0;
+set @ctbl = (select index_table_name from mo_catalog.mo_indexes where table_id = (select rel_id from mo_catalog.mo_tables where relname = 'ivf5' and reldatabase = 'vector_ivf_async') and name = 'idx05' and algo_table_type = 'centroids');
+set @q = concat('select count(*) as centroids from `', @ctbl, '`');
+prepare s from @q;
+execute s;
+deallocate prepare s;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf5';
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf5';
+insert into ivf5 values(2, "[3,4]", 2);
+-- @regex("Vector Index Scan on idx05 ", true)
+explain select id from ivf5 order by l2_distance(v, "[5,6]") limit 2 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select id from ivf5 order by l2_distance(v, "[5,6]") limit 2 by rank with option 'mode=post';
+select id from ivf5 order by l2_distance(v, "[5,6]") limit 2 by rank with option 'mode=force';
+
+-- end t5
+
+-- start t6: RENAME TABLE and RENAME COLUMN while the ASYNC training is pending (#33278)
+-- The InitSQL is held while the rename runs; its vars carry the new names.
+
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf6(id int primary key, v vecf32(2));
+insert into ivf6 values(1, "[1,2]");
+create index idx06 using ivfflat on ivf6(v) lists=1 op_type "vector_l2_ops" ASYNC;
+rename table ivf6 to ivf6_new;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf6_new';
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf6_new';
+insert into ivf6_new values(2, "[2,3]");
+-- @regex("Vector Index Scan on idx06 ", true)
+explain select id from ivf6_new order by l2_distance(v, "[2,3]") limit 2 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select id from ivf6_new order by l2_distance(v, "[2,3]") limit 2 by rank with option 'mode=post';
+select id from ivf6_new order by l2_distance(v, "[2,3]") limit 2 by rank with option 'mode=force';
+
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf7(id int primary key, v vecf32(2));
+insert into ivf7 values(1, "[1,2]"), (2, "[3,4]");
+create index idx07 using ivfflat on ivf7(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf7 rename column v to v2;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf7';
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf7';
+insert into ivf7 values(3, "[5,6]");
+-- @regex("Vector Index Scan on idx07 ", true)
+explain select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+select id from ivf7 order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=force';
+
+-- end t6
+
+-- start t7: a clone renamed before its restore initializer runs, with a control clone (#33278)
+
+create table ivf8(id int primary key, v vecf32(2));
+insert into ivf8 values(1, "[1,2]"), (2, "[3,4]");
+create index idx08 using ivfflat on ivf8(v) lists=1 op_type "vector_l2_ops" ASYNC;
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf8';
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf8_ctl clone ivf8;
+create table ivf8_ren clone ivf8;
+alter table ivf8_ren rename to ivf8_new;
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) in ('ivf8_ctl', 'ivf8_new') order by job;
+insert into ivf8_ctl values(3, "[5,6]");
+insert into ivf8_new values(3, "[5,6]");
+-- @regex("Vector Index Scan on idx08 ", true)
+explain select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
+select id from ivf8_new order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=force';
+-- @wait_expect(5, 60)
+select id from ivf8_ctl order by l2_distance(v, "[5,6]") limit 3 by rank with option 'mode=post';
+
+-- end t7
+
+-- start t8: an async CREATE INDEX whose primary key, vector column and table are renamed
+-- before its build runs keeps its build, now naming the renamed table and columns (#33278)
+
+select enable_fault_injection();
+select add_fault_point('fj/cdc/executor', ':::', 'echo', 0, 'processInitSQLNewTxn');
+create table ivf9(id int primary key, v vecf32(2));
+insert into ivf9 values(1, "[1,2]"), (2, "[3,4]");
+create index idx09 using ivfflat on ivf9(v) lists=1 op_type "vector_l2_ops" ASYNC;
+alter table ivf9 rename column id to pk2;
+alter table ivf9 rename column v to v2;
+alter table ivf9 rename to ivf9_new;
+select json_extract(from_base64(json_unquote(json_extract(job_spec, '$.InitSQL'))), '$.vars') as vars from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
+select disable_fault_injection();
+-- @wait_expect(5, 60)
+select concat_ws(' ', json_unquote(json_extract(job_spec, '$.TableName')), json_extract(job_status, '$.Stage')) as job from mo_catalog.mo_iscp_log where drop_at is null and json_unquote(json_extract(job_spec, '$.DBName')) = 'vector_ivf_async' and json_unquote(json_extract(job_spec, '$.TableName')) = 'ivf9_new';
+insert into ivf9_new values(3, "[5,6]");
+-- @regex("Vector Index Scan on idx09 ", true)
+explain select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+-- @wait_expect(5, 60)
+select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=post';
+select pk2 from ivf9_new order by l2_distance(v2, "[5,6]") limit 3 by rank with option 'mode=force';
+
+-- end t8
+
 -- drop tables
 
 drop table ivf1_async;
 drop table ivf3;
 drop table ivf4;
+drop table ivf5;
+drop table ivf6_new;
+drop table ivf7;
+drop table ivf8;
+drop table ivf8_ctl;
+drop table ivf8_new;
+drop table ivf9_new;
