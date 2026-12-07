@@ -38,11 +38,13 @@ func checkLocalFileAbsent(dst, name string) error {
 // publishLocalFile installs a complete, closed staging file. The caller removes
 // the staging name. A directory sync error occurs after publication.
 func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
-	dir, err := openLocalDir(filepath.Dir(dst))
-	if err != nil {
+	parent := filepath.Dir(dst)
+	if err := ensureLocalDir(parent); err != nil {
 		return false, err
 	}
-	defer dir.Close()
+	// A searchable, writable directory need not be readable. Publish first,
+	// then report any failure to open or sync the directory for durability.
+	var err error
 	if replace {
 		err = os.Rename(staged, dst)
 	} else {
@@ -51,40 +53,42 @@ func publishLocalFile(staged, dst, name string, replace bool) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return true, dir.Sync()
+	return true, syncLocalDir(parent)
 }
 
-// openLocalDir creates missing ancestors durably. The caller owns the handle,
-// so syncing a recreated directory never uses a descriptor for its former inode.
-func openLocalDir(path string) (*os.File, error) {
-	dir, err := os.Open(path + string(os.PathSeparator))
+// ensureLocalDir creates missing ancestors durably without opening an existing
+// directory. A create must not require directory read permission until sync.
+func ensureLocalDir(path string) error {
+	_, err := os.Stat(path + string(os.PathSeparator))
 	if !os.IsNotExist(err) {
-		return dir, err
+		return err
 	}
 	parent := filepath.Dir(path)
 	if parent == path {
-		return nil, err
+		return err
 	}
-	p, err := openLocalDir(parent)
-	if err != nil {
-		return nil, err
+	if err := ensureLocalDir(parent); err != nil {
+		return err
 	}
-	defer p.Close()
-	if err := os.Mkdir(path, 0755); err != nil && !os.IsExist(err) {
-		return nil, err
+	if err := os.Mkdir(path, 0755); err != nil {
+		if !os.IsExist(err) {
+			return err
+		}
+		// Another creator may have installed the directory in the meantime.
+		_, err = os.Stat(path + string(os.PathSeparator))
+		return err
 	}
-	if err := p.Sync(); err != nil {
-		return nil, err
-	}
-	return os.Open(path + string(os.PathSeparator))
+	return syncLocalDir(parent)
 }
 
-func ensureLocalDir(path string) error {
-	dir, err := openLocalDir(path)
+// The handle belongs to this sync operation, not to the file service.
+func syncLocalDir(path string) error {
+	dir, err := os.Open(path + string(os.PathSeparator))
 	if err != nil {
 		return err
 	}
-	return dir.Close()
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func removeLocalFile(path string) error {
@@ -94,10 +98,5 @@ func removeLocalFile(path string) error {
 		}
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return syncLocalDir(filepath.Dir(path))
 }

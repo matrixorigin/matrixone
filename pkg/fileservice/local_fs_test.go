@@ -685,3 +685,54 @@ func TestLocalFSConcurrentCreatesPublishOnce(t *testing.T) {
 		})
 	}
 }
+
+// Failure to sync a directory is distinct from failure to publish the file.
+// A caller can observe the committed link and retry the durability operation.
+func TestLocalFSCreateVisibleAfterDirectorySyncFailure(t *testing.T) {
+	for _, backend := range []string{"local", "etl"} {
+		t.Run(backend, func(t *testing.T) {
+			ctx, root := t.Context(), t.TempDir()
+			var fs FileService
+			var err error
+			if backend == "local" {
+				fs, err = NewLocalFS(ctx, "test", root, DisabledCacheConfig, nil)
+			} else {
+				fs, err = NewLocalETLFS("test", root)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { fs.Close(context.Background()) })
+			parent := filepath.Join(root, "searchable")
+			require.NoError(t, os.Mkdir(parent, 0700))
+			t.Cleanup(func() { require.NoError(t, os.Chmod(parent, 0700)) })
+			require.NoError(t, os.Chmod(parent, 0300))
+			f, err := os.Open(parent)
+			if err == nil {
+				require.NoError(t, f.Close())
+				t.Skip("test user can open a directory without read permission")
+			}
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			const payload = "data"
+			err = fs.Write(ctx, IOVector{FilePath: "searchable/vector", Entries: []IOEntry{{Size: 4, Data: []byte(payload)}}})
+			require.ErrorIs(t, err, os.ErrPermission)
+
+			writer, err := fs.(ReaderWriterFileService).NewWriter(ctx, "searchable/stream")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close() })
+			_, err = io.WriteString(writer, payload)
+			require.NoError(t, err)
+			require.ErrorIs(t, writer.Close(), os.ErrPermission)
+			for _, path := range []string{"searchable/vector", "searchable/stream"} {
+				v := IOVector{FilePath: path, Policy: SkipAllCache, Entries: []IOEntry{{Size: 4}}}
+				require.NoError(t, fs.Read(ctx, &v))
+				require.Equal(t, payload, string(v.Entries[0].Data))
+				v.Release()
+				err := fs.Write(ctx, IOVector{FilePath: path, Entries: []IOEntry{{Size: 4, Data: []byte("lost")}}})
+				require.True(t, moerr.IsMoErrCode(err, moerr.ErrFileAlreadyExists), "%v", err)
+			}
+			require.NoError(t, os.Chmod(parent, 0700))
+			require.NoError(t, syncLocalDir(parent))
+			requireNoLocalDirectoryHandles(t, root, func() { fs.Close(ctx) })
+		})
+	}
+}
