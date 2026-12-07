@@ -120,7 +120,7 @@ func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
 
 	status, err := interpreter.interpret(statements[0])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Equal(t, "6.00", valueScopes[0]["v1"])
 	decimalType := typeScopes[0]["v1"]
 	require.Equal(t, int32(types.T_decimal64), decimalType.Id)
@@ -129,13 +129,13 @@ func TestInterpreterCoercesDecimalDeclarationAndAssignment(t *testing.T) {
 
 	status, err = interpreter.interpret(statements[1])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Nil(t, valueScopes[0]["n1"])
 	require.Equal(t, decimalType, typeScopes[0]["n1"])
 
 	status, err = interpreter.interpret(statements[2])
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Equal(t, "10.00", valueScopes[0]["v1"])
 }
 
@@ -181,7 +181,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		for _, statement := range statements {
 			status, err := interpreter.interpret(statement)
 			require.NoError(t, err)
-			require.Equal(t, SpOk, status)
+			require.Equal(t, SpOk, status.status)
 			require.Equal(t, "0000", scopes[0]["y"])
 		}
 	})
@@ -194,7 +194,7 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		)
 		status, err := interpreter.interpret(statements[0])
 		require.ErrorContains(t, err, "year value out of range")
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 	})
 
 	t.Run("strict set rejects invalid year", func(t *testing.T) {
@@ -205,12 +205,12 @@ func TestInterpreterYearAssignmentHonorsSQLMode(t *testing.T) {
 		)
 		status, err := interpreter.interpret(statements[0])
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.Equal(t, "1901", scopes[0]["y"])
 
 		status, err = interpreter.interpret(statements[1])
 		require.ErrorContains(t, err, "year value out of range")
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		require.Equal(t, "1901", scopes[0]["y"])
 	})
 }
@@ -309,7 +309,7 @@ func TestInterpreterSetUserVariable(t *testing.T) {
 
 	status, err := interpreter.interpret(stmt)
 	require.NoError(t, err)
-	require.Equal(t, SpOk, status)
+	require.Equal(t, SpOk, status.status)
 	require.Empty(t, back.executedSQLs)
 	userVar, err := ses.GetUserDefinedVar("sql")
 	require.NoError(t, err)
@@ -457,7 +457,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.ErrorIs(t, err, condErr)
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		// Only the initial write before the CASE ran: no branch is entered
 		// and the statement after the CASE must not execute.
 		require.NotEmpty(t, executedWithMarker(back, "before"))
@@ -477,7 +477,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.NotEmpty(t, executedWithMarker(back, "then"))
 		require.Empty(t, executedWithMarker(back, "else"))
@@ -495,7 +495,7 @@ end`
 		status, err := interpreter.interpret(stmt)
 
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "else"))
@@ -516,7 +516,7 @@ end`
 		// the WHEN is skipped in order and, with no remaining WHEN, the
 		// ELSE branch runs as the documented CASE contract requires.
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "else"))
@@ -537,7 +537,7 @@ end`
 		// The NULL WHEN is skipped in order and the later matching WHEN
 		// runs its own branch.
 		require.NoError(t, err)
-		require.Equal(t, SpOk, status)
+		require.Equal(t, SpOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.NotEmpty(t, executedWithMarker(back, "second"))
@@ -561,7 +561,7 @@ end`
 		// A genuine evaluation error on a later WHEN must stop the procedure
 		// with the original error even when earlier WHENs evaluated to NULL.
 		require.ErrorIs(t, err, condErr)
-		require.Equal(t, SpNotOk, status)
+		require.Equal(t, SpNotOk, status.status)
 		require.NotEmpty(t, executedWithMarker(back, "before"))
 		require.Empty(t, executedWithMarker(back, "then"))
 		require.Empty(t, executedWithMarker(back, "second"))
@@ -590,7 +590,7 @@ end`
 				require.Equal(t, uint16(1339), caseErr.MySQLCode())
 				require.Equal(t, "20000", caseErr.SqlState())
 				require.Equal(t, "Case not found for CASE statement", caseErr.Error())
-				require.Equal(t, SpNotOk, status)
+				require.Equal(t, SpNotOk, status.status)
 				require.NotEmpty(t, executedWithMarker(back, "before"))
 				require.Empty(t, executedWithMarker(back, "then"))
 				require.Empty(t, executedWithMarker(back, "after"))
