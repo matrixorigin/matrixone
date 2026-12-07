@@ -323,6 +323,13 @@ func (c *descViewProviderChild) SetContext(ctx context.Context) {
 	c.MockCompilerContext.SetContext(ctx)
 }
 
+func (c *descViewProviderChild) GetSubscriptionMeta(name string, _ *Snapshot) (*SubscriptionMeta, error) {
+	if name == "sub" {
+		return &SubscriptionMeta{AccountId: 17, DbName: "tpch", SubName: "sub", Tables: "*"}, nil
+	}
+	return nil, nil
+}
+
 func (c *descViewProviderChild) SetQueryingSubscription(sub *SubscriptionMeta) {
 	c.rec.childBoundSubs++
 	if sub != nil {
@@ -363,11 +370,13 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 	newRecorder := func(t *testing.T) (*MockOptimizer, *descViewProviderRecorder) {
 		mock := NewMockOptimizer(false, newPlanTestProcess(t))
 		descAddUserViewFixture(t, mock, "v_sub", "livename", "LiveName")
-		mock.ctxt.objects["v_sub"].PubInfo = &plan.PubInfo{TenantId: 17}
+		obj := mock.ctxt.objects["v_sub"]
+		obj.PubInfo = &plan.PubInfo{TenantId: 17}
+		obj.SchemaName, obj.SubscriptionName = "tpch", "sub"
 		rec := &descViewProviderRecorder{MockCompilerContext: mock.ctxt}
 		return mock, rec
 	}
-	fullEventOrder := []string{"parent-bind", "bind-account", "bind-sub", "bind-account", "bind-account", "cleanup", "parent-restore"}
+	fullEventOrder := []string{"parent-bind", "bind-sub", "bind-account", "bind-account", "bind-account", "cleanup", "parent-restore"}
 
 	t.Run("success binds publisher then cleans up", func(t *testing.T) {
 		_, rec := newRecorder(t)
@@ -386,7 +395,7 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 		require.Equal(t, []uint32{17, 17, 17}, rec.childBoundAccounts,
 			"publisher account is preserved while entering and leaving the stored body")
 		require.Equal(t, []bool{false, true, false}, rec.childPersistentScopes)
-		require.Equal(t, 1, rec.childBoundSubs,
+		require.Equal(t, 2, rec.childBoundSubs,
 			"publisher subscription attaches before the live description")
 		require.Equal(t, fullEventOrder, rec.events)
 		require.Nil(t, rec.querying)
@@ -403,11 +412,10 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 		require.Error(t, err)
 		require.Equal(t, 1, rec.openCount)
 		require.Equal(t, 1, rec.closeCount, "the created child closes exactly once when the description fails")
-		require.Equal(t, []uint32{17}, rec.childBoundAccounts,
-			"publisher binding precedes the failed description")
-		require.Equal(t, 1, rec.childBoundSubs)
-		require.Equal(t, []bool{false}, rec.childPersistentScopes, "parse failure never enters the stored body")
-		require.Equal(t, []string{"parent-bind", "bind-account", "bind-sub", "cleanup", "parent-restore"}, rec.events,
+		require.Empty(t, rec.childBoundAccounts, "a parse failure never enters the publisher domain")
+		require.Equal(t, 1, rec.childBoundSubs, "child starts without inherited subscription state")
+		require.Empty(t, rec.childPersistentScopes)
+		require.Equal(t, []string{"parent-bind", "cleanup", "parent-restore"}, rec.events,
 			"caller subscription is restored on the description failure path")
 		require.Nil(t, rec.querying)
 		require.Nil(t, sc.Like, "the saved AST stays original after the failed description")
@@ -427,7 +435,7 @@ func TestDescColNameSubscriptionViewBindsPublisherAndRestoresContext(t *testing.
 			"the successful child description closes exactly once before the binding failure")
 		require.Equal(t, []uint32{17, 17, 17}, rec.childBoundAccounts)
 		require.Equal(t, []bool{false, true, false}, rec.childPersistentScopes)
-		require.Equal(t, 1, rec.childBoundSubs)
+		require.Equal(t, 2, rec.childBoundSubs)
 		require.Equal(t, fullEventOrder, rec.events,
 			"caller subscription is restored after the rewritten-sql failure")
 		require.Nil(t, rec.querying)

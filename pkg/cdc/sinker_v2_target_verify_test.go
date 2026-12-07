@@ -746,6 +746,10 @@ func TestNormalizeCDCTargetColumnTypeFromMOAndMySQL(t *testing.T) {
 	require.Equal(t, "utf8mb4_bin", expectedCDCTargetCollation(plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetLegacy)}))
 	require.Equal(t, "utf8mb4_bin", expectedCDCTargetCollation(plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4Bin)}))
 	require.Equal(t, "utf8mb4_general_ci", expectedCDCTargetCollation(plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8)}))
+	// a RuneX column is the CHAR(N) / VARCHAR(N) it stands for
+	require.Equal(t, "utf8mb4_general_ci", expectedCDCTargetCollation(plan.Type{Id: int32(types.T_rune1), Width: 1, Charset: uint32(types.CharsetUTF8)}))
+	require.Equal(t, "utf8mb4_bin", expectedCDCTargetCollation(plan.Type{Id: int32(types.T_rune4), Width: 4, Scale: 1, Charset: uint32(types.CharsetLegacy)}))
+	require.Empty(t, expectedCDCTargetCollation(plan.Type{Id: int32(types.T_int32)}))
 	for _, tc := range []struct{ source, target string }{
 		{"INT", "INT(32)"},
 		{"TINYINT UNSIGNED", "TINYINT UNSIGNED(8)"},

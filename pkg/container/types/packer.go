@@ -20,6 +20,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/common/malloc"
@@ -399,6 +400,14 @@ func (p *Packer) EncodeDecimal256(e Decimal256) {
 func (p *Packer) EncodeStringType(e []byte) {
 	p.putByte(stringTypeCode)
 	p.encodeBytes(bytesCode, e)
+}
+
+// EncodeRawRune encodes a RuneX value, given by its raw bytes, as its UTF-8
+// text: the same key as the CHAR / VARCHAR the RuneX stands for, which keeps
+// RuneX order.
+func (p *Packer) EncodeRawRune(raw []byte) {
+	var buf [MaxRuneLen * utf8.UTFMax]byte
+	p.EncodeStringType(AppendRawRuneUTF8(buf[:0], raw))
 }
 
 func (p *Packer) EncodeStringTypeMax() {

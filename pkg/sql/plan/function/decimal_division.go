@@ -27,10 +27,6 @@ const (
 	maxDecimalDivisionScale      int32 = 30
 )
 
-// MaxDecimalDivisionScale is the largest result scale a decimal division
-// binds: DECIMAL(65,30), as in MySQL.
-const MaxDecimalDivisionScale = maxDecimalDivisionScale
-
 type divPrecisionIncrementKey struct{}
 
 // WithDivPrecisionIncrement attaches the statement's div_precision_increment

@@ -74,7 +74,7 @@ func sameProjectedBoundExpression(a, b *planpb.Expr, projection boundExpressionP
 			if projection == boundExpressionPreviousMainRegistry && rf.Func != nil && rf.RoutineCall == nil {
 				// Project only the independently SQL-bound candidate. Protobuf
 				// equality still checks the name, operands, and every other field.
-				if id := previousMainCallID(rf.Func.Obj, rf.Args); id != rf.Func.Obj {
+				if id := previousMainCallID(rf.Func.Obj); id != rf.Func.Obj {
 					ref := *rf.Func
 					ref.Obj = id
 					rf.Func = &ref

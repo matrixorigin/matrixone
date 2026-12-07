@@ -96,8 +96,13 @@ func EncodePrimaryKey(v any, packer *types.Packer) []byte {
 		packer.EncodeStringType(v)
 
 	default:
-		panic(fmt.Sprintf("unknown type: %T", v))
-
+		// a RuneX packs as its UTF-8 text, the key of the CHAR / VARCHAR it
+		// stands for, whose byte order is its order
+		text, ok := types.AppendRuneValueUTF8(nil, v)
+		if !ok {
+			panic(fmt.Sprintf("unknown type: %T", v))
+		}
+		packer.EncodeStringType(text)
 	}
 
 	return packer.Bytes()
@@ -319,8 +324,21 @@ func visitEncodedPrimaryKeyVector(vec *vector.Vector, packer *types.Packer, visi
 			packer.Reset()
 		}
 	default:
-		panic(fmt.Sprintf("unknown type: %v", vec.GetType().String()))
-
+		if !vec.GetType().Oid.IsRune() {
+			panic(fmt.Sprintf("unknown type: %v", vec.GetType().String()))
+		}
+		// as in EncodePrimaryKey: a RuneX packs as its UTF-8 text
+		rows := vec.Length()
+		if vec.IsConst() {
+			rows = 1
+		}
+		var text []byte
+		for i := 0; i < rows; i++ {
+			text = types.AppendRawRuneUTF8(text[:0], vec.GetRawBytesAt(i))
+			packer.EncodeStringType(text)
+			visit(packer.GetBuf(), repeats)
+			packer.Reset()
+		}
 	}
 
 }

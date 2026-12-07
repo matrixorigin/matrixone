@@ -1,6 +1,5 @@
--- table-level publications must publish the complete relation closure of their
--- views; a view whose dependencies are outside the explicit table list cannot
--- be queried through the subscription (issue #27767)
+-- Only explicit members are directly visible; Views bind private dependencies.
+drop snapshot if exists pub_view_scope_sub_namespace;
 drop account if exists vw01;
 drop account if exists vw02;
 drop account if exists vw03;
@@ -48,23 +47,146 @@ select * from s_alluser.v_alluser order by user_name;
 drop database s_alluser;
 -- @session
 
--- a view without its base table in the explicit list is rejected
-drop publication if exists p_view;
-create publication p_view database view_pub_db table v_only account vw01;
-select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and database_name = 'view_pub_db' order by pub_name;
+-- View-only publication preserves projection, filtering and catalog scope.
+create view v_private as select id from base where v = 10;
+set view_security_type = 'INVOKER';
+create view v_private_invoker as select id from base where v = 10;
+create view v_nested_invoker as select id from v_private_invoker;
+set view_security_type = 'DEFINER';
+drop publication if exists p_private;
+create publication p_private database view_pub_db table v_private account vw01;
+-- @session:id=1&user=vw01:test_account&password=111
+drop database if exists s_private;
+create database s_private from sys publication p_private;
+show tables from s_private;
+show columns from s_private.v_private;
+create database view_pub_db;
+create table view_pub_db.base(id int primary key, v int);
+insert into view_pub_db.base values (99,10);
+select * from s_private.v_private;
+select * from s_private.v_private for update;
+select * from view_pub_db.base;
+select a.id from s_private.v_private a, s_private.base b;
+select * from s_private.base;
+create role private_reader;
+create user private_reader_user identified by '111' default role private_reader;
+grant connect on account * to private_reader;
+grant select on view *.* to private_reader;
+grant select on table *.* to private_reader;
+-- @session
+alter publication p_private table v_private,v_private_invoker;
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+prepare pvs_reader from 'select * from s_private.v_private';
+execute pvs_reader;
+select * from s_private.v_private_invoker;
+-- @session
+-- Same role and grants; only publication membership changes.
+alter publication p_private table v_private,v_nested_invoker,base;
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from s_private.v_nested_invoker;
+-- @session
+alter publication p_private table v_private,v_nested_invoker,v_private_invoker,base;
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from s_private.v_private_invoker;
+select * from s_private.v_nested_invoker;
+-- @session
+-- A system administrator describing the subscriber's snapshot uses that
+-- namespace for both ordinary tables and published Views.
+create snapshot pub_view_scope_sub_namespace for account vw01;
+select table_name, column_name from information_schema.columns {snapshot = 'pub_view_scope_sub_namespace'}
+where table_schema = 's_private' and table_name in ('base', 'v_nested_invoker') order by table_name, ordinal_position;
+drop snapshot pub_view_scope_sub_namespace;
 
--- rejected creation followed by corrected creation in the same session works
+-- Keep the role grants and old publication unchanged while replacing the
+-- current alias. Historical INVOKER checks follow the old publication.
+-- @session:id=1&user=vw01:test_account&password=111
+drop snapshot if exists pub_view_scope_invoker_history;
+create snapshot pub_view_scope_invoker_history for account;
+set view_security_type = 'INVOKER';
+create view view_pub_db.local_history as select id from s_private.base {snapshot = 'pub_view_scope_invoker_history'};
+-- @session
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from view_pub_db.local_history order by id;
+-- @session
+drop publication if exists p_private_alt;
+create publication p_private_alt database view_pub_db table v_private account vw01;
+-- @session:id=1&user=vw01:test_account&password=111
+drop database s_private;
+create database s_private from sys publication p_private_alt;
+-- @session
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from s_private.base {snapshot = 'pub_view_scope_invoker_history'} order by id;
+select * from view_pub_db.local_history order by id;
+select * from s_private.v_private_invoker {snapshot = 'pub_view_scope_invoker_history'};
+select * from s_private.v_nested_invoker {snapshot = 'pub_view_scope_invoker_history'};
+-- @session
+-- Actual withdrawal of the leaf or intermediate View from the old
+-- publication still denies historical INVOKER queries.
+alter publication p_private table v_private,v_nested_invoker,v_private_invoker;
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from view_pub_db.local_history order by id;
+select * from s_private.v_private_invoker {snapshot = 'pub_view_scope_invoker_history'};
+-- @session
+alter publication p_private table v_private,v_nested_invoker,base;
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+select * from s_private.v_nested_invoker {snapshot = 'pub_view_scope_invoker_history'};
+-- @session
+-- @session:id=1&user=vw01:test_account&password=111
+drop view view_pub_db.local_history;
+drop snapshot pub_view_scope_invoker_history;
+drop database s_private;
+create database s_private from sys publication p_private;
+-- @session
+drop publication p_private_alt;
+alter publication p_private table v_private,v_private_invoker;
+-- @session:id=1&user=vw01:test_account&password=111
+revoke select on view *.* from private_reader;
+-- @session
+-- @session:id=10&user=vw01:private_reader_user:private_reader&password=111
+execute pvs_reader;
+deallocate prepare pvs_reader;
+-- @session
+-- @session:id=1&user=vw01:test_account&password=111
+drop user private_reader_user;
+drop role private_reader;
+drop database view_pub_db;
+drop database s_private;
+-- @session
+drop publication p_private;
+drop view v_nested_invoker;
+drop view v_private_invoker;
+drop view v_private;
+
+-- The explicit-base control stays directly accessible.
+drop publication if exists p_view;
 create publication p_view database view_pub_db table base,v_only account vw01;
 select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and database_name = 'view_pub_db' order by pub_name;
+drop publication if exists p_view_filter;
+create publication p_view_filter database view_pub_db table t2,v_join account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_view;
 create database s_view from sys publication p_view;
 show create view s_view.v_only;
 select count(*), sum(v) from s_view.v_only;
+-- The same row filter must apply when the source is an explicit member.
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select * from base where id = 2"}}';
+select id, v from s_view.v_only order by id;
+-- An explicitly published View from a second subscription is usable in
+-- the same row filter as an explicitly published table from that subscription.
+create database s_view_filter from sys publication p_view_filter;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select base.id, base.v from base join s_view_filter.t2 x on x.a = base.id"}}';
+select id, v from s_view.v_only order by id;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select base.id, base.v from base join s_view_filter.v_join x on x.a = base.id"}}';
+select id, v from s_view.v_only order by id;
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+drop database s_view_filter;
 select * from s_view.t1;
 drop database s_view;
 -- @session
+drop publication p_view_filter;
 
 -- database-level publication control keeps supporting views
 drop publication if exists p_db_level;
@@ -74,16 +196,46 @@ create publication p_db_level database view_pub_db account vw01;
 drop database if exists s_db_level;
 create database s_db_level from sys publication p_db_level;
 select count(*), sum(v) from s_db_level.v_only;
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"view_pub_db.base":"select * from base where id = 2"}}';
+select id, v from s_db_level.v_only order by id;
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+show columns from s_db_level.v_nested;
 drop database s_db_level;
 -- @session
 
--- missing intermediate view of a nested view is rejected
-drop publication if exists p_nested_bad;
-create publication p_nested_bad database view_pub_db table t1,v_nested account vw01;
-
--- missing base table of a two-table join view is rejected
-drop publication if exists p_join_bad;
-create publication p_join_bad database view_pub_db table t1,v_join account vw01;
+-- The outer View can reach its hidden intermediate View and both join inputs.
+drop publication if exists p_nested_only;
+create publication p_nested_only database view_pub_db table v_nested account vw01;
+-- @session:id=1&user=vw01:test_account&password=111
+drop database if exists s_nested_only;
+create database s_nested_only from sys publication p_nested_only;
+show tables from s_nested_only;
+select * from s_nested_only.v_nested;
+show columns from s_nested_only.v_nested;
+select table_name, column_name, lower(column_type) as column_type
+  from information_schema.columns where table_schema = 's_nested_only'
+  order by table_name, ordinal_position;
+create database pub_view_copy;
+create table pub_view_copy.nested_copy as select * from s_nested_only.v_nested;
+show columns from pub_view_copy.nested_copy;
+select * from pub_view_copy.nested_copy;
+create view pub_view_copy.direct_v as select a from s_nested_only.v_nested;
+select * from pub_view_copy.direct_v;
+prepare pvs_create from 'create view pub_view_copy.prepared_v as select a from s_nested_only.v_nested';
+execute pvs_create;
+deallocate prepare pvs_create;
+select * from pub_view_copy.prepared_v;
+prepare pvs_alter from 'alter view pub_view_copy.prepared_v as select a + 1 as a from s_nested_only.v_nested';
+execute pvs_alter;
+deallocate prepare pvs_alter;
+select * from pub_view_copy.prepared_v;
+drop database pub_view_copy;
+select * from s_nested_only.v_join;
+drop database s_nested_only;
+-- @session
+drop publication p_nested_only;
 
 -- dependency on a relation of another database is rejected
 create database other_db_27767;
@@ -105,12 +257,49 @@ drop view v_account;
 -- a system relation that every account owns is published and queryable
 create view v_sysuser as select user_name from mo_catalog.mo_user;
 drop publication if exists p_sysuser;
-create publication p_sysuser database view_pub_db table v_sysuser account vw01;
+create view v_catalog_tables as select reldatabase, relname from mo_catalog.mo_tables;
+create view v_catalog_schemas as select schema_name from information_schema.schemata;
+create cluster table mo_catalog.pvs_system_history (id int);
+insert into mo_catalog.pvs_system_history select 7, account_id from mo_catalog.mo_account where account_name = 'vw01';
+create view v_system_history as select id from mo_catalog.pvs_system_history;
+create publication p_sysuser database view_pub_db table v_sysuser,v_catalog_tables,v_catalog_schemas,v_system_history account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_sysuser;
 create database s_sysuser from sys publication p_sysuser;
 select * from s_sysuser.v_sysuser order by user_name;
+create database subscriber_catalog;
+create table subscriber_catalog.local_table (a int);
+select relname from s_sysuser.v_catalog_tables where reldatabase = 'subscriber_catalog';
+select schema_name from s_sysuser.v_catalog_schemas where schema_name = 'subscriber_catalog';
+-- A subscriber row filter applies equally to a direct system View read and
+-- to the same system View inside an admitted published definition.
+create database subscriber_catalog_hidden;
+select schema_name from s_sysuser.v_catalog_schemas
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+set enable_remap_hint = 1;
+set remap_rewrites = '{"rewrites":{"information_schema.schemata":"select * from information_schema.schemata where schema_name = ''subscriber_catalog''"}}';
+select schema_name from information_schema.schemata
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+select schema_name from s_sysuser.v_catalog_schemas
+where schema_name in ('subscriber_catalog', 'subscriber_catalog_hidden') order by schema_name;
+set remap_rewrites = '';
+set enable_remap_hint = 0;
+show tables from s_sysuser;
+drop database subscriber_catalog_hidden;
+drop database subscriber_catalog;
+create snapshot pub_view_scope_system_history for account;
+select id from s_sysuser.v_system_history {snapshot = 'pub_view_scope_system_history'};
+-- @session
+
+drop table mo_catalog.pvs_system_history;
+-- @session:id=1&user=vw01:test_account&password=111
+select id from mo_catalog.pvs_system_history {snapshot = 'pub_view_scope_system_history'};
+select id from s_sysuser.v_system_history {snapshot = 'pub_view_scope_system_history'};
+select id from s_sysuser.v_system_history;
+select table_name, column_name from information_schema.columns
+where table_schema = 's_sysuser' and table_name in ('v_system_history', 'v_sysuser') order by table_name, ordinal_position;
+drop snapshot pub_view_scope_system_history;
 drop database s_sysuser;
 -- @session
 
@@ -195,12 +384,10 @@ select * from s_unusedcte.v_unusedcte;
 drop database s_unusedcte;
 -- @session
 
--- the control: a referenced CTE still publishes its base table requirement
+-- A referenced CTE can use its base table privately.
 create view v_usedcte as with used as (select id from base) select count(*) as c from used;
-drop publication if exists p_usedcte_bad;
-create publication p_usedcte_bad database view_pub_db table v_usedcte account vw01;
 drop publication if exists p_usedcte;
-create publication p_usedcte database view_pub_db table base,v_usedcte account vw01;
+create publication p_usedcte database view_pub_db table v_usedcte account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_usedcte;
@@ -213,10 +400,8 @@ drop database s_usedcte;
 -- the binder binds the reference inside a's body to the physical base table,
 -- so the persisted dependency requires it even though a CTE named base exists
 create view v_fwd as with a as (select id from base), base as (select 1 as id) select id from a;
-drop publication if exists p_fwd_bad;
-create publication p_fwd_bad database view_pub_db table v_fwd account vw01;
 drop publication if exists p_fwd;
-create publication p_fwd database view_pub_db table base,v_fwd account vw01;
+create publication p_fwd database view_pub_db table v_fwd account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_fwd;
@@ -240,10 +425,8 @@ drop database s_nestedcte;
 
 -- the control: a referenced CTE inside a derived table requires its relation
 create view v_nestedcte2 as select * from (with used as (select id from base) select * from used) as d;
-drop publication if exists p_nestedcte2_bad;
-create publication p_nestedcte2_bad database view_pub_db table v_nestedcte2 account vw01;
 drop publication if exists p_nestedcte2;
-create publication p_nestedcte2 database view_pub_db table base,v_nestedcte2 account vw01;
+create publication p_nestedcte2 database view_pub_db table v_nestedcte2 account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_nestedcte2;
@@ -258,8 +441,6 @@ drop database s_nestedcte2;
 create table src(id int);
 insert into src values (4);
 create view v_mask as with src as (select 9 as id) select * from (with a as (select id from src), src as (select 1 as id) select id from a) as d;
-drop publication if exists p_mask_bad;
-create publication p_mask_bad database view_pub_db table v_mask account vw01;
 drop publication if exists p_mask;
 create publication p_mask database view_pub_db table src,v_mask account vw01;
 
@@ -317,22 +498,29 @@ create publication p_dup database view_pub_db table v_only,v_only,base account v
 select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and database_name = 'view_pub_db' order by pub_name;
 drop publication p_dup;
 
--- narrowing ALTER to an incomplete list is rejected and preserves the
--- publication, while the working subscription keeps answering queries
+-- Narrowing the publication admits only the explicit objects while the View
+-- keeps its existing dependencies.
 drop publication if exists p_narrow;
 create publication p_narrow database view_pub_db table t1,t2,v_join,v_nested account vw01;
 
 -- @session:id=1&user=vw01:test_account&password=111
 drop database if exists s_narrow;
 create database s_narrow from sys publication p_narrow;
-select count(*) as nested_count from s_narrow.v_nested;
+prepare pvs_base from 'select * from s_narrow.t2 order by a';
+prepare pvs_view from 'select * from s_narrow.v_nested';
+execute pvs_base;
+execute pvs_view;
 -- @session
 
 alter publication p_narrow table t1,v_nested;
 select pub_name, database_name, table_list from mo_catalog.mo_pubs where account_name = 'sys' and pub_name = 'p_narrow' order by pub_name;
 
 -- @session:id=1&user=vw01:test_account&password=111
-select count(*) as nested_count from s_narrow.v_nested;
+execute pvs_base;
+execute pvs_view;
+select * from s_narrow.t2;
+deallocate prepare pvs_base;
+deallocate prepare pvs_view;
 drop database s_narrow;
 -- @session
 
@@ -472,9 +660,11 @@ use view_pub_db;
 create table healthy(id int);
 insert into healthy values (7);
 create table other(id int);
+insert into other values (42);
 create view v_late as select id from base;
+create view v_healthy as select id from healthy;
 drop publication if exists p_late;
-create publication p_late database view_pub_db table healthy,base,v_late account vw01,vw02,vw03;
+create publication p_late database view_pub_db table healthy,base,v_late,v_healthy account vw01,vw02,vw03;
 
 -- both early subscribers hold working subscriptions before the break
 -- @session:id=1&user=vw01:test_account&password=111
@@ -495,13 +685,43 @@ select * from s_late2.v_late order by id;
 -- publication list while moving its dependency to the unpublished table
 alter view v_late as select id from other;
 
--- the broken view fails only its own queries; healthy tables keep answering
+-- The changed definition reads its new private dependency.
 -- @session:id=1&user=vw01:test_account&password=111
 select * from s_late.healthy;
 select * from s_late.v_late order by id;
+show columns from s_late.v_late;
 -- @session
 
--- a fresh subscription is still rejected at creation
+-- Rebinding the current definition must not extend the publication domain.
+alter view v_late as select a as id from other_db_27767.src;
+-- @session:id=1&user=vw01:test_account&password=111
+select * from s_late.v_late order by id;
+show columns from s_late.v_late;
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+-- @session
+
+-- A same-database qualified source is also invalid after publication.
+alter view v_late as select id from view_pub_db.other;
+-- @session:id=1&user=vw01:test_account&password=111
+select * from s_late.v_late order by id;
+show columns from s_late.v_late;
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+-- @session
+-- An unsupported function invalidates only the altered view, not healthy metadata.
+alter view v_late as select mo_table_rows('view_pub_db', 'base') as id;
+-- @session:id=1&user=vw01:test_account&password=111
+select * from s_late.v_late order by id;
+show columns from s_late.v_late;
+select table_name, column_name from information_schema.columns
+where table_schema = 's_late' and table_name in ('v_late', 'v_healthy') order by table_name, ordinal_position;
+-- @session
+
+alter view v_late as select id from other;
+-- An incompatible private dependency fails binding after a column rename.
+alter table other rename column id to removed_id;
+-- a fresh subscription is rejected at creation
 -- @session:id=3&user=vw03:test_account&password=111
 drop database if exists s_late3;
 create database s_late3 from sys publication p_late;
@@ -1588,10 +1808,8 @@ create account vw05 admin_name = 'test_account' identified by '111';
 -- switched mode on its NEXT fresh connection, and the validating probe must
 -- inherit exactly that context instead of assuming mode 1 - a mode-0
 -- publisher session with case-distinct tables Base/base and a view over
--- Base publishes its matching-case scope, the incomplete wrong-case scope
--- keeps its must-include rejection from the definition's own recorded
--- mode, and a mode-0 subscriber session resolves the published
--- source-case relation through the subscription. Each session id below is
+-- Base resolves with its recorded case mode even when only base is public,
+-- and a mode-0 subscriber reads the distinct original source. Each session id below is
 -- used exactly once so every block runs on its own fresh connection
 -- @session:id=30&user=vw04:test_account&password=111
 set global lower_case_table_names = 0;
@@ -1627,7 +1845,11 @@ select @@lower_case_table_names;
 drop database if exists s_case_ok;
 create database s_case_ok from vw04 publication p_case_ok;
 select id, x from s_case_ok.v_Base order by id;
-drop database if exists s_case_ok;
+drop database s_case_ok;
+create database s_case_ok from vw04 publication p_case_wrong;
+select id, x from s_case_ok.v_Base order by id;
+select id, x from s_case_ok.base order by id;
+drop database s_case_ok;
 -- @session
 
 -- restore both accounts' default case mode, then clean up on fresh
@@ -1719,6 +1941,7 @@ drop publication p_rebind;
 drop publication p_alive;
 drop publication p_late;
 drop view v_late;
+drop view v_healthy;
 drop view v_rebind;
 drop view v_alive;
 drop view v_alluser;

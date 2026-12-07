@@ -256,6 +256,52 @@ func (exec *sumAvgDecExec[A, S]) appendSingleGroupResult(dst *vector.Vector) err
 	return nil
 }
 
+func (exec *sum128Exec[A]) singleGroupReuseState() (*aggExec, bool) {
+	if exec == nil {
+		return nil, false
+	}
+	return &exec.aggExec, true
+}
+
+func (exec *sum128Exec[A]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
+	return exec.bulkFillRange(0, offset, rows, vectors)
+}
+
+func (exec *sum128Exec[A]) appendSingleGroupResult(dst *vector.Vector) error {
+	sumVec := exec.state[0].vecs[0]
+	sums := vector.MustFixedColNoTypeCheck[types.Decimal128](sumVec)
+	if err := vector.AppendFixed(dst, sums[0], sumVec.IsNull(0), dst.MPool()); err != nil {
+		return err
+	}
+	sums[0] = types.Decimal128{}
+	// GroupGrow already reserved this NULL bit; this does not allocate.
+	sumVec.SetNull(0)
+	return nil
+}
+
+func (exec *sum64Exec[A, T]) singleGroupReuseState() (*aggExec, bool) {
+	if exec == nil {
+		return nil, false
+	}
+	return &exec.aggExec, true
+}
+
+func (exec *sum64Exec[A, T]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
+	return exec.bulkFillRange(0, offset, rows, vectors)
+}
+
+func (exec *sum64Exec[A, T]) appendSingleGroupResult(dst *vector.Vector) error {
+	sumVec := exec.state[0].vecs[0]
+	sums := vector.MustFixedColNoTypeCheck[T](sumVec)
+	if err := vector.AppendFixed(dst, sums[0], sumVec.IsNull(0), dst.MPool()); err != nil {
+		return err
+	}
+	sums[0] = 0
+	// GroupGrow already reserved this NULL bit; this does not allocate.
+	sumVec.SetNull(0)
+	return nil
+}
+
 func (exec *sumAvgExec[T, A]) bulkFillSingleGroupRange(offset, rows int, vectors []*vector.Vector) error {
 	if exec.isSum {
 		return exec.bulkFillSumRange(0, offset, rows, vectors)
