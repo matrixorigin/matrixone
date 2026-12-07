@@ -16,15 +16,37 @@ package datasync
 
 import (
 	"context"
-	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/lni/goutils/leaktest"
+	"github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/logservice"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+// blockingTruncateClient holds the worker until the test releases the call.
+type blockingTruncateClient struct {
+	logservice.StandbyClient
+	entered chan truncateCall
+	release chan struct{}
+}
+
+type truncateCall struct {
+	ctx context.Context
+	lsn logservice.Lsn
+}
+
+func (c *blockingTruncateClient) Truncate(ctx context.Context, lsn logservice.Lsn) error {
+	select {
+	case c.entered <- truncateCall{ctx: ctx, lsn: lsn}:
+	default:
+	}
+	<-c.release
+	return c.StandbyClient.Truncate(ctx, lsn)
+}
 
 func TestTruncation_Create(t *testing.T) {
 	defer leaktest.AfterTest(t)()
@@ -67,7 +89,7 @@ func TestTruncation_Start(t *testing.T) {
 
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
-			go tr.Start(ctx)
+			tr.Start(ctx)
 		}
 		logservice.RunClientTest(t, false, nil, fn)
 	})
@@ -80,12 +102,40 @@ func TestTruncation_Start(t *testing.T) {
 				&syncedLsn,
 				withTruncateInterval(time.Millisecond),
 			)
-			defer tr.Close()
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			go tr.Start(ctx)
-			time.Sleep(time.Millisecond * 50)
+			lsn, err := c.Append(ctx, c.GetLogRecord(1))
+			require.NoError(t, err)
+			require.NotZero(t, lsn)
+			syncedLsn.Store(uint64(lsn))
+			blocked := &blockingTruncateClient{
+				StandbyClient: c.(logservice.StandbyClient),
+				entered:       make(chan truncateCall, 1),
+				release:       make(chan struct{}),
+			}
+			tr.(*truncation).client.client = blocked
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tr.Start(ctx)
+			}()
+			defer func() {
+				cancel()
+				close(blocked.release)
+				// RunClientTest owns the same client and closes it on return.
+				// Never return to it while the worker can still use the client.
+				<-done
+				tr.Close()
+			}()
+			select {
+			case call := <-blocked.entered:
+				require.Equal(t, lsn, call.lsn)
+				cancel()
+				require.ErrorIs(t, call.ctx.Err(), context.Canceled)
+			case <-ctx.Done():
+				t.Fatal("truncation worker did not enter the client")
+			}
 		}
 		logservice.RunClientTest(t, false, nil, fn)
 	})
@@ -101,12 +151,18 @@ func TestTruncation_Start(t *testing.T) {
 			defer tr.Close()
 			tr.(*truncation).client.client = c.(logservice.StandbyClient)
 			trun := tr.(*truncation)
-			trun.syncedLSN.Store(10)
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			go tr.Start(ctx)
-			time.Sleep(time.Millisecond * 50)
+			lsn, err := c.Append(ctx, c.GetLogRecord(1))
+			require.NoError(t, err)
+			require.NotZero(t, lsn)
+			trun.syncedLSN.Store(uint64(lsn))
+			require.NoError(t, trun.truncate(ctx))
+			assert.Equal(t, uint64(lsn), trun.lastTruncateLsn)
+			truncated, err := trun.client.getTruncatedLsn(ctx)
+			assert.NoError(t, err)
+			assert.Equal(t, uint64(lsn), truncated)
 		}
 		logservice.RunClientTest(t, false, nil, fn)
 	})

@@ -194,7 +194,7 @@ func showFullTablesFromTS(ctx context.Context,
 	to uint32) ([]*tableInfo, error) {
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] start to show full table `%s.%s`", from, ts, dbName, tblName))
 	newCtx := defines.AttachAccountId(ctx, from)
-	sql := buildTableInfoListSQL(dbName, tblName, ts, from)
+	sql := buildTableInfoListSQL(dbName, tblName, timestamp.Timestamp{PhysicalTime: ts}, from)
 
 	getLogger(sid).Info(fmt.Sprintf("[%d:%d] show full table `%s.%s` sql: %s", from, ts, dbName, tblName, sql))
 	// cols: table name, table type, relkind, view definition

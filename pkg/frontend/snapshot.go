@@ -2074,12 +2074,9 @@ func showFullTables(
 ) ([]*tableInfo, error) {
 
 	newCtx := ctx
-	ts := int64(0)
+	ts := snapshotTimestamp(snapshot)
 
 	if snapshot != nil {
-		if snapshot.TS != nil {
-			ts = snapshot.TS.PhysicalTime
-		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
 		}
@@ -2119,11 +2116,8 @@ func showFullTables(
 	return ans, nil
 }
 
-func buildTableInfoListSQL(dbName string, tblName string, ts int64, accountId uint32) string {
-	snapshotSpec := ""
-	if ts > 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", ts)
-	}
+func buildTableInfoListSQL(dbName string, tblName string, ts timestamp.Timestamp, accountId uint32) string {
+	snapshotSpec := moTimestampSQL(ts)
 	whereClause := buildTableInfoListWhereClause(dbName, tblName, accountId)
 	sql := fmt.Sprintf(
 		"select relname, case relkind when %s then 'VIEW' when %s then 'CLUSTER TABLE' else 'BASE TABLE' end as table_type, relkind, viewdef from %s.mo_tables%s where %s",
@@ -2349,7 +2343,7 @@ func getCreateTableSql(
 		quoteIdentifierForSQL(dbName), quoteIdentifierForSQL(tblName))
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sql += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sql += moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
@@ -2455,7 +2449,7 @@ func getFkDeps(
 	sql := "select db_name, table_name, refer_db_name, refer_table_name from mo_catalog.mo_foreign_keys"
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			sql += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			sql += moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			newCtx = defines.AttachAccountId(newCtx, snapshot.Tenant.TenantID)
