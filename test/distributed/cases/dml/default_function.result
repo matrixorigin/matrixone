@@ -12,6 +12,8 @@ s SET('x', 'y') DEFAULT 'x',
 nn INT NOT NULL,
 expr_col INT DEFAULT (1 + 2),
 ts_col DATETIME DEFAULT CURRENT_TIMESTAMP,
+ts_nn_col DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ts_expr_col DATETIME DEFAULT (CURRENT_TIMESTAMP),
 gen_col INT GENERATED ALWAYS AS (a + 1) STORED
 );
 INSERT INTO t_def_func (a, b, c, d, nn) VALUES (1, 'x', 5, 1.00, 100), (2, 'y', 6, 2.00, 200);
@@ -70,8 +72,31 @@ SELECT id, nn FROM t_def_func ORDER BY id;
 11  ¦  99
 SELECT DEFAULT(expr_col) FROM t_def_func;
 DEFAULT function cannot be used with default value expressions
-SELECT DEFAULT(ts_col) FROM t_def_func;
+SELECT DEFAULT(ts_expr_col) FROM t_def_func;
 DEFAULT function cannot be used with default value expressions
+SELECT DEFAULT(ts_col), DEFAULT(ts_nn_col) FROM t_def_func LIMIT 1;
+➤ default(ts_col)[93,19,0]  ¦  default(ts_nn_col)[93,19,0]  𝄀
+null  ¦  0000-00-00 00:00:00
+CREATE TABLE t_gen_def (a INT DEFAULT 5, g INT GENERATED ALWAYS AS (a + DEFAULT(a)) STORED);
+INSERT INTO t_gen_def (a) VALUES (1);
+SELECT a, g FROM t_gen_def;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  6
+ALTER TABLE t_gen_def ALTER a SET DEFAULT 6;
+INSERT INTO t_gen_def (a) VALUES (1);
+SELECT a, g FROM t_gen_def ORDER BY g;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+1  ¦  6  𝄀
+1  ¦  7
+DROP TABLE t_gen_def;
+CREATE TABLE t_gen_fwd (g INT GENERATED ALWAYS AS (DEFAULT(a) + 1) STORED, a INT NOT NULL DEFAULT 5);
+INSERT INTO t_gen_fwd (a) VALUES (10);
+SELECT a, g FROM t_gen_fwd;
+➤ a[4,32,0]  ¦  g[4,32,0]  𝄀
+10  ¦  6
+ALTER TABLE t_gen_fwd RENAME COLUMN a TO b;
+invalid input: Cannot modify column 'a': generated column 'g' depends on it
+DROP TABLE t_gen_fwd;
 SELECT 1 AS alias_col, DEFAULT(alias_col) FROM t_def_func;
 Unknown column 'alias_col' in 'field list'
 DROP VIEW v_def_func;

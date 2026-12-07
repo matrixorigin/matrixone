@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/gogo/protobuf/proto"
 	"github.com/google/uuid"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -33,6 +34,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
@@ -528,6 +530,14 @@ func buildAlterTableCopy(stmt *tree.AlterTable, cctx CompilerContext, tableDef *
 	}
 	if err := validateDefaultColumnDependencies(ctx, copyTableDef.Cols); err != nil {
 		return nil, err
+	}
+	reboundGenCols, err := rebindGeneratedColumnsWithDefaultFunc(cctx, copyTableDef, schemaName)
+	if err != nil {
+		return nil, err
+	}
+	for _, colName := range reboundGenCols {
+		affectedCols = append(affectedCols, colName)
+		generatedDependencySeeds[colName] = struct{}{}
 	}
 	if err := validateVirtualTimestampExpansion(ctx, copyTableDef); err != nil {
 		return nil, err
@@ -1307,8 +1317,11 @@ func alterCopyGeneratedDefinitionMayChangeValues(source, target *plan.GeneratedC
 	// OriginString is the stable expression representation used to recreate
 	// generated columns for COPY. Missing text cannot prove the definitions are
 	// unchanged, so fail closed and validate the live FK endpoints.
-	return source.OriginString == "" || target.OriginString == "" ||
-		source.OriginString != target.OriginString
+	if source.OriginString == "" || target.OriginString == "" ||
+		source.OriginString != target.OriginString {
+		return true
+	}
+	return !proto.Equal(source.Expr, target.Expr)
 }
 
 func appendAlterGeneratedDependents(
@@ -1920,7 +1933,11 @@ Loop:
 				algorithm = plan.AlterTable_INPLACE
 			}
 		case *tree.AlterTableAlterColumnClause:
-			algorithm = plan.AlterTable_COPY
+			if option.OptionType == tree.AlterColumnOptionSetVisibility {
+				algorithm = plan.AlterTable_COPY
+			} else {
+				algorithm = plan.AlterTable_INPLACE
+			}
 		case *tree.AlterTableOrderByColumnClause:
 			algorithm = plan.AlterTable_COPY
 		case *tree.TableOptionCharset:
@@ -2255,5 +2272,157 @@ func geometryEmptyWKTForSubtype(subtype string) string {
 		return "MULTIPOLYGON EMPTY"
 	default:
 		return subtype + " EMPTY"
+	}
+}
+
+func rebindGeneratedColumnsWithDefaultFunc(cctx CompilerContext, tableDef *TableDef, schemaName string) ([]string, error) {
+	if tableDef == nil {
+		return nil, nil
+	}
+	ctx := cctx.GetContext()
+	bindCtx := ddlExpressionContext(cctx, ctx)
+	proc := cctx.GetProcess()
+	var rebound []string
+	for _, col := range tableDef.Cols {
+		if col == nil || col.GeneratedCol == nil || col.GeneratedCol.OriginString == "" {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(col.GeneratedCol.OriginString), "default") {
+			continue
+		}
+		stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(ctx, col.GeneratedCol.OriginString)
+		if !ok {
+			continue
+		}
+		genExpr, err := bindGeneratedExprAST(bindCtx, expr, col.Name, col.Typ, tableDef.Cols, schemaName, proc)
+		stmt.Free()
+		if err != nil {
+			return nil, err
+		}
+		if !proto.Equal(col.GeneratedCol.Expr, genExpr) {
+			col.GeneratedCol.Expr = genExpr
+			rebound = append(rebound, col.Name)
+		}
+	}
+	return rebound, nil
+}
+
+func generatedColReferencesDefaultOf(ctx context.Context, origin string, colName string) bool {
+	if origin == "" || !strings.Contains(strings.ToLower(origin), "default") {
+		return false
+	}
+	stmt, expr, ok := parseGeneratedColExprWithDefaultFunc(ctx, origin)
+	if !ok {
+		return false
+	}
+	defer stmt.Free()
+	return astFindDefaultFunc(expr, colName)
+}
+
+func parseGeneratedColExprWithDefaultFunc(ctx context.Context, origin string) (tree.Statement, tree.Expr, bool) {
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL, "SELECT "+origin, 1)
+	if err != nil {
+		return nil, nil, false
+	}
+	sel, ok := stmt.(*tree.Select)
+	if !ok {
+		stmt.Free()
+		return nil, nil, false
+	}
+	sc, ok := sel.Select.(*tree.SelectClause)
+	if !ok || len(sc.Exprs) != 1 {
+		stmt.Free()
+		return nil, nil, false
+	}
+	expr := sc.Exprs[0].Expr
+	if !astContainsDefaultFunc(expr) {
+		stmt.Free()
+		return nil, nil, false
+	}
+	return stmt, expr, true
+}
+
+func astContainsDefaultFunc(expr tree.Expr) bool {
+	return astFindDefaultFunc(expr, "")
+}
+
+func astFindDefaultFunc(expr tree.Expr, targetCol string) bool {
+	if expr == nil {
+		return false
+	}
+	switch e := expr.(type) {
+	case *tree.DefaultVal:
+		if e.Expr == nil {
+			return false
+		}
+		if targetCol == "" {
+			return true
+		}
+		if u, ok := e.Expr.(*tree.UnresolvedName); ok {
+			return strings.EqualFold(u.ColName(), targetCol)
+		}
+		return false
+	case *tree.ParenExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.BinaryExpr:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+	case *tree.UnaryExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.ComparisonExpr:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+	case *tree.AndExpr:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+	case *tree.OrExpr:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+	case *tree.XorExpr:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.Right, targetCol)
+	case *tree.NotExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsNullExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsNotNullExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsUnknownExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsNotUnknownExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsTrueExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsNotTrueExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsFalseExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.IsNotFalseExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.RangeCond:
+		return astFindDefaultFunc(e.Left, targetCol) || astFindDefaultFunc(e.From, targetCol) || astFindDefaultFunc(e.To, targetCol)
+	case *tree.CastExpr:
+		return astFindDefaultFunc(e.Expr, targetCol)
+	case *tree.FuncExpr:
+		for _, arg := range e.Exprs {
+			if astFindDefaultFunc(arg, targetCol) {
+				return true
+			}
+		}
+		return false
+	case *tree.CaseExpr:
+		if astFindDefaultFunc(e.Expr, targetCol) || astFindDefaultFunc(e.Else, targetCol) {
+			return true
+		}
+		for _, w := range e.Whens {
+			if w != nil && (astFindDefaultFunc(w.Cond, targetCol) || astFindDefaultFunc(w.Val, targetCol)) {
+				return true
+			}
+		}
+		return false
+	case *tree.Tuple:
+		for _, item := range e.Exprs {
+			if astFindDefaultFunc(item, targetCol) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
 }

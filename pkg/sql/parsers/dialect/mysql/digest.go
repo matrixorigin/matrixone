@@ -19,13 +19,53 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+var mysqlDigestTokenStrings map[uint16]string
+
+func init() {
+	mysqlDigestTokenStrings = map[uint16]string{
+		mysqlTokAND_AND_SYM:             "&&",
+		mysqlTokEQ:                      "=",
+		mysqlTokEQUAL_SYM:               "<=>",
+		mysqlTokFALSE_SYM:               "FALSE",
+		mysqlTokGE:                      ">=",
+		mysqlTokLE:                      "<=",
+		mysqlTokNE:                      "!=",
+		mysqlTokNOT2:                    "!",
+		mysqlTokNULL_SYM:                "NULL",
+		mysqlTokOR2:                     "||",
+		mysqlTokOR_OR_SYM:               "||",
+		mysqlTokSET_VAR:                 ":=",
+		mysqlTokSHIFT_LEFT:              "<<",
+		mysqlTokSHIFT_RIGHT:             ">>",
+		mysqlTokJSON_SEPARATOR:          "->",
+		mysqlTokJSON_UNQUOTED_SEPARATOR: "->>",
+		mysqlTokTRUE_SYM:                "TRUE",
+		mysqlTokVALUES:                  "VALUES",
+		mysqlTokVALUE_SYM:               "VALUE",
+		357:                             "CURRENT_DATE",
+		878:                             "VARCHAR",
+		880:                             "VARIANCE",
+	}
+	keys := make([]string, 0, len(mysqlDigestKeywordTokens))
+	for k := range mysqlDigestKeywordTokens {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		id := mysqlDigestKeywordTokens[k]
+		if _, exists := mysqlDigestTokenStrings[id]; !exists {
+			mysqlDigestTokenStrings[id] = k
+		}
+	}
+}
 
 type digestToken struct {
 	id      int
@@ -33,7 +73,232 @@ type digestToken struct {
 	rawText string
 }
 
-func prepareDigestTokens(ctx context.Context, sql string, sqlMode string, maxDigestLength int) ([]digestToken, bool, error) {
+type digestStorage struct {
+	data        []byte
+	maxBytes    int
+	full        bool
+	offsets     []int
+	customTexts map[uint16]string
+}
+
+func newDigestStorage(maxBytes int) *digestStorage {
+	return &digestStorage{
+		data:     make([]byte, 0, 64),
+		maxBytes: maxBytes,
+		offsets:  make([]int, 0, 32),
+	}
+}
+
+func (s *digestStorage) peekLastToken() (uint16, bool) {
+	if len(s.offsets) == 0 {
+		return 0, false
+	}
+	off := s.offsets[len(s.offsets)-1]
+	return binary.LittleEndian.Uint16(s.data[off : off+2]), true
+}
+
+func (s *digestStorage) peekLastTwoTokens() (uint16, uint16, bool) {
+	n := len(s.offsets)
+	if n < 2 {
+		return 0, 0, false
+	}
+	off1 := s.offsets[n-2]
+	off2 := s.offsets[n-1]
+	return binary.LittleEndian.Uint16(s.data[off1 : off1+2]),
+		binary.LittleEndian.Uint16(s.data[off2 : off2+2]), true
+}
+
+func (s *digestStorage) popTokens(n int) {
+	if n <= 0 || n > len(s.offsets) {
+		return
+	}
+	cut := s.offsets[len(s.offsets)-n]
+	s.data = s.data[:cut]
+	s.offsets = s.offsets[:len(s.offsets)-n]
+}
+
+func (s *digestStorage) storeToken(tokID uint16) {
+	if s.full {
+		return
+	}
+	if s.maxBytes > 0 && len(s.data)+2 > s.maxBytes {
+		s.full = true
+		return
+	}
+	s.offsets = append(s.offsets, len(s.data))
+	s.data = binary.LittleEndian.AppendUint16(s.data, tokID)
+}
+
+func (s *digestStorage) addIdent(tokID uint16, ident string) {
+	if s.full {
+		return
+	}
+	if len(ident) > 0xffff || (s.maxBytes > 0 && len(s.data)+4+len(ident) > s.maxBytes) {
+		s.full = true
+		return
+	}
+	s.offsets = append(s.offsets, len(s.data))
+	s.data = binary.LittleEndian.AppendUint16(s.data, tokID)
+	s.data = binary.LittleEndian.AppendUint16(s.data, uint16(len(ident)))
+	s.data = append(s.data, ident...)
+}
+
+// addToken appends a non-identifier token to the bounded token array while
+// applying MySQL 8.4 sql/sql_digest.cc:470-571 stack reductions.
+func (s *digestStorage) addToken(tokID uint16) {
+	if s.full {
+		return
+	}
+	if tokID == mysqlDigestTokGenericValue {
+		if prev, last, ok := s.peekLastTwoTokens(); ok &&
+			last == uint16(',') &&
+			(prev == mysqlDigestTokGenericValue || prev == mysqlDigestTokGenericValueList) {
+			s.popTokens(2)
+			s.storeToken(mysqlDigestTokGenericValueList)
+			return
+		}
+	} else if tokID == uint16(')') {
+		if prev, last, ok := s.peekLastTwoTokens(); ok && prev == uint16('(') {
+			switch last {
+			case mysqlDigestTokGenericValue:
+				s.popTokens(2)
+				if before, ok := s.peekLastToken(); ok && before == mysqlTokIN_SYM {
+					s.popTokens(1)
+					s.storeToken(mysqlDigestTokInGenericValueExpr)
+					return
+				}
+				if prev2, last2, ok := s.peekLastTwoTokens(); ok &&
+					last2 == uint16(',') &&
+					(prev2 == mysqlDigestTokRowSingleValue || prev2 == mysqlDigestTokRowSingleValueList) {
+					s.popTokens(2)
+					s.storeToken(mysqlDigestTokRowSingleValueList)
+					return
+				}
+				s.storeToken(mysqlDigestTokRowSingleValue)
+				return
+			case mysqlDigestTokGenericValueList:
+				s.popTokens(2)
+				if before, ok := s.peekLastToken(); ok && before == mysqlTokIN_SYM {
+					s.popTokens(1)
+					s.storeToken(mysqlDigestTokInGenericValueExpr)
+					return
+				}
+				if prev2, last2, ok := s.peekLastTwoTokens(); ok &&
+					last2 == uint16(',') &&
+					(prev2 == mysqlDigestTokRowMultipleValue || prev2 == mysqlDigestTokRowMultipleValueList) {
+					s.popTokens(2)
+					s.storeToken(mysqlDigestTokRowMultipleValueList)
+					return
+				}
+				s.storeToken(mysqlDigestTokRowMultipleValue)
+				return
+			}
+		}
+	}
+	s.storeToken(tokID)
+}
+
+func (s *digestStorage) recordCustomText(tokID uint16, text string) {
+	if tokID&0x8000 == 0 || text == "" {
+		return
+	}
+	if s.customTexts == nil {
+		s.customTexts = make(map[uint16]string)
+	}
+	if _, exists := s.customTexts[tokID]; !exists {
+		s.customTexts[tokID] = text
+	}
+}
+
+func (s *digestStorage) tokenString(tokID uint16) string {
+	switch tokID {
+	case mysqlDigestTokGenericValue:
+		return "?"
+	case mysqlDigestTokGenericValueList:
+		return "?, ..."
+	case mysqlDigestTokRowSingleValue:
+		return "(?)"
+	case mysqlDigestTokRowSingleValueList:
+		return "(?) /* , ... */"
+	case mysqlDigestTokRowMultipleValue:
+		return "(...)"
+	case mysqlDigestTokRowMultipleValueList:
+		return "(...) /* , ... */"
+	case mysqlDigestTokInGenericValueExpr:
+		return "IN (...)"
+	}
+	if tokID < 256 {
+		return string(byte(tokID))
+	}
+	if text, ok := mysqlDigestTokenStrings[tokID]; ok {
+		return text
+	}
+	if text, ok := s.customTexts[tokID]; ok {
+		return text
+	}
+	return ""
+}
+
+func (s *digestStorage) renderText() string {
+	var sb strings.Builder
+	pos := 0
+	inHint := false
+	first := true
+	writePart := func(part string) {
+		if part == "" {
+			return
+		}
+		if !first {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(part)
+		first = false
+	}
+	for pos+2 <= len(s.data) {
+		tokID := binary.LittleEndian.Uint16(s.data[pos : pos+2])
+		pos += 2
+		if tokID == mysqlDigestTokIdent || tokID == mysqlDigestTokIdentAt {
+			if pos+2 > len(s.data) {
+				break
+			}
+			identLen := int(binary.LittleEndian.Uint16(s.data[pos : pos+2]))
+			pos += 2
+			if pos+identLen > len(s.data) {
+				break
+			}
+			ident := string(s.data[pos : pos+identLen])
+			pos += identLen
+			if inHint {
+				writePart(ident)
+			} else {
+				writePart(quoteDigestIdent(ident))
+			}
+			continue
+		}
+		if tokID == mysqlDigestTokHintCommentOpen {
+			inHint = true
+			writePart("/*+")
+			continue
+		}
+		if tokID == mysqlDigestTokHintCommentClose {
+			inHint = false
+			writePart("*/")
+			continue
+		}
+		if tokID == uint16('@') && pos+2 <= len(s.data) && binary.LittleEndian.Uint16(s.data[pos:pos+2]) == uint16('@') {
+			pos += 2
+			writePart("@@")
+			continue
+		}
+		writePart(s.tokenString(tokID))
+	}
+	if s.full {
+		writePart("...")
+	}
+	return sb.String()
+}
+
+func prepareDigestStorage(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (*digestStorage, bool, error) {
 	stmts, err := ParseWithSQLMode(ctx, sql, 1, sqlMode)
 	defer func() {
 		for _, s := range stmts {
@@ -104,68 +369,69 @@ func prepareDigestTokens(ctx context.Context, sql string, sqlMode string, maxDig
 	}
 
 	norm := normalizeDigestTokens(rawTokens, flags)
-	norm = collapseDigestLists(norm)
-	return norm, false, nil
+	storage := buildDigestStorage(norm, maxDigestLength)
+	return storage, false, nil
 }
 
 // ComputeStatementDigestText validates sql as a single legal SQL statement under
 // sqlMode, normalizes its token stream according to MySQL 8.4 statement digest
-// rules, and truncates to maxDigestLength (returning isNull=true when
-// maxDigestLength == 0).
+// rules, and renders the text from the bounded token storage (returning isNull=true
+// when maxDigestLength == 0).
 func ComputeStatementDigestText(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (string, bool, error) {
-	norm, isNull, err := prepareDigestTokens(ctx, sql, sqlMode, maxDigestLength)
+	storage, isNull, err := prepareDigestStorage(ctx, sql, sqlMode, maxDigestLength)
 	if err != nil || isNull {
 		return "", isNull, err
 	}
-
-	var sb strings.Builder
-	for i, tok := range norm {
-		if i > 0 {
-			sb.WriteByte(' ')
-		}
-		sb.WriteString(tok.text)
-	}
-	digestText := sb.String()
-	if maxDigestLength > 0 && len(digestText) > maxDigestLength {
-		digestText = truncateDigestText(digestText, maxDigestLength)
-	}
-	return digestText, false, nil
+	return storage.renderText(), false, nil
 }
 
 // ComputeStatementDigest computes the lowercase 64-char SHA-256 hex digest of
 // the binary normalized token array (MySQL 8.4 sql_digest_storage::m_token_array).
 func ComputeStatementDigest(ctx context.Context, sql string, sqlMode string, maxDigestLength int) (string, bool, error) {
-	norm, isNull, err := prepareDigestTokens(ctx, sql, sqlMode, maxDigestLength)
+	storage, isNull, err := prepareDigestStorage(ctx, sql, sqlMode, maxDigestLength)
 	if err != nil || isNull {
 		return "", isNull, err
 	}
-	tokenArray := buildDigestTokenArray(norm, maxDigestLength)
-	sum := sha256.Sum256(tokenArray)
+	sum := sha256.Sum256(storage.data)
 	return hex.EncodeToString(sum[:]), false, nil
 }
 
-func appendDigestUint16(buf []byte, v uint16, maxDigestLength int) ([]byte, bool) {
-	if maxDigestLength > 0 && len(buf)+2 > maxDigestLength {
-		return buf, false
-	}
-	return binary.LittleEndian.AppendUint16(buf, v), true
-}
-
-func appendDigestIdent(buf []byte, tokID uint16, ident string, maxDigestLength int) ([]byte, bool) {
-	if maxDigestLength > 0 && len(buf)+4+len(ident) > maxDigestLength {
-		if len(buf)+4 >= maxDigestLength {
-			return buf, false
+func buildDigestStorage(tokens []digestToken, maxDigestLength int) *digestStorage {
+	s := newDigestStorage(maxDigestLength)
+	for i := 0; i < len(tokens) && !s.full; i++ {
+		tok := tokens[i]
+		switch tok.id {
+		case VALUE_ARG:
+			s.addToken(mysqlDigestTokGenericValue)
+		case ID:
+			s.addIdent(mysqlDigestTokIdent, tok.rawText)
+		case AT_AT_ID:
+			s.addToken(uint16('@'))
+			if !s.full {
+				s.addToken(uint16('@'))
+			}
+		case COMMENT:
+			if isOptimizerHintComment(tok.text) {
+				s.addToken(mysqlDigestTokHintCommentOpen)
+				if !s.full {
+					inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tok.text, "/*+"), "*/"))
+					if inner != "" {
+						s.addIdent(mysqlDigestTokIdent, inner)
+					}
+				}
+				if !s.full {
+					s.addToken(mysqlDigestTokHintCommentClose)
+				}
+			}
+		default:
+			tokID := mapDigestTokenID(tok)
+			if tokID&0x8000 != 0 {
+				s.recordCustomText(tokID, tok.text)
+			}
+			s.addToken(tokID)
 		}
-		ident = ident[:maxDigestLength-len(buf)-4]
-		buf = binary.LittleEndian.AppendUint16(buf, tokID)
-		buf = binary.LittleEndian.AppendUint16(buf, uint16(len(ident)))
-		buf = append(buf, ident...)
-		return buf, false
 	}
-	buf = binary.LittleEndian.AppendUint16(buf, tokID)
-	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(ident)))
-	buf = append(buf, ident...)
-	return buf, true
+	return s
 }
 
 func mapDigestTokenID(tok digestToken) uint16 {
@@ -223,91 +489,8 @@ func mapDigestTokenID(tok digestToken) uint16 {
 	return 0x8000 | uint16(tok.id)
 }
 
-func buildDigestTokenArray(tokens []digestToken, maxDigestLength int) []byte {
-	buf := make([]byte, 0, len(tokens)*4)
-	var ok bool
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		switch tok.id {
-		case VALUE_ARG:
-			if i+1 < len(tokens) && tokens[i+1].id == COMMENT && tokens[i+1].text == "/* , ... */" {
-				buf, ok = appendDigestUint16(buf, mysqlDigestTokGenericValueList, maxDigestLength)
-				i++
-			} else {
-				buf, ok = appendDigestUint16(buf, mysqlDigestTokGenericValue, maxDigestLength)
-			}
-		case VALUES, VALUE:
-			buf, ok = appendDigestUint16(buf, mapDigestTokenID(tok), maxDigestLength)
-			if ok && i+1 < len(tokens) && tokens[i+1].id == '(' && isValuesClausePosition(tokens, i) {
-				if endParen, matched := matchBalancedParens(tokens, i+1); matched &&
-					endParen+1 < len(tokens) &&
-					tokens[endParen+1].id == COMMENT &&
-					tokens[endParen+1].text == "/* , ... */" {
-					// In MySQL 8.4 sql_digest.cc, TOK_ROW_SINGLE_VALUE_LIST (1103) and
-					// TOK_ROW_MULTIPLE_VALUE_LIST (1105) replace the entire collapsed
-					// row tuple(s), rather than being appended after "( ... )".
-					rowTok := mysqlDigestTokRowMultipleValueList
-					if endParen == i+3 {
-						rowTok = mysqlDigestTokRowSingleValueList
-					}
-					buf, ok = appendDigestUint16(buf, rowTok, maxDigestLength)
-					i = endParen + 1
-				}
-			}
-		case ID:
-			buf, ok = appendDigestIdent(buf, mysqlDigestTokIdent, tok.rawText, maxDigestLength)
-		case AT_AT_ID:
-			buf, ok = appendDigestUint16(buf, uint16('@'), maxDigestLength)
-			if ok {
-				buf, ok = appendDigestUint16(buf, uint16('@'), maxDigestLength)
-			}
-		case COMMENT:
-			if isOptimizerHintComment(tok.text) {
-				buf, ok = appendDigestUint16(buf, mysqlDigestTokHintCommentOpen, maxDigestLength)
-				if ok {
-					inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(tok.text, "/*+"), "*/"))
-					if inner != "" {
-						buf, ok = appendDigestIdent(buf, mysqlDigestTokIdent, inner, maxDigestLength)
-					}
-				}
-				if ok {
-					buf, ok = appendDigestUint16(buf, mysqlDigestTokHintCommentClose, maxDigestLength)
-				}
-			}
-		default:
-			buf, ok = appendDigestUint16(buf, mapDigestTokenID(tok), maxDigestLength)
-		}
-		if !ok {
-			break
-		}
-	}
-	return buf
-}
-
 func isOptimizerHintComment(comment string) bool {
 	return strings.HasPrefix(comment, "/*+") && strings.HasSuffix(comment, "*/")
-}
-
-func truncateDigestText(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	if maxLen <= 0 {
-		return ""
-	}
-	if maxLen <= 3 {
-		limit := maxLen
-		for limit > 0 && !utf8.RuneStart(s[limit]) {
-			limit--
-		}
-		return s[:limit]
-	}
-	limit := maxLen - 3
-	// Back up to a valid UTF-8 rune boundary.
-	for limit > 0 && !utf8.RuneStart(s[limit]) {
-		limit--
-	}
-	return s[:limit] + "..."
 }
 
 func quoteDigestIdent(ident string) string {
@@ -333,20 +516,35 @@ func isNumericLiteralToken(tok int) bool {
 	return tok == INTEGRAL || tok == FLOAT
 }
 
-func isSyntacticNullContext(prevPrevLogicTok, prevLogicTok int, inDDLClause bool) bool {
+func isSyntacticNullContext(prevPrevLogicTok, prevLogicTok int, inDDLClause bool, parenDepth, ddlExprStartDepth int) bool {
 	if prevLogicTok == IS || (prevPrevLogicTok == IS && prevLogicTok == NOT) {
 		return true
 	}
 	if prevLogicTok == SET && (prevPrevLogicTok == DELETE || prevPrevLogicTok == UPDATE) {
 		return true
 	}
-	if inDDLClause && prevLogicTok != DEFAULT {
-		// In DDL column/constraint definitions (before SELECT/AS query bodies),
+	if inDDLClause && ddlExprStartDepth == 0 && parenDepth <= 1 &&
+		prevLogicTok != DEFAULT &&
+		prevLogicTok != '=' &&
+		prevLogicTok != '(' &&
+		prevLogicTok != ',' {
+		// In DDL column/constraint definitions (top-level attribute position,
+		// either CREATE TABLE parenDepth==1 or ALTER TABLE parenDepth==0),
 		// both `col TYPE NULL` and `col TYPE NOT NULL` are syntactic attributes,
-		// while `DEFAULT NULL` remains a literal value.
+		// while `DEFAULT NULL` and expression sub-parens (`DEFAULT (...)`,
+		// `CHECK (...)`, `AS (...)`) normalize literal NULL to `?`.
 		return true
 	}
 	return false
+}
+
+func isDDLExprParenPrefix(tok int) bool {
+	switch tok {
+	case DEFAULT, CHECK, AS, GENERATED, '=':
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken {
@@ -354,6 +552,8 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 	prevPrevLogicTok := 0
 	prevLogicTok := 0
 	inDDLClause := false
+	parenDepth := 0
+	ddlExprStartDepth := 0
 	for i := 0; i < len(raw); i++ {
 		tok := raw[i]
 
@@ -385,7 +585,7 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			out = append(out, digestToken{id: VALUE_ARG, text: "?"})
 
 		case NULL:
-			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause) {
+			if isSyntacticNullContext(prevPrevLogicTok, prevLogicTok, inDDLClause, parenDepth, ddlExprStartDepth) {
 				out = append(out, digestToken{id: NULL, text: "NULL"})
 			} else {
 				out = append(out, digestToken{id: VALUE_ARG, text: "?"})
@@ -458,140 +658,19 @@ func normalizeDigestTokens(raw []digestToken, flags SQLModeFlags) []digestToken 
 			}
 		}
 
+		if tok.id == '(' {
+			parenDepth++
+			if inDDLClause && ddlExprStartDepth == 0 && isDDLExprParenPrefix(prevLogicTok) {
+				ddlExprStartDepth = parenDepth
+			}
+		} else if tok.id == ')' && parenDepth > 0 {
+			parenDepth--
+			if ddlExprStartDepth > 0 && parenDepth < ddlExprStartDepth {
+				ddlExprStartDepth = 0
+			}
+		}
 		prevPrevLogicTok = prevLogicTok
 		prevLogicTok = tok.id
 	}
 	return out
-}
-
-func collapseDigestLists(tokens []digestToken) []digestToken {
-	out := make([]digestToken, 0, len(tokens))
-	i := 0
-	for i < len(tokens) {
-		// Collapse IN ( ? , ? , ... ) -> IN ( ? /* , ... */ )
-		if tokens[i].id == IN && i+1 < len(tokens) && tokens[i+1].id == '(' {
-			if endIdx, ok := matchDigestInLiteralList(tokens, i+1); ok {
-				out = append(out, tokens[i], tokens[i+1], digestToken{id: VALUE_ARG, text: "?"}, digestToken{id: COMMENT, text: "/* , ... */"}, tokens[endIdx])
-				i = endIdx + 1
-				continue
-			}
-		}
-
-		// Collapse VALUES ( ... ) , ( ... ) -> VALUES ( ... ) /* , ... */
-		// only in INSERT/REPLACE VALUES clause position and when all tuples match.
-		if (tokens[i].id == VALUES || tokens[i].id == VALUE) && isValuesClausePosition(tokens, i) && i+1 < len(tokens) && tokens[i+1].id == '(' {
-			firstEnd, endIdx, count, ok := matchDigestValuesRowList(tokens, i+1)
-			if ok && count > 1 {
-				out = append(out, tokens[i])
-				out = append(out, tokens[i+1:firstEnd+1]...)
-				out = append(out, digestToken{id: COMMENT, text: "/* , ... */"})
-				i = endIdx + 1
-				continue
-			}
-		}
-
-		out = append(out, tokens[i])
-		i++
-	}
-	return out
-}
-
-// matchDigestInLiteralList checks whether tokens[openIdx:] starts with
-// ( ? , ? [, ? ...] ) and returns the index of the closing ')'.
-func matchDigestInLiteralList(tokens []digestToken, openIdx int) (int, bool) {
-	if openIdx >= len(tokens) || tokens[openIdx].id != '(' {
-		return 0, false
-	}
-	j := openIdx + 1
-	count := 0
-	for j < len(tokens) {
-		if tokens[j].id != VALUE_ARG {
-			return 0, false
-		}
-		count++
-		j++
-		if j >= len(tokens) {
-			return 0, false
-		}
-		if tokens[j].id == ')' {
-			return j, count > 1
-		}
-		if tokens[j].id != ',' {
-			return 0, false
-		}
-		j++
-	}
-	return 0, false
-}
-
-func isValuesClausePosition(tokens []digestToken, idx int) bool {
-	if idx == 0 {
-		return true
-	}
-	switch tokens[idx-1].id {
-	case '(', ',', '=', NE, LE, GE, NULL_SAFE_EQUAL, '<', '>', '+', '-', '*', '/', '%',
-		ASSIGNMENT, AND, OR, XOR, NOT, WHEN, THEN, ELSE, CASE, SELECT, WHERE, ON, HAVING, SET:
-		return false
-	default:
-		return true
-	}
-}
-
-func digestTuplesEqual(a, b []digestToken) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].id != b[i].id || a[i].text != b[i].text {
-			return false
-		}
-	}
-	return true
-}
-
-// matchDigestValuesRowList checks whether tokens[openIdx:] starts with one or
-// more comma-separated parenthesized tuples having identical normalized shape:
-// ( ... ) , ( ... ) ...
-// Returns (endOfFirstTuple, endOfLastTuple, tupleCount, ok).
-func matchDigestValuesRowList(tokens []digestToken, openIdx int) (int, int, int, bool) {
-	firstEnd, ok := matchBalancedParens(tokens, openIdx)
-	if !ok {
-		return 0, 0, 0, false
-	}
-	firstTuple := tokens[openIdx : firstEnd+1]
-	count := 1
-	lastEnd := firstEnd
-	j := firstEnd + 1
-	for j+1 < len(tokens) && tokens[j].id == ',' && tokens[j+1].id == '(' {
-		nextEnd, ok := matchBalancedParens(tokens, j+1)
-		if !ok {
-			return 0, 0, 0, false
-		}
-		if !digestTuplesEqual(firstTuple, tokens[j+1:nextEnd+1]) {
-			return 0, 0, 0, false
-		}
-		count++
-		lastEnd = nextEnd
-		j = nextEnd + 1
-	}
-	return firstEnd, lastEnd, count, true
-}
-
-func matchBalancedParens(tokens []digestToken, openIdx int) (int, bool) {
-	if openIdx >= len(tokens) || tokens[openIdx].id != '(' {
-		return 0, false
-	}
-	depth := 0
-	for j := openIdx; j < len(tokens); j++ {
-		switch tokens[j].id {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return j, true
-			}
-		}
-	}
-	return 0, false
 }

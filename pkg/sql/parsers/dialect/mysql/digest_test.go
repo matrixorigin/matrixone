@@ -57,13 +57,31 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "null preserved in IS NULL, IS NOT NULL, and DDL attributes",
 			sql:      "SELECT NULL IS NULL, NULL IS NOT NULL, 1 IS /* drop */ NULL, a = NULL, b IN (NULL, 1), NOT NULL",
 			maxLen:   1024,
-			wantText: "SELECT ? IS NULL , ? IS NOT NULL , ? IS NULL , `a` = ? , `b` IN ( ? /* , ... */ ) , NOT ?",
+			wantText: "SELECT ? IS NULL , ? IS NOT NULL , ? IS NULL , `a` = ? , `b` IN (...) , NOT ?",
 		},
 		{
 			name:     "ddl null and on delete set null preserved",
 			sql:      "CREATE TABLE t (a INT NOT NULL, b INT NULL, c INT DEFAULT NULL, FOREIGN KEY (b) REFERENCES p(id) ON DELETE SET NULL)",
 			maxLen:   1024,
 			wantText: "CREATE TABLE `t` ( `a` INT NOT NULL , `b` INT NULL , `c` INT DEFAULT ? , FOREIGN KEY ( `b` ) REFERENCES `p` ( `id` ) ON DELETE SET NULL )",
+		},
+		{
+			name:     "ddl default paren null normalized",
+			sql:      "CREATE TABLE t (a INT DEFAULT (NULL))",
+			maxLen:   1024,
+			wantText: "CREATE TABLE `t` ( `a` INT DEFAULT (?) )",
+		},
+		{
+			name:     "alter table top-level null preserved",
+			sql:      "ALTER TABLE t ADD COLUMN a INT NULL, MODIFY COLUMN b INT NOT NULL, CHANGE COLUMN c d INT NOT NULL",
+			maxLen:   1024,
+			wantText: "ALTER TABLE `t` ADD COLUMN `a` INT NULL , MODIFY COLUMN `b` INT NOT NULL , CHANGE COLUMN `c` `d` INT NOT NULL",
+		},
+		{
+			name:     "alter table expression sub-paren null normalized",
+			sql:      "ALTER TABLE t MODIFY COLUMN a INT DEFAULT (1 + NULL), ADD CHECK (a + NULL > 0), MODIFY COLUMN b INT DEFAULT (CASE WHEN x THEN NULL ELSE 1 END)",
+			maxLen:   1024,
+			wantText: "ALTER TABLE `t` MODIFY COLUMN `a` INT DEFAULT ( ? + ? ) , ADD CHECK ( `a` + ? > ? ) , MODIFY COLUMN `b` INT DEFAULT ( CASE WHEN `x` THEN ? ELSE ? END )",
 		},
 		{
 			name:     "non-reserved keyword column keeps binary minus",
@@ -75,43 +93,49 @@ func TestComputeStatementDigestText(t *testing.T) {
 			name:     "unary sign folded with numeric literal while binary minus preserved",
 			sql:      "SELECT -1, +2.5, a - 1",
 			maxLen:   1024,
-			wantText: "SELECT ? , ? , `a` - ?",
+			wantText: "SELECT ?, ... , `a` - ?",
 		},
 		{
 			name:     "hex bit charset introducer and quoted question mark",
 			sql:      "SELECT 0x1a2b, X'ff', 0b101, B'10', _utf8mb4 'hi', '?'",
 			maxLen:   1024,
-			wantText: "SELECT ? , ? , ? , ? , ? , ?",
+			wantText: "SELECT ?, ...",
 		},
 		{
 			name:     "in list collapsed when multiple literals",
 			sql:      "SELECT * FROM t WHERE a IN (1, 2, 3, 4)",
 			maxLen:   1024,
-			wantText: "SELECT * FROM `t` WHERE `a` IN ( ? /* , ... */ )",
+			wantText: "SELECT * FROM `t` WHERE `a` IN (...)",
 		},
 		{
-			name:     "in list with single item not collapsed",
+			name:     "in list with single item collapsed",
 			sql:      "SELECT * FROM t WHERE a IN (1)",
 			maxLen:   1024,
-			wantText: "SELECT * FROM `t` WHERE `a` IN ( ? )",
+			wantText: "SELECT * FROM `t` WHERE `a` IN (...)",
+		},
+		{
+			name:     "select literal list reduced",
+			sql:      "SELECT 1, 2",
+			maxLen:   1024,
+			wantText: "SELECT ?, ...",
 		},
 		{
 			name:     "values multi-row collapsed",
 			sql:      "INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z')",
 			maxLen:   1024,
-			wantText: "INSERT INTO `t` ( `a` , `b` ) VALUES ( ? , ? ) /* , ... */",
+			wantText: "INSERT INTO `t` ( `a` , `b` ) VALUES (...) /* , ... */",
 		},
 		{
 			name:     "values heterogeneous tuples not collapsed",
 			sql:      "INSERT INTO t (a, b) VALUES (1, 2), (3, a + 4)",
 			maxLen:   1024,
-			wantText: "INSERT INTO `t` ( `a` , `b` ) VALUES ( ? , ? ) , ( ? , `a` + ? )",
+			wantText: "INSERT INTO `t` ( `a` , `b` ) VALUES (...) , ( ? , `a` + ? )",
 		},
 		{
 			name:     "scalar VALUES() inside function args not collapsed",
 			sql:      "INSERT INTO t VALUES (1, 2) ON DUPLICATE KEY UPDATE a = COALESCE(VALUES(a), (b + 1)), b = IF(VALUES(b), (1), (2))",
 			maxLen:   1024,
-			wantText: "INSERT INTO `t` VALUES ( ? , ? ) ON DUPLICATE KEY UPDATE `a` = COALESCE ( VALUES ( `a` ) , ( `b` + ? ) ) , `b` = IF ( VALUES ( `b` ) , ( ? ) , ( ? ) )",
+			wantText: "INSERT INTO `t` VALUES (...) ON DUPLICATE KEY UPDATE `a` = COALESCE ( VALUES ( `a` ) , ( `b` + ? ) ) , `b` = IF ( VALUES ( `b` ) , (?) /* , ... */ )",
 		},
 		{
 			name:     "in list with column not collapsed",
@@ -133,16 +157,16 @@ func TestComputeStatementDigestText(t *testing.T) {
 			wantText: "SELECT CURRENT_DATE - ? , CURRENT_TIMESTAMP - ? , CURRENT_USER = ?",
 		},
 		{
-			name:     "utf8 multibyte truncation above and below 3 bytes",
+			name:     "utf8 multibyte ident not split when exceeding maxLen",
 			sql:      "SELECT 'x' AS 中文测试",
 			maxLen:   16,
-			wantText: "SELECT ? AS `...",
+			wantText: "SELECT ? AS ...",
 		},
 		{
-			name:     "utf8 short truncation maxLen <= 3",
+			name:     "token boundary truncation maxLen 2",
 			sql:      "SELECT 1",
 			maxLen:   2,
-			wantText: "SE",
+			wantText: "SELECT ...",
 		},
 		{
 			name:     "comments stripped and optimizer hint retained",
@@ -188,10 +212,10 @@ func TestComputeStatementDigestText(t *testing.T) {
 			wantNull: true,
 		},
 		{
-			name:     "truncation appends ellipsis within max_digest_length",
+			name:     "truncation stops at token boundary within max_digest_length",
 			sql:      "SELECT col1, col2, col3 FROM very_long_table_name",
 			maxLen:   20,
-			wantText: "SELECT `col1` , `...",
+			wantText: "SELECT `col1` , `col2` ...",
 		},
 		{
 			name:      "empty input errors",
@@ -254,7 +278,6 @@ func TestComputeStatementDigestText(t *testing.T) {
 			require.Equal(t, tc.wantNull, gotNull)
 			if !tc.wantNull {
 				require.Equal(t, tc.wantText, gotText)
-				require.LessOrEqual(t, len(gotText), tc.maxLen)
 			}
 
 			gotHash, hashNull, hashErr := ComputeStatementDigest(ctx, tc.sql, tc.sqlMode, tc.maxLen)
@@ -335,4 +358,57 @@ func TestComputeStatementDigestMySQLCompatibility(t *testing.T) {
 	hAssign, _, err := ComputeStatementDigest(ctx, "SET @a := 1", "", 1024)
 	require.NoError(t, err)
 	require.Equal(t, 64, len(hAssign))
+
+	// SELECT 1 IN (2) and SELECT 1 IN (2, 3) both reduce to SELECT ? IN (...) with identical hashes.
+	tIn1, _, err := ComputeStatementDigestText(ctx, "SELECT 1 IN (2)", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ? IN (...)", tIn1)
+	tIn2, _, err := ComputeStatementDigestText(ctx, "SELECT 1 IN (2, 3)", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ? IN (...)", tIn2)
+	hIn1, _, err := ComputeStatementDigest(ctx, "SELECT 1 IN (2)", "", 1024)
+	require.NoError(t, err)
+	hIn2, _, err := ComputeStatementDigest(ctx, "SELECT 1 IN (2, 3)", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hIn1, hIn2)
+
+	// SELECT 1, 2 reduces to SELECT ?, ...
+	tList, _, err := ComputeStatementDigestText(ctx, "SELECT 1, 2", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "SELECT ?, ...", tList)
+
+	// CREATE TABLE t (a INT DEFAULT (NULL)) normalizes (NULL) like (1) and produces identical digest.
+	tDdlNull, _, err := ComputeStatementDigestText(ctx, "CREATE TABLE t (a INT DEFAULT (NULL))", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, "CREATE TABLE `t` ( `a` INT DEFAULT (?) )", tDdlNull)
+	hDdlNull, _, err := ComputeStatementDigest(ctx, "CREATE TABLE t (a INT DEFAULT (NULL))", "", 1024)
+	require.NoError(t, err)
+	hDdlOne, _, err := ComputeStatementDigest(ctx, "CREATE TABLE t (a INT DEFAULT (1))", "", 1024)
+	require.NoError(t, err)
+	require.Equal(t, hDdlNull, hDdlOne)
+
+	// Bounded token array stops at token boundary without splitting identifiers:
+	// SELECT (2B) + 14 * (ident64(68B) + ','(2B)) = 982 bytes; 15th ident64 (68B) would exceed 1024.
+	longIdent := strings.Repeat("a", 64)
+	longSQL := "SELECT " + strings.Repeat(longIdent+",", 14) + longIdent
+	storage, isNull, err := prepareDigestStorage(ctx, longSQL, "", 1024)
+	require.NoError(t, err)
+	require.False(t, isNull)
+	require.True(t, storage.full)
+	require.Equal(t, 982, len(storage.data))
+	expectedLongText := "SELECT " + strings.Repeat("`"+longIdent+"` , ", 14) + "..."
+	require.Equal(t, expectedLongText, storage.renderText())
+
+	// Ident exceeding uint16 max (65535) must set full=true without overflowing length.
+	oversized := newDigestStorage(1024 * 1024)
+	oversized.addIdent(mysqlDigestTokIdent, strings.Repeat("x", 70000))
+	require.True(t, oversized.full)
+	require.Empty(t, oversized.data)
+
+	// Custom fallback token text recording and rendering.
+	customStorage := newDigestStorage(1024)
+	customTok := uint16(0x8000 | 1)
+	customStorage.recordCustomText(customTok, "::")
+	customStorage.addToken(customTok)
+	require.Equal(t, "::", customStorage.renderText())
 }

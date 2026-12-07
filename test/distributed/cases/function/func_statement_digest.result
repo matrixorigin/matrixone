@@ -15,22 +15,34 @@ SELECT STATEMENT_DIGEST('select a from t where id = 1') = STATEMENT_DIGEST('SELE
 1
 SELECT STATEMENT_DIGEST_TEXT('SELECT null, true, false, -1, +2.5, a - 1 FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT null, true, false, -1, +2.5, a - 1 FROM t)[-1,16383,0]  𝄀
-SELECT ? , TRUE , FALSE , ? , ? , `a` - ? FROM `t`
+SELECT ? , TRUE , FALSE , ?, ... , `a` - ? FROM `t`
 SELECT STATEMENT_DIGEST_TEXT('SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t');
 ➤ STATEMENT_DIGEST_TEXT(SELECT NULL IS NULL, NULL IS NOT NULL, a = NULL, b IN (NULL, 1) FROM t)[-1,16383,0]  𝄀
-SELECT ? IS NULL , ? IS NOT NULL , `a` = ? , `b` IN ( ? /* , ... */ ) FROM `t`
+SELECT ? IS NULL , ? IS NOT NULL , `a` = ? , `b` IN (...) FROM `t`
 SELECT STATEMENT_DIGEST('SELECT NULL IS NULL') = STATEMENT_DIGEST('SELECT 1 IS NULL');
 ➤ STATEMENT_DIGEST(SELECT NULL IS NULL) = STATEMENT_DIGEST(SELECT 1 IS NULL)[-6,8,0]  𝄀
 1
 SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1, 2, 3, 4)');
 ➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1, 2, 3, 4))[-1,16383,0]  𝄀
-SELECT * FROM `t` WHERE `a` IN ( ? /* , ... */ )
+SELECT * FROM `t` WHERE `a` IN (...)
 SELECT STATEMENT_DIGEST_TEXT('SELECT * FROM t WHERE a IN (1)');
 ➤ STATEMENT_DIGEST_TEXT(SELECT * FROM t WHERE a IN (1))[-1,16383,0]  𝄀
-SELECT * FROM `t` WHERE `a` IN ( ? )
+SELECT * FROM `t` WHERE `a` IN (...)
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1 IN (2)'), STATEMENT_DIGEST_TEXT('SELECT 1 IN (2, 3)'), STATEMENT_DIGEST('SELECT 1 IN (2)') = STATEMENT_DIGEST('SELECT 1 IN (2, 3)');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1 IN (2))[-1,16383,0]  ¦  STATEMENT_DIGEST_TEXT(SELECT 1 IN (2, 3))[-1,16383,0]  ¦  STATEMENT_DIGEST(SELECT 1 IN (2)) = STATEMENT_DIGEST(SELECT 1 IN (2, 3))[-6,8,0]  𝄀
+SELECT ? IN (...)  ¦  SELECT ? IN (...)  ¦  1
+SELECT STATEMENT_DIGEST_TEXT('SELECT 1, 2');
+➤ STATEMENT_DIGEST_TEXT(SELECT 1, 2)[-1,16383,0]  𝄀
+SELECT ?, ...
 SELECT STATEMENT_DIGEST_TEXT('INSERT INTO t (a, b) VALUES (1, ''x''), (2, ''y''), (3, ''z'')');
 ➤ STATEMENT_DIGEST_TEXT(INSERT INTO t (a, b) VALUES (1, 'x'), (2, 'y'), (3, 'z'))[-1,16383,0]  𝄀
-INSERT INTO `t` ( `a` , `b` ) VALUES ( ? , ? ) /* , ... */
+INSERT INTO `t` ( `a` , `b` ) VALUES (...) /* , ... */
+SELECT STATEMENT_DIGEST_TEXT('CREATE TABLE t (a INT DEFAULT (NULL))'), STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (NULL))') = STATEMENT_DIGEST('CREATE TABLE t (a INT DEFAULT (1))');
+➤ STATEMENT_DIGEST_TEXT(CREATE TABLE t (a INT DEFAULT (NULL)))[-1,16383,0]  ¦  STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT (NULL))) = STATEMENT_DIGEST(CREATE TABLE t (a INT DEFAULT (1)))[-6,8,0]  𝄀
+CREATE TABLE `t` ( `a` INT DEFAULT (?) )  ¦  1
+SELECT STATEMENT_DIGEST_TEXT(CONCAT('SELECT ', REPEAT(CONCAT(REPEAT('a', 64), ','), 14), REPEAT('a', 64)));
+➤ STATEMENT_DIGEST_TEXT(CONCAT(SELECT , REPEAT(CONCAT(REPEAT(a, 64), ,), 14), REPEAT(a, 64)))[-1,16383,0]  𝄀
+SELECT `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa` , ...
 SELECT STATEMENT_DIGEST_TEXT('SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line\nFROM t # hash');
 ➤ STATEMENT_DIGEST_TEXT(SELECT /*+ NO_RANGE_OPTIMIZATION(t) */ /* drop */ a -- line
 FROM t # hash)[-1,16383,0]  𝄀
@@ -53,7 +65,7 @@ SELECT id, STATEMENT_DIGEST_TEXT(sql_text), STATEMENT_DIGEST(sql_text) FROM t_di
 1  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  6656df6c995025626847a1ff053870b6aa4c226255d41a33c56ecb7469325f28  𝄀
 2  ¦  SELECT `a` FROM `t` WHERE `id` = ?  ¦  6656df6c995025626847a1ff053870b6aa4c226255d41a33c56ecb7469325f28  𝄀
 3  ¦  null  ¦  null  𝄀
-4  ¦  INSERT INTO `t` VALUES ( ? , ? ) /* , ... */  ¦  2989a8c534d81d7afded77b00ca35f64210dc7e72832388af07f3211f27b06a7
+4  ¦  INSERT INTO `t` VALUES (...) /* , ... */  ¦  2989a8c534d81d7afded77b00ca35f64210dc7e72832388af07f3211f27b06a7
 DROP TABLE t_digest_cases;
 SET @saved_sql_mode = @@sql_mode;
 SET sql_mode = 'ANSI_QUOTES';

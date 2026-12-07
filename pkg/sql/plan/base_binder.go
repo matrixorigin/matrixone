@@ -15218,8 +15218,14 @@ func resolveColumnDefaultFuncExpr(
 	if col == nil || col.GeneratedCol != nil {
 		return nil, noDefaultErr()
 	}
-	if isDefaultFuncExpressionDefault(col.Default) {
+	if isDefaultFuncExpressionDefault(col.Default, col.Typ) {
 		return nil, moerr.NewDefaultAsValGenerated(ctx)
+	}
+	if isTemporalNowDefault(col.Default, col.Typ) {
+		if !col.Typ.NotNullable && col.Default.NullAbility {
+			return typedNullExpr(col.Typ), nil
+		}
+		return temporalZeroDefaultExpr(ctx, col.Typ)
 	}
 	if col.Default == nil || col.Default.Expr == nil {
 		if col.Typ.AutoIncr {
@@ -15228,16 +15234,38 @@ func resolveColumnDefaultFuncExpr(
 		if col.Typ.NotNullable || (col.Default != nil && !col.Default.NullAbility) {
 			return nil, noDefaultErr()
 		}
-		typ := col.Typ
-		typ.NotNullable = false
-		return &plan.Expr{
-			Typ: typ,
-			Expr: &plan.Expr_Lit{
-				Lit: &Const{Isnull: true},
-			},
-		}, nil
+		return typedNullExpr(col.Typ), nil
 	}
 	return getDefaultExprForAssignment(ctx, col, ownerDb, proc, false)
+}
+
+func typedNullExpr(typ plan.Type) *plan.Expr {
+	typ.NotNullable = false
+	return &plan.Expr{
+		Typ: typ,
+		Expr: &plan.Expr_Lit{
+			Lit: &Const{Isnull: true},
+		},
+	}
+}
+
+func temporalZeroDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
+	var expr *plan.Expr
+	// typeswitch:partial CURRENT_TIMESTAMP defaults only apply to datetime/timestamp/date/time
+	switch types.T(typ.Id) {
+	case types.T_datetime:
+		expr = makePlan2DateTimeConstExprWithType(int64(types.ZeroDatetime))
+	case types.T_timestamp:
+		expr = makePlan2TimestampConstExprWithType(int64(types.ZeroTimestamp))
+	case types.T_date:
+		expr = makePlan2DateConstExprWithType(int32(types.ZeroDate))
+	case types.T_time:
+		expr = makePlan2TimeConstExprWithType(0)
+	default:
+		return nil, moerr.NewInvalidInputf(ctx, "unsupported temporal default column type %v", types.T(typ.Id))
+	}
+	expr.Typ = typ
+	return expr, nil
 }
 
 func autoIncrImplicitDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr, error) {
@@ -15272,7 +15300,60 @@ func autoIncrImplicitDefaultExpr(ctx context.Context, typ plan.Type) (*plan.Expr
 	return expr, nil
 }
 
-func isDefaultFuncExpressionDefault(def *plan.Default) bool {
+func unwrapDefaultWrapperExpr(expr *plan.Expr) *plan.Expr {
+	inner := expr
+	for inner != nil {
+		fn := inner.GetF()
+		if fn == nil || fn.Func == nil {
+			return inner
+		}
+		switch strings.ToLower(fn.Func.ObjName) {
+		case "cast", "cast_strict", "cast_assign", "cast_ignore",
+			"unary_plus", "unary_minus",
+			"unsigned_decimal_admission", "unsigned_decimal_admission_strict", "unsigned_decimal_admission_ignore":
+			if len(fn.Args) > 0 {
+				inner = fn.Args[0]
+				continue
+			}
+		case "cast_value_to_index", "cast_index_value_to_index",
+			"cast_set_value_to_index", "cast_set_index_value_to_index":
+			if len(fn.Args) >= 2 {
+				inner = fn.Args[1]
+				continue
+			}
+		}
+		return inner
+	}
+	return nil
+}
+
+func isTemporalNowDefault(def *plan.Default, typ plan.Type) bool {
+	if def == nil || def.Expr == nil || isGeneratedExpressionDefault(def) || len(collectRefColPos(def.Expr)) > 0 {
+		return false
+	}
+	// typeswitch:partial CURRENT_TIMESTAMP defaults only apply to datetime/timestamp/date/time
+	switch types.T(typ.Id) {
+	case types.T_datetime, types.T_timestamp, types.T_date, types.T_time:
+	default:
+		return false
+	}
+	inner := unwrapDefaultWrapperExpr(def.Expr)
+	if inner == nil {
+		return false
+	}
+	fn := inner.GetF()
+	if fn == nil || fn.Func == nil {
+		return false
+	}
+	switch strings.ToLower(fn.Func.ObjName) {
+	case "now", "current_timestamp", "localtime", "localtimestamp":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDefaultFuncExpressionDefault(def *plan.Default, typ plan.Type) bool {
 	if def == nil {
 		return false
 	}
@@ -15282,36 +15363,15 @@ func isDefaultFuncExpressionDefault(def *plan.Default) bool {
 	if def.Expr == nil {
 		return false
 	}
-	inner := def.Expr
-	for inner != nil {
-		switch e := inner.Expr.(type) {
-		case *plan.Expr_Lit:
-			return false
-		case *plan.Expr_F:
-			if e.F == nil || e.F.Func == nil {
-				return true
-			}
-			switch strings.ToLower(e.F.Func.ObjName) {
-			case "cast", "cast_strict", "cast_assign", "cast_ignore",
-				"unary_plus", "unary_minus",
-				"unsigned_decimal_admission", "unsigned_decimal_admission_strict", "unsigned_decimal_admission_ignore":
-				if len(e.F.Args) > 0 {
-					inner = e.F.Args[0]
-					continue
-				}
-			case "cast_value_to_index", "cast_index_value_to_index",
-				"cast_set_value_to_index", "cast_set_index_value_to_index":
-				if len(e.F.Args) >= 2 {
-					inner = e.F.Args[1]
-					continue
-				}
-			}
-			return true
-		default:
-			return true
-		}
+	if isTemporalNowDefault(def, typ) {
+		return false
 	}
-	return true
+	inner := unwrapDefaultWrapperExpr(def.Expr)
+	if inner == nil {
+		return true
+	}
+	_, isLit := inner.Expr.(*plan.Expr_Lit)
+	return !isLit
 }
 
 func resolveTableDefColumnDefaultFuncExpr(
