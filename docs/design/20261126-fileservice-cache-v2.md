@@ -638,18 +638,11 @@ on its own streams: it has at most one.
     that service's own caches keep them as the per-service limit above says; the fill
     publishes no index-file entry. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
     writes nor reads object entries.
-  - A service's whole-object fill of the index-file cache joins the running fills of that
-    service's own cache, including range fills its index-object reads began, to take their
-    bytes; another service's delete does not stop them (decision, 2026-12-06). A fill begun
-    after the delete that joins one begun before it publishes their bytes with the rest
-    under its own fence: when the object is written again under the same name and size
-    meanwhile, the entry holds earlier and later bytes, served through every service until
-    it is evicted or deleted. It needs two `S3FS` services of one process sharing an
-    index-file cache, which no launch configuration has, and an index object written again
-    under its name, which does not happen: objects are immutable and their names are not
-    reused. Likewise another service's delete leaves the object's size that service knows:
-    a fill using it after the object is written again with another size fails its length
-    check and publishes nothing.
+  - An object entry of the index-file cache is a whole immutable object whose name is never
+    written again (decision, 2026-12-06): index objects are table objects, written once
+    under a new name and only deleted. A fill begun after a delete that joins a fill
+    of its own service begun before it therefore never mixes earlier and later bytes, and a
+    finding that needs an entry's object written again under its name is out of scope.
   - The disk cache's directory is shared on disk only: each service has its own disk cache
     over it, with its own index, capacity, eviction, publications and fences. While more
     than one disk cache of the process uses a directory, none of them keeps cache files
