@@ -79,6 +79,7 @@ func TestPendingExclusiveProgress(t *testing.T) {
 			require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(signals, "started")); return err == nil }, 5*time.Second, 5*time.Millisecond)
 			normal := newManagerWithSlots(path, time.Millisecond, 2)
 			waitForPendingExclusive(t, normal)
+			checkPendingBlocksFreeSlot(t, normal)
 			if mode == "finish" {
 				reentrant, err := holder.acquire(context.Background())
 				require.NoError(t, err)
@@ -130,6 +131,7 @@ func TestPendingExclusiveAcrossManagers(t *testing.T) {
 	go func() { lease, err := writer.acquireRunnerExclusive(ctx); done <- result{lease, err} }()
 	later := newManagerWithSlots(path, time.Millisecond, 2)
 	waitForPendingExclusive(t, later)
+	checkPendingBlocksFreeSlot(t, later)
 
 	// A second waiter must be cancellable without releasing the first
 	// waiter's process-wide intent.
@@ -147,23 +149,31 @@ func TestPendingExclusiveAcrossManagers(t *testing.T) {
 	runAdmissionHelperWithSlots(t, path, "acquired", 2)
 }
 
-// A free slot is available throughout this probe. Only a pending exclusive
-// acquisition should prevent a later ordinary process from taking it.
 func waitForPendingExclusive(t *testing.T, manager *manager) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		lease, err := manager.acquire(ctx)
-		cancel()
-		if errors.Is(err, context.DeadlineExceeded) {
+		pending, err := manager.exclusiveIntentPending()
+		require.NoError(t, err)
+		if pending {
 			return
 		}
-		require.NoError(t, err)
-		require.NoError(t, lease.Release())
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("exclusive waiter never blocked later slot requests")
+	t.Fatal("exclusive waiter never registered its intent")
+}
+
+// A free slot is available throughout this probe. A registered exclusive
+// request must prevent a later ordinary acquisition from taking it.
+func checkPendingBlocksFreeSlot(t *testing.T, manager *manager) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	lease, err := manager.acquire(ctx)
+	if lease != nil {
+		require.NoError(t, lease.Release())
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestAdmissionIntentFailure(t *testing.T) {
