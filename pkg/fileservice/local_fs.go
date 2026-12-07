@@ -450,7 +450,7 @@ func (l *LocalFS) Read(ctx context.Context, vector *IOVector) (err error) {
 	for _, cache := range vector.Caches {
 
 		t0 := time.Now()
-		err := readCache(ctx, cache, vector)
+		err := readFileCache(ctx, cache, vector)
 		metric.FSReadDurationReadVectorCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
 			return err
@@ -473,7 +473,7 @@ read_memory_cache:
 	if l.memCache != nil {
 
 		memoryLookups++
-		err := readCache(ctx, l.memCache, vector)
+		err := readFileCache(ctx, l.memCache, vector)
 		if err != nil {
 			return err
 		}
@@ -501,7 +501,7 @@ read_disk_cache:
 		for i, entry := range vector.Entries {
 			undoneBefore[i] = !entry.done
 		}
-		err := readCache(ctx, l.diskCache, vector)
+		err := readFileCache(ctx, l.diskCache, vector)
 		LogEvent(ctx, str_read_disk_cache_Caches_end)
 		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
@@ -536,7 +536,7 @@ read_disk_cache:
 
 	if l.remoteCache != nil {
 		t0 := time.Now()
-		err := readCache(ctx, l.remoteCache, vector)
+		err := readFileCache(ctx, l.remoteCache, vector)
 		metric.FSReadDurationReadRemoteCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
 			return err
@@ -696,7 +696,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				C: bytesCounter,
 			}
 
-			if entry.ToCacheData != nil {
+			if entry.ToCacheData.Decode != nil {
 				r = io.TeeReader(r, entry.WriterForRead)
 				counter := new(atomic.Int64)
 				cr := &countingReader{
@@ -704,7 +704,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 					C: counter,
 				}
 				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData(ctx, cr, nil, entry.allocatorForDecode(l))
+				cacheData, err = entry.ToCacheData.Decode(ctx, cr, nil, entry.allocatorForDecode(l))
 				if err != nil {
 					return err
 				}
@@ -856,7 +856,7 @@ func (l *LocalFS) handleReadCloserForRead(
 		C: bytesCounter,
 	}
 
-	if entry.ToCacheData == nil {
+	if entry.ToCacheData.Decode == nil {
 		*entry.ReadCloserForRead = &readCloser{
 			r: r,
 			closeFunc: func() error {
@@ -873,7 +873,7 @@ func (l *LocalFS) handleReadCloserForRead(
 				defer file.Close()
 				defer l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 				var cacheData fscache.Data
-				cacheData, err = entry.ToCacheData(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
+				cacheData, err = entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
 				if err != nil {
 					return err
 				}

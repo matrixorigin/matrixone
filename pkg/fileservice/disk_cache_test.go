@@ -281,9 +281,9 @@ func TestIOEntryCacheConversionErrorClearsAllocatedReader(t *testing.T) {
 	entry := IOEntry{
 		Size:              3,
 		ReadCloserForRead: &reader,
-		ToCacheData: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, fmt.Errorf("cache conversion failed")
-		},
+		}},
 	}
 	err = entry.ReadFromOSFile(ctx, file, DefaultCacheDataAllocator())
 	require.EqualError(t, err, "cache conversion failed")
@@ -923,10 +923,10 @@ func TestDiskCacheReadUsesMemoryCacheReservation(t *testing.T) {
 		Entries: []IOEntry{{
 			Offset: 0,
 			Size:   3,
-			ToCacheData: func(ctx context.Context, _ io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+			ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 				require.Same(t, memoryCache, allocator)
 				return allocator.AllocateCacheDataWithHint(ctx, request, malloc.NoClear), nil
-			},
+			}},
 		}},
 	}
 	err = cache.Read(ctx, vec)

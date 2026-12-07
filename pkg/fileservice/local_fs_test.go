@@ -528,14 +528,14 @@ func TestLocalFSWithIOVectorCache(t *testing.T) {
 		Entries: []IOEntry{
 			{
 				Size: 8,
-				ToCacheData: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, _ []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 					cacheData := allocator.AllocateCacheData(ctx, 8)
 					_, err := io.ReadFull(r, cacheData.Bytes())
 					if err != nil {
 						return nil, err
 					}
 					return cacheData, nil
-				},
+				}},
 			},
 		},
 	}

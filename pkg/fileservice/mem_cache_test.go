@@ -48,7 +48,7 @@ func TestTryReadMemoryCacheDeclinesBusyShard(t *testing.T) {
 	t.Cleanup(func() { mem.Close(ctx) })
 	fs := &LocalFS{name: "local", memCache: mem}
 	cache := mem.cache.(*s3fifo.DataCache)
-	key := fscache.CacheKey{Path: "sample", Offset: 0, Sz: 1}
+	key := fscache.CacheKey{Path: "sample", Offset: 0, Sz: 1, Representation: rawCacheFormat}
 	data := mem.CopyToCacheData(ctx, []byte{42})
 	defer data.Release()
 	requireDataCacheSet(t, cache, ctx, key, data)
@@ -189,10 +189,10 @@ func TestMemCacheLeak(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						cacheData := allocator.CopyToCacheData(ctx, []byte{42})
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 		}
@@ -222,10 +222,10 @@ func TestMemCacheLeak(t *testing.T) {
 			Entries: []IOEntry{
 				{
 					Size: 3,
-					ToCacheData: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+					ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, reader io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 						cacheData := allocator.CopyToCacheData(ctx, []byte{42})
 						return cacheData, nil
-					},
+					}},
 				},
 			},
 		}
@@ -542,7 +542,7 @@ func TestMemCacheReservationHandoffFitsAtSetReturn(t *testing.T) {
 		}
 	}
 	key := func(offset int64) fscache.CacheKey {
-		return fscache.CacheKey{Path: "reservation-handoff", Offset: offset, Sz: int64(request)}
+		return fscache.CacheKey{Path: "reservation-handoff", Offset: offset, Sz: int64(request), Representation: rawCacheFormat}
 	}
 
 	for offset := int64(0); offset < 2; offset++ {
@@ -1718,10 +1718,10 @@ func TestMemoryCachePressureAdmissionAdmitsFrequentEntry(t *testing.T) {
 
 	assert.Equal(t, 2*unit, cache.cache.EvictToTargetWithWait(ctx, 2*unit))
 	assert.Equal(t, 2*unit, cache.cache.Used())
-	key0 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1}
-	key1 := fscache.CacheKey{Path: "foo", Offset: 1, Sz: 1}
-	key2 := fscache.CacheKey{Path: "foo", Offset: 2, Sz: 1}
-	key3 := fscache.CacheKey{Path: "foo", Offset: 3, Sz: 1}
+	key0 := fscache.CacheKey{Path: "foo", Offset: 0, Sz: 1, Representation: rawCacheFormat}
+	key1 := fscache.CacheKey{Path: "foo", Offset: 1, Sz: 1, Representation: rawCacheFormat}
+	key2 := fscache.CacheKey{Path: "foo", Offset: 2, Sz: 1, Representation: rawCacheFormat}
+	key3 := fscache.CacheKey{Path: "foo", Offset: 3, Sz: 1, Representation: rawCacheFormat}
 	hasCacheData := func(key fscache.CacheKey) bool {
 		data, ok := cache.cache.Get(ctx, key)
 		if ok {

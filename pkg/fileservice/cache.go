@@ -434,6 +434,17 @@ func readCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error
 	return readCacheWith(ctx, cache, vector, cache.Read)
 }
 
+func readFileCache(ctx context.Context, cache IOVectorCache, vector *IOVector) error {
+	read := cache.Read
+	switch c := cache.(type) {
+	case *MemCache:
+		read = func(ctx context.Context, v *IOVector) error { return c.readValues(ctx, v, false) }
+	case *RemoteCache:
+		read = func(ctx context.Context, v *IOVector) error { return c.readValues(ctx, v, false) }
+	}
+	return readCacheWith(ctx, cache, vector, read)
+}
+
 func readCacheWith(caller context.Context, cache IOVectorCache, vector *IOVector, read func(context.Context, *IOVector) error) error {
 	if vector.allDone() {
 		return nil
