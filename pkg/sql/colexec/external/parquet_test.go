@@ -5005,6 +5005,57 @@ func TestParquet_RowGroupSelection_InvalidShard(t *testing.T) {
 	}
 }
 
+func TestParquet_RowGroupSelection_IcebergWholeFile(t *testing.T) {
+	data := writeInt32ParquetWithRowGroups(t, []int32{0, 1, 2, 3}, 2)
+	file, err := parquet.OpenFile(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	require.Len(t, file.RowGroups(), 2)
+
+	const path = "current.parquet"
+	whole := &pipeline.IcebergDataFileTask{FilePath: path}
+	other := &pipeline.IcebergDataFileTask{FilePath: "other.parquet", RowGroupEnd: 1}
+	for _, tt := range []struct {
+		name       string
+		externType plan.ExternType
+		tasks      []*pipeline.IcebergDataFileTask
+		shard      *pipeline.ParquetRowGroupShard
+		rows       int64
+		ordinal    int64
+	}{
+		{name: "whole_file", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole}, rows: 4},
+		{name: "other_slot", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{whole}},
+		{name: "other_path", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{whole, {FilePath: "wrong.parquet"}}},
+		{name: "nonzero_range", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, {FilePath: path, RowGroupEnd: 1}}},
+		{name: "empty_nonzero_range", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, {FilePath: path, RowGroupStart: 1, RowGroupEnd: 1}}},
+		{name: "load", externType: plan.ExternType_LOAD, tasks: []*pipeline.IcebergDataFileTask{other, whole}},
+		{name: "external", externType: plan.ExternType_EXTERNAL_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole}},
+		{
+			name: "matching_shard", externType: plan.ExternType_ICEBERG_TB, tasks: []*pipeline.IcebergDataFileTask{other, whole},
+			shard: &pipeline.ParquetRowGroupShard{FileIndex: 1, RowGroupStart: 1, RowGroupEnd: 2}, rows: 2, ordinal: 2,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			param := &ExternalParam{
+				ExParamConst: ExParamConst{
+					Ctx:                   t.Context(),
+					Extern:                &tree.ExternParam{ExParam: tree.ExParam{ExternType: int32(tt.externType)}},
+					IcebergDataTasks:      tt.tasks,
+					ParquetRowGroupShards: []*pipeline.ParquetRowGroupShard{{FileIndex: 0, RowGroupEnd: 1}},
+					NeedRowOrdinal:        true,
+				},
+				ExParam: ExParam{Fileparam: &ExFileparam{FileIndex: 2, Filepath: path}},
+			}
+			if tt.shard != nil {
+				param.ParquetRowGroupShards = append(param.ParquetRowGroupShards, tt.shard)
+			}
+			h := ParquetHandler{file: file}
+			require.NoError(t, h.initRowGroupSelection(param))
+			require.Equal(t, tt.rows, h.rowGroupRows)
+			require.Equal(t, tt.ordinal, h.rowOrdinalBase)
+		})
+	}
+}
+
 func TestParquet_RowGroupSelection_NestedRowMode(t *testing.T) {
 	save := maxParquetBatchCnt
 	maxParquetBatchCnt = 4
