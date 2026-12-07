@@ -4765,7 +4765,7 @@ func TestRebuildStaleCachedStatementsTransfersOwnership(t *testing.T) {
 			require.False(t, ses.isCached(input.getHash()))
 			for i, cw := range cws {
 				wrapper := cw.(*TxnComputationWrapper)
-				require.Equal(t, 1, tracked[i].freed, "stale cached statement %d", i)
+				require.Zero(t, tracked[i].freed, "active request still borrows stale statement %d", i)
 				require.True(t, cacheBorrowed[i], "cache must own statement %d", i)
 				if testCase.wantRebuildError {
 					require.True(t, wrapper.stmtBorrowed)
@@ -4775,7 +4775,12 @@ func TestRebuildStaleCachedStatementsTransfersOwnership(t *testing.T) {
 					require.NotSame(t, tracked[i], wrapper.GetAst())
 				}
 				wrapper.Free()
-				require.Equal(t, 1, tracked[i].freed, "wrapper must not free stale statement %d again", i)
+				require.Zero(t, tracked[i].freed, "wrapper must not free stale statement %d", i)
+			}
+			// The next request, after every borrower has finished, retires the entry.
+			require.Nil(t, ses.getCachedPlan(input.getHash()))
+			for i, ast := range tracked {
+				require.Equal(t, 1, ast.freed, "stale statement %d released once", i)
 			}
 		})
 	}

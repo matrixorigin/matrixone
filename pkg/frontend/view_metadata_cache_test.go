@@ -138,3 +138,20 @@ func TestViewMetadataCacheRejectsNewPublisherIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, changed, "matching numeric IDs cannot hide a publisher identity change")
 }
+
+func TestTextPlanCacheRejectsRebindableCatalogDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		dep       *plan.ObjectRef
+		cacheable bool
+	}{
+		{"ordinary view", &plan.ObjectRef{ObjName: "v"}, true},
+		{"subscription mapping", &plan.ObjectRef{ObjName: "v", SubscriptionName: "sub"}, false},
+		{"named snapshot", &plan.ObjectRef{ObjName: "v", Snapshot: &plan.Snapshot{ExtraInfo: &plan.SnapshotExtraInfo{Name: "snapshot"}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &plan.Plan{Plan: &plan.Plan_Query{Query: &plan.Query{CatalogDependencies: []*plan.ObjectRef{tc.dep}}}}
+			require.Equal(t, tc.cacheable, checkNodeCanCache(p))
+		})
+	}
+}
