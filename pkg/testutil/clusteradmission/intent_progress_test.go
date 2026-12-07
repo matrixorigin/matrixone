@@ -163,17 +163,54 @@ func waitForPendingExclusive(t *testing.T, manager *manager) {
 	t.Fatal("exclusive waiter never registered its intent")
 }
 
+// The first Done call checks the manager mutex; the next signals that an
+// acquisition with a free slot has reached its external admission wait.
+type admissionWaitContext struct {
+	context.Context
+	doneCalls int
+	waiting   chan struct{}
+}
+
+func (c *admissionWaitContext) Done() <-chan struct{} {
+	c.doneCalls++
+	if c.doneCalls == 2 {
+		close(c.waiting)
+	}
+	return c.Context.Done()
+}
+
 // A free slot is available throughout this probe. A registered exclusive
 // request must prevent a later ordinary acquisition from taking it.
 func checkPendingBlocksFreeSlot(t *testing.T, manager *manager) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	base, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	lease, err := manager.acquire(ctx)
-	if lease != nil {
-		require.NoError(t, lease.Release())
+	ctx := &admissionWaitContext{Context: base, waiting: make(chan struct{})}
+	result := make(chan acquisitionResult, 1)
+	go func() {
+		lease, err := manager.acquire(ctx)
+		result <- acquisitionResult{lease, err}
+	}()
+	select {
+	case <-ctx.waiting:
+	case acquired := <-result:
+		if acquired.lease != nil {
+			require.NoError(t, acquired.lease.Release())
+		}
+		t.Fatalf("ordinary admission returned before waiting: %v", acquired.err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ordinary admission did not reach its external wait")
 	}
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	cancel()
+	select {
+	case acquired := <-result:
+		if acquired.lease != nil {
+			require.NoError(t, acquired.lease.Release())
+		}
+		require.ErrorIs(t, acquired.err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("ordinary admission did not stop after cancellation")
+	}
 }
 
 func TestAdmissionIntentFailure(t *testing.T) {
