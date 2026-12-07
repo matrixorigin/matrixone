@@ -25,7 +25,7 @@ import (
 // propertyGraphMetadataState describes one property graph per input row: it
 // reads the database and the declaration, and returns the graph's elements,
 // keys, labels and properties with its status against the tables as they are
-// in this transaction. A declaration is small, so the rows of one graph fit
+// in this transaction, or at the snapshot the query reads. A declaration is small, so the rows of one graph fit
 // in the one batch that simpleOneBatchState returns.
 type propertyGraphMetadataState struct {
 	simpleOneBatchState
@@ -70,7 +70,10 @@ func (s *propertyGraphMetadataState) start(tf *TableFunction, proc *process.Proc
 	}
 	defer closeCompiler()
 
-	rows := plan.DescribePropertyGraph(compiler, database, declaration)
+	if tf.ScanSnapshot != nil {
+		compiler.SetSnapshot(tf.ScanSnapshot)
+	}
+	rows := plan.DescribePropertyGraph(compiler, database, declaration, tf.ScanSnapshot)
 	text := func(v *vector.Vector, value string) error {
 		return vector.AppendBytes(v, []byte(value), value == "", proc.Mp())
 	}

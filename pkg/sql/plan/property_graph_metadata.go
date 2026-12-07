@@ -79,15 +79,17 @@ var propertyGraphMetadataColumns = []struct {
 
 // DescribePropertyGraph returns the metadata rows of a stored declaration in
 // database. A declaration that cannot be read at all yields the graph row
-// alone, marked INVALID.
-func DescribePropertyGraph(compiler CompilerContext, database, declaration string) []PropertyGraphMetadataRow {
+// alone, marked INVALID. The status is the declaration's fit to its base
+// tables as they are at snapshot, the one the declaration was read at: a
+// graph seen through a snapshot is checked against that snapshot's tables.
+func DescribePropertyGraph(compiler CompilerContext, database, declaration string, snapshot *Snapshot) []PropertyGraphMetadataRow {
 	decl, err := ParseGraphDeclaration(compiler.GetContext(), declaration)
 	if err != nil {
 		return []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: propertyGraphInvalid}}
 	}
 	defer decl.Free()
 	status := propertyGraphValid
-	if _, err = bindPropertyGraph(compiler, database, decl, nil); err != nil {
+	if _, err = bindPropertyGraph(compiler, database, decl, snapshot); err != nil {
 		status = propertyGraphInvalid
 	}
 	rows := []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: status}}
@@ -184,6 +186,9 @@ func (builder *QueryBuilder) buildPropertyGraphMetadata(ctx *BindContext, exprs 
 	node := &planpb.Node{NodeType: planpb.Node_FUNCTION_SCAN, Stats: &planpb.Stats{},
 		TableDef: &TableDef{TableType: "func_table", Cols: defs,
 			TblFunc: &planpb.TableFunction{Name: PropertyGraphMetadataFunctionName, IsSingle: true}},
-		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args}
+		BindingTags: []int32{builder.genNewBindTag()}, Children: children, TblFuncExprList: args,
+		// The declarations come from a catalog scan at this snapshot, and
+		// each is described against the tables of the same snapshot.
+		ScanSnapshot: DeepCopySnapshot(ctx.snapshot)}
 	return builder.appendNode(node, ctx), nil
 }

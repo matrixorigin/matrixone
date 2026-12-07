@@ -216,7 +216,7 @@ func TestDescribePropertyGraph(t *testing.T) {
 		}
 		return counts
 	}
-	rows := DescribePropertyGraph(compiler, "tpch", graphOrgStored)
+	rows := DescribePropertyGraph(compiler, "tpch", graphOrgStored, nil)
 	require.Equal(t, PropertyGraphMetadataRow{Kind: PropertyGraphRowGraph, Status: "VALID"}, rows[0])
 	require.Equal(t, map[string]int{"GRAPH": 1, "ELEMENT": 2, "KEY": 2, "LABEL": 2, "PROPERTY": 1, "EDGE_END": 2}, kinds(rows))
 	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "reports", ElementKind: "EDGE", TableName: "pgq_employee"})
@@ -229,12 +229,12 @@ func TestDescribePropertyGraph(t *testing.T) {
 	// Without its base table the graph is invalid and described the same.
 	delete(compiler.tables, "pgq_employee")
 	delete(compiler.objects, "pgq_employee")
-	invalid := DescribePropertyGraph(compiler, "tpch", graphOrgStored)
+	invalid := DescribePropertyGraph(compiler, "tpch", graphOrgStored, nil)
 	require.Equal(t, "INVALID", invalid[0].Status)
 	require.Equal(t, rows[1:], invalid[1:])
 
 	require.Equal(t, []PropertyGraphMetadataRow{{Kind: PropertyGraphRowGraph, Status: "INVALID"}},
-		DescribePropertyGraph(compiler, "tpch", "select 1"))
+		DescribePropertyGraph(compiler, "tpch", "select 1", nil))
 }
 
 // A declaration that does not fit the base tables is refused, except where it
@@ -321,11 +321,11 @@ func TestStoredGraphDeclarationKeepsIdentifierCase(t *testing.T) {
 	withName, other := base.tables["acct_cols"], base.tables["acct_other"]
 	// "Acct" fits the declaration; "acct" has no column "name".
 	compiler := &caseSensitiveGraphCompiler{MockCompilerContext: base, defs: map[string]*TableDef{"Acct": withName, "acct": other}}
-	rows := DescribePropertyGraph(compiler, "tpch", stored)
+	rows := DescribePropertyGraph(compiler, "tpch", stored, nil)
 	require.Equal(t, "VALID", rows[0].Status)
 	// Element aliases are case-insensitive and stored in lower case.
 	require.Contains(t, rows, PropertyGraphMetadataRow{Kind: PropertyGraphRowElement, ElementAlias: "holder", ElementKind: "VERTEX", TableName: "Acct"})
 	// Without "Acct" the graph is invalid, whatever "acct" holds.
 	compiler.defs = map[string]*TableDef{"acct": withName}
-	require.Equal(t, "INVALID", DescribePropertyGraph(compiler, "tpch", stored)[0].Status)
+	require.Equal(t, "INVALID", DescribePropertyGraph(compiler, "tpch", stored, nil)[0].Status)
 }

@@ -768,3 +768,55 @@ func TestPropertyGraphRestoreKeepsCreatorAndOwner(t *testing.T) {
 		visible("database PITR")
 	})
 }
+
+// The metadata views read through a snapshot describe each graph against the
+// tables of that snapshot: a graph that was valid then is VALID there, also
+// after one of its tables is dropped, and a snapshot taken after the drop
+// shows it INVALID as the current state does.
+func TestPropertyGraphMetadataAtSnapshot(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		const account, database = "pgq_meta_snapshot", "pgq_meta"
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		sys := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		defer cleanupSQLIntegration(t, cn, "drop account if exists "+account)
+		pgExec(t, ctx, sys, "create account "+account+" admin_name 'root' identified by '111'")
+		conn := pgOpen(t, ctx, fmt.Sprintf("%s#root#accountadmin:111@tcp(127.0.0.1:%d)/", account, port))
+		pgExec(t, ctx, conn, "create database "+database, "use "+database, pgEmployeeTable, pgOrgGraph,
+			"create snapshot pgq_meta_valid for account")
+		status := func(at string) []string {
+			t.Helper()
+			return pgRows(t, ctx, conn, "select property_graph_name, status from information_schema.property_graphs"+at+
+				" where property_graph_schema = '"+database+"'")
+		}
+		elements := func(at string) []string {
+			t.Helper()
+			return pgRows(t, ctx, conn, "select element_table_alias, element_table_kind, table_name from information_schema.pg_element_tables"+at+
+				" where property_graph_schema = '"+database+"' order by element_table_alias")
+		}
+		const before, after = " {snapshot = 'pgq_meta_valid'}", " {snapshot = 'pgq_meta_invalid'}"
+		valid, invalid := []string{"org_graph|VALID"}, []string{"org_graph|INVALID"}
+		described := elements("")
+		require.Len(t, described, 2)
+		require.Equal(t, valid, status(""))
+		require.Equal(t, valid, status(before))
+
+		pgExec(t, ctx, conn, "drop table employee", "create snapshot pgq_meta_invalid for account")
+		require.Equal(t, invalid, status(""))
+		require.Equal(t, invalid, status(after))
+		require.Equal(t, valid, status(before), "the graph and its table were valid at the snapshot")
+		// The declaration's rows do not depend on the tables.
+		require.Equal(t, described, elements(before))
+		require.Equal(t, described, elements(after))
+
+		// A graph created after a snapshot is not in it.
+		pgExec(t, ctx, conn, pgEmployeeTable, "create property graph later vertex tables (employee as people key (id) label person no properties)")
+		require.Equal(t, []string{"later|VALID", "org_graph|VALID"}, pgRows(t, ctx, conn,
+			"select property_graph_name, status from information_schema.property_graphs where property_graph_schema = '"+database+"' order by 1"))
+		require.Equal(t, valid, status(before))
+		require.Equal(t, invalid, status(after))
+	})
+}
