@@ -24,6 +24,7 @@ import (
 
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions"
 	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_7"
+	"github.com/matrixorigin/matrixone/pkg/bootstrap/versions/v4_0_8"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/embed"
@@ -158,7 +159,7 @@ func TestReleasedCatalogLoginRepairsRoutineSchema(t *testing.T) {
 					require.NoError(t, rows.Err())
 				}
 				checkResult()
-				checkCatalog("4.0.7", true)
+				checkCatalog(v4_0_8.Handler.Metadata().Version, true)
 				// Explicit replay reaches the handler; a cached second login would not
 				// prove that its DDL is idempotent against the persisted catalog.
 				for range 2 {
@@ -169,7 +170,7 @@ func TestReleasedCatalogLoginRepairsRoutineSchema(t *testing.T) {
 					}, executor.Options{}.WithDatabase(catalog.MO_CATALOG).
 						WithAccountID(catalog.System_Account).WithWaitCommittedLogApplied()))
 					require.Zero(t, mutations)
-					checkCatalog("4.0.7", true)
+					checkCatalog(v4_0_8.Handler.Metadata().Version, true)
 					checkResult()
 				}
 				t.Run("legacy_python_sibling", func(t *testing.T) {

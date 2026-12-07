@@ -140,6 +140,13 @@ func AdmitViewSurface(
 		if !allowed {
 			return ViewAdmissionDenied, moerr.NewInternalError(catalogCtx, "do not have privilege to execute the statement")
 		}
+		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
+		if subErr != nil {
+			return ViewAdmissionDenied, subErr
+		}
+		if !covered {
+			return ViewAdmissionInvisible, nil
+		}
 		return ViewAdmissionAdmitted, nil
 
 	case ViewAdmissionSurfaceInfoSchema:
@@ -155,6 +162,13 @@ func AdmitViewSurface(
 			return ViewAdmissionDenied, err
 		}
 		if !allowed {
+			return ViewAdmissionInvisible, nil
+		}
+		covered, subErr := checkSubscriptionShowCoverage(catalogCtx, ses, database, name)
+		if subErr != nil {
+			return ViewAdmissionDenied, subErr
+		}
+		if !covered {
 			return ViewAdmissionInvisible, nil
 		}
 		return ViewAdmissionAdmitted, nil

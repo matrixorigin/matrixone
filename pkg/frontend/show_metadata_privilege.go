@@ -126,36 +126,62 @@ func authenticateShowMetadata(ctx context.Context, ses *Session, stmt tree.State
 		return allowed, stats, err
 	}
 	database, table, baseTableOnly, _ := showMetadataTarget(stmt)
-	if database == "" {
-		database = ses.GetDatabaseName()
-	}
-	if table != "" && database != "" {
-		var authTxn TxnOperator
-		if back, ok := bh.(*backExec); ok && back != nil && back.backSes != nil && back.backSes.GetTxnHandler() != nil {
-			authTxn = back.backSes.GetTxnHandler().GetTxn()
-		} else if ses.GetTxnHandler() != nil {
-			authTxn = ses.GetTxnHandler().GetTxn()
-		}
-		if authTxn != nil {
-			subMeta, subErr := getSubscriptionMeta(ctx, database, ses, authTxn, bh)
-			if subErr != nil {
-				if isSubscriptionDenialErr(subErr) {
-					return false, stats, nil
-				}
-				return false, stats, subErr
-			}
-			if subMeta == nil || !subscriptionCoversTable(subMeta, table) {
-				return false, stats, nil
-			}
-		}
-	}
 	if baseTableOnly {
+		if database == "" {
+			database = ses.GetDatabaseName()
+		}
 		// A subscriber-local broad grant cannot authorize publisher view
 		// definitions. Reuse subscription resolution and the publication
 		// allowlist in SHOW TABLES, in this already initialized background txn.
 		allowed, err = hasRows(showSubscriptionBaseTableSQL(database, table))
 	}
 	return allowed, stats, err
+}
+
+func checkSubscriptionShowCoverage(ctx context.Context, ses *Session, database, table string) (bool, error) {
+	if ses == nil || table == "" {
+		return true, nil
+	}
+	if database == "" {
+		database = ses.GetDatabaseName()
+	}
+	if database == "" {
+		return true, nil
+	}
+	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
+	if optErr != nil {
+		return false, optErr
+	}
+	bh := ses.GetBackgroundExec(ctx, readOption)
+	defer bh.Close()
+	if err := bh.Exec(ctx, "begin;"); err != nil {
+		return false, err
+	}
+	var err error
+	defer func() {
+		err = finishTxn(ctx, bh, err)
+	}()
+	var authTxn TxnOperator
+	if back, ok := bh.(*backExec); ok && back != nil && back.backSes != nil && back.backSes.GetTxnHandler() != nil {
+		authTxn = back.backSes.GetTxnHandler().GetTxn()
+	} else if ses.GetTxnHandler() != nil {
+		authTxn = ses.GetTxnHandler().GetTxn()
+	}
+	if authTxn == nil {
+		return true, nil
+	}
+	subMeta, subErr := getSubscriptionMeta(ctx, database, ses, authTxn, bh)
+	if subErr != nil {
+		err = subErr
+		if isSubscriptionDenialErr(subErr) {
+			return false, nil
+		}
+		return false, subErr
+	}
+	if subMeta != nil && !subscriptionCoversTable(subMeta, table) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func isSubscriptionDenialErr(err error) bool {

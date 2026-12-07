@@ -4382,9 +4382,10 @@ func buildPlanWithPrepareMode(
 		}
 
 		if probe := viewSchemaModeProbeForSession(reqCtx, ses); probe != nil {
-			prevCompilerCtx := ctx.GetContext()
-			ctx.SetContext(plan2.WithViewSchemaModeProbe(prevCompilerCtx, probe))
-			defer ctx.SetContext(prevCompilerCtx)
+			ctx.SetContext(plan2.WithViewSchemaModeProbe(ctx.GetContext(), probe))
+			defer func() {
+				ctx.SetContext(plan2.WithViewSchemaModeProbe(ctx.GetContext(), nil))
+			}()
 		}
 		// Default handling of various statements
 		switch stmt := stmt.(type) {
