@@ -66,6 +66,13 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	if err != nil {
 		return nil, err
 	}
+	if tableDef == nil {
+		return nil, moerr.NewInvalidStateNoCtxf("ivfflat hidden relation %s.%s has no table definition", req.Schema, req.Table)
+	}
+	ctx = fileservice.WithPreloadGroup(ctx, tableDef.TblId)
+	if tableDef.TableType == catalog.SystemSI_IVFFLAT_TblType_Entries {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|fileservice.IndexFileObject)
+	}
 	relData, err := rel.Ranges(ctx, engine.RangesParam{
 		BlockFilters: req.BlockFilters,
 		TxnOffset:    s.txnOffset,
@@ -161,26 +168,40 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		}
 	}
 
-	errs := make([]error, len(tasks))
+	workerCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		firstErr     error
+		firstErrOnce sync.Once
+	)
 	filterRows := make([][2]uint64, len(tasks))
 	var wg sync.WaitGroup
 	for i := range tasks {
 		wg.Add(1)
 		go func(worker int, t task) {
 			defer wg.Done()
-			filterRows[worker][0], filterRows[worker][1], errs[worker] =
-				s.selectReaderRows(ctx, tableDef, t.reader, t.columns, t.memory, blocks, req, worker)
+			var workerErr error
+			filterRows[worker][0], filterRows[worker][1], workerErr =
+				s.selectReaderRows(workerCtx, tableDef, t.reader, t.columns, t.memory, blocks, req, worker)
+			if workerErr != nil {
+				firstErrOnce.Do(func() {
+					firstErr = workerErr
+					cancel()
+				})
+			}
 		}(i, tasks[i])
 	}
 	wg.Wait()
-	for _, e := range errs {
-		if e != nil {
-			return nil, e
-		}
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	if s.executionStats != nil {
+		blocksRead := make([]objectio.IndexReaderTopStats, len(readerTopStats))
+		for i := range readerTopStats {
+			blocksRead[i].BlocksRead = readerTopStats[i].BlocksRead
+		}
 		s.recordRelationExecutionStats(tableDef.TableType, relData.DataCnt(), len(tasks), 0,
-			time.Since(statsStart), readerTopStats)
+			time.Since(statsStart), blocksRead)
 		for _, rows := range filterRows {
 			s.executionStats.StorageFilterInputRows += rows[0]
 			s.executionStats.StorageFilterOutputRows += rows[1]
@@ -232,6 +253,9 @@ func (s *relationScanner) selectReaderRows(
 	}}
 	rowIDPos := len(columns) - 1
 	for {
+		if err = ctx.Err(); err != nil {
+			return inputRows, outputRows, err
+		}
 		bat.CleanOnlyData()
 		var (
 			end     bool
@@ -303,7 +327,10 @@ func (sel *relationSelection) ReadRows(
 			seqnums[i], colTypes[i], phyAddrPos = objectio.SEQNUM_ROWID, objectio.RowidType, i
 			continue
 		}
-		pos, ok := sel.tableDef.Name2ColIndex[strings.ToLower(name)]
+		pos, ok := sel.tableDef.Name2ColIndex[name]
+		if !ok {
+			pos, ok = sel.tableDef.Name2ColIndex[strings.ToLower(name)]
+		}
 		if !ok || int(pos) >= len(sel.tableDef.Cols) {
 			return nil, moerr.NewInternalErrorNoCtxf("relation select column %q not found in %s", name, sel.tableDef.Name)
 		}

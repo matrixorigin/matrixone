@@ -904,7 +904,7 @@ type selectEntry struct {
 }
 
 // selectingScanner serves SelectRelation from entries it holds, in blocks and in memory,
-// and fails any ScanRelation.
+// and fails any ScanRelation. It passes block 1 one row per batch.
 type selectingScanner struct {
 	t        *testing.T
 	mp       *mpool.MPool
@@ -977,13 +977,17 @@ func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sq
 		obj := types.NewObjectid()
 		s.infos[b] = objectio.BlockInfo{BlockID: types.NewBlockidWithObjectID(&obj, 0)}
 		bat := s.newBatch(persisted)
+		var err error
 		for offset, e := range entries {
 			if e.pass {
 				s.appendEntry(bat, persisted, e, types.NewRowid(&s.infos[b].BlockID, uint32(offset)))
 			}
+			if b == 1 && bat.RowCount() > 0 && err == nil {
+				err = req.Consume(1, &s.infos[b], bat)
+				bat.CleanOnlyData()
+			}
 		}
-		var err error
-		if bat.RowCount() > 0 {
+		if bat.RowCount() > 0 && err == nil {
 			err = req.Consume(1, &s.infos[b], bat)
 		}
 		bat.Clean(s.mp)
@@ -1104,6 +1108,9 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 					require.Equal(t, vectorindex.FilterMaskAdmissionBytes, admission.held)
 				}
 				require.Equal(t, tc.searches, scanner.searches)
+				for _, search := range tc.searches {
+					require.Equal(t, int(search[0]), scanner.reads)
+				}
 				auto.Release()
 				require.True(t, scanner.closed)
 				require.Zero(t, admission.held)

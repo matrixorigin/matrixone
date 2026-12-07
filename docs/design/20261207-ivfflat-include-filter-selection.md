@@ -48,8 +48,8 @@ chosen search, which evaluates the filter again. **The filter is evaluated twice
 The entries table's current index version is scanned in parallel over blocks, and the filter is
 evaluated. The scan splits its ranges into the in-memory part and the persisted blocks:
 - **persisted blocks** are read by several readers, which read the filter's columns, then the
-  centroid id and the row id of the passing rows only. The row id gives each passing row's block
-  and offset. The vector column is not read.
+  other scalar columns (centroid id, key, INCLUDE columns) and the row id of the passing rows
+  only. The row id gives each passing row's block and offset. The vector column is not read.
 - **the in-memory part** is read by one reader, which also reads the vector column, since those
   rows cannot be read again by position.
 
@@ -101,9 +101,9 @@ func SearchSelection(ctx, sel *SelectionResult, centroidIDs []int64, query, metr
   - **exact:** `selected = Rows`;
   - **index:** `selected = Rows AND (OR of the [Start, End) ranges of the probed centroids)`.
 - A block whose `selected` is empty is skipped unread.
-- Otherwise one task per block reads that block's vector column for `selected` and keeps a local
-  top-k (`blockio.BlockDataReadInner` with `selectRows`, then `objectio.TopNVector`). Tasks run in
-  parallel.
+- Otherwise a task reads that block's rows in `selected` (`blockio.BlockDataReadInner` with
+  `selectRows`), computes their distances, applies the distance range and keeps a local top-k.
+  Tasks run in parallel, and the first error stops them.
 - `InMemory` is filtered by centroid id the same way, and its rows join the candidates.
 - The local top-ks are merged.
 
@@ -124,12 +124,10 @@ scan runs.
   blocks of one `RelData` and one over its in-memory part. Their rows are disjoint, so their
   results are concatenated. Stage 2 needs only the blocks' `BlockInfo`: flushed blocks are
   immutable, and the in-memory rows were copied in stage 1.
-- **Top-N.** `objectio.TopNVector` supports float32, float64, bf16, f16, int8 and uint8 entries,
-  and the L2 (ranked by its square), L2-squared, inner-product (negative), cosine and L1 metrics.
-  It is ascending only, and it applies the distance range before the heap. Each stage 2 task uses
-  its own top-N operator, and the tasks' results are merged. A descending order, or a distance
-  range that `storageDistanceRange` does not support (a lower bound, or an upper bound under
-  affine quantization), keeps the current path.
+- **Top-N.** Stage 2 scores the read rows with the index's distance function, the same one the
+  index search uses, so every vector type and metric of the index is supported. It applies any
+  distance range, lower or upper, and keeps the top-k in either order. Each task keeps its own
+  top-k, and the tasks' results are merged.
 - **The statement's own writes.** Both stages use the scan's `TxnOffset`, the statement boundary.
   Writes made by the current statement are invisible to both stages, so no "written since
   stage 1" check is needed. In-memory and workspace rows are taken from stage 1 and are never

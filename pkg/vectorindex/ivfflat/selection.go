@@ -16,6 +16,7 @@ package ivfflat
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -215,14 +216,20 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				p.memory = append(p.memory, dup)
 				return nil
 			}
-			if chargeErr := sel.ledger.charge(entryBlockBytes); chargeErr != nil {
-				return chargeErr
+			var block *entryBlock
+			if n := len(p.blocks); n > 0 && p.blocks[n-1].info == info {
+				block = p.blocks[n-1]
+			} else {
+				if chargeErr := sel.ledger.charge(entryBlockBytes); chargeErr != nil {
+					return chargeErr
+				}
+				block = &entryBlock{info: info}
+				if initErr := block.rows.InitWithSize(objectio.BlockMaxRows, mp); initErr != nil {
+					return initErr
+				}
+				p.blocks = append(p.blocks, block)
 			}
-			block := &entryBlock{info: info}
-			if initErr := block.rows.InitWithSize(objectio.BlockMaxRows, mp); initErr != nil {
-				return initErr
-			}
-			p.blocks = append(p.blocks, block)
+			listsBefore := cap(block.lists)
 			centroids := vector.MustFixedColNoTypeCheck[int64](bat.Vecs[centroidPos])
 			rowIDs := vector.MustFixedColNoTypeCheck[types.Rowid](bat.Vecs[rowIDPos])
 			for i := 0; i < rows; i++ {
@@ -234,7 +241,7 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				}
 				block.lists = append(block.lists, listRange{centroid: centroids[i], start: offset, end: offset + 1})
 			}
-			return sel.ledger.charge(int64(cap(block.lists)) * listRangeBytes)
+			return sel.ledger.charge(int64(cap(block.lists)-listsBefore) * listRangeBytes)
 		},
 	})
 	if err != nil {
@@ -306,6 +313,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	for i := range results {
 		results[i].Mp = mp
 	}
+	var failed atomic.Bool
 	var wg sync.WaitGroup
 	for w := 0; w < parallel; w++ {
 		wg.Add(1)
@@ -314,27 +322,33 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 			child := sqlproc.Proc.NewContextChildProc(0)
 			defer child.Cancel(nil)
 			workerProc := sqlexec.NewSqlProcess(child)
-			var selected bitmap.Bitmap
+			var selected, lists bitmap.Bitmap
 			defer selected.Free()
-			for i := w; i < len(sel.blocks); i += parallel {
+			defer lists.Free()
+			fail := func(err error) {
+				errs[w] = err
+				failed.Store(true)
+			}
+			if probed != nil {
+				if err := lists.InitWithSize(objectio.BlockMaxRows, mp); err != nil {
+					fail(err)
+					return
+				}
+			}
+			for i := w; i < len(sel.blocks) && !failed.Load(); i += parallel {
 				block := sel.blocks[i]
 				if err := selected.InitWith(&block.rows, mp); err != nil {
-					errs[w] = err
+					fail(err)
 					return
 				}
 				if probed != nil {
-					var lists bitmap.Bitmap
-					if err := lists.InitWithSize(objectio.BlockMaxRows, mp); err != nil {
-						errs[w] = err
-						return
-					}
+					lists.Clear()
 					for _, r := range block.lists {
 						if _, ok := probed[r.centroid]; ok {
 							lists.AddRange(uint64(r.start), uint64(r.end))
 						}
 					}
 					selected.And(&lists)
-					lists.Free()
 				}
 				if selected.IsEmpty() {
 					continue
@@ -343,11 +357,11 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 				workerStats[w][1] += uint64(selected.Count())
 				bat, err := sel.reader.ReadRows(block.info, columns, &selected, mp)
 				if err != nil {
-					errs[w] = err
+					fail(err)
 					return
 				}
 				if err = score(workerProc, bat, &results[w]); err != nil {
-					errs[w] = err
+					fail(err)
 					return
 				}
 			}
