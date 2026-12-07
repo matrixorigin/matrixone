@@ -63,14 +63,15 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 
 ### Range fills (decision)
 
-- A fill downloads the bytes `[start, end)` of one object into one cache and is identified
-  by the object, the cache and the range. A whole object is the range `[0, size)`.
+- A fill downloads the bytes `[start, end)` of one object into one cache, or only into
+  memory for a read that skips cache writes, and is identified by the object, the cache
+  and the range. A whole object is the range `[0, size)`.
 - A range fill's backing is a memory buffer when the range is at most
   `disk-prefetch-memory-max` and its memory fits now (see Memory), else a temporary file in
   its cache. A whole-object fill is file-backed.
 - Only a whole-object fill splits into parts read at once; a range fill is one part.
-- The size of a whole object is known before its fill registers, from the request, the
-  cache, or the response to the first part the fill reads; the fill makes no request of
+- A whole-object fill takes the object's size from the request or the cache when they
+  tell it, otherwise from the response to the first part it reads; it makes no request of
   its own for it, except when a cached range starts at the object's start and nothing told
   the size.
 - A whole-object fill is planned as a read is: the bytes its cache holds are copied from
@@ -82,7 +83,7 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   object's end after the first part, and an object that ends where the first part ends
   gives the rest no bytes. A first part answered as of an object with no bytes reads
   none, so a whole read of an empty object fails as on the disk backend.
-- A fill is waiting, running or ended. All fills, in every state, are in one registry. There
+- A fill is waiting, running or ended. Waiting and running fills are in one registry. There
   is no separate prefetch queue, live queue or worker pool; a waiting fill holds no
   goroutine and no resource.
 
@@ -91,7 +92,7 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - A scan's prefetch makes waiting background fills for the column ranges it will read, with
   its due time and share. A request for bytes a waiting fill of the same cache holds merges
   into it; bytes a running fill holds need nothing; other bytes get fills at once.
-- A scan reads the metadata of the objects ahead of it, for their column ranges, on one
+- An unordered scan reads the metadata of the objects ahead of it, for their column ranges, on one
   goroutine of its own that runs while such reads wait, so it never waits for the
   metadata of an object it has not entered; it prefetches the columns of the object it
   enters, due now, before it reads them. At most a window of objects wait for that
@@ -101,24 +102,26 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
   that no read joined is dropped, never started.
 - A started fill first checks its cache, and ends without downloading when its bytes are
   cached.
-- The cache's index is the authority on what is cached: a prefetch checks no cached file
-  on disk. A cached file removed behind the cache is found by the read that opens it,
-  which reads object storage, drops the file from the index and caches its bytes again;
-  later prefetches download the file again. Main has the same rule.
+- The cache's index is the authority on which ranges are cached: a range prefetch checks
+  no cached file on disk. A cached file removed behind the cache is found by the read that
+  opens it, which reads object storage and drops the file from the index. Main has the
+  same rule.
 
 ### Reads join fills (decision)
 
-- A read takes each byte it needs from the first of these that holds it: the memory
-  cache, a range published in its own cache, a fill of its own cache, object storage.
-- What a read reads from object storage, it groups by policy only: one range around its
-  entries, each entry by itself (exact reads, sparse entries), or a whole object. The
-  sources and their order do not depend on the grouping.
-- A read that misses the cache joins every fill of its own cache that holds bytes it needs,
-  waiting or running, each for the bytes it holds, and makes foreground fills only for the
-  gaps. A fill that ended holds only the bytes it wrote.
+- A read takes each byte it needs from the first of these that holds it: its caller's
+  caches, the memory cache, a range published in its own cache, the remote cache, a fill of
+  its own cache, object storage.
+- What a read reads from object storage, it groups as one range around its entries, each
+  entry by itself (exact reads, sparse entries), or a whole object, by its policy and
+  caches. The sources and their order do not depend on the grouping.
+- A read that misses the cache joins every fill of its own cache that holds bytes it needs
+  and caches as the read does, waiting or running, each for the bytes it holds, and makes
+  foreground fills only for the gaps. A fill that ended holds only the bytes it wrote.
 - Joining a waiting fill makes it foreground and puts it before every background fill.
-- A read waits until its own context ends or the fill stops. For bytes a stopped fill did not
-  write, it makes its own fill; a fill that failed with a storage error fails its readers.
+- A read waits for the bytes it needs, until its own context ends or the fill ends. For
+  bytes an ended fill did not write, it makes its own fill; a fill that failed with a
+  storage error fails the readers still waiting for its bytes.
   There is no estimate of arrival time and no choice of the fastest fill.
 - The two caches never join or cover each other.
 - At most one fill of the same bytes into the same cache runs at a time when one covers the
@@ -133,7 +136,9 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 - **Every request of the cache path goes through it.** `Do(ctx, request)`: the request is
   data — read a range into a buffer or a fill's file, write bytes or a part, multipart
   create/complete/abort, list a page, stat, delete, copy — never a function. No other code
-  reaches object storage, except the bucket validation at construction and streams (see
+  reaches object storage, except the bucket validation at construction, the disk
+  backend's staging of a write in its own directory before the request that publishes it,
+  and streams (see
   "Streams"), which include the writes of a caller's reader to object storage without
   multipart upload.
 - **Nothing else runs while a request holds room.** No caller code, file, registry, path,
@@ -194,7 +199,8 @@ a read looks in the memory cache, then the cache's range index, then joins or ma
 | Caller code | How it runs |
 |---|---|
 | reads a stream | reads the body of the stream's own request, outside the server (see "Streams") |
-| receives bytes (`WriterForRead`, `ToCacheData`) | runs after its request ends |
+| receives bytes as a stream (`WriterForRead`) | runs on the stream's own request, outside the server, holding its stream slot (see "Streams") |
+| converts bytes (`ToCacheData`) | runs after its request ends |
 | supplies a write (`ReaderForWrite`) | each part is read from the caller first, then one request writes it; to object storage without multipart upload (HDFS), it is written as a stream, outside the server |
 | handles listed entries (`List`) | one request per page; entries go to the caller between pages |
 
@@ -215,47 +221,48 @@ snapshots, `load_file` and datalinks, legacy column replay.
   but streams: scans, index reads, prefetches and fills, writes, deletes, listings and
   stats, with its room, order, memory budget and floor. Streams, which include the writes
   of a caller's reader to object storage without multipart upload, are governed by the
-  stream governor. Neither takes room, connections or memory from the other.
+  stream governor. Neither takes room or memory from the other; HDFS streams share the
+  HDFS client with the server.
 - **Streams have connections of their own (decision, 2026-12-02; reaffirmed
-  2026-12-03 and 2026-12-04).** A file service reads its streams through a connection pool of its own,
+  2026-12-03 and 2026-12-04).** A file service on HTTP object storage reads its streams through a connection pool of its own,
   sized to the open stream limit. Only the pool is apart:
   the credentials and the rest of the client are the server's, set up once per file
   service. A stream never goes through the server, never waits for its room, and its
   connections do not count toward `max-conns-per-host` or `concurrency`. Under every
-  policy, a read with a stream entry joins no merged read and no prefetch object, so it
-  never waits for a request of the server either.
+  policy, a stream entry joins no merged read and no fill, and waits for no request of the
+  server; the other entries of its read may.
 - **A stream is one request, as on main.** A stream that reads object storage is one
-  request of its range whose body the caller reads: no parts, no read-ahead, no buffers of
-  its own and no memory budget. Its retries, and the object version a retry reads, are
+  request of its range whose body the caller reads: no parts, no read-ahead and no memory
+  budget; a `WriterForRead` is given the body through one pooled 32 KiB buffer. Its retries, and the object version a retry reads, are
   those of the object storage, as on main. A response body closed before its end is read
-  for at most 64 KiB more, within 100 ms, then its request is canceled and its connection
-  dropped; main read the rest. A body that stops giving bytes holds neither its close nor
+  for at most 64 KiB more, within 100 ms; a body that has not ended by then has its request
+  canceled and its connection dropped; main read the rest. A body that stops giving bytes holds neither its close nor
   its slot past that time.
 - **Open streams are limited per process.** At most max(256, `GOMAXPROCS` × 16) streams
   of every file service of the process are open at once; the limit is not a setting. A
   LOAD opens about `GOMAXPROCS` streams on a CN, so about 16 LOADs run on a CN with all
-  their streams open; a stream holds a connection and no buffers of its own. A
+  their streams open; a stream holds a connection. A
   stream takes its slot before its request opens and holds it until its body ends, fails
   or closes, whichever comes first; a stream that fails to open frees it, and a stream its
   caller drops unclosed frees it once it is collected. An open waits for a slot in
   arrival order; the wait holds nothing and ends only with a slot or with the caller's
   context, never with a file-service timeout.
-- **Streams look up the caches and never fill them.** A stream entry is looked up in the
-  memory and disk caches as on main. A hit is read from the cache with no slot and no
+- **Streams look up the disk cache and never fill a cache.** A stream entry is looked up
+  in the disk cache; the memory and remote caches do not serve it, and its `Data` is not
+  cached. A hit is read from the cache with no slot and no
   connection, and holds its own backing until it closes: a section of the cache file it
   holds open, or the entry's bytes, which a release of the read's vector leaves to it; an open stream keeps its bytes after the file is
   evicted or deleted. A stream never joins a fill and caches nothing.
 - **A read takes the slots of its streams at once (decision, 2026-12-03).** A read first
-  reads its entries that do not stream, so caller code they run may open streams of its
+  reads from object storage its entries that do not stream, so caller code they run may open streams of its
   own; then it takes a slot for each stream entry the caches did not serve in one grant,
   in arrival order, so it never holds some while waiting for others, and reads them each
   by itself. A read with more stream entries than the limit fails with invalid input
   before it reads anything. An entry with both a `WriterForRead` and a
   `ReadCloserForRead` holds one slot: the stream for its writer ends before the stream
   for its `ReadCloserForRead` opens and takes that slot. A slot no stream took is freed
-  when the read returns. When several entries fail, the read returns the error of the
-  first it reads, so an entry that does not stream comes before a stream entry of a
-  lower offset; it reads nothing more after that error.
+  when the read returns. When several entries it reads from object storage fail, the
+  read returns the error of the first it reads; it reads nothing more after that error.
 - **A write that is a stream takes its slot first.** A write of the caller's reader to
   object storage without multipart upload takes its slot before it creates anything, such
   as its copy for the disk cache; while it waits, it holds nothing.
@@ -271,13 +278,15 @@ snapshots, `load_file` and datalinks, legacy column replay.
   place; it is never changed in place, only unlinked. A read that opened a file reads that
   file's bytes.
 - Every finished fill and cached entry is published by the one publisher of its cache.
-  Its queue is bounded; a full queue makes submitters wait, ended by their own context
-  (the entry is then not cached). A waiting submitter holds nothing the publisher needs.
+  Its queue of jobs is bounded; a full queue makes submitters wait, ended by their own
+  context, which leaves the entry uncached unless the publisher took it first. A waiting
+  submitter holds nothing the publisher needs. Files staged by reads and waiting to be
+  submitted are outside the cache's capacity.
 - Removals of cached files are queued apart, in order with the publications of their
   object. A delete waits for room while that queue holds as many removals as the
   publication queue holds publications; once its context ends, a removal that finds no
-  room is still queued while a publication of its object is submitted or being
-  published, and otherwise the sweep is queued in its place (decision, 2026-12-03). The
+  room is still queued while a publication of its object is being published, and
+  otherwise the sweep is queued in its place (decision, 2026-12-03). The
   sweep is queued at most once at a time; when the publisher takes it, it removes the
   stale files of every object that has stale files then, after the publications of those
   objects taken before it, and the publications of them taken after it wait for it. A
@@ -292,9 +301,9 @@ snapshots, `load_file` and datalinks, legacy column replay.
   An object counts as cached whole (`IsWholeObjectCached`) when its cached ranges, one or
   several, cover `[0, size)` for the size the disk cache knows; with no known size, it
   does not (decision A, 2026-11-30).
-- A read's wait time (`ReadWaitTracker`) counts what the read itself blocks on: its own
-  requests, waits for a fill's bytes, its stream's open and reads of its body, and cache
-  file opens and reads. A fill runs apart from the read and records nothing.
+- A read's wait time (`ReadWaitTracker`) counts what the read itself blocks on, such as
+  its own requests and waits for a fill's bytes. A fill runs apart from the read and
+  records nothing.
 
 ### Deletes, eviction and close (decision)
 
@@ -339,7 +348,7 @@ snapshots, `load_file` and datalinks, legacy column replay.
   that checked before the mark, other processes, a restart, caller-supplied caches and
   caches above the file service still apply (see "Decisions and known limits").
 - A delete stops every fill a prefetch made of the object before its object-storage
-  request, so it never waits for room held by fills it stops. Before it returns, it stops
+  request; a stopped fill frees its room when its request returns. Before it returns, it stops
   the fills reads made and makes the object's cached bytes unreadable (memory cache,
   disk-cache ranges, index-file entry). It has each publisher remove the files without
   waiting for the removals; it may wait for room to queue them, until its context ends.
@@ -360,9 +369,8 @@ snapshots, `load_file` and datalinks, legacy column replay.
   while the cache loads are kept until the load ends, and a delete waits for the indexing
   of a file of its object under way, so the load indexes no file of one, nor
   any index-file entry directory of one; they are forgotten when it ends. An index-file
-  entry directory the cache does not index is opened, and indexed, at any time, so
-  instances sharing a directory find each other's entries; an entry being deleted is
-  stale until it is removed, and is not opened.
+  entry directory the cache does not index is opened, and indexed, at any time; an entry
+  being deleted is stale until it is removed, and is not opened.
 - **A delete drops the publications begun before it (decision, 2026-12-04).** A write
   fences its object from before its upload until it returns, and every publication fences
   its object from its begin until it is released: fills, prefetches (from before their
@@ -381,15 +389,18 @@ snapshots, `load_file` and datalinks, legacy column replay.
   still counts against the capacity; eviction skips it. A later delete of the object, or a
   publication over its path, removes it. An index-file entry whose file cannot be removed
   is never read again either.
-- Close stops fills in every state before any of them frees its room, and wakes their
-  readers.
+- Close closes the server's admission, then stops fills in every state, so room a stopped
+  fill frees admits no new request. A reader of a stopped fill waits until the fill's
+  request returns or the reader's context ends.
 
 ## Deadlock freedom
 
 - A request holding room waits only for object storage (bytes, an error, its context, or
-  the idle timeout).
+  the idle timeout) and, for a file-backed fill, its writes to the fill's file.
 - A request waiting for room holds nothing but, on a retry, its own buffer.
-- A read waits only for a fill or the server; neither waits for a read or caller code.
+- A read waits only for a fill, the server, or, as a merge follower, its leader's caller
+  code (see "A merge follower waits for its leader's caller code"); a fill and the server
+  wait for no read and no caller code.
 - A submitter waiting for the publisher holds nothing the publisher needs. A delete
   waiting for room to queue removals holds nothing either; the publisher never waits for
   that room. The sweep waits for the publications of its objects taken before it, and
@@ -400,9 +411,10 @@ snapshots, `load_file` and datalinks, legacy column replay.
   they read them to the end or close them, and by a stream write when it ends.
 
 So nothing waits in a cycle, unless a caller holds as many unread streams as the limit
-while it opens another: that open waits until other callers end or close theirs, or its
-context ends, as a per-file-service stream semaphore on main does. One read never waits
-on its own streams: it has at most one.
+while it opens another, as caller code of a read that holds the slots of its stream
+entries may: that open waits until other callers end or close theirs, or its context
+ends, as a per-file-service stream semaphore on main does. A merge follower that waits for
+its leader's caller code ends with its own context.
 
 ## Alternatives
 
@@ -429,11 +441,6 @@ on its own streams: it has at most one.
   (`GetIndexFileCache`) that vector indexes use for their own entries; a `Put` of an
   object's entry is fenced as above, and their `Open` and `HoldCached` miss the entry of an
   object being deleted.
-  The index-file cache of a directory is shared by the file services configured with it.
-  An `S3FS` delete by any of them makes every lookup of the object's entry miss, through any of
-  them or the direct APIs and under any spelling of the entry's name, until the delete
-  completes; the cache stays open until then. See "Shared cache directories" for what
-  the services sharing it do not share.
 - **A caller-set flag for whether a read may join others.** Rejected: whether a read may
   join depends on the file service's deletes, which callers do not see.
 
@@ -442,7 +449,9 @@ on its own streams: it has at most one.
 - No persisted data format changes. A range file is named
   `r<offset>-<size>_<object path>.mofscache`, offset and size in lowercase hexadecimal
   without leading zeros, so that one name cannot belong to two objects and one range has
-  one name. A cache file not named as a range file
+  one name on a filesystem whose names are case-sensitive; on a case-insensitive one (the
+  macOS default), object paths that differ only in case would share a file, and MatrixOne
+  names its objects in lowercase. A finished cache file not named as a range file
   (one cached by main, or any other) is removed at startup,
   so the table-data cache starts cold after an upgrade and refills on use.
 - Fix-missing is removed (see "Fix-missing removed"): a `fix-missing` key in a
@@ -456,7 +465,8 @@ on its own streams: it has at most one.
   `disk-capacity`), which 4.2 does not have.
 - New setting: `object-storage-memory` (0 or at least 128 MiB). Settings made pointless (e.g. the extra-wait
   setting) are accepted and ignored, with a log.
-- Metrics: the server's room and memory by class; the publisher's queue depth and waits;
+- Metrics: each server's room and memory, and its running and waiting requests by class;
+  the publisher's queue depth and waits;
   fill and join counts.
 - Upgrade is by full shutdown.
 
@@ -473,13 +483,15 @@ on its own streams: it has at most one.
 
 - **A small late extent of a TP locking read reads only its range on a miss (from main,
   #33615).** A read the caller marks with `WithSmallExtentReads` (TP locking SELECTs), of
-  one entry of at most 256 KiB at offset 8 MiB or later, with the default policy and both
-  caches configured, starts no whole-object fill and joins no merged read: it joins a fill
-  that already holds its bytes, or reads its own range, and a 416 for that range is a
-  short object. It caches no disk range.
+  one non-stream entry with `ToCacheData`, of 1 byte to 256 KiB at offset 8 MiB or later,
+  with the default policy and both caches configured, on object storage other than HDFS,
+  starts no whole-object fill and joins no merged read: it joins a fill that already holds
+  its bytes, or reads its own range, and a 416 for that range is a short object. It
+  caches no disk range while its range fits the server's memory.
 - **Room is not a multiple of the CPU count.** The requests in flight needed are about
   bandwidth × latency ÷ request size, which does not depend on the CPU count. The
-  defaults stay as on main; the room is measured on TPC-H SF100 cold at 64, 128 and 256.
+  default room is 128 (main's default was 100 connections per host); the room is measured
+  on TPC-H SF100 cold at 64, 128 and 256.
 - **The configured room has a floor of 8 (decision, 2026-12-02, reaffirmed 2026-12-03;
   replaces the floor of 64 of 2026-12-01).** A `max-conns-per-host` or `concurrency` in the configuration set from
   1 to 7 is a misconfiguration: the scans, index reads, prefetches, fills and writes of a
@@ -489,8 +501,8 @@ on its own streams: it has at most one.
   not raised to the floor. 0 means the default; 8 or more is a ceiling, honored exactly,
   as on main. A configuration main accepted with a value from 1 to 7 must be changed
   before the upgrade, a step of the stopped upgrade from 4.2
-  (`docs/guides/upgrade-4.2-to-main.md`, "File-service configuration"); every other
-  value starts as before. The object storage server has
+  (`docs/guides/upgrade-4.2-to-main.md`, "File-service configuration"); a negative value
+  is rejected too, and 0 and 8 or more start as before. The object storage server has
   no floor of its own.
 - **A SQL file path's request cap is per file service (decision, 2026-12-01).** A
   `max-conns-per-host` or `concurrency` given in a SQL file path's options (`s3-opts`)
@@ -500,10 +512,10 @@ on its own streams: it has at most one.
 - **`max-conns-per-host` and `concurrency` do not cap stream connections (decision,
   2026-12-02; reaffirmed 2026-12-03 and 2026-12-04).** They cap the room of a file
   service's server, from the configuration or from a SQL file path's options, as above.
-  Streams read through a connection pool of their own, so the connections of a process
-  to an endpoint in use at once are at most the rooms of its file services plus the
-  open stream limit, max(256, `GOMAXPROCS` × 16), which every file service of the
-  process shares. Main capped both with one setting. The step of the stopped upgrade
+  Streams read through a connection pool of their own, so the requests and streams of a
+  process in flight to an endpoint at once are at most the rooms of its file services
+  plus the open stream limit, max(256, `GOMAXPROCS` × 16), which every file service of the
+  process shares; each file service's stream pool may also keep idle connections. Main capped both with one setting. The step of the stopped upgrade
   from 4.2 (`docs/guides/upgrade-4.2-to-main.md`, "File-service configuration") states
   the bound for deployments whose endpoint limits connections.
 - **Removals of one path are queued once.** A removal of a path already queued for the
@@ -516,8 +528,9 @@ on its own streams: it has at most one.
   taken was dropped by the delete (see "A delete drops the publications begun before
   it"). The sweep also removes the
   other stale files of the cache, which no read opens either. A removal of an idle or
-  unlisted index-file entry whose context ends with the queue full is not queued: the
-  entry stays indexed, and a later collection or load removes it.
+  unlisted index-file entry whose context ends with the queue full is not queued, unless
+  a publication of the entry is being published; the entry stays on disk, and a later
+  collection or load removes it.
 - **A file that cannot be removed is indexed again after a restart.** Which files could not
   be removed is held only in memory, so a restart reads such a file again as cached. Main
   has the same limit.
@@ -597,8 +610,8 @@ on its own streams: it has at most one.
   delete and rewrite of its path is outside the delete rules. A new name per version is a change to the
   TAE file format, outside this design. GC window, snapshot and account metadata can be
   written again for the same time range; their recovery reads skip all caches. Python UDF
-  artifacts and their admission slots are named by their content and written once, never
-  replaced; the older UDF import, which deleted and wrote its file again, has no caller.
+  artifacts are named by their content, and they and their admission slots are written
+  once, never replaced; the older UDF import, which deleted and wrote its file again, has no caller.
   The snapshot-upgrade decision file is replaced while readers are stopped, and read and
   written with `SkipAllCache`. The SQL diff output and `LocalFS` `Replace`/`Mutator` change
   files that are not cached data. External files (stage, external tables, Iceberg) are
@@ -608,71 +621,21 @@ on its own streams: it has at most one.
   the earlier bytes until they evict them; the remote cache's deletes do nothing. After a
   delete here completes, another process's remote cache may still return the earlier
   bytes, which this process may cache again. Main has the same limit.
-- **Shared cache directories** (recorded 2026-12-06). A cache directory belongs to one
-  process: processes never share one. In one process, each cache is shared by its own
-  directory, named by its cleaned absolute path; a second spelling of a directory through a
-  symbolic link counts as another directory, so it is not configured. The disk caches of
-  the `S3FS` services with the same disk path share that directory; the index-file caches
-  with the same index-file directory (the disk path plus `-index-file` unless set; `mo-service`
-  gives one only to a CN's `SHARED` file service) are one cache; a set index-file path makes the two
-  groups differ. `LocalFS` (`DISK`, `DISK-V2`) has no disk cache. In the local launch
-  configurations, the CN, TN and log service of `etc/launch-minio-local` and
-  `etc/launch-hdfs` share a disk cache's directory, and the CNs of `etc/launch-multi-cn` and
-  `etc/launch-with-proxy` share an index-file cache, through `LocalFS` (`DISK-V2`) for
-  `SHARED`, so only for entries with their own keys; the dynamic-CN launches start each CN
-  as a process of its own, with a disk path of its own. The directories of one process do not
-  overlap: a disk path is neither another service's index-file directory nor inside it,
-  whose files its loader would remove as unknown. Disk range files and index-file object
-  entries are named by the object's path only (a range file adds its offset and size), not
-  by bucket, key prefix or service; the other index-file entries, such as vector-index
-  models, are named by their own keys. The services sharing a directory address the same
-  objects, as the services of one cluster do. Main has the same limits.
-  - The index-file cache of a directory is one shared cache. Beyond its misses during a
-    delete, each service's own memory cache, disk cache, fills and read counts see only its
-    own deletes, as for "Deletes by another process are not seen". An `S3FS` delete of an
-    object makes every lookup of its entry miss, through any service and under any
-    spelling, until it completes, keeps the shared cache open meanwhile, and trips the
-    shared cache's fence of the entry, so another service's fill begun before the delete
-    publishes nothing into the shared cache; that service's reads that take its bytes,
-    including reads begun after the delete that join it, return the earlier bytes, and
-    that service's own caches keep them as the per-service limit above says; the fill
-    publishes no index-file entry. A whole fill of that service begun after the delete that
-    knows the object's size from before it and takes all its bytes from such a fill reads
-    nothing from storage and publishes the deleted object into the shared cache, where
-    every service reads it until it is evicted (decision, 2026-12-07): a deleted index
-    object is removed only by GC once nothing references it, so no read asks for it again,
-    and the entry holds the object's only bytes. A `LocalFS` delete does not touch the shared cache: `LocalFS` neither
-    writes nor reads object entries.
-  - An object entry of the index-file cache is a whole immutable object whose name is never
-    written again (decision, 2026-12-06): index objects are table objects, written once
-    under a new name and only deleted. A fill begun after a delete that joins a fill
-    of its own service begun before it therefore never mixes earlier and later bytes, and a
-    finding that needs an entry's object written again under its name is out of scope.
-  - The disk cache's directory is shared on disk only: each service has its own disk cache
-    over it, with its own index, capacity, eviction, publications and fences. While more
-    than one disk cache of the process uses a directory, none of them keeps cache files
-    open across reads, and a file opened across a change in that number is neither kept nor
-    noted missing, so a later read opens the file the path names now, as on main (a read
-    holding a file finishes from it); a disk cache
-    alone in its directory keeps up to `disk-open-files-max` open. A delete removes the
-    files its own disk cache indexes; a file only another service indexes stays, and that
-    service serves it, earlier bytes included after the path is written again, until it
-    evicts it or a service caches that name again, which replaces the file, as for "Deletes
-    by another process are not seen". A file another service evicted or deleted is a miss,
-    read and cached again. Each disk cache keeps the files it indexes within its capacity;
-    the directory holds about the sum of the capacities, and more while evictions, deletes
-    or writes are pending. A disk cache that starts removes the empty directories it walks,
-    so a cache file another service creates in one at that moment may fail to be written,
-    which logs a cache-write warning (rate-limited); its read is not affected.
-  - A cache closed with a canceled context leaves its directory work running after `Close`
-    returns. Until that work ends, a disk cache still using the directory may keep files
-    open as if alone while the work removes or replaces them, and an index-file cache the
-    process opens again on the directory may lose entries the work removes. Both count as
-    a restart: "Deletes are not tracked across a restart" applies.
-- **A whole-object fill is file-backed.** Memory buffers are for range fills; a whole
-  object splits into parts read at once into one file.
-- **The bucket validation runs before the server exists.** It is the one request made at
-  construction, on the file service's own pool; it and streams are the only requests
+- **No cache directory is shared (decision, 2026-12-07).** Testing and production are kept
+  the same: in production each service runs in its own container or pod with its own cache
+  directories, and the launch configurations under `etc/` give each service its own
+  `disk-path`. A configuration where services share a disk-cache or index-file directory is
+  not supported, and a finding that needs one is out of scope.
+- **An object entry of the index-file cache is a whole immutable object (decision,
+  2026-12-06).** Index objects are table objects, written once under a new name and only
+  deleted; a finding that needs one written again under its name is out of scope.
+- **A cache closed with a canceled context leaves its directory work running** after
+  `Close` returns. An index-file cache the process opens again on the directory meanwhile
+  may lose entries that work removes; this counts as a restart, and "Deletes are not
+  tracked across a restart" applies.
+- **A whole-object fill is file-backed.** Memory buffers are for range fills.
+- **The bucket validation runs before the server exists.** When enabled, it is the one
+  validation made at construction, on the file service's own pool; it and streams are the only requests
   outside the server.
 - **A streamed entry reads its own range.** A stream that misses the caches does not join
   a fill that covers it, so it may read bytes a fill is reading.
@@ -686,7 +649,7 @@ on its own streams: it has at most one.
   storage engine (merge, loaders) and ETL paths, which never mark index objects. A read
   with both bits is outside the contract.
 - **A closed server still aborts multipart uploads.** A write whose part fails after
-  close aborts its upload, so no upload is left open at the provider.
+  close makes the abort of its upload and returns the abort's error with its own.
 - **A storage error of a joined fill fails the reads that joined it.** A read that joined
   a fill that failed with an error from object storage returns that error; a read makes
   its own fill only for bytes a fill stopped without an error did not write.
@@ -695,13 +658,15 @@ on its own streams: it has at most one.
   disk cache is enabled or disabled. IVF-Flat entries objects are cached in it only while
   the disk cache is enabled; with it disabled they are read from the file service.
 - **A read that skips disk-cache writes and does not fit in memory makes no fill.** It
-  reads object storage itself; overlapping reads of that kind do not share a download.
-- **A read to the end of an object reads its own range.** An entry of size -1 does not
-  join a fill of part of its bytes, and a storage error of such a fill does not fail it.
-- **A partly cached range is read whole.** A read or prefetch of a range the cache holds
-  only part of fetches the whole range, as on main.
+  takes bytes a fill or cache already holds and reads the rest from object storage
+  itself.
+- **A read to the end of an object reads its own range.** An entry of size -1 takes no
+  bytes from a fill of part of the object, though it may wait for a queued one it
+  promotes, and a storage error of such a fill does not fail it.
+- **A partly cached range is prefetched whole.** A prefetch of a range the cache holds
+  only part of, and no fill holds, fetches the whole range, as on main.
 - **Caller code does not close its file service.** A callback of an operation (an index
-  file's `Open`, a decoder) that closes the file service waits for that operation.
+  file's `Open`) that closes the file service waits for that operation.
 - **A merge follower waits for its leader's caller code.** A read that joined a merged
   read before its leader started a decoder waits for that decoder, up to the merge wait,
   as on main.
