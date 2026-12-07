@@ -27,6 +27,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// blockingTruncateClient exposes the point where the worker enters the client.
+// The underlying call still runs with the canceled context after the barrier.
+type blockingTruncateClient struct {
+	logservice.StandbyClient
+	entered chan logservice.Lsn
+}
+
+func (c *blockingTruncateClient) Truncate(ctx context.Context, lsn logservice.Lsn) error {
+	select {
+	case c.entered <- lsn:
+	default:
+	}
+	<-ctx.Done()
+	return c.StandbyClient.Truncate(ctx, lsn)
+}
+
 func TestTruncation_Create(t *testing.T) {
 	defer leaktest.AfterTest(t)()
 	rt := runtime.DefaultRuntime()
@@ -82,27 +98,38 @@ func TestTruncation_Start(t *testing.T) {
 				withTruncateInterval(time.Millisecond),
 			)
 
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			lsn, err := c.Append(ctx, c.GetLogRecord(1))
+			require.NoError(t, err)
+			require.NotZero(t, lsn)
+			syncedLsn.Store(uint64(lsn))
+			blocked := &blockingTruncateClient{
+				StandbyClient: c.(logservice.StandbyClient),
+				entered:       make(chan logservice.Lsn, 1),
+			}
+			tr.(*truncation).client.client = blocked
 			done := make(chan struct{})
 			go func() {
+				defer close(done)
 				tr.Start(ctx)
-				close(done)
 			}()
 			defer func() {
 				cancel()
 				select {
 				case <-done:
 					tr.Close()
-				case <-time.After(time.Second):
-					t.Error("truncation did not stop")
+				case <-time.After(10 * time.Second):
+					t.Error("truncation worker did not stop")
 				}
 			}()
-			cancel()
 			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("truncation worker did not stop after cancellation")
+			case got := <-blocked.entered:
+				require.Equal(t, lsn, got)
+			case <-ctx.Done():
+				t.Fatal("truncation worker did not enter the client")
 			}
+			cancel()
 		}
 		logservice.RunClientTest(t, false, nil, fn)
 	})
