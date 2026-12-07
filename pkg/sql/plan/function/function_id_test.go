@@ -937,9 +937,10 @@ var predefinedFunids = map[int]int{
 	NOT_NULL_ASSERT:          651,
 	ENUM_GENERAL_CI_KEY:      653,
 	ENUM_GENERAL_CI_COMPARE:  654,
-	STATEMENT_DIGEST:         655,
-	STATEMENT_DIGEST_TEXT:    656,
-	FUNCTION_END_NUMBER:      657,
+	PREFIX_IN_ROW:            655,
+	STATEMENT_DIGEST:         656,
+	STATEMENT_DIGEST_TEXT:    657,
+	FUNCTION_END_NUMBER:      658,
 }
 
 func Test_funids(t *testing.T) {
