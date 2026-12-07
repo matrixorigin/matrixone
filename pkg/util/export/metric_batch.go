@@ -57,14 +57,13 @@ var (
 const metricFileHeaderSize = len(uuid.Nil) + 8
 
 const (
-	maxMetricUploadsInFlight     = 4
-	maxMetricNewUploads          = maxMetricUploadsInFlight - 1
-	maxMetricPendingFiles        = 16
-	maxMetricPendingBytes        = 4 << 20
-	metricUploadRetryInterval    = 250 * time.Millisecond
-	metricUploadRetryTimeout     = 10 * time.Second
-	metricDrainIdleTimeout       = 10 * time.Second
-	metricShutdownHandoffTimeout = 10 * time.Second
+	maxMetricUploadsInFlight  = 4
+	maxMetricNewUploads       = maxMetricUploadsInFlight - 1
+	maxMetricPendingFiles     = 16
+	maxMetricPendingBytes     = 4 << 20
+	metricUploadRetryInterval = 250 * time.Millisecond
+	metricUploadRetryTimeout  = 10 * time.Second
+	metricDrainIdleTimeout    = 10 * time.Second
 )
 
 type metricPublisher struct {
@@ -82,7 +81,8 @@ type metricPublisher struct {
 	pending           []metricPublication
 	pendingBytes      int
 	retryRunning      bool
-	lastDrainProgress time.Time // nonzero while the collector is draining
+	draining          bool
+	lastDrainProgress time.Time
 }
 
 func newMetricPublisher(enableSQL bool) *metricPublisher {
@@ -126,18 +126,7 @@ func (u *metricUpload) wait(ctx context.Context) error {
 }
 
 func (w *metricFileWriter) WriteString(payload string) (int, error) {
-	ctx, collectorCtx := w.ctx, w.collectorCtx
-	select {
-	case <-w.stopping:
-		// An in-flight SQL write can return after the drain has canceled the
-		// pipe. Give CSV a fresh deadline and wait for storage within it.
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), metricShutdownHandoffTimeout)
-		defer cancel()
-		collectorCtx = nil
-	default:
-	}
-	if err := w.upload(ctx, collectorCtx, payload, false); err != nil {
+	if err := w.upload(w.ctx, w.collectorCtx, payload, false); err != nil {
 		return 0, err
 	}
 	return len(payload), nil
@@ -163,25 +152,32 @@ func (w *metricFileWriter) upload(ctx, uploadCtx context.Context, payload string
 		}
 		if upload := p.inFlight[w.path]; upload != nil {
 			p.mu.Unlock()
+			if async {
+				return nil
+			}
 			return upload.wait(ctx)
 		}
 		w.ensureRetryLocked(uploadCtx)
 		index := p.pendingIndex(w.path)
-		if index >= 0 && p.retrySlotFree() {
-			upload := w.startUploadLocked(ctx, p.pending[index], true, metricUploadRetryTimeout)
-			p.mu.Unlock()
-			return upload.wait(ctx)
-		}
-		if index < 0 && p.newUploads < maxMetricNewUploads {
-			publication := metricPublication{path: w.path}
-			if !confirmation {
-				p.next++
-				publication.sequence = p.next
-				// Storage owns these bytes after admission, even when the
-				// collector or a canceled caller returns its CSV buffer.
-				publication.payload = strings.Clone(payload)
+		if index >= 0 {
+			if async {
+				p.mu.Unlock()
+				return nil
 			}
-			upload := w.startUploadLocked(uploadCtx, publication, false, 0)
+			if p.retrySlotFree() && !p.draining {
+				upload := w.startUploadLocked(ctx, p.pending[index], true, metricUploadRetryTimeout)
+				p.mu.Unlock()
+				return upload.wait(ctx)
+			}
+		} else if async && (p.draining || w.isStopping()) {
+			if p.canQueue(len(payload)) {
+				p.enqueue(w.newPublicationLocked(payload, false))
+				p.signalChange()
+				p.mu.Unlock()
+				return nil
+			}
+		} else if p.newUploads < maxMetricNewUploads && len(p.inFlight) < maxMetricUploadsInFlight {
+			upload := w.startUploadLocked(uploadCtx, w.newPublicationLocked(payload, confirmation), false, 0)
 			p.mu.Unlock()
 			if async {
 				return nil
@@ -196,6 +192,42 @@ func (w *metricFileWriter) upload(ctx, uploadCtx context.Context, payload string
 		case <-changed:
 		}
 	}
+}
+
+func (w *metricFileWriter) isStopping() bool {
+	select {
+	case <-w.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *metricFileWriter) newPublicationLocked(payload string, confirmation bool) metricPublication {
+	publication := metricPublication{path: w.path}
+	if !confirmation {
+		w.publisher.next++
+		publication.sequence = w.publisher.next
+		// Keep the payload after the collector releases its CSV buffer.
+		publication.payload = strings.Clone(payload)
+	}
+	return publication
+}
+
+func (p *metricPublisher) canQueue(size int) bool {
+	// An oversized batch can occupy an otherwise empty queue.
+	return len(p.pending) == 0 ||
+		(len(p.pending) < maxMetricPendingFiles && size <= maxMetricPendingBytes-p.pendingBytes)
+}
+
+func (p *metricPublisher) enqueue(publication metricPublication) {
+	p.pending = append(p.pending, publication)
+	p.pendingBytes += len(publication.payload)
+}
+
+func (p *metricPublisher) signalChange() {
+	close(p.changed)
+	p.changed = make(chan struct{})
 }
 
 func (p *metricPublisher) pendingIndex(path string) int {
@@ -223,9 +255,25 @@ func (w *metricFileWriter) startUploadLocked(
 	}
 	go func() {
 		if timeout > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeoutCause(ctx, timeout, causeMetricUploadRetry)
-			defer cancel()
+			if w.collectorCtx == nil {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeoutCause(ctx, timeout, causeMetricUploadRetry)
+				defer cancel()
+			} else {
+				// A retry already running when Stop starts keeps its slot and
+				// follows the drain's progress watchdog.
+				var cancel context.CancelCauseFunc
+				ctx, cancel = context.WithCancelCause(ctx)
+				defer cancel(nil)
+				timer := time.AfterFunc(timeout, func() {
+					p.mu.Lock()
+					defer p.mu.Unlock()
+					if !p.draining && !w.isStopping() {
+						cancel(causeMetricUploadRetry)
+					}
+				})
+				defer timer.Stop()
+			}
 		}
 		w.runUpload(ctx, publication, upload, pending)
 	}()
@@ -234,13 +282,19 @@ func (w *metricFileWriter) startUploadLocked(
 
 func (w *metricFileWriter) startPendingLocked(ctx context.Context, timeout time.Duration) {
 	p := w.publisher
-	if !p.retrySlotFree() {
+	if !p.draining && !p.retrySlotFree() {
 		return
 	}
 	now := time.Now()
 	for _, publication := range p.pending {
-		if !now.Before(publication.retryAfter) {
-			w.startUploadLocked(ctx, publication, true, timeout)
+		if len(p.inFlight) == maxMetricUploadsInFlight {
+			return
+		}
+		if p.inFlight[publication.path] != nil || now.Before(publication.retryAfter) {
+			continue
+		}
+		w.startUploadLocked(ctx, publication, true, timeout)
+		if !p.draining {
 			return
 		}
 	}
@@ -250,7 +304,7 @@ func (w *metricFileWriter) startPendingLocked(ctx context.Context, timeout time.
 // The collector's context stays live between batches and is canceled on stop.
 func (w *metricFileWriter) ensureRetryLocked(ctx context.Context) {
 	p := w.publisher
-	if len(p.pending) == 0 || p.retryRunning || !p.lastDrainProgress.IsZero() || ctx.Err() != nil {
+	if len(p.pending) == 0 || p.retryRunning || p.draining || w.isStopping() || ctx.Err() != nil {
 		return
 	}
 	p.retryRunning = true
@@ -261,7 +315,7 @@ func (w *metricFileWriter) retryPending(ctx context.Context) {
 	p := w.publisher
 	for {
 		p.mu.Lock()
-		if len(p.pending) == 0 || !p.lastDrainProgress.IsZero() || ctx.Err() != nil {
+		if len(p.pending) == 0 || p.draining || w.isStopping() || ctx.Err() != nil {
 			p.retryRunning = false
 			p.mu.Unlock()
 			return
@@ -308,12 +362,8 @@ func (w *metricFileWriter) runUpload(
 				p.pending = append(p.pending, publication)
 			}
 		case err != nil && publication.sequence != 0:
-			size := len(publication.payload)
-			// An oversized batch can occupy an otherwise empty queue.
-			if len(p.pending) == 0 ||
-				(len(p.pending) < maxMetricPendingFiles && size <= maxMetricPendingBytes-p.pendingBytes) {
-				p.pending = append(p.pending, publication)
-				p.pendingBytes += size
+			if p.canQueue(len(publication.payload)) {
+				p.enqueue(publication)
 				w.ensureRetryLocked(ctx)
 			} else if ctx.Err() == nil {
 				// Keep this key and sequence while waiting for storage. Other
@@ -329,13 +379,12 @@ func (w *metricFileWriter) runUpload(
 		if !pending {
 			p.newUploads--
 		}
-		if err == nil && !p.lastDrainProgress.IsZero() {
+		if err == nil && p.draining {
 			p.lastDrainProgress = time.Now()
 		}
 		upload.err = err
 		close(upload.done)
-		close(p.changed)
-		p.changed = make(chan struct{})
+		p.signalChange()
 		p.mu.Unlock()
 		if err != nil && !pending && publication.sequence != 0 && w.collectorCtx != nil {
 			logutil.Warn("metric CSV upload failed",
@@ -345,23 +394,17 @@ func (w *metricFileWriter) runUpload(
 	}
 }
 
-func (p *metricPublisher) recordHandoff() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.lastDrainProgress.IsZero() {
-		p.lastDrainProgress = time.Now()
-	}
-}
-
 func (w *metricFileWriter) drain(ctx context.Context, submitted <-chan struct{}) error {
 	p := w.publisher
 	collectorDrain := submitted != nil
 	if collectorDrain {
 		p.mu.Lock()
-		p.lastDrainProgress = time.Now()
+		p.draining = true
+		p.signalChange()
 		p.mu.Unlock()
 		defer func() {
 			p.mu.Lock()
+			p.draining = false
 			p.lastDrainProgress = time.Time{}
 			p.mu.Unlock()
 		}()
@@ -378,21 +421,29 @@ func (w *metricFileWriter) drain(ctx context.Context, submitted <-chan struct{})
 			p.mu.Unlock()
 			return err
 		}
-		if submitted == nil && len(p.pending) == 0 && len(p.inFlight) == 0 {
+		hasUploads := len(p.pending) != 0 || len(p.inFlight) != 0
+		if submitted == nil && !hasUploads {
 			p.mu.Unlock()
 			return nil
 		}
 		wait := metricUploadRetryInterval
 		if collectorDrain {
-			remaining := time.Until(p.lastDrainProgress.Add(metricDrainIdleTimeout))
-			if remaining <= 0 {
-				p.mu.Unlock()
-				return errMetricDrainStalled
+			switch {
+			case !hasUploads:
+				// SQL still in flight has its own transaction deadline.
+				p.lastDrainProgress = time.Time{}
+			case p.lastDrainProgress.IsZero():
+				p.lastDrainProgress = time.Now()
+			default:
+				remaining := time.Until(p.lastDrainProgress.Add(metricDrainIdleTimeout))
+				if remaining <= 0 {
+					p.mu.Unlock()
+					return errMetricDrainStalled
+				}
+				wait = min(wait, remaining)
 			}
-			wait = min(wait, remaining)
 		}
-		// During shutdown the drain controls the retry slot. Its context
-		// bounds the attempt, with no separate running-retry deadline.
+		// During shutdown the queue can use every free upload slot.
 		w.startPendingLocked(ctx, 0)
 		changed := p.changed
 		p.mu.Unlock()

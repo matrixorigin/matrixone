@@ -17,8 +17,8 @@ New files use `@<uuid>.csv`, with the full 16-byte UUID encoded as 22
 unpadded URL-safe Base64 characters. The 27-byte name avoids growing the
 object key and leaves room for the disk-cache suffix. Each new file starts
 with a 16-byte publisher UUID and an 8-byte big-endian sequence, followed
-by the original CSV. The producer assigns a positive sequence when it starts
-a file write, including in file-only mode. A publisher admits up to three
+by the original CSV. The publisher assigns a positive sequence when it
+takes ownership of the upload, including in file-only mode. It admits up to three
 first writes or confirmations and one retry per account and table.
 After the publisher admits a collector CSV, it owns a copy of the payload
 and the collector worker can take another batch. Other write callers and
@@ -28,12 +28,12 @@ capacity, and payload until it returns, even when the backend ignores
 cancellation. A retry reuses the original key, sequence, and bytes. An
 existing object at that key also acknowledges the upload.
 
-The retry queue holds up to 16 files and 4 MiB of payload per account and
-table, with an exception for one oversized batch. An in-flight retry
-continues to count toward this limit. The publisher schedules retries in
-its reserved slot while the collector is running, including when no new
-batches arrive. A running retry has a ten-second deadline. Retries started
-by the shutdown drain use its cancellation instead of a per-attempt deadline.
+The pending queue holds up to 16 files and 4 MiB of payload per account and
+table, with an exception for one oversized batch. A queued upload continues
+to count toward this limit while in flight. In normal operation the publisher
+schedules retries in its reserved slot, including when no new batches arrive.
+The ten-second retry deadline applies during normal operation. At shutdown,
+the drain watchdog takes over for queued and already-running collector uploads.
 If a new upload fails while the queue is full, it retains its
 key, sequence, and buffer while retrying or until cancellation. Other keys
 can use the remaining in-flight capacity.
@@ -45,12 +45,12 @@ A full family queue rejects new families for that table and counts the drops.
 The other table continues accepting families.
 
 On graceful shutdown, each table stops accepting metrics and hands the
-remaining batches to its publisher while the publisher finishes active
-uploads and retries queued keys. Each table has its own ten-second
-inactivity window. A successful upload or completed SQL writer handoff
-renews it, so slow storage can drain across multiple windows. Failed
-attempts do not renew it. If the window expires, the collector logs the
-stalled drain and cancels that table's workers and uploads. A storage call
+remaining batches to the pending queue, including fallbacks from in-flight
+SQL. The drain uses all free upload slots. Each table has a ten-second
+inactivity window while there are uploads to finish. A successful upload
+renews it, so slow storage can drain across multiple windows. If the window
+expires, the collector logs the stalled drain and cancels that table's
+workers and uploads. A storage call
 that ignores cancellation retains ownership until it returns.
 Each writer factory uses a separate publisher identity per account and
 table. A restart uses a new identity, and a missing upload can leave

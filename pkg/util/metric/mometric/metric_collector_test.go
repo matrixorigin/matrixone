@@ -15,6 +15,7 @@
 package mometric
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/csv"
@@ -22,6 +23,7 @@ import (
 	"fmt"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -809,6 +811,122 @@ func TestFSCollectorShutdownWithSQLWriter(t *testing.T) {
 	}
 }
 
+type saturatedMetricUploads struct {
+	fileservice.FileService
+	started atomic.Int32
+	written chan string
+}
+
+func (fs *saturatedMetricUploads) Write(ctx context.Context, vec fileservice.IOVector) error {
+	delay := 6 * time.Second
+	if fs.started.Add(1) <= 3 {
+		delay = 5 * time.Second
+	}
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	fs.written <- vec.FilePath
+	return nil
+}
+
+func TestFSCollectorShutdownWithSaturatedSQLFallbackUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dbholder.SetDBConn(nil)
+		dbholder.SetSQLWriterDBUser("metric-shutdown-test", "")
+		defer dbholder.SetSQLWriterDBAddressFunc(dbholder.GetSQLWriterDBAddressFunc())
+		var attempts atomic.Int32
+		releaseSQL := make(chan struct{})
+		release := sync.OnceFunc(func() { close(releaseSQL) })
+		defer release()
+		dbholder.SetSQLWriterDBAddressFunc(func(ctx context.Context, _ bool) (string, error) {
+			if attempts.Add(1) > 3 {
+				select {
+				case <-releaseSQL:
+				case <-ctx.Done():
+				}
+			}
+			return "", errors.New("SQL outcome unavailable")
+		})
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		const batches = 5
+		fs := &saturatedMetricUploads{FileService: base, written: make(chan string, batches)}
+		collector := newMetricFSCollector(export.GetWriterFactory(fs, "node", "CN", true),
+			WithSqlWorkerNum(2), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		ts := time.Now().UnixMicro()
+		wantCSV := make(map[string]string, batches)
+		for i := range batches {
+			name := fmt.Sprintf("shutdown_saturated_%d", i)
+			a, b := 2*i+1, 2*i+2
+			wantCSV[name] = fmt.Sprintf("%s,%s,%d,node,CN,sys,0,\n%s,%s,%d,node,CN,sys,0,\n",
+				name, localTimeStr(ts), a, name, localTimeStr(ts), b)
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+				Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+				Metric: []*pb.Metric{
+					{Counter: &pb.Counter{Value: float64(a)}, Collecttime: ts},
+					{Counter: &pb.Counter{Value: float64(b)}, Collecttime: ts},
+				},
+			}}))
+			synctest.Wait()
+		}
+		require.EqualValues(t, 4, attempts.Load(), "one SQL batch should still own the origin slot")
+		require.EqualValues(t, 3, fs.started.Load(), "all normal upload slots should be occupied")
+		start := time.Now()
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		release()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("collector did not finish draining its uploads")
+		}
+		synctest.Wait()
+		require.Len(t, fs.written, batches, "shutdown must persist every accepted SQL fallback")
+		require.Equal(t, 11*time.Second, time.Since(start), "the last upload starts at five seconds and writes for six")
+
+		type storedBatch struct {
+			path string
+			wire []byte
+			seq  uint64
+		}
+		stored := make([]storedBatch, 0, batches)
+		for range batches {
+			file := <-fs.written
+			vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+			require.NoError(t, base.Read(ctx, &vec))
+			wire := slices.Clone(vec.Entries[0].Data)
+			vec.Release()
+			require.Greater(t, len(wire), 24)
+			csv := string(wire[24:])
+			name, _, _ := strings.Cut(csv, ",")
+			require.Contains(t, wantCSV, name)
+			require.Equal(t, wantCSV[name], csv)
+			delete(wantCSV, name)
+			stored = append(stored, storedBatch{file, wire, binary.BigEndian.Uint64(wire[16:24])})
+		}
+		require.Empty(t, wantCSV)
+		slices.SortFunc(stored, func(a, b storedBatch) int { return cmp.Compare(a.seq, b.seq) })
+		for i, batch := range stored {
+			require.EqualValues(t, i+1, batch.seq)
+			// Keep only the selected file visible to the merger for each replay.
+			replayFS, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+			require.NoError(t, err)
+			require.NoError(t, replayFS.Write(ctx, fileservice.IOVector{
+				FilePath: batch.path, Entries: []fileservice.IOEntry{{Size: int64(len(batch.wire)), Data: batch.wire}},
+			}))
+			assertShutdownMetricReplay(t, ctx, replayFS, batch.path, batch.wire)
+		}
+	})
+}
+
 func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservice.FileService, file string, wire []byte) {
 	t.Helper()
 	db, mock, err := sqlmock.New()
@@ -822,7 +940,8 @@ func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservic
 	require.True(t, ok)
 	publisher, err := uuid.FromBytes(wire[:16])
 	require.NoError(t, err)
-	require.Equal(t, uint64(1), binary.BigEndian.Uint64(wire[16:24]))
+	seq := int(binary.BigEndian.Uint64(wire[16:24]))
+	require.Positive(t, seq)
 	merge, err := export.NewMerge(ctx, "", export.WithFileService(fs), export.WithTable(SingleMetricTable))
 	require.NoError(t, err)
 	defer merge.Stop()
@@ -835,8 +954,8 @@ func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservic
 		mock.ExpectExec("^START TRANSACTION$").WillReturnResult(sqlmock.NewResult(0, 0))
 		mock.ExpectExec("^insert into system_metrics.metric_file_progress").WithArgs(publisher.String(), 0).
 			WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectQuery("^select first_seq, last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), 1).
-			WillReturnRows(sqlmock.NewRows([]string{"first_seq", "last_seq"}).AddRow(0, attempt))
+		mock.ExpectQuery("^select first_seq, last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), seq).
+			WillReturnRows(sqlmock.NewRows([]string{"first_seq", "last_seq"}).AddRow(0, seq-1+attempt))
 		if attempt == 0 {
 			mock.ExpectExec("^insert into system_metrics.metric_batch_receipt").WithArgs(id.String(), id.String()).
 				WillReturnResult(sqlmock.NewResult(0, 1))
@@ -844,9 +963,9 @@ func assertShutdownMetricReplay(t *testing.T, ctx context.Context, fs fileservic
 				WillReturnRows(sqlmock.NewRows([]string{"limit", "mode"}).AddRow(1<<20, ""))
 			query := "LOAD DATA INLINE FORMAT='csv', DATA='" + string(wire[24:]) + "' INTO TABLE " + SingleMetricTable.GetIdentify() + " FIELDS TERMINATED BY ','"
 			mock.ExpectExec(regexp.QuoteMeta(query)).WillReturnResult(sqlmock.NewResult(0, 2))
-			mock.ExpectQuery("^select last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), 2).
+			mock.ExpectQuery("^select last_seq from system_metrics.metric_file_progress").WithArgs(publisher.String(), seq+1).
 				WillReturnRows(sqlmock.NewRows([]string{"last_seq"}))
-			mock.ExpectExec("^update system_metrics.metric_file_progress").WithArgs(1, publisher.String(), 0).
+			mock.ExpectExec("^update system_metrics.metric_file_progress").WithArgs(seq, publisher.String(), 0).
 				WillReturnResult(sqlmock.NewResult(0, 1))
 		}
 		mock.ExpectExec("^COMMIT$").WillReturnResult(sqlmock.NewResult(0, 0))

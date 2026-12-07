@@ -135,9 +135,6 @@ func (f *metricWriterFactory) GetMetricCollectorRowWriter(ctx, collectorCtx cont
 	if !tbl.UsesMetricBatchReceipt() {
 		return f.GetRowWriter(ctx, account, tbl, ts)
 	}
-	if !f.enableSQL {
-		stopping = nil
-	}
 	return f.metricRowWriter(ctx, collectorCtx, stopping, account, tbl, ts)
 }
 
@@ -163,13 +160,7 @@ func (f *metricWriterFactory) metricRowWriter(ctx, collectorCtx context.Context,
 	if !f.enableSQL {
 		return newWriter(ctx, cw)
 	}
-	writer := newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation, stopping))
-	if collectorCtx != nil {
-		// A successful SQL write can advance the collector without uploading
-		// anything. The hook also observes successful fallback handoffs.
-		writer.AddAfter(func(context.Context) { publisher.recordHandoff() })
-	}
-	return writer
+	return newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation, stopping))
 }
 
 func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, enableSqlWriter bool) table.WriterFactory {
