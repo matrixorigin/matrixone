@@ -525,6 +525,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		return interpreter.interpretStatements(st.Stmts)
 	case *tree.RepeatStmt:
 		for {
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
+			}
 			result, err := interpreter.interpretStatements(st.Body)
 			if err != nil {
 				return result, err
@@ -550,6 +553,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		}
 	case *tree.WhileStmt:
 		for {
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
+			}
 			condStr := interpreter.GetExprString(st.Cond)
 			condVal, err := interpreter.EvalCond(condStr)
 			if err != nil {
@@ -573,6 +579,9 @@ func (interpreter *Interpreter) interpret(stmt tree.Statement) (spResult, error)
 		}
 	case *tree.LoopStmt:
 		for {
+			if err := interpreter.ctx.Err(); err != nil {
+				return spResult{}, err
+			}
 			result, err := interpreter.interpretStatements(st.Body)
 			if err != nil {
 				return result, err

@@ -349,6 +349,45 @@ func TestBackgroundPreparedStatementUsesClientRegistry(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestExecuteSpRollsBackCanceledRepeatIteration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	stmt, err := parsers.ParseOne(ctx, dialect.MYSQL,
+		"begin r: repeat if 1 then iterate r; end if; leave r; until 1 end repeat r; end", 1)
+	require.NoError(t, err)
+	defer stmt.Free()
+
+	back := &backgroundExecTest{}
+	back.init()
+	conditionEvaluated := false
+	back.beforeExec = func(sql string) {
+		if sql != "select 1" {
+			return
+		}
+		// Cancel during the first iteration, then allow the procedure to
+		// finish on the second iteration if the cancellation check is missing.
+		if conditionEvaluated {
+			back.resultSets = []interface{}{&evalCondResult{value: 0}}
+			return
+		}
+		conditionEvaluated = true
+		back.resultSets = []interface{}{&evalCondResult{value: 1}}
+		cancel()
+	}
+
+	ses := newTestSession(t, gomock.NewController(t))
+	defer ses.Close()
+	interpreter := &Interpreter{
+		ctx:    ctx,
+		ses:    ses,
+		bh:     back,
+		fmtctx: tree.NewFmtCtx(dialect.MYSQL),
+	}
+	require.ErrorIs(t, interpreter.ExecuteSp(stmt, "test_db", false), context.Canceled)
+	require.Equal(t, []string{"use test_db", "begin;", "select 1", "rollback;"}, back.executedSQLs)
+}
+
 // From issue #33194: a simple CASE whose WHEN condition fails to evaluate must
 // stop the enclosing procedure with the original error instead of falling
 // through to the next statement.
