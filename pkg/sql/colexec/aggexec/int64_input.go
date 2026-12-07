@@ -47,6 +47,7 @@ var (
 	_ RowCountFiller = (*sumDecimal64FastExec)(nil)
 	_ RowCountFiller = (*sumAvgDecExec[types.Decimal64, types.Decimal128])(nil)
 	_ RowCountFiller = (*countStarExec)(nil)
+	_ RowCountFiller = (*countColumnExec)(nil)
 )
 
 func int64AsDecimal64(vals []int64) []types.Decimal64 {

@@ -1519,7 +1519,7 @@ func TestBindUpdateParentForeignKeySafetyGates(t *testing.T) {
 				builder.qry, foreignKeyAmbiguousMappingAssert))
 			windowCount := 0
 			for _, node := range builder.qry.Nodes {
-				if node.NodeType == planpb.Node_WINDOW {
+				if node.NodeType == planpb.Node_WINDOW && len(node.WinSpecList[0].GetW().PartitionBy) > 0 {
 					windowCount++
 				}
 			}
@@ -2298,7 +2298,12 @@ func countUpdateFkAsserts(query *planpb.Query) int {
 	count := 0
 	for _, node := range query.Nodes {
 		for _, filter := range node.FilterList {
-			if filter.GetF() != nil && filter.GetF().Func.ObjName == "assert" {
+			fn := filter.GetF()
+			if fn == nil || fn.Func.ObjName != "assert" || len(fn.Args) != 3 {
+				continue
+			}
+			switch fn.Args[2].GetLit().GetSval() {
+			case foreignKeyNoReferencedRowAssert, foreignKeyRowIsReferencedAssert, foreignKeyAmbiguousMappingAssert:
 				count++
 			}
 		}

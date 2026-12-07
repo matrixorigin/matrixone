@@ -60,7 +60,9 @@ type IndexBlockInputRequest struct {
 	BoundType       types.Type
 	ComparisonScale int32
 	Op              types.ComparisonOp
-	Zone            *time.Location
+	// PrefixMatch observes a serialized key prefix instead of a scalar value.
+	PrefixMatch bool
+	Zone        *time.Location
 }
 
 type IndexBlockInput struct {

@@ -327,8 +327,11 @@ type container struct {
 	groupConcatSourceRowsUntrusted bool
 
 	// aggs, which holds the intermediate state of agg functions.
-	aggList               []aggexec.GroupAggFuncExec
+	aggList []aggexec.GroupAggFuncExec
+	// aggExprs is the aggregates the operator runs, aggPlan.Run: the query's
+	// aggregates, or what they are computed from (aggexec.GroupAggregates).
 	aggExprs              []aggexec.AggFuncExecExpression
+	aggPlan               aggexec.GroupAggregates
 	warningRetentionLimit int
 	warningRetentionSet   bool
 	groupConcatWarnings   aggexec.GroupConcatWarningAccumulator
@@ -884,6 +887,7 @@ func (ctr *container) free(expressionMP *mpool.MPool) {
 	ctr.freeAggList()
 	ctr.groupConcatWarnings.Reset()
 	ctr.aggExprs = nil
+	ctr.aggPlan = aggexec.GroupAggregates{}
 	ctr.freeSpillReloadStaging()
 	ctr.freeSpillBkts()
 	if ctr.distinctSpill != nil {
@@ -1030,6 +1034,10 @@ func (group *Group) evaluateGroupByAndAggArgs(proc *process.Process, bat *batch.
 	}
 	for i := range group.ctr.aggArgEvaluate {
 		group.ctr.aggArgInt64[i] = nil
+		if source := group.ctr.aggPlan.ArgumentSource(i); source != i {
+			copy(group.ctr.aggArgEvaluate[i].Vec, group.ctr.aggArgEvaluate[source].Vec)
+			continue
+		}
 		if int64Args {
 			var taken bool
 			if taken, err = group.evaluateAggArgInt64(proc, input, i); err != nil {
@@ -1076,6 +1084,13 @@ func (group *Group) evaluateAggArgInt64(proc *process.Process, input []*batch.Ba
 	filler, ok := group.ctr.aggList[i].(aggexec.Int64DecimalFiller)
 	if !ok || !filler.PrefersInt64Input() {
 		return false, nil
+	}
+	// An aggregate that uses this one's evaluation of the arguments reads
+	// its vectors, which an int64 argument leaves nil.
+	for j := i + 1; j < len(group.ctr.aggArgEvaluate); j++ {
+		if group.ctr.aggPlan.ArgumentSource(j) == i {
+			return false, nil
+		}
 	}
 	source, ok := arg.Executor[0].(colexec.NarrowDecimalEvaluator)
 	if !ok {

@@ -24,7 +24,7 @@ data-dir = "mo-data/shared"
 [fileservice.cache]
 memory-capacity = "128MB"
 disk-capacity = "128MB"
-disk-path = "mo-data/file-service-cache"
+disk-path = "mo-data/file-service-cache-cn%[3]d"
 
 [[fileservice]]
 name = "ETL"

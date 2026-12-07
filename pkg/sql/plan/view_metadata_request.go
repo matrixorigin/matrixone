@@ -121,7 +121,8 @@ func IsInvalidViewDefinitionError(err error) bool {
 		moerr.IsMoErrCode(err, moerr.ErrNoDB) ||
 		moerr.IsMoErrCode(err, moerr.ErrBadDB) ||
 		moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
-		moerr.IsMoErrCode(err, moerr.ErrBadFieldError)
+		moerr.IsMoErrCode(err, moerr.ErrBadFieldError) ||
+		moerr.IsMoErrCode(err, moerr.ErrFtMatchingKeyNotFound)
 }
 
 func viewMetadataDependencyRefs(dependencies []ViewDependency, accountID uint32) []*ObjectRef {
