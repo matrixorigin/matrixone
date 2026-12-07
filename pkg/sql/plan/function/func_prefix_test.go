@@ -115,7 +115,7 @@ func TestPrefixIn(t *testing.T) {
 				[]bool{true, false, true}, []bool{false, false, false}),
 		},
 		{
-			info: "& test prefix_in with null",
+			info: "& test prefix_in propagates null when no non-null candidate matches",
 			inputs: []FunctionTestInput{
 				NewFunctionTestInput(types.T_varchar.ToType(),
 					[]string{"aa12", "ab23", "bb34"}, []bool{false, false, true}),
@@ -123,7 +123,7 @@ func TestPrefixIn(t *testing.T) {
 					[]string{"aa", "bb", "ss"}, []bool{false, false, true}),
 			},
 			expect: NewFunctionTestResult(types.T_bool.ToType(), false,
-				[]bool{true, false, false}, []bool{false, false, true}),
+				[]bool{true, false, false}, []bool{false, true, true}),
 		},
 		{
 			info: "& test prefix_in with multiple prefixes match",

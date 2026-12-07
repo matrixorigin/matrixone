@@ -3779,8 +3779,95 @@ func bindMixedInListComparison(ctx context.Context, operator string, left, right
 	return BindFuncExprImplByPlanExpr(ctx, operator, []*Expr{left, right})
 }
 
+func bindPrefixInRowList(ctx context.Context, args []*Expr) (*plan.Expr, bool, error) {
+	if len(args) != 2 {
+		return nil, false, nil
+	}
+	list := args[1].GetList()
+	if list == nil {
+		return nil, false, nil
+	}
+	rowDependent := false
+	for _, item := range list.List {
+		if !rule.IsConstant(item, true) {
+			rowDependent = true
+			break
+		}
+	}
+	if !rowDependent {
+		return nil, false, nil
+	}
+
+	// ListExpressionExecutor materializes only the first row of each element.
+	// Expand row-dependent lists into a variadic row function so every row uses
+	// its own candidates without duplicating the LHS expression. Fixed lists
+	// stay on the shared-set path.
+	if err := normalizePrefixInCandidateTypes(ctx, args); err != nil {
+		return nil, true, err
+	}
+	callArgs := make([]*Expr, 0, len(list.List)+1)
+	callArgs = append(callArgs, args[0])
+	callArgs = append(callArgs, list.List...)
+	expr, err := BindFuncExprImplByPlanExpr(ctx, "prefix_in_row", callArgs)
+	return expr, true, err
+}
+
+func normalizePrefixInCandidateTypes(ctx context.Context, args []*Expr) error {
+	if len(args) != 2 {
+		return nil
+	}
+	if args[1].GetVec() != nil {
+		// Serialized vectors are materialized candidate sets, not row-dependent
+		// scalar expressions. Select the tuple overload without mutating the
+		// expression shared with the original plan.
+		copied := *args[1]
+		copied.Typ = Type{Id: int32(types.T_tuple)}
+		args[1] = &copied
+		return nil
+	}
+	list := args[1].GetList()
+	if list == nil {
+		return nil
+	}
+	targetType := Type{Id: int32(types.T_varchar)}
+	for i, item := range list.List {
+		lit := item.GetLit()
+		if lit == nil {
+			continue
+		}
+		if lit.GetIsnull() {
+			if item.Typ.Id != int32(types.T_varchar) {
+				copied := *item
+				copied.Typ = targetType
+				list.List[i] = &copied
+			}
+			continue
+		}
+		if item.Typ.Id == int32(types.T_varchar) {
+			continue
+		}
+		casted, err := appendCastBeforeExpr(ctx, item, targetType)
+		if err != nil {
+			return err
+		}
+		list.List[i] = casted
+	}
+	return nil
+}
+
 func BindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr) (*plan.Expr, error) {
 	var err error
+	if name == "prefix_in" {
+		if expr, ok, err := bindPrefixInRowList(ctx, args); ok || err != nil {
+			return expr, err
+		}
+		if len(args) == 2 && args[1].GetList() == nil && args[1].GetVec() == nil && !rule.IsConstant(args[1], true) {
+			return BindFuncExprImplByPlanExpr(ctx, "prefix_in_row", args)
+		}
+		if err = normalizePrefixInCandidateTypes(ctx, args); err != nil {
+			return nil, err
+		}
+	}
 	if name == NameApproxPercentile {
 		if err = validateApproxPercentileArgs(ctx, args); err != nil {
 			return nil, err
