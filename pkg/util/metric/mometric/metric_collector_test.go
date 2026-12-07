@@ -16,13 +16,17 @@ package mometric
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
+	"fmt"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/fileservice"
@@ -585,4 +589,138 @@ func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
 	}
 	checkFile(first, "blocked_one")
 	checkFile(second, "blocked_two")
+}
+
+type metricCollectorSlowWrites struct {
+	fileservice.FileService
+	started chan string
+	written chan string
+	stalled bool
+}
+
+func (fs *metricCollectorSlowWrites) Write(ctx context.Context, vec fileservice.IOVector) error {
+	fs.started <- vec.FilePath
+	if fs.stalled {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	timer := time.NewTimer(4 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	fs.written <- vec.FilePath
+	return nil
+}
+
+func TestFSCollectorGracefullyDrainsSlowUploads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const batches = 12
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		fs := &metricCollectorSlowWrites{
+			FileService: base,
+			started:     make(chan string, batches),
+			written:     make(chan string, batches),
+		}
+		factory := export.GetWriterFactory(fs, "node", "CN", false)
+		collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		want := make(map[string][]float64, batches)
+		ts := time.Now().UnixMicro()
+		for i := range batches {
+			name := fmt.Sprintf("slow_metric_%02d", i)
+			want[name] = []float64{float64(2*i + 1), float64(2*i + 2)}
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+				Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+				Metric: []*pb.Metric{
+					{Counter: &pb.Counter{Value: float64(2*i + 1)}, Collecttime: ts},
+					{Counter: &pb.Counter{Value: float64(2*i + 2)}, Collecttime: ts},
+				},
+			}}))
+		}
+		synctest.Wait()
+		require.Len(t, fs.started, 3, "all first-upload slots should be active at shutdown")
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(25 * time.Second):
+			t.Fatal("collector did not stop after the slow writes")
+		}
+		require.Len(t, fs.written, batches)
+		synctest.Wait()
+		for range batches {
+			vec := fileservice.IOVector{FilePath: <-fs.written, Entries: []fileservice.IOEntry{{Size: -1}}}
+			require.NoError(t, base.Read(ctx, &vec))
+			wire := string(vec.Entries[0].Data)
+			vec.Release()
+			const headerSize = 16 + 8 // publisher UUID and sequence
+			require.Greater(t, len(wire), headerSize)
+			rows, err := csv.NewReader(strings.NewReader(wire[headerSize:])).ReadAll()
+			require.NoError(t, err)
+			require.Len(t, rows, 2)
+			name := rows[0][0]
+			values, ok := want[name]
+			require.True(t, ok, "unexpected or duplicated batch: %s", name)
+			for i, row := range rows {
+				require.Len(t, row, 8)
+				require.Equal(t, name, row[0])
+				require.Equal(t, localTimeStr(ts), row[1])
+				value, err := strconv.ParseFloat(row[2], 64)
+				require.NoError(t, err)
+				require.Equal(t, values[i], value, "sample value in batch %s", name)
+				require.Equal(t, []string{"node", "CN"}, row[3:5])
+			}
+			delete(want, name)
+		}
+		require.Empty(t, want)
+	})
+}
+
+func TestFSCollectorStopsWhenUploadsMakeNoProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+		require.NoError(t, err)
+		const batches = 12
+		fs := &metricCollectorSlowWrites{
+			FileService: base,
+			started:     make(chan string, batches),
+			written:     make(chan string, batches),
+			stalled:     true,
+		}
+		factory := export.GetWriterFactory(fs, "node", "CN", false)
+		collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+		require.True(t, collector.Start(ctx))
+		mf := &pb.MetricFamily{
+			Name: "stalled_metric", Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+			Metric: []*pb.Metric{
+				{Counter: &pb.Counter{Value: 21}, Collecttime: time.Now().UnixMicro()},
+				{Counter: &pb.Counter{Value: 22}, Collecttime: time.Now().UnixMicro()},
+			},
+		}
+		for range batches {
+			require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{mf}))
+		}
+		synctest.Wait()
+		require.Len(t, fs.started, 3)
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatal("stalled uploads kept the collector from stopping")
+		}
+		synctest.Wait()
+		require.Empty(t, fs.written)
+	})
 }

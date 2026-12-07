@@ -32,8 +32,9 @@ The retry queue holds up to 16 files and 4 MiB of payload per account and
 table, with an exception for one oversized batch. An in-flight retry
 continues to count toward this limit. The publisher schedules retries in
 its reserved slot while the collector is running, including when no new
-batches arrive. Each retry has a one-second deadline. If a new upload
-fails while the queue is full, it retains its
+batches arrive. A running retry has a ten-second deadline. Retries started
+by the shutdown drain use its cancellation instead of a per-attempt deadline.
+If a new upload fails while the queue is full, it retains its
 key, sequence, and buffer while retrying or until cancellation. Other keys
 can use the remaining in-flight capacity.
 
@@ -43,11 +44,14 @@ up to 64 families, with the existing row-based flush thresholds still applied.
 A full family queue rejects new families for that table and counts the drops.
 The other table continues accepting families.
 
-On graceful shutdown, each table has ten seconds to drain collector work
-before the pipe cancels its workers. The collector then gives its publisher
-up to ten seconds to finish active uploads and retry queued keys using the
-available capacity. It logs a drain timeout if any uploads remain. A call
-that outlives the drain deadline retains ownership until storage returns.
+On graceful shutdown, each table stops accepting metrics and hands the
+remaining batches to its publisher while the publisher finishes active
+uploads and retries queued keys. Each table has its own ten-second
+inactivity window. A successful upload or completed SQL writer handoff
+renews it, so slow storage can drain across multiple windows. Failed
+attempts do not renew it. If the window expires, the collector logs the
+stalled drain and cancels that table's workers and uploads. A storage call
+that ignores cancellation retains ownership until it returns.
 Each writer factory uses a separate publisher identity per account and
 table. A restart uses a new identity, and a missing upload can leave
 a gap in the retired publisher's delivered ranges.

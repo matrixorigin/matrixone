@@ -799,6 +799,78 @@ func TestMetricPublicationRetryPreservesSequence(t *testing.T) {
 	}
 }
 
+type slowMetricRetryFS struct {
+	fileservice.FileService
+	attempts atomic.Int32
+	written  chan string
+}
+
+func (fs *slowMetricRetryFS) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if fs.attempts.Add(1) == 1 {
+		return errMetricTestWrite
+	}
+	timer := time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := fs.FileService.Write(ctx, vec); err != nil {
+		return err
+	}
+	fs.written <- vec.FilePath
+	return nil
+}
+
+func TestMetricPublicationRetriesSlowWrite(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shutdown=%t", shutdown), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				base, err := fileservice.NewMemoryFS("etl", fileservice.DisabledCacheConfig, nil)
+				require.NoError(t, err)
+				fs := &slowMetricRetryFS{FileService: base, written: make(chan string, 1)}
+				publisher := newMetricPublisher(false)
+				first := &metricFileWriter{ctx: ctx, fs: fs, path: "slow.csv", publisher: publisher}
+				if !shutdown {
+					first.collectorCtx = ctx
+				}
+				const payload = "original metric sample\n"
+				_, err = first.WriteString(payload)
+				if shutdown {
+					require.ErrorIs(t, err, errMetricTestWrite)
+					drainCtx, cancelDrain := context.WithTimeout(ctx, 5*time.Second)
+					defer cancelDrain()
+					factory := &metricWriterFactory{fs: fs}
+					factory.publishers.Store([2]string{"sys", "metric"}, publisher)
+					submitted := make(chan struct{})
+					close(submitted)
+					require.NoError(t, factory.DrainMetricCollector(drainCtx, "sys", "metric", submitted))
+				} else {
+					require.NoError(t, err)
+				}
+				select {
+				case path := <-fs.written:
+					require.Equal(t, first.path, path)
+				case <-time.After(5 * time.Second):
+					t.Fatal("the recovered storage never completed a retry")
+				}
+				vec := fileservice.IOVector{FilePath: first.path, Entries: []fileservice.IOEntry{{Size: -1}}}
+				require.NoError(t, base.Read(ctx, &vec))
+				defer vec.Release()
+				wire := vec.Entries[0].Data
+				require.Len(t, wire, metricFileHeaderSize+len(payload))
+				require.Equal(t, publisher.id[:], wire[:16])
+				require.EqualValues(t, 1, binary.BigEndian.Uint64(wire[16:metricFileHeaderSize]))
+				require.Equal(t, payload, string(wire[metricFileHeaderSize:]))
+				require.EqualValues(t, 2, fs.attempts.Load())
+			})
+		})
+	}
+}
+
 type stalledMetricFileService struct {
 	fileservice.FileService
 	started  chan struct{}

@@ -343,9 +343,11 @@ func TestBaseCollectorStopsWithFullBatchQueue(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				impl := &blockedBatchCollector{started: make(chan struct{})}
 				pipe := NewBaseBatchPipe[*TestItem, string](impl,
-					PipeWithBatchWorkerNum(1), PipeWithGracefulStopTimeout(time.Second))
+					PipeWithBatchWorkerNum(1))
 				pipe.batchCh = make(chan string, 1)
-				require.True(t, pipe.Start(t.Context()))
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				require.True(t, pipe.Start(ctx))
 				for range 3 {
 					require.NoError(t, pipe.SendItem(t.Context(), &TestItem{name: T_INT, intval: 101}))
 				}
@@ -355,6 +357,15 @@ func TestBaseCollectorStopsWithFullBatchQueue(t *testing.T) {
 
 				handle, stopped := pipe.Stop(graceful)
 				require.True(t, stopped)
+				if graceful {
+					synctest.Wait()
+					select {
+					case <-handle:
+						t.Fatal("graceful stop exited before the blocked handler was released")
+					default:
+					}
+					cancel()
+				}
 				select {
 				case <-handle:
 				case <-time.After(2 * time.Second):

@@ -149,10 +149,9 @@ type baseBatchPipeOpts struct {
 	// the number of goroutines to merge items into a buffer, default is 1
 	BufferWorkerNum int
 	// ItemNameFormatter
-	ItemNameFormatter   func(HasName) string
-	GracefulStopTimeout time.Duration
-	ItemQueueCapacity   int
-	BatchQueueCapacity  int
+	ItemNameFormatter  func(HasName) string
+	ItemQueueCapacity  int
+	BatchQueueCapacity int
 }
 
 type BaseBatchPipeOpt interface {
@@ -175,14 +174,6 @@ type PipeWithItemNameFormatter func(HasName) string
 
 func (x PipeWithItemNameFormatter) ApplyTo(o *baseBatchPipeOpts) {
 	o.ItemNameFormatter = x
-}
-
-// PipeWithGracefulStopTimeout limits graceful draining for handlers that can
-// wait for an external dependency. The worker contexts are canceled on expiry.
-type PipeWithGracefulStopTimeout time.Duration
-
-func (x PipeWithGracefulStopTimeout) ApplyTo(o *baseBatchPipeOpts) {
-	o.GracefulStopTimeout = time.Duration(x)
 }
 
 // PipeWithBoundedQueues caps both stages and reports rejected items to the sender.
@@ -266,7 +257,8 @@ func (bc *BaseBatchPipe[T, B]) Start(ctx context.Context) bool {
 }
 
 // Stop terminates all workers. If graceful asked, wait until all items are processed,
-// otherwise, quit immediately. Caller can use the returned channel to wait Stop finish
+// unless the context passed to Start is canceled. A non-graceful stop cancels
+// workers immediately. The returned channel closes after the workers exit.
 func (bc *BaseBatchPipe[T, B]) Stop(graceful bool) (<-chan struct{}, bool) {
 	if atomic.SwapInt32(&bc.isRunning, 0) == 0 {
 		return nil, false
@@ -275,16 +267,7 @@ func (bc *BaseBatchPipe[T, B]) Stop(graceful bool) (<-chan struct{}, bool) {
 	logutil.Debugf("BaseBatchPipe accept graceful(%v) Stop", graceful)
 	stopCh := make(chan struct{})
 	if graceful {
-		cancelMerge, cancelBatch := bc.mergeWorkerCancel, bc.batchWorkerCancel
 		go func() {
-			if timeout := bc.opts.GracefulStopTimeout; timeout > 0 {
-				timer := time.AfterFunc(timeout, func() {
-					logutil.Warn("Batch pipe graceful drain timed out")
-					cancelMerge()
-					cancelBatch()
-				})
-				defer timer.Stop()
-			}
 			bc.sendingLock.Lock()
 			close(bc.itemCh)
 			bc.sendingLock.Unlock()

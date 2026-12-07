@@ -241,12 +241,26 @@ func (s *mfset) GetBatch(ctx context.Context, buf *bytes.Buffer) string {
 
 var _ MetricCollector = (*metricFSCollector)(nil)
 
+type metricCollectorPipe struct {
+	*bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (p *metricCollectorPipe) start(parent context.Context) bool {
+	ctx, cancel := context.WithCancel(parent)
+	if !p.Start(ctx) {
+		cancel()
+		return false
+	}
+	p.ctx, p.cancel = ctx, cancel
+	return true
+}
+
 type metricFSCollector struct {
 	lifecycleMu   sync.Mutex
-	uploadCtx     context.Context
-	cancelUploads context.CancelFunc
-	metricPipe    *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
-	cuPipe        *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
+	metricPipe    metricCollectorPipe
+	cuPipe        metricCollectorPipe
 	writerFactory table.WriterFactory
 	opts          collectorOpts
 }
@@ -254,19 +268,12 @@ type metricFSCollector struct {
 func (c *metricFSCollector) Start(ctx context.Context) bool {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
-	if !c.metricPipe.Start(ctx) {
-		cancel()
+	if !c.metricPipe.start(ctx) {
 		return false
 	}
-	c.uploadCtx, c.cancelUploads = ctx, cancel
-	c.cuPipe.Start(ctx)
+	c.cuPipe.start(ctx)
 	return true
 }
-
-const metricDrainTimeout = 10 * time.Second
-
-var causeMetricDrain = moerr.NewInternalErrorNoCtx("metric upload drain timed out")
 
 func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	c.lifecycleMu.Lock()
@@ -276,31 +283,32 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 		return nil, false
 	}
 	cuDone, _ := c.cuPipe.Stop(graceful)
-	cancelUploads := c.cancelUploads
+	metricPipe, cuPipe := c.metricPipe, c.cuPipe
 	if !graceful {
-		cancelUploads()
+		metricPipe.cancel()
+		cuPipe.cancel()
+	}
+	drainer, _ := c.writerFactory.(interface {
+		DrainMetricCollector(context.Context, string, string, <-chan struct{}) error
+	})
+	waitAndDrain := func(tbl *table.Table, pipe metricCollectorPipe, pipeDone <-chan struct{}) {
+		if graceful && drainer != nil {
+			// Watch persistence while batches are still being handed off.
+			// Cancel this table's workers if storage has stopped making progress.
+			if err := drainer.DrainMetricCollector(pipe.ctx, tbl.Account, tbl.Table, pipeDone); err != nil {
+				pipe.cancel()
+				logutil.Errorf("[Metric] could not drain %s collector and uploads: %v", tbl.Table, err)
+			}
+		}
+		<-pipeDone
+		pipe.cancel()
 	}
 	done := make(chan struct{})
-	drainer, _ := c.writerFactory.(interface {
-		DrainMetricUploads(context.Context, string, string) error
-	})
-	waitAndDrain := func(tbl *table.Table, pipeDone <-chan struct{}) {
-		<-pipeDone
-		if !graceful || drainer == nil {
-			return
-		}
-		ctx, cancel := context.WithTimeoutCause(context.Background(), metricDrainTimeout, causeMetricDrain)
-		defer cancel()
-		if err := drainer.DrainMetricUploads(ctx, tbl.Account, tbl.Table); err != nil {
-			logutil.Errorf("[Metric] pending %s uploads were not drained: %v", tbl.Table, err)
-		}
-	}
 	var drains sync.WaitGroup
-	drains.Go(func() { waitAndDrain(SingleMetricTable, metricDone) })
-	drains.Go(func() { waitAndDrain(SqlStatementCUTable, cuDone) })
+	drains.Go(func() { waitAndDrain(SingleMetricTable, metricPipe, metricDone) })
+	drains.Go(func() { waitAndDrain(SqlStatementCUTable, cuPipe, cuDone) })
 	go func() {
 		drains.Wait()
-		cancelUploads()
 		close(done)
 	}()
 	return done, true
@@ -309,9 +317,9 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 func (c *metricFSCollector) SendMetrics(ctx context.Context, mfs []*pb.MetricFamily) error {
 	var sendErr error
 	for _, mf := range mfs {
-		pipe, destination := c.metricPipe, SingleMetricTable.GetName()
+		pipe, destination := c.metricPipe.BaseBatchPipe, SingleMetricTable.GetName()
 		if mf.GetName() == SqlStatementCUTable.GetName() {
-			pipe, destination = c.cuPipe, SqlStatementCUTable.GetName()
+			pipe, destination = c.cuPipe.BaseBatchPipe, SqlStatementCUTable.GetName()
 		}
 		if err := pipe.SendItem(ctx, mf); err != nil {
 			if err == bp.ErrItemQueueFull {
@@ -344,16 +352,14 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 		return bp.NewBaseBatchPipe[*pb.MetricFamily, *table.RowRequest](c,
 			// A concurrent batch can take the fallback path while SQL is busy.
 			bp.PipeWithBatchWorkerNum(max(2, c.opts.sqlWorkerNum)),
-			// A full upload retry queue can block until storage recovers.
-			bp.PipeWithGracefulStopTimeout(metricDrainTimeout),
 			bp.PipeWithBoundedQueues{Items: metricItemQueueCapacity, Batches: metricBatchQueueCapacity},
 			bp.PipeWithItemNameFormatter(func(bp.HasName) string { return tbl.GetName() }),
 		)
 	}
 	// Each table has its own publisher. Give it independent queues and
 	// workers so a saturated publisher cannot stall the other table.
-	c.metricPipe = newPipe(SingleMetricTable)
-	c.cuPipe = newPipe(SqlStatementCUTable)
+	c.metricPipe.BaseBatchPipe = newPipe(SingleMetricTable)
+	c.cuPipe.BaseBatchPipe = newPipe(SqlStatementCUTable)
 	return c
 }
 
@@ -423,7 +429,10 @@ func (s *mfsetETL) GetBatch(ctx context.Context, _ *bytes.Buffer) *table.RowRequ
 				GetMetricCollectorRowWriter(context.Context, context.Context, string, *table.Table, time.Time) table.RowWriter
 			}); ok {
 				s.collector.lifecycleMu.Lock()
-				uploadCtx := s.collector.uploadCtx
+				uploadCtx := s.collector.metricPipe.ctx
+				if s.table == SqlStatementCUTable {
+					uploadCtx = s.collector.cuPipe.ctx
+				}
 				s.collector.lifecycleMu.Unlock()
 				writer = submitter.GetMetricCollectorRowWriter(ctx, uploadCtx, row.GetAccount(), s.table, ts)
 			} else {
