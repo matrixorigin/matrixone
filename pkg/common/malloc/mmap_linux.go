@@ -20,6 +20,45 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// rawAnonMmap invokes SYS_MMAP directly on Linux so anonymous allocations do not
+// serialize behind golang.org/x/sys/unix's process-global mmapper.Mutex.
+func rawAnonMmap(size int) ([]byte, error) {
+	if size <= 0 {
+		return nil, unix.EINVAL
+	}
+	addr, _, errno := unix.Syscall6(
+		unix.SYS_MMAP,
+		0,
+		uintptr(size),
+		unix.PROT_READ|unix.PROT_WRITE,
+		unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
+		^uintptr(0),
+		0,
+	)
+	if errno != 0 {
+		return nil, errno
+	}
+	return unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&addr))), size), nil
+}
+
+// rawMunmap invokes SYS_MUNMAP directly on Linux, matching rawAnonMmap and
+// avoiding unix.Munmap's global mmapper lock held across the kernel syscall.
+func rawMunmap(data []byte) error {
+	if len(data) == 0 || len(data) != cap(data) {
+		return unix.EINVAL
+	}
+	_, _, errno := unix.Syscall(
+		unix.SYS_MUNMAP,
+		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
+		uintptr(len(data)),
+		0,
+	)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 func adviseLargeMpoolMapping(data []byte) {
 	if len(data) >= 2<<20 {
 		// Under defer+madvise, this lets large MPool buffers obtain huge pages
