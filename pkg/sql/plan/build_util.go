@@ -506,8 +506,21 @@ func buildDefaultExprForColumn(col *tree.ColumnTableDef, typ plan.Type, proc *pr
 		return nil, mapDDLAssignmentCastError(proc.Ctx, typ, colNameOrigin, err)
 	}
 
+	originForStorage := originExpr
+	if call, ok := semanticExpr.(*tree.FuncExpr); ok {
+		source := planExpr.GetF()
+		if source != nil && source == defaultExpr.GetF() && source.Func != nil &&
+			(len(source.Args) == 2 || len(source.Args) == 3) && len(call.Exprs) == len(source.Args) {
+			id, _ := function.DecodeOverloadID(source.Func.Obj)
+			if id == function.CAST_VALUE_TO_INDEX {
+				// The stored expression already owns this conversion. Keep its
+				// value expression as the origin so DDL rendering adds it once.
+				originForStorage = call.Exprs[1]
+			}
+		}
+	}
 	fmtCtx := tree.NewFmtCtx(dialect.MYSQL, tree.WithSingleQuoteString())
-	fmtCtx.PrintExpr(originExpr, originExpr, false)
+	fmtCtx.PrintExpr(originForStorage, originForStorage, false)
 	originSQL := fmtCtx.String()
 	if normalizedEnumDefault != "" {
 		originSQL = normalizedEnumDefault

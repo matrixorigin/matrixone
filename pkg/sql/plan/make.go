@@ -780,6 +780,13 @@ func funcCastForEnumType(ctx context.Context, expr *Expr, targetType Type) (*Exp
 	if raw, ok := storedMySQLSpecialTypeExpr(expr); ok && isEnumPlanType(&raw.Typ) {
 		expr = raw
 	}
+	if sourceType, ok := enumConversionResultType(expr); ok {
+		// Restore the conversion's domain only for assignment; other uses of
+		// the physical ENUM result keep their existing representation.
+		source := *expr
+		source.Typ = sourceType
+		expr = &source
+	}
 	funcName := moEnumCastValueToIndexFun
 	var args []*Expr
 	switch {

@@ -1695,6 +1695,50 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
 	})
+	t.Run("conversion result retains its assignment domain", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, domain, expr, label string
+			ordinal                   int
+		}{
+			{"same", "enum('3','a','b')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 3},
+			{"reordered", "enum('b','a','3')", "cast_value_to_index('3,a,b',concat('b',''))", "b", 1},
+			{"framed", "enum('2','a,b')", "cast_value_to_index('2#1:23:a,b',concat('a,','b'),1)", "a,b", 2},
+			{"binary", "enum('a','A') collate utf8mb4_bin", "cast_value_to_index('A,a','a',0,2)", "a", 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				exec(t, "create table converted_"+tc.name+"(id int primary key,e "+tc.domain+" default ("+tc.expr+"))")
+				exec(t, "insert into converted_"+tc.name+"(id) values(1)")
+				var label string
+				var ordinal int
+				require.NoError(t, conn.QueryRowContext(ctx, "select cast(e as char),e+0 from converted_"+tc.name).Scan(&label, &ordinal))
+				require.Equal(t, tc.label, label)
+				require.Equal(t, tc.ordinal, ordinal)
+			})
+		}
+		for _, tc := range []struct {
+			name  string
+			value witness
+		}{
+			{"same", witness{1, "b", "62", 3}},
+			{"reordered", witness{1, "b", "62", 1}},
+			{"framed", witness{1, "a,b", "612C62", 2}},
+			{"binary", witness{1, "a", "61", 1}},
+		} {
+			copy := "converted_" + tc.name + "_copy"
+			exec(t, "create table "+copy+" like converted_"+tc.name)
+			exec(t, "alter table "+copy+" algorithm=copy, add column extra int")
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, []witness{tc.value}, read(t, copy))
+			exec(t, "truncate table "+copy)
+			exec(t, "insert into "+copy+"(id) values(1)")
+			require.Equal(t, []witness{tc.value}, read(t, copy))
+		}
+
+		exec(t, "create table converted_invalid(id int primary key,e enum('b','a','3') default (cast_value_to_index('3,a,b',concat('invalid',''))))")
+		exec(t, "insert ignore into converted_invalid(id) values(1)")
+		require.Len(t, warnings(t), 1, "one evaluated invalid conversion produces one warning")
+		require.Equal(t, []witness{{1, "", "", 0}}, read(t, "converted_invalid"))
+	})
 	t.Run("case insensitive lookup unchanged", func(t *testing.T) {
 		mk(t, "ci_dst", "enum('a','Other') character set utf8mb4 collate utf8mb4_general_ci")
 		exec(t, "insert into ci_dst values(1,'A'),(2,'oThEr')")

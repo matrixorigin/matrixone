@@ -172,6 +172,72 @@ func sameTypeMemberDomain(left, right *plan.Type) bool {
 	return left.Enumvalues == right.Enumvalues && left.EnumEncoding == right.EnumEncoding
 }
 
+// enumConversionResultType recovers the domain carried by a conversion's
+// constant arguments. Its physical ENUM return type otherwise loses the domain
+// before a subsequent assignment can distinguish an ordinal from a label.
+func enumConversionResultType(expr *plan.Expr) (plan.Type, bool) {
+	if expr == nil || expr.Typ.Id != int32(types.T_enum) || isEnumPlanType(&expr.Typ) {
+		return plan.Type{}, false
+	}
+	f := expr.GetF()
+	if f == nil || f.Func == nil {
+		return plan.Type{}, false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	valueConversion := id == function.CAST_VALUE_TO_INDEX
+	if valueConversion {
+		if len(f.Args) != 2 && len(f.Args) != 3 && len(f.Args) != 4 && len(f.Args) != 6 {
+			return plan.Type{}, false
+		}
+	} else if id != function.CAST_INDEX_VALUE_TO_INDEX || (len(f.Args) != 2 && len(f.Args) != 3) {
+		return plan.Type{}, false
+	}
+	domain := f.Args[0].GetLit()
+	if domain == nil || domain.Isnull || domain.Src != nil {
+		return plan.Type{}, false
+	}
+	payload, ok := domain.Value.(*plan.Literal_Sval)
+	if !ok {
+		return plan.Type{}, false
+	}
+	var encoding, collation int64
+	if len(f.Args) >= 3 {
+		tag := f.Args[2].GetLit()
+		if tag == nil || tag.Isnull || tag.Src != nil {
+			return plan.Type{}, false
+		}
+		value, ok := tag.Value.(*plan.Literal_I64Val)
+		if !ok {
+			return plan.Type{}, false
+		}
+		encoding = value.I64Val
+	}
+	if valueConversion && len(f.Args) >= 4 {
+		identity := f.Args[3].GetLit()
+		if identity == nil || identity.Isnull || identity.Src != nil {
+			return plan.Type{}, false
+		}
+		value, ok := identity.Value.(*plan.Literal_I64Val)
+		if !ok {
+			return plan.Type{}, false
+		}
+		collation = value.I64Val
+	}
+	if encoding < 0 || encoding > int64(types.EnumEncodingFramed) || collation < 0 || collation > int64(^uint32(0)) ||
+		(payload.Sval == "" && encoding == int64(types.EnumEncodingLegacy)) {
+		return plan.Type{}, false
+	}
+	if _, err := types.DecodeEnumMembers(payload.Sval, uint32(encoding)); err != nil {
+		return plan.Type{}, false
+	}
+	if err := types.ValidateEnumCollation(uint32(collation)); err != nil {
+		return plan.Type{}, false
+	}
+	typ := expr.Typ
+	typ.Enumvalues, typ.EnumEncoding, typ.EnumCollation = payload.Sval, uint32(encoding), uint32(collation)
+	return typ, true
+}
+
 // Slot 1 remains the value for both persisted overload shapes.
 func mysqlSpecialTypeArgs(typ *plan.Type, value *plan.Expr) []*plan.Expr {
 	args := []*plan.Expr{makePlan2StringConstExprWithType(typ.Enumvalues), value}
