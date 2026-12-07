@@ -15,6 +15,7 @@
 package fileservice
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fileservice/s3fifo"
 	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/util/toml"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1774,4 +1776,35 @@ func TestMemoryCachePressureAdmissionExpires(t *testing.T) {
 	assert.NoError(t, cache.Update(ctx, vec, false))
 	vec.Release()
 	assert.Equal(t, unit, cache.cache.Used())
+}
+
+// A stream entry of a range the memory cache holds still gets its stream.
+func TestMemCacheHitGivesStreamEntriesTheirStream(t *testing.T) {
+	ctx := context.Background()
+	mem := toml.ByteSize(64 << 20)
+	fs, err := NewS3FS(ctx, ObjectStorageArguments{Name: "s3", Endpoint: "disk", Bucket: t.TempDir()},
+		CacheConfig{MemoryCapacity: &mem}, nil, false, false)
+	require.NoError(t, err)
+	defer fs.Close(ctx)
+	require.NoError(t, fs.Write(ctx, IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 8, Data: []byte("ABCDEFGH")}}}))
+	warm := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 4, ToCacheData: CacheOriginalData}}}
+	require.NoError(t, fs.Read(ctx, warm))
+	warm.Release()
+	require.Eventually(t, func() bool {
+		cached := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 4}}}
+		defer cached.Release()
+		return fs.memCache.Read(ctx, cached) == nil && cached.Entries[0].done
+	}, 5*time.Second, 10*time.Millisecond, "the range is in the memory cache")
+
+	var r io.ReadCloser
+	var w bytes.Buffer
+	v := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 4, ReadCloserForRead: &r}, {Size: 4, WriterForRead: &w}}}
+	require.NoError(t, fs.Read(ctx, v))
+	require.NotNil(t, r)
+	got, err := io.ReadAll(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+	require.Equal(t, "ABCD", string(got))
+	require.Equal(t, "ABCD", w.String())
+	v.Release()
 }
