@@ -130,6 +130,15 @@ func TestPendingExclusiveAcrossManagers(t *testing.T) {
 	go func() { lease, err := writer.acquireRunnerExclusive(ctx); done <- result{lease, err} }()
 	later := newManagerWithSlots(path, time.Millisecond, 2)
 	waitForPendingExclusive(t, later)
+
+	// A second waiter must be cancellable without releasing the first
+	// waiter's process-wide intent.
+	second := newManagerWithSlots(path, time.Millisecond, 2)
+	secondCtx, cancelSecond := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	secondLease, err := second.acquireRunnerExclusive(secondCtx)
+	cancelSecond()
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, secondLease)
 	runAdmissionHelperWithSlots(t, path, "blocked", 2)
 	require.NoError(t, first.Release())
 	result1 := <-done
