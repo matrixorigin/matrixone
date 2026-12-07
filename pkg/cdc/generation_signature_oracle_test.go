@@ -564,6 +564,8 @@ func TestRevalidateCDCTargetGenerationRoutes(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}).
 			AddRow(int64(0), "id", string(CDCColumnOrdinary), int64(1), int64(42)).
 			AddRow(int64(1), "v", string(CDCColumnOrdinary), int64(1), int64(43)))
+	mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").
+		WithArgs("dst", "t").WillReturnRows(sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}).AddRow("PRIMARY", 0, 1, "id", nil))
 	require.NoError(t, revalidateCDCTargetGeneration(ctx, begin(t, db), info))
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.NoError(t, db.Close())

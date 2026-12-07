@@ -185,6 +185,8 @@ func (c signatureGuardConn) QueryContext(_ context.Context, query string, _ []dr
 		c.state.sawIdentity = true
 		c.state.mu.Unlock()
 		return &guardResultRows{cols: []string{"id"}, rows: [][]driver.Value{{c.state.identity}}}, nil
+	case strings.Contains(query, "information_schema.statistics"):
+		return &guardResultRows{cols: []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}, rows: [][]driver.Value{{"PRIMARY", int64(0), int64(1), "id", nil}}}, nil
 	case strings.Contains(query, "mo_cdc_target_generation_signature"):
 		c.state.mu.Lock()
 		c.state.sawSignature = true
@@ -275,6 +277,7 @@ func TestSinkerGenerationFenceRejectedRangeIsNeverAckd(t *testing.T) {
 				TargetNames:         []string{"id", "v"},
 				TargetDigest:        []uint64{7, 8},
 				ProjectionSensitive: true,
+				targetKeys:          &cdcTargetKeys{primary: []string{"id"}},
 			},
 		}
 		sinker := NewMysqlSinker2(executor, 1, "task", dbTbl, nil, builder, ar)

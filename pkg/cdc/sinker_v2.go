@@ -880,18 +880,7 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 					info.SinkDbName, info.SinkTblName, columns, width)
 			}
 		}
-		expected := info.GenerationContract.targetKeys
-		if expected == nil || len(expected.primary) == 0 {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has no admitted key definition", info.SinkDbName, info.SinkTblName)
-		}
-		actual, err := readCDCTargetKeys(ctx, tx, info, classifyCDCTargetSQLError)
-		if err != nil {
-			return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s key definition revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
-		}
-		if !slices.Equal(expected.primary, actual.primary) || !maps.Equal(expected.unique, actual.unique) {
-			return moerr.NewInternalErrorf(ctx, "CDC target %s.%s changed key definition; explicit recovery is required before any further DML", info.SinkDbName, info.SinkTblName)
-		}
-		return nil
+		return revalidateCDCTargetKeys(ctx, tx, info)
 	}
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(
 		"CALL mo_cdc_target_generation_signature('%s', '%s')",
@@ -948,6 +937,27 @@ func revalidateCDCTargetGeneration(ctx context.Context, tx *sql.Tx, info *DbTabl
 		return moerr.NewInternalErrorf(ctx,
 			"CDC target %s.%s changed schema without being replaced; explicit recovery is required before any further DML",
 			info.SinkDbName, info.SinkTblName)
+	}
+	// MatrixOne holds the DDL catalog name locks through this same
+	// transaction (the guarded signature also refreshes its snapshot).
+	// Reuse the admission key reader under that fence, just as for MySQL.
+	return revalidateCDCTargetKeys(ctx, tx, info)
+}
+
+// revalidateCDCTargetKeys compares the admission-verified key contract on the
+// locked DML transaction. A key-only DDL change need not alter table identity
+// or the generation signature, but it can change replay conflict semantics.
+func revalidateCDCTargetKeys(ctx context.Context, tx *sql.Tx, info *DbTableInfo) error {
+	expected := info.GenerationContract.targetKeys
+	if expected == nil || len(expected.primary) == 0 {
+		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has no admitted key definition", info.SinkDbName, info.SinkTblName)
+	}
+	actual, err := readCDCTargetKeys(ctx, tx, info, classifyCDCTargetSQLError)
+	if err != nil {
+		return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s key definition revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
+	}
+	if !slices.Equal(expected.primary, actual.primary) || !maps.Equal(expected.unique, actual.unique) {
+		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s changed key definition; explicit recovery is required before any further DML", info.SinkDbName, info.SinkTblName)
 	}
 	return nil
 }
@@ -1094,7 +1104,7 @@ func verifyCDCTargetTableWithQuery(
 		}
 	}
 	// Publish only a fully verified contract. The same key representation
-	// is read again under the DML transaction's MySQL metadata lock.
+	// is read again under the DML transaction's target metadata lock.
 	contract.targetKeys = actual
 	info.GenerationContract = contract
 	return nil

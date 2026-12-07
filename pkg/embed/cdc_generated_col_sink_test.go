@@ -1535,6 +1535,47 @@ func TestCDCGeneratedCopyRepairWitnesses(t *testing.T) {
 		require.False(t, dstHex2.Valid, "the NULL payload must replicate as NULL")
 		t.Logf("varbinary witness: hex=%q null=nil", dstHex.String)
 		checkpointAtLeast("cdc_rp_task_vb", "vb-copy", vbCommit)
+
+		// The materialized generated value is writable and the source
+		// UNIQUE(ip) chooses REPLACE. A target-only key change must
+		// invalidate the admitted contract even if its table ID and every
+		// column signature remain unchanged. Use a distinct source value:
+		// rejection must happen before any row DML, not depend on a
+		// duplicate-key error from an attempted statement.
+		targetID := func() uint64 {
+			t.Helper()
+			tx, err := db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+			defer func() { _ = tx.Rollback() }()
+			var id uint64
+			require.NoError(t, tx.QueryRowContext(ctx, "CALL mo_cdc_target_identity('cdc_rp_sink', 'vb')").Scan(&id))
+			require.NotZero(t, id)
+			require.NoError(t, tx.Rollback())
+			return id
+		}
+		admittedID := targetID()
+		require.NoError(t, execSQL(ctx, db, "CREATE UNIQUE INDEX uk_g ON cdc_rp_sink.vb(g)"))
+		require.Equal(t, admittedID, targetID(), "key DDL must preserve target identity")
+		driftCommit := boundWrite("cdc_rp_src", "INSERT INTO cdc_rp_src.vb (id, ip) VALUES (3, '5.6.7.8')")
+		var driftWM, driftReason string
+		require.Eventually(t, func() bool {
+			err := db.QueryRowContext(ctx,
+				"SELECT IFNULL(w.watermark,''), IFNULL(w.err_msg,'') FROM mo_catalog.mo_cdc_watermark w JOIN mo_catalog.mo_cdc_task t ON t.account_id=w.account_id AND t.task_id=w.task_id WHERE t.task_name=?", "cdc_rp_task_vb").Scan(&driftWM, &driftReason)
+			return err == nil && strings.Contains(driftReason, "changed key definition")
+		}, 60*time.Second, 300*time.Millisecond, "the already-admitted mapping must reject same-ID target key drift before DML")
+		checkpoint, parsed := parseFenceTS(driftWM)
+		require.True(t, parsed)
+		require.False(t, checkpoint.LT(&vbCommit), "the previous positive interval was acknowledged")
+		require.True(t, checkpoint.LT(&driftCommit), "the incompatible interval must not be acknowledged")
+		var vbRows int
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM cdc_rp_sink.vb").Scan(&vbRows))
+		require.Equal(t, 2, vbRows, "the rejected interval must not write any row")
+		var preservedHex, preservedNull sql.NullString
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_sink.vb WHERE id=1").Scan(&preservedHex))
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT HEX(g) FROM cdc_rp_sink.vb WHERE id=2").Scan(&preservedNull))
+		require.Equal(t, dstHex, preservedHex)
+		require.Equal(t, dstHex2, preservedNull)
+		t.Logf("same-ID key drift fenced: target=%d previous_commit=%s rejected_commit=%s watermark=%s error=%q", admittedID, vbCommit.ToString(), driftCommit.ToString(), driftWM, driftReason)
 		cleanupExec("drop vb cdc task", "DROP CDC TASK cdc_rp_task_vb")()
 		awaitTaskGone("cdc_rp_task_vb", vbTaskID)
 

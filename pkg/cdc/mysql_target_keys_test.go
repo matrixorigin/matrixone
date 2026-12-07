@@ -32,7 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestCDCMySQLTargetKeyRevalidation(t *testing.T) {
+func TestCDCTargetKeyRevalidation(t *testing.T) {
 	pk := func(column string, seq int64) []driver.Value {
 		return []driver.Value{"PRIMARY", int64(0), seq, column, nil}
 	}
@@ -63,48 +63,58 @@ func TestCDCMySQLTargetKeyRevalidation(t *testing.T) {
 		{name: "query transient", queryErr: &gomysql.MySQLError{Number: 1213}, wantErr: "key definition revalidation failed", retry: true},
 		{name: "row transient", keys: original, rowErr: &gomysql.MySQLError{Number: 1213}, wantErr: "key definition revalidation failed", retry: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			db, mock, err := sqlmock.New()
-			require.NoError(t, err)
-			defer db.Close()
-			info := &DbTableInfo{SinkDbName: "dst", SinkTblName: "t", TargetSinkType: CDCSinkType_MySQL,
-				GenerationContract: &CDCTargetGenerationContract{
-					Copy: []bool{true, true, true}, TargetNames: []string{"id", "part", "g"},
-					TargetClass:         []byte{CDCColumnOrdinary, CDCColumnOrdinary, CDCColumnOrdinary},
-					ProjectionSensitive: true,
-					targetKeys:          &cdcTargetKeys{primary: []string{"id", "part"}, unique: map[string]int{"g\x00part": 1}},
-				}}
-			mock.ExpectBegin()
-			tx, err := db.BeginTx(ctx, nil)
-			require.NoError(t, err)
-			mock.ExpectQuery("SELECT column_name, extra FROM information_schema.columns").WithArgs("dst", "t").
-				WillReturnRows(sqlmock.NewRows([]string{"column_name", "extra"}).AddRow("id", "").AddRow("part", "").AddRow("g", ""))
-			q := mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WithArgs("dst", "t")
-			if tc.queryErr != nil {
-				q.WillReturnError(tc.queryErr)
-			} else {
-				rows := sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"})
-				for _, key := range tc.keys {
-					rows.AddRow(key...)
-				}
-				if tc.rowErr != nil {
-					rows.RowError(0, tc.rowErr)
-				}
-				q.WillReturnRows(rows)
-			}
-			err = revalidateCDCTargetGeneration(ctx, tx, info)
-			if tc.wantErr == "" {
+		for _, sinkType := range []string{CDCSinkType_MO, CDCSinkType_MySQL} {
+			t.Run(sinkType+"/"+tc.name, func(t *testing.T) {
+				ctx := t.Context()
+				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
-			} else {
-				require.ErrorContains(t, err, tc.wantErr)
-				retry, _ := ClassifyRetryableError(err)
-				require.Equal(t, tc.retry, retry)
-			}
-			mock.ExpectRollback()
-			require.NoError(t, tx.Rollback())
-			require.NoError(t, mock.ExpectationsWereMet())
-		})
+				defer db.Close()
+				info := &DbTableInfo{SinkDbName: "dst", SinkTblName: "t", TargetSinkType: sinkType,
+					GenerationContract: &CDCTargetGenerationContract{
+						Copy: []bool{true, true, true}, TargetNames: []string{"id", "part", "g"},
+						TargetClass:         []byte{CDCColumnOrdinary, CDCColumnOrdinary, CDCColumnOrdinary},
+						TargetDigest:        []uint64{7, 8, 9},
+						ProjectionSensitive: true,
+						targetKeys:          &cdcTargetKeys{primary: []string{"id", "part"}, unique: map[string]int{"g\x00part": 1}},
+					}}
+				mock.ExpectBegin()
+				tx, err := db.BeginTx(ctx, nil)
+				require.NoError(t, err)
+				if sinkType == CDCSinkType_MO {
+					mock.ExpectQuery("CALL mo_cdc_target_generation_signature").WillReturnRows(
+						sqlmock.NewRows([]string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}).
+							AddRow(0, "id", "O", 1, 7).AddRow(1, "part", "O", 1, 8).AddRow(2, "g", "O", 0, 9))
+				} else {
+					mock.ExpectQuery("SELECT column_name, extra FROM information_schema.columns").WithArgs("dst", "t").
+						WillReturnRows(sqlmock.NewRows([]string{"column_name", "extra"}).AddRow("id", "").AddRow("part", "").AddRow("g", ""))
+				}
+
+				q := mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WithArgs("dst", "t")
+				if tc.queryErr != nil {
+					q.WillReturnError(tc.queryErr)
+				} else {
+					rows := sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"})
+					for _, key := range tc.keys {
+						rows.AddRow(key...)
+					}
+					if tc.rowErr != nil {
+						rows.RowError(0, tc.rowErr)
+					}
+					q.WillReturnRows(rows)
+				}
+				err = revalidateCDCTargetGeneration(ctx, tx, info)
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantErr)
+					retry, _ := ClassifyRetryableError(err)
+					require.Equal(t, tc.retry, retry)
+				}
+				mock.ExpectRollback()
+				require.NoError(t, tx.Rollback())
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+		}
 	}
 }
 
