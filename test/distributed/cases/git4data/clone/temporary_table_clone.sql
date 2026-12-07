@@ -55,7 +55,7 @@ drop temporary table temp_dst;
 -- In an explicit transaction, COMMIT keeps the clone and ROLLBACK removes the
 -- new table and restores the previous alias mapping.
 -- A failed clone creation leaves no new table or alias behind.
--- IF NOT EXISTS preserves an existing alias across COMMIT and ROLLBACK.
+-- An IF NOT EXISTS no-op leaves the alias mapping and rollback state unchanged.
 -- A top-level DROP of a previously created clone stays effective after ROLLBACK.
 begin;
 create temporary table temp_txn_commit clone src;
