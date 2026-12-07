@@ -55,7 +55,7 @@ type prefixPhraseCase struct {
 
 func prefixPhraseCases(t testing.TB) []prefixPhraseCase {
 	t.Helper()
-	cases := []prefixPhraseCase{
+	defaultCases := [...]prefixPhraseCase{
 		{"bar*", []phraseSlot{{term: "bar", star: true}}, true},
 		{"foo bar*", []phraseSlot{{term: "foo"}, {term: "bar", star: true, off: 4}}, false},
 		{"bar* foo", []phraseSlot{{term: "bar", star: true}, {term: "foo", off: 5}}, false},
@@ -64,7 +64,10 @@ func prefixPhraseCases(t testing.TB) []prefixPhraseCase {
 		{"foo bar* bar*", []phraseSlot{{term: "foo"}, {term: "bar", star: true, off: 4}, {term: "bar", star: true, off: 9}}, false},
 		{"foo foo", []phraseSlot{{term: "foo"}, {term: "foo", off: 4}}, false},
 	}
-	for _, query := range []string{"中", "中国", "foo 中 bar"} {
+	ngramQueries := [...]string{"中", "中国", "foo 中 bar"}
+	cases := make([]prefixPhraseCase, 0, len(defaultCases)+len(ngramQueries))
+	cases = append(cases, defaultCases[:]...)
+	for _, query := range ngramQueries {
 		slots, err := phraseSlots(query, ParserNgram)
 		require.NoError(t, err)
 		require.False(t, exactPhraseSlots(slots))
@@ -80,11 +83,12 @@ func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 	// Term order puts bard's later byte position before bark's earlier ones.
 	rich := append(tokenize("foo bark barge bark foo foo bard bazooka"),
 		WordPos{Word: "foo", Pos: 100}, WordPos{Word: "中国人", Pos: 104}, WordPos{Word: "bar", Pos: 108})
-	var segments []*Segment
-	for si := range 8 {
+	const segmentCount = 8
+	segments := make([]*Segment, 0, segmentCount)
+	for si := range segmentCount {
 		b := NewBuilder("prefix-parity", int32(types.T_int64), WithIncludeTypes(incTypesTest))
 		add := func(pk int64, repeats int, status string) {
-			var words []WordPos
+			words := make([]WordPos, 0, len(rich)*repeats)
 			for i := range repeats {
 				for _, w := range rich {
 					w.Pos += int32(128 * i)
@@ -105,7 +109,7 @@ func prefixPhraseParityIndex(t *testing.T, loaded bool) (*Index, *prefilter) {
 			for pk := int64(1); pk <= 4; pk++ {
 				add(pk, 5, "skip")
 			}
-		case 7:
+		case segmentCount - 1:
 			add(1, 1, "keep") // updated
 			add(3, 2, "keep") // deleted and reused
 			add(4, 0, "keep") // update shadows an old match
