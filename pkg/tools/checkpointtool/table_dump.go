@@ -615,10 +615,24 @@ func renderColumnSQLType(col TableColumn) string {
 	upperType := strings.ToUpper(sqlType)
 	if col.EnumEncoding != 0 || col.EnumCollation != types.EnumCollationLegacy {
 		collation := types.EnumCollationName(col.EnumCollation)
-		if upperType != "ENUM" || (col.EnumCollation != types.EnumCollationLegacy && collation == "") {
+		if col.EnumCollation != types.EnumCollationLegacy && collation == "" {
 			return ""
 		}
-		members, err := types.DecodeEnumMembers(col.EnumValues, col.EnumEncoding)
+		var members []string
+		var err error
+		kind := "ENUM"
+		switch upperType {
+		case "ENUM":
+			members, err = types.DecodeEnumMembers(col.EnumValues, col.EnumEncoding)
+		case "SET", "BIGINT UNSIGNED":
+			if col.EnumEncoding != 0 {
+				return ""
+			}
+			kind = "SET"
+			members, err = types.NormalizeSetValues(strings.Split(col.EnumValues, ","), col.EnumCollation)
+		default:
+			return ""
+		}
 		if err != nil {
 			return ""
 		}
@@ -626,7 +640,7 @@ func renderColumnSQLType(col TableColumn) string {
 		for i, member := range members {
 			quoted[i] = sqlquote.String(member)
 		}
-		sqlType = "ENUM(" + strings.Join(quoted, ",") + ")"
+		sqlType = kind + "(" + strings.Join(quoted, ",") + ")"
 		if collation != "" {
 			sqlType += " CHARACTER SET utf8mb4 COLLATE " + collation
 		}
@@ -3997,9 +4011,13 @@ func buildColumnsFromMoColumnsRowsAt(
 			if sqlType, ok := decodeMoColumnSQLType(row[typCol]); ok {
 				col.SQLType = sqlType
 				var nativeType types.Type
-				if err := types.Decode([]byte(row[typCol]), &nativeType); err == nil && nativeType.Oid == types.T_enum {
-					col.EnumEncoding = nativeType.GetEnumEncoding()
-					col.EnumCollation = nativeType.GetEnumCollation()
+				if err := types.Decode([]byte(row[typCol]), &nativeType); err == nil {
+					if nativeType.Oid == types.T_enum {
+						col.EnumEncoding = nativeType.GetEnumEncoding()
+					}
+					if nativeType.Oid == types.T_enum || nativeType.Oid == types.T_uint64 {
+						col.EnumCollation = nativeType.GetEnumCollation()
+					}
 				}
 			} else {
 				typeDecodeFailures++

@@ -310,12 +310,7 @@ func getTypeFromAst(ctx context.Context, typ tree.ResolvableTypeReference) (plan
 		case defines.MYSQL_TYPE_ENUM:
 			return makeEnumType(ctx, n.InternalType.EnumValues, types.EnumCollationLegacy)
 		case defines.MYSQL_TYPE_SET:
-			setValues, err := types.NormalizeSetValues(n.InternalType.EnumValues)
-			if err != nil {
-				return plan.Type{}, err
-			}
-
-			return plan.Type{Id: int32(types.T_uint64), Enumvalues: strings.Join(setValues, ",")}, nil
+			return makeSetType(n.InternalType.EnumValues, types.EnumCollationLegacy)
 		default:
 			return plan.Type{}, moerr.NewNYIf(ctx, "data type: '%s'", tree.String(&n.InternalType, dialect.MYSQL))
 		}
@@ -699,7 +694,7 @@ func buildSetLiteralDefault(proc *process.Process, expr *plan.Expr, typ plan.Typ
 	if err != nil {
 		return nil, "", err
 	}
-	domain, err := types.NewSetDomain(typ.Enumvalues)
+	domain, err := types.NewSetDomain(typ.Enumvalues, typ.EnumCollation)
 	if err != nil {
 		return nil, "", err
 	}

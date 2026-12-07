@@ -38,10 +38,29 @@ func TestScalarProjectionLiftableSpecialDomains(t *testing.T) {
 		{Id: int32(types.T_enum), Enumvalues: framed, EnumEncoding: encoding},
 		{Id: int32(types.T_enum), Enumvalues: "A,a", EnumCollation: types.EnumCollationUTF8Bin},
 		{Id: int32(types.T_uint64), Enumvalues: "x,y"},
+		{Id: int32(types.T_uint64), Enumvalues: "x,y", EnumCollation: types.EnumCollationUTF8Bin},
+		{Id: int32(types.T_uint64), Enumvalues: "x,y", EnumCollation: types.EnumCollationGeneralCI},
 	} {
 		expr, err := makeMySQLSpecialNumericValue(context.Background(), display, &typ)
 		require.NoError(t, err)
 		require.True(t, scalarProjectionLiftable(expr), "%v", typ)
+	}
+
+	for _, tc := range []struct {
+		identity int64
+		want     bool
+	}{
+		{int64(types.EnumCollationLegacy), true},
+		{int64(types.EnumCollationUTF8Bin), true},
+		{int64(types.EnumCollationGeneralCI), true},
+		{-1, false},
+		{255, false},
+	} {
+		expr, err := BindFuncExprImplByPlanExpr(context.Background(), moSetCastValueToIndexFun, []*plan.Expr{
+			mysqlSpecialDomainConst("x,y"), DeepCopyExpr(display), makePlan2Int64ConstExprWithType(tc.identity),
+		})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, scalarProjectionLiftable(expr), "SET collation %d", tc.identity)
 	}
 
 	base, err := makeMySQLSpecialNumericValue(context.Background(), display, &plan.Type{

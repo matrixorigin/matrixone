@@ -856,8 +856,10 @@ func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr
 		// Bit positions belong to the source domain. Preserve the selected
 		// members when mapping to a different domain, including empty labels.
 		args := []*Expr{
-			makePlan2StringConstExprWithType(targetType.Enumvalues), expr,
-			makePlan2StringConstExprWithType(expr.Typ.Enumvalues),
+			mysqlSpecialDomainConst(targetType.Enumvalues), expr,
+			mysqlSpecialDomainConst(expr.Typ.Enumvalues),
+			makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)),
+			makePlan2Int64ConstExprWithType(int64(expr.Typ.EnumCollation)),
 		}
 		expr, err = BindFuncExprImplByPlanExpr(ctx, moSetCastValueToIndexFun, args)
 		if err != nil {
@@ -884,7 +886,10 @@ func funcCastForSetType(ctx context.Context, expr *Expr, targetType Type) (*Expr
 			}
 		}
 	}
-	args := []*Expr{makePlan2StringConstExprWithType(targetType.Enumvalues), expr}
+	args := mysqlSpecialTypeArgs(&targetType, expr)
+	if len(args) == 2 {
+		args = append(args, makePlan2Int64ConstExprWithType(int64(targetType.EnumCollation)))
+	}
 	expr, err = BindFuncExprImplByPlanExpr(ctx, funcName, args)
 	if err != nil {
 		return nil, err

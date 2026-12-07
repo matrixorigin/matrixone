@@ -1133,11 +1133,30 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 		}
 		return mysqlSpecialOrderTypeReversible(&expr.Typ)
 	case function.CAST_SET_VALUE_TO_INDEX:
-		if overloadIndex != 0 || len(f.Args) != 2 || types.T(expr.Typ.Id) != types.T_uint64 ||
-			expr.Typ.Enumvalues != "" || expr.Typ.EnumEncoding != 0 {
+		if types.T(expr.Typ.Id) != types.T_uint64 || expr.Typ.Enumvalues != "" ||
+			expr.Typ.EnumEncoding != 0 || expr.Typ.EnumCollation != 0 {
 			return false
 		}
 		domainType := plan.Type{Id: int32(types.T_uint64), Enumvalues: value.Sval}
+		switch {
+		case overloadIndex == 0 && len(f.Args) == 2:
+		case overloadIndex == 1 && len(f.Args) == 3 && f.Args[2] != nil:
+			arg := f.Args[2]
+			tag := arg.GetLit()
+			if types.T(arg.Typ.Id) != types.T_int64 || tag == nil || tag.Isnull || tag.Src != nil {
+				return false
+			}
+			identity, ok := tag.Value.(*plan.Literal_I64Val)
+			if !ok || identity.I64Val < 0 || identity.I64Val > int64(^uint32(0)) {
+				return false
+			}
+			domainType.EnumCollation = uint32(identity.I64Val)
+			if types.ValidateEnumCollation(domainType.EnumCollation) != nil {
+				return false
+			}
+		default:
+			return false
+		}
 		return mysqlSpecialOrderTypeReversible(&domainType)
 	default:
 		return false

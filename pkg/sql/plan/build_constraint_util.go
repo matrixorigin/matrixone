@@ -1196,7 +1196,13 @@ func (builder *QueryBuilder) forceProjectedParamAssignment(expr, param *Expr, ta
 	// discard the parameter kind before the assignment converter reads it.
 	marker := DeepCopyExpr(param)
 	marker.Typ.Id = int32(types.T_varchar)
-	args := append(append([]*Expr(nil), fn.Args...), marker)
+	args := append([]*Expr(nil), fn.Args...)
+	if fn.Func.ObjName == moSetCastValueToIndexFun && len(args) > 2 {
+		// The optional collation remains after the parameter-kind marker.
+		args = append(args[:2], marker, args[2])
+	} else {
+		args = append(args, marker)
+	}
 	converted, err = BindFuncExprImplByPlanExpr(builder.GetContext(), fn.Func.ObjName, args)
 	if err != nil {
 		return nil, err

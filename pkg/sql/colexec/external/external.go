@@ -899,9 +899,9 @@ func isLegalLineWithEnums(param *tree.ExternParam, cols []*plan.ColDef, fields [
 				}
 			}
 		case types.T_uint64:
-			if len(col.Typ.Enumvalues) > 0 {
+			if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
 				// SET column: validate as set member name or numeric bitmap
-				_, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
+				_, err := types.ParseSet(col.Typ.Enumvalues, field.Val, col.Typ.EnumCollation)
 				if err != nil {
 					return false
 				}
@@ -1782,9 +1782,9 @@ func getColData(bat *batch.Batch, line []csvparser.Field, rowIdx int, param *Ext
 			}
 		}
 	case types.T_uint64:
-		if len(col.Typ.Enumvalues) > 0 {
+		if types.IsSetType(types.T(col.Typ.Id), col.Typ.Enumvalues, col.Typ.EnumCollation) {
 			// SET column: parse member names or numeric bitmap
-			d, err := types.ParseSet(col.Typ.Enumvalues, field.Val)
+			d, err := types.ParseSet(col.Typ.Enumvalues, field.Val, col.Typ.EnumCollation)
 			if err != nil {
 				logutil.Errorf("parse field[%v] err:%v", field.Val, err)
 				return err
