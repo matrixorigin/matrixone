@@ -69,13 +69,19 @@ type Lease struct {
 // Acquire waits for one runner-wide admission slot. Slot-based acquisitions
 // are reentrant in-process; exclusive fixtures cannot be mixed with them.
 func Acquire(ctx context.Context) (*Lease, error) {
-	return processAdmission.acquire(ctx)
+	started := time.Now()
+	lease, err := processAdmission.acquire(ctx)
+	fmt.Printf("MO_UT_SETUP phase=admission-acquire mode=slot duration=%s success=%t\n", time.Since(started), err == nil)
+	return lease, err
 }
 
 // AcquireExclusive takes runner-wide exclusive admission regardless of the
 // configured slot count. Exclusive and slot-based fixtures cannot mix in-process.
 func AcquireExclusive(ctx context.Context) (*Lease, error) {
-	return processAdmission.acquireRunnerExclusive(ctx)
+	started := time.Now()
+	lease, err := processAdmission.acquireRunnerExclusive(ctx)
+	fmt.Printf("MO_UT_SETUP phase=admission-acquire mode=exclusive duration=%s success=%t\n", time.Since(started), err == nil)
+	return lease, err
 }
 
 // Release relinquishes this cluster's share of the process admission.

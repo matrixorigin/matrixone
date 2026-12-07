@@ -1,0 +1,1050 @@
+# Isolated, temporary comparison. No S3 secrets or production admission.
+# The test command and helper pins come from CI #525's reviewed worker.
+name: Coverage 525 isolated one-versus-two-slot comparison
+on:
+  push:
+    branches: [codex/ci525-ab-20261208]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ci525-ab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  worker:
+    name: Coverage group ${{ matrix.group }}, slots ${{ matrix.slots }}
+    if: github.repository == 'matrixorigin/matrixone' && github.ref == 'refs/heads/codex/ci525-ab-20261208' && github.actor == 'XuPeng-SH' && github.run_attempt == 1
+    runs-on: cs-node-cache-7c14g
+    timeout-minutes: 225
+    strategy:
+      max-parallel: 2
+      fail-fast: false
+      matrix:
+        group: [0, 1]
+        slots: [1, 2]
+    steps:
+    - name: Load trusted Coverage helpers
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      with:
+        repository: matrixorigin/CI
+        ref: 6fb385d0a8fa3a5eb173942a7429b90e4a1c7d07
+        path: .coverage-worker
+        sparse-checkout: |
+          scripts/coverage_cs_capacity.py
+          scripts/coverage_standby.py
+          scripts/coverage_failure.py
+          scripts/summarize_ut_report.py
+          scripts/coverage_cs_build_tools.sh
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+    - id: reader
+      name: Verify assigned runner before checkout
+      shell: bash
+      env:
+        ACTUAL_RUNNER: ${{ runner.name }}
+        REQUESTED_POOL: cs-node-cache-7c14g
+      run: |
+        set -euo pipefail
+        if [[ "$ACTUAL_RUNNER" =~ ^amd64-mo-shanghai-ut-safe-[a-z0-9]+-runner-[a-z0-9]+$ ]]; then
+          [[ "$REQUESTED_POOL" == amd64-mo-shanghai-ut-safe ]] || exit 1
+          [[ "$(uname -m)" == x86_64 && "$(id -u)" != 0 ]] || exit 1
+          for path in /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/docker.sock /run/containerd/containerd.sock; do
+            if [[ -e "$path" || -L "$path" ]]; then
+              echo "::error::Coverage runner exposes $path"
+              exit 1
+            fi
+          done
+          if command -v sudo >/dev/null && sudo -n -l >/dev/null 2>&1; then
+            echo "::error::Shanghai Coverage runner allows noninteractive sudo"
+            exit 1
+          fi
+          [[ "$(df -Pk "$GITHUB_WORKSPACE" | awk 'END{print $4}')" -ge 62914560 ]] || exit 1
+          site=shanghai
+        else
+          [[ "$ACTUAL_RUNNER" =~ ^cs-(mty|jed|ruh|mnl2)-nc-n([012])-pr-v1-[a-z0-9]+-runner-[a-z0-9]+$ ]] || exit 1
+          site=${BASH_REMATCH[1]} node=${BASH_REMATCH[2]}
+          [[ "$REQUESTED_POOL" == cs-node-cache-7c14g || "$REQUESTED_POOL" == "cs-$site-nc-n$node-pr-v1" ]] || exit 1
+          [[ "$site:$node" != mty:2 && "$site" == "${CS_CACHE_ENV:-}" ]] || exit 1
+          [[ "mo-standard-$node" == "${CS_CACHE_NODE:-}" && "$CS_CACHE_NODE" == "${CS_CACHE_EXPECTED_NODE:-}" ]] || exit 1
+        fi
+        echo "site=$site" >> "$GITHUB_OUTPUT"
+    - id: canary_memory_baseline
+      name: Verify runner memory limit and save baseline
+      shell: bash
+      run: |
+        set -euo pipefail
+        limit=$(cat /sys/fs/cgroup/memory.max)
+        [[ "$limit" =~ ^[0-9]+$ ]] || { echo 'No finite cgroup v2 memory limit'; exit 1; }
+        (( limit >= 12 * 1024 * 1024 * 1024 && limit <= 16 * 1024 * 1024 * 1024 )) || {
+          echo "Not a representative 14 GiB runner: memory.max=$limit"; exit 1;
+        }
+        printf '%s\n' "$limit" > "$RUNNER_TEMP/ci525-memory-limit.txt"
+        cat /sys/fs/cgroup/memory.events > "$RUNNER_TEMP/ci525-memory-before.txt"
+        cat /sys/fs/cgroup/memory.current > "$RUNNER_TEMP/ci525-memory-current-before.txt"
+        echo "cgroup memory.max=$limit"
+    - name: Preserve trusted Coverage helpers outside the PR workspace
+      run: |
+        set -euo pipefail
+        install -m 0444 .coverage-worker/scripts/coverage_failure.py "$RUNNER_TEMP/coverage_failure.py"
+        install -m 0444 .coverage-worker/scripts/summarize_ut_report.py "$RUNNER_TEMP/coverage-summarize-ut-report.py"
+    - name: Install CS runner build dependencies
+      id: build_tools
+      if: steps.reader.outputs.site != 'shanghai'
+      timeout-minutes: 10
+      run: bash .coverage-worker/scripts/coverage_cs_build_tools.sh
+    - name: Checkout MatrixOne source
+      timeout-minutes: 10
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      env:
+        GIT_HTTP_LOW_SPEED_LIMIT: '1'
+        GIT_HTTP_LOW_SPEED_TIME: '60'
+      with:
+        token: ${{ github.token }}
+        fetch-depth: '3'
+        repository: matrixorigin/matrixone
+        ref: ${{ github.sha }}
+        persist-credentials: false
+    - name: Checkout CI coverage helper
+      id: coverage_helpers
+      timeout-minutes: 10
+      uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      env:
+        GIT_HTTP_LOW_SPEED_LIMIT: '1'
+        GIT_HTTP_LOW_SPEED_TIME: '60'
+      with:
+        token: ${{ github.token }}
+        repository: matrixorigin/CI
+        ref: 7a8cf1854da5ca4cc5ffb5a1f2cbc454162ad589
+        persist-credentials: false
+        sparse-checkout: |
+          scripts
+          config
+        sparse-checkout-cone-mode: true
+        path: .ci-workflow
+    - name: Set up the Shanghai Coverage build environment
+      if: steps.reader.outputs.site == 'shanghai'
+      uses: matrixorigin/CI/actions/setup-env@5fc75d89bc2841e50ae1557d28ebd9aaec6ec3e2
+      timeout-minutes: 10
+      with:
+        setup-java: false
+        go-version-file: ${{ github.workspace }}/go.mod
+    - id: go_toolchain
+      name: Select the source Go toolchain
+      if: steps.reader.outputs.site != 'shanghai'
+      run: |
+        set -euo pipefail
+        required=$(awk '$1 == "go" { print $2; exit }' go.mod)
+        test -n "$required"
+        bundled=$(jq -er '.versions.go | strings | select(length > 0)' .ci-workflow/config/node-toolchain-lock.json)
+        baked="${CS_COVERAGE_GO_CACHE:-}/go$required"
+        if [[ "$required" == "$bundled" ]]; then
+          echo 'source=node' >> "$GITHUB_OUTPUT"
+        elif [[ -n "${CS_COVERAGE_GO_CACHE:-}" && "$required" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -x "$baked/bin/go" ]] &&
+          version=$(env -u GOROOT GOTOOLCHAIN=local "$baked/bin/go" env GOVERSION) &&
+          [[ "$version" == "go$required" ]]; then
+          printf '%s\n' "$baked/bin" >> "$GITHUB_PATH"
+          printf 'GOROOT=%s\n' "$baked" >> "$GITHUB_ENV"
+          echo 'source=image' >> "$GITHUB_OUTPUT"
+          echo "Using Go $required from the CS Coverage runner image."
+        else
+          echo 'source=setup-go' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Restore verified persistent tools from read-only node PVC (no network)
+      id: persistent_toolchain
+      if: steps.go_toolchain.outputs.source == 'node'
+      timeout-minutes: 5
+      run: |
+        set -euo pipefail
+        python3 .ci-workflow/scripts/node_cache_toolchain_store.py --catalog .ci-workflow/config/node-compile-cache-catalog.json --lock .ci-workflow/config/node-toolchain-lock.json --destination "$RUNNER_TEMP/node-toolchain-install" --report "$RUNNER_TEMP/persistent-toolchain.json"
+    - name: Set up the Go version declared by the source
+      id: setup_go
+      if: steps.go_toolchain.outputs.source == 'setup-go'
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      timeout-minutes: 5
+      env:
+        GOROOT: ''
+        GOTOOLCHAIN: local
+      with:
+        go-version-file: go.mod
+        cache: false
+    - name: Export the selected Go root for the build and cache
+      if: steps.setup_go.outcome == 'success'
+      run: |
+        set -euo pipefail
+        selected=$(env -u GOROOT GOTOOLCHAIN=local go env GOROOT)
+        printf 'GOROOT=%s\n' "$selected" >> "$GITHUB_ENV"
+    - id: python_udf_image_cache
+      name: Expose preinstalled Python UDF tools in the worker tool cache
+      if: steps.reader.outputs.site != 'shanghai' && hashFiles('pkg/udf/python/worker/requirements.txt') != ''
+      run: |
+        set -euo pipefail
+        [[ -n "${CS_COVERAGE_PYTHON_CACHE:-}" ]] || exit 0
+        # Link completed versions individually so setup-python can still install another version.
+        mkdir -p "$RUNNER_TOOL_CACHE/Python"
+        for marker in "$CS_COVERAGE_PYTHON_CACHE"/Python/*/x64.complete; do
+          [[ -f "$marker" ]] || continue
+          version="${marker%/x64.complete}"
+          target="$RUNNER_TOOL_CACHE/Python/${version##*/}"
+          if [[ ! -e "$target" && ! -L "$target" ]]; then
+            ln -sT -- "$version" "$target"
+          fi
+        done
+        wheels="$CS_COVERAGE_PYTHON_CACHE/python-udf-wheels"
+        target="$RUNNER_TOOL_CACHE/python-udf-wheels"
+        if [[ -d "$wheels" && ! -e "$target" && ! -L "$target" ]]; then
+          ln -sT -- "$wheels" "$target"
+        fi
+    - name: Prepare Python UDF contract tests
+      if: ${{ hashFiles('pkg/udf/python/worker/requirements.txt') != '' }}
+      timeout-minutes: 5
+      uses: matrixorigin/CI/actions/setup-python-udf@32bb18dbd9162583cf847ce7aa18113d972e1328
+      env:
+        PIP_CACHE_DIR: ${{ runner.temp }}/python-udf-pip-cache
+    - name: Prepare fresh per-job compilation paths
+      env:
+        GROUP: ${{ matrix.group }}
+      run: |
+        set -euo pipefail
+        for path in "$RUNNER_TEMP/cs-buildcache-gomod" "$RUNNER_TEMP/cs-buildcache-go" "$RUNNER_TEMP/cs-reviewed-artifact" "$RUNNER_TEMP/cs-reviewed-entry.json" "$RUNNER_TEMP/cs-reviewed-native-catalog.json"; do
+          test ! -e "$path"
+        done
+        echo "GOMODCACHE=$RUNNER_TEMP/cs-buildcache-gomod" >> "$GITHUB_ENV"
+        echo "GOCACHE=$RUNNER_TEMP/cs-buildcache-go" >> "$GITHUB_ENV"
+        echo "COVERAGE_GROUP=$GROUP" >> "$GITHUB_ENV"
+        echo 'GOFLAGS=' >> "$GITHUB_ENV"
+        echo 'GOWORK=off' >> "$GITHUB_ENV"
+        echo 'CGO_ENABLED=1' >> "$GITHUB_ENV"
+        echo 'GOMAXPROCS=7' >> "$GITHUB_ENV"
+    - id: node_cache
+      name: Configure reviewed node cache with private incremental writes
+      if: steps.reader.outputs.site != 'shanghai'
+      timeout-minutes: 5
+      env:
+        CS_CACHE_READ_TOKEN: ${{ github.token }}
+        CS_CACHE_SOURCE_REPOSITORY: matrixorigin/matrixone
+        ACTUAL_PR_SOURCE_REPOSITORY: matrixorigin/matrixone
+        ACTUAL_PR_HEAD_SHA: ${{ github.sha }}
+        REQUESTED_READER_ENVIRONMENT: ${{ steps.reader.outputs.site }}
+      run: |
+        set -euo pipefail
+        test "$CS_CACHE_ENV" = "$REQUESTED_READER_ENVIRONMENT"
+        case "${CS_CACHE_ENV:-}" in mty|mnl2|jed|ruh) ;; *) exit 1 ;; esac
+        python3 .ci-workflow/scripts/node_cache_pr_source.py check
+        python3 .ci-workflow/scripts/node_cache_native_pvc_catalog.py materialize
+        python3 .ci-workflow/scripts/node_compile_cache.py configure --catalog "$RUNNER_TEMP/cs-reviewed-persistent-catalog.json"
+        python3 .ci-workflow/scripts/node_cache_pr_source.py record
+    - id: coverage_ut
+      name: Run coverage unit tests
+      timeout-minutes: 190
+      continue-on-error: true
+      env:
+        GOPROXY: ${{ steps.reader.outputs.site == 'shanghai' && 'http://goproxy.goproxy.svc.cluster.local|https://goproxy.cn|direct'
+          || 'https://goproxy.cn|https://proxy.golang.org|direct' }}
+        CS_COMPILE_CACHE_HIT: 'false'
+        GOMAXPROCS: '7'
+        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
+        COVERAGE_UT_TEST_TIMEOUT_SECONDS: '3600'
+        COVERAGE_UT_HEARTBEAT_SECONDS: '15'
+        COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS: '60'
+        COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS: '4200'
+        MO_TEST_CLUSTER_ADMISSION_POOL_SIZE: '2'
+        # MatrixOne 4.2-dev reads SLOTS instead of POOL_SIZE.
+        MO_TEST_CLUSTER_ADMISSION_SLOTS: '${{ matrix.slots }}'
+        COVERAGE_UT_PACKAGE_PARALLELISM: '7'
+        COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS: '900'
+        COVERAGE_UT_CGO_TIMEOUT_SECONDS: '1800'
+        COVERAGE_GROUP: ${{ matrix.group }}
+        COVERAGE_GROUP_COUNT: '2'
+      run: |
+        set -euo pipefail
+        phase_failure="${RUNNER_TEMP}/ut-coverage-phase-failure.txt"
+        phase_name=configure_coverage
+        rm -f "${phase_failure}"
+        record_phase_failure() {
+          printf 'phase=%s status=%s\n' "${phase_name}" "$1" > "${phase_failure}"
+        }
+        record_unreported_phase_failure() {
+          if (( $1 != 0 )) && [[ ! -s "${phase_failure}" && ! -s "${coverage_report:-}" ]]; then
+            record_phase_failure "$1"
+          fi
+        }
+        # Sample the actual job cgroup during preparation, testing and compaction.
+        (
+          while :; do
+            cat /sys/fs/cgroup/memory.current || exit
+            sleep 2
+          done
+        ) > "$RUNNER_TEMP/ci525-memory-samples.txt" &
+        ci525_memory_sampler=$!
+        finish_canary() {
+          local result="$1"
+          record_unreported_phase_failure "$result"
+          kill "$ci525_memory_sampler" 2>/dev/null || true
+          wait "$ci525_memory_sampler" 2>/dev/null || true
+          cat /sys/fs/cgroup/memory.events > "$RUNNER_TEMP/ci525-memory-after.txt" || true
+          if [ -r /sys/fs/cgroup/memory.peak ]; then
+            cat /sys/fs/cgroup/memory.peak > "$RUNNER_TEMP/ci525-memory-peak.txt" || true
+          fi
+        }
+        trap 'finish_canary "$?"' EXIT
+        cd "$GITHUB_WORKSPACE"
+        # Keep fileservice coverage (including in-process fixtures), but do
+        # not discover external S3 integrations from an inherited runner env.
+        unset "${!TEST_S3FS_@}" endpoint region apikey apisecret bucket MO_CI_S3_PREFIX
+        unset IDC_ENDPOINT IDC_REGION IDC_BUCKET IDC_KEY IDC_SECRET
+        if [[ "$COVERAGE_SITE" == shanghai ]]; then
+          unset CS_NODE_CACHE_STATE
+        else
+          test "${CS_CACHE_ENV:-}" = "$COVERAGE_SITE"
+          module_proxy=/ci-cache/go-module-proxy
+          # Keep the shared lock on the inherited descriptor until this step
+          # and its readers exit. A concurrent retirement may win the first lookup.
+          for attempt in 1 2; do
+            [[ -f "$module_proxy/active.json" ]] || break
+            generation=$(jq -er '.active | strings | select(test("^[0-9a-f]{64}$"))' "$module_proxy/active.json" 2>/dev/null) || break
+            lease="$module_proxy/$generation/.readers.lock"
+            if { exec {module_proxy_fd}<"$lease"; } 2>/dev/null; then
+              if flock -sn "$module_proxy_fd" && [[ "$lease" -ef "/dev/fd/$module_proxy_fd" ]]; then
+                export GOPROXY="file://$module_proxy/$generation|$GOPROXY"
+                echo "Using read-only node Go module proxy ${generation:0:12} before remote proxies."
+                break
+              fi
+              exec {module_proxy_fd}<&-
+            fi
+          done
+        fi
+        echo "- Coverage runner environment: ${COVERAGE_SITE}; real S3 runs in the post-commit workflow." >> "$GITHUB_STEP_SUMMARY"
+        coverage_profile="${RUNNER_TEMP}/ut-coverage.out"
+        coverage_report="${RUNNER_TEMP}/ut-coverage-report.json"
+        coverage_progress="${RUNNER_TEMP}/ut-coverage-progress.txt"
+        coverage_status="${RUNNER_TEMP}/ut-coverage-status.json"
+        timeout_diagnostics="${RUNNER_TEMP}/ut-coverage-timeout.txt"
+        phase_timing="${RUNNER_TEMP}/ut-coverage-phase-timing.txt"
+        runner_pid_file="${RUNNER_TEMP}/ut-coverage-runner.pid.json"
+        phase_failure="${RUNNER_TEMP}/ut-coverage-phase-failure.txt"
+        package_error="${RUNNER_TEMP}/ut-coverage-package-error.txt"
+        cgo_log="${RUNNER_TEMP}/ut-coverage-cgo.log"
+        rm -f "${coverage_profile}" "${coverage_report}"
+        rm -f "${coverage_progress}" "${coverage_status}" "${timeout_diagnostics}" "${runner_pid_file}" "${phase_failure}"
+        rm -f "${package_error}" "${cgo_log}"
+        : > "${phase_timing}"
+
+        phase_start() {
+          phase_name="$1"
+          phase_started_at=$(date +%s)
+          echo "phase=${phase_name} status=started" >> "${phase_timing}"
+        }
+        phase_end() {
+          raw_phase_status="$1"
+          phase_status="$1"
+          phase_timeout_seconds="${2:-}"
+          phase_finished_at=$(date +%s)
+          phase_elapsed_seconds=$((phase_finished_at - phase_started_at))
+          # GNU timeout returns 137 when its hard KILL is required. Treat
+          # that as a deadline only when the phase actually ran through its
+          # configured budget; a fast OOM/SIGKILL remains an ordinary
+          # preparation failure.
+          if [ "${phase_status}" = '137' ] && [ -n "${phase_timeout_seconds}" ] && \
+            (( phase_elapsed_seconds >= phase_timeout_seconds )); then
+            phase_status=124
+          fi
+          phase_status_suffix=''
+          if [ "${raw_phase_status}" != "${phase_status}" ]; then
+            phase_status_suffix=" raw_status=${raw_phase_status}"
+          fi
+          echo "phase=${phase_name} status=${phase_status} elapsed_seconds=${phase_elapsed_seconds}${phase_status_suffix}" >> "${phase_timing}"
+          if [ "${phase_status}" != '0' ]; then
+            record_phase_failure "${phase_status}"
+          fi
+          if [ "${phase_status}" = '124' ]; then
+            {
+              echo "Coverage UT phase exceeded its internal deadline: ${phase_name}"
+              echo "phase=${phase_name} timeout_seconds=${phase_timeout_seconds:-unknown}"
+              if [ "${phase_name}" = 'discover_packages' ] && [ -s "${package_error}" ]; then
+                echo
+                echo 'Package discovery stderr (last 100 lines):'
+                tail -n 100 "${package_error}"
+              fi
+              if [ "${phase_name}" = 'prepare_cgo' ] && [ -s "${cgo_log}" ]; then
+                echo
+                echo 'CGo preparation log (last 100 lines):'
+                tail -n 100 "${cgo_log}"
+              fi
+            } > "${timeout_diagnostics}"
+          elif { [ "${phase_name}" = 'discover_packages' ] && [ "${phase_status}" != '0' ]; } || \
+            { [ "${phase_name}" = 'prepare_cgo' ] && [ "${phase_status}" != '0' ]; } || \
+            { [ "${phase_name}" = 'build_coverage_scope' ] && [ "${phase_status}" != '0' ]; }; then
+            {
+              echo "Coverage UT phase failed: ${phase_name}"
+              echo "phase=${phase_name} status=${phase_status}"
+              if [ "${phase_name}" = 'discover_packages' ] && [ -s "${package_error}" ]; then
+                echo
+                echo 'Package discovery stderr (last 100 lines):'
+                tail -n 100 "${package_error}"
+              fi
+              if [ "${phase_name}" = 'prepare_cgo' ] && [ -s "${cgo_log}" ]; then
+                echo
+                echo 'CGo preparation log (last 100 lines):'
+                tail -n 100 "${cgo_log}"
+              fi
+            } >> "${phase_failure}"
+          fi
+        }
+
+        phase_start discover_packages
+        package_list="${RUNNER_TEMP}/ut-coverage-packages.txt"
+        set +e
+        timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
+          go list -mod=readonly ./... > "${package_list}" 2> "${package_error}"
+        list_status=$?
+        test_scope=''
+        filter_status=0
+        if (( list_status == 0 )); then
+          test_scope=$(grep -v 'driver\|engine/aoe\|engine/memEngine\|pkg/catalog' "${package_list}")
+          filter_status=$?
+        fi
+        phase_status=${list_status}
+        if (( phase_status == 0 && filter_status != 0 )); then
+          phase_status=${filter_status}
+        fi
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        # Use the existing profile policy before instrumentation too. Test
+        # selection stays complete, including tests in excluded packages.
+        phase_start build_coverage_scope
+        coverage_helper="${RUNNER_TEMP}/compact-coverage-profile"
+        set +e
+        timeout --kill-after=30s "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}s" \
+          go build -o "${coverage_helper}" "$GITHUB_WORKSPACE/.ci-workflow/scripts/compact_coverage_profile.go" && \
+          cover_pkgs=$(printf '%s\n' "${test_scope}" | "${coverage_helper}" -packages)
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_DISCOVERY_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        phase_name=select_coverage_group
+        package_count=$(printf '%s\n' "${test_scope}" | awk 'NF { count++ } END { print count + 0 }')
+        instrumented_package_count=$(printf '%s\n' "${cover_pkgs}" | awk -F, '{ print NF }')
+        printf '%s\n' "${test_scope}" > "$RUNNER_TEMP/coverage-full-scope.txt"
+        printf '%s\n' "${cover_pkgs}" > "$RUNNER_TEMP/coverage-instrumented-scope.txt"
+        python "$GITHUB_WORKSPACE/.ci-workflow/scripts/coverage_two_groups.py" \
+          --packages "$RUNNER_TEMP/coverage-full-scope.txt" --group "${COVERAGE_GROUP}" --group-count "$COVERAGE_GROUP_COUNT" \
+          --manifest "$RUNNER_TEMP/coverage-group-plan.json" --selected "$RUNNER_TEMP/coverage-group.txt"
+        test_scope=$(cat "$RUNNER_TEMP/coverage-group.txt")
+        selected_count=$(wc -l < "$RUNNER_TEMP/coverage-group.txt" | tr -d ' ')
+        echo "coverage_ut package_count=${selected_count} full_package_count=${package_count} package_parallelism=${COVERAGE_UT_PACKAGE_PARALLELISM} instrumented_package_count=${instrumented_package_count}" | tee -a "${phase_timing}"
+        if [ "${CS_COMPILE_CACHE_HIT:-}" = true ]; then
+          python3 .ci-workflow/scripts/cs_coverage_cache.py verify-scope \
+            --state "$RUNNER_TEMP/cs-reviewed-entry.json" --artifact "$RUNNER_TEMP/cs-reviewed-artifact" \
+            --packages "$RUNNER_TEMP/coverage-group.txt" --full-packages "$RUNNER_TEMP/coverage-full-scope.txt" \
+            --coverpkg-file "$RUNNER_TEMP/coverage-instrumented-scope.txt"
+        fi
+
+        phase_start prepare_cgo
+        set +e
+        if [ -n "${CS_NODE_CACHE_STATE:-}" ]; then
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            python3 .ci-workflow/scripts/node_compile_cache.py prepare-native \
+              --state "$CS_NODE_CACHE_STATE" > "${cgo_log}" 2>&1
+        elif [ "${CS_COMPILE_CACHE_HIT:-}" = true ]; then
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            bash -e -c 'make config; make cgo; python3 .ci-workflow/scripts/cs_coverage_cache.py verify-native --state "$RUNNER_TEMP/cs-reviewed-entry.json" --artifact "$RUNNER_TEMP/cs-reviewed-artifact"' > "${cgo_log}" 2>&1
+        else
+          timeout --kill-after=30s "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}s" \
+            "$GITHUB_WORKSPACE/.ci-workflow/scripts/prepare_coverage_cgo.sh" > "${cgo_log}" 2>&1
+        fi
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}" "${COVERAGE_UT_CGO_TIMEOUT_SECONDS}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+        phase_name=configure_native_flags
+        thirdparties_install_dir="$GITHUB_WORKSPACE/thirdparties/install"
+        cgo_cflags="-I${GITHUB_WORKSPACE}/cgo -I${thirdparties_install_dir}/include"
+        if [ -n "${CS_NODE_CACHE_STATE:-}" ]; then
+          native_id=$(jq -er '.native_output_sha256 | select(test("^[0-9a-f]{64}$"))' "$RUNNER_TEMP/cs-node-cache/native-result.json")
+          cgo_cflags="$cgo_cflags -DMO_NATIVE_CACHE_${native_id}=1"
+        fi
+        cgo_ldflags="-L${GITHUB_WORKSPACE}/cgo -lmo -Wl,-rpath,${GITHUB_WORKSPACE}/cgo -L${thirdparties_install_dir}/lib -lusearch_c -Wl,-rpath,${thirdparties_install_dir}/lib -lm"
+
+        phase_name=launch_coverage_suite
+        # Keep the same all-package scope. Fileservice still runs its local tests.
+        # Save the verbose JSON report as an artifact
+        # rather than flooding the Actions console; the next step prints a
+        # concise parsed failure summary when this command fails.
+        set +e
+        coverage_runner_pid=''
+        fallback_triggered=0
+        runner_alive() {
+          local pid="$1"
+          local state
+          kill -0 "${pid}" 2>/dev/null || return 1
+          state=$(ps -o stat= -p "${pid}" 2>/dev/null | awk '{print $1}')
+          # If ps is temporarily unavailable, keep treating the PID as
+          # alive. Falling through to an unbounded wait would defeat the
+          # independent 70-minute fallback.
+          [ -z "${state}" ] && return 0
+          [[ "${state}" != Z* ]]
+        }
+        coverage_group_alive() {
+          local pgid="$1"
+          [[ "${pgid}" =~ ^[0-9]+$ ]] && [ "${pgid}" -gt 1 ] && kill -0 -- "-${pgid}" 2>/dev/null
+        }
+        cleanup_coverage_group() {
+          local signal_name="$1"
+          local grace_seconds="${2:-5}"
+          local pgid
+          local shell_pgid
+          pgid=$(jq -r '.process_group_id // empty' "${runner_pid_file}" 2>/dev/null || true)
+          shell_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+          if [[ "${pgid}" =~ ^[0-9]+$ ]] && [ "${pgid}" -gt 1 ] && [ "${pgid}" != "${shell_pgid}" ]; then
+            kill -"${signal_name}" -- "-${pgid}" 2>/dev/null || true
+            local cleanup_deadline=$((SECONDS + grace_seconds))
+            while coverage_group_alive "${pgid}" && (( SECONDS < cleanup_deadline )); do
+              sleep 1
+            done
+            if coverage_group_alive "${pgid}"; then
+              kill -KILL -- "-${pgid}" 2>/dev/null || true
+            fi
+          fi
+        }
+        wait_runner_bounded() {
+          local pid="$1"
+          local wait_deadline=$((SECONDS + 10))
+          while runner_alive "${pid}" && (( SECONDS < wait_deadline )); do
+            sleep 1
+          done
+          if runner_alive "${pid}"; then
+            return 125
+          fi
+          wait "${pid}"
+        }
+        python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_coverage_ut.py" \
+          --report "${coverage_report}" \
+          --progress "${coverage_progress}" \
+          --status "${coverage_status}" \
+          --timeout-diagnostics "${timeout_diagnostics}" \
+          --phase-timing "${phase_timing}" \
+          --pid-file "${runner_pid_file}" \
+          --cwd "$GITHUB_WORKSPACE" \
+          --timeout-seconds "${COVERAGE_UT_TEST_TIMEOUT_SECONDS}" \
+          --heartbeat-seconds "${COVERAGE_UT_HEARTBEAT_SECONDS}" \
+          --console-heartbeat-seconds "${COVERAGE_UT_CONSOLE_HEARTBEAT_SECONDS}" \
+          -- env CGO_CFLAGS="${cgo_cflags}" CGO_LDFLAGS="${cgo_ldflags}" \
+          python "$GITHUB_WORKSPACE/.ci-workflow/scripts/run_measured_coverage_packages.py" \
+          --parallel "${COVERAGE_UT_PACKAGE_PARALLELISM}" \
+          --profile "${coverage_profile}" --coverpkg="${cover_pkgs}" \
+          ${test_scope} &
+        coverage_runner_pid=$!
+        fallback_deadline=$((SECONDS + COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS))
+        while runner_alive "${coverage_runner_pid}"; do
+          if (( SECONDS >= fallback_deadline )); then
+            fallback_triggered=1
+            echo "::error title=Coverage UT fallback timeout::runner exceeded ${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}s; collecting fallback diagnostics" >&2
+            cleanup_coverage_group QUIT 20
+            kill -TERM "${coverage_runner_pid}" 2>/dev/null || true
+            runner_cleanup_deadline=$((SECONDS + 30))
+            while runner_alive "${coverage_runner_pid}" && (( SECONDS < runner_cleanup_deadline )); do
+              sleep 1
+            done
+            if runner_alive "${coverage_runner_pid}"; then
+              kill -KILL "${coverage_runner_pid}" 2>/dev/null || true
+            fi
+            cleanup_coverage_group TERM 5
+            break
+          fi
+          sleep 5
+        done
+        if (( fallback_triggered )); then
+          wait_runner_bounded "${coverage_runner_pid}" 2>/dev/null || true
+          fallback_elapsed="${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}"
+          last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+          {
+            echo 'Coverage UT fallback deadline exceeded before the runner completed.'
+            echo "fallback_deadline_seconds=${COVERAGE_UT_FALLBACK_TIMEOUT_SECONDS}"
+            echo 'reason=runner_or_diagnostics_unresponsive'
+            echo "runner_pid=${coverage_runner_pid}"
+            echo "last_progress=${last_progress}"
+            echo
+            echo 'Process snapshot:'
+            ps -eo pid,ppid,pgid,stat,etime,rss,cmd --sort=-rss || true
+            echo
+            echo 'Recent progress:'
+            tail -n 20 "${coverage_progress}" 2>/dev/null || true
+          } > "${timeout_diagnostics}"
+          jq -n \
+            --arg result timeout \
+            --arg reason fallback_deadline \
+            --arg progress "${last_progress}" \
+            --argjson elapsed_seconds "${fallback_elapsed}" \
+            '{result: $result, exit_code: 124, reason: $reason, elapsed_seconds: $elapsed_seconds, progress: $progress}' \
+            > "${coverage_status}"
+          echo "phase=coverage_ut status=fallback_timeout elapsed_seconds=${fallback_elapsed}" >> "${phase_timing}"
+          test_status=124
+        else
+          wait_runner_bounded "${coverage_runner_pid}"
+          test_status=$?
+          if (( test_status == 125 )) && runner_alive "${coverage_runner_pid}"; then
+            cleanup_coverage_group TERM 5
+            last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+            {
+              echo 'Coverage UT runner became unresponsive before its fallback deadline.'
+              echo 'reason=runner_unresponsive'
+              echo "runner_pid=${coverage_runner_pid}"
+              echo "last_progress=${last_progress}"
+            } > "${phase_failure}"
+            jq -n \
+              --arg result failed \
+              --arg reason runner_unresponsive \
+              --arg progress "${last_progress}" \
+              '{result: $result, exit_code: 125, reason: $reason, progress: $progress}' \
+              > "${coverage_status}"
+            echo 'phase=coverage_ut status=runner_unresponsive' >> "${phase_timing}"
+          elif [ "${test_status}" != '0' ]; then
+            cleanup_coverage_group TERM 5
+          fi
+          if [ ! -s "${coverage_status}" ]; then
+            cleanup_coverage_group TERM 5
+            last_progress=$(tail -n 1 "${coverage_progress}" 2>/dev/null || echo unavailable)
+            {
+              echo 'Coverage UT runner exited without publishing a status file.'
+              echo "exit_code=${test_status}"
+              echo "runner_pid=${coverage_runner_pid}"
+              echo "last_progress=${last_progress}"
+            } > "${phase_failure}"
+            jq -n \
+              --arg result failed \
+              --arg reason runner_exit_without_status \
+              --arg progress "${last_progress}" \
+              --argjson exit_code "${test_status}" \
+              '{result: $result, exit_code: $exit_code, reason: $reason, progress: $progress}' \
+              > "${coverage_status}"
+            echo "phase=coverage_ut status=runner_exit_without_status exit_code=${test_status}" >> "${phase_timing}"
+          fi
+        fi
+        set -e
+        echo "test_status=${test_status}" >> "$GITHUB_OUTPUT"
+        if (( test_status != 0 )); then
+          exit "${test_status}"
+        fi
+        test -s "${coverage_report}"
+        test -s "${coverage_profile}"
+        phase_start compact_profile
+        # -coverpkg repeats instrumented blocks for every test package. The
+        # Go helper ORs exact block hits with memory proportional to unique
+        # blocks, then atomically replaces the raw profile after success.
+        set +e
+        "${coverage_helper}" "${coverage_profile}"
+        phase_status=$?
+        set -e
+        phase_end "${phase_status}"
+        (( phase_status == 0 )) || exit "${phase_status}"
+    - name: Print failed coverage UT packages and tests
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
+      timeout-minutes: 5
+      run: |
+        set -euo pipefail
+        report="${RUNNER_TEMP}/ut-coverage-report.json"
+        echo '::group::Failed coverage UT packages'
+        if [ -s "${report}" ]; then
+          jq -r 'select(.Action == "fail" and .Package != null) | "FAIL \(.Package) (\(.Elapsed // 0)s)"' "${report}" | sort -u | head -n 50 || true
+          echo '::endgroup::'
+          echo '::group::Failure details'
+          jq -r 'select(.Action == "output" and (.Output | test("panic: test timed out|--- FAIL:|^FAIL\\t"))) | "\(.Package // "unknown") / \(.Test // "package"): \(.Output | gsub("\\n$"; ""))"' "${report}" \
+            | head -n 50 | cut -c 1-800 || true
+        else
+          echo 'No JSON test report was produced; inspect the failed test step.'
+        fi
+        echo '::endgroup::'
+    - name: Analyze and summarize failed coverage UT
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
+      timeout-minutes: 10
+      continue-on-error: true
+      run: |
+        set -uo pipefail
+        report="${RUNNER_TEMP}/ut-coverage-report.json"
+        summary="${RUNNER_TEMP}/ut-failure-summary.md"
+        status_file="${RUNNER_TEMP}/ut-coverage-status.json"
+        : > "${summary}"
+        if [ ! -s "${report}" ]; then
+          echo 'UT JSON report was not produced; inspect the failed test step.' | tee -a "${summary}"
+        else
+          python3 -I "$RUNNER_TEMP/coverage-summarize-ut-report.py" "${report}" \
+            --compact-output "$RUNNER_TEMP/ut-failure-compact.txt" | tee -a "${summary}" || true
+          status_result=$(jq -r '.result // "unknown"' "${status_file}" 2>/dev/null || true)
+          if [ "${status_result}" = 'timeout' ]; then
+            echo 'Coverage UT hit the controlled deadline; skipped go-ut-analysis installation to preserve diagnostic upload time.' | tee -a "${summary}"
+          else
+            go install github.com/matrixorigin/go-ut-analysis@latest || true
+            if command -v go-ut-analysis >/dev/null 2>&1; then
+              go-ut-analysis test -f "${report}" --first 10 --report-path "${RUNNER_TEMP}/ut-report" --stdout=false || true
+            else
+              echo 'go-ut-analysis is unavailable; the raw JSON report is attached.' | tee -a "${summary}"
+            fi
+          fi
+        fi
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          {
+            echo '### Detailed UT analysis (first 64 KiB)'
+            head -c 65536 "${summary}"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
+    - name: Collect coverage UT runner diagnostics
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
+      timeout-minutes: 5
+      continue-on-error: true
+      run: |
+        set +e
+        diagnostics="${RUNNER_TEMP}/ut-runner-diagnostics.txt"
+        {
+          echo '## Memory'
+          free -h
+          echo
+          echo '## Disk'
+          df -h
+          echo
+          echo '## Limits'
+          ulimit -a
+          echo
+          echo '## Largest processes by RSS'
+          ps -eo pid,ppid,rss,vsz,stat,etime,cmd --sort=-rss | head -n 50
+          echo
+          echo '## Cgroup memory'
+          for file in /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.events; do
+            echo "### ${file}"
+            if [ -r "${file}" ]; then
+              cat "${file}"
+            else
+              echo unavailable
+            fi
+          done
+          echo
+          echo '## Recent kernel messages'
+          sudo dmesg -T 2>&1 | tail -n 1000
+        } | tee "${diagnostics}"
+        {
+          echo '### Coverage UT runner diagnostics'
+          echo "- Full diagnostics: \`ut-coverage-diagnostics-attempt-${{ github.run_attempt }}/ut-runner-diagnostics.txt\`"
+          if grep -Eqi 'out of memory|oom-kill|killed process' "${diagnostics}"; then
+            echo '- OOM signal: detected in runner diagnostics.'
+          else
+            echo '- OOM signal: not detected in available runner diagnostics.'
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+    - id: upload_coverage_profile
+      name: Upload UT coverage profile
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'success' }}
+      timeout-minutes: 15
+      uses: matrixorigin/CI/actions/upload-artifact-with-retry@main
+      with:
+        name: ut-coverage-group-${{ matrix.group }}-generation-${{ github.run_id }}-${{ github.run_attempt }}-slots${{ matrix.slots }}
+        path: ${{ runner.temp }}/ut-coverage.out
+        if-no-files-found: error
+        retention-days: 7
+    - id: node_cache_acceptance
+      name: Fail closed on any incremental cache validation error
+      if: ${{ always() && !cancelled() && steps.node_cache.outcome == 'success' }}
+      timeout-minutes: 5
+      run: |
+        set -euo pipefail
+        python3 .ci-workflow/scripts/node_compile_cache.py accept --state "$RUNNER_TEMP/cs-node-cache/state.json"
+    - id: upload_node_cache_failures
+      name: Upload sanitized incremental failure evidence
+      if: ${{ always() && !cancelled() && steps.reader.outcome == 'success' && steps.reader.outputs.site != 'shanghai' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: node-cache-failures-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}-slots${{ matrix.slots }}
+        path: |
+          ${{ runner.temp }}/cs-node-cache/failure-reports/*.json
+          ${{ runner.temp }}/cs-node-cache/objects-private/failure-reports/*.json
+        if-no-files-found: ignore
+        retention-days: 7
+    - id: coverage_status
+      name: Record final UT coverage producer status
+      if: ${{ always() && !cancelled() }}
+      timeout-minutes: 5
+      continue-on-error: true
+      env:
+        COVERAGE_SITE: ${{ steps.reader.outputs.site }}
+        BUILD_TOOLS_OUTCOME: ${{ steps.build_tools.outcome }}
+        NODE_CACHE_OUTCOME: ${{ steps.node_cache.outcome }}
+        COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
+        PROFILE_UPLOAD_OUTCOME: ${{ steps.upload_coverage_profile.outcome }}
+        CACHE_ACCEPTANCE_OUTCOME: ${{ steps.node_cache_acceptance.outcome }}
+      run: |
+        set -euo pipefail
+        status_file="${RUNNER_TEMP}/ut-coverage-status.json"
+        preserve_status=false
+        if [[ "$COVERAGE_OUTCOME" != success && "$COVERAGE_OUTCOME" != failure ]]; then
+          result=failed
+          if [[ "$BUILD_TOOLS_OUTCOME" == failure ]]; then
+            reason=runner_build_dependencies_failure
+          elif [[ "$NODE_CACHE_OUTCOME" == failure ]]; then
+            reason=node_cache_configuration_failure
+          else
+            reason=coverage_setup_failed
+          fi
+          # No test producer ran. Do not read a leftover report or status.
+        elif [ -s "${status_file}" ]; then
+          preserve_status=true
+          result=$(jq -r '.result // "unknown"' "${status_file}")
+          reason=$(jq -r '.reason // "unknown"' "${status_file}")
+          if [ "$COVERAGE_OUTCOME" = 'failure' ] && [ "${result}" = 'passed' ]; then
+            result=failed
+            reason=post_test_phase_failure
+          fi
+        elif [ -s "${RUNNER_TEMP}/ut-coverage-timeout.txt" ]; then
+          result=timeout
+          reason=coverage_phase_deadline
+        elif [ -s "${RUNNER_TEMP}/ut-coverage-phase-failure.txt" ]; then
+          result=failed
+          reason=coverage_phase_failure
+        elif [ -s "${RUNNER_TEMP}/ut-coverage-phase-timing.txt" ] && \
+          awk '$2 ~ /^status=[1-9]/ { found=1; exit } END { exit !found }' "${RUNNER_TEMP}/ut-coverage-phase-timing.txt"; then
+          result=failed
+          reason=coverage_preparation_or_compaction_failure
+        elif [ "$COVERAGE_OUTCOME" = 'success' ]; then
+          result=passed
+          reason=command_exit
+        else
+          result=failed
+          reason=coverage_step_terminated_without_status
+        fi
+        if [ "${result}" = 'passed' ] && [ "$PROFILE_UPLOAD_OUTCOME" != 'success' ]; then
+          result=failed
+          reason=coverage_profile_artifact_upload_failure
+        fi
+        if [[ "${result}" == passed && "$COVERAGE_SITE" != shanghai && "$CACHE_ACCEPTANCE_OUTCOME" != success ]]; then
+          result=failed
+          reason=incremental_cache_validation_failure
+        fi
+        status_tmp="${status_file}.final"
+        if [ "${preserve_status}" = true ]; then
+          jq --arg result "${result}" --arg reason "${reason}" \
+            '. + {result: $result, reason: $reason}' "${status_file}" > "${status_tmp}"
+        else
+          jq -n --arg result "${result}" --arg reason "${reason}" \
+            '{result: $result, reason: $reason}' > "${status_tmp}"
+        fi
+        if [[ "$COVERAGE_OUTCOME" == failure && "${result}" != passed ]]; then
+          phase_lines=$(python3 "$RUNNER_TEMP/coverage_failure.py" lines "$RUNNER_TEMP/ut-coverage-phase-failure.txt") || phase_lines=
+          if [[ -n "$phase_lines" ]]; then
+            jq --argjson phase "$phase_lines" '. + {phase_failure: $phase}' "${status_tmp}" > "${status_tmp}.phase"
+            mv "${status_tmp}.phase" "${status_tmp}"
+          fi
+        fi
+        mv "${status_tmp}" "${status_file}"
+        echo "status=${result}" >> "$GITHUB_OUTPUT"
+        echo "- UT coverage producer status: \`${result}\` (reason: \`${reason}\`)." >> "$GITHUB_STEP_SUMMARY"
+    - id: render_coverage_report
+      name: Render readable coverage UT report
+      if: ${{ always() && !cancelled() && steps.coverage_helpers.outcome == 'success' }}
+      timeout-minutes: 5
+      continue-on-error: true
+      run: |
+        set -uo pipefail
+        report="${RUNNER_TEMP}/ut-coverage-report.json"
+        incident="${RUNNER_TEMP}/ut-coverage-incident.md"
+        python3 "$GITHUB_WORKSPACE/.ci-workflow/scripts/summarize_coverage_ut.py" \
+          --report "${report}" \
+          --status "${RUNNER_TEMP}/ut-coverage-status.json" \
+          --phase-timing "${RUNNER_TEMP}/ut-coverage-phase-timing.txt" \
+          --progress "${RUNNER_TEMP}/ut-coverage-progress.txt" \
+          --timeout-diagnostics "${RUNNER_TEMP}/ut-coverage-timeout.txt" \
+          --phase-failure "${RUNNER_TEMP}/ut-coverage-phase-failure.txt" \
+          --output "${incident}" || true
+        if [ -s "${incident}" ]; then
+          cat "${incident}" >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo '::warning::failed to render the readable coverage UT report'
+        fi
+    - name: Summarize package and admission timings
+      if: ${{ always() && !cancelled() && steps.coverage_helpers.outcome == 'success' && (steps.coverage_ut.outcome == 'success' || steps.coverage_ut.outcome == 'failure') }}
+      timeout-minutes: 5
+      continue-on-error: true
+      run: |
+        report="$RUNNER_TEMP/ut-coverage-report.json"
+        if [[ -f "$report" && -s "$report" && ! -L "$report" ]]; then
+          python3 "$GITHUB_WORKSPACE/.ci-workflow/scripts/coverage_timing.py" \
+            "$report" "$RUNNER_TEMP/ut-coverage-timing.json"
+        fi
+    - name: Record slot and exclusive admission timings
+      if: ${{ always() && !cancelled() && (steps.coverage_ut.outcome == 'success' || steps.coverage_ut.outcome == 'failure') }}
+      shell: bash
+      run: |
+        python3 - <<'PYTIMING'
+        import json, os, re, sys
+        from pathlib import Path
+        sys.path.insert(0, str(Path(os.environ['GITHUB_WORKSPACE']) / '.ci-workflow/scripts'))
+        from coverage_timing import seconds
+        temp = Path(os.environ['RUNNER_TEMP'])
+        report = temp / 'ut-coverage-report.json'
+        results = []
+        if report.is_file():
+            with report.open(encoding='utf-8') as source:
+                for line in source:
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue
+                    message = event.get('Output', '')
+                    match = re.search(r'MO_UT_SETUP phase=admission-acquire mode=(slot|exclusive) duration=([^ ]+) success=(true|false)', message)
+                    if match:
+                        results.append({'package': event.get('Package'), 'test': event.get('Test'),
+                                        'mode': match[1], 'seconds': seconds(match[2]), 'success': match[3] == 'true'})
+        (temp / 'ci525-admission.json').write_text(json.dumps(results, indent=2))
+        print(f'Recorded {len(results)} admission observations')
+        PYTIMING
+    - id: skip_manifest
+      name: Preserve per-test skip evidence on success and failure
+      if: ${{ always() && !cancelled() && (steps.coverage_ut.outcome == 'success' || steps.coverage_ut.outcome == 'failure') }}
+      timeout-minutes: 5
+      continue-on-error: ${{ steps.coverage_ut.outcome == 'failure' }}
+      env:
+        ACTUAL_RUNNER: ${{ runner.name }}
+        STORAGE_MODE: local-only
+        COVERAGE_OUTCOME: ${{ steps.coverage_ut.outcome }}
+      run: |
+        set -euo pipefail
+        report="$RUNNER_TEMP/ut-coverage-report.json"
+        if [[ ! -f "$report" || ! -s "$report" || -L "$report" ]]; then
+          if [[ "$COVERAGE_OUTCOME" == failure ]]; then
+            echo 'No per-test skip evidence: coverage failed before a JSON report was available.'
+            exit 0
+          fi
+          echo '::error::Coverage succeeded without the expected JSON report for skip evidence.'
+          exit 1
+        fi
+        python3 "$GITHUB_WORKSPACE/.ci-workflow/scripts/coverage_skip_manifest.py" \
+          --report "$report" \
+          --status "$RUNNER_TEMP/ut-coverage-status.json" \
+          --source-sha "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" \
+          --runner "$ACTUAL_RUNNER" --mode "$STORAGE_MODE" \
+          --output "$RUNNER_TEMP/ut-coverage-skip-manifest.json"
+        echo 'available=true' >> "$GITHUB_OUTPUT"
+    - name: Upload skip comparison evidence
+      if: ${{ always() && !cancelled() && steps.skip_manifest.outcome == 'success' && steps.skip_manifest.outputs.available == 'true' }}
+      timeout-minutes: 5
+      uses: actions/upload-artifact@v7
+      with:
+        name: ut-coverage-skips-group-${{ matrix.group }}-${{ github.run_id }}-${{ github.run_attempt }}-slots${{ matrix.slots }}
+        path: |
+          ${{ runner.temp }}/ut-coverage-skip-manifest.json
+          ${{ runner.temp }}/coverage-group-plan.json
+          ${{ runner.temp }}/coverage-group.txt
+        if-no-files-found: error
+        retention-days: 14
+    - id: upload_coverage_report
+      name: Upload readable coverage UT report
+      if: ${{ always() && !cancelled() && steps.render_coverage_report.outcome == 'success' }}
+      timeout-minutes: 5
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ut-coverage-report-group-${{ matrix.group }}-attempt-${{ github.run_attempt }}-slots${{ matrix.slots }}
+        path: |
+          ${{ runner.temp }}/ut-coverage-incident.md
+          ${{ runner.temp }}/ut-coverage.stderr.log
+          ${{ runner.temp }}/ut-coverage-timing.json
+          ${{ runner.temp }}/ut-coverage-phase-timing.txt
+          ${{ runner.temp }}/cs-cache-status.json
+          ${{ runner.temp }}/cs-reviewed-entry.json
+          ${{ runner.temp }}/cs-reviewed-artifact/manifest.json
+          ${{ runner.temp }}/cs-node-cache/native-result.json
+          ${{ runner.temp }}/cs-node-cache/acceptance.json
+          ${{ runner.temp }}/cs-node-cache/validation.json
+          ${{ runner.temp }}/cs-node-cache/pr-source.json
+          ${{ runner.temp }}/cs-reviewed-native-catalog.json
+          ${{ runner.temp }}/cs-reviewed-persistent-catalog.json
+          ${{ runner.temp }}/cs-node-cache/persistent-authorization.json
+          ${{ runner.temp }}/go-rebuild-counts.json
+        if-no-files-found: warn
+        retention-days: 7
+    - name: Upload Coverage failure status
+      if: ${{ always() && !cancelled() && steps.coverage_status.outcome == 'success' && steps.coverage_status.outputs.status != 'passed' }}
+      timeout-minutes: 2
+      continue-on-error: true
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: ut-coverage-status-group-${{ matrix.group }}-attempt-${{ github.run_attempt }}-slots${{ matrix.slots }}
+        path: ${{ runner.temp }}/ut-coverage-status.json
+        if-no-files-found: ignore
+        retention-days: 7
+    - id: upload_coverage_diagnostics
+      name: Upload failed UT diagnostics
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
+      timeout-minutes: 15
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: ut-coverage-diagnostics-group-${{ matrix.group }}-attempt-${{ github.run_attempt }}-slots${{ matrix.slots }}
+        path: |
+          ${{ runner.temp }}/ut-coverage-report.json
+          ${{ runner.temp }}/ut-coverage.stderr.log
+          ${{ runner.temp }}/ut-failure-summary.md
+          ${{ runner.temp }}/ut-report
+          ${{ runner.temp }}/ut-runner-diagnostics.txt
+          ${{ runner.temp }}/ut-coverage-incident.md
+          ${{ runner.temp }}/ut-coverage-progress.txt
+          ${{ runner.temp }}/ut-coverage-packages.txt
+          ${{ runner.temp }}/ut-coverage-package-error.txt
+          ${{ runner.temp }}/ut-coverage-cgo.log
+          ${{ runner.temp }}/ut-coverage-runner.pid.json
+          ${{ runner.temp }}/ut-coverage-phase-failure.txt
+          ${{ runner.temp }}/ut-coverage-status.json
+          ${{ runner.temp }}/ut-coverage-timeout.txt
+          ${{ runner.temp }}/ut-coverage-phase-timing.txt
+        if-no-files-found: warn
+        retention-days: 7
+    - name: Fail on coverage UT failure
+      if: ${{ always() && !cancelled() && steps.coverage_ut.outcome == 'failure' }}
+      timeout-minutes: 5
+      run: |
+        status="$RUNNER_TEMP/ut-coverage-status.json"
+        failure="$RUNNER_TEMP/ut-failure-compact.txt"
+        phase="$RUNNER_TEMP/ut-coverage-phase-failure.txt"
+        if detail=$(python3 "$RUNNER_TEMP/coverage_failure.py" display "$phase" "$status") && [[ -n "$detail" ]]; then
+          printf '::error title=Coverage failure::%s\n' "$detail"
+          printf '### Coverage failure\n\n%s\n' "$detail" >> "$GITHUB_STEP_SUMMARY"
+        elif [[ -s "$status" && ! -L "$status" ]]; then
+          jq -r '.reason | strings | gsub("[^a-zA-Z0-9_]"; "") | .[0:80] | "Coverage UT status: " + .' "$status" || true
+        else
+          echo 'Coverage worker failed before recording its status.'
+        fi
+        if [[ -s "$failure" && ! -L "$failure" ]]; then
+          # Keep text produced by the tests inert as GitHub workflow commands.
+          head -c 8192 "$failure" | LC_ALL=C awk 'NR <= 16 {gsub(/[[:cntrl:]]/, ""); print "Coverage UT: " $0}' || true
+        fi
+        exit 1
+    - name: Upload persistent tool recovery evidence
+      if: always() && steps.persistent_toolchain.outcome != 'skipped' && steps.persistent_toolchain.outcome != ''
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: persistent-tools-${{ 'auto' }}-${{ matrix.group }}-${{ github.run_id }}-slots${{ matrix.slots }}
+        path: ${{ runner.temp }}/persistent-toolchain.json
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Upload allowlisted early cache failure evidence
+      if: failure() && steps.reader.outcome == 'success' && steps.reader.outputs.site != 'shanghai'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: cache-failure-${{ 'auto' }}-${{ matrix.group }}-${{ github.run_id }}-slots${{ matrix.slots }}
+        path: ${{ runner.temp }}/cs-node-cache/failure-reports/*.json
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Upload isolated comparison evidence
+      if: ${{ always() && !cancelled() && steps.canary_memory_baseline.outcome == 'success' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: ci525-ab-${{ matrix.group }}-slots${{ matrix.slots }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/ci525-memory-*.txt
+          ${{ runner.temp }}/ci525-admission.json
+          ${{ runner.temp }}/ut-coverage-phase-timing.txt
+          ${{ runner.temp }}/ut-coverage-timing.json
+          ${{ runner.temp }}/ut-coverage-status.json
+          ${{ runner.temp }}/coverage-group-plan.json
+          ${{ runner.temp }}/coverage-group.txt
+          ${{ runner.temp }}/go-rebuild-counts.json
+        if-no-files-found: error
+        retention-days: 7
