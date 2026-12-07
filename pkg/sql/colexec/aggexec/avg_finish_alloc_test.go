@@ -24,6 +24,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	avgNullBitmapPool    = "avg-null-bitmap"
+	avgNullBitmapSumPool = "avg-null-bitmap-sums"
+)
+
 // TestAvgFromSumNullBitmapRefused: a group with no values is NULL, and
 // marking it can need a larger NULL bitmap. When the pool refuses that
 // allocation, AvgFromSum returns the error, never panics, and leaves nothing
@@ -33,6 +38,12 @@ import (
 // were placed.
 func TestAvgFromSumNullBitmapRefused(t *testing.T) {
 	const capacity = 1 << 20
+	// Every pool the test makes is deleted again.
+	defer func() {
+		for _, tag := range []string{avgNullBitmapPool, avgNullBitmapSumPool} {
+			require.Equal(t, "[]", mpool.ReportMemUsage(tag), "pools tagged %s left behind", tag)
+		}
+	}()
 	arg := types.T_float64.ToType()
 	for _, reuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
@@ -47,28 +58,30 @@ func TestAvgFromSumNullBitmapRefused(t *testing.T) {
 				}
 			}
 			refused, finished := 0, 0
-			for extra := int64(0); extra <= 64<<10 && finished == 0; extra += 256 {
-				pool, err := mpool.NewMPool("avg-null-bitmap", capacity+extra, mpool.NoFixed)
+			// step runs one cap. Its pools are deleted on every exit, an
+			// assertion failure included.
+			step := func(extra int64) {
+				// The capped pool takes the result, and with reuse the SUM
+				// vector too. Without reuse the SUM vector comes from a pool
+				// of its own, made only for that case.
+				pool, err := mpool.NewMPool(avgNullBitmapPool, capacity+extra, mpool.NoFixed)
 				require.NoError(t, err)
-				// Without reuse, the SUM vector comes from another pool and
-				// only the result is allocated from the capped one.
-				sumPool := mpool.MustNewZeroNoFixed()
-				if reuse {
-					sumPool = pool
+				defer mpool.DeleteMPool(pool)
+				sumPool := pool
+				if !reuse {
+					sumPool, err = mpool.NewMPool(avgNullBitmapSumPool, 0, mpool.NoFixed)
+					require.NoError(t, err)
+					defer mpool.DeleteMPool(sumPool)
 				}
 				sums := vector.NewVec(arg, sumPool)
 				if err := sums.PreExtend(rows, sumPool); err != nil {
-					mpool.DeleteMPool(pool)
-					continue
+					sums.Free(sumPool)
+					return
 				}
 				sums.SetLength(rows)
-				resultPool := pool
-				if reuse {
-					resultPool = sumPool
-				}
 				var avg *vector.Vector
 				require.NotPanics(t, func() {
-					avg, err = AvgFromSum(resultPool, arg, sums, counts, reuse)
+					avg, err = AvgFromSum(pool, arg, sums, counts, reuse)
 				})
 				if err != nil {
 					refused++
@@ -80,17 +93,16 @@ func TestAvgFromSumNullBitmapRefused(t *testing.T) {
 					require.Equal(t, rows, avg.Length())
 					require.True(t, avg.IsNull(0))
 					require.False(t, avg.IsNull(1))
-					avg.Free(resultPool)
+					avg.Free(pool)
 					if !reuse {
 						sums.Free(sumPool)
 					}
 					require.Zero(t, pool.CurrNB())
 				}
-				if !reuse {
-					require.Zero(t, sumPool.CurrNB())
-					mpool.DeleteMPool(sumPool)
-				}
-				mpool.DeleteMPool(pool)
+				require.Zero(t, sumPool.CurrNB())
+			}
+			for extra := int64(0); extra <= 64<<10 && finished == 0; extra += 256 {
+				step(extra)
 			}
 			// Some caps refused the bitmap after placing the values, and a
 			// larger one finished.
