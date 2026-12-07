@@ -163,10 +163,24 @@ scan runs.
 - **Row positions:** they are valid only within the statement and the snapshot. They are never
   stored.
 
-## Remaining gaps
+## Memory admission
 
-- Stage 1's bitmaps and in-memory rows are not yet reserved through CN memory admission.
-- `EXPLAIN ANALYZE`'s execution line does not count the blocks and rows stage 2 reads.
+- Stage 1 reserves its memory through CN memory admission before it holds it: each flushed
+  block's selection (its bitmap and runs), and each batch of in-memory rows.
+- It reserves in growing steps: at least 1 MiB, and at least what it already holds. A
+  selection takes O(log n) reservations, and all are released when the statement's search
+  ends.
+- A refusal fails the statement, like every other admission refusal of a vector search.
+  Falling back to another search under memory pressure is not attempted.
+- Stage 2 holds one block's selected rows per task, as any scan reader does.
+
+## Execution statistics
+
+`EXPLAIN ANALYZE` counts both stages on the entries line:
+- stage 1: its readers, the blocks in its ranges, the blocks it reads, and the rows its filter
+  reads and passes;
+- stage 2, each search over the selection: the blocks it reads, the rows it scores, the rows it
+  returns, and its time.
 
 ## Alternatives rejected
 

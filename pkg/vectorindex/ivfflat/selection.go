@@ -16,9 +16,11 @@ package ivfflat
 
 import (
 	"sync"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
@@ -46,14 +48,72 @@ type entryBlock struct {
 	lists []listRange
 }
 
+// entryBlockBytes bounds the memory of an entryBlock without its lists: 128 bytes for
+// the struct and one bit per row of a block.
+const entryBlockBytes = int64(128 + objectio.BlockMaxRows/8)
+
+// listRangeBytes is the memory of one listRange.
+const listRangeBytes = int64(16)
+
+// selectionLedger reserves with the CN memory admission the bytes a selection holds.
+// Each reservation is at least vectorindex.FilterMaskAdmissionBytes and at least the
+// bytes already reserved.
+type selectionLedger struct {
+	admission docfilter.MemoryAdmission
+	mu        sync.Mutex
+	used      int64
+	reserved  int64
+	releases  []func()
+}
+
+// charge adds bytes to the selection's memory, reserving more when it exceeds the
+// reservation. A refusal is a *docfilter.MemoryAdmissionError.
+func (l *selectionLedger) charge(bytes int64) error {
+	if l.admission == nil || bytes <= 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.used+bytes <= l.reserved {
+		l.used += bytes
+		return nil
+	}
+	ask := max(l.used+bytes-l.reserved, l.reserved, vectorindex.FilterMaskAdmissionBytes)
+	release, err := docfilter.AcquireMemory(l.admission, ask)
+	if err != nil {
+		return err
+	}
+	l.used += bytes
+	l.reserved += ask
+	if release != nil {
+		l.releases = append(l.releases, release)
+	}
+	return nil
+}
+
+func (l *selectionLedger) release() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, release := range l.releases {
+		release()
+	}
+	l.releases, l.used, l.reserved = nil, 0, 0
+}
+
 // entrySelection is the entries of an index version that pass the filters.
 // Its memory batches hold selectColumns, the entry column and the row id.
 type entrySelection struct {
 	reader sqlexec.RelationSelection
 	mp     *mpool.MPool
+	ledger selectionLedger
 	blocks []*entryBlock
 	memory []*batch.Batch
 	count  uint64
+}
+
+// selectionSearchRecorder takes the stats of one search over a selection.
+type selectionSearchRecorder interface {
+	recordSearch(blocksRead, rowsScored, outputRows uint64, elapsed time.Duration)
 }
 
 // selectColumns are the columns stage 1 reads: entryScanColumns without the entry
@@ -74,6 +134,7 @@ func (sel *entrySelection) Close() {
 		bat.Clean(sel.mp)
 	}
 	sel.blocks, sel.memory = nil, nil
+	sel.ledger.release()
 	if sel.reader != nil {
 		sel.reader.Close()
 		sel.reader = nil
@@ -119,6 +180,7 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 	}
 	parts := make([]part, parallel+1)
 	sel := &entrySelection{mp: mp}
+	sel.ledger.admission = docfilter.AdmissionForService(sqlproc.Proc.GetService())
 	defer func() {
 		if err != nil {
 			for i := range parts {
@@ -143,12 +205,18 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 			rows := bat.RowCount()
 			p.count += uint64(rows)
 			if info == nil {
+				if chargeErr := sel.ledger.charge(int64(bat.Size())); chargeErr != nil {
+					return chargeErr
+				}
 				dup, dupErr := bat.Dup(mp)
 				if dupErr != nil {
 					return dupErr
 				}
 				p.memory = append(p.memory, dup)
 				return nil
+			}
+			if chargeErr := sel.ledger.charge(entryBlockBytes); chargeErr != nil {
+				return chargeErr
 			}
 			block := &entryBlock{info: info}
 			if initErr := block.rows.InitWithSize(objectio.BlockMaxRows, mp); initErr != nil {
@@ -166,7 +234,7 @@ func (idx *IvfflatSearchIndex[T]) selectEntries(
 				}
 				block.lists = append(block.lists, listRange{centroid: centroids[i], start: offset, end: offset + 1})
 			}
-			return nil
+			return sel.ledger.charge(int64(cap(block.lists)) * listRangeBytes)
 		},
 	})
 	if err != nil {
@@ -188,6 +256,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 ) (executor.Result, error) {
 	mp := sqlproc.Proc.Mp()
 	res := executor.Result{Mp: mp}
+	start := time.Now()
 	queryBytes, queryType, err := idx.entryQueryBytes(idxcfg, query)
 	if err != nil {
 		return res, err
@@ -233,6 +302,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	parallel := min(int(vectorindex.GetConcurrency(tblcfg.ThreadsSearch)), max(len(sel.blocks), 1))
 	results := make([]executor.Result, parallel)
 	errs := make([]error, parallel)
+	workerStats := make([][2]uint64, parallel)
 	for i := range results {
 		results[i].Mp = mp
 	}
@@ -269,6 +339,8 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 				if selected.IsEmpty() {
 					continue
 				}
+				workerStats[w][0]++
+				workerStats[w][1] += uint64(selected.Count())
 				bat, err := sel.reader.ReadRows(block.info, columns, &selected, mp)
 				if err != nil {
 					errs[w] = err
@@ -296,6 +368,11 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		}
 	}
 
+	var blocksRead, rowsScored uint64
+	for _, st := range workerStats {
+		blocksRead += st[0]
+		rowsScored += st[1]
+	}
 	memoryEntryPos := len(selectColumns(tblcfg.IncludeColumns))
 	for _, mem := range sel.memory {
 		bat, err := memoryEntryBatch(mem, columns, memoryEntryPos, probed, mp)
@@ -306,6 +383,7 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 		if bat == nil {
 			continue
 		}
+		rowsScored += uint64(bat.RowCount())
 		if err = score(sqlproc, bat, &res); err != nil {
 			res.Close()
 			return executor.Result{}, err
@@ -317,6 +395,9 @@ func (idx *IvfflatSearchIndex[T]) searchSelection(
 	}
 	if err = projectEntryCandidates(&res, columns, includeCols, tblcfg); err != nil {
 		return executor.Result{}, err
+	}
+	if recorder, ok := sel.reader.(selectionSearchRecorder); ok {
+		recorder.recordSearch(blocksRead, rowsScored, uint64(resultRowCount(res.Batches)), time.Since(start))
 	}
 	return res, nil
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
@@ -40,6 +41,7 @@ var _ sqlexec.RelationSelectExecutor = (*relationScanner)(nil)
 
 // relationSelection reads selected rows of the persisted blocks of one SelectRelation.
 type relationSelection struct {
+	scanner  *relationScanner
 	ctx      context.Context
 	tableDef *plan.TableDef
 	fs       fileservice.FileService
@@ -56,6 +58,10 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		return nil, moerr.NewInternalErrorNoCtx("relation select of one partition of a scan")
 	}
 	parallel := max(req.Parallel, 1)
+	var statsStart time.Time
+	if s.executionStats != nil {
+		statsStart = time.Now()
+	}
 	ctx, txn, rel, tableDef, err := s.openRelation(req.ReadPolicy, req.Schema, req.Table)
 	if err != nil {
 		return nil, err
@@ -78,6 +84,7 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 		return nil, err
 	}
 	sel := &relationSelection{
+		scanner:  s,
 		ctx:      ctx,
 		tableDef: tableDef,
 		fs:       fs,
@@ -144,14 +151,25 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 	if len(tasks) > parallel+1 {
 		return nil, moerr.NewInternalErrorNoCtxf("relation select built %d readers for %d workers", len(tasks), parallel+1)
 	}
+	var readerTopStats []objectio.IndexReaderTopStats
+	if s.executionStats != nil {
+		readerTopStats = make([]objectio.IndexReaderTopStats, len(tasks))
+		for i, t := range tasks {
+			if provider, ok := t.reader.(engine.ExplainVectorTopStatsReader); ok {
+				provider.SetExplainVectorTopStats(&readerTopStats[i])
+			}
+		}
+	}
 
 	errs := make([]error, len(tasks))
+	filterRows := make([][2]uint64, len(tasks))
 	var wg sync.WaitGroup
 	for i := range tasks {
 		wg.Add(1)
 		go func(worker int, t task) {
 			defer wg.Done()
-			errs[worker] = s.selectReaderRows(ctx, tableDef, t.reader, t.columns, t.memory, blocks, req, worker)
+			filterRows[worker][0], filterRows[worker][1], errs[worker] =
+				s.selectReaderRows(ctx, tableDef, t.reader, t.columns, t.memory, blocks, req, worker)
 		}(i, tasks[i])
 	}
 	wg.Wait()
@@ -160,11 +178,20 @@ func (s *relationScanner) SelectRelation(req sqlexec.RelationSelectRequest) (_ s
 			return nil, e
 		}
 	}
+	if s.executionStats != nil {
+		s.recordRelationExecutionStats(tableDef.TableType, relData.DataCnt(), len(tasks), 0,
+			time.Since(statsStart), readerTopStats)
+		for _, rows := range filterRows {
+			s.executionStats.StorageFilterInputRows += rows[0]
+			s.executionStats.StorageFilterOutputRows += rows[1]
+		}
+	}
 	return sel, nil
 }
 
 // selectReaderRows reads every row of reader that passes req.Filter and passes it to
-// req.Consume, one block at a time for persisted rows.
+// req.Consume, one block at a time for persisted rows. It returns the rows the filter
+// read and the rows that passed.
 func (s *relationScanner) selectReaderRows(
 	ctx context.Context,
 	tableDef *plan.TableDef,
@@ -174,21 +201,21 @@ func (s *relationScanner) selectReaderRows(
 	blocks map[types.Blockid]*objectio.BlockInfo,
 	req sqlexec.RelationSelectRequest,
 	worker int,
-) error {
+) (inputRows, outputRows uint64, err error) {
 	mp := s.proc.Mp()
 	proc := s.proc.NewContextChildProc(0)
 	defer proc.Cancel(nil)
 	if req.Filter == nil {
-		return moerr.NewInternalErrorNoCtx("relation select without a filter")
+		return 0, 0, moerr.NewInternalErrorNoCtx("relation select without a filter")
 	}
 	lateReader, late := reader.(engine.LateMaterializationReader)
 	early := relationPredicateColumns(columns, req.Filter)
 	if len(early) == 0 {
-		return moerr.NewInternalErrorNoCtx("relation select filter reads no column")
+		return 0, 0, moerr.NewInternalErrorNoCtx("relation select filter reads no column")
 	}
 	filterExecutor, err := colexec.NewExpressionExecutor(proc, req.Filter)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer filterExecutor.Free()
 	var keep bitmap.Bitmap
@@ -196,10 +223,11 @@ func (s *relationScanner) selectReaderRows(
 	defer keep.Free()
 	bat, err := makeRelationScanBatch(tableDef, columns, mp)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer bat.Clean(mp)
 	filter := &engine.ReaderFilterRequest{Apply: func(filtered *batch.Batch, loadedColumns []int) (engine.ReaderFilterResult, error) {
+		inputRows += uint64(filtered.RowCount())
 		return filterRelationBatchRows(proc, filterExecutor, filtered, loadedColumns, &keep)
 	}}
 	rowIDPos := len(columns) - 1
@@ -214,22 +242,24 @@ func (s *relationScanner) selectReaderRows(
 		} else {
 			end, readErr = reader.Read(ctx, columns, req.Filter, mp, bat)
 			if readErr == nil && !end && !bat.IsEmpty() {
+				inputRows += uint64(bat.RowCount())
 				readErr = filterRelationBatch(proc, filterExecutor, bat, &keep)
 			}
 		}
 		if readErr != nil {
-			return readErr
+			return inputRows, outputRows, readErr
 		}
 		if end {
-			return nil
+			return inputRows, outputRows, nil
 		}
 		rows := bat.RowCount()
 		if rows == 0 {
 			continue
 		}
+		outputRows += uint64(rows)
 		if memory {
 			if err = req.Consume(worker, nil, bat); err != nil {
-				return err
+				return inputRows, outputRows, err
 			}
 			continue
 		}
@@ -242,12 +272,12 @@ func (s *relationScanner) selectReaderRows(
 			}
 			info := blocks[*blockID]
 			if info == nil {
-				return moerr.NewInternalErrorNoCtxf("relation select row of unlisted block %s", blockID.String())
+				return inputRows, outputRows, moerr.NewInternalErrorNoCtxf("relation select row of unlisted block %s", blockID.String())
 			}
 			part := bat
 			if start != 0 || end != rows {
 				if part, err = bat.Window(start, end); err != nil {
-					return err
+					return inputRows, outputRows, err
 				}
 			}
 			err = req.Consume(worker, info, part)
@@ -255,7 +285,7 @@ func (s *relationScanner) selectReaderRows(
 				part.FreeWindow()
 			}
 			if err != nil {
-				return err
+				return inputRows, outputRows, err
 			}
 			start = end
 		}
@@ -294,6 +324,19 @@ func (sel *relationSelection) ReadRows(
 	}
 	out.SetRowCount(out.Vecs[0].Length())
 	return out, nil
+}
+
+// recordSearch adds one search over the selection to the scan's execution stats.
+func (sel *relationSelection) recordSearch(blocksRead, rowsScored, outputRows uint64, elapsed time.Duration) {
+	stats := sel.scanner.executionStats
+	if stats == nil {
+		return
+	}
+	stats.EntryBlocksRead += blocksRead
+	stats.VectorRowsScored += rowsScored
+	stats.TopKOutputRows += outputRows
+	stats.EntryOutputRows += outputRows
+	stats.EntryTimeNS += uint64(max(elapsed.Nanoseconds(), 0))
 }
 
 func (sel *relationSelection) Close() {

@@ -20,11 +20,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/bitmap"
+	"github.com/matrixorigin/matrixone/pkg/common/docfilter"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -912,6 +915,11 @@ type selectingScanner struct {
 	mu       sync.Mutex
 	reads    int
 	closed   bool
+	searches [][3]uint64
+}
+
+func (s *selectingScanner) recordSearch(blocksRead, rowsScored, outputRows uint64, _ time.Duration) {
+	s.searches = append(s.searches, [3]uint64{blocksRead, rowsScored, outputRows})
 }
 
 func (s *selectingScanner) ScanRelation(sqlexec.RelationScanRequest) (executor.Result, error) {
@@ -974,12 +982,14 @@ func (s *selectingScanner) SelectRelation(req sqlexec.RelationSelectRequest) (sq
 				s.appendEntry(bat, persisted, e, types.NewRowid(&s.infos[b].BlockID, uint32(offset)))
 			}
 		}
+		var err error
 		if bat.RowCount() > 0 {
-			if err := req.Consume(1, &s.infos[b], bat); err != nil {
-				return nil, err
-			}
+			err = req.Consume(1, &s.infos[b], bat)
 		}
 		bat.Clean(s.mp)
+		if err != nil {
+			return nil, err
+		}
 	}
 	memory := append(append(append([]string{}, req.Columns...), req.MemoryColumns...), catalog.Row_ID)
 	bat := s.newBatch(memory)
@@ -1039,16 +1049,20 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 		count     uint64
 		exact     bool
 		keys      []any
+		// blocks read, rows scored and rows returned by the search over the selection
+		searches [][3]uint64
 	}{
 		{"few entries search every list", blocks, memory, 1000, 9, true,
-			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}},
+			[]any{int64(11), int64(12), int64(7), int64(8), int64(1), int64(10)}, [][3]uint64{{2, 9, 6}}},
 		{"many entries search the probed list", blocks, memory, 100, 9, false,
-			[]any{int64(8), int64(1), int64(10), int64(3)}},
-		{"no entries return no rows", nil, nil, 1000, 0, false, []any{}},
+			[]any{int64(8), int64(1), int64(10), int64(3)}, [][3]uint64{{2, 4, 4}}},
+		{"no entries return no rows", nil, nil, 1000, 0, false, []any{}, nil},
 	} {
 		for _, threads := range []int64{1, 2} {
 			t.Run(fmt.Sprintf("%s threads=%d", tc.name, threads), func(t *testing.T) {
 				proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+				admission := &generationAdmission{}
+				setTestMemoryAdmission(t, proc.GetService(), admission)
 				scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: tc.blocks, memory: tc.memory}
 				sqlproc := sqlexec.NewSqlProcess(proc)
 				sqlproc.RelationScanner = scanner
@@ -1085,10 +1099,75 @@ func TestIvfflatSearchAutoExactSelectsOnceThenSearchesTheSelection(t *testing.T)
 				require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
 				if tc.count == 0 {
 					require.Zero(t, scanner.reads)
+					require.Zero(t, admission.held)
+				} else {
+					require.Equal(t, vectorindex.FilterMaskAdmissionBytes, admission.held)
 				}
+				require.Equal(t, tc.searches, scanner.searches)
 				auto.Release()
 				require.True(t, scanner.closed)
+				require.Zero(t, admission.held)
 			})
 		}
 	}
+}
+
+func setTestMemoryAdmission(t *testing.T, service string, admission docfilter.MemoryAdmission) {
+	rt := moruntime.ServiceRuntime(service)
+	require.NotNil(t, rt)
+	old, exists := rt.GetGlobalVariables(moruntime.CNMemoryThrottler)
+	rt.SetGlobalVariables(moruntime.CNMemoryThrottler, admission)
+	t.Cleanup(func() {
+		if exists {
+			rt.SetGlobalVariables(moruntime.CNMemoryThrottler, old)
+		} else {
+			rt.CompareAndDeleteGlobalVariables(moruntime.CNMemoryThrottler, admission)
+		}
+	})
+}
+
+func TestIvfflatSelectionMemoryAdmission(t *testing.T) {
+	t.Run("reservations grow by doubling and are released together", func(t *testing.T) {
+		admission := &generationAdmission{}
+		ledger := selectionLedger{admission: admission}
+		chunk := vectorindex.FilterMaskAdmissionBytes
+		require.NoError(t, ledger.charge(10))
+		require.Equal(t, chunk, admission.held)
+		require.NoError(t, ledger.charge(chunk-10))
+		require.Equal(t, 1, admission.calls)
+		require.NoError(t, ledger.charge(1))
+		require.Equal(t, 2*chunk, admission.held)
+		require.NoError(t, ledger.charge(5*chunk))
+		require.Equal(t, 3, admission.calls)
+		require.Equal(t, 6*chunk+1, admission.held)
+		ledger.release()
+		require.Zero(t, admission.held)
+	})
+	t.Run("a refusal fails the search and releases the selection", func(t *testing.T) {
+		proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+		admission := &generationAdmission{denyAt: 1}
+		setTestMemoryAdmission(t, proc.GetService(), admission)
+		entry := selectEntry{centroid: 10, pk: 1, vec: []float32{1, 0}, pass: true}
+		scanner := &selectingScanner{t: t, mp: proc.Mp(), blocks: [][]selectEntry{{entry}}, memory: []selectEntry{entry}}
+		sqlproc := sqlexec.NewSqlProcess(proc)
+		sqlproc.RelationScanner = scanner
+		sqlproc.IndexReaderParam = &plan.IndexReaderParam{OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}}}
+		include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+		require.NoError(t, err)
+		idxcfg := vectorindex.IndexConfig{}
+		idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+		idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+		tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1", IncludeColumns: []string{"category"}, ThreadsSearch: 1}
+		auto := &vectorindex.IvfAutoExact{Selectivity: 0.01, TableRows: 1000}
+		idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+		_, _, err = idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 0}, vectorindex.RuntimeConfig{
+			Limit: 1, Probe: 1, SearchCursor: &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10}},
+			IvfRoutePrepared: true, PushdownFilters: []*plan.Expr{include}, AutoExact: auto,
+		}, 1)
+		var refused *docfilter.MemoryAdmissionError
+		require.ErrorAs(t, err, &refused)
+		require.Nil(t, auto.Selection)
+		require.Zero(t, admission.held)
+		require.Zero(t, scanner.reads)
+	})
 }
