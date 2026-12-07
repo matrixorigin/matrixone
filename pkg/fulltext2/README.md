@@ -350,7 +350,7 @@ term "quick" → docs {2, 5, 8, 40}          term "brown" → docs {5, 8, 9}
 term "fox"   → docs {8, 60}                 (doc 8 = "quick brown fox", doc 5 = "quick brown …")
 ```
 
-### Exact phrase (NL mode) — `SearchPhrase` → `matchPhraseCursor` (`search.go`)
+### Phrase (NL mode) — `SearchPhrase` → `visitPhrase` (`search.go`)
 
 Conjunctive, anchored on the **rarest** slot, then a byte-offset positional verify. Cursors are
 forced to *converge* on the anchor's current doc — the opposite of WAND.
@@ -367,8 +367,10 @@ forced to *converge* on the anchor's current doc — the opposite of WAND.
 
 So `AGAINST('brown fox')` matches doc 8 ("brown fox") but **not** a doc containing "fox … brown"
 out of order — the offset check (`phraseSlot.off`) is what makes it a phrase, not a bag. Positions
-are decoded **only** for docs that survive the doc-level intersection; `boundedTopK` keeps the
-top-k without materializing all matches. (This is also the only mode that reads positions.)
+are decoded **only** for docs that survive the doc-level intersection. A prefix slot merges
+the ordered postings of its matching terms with a min-heap of compact cursors. A lone prefix
+uses document presence as TF and skips position decoding. Segment workers count live matches
+before applying WHERE and share a single Top-K heap. Final results resolve PK and INCLUDE values.
 
 ### Boolean AND / MUST / MUST-NOT — `searchBooleanFull` (`boolean.go`)
 
@@ -585,7 +587,8 @@ build memory regardless of document shape.
 | `stream.go` | no-LIMIT streaming WAND (`streamWAND`, `StreamQuery`, `StreamBagOfWords`) |
 | `query.go` | `SearchQuery` dispatch, `SearchBagOfWords`, boolean-query build, phrase slots |
 | `boolean.go` | boolean operator tree (`clause`, `clauseKind`), boolean evaluation |
-| `search.go` | phrase evaluation, per-segment scoring glue, `boundedTopK` |
+| `search.go` | phrase evaluation, per-segment scoring, shared phrase Top-K heap |
+| `phrase_prefix.go` | prefix-slot posting cursors and ordered union |
 | `membership.go` | WHERE-prefilter + liveness `Membership` adapters |
 | `include_predicate.go` | in-index INCLUDE-column predicate → `Membership` (`= < > BETWEEN IN`, prefix/`LIKE`, 3-valued NULL) |
 | `pkcodec.go` | typed pk / INCLUDE value encode/decode (integer family dense fixed-width; varchar/char varlena `[len][value]`) |
