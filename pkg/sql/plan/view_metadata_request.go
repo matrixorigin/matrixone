@@ -139,10 +139,17 @@ func DescribeViewMetadataCandidate(ctx context.Context, database, name string, s
 	}
 	_, definitionFailure := err.(*viewSchemaDefinitionError)
 	err = unwrapViewSchemaDefinitionError(err)
-	invalid := definitionFailure && (moerr.IsMoErrCode(err, moerr.ErrNoDB) ||
-		moerr.IsMoErrCode(err, moerr.ErrBadDB) || moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
-		moerr.IsMoErrCode(err, moerr.ErrBadFieldError))
-	return result, invalid, err
+	return result, definitionFailure && IsInvalidViewDefinitionError(err), err
+}
+
+// IsInvalidViewDefinitionError classifies binding failures, not authorization
+// or root lookup failures which may use the same error codes.
+func IsInvalidViewDefinitionError(err error) bool {
+	return moerr.IsMoErrCode(err, moerr.ErrBadView) ||
+		moerr.IsMoErrCode(err, moerr.ErrNoDB) ||
+		moerr.IsMoErrCode(err, moerr.ErrBadDB) ||
+		moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
+		moerr.IsMoErrCode(err, moerr.ErrBadFieldError)
 }
 
 func viewMetadataDependencyRefs(dependencies []ViewDependency, accountID uint32) []*ObjectRef {

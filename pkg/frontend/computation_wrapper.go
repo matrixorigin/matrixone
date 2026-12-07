@@ -1559,7 +1559,7 @@ func initExecuteStmtParamWithResolverInSession(
 	// The direct-user exception is a binding-time decision. A procedure can
 	// execute its caller's retained handle in a background session, so its
 	// cached logical plan must not cross that execution-scope boundary.
-	rebuildEveryExecute := !planReuse(false, executionPlan, preparedLogicalPlan).reusable ||
+	rebuildEveryExecute := !preparedLogicalPlanReusable(prepareStmt.PrepareStmt, executionPlan) ||
 		prepareStmt.directIndexReadAdmitted && executionSes.IsBackgroundSession()
 	schemaChanged, schemasValidated, err := validateCapturedPrepareSchemas(
 		owner.GetAccountId(), preparePlan.GetSchemas(), resolve, planningContext, catalogCache,
@@ -2795,7 +2795,7 @@ func preparedJSONConcreteTypeAllowed(
 	case types.T_char, types.T_varchar, types.T_text:
 		return false
 	default:
-		return true
+		return !concreteType.IsRune() // a RuneX is a CHAR(N) / VARCHAR(N)
 	}
 }
 
@@ -3084,7 +3084,14 @@ func normalizeMemberOfUserParam(arg *plan.Expr, param any) (any, error) {
 	if !ok {
 		return param, nil
 	}
-	return types.ParseEnumIndex(arg.Typ.Enumvalues, index)
+	if index == 0 {
+		return "", nil
+	}
+	members, err := types.DecodeEnumMembers(arg.Typ.Enumvalues, arg.Typ.GetEnumEncoding())
+	if err != nil {
+		return nil, err
+	}
+	return members.Value(index)
 }
 
 func isInetNtoaTemporalOrJSONSourceType(typ types.Type) bool {

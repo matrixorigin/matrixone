@@ -303,16 +303,25 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	readMembership := func() (*dragonboat.Membership, error) {
 		return s1.store.nh.SyncGetShardMembership(ctx, 1)
 	}
+	// A leader that steps down discards pending read-index requests without
+	// failing them. Each Eventually probe gets its own deadline, so a stranded
+	// read fails one probe instead of blocking every later probe until the
+	// test-wide deadline.
+	probeMembership := func(s *Service) (*dragonboat.Membership, error) {
+		probeCtx, probeCancel := context.WithTimeout(ctx, time.Second)
+		defer probeCancel()
+		return s.store.nh.SyncGetShardMembership(probeCtx, 1)
+	}
 	var membership *dragonboat.Membership
 	require.Eventually(t, func() bool {
 		var err error
-		membership, err = readMembership()
+		membership, err = probeMembership(s1)
 		return err == nil && len(membership.Nodes) == 2
 	}, 5*time.Second, 20*time.Millisecond)
 	require.NoError(t, s1.store.addNonVotingReplica(1, 3, s3.ID(), membership.ConfigChangeID))
 	require.NoError(t, s3.store.startNonVotingReplica(1, 3, nil, true))
 	require.Eventually(t, func() bool {
-		current, err := readMembership()
+		current, err := probeMembership(s1)
 		return err == nil && current.NonVotings[3] == s3.ID()
 	}, 5*time.Second, 20*time.Millisecond)
 	committed, _, err := getCommittedShardMembership(ctx, "", cfg1.LogServiceServiceAddr(), 1)
@@ -325,7 +334,7 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 		require.ErrorIs(t, stopErr, dragonboat.ErrShardNotFound)
 	}
 	require.Eventually(t, func() bool {
-		current, readErr := readMembership()
+		current, readErr := probeMembership(s1)
 		return readErr == nil && current.NonVotings[3] == ""
 	}, 5*time.Second, 20*time.Millisecond)
 	membership, err = readMembership()
@@ -333,7 +342,7 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	require.NoError(t, s1.store.addReplica(1, 4, s3.ID(), membership.ConfigChangeID))
 	require.NoError(t, s3.store.startReplica(1, 4, nil, true))
 	require.Eventually(t, func() bool {
-		current, readErr := readMembership()
+		current, readErr := probeMembership(s1)
 		return readErr == nil && current.Nodes[4] == s3.ID()
 	}, 5*time.Second, 20*time.Millisecond)
 	require.NoError(t, s3.Close())
@@ -358,7 +367,7 @@ func TestRestartSkipsReplacedNonVotingReplicaOnSameStore(t *testing.T) {
 	require.False(t, s3c.store.localReplicaPresent(1, 3))
 	require.True(t, s3c.store.localReplicaPresent(1, 4))
 	require.Eventually(t, func() bool {
-		current, readErr := s2.store.nh.SyncGetShardMembership(ctx, 1)
+		current, readErr := probeMembership(s2)
 		return readErr == nil && current.Nodes[4] == s3c.ID()
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 100*time.Millisecond)
 }

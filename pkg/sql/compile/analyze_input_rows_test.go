@@ -23,10 +23,13 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/group"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashbuild"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/hashjoin"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/mergecte"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/shuffle"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
 
@@ -226,4 +229,47 @@ func TestDupOperatorKeepsAnalyzeIdentity(t *testing.T) {
 		require.Equal(t, int32(1), base.ParallelID, "%T", op)
 		require.Equal(t, int32(4), base.MaxParallel, "%T", op)
 	}
+}
+
+// A recursive CTE's MergeCTE pulls the anchor and every recursive member
+// through its own analyzer, so it alone counts the node's input. Its merge
+// receivers count nothing, but their time belongs to the CTE node, not node 0.
+func TestRecursiveCTECountsItsInputOnce(t *testing.T) {
+	c := NewMockCompile(t)
+	t.Cleanup(c.proc.Free)
+	c.nodeRegs = make(map[[2]int32]*process.WaitRegister)
+	c.stepRegs = make(map[int32][][2]int32)
+	const cteIdx = 3
+	query := &plan.Query{Nodes: []*plan.Node{
+		{NodeType: plan.Node_SINK},
+		{NodeType: plan.Node_SINK, RecursiveSink: true},
+		{NodeType: plan.Node_SINK, RecursiveSink: true},
+		{NodeType: plan.Node_RECURSIVE_CTE, SourceStep: []int32{0, 1, 2}},
+	}, Steps: []int32{0, 1, 2}}
+	c.anal = &AnalyzeModule{qry: query}
+	require.NoError(t, c.compileSinkScan(query, cteIdx))
+
+	scopes, err := c.compilePlanScope(2, cteIdx, query.Nodes)
+	require.NoError(t, err)
+	t.Cleanup(func() { ReleaseScopes(scopes) })
+	require.Len(t, scopes, 1)
+
+	var cte *mergecte.MergeCTE
+	receivers := 0
+	require.NoError(t, vm.HandleAllOp(scopes[0].RootOp, func(_ vm.Operator, op vm.Operator) error {
+		base := op.GetOperatorBase()
+		require.Equal(t, cteIdx, base.Idx, "%T", op)
+		switch v := op.(type) {
+		case *mergecte.MergeCTE:
+			cte = v
+		case *merge.Merge:
+			receivers++
+			require.False(t, base.IsFirst, "a merge receiver must not count the input again")
+		}
+		return nil
+	}))
+	require.NotNil(t, cte)
+	require.Equal(t, 2, receivers, "one receiver for the anchor, one for the recursive members")
+	require.True(t, cte.IsFirst, "MergeCTE counts the anchor and recursive rows")
+	require.False(t, c.anal.isFirst, "a later operator of the node must not count the input again")
 }

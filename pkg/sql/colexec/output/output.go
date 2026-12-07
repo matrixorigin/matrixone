@@ -18,6 +18,8 @@ import (
 	"bytes"
 
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/perfcounter"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -68,7 +70,7 @@ func (output *Output) Call(proc *process.Process) (vm.CallResult, error) {
 		bat := result.Batch
 
 		crs := analyzer.GetOpCounterSet()
-		err = output.Func(bat, crs)
+		err = output.send(proc, bat, crs)
 		if err != nil {
 			result.Status = vm.ExecStop
 			return result, err
@@ -114,7 +116,7 @@ func (output *Output) Call(proc *process.Process) (vm.CallResult, error) {
 				output.ctr.currentIdx = output.ctr.currentIdx + 1
 
 				crs := analyzer.GetOpCounterSet()
-				err := output.Func(bat, crs)
+				err := output.send(proc, bat, crs)
 				if err != nil {
 					result.Status = vm.ExecStop
 					return result, err
@@ -134,4 +136,50 @@ func (output *Output) Call(proc *process.Process) (vm.CallResult, error) {
 
 		panic("BUG")
 	}
+}
+
+// send hands bat to Func. Under PAD_CHAR_TO_FULL_LENGTH a RuneX CHAR column
+// is sent as its text padded to the declared length, as a CHAR column reads
+// in that mode; bat itself is left as it is.
+func (output *Output) send(proc *process.Process, bat *batch.Batch, crs *perfcounter.CounterSet) error {
+	output.freePadded(proc)
+	if bat == nil || !hasRuneChar(bat) {
+		return output.Func(bat, crs)
+	}
+	if !output.ctr.padResolved {
+		padChar, err := process.ResolvePadCharToFullLength(proc)
+		if err != nil {
+			return err
+		}
+		output.ctr.padChar, output.ctr.padResolved = padChar, true
+	}
+	if !output.ctr.padChar {
+		return output.Func(bat, crs)
+	}
+	if output.ctr.padded == nil {
+		output.ctr.padded = batch.NewWithSize(0)
+	}
+	view := output.ctr.padded
+	bat.ViewInto(view)
+	for i, vec := range bat.Vecs {
+		if vec == nil || !vec.GetType().Oid.IsRune() || vec.GetType().IsRuneVarchar() {
+			continue
+		}
+		text, err := vector.RuneTextVector(vec, true, proc.Mp())
+		if err != nil {
+			return err
+		}
+		output.ctr.paddedVecs = append(output.ctr.paddedVecs, text)
+		view.Vecs[i] = text
+	}
+	return output.Func(view, crs)
+}
+
+func hasRuneChar(bat *batch.Batch) bool {
+	for _, vec := range bat.Vecs {
+		if vec != nil && vec.GetType().Oid.IsRune() && !vec.GetType().IsRuneVarchar() {
+			return true
+		}
+	}
+	return false
 }

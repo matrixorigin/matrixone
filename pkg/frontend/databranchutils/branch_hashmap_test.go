@@ -2820,3 +2820,33 @@ func TestBranchHashmapDefaultCPUShape(t *testing.T) {
 		require.Equal(t, tc.want, bh.ShardCount())
 	}
 }
+
+// TestEncodeRuneValue: a RuneX key packs as the text of the CHAR(N) /
+// VARCHAR(N) it stands for, and its decoded form packs the same way again.
+func TestEncodeRuneValue(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ, _ := types.NewRuneType(3, true, types.CharsetUTF8)
+	runes := vector.NewVec(typ, mp)
+	text := vector.NewVec(typ.RuneStringType(), mp)
+	appendText, err := vector.TextAppender(typ, types.TextParseOptions{})
+	require.NoError(t, err)
+	for _, s := range []string{"", "a", "中é", "ab "} {
+		require.NoError(t, appendText(runes, s, mp))
+		require.NoError(t, vector.AppendBytes(text, []byte(s), false, mp))
+	}
+	for i := 0; i < runes.Length(); i++ {
+		got, want := types.NewPacker(), types.NewPacker()
+		require.NoError(t, encodeValue(got, runes, i))
+		require.NoError(t, encodeValue(want, text, i))
+		require.Equal(t, want.Bytes(), got.Bytes())
+		again := types.NewPacker()
+		require.NoError(t, encodeDecodedValue(again, typ, text.GetBytesAt(i)))
+		require.Equal(t, want.Bytes(), again.Bytes())
+		got.Close()
+		want.Close()
+		again.Close()
+	}
+	runes.Free(mp)
+	text.Free(mp)
+	require.Zero(t, mp.CurrNB())
+}

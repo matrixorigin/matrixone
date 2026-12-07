@@ -537,13 +537,25 @@ func forEachLocalOperator(scopes []*Scope, localAddress string, fn func(vm.Opera
 	}
 }
 
-func collectScopeResourceDelta(scopes []*Scope, localAddress string) resource.Delta {
-	var result resource.Delta
+// forEachLocalAnalyzer visits the analyzer of every local operator and of every
+// plan node an operator runs outside its Children (vm.PrivateAnalysis), as
+// EXPLAIN ANALYZE publishes them: each owns a disjoint part of the execution.
+func forEachLocalAnalyzer(scopes []*Scope, localAddress string, fn func(process.Analyzer)) {
 	forEachLocalOperator(scopes, localAddress, func(op vm.Operator) {
 		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			delta := analyzer.GetOpStats().ResourceDelta()
-			result.Quality |= delta.Quality | resource.MergeUsage(&result.Usage, delta.Usage)
+			fn(analyzer)
 		}
+		for _, node := range privateNodes(op) {
+			fn(node.Analyzer)
+		}
+	})
+}
+
+func collectScopeResourceDelta(scopes []*Scope, localAddress string) resource.Delta {
+	var result resource.Delta
+	forEachLocalAnalyzer(scopes, localAddress, func(analyzer process.Analyzer) {
+		delta := analyzer.GetOpStats().ResourceDelta()
+		result.Quality |= delta.Quality | resource.MergeUsage(&result.Usage, delta.Usage)
 	})
 	return result
 }

@@ -595,6 +595,20 @@ func columnDefaultValue(def *plan.Default) []byte {
 	return []byte(value)
 }
 
+// decodeColumnMetadataType decodes a catalog column type (mo_columns.atttyp)
+// for the metadata functions, as the type its DDL declared: a CHAR(N) /
+// VARCHAR(N) stored as RuneX describes itself as that CHAR / VARCHAR.
+func decodeColumnMetadataType(data []byte) (types.Type, error) {
+	// Call the concrete Unmarshal method rather than types.Decode:
+	// types.Decode takes an encoding.BinaryUnmarshaler interface, and that
+	// interface conversion would move typ to the heap on every row.
+	var typ types.Type
+	if err := typ.Unmarshal(data); err != nil {
+		return types.Type{}, err
+	}
+	return typ.DeclaredType(), nil
+}
+
 func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.FunctionResultWrapper, proc *process.Process, length int) error {
 	p1 := vector.GenerateFunctionStrParameter(parameters[0])
 	p2 := vector.GenerateFunctionFixedTypeParameter[uint8](parameters[1])
@@ -630,26 +644,24 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 		}
 	case typNormal:
 		f = func(s []byte) ([]byte, error) {
-			typ := new(types.Type)
-			err := types.Decode(s, typ)
+			typ, err := decodeColumnMetadataType(s)
 			if err != nil {
 				return nil, err
 			}
-			ts := mysqlVisibleStringFamilyName(typ)
+			ts := mysqlVisibleStringFamilyName(&typ)
 			// after decimal fix, remove this
 			if typ.Oid.IsDecimal() {
 				ts = "DECIMAL"
 			}
 			if typ.Oid == types.T_geometry || typ.Oid == types.T_geometry32 {
-				return functionUtil.QuickStrToBytes(geometryShowDataType(typ)), nil
+				return functionUtil.QuickStrToBytes(geometryShowDataType(&typ)), nil
 			}
 
 			return functionUtil.QuickStrToBytes(ts), nil
 		}
 	case typWithLen:
 		f = func(s []byte) ([]byte, error) {
-			typ := new(types.Type)
-			err := types.Decode(s, typ)
+			typ, err := decodeColumnMetadataType(s)
 			if err != nil {
 				return nil, err
 			}
@@ -658,10 +670,10 @@ func builtInMoShowVisibleBin(parameters []*vector.Vector, result vector.Function
 			// attr_enum, which represents the single empty-string member.
 			if typ.Oid == types.T_enum {
 				ret = "enum('')"
-			} else if formatted, ok := types.FormatSQLColumnType(*typ); ok {
+			} else if formatted, ok := types.FormatSQLColumnType(typ); ok {
 				ret = strings.ToLower(formatted)
 			} else if typ.Oid == types.T_geometry || typ.Oid == types.T_geometry32 {
-				ret = geometryShowColumnType(typ)
+				ret = geometryShowColumnType(&typ)
 			} else {
 				ret = fmt.Sprintf("%s(%d)", typ.String(), typ.Width)
 			}
@@ -752,8 +764,7 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 	var f func([]byte, string) ([]byte, error)
 	rs := vector.MustFunctionResult[types.Varlena](result)
 	f = func(s []byte, enumStr string) ([]byte, error) {
-		typ := new(types.Type)
-		err := types.Decode(s, typ)
+		typ, err := decodeColumnMetadataType(s)
 		if err != nil {
 			return nil, err
 		}
@@ -801,7 +812,10 @@ func builtInMoShowVisibleBinEnum(parameters []*vector.Vector, result vector.Func
 			}
 			members = types.DecodeSetValues(enumStr)
 		} else {
-			members = strings.Split(enumStr, ",")
+			members, err = types.DecodeEnumMembers(enumStr, typ.GetEnumEncoding())
+			if err != nil {
+				return nil, err
+			}
 		}
 		for i := range members {
 			members[i] = sqlquote.String(members[i])
@@ -890,31 +904,32 @@ func moShowColUnique(constraintStr string, colName string) bool {
 // columns, so an empty or NULL label argument keeps the ordinary unsigned
 // integer identity. Geometry SRID annotations and JSON array declarations
 // share the attribute storage but never under these two OIDs.
-func internalDeclaredLabelCharLength(oid types.T, declaredLabels string) (int64, bool) {
-	switch oid {
+func internalDeclaredLabelCharLength(typ types.Type, declaredLabels string) (int64, bool, error) {
+	switch typ.Oid {
 	case types.T_enum:
-		if len(declaredLabels) == 0 {
-			return 0, true
+		members, err := types.DecodeEnumMembers(declaredLabels, typ.GetEnumEncoding())
+		if err != nil {
+			return 0, false, err
 		}
 		longest := 0
-		for _, member := range strings.Split(declaredLabels, ",") {
+		for _, member := range members {
 			if width := utf8.RuneCountInString(member); width > longest {
 				longest = width
 			}
 		}
-		return int64(longest), true
+		return int64(longest), true, nil
 	case types.T_uint64:
 		members := types.DecodeSetValues(declaredLabels)
 		if len(members) == 0 {
-			return 0, false
+			return 0, false, nil
 		}
 		length := int64(len(members) - 1)
 		for _, member := range members {
 			length += int64(utf8.RuneCountInString(member))
 		}
-		return length, true
+		return length, true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // builtInInternalIndexSubPart reports the retained prefix length of one
@@ -986,8 +1001,10 @@ func declaredLabelColumn(declaredLabels vector.FunctionParameterWrapper[types.Va
 	if labelNull {
 		return false
 	}
-	_, declared := internalDeclaredLabelCharLength(oid, functionUtil.QuickBytesToStr(labels))
-	return declared
+	if oid == types.T_enum {
+		return true
+	}
+	return oid == types.T_uint64 && len(types.DecodeSetValues(functionUtil.QuickBytesToStr(labels))) > 0
 }
 
 func builtInInternalCharLength(parameters []*vector.Vector, result vector.FunctionResultWrapper, _ *process.Process, length int) error {
@@ -1005,19 +1022,18 @@ func builtInInternalCharLength(parameters []*vector.Vector, result vector.Functi
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(charLength, false); err != nil {
 							return err
 						}
@@ -1056,19 +1072,18 @@ func builtInInternalCharSize(parameters []*vector.Vector, result vector.Function
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			if hasDeclaredLabels {
 				labels, labelNull := declaredLabels.GetStrValue(i)
 				if !labelNull {
-					if charLength, ok := internalDeclaredLabelCharLength(
-						typ.Oid, functionUtil.QuickBytesToStr(labels)); ok {
+					charLength, ok, err := internalDeclaredLabelCharLength(typ, functionUtil.QuickBytesToStr(labels))
+					if err != nil {
+						return err
+					}
+					if ok {
 						if err := rs.Append(internalDeclaredLabelOctetLength(charLength), false); err != nil {
 							return err
 						}
@@ -1205,12 +1220,8 @@ func builtInInternalNumericPrecision(parameters []*vector.Vector, result vector.
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			if declaredLabelColumn(declaredLabels, hasDeclaredLabels, typ.Oid, i) {
@@ -1245,12 +1256,8 @@ func builtInInternalNumericScale(parameters []*vector.Vector, result vector.Func
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			if declaredLabelColumn(declaredLabels, hasDeclaredLabels, typ.Oid, i) {
@@ -1306,12 +1313,8 @@ func builtInInternalDatetimeScale(parameters []*vector.Vector, result vector.Fun
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			switch typ.Oid {
@@ -1339,12 +1342,8 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if !null {
-			var typ types.Type
-			// Call the concrete Unmarshal method rather than types.Decode:
-			// types.Decode takes an encoding.BinaryUnmarshaler interface, and the
-			// &typ interface conversion forces typ to escape to the heap on every
-			// row. The direct method call keeps typ on the stack.
-			if err := typ.Unmarshal(v); err != nil {
+			typ, err := decodeColumnMetadataType(v)
+			if err != nil {
 				return err
 			}
 			switch typ.Oid {
@@ -1353,6 +1352,24 @@ func builtInInternalCharacterSet(parameters []*vector.Vector, result vector.Func
 					return err
 				}
 				continue
+			case types.T_enum:
+				// ENUM carries its member collation in the same native type header,
+				// but zero denotes a physical value without a declared domain.
+				var identity int64
+				switch uint32(typ.Charset) {
+				case types.EnumCollationUTF8Bin:
+					identity = 1
+				case types.EnumCollationGeneralCI:
+					identity = 3
+				case types.EnumCollationUTF8MB4UnicodeCI:
+					identity = 5
+				}
+				if identity != 0 {
+					if err := rs.Append(identity, false); err != nil {
+						return err
+					}
+					continue
+				}
 			case types.T_varchar, types.T_char, types.T_text, types.T_datalink:
 				identity := int64(0)
 				switch typ.Charset {
@@ -1983,6 +2000,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 
 	op := newOpBuiltInRegexp()
 	generalTime := NewGeneralTime()
+	parseCtx := make(map[string]int)
 	for i := uint64(0); i < uint64(length); i++ {
 		v, null := p1.GetStrValue(i)
 		if null {
@@ -2001,7 +2019,7 @@ func builtInMoLogDate(parameters []*vector.Vector, result vector.FunctionResultW
 				}
 			} else {
 				generalTime.ResetTime()
-				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask)
+				success, _ := coreStrToDate(proc.Ctx, generalTime, parsedInput, formatMask, parseCtx)
 				if success && types.ValidDate(int32(generalTime.year), generalTime.month, generalTime.day) {
 					val := types.DateFromCalendar(int32(generalTime.year), generalTime.month, generalTime.day)
 					if err = rs.Append(val, false); err != nil {
@@ -3869,6 +3887,13 @@ func getPackFunWithPhysical(v *vector.Vector, physicalKey bool) (func(v *vector.
 			ps.EncodeStringType(val)
 		}, nil
 	}
+	if v.GetType().Oid.IsRune() {
+		// A RuneX value packs as its text, the key of the CHAR / VARCHAR it
+		// stands for. RuneX collations are bytewise: no physical key form.
+		return func(v *vector.Vector, idx int, ps *types.Packer) {
+			ps.EncodeRawRune(v.GetRawBytesAt(idx))
+		}, nil
+	}
 
 	return nil, moerr.NewInternalErrorNoCtxf("not supported type %s", v.GetType().String())
 }
@@ -4391,6 +4416,23 @@ func serialHelper(v *vector.Vector, bitMap *nulls.Nulls, ps []*types.Packer, isF
 				ps[i].EncodeStringType(serialStringValue(*v.GetType(), vs[i], physicalKey))
 			}
 		}
+	default:
+		if !v.GetType().Oid.IsRune() {
+			return
+		}
+		// A RuneX value packs as its text, the key of the CHAR / VARCHAR it
+		// stands for.
+		for i, n := 0, v.Length(); i < n; i++ {
+			if v.IsNull(uint64(i)) {
+				if isFull {
+					ps[i].EncodeNull()
+				} else {
+					bitMap.Add(uint64(i))
+				}
+				continue
+			}
+			ps[i].EncodeRawRune(v.GetRawBytesAt(i))
+		}
 	}
 }
 
@@ -4498,6 +4540,9 @@ func builtInSerialExtract(parameters []*vector.Vector, result vector.FunctionRes
 		types.T_datalink:
 		rs := vector.MustFunctionResult[types.Varlena](result)
 		return serialExtractForString(p1, p2, rs, proc, length)
+	}
+	if resTyp.Oid.IsRune() {
+		return serialExtractRunes(p1, p2, *resTyp, result, proc, length)
 	}
 	return moerr.NewInternalErrorf(proc.Ctx, "not supported type %s", resTyp.String())
 
@@ -4613,6 +4658,22 @@ func serialExtractCheckCell(typ *types.Type, value []byte) error {
 		return moerr.NewArrayDefMismatchNoCtx(int(typ.Width), c.Dim)
 	}
 	return nil
+}
+
+// serialExtractRunes extracts RuneX values, which serial packs as the text of
+// the CHAR / VARCHAR they stand for: as that string, then packed.
+func serialExtractRunes(p1 vector.FunctionParameterWrapper[types.Varlena],
+	p2 vector.FunctionParameterWrapper[int64], resTyp types.Type,
+	result vector.FunctionResultWrapper, proc *process.Process, length int) error {
+	str := vector.NewFunctionResultWrapper(resTyp.RuneStringType(), proc.Mp())
+	defer str.Free()
+	if err := str.PreExtendAndReset(length); err != nil {
+		return err
+	}
+	if err := serialExtractForString(p1, p2, vector.MustFunctionResult[types.Varlena](str), proc, length); err != nil {
+		return err
+	}
+	return stringsToRunes(str.GetResultVector(), resTyp, result, length)
 }
 
 func serialExtractForString(p1 vector.FunctionParameterWrapper[types.Varlena],

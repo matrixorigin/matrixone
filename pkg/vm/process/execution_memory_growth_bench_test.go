@@ -98,8 +98,15 @@ func benchmarkGroupGrowthBudgetPerChunk(b *testing.B, mode string, workers, work
 							}
 						}
 						// The recovery floor is exact, so every chunk which adds
-						// groups raises it.
-						if err := w.recovery.EnsureCapacity(floor); err != nil {
+						// groups raises it. cached-limit raises it in steps, as
+						// the group operator does, drawing on recovery slack.
+						var err error
+						if mode == "budget" {
+							err = w.recovery.EnsureCapacity(floor)
+						} else {
+							err = w.recovery.EnsureCapacityInSteps(floor, 64<<10)
+						}
+						if err != nil {
 							panic(err)
 						}
 						sink += growthBenchWork(workIterations)

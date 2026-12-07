@@ -2013,8 +2013,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 		name == "fulltext2_search_df_cutoff" || name == "fulltext2_threads_search" || name == "fulltext_bloom_filter_pushdown" ||
 		name == "join_spill_mem" || name == "agg_spill_mem" || name == "sort_spill_mem"
 	foreignKeyChecks := name == "foreign_key_checks"
+	selectLimit := name == plan2.SQLSelectLimitVariable
 	var oldPlanDependency interface{}
-	if planDependencyVariable || foreignKeyChecks {
+	if planDependencyVariable || foreignKeyChecks || selectLimit {
 		oldValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2085,7 +2086,7 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 	if err == nil && name == "sql_mode" {
 		ses.updateSqlModeNoAutoValueOnZero(val)
 	}
-	if err == nil && (planDependencyVariable || foreignKeyChecks) {
+	if err == nil && (planDependencyVariable || foreignKeyChecks || selectLimit) {
 		newValue, getErr := ses.GetSessionSysVar(name)
 		if getErr != nil {
 			return getErr
@@ -2095,7 +2096,9 @@ func (ses *Session) setSessionSysVar(ctx context.Context, name string, val inter
 			return getErr
 		}
 		if oldPlanDependency != newValue {
-			if foreignKeyChecks {
+			if selectLimit {
+				ses.invalidateStaticSelectLimitSpecializations()
+			} else if foreignKeyChecks {
 				ses.invalidateForeignKeyDeletePlans()
 			} else {
 				ses.invalidateCachedPlans(true)

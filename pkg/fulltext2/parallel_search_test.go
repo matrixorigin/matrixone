@@ -104,21 +104,37 @@ func TestSearchBooleanParallelMatchesSerial(t *testing.T) {
 }
 
 func TestFanOutReRaisesWorkerPanicOnCaller(t *testing.T) {
-	order := []int{0, 1, 2, 3, 4, 5, 6, 7}
-	var ran [8]atomic.Bool
+	order := []int{7, 3, 1, 5, 0, 2, 6, 4}
+	var visited []int
 	require.PanicsWithValue(t, "segment 3", func() {
-		fanOut(order, 3, func(si int) {
-			ran[si].Store(true)
+		fanOut(order, 1, func(_, si int) {
+			visited = append(visited, si)
 			if si == 3 {
 				panic("segment 3")
 			}
 		})
 	})
+	require.Equal(t, order, visited, "the same worker must continue after a panic")
+
+	var ran [8]atomic.Int32
+	var invalidWorker atomic.Bool
+	require.PanicsWithValue(t, "segment 3", func() {
+		fanOut(order, 3, func(w, si int) {
+			if w < 0 || w >= 3 {
+				invalidWorker.Store(true)
+			}
+			ran[si].Add(1)
+			if si == 3 {
+				panic("segment 3")
+			}
+		})
+	})
+	require.False(t, invalidWorker.Load())
 	for si := range ran {
-		require.True(t, ran[si].Load(), "segment %d must still run", si)
+		require.Equal(t, int32(1), ran[si].Load(), "segment %d must run once", si)
 	}
 
 	var sum atomic.Int64
-	fanOut(order, 2, func(si int) { sum.Add(int64(si)) })
+	fanOut(order, 2, func(_, si int) { sum.Add(int64(si)) })
 	require.Equal(t, int64(28), sum.Load())
 }

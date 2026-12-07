@@ -131,6 +131,9 @@ func (s *Segment) SearchBoolean(q BoolQuery, algo ScoreAlgo, k int, allow Member
 	if terms, ok := disjunctiveTerms(q); ok {
 		return s.searchWAND(terms, algo, k, allow, gs), nil
 	}
+	if isDAATBoolean(q) {
+		return s.searchBooleanDAAT(q, algo, k, allow, gs), nil
+	}
 	return s.searchBooleanFull(q, algo, k, allow, gs)
 }
 

@@ -164,10 +164,12 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		if preCtx == nil {
 			return nodeID, moerr.NewInternalErrorNoCtx("cannot rebuild adaptive PRE vector context")
 		}
-		preRoot, err = branches.pre(preRoot, preCtx, make(map[[2]int32]*plan.Expr))
+		preMap := make(map[[2]int32]*plan.Expr)
+		preRoot, err = branches.pre(preRoot, preCtx, preMap)
 		if err != nil {
 			return nodeID, err
 		}
+		builder.replaceColumnsInSubtree(preRoot, preMap)
 	}
 	for key, expr := range postMap {
 		idxColMap[key] = expr
@@ -197,6 +199,27 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		}
 	}
 	return builder.appendNode(adaptive, ctx), nil
+}
+
+// replaceColumnsInSubtree applies m to every node of the subtree rooted at root.
+func (builder *QueryBuilder) replaceColumnsInSubtree(root int32, m map[[2]int32]*plan.Expr) {
+	if len(m) == 0 {
+		return
+	}
+	visited := make(map[int32]struct{})
+	var walk func(int32)
+	walk = func(id int32) {
+		if _, ok := visited[id]; ok || id < 0 || int(id) >= len(builder.qry.Nodes) {
+			return
+		}
+		visited[id] = struct{}{}
+		node := builder.qry.Nodes[id]
+		for _, child := range node.Children {
+			walk(child)
+		}
+		replaceColumnsForNode(node, m)
+	}
+	walk(root)
 }
 
 // buildAdaptiveModeTop builds mode=auto for an algorithm whose plan rewrite is branch:

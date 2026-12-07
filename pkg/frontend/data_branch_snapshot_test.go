@@ -241,6 +241,7 @@ func newHistoricalLineageBackgroundExec(
 	bh.sql2result[historicalAlterLineageEdgeSQL()] = historicalLineageTestResult(edgeRows, 6)
 	bh.sql2result[historicalSnapshotSourceSQL()] = historicalLineageTestResult(snapshotRows, 6)
 	bh.sql2result[historicalPitrSourceSQL()] = historicalLineageTestResult(pitrRows, 7)
+	bh.sql2result[databranchutils.LineageSnapshotAccountsSQL([]string{"acc"})] = historicalLineageTestResult(nil, 1)
 	return bh
 }
 
@@ -261,6 +262,7 @@ func TestCompactHistoricalAlterLineageWithBH(t *testing.T) {
 		historicalAlterLineageEdgeSQL(),
 		historicalSnapshotSourceSQL(),
 		historicalPitrSourceSQL(),
+		databranchutils.LineageSnapshotAccountsSQL([]string{"acc"}),
 		"delete from mo_catalog.mo_snapshots where kind = 'branch' and sname in ('__mo_branch_2')",
 		"delete from mo_catalog.mo_branch_metadata where table_id in (2) and (level = 'alter' or level like 'alter:%' or level = 'truncate' or level like 'truncate:%')",
 	}, bh.executedSQLs)

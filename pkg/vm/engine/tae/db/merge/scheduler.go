@@ -84,6 +84,11 @@ func (r *mergeTask) String() string {
 	)
 }
 
+type pendingObjectOps struct {
+	table catalog.MergeTable
+	count int
+}
+
 type MergeScheduler struct {
 	// determine the checking order of tables
 	pq todoPQ
@@ -101,6 +106,13 @@ type MergeScheduler struct {
 
 	msgChan      chan *MMsg
 	bootstrapMsg *MMsg
+
+	// Object-change notifications are coalesced by table. Producers never wait
+	// for the scheduler while holding catalog locks. Pending state intentionally
+	// survives Stop/Start, matching messages left in msgChan across generations.
+	objectOpsMu      sync.Mutex
+	pendingObjectOps map[uint64]pendingObjectOps
+	objectWake       chan struct{}
 
 	pad            *launchPad
 	defaultTrigger *MMsgTaskTrigger
@@ -125,8 +137,10 @@ func NewMergeScheduler(
 		supps:           make(map[uint64]*todoSupporter),
 		pendingOneShots: make(map[*todoSupporter]struct{}),
 
-		stopRecv: make(chan struct{}, 1),
-		msgChan:  make(chan *MMsg, 4096),
+		stopRecv:         make(chan struct{}, 1),
+		msgChan:          make(chan *MMsg, 4096),
+		pendingObjectOps: make(map[uint64]pendingObjectOps),
+		objectWake:       make(chan struct{}, 1),
 
 		pad:            newLaunchPad(clock),
 		defaultTrigger: DefaultTrigger.Clone(),
@@ -214,13 +228,38 @@ func (a *MergeScheduler) OnCreateTableCommit(table catalog.MergeTable) {
 }
 
 func (a *MergeScheduler) OnCreateNonAppendObject(table catalog.MergeTable) {
-	a.sendMsgForGeneration(a.generation.Load(), &MMsg{
-		Kind: MMsgKindTableChange,
-		Value: MMsgTableChange{
-			Table:     table,
-			ObjChange: true,
-		},
-	})
+	if table.IsCreateRolledBack() {
+		return
+	}
+	a.objectOpsMu.Lock()
+	if a.pendingObjectOps == nil {
+		a.pendingObjectOps = make(map[uint64]pendingObjectOps)
+	}
+	pending := a.pendingObjectOps[table.ID()]
+	pending.table = table
+	pending.count++
+	a.pendingObjectOps[table.ID()] = pending
+	a.objectOpsMu.Unlock()
+
+	// Coalesced notifications need a wake-up, not one queue slot per object.
+	// A nil channel (manually constructed scheduler) is deliberately a no-op.
+	select {
+	case a.objectWake <- struct{}{}:
+	default:
+	}
+}
+
+// OnCreateTableRollback drops pending operations for a table creation that
+// will never register. The wake also makes an in-flight drain re-check the
+// terminal state instead of re-queueing a stale snapshot.
+func (a *MergeScheduler) OnCreateTableRollback(table catalog.MergeTable) {
+	a.objectOpsMu.Lock()
+	delete(a.pendingObjectOps, table.ID())
+	a.objectOpsMu.Unlock()
+	select {
+	case a.objectWake <- struct{}{}:
+	default:
+	}
 }
 
 func (a *MergeScheduler) OnMergeDone(table catalog.MergeTable, esize int) {
@@ -953,6 +992,7 @@ func (a *MergeScheduler) handleMainLoop(
 	a.fallbackSchedVacuumCheck(generation)
 
 	for {
+		a.drainPendingObjectOps()
 
 		now := a.clock.Now()
 		nextReadyAt := never
@@ -1033,6 +1073,9 @@ func (a *MergeScheduler) handleMainLoop(
 		// continue the loop
 		case <-vacuumCheckTicker.Chan():
 			a.fallbackSchedVacuumCheck(generation)
+		case <-a.objectWake:
+			// Drain at the top of the next iteration, before scheduling table work.
+			continue
 		case msg := <-a.msgChan:
 			a.dispatchMsg(generation, msg)
 			drained := false
@@ -1281,6 +1324,9 @@ func (a *MergeScheduler) handleSwitch(msg MMsgSwitch) {
 }
 
 func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
+	// A query is also a scheduling barrier: counts completed before its message
+	// was queued must be visible in the answer, not after a later loop iteration.
+	a.drainPendingObjectOps()
 	answer := &QueryAnswer{
 		GlobalAutoMergeOn: !a.allPaused,
 		MsgQueueLen:       len(a.msgChan),
@@ -1310,10 +1356,14 @@ func (a *MergeScheduler) handleQuery(msg MMsgQuery) {
 }
 
 func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
+	if table.IsCreateRolledBack() {
+		return
+	}
 	if supp := a.supps[table.ID()]; supp != nil {
 		// ALTER commits publish a new table projection under the same ID.
 		// Preserve the queue, in-flight accounting and one-shot retries.
 		supp.todo.table = table
+		a.applyPendingObjectOps(table)
 		return
 	}
 	todo := &todoItem{
@@ -1329,6 +1379,22 @@ func (a *MergeScheduler) handleAddTable(table catalog.MergeTable) {
 		lastMergeTime: a.clock.Now().Add(-ago),
 	}
 	heap.Push(&a.pq, todo)
+	a.applyPendingObjectOps(table)
+}
+
+// applyPendingObjectOps joins object notifications that arrived before the
+// table registration message. The main loop owns both paths, so taking and
+// applying the pending entry cannot duplicate a concurrent drain.
+func (a *MergeScheduler) applyPendingObjectOps(table catalog.MergeTable) {
+	a.objectOpsMu.Lock()
+	pending, ok := a.pendingObjectOps[table.ID()]
+	if ok {
+		delete(a.pendingObjectOps, table.ID())
+	}
+	a.objectOpsMu.Unlock()
+	if ok {
+		a.handleObjectOpsN(table, pending.count)
+	}
 }
 
 func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
@@ -1353,18 +1419,77 @@ func (a *MergeScheduler) handleConfig(msg MMsgConfig) {
 }
 
 func (a *MergeScheduler) handleObjectOps(table catalog.MergeTable) {
-	if supp := a.supps[table.ID()]; supp != nil {
-		supp.objectOperations++
-		if supp.objectOperations > objectOpsTriggerThreshold {
-			supp.objectOperations = 0
-			base := a.baseInterval
-			// bring the table to the top of the priority queue
-			nextEvent := a.clock.Now().Add(base)
-			if supp.nextDue > base || supp.todo.readyAt.After(nextEvent) {
-				supp.nextDue = base
-				a.pq.Update(supp.todo, nextEvent)
-			}
+	a.handleObjectOpsN(table, 1)
+}
+
+// handleObjectOpsN is equivalent to count calls to handleObjectOps. Multiple
+// threshold crossings need only one priority update: the final counter and
+// ready time are identical, while the work no longer scales with object count.
+func (a *MergeScheduler) handleObjectOpsN(table catalog.MergeTable, count int) {
+	if count <= 0 {
+		return
+	}
+	supp := a.supps[table.ID()]
+	if supp == nil {
+		return
+	}
+	total := supp.objectOperations + count
+	if total <= objectOpsTriggerThreshold {
+		supp.objectOperations = total
+		return
+	}
+	supp.objectOperations = total % (objectOpsTriggerThreshold + 1)
+	base := a.baseInterval
+	nextEvent := a.clock.Now().Add(base)
+	if supp.nextDue > base {
+		supp.nextDue = base
+	}
+	// Object pressure may advance scheduling, but must never postpone an
+	// earlier manual or policy trigger handled while these counts were pending.
+	if supp.todo.readyAt.After(nextEvent) {
+		a.pq.Update(supp.todo, nextEvent)
+	}
+}
+
+// drainPendingObjectOps transfers an atomic snapshot of producer-owned pending
+// state to the main loop. Producers can continue adding to the new map while
+// this snapshot is applied, so no wake-up or object operation is lost.
+func (a *MergeScheduler) drainPendingObjectOps() {
+	a.objectOpsMu.Lock()
+	if len(a.pendingObjectOps) == 0 {
+		a.objectOpsMu.Unlock()
+		return
+	}
+	pending := a.pendingObjectOps
+	a.pendingObjectOps = make(map[uint64]pendingObjectOps, len(pending))
+	a.objectOpsMu.Unlock()
+	deferred := make([]pendingObjectOps, 0)
+	for _, change := range pending {
+		if a.supps[change.table.ID()] == nil &&
+			!change.table.HasDropCommitted() &&
+			!change.table.IsCreateRolledBack() {
+			// The table registration message may still be queued behind this
+			// object notification. Retain the count for handleAddTable instead
+			// of losing it through cross-channel reordering.
+			deferred = append(deferred, change)
+			continue
 		}
+		a.handleObjectOpsN(change.table, change.count)
+	}
+	if len(deferred) > 0 {
+		a.objectOpsMu.Lock()
+		for _, change := range deferred {
+			// Rollback publishes its terminal state before taking objectOpsMu.
+			// Either this recheck observes it or rollback deletes the requeued entry.
+			if change.table.IsCreateRolledBack() {
+				continue
+			}
+			current := a.pendingObjectOps[change.table.ID()]
+			current.table = change.table
+			current.count += change.count
+			a.pendingObjectOps[change.table.ID()] = current
+		}
+		a.objectOpsMu.Unlock()
 	}
 }
 
