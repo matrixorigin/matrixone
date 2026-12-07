@@ -22,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 )
 
@@ -40,13 +41,10 @@ type storedPropertyGraph struct {
 }
 
 // loadStoredPropertyGraphs reads the graphs of an account at ts, or as the
-// transaction sees them when ts is zero. database limits the result to one
+// transaction sees them when ts is empty. database limits the result to one
 // database.
-func loadStoredPropertyGraphs(ctx context.Context, bh BackgroundExec, ts int64, account uint32, database string) ([]storedPropertyGraph, error) {
-	at := ""
-	if ts > 0 {
-		at = fmt.Sprintf(" {MO_TS = %d}", ts)
-	}
+func loadStoredPropertyGraphs(ctx context.Context, bh BackgroundExec, ts timestamp.Timestamp, account uint32, database string) ([]storedPropertyGraph, error) {
+	at := moTimestampSQL(ts)
 	query := fmt.Sprintf("select reldatabase, relname, rel_createsql from %s.mo_tables%s where account_id = %d and relkind = %s",
 		moCatalog, at, account, quoteSQLStringLiteral(catalog.SystemGraphRel))
 	if database != "" {
@@ -89,7 +87,7 @@ func replayPropertyGraphs(ctx context.Context, bh BackgroundExec, toAccount uint
 // restorePropertyGraphs recreates the graphs of the source scope under the
 // same database names.
 func restorePropertyGraphs(ctx context.Context, bh BackgroundExec, ts int64, fromAccount, toAccount uint32, database string) error {
-	graphs, err := loadStoredPropertyGraphs(ctx, bh, ts, fromAccount, database)
+	graphs, err := loadStoredPropertyGraphs(ctx, bh, timestamp.Timestamp{PhysicalTime: ts}, fromAccount, database)
 	if err != nil {
 		return err
 	}
