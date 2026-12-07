@@ -419,6 +419,12 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		var a, b, c, d, e uint64
 		require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned),cast(d as unsigned),cast(e as unsigned) from set_defaults where id=1").Scan(&a, &b, &c, &d, &e))
 		require.Equal(t, []uint64{1, 2, 3, 1, 1}, []uint64{a, b, c, d, e})
+		exec(t, "create table set_default_ctas_consistency(a set('x','1.9') default 1.9, b set('x','1.9') default '1.9', c set('','1') default 1) select 1 as id")
+		exec(t, "insert into set_default_ctas_consistency(id) values(2)")
+		for _, id := range []int{1, 2} {
+			require.NoError(t, conn.QueryRowContext(ctx, "select cast(a as unsigned),cast(b as unsigned),cast(c as unsigned) from set_default_ctas_consistency where id=?", id).Scan(&a, &b, &c))
+			require.Equal(t, []uint64{1, 2, 1}, []uint64{a, b, c}, "row %d", id)
+		}
 		exec(t, "create table if not exists set_defaults(s set('a','b') default 'missing')")
 		require.Equal(t, []string{"Note 1050 Table 'set_defaults' already exists"}, warnings(t))
 		invalidDefault("alter table set_defaults alter column c set default 'missing'")
@@ -456,6 +462,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.Equal(t, "O'Brien", label)
 		require.EqualValues(t, 1, a)
 		exec(t, `create table set_default_backslash(id int primary key, s set('a\b','1') default 1)`)
+		exec(t, `create table set_default_ctas_escaped(s set('a\b','1') default 1, q set('O''Brien','1') default 1) select 1 as id`)
+		exec(t, "insert into set_default_ctas_escaped(id) values(2)")
+		for _, id := range []int{1, 2} {
+			var quoted string
+			require.NoError(t, conn.QueryRowContext(ctx, "select hex(s),q from set_default_ctas_escaped where id=?", id).Scan(&label, &quoted))
+			require.Equal(t, "615C62", label)
+			require.Equal(t, "O'Brien", quoted)
+		}
 		exec(t, "set sql_mode='STRICT_TRANS_TABLES'")
 		exec(t, "create table set_default_backslash_copy like set_default_backslash")
 		exec(t, "insert into set_default_backslash_copy(id) values(1)")

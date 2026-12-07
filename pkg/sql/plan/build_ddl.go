@@ -1719,8 +1719,8 @@ func buildTableDefs(stmt *tree.CreateTable, ctx CompilerContext, createTable *pl
 					return ok
 				})
 				if attrIdx != -1 {
-					if colType.Id == int32(types.T_enum) {
-						// Numeric ENUM defaults are normalized to the selected member.
+					if isEnumOrSetPlanType(&colType) {
+						// Numeric ENUM/SET defaults are normalized to the selected value.
 						// CTAS must use the same value as a later omitted-value INSERT.
 						defaultMap[colName] = defaultValue.OriginString
 					} else {
