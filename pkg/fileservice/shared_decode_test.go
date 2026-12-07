@@ -575,7 +575,7 @@ func TestS3FSSharedDecodeEligibility(t *testing.T) {
 		{"caller data", func(v *IOVector) { v.Entries[0].Data = []byte{1} }},
 		{"stream", func(v *IOVector) { var closer io.ReadCloser; v.Entries[0].ReadCloserForRead = &closer }},
 		{"writer", func(v *IOVector) { v.Entries[0].WriterForRead = io.Discard }},
-		{"no converter", func(v *IOVector) { v.Entries[0].ToCacheData = nil }},
+		{"no converter", func(v *IOVector) { v.Entries[0].ToCacheData = CacheDataConstructor{} }},
 		{"multiple marked entries", func(v *IOVector) { v.Entries = append(v.Entries, v.Entries[0]) }},
 		{"already done", func(v *IOVector) { v.Entries[0].done = true }},
 		{"custom cache", func(v *IOVector) { v.Caches = []IOVectorCache{nil} }},
@@ -616,7 +616,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							v.Policy = 0
 						}
 						for i := range v.Entries {
-							v.Entries[i].ToCacheData = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+							v.Entries[i].ToCacheData.Decode = func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 								calls[i]++
 								return a.CopyToCacheData(ctx, data), nil
 							}
@@ -624,7 +624,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 						return v
 					}
 					read := func(v *IOVector) {
-						original := reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer()
+						original := reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer()
 						if path == "individual" {
 							finish, err := fs.prepareSharedDecode(v)
 							require.NoError(t, err)
@@ -638,7 +638,7 @@ func TestS3FSSelectedDecodeReadPaths(t *testing.T) {
 							}
 							require.NoError(t, fs.Read(ctx, v))
 						}
-						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData).Pointer())
+						require.Equal(t, original, reflect.ValueOf(v.Entries[selected].ToCacheData.Decode).Pointer())
 					}
 					first, second := makeVector(), makeVector()
 					defer first.ReleaseReadResultOnError()
@@ -833,8 +833,8 @@ func TestS3FSSharedDecodeDiskFill(t *testing.T) {
 				return allocator.CopyToCacheData(ctx, data), nil
 			}
 			first, second = selectedDecodeVector(1), selectedDecodeVector(1)
-			first.Entries[1].ToCacheData = decode
-			second.Entries[1].ToCacheData = decode
+			first.Entries[1].ToCacheData.Decode = decode
+			second.Entries[1].ToCacheData.Decode = decode
 			beforeS3 := counters.FileService.S3.Get.Load()
 			beforeDisk := counters.FileService.Cache.Disk.Read.Load()
 			firstDone := make(chan error, 1)
@@ -934,8 +934,8 @@ func TestS3FSSharedDecodeDiskFillFailureIsolation(t *testing.T) {
 				return allocator.CopyToCacheData(ctx, data), nil
 			}
 			first, second := selectedDecodeVector(1), selectedDecodeVector(1)
-			first.Entries[1].ToCacheData = leaderDecode
-			second.Entries[1].ToCacheData = followerDecode
+			first.Entries[1].ToCacheData.Decode = leaderDecode
+			second.Entries[1].ToCacheData.Decode = followerDecode
 			beforeDisk := counters.FileService.Cache.Disk.Read.Load()
 			beforeS3 := counters.FileService.S3.Get.Load()
 			leaderDone, followerDone := make(chan error, 1), make(chan error, 1)
@@ -1065,8 +1065,8 @@ func TestS3FSSharedDecodeDiskFillClose(t *testing.T) {
 		releaseVectors()
 	})
 	first, second = selectedDecodeVector(1), selectedDecodeVector(1)
-	first.Entries[1].ToCacheData = decode
-	second.Entries[1].ToCacheData = decode
+	first.Entries[1].ToCacheData.Decode = decode
+	second.Entries[1].ToCacheData.Decode = decode
 	firstDone := make(chan error, 1)
 	secondDone := make(chan error, 1)
 	workers.Add(1)
@@ -1135,10 +1135,10 @@ func TestS3FSSharedDecodeDiskFillSkipsColdPaths(t *testing.T) {
 			if tc.skipDisk {
 				v.Policy |= SkipDiskCacheReads
 			}
-			v.Entries[1].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
+			v.Entries[1].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
 				started.Do(func() { close(entered) })
 				<-release
-				return CacheOriginalData(ctx, r, data, allocator)
+				return CacheOriginalData.Decode(ctx, r, data, allocator)
 			}
 			var workers sync.WaitGroup
 			released := false
@@ -1238,7 +1238,7 @@ func TestS3FSSelectedDecodeFailureIsolation(t *testing.T) {
 	for _, failed := range []int{0, 2} {
 		v := selectedDecodeVector(1)
 		t.Cleanup(v.ReleaseReadResultOnError)
-		v.Entries[failed].ToCacheData = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
+		v.Entries[failed].ToCacheData.Decode = func(context.Context, io.Reader, []byte, CacheDataAllocator) (fscache.Data, error) {
 			return nil, errors.New("injected sibling failure")
 		}
 		require.ErrorContains(t, fs.Read(t.Context(), &v), "sibling failure")
@@ -1279,14 +1279,14 @@ func TestS3FSSelectedDecodeCloseDuringSibling(t *testing.T) {
 	unblockSibling := sync.OnceFunc(func() { close(unblock) })
 	t.Cleanup(unblockSibling)
 	v := selectedDecodeVector(1)
-	v.Entries[2].ToCacheData = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	v.Entries[2].ToCacheData.Decode = func(ctx context.Context, r io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		close(entered)
 		select {
 		case <-unblock:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		return CacheOriginalData(ctx, r, data, a)
+		return CacheOriginalData.Decode(ctx, r, data, a)
 	}
 	var readErr error
 	done := make(chan struct{})
@@ -1354,7 +1354,7 @@ func TestS3FSSharedDecodeDiskHits(t *testing.T) {
 		return out, nil
 	}
 	makeVector := func() IOVector {
-		return IOVector{FilePath: "column", Entries: []IOEntry{{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: decode, DecodeSharing: DecodeSharing{Codec: "test-lz4-v1"}}}}
+		return IOVector{FilePath: "column", Entries: []IOEntry{{Size: int64(n), CachedDataSize: int64(len(raw)), ToCacheData: CacheDataConstructor{Format: "test/decoded", Decode: decode}, DecodeSharing: DecodeSharing{Codec: "test-lz4-v1"}}}}
 	}
 	before := counters.FileService.S3.Get.Load()
 	beforeDisk := counters.FileService.Cache.Disk.Read.Load()
@@ -1445,12 +1445,12 @@ func TestS3FSSharedDecodeCloseDefersCacheRetirement(t *testing.T) {
 	unblockLeader := sync.OnceFunc(func() { close(unblock) })
 	t.Cleanup(unblockLeader)
 	var original fscache.Data
-	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
+	vec := IOVector{FilePath: "column", Entries: []IOEntry{{Size: 3, CachedDataSize: 3, DecodeSharing: DecodeSharing{Codec: "test-copy"}, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, _ io.Reader, data []byte, a CacheDataAllocator) (fscache.Data, error) {
 		original = a.CopyToCacheData(ctx, data)
 		close(entered)
 		<-unblock
 		return original, nil
-	}}}}
+	}}}}}
 	done := make(chan error, 1)
 	go func() { done <- fs.Read(ctx, &vec) }()
 	<-entered

@@ -51,7 +51,7 @@ func validateByteDecode(ctx context.Context, v *IOVector, data []byte) error {
 		return moerr.NewInvalidInputNoCtx("byte decode requires one entry and no custom caches")
 	}
 	e := &v.Entries[0]
-	if e.Offset < 0 || e.Size <= 0 || e.Size != int64(len(data)) || e.ToCacheData == nil ||
+	if e.Offset < 0 || e.Size <= 0 || e.Size != int64(len(data)) || e.ToCacheData.Decode == nil ||
 		e.Data != nil || e.CachedData != nil || e.done || e.releaseData != nil || e.releaseCachedData != nil || e.decodeLease != nil ||
 		e.WriterForRead != nil || e.ReadCloserForRead != nil || e.ReaderForWrite != nil {
 		return moerr.NewInvalidInputNoCtx("invalid byte decode input or nonempty result entry")
@@ -67,7 +67,7 @@ func decodeEntryBytes(ctx context.Context, v *IOVector, data []byte, allocator C
 	var result fscache.Data
 	var err error
 	runCallerCode(ctx, func() {
-		result, err = e.ToCacheData(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
+		result, err = e.ToCacheData.Decode(ctx, bytes.NewReader(data), data, e.allocatorForDecode(allocator))
 	})
 	if err == nil {
 		err = ctx.Err()

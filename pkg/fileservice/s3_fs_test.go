@@ -3196,7 +3196,7 @@ func TestS3FSSparseReadLifecycle(t *testing.T) {
 			fs.server.raw = storage
 			releases := 0
 			convert := func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-				d, err := CacheOriginalData(ctx, r, data, allocator)
+				d, err := CacheOriginalData.Decode(ctx, r, data, allocator)
 				if err != nil {
 					return nil, err
 				}
@@ -3601,7 +3601,7 @@ func TestS3FSSparseDiskFallbackErrors(t *testing.T) {
 				releases := 0
 				if !tc.stream && !tc.writer {
 					first.ToCacheData = func(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (fscache.Data, error) {
-						d, err := CacheOriginalData(ctx, r, data, allocator)
+						d, err := CacheOriginalData.Decode(ctx, r, data, allocator)
 						if err != nil {
 							return nil, err
 						}
@@ -4251,7 +4251,7 @@ func TestPrefetchBufferReleasedBeforeDecode(t *testing.T) {
 				Entries: []IOEntry{{Size: size, ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					close(decoding)
 					<-resumeDecode
-					return CacheOriginalData(ctx, r, data, alloc)
+					return CacheOriginalData.Decode(ctx, r, data, alloc)
 				}}}}
 			defer vec.Release()
 			done := make(chan struct{})
@@ -6054,7 +6054,7 @@ func TestDecoderReadsTheRangeItDecodes(t *testing.T) {
 							return nil, err
 						}
 						nestedData = bytes.Clone(nested.Entries[0].Data)
-						return CacheOriginalData(ctx, src, data, a)
+						return CacheOriginalData.Decode(ctx, src, data, a)
 					},
 				}}}
 				defer outer.Release()
@@ -7705,7 +7705,7 @@ func TestStreamsTakeSlotsAfterOrdinaryEntries(t *testing.T) {
 				if nestedErr != nil {
 					return nil, nestedErr
 				}
-				return CacheOriginalData(ctx, r, data, a)
+				return CacheOriginalData.Decode(ctx, r, data, a)
 			}}}
 			outputs := make([]io.ReadCloser, tc.count)
 			for i := range outputs {

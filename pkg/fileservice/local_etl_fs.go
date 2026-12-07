@@ -223,14 +223,14 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 				r = io.LimitReader(r, int64(entry.Size))
 			}
 
-			if entry.ToCacheData != nil {
+			if entry.ToCacheData.Decode != nil {
 				r = io.TeeReader(r, entry.WriterForRead)
 				counter := new(atomic.Int64)
 				cr := &countingReader{
 					R: r,
 					C: counter,
 				}
-				cacheData, err := entry.ToCacheData(ctx, cr, nil, DefaultCacheDataAllocator())
+				cacheData, err := entry.ToCacheData.Decode(ctx, cr, nil, DefaultCacheDataAllocator())
 				if err != nil {
 					return err
 				}
@@ -269,7 +269,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 			if entry.Size > 0 {
 				r = io.LimitReader(r, int64(entry.Size))
 			}
-			if entry.ToCacheData == nil {
+			if entry.ToCacheData.Decode == nil {
 				*entry.ReadCloserForRead = &readCloser{
 					r:         r,
 					closeFunc: f.Close,
@@ -280,7 +280,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 					r: io.TeeReader(r, buf),
 					closeFunc: func() error {
 						defer f.Close()
-						cacheData, err := entry.ToCacheData(ctx, buf, buf.Bytes(), DefaultCacheDataAllocator())
+						cacheData, err := entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), DefaultCacheDataAllocator())
 						if err != nil {
 							return err
 						}

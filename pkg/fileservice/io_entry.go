@@ -26,6 +26,38 @@ import (
 	metric "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 )
 
+func (i *IOEntry) wantsRawOutput() bool {
+	return i.Data != nil || i.hasStreamDestination()
+}
+
+func (i *IOEntry) hasStreamDestination() bool {
+	return i.WriterForRead != nil || i.ReadCloserForRead != nil
+}
+
+// An exact peer lookup already carries the writer's representation.
+func (i *IOVector) cacheKey(path string, index int, cacheOnly bool) (fscache.CacheKey, bool) {
+	e := &i.Entries[index]
+	// A value-cache hit completes only the converted output of a file read.
+	if !cacheOnly && (e.ToCacheData.Decode == nil || e.wantsRawOutput()) {
+		return fscache.CacheKey{}, false
+	}
+	format := e.ToCacheData.Format
+	if i.peerCacheKeys != nil {
+		format = i.peerCacheKeys[index].CacheKey.Representation
+		if format == "" {
+			return fscache.CacheKey{}, false
+		}
+	} else if format == "" && e.ToCacheData.Decode == nil {
+		format = rawCacheFormat
+	}
+	return fscache.CacheKey{Path: cleanObjectPath(path), Offset: e.Offset, Sz: e.Size, Representation: format},
+		cacheableFormat(format)
+}
+
+func cacheableFormat(format string) bool {
+	return format != "" && len(format) <= 64
+}
+
 func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocator) error {
 	LogEvent(ctx, str_set_cache_data_begin)
 	t0 := time.Now()
@@ -33,7 +65,7 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 		LogEvent(ctx, str_set_cache_data_end)
 		metric.FSReadDurationSetCachedData.Observe(time.Since(t0).Seconds())
 	}()
-	if i.ToCacheData == nil {
+	if i.ToCacheData.Decode == nil {
 		return nil
 	}
 	if len(i.Data) == 0 {
@@ -43,7 +75,7 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 	var cacheData fscache.Data
 	var err error
 	runCallerCode(ctx, func() {
-		cacheData, err = i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+		cacheData, err = i.ToCacheData.Decode(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
 	})
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
@@ -128,7 +160,11 @@ func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator Ca
 	return nil
 }
 
-func CacheOriginalData(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (cacheData fscache.Data, err error) {
+var CacheOriginalData = CacheDataConstructor{Format: rawCacheFormat, Decode: decodeOriginalCacheData}
+
+const rawCacheFormat = "raw"
+
+func decodeOriginalCacheData(ctx context.Context, r io.Reader, data []byte, allocator CacheDataAllocator) (cacheData fscache.Data, err error) {
 	if len(data) == 0 {
 		data, err = io.ReadAll(r)
 		if err != nil {

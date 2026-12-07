@@ -138,7 +138,7 @@ func TestHandleRemoteReadRejectsInvalidRequests(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			req := &query.Request{
-				GetCacheDataRequest: &query.GetCacheDataRequest{RequestCacheKey: test.keys},
+				GetCacheDataRequest: &query.GetCacheDataRequest{MatchRepresentation: true, RequestCacheKey: test.keys},
 			}
 			wr := &query.WrappedResponse{Response: &query.Response{}}
 
@@ -157,7 +157,7 @@ func TestHandleRemoteReadTransfersCacheDataRelease(t *testing.T) {
 	data := &releaseCountingCacheData{data: []byte{1, 2}}
 	fs := &remoteReadTestFileService{data: data}
 	req := &query.Request{
-		GetCacheDataRequest: &query.GetCacheDataRequest{
+		GetCacheDataRequest: &query.GetCacheDataRequest{MatchRepresentation: true,
 			RequestCacheKey: []*query.RequestCacheKey{{
 				Index:    3,
 				CacheKey: &query.CacheKey{Path: "foo", Sz: 2},
@@ -181,7 +181,7 @@ func TestHandleRemoteReadReleasesPartialCacheDataOnError(t *testing.T) {
 	readErr := fmt.Errorf("read cache failed")
 	fs := &remoteReadTestFileService{data: data, err: readErr}
 	req := &query.Request{
-		GetCacheDataRequest: &query.GetCacheDataRequest{
+		GetCacheDataRequest: &query.GetCacheDataRequest{MatchRepresentation: true,
 			RequestCacheKey: []*query.RequestCacheKey{{
 				CacheKey: &query.CacheKey{Path: "foo", Sz: 2},
 			}},
@@ -233,7 +233,7 @@ func TestRemoteCacheReadIgnoresInvalidResponses(t *testing.T) {
 			qt := &remoteCacheTestQueryClient{
 				responses: map[string]*query.Response{
 					"target": {
-						GetCacheDataResponse: &query.GetCacheDataResponse{
+						GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 							ResponseCacheData: test.responseData,
 						},
 					},
@@ -267,7 +267,7 @@ func TestRemoteCacheReadReleasesRejectedValidatedData(t *testing.T) {
 	qt := &remoteCacheTestQueryClient{
 		responses: map[string]*query.Response{
 			"target": {
-				GetCacheDataResponse: &query.GetCacheDataResponse{
+				GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 					ResponseCacheData: []*query.ResponseCacheData{{
 						Index: 0,
 						Hit:   true,
@@ -287,10 +287,10 @@ func TestRemoteCacheReadReleasesRejectedValidatedData(t *testing.T) {
 			Offset:         0,
 			Size:           1,
 			CachedDataSize: 2,
-			ValidateCacheData: func(data fscache.Data) (fscache.Data, error) {
+			ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Validate: func(data fscache.Data) (fscache.Data, error) {
 				received = data
 				return nil, fmt.Errorf("invalid final cache representation")
-			},
+			}},
 		}},
 	}
 
@@ -307,12 +307,12 @@ func TestRemoteCacheReadAcceptsOnlyIndicesRequestedFromTarget(t *testing.T) {
 	qt := &remoteCacheTestQueryClient{
 		responses: map[string]*query.Response{
 			"target-a": {
-				GetCacheDataResponse: &query.GetCacheDataResponse{
+				GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 					ResponseCacheData: []*query.ResponseCacheData{{Index: 1, Hit: true, Data: []byte{9}}},
 				},
 			},
 			"target-b": {
-				GetCacheDataResponse: &query.GetCacheDataResponse{
+				GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 					ResponseCacheData: []*query.ResponseCacheData{{Index: 1, Hit: false}},
 				},
 			},
@@ -348,7 +348,7 @@ func TestLocalFSFallsBackAfterInvalidRemoteCacheHit(t *testing.T) {
 	qt := &remoteCacheTestQueryClient{
 		responses: map[string]*query.Response{
 			"target": {
-				GetCacheDataResponse: &query.GetCacheDataResponse{
+				GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 					ResponseCacheData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: []byte{9}}},
 				},
 			},
@@ -370,11 +370,11 @@ func TestLocalFSFallsBackAfterInvalidRemoteCacheHit(t *testing.T) {
 	}))
 	vector := &IOVector{
 		FilePath: "foo",
-		Entries:  []IOEntry{{Offset: 0, Size: 3}},
+		Entries:  []IOEntry{{Offset: 0, Size: 3, ToCacheData: CacheOriginalData}},
 	}
 	defer vector.Release()
 	require.NoError(t, fs.Read(ctx, vector))
-	require.Equal(t, []byte{1, 2, 3}, vector.Entries[0].Data)
+	require.Equal(t, []byte{1, 2, 3}, vector.Entries[0].CachedData.Bytes())
 	require.Nil(t, vector.Entries[0].fromCache)
 	require.Equal(t, 1, qt.releaseCount)
 }
@@ -422,7 +422,7 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 			queryClient := &remoteCacheTestQueryClient{
 				responses: map[string]*query.Response{
 					"target": {
-						GetCacheDataResponse: &query.GetCacheDataResponse{
+						GetCacheDataResponse: &query.GetCacheDataResponse{MatchedRepresentation: true,
 							ResponseCacheData: []*query.ResponseCacheData{{Index: 0, Hit: true, Data: payload}},
 						},
 					},
@@ -443,7 +443,7 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 			require.NoError(t, fs.Write(ctx, IOVector{
 				FilePath: "foo", Entries: []IOEntry{{Size: request, Data: []byte{1, 2}}},
 			}))
-			seedKey := fscache.CacheKey{Path: "seed", Sz: request}
+			seedKey := fscache.CacheKey{Path: "seed", Sz: request, Representation: rawCacheFormat}
 			if tc.full {
 				func() {
 					seed := cache.AllocateCacheDataWithHint(ctx, request, malloc.DoNotReuse)
@@ -457,13 +457,12 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 			vector := &IOVector{
 				FilePath: "foo", Policy: tc.policy,
 				Entries: []IOEntry{{
-					Size: request, ToCacheData: CacheOriginalData,
-					ValidateCacheData: func(data fscache.Data) (fscache.Data, error) {
+					Size: request, ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: CacheOriginalData.Decode, Validate: func(data fscache.Data) (fscache.Data, error) {
 						if tc.invalid {
 							return nil, moerr.NewInternalErrorNoCtx("invalid remote cache data")
 						}
 						return data, nil
-					},
+					}},
 				}},
 			}
 			defer vector.Release()
@@ -491,7 +490,7 @@ func TestRemoteCacheReadUsesMemoryCacheReservation(t *testing.T) {
 				seed.Release()
 			}
 			require.Equal(t, tc.full && !tc.published, resident, "unadmitted and explicitly suppressed reads must preserve the resident")
-			cached, published := cache.cache.Get(ctx, fscache.CacheKey{Path: "foo", Sz: request})
+			cached, published := cache.cache.Get(ctx, fscache.CacheKey{Path: "foo", Sz: request, Representation: rawCacheFormat})
 			if published {
 				cached.Release()
 			}

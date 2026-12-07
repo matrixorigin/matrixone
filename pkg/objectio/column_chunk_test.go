@@ -54,7 +54,7 @@ func TestChunkedColumnRoundTripAndRangedRead(t *testing.T) {
 	require.Equal(t, uint32(rows), totalRows)
 	require.Greater(t, len(metas), 1)
 
-	cacheData, err := constructorFactory(int64(source.Size()), compress.Lz4Chunked)(
+	cacheData, err := constructorFactory(int64(source.Size()), compress.Lz4Chunked).Decode(
 		ctx, bytes.NewReader(encoded), encoded, fileservice.DefaultCacheDataAllocator(),
 	)
 	require.NoError(t, err)

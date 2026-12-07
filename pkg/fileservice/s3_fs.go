@@ -1011,7 +1011,7 @@ func (s *S3FS) preferMinimalReadOnMiss(ctx context.Context, v *IOVector) bool {
 		return false
 	}
 	e := &v.Entries[0]
-	return e.ToCacheData != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
+	return e.ToCacheData.Decode != nil && e.ReadCloserForRead == nil && e.WriterForRead == nil &&
 		e.Size > 0 && e.Size <= rangeReadSmall && e.Offset >= minExpensiveRangeReadSpan &&
 		e.Offset <= math.MaxInt64-e.Size && ctx.Value(smallExtentReadsKey{}) != nil
 }
@@ -1216,7 +1216,7 @@ func (s *S3FS) readEntries(ctx context.Context, vector *IOVector, key string, pa
 
 		t0 := time.Now()
 		LogEvent(ctx, str_read_vector_Caches_begin)
-		cacheReadErr := readCache(ctx, cache, vector)
+		cacheReadErr := readFileCache(ctx, cache, vector)
 		LogEvent(ctx, str_read_vector_Caches_end)
 		metric.FSReadDurationReadVectorCache.Observe(time.Since(t0).Seconds())
 		if cacheReadErr != nil {
@@ -1245,7 +1245,7 @@ read_memory_cache:
 
 		memoryLookups++
 		LogEvent(ctx, str_read_memory_cache_Caches_begin)
-		cacheReadErr := readCache(ctx, s.memCache, vector)
+		cacheReadErr := readFileCache(ctx, s.memCache, vector)
 		LogEvent(ctx, str_read_memory_cache_Caches_end)
 		if cacheReadErr != nil {
 			return cacheReadErr
@@ -1290,7 +1290,7 @@ read_disk_cache:
 					return err
 				}
 			}
-			if err = readCache(ctx, s.memCache, vector); err != nil {
+			if err = readFileCache(ctx, s.memCache, vector); err != nil {
 				finishFill()
 				return err
 			}
@@ -1323,7 +1323,7 @@ read_disk_cache:
 		for i, entry := range vector.Entries {
 			undoneBefore[i] = !entry.done
 		}
-		cacheReadErr := readCache(ctx, s.diskCache, vector)
+		cacheReadErr := readFileCache(ctx, s.diskCache, vector)
 		LogEvent(ctx, str_read_disk_cache_Caches_end)
 		metric.FSReadDurationReadDiskCache.Observe(time.Since(t0).Seconds())
 		if cacheReadErr != nil {
@@ -1364,7 +1364,7 @@ read_disk_cache:
 	if s.remoteCache != nil {
 		t0 := time.Now()
 		LogEvent(ctx, str_read_remote_cache_Caches_begin)
-		err := readCache(ctx, s.remoteCache, vector)
+		err := readFileCache(ctx, s.remoteCache, vector)
 		LogEvent(ctx, str_read_remote_cache_Caches_end)
 		metric.FSReadDurationReadRemoteCache.Observe(time.Since(t0).Seconds())
 		if err != nil {
@@ -2139,7 +2139,7 @@ func (s *S3FS) singleEntryRangeMergeKey(vector *IOVector) (IOMergeKey, bool) {
 		return IOMergeKey{}, false
 	}
 
-	canPublish := target.ToCacheData != nil && target.cacheAllocationMode != cacheAllocationTransient && s.memCache != nil &&
+	canPublish := target.ToCacheData.Decode != nil && target.cacheAllocationMode != cacheAllocationTransient && s.memCache != nil &&
 		!vector.Policy.Any(SkipMemoryCacheReads, SkipMemoryCacheWrites)
 	if !canPublish {
 		canPublish = s.tierOf(vector.Policy) == diskTier && vector.Policy.CacheIOEntry() &&

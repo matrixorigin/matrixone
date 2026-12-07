@@ -32,8 +32,9 @@ import (
 // memory cache dictionary-coded (vector class DICT): one byte per row plus the
 // distinct values, instead of the decoded column. See docs/sql/dict-vector.md.
 //
-// The cache key does not say which form an entry has, so every reader of a
-// column extent must accept a DICT vector. Readers that bind cache data
+// DICT-capable constructors have their own cache identity: they may
+// produce DICT or fall back to the ordinary column encoding. Readers of a
+// DICT-capable entry must accept either form. Readers that bind cache data
 // without copying it charge a flatten to a pool of theirs (ChargeFlattenTo)
 // and free what they bound with that pool.
 
@@ -158,7 +159,17 @@ func dictCachedDataSize(meta *ObjectDataMeta, block BlockObject, seqnum uint16, 
 // dictColumnConstructor builds a DICT cache entry for a column block when the
 // block's values allow it, and otherwise what fallback builds.
 func dictColumnConstructor(fallback CacheConstructor, size int64, algo uint8) CacheConstructor {
-	return func(
+	if algo != compress.None && algo != compress.Lz4 {
+		return fallback
+	}
+	// Dictionary encoding can change the bytes of a decoded column. Keep
+	// its identity distinct from the fallback, and preserve its validator
+	// for remote cache reads. An unnamed fallback stays uncacheable.
+	format := fallback.Format
+	if format != "" {
+		format += "/dict"
+	}
+	return CacheConstructor{Format: format, Validate: fallback.Validate, Decode: func(
 		ctx context.Context,
 		reader io.Reader,
 		data []byte,
@@ -170,14 +181,12 @@ func dictColumnConstructor(fallback CacheConstructor, size int64, algo uint8) Ca
 				return nil, err
 			}
 		}
-		if algo == compress.None || algo == compress.Lz4 {
-			cacheData, err := constructDictCacheData(ctx, data, allocator, size, algo)
-			if err != nil || cacheData != nil {
-				return cacheData, err
-			}
+		cacheData, err := constructDictCacheData(ctx, data, allocator, size, algo)
+		if err != nil || cacheData != nil {
+			return cacheData, err
 		}
-		return fallback(ctx, nil, data, allocator)
-	}
+		return fallback.Decode(ctx, nil, data, allocator)
+	}}
 }
 
 // constructDictCacheData returns nil, nil when the column is not encoded.

@@ -340,9 +340,8 @@ func (r *BlockTopNRead) readSources(ctx context.Context, meta *ObjectDataMeta, b
 	}
 	ext := r.reader.ext
 	entry := fileservice.IOEntry{Offset: int64(ext.Offset()), Size: int64(ext.Length()), CachedDataSize: int64(ext.Length()),
-		ValidateCacheData: validateVectorCacheData,
-		DecodeSharing:     fileservice.DecodeSharing{Codec: "objectio-scoped-chunked-v1", Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())}},
-		ToCacheData:       scopedChunkedConstructor}
+		DecodeSharing: fileservice.DecodeSharing{Codec: "objectio-scoped-chunked-v1", Parameters: [2]uint64{uint64(ext.Alg()), uint64(ext.OriginSize())}},
+		ToCacheData:   fileservice.CacheDataConstructor{Format: "objectio/scoped-chunked", Decode: scopedChunkedConstructor, Validate: validateVectorCacheData}}
 	var err error
 	r.block, err = readOneBlockWithMeta(ctx, meta, r.reader.name, blk, columns, typs, r.mp, r.reader.fs,
 		columnCacheConstructorFactory, policy, r.position, &entry)

@@ -112,7 +112,7 @@ func (i *IOVector) ReleaseReadResultOnError() {
 func (i *IOVector) ReleaseReadBuffers() {
 	for idx := range i.Entries {
 		e := &i.Entries[idx]
-		if e.CachedData == nil || e.ToCacheData == nil || e.streams() {
+		if e.CachedData == nil || e.ToCacheData.Decode == nil || e.streams() {
 			continue
 		}
 		if e.releaseData != nil {

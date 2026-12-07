@@ -129,9 +129,9 @@ func (p *peakTrackingFileService) Read(ctx context.Context, vector *fileservice.
 		if vector.Entries[i].ReadCloserForRead == nil && vector.Entries[i].WriterForRead == nil {
 			compressedBytes += vector.Entries[i].Size
 		}
-		constructor := vector.Entries[i].ToCacheData
+		constructor := vector.Entries[i].ToCacheData.Decode
 		if constructor != nil {
-			vector.Entries[i].ToCacheData = func(
+			vector.Entries[i].ToCacheData.Decode = func(
 				ctx context.Context,
 				reader io.Reader,
 				data []byte,

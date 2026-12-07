@@ -48,10 +48,10 @@ func TestS3FSReadWaitExcludesCacheAndDecode(t *testing.T) {
 		ctx, tracker := WithReadWaitTracking(t.Context())
 		vec := &IOVector{FilePath: "object", Entries: []IOEntry{{
 			Size: -1,
-			ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+			ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 				time.Sleep(decodeTime)
-				return CacheOriginalData(ctx, r, data, alloc)
-			},
+				return CacheOriginalData.Decode(ctx, r, data, alloc)
+			}},
 		}}}
 		defer vec.Release()
 
@@ -113,10 +113,10 @@ func TestConfiguredFileServiceReadWait(t *testing.T) {
 			vec := &IOVector{FilePath: "object", Entries: []IOEntry{{
 				Offset: 1,
 				Size:   3,
-				ToCacheData: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
+				ToCacheData: CacheDataConstructor{Format: rawCacheFormat, Decode: func(ctx context.Context, r io.Reader, data []byte, alloc CacheDataAllocator) (fscache.Data, error) {
 					beforeDecode = tracker.Elapsed()
-					return CacheOriginalData(ctx, r, data, alloc)
-				},
+					return CacheOriginalData.Decode(ctx, r, data, alloc)
+				}},
 			}}}
 			defer vec.Release()
 			require.NoError(t, fs.Read(ctx, vec))
