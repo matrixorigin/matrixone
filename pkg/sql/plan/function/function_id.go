@@ -840,7 +840,10 @@ const (
 	IVF_F32_L2_SCORE = 641
 
 	INDEX_PREFIX_FREQUENCIES = 642
-	FUNCTION_END_NUMBER      = 643
+	// 643–654 are already assigned or reserved on main. Keep this ID shared
+	// across branches so persisted expressions remain unambiguous on upgrade.
+	PREFIX_IN_ROW       = 655
+	FUNCTION_END_NUMBER = 656
 )
 
 // functionIdRegister is what function we have registered already.
@@ -910,6 +913,7 @@ var functionIdRegister = map[string]int32{
 
 	"prefix_eq":       PREFIX_EQ,
 	"prefix_in":       PREFIX_IN,
+	"prefix_in_row":   PREFIX_IN_ROW,
 	"prefix_between":  PREFIX_BETWEEN,
 	"prefix_in_range": PREFIX_IN_RANGE,
 	// aggregate

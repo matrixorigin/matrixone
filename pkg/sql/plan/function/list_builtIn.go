@@ -3112,6 +3112,40 @@ var supportedStringBuiltIns = []FuncNew{
 		},
 	},
 
+	// function `prefix_in_row`
+	{
+		functionId: PREFIX_IN_ROW,
+		// Paired column extrema do not bound row-wise prefix matches.
+		class:  plan.Function_STRICT,
+		layout: STANDARD_FUNCTION,
+		checkFn: func(_ []overload, inputs []types.Type) checkResult {
+			if len(inputs) < 2 {
+				return newCheckResultWithFailure(failedFunctionParametersWrong)
+			}
+			// String vectors share the same varlena representation, including
+			// TEXT-typed prepared parameters. T_any represents a NULL literal.
+			for _, input := range inputs {
+				if input.Oid != types.T_any && !input.Oid.IsMySQLString() {
+					return newCheckResultWithFailure(failedFunctionParametersWrong)
+				}
+			}
+			return newCheckResultWithSuccess(0)
+		},
+
+		Overloads: []overload{
+			{
+				overloadId: 0,
+				args:       []types.T{types.T_varchar, types.T_varchar},
+				retType: func(parameters []types.Type) types.Type {
+					return types.T_bool.ToType()
+				},
+				newOp: func() executeLogicOfOverload {
+					return prefixInRowList
+				},
+			},
+		},
+	},
+
 	// function `prefix_between`
 	{
 		functionId: PREFIX_BETWEEN,
