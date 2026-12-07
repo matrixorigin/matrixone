@@ -304,7 +304,7 @@ func TestS3FSReadCOSStreamCloseDoesNotDrain(t *testing.T) {
 		return qcloudCloseResponse(req, responseBody, len(content)-offset), nil
 	}))
 	ctx := t.Context()
-	fs := &S3FS{name: "etl", storage: sdk, ioMerger: NewIOMerger()}
+	fs := &S3FS{name: "etl", server: newObjectStorageServer(sdk, 1024), streams: sdk, ioMerger: NewIOMerger()}
 	t.Cleanup(func() { fs.Close(ctx) })
 	var stream io.ReadCloser
 	defer func() {

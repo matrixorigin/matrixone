@@ -40,7 +40,11 @@ func (i *IOEntry) setCachedData(ctx context.Context, allocator CacheDataAllocato
 		return nil
 	}
 	LogEvent(ctx, str_to_cache_data_begin)
-	cacheData, err := i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	var cacheData fscache.Data
+	var err error
+	runCallerCode(ctx, func() {
+		cacheData, err = i.ToCacheData(ctx, bytes.NewReader(i.Data), i.Data, i.allocatorForDecode(allocator))
+	})
 	LogEvent(ctx, str_to_cache_data_end)
 	if err != nil {
 		return err
@@ -58,6 +62,12 @@ func (i *IOEntry) ReadFromOSFile(ctx context.Context, file *os.File, allocator C
 
 // readFrom fills i with the next i.Size bytes of from.
 func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheDataAllocator) (err error) {
+	return i.readFromThen(ctx, from, allocator, nil)
+}
+
+// readFromThen is readFrom calling copied, when set, once the bytes of from are copied into
+// i.Data.
+func (i *IOEntry) readFromThen(ctx context.Context, from io.Reader, allocator CacheDataAllocator, copied func()) (err error) {
 	LogEvent(ctx, str_ReadFromOSFile_begin)
 	defer LogEvent(ctx, str_ReadFromOSFile_end)
 
@@ -77,28 +87,37 @@ func (i *IOEntry) readFrom(ctx context.Context, from io.Reader, allocator CacheD
 	if n != int(i.Size) {
 		return io.ErrUnexpectedEOF
 	}
+	if copied != nil {
+		copied()
+	}
 
 	if i.WriterForRead != nil {
 		LogEvent(ctx, str_WriterForRead_Write_begin)
-		_, err := i.WriterForRead.Write(i.Data)
+		var err error
+		runCallerCode(ctx, func() { err = writeAll(i.WriterForRead, i.Data) })
 		LogEvent(ctx, str_WriterForRead_Write_end)
 		if err != nil {
 			return err
 		}
 	}
-	if i.ReadCloserForRead != nil {
-		*i.ReadCloserForRead = io.NopCloser(bytes.NewReader(i.Data))
-	}
 	if err := i.setCachedData(ctx, allocator); err != nil {
 		return err
 	}
 
-	// Release the IO buffer early when CachedData holds the decompressed/copied result.
-	// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
-	// diskCache.Update (which skips entries with fromCache == diskCache) and
-	// ReadCloserForRead (which we guard above). Releasing early avoids holding
-	// both compressed and decompressed data simultaneously under high concurrency.
-	if i.CachedData != nil && i.ReadCloserForRead == nil && i.releaseData != nil {
+	if i.ReadCloserForRead != nil {
+		// The stream reads the entry's bytes and holds them until it closes.
+		release := i.releaseData
+		i.releaseData = nil
+		if release == nil {
+			release = func() {}
+		}
+		*i.ReadCloserForRead = heldStream(bytes.NewReader(i.Data), int64(len(i.Data)), release)
+	} else if i.CachedData != nil && i.releaseData != nil {
+		// Release the IO buffer early when CachedData holds the decompressed/copied result.
+		// After setCachedData, i.Data (compressed/raw IO buffer) is only needed by
+		// diskCache.Update, which skips entries with fromCache == diskCache. Releasing early
+		// avoids holding both compressed and decompressed data simultaneously under high
+		// concurrency.
 		i.releaseData()
 		i.releaseData = nil
 		i.Data = nil
@@ -165,3 +184,13 @@ func (i *IOEntry) prepareData(ctx context.Context) (finally func(err *error), er
 }
 
 func noopFinally(*error) {}
+
+// writeAll writes data to w, and returns io.ErrShortWrite when w takes fewer bytes without
+// an error.
+func writeAll(w io.Writer, data []byte) error {
+	n, err := w.Write(data)
+	if err == nil && n < len(data) {
+		err = io.ErrShortWrite
+	}
+	return err
+}
