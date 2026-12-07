@@ -21,6 +21,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/aggexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -154,7 +155,7 @@ func (builder *QueryBuilder) correlatedExistenceInputs(subID int32, kind plan.Su
 				return false
 			}
 			for _, expr := range node.FilterList {
-				if !paginationExpressionSafeWithLiteralCasts(expr, true) || !allCorrColsAtDepthOne(expr) {
+				if !correlatedSetExpressionSafe(expr) || !allCorrColsAtDepthOne(expr) {
 					return false
 				}
 				if unsafeCorrelatedSetEquality(expr) {
@@ -205,15 +206,19 @@ func (builder *QueryBuilder) flattenCorrelatedUnionExists(outerID int32, inputs 
 			return 0, nil, err
 		}
 		_, joinPreds := decreaseDepthAndDispatch(preds)
-		if len(joinPreds) == 0 {
-			joinPreds = []*Expr{constTrue}
-		}
-		joinPreds, err = builder.qualifyMarkPredicates(outerID, inner, joinPreds)
+		joinPreds, err = builder.qualifyMarkPredicates(outerID, inner, joinPreds, true)
 		if err != nil {
 			return 0, nil, err
 		}
+		if len(joinPreds) == 0 {
+			joinPreds = []*Expr{constTrue}
+		}
 		var mark *Expr
-		outerID, mark, err = builder.insertMarkJoin(outerID, inner, joinPreds, nil, false, ctx)
+		outerID, mark, err = builder.insertMarkJoinWithNullablePredicates(outerID, inner, joinPreds, nil, false, true, ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		mark, err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*Expr{mark})
 		if err != nil {
 			return 0, nil, err
 		}
@@ -226,12 +231,24 @@ func (builder *QueryBuilder) flattenCorrelatedUnionExists(outerID int32, inputs 
 	return outerID, result, err
 }
 
-// A correlation predicate admits a row only when it is TRUE. Preserve a
-// hashable equality when the actual inputs prove it cannot yield UNKNOWN;
-// otherwise keep the SQL predicate as an ISTRUE residual.
-func (builder *QueryBuilder) qualifyMarkPredicates(left, right int32, predicates []*Expr) ([]*Expr, error) {
+// EXISTS reduces a MARK result to true or false, so it can keep exact nullable
+// integer equalities as hash keys. Membership must retain UNKNOWN instead.
+// Other predicates stay ISTRUE-qualified unless their inputs prove they cannot
+// yield UNKNOWN.
+func (builder *QueryBuilder) qualifyMarkPredicates(left, right int32, predicates []*Expr, existenceSemantics bool) ([]*Expr, error) {
+	var leftTags, rightTags map[int32]bool
+	if existenceSemantics {
+		leftTags, rightTags = make(map[int32]bool), make(map[int32]bool)
+		for _, tag := range builder.enumerateTags(left) {
+			leftTags[tag] = true
+		}
+		for _, tag := range builder.enumerateTags(right) {
+			rightTags[tag] = true
+		}
+	}
 	for i, pred := range predicates {
-		if builder.markPredicatesNeverUnknown(left, right, []*Expr{pred}) {
+		if (existenceSemantics && safeCorrelatedIntegerHashEquality(pred, leftTags, rightTags)) ||
+			builder.markPredicatesNeverUnknown(left, right, []*Expr{pred}) {
 			continue
 		}
 		qualified, err := BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*Expr{pred})
@@ -241,6 +258,31 @@ func (builder *QueryBuilder) qualifyMarkPredicates(left, right int32, predicates
 		predicates[i] = qualified
 	}
 	return predicates, nil
+}
+
+// safeCorrelatedIntegerHashEquality restricts null-preserving MARK keys to
+// exact integer equality between the outer and inner sides.
+func safeCorrelatedIntegerHashEquality(expr *Expr, leftTags, rightTags map[int32]bool) bool {
+	if fn := expr.GetF(); fn != nil && fn.Func != nil && fn.Func.ObjName == "istrue" && len(fn.Args) == 1 {
+		expr = fn.Args[0]
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 ||
+		fn.Func.ObjName != "=" && !IsEqualFunc(fn.Func.Obj) {
+		return false
+	}
+	if fn.Args[0] == nil || fn.Args[1] == nil {
+		return false
+	}
+	_, _, leftOK := integerTypeWidth(types.T(fn.Args[0].Typ.Id))
+	_, _, rightOK := integerTypeWidth(types.T(fn.Args[1].Typ.Id))
+	if !leftOK || !rightOK || !exactHashJoinEquality(fn.Args[0], fn.Args[1]) {
+		return false
+	}
+	firstSide := getJoinSide(fn.Args[0], leftTags, rightTags, 0)
+	secondSide := getJoinSide(fn.Args[1], leftTags, rightTags, 0)
+	return firstSide == JoinSideLeft && secondSide == JoinSideRight ||
+		firstSide == JoinSideRight && secondSide == JoinSideLeft
 }
 
 // unionMembershipArms identifies positional UNION inputs whose bound output
@@ -442,7 +484,7 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 			return 0, nil, false, pullErr
 		}
 		_, joinPreds := decreaseDepthAndDispatch(preds)
-		joinPreds, err = builder.qualifyMarkPredicates(outerID, arm, joinPreds)
+		joinPreds, err = builder.qualifyMarkPredicates(outerID, arm, joinPreds, false)
 		if err != nil {
 			return 0, nil, false, err
 		}

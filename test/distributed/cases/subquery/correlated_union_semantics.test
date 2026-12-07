@@ -169,4 +169,10 @@ insert into membership_i values (1,10),(2,10),(3,null),(4,5);
 select id,probe in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
+-- Integer arithmetic keys remain wide enough for their original SQL result type.
+create table int_o(id int);
+insert into int_o values (2),(2147483647),(null);
+create table int_i(k int);
+insert into int_i values (3),(102),(-2147483648),(null);
+select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where i.k=o.id+100) as hit from int_o o order by o.id;
 drop database correlated_union_semantics;

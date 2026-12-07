@@ -1359,18 +1359,33 @@ func (builder *QueryBuilder) casePreservesType(expr *plan.Expr) bool {
 }
 
 func (builder *QueryBuilder) insertMarkJoin(left, right int32, joinPreds []*plan.Expr, outerPred *plan.Expr, negate bool, ctx *BindContext) (nodeID int32, markExpr *plan.Expr, err error) {
+	return builder.insertMarkJoinWithNullablePredicates(left, right, joinPreds, outerPred, negate, false, ctx)
+}
+
+// When preserveNullablePredicates is true, the caller must qualify nullable ON
+// predicates and normalize the returned marker. EXISTS uses this to keep exact
+// hash equalities in the join key.
+func (builder *QueryBuilder) insertMarkJoinWithNullablePredicates(
+	left, right int32,
+	joinPreds []*plan.Expr,
+	outerPred *plan.Expr,
+	negate, preserveNullablePredicates bool,
+	ctx *BindContext,
+) (nodeID int32, markExpr *plan.Expr, err error) {
 	markTag := builder.genNewBindTag()
 
-	for i, pred := range joinPreds {
-		if !pred.Typ.NotNullable {
-			joinPreds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*plan.Expr{pred})
-			if err != nil {
-				return
+	if !preserveNullablePredicates {
+		for i, pred := range joinPreds {
+			if !pred.Typ.NotNullable {
+				joinPreds[i], err = BindFuncExprImplByPlanExpr(builder.GetContext(), "istrue", []*plan.Expr{pred})
+				if err != nil {
+					return
+				}
 			}
 		}
 	}
 
-	notNull := true
+	notNull := !preserveNullablePredicates
 
 	if outerPred != nil {
 		joinPreds = append(joinPreds, outerPred)

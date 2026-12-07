@@ -4499,6 +4499,13 @@ func bindFuncExprImplByPlanExpr(ctx context.Context, name string, args []*Expr, 
 						if otherExpr != nil && otherExpr.GetLit() != nil {
 							return checkNoNeedCast(otherType, colType, otherExpr)
 						}
+						if otherExpr != nil && hasCorrCol(otherExpr) {
+							otherWidth, otherSigned, otherOK := integerTypeWidth(otherOid)
+							colWidth, colSigned, colOK := integerTypeWidth(colOid)
+							return otherOK && colOK &&
+								(otherSigned == colSigned && otherWidth <= colWidth ||
+									!otherSigned && colSigned && otherWidth < colWidth)
+						}
 						// If not a literal, conservatively allow (e.g., column vs column)
 						return true
 					}

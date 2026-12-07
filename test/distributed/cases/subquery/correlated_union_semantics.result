@@ -460,4 +460,13 @@ select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v i
 1  ¦  0  𝄀
 3  ¦  NULL  𝄀
 5  ¦  1
+create table int_o(id int);
+insert into int_o values (2),(2147483647),(null);
+create table int_i(k int);
+insert into int_i values (3),(102),(-2147483648),(null);
+select o.id,exists(select 1 from int_i i where i.k=o.id+1 union all select 2 from int_i i where i.k=o.id+100) as hit from int_o o order by o.id;
+➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
+null  ¦  0  𝄀
+2  ¦  1  𝄀
+2147483647  ¦  0
 drop database correlated_union_semantics;
