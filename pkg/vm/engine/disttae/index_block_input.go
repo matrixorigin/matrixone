@@ -95,7 +95,15 @@ func (tbl *txnTableDelegate) ObserveIndexBlockInput(ctx context.Context, read cl
 	column := t.tableDef.Cols[pos]
 	columnType := types.New(types.T(column.Typ.Id), column.Typ.Width, column.Typ.Scale)
 	columnType.Charset = uint8(column.Typ.Charset)
-	match, _, ok := index.MakeScalarZoneMapMatcher(columnType, req.Bound, req.BoundType, req.ComparisonScale, req.Zone, req.Op)
+	var match func(index.ZM) index.ZoneMapMatch
+	if req.PrefixMatch {
+		if req.Op != types.ComparisonEqual {
+			return result, false, nil
+		}
+		match, ok = index.MakePrefixZoneMapMatcher(columnType, req.Bound, req.BoundType)
+	} else {
+		match, _, ok = index.MakeScalarZoneMapMatcher(columnType, req.Bound, req.BoundType, req.ComparisonScale, req.Zone, req.Op)
+	}
 	if !ok {
 		return result, false, nil
 	}
