@@ -87,6 +87,7 @@ func (c *Compile) capturePartialExecution(runC *Compile, attempt uint64) {
 	for i := range partial.RemoteScope {
 		processPhyScope(&partial.RemoteScope[i], nil, query.Nodes, nil)
 	}
+	runC.anal.applyFusedBackfillOutputs(query.Nodes)
 	c.attachResourceSummary(partial)
 	c.anal.partialExecutionPlan, c.anal.partialExecutionQuery = partial, &query
 }
