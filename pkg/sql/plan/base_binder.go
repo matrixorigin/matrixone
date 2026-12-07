@@ -3954,10 +3954,6 @@ func (b *baseBinder) bindGenericFunctionExpr(name string, astArgs []tree.Expr, d
 	return bindFuncExprImplUdf(b, name, udf, astArgs, args, depth, zeroScalarArgs)
 }
 
-func jsonValueUsesContract(spec *tree.JsonValueSpec) bool {
-	return spec != nil && (spec.Returning != nil || spec.OnEmpty.IsExplicit() || spec.OnError.IsExplicit())
-}
-
 func (b *baseBinder) bindJsonValueExpr(astExpr *tree.FuncExpr, depth int32) (*Expr, error) {
 	if len(astExpr.Exprs) != 2 {
 		return nil, moerr.NewInvalidArg(b.GetContext(), "json_value requires document and path", len(astExpr.Exprs))

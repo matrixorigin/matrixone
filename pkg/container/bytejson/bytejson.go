@@ -1068,28 +1068,20 @@ var queryCollectorElementSize = uint64(reflect.TypeFor[ByteJson]().Size())
 const queryCheckInterval = 64
 
 type queryCollector struct {
-	singleDistinct bool
-	multiple       bool
-	values         []ByteJson
-	reserve        func(uint64) (func(), error)
-	release        func()
-	ctx            context.Context
-	steps          uint64
-	err            error
+	values  []ByteJson
+	reserve func(uint64) (func(), error)
+	release func()
+	ctx     context.Context
+	steps   uint64
+	err     error
 }
 
 func (c *queryCollector) done() bool {
-	return c.err != nil || c.multiple
+	return c.err != nil
 }
 
 func (c *queryCollector) append(value ByteJson) {
 	if c.err != nil {
-		return
-	}
-	if c.singleDistinct && len(c.values) != 0 {
-		// Every node of a validated document has its own bytes, including
-		// inline literals. Paths that revisit a node retain its backing slice.
-		c.multiple = &c.values[0].Data[0] != &value.Data[0]
 		return
 	}
 	if c.reserve == nil && c.ctx == nil {
@@ -1247,18 +1239,6 @@ func (bj ByteJson) query(cur *queryCollector, path *Path) {
 	if sub.tp == subPathRange && sub.iRange.matchesIndex(0, 1) {
 		bj.query(cur, &nPath)
 	}
-}
-
-// QuerySingleDistinctValue classifies single-path matches on a validated
-// document. Traversal stops after finding a second distinct node.
-func (bj ByteJson) QuerySingleDistinctValue(path *Path) (value ByteJson, exists, multiple bool) {
-	var first [1]ByteJson
-	collector := queryCollector{singleDistinct: true, values: first[:0]}
-	bj.query(&collector, path)
-	if len(collector.values) == 0 {
-		return Null, false, false
-	}
-	return first[0], true, collector.multiple
 }
 
 func (bj ByteJson) Query(paths []*Path) ByteJson {

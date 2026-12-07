@@ -10,7 +10,10 @@ The document can be JSON, a SQL string, or NULL. Evaluating a non-NULL
 binary string as a document raises a charset error.
 
 A missing match uses ON EMPTY. Multiple distinct matches and conversion
-failures use ON ERROR. When a recursive path revisits a node, it counts once. The conversion follows the extracted JSON domain. For example,
+failures use ON ERROR. When a recursive path revisits a node, it counts once.
+Traversal stops at the second distinct node. If the query is canceled while
+walking the path, execution returns that cancellation as a statement error.
+The conversion follows the extracted JSON domain. For example,
 SIGNED rounds a JSON double to the nearest integer with ties to even and
 requires a complete base-ten integer in a JSON string. Text documents
 use the MySQL 8.0 floating-point decoder for approximate JSON numbers.
@@ -25,7 +28,7 @@ is normalized to the session time zone when bound to TIME or DATETIME.
 At runtime, DATETIME extraction stores the wall time as a microsecond count.
 It drops the source offset, so materializing the result in a derived table
 cannot normalize it to the session time zone as MySQL does. Preserving this
-per-row offset requires separate work on the DATETIME type and materialization.
+per-row offset is tracked in [issue #33998](https://github.com/matrixorigin/matrixone/issues/33998).
 
 The response behavior is checked against MySQL 8.0.46. Handled malformed JSON
 text reports one warning per evaluated row. Handled type conversion failures

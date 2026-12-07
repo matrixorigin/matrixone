@@ -573,6 +573,9 @@ typed_timestamp	extracted_timestamp
 select json_value('[1]', '$**[0]' returning signed error on error) as single_node, json_value('[1,1]', '$**[0]' returning signed default 7 on error) as two_nodes;
 single_node	two_nodes
 1	7
+select json_value('{"a":1,"nested":{"a":2}}', '$**.a' returning signed default 7 on error) as recursive_multiple, json_value('{"a":1}', '$**.missing' returning signed default 9 on empty error on error) as recursive_empty;
+recursive_multiple	recursive_empty
+7	9
 select json_value('{"😀":1}', '$.😀' returning signed) as invalid_unquoted_member;
 Invalid JSON path expression. The error is around character position 6.
 select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted_unicode_member;
@@ -589,6 +592,9 @@ Data truncation: Invalid JSON text in argument 1 to function json_value: "Missin
 select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_decimal_default;
 exact_decimal_default
 9007199254740993.00
+select json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_decimal_error;
+exact_decimal_error
+-9007199254740993.00
 select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty) as surplus_scale;
 Data truncation: DECIMAL DEFAULT value is out of range in 'json_value'
 select json_value('{}', '$.x' returning signed default 1.0 on empty) as decimal_to_signed;

@@ -218,13 +218,13 @@ func TestJSONValueDocumentNumberDomains(t *testing.T) {
 			data, err = value.Marshal()
 			require.NoError(t, err)
 		}
-		extracted := jsonValueExtractAtPath(data, tc.docType, path)
+		extracted := jsonValueExtractAtPath(t.Context(), data, tc.docType, path)
 		require.Equal(t, jsonValueOneValue, extracted.state)
 		decimal, err := parseJSONValueDecimal128(extracted, target)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, decimal.Format(target.Scale))
 	}
-	extracted := jsonValueExtractAtPath([]byte(`{"n":19939729143357036620395143030294.2292022356036}`), types.T_varchar, path)
+	extracted := jsonValueExtractAtPath(t.Context(), []byte(`{"n":19939729143357036620395143030294.2292022356036}`), types.T_varchar, path)
 	require.Equal(t, jsonValueOneValue, extracted.state)
 	require.Equal(t, uint64(0x466f7597abbe005d), math.Float64bits(extracted.value.GetFloat64()))
 
@@ -232,7 +232,7 @@ func TestJSONValueDocumentNumberDomains(t *testing.T) {
 		{" ", "The document is empty.\" at position 1."},
 		{`{"n":1e999}`, "Number too big to be stored in double.\" at position 5."},
 	} {
-		extracted := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+		extracted := jsonValueExtractAtPath(t.Context(), []byte(tc.doc), types.T_varchar, path)
 		require.Equal(t, jsonValueSourceParseError, extracted.state)
 		require.ErrorContains(t, extracted.err, tc.message)
 	}
@@ -243,13 +243,13 @@ func TestJSONValueMySQLFloatMidpoint(t *testing.T) {
 	require.NoError(t, err)
 	const midpoint = "1.000000059604644775390625"
 	for _, input := range []string{midpoint, `"` + midpoint + `"`} {
-		value := jsonValueExtractAtPath([]byte(input), types.T_varchar, path)
+		value := jsonValueExtractAtPath(t.Context(), []byte(input), types.T_varchar, path)
 		require.Equal(t, jsonValueOneValue, value.state)
 		f, err := parseJSONValueFloat32(value, types.T_float32.ToType())
 		require.NoError(t, err)
 		require.Equal(t, float32(1), f, input)
 	}
-	value := jsonValueExtractAtPath([]byte("4e38"), types.T_varchar, path)
+	value := jsonValueExtractAtPath(t.Context(), []byte("4e38"), types.T_varchar, path)
 	require.Equal(t, jsonValueOneValue, value.state)
 	narrowed, err := parseJSONValueFloat32(value, types.T_float32.ToType())
 	require.NoError(t, err)
@@ -319,12 +319,23 @@ func TestJSONValueMySQLPathMatches(t *testing.T) {
 					doc, err = bin.Marshal()
 					require.NoError(t, err)
 				}
-				matched := jsonValueExtractAtPath(doc, oid, path)
+				matched := jsonValueExtractAtPath(t.Context(), doc, oid, path)
 				require.Equal(t, tc.state, matched.state, "%s", oid)
 				require.Equal(t, tc.text, matched.text)
 			}
 		})
 	}
+}
+
+func TestJSONValuePathCancellationIsAHardError(t *testing.T) {
+	path, err := ParseJSONValuePath(t.Context(), "$**.a")
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	extracted := jsonValueExtractAtPath(ctx, []byte(`{"a":1}`), types.T_varchar, path)
+	require.Equal(t, jsonValueHardError, extracted.state)
+	require.ErrorIs(t, extracted.err, context.Canceled)
 }
 
 func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
@@ -349,7 +360,7 @@ func TestJSONValueMySQLInvalidPathsAndMissingColon(t *testing.T) {
 		{`[{"a" 3}]`, "6"},
 	} {
 		t.Run(tc.doc, func(t *testing.T) {
-			extracted := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+			extracted := jsonValueExtractAtPath(t.Context(), []byte(tc.doc), types.T_varchar, path)
 			require.Equal(t, jsonValueSourceParseError, extracted.state)
 			require.ErrorContains(t, extracted.err, `Missing a colon after a name of object member." at position `+tc.position+".")
 		})
@@ -382,7 +393,7 @@ func TestJSONValueDocumentSurrogates(t *testing.T) {
 		{`{"x": [0, "abc\uDC00"]}`, "14"},
 	} {
 		t.Run(tc.doc, func(t *testing.T) {
-			matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+			matched := jsonValueExtractAtPath(t.Context(), []byte(tc.doc), types.T_varchar, path)
 			require.Equal(t, jsonValueSourceParseError, matched.state)
 			require.True(t, moerr.IsMoErrCode(matched.err, moerr.ErrJSONValueInvalidDocument))
 			require.ErrorContains(t, matched.err, `The surrogate pair in string is invalid." at position `+tc.position+".")
@@ -393,7 +404,7 @@ func TestJSONValueDocumentSurrogates(t *testing.T) {
 		{`"\\uD800"`, `\uD800`},
 		{`"�"`, "�"},
 	} {
-		matched := jsonValueExtractAtPath([]byte(tc.doc), types.T_varchar, path)
+		matched := jsonValueExtractAtPath(t.Context(), []byte(tc.doc), types.T_varchar, path)
 		require.Equal(t, jsonValueOneValue, matched.state)
 		require.Equal(t, tc.text, matched.text)
 	}

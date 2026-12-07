@@ -304,6 +304,7 @@ set timestamp = default;
 select json_value('1.000000059604644775390625', '$' returning float) as raw_midpoint, json_value('"1.000000059604644775390625"', '$' returning float) as text_midpoint, json_value('{}', '$.x' returning float default 1.000000059604644775390625 on empty) as default_midpoint;
 select json_value('{}', '$.x' returning datetime(6) default timestamp '2020-01-02 12:34:56.9999999' on empty) as typed_timestamp, json_value('"2020-01-02 12:34:56.9999999"', '$' returning datetime(6)) as extracted_timestamp;
 select json_value('[1]', '$**[0]' returning signed error on error) as single_node, json_value('[1,1]', '$**[0]' returning signed default 7 on error) as two_nodes;
+select json_value('{"a":1,"nested":{"a":2}}', '$**.a' returning signed default 7 on error) as recursive_multiple, json_value('{"a":1}', '$**.missing' returning signed default 9 on empty error on error) as recursive_empty;
 select json_value('{"😀":1}', '$.😀' returning signed) as invalid_unquoted_member;
 select json_value('{"😀":1}', '$."\\ud83d\\ude00"' returning signed) as quoted_unicode_member;
 select json_value('{"a" 3}', '$' returning signed default 7 on error) as missing_colon;
@@ -312,6 +313,7 @@ select json_value('{"a" 3}', '$' returning signed error on error) as missing_col
 
 -- Exact SQL DEFAULT tokens, source-specific real conversion and compact temporal values.
 select json_value('{}', '$.x' returning decimal(30,2) default 9007199254740993.00 on empty) as exact_decimal_default;
+select json_value('[]', '$' returning decimal(30,2) default -9007199254740993.00 on error) as exact_decimal_error;
 select json_value('{}', '$.x' returning decimal(6,2) default 0.2500 on empty) as surplus_scale;
 select json_value('{}', '$.x' returning signed default 1.0 on empty) as decimal_to_signed;
 select json_value('"1 "', '$' returning double default 17 on error) as extracted_trailing, json_value('" 1"', '$' returning float default 17 on error) as extracted_leading, json_value('{}', '$.x' returning double default '1 ' on empty) as default_trailing;

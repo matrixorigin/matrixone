@@ -104,6 +104,33 @@ func (it *PathIterator) Reset(root ByteJson, path *Path) {
 	it.stack = append(it.stack, pathMatchFrame{value: root, path: *path})
 }
 
+// QuerySingleDistinctValue classifies matches on a validated document. Two
+// paths through recursive descent can reach the same node. Traversal stops
+// only when a second distinct node is found.
+func (bj ByteJson) QuerySingleDistinctValue(ctx context.Context, path Path) (value ByteJson, exists, multiple bool, err error) {
+	var frames [8]pathMatchFrame
+	it := PathIterator{stack: frames[:1]}
+	it.stack[0] = pathMatchFrame{value: bj, path: path}
+
+	first, found, err := it.NextContext(ctx)
+	if err != nil || !found {
+		return Null, false, false, err
+	}
+	for {
+		next, found, err := it.NextContext(ctx)
+		if err != nil {
+			return Null, false, false, err
+		}
+		if !found {
+			return first, true, false, nil
+		}
+		// Each node has its own backing bytes, including inline literals.
+		if &first.Data[0] != &next.Data[0] {
+			return first, true, true, nil
+		}
+	}
+}
+
 // Close releases traversal state and all borrowed document views. Reset may
 // be called after Close to reuse the iterator.
 func (it *PathIterator) Close() {

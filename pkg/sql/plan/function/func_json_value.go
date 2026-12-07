@@ -209,7 +209,10 @@ func jsonValueContext(proc *process.Process) context.Context {
 	return proc.Ctx
 }
 
-func jsonValueExtractAtPath(doc []byte, docType types.T, path bytejson.Path) jsonValueExtracted {
+func jsonValueExtractAtPath(ctx context.Context, doc []byte, docType types.T, path bytejson.Path) jsonValueExtracted {
+	if err := ctx.Err(); err != nil {
+		return jsonValueExtracted{state: jsonValueHardError, err: err}
+	}
 	var err error
 
 	var value bytejson.ByteJson
@@ -225,7 +228,7 @@ func jsonValueExtractAtPath(doc []byte, docType types.T, path bytejson.Path) jso
 			return jsonValueExtracted{state: jsonValueHardError, err: err}
 		}
 	} else {
-		value, err = bytejson.ParseJSONValueDocument(moerr.Context(), doc)
+		value, err = bytejson.ParseJSONValueDocument(ctx, doc)
 		if err != nil {
 			if bytejson.IsJSONDocumentDepthError(err) {
 				return jsonValueExtracted{state: jsonValueHardError, err: moerr.NewJSONValueDocumentDepth(moerr.Context())}
@@ -237,7 +240,10 @@ func jsonValueExtractAtPath(doc []byte, docType types.T, path bytejson.Path) jso
 		}
 	}
 
-	matched, exists, multiple := value.QuerySingleDistinctValue(&path)
+	matched, exists, multiple, err := value.QuerySingleDistinctValue(ctx, path)
+	if err != nil {
+		return jsonValueExtracted{state: jsonValueHardError, err: err}
+	}
 	if multiple {
 		return jsonValueExtracted{state: jsonValueMultiple}
 	}
@@ -275,6 +281,9 @@ func jsonValueExecuteCore(
 	ctx := jsonValueEvaluationContext(proc)
 
 	for row := uint64(0); row < uint64(length); row++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		doc, docNull, docErr := docParam.get(row)
 		path, pathNull, pathErr := pathParam.get(row)
 		if pathErr != nil {
@@ -307,7 +316,7 @@ func jsonValueExecuteCore(
 		if docType.Oid != types.T_json && binaryDoc {
 			return moerr.NewInvalidJSONCharset(ctx, "binary")
 		}
-		extracted := jsonValueExtractAtPath(doc, docType.Oid, parsedPath)
+		extracted := jsonValueExtractAtPath(ctx, doc, docType.Oid, parsedPath)
 		switch extracted.state {
 		case jsonValueSQLNull:
 			if err := appendNull(); err != nil {
