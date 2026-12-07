@@ -187,7 +187,7 @@ func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vec
 	if vec.IsConst() || vec.HasNull() {
 		sumEach(sums, offset, groups, vals, nulls)
 	} else {
-		sumRuns(sums, groups, vals[offset:offset+len(groups)])
+		sumRunsAny(sums, groups, vals[offset:offset+len(groups)])
 	}
 	// The loops above write nothing but sums. While some group still has no
 	// value, the groups of this batch that got one are marked here; once
@@ -254,6 +254,86 @@ func sumRuns[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64,
 	}
 }
 
+// sumRuns64Bits bounds the values sumLocal64 takes: each is in
+// [-2^sumRuns64Bits, 2^sumRuns64Bits), so a sum of up to sumRuns64Rows of
+// them stays in int64. A DECIMAL(15) is below 10^15 < 2^50.
+const (
+	sumRuns64Bits = 50
+	sumRuns64Rows = 1 << (63 - sumRuns64Bits)
+	// sumLocalGroups is the most groups sumLocal64 sums in its own array,
+	// whose length is a power of two above it: a mask, not a bounds check,
+	// keeps each index in range.
+	sumLocalGroups = 16
+	sumLocalMask   = 31
+)
+
+// sumRunsAny sums vals into sums by groups: with sumLocal64 for a few groups
+// when every value is within its bound, else with sumRuns.
+func sumRunsAny[A int32 | int64 | uint64](sums []types.Decimal128, groups []uint64, vals []A) {
+	if len(sums) <= sumLocalGroups && len(groups) <= sumRuns64Rows {
+		switch v := any(vals).(type) {
+		case []int64:
+			if sumLocal64(sums, groups, v) {
+				return
+			}
+		case []int32:
+			if sumLocal64(sums, groups, v) {
+				return
+			}
+		}
+	}
+	sumRuns(sums, groups, vals)
+}
+
+// sumLocal64 is sumRuns for at most sumLocalGroups groups and sumRuns64Rows
+// rows, in int64: a run in a register, as in sumRuns, and the other rows in
+// an array of the call's sums per group, where slot 0 takes GroupNotMatched
+// rows and is dropped, so the row loop needs no test for them. The sums go to
+// the state, widened, once at the end. It writes nothing and returns false
+// when some value is outside [-2^sumRuns64Bits, 2^sumRuns64Bits); adding
+// 2^sumRuns64Bits moves that range onto [0, 2^(sumRuns64Bits+1)), so a value
+// outside it sets a higher bit of out.
+func sumLocal64[A int32 | int64](sums []types.Decimal128, groups []uint64, vals []A) bool {
+	const off = 1 << sumRuns64Bits
+	var part [sumLocalMask + 1]int64
+	var out uint64
+	var runGroup uint64
+	var run int64
+	i := 0
+	for ; i+4 <= len(groups); i += 4 {
+		g := groups[i : i+4 : i+4]
+		x := vals[i : i+4 : i+4]
+		a, b, c, d := g[0], g[1], g[2], g[3]
+		v0, v1, v2, v3 := int64(x[0]), int64(x[1]), int64(x[2]), int64(x[3])
+		out |= (uint64(v0) + off) | (uint64(v1) + off) | (uint64(v2) + off) | (uint64(v3) + off)
+		if (a^b)|(a^c)|(a^d) == 0 {
+			if a != runGroup {
+				part[runGroup&sumLocalMask] += run
+				runGroup, run = a, 0
+			}
+			run += (v0 + v1) + (v2 + v3)
+			continue
+		}
+		part[a&sumLocalMask] += v0
+		part[b&sumLocalMask] += v1
+		part[c&sumLocalMask] += v2
+		part[d&sumLocalMask] += v3
+	}
+	part[runGroup&sumLocalMask] += run
+	for ; i < len(groups); i++ {
+		v := int64(vals[i])
+		out |= uint64(v) + off
+		part[groups[i]&sumLocalMask] += v
+	}
+	if out>>(sumRuns64Bits+1) != 0 {
+		return false
+	}
+	for g, sum := range part[1 : len(sums)+1] {
+		sums[g] = sums[g].Add128Unchecked(widen128(sum))
+	}
+	return true
+}
+
 // sumEach is sumRuns for a column with NULLs or a constant, whose one value
 // is vals[0]. It takes the rows of one word of the NULL bitmap at a time:
 // those of a word without NULLs go to sumRuns, the others one by one, where
@@ -269,7 +349,7 @@ func sumEach[A int32 | int64 | uint64](sums []types.Decimal128, offset int, grou
 		word := nulls.Word(row>>6) >> uint(bit)
 		end := min(len(groups), start+64-bit)
 		if word == 0 && constMask != 0 {
-			sumRuns(sums, groups[start:end], vals[row:offset+end])
+			sumRunsAny(sums, groups[start:end], vals[row:offset+end])
 			start = end
 			continue
 		}

@@ -1401,6 +1401,10 @@ type ReaderFilterRequest struct {
 	rowList          []int64
 	borrowColumns    []bool
 	scopedColumns    *objectio.CachedColumnScope
+	// exactOutput and exactPositions are request-local scratch for the exact
+	// scan's output policy (ExactScanOutput).
+	exactOutput    objectio.ExactScanOutput
+	exactPositions []int
 	// pins keeps the shared cache entries that borrowed (read-only) output
 	// columns alias. The cache is shared, so its entries are pinned; the
 	// request's owner is the lender, not the output batch. A reader releases
@@ -1580,6 +1584,29 @@ func (r *ReaderFilterRequest) BorrowColumns(positions []int, width int) []bool {
 		r.borrowColumns[i] = explicit && r.ColumnUse(pos, width) == ReaderColumnRetain
 	}
 	return r.borrowColumns
+}
+
+// ExactScanOutput returns the request's exact-scan output policy, scratch the
+// request reuses across blocks: the reader fills it before each exact read.
+// When the read can publish, its borrow mask covers columns 0..columns-1.
+func (r *ReaderFilterRequest) ExactScanOutput(columns int) *objectio.ExactScanOutput {
+	out := &r.exactOutput
+	if cap(out.Skip) < columns {
+		out.Skip = make([]bool, columns)
+	}
+	out.Skip = out.Skip[:columns]
+	if cap(r.exactPositions) < columns {
+		r.exactPositions = make([]int, columns)
+		for i := range r.exactPositions {
+			r.exactPositions[i] = i
+		}
+	}
+	return out
+}
+
+// ExactBorrowColumns is BorrowColumns for each of the first columns.
+func (r *ReaderFilterRequest) ExactBorrowColumns(columns, width int) []bool {
+	return r.BorrowColumns(r.exactPositions[:columns], width)
 }
 
 // Pins holds the cache entries that borrowed output columns alias.
