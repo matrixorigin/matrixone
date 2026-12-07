@@ -251,6 +251,17 @@ func TestRangeBoundaries(t *testing.T) {
 	signed, unsigned = RangeBoundaries(types.T_int64, nil, 3)
 	require.Nil(t, signed)
 	require.Nil(t, unsigned)
+
+	const base uint64 = 1 << 63
+	stats.HashmapStats.StringRanges = []uint64{base + 1, base + 2, base + 3, base + 4, base + 5, base + 6}
+	// Exact string metadata takes priority over the legacy float boundaries.
+	_, unsigned = RangeBoundaries(types.T_varchar, stats, 3)
+	require.Equal(t, []uint64{base + 1, base + 3}, unsigned)
+	stats.HashmapStats.Nullcnt = 9
+	_, unsigned = RangeBoundaries(types.T_varchar, stats, 3)
+	require.Equal(t, []uint64{base + 2, base + 4}, unsigned)
+	_, unsigned = RangeBoundaries(types.T_varchar, stats, 4)
+	require.Nil(t, unsigned)
 }
 
 func TestShouldSkipObject(t *testing.T) {

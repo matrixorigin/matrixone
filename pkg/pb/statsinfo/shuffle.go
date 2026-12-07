@@ -144,6 +144,8 @@ func (s *ShuffleRange) ReleaseUnused() {
 
 func (s *ShuffleRange) Eval() {
 	k := DefaultEvalSize
+	s.Result = nil
+	s.StringResult = nil
 	if s.Sz == 0 {
 		return
 	}
@@ -199,7 +201,7 @@ func (s *ShuffleRange) Eval() {
 	var head *ShuffleList
 	var node *ShuffleHeap
 	var nulls int64
-	s.Result = make([]float64, k-1)
+	result := make([]float64, k-1)
 	for s.Tree != nil {
 		s.Tree, node = s.Tree.Pop()
 		node.Left = nil
@@ -249,7 +251,7 @@ func (s *ShuffleRange) Eval() {
 	for {
 		if head == nil {
 			for i := 0; i <= k; i++ {
-				s.Result[k-i] = s.Min
+				result[k-i] = s.Min
 			}
 			break
 		}
@@ -267,9 +269,9 @@ func (s *ShuffleRange) Eval() {
 				last -= delta
 				Sz -= delta
 				for last <= 0 {
-					s.Result[k] = node.Key - (last/delta)*(now-node.Key)
-					if s.Result[k] != s.Result[k] {
-						s.Result[k] = node.Key
+					result[k] = node.Key - (last/delta)*(now-node.Key)
+					if result[k] != result[k] {
+						result[k] = node.Key
 					}
 					last += step
 					k--
@@ -287,21 +289,21 @@ func (s *ShuffleRange) Eval() {
 					Sz -= float64(node.Sz)
 					if last <= 0 {
 						if -last <= last+float64(node.Sz) {
-							s.Result[k] = now
+							result[k] = now
 							last = step
 							k--
 							if k < 0 {
 								break
 							}
 						} else {
-							s.Result[k] = now + 1
+							result[k] = now + 1
 							last = step - float64(node.Sz)
 							k--
 							if k < 0 {
 								break
 							}
 							if last <= 0 {
-								s.Result[k] = now
+								result[k] = now
 								last = step
 								k--
 								if k < 0 {
@@ -334,9 +336,9 @@ func (s *ShuffleRange) Eval() {
 				last -= delta
 				Sz -= delta
 				for last < 0 {
-					s.Result[k] = node.Key - (last/delta)*(now-node.Key)
-					if s.Result[k] != s.Result[k] {
-						s.Result[k] = node.Key
+					result[k] = node.Key - (last/delta)*(now-node.Key)
+					if result[k] != result[k] {
+						result[k] = node.Key
 					}
 					last += step
 					k--
@@ -358,39 +360,36 @@ func (s *ShuffleRange) Eval() {
 		head = head.Next
 	}
 	s.Uniform = min(0.999, globalDensity/s.Uniform) // s.Uniform is max local density
-	for i := range s.Result {
-		if s.Result[i] != s.Result[i] {
-			s.Result = nil
-			return
-		}
-	}
 	if s.IsStrType {
-		for i := range s.Result {
-			var frac float64
-			str := make([]byte, s.MaxLen)
-			s.Result[i], _ = math.Modf(s.Result[i])
+		boundaries := make([]uint64, len(result))
+		for i, candidate := range result {
+			if candidate < 0 || math.IsNaN(candidate) || math.IsInf(candidate, 0) {
+				return
+			}
+			digits, _ := math.Modf(candidate)
+			var prefix uint64
 			for j := int64(0); j < s.MaxLen; j++ {
-				s.Result[i], frac = math.Modf(s.Result[i] / lens)
-				k := int(frac*lens + 0.01)
-				if k < 0 {
-					s.Result = nil
+				var frac float64
+				digits, frac = math.Modf(digits / lens)
+				index := int(frac*lens + 0.01)
+				if index < 0 || index >= len(inttobyte) {
 					return
 				}
-				str[j] = inttobyte[k]
+				prefix |= uint64(inttobyte[index]) << (8 * j)
 			}
-			s.Result[i] = 0
-			for j := len(str) - 1; j >= 0; j-- {
-				s.Result[i] = s.Result[i]*256 + float64(str[j])
+			prefix <<= 8 * (8 - s.MaxLen)
+			if digits != 0 || (i > 0 && prefix <= boundaries[i-1]) {
+				return
 			}
-			for j := 8 - len(str); j > 0; j-- {
-				s.Result[i] = s.Result[i] * 256
-			}
+			boundaries[i] = prefix
 		}
+		s.StringResult = boundaries
+		return
 	}
-	for i := 1; i < len(s.Result); i++ {
-		if s.Result[i] == s.Result[i-1] {
-			s.Result = nil
+	for i, candidate := range result {
+		if math.IsNaN(candidate) || (i > 0 && candidate == result[i-1]) {
 			return
 		}
 	}
+	s.Result = result
 }

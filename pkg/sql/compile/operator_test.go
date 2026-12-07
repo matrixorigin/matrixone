@@ -1746,6 +1746,7 @@ func TestConstructShuffleOperatorForJoinSupportsColumnsAndExpressions(t *testing
 		Stats: &plan.Stats{HashmapStats: &plan.HashMapStats{
 			ShuffleColIdx: 0,
 			ShuffleType:   plan.ShuffleType_Range,
+			StringRanges:  []uint64{1<<63 | 1, 1<<63 | 3, 1<<63 | 5, 1<<63 | 7},
 		}},
 		RuntimeFilterProbeList: []*plan.RuntimeFilterSpec{{Tag: 42}},
 	}
@@ -1755,10 +1756,11 @@ func TestConstructShuffleOperatorForJoinSupportsColumnsAndExpressions(t *testing
 	require.Nil(t, leftShuffle.ShuffleExpr)
 	require.Equal(t, int32(42), leftShuffle.RuntimeFilterSpec.Tag)
 
-	rightShuffle := constructShuffleOperatorForJoin(4, node, false)
+	rightShuffle := constructShuffleOperatorForJoin(2, node, false)
 	require.Equal(t, right.Typ.Id, rightShuffle.ShuffleExpr.Typ.Id)
 	require.Equal(t, "serial_full", rightShuffle.ShuffleExpr.GetF().Func.ObjName)
 	require.Nil(t, rightShuffle.RuntimeFilterSpec)
+	require.Equal(t, []uint64{1<<63 | 1}, rightShuffle.ShuffleRangeUint64)
 }
 
 func TestRangeShuffleJoinSingleBucketSkewedBatch(t *testing.T) {

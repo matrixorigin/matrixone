@@ -1458,6 +1458,7 @@ func (gs *GlobalStats) patchStatsCache(key pb.StatsInfoKey, patch *PatchArgs) {
 			result := make([]float64, len(update.Result))
 			copy(result, update.Result)
 			sr.Result = result
+			sr.StringResult = nil
 		}
 	}
 }
