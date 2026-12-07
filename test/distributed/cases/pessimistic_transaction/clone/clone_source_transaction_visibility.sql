@@ -53,14 +53,19 @@ select relname from mo_catalog.mo_tables where reldatabase='clone_source_txn' an
 select datname from mo_catalog.mo_database where datname in ('clone_source_txn_copy','clone_source_txn_branch') order by datname;
 -- BEGIN itself can leave the process operator stale. A new source database
 -- and both targets must still belong to that same transaction.
+-- Planning dependent views must use the same workspace as their base tables.
 begin;
 create database clone_source_txn_new;
 create table clone_source_txn_new.t(id int primary key, v int);
 insert into clone_source_txn_new.t values (7,70);
+create view clone_source_txn_new.v as select id,v from clone_source_txn_new.t;
+create view clone_source_txn_new.v_chain as select id,v from clone_source_txn_new.v;
 create database clone_source_txn_new_copy clone clone_source_txn_new;
 data branch create database clone_source_txn_new_branch from clone_source_txn_new;
 select id,v from clone_source_txn_new_copy.t order by id;
 select id,v from clone_source_txn_new_branch.t order by id;
+select id,v from clone_source_txn_new_copy.v_chain order by id;
+select id,v from clone_source_txn_new_branch.v_chain order by id;
 rollback;
 select datname from mo_catalog.mo_database where datname in ('clone_source_txn_new','clone_source_txn_new_copy','clone_source_txn_new_branch') order by datname;
 -- The same materialization rule applies after the source has been persisted.

@@ -127,12 +127,20 @@ begin;
 create database clone_source_txn_new;
 create table clone_source_txn_new.t(id int primary key, v int);
 insert into clone_source_txn_new.t values (7,70);
+create view clone_source_txn_new.v as select id,v from clone_source_txn_new.t;
+create view clone_source_txn_new.v_chain as select id,v from clone_source_txn_new.v;
 create database clone_source_txn_new_copy clone clone_source_txn_new;
 data branch create database clone_source_txn_new_branch from clone_source_txn_new;
 select id,v from clone_source_txn_new_copy.t order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 7  ¦  70
 select id,v from clone_source_txn_new_branch.t order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  70
+select id,v from clone_source_txn_new_copy.v_chain order by id;
+➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
+7  ¦  70
+select id,v from clone_source_txn_new_branch.v_chain order by id;
 ➤ id[4,32,0]  ¦  v[4,32,0]  𝄀
 7  ¦  70
 rollback;

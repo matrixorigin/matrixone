@@ -1208,7 +1208,7 @@ func handleCloneDatabaseWithSource(
 
 	// clone view table
 	if len(source.viewMap) != 0 {
-		if sortedViews, err = source.sortViews(reqCtx, ses, bh, readSnapshot); err != nil {
+		if sortedViews, err = source.sortViews(reqCtx, ses, bh, restoreSnapshotTS); err != nil {
 			return
 		}
 
