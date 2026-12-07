@@ -241,7 +241,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 
 			fromTS := types.BuildTS(100, 0)
 			toTS := types.BuildTS(200, 0)
-			sqls, buildErr := singleBuilder.BuildInsertSQL(ctx, insBat, fromTS, toTS)
+			sqls, buildErr := singleBuilder.BuildInsertSQL(ctx, insBat, fromTS, toTS, nil)
 			require.NoError(t, buildErr)
 			require.NotEmpty(t, sqls)
 			for _, s := range sqls {
@@ -346,7 +346,7 @@ func TestCDCSinkSessionStripsNBEAndPreservesTextJSONBit(t *testing.T) {
 				require.NoError(t, vector.AppendBytes(insComp.Vecs[2], []byte(r.v), false, mp))
 			}
 			insComp.SetRowCount(len(compRows))
-			sqls, buildErr := compBuilder.BuildInsertSQL(ctx, insComp, types.BuildTS(500, 0), types.BuildTS(600, 0))
+			sqls, buildErr := compBuilder.BuildInsertSQL(ctx, insComp, types.BuildTS(500, 0), types.BuildTS(600, 0), nil)
 			require.NoError(t, buildErr)
 			for _, s := range sqls {
 				require.NoError(t, exec.ExecSQL(ctx, nil, s, false))

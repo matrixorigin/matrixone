@@ -16,9 +16,7 @@ package table_function
 
 import (
 	"bytes"
-	"encoding/json"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/bytejson"
@@ -28,6 +26,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/fulltext"
 	"github.com/matrixorigin/matrixone/pkg/monlp/tokenizer"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -49,6 +48,19 @@ type tokenizeState struct {
 	offset int
 	// holding one call batch, tokenizedState owns it.
 	batch *batch.Batch
+	// runeText is the scratch UTF-8 text of a RuneX content value.
+	runeText []byte
+}
+
+// content returns the bytes of content argument i at nthRow; a RuneX column
+// is read as the CHAR / VARCHAR text it holds. The bytes are valid until the
+// next call.
+func (u *tokenizeState) content(tf *TableFunction, i, nthRow int) []byte {
+	if types.T(tf.Args[i].Typ.Id).IsRune() {
+		u.runeText = types.AppendRawRuneUTF8(u.runeText[:0], tf.ctr.argVecs[i].GetRawBytesAt(nthRow))
+		return u.runeText
+	}
+	return tf.ctr.argVecs[i].GetRawBytesAt(nthRow)
 }
 
 func (u *tokenizeState) end(tf *TableFunction, proc *process.Process) error {
@@ -111,7 +123,7 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 
 	if !u.inited {
 		if len(tf.Params) > 0 {
-			err := sonic.Unmarshal([]byte(tf.Params), &u.param)
+			err := json.Unmarshal([]byte(tf.Params), &u.param)
 			if err != nil {
 				return err
 			}
@@ -147,7 +159,7 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 			if hasContentColumn {
 				content.WriteByte('\n')
 			}
-			data := tf.ctr.argVecs[i].GetStringAt(nthRow)
+			data := string(u.content(tf, i, nthRow))
 
 			// fix issue #19948 return vector type is not datalink even the input argurment type is datalink
 			// so we have to check the input argument instead of vector
@@ -200,7 +212,7 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 			if tf.ctr.argVecs[i].IsNull(uint64(nthRow)) {
 				continue
 			}
-			c := tf.ctr.argVecs[i].GetRawBytesAt(nthRow)
+			c := u.content(tf, i, nthRow)
 
 			var bj bytejson.ByteJson
 			//if tf.ctr.argVecs[i].GetType().Oid == types.T_json {
@@ -240,7 +252,7 @@ func (u *tokenizeState) start(tf *TableFunction, proc *process.Process, nthRow i
 			if tf.ctr.argVecs[i].IsNull(uint64(nthRow)) {
 				continue
 			}
-			c := tf.ctr.argVecs[i].GetRawBytesAt(nthRow)
+			c := u.content(tf, i, nthRow)
 
 			var bj bytejson.ByteJson
 			//if tf.ctr.argVecs[i].GetType().Oid == types.T_json {

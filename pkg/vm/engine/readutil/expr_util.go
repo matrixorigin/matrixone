@@ -18,16 +18,15 @@ import (
 	"context"
 	"strings"
 
-	"go.uber.org/zap"
-
 	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
+	"go.uber.org/zap"
 )
 
 func candidateColumnDefinition(expr *plan.Expr, table *plan.TableDef) *plan.ColDef {
@@ -150,8 +149,8 @@ func ConstructInExpr(
 			return nil, err
 		}
 	}
-	colExpr := NewColumnExpr(0, plan2.MakePlan2Type(colVec.GetType()), colName)
-	return plan2.MakeInExpr(
+	colExpr := NewColumnExpr(0, colVec.GetType().PlanType(), colName)
+	return sqlutil.MakeInExpr(
 		ctx,
 		colExpr,
 		int32(length),
@@ -213,7 +212,7 @@ func getColDefByName(expr *plan.Expr, name string, colPos int32, tableDef *plan.
 				zap.String("col-name", name),
 				zap.Int32("scan-col-pos", colPos),
 				zap.Int32("relation-col-pos", pos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -224,6 +223,74 @@ func compPkCol(colName string, pkName string) bool {
 	dotIdx := strings.Index(colName, ".")
 	colName = colName[dotIdx+1:]
 	return colName == pkName
+}
+
+// normalizeSortKeyDecimalBounds converts scalar constants to the column's
+// persisted scale. A round trip proves that no SQL value was rounded,
+// truncated or overflowed. Otherwise the caller must use residual SQL
+// evaluation instead of risking false-negative sort-key pruning.
+func normalizeSortKeyDecimalBounds(columnType types.Type, valueExprs []*plan.Expr, values [][]byte) ([][]byte, bool) {
+	if !columnType.Oid.IsDecimal() {
+		return values, true
+	}
+	if len(valueExprs) != len(values) {
+		return nil, false
+	}
+	normalized := make([][]byte, len(values))
+	copy(normalized, values)
+	for i, valueExpr := range valueExprs {
+		if valueExpr == nil || types.T(valueExpr.Typ.Id) != columnType.Oid {
+			return nil, false
+		}
+		if values[i] == nil {
+			continue
+		}
+		if len(values[i]) != columnType.Oid.FixedLength() {
+			return nil, false
+		}
+		delta := columnType.Scale - valueExpr.Typ.Scale
+		if delta == 0 {
+			continue
+		}
+		switch columnType.Oid {
+		case types.T_decimal64:
+			value := types.DecodeDecimal64(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal64(&scaled)
+		case types.T_decimal128:
+			value := types.DecodeDecimal128(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal128(&scaled)
+		case types.T_decimal256:
+			value := types.DecodeDecimal256(values[i])
+			scaled, err := value.Scale(delta)
+			if err != nil {
+				return nil, false
+			}
+			roundTrip, err := scaled.Scale(-delta)
+			if err != nil || roundTrip.Compare(value) != 0 {
+				return nil, false
+			}
+			normalized[i] = types.EncodeDecimal256(&scaled)
+		default:
+			return nil, false
+		}
+	}
+	return normalized, true
 }
 
 func evalValue(
@@ -257,7 +324,7 @@ func evalValue(
 				"Bad-ColExpr",
 				zap.String("col-name", colName),
 				zap.String("pk-name", pkName),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
@@ -282,18 +349,48 @@ func evalValue(
 				zap.String("col-name", colName),
 				zap.Int32("col-actual-pos", col.Col.ColPos),
 				zap.Int32("col-expected-pos", colPos),
-				zap.String("col-expr", plan2.FormatExpr(expr, plan2.FormatOption{})),
+				zap.String("col-expr", sqlutil.FormatExpr(expr, sqlutil.FormatOption{})),
 			)
 		}
 	})
 
+	columnType := types.New(types.T(tblDef.Cols[colPos].Typ.Id), tblDef.Cols[colPos].Typ.Width, tblDef.Cols[colPos].Typ.Scale)
 	if isVec {
-		return true, types.T(tblDef.Cols[colPos].Typ.Id), [][]byte{val}
+		if columnType.Oid.IsDecimal() {
+			// MakeInExpr labels the argument with the column type, while the
+			// serialized vector carries its own type and scale. Inspect only the
+			// decoded metadata; filter construction owns NULL removal and sorting.
+			vec, err := decodePKInVector(val)
+			if err != nil {
+				return false, 0, nil
+			}
+			defer vec.Free(nil)
+			if vec.GetType().Oid != columnType.Oid || vec.GetType().Scale != columnType.Scale {
+				return false, 0, nil
+			}
+		}
+		return true, columnType.Oid, [][]byte{val}
 	}
-	if mixedTemporalColumnAndValues(types.T(tblDef.Cols[colPos].Typ.Id), valExprs) {
+	if mixedTemporalColumnAndValues(columnType.Oid, valExprs) {
 		return false, 0, nil
 	}
-	return true, types.T(tblDef.Cols[colPos].Typ.Id), vals
+	if columnType.Oid.IsDecimal() {
+		boundCount := len(vals)
+		if exprImpl.F.Func.ObjName == "in_range" || exprImpl.F.Func.ObjName == "prefix_in_range" {
+			// The third argument is the open/closed range marker, not a decimal
+			// bound. Keep it out of type and scale validation.
+			boundCount = 2
+		}
+		if len(valExprs) < boundCount || len(vals) < boundCount {
+			return false, 0, nil
+		}
+		normalized, normalizedOK := normalizeSortKeyDecimalBounds(columnType, valExprs[:boundCount], vals[:boundCount])
+		if !normalizedOK {
+			return false, 0, nil
+		}
+		copy(vals[:boundCount], normalized)
+	}
+	return true, columnType.Oid, vals
 }
 
 // A BasePKFilter compares persisted primary-key bytes directly. DATETIME and
@@ -386,7 +483,7 @@ func getConstBytesFromExpr(exprs []*plan.Expr) ([][]byte, bool) {
 			vals[idx] = nil
 			vals[idx] = append(vals[idx], fExpr.Fold.Data...)
 		} else {
-			logutil.Warnf("const folded val expr is not a fold expr: %s\n", plan2.FormatExpr(exprs[idx], plan2.FormatOption{}))
+			logutil.Warnf("const folded val expr is not a fold expr: %s\n", sqlutil.FormatExpr(exprs[idx], sqlutil.FormatOption{}))
 			return nil, false
 		}
 	}
@@ -420,7 +517,7 @@ func mustColVecValueFromBinaryFuncExpr(expr *plan.Expr_F) (*plan.Expr_Col, []byt
 			return colExpr, fExpr.Fold.Data, ok
 		}
 
-		logutil.Warnf("const folded val expr is not a vec expr: %s\n", plan2.FormatExpr(valExpr, plan2.FormatOption{}))
+		logutil.Warnf("const folded val expr is not a vec expr: %s\n", sqlutil.FormatExpr(valExpr, sqlutil.FormatOption{}))
 		return nil, nil, false
 	}
 
@@ -435,7 +532,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 	}
 
 	containerType := typ.ToType()
-	exprType := plan2.MakePlan2Type(&containerType)
+	exprType := containerType.PlanType()
 
 	return &plan.Expr{
 		Typ: exprType,
@@ -452,7 +549,7 @@ func MakeColExprForTest(idx int32, typ types.T, colName ...string) *plan.Expr {
 func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	argTypes := make([]types.Type, len(args))
 	for i, arg := range args {
-		argTypes[i] = plan2.MakeTypeByPlan2Expr(arg)
+		argTypes[i] = types.MustTypeFromPlan(arg.Typ)
 	}
 
 	finfo, err := function.GetFunctionByName(context.TODO(), name, argTypes)
@@ -463,7 +560,7 @@ func MakeFunctionExprForTest(name string, args []*plan.Expr) *plan.Expr {
 	retTyp := finfo.GetReturnType()
 
 	return &plan.Expr{
-		Typ: plan2.MakePlan2Type(&retTyp),
+		Typ: retTyp.PlanType(),
 		Expr: &plan.Expr_F{
 			F: &plan.Function{
 				Func: &plan.ObjectRef{
@@ -499,7 +596,7 @@ func MakeInExprForTest[T any](
 				Args: []*plan.Expr{
 					arg0,
 					{
-						Typ: plan2.MakePlan2Type(vec.GetType()),
+						Typ: vec.GetType().PlanType(),
 						Expr: &plan.Expr_Vec{
 							Vec: &plan.LiteralVec{
 								Len:  int32(len(vals)),

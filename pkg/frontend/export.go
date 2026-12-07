@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/parquet-go/parquet-go"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -1771,11 +1771,30 @@ func (ec *ExportConfig) Write(execCtx *ExecCtx, crs *perfcounter.CounterSet, bat
 	return nil
 }
 
+// cloneExportWorkerBatch copies bat for the export writers, with each RuneX
+// column as the CHAR(N) / VARCHAR(N) text it stands for, so the writers see
+// only the string types they already encode.
 func cloneExportWorkerBatch(
 	bat *batch.Batch,
 	mp *mpool.MPool,
 ) (*batch.Batch, error) {
-	return bat.Dup(mp)
+	copied, err := bat.Dup(mp)
+	if err != nil {
+		return nil, err
+	}
+	for i, vec := range copied.Vecs {
+		if vec == nil || !vec.GetType().Oid.IsRune() {
+			continue
+		}
+		text, err := vector.RuneTextVector(vec, false, mp)
+		if err != nil {
+			copied.Clean(mp)
+			return nil, err
+		}
+		vec.Free(mp)
+		copied.Vecs[i] = text
+	}
+	return copied, nil
 }
 
 // writeParquet writes a batch to the parquet writer

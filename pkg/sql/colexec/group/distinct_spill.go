@@ -1980,6 +1980,7 @@ func (ctr *container) finalizeGroupedDistinctLeaf(
 		true,
 		true,
 		0,
+		false,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
@@ -2229,6 +2230,7 @@ func (ctr *container) writeCompactedDistinctContributions(
 		true,
 		true,
 		0,
+		false,
 		ctr.hashAllocation,
 		ctr.hashIterator,
 	); err != nil {
@@ -2342,7 +2344,7 @@ func (ctr *container) finalizeSingleGroupDistinctPartition(
 	var groupSet ResHashRelated
 	defer groupSet.Free0()
 	if err := groupSet.BuildHashTable(
-		proc.Ctx, ctr.mp, false, true, true, 0,
+		proc.Ctx, ctr.mp, false, true, true, 0, false,
 		ctr.hashAllocation, ctr.hashIterator); err != nil {
 		return false, err
 	}

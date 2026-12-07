@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 )
@@ -538,10 +539,13 @@ func requireBranchReadOnTableName(
 		// Keep the historical relation used by the existing privilege probe, but
 		// avoid applying query scope validation to this synthetic statement. The
 		// DATA BRANCH endpoint validates the named snapshot against its relation.
-		normalized.AtTsExpr = newMoTimestampHint(operandSnapshot.TS.PhysicalTime)
+		normalized.AtTsExpr = newMoTimestampHint(*operandSnapshot.TS)
 	}
 	stmt := branchSelectForTableName(normalized)
-	p, err := buildPlan(ctx, ses, ses.GetTxnCompileCtx(), stmt)
+	compiler := ses.GetTxnCompileCtx()
+	p, err := buildPlanWithStats(ctx, ses, compiler, func() (*plan.Plan, error) {
+		return plan2.BindSelectForAuthorization(compiler, stmt)
+	})
 	if err != nil {
 		return stats, err
 	}

@@ -15,7 +15,6 @@
 package plan
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -24,20 +23,22 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
 )
 
 func TestCorrelationSinkReductionPreservesMainOutput(t *testing.T) {
 	builder := NewQueryBuilder(plan.Query_DELETE, NewMockCompilerContext(true, newPlanTestProcess(t)), false, true)
 	x := MakePlan2Int64ConstExprWithType(1)
+	col := GetColExpr(x.Typ, 0, 0)
 	builder.qry.Nodes = []*plan.Node{
 		{NodeType: plan.Node_VALUE_SCAN, ProjectList: []*plan.Expr{x}},
 		{NodeType: plan.Node_SINK, Children: []int32{0}, ProjectList: []*plan.Expr{x}},
-		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: []*plan.Expr{x}},
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{0}, ProjectList: []*plan.Expr{col}},
 		{NodeType: plan.Node_PROJECT, Children: []int32{2}, ProjectList: []*plan.Expr{x}},
 		{NodeType: plan.Node_VALUE_SCAN, ProjectList: []*plan.Expr{x}},
 		{NodeType: plan.Node_SINK, Children: []int32{4}, ProjectList: []*plan.Expr{x}},
-		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{2}, ProjectList: []*plan.Expr{x}},
+		{NodeType: plan.Node_SINK_SCAN, SourceStep: []int32{2}, ProjectList: []*plan.Expr{col}},
 		{NodeType: plan.Node_PROJECT, Children: []int32{6}, ProjectList: []*plan.Expr{x}},
 	}
 	for id, node := range builder.qry.Nodes {

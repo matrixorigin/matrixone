@@ -21,6 +21,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -704,6 +705,16 @@ func (opts StatementOption) KeepAutoIncrement() uint64 {
 func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
 	opts.keepAutoIncrement = keep
 	return opts
+}
+
+// WithReplacementTable identifies the existing table an internal DDL statement is rebuilding.
+func (opts StatementOption) WithReplacementTable(table defines.TableIdentity) StatementOption {
+	opts.replacementTable = table
+	return opts
+}
+
+func (opts StatementOption) ReplacementTable() defines.TableIdentity {
+	return opts.replacementTable
 }
 
 func (opts StatementOption) KeepLogicalId() uint64 {

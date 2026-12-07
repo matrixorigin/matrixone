@@ -1402,7 +1402,7 @@ func (s *Scope) waitForRuntimeFilters(c *Compile) (out []receivedRuntimeFilter, 
 				case message.RuntimeFilter_DROP:
 					return nil, true, nil
 				case message.RuntimeFilter_IN:
-					inExpr := plan2.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
+					inExpr := util.MakeInExpr(c.proc.Ctx, spec.Expr, msg.Card, msg.Data, spec.MatchPrefix)
 					runtimeFilters = append(runtimeFilters, receivedRuntimeFilter{spec: spec, expr: inExpr})
 					requiredSatisfied = true
 				case message.RuntimeFilter_UNIQUEJOINKEYS:
@@ -2020,6 +2020,10 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 }
 
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
+	if s.skipSelectiveInBackfill(c) {
+		s.NodeInfo.Data = nil
+		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
+	}
 	if s.DataSource != nil && s.DataSource.markGuard != nil {
 		// The scan template can survive a retry while workers reset separately.
 		if scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {

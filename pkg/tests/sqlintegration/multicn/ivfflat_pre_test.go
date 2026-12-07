@@ -17,12 +17,13 @@ package multicn
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -31,6 +32,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,7 +164,7 @@ func testIvfflatPreSingleRoundAcrossCNs(t *testing.T, cluster embed.Cluster) {
 		num, err := strconv.ParseUint(offset, 10, 16)
 		require.NoError(t, err)
 		objectID := objectio.NewObjectidWithSegmentIDAndNum((*objectio.Segmentid)(&id), uint16(num))
-		return plan.IVFObjectIDHashToRange(*objectID, 2)
+		return shuffle.IVFObjectIDHashToRange(*objectID, 2)
 	}
 	flushOwner(0)
 

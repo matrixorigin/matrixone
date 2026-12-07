@@ -15,6 +15,7 @@
 package disttae
 
 import (
+	"context"
 	"sync"
 	"testing"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine/disttae/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,7 +66,7 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 				&engine.AttributeDef{Attr: engine.Attribute{Name: "original", Seqnum: 0, Type: typ}},
 			}
 			extra := &api.SchemaExtra{NextColSeqnum: tc.next}
-			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, true, extra, nil))
+			require.NoError(t, db.createWithID(ctx, "evolved", 45, 45, false, defs, true, extra, tableCatalogOwnership{}))
 			recreated := txn.tableOps.existAndActive(genTableKey(1, "evolved", 7, "db"))
 			require.NotNil(t, recreated)
 			require.Equal(t, tc.want, recreated.extraInfo.NextColSeqnum)
@@ -78,4 +80,34 @@ func TestCreateWithIDPreservesColumnSequences(t *testing.T) {
 			require.Equal(t, tc.want, api.MustUnmarshalTblExtra(txn.writes[0].bat.Vecs[1+catalog.MO_TABLES_EXTRA_INFO_IDX].GetBytesAt(0)).NextColSeqnum)
 		})
 	}
+}
+
+func TestCreateIndexTableKeepsOwnLogicalIdentity(t *testing.T) {
+	packer := types.NewPacker()
+	t.Cleanup(packer.Close)
+	eng := &Engine{packerPool: fileservice.NewPool(1,
+		func() *types.Packer { return packer }, (*types.Packer).Reset, nil)}
+	eng.catalog.Store(cache.NewCatalog())
+
+	op, txn := newResetTxnForTest(t, eng)
+	t.Cleanup(func() { cleanTxnWritesForTest(txn) })
+	txn.tnStores = []DNStore{{}}
+	catalogDB := &txnDatabase{op: op, databaseId: catalog.MO_CATALOG_ID, databaseName: catalog.MO_CATALOG}
+	txn.tableCache.Store(genTableKey(catalog.System_Account, catalog.MO_TABLES_LOGICAL_ID_INDEX_TABLE_NAME,
+		catalog.MO_CATALOG_ID, catalog.MO_CATALOG), &txnTableDelegate{origin: &txnTable{
+		db: catalogDB, tableId: catalog.MO_TABLES_LOGICAL_ID_INDEX_ID,
+	}})
+
+	ctx := defines.AttachAccountId(t.Context(), catalog.System_Account)
+	ctx = context.WithValue(ctx, defines.TableIDKey{}, uint64(101))
+	ctx = context.WithValue(ctx, defines.LogicalIdKey{}, uint64(77))
+	name := catalog.IndexTableNamePrefix + "test"
+	db := &txnDatabase{op: op, databaseId: 10, databaseName: "db"}
+	defs := []engine.TableDef{
+		&engine.AttributeDef{Attr: engine.Attribute{Name: "key", Type: types.T_int64.ToType(), Primary: true}},
+	}
+	require.NoError(t, db.Create(ctx, name, defs))
+	rel, err := db.Relation(ctx, name, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(101), rel.GetTableDef(ctx).GetLogicalId())
 }

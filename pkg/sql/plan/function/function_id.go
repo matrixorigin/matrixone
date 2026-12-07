@@ -20,6 +20,10 @@ const (
 )
 
 // All function IDs
+// Before allocating an ID, check the registries on main and 4.2-dev.
+// Released expressions can retain their numeric function and overload IDs.
+// Compare the changed registry with the latest 4.2 release and the active peer:
+// bash optools/check-function-registry/ci.sh main origin/main HEAD.
 const (
 	EQUAL              = 0 // =
 	NOT_EQUAL          = 1 // <>
@@ -817,42 +821,23 @@ const (
 	MAX_BY          = 559
 	MAX_BY_NON_NULL = 560
 
-	// Version-specific UUID generators. Plain uuid() generates UUIDv7 and
-	// uuid_v7 is registered as an alias for it.
-	UUID_V1 = 562
-	UUID_V4 = 563
-	UUID_V6 = 564
-	// PostgreSQL-style UUID inspection functions.
-	UUID_EXTRACT_VERSION   = 565
-	UUID_EXTRACT_TIMESTAMP = 566
-
-	// SQL ordered-set aggregate functions.
-	PERCENTILE_CONT = 567
-	PERCENTILE_DISC = 568
-
-	// LOAD_TEXT reads a datalink and returns its EXTRACTED plain text (PDF/DOCX parsed
-	// via GetPlainText), unlike load_file which returns raw bytes. Renumbered as main
-	// merges claim ids (562->567->569); referenced by name only, so renumbering is safe.
-	LOAD_TEXT = 569
+	// IDs carried by released 4.2 expressions. Preserve their overload order.
+	LOAD_TEXT             = 562
+	ESQL_TVF_CONNECT      = 563
+	ESQL_TVF_DISCONNECT   = 564
+	SQL_TVF_CONNECT       = 565
+	SQL_TVF_DISCONNECT    = 566
+	LAST_KAFKA_MESSAGE_ID = 567
+	ENUM_DISPLAY_TO_INDEX = 568
 
 	// Manhattan distance. Completes the op_type set an IVF-FLAT index can be built
 	// with: vector_l1_ops was already accepted at CREATE INDEX, but without this
 	// function neither the user query nor the index's own generated search SQL
 	// (MetricTypeToDistFuncName) could name the metric (#25966).
-	// Takes 570 rather than 569: LOAD_TEXT reached main first, so keeping main's
-	// numbering intact leaves the next merge clean. Ids are referenced by name.
 	L1_DISTANCE = 570
 
 	// JSON_ARRAY_APPEND appends values to arrays within a JSON document.
 	JSON_ARRAY_APPEND = 571
-
-	// Foreign-data TVF connection management (esql_tvf / sql_tvf).
-	ESQL_TVF_CONNECT    = 572
-	ESQL_TVF_DISCONNECT = 573
-	SQL_TVF_CONNECT     = 574
-	SQL_TVF_DISCONNECT  = 575
-	// Kafka external table (issue #27518).
-	LAST_KAFKA_MESSAGE_ID = 576
 
 	INTERNAL_JSON_COMPARISON_PARAM = 577 // retired: prepared parameters are typed
 	INTERNAL_JSON_MEMBER_OF        = 578
@@ -975,17 +960,42 @@ const (
 	TEMPORAL_TIMESTAMP_BOUND = 635
 
 	MO_ASSERT_SNAPSHOT_AFTER = 636
-	FK_IGNORE_CHECK          = 637
-	MO_IVF_EXACT_RANKABLE    = 638
-	NOT_NULL_ASSERT          = 639
+
+	// 4.2-dev uses 637–641 for FIRST_ROW, IVF_EXACT_PK_IN, COMPRESS_V2,
+	// UNCOMPRESS_V2 and IVF_F32_L2_SCORE.
+
+	// Version-specific UUID generators. Plain uuid() also has the uuid_v7 alias.
+	UUID_V1 = 642
+	UUID_V4 = 643
+	UUID_V6 = 644
+	// PostgreSQL-style UUID inspection functions.
+	UUID_EXTRACT_VERSION   = 645
+	UUID_EXTRACT_TIMESTAMP = 646
+
+	// SQL ordered-set aggregate functions.
+	PERCENTILE_CONT = 647
+	PERCENTILE_DISC = 648
+
+	FK_IGNORE_CHECK = 649
+
+	// Slot 650 stays unassigned after the IVF runtime revert.
+	NOT_NULL_ASSERT = 651
+
+	// Slot 652 stays unassigned after the AVG runtime revert.
+	ENUM_GENERAL_CI_KEY     = 653
+	ENUM_GENERAL_CI_COMPARE = 654
+	// Shared with the corresponding 4.2-dev prefix_in correction.
+	PREFIX_IN_ROW = 655
 
 	// Keep FUNCTION_END_NUMBER one past the highest allocated function id.
-	FUNCTION_END_NUMBER = 640
+	FUNCTION_END_NUMBER = 656
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
-	"mo_ivf_exact_rankable":         MO_IVF_EXACT_RANKABLE,
+	"_enum_display_to_index":        ENUM_DISPLAY_TO_INDEX,
+	"_enum_general_ci_key":          ENUM_GENERAL_CI_KEY,
+	"_enum_general_ci_compare":      ENUM_GENERAL_CI_COMPARE,
 	"mo_assert_snapshot_after":      MO_ASSERT_SNAPSHOT_AFTER,
 	"__mo_temporal_datetime_bound":  TEMPORAL_DATETIME_BOUND,
 	"__mo_temporal_timestamp_bound": TEMPORAL_TIMESTAMP_BOUND,
@@ -1062,6 +1072,7 @@ var functionIdRegister = map[string]int32{
 
 	"prefix_eq":       PREFIX_EQ,
 	"prefix_in":       PREFIX_IN,
+	"prefix_in_row":   PREFIX_IN_ROW,
 	"prefix_between":  PREFIX_BETWEEN,
 	"prefix_in_range": PREFIX_IN_RANGE,
 	// aggregate

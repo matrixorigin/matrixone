@@ -115,6 +115,18 @@ func bindAndOptimizeSelectQueryWithValidatorAndCapture(
 		ctx, stmt, builder.isReusablePlan(),
 	)
 	bindCtx := NewBindContext(builder, nil)
+	// Only the persisted definition's entry block may install its resolver.
+	// NewBindContext is also used for other, independently bound View bodies.
+	if captureCtx, ok := ctx.(*viewDependencyCaptureContext); ok {
+		if stored, ok := captureCtx.CompilerContext.(*viewRegenerationContext); ok {
+			bindCtx.publishedViewSubscription = stored.publishedViewSubscription
+			bindCtx.publishedViewInPublisherCatalog = stored.publishedViewInPublisherCatalog
+			if stored.publishedViewSource != nil {
+				bindCtx.defaultDatabase = stored.defaultDatabase
+				bindCtx.publishedViewSource = stored.publishedViewSource
+			}
+		}
+	}
 	builder.zeroScalarPolicy = zeroScalarPolicy
 	bindCtx.restoreViewMySQLSpecialTypes = restoreViewMySQLSpecialTypes
 	if capture != nil {
@@ -1268,9 +1280,6 @@ func findResultColumnSourceAtNode(
 
 	if node.NodeType == plan.Node_JOIN {
 		return findResultColumnSourceAtJoin(query, node, ref, visited, preferLocal)
-	}
-	if node.NodeType == plan.Node_UNION_ALL && node.ExtraOptions == ivfNullCandidateUnionOption {
-		return resultColumnSourceFromIvfNullCandidateUnion(query, node, ref, visited)
 	}
 
 	if !isResultColumnTransparentNode(node.NodeType) || len(node.Children) == 0 {

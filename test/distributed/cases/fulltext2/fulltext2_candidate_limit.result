@@ -487,7 +487,8 @@ insert into ft_include values
 (1, 'needle needle needle', 0, 'a'),
 (2, 'needle needle medium', 1, 'b'),
 (3, 'needle alpha', 1, 'c'),
-(4, 'needle alpha beta', 1, 'd');
+(4, 'needle alpha beta', 1, 'd'),
+(5, 'alpha beta gamma', 0, 'e');
 set experimental_fulltext2_index = 1;
 create fulltext2 index ft_include_idx on ft_include(body) include(category) with parser gojieba;
 select id, payload from ft_include where match(body) against('needle' in natural language mode) and category = 1 order by id limit 2 offset 1;
@@ -573,8 +574,8 @@ Project  𝄀
                     Fulltext Index: ft_include_idx, Candidate Limit: 2
 select id from ft_include where match(body) against('needle' in natural language mode) and category = 1 and payload <> 'b' order by match(body) against('needle' in natural language mode) desc limit 2;
 ➤ id[-5,64,0]  𝄀
-4  𝄀
-3
+3  𝄀
+4
 select id from ft_include where match(body) against('needle' in natural language mode) and category = 1 order by id desc limit 2 offset 1;
 ➤ id[-5,64,0]  𝄀
 3  𝄀

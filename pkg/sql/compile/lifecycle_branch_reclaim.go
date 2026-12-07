@@ -111,10 +111,7 @@ func (c *Compile) prepareBranchReclaimRC(deadTIDs []uint64, exclusiveSnapshotGat
 			func() error {
 				for start := 0; start < len(selected); start += batchSize {
 					end := min(start+batchSize, len(selected))
-					if err := c.runExactBranchMutationRC(fmt.Sprintf(
-						"update %s.%s set table_deleted = true where table_id in (%s)",
-						catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, branchReclaimIDList(selected[start:end]),
-					)); err != nil {
+					if err := c.markBranchRowsDeletedRC(selected[start:end]); err != nil {
 						return err
 					}
 				}
@@ -148,6 +145,13 @@ func (c *Compile) prepareBranchReclaimRC(deadTIDs []uint64, exclusiveSnapshotGat
 		}
 		return nil
 	}, dag, nil
+}
+
+func (c *Compile) markBranchRowsDeletedRC(ids []uint64) error {
+	return c.runExactBranchMutationRC(fmt.Sprintf(
+		"update %s.%s set table_deleted = true where table_id in (%s)",
+		catalog.MO_CATALOG, catalog.MO_BRANCH_METADATA, branchReclaimIDList(ids),
+	))
 }
 
 func removeCompactedBranchRows(dag *databranchutils.BranchReclaimDag, ids []uint64) {
@@ -192,11 +196,10 @@ func (c *Compile) compactExpiredAlterDataBranchLineageRC(deadTIDs []uint64) ([]u
 		return nil, err
 	}
 	now := c.proc.GetTxnOperator().SnapshotTS().ToStdTime().UTC()
-	sources, err := c.loadAlterDataBranchHistoricalSources(now)
+	plan, err := c.planAlterLineageCompaction(dag, edges, now)
 	if err != nil {
 		return nil, err
 	}
-	plan := databranchutils.ComputeAlterLineageCompactionPlan(dag, edges, sources)
 	selectedIDs := make([]uint64, 0, len(plan.TableIDs))
 	selectedNames := make([]string, 0, len(plan.SnapshotNames))
 	for _, id := range plan.TableIDs {

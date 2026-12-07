@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"math/big"
@@ -75,6 +74,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/multi_update"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/offset"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/order"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec/output"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/partition"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/postdml"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/preinsert"
@@ -105,8 +105,10 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/gpumode"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	routing "github.com/matrixorigin/matrixone/pkg/vm/engine/shuffle"
 	"github.com/matrixorigin/matrixone/pkg/vm/message"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -203,12 +205,15 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.DedupDeleteMarkerColIdx = t.DedupDeleteMarkerColIdx
 		op.DedupDeleteKeepColIdxList = t.DedupDeleteKeepColIdxList
 		op.TrackNullKeys = t.TrackNullKeys
+		op.LocalDomain, op.LocalDomainID, op.LocalDomainSources = t.LocalDomain, t.LocalDomainID, t.LocalDomainSources
+		op.SetInfo(&info)
 		return op
 
 	case vm.Group:
 		t := sourceOp.(*group.Group)
 		op := group.NewArgument()
 		op.NeedEval = t.NeedEval
+		op.MembershipThreshold, op.MembershipKeyIndex = t.MembershipThreshold, t.MembershipKeyIndex
 		op.SpillMem = t.SpillMem
 		op.GroupingFlag = t.GroupingFlag
 		op.DynamicGrouping = t.DynamicGrouping
@@ -362,6 +367,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.OrderBySpecs = t.OrderBySpecs
 		op.Limit = t.Limit
 		op.PartitionByCount = t.PartitionByCount
+		op.BatchRank = t.BatchRank
 		op.PreReduce = t.PreReduce
 		op.WithTies = t.WithTies
 		op.Algorithm = t.Algorithm
@@ -659,6 +665,13 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.ProjectList = t.ProjectList
 		op.SetInfo(&info)
 		return op
+	case vm.Output:
+		// Every copy calls the same Func, so only a parallel pipeline whose
+		// Func is safe for concurrent use may place Output below duplication.
+		t := sourceOp.(*output.Output)
+		op := output.NewArgument().WithData(t.Data).WithFunc(t.Func).WithBlock(t.Blocking())
+		op.SetInfo(&info)
+		return op
 	case vm.UnionAll:
 		t := sourceOp.(*unionall.UnionAll)
 		if t.SequentialBranches != 0 {
@@ -671,6 +684,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		t := sourceOp.(*apply.Apply)
 		op := apply.NewArgument()
 		op.ApplyType = t.ApplyType
+		op.Conditions = t.Conditions
 		op.Result = t.Result
 		op.Typs = t.Typs
 		op.IndexSearchScan = plan2.DeepCopyIndexSearchScan(t.IndexSearchScan)
@@ -760,6 +774,7 @@ func dupOperatorWithContext(sourceOp vm.Operator, index int, maxParallel int, du
 		op.SpillThreshold = t.SpillThreshold
 		op.OldColCapturePlaceholderIdxList = t.OldColCapturePlaceholderIdxList
 		op.OldColCaptureProbeIdxList = t.OldColCaptureProbeIdxList
+		op.SetInfo(&info)
 		return op
 	case vm.RightDedupJoin:
 		t := sourceOp.(*rightdedupjoin.RightDedupJoin)
@@ -946,7 +961,7 @@ func constructPreInsert(nodes []*plan.Node, node *plan.Node, eng engine.Engine, 
 	op.IsNewUpdate = preCtx.IsNewUpdate
 	op.EstimatedRowCount = 0
 	if preCtx.HasAutoCol && nodes[node.Children[0]].Stats != nil {
-		op.EstimatedRowCount = plan2.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
+		op.EstimatedRowCount = plan.EstimatedRowsInt64(nodes[node.Children[0]].Stats.Outcnt)
 	}
 	op.CompPkeyExpr = preCtx.CompPkeyExpr
 	op.ClusterByExpr = preCtx.ClusterByExpr
@@ -2018,6 +2033,9 @@ func constructGroup(_ context.Context, node, childNode *plan.Node, needEval bool
 	arg.GroupingFlag = node.GroupingFlag
 	_, arg.DynamicGrouping = plan2.DecodeGroupingSetExpandOption(childNode.ExtraOptions)
 	arg.SortRollup = plan2.IsSortRollupOption(node.ExtraOptions)
+	if needEval && shuffleDop > 0 {
+		arg.MembershipThreshold, arg.MembershipKeyIndex = plan2.RawGroupMembershipThreshold(node)
+	}
 	arg.GroupBy = node.GroupBy
 	arg.GroupByHashKey = node.GroupByHashKey
 	return arg
@@ -3002,12 +3020,7 @@ func constructShuffleOperatorForJoin(bucketNum int32, node *plan.Node, left bool
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	if left && len(node.RuntimeFilterProbeList) > 0 {
 		arg.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(node.RuntimeFilterProbeList[0])
 	}
@@ -3028,12 +3041,7 @@ func constructShuffleArgForGroup(bucketNum int32, node *plan.Node) *shuffle.Shuf
 	arg.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 	arg.BucketNum = bucketNum
 	arg.StringHashKey = isStringShuffleKeyType(typ)
-	switch types.T(typ) {
-	case types.T_int64, types.T_int32, types.T_int16:
-		arg.ShuffleRangeInt64 = plan2.ShuffleRangeReEvalSigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		arg.ShuffleRangeUint64 = plan2.ShuffleRangeReEvalUnsigned(node.Stats.HashmapStats.Ranges, int(arg.BucketNum), node.Stats.HashmapStats.Nullcnt, plan2.EstimatedRowsInt64(node.Stats.TableCnt))
-	}
+	arg.ShuffleRangeInt64, arg.ShuffleRangeUint64 = routing.RangeBoundaries(types.T(typ), node.Stats, int(bucketNum))
 	return arg
 }
 
@@ -3278,7 +3286,7 @@ func constructBroadcastHashBuild(op vm.Operator, proc *process.Process, mcpu int
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark() && !arg.ExistenceOnly
 		if !arg.AsofBuildLeft && len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = arg.RuntimeFilterSpecs[0]
@@ -3369,7 +3377,7 @@ func constructShuffleHashBuild(node *plan.Node, op vm.Operator, proc *process.Pr
 		ret.NeedBatches = arg.NeedBuildBatches()
 
 		ret.HashOnPK = arg.HashOnPK
-		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark()
+		ret.NeedAllocateSels = !arg.HashOnPK && !arg.IsMark() && !arg.ProbesBuildKeyOnly()
 		ret.TrackNullKeys = arg.IsMark()
 		if len(arg.RuntimeFilterSpecs) > 0 {
 			ret.RuntimeFilterSpec = plan2.DeepCopyRuntimeFilterSpec(arg.RuntimeFilterSpecs[0])
@@ -3476,6 +3484,7 @@ func constructApply(n, right *plan.Node, applyType int, proc *process.Process) *
 	}
 	arg := apply.NewArgument()
 	arg.ApplyType = applyType
+	arg.Conditions = n.OnList
 	arg.Result = result
 	arg.Typs = rightTyps
 	if right.NodeType == plan.Node_INDEX_SEARCH_SCAN {
@@ -3721,7 +3730,16 @@ func constructTableClone(
 	}
 	defer func() { c.proc.Ctx = originalCtx }()
 
-	if mainHasAutoIncr {
+	// A fresh visible column never consumes the source reservation watermark.
+	// Only existing allocators and mapped hidden columns need a catalog read.
+	readSourceOffsets := false
+	for colIdx := range dstAutoIncrNames {
+		if sameColumnIDSpace || clonePlan.SrcTableDef.Cols[colIdx].Hidden {
+			readSourceOffsets = true
+			break
+		}
+	}
+	if readSourceOffsets {
 		if err := c.proc.Ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -3764,9 +3782,12 @@ func constructTableClone(
 			})
 		}()
 
+	}
+	if mainHasAutoIncr {
 		colMaxValue = make(map[string]uint64)
 		for colIdx, colDef := range clonePlan.SrcTableDef.Cols {
-			if !colDef.Typ.AutoIncr || colDef.Hidden {
+			dstName, mapped := dstAutoIncrNames[int32(colIdx)]
+			if !mapped || colDef.Hidden {
 				continue
 			}
 			if err := c.proc.Ctx.Err(); err != nil {
@@ -3798,9 +3819,7 @@ func constructTableClone(
 				defer ret.Close()
 				ret.ReadRows(func(rows int, cols []*vector.Vector) bool {
 					if rows > 0 && len(cols) > 0 && !cols[0].IsNull(0) {
-						if dstName, ok := dstAutoIncrNames[int32(colIdx)]; ok {
-							colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
-						}
+						colMaxValue[dstName] = executor.GetFixedRows[uint64](cols[0])[0]
 					}
 					return false
 				})

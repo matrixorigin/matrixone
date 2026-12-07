@@ -51,6 +51,15 @@ type selectionState struct {
 	// several columns: one decode serves every column, where UnionByMask
 	// scans the bitmap once per column. It is reused across blocks.
 	gather []int64
+	// survivors is the flat batch the predicate chain evaluates its later
+	// predicates on: a block's kept rows of the loaded columns. It views
+	// survivorVecs, which are created once from survivorMP and refilled by
+	// every gather of a block's chain. Their data is released when the chain
+	// returns (releaseSurvivorData), so nothing stays charged while the
+	// reader materializes the block's output; the vectors themselves stay.
+	survivors    batch.Batch
+	survivorVecs []*vector.Vector
+	survivorMP   *mpool.MPool
 }
 
 // minRowListColumns is the number of columns from which a gather decodes
@@ -199,7 +208,35 @@ func (s *selectionState) free(mp *mpool.MPool) {
 	s.pred.Free()
 	s.dep.Free()
 	s.gather = nil
+	s.freeSurvivors()
 	s.freeCompact(mp)
+}
+
+// releaseSurvivorData returns the survivors' data to the pool it came from
+// and keeps the vectors for the next block. The chain runs inside the
+// reader's filter callback, and the reader then materializes the block's
+// output through the same allocation: data kept past the callback would be
+// charged together with that output, and a statement limit that admits
+// each phase on its own could reject the pair.
+func (s *selectionState) releaseSurvivorData() {
+	for _, vec := range s.survivorVecs {
+		if vec != nil {
+			vec.Free(s.survivorMP)
+		}
+	}
+	clear(s.survivors.Vecs)
+	s.survivors.SetRowCount(0)
+}
+
+// freeSurvivors returns the survivor vectors to the pool they came from.
+func (s *selectionState) freeSurvivors() {
+	for _, vec := range s.survivorVecs {
+		if vec != nil {
+			vec.Free(s.survivorMP)
+		}
+	}
+	s.survivorVecs, s.survivorMP = nil, nil
+	s.survivors = batch.Batch{}
 }
 
 func (s *selectionState) freeCompact(mp *mpool.MPool) {

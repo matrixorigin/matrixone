@@ -16,12 +16,16 @@ package frontend
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/btree"
 )
@@ -31,13 +35,16 @@ func TestViewPrivilegePrincipal(t *testing.T) {
 		name, security string
 		grantAccount   uint32
 		grantDB        string
+		published      string
 		allowed        bool
 	}{
-		{"publisher definer", viewSecurityDefiner, 9, "publisher", true},
-		{"colliding subscriber role cannot authorize publisher", viewSecurityDefiner, 7, "publisher", false},
-		{"publisher role cannot use alias grants", viewSecurityDefiner, 9, "sub", false},
-		{"subscriber invoker", viewSecurityInvoker, 7, "sub", true},
-		{"invoker cannot borrow publisher grants", viewSecurityInvoker, 9, "sub", false},
+		{"publisher definer", viewSecurityDefiner, 9, "publisher", "outer", true},
+		{"colliding subscriber role cannot authorize publisher", viewSecurityDefiner, 7, "publisher", "outer", false},
+		{"publisher role cannot use alias grants", viewSecurityDefiner, 9, "sub", "outer", false},
+		{"subscriber invoker", viewSecurityInvoker, 7, "sub", "outer,inner,t", true},
+		{"invoker cannot borrow publisher grants", viewSecurityInvoker, 9, "sub", "outer,inner,t", false},
+		{"invoker needs published intermediate view", viewSecurityInvoker, 7, "sub", "outer,t", false},
+		{"invoker needs published base table", viewSecurityInvoker, 7, "sub", "outer,inner", false},
 	} {
 		for _, cached := range []bool{false, true} {
 			t.Run(tc.name+map[bool]string{false: "/uncached", true: "/cached"}[cached], func(t *testing.T) {
@@ -45,6 +52,7 @@ func TestViewPrivilegePrincipal(t *testing.T) {
 				ses := newTestSession(t, ctrl)
 				t.Cleanup(ses.Close)
 				ses.SetTenantInfo(&TenantInfo{Tenant: "subscriber", TenantID: 7, DefaultRoleID: 50})
+				ses.SetAccountId(7)
 				ctx := defines.AttachAccountId(t.Context(), 7)
 				type queryKey struct {
 					account uint32
@@ -53,6 +61,38 @@ func TestViewPrivilegePrincipal(t *testing.T) {
 				results := make(map[queryKey]ExecResult)
 				positive := &MysqlResultSet{}
 				positive.AddRow([]interface{}{int64(50)})
+				catalogRow := func(values ...interface{}) *MysqlResultSet {
+					return newMrsForPublicationColumns(make([]string, len(values)), [][]interface{}{values})
+				}
+				columnSQL := func(table, column string) string {
+					return fmt.Sprintf("select 1 from mo_catalog.mo_columns where account_id = %d and att_database = 'mo_catalog' and att_relname = '%s' and attname = '%s'", catalog.System_Account, table, column)
+				}
+				if tc.security == viewSecurityInvoker {
+					// Alias lookup uses the data executor; current membership is read
+					// separately through the authority executor below.
+					aliasRows := map[string]*MysqlResultSet{
+						columnSQL("mo_subs", "sub_account_name"): positive,
+						getSubsSql + " and sub_account_id = 7 and sub_name = 'sub'": catalogRow(
+							int64(7), "subscriber", "sub", nil, int64(9), "publisher_account", "p", "publisher", "outer,inner,t", "", "", int64(0)),
+					}
+					original := GetComputationWrapperInBack
+					t.Cleanup(func() { GetComputationWrapperInBack = original })
+					GetComputationWrapperInBack = func(exec *ExecCtx, _ string, input *UserInput, _ string, _ engine.Engine, _ *process.Process, session FeSession) ([]ComputationWrapper, error) {
+						account, err := defines.GetAccountId(exec.reqCtx)
+						require.NoError(t, err)
+						require.Equal(t, uint32(catalog.System_Account), account)
+						row, ok := aliasRows[input.getSql()]
+						require.True(t, ok, "unexpected alias query: %s", input.getSql())
+						session.(*backSession).SetMysqlResultSetOfBackgroundTask(row)
+						return nil, nil
+					}
+					accountSQL, err := getSqlForAccountIdAndStatus(ctx, "publisher_account", true)
+					require.NoError(t, err)
+					results[queryKey{catalog.System_Account, accountSQL}] = catalogRow(int64(9), "open")
+					results[queryKey{catalog.System_Account, columnSQL("mo_pubs", "account_name")}] = positive
+					results[queryKey{catalog.System_Account, fmt.Sprintf(getPubInfoSql, 9) + " and pub_name = 'p'"}] = catalogRow(
+						int64(9), "publisher_account", "p", "publisher", uint64(0), tc.published, "subscriber", "", nil, uint64(50), uint64(50), "")
+				}
 				for _, name := range []string{"outer", "inner"} {
 					meta, err := getSqlForCheckViewMeta(defines.AttachAccountId(ctx, 9), "publisher", name)
 					require.NoError(t, err)

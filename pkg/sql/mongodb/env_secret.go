@@ -16,13 +16,13 @@ package mongodb
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // EnvSecretResolver is a minimal resolver for local deployments and CI. The

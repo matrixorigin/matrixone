@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -39,9 +38,45 @@ import (
 	planfunction "github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )
+
+func TestWarningAttemptPreservesNoteLevelsAndRetry(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	sink := &remoteWarningCollector{}
+	proc.Session = sink
+	first := newWarningAttempt(proc, false)
+	first.collector.AppendNoteDiagnostic(1291, "discarded retry")
+	first.sealFailure(true)
+	first.finish(false, nil)
+	total, records := sink.SnapshotWarnings()
+	require.Zero(t, total)
+	require.Empty(t, records)
+
+	second := newWarningAttempt(proc, false)
+	second.collector.AppendWarningDiagnostic(1265, "warning")
+	second.collector.AppendNoteDiagnostic(1291, "note")
+	second.collector.AppendWarningDiagnostic(1266, "next warning")
+	second.finish(true, sink)
+	total, records = sink.SnapshotWarnings()
+	require.Equal(t, uint64(3), total)
+	require.Equal(t, []remoteWarningDiagnostic{
+		{Code: 1265, Message: "warning"},
+		{Code: 1291, Message: "note", Level: "Note"},
+		{Code: 1266, Message: "next warning"},
+	}, records)
+	failed := newWarningAttempt(proc, false)
+	failed.collector.AppendNoteDiagnostic(1291, "before error")
+	failed.sealFailure(false)
+	failed.collector.AppendNoteDiagnostic(1291, "late callback")
+	failed.finish(false, sink)
+	total, records = sink.SnapshotWarnings()
+	require.Equal(t, uint64(4), total)
+	require.Equal(t, remoteWarningDiagnostic{Code: 1291, Message: "before error", Level: "Note"}, records[3])
+	sink.closeWarnings(false)
+}
 
 func TestInternalSQLWarningAttemptOutcomes(t *testing.T) {
 	for _, outcome := range []string{"success", "parent failure", "child failure", "retry"} {
@@ -298,7 +333,7 @@ func TestStringAssignmentWarningAttemptDiscard(t *testing.T) {
 	require.Len(t, warnings, 1)
 	require.Zero(t, session.totalWarnings, "attempt diagnostics must not publish early")
 
-	attempt.discard()
+	attempt.sealFailure(true)
 	attempt.restore()
 	require.Zero(t, session.totalWarnings, "discarded attempt diagnostics must not leak")
 	require.Nil(t, proc.WarningSink)

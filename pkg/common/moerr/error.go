@@ -184,6 +184,7 @@ const (
 	ErrIndexInvalidJSON       uint16 = 20351
 	ErrIndexDatalink          uint16 = 20352
 	ErrBadNullError           uint16 = 20353
+	ErrDupValueInType         uint16 = 20354
 
 	// Group 4: unexpected state and io errors
 	ErrInvalidState                             uint16 = 20400
@@ -281,6 +282,7 @@ const (
 	// SET NULL action over a NOT NULL child column (MySQL error 1830,
 	// ER_FK_COLUMN_NOT_NULL). The action could never write NULL at runtime.
 	ErrFkColumnNotNull uint16 = 20484
+	ErrSPCaseNotFound  uint16 = 20485
 
 	// Group 5: rpc errors
 	//
@@ -557,6 +559,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrParseError:                   {ER_PARSE_ERROR, []string{"42000"}, "SQL parser error: %s"},
 	ErrConstraintViolation:          {ER_CHECK_CONSTRAINT_VIOLATED, []string{MySQLDefaultSqlState}, "constraint violation: %s"},
 	ErrBadNullError:                 {ER_BAD_NULL_ERROR, []string{"23000"}, "Column '%-.192s' cannot be null"},
+	ErrDupValueInType:               {ER_DUPLICATED_VALUE_IN_TYPE, []string{MySQLDefaultSqlState}, "Column '%-.100s' has duplicated value '%-.64s' in %s"},
 	ErrDuplicateCheckConstraintName: {ER_CHECK_CONSTRAINT_DUP_NAME, []string{MySQLDefaultSqlState}, "Duplicate check constraint name '%-.192s'"},
 	ErrIndexVectorDimension:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector dimension does not match the index: %s"},
 	ErrIndexVectorNonFinite:         {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "vector has a NaN or infinite element"},
@@ -640,6 +643,7 @@ var errorMsgRefer = map[uint16]moErrorMsgItem{
 	ErrFunctionAlreadyExists:                    {ER_UDF_ALREADY_EXISTS, []string{MySQLDefaultSqlState}, "function %s already exists"},
 	ErrProcedureAlreadyExists:                   {ER_UDF_ALREADY_EXISTS, []string{MySQLDefaultSqlState}, "procedure %s already exists"},
 	ErrSPRecursionLimit:                         {ER_SP_RECURSION_LIMIT, []string{MySQLDefaultSqlState}, "Recursive limit %d (as set by the max_sp_recursion_depth variable) was exceeded for routine %.192s"},
+	ErrSPCaseNotFound:                           {ER_SP_CASE_NOT_FOUND, []string{"20000"}, "Case not found for CASE statement"},
 	ErrDropNonExistsFunction:                    {ER_CANT_FIND_UDF, []string{MySQLDefaultSqlState}, "function %s doesn't exist"},
 	ErrNoService:                                {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "service %s not found"},
 	ErrDupServiceName:                           {ER_UNKNOWN_ERROR, []string{MySQLDefaultSqlState}, "duplicate service name %s"},
@@ -1322,6 +1326,14 @@ func NewInvalidInputf(ctx context.Context, format string, args ...any) *Error {
 	return newError(ctx, ErrInvalidInput, msg)
 }
 
+func NewDuplicatedValueInType(ctx context.Context, column, value, typeName string) *Error {
+	return newError(ctx, ErrDupValueInType, column, value, typeName)
+}
+
+func FormatDuplicatedValueInType(column, value, typeName string) string {
+	return fmt.Sprintf(errorMsgRefer[ErrDupValueInType].errorMsgOrFormat, column, value, typeName)
+}
+
 func NewInvalidInput(ctx context.Context, msg string) *Error {
 	return newError(ctx, ErrInvalidInput, msg)
 }
@@ -1915,6 +1927,10 @@ func NewCheckRecursiveLevel(ctx context.Context) *Error {
 
 func NewSPRecursionLimit(ctx context.Context, limit int64, routine string) *Error {
 	return newError(ctx, ErrSPRecursionLimit, limit, routine)
+}
+
+func NewSPCaseNotFound(ctx context.Context) *Error {
+	return newError(ctx, ErrSPCaseNotFound)
 }
 
 func NewCteMemoryQuotaExceeded(ctx context.Context, projected, limit uint64) *Error {

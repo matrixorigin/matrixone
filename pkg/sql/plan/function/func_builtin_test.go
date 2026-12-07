@@ -227,6 +227,24 @@ func TestBuiltInInternalCharMetadataUsesEncodedWidth(t *testing.T) {
 	}
 }
 
+func TestBuiltInInternalCharacterSetEnumDomain(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	encoded := make([]string, 0, 4)
+	for _, identity := range []uint32{types.EnumCollationUTF8Bin, types.EnumCollationGeneralCI, types.EnumCollationUTF8MB4UnicodeCI, 0} {
+		typ := types.NewWithCharset(types.T_enum, 0, 0, uint8(identity))
+		require.NoError(t, typ.SetEnumEncoding(types.EnumEncodingFramed))
+		data, err := typ.Marshal()
+		require.NoError(t, err)
+		encoded = append(encoded, string(data))
+	}
+	tc := NewFunctionTestCase(proc,
+		[]FunctionTestInput{NewFunctionTestInput(types.T_varchar.ToType(), encoded, nil)},
+		NewFunctionTestResult(types.T_int64.ToType(), false, []int64{1, 3, 5, 0}, []bool{false, false, false, true}),
+		builtInInternalCharacterSet)
+	ok, info := tc.RunAndFree()
+	require.True(t, ok, info)
+}
+
 func TestBuiltInInternalNumericPrecisionUsesMySQLDigits(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	typesToEncode := []types.Type{
@@ -1984,6 +2002,31 @@ func TestSerialFullUnicodeKeepsOriginalValue(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tuple, 1)
 	require.Equal(t, []byte("b"), tuple[0])
+}
+
+func TestSerialFullInitializesEncoderAfterNullBatch(t *testing.T) {
+	proc := testutil.NewProcess(t)
+	typ := types.T_varchar.ToType()
+	first := vector.NewConstNull(typ, 1, proc.Mp())
+	defer first.Free(proc.Mp())
+	second := newVectorByType(proc.Mp(), typ, []string{"next"}, nil)
+	defer second.Free(proc.Mp())
+
+	result := vector.NewFunctionResultWrapper(typ, proc.Mp())
+	defer result.Free()
+	op := newOpSerial()
+	defer op.Close()
+	for _, input := range []struct {
+		vec  *vector.Vector
+		want any
+	}{{first, nil}, {second, []byte("next")}} {
+		require.NoError(t, result.PreExtendAndReset(1))
+		require.NoError(t, op.BuiltInSerialFull([]*vector.Vector{input.vec}, result, proc, 1))
+		tuple, err := types.Unpack(result.GetResultVector().GetBytesAt(0))
+		require.NoError(t, err)
+		require.Len(t, tuple, 1)
+		require.Equal(t, input.want, tuple[0])
+	}
 }
 
 func TestSerialUnicodeKeepsOriginalValue(t *testing.T) {

@@ -18,12 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"strings"
 
-	"github.com/bytedance/sonic"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
@@ -40,6 +39,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // ConstructCreateTableSQL used to build CREATE Table statement
@@ -127,7 +127,7 @@ func constructCreateTableSQL(
 ) (string, tree.Statement, error) {
 	return constructCreateTableSQLWithCommentFormat(
 		ctx, tableDef, snapshot, useDbName, cloneStmt, includeChecks,
-		sourceSubscription, legacyDumpDefaults, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
+		sourceSubscription, legacyDumpDefaults, false, false, false, sqlMode, replayOut, fkParents, dbDefaultRef,
 	)
 }
 
@@ -136,8 +136,18 @@ func constructCreateTableSQL(
 // fingerprints. Its output is hash input, not replayable SQL. Ordinary SQL
 // consumers must use ConstructCreateTableSQL, which renders both for replay.
 func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, false)
+}
+
+// ConstructCreateTableSQLForReleasedV1DumpHash renders the v4.2 physical
+// fingerprint. The caller proves the native layout or bytewise text payload.
+func ConstructCreateTableSQLForReleasedV1DumpHash(tableDef *plan.TableDef) (string, error) {
+	return constructCreateTableSQLForDumpHash(tableDef, true)
+}
+
+func constructCreateTableSQLForDumpHash(tableDef *plan.TableDef, releasedV1Fingerprint bool) (string, error) {
 	sql, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, true, true, false, "", nil, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, true, true, false, releasedV1Fingerprint, "", nil, nil, nil,
 	)
 	return sql, err
 }
@@ -147,7 +157,7 @@ func ConstructCreateTableSQLForSchemaHash(tableDef *plan.TableDef) (string, erro
 func ConstructCreateTableSQLForDump(tableDef *plan.TableDef) (string, error) {
 	var replay string
 	_, _, err := constructCreateTableSQLWithCommentFormat(
-		nil, tableDef, nil, false, nil, true, nil, false, false, true, "", &replay, nil, nil,
+		nil, tableDef, nil, false, nil, true, nil, false, false, true, false, "", &replay, nil, nil,
 	)
 	return replay, err
 }
@@ -163,6 +173,7 @@ func constructCreateTableSQLWithCommentFormat(
 	legacyDumpDefaults bool,
 	legacyStoredComments bool,
 	omitImplicitNullDefault bool,
+	releasedV1Fingerprint bool,
 	sqlMode string,
 	replayOut *string,
 	fkParents *[]*ObjectRef,
@@ -226,10 +237,11 @@ func constructCreateTableSQLWithCommentFormat(
 	isClusterTable := util.TableIsClusterTable(tableDef.TableType)
 	displayTableCharset := effectiveTableCharsetForShowCreate(tableDef)
 	columnTableCharset := displayTableCharset
-	if tableDef.TableType == catalog.SystemExternalRel {
+	if tableDef.TableType == catalog.SystemExternalRel || tableDef.EnumUnsupportedDefault != nil {
 		// External-table grammar has no table charset option. Use a sentinel
 		// that makes every text column emit its own replay-safe collation instead
-		// of relying on a table clause that would make the DDL unparsable.
+		// of relying on a table clause that would make the DDL unparsable. A
+		// persisted unsupported default likewise cannot describe its columns.
 		columnTableCharset = uint32(types.CharsetLegacy)
 	}
 
@@ -272,6 +284,10 @@ func constructCreateTableSQLWithCommentFormat(
 		}
 
 		typeStr := formatColTypeForSQLMode(col.Typ, sqlMode)
+		if releasedV1Fingerprint && col.Typ.Id == int32(types.T_bool) {
+			// Released v1 writers hashed BOOL for the native boolean type.
+			typeStr = "BOOL"
+		}
 		if strings.HasPrefix(typeStr, "ENUM") || strings.HasPrefix(typeStr, "SET") {
 			prefix := strings.IndexByte(typeStr, '(')
 			typeStr = strings.ToLower(typeStr[:prefix]) + typeStr[prefix:]
@@ -279,7 +295,14 @@ func constructCreateTableSQLWithCommentFormat(
 			typeStr = strings.ToLower(typeStr)
 		}
 		fmt.Fprintf(buf, "  %s %s", sqlquote.Ident(colNameOrigin), typeStr)
-		appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		// The released writer had no column clause for the proven v1
+		// bytewise VARCHAR. Its replay-safe collation is modern metadata.
+		releasedBytewisePayload := releasedV1Fingerprint && col.Typ.Id == int32(types.T_varchar) &&
+			col.Typ.Charset == uint32(types.CharsetUTF8MB4Bin) &&
+			columnTableCharset == uint32(types.CharsetUTF8MB4Bin)
+		if !releasedBytewisePayload {
+			appendTextCharsetForShowCreate(buf, col.Typ, columnTableCharset)
+		}
 
 		//-------------------------------------------------------------------------------------------------------------
 		if col.GeneratedCol != nil && col.GeneratedCol.Expr != nil {
@@ -431,7 +454,7 @@ func constructCreateTableSQLWithCommentFormat(
 				indexStr += indexIncludeColumnsToString(includedColumns, colNameToOriginName, legacyStoredComments)
 
 				if indexdef.IndexAlgoParams != "" {
-					val, err := sonic.Get([]byte(indexdef.IndexAlgoParams), "parser")
+					val, err := json.Get([]byte(indexdef.IndexAlgoParams), "parser")
 					// ignore err != nil --> value not found
 					if err == nil {
 						parser, err := val.StrictString()
@@ -457,7 +480,7 @@ func constructCreateTableSQLWithCommentFormat(
 						}
 						indexStr += paramStr
 					} else {
-						val, err = sonic.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
+						val, err = json.Get([]byte(indexdef.IndexAlgoParams), catalog.Async)
 						// ignore err != nil --> value not found
 						if err == nil {
 							async, err := val.StrictString()
@@ -761,14 +784,14 @@ func constructCreateTableSQLWithCommentFormat(
 		createStr += "\n"
 	}
 	createStr += ")"
-	if tableDef.TableType != catalog.SystemExternalRel {
+	if !releasedV1Fingerprint && tableDef.TableType != catalog.SystemExternalRel {
 		// Replayed definitions (LIKE, rebuilds and historical restore) must not
 		// inherit a different target database default. Ordinary SHOW can omit
 		// general_ci only when the current database would actually supply it.
 		charsetContext := ctx
 		if useDbName || IsSnapshotValid(snapshot) {
 			charsetContext = nil
-		} else if charsetContext != nil && displayTableCharset == uint32(types.CharsetUTF8) {
+		} else if tableDef.EnumUnsupportedDefault == nil && charsetContext != nil && displayTableCharset == uint32(types.CharsetUTF8) {
 			database := schemaName
 			if sourceSubscription != nil {
 				// The compiler owns the subscriber, not the publisher database.
@@ -807,7 +830,11 @@ func constructCreateTableSQLWithCommentFormat(
 				}
 			}
 		}
-		createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)
+		if unsupported := tableDef.EnumUnsupportedDefault; unsupported != nil {
+			createStr += collation.FormatTableDefault(unsupported.Charset, unsupported.Collation)
+		} else {
+			createStr += tableCharsetForShowCreate(charsetContext, displayTableCharset)
+		}
 	}
 
 	var comment string
@@ -1071,9 +1098,9 @@ func constructCreateTableSQLWithCommentFormat(
 }
 
 func appendTextCharsetForShowCreate(buf *bytes.Buffer, typ plan.Type, tableCharset uint32) {
-	switch types.T(typ.Id) {
-	case types.T_char, types.T_varchar, types.T_text:
-	default:
+	if types.T(typ.Id) == types.T_enum {
+		typ.Charset = typ.EnumCollation
+	} else if !isCharacterColumnType(typ) {
 		return
 	}
 
@@ -1104,14 +1131,21 @@ func appendTextCharsetForShowCreate(buf *bytes.Buffer, typ plan.Type, tableChars
 	}
 }
 
+// ExplicitColumnCollation renders a replayable column collation independent of
+// the receiving table's default.
+func ExplicitColumnCollation(typ plan.Type) string {
+	var buf bytes.Buffer
+	appendTextCharsetForShowCreate(&buf, typ, uint32(types.CharsetLegacy))
+	return buf.String()
+}
+
 func effectiveTableCharsetForShowCreate(tableDef *plan.TableDef) uint32 {
 	if tableDef.DefaultCharset != uint32(types.CharsetLegacy) {
 		return tableDef.DefaultCharset
 	}
 	hasTextColumn := false
 	for _, col := range tableDef.Cols {
-		switch types.T(col.Typ.Id) {
-		case types.T_char, types.T_varchar, types.T_text:
+		if isCharacterColumnType(col.Typ) {
 			hasTextColumn = true
 			if col.Typ.Charset == uint32(types.CharsetLegacy) {
 				// Legacy text was ordered bytewise before charset metadata became
@@ -1468,9 +1502,15 @@ func formatColTypeForSQLMode(colType plan.Type, sqlMode string) string {
 		if isSetPlanType(&colType) {
 			name = "SET"
 		}
-		elements := strings.Split(colType.GetEnumvalues(), ",")
+		var elements []string
 		if isSetPlanType(&colType) {
 			elements = types.DecodeSetValues(colType.Enumvalues)
+		} else {
+			members, err := types.DecodeEnumMembers(colType.Enumvalues, colType.GetEnumEncoding())
+			if err != nil {
+				return "invalid ENUM"
+			}
+			elements = members
 		}
 		for i := range elements {
 			elements[i] = formatStrLitForSQLMode(elements[i], sqlMode)

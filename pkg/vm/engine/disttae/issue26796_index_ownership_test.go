@@ -504,7 +504,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 
 		txn.Lock()
 		base := uint64(txn.writes[0].bat.Size()) + uint64(txn.writes[1].bat.Size())
-		require.Equal(t, base, txn.scanInMemInsertSize(0))
+		require.Equal(t, base, txn.scanInMemWriteSize(0, INSERT))
 		txn.Unlock()
 
 		// probe 9 only lives in entry 1's envelope, so only it hydrates
@@ -515,7 +515,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		txn.Lock()
 		charge := txn.writes[1].keyIndexAccountedSize
 		require.Positive(t, charge)
-		require.Equal(t, base+charge, txn.scanInMemInsertSize(0),
+		require.Equal(t, base+charge, txn.scanInMemWriteSize(0, INSERT),
 			"the spill scan must count the hydrated index bytes of the entries it sizes")
 		txn.Unlock()
 	})
@@ -526,12 +526,12 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		issue26796InsertBatch(t, txn, 9, 12)
 
 		txn.Lock()
-		base := txn.scanInMemInsertSize(0)
+		base := txn.scanInMemWriteSize(0, INSERT)
 		// Position the write threshold one byte above the batch-only workspace:
 		// dumpBatchLocked's partial-dump gate must hold the workspace in
 		// memory before hydration.
 		txn.writeWorkspaceThreshold = base + 1
-		require.Less(t, txn.scanInMemInsertSize(0), txn.writeWorkspaceThreshold,
+		require.Less(t, txn.scanInMemWriteSize(0, INSERT), txn.writeWorkspaceThreshold,
 			"pre-hydration the batch-only workspace sits below the write threshold")
 		txn.Unlock()
 
@@ -542,7 +542,7 @@ func TestIssue26796SpillSizingSeesHydratedKeyIndexBytes(t *testing.T) {
 		txn.Lock()
 		require.GreaterOrEqual(t, txn.approximateInMemInsertSize, txn.writeWorkspaceThreshold,
 			"hydration must push the insert budget over the write threshold")
-		require.False(t, txn.scanInMemInsertSize(0) < txn.writeWorkspaceThreshold,
+		require.False(t, txn.scanInMemWriteSize(0, INSERT) < txn.writeWorkspaceThreshold,
 			"the spill scan must also cross the threshold, or dumpBatchLocked returns early and the over-threshold workspace never spills")
 		require.NoError(t, txn.checkWorkspaceAccountingLocked())
 		txn.Unlock()

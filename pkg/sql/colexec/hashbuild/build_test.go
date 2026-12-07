@@ -38,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/merge"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec/runtimefilter"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	sqlutil "github.com/matrixorigin/matrixone/pkg/sql/util"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/vm"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine/tae/index"
@@ -1675,7 +1676,7 @@ func TestRuntimeFilterStaleProbeContractFailsOpen(t *testing.T) {
 
 	rawPayload, err := oracleBatch.Vecs[1].MarshalBinary()
 	require.NoError(t, err)
-	inExpr := plan2.MakeInExpr(tc.proc.Ctx, newExpr(0, probeType), 1, rawPayload, false)
+	inExpr := sqlutil.MakeInExpr(tc.proc.Ctx, newExpr(0, probeType), 1, rawPayload, false)
 	inResult, freeIn, err := colexec.GetReadonlyResultFromExpression(
 		tc.proc, inExpr, []*batch.Batch{oracleBatch})
 	require.NoError(t, err)
@@ -1807,7 +1808,7 @@ func TestDirectRuntimeFilterUsesDeclaredHashSlot(t *testing.T) {
 	index.UpdateZM(zm, types.EncodeInt32(&lo))
 	index.UpdateZM(zm, types.EncodeInt32(&hi))
 	meta.MustGetColumn(0).SetZoneMap(zm)
-	inExpr := plan2.MakeInExpr(
+	inExpr := sqlutil.MakeInExpr(
 		tc.proc.Ctx, newExpr(0, typ), runtimeFilter.Card, runtimeFilter.Data, false)
 	auxIDCount := plan2.AssignAuxIdForExpr(inExpr, 0)
 	require.False(t, colexec.EvaluateFilterByZoneMap(
@@ -3213,7 +3214,7 @@ func TestObserveExecutionResourceBudgetUsesGenerationSnapshot(t *testing.T) {
 	mp.Free(allocation)
 
 	analyzer := process.NewAnalyzer(0, false, false, "hash build")
-	observeExecutionResourceBudget(analyzer, generation)
+	observeExecutionResourceBudget(analyzer, generation.Snapshot())
 	extra := analyzer.GetOpStats().ExtraStats
 	require.Equal(t, int64(1024), extra["QueryHashBudgetCapBytes"])
 	require.Equal(t, int64(128), extra["QueryHashBudgetPeakBytes"])
@@ -3221,7 +3222,7 @@ func TestObserveExecutionResourceBudgetUsesGenerationSnapshot(t *testing.T) {
 	require.Equal(t, int64(1), extra["QueryHashBudgetReserves"])
 
 	// Sampling the same cumulative generation again must not double count.
-	observeExecutionResourceBudget(analyzer, generation)
+	observeExecutionResourceBudget(analyzer, generation.Snapshot())
 	require.Equal(t, int64(1), extra["QueryHashBudgetRejects"])
 	generation.Close()
 	account.Seal()

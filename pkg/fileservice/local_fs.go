@@ -68,6 +68,34 @@ type LocalFS struct {
 	// DISK-V2 backend.
 	noChecksum bool
 	spillRoot  spillRootHolder
+
+	// dropPageCacheOnRead, when true, advises the kernel (fadvise DONTNEED) to
+	// drop the page cache of every byte range served by Read/ReadCache/NewReader.
+	// The advice is best effort: it lowers the page cache charged to the process
+	// (cgroup) but does not cap it, and every scan then re-reads the disk. When
+	// LocalFS is the primary object store (DISK / DISK-V2 backends), the page
+	// cache is the only cache large enough to hold a scan working set (the memory
+	// cache stores decoded columns and is usually far smaller), so the default
+	// keeps the pages. Writes are unaffected: NewWriter and LocalFSMutator advise
+	// dropping what they wrote after syncing it, and Write gives no advice.
+	//
+	// Set by newDiskFileService/newDiskV2FileService before the LocalFS is
+	// returned, and never changed afterwards, so reads need no synchronization.
+	dropPageCacheOnRead bool
+}
+
+// readPageCacheDropper drops the page cache of a range served by a read.
+// Tests replace it to observe which reads drop pages.
+var readPageCacheDropper = fadviseDontNeed
+
+// dropReadRange drops the page cache of a range served by a read, if enabled.
+func (l *LocalFS) dropReadRange(
+	f *FileWithChecksum[*os.File], contentOffset int64, contentSize int64,
+) {
+	if !l.dropPageCacheOnRead {
+		return
+	}
+	f.dontNeedContentRange(contentOffset, contentSize)
 }
 
 var _ FileService = new(LocalFS)
@@ -701,7 +729,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if entry.Size > 0 && counter.Load() != entry.Size {
 					return moerr.NewUnexpectedEOFNoCtx(path.File)
 				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 
 			} else {
 				var buf []byte
@@ -714,7 +742,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 				if entry.Size > 0 && n != int64(entry.Size) {
 					return moerr.NewUnexpectedEOFNoCtx(path.File)
 				}
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 			}
 
 		} else if entry.ReadCloserForRead != nil {
@@ -782,7 +810,7 @@ func (l *LocalFS) read(ctx context.Context, vector *IOVector, bytesCounter *atom
 			if err = dataEntry.setCachedData(ctx, l); err != nil {
 				return err
 			}
-			fileWithChecksum.dontNeedContentRange(dataEntry.Offset, dataEntry.Size)
+			l.dropReadRange(fileWithChecksum, dataEntry.Offset, dataEntry.Size)
 
 			if dataEntry == &entry {
 				vector.Entries[i] = entry
@@ -846,7 +874,7 @@ func (l *LocalFS) handleReadCloserForRead(
 		*entry.ReadCloserForRead = &readCloser{
 			r: r,
 			closeFunc: func() error {
-				fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 				return file.Close()
 			},
 		}
@@ -857,7 +885,7 @@ func (l *LocalFS) handleReadCloserForRead(
 			r: io.TeeReader(r, buf),
 			closeFunc: func() error {
 				defer file.Close()
-				defer fileWithChecksum.dontNeedContentRange(entry.Offset, entry.Size)
+				defer l.dropReadRange(fileWithChecksum, entry.Offset, entry.Size)
 				var cacheData fscache.Data
 				cacheData, err = entry.ToCacheData(ctx, buf, buf.Bytes(), entry.allocatorForDecode(l))
 				if err != nil {
@@ -1102,7 +1130,9 @@ func (l *LocalFS) NewReader(ctx context.Context, filePath string) (io.ReadCloser
 	return &readCloser{
 		r: fileWithChecksum,
 		closeFunc: func() error {
-			fadviseDontNeed(file, 0, 0)
+			if l.dropPageCacheOnRead {
+				readPageCacheDropper(file, 0, 0)
+			}
 			return file.Close()
 		},
 	}, nil

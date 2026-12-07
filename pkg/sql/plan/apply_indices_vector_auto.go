@@ -33,10 +33,6 @@ func indexSearchAlias(ctx *BindContext, prefix string) string {
 }
 
 func (builder *QueryBuilder) adaptiveVectorReplaySafe(root int32) bool {
-	return builder.vectorReplaySafe(root, false)
-}
-
-func (builder *QueryBuilder) vectorReplaySafe(root int32, allowLiteralAssignmentOutput bool) bool {
 	visited := make(map[int32]struct{})
 	var safe func(int32) bool
 	safe = func(id int32) bool {
@@ -56,12 +52,8 @@ func (builder *QueryBuilder) vectorReplaySafe(root int32, allowLiteralAssignment
 			node.AggList, node.WinSpecList, node.TblFuncExprList,
 			node.BlockFilterList, node.FillVal, node.OnUpdateExprs,
 		}
-		for list, exprs := range exprLists {
+		for _, exprs := range exprLists {
 			for _, expr := range exprs {
-				if allowLiteralAssignmentOutput && id == root && node.NodeType == plan.Node_PROJECT &&
-					list == 0 && scalarVectorSafeAssignmentLiteral(expr) {
-					continue
-				}
 				if ContainsVolatileFunction(expr) {
 					return false
 				}
@@ -172,10 +164,12 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		if preCtx == nil {
 			return nodeID, moerr.NewInternalErrorNoCtx("cannot rebuild adaptive PRE vector context")
 		}
-		preRoot, err = branches.pre(preRoot, preCtx, make(map[[2]int32]*plan.Expr))
+		preMap := make(map[[2]int32]*plan.Expr)
+		preRoot, err = branches.pre(preRoot, preCtx, preMap)
 		if err != nil {
 			return nodeID, err
 		}
+		builder.replaceColumnsInSubtree(preRoot, preMap)
 	}
 	for key, expr := range postMap {
 		idxColMap[key] = expr
@@ -205,6 +199,27 @@ func (builder *QueryBuilder) buildAdaptiveVectorTop(
 		}
 	}
 	return builder.appendNode(adaptive, ctx), nil
+}
+
+// replaceColumnsInSubtree applies m to every node of the subtree rooted at root.
+func (builder *QueryBuilder) replaceColumnsInSubtree(root int32, m map[[2]int32]*plan.Expr) {
+	if len(m) == 0 {
+		return
+	}
+	visited := make(map[int32]struct{})
+	var walk func(int32)
+	walk = func(id int32) {
+		if _, ok := visited[id]; ok || id < 0 || int(id) >= len(builder.qry.Nodes) {
+			return
+		}
+		visited[id] = struct{}{}
+		node := builder.qry.Nodes[id]
+		for _, child := range node.Children {
+			walk(child)
+		}
+		replaceColumnsForNode(node, m)
+	}
+	walk(root)
 }
 
 // buildAdaptiveModeTop builds mode=auto for an algorithm whose plan rewrite is branch:

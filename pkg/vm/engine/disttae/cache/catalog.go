@@ -23,7 +23,6 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"go.uber.org/zap"
 
-	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/util"
 
 	"github.com/tidwall/btree"
@@ -603,7 +602,8 @@ func (cc *CatalogCache) HasNewerVersion(qry *TableChangeQuery) bool {
 		}
 
 		if item.Ts.Greater(qry.Ts) {
-			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version {
+			if item.deleted || item.Id != qry.TableId || item.Version > qry.Version ||
+				(qry.Owner != nil && item.Owner != *qry.Owner) {
 				find = true
 			}
 		}
@@ -684,6 +684,7 @@ func (cc *CatalogCache) DeleteDatabase(bat *batch.Batch) {
 func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 	timestamps := vector.MustFixedColWithTypeCheck[types.TS](bat.GetVector(MO_TIMESTAMP_IDX))
 	accounts := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_ACCOUNT_ID_IDX + MO_OFF))
+	owners := vector.MustFixedColWithTypeCheck[uint32](bat.GetVector(catalog.MO_TABLES_OWNER_IDX + MO_OFF))
 	names := bat.GetVector(catalog.MO_TABLES_REL_NAME_IDX + MO_OFF)
 	ids := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_REL_ID_IDX + MO_OFF))
 	databaseIds := vector.MustFixedColWithTypeCheck[uint64](bat.GetVector(catalog.MO_TABLES_RELDATABASE_ID_IDX + MO_OFF))
@@ -723,6 +724,7 @@ func ParseTablesBatchAnd(bat *batch.Batch, f func(*TableItem)) {
 		item.CPKey = append(item.CPKey, pks.GetBytesAt(i)...)
 		item.ExtraInfo = api.MustUnmarshalTblExtra(extraInfos.GetBytesAt(i))
 		item.LogicalId = logicalIds[i]
+		item.Owner = owners[i]
 		f(item)
 	}
 }
@@ -1017,21 +1019,10 @@ func projectColumns(tableName string, coldefs []engine.TableDef) ([]*plan.ColDef
 			name2index[name] = i
 			col := &colValues[i]
 			*col = plan.ColDef{
-				ColId:      attr.Attr.ID,
-				Name:       name,
-				OriginName: attr.Attr.Name,
-				Typ: plan.Type{
-					Id:                int32(attr.Attr.Type.Oid),
-					Width:             attr.Attr.Type.Width,
-					Scale:             attr.Attr.Type.Scale,
-					AutoIncr:          attr.Attr.AutoIncrement,
-					Table:             tableName,
-					NotNullable:       attr.Attr.Default != nil && !attr.Attr.Default.NullAbility,
-					Enumvalues:        attr.Attr.EnumVlaues,
-					Charset:           uint32(attr.Attr.Type.Charset),
-					CollationVersion:  uint32(attr.Attr.Type.CollationVersion),
-					NumericAttributes: uint32(attr.Attr.NumericAttributes),
-				},
+				ColId:        attr.Attr.ID,
+				Name:         name,
+				OriginName:   attr.Attr.Name,
+				Typ:          attr.Attr.PlanType(tableName),
 				Primary:      attr.Attr.Primary,
 				Default:      plan.CopyDefaultInto(&defaults[i], attr.Attr.Default),
 				OnUpdate:     cloneOnUpdate(attr.Attr.OnUpdate),
@@ -1066,6 +1057,23 @@ func cloneGeneratedCol(v *plan.GeneratedCol) *plan.GeneratedCol {
 		return nil
 	}
 	return proto.Clone(v).(*plan.GeneratedCol)
+}
+
+func cloneCompoundKeyColumn(cols []*plan.ColDef, name string) *plan.ColDef {
+	for _, col := range cols {
+		if col.Name == name {
+			// The projection constructs fresh scalar metadata. Copy its
+			// expression-bearing fields so the key and column own them separately.
+			key := *col
+			if col.Default != nil {
+				key.Default = plan.CopyDefaultInto(new(plan.Default), col.Default)
+			}
+			key.OnUpdate = cloneOnUpdate(col.OnUpdate)
+			key.GeneratedCol = cloneGeneratedCol(col.GeneratedCol)
+			return &key
+		}
+	}
+	panic("Unable to find target column from predefined table columns")
 }
 
 // buildCanonicalDefs validates persisted metadata before publishing an engine schema.
@@ -1214,10 +1222,10 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	}
 
 	if primarykey != nil && primarykey.PkeyColName == catalog.CPrimaryKeyColName {
-		primarykey.CompPkeyCol = plan2.GetColDefFromTable(cols, catalog.CPrimaryKeyColName)
+		primarykey.CompPkeyCol = cloneCompoundKeyColumn(cols, catalog.CPrimaryKeyColName)
 	}
 	if clusterByDef != nil && util.JudgeIsCompositeClusterByColumn(clusterByDef.Name) {
-		clusterByDef.CompCbkeyCol = plan2.GetColDefFromTable(cols, clusterByDef.Name)
+		clusterByDef.CompCbkeyCol = cloneCompoundKeyColumn(cols, clusterByDef.Name)
 	}
 
 	checks := make([]*plan.CheckDef, len(tblItem.ExtraInfo.GetChecks()))
@@ -1230,32 +1238,33 @@ func getTableDef(tblItem *TableItem, coldefs []engine.TableDef) (*plan.TableDef,
 	// IsTemporary is session state, not a projection of the durable marker.
 	// The compiler sets it only after resolving a session's temporary alias.
 	return &plan.TableDef{
-		TblId:            tblItem.Id,
-		Name:             tblItem.Name,
-		DbName:           tblItem.DatabaseName,
-		Cols:             cols,
-		Name2ColIndex:    name2index,
-		Defs:             defs,
-		TableType:        TableType,
-		Createsql:        Createsql,
-		Pkey:             primarykey,
-		ViewSql:          viewSql,
-		Fkeys:            foreignKeys,
-		RefChildTbls:     refChildTbls,
-		ClusterBy:        clusterByDef,
-		Indexes:          indexes,
-		Version:          tblItem.Version,
-		DbId:             tblItem.DatabaseId,
-		Partition:        partition,
-		FeatureFlag:      tblItem.ExtraInfo.GetFeatureFlag(),
-		AutoIncrOffset:   tblItem.ExtraInfo.GetAutoIncrOffset(),
-		AutoIncrEpoch:    tblItem.ExtraInfo.GetAutoIncrEpoch(),
-		AutoIdCache:      tblItem.ExtraInfo.GetAutoIdCache(),
-		DefaultCharset:   tblItem.ExtraInfo.GetDefaultCharset(),
-		CollationVersion: tblItem.ExtraInfo.GetCollationVersion(),
-		KeyFormat:        tblItem.ExtraInfo.GetKeyFormat(),
-		Checks:           checks,
-		LogicalId:        tblItem.LogicalId,
+		TblId:                  tblItem.Id,
+		Name:                   tblItem.Name,
+		DbName:                 tblItem.DatabaseName,
+		Cols:                   cols,
+		Name2ColIndex:          name2index,
+		Defs:                   defs,
+		TableType:              TableType,
+		Createsql:              Createsql,
+		Pkey:                   primarykey,
+		ViewSql:                viewSql,
+		Fkeys:                  foreignKeys,
+		RefChildTbls:           refChildTbls,
+		ClusterBy:              clusterByDef,
+		Indexes:                indexes,
+		Version:                tblItem.Version,
+		DbId:                   tblItem.DatabaseId,
+		Partition:              partition,
+		FeatureFlag:            tblItem.ExtraInfo.GetFeatureFlag(),
+		AutoIncrOffset:         tblItem.ExtraInfo.GetAutoIncrOffset(),
+		AutoIncrEpoch:          tblItem.ExtraInfo.GetAutoIncrEpoch(),
+		AutoIdCache:            tblItem.ExtraInfo.GetAutoIdCache(),
+		DefaultCharset:         tblItem.ExtraInfo.GetDefaultCharset(),
+		EnumUnsupportedDefault: plan.CloneEnumUnsupportedDefault(tblItem.ExtraInfo.GetEnumUnsupportedDefault()),
+		CollationVersion:       tblItem.ExtraInfo.GetCollationVersion(),
+		KeyFormat:              tblItem.ExtraInfo.GetKeyFormat(),
+		Checks:                 checks,
+		LogicalId:              tblItem.LogicalId,
 	}, coldefs
 }
 

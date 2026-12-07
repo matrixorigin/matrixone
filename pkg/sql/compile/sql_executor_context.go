@@ -16,7 +16,6 @@ package compile
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -39,6 +38,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex/sqlexec"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
@@ -191,6 +191,14 @@ func (c *compilerContext) CheckTimeStampValid(ts int64) (bool, error) {
 		return false, err
 	}
 	return delegate.CheckTimeStampValid(ts)
+}
+
+func (c *compilerContext) BindPublishedView(obj *plan.ObjectRef, def *plan.TableDef, snapshot *plan.Snapshot, lower int64, inherited *plan.SubscriptionMeta) (*plan.SubscriptionMeta, plan.PublishedViewSource, error) {
+	delegate, err := c.sessionCompilerContext()
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan.BindPublishedView(delegate, obj, def, snapshot, lower, inherited)
 }
 
 func (c *compilerContext) SetQueryingSubscription(meta *plan.SubscriptionMeta) {

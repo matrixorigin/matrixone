@@ -15,8 +15,9 @@
 package tree
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // CentroidxOption is the option of a CENTROIDX join: its metric and, when the join assigns the

@@ -15,11 +15,11 @@
 package vectorindex
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 )
 
 // filterJSONPred is one predicate of a CAGRA / IVF-PQ filter JSON array.

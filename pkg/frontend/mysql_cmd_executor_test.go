@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -77,6 +76,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/util"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/util/fault"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/util/resource"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -8737,7 +8737,7 @@ func TestBuildPlanWithPrepareModeAllowsMissingCompilerProcess(t *testing.T) {
 	compCtx.SetContext(nil)
 	_, err = buildPlanWithPrepareMode(ctx, nil, compCtx, stmt, false, nil)
 	require.NoError(t, err)
-	require.NotNil(t, compCtx.GetContext())
+	require.Same(t, ctx, compCtx.GetContext())
 }
 
 func TestPreparedSetExpressionPlanKeepsGlobalParserOrdinal(t *testing.T) {
@@ -10726,6 +10726,7 @@ func Test_StatementClassify(t *testing.T) {
 	}
 
 	args := []arg{
+		{&tree.EmptyStmt{}, true},
 		{&tree.ShowCreateTable{}, true},
 		{&tree.ShowCreateView{}, true},
 		{&tree.ShowCreateDatabase{}, true},
@@ -10766,7 +10767,7 @@ func Test_StatementClassify(t *testing.T) {
 	for _, a := range args {
 		ret, err := statementCanBeExecutedInUncommittedTransaction(context.TODO(), ses, a.stmt)
 		assert.Nil(t, err)
-		assert.Equal(t, ret, a.want)
+		assert.Equal(t, a.want, ret, "%T", a.stmt)
 	}
 }
 

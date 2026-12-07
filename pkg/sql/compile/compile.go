@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -105,6 +104,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/stage/stageutil"
 	"github.com/matrixorigin/matrixone/pkg/txn/client"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/matrixorigin/matrixone/pkg/util/trace"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -384,10 +384,8 @@ func (c *Compile) Reset(proc *process.Process, startAt time.Time, fill func(*bat
 	c.anal.Reset(c.isPrepare, c.IsTpQuery())
 	// Prepare can fail or stop before visiting every reused operator. Clear
 	// their previous calls before admitting this execution generation.
-	forEachLocalOperator(c.scopes, c.addr, func(op vm.Operator) {
-		if analyzer := op.GetOperatorBase().OpAnalyzer; analyzer != nil {
-			analyzer.Reset()
-		}
+	forEachLocalAnalyzer(c.scopes, c.addr, func(analyzer process.Analyzer) {
+		analyzer.Reset()
 	})
 
 	if c.lockMeta != nil {
@@ -646,6 +644,7 @@ func (c *Compile) clear() {
 	c.disableDropAutoIncrement = false
 	c.skipDataBranchReclaim = false
 	c.keepAutoIncrement = 0
+	c.replacementTable = defines.TableIdentity{}
 	c.lastInsertIDBaseline = 0
 	c.disableLock = false
 	c.skipIndexTaskRegistration = false
@@ -1668,6 +1667,9 @@ func (c *Compile) isMaterializedCTEStep(qry *plan.Query, step int32) bool {
 
 func (c *Compile) compileSteps(qry *plan.Query, ss []*Scope, step int32) ([]*Scope, error) {
 	if qry.Nodes[step].NodeType == plan.Node_SINK {
+		// A sink is the root of its own step: no parent node marks its
+		// operator as last, so its output rows would never be counted.
+		updateScopesLastFlag(ss)
 		return ss, nil
 	}
 
@@ -2180,6 +2182,17 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		if err = validateAggregateConfigs(node, c.proc); err != nil {
 			return nil, err
 		}
+		if part := c.windowGroupPartition(node, nodes); part != nil {
+			ss, err = c.compilePlanScope(step, part.Children[0], nodes)
+			if err != nil {
+				return nil, err
+			}
+			joinDop := 0
+			if project := nodes[part.Children[0]]; project.NodeType == plan.Node_PROJECT {
+				joinDop = int(nodes[project.Children[0]].Stats.Dop)
+			}
+			return c.compileGroupPartitionWindow(node, part, ss, joinDop), nil
+		}
 		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
 		if err != nil {
 			return nil, err
@@ -2262,14 +2275,24 @@ func (c *Compile) compilePlanScopeWithUnionAllDemand(
 		ss = c.compileProjection(node, c.compileRestrict(node, c.compileSort(node, ss)))
 		return ss, nil
 	case plan.Node_PARTITION:
-		ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		spec := c.unionBatchRank(step, node, nodes, outerUnionAllDemand)
+		if spec == nil {
+			ss, err = c.compilePlanScope(step, node.Children[0], nodes)
+		} else {
+			child := nodes[node.Children[0]]
+			ss, err = c.compileParallelUnionAllInput(step, child.Children[0], nodes)
+			if err == nil {
+				c.setAnalyzeCurrent(ss, int(node.Children[0]))
+				ss = c.compileProjection(child, ss)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
 
 		c.setAnalyzeCurrent(ss, int(curNodeIdx))
 		ss = c.ensureCoordinatorOnlyFunctions(node, ss)
-		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartition(node, ss)))
+		ss = c.compileProjection(node, c.compileRestrict(node, c.compilePartitionWithBatchRank(node, ss, spec)))
 		return ss, nil
 	case plan.Node_UNION:
 		return c.compileUnionInput(step, curNodeIdx, nodes, false)
@@ -6135,11 +6158,15 @@ func (c *Compile) compileProjection(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) ensureCoordinatorOnlyFunctions(node *plan.Node, ss []*Scope) []*Scope {
-	if (!nodeHasUserLevelLockFunction(node) && !nodeHasCoordinatorSessionFunction(node) &&
-		!c.needsCoordinatorConstantFilterDiagnostic(node)) || c.scopesRunOnCoordinator(ss) {
+	if !c.requiresCoordinator(node) || c.scopesRunOnCoordinator(ss) {
 		return ss
 	}
 	return []*Scope{c.newMergeScope(ss)}
+}
+
+func (c *Compile) requiresCoordinator(node *plan.Node) bool {
+	return nodeHasUserLevelLockFunction(node) || nodeHasCoordinatorSessionFunction(node) ||
+		c.needsCoordinatorConstantFilterDiagnostic(node)
 }
 
 func (c *Compile) needsCoordinatorConstantFilterDiagnostic(node *plan.Node) bool {
@@ -6868,7 +6895,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
-	return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	c.projectSelectiveInBackfill(node, left, right, rs)
+	return rs
 }
 
 func (c *Compile) compileBroadcastAsofBuildLeft(
@@ -7020,12 +7049,15 @@ func (c *Compile) compileLocalShuffleJoinWithBuildLeft(
 		buildScopes[i].setRootOperator(shuffleOpForBuild)
 	}
 
+	// The join and the build each consume one input stream after the shuffle,
+	// so both count their rows as the node's input; the shuffles do not.
+	firstFlag := c.anal.isFirst
 	constructShuffleJoinOPWithBuildLeft(
 		c, probeScopes, node, left, right, true, asofBuildLeft)
 
 	for i := range probeScopes {
 		buildOp := constructShuffleHashBuild(node, probeScopes[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, firstFlag)
 		buildScopes[i].setRootOperator(buildOp)
 	}
 
@@ -7126,15 +7158,15 @@ func (c *Compile) compileDistributedShuffleJoin(
 		c, shuffleJoins, node, left, right, false, asofBuildLeft)
 
 	//construct shuffle build
-	currentFirstFlag := c.anal.isFirst
 	for i := range shuffleJoins {
 		buildScope := shuffleJoins[i].PreScopes[0]
 		mergeOp := merge.NewArgument()
 		mergeOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(mergeOp)
 
+		// The build shuffle at the source already counted these rows.
 		buildOp := constructShuffleHashBuild(node, shuffleJoins[i].RootOp, c.proc)
-		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
+		buildOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
 		buildScope.setRootOperator(buildOp)
 	}
 	c.anal.isFirst = false
@@ -7690,8 +7722,7 @@ func hasMultiScopeGroup(groups [][]*Scope) bool {
 
 func (c *Compile) compileApply(node, right *plan.Node, rs []*Scope) []*Scope {
 	name := right.GetTableDef().GetTblFunc().GetName()
-	derivedSubscription := name == "mo_subscription_view_columns" && len(right.TblFuncExprList) == 3
-	if name == "mo_view_columns" || derivedSubscription || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
+	if name == plan2.ViewColumnsFunctionName || name == plan2.SubscriptionViewColumnsFunctionName || name == "json_table" || planplugin.TableFuncRequiresCoordinator(name) {
 		// Session-bound functions and index writers must use the origin process:
 		// a remote mirror workspace cannot publish writes in its transaction.
 		// Gather inputs here without changing the source scans' placement.
@@ -7738,10 +7769,24 @@ func (c *Compile) compilePostDml(node *plan.Node, ss []*Scope) []*Scope {
 }
 
 func (c *Compile) compilePartition(node *plan.Node, ss []*Scope) []*Scope {
+	return c.compilePartitionWithBatchRank(node, ss, nil)
+}
+
+func (c *Compile) compilePartitionWithBatchRank(node *plan.Node, ss []*Scope, spec *partition.BatchRankSpec) []*Scope {
 	if node.Limit != nil {
 		currentFirstFlag := c.anal.isFirst
+		if spec != nil {
+			// In aggregate all local prefilters may borrow at most the capacity
+			// of a standard pipeline credit window. No allocation until needed.
+			lanes := 0
+			for _, s := range ss {
+				lanes += max(1, s.NodeInfo.Mcpu)
+			}
+			spec.MaxBytes = int(pipelineBatchCreditBytes) / max(1, lanes)
+		}
 		for i := range ss {
 			op := constructPartition(node)
+			op.BatchRank = spec
 			op.PreReduce = true
 			op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
 			ss[i].setRootOperator(op)
@@ -8586,6 +8631,9 @@ func (c *Compile) compileMergeGroup(
 		}
 		c.anal.isFirst = false
 
+		if final := c.tryPartitionFinalDistinct(node, ns[node.Children[0]], ss); final != nil {
+			return []*Scope{final}
+		}
 		ss = c.mergeShuffleScopesIfNeeded(ss, false)
 		rs := c.newMergeScope(ss)
 
@@ -8665,9 +8713,11 @@ func (c *Compile) compileLocalShuffleGroup(node *plan.Node, inputSS []*Scope, no
 	shuffleArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	inputSS[0].setRootOperator(shuffleArg)
 
+	// The group consumes every shuffled row: it counts the node's input.
 	groupOp := constructGroup(c.proc.Ctx, node, nodes[node.Children[0]], true, inputSS[0].NodeInfo.Mcpu, c.proc)
-	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	groupOp.SetAnalyzeControl(c.anal.curNodeIdx, c.anal.isFirst)
 	inputSS[0].setRootOperator(groupOp)
+	c.anal.isFirst = false
 
 	return inputSS
 }
@@ -9355,6 +9405,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 	mergeOp1.WithPartial(0, 1)
 	rs.setRootOperator(mergeOp1)
 
+	// MergeCTE pulls both receivers through its own analyzer, so it alone
+	// counts the node's input: the anchor and every recursive member.
 	currentFirstFlag := c.anal.isFirst
 	mergecteArg := mergecte.NewArgument().
 		WithNodeCnt(len(node.SourceStep) - 1).
@@ -9365,9 +9417,8 @@ func (c *Compile) compileRecursiveCte(node *plan.Node, curNodeIdx int32) ([]*Sco
 
 	mergeOp2 := merge.NewArgument()
 	mergeOp2.WithPartial(1, int32(len(receivers)))
-	mergecteArg.SetAnalyzeControl(c.anal.curNodeIdx, false)
+	mergeOp2.SetAnalyzeControl(c.anal.curNodeIdx, false)
 	mergecteArg.AppendChild(mergeOp2)
-	c.anal.isFirst = false
 	c.hasMergeOp = true
 
 	return []*Scope{rs}, nil
@@ -10191,7 +10242,9 @@ func (c *Compile) newShuffleJoinScopeListAtSides(
 
 		attachShuffleDispatchSource(shuffleBuilds, buildScopes[i], attachRemoteSources)
 	}
-	c.anal.isFirst = false
+	// Each shuffle at a source counts its stream as the node's input. A reused
+	// probe partition has no such shuffle, so its consumer, the join, counts it.
+	c.anal.isFirst = reuse && currentFirstFlag
 	c.hasMergeOp = true
 	if !reuse {
 		for i := range shuffleProbes {

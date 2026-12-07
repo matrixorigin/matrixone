@@ -12,7 +12,6 @@ package table_function
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -23,6 +22,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/jsonvalue"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"github.com/stretchr/testify/require"
 )

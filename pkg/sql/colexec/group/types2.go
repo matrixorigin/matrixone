@@ -95,6 +95,10 @@ type Group struct {
 	ctr      container
 	NeedEval bool
 	SpillMem int64
+	// Optional, planner-proved key-only membership for a raw final group.
+	MembershipThreshold int64
+	MembershipKeyIndex  int
+	membership          *membershipWitness
 
 	// group-by column.
 	GroupBy      []*plan.Expr
@@ -341,9 +345,12 @@ type container struct {
 	spillMem                int64
 	autoSpill               bool
 	memoryGrowthParticipant *process.ExecutionMemoryGrowthParticipant
-	spillAggList            []aggexec.GroupAggFuncExec
-	spillBkts               []*spillBucket
-	currentSpillBkt         []*spillBucket
+	// adaptiveLimit is the participant's last advisory retained limit, zero
+	// when unknown. Chunk checks well below it do not ask the shared budget.
+	adaptiveLimit   uint64
+	spillAggList    []aggexec.GroupAggFuncExec
+	spillBkts       []*spillBucket
+	currentSpillBkt []*spillBucket
 
 	// reusable buffers for spill to avoid per-call allocations
 	spillFlagFlat   []uint8           // scratch 0/1 flags for one batch's rows during spill
@@ -730,6 +737,7 @@ func (ctr *container) ensureMemoryGrowthParticipant() error {
 		return err
 	}
 	ctr.memoryGrowthParticipant = participant
+	ctr.adaptiveLimit = 0
 	return nil
 }
 
@@ -739,6 +747,7 @@ func (ctr *container) releaseMemoryGrowthParticipant() {
 	}
 	ctr.memoryGrowthParticipant.Release()
 	ctr.memoryGrowthParticipant = nil
+	ctr.adaptiveLimit = 0
 }
 
 func (ctr *container) freeAggList() {
@@ -1049,6 +1058,7 @@ func (group *Group) ExecProjection(proc *process.Process, input *batch.Batch) (*
 }
 
 func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())
@@ -1059,6 +1069,7 @@ func (group *Group) Free(proc *process.Process, pipelineFailed bool, err error) 
 }
 
 func (group *Group) Reset(proc *process.Process, pipelineFailed bool, err error) {
+	group.releaseMembership()
 	group.logDiagnostics(proc, pipelineFailed, err)
 	if !pipelineFailed && err == nil && proc != nil {
 		group.ctr.groupConcatWarnings.Report(proc.GetWarningSink())

@@ -853,21 +853,15 @@ var predefinedFunids = map[int]int{
 	MAX_BY:                        559,
 	MAX_BY_NON_NULL:               560,
 	CHECK_CONSTRAINT_ASSERT:       561,
-	UUID_V1:                       562,
-	UUID_V4:                       563,
-	UUID_V6:                       564,
-	UUID_EXTRACT_VERSION:          565,
-	UUID_EXTRACT_TIMESTAMP:        566,
-	PERCENTILE_CONT:               567,
-	PERCENTILE_DISC:               568,
-	LOAD_TEXT:                     569,
+	LOAD_TEXT:                     562,
+	ESQL_TVF_CONNECT:              563,
+	ESQL_TVF_DISCONNECT:           564,
+	SQL_TVF_CONNECT:               565,
+	SQL_TVF_DISCONNECT:            566,
+	LAST_KAFKA_MESSAGE_ID:         567,
+	ENUM_DISPLAY_TO_INDEX:         568,
 	L1_DISTANCE:                   570,
 	JSON_ARRAY_APPEND:             571,
-	ESQL_TVF_CONNECT:              572,
-	ESQL_TVF_DISCONNECT:           573,
-	SQL_TVF_CONNECT:               574,
-	SQL_TVF_DISCONNECT:            575,
-	LAST_KAFKA_MESSAGE_ID:         576,
 	577:                           577, // retired prepared JSON comparison adapter; ID stays reserved
 	INTERNAL_JSON_MEMBER_OF:       578,
 	JSON_STORAGE_SIZE:             579,
@@ -930,10 +924,19 @@ var predefinedFunids = map[int]int{
 	TEMPORAL_TIMESTAMP_BOUND: 635,
 	MO_IS_PHYSICAL_INDEX:     633,
 	MO_ASSERT_SNAPSHOT_AFTER: 636,
-	FK_IGNORE_CHECK:          637,
-	MO_IVF_EXACT_RANKABLE:    638,
-	NOT_NULL_ASSERT:          639,
-	FUNCTION_END_NUMBER:      640,
+	UUID_V1:                  642,
+	UUID_V4:                  643,
+	UUID_V6:                  644,
+	UUID_EXTRACT_VERSION:     645,
+	UUID_EXTRACT_TIMESTAMP:   646,
+	PERCENTILE_CONT:          647,
+	PERCENTILE_DISC:          648,
+	FK_IGNORE_CHECK:          649,
+	NOT_NULL_ASSERT:          651,
+	ENUM_GENERAL_CI_KEY:      653,
+	ENUM_GENERAL_CI_COMPARE:  654,
+	PREFIX_IN_ROW:            655,
+	FUNCTION_END_NUMBER:      656,
 }
 
 func Test_funids(t *testing.T) {
@@ -951,6 +954,50 @@ func Test_funids(t *testing.T) {
 
 	for _, fid := range functionIdRegister {
 		check(int(fid))
+	}
+}
+
+func TestReleased42FunctionOverloads(t *testing.T) {
+	// 4.2 stores these numeric identities in bound expressions. Verify
+	// both paths that consume them: lookup by ID and rebinding by SQL name.
+	tests := []struct {
+		name     string
+		function int32
+		overload int32
+		args     []types.T
+		result   types.T
+	}{
+		{"cast_index_to_value", 305, 1, []types.T{types.T_varchar, types.T_enum, types.T_int64}, types.T_varchar},
+		{"cast_value_to_index", 306, 1, []types.T{types.T_varchar, types.T_varchar, types.T_int64}, types.T_enum},
+		// A same-domain tuple extraction is validated without changing its ordinal.
+		{"cast_value_to_index", 306, 4, []types.T{types.T_varchar, types.T_enum, types.T_int64}, types.T_enum},
+		{"cast_index_value_to_index", 307, 1, []types.T{types.T_varchar, types.T_uint16, types.T_int64}, types.T_enum},
+		// Main's wide integer overloads follow the released slots.
+		{"cast_index_value_to_index", 307, 2, []types.T{types.T_varchar, types.T_int64}, types.T_enum},
+		{"cast_index_value_to_index", 307, 3, []types.T{types.T_varchar, types.T_uint64}, types.T_enum},
+		{"load_text", 562, 0, []types.T{types.T_varchar}, types.T_text},
+		{"load_text", 562, 1, []types.T{types.T_char}, types.T_text},
+		{"load_text", 562, 2, []types.T{types.T_datalink}, types.T_text},
+		{"esql_tvf_connect", 563, 0, []types.T{types.T_varchar}, types.T_varchar},
+		{"esql_tvf_disconnect", 564, 0, []types.T{types.T_varchar}, types.T_bool},
+		{"sql_tvf_connect", 565, 0, []types.T{types.T_varchar}, types.T_varchar},
+		{"sql_tvf_disconnect", 566, 0, []types.T{types.T_varchar}, types.T_bool},
+		{"last_kafka_message_id", 567, 0, []types.T{}, types.T_int64},
+		{"_enum_display_to_index", 568, 0, []types.T{types.T_varchar, types.T_varchar, types.T_int64}, types.T_enum},
+	}
+	for _, tc := range tests {
+		args := make([]types.Type, len(tc.args))
+		for i, arg := range tc.args {
+			args[i] = arg.ToType()
+		}
+		bound, err := GetFunctionByName(t.Context(), tc.name, args)
+		require.NoError(t, err, tc.name)
+		id := EncodeOverloadID(tc.function, tc.overload)
+		require.Equal(t, id, bound.GetEncodedOverloadID(), "%s(%v)", tc.name, tc.args)
+		registered, err := GetFunctionById(t.Context(), id)
+		require.NoError(t, err, tc.name)
+		require.Equal(t, tc.args, registered.args, tc.name)
+		require.Equal(t, tc.result, registered.retType(args).Oid, tc.name)
 	}
 }
 

@@ -351,6 +351,7 @@ func (hr *ResHashRelated) BuildHashTable(
 	ctx context.Context, mp *mpool.MPool,
 	rebuild bool,
 	isStrHash bool, keyNullable bool, preAllocated uint64,
+	directIndex bool,
 	hashAllocation *hashtable.AllocationAccountSelection,
 	iteratorAllocation *hashmap.IteratorAllocation,
 ) error {
@@ -409,6 +410,12 @@ func (hr *ResHashRelated) BuildHashTable(
 		}
 		if err != nil {
 			return err
+		}
+		if directIndex {
+			if err = h.EnableDirectIndex(); err != nil {
+				h.Free()
+				return err
+			}
 		}
 		hr.Hash = h
 		if !reuseIterator {
@@ -1535,6 +1542,26 @@ func (ctr *container) needAdaptiveSpill(
 	return ctr.needAdaptiveSpillForGrowth(opAnalyzer, 0)
 }
 
+// needAdaptiveSpillForChunk is the check made for every input chunk which adds
+// groups. A chunk well below the last advisory limit keeps it: the limit is
+// advisory, the allocation ledger stays the hard boundary, and the per-batch
+// check refreshes the limit. Asking the CN budget for every chunk made all
+// group workers of a statement queue on its locks.
+func (ctr *container) needAdaptiveSpillForChunk(
+	opAnalyzer process.Analyzer,
+	projectedGrowth uint64,
+) (bool, error) {
+	if limit := ctr.adaptiveLimit; limit != 0 {
+		if used := ctr.memUsed(); used >= 0 {
+			margin := limit - limit/8
+			if uint64(used) < margin && projectedGrowth < margin-uint64(used) {
+				return false, nil
+			}
+		}
+	}
+	return ctr.needAdaptiveSpillForGrowth(opAnalyzer, projectedGrowth)
+}
+
 func (ctr *container) needAdaptiveSpillForGrowth(
 	opAnalyzer process.Analyzer,
 	projectedGrowth uint64,
@@ -1550,8 +1577,10 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 	}
 	limit, err := ctr.memoryGrowthParticipant.RetainedLimit(uint64(used))
 	if err != nil {
+		ctr.adaptiveLimit = 0
 		return false, err
 	}
+	ctr.adaptiveLimit = limit
 	if opAnalyzer != nil {
 		stats := opAnalyzer.GetOpStats()
 		stats.AddExtraStat("GroupAdaptiveSpillChecks", 1)
@@ -1566,8 +1595,12 @@ func (ctr *container) needAdaptiveSpillForGrowth(
 		projected += projectedGrowth
 	}
 	spill := projected >= limit
-	if spill && opAnalyzer != nil {
-		opAnalyzer.GetOpStats().AddExtraStat("GroupAdaptiveSpillTriggers", 1)
+	if spill {
+		// Spilling changes the retained bytes; ask again afterwards.
+		ctr.adaptiveLimit = 0
+		if opAnalyzer != nil {
+			opAnalyzer.GetOpStats().AddExtraStat("GroupAdaptiveSpillTriggers", 1)
+		}
 	}
 	return spill, nil
 }

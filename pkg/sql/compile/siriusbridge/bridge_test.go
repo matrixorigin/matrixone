@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/util/errutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -382,7 +383,8 @@ func TestRunUsesPreparationDeadline(t *testing.T) {
 	}
 	// Put the already-prepared owner beyond its deadline without sleeps.
 	q.deadline = time.Unix(1, 0)
-	if err = q.Run(context.Background(), func(Result) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+	if err = q.Run(context.Background(), func(Result) error { return nil }); !errors.Is(err, context.DeadlineExceeded) ||
+		!errors.Is(err, moerr.CauseSiriusQueryDeadline) {
 		t.Fatalf("Run: %v", err)
 	}
 	if d.q.starts.Load() != 0 {
@@ -391,6 +393,120 @@ func TestRunUsesPreparationDeadline(t *testing.T) {
 	if err = q.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A moerr reports when it is constructed, so a deadline or cleanup cause
+// built per query logs an ERROR even when that deadline never fires.
+func TestSuccessfulQueryReportsNoErrors(t *testing.T) {
+	previous := errutil.GetReportErrorFunc()
+	var reports atomic.Int32
+	errutil.SetErrorReporter(func(_ context.Context, err error, _ int) {
+		reports.Add(1)
+		t.Logf("reported: %v", err)
+	})
+	t.Cleanup(func() { errutil.SetErrorReporter(previous) })
+	_ = moerr.NewInternalErrorNoCtx("construction-time reporting control")
+	require.Equal(t, int32(1), reports.Load())
+	reports.Store(0)
+
+	r, d := testRuntime()
+	// testQuery.next may be entered once: deliver one batch, then EOF.
+	d.q.nextFn = func(fill func(Result) error) error {
+		if err := fill(Result{Rows: 1}); err != nil {
+			return err
+		}
+		return errEOF
+	}
+	q, err := r.Prepare(t.Context(), testRequest())
+	require.NoError(t, err)
+	var rows uint32
+	require.NoError(t, q.Run(t.Context(), func(result Result) error {
+		rows += result.Rows
+		return nil
+	}))
+	require.Equal(t, uint32(1), rows)
+	require.NoError(t, q.Close(t.Context()))
+	require.NoError(t, r.Close(t.Context()))
+	require.Zero(t, reports.Load())
+}
+
+// Real expiries: the fakes block until their context ends and return only the
+// generic context error, as native calls did. The boundary that owns each
+// deadline must still name it.
+func TestExpiredSiriusDeadlinesReturnTheirCause(t *testing.T) {
+	t.Run("preparation", func(t *testing.T) {
+		r, d := testRuntime()
+		t.Cleanup(func() { _ = r.Close(context.Background()) })
+		d.prepareFn = func(ctx context.Context, _ Request) (queryDriver, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		req := testRequest()
+		req.Deadline = time.Now().Add(20 * time.Millisecond)
+		_, err := r.Prepare(context.Background(), req)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, moerr.CauseSiriusQueryDeadline)
+	})
+	t.Run("preparation cleanup", func(t *testing.T) {
+		r, d := testRuntime()
+		r.cleanupTimeout = 20 * time.Millisecond
+		prepareErr := errors.New("prepare failed")
+		d.prepareFn = func(context.Context, Request) (queryDriver, error) { return d.q, prepareErr }
+		closes := 0
+		d.q.closeFn = func(ctx context.Context) error {
+			closes++
+			if closes > 1 {
+				return nil // let the runtime teardown below finish
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		_, err := r.Prepare(context.Background(), testRequest())
+		require.ErrorIs(t, err, prepareErr)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, moerr.CauseSiriusPreparationCleanup)
+		require.NoError(t, r.Close(context.Background()))
+	})
+	t.Run("close waiting for run", func(t *testing.T) {
+		r, d := testRuntime()
+		release := make(chan struct{})
+		d.q.nextFn = func(func(Result) error) error { <-release; return errEOF }
+		q, err := r.Prepare(context.Background(), testRequest())
+		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- q.Run(context.Background(), func(Result) error { return nil }) }()
+		<-d.q.entered
+		cause := errors.New("close budget")
+		ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Millisecond, cause)
+		defer cancel()
+		err = q.Close(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, cause)
+		close(release)
+		require.NoError(t, <-done)
+		require.NoError(t, r.Close(context.Background()))
+	})
+}
+
+func TestWithContextCauseHelper(t *testing.T) {
+	require.NoError(t, withContextCause(context.Background(), nil))
+	other := errors.New("other")
+	require.Same(t, other, withContextCause(context.Background(), other))
+
+	cause := errors.New("budget")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(cause)
+	require.NoError(t, withContextCause(ctx, nil))
+	err := withContextCause(ctx, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, cause)
+	// Already carrying the cause: unchanged, so the cause is not repeated.
+	require.Same(t, err, withContextCause(ctx, err))
+
+	plain, cancelPlain := context.WithCancel(context.Background())
+	cancelPlain()
+	require.Same(t, other, withContextCause(plain, other))
+	require.Equal(t, context.Canceled, contextError(plain))
 }
 
 func TestAdmissionBoundsPreparingAndOwnedQueries(t *testing.T) {

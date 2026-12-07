@@ -328,3 +328,52 @@ func newTestTableDef(
 	}
 	return def
 }
+
+func TestRowIDPartitionMetadataShiftsEveryColumn(t *testing.T) {
+	col := func(pos int32) *plan.Expr { return &plan.Expr{Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: pos}}} }
+	for _, reverse := range []bool{false, true} {
+		direct := col(0)
+		nested := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: []*plan.Expr{col(0), col(2)}}}}
+		args := []*plan.Expr{direct, nested}
+		if reverse {
+			args[0], args[1] = args[1], args[0]
+		}
+		expr := &plan.Expr{Expr: &plan.Expr_F{F: &plan.Function{Args: args}}}
+		data, err := expr.Marshal()
+		require.NoError(t, err)
+		decoded, shifted, err := DecodePartitionExpressions(t.Context(), data)
+		require.NoError(t, err)
+		require.Equal(t, expr, decoded)
+		actualDirect, actualNested := shifted.GetF().Args[0], shifted.GetF().Args[1]
+		if reverse {
+			actualDirect, actualNested = actualNested, actualDirect
+		}
+		require.Equal(t, int32(1), actualDirect.GetCol().ColPos)
+		require.Equal(t, int32(1), actualNested.GetF().Args[0].GetCol().ColPos)
+		require.Equal(t, int32(3), actualNested.GetF().Args[1].GetCol().ColPos)
+	}
+	root := col(2)
+	data, err := root.Marshal()
+	require.NoError(t, err)
+	decoded, shifted, err := DecodePartitionExpressions(t.Context(), data)
+	require.NoError(t, err)
+	require.Equal(t, int32(2), decoded.GetCol().ColPos)
+	require.Equal(t, int32(3), shifted.GetCol().ColPos)
+}
+
+func TestDecodePartitionExpressionErrors(t *testing.T) {
+	for _, wire := range [][]byte{nil, {0xff}} {
+		plain, withRowID, err := DecodePartitionExpressions(t.Context(), wire)
+		require.Error(t, err)
+		require.Nil(t, plain)
+		require.Nil(t, withRowID)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	data, err := MakePlan2Int64ConstExprWithType(1).Marshal()
+	require.NoError(t, err)
+	plain, shifted, err := DecodePartitionExpressions(ctx, data)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, plain)
+	require.Nil(t, shifted)
+}

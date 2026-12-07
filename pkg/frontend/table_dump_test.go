@@ -19,7 +19,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -54,6 +53,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	sqlplan "github.com/matrixorigin/matrixone/pkg/sql/plan"
 	"github.com/matrixorigin/matrixone/pkg/stage"
+	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -986,7 +986,7 @@ func TestHandleDumpTable(t *testing.T) {
 	require.NoError(t, handleDumpTable(context.Background(), ses, stmt))
 	dumpFS, err := fileservice.NewLocalETLFS("dump", dumpRoot)
 	require.NoError(t, err)
-	manifest, err := readTableDumpManifest(context.Background(), dumpFS)
+	manifest, err := readTableDumpManifest(context.Background(), dumpFS, "")
 	require.NoError(t, err)
 	require.NotContains(t, strings.ToUpper(manifest.CreateSQL), "CHECK")
 	liveHash, err := tableSchemaHash(def)
@@ -1074,7 +1074,7 @@ func TestDumpLoadLegacyTinyTextUpgrade(t *testing.T) {
 
 	dumpFS, err := fileservice.NewLocalETLFS("dump", dumpRoot)
 	require.NoError(t, err)
-	manifest, err := readTableDumpManifest(ctx, dumpFS)
+	manifest, err := readTableDumpManifest(ctx, dumpFS, "")
 	require.NoError(t, err)
 	require.Contains(t, manifest.CreateSQL, "COLLATE=utf8mb4_bin")
 
@@ -1268,14 +1268,14 @@ func TestTableDumpManifestAndCopy(t *testing.T) {
 		}},
 	}}}
 	require.NoError(t, writeTableDumpJSON(ctx, fixture, tableDumpManifestName, manifest))
-	read, err := readTableDumpManifest(ctx, fixture)
+	read, err := readTableDumpManifest(ctx, fixture, "")
 	require.NoError(t, err)
 	require.Equal(t, manifest.Relations, read.Relations)
-	created, err := installTableDumpObject(ctx, fixture, dst, read.Relations[0].Objects[0])
+	created, err := installTableDumpObject(ctx, fixture, dst, read.Relations[0].Objects[0], false)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NoError(t, verifyTableDumpObject(ctx, dst, "obj", size, hash))
-	created, err = installTableDumpObject(ctx, fixture, dst, read.Relations[0].Objects[0])
+	created, err = installTableDumpObject(ctx, fixture, dst, read.Relations[0].Objects[0], false)
 	require.NoError(t, err)
 	require.False(t, created)
 
@@ -1283,7 +1283,7 @@ func TestTableDumpManifestAndCopy(t *testing.T) {
 	require.NoError(t, err)
 	wrongChecksum := read.Relations[0].Objects[0]
 	wrongChecksum.SHA256 = strings.Repeat("0", sha256.Size*2)
-	created, err = installTableDumpObject(ctx, fixture, streamDst, wrongChecksum)
+	created, err = installTableDumpObject(ctx, fixture, streamDst, wrongChecksum, false)
 	require.Error(t, err)
 	require.True(t, created)
 
@@ -1294,7 +1294,7 @@ func TestTableDumpManifestAndCopy(t *testing.T) {
 		data:        content,
 		rejectRead:  true,
 	}
-	created, err = installTableDumpObject(ctx, fixture, serverSideCopier, read.Relations[0].Objects[0])
+	created, err = installTableDumpObject(ctx, fixture, serverSideCopier, read.Relations[0].Objects[0], false)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NoError(t, verifyTableDumpObject(ctx, serverSideDst, "obj", size, hash))
@@ -1302,30 +1302,40 @@ func TestTableDumpManifestAndCopy(t *testing.T) {
 	badDst, err := fileservice.NewLocalETLFS("bad-dst", t.TempDir())
 	require.NoError(t, err)
 	badCopier := &testTableDumpObjectCopier{FileService: badDst, data: []byte("corrupt object byte")}
-	created, err = installTableDumpObject(ctx, fixture, badCopier, read.Relations[0].Objects[0])
+	created, err = installTableDumpObject(ctx, fixture, badCopier, read.Relations[0].Objects[0], false)
 	require.NoError(t, err)
 	require.True(t, created)
 	_, err = badDst.StatFile(ctx, "obj")
 	require.NoError(t, err)
+
+	verifiedDst, err := fileservice.NewLocalETLFS("verified-dst", t.TempDir())
+	require.NoError(t, err)
+	sameSizeCorruption := &testTableDumpObjectCopier{
+		FileService: verifiedDst,
+		data:        []byte(strings.Repeat("x", len(content))),
+	}
+	created, err = installTableDumpObject(ctx, fixture, sameSizeCorruption, read.Relations[0].Objects[0], true)
+	require.ErrorContains(t, err, "does not match manifest checksum")
+	require.True(t, created)
 }
 
 func TestReadTableDumpManifestRejectsInvalidInput(t *testing.T) {
 	ctx := context.Background()
 	fs, err := fileservice.NewLocalETLFS("fixture", t.TempDir())
 	require.NoError(t, err)
-	_, err = readTableDumpManifest(ctx, fs)
+	_, err = readTableDumpManifest(ctx, fs, "")
 	require.Error(t, err)
 
 	require.NoError(t, fs.Write(ctx, fileservice.IOVector{
 		FilePath: tableDumpManifestName,
 		Entries:  []fileservice.IOEntry{{Offset: 0, Size: 1, Data: []byte("{")}},
 	}))
-	_, err = readTableDumpManifest(ctx, fs)
+	_, err = readTableDumpManifest(ctx, fs, "")
 	require.Error(t, err)
 	require.NoError(t, fs.Delete(ctx, tableDumpManifestName))
 
 	require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: tableDumpFormatVersion + 1}))
-	_, err = readTableDumpManifest(ctx, fs)
+	_, err = readTableDumpManifest(ctx, fs, "")
 	require.Error(t, err)
 	require.Error(t, writeTableDumpJSON(ctx, fs, "bad.json", make(chan int)))
 }
@@ -1650,7 +1660,7 @@ func TestInstallTableDumpObjectsUsesBoundedConcurrency(t *testing.T) {
 	go func() {
 		resultCh <- installTableDumpObjects(ctx, fixture, copier, objects, func(string) {
 			tracked.Add(1)
-		})
+		}, false)
 	}()
 	require.Eventually(t, func() bool {
 		return copier.maximum.Load() == fileservice.DefaultObjectCopyConcurrency
@@ -1693,7 +1703,7 @@ func TestInstallTableDumpObjectsCancelsWorkers(t *testing.T) {
 	go func() {
 		resultCh <- installTableDumpObjects(ctx, fixture, copier, objects, func(string) {
 			tracked.Add(1)
-		})
+		}, false)
 	}()
 	require.Eventually(t, func() bool {
 		return copier.maximum.Load() == fileservice.DefaultObjectCopyConcurrency
@@ -2061,9 +2071,9 @@ func TestTableDumpV1CollationIndependentExpression(t *testing.T) {
 		Cols:   []*plan.ColDef{{Name: "b", Typ: base.Typ}},
 		Checks: []*plan.CheckDef{{Name: "c", Check: numericCheck}},
 	}
-	require.True(t, tableDumpV1CollationIndependent(def))
+	require.True(t, tableDumpV1CollationIndependent(t.Context(), def))
 	def.Checks[0].Check = textCheck
-	require.False(t, tableDumpV1CollationIndependent(def), "numeric columns do not make a string expression collation-independent")
+	require.False(t, tableDumpV1CollationIndependent(t.Context(), def), "numeric columns do not make a string expression collation-independent")
 
 	t.Run("generated-only schema fingerprint", func(t *testing.T) {
 		// SQL and fingerprint are from the v4.2.9 gen_m metadata-only archive.
@@ -2314,7 +2324,7 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 				} else {
 					changed.Checks[0].OriginSql = target.Checks[0].OriginSql
 					changed.Checks[0].Check = &plan.Expr{Typ: tc.column.Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{ColPos: 2}}}
-					require.False(t, tableDumpV1CollationIndependent(changed), "the type is allowed only without expression use")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), changed), "the type is allowed only without expression use")
 
 					show := proto.Clone(target).(*plan.TableDef)
 					show.Createsql = strings.Replace(show.Createsql, ",constraint", " DEFAULT NULL,constraint", 1)
@@ -2326,10 +2336,10 @@ func TestTableDumpReleasedPowerRenamedAndNativeColumns(t *testing.T) {
 					require.Equal(t, tc.hash, hash, "an explicit native NULL has no sorting dependency")
 
 					column.Default.Expr.GetLit().Src = sqlplan.MakePlan2StringConstExprWithType("converted")
-					require.False(t, tableDumpV1CollationIndependent(show), "a folded source is still relevant")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), show), "a folded source is still relevant")
 					column.Default.Expr.GetLit().Src = nil
 					column.Default.OriginString = "cast('converted' as json)"
-					require.False(t, tableDumpV1CollationIndependent(show), "the SQL origin must be NULL itself")
+					require.False(t, tableDumpV1CollationIndependent(t.Context(), show), "the SQL origin must be NULL itself")
 				}
 			}
 		})
@@ -3287,7 +3297,7 @@ func TestReadTableDumpManifestBindingFormats(t *testing.T) {
 	require.NoError(t, err)
 	for _, version := range []int{tableDumpLegacyBoundFormatVersion, tableDumpBoundFormatVersion, tableDumpBoundFormatVersion + 1} {
 		require.NoError(t, writeTableDumpJSON(ctx, fs, tableDumpManifestName, &tableDumpManifest{Version: version, BoundExpressions: payload, ExpressionHash: digest}))
-		got, err := readTableDumpManifest(ctx, fs)
+		got, err := readTableDumpManifest(ctx, fs, "")
 		if version == tableDumpBoundFormatVersion+1 {
 			require.ErrorContains(t, err, "unsupported table dump format version")
 		} else {
@@ -3383,11 +3393,8 @@ func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
 	// never authoritative for collation identity. Only the lossy released
 	// fingerprint consults the re-presented default family; the canonical
 	// current hash carries DefaultCharset bit-exactly on its own.
-	// The retained supported-release family: int32, ENUM and SET members and
-	// sized generated varchars, exactly the shape whose released emission
-	// reproduces the authentic artifact fingerprint. The committed restore
-	// contract re-presents these archives into the current system's default
-	// family, receiver-independent.
+	// Continue proving the retained SET and generated VARCHAR path separately
+	// from pre-4.2.10 ENUM data, which is outside this version's support scope.
 	def := &plan.TableDef{
 		Name: "src",
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
@@ -3398,22 +3405,9 @@ func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
 				Default: &plan.Default{NullAbility: false, OriginString: ""},
 			},
 			{
-				Name: "e", OriginName: "e",
-				Typ:     plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"},
-				Default: &plan.Default{NullAbility: true, OriginString: "null"},
-			},
-			{
 				Name: "s", OriginName: "s",
 				Typ:     plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"},
 				Default: &plan.Default{NullAbility: true, OriginString: "null"},
-			},
-			{
-				Name: "ge", OriginName: "ge",
-				Typ:     plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
-				Default: &plan.Default{NullAbility: true, OriginString: "null"},
-				GeneratedCol: &plan.GeneratedCol{
-					OriginString: "concat(e, '!')", IsStored: true, Expr: &plan.Expr{},
-				},
 			},
 			{
 				Name: "gs", OriginName: "gs",
@@ -3434,7 +3428,7 @@ func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
 		Version:     tableDumpFormatVersion,
 		SourceTable: "src",
 		SchemaHash:  releasedHash,
-		CreateSQL:   "create table drel3.src (id int primary key, e ENUM('a','b'), s SET('a','b'), ge VARCHAR(16) generated always as (concat(e,'!')) stored, gs VARCHAR(16) generated always as (concat(s,'!')) stored)",
+		CreateSQL:   "create table drel3.src (id int primary key, s SET('a','b'), gs VARCHAR(16) generated always as (concat(s,'!')) stored)",
 		Relations: []tableDumpRelation{{
 			Role: "main", SourceTable: "src", SchemaHash: releasedHash,
 		}},
@@ -3455,7 +3449,7 @@ func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
 	require.Empty(t, got, "a general_ci table default would impose an unauthorized comparison regime and rejects on the lossy fingerprint before any write")
 
 	mixedColumns := proto.Clone(def).(*plan.TableDef)
-	mixedColumns.Cols[3].Typ.Charset = uint32(types.CharsetUTF8)
+	mixedColumns.Cols[2].Typ.Charset = uint32(types.CharsetUTF8)
 	fingerprintRefused, err := tableDumpReleasedV1Fingerprint(mixedColumns)
 	require.NoError(t, err)
 	require.Empty(t, fingerprintRefused, "an explicitly general_ci generated column refuses the proven clause-less family")
@@ -3504,162 +3498,19 @@ func TestTableDumpRecoveredBindingMainHashAuthenticatesLegacyV1(t *testing.T) {
 	require.Empty(t, got, "no recovered binding never waives the strict gate")
 }
 
-// The retained supported-release artifact (v4.2.8-hotfix-20261126, ZIP
-// SHA-256 da2f83f766..., archive digest 3d989acb..., manifest v1) recorded
-// the released fingerprint 52c86213bd12c006b4e4178567945461e0077afa97cbee547be176eb977b81e0.
-// The regression pins the deterministic release-emission renderer to the
-// measured emission format and that real released fingerprint — not a
-// fabricated hash — and pins the restricted-family refusals that keep the
-// strict 20301 gate intact: distinct schemas emit distinct text, and
-// unproven shapes refuse instead of guessing.
-func TestTableDumpReleasedV1FingerprintMatchesReleasedArtifact(t *testing.T) {
+// A pre-4.2.10 ENUM fingerprint does not prove its member boundaries.
+// Refuse this lossy release-only fallback while retaining ordinary current
+// dump fingerprints and the independently supported SET path.
+func TestTableDumpReleasedV1FingerprintRejectsLegacyEnum(t *testing.T) {
 	def := &plan.TableDef{
 		Name: "src",
 		Pkey: &plan.PrimaryKeyDef{PkeyColName: "id", Names: []string{"id"}},
 		Cols: []*plan.ColDef{
-			{
-				Name:       "id",
-				OriginName: "id",
-				Primary:    true,
-				// Scale -1 is the live engine's unset marker on int32
-				// definitions (confirmed by the instrumented loader probe);
-				// it must not refuse the released emission.
-				Typ:     plan.Type{Id: int32(types.T_int32), Scale: -1},
-				Default: &plan.Default{NullAbility: false, OriginString: ""},
-			},
-			{
-				Name:       "e",
-				OriginName: "e",
-				Typ:        plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"},
-				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
-			},
-			{
-				Name:       "s",
-				OriginName: "s",
-				Typ:        plan.Type{Id: int32(types.T_uint64), Enumvalues: "a,b"},
-				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
-			},
-			{
-				Name:       "ge",
-				OriginName: "ge",
-				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
-				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
-				GeneratedCol: &plan.GeneratedCol{
-					OriginString: "concat(e, '!')", IsStored: true, Expr: &plan.Expr{},
-				},
-			},
-			{
-				Name:       "gs",
-				OriginName: "gs",
-				Typ:        plan.Type{Id: int32(types.T_varchar), Width: 16, Charset: uint32(types.CharsetUTF8MB4Bin)},
-				Default:    &plan.Default{NullAbility: true, OriginString: "null"},
-				GeneratedCol: &plan.GeneratedCol{
-					OriginString: "concat(s, '!')", IsStored: true, Expr: &plan.Expr{},
-				},
-			},
+			{Name: "id", Primary: true, Typ: plan.Type{Id: int32(types.T_int32)}, Default: &plan.Default{}},
+			{Name: "e", Typ: plan.Type{Id: int32(types.T_enum), Enumvalues: "a,b"}, Default: &plan.Default{NullAbility: true}},
 		},
 	}
-	emission, ok := tableDumpReleasedV1Emission(def)
-	require.True(t, ok, "the archived release table family must render")
-	require.Equal(t,
-		"CREATE TABLE `__table_dump_target__` (\n"+
-			"  `id` int NOT NULL,\n"+
-			"  `e` enum('a','b') DEFAULT NULL,\n"+
-			"  `s` set('a','b') DEFAULT NULL,\n"+
-			"  `ge` varchar(16) GENERATED ALWAYS AS (concat(e, '!')) STORED,\n"+
-			"  `gs` varchar(16) GENERATED ALWAYS AS (concat(s, '!')) STORED,\n"+
-			"  PRIMARY KEY (`id`)\n"+
-			")",
-		emission)
 	hash, err := tableDumpReleasedV1Fingerprint(def)
 	require.NoError(t, err)
-	require.Equal(t,
-		"52c86213bd12c006b4e4178567945461e0077afa97cbee547be176eb977b81e0",
-		hash,
-		"the deterministic emission must reproduce the measured released fingerprint")
-
-	// Field changes must not collapse distinct target schemas: shifting a
-	// member list changes the emitted text.
-	shifted := proto.Clone(def).(*plan.TableDef)
-	shifted.Cols[1].Typ.Enumvalues = "a,b,c"
-	shiftedEmission, ok := tableDumpReleasedV1Emission(shifted)
-	require.True(t, ok)
-	require.NotEqual(t, emission, shiftedEmission)
-
-	// Unproven shapes refuse instead of guessing: an explicit default, a
-	// column comment, a secondary index, and a composite primary key all
-	// leave the proven family and keep the strict schema gate applied.
-	explicitDefault := proto.Clone(def).(*plan.TableDef)
-	explicitDefault.Cols[2].Default.OriginString = "0"
-	refused, err := tableDumpReleasedV1Fingerprint(explicitDefault)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	commented := proto.Clone(def).(*plan.TableDef)
-	commented.Cols[0].Comment = "keep"
-	refused, err = tableDumpReleasedV1Fingerprint(commented)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	indexed := proto.Clone(def).(*plan.TableDef)
-	indexed.Indexes = []*plan.IndexDef{{IndexName: "idx"}}
-	refused, err = tableDumpReleasedV1Fingerprint(indexed)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	composite := proto.Clone(def).(*plan.TableDef)
-	composite.Pkey.Names = []string{"id", "e"}
-	composite.Pkey.PkeyColName = catalog.CPrimaryKeyColName
-	refused, err = tableDumpReleasedV1Fingerprint(composite)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	// The discovered collation discriminators, traced to the historic bytes:
-	// the release emitted its own bytewise default text clause-less, while
-	// the historical explicit utf8mb4_bin declaration carried a scale marker
-	// (UTF8MB4BinColumnScale) that no longer exists in current identity
-	// bytes — current columns carry only the collation identity, and this
-	// system replays the era's bytewise text as utf8mb4_bin. The bin
-	// identity therefore remains the proven clause-less family; an explicit
-	// general_ci identity would change the comparison regime and refuses
-	// instead of collapsing onto the released fingerprint.
-	binIdentity := proto.Clone(def).(*plan.TableDef)
-	require.True(t, binIdentity.Cols[3].Typ.Charset == uint32(types.CharsetUTF8MB4Bin))
-	binEmission, ok := tableDumpReleasedV1Emission(binIdentity)
-	require.True(t, ok)
-	require.Equal(t, emission, binEmission)
-	binHash, err := tableDumpReleasedV1Fingerprint(binIdentity)
-	require.NoError(t, err)
-	require.Equal(t, hash, binHash,
-		"the era-default bytewise identity renders within the proven clause-less family")
-
-	generalCI := proto.Clone(def).(*plan.TableDef)
-	generalCI.Cols[3].Typ.Charset = uint32(types.CharsetUTF8)
-	fingerprintRefused, err := tableDumpReleasedV1Fingerprint(generalCI)
-	require.NoError(t, err)
-	require.Empty(t, fingerprintRefused,
-		"a general_ci identity never reproduces the released implicit fingerprint")
-
-	unprovedCollation := proto.Clone(def).(*plan.TableDef)
-	unprovedCollation.Cols[4].Typ.Charset = uint32(types.CharsetUTF8MB4UnicodeCI)
-	refused, err = tableDumpReleasedV1Fingerprint(unprovedCollation)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	// A fenced collation revision with equal Charset bytes is a differing
-	// effective revision: the live probe proved the post-ALTER family
-	// reachable — the table carried CollationVersion V1 while the columns'
-	// Charset bytes stayed equal — and that family took the legacy fallback
-	// before the revision pin. Both revision dimensions now refuse.
-	fencedTable := proto.Clone(def).(*plan.TableDef)
-	fencedTable.CollationVersion = 1
-	refused, err = tableDumpReleasedV1Fingerprint(fencedTable)
-	require.NoError(t, err)
-	require.Empty(t, refused)
-
-	fencedColumn := proto.Clone(def).(*plan.TableDef)
-	fencedColumn.Cols[3].Typ.CollationVersion = 1
-	refused, err = tableDumpReleasedV1Fingerprint(fencedColumn)
-	require.NoError(t, err)
-	require.Empty(t, refused)
+	require.Empty(t, hash)
 }

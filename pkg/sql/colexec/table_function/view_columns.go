@@ -18,10 +18,8 @@ import (
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
-	"github.com/matrixorigin/matrixone/pkg/common/pubsub"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
-	"github.com/matrixorigin/matrixone/pkg/defines"
 	planpb "github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	plan "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -35,16 +33,6 @@ const (
 	viewColumnsBatchBytes      = 1 << 20
 	viewColumnsBatchHardBytes  = 16 << 20
 )
-
-// Only catalog/column lookup failures prove that a previously valid View
-// definition has become invalid. Other errors may indicate protocol, resource,
-// permission, cancellation or compiler failures and must remain fatal.
-func skippableViewDescriptionError(err error) bool {
-	return moerr.IsMoErrCode(err, moerr.ErrNoDB) ||
-		moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) ||
-		moerr.IsMoErrCode(err, moerr.ErrBadFieldError) ||
-		moerr.IsMoErrCode(err, moerr.ErrBadDB)
-}
 
 type viewColumnsState struct {
 	simpleOneBatchState
@@ -105,14 +93,22 @@ func (s *viewColumnsState) start(tf *TableFunction, proc *process.Process, nthRo
 	if s.derived {
 		return s.startDerived(tf, proc, nthRow)
 	}
-	if plan.HasViewMetadataRequest(proc.Ctx) || (len(tf.ctr.argVecs) != 1 && len(tf.ctr.argVecs) != 2) {
+	subscription := tf.FuncName == plan.SubscriptionViewColumnsFunctionName
+	wantArgs := 1
+	if subscription {
+		wantArgs = plan.SubscriptionViewCandidateArgs
+	}
+	if plan.HasViewMetadataRequest(proc.Ctx) || len(tf.ctr.argVecs) != wantArgs {
 		return moerr.NewInvalidInput(proc.Ctx, "invalid View column metadata arguments")
 	}
-	idArgs := vector.GenerateFunctionFixedTypeParameter[uint64](tf.ctr.argVecs[len(tf.ctr.argVecs)-1])
-	id, isNull := idArgs.GetValue(uint64(nthRow))
-	if isNull {
-		return nil
+	row := uint64(nthRow)
+	for _, arg := range tf.ctr.argVecs {
+		if arg.IsNull(row) {
+			return nil
+		}
 	}
+	idArgs := vector.GenerateFunctionFixedTypeParameter[uint64](tf.ctr.argVecs[wantArgs-1])
+	id, _ := idArgs.GetValue(row)
 	compilerValue := proc.GetSessionInfo().CompilerContext
 	if helper := proc.GetSessionInfo().SqlHelper; compilerValue == nil && helper != nil {
 		compilerValue = helper.GetCompilerContext()
@@ -129,21 +125,15 @@ func (s *viewColumnsState) start(tf *TableFunction, proc *process.Process, nthRo
 	if tf.ScanSnapshot != nil {
 		compiler.SetSnapshot(tf.ScanSnapshot)
 	}
+	var obj *planpb.ObjectRef
 	var def *planpb.TableDef
-	if len(tf.ctr.argVecs) == 2 {
-		publisherArgs := vector.GenerateFunctionFixedTypeParameter[uint32](tf.ctr.argVecs[0])
-		publisherID, publisherNull := publisherArgs.GetValue(uint64(nthRow))
-		if publisherNull {
-			return nil
-		}
-		compiler.SetContext(defines.AttachAccountId(compiler.GetContext(), publisherID))
-		sub := &planpb.SubscriptionMeta{AccountId: int32(publisherID), Tables: pubsub.TableAll}
-		var obj *planpb.ObjectRef
-		obj, def, err = compiler.ResolveSubscriptionTableById(id, sub)
-		if err == nil && obj != nil {
-			sub.DbName = obj.SchemaName
-			compiler.SetQueryingSubscription(sub)
-		}
+	if subscription {
+		compiler.SetQueryingSubscription(nil)
+		database := tf.ctr.argVecs[0].GetStringAt(nthRow)
+		name := tf.ctr.argVecs[1].GetStringAt(nthRow)
+		publisherArgs := vector.GenerateFunctionFixedTypeParameter[uint32](tf.ctr.argVecs[2])
+		publisherID, _ := publisherArgs.GetValue(row)
+		obj, def, err = plan.ResolveSubscriptionViewCandidate(compiler, database, name, publisherID, id)
 	} else {
 		_, def, err = compiler.ResolveById(id, tf.ScanSnapshot)
 	}
@@ -157,7 +147,7 @@ func (s *viewColumnsState) start(tf *TableFunction, proc *process.Process, nthRo
 		return moerr.NewInternalError(proc.Ctx, "View metadata scan exceeds its description budget")
 	}
 	s.described++
-	columns, err := plan.DescribeViewColumns(compiler, def.ViewSql.View)
+	columns, err := plan.DescribeResolvedViewColumns(compiler, obj, def)
 	if err != nil {
 		// An invalid source makes this View unqueryable, but must not hide
 		// other valid rows in a batch I_S metadata scan. Do not downgrade
@@ -165,7 +155,7 @@ func (s *viewColumnsState) start(tf *TableFunction, proc *process.Process, nthRo
 		if ctxErr := proc.Ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if !skippableViewDescriptionError(err) {
+		if !plan.IsInvalidViewDefinitionError(err) {
 			return err
 		}
 		process.AppendWarningBatch(proc, 1, []uint16{moerr.ER_VIEW_INVALID}, []string{

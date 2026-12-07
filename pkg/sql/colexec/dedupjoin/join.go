@@ -1548,9 +1548,16 @@ func odkuValuesEqual(left, right *vector.Vector) bool {
 		types.T_varbinary, types.T_datalink, types.T_geometry, types.T_geometry32:
 		return bytes.Equal(left.GetBytesAt(0), right.GetBytesAt(0))
 	default:
-		// ODKU target columns cannot use pseudo/internal tuple types. Fail closed
-		// instead of falling back through interface{}: GetAny forces hot-path heap
-		// escapes and can silently give an unsupported type accidental semantics.
+		// Any other fixed-width type compares through its raw order (RuneX:
+		// one encoding per value). ODKU target columns cannot use
+		// pseudo/internal tuple types: fail closed instead of falling back
+		// through interface{}, which forces hot-path heap escapes and can
+		// silently give an unsupported type accidental semantics.
+		typ := left.GetType()
+		if typ.IsFixedLen() && types.HasRawComparator(typ.Oid) {
+			return types.CompareRaw(left.GetRawBytesAt(0), right.GetRawBytesAt(0),
+				typ.Oid, typ.Scale, right.GetType().Scale) == 0
+		}
 		return false
 	}
 }

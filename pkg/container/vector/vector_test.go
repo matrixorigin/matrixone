@@ -31,6 +31,42 @@ import (
 	"golang.org/x/exp/rand"
 )
 
+func TestInlineTextResult(t *testing.T) {
+	mp := mpool.MustNewZero()
+	t.Cleanup(func() { require.Zero(t, mp.CurrNB()) })
+	typ := types.New(types.T_char, 6, 0)
+	src := NewVec(typ, mp)
+	t.Cleanup(func() { src.Free(mp) })
+	for i, value := range []string{"a ", "", "你"} {
+		require.NoError(t, AppendBytes(src, []byte(value), i == 1, mp))
+	}
+	r := MustFunctionResult[types.Varlena](NewFunctionResultWrapper(typ, mp))
+	t.Cleanup(r.Free)
+	require.NoError(t, r.PreExtendAndReset(src.Length()))
+	ok, err := r.TryAppendInlineBytes(src, src.Length(), 2)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, r.GetResultVector().Length())
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 6)
+	require.NoError(t, err)
+	require.True(t, ok)
+	src.GetBytesAt(0)[0] = 'z'
+	out := r.GetResultVector()
+	require.Equal(t, "a ", string(out.GetBytesAt(0)))
+	require.True(t, out.IsNull(1))
+	require.Equal(t, "你", string(out.GetBytesAt(2)))
+
+	// A byte width bound alone does not establish Unicode collation validity.
+	typ = types.NewWithCharset(types.T_char, 6, 0, types.CharsetUTF8MB4UnicodeCI)
+	src.SetType(typ)
+	out.SetType(typ)
+	require.NoError(t, r.PreExtendAndReset(src.Length()))
+	ok, err = r.TryAppendInlineBytes(src, src.Length(), 6)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.Zero(t, out.Length())
+}
+
 func TestAppendCheckpointRollback(t *testing.T) {
 	mp := mpool.MustNewZero()
 	vec := NewVec(types.T_varchar.ToType(), mp)
