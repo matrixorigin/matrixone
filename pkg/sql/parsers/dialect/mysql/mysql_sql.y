@@ -201,6 +201,7 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %union {
     graphLabelDecls []tree.GraphLabelDeclaration
     graphLabelDecl tree.GraphLabelDeclaration
+    graphLabelNames []*tree.CStr
     graphTableDecl tree.GraphTableDeclaration
     graphTableDecls []tree.GraphTableDeclaration
     graphEdgeDecl tree.GraphEdgeDeclaration
@@ -208,6 +209,12 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
     graphEndpointDecl tree.GraphEndpointDeclaration
     graphProperty tree.GraphProperty
     graphProperties []tree.GraphProperty
+    graphHop tree.GraphHop
+    graphHops []tree.GraphHop
+    graphElement tree.GraphElement
+    graphPath tree.GraphPath
+    graphPaths []tree.GraphPath
+    graphQuantifier *tree.GraphQuantifier
     renameUserPairs []tree.RenameUserPair
 
     statement tree.Statement
@@ -873,7 +880,15 @@ func makeWindowSpec(refName *tree.CStr, partitionBy tree.Exprs, orderBy tree.Ord
 %type <graphProperties> graph_property_list
 %type <graphLabelDecl> graph_label_decl
 %type <graphLabelDecls> graph_label_decls graph_label_decls_opt
-%type <cstr> graph_alias_opt
+%type <graphLabelNames> graph_label_names graph_label_opt
+%type <graphElement> graph_element
+%type <graphHop> graph_hop
+%type <graphHops> graph_hops graph_hops_opt
+%type <graphPath> graph_path
+%type <graphPaths> graph_paths
+%type <graphQuantifier> graph_quantifier_opt
+%type <tableExpr> graph_table
+%type <cstr> graph_variable_opt graph_alias_opt
 %type <identifierList> graph_key_opt
 %type <selectExpr> select_expression
 %type <selectOptions> select_options_opt select_option_list
@@ -8639,8 +8654,158 @@ column_list:
         $$ = append($1, tree.Identifier($3.Compare()))
     }
 
+graph_table:
+    ident '(' db_name_ident MATCH graph_paths where_expression_opt COLUMNS '(' select_expression_list ')' ')'
+    {
+        // GRAPH_TABLE is not a keyword, so it remains usable as an identifier.
+        if $1.Compare() != "graph_table" {
+            yylex.Error("expected GRAPH_TABLE before a graph pattern")
+            goto ret1
+        }
+        $$ = &tree.GraphTable{Graph: $3, Paths: $5, Where: $6, Columns: $9}
+    }
+
+graph_paths:
+    graph_path
+    {
+        $$ = []tree.GraphPath{$1}
+    }
+|   graph_paths ',' graph_path
+    {
+        $$ = append($1, $3)
+    }
+
+graph_path:
+    '(' graph_element ')' graph_hops_opt
+    {
+        $$ = tree.GraphPath{Source: $2, Hops: $4}
+    }
+|   ident '=' '(' graph_element ')' graph_hops_opt
+    {
+        $$ = tree.GraphPath{Variable: $1, Source: $4, Hops: $6}
+    }
+
+graph_element:
+    graph_variable_opt graph_label_opt where_expression_opt
+    {
+        $$ = tree.GraphElement{Variable: $1, Labels: $2, Where: $3}
+    }
+
+graph_variable_opt:
+    {
+        $$ = nil
+    }
+|   ident
+    {
+        $$ = $1
+    }
+
+graph_label_opt:
+    {
+        $$ = nil
+    }
+|   IS graph_label_names
+    {
+        $$ = $2
+    }
+
+graph_label_names:
+    ident
+    {
+        $$ = []*tree.CStr{$1}
+    }
+|   graph_label_names '|' ident
+    {
+        $$ = append($1, $3)
+    }
+
+graph_hops_opt:
+    {
+        $$ = nil
+    }
+|   graph_hops
+
+graph_hops:
+    graph_hop
+    {
+        $$ = []tree.GraphHop{$1}
+    }
+|   graph_hops graph_hop
+    {
+        $$ = append($1, $2)
+    }
+
+graph_hop:
+    '-' '[' graph_element ']' ARROW graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $3, Destination: $8, Direction: tree.GraphOutgoing, Quantifier: $6}
+    }
+|   '<' '-' '[' graph_element ']' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $4, Destination: $9, Direction: tree.GraphIncoming, Quantifier: $7}
+    }
+|   '-' '[' graph_element ']' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Edge: $3, Destination: $8, Direction: tree.GraphEither, Quantifier: $6}
+    }
+|   ARROW graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $4, Direction: tree.GraphOutgoing, Abbreviated: true, Quantifier: $2}
+    }
+|   '<' '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $5, Direction: tree.GraphIncoming, Abbreviated: true, Quantifier: $3}
+    }
+|   '-' graph_quantifier_opt '(' graph_element ')'
+    {
+        $$ = tree.GraphHop{Destination: $4, Direction: tree.GraphEither, Abbreviated: true, Quantifier: $2}
+    }
+
+graph_quantifier_opt:
+    {
+        $$ = nil
+    }
+|   '*'
+    {
+        $$ = &tree.GraphQuantifier{Text: "*", Min: 0, Max: -1}
+    }
+|   '+'
+    {
+        $$ = &tree.GraphQuantifier{Text: "+", Min: 1, Max: -1}
+    }
+|   '{' INTEGRAL '}'
+    {
+        value, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: value, Max: value}
+    }
+|   '{' INTEGRAL ',' INTEGRAL '}'
+    {
+        lo, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        hi, ok := signedIntegral(yylex, $4)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: lo, Max: hi}
+    }
+|   '{' INTEGRAL ',' '}'
+    {
+        lo, ok := signedIntegral(yylex, $2)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: lo, Max: -1}
+    }
+|   '{' ',' INTEGRAL '}'
+    {
+        hi, ok := signedIntegral(yylex, $3)
+        if !ok { goto ret1 }
+        $$ = &tree.GraphQuantifier{Min: -1, Max: hi}
+    }
+
 table_factor:
-    aliased_table_name
+    graph_table as_opt_id
+    {
+        $$ = tree.NewAliasedTableExpr($1, $2, nil)
+    }
+|   aliased_table_name
     {
         $$ = $1
     }

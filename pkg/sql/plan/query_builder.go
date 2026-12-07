@@ -14107,6 +14107,9 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 	}
 	defer leaveBinding()
 	switch tbl := stmt.(type) {
+	case *tree.GraphTable:
+		nodeID, err = builder.bindGraphTable(tbl, ctx)
+		return
 	case *tree.Select:
 		subCtx := NewBindContext(builder, ctx)
 		// Nested SELECT must not inherit FOR UPDATE: the outer collectLockTargets
@@ -14819,7 +14822,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 			}
 		}
 
-		err = builder.addBinding(nodeID, tbl.As, ctx, sqlDatabase)
+		bindingAlias := tbl.As
+		if _, isGraph := tbl.Expr.(*tree.GraphTable); isGraph && bindingAlias.Alias == "" {
+			bindingAlias.Alias = tree.Identifier(graphTableBindingName(ctx))
+		}
+		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
 		if err != nil {
 			return
 		}

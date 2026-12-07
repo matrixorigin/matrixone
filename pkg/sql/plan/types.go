@@ -397,6 +397,9 @@ type updateTargetScope struct {
 }
 
 type QueryBuilder struct {
+	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
+	// It is allocated by the first GRAPH_TABLE the statement binds.
+	graphBudget       *graphPlanBudget
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed

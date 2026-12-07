@@ -88,7 +88,15 @@ func isStoredGraphDeclaration(ctx context.Context) bool {
 // has the same name must not stand in for either: it would hide a graph from
 // DROP and SHOW, pass for an existing graph under IF NOT EXISTS, and make a
 // graph's status depend on the session that asks.
+//
+// The name is resolved as any table reference is, so that a view over a
+// GRAPH_TABLE records the graph and its tables among its dependencies, and
+// only a temporary table found that way is looked past.
 func resolvePersistentRelation(ctx CompilerContext, database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	obj, def, err := ctx.Resolve(database, name, snapshot, nil)
+	if err != nil || def == nil || !def.IsTemporary {
+		return obj, def, err
+	}
 	return ctx.ResolveWithoutTemporaryAlias(database, name, snapshot, nil)
 }
 

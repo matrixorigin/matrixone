@@ -1,0 +1,179 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sqlintegration
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matrixorigin/matrixone/pkg/embed"
+	"github.com/stretchr/testify/require"
+)
+
+// GRAPH_TABLE over graphs stored in the catalog: what a query needs to read a
+// graph, what it sees after the graph or its tables change, and how a view
+// over a graph travels with its database.
+
+const pgManagers = "select * from graph_table(org_graph match (e is person)-[is reports_to]->(m is person) columns (e.name as name, m.name as manager_name))"
+
+// A query needs SELECT on the graph and on every base table its pattern
+// matches. Neither replaces the other, and a grant on the graph is a table
+// grant on its relation.
+func TestGraphTableRequiresGraphAndTablePrivileges(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database, role, user, password = "pgq_query_privs", "pgq_query_role", "pgq_query_user", "PgqQuery01"
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		admin := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		defer cleanupSQLIntegration(t, cn, "drop user if exists "+user, "drop role if exists "+role, "drop database if exists "+database)
+		pgExec(t, ctx, admin, "create database "+database, "use "+database, pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)", pgOrgGraph,
+			"create role "+role, "create user "+user+" identified by '"+password+"' default role "+role,
+			"grant connect on account * to "+role)
+		reader := pgOpen(t, ctx, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
+		denied := func(phase string) {
+			t.Helper()
+			_, err := reader.ExecContext(ctx, pgManagers)
+			require.ErrorContains(t, err, "privilege", phase)
+		}
+		want := []string{"Alice|Robin"}
+		require.Equal(t, want, pgRows(t, ctx, admin, pgManagers))
+
+		denied("no grant")
+		pgExec(t, ctx, admin, "grant select on property graph org_graph to "+role)
+		denied("graph only")
+		pgExec(t, ctx, admin, "revoke select on property graph org_graph from "+role, "grant select on table "+database+".employee to "+role)
+		denied("table only")
+		pgExec(t, ctx, admin, "grant select on property graph org_graph to "+role)
+		require.Equal(t, want, pgRows(t, ctx, reader, pgManagers))
+		// A prepared query is authorized again on every execution.
+		pgExec(t, ctx, reader, "prepare managers from '"+pgManagers+"'")
+		require.Equal(t, want, pgRows(t, ctx, reader, "execute managers"))
+		pgExec(t, ctx, admin, "revoke select on property graph org_graph from "+role)
+		_, err = reader.ExecContext(ctx, "execute managers")
+		require.ErrorContains(t, err, "privilege")
+		denied("graph grant revoked")
+		pgExec(t, ctx, admin, "grant select on table "+database+".org_graph to "+role)
+		require.Equal(t, want, pgRows(t, ctx, reader, "execute managers"))
+		// A graph recreated under the same name has no grants.
+		pgExec(t, ctx, admin, "drop property graph org_graph", pgOrgGraph)
+		denied("graph recreated")
+	})
+}
+
+// A query binds the graph's stored declaration when it runs, so it follows
+// the graph and its tables, also from a statement prepared before the change.
+func TestGraphTableFollowsTheCatalog(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database = "pgq_query_catalog"
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
+		pgExec(t, ctx, conn, "create database "+database, "use "+database, pgEmployeeTable,
+			"create table mentor (id bigint primary key, name varchar(32), manager_id bigint)",
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)",
+			"insert into mentor values (1, 'Dana', null), (2, 'Kim', 1)",
+			pgOrgGraph, "prepare managers from '"+pgManagers+"'")
+		execute := func() []string { return pgRows(t, ctx, conn, "execute managers") }
+		failed := func(want string) {
+			t.Helper()
+			for _, query := range []string{pgManagers, "execute managers"} {
+				_, err := conn.ExecContext(ctx, query)
+				require.ErrorContains(t, err, want, query)
+			}
+		}
+		require.Equal(t, []string{"Alice|Robin"}, execute())
+
+		// The same name over other tables.
+		pgExec(t, ctx, conn, "drop property graph org_graph", strings.ReplaceAll(pgOrgGraph, "employee", "mentor"))
+		require.Equal(t, []string{"Kim|Dana"}, execute())
+		require.Equal(t, []string{"Kim|Dana"}, pgRows(t, ctx, conn, pgManagers))
+		pgExec(t, ctx, conn, "drop property graph org_graph")
+		failed("unknown property graph")
+		pgExec(t, ctx, conn, pgOrgGraph)
+		require.Equal(t, []string{"Alice|Robin"}, execute())
+
+		// An invalid graph cannot be queried, and can again once its tables fit.
+		pgExec(t, ctx, conn, "alter table employee rename column name to full_name")
+		failed("property graph " + database + ".org_graph is invalid")
+		pgExec(t, ctx, conn, "alter table employee rename column full_name to name")
+		require.Equal(t, []string{"Alice|Robin"}, execute())
+		pgExec(t, ctx, conn, "alter table employee rename to staff")
+		failed("is invalid")
+		pgExec(t, ctx, conn, "alter table staff rename to employee", "insert into employee values (3, 'Pat', 2)")
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
+
+		// A graph is read through GRAPH_TABLE only, and a temporary table of
+		// its name does not stand in for it.
+		_, err = conn.ExecContext(ctx, "select * from org_graph")
+		require.ErrorContains(t, err, "is a property graph")
+		_, err = conn.ExecContext(ctx, strings.Replace(pgManagers, "org_graph", "employee", 1))
+		require.ErrorContains(t, err, "unknown property graph")
+		pgExec(t, ctx, conn, "create temporary table org_graph (id int)")
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, pgManagers))
+		pgExec(t, ctx, conn, "drop table org_graph")
+		require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+	})
+}
+
+// A view can query a graph, with or without an alias on GRAPH_TABLE. Clone
+// and restore recreate graphs before views, so such a view comes with them.
+func TestGraphTableViewsCloneAndRestore(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+		defer cancel()
+		const source, clone = "pgq_query_views", "pgq_query_views_clone"
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop snapshot if exists pgq_query_views_snap",
+			"drop database if exists "+clone, "drop database if exists "+source)
+		pgExec(t, ctx, conn, "create database "+source, "use "+source, pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)", pgOrgGraph,
+			"create view managers as "+pgManagers,
+			"create view managers_aliased as select g.name, g.manager_name from "+strings.TrimPrefix(pgManagers, "select * from ")+" as g",
+			"create view two_graphs as select a.name as first_name, b.name as second_name from "+
+				strings.TrimPrefix(pgManagers, "select * from ")+" a join "+strings.TrimPrefix(pgManagers, "select * from ")+" b on a.name = b.name")
+		views := func(database string) {
+			t.Helper()
+			require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, "select * from "+database+".managers"), database)
+			require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, "select * from "+database+".managers_aliased"), database)
+			require.Equal(t, []string{"Alice|Alice"}, pgRows(t, ctx, conn, "select * from "+database+".two_graphs"), database)
+		}
+		views(source)
+
+		pgExec(t, ctx, conn, "create database "+clone+" clone "+source)
+		views(clone)
+		// The clone's view reads the clone's graph and tables.
+		pgExec(t, ctx, conn, "insert into "+clone+".employee values (3, 'Pat', 2)")
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, "select * from "+clone+".managers"))
+		views(source)
+
+		pgExec(t, ctx, conn, "create snapshot pgq_query_views_snap for database "+source,
+			"drop view managers", "drop property graph org_graph", "delete from employee",
+			"restore database "+source+" {snapshot='pgq_query_views_snap'}")
+		views(source)
+		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, pgManagers))
+	})
+}

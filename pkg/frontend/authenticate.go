@@ -7999,6 +7999,15 @@ func extractPrivilegeTipsAndInsertTarget(p *plan2.Plan) (privilegeTipsArray, *pl
 		return nil, nil, err
 	}
 	pts = append(pts, lockTips...)
+	// A GRAPH_TABLE needs SELECT on its graph and on every base table its
+	// pattern matched, whether or not a scan of the table is left in the plan.
+	// A graph's grants are table grants on its relation.
+	for _, dep := range p.GetQuery().GetCatalogDependencies() {
+		if plan2.IsPropertyGraphDependency(dep) || plan2.IsPropertyGraphSourceDependency(dep) {
+			pts = append(pts, privilegeTips{typ: PrivilegeTypeSelect, objType: objectTypeTable,
+				databaseName: dep.SchemaName, tableName: dep.ObjName})
+		}
+	}
 	tips, err := appendLogicalViewPrivilegeTips(pts, p.GetQuery())
 	return tips, insertTarget, err
 }

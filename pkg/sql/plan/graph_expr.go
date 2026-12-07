@@ -1,0 +1,341 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package plan
+
+import (
+	"context"
+	"reflect"
+	"strings"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+)
+
+// graphValues resolves the per-match values a GRAPH_TABLE expression reads
+// into relational expressions of one consumer: a branch, or the query over the
+// union of branches.
+type graphValues interface {
+	// property reads the property reference "variable.property".
+	property(name *tree.UnresolvedName) (tree.Expr, error)
+	// propertyExists evaluates PROPERTY_EXISTS(variable, property).
+	propertyExists(variable, property string) (tree.Expr, error)
+	// matchNumber evaluates MATCHNUM().
+	matchNumber() (tree.Expr, error)
+}
+
+// graphProbeValues leaves every value unresolved. It lets a rewrite validate
+// an expression and find its aggregates, windows and subqueries.
+type graphProbeValues struct{}
+
+func (graphProbeValues) property(name *tree.UnresolvedName) (tree.Expr, error) { return name, nil }
+
+func (graphProbeValues) propertyExists(_, _ string) (tree.Expr, error) { return graphBool(true), nil }
+
+func (graphProbeValues) matchNumber() (tree.Expr, error) {
+	return tree.NewNumVal(int64(0), "0", false, tree.P_int64), nil
+}
+
+// graphExprRewriter rewrites the graph property references of one GRAPH_TABLE
+// expression. It walks a closed set of node kinds and rejects any other kind
+// by name, so a reference can never reach the binder unrewritten.
+//
+// Outside subqueries every name must be a qualified property reference.
+// Inside a subquery, a qualified name whose qualifier is a graph variable not
+// shadowed by the subquery's own tables is a correlated property reference;
+// every other name belongs to the subquery.
+type graphExprRewriter struct {
+	ctx       context.Context
+	values    graphValues
+	variables map[string]*graphVariableDomain
+	inColumns bool              // MATCHNUM is available only in COLUMNS
+	inTableFn bool              // inside the arguments of a table function
+	shadow    []map[string]bool // table names of the enclosing subquery blocks
+	aliases   map[string]bool   // every table name any subquery block declares
+
+	// Constructs outside any subquery, which need the union of branches.
+	sawAggregate, sawWindow, sawMatchNumber bool
+	sawSubquery                             bool
+}
+
+// hide declares a table name in a subquery block. It shadows a graph variable
+// of the same name inside that block.
+func (r *graphExprRewriter) hide(scope map[string]bool, name string) {
+	name = strings.ToLower(name)
+	scope[name] = true
+	if r.aliases == nil {
+		r.aliases = make(map[string]bool)
+	}
+	r.aliases[name] = true
+}
+
+func cloneGraphExpr(e tree.Expr) tree.Expr {
+	if e == nil {
+		return nil
+	}
+	return cloneTreeValue(reflect.ValueOf(&e).Elem(), make(map[treeClonePointer]reflect.Value)).Interface().(tree.Expr)
+}
+
+// rewriteGraphExpr rewrites a copy of e and leaves e unchanged.
+func (r *graphExprRewriter) rewriteGraphExpr(e tree.Expr) (tree.Expr, error) {
+	return r.expr(cloneGraphExpr(e))
+}
+
+// graphFunctions are the SQL/PGQ and vendor functions over graph elements,
+// matches and paths outside the subset. MATCHNUM and PROPERTY_EXISTS are
+// supported and handled before this check.
+var graphFunctions = map[string]bool{
+	"element_id": true, "vertex_id": true, "edge_id": true, "vertex_equal": true, "edge_equal": true,
+	"element_number": true, "path_length": true, "path_name": true,
+}
+
+func (r *graphExprRewriter) unsupported(e tree.NodeFormatter) error {
+	return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE expression %s", tree.String(e, dialect.MYSQL))
+}
+
+func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
+	if len(r.shadow) == 0 {
+		return r.values.property(n)
+	}
+	// Inside a subquery: only unshadowed graph variables are rewritten.
+	if n.Star || n.NumParts != 2 {
+		return n, nil
+	}
+	qualifier := n.TblName()
+	for _, scope := range r.shadow {
+		if scope[strings.ToLower(qualifier)] {
+			return n, nil
+		}
+	}
+	if _, ok := r.variables[qualifier]; !ok {
+		return n, nil
+	}
+	if err := r.checkTableFunctionArgument(n); err != nil {
+		return nil, err
+	}
+	return r.values.property(n)
+}
+
+// checkTableFunctionArgument rejects a graph value in the arguments of a
+// table function. MatrixOne evaluates table function arguments that read an
+// enclosing query only through CROSS APPLY over a table of the same query.
+func (r *graphExprRewriter) checkTableFunctionArgument(e tree.NodeFormatter) error {
+	if !r.inTableFn {
+		return nil
+	}
+	return moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE value %s in the arguments of a table function", tree.String(e, dialect.MYSQL))
+}
+
+func (r *graphExprRewriter) each(exprs []tree.Expr) error {
+	for i, e := range exprs {
+		rewritten, err := r.expr(e)
+		if err != nil {
+			return err
+		}
+		exprs[i] = rewritten
+	}
+	return nil
+}
+
+func (r *graphExprRewriter) expr(e tree.Expr) (tree.Expr, error) {
+	var err error
+	switch v := e.(type) {
+	case nil:
+		return nil, nil
+	case *tree.UnresolvedName:
+		return r.name(v)
+	case *tree.NumVal, *tree.StrVal, *tree.ParamExpr, *tree.VarExpr, *tree.IntervalExpr:
+		if iv, ok := v.(*tree.IntervalExpr); ok {
+			iv.Expr, err = r.expr(iv.Expr)
+		}
+		return e, err
+	case *tree.ParenExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.UnaryExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.NotExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsNullExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsNotNullExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsTrueExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsNotTrueExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsFalseExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsNotFalseExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsUnknownExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.IsNotUnknownExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.CastExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.CollateExpr:
+		v.Expr, err = r.expr(v.Expr)
+	case *tree.BinaryExpr:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			v.Right, err = r.expr(v.Right)
+		}
+	case *tree.AndExpr:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			v.Right, err = r.expr(v.Right)
+		}
+	case *tree.OrExpr:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			v.Right, err = r.expr(v.Right)
+		}
+	case *tree.XorExpr:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			v.Right, err = r.expr(v.Right)
+		}
+	case *tree.ComparisonExpr:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			if v.Right, err = r.expr(v.Right); err == nil && v.Escape != nil {
+				v.Escape, err = r.expr(v.Escape)
+			}
+		}
+	case *tree.RangeCond:
+		if v.Left, err = r.expr(v.Left); err == nil {
+			if v.From, err = r.expr(v.From); err == nil {
+				v.To, err = r.expr(v.To)
+			}
+		}
+	case *tree.Tuple:
+		err = r.each(v.Exprs)
+	case *tree.CaseExpr:
+		if v.Expr, err = r.expr(v.Expr); err != nil {
+			return nil, err
+		}
+		for _, w := range v.Whens {
+			if w.Cond, err = r.expr(w.Cond); err != nil {
+				return nil, err
+			}
+			if w.Val, err = r.expr(w.Val); err != nil {
+				return nil, err
+			}
+		}
+		v.Else, err = r.expr(v.Else)
+	case *tree.FuncExpr:
+		return r.funcExpr(v)
+	case *tree.Subquery:
+		r.sawSubquery = true
+		err = r.subquery(v.Select)
+	default:
+		return nil, r.unsupported(e)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+func (r *graphExprRewriter) funcExpr(f *tree.FuncExpr) (tree.Expr, error) {
+	name := ""
+	if ref, ok := f.Func.FunctionReference.(*tree.UnresolvedName); ok {
+		name = strings.ToLower(ref.ColName())
+	}
+	switch {
+	case name == "matchnum" || name == "property_exists":
+		if err := r.checkTableFunctionArgument(f); err != nil {
+			return nil, err
+		}
+		if name == "matchnum" {
+			return r.matchNumber(f)
+		}
+		return r.propertyExists(f)
+	case graphFunctions[name]:
+		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE graph function %s", tree.String(f, dialect.MYSQL))
+	}
+	// The binder treats an aggregate with OVER as a window function.
+	window := f.WindowSpec != nil || (name != "" && function.GetFunctionIsWinFunByName(name) && !function.GetFunctionIsAggregateByName(name))
+	if len(r.shadow) == 0 {
+		if window {
+			r.sawWindow = true
+		} else if name != "" && function.GetFunctionIsAggregateByName(name) {
+			r.sawAggregate = true
+		}
+	}
+	if err := r.each(f.Exprs); err != nil {
+		return nil, err
+	}
+	if err := r.orderBy(f.OrderBy); err != nil {
+		return nil, err
+	}
+	if err := r.windowSpec(f.WindowSpec); err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func (r *graphExprRewriter) windowSpec(w *tree.WindowSpec) error {
+	if w == nil {
+		return nil
+	}
+	if err := r.each(w.PartitionBy); err != nil {
+		return err
+	}
+	if err := r.orderBy(w.OrderBy); err != nil {
+		return err
+	}
+	if w.Frame == nil {
+		return nil
+	}
+	for _, bound := range []*tree.FrameBound{w.Frame.Start, w.Frame.End} {
+		if bound == nil || bound.Expr == nil {
+			continue
+		}
+		rewritten, err := r.expr(bound.Expr)
+		if err != nil {
+			return err
+		}
+		bound.Expr = rewritten
+	}
+	return nil
+}
+
+func plainGraphCall(f *tree.FuncExpr, args int) bool {
+	return len(f.Exprs) == args && f.WindowSpec == nil && f.Type == tree.FUNC_TYPE_DEFAULT && len(f.OrderBy) == 0
+}
+
+// matchNumber evaluates MATCHNUM(), a number unique to each match. Matches
+// are numbered after every predicate, so it is available only in COLUMNS.
+func (r *graphExprRewriter) matchNumber(f *tree.FuncExpr) (tree.Expr, error) {
+	text := tree.String(f, dialect.MYSQL)
+	if !plainGraphCall(f, 0) {
+		return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: MATCHNUM takes no arguments", text)
+	}
+	if !r.inColumns {
+		return nil, moerr.NewNotSupportedf(r.ctx, "GRAPH_TABLE %s outside COLUMNS", text)
+	}
+	r.sawMatchNumber = true
+	return r.values.matchNumber()
+}
+
+// propertyExists evaluates PROPERTY_EXISTS(variable, property): whether the
+// element bound to the variable exposes the property.
+func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) {
+	if plainGraphCall(f, 2) {
+		element, ok1 := f.Exprs[0].(*tree.UnresolvedName)
+		property, ok2 := f.Exprs[1].(*tree.UnresolvedName)
+		if ok1 && ok2 && element.NumParts == 1 && property.NumParts == 1 && !element.Star && !property.Star {
+			return r.values.propertyExists(element.ColName(), strings.ToLower(property.ColName()))
+		}
+	}
+	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PROPERTY_EXISTS takes a graph variable and a property name", tree.String(f, dialect.MYSQL))
+}
