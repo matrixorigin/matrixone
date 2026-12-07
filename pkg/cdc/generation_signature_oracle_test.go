@@ -564,8 +564,8 @@ func TestRevalidateCDCTargetGenerationRoutes(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}).
 			AddRow(int64(0), "id", string(CDCColumnOrdinary), int64(1), int64(42)).
 			AddRow(int64(1), "v", string(CDCColumnOrdinary), int64(1), int64(43)))
-	mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").
-		WithArgs("dst", "t").WillReturnRows(sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}).AddRow("PRIMARY", 0, 1, "id", nil))
+	mock.ExpectQuery("SHOW INDEX FROM `dst`.`t`").
+		WillReturnRows(sqlmock.NewRows([]string{"Key_name", "Non_unique", "Seq_in_index", "Column_name", "Sub_part"}).AddRow("PRIMARY", 0, 1, "id", nil))
 	require.NoError(t, revalidateCDCTargetGeneration(ctx, begin(t, db), info))
 	require.NoError(t, mock.ExpectationsWereMet())
 	require.NoError(t, db.Close())
@@ -1257,14 +1257,14 @@ func TestVerifyCDCTargetGeneratedReplaceStrategy(t *testing.T) {
 			}
 			mock.ExpectQuery("CALL mo_cdc_target_generation_signature").WillReturnRows(signature)
 			if !tc.reject {
-				indices := sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}).
+				indices := sqlmock.NewRows([]string{"Key_name", "Non_unique", "Seq_in_index", "Column_name", "Sub_part"}).
 					AddRow("PRIMARY", 0, 1, "id", nil)
 				nonUnique := 1
 				if tc.unique {
 					nonUnique = 0
 				}
 				indices.AddRow("idx_a", nonUnique, 1, "a", nil)
-				mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WillReturnRows(indices)
+				mock.ExpectQuery("SHOW INDEX FROM `sdb`.`t`").WillReturnRows(indices)
 			}
 			info := &DbTableInfo{SinkDbName: "sdb", SinkTblName: "t"}
 			err = verifyCDCTargetTableWithQuery(t.Context(), db, info, def, CDCSinkType_MO)

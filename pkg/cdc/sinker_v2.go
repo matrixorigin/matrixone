@@ -952,7 +952,7 @@ func revalidateCDCTargetKeys(ctx context.Context, tx *sql.Tx, info *DbTableInfo)
 	if expected == nil || len(expected.primary) == 0 {
 		return moerr.NewInternalErrorf(ctx, "CDC target %s.%s has no admitted key definition", info.SinkDbName, info.SinkTblName)
 	}
-	actual, err := readCDCTargetKeys(ctx, tx, info, classifyCDCTargetSQLError)
+	actual, err := readCDCTargetKeys(ctx, tx, info, info.TargetSinkType == CDCSinkType_MO, classifyCDCTargetSQLError)
 	if err != nil {
 		return &targetGenerationError{msg: fmt.Sprintf("CDC target %s.%s key definition revalidation failed", info.SinkDbName, info.SinkTblName), cause: err}
 	}
@@ -1064,7 +1064,7 @@ func verifyCDCTargetTableWithQuery(
 	if _, err = cdcTargetInsertUsesReplace(tableDef, contract.Copy); err != nil {
 		return err
 	}
-	actual, err := readCDCTargetKeys(ctx, queryer, info, retryableCDCTargetMetadataError)
+	actual, err := readCDCTargetKeys(ctx, queryer, info, sinkType == CDCSinkType_MO && contract.ProjectionSensitive, retryableCDCTargetMetadataError)
 	if err != nil {
 		return err
 	}
@@ -1120,21 +1120,62 @@ type cdcTargetKeys struct {
 
 func readCDCTargetKeys(ctx context.Context, queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, info *DbTableInfo, classifyReadError func(error) error) (*cdcTargetKeys, error) {
-	indexRows, err := queryer.QueryContext(ctx,
-		"SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics "+
-			"WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index",
-		info.SinkDbName, info.SinkTblName)
+}, info *DbTableInfo, scopedMO bool, classifyReadError func(error) error) (*cdcTargetKeys, error) {
+	var indexRows *sql.Rows
+	var err error
+	if scopedMO {
+		// SHOW INDEX resolves the named local table and its index catalog.
+		// Unlike INFORMATION_SCHEMA.STATISTICS it does not expand every
+		// visible subscription in the account before applying a filter.
+		// Both sensitive admission and replay already hold the target guard.
+		indexRows, err = queryer.QueryContext(ctx, fmt.Sprintf("SHOW INDEX FROM %s.%s",
+			quoteSQLIdentifier(info.SinkDbName), quoteSQLIdentifier(info.SinkTblName)))
+	} else {
+		indexRows, err = queryer.QueryContext(ctx,
+			"SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics "+
+				"WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index",
+			info.SinkDbName, info.SinkTblName)
+	}
 	if err != nil {
 		return nil, classifyReadError(err)
 	}
+	var name, column string
+	var nonUnique, sequence int64
+	var prefix sql.NullInt64
+	dest := []any{&name, &nonUnique, &sequence, &column, &prefix}
+	if scopedMO {
+		headers, headerErr := indexRows.Columns()
+		if headerErr != nil {
+			err = classifyReadError(headerErr)
+		} else {
+			// SHOW may add or reorder unrelated display fields. Require
+			// every key field exactly once; never guess a missing field.
+			fields := map[string]any{"key_name": &name, "non_unique": &nonUnique, "seq_in_index": &sequence, "column_name": &column, "sub_part": &prefix}
+			dest = make([]any, len(headers))
+			var ignored sql.RawBytes
+			seen := make(map[string]bool, len(fields))
+			for i, h := range headers {
+				key := strings.ToLower(h)
+				if field, ok := fields[key]; ok {
+					if seen[key] {
+						err = moerr.NewInternalErrorf(ctx, "CDC target SHOW INDEX repeats key metadata header %q", h)
+						break
+					}
+					seen[key] = true
+					dest[i] = field
+				} else {
+					dest[i] = &ignored
+				}
+			}
+			if err == nil && len(seen) != len(fields) {
+				err = moerr.NewInternalError(ctx, "CDC target SHOW INDEX has incomplete key metadata headers")
+			}
+		}
+	}
 	actualPrimary := []string(nil)
 	actualUnique := make(map[string][]string)
-	for indexRows.Next() {
-		var name, column string
-		var nonUnique, sequence int64
-		var prefix sql.NullInt64
-		if err = indexRows.Scan(&name, &nonUnique, &sequence, &column, &prefix); err != nil {
+	for err == nil && indexRows.Next() {
+		if err = indexRows.Scan(dest...); err != nil {
 			break
 		}
 		if nonUnique == 1 {

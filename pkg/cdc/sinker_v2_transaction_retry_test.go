@@ -185,8 +185,8 @@ func (c signatureGuardConn) QueryContext(_ context.Context, query string, _ []dr
 		c.state.sawIdentity = true
 		c.state.mu.Unlock()
 		return &guardResultRows{cols: []string{"id"}, rows: [][]driver.Value{{c.state.identity}}}, nil
-	case strings.Contains(query, "information_schema.statistics"):
-		return &guardResultRows{cols: []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}, rows: [][]driver.Value{{"PRIMARY", int64(0), int64(1), "id", nil}}}, nil
+	case strings.Contains(query, "SHOW INDEX FROM"):
+		return &guardResultRows{cols: []string{"Key_name", "Non_unique", "Seq_in_index", "Column_name", "Sub_part"}, rows: [][]driver.Value{{"PRIMARY", int64(0), int64(1), "id", nil}}}, nil
 	case strings.Contains(query, "mo_cdc_target_generation_signature"):
 		c.state.mu.Lock()
 		c.state.sawSignature = true
@@ -657,14 +657,18 @@ func (c transientGuardConn) QueryContext(_ context.Context, query string, _ []dr
 			return &guardErrorRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows, err: rowErr}, nil
 		}
 		return &guardResultRows{cols: []string{"column_ordinal", "column_name", "generation_class", "not_null", "typed_digest"}, rows: rows}, nil
-	case strings.Contains(query, "information_schema.statistics"):
+	case strings.Contains(query, "information_schema.statistics"), strings.Contains(query, "SHOW INDEX FROM"):
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		rows := s.keys
 		if rows == nil {
 			rows = [][]driver.Value{{"PRIMARY", int64(0), int64(1), "id", nil}}
 		}
-		return &guardResultRows{cols: []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}, rows: rows}, nil
+		cols := []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}
+		if strings.Contains(query, "SHOW INDEX FROM") {
+			cols = []string{"Key_name", "Non_unique", "Seq_in_index", "Column_name", "Sub_part"}
+		}
+		return &guardResultRows{cols: cols, rows: rows}, nil
 	case strings.Contains(query, "information_schema.columns"):
 		s.mu.Lock()
 		s.forLayout = true

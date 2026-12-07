@@ -89,13 +89,26 @@ func TestCDCTargetKeyRevalidation(t *testing.T) {
 						WillReturnRows(sqlmock.NewRows([]string{"column_name", "extra"}).AddRow("id", "").AddRow("part", "").AddRow("g", ""))
 				}
 
-				q := mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WithArgs("dst", "t")
+				var q *sqlmock.ExpectedQuery
+				headers := []string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"}
+				if sinkType == CDCSinkType_MO {
+					q = mock.ExpectQuery("SHOW INDEX FROM `dst`.`t`")
+					// Real SHOW includes other display fields and may use a
+					// different order from the portable statistics query.
+					headers = []string{"Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Sub_part", "Index_type"}
+				} else {
+					q = mock.ExpectQuery("SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics").WithArgs("dst", "t")
+				}
 				if tc.queryErr != nil {
 					q.WillReturnError(tc.queryErr)
 				} else {
-					rows := sqlmock.NewRows([]string{"index_name", "non_unique", "seq_in_index", "column_name", "sub_part"})
+					rows := sqlmock.NewRows(headers)
 					for _, key := range tc.keys {
-						rows.AddRow(key...)
+						if sinkType == CDCSinkType_MO {
+							rows.AddRow("t", key[1], key[0], key[2], key[3], key[4], "BTREE")
+						} else {
+							rows.AddRow(key...)
+						}
 					}
 					if tc.rowErr != nil {
 						rows.RowError(0, tc.rowErr)
@@ -115,6 +128,31 @@ func TestCDCTargetKeyRevalidation(t *testing.T) {
 				require.NoError(t, mock.ExpectationsWereMet())
 			})
 		}
+	}
+}
+
+// A partial or ambiguous SHOW shape must not become an admitted empty or
+// padded key contract, even if the rows themselves appear valid.
+func TestCDCTargetShowIndexRejectsMalformedHeader(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		headers []string
+		want    string
+	}{
+		{"missing sub part", []string{"Key_name", "Non_unique", "Seq_in_index", "Column_name"}, "incomplete key metadata headers"},
+		{"duplicate key name", []string{"Key_name", "Non_unique", "Seq_in_index", "Column_name", "Sub_part", "KEY_NAME"}, "repeats key metadata header"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			mock.ExpectQuery("SHOW INDEX FROM `dst`.`t`").WillReturnRows(sqlmock.NewRows(tc.headers)).RowsWillBeClosed()
+			_, err = readCDCTargetKeys(t.Context(), db, &DbTableInfo{SinkDbName: "dst", SinkTblName: "t"}, true, classifyCDCTargetSQLError)
+			require.ErrorContains(t, err, tc.want)
+			retry, _ := ClassifyRetryableError(err)
+			require.False(t, retry)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
 	}
 }
 

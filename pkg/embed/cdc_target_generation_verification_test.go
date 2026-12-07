@@ -512,23 +512,34 @@ func TestCDCGenerationSignatureCallAuthority(t *testing.T) {
 		require.NoError(t, rows.Close())
 		// The same guarded DML transaction must also be able to read the
 		// admitted key contract at the actual INSERT-only sink role.
-		keyRows, err := writerTx.QueryContext(ctx,
-			"SELECT index_name, non_unique, seq_in_index, column_name, sub_part FROM information_schema.statistics WHERE table_schema = ? AND table_name = ? ORDER BY index_name, seq_in_index",
-			"cdc_auth_db", "t")
+		keyRows, err := writerTx.QueryContext(ctx, "SHOW INDEX FROM cdc_auth_db.t")
 		require.NoError(t, err)
 		defer func() { _ = keyRows.Close() }()
+		headers, err := keyRows.Columns()
+		require.NoError(t, err)
+		fields := make(map[string]int, len(headers))
+		values := make([]sql.NullString, len(headers))
+		dest := make([]any, len(values))
+		for i, h := range headers {
+			fields[strings.ToLower(h)] = i
+			dest[i] = &values[i]
+		}
+		for _, field := range []string{"key_name", "non_unique", "seq_in_index", "column_name", "sub_part"} {
+			_, ok := fields[field]
+			require.True(t, ok, "SHOW INDEX must report %s", field)
+		}
 		keys := make(map[string]string)
 		for keyRows.Next() {
-			var name, column string
-			var nonUnique, sequence int64
-			var prefix sql.NullInt64
-			require.NoError(t, keyRows.Scan(&name, &nonUnique, &sequence, &column, &prefix))
-			require.Zero(t, nonUnique)
-			require.EqualValues(t, 1, sequence)
-			require.False(t, prefix.Valid)
-			_, duplicate := keys[name]
+			require.NoError(t, keyRows.Scan(dest...))
+			require.Equal(t, sql.NullString{String: "0", Valid: true}, values[fields["non_unique"]])
+			require.Equal(t, sql.NullString{String: "1", Valid: true}, values[fields["seq_in_index"]])
+			require.False(t, values[fields["sub_part"]].Valid)
+			name, column := values[fields["key_name"]], values[fields["column_name"]]
+			require.True(t, name.Valid)
+			require.True(t, column.Valid)
+			_, duplicate := keys[name.String]
 			require.False(t, duplicate)
-			keys[name] = column
+			keys[name.String] = column.String
 		}
 		require.NoError(t, keyRows.Err())
 		require.NoError(t, keyRows.Close())
