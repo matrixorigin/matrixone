@@ -2230,7 +2230,7 @@ func getSqlForCheckDatabaseTable(
 		return "", moerr.NewInternalErrorNoCtx("no account id found in the ctx")
 	}
 
-	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, 0)
+	return getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, account, timestamp.Timestamp{})
 }
 
 func getSqlForCheckDatabaseTableWithSnapshot(
@@ -2238,12 +2238,9 @@ func getSqlForCheckDatabaseTableWithSnapshot(
 	dbName string,
 	tableName string,
 	account uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (string, error) {
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 
 	// The account id disambiguates identical database/table names across tenants.
 	return fmt.Sprintf(
@@ -5606,7 +5603,7 @@ func copyTablePrivileges(
 	bh BackgroundExec,
 	srcDB, srcTable, dstDB, dstTable string,
 	srcAccountID, dstAccountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) error {
 	srcCtx := defines.AttachAccountId(ctx, srcAccountID)
 	dstCtx := defines.AttachAccountId(ctx, dstAccountID)
@@ -5615,15 +5612,12 @@ func copyTablePrivileges(
 	if err != nil {
 		return err
 	}
-	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, 0)
+	dstObjID, err := getTableIdWithSnapshot(dstCtx, bh, dstDB, dstTable, dstAccountID, timestamp.Timestamp{})
 	if err != nil {
 		return err
 	}
 
-	snapshotSpec := ""
-	if snapshotTS != 0 {
-		snapshotSpec = fmt.Sprintf(" {MO_TS = %d}", snapshotTS)
-	}
+	snapshotSpec := moTimestampSQL(snapshotTS)
 	sql := fmt.Sprintf(
 		`select role_id, role_name, privilege_id, privilege_name, privilege_level, with_grant_option
 		 from mo_catalog.mo_role_privs%s
@@ -5708,7 +5702,7 @@ func getTableIdWithSnapshot(
 	bh BackgroundExec,
 	dbName, tableName string,
 	accountID uint32,
-	snapshotTS int64,
+	snapshotTS timestamp.Timestamp,
 ) (int64, error) {
 	sql, err := getSqlForCheckDatabaseTableWithSnapshot(ctx, dbName, tableName, accountID, snapshotTS)
 	if err != nil {
