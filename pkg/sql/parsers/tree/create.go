@@ -962,16 +962,17 @@ type CreateTable struct {
 	LikeTableName      TableName
 	SubscriptionOption *SubscriptionOption
 
-	// InheritedEnums carries typed metadata for internally reconstructed DDL.
-	InheritedEnums map[string]planpb.Type
+	// InheritedEnumSetTypes carries types from an internally reconstructed DDL.
+	InheritedEnumSetTypes map[string]planpb.Type
 }
 
-// InheritedEnumTypes extracts the typed ENUM definitions from an existing
+// InheritedEnumSetTypes extracts ENUM and SET definitions from an existing
 // table or the final schema of a table being rebuilt.
-func InheritedEnumTypes(table *planpb.TableDef) map[string]planpb.Type {
+func InheritedEnumSetTypes(table *planpb.TableDef) map[string]planpb.Type {
 	var inherited map[string]planpb.Type
 	for _, col := range table.GetCols() {
-		if col != nil && !col.Hidden && col.Typ.Id == int32(types.T_enum) {
+		if col != nil && !col.Hidden && (col.Typ.Id == int32(types.T_enum) ||
+			(col.Typ.Id == int32(types.T_uint64) && col.Typ.Enumvalues != "")) {
 			if inherited == nil {
 				inherited = make(map[string]planpb.Type)
 			}

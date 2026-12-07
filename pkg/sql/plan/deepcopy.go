@@ -780,17 +780,17 @@ func DeepCopyDataDefinition(old *plan.DataDefinition) *plan.DataDefinition {
 
 	case *plan.DataDefinition_CreateTable:
 		CreateTable := &plan.CreateTable{
-			Replace:                  df.CreateTable.Replace,
-			IfNotExists:              df.CreateTable.IfNotExists,
-			Temporary:                df.CreateTable.Temporary,
-			Database:                 df.CreateTable.Database,
-			TableDef:                 DeepCopyTableDef(df.CreateTable.TableDef, true),
-			IndexTables:              DeepCopyTableDefList(df.CreateTable.GetIndexTables()),
-			FkDbs:                    slices.Clone(df.CreateTable.FkDbs),
-			FkTables:                 slices.Clone(df.CreateTable.FkTables),
-			FkCols:                   make([]*plan.FkColName, len(df.CreateTable.FkCols)),
-			InvalidEnumDefaultColumn: df.CreateTable.InvalidEnumDefaultColumn,
-			EnumSelectStart:          df.CreateTable.EnumSelectStart,
+			Replace:              df.CreateTable.Replace,
+			IfNotExists:          df.CreateTable.IfNotExists,
+			Temporary:            df.CreateTable.Temporary,
+			Database:             df.CreateTable.Database,
+			TableDef:             DeepCopyTableDef(df.CreateTable.TableDef, true),
+			IndexTables:          DeepCopyTableDefList(df.CreateTable.GetIndexTables()),
+			FkDbs:                slices.Clone(df.CreateTable.FkDbs),
+			FkTables:             slices.Clone(df.CreateTable.FkTables),
+			FkCols:               make([]*plan.FkColName, len(df.CreateTable.FkCols)),
+			InvalidDefaultColumn: df.CreateTable.InvalidDefaultColumn,
+			SpecialSelectStart:   df.CreateTable.SpecialSelectStart,
 		}
 		for i, val := range df.CreateTable.FkCols {
 			CreateTable.FkCols[i] = &plan.FkColName{Cols: slices.Clone(val.Cols)}

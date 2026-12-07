@@ -519,12 +519,12 @@ func (opts StatementOption) WithKeepAutoIncrement(keep uint64) StatementOption {
 	return opts
 }
 
-func (opts StatementOption) InheritedEnums() map[string]plan.Type {
-	return opts.inheritedEnums
+func (opts StatementOption) InheritedEnumSetTypes() map[string]plan.Type {
+	return opts.inheritedEnumSetTypes
 }
 
-func (opts StatementOption) WithInheritedEnums(domains map[string]plan.Type) StatementOption {
-	opts.inheritedEnums = domains
+func (opts StatementOption) WithInheritedEnumSetTypes(domains map[string]plan.Type) StatementOption {
+	opts.inheritedEnumSetTypes = domains
 	return opts
 }
 
