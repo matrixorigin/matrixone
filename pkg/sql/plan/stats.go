@@ -2520,6 +2520,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
 		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
+		}
 	}
 	return &plan.Stats{
 		BlockNum:     stats.BlockNum,

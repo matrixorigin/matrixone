@@ -888,6 +888,7 @@ func (gs *GlobalStats) PatchStats(key pb.StatsInfoKey, patch *PatchArgs) error {
 		}
 		if update.Result != nil {
 			sr.Result = update.Result
+			sr.StringResult = nil
 		}
 	}
 
