@@ -26,7 +26,7 @@ key-secret = "minio123"
 [fileservice.cache]
 memory-capacity = "512MB"
 disk-capacity = "1GB"
-disk-path = "etc/launch-minio-local/mo-data/file-service-cache"
+disk-path = "etc/launch-minio-local/mo-data/file-service-cache-log"
 disk-min-evict-interval = "7m"
 disk-evict-target = 0.8
 

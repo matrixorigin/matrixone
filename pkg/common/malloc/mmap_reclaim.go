@@ -41,11 +41,11 @@ func mmapMemory(size int) ([]byte, error) {
 	if mmapReclaimer.blocked.Load() {
 		return nil, unix.ENOMEM
 	}
-	return unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	return rawAnonMmap(size)
 }
 
 func unmapMemory(data []byte) {
-	if err := unix.Munmap(data); err != nil {
+	if err := rawMunmap(data); err != nil {
 		mmapReclaimer.deferUnmap(data, err)
 	}
 }
@@ -93,7 +93,7 @@ type mmapReclaimReport struct {
 
 func newMmapReclaimer() *mmapReclaim {
 	return &mmapReclaim{
-		unmap:    unix.Munmap,
+		unmap:    rawMunmap,
 		schedule: func(delay time.Duration, f func()) { time.AfterFunc(delay, f) },
 		now:      time.Now,
 		report:   reportMmapReclaim,

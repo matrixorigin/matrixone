@@ -15,12 +15,16 @@
 package external
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
+	"github.com/matrixorigin/matrixone/pkg/fileservice"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
@@ -40,7 +44,8 @@ import (
 func TestNewListDirFunc_InfileETL(t *testing.T) {
 	param := &tree.ExternParam{}
 	param.Filepath = "/nonexistent/hive/root"
-	fn := NewListDirFunc(param)
+	fn, closeFn := NewListDirFunc(param)
+	defer closeFn()
 	require.NotNil(t, fn)
 	// Iterating an ETL path that mo cannot resolve should surface an error
 	// (either from GetForETLWithType or from fs.List). Either way the
@@ -894,4 +899,75 @@ func TestTryExtractBetweenCoverageHack(t *testing.T) {
 
 	_, ok = tryExtractBetween(td, []*plan.Expr{makeColExpr(0, "year"), makeColExpr(1, "other"), makeLitInt64(3)}, partColSet)
 	assert.False(t, ok)
+}
+
+// TestNewListDirFuncS3ListsAndCloses lists an S3 hive root through the file service
+// NewListDirFunc holds, and checks that its close func closes it.
+func TestNewListDirFuncS3ListsAndCloses(t *testing.T) {
+	bucket := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(bucket, "table", "year=2024"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(bucket, "table", "year=2024", "a.parquet"), []byte("x"), 0o644))
+	param := &tree.ExternParam{}
+	param.Ctx = fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	param.ScanType = tree.S3
+	param.Filepath = "table"
+	param.S3Param = &tree.S3Parameter{Endpoint: "disk", Bucket: bucket, APIKey: "id", APISecret: "secret"}
+	fn, closeFn := NewListDirFunc(param)
+	var names []string
+	for entry, err := range fn(t.Context(), "table/year=2024") {
+		require.NoError(t, err)
+		names = append(names, entry.Name)
+	}
+	require.Equal(t, []string{"a.parquet"}, names)
+	closeFn()
+	var listErr error
+	for _, err := range fn(t.Context(), "table/year=2024") {
+		if err != nil {
+			listErr = err
+			break
+		}
+	}
+	require.Error(t, listErr, "a list after the close func ran uses a closed file service")
+}
+
+// TestNewListDirFuncS3InitError yields the error of a param the file service cannot be
+// built from, and its close func does nothing.
+func TestNewListDirFuncS3InitError(t *testing.T) {
+	param := &tree.ExternParam{}
+	param.Ctx = context.Background()
+	param.ScanType = tree.S3
+	param.Filepath = "table"
+	fn, closeFn := NewListDirFunc(param)
+	defer closeFn()
+	var got error
+	for _, err := range fn(t.Context(), "table") {
+		got = err
+	}
+	require.Error(t, got)
+}
+
+// TestNewListDirFuncLocalListsAndStops lists a local hive directory, and stops when the
+// caller stops.
+func TestNewListDirFuncLocalListsAndStops(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.parquet", "b.parquet"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644))
+	}
+	param := &tree.ExternParam{}
+	param.Ctx = fileservice.WithSQLFileAccess(context.Background(), "sys", "moadmin")
+	param.Filepath = dir
+	fn, closeFn := NewListDirFunc(param)
+	defer closeFn()
+	var names []string
+	for entry, err := range fn(t.Context(), dir) {
+		require.NoError(t, err)
+		names = append(names, entry.Name)
+	}
+	require.ElementsMatch(t, []string{"a.parquet", "b.parquet"}, names)
+	seen := 0
+	for range fn(t.Context(), dir) {
+		seen++
+		break
+	}
+	require.Equal(t, 1, seen)
 }

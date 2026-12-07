@@ -2908,7 +2908,8 @@ func (c *Compile) getHivePartitionFileList(node *plan.Node, param *tree.ExternPa
 
 	pruneExpr := external.ExtractPartitionPruneExprFromExprs(node.TableDef, partFilters, partColSet)
 
-	listDir := external.NewListDirFunc(param)
+	listDir, closeListDir := external.NewListDirFunc(param)
+	defer closeListDir()
 	options, err := c.getHivePartitionDiscoverOptions(param)
 	if err != nil {
 		return nil, nil, err
@@ -3941,7 +3942,12 @@ func (c *Compile) planArrowCompileRuntime(
 	if err != nil {
 		return nil, err
 	}
+	var openFS fileservice.FileService
+	var openPath string
+	defer func() { plan2.CloseETLWithType(param, openPath, openFS) }()
 	for fileIndex, filePath := range fileList {
+		plan2.CloseETLWithType(param, openPath, openFS)
+		openFS = nil
 		if fileIndex >= len(fileSize) || fileSize[fileIndex] < 0 {
 			return nil, moerr.NewInvalidInputf(ctx, "Arrow file %d has no valid planned size", fileIndex)
 		}
@@ -3949,6 +3955,7 @@ func (c *Compile) planArrowCompileRuntime(
 		if err != nil {
 			return nil, err
 		}
+		openFS, openPath = fs, filePath
 		identityFS, ok := fs.(fileservice.ObjectIdentityFileService)
 		if !ok {
 			if param.ScanType == tree.S3 {
@@ -4175,6 +4182,8 @@ func (c *Compile) compileExternScanArrowRecordBatchFanout(
 
 type icebergExternalScanRuntime struct {
 	dataTasks            []*pipeline.IcebergDataFileTask
+	fileList             []string
+	physicalFileSizes    []int64
 	deleteTasks          []*pipeline.IcebergDeleteFileTask
 	columns              []*pipeline.IcebergColumnMapping
 	snapshot             *pipeline.IcebergSnapshotRuntime
@@ -4389,8 +4398,6 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	runtime icebergExternalScanRuntime,
 	strictSqlMode bool,
 ) ([]*Scope, error) {
-	runtime.dataTasks = compactIcebergDataTasks(runtime.dataTasks)
-	fileList, fileSize := icebergDataTaskFiles(runtime.dataTasks)
 	shardParam := new(tree.ExternParam)
 	*shardParam = *param
 	shardParam.Parallel = false
@@ -4403,12 +4410,12 @@ func (c *Compile) compileExternScanIcebergCoordinator(
 	currentFirstFlag := c.anal.isFirst
 	op := constructExternal(
 		node, shardParam, c.proc.Ctx,
-		fileList, fileSize,
-		makeWholeFileOffsets(len(fileList)),
+		runtime.fileList, runtime.physicalFileSizes,
+		makeWholeFileOffsets(len(runtime.fileList)),
 		strictSqlMode,
 		c.arrowExecutionScope(node, shardParam),
 	)
-	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime, runtime.dataTasks); err != nil {
+	if err := attachIcebergRuntimeToExternal(c.proc.Ctx, op, runtime); err != nil {
 		return nil, err
 	}
 	op.SetAnalyzeControl(c.anal.curNodeIdx, currentFirstFlag)
@@ -4482,7 +4489,12 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 	start := time.Now()
 	stats := parquetFooterStats{Files: len(fileList)}
 	metas := make([]parquetRowGroupMeta, 0)
+	var openFS fileservice.FileService
+	var openPath string
+	defer func() { plan2.CloseETLWithType(param, openPath, openFS) }()
 	for fileIdx, filePath := range fileList {
+		plan2.CloseETLWithType(param, openPath, openFS)
+		openFS = nil
 		size := hiveFileSizeAt(fileSize, fileIdx)
 		var reader io.ReaderAt
 		var footerReader *compileParquetFooterReaderAt
@@ -4494,6 +4506,7 @@ func (c *Compile) readLoadParquetRowGroupMetadata(
 			if err != nil {
 				return nil, stats, err
 			}
+			openFS, openPath = fs, filePath
 			if size <= 0 {
 				st, err := fs.StatFile(ctx, readPath)
 				if err != nil {
@@ -4790,45 +4803,18 @@ func splitHiveFileShards(fileList []string, fileSize []int64, nodes []engine.Nod
 	return nonEmpty
 }
 
-func compactIcebergDataTasks(tasks []*pipeline.IcebergDataFileTask) []*pipeline.IcebergDataFileTask {
-	if len(tasks) == 0 {
-		return nil
-	}
-	out := tasks[:0]
-	for _, task := range tasks {
-		if task != nil {
-			out = append(out, task)
-		}
-	}
-	return out
-}
-
-func icebergDataTaskFiles(tasks []*pipeline.IcebergDataFileTask) ([]string, []int64) {
-	fileList := make([]string, 0, len(tasks))
-	fileSize := make([]int64, 0, len(tasks))
-	for _, task := range tasks {
-		if task == nil {
-			continue
-		}
-		fileList = append(fileList, task.FilePath)
-		fileSize = append(fileSize, task.FileSize)
-	}
-	return fileList, fileSize
-}
-
 func attachIcebergRuntimeToExternal(
 	ctx context.Context,
 	op *external.External,
 	runtime icebergExternalScanRuntime,
-	dataTasks []*pipeline.IcebergDataFileTask,
 ) error {
 	if ref := strings.TrimSpace(runtime.objectIORef); ref != "" && !icebergio.RetainObjectIORef(ref) {
 		return moerr.NewInternalError(ctx, "Iceberg object IO ref is not registered or expired")
 	}
 	ensureIcebergHiddenReadColumns(op.Es, runtime.columns)
 	op.Es.Attrs = icebergProjectedAttrs(op.Es.Attrs, runtime.columns, runtime.hiddenReadCols)
-	op.Es.IcebergDataTasks = dataTasks
-	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, dataTasks)
+	op.Es.IcebergDataTasks = runtime.dataTasks
+	op.Es.IcebergDeleteTasks = filterIcebergDeleteTasksForDataFiles(runtime.deleteTasks, runtime.dataTasks)
 	op.Es.IcebergColumns = runtime.columns
 	op.Es.IcebergSnapshot = runtime.snapshot
 	op.Es.IcebergObjectIORef = runtime.objectIORef
@@ -4837,7 +4823,7 @@ func attachIcebergRuntimeToExternal(
 	op.Es.NeedRowOrdinal = runtime.needRowOrdinal
 	op.Es.IcebergDeleteMaxMemoryBytes = runtime.deleteMaxMemoryBytes
 	op.Es.IcebergDeleteSpillEnabled = runtime.deleteSpillEnabled
-	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(dataTasks)
+	op.Es.ParquetRowGroupShards = icebergDataTaskRowGroupShards(runtime.dataTasks)
 	return nil
 }
 
@@ -6895,7 +6881,9 @@ func (c *Compile) compileJoin(node, left, right *plan.Node, probeScopes, buildSc
 		probeScopes, buildScopes = c.colocateBroadcastJoinInputs(probeScopes, buildScopes)
 	}
 	rs := c.compileProbeSideForBroadcastJoin(node, left, right, probeScopes)
-	return c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	rs = c.compileBuildSideForBroadcastJoin(node, rs, buildScopes)
+	c.projectSelectiveInBackfill(node, left, right, rs)
+	return rs
 }
 
 func (c *Compile) compileBroadcastAsofBuildLeft(

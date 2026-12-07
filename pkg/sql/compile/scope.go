@@ -432,12 +432,16 @@ func (s *Scope) Run(c *Compile) (err error) {
 	return err
 }
 
-// scanReadPolicy returns the fileservice policy bits a table scan adds to its reads.
+// scanReadPolicy returns the fileservice policy bits a table scan adds to its reads: the
+// planner's read policy, or for an IVF-Flat entries table an index-file object read, which
+// reads whole objects into the index-file cache instead of column ranges.
 func scanReadPolicy(node *plan.Node) fileservice.Policy {
-	if node.GetNarrowScan() {
-		return fileservice.NarrowRead
+	policy := fileservice.Policy(node.GetReadPolicy())
+	if node.GetTableDef().GetTableType() == catalog.SystemSI_IVFFLAT_TblType_Entries {
+		policy &^= fileservice.ColumnPrefetch | fileservice.SkipFullFilePreloads
+		policy |= fileservice.IndexFileObject
 	}
-	return 0
+	return policy
 }
 
 func (s *Scope) FreeOperator(c *Compile) {
@@ -1251,6 +1255,11 @@ func (s *Scope) getRelData(c *Compile, blockExprList []*plan.Expr) error {
 	if err != nil {
 		return err
 	}
+	// The block pruning reads, of object metadata and bloom filters, take the scan's
+	// read policy too.
+	if policy := scanReadPolicy(s.DataSource.node); policy != 0 {
+		ctx = fileservice.WithFileServicePolicy(ctx, fileservice.GetFileServicePolicy(ctx)|policy)
+	}
 
 	if s.NodeInfo.CNCNT == 1 {
 		rsp := &engine.RangesShuffleParam{
@@ -2020,6 +2029,10 @@ func (s *Scope) readerContext(c *Compile) context.Context {
 }
 
 func (s *Scope) buildReaders(c *Compile) (readers []engine.Reader, cutoffDataSupported bool, err error) {
+	if s.skipSelectiveInBackfill(c) {
+		s.NodeInfo.Data = nil
+		return emptyScanReaders(s.NodeInfo.Mcpu), false, nil
+	}
 	if s.DataSource != nil && s.DataSource.markGuard != nil {
 		// The scan template can survive a retry while workers reset separately.
 		if scan, ok := vm.GetLeafOp(s.RootOp).(*table_scan.TableScan); ok {

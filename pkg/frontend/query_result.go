@@ -271,8 +271,8 @@ func saveMeta(ctx context.Context, ses *Session) error {
 	}
 	buf := new(strings.Builder)
 	prefix := ",\n"
-	for i := 1; i <= ses.blockIdx; i++ {
-		if i > 1 {
+	for i := ses.blockBase + 1; i <= ses.blockBase+ses.blockIdx; i++ {
+		if i > ses.blockBase+1 {
 			buf.WriteString(prefix)
 		}
 		buf.WriteString(catalog.BuildQueryResultPath(ses.GetTenantInfo().GetTenant(), uuid.UUID(ses.GetStmtId()).String(), i))
@@ -1070,6 +1070,7 @@ var defResultSaver BinaryWriter = &QueryResult{}
 const returningQueryResultCleanupTimeout = 30 * time.Second
 
 type QueryResult struct {
+	stagedFirst  int
 	stagedBlocks int
 	stagedID     string
 	stagedTenant string
@@ -1192,6 +1193,7 @@ func (result *QueryResult) publishAccounting(ctx context.Context) {
 }
 
 func (result *QueryResult) captureStage(ses *Session) {
+	result.stagedFirst = ses.blockBase + 1
 	result.stagedBlocks = ses.blockIdx
 	result.stagedID = uuid.UUID(ses.GetStmtId()).String()
 	result.stagedTenant = ses.GetTenantInfo().GetTenant()
@@ -1224,7 +1226,7 @@ func (result *QueryResult) abortStaged(execCtx *ExecCtx, preservePlan bool) erro
 		result.captureStage(ses)
 	}
 	paths := make([]string, 0, result.stagedBlocks+1)
-	for i := 1; i <= result.stagedBlocks; i++ {
+	for i := result.stagedFirst; i < result.stagedFirst+result.stagedBlocks; i++ {
 		paths = append(paths, catalog.BuildQueryResultPath(result.stagedTenant, result.stagedID, i))
 	}
 	paths = append(paths, catalog.BuildQueryResultMetaPath(result.stagedTenant, result.stagedID))
@@ -1244,8 +1246,10 @@ func (result *QueryResult) abortStaged(execCtx *ExecCtx, preservePlan bool) erro
 		result.publishAccounting(execCtx.reqCtx)
 		return err
 	}
-	ses.ResetBlockIdx()
-	if !preservePlan {
+	if preservePlan {
+		ses.retireBlockIdx()
+	} else {
+		ses.ResetBlockIdx()
 		ses.p = nil
 	}
 	ses.curResultSize = 0
