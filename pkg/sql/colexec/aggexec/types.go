@@ -463,10 +463,13 @@ func makeGroupAgg(
 ) (GroupAggFuncExec, error) {
 	var exec AggFuncExec
 	var err error
-	if !legacyDecimalSumState && !legacyDecimalSumResult && groupSumDecimal64(aggID, isDistinct, param) {
-		// A group operator's SUM keeps no count.
-		exec = newSumDecimal64Exec(mg, aggID, param[0])
-	} else {
+	// A group operator's SUM keeps no count.
+	switch {
+	case !legacyDecimalSumState && !legacyDecimalSumResult && groupSum128(aggID, isDistinct, param):
+		exec = newGroupSum128Exec(mg, aggID, param[0])
+	case groupSum64(aggID, isDistinct, param):
+		exec = newGroupSum64Exec(mg, aggID, param[0])
+	default:
 		exec, err = makeAgg(
 			mg, aggID, isDistinct, legacyTextMinMax, legacyVarianceState,
 			legacyDecimalSumState, legacyDecimalSumResult, param...)
