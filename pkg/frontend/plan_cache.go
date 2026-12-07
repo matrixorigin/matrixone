@@ -42,18 +42,18 @@ type userVariableTypeDependency struct {
 
 // Check at statement execution, not only at cache lookup: an earlier
 // statement in the same request can change a variable's type.
-func (cw *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
-	for _, dep := range cw.userVarTypes {
-		value, err := cw.ses.GetUserDefinedVar(dep.name)
+func (cwft *TxnComputationWrapper) sessionPlanDependenciesChanged() bool {
+	for _, dep := range cwft.userVarTypes {
+		value, err := cwft.ses.GetUserDefinedVar(dep.name)
 		exists := err == nil
 		if exists != dep.exists || exists && value.Type != dep.valueType {
 			return true
 		}
 	}
-	if cw.hasConnectionCollation {
-		value, err := cw.ses.GetSessionSysVar("collation_connection")
+	if cwft.hasConnectionCollation {
+		value, err := cwft.ses.GetSessionSysVar("collation_connection")
 		name, ok := value.(string)
-		if err != nil || !ok || types.TextCollationForName(name) != cw.connectionCollation {
+		if err != nil || !ok || types.TextCollationForName(name) != cwft.connectionCollation {
 			return true
 		}
 	}

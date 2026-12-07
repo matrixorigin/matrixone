@@ -1695,6 +1695,15 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []int{1, 1, 2}, []int{legacy, framed, binary})
 	})
+	t.Run("boolean user variables retain ordinal semantics", func(t *testing.T) {
+		exec(t, "create table boolean_enum(id int primary key,e enum('1','x'))")
+		exec(t, "set @boolean_true=true,@boolean_false=false")
+		var yes, no int
+		require.NoError(t, conn.QueryRowContext(ctx, "select @boolean_true,@boolean_false").Scan(&yes, &no))
+		require.Equal(t, []int{1, 0}, []int{yes, no})
+		exec(t, "insert ignore into boolean_enum values (1,@boolean_true),(2,@boolean_false)")
+		require.Equal(t, []witness{{1, "1", "31", 1}, {2, "", "", 0}}, read(t, "boolean_enum"))
+	})
 	t.Run("conversion result retains its assignment domain", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, domain, expr, label string
