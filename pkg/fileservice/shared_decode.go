@@ -454,10 +454,8 @@ func (r *decodedReadRegistry) decode(ctx context.Context, key decodedReadKey, by
 // This is only an admission hint. Used cache data may be evicted, but pending
 // reservations cannot make room for a new fill. Existing fills still accept joins.
 func sharedDecodeFillMayStart(m *MemCache, decodedSize int64) bool {
-	m.capacityMu.Lock()
 	capacity := m.cache.Capacity()
 	available := capacity - m.reservedBytes.Load()
-	m.capacityMu.Unlock()
 	if decodedSize > available || int64(m.BackingSize(int(decodedSize))) > available {
 		return false
 	}
