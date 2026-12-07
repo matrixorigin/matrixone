@@ -1245,16 +1245,10 @@ func castReleasedValueToIndex(ivecs []*vector.Vector, result vector.FunctionResu
 		var ordinal types.Enum
 		if !null {
 			input := functionUtil.QuickBytesToStr(value)
-			ordinal = target.lookup.LookupName(input)
-			if ordinal == 0 {
-				number, parseErr := strconv.ParseUint(input, 0, 64)
-				members, _, domainErr := target.domain.get(i)
-				if domainErr != nil {
-					return domainErr
-				}
-				if parseErr == nil && members.ValidOrdinal(number) {
-					ordinal = types.Enum(number)
-				} else if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
+			var ok bool
+			ordinal, ok = target.lookup.TryParseReleased(input)
+			if !ok {
+				if err := RecordEnumTruncation(proc, warnings, allowAdjustment, input); err != nil {
 					return err
 				}
 			}

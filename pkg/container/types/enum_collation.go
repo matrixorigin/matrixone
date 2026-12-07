@@ -16,6 +16,7 @@ package types
 
 import (
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -257,6 +258,19 @@ func (lookup *EnumLookup) Parse(name string) (Enum, error) {
 func (lookup *EnumLookup) TryParse(name string) (Enum, bool) {
 	ordinal, _, ok := lookup.parse(name)
 	return ordinal, ok
+}
+
+// TryParseReleased interprets a value in a persisted 4.2.9 assignment
+// expression. Numeric text used base 0, but must not wrap when narrowed.
+func (lookup *EnumLookup) TryParseReleased(name string) (Enum, bool) {
+	if ordinal := lookup.LookupName(name); ordinal != 0 {
+		return ordinal, true
+	}
+	number, err := strconv.ParseUint(name, 0, 64)
+	if err != nil || !lookup.members.ValidOrdinal(number) {
+		return 0, false
+	}
+	return Enum(number), true
 }
 
 // An invalid numeric ordinal is returned separately for Parse's detailed error.

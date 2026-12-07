@@ -16,6 +16,7 @@ package plan
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -23,12 +24,17 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/colexec"
 	"github.com/matrixorigin/matrixone/pkg/sql/features"
 	sqlkafka "github.com/matrixorigin/matrixone/pkg/sql/kafka"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
 )
 
 // SHOW CREATE TABLE must print a string default so that replaying the
@@ -412,6 +418,99 @@ func TestShowCreateResultReplaysCommentsInSessionMode(t *testing.T) {
 			}
 			require.True(t, proto.Equal(before, source), "rendering must not mutate shared metadata")
 		})
+	}
+}
+
+func TestReleasedEnumDefaultDDLReplay(t *testing.T) {
+	framed, encoding, err := types.EncodeEnumMembers([]string{"a,b", `b\x`})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, domain, origin, first, second string
+		encoding                            uint32
+		want                                types.Enum
+		wantErr                             bool
+	}{
+		{"literal octal", "a,b,c,d,e,f,g,h,i,j", "'010'", "010", "", 0, 8, false},
+		{"dynamic octal", "a,b,c,d,e,f,g,h,i,j", "(concat('0','10'))", "0", "10", 0, 8, false},
+		{"framed dynamic", framed, "(concat('0','2'))", "0", "2", encoding, 2, false},
+		{"overflow", "a,b", "'65537'", "65537", "", 0, 0, true},
+	} {
+		for _, mode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+			t.Run(fmt.Sprintf("%s/mode=%s", tc.name, mode), func(t *testing.T) {
+				mock := NewMockOptimizer(false)
+				source, err := buildTestCreateTableStmt(mock, "create table released_default(e enum('a','b','c','d','e','f','g','h','i','j'))")
+				require.NoError(t, err)
+				col := FindColumn(source.Cols, "e")
+				col.Typ.Enumvalues, col.Typ.EnumEncoding, col.Typ.EnumCollation = tc.domain, tc.encoding, 0
+				value := makePlan2StringConstExprWithType(tc.first)
+				if tc.second != "" {
+					value, err = BindFuncExprImplByPlanExpr(t.Context(), "concat", []*plan.Expr{value, makePlan2StringConstExprWithType(tc.second)})
+					require.NoError(t, err)
+				}
+				args := []*plan.Expr{makePlan2StringConstExprWithType(tc.domain), value}
+				var overload int32
+				if tc.encoding != 0 {
+					args = append(args, makePlan2Int64ConstExprWithType(int64(tc.encoding)))
+					overload = 1
+				}
+				col.Default = &plan.Default{NullAbility: true, OriginString: tc.origin, Expr: &plan.Expr{Typ: col.Typ, Expr: &plan.Expr_F{F: &plan.Function{
+					Func: &plan.ObjectRef{ObjName: moEnumCastValueToIndexFun, Obj: function.EncodeOverloadID(function.CAST_VALUE_TO_INDEX, overload)},
+					Args: args,
+				}}}}
+				mock.ctxt.SetSqlModeOverride(mode)
+				mock.ctxt.tables[source.Name] = source
+				mock.ctxt.objects[source.Name] = &ObjectRef{SchemaName: mock.ctxt.DefaultDatabase(), ObjName: source.Name}
+				before := proto.Clone(source)
+				hashBefore, err := ConstructCreateTableSQLForSchemaHash(source)
+				require.NoError(t, err)
+				assertDefault := func(t *testing.T, table *plan.TableDef) {
+					t.Helper()
+					expr, err := getDefaultExpr(t.Context(), FindColumn(table.Cols, "e"))
+					require.NoError(t, err)
+					proc := testutil.NewProcess(t)
+					defer proc.Free()
+					executor, err := colexec.NewExpressionExecutor(proc, expr)
+					require.NoError(t, err)
+					defer executor.Free()
+					out, err := executor.Eval(proc, []*batch.Batch{batch.EmptyForConstFoldBatch}, nil)
+					if tc.wantErr {
+						require.Error(t, err)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, tc.want, vector.GetFixedAtWithTypeCheck[types.Enum](out, 0))
+				}
+				assertDefault(t, source)
+				current := source
+				for generation := 0; generation < 2; generation++ {
+					ddl, parsed, err := ConstructCreateTableSQL(&mock.ctxt, current, nil, false, nil)
+					require.NoError(t, err)
+					if tc.second != "" {
+						require.Equal(t, 1, strings.Count(ddl, "cast_value_to_index("), ddl)
+					}
+					if parsed != nil {
+						parsed.Free()
+					}
+					stmt, err := mysql.ParseOneWithSQLMode(t.Context(), ddl, 1, mode)
+					require.NoError(t, err, ddl)
+					built, err := BuildPlan(&mock.ctxt, stmt, false)
+					stmt.Free()
+					require.NoError(t, err, ddl)
+					current = built.GetDdl().GetCreateTable().GetTableDef()
+					assertDefault(t, current)
+				}
+				stmt, err := mysql.ParseOneWithSQLMode(t.Context(), "create table copied_default like released_default", 1, mode)
+				require.NoError(t, err)
+				built, err := BuildPlan(&mock.ctxt, stmt, false)
+				stmt.Free()
+				require.NoError(t, err)
+				assertDefault(t, built.GetDdl().GetCreateTable().GetTableDef())
+				hashAfter, err := ConstructCreateTableSQLForSchemaHash(source)
+				require.NoError(t, err)
+				require.Equal(t, hashBefore, hashAfter)
+				require.True(t, proto.Equal(before, source), "DDL rendering must not mutate the source")
+			})
+		}
 	}
 }
 
