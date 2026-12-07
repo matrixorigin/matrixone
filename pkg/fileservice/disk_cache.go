@@ -1341,16 +1341,16 @@ func (d *DiskCache) finalizeFileTo(
 	}
 	fadviseDontNeed(f, 0, 0)
 
-	stat, err := f.Stat()
+	tempPath := f.Name()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	// The size is read after Close, which frees blocks preallocated past the file's end.
+	stat, err := os.Stat(tempPath)
 	if err != nil {
 		return err
 	}
 	size := fileSize(stat)
-	tempPath := f.Name()
-
-	if err := f.Close(); err != nil {
-		return err
-	}
 	target.reserve(ctx, size)
 	runHook(d.hooks.beforeFilePublication)
 	if !claimPublication() {
