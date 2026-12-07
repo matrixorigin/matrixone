@@ -12,10 +12,12 @@
 package pubsub
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/pb/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	"github.com/stretchr/testify/require"
@@ -71,6 +73,101 @@ func TestQueryPublicationDefinitionAdmission(t *testing.T) {
 	require.False(t, InSubMetaTables(&plan.SubscriptionMeta{QueryDefinition: string(b), Tables: TableAll}, "a-b"))
 	publication.InvalidScope = true
 	require.Empty(t, publication.DisplayTables())
+}
+
+func TestQueryPublicationUnavailableAtCatalogLimit(t *testing.T) {
+	typ := plan.Type{Id: int32(types.T_int32), NotNullable: true}
+	original := QueryPublicationDefinition{
+		Version:               QueryPublicationVersion,
+		ID:                    "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+		SQL:                   "select t.id from t",
+		SQLMode:               "MATRIXONE_NATIVE",
+		DivPrecisionIncrement: 7,
+		LowerCaseTableNames:   1,
+		Sources: []QueryPublicationSource{{
+			Name: "t", LogicalID: 5, PhysicalID: 12,
+			Columns: []QueryPublicationColumn{{Name: "id", Sequence: 2, Type: typ}},
+			RestoreOrigin: &QueryPublicationRestoreOrigin{
+				LogicalID: 5, PhysicalID: 8, ColumnSequences: []uint32{1},
+				ColumnOrigins: []api.CopyColumnIdentity{{PhysicalID: 6, Sequence: 1}},
+			},
+		}},
+		Columns: []QueryPublicationColumn{{Name: "id", Type: typ}},
+	}
+	healthy, err := json.Marshal(original)
+	require.NoError(t, err)
+	for _, size := range []int{65516, 65517, 65518, 65535, 65536} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			prior := original
+			prior.SQL += strings.Repeat(" ", size-len(healthy))
+			raw, err := json.Marshal(prior)
+			require.NoError(t, err)
+			require.Len(t, raw, size)
+			loaded, err := DecodeQueryPublication(string(raw))
+			require.NoError(t, err)
+			require.Equal(t, prior, *loaded)
+
+			writtenHealthy, err := MarshalQueryPublication(loaded)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(writtenHealthy), MaxStoredQueryPublicationDefinitionBytes)
+			if size == MaxQueryPublicationDefinitionBytes {
+				var legacy QueryPublicationDefinition
+				require.NoError(t, json.Unmarshal(writtenHealthy, &legacy))
+				require.Equal(t, prior, legacy)
+			} else {
+				require.Equal(t, raw, writtenHealthy)
+			}
+			loaded.Unavailable = true
+
+			written, err := MarshalQueryPublication(loaded)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(written), MaxStoredQueryPublicationDefinitionBytes)
+			require.Contains(t, string(written), `"Unavailable":true`)
+			if size == 65516 {
+				require.Contains(t, string(written), `"DivPrecisionIncrement":7`)
+			} else {
+				require.Contains(t, string(written), `"d":7`)
+			}
+
+			stale, err := DecodeQueryPublication(string(written))
+			require.NoError(t, err)
+			require.Equal(t, loaded, stale)
+			again, err := MarshalQueryPublication(stale)
+			require.NoError(t, err)
+			require.Equal(t, written, again)
+		})
+	}
+}
+
+func TestQueryPublicationCompactPrecisionAdmission(t *testing.T) {
+	definition := QueryPublicationDefinition{
+		Version:     QueryPublicationVersion,
+		ID:          "f6fc634f-d5c5-4d6c-808f-e99117f04fb3",
+		SQL:         "select t.id from t",
+		Sources:     []QueryPublicationSource{{Name: "t", LogicalID: 1}},
+		Columns:     []QueryPublicationColumn{{Name: "id"}},
+		Unavailable: true,
+	}
+	legacy, err := json.Marshal(definition)
+	require.NoError(t, err)
+	loaded, err := DecodeQueryPublication(string(legacy))
+	require.NoError(t, err)
+	require.Equal(t, definition, *loaded)
+	compact := strings.Replace(string(legacy), `"DivPrecisionIncrement":0`, `"d":0`, 1)
+	loaded, err = DecodeQueryPublication(compact)
+	require.NoError(t, err)
+	require.Equal(t, definition, *loaded)
+
+	for _, invalid := range []string{
+		strings.Replace(compact, `"d":0`, `"d":31`, 1),
+		strings.Replace(compact, `"d":0`, `"d":-1`, 1),
+		strings.Replace(compact, `"d":0`, `"d":"0"`, 1),
+		strings.Replace(compact, `"d":0`, `"d":0,"DivPrecisionIncrement":1`, 1),
+		strings.Replace(compact, `"Unavailable":true`, `"Unavailable":false`, 1),
+	} {
+		_, err := DecodeQueryPublication(invalid)
+		require.Error(t, err)
+	}
 }
 
 func TestQueryPublicationDeclaredLabelTypes(t *testing.T) {

@@ -396,7 +396,7 @@ func remapRestoredTableQueryPublication(candidate tableQueryPublicationRestoreCa
 
 func marshalRestoredTableQueryPublication(ctx context.Context, definition *pubsub.QueryPublicationDefinition) ([]byte, error) {
 	raw, err := pubsub.MarshalQueryPublication(definition)
-	if err != nil || len(raw) <= pubsub.MaxQueryPublicationDefinitionBytes {
+	if err != nil || len(raw) <= pubsub.MaxStoredQueryPublicationDefinitionBytes {
 		return raw, err
 	}
 	return nil, moerr.NewInvalidInput(ctx, "query publication definition exceeds catalog limit after table restore")

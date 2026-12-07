@@ -300,16 +300,16 @@ func TestTableQueryPublicationRestoreCopyOriginCatalogLimit(t *testing.T) {
 
 	baseSQL := restored.SQL
 	copyOriginOverhead := (len(belowLimit) - len(minimal)) / 2
-	restored.SQL += strings.Repeat(" ", pubsub.MaxQueryPublicationDefinitionBytes-len(minimal)-copyOriginOverhead)
+	restored.SQL += strings.Repeat(" ", pubsub.MaxStoredQueryPublicationDefinitionBytes-len(minimal)-copyOriginOverhead)
 	trimmed, err := marshalRestoredTableQueryPublication(t.Context(), &restored)
 	require.NoError(t, err)
-	require.Len(t, trimmed, pubsub.MaxQueryPublicationDefinitionBytes)
+	require.Len(t, trimmed, pubsub.MaxStoredQueryPublicationDefinitionBytes)
 	require.Equal(t, 1, strings.Count(string(trimmed), "ColumnOrigins"))
 
-	restored.SQL = baseSQL + strings.Repeat(" ", pubsub.MaxQueryPublicationDefinitionBytes-len(minimal))
+	restored.SQL = baseSQL + strings.Repeat(" ", pubsub.MaxStoredQueryPublicationDefinitionBytes-len(minimal))
 	trimmed, err = marshalRestoredTableQueryPublication(t.Context(), &restored)
 	require.NoError(t, err)
-	require.Len(t, trimmed, pubsub.MaxQueryPublicationDefinitionBytes)
+	require.Len(t, trimmed, pubsub.MaxStoredQueryPublicationDefinitionBytes)
 	loaded, err := pubsub.DecodeQueryPublication(string(trimmed))
 	require.NoError(t, err)
 	require.True(t, sameTableQueryPublicationOrigin(loaded.Sources[0].RestoreOrigin, otherOrigin))
@@ -319,7 +319,7 @@ func TestTableQueryPublicationRestoreCopyOriginCatalogLimit(t *testing.T) {
 	require.Len(t, origin.ColumnOrigins, 1)
 	require.Len(t, otherOrigin.ColumnOrigins, 1)
 
-	restored.SQL += " "
+	restored.SQL += "  "
 	_, err = marshalRestoredTableQueryPublication(t.Context(), &restored)
 	require.True(t, moerr.IsMoErrCode(err, moerr.ErrInvalidInput))
 }

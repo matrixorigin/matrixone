@@ -127,35 +127,44 @@ func TestRestoreSubscriptionPropagatesErrors(t *testing.T) {
 	})
 }
 
-func TestClusterQuerySubscriptionReplay(t *testing.T) {
+func TestRestoreQuerySubscriptionReplay(t *testing.T) {
 	const (
 		snapshotDB = "historical_alias"
-		sourceID   = 10
-		targetID   = 20
+		sourceID   = uint32(10)
 	)
 	ctx := defines.AttachAccountId(t.Context(), 0)
 	accountSQL, err := getSqlForAccountIdAndStatus(ctx, "publisher", true)
 	require.NoError(t, err)
 	for _, tc := range []struct {
 		name        string
+		entry       string
 		unavailable bool
 		status      pubsub.SubStatus
 		alias       string
 		targets     string
 		conflict    bool
+		system      bool
 		skip        bool
 		wantError   string
 	}{
 		{name: "healthy", alias: snapshotDB, targets: "subscriber"},
 		{name: "unavailable historical alias", unavailable: true, alias: snapshotDB, targets: "subscriber"},
+		{name: "unavailable historical alias by named snapshot", entry: "snapshot", unavailable: true, alias: snapshotDB, targets: "subscriber"},
+		{name: "unavailable historical alias by timestamp", entry: "timestamp", unavailable: true, alias: snapshotDB, targets: "subscriber"},
+		{name: "unavailable historical alias by PITR", entry: "pitr", unavailable: true, alias: snapshotDB, targets: "subscriber"},
 		{name: "another alias", unavailable: true, alias: "other_alias", targets: "subscriber", wantError: "publication export is unavailable"},
 		{name: "revoked unavailable alias", unavailable: true, status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "other", skip: true},
 		{name: "revoked healthy alias", status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "other", skip: true},
 		{name: "revoked invalid scope", unavailable: true, status: pubsub.SubStatusNotAuthorized, alias: snapshotDB, targets: "subscriber", conflict: true, wantError: "publication export is unavailable"},
-		{name: "subscriber not currently authorized", unavailable: true, alias: snapshotDB, targets: "other", wantError: "is not allowed to subscribe"},
+		{name: "target subscriber checked for system caller", unavailable: true, alias: snapshotDB, targets: "subscriber", system: true},
+		{name: "subscriber not currently authorized", unavailable: true, alias: snapshotDB, targets: "other", system: true, wantError: "is not allowed to subscribe"},
 		{name: "invalid query scope", unavailable: true, alias: snapshotDB, targets: "subscriber", conflict: true, wantError: "publication export is unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			targetID := sourceID
+			if tc.entry == "" {
+				targetID = 20
+			}
 			definition := pubsub.QueryPublicationDefinition{
 				Version:     pubsub.QueryPublicationVersion,
 				ID:          "fddc9123-3f05-4c09-a397-39dfa4413731",
@@ -181,6 +190,16 @@ func TestClusterQuerySubscriptionReplay(t *testing.T) {
 			setRow("select datname, '', cast(creator as char), cast(owner as char) from mo_catalog.mo_database {MO_TS = 42} where account_id = 10", snapshotDB, "", "2", "2")
 			setRow("select reldatabase, relname, cast(creator as char), cast(owner as char), relkind from mo_catalog.mo_tables {MO_TS = 42} where account_id = 10", snapshotDB, "t", "2", "2", "r")
 
+			sql := fmt.Sprintf("create database %s from publisher publication export", tc.alias)
+			for _, clause := range []string{"{MO_TS = 42}", "{MO_TS = 42 }"} {
+				setRow("select datname, dat_createsql, dat_type from mo_catalog.mo_database "+clause+
+					" where datname = 'historical_alias' and account_id = 10", snapshotDB, sql, "")
+			}
+			masterSQL := fmt.Sprintf(checkDatabaseIsMasterFormat, quoteSQLStringLiteral(snapshotDB), quoteSQLStringLiteral(snapshotDB))
+			bh.sql2result[masterSQL] = newMrsForRestoreStringRows([]string{"db_name"}, nil)
+			bh.sql2result[fmt.Sprintf(getPubInfoSql, targetID)+" and database_name = 'historical_alias'"] =
+				newMrsForRestoreStringRows([]string{"account_id"}, nil)
+
 			ses := &backSession{}
 			ses.tenant = &TenantInfo{Tenant: "subscriber", TenantID: targetID}
 			if tc.unavailable && tc.wantError == "" && !tc.skip {
@@ -192,13 +211,19 @@ func TestClusterQuerySubscriptionReplay(t *testing.T) {
 			bh.create = func(execCtx context.Context, sql string) error {
 				account, err := defines.GetAccountId(execCtx)
 				require.NoError(t, err)
-				require.Equal(t, uint32(targetID), account)
+				require.Equal(t, targetID, account)
 				stmt, err := mysql.ParseOne(execCtx, sql, 1)
 				require.NoError(t, err)
 				defer stmt.Free()
 				db := stmt.(*tree.CreateDatabase)
 				option := db.SubscriptionOption
-				meta, err := checkSubscriptionValidForCreate(execCtx, ses, string(db.Name), string(option.From), string(option.Publication), bh)
+				createSession := ses
+				if tc.system {
+					createSession = &backSession{}
+					createSession.tenant = &TenantInfo{Tenant: "sys", TenantID: 0}
+					setRow(fmt.Sprintf("select account_name from mo_catalog.mo_account where account_id = %d", targetID), "subscriber")
+				}
+				meta, err := checkSubscriptionValidForCreate(execCtx, createSession, string(db.Name), string(option.From), string(option.Publication), bh)
 				if err != nil {
 					return err
 				}
@@ -215,9 +240,22 @@ func TestClusterQuerySubscriptionReplay(t *testing.T) {
 				}
 				return nil
 			}
-			sql := fmt.Sprintf("create database %s from publisher publication export", tc.alias)
 			record := NewSubDbRestoreRecord(snapshotDB, sourceID, targetID, sql, 42)
-			err = restoreToSubDb(ctx, "", bh, "cluster_snapshot", record)
+			sourceCtx := defines.AttachAccountId(ctx, sourceID)
+			switch tc.entry {
+			case "snapshot":
+				var recreated bool
+				recreated, err = restoreToDatabaseOrTable(sourceCtx, "", bh, "snap", snapshotDB, "", targetID,
+					nil, nil, 42, sourceID, false, nil, nil)
+				require.NoError(t, err)
+				require.True(t, recreated)
+			case "timestamp":
+				err = restoreDatabaseFromTS(sourceCtx, "", bh, snapshotDB, 42, sourceID, targetID, nil, nil, false, nil)
+			case "pitr":
+				err = restoreToDatabaseOrTableWithPitr(sourceCtx, "", bh, "pitr", 42, snapshotDB, "", nil, nil, sourceID, nil)
+			default:
+				err = restoreToSubDb(ctx, "", bh, "cluster_snapshot", record)
+			}
 			if tc.skip {
 				require.NoError(t, err)
 				require.Empty(t, created)

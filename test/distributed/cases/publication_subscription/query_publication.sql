@@ -86,7 +86,7 @@ select order_id from (select o.id as order_id, c.region, c.id as matched_custome
     from query_sales.orders o left join query_sales.customers c on o.customer_id = c.id where o.status = 'paid') p
     where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
 create publication order_projection database query_sales query
-    (select paid_orders.* from paid_orders) account query_reader;
+    (select * from paid_orders) account query_reader;
 create publication query_legacy_control database query_sales table paid_orders account query_reader;
 create publication if not exists paid_orders database missing_database query
     (select bad from missing_table) account query_reader;
@@ -254,6 +254,7 @@ create database query_sub_copy from sys publication query_copy_export;
 create database query_sub_renamed from sys publication query_renamed_export;
 select * from query_sub_renamed.query_renamed_export;
 create database query_sub_stale from sys publication query_stale_export;
+create snapshot query_publication_alias_snapshot for account;
 select * from query_sub_copy.query_copy_export;
 select * from query_sub_stale.query_stale_export;
 set session transaction isolation level repeatable read;
@@ -290,6 +291,12 @@ drop snapshot query_publication_invalid_snapshot;
 -- @session:id=1&user=query_reader:admin&password=111
 select * from query_sub_copy.query_copy_export;
 select * from query_sub_stale.query_stale_export;
+drop database query_sub_stale;
+restore database query_sub_stale{snapshot='query_publication_alias_snapshot'};
+show databases like 'query_sub_stale';
+select * from query_sub_stale.query_stale_export;
+create database query_sub_stale_new from sys publication query_stale_export;
+drop snapshot query_publication_alias_snapshot;
 select * from query_sub_renamed.query_renamed_export;
 execute cached_query;
 deallocate prepare cached_query;

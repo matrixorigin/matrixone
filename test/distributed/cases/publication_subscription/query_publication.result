@@ -105,7 +105,7 @@ from query_sales.orders o left join query_sales.customers c on o.customer_id = c
 where json_extract(if(amount = 4, 'invalid json', '{"x": 1}'), '$.x') is not null order by order_id;
 invalid input: json text invalid json
 create publication order_projection database query_sales query
-(select paid_orders.* from paid_orders) account query_reader;
+(select * from paid_orders) account query_reader;
 create publication query_legacy_control database query_sales table paid_orders account query_reader;
 create publication if not exists paid_orders database missing_database query
 (select bad from missing_table) account query_reader;
@@ -389,6 +389,7 @@ select * from query_sub_renamed.query_renamed_export;
 ➤ label[12,12,0]  𝄀
 renamed
 create database query_sub_stale from sys publication query_stale_export;
+create snapshot query_publication_alias_snapshot for account;
 select * from query_sub_copy.query_copy_export;
 ➤ label[12,12,0]  𝄀
 retained
@@ -448,6 +449,16 @@ select * from query_sub_copy.query_copy_export;
 retained
 select * from query_sub_stale.query_stale_export;
 invalid input: publication query_stale_export is unavailable
+drop database query_sub_stale;
+restore database query_sub_stale{snapshot='query_publication_alias_snapshot'};
+show databases like 'query_sub_stale';
+➤ Database[12,5000,0]  𝄀
+query_sub_stale
+select * from query_sub_stale.query_stale_export;
+invalid input: publication query_stale_export is unavailable
+create database query_sub_stale_new from sys publication query_stale_export;
+invalid input: publication query_stale_export is unavailable
+drop snapshot query_publication_alias_snapshot;
 select * from query_sub_renamed.query_renamed_export;
 invalid input: publication query_renamed_export is unavailable
 execute cached_query;

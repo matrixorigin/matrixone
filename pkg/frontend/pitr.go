@@ -1576,28 +1576,9 @@ func restoreToDatabaseOrTableWithPitr(
 
 	getLogger(sid).Info(fmt.Sprintf("[%s] start to create database: '%v'", pitrName, dbName))
 	if isSubDb {
-
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(ctx, sid, bh, pitrName, dbName, ts)
-		if err != nil {
-			return err
-		}
-		if !isPubExist {
-			getLogger(sid).Info(fmt.Sprintf("[%s] skip restore db: %v, no publication", pitrName, dbName))
-			return
-		}
-
-		// create db with publication
-		getLogger(sid).Info(fmt.Sprintf("[%s] start to create db with pub: %v, create db sql: %s", pitrName, dbName, createDbSql))
-		if err = execRestoreCreateDatabase(ctx, bh, dbName, createDbSql); err != nil {
-			return
-		}
-
-		return
+		_, err = restoreSubscriptionDatabase(ctx, sid, bh, pitrName,
+			NewSubDbRestoreRecord(dbName, curAccount, curAccount, createDbSql, ts), false)
+		return err
 	} else {
 		createDbSql = appendDatabaseDefaultsSQL(createDatabaseIfNotExistsSQL(dbName), definition.defaults)
 		// create db

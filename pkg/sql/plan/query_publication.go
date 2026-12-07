@@ -77,11 +77,19 @@ func ValidateQueryPublicationSelect(stmt *tree.Select) bool {
 		return false
 	}
 	for _, project := range clause.Exprs {
-		if name, ok := project.Expr.(*tree.UnresolvedName); ok && name.Star {
-			if name.NumParts > 3 || project.As != nil && !project.As.Empty() {
+		switch name := project.Expr.(type) {
+		case tree.UnqualifiedStar:
+			if project.As != nil && !project.As.Empty() {
 				return false
 			}
 			continue
+		case *tree.UnresolvedName:
+			if name.Star {
+				if name.NumParts > 3 || project.As != nil && !project.As.Empty() {
+					return false
+				}
+				continue
+			}
 		}
 		if !queryPublicationExpressionAllowed(project.Expr) {
 			return false

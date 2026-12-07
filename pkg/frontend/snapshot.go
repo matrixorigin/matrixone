@@ -1733,28 +1733,8 @@ func restoreToDatabaseOrTable(
 
 	getLogger(sid).Debug(fmt.Sprintf("[%s] start to create database: %v", snapshotName, dbName))
 	if isSubDb {
-
-		// check if the publication exists
-		// if the publication exists, create the db with the publication
-		// else skip restore the db
-
-		var isPubExist bool
-		isPubExist, err = checkPubExistOrNot(toCtx, sid, bh, snapshotName, dbName, snapshotTs)
-		if err != nil {
-			return false, err
-		}
-		if !isPubExist {
-			getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, dbName))
-			return
-		}
-
-		// create db with publication
-		getLogger(sid).Debug(fmt.Sprintf("[%s] start to create db with pub: %v, create db sql: %s", snapshotName, dbName, createDbSql))
-		if err = execRestoreCreateDatabase(toCtx, bh, dbName, createDbSql); err != nil {
-			return
-		}
-		databaseRecreated = !restoreToTbl
-		return
+		return restoreSubscriptionDatabase(toCtx, sid, bh, snapshotName,
+			NewSubDbRestoreRecord(dbName, restoreAccount, toAccountId, createDbSql, snapshotTs), false)
 	} else {
 		createDbSql = appendDatabaseDefaultsSQL(createDatabaseIfNotExistsSQL(dbName), definition.defaults)
 		// create db
@@ -1881,41 +1861,47 @@ func restoreSystemDatabase(
 	return
 }
 
-func restoreToSubDb(
+// Cluster replay defers subscription DDL until publications have been restored.
+func restoreToSubDb(ctx context.Context, sid string, bh BackgroundExec, snapshotName string, subDb *subDbRestoreRecord) error {
+	_, err := restoreSubscriptionDatabase(ctx, sid, bh, snapshotName, subDb, true)
+	return err
+}
+
+func restoreSubscriptionDatabase(
 	ctx context.Context,
 	sid string,
 	bh BackgroundExec,
 	snapshotName string,
-	subDb *subDbRestoreRecord) (err error) {
-	getLogger(sid).Debug(fmt.Sprintf("[%s] start to restore sub db: %v", snapshotName, subDb.dbName))
-
-	// Subscription metadata at the restore timestamp belongs to the source
-	// account, while CREATE DATABASE must run in the (possibly re-created)
-	// target account. Keeping both identities avoids assuming account IDs survive
-	// a cluster restore.
+	subDb *subDbRestoreRecord,
+	prepareClusterOwnership bool,
+) (bool, error) {
+	// Historical subscriptions belong to the source account. CREATE runs in
+	// the target account, whose ID can change during a cluster restore.
 	sourceCtx := defines.AttachAccountId(ctx, subDb.sourceAccount)
 	sub, publication, err := findSnapshotSubscriptionToRestore(sourceCtx, sid, bh, snapshotName, subDb.dbName, subDb.snapshotTs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if publication == nil {
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, no publication", snapshotName, subDb.dbName))
-		return
+		return false, nil
 	}
 	// A revoked QUERY alias can remain in the historical database catalog.
 	// Replaying CREATE would require an authorized mo_subs row.
 	if publication.IsQuery() && !publication.InvalidScope && sub.Status != pubsub.SubStatusNormal {
 		getLogger(sid).Debug(fmt.Sprintf("[%s] skip restore db: %v, subscription was inactive", snapshotName, subDb.dbName))
-		return
+		return false, nil
 	}
 
 	targetCtx := defines.AttachAccountId(ctx, subDb.targetAccount)
-	targetCtx, err = prepareRestoreOwnership(targetCtx, bh, subDb.snapshotTs, subDb.sourceAccount, subDb.targetAccount, "", "", nil)
-	if err != nil {
-		return err
+	if prepareClusterOwnership {
+		targetCtx, err = prepareRestoreOwnership(targetCtx, bh, subDb.snapshotTs, subDb.sourceAccount, subDb.targetAccount, "", "", nil)
+		if err != nil {
+			return false, err
+		}
 	}
 	if sub.Status == pubsub.SubStatusNormal {
-		targetCtx = context.WithValue(targetCtx, clusterSubscriptionReplayKey{}, clusterSubscriptionReplay{
+		targetCtx = context.WithValue(targetCtx, subscriptionRestoreReplayKey{}, subscriptionRestoreReplay{
 			accountID: subDb.targetAccount,
 			database:  sub.SubName,
 			publisher: sub.PubAccountName,
@@ -1924,10 +1910,9 @@ func restoreToSubDb(
 	}
 	getLogger(sid).Debug(fmt.Sprintf("[%s] account %d start to create sub db: %v, create db sql: %s", snapshotName, subDb.targetAccount, subDb.dbName, subDb.createSql))
 	if err = execRestoreCreateDatabase(targetCtx, bh, subDb.dbName, subDb.createSql); err != nil {
-		return
+		return false, err
 	}
-
-	return
+	return true, nil
 }
 
 func dropClusterTable(
@@ -4488,18 +4473,6 @@ func createPubs(
 		}
 	}
 	return
-}
-
-func checkPubExistOrNot(
-	ctx context.Context,
-	sid string,
-	bh BackgroundExec,
-	snapshotName string,
-	subName string,
-	timestampTs int64,
-) (bool, error) {
-	_, pub, err := findSnapshotSubscriptionToRestore(ctx, sid, bh, snapshotName, subName, timestampTs)
-	return pub != nil, err
 }
 
 func findSnapshotSubscriptionToRestore(

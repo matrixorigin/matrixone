@@ -483,7 +483,7 @@ func createPublicationWithTableSelection(ctx context.Context, bh BackgroundExec,
 		if encodeErr != nil {
 			return encodeErr
 		}
-		if len(encoded) > pubsub.MaxQueryPublicationDefinitionBytes {
+		if len(encoded) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
 			return moerr.NewInvalidInput(ctx, "query publication definition is too large")
 		}
 		sql = strings.Replace(sql, "creator, comment) values", "creator, comment, scope_kind, query_definition) values", 1)
@@ -3289,33 +3289,29 @@ func getAccountIdAndStatusByName(ctx context.Context, bh BackgroundExec, pubAcco
 	return
 }
 
-type clusterSubscriptionReplayKey struct{}
+type subscriptionRestoreReplayKey struct{}
 
-// clusterSubscriptionReplay permits admission of one historical subscription
+// subscriptionRestoreReplay permits admission of one historical subscription
 // alias. CREATE must still consume an authorized mo_subs row for this account.
-type clusterSubscriptionReplay struct {
+type subscriptionRestoreReplay struct {
 	accountID uint32
 	database  string
 	publisher string
 	name      string
 }
 
-func (replay clusterSubscriptionReplay) matches(ctx context.Context, database, publisher, name string) bool {
+func (replay subscriptionRestoreReplay) matches(ctx context.Context, database, publisher, name string) bool {
 	accountID, err := defines.GetAccountId(ctx)
 	return err == nil && replay.accountID == accountID &&
 		replay.database == database && replay.publisher == publisher && replay.name == name
 }
 
 func checkSubscriptionValidCommon(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec) (*plan.SubscriptionMeta, error) {
-	return checkSubscriptionPublication(ctx, ses, subName, pubAccountName, pubName, bh, false)
-}
-
-func checkSubscriptionPublication(ctx context.Context, ses FeSession, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
 	var subscriber string
 	if tenant := ses.GetTenantInfo(); tenant != nil {
 		subscriber = tenant.GetTenant()
 	}
-	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, replayUnavailableQuery)
+	return checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, false)
 }
 
 func checkPublicationForSubscriber(ctx context.Context, ses FeSession, subscriber, subName, pubAccountName, pubName string, bh BackgroundExec, replayUnavailableQuery bool) (subMeta *plan.SubscriptionMeta, err error) {
@@ -3435,9 +3431,23 @@ func checkSubscriptionValidForCreate(
 	subName, pubAccountName, pubName string,
 	bh BackgroundExec,
 ) (subMeta *plan.SubscriptionMeta, err error) {
-	replay, restoring := ctx.Value(clusterSubscriptionReplayKey{}).(clusterSubscriptionReplay)
-	subMeta, err = checkSubscriptionPublication(ctx, ses, subName, pubAccountName, pubName, bh,
-		restoring && replay.matches(ctx, subName, pubAccountName, pubName))
+	replay, restoring := ctx.Value(subscriptionRestoreReplayKey{}).(subscriptionRestoreReplay)
+	if restoring && replay.matches(ctx, subName, pubAccountName, pubName) {
+		// A background CREATE can run for another account or without a session
+		// tenant. Evaluate the current publication against the target subscriber.
+		var subscriber string
+		if tenant := ses.GetTenantInfo(); tenant != nil && tenant.GetTenantID() == replay.accountID {
+			subscriber = tenant.GetTenant()
+		} else {
+			subscriber, err = resolveAccountNameByID(ctx, bh, replay.accountID)
+			if err != nil {
+				return nil, err
+			}
+		}
+		subMeta, err = checkPublicationForSubscriber(ctx, ses, subscriber, subName, pubAccountName, pubName, bh, true)
+	} else {
+		subMeta, err = checkSubscriptionValidCommon(ctx, ses, subName, pubAccountName, pubName, bh)
+	}
 	if err != nil || subMeta == nil {
 		return
 	}

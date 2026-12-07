@@ -36,6 +36,8 @@ func TestQueryPublicationSelectWhitelist(t *testing.T) {
 		sql string
 		ok  bool
 	}{
+		{"select * from t", true},
+		{"select * from t join u on t.x = u.y", true},
 		{"select t.* from t", true},
 		{"select o.id, c.name from orders o left join sales.customers c on o.customer_id=c.id where o.status='paid'", true},
 		{"select o.id + 1 as id from orders o inner join customers c on o.customer_id=c.id and c.name is not null", true},

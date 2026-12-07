@@ -192,7 +192,7 @@ func (c *Compile) reconcileQueryPublicationRebuiltColumns(old, next *plan.TableD
 			if err != nil {
 				return err
 			}
-			if len(raw) > pubsub.MaxQueryPublicationDefinitionBytes {
+			if len(raw) > pubsub.MaxStoredQueryPublicationDefinitionBytes {
 				return moerr.NewInvalidInputf(ctx, "query publication %s definition is too large", publication)
 			}
 			update := fmt.Sprintf("update mo_catalog.mo_pubs set query_definition = unhex('%s') where account_id = %d and pub_name = %s",

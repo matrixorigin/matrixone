@@ -33,6 +33,8 @@ const (
 	QueryPublicationVersion = 1
 	// Bound allocation and parser work on a definition loaded from the catalog.
 	MaxQueryPublicationDefinitionBytes = 64 << 10
+	// The catalog's TEXT column stores at most 65535 bytes.
+	MaxStoredQueryPublicationDefinitionBytes = types.MaxStringSize
 )
 
 type QueryPublicationColumn struct {
@@ -82,12 +84,20 @@ type QueryPublicationDefinition struct {
 	Unavailable bool `json:",omitempty"`
 }
 
+// Unavailable definitions near the TEXT limit use a short key for the
+// precision to preserve both the availability marker and the frozen definition.
+type queryPublicationEncoding struct {
+	*QueryPublicationDefinition
+	DivPrecisionIncrement *int32 `json:",omitempty"`
+	CompactPrecision      *int32 `json:"d,omitempty"`
+}
+
 // MarshalQueryPublication preserves the exact restore origins and discards
 // optional COPY origins only when necessary to fit the catalog limit. The
 // caller handles definitions that remain oversized after this compaction.
 func MarshalQueryPublication(definition *QueryPublicationDefinition) ([]byte, error) {
-	raw, err := json.Marshal(definition)
-	if err != nil || len(raw) <= MaxQueryPublicationDefinitionBytes {
+	raw, err := marshalQueryPublicationForCatalog(definition)
+	if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
 		return raw, err
 	}
 	compact := *definition
@@ -100,12 +110,40 @@ func MarshalQueryPublication(definition *QueryPublicationDefinition) ([]byte, er
 		exact := *origin
 		exact.ColumnOrigins = nil
 		compact.Sources[index].RestoreOrigin = &exact
-		raw, err = json.Marshal(&compact)
-		if err != nil || len(raw) <= MaxQueryPublicationDefinitionBytes {
+		raw, err = marshalQueryPublicationForCatalog(&compact)
+		if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
 			break
 		}
 	}
 	return raw, err
+}
+
+func marshalQueryPublicationForCatalog(d *QueryPublicationDefinition) ([]byte, error) {
+	raw, err := json.Marshal(d)
+	if err != nil || len(raw) <= MaxStoredQueryPublicationDefinitionBytes {
+		return raw, err
+	}
+	if d.Unavailable {
+		return json.Marshal(queryPublicationEncoding{QueryPublicationDefinition: d, CompactPrecision: &d.DivPrecisionIncrement})
+	}
+	if len(raw) != MaxQueryPublicationDefinitionBytes {
+		return raw, nil
+	}
+	// The 64 KiB application limit is one byte wider than TEXT. At this
+	// boundary, omit zero-valued output sequences, which both old and new
+	// readers default to zero. Preserve all source column identities.
+	type outputColumn struct {
+		QueryPublicationColumn
+		Sequence uint32 `json:",omitempty"`
+	}
+	columns := make([]outputColumn, len(d.Columns))
+	for i, column := range d.Columns {
+		columns[i] = outputColumn{QueryPublicationColumn: column, Sequence: column.Sequence}
+	}
+	return json.Marshal(struct {
+		*QueryPublicationDefinition
+		Columns []outputColumn
+	}{d, columns})
 }
 
 func (c QueryPublicationColumn) MatchesSource(col *plan.ColDef) bool {
@@ -148,8 +186,17 @@ func DecodeQueryPublication(raw string) (*QueryPublicationDefinition, error) {
 		return nil, moerr.NewInvalidInputNoCtx("invalid query publication definition size")
 	}
 	d := new(QueryPublicationDefinition)
-	if err := json.Unmarshal([]byte(raw), d); err != nil {
+	encoded := queryPublicationEncoding{QueryPublicationDefinition: d}
+	if err := json.Unmarshal([]byte(raw), &encoded); err != nil {
 		return nil, err
+	}
+	if encoded.CompactPrecision != nil {
+		if !d.Unavailable || encoded.DivPrecisionIncrement != nil {
+			return nil, moerr.NewInvalidInputNoCtx("invalid query publication precision")
+		}
+		d.DivPrecisionIncrement = *encoded.CompactPrecision
+	} else if encoded.DivPrecisionIncrement != nil {
+		d.DivPrecisionIncrement = *encoded.DivPrecisionIncrement
 	}
 	if d.Version != QueryPublicationVersion || len(d.ID) != 36 || d.SQL == "" ||
 		d.DivPrecisionIncrement < 0 || d.DivPrecisionIncrement > 30 ||
