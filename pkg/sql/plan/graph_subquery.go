@@ -45,6 +45,13 @@ func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 		if err := r.subquery(v.Select); err != nil {
 			return err
 		}
+		// The ORDER BY of a set operation is still inside the subquery, and
+		// names the columns the operation returns. Its branches have closed
+		// their scopes by now, so it gets one of its own: a name without a
+		// qualifier is left for the SQL binder to resolve, as in any other
+		// clause of a subquery, instead of being read as a graph property.
+		r.shadow = append(r.shadow, map[string]bool{})
+		defer func() { r.shadow = r.shadow[:len(r.shadow)-1] }()
 		return r.orderBy(v.OrderBy)
 	case *tree.ParenSelect:
 		return r.subquery(v.Select)

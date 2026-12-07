@@ -70,8 +70,15 @@ func resolvePropertyGraph(compiler CompilerContext, database, name string, snaps
 		return nil, err
 	}
 	defer decl.Free()
-	graph, err := bindPropertyGraph(compiler, database, decl, snapshot)
+	var lookupFailure error
+	graph, err := bindPropertyGraphLookup(compiler, database, decl, snapshot, &lookupFailure)
 	if err != nil {
+		// A graph is invalid when its declaration does not fit its tables. A
+		// catalog lookup that failed for another reason says nothing about
+		// the graph, and the statement fails with that reason.
+		if lookupFailure != nil && !graphRelationMissing(lookupFailure) {
+			return nil, lookupFailure
+		}
 		return nil, moerr.NewInvalidInputf(ctx, "property graph %s.%s is invalid: %v", database, name, err)
 	}
 	return graph, nil
