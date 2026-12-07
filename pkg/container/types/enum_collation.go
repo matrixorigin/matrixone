@@ -16,7 +16,6 @@ package types
 
 import (
 	"math"
-	"strconv"
 	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/common/collation"
@@ -27,8 +26,8 @@ import (
 // These values describe ENUM member lookup, not the physical string type.
 const (
 	EnumCollationLegacy    uint32 = 0
-	EnumCollationUTF8Bin   uint32 = 2
-	EnumCollationGeneralCI uint32 = 3
+	EnumCollationUTF8Bin   uint32 = uint32(CharsetUTF8MB4Bin)
+	EnumCollationGeneralCI uint32 = uint32(CharsetUTF8)
 )
 
 // EnumCollationName returns the SQL name of a supported explicit identity.
@@ -40,6 +39,21 @@ func EnumCollationName(id uint32) string {
 		return "utf8mb4_general_ci"
 	default:
 		return ""
+	}
+}
+
+// TextCollationForName maps the text collations supported by this branch.
+// Zero retains the existing bytewise behavior for an unspecified collation.
+func TextCollationForName(name string) uint8 {
+	switch strings.ToLower(name) {
+	case "binary":
+		return CharsetBinary
+	case "utf8_bin", "utf8mb4_bin":
+		return CharsetUTF8MB4Bin
+	case "utf8_general_ci", "utf8mb4_general_ci":
+		return CharsetUTF8
+	default:
+		return 0
 	}
 }
 
@@ -190,6 +204,27 @@ func (lookup *EnumLookup) lookupName(name, trimmed string) Enum {
 		if ordinal := lookup.exact[name]; ordinal != 0 {
 			return ordinal
 		}
+		// ASCII's lowest simple-fold equivalent is its uppercase spelling.
+		// Build it on the stack so repeated lookups do not allocate a key.
+		var key [64]byte
+		if len(name) <= len(key) {
+			hasLetter := false
+			for i := range len(name) {
+				c := name[i]
+				if c >= 0x80 {
+					return lookup.byKey[sqlcompat.FoldKey(name)]
+				}
+				if c >= 'a' && c <= 'z' {
+					c -= 'a' - 'A'
+				}
+				hasLetter = hasLetter || (c >= 'A' && c <= 'Z')
+				key[i] = c
+			}
+			if !hasLetter {
+				return 0 // Exact lookup already covered case-invariant ASCII.
+			}
+			return lookup.byKey[string(key[:len(name)])]
+		}
 		return lookup.byKey[sqlcompat.FoldKey(name)]
 	}
 	if trimmed != name {
@@ -207,23 +242,65 @@ func (lookup *EnumLookup) LookupName(name string) Enum {
 }
 
 func (lookup *EnumLookup) Parse(name string) (Enum, error) {
-	input := lookup.trimInput(name)
-	if ordinal := lookup.lookupName(name, input); ordinal != 0 {
+	ordinal, invalidOrdinal, ok := lookup.parse(name)
+	if ok {
 		return ordinal, nil
 	}
-	if num, err := strconv.ParseUint(input, 0, 64); err == nil {
-		if lookup.identity == EnumCollationLegacy {
-			return lookup.members.ParseValue(uint16(num))
-		}
-		return parseCollatedEnumOrdinal(lookup.members, num)
+	if invalidOrdinal != 0 {
+		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", invalidOrdinal, len(lookup.members))
 	}
 	return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: item %s is not in enum %v", name, lookup.members)
 }
 
-// Validate the original number before narrowing to ENUM's 16-bit storage.
-func parseCollatedEnumOrdinal(members EnumMembers, number uint64) (Enum, error) {
-	if number == 0 || number > MaxEnumLen || number > uint64(len(members)) {
-		return 0, moerr.NewInternalErrorNoCtxf("convert to MySQL enum failed: number %d overflow enum boundary [1, %d]", number, len(members))
+// TryParse resolves a value without allocating an error for an invalid input.
+// Assignment paths use it when they report their own truncation diagnostics.
+func (lookup *EnumLookup) TryParse(name string) (Enum, bool) {
+	ordinal, _, ok := lookup.parse(name)
+	return ordinal, ok
+}
+
+// An invalid numeric ordinal is returned separately for Parse's detailed error.
+func (lookup *EnumLookup) parse(name string) (Enum, uint64, bool) {
+	input := lookup.trimInput(name)
+	if ordinal := lookup.lookupName(name, input); ordinal != 0 {
+		return ordinal, 0, true
 	}
-	return Enum(number), nil
+	// Numeric strings use the same decimal ordinal rules for every domain.
+	// The collation controls member lookup, not numeric interpretation.
+	numeric := input
+	if len(numeric) > 0 && numeric[len(numeric)-1] == ' ' {
+		numeric = strings.TrimRight(numeric, " ")
+	}
+	if len(numeric) > 0 && len(numeric) <= 5 {
+		negative := false
+		if numeric[0] < '0' || numeric[0] > '9' {
+			numeric = strings.TrimLeft(numeric, " \t\n\r\v\f")
+			negative = strings.HasPrefix(numeric, "-")
+			if strings.HasPrefix(numeric, "+") || negative {
+				numeric = numeric[1:]
+			}
+		}
+		if len(numeric) > 0 {
+			var num uint64
+			for i := 0; i < len(numeric); i++ {
+				if numeric[i] < '0' || numeric[i] > '9' {
+					return 0, 0, false
+				}
+				// The input is at most five bytes, so this cannot overflow.
+				num = num*10 + uint64(numeric[i]-'0')
+			}
+			if negative && num != 0 {
+				return 0, 0, false
+			}
+			// A quoted numeric zero denotes the error member without truncation.
+			if num == 0 {
+				return 0, 0, true
+			}
+			if !lookup.members.ValidOrdinal(num) {
+				return 0, num, false
+			}
+			return Enum(num), 0, true
+		}
+	}
+	return 0, 0, false
 }

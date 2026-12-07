@@ -14,58 +14,140 @@
 
 package compile
 
-import "github.com/matrixorigin/matrixone/pkg/vm/process"
+import (
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
 
-func (c *Compile) addNote(code uint16, message func() string) {
+func (c *Compile) needsWriteWarnings() bool {
+	if c == nil || c.proc == nil {
+		return false
+	}
+	switch c.stmt.(type) {
+	case *tree.Insert, *tree.Replace, *tree.Update, *tree.Load, *tree.CreateTable, *tree.AlterTable:
+	default:
+		return false
+	}
+	if load, ok := c.stmt.(*tree.Load); ok && load.Local {
+		return true
+	}
+	if profile := c.proc.GetStmtProfile(); profile != nil && profile.GetStatementIgnore() {
+		return true
+	}
+	mode := process.ResolveSQLMode(c.proc)
+	return mode != "" && (mode == process.EmptySqlModeSentinel || !process.IsStrictMode(mode))
+}
+
+func (c *Compile) ensureWarningBatch() *process.WarningDiagnosticBatch {
 	batch := c.warningBatch.Load()
-	if batch == nil {
-		if c.proc == nil {
-			return
-		}
-		sink, ok := c.proc.GetSession().(process.WarningDiagnosticSink)
-		if !ok {
-			return
-		}
-		candidate := sink.NewWarningDiagnosticBatch()
-		if candidate == nil {
-			return
-		}
-		// Do not hold warningMu while acquiring the frontend session lock:
-		// closing a prepared statement can release this compile under that lock.
-		c.warningMu.Lock()
-		batch = c.warningBatch.Load()
-		if batch == nil {
-			batch = candidate
-			c.warningBatch.Store(batch)
-		} else {
-			candidate.Discard()
-		}
-		batch.AddNote(code, message)
-		c.warningMu.Unlock()
-		return
+	if batch != nil {
+		return batch
 	}
 	c.warningMu.Lock()
-	defer c.warningMu.Unlock()
-	if batch = c.warningBatch.Load(); batch != nil {
+	batch = c.warningBatch.Load()
+	proc, generation, closed := c.proc, c.warningGeneration, c.warningClosed
+	c.warningMu.Unlock()
+	if batch != nil || proc == nil || closed {
+		return batch
+	}
+	var sink process.WarningDiagnosticSink
+	if parent := proc.GetWarningDiagnosticBatch(); parent != nil {
+		sink = parent
+	} else {
+		sink, _ = proc.GetSession().(process.WarningDiagnosticSink)
+	}
+	if sink == nil {
+		return nil
+	}
+	candidate := sink.NewWarningDiagnosticBatch()
+	if candidate == nil {
+		return nil
+	}
+	// A prepared Compile can be closed while the frontend session lock is held.
+	// Do not hold warningMu while requesting a batch from that session.
+	c.warningMu.Lock()
+	if c.warningGeneration != generation || c.warningClosed {
+		c.warningMu.Unlock()
+		candidate.Discard()
+		return nil
+	}
+	batch = c.warningBatch.Load()
+	if batch == nil {
+		batch = candidate
+		c.warningDestination = sink
+		c.warningBatch.Store(batch)
+	} else {
+		candidate.Discard()
+	}
+	c.warningMu.Unlock()
+	return batch
+}
+
+func (c *Compile) addNote(code uint16, message func() string) {
+	if batch := c.ensureWarningBatch(); batch != nil {
 		batch.AddNote(code, message)
 	}
 }
 
-func (c *Compile) finishWarnings(publish bool) {
-	if c.warningBatch.Load() == nil {
+// Bind each scope to the immutable attempt batch before any pipeline starts.
+func (c *Compile) bindWarningBatch(batch *process.WarningDiagnosticBatch) {
+	if batch == nil {
 		return
 	}
+	if c.warningBindings == nil {
+		c.warningBindings = make(map[*process.Process]*process.WarningDiagnosticBatch)
+	}
+	bind := func(proc *process.Process) {
+		if proc == nil {
+			return
+		}
+		if _, exists := c.warningBindings[proc]; !exists {
+			c.warningBindings[proc] = proc.GetWarningDiagnosticBatch()
+		}
+		proc.SetWarningDiagnosticBatch(batch)
+	}
+	bind(c.proc)
+	seen := make(map[*Scope]bool)
+	var visit func(*Scope)
+	visit = func(scope *Scope) {
+		if scope == nil || seen[scope] {
+			return
+		}
+		seen[scope] = true
+		bind(scope.Proc)
+		for _, child := range scope.PreScopes {
+			visit(child)
+		}
+	}
+	for _, scope := range c.scopes {
+		visit(scope)
+	}
+}
+
+func (c *Compile) restoreWarningBindings() {
+	for proc, previous := range c.warningBindings {
+		proc.SetWarningDiagnosticBatch(previous)
+	}
+	clear(c.warningBindings)
+}
+
+func (c *Compile) finishWarnings(publish bool) {
 	c.warningMu.Lock()
+	c.warningGeneration++
+	c.warningClosed = true
 	batch := c.warningBatch.Swap(nil)
+	sink := c.warningDestination
+	c.warningDestination = nil
+	if batch != nil {
+		batch.CloseForWrites()
+	}
 	c.warningMu.Unlock()
 	if batch == nil {
 		return
 	}
-	if publish && c.proc != nil {
-		if sink, ok := c.proc.GetSession().(process.WarningDiagnosticSink); ok {
-			sink.PublishWarningDiagnosticBatch(batch)
-			return
-		}
+	if publish && sink != nil {
+		sink.PublishWarningDiagnosticBatch(batch)
+		return
 	}
 	batch.Discard()
 }

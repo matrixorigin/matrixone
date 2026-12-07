@@ -46,6 +46,18 @@ func Test_fixedTypeCastRule1(t *testing.T) {
 	}{
 		{
 			shouldCast: true,
+			in:         [2]types.Type{types.T_enum.ToType(), types.T_uint16.ToType()},
+			want:       [2]types.Type{types.T_uint16.ToType(), types.T_uint16.ToType()},
+		},
+		{
+			shouldCast: true,
+			in:         [2]types.Type{types.T_uint16.ToType(), types.T_enum.ToType()},
+			want:       [2]types.Type{types.T_uint16.ToType(), types.T_uint16.ToType()},
+		},
+		{in: [2]types.Type{types.T_enum.ToType(), types.T_enum.ToType()}},
+		{in: [2]types.Type{types.T_uint16.ToType(), types.T_uint16.ToType()}},
+		{
+			shouldCast: true,
 			in:         [2]types.Type{types.T_int64.ToType(), types.T_int32.ToType()},
 			want:       [2]types.Type{types.T_int64.ToType(), types.T_int64.ToType()},
 		},
@@ -124,6 +136,18 @@ func Test_fixedTypeCastRule1(t *testing.T) {
 	}
 }
 
+func TestEnumDecimalComparisonUsesDouble(t *testing.T) {
+	for _, pair := range [][2]types.Type{
+		{types.T_enum.ToType(), types.T_decimal128.ToType()},
+		{types.T_decimal256.ToType(), types.T_enum.ToType()},
+	} {
+		ok, left, right := comparisonTypeCastRule(pair[0], pair[1])
+		require.True(t, ok)
+		require.Equal(t, types.T_float64, left.Oid)
+		require.Equal(t, types.T_float64, right.Oid)
+	}
+}
+
 func Test_fixedTypeCastRule2(t *testing.T) {
 	inputs := []struct {
 		shouldCast bool
@@ -194,6 +218,27 @@ func Test_fixedTypeCastRule2(t *testing.T) {
 		if in.shouldCast {
 			require.Equal(t, in.want[0], t1, msg)
 			require.Equal(t, in.want[1], t2, msg)
+		}
+	}
+}
+
+func TestEnumDivisionCoercion(t *testing.T) {
+	peers := []types.T{
+		types.T_enum, types.T_any, types.T_bool, types.T_bit,
+		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
+		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64, types.T_decimal64, types.T_decimal128, types.T_decimal256,
+	}
+	for _, peer := range peers {
+		for _, reversed := range []bool{false, true} {
+			left, right := types.T_enum.ToType(), peer.ToType()
+			if reversed {
+				left, right = right, left
+			}
+			ok, left, right := fixedTypeCastRule2(left, right)
+			require.True(t, ok, "%v, reversed=%v", peer, reversed)
+			require.True(t, divOperatorSupports(left, right), "%v, reversed=%v, %v / %v", peer, reversed, left, right)
+			require.True(t, integerDivOperatorSupports(left, right), "%v, reversed=%v, %v DIV %v", peer, reversed, left, right)
 		}
 	}
 }

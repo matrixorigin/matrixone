@@ -127,6 +127,28 @@ func GenVectorByVarValueWithAllocation(
 		return vector.NewConstNullWithAllocation(typ, 1, selection)
 	}
 	strVal := getVal(val)
+	if !typ.IsVarlen() {
+		var vec *vector.Vector
+		var err error
+		if selection == nil {
+			vec = vector.NewOffHeapVecWithType(typ)
+		} else {
+			vec, err = vector.NewOffHeapVecWithTypeAndAllocation(typ, selection)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err = vec.PreExtend(1, proc.Mp()); err == nil {
+			vec.SetLength(1)
+			err = SetBytesToAnyVector(proc.Ctx, strVal, 0, false, vec, proc)
+		}
+		if err != nil {
+			vec.Free(proc.Mp())
+			return nil, err
+		}
+		vec.ToConst()
+		return vec, nil
+	}
 	if selection == nil {
 		return vector.NewConstBytes(typ, []byte(strVal), 1, proc.Mp())
 	}
@@ -240,6 +262,12 @@ func SetBytesToAnyVector(ctx context.Context, val string, row int,
 		return vector.SetFixedAtNoTypeCheck(vec, row, v)
 	case types.T_decimal128:
 		v, err := types.ParseDecimal128(val, vec.GetType().Width, vec.GetType().Scale)
+		if err != nil {
+			return err
+		}
+		return vector.SetFixedAtNoTypeCheck(vec, row, v)
+	case types.T_decimal256:
+		v, err := types.ParseDecimal256(val, vec.GetType().Width, vec.GetType().Scale)
 		if err != nil {
 			return err
 		}

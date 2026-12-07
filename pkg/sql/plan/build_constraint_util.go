@@ -1099,7 +1099,7 @@ func (builder *QueryBuilder) rewriteProjectedMySQLSpecialTypeDisplayCast(expr, s
 				}
 			}
 		}
-		bitmap, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary)
+		bitmap, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1278,6 +1278,21 @@ func (boundary *distinctSpecialStorage) canonicalValue(builder *QueryBuilder, ex
 	return value, nil
 }
 
+// unwrapSpecialDisplayWidening removes the lossless VARCHAR-to-TEXT cast that
+// set-operation type coercion inserts around a special-type display slot.
+func unwrapSpecialDisplayWidening(expr *Expr) *Expr {
+	if expr == nil || expr.Typ.Id != int32(types.T_text) {
+		return expr
+	}
+	fn := expr.GetF()
+	if fn == nil || fn.Func == nil || fn.Func.ObjName != "cast" || len(fn.Args) != 2 ||
+		fn.Args[0] == nil || fn.Args[1] == nil || fn.Args[1].GetT() == nil ||
+		!types.T(fn.Args[0].Typ.Id).IsMySQLString() {
+		return expr
+	}
+	return fn.Args[0]
+}
+
 // materializeProjectedMySQLSpecialStorage carries proven storage values through
 // existing hidden projection slots. Callers first prove every set-operation input;
 // enum assignments additionally require one logical source domain across inputs.
@@ -1285,7 +1300,17 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 	expr *Expr,
 	visited map[[2]int32]struct{},
 	boundary *distinctSpecialStorage,
+	nullType *plan.Type,
 ) (*Expr, bool, error) {
+	if nullType != nil {
+		expr = unwrapSpecialDisplayWidening(expr)
+	}
+	if nullType != nil && isNullLiteralExpr(expr) {
+		result := DeepCopyExpr(expr)
+		result.Typ = *DeepCopyType(nullType)
+		result.Typ.NotNullable = false
+		return result, true, nil
+	}
 	if storage, ok := storedMySQLSpecialTypeExpr(expr); ok {
 		return storage, true, nil
 	}
@@ -1303,13 +1328,14 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorage(
 			return value, err == nil, err
 		}
 	}
-	return builder.materializeProjectedMySQLSpecialStorageAtNode(nodeID, col.ColPos, col.RelPos, visited, boundary)
+	return builder.materializeProjectedMySQLSpecialStorageAtNode(nodeID, col.ColPos, col.RelPos, visited, boundary, nullType)
 }
 
 func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 	nodeID, colPos, outputTag int32,
 	visited map[[2]int32]struct{},
 	boundary *distinctSpecialStorage,
+	nullType *plan.Type,
 ) (*Expr, bool, error) {
 	if nodeID < 0 || int(nodeID) >= len(builder.qry.Nodes) {
 		return nil, false, nil
@@ -1327,6 +1353,9 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 		}
 	}
 	if pos, ok := builder.mysqlSpecialStorageByDisplayNode[key]; ok {
+		if nullType != nil && !mysqlSpecialOrderTypesCompatible(&node.ProjectList[pos].Typ, nullType) {
+			return nil, false, nil
+		}
 		return GetColExpr(node.ProjectList[pos].Typ, outputTag, pos), true, nil
 	}
 	if visited == nil {
@@ -1354,7 +1383,7 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 			if len(child.BindingTags) == 0 {
 				return nil, false, nil
 			}
-			storage, found, err := builder.materializeProjectedMySQLSpecialStorageAtNode(childID, colPos, child.BindingTags[0], visited, boundary)
+			storage, found, err := builder.materializeProjectedMySQLSpecialStorageAtNode(childID, colPos, child.BindingTags[0], visited, boundary, nullType)
 			if err != nil {
 				return nil, false, err
 			}
@@ -1372,7 +1401,7 @@ func (builder *QueryBuilder) materializeProjectedMySQLSpecialStorageAtNode(
 		return GetColExpr(node.ProjectList[pos].Typ, outputTag, pos), true, nil
 	}
 
-	storage, found, err := builder.materializeProjectedMySQLSpecialStorage(node.ProjectList[colPos], visited, boundary)
+	storage, found, err := builder.materializeProjectedMySQLSpecialStorage(node.ProjectList[colPos], visited, boundary, nullType)
 	if err != nil {
 		return nil, false, err
 	}

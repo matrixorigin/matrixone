@@ -127,6 +127,31 @@ func TestCompare(t *testing.T) {
 	}
 }
 
+func TestSQLStringOrderUsesCollation(t *testing.T) {
+	mp := mpool.MustNewZero()
+	typ := types.T_varchar.ToType()
+	typ.Charset = uint8(types.EnumCollationGeneralCI)
+	vec := vector.NewVec(typ)
+	defer vec.Free(mp)
+	require.NoError(t, vector.AppendStringList(vec, []string{"a", "A ", "B", "a\x01"}, nil, mp))
+	for _, desc := range []bool{false, true} {
+		order := NewOrder(typ, desc, false)
+		order.Set(0, vec)
+		order.Set(1, vec)
+		require.Zero(t, order.Compare(0, 1, 0, 1))
+		want := -1
+		if desc {
+			want = 1
+		}
+		require.Equal(t, want, order.Compare(0, 1, 3, 0))
+		require.Equal(t, want, order.Compare(0, 1, 0, 2))
+	}
+	physical := New(typ, false, false)
+	physical.Set(0, vec)
+	physical.Set(1, vec)
+	require.NotZero(t, physical.Compare(0, 1, 0, 1))
+}
+
 func newTestCase(t *testing.T, desc bool, m *mpool.MPool, typ types.Type) testCase {
 	vecs := make([]*vector.Vector, 2)
 	vecs[0] = testutil.NewVector(Rows, typ, m, true, nil)

@@ -94,3 +94,67 @@ func TestWarningDiagnosticBatchSuppressionAndDiscard(t *testing.T) {
 	require.Zero(t, total)
 	require.Empty(t, records)
 }
+
+func TestWarningDiagnosticChildTransferAndClosedParent(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(4096)
+	parent := NewWarningDiagnosticBatch(2, true, budget)
+	child := parent.NewWarningDiagnosticBatch()
+	child.AddWarning(1265, func() string { return "child" })
+	child.AddWarning(1265, func() string { return "second" })
+	child.AddWarning(1265, func() string { t.Fatal("retention limit must avoid formatting"); return "" })
+	charged := budget.Used()
+	parent.PublishWarningDiagnosticBatch(child)
+	require.Equal(t, charged, budget.Used(), "same-budget transfer must not reserve twice")
+	total, records, owner, charge, _ := parent.Take()
+	require.EqualValues(t, 3, total)
+	require.Equal(t, []WarningDiagnostic{
+		{Level: "Warning", Code: 1265, Message: "child"},
+		{Level: "Warning", Code: 1265, Message: "second"},
+	}, records)
+	owner.Release(charge)
+	require.Zero(t, budget.Used())
+
+	parent = NewWarningDiagnosticBatch(10, true, budget)
+	child = parent.NewWarningDiagnosticBatch()
+	child.AddWarning(1265, func() string { return "late" })
+	parent.CloseForWrites()
+	parent.PublishWarningDiagnosticBatch(child)
+	parent.Discard()
+	require.Zero(t, budget.Used(), "a late child must release its reservation")
+}
+
+func TestWarningDiagnosticBatchRemoteCountAndSeal(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(4096)
+	batch := NewWarningDiagnosticBatch(0, true, budget)
+	batch.AppendBatch(3, []WarningDiagnostic{{Level: "Warning", Code: 1265, Message: "dropped"}})
+	batch.CloseForWrites()
+	batch.AddWarning(1265, func() string { t.Fatal("closed batch formatted a warning"); return "" })
+	total, records, _, _, _ := batch.Take()
+	require.EqualValues(t, 3, total)
+	require.Empty(t, records)
+	require.Zero(t, budget.Used())
+}
+
+func TestExpressionWarningsMergeByOccurrenceWithoutRetainedMessages(t *testing.T) {
+	budget := NewWarningDiagnosticBudget(0)
+	coordinator := NewWarningDiagnosticBatch(0, false, budget)
+	coordinator.SetExpressionCount(65)
+	remote := NewWarningDiagnosticBatch(0, false, budget)
+	remote.SetExpressionCount(65)
+	noMessage := func() string { t.Fatal("unretained warnings must not format"); return "" }
+	coordinator.AddExpressionWarning(1, 1292, noMessage)
+	remote.AddExpressionWarning(1, 1292, noMessage)
+	remote.AddExpressionWarning(65, 1292, noMessage)
+	remote.AddExpressionWarning(65, 1292, noMessage)
+	total, records, expressions, _, _, _ := remote.TakeRemote()
+	require.EqualValues(t, 2, total)
+	require.Empty(t, records)
+	require.False(t, coordinator.AppendRemoteBatch(2, nil, []uint64{1, 2}), "out-of-range occurrence")
+	require.True(t, coordinator.AppendRemoteBatch(total, records, expressions))
+	coordinator.AddExpressionWarning(65, 1292, noMessage)
+	coordinator.AddWarning(1265, noMessage)
+	total, records, _, _, _ = coordinator.Take()
+	require.EqualValues(t, 3, total)
+	require.Empty(t, records)
+	require.Zero(t, budget.Used())
+}

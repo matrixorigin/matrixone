@@ -41,6 +41,7 @@ type compare[T any] struct {
 type strCompare struct {
 	desc        bool
 	nullsLast   bool
+	charset     uint8
 	vs          []*vector.Vector
 	isConstNull []bool
 }

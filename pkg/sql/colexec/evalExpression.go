@@ -128,7 +128,7 @@ func NewExpressionExecutorWithAllocation(
 ) (ExpressionExecutor, error) {
 	switch t := planExpr.Expr.(type) {
 	case *plan.Expr_Lit:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		vec, err := generateConstExpressionExecutor(proc, typ, t.Lit, selection)
 		if err != nil {
 			return nil, err
@@ -136,7 +136,7 @@ func NewExpressionExecutorWithAllocation(
 		return NewFixedVectorExpressionExecutor(proc.Mp(), false, vec), nil
 
 	case *plan.Expr_T:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		vec, err := newExpressionConstNull(typ, 1, selection)
 		if err != nil {
 			return nil, err
@@ -144,7 +144,7 @@ func NewExpressionExecutorWithAllocation(
 		return NewFixedVectorExpressionExecutor(proc.Mp(), false, vec), nil
 
 	case *plan.Expr_Col:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		ce := NewColumnExpressionExecutor()
 		*ce = ColumnExpressionExecutor{
 			mp:         proc.Mp(),
@@ -161,13 +161,13 @@ func NewExpressionExecutorWithAllocation(
 		return ce, nil
 
 	case *plan.Expr_P:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		executor := NewParamExpressionExecutor(proc.Mp(), int(t.P.Pos), typ)
 		executor.allocation = selection
 		return executor, nil
 
 	case *plan.Expr_V:
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 		ve := NewVarExpressionExecutor()
 		*ve = VarExpressionExecutor{
 			mp:         proc.Mp(),
@@ -176,6 +176,8 @@ func NewExpressionExecutorWithAllocation(
 			global:     t.V.Global,
 			typ:        typ,
 			allocation: selection,
+			boundKind:  vector.PrepareParamKind(t.V.ValueKind),
+			kindBound:  t.V.ValueKindBound,
 		}
 		return ve, nil
 
@@ -191,7 +193,7 @@ func NewExpressionExecutorWithAllocation(
 	case *plan.Expr_List:
 		executor := NewListExpressionExecutor()
 		resultVecTyp := t.List.List[0].GetTyp()
-		typ := types.New(types.T(resultVecTyp.Id), resultVecTyp.Width, resultVecTyp.Scale)
+		typ := expressionRuntimeType(resultVecTyp)
 		if err := executor.init(proc, typ, len(t.List.List), selection); err != nil {
 			executor.Free()
 			return nil, err
@@ -225,7 +227,7 @@ func NewExpressionExecutorWithAllocation(
 			executor.fid, _ = function.DecodeOverloadID(overloadID)
 			executor.evalFn, executor.resetFn, executor.freeFn, executor.retainedBytesFn = overload.GetExecuteMethod()
 		}
-		typ := types.New(types.T(planExpr.Typ.Id), planExpr.Typ.Width, planExpr.Typ.Scale)
+		typ := expressionRuntimeType(planExpr.Typ)
 
 		if err = executor.init(proc, len(t.F.Args), typ, selection); err != nil {
 			executor.Free()
@@ -244,6 +246,10 @@ func NewExpressionExecutorWithAllocation(
 	}
 
 	return nil, moerr.NewNYI(proc.Ctx, fmt.Sprintf("unsupported expression executor for %v now", planExpr))
+}
+
+func expressionRuntimeType(typ plan.Type) types.Type {
+	return vector.ProtoTypeToType(typ)
 }
 
 func newExpressionOffHeapVector(
@@ -497,10 +503,12 @@ type VarExpressionExecutor struct {
 	maskedNull *vector.Vector
 	vec        *vector.Vector
 
-	name   string
-	system bool
-	global bool
-	typ    types.Type
+	name      string
+	system    bool
+	global    bool
+	typ       types.Type
+	boundKind vector.PrepareParamKind
+	kindBound bool
 }
 
 func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.Batch, selectList []bool) (*vector.Vector, error) {
@@ -527,18 +535,29 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 		return nil, err
 	}
 	isBin := false
-	if resolveIsBin := proc.GetResolveVariableIsBinFunc(); resolveIsBin != nil {
-		isBin, err = resolveIsBin(expr.name, expr.system, expr.global)
-		if err != nil {
-			return nil, err
+	prepareParamKind := vector.PrepareParamNone
+	sourceKind := vector.PrepareParamNone
+	if !expr.kindBound || !expr.boundKind.IsString() {
+		if resolveKind := proc.GetResolveVariablePrepareParamKindFunc(); resolveKind != nil {
+			sourceKind, err = resolveKind(expr.name, expr.system, expr.global)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	prepareParamKind := vector.PrepareParamNone
-	if resolveKind := proc.GetResolveVariablePrepareParamKindFunc(); resolveKind != nil {
-		prepareParamKind, err = resolveKind(expr.name, expr.system, expr.global)
-		if err != nil {
-			return nil, err
+	if expr.kindBound && expr.boundKind.IsString() {
+		prepareParamKind = expr.boundKind
+		isBin = expr.typ.Charset == types.CharsetBinary && prepareParamKind.IsString()
+	} else if expr.kindBound && !expr.typ.IsVarlen() {
+		prepareParamKind = expr.boundKind
+	} else {
+		if resolveIsBin := proc.GetResolveVariableIsBinFunc(); resolveIsBin != nil {
+			isBin, err = resolveIsBin(expr.name, expr.system, expr.global)
+			if err != nil {
+				return nil, err
+			}
 		}
+		prepareParamKind = sourceKind
 	}
 
 	if val == nil {
@@ -555,10 +574,21 @@ func (expr *VarExpressionExecutor) Eval(proc *process.Process, batches []*batch.
 		return expr.null, err
 	}
 
+	if expr.typ.IsDecimal() || (expr.kindBound && !expr.typ.IsVarlen()) {
+		val, err = function.CoerceUserVariableNumber(val, sourceKind, expr.typ)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if expr.vec == nil {
 		expr.vec, err = util.GenVectorByVarValueWithAllocation(
 			proc, expr.typ, val, expr.allocation,
 		)
+	} else if !expr.typ.IsVarlen() {
+		// Reuse the one physical value even when its logical length followed a
+		// previous input batch. Fixed-width updates must use the typed setter.
+		expr.vec.SetLength(1)
+		err = util.SetBytesToAnyVector(proc.Ctx, fmt.Sprint(val), 0, false, expr.vec, proc)
 	} else {
 		// Replace a single stored value. SetConstBytes sizes its allocation
 		// from the current length, which may describe an entire previous batch.
@@ -1293,6 +1323,9 @@ func generateConstExpressionExecutor(
 	con *plan.Literal,
 	selection *vector.AllocationAccountSelection,
 ) (vec *vector.Vector, err error) {
+	if con.RuntimeParameterKind > uint32(vector.PrepareParamBinaryString) {
+		return nil, moerr.NewInvalidInputNoCtx("invalid runtime parameter kind")
+	}
 	if con.GetIsnull() {
 		vec, err = newExpressionConstNull(typ, 1, selection)
 	} else {
@@ -1369,7 +1402,11 @@ func generateConstExpressionExecutor(
 				}
 				vec, err = newExpressionConstBytes(constBinType, []byte(sval), 1, proc.Mp(), selection)
 			} else {
-				vec, err = newExpressionConstBytes(constSType, []byte(sval), 1, proc.Mp(), selection)
+				text := constSType
+				if typ.Oid.IsMySQLString() {
+					text.Charset = typ.Charset
+				}
+				vec, err = newExpressionConstBytes(text, []byte(sval), 1, proc.Mp(), selection)
 			}
 		case *plan.Literal_Defaultval:
 			defaultVal := val.Defaultval
@@ -1402,14 +1439,17 @@ func generateConstExpressionExecutor(
 			}
 			return nil, err
 		}
+	}
+	if err == nil {
 		vec.SetIsBin(con.IsBin)
+		vec.SetPrepareParamKind(vector.PrepareParamKind(con.RuntimeParameterKind))
 	}
 	return vec, err
 }
 
 func GenerateConstListExpressionExecutor(proc *process.Process, exprs []*plan.Expr) (*vector.Vector, error) {
 	lenList := len(exprs)
-	vec, err := proc.AllocVectorOfRows(types.New(types.T(exprs[0].Typ.Id), exprs[0].Typ.Width, exprs[0].Typ.Scale), lenList, nil)
+	vec, err := proc.AllocVectorOfRows(expressionRuntimeType(exprs[0].Typ), lenList, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -2038,7 +2078,7 @@ func GetExprZoneMap(
 					}
 				}
 				fn, _, fnFree, _ := overload.GetExecuteMethod()
-				typ := types.New(types.T(expr.Typ.Id), expr.Typ.Width, expr.Typ.Scale)
+				typ := expressionRuntimeType(expr.Typ)
 
 				result := vector.NewFunctionResultWrapper(typ, proc.Mp())
 				if err = result.PreExtendAndReset(2); err != nil {
@@ -2557,7 +2597,7 @@ func MakeEvalVector(proc *process.Process, expressions []*plan.Expr) (ev ExprEva
 	ev.Vec = make([]*vector.Vector, len(ev.Executor))
 	ev.Typ = make([]types.Type, len(ev.Executor))
 	for i, expr := range expressions {
-		ev.Typ[i] = types.New(types.T(expr.Typ.Id), expr.Typ.Width, expr.Typ.Scale)
+		ev.Typ[i] = expressionRuntimeType(expr.Typ)
 	}
 	return
 }

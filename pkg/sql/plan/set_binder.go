@@ -16,9 +16,38 @@ package plan
 
 import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 )
+
+// BindSetVariableResultType resolves the assignment's logical type. SELECT
+// exposes an untyped NULL as text for result metadata, but a scalar subquery
+// that projects that same NULL remains untyped for variable assignment.
+func BindSetVariableResultType(expr tree.Expr, compilerContext CompilerContext, prepared bool) (*plan.Expr, error) {
+	builder := NewQueryBuilder(plan.Query_SELECT, compilerContext, prepared, false)
+	binder := NewSetVarBinder(builder, NewBindContext(builder, nil))
+	result, err := binder.BindExpr(expr, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	for current := result; current != nil; {
+		sub := current.GetSub()
+		if sub == nil || sub.Typ != plan.SubqueryRef_SCALAR || sub.NodeId < 0 || int(sub.NodeId) >= len(builder.ctxByNode) {
+			break
+		}
+		ctx := builder.ctxByNode[sub.NodeId]
+		if ctx == nil || len(ctx.projects) != 1 {
+			break
+		}
+		current = ctx.projects[0]
+		if lit := current.GetLit(); lit != nil && lit.Isnull && lit.Src == nil {
+			result.Typ = plan.Type{Id: int32(types.T_any)}
+			break
+		}
+	}
+	return result, nil
+}
 
 func NewSetVarBinder(builder *QueryBuilder, ctx *BindContext) *SetBinder {
 	p := &SetBinder{}

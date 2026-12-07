@@ -270,7 +270,7 @@ func (window *Window) Call(proc *process.Process) (vm.CallResult, error) {
 				argExprs := ag.GetArgExpressions()
 				argTypes := make([]types.Type, len(argExprs))
 				for j, arg := range argExprs {
-					argTypes[j] = types.New(types.T(arg.Typ.Id), arg.Typ.Width, arg.Typ.Scale)
+					argTypes[j] = vector.ProtoTypeToType(arg.Typ)
 				}
 				ctr.batAggs[i], err = aggexec.MakeAgg(proc.Mp(), ag.GetAggID(), ag.IsDistinct(), argTypes...)
 				if err != nil {
@@ -645,7 +645,7 @@ func (ctr *container) processValueFunc(idx int, ap *Window, proc *process.Proces
 
 	// aggVecs already evaluated by caller (eval case in Call)
 	srcVec := ctr.aggVecs[idx].Vec[0] // the expression column
-	retType := types.New(types.T(w.WindowFunc.Typ.Id), w.WindowFunc.Typ.Width, w.WindowFunc.Typ.Scale)
+	retType := vector.ProtoTypeToType(w.WindowFunc.Typ)
 	localResult := vector.NewVec(retType)
 	defer func() {
 		if err != nil && localResult != nil {

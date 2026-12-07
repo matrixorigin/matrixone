@@ -449,6 +449,7 @@ var supportedTypeCast = map[types.T][]types.T{
 		types.T_bit,
 		types.T_int8, types.T_int16, types.T_int32, types.T_int64,
 		types.T_uint8, types.T_uint16, types.T_uint32, types.T_uint64,
+		types.T_float32, types.T_float64,
 		types.T_year,
 		types.T_char, types.T_varchar, types.T_blob, types.T_text,
 		types.T_binary, types.T_varbinary,
@@ -971,6 +972,24 @@ func newCast(parameters []*vector.Vector, result vector.FunctionResultWrapper, p
 	fromType := parameters[0].GetType()
 	toType := parameters[1].GetType()
 	from := parameters[0]
+	if fromType.Oid.IsMySQLString() && toType.Oid.IsMySQLString() &&
+		(toType.Charset == types.CharsetUTF8 || toType.Charset == types.CharsetUTF8MB4Bin) &&
+		(fromType.Oid == types.T_binary || fromType.Oid == types.T_varbinary || fromType.Oid == types.T_blob ||
+			fromType.Charset == types.CharsetBinary || from.GetIsBin()) {
+		values := vector.GenerateFunctionStrParameter(from)
+		for row := uint64(0); row < uint64(length); row++ {
+			if functionRowSkipped(selectList, row) {
+				continue
+			}
+			value, null := values.GetStrValue(row)
+			if !null && !utf8.Valid(value) {
+				return moerr.NewCannotConvertString(proc.Ctx, string(value), "binary", "utf8mb4")
+			}
+			if from.IsConst() {
+				break
+			}
+		}
+	}
 	if mode == castModeExplicit && toType.IsDecimal() && fromType.IsNumeric() {
 		if handled, err := explicitNumericToDecimal(from, *toType, result, length); handled {
 			return err
@@ -1257,7 +1276,7 @@ func boolToOthers(ctx context.Context,
 		return rs.DupFromParameter(source, length)
 	case types.T_bit:
 		rs := vector.MustFunctionResult[uint64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_char, types.T_varchar, types.T_binary,
 		types.T_varbinary, types.T_blob, types.T_text, types.T_datalink:
 		// string type.
@@ -1265,28 +1284,34 @@ func boolToOthers(ctx context.Context,
 		return boolToStr(ctx, source, rs, length, toType, strictStringWidth...)
 	case types.T_int8:
 		rs := vector.MustFunctionResult[int8](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_int16:
 		rs := vector.MustFunctionResult[int16](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_int32:
 		rs := vector.MustFunctionResult[int32](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_int64:
 		rs := vector.MustFunctionResult[int64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_uint8:
 		rs := vector.MustFunctionResult[uint8](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_uint16:
 		rs := vector.MustFunctionResult[uint16](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_uint32:
 		rs := vector.MustFunctionResult[uint32](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_uint64:
 		rs := vector.MustFunctionResult[uint64](result)
-		return boolToInteger(source, rs, length, selectList)
+		return boolToNumeric(source, rs, length, selectList)
+	case types.T_float32:
+		rs := vector.MustFunctionResult[float32](result)
+		return boolToNumeric(source, rs, length, selectList)
+	case types.T_float64:
+		rs := vector.MustFunctionResult[float64](result)
+		return boolToNumeric(source, rs, length, selectList)
 	case types.T_year:
 		rs := vector.MustFunctionResult[types.MoYear](result)
 		return boolToYear(source, rs, length, selectList)
@@ -3325,7 +3350,7 @@ func boolToStr(
 	return nil
 }
 
-func boolToInteger[T constraints.Integer](
+func boolToNumeric[T constraints.Integer | constraints.Float](
 	from vector.FunctionParameterWrapper[bool],
 	to *vector.FunctionResult[T], length int, selectList *FunctionSelectList) error {
 	var i uint64
@@ -3333,7 +3358,7 @@ func boolToInteger[T constraints.Integer](
 	var dft T
 	for i = 0; i < l; i++ {
 		v, null := from.GetValue(i)
-		if null {
+		if null || selectList.Contains(i) {
 			if err := to.Append(dft, true); err != nil {
 				return err
 			}
@@ -7569,7 +7594,7 @@ func strToBit(
 			// Provenance restores their source conversion category;
 			// SQL strings containing the same characters retain byte-string semantics.
 			kind := from.GetSourceVector().GetPrepareParamKind()
-			if kind != vector.PrepareParamNone {
+			if !kind.IsString() {
 				input := string(v)
 				var value uint64
 				var inRange bool

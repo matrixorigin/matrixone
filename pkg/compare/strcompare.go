@@ -17,7 +17,9 @@ package compare
 import (
 	"bytes"
 
+	"github.com/matrixorigin/matrixone/pkg/common/collation"
 	"github.com/matrixorigin/matrixone/pkg/container/nulls"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
@@ -53,6 +55,17 @@ func (c *strCompare) Compare(veci, vecj int, vi, vj int64) int {
 	cmp := nullsCompare(n0, n1, c.nullsLast)
 	if cmp != 0 {
 		return cmp - nullsCompareFlag
+	}
+	if c.charset == types.CharsetUTF8 || c.charset == types.CharsetUTF8MB4Bin {
+		x := c.vs[veci].UnsafeGetStringAt(int(vi))
+		y := c.vs[vecj].UnsafeGetStringAt(int(vj))
+		if c.desc {
+			x, y = y, x
+		}
+		if c.charset == types.CharsetUTF8MB4Bin {
+			return collation.CompareUTF8Bin(x, y)
+		}
+		return collation.CompareGeneralCI(x, y)
 	}
 	x := c.vs[veci].GetBytesAt(int(vi))
 	y := c.vs[vecj].GetBytesAt(int(vj))

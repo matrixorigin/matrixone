@@ -997,6 +997,10 @@ func paginationCastConversionSafe(expr *plan.Expr) bool {
 // error that the correlated subquery would not have seen. SUM and AVG, for
 // example, can overflow and therefore are not admitted by this proof.
 func paginationAggregateSafe(expr *plan.Expr) bool {
+	return aggregateHasSafeInputs(expr, paginationExpressionSafe)
+}
+
+func aggregateHasSafeInputs(expr *plan.Expr, safe func(*plan.Expr) bool) bool {
 	if expr == nil || expr.GetF() == nil || expr.GetF().Func == nil {
 		return false
 	}
@@ -1004,7 +1008,7 @@ func paginationAggregateSafe(expr *plan.Expr) bool {
 	switch fn.Func.ObjName {
 	case "count", "starcount", "min", "max":
 		for _, arg := range fn.Args {
-			if !paginationExpressionSafe(arg) {
+			if !safe(arg) {
 				return false
 			}
 		}

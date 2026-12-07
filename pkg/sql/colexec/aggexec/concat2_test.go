@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -388,6 +389,86 @@ func TestGroupConcatGroupedDistinctSpillAndCancellation(t *testing.T) {
 	value.Free(mp)
 	key.Free(mp)
 	cancelExec.Free()
+	require.Zero(t, mp.CurrNB())
+}
+
+func TestGroupConcatDistinctUsesStringCollation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ordered bool
+		spill   bool
+		want    string
+	}{
+		{name: "unordered", want: "A,B"},
+		{name: "ordered", ordered: true, want: "a,B"},
+		{name: "ordered_spill", ordered: true, spill: true, want: "a,B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mpool.MustNewZero()
+			textType := types.T_varchar.ToType()
+			textType.Charset = types.CharsetUTF8
+			info := multiAggInfo{aggID: 97, distinct: true, argTypes: []types.Type{textType}, retType: types.T_text.ToType(), emptyNull: true}
+			if tc.ordered {
+				info.argTypes = append(info.argTypes, types.T_int64.ToType())
+			}
+			exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+			if tc.ordered {
+				require.NoError(t, exec.SetExtraInformation(testGroupConcatOrderConfig(1, []byte{groupConcatOrderAsc}, ","), 0))
+			}
+			require.NoError(t, exec.GroupGrow(1))
+			if tc.spill {
+				ConfigureGroupConcatH0Spill(exec, 1, context.Background(), func() (*os.File, error) {
+					file, err := os.CreateTemp(t.TempDir(), "group-concat-ci-")
+					if err == nil {
+						err = os.Remove(file.Name())
+					}
+					return file, err
+				}, nil)
+			}
+			values := buildVarlenVec(t, mp, textType, []string{"A", "a", "B", "A"})
+			vectors := []*vector.Vector{values}
+			if tc.ordered {
+				order := vector.NewVec(types.T_int64.ToType())
+				require.NoError(t, vector.AppendFixedList(order, []int64{4, 1, 3, 5}, nil, mp))
+				vectors = append(vectors, order)
+			}
+			for i := range 4 {
+				require.NoError(t, exec.BatchFill(i, []uint64{1}, vectors))
+				if tc.spill {
+					require.NoError(t, exec.spillOrderedState(context.Background()))
+				}
+			}
+			result, err := exec.Flush()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(result[0].GetBytesAt(0)))
+			result[0].Free(mp)
+			for _, vec := range vectors {
+				vec.Free(mp)
+			}
+			exec.Free()
+			require.Zero(t, mp.CurrNB())
+		})
+	}
+}
+
+func TestGroupConcatDistinctCollationAndNumericTuple(t *testing.T) {
+	mp := mpool.MustNewZero()
+	textType := types.T_varchar.ToType()
+	textType.Charset = types.CharsetUTF8
+	info := multiAggInfo{aggID: 97, distinct: true, argTypes: []types.Type{textType, types.T_float64.ToType()}, retType: types.T_text.ToType(), emptyNull: true}
+	exec := newGroupConcatExec(mp, info, ",").(*groupConcatExec)
+	require.NoError(t, exec.GroupGrow(1))
+	values := buildVarlenVec(t, mp, textType, []string{"a", "A", "a", "B"})
+	numbers := vector.NewVec(types.T_float64.ToType())
+	require.NoError(t, vector.AppendFixedList(numbers, []float64{math.Copysign(0, -1), 0, 1, 0}, nil, mp))
+	require.NoError(t, exec.BatchFill(0, []uint64{1, 1, 1, 1}, []*vector.Vector{values, numbers}))
+	result, err := exec.Flush()
+	require.NoError(t, err)
+	require.Equal(t, "a-0,a1,B0", string(result[0].GetBytesAt(0)))
+	result[0].Free(mp)
+	values.Free(mp)
+	numbers.Free(mp)
+	exec.Free()
 	require.Zero(t, mp.CurrNB())
 }
 

@@ -840,14 +840,24 @@ const (
 	IVF_F32_L2_SCORE = 641
 
 	INDEX_PREFIX_FREQUENCIES = 642
-	// 643–654 are already assigned or reserved on main. Keep this ID shared
-	// across branches so persisted expressions remain unambiguous on upgrade.
-	PREFIX_IN_ROW       = 655
-	FUNCTION_END_NUMBER = 656
+
+	// The shared identities must remain consistent across branches.
+	ENUM_GENERAL_CI_KEY        = 653
+	ENUM_GENERAL_CI_COMPARE    = 654
+	PREFIX_IN_ROW              = 655
+	ENUM_PARAM_COMPARE         = 656
+	COLLATION_UTF8_BIN_KEY     = 657
+	COLLATION_UTF8_BIN_COMPARE = 658
+	FUNCTION_END_NUMBER        = 659
 )
 
 // functionIdRegister is what function we have registered already.
 var functionIdRegister = map[string]int32{
+	"_enum_general_ci_key":         ENUM_GENERAL_CI_KEY,
+	"_enum_general_ci_compare":     ENUM_GENERAL_CI_COMPARE,
+	"_enum_param_compare":          ENUM_PARAM_COMPARE,
+	"_collation_utf8_bin_key":      COLLATION_UTF8_BIN_KEY,
+	"_collation_utf8_bin_compare":  COLLATION_UTF8_BIN_COMPARE,
 	"_check_async_datalink_source": CHECK_ASYNC_DATALINK_SOURCE,
 	"_enum_display_to_index":       ENUM_DISPLAY_TO_INDEX,
 	"_index_prefix_frequencies":    INDEX_PREFIX_FREQUENCIES,

@@ -20,6 +20,7 @@ import (
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/hashmap/keycodec"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
@@ -252,6 +253,11 @@ func scalarResultMayChangeWhenRepeated(expr *plan.Expr) bool {
 		}
 		return false
 	case *plan.Expr_F:
+		// The binder's fixed-domain ENUM/SET display wrapper is deterministic
+		// for the same stored column, even though its overload cannot be folded.
+		if mysqlSpecialDisplayColumn(expr) != nil {
+			return false
+		}
 		// CannotFold covers per-evaluation changes. IsRealTimeRelated only
 		// prevents PREPARE-time folding; statement-stable results such as NOW()
 		// remain reusable for the same row within the statement.
@@ -527,9 +533,24 @@ func (builder *QueryBuilder) flattenSubquery(
 			pagination = nil
 		}
 	}
-	subID, preds, err := builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, pagination, byteKeyBoundary, preserveBoundary)
-	if err != nil {
-		return 0, nil, err
+	var preds []*plan.Expr
+	if builder.hasCorrelatedSet && subCtx.isCorrelated && pagination == nil && !hasScalarPagination {
+		if root, result, err := builder.flattenCorrelatedUnionExists(nodeID, subID, subquery.Typ, ctx); result != nil || err != nil {
+			return root, result, err
+		}
+		identity, err := builder.partitionCorrelatedSet(nodeID, subID, ctx)
+		if err != nil {
+			return 0, nil, err
+		}
+		if identity != nil {
+			preds = []*plan.Expr{identity}
+		}
+	}
+	if len(preds) == 0 {
+		subID, preds, err = builder.pullupCorrelatedPredicates(subID, subCtx, subquery.Typ, true, pagination, byteKeyBoundary, preserveBoundary)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 	if pagination != nil {
 		var lifted *plan.Expr
@@ -1072,6 +1093,20 @@ func scalarSpecialValueConversion(expr *plan.Expr, id, overloadIndex int32) bool
 		return false
 	}
 	switch id {
+	case function.ENUM_DISPLAY_TO_INDEX:
+		if overloadIndex != 0 || len(f.Args) != 3 || !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != value.Sval {
+			return false
+		}
+		encoding := f.Args[2]
+		if encoding == nil || types.T(encoding.Typ.Id) != types.T_int64 {
+			return false
+		}
+		tag := encoding.GetLit()
+		if tag == nil || tag.Isnull || tag.Src != nil {
+			return false
+		}
+		v, ok := tag.Value.(*plan.Literal_I64Val)
+		return ok && v.I64Val == int64(expr.Typ.EnumEncoding) && mysqlSpecialOrderTypeReversible(&expr.Typ)
 	case function.CAST_VALUE_TO_INDEX:
 		if !isEnumPlanType(&expr.Typ) || expr.Typ.Enumvalues != value.Sval {
 			return false
@@ -1371,7 +1406,7 @@ func (builder *QueryBuilder) restoreAggregateEmptyResult(
 	aggregate *plan.Expr,
 	aggregateName string,
 ) (*plan.Expr, error) {
-	kind := aggexec.GetEmptyResultKind(aggregate.GetF().Func.Obj)
+	kind := aggexec.GetEmptyResultKind(aggregate.GetF().Func.Obj & function.DistinctMask)
 	if kind == aggexec.EmptyResultNull {
 		return aggregateExpr, nil
 	}
@@ -2400,6 +2435,25 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	var preds []*plan.Expr
 	var err error
 
+	isUnion := node.NodeType == plan.Node_UNION || node.NodeType == plan.Node_UNION_ALL
+	var unionPreds [][]*plan.Expr
+	var ungroupedAggregate bool
+	if isUnion {
+		unionPreds = make([][]*plan.Expr, len(node.Children))
+		if ctx != nil && ctx.isCorrelated {
+			for _, childID := range node.Children {
+				if !builder.hasUngroupedAggregate(childID) {
+					continue
+				}
+				// A missing scalar input represents one NULL aggregate result.
+				// UNION DISTINCT collapses those NULLs; UNION ALL does not.
+				nullOnEmpty := subqueryType == plan.SubqueryRef_SCALAR && node.NodeType == plan.Node_UNION &&
+					int(childID) < len(builder.ctxByNode) && builder.ctxByNode[childID] != nil &&
+					scalarAggregateResultReturnsNullOnEmpty(builder.ctxByNode[childID])
+				ungroupedAggregate = ungroupedAggregate || !nullOnEmpty
+			}
+		}
+	}
 	var subPreds []*plan.Expr
 	for i, childID := range node.Children {
 		childIsSubqueryRoot := isSubqueryRoot && len(node.Children) == 1 &&
@@ -2410,7 +2464,17 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 			return 0, nil, err
 		}
 
-		preds = append(preds, subPreds...)
+		if isUnion {
+			unionPreds[i] = subPreds
+		} else {
+			preds = append(preds, subPreds...)
+		}
+	}
+	if isUnion {
+		preds, err = builder.pullupThroughUnion(node, unionPreds, ungroupedAggregate)
+		if err != nil {
+			return 0, nil, err
+		}
 	}
 
 	switch node.NodeType {
@@ -2474,6 +2538,119 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 	return nodeID, preds, err
 }
 
+func (builder *QueryBuilder) hasUngroupedAggregate(nodeID int32) bool {
+	node := builder.qry.Nodes[nodeID]
+	if node.NodeType == plan.Node_AGG && len(node.GroupBy) == 0 {
+		return true
+	}
+	for _, child := range node.Children {
+		if builder.hasUngroupedAggregate(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// pullupThroughUnion carries correlation keys through both inputs. Comparing
+// the remapped predicates proves that one join condition applies to both while
+// keeping the operands, their values, and their evaluation independent.
+func (builder *QueryBuilder) pullupThroughUnion(node *plan.Node, inputs [][]*plan.Expr, ungroupedAggregate bool) ([]*plan.Expr, error) {
+	if len(inputs) == 2 && len(inputs[0]) == 0 && len(inputs[1]) == 0 {
+		return nil, nil
+	}
+	unsupported := func() error {
+		return moerr.NewNYI(builder.GetContext(), "correlated UNION with incompatible predicates or keys")
+	}
+	if len(node.Children) != 2 || len(node.BindingTags) != 1 || len(inputs) != 2 ||
+		len(inputs[0]) == 0 || len(inputs[0]) != len(inputs[1]) || ungroupedAggregate {
+		return nil, unsupported()
+	}
+	left, right := builder.qry.Nodes[node.Children[0]], builder.qry.Nodes[node.Children[1]]
+	baseWidth := len(node.ProjectList)
+	if len(left.BindingTags) == 0 || len(right.BindingTags) == 0 ||
+		len(left.ProjectList) != len(right.ProjectList) || len(left.ProjectList) <= baseWidth {
+		return nil, unsupported()
+	}
+	for i := baseWidth; i < len(left.ProjectList); i++ {
+		if !correlatedSetHashKey(&left.ProjectList[i].Typ) ||
+			!equalPlanType(&left.ProjectList[i].Typ, &right.ProjectList[i].Typ) {
+			return nil, unsupported()
+		}
+	}
+	used := make(map[int32]struct{}, len(left.ProjectList)-baseWidth)
+	remap := func(expr *plan.Expr, inputTag int32) (*plan.Expr, bool) {
+		if !correlatedSetEquality(expr) {
+			return nil, false
+		}
+		copy := DeepCopyExpr(expr)
+		fn := copy.GetF()
+		if fn.Func.ObjName == "istrue" {
+			fn = fn.Args[0].GetF()
+		}
+		if !hasCorrCol(fn.Args[0]) {
+			fn.Args[0], fn.Args[1] = fn.Args[1], fn.Args[0]
+		}
+		ok := true
+		_ = visitPlanExprTree(copy, func(e *plan.Expr) error {
+			if col := e.GetCol(); col != nil {
+				if col.RelPos != inputTag || col.ColPos < int32(baseWidth) || int(col.ColPos) >= len(left.ProjectList) {
+					ok = false
+					return nil
+				}
+				used[col.ColPos] = struct{}{}
+				col.RelPos, col.Name = node.BindingTags[0], ""
+			}
+			return nil
+		})
+		return copy, ok
+	}
+	common := make([]*plan.Expr, len(inputs[0]))
+	for i := range common {
+		leftPred, leftOK := remap(inputs[0][i], left.BindingTags[0])
+		rightPred, rightOK := remap(inputs[1][i], right.BindingTags[0])
+		if !leftOK || !rightOK || !proto.Equal(leftPred, rightPred) {
+			return nil, unsupported()
+		}
+		common[i] = leftPred
+	}
+	if len(used) != len(left.ProjectList)-baseWidth {
+		return nil, unsupported()
+	}
+	for i := baseWidth; i < len(left.ProjectList); i++ {
+		typ := setOperationOutputType(node.NodeType, left.ProjectList[i].Typ, right.ProjectList[i].Typ)
+		node.ProjectList = append(node.ProjectList, GetColExpr(typ, left.BindingTags[0], int32(i)))
+	}
+	return common, nil
+}
+
+func correlatedSetEquality(expr *plan.Expr) bool {
+	if expr == nil || scalarResultMayChangeWhenRepeated(expr) {
+		return false
+	}
+	fn := expr.GetF()
+	if fn != nil && fn.Func != nil && fn.Func.ObjName == "istrue" && len(fn.Args) == 1 {
+		fn = fn.Args[0].GetF()
+	}
+	if fn == nil || fn.Func == nil || len(fn.Args) != 2 || (fn.Func.ObjName != "=" && !IsEqualFunc(fn.Func.Obj)) {
+		return false
+	}
+	left, right := fn.Args[0], fn.Args[1]
+	if hasCorrCol(right) {
+		left, right = right, left
+	}
+	return hasCorrCol(left) && !exprHasColRef(left) && allCorrColsAtDepthOne(left) &&
+		!hasCorrCol(right) && right.GetCol() != nil && correlatedSetHashKey(&right.Typ) &&
+		keycodec.ExactRuntimeFilterEncodingForPair(makeTypeByPlan2Type(left.Typ), makeTypeByPlan2Type(right.Typ)) != keycodec.ExactRuntimeFilterUnsupported
+}
+
+// Partition keys must have the same equality as the hash codec. The shared
+// codec also canonicalizes floating-point signed zero. ENUM/SET comparisons
+// may use member or collation semantics and need separate provenance.
+func correlatedSetHashKey(typ *plan.Type) bool {
+	return typ != nil && types.T(typ.Id) != types.T_enum && !isSetPlanType(typ) &&
+		keycodec.ExactRuntimeFilterEncodingForPair(makeTypeByPlan2Type(*typ), makeTypeByPlan2Type(*typ)) != keycodec.ExactRuntimeFilterUnsupported
+}
+
 func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node, tag int32, expr *plan.Expr) *plan.Expr {
 	if !hasCorrCol(expr) {
 		switch expr.Expr.(type) {
@@ -2485,6 +2662,13 @@ func (builder *QueryBuilder) pullupThroughAgg(ctx *BindContext, node *plan.Node,
 		}
 
 		colPos := int32(len(node.GroupBy))
+		if len(node.GroupByHashKey) > 0 {
+			// The pulled-up value is a new independent grouping component.
+			node.GroupByHashKey = append(node.GroupByHashKey, colPos)
+		}
+		if len(node.GroupingFlag) > 0 {
+			node.GroupingFlag = append(node.GroupingFlag, true)
+		}
 		node.GroupBy = append(node.GroupBy, expr)
 
 		if colRef, ok := expr.Expr.(*plan.Expr_Col); ok {

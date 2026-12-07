@@ -23,6 +23,16 @@ func comparisonTypeCastRule(left, right types.Type) (bool, types.Type, types.Typ
 	if isDatetimeTimestampComparison(left, right) {
 		return false, left, right
 	}
+	return enumNumericComparisonCastRule(left, right)
+}
+
+func enumNumericComparisonCastRule(left, right types.Type) (bool, types.Type, types.Type) {
+	// MySQL compares an ENUM ordinal with DECIMAL through DOUBLE. This is
+	// separate from explicit integer casts and from arithmetic result typing.
+	if (left.Oid == types.T_enum && right.Oid.IsDecimal()) ||
+		(right.Oid == types.T_enum && left.Oid.IsDecimal()) {
+		return true, types.T_float64.ToType(), types.T_float64.ToType()
+	}
 	return fixedTypeCastRule1(left, right)
 }
 
@@ -60,7 +70,7 @@ func equalityTypeCheck(_ []overload, inputs []types.Type) checkResult {
 }
 
 func nullSafeEqualityTypeCheck(_ []overload, inputs []types.Type) checkResult {
-	return comparisonEqualityTypeCheck(inputs, fixedTypeCastRule1)
+	return comparisonEqualityTypeCheck(inputs, enumNumericComparisonCastRule)
 }
 
 func comparisonEqualityTypeCheck(inputs []types.Type, castRule func(types.Type, types.Type) (bool, types.Type, types.Type)) checkResult {

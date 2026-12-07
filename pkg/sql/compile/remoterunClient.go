@@ -110,6 +110,7 @@ func (s *Scope) remoteRun(c *Compile) (sender *messageSenderOnClient, err error)
 
 		return nil, err
 	}
+	sender.warningBatch = s.Proc.GetWarningDiagnosticBatch()
 
 	debugMsg := ""
 	_, sub_sql, exist := fault.TriggerFault("inject_send_pipeline")
@@ -436,7 +437,8 @@ type messageSenderOnClient struct {
 	mp *mpool.MPool
 
 	// anal was used to merge remote-run's cost analysis information.
-	anal *AnalyzeModule
+	anal         *AnalyzeModule
+	warningBatch *process.WarningDiagnosticBatch
 
 	// message sender and its data receiver.
 	streamSender morpc.Stream
@@ -691,9 +693,14 @@ func (sender *messageSenderOnClient) receiveBatch() (bat *batch.Batch, over bool
 			}
 			batchSequence = sequence
 		}
-		if m.IsEndMessage() && len(m.GetAnalyse()) > 0 {
-			if err = sender.dealRemoteTerminal(m.GetAnalyse()); err != nil {
-				return nil, false, err
+		if m.IsEndMessage() {
+			if len(m.GetAnalyse()) == 0 && sender.warningBatch != nil {
+				return nil, false, moerr.NewInvalidStateNoCtx("remote terminal lacks warning diagnostics")
+			}
+			if len(m.GetAnalyse()) > 0 {
+				if err = sender.dealRemoteTerminal(m.GetAnalyse()); err != nil {
+					return nil, false, err
+				}
 			}
 		}
 		if info, get := m.TryToGetMoErr(); get {
@@ -916,6 +923,22 @@ func (sender *messageSenderOnClient) dealRemoteTerminal(data []byte) error {
 	var envelope remoteTerminalEnvelope
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return err
+	}
+	if uint64(len(envelope.WarningRecords)) > envelope.WarningTotal || len(envelope.WarningRecords) > int(^uint16(0)) {
+		return moerr.NewInvalidInputNoCtx("invalid remote warning count")
+	}
+	for _, record := range envelope.WarningRecords {
+		if record.Level != "Warning" || len(record.Message) > process.WarningDiagnosticMaxMessageBytes {
+			return moerr.NewInvalidInputNoCtx("invalid remote warning record")
+		}
+	}
+	if envelope.WarningTotal != 0 || len(envelope.WarningExpressions) != 0 {
+		if sender.warningBatch == nil {
+			return moerr.NewInvalidStateNoCtx("unexpected remote warnings")
+		}
+		if !sender.warningBatch.AppendRemoteBatch(envelope.WarningTotal, envelope.WarningRecords, envelope.WarningExpressions) {
+			return moerr.NewInvalidInputNoCtx("invalid remote expression warnings")
+		}
 	}
 	if len(envelope.LocalScope) > 0 {
 		sender.dealRemoteAnalysis(envelope.PhyPlan)

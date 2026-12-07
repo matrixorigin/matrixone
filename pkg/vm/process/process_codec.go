@@ -71,6 +71,11 @@ func (proc *Process) BuildProcessInfo(
 		// path as they do on the coordinating CN.
 		procInfo.StatementRuntimeIgnore = proc.GetStmtProfile().GetStatementIgnore()
 		procInfo.MaxExecutionTimeActive = StatementTimeoutFromContext(proc.Ctx) == StatementTimeoutExecution
+		if warnings := proc.GetWarningDiagnosticBatch(); warnings != nil {
+			procInfo.CollectWarningDiagnostics = true
+			procInfo.WarningRetentionLimit = uint32(warnings.RetentionLimit())
+			procInfo.WarningExpressionCount = warnings.ExpressionCount()
+		}
 		snapshot, err := proc.GetTxnOperator().Snapshot()
 		if err != nil {
 			return procInfo, err

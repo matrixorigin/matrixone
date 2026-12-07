@@ -1,0 +1,109 @@
+drop database if exists enum_comparison_grouping;
+create database enum_comparison_grouping;
+use enum_comparison_grouping;
+set @enum_saved_mode = @@sql_mode;
+set sql_mode = '';
+create table labels(id int primary key, e enum('a','A','') collate utf8mb4_general_ci, g int);
+insert ignore into labels values(1,1,1),(2,2,1),(3,3,1),(4,0,1),(5,null,1);
+select id,e,e+0,e='a',e=binary 'a',e like 'A%',e like binary 'A%' from labels order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  ¦  e = a[-7,1,0]  ¦  e = binary(a)[-7,1,0]  ¦  e like A%[-7,1,0]  ¦  e like binary(A%)[-7,1,0]  𝄀
+1  ¦  a  ¦  1  ¦  1  ¦  1  ¦  1  ¦  0  𝄀
+2  ¦  A  ¦  2  ¦  1  ¦  0  ¦  1  ¦  1  𝄀
+3  ¦    ¦  3  ¦  0  ¦  0  ¦  0  ¦  0  𝄀
+4  ¦    ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  𝄀
+5  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+select id,e in ('missing',1),e not in ('missing',1),e in ('missing',1,null) from labels order by id;
+➤ id[4,32,0]  ¦  e in (missing, 1)[-7,1,0]  ¦  e not in (missing, 1)[-7,1,0]  ¦  e in (missing, 1, null)[-7,1,0]  𝄀
+1  ¦  1  ¦  0  ¦  1  𝄀
+2  ¦  0  ¦  1  ¦  null  𝄀
+3  ¦  0  ¦  1  ¦  null  𝄀
+4  ¦  0  ¦  1  ¦  null  𝄀
+5  ¦  null  ¦  null  ¦  null
+select count(distinct e),count(*) from labels;
+➤ count(distinct e)[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+3  ¦  5
+select count(*) from (select e from labels group by e) q;
+➤ count(*)[-5,64,0]  𝄀
+4
+select count(*) from (select distinct e from labels) q;
+➤ count(*)[-5,64,0]  𝄀
+4
+select e,e+0,count(*) from labels where id=2 group by e;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  ¦  count(*)[-5,64,0]  𝄀
+A  ¦  2  ¦  1
+select distinct e,e+0 from (select e from labels) q order by e+0;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+null  ¦  null  𝄀
+  ¦  0  𝄀
+a  ¦  1  𝄀
+A  ¦  2  𝄀
+  ¦  3
+select distinct e as x from labels where id>1 order by x+0;
+➤ x[12,-1,0]  𝄀
+null  𝄀
+  𝄀
+A  𝄀
+
+create table copied(e enum('a','A','') collate utf8mb4_general_ci);
+insert into copied select distinct e from labels where id>1;
+select e,e+0 from copied order by e+0;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+null  ¦  null  𝄀
+  ¦  0  𝄀
+A  ¦  2  𝄀
+  ¦  3
+truncate copied;
+insert into copied select distinct e from labels where id>1 group by e;
+select e,e+0 from copied order by e+0;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+null  ¦  null  𝄀
+  ¦  0  𝄀
+A  ¦  2  𝄀
+  ¦  3
+truncate copied;
+insert into copied select e from (select distinct e from labels where id>1 group by e) q;
+select e,e+0 from copied order by e+0;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+null  ¦  null  𝄀
+  ¦  0  𝄀
+A  ¦  2  𝄀
+  ¦  3
+select count(*) from (select e from labels where id in (3,4) union select e from labels where id in (3,4)) q;
+➤ count(*)[-5,64,0]  𝄀
+1
+create table letters(id int primary key, e enum('Red','Green','é') collate utf8mb4_general_ci);
+insert into letters values (1,'Red'),(2,'Green'),(3,'é');
+select id,e='red',e like 'r%',e like binary 'r%',e like binary '_',e like binary '__' from letters order by id;
+➤ id[4,32,0]  ¦  e = red[-7,1,0]  ¦  e like r%[-7,1,0]  ¦  e like binary(r%)[-7,1,0]  ¦  e like binary(_)[-7,1,0]  ¦  e like binary(__)[-7,1,0]  𝄀
+1  ¦  1  ¦  1  ¦  0  ¦  0  ¦  0  𝄀
+2  ¦  0  ¦  0  ¦  0  ¦  0  ¦  0  𝄀
+3  ¦  0  ¦  0  ¦  0  ¦  0  ¦  1
+create table update_src(id int primary key, e enum('c','a','b'));
+create table update_dst(id int primary key, e enum('a','b','c'), key ix(e));
+insert into update_src values (1,'a'),(2,null);
+insert into update_dst values (1,'b'),(2,'c');
+update update_dst d join update_src s on d.id=s.id set d.e=s.e;
+select id,e,e+0 from update_dst order by id;
+➤ id[4,32,0]  ¦  e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+1  ¦  a  ¦  1  𝄀
+2  ¦  null  ¦  null
+select id,e+0,e/2,2/e,e div 2,2 div e from update_dst order by id;
+➤ id[4,32,0]  ¦  e + 0[-5,64,0]  ¦  e / 2[8,54,0]  ¦  2 / e[8,54,0]  ¦  e div 2[-5,64,0]  ¦  2 div e[-5,64,0]  𝄀
+1  ¦  1  ¦  0.5  ¦  2.0  ¦  0  ¦  2  𝄀
+2  ¦  null  ¦  null  ¦  null  ¦  null  ¦  null
+create table default_one(e enum('T','E') default 1);
+create table default_two(e enum('T','E') default 2);
+insert into default_one values(default);
+insert into default_two values(default);
+select e,e+0 from default_one;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+T  ¦  1
+select e,e+0 from default_two;
+➤ e[12,-1,0]  ¦  e + 0[-5,64,0]  𝄀
+E  ¦  2
+create table default_invalid(e enum('T','E') default '1');
+Invalid default value for 'e'
+create table default_invalid(e enum('T','E') default '2');
+Invalid default value for 'e'
+set sql_mode=@enum_saved_mode;
+drop database enum_comparison_grouping;

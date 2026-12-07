@@ -49,6 +49,9 @@ func TestEnumCollationMemberLookup(t *testing.T) {
 		{"legacy folded", EnumMembers{"a", "A"}, "A", EnumCollationLegacy, 1, false},
 		{"legacy Unicode 15 exact", EnumMembers{"xɤ", "xꟋ"}, "xꟋ", EnumCollationLegacy, 2, false},
 		{"legacy Unicode 15 folded", EnumMembers{"xɤ", "xꟋ"}, "XꟋ", EnumCollationLegacy, 2, false},
+		{"legacy ASCII Kelvin fold", EnumMembers{"K"}, "k", EnumCollationLegacy, 1, false},
+		{"legacy ASCII long S fold", EnumMembers{"ſ"}, "s", EnumCollationLegacy, 1, false},
+		{"legacy long ASCII fold", EnumMembers{strings.Repeat("a", 65)}, strings.Repeat("A", 65), EnumCollationLegacy, 1, false},
 		{"unknown collation", EnumMembers{"a"}, "a", 257, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -119,13 +122,52 @@ func TestCollatedEnumNumericOverflowBeforeNarrowing(t *testing.T) {
 	_, err = index.Parse("65537 ")
 	require.Error(t, err)
 
-	// Identity zero retains the existing legacy conversion behavior.
+	// A new assignment to a released domain cannot wrap an out-of-range ordinal.
 	legacy := EnumMembers{"a", "b"}
-	value, err := legacy.ParseCollated("65537", EnumCollationLegacy)
+	lookup, err := NewEnumLookup(legacy, EnumCollationLegacy, false)
 	require.NoError(t, err)
-	require.Equal(t, Enum(1), value)
+	_, err = lookup.Parse("65537")
+	require.Error(t, err)
 	_, err = legacy.ParseCollated("65537 ", EnumCollationLegacy)
 	require.Error(t, err)
+}
+
+func TestEnumNumericTextUsesDecimalOrdinal(t *testing.T) {
+	members := EnumMembers{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"}
+	for _, identity := range []uint32{EnumCollationLegacy, EnumCollationUTF8Bin, EnumCollationGeneralCI} {
+		indexed, err := NewEnumLookup(members, identity, true)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			text string
+			want Enum
+			bad  bool
+		}{
+			{"1", 1, false}, {"01", 1, false}, {"08", 8, false}, {"+1", 1, false},
+			{" 1 ", 1, false}, {"    1", 1, false}, {"     1", 0, true},
+			{"0", 0, false}, {"-0", 0, false}, {"00000", 0, false},
+			{"-0000", 0, false}, {"+0000", 0, false},
+			{"000001", 0, true}, {"1\t", 0, true}, {"\t1", 1, false},
+			{"0x1", 0, true}, {"0x8", 0, true}, {"0b1", 0, true},
+			{"1_0", 0, true}, {"1.0", 0, true}, {"1e0", 0, true},
+			{"+", 0, true}, {"  ", 0, true}, {"1 2", 0, true}, {"1\n", 0, true},
+			{"\u00a01", 0, true}, {"００１", 0, true}, {"65537", 0, true}, {"99999", 0, true},
+		} {
+			got, err := members.ParseCollated(tc.text, identity)
+			indexedGot, indexedErr := indexed.Parse(tc.text)
+			withoutError, ok := indexed.TryParse(tc.text)
+			require.Equal(t, !tc.bad, ok, "try identity=%d input=%q", identity, tc.text)
+			if tc.bad {
+				require.Error(t, err, "identity=%d input=%q", identity, tc.text)
+				require.Error(t, indexedErr, "indexed identity=%d input=%q", identity, tc.text)
+			} else {
+				require.NoError(t, err, "identity=%d input=%q", identity, tc.text)
+				require.Equal(t, tc.want, got, "identity=%d input=%q", identity, tc.text)
+				require.NoError(t, indexedErr, "indexed identity=%d input=%q", identity, tc.text)
+				require.Equal(t, tc.want, indexedGot, "indexed identity=%d input=%q", identity, tc.text)
+				require.Equal(t, tc.want, withoutError, "try identity=%d input=%q", identity, tc.text)
+			}
+		}
+	}
 }
 
 // Include index construction in every batch, as the expression evaluator does.

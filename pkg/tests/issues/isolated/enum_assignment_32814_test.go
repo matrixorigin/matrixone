@@ -16,6 +16,7 @@ package isolated
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -23,19 +24,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/cdc"
 	"github.com/matrixorigin/matrixone/pkg/clusterservice"
+	moruntime "github.com/matrixorigin/matrixone/pkg/common/runtime"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/embed"
-	"github.com/matrixorigin/matrixone/pkg/objectio"
+	"github.com/matrixorigin/matrixone/pkg/frontend"
+	pblock "github.com/matrixorigin/matrixone/pkg/pb/lock"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/queryservice"
 	"github.com/matrixorigin/matrixone/pkg/tools/checkpointtool"
-	"github.com/matrixorigin/matrixone/pkg/util/fault"
 	metricv2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -165,6 +170,26 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 	mk(t, "seed", src)
 	exec(t, "insert into seed values(1,1),(2,2)")
 	require.Equal(t, seeds, read(t, "seed"), "numeric input seeds both stored ordinals independently of text lookup")
+	t.Run("prepared comparison retains parameter type", func(t *testing.T) {
+		for _, query := range []string{
+			"select count(*) from seed where e=?",
+			"select count(*) from (select e from seed) q where e=?",
+		} {
+			t.Run(query, func(t *testing.T) {
+				stmt, err := conn.PrepareContext(ctx, query)
+				require.NoError(t, err)
+				defer stmt.Close()
+				for _, tc := range []struct {
+					value any
+					want  int
+				}{{int64(1), 1}, {"1", 0}, {"A", 1}, {"a", 1}, {int64(2), 1}, {nil, 0}} {
+					var count int
+					require.NoError(t, stmt.QueryRowContext(ctx, tc.value).Scan(&count), query)
+					require.Equal(t, tc.want, count, "%s parameter %#v", query, tc.value)
+				}
+			})
+		}
+	})
 	t.Run("grouped numeric conversion", func(t *testing.T) {
 		rows, err := conn.QueryContext(ctx, "select e+0 from seed group by e order by 1")
 		require.NoError(t, err)
@@ -693,16 +718,42 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "use pv_retry_b")
 		exec(t, "set sql_mode=''")
 
-		if fault.Enable() {
-			defer fault.Disable()
-		}
-		require.NoError(t, fault.AddFaultPoint(ctx, objectio.FJ_CNNeedRetryError, "1:1::", "echo", 20, "mo_database", false))
-		defer func() {
-			_, err := fault.RemoveFaultPoint(context.Background(), objectio.FJ_CNNeedRetryError)
-			assert.NoError(t, err)
-		}()
+		var connectionID uint32
+		require.NoError(t, conn.QueryRowContext(ctx, "select connection_id()").Scan(&connectionID))
+		provider, ok := c.RawService().(interface {
+			SessionMgr() *queryservice.SessionManager
+		})
+		require.True(t, ok)
+		manager := provider.SessionMgr()
+		require.NotNil(t, manager)
+		testing := moruntime.MustGetTestingContext(c.ServiceID())
+		previous := testing.GetAdjustLockResultFunc()
+		defer testing.SetAdjustLockResultFunc(previous)
+		var injected atomic.Bool
+		testing.SetAdjustLockResultFunc(func(txnID []byte, tableID uint64, result *pblock.Result) {
+			previous(txnID, tableID, result)
+			if tableID != catalog.MO_DATABASE_ID || injected.Load() {
+				return
+			}
+			for _, entry := range manager.GetAllSessions() {
+				ses, ok := entry.(*frontend.Session)
+				if !ok || ses.GetConnectionID() != connectionID {
+					continue
+				}
+				txn := ses.GetTxnHandler().GetTxn()
+				if txn == nil || !bytes.Equal(txn.Txn().ID, txnID) || !injected.CompareAndSwap(false, true) {
+					return
+				}
+				// Force one definition-change retry for this statement's catalog
+				// lock, without affecting concurrent background transactions.
+				result.HasConflict, result.HasPrevCommit, result.TableDefChanged = true, true, true
+				result.Timestamp = txn.SnapshotTS()
+				return
+			}
+		})
 		retriesBefore := testutil.ToFloat64(metricv2.TxnStatementRetryCounter)
 		exec(t, "execute pv_retry_stmt")
+		require.True(t, injected.Load(), "the prepared statement must reach the injected catalog lock")
 		require.GreaterOrEqual(t, testutil.ToFloat64(metricv2.TxnStatementRetryCounter), retriesBefore+1)
 
 		var value, dataType, currentDB string
@@ -912,17 +963,17 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		exec(t, "insert into enum_set_control values(1,'11','11')")
 		var nestedCast, length, concat, mixed int
 		require.NoError(t, conn.QueryRowContext(ctx, "select cast(cast(s as char) as unsigned),length(s)+0,cast(concat(s,'0') as unsigned),cast(concat(e,s,'0') as unsigned) from enum_set_control where id=1").Scan(&nestedCast, &length, &concat, &mixed))
-		require.Equal(t, []int{1, 1, 10, 1110}, []int{nestedCast, length, concat, mixed})
+		require.Equal(t, []int{11, 2, 110, 11110}, []int{nestedCast, length, concat, mixed})
 		stmt, err := conn.PrepareContext(ctx, "select cast(concat(s,?) as unsigned),s+length(s) from enum_set_control where id=1")
 		require.NoError(t, err)
 		defer stmt.Close()
 		for _, tc := range []struct {
 			suffix string
 			want   int
-		}{{"0", 10}, {"1", 11}} {
+		}{{"0", 110}, {"1", 111}} {
 			var result, sum int
 			require.NoError(t, stmt.QueryRowContext(ctx, tc.suffix).Scan(&result, &sum))
-			require.Equal(t, []int{tc.want, 2}, []int{result, sum})
+			require.Equal(t, []int{tc.want, 3}, []int{result, sum})
 		}
 	})
 	t.Run("persisted enum numeric contexts", func(t *testing.T) {
@@ -1538,14 +1589,14 @@ func TestBinaryEnumAssignment32814(t *testing.T) {
 		assert.Equal(t, want, read(t, "bulk_dst"))
 
 		mk(t, "bulk_numeric", "enum('0x2','b','c','d','e','f','g','h','i','j')"+opt)
-		numeric := []witness{{1, "h", "68", 8}, {2, "0x2", "307832", 1}}
+		numeric := []witness{{1, "j", "6A", 10}, {2, "0x2", "307832", 1}}
 		exec(t, "insert into bulk_numeric values(1,'010 '),(2,'0x2 ')")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 		exec(t, "truncate table bulk_numeric")
 		exec(t, "load data inline format='csv', data='1,010 \n2,0x2 \n' into table bulk_numeric fields terminated by ','")
 		require.Equal(t, numeric, read(t, "bulk_numeric"))
 
-		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,08 \n' into table bulk_numeric fields terminated by ','")
+		_, err := conn.ExecContext(ctx, "load data inline format='csv', data='3,10\n4,11 \n' into table bulk_numeric fields terminated by ','")
 		require.Error(t, err)
 		require.Equal(t, numeric, read(t, "bulk_numeric"), "an invalid ordinal rolls back the whole load")
 	})

@@ -509,6 +509,20 @@ type Process struct {
 	Ctx     context.Context
 	Cancel  context.CancelCauseFunc
 	Session Session
+	// warningBatch is borrowed from the current execution generation. The
+	// Compile owns its publication and closes it before a retry can begin.
+	warningBatch atomic.Pointer[WarningDiagnosticBatch]
+}
+
+func (proc *Process) GetWarningDiagnosticBatch() *WarningDiagnosticBatch {
+	if proc == nil {
+		return nil
+	}
+	return proc.warningBatch.Load()
+}
+
+func (proc *Process) SetWarningDiagnosticBatch(batch *WarningDiagnosticBatch) {
+	proc.warningBatch.Store(batch)
 }
 
 type sqlHelper interface {

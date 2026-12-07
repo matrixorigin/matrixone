@@ -1,0 +1,53 @@
+-- ENUM comparisons and equality keys retain the declared collation and ordinal.
+drop database if exists enum_comparison_grouping;
+create database enum_comparison_grouping;
+use enum_comparison_grouping;
+set @enum_saved_mode = @@sql_mode;
+set sql_mode = '';
+
+create table labels(id int primary key, e enum('a','A','') collate utf8mb4_general_ci, g int);
+insert ignore into labels values(1,1,1),(2,2,1),(3,3,1),(4,0,1),(5,null,1);
+select id,e,e+0,e='a',e=binary 'a',e like 'A%',e like binary 'A%' from labels order by id;
+select id,e in ('missing',1),e not in ('missing',1),e in ('missing',1,null) from labels order by id;
+select count(distinct e),count(*) from labels;
+select count(*) from (select e from labels group by e) q;
+select count(*) from (select distinct e from labels) q;
+select e,e+0,count(*) from labels where id=2 group by e;
+select distinct e,e+0 from (select e from labels) q order by e+0;
+select distinct e as x from labels where id>1 order by x+0;
+
+create table copied(e enum('a','A','') collate utf8mb4_general_ci);
+insert into copied select distinct e from labels where id>1;
+select e,e+0 from copied order by e+0;
+truncate copied;
+insert into copied select distinct e from labels where id>1 group by e;
+select e,e+0 from copied order by e+0;
+truncate copied;
+insert into copied select e from (select distinct e from labels where id>1 group by e) q;
+select e,e+0 from copied order by e+0;
+select count(*) from (select e from labels where id in (3,4) union select e from labels where id in (3,4)) q;
+
+create table letters(id int primary key, e enum('Red','Green','é') collate utf8mb4_general_ci);
+insert into letters values (1,'Red'),(2,'Green'),(3,'é');
+select id,e='red',e like 'r%',e like binary 'r%',e like binary '_',e like binary '__' from letters order by id;
+
+create table update_src(id int primary key, e enum('c','a','b'));
+create table update_dst(id int primary key, e enum('a','b','c'), key ix(e));
+insert into update_src values (1,'a'),(2,null);
+insert into update_dst values (1,'b'),(2,'c');
+update update_dst d join update_src s on d.id=s.id set d.e=s.e;
+select id,e,e+0 from update_dst order by id;
+select id,e+0,e/2,2/e,e div 2,2 div e from update_dst order by id;
+
+-- 4.2 accepts numeric ordinal defaults; MySQL 8.0.46 rejects these DDLs.
+create table default_one(e enum('T','E') default 1);
+create table default_two(e enum('T','E') default 2);
+insert into default_one values(default);
+insert into default_two values(default);
+select e,e+0 from default_one;
+select e,e+0 from default_two;
+create table default_invalid(e enum('T','E') default '1');
+create table default_invalid(e enum('T','E') default '2');
+
+set sql_mode=@enum_saved_mode;
+drop database enum_comparison_grouping;

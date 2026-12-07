@@ -698,7 +698,7 @@ func TestCasePreservesEnumStorage(t *testing.T) {
 func TestFramedEnumIndexedBatch(t *testing.T) {
 	proc := testutil.NewProcess(t)
 	payload := "8#3:a,b1:c0:1:e1:f1:g1:h1:i"
-	values := []string{"i", "A,B", "", "2", "0x8", "c", "e", "h"}
+	values := []string{"i", "A,B", "", "2", "08", "c", "e", "h"}
 	ordinals := []types.Enum{8, 1, 3, 2, 8, 2, 4, 7}
 	var domains, inputs []string
 	var tags []int64

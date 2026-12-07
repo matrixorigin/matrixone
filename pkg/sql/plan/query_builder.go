@@ -31,6 +31,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/objectkey"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/internal/sqlcompat"
 	"github.com/matrixorigin/matrixone/pkg/logutil"
@@ -134,6 +135,10 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		}
 	}
 
+	var bindingSetExpression bool
+	if binding, ok := ctx.(interface{ BindingSetExpression() bool }); ok {
+		bindingSetExpression = binding.BindingSetExpression()
+	}
 	return &QueryBuilder{
 		qry: &Query{
 			StmtType: queryType,
@@ -154,6 +159,7 @@ func NewQueryBuilder(queryType plan.Query_StatementType, ctx CompilerContext, is
 		tag2Table:                        make(map[int32]*TableDef),
 		tag2NodeID:                       make(map[int32]int32),
 		isPrepareStatement:               isPrepareStatement,
+		bindingSetExpression:             bindingSetExpression,
 		deleteNode:                       make(map[uint64]int32),
 		skipStats:                        skipStats,
 		optimizationHistory:              make([]string, 0),
@@ -1586,6 +1592,10 @@ func (builder *QueryBuilder) remapAllColRefs(nodeID int32, step int32, colRefCnt
 				remapping.addColRef([2]int32{0, int32(i)})
 			}
 			return remapping, nil
+		}
+		if len(node.GroupByHashKey) > 0 {
+			// DISTINCT lowering's positional projection is provisional.
+			node.ProjectList = nil
 		}
 		groupTag := node.BindingTags[0]
 		aggregateTag := node.BindingTags[1]
@@ -3301,11 +3311,14 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 	colRefBool := make(map[[2]int32]bool)
 	sinkColRef := make(map[[2]int32]int)
 
+	builder.applyEnumSetHashKeys()
 	builder.parseOptimizeHints()
 	for i, rootID := range builder.qry.Steps {
 		deferredPoints := make(map[int32]struct{})
 		builder.skipStats = builder.canSkipStats()
-		builder.rewriteDistinctToAGG(rootID)
+		if err = builder.rewriteDistinctToAGG(rootID); err != nil {
+			return nil, err
+		}
 		builder.rewriteEffectlessAggToProject(rootID)
 		rootID = builder.optimizeFilters(rootID, deferredPoints)
 		builder.pushdownLimitToTableScan(rootID)
@@ -3480,6 +3493,10 @@ func (builder *QueryBuilder) createQuery() (*Query, error) {
 			return nil, err
 		}
 	}
+	if builder.hasUntrackedSessionDependency && len(builder.qry.Steps) != 0 {
+		// Contexts without a dependency owner cannot reuse session-bound plans.
+		builder.qry.Nodes[builder.qry.Steps[len(builder.qry.Steps)-1]].NotCacheable = true
+	}
 	return builder.qry, nil
 }
 
@@ -3519,48 +3536,8 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 	if err != nil {
 		return 0, err
 	}
-
-	if len(selectStmts) == 1 {
-		switch sltStmt := selectStmts[0].(type) {
-		case *tree.Select:
-			if sltClause, ok := sltStmt.Select.(*tree.SelectClause); ok {
-				sltClause.Distinct = true
-				return builder.bindSelect(sltStmt, ctx, isRoot)
-			} else {
-				// rewrite sltStmt to select distinct * from (sltStmt) a
-				tmpSltStmt := &tree.Select{
-					Select: &tree.SelectClause{
-						Distinct: true,
-
-						Exprs: []tree.SelectExpr{
-							{Expr: tree.StarExpr()},
-						},
-						From: &tree.From{
-							Tables: tree.TableExprs{
-								&tree.AliasedTableExpr{
-									Expr: &tree.ParenTableExpr{
-										Expr: sltStmt,
-									},
-									As: tree.AliasClause{
-										Alias: "a",
-									},
-								},
-							},
-						},
-					},
-					Limit:   astLimit,
-					OrderBy: astOrderBy,
-				}
-				return builder.bindSelect(tmpSltStmt, ctx, isRoot)
-			}
-
-		case *tree.SelectClause:
-			if !sltStmt.Distinct {
-				sltStmt.Distinct = true
-			}
-			return builder.bindSelect(&tree.Select{Select: sltStmt, Limit: astLimit, OrderBy: astOrderBy}, ctx, isRoot)
-		}
-	}
+	identicalUnion := len(selectStmts) == 2 && len(unionTypes) == 1 && unionTypes[0] == plan.Node_UNION &&
+		tree.String(selectStmts[0], dialect.MYSQL) == tree.String(selectStmts[1], dialect.MYSQL)
 
 	// build selects
 	var projectTypList [][]types.Type
@@ -3586,6 +3563,23 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		}
 		if subCtx.isCorrelated {
 			ctx.isCorrelated = true
+			builder.hasCorrelatedSet = true
+		}
+		// A DISTINCT subquery can expose a stored ENUM/SET representative so
+		// its parent can retain the special type. Set operands, however, must
+		// enter type coercion with their SQL display values, just like ordinary
+		// projections. Keep the raw value inside that expression for the cases
+		// where the set result retains the special type.
+		for i, expr := range subCtx.results {
+			if !isEnumOrSetPlanType(&expr.Typ) {
+				continue
+			}
+			display, displayErr := makeEnumOrSetDisplayValue(builder.GetContext(), expr)
+			if displayErr != nil {
+				return 0, displayErr
+			}
+			subCtx.results[i] = display
+			builder.qry.Nodes[nodeID].ProjectList[i] = display
 		}
 
 		if idx == 0 {
@@ -3681,10 +3675,29 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				targetArgType = types.T_blob.ToType()
 			}
 			targetType = makePlan2Type(&targetArgType)
+			var setCollation stringCollation
+			var hasSetCollation bool
+			if targetArgType.Oid.IsMySQLString() {
+				branches := make([]*Expr, len(subCtxList))
+				for i, branch := range subCtxList {
+					branches[i] = branch.results[columnIdx]
+				}
+				setCollation, hasSetCollation = stringComparisonCollation(branches, nil)
+				if hasSetCollation {
+					setCollation.apply(&targetType)
+				}
+			}
 
 			for idx, tmpID := range nodes {
+				node := builder.qry.Nodes[tmpID]
+				if hasSetCollation {
+					converted, convertErr := coerceWeakerBinaryStrings(builder.GetContext(), []*Expr{node.ProjectList[columnIdx]}, setCollation)
+					if convertErr != nil {
+						return 0, convertErr
+					}
+					node.ProjectList[columnIdx] = converted[0]
+				}
 				if !argsType[idx].Eq(targetArgType) {
-					node := builder.qry.Nodes[tmpID]
 					if argsType[idx].Oid == types.T_any {
 						node.ProjectList[columnIdx].Typ = targetType
 					} else {
@@ -3693,6 +3706,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 							return 0, err
 						}
 					}
+				}
+				if hasSetCollation {
+					setCollation.apply(&node.ProjectList[columnIdx].Typ)
 				}
 			}
 		}
@@ -3722,6 +3738,30 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			builder.nameByColRef[[2]int32{thisTag, int32(i)}] = ctx.headings[i]
 		}
 		return projectList
+	}
+
+	// Matching SQL text is only a candidate: both bound operands must also be
+	// repeatable and have the same DISTINCT and UNION equality semantics.
+	repeatableUnion := identicalUnion && builder.canReuseRepeatableUnionInputs(nodes[0], nodes[1])
+	reuseUnionInput := repeatableUnion && builder.unionDistinctHasMatchingEquality(nodes[0], nodes[1])
+	if repeatableUnion && subCtxList[0].hasSingleRow && astLimit == nil && len(astOrderBy) == 0 &&
+		astRankOption == nil && groupingOrderResolve == nil && !distinct && hiddenResultLen == 0 {
+		source := subCtxList[0]
+		sameResultType := true
+		for i := range source.results {
+			if source.mysqlSpecialOrderTypeForProject(int32(i)) != nil {
+				sameResultType = false
+				break
+			}
+		}
+		if sameResultType {
+			// A singleton input is already distinct. Keep its original bind
+			// context so scalar aggregate empty-input behavior remains owned by
+			// that plan.
+			ctx.projects, ctx.results = source.projects, source.results
+			ctx.hasSingleRow, ctx.isCorrelated = source.hasSingleRow, source.isCorrelated
+			return nodes[0], nil
+		}
 	}
 
 	// build intersect node first.  because intersect has higher precedence then UNION and MINUS
@@ -3757,7 +3797,21 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 
 	// build UNION/MINUS node one by one
 	lastNodeID := newNodes[0]
-	for i := 1; i < len(newNodes); i++ {
+	var reusedOutputID int32
+	if reuseUnionInput {
+		// Materialize the set result's type before DISTINCT. A branch expression
+		// can retain an ENUM ordinal even when UNION itself produces text.
+		lastTag = builder.genNewBindTag()
+		inputTag := builder.qry.Nodes[nodes[0]].BindingTags[0]
+		reusedOutputID = builder.appendNode(&plan.Node{
+			NodeType:    plan.Node_PROJECT,
+			Children:    []int32{nodes[0]},
+			BindingTags: []int32{lastTag},
+			ProjectList: getProjectList(plan.Node_UNION, nodes[0], nodes[1], inputTag, lastTag),
+		}, ctx)
+		lastNodeID = builder.appendDistinctNode(ctx, reusedOutputID)
+	}
+	for i := 1; i < len(newNodes) && !reuseUnionInput; i++ {
 		utIdx := i - 1
 		lastTag = builder.genNewBindTag()
 		leftNodeTag := builder.qry.Nodes[lastNodeID].BindingTags[0]
@@ -3788,6 +3842,9 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 		builder.nameByColRef[[2]int32{ctx.projectTag, int32(i)}] = v
 	}
 	setOutputProjectList := builder.qry.Nodes[lastNodeID].ProjectList
+	if reuseUnionInput {
+		setOutputProjectList = builder.qry.Nodes[reusedOutputID].ProjectList
+	}
 	for i, expr := range setOutputProjectList {
 		ctx.projects = append(ctx.projects, &plan.Expr{
 			Typ: expr.Typ,
@@ -3799,11 +3856,10 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 			},
 		})
 	}
-	// A set-operation result keeps ENUM/SET definition-order provenance only
-	// when every non-NULL branch is the same pure display contract. A literal
-	// NULL is neutral because it cannot introduce a competing comparison
-	// contract. Mixed definitions, explicit string casts, and ordinary strings
-	// intentionally clear provenance.
+	// A SQL set operation preserves a special type only when a single branch
+	// supplies it and all other branches are untyped NULLs. Two ENUM/SET
+	// branches merge to a string even if their definitions are identical.
+	// Grouping sets use UNION ALL internally but do not change the SQL type.
 	for colIdx, output := range ctx.projects {
 		if !types.T(output.Typ.Id).IsMySQLString() {
 			continue
@@ -3823,13 +3879,30 @@ func (builder *QueryBuilder) buildUnionWithResultLen(
 				candidate = branchType
 				continue
 			}
-			if !mysqlSpecialOrderTypesCompatible(candidate, branchType) {
+			if groupingOrderResolve == nil || !mysqlSpecialOrderTypesCompatible(candidate, branchType) {
 				compatible = false
 				break
 			}
 		}
 		if compatible && candidate != nil {
 			ctx.setMySQLSpecialOrderType(int32(colIdx), candidate)
+		}
+	}
+	// Set membership owns row equality even when the parent only counts rows.
+	// Carry the logical ENUM ordinal before later projection binding so its
+	// physical equality key does not depend on what the parent selects.
+	hasSetEquality := slices.ContainsFunc(unionTypes, func(op plan.Node_NodeType) bool {
+		return op != plan.Node_UNION_ALL
+	})
+	if groupingOrderResolve == nil && hasSetEquality {
+		for colIdx, output := range ctx.projects {
+			domain := ctx.mysqlSpecialOrderTypeForProject(int32(colIdx))
+			if !isEnumPlanType(domain) {
+				continue
+			}
+			if _, _, err := builder.projectedEnumOrdinal(output, domain); err != nil {
+				return 0, err
+			}
 		}
 	}
 	havingBinder := NewHavingBinder(builder, ctx)
@@ -4326,19 +4399,6 @@ func (builder *QueryBuilder) bindRecursiveCte(
 	builder.qry.Nodes[initLastNodeID].RecursiveCte = false
 
 	projects := builder.qry.Nodes[builder.qry.Nodes[initLastNodeID].Children[0]].ProjectList
-	// A recursive CTE may expose the anchor's ENUM/SET display contract only if
-	// every recursive member preserves the same contract. Capture the anchor
-	// before recursive-member coercion; a literal NULL is neutral, while an
-	// ordinary string expression starts (and keeps) the column incompatible.
-	recursiveOrderTypes := make([]*plan.Type, len(projects))
-	recursiveOrderCompatible := make([]bool, len(projects))
-	for colIdx := range projects {
-		if colIdx < len(initCtx.projects) {
-			recursiveOrderTypes[colIdx] = initCtx.mysqlSpecialOrderTypeForProject(int32(colIdx))
-			recursiveOrderCompatible[colIdx] = recursiveOrderTypes[colIdx] != nil ||
-				isNullLiteralExpr(initCtx.projects[colIdx])
-		}
-	}
 	// recursive statement
 	recursiveLastNodeID := initLastNodeID
 	initSourceStep := int32(len(builder.qry.Steps))
@@ -4374,28 +4434,6 @@ func (builder *QueryBuilder) bindRecursiveCte(
 		if err != nil {
 			return
 		}
-		// Snapshot the recursive member before it is coerced to the anchor's
-		// projection types. A cast inserted below must not be mistaken for proof
-		// that an ordinary string member has the anchor's definition order.
-		for colIdx := range projects {
-			if !recursiveOrderCompatible[colIdx] || colIdx >= len(subCtx.projects) {
-				recursiveOrderCompatible[colIdx] = false
-				continue
-			}
-			memberType := subCtx.mysqlSpecialOrderTypeForProject(int32(colIdx))
-			if memberType == nil {
-				if !isNullLiteralExpr(subCtx.projects[colIdx]) {
-					recursiveOrderCompatible[colIdx] = false
-				}
-				continue
-			}
-			if recursiveOrderTypes[colIdx] == nil {
-				recursiveOrderTypes[colIdx] = memberType
-			} else if !mysqlSpecialOrderTypesCompatible(recursiveOrderTypes[colIdx], memberType) {
-				recursiveOrderCompatible[colIdx] = false
-			}
-		}
-
 		//3.2 add Sink Node on the top of single recursive part
 		recursiveLastNodeID = appendSinkNodeWithTag(builder, subCtx, recursiveLastNodeID, subCtx.sinkTag)
 		builder.qry.Nodes[recursiveLastNodeID].RecursiveCte = true
@@ -4436,15 +4474,11 @@ func (builder *QueryBuilder) bindRecursiveCte(
 			subCtx.headings[i] = string(col)
 		}
 	}
-	// Record every column explicitly, including incompatible columns as nil.
-	// The nil entry is a suppression sentinel: without it, the final binding
-	// would rediscover provenance from the anchor expression alone.
+	// A recursive CTE materializes special-type anchors as strings. Suppress
+	// provenance explicitly so the final binding cannot rediscover it from the
+	// anchor expression.
 	for colIdx := range projects {
-		if recursiveOrderCompatible[colIdx] && recursiveOrderTypes[colIdx] != nil {
-			initCtx.setMySQLSpecialOrderType(int32(colIdx), recursiveOrderTypes[colIdx])
-		} else {
-			initCtx.setMySQLSpecialOrderType(int32(colIdx), nil)
-		}
+		initCtx.setMySQLSpecialOrderType(int32(colIdx), nil)
 	}
 
 	// union all statement
@@ -4883,6 +4917,23 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 	if resultLen, notCacheable, err = builder.bindProjection(ctx, projectionBinder, selectList, notCacheable); err != nil {
 		return
 	}
+	if builder.bindingSetExpression {
+		for _, expr := range ctx.projects {
+			if domain, ok := expressionStringCollation(expr); ok && needsConnectionCollation(expr, domain.rank) {
+				domain, _ = expressionStringCollationForComparison(expr, ctx, uint32(projectionBinder.connectionStringCollation()))
+				domain.apply(&expr.Typ)
+
+			}
+		}
+	} else if isRoot && builder.qry.StmtType == plan.Query_SELECT && builder.isPrepareStatement {
+		for _, expr := range ctx.projects {
+			if v := expr.GetV(); v != nil && v.ValueKindBound && vector.PrepareParamKind(v.ValueKind) == vector.PrepareParamDecimal {
+				// A top-level DECIMAL variable returns its current text.
+				// Scalar subqueries and assignments materialize the bound domain.
+				expr.Typ = makeSimplePlan2Type(types.T_text)
+			}
+		}
+	}
 
 	// bind TIME WINDOW
 	var fillType plan.Node_FillType
@@ -4991,6 +5042,15 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 		}
 	}
 
+	// Preserve the representative ENUM ordinal across a DISTINCT subquery.
+	if ctx.isDistinct && !isRoot && !ctx.normalizeGroupingSetDistinct {
+		for i := 0; i < resultLen; i++ {
+			if _, _, err = distinctEnumRawProject(ctx, int32(i)); err != nil {
+				return
+			}
+		}
+	}
+
 	// append PROJECT node
 	if ctx.normalizeGroupingSetDistinct {
 		nodeID, err = builder.appendGroupingSetDistinctProjectionNode(ctx, nodeID, resultLen, notCacheable)
@@ -5030,7 +5090,7 @@ func (builder *QueryBuilder) bindSelect(stmt *tree.Select, ctx *BindContext, isR
 
 	// append result PROJECT node
 	if builder.qry.Nodes[nodeID].NodeType != plan.Node_PROJECT {
-		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag)
+		nodeID = builder.appendResultProjectionNode(ctx, nodeID, resultLen, resultSourceTag, !isRoot)
 	} else {
 		ctx.results = ctx.projects
 	}
@@ -7902,6 +7962,15 @@ func (builder *QueryBuilder) rewriteMySQLSpecialOrderByExpr(ctx *BindContext, ex
 	}
 
 	projectExpr := ctx.projects[col.ColPos]
+	if ctx.isDistinct {
+		pos, ok, err := distinctEnumRawProject(ctx, col.ColPos)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return GetColExpr(ctx.projects[pos].Typ, ctx.projectTag, pos), nil
+		}
+	}
 	var orderKeyExpr *plan.Expr
 	if isEnumOrSetDisplayValueExpr(projectExpr) {
 		fn := projectExpr.GetF()
@@ -8132,14 +8201,47 @@ func (builder *QueryBuilder) appendAggNode(
 		return
 	}
 
+	groups := ctx.groups
+	groupingFlags := ctx.groupingFlag
+	var hashKeys []int32
+	var physical []*plan.Expr
+	for i, expr := range groups {
+		if i < len(groupingFlags) && !groupingFlags[i] {
+			continue
+		}
+		key, ok, keyErr := PhysicalEqualityKey(builder.GetContext(), expr)
+		if keyErr != nil {
+			err = keyErr
+			return
+		}
+		if ok && key != expr {
+			if physical == nil {
+				physical = slices.Clone(groups)
+			}
+			physical[i] = key
+		}
+	}
+	if physical != nil {
+		groups, hashKeys, err = CompactPhysicalGroupKeys(groups, physical)
+		if err != nil {
+			return
+		}
+		if len(groupingFlags) > 0 && len(groups) > len(ctx.groups) {
+			groupingFlags = slices.Clone(groupingFlags)
+			for len(groupingFlags) < len(groups) {
+				groupingFlags = append(groupingFlags, true)
+			}
+		}
+	}
 	nodeID = builder.appendNode(&plan.Node{
-		NodeType:     plan.Node_AGG,
-		Children:     []int32{nodeID},
-		GroupBy:      ctx.groups,
-		GroupingFlag: ctx.groupingFlag,
-		AggList:      ctx.aggregates,
-		BindingTags:  []int32{ctx.groupTag, ctx.aggregateTag},
-		SpillMem:     builder.aggSpillMem,
+		NodeType:       plan.Node_AGG,
+		Children:       []int32{nodeID},
+		GroupBy:        groups,
+		GroupByHashKey: hashKeys,
+		GroupingFlag:   groupingFlags,
+		AggList:        ctx.aggregates,
+		BindingTags:    []int32{ctx.groupTag, ctx.aggregateTag},
+		SpillMem:       builder.aggSpillMem,
 	}, ctx)
 
 	// Plan-level rewrite: count(not_null_col) -> starcount (ObjName + Obj) so compile uses countStarExec.
@@ -8506,9 +8608,13 @@ func (builder *QueryBuilder) appendDistinctOrderProjectionNode(
 	return newNodeID, outputTag, nil
 }
 
-func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32) int32 {
+func (builder *QueryBuilder) appendResultProjectionNode(ctx *BindContext, nodeID int32, resultLen int, sourceTag int32, restoreEnum bool) int32 {
 	for i := 0; i < resultLen; i++ {
-		ctx.results = append(ctx.results, GetColExpr(ctx.projects[i].Typ, sourceTag, int32(i)))
+		pos := int32(i)
+		if raw, ok := ctx.mysqlSpecialRawProjectPositions[pos]; ok && restoreEnum {
+			pos = raw
+		}
+		ctx.results = append(ctx.results, GetColExpr(ctx.projects[pos].Typ, sourceTag, pos))
 	}
 
 	ctx.resultTag = builder.genNewBindTag()
@@ -8656,7 +8762,11 @@ func appendSelectList(
 			}
 		case *tree.NumVal:
 			if expr.ValType == tree.P_null {
-				expr.ValType = tree.P_nulltext
+				// SELECT exposes an untyped NULL as text. Do not rewrite the
+				// caller's AST: it can also be used by SET or a prepared plan.
+				copy := *expr
+				copy.ValType = tree.P_nulltext
+				expr = &copy
 			}
 
 			if selectExpr.As != nil && !selectExpr.As.Empty() {
@@ -10213,6 +10323,11 @@ func (builder *QueryBuilder) addBinding(nodeID int32, alias tree.AliasClause, ct
 		tag := subCtx.rootTag()
 		headings := subCtx.headings
 		projects := subCtx.projects
+		// A DISTINCT subquery can expose a representative storage value instead
+		// of its display projection. Bind its consumers to the emitted type.
+		if subCtx.isDistinct && len(subCtx.mysqlSpecialRawProjectPositions) > 0 && len(subCtx.results) >= len(headings) {
+			projects = subCtx.results
+		}
 
 		if len(alias.Cols) > len(headings) {
 			return moerr.NewSyntaxErrorf(builder.GetContext(), "table %q has %d columns available but %d columns specified", alias.Alias, len(headings), len(alias.Cols))

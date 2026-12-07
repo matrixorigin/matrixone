@@ -13640,6 +13640,68 @@ var supportedOthersBuiltIns = []FuncNew{
 		},
 	},
 
+	{
+		functionId: ENUM_GENERAL_CI_KEY,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCIKey },
+		}},
+	},
+	{
+		functionId: ENUM_GENERAL_CI_COMPARE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumGeneralCICompare },
+		}},
+	},
+	{
+		functionId: ENUM_PARAM_COMPARE,
+		class:      plan.Function_PRODUCE_NULL,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			volatile:   true,
+			args:       []types.T{types.T_enum, types.T_varchar, types.T_varchar, types.T_int64, types.T_int64, types.T_bool, types.T_int64, types.T_int64},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return enumParamCompare },
+		}},
+	},
+	{
+		functionId: COLLATION_UTF8_BIN_KEY,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_varbinary.ToType() },
+			newOp:      func() executeLogicOfOverload { return collationUTF8BinKey },
+		}},
+	},
+	{
+		functionId: COLLATION_UTF8_BIN_COMPARE,
+		class:      plan.Function_STRICT,
+		layout:     STANDARD_FUNCTION,
+		checkFn:    fixedTypeMatch,
+		Overloads: []overload{{
+			overloadId: 0,
+			args:       []types.T{types.T_varchar, types.T_varchar},
+			retType:    func([]types.Type) types.Type { return types.T_int64.ToType() },
+			newOp:      func() executeLogicOfOverload { return collationUTF8BinCompare },
+		}},
+	},
+
 	// function `cast_index_to_value`
 	{
 		functionId: CAST_INDEX_TO_VALUE,
@@ -13778,6 +13840,42 @@ var supportedOthersBuiltIns = []FuncNew{
 				newOp: func() executeLogicOfOverload {
 					return CastIndexValueToIndex
 				},
+			},
+			{
+				overloadId: 2, args: []types.T{types.T_varchar, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[int64] },
+			},
+			{
+				overloadId: 3, args: []types.T{types.T_varchar, types.T_uint64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[uint64] },
+			},
+			{
+				overloadId: 4, args: []types.T{types.T_varchar, types.T_int64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[int64] },
+			},
+			{
+				overloadId: 5, args: []types.T{types.T_varchar, types.T_uint64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[uint64] },
+			},
+			{
+				overloadId: 6, args: []types.T{types.T_varchar, types.T_float64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[float64] },
+			},
+			{
+				overloadId: 7, args: []types.T{types.T_varchar, types.T_float64, types.T_int64},
+				volatile: true, realTimeRelated: true,
+				retType: func([]types.Type) types.Type { return types.T_enum.ToType() },
+				newOp:   func() executeLogicOfOverload { return castNumericToEnum[float64] },
 			},
 		},
 	},
