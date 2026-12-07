@@ -26,6 +26,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1552,6 +1553,74 @@ func TestLocalE2EAppendReadAndTimeTravelCaseReportsInsertFailure(t *testing.T) {
 	result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).appendReadAndTimeTravelCase(context.Background())
 	if result.Status != "failed" || !strings.Contains(result.Error, "write unavailable") {
 		t.Fatalf("expected insert failure, got %+v", result)
+	}
+}
+
+func TestLocalE2EPartialColumnInsertCase(t *testing.T) {
+	const selectSQL = "SELECT id, hidden_key, bucket, amount FROM `ci_db`.`ins4` ORDER BY id"
+	inserts := []string{
+		"INSERT INTO `ci_db`.`ins4` (amount, id, hidden_key, bucket) VALUES (42, 1, 2, 1)",
+		"INSERT INTO `ci_db`.`ins4` (amount, id) VALUES (43, 2)",
+		"INSERT INTO `ci_db`.`ins4` (hidden_key, id) VALUES (9, 3)",
+		"INSERT INTO `ci_db`.`ins4` (id, hidden_key, bucket, amount) VALUES (4, 5, 0, 44)",
+	}
+	for _, tc := range []struct {
+		name       string
+		insertErr  error
+		readErr    error
+		hiddenKey  any
+		wantError  string
+		wantSQLLen int
+	}{
+		{name: "all four rows", wantSQLLen: 6},
+		{name: "partial insert fails", insertErr: errors.New("insert failed"), wantError: "insert failed", wantSQLLen: 3},
+		{name: "readback fails", readErr: errors.New("read failed"), wantError: "read failed", wantSQLLen: 6},
+		{name: "omitted column reads as zero", hiddenKey: 0, wantError: "partial column insert readback mismatch", wantSQLLen: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newLocalE2ESQLMock(t)
+			t.Cleanup(func() { _ = db.Close() })
+			// The case must use its reserved connection for both inserts and readback.
+			db.SetMaxOpenConns(1)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			mock.ExpectExec("^" + regexp.QuoteMeta("CREATE EXTERNAL TABLE `ci_db`.`ins4`")).
+				WillReturnResult(sqlmock.NewResult(0, 0))
+			for i, stmt := range inserts {
+				exec := mock.ExpectExec("^" + regexp.QuoteMeta(stmt) + "$")
+				if i == 1 && tc.insertErr != nil {
+					exec.WillReturnError(tc.insertErr)
+					break
+				}
+				exec.WillReturnResult(sqlmock.NewResult(0, 1))
+			}
+			if tc.insertErr == nil {
+				query := mock.ExpectQuery("^" + regexp.QuoteMeta(selectSQL) + "$")
+				if tc.readErr != nil {
+					query.WillReturnError(tc.readErr)
+				} else {
+					query.WillReturnRows(sqlmock.NewRows([]string{"id", "hidden_key", "bucket", "amount"}).
+						AddRow(1, 2, 1, 42).AddRow(2, tc.hiddenKey, nil, 43).
+						AddRow(3, 9, nil, nil).AddRow(4, 5, 0, 44)).RowsWillBeClosed()
+				}
+			}
+
+			result := (&caseRunner{cfg: localE2ETestConfig(), db: db}).partialColumnInsertCase(ctx)
+			wantStatus := "passed"
+			if tc.wantError != "" {
+				wantStatus = "failed"
+			}
+			if result.Status != wantStatus || result.Error != tc.wantError || len(result.SQL) != tc.wantSQLLen {
+				t.Fatalf("unexpected case result: %+v", result)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("unmet expectations: %v", err)
+			}
+			if inUse := db.Stats().InUse; inUse != 0 {
+				t.Fatalf("case left %d connections in use", inUse)
+			}
+		})
 	}
 }
 
