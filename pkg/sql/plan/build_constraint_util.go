@@ -623,6 +623,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	}
 
 	var astSlt *tree.Select
+	var selectBindCtx *BindContext
 	switch slt := stmt.Rows.Select.(type) {
 	// rewrite 'insert into tbl values (1,1)' to 'insert into tbl select * from (values row(1,1))'
 	case *tree.ValuesClause:
@@ -660,6 +661,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		astSlt = stmt.Rows
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
 		if err != nil {
@@ -671,6 +673,7 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 		astSlt = slt.Select
 
 		subCtx := NewBindContext(builder, bindCtx)
+		selectBindCtx = subCtx
 		subCtx.numericProjectionTypes = insertProjectionTypes(insertColumns, tableDef)
 		info.rootId, err = builder.bindSelect(astSlt, subCtx, false)
 		if err != nil {
@@ -736,8 +739,10 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 	oldProject := append([]*Expr{}, lastNode.ProjectList...)
 
 	insertColToExpr := make(map[string]*Expr)
+	var distinctInputs map[int32]struct{}
 	for i, column := range insertColumns {
 		colIdx := colToIdx[column]
+		target := tableDef.Cols[colIdx].Typ
 		projExpr := &plan.Expr{
 			Typ: oldProject[i].Typ,
 			Expr: &plan.Expr_Col{
@@ -747,8 +752,12 @@ func initInsertStmt(builder *QueryBuilder, bindCtx *BindContext, stmt *tree.Inse
 				},
 			},
 		}
+		projExpr, err = builder.projectedEnumForAssignment(projExpr, target, selectBindCtx, int32(i), info.rootId, &distinctInputs)
+		if err != nil {
+			return false, nil, nil, err
+		}
 		projExpr, err = builder.forceProjectedAssignmentCastExpr(
-			projExpr, oldProject[i], tableDef.Cols[colIdx].Typ, builder.isInsertIgnore)
+			projExpr, oldProject[i], target, builder.isInsertIgnore)
 		if err != nil {
 			return false, nil, nil, err
 		}
@@ -1031,11 +1040,95 @@ func (builder *QueryBuilder) forceAssignmentCastExpr(expr *Expr, targetType Type
 	)
 }
 
+// projectedEnumForAssignment retains a proven ENUM ordinal for consumers that
+// use it numerically. String expressions and set operations that coerce the
+// result to text remain on the display-value path.
+func (builder *QueryBuilder) projectedEnumForAssignment(
+	expr *Expr,
+	target Type,
+	selectCtx *BindContext,
+	pos, rootID int32,
+	distinctInputs *map[int32]struct{},
+) (*Expr, error) {
+	if !isEnumPlanType(&target) &&
+		(selectCtx == nil || !isNumericAssignmentTarget(target) || isSetPlanType(&target)) {
+		return expr, nil
+	}
+	if selectCtx != nil && !isEnumPlanType(selectCtx.mysqlSpecialOrderTypeForProject(pos)) {
+		return expr, nil
+	}
+	if *distinctInputs == nil {
+		*distinctInputs = builder.distinctInputNodes(rootID)
+	}
+	var sourceDomain *plan.Type
+	compatibleSource := func(display *Expr) bool {
+		display = unwrapSpecialDisplayWidening(display)
+		if isNullLiteralExpr(display) {
+			return true
+		}
+		if !isEnumDisplayValueExpr(display) {
+			return false
+		}
+		typ := &display.GetF().Args[1].Typ
+		if sourceDomain == nil {
+			sourceDomain = typ
+			return true
+		}
+		return sameTypeMemberDomain(sourceDomain, typ)
+	}
+	// DISTINCT groups the whole input projection. A hidden ordinal can cross
+	// it only when the visible value uniquely determines its storage value.
+	crossesDistinct := false
+	acceptNode := func(node *plan.Node, _ int32) bool {
+		if _, isDistinctInput := (*distinctInputs)[node.NodeId]; isDistinctInput {
+			crossesDistinct = true
+		}
+		switch node.NodeType {
+		case plan.Node_MINUS, plan.Node_MINUS_ALL, plan.Node_INTERSECT, plan.Node_INTERSECT_ALL:
+			return false
+		case plan.Node_UNION:
+			return selectCtx != nil
+		default:
+			return true
+		}
+	}
+	if !builder.projectedExprMatches(expr, compatibleSource, true, acceptNode, nil) || sourceDomain == nil {
+		// A grouped projection may retain only the display value in the plan
+		// while its binding still proves the ENUM domain. Recover it only if
+		// that display value uniquely identifies the original ordinal.
+		if selectCtx != nil && !isEnumPlanType(&target) && types.T(expr.Typ.Id).IsMySQLString() {
+			if value, ok, err := storedMySQLSpecialNumericProject(builder.GetContext(), selectCtx, expr, pos); err != nil || ok {
+				return value, err
+			}
+		}
+		return expr, nil
+	}
+	var boundary *distinctSpecialStorage
+	if crossesDistinct && !mysqlSpecialOrderTypeReversible(sourceDomain) {
+		boundary = &distinctSpecialStorage{inputs: *distinctInputs, enumType: sourceDomain}
+	}
+	raw, ok, err := builder.materializeProjectedMySQLSpecialStorage(expr, nil, boundary, sourceDomain)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, moerr.NewInternalError(builder.GetContext(), "failed to materialize proven ENUM storage projection")
+	}
+	return raw, nil
+}
+
 func (builder *QueryBuilder) forceProjectedAssignmentCastExpr(
 	expr, sourceExpr *Expr,
 	targetType Type,
 	isIgnore bool,
 ) (*Expr, error) {
+	if expr.Typ.Id == int32(types.T_enum) && targetType.Id == int32(types.T_bit) {
+		var err error
+		expr, err = appendCastBeforeExpr(builder.GetContext(), expr, Type{Id: int32(types.T_uint64)})
+		if err != nil {
+			return nil, err
+		}
+	}
 	if isEnumPlanType(&targetType) && expr.Typ.Id == int32(types.T_enum) && !isEnumPlanType(&expr.Typ) {
 		if sourceType, ok := builder.projectedEnumConversionType(sourceExpr); ok {
 			projected := *expr

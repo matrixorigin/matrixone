@@ -42,7 +42,14 @@ func (b *ProjectionBinder) BindExpr(astExpr tree.Expr, depth int32, isRoot bool)
 	}
 
 	if colPos, ok := b.ctx.groupByAst[astStr]; ok {
-		return b.groupedColumnRef(colPos, 0)
+		value, err := b.groupedColumnRef(colPos, 0)
+		if err != nil || b.numericTargetType == nil || !isEnumPlanType(b.ctx.mysqlSpecialNumericTypeForExpr(value)) {
+			return value, err
+		}
+		if raw, ok, err := storedMySQLSpecialNumericExpr(b.GetContext(), b.ctx, value); err != nil || ok {
+			return raw, err
+		}
+		return nil, newNonReversibleMySQLSpecialOrderError(b.GetContext())
 	}
 
 	if colPos, ok := b.ctx.aggregateByAst[astStr]; ok {

@@ -439,4 +439,10 @@ execute grouped_numeric using @bound;
 2  ¦  1  𝄀
 3  ¦  1
 deallocate prepare grouped_numeric;
+create table grouped_assignment (i int, d double, s varchar(20));
+insert into grouped_assignment select e,e,e from (select e from numeric_labels where id=2 group by e) q;
+select i,d,s from grouped_assignment;
+➤ i[4,32,0]  ¦  d[8,54,0]  ¦  s[12,-1,0]  𝄀
+2  ¦  2.0  ¦  01
+drop table grouped_assignment;
 drop database issue_28687_grouped_numeric;
