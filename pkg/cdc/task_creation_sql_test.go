@@ -62,13 +62,13 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 		return res.GetResult()
 	}
 
-	makePitrResult := func(hours uint64) executor.Result {
+	makePitrResult := func(hours uint8) executor.Result {
 		res := executor.NewMemResult([]types.Type{
-			types.T_uint64.ToType(),
+			types.T_uint8.ToType(),
 			types.T_varchar.ToType(),
 		}, mpool.MustNewZero())
 		res.NewBatchWithRowCount(1)
-		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{hours}))
+		require.NoError(t, executor.AppendFixedRows(res, 0, []uint8{hours}))
 		require.NoError(t, executor.AppendStringRows(res, 1, []string{"h"}))
 		return res.GetResult()
 	}
@@ -180,5 +180,39 @@ func TestValidateTaskSourceEligibilityUsesActiveObjectIdentity(t *testing.T) {
 			return executor.Result{}, nil
 		}, nil)
 		require.NoError(t, ValidateTaskSourceEligibility(ctx, clusterTx, 7, "", tablePtsJSON, "", ""))
+	})
+
+	t.Run("uses unfiltered database scan for mode-2 malformed utf8 name", func(t *testing.T) {
+		malformedDB := string([]byte{'d', 0xe9, 'A'})
+		matchedDB := string([]byte{'d', 0xe9, 'a'})
+		malformedPtsJSON, err := JsonEncode(&PatternTuples{
+			SourceCaseMode: 2,
+			Pts: []*PatternTuple{{
+				Source: PatternTable{Database: malformedDB, Table: CDCPitrGranularity_All},
+				Sink:   PatternTable{Database: "dst_db", Table: CDCPitrGranularity_All},
+			}},
+		})
+		require.NoError(t, err)
+
+		var sawUnfilteredDBQuery bool
+		tx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			if strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") {
+				return makeTableResult(505, 606, matchedDB, "t1"), nil
+			}
+			if strings.Contains(sql, "FROM mo_catalog.mo_database") {
+				require.NotContains(t, sql, "lower(datname)")
+				sawUnfilteredDBQuery = true
+				return makeDBResult(505, matchedDB), nil
+			}
+			if strings.Contains(sql, "level = 'database'") &&
+				strings.Contains(sql, "obj_id = 505") &&
+				strings.Contains(sql, "pitr_status = 1") {
+				return makePitrResult(2), nil
+			}
+			return executor.Result{}, nil
+		}, nil)
+
+		require.NoError(t, ValidateTaskSourceEligibility(ctx, tx, 7, "", malformedPtsJSON, "", ""))
+		require.True(t, sawUnfilteredDBQuery)
 	})
 }

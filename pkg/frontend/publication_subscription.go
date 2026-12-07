@@ -40,6 +40,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/json"
 	v2 "github.com/matrixorigin/matrixone/pkg/util/metric/v2"
+	"github.com/matrixorigin/matrixone/pkg/vm/engine"
 	"github.com/matrixorigin/matrixone/pkg/vm/process"
 )
 
@@ -516,8 +517,22 @@ func lockPublicationSchemaEvolution(ctx context.Context, bh BackgroundExec) erro
 			return err
 		}
 		defer keys.Vecs[0].Free(proc.Mp())
-		return lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
-			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account)
+		if err := lockop.LockSharedRowsForSnapshotRefresh(eng, proc, rel, rel.GetTableID(ctx),
+			keys, 0, *keys.Vecs[0].GetType(), catalog.System_Account); err != nil {
+			return err
+		}
+		if barrier, ok := eng.(engine.LogtailReadBarrier); ok {
+			frontier, err := barrier.AcquireLogtailReadBarrier(ctx)
+			if err != nil {
+				return err
+			}
+			if ws := proc.GetTxnOperator().GetWorkspace(); ws != nil {
+				if err := ws.AdvanceSnapshot(ctx, frontier); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return err

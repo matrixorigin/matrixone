@@ -1929,12 +1929,21 @@ func (m *mysqlTaskStorage) AddCDCTask(ctx context.Context, dt task.DaemonTask, w
 	return registered, nil
 }
 
+type logtailBarrierTxnExecutor interface {
+	AdvanceSnapshotToLogtailBarrier(ctx context.Context) error
+}
+
 func writeCDCTaskRegistration(ctx context.Context, tx executor.TxnExecutor, insert string, write CDCTaskWriter) (int, error) {
 	if err := lockCDCSchemaEvolution(ctx, tx); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if barrierTx, ok := tx.(logtailBarrierTxnExecutor); ok {
+		if err := barrierTx.AdvanceSnapshotToLogtailBarrier(ctx); err != nil {
+			return 0, err
+		}
 	}
 	covered, err := write(ctx, tx)
 	if err != nil {

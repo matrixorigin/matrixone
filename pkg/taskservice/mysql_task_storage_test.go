@@ -33,6 +33,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/mpool"
 	"github.com/matrixorigin/matrixone/pkg/common/runtime"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/pb/metadata"
 	"github.com/matrixorigin/matrixone/pkg/pb/task"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
@@ -2571,4 +2572,81 @@ func TestAlterSQLTaskConflictDiagnosis(t *testing.T) {
 			}
 		})
 	}
+}
+
+type barrierRecordingTxnExecutor struct {
+	executor.TxnExecutor
+	onBarrier func(context.Context) error
+}
+
+func (b *barrierRecordingTxnExecutor) AdvanceSnapshotToLogtailBarrier(ctx context.Context) error {
+	return b.onBarrier(ctx)
+}
+
+func TestWriteCDCTaskRegistrationAdvancesLogtailBarrierAfterLock(t *testing.T) {
+	makeLockResult := func() executor.Result {
+		res := executor.NewMemResult([]types.Type{types.T_uint64.ToType()}, mpool.MustNewZero())
+		res.NewBatchWithRowCount(1)
+		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{1}))
+		return res.GetResult()
+	}
+
+	t.Run("runs barrier between admission lock and validation callback", func(t *testing.T) {
+		var events []string
+		baseTx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			switch {
+			case sql == catalog.SchemaEvolutionAdmissionSQL+" for share":
+				events = append(events, "lock")
+				return makeLockResult(), nil
+			case strings.Contains(sql, "INSERT INTO sys_daemon_task"):
+				events = append(events, "insert")
+				return executor.Result{AffectedRows: 1}, nil
+			default:
+				return executor.Result{}, fmt.Errorf("unexpected sql: %s", sql)
+			}
+		}, nil)
+		tx := &barrierRecordingTxnExecutor{
+			TxnExecutor: baseTx,
+			onBarrier: func(context.Context) error {
+				events = append(events, "barrier")
+				return nil
+			},
+		}
+
+		registered, err := writeCDCTaskRegistration(t.Context(), tx, "INSERT INTO sys_daemon_task VALUES (1)", func(context.Context, executor.TxnExecutor) (int, error) {
+			events = append(events, "write")
+			return 1, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 1, registered)
+		require.Equal(t, []string{"lock", "barrier", "write", "insert"}, events)
+	})
+
+	t.Run("aborts before write when logtail barrier fails", func(t *testing.T) {
+		wantErr := errors.New("logtail barrier unavailable")
+		writeCalled := false
+		insertCalled := false
+		baseTx := executor.NewMemTxnExecutor(func(sql string) (executor.Result, error) {
+			if sql == catalog.SchemaEvolutionAdmissionSQL+" for share" {
+				return makeLockResult(), nil
+			}
+			insertCalled = true
+			return executor.Result{AffectedRows: 1}, nil
+		}, nil)
+		tx := &barrierRecordingTxnExecutor{
+			TxnExecutor: baseTx,
+			onBarrier: func(context.Context) error {
+				return wantErr
+			},
+		}
+
+		registered, err := writeCDCTaskRegistration(t.Context(), tx, "INSERT INTO sys_daemon_task VALUES (1)", func(context.Context, executor.TxnExecutor) (int, error) {
+			writeCalled = true
+			return 1, nil
+		})
+		require.ErrorIs(t, err, wantErr)
+		require.Zero(t, registered)
+		require.False(t, writeCalled)
+		require.False(t, insertCalled)
+	})
 }

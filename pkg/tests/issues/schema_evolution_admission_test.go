@@ -861,3 +861,81 @@ func TestCDCWaitsForSchemaEvolutionAdmissionOnOptimisticCN(t *testing.T) {
 		require.Equal(t, beforeRegistered, afterRegistered)
 	})
 }
+
+func TestCDCCrossCNAdmissionObservesRemotePITRReduction(t *testing.T) {
+	runAuthenticatedClusterTest(t, func(cluster embed.Cluster) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+
+		cn0, err := cluster.GetCNService(0)
+		require.NoError(t, err)
+		cn1, err := cluster.GetCNService(1)
+		require.NoError(t, err)
+
+		connect := func(cn embed.ServiceOperator) *sql.DB {
+			db, err := sql.Open("mysql", fmt.Sprintf("sys#root#moadmin:111@tcp(127.0.0.1:%d)/",
+				cn.GetServiceConfig().CN.Frontend.Port))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			return db
+		}
+
+		cn0DB, cn1DB := connect(cn0), connect(cn1)
+		uri := fmt.Sprintf("mysql://root:111@127.0.0.1:%d", cn0.GetServiceConfig().CN.Frontend.Port)
+
+		execSQLRequire(t, ctx, cn0DB, "create database cdc_crosscn_src")
+		execSQLRequire(t, ctx, cn0DB, "create database cdc_crosscn_dst")
+		execSQLRequire(t, ctx, cn0DB, "create table cdc_crosscn_src.t (id int primary key)")
+		execSQLRequire(t, ctx, cn0DB, "create pitr cdc_crosscn_pitr for database cdc_crosscn_src range 3 'h' internal")
+		t.Cleanup(func() {
+			clean, stop := context.WithTimeout(context.Background(), 15*time.Second)
+			defer stop()
+			execSQLMaybe(t, clean, cn0DB, "drop pitr if exists cdc_crosscn_pitr")
+			execSQLMaybe(t, clean, cn0DB, "drop database if exists cdc_crosscn_src")
+			execSQLMaybe(t, clean, cn0DB, "drop database if exists cdc_crosscn_dst")
+		})
+
+		readTasks := func(t *testing.T) (covered, registered int) {
+			t.Helper()
+			require.NoError(t, cn0DB.QueryRowContext(ctx, "select "+
+				"(select count(*) from mo_catalog.mo_cdc_task where task_name = 'cdc_crosscn_reduced'), "+
+				"(select count(*) from mo_task.sys_daemon_task where task_metadata_id in "+
+				"(select task_id from mo_catalog.mo_cdc_task where task_name = 'cdc_crosscn_reduced'))").Scan(&covered, &registered))
+			return covered, registered
+		}
+
+		// Hold the exclusive admission row read-only on CN1 so releasing it via
+		// Rollback produces HasPrevCommit=false and relies on the post-lock TN
+		// logtail read barrier on CN0 to observe CN1's PITR reduction.
+		holder, err := cn1DB.BeginTx(ctx, nil)
+		require.NoError(t, err)
+		defer holder.Rollback()
+		var relID uint64
+		require.NoError(t, holder.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := cn0DB.ExecContext(ctx, fmt.Sprintf(
+				"create cdc cdc_crosscn_reduced '%s' 'matrixone' '%s' 'cdc_crosscn_src.t:cdc_crosscn_dst.t' {'Level'='table','NoFull'='true'}",
+				uri, uri))
+			done <- err
+		}()
+		require.Eventually(t, func() bool {
+			return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+		}, 15*time.Second, 10*time.Millisecond)
+
+		execSQLRequire(t, ctx, cn1DB, "alter pitr cdc_crosscn_pitr range 1 'h'")
+		require.NoError(t, holder.Rollback())
+
+		select {
+		case err := <-done:
+			require.ErrorContains(t, err, "PITR config")
+		case <-time.After(15 * time.Second):
+			t.Fatal("cross-CN CREATE CDC did not finish after exclusive admission lock released")
+		}
+
+		covered, registered := readTasks(t)
+		require.Zero(t, covered)
+		require.Zero(t, registered)
+	})
+}

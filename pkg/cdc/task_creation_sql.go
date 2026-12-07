@@ -169,10 +169,18 @@ func resolveLiveDatabaseIDs(
 	dbName string,
 	caseMode int64,
 ) ([]uint64, error) {
-	q := fmt.Sprintf(
-		"SELECT dat_id, datname FROM %s.%s WHERE account_id = %d AND lower(datname) = '%s'",
-		catalog.MO_CATALOG, catalog.MO_DATABASE, accountID, sqlquote.EscapeString(strings.ToLower(dbName)),
-	)
+	var q string
+	if CDCSourceNameNeedsCatalogSuperset(dbName, caseMode) {
+		q = fmt.Sprintf(
+			"SELECT dat_id, datname FROM %s.%s WHERE account_id = %d",
+			catalog.MO_CATALOG, catalog.MO_DATABASE, accountID,
+		)
+	} else {
+		q = fmt.Sprintf(
+			"SELECT dat_id, datname FROM %s.%s WHERE account_id = %d AND lower(datname) = '%s'",
+			catalog.MO_CATALOG, catalog.MO_DATABASE, accountID, sqlquote.EscapeString(strings.ToLower(dbName)),
+		)
+	}
 	res, err := tx.Exec(q, executor.StatementOption{})
 	if err != nil {
 		return nil, err
