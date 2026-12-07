@@ -116,14 +116,14 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 		h.rowGroups = all
 	} else {
 		rowGroupStarts := parquetRowGroupStartOrdinals(all)
-		currentFileIndex := int32(0)
+		currentFileIndex := 0
 		if param.Fileparam != nil && param.Fileparam.FileIndex > 0 {
-			currentFileIndex = int32(param.Fileparam.FileIndex - 1)
+			currentFileIndex = param.Fileparam.FileIndex - 1
 		}
 		var lastEnd int
 		matched := 0
 		for _, shard := range param.ParquetRowGroupShards {
-			if shard.FileIndex != currentFileIndex {
+			if int(shard.FileIndex) != currentFileIndex {
 				continue
 			}
 			start := int(shard.RowGroupStart)
@@ -144,6 +144,10 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 			lastEnd = end
 			matched++
 		}
+		// Iceberg can mix whole-file tasks and row-group shards in one scan.
+		if matched == 0 && isIcebergWholeFileTask(param, currentFileIndex) {
+			h.rowGroups = all
+		}
 	}
 	if len(h.rowGroups) == 0 {
 		h.rowGroup = parquet.MultiRowGroup()
@@ -153,6 +157,16 @@ func (h *ParquetHandler) initRowGroupSelection(param *ExternalParam) error {
 	h.rowGroup = parquet.MultiRowGroup(h.rowGroups...)
 	h.rowGroupRows = h.rowGroup.NumRows()
 	return nil
+}
+
+func isIcebergWholeFileTask(param *ExternalParam, fileIndex int) bool {
+	if param.Extern == nil || param.Extern.ExternType != int32(plan.ExternType_ICEBERG_TB) ||
+		param.Fileparam == nil || param.Fileparam.FileIndex <= 0 || fileIndex >= len(param.IcebergDataTasks) {
+		return false
+	}
+	task := param.IcebergDataTasks[fileIndex]
+	return task != nil && task.FilePath != "" && task.FilePath == param.Fileparam.Filepath &&
+		task.RowGroupStart == 0 && task.RowGroupEnd == 0
 }
 
 func parquetRowGroupStartOrdinals(rowGroups []parquet.RowGroup) []int64 {
