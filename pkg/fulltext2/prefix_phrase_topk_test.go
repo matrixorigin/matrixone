@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"sync"
 	"testing"
-	"unsafe"
 
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/stretchr/testify/require"
@@ -375,7 +374,7 @@ func TestPrefixPostingCursorLayout(t *testing.T) {
 			t.Errorf("prefix posting cursor field %q is %v, want a pointer-free integer", f.Name, f.Type)
 		}
 	}
-	size := unsafe.Sizeof(prefixPostingCursor{})
+	size := typ.Size()
 	require.LessOrEqual(t, size, uintptr(80))
 	t.Logf("prefix posting cursor: %d bytes, scalar-only fields", size)
 }
