@@ -99,7 +99,7 @@ func updateRenameColumnInTableDef(
 	if err := checkColumnWithDefaultDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
 		return nil, err
 	}
-	if err := checkColumnWithGeneratedDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
+	if err := checkColumnWithGeneratedDefaultDependency(ctx.GetContext(), tableDef, oldColName); err != nil {
 		return nil, err
 	}
 

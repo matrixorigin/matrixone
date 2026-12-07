@@ -754,6 +754,19 @@ func checkColumnWithGeneratedDependency(ctx context.Context, tableDef *TableDef,
 	return nil
 }
 
+func checkColumnWithGeneratedDefaultDependency(ctx context.Context, tableDef *TableDef, colName string) error {
+	for _, col := range tableDef.Cols {
+		if col.GeneratedCol == nil {
+			continue
+		}
+		if generatedColReferencesDefaultOf(ctx, col.GeneratedCol.OriginString, colName) {
+			return moerr.NewInvalidInputf(ctx,
+				"Cannot modify column '%s': generated column '%s' depends on it", colName, col.Name)
+		}
+	}
+	return nil
+}
+
 // checkColumnWithDefaultDependency prevents a DROP/RENAME from leaving
 // persisted row-local default expressions pointing at a different or missing
 // column position. Rebinding those expressions is unsafe for a COPY ALTER
