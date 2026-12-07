@@ -148,8 +148,8 @@ type memCacheSetReturnGate struct {
 	openOnce  sync.Once
 }
 
-func (g *memCacheSetReturnGate) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data) (bool, error) {
-	inserted, err := g.memoryCacheBacking.Set(ctx, key, data)
+func (g *memCacheSetReturnGate) Set(ctx context.Context, key fscache.CacheKey, data fscache.Data, versions ...fscache.ReadVersion) (bool, error) {
+	inserted, err := g.memoryCacheBacking.Set(ctx, key, data, versions...)
 	if key == g.key {
 		g.enterOnce.Do(func() { close(g.entered) })
 		<-g.release

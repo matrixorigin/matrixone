@@ -41,6 +41,7 @@ type memoryCacheBacking interface {
 }
 
 type MemCache struct {
+	reads       cacheReads
 	cache       memoryCacheBacking
 	counterSets []*perfcounter.CounterSet
 	callbacksMu [256]sync.Mutex
@@ -812,7 +813,7 @@ func (m *MemCache) Update(
 	async bool,
 ) error {
 
-	if vector.Policy.Any(SkipMemoryCacheWrites) {
+	if vector.Policy.Any(SkipMemoryCacheWrites) || !vector.sourceRead.current() {
 		return nil
 	}
 
@@ -850,7 +851,7 @@ func (m *MemCache) Update(
 		}
 
 		LogEvent(ctx, str_set_memory_cache_entry_begin)
-		_, err := m.cache.Set(ctx, key, entry.CachedData)
+		_, err := m.cache.Set(ctx, key, entry.CachedData, vector.sourceRead.version())
 		LogEvent(ctx, str_set_memory_cache_entry_end)
 		if errors.Is(err, fscache.ErrCacheAdmissionRejected) {
 			metric.FSCachePressureMemorySkipCounter.Inc()
@@ -903,6 +904,7 @@ func (m *MemCache) DeletePaths(
 	if err != nil {
 		return err
 	}
+	m.reads.invalidate(canonical)
 	m.cache.DeletePaths(ctx, canonical)
 	return nil
 }

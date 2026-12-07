@@ -109,7 +109,7 @@ func BenchmarkTemporalPhysicalReaderWork(b *testing.B) {
 						case "metadata_read_decode":
 							extent := stats.Extent()
 							_, err = objectio.ReadExtent(ctx, stats.ObjectName().String(), &extent, 0, fs, func(size int64, alg uint8) objectio.CacheConstructor {
-								return func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
+								return objectio.CacheConstructor{Format: "bench/metadata", Decode: func(ctx context.Context, r io.Reader, data []byte, a fileservice.CacheDataAllocator) (fscache.Data, error) {
 									if len(data) == 0 {
 										var err error
 										data, err = io.ReadAll(r)
@@ -118,7 +118,7 @@ func BenchmarkTemporalPhysicalReaderWork(b *testing.B) {
 										}
 									}
 									return objectio.DecompressColumnExtent(ctx, data, objectio.NewExtent(alg, 0, uint32(len(data)), uint32(size)), a)
-								}
+								}}
 							})
 						case "reader":
 							out = nil

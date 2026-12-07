@@ -15,7 +15,6 @@
 package fileservice
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"io"
@@ -26,7 +25,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -223,37 +221,10 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 				r = io.LimitReader(r, int64(entry.Size))
 			}
 
-			if entry.ToCacheData.Decode != nil {
-				r = io.TeeReader(r, entry.WriterForRead)
-				counter := new(atomic.Int64)
-				cr := &countingReader{
-					R: r,
-					C: counter,
-				}
-				cacheData, err := entry.ToCacheData.Decode(ctx, cr, nil, DefaultCacheDataAllocator())
-				if err != nil {
-					return err
-				}
-				if cacheData == nil {
-					panic("ToCacheData returns nil cache data")
-				}
-				vector.Entries[i].CachedData = cacheData
-				if entry.Size > 0 && counter.Load() != entry.Size {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
-
-			} else {
-				var buf []byte
-				put := ioBufferPool.Get(&buf)
-				defer put.Put()
-				n, err := io.CopyBuffer(entry.WriterForRead, r, buf)
-				if err != nil {
-					return err
-				}
-				if entry.Size > 0 && n != int64(entry.Size) {
-					return moerr.NewUnexpectedEOFNoCtx(path.File)
-				}
+			if err := entry.readToWriter(ctx, r, DefaultCacheDataAllocator(), path.File); err != nil {
+				return err
 			}
+			vector.Entries[i] = entry
 
 		} else if entry.ReadCloserForRead != nil {
 			f, err := open()
@@ -261,7 +232,14 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 				return err
 			}
 			if entry.Offset > 0 {
-				if err := seek(f, entry.Offset); err != nil {
+				offset := entry.Offset
+				if entry.readAtMost {
+					if info, statErr := f.Stat(); statErr == nil && info.Mode().IsRegular() {
+						offset = min(offset, info.Size())
+					}
+				}
+				if err := seek(f, offset); err != nil {
+					_ = f.Close()
 					return err
 				}
 			}
@@ -269,29 +247,7 @@ func (l *LocalETLFS) Read(ctx context.Context, vector *IOVector) error {
 			if entry.Size > 0 {
 				r = io.LimitReader(r, int64(entry.Size))
 			}
-			if entry.ToCacheData.Decode == nil {
-				*entry.ReadCloserForRead = &readCloser{
-					r:         r,
-					closeFunc: f.Close,
-				}
-			} else {
-				buf := new(bytes.Buffer)
-				*entry.ReadCloserForRead = &readCloser{
-					r: io.TeeReader(r, buf),
-					closeFunc: func() error {
-						defer f.Close()
-						cacheData, err := entry.ToCacheData.Decode(ctx, buf, buf.Bytes(), DefaultCacheDataAllocator())
-						if err != nil {
-							return err
-						}
-						if cacheData != nil {
-							panic("ToCacheData returns nil cache data")
-						}
-						vector.Entries[i].CachedData = cacheData
-						return nil
-					},
-				}
-			}
+			vector.Entries[i].setReadCloser(ctx, &readCloser{r: r, closeFunc: f.Close}, DefaultCacheDataAllocator())
 
 		} else {
 			f, err := open()

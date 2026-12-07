@@ -1222,7 +1222,7 @@ type failingDecodeCache struct {
 	calls int
 }
 
-func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data) (bool, error) {
+func (f *failingDecodeCache) Set(context.Context, fscache.CacheKey, fscache.Data, ...fscache.ReadVersion) (bool, error) {
 	f.calls++
 	return false, errors.New("injected cache update failure")
 }
