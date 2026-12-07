@@ -18,22 +18,22 @@ unpadded URL-safe Base64 characters. The 27-byte name avoids growing the
 object key and leaves room for the disk-cache suffix. Each new file starts
 with a 16-byte publisher UUID and an 8-byte big-endian sequence, followed
 by the original CSV. The producer assigns a positive sequence when it starts
-a file write, including in file-only mode. A new request can start one
-pending upload without waiting before trying its own key. A publisher
-admits up to four in-flight uploads per account and table, including first
-writes, confirmations, and retries. One slot is reserved for retries so
-new writes cannot prevent the queue from draining. Concurrent callers for the same key
-join the existing upload. A caller can stop waiting when its context ends.
-The storage call keeps ownership of the key, capacity, and payload until
-it returns, even when the backend ignores cancellation. A retry reuses
-the original key, sequence, and bytes. An existing object at that key
-also acknowledges the upload.
+a file write, including in file-only mode. A publisher admits up to three
+first writes or confirmations and one retry per account and table.
+After the publisher admits a collector CSV, it owns a copy of the payload
+and the collector worker can take another batch. Other write callers and
+receipt confirmations wait for the result. Concurrent callers for the same
+key join the existing upload. The storage call keeps ownership of the key,
+capacity, and payload until it returns, even when the backend ignores
+cancellation. A retry reuses the original key, sequence, and bytes. An
+existing object at that key also acknowledges the upload.
 
 The retry queue holds up to 16 files and 4 MiB of payload per account and
 table, with an exception for one oversized batch. An in-flight retry
-continues to count toward this limit. Each stream can start one
-opportunistic retry during normal publication, with a one-second
-deadline. If a new upload fails while the queue is full, it retains its
+continues to count toward this limit. The publisher schedules retries in
+its reserved slot while the collector is running, including when no new
+batches arrive. Each retry has a one-second deadline. If a new upload
+fails while the queue is full, it retains its
 key, sequence, and buffer while retrying or until cancellation. Other keys
 can use the remaining in-flight capacity.
 

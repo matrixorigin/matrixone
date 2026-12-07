@@ -243,6 +243,8 @@ var _ MetricCollector = (*metricFSCollector)(nil)
 
 type metricFSCollector struct {
 	lifecycleMu   sync.Mutex
+	uploadCtx     context.Context
+	cancelUploads context.CancelFunc
 	metricPipe    *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
 	cuPipe        *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest]
 	writerFactory table.WriterFactory
@@ -252,9 +254,12 @@ type metricFSCollector struct {
 func (c *metricFSCollector) Start(ctx context.Context) bool {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
 	if !c.metricPipe.Start(ctx) {
+		cancel()
 		return false
 	}
+	c.uploadCtx, c.cancelUploads = ctx, cancel
 	c.cuPipe.Start(ctx)
 	return true
 }
@@ -271,6 +276,10 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 		return nil, false
 	}
 	cuDone, _ := c.cuPipe.Stop(graceful)
+	cancelUploads := c.cancelUploads
+	if !graceful {
+		cancelUploads()
+	}
 	done := make(chan struct{})
 	drainer, _ := c.writerFactory.(interface {
 		DrainMetricUploads(context.Context, string, string) error
@@ -291,6 +300,7 @@ func (c *metricFSCollector) Stop(graceful bool) (<-chan struct{}, bool) {
 	drains.Go(func() { waitAndDrain(SqlStatementCUTable, cuDone) })
 	go func() {
 		drains.Wait()
+		cancelUploads()
 		close(done)
 	}()
 	return done, true
@@ -332,7 +342,7 @@ func newMetricFSCollector(writerFactory table.WriterFactory, opts ...collectorOp
 	}
 	newPipe := func(tbl *table.Table) *bp.BaseBatchPipe[*pb.MetricFamily, *table.RowRequest] {
 		return bp.NewBaseBatchPipe[*pb.MetricFamily, *table.RowRequest](c,
-			// An unrelated key needs a worker even on small deployments.
+			// A concurrent batch can take the fallback path while SQL is busy.
 			bp.PipeWithBatchWorkerNum(max(2, c.opts.sqlWorkerNum)),
 			// A full upload retry queue can block until storage recovers.
 			bp.PipeWithGracefulStopTimeout(metricDrainTimeout),
@@ -408,7 +418,17 @@ func (s *mfsetETL) GetBatch(ctx context.Context, _ *bytes.Buffer) *table.RowRequ
 	var writer table.RowWriter
 	writeValues := func() {
 		if writer == nil {
-			writer = s.collector.writerFactory.GetRowWriter(ctx, row.GetAccount(), s.table, ts)
+			factory := s.collector.writerFactory
+			if submitter, ok := factory.(interface {
+				GetMetricCollectorRowWriter(context.Context, context.Context, string, *table.Table, time.Time) table.RowWriter
+			}); ok {
+				s.collector.lifecycleMu.Lock()
+				uploadCtx := s.collector.uploadCtx
+				s.collector.lifecycleMu.Unlock()
+				writer = submitter.GetMetricCollectorRowWriter(ctx, uploadCtx, row.GetAccount(), s.table, ts)
+			} else {
+				writer = factory.GetRowWriter(ctx, row.GetAccount(), s.table, ts)
+			}
 			if setter, ok := writer.(table.BufferSettable); ok && setter.NeedBuffer() {
 				setter.SetBuffer(s.getBuffer(), s.putBuffer)
 			}

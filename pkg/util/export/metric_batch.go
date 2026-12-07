@@ -71,14 +71,14 @@ type metricPublisher struct {
 	// The lock covers admission, sequence allocation and queue transitions.
 	// Storage calls never hold it. Canceled callers leave the key and the
 	// in-flight capacity with the storage call until it actually returns.
-	mu            sync.Mutex
-	next          int64
-	inFlight      map[string]*metricUpload
-	newUploads    int
-	changed       chan struct{}
-	pending       []metricPublication
-	pendingBytes  int
-	opportunistic bool
+	mu           sync.Mutex
+	next         int64
+	inFlight     map[string]*metricUpload
+	newUploads   int
+	changed      chan struct{}
+	pending      []metricPublication
+	pendingBytes int
+	retryRunning bool
 }
 
 func newMetricPublisher(enableSQL bool) *metricPublisher {
@@ -99,10 +99,11 @@ type metricPublication struct {
 }
 
 type metricFileWriter struct {
-	ctx       context.Context
-	fs        fileservice.FileService
-	path      string
-	publisher *metricPublisher
+	ctx          context.Context
+	fs           fileservice.FileService
+	path         string
+	publisher    *metricPublisher
+	collectorCtx context.Context
 }
 
 type metricUpload struct {
@@ -134,6 +135,13 @@ func (w *metricFileWriter) publishConfirmation(ctx context.Context) error {
 
 func (w *metricFileWriter) upload(ctx context.Context, payload string, confirmation bool) error {
 	p := w.publisher
+	uploadCtx := ctx
+	async := w.collectorCtx != nil && !confirmation
+	if async {
+		// Admission can expire while the collector is flushing its pipe.
+		// Accepted CSVs keep the publisher alive through its own drain.
+		uploadCtx = w.collectorCtx
+	}
 	for {
 		p.mu.Lock()
 		if err := ctx.Err(); err != nil {
@@ -144,28 +152,27 @@ func (w *metricFileWriter) upload(ctx context.Context, payload string, confirmat
 			p.mu.Unlock()
 			return upload.wait(ctx)
 		}
+		w.ensureRetryLocked(uploadCtx)
 		index := p.pendingIndex(w.path)
-		// Preserve capacity for a queued key even if every new upload
-		// is waiting for a full pending queue to make progress.
-		if len(p.inFlight) < maxMetricUploadsInFlight && (index >= 0 || p.newUploads < maxMetricNewUploads) {
-			var upload *metricUpload
-			if index >= 0 {
-				upload = w.startUploadLocked(ctx, p.pending[index], true, false)
-			} else {
-				publication := metricPublication{path: w.path}
-				if !confirmation {
-					p.next++
-					publication.sequence = p.next
-					// The caller can return its CSV buffer to the pool as soon as
-					// its context expires, even if storage still reads the bytes.
-					publication.payload = strings.Clone(payload)
-				}
-				upload = w.startUploadLocked(ctx, publication, false, false)
-				if !p.opportunistic && len(p.inFlight) < maxMetricUploadsInFlight {
-					w.startPendingLocked(ctx, true)
-				}
-			}
+		if index >= 0 && p.retrySlotFree() {
+			upload := w.startUploadLocked(ctx, p.pending[index], true)
 			p.mu.Unlock()
+			return upload.wait(ctx)
+		}
+		if index < 0 && p.newUploads < maxMetricNewUploads {
+			publication := metricPublication{path: w.path}
+			if !confirmation {
+				p.next++
+				publication.sequence = p.next
+				// Storage owns these bytes after admission, even when the
+				// collector or a canceled caller returns its CSV buffer.
+				publication.payload = strings.Clone(payload)
+			}
+			upload := w.startUploadLocked(uploadCtx, publication, false)
+			p.mu.Unlock()
+			if async {
+				return nil
+			}
 			return upload.wait(ctx)
 		}
 		changed := p.changed
@@ -184,45 +191,85 @@ func (p *metricPublisher) pendingIndex(path string) int {
 	})
 }
 
+// One slot is reserved for retries. A canceled attempt holds its slot until
+// the file service returns, including when it ignores the request deadline.
+func (p *metricPublisher) retrySlotFree() bool {
+	return len(p.inFlight) == p.newUploads
+}
+
 // The caller holds mu and has verified there is capacity. In-flight pending
 // uploads keep counting towards the queue limit until storage confirms them.
-func (w *metricFileWriter) startUploadLocked(
-	ctx context.Context, publication metricPublication, pending, opportunistic bool,
-) *metricUpload {
+func (w *metricFileWriter) startUploadLocked(ctx context.Context, publication metricPublication, pending bool) *metricUpload {
 	p := w.publisher
 	upload := &metricUpload{done: make(chan struct{})}
 	p.inFlight[publication.path] = upload
 	if !pending {
 		p.newUploads++
 	}
-	if opportunistic {
-		p.opportunistic = true
-	}
 	go func() {
-		if opportunistic {
+		if pending {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeoutCause(ctx, metricUploadRetryTimeout, causeMetricUploadRetry)
 			defer cancel()
 		}
-		w.runUpload(ctx, publication, upload, pending, opportunistic)
+		w.runUpload(ctx, publication, upload, pending)
 	}()
 	return upload
 }
 
-func (w *metricFileWriter) startPendingLocked(ctx context.Context, opportunistic bool) bool {
+func (w *metricFileWriter) startPendingLocked(ctx context.Context) {
 	p := w.publisher
+	if !p.retrySlotFree() {
+		return
+	}
 	now := time.Now()
 	for _, publication := range p.pending {
-		if p.inFlight[publication.path] == nil && !now.Before(publication.retryAfter) {
-			w.startUploadLocked(ctx, publication, true, opportunistic)
-			return true
+		if !now.Before(publication.retryAfter) {
+			w.startUploadLocked(ctx, publication, true)
+			return
 		}
 	}
-	return false
+}
+
+// Start a single scheduler for this publisher only while it has retry work.
+// The collector's context stays live between batches and is canceled on stop.
+func (w *metricFileWriter) ensureRetryLocked(ctx context.Context) {
+	p := w.publisher
+	if len(p.pending) == 0 || p.retryRunning || ctx.Err() != nil {
+		return
+	}
+	p.retryRunning = true
+	go w.retryPending(ctx)
+}
+
+func (w *metricFileWriter) retryPending(ctx context.Context) {
+	p := w.publisher
+	for {
+		p.mu.Lock()
+		if len(p.pending) == 0 || ctx.Err() != nil {
+			p.retryRunning = false
+			p.mu.Unlock()
+			return
+		}
+		w.startPendingLocked(ctx)
+		changed := p.changed
+		p.mu.Unlock()
+		waitMetricUpload(ctx, changed)
+	}
+}
+
+func waitMetricUpload(ctx context.Context, changed <-chan struct{}) {
+	timer := time.NewTimer(metricUploadRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-changed:
+	case <-timer.C:
+	}
 }
 
 func (w *metricFileWriter) runUpload(
-	ctx context.Context, publication metricPublication, upload *metricUpload, pending, opportunistic bool,
+	ctx context.Context, publication metricPublication, upload *metricUpload, pending bool,
 ) {
 	p := w.publisher
 	for {
@@ -252,19 +299,12 @@ func (w *metricFileWriter) runUpload(
 				(len(p.pending) < maxMetricPendingFiles && size <= maxMetricPendingBytes-p.pendingBytes) {
 				p.pending = append(p.pending, publication)
 				p.pendingBytes += size
+				w.ensureRetryLocked(ctx)
 			} else if ctx.Err() == nil {
 				// Keep this key and sequence while waiting for storage. Other
 				// keys can use the remaining capacity.
-				if !p.opportunistic && len(p.inFlight) < maxMetricUploadsInFlight {
-					w.startPendingLocked(ctx, true)
-				}
 				p.mu.Unlock()
-				timer := time.NewTimer(metricUploadRetryInterval)
-				select {
-				case <-ctx.Done():
-				case <-timer.C:
-				}
-				timer.Stop()
+				waitMetricUpload(ctx, nil)
 				continue
 			} else {
 				err = ctx.Err()
@@ -274,14 +314,15 @@ func (w *metricFileWriter) runUpload(
 		if !pending {
 			p.newUploads--
 		}
-		if opportunistic {
-			p.opportunistic = false
-		}
 		upload.err = err
 		close(upload.done)
 		close(p.changed)
 		p.changed = make(chan struct{})
 		p.mu.Unlock()
+		if err != nil && !pending && publication.sequence != 0 && w.collectorCtx != nil {
+			logutil.Warn("metric CSV upload failed",
+				zap.String("path", publication.path), zap.Error(err), logutil.NoReportFiled())
+		}
 		return
 	}
 }
@@ -298,18 +339,11 @@ func (w *metricFileWriter) drain(ctx context.Context) error {
 			p.mu.Unlock()
 			return nil
 		}
-		for len(p.inFlight) < maxMetricUploadsInFlight && w.startPendingLocked(ctx, false) {
-		}
+		w.startPendingLocked(ctx)
 		changed := p.changed
 		p.mu.Unlock()
 
-		timer := time.NewTimer(metricUploadRetryInterval)
-		select {
-		case <-ctx.Done():
-		case <-changed:
-		case <-timer.C:
-		}
-		timer.Stop()
+		waitMetricUpload(ctx, changed)
 	}
 }
 

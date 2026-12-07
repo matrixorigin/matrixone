@@ -19,6 +19,7 @@ import (
 	"errors"
 	"path"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -417,6 +418,15 @@ func TestFSCollectorIsolatesSaturatedMetricUploads(t *testing.T) {
 }
 
 func TestFSCollectorDrainsPendingUploadWithoutAnotherWrite(t *testing.T) {
+	testFSCollectorRetriesPendingUpload(t, true)
+}
+
+func TestFSCollectorRetriesPendingUploadWhileRunning(t *testing.T) {
+	testFSCollectorRetriesPendingUpload(t, false)
+}
+
+func testFSCollectorRetriesPendingUpload(t *testing.T, shutdown bool) {
+	t.Helper()
 	ctx := t.Context()
 	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
 	require.NoError(t, err)
@@ -448,15 +458,22 @@ func TestFSCollectorDrainsPendingUploadWithoutAnotherWrite(t *testing.T) {
 	_, err = base.StatFile(ctx, failedPath)
 	require.Error(t, err)
 
-	// No more batches arrive after storage recovers. Stop must retry the same
-	// publication key and wait for its original payload to reach storage.
+	// No more batches arrive after storage recovers. Check the original key
+	// while the collector is still live, or wait for its graceful drain.
 	fs.recovered.Store(true)
-	done, stopped := collector.Stop(true)
-	require.True(t, stopped)
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("collector did not drain pending uploads")
+	if shutdown {
+		done, stopped := collector.Stop(true)
+		require.True(t, stopped)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("collector did not drain pending uploads")
+		}
+	} else {
+		require.Eventually(t, func() bool {
+			_, err := base.StatFile(ctx, failedPath)
+			return err == nil
+		}, 3*time.Second, 10*time.Millisecond, "collector must retry without new batches or shutdown")
 	}
 	vec := fileservice.IOVector{FilePath: failedPath, Entries: []fileservice.IOEntry{{Size: -1}}}
 	require.NoError(t, base.Read(ctx, &vec))
@@ -464,4 +481,108 @@ func TestFSCollectorDrainsPendingUploadWithoutAnotherWrite(t *testing.T) {
 	data := string(vec.Entries[0].Data)
 	require.Contains(t, data, ",31,node,CN,")
 	require.Contains(t, data, ",32,node,CN,")
+}
+
+type metricCollectorBlockedWrites struct {
+	fileservice.FileService
+	attempts atomic.Int32
+	blocked  chan string
+	written  chan string
+	release  chan struct{}
+}
+
+func (fs *metricCollectorBlockedWrites) Write(ctx context.Context, vec fileservice.IOVector) error {
+	if fs.attempts.Add(1) <= 2 {
+		fs.blocked <- vec.FilePath
+		<-fs.release // Simulate a backend holding an upload despite cancellation.
+	}
+	err := fs.FileService.Write(context.WithoutCancel(ctx), vec)
+	if err == nil {
+		fs.written <- vec.FilePath
+	}
+	return err
+}
+
+func TestFSCollectorUsesRemainingFirstUploadSlot(t *testing.T) {
+	ctx := t.Context()
+	base, err := fileservice.NewLocalETLFS("etl", t.TempDir())
+	require.NoError(t, err)
+	defer base.Close(context.Background())
+	fs := &metricCollectorBlockedWrites{
+		FileService: base,
+		blocked:     make(chan string, 2),
+		written:     make(chan string, 3),
+		release:     make(chan struct{}),
+	}
+	release := sync.OnceFunc(func() { close(fs.release) })
+	factory := export.GetWriterFactory(fs, "node", "CN", false)
+	collector := newMetricFSCollector(factory, WithSqlWorkerNum(1), WithMetricThreshold(1), WithFlushInterval(time.Hour))
+	require.True(t, collector.Start(ctx))
+	var done <-chan struct{}
+	defer func() {
+		release()
+		if done == nil {
+			done, _ = collector.Stop(true)
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Error("collector did not finish after releasing the blocked uploads")
+		}
+	}()
+
+	ts := time.Now().UnixMicro()
+	send := func(name string) {
+		t.Helper()
+		require.NoError(t, collector.SendMetrics(ctx, []*pb.MetricFamily{{
+			Name: name, Node: "node", Role: "CN", Type: pb.MetricType_COUNTER,
+			Metric: []*pb.Metric{
+				{Counter: &pb.Counter{Value: 21}, Collecttime: ts},
+				{Counter: &pb.Counter{Value: 22}, Collecttime: ts},
+			},
+		}}))
+	}
+	waitForPath := func(files <-chan string) string {
+		t.Helper()
+		select {
+		case file := <-files:
+			return file
+		case <-time.After(3 * time.Second):
+			t.Fatal("upload did not reach the expected state")
+			return ""
+		}
+	}
+	checkFile := func(file, name string) {
+		t.Helper()
+		vec := fileservice.IOVector{FilePath: file, Entries: []fileservice.IOEntry{{Size: -1}}}
+		require.NoError(t, base.Read(ctx, &vec))
+		defer vec.Release()
+		data := string(vec.Entries[0].Data)
+		require.Equal(t, 2, strings.Count(data, name+","))
+		require.Contains(t, data, ",21,node,CN,")
+		require.Contains(t, data, ",22,node,CN,")
+	}
+
+	send("blocked_one")
+	first := waitForPath(fs.blocked)
+	send("blocked_two")
+	second := waitForPath(fs.blocked)
+	send("healthy")
+	third := waitForPath(fs.written)
+	checkFile(third, "healthy")
+	for _, file := range []string{first, second} {
+		_, err := base.StatFile(ctx, file)
+		require.Error(t, err)
+	}
+	release()
+	var stopped bool
+	done, stopped = collector.Stop(true)
+	require.True(t, stopped)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("graceful shutdown did not wait for accepted uploads")
+	}
+	checkFile(first, "blocked_one")
+	checkFile(second, "blocked_two")
 }

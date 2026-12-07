@@ -108,6 +108,7 @@ func (rw *reactWriter) AddAfter(hook table.AckHook) {
 type metricWriterFactory struct {
 	table.WriterFactory
 	fs         fileservice.FileService
+	enableSQL  bool
 	publishers sync.Map
 }
 
@@ -122,29 +123,42 @@ func (f *metricWriterFactory) DrainMetricUploads(ctx context.Context, account, t
 	return writer.drain(ctx)
 }
 
+// GetMetricCollectorRowWriter lets the collector hand off fallback CSV
+// ownership after bounded admission. Other callers still wait for storage.
+func (f *metricWriterFactory) GetMetricCollectorRowWriter(ctx, collectorCtx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
+	if !tbl.UsesMetricBatchReceipt() {
+		return f.GetRowWriter(ctx, account, tbl, ts)
+	}
+	return f.metricRowWriter(ctx, collectorCtx, account, tbl, ts)
+}
+
+func (f *metricWriterFactory) metricRowWriter(ctx, collectorCtx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
+	// Keep each independently scheduled table/account in its own stream.
+	key := [2]string{account, tbl.Table}
+	published, ok := f.publishers.Load(key)
+	if !ok {
+		published, _ = f.publishers.LoadOrStore(key, newMetricPublisher(f.enableSQL))
+	}
+	publisher := published.(*metricPublisher)
+	batchID := uuid.New()
+	file := &metricFileWriter{
+		ctx: ctx, fs: f.fs,
+		path:      table.SequencedMetricBatchLogPath(account, tbl, ts, batchID),
+		publisher: publisher, collectorCtx: collectorCtx,
+	}
+	cw := etl.NewCSVWriter(ctx, file)
+	if f.enableSQL {
+		return newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation))
+	}
+	return newWriter(ctx, cw)
+}
+
 func GetWriterFactory(fs fileservice.FileService, nodeUUID, nodeType string, enableSqlWriter bool) table.WriterFactory {
 	cfg := table.FilePathCfg{NodeUUID: nodeUUID, NodeType: nodeType, Extension: table.CsvExtension}
-	result := &metricWriterFactory{fs: fs}
+	result := &metricWriterFactory{fs: fs, enableSQL: enableSqlWriter}
 	factory := func(ctx context.Context, account string, tbl *table.Table, ts time.Time) table.RowWriter {
 		if tbl.UsesMetricBatchReceipt() {
-			// Keep each independently scheduled table/account in its own stream.
-			key := [2]string{account, tbl.Table}
-			published, ok := result.publishers.Load(key)
-			if !ok {
-				published, _ = result.publishers.LoadOrStore(key, newMetricPublisher(enableSqlWriter))
-			}
-			publisher := published.(*metricPublisher)
-			batchID := uuid.New()
-			filePath := table.SequencedMetricBatchLogPath(account, tbl, ts, batchID)
-			file := &metricFileWriter{
-				ctx: ctx, fs: fs, path: filePath,
-				publisher: publisher,
-			}
-			cw := etl.NewCSVWriter(ctx, file)
-			if enableSqlWriter {
-				return newWriter(ctx, etl.NewMetricContentWriter(ctx, tbl, cw, batchID, publisher.origin, file.publishConfirmation))
-			}
-			return newWriter(ctx, cw)
+			return result.metricRowWriter(ctx, nil, account, tbl, ts)
 		}
 		filePath := cfg.LogsFilePathFactory(account, tbl, ts)
 		cw := etl.NewCSVWriter(ctx, etl.NewFSWriter(ctx, fs, etl.WithFilePath(filePath)))
