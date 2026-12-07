@@ -462,6 +462,76 @@ func TestOpenRebuildsThenHitsCache(t *testing.T) {
 	require.Equal(t, int32(1), tbl.scans.Load(), "a full check of a good entry still hits")
 }
 
+func TestOpenKeepsReadOnlyFallbackWhenCacheCloses(t *testing.T) {
+	ctx := context.Background()
+	cache, err := fileservice.NewIndexFileCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<30), "", 0)
+	require.NoError(t, err)
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			cache.Close(ctx)
+		}
+	})
+	ctrl := gomock.NewController(t)
+	data := randomBytes(ChunkSize+9, 31)
+	ref := testRef(data)
+	tbl := &fakeTable{tableID: 31, rows: func() []chunkRow { return fileRows(ref, data, 31) }}
+	env := newEnv(t, ctrl, tbl, cache)
+	var writes int
+	beforeStagingWrite = func(*os.File) error {
+		writes++
+		if writes == 2 {
+			cache.Close(ctx)
+			closed = true
+		}
+		return nil
+	}
+	t.Cleanup(func() { beforeStagingWrite = nil })
+
+	f, err := Open(ctx, env, ref)
+	require.NoError(t, err)
+	defer f.Close()
+	require.True(t, closed)
+	require.Nil(t, f.hold, "the failed cache write returns the fallback")
+	_, err = os.Stat(f.File().Name())
+	require.True(t, os.IsNotExist(err), "the staging path is removed")
+	require.Equal(t, data, readFile(t, f), "the unlinked fallback remains readable")
+	fromPath, err := os.ReadFile(f.FDPath())
+	require.NoError(t, err)
+	require.Equal(t, data, fromPath)
+	_, err = f.File().WriteAt([]byte{1}, 0)
+	require.Error(t, err, "the fallback has the same read-only contract as a cache hit")
+}
+
+func TestOpenFallsBackIfStagingFileCannotBeReopened(t *testing.T) {
+	ctx := context.Background()
+	cache := newCache(t, t.TempDir())
+	ctrl := gomock.NewController(t)
+	data := randomBytes(ChunkSize+9, 32)
+	ref := testRef(data)
+	tbl := &fakeTable{tableID: 32, rows: func() []chunkRow { return fileRows(ref, data, 32) }}
+	env := newEnv(t, ctrl, tbl, cache)
+	var writes int
+	beforeStagingWrite = func(f *os.File) error {
+		writes++
+		if writes == 2 {
+			return os.Remove(f.Name())
+		}
+		return nil
+	}
+	t.Cleanup(func() { beforeStagingWrite = nil })
+
+	f, err := Open(ctx, env, ref)
+	require.NoError(t, err)
+	defer f.Close()
+	require.Equal(t, data, readFile(t, f), "the original open file is still readable")
+	files, err := cache.Open(ctx, entryName(32, &ref), dataFile)
+	for _, cached := range files {
+		defer cached.Close()
+	}
+	require.Error(t, err, "the missing staging path is not published")
+}
+
 // Two versions of a file that differ only in a custom checksum are distinct cache entries:
 // opening the second rebuilds it instead of serving the first version's bytes.
 func TestOpenDistinguishesCustomChecksums(t *testing.T) {

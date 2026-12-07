@@ -15275,13 +15275,37 @@ time_stamp_unit:
 |    QUARTER
 |    YEAR
 |    SQL_TSI_SECOND
+    {
+        $$ = "second"
+    }
 |    SQL_TSI_MINUTE
+    {
+        $$ = "minute"
+    }
 |    SQL_TSI_HOUR
+    {
+        $$ = "hour"
+    }
 |    SQL_TSI_DAY
+    {
+        $$ = "day"
+    }
 |    SQL_TSI_WEEK
+    {
+        $$ = "week"
+    }
 |    SQL_TSI_MONTH
+    {
+        $$ = "month"
+    }
 |    SQL_TSI_QUARTER
+    {
+        $$ = "quarter"
+    }
 |    SQL_TSI_YEAR
+    {
+        $$ = "year"
+    }
 
 get_format_type:
     DATE
