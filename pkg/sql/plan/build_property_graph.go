@@ -97,6 +97,23 @@ func resolvePersistentRelation(ctx CompilerContext, database, name string, snaps
 	if err != nil || def == nil || !def.IsTemporary {
 		return obj, def, err
 	}
+	return resolveWithoutTemporaryTable(ctx, database, name, snapshot)
+}
+
+// persistentRelationResolver is implemented by the contexts that bind a
+// View's metadata. They refuse ResolveWithoutTemporaryAlias, which is how DDL
+// names its targets, and offer this to a GRAPH_TABLE in the View instead: it
+// resolves a relation the graph reads and records it among the View's
+// dependencies.
+type persistentRelationResolver interface {
+	ResolvePersistentRelation(database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error)
+}
+
+// resolveWithoutTemporaryTable resolves a name among persistent relations.
+func resolveWithoutTemporaryTable(ctx CompilerContext, database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	if resolver, ok := ctx.(persistentRelationResolver); ok {
+		return resolver.ResolvePersistentRelation(database, name, snapshot)
+	}
 	return ctx.ResolveWithoutTemporaryAlias(database, name, snapshot, nil)
 }
 

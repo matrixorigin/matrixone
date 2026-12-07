@@ -2279,14 +2279,6 @@ func validateCapturedPrepareSchemas(
 				return true, true, nil
 			}
 		}
-		// A graph can be dropped, recreated or become invalid without any
-		// base-table version changing, so a plan bound to one is bound again.
-		if plan2.IsPropertyGraphDependency(obj) {
-			return true, true, nil
-		}
-		if plan2.IsPropertyGraphSourceDependency(obj) {
-			continue
-		}
 		if plan2.IsDatabaseDefaultDependency(obj) {
 			// The SHOW CREATE render's table-level charset spelling read
 			// this database's defaults row. Couple reuse to that exact

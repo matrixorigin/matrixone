@@ -15,8 +15,6 @@
 package frontend
 
 import (
-	"slices"
-
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
@@ -57,7 +55,7 @@ func preparedLogicalPlanReusable(stmt tree.Statement, p *plan.Plan) bool {
 // changing a base table so that it no longer fits, need not change the
 // version of any table the plan reads, so every reuse layer binds again.
 func planDependsOnPropertyGraph(q *plan.Query) bool {
-	return slices.ContainsFunc(q.GetCatalogDependencies(), plan2.IsPropertyGraphDependency)
+	return len(q.GetGraphAccesses()) > 0
 }
 
 // planReuse is the cache owner's policy for its three distinct reuse layers.

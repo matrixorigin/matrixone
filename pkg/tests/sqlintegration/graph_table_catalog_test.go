@@ -140,7 +140,12 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 		require.Equal(t, []string{"Shadow|Temp"}, pgRows(t, ctx, conn, "select e.name, m.name from employee e join employee m on m.id = e.manager_id"))
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, pgManagers))
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
+		// A view created in that session reads the persistent table too, and
+		// records it, so it is the same view once the temporary table is gone.
+		pgExec(t, ctx, conn, "create view managers_shadowed as "+pgManagers)
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, "select * from managers_shadowed"))
 		pgExec(t, ctx, conn, "drop table employee")
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, "select * from managers_shadowed"))
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
 		require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
 	})
@@ -184,5 +189,92 @@ func TestGraphTableViewsCloneAndRestore(t *testing.T) {
 			"restore database "+source+" {snapshot='pgq_query_views_snap'}")
 		views(source)
 		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, conn, pgManagers))
+	})
+}
+
+// A view that runs as its definer reads a graph with the definer's
+// privileges, as it reads a table: SELECT on the view is enough, while a
+// direct query needs the reader's own grants.
+func TestGraphTableViewRunsAsDefiner(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database, role, user, password = "pgq_query_definer", "pgq_definer_role", "pgq_definer_user", "PgqDefiner01"
+		port := cn.GetServiceConfig().CN.Frontend.Port
+		admin := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", port))
+		defer cleanupSQLIntegration(t, cn, "drop user if exists "+user, "drop role if exists "+role, "drop database if exists "+database)
+		pgExec(t, ctx, admin, "create database "+database, "use "+database, pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)", pgOrgGraph,
+			"create sql security definer view managers as "+pgManagers,
+			"create sql security definer view no_managers as "+pgManagers+" where 1 = 0",
+			"create sql security invoker view managers_invoker as "+pgManagers,
+			"create role "+role, "create user "+user+" identified by '"+password+"' default role "+role,
+			"grant connect on account * to "+role,
+			"grant select on table "+database+".managers to "+role,
+			"grant select on table "+database+".no_managers to "+role,
+			"grant select on table "+database+".managers_invoker to "+role)
+		reader := pgOpen(t, ctx, fmt.Sprintf("sys#%s#%s:%s@tcp(127.0.0.1:%d)/%s", user, role, password, port, database))
+		require.Equal(t, []string{"Alice|Robin"}, pgRows(t, ctx, reader, "select * from managers"))
+		// Also when the optimizer leaves no scan of the view's tables.
+		require.Empty(t, pgRows(t, ctx, reader, "select * from no_managers"))
+		// A direct query needs the reader's own grants.
+		_, err = reader.ExecContext(ctx, pgManagers)
+		require.ErrorContains(t, err, "privilege")
+		// A view over a graph is authorized as the same view over a table
+		// is, for either kind of view security.
+		pgExec(t, ctx, admin, "create sql security definer view staff as select name from employee",
+			"create sql security invoker view staff_invoker as select name from employee",
+			"grant select on table "+database+".staff to "+role, "grant select on table "+database+".staff_invoker to "+role)
+		for graphView, tableView := range map[string]string{"managers": "staff", "managers_invoker": "staff_invoker"} {
+			_, graphErr := reader.ExecContext(ctx, "select * from "+graphView)
+			_, tableErr := reader.ExecContext(ctx, "select * from "+tableView)
+			require.Equal(t, tableErr == nil, graphErr == nil, "%s: %v, %s: %v", graphView, graphErr, tableView, tableErr)
+		}
+	})
+}
+
+// A GRAPH_TABLE without an alias goes by graph_table, the next one in the same
+// FROM clause by graph_table_2, whichever side of a join each is on. A stored
+// view binds them the same way, and so does a subquery that names one.
+func TestGraphTableImplicitNames(t *testing.T) {
+	runSQLIntegration(t, func(c embed.Cluster) {
+		cn, err := c.GetCNService(0)
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		defer cancel()
+		const database = "pgq_query_names"
+		conn := pgOpen(t, ctx, fmt.Sprintf("dump:111@tcp(127.0.0.1:%d)/", cn.GetServiceConfig().CN.Frontend.Port))
+		defer cleanupSQLIntegration(t, cn, "drop database if exists "+database)
+		pgExec(t, ctx, conn, "create database "+database, "use "+database, pgEmployeeTable,
+			"insert into employee values (1, 'Robin', null), (2, 'Alice', 1)", pgOrgGraph)
+		const people = "graph_table(org_graph match (%s is person) columns (%s.name as %s))"
+		first, second := fmt.Sprintf(people, "a", "a", "x"), fmt.Sprintf(people, "b", "b", "y")
+		pairs := []string{"Alice|Alice", "Alice|Robin", "Robin|Alice", "Robin|Robin"}
+
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select * from "+first+" cross join "+second))
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select graph_table.x, graph_table_2.y from "+first+" cross join "+second))
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select graph_table.x, graph_table_2.y from "+first+", "+second))
+		// A name another item of the clause goes by is skipped.
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select graph_table.name, graph_table_2.x from employee graph_table cross join "+first))
+		_, err = conn.ExecContext(ctx, "select graph_table_2.x from "+first)
+		require.Error(t, err)
+
+		pgExec(t, ctx, conn, "create view pairs as select * from "+first+" cross join "+second,
+			"create view pairs_named as select graph_table_2.y as second_name, graph_table.x as first_name from "+first+" cross join "+second)
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select * from pairs"))
+		require.ElementsMatch(t, pairs, pgRows(t, ctx, conn, "select first_name, second_name from pairs_named"))
+		// Read beside another GRAPH_TABLE, the view's names are still its own.
+		require.Len(t, pgRows(t, ctx, conn, "select * from "+first+" cross join pairs"), 8)
+
+		// An outer variable named graph_table is hidden by an inner
+		// GRAPH_TABLE without an alias, as by any table of that name.
+		require.ElementsMatch(t, []string{"Alice", "Robin"}, pgRows(t, ctx, conn,
+			"select * from graph_table(org_graph match (graph_table is person) where exists (select 1 from "+
+				fmt.Sprintf(people, "b", "b", "inner_name")+" where graph_table.inner_name = 'Alice') columns (graph_table.name as name))"))
+		require.Empty(t, pgRows(t, ctx, conn,
+			"select * from graph_table(org_graph match (graph_table is person) where exists (select 1 from "+
+				fmt.Sprintf(people, "b", "b", "inner_name")+" where graph_table.inner_name = 'Nobody') columns (graph_table.name as name))"))
 	})
 }

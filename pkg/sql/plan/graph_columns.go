@@ -230,7 +230,7 @@ func (v graphSlotValues) property(name *tree.UnresolvedName) (tree.Expr, error) 
 	if err := graphRefShapeError(v.ctx, name, v.planner.domains); err != nil {
 		return nil, err
 	}
-	key := graphSlotKey{kind: graphSlotValue, variable: name.TblName(), property: strings.ToLower(name.ColName())}
+	key := graphSlotKey{kind: graphSlotValue, variable: graphVariableName(name), property: strings.ToLower(name.ColName())}
 	domain, err := v.domain(key.variable)
 	if err != nil {
 		return nil, err

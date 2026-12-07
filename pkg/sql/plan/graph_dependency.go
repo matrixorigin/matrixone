@@ -15,34 +15,42 @@
 package plan
 
 import (
+	"github.com/gogo/protobuf/proto"
+
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 )
 
-// A GRAPH_TABLE is lowered to joins over base tables, so the plan holds no
-// node for the graph, and the optimizer may remove the scan of a table the
-// pattern matched. The query keeps both as catalog dependencies: the graph,
-// so that its SELECT privilege is checked and a prepared plan is bound again
-// when the graph may have changed, and each matched base table, so that its
-// SELECT privilege is checked even when its scan is gone.
-//
-// Like DatabaseDefaultDependencyObjID, these IDs are outside the relation ID
-// space. SchemaName and ObjName name the relation.
-const (
-	propertyGraphDependencyID       = int64(-2)
-	propertyGraphSourceDependencyID = int64(-3)
-)
-
-// IsPropertyGraphDependency reports whether ref names a property graph that
-// a GRAPH_TABLE was bound to.
-func IsPropertyGraphDependency(ref *plan.ObjectRef) bool {
-	return ref != nil && ref.Obj == propertyGraphDependencyID
+// recordGraphAccess keeps a relation that a GRAPH_TABLE needs SELECT on. A
+// pattern is lowered to joins over base tables, so the plan holds no node for
+// the graph, and the optimizer may remove the scan of a table the pattern
+// matched. The query therefore lists the graph and each matched base table,
+// with the views the GRAPH_TABLE was bound inside, so that the privilege is
+// checked as a scan's is: on behalf of a view's definer where the view says
+// so. A query that lists a graph is also bound again each time it runs,
+// because a graph can be dropped, recreated or become invalid without the
+// version of any table changing.
+func (builder *QueryBuilder) recordGraphAccess(ctx *BindContext, database, relation string) {
+	for _, access := range builder.qry.GraphAccesses {
+		if access.DatabaseName == database && access.RelationName == relation && sameViewPath(access.ViewPath, ctx.viewPath) {
+			return
+		}
+	}
+	builder.qry.GraphAccesses = append(builder.qry.GraphAccesses, &plan.GraphAccess{
+		DatabaseName: database, RelationName: relation, ViewPath: DeepCopyViewPath(ctx.viewPath),
+	})
 }
 
-// IsPropertyGraphSourceDependency reports whether ref names a base table that
-// a GRAPH_TABLE pattern matched.
-func IsPropertyGraphSourceDependency(ref *plan.ObjectRef) bool {
-	return ref != nil && ref.Obj == propertyGraphSourceDependencyID
+func sameViewPath(a, b []*plan.ViewStep) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !proto.Equal(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // resolvePropertyGraph binds the stored declaration of a graph at snapshot.

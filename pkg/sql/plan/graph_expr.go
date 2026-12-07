@@ -114,9 +114,9 @@ func (r *graphExprRewriter) name(n *tree.UnresolvedName) (tree.Expr, error) {
 	if n.Star || n.NumParts != 2 {
 		return n, nil
 	}
-	qualifier := n.TblName()
+	qualifier := graphVariableName(n)
 	for _, scope := range r.shadow {
-		if scope[strings.ToLower(qualifier)] {
+		if scope[qualifier] {
 			return n, nil
 		}
 	}
@@ -334,7 +334,7 @@ func (r *graphExprRewriter) propertyExists(f *tree.FuncExpr) (tree.Expr, error) 
 		element, ok1 := f.Exprs[0].(*tree.UnresolvedName)
 		property, ok2 := f.Exprs[1].(*tree.UnresolvedName)
 		if ok1 && ok2 && element.NumParts == 1 && property.NumParts == 1 && !element.Star && !property.Star {
-			return r.values.propertyExists(element.ColName(), strings.ToLower(property.ColName()))
+			return r.values.propertyExists(strings.ToLower(element.ColName()), strings.ToLower(property.ColName()))
 		}
 	}
 	return nil, moerr.NewInvalidInputf(r.ctx, "GRAPH_TABLE %s: PROPERTY_EXISTS takes a graph variable and a property name", tree.String(f, dialect.MYSQL))

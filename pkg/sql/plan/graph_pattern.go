@@ -74,22 +74,6 @@ type graphPatternPlanner struct {
 	positions []graphPosition // source, then edge and destination of each hop
 	domains   map[string]*graphVariableDomain
 	exprs     *graphExprPlan
-	sources   map[string]bool // base tables already recorded as dependencies
-}
-
-// recordSource keeps each matched base table as a catalog dependency, so its
-// SELECT privilege is checked even when the optimizer removes the scan.
-func (p *graphPatternPlanner) recordSource(table *GraphElementTable) {
-	if p.sources[table.table] {
-		return
-	}
-	if p.sources == nil {
-		p.sources = make(map[string]bool)
-	}
-	p.sources[table.table] = true
-	p.builder.qry.CatalogDependencies = appendPrepareSchemas(p.builder.qry.CatalogDependencies, &ObjectRef{
-		Obj: propertyGraphSourceDependencyID, SchemaName: p.database, ObjName: table.table, Snapshot: p.ctx.snapshot,
-	})
 }
 
 // graphAssignments maps each named variable to its element table during
@@ -304,7 +288,7 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 	g := p.pattern
 	pattern := &g.Paths[0]
 	scan := func(table *GraphElementTable, alias string) tree.TableExpr {
-		p.recordSource(table)
+		p.builder.recordGraphAccess(p.ctx, p.database, table.table)
 		name := tree.NewTableName(tree.Identifier(table.table),
 			tree.ObjectNamePrefix{ExplicitSchema: true, SchemaName: tree.Identifier(p.database)}, nil)
 		if p.builder.graphScans == nil {

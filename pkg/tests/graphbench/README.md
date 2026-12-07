@@ -2,9 +2,10 @@
 
 This package measures `GRAPH_TABLE` queries against hand-written SQL, as the
 SQL/PGQ design's "Performance acceptance" section requires. It runs an
-embedded MatrixOne cluster inside `go test`. That is the only way to declare
-property graphs until durable `CREATE PROPERTY GRAPH` exists: the harness
-registers them through `plan.RegisterGraphDeclaration`.
+embedded MatrixOne cluster inside `go test`, so that one run can start
+clusters of several sizes with production memory and spill limits. Each
+dataset declares its property graphs with `CREATE PROPERTY GRAPH`, which the
+harness runs on its SQL connection after loading the tables.
 
 ## What one run does
 

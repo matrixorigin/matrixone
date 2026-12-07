@@ -46,9 +46,7 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 	if err != nil {
 		return 0, err
 	}
-	builder.qry.CatalogDependencies = appendPrepareSchemas(builder.qry.CatalogDependencies, &ObjectRef{
-		Obj: propertyGraphDependencyID, SchemaName: database, ObjName: name, Snapshot: ctx.snapshot,
-	})
+	builder.recordGraphAccess(ctx, database, name)
 	if builder.graphBudget == nil {
 		// One budget is shared by every GRAPH_TABLE in the statement.
 		budget := newGraphPlanBudget()
@@ -58,17 +56,69 @@ func (builder *QueryBuilder) bindGraphTable(g *tree.GraphTable, ctx *BindContext
 	return p.build()
 }
 
-// graphTableBindingName names a GRAPH_TABLE written without an alias. The name
-// depends only on the FROM items before it, so a stored view whose column list
-// was expanded with this name binds to the same name when it is read again.
-func graphTableBindingName(ctx *BindContext) string {
-	name := "graph_table"
-	for i := 2; ; i++ {
-		if _, taken := ctx.bindingByTable[name]; !taken {
-			return name
+// graphTableImplicitNames names the GRAPH_TABLE factors of one FROM clause
+// that are written without an alias: graph_table, then graph_table_2 and so
+// on, in the order they are written, skipping the names the clause's other
+// items go by. The names depend only on the clause's text. They are therefore
+// distinct across the inputs of a join, which are bound in separate contexts,
+// and the same when a stored view whose column list was expanded with them is
+// read again.
+func graphTableImplicitNames(tables tree.TableExprs) map[*tree.AliasedTableExpr]string {
+	taken := make(map[string]bool)
+	var unnamed []*tree.AliasedTableExpr
+	var visit func(t tree.TableExpr)
+	visit = func(t tree.TableExpr) {
+		switch v := t.(type) {
+		case *tree.AliasedTableExpr:
+			if v.As.Alias != "" {
+				taken[strings.ToLower(string(v.As.Alias))] = true
+				return
+			}
+			if _, graph := v.Expr.(*tree.GraphTable); graph {
+				unnamed = append(unnamed, v)
+				return
+			}
+			visit(v.Expr)
+		case *tree.TableName:
+			taken[strings.ToLower(string(v.ObjectName))] = true
+		case *tree.JoinTableExpr:
+			visit(v.Left)
+			if v.Right != nil {
+				visit(v.Right)
+			}
+		case *tree.ParenTableExpr:
+			visit(v.Expr)
+		case *tree.ApplyTableExpr:
+			visit(v.Left)
+			visit(v.Right)
+		case *tree.TableFunction:
+			if v.Func != nil {
+				taken[strings.ToLower(v.Id())] = true
+			}
 		}
-		name = fmt.Sprintf("graph_table_%d", i)
 	}
+	for _, t := range tables {
+		visit(t)
+	}
+	if len(unnamed) == 0 {
+		return nil
+	}
+	names := make(map[*tree.AliasedTableExpr]string, len(unnamed))
+	next := 1
+	for _, t := range unnamed {
+		name := "graph_table"
+		for ; ; next++ {
+			if next > 1 {
+				name = fmt.Sprintf("graph_table_%d", next)
+			}
+			if !taken[name] {
+				break
+			}
+		}
+		taken[name] = true
+		names[t] = name
+	}
+	return names
 }
 
 // checkGraphTableSubset rejects, by name, the constructs outside the supported
@@ -164,7 +214,7 @@ func graphRefShapeError(ctx context.Context, name *tree.UnresolvedName, domains 
 		return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE all-properties reference %s", text)
 	}
 	if name.NumParts == 1 {
-		if _, ok := domains[name.ColName()]; ok {
+		if _, ok := domains[strings.ToLower(name.ColName())]; ok {
 			return moerr.NewNotSupportedf(ctx, "GRAPH_TABLE element reference %s", text)
 		}
 	}
@@ -172,6 +222,14 @@ func graphRefShapeError(ctx context.Context, name *tree.UnresolvedName, domains 
 		return moerr.NewInvalidInputf(ctx, "GRAPH_TABLE property reference %s must be qualified by a graph variable", text)
 	}
 	return nil
+}
+
+// graphVariableName is the graph variable a property reference is qualified
+// by. A pattern declares its variables through the identifier rule, which
+// compares them without regard to case whatever lower_case_table_names is, so
+// a reference is compared the same way.
+func graphVariableName(name *tree.UnresolvedName) string {
+	return strings.ToLower(name.TblName())
 }
 
 // variable looks up a graph variable visible to the expression.
@@ -206,7 +264,7 @@ func (s graphScope) property(ctx context.Context, name *tree.UnresolvedName) (tr
 		return nil, err
 	}
 	text := tree.String(name, dialect.MYSQL)
-	varName, prop := name.TblName(), strings.ToLower(name.ColName())
+	varName, prop := graphVariableName(name), strings.ToLower(name.ColName())
 	v, err := s.variable(ctx, varName)
 	if err != nil {
 		return nil, err

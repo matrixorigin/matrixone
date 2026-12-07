@@ -17,6 +17,7 @@ package plan
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
@@ -35,7 +36,8 @@ func registerGraph(t *testing.T, compiler *MockCompilerContext, ddl string) {
 	decl, err := ParseGraphDeclaration(context.Background(), ddl)
 	require.NoError(t, err, ddl)
 	defer decl.Free()
-	name := string(decl.Name.ObjectName)
+	// The mock catalog holds its relations under lower-case names.
+	name := strings.ToLower(string(decl.Name.ObjectName))
 	compiler.tables[name] = &TableDef{Name: name, DbName: "tpch", TableType: catalog.SystemGraphRel, Createsql: GraphDeclarationSQL(decl)}
 	compiler.objects[name] = &ObjectRef{SchemaName: "tpch", ObjName: name}
 }
@@ -356,6 +358,46 @@ func firstGraphTable(t *testing.T, stmt tree.Statement) *tree.GraphTable {
 			return g
 		default:
 			t.Fatalf("unexpected FROM item %T", from)
+		}
+	}
+}
+
+// Graph variables are compared without regard to case in a pattern and in the
+// references to it, and a graph's stored table names are looked up as they are
+// stored, whatever lower_case_table_names is.
+func TestGraphTableIdentifierCase(t *testing.T) {
+	base := newGraphTestCompiler(t, "create table acct_cols (id bigint primary key, name varchar(32))", "create table acct_other (id bigint primary key)")
+	withName, other := DeepCopyTableDef(base.tables["acct_cols"], true), DeepCopyTableDef(base.tables["acct_other"], true)
+	withName.Name, other.Name = "Acct", "acct"
+	created, err := mysql.ParseOne(context.Background(), "create property graph bank vertex tables (Acct as holder key (id) label party properties (id, name))", 0)
+	require.NoError(t, err)
+	defer created.Free()
+	graph := &TableDef{Name: "bank", DbName: "tpch", TableType: catalog.SystemGraphRel, Createsql: GraphDeclarationSQL(created.(*tree.CreatePropertyGraph))}
+	compiler := &caseSensitiveGraphCompiler{MockCompilerContext: base, defs: map[string]*TableDef{"bank": graph, "Acct": withName, "acct": other}}
+
+	scanned := func(sql string, mode int64) []string {
+		t.Helper()
+		stmt, err := mysql.ParseOne(context.Background(), sql, mode)
+		require.NoError(t, err, sql)
+		defer stmt.Free()
+		p, err := BuildPlan(compiler, stmt, false, nil)
+		require.NoError(t, err, sql)
+		var tables []string
+		for _, node := range reachableNodes(p.GetQuery()) {
+			if node.NodeType == pb.Node_TABLE_SCAN {
+				tables = append(tables, node.TableDef.Name)
+			}
+		}
+		return tables
+	}
+	for _, mode := range []int64{0, 1} {
+		for _, sql := range []string{
+			"select * from graph_table(bank match (V is party) columns (V.name as n))",
+			"select * from graph_table(bank match (V is party where v.id = 1) columns (v.NAME as n))",
+			"select * from graph_table(bank match (v is party) where V.id = 1 columns (count(V.id) as n))",
+		} {
+			// "Acct" is read, not the "acct" beside it.
+			require.Equal(t, []string{"Acct"}, scanned(sql, mode), "%s (mode %d)", sql, mode)
 		}
 	}
 }

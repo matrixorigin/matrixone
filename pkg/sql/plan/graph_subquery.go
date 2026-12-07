@@ -84,6 +84,11 @@ func (r *graphExprRewriter) clause(c *tree.SelectClause, order tree.OrderBy) err
 				return err
 			}
 		}
+		// A GRAPH_TABLE without an alias goes by the name the FROM binder
+		// gives it.
+		for _, name := range graphTableImplicitNames(c.From.Tables) {
+			r.hide(scope, name)
+		}
 		for _, t := range c.From.Tables {
 			if err := r.tableExpr(t); err != nil {
 				return err

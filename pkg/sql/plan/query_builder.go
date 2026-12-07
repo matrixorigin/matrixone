@@ -13354,6 +13354,12 @@ func (builder *QueryBuilder) rewriteRightJoinToLeftJoin(nodeID int32) {
 }
 
 func (builder *QueryBuilder) buildFrom(stmt tree.TableExprs, ctx *BindContext, isRoot bool) (int32, error) {
+	for factor, name := range graphTableImplicitNames(stmt) {
+		if builder.graphNames == nil {
+			builder.graphNames = make(map[*tree.AliasedTableExpr]string)
+		}
+		builder.graphNames[factor] = name
+	}
 	if len(stmt) == 1 {
 		nodeID, _, err := builder.buildTable(stmt[0], ctx, nil)
 		return nodeID, err
@@ -14415,7 +14421,7 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		if _, generated := builder.graphScans[tbl]; generated && err == nil && tableDef != nil && tableDef.IsTemporary {
 			// The graph was bound to the persistent table of this name.
 			borrow = nil
-			obj, tableDef, err = builder.compCtx.ResolveWithoutTemporaryAlias(catalogDatabase, table, snapshot, nil)
+			obj, tableDef, err = resolveWithoutTemporaryTable(builder.compCtx, catalogDatabase, table, snapshot)
 		}
 		if err != nil {
 			return 0, "", err
@@ -14829,7 +14835,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 
 		bindingAlias := tbl.As
 		if _, isGraph := tbl.Expr.(*tree.GraphTable); isGraph && bindingAlias.Alias == "" {
-			bindingAlias.Alias = tree.Identifier(graphTableBindingName(ctx))
+			name, named := builder.graphNames[tbl]
+			if !named {
+				return 0, "", moerr.NewInternalError(builder.GetContext(), "GRAPH_TABLE outside a FROM clause")
+			}
+			bindingAlias.Alias = tree.Identifier(name)
 		}
 		err = builder.addBinding(nodeID, bindingAlias, ctx, sqlDatabase)
 		if err != nil {
