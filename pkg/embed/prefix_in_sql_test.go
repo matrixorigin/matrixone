@@ -184,6 +184,37 @@ func TestPrefixInRowDependentScalarSQL(t *testing.T) {
 				}()
 			}
 		})
+		t.Run("prepared_index_candidates", func(t *testing.T) {
+			_, err := db.ExecContext(ctx, "create table prefix_row_scalar.idx(id int primary key, v varchar(32), key iv(v))")
+			require.NoError(t, err)
+			_, err = db.ExecContext(ctx, "insert into prefix_row_scalar.idx values (1,'a'),(2,'b'),(3,'c')")
+			require.NoError(t, err)
+			stmt, err := db.PrepareContext(ctx, "select id from prefix_row_scalar.idx where v in (?,?) order by id")
+			require.NoError(t, err)
+			defer stmt.Close()
+			for _, tc := range []struct {
+				a, b any
+				want []int
+			}{
+				{a: "a", b: "c", want: []int{1, 3}},
+				{a: nil, b: "b", want: []int{2}},
+				{a: "c", b: "a", want: []int{1, 3}},
+			} {
+				func() {
+					rows, err := stmt.QueryContext(ctx, tc.a, tc.b)
+					require.NoError(t, err)
+					defer rows.Close()
+					var ids []int
+					for rows.Next() {
+						var id int
+						require.NoError(t, rows.Scan(&id))
+						ids = append(ids, id)
+					}
+					require.NoError(t, rows.Err())
+					require.Equal(t, tc.want, ids)
+				}()
+			}
+		})
 		t.Run("constant_null_candidates", func(t *testing.T) {
 			for _, tc := range []struct {
 				expr string

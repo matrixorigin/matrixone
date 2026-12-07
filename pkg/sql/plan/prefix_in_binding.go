@@ -79,7 +79,8 @@ func preparePrefixInArgs(ctx context.Context, args []*Expr) ([]*Expr, error) {
 			items[i] = &copy
 			continue
 		}
-		if types.T(item.Typ.Id).IsMySQLString() && !preparedExprContainsParam(item) {
+		if types.T(item.Typ.Id).IsMySQLString() &&
+			(!preparedExprContainsParam(item) || isStableSerializedPrefixCandidate(item)) {
 			continue
 		}
 		cast, err := appendCastBeforeExpr(ctx, item, target)
@@ -93,4 +94,21 @@ func preparePrefixInArgs(ctx context.Context, args []*Expr) ([]*Expr, error) {
 	copy.Expr = &pb.Expr_List{List: &pb.ExprList{List: items}}
 	args[1] = &copy
 	return nil, nil
+}
+
+// Serializers produce an opaque, stable string representation regardless of
+// parameter types. Recasting their output is unnecessary and obscures index
+// bounds built from serialized keys.
+func isStableSerializedPrefixCandidate(expr *Expr) bool {
+	f := expr.GetF()
+	if f == nil || f.Func == nil {
+		return false
+	}
+	id, _ := function.DecodeOverloadID(f.Func.Obj)
+	switch id {
+	case function.SERIAL, function.SERIAL_FULL, function.PHYSICAL_SERIAL, function.PHYSICAL_SERIAL_FULL:
+		return true
+	default:
+		return false
+	}
 }
