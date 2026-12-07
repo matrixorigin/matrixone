@@ -307,6 +307,10 @@ func (p *graphPatternPlanner) lower(ctx context.Context, start *GraphElementTabl
 		p.recordSource(table)
 		name := tree.NewTableName(tree.Identifier(table.table),
 			tree.ObjectNamePrefix{ExplicitSchema: true, SchemaName: tree.Identifier(p.database)}, nil)
+		if p.builder.graphScans == nil {
+			p.builder.graphScans = make(map[*tree.TableName]struct{})
+		}
+		p.builder.graphScans[name] = struct{}{}
 		return tree.NewAliasedTableExpr(name, alias, nil)
 	}
 	join := func(left, right tree.TableExpr, on tree.Expr) tree.TableExpr {

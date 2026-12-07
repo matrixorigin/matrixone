@@ -22,13 +22,10 @@ import (
 func (r *graphExprRewriter) subquery(s tree.SelectStatement) error {
 	switch v := s.(type) {
 	case *tree.Select:
-		r.shadow = append(r.shadow, map[string]bool{})
-		defer func() { r.shadow = r.shadow[:len(r.shadow)-1] }()
 		if v.With != nil {
+			// A CTE name hides a graph variable only where a FROM clause
+			// names it, which the clause's own aliases record.
 			for _, cte := range v.With.CTEs {
-				if cte.Name != nil {
-					r.hide(r.shadow[len(r.shadow)-1], string(cte.Name.Alias))
-				}
 				inner, ok := cte.Stmt.(tree.SelectStatement)
 				if !ok {
 					return r.unsupported(cte.Stmt)

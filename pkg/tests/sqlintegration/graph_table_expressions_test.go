@@ -218,6 +218,16 @@ func TestGraphTableSubqueries(t *testing.T) {
 				bankGraph("(a)-[t is transfer]->(b) where a.id in (with big as (select src from xfer where amount >= 40) select src from big)", "a.name, t.amount"),
 				"select a.name, t.amount " + bankJoin + " where a.id in (with big as (select src from xfer where amount >= 40) select src from big)",
 				nil, []string{"D|40", "E|50", "NULL|80", "A|10", "A|20"}},
+			// A CTE hides a graph variable of its name only in a FROM clause
+			// that reads it.
+			{"an unused common table expression named like a variable",
+				bankGraph("(a)-[t is transfer]->(b) where exists (with a as (select 1) select 1 where a.id = 1)", "a.name, t.amount"),
+				"select a.name, t.amount " + bankJoin + " where exists (with a as (select 1) select 1 where a.id = 1)",
+				nil, []string{"A|10", "A|20"}},
+			{"a common table expression named like a variable and read",
+				bankGraph("(a)-[t is transfer]->(b) where exists (with a as (select 4 as id) select 1 from a where a.id = b.id)", "a.name, t.amount"),
+				"select a.name, t.amount " + bankJoin + " where exists (with a as (select 4 as id) select 1 from a where a.id = b.id)",
+				nil, []string{"E|50"}},
 			{"a GRAPH_TABLE nested in a subquery",
 				bankGraph("(a)-[t is transfer]->(b) where a.id in (select x from graph_table(bank match (s)-[is transfer]->(d where d.name = 'B') columns (s.id as x)) g2)", "a.name, t.amount"),
 				"select a.name, t.amount " + bankJoin + " where a.id in (select s.id from acct s join xfer e on e.src = s.id join acct d on d.id = e.dst where d.name = 'B')",

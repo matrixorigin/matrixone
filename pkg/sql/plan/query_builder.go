@@ -14412,6 +14412,11 @@ func (builder *QueryBuilder) buildTable(stmt tree.TableExpr, ctx *BindContext, t
 		} else {
 			obj, tableDef, err = resolveIndexMaintenanceSource(builder.compCtx, tbl, catalogDatabase, table, snapshot, nil)
 		}
+		if _, generated := builder.graphScans[tbl]; generated && err == nil && tableDef != nil && tableDef.IsTemporary {
+			// The graph was bound to the persistent table of this name.
+			borrow = nil
+			obj, tableDef, err = builder.compCtx.ResolveWithoutTemporaryAlias(catalogDatabase, table, snapshot, nil)
+		}
 		if err != nil {
 			return 0, "", err
 		}

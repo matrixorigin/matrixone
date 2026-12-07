@@ -399,7 +399,11 @@ type updateTargetScope struct {
 type QueryBuilder struct {
 	// graphBudget bounds GRAPH_TABLE planning work for the whole statement.
 	// It is allocated by the first GRAPH_TABLE the statement binds.
-	graphBudget       *graphPlanBudget
+	graphBudget *graphPlanBudget
+	// graphScans holds the table references a GRAPH_TABLE generated for its
+	// base tables. A graph is declared over persistent tables, so such a
+	// reference never binds to a session temporary table of the same name.
+	graphScans        map[*tree.TableName]struct{}
 	dmlRewriteTargets map[*tree.TableName]*dmlTargetRewrite
 	dmlRewriteFilters map[int32]struct{}
 	// mixedDomainCoalesce is set when the statement binds a binary-typed

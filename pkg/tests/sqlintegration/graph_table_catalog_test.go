@@ -133,6 +133,15 @@ func TestGraphTableFollowsTheCatalog(t *testing.T) {
 		pgExec(t, ctx, conn, "create temporary table org_graph (id int)")
 		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, pgManagers))
 		pgExec(t, ctx, conn, "drop table org_graph")
+		// Nor does a temporary table of a base table's name: the graph was
+		// declared over the persistent table, and the query reads that one.
+		pgExec(t, ctx, conn, "create temporary table employee (id bigint primary key, name varchar(32), manager_id bigint)",
+			"insert into employee values (7, 'Temp', null), (8, 'Shadow', 7)")
+		require.Equal(t, []string{"Shadow|Temp"}, pgRows(t, ctx, conn, "select e.name, m.name from employee e join employee m on m.id = e.manager_id"))
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, pgRows(t, ctx, conn, pgManagers))
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
+		pgExec(t, ctx, conn, "drop table employee")
+		require.ElementsMatch(t, []string{"Alice|Robin", "Pat|Alice"}, execute())
 		require.Equal(t, []string{"org_graph|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
 	})
 }
