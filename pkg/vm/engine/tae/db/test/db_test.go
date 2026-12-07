@@ -9653,12 +9653,21 @@ func Test_CheckpointChaos2(t *testing.T) {
 	rmFn, err := objectio.InjectCheckpointSave(msg)
 	assert.NoError(t, err)
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*2)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*20)
 	defer cancel()
 	maxICKP := tae.DB.BGCheckpointRunner.MaxIncrementalCheckpoint()
 	filesBeforeFailure := snapshotFileService(t, tae.Runtime.Fs)
 	err = tae.DB.ForceGlobalCheckpoint(ctx, maxICKP.GetEnd(), 0)
-	assert.Error(t, err)
+	// A caller deadline can fire before a queued request reaches the injected
+	// save. Require the specific fault so the rollback assertion below belongs
+	// to this request rather than to an unrelated timeout.
+	require.ErrorContains(t, err, msg)
+
+	// Keep the fault active until the executor has finished rolling back the
+	// failed publication.
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second*20)
+	defer cancel()
+	assert.NoError(t, tae.DB.BGCheckpointRunner.WaitRunningCKPDoneForTest(ctx, true))
 	require.Equal(t, filesBeforeFailure, snapshotFileService(t, tae.Runtime.Fs),
 		"failed GCKP publication must roll back its data and table-ID objects")
 	maxGCKP := tae.DB.BGCheckpointRunner.MaxGlobalCheckpoint()
@@ -9668,9 +9677,6 @@ func Test_CheckpointChaos2(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, err)
 
-	ctx, cancel = context.WithTimeout(context.Background(), time.Second*20)
-	defer cancel()
-	assert.NoError(t, tae.DB.BGCheckpointRunner.WaitRunningCKPDoneForTest(ctx, true))
 	err = tae.DB.ForceGlobalCheckpoint(ctx, maxICKP.GetEnd(), 0)
 	assert.NoError(t, err)
 	maxGCKP = tae.DB.BGCheckpointRunner.MaxGlobalCheckpoint()
