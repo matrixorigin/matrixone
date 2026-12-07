@@ -222,7 +222,7 @@ func (exec *sum64Exec[A, T]) BatchFill(offset int, groups []uint64, vectors []*v
 		return nil
 	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
-	nulls := vec.GetNulls().GetBitmap()
+	nulls := rowNulls(vec)
 	if len(exec.state) > 1 {
 		return exec.sumChunks(offset, groups, vals, nulls)
 	}
@@ -294,8 +294,8 @@ func (exec *sum64Exec[A, T]) batchFillFloat(offset int, groups []uint64, vec *ve
 func (exec *sum64Exec[A, T]) floatFill(offset int, groups []uint64, vec *vector.Vector, table []floatFillGroup) {
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
 	constMask := -min(1, len(vals)-1)
-	nulls := vec.GetNulls().GetBitmap()
-	hasNull := vec.HasNull()
+	nulls := rowNulls(vec)
+	hasNull := !nulls.IsEmpty()
 	plain := !hasNull && constMask != 0
 	table = table[:cap(table)]
 	entries := uint64(0)

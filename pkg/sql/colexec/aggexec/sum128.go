@@ -157,13 +157,27 @@ func (exec *sum128Exec[A]) bulkFillRange(groupIndex, offset, n int, vectors []*v
 	return nil
 }
 
+// noRowNulls is the row NULLs of a constant that is not NULL: none. It is
+// never written.
+var noRowNulls bitmap.Bitmap
+
+// rowNulls returns the NULLs of vec's rows for a vector that is not a
+// constant NULL. A constant that is not NULL has none, whatever its bitmap
+// holds: a vector made constant keeps the NULLs of the rows it had.
+func rowNulls(vec *vector.Vector) *bitmap.Bitmap {
+	if vec.IsConst() {
+		return &noRowNulls
+	}
+	return vec.GetNulls().GetBitmap()
+}
+
 func (exec *sum128Exec[A]) BatchFill(offset int, groups []uint64, vectors []*vector.Vector) error {
 	vec := vectors[0]
 	if len(groups) == 0 || vec.IsConstNull() {
 		return nil
 	}
 	vals := vector.MustFixedColNoTypeCheck[A](vec)
-	nulls := vec.GetNulls().GetBitmap()
+	nulls := rowNulls(vec)
 	if len(exec.state) > 1 {
 		exec.sumChunks(offset, groups, vals, nulls)
 		return nil
