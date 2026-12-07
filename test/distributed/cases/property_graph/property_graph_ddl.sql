@@ -139,6 +139,26 @@ drop property graph org_graph;
 drop property graph org_graph;
 show property graphs;
 
+-- a temporary table of the session never stands in for a graph or a base table
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+create temporary table shadow (id int primary key);
+create property graph if not exists shadow vertex tables (nosuch as v key (id) label l no properties);
+create property graph if not exists neighbour vertex tables (nosuch as v key (id) label l no properties);
+show property graphs;
+create property graph if not exists shadow vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+show create property graph shadow;
+create temporary table employee (other int);
+show property graphs;
+create property graph beside vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+drop property graph shadow;
+drop property graph beside;
+show property graphs;
+drop table shadow;
+drop table employee;
+drop table employee;
+
 -- dropping a database drops its graphs
 create table employee (id bigint primary key, name varchar(32), manager_id bigint);
 create property graph org_graph vertex tables (employee as people key (id) label person properties (name));

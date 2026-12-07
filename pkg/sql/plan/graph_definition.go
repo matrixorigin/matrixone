@@ -159,7 +159,7 @@ func sameKeys(a, b map[string]string) bool {
 func bindGraphElementTable(compiler CompilerContext, database string, d *tree.GraphTableDeclaration, snapshot *Snapshot) (*GraphElementTable, error) {
 	ctx := compiler.GetContext()
 	table := string(d.Table)
-	obj, def, err := compiler.Resolve(database, table, snapshot, nil)
+	obj, def, err := resolvePersistentRelation(compiler, database, table, snapshot)
 	if err != nil {
 		return nil, err
 	}

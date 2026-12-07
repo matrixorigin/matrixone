@@ -4910,7 +4910,10 @@ func (s *Scope) dropTableSingleResolved(
 	var isTemp bool
 	var originTableName string
 
-	if dbSource == nil {
+	// A view or a property graph is never temporary. Its drop names the
+	// persistent relation even when the session has a temporary table of the
+	// same name, which must not be dropped in its place.
+	if dbSource == nil && !isView {
 		if session := c.proc.GetSession(); session != nil {
 			if real, ok := session.GetTempTable(dbName, tblName); ok {
 				originTableName = tblName

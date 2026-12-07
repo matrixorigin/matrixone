@@ -76,6 +76,16 @@ func isStoredGraphDeclaration(ctx context.Context) bool {
 	return ctx != nil && ctx.Value(storedGraphDeclarationKey{}) != nil
 }
 
+// resolvePersistentRelation resolves a name among the persistent relations of
+// a database. A graph and its base tables are persistent, and the executor
+// creates and drops a graph there, so a temporary table of the session that
+// has the same name must not stand in for either: it would hide a graph from
+// DROP and SHOW, pass for an existing graph under IF NOT EXISTS, and make a
+// graph's status depend on the session that asks.
+func resolvePersistentRelation(ctx CompilerContext, database, name string, snapshot *Snapshot) (*ObjectRef, *TableDef, error) {
+	return ctx.ResolveWithoutTemporaryAlias(database, name, snapshot, nil)
+}
+
 func graphDatabase(ctx CompilerContext, name *tree.TableName) (string, error) {
 	database := string(name.SchemaName)
 	if database == "" {
@@ -108,7 +118,7 @@ func buildCreatePropertyGraph(stmt *tree.CreatePropertyGraph, ctx CompilerContex
 	// because a base table had been dropped, is INVALID in the copy too.
 	check := !isStoredGraphDeclaration(ctx.GetContext())
 	if check && stmt.IfNotExists {
-		_, existing, err := ctx.Resolve(database, name, nil, nil)
+		_, existing, err := resolvePersistentRelation(ctx, database, name, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -154,7 +164,7 @@ func buildDropPropertyGraph(stmt *tree.DropPropertyGraph, ctx CompilerContext) (
 	// The executor drops a graph as it drops a view, and treats an empty name
 	// as nothing to do.
 	dropTable := &plan.DropTable{IfExists: stmt.IfExists, Database: database, Table: string(stmt.Name.ObjectName), IsView: true}
-	obj, tableDef, err := ctx.Resolve(database, dropTable.Table, nil, nil)
+	obj, tableDef, err := resolvePersistentRelation(ctx, database, dropTable.Table, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +204,7 @@ func buildShowCreatePropertyGraph(stmt *tree.ShowCreatePropertyGraph, snapshot *
 		return nil, err
 	}
 	name := string(stmt.Name.ObjectName)
-	obj, tableDef, err := ctx.Resolve(database, name, snapshot, nil)
+	obj, tableDef, err := resolvePersistentRelation(ctx, database, name, snapshot)
 	if err != nil {
 		return nil, err
 	}

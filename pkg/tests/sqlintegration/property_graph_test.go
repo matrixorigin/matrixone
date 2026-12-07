@@ -218,6 +218,27 @@ func TestPropertyGraphCatalog(t *testing.T) {
 		require.ErrorContains(t, err, "no such table")
 		pgExec(t, ctx, conn, "drop property graph org_graph")
 
+		// A temporary table of the session never stands in for a graph or for a
+		// base table: both are persistent, as is everything the graph DDL reads.
+		pgExec(t, ctx, conn, pgEmployeeTable, "create temporary table shadow (id int primary key)")
+		const overNothing = "create property graph if not exists %s vertex tables (nosuch as v key (id) label l no properties)"
+		for _, name := range []string{"shadow", "neighbour"} {
+			_, err = conn.ExecContext(ctx, fmt.Sprintf(overNothing, name))
+			require.ErrorContains(t, err, "no such table", name)
+		}
+		require.Empty(t, pgRows(t, ctx, conn, "show property graphs"))
+		pgExec(t, ctx, conn, "create property graph if not exists shadow vertex tables (employee as v key (id) label l no properties)")
+		require.Equal(t, []string{"shadow|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+		require.Len(t, pgRows(t, ctx, conn, "show create property graph shadow"), 1)
+		// A temporary table named like the base table changes nothing either.
+		pgExec(t, ctx, conn, "create temporary table employee (other int)")
+		require.Equal(t, []string{"shadow|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+		pgExec(t, ctx, conn, "create property graph beside vertex tables (employee as v key (id) label l no properties)")
+		require.Equal(t, []string{"beside|VALID", "shadow|VALID"}, pgRows(t, ctx, conn, "show property graphs"))
+		pgExec(t, ctx, conn, "drop property graph shadow", "drop property graph beside")
+		require.Empty(t, pgRows(t, ctx, conn, pgGraphs(database)))
+		pgExec(t, ctx, conn, "drop table shadow", "drop table employee", "drop table employee")
+
 		// Dropping a database drops its graphs.
 		pgExec(t, ctx, conn, pgEmployeeTable, pgOrgGraph, "use "+other, "drop database "+database)
 		require.Equal(t, []string{"0"}, pgRows(t, ctx, conn, "select count(*) from mo_catalog.mo_tables where reldatabase = '"+database+"'"))

@@ -219,6 +219,37 @@ invalid input: unknown property graph pgq_ddl.org_graph
 show property graphs;
 ➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
 create table employee (id bigint primary key, name varchar(32), manager_id bigint);
+create temporary table shadow (id int primary key);
+create property graph if not exists shadow vertex tables (nosuch as v key (id) label l no properties);
+no such table pgq_ddl.nosuch
+create property graph if not exists neighbour vertex tables (nosuch as v key (id) label l no properties);
+no such table pgq_ddl.nosuch
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
+create property graph if not exists shadow vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+shadow  ¦  VALID
+show create property graph shadow;
+➤ Property Graph[12,6,0]  ¦  Create Property Graph[12,99,0]  𝄀
+shadow  ¦  create property graph `shadow` vertex tables (`employee` as `v` key (`id`) label `l` no properties)
+create temporary table employee (other int);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+shadow  ¦  VALID
+create property graph beside vertex tables (employee as v key (id) label l no properties);
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]  𝄀
+beside  ¦  VALID  𝄀
+shadow  ¦  VALID
+drop property graph shadow;
+drop property graph beside;
+show property graphs;
+➤ Property_graphs_in_pgq_ddl[12,5000,0]  ¦  Status[12,65535,0]
+drop table shadow;
+drop table employee;
+drop table employee;
+create table employee (id bigint primary key, name varchar(32), manager_id bigint);
 create property graph org_graph vertex tables (employee as people key (id) label person properties (name));
 use pgq_ddl_other;
 drop database pgq_ddl;
