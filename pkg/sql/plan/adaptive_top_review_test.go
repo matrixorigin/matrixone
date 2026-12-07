@@ -87,7 +87,11 @@ func TestAdaptiveTopUnsupportedRegionKeepsExactGraph(t *testing.T) {
 			}
 			count := len(tc.builder.qry.Nodes)
 			children := append([]int32(nil), tc.builder.qry.Nodes[root].Children...)
-			got, err := tc.builder.buildAdaptiveIvfTop(root, v, newVectorJoinIvfIndex(), nil, nil, &ivfIndexContext{})
+			unused := func(int32, *vectorSortContext, map[[2]int32]*plan.Expr) (int32, error) {
+				t.Fatal("an unsupported region builds no branch")
+				return 0, nil
+			}
+			got, err := tc.builder.buildAdaptiveVectorTop(root, v, nil, adaptiveVectorBranches{post: unused, pre: unused})
 			require.NoError(t, err)
 			require.Equal(t, root, got)
 			require.Len(t, tc.builder.qry.Nodes, count, "must not leave partially rewritten candidates")

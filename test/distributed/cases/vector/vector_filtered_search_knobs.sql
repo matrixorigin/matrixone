@@ -9,6 +9,7 @@ use vector_filtered_search_knobs;
 
 set experimental_hnsw_index = 1;
 set experimental_ivf_index = 1;
+set enable_vector_auto_mode_by_default = 0;
 
 create table t_hnsw(id bigint primary key, category int not null, v vecf32(2));
 insert into t_hnsw select result, if(result <= 500, 0, 1), cast(concat('[', result, ',0]') as vecf32(2)) from generate_series(1, 1000, 1) g;

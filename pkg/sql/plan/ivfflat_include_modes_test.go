@@ -903,3 +903,119 @@ func TestApplyIndicesForSortUsingIvfflat_PreMatchesIterativeIndexFilters(t *test
 		require.Equal(t, iterative.preFilters, pre.preFilters, "pre uses INCLUDE columns as iterative, covered=%v", covered)
 	}
 }
+
+// An auto query runs one search, selected from its filter and estimated selectivity: post
+// without a filter, iterative above 1%, the exact sort at 1% or below. No mode runs auto
+// when enable_vector_auto_mode_by_default is on. No region builds ADAPTIVE_TOP.
+func TestApplyIndicesForSortUsingIvfflat_AutoSelectsOneSearch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        string
+		autoDefault int8
+		filter      string // "", "category" or "distance"
+		selectivity float64
+		exact, post float64 // vector_auto_exact_selectivity, vector_auto_post_selectivity
+		want        string  // "post", "iterative" or "force"
+	}{
+		{"no filter", "auto", 0, "", 0.005, 0.01, 0.8, "post"},
+		{"distance range only", "auto", 0, "distance", 0.005, 0.01, 0.8, "post"},
+		{"selectivity above 1%", "auto", 0, "category", 0.25, 0.01, 0.8, "iterative"},
+		{"selectivity at most 1%", "auto", 0, "category", 0.005, 0.01, 0.8, "force"},
+		{"selectivity at least 80%", "auto", 0, "category", 0.9, 0.01, 0.8, "post"},
+		{"session exact threshold", "auto", 0, "category", 0.25, 0.3, 0.8, "force"},
+		{"session post threshold", "auto", 0, "category", 0.25, 0.01, 0.2, "post"},
+		{"default runs auto", "", 1, "category", 0.25, 0.01, 0.8, "iterative"},
+		{"default without auto", "", 0, "category", 0.25, 0.01, 0.8, "post"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder, ctx, scanNode, scanNodeID, multiTableIndex := newIvfIncludeModeTestBuilder(t)
+			mockCtx := builder.compCtx.(*customMockCompilerContext)
+			resolve := mockCtx.resolveVarFunc
+			mockCtx.resolveVarFunc = func(varName string, isSystem, isGlobal bool) (interface{}, error) {
+				switch varName {
+				case "enable_vector_auto_mode_by_default":
+					return tc.autoDefault, nil
+				case "vector_auto_exact_selectivity":
+					return tc.exact, nil
+				case "vector_auto_post_selectivity":
+					return tc.post, nil
+				}
+				return resolve(varName, isSystem, isGlobal)
+			}
+			for _, def := range multiTableIndex.IndexDefs {
+				scanNode.TableDef.Indexes = append(scanNode.TableDef.Indexes, def)
+			}
+			scanNode.Stats = &plan.Stats{TableCnt: 1e6, Selectivity: tc.selectivity}
+			scanTag := scanNode.BindingTags[0]
+			vecCtx := newIvfIncludeModeVectorSortContext(scanNode, scanNodeID, tc.mode, 0)
+			vecCtx.providerNodeID = -1
+			switch tc.filter {
+			case "distance":
+				scanNode.FilterList = []*plan.Expr{{
+					Typ: plan.Type{Id: int32(types.T_bool)},
+					Expr: &plan.Expr_F{F: &plan.Function{
+						Func: &plan.ObjectRef{ObjName: "<"},
+						Args: []*plan.Expr{
+							{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: DeepCopyExpr(&plan.Expr{Expr: &plan.Expr_F{F: vecCtx.distFnExpr}}).Expr},
+							MakePlan2Float64ConstExprWithType(5),
+						},
+					}},
+				}}
+			case "category":
+				scanNode.FilterList = []*plan.Expr{{
+					Typ: plan.Type{Id: int32(types.T_bool)},
+					Expr: &plan.Expr_F{F: &plan.Function{
+						Func: &plan.ObjectRef{ObjName: "="},
+						Args: []*plan.Expr{
+							{Typ: scanNode.TableDef.Cols[3].Typ, Expr: &plan.Expr_Col{Col: &plan.ColRef{RelPos: scanTag, ColPos: 3, Name: "category"}}},
+							MakePlan2Int32ConstExprWithType(1),
+						},
+					}},
+				}}
+			}
+
+			sortExpr := &plan.Expr{Typ: plan.Type{Id: int32(types.T_float64)}, Expr: &plan.Expr_F{F: vecCtx.distFnExpr}}
+			sortID := builder.appendNode(&plan.Node{
+				NodeType:   plan.Node_SORT,
+				Children:   []int32{scanNodeID},
+				OrderBy:    []*plan.OrderBySpec{{Expr: sortExpr}},
+				Limit:      DeepCopyExpr(vecCtx.limit),
+				RankOption: DeepCopyRankOption(vecCtx.rankOption),
+			}, ctx)
+			projectID := builder.appendNode(&plan.Node{
+				NodeType:    plan.Node_PROJECT,
+				Children:    []int32{sortID},
+				ProjectList: vecCtx.projNode.ProjectList,
+			}, ctx)
+			vecCtx.projNode = builder.qry.Nodes[projectID]
+			vecCtx.sortNode = builder.qry.Nodes[sortID]
+			vecCtx.orderExpr = sortExpr
+			vecCtx.limit = builder.qry.Nodes[sortID].Limit
+			vecCtx.resultLimit = builder.qry.Nodes[sortID].Limit
+
+			root, err := builder.applyIndicesForSortUsingIvfflat(projectID, vecCtx, multiTableIndex, nil, nil)
+			require.NoError(t, err)
+			for _, node := range builder.qry.Nodes {
+				require.NotEqual(t, plan.Node_ADAPTIVE_TOP, node.NodeType)
+			}
+			search := findIvfTableFunctionNode(builder, root)
+			if tc.want == "force" {
+				require.Equal(t, projectID, root)
+				require.Nil(t, search)
+				require.Equal(t, "force", builder.qry.Nodes[sortID].RankOption.GetMode())
+				return
+			}
+			require.NotNil(t, search)
+			multiRound, err := ivfflatplan.MultiRound(search.IndexSearchScan)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == "iterative", multiRound)
+			if tc.want == "iterative" {
+				require.Equal(t, "iterative", builder.qry.Nodes[sortID].RankOption.GetMode())
+			}
+			if tc.want == "post" && tc.filter == "category" && tc.mode == "auto" {
+				// The filter on the INCLUDE column category runs in the index search.
+				require.NotEmpty(t, search.IndexSearchScan.PreFilters)
+			}
+		})
+	}
+}

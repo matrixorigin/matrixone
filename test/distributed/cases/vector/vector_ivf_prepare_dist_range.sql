@@ -13,6 +13,7 @@ drop database if exists ivf_prep_range;
 create database ivf_prep_range;
 use ivf_prep_range;
 set experimental_ivf_index = 1;
+set enable_vector_auto_mode_by_default = 0;
 
 create table t(id int primary key, v vecf32(3));
 insert into t values (1,'[1,1,1]'),(2,'[2,2,2]'),(3,'[9,9,9]'),(4,'[10,10,10]');

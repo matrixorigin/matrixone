@@ -120,15 +120,14 @@ select count(*) as membership_keys from t_auto where file_id = 1;
 select count(*) as post_rows from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=post', 'nprobe=2') p;
 select group_concat(id order by id) as pre_one_list_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=pre', 'nprobe=1') p;
 select group_concat(id order by id) as force_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=force') f;
+-- auto runs one search, selected from the filter's estimated selectivity.
 -- @separator:table
--- @regex("Adaptive Top", true)
--- @regex("(?s)NProbe: (2)\b.*NProbe: \1\b", true)
+-- @regex("Adaptive Top", false)
+-- @regex("Vector Index Scan", true)
 explain select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
--- The exact-sort table scan in the third child must stay idle.
 -- @separator:table
--- @regex("Vector Index Search Summary: search_count=([2-9]|[1-9][0-9]+) round_count=\1 buckets_searched=[1-9][0-9]* bucket_windows=0:([2-4])(?:, 0:\2)+(?:, \.\.\.\([1-9][0-9]* skipped\)\.\.\., 0:\2(?:, 0:\2)*)? row_limits=", true)
--- @regex("Vector Index Execution: search_count=2 readers=", true)
--- @regex("Sort Key: l2_distance\(t_auto\.v,[^\n]*\n[^\n]*Limit: 4[^\n]*\n[^\n]*Table Scan on vector_filtered_search_ivfflat\.t_auto[^\n]*\n[^\n]*inputRows=0\s+outputRows=0\b", true)
+-- @regex("Vector Index Search Summary: search_count=1 ", true)
+-- @regex("Adaptive Top", false)
 explain analyze select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1';
 select group_concat(id order by id) as auto_ids from (select id from t_auto where file_id = 1 order by l2_distance(v, '[0,0]') limit 4 by rank with option 'mode=auto', 'nprobe=1') a;
 
@@ -149,9 +148,11 @@ select count(*), count(distinct id) from (select c.id from t_cos c where c.id in
 create table t_inc(id bigint primary key, category int not null, tag int, v vecf32(2));
 insert into t_inc select id, category, tag, v from t;
 create index i_inc using ivfflat on t_inc(v) lists = 10 op_type 'vector_l2_ops' include(category);
+set enable_vector_auto_mode_by_default = 0;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", true)
 explain select id from t_inc where category = 1 order by l2_distance(v, '[0,0]') limit 10;
+set enable_vector_auto_mode_by_default = 1;
 -- @separator:table
 -- @regex("Index Filter: [^\n]*category", true)
 -- @regex("Join Type: SEMI", false)

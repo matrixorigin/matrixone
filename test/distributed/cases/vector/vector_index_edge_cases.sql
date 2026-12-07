@@ -73,6 +73,7 @@ EXPLAIN SELECT id, name, score FROM test_vector_edge_cases
 ORDER BY l2_distance(embedding, '[0.863103449344635,0.6232981085777283,0.3308980166912079,0.06355834752321243,0.3109823167324066,0.32518333196640015,0.7296061515808105,0.6375574469566345,0.8872127532958984,0.472214937210083,0.11959424614906311,0.7132447957992554,0.7607850432395935,0.5612772107124329,0.7709671854972839,0.49379560351371765]')
 LIMIT 3;
 
+set enable_vector_auto_mode_by_default = 0;
 -- EXPLAIN for case with filter (should show over-fetch)
 -- @separator:table
 EXPLAIN SELECT id, name, score FROM test_vector_edge_cases
@@ -116,5 +117,6 @@ WHERE vec_dist <= 1.0 AND vec_dist > 0.4
 ORDER BY vec_dist
 LIMIT 3;
 
+set enable_vector_auto_mode_by_default = 1;
 -- Cleanup
 drop table test_vector_edge_cases;
