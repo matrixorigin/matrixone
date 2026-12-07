@@ -48,16 +48,29 @@ func TestStringShuffleRangePrecision(t *testing.T) {
 			}
 			s.Eval()
 			s.ReleaseUnused()
-			require.Nil(t, s.Result)
 			require.Equal(t, 0.999, s.Uniform)
 			if tc.step == 0 {
+				require.Nil(t, s.Result)
 				require.Empty(t, s.StringResult)
 				return
 			}
 			require.Len(t, s.StringResult, DefaultEvalSize-1)
+			if tc.name == "wide" {
+				require.Len(t, s.Result, DefaultEvalSize-1)
+			} else {
+				require.Nil(t, s.Result)
+			}
 			// Equal-sized objects place each quantile four objects apart.
 			for i, boundary := range s.StringResult {
-				require.Equal(t, binary.BigEndian.Uint64([]byte(prefixAt((i+1)*4))), boundary, "boundary %d", i)
+				prefix := []byte(prefixAt((i + 1) * 4))
+				require.Equal(t, binary.BigEndian.Uint64(prefix), boundary, "boundary %d", i)
+				if s.Result != nil {
+					var legacy float64
+					for _, digit := range prefix {
+						legacy = legacy*256 + float64(digit)
+					}
+					require.Equal(t, legacy, s.Result[i], "legacy boundary %d", i)
+				}
 			}
 
 			original := &StatsInfo{ShuffleRangeMap: map[string]*ShuffleRange{"k": s}}
@@ -67,7 +80,28 @@ func TestStringShuffleRangePrecision(t *testing.T) {
 			var decoded StatsInfo
 			require.NoError(t, decoded.Unmarshal(wire))
 			require.Equal(t, s.StringResult, decoded.ShuffleRangeMap["k"].StringResult)
+			require.Equal(t, s.Result, decoded.ShuffleRangeMap["k"].Result)
 			require.Equal(t, s.StringResult, proto.Clone(original).(*StatsInfo).ShuffleRangeMap["k"].StringResult)
 		})
 	}
+}
+
+// Two individually decodable candidates can leave a residual digit or be
+// out of order. The legacy writer can still publish them if floats differ.
+func TestDecodeStringRangesPreservesLegacyOutput(t *testing.T) {
+	legacy, exact := decodeStringRanges([]float64{5, 0}, 2, []byte{1, 2})
+	require.Equal(t, []float64{float64(0x0102) * (1 << 48), float64(0x0101) * (1 << 48)}, legacy)
+	require.Nil(t, exact)
+
+	legacy, exact = decodeStringRanges([]float64{2, 1}, 2, []byte{1, 2})
+	require.Equal(t, []float64{float64(0x0201) * (1 << 48), float64(0x0102) * (1 << 48)}, legacy)
+	require.Nil(t, exact)
+
+	const prefix = uint64(0x8000000000000401)
+	// With radix 4 and alphabet {0, 1, 4, 128}, this prefix's digits
+	// are 3,0,0,0,0,0,2,1. Converting the assembled uint64 once would
+	// round up, while accumulating its bytes as floats rounds down.
+	legacy, exact = decodeStringRanges([]float64{3*16384 + 2*4 + 1}, 8, []byte{0, 1, 4, 128})
+	require.Equal(t, []uint64{prefix}, exact)
+	require.Equal(t, []float64{float64(1 << 63)}, legacy)
 }

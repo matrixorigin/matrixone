@@ -25,13 +25,14 @@ import (
 func TestPatchStatsStringShuffleResult(t *testing.T) {
 	key := statsinfo.StatsInfoKey{AccId: 1, DatabaseID: 2, TableID: 3}
 	exact := []uint64{1<<63 | 1, 1<<63 | 3}
+	legacy := []float64{1, 2}
 	gs := &GlobalStats{}
 	gs.mu.cond = sync.NewCond(&gs.mu.Mutex)
 	gs.mu.statsInfoMap = map[statsinfo.StatsInfoKey]*statsinfo.StatsInfo{
 		key: {ShuffleRangeMap: map[string]*statsinfo.ShuffleRange{
 			"replace": {IsStrType: true, StringResult: exact},
 			"clear":   {IsStrType: true, StringResult: exact},
-			"keep":    {IsStrType: true, StringResult: exact},
+			"keep":    {IsStrType: true, Result: legacy, StringResult: exact},
 		}},
 	}
 	uniform := 0.25
@@ -47,5 +48,6 @@ func TestPatchStatsStringShuffleResult(t *testing.T) {
 	require.Equal(t, []float64{}, got["clear"].Result)
 	require.Nil(t, got["clear"].StringResult)
 	require.Equal(t, exact, got["keep"].StringResult)
+	require.Equal(t, legacy, got["keep"].Result)
 	require.Equal(t, uniform, got["keep"].Uniform)
 }

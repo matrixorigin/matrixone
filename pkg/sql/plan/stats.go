@@ -3761,9 +3761,10 @@ func DeepCopyStats(stats *plan.Stats) *plan.Stats {
 			ShuffleColMin: stats.HashmapStats.ShuffleColMin,
 			ShuffleColMax: stats.HashmapStats.ShuffleColMax,
 			ShuffleMethod: stats.HashmapStats.ShuffleMethod,
-			Nullcnt:       stats.HashmapStats.Nullcnt,
-			Ranges:        slices.Clone(stats.HashmapStats.Ranges),
-			StringRanges:  slices.Clone(stats.HashmapStats.StringRanges),
+		}
+		if len(stats.HashmapStats.StringRanges) > 0 {
+			hashmapStats.StringRanges = slices.Clone(stats.HashmapStats.StringRanges)
+			hashmapStats.Nullcnt = stats.HashmapStats.Nullcnt
 		}
 	}
 	return &plan.Stats{

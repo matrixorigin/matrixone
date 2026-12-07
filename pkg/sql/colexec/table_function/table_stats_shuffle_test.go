@@ -28,17 +28,16 @@ import (
 
 func TestFillStatsShuffleResult(t *testing.T) {
 	stats := &pb.StatsInfo{ShuffleRangeMap: map[string]*pb.ShuffleRange{
-		"k":      {IsStrType: true, Uniform: 0.1, StringResult: []uint64{9223372036854775809, 9223372036854775810, 9223372036854775811}},
-		"legacy": {IsStrType: true, Uniform: 0.2, Result: []float64{1.25, 2.5, 4.75}},
+		"dense": {IsStrType: true, StringResult: []uint64{1<<63 | 1, 1<<63 | 3}},
+		"wide":  {IsStrType: true, Result: []float64{1.25, 2.5, 4.75}, StringResult: []uint64{1<<63 | 1, 1<<63 | 3}},
 	}}
 	for _, tc := range []struct {
 		name    string
 		verbose bool
-		exact   string
 		legacy  string
 	}{
-		{name: "abbreviated", exact: `[9223372036854775809,"...",9223372036854775811]`, legacy: `[1.25,"...",4.75]`},
-		{name: "verbose", verbose: true, exact: `[9223372036854775809,9223372036854775810,9223372036854775811]`, legacy: `[1.25,2.5,4.75]`},
+		{name: "abbreviated", legacy: `[1.25,"...",4.75]`},
+		{name: "verbose", verbose: true, legacy: `[1.25,2.5,4.75]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			proc := testutil.NewProc(t)
@@ -48,14 +47,11 @@ func TestFillStatsShuffleResult(t *testing.T) {
 			tf := &TableFunction{Attrs: []string{"shuffle_range_map"}}
 			require.NoError(t, fillStats(bat, tf, &pb.StatsInfoKey{}, stats, 1, tc.verbose, proc))
 
-			var got map[string]struct{ Result []json.RawMessage }
+			var got map[string]map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(bat.Vecs[0].GetBytesAt(0), &got))
-			exact, err := json.Marshal(got["k"].Result)
-			require.NoError(t, err)
-			require.Equal(t, tc.exact, string(exact))
-			legacy, err := json.Marshal(got["legacy"].Result)
-			require.NoError(t, err)
-			require.Equal(t, tc.legacy, string(legacy))
+			require.Contains(t, got, "dense")
+			require.NotContains(t, got["dense"], "result")
+			require.JSONEq(t, tc.legacy, string(got["wide"]["result"]))
 		})
 	}
 }

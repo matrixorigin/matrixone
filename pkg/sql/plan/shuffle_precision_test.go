@@ -109,12 +109,13 @@ func TestStringRangeScanRoutesByExactHistogram(t *testing.T) {
 	require.Len(t, copied.Stats.HashmapStats.StringRanges, pb.DefaultEvalSize-1)
 	node.Stats.HashmapStats.StringRanges[510] = 0
 	require.Equal(t, boundary, copied.Stats.HashmapStats.StringRanges[510])
+	node.Stats.HashmapStats.StringRanges[510] = boundary
 	wire, err = copied.Marshal()
 	require.NoError(t, err)
 	var restored planpb.Node
 	require.NoError(t, restored.Unmarshal(wire))
 
-	owners := func(scan *planpb.Node, exact bool) []int {
+	owners := func(scan *planpb.Node, exactBoundary uint64) []int {
 		t.Helper()
 		result := make([]int, len(objects))
 		params := [2]engine.RangesShuffleParam{
@@ -129,16 +130,43 @@ func TestStringRangeScanRoutesByExactHistogram(t *testing.T) {
 			if right {
 				result[i] = 1
 			}
-			if exact {
-				require.Equal(t, obj.center <= boundary, left, "object %d", i)
+			if exactBoundary != 0 {
+				require.Equal(t, obj.center <= exactBoundary, left, "object %d", i)
 			}
 			routedRows[result[i]] += obj.stats.Rows()
 		}
 		require.Equal(t, uint32(objectCount*rowsPerObject), routedRows[0]+routedRows[1])
-		t.Logf("exact histogram %t, rows per CN %v", exact, routedRows)
+		t.Logf("exact boundary %#x, rows per CN %v", exactBoundary, routedRows)
 		return result
 	}
-	exactOwners := owners(&restored, true)
+	exactOwners := owners(&restored, boundary)
+
+	// The packed first-column path uses the same selected histogram, with
+	// equality belonging to the left bucket.
+	composite := DeepCopyNode(&restored)
+	composite.TableDef.Pkey.Names = []string{column, "second"}
+	packer := types.NewPacker()
+	defer packer.Close()
+	var id types.Objectid
+	obj := objectio.NewObjectStatsWithObjectID(&id, false, false, true)
+	for _, key := range []uint64{boundary, boundary + 2} {
+		packer.Reset()
+		packer.EncodeStringType(binary.BigEndian.AppendUint64(nil, key))
+		packer.EncodeInt32(1)
+		zm := taeindex.NewZM(types.T_varchar, 0)
+		taeindex.UpdateZM(zm, packer.Bytes())
+		objectio.SetObjectStatsSortKeyZoneMap(obj, zm)
+		params := engine.RangesShuffleParam{Node: composite, CNCNT: 2, CNIDX: 0}
+		require.Equal(t, key > boundary, routing.ShouldSkipObject(&params, obj))
+	}
+
+	restoredStats.NullCntMap = map[string]uint64{column: uint64(stats.TableCnt) / 2}
+	determineShuffleForScan(&restored, builder)
+	nullHeavy := DeepCopyNode(&restored)
+	require.Equal(t, int64(stats.TableCnt)/2, nullHeavy.Stats.HashmapStats.Nullcnt)
+	nullBoundary := binary.BigEndian.Uint64([]byte("01000004"))
+	require.NotEqual(t, exactOwners, owners(nullHeavy, nullBoundary))
+	delete(restoredStats.NullCntMap, column)
 
 	// Replanning with an otherwise identical but rejected histogram clears the
 	// old exact range. Missing statistics must select the same min/max fallback.
@@ -146,25 +174,110 @@ func TestStringRangeScanRoutesByExactHistogram(t *testing.T) {
 	determineShuffleForScan(&restored, builder)
 	require.Equal(t, planpb.ShuffleType_Range, restored.Stats.HashmapStats.ShuffleType)
 	require.Empty(t, restored.Stats.HashmapStats.StringRanges)
-	fallbackOwners := owners(&restored, false)
+	fallbackOwners := owners(&restored, 0)
 	require.NotEqual(t, exactOwners, fallbackOwners)
 	delete(restoredStats.ShuffleRangeMap, column)
 	determineShuffleForScan(&restored, builder)
-	require.Equal(t, fallbackOwners, owners(&restored, false))
+	require.Equal(t, fallbackOwners, owners(&restored, 0))
 
-	// An old producer sends only float ranges. Check the planner, copier, and
-	// sampler still consume them with the original NULL-heavy index policy.
-	legacy := []float64{1, 2, 3, 4}
+	// An old producer sends only float ranges. Its plan wire data continues
+	// to select the legacy NULL-heavy boundary in the object sampler.
+	legacy := []float64{float64(minKey + 4096), float64(maxKey), float64(maxKey + 4096), float64(maxKey + 8192)}
 	restoredStats.ShuffleRangeMap[column] = &pb.ShuffleRange{IsStrType: true, Result: legacy}
 	restoredStats.NullCntMap[column] = uint64(stats.TableCnt) / 2
 	determineShuffleForScan(&restored, builder)
+	require.Equal(t, legacy, restored.Stats.HashmapStats.Ranges)
 	legacyCopy := DeepCopyNode(&restored)
-	legacy[0] = 9
-	wire, err = legacyCopy.Marshal()
+	require.Nil(t, legacyCopy.Stats.HashmapStats.Ranges)
+	require.Zero(t, legacyCopy.Stats.HashmapStats.Nullcnt)
+	wire, err = restored.Marshal()
 	require.NoError(t, err)
 	var legacyPlan planpb.Node
 	require.NoError(t, legacyPlan.Unmarshal(wire))
-	require.Equal(t, restored.Stats.TableCnt/2, float64(legacyPlan.Stats.HashmapStats.Nullcnt))
-	_, sampled := routing.RangeBoundaries(types.T_varchar, legacyPlan.Stats, 2)
-	require.Equal(t, []uint64{1}, sampled)
+	owners(&legacyPlan, uint64(legacy[0]))
+
+	restoredStats.ShuffleRangeMap[column] = histogram
+	determineShuffleForScan(&restored, builder)
+	require.NotEmpty(t, restored.Stats.HashmapStats.StringRanges)
+	builder.optimizerHints = &OptimizerHints{determineShuffle: 2}
+	determineShuffleForScan(&restored, builder)
+	require.Equal(t, planpb.ShuffleType_Hash, restored.Stats.HashmapStats.ShuffleType)
+	require.Empty(t, restored.Stats.HashmapStats.StringRanges)
+	builder.optimizerHints = nil
+	determineShuffleForScan(&restored, builder)
+	require.NotEmpty(t, restored.Stats.HashmapStats.StringRanges)
+	cache.Delete(tableID)
+	determineShuffleForScan(&restored, builder)
+	require.Equal(t, planpb.ShuffleType_Hash, restored.Stats.HashmapStats.ShuffleType)
+	require.Empty(t, restored.Stats.HashmapStats.StringRanges)
+}
+
+func TestDetermineShuffleForDedupJoinReplacesScanHistogram(t *testing.T) {
+	const (
+		column   = "k"
+		base     = uint64(0x4100000000000000)
+		rowCount = 1_000_000
+	)
+	cache := NewStatsCache()
+	ctx := &statsCacheCompilerContext{MockCompilerContext: NewMockCompilerContext(false, newPlanTestProcess(t)), statsCache: cache}
+	builder := NewQueryBuilder(planpb.Query_SELECT, ctx, false, false)
+	left := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{0}, Stats: DefaultStats(),
+		TableDef: &planpb.TableDef{
+			TblId:         34017,
+			Pkey:          &planpb.PrimaryKeyDef{PkeyColName: column, Names: []string{column}},
+			Name2ColIndex: map[string]int32{column: 0},
+			Cols:          []*planpb.ColDef{{Name: column, Typ: planpb.Type{Id: int32(types.T_varchar)}}},
+		}}
+	left.Stats.Outcnt = rowCount
+	right := &planpb.Node{NodeType: planpb.Node_TABLE_SCAN, BindingTags: []int32{1}, Stats: DefaultStats(),
+		TableDef: left.TableDef}
+	right.Stats.Outcnt, right.Stats.TableCnt = rowCount, rowCount
+	builder.qry.Nodes = []*planpb.Node{left, right}
+	builder.tag2Table[0], builder.tag2Table[1] = left.TableDef, right.TableDef
+
+	stats := NewStatsInfo()
+	stats.MinValMap[column], stats.MaxValMap[column] = float64(base), float64(base+1<<20)
+	stats.NullCntMap[column] = 31
+	cache.Set(left.TableDef.TblId, stats)
+	condition := makeShuffleJoinEquality(t, types.T_varchar, ShuffleThreshHoldOfNDV, 0, 1, 0)
+
+	var id types.Objectid
+	obj := objectio.NewObjectStatsWithObjectID(&id, false, false, true)
+	zm := taeindex.NewZM(types.T_varchar, 0)
+	taeindex.UpdateZM(zm, binary.BigEndian.AppendUint64(nil, base+6144))
+	objectio.SetObjectStatsSortKeyZoneMap(obj, zm)
+
+	for _, tc := range []struct {
+		name   string
+		legacy []float64
+	}{
+		{name: "legacy", legacy: []float64{float64(base), float64(base + 4096), float64(base + 8192), float64(base + 16384)}},
+		{name: "no histogram"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats.ShuffleRangeMap[column] = &pb.ShuffleRange{IsStrType: true, Result: tc.legacy}
+			right.Stats.HashmapStats = &planpb.HashMapStats{
+				StringRanges: []uint64{base, base + 16384, base + 32768, base + 65536},
+				Nullcnt:      17,
+			}
+			join := &planpb.Node{NodeType: planpb.Node_JOIN, JoinType: planpb.Node_DEDUP, IsRightJoin: true,
+				Children: []int32{0, 1}, OnList: []*planpb.Expr{condition}, Stats: DefaultStats()}
+			join.Stats.HashmapStats.HashmapSize = rowCount
+			determineShuffleForJoin(join, builder)
+
+			require.True(t, join.Stats.HashmapStats.Shuffle)
+			require.Equal(t, planpb.ShuffleType_Range, right.Stats.HashmapStats.ShuffleType)
+			require.Equal(t, tc.legacy, join.Stats.HashmapStats.Ranges)
+			require.Equal(t, tc.legacy, right.Stats.HashmapStats.Ranges)
+			require.Nil(t, right.Stats.HashmapStats.StringRanges)
+			require.Equal(t, int64(17), right.Stats.HashmapStats.Nullcnt)
+			require.Equal(t, int64(31), join.Stats.HashmapStats.Nullcnt)
+			require.Equal(t, float64(rowCount), right.Stats.TableCnt)
+			join.Stats.TableCnt = rowCount
+			_, rowBoundaries := routing.RangeBoundaries(types.T_varchar, join.Stats, 2)
+			params := engine.RangesShuffleParam{Node: right, CNCNT: 2}
+			require.Equal(t, tc.legacy != nil, routing.ShouldSkipObject(&params, obj))
+			require.Equal(t, rowBoundaries, params.ShuffleRangeUint64)
+		})
+	}
 }

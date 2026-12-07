@@ -77,7 +77,14 @@ func SimpleInt64HashToRange(i uint64, upperLimit uint64) uint64 {
 }
 
 func initObjectBoundaries(rsp *engine.RangesShuffleParam, typ types.T, buckets int) {
-	rsp.ShuffleRangeInt64, rsp.ShuffleRangeUint64 = RangeBoundaries(typ, rsp.Node.Stats, buckets)
+	stats := rsp.Node.Stats
+	histogram := stats.GetHashmapStats()
+	if (typ == types.T_char || typ == types.T_varchar || typ == types.T_text) && len(histogram.GetStringRanges()) > 0 {
+		rsp.ShuffleRangeInt64 = nil
+		rsp.ShuffleRangeUint64 = sampleBoundaries[uint64](histogram.StringRanges, buckets, histogram.Nullcnt, plan.EstimatedRowsInt64(stats.GetTableCnt()))
+	} else {
+		rsp.ShuffleRangeInt64, rsp.ShuffleRangeUint64 = RangeBoundaries(typ, stats, buckets)
+	}
 	rsp.Init = true
 }
 
@@ -387,9 +394,6 @@ func RangeBoundaries(typ types.T, stats *plan.Stats, buckets int) (signed []int6
 	case types.T_int64, types.T_int32, types.T_int16:
 		return sampleBoundaries[int64](histogram.GetRanges(), buckets, histogram.GetNullcnt(), rows), nil
 	case types.T_uint64, types.T_uint32, types.T_uint16, types.T_varchar, types.T_char, types.T_text, types.T_bit, types.T_datalink:
-		if (typ.IsMySQLString() || typ == types.T_datalink) && len(histogram.GetStringRanges()) > 0 {
-			return nil, sampleBoundaries[uint64](histogram.StringRanges, buckets, histogram.Nullcnt, rows)
-		}
 		return nil, sampleBoundaries[uint64](histogram.GetRanges(), buckets, histogram.GetNullcnt(), rows)
 	default:
 		return nil, nil

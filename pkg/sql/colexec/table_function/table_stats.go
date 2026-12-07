@@ -418,10 +418,19 @@ func fillStats(bat *batch.Batch, tf *TableFunction, key *pb.StatsInfoKey, stats 
 							"overlap": sr.Overlap,
 							"uniform": sr.Uniform,
 						}
-						if sr.IsStrType && len(sr.StringResult) > 0 {
-							addShuffleResult(info, sr.StringResult, verbose)
-						} else {
-							addShuffleResult(info, sr.Result, verbose)
+						// Handle result array based on verbose flag
+						if len(sr.Result) > 1 {
+							if verbose {
+								// Print all results
+								info["result"] = sr.Result
+							} else {
+								// Print only head and tail (first 2 and last 2)
+								info["result"] = []any{
+									sr.Result[0],
+									"...",
+									sr.Result[len(sr.Result)-1],
+								}
+							}
 						}
 						shuffleInfo[colName] = info
 					}
@@ -442,17 +451,6 @@ func fillStats(bat *batch.Batch, tf *TableFunction, key *pb.StatsInfoKey, stats 
 
 	bat.SetRowCount(1)
 	return nil
-}
-
-func addShuffleResult[T float64 | uint64](info map[string]any, result []T, verbose bool) {
-	if len(result) <= 1 {
-		return
-	}
-	if verbose {
-		info["result"] = result
-	} else {
-		info["result"] = []any{result[0], "...", result[len(result)-1]}
-	}
 }
 
 // mapToJSON converts a map field from StatsInfo to JSON string

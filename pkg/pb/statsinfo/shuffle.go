@@ -144,7 +144,6 @@ func (s *ShuffleRange) ReleaseUnused() {
 
 func (s *ShuffleRange) Eval() {
 	k := DefaultEvalSize
-	s.Result = nil
 	s.StringResult = nil
 	if s.Sz == 0 {
 		return
@@ -361,35 +360,58 @@ func (s *ShuffleRange) Eval() {
 	}
 	s.Uniform = min(0.999, globalDensity/s.Uniform) // s.Uniform is max local density
 	if s.IsStrType {
-		boundaries := make([]uint64, len(result))
-		for i, candidate := range result {
-			if candidate < 0 || math.IsNaN(candidate) || math.IsInf(candidate, 0) {
-				return
-			}
-			digits, _ := math.Modf(candidate)
-			var prefix uint64
-			for j := int64(0); j < s.MaxLen; j++ {
-				var frac float64
-				digits, frac = math.Modf(digits / lens)
-				index := int(frac*lens + 0.01)
-				if index < 0 || index >= len(inttobyte) {
-					return
-				}
-				prefix |= uint64(inttobyte[index]) << (8 * j)
-			}
-			prefix <<= 8 * (8 - s.MaxLen)
-			if digits != 0 || (i > 0 && prefix <= boundaries[i-1]) {
-				return
-			}
-			boundaries[i] = prefix
-		}
-		s.StringResult = boundaries
+		s.Result, s.StringResult = decodeStringRanges(result, s.MaxLen, inttobyte)
 		return
 	}
 	for i, candidate := range result {
 		if math.IsNaN(candidate) || (i > 0 && candidate == result[i-1]) {
+			s.Result = nil
 			return
 		}
 	}
 	s.Result = result
+}
+
+// decodeStringRanges derives both representations from the same quantile
+// candidates. The legacy float rounding and exact ordering checks are independent.
+func decodeStringRanges(result []float64, width int64, alphabet []byte) ([]float64, []uint64) {
+	radix := float64(len(alphabet))
+	boundaries := make([]uint64, len(result))
+	legacyValid, exactValid := true, true
+	for i, candidate := range result {
+		if math.IsNaN(candidate) || math.IsInf(candidate, 0) {
+			return nil, nil
+		}
+		digits, _ := math.Modf(candidate)
+		var prefixBytes [8]byte
+		for j := width - 1; j >= 0; j-- {
+			var fraction float64
+			digits, fraction = math.Modf(digits / radix)
+			index := int(fraction*radix + 0.01)
+			if index < 0 || index >= len(alphabet) {
+				return nil, nil
+			}
+			prefixBytes[j] = alphabet[index]
+		}
+		var legacy float64
+		var exact uint64
+		for _, digit := range prefixBytes {
+			legacy = legacy*256 + float64(digit)
+			exact = exact<<8 | uint64(digit)
+		}
+		if i > 0 && legacy == result[i-1] {
+			legacyValid = false
+		}
+		if candidate < 0 || digits != 0 || (i > 0 && exact <= boundaries[i-1]) {
+			exactValid = false
+		}
+		result[i], boundaries[i] = legacy, exact
+	}
+	if !legacyValid {
+		result = nil
+	}
+	if !exactValid {
+		boundaries = nil
+	}
+	return result, boundaries
 }

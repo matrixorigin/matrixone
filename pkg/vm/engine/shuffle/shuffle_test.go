@@ -252,16 +252,28 @@ func TestRangeBoundaries(t *testing.T) {
 	require.Nil(t, signed)
 	require.Nil(t, unsigned)
 
+}
+
+func TestInitObjectStringBoundaries(t *testing.T) {
 	const base uint64 = 1 << 63
-	stats.HashmapStats.StringRanges = []uint64{base + 1, base + 2, base + 3, base + 4, base + 5, base + 6}
-	// Exact string metadata takes priority over the legacy float boundaries.
-	_, unsigned = RangeBoundaries(types.T_varchar, stats, 3)
-	require.Equal(t, []uint64{base + 1, base + 3}, unsigned)
+	stats := &plan.Stats{TableCnt: 30, HashmapStats: &plan.HashMapStats{
+		Ranges:       []float64{10, 20, 30, 40, 50, 60},
+		StringRanges: []uint64{base + 1, base + 2, base + 3, base + 4, base + 5, base + 6},
+		Nullcnt:      10,
+	}}
+	_, rowBoundaries := RangeBoundaries(types.T_varchar, stats, 3)
+	require.Equal(t, []uint64{10, 30}, rowBoundaries)
+
+	rsp := engine.RangesShuffleParam{Node: &plan.Node{Stats: stats}}
+	initObjectBoundaries(&rsp, types.T_varchar, 3)
+	require.Equal(t, []uint64{base + 1, base + 3}, rsp.ShuffleRangeUint64)
 	stats.HashmapStats.Nullcnt = 9
-	_, unsigned = RangeBoundaries(types.T_varchar, stats, 3)
-	require.Equal(t, []uint64{base + 2, base + 4}, unsigned)
-	_, unsigned = RangeBoundaries(types.T_varchar, stats, 4)
-	require.Nil(t, unsigned)
+	initObjectBoundaries(&rsp, types.T_varchar, 3)
+	require.Equal(t, []uint64{base + 2, base + 4}, rsp.ShuffleRangeUint64)
+	initObjectBoundaries(&rsp, types.T_varchar, 1)
+	require.Nil(t, rsp.ShuffleRangeUint64)
+	initObjectBoundaries(&rsp, types.T_varchar, 4)
+	require.Nil(t, rsp.ShuffleRangeUint64)
 }
 
 func TestShouldSkipObject(t *testing.T) {

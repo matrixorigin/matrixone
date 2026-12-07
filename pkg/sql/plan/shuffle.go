@@ -216,7 +216,6 @@ func reuseShuffleStrategy(hashmapStats *plan.HashMapStats, child *plan.Node) {
 	hashmapStats.ShuffleColMin = childStats.ShuffleColMin
 	hashmapStats.ShuffleColMax = childStats.ShuffleColMax
 	hashmapStats.Ranges = childStats.Ranges
-	hashmapStats.StringRanges = childStats.StringRanges
 	hashmapStats.Nullcnt = childStats.Nullcnt
 }
 
@@ -238,7 +237,6 @@ func restoreRangeStrategyAfterRemap(
 	hashmapStats.ShuffleColMin = previous.ShuffleColMin
 	hashmapStats.ShuffleColMax = previous.ShuffleColMax
 	hashmapStats.Ranges = previous.Ranges
-	hashmapStats.StringRanges = previous.StringRanges
 	hashmapStats.Nullcnt = previous.Nullcnt
 	return true
 }
@@ -382,7 +380,7 @@ func determineNonReusableShuffleType(
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Range
 	node.Stats.HashmapStats.ShuffleColMin = int64(minVal)
 	node.Stats.HashmapStats.ShuffleColMax = int64(maxVal)
-	node.Stats.HashmapStats.Ranges, node.Stats.HashmapStats.StringRanges = shuffleRanges(s.ShuffleRangeMap[colName])
+	node.Stats.HashmapStats.Ranges = shouldUseShuffleRanges(s.ShuffleRangeMap[colName], colName)
 	node.Stats.HashmapStats.Nullcnt = int64(s.NullCntMap[colName])
 }
 
@@ -407,8 +405,7 @@ func shuffleJoinCandidateSurvivesRecheck(node *plan.Node, ndv float64) bool {
 	if hashmapStats.ShuffleType == plan.ShuffleType_Hash && hashmapStats.HashmapSize < threshHoldForHashShuffle {
 		return false
 	}
-	if hashmapStats.ShuffleType == plan.ShuffleType_Range &&
-		len(hashmapStats.Ranges) == 0 && len(hashmapStats.StringRanges) == 0 &&
+	if hashmapStats.ShuffleType == plan.ShuffleType_Range && hashmapStats.Ranges == nil &&
 		hashmapStats.ShuffleColMax-hashmapStats.ShuffleColMin < 100000 {
 		return false
 	}
@@ -705,8 +702,7 @@ func determineShuffleForJoinWithColRefMode(node *plan.Node, builder *QueryBuilde
 			rightChild.Stats.HashmapStats.ShuffleColMin = node.Stats.HashmapStats.ShuffleColMin
 			rightChild.Stats.HashmapStats.ShuffleColMax = node.Stats.HashmapStats.ShuffleColMax
 			rightChild.Stats.HashmapStats.Ranges = node.Stats.HashmapStats.Ranges
-			rightChild.Stats.HashmapStats.StringRanges = node.Stats.HashmapStats.StringRanges
-			rightChild.Stats.HashmapStats.Nullcnt = node.Stats.HashmapStats.Nullcnt
+			rightChild.Stats.HashmapStats.StringRanges = nil
 		}
 	}
 }
@@ -1397,11 +1393,9 @@ func estimateNDVAfterSelection(ndv float64, stats *plan.Stats) float64 {
 // for table with primary key, and ndv of first column in primary key is high enough, use range shuffle
 // only support integer type
 func determineShuffleForScan(node *plan.Node, builder *QueryBuilder) {
+	node.Stats.HashmapStats.StringRanges = nil
 	node.Stats.HashmapStats.Shuffle = true
 	node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Hash
-	node.Stats.HashmapStats.Ranges = nil
-	node.Stats.HashmapStats.StringRanges = nil
-	node.Stats.HashmapStats.Nullcnt = 0
 	if builder.optimizerHints != nil && builder.optimizerHints.determineShuffle == 2 { // always go hashshuffle for scan
 		return
 	}
@@ -1437,14 +1431,22 @@ func determineShuffleForScan(node *plan.Node, builder *QueryBuilder) {
 	if !ok {
 		return
 	}
-	switch types.T(node.TableDef.Cols[firstSortColID].Typ.Id) {
+	columnType := types.T(node.TableDef.Cols[firstSortColID].Typ.Id)
+	switch columnType {
 	case types.T_int64, types.T_int32, types.T_int16, types.T_uint64,
 		types.T_uint32, types.T_uint16, types.T_char, types.T_varchar, types.T_text:
 		node.Stats.HashmapStats.ShuffleType = plan.ShuffleType_Range
 		node.Stats.HashmapStats.ShuffleColIdx = node.TableDef.Cols[firstSortColID].Typ.Id // actually this is specially used for sort key column type
 		node.Stats.HashmapStats.ShuffleColMin = int64(minVal)
 		node.Stats.HashmapStats.ShuffleColMax = int64(maxVal)
-		node.Stats.HashmapStats.Ranges, node.Stats.HashmapStats.StringRanges = shuffleRanges(s.ShuffleRangeMap[firstSortColName])
+		histogram := s.ShuffleRangeMap[firstSortColName]
+		if columnType.IsMySQLString() && histogram != nil && histogram.IsStrType &&
+			histogram.Uniform < uniformThreshold && len(histogram.StringResult) > 0 {
+			node.Stats.HashmapStats.StringRanges = histogram.StringResult
+			node.Stats.HashmapStats.Ranges = nil
+		} else {
+			node.Stats.HashmapStats.Ranges = shouldUseShuffleRanges(histogram, firstSortColName)
+		}
 		node.Stats.HashmapStats.Nullcnt = int64(s.NullCntMap[firstSortColName])
 	}
 }
@@ -1521,12 +1523,12 @@ func shouldUseHashShuffle(s *pb.ShuffleRange) bool {
 	return false
 }
 
-func shuffleRanges(s *pb.ShuffleRange) ([]float64, []uint64) {
-	if s == nil || !(s.Uniform < uniformThreshold) {
-		return nil, nil
+func shouldUseShuffleRanges(s *pb.ShuffleRange, colname string) []float64 {
+	if s == nil || math.IsNaN(s.Uniform) || s.Result == nil {
+		return nil
 	}
-	if s.IsStrType && len(s.StringResult) > 0 {
-		return nil, s.StringResult
+	if s.Uniform < uniformThreshold {
+		return s.Result
 	}
-	return s.Result, nil
+	return nil
 }
