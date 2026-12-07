@@ -445,17 +445,17 @@ create table membership_o(id int, alt int, probe int);
 insert into membership_o values (1,2,10),(3,4,99),(5,6,99);
 create table membership_i(k int, v int);
 insert into membership_i values (1,10),(2,10),(3,null),(4,5);
-select id,probe in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
+select id,probe in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 ➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
 1  ¦  1  𝄀
 3  ¦  NULL  𝄀
 5  ¦  0
-select id,probe not in (select i.v from membership_i i where i.k=o.id union all select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union all select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 ➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
 1  ¦  0  𝄀
 3  ¦  NULL  𝄀
 5  ¦  1
-select id,probe not in (select i.v from membership_i i where i.k=o.id union select i.v from membership_i i where i.k=o.alt) as hit from membership_o o order by id;
+select id,probe not in (select i.v from membership_i i where i.k=o.id and (i.v is null or i.v>0) union select i.v from membership_i i where i.k=o.alt and (i.v is null or i.v<11)) as hit from membership_o o order by id;
 ➤ id[4,32,0]  ¦  hit[-7,1,0]  𝄀
 1  ¦  0  𝄀
 3  ¦  NULL  𝄀

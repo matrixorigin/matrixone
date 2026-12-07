@@ -375,7 +375,7 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 	default:
 		return outerID, nil, false, nil
 	}
-	inputs, preferMark, commonKeys := builder.correlatedUnionExistenceInputs(subID, plan.SubqueryRef_EXISTS)
+	inputs, _, commonKeys := builder.correlatedUnionExistenceInputs(subID, plan.SubqueryRef_EXISTS)
 	if len(inputs) == 0 || commonKeys || subquery.Child == nil ||
 		hasCorrCol(subquery.Child) || !repeatableUnionExpr(subquery.Child) ||
 		!paginationExpressionSafeWithLiteralCasts(subquery.Child, true) {
@@ -389,16 +389,28 @@ func (builder *QueryBuilder) flattenCorrelatedUnionMembership(
 		return outerID, nil, false, nil
 	}
 	hasUncorrelatedArm := false
+	allCorrelatedArmsHaveExactKey := true
 	for _, input := range inputs {
 		correlated := false
+		hasExactKey := false
 		for _, filter := range builder.qry.Nodes[input].FilterList {
-			correlated = correlated || hasCorrCol(filter)
+			if !hasCorrCol(filter) {
+				continue
+			}
+			correlated = true
+			for _, predicate := range splitPlanConjunctions([]*Expr{filter}) {
+				if correlatedSetEquality(predicate) && !unsafeCorrelatedSetEquality(predicate) {
+					hasExactKey = true
+					break
+				}
+			}
 		}
 		hasUncorrelatedArm = hasUncorrelatedArm || !correlated
+		allCorrelatedArmsHaveExactKey = allCorrelatedArmsHaveExactKey && (!correlated || hasExactKey)
 	}
 	// Keep all-correlated arms on the keyed path. Splitting an unkeyed predicate
-	// into MARK joins could require comparing every outer row with every input row.
-	if !hasUncorrelatedArm && preferMark {
+	// into MARK joins could compare every outer row with every input row.
+	if !hasUncorrelatedArm && !allCorrelatedArmsHaveExactKey {
 		return outerID, nil, false, nil
 	}
 	arms, ok := builder.unionMembershipArms(subID)
