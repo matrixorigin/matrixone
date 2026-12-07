@@ -630,6 +630,35 @@ func Test_handleCreateCdc(t *testing.T) {
 	key := executor.NewMemResult([]types.Type{types.T_varchar.ToType()}, mpool.MustNewZero())
 	key.NewBatchWithRowCount(1)
 	require.NoError(t, executor.AppendStringRows(key, 0, []string{encryptedKey}))
+	sourceTableResult := func(relID uint64, tblName string) executor.Result {
+		res := executor.NewMemResult([]types.Type{
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint64.ToType(),
+			types.T_varchar.ToType(),
+			types.T_varchar.ToType(),
+			types.T_uint32.ToType(),
+			types.T_blob.ToType(),
+			types.T_bool.ToType(),
+		}, mpool.MustNewZero())
+		res.NewBatchWithRowCount(1)
+		require.NoError(t, executor.AppendFixedRows(res, 0, []uint64{relID}))
+		require.NoError(t, executor.AppendStringRows(res, 1, []string{tblName}))
+		require.NoError(t, executor.AppendFixedRows(res, 2, []uint64{100}))
+		require.NoError(t, executor.AppendStringRows(res, 3, []string{"db1"}))
+		require.NoError(t, executor.AppendStringRows(res, 4, []string{""}))
+		require.NoError(t, executor.AppendFixedRows(res, 5, []uint32{0}))
+		require.NoError(t, executor.AppendBytesRows(res, 6, [][]byte{nil}))
+		require.NoError(t, executor.AppendFixedRows(res, 7, []bool{true}))
+		return res.GetResult()
+	}
+	pitrResult := executor.NewMemResult([]types.Type{
+		types.T_uint64.ToType(),
+		types.T_varchar.ToType(),
+	}, mpool.MustNewZero())
+	pitrResult.NewBatchWithRowCount(1)
+	require.NoError(t, executor.AppendFixedRows(pitrResult, 0, []uint64{3}))
+	require.NoError(t, executor.AppendStringRows(pitrResult, 1, []string{"h"}))
 	var statements []string
 	pu := config.ParameterUnit{SV: &config.FrontendParameters{KeyEncryptionKey: kek}}
 	pu.TaskService = &testTaskService{
@@ -637,13 +666,34 @@ func Test_handleCreateCdc(t *testing.T) {
 			statements = append(statements, sql)
 			switch len(statements) {
 			case 1:
-				require.Contains(t, sql, "target_identity FROM mo_catalog.mo_cdc_watermark")
+				if !strings.Contains(sql, "target_identity FROM mo_catalog.mo_cdc_watermark") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 1: %s", sql)
+				}
 				return executor.Result{}, nil
 			case 2:
-				require.Equal(t, cdc.CDCSQLBuilder.GetDataKeySQL(0, cdc.InitKeyId), sql)
+				if !strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") || !strings.Contains(sql, "'t1'") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 2: %s", sql)
+				}
+				return sourceTableResult(101, "t1"), nil
+			case 3:
+				if !strings.Contains(sql, "FROM `mo_catalog`.`mo_tables`") || !strings.Contains(sql, "'t2'") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 3: %s", sql)
+				}
+				return sourceTableResult(102, "t2"), nil
+			case 4:
+				if !strings.Contains(sql, "FROM mo_catalog.mo_pitr") {
+					return executor.Result{}, fmt.Errorf("unexpected statement 4: %s", sql)
+				}
+				return pitrResult.GetResult(), nil
+			case 5:
+				if sql != cdc.CDCSQLBuilder.GetDataKeySQL(0, cdc.InitKeyId) {
+					return executor.Result{}, fmt.Errorf("unexpected statement 5: %s", sql)
+				}
 				return key.GetResult(), nil
 			default:
-				require.Contains(t, sql, "INSERT INTO mo_catalog.mo_cdc_task")
+				if !strings.Contains(sql, "INSERT INTO mo_catalog.mo_cdc_task") {
+					return executor.Result{}, fmt.Errorf("unexpected statement %d: %s", len(statements), sql)
+				}
 				return executor.Result{AffectedRows: 1}, nil
 			}
 		}, nil),
@@ -720,7 +770,7 @@ func Test_handleCreateCdc(t *testing.T) {
 		})
 	}
 
-	require.Len(t, statements, 3)
+	require.Len(t, statements, 6)
 }
 
 func Test_doCreateCdc_invalidStartTs(t *testing.T) {

@@ -443,8 +443,9 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			holder, err := writer.BeginTx(ctx, nil)
 			require.NoError(t, err)
 			defer holder.Rollback()
-			var relID uint64
-			require.NoError(t, holder.QueryRowContext(ctx, catalog.SchemaEvolutionAdmissionSQL+" for update").Scan(&relID))
+			var datID uint64
+			require.NoError(t, holder.QueryRowContext(ctx,
+				"select dat_id from mo_catalog.mo_database where account_id = 0 and datname = 'evo_admit_db' for update").Scan(&datID))
 
 			queryCtx, stop := context.WithTimeout(ctx, 30*time.Second)
 			defer stop()
@@ -454,11 +455,14 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 				done <- err
 			}()
 			require.Eventually(t, func() bool {
-				return catalogRowHasWaiter(cluster, catalog.MO_TABLES_ID, catalog.MO_PUBS)
+				return catalogRowHasWaiter(cluster, catalog.MO_DATABASE_ID, "evo_admit_db")
 			}, 15*time.Second, 10*time.Millisecond)
 
-			// DROP PUBLICATION does not take the schema-evolution admission row and
-			// deletes both mo_pubs and unused mo_subs grants while ALTER is queued.
+			// ALTER already read the pre-wait publication via getPubInfo and is now
+			// blocked in lockPublicationDatabase. DROP PUBLICATION does not touch
+			// mo_database('evo_admit_db'), so it commits and removes mo_pubs/mo_subs
+			// before ALTER wakes up, takes the schema-evolution admission lock, and
+			// runs lockAndRevalidatePublicationForAlter.
 			execSQLRequire(t, ctx, writer, "drop publication evo_admit_pub")
 			require.NoError(t, holder.Commit())
 
@@ -466,7 +470,7 @@ func TestPublicationWaitsForSchemaEvolutionAdmission(t *testing.T) {
 			case err := <-done:
 				require.ErrorContains(t, err, "publication 'evo_admit_pub' does not exist")
 			case <-queryCtx.Done():
-				t.Fatal("comment-only ALTER did not finish after exclusive admission lock released")
+				t.Fatal("comment-only ALTER did not finish after source database lock released")
 			}
 
 			var pubs, subs int
