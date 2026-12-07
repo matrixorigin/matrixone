@@ -114,7 +114,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 	}
 	storageTopK := canUseStorageTopK(sqlproc, centroidIDs, filters, limit, rangeSupported)
 	filteredStorageTopK := canUseFilteredStorageTopK(sqlproc, centroidIDs, filters, limit, rangeSupported)
-	if allCentroids && sqlproc.IvfHasMembershipFilter {
+	if allCentroids {
 		storageTopK = storageTopKPredicates(sqlproc, filters, limit, rangeSupported)
 		filteredStorageTopK = filteredStorageTopKPredicates(sqlproc, filters, limit, rangeSupported)
 	}
@@ -127,7 +127,7 @@ func (idx *IvfflatSearchIndex[T]) scanEntriesInDomain(
 		Limit:   ivfTopKLimitExpr(uint64(limit)),
 		OrderBy: []*plan.OrderBySpec{{Flag: orderFlag}},
 	}
-	if len(centroidIDs) > 0 || allCentroids && sqlproc.IvfHasMembershipFilter {
+	if len(centroidIDs) > 0 || allCentroids {
 		// The entries table is ordered by (version, centroid, source PK). Keep
 		// this physical prefix predicate even when an INCLUDE predicate needs an
 		// exact residual filter; otherwise the scan reads every centroid before

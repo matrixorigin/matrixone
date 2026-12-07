@@ -2919,3 +2919,48 @@ func relationKeep(t *testing.T, proc *process.Process) *bitmap.Bitmap {
 	t.Cleanup(keep.Free)
 	return keep
 }
+
+// An all-lists entries scan without a membership reads the index version, applies the
+// pushed-down filters before the storage Top-K, and returns that Top-K: an exact search
+// over the entries that pass the filters.
+func TestScanEntriesAllListsWithoutMembershipIsExactFilteredTopK(t *testing.T) {
+	mp := mpool.MustNewZero()
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mp)
+	include, err := ivfFuncExpr(proc.Ctx, "=", ivfColExpr(4, plan.Type{Id: int32(types.T_int64)}), ivfInt64Expr(1))
+	require.NoError(t, err)
+	scanner := &scriptedRelationScanner{}
+	scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
+		require.True(t, req.FilterBeforeTopK)
+		require.NotNil(t, req.IndexParam.OrderBy[0].Expr)
+		require.Contains(t, req.Columns, catalog.CPrimaryKeyColName)
+		require.Len(t, req.BlockFilters, 1)
+		prefix := req.BlockFilters[0].GetF()
+		require.NotNil(t, prefix)
+		require.Equal(t, function.PrefixEqualFunctionName, prefix.Func.ObjName)
+		return executor.Result{Mp: mp}
+	}
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.RelationScanner = scanner
+	sqlproc.IndexReaderParam = &plan.IndexReaderParam{
+		OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}},
+	}
+	idxcfg := vectorindex.IndexConfig{}
+	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2sqDistance)
+	idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+
+	res, err := (&IvfflatSearchIndex[float32]{QuantMul: 1}).scanEntriesInDomain(
+		sqlproc,
+		idxcfg,
+		vectorindex.IndexTableConfig{DbName: "db", EntriesTable: "entries"},
+		[]float32{0, 0},
+		4,
+		nil,
+		nil,
+		[]*plan.Expr{include},
+		3,
+		true,
+	)
+	require.NoError(t, err)
+	res.Close()
+	require.Len(t, scanner.requests, 1)
+}

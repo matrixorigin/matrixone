@@ -332,10 +332,14 @@ type RuntimeConfig struct {
 	// ExactThreshold, when non-zero, is the largest MembershipCount an HNSW search scans
 	// instead of traversing the graph.
 	ExactThreshold uint64
-	Iterative      bool
-	ResultLimit    uint
-	MaxLimit       uint
-	MaxProbe       uint
+	// ExactAllLists, on an IVF-Flat search that reads its entries through a relation
+	// scanner, reads every list of the index version in one round with the pushed-down
+	// filters: an exact search over the entries that pass them.
+	ExactAllLists bool
+	Iterative     bool
+	ResultLimit   uint
+	MaxLimit      uint
+	MaxProbe      uint
 
 	// FilterJSON is a JSON predicate array forwarded verbatim to CGo
 	// (gpu_<idx>_search_with_filter). Empty → unfiltered search path.

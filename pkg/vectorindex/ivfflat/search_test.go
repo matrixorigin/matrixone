@@ -28,6 +28,7 @@ import (
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/sql/plan/function"
 	"github.com/matrixorigin/matrixone/pkg/testutil"
 	"github.com/matrixorigin/matrixone/pkg/util/executor"
 	"github.com/matrixorigin/matrixone/pkg/vectorindex"
@@ -852,4 +853,34 @@ func TestCompleteCentroidRanking(t *testing.T) {
 	require.Equal(t, []int64{3, 0, 1, 2}, completeCentroidRanking([]int64{3, 7, -1}, 4))
 	require.Equal(t, []int64{0, 1}, completeCentroidRanking(nil, 2))
 	require.Equal(t, []int64{5, 5}, completeCentroidRanking([]int64{5, 5}, 0))
+}
+
+// ExactAllLists reads every list in one round through the relation scanner.
+func TestIvfflatSearchExactAllListsReadsEveryList(t *testing.T) {
+	proc := testutil.NewProcessWithOwnedMPool(t, "", mpool.MustNewZero())
+	scanner := &scriptedRelationScanner{}
+	scanner.run = func(req sqlexec.RelationScanRequest) executor.Result {
+		require.Len(t, req.BlockFilters, 1)
+		require.Equal(t, function.PrefixEqualFunctionName, req.BlockFilters[0].GetF().Func.ObjName)
+		return executor.Result{Mp: proc.Mp()}
+	}
+	sqlproc := sqlexec.NewSqlProcess(proc)
+	sqlproc.RelationScanner = scanner
+	sqlproc.IndexReaderParam = &plan.IndexReaderParam{
+		OrderBy: []*plan.OrderBySpec{{Flag: plan.OrderBySpec_ASC}},
+	}
+	idxcfg := vectorindex.IndexConfig{}
+	idxcfg.Ivfflat.Metric = uint16(metric.Metric_L2Distance)
+	idxcfg.Ivfflat.Version = 9
+	idxcfg.Ivfflat.VectorType = int32(types.T_array_float32)
+	tblcfg := vectorindex.IndexTableConfig{DbName: "db1", EntriesTable: "entries1"}
+	cursor := &vectorindex.IvfSearchCursor{RankedCentroidIDs: []int64{10, 20, 30, 40, 50}}
+	idx := &IvfflatSearchIndex[float32]{Version: 9, QuantMul: 1}
+	_, _, err := idx.Search(sqlproc, idxcfg, tblcfg, []float32{0, 1, 2},
+		vectorindex.RuntimeConfig{Limit: 4, Probe: 2, SearchCursor: cursor, IvfRoutePrepared: true, ExactAllLists: true}, 1)
+	require.NoError(t, err)
+	require.Len(t, scanner.requests, 1)
+	require.Equal(t, uint(0), cursor.NextBucketOffset)
+	require.Equal(t, uint(5), cursor.CurrentBucketCount)
+	require.True(t, cursor.Exhausted)
 }

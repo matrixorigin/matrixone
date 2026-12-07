@@ -861,6 +861,8 @@ func (idx *IvfflatSearchIndex[T]) Search(
 			// an absent filter and scan the index unrestricted.
 			return []any{}, []float64{}, nil
 		}
+		exactAllLists := directExactMembership ||
+			rt.ExactAllLists && sqlproc != nil && sqlproc.RelationScanner != nil
 		if !directExactMembership && (sqlproc == nil || !sqlproc.IvfMembershipFilterRequired) {
 			if err = idx.getBloomFilter(sqlproc); err != nil {
 				return nil, nil, err
@@ -871,7 +873,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 		var res executor.Result
 		if sqlproc != nil && sqlproc.RelationScanner != nil {
 			scanCentroidIDs := activeCentroidIDs
-			if directExactMembership {
+			if exactAllLists {
 				scanCentroidIDs = nil
 				searchAllLists(cursor)
 			}
@@ -885,7 +887,7 @@ func (idx *IvfflatSearchIndex[T]) Search(
 				includeCols,
 				rt.PushdownFilters,
 				roundLimit,
-				directExactMembership,
+				exactAllLists,
 			)
 		} else if sqlproc != nil && sqlproc.ExactPkFilter != "" {
 			sql, err = idx.buildExactSearchSQL(
