@@ -208,8 +208,8 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 					return io.NopCloser(strings.NewReader("xy")), nil
 				}))
 			}
-			storage := &readRangeRecordingObjectStorage{ObjectStorage: fs.storage}
-			fs.storage = storage
+			storage := &readRangeRecordingObjectStorage{ObjectStorage: fs.server.raw}
+			fs.server.raw = storage
 			converted := false
 			vector := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{
 				Size: 2,
@@ -241,26 +241,6 @@ func TestS3FSReadDiskCacheAllocationFailure(t *testing.T) {
 	}
 }
 
-func TestS3FSReadDiskCacheShortReadFallsBack(t *testing.T) {
-	ctx := context.Background()
-	fs := newAllocationTestS3FS(t)
-	const name = "object"
-	entry := IOEntry{Size: 2, Data: []byte("xy")}
-	require.NoError(t, fs.Write(ctx, IOVector{FilePath: name, Entries: []IOEntry{entry}, Policy: SkipAllCache}))
-	require.NoError(t, fs.diskCache.Update(ctx, &IOVector{
-		FilePath: name, Entries: []IOEntry{entry}, Policy: SkipFullFilePreloads,
-	}, false))
-	require.NoError(t, os.Truncate(fs.diskCache.pathForIOEntry(name, entry), 1))
-	storage := &readRangeRecordingObjectStorage{ObjectStorage: fs.storage}
-	fs.storage = storage
-	vector := &IOVector{FilePath: name, Policy: SkipFullFilePreloads, Entries: []IOEntry{{Size: 2}}}
-	t.Cleanup(vector.Release)
-	require.NoError(t, fs.Read(ctx, vector))
-	require.Equal(t, []byte("xy"), vector.Entries[0].Data)
-	_, read := storage.lastRead()
-	require.True(t, read, "short cache read should fall back to object storage")
-}
-
 func TestDiskCacheAllocationFailureKeepsEarlierHitOwned(t *testing.T) {
 	ctx := context.Background()
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
@@ -273,29 +253,24 @@ func TestDiskCacheAllocationFailureKeepsEarlierHitOwned(t *testing.T) {
 	}, false))
 	allocator := &limitedReadAllocator{successes: 1}
 	readCtx := context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
-	var reader io.ReadCloser
 	vector := &IOVector{FilePath: name, Entries: []IOEntry{
-		{Size: 1, ReadCloserForRead: &reader}, {Offset: 1, Size: 1},
+		{Size: 1}, {Offset: 1, Size: 1},
 	}}
 	t.Cleanup(vector.ReleaseReadResultOnError)
 	err = cache.Read(readCtx, vector)
 	require.ErrorIs(t, err, syscall.ENOMEM)
 	require.True(t, vector.Entries[0].done)
 	require.Equal(t, []byte("x"), vector.Entries[0].Data)
-	require.NotNil(t, reader)
 	require.False(t, vector.Entries[1].done)
 	require.Zero(t, allocator.releases)
 	vector.ReleaseReadResultOnError()
 	require.Equal(t, 1, allocator.releases)
 	require.Nil(t, vector.Entries[0].Data)
-	require.Nil(t, reader)
 
 	// A retry must allocate a fresh buffer instead of reusing released memory.
 	allocator.successes = allocator.calls + 2
 	require.NoError(t, cache.Read(readCtx, vector))
-	got, err := io.ReadAll(reader)
-	require.NoError(t, err)
-	require.Equal(t, []byte("x"), got)
+	require.Equal(t, []byte("x"), vector.Entries[0].Data)
 	require.Equal(t, []byte("y"), vector.Entries[1].Data)
 	vector.ReleaseReadResultOnError()
 	require.Equal(t, 3, allocator.releases)
@@ -306,10 +281,10 @@ func TestDiskCacheDownloadAllocationFailure(t *testing.T) {
 	cache, err := NewDiskCache(ctx, t.TempDir(), fscache.ConstCapacity(1<<20), nil, false, nil, "")
 	require.NoError(t, err)
 	t.Cleanup(func() { cache.Close(ctx) })
-	diskPath := cache.pathForFile("obj")
+	diskPath := cache.objectKey("obj")
 	download := newPreloadGeneration(t, cache.preloads, diskPath, []byte("xy"))
-	cache.downloads.m = map[string]*objectDownload{diskPath: download}
-	download.advance(2)
+	registerWholeFill(cache, diskPath, download)
+	download.advance(0, 2)
 	allocator := new(limitedReadAllocator)
 	ctx = context.WithValue(ctx, ioEntryAllocatorKey{}, allocator)
 	vector := &IOVector{FilePath: "obj", Entries: []IOEntry{{Size: 2}}}

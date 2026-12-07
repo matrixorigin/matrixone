@@ -68,14 +68,25 @@ func TestGetForBackupS3Opts(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, "backup", s3fs.name)
 	assert.Equal(t, "backup-prefix", s3fs.keyPrefix)
+	s3fs.Close(ctx)
+
+	// A configured max-conns-per-host below the default still admits a backup
+	// destination without one of its own, at the configured room.
+	old := configuredConns.Load()
+	configuredConns.Store(minRequestRoom)
+	defer configuredConns.Store(old)
+	fs, err = GetForBackup(ctx, spec, "DISK")
+	assert.Nil(t, err)
+	assert.Equal(t, minRequestRoom, fs.(*S3FS).server.capacity)
+	fs.Close(ctx)
 }
 
 func TestBackupObjectStorageUsesDedicatedConnectionPool(t *testing.T) {
 	var args ObjectStorageArguments
 	setBackupConnectionPool(&args)
 
-	assert.Equal(t, maxConnsPerHost, args.MaxConnsPerHost)
-	assert.NotEqual(t, httpRoundTripper, newHTTPClient(args).Transport)
+	assert.Equal(t, configuredMaxConnsPerHost(), args.MaxConnsPerHost)
+	assert.NotEqual(t, newHTTPClient(ObjectStorageArguments{}).Transport, newHTTPClient(args).Transport)
 
 	args.MaxConnsPerHost = 7
 	setBackupConnectionPool(&args)
