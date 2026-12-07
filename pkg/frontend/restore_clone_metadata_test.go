@@ -19,11 +19,15 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	"github.com/matrixorigin/matrixone/pkg/catalog"
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/batch"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/container/vector"
 	"github.com/matrixorigin/matrixone/pkg/defines"
 	"github.com/matrixorigin/matrixone/pkg/frontend/databranchutils"
+	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -75,7 +79,8 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 			source := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
 			*source = restoreTableIdentity{physical: 201, logical: 200}
 
-			err = recordRestoredBranchOrigin(ctx, bh, 123, 42, "app", "t")
+			require.NoError(t, recordRestoredBranchOrigin(ctx, bh, 42, "app", "t"))
+			err = flushRestoredBranchOrigins(ctx, bh)
 			if tc.originErr == failure {
 				require.ErrorIs(t, err, failure)
 				require.Equal(t, []string{graphSQL, targetSQL, originSQL}, bh.executedSQLs)
@@ -86,6 +91,60 @@ func TestRecordRestoredBranchOriginWithUnavailableHistory(t *testing.T) {
 			require.Equal(t, []uint32{0, 42, 0, 0}, bh.executionAccountIDs)
 		})
 	}
+}
+
+func TestRestoredForkOriginsShareCreationReplay(t *testing.T) {
+	ctx := defines.AttachAccountId(t.Context(), 42)
+	ses := newValidateSession(t)
+	ctrl := gomock.NewController(t)
+	txn := mock_frontend.NewMockTxnOperator(ctrl)
+	storage := mock_frontend.NewMockEngine(ctrl)
+	catalogRel := mock_frontend.NewMockRelation(ctrl)
+	ses.txnHandler = &TxnHandler{txnOp: txn, storage: storage}
+
+	snapshot := types.BuildTS(123, 0)
+	forked := types.BuildTS(100, 0)
+	created := types.BuildTS(101, 0)
+	mp := ses.proc.Mp()
+	ses.SetMemPool(mp)
+	timesColumn := catalog.MO_TABLES_VERSION_IDX + 1
+	changes := batch.NewWithSize(timesColumn + 1)
+	ids := catalog.MO_TABLES_REL_ID_IDX
+	versions := catalog.MO_TABLES_VERSION_IDX
+	changes.Vecs[ids] = vector.NewVec(types.T_uint64.ToType(), mp)
+	changes.Vecs[versions] = vector.NewVec(types.T_uint32.ToType(), mp)
+	changes.Vecs[timesColumn] = vector.NewVec(types.T_TS.ToType(), mp)
+	for _, child := range []uint64{10, 20} {
+		require.NoError(t, vector.AppendFixed(changes.Vecs[ids], child, false, mp))
+		require.NoError(t, vector.AppendFixed(changes.Vecs[versions], uint32(0), false, mp))
+		require.NoError(t, vector.AppendFixed(changes.Vecs[timesColumn], created, false, mp))
+	}
+	changes.SetRowCount(2)
+	storage.EXPECT().GetRelationById(gomock.Any(), txn, uint64(catalog.MO_TABLES_ID)).
+		Return(catalog.MO_CATALOG, catalog.MO_TABLES, catalogRel, nil)
+	catalogRel.EXPECT().CollectChanges(gomock.Any(), forked.Next(), snapshot, true, mp).
+		Return(&stubEngineChangesHandle{responses: []stubEngineChangesHandleResponse{{data: changes}}}, nil)
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	parentSQL := func(at types.TS) string {
+		return fmt.Sprintf("select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (1,2)", at.ToString())
+	}
+	columns := []string{"rel_id", "logical_id"}
+	bh.sql2result[parentSQL(snapshot)] = newMrsForRestoreStringRows(columns, nil)
+	bh.sql2result[parentSQL(forked)] = newMrsForRestoreStringRows(columns, nil)
+	bh.sql2result[parentSQL(created)] = newMrsForRestoreStringRows(columns, [][]interface{}{{"1", "101"}, {"2", "202"}})
+	priorSQL := fmt.Sprintf("select logical_id,root_logical_id from mo_catalog.%s {MO_TS = '%s'} where logical_id in (101,202)",
+		catalog.MO_BRANCH_ORIGIN, created.ToString())
+	bh.sql2result[priorSQL] = newMrsForRestoreStringRows([]string{"logical_id", "root_logical_id"}, [][]interface{}{{"101", "0"}})
+
+	f1 := restoreBranchFork{parent: 1, child: 10, at: forked}
+	f2 := restoreBranchFork{parent: 2, child: 20, at: forked}
+	state := &restoreBranchHistory{session: ses, snapshot: snapshot}
+	roots, err := resolveRestoredForkOrigins(ctx, bh, state, map[restoreBranchFork][]int{f1: {0}, f2: {1}})
+	require.NoError(t, err)
+	require.Equal(t, map[restoreBranchFork]uint64{f1: 0, f2: 202}, roots)
+	require.Equal(t, []string{parentSQL(snapshot), parentSQL(forked), parentSQL(created), priorSQL}, bh.executedSQLs)
 }
 
 func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) {
@@ -110,8 +169,8 @@ func TestRestoredBranchRootDistinguishesMissingAndIncompletePaths(t *testing.T) 
 		{"incomplete logical fallback", restoreTableIdentity{physical: 3000, logical: maxPathNodes + 1}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root, err := restoredBranchRoot(t.Context(), nil, state, types.TS{}, tc.source)
-			require.NoError(t, err)
+			root, fork := restoredBranchRoot(state.dag, tc.source)
+			require.Zero(t, fork)
 			require.Equal(t, tc.root, root)
 		})
 	}

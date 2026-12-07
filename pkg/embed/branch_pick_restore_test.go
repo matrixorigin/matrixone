@@ -318,14 +318,34 @@ func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {
 			"data branch create table src from root",
 			"data branch create table dst from root",
 			"delete from dst where k=2",
+			"create table other_root(k int primary key,v int)",
+			"insert into other_root values(9,90)",
+			"data branch create table other_child from other_root",
 			"commit",
-			"drop table root",
+			"drop table root,other_root",
 			"create snapshot pick_lost_state for database pick_lost_root",
 			"drop database pick_lost_root",
 			"restore database pick_lost_root {snapshot=pick_lost_state}",
 			"drop snapshot pick_lost_state",
 			"use pick_lost_root")
 		rows("dst", "1:10")
+		originID := func(table string) uint64 {
+			t.Helper()
+			var id uint64
+			require.NoError(t, conn.QueryRowContext(t.Context(),
+				"select coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables "+
+					"where account_id=0 and reldatabase='pick_lost_root' and relname=?", table).Scan(&id))
+			return id
+		}
+		srcID, dstID := originID("src"), originID("dst")
+		originCount := func(want uint64) {
+			t.Helper()
+			var count uint64
+			require.NoError(t, conn.QueryRowContext(t.Context(),
+				"select count(*) from mo_catalog.mo_branch_restore_origin where logical_id in (?,?)", srcID, dstID).Scan(&count))
+			require.Equal(t, want, count)
+		}
+		originCount(2)
 		run("alter table src drop column v, add column v int default 17, algorithm=copy",
 			"alter table src modify column v int, algorithm=copy")
 		rows("src", "1:17,2:17")
@@ -354,16 +374,27 @@ func TestRestoredPickSurvivesOrdinaryReplacement(t *testing.T) {
 			rows("dst", "1:10")
 		}
 		run("data branch pick src into independent_fail"+window,
-			"data branch pick src into independent_skip"+window+" when conflict skip")
+			"data branch pick src into independent_skip"+window+" when conflict skip",
+			"data branch pick src into other_child"+window+" when conflict skip")
 		rows("independent_fail", "2:52,3:80")
 		rows("independent_skip", "2:52,3:80")
+		rows("other_child", "2:52,3:80,9:90")
 		run("truncate table dst")
+		originCount(2)
 		_, err = conn.ExecContext(t.Context(), "data branch pick src into dst"+window+" when conflict skip")
 		require.ErrorContains(t, err, "branch history unavailable after restore")
 		rows("dst", "")
 		run("data branch pick src into dst" + window + " when conflict accept")
 		rows("dst", "2:52,3:80")
-		run("drop snapshot pick_lost_hi", "drop snapshot pick_lost_lo", "drop database pick_lost_root")
+		run("drop snapshot pick_lost_hi", "drop snapshot pick_lost_lo")
+		run("begin", "drop table src,independent_fail")
+		originCount(1)
+		run("rollback")
+		originCount(2)
+		run("drop table src,independent_fail")
+		originCount(1)
+		run("use mo_catalog", "drop database pick_lost_root")
+		originCount(0)
 	})
 }
 

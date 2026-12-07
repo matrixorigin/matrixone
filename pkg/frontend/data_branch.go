@@ -3908,14 +3908,11 @@ func getTableCreationCommitTSByCollectChanges(
 	mp := ses.GetMemPool()
 	start := time.Now()
 	var (
-		found             bool
-		result            types.TS
-		pkFilter          *engine.PKFilter
-		pkFilterFallback  string
-		dataBatchCnt      int
-		dataRowCnt        int
-		tombstoneBatchCnt int
-		tombstoneRowCnt   int
+		found            bool
+		result           types.TS
+		pkFilter         *engine.PKFilter
+		pkFilterFallback string
+		stats            catalogCreationScanStats
 	)
 
 	defer func() {
@@ -3925,10 +3922,10 @@ func getTableCreationCommitTSByCollectChanges(
 			zap.String("lower-bound", lowerBound.ToString()),
 			zap.Bool("found", found),
 			zap.Bool("has-pk-filter", pkFilter != nil),
-			zap.Int("data-batch-cnt", dataBatchCnt),
-			zap.Int("data-row-cnt", dataRowCnt),
-			zap.Int("tombstone-batch-cnt", tombstoneBatchCnt),
-			zap.Int("tombstone-row-cnt", tombstoneRowCnt),
+			zap.Int("data-batch-cnt", stats.dataBatches),
+			zap.Int("data-row-cnt", stats.dataRows),
+			zap.Int("tombstone-batch-cnt", stats.tombstoneBatches),
+			zap.Int("tombstone-row-cnt", stats.tombstoneRows),
 			zap.Duration("duration", time.Since(start)),
 		}
 		if pkFilterFallback != "" {
@@ -3964,57 +3961,12 @@ func getTableCreationCommitTSByCollectChanges(
 	}
 	defer handle.Close()
 
-	for {
-		data, tombstone, _, err := handle.Next(ctx, mp)
-		if err != nil {
-			return types.TS{}, err
-		}
-		if data == nil && tombstone == nil {
-			break
-		}
-		if tombstone != nil {
-			tombstoneBatchCnt++
-			tombstoneRowCnt += tombstone.RowCount()
-			tombstone.Clean(mp)
-		}
-		if data == nil {
-			continue
-		}
-		dataBatchCnt++
-		dataRowCnt += data.RowCount()
-
-		relIDIdx, commitTSIdx := locateColumnsInChangeBatch(data)
-		if relIDIdx >= len(data.Vecs) || commitTSIdx >= len(data.Vecs) {
-			data.Clean(mp)
-			continue
-		}
-
-		var versionVec *vector.Vector
-		if requireOriginal {
-			if catalog.MO_TABLES_VERSION_IDX >= commitTSIdx {
-				data.Clean(mp)
-				continue
-			}
-			versionVec = data.Vecs[catalog.MO_TABLES_VERSION_IDX]
-		}
-		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
-		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
-		for i, id := range ids {
-			if id != tableID || data.Vecs[commitTSIdx].IsNull(uint64(i)) {
-				continue
-			}
-			if requireOriginal &&
-				(versionVec == nil || versionVec.IsNull(uint64(i)) || vector.GetFixedAtWithTypeCheck[uint32](versionVec, i) != 0 || cts[i].IsEmpty()) {
-				continue
-			}
-			if !found || cts[i].LT(&result) {
-				result = cts[i]
-			}
-			found = true
-		}
-		data.Clean(mp)
+	times, scanStats, err := scanCatalogCreationTimes(ctx, handle, mp, map[uint64]types.TS{tableID: {}}, requireOriginal)
+	stats = scanStats
+	if err != nil {
+		return types.TS{}, err
 	}
-
+	result, found = times[tableID]
 	if found || requireOriginal {
 		return result, nil
 	}
@@ -4022,6 +3974,93 @@ func getTableCreationCommitTSByCollectChanges(
 		"cannot find table %d commit ts at snapshot %s (via CollectChanges)",
 		tableID, snapshotTS.ToString(),
 	)
+}
+
+// collectRestoreForkCreationTimes resolves all catalog generations that were
+// absent in both point-in-time views with one shared logtail traversal.
+func collectRestoreForkCreationTimes(ctx context.Context, ses FeSession, snapshot types.TS,
+	after map[uint64]types.TS,
+) (map[uint64]types.TS, error) {
+	var earliest types.TS
+	for _, fork := range after {
+		if earliest.IsEmpty() || fork.LT(&earliest) {
+			earliest = fork
+		}
+	}
+	txn := ses.GetTxnHandler()
+	_, _, rel, err := txn.GetStorage().GetRelationById(ctx, txn.GetTxn(), catalog.MO_TABLES_ID)
+	if err != nil {
+		return nil, err
+	}
+	ctx = engine.WithCollectChangesDebugLabel(ctx, "restore-branch-creation")
+	ctx = engine.WithCollectChangesPreserveAllVersions(ctx)
+	mp := ses.GetMemPool()
+	handle, err := rel.CollectChanges(ctx, earliest.Next(), snapshot, true, mp)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.Close()
+	times, _, err := scanCatalogCreationTimes(ctx, handle, mp, after, true)
+	return times, err
+}
+
+type catalogCreationScanStats struct {
+	dataBatches, dataRows, tombstoneBatches, tombstoneRows int
+}
+
+func scanCatalogCreationTimes(ctx context.Context, handle engine.ChangesHandle, mp *mpool.MPool,
+	after map[uint64]types.TS, requireOriginal bool,
+) (map[uint64]types.TS, catalogCreationScanStats, error) {
+	times := make(map[uint64]types.TS, len(after))
+	var stats catalogCreationScanStats
+	for {
+		data, tombstone, _, err := handle.Next(ctx, mp)
+		if tombstone != nil {
+			stats.tombstoneBatches++
+			stats.tombstoneRows += tombstone.RowCount()
+			tombstone.Clean(mp)
+		}
+		if err != nil {
+			if data != nil {
+				data.Clean(mp)
+			}
+			return nil, stats, err
+		}
+		if data == nil {
+			if tombstone == nil {
+				return times, stats, nil
+			}
+			continue
+		}
+		stats.dataBatches++
+		stats.dataRows += data.RowCount()
+
+		relIDIdx, commitTSIdx := locateColumnsInChangeBatch(data)
+		if relIDIdx >= len(data.Vecs) || commitTSIdx < 0 ||
+			(requireOriginal && catalog.MO_TABLES_VERSION_IDX >= commitTSIdx) {
+			data.Clean(mp)
+			continue
+		}
+		ids := vector.MustFixedColWithTypeCheck[uint64](data.Vecs[relIDIdx])
+		cts := vector.MustFixedColWithTypeCheck[types.TS](data.Vecs[commitTSIdx])
+		for i, id := range ids {
+			fork, wanted := after[id]
+			if !wanted || data.Vecs[commitTSIdx].IsNull(uint64(i)) || (!fork.IsEmpty() && !cts[i].GT(&fork)) {
+				continue
+			}
+			if requireOriginal {
+				version := data.Vecs[catalog.MO_TABLES_VERSION_IDX]
+				if version == nil || version.IsNull(uint64(i)) ||
+					vector.GetFixedAtWithTypeCheck[uint32](version, i) != 0 || cts[i].IsEmpty() {
+					continue
+				}
+			}
+			if previous, found := times[id]; !found || cts[i].LT(&previous) {
+				times[id] = cts[i]
+			}
+		}
+		data.Clean(mp)
+	}
 }
 
 func tryBuildCurrentMoTablesCPKeyFilter(

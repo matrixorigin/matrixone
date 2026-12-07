@@ -92,8 +92,11 @@ insert into root values(1,10),(2,20);
 data branch create table src from root;
 data branch create table dst from root;
 delete from dst where k=2;
+create table other_root(k int primary key,v int);
+insert into other_root values(9,90);
+data branch create table other_child from other_root;
 commit;
-drop table root;
+drop table root,other_root;
 create snapshot pick_lost_state for database pick_lost_root;
 drop database pick_lost_root;
 restore database pick_lost_root {snapshot=pick_lost_state};
@@ -128,6 +131,8 @@ data branch pick src into independent_fail between snapshot pick_lost_lo and pic
 select k,v from independent_fail order by k;
 data branch pick src into independent_skip between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
 select k,v from independent_skip order by k;
+data branch pick src into other_child between snapshot pick_lost_lo and pick_lost_hi when conflict skip;
+select k,v from other_child order by k;
 truncate table dst;
 -- @regex("branch history unavailable after restore", true)
 data branch pick src into dst between snapshot pick_lost_lo and pick_lost_hi when conflict skip;

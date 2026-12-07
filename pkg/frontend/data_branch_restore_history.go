@@ -33,13 +33,15 @@ import (
 type restoreBranchHistoryKey struct{}
 
 type restoreBranchHistory struct {
-	dag     *databranchutils.DataBranchDAG
-	session FeSession
+	dag      *databranchutils.DataBranchDAG
+	session  FeSession
+	snapshot types.TS
+	tables   []restoredBranchTable
 }
 
 func withRestoreBranchHistory(ctx context.Context, bh BackgroundExec, snapshotTS int64) (context.Context, error) {
 	defer bh.ClearExecResultSet()
-	state := restoreBranchHistory{}
+	state := &restoreBranchHistory{snapshot: types.BuildTS(snapshotTS, 0)}
 	if back, ok := bh.(*backExec); ok {
 		state.session = back.backSes
 	}
@@ -96,45 +98,61 @@ type pickRestoreOrigin struct {
 // Origins are keyed by logical ID. A present record with root 0 represents a
 // restore whose original root could not be identified from retained history.
 func readBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, at types.TS, ids ...uint64) ([]pickRestoreOrigin, error) {
-	origins := make([]pickRestoreOrigin, len(ids))
-	idsSQL := make([]string, len(ids))
-	for i, id := range ids {
-		idsSQL[i] = strconv.FormatUint(id, 10)
+	byID, err := readBranchRestoreOriginsByID(ctx, bh, at, ids)
+	if err != nil {
+		return nil, err
 	}
+	origins := make([]pickRestoreOrigin, len(ids))
+	for i, id := range ids {
+		origins[i] = byID[id]
+	}
+	return origins, nil
+}
+
+const restoreHistoryBatchSize = 256
+
+func readBranchRestoreOriginsByID(ctx context.Context, bh BackgroundExec, at types.TS, ids []uint64) (map[uint64]pickRestoreOrigin, error) {
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	defer bh.ClearExecResultSet()
 	var snapshot string
 	if !at.IsEmpty() {
 		snapshot = fmt.Sprintf(" {MO_TS = '%s'}", at.ToString())
 	}
-	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
-	defer bh.ClearExecResultSet()
-	results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
-		"select logical_id,root_logical_id from mo_catalog.%s%s where logical_id in (%s)",
-		catalog.MO_BRANCH_ORIGIN, snapshot, strings.Join(idsSQL, ",")))
-	if err != nil {
-		if !at.IsEmpty() && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
-			// A snapshot may predate the origin catalog.
-			return origins, nil
+	origins := make(map[uint64]pickRestoreOrigin, len(ids))
+	for chunk := range slices.Chunk(ids, restoreHistoryBatchSize) {
+		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
+			"select logical_id,root_logical_id from mo_catalog.%s%s where logical_id in (%s)",
+			catalog.MO_BRANCH_ORIGIN, snapshot, restoreHistoryIDList(chunk)))
+		if err != nil {
+			if !at.IsEmpty() && moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+				// A snapshot may predate the origin catalog.
+				return origins, nil
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	for _, result := range results {
-		for row := uint64(0); row < result.GetRowCount(); row++ {
-			id, err := result.GetUint64(ctx, row, 0)
-			if err != nil {
-				return nil, err
-			}
-			root, err := result.GetUint64(ctx, row, 1)
-			if err != nil {
-				return nil, err
-			}
-			for i, wanted := range ids {
-				if id == wanted {
-					origins[i] = pickRestoreOrigin{root: root, present: true}
+		for _, result := range results {
+			for row := uint64(0); row < result.GetRowCount(); row++ {
+				id, err := result.GetUint64(ctx, row, 0)
+				if err != nil {
+					return nil, err
 				}
+				root, err := result.GetUint64(ctx, row, 1)
+				if err != nil {
+					return nil, err
+				}
+				origins[id] = pickRestoreOrigin{root: root, present: true}
 			}
 		}
 	}
 	return origins, nil
+}
+
+func restoreHistoryIDList(ids []uint64) string {
+	formatted := make([]string, len(ids))
+	for i, id := range ids {
+		formatted[i] = strconv.FormatUint(id, 10)
+	}
+	return strings.Join(formatted, ",")
 }
 
 func writeBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, values []string) error {
@@ -151,7 +169,7 @@ func writeBranchRestoreOrigins(ctx context.Context, bh BackgroundExec, values []
 type restoreCloneSourceKey struct{}
 
 func withRestoreCloneSource(ctx context.Context, database string) context.Context {
-	_, enabled := ctx.Value(restoreBranchHistoryKey{}).(restoreBranchHistory)
+	_, enabled := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
 	if !enabled || slices.Contains(catalog.SystemDatabases, database) {
 		return ctx
 	}
@@ -160,7 +178,7 @@ func withRestoreCloneSource(ctx context.Context, database string) context.Contex
 
 // The restore clone binds the original physical generation before replacing
 // the name. Record that source and resolve the new target in the same txn.
-func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshotTS int64,
+func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec,
 	targetAccount uint32, database, table string,
 ) error {
 	source, enabled := ctx.Value(restoreCloneSourceKey{}).(*restoreTableIdentity)
@@ -170,7 +188,7 @@ func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshot
 	if source.logical == 0 || source.physical == 0 {
 		return moerr.NewInternalError(ctx, "restore branch history: missing clone source identity")
 	}
-	state := ctx.Value(restoreBranchHistoryKey{}).(restoreBranchHistory)
+	state := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
 	target, err := readRestoredTargetLogicalID(ctx, bh, targetAccount, database, table)
 	if err != nil {
 		return err
@@ -179,29 +197,71 @@ func recordRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, snapshot
 	if target == 0 {
 		return moerr.NewInternalError(ctx, "restore branch history: missing target identity")
 	}
-	root, err := resolveRestoredBranchOrigin(ctx, bh, state, types.BuildTS(snapshotTS, 0), *source)
+	state.tables = append(state.tables, restoredBranchTable{source: *source, target: target})
+	return nil
+}
+
+type restoredBranchTable struct {
+	source restoreTableIdentity
+	target uint64
+}
+
+// Flush just before the owning RESTORE transaction commits. At this point the
+// individual CLONE plans have supplied the historical IDs for every table.
+func flushRestoredBranchOrigins(ctx context.Context, bh BackgroundExec) error {
+	state, ok := ctx.Value(restoreBranchHistoryKey{}).(*restoreBranchHistory)
+	if !ok || len(state.tables) == 0 {
+		return nil
+	}
+	ids := make([]uint64, 0, len(state.tables))
+	for _, table := range state.tables {
+		ids = append(ids, table.source.logical)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	previous, err := readBranchRestoreOriginsByID(ctx, bh, state.snapshot, ids)
 	if err != nil && !restoreBranchHistoryUnavailable(err) {
 		return err
 	}
-	// Missing historical objects leave root 0. Persist that marker so
-	// bounded PICK cannot mistake this table for an independent root.
-	return writeBranchRestoreOrigins(ctx, bh, []string{fmt.Sprintf("(%d,%d)", target, root)})
-}
 
-func resolveRestoredBranchOrigin(ctx context.Context, bh BackgroundExec, state restoreBranchHistory,
-	snapshot types.TS, source restoreTableIdentity,
-) (uint64, error) {
-	previous, err := readBranchRestoreOrigins(ctx, bh, snapshot, source.logical)
-	if err != nil {
-		return 0, err
+	roots := make([]uint64, len(state.tables))
+	forks := make(map[restoreBranchFork][]int)
+	if err == nil {
+		for i, table := range state.tables {
+			if origin := previous[table.source.logical]; origin.present {
+				roots[i] = origin.root
+			} else if state.dag != nil {
+				root, fork := restoredBranchRoot(state.dag, table.source)
+				roots[i] = root
+				if fork.parent != 0 {
+					forks[fork] = append(forks[fork], i)
+				}
+			}
+		}
 	}
-	if previous[0].present {
-		return previous[0].root, nil
+	if len(forks) != 0 {
+		resolved, err := resolveRestoredForkOrigins(ctx, bh, state, forks)
+		if err != nil {
+			return err
+		}
+		for fork, root := range resolved {
+			for _, i := range forks[fork] {
+				roots[i] = root
+			}
+		}
 	}
-	if state.dag == nil {
-		return 0, nil
+	values := make([]string, 0, len(state.tables))
+	for i, table := range state.tables {
+		// Keep root 0 for missing history so a bounded PICK never treats
+		// the restored table as a proven independent root.
+		values = append(values, fmt.Sprintf("(%d,%d)", table.target, roots[i]))
 	}
-	return restoredBranchRoot(ctx, bh, state, snapshot, source)
+	for chunk := range slices.Chunk(values, restoreHistoryBatchSize) {
+		if err := writeBranchRestoreOrigins(ctx, bh, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type restoreTableIdentity struct {
@@ -224,40 +284,171 @@ func readRestoredTargetLogicalID(ctx context.Context, bh BackgroundExec, account
 	return parseCatalogID(rows[0], 1)
 }
 
-func restoredBranchRoot(ctx context.Context, bh BackgroundExec, state restoreBranchHistory, snapshot types.TS,
-	source restoreTableIdentity,
-) (uint64, error) {
+type restoreBranchFork struct {
+	parent uint64
+	child  uint64
+	at     types.TS
+}
+
+func restoredBranchRoot(dag *databranchutils.DataBranchDAG, source restoreTableIdentity) (uint64, restoreBranchFork) {
 	lineageID := source.physical
-	if !state.dag.Exists(lineageID) {
+	if !dag.Exists(lineageID) {
 		lineageID = source.logical
-		if !state.dag.Exists(lineageID) {
-			return source.logical, nil
+		if !dag.Exists(lineageID) {
+			return source.logical, restoreBranchFork{}
 		}
 	}
-	path, times, ok := state.dag.PathFromRoot(lineageID)
+	path, times, ok := dag.PathFromRoot(lineageID)
 	if !ok {
 		// The source has lineage, but we cannot prove its root.
-		return 0, nil
+		return 0, restoreBranchFork{}
 	}
 	for i := 1; i < len(path); i++ {
-		if state.dag.IsLineageOnly(path[i]) {
+		if !dag.IsLineageOnly(path[i]) {
+			return 0, restoreBranchFork{parent: path[i-1], child: path[i], at: types.BuildTS(times[i], 0)}
+		}
+	}
+	return source.logical, restoreBranchFork{}
+}
+
+type restoredForkParent struct {
+	logical uint64
+	at      types.TS
+}
+
+// The first two rounds use ordinary catalog snapshots. Only unresolved
+// same-transaction forks need the shared creation-time history replay.
+func resolveRestoredForkOrigins(ctx context.Context, bh BackgroundExec, state *restoreBranchHistory,
+	forks map[restoreBranchFork][]int,
+) (map[restoreBranchFork]uint64, error) {
+	ctx = defines.AttachAccountId(ctx, catalog.System_Account)
+	defer bh.ClearExecResultSet()
+	parents := make(map[restoreBranchFork]restoredForkParent, len(forks))
+	readAt := func(groups map[types.TS][]restoreBranchFork) error {
+		for at, group := range groups {
+			ids := make([]uint64, 0, len(group))
+			for _, fork := range group {
+				ids = append(ids, fork.parent)
+			}
+			slices.Sort(ids)
+			ids = slices.Compact(ids)
+			found, err := readRestoredForkParents(ctx, bh, at, ids)
+			if restoreBranchHistoryUnavailable(err) {
+				// A missing historical view is unknown for this group. It
+				// is not evidence that any particular parent was absent.
+				for _, fork := range group {
+					parents[fork] = restoredForkParent{}
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for _, fork := range group {
+				if id := found[fork.parent]; id != 0 {
+					parents[fork] = restoredForkParent{logical: id, at: at}
+				}
+			}
+		}
+		return nil
+	}
+	atSnapshot := make([]restoreBranchFork, 0, len(forks))
+	for fork := range forks {
+		atSnapshot = append(atSnapshot, fork)
+	}
+	if err := readAt(map[types.TS][]restoreBranchFork{state.snapshot: atSnapshot}); err != nil {
+		return nil, err
+	}
+	atFork := make(map[types.TS][]restoreBranchFork)
+	for fork := range forks {
+		if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && fork.at != state.snapshot {
+			atFork[fork.at] = append(atFork[fork.at], fork)
+		}
+	}
+	if err := readAt(atFork); err != nil {
+		return nil, err
+	}
+	after := make(map[uint64]types.TS)
+	for fork := range forks {
+		if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && fork.at.LT(&state.snapshot) {
+			if prev, found := after[fork.child]; !found || fork.at.LT(&prev) {
+				after[fork.child] = fork.at
+			}
+		}
+	}
+	if state.session != nil && len(after) != 0 {
+		created, err := collectRestoreForkCreationTimes(ctx, state.session, state.snapshot, after)
+		if err != nil && !restoreBranchHistoryUnavailable(err) && !moerr.IsMoErrCode(err, moerr.ErrNoSuchTable) {
+			return nil, err
+		}
+		atCreation := make(map[types.TS][]restoreBranchFork)
+		for fork := range forks {
+			at := created[fork.child]
+			if _, tried := parents[fork]; !tried && !fork.at.IsEmpty() && at.GT(&fork.at) {
+				atCreation[at] = append(atCreation[at], fork)
+			}
+		}
+		if err := readAt(atCreation); err != nil {
+			return nil, err
+		}
+	}
+
+	byTime := make(map[types.TS][]uint64)
+	for _, parent := range parents {
+		if parent.logical != 0 {
+			byTime[parent.at] = append(byTime[parent.at], parent.logical)
+		}
+	}
+	prior := make(map[types.TS]map[uint64]pickRestoreOrigin, len(byTime))
+	for at, ids := range byTime {
+		slices.Sort(ids)
+		origins, err := readBranchRestoreOriginsByID(ctx, bh, at, slices.Compact(ids))
+		if err != nil {
+			if restoreBranchHistoryUnavailable(err) {
+				continue
+			}
+			return nil, err
+		}
+		prior[at] = origins
+	}
+	roots := make(map[restoreBranchFork]uint64, len(parents))
+	for fork, parent := range parents {
+		if parent.logical == 0 || prior[parent.at] == nil {
 			continue
 		}
-		logical, at, err := readBranchForkParentLogicalID(
-			ctx, state.session, bh, path[i-1], path[i], snapshot, types.BuildTS(times[i], 0))
-		if err != nil || logical == 0 {
-			return 0, err
+		if origin := prior[parent.at][parent.logical]; origin.present {
+			roots[fork] = origin.root
+		} else {
+			roots[fork] = parent.logical
 		}
-		mapped, err := readBranchRestoreOrigins(ctx, bh, at, logical)
-		if err != nil {
-			return 0, err
-		}
-		if mapped[0].present {
-			return mapped[0].root, nil
-		}
-		return logical, nil
 	}
-	return source.logical, nil
+	return roots, nil
+}
+
+func readRestoredForkParents(ctx context.Context, bh BackgroundExec, at types.TS, ids []uint64) (map[uint64]uint64, error) {
+	parents := make(map[uint64]uint64, len(ids))
+	for chunk := range slices.Chunk(ids, restoreHistoryBatchSize) {
+		results, err := historicalLineageQuery(ctx, bh, fmt.Sprintf(
+			"select rel_id,coalesce(nullif(rel_logical_id,0),rel_id) from mo_catalog.mo_tables {MO_TS = '%s'} where rel_id in (%s)",
+			at.ToString(), restoreHistoryIDList(chunk)))
+		if err != nil {
+			return nil, err
+		}
+		for _, result := range results {
+			for row := uint64(0); row < result.GetRowCount(); row++ {
+				id, err := result.GetUint64(ctx, row, 0)
+				if err != nil {
+					return nil, err
+				}
+				logical, err := result.GetUint64(ctx, row, 1)
+				if err != nil {
+					return nil, err
+				}
+				parents[id] = logical
+			}
+		}
+	}
+	return parents, nil
 }
 
 func readBranchForkParentLogicalID(ctx context.Context, ses FeSession, bh BackgroundExec,
