@@ -3250,8 +3250,18 @@ func createPrepareStmtInSession(
 	var comp *compile.Compile
 	prepareControl := preparePlan.GetDcl().GetPrepare()
 	_, isQueryPlan := prepareControl.Plan.Plan.(*plan.Plan_Query)
+	viewFeatureFree := isViewMetadataFeatureFree(saveStmt, prepareControl.Plan)
+	viewMode := frozenViewMetadataMode(execCtx.reqCtx, owner)
+	if !viewFeatureFree && !viewMode.IsValid() {
+		var modeErr error
+		viewMode, modeErr = statementViewMetadataMode(execCtx.reqCtx, owner)
+		if modeErr != nil {
+			return nil, modeErr
+		}
+	}
 	if !executionSes.IsBackgroundSession() &&
 		isQueryPlan && len(prepareControl.ParamTypes) == 0 &&
+		!(viewMode == ViewMetadataModeDerived && !viewFeatureFree) &&
 		planReuse(false, prepareControl.Plan, preparedPhysicalCompile).reusable &&
 		(!prepareSchedulingIntent.Explicit ||
 			schedule.ValidateSchedulingIntent(prepareSchedulingIntent) != "") {
@@ -3308,6 +3318,8 @@ func createPrepareStmtInSession(
 		remapDb:                  maps.Clone(execCtx.remapDb),
 		defaultDatabase:          executionSes.GetTxnCompileCtx().GetDatabase(),
 		directIndexReadAdmitted:  execCtx.directIndexReadAdmitted,
+		viewMetadataMode:         viewMode,
+		viewMetadataFeatureFree:  viewFeatureFree,
 		tempTableVersion:         owner.GetTempTableVersion(),
 		ddlVersion:               owner.getDDLVersion(),
 		cloneSQL:                 cloneSQL,
@@ -3598,6 +3610,14 @@ func handleAlterAccount(ses FeSession, execCtx *ExecCtx, st *tree.AlterAccount, 
 	}
 
 	aa.Name = b.bind(st.Name)
+	if st.HasViewMetadata {
+		aa.HasViewMetadata = true
+		aa.ViewMetadataValue = st.ViewMetadataValue
+		if b.err != nil {
+			return b.err
+		}
+		return doAlterAccount(execCtx.reqCtx, ses.(*Session), aa)
+	}
 	if st.AuthOption.Exist {
 		aa.AuthExist = true
 		aa.AdminName = b.bind(st.AuthOption.AdminName)
@@ -4361,37 +4381,41 @@ func buildPlanWithPrepareMode(
 			return ret, err
 		}
 
-		// The integration-only route exercises the same PREPARE/rebuild owner.
-		// Ordinary builds inline a constant false and have no activation switch.
-		var validationSelected bool
-		ret, validationSelected, err = buildViewSchemaValidationPlan(reqCtx, ses, ctx, stmt, isPrepareStmt)
-		if !validationSelected {
-			// Default handling of various statements
-			switch stmt := stmt.(type) {
-			case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
-				*tree.Update, *tree.Delete, *tree.Insert, *tree.MultiInsert,
-				*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
-				*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
-				*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
-				opt := plan2.NewBaseOptimizer(ctx)
-				optimized, err := opt.Optimize(stmt, isPrepareStmt, planningInput)
-				if err != nil {
-					return nil, err
-				}
-
+		if probe := viewSchemaModeProbeForSession(reqCtx, ses); probe != nil {
+			prevCompilerCtx := ctx.GetContext()
+			ctx.SetContext(plan2.WithViewSchemaModeProbe(prevCompilerCtx, probe))
+			defer ctx.SetContext(prevCompilerCtx)
+		}
+		// Default handling of various statements
+		switch stmt := stmt.(type) {
+		case *tree.Select, *tree.ParenSelect, *tree.ValuesStatement,
+			*tree.Update, *tree.Delete, *tree.Insert, *tree.MultiInsert,
+			*tree.ShowDatabases, *tree.ShowTables, *tree.ShowSequences, *tree.ShowColumns, *tree.ShowColumnNumber,
+			*tree.ShowTableNumber, *tree.ShowCreateDatabase, *tree.ShowCreateTable, *tree.ShowIndex, *tree.ShowIndexIgnored, *tree.ShowIndexStatus,
+			*tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
+			opt := plan2.NewBaseOptimizer(ctx)
+			var optimized *plan2.Query
+			optimized, err = opt.Optimize(stmt, isPrepareStmt, planningInput)
+			if err == nil {
 				ret = &plan2.Plan{
 					Plan: &plan2.Plan_Query{
 						Query: optimized,
 					},
 				}
-			default:
-				ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
 			}
+		default:
+			ret, err = plan2.BuildPlan(ctx, stmt, isPrepareStmt, planningInput)
+		}
+		if errors.Is(err, plan2.ErrViewSchemaSwitchToDerived) {
+			ret, err = buildDerivedViewSchemaPlan(reqCtx, ses, ctx, stmt, isPrepareStmt, planningInput)
+		}
+		if err != nil {
+			return nil, err
 		}
 
 		if ret != nil {
 			ret.IsPrepare = isPrepareStmt
-			if forcePrepare && err == nil {
+			if forcePrepare {
 				err = plan2.NormalizePrepareParamRefs(reqCtx, ret)
 			}
 		}
@@ -4686,6 +4710,16 @@ var GetComputationWrapper = func(execCtx *ExecCtx, db string, user string, eng e
 		cached = cachedPlanForInput(ses, execCtx.input)
 		if cause := context.Cause(execCtx.reqCtx); cause != nil {
 			return nil, cause
+		}
+		if cached != nil && !cached.viewMetadataFeatureFree {
+			mode, modeErr := statementViewMetadataMode(execCtx.reqCtx, ses)
+			if modeErr != nil {
+				return nil, modeErr
+			}
+			if !cached.viewMetadataMode.IsValid() || cached.viewMetadataMode != mode {
+				ses.removeCachedPlan(execCtx.input.getHash())
+				cached = nil
+			}
 		}
 	}
 	if preparePlan := execCtx.input.getPreparePlan(); preparePlan != nil {
@@ -6502,6 +6536,9 @@ func executeStmt(ses *Session,
 				_ = execCtx.cw.RecordExecPlan(execCtx.reqCtx, phyPlan)
 			}
 			c.Release()
+			if txnCw, ok := execCtx.cw.(*TxnComputationWrapper); ok {
+				txnCw.closeViewMetadataRequest()
+			}
 		}
 	}()
 
@@ -6922,6 +6959,16 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		} else {
 			currentSQLRecord = sqlRecord[i]
 		}
+		if !stagedSQLMode && ownsEpoch && i > 0 && epoch != nil {
+			if statementBaseCtx == nil {
+				statementBaseCtx = statistic.ContextWithStatsInfo(
+					defines.AttachDDLOwnerRoleIDProvider(appendStatementAt(statementParentCtx, beginInstant), ses), statsInfo)
+			}
+			epoch.end()
+			execCtx.reqCtx, epoch = beginAuthorizationEpoch(statementBaseCtx, ses, execCtx)
+			epoch.entered = true
+			proc.ReplaceTopCtx(execCtx.reqCtx)
+		}
 		// ExecCtx spans the whole request, while these fields belong to one
 		// statement generation. Reset before authorization/admission, then inject
 		// binary PREPARE metadata captured before doComQuery.
@@ -7318,9 +7365,33 @@ func doComQuery(ses *Session, execCtx *ExecCtx, input *UserInput) (retErr error)
 		}
 		cw.Clear()
 	}
+	featureFree := plansViewMetadataFeatureFree(stmts, plans)
+	viewMode := ViewMetadataModeUnset
+	if !featureFree {
+		for i, cw := range cws {
+			txnCw, ok := cw.(*TxnComputationWrapper)
+			if !ok || txnCw == nil {
+				return nil
+			}
+			if isViewMetadataFeatureFree(stmts[i], plans[i]) {
+				continue
+			}
+			if !txnCw.plannedViewModeSet || !txnCw.plannedViewMode.IsValid() {
+				return nil
+			}
+			if !viewMode.IsValid() {
+				viewMode = txnCw.plannedViewMode
+			} else if viewMode != txnCw.plannedViewMode {
+				return nil
+			}
+		}
+		if !viewMode.IsValid() {
+			return nil
+		}
+	}
 	Cached = true
-	ses.cachePlanWithSnapshotsAndStatsVersions(
-		cacheKey, stmts, plans, planSnapshotTS, planStatsVersions, cacheProtocolVersion)
+	ses.cachePlanWithSnapshotsStatsVersionsAndViewMode(
+		cacheKey, stmts, plans, planSnapshotTS, planStatsVersions, viewMode, cacheProtocolVersion)
 
 	return nil
 }

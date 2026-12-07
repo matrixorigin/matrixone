@@ -16,6 +16,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/defines"
@@ -64,6 +65,30 @@ func viewMetadataRequest(ctx context.Context) *ViewMetadataRequest {
 
 func HasViewMetadataRequest(ctx context.Context) bool { return viewMetadataRequest(ctx) != nil }
 
+// ResetForRetry clears memoized bindings from a prior compilation attempt while
+// preserving the same statement deadline, cumulative work counter, and M/A
+// isolation domain across compile retries.
+func (r *ViewMetadataRequest) ResetForRetry() {
+	if r == nil || r.schema == nil {
+		return
+	}
+	select {
+	case <-r.ctx.Done():
+		return
+	case <-r.gate:
+	}
+	defer func() { r.gate <- struct{}{} }()
+	r.schema.clearMemo()
+}
+
+// ResetViewMetadataRequestForRetry resets the active ViewMetadataRequest memo
+// on ctx if present.
+func ResetViewMetadataRequestForRetry(ctx context.Context) {
+	if r := viewMetadataRequest(ctx); r != nil {
+		r.ResetForRetry()
+	}
+}
+
 // DescribeViewMetadata returns a complete result, never a stale fallback. The
 // consumer owns Release, including on formatting errors and early termination.
 func DescribeViewMetadata(ctx context.Context, database, name string, snapshot *Snapshot) (*ViewSchemaResult, error) {
@@ -108,6 +133,9 @@ func DescribeViewMetadataCandidate(ctx context.Context, database, name string, s
 	if cause := context.Cause(ctx); cause != nil {
 		result.Release()
 		return nil, false, cause
+	}
+	if errors.Is(err, ErrViewSchemaInvisible) {
+		return nil, false, ErrViewSchemaInvisible
 	}
 	_, definitionFailure := err.(*viewSchemaDefinitionError)
 	err = unwrapViewSchemaDefinitionError(err)

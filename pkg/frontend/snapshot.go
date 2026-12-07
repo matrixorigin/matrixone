@@ -2022,8 +2022,7 @@ func restoreViews(
 			getLogger(ses.GetService()).Debug(fmt.Sprintf("[%s] restore view: %v success", snapshotName, tblInfo.tblName))
 		}
 	}
-
-	return nil
+	return validateRestoredViewsForTargetAccountMode(ctx, bh, toAccountId, viewMap)
 }
 
 // markUnservableViewInSort is the #27027 tolerance shared by every view-restore dependency
@@ -3670,6 +3669,13 @@ func restoreToCluster(ctx context.Context,
 		if err != nil {
 			return err
 		}
+		srcMode, modeErr := readHistoricalAccountViewMetadataVersion(ctx, bh, snapshotTs, account.accountName)
+		if modeErr != nil {
+			return modeErr
+		}
+		if applyErr := applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(newAccountId), srcMode, true); applyErr != nil {
+			return applyErr
+		}
 		catalogRestores = append(catalogRestores, catalogRestoreAccountPair{
 			sourceAccount: uint32(account.accountId),
 			targetAccount: newAccountId,
@@ -3754,11 +3760,21 @@ func restoreToAccountUsingCluster(
 		}
 	}
 
+	var sourceViewMode ViewMetadataMode
+	if !isNeedToCleanToDatabase {
+		sourceViewMode, err = readHistoricalAccountViewMetadataVersion(ctx, bh, snapshotTs, srcAccount)
+		if err != nil {
+			return err
+		}
+	}
 	err = restoreAccountUsingClusterSnapshotToNew(ctx, ses, bh, snapshotName, snapshotTs, *ar, uint64(toAccountId), nil, isRestoreToCluster, isNeedToCleanToDatabase)
 	if err != nil {
 		return err
 	}
 	if err = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); err != nil {
+		return err
+	}
+	if err = applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), sourceViewMode, !isNeedToCleanToDatabase); err != nil {
 		return err
 	}
 	if toAccountId == catalog.System_Account {

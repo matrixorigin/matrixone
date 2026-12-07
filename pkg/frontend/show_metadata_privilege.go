@@ -17,10 +17,13 @@ package frontend
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/matrixorigin/matrixone/pkg/catalog"
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/common/sqlquote"
 	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
 	"github.com/matrixorigin/matrixone/pkg/util/sysview"
 	"github.com/matrixorigin/matrixone/pkg/util/trace/impl/motrace/statistic"
@@ -96,7 +99,11 @@ func authenticateShowMetadata(ctx context.Context, ses *Session, stmt tree.State
 	if localSQL == "" {
 		return false, stats, nil
 	}
-	bh := ses.GetBackgroundExec(ctx, &BackgroundExecOption{forcePessimisticRC: true})
+	readOption, optErr := authorizationReadOption(ctx, ses, &BackgroundExecOption{forcePessimisticRC: true})
+	if optErr != nil {
+		return false, stats, optErr
+	}
+	bh := ses.GetBackgroundExec(ctx, readOption)
 	defer func() { stats = bh.GetExecStatsArray(); bh.Close() }()
 	if err = bh.Exec(ctx, "begin;"); err != nil {
 		return false, stats, err
@@ -119,14 +126,65 @@ func authenticateShowMetadata(ctx context.Context, ses *Session, stmt tree.State
 		return allowed, stats, err
 	}
 	database, table, baseTableOnly, _ := showMetadataTarget(stmt)
-	if baseTableOnly {
-		if database == "" {
-			database = ses.GetDatabaseName()
+	if database == "" {
+		database = ses.GetDatabaseName()
+	}
+	if table != "" && database != "" {
+		var authTxn TxnOperator
+		if back, ok := bh.(*backExec); ok && back != nil && back.backSes != nil && back.backSes.GetTxnHandler() != nil {
+			authTxn = back.backSes.GetTxnHandler().GetTxn()
+		} else if ses.GetTxnHandler() != nil {
+			authTxn = ses.GetTxnHandler().GetTxn()
 		}
+		if authTxn != nil {
+			subMeta, subErr := getSubscriptionMeta(ctx, database, ses, authTxn, bh)
+			if subErr != nil {
+				if isSubscriptionDenialErr(subErr) {
+					return false, stats, nil
+				}
+				return false, stats, subErr
+			}
+			if subMeta == nil || !subscriptionCoversTable(subMeta, table) {
+				return false, stats, nil
+			}
+		}
+	}
+	if baseTableOnly {
 		// A subscriber-local broad grant cannot authorize publisher view
 		// definitions. Reuse subscription resolution and the publication
 		// allowlist in SHOW TABLES, in this already initialized background txn.
 		allowed, err = hasRows(showSubscriptionBaseTableSQL(database, table))
 	}
 	return allowed, stats, err
+}
+
+func isSubscriptionDenialErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if moerr.IsMoErrCode(err, moerr.ErrNoDB) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "there is no subscription for database ") ||
+		strings.Contains(msg, "there is no publication ") ||
+		strings.Contains(msg, "is not allowed to subscribe the publication ") ||
+		strings.Contains(msg, "there is no publication account ") ||
+		strings.Contains(msg, "can not subscribe to self") ||
+		strings.Contains(msg, "is suspended")
+}
+
+func subscriptionCoversTable(sub *plan.SubscriptionMeta, table string) bool {
+	if sub == nil || table == "" {
+		return false
+	}
+	if strings.TrimSpace(sub.Tables) == "*" {
+		return true
+	}
+	for _, entry := range strings.Split(sub.Tables, ",") {
+		if strings.EqualFold(strings.TrimSpace(entry), table) {
+			return true
+		}
+	}
+	return false
 }

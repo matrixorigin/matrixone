@@ -30,7 +30,15 @@ import (
 func (tcc *TxnCompilerContext) BuildPlanWithViewSchema(
 	ctx context.Context, stmt tree.Statement, isPrepare bool, authorize ViewSchemaAuthorizer,
 ) (*plan.Plan, error) {
+	return tcc.BuildPlanWithViewSchemaInput(ctx, stmt, isPrepare, nil, authorize)
+}
+
+// BuildPlanWithViewSchemaInput selects the derived View contract while forwarding
+// optimizer scheduling input under the same single-statement ViewSchemaRequest.
+func (tcc *TxnCompilerContext) BuildPlanWithViewSchemaInput(
+	ctx context.Context, stmt tree.Statement, isPrepare bool, planningInput *plan.PlanningInput, authorize ViewSchemaAuthorizer,
+) (*plan.Plan, error) {
 	request := tcc.NewViewSchemaRequest(ctx, authorize)
 	defer request.Close()
-	return request.BuildPlan(stmt, isPrepare)
+	return request.BuildPlanWithInput(stmt, isPrepare, planningInput)
 }

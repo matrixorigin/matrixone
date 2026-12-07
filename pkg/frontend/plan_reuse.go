@@ -84,14 +84,26 @@ func planReuse(schemaChanged bool, p *plan.Plan, layer planReuseLayer) planReuse
 		if plan2.PreparedPlanHasPercentileParams(p) || plan2.PreparedPlanHasEwmParams(p) {
 			return deny
 		}
+		if plan2.PreparedPlanDependsOnSubscriptionMetadata(p) {
+			return deny
+		}
 		query := p.GetQuery()
 		if query == nil {
 			return allow
 		}
+		if len(query.GetViewReferences()) > 0 {
+			return deny
+		}
 		for _, node := range query.GetNodes() {
+			if node == nil {
+				continue
+			}
+			if tf := node.GetTableDef().GetTblFunc(); tf != nil && isLogicalViewMetadataTableFunc(tf.GetName()) {
+				return deny
+			}
 			// The external snapshot is fixed during compilation and is not
 			// covered by the MatrixOne schema-change timestamp.
-			if node != nil && node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
+			if node.GetExternScan() != nil && node.GetExternScan().GetIcebergScan() != nil {
 				return deny
 			}
 		}

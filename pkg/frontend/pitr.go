@@ -1079,6 +1079,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 				toAccountId uint32
 			)
 
+			isNewAccount := false
 			if fromAccount == accountName {
 				getLogger(ses.GetService()).Info("restore to the same account", zap.String("fromAccount", accountName), zap.String("toAccount", accountName))
 				toAccountId, rtnErr = getAccountId(ctx, bh, accountName)
@@ -1086,6 +1087,7 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 					if rtnErr = createDroppedAccount(ctx, ses, bh, pitrName, *accountRecord); rtnErr != nil {
 						return
 					}
+					isNewAccount = true
 
 					if toAccountId, rtnErr = getAccountId(ctx, bh, accountRecord.accountName); rtnErr != nil {
 						return
@@ -1122,6 +1124,15 @@ func doRestorePitr(ctx context.Context, ses *Session, stmt *tree.RestorePitr) (s
 			}
 			if rtnErr = reconcileAccountViewMetadata(ctx, ses, bh, toAccountId); rtnErr != nil {
 				return rtnErr
+			}
+			if isNewAccount {
+				srcMode, modeErr := readHistoricalAccountViewMetadataVersion(ctx, bh, ts, accountRecord.accountName)
+				if modeErr != nil {
+					return modeErr
+				}
+				if applyErr := applyRestoredAccountViewMetadataVersion(ctx, bh, uint64(toAccountId), srcMode, true); applyErr != nil {
+					return applyErr
+				}
 			}
 
 			if rtnErr = CancelCheck(ctx); rtnErr != nil {
@@ -2063,7 +2074,7 @@ func restoreViewsWithPitr(
 			}
 		}
 	}
-	return nil
+	return validateRestoredViewsForTargetAccountMode(ctx, bh, curAccount, viewMap)
 }
 
 func restoreSystemDatabaseWithPitr(

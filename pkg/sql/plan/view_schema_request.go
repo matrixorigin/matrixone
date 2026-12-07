@@ -37,10 +37,11 @@ const (
 )
 
 var (
-	ErrViewSchemaChanged error = moerr.NewInvalidStateNoCtx("view schema visibility changed; retry the statement")
-	ErrViewSchemaClosed  error = moerr.NewInvalidStateNoCtx("view schema request is closed")
-	ErrViewSchemaBusy    error = moerr.NewInvalidStateNoCtx("view schema request already has an active binder")
-	ErrViewSchemaLimit   error = moerr.NewResourceExhaustedf(context.Background(), "view schema request resource limit exceeded")
+	ErrViewSchemaChanged   error = moerr.NewInvalidStateNoCtx("view schema visibility changed; retry the statement")
+	ErrViewSchemaClosed    error = moerr.NewInvalidStateNoCtx("view schema request is closed")
+	ErrViewSchemaBusy      error = moerr.NewInvalidStateNoCtx("view schema request already has an active binder")
+	ErrViewSchemaLimit     error = moerr.NewResourceExhaustedf(context.Background(), "view schema request resource limit exceeded")
+	ErrViewSchemaInvisible error = moerr.NewInvalidStateNoCtx("view schema candidate is invisible")
 )
 
 // ViewSchemaBinding belongs to one statement. Check must reject a change of

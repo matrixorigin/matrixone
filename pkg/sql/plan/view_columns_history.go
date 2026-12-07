@@ -32,6 +32,17 @@ func (builder *QueryBuilder) metadataViewColumnsSQL(schema, table, definition st
 		return definition, err
 	}
 	derived := HasViewMetadataRequest(builder.GetContext())
+	if !derived {
+		if probe := viewSchemaModeProbe(builder.GetContext()); probe != nil {
+			isDerived, probeErr := probe(builder.GetContext())
+			if probeErr != nil {
+				return "", probeErr
+			}
+			if isDerived {
+				return "", ErrViewMetadataSwitchToDerived
+			}
+		}
+	}
 	if IsSnapshotValid(snapshot) && snapshot.Tenant != nil && snapshot.ExtraInfo != nil &&
 		snapshot.ExtraInfo.Level == tree.SNAPSHOTLEVELACCOUNT.String() {
 		caller, err := builder.compCtx.GetAccountId()

@@ -1,0 +1,368 @@
+// Copyright 2026 Matrix Origin
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//      http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package frontend
+
+import (
+	"context"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/golang/mock/gomock"
+	"github.com/prashantv/gostub"
+	"github.com/stretchr/testify/require"
+
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
+	"github.com/matrixorigin/matrixone/pkg/container/types"
+	"github.com/matrixorigin/matrixone/pkg/defines"
+	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
+	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
+	plan2 "github.com/matrixorigin/matrixone/pkg/sql/plan"
+	"github.com/matrixorigin/matrixone/pkg/testutil"
+	"github.com/matrixorigin/matrixone/pkg/vm/process"
+)
+
+func newSingleInt64ResultSet(val int64, present bool) *MysqlResultSet {
+	mrs := &MysqlResultSet{}
+	col := &MysqlColumn{}
+	col.SetName("c")
+	col.SetColumnType(defines.MYSQL_TYPE_LONGLONG)
+	mrs.AddColumn(col)
+	if present {
+		mrs.AddRow([]interface{}{val})
+	}
+	return mrs
+}
+
+func TestAdmitViewSurfaceQueryShowAndInfoSchema(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, 12)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        "t1",
+		TenantID:      12,
+		User:          "u1",
+		UserID:        7,
+		DefaultRole:   "r1",
+		DefaultRoleID: 9,
+	})
+
+	bh := &backgroundExecTest{}
+	bh.init()
+	var allowSelect atomic.Bool
+	var allowShow atomic.Bool
+	var injectErr atomic.Pointer[error]
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(sql string) (*MysqlResultSet, error) {
+			if p := injectErr.Load(); p != nil {
+				return nil, *p
+			}
+			if strings.Contains(sql, "__mo_visible_tables") {
+				return newSingleInt64ResultSet(1, allowShow.Load()), nil
+			}
+			if strings.Contains(sql, "mo_catalog.mo_role_privs") || strings.Contains(sql, "mo_role_grant") {
+				if allowSelect.Load() && strings.Contains(sql, "mo_role_privs") {
+					return newSingleInt64ResultSet(1, true), nil
+				}
+				return newSingleInt64ResultSet(0, false), nil
+			}
+			return newSingleInt64ResultSet(0, false), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), 12, 7, 9), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	// SHOW-only user: SHOW admitted, Query denied, I_S admitted.
+	allowShow.Store(true)
+	allowSelect.Store(false)
+
+	outcome, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v1", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, outcome)
+
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, outcome)
+
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceQuery, "app", "v1", nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, outcome)
+
+	// Revoked visibility: SHOW denied, I_S returns Invisible (not error).
+	allowShow.Store(false)
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceShow, "app", "v1", nil)
+	require.Error(t, err)
+	require.Equal(t, ViewAdmissionDenied, outcome)
+
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionInvisible, outcome)
+
+	// Catalog/RPC error during I_S admission must stay fatal, never Invisible.
+	var catalogErr error = moerr.NewInternalErrorNoCtx("catalog timeout")
+	injectErr.Store(&catalogErr)
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	require.ErrorContains(t, err, "catalog timeout")
+	require.Equal(t, ViewAdmissionDenied, outcome)
+	injectErr.Store(nil)
+
+	// Forged cross-account snapshot must be rejected for non-sys tenant.
+	forged := &plan.Snapshot{
+		TS:        &timestamp.Timestamp{PhysicalTime: 100},
+		Tenant:    &plan.SnapshotTenant{TenantID: 99},
+		ExtraInfo: &plan.SnapshotExtraInfo{Level: tree.SNAPSHOTLEVELACCOUNT.String(), ObjId: 99},
+	}
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", forged)
+	require.ErrorContains(t, err, "cross-account snapshot metadata")
+	require.Equal(t, ViewAdmissionDenied, outcome)
+
+	// Principal change inside epoch must fail.
+	ses.GetTenantInfo().SetDefaultRoleID(999)
+	outcome, err = AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", nil)
+	require.ErrorContains(t, err, "principal changed")
+	require.Equal(t, ViewAdmissionDenied, outcome)
+}
+
+func TestAdmitViewSurfaceCrossAccountSysAllowed(t *testing.T) {
+	ses, eng, cleanup := setupViewModeEpochSession(t, sysAccountID)
+	defer cleanup()
+	ses.SetTenantInfo(&TenantInfo{
+		Tenant:        sysAccountName,
+		TenantID:      sysAccountID,
+		User:          rootName,
+		UserID:        rootID,
+		DefaultRole:   moAdminRoleName,
+		DefaultRoleID: moAdminRoleID,
+	})
+
+	ctx, epoch := beginAuthorizationEpoch(defines.AttachAccount(t.Context(), sysAccountID, rootID, moAdminRoleID), ses, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+
+	validCross := &plan.Snapshot{
+		TS:        &timestamp.Timestamp{PhysicalTime: 100},
+		Tenant:    &plan.SnapshotTenant{TenantID: 15},
+		ExtraInfo: &plan.SnapshotExtraInfo{Level: tree.SNAPSHOTLEVELACCOUNT.String(), ObjId: 15},
+	}
+	outcome, err := AdmitViewSurface(ctx, ses, ViewAdmissionSurfaceInfoSchema, "app", "v1", validCross)
+	require.NoError(t, err)
+	require.Equal(t, ViewAdmissionAdmitted, outcome)
+}
+
+type stubInvisibleProvider struct {
+	opens atomic.Int64
+	gen   *process.ExecutionResourceGeneration
+}
+
+func (p *stubInvisibleProvider) OpenViewSchemaBinding(ctx context.Context) (*plan2.ViewSchemaBinding, error) {
+	p.opens.Add(1)
+	return &plan2.ViewSchemaBinding{
+		Compiler:   &TxnCompilerContext{},
+		Generation: p.gen,
+		Check:      func() error { return nil },
+		Authorize: func(context.Context, string, string, *plan2.Snapshot) error {
+			return plan2.ErrViewSchemaInvisible
+		},
+		Close: func() {},
+	}, nil
+}
+
+func TestDescribeViewMetadataCandidatePreservesInvisible(t *testing.T) {
+	proc := testutil.NewProc(t)
+	gen, err := proc.GetExecutionResourceBudget()
+	require.NoError(t, err)
+	provider := &stubInvisibleProvider{gen: gen}
+	req := plan2.NewViewMetadataRequest(t.Context(), provider)
+	defer req.Close()
+
+	res, invalid, err := plan2.DescribeViewMetadataCandidate(req.Context(), "db1", "v1", nil)
+	require.Nil(t, res)
+	require.False(t, invalid)
+	require.ErrorIs(t, err, plan2.ErrViewSchemaInvisible)
+	require.Equal(t, int64(1), provider.opens.Load())
+}
+
+func TestTxnComputationWrapperViewMetadataRequestLifecycle(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+	proc := testutil.NewProc(t)
+	origCtx := defines.AttachAccount(t.Context(), 1, 2, 3)
+	proc.Ctx = origCtx
+	ses.txnCompileCtx = InitTxnCompilerContext("db1")
+	ses.txnCompileCtx.SetExecCtx(&ExecCtx{reqCtx: origCtx, ses: ses, proc: proc})
+
+	cw := InitTxnComputationWrapper(ses, &tree.ShowColumns{}, proc)
+	metaCtx, err := cw.ensureViewMetadataRequest(origCtx, ViewAdmissionSurfaceShow)
+	require.NoError(t, err)
+	require.True(t, plan2.HasViewMetadataRequest(metaCtx))
+	require.True(t, plan2.HasViewMetadataRequest(proc.Ctx))
+	require.NotNil(t, cw.viewMetadataReq)
+
+	// Clear must close the request and restore proc.Ctx.
+	cw.Clear()
+	require.Nil(t, cw.viewMetadataReq)
+	require.False(t, plan2.HasViewMetadataRequest(proc.Ctx))
+	require.Equal(t, origCtx, proc.Ctx)
+	require.ErrorIs(t, context.Cause(metaCtx), plan2.ErrViewSchemaClosed)
+	_ = types.T_int64
+}
+
+func TestViewMetadataStatementHelpersAndAuthorizerCoverage(t *testing.T) {
+	require.True(t, isShowColumnsStatement(&tree.ShowColumns{}))
+	require.True(t, isShowColumnsStatement(&tree.ExplainStmt{Statement: &tree.ShowColumns{}}))
+	require.True(t, isShowColumnsStatement(&tree.ExplainAnalyze{Statement: &tree.ShowColumns{}}))
+	require.False(t, isShowColumnsStatement(&tree.Select{}))
+	require.False(t, isShowColumnsStatement(nil))
+
+	require.Nil(t, viewSchemaModeProbeForSession(t.Context(), nil))
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+
+	_, err := buildDerivedViewSchemaPlan(t.Context(), nil, nil, &tree.Select{}, false, nil)
+	require.Error(t, err)
+	_, err = buildDerivedViewSchemaPlan(t.Context(), ses, nil, &tree.Select{}, false, nil)
+	require.Error(t, err)
+	_, err = buildDerivedViewSchemaPreparedPlan(t.Context(), nil, nil, &tree.Select{}, nil, nil)
+	require.Error(t, err)
+	_, err = buildDerivedViewSchemaPreparedPlan(t.Context(), ses, nil, &tree.Select{}, nil, nil)
+	require.Error(t, err)
+
+	sesMode, eng, cleanup := setupViewModeEpochSession(t, 42)
+	defer cleanup()
+	bh := &backgroundExecTest{}
+	bh.init()
+	wrapper := &viewModeExecWrapper{
+		backgroundExecTest: bh,
+		onQuery: func(string) (*MysqlResultSet, error) {
+			return newViewModeResultSet([][]interface{}{{int64(42), uint64(1)}}), nil
+		},
+	}
+	stub := gostub.StubFunc(&NewBackgroundExec, wrapper)
+	defer stub.Reset()
+
+	probeCtx, epoch := beginAuthorizationEpoch(t.Context(), sesMode, &ExecCtx{})
+	defer epoch.end()
+	pinEpochSnapshot(epoch, eng)
+	probe := viewSchemaModeProbeForSession(probeCtx, sesMode)
+	require.NotNil(t, probe)
+	derived, err := probe(probeCtx)
+	require.NoError(t, err)
+	require.True(t, derived)
+
+	// NewViewMetadataAuthorizer error & invisible/admitted outcomes.
+	var nilTCC *TxnCompilerContext
+	nilAuth := nilTCC.NewViewMetadataAuthorizer(ViewAdmissionSurfaceQuery)
+	require.Error(t, nilAuth(t.Context(), "app", "v1", nil))
+
+	emptyTCC := InitTxnCompilerContext("app")
+	emptyTCC.SetExecCtx(&ExecCtx{})
+	noSesAuth := emptyTCC.NewViewMetadataAuthorizer(ViewAdmissionSurfaceQuery)
+	require.Error(t, noSesAuth(t.Context(), "app", "v1", nil))
+
+	// Invisible view on InfoSchema surface maps to plan2.ErrViewSchemaInvisible.
+	sesMode.txnCompileCtx = InitTxnCompilerContext("app")
+	sesMode.txnCompileCtx.SetExecCtx(&ExecCtx{reqCtx: t.Context(), ses: sesMode})
+	isAuth := sesMode.txnCompileCtx.NewViewMetadataAuthorizer(ViewAdmissionSurfaceInfoSchema)
+	err = isAuth(t.Context(), "", "secret_v", nil)
+	require.ErrorIs(t, err, plan2.ErrViewSchemaInvisible)
+
+	// Sys tenant querying view is admitted.
+	sysCtx := defines.AttachAccountId(t.Context(), sysAccountID)
+	sesMode.GetTenantInfo().SetTenantID(sysAccountID)
+	sesMode.GetTenantInfo().SetUser("dump")
+	sesMode.GetTenantInfo().SetDefaultRole("moadmin")
+	sesMode.GetTenantInfo().SetDefaultRoleID(moAdminRoleID)
+	sysAuth := sesMode.txnCompileCtx.NewViewMetadataAuthorizer(ViewAdmissionSurfaceQuery)
+	require.NoError(t, sysAuth(sysCtx, "app", "v1", nil))
+}
+
+func TestCrossAccountSnapshotAndSubscriptionAdmissionBoundaries(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+
+	// Cross-account snapshot requires sysAccountID AND IsAdminRole().
+	crossSnap := &plan2.Snapshot{
+		Tenant:    &plan2.SnapshotTenant{TenantID: 10},
+		ExtraInfo: &plan.SnapshotExtraInfo{Level: tree.SNAPSHOTLEVELACCOUNT.String(), ObjId: 10},
+	}
+	ses.SetAccountId(sysAccountID)
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: "normal_sys_user", DefaultRole: "public", DefaultRoleID: 99})
+	for _, surface := range []ViewAdmissionSurface{ViewAdmissionSurfaceQuery, ViewAdmissionSurfaceShow, ViewAdmissionSurfaceInfoSchema} {
+		outcome, err := AdmitViewSurface(t.Context(), ses, surface, "app", "v1", crossSnap)
+		require.ErrorContains(t, err, "system admin account")
+		require.Equal(t, ViewAdmissionDenied, outcome)
+	}
+
+	// Sys admin is admitted across all surfaces for matching cross-account snapshot.
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, User: rootName, DefaultRole: moAdminRoleName, DefaultRoleID: moAdminRoleID})
+	for _, surface := range []ViewAdmissionSurface{ViewAdmissionSurfaceQuery, ViewAdmissionSurfaceShow, ViewAdmissionSurfaceInfoSchema} {
+		outcome, err := AdmitViewSurface(t.Context(), ses, surface, "app", "v1", crossSnap)
+		require.NoError(t, err)
+		require.Equal(t, ViewAdmissionAdmitted, outcome)
+	}
+
+	// Regular tenant only gets unconditional admission for information_schema, never mysql/system/mo_catalog.
+	ses.SetAccountId(10)
+	ses.SetTenantInfo(&TenantInfo{Tenant: "t1", TenantID: 10, User: "u1", DefaultRole: "public", DefaultRoleID: 50})
+	require.True(t, isSystemVisibleMetadataDatabase("information_schema", ses))
+	require.False(t, isSystemVisibleMetadataDatabase("mysql", ses))
+	require.False(t, isSystemVisibleMetadataDatabase("system", ses))
+	require.False(t, isSystemVisibleMetadataDatabase("mo_catalog", ses))
+
+	// Subscription table membership helpers.
+	require.True(t, subscriptionCoversTable(&plan.SubscriptionMeta{Tables: "*"}, "v1"))
+	require.True(t, subscriptionCoversTable(&plan.SubscriptionMeta{Tables: "t1, V1 ,t2"}, "v1"))
+	require.False(t, subscriptionCoversTable(&plan.SubscriptionMeta{Tables: "t1,t2"}, "v1"))
+	require.False(t, subscriptionCoversTable(nil, "v1"))
+	require.True(t, isSubscriptionDenialErr(moerr.NewNoDB(t.Context())))
+	require.True(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("there is no publication pub1")))
+	require.True(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("there is no subscription for database sub1")))
+	require.False(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("publication catalog rpc timeout")))
+	require.False(t, isSubscriptionDenialErr(moerr.NewInternalErrorNoCtx("subscription metadata network timeout")))
+}
+
+func TestIsSystemVisibleMetadataDatabase(t *testing.T) {
+	require.True(t, isSystemVisibleMetadataDatabase("INFORMATION_SCHEMA", nil))
+	require.False(t, isSystemVisibleMetadataDatabase("mo_catalog", nil))
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	ses := newTestSession(t, ctrl)
+	defer ses.Close()
+
+	ses.SetAccountId(1)
+	require.False(t, isSystemVisibleMetadataDatabase("mo_catalog", ses))
+
+	ses.SetAccountId(sysAccountID)
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, DefaultRoleID: 2, DefaultRole: "public"})
+	require.False(t, isSystemVisibleMetadataDatabase("mo_catalog", ses))
+
+	ses.SetTenantInfo(&TenantInfo{Tenant: sysAccountName, TenantID: sysAccountID, DefaultRoleID: 0, DefaultRole: moAdminRoleName})
+	require.True(t, isSystemVisibleMetadataDatabase("mo_catalog", ses))
+	require.True(t, isSystemVisibleMetadataDatabase("system_metrics", ses))
+	require.False(t, isSystemVisibleMetadataDatabase("custom_db", ses))
+}

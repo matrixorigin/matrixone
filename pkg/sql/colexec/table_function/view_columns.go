@@ -15,6 +15,7 @@
 package table_function
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/matrixorigin/matrixone/pkg/common/moerr"
@@ -202,6 +203,9 @@ func (s *viewColumnsState) startDerived(tf *TableFunction, proc *process.Process
 	if err != nil {
 		if cause := proc.Ctx.Err(); cause != nil {
 			return cause
+		}
+		if errors.Is(err, plan.ErrViewSchemaInvisible) {
+			return nil
 		}
 		if !invalid {
 			return err

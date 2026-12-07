@@ -114,6 +114,11 @@ type TxnComputationWrapper struct {
 	schedulingTrace          schedule.TraceRecorder
 	executionIntent          *plan2.ExecutionIntent
 	executionIntentValidated bool
+	viewMetadataReq          *plan2.ViewMetadataRequest
+	viewMetadataCtx          context.Context
+	viewMetadataSet          bool
+	plannedViewMode          ViewMetadataMode
+	plannedViewModeSet       bool
 
 	// remapDb is the effective database remap for this statement only. A COM_QUERY
 	// can contain statements with different inline overrides, so this metadata
@@ -249,6 +254,7 @@ func (cwft *TxnComputationWrapper) freeStmt() {
 }
 
 func (cwft *TxnComputationWrapper) Clear() {
+	cwft.closeViewMetadataRequest()
 	cwft.releaseRuntimeCacheRetiredCompiles()
 	cwft.plan = nil
 	cwft.proc = nil
@@ -385,12 +391,17 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 	defer span.End(trace.WithStatementExtra(cwft.ses.GetTxnId(), cwft.ses.GetStmtId(), cwft.ses.GetSqlOfStmt()))
 	defer func() {
 		if err != nil {
+			cwft.closeViewMetadataRequest()
 			cwft.recordSchedulingTraceOnCompileError(execCtx.reqCtx)
 		}
 	}()
 
 	defer RecordStatementTxnID(execCtx.reqCtx, cwft.ses)
 	stats := statistic.StatsInfoFromContext(execCtx.reqCtx)
+	execCtx.reqCtx = withViewMetadataEnsurer(execCtx.reqCtx, cwft)
+	if cwft.proc != nil && cwft.proc.Ctx != nil {
+		cwft.proc.Ctx = withViewMetadataEnsurer(cwft.proc.Ctx, cwft)
+	}
 
 	var preparedExprRetry *preparedExecutionRetry
 	ordinaryAccessRebuilt := false
@@ -413,6 +424,20 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 				planningInput = input
 			}
 		}
+		if isShowColumnsStatement(cwft.stmt) {
+			if ses, ok := cwft.ses.(*Session); ok && !ses.IsBackgroundSession() {
+				mode, modeErr := statementViewMetadataMode(execCtx.reqCtx, ses)
+				if modeErr != nil {
+					return nil, modeErr
+				}
+				if mode == ViewMetadataModeDerived {
+					execCtx.reqCtx, err = cwft.ensureViewMetadataRequest(execCtx.reqCtx, ViewAdmissionSurfaceShow)
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		cwft.plan, err = buildPlanWithPrepareMode(
 			execCtx.reqCtx,
 			cwft.ses,
@@ -421,6 +446,21 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			execCtx.input.isPreparedExpr(),
 			planningInput,
 		)
+		if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
+			var reqErr error
+			execCtx.reqCtx, reqErr = cwft.ensureViewMetadataRequest(execCtx.reqCtx, ViewAdmissionSurfaceInfoSchema)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			cwft.plan, err = buildPlanWithPrepareMode(
+				execCtx.reqCtx,
+				cwft.ses,
+				compiler,
+				cwft.stmt,
+				execCtx.input.isPreparedExpr(),
+				planningInput,
+			)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -450,6 +490,15 @@ func (cwft *TxnComputationWrapper) Compile(any any, fill func(*batch.Batch, *per
 			return nil, err
 		}
 		ordinaryAccessRebuilt = cwft.plan != previousPlan
+	}
+	if ses, ok := cwft.ses.(*Session); ok && !ses.IsBackgroundSession() && !isViewMetadataFeatureFree(cwft.stmt, cwft.plan) {
+		if mode := frozenViewMetadataMode(execCtx.reqCtx, ses); mode.IsValid() {
+			cwft.plannedViewMode = mode
+			cwft.plannedViewModeSet = true
+		} else if mode, modeErr := statementViewMetadataMode(execCtx.reqCtx, ses); modeErr == nil && mode.IsValid() {
+			cwft.plannedViewMode = mode
+			cwft.plannedViewModeSet = true
+		}
 	}
 
 	if cwft.ses != nil && cwft.ses.GetTenantInfo() != nil && !cwft.ses.IsBackgroundSession() {
@@ -850,6 +899,7 @@ func (cwft *TxnComputationWrapper) Run(ts uint64) (*util2.RunResult, error) {
 	defer func() {
 		runningCompile.Release()
 		cwft.compile = nil
+		cwft.closeViewMetadataRequest()
 	}()
 
 	runResult, err := runningCompile.Run(ts)
@@ -1541,12 +1591,22 @@ func initExecuteStmtParamWithResolverInSession(
 	// represent. FK-sensitive plans observe the current foreign_key_checks
 	// value, while subscription metadata plans expand the current visible
 	// subscription set. Rebuild both classes on every EXECUTE.
+	viewModeMismatch := false
+	if !prepareStmt.viewMetadataFeatureFree && !isViewMetadataFeatureFree(prepareStmt.PrepareStmt, executionPlan) {
+		currentViewMode, modeErr := statementViewMetadataMode(reqCtx, owner)
+		if modeErr != nil {
+			return nil, nil, nil, "", false, modeErr
+		}
+		viewModeMismatch = !prepareStmt.viewMetadataMode.IsValid() ||
+			prepareStmt.viewMetadataMode != currentViewMode
+	}
 	modeMismatch := prepareStmt.NativeMode != currentNativeMode ||
 		prepareStmt.sqlModeFlagsSet && (prepareStmt.OnlyFullGroupBy != currentOnlyFullGroupBy ||
 			prepareStmt.BoolSumAvg != currentBoolSumAvg ||
 			prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction) ||
 		prepareStmt.divPrecisionIncrementSet &&
-			prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
+			prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement ||
+		viewModeMismatch
 	protocolVersion := currentProtocolVersion(cwft.proc)
 	protocolMismatch := prepareStmt.protocolVersion != 0 &&
 		prepareStmt.protocolVersion != protocolVersion
@@ -1578,11 +1638,11 @@ func initExecuteStmtParamWithResolverInSession(
 	numericModeMismatch := boolModeMismatch ||
 		prepareStmt.sqlModeFlagsSet && prepareStmt.NoUnsignedSubtraction != currentNoUnsignedSubtraction ||
 		prepareStmt.divPrecisionIncrementSet && prepareStmt.divPrecisionIncrement != currentDivPrecisionIncrement
-	resetTemporalTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.temporalTypesResetPending
+	resetTemporalTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || viewModeMismatch || prepareStmt.temporalTypesResetPending
 	if resetTemporalTypes {
 		temporalTypes = nil
 	}
-	resetFieldTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || prepareStmt.fieldTypesResetPending
+	resetFieldTypes := schemaChanged || routineChanged || prepareStmt.NativeMode != currentNativeMode || protocolMismatch || viewModeMismatch || prepareStmt.fieldTypesResetPending
 	if resetFieldTypes {
 		fieldTypes = nil
 	}
@@ -1650,6 +1710,17 @@ func initExecuteStmtParamWithResolverInSession(
 		executionPlan = preparePlan.Plan
 		prepareStmt.PreparePlan = newPlan
 		prepareStmt.directIndexReadAdmitted = execCtx.directIndexReadAdmitted
+		newViewFeatureFree := isViewMetadataFeatureFree(prepareStmt.PrepareStmt, executionPlan)
+		newViewMode := frozenViewMetadataMode(reqCtx, owner)
+		if !newViewFeatureFree && !newViewMode.IsValid() {
+			var modeErr error
+			newViewMode, modeErr = statementViewMetadataMode(reqCtx, owner)
+			if modeErr != nil {
+				return nil, nil, nil, "", false, modeErr
+			}
+		}
+		prepareStmt.viewMetadataFeatureFree = newViewFeatureFree
+		prepareStmt.viewMetadataMode = newViewMode
 		rebuildCommitted = true
 		prepareStmt.directResultParamPositions = plan2.PreparedPlanDirectResultParamPositions(executionPlan)
 		prepareStmt.jsonComparisonParamPositions =
@@ -1742,7 +1813,9 @@ func initExecuteStmtParamWithResolverInSession(
 	if prepareStmt.compileNeedsRebuild && !sourceBindingQuery {
 		executionIntent := querySchedulingIntentForStatementWithSQLMode(
 			owner, originSQL, prepareStmt.schedulingSQLMode)
-		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit {
+		if !executionSes.IsBackgroundSession() && !executionIntent.Explicit &&
+			!(prepareStmt.viewMetadataMode == ViewMetadataModeDerived && !prepareStmt.viewMetadataFeatureFree) &&
+			cwft.viewMetadataReq == nil {
 			if _, ok := preparePlan.Plan.Plan.(*plan.Plan_Query); ok &&
 				planReuse(false, preparePlan.Plan, preparedPhysicalCompile).reusable {
 				// Prepare-time compiles are cached and must not retain a statement-owned trace.
@@ -1975,7 +2048,9 @@ func initExecuteStmtParamWithResolverInSession(
 			runtimePlanApplied = true
 			cwft.preparedJoinDiagnosticFree = bound.DiagnosticFree
 			cacheable := bound.DiagnosticFree && !bound.ValueDependent && planReuse(false, bound.Plan, ordinaryPlanGeneration).reusable &&
-				!prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams && !prepareStmt.hasEwmParams
+				!prepareStmt.hasPaginationParams && !prepareStmt.hasPercentileParams && !prepareStmt.hasEwmParams &&
+				!(prepareStmt.viewMetadataMode == ViewMetadataModeDerived && !prepareStmt.viewMetadataFeatureFree) &&
+				cwft.viewMetadataReq == nil
 			switch prepareStmt.PrepareStmt.(type) {
 			case *tree.ExplainStmt, *tree.ExplainAnalyze, *tree.ExplainPhyPlan:
 				cacheable = false
@@ -3316,6 +3391,11 @@ func buildPlanForCompileRetry(
 	}
 	compilerContext.SetContext(plan2.WithJSONMergeWarningOrigin(planningContext, plan2.JSONMergeWarningInternalReprepare))
 	defer compilerContext.SetContext(originalContext)
+	if plan2.HasViewMetadataRequest(planningContext) {
+		plan2.ResetViewMetadataRequestForRetry(planningContext)
+	} else if plan2.HasViewMetadataRequest(ctx) {
+		plan2.ResetViewMetadataRequestForRetry(ctx)
+	}
 	if ses != nil {
 		ctx = function.WithNoUnsignedSubtraction(ctx, mysql.HasSQLMode(sessionSQLMode(ses), "NO_UNSIGNED_SUBTRACTION"))
 		ctx = function.WithDivPrecisionIncrement(ctx, sessionDivPrecisionIncrement(ses))
@@ -3361,6 +3441,16 @@ func buildPlanForCompileRetry(
 		}
 		bound, err := buildPreparedBoundQuery(ctx, ses, compilerContext, stmt,
 			preparedRetry.bindings, preparedRetry.paramVals)
+		if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
+			if nextCtx, ok, ensureErr := ensureViewMetadataFromCtx(ctx, ViewAdmissionSurfaceInfoSchema); ensureErr != nil {
+				return nil, ensureErr
+			} else if ok {
+				ctx = nextCtx
+				compilerContext.SetContext(nextCtx)
+				bound, err = buildPreparedBoundQuery(ctx, ses, compilerContext, stmt,
+					preparedRetry.bindings, preparedRetry.paramVals)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -3379,6 +3469,16 @@ func buildPlanForCompileRetry(
 	}
 	retryPlan, err := buildPlanWithPrepareMode(
 		ctx, ses, compilerContext, stmt, forcePrepare, input)
+	if errors.Is(err, plan2.ErrViewMetadataSwitchToDerived) {
+		if nextCtx, ok, ensureErr := ensureViewMetadataFromCtx(ctx, ViewAdmissionSurfaceInfoSchema); ensureErr != nil {
+			return nil, ensureErr
+		} else if ok {
+			ctx = nextCtx
+			compilerContext.SetContext(nextCtx)
+			retryPlan, err = buildPlanWithPrepareMode(
+				ctx, ses, compilerContext, stmt, forcePrepare, input)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

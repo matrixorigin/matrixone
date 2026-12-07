@@ -484,7 +484,9 @@ type AlterAccount struct {
 	// status_option or not
 	StatusOption AccountStatus
 	// comment or not
-	Comment AccountComment
+	Comment           AccountComment
+	HasViewMetadata   bool
+	ViewMetadataValue string
 }
 
 func NewAlterAccount(exist bool, name Expr, aopt AlterAccountAuthOption, sopt AccountStatus, c AccountComment) *AlterAccount {
@@ -494,6 +496,14 @@ func NewAlterAccount(exist bool, name Expr, aopt AlterAccountAuthOption, sopt Ac
 	a.AuthOption = aopt
 	a.StatusOption = sopt
 	a.Comment = c
+	return a
+}
+
+func NewAlterAccountViewMetadata(name Expr, value string) *AlterAccount {
+	a := reuse.Alloc[AlterAccount](nil)
+	a.Name = name
+	a.HasViewMetadata = true
+	a.ViewMetadataValue = value
 	return a
 }
 
@@ -507,6 +517,13 @@ func (node *AlterAccount) Format(ctx *FmtCtx) {
 		ctx.WriteString("if exists ")
 	}
 	node.Name.Format(ctx)
+	if node.HasViewMetadata {
+		ctx.WriteString(" set view_metadata = ")
+		ctx.WriteString("'")
+		ctx.WriteString(node.ViewMetadataValue)
+		ctx.WriteString("'")
+		return
+	}
 	node.AuthOption.Format(ctx)
 	node.StatusOption.Format(ctx)
 	node.Comment.Format(ctx)

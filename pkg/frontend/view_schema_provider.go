@@ -121,7 +121,22 @@ func (p *viewSchemaProvider) OpenViewSchemaBinding(ctx context.Context) (result 
 	floor, floorPresent := moruntime.ServiceRuntime(proc.GetService()).GetGlobalVariables(moruntime.PersistedExpressionProtocolFloor)
 	accountID := ses.GetAccountId()
 	tempVersion, ddlVersion := ses.GetTempTableVersion(), ses.getDDLVersion()
+	epoch := authorizationEpochFor(ctx, ses)
+	if epoch == nil {
+		epoch = authorizationEpochFor(exec.reqCtx, ses)
+	}
+	refreshCtx := ctx
+	if authorizationEpochFor(refreshCtx, ses) == nil && exec.reqCtx != nil {
+		refreshCtx = exec.reqCtx
+	}
+	if err = ses.refreshPrivilegeCache(refreshCtx); err != nil {
+		return nil, err
+	}
 	roleGeneration := ses.GetPrivilegeCache().getActiveRoleGrantGeneration()
+	var epochMode ViewMetadataMode
+	if epoch != nil {
+		epochMode = frozenViewMetadataMode(ctx, ses)
+	}
 	defaultDatabase := parent.DefaultDatabase()
 	compiler, cleanup, err := parent.NewViewDescriptionCompilerContext(withViewSchemaCatalogRead(withResolveUdfInCallerTxn(ctx)))
 	if err != nil {
@@ -173,6 +188,17 @@ func (p *viewSchemaProvider) OpenViewSchemaBinding(ctx context.Context) (result 
 		}
 		if !same || generation.Closed() || ses.GetTxnHandler().GetTxn() != op || proc.GetStmtProfile().GetStmtId() != statementID || currentProtocolVersion(proc) != protocol || ses.GetTempTableVersion() != tempVersion || ses.getDDLVersion() != ddlVersion || ses.GetPrivilegeCache().getActiveRoleGrantGeneration() != roleGeneration {
 			return plan.ErrViewSchemaChanged
+		}
+		if epoch != nil {
+			epoch.mu.Lock()
+			epochInvalid := epoch.ended || epoch.ctx.Err() != nil || rewriteRuleSessionIdentity(ses) != epoch.identity
+			if !epochInvalid && epochMode.IsValid() && (!epoch.viewModeSet || epoch.viewMode != epochMode) {
+				epochInvalid = true
+			}
+			epoch.mu.Unlock()
+			if epochInvalid {
+				return plan.ErrViewSchemaChanged
+			}
 		}
 		currentIdentity := ses.GetTenantInfo()
 		if currentIdentity == nil || !reflect.DeepEqual(identity, currentIdentity.Copy()) {

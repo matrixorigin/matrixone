@@ -16,18 +16,4 @@
 
 package frontend
 
-import (
-	"context"
-
-	"github.com/matrixorigin/matrixone/pkg/sql/parsers/tree"
-	"github.com/matrixorigin/matrixone/pkg/sql/plan"
-)
-
-// Ordinary builds have no validation registry or activation mechanism.
-func buildViewSchemaValidationPlan(context.Context, FeSession, plan.CompilerContext, tree.Statement, bool) (*plan.Plan, bool, error) {
-	return nil, false, nil
-}
-
-func buildViewSchemaValidationPreparedPlan(context.Context, FeSession, plan.CompilerContext, tree.Statement, []plan.PreparedSourceBinding, []any) (*plan.PreparedExecutionPlan, bool, error) {
-	return nil, false, nil
-}
+// Production statements route directly through view_metadata_statement.go.

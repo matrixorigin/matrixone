@@ -1259,14 +1259,16 @@ var (
 				status,
 				created_time,
 				comments,
-                create_version) values (%d,"%s","%s","%s","%s","%s","%s");`
+                create_version,
+				view_metadata_version) values (%d,"%s","%s","%s","%s","%s","%s",0);`
 	initMoAccountWithoutIDFormat = `insert into mo_catalog.mo_account(
 				account_name,
                 admin_name,
 				status,
 				created_time,
 				comments,
-				create_version) values ("%s","%s","%s","%s","%s","%s");`
+				create_version,
+				view_metadata_version) values ("%s","%s","%s","%s","%s","%s",0);`
 	initMoRoleFormat = `insert into mo_catalog.mo_role(
 				role_id,
 				role_name,
@@ -3480,10 +3482,15 @@ type alterAccount struct {
 	// status_option or not
 	StatusOption tree.AccountStatus
 	// comment or not
-	Comment tree.AccountComment
+	Comment           tree.AccountComment
+	HasViewMetadata   bool
+	ViewMetadataValue string
 }
 
 func doAlterAccount(ctx context.Context, ses *Session, aa *alterAccount) (err error) {
+	if aa != nil && aa.HasViewMetadata {
+		return doAlterAccountViewMetadata(ctx, ses, aa.Name, aa.ViewMetadataValue)
+	}
 	var sql string
 	var erArray []ExecResult
 	var targetAccountId uint64

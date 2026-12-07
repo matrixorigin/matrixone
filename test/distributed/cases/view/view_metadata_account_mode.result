@@ -1,0 +1,53 @@
+DROP ACCOUNT IF EXISTS bvt_view_mode_acc;
+CREATE ACCOUNT bvt_view_mode_acc ADMIN_NAME 'root' IDENTIFIED BY '111';
+SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
+➤ account_name[12,300,0]  ¦  view_metadata_version[5,16,0]  𝄀
+bvt_view_mode_acc  ¦  0
+BEGIN;
+ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
+internal error: administrative command is unsupported in transactions
+ROLLBACK;
+ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'INVALID';
+invalid input: VIEW_METADATA only supports 'DERIVED'
+CREATE DATABASE app;
+USE app;
+CREATE TABLE t (a INT, b VARCHAR(10));
+INSERT INTO t VALUES (1, 'hello');
+CREATE VIEW v AS SELECT a, b FROM t;
+CREATE VIEW v_star AS SELECT * FROM t;
+ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
+internal error: do not have privilege to execute the statement
+ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
+ALTER ACCOUNT bvt_view_mode_acc SET VIEW_METADATA = 'DERIVED';
+SELECT account_name, view_metadata_version FROM mo_catalog.mo_account WHERE account_name = 'bvt_view_mode_acc';
+➤ account_name[12,300,0]  ¦  view_metadata_version[5,16,0]  𝄀
+bvt_view_mode_acc  ¦  1
+USE app;
+ALTER TABLE app.t MODIFY COLUMN b VARCHAR(50);
+ALTER TABLE app.t ADD COLUMN c INT DEFAULT 7;
+DESC app.v;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+a  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+b  ¦  varchar(50)  ¦  YES  ¦    ¦  null  ¦    ¦  
+SHOW COLUMNS FROM app.v;
+➤ Field[12,64,0]  ¦  Type[-1,16777215,0]  ¦  Null[12,3,0]  ¦  Key[1,3,0]  ¦  Default[-1,65535,0]  ¦  Extra[12,256,0]  ¦  Comment[-1,6144,0]  𝄀
+a  ¦  int  ¦  YES  ¦    ¦  null  ¦    ¦    𝄀
+b  ¦  varchar(50)  ¦  YES  ¦    ¦  null  ¦    ¦  
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v' ORDER BY ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+a  ¦  int  𝄀
+b  ¦  varchar(50)
+SELECT count(*) FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v_star';
+➤ count(*)[-5,64,0]  𝄀
+2
+CREATE TABLE app.sink (a INT, b VARCHAR(50));
+INSERT INTO app.sink SELECT a, b FROM app.v;
+SELECT a, b FROM app.sink ORDER BY a;
+➤ a[4,32,0]  ¦  b[12,50,0]  𝄀
+1  ¦  hello
+CREATE VIEW app.v2 AS SELECT a, b FROM app.v;
+SELECT column_name, column_type FROM information_schema.columns WHERE table_schema = 'app' AND table_name = 'v2' ORDER BY ordinal_position;
+➤ column_name[12,256,0]  ¦  column_type[12,65535,0]  𝄀
+a  ¦  int  𝄀
+b  ¦  varchar(50)
+DROP ACCOUNT bvt_view_mode_acc;

@@ -8245,6 +8245,13 @@ func TestPreparedCreateViewUsesInnerRootSQL(t *testing.T) {
 				execCtx.ses = ses
 				execCtx.proc = ses.proc
 				execCtx.resper = ses.respr
+				epochCtx, epoch := beginAuthorizationEpoch(ctx, ses, execCtx)
+				defer epoch.end()
+				epoch.mu.Lock()
+				epoch.viewMode = ViewMetadataModeCompat
+				epoch.viewModeSet = true
+				epoch.mu.Unlock()
+				execCtx.reqCtx = epochCtx
 				ses.SetSql(tt.outerSQL)
 
 				prepared, err := handlePrepareStmt(ses, execCtx, stmt.(*tree.PrepareStmt), tt.outerSQL)
@@ -8286,6 +8293,13 @@ func TestPrepareStringCreateViewUsesRewrittenInnerRootSQL(t *testing.T) {
 		execCtx.ses = ses
 		execCtx.proc = ses.proc
 		execCtx.resper = ses.respr
+		epochCtx, epoch := beginAuthorizationEpoch(ctx, ses, execCtx)
+		defer epoch.end()
+		epoch.mu.Lock()
+		epoch.viewMode = ViewMetadataModeCompat
+		epoch.viewModeSet = true
+		epoch.mu.Unlock()
+		execCtx.reqCtx = epochCtx
 		execCtx.rewriteEnabled = true
 		execCtx.sqlOfStmt = outerSQL
 		execCtx.input = &UserInput{rewritePolicy: &rewritePolicySnapshot{captured: true, enabled: true, sessionEnabled: true}}
