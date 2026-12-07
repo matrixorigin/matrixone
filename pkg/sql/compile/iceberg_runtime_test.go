@@ -19,6 +19,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/matrixorigin/matrixone/pkg/common/moerr"
 	"github.com/matrixorigin/matrixone/pkg/container/types"
 	"github.com/matrixorigin/matrixone/pkg/iceberg/api"
 	"github.com/matrixorigin/matrixone/pkg/pb/pipeline"
@@ -162,16 +163,28 @@ func TestIcebergScanPlanToRuntime(t *testing.T) {
 	require.Equal(t, int64(11), runtime.planningStats.IcebergPlanningCacheMiss)
 }
 
+func TestIcebergScanPlanToRuntimeRejectsGroupedTask(t *testing.T) {
+	file := api.DataFile{FilePath: "shared.parquet", FileFormat: "parquet", FileSizeInBytes: 100, RecordCount: 3}
+	runtime, err := icebergScanPlanToRuntime(t.Context(), &api.IcebergScanPlan{DataTasks: []api.DataFileTask{
+		{DataFile: file, RowGroups: []api.RowGroupSplit{{Ordinal: 1, RowCount: 1}}},
+		{DataFile: file, RowGroups: []api.RowGroupSplit{{Ordinal: 0, RowCount: 1}, {Ordinal: 2, RowCount: 1}}},
+	}}, "")
+	require.Error(t, err)
+	require.True(t, moerr.IsMoErrCode(err, moerr.ErrNotSupported), "%v", err)
+	require.Empty(t, runtime.dataTasks)
+}
+
 func TestIcebergDataTasksToPipelineFileSizes(t *testing.T) {
 	sharedFile := api.DataFile{FilePath: "shared.parquet", FileSizeInBytes: 100, RecordCount: 10}
 	wholeFile := api.DataFile{FilePath: "whole.parquet", FileSizeInBytes: 200, RecordCount: 20}
 	unestimatedFile := api.DataFile{FilePath: "unestimated.parquet", FileSizeInBytes: 300, RecordCount: 30}
-	dataTasks, fileList, physicalFileSizes := icebergDataTasksToPipeline([]api.DataFileTask{
+	dataTasks, fileList, physicalFileSizes, err := icebergDataTasksToPipeline(t.Context(), []api.DataFileTask{
 		{DataFile: sharedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 0, RowCount: 2, Bytes: 20}}},
 		{DataFile: sharedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 2, RowCount: 3, Bytes: 30}}},
 		{DataFile: wholeFile},
 		{DataFile: unestimatedFile, RowGroups: []api.RowGroupSplit{{Ordinal: 1, RowCount: 4}}},
 	})
+	require.NoError(t, err)
 	require.Equal(t, []string{"shared.parquet", "shared.parquet", "whole.parquet", "unestimated.parquet"}, fileList)
 	require.Equal(t, []int64{100, 100, 200, 300}, physicalFileSizes)
 	require.Len(t, dataTasks, 4)

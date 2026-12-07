@@ -72,13 +72,14 @@ func runIcebergSQLEngineEmbeddedParquetRowGroups(t *testing.T, c Cluster, db *em
 		{ID: 1, Name: "id", Type: api.IcebergType{Kind: api.TypeLong}},
 		{ID: 2, Name: "amount", Type: api.IcebergType{Kind: api.TypeLong}},
 	})
-	wide := createRowGroupSQLTable(t, db, fixture, objects, tables, "prune_wide", "id bigint, dt date, i4 int, s7 varchar(20), spare bigint", wideRows, []api.SchemaField{
-		{ID: 1, Name: "id", Type: api.IcebergType{Kind: api.TypeLong}},
-		{ID: 2, Name: "dt", Type: api.IcebergType{Kind: api.TypeDate}},
-		{ID: 3, Name: "i4", Type: api.IcebergType{Kind: api.TypeInt}},
-		{ID: 4, Name: "s7", Type: api.IcebergType{Kind: api.TypeString}},
-		{ID: 5, Name: "spare", Type: api.IcebergType{Kind: api.TypeLong}},
-	})
+	wide := createRowGroupSQLTable(t, db, fixture, objects, tables, "prune_wide",
+		"id bigint, dt date, i4 int, s7 varchar(20) collate utf8mb4_unicode_ci, spare bigint", wideRows, []api.SchemaField{
+			{ID: 1, Name: "id", Type: api.IcebergType{Kind: api.TypeLong}},
+			{ID: 2, Name: "dt", Type: api.IcebergType{Kind: api.TypeDate}},
+			{ID: 3, Name: "i4", Type: api.IcebergType{Kind: api.TypeInt}},
+			{ID: 4, Name: "s7", Type: api.IcebergType{Kind: api.TypeString}},
+			{ID: 5, Name: "spare", Type: api.IcebergType{Kind: api.TypeLong}},
+		})
 	native := icebergmetadata.LocalScanPlanner{
 		Metadata:     icebergmetadata.NativeFacade{},
 		ObjectReader: objects,
@@ -110,6 +111,8 @@ func runIcebergSQLEngineEmbeddedParquetRowGroups(t *testing.T, c Cluster, db *em
 		{name: "wide equality limit id", query: "select id from " + wide + " where id = 1 limit 1", want: [][]string{{"1"}}, groups: []int32{0}},
 		{name: "wide equality limit projected", query: "select id, dt, i4, s7 from " + wide + " where id = 1 limit 1",
 			want: [][]string{{"1", "2026-01-01", "101", "value-1"}}, groups: []int32{0}},
+		{name: "wide case-insensitive equality with row group pruning", query: "select id from " + wide + " where id = 1 and s7 = 'VALUE-1'",
+			want: [][]string{{"1"}}, groups: []int32{0}},
 		{name: "wide full count", query: "select count(*) from " + wide, want: [][]string{{"8"}}},
 		{name: "narrow projection", query: "select id, amount from " + narrow + " order by id",
 			want: [][]string{{"0", "0"}, {"1", "2"}, {"2", "4"}, {"3", "6"}, {"4", "8"}, {"5", "10"}, {"6", "12"}, {"7", "14"}}},

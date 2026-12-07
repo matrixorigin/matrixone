@@ -51,7 +51,10 @@ func icebergScanPlanToRuntimeForTable(
 	runtimeColumns := columns
 	needRowOrdinal := icebergNeedsRowOrdinal(scanPlan.DeleteTasks) ||
 		icebergProjectsDMLPositionMetadata(tableDef)
-	dataTasks, fileList, physicalFileSizes := icebergDataTasksToPipeline(scanPlan.DataTasks)
+	dataTasks, fileList, physicalFileSizes, err := icebergDataTasksToPipeline(ctx, scanPlan.DataTasks)
+	if err != nil {
+		return icebergExternalScanRuntime{}, err
+	}
 	return icebergExternalScanRuntime{
 		dataTasks:         dataTasks,
 		fileList:          fileList,
@@ -92,14 +95,19 @@ func icebergPlanningProfileToParquetStats(profile api.PlanningProfile) process.P
 	}
 }
 
-func icebergDataTasksToPipeline(tasks []api.DataFileTask) ([]*pipeline.IcebergDataFileTask, []string, []int64) {
+func icebergDataTasksToPipeline(ctx context.Context, tasks []api.DataFileTask) ([]*pipeline.IcebergDataFileTask, []string, []int64, error) {
 	if len(tasks) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	dataTasks := make([]*pipeline.IcebergDataFileTask, len(tasks))
 	fileList := make([]string, len(tasks))
 	physicalFileSizes := make([]int64, len(tasks))
 	for i, task := range tasks {
+		// Runtime tasks carry one row group or describe a whole file. Reject
+		// grouped selections before they can reach the reader with empty bounds.
+		if len(task.RowGroups) > 1 {
+			return nil, nil, nil, moerr.NewNotSupportedf(ctx, "Iceberg scan task %d selects %d row groups, expected at most one", i, len(task.RowGroups))
+		}
 		file := task.DataFile
 		hasResidual, residualHash := icebergResidualFilterRuntime(task.ResidualFilter)
 		runtimeTask := &pipeline.IcebergDataFileTask{
@@ -133,7 +141,7 @@ func icebergDataTasksToPipeline(tasks []api.DataFileTask) ([]*pipeline.IcebergDa
 		fileList[i] = file.FilePath
 		physicalFileSizes[i] = file.FileSizeInBytes
 	}
-	return dataTasks, fileList, physicalFileSizes
+	return dataTasks, fileList, physicalFileSizes, nil
 }
 
 func icebergResidualFilterRuntime(filter api.ResidualFilter) (bool, string) {

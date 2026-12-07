@@ -418,22 +418,29 @@ func TestCompileIcebergScanExtractsSafePrunePredicates(t *testing.T) {
 	}}
 	testCompile.icebergScanPlanner = planner
 
+	rawName, rawLiteral := icebergTestCol(1), icebergTestString("alice")
+	rawName.Typ = plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetLegacy)}
+	rawLiteral.Typ = rawName.Typ
+	collatedName, collatedLiteral := icebergTestCol(2), icebergTestString("ALICE")
+	collatedName.Typ = plan.Type{Id: int32(types.T_varchar), Charset: uint32(types.CharsetUTF8MB4UnicodeCI), CollationVersion: uint32(types.CollationVersionV1)}
+	collatedLiteral.Typ = collatedName.Typ
 	node := &plan.Node{
-		TableDef: &plan.TableDef{Cols: []*plan.ColDef{{Name: "id"}, {Name: "name"}}},
+		TableDef: &plan.TableDef{Cols: []*plan.ColDef{{Name: "id"}, {Name: "name", Typ: rawName.Typ}, {Name: "collated_name", Typ: collatedName.Typ}}},
 		ExternScan: &plan.ExternScan{
 			Type: int32(plan.ExternType_ICEBERG_TB),
 			IcebergScan: &plan.IcebergScan{
 				CatalogId:         7,
 				Namespace:         "sales",
 				Table:             "orders",
-				ProjectedFieldIds: []int32{11, 12},
+				ProjectedFieldIds: []int32{11, 12, 13},
 			},
 			TbColToDataCol: map[string]int32{},
 		},
 		FilterList: []*plan.Expr{
 			icebergTestCmp(">", icebergTestCol(0), icebergTestI64(100)),
 			icebergTestCmp("<", icebergTestI64(200), icebergTestCol(0)),
-			icebergTestCmp("=", icebergTestCol(1), icebergTestString("alice")),
+			icebergTestCmp("=", rawName, rawLiteral),
+			icebergTestCmp("=", collatedLiteral, collatedName),
 			icebergTestCmp(">", icebergTestCol(0), icebergTestTimestamp(1767225600000000)),
 		},
 	}
@@ -449,7 +456,7 @@ func TestCompileIcebergScanExtractsSafePrunePredicates(t *testing.T) {
 	require.NotEmpty(t, planner.req.ResidualSQL)
 	require.Contains(t, planner.req.ResidualSQL, "filter_digest:")
 	require.NotEmpty(t, node.ExternScan.IcebergScan.FilterDigest)
-	require.Len(t, node.FilterList, 4, "metadata pruning hints must not remove residual SQL filters")
+	require.Len(t, node.FilterList, 5, "metadata pruning hints must not remove residual SQL filters")
 	require.True(t, planner.req.EnableRowGroupPlanning)
 }
 
