@@ -429,4 +429,16 @@ create sequence enum_union_seq start with 1;
 select count(*) from (select nextval('enum_union_seq') from inner_t where k<=2 union select nextval('enum_union_seq') from inner_t where k<=2) q;
 ➤ count(*)[-5,64,0]  𝄀
 8
+create table join_o(k int);
+insert into join_o values (1),(2);
+create table join_a(v int);
+insert into join_a values (7);
+create table join_i(k int, v int);
+insert into join_i values (2,7);
+select o.k,exists(select 1 from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where d.v is not null) as hit from join_o o order by o.k;
+➤ k[4,32,0]  ¦  hit[-7,1,0]  𝄀
+1  ¦  0  𝄀
+2  ¦  1
+select (select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v union all select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where a.v<0) from join_o o;
+correlated predicate below a null-extending join is not yet implemented
 drop database correlated_union_semantics;

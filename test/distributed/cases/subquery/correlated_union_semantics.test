@@ -151,4 +151,14 @@ select (select count(*) from (select distinct i.k from unsafe_inner i where i.j=
 select (select count(*) from (select distinct i.k from unsafe_inner i where i.f=o.f) d) as cnt from unsafe_outer o;
 create sequence enum_union_seq start with 1;
 select count(*) from (select nextval('enum_union_seq') from inner_t where k<=2 union select nextval('enum_union_seq') from inner_t where k<=2) q;
+-- A correlation below the null-extending side of an outer join cannot be pulled above that join.
+create table join_o(k int);
+insert into join_o values (1),(2);
+create table join_a(v int);
+insert into join_a values (7);
+create table join_i(k int, v int);
+insert into join_i values (2,7);
+-- A right-side null-rejecting filter makes this LEFT JOIN equivalent to INNER JOIN.
+select o.k,exists(select 1 from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where d.v is not null) as hit from join_o o order by o.k;
+select (select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v union all select row_number() over(order by a.v) from join_a a left join (select i.v from join_i i where i.k=o.k) d on a.v=d.v where a.v<0) from join_o o;
 drop database correlated_union_semantics;

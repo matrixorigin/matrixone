@@ -36,6 +36,12 @@ func isSetOperation(t plan.Node_NodeType) bool {
 }
 
 func (builder *QueryBuilder) subtreeContainsSet(root int32) bool {
+	return builder.subtreeContains(root, func(node *plan.Node) bool {
+		return isSetOperation(node.NodeType) || node.NodeType == plan.Node_DISTINCT
+	})
+}
+
+func (builder *QueryBuilder) subtreeContains(root int32, match func(*plan.Node) bool) bool {
 	seen := make(map[int32]struct{})
 	var visit func(int32) bool
 	visit = func(id int32) bool {
@@ -50,7 +56,7 @@ func (builder *QueryBuilder) subtreeContainsSet(root int32) bool {
 		if node == nil {
 			return false
 		}
-		if isSetOperation(node.NodeType) || node.NodeType == plan.Node_DISTINCT {
+		if match(node) {
 			return true
 		}
 		for _, child := range node.Children {
@@ -61,6 +67,22 @@ func (builder *QueryBuilder) subtreeContainsSet(root int32) bool {
 		return false
 	}
 	return visit(root)
+}
+
+func correlatedSetNodeHasPullablePredicate(node *plan.Node) bool {
+	if node.NodeType != plan.Node_FILTER {
+		return false
+	}
+	for _, expr := range node.FilterList {
+		if hasCorrCol(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (builder *QueryBuilder) subtreeContainsCorrelation(root int32) bool {
+	return builder.subtreeContains(root, correlatedSetNodeHasPullablePredicate)
 }
 
 // correlatedUnionExistenceInputs proves that EXISTS can be distributed over

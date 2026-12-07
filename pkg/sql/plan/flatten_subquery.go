@@ -2640,6 +2640,27 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 ) (int32, []*plan.Expr, error) {
 	currentID := nodeID
 	node := builder.qry.Nodes[nodeID]
+	_, rowImageFilter := builder.dmlRowFilters[currentID]
+	if node.NodeType == plan.Node_FILTER && !node.IsEnd && !node.RollupFilter && !rowImageFilter && len(node.Children) == 1 {
+		child := builder.qry.Nodes[node.Children[0]]
+		if child != nil && child.NodeType == plan.Node_JOIN && child.JoinType == plan.Node_LEFT &&
+			child.Limit == nil && child.Offset == nil && len(child.Children) == 2 &&
+			builder.subtreeContainsCorrelation(child.Children[1]) {
+			leftTags, rightTags := make(map[int32]bool), make(map[int32]bool)
+			for _, tag := range builder.enumerateTags(child.Children[0]) {
+				leftTags[tag] = true
+			}
+			for _, tag := range builder.enumerateTags(child.Children[1]) {
+				rightTags[tag] = true
+			}
+			for _, filter := range splitPlanConjunctions(node.FilterList) {
+				if builder.rejectsNullExtendedRightSide(child, filter, leftTags, rightTags, true) {
+					child.JoinType = plan.Node_INNER
+					break
+				}
+			}
+		}
+	}
 
 	var preds []*plan.Expr
 	var err error
@@ -2674,6 +2695,11 @@ func (builder *QueryBuilder) pullupCorrelatedPredicates(
 		if isSet {
 			unionPreds[i] = subPreds
 		} else {
+			if len(subPreds) > 0 && nodeNullExtendsChild(node, i) {
+				// Applying the filter after the join cannot recreate a row that
+				// the filter would have removed before null extension.
+				return 0, nil, moerr.NewNYI(builder.GetContext(), "correlated predicate below a null-extending join")
+			}
 			preds = append(preds, subPreds...)
 		}
 	}
