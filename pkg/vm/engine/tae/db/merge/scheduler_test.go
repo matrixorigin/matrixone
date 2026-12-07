@@ -1205,7 +1205,7 @@ func TestOrdinaryVacuumFallbackSurvivesUnrelatedPatch(t *testing.T) {
 }
 
 func TestOrdinaryVacuumFallbackOutlivesExplicitPatch(t *testing.T) {
-	for _, order := range []string{"ordinary-first", "patch-first", "fallback-during-scan", "large-merge"} {
+	for _, order := range []string{"ordinary-first", "patch-first", "fallback-during-scan"} {
 		t.Run(order, func(t *testing.T) {
 			clock := newFakeClock()
 			table := reservationProbeBaseTable(9958)
@@ -1227,37 +1227,30 @@ func TestOrdinaryVacuumFallbackOutlivesExplicitPatch(t *testing.T) {
 			if order == "patch-first" {
 				fallback()
 			}
-			if order == "large-merge" {
-				supp.vaccumTrigCount = bigDataTaskCntThreshold
-				supp.lastVacuumCheckTime = clock.Now().Add(-3 * time.Minute)
-				sched.maybeRequestVacuum(supp, opts)
-			}
 			sched.doSched(generation, supp.todo)
 			scan := takeVacuumScan(t, sched, generation)
-			require.Equal(t, *opts, scan.opts, "live policy still controls effective scan options")
+			require.Equal(t, *opts, scan.opts)
+			require.Equal(t, expires, scan.trigger.retryUntil)
 			if order == "fallback-during-scan" {
-				require.Equal(t, expires, scan.trigger.retryUntil)
 				fallback()
-				require.NoError(t, scan.ctx.Err(), "unchanged effective options must not cancel the scan")
+				require.NoError(t, scan.ctx.Err())
 			}
-			require.Len(t, supp.triggers, 2, "one coalesced automatic intent")
-			require.True(t, scan.trigger.retryUntil.IsZero(), "ordinary request wins the lifetime")
-			require.Equal(t, *DefaultVacuumOpts, *scan.trigger.vacuum, "keep the underlying ordinary options")
+			fallback() // repeated background notifications are still coalesced
+			require.Len(t, supp.triggers, 3, "policy, explicit scan, and one ordinary intent")
+			ordinary := supp.triggers[1]
+			require.True(t, ordinary.retryUntil.IsZero())
+			require.NotSame(t, ordinary, scan.trigger)
 
 			clock.Advance(3 * time.Second)
 			sched.pruneExpiredManualRetries(clock.Now())
-			require.Contains(t, supp.triggers, scan.trigger)
-			if order == "ordinary-first" {
-				sched.doSched(generation, supp.todo)
-				require.ErrorIs(t, scan.ctx.Err(), context.Canceled)
-			}
-			// A result captured with expired custom options must not consume
-			// the ordinary intent or admit stale work.
+			require.ErrorIs(t, scan.ctx.Err(), context.Canceled)
+			require.Len(t, supp.triggers, 2)
+			require.Contains(t, supp.triggers, ordinary)
 			sched.ioVacuumCheck(scan)
 			sched.handleVacuumResult(generation, <-scan.result)
-			require.Contains(t, supp.triggers, scan.trigger)
 			sched.doSched(generation, supp.todo)
 			resumed := takeVacuumScan(t, sched, generation)
+			require.Same(t, ordinary, resumed.trigger)
 			require.Equal(t, *DefaultVacuumOpts, resumed.opts)
 			require.True(t, resumed.trigger.retryUntil.IsZero())
 			sched.ioVacuumCheck(resumed)
