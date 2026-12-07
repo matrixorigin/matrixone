@@ -483,3 +483,61 @@ func TestGroupSumRangeFill(t *testing.T) {
 		}
 	}
 }
+
+// sumLocal64 gives sumRuns' sums for any order of groups, unmatched rows and
+// tail, and leaves the sums untouched when a value is outside its bound.
+func TestSumLocal64MatchesSumRuns(t *testing.T) {
+	seed := uint64(7)
+	next := func() uint64 {
+		seed = seed*6364136223846793005 + 1442695040888963407
+		return seed >> 33
+	}
+	for _, groupsN := range []int{1, 4, 16} {
+		for _, rows := range []int{1, 3, 4, 7, 256, 1001} {
+			for _, runs := range []bool{false, true} {
+				groups := make([]uint64, rows)
+				vals := make([]int64, rows)
+				vals32 := make([]int32, rows)
+				for i := range groups {
+					g := next() % uint64(groupsN+1) // 0 is GroupNotMatched
+					if runs && i > 0 && next()%4 != 0 {
+						g = groups[i-1]
+					}
+					groups[i] = g
+					v := int64(next()%(1<<49)) - 1<<48
+					if i%5 == 0 {
+						v = 1<<sumRuns64Bits - 1 - int64(next()%3)
+					}
+					if i%7 == 0 {
+						v = -1 << sumRuns64Bits
+					}
+					vals[i], vals32[i] = v, int32(v)
+				}
+				want := make([]types.Decimal128, groupsN)
+				sumRuns(want, groups, vals)
+				got := make([]types.Decimal128, groupsN)
+				require.True(t, sumLocal64(got, groups, vals))
+				require.Equal(t, want, got, "groups=%d rows=%d runs=%v", groupsN, rows, runs)
+
+				want32 := make([]types.Decimal128, groupsN)
+				sumRuns(want32, groups, vals32)
+				got32 := make([]types.Decimal128, groupsN)
+				require.True(t, sumLocal64(got32, groups, vals32))
+				require.Equal(t, want32, got32)
+
+				for _, bad := range []int64{1 << sumRuns64Bits, -1<<sumRuns64Bits - 1, math.MaxInt64, math.MinInt64} {
+					vals[rows-1] = bad
+					untouched := make([]types.Decimal128, groupsN)
+					require.False(t, sumLocal64(untouched, groups, vals))
+					require.Equal(t, make([]types.Decimal128, groupsN), untouched)
+					// sumRunsAny still sums it, through sumRuns.
+					want := make([]types.Decimal128, groupsN)
+					sumRuns(want, groups, vals)
+					got := make([]types.Decimal128, groupsN)
+					sumRunsAny(got, groups, vals)
+					require.Equal(t, want, got)
+				}
+			}
+		}
+	}
+}
