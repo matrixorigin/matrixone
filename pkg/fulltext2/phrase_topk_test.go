@@ -220,7 +220,7 @@ func checkPhraseWorkerParity(t *testing.T, idx *Index, parser, phrase string, sl
 				for _, threads := range []int{1, 2, 4, 8} {
 					candidate.threadsSearch = threads
 					for _, k := range []int{1, 3, 8, math.MaxInt32} {
-						top := candidate.collectExactPhraseTopK(slots, algo, k, filter)
+						top := candidate.collectPhraseTopK(slots, algo, k, filter)
 						require.Equalf(t, df, top.df, "threads=%d k=%d", threads, k)
 						got, err := candidate.SearchQuery([]byte(mode.pattern), mode.boolean, parser, algo, k, filter)
 						require.NoError(t, err)
@@ -405,7 +405,7 @@ func TestExactPhraseTopKCorruptLaterSlot(t *testing.T) {
 	slots, err := phraseSlots("alpha beta", ParserDefault)
 	require.NoError(t, err)
 	for _, algo := range []ScoreAlgo{BM25, TfIdf} {
-		require.Equal(t, 1, idx.collectExactPhraseTopK(slots, algo, 10, nil).df)
+		require.Equal(t, 1, idx.collectPhraseTopK(slots, algo, 10, nil).df)
 		want := []Result{{Pk: int64(3), Score: float32(idfSquared(3, 1))}}
 		for _, pattern := range []string{`+"alpha beta"`, `"alpha beta"`} {
 			got, err := idx.SearchQuery([]byte(pattern), true, ParserDefault, algo, 10, nil)

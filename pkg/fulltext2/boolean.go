@@ -156,18 +156,18 @@ func (c clause) canDeferPhraseIDF() bool {
 
 func (s *Segment) searchExactPhrase(c clause, algo ScoreAlgo, k int, allow Membership, gs *globalStats) []Result {
 	if gs == nil && c.canDeferPhraseIDF() {
-		top := s.collectExactPhraseTopK(c.phrase, algo, k, allow)
+		top := s.collectPhraseTopK(c.phrase, algo, k, allow)
 		return top.booleanResults([]*Segment{s}, s.N, c.weight)
 	}
 
 	var localDF int
 	if gs == nil {
-		s.visitExactPhrase(c.phrase, func(int64, int) { localDF++ })
+		s.visitPhrase(c.phrase, func(int64, int) { localDF++ })
 	}
 	idf := gs.phraseIdfFor(s, c.phrase, localDF)
 	avg := gs.avgdl(s)
 	h := newTopKHeap(k, s.N)
-	s.visitExactPhrase(c.phrase, func(ord int64, tf int) {
+	s.visitPhrase(c.phrase, func(ord int64, tf int) {
 		if allowed(allow, ord) {
 			// Match evalBoolean's addition to an initially positive-zero score.
 			score := 0 + c.weight*s.scoreTerm(algo, float64(tf), idf, ord, avg)
