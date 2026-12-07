@@ -474,7 +474,7 @@ func getDataBranchMutationExecutor(
 	featureLimited bool,
 	opts ...*BackgroundExecOption,
 ) (BackgroundExec, func(error) error, error) {
-	explicitTxn := ses.proc.GetTxnOperator().TxnOptions().ByBegin
+	explicitTxn := ses.GetTxnHandler().InMultiStmtTransactionMode()
 	return getLineageOwnerMutationExecutor(
 		ctx, ses, featureLimited, explicitTxn, true, getBackExecutor, opts...,
 	)
@@ -489,19 +489,11 @@ type backgroundExecutorFactory func(
 func getCloneMutationExecutor(
 	ctx context.Context,
 	ses *Session,
-	useTxnHandler bool,
 	opts ...*BackgroundExecOption,
 ) (BackgroundExec, func(error) error, error) {
-	if useTxnHandler {
-		return getLineageOwnerMutationExecutor(
-			ctx, ses, false,
-			ses.GetTxnHandler().OptionBitsIsSet(OPTION_BEGIN), true,
-			getBackExecutorWithTxnHandler, opts...,
-		)
-	}
 	return getLineageOwnerMutationExecutor(
 		ctx, ses, false,
-		ses.proc.GetTxnOperator().TxnOptions().ByBegin, true,
+		ses.GetTxnHandler().InMultiStmtTransactionMode(), true,
 		getBackExecutor, opts...,
 	)
 }
@@ -572,7 +564,7 @@ func dataBranchCreateTable(
 	)
 
 	var admission *lifecycleRCAdmission
-	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses, false); err != nil {
+	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
 	}
 	restoreReqCtx := installDataBranchCloneContext(
@@ -680,7 +672,7 @@ func dataBranchCreateDatabase(
 		return
 	}
 	var admission *lifecycleRCAdmission
-	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses, false); err != nil {
+	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
 	}
 	restoreReqCtx := installDataBranchCloneContext(
@@ -818,7 +810,7 @@ func dataBranchDeleteTable(
 	)
 
 	var admission *lifecycleRCAdmission
-	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses, false); err != nil {
+	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
 	}
 
@@ -890,7 +882,7 @@ func dataBranchDeleteDatabase(
 	)
 
 	var admission *lifecycleRCAdmission
-	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses, false); err != nil {
+	if bh, admission, deferred, err = getDataBranchComponentExecutor(execCtx.reqCtx, ses); err != nil {
 		return
 	}
 

@@ -1385,7 +1385,7 @@ func udfCatalogLookup(
 	catalogTable := "mo_catalog.mo_user_defined_function"
 	if snapshot != nil {
 		if snapshot.TS != nil {
-			catalogTable += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+			catalogTable += moTimestampSQL(*snapshot.TS)
 		}
 		if snapshot.Tenant != nil {
 			ctx = defines.AttachAccountId(ctx, snapshot.Tenant.TenantID)
@@ -1492,7 +1492,7 @@ func readSQLRevision(
 	baseTable := "mo_catalog.mo_user_defined_function"
 	revisionTable := "mo_catalog.mo_function_revisions"
 	if snapshot != nil && snapshot.TS != nil {
-		suffix := fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		suffix := moTimestampSQL(*snapshot.TS)
 		baseTable += suffix
 		revisionTable += suffix
 	}
@@ -1793,8 +1793,8 @@ func pythonRevisionCatalogSQL(snapshot *plan2.Snapshot, functionID int64) string
 	userFunctionTable := "mo_catalog.mo_user_defined_function"
 	revisionTable := "mo_catalog.mo_function_revisions"
 	if snapshot != nil && snapshot.TS != nil {
-		userFunctionTable += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
-		revisionTable += fmt.Sprintf(" {MO_TS = %d}", snapshot.TS.PhysicalTime)
+		userFunctionTable += moTimestampSQL(*snapshot.TS)
+		revisionTable += moTimestampSQL(*snapshot.TS)
 	}
 	return fmt.Sprintf(`select f.active_revision, f.namespace_version, r.revision,
 		f.canonical_input_descriptor, f.return_descriptor,

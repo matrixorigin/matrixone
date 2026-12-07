@@ -43,6 +43,7 @@ import (
 	mock_frontend "github.com/matrixorigin/matrixone/pkg/frontend/test"
 	"github.com/matrixorigin/matrixone/pkg/objectio"
 	"github.com/matrixorigin/matrixone/pkg/pb/plan"
+	"github.com/matrixorigin/matrixone/pkg/pb/timestamp"
 	"github.com/matrixorigin/matrixone/pkg/pb/txn"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect"
 	"github.com/matrixorigin/matrixone/pkg/sql/parsers/dialect/mysql"
@@ -59,7 +60,7 @@ func TestDataBranchDeletePrivateOwnerForcesPessimisticRC(t *testing.T) {
 	ses := newTestSession(t, ctrl)
 	t.Cleanup(ses.Close)
 	txnOp := mock_frontend.NewMockTxnOperator(ctrl)
-	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).Times(4)
+	txnOp.EXPECT().TxnOptions().Return(txn.TxnOptions{}).AnyTimes()
 	ses.proc.Base.TxnOperator = txnOp
 
 	beginErr := errors.New("begin failed")
@@ -99,8 +100,9 @@ func TestExplicitCloneInstallsLifecycleValidationOnlyAfterSuccess(t *testing.T) 
 	handler := ses.GetTxnHandler()
 	handler.txnOp = txnOp
 	handler.txnCtx = context.Background()
+	handler.SetOptionBits(OPTION_BEGIN)
 
-	bh, cleanup, err := getCloneMutationExecutor(context.Background(), ses, false)
+	bh, cleanup, err := getCloneMutationExecutor(context.Background(), ses)
 	require.NoError(t, err)
 	require.NotNil(t, bh)
 	require.NoError(t, cleanup(nil))
@@ -110,7 +112,7 @@ func TestExplicitCloneInstallsLifecycleValidationOnlyAfterSuccess(t *testing.T) 
 	handler.lineageOwnerLifecycleValidation = false
 	handler.mu.Unlock()
 
-	bh, cleanup, err = getCloneMutationExecutor(context.Background(), ses, false)
+	bh, cleanup, err = getCloneMutationExecutor(context.Background(), ses)
 	require.NoError(t, err)
 	require.NotNil(t, bh)
 	cloneErr := errors.New("clone failed")
@@ -2471,7 +2473,7 @@ func TestDataBranchGetRelationsUsesOpeningTransactionSnapshots(t *testing.T) {
 				txnOp := backgroundTxn
 				wantObserved, wantOpened := foreground, background
 				if pin {
-					hint = newMoTimestampHint(pinned.Physical())
+					hint = newMoTimestampHint(timestamp.Timestamp{PhysicalTime: pinned.Physical(), LogicalTime: pinned.Logical()})
 					txnOp = mock_frontend.NewMockTxnOperator(ctrl)
 					backgroundTxn.EXPECT().CloneSnapshotOp(pinned.ToTimestamp()).Return(txnOp)
 					txnOp.EXPECT().SnapshotTS().Return(pinned.ToTimestamp())
