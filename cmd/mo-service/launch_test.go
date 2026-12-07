@@ -1099,6 +1099,7 @@ func TestDynamicCNTemplatesPreserveAddressBindings(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			require.NoError(t, genDynamicCNConfigs(dir, Dynamic{ServiceCount: 2, CNTemplate: filepath.Join("../../etc", name, "cn.toml.base")}))
+			cachePaths := make(map[string]int)
 			for i := 0; i < 2; i++ {
 				var cfg Config
 				_, err := toml.DecodeFile(filepath.Join(dir, fmt.Sprintf("cn-%d.toml", i)), &cfg)
@@ -1108,6 +1109,13 @@ func TestDynamicCNTemplatesPreserveAddressBindings(t *testing.T) {
 				require.Equal(t, fmt.Sprintf("cn%d", i), cfg.CN.ServiceHost)
 				require.EqualValues(t, baseFrontendPort+i, cfg.CN.Frontend.Port)
 				require.Empty(t, cfg.CN.Txn.Trace.Dir)
+				for _, fs := range cfg.FileServices {
+					if fs.Cache.DiskPath != nil {
+						prev, ok := cachePaths[*fs.Cache.DiskPath]
+						require.False(t, ok, "cn %d shares cache directory %s with cn %d: each CN is its own process", i, *fs.Cache.DiskPath, prev)
+						cachePaths[*fs.Cache.DiskPath] = i
+					}
+				}
 			}
 		})
 	}
