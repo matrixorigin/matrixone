@@ -51,10 +51,13 @@ func icebergScanPlanToRuntimeForTable(
 	runtimeColumns := columns
 	needRowOrdinal := icebergNeedsRowOrdinal(scanPlan.DeleteTasks) ||
 		icebergProjectsDMLPositionMetadata(tableDef)
+	dataTasks, fileList, physicalFileSizes := icebergDataTasksToPipeline(scanPlan.DataTasks)
 	return icebergExternalScanRuntime{
-		dataTasks:   icebergDataTasksToPipeline(scanPlan.DataTasks),
-		deleteTasks: icebergDeleteTasksToPipeline(scanPlan.DeleteTasks),
-		columns:     runtimeColumns,
+		dataTasks:         dataTasks,
+		fileList:          fileList,
+		physicalFileSizes: physicalFileSizes,
+		deleteTasks:       icebergDeleteTasksToPipeline(scanPlan.DeleteTasks),
+		columns:           runtimeColumns,
 		snapshot: &pipeline.IcebergSnapshotRuntime{
 			SnapshotId:           scanPlan.Snapshot.SnapshotID,
 			SchemaId:             int32(scanPlan.Snapshot.SchemaID),
@@ -89,18 +92,19 @@ func icebergPlanningProfileToParquetStats(profile api.PlanningProfile) process.P
 	}
 }
 
-func icebergDataTasksToPipeline(tasks []api.DataFileTask) []*pipeline.IcebergDataFileTask {
+func icebergDataTasksToPipeline(tasks []api.DataFileTask) ([]*pipeline.IcebergDataFileTask, []string, []int64) {
 	if len(tasks) == 0 {
-		return nil
+		return nil, nil, nil
 	}
-	out := make([]*pipeline.IcebergDataFileTask, 0, len(tasks))
-	for _, task := range tasks {
+	dataTasks := make([]*pipeline.IcebergDataFileTask, len(tasks))
+	fileList := make([]string, len(tasks))
+	physicalFileSizes := make([]int64, len(tasks))
+	for i, task := range tasks {
 		file := task.DataFile
 		hasResidual, residualHash := icebergResidualFilterRuntime(task.ResidualFilter)
 		runtimeTask := &pipeline.IcebergDataFileTask{
 			FilePath:              file.FilePath,
 			FileFormat:            strings.ToLower(strings.TrimSpace(file.FileFormat)),
-			FileSize:              file.FileSizeInBytes,
 			RecordCount:           file.RecordCount,
 			PartitionSpecId:       int32(file.SpecID),
 			PartitionValues:       icebergPartitionValues(file.Partition),
@@ -111,6 +115,7 @@ func icebergDataTasksToPipeline(tasks []api.DataFileTask) []*pipeline.IcebergDat
 			HasResidualFilter:     hasResidual,
 			ResidualFilterHash:    residualHash,
 		}
+		taskBytes := file.FileSizeInBytes
 		if len(task.RowGroups) == 1 {
 			rg := task.RowGroups[0]
 			runtimeTask.RowGroupStart = rg.Ordinal
@@ -119,12 +124,16 @@ func icebergDataTasksToPipeline(tasks []api.DataFileTask) []*pipeline.IcebergDat
 				runtimeTask.RecordCount = rg.RowCount
 			}
 			if rg.Bytes > 0 {
-				runtimeTask.FileSize = rg.Bytes
+				taskBytes = rg.Bytes
 			}
 		}
-		out = append(out, runtimeTask)
+		// The pipeline task's FileSize is used for shard work and scan statistics.
+		runtimeTask.FileSize = taskBytes
+		dataTasks[i] = runtimeTask
+		fileList[i] = file.FilePath
+		physicalFileSizes[i] = file.FileSizeInBytes
 	}
-	return out
+	return dataTasks, fileList, physicalFileSizes
 }
 
 func icebergResidualFilterRuntime(filter api.ResidualFilter) (bool, string) {
